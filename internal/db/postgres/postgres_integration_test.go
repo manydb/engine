@@ -542,7 +542,9 @@ func TestIntegrationSerialDDL(t *testing.T) {
 	}
 	// the copy must run where the serial's sequence does not exist (dropping the table drops it)
 	must(s.Exec(ctx, "DROP TABLE "+name, 0))
-	must(s.Exec(ctx, ddl, 0))
+	for _, stmt := range db.Split("postgres", ddl) {
+		must(s.Exec(ctx, stmt.Text, 0))
+	}
 	must(s.Exec(ctx, "INSERT INTO "+name+" DEFAULT VALUES", 0))
 	if r := must(s.Exec(ctx, "SELECT id FROM "+name, 0)); r.Rows[0][0] != int64(1) {
 		t.Errorf("rows %v", r.Rows)

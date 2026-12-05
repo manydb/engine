@@ -295,17 +295,18 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		}
 		out[i] = c
 	}
-	s.mu.Lock()
-	if s.rowCols == nil {
-		s.rowCols = map[string][]string{}
-	}
 	names := []string{}
 	for i, c := range out {
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
 			names = append(names, c.Name)
 		}
 	}
-	s.rowCols[s.dbOf(ref)+"."+ref.Name] = names
+	cacheKey := s.dbOf(ref) + "." + ref.Name
+	s.mu.Lock()
+	if s.rowCols == nil {
+		s.rowCols = map[string][]string{}
+	}
+	s.rowCols[cacheKey] = names
 	s.mu.Unlock()
 	return out, nil
 }

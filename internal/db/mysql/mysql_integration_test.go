@@ -130,7 +130,7 @@ func TestIntegrationBootstrapEveryConnection(t *testing.T) {
 func TestIntegrationCatalog(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()
-	objs, err := s.Objects(ctx, "ignored")
+	objs, err := s.Objects(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
