@@ -269,12 +269,23 @@ func TestPlanApplyRows(t *testing.T) {
 	if len(res.Rows) != 2 || res.Rows[0][1] != "it's" || res.Rows[0][2] != nil || res.Rows[0][3] != "2024-01-02" || res.Rows[1][1] != "" {
 		t.Fatalf("insert: %#v", res.Rows)
 	}
-	apply(db.Change{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "id", Val: "7"}}, Set: []db.KeyVal{{Col: "name", Val: "new"}, {Col: "note", Val: db.Null}, {Col: "d", Val: "2025-05-05"}}})
+	rowKey := func(id int) []db.KeyVal {
+		row, err := s.Exec(ctx, fmt.Sprintf("SELECT id, name, note, d, ts FROM %s WHERE id = %d", n, id), 0)
+		if err != nil || row == nil || len(row.Rows) != 1 {
+			t.Fatalf("row %d: %#v %v", id, row, err)
+		}
+		key := make([]db.KeyVal, 5)
+		for i, col := range []string{"id", "name", "note", "d", "ts"} {
+			key[i] = db.KeyVal{Col: col, Val: row.Rows[0][i]}
+		}
+		return key
+	}
+	apply(db.Change{Kind: db.Update, ObjRef: ref, Key: rowKey(7), Set: []db.KeyVal{{Col: "name", Val: "new"}, {Col: "note", Val: db.Null}, {Col: "d", Val: "2025-05-05"}}})
 	res, _ = s.Exec(ctx, "SELECT name, toString(d) FROM "+n+" WHERE id = 7", 0)
 	if res.Rows[0][0] != "new" || res.Rows[0][1] != "2025-05-05" {
 		t.Errorf("update: %#v", res.Rows)
 	}
-	apply(db.Change{Kind: db.Delete, ObjRef: ref, Key: []db.KeyVal{{Col: "id", Val: "8"}, {Col: "note", Val: "n"}}})
+	apply(db.Change{Kind: db.Delete, ObjRef: ref, Key: rowKey(8)})
 	if res, _ = s.Exec(ctx, "SELECT count() FROM "+n, 0); res.Rows[0][0] != uint64(1) {
 		t.Errorf("delete: %v", res.Rows)
 	}
