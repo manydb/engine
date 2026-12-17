@@ -182,7 +182,9 @@ func TestCorruptStateIsMovedAsideNotFatal(t *testing.T) {
 func TestHistoryIsBounded(t *testing.T) {
 	h := &History{Dir: t.TempDir()}
 	big := strings.Repeat("x", 300) // ~ 400 bytes a line: 5000 lines is ~2 MB, well over the 1 MB floor
-	for i := 0; i < maxEntries*2+10; i++ {
+	// the trim fires by file size, so "twice the cap" is approximate: write well past it, not 10 past it
+	total := maxEntries*2 + maxEntries/2
+	for i := 0; i < total; i++ {
 		if err := h.Append("c", HistoryEntry{SQL: fmt.Sprintf("%d %s", i, big)}); err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +193,7 @@ func TestHistoryIsBounded(t *testing.T) {
 	if len(all) > maxEntries*2 || len(all) < maxEntries/2 { // trimmed back to the cap whenever it reaches twice the cap
 		t.Fatalf("history must stay between %d and %d entries, got %d", maxEntries/2, maxEntries*2, len(all))
 	}
-	if !strings.HasPrefix(all[0].SQL, fmt.Sprint(maxEntries*2+9)+" ") {
+	if !strings.HasPrefix(all[0].SQL, fmt.Sprint(total-1)+" ") {
 		t.Errorf("the newest entry survives: %q", all[0].SQL[:10])
 	}
 }
