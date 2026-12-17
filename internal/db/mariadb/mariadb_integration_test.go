@@ -322,7 +322,7 @@ func TestIntegrationRowsAndCount(t *testing.T) {
 	if c, err := s.Count(ctx, db.RowQuery{ObjRef: ref("devices"), Filters: fe80}, true); err != nil || c.N != 1 || !c.Exact {
 		t.Errorf("filtered count %+v %v", c, err)
 	}
-	if c, err := s.Count(ctx, db.RowQuery{ObjRef: ref("customers")}, true); err != nil || c.N != 3 {
+	if c, err := s.Count(ctx, db.RowQuery{ObjRef: ref("customers")}, true); err != nil || c.N < 1 || c.Exact && c.N != 3 { // InnoDB TABLE_ROWS is a guess: only an exact answer must be 3
 		t.Errorf("estimate count %+v %v", c, err)
 	}
 	if c, err := s.Count(ctx, db.RowQuery{ObjRef: ref("prices")}, false); err != nil || c.N != 2 || !c.Exact {

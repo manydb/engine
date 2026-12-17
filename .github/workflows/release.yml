@@ -5,7 +5,7 @@ name: release
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "website/**", "**.md"]
+    paths-ignore: ["docs/**", "website/**", "**.md", "**_test.go"]
   workflow_dispatch:
 permissions:
   contents: write

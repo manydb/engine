@@ -253,7 +253,7 @@ func TestIntegrationRowsAndCount(t *testing.T) {
 		t.Errorf("exact count %+v %v", c, err)
 	}
 	c, err = s.Count(ctx, db.RowQuery{ObjRef: ref("customers")}, true)
-	if err != nil || c.N != 3 {
+	if err != nil || c.N < 1 || c.Exact && c.N != 3 { // InnoDB TABLE_ROWS is a guess: only an exact answer must be 3
 		t.Errorf("estimate count %+v %v", c, err)
 	}
 	c, err = s.Count(ctx, db.RowQuery{ObjRef: ref("customers"), Filters: any100}, true)
