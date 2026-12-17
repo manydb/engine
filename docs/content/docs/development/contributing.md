@@ -43,7 +43,7 @@ The history (`git log`) shows the style:
 - Commits made with an AI assistant carry a `Co-Authored-By:` trailer.
 - Small, self-contained commits. Nothing in the repository enforces the format.
 
-Pull requests go to `main`, the default branch. Describe what changed and why, name the engines you tested against, and say which front end you drove by hand. For a change to a shortcut or a menu, say how the other front end got the same.
+Pull requests go to `dev`, the default branch. `main` is the release branch: every push to it publishes a new version, which installed copies pick up at their next start. Describe what changed and why, name the engines you tested against, and say which front end you drove by hand. For a change to a shortcut or a menu, say how the other front end got the same.
 
 ## The `shortcut:` comment convention
 
