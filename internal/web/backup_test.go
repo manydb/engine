@@ -118,7 +118,8 @@ func TestRestoreIntoNewDatabase(t *testing.T) {
 		t.Fatalf("an unconfirmed restore must not create anything: %d %v", code, e.fake.applied)
 	}
 	body["Confirmed"] = true
-	e.ok("POST", "/api/sessions/"+id+"/restore", body)
+	run := e.ok("POST", "/api/sessions/"+id+"/restore", body)
+	e.poll(id, run["job"].(string)) // the job still writes its log under XDG_DATA_HOME: let it end before TempDir is removed
 	if len(e.fake.applied) != 1 || e.fake.applied[0][0].Text != "CREATE DATABASE fresh" {
 		t.Fatalf("applied = %v", e.fake.applied)
 	}
