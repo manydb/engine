@@ -2,10 +2,10 @@ package web
 
 import (
 	"context"
+	"manydb/internal/config"
+	"manydb/internal/ui"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
-	"webtuidb/internal/ui"
 )
 
 func TestUsersPlanGoesThroughApply(t *testing.T) {

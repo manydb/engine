@@ -12,7 +12,7 @@ export function DiagramTab({ sid, info, focus, onStructure, onPlan }: { sid: str
   const q = useQuery({ queryKey: ['diagram', sid, info.database, info.schema, schema], queryFn: () => api<{ schema?: string; schemas?: string[]; tables: DiagramTable[] }>('GET', `/sessions/${sid}/diagram${schema ? '?schema=' + encodeURIComponent(schema) : ''}`), gcTime: 0 })
   const [note, setNote] = useState('')
   const shownSchema = q.data?.schema ?? info.schema
-  const colourKey = `webtuidb-er-colors:${info.name}/${info.database}/${shownSchema}`
+  const colourKey = `manydb-er-colors:${info.name}/${info.database}/${shownSchema}`
   // shortcut: table colours live in this browser's localStorage beside the positions, not in state.json (the terminal keeps its own)
   const [colors, setColors] = useState<Record<string, string>>({})
   useEffect(() => { try { setColors(JSON.parse(localStorage.getItem(colourKey) ?? '{}')) } catch { setColors({}) } }, [colourKey])
@@ -20,7 +20,7 @@ export function DiagramTab({ sid, info, focus, onStructure, onPlan }: { sid: str
   const [sort, setSort] = useState('name')
   const [filter, setFilter] = useState(focus?.Name ?? '') // opened from a table's menu: the filter starts on that table and the canvas centres on it
   useEffect(() => { if (focus) setFilter(focus.Name) }, [focus])
-  const [list, setList] = useState(() => { try { return localStorage.getItem('webtuidb-er-view') === 'list' } catch { return false } })
+  const [list, setList] = useState(() => { try { return localStorage.getItem('manydb-er-view') === 'list' } catch { return false } })
   const [link, setLink] = useState<{ from: DiagramTable; col: string; to: DiagramTable } | null>(null)
   const f = filter.toLowerCase()
   const tables = (q.data?.tables ?? []).filter((t) => t.ref.Name.toLowerCase().includes(f))
@@ -32,7 +32,7 @@ export function DiagramTab({ sid, info, focus, onStructure, onPlan }: { sid: str
         <Select className="bg-raised border-transparent" aria-label="Sort" value={sort} onChange={setSort} options={[{ value: 'name', label: 'Sort by name' }, { value: 'columns', label: 'Sort by columns' }]} />
         {!!q.data?.schemas?.length && q.data.schemas.length > 1 && <Select className="bg-raised border-transparent" aria-label="Schema" value={shownSchema} onChange={setSchema} options={q.data.schemas} />}
         <button onClick={() => q.refetch()}>Reload</button>
-        <button onClick={() => { setList(!list); try { localStorage.setItem('webtuidb-er-view', list ? 'canvas' : 'list') } catch { /* private mode */ } }}>{list ? 'Canvas' : 'List'}</button>
+        <button onClick={() => { setList(!list); try { localStorage.setItem('manydb-er-view', list ? 'canvas' : 'list') } catch { /* private mode */ } }}>{list ? 'Canvas' : 'List'}</button>
         <span className="text-ink-2 text-[12px]">{tables.length} tables.{note && <b className="font-medium text-ink"> {note}.</b>} One colour per group of tables joined by foreign keys; right-click a table for its own colour.{!list && info.caps.ForeignKeys && ' Drag from the dot at the end of a column onto another table to add a foreign key.'}</span>
       </div>
       {q.isLoading && <div className="p-2.5 text-[12.5px] text-ink-2">Loading…</div>}

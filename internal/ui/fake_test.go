@@ -13,9 +13,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 // fakeSession is an in-memory db.Session with one table, "customers".

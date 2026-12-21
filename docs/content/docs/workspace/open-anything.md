@@ -73,7 +73,7 @@ end)`. The web shows the first 60 matches.
 Windows and `xdg-open` elsewhere; when that fails the status line shows the URL instead.
 
 **Enable SSH log** (terminal) starts writing a trace of every new SSH tunnel to `ssh.log` in the data folder
-(`~/.local/share/webtuidb/ssh.log`), and says `SSH log on: new tunnels are traced to <path>`; the entry then
+(`~/.local/share/manydb/ssh.log`), and says `SSH log on: new tunnels are traced to <path>`; the entry then
 reads **Disable SSH log**. It is the same trace as the `--ssh-log` flag. In the web the entry only explains
 that the server has to be started with `--ssh-log`: a page cannot switch it on.
 

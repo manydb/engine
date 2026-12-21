@@ -22,7 +22,7 @@ weight: 40
           (+ redshift, greenplum, vertica, singlestore, cockroachdb as capability profiles)
 ```
 
-One Go module, `webtuidb`, with a single `main` package at the root. Both front ends call the same engine; neither contains database logic of its own. That is the reason the [parity rules]({{< relref "parity" >}}) are enforceable.
+One Go module, `manydb`, with a single `main` package at the root. Both front ends call the same engine; neither contains database logic of its own. That is the reason the [parity rules]({{< relref "parity" >}}) are enforceable.
 
 ## The root package
 
@@ -42,7 +42,7 @@ The contract between a front end and a database. `Session` is an open connection
 
 ## `internal/store`: what is remembered
 
-Everything lives under `config.DataDir()` (`~/.local/share/webtuidb`):
+Everything lives under `config.DataDir()` (`~/.local/share/manydb`):
 
 - `History`: one JSONL file per connection under `history/`, newest 5000 entries, statements cut at 64 KB, trimmed once a file passes 16 MB. Each entry records the database, the SQL, the duration, `Source` (`editor` or `gui`) and, with `[general] log_original_values`, the CSV pre-image of an edit.
 - `Queries`: saved queries as `.sql` files in folders, with a header comment for the name and keywords; `[queries] shared_dirs` adds read-only folders.
@@ -56,7 +56,7 @@ Writers take `config.LockFile` so the terminal UI and a web process running at t
 ## `internal/config`, `keymap`, `menus`, `safemode`
 
 - **`config`**: `config.toml` (`Config` and its section structs, `Defaults()`, `Load`, `validate`), `connections.toml` (`Connection`, `LoadAllConnections`, `SaveConnections`, URL parsing, `[[source]]` folders in `sources.go`), tags and colours, themes (built in, files, installed from git), the schema and writer behind the settings editors (`Schema`, `ApplyValues`, `setting_docs.go`), `Parity` (see the parity page), portable import and export of connections, paths (`ConfigDir`, `DataDir`, the legacy `tuidb` migration), the passcode, the AI settings and `LockFile`.
-- **`keymap`**: parsing of tmux-style key names (`C-d`, `M-f`), the `defaults` and `noPrefixDefaults` tables, the prefix state machine (`Machine.Feed`), user overrides with conflict reporting, and `Listing` (`webtuidb -keys`). The web has a TypeScript twin of the machine in `web/src/utils/keys.ts`.
+- **`keymap`**: parsing of tmux-style key names (`C-d`, `M-f`), the `defaults` and `noPrefixDefaults` tables, the prefix state machine (`Machine.Feed`), user overrides with conflict reporting, and `Listing` (`manydb -keys`). The web has a TypeScript twin of the machine in `web/src/utils/keys.ts`.
 - **`menus`**: the one list of context-menu entries both UIs build from, and the list of dialog pairs. `GET /api/meta` exports them.
 - **`safemode`**: the five levels (`silent`, `alert1`, `alert2`, `safe1`, `safe2`) and `Level.Gate(readOnly)`, which says whether a batch needs a confirmation and/or the database password. Both front ends call it; the web server enforces it again on `apply` and `exec`, so the browser cannot skip it.
 
@@ -139,7 +139,7 @@ Server state goes through TanStack Query; the browser stores only per-viewer con
 | `internal/plugin` | plugins from `<config dir>/plugins`: `*.toml` (an external command) and `*.js` (a goja script) |
 | `internal/sqlfmt` | the keyword-level SQL beautifier and minifier |
 | `internal/clip` | OSC 52 and system clipboard |
-| `internal/crashlog` | appends a panic, its stack and the last console lines to `~/.local/share/webtuidb/crash.log`; nothing is sent anywhere |
+| `internal/crashlog` | appends a panic, its stack and the last console lines to `~/.local/share/manydb/crash.log`; nothing is sent anywhere |
 
 ## Request flow: a commit from the web
 

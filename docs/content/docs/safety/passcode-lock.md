@@ -1,10 +1,10 @@
 ---
 title: Passcode lock
-description: Lock webtuidb with a passcode at start, after idle minutes or on demand, in the terminal and in the browser; set it with -set-passcode.
+description: Lock manydb with a passcode at start, after idle minutes or on demand, in the terminal and in the browser; set it with -set-passcode.
 weight: 30
 ---
 
-A passcode keeps someone at your unlocked computer out of webtuidb. With a passcode set, the app starts
+A passcode keeps someone at your unlocked computer out of manydb. With a passcode set, the app starts
 locked, locks itself after a number of idle minutes if you want, and locks on {{< key "C-d M-L" >}}. Nothing of
 the workspace is visible while it is locked, and your open tabs and unsent edits are still there after you
 unlock.
@@ -16,7 +16,7 @@ unlock.
 The passcode is stored as a bcrypt hash in `config.toml`, never in plain text. Make the hash with:
 
 ```sh
-webtuidb -set-passcode
+manydb -set-passcode
 ```
 
 {{< ui tui="safety-set-passcode" >}}`-set-passcode` asks twice and prints the line for `config.toml`.{{< /ui >}}
@@ -31,20 +31,20 @@ lock_after_mins = 10   # optional, add it yourself
 ```
 
 Paste them into `config.toml` (or, when the file has no `[security]` table yet, run
-`webtuidb -set-passcode >> ~/.config/webtuidb/config.toml`) and restart webtuidb.
+`manydb -set-passcode >> ~/.config/manydb/config.toml`) and restart manydb.
 
 | Message | Why |
 |---|---|
 | `set-passcode needs a terminal to read the passcode from` | standard input is not a terminal (a pipe or a script) |
 | `the passcodes differ; nothing was changed` | the two entries were not the same |
 | `the passcode must not be empty` | you pressed Enter twice |
-| ``security.passcode must be a bcrypt hash; make one with `webtuidb -set-passcode` `` | `config.toml` holds something that does not start with `$2` (a plain-text passcode, for example); webtuidb refuses to start |
+| ``security.passcode must be a bcrypt hash; make one with `manydb -set-passcode` `` | `config.toml` holds something that does not start with `$2` (a plain-text passcode, for example); manydb refuses to start |
 
 `-set-passcode` cannot be combined with other modes such as `--frontend`. To change the passcode, run it again and
 replace the line; to remove the lock, delete the `passcode` line. The settings screen does not offer
 `security.passcode` (nor `web.password`), so it cannot be changed or revealed from inside the app.
 
-Because a short passcode's bcrypt hash can be guessed offline, webtuidb sets `config.toml` to mode `0600` when a
+Because a short passcode's bcrypt hash can be guessed offline, manydb sets `config.toml` to mode `0600` when a
 passcode is in it (see [Secrets and files](../secrets-and-files/)).
 
 ## When it locks
@@ -56,13 +56,13 @@ passcode is in it (see [Secrets and files](../secrets-and-files/)).
 | Idle | no key press for `lock_after_mins` minutes (checked every 15 seconds) | no mouse move, click, key, wheel or touch for `lock_after_mins` minutes |
 | Reload | — | reloading the browser tab locks again |
 
-Without a passcode the `lock` action answers "no passcode is set: run webtuidb -set-passcode and add the line it
-prints to config.toml" in the terminal and "No passcode is set: run webtuidb -set-passcode and add the [security]
+Without a passcode the `lock` action answers "no passcode is set: run manydb -set-passcode and add the line it
+prints to config.toml" in the terminal and "No passcode is set: run manydb -set-passcode and add the [security]
 line" in the browser.
 
 ## The lock screen
 
-**Terminal:** a box "🔒 Locked" with "webtuidb is locked." and a hidden **passcode** field. The rest of the
+**Terminal:** a box "🔒 Locked" with "manydb is locked." and a hidden **passcode** field. The rest of the
 screen is blank, and no dialog can open over it.
 
 | Key | What it does |
@@ -92,7 +92,7 @@ answered; a right answer resets the count, and an address that stays quiet for 1
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `[security] passcode` | unset | bcrypt hash from `webtuidb -set-passcode`; unset means no lock |
+| `[security] passcode` | unset | bcrypt hash from `manydb -set-passcode`; unset means no lock |
 | `[security] lock_after_mins` | `0` | idle minutes before the lock screen; `0` never locks on idle. A negative value stops `config.toml` with `security.lock_after_mins must be >= 0 (0 = never)` |
 
 Rebind the `lock` action under `[keys]`; see the [configuration reference](../../configuration/).

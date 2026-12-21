@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
 	"unicode/utf16"
-	"webtuidb/internal/db"
 )
 
 func foldKey(r *http.Request) (string, error) {

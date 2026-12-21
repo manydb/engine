@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/config"
-	"webtuidb/internal/store"
+	"manydb/internal/ai"
+	"manydb/internal/config"
+	"manydb/internal/store"
 )
 
 // P2-66: a failed save in the error path is reported.

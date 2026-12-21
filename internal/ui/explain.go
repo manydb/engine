@@ -9,7 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 type explainMsg struct {

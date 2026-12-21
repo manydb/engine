@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="webtuidb: Disk spiral">
-  <title>webtuidb: Disk spiral</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="manydb: Disk spiral">
+  <title>manydb: Disk spiral</title>
   <defs>
     <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="512" y2="512"><stop offset="0" stop-color="#f1684f"/><stop offset="1" stop-color="#b73222"/></linearGradient>
     <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="90" x2="0" y2="430"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity=".62"/></linearGradient>

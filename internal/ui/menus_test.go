@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/menus"
-	"webtuidb/internal/store"
+	"manydb/internal/menus"
+	"manydb/internal/store"
 )
 
 // M14.4: the sidebar object menu is menus.SidebarObject filtered by kind and capabilities.

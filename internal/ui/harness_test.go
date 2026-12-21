@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/config"
+	"manydb/internal/ai"
+	"manydb/internal/config"
 )
 
 func aiMsg(role, content string) ai.Message { return ai.Message{Role: role, Content: content} }

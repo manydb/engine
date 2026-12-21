@@ -1,12 +1,12 @@
 ---
 title: Cassandra
-description: What webtuidb supports on Apache Cassandra, from keyspaces and driver options to partition and clustering keys, ALLOW FILTERING, counters, logged batches and CQL safe mode.
+description: What manydb supports on Apache Cassandra, from keyspaces and driver options to partition and clustering keys, ALLOW FILTERING, counters, logged batches and CQL safe mode.
 weight: 60
 ---
 
-Cassandra (`driver = "cassandra"`) uses the Apache gocql driver and CQL over the native protocol. A "database" is a **keyspace**. You can browse and edit tables, browse materialized views, list functions, aggregates and user types, create and drop keyspaces, edit a table's columns and SAI indexes, and run CQL. Cassandra has no joins, no foreign keys, no transactions and no rename, so webtuidb plans only what CQL can do. It refuses the rest with a message that says what to do instead.
+Cassandra (`driver = "cassandra"`) uses the Apache gocql driver and CQL over the native protocol. A "database" is a **keyspace**. You can browse and edit tables, browse materialized views, list functions, aggregates and user types, create and drop keyspaces, edit a table's columns and SAI indexes, and run CQL. Cassandra has no joins, no foreign keys, no transactions and no rename, so manydb plans only what CQL can do. It refuses the rest with a message that says what to do instead.
 
-{{< ui tui="engines-cassandra" web="engines-cassandra" >}}The structure of `events` in the `webtuidb` keyspace on Cassandra 5.0: `tenant` is the partition key, `ts` a clustering column in ascending order, `tenant_name` a static column. The sidebar shows materialized views, functions (aggregates are marked) and user types; the `~` counts are partition estimates.{{< /ui >}}
+{{< ui tui="engines-cassandra" web="engines-cassandra" >}}The structure of `events` in the `manydb` keyspace on Cassandra 5.0: `tenant` is the partition key, `ts` a clustering column in ascending order, `tenant_name` a static column. The sidebar shows materialized views, functions (aggregates are marked) and user types; the `~` counts are partition estimates.{{< /ui >}}
 
 ## Connecting
 
@@ -52,7 +52,7 @@ Filters must suit CQL:
 - Operators: `=`, `<`, `>`, `<=`, `>=`, `IN` and `LIKE` (`LIKE` needs an SAI or SASI index). There is no `<>`, `IS NULL`, `BETWEEN`, Contains or prefix test.
 - **Match any** (OR) with more than one filter is refused: `CQL has no OR: use one filter, or an IN filter`.
 - The **Any column** filter is refused: `CQL cannot search every column at once: pick a column for the filter`. For the same reason, search in database reports every Cassandra table as an error.
-- When no key or index covers the filter, the server wants `ALLOW FILTERING`. webtuidb adds it and runs the query again, and the result message says so: `ALLOW FILTERING was added: no key or index covers this filter, so Cassandra reads the rows and filters them server-side (slow on big tables)`.
+- When no key or index covers the filter, the server wants `ALLOW FILTERING`. manydb adds it and runs the query again, and the result message says so: `ALLOW FILTERING was added: no key or index covers this filter, so Cassandra reads the rows and filters them server-side (slow on big tables)`.
 - Filter values are converted to the column's CQL type first. A bad value fails before anything is sent: `filter on id: "x" is not a uuid`.
 
 The unfiltered count is the partition estimate. When that is 0, and for every filtered count, `SELECT COUNT(*)` runs. It reads the whole table, or every matching row.
@@ -98,7 +98,7 @@ A new table needs a partition key: mark the partition key column first, then any
 ## SQL editor
 
 - `USE ks` (quoted names keep their case, bare ones fold to lower case) reopens the session on that keyspace: `Keyspace changed`.
-- `CONSISTENCY QUORUM` is a cqlsh command the server does not know. webtuidb handles it and answers `Consistency level is now QUORUM`.
+- `CONSISTENCY QUORUM` is a cqlsh command the server does not know. manydb handles it and answers `Consistency level is now QUORUM`.
 - `BEGIN BATCH … APPLY BATCH` is one statement, even though it contains `;`.
 - Comments may be `--`, `//` or `/* */`; strings are single-quoted without backslash escapes, and `$$ … $$` is a string.
 - Server warnings are added to the result message. Explain is not available.

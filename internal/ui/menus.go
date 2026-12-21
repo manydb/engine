@@ -11,10 +11,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/menus"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/menus"
+	"manydb/internal/store"
 )
 
 // gridMenu is right click on a data tab cell: menus.Grid.

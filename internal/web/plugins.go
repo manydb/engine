@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/mcp"
+	"manydb/internal/plugin"
 	"net/http"
 	"slices"
 	"strings"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/mcp"
-	"webtuidb/internal/plugin"
 )
 
 // pluginBindings are the shortcuts of the installed plugins as keymap bindings (action "plugin:<name>").

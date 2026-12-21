@@ -17,7 +17,7 @@ import (
 	mdb "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 //go:embed shim.js

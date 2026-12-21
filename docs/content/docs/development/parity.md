@@ -1,10 +1,10 @@
 ---
 title: Terminal and web parity
-description: How webtuidb keeps the terminal UI and the web UI identical, what make parity asserts, and how to add an action, a setting, a menu entry or a dialog so both front ends get it.
+description: How manydb keeps the terminal UI and the web UI identical, what make parity asserts, and how to add an action, a setting, a menu entry or a dialog so both front ends get it.
 weight: 30
 ---
 
-webtuidb has one engine and two front ends, and the project rule is that both behave the same. The rule is enforced by tests: `make parity` fails when a key binding, a menu entry, a setting, a dialog or a capability check exists in one front end and not in the other. This page explains what the tests compare and walks through the four most common changes.
+manydb has one engine and two front ends, and the project rule is that both behave the same. The rule is enforced by tests: `make parity` fails when a key binding, a menu entry, a setting, a dialog or a capability check exists in one front end and not in the other. This page explains what the tests compare and walks through the four most common changes.
 
 {{< ui tui="development-parity-help" web="development-parity-help" >}}
 The same key binding list in both front ends, opened with {{< key "C-d ?" >}}. Rows, action names and descriptions come from one table (`internal/keymap/action.go`). The terminal lists the focused pane's section first (the sidebar here); the web dialog lists Global first.
@@ -42,8 +42,8 @@ Two maps in the test, `onlyTUI` and `onlyWeb`, can exempt an action that one UI 
 
 ### 2. Help listings: `-keys`, `/api/meta` and both help screens
 
-- `internal/web` `TestParityHelpListing`: the `keymap` that `GET /api/meta` returns (prefix and bindings, in table order) equals the engine's resolved keymap; every binding appears in the text of `webtuidb -keys` with the same action, key and description, in the same relative order, for every context; and the web `Help` component does not call `.sort(`, so it renders the meta order unchanged.
-- `internal/ui` `TestParityHelpListing`: each row of the terminal help dialog (`?`) appears, in order and with the same action, key, `-n` marker and description, in the `[context]` section of `webtuidb -keys`, and the dialog does not re-sort when no search is active.
+- `internal/web` `TestParityHelpListing`: the `keymap` that `GET /api/meta` returns (prefix and bindings, in table order) equals the engine's resolved keymap; every binding appears in the text of `manydb -keys` with the same action, key and description, in the same relative order, for every context; and the web `Help` component does not call `.sort(`, so it renders the meta order unchanged.
+- `internal/ui` `TestParityHelpListing`: each row of the terminal help dialog (`?`) appears, in order and with the same action, key, `-n` marker and description, in the `[context]` section of `manydb -keys`, and the dialog does not re-sort when no search is active.
 
 `-keys` prints, per context (`global`, `sidebar`, `grid`, `filterbar`, `structure`, `editor`, `results`, `console`), one line per binding: action padded to 26 columns, key padded to 10 (`-n ` in front of a key that needs no prefix), description.
 
@@ -113,8 +113,8 @@ Terminal first, then web, in the same change (steps from `CLAUDE.md`):
 2. **Test.** Add a test in `internal/keymap/keymap_test.go` that looks the key up (`m.Lookup(ctx, key)`, or `Machine.Feed` for a no-prefix key) and asserts the action, as `TestFilterBarAndGridFindDefaults` does. Add a conflict case if the key shadows something.
 3. **Terminal handler.** Dispatch on `"my_action"` in `internal/ui`: in the `switch` of `Workspace.action` (`workspace.go`) for workspace-wide actions, in `App.run` or `runAppAction` (`app.go`, `connections.go`) for actions that work without a workspace, or in the focused tab's or sidebar's `Action(name)` method (`tab_table.go`, `tab_query.go`, `sidebar.go`) for pane-level actions. The quoted name must appear in the source.
 4. **Web `SUPPORTED`.** Add `'my_action'` to the `SUPPORTED` set in `web/src/routes/Workspace.tsx`.
-5. **Web handler.** Either a `case 'my_action':` in the `switch` of `act.current` in `Workspace.tsx` (workspace-wide), or answer the `webtuidb:action` window event in the component that owns the behaviour: a table in `keyActions` (`web/src/components/grid/DataTab.tsx`), `acts` (`web/src/components/query/QueryTab.tsx`), the sidebar, the filter bar, the console or the assistant tab. The handler calls `preventDefault()` on the event to claim it; if nobody claims it, the workspace tells the user "nothing to do here". The focused context for the lookup comes from the nearest `data-ctx` attribute (`sidebar`, `grid`, `editor`, `results`, `structure`, `filterbar`, `console`) around the focused element, so a new pane that should have its own bindings needs a `data-ctx`.
-6. **Help listings.** Nothing to write: the TUI help dialog, `webtuidb -keys`, `GET /api/meta` and the web help all read the same table, and `make parity` proves they match. If the action should also be a toolbar button in the web, `[web] toolbar` accepts any action name (and `[general] hints` for the terminal status line).
+5. **Web handler.** Either a `case 'my_action':` in the `switch` of `act.current` in `Workspace.tsx` (workspace-wide), or answer the `manydb:action` window event in the component that owns the behaviour: a table in `keyActions` (`web/src/components/grid/DataTab.tsx`), `acts` (`web/src/components/query/QueryTab.tsx`), the sidebar, the filter bar, the console or the assistant tab. The handler calls `preventDefault()` on the event to claim it; if nobody claims it, the workspace tells the user "nothing to do here". The focused context for the lookup comes from the nearest `data-ctx` attribute (`sidebar`, `grid`, `editor`, `results`, `structure`, `filterbar`, `console`) around the focused element, so a new pane that should have its own bindings needs a `data-ctx`.
+6. **Help listings.** Nothing to write: the TUI help dialog, `manydb -keys`, `GET /api/meta` and the web help all read the same table, and `make parity` proves they match. If the action should also be a toolbar button in the web, `[web] toolbar` accepts any action name (and `[general] hints` for the terminal status line).
 7. **If it cannot work in one UI,** say so in the description, pick the closest key for that UI, and explain in the commit; do not leave the action out of one UI silently.
 8. **Docs.** Regenerate `docs/data/keymap.json` (`docs/tools/export-meta.sh`, see [Documentation]({{< relref "documentation" >}})) so the shortcuts table is current, then run `make parity` and `go test ./internal/keymap`.
 

@@ -13,7 +13,7 @@ func TestRevealOnlyFromLoopback(t *testing.T) {
 	req.RemoteAddr = "203.0.113.9:5555"
 	_, err := e.s.reveal(req)
 	ae, ok := err.(*apiErr)
-	if !ok || ae.Code != 403 || ae.Msg != "reveal works only on the machine running webtuidb" {
+	if !ok || ae.Code != 403 || ae.Msg != "reveal works only on the machine running manydb" {
 		t.Fatalf("err = %v", err)
 	}
 }

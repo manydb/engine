@@ -5,8 +5,8 @@
 #
 # Options
 #   -o FILE        output PNG (required). The plain-text screen is printed to stdout so you can check it.
-#   -c NAME        connection to open at start (passed as the argument to webtuidb); omit for the connection list
-#   -a ARGS        extra arguments for webtuidb, one string (e.g. -a "-keys")
+#   -c NAME        connection to open at start (passed as the argument to manydb); omit for the connection list
+#   -a ARGS        extra arguments for manydb, one string (e.g. -a "-keys")
 #   -s COLSxROWS   terminal size (default 150x42)
 #   -b SECONDS     wait after start before the first key (default 2)
 #   -d SECONDS     wait between keys (default 0.4)
@@ -37,10 +37,10 @@ set -s escape-time 0
 set -g history-limit 0
 set -g mouse off
 TMUX
-cmd="$WEBTUIDB_BIN $extra"
+cmd="$MANYDB_BIN $extra"
 [ -n "$conn" ] && cmd="$cmd \"$conn\""
 TERM=xterm-256color COLORTERM=truecolor LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
-  command tmux -L "$sock" -f "$conf" new-session -d -s shot -x "$cols" -y "$rows" -- sh -c "$cmd; rc=\$?; echo; echo \"[webtuidb exited with \$rc]\"; sleep 600"
+  command tmux -L "$sock" -f "$conf" new-session -d -s shot -x "$cols" -y "$rows" -- sh -c "$cmd; rc=\$?; echo; echo \"[manydb exited with \$rc]\"; sleep 600"
 cleanup() { [ $keep = 1 ] || command tmux -L "$sock" kill-server 2>/dev/null || true; rm -f "$conf"; }
 trap cleanup EXIT
 sleep "$boot"

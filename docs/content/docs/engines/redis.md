@@ -1,10 +1,10 @@
 ---
 title: Redis
-description: What webtuidb supports on Redis, from db indexes, TLS and ACL users to keys as tables, folders by colon, stream paging, list deletes, MULTI/EXEC under WATCH and bounded replies.
+description: What manydb supports on Redis, from db indexes, TLS and ACL users to keys as tables, folders by colon, stream paging, list deletes, MULTI/EXEC under WATCH and bounded replies.
 weight: 80
 ---
 
-Redis (`driver = "redis"`) uses go-redis. In webtuidb every **key is a table**. The sidebar lists keys, folded into folders at each `:`. Opening a key shows its elements as rows whose columns depend on the key's type, and your edits become Redis commands that run in one `MULTI`/`EXEC`. The "database" is the **db index**. The SQL editor takes Redis commands, one per statement.
+Redis (`driver = "redis"`) uses go-redis. In manydb every **key is a table**. The sidebar lists keys, folded into folders at each `:`. Opening a key shows its elements as rows whose columns depend on the key's type, and your edits become Redis commands that run in one `MULTI`/`EXEC`. The "database" is the **db index**. The SQL editor takes Redis commands, one per statement.
 
 {{< ui tui="engines-redis" web="engines-redis" >}}The hash `shop:product:1`, opened from the folders `shop` › `product`. A hash has the columns `field` and `value`; the sidebar shows each key's type and, for keys that expire, the time left (`ttl 25207s`).{{< /ui >}}
 
@@ -17,7 +17,7 @@ Redis (`driver = "redis"`) uses go-redis. In webtuidb every **key is a table**. 
 | `password` | — | `AUTH` password. |
 | `database` | `0` | The db index, a number. Anything else fails with `redis database must be a db index, got "x"`. |
 | `ssl_mode`, `ssl_ca`, `ssl_cert`, `ssl_key` | plain text | See below. |
-| `bootstrap` | — | Commands sent on every new connection (`CLIENT SETNAME webtuidb`). |
+| `bootstrap` | — | Commands sent on every new connection (`CLIENT SETNAME manydb`). |
 | `read_only` | off | Checked by the web UI only; see the [capability matrix](../capabilities/#safety-and-transport). |
 | `encoding`, `options` | — | Not used. |
 
@@ -55,7 +55,7 @@ Other types (`vectorset`, module types) fail with `unsupported redis type "x"`. 
 
 - Lists and sorted sets page by position (`LRANGE start stop`).
 - Hashes and sets have no stable positions: each page scans from the start and skips what came before. A page cannot start deeper than 100,000 elements (`offset 200000 is too deep for a hash key (at most 100000): its elements have no stable positions, filter instead`).
-- Streams page by entry ID. webtuidb remembers where the last pages started and ended, so the next page continues with `XRANGE key (lastid + COUNT n` instead of reading from the head again. The marks are dropped when the stream's first entry or (Redis 7) its max-deleted ID changes.
+- Streams page by entry ID. manydb remembers where the last pages started and ended, so the next page continues with `XRANGE key (lastid + COUNT n` instead of reading from the head again. The marks are dropped when the stream's first entry or (Redis 7) its max-deleted ID changes.
 - Filters and sorts are applied in memory, on at most 100,000 elements of the key (the result is marked truncated beyond that). Supported operators: `=`, `<>`, `LIKE` (`%` and `_`), Contains, Not contains, Has prefix and Has suffix, all case-sensitive. Raw filters are refused (`raw filters are not supported for redis`), and so are the other operators the filter bar lists (`filter operator "<" is not supported for redis`). A sort compares numbers as numbers and anything else as text.
 - The count is exact: `HLEN`, `LLEN`, `SCARD`, `ZCARD` or `XLEN`, 1 for a string, or the number of filtered elements.
 

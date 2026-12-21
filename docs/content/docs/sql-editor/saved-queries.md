@@ -42,7 +42,7 @@ ORDER BY 1;
 Only the leading `-- name:` and `-- keywords:` lines are headers (any order, any case); other comments,
 like the `-- barchart` line above, are part of the query.
 
-Files live under `~/.local/share/webtuidb/queries/` (under `$XDG_DATA_HOME` when set). A query named
+Files live under `~/.local/share/manydb/queries/` (under `$XDG_DATA_HOME` when set). A query named
 "Monthly revenue" in the folder `reports` is `queries/reports/Monthly_revenue.sql`: characters other than
 letters, digits, `.`, `_` and `-` become `_` in the file name. You can add, edit and remove files there
 by hand; both UIs read the folder each time they list it.

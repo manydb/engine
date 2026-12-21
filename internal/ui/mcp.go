@@ -11,7 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/mcp"
+	"manydb/internal/mcp"
 )
 
 // mcpAddr is where the MCP listener binds: [mcp] listen, else 127.0.0.1:port.

@@ -1,8 +1,8 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
-	"webtuidb/internal/db"
 )
 
 func (ss *session) userAdmin() (db.UserAdmin, error) {

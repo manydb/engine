@@ -1,11 +1,22 @@
 version: 2
-project_name: webtuidb
+project_name: manydb
 
 before:
   hooks:
     - make web # the web app is embedded into the binary
 
 builds:
+  - id: manydb
+    main: .
+    binary: manydb
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags: ["-s -w -X main.Version={{.Version}}"]
+
+  # The program was called webtuidb before. Installed copies of that name update themselves from an
+  # archive called webtuidb_<version>_<os>_<arch> holding a binary called webtuidb, so one is still
+  # published: it is this same program, and from then on it updates from the manydb archives.
   - id: webtuidb
     main: .
     binary: webtuidb
@@ -15,12 +26,21 @@ builds:
     ldflags: ["-s -w -X main.Version={{.Version}}"]
 
 archives:
-  - formats: [tar.gz]
+  - id: webtuidb
+    ids: [webtuidb]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "webtuidb_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+  - id: manydb
+    ids: [manydb]
+    formats: [tar.gz]
     format_overrides:
       - goos: windows
         formats: [zip]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files: [README.md, man/webtuidb.1]
+    files: [README.md, man/manydb.1]
 
 checksum:
   name_template: checksums.txt

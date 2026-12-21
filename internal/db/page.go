@@ -13,7 +13,7 @@ type Pinner interface {
 }
 
 // PageStatement wraps a plain read-only SELECT/WITH so one page can be fetched without re-running a
-// doubled LIMIT: SELECT * FROM (<stmt>) AS webtuidb_page LIMIT n OFFSET m. It reports false for anything
+// doubled LIMIT: SELECT * FROM (<stmt>) AS manydb_page LIMIT n OFFSET m. It reports false for anything
 // else (several statements, a LIMIT/OFFSET/FETCH/INTO/FOR or top-level ORDER BY present, other verbs, unknown dialect);
 // the caller then falls back to the doubled limit.
 // shortcut: the subquery re-runs the statement per page (no server cursor), upgrade with Pin + a cursor.
@@ -45,5 +45,12 @@ func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 		return "", false
 	}
 	body := parts[0].Text
-	return fmt.Sprintf("SELECT * FROM (%s\n) AS %s LIMIT %d OFFSET %d", body, d.Quote("webtuidb_page"), limit, offset), true
+	as := "AS "
+	if d.BareAlias {
+		as = ""
+	}
+	if d.Page != nil {
+		return fmt.Sprintf("SELECT * FROM (%s\n) %s%s%s", body, as, d.Quote("manydb_page"), d.Page(limit, offset, false)), true
+	}
+	return fmt.Sprintf("SELECT * FROM (%s\n) %s%s LIMIT %d OFFSET %d", body, as, d.Quote("manydb_page"), limit, offset), true
 }

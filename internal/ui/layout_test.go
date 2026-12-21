@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM15TogglePanels(t *testing.T) {

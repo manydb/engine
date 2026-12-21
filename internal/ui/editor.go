@@ -13,7 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 type pos struct{ row, col int }

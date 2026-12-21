@@ -1,4 +1,4 @@
-# webtuidb
+# manydb
 
 One Go engine (`internal/db`, `internal/store`, `internal/config`, `internal/safemode`) with two
 front ends: the terminal UI (`internal/ui`, Bubble Tea) and the web UI (`web/`, served by
@@ -16,7 +16,7 @@ change **both** the terminal UI and the web UI in the same pass, even if only on
 - **Web UI:** the same action, same key, same prefix behaviour. `GET /api/meta` returns the resolved
   keymap (`keymap.prefix`, `keymap.bindings`), and `web/src/utils/keys.ts` runs the same state machine.
   Global actions are the `switch` in `act.current` in `web/src/routes/Workspace.tsx`; tab-level ones are
-  answered by the active tab through the `webtuidb:action` window event (`keyActions` in
+  answered by the active tab through the `manydb:action` window event (`keyActions` in
   `web/src/components/DataTab.tsx`, `acts` in `web/src/components/QueryTab.tsx`, the sidebar and filter bar). Every action
   the web implements must be in `SUPPORTED` in `Workspace.tsx`, or the help screen greys it out. The
   focused context comes from the nearest `data-ctx` attribute.
@@ -28,6 +28,6 @@ change **both** the terminal UI and the web UI in the same pass, even if only on
 ## Dev
 
 - `make web` builds the web app into `internal/web/dist`; `go build` embeds it.
-- `web/` dev: `npm run dev` proxies `/api` to `127.0.0.1:7788` (override with `WEBTUIDB_API`). The
+- `web/` dev: `npm run dev` proxies `/api` to `127.0.0.1:7788` (override with `MANYDB_API`). The
   proxy must keep `changeOrigin: false` because the server checks `Origin` against `Host`.
 - Design rules for the web UI are in `web/DESIGN.md`.

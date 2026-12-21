@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // chartLines draws the result as text bars scaled to the pane width.

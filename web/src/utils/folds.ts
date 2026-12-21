@@ -11,7 +11,7 @@ export function foldedIndexes(hashes: string[], stmts: string[]): number[] {
   const want = new Set(hashes)
   return stmts.flatMap((t, i) => (want.has(stmtHash(t)) ? [i] : []))
 }
-const lsKey = (key: string) => 'webtuidb-folds:' + key
+const lsKey = (key: string) => 'manydb-folds:' + key
 export function loadHashes(key: string): string[] | null {
   try { const v = JSON.parse(localStorage.getItem(lsKey(key)) ?? 'null'); return Array.isArray(v) ? v : null } catch { return null }
 }

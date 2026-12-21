@@ -1,16 +1,16 @@
 ---
 title: First connection
-description: Start webtuidb, save a connection or paste a URL, connect, and read the workspace that opens.
+description: Start manydb, save a connection or paste a URL, connect, and read the workspace that opens.
 weight: 20
 ---
 
 ## The connection list
 
-Run `webtuidb` with no arguments. The terminal opens the connection list: engine cards across the top filter the list, the table shows every saved connection with its driver, host, last-connected time and tag, and the quick-start panel on the right lists the keys that matter now.
+Run `manydb` with no arguments. The terminal opens the connection list: engine cards across the top filter the list, the table shows every saved connection with its driver, host, last-connected time and tag, and the quick-start panel on the right lists the keys that matter now.
 
 {{< ui tui="connections-list" web="connections-list" >}}The connection list in the terminal and the start page in the browser.{{< /ui >}}
 
-In the browser (`webtuidb --frontend --open`, see [Serving the web UI](../../web-ui/serving/)) the same list is the start page: a paste-a-URL field, one button per engine, and your connections grouped the same way.
+In the browser (`manydb --frontend --open`, see [Serving the web UI](../../web-ui/serving/)) the same list is the start page: a paste-a-URL field, one button per engine, and your connections grouped the same way.
 
 ## Adding a connection
 
@@ -25,10 +25,10 @@ Every field, including `password_cmd` (run a command instead of storing the pass
 If you already have a URL, press {{< key "i" >}} in the terminal or paste it into the field at the top of the start page. You can also pass it on the command line:
 
 ```bash
-webtuidb 'postgresql://user:pw@host/db?name=Prod&env=production'
+manydb 'postgresql://user:pw@host/db?name=Prod&env=production'
 ```
 
-`name=` becomes the connection name and `env=` its tag. A saved connection can be opened directly by name: `webtuidb pg-local`.
+`name=` becomes the connection name and `env=` its tag. A saved connection can be opened directly by name: `manydb pg-local`.
 
 {{< ui tui="connections-import-url" web="connections-import-url" >}}Importing a URL.{{< /ui >}}
 

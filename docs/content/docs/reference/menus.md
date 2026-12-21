@@ -1,6 +1,6 @@
 ---
 title: Context menus
-description: Every context menu in webtuidb, in the terminal and in the browser, with each entry in order, when it is shown and which UI has it.
+description: Every context menu in manydb, in the terminal and in the browser, with each entry in order, when it is shown and which UI has it.
 weight: 30
 ---
 

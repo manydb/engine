@@ -28,8 +28,8 @@ export function AssistantTab({ sid, onRun, notify }: { sid: string; onRun: (sql:
   const meta = useQuery({ queryKey: ['meta'], queryFn: () => api<Meta>('GET', '/meta'), staleTime: Infinity }).data
   const [models, setModels] = useState<string[]>([])
   const [provider, setProvider] = useState('') // "" = the default provider; the others are [ai.providers.<name>]
-  const [model, setModelState] = useState(() => { try { return localStorage.getItem('webtuidb-ai-model') ?? '' } catch { return '' } })
-  const setModel = (m: string) => { setModelState(m); try { localStorage.setItem('webtuidb-ai-model', m) } catch { /* private mode */ } }
+  const [model, setModelState] = useState(() => { try { return localStorage.getItem('manydb-ai-model') ?? '' } catch { return '' } })
+  const setModel = (m: string) => { setModelState(m); try { localStorage.setItem('manydb-ai-model', m) } catch { /* private mode */ } }
   const loadModels = async () => { try { setModels((await api<{ models: string[] }>('GET', '/assistant/models' + (provider ? `?provider=${encodeURIComponent(provider)}` : ''))).models) } catch (e) { setErr(msg(e)) } }
   const pick = (v: string) => { setProvider(v); setModels([]); setModel('') } // a model name belongs to its provider
   const ctrl = useRef<AbortController | null>(null)
@@ -64,8 +64,8 @@ export function AssistantTab({ sid, onRun, notify }: { sid: string; onRun: (sql:
       const a = (e as CustomEvent).detail.action
       if (a === 'assistant_new') { e.preventDefault(); acts.current.newChat() } else if (a === 'assistant_clear') { e.preventDefault(); acts.current.clearChat() } else if (a === 'assistant_history') { e.preventDefault(); acts.current.openHist() }
     }
-    window.addEventListener('webtuidb:action', h)
-    return () => window.removeEventListener('webtuidb:action', h)
+    window.addEventListener('manydb:action', h)
+    return () => window.removeEventListener('manydb:action', h)
   }, [])
   useEffect(() => { end.current?.scrollIntoView?.({ block: 'end' }) }, [msgs.length, busy])
   useEffect(() => () => ctrl.current?.abort(), [])

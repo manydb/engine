@@ -12,7 +12,7 @@ The connection list is the first thing you see: in the terminal it is the welcom
 
 | | Terminal | Web |
 |---|---|---|
-| At start | `webtuidb` with no argument | the URL `webtuidb --frontend` prints |
+| At start | `manydb` with no argument | the URL `manydb --frontend` prints |
 | From a workspace | {{< key `C-d \` >}} (`workspaces`), then **‹ connection list ›** | {{< key `C-d \` >}} or the connection name in the top bar, then **All connections** |
 | Back to the open workspace | {{< key "Tab" >}} | **Resume** on the connection's row |
 
@@ -133,7 +133,7 @@ The terminal shows the driver's error in a **Connection failed** dialog instead;
 | driver | by driver name |
 | recent | most recently connected first; never-connected last |
 
-Sorting applies inside each group; the groups themselves stay in path order. Ties fall back to the name. The terminal opens the picker with {{< key "s" >}} (the current order is marked `•`) or **Sort by…** in the connection menu; the web uses the **Sort by** dropdown or **Sort by…** in the row menu. Your pick is remembered in `~/.local/share/webtuidb/state.json` and shared by both UIs; until you pick one, `[general] connection_sort` decides.
+Sorting applies inside each group; the groups themselves stay in path order. Ties fall back to the name. The terminal opens the picker with {{< key "s" >}} (the current order is marked `•`) or **Sort by…** in the connection menu; the web uses the **Sort by** dropdown or **Sort by…** in the row menu. Your pick is remembered in `~/.local/share/manydb/state.json` and shared by both UIs; until you pick one, `[general] connection_sort` decides.
 
 ## The connection menu
 

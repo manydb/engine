@@ -48,7 +48,7 @@ let vimEx = false
 function defineVimEx() {
   if (vimEx) return
   vimEx = true
-  const go = (name: string) => window.dispatchEvent(new CustomEvent('webtuidb:vim-ex', { detail: { name } }))
+  const go = (name: string) => window.dispatchEvent(new CustomEvent('manydb:vim-ex', { detail: { name } }))
   Vim.defineEx('write', 'w', () => go('w'))
   Vim.defineEx('wq', undefined, () => go('wq'))
   Vim.defineEx('xit', 'x', () => go('wq'))
@@ -58,24 +58,31 @@ function defineVimEx() {
 const flag = (k: string) => { try { return localStorage.getItem(k) === '1' } catch { return false } }
 const setFlag = (k: string, v: boolean) => { try { localStorage.setItem(k, v ? '1' : '0') } catch { /* private mode */ } }
 
+// the modifier of the run keys, by its name on this machine's keyboard (the symbols ⌘ and ⇧ are not in the mono face and came out too small to read)
+const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl'
+
+// the text of a result tab: the statement on one line, without the comments in front of it (a chart directive or a
+// note is not what tells two results apart)
+const tabText = (stmt: string) => { const code = stmt.replace(/^(?:\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))+/, '').trim(); return (code || stmt).replace(/\s+/g, ' ') }
+
 export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tabKey, savedName, onText, onCancel, onDirty, onTx, onClose, onSaved }: { sid: string; info: SessionInfo; meta: Meta; initial: string; tabKey: string; notify: (m: string) => void; shown?: boolean; autorun?: boolean; savedName?: string; onText?: (t: string) => void; onCancel?: () => void; onDirty?: (dirty: boolean) => void; onTx?: (open: boolean) => void; onClose?: () => void; onSaved?: (name: string) => void }) {
-  const [vimOn, setVimOn] = useState(() => flag('webtuidb-vim'))
-  const [invis, setInvis] = useState(() => flag('webtuidb-invisibles'))
+  const [vimOn, setVimOn] = useState(() => flag('manydb-vim'))
+  const [invis, setInvis] = useState(() => flag('manydb-invisibles'))
   const ed = meta.config.editor
-  const [edH, setEdH] = useState(() => { try { return Math.max(80, Math.min(900, Number(localStorage.getItem('webtuidb-editor-h')) || 220)) } catch { return 220 } })
+  const [edH, setEdH] = useState(() => { try { return Math.max(80, Math.min(900, Number(localStorage.getItem('manydb-editor-h')) || 220)) } catch { return 220 } })
   const dragH = (e: React.MouseEvent) => {
     e.preventDefault()
     const y0 = e.clientY, h0 = edH
     let h = h0
     const move = (m: MouseEvent) => { h = Math.max(80, Math.min(900, h0 + m.clientY - y0)); setEdH(h) }
     const off = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); dragOff.current = null }
-    const up = () => { off(); try { localStorage.setItem('webtuidb-editor-h', String(h)) } catch { /* private mode */ } }
+    const up = () => { off(); try { localStorage.setItem('manydb-editor-h', String(h)) } catch { /* private mode */ } }
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
     dragOff.current = off
   }
   const dragOff = useRef<(() => void) | null>(null) // a tab closed mid-drag takes its window listeners with it
   useEffect(() => () => dragOff.current?.(), [])
-  const [wrap, setWrap] = useState(() => { try { const v = localStorage.getItem('webtuidb-wrap'); return v === null ? !!ed.Wrap : v === '1' } catch { return !!ed.Wrap } })
+  const [wrap, setWrap] = useState(() => { try { const v = localStorage.getItem('manydb-wrap'); return v === null ? !!ed.Wrap : v === '1' } catch { return !!ed.Wrap } })
   const [text, setTextState] = useState(initial)
   const setText = (t: string) => { setTextState(t); onText?.(t) }
   const [showRes, setShowRes] = useState(true)
@@ -102,8 +109,8 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
   const savedAs = useRef(savedName ?? '') // the saved query this tab writes to: [editor] auto_save_queries saves on every change
   const lastSaved = useRef(initial)
   const [chart, setChart] = useState(false)
-  const [syntax, setSyntaxState] = useState(() => { try { return localStorage.getItem('webtuidb-mongo-syntax') === 'command' ? 'command' : 'shell' } catch { return 'shell' } }) // Mongo: shell JavaScript or a command document
-  const setSyntax = (v: string) => { setSyntaxState(v); try { localStorage.setItem('webtuidb-mongo-syntax', v) } catch { /* private mode */ } }
+  const [syntax, setSyntaxState] = useState(() => { try { return localStorage.getItem('manydb-mongo-syntax') === 'command' ? 'command' : 'shell' } catch { return 'shell' } }) // Mongo: shell JavaScript or a command document
+  const setSyntax = (v: string) => { setSyntaxState(v); try { localStorage.setItem('manydb-mongo-syntax', v) } catch { /* private mode */ } }
   const [slow, setSlow] = useState(false) // the query ran past [general] query_timeout_secs: keep waiting or cancel
   const [slowTick, setSlowTick] = useState(0)
   const timeoutSecs = Number(meta.config.general.QueryTimeoutSecs) || 0
@@ -277,7 +284,7 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
     const acts: Record<string, () => void> = {
       run_current: () => run(false), run_all: () => run(true), cancel_query: cancel, explain: explainNow, pin_connection: () => (info.pinnable ? togglePin() : notify(`${info.driver} cannot pin a connection to a tab`)),
       toggle_results: () => setShowRes((v) => !v),
-      wrap_lines: () => { setFlag('webtuidb-wrap', !wrap); setWrap(!wrap) },
+      wrap_lines: () => { setFlag('manydb-wrap', !wrap); setWrap(!wrap) },
       cleanup_variables: () => { delete savedVars[sid]; notify('Forgot the remembered variables') },
       toggle_comment: () => view.current && toggleComment(view.current), block_comment: () => view.current && toggleBlockComment(view.current),
       upper_case: () => mapSel((t) => t.toUpperCase()), lower_case: () => mapSel((t) => t.toLowerCase()),
@@ -295,12 +302,12 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
       // select_next_occurrence ADDS a caret (CodeMirror keeps the earlier ranges; allowMultipleSelections is on in ext below), unlike the terminal's single jumping cursor
       select_next_occurrence: () => view.current && selectNextOccurrence(view.current), select_all_occurrences: () => view.current && selectSelectionMatches(view.current),
       select_word: selectWord, select_all: () => { const v = view.current; if (v) { v.focus(); selectAll(v) } },
-      vim_mode: () => { setFlag('webtuidb-vim', !vimOn); setVimOn(!vimOn); notify(`Vim keys ${vimOn ? 'off' : 'on'}`) },
+      vim_mode: () => { setFlag('manydb-vim', !vimOn); setVimOn(!vimOn); notify(`Vim keys ${vimOn ? 'off' : 'on'}`) },
       fold: foldStatement,
       split_down: toggleSecond, block_select: toggleBlock,
       find_next: () => (contextOf() === 'results' && find ? stepRes(1) : stepFind(findNext)), find_prev: () => (contextOf() === 'results' && find ? stepRes(-1) : stepFind(findPrevious)),
       ...(second !== null ? { next_pane: () => focusPane(1 - pane), prev_pane: () => focusPane(1 - pane) } : {}),
-      invisibles: () => { setFlag('webtuidb-invisibles', !invis); setInvis(!invis) },
+      invisibles: () => { setFlag('manydb-invisibles', !invis); setInvis(!invis) },
     }
     const h = (e: Event) => { if (e.defaultPrevented) return; const a = (e as CustomEvent).detail.action; const f = acts[a] ?? (canEdit && contextOf() === 'results' ? resActs[a] : undefined); if (f) { e.preventDefault(); f() } }
     // plugin output of type sql lands in the editor of the visible query tab
@@ -310,12 +317,12 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
       const n = (e as CustomEvent).detail.name as string
       if (n === 'w' || n === 'wq') { if (!(await writeQuery())) return }
       if (n === 'q' && text !== lastSaved.current) return notify('No write since the last change (add ! to override)')
-      if (n === 'q' || n === 'q!' || n === 'wq') { if (onClose) onClose(); else window.dispatchEvent(new CustomEvent('webtuidb:global', { detail: { action: 'close_tab' } })) }
+      if (n === 'q' || n === 'q!' || n === 'wq') { if (onClose) onClose(); else window.dispatchEvent(new CustomEvent('manydb:global', { detail: { action: 'close_tab' } })) }
     }
-    window.addEventListener('webtuidb:action', h)
-    window.addEventListener('webtuidb:insert', ins)
-    window.addEventListener('webtuidb:vim-ex', vx)
-    return () => { window.removeEventListener('webtuidb:action', h); window.removeEventListener('webtuidb:insert', ins); window.removeEventListener('webtuidb:vim-ex', vx) }
+    window.addEventListener('manydb:action', h)
+    window.addEventListener('manydb:insert', ins)
+    window.addEventListener('manydb:vim-ex', vx)
+    return () => { window.removeEventListener('manydb:action', h); window.removeEventListener('manydb:insert', ins); window.removeEventListener('manydb:vim-ex', vx) }
   })
 
   const selectWord = () => { // alt+D: the word under each caret
@@ -728,8 +735,8 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
       <div className={`relative border-b border-rule ${second === null && pane === 0 ? '' : ''}`} data-ctx="editor" onFocusCapture={() => { if (views.current[0]) { view.current = views.current[0]; setPane(0) } }}>
         <CodeMirror value={text} height={second === null ? `${edH}px` : `${Math.max(100, Math.round(edH * 0.64))}px`} theme={cmTheme} extensions={ext} onChange={(t) => { setText(t); syncFolds() }} onCreateEditor={(v) => { views.current[0] = v; view.current = v; restoreFolds(v) }} basicSetup={setup} />
         {second === null && <div role="separator" aria-orientation="horizontal" aria-label="Resize the editor" aria-valuenow={edH} aria-valuemin={80} aria-valuemax={900} tabIndex={0} title="Drag to resize the editor (or focus it and use the up and down arrows)"
-          onKeyDown={(e) => { if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return; e.preventDefault(); e.stopPropagation(); const h = Math.max(80, Math.min(900, edH + (e.key === 'ArrowDown' ? 20 : -20))); setEdH(h); try { localStorage.setItem('webtuidb-editor-h', String(h)) } catch { /* private mode */ } }}
-          className="absolute left-0 right-0 -bottom-[3px] h-[6px] z-[3] cursor-row-resize hover:bg-accent/40 active:bg-accent/60" onMouseDown={dragH} onDoubleClick={() => { setEdH(220); try { localStorage.removeItem('webtuidb-editor-h') } catch { /* private mode */ } }} />}
+          onKeyDown={(e) => { if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return; e.preventDefault(); e.stopPropagation(); const h = Math.max(80, Math.min(900, edH + (e.key === 'ArrowDown' ? 20 : -20))); setEdH(h); try { localStorage.setItem('manydb-editor-h', String(h)) } catch { /* private mode */ } }}
+          className="absolute left-0 right-0 -bottom-[3px] h-[6px] z-[3] cursor-row-resize hover:bg-accent/40 active:bg-accent/60" onMouseDown={dragH} onDoubleClick={() => { setEdH(220); try { localStorage.removeItem('manydb-editor-h') } catch { /* private mode */ } }} />}
       </div>
       {second !== null && (
         <div className="border-b border-rule" data-ctx="editor" onFocusCapture={() => { if (views.current[1]) { view.current = views.current[1]; setPane(1) } }}>
@@ -737,13 +744,16 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
         </div>
       )}
       {showRes && <>
-      <div role="tablist" aria-label="Results" className="flex h-8 text-[12px] border-b border-rule overflow-x-auto [scrollbar-width:none] bg-canvas font-mono">
+      {/* the result tabs scroll on their own; the actions beside them never leave the row */}
+      <div className="flex h-8 text-[12px] border-b border-rule bg-canvas font-mono">
+      <div role="tablist" aria-label="Results" className="flex flex-1 min-w-0 overflow-x-auto [scrollbar-width:none]">
         {results.map((r, i) => (
           <div key={i} role="tab" id={`${uid}-tab-${i}`} aria-controls={`${uid}-panel`} aria-selected={i === active} tabIndex={i === active ? 0 : -1} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActive(i) } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const n = (i + (e.key === 'ArrowRight' ? 1 : results.length - 1)) % results.length; setActive(n); (e.currentTarget.parentElement?.children[n] as HTMLElement | undefined)?.focus() } }} className={`flex items-center gap-1.5 pl-3 pr-2.5 cursor-pointer whitespace-nowrap border-r border-rule ${i === active ? 'text-ink bg-panel shadow-[inset_0_-2px_0_var(--accent)]' : 'text-ink-2 hover:text-ink hover:bg-panel'}`} onClick={() => setActive(i)} title={r.stmt}>
-            <span role="img" className={r.error ? 'text-del' : 'text-new'} aria-label={r.error ? 'failed' : 'ok'}>{r.error ? '✗' : '✓'}</span>{pendCount(pends[r.resultId ?? '']) > 0 && <span className="text-edit" title="Pending changes">●</span>}{r.pinned && <span className="text-accent text-[10px]" title="Pinned: stays when you run again">pin</span>}<span className="text-ink-3">{i + 1}</span><span className="max-w-[28ch] truncate">{r.label ?? r.stmt.replace(/\s+/g, ' ')}</span>
+            <span role="img" className={r.error ? 'text-del' : 'text-new'} aria-label={r.error ? 'failed' : 'ok'}>{r.error ? '✗' : '✓'}</span>{pendCount(pends[r.resultId ?? '']) > 0 && <span className="text-edit" title="Pending changes">●</span>}{r.pinned && <span className="text-accent text-[10px]" title="Pinned: stays when you run again">pin</span>}<span className="text-ink-3">{i + 1}</span><span className="max-w-[28ch] truncate">{r.label ?? tabText(r.stmt)}</span>
           </div>
         ))}
-        {results.length > 0 && <span className="flex-1 min-w-[6px]" />}
+      </div>
+      <div className="flex flex-none items-center max-w-[70%] overflow-x-auto [scrollbar-width:none] pl-1.5 border-l border-rule empty:hidden">
         {cur && <button className={`btn-ghost self-center ${cur.pinned ? 'btn-on' : ''}`} aria-pressed={!!cur.pinned} title="A pinned result tab stays when you run again" onClick={() => setResults((all) => all.map((x, i) => (i === active ? { ...x, pinned: !x.pinned } : x)))}>{cur.pinned ? 'Unpin result' : 'Pin result'}</button>}
         {canEdit && !chart && !msgView && <>
           <button className="btn-ghost" onClick={addRow}>Add row</button>
@@ -760,10 +770,11 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
         {cur?.hasRows && !cur.error && <button className={`btn-ghost ${chart ? 'btn-on' : ''}`} aria-pressed={chart} onClick={() => setChart(!chart)}>Chart</button>}
         {results.some((r) => r.hasRows && !r.error) && <button className="btn-ghost" onClick={exportAll} title="One CSV file per result tab">Export all tabs</button>}
       </div>
+      </div>
       {error && <div className="px-3 py-2.5 text-[12.5px] text-del border-b border-rule bg-[color-mix(in_srgb,var(--del)_8%,transparent)]" role="alert">{error}</div>}
       {!results.length && !running && !error && <div className="px-8 py-10 max-w-[52ch] text-ink-2 text-[14px] leading-normal font-sans">
         <p className="m-0">Type a statement and run it. The results show here, one tab per statement.</p>
-        <p className="mt-3 mb-0 flex flex-wrap gap-x-4 gap-y-1.5 text-[12.5px] font-mono"><span><kbd>⌘</kbd> <kbd>Enter</kbd> run at the cursor</span><span><kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>Enter</kbd> run all</span><span><kbd>Tab</kbd> complete</span></p>
+        <p className="mt-3 mb-0 flex flex-wrap gap-x-4 gap-y-1.5 text-[12.5px] font-mono"><span><kbd>{MOD}</kbd> <kbd>Enter</kbd> run at the cursor</span><span><kbd>{MOD}</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd> run all</span><span><kbd>Tab</kbd> complete</span></p>
       </div>}
       {running && <><div className="relative h-[2px] -mb-[2px] z-[4] overflow-hidden bg-[color-mix(in_srgb,var(--accent)_20%,transparent)] after:absolute after:inset-0 after:w-[40%] after:bg-accent after:animate-slide motion-reduce:after:animate-none motion-reduce:after:w-full motion-reduce:after:opacity-60" role="progressbar" aria-label="Running" /><div className="p-2.5 text-[12.5px] text-ink-2">Running…</div></>}
       {cur && <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-tab-${active}`} className="contents">{resultsView()}</div>}

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/diagram"
+	"manydb/internal/db"
+	"manydb/internal/diagram"
 )
 
 func TestM3ColorHeadersTintsOnlyHeaderRows(t *testing.T) {

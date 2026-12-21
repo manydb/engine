@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 type ChatMessage struct {

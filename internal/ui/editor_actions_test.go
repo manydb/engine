@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM2BeautifyChangesEditor(t *testing.T) {

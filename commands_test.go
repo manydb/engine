@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestMaskSecrets(t *testing.T) {
@@ -36,7 +36,7 @@ func TestBugReport(t *testing.T) {
 	os.WriteFile(p, []byte("[web]\npassword = \"pw\"\n"), 0o600)
 	var b strings.Builder
 	bugReport(&b, "v9", p)
-	if !strings.Contains(b.String(), "webtuidb v9") || strings.Contains(b.String(), "\"pw\"") || !strings.Contains(b.String(), "***") {
+	if !strings.Contains(b.String(), "manydb v9") || strings.Contains(b.String(), "\"pw\"") || !strings.Contains(b.String(), "***") {
 		t.Fatal(b.String())
 	}
 }
@@ -138,13 +138,13 @@ func TestReleaseOwnerMatchesREADME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`brew install[^\n]*?([\w-]+)/tap/webtuidb`).FindSubmatch(b)
+	m := regexp.MustCompile(`brew install[^\n]*?([\w-]+)/tap/manydb`).FindSubmatch(b)
 	if m == nil {
 		t.Fatal("README has no brew tap line")
 	}
 	owner := string(m[1])
 	for _, u := range []string{releasesURL, latestAPIURL} {
-		if !strings.Contains(u, "/"+owner+"/webtuidb/") {
+		if !strings.Contains(u, "/"+owner+"/manydb/") {
 			t.Errorf("%s is not under %s", u, owner)
 		}
 	}

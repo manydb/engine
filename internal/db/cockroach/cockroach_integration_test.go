@@ -11,20 +11,20 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/importer"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/importer"
 )
 
 // The server is docker-compose's "cockroach" service, seeded with testdata/seed/cockroach.sql.
 func openTest(t *testing.T) db.Session {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_URL_COCKROACH")
+	url := os.Getenv("MANYDB_TEST_URL_COCKROACH")
 	if url == "" {
-		url = "cockroachdb://webtuidb@127.0.0.1:56257/webtuidb?sslmode=disable"
+		url = "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {
@@ -42,7 +42,7 @@ func openTest(t *testing.T) db.Session {
 	return s
 }
 
-func tempName() string { return fmt.Sprintf("webtuidb_test_%06d", rand.Intn(1000000)) }
+func tempName() string { return fmt.Sprintf("manydb_test_%06d", rand.Intn(1000000)) }
 
 func must[T any](v T, err error) T {
 	if err != nil {
@@ -57,7 +57,7 @@ func TestIntegrationMetadata(t *testing.T) {
 	if !strings.HasPrefix(s.ServerInfo(), "CockroachDB v") {
 		t.Errorf("server info %q", s.ServerInfo())
 	}
-	if !slices.Contains(must(s.Databases(ctx)), "webtuidb") || s.CurrentDatabase() != "webtuidb" || s.CurrentSchema() != "public" {
+	if !slices.Contains(must(s.Databases(ctx)), "manydb") || s.CurrentDatabase() != "manydb" || s.CurrentSchema() != "public" {
 		t.Errorf("databases / current %s.%s", s.CurrentDatabase(), s.CurrentSchema())
 	}
 	if sc := must(s.Schemas(ctx)); !slices.Contains(sc, "app") || slices.Contains(sc, "crdb_internal") || slices.Contains(sc, "pg_extension") {
@@ -141,7 +141,7 @@ func TestIntegrationRows(t *testing.T) {
 	if n := must(s.Count(ctx, db.RowQuery{ObjRef: cust}, false)); n.N != 3 || !n.Exact {
 		t.Errorf("exact %+v", n)
 	}
-	must(s.Exec(ctx, "CREATE STATISTICS webtuidb_est FROM customers", 0))
+	must(s.Exec(ctx, "CREATE STATISTICS manydb_est FROM customers", 0))
 	if n := must(s.Count(ctx, db.RowQuery{ObjRef: cust}, true)); n.N != 3 || n.Exact {
 		t.Errorf("estimate from table statistics %+v", n)
 	}
@@ -182,7 +182,7 @@ func TestIntegrationCancelAndProcesses(t *testing.T) {
 	for _, p := range must(pl.Processes(context.Background())) {
 		if strings.Contains(p.Query, "pg_sleep(8)") {
 			id = p.ID
-			if p.User != "webtuidb" || p.Elapsed <= 0 {
+			if p.User != "manydb" || p.Elapsed <= 0 {
 				t.Errorf("process %+v", p)
 			}
 		}
@@ -359,7 +359,7 @@ func TestIntegrationSchemasSequencesDatabases(t *testing.T) {
 	if err := s.UseDatabase(ctx, name+"_x"); err != nil || s.CurrentDatabase() != name+"_x" {
 		t.Fatalf("use: %v %s", err, s.CurrentDatabase())
 	}
-	if err := s.UseDatabase(ctx, "webtuidb"); err != nil {
+	if err := s.UseDatabase(ctx, "manydb"); err != nil {
 		t.Fatal(err)
 	}
 	apply(s.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: name + "_x"}, nil))
@@ -479,7 +479,7 @@ func TestIntegrationRebuildKeepsDependents(t *testing.T) {
 	if r := must(s.Exec(ctx, "INSERT INTO "+n+" (code, qty) VALUES ('c', 3) RETURNING id", 0)); r.Rows[0][0] != int64(3) {
 		t.Errorf("serial after rebuild %v", r.Rows)
 	}
-	if r := must(s.Exec(ctx, "SELECT count(*) FROM [SHOW TABLES] WHERE table_name LIKE '%webtuidb_old' OR table_name LIKE '%webtuidb_rebuild'", 0)); r.Rows[0][0] != int64(0) {
+	if r := must(s.Exec(ctx, "SELECT count(*) FROM [SHOW TABLES] WHERE table_name LIKE '%manydb_old' OR table_name LIKE '%manydb_rebuild'", 0)); r.Rows[0][0] != int64(0) {
 		t.Errorf("leftover tables %v", r.Rows)
 	}
 }
@@ -513,7 +513,7 @@ func TestIntegrationBackupRestore(t *testing.T) {
 	must(s.Exec(ctx, "CREATE DATABASE "+n, 0))
 	must(s.Exec(ctx, "CREATE TABLE "+n+".public.t (id int PRIMARY KEY, v text)", 0))
 	must(s.Exec(ctx, "INSERT INTO "+n+".public.t VALUES (1, 'kept')", 0))
-	loc := "nodelocal://1/webtuidb-tests/" + n
+	loc := "nodelocal://1/manydb-tests/" + n
 	run(sb.PlanBackup(n, loc))
 	must(s.Exec(ctx, "UPDATE "+n+".public.t SET v = 'changed'", 0))
 

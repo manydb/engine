@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestM13ProcessListMarksAndKillsSeveral(t *testing.T) {

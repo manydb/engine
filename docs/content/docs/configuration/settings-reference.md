@@ -4,7 +4,7 @@ description: Every key of config.toml with its type, default, allowed values, me
 weight: 20
 ---
 
-This page lists every key `config.toml` accepts, one table per TOML table, in the order the settings editor shows them. Defaults are the built-in values webtuidb uses when a key is absent. A key that is not listed here is an error at start (`unknown setting "…"`); see [The config file](../config-file/#what-makes-the-file-invalid).
+This page lists every key `config.toml` accepts, one table per TOML table, in the order the settings editor shows them. Defaults are the built-in values manydb uses when a key is absent. A key that is not listed here is an error at start (`unknown setting "…"`); see [The config file](../config-file/#what-makes-the-file-invalid).
 
 **UI** says which front end reads the key: *both*, *terminal* or *web*. When only one UI reads it, the reason is given. **Editor** says whether the settings editor ({{< key "C-d ," >}}) offers it: *yes*, *file* (only in the file), or *read-only in web* (the terminal form edits it, the web form shows it but does not write paths on the server).
 
@@ -120,7 +120,7 @@ The AI assistant ({{< key "C-d A" >}}). Not in the settings editor; edit the fil
 |---|---|---|---|---|---|
 | `provider` | enum | `"anthropic"` | `anthropic`, `openai` | Wire format of the API. `openai` also covers any OpenAI-compatible endpoint. | both |
 | `model` | string | `"claude-opus-5-5"` | | Model name sent to the API. | both |
-| `api_key` | string | `""` | | The API key in plain text. Makes webtuidb chmod the file to `0600`. | both |
+| `api_key` | string | `""` | | The API key in plain text. Makes manydb chmod the file to `0600`. | both |
 | `api_key_cmd` | string | `""` | | A command whose standard output (trailing newline removed) is the key. Run directly, without a shell; quotes group arguments. Time limit 30 s. When set, it wins over `api_key`. | both |
 | `base_url` | string | `""` | | An OpenAI-compatible endpoint, for example `http://localhost:11434/v1` for Ollama. | both |
 
@@ -147,7 +147,7 @@ The MCP server that lets an AI client query your saved connections. Not in the s
 
 | Key | Type | Default | Allowed | Meaning | UI |
 |---|---|---|---|---|---|
-| `enabled` | bool | `false` | | Serve MCP over HTTP while the terminal UI or the web server runs. (`webtuidb --mcp` serves over stdio regardless.) | both |
+| `enabled` | bool | `false` | | Serve MCP over HTTP while the terminal UI or the web server runs. (`manydb --mcp` serves over stdio regardless.) | both |
 | `port` | int | `51003` | | Port of the HTTP listener on `127.0.0.1`. | both |
 | `listen` | string | `""` | `host:port` | Listen address; empty = `127.0.0.1:<port>`. Set it to serve to other machines. | both |
 | `tls_cert` | string | `""` | path | HTTPS certificate for the MCP listener; set together with `tls_key`. | both |
@@ -161,7 +161,7 @@ One table per client token. Over HTTP the client sends `Authorization: Bearer <v
 | Key | Type | Default | Allowed | Meaning |
 |---|---|---|---|---|
 | `name` | string | | unique | Shown in the MCP activity log and approval prompts. |
-| `value` | string | | | The secret the client sends. Makes webtuidb chmod the file to `0600`. |
+| `value` | string | | | The secret the client sends. Makes manydb chmod the file to `0600`. |
 | `scope` | enum | | `read-only`, `read-write`, `full` | `read-only` runs only read-only statements; `read-write` also writes but refuses DDL and statements it cannot classify; `full` allows everything. |
 | `connections` | list | `[]` | connection names | Saved connections the token may use; empty = all. |
 
@@ -180,13 +180,13 @@ One table per client token. Over HTTP the client sends `Authorization: Bearer <v
 
 ## `[web]`
 
-Read by the web server (`webtuidb --frontend`).
+Read by the web server (`manydb --frontend`).
 
 | Key | Type | Default | Allowed | Meaning | UI |
 |---|---|---|---|---|---|
 | `tls_cert` | string | `""` | path | Serve HTTPS when both cert and key are set. Editor: read-only in web. | web (the terminal UI serves no HTTP) |
 | `tls_key` | string | `""` | path | TLS private key. Editor: read-only in web. | web |
-| `password` | string | `""` | | A login page in front of the token; empty = token only. `WEBTUIDB_PASSWORD` overrides it. Makes webtuidb chmod the file to `0600`. Editor: file. | web (the terminal UI has no login) |
+| `password` | string | `""` | | A login page in front of the token; empty = token only. `MANYDB_PASSWORD` overrides it. Makes manydb chmod the file to `0600`. Editor: file. | web (the terminal UI has no login) |
 | `font_size` | int | `0` | px; `0` = default | Font size of the page. | web (the terminal uses its emulator's font) |
 | `line_height` | string | `""` | a CSS value; empty = default | Line height of the page. | web (the terminal uses its emulator's line height) |
 | `notifications` | bool | `false` | | Desktop notifications when a backup or import finishes (the browser asks for permission). | web (the terminal rings the bell / sends OSC 9 instead) |
@@ -197,7 +197,7 @@ Read by the web server (`webtuidb --frontend`).
 
 | Key | Type | Default | Allowed | Meaning | UI |
 |---|---|---|---|---|---|
-| `passcode` | string | `""` | a bcrypt hash (`$2…`) | The lock screen passcode. Make the line with `webtuidb -set-passcode` (it reads the passcode twice and prints `[security]` / `passcode = "…"`). Makes webtuidb chmod the file to `0600`. Editor: file. | both |
+| `passcode` | string | `""` | a bcrypt hash (`$2…`) | The lock screen passcode. Make the line with `manydb -set-passcode` (it reads the passcode twice and prints `[security]` / `passcode = "…"`). Makes manydb chmod the file to `0600`. Editor: file. | both |
 | `lock_after_mins` | int | `0` | `>= 0`; `0` = never | Lock after this many idle minutes. {{< key "C-d M-L" >}} (`lock`) locks at once. | both |
 
 ## `[[tag]]`

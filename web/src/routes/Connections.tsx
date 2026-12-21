@@ -12,7 +12,8 @@ import { useKeymap } from '../hooks/useKeymap'
 import { Select } from '../components/shell/Select'
 import { Favicon, Mark } from '../components/shell/Mark'
 import { LABELS, Logo } from '../components/shell/Logo'
-import { lastWorkspaces, markReopened, openSessions, remember, reopenDue } from '../utils/workspaces'
+import { ACTIONS } from '../components/shell/ui'
+import { forget, lastWorkspaces, markReopened, openSessions, remember, reopenDue } from '../utils/workspaces'
 import { ago, recentRank } from '../utils/ago'
 import { whyNot } from '../utils/menus'
 import { hint } from '../utils/hint'
@@ -22,9 +23,9 @@ import { themed } from '../utils/theme'
 
 // shortcut: the same four presets as config.PasswordCmdPresets, used until GET /api/meta carries passwordCmdPresets
 const PRESETS = [
-  { name: 'macOS Keychain', command: 'security find-generic-password -s webtuidb -a <name> -w', note: 'add it with: security add-generic-password -s webtuidb -a <name> -w' },
-  { name: 'Linux secret-tool', command: 'secret-tool lookup service webtuidb account <name>', note: 'add it with: secret-tool store --label=webtuidb service webtuidb account <name>' },
-  { name: 'pass', command: 'pass show webtuidb/<name>', note: 'add it with: pass insert webtuidb/<name>' },
+  { name: 'macOS Keychain', command: 'security find-generic-password -s manydb -a <name> -w', note: 'add it with: security add-generic-password -s manydb -a <name> -w' },
+  { name: 'Linux secret-tool', command: 'secret-tool lookup service manydb account <name>', note: 'add it with: secret-tool store --label=manydb service manydb account <name>' },
+  { name: 'pass', command: 'pass show manydb/<name>', note: 'add it with: pass insert manydb/<name>' },
   { name: '1Password', command: 'op read "op://Private/<name>/password"', note: 'needs the op CLI signed in' },
 ]
 
@@ -44,7 +45,8 @@ export function colorHex(v: string): string | null {
 }
 // COLORS: the colours the connection picker offers (the terminal UI's own palette); anything else typed before still shows as a custom entry
 const COLORS = [['Red', '#f7768e'], ['Orange', '#ff9e64'], ['Amber', '#e0af68'], ['Green', '#9ece6a'], ['Teal', '#73daca'], ['Cyan', '#7dcfff'], ['Blue', '#7aa2f7'], ['Purple', '#bb9af7'], ['Pink', '#f5a3c7'], ['Grey', '#a9b1d6']]
-const blank = (driver = 'postgres'): Connection => ({ Name: '', Driver: driver, Host: '127.0.0.1', Database: '', SafeMode: '' })
+// a new connection starts on this machine, except on the hosted engines, where the host is an account or Google's own endpoint
+const blank = (driver = 'postgres'): Connection => ({ Name: '', Driver: driver, Host: driver === 'snowflake' || driver === 'bigquery' ? '' : '127.0.0.1', Database: '', SafeMode: '' })
 
 export function Connections() {
   const qc = useQueryClient()
@@ -60,7 +62,19 @@ export function Connections() {
   const [drag, setDrag] = useState<string | null>(null) // a connection being dragged to another group
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number; c: Connection; idx: number } | null>(null) // the ⋯ menu of one connection row
   const [fail, setFail] = useState<{ head: string; detail: string; c?: Connection } | null>(null) // a connection that did not open: plain words first, the driver's text behind Technical details
-  const open = openSessions() // connections with a workspace open in this browser tab: Connect becomes Resume
+  // connections with a workspace open in this browser tab: Connect becomes Resume. The list is this tab's memory, so it
+  // is checked against the server once: a session the server no longer has (it restarted) is forgotten, not offered.
+  const [open, setOpen] = useState(openSessions)
+  useEffect(() => {
+    let gone = false
+    ;(async () => {
+      for (const sid of Object.values(openSessions())) {
+        try { await api('GET', `/sessions/${sid}`) } catch (e) { if (/no such session/i.test(e instanceof Error ? e.message : '')) forget(sid) }
+      }
+      if (!gone) setOpen(openSessions())
+    })()
+    return () => { gone = true }
+  }, [])
   const sortQ = useQuery({ queryKey: ['conn-sort'], queryFn: () => api<{ sort: string; default: string }>('GET', '/state/connection-sort'), gcTime: 0 })
   const sortBy = sortQ.data?.sort || sortQ.data?.default || meta.data?.config.general.ConnectionSort || 'name'
   const fileBased = meta.data?.fileBased ?? []
@@ -185,7 +199,7 @@ export function Connections() {
     try { setEdit({ c: { ...blank(), ...(await api<Connection>('POST', '/connections/parse', { url })) }, idx: -1 }); setUrl(''); setMsg('') } catch (e) { setMsg(badUrl(e)) }
   }
 
-  if (conns.error) return <div className="min-h-full bg-[radial-gradient(var(--rule)_1px,transparent_1px)] bg-[size:22px_22px]"><div className="max-w-[920px] mx-auto pt-10 px-7 pb-20 max-[760px]:pt-7 max-[760px]:px-4 max-[760px]:pb-12"><header className="flex items-baseline gap-4"><h1 className="m-0 text-[36px] leading-none tracking-[-.03em] font-medium font-mono max-[760px]:text-[32px] after:content-[''] after:inline-block after:w-[.5em] after:h-[.85em] after:ml-[.12em] after:align-[-.08em] after:bg-accent after:animate-blink motion-reduce:after:animate-none">webtuidb</h1></header><p className="mt-[10px] mb-0 max-w-[56ch] text-[15px] text-del">{conns.error.message}</p><footer className="mt-16 text-ink-3 text-[12px]">Open the URL printed by <code>webtuidb --frontend</code>. It carries the access token.</footer></div></div>
+  if (conns.error) return <div className="min-h-full bg-[radial-gradient(var(--rule)_1px,transparent_1px)] bg-[size:22px_22px]"><div className="max-w-[920px] mx-auto pt-10 px-7 pb-20 max-[760px]:pt-7 max-[760px]:px-4 max-[760px]:pb-12"><header className="flex items-baseline gap-4"><h1 className="m-0 text-[36px] leading-none tracking-[-.03em] font-medium font-mono max-[760px]:text-[32px] after:content-[''] after:inline-block after:w-[.5em] after:h-[.85em] after:ml-[.12em] after:align-[-.08em] after:bg-accent after:animate-blink motion-reduce:after:animate-none">manydb</h1></header><p className="mt-[10px] mb-0 max-w-[56ch] text-[15px] text-del">{conns.error.message}</p><footer className="mt-16 text-ink-3 text-[12px]">Open the URL printed by <code>manydb --frontend</code>. It carries the access token.</footer></div></div>
   return (
     <div className="min-h-full bg-[radial-gradient(var(--rule)_1px,transparent_1px)] bg-[size:22px_22px]"><div className="max-w-[920px] mx-auto pt-10 px-7 pb-20 max-[760px]:pt-7 max-[760px]:px-4 max-[760px]:pb-12">
       <header className="relative flex flex-wrap items-baseline gap-2.5"><Favicon /><Mark size={44} className="absolute -left-[60px] top-0 max-[960px]:hidden" /><h1 className="flex-1 min-w-0 m-0 text-[36px] leading-none tracking-[-.03em] font-medium font-mono max-[760px]:text-[32px] after:content-[''] after:inline-block after:w-[.5em] after:h-[.85em] after:ml-[.12em] after:align-[-.08em] after:bg-accent after:animate-blink motion-reduce:after:animate-none">Connections</h1><div className="flex flex-wrap items-center gap-1.5"><button className="btn-ghost" onClick={() => openSqlFile().then(viewFile)} title="Read a .sql file without connecting">Open file…</button><button className="btn-ghost" onClick={() => setDlg('settings')}>Settings</button>{(meta.data?.login || meta.data?.secure) && <button className="btn-ghost" onClick={() => signOut()} title="Forget the access token in this browser tab">Log out</button>}<button className="btn-ghost" onClick={() => setIo('import')}>Import…</button><button className="btn-ghost" onClick={() => setIo('export')} disabled={!list.length}>Export…</button><button className="btn-primary ml-1" onClick={() => setEdit({ c: blank(), idx: -1 })}>Add connection</button></div></header>
@@ -230,7 +244,7 @@ export function Connections() {
                   {c.Tag && <span className="chip ml-2.5 align-[3px] font-medium" style={tagColor(c) ? { borderColor: themed(tagColor(c)), color: themed(tagColor(c)) } : undefined}>{c.Tag}</span>}
                   {c.ReadOnly && <span className="chip ml-2 align-[3px]" title="Every statement that changes data is refused">read only</span>}
                   {c.Source && <span className="chip ml-2 align-[3px] text-ink-3" title={`From the connection source ${c.Source}. Edit that file to change it.`}>source</span>}
-                  <div className="mt-0.5 font-mono text-[12px] leading-normal text-ink-2 [overflow-wrap:anywhere]"><b className="font-normal text-ink mr-3">{LABELS[c.Driver] ?? c.Driver}</b>{fileBased.includes(c.Driver) ? c.Database : `${c.Host}${c.Port ? ':' + c.Port : ''}${c.Database ? '/' + c.Database : ''}`}{c.lastConnected && <span className="ml-3 text-ink-3" title={new Date(c.lastConnected).toLocaleString()}>connected {ago(c.lastConnected)}</span>}</div></div>
+                  <div className="mt-0.5 font-mono text-[12px] leading-normal text-ink-2 [overflow-wrap:anywhere]"><b className="font-normal text-ink mr-3">{LABELS[c.Driver] ?? c.Driver}</b><span className="inline-block max-w-full align-bottom">{fileBased.includes(c.Driver) ? c.Database : `${c.Host}${c.Port ? ':' + c.Port : ''}${c.Database ? '/' + c.Database : ''}`}</span>{c.lastConnected && <span className="ml-3 text-ink-3 whitespace-nowrap" title={new Date(c.lastConnected).toLocaleString()}>connected {ago(c.lastConnected)}</span>}</div></div>
                 <div className="flex items-center gap-1.5 max-[760px]:col-[2/-1] max-[760px]:mt-[10px]">
                   <button className="btn-ghost btn-icon" aria-label={`More actions for ${c.Name}`} aria-haspopup="menu" title="Connect, edit, duplicate, copy as URL, test, delete" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setRowMenu({ x: r.left, y: r.bottom + 2, c, idx }) }}><Icon n="more" /></button>
                   <button className="btn-primary" disabled={connect.isPending} onClick={() => { setMsg(''); open[c.Name] ? nav({ to: '/s/$sessionId', params: { sessionId: open[c.Name] } }) : connect.mutate(c.Name) }}>{connect.isPending && connect.variables === c.Name ? 'Connecting…' : open[c.Name] ? 'Resume' : 'Connect'}</button>
@@ -250,6 +264,26 @@ export function Connections() {
       {edit && meta.data && <ConnForm meta={meta.data} init={edit.c} isNew={edit.idx < 0} error={save.error?.message} onClose={() => { save.reset(); setEdit(null) }} onSave={(c) => upsert(c, edit.idx)} />}
     </div></div>
   )
+}
+
+// What a connection's fields mean on engines where they are not a host, a login and a database. Only the words
+// change: the fields are the same ones the config file has. `note` says how the engine is reached or signed in to.
+type EngineForm = { host?: [string, string]; database?: [string, string]; password?: [string, string]; key?: [string, string]; options?: string; note?: string; noUser?: boolean; noPort?: boolean }
+const ENGINE: Record<string, EngineForm> = {
+  sqlite: { database: ['File path', '~/data/app.db'] },
+  duckdb: { database: ['File path', '~/data/analytics.duckdb'], note: 'DuckDB files are opened with the duckdb command-line tool, which has to be installed (brew install duckdb).' },
+  mssql: { options: 'instance=SQLEXPRESS (a named instance)' },
+  oracle: { database: ['Service name', 'FREEPDB1'], options: 'sid=XE (connect by SID instead of a service name)' },
+  snowflake: {
+    host: ['Account', 'myorg-myaccount'], password: ['Access token', 'a programmatic access token or OAuth token'], key: ['Private key file', '~/.snowflake/rsa_key.p8 (key-pair sign-in, with User)'],
+    options: 'warehouse=COMPUTE_WH ;; role=ANALYST ;; schema=PUBLIC', noPort: true,
+    note: 'Snowflake is reached over its SQL API, which takes no password: sign in with an access token, or with a user and a private key file.',
+  },
+  bigquery: {
+    host: ['Endpoint', "empty for Google's; host:port for an emulator"], database: ['Project', 'my-project'], password: ['Access token', 'empty to use a credentials file'],
+    options: 'dataset=analytics ;; location=EU ;; credentials=~/keys/reader.json', noUser: true,
+    note: "With no token, BigQuery signs in with options.credentials, then GOOGLE_APPLICATION_CREDENTIALS, then gcloud's application-default login. Every statement is a billed query job.",
+  },
 }
 
 function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; init: Connection; isNew: boolean; error?: string; onSave: (c: Connection) => void; onClose: () => void }) {
@@ -312,12 +346,14 @@ function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; i
   const close = async () => { if ((dirty.current || JSON.stringify(c) !== JSON.stringify(init)) && !(await confirm('Discard the changes to this connection?', undefined, 'Discard'))) return; onClose() }
   const uid = useId()
   const showSSL = !!c.SSLMode && c.SSLMode !== 'disable'
-  const field = (label: string, k: keyof Connection, type = 'text') => (
+  const field = (label: string, k: keyof Connection, type = 'text', placeholder?: string) => (
     <>
       <label htmlFor={uid + k}>{label}</label>
-      <input id={uid + k} type={type} value={(c[k] as string | number | undefined) ?? ''} onChange={(e) => set(k, (type === 'number' ? Number(e.target.value) : e.target.value) as never)} />
+      <input id={uid + k} type={type} placeholder={placeholder} value={(c[k] as string | number | undefined) ?? ''} onChange={(e) => set(k, (type === 'number' ? Number(e.target.value) : e.target.value) as never)} />
     </>
   )
+  const eng = ENGINE[c.Driver] ?? {}
+  const port = meta.defaultPorts?.[c.Driver]
   return (
     <Dialog title={isNew || !init.Name ? 'New connection' : `Edit ${init.Name}`} onClose={close}>
       <div className="grid grid-cols-[150px_1fr] gap-x-[14px] gap-y-2 items-center [&_label]:text-ink-2 [&_label]:text-right max-[760px]:grid-cols-1 max-[760px]:gap-[3px] max-[760px]:[&_label]:mt-1.5 max-[760px]:[&_label]:text-left">
@@ -334,10 +370,13 @@ function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; i
         {field('Name', 'Name')}
         <label>Driver</label>
         <Select className="w-full" aria-label="Driver" value={c.Driver} onChange={(v) => set('Driver', v)} options={meta.drivers.map((d) => ({ value: d, label: LABELS[d] ?? d }))} />
-        {file ? field('File path', 'Database') : <>
-          {field('Host', 'Host')}{field('Port', 'Port', 'number')}{field('User', 'User')}
-          <label htmlFor={uid + 'pw'}>Password</label>
-          <div className="flex items-center gap-3"><input id={uid + 'pw'} className="flex-1 min-w-0" type="password" autoComplete="new-password" aria-label="Password" disabled={c.Password === 'ask'} value={c.Password === 'ask' ? '' : c.Password ?? ''} onChange={(e) => set('Password', e.target.value)} />
+        {eng.note && <p className="m-0 text-ink-2 text-[12.5px] leading-snug max-w-[62ch] col-start-2 max-[760px]:col-start-1">{eng.note}</p>}
+        {file ? field(eng.database?.[0] ?? 'File path', 'Database', 'text', eng.database?.[1]) : <>
+          {field(eng.host?.[0] ?? 'Host', 'Host', 'text', eng.host?.[1])}
+          {!eng.noPort && field('Port', 'Port', 'number', port ? `${port} (default)` : undefined)}
+          {!eng.noUser && field('User', 'User')}
+          <label htmlFor={uid + 'pw'}>{eng.password?.[0] ?? 'Password'}</label>
+          <div className="flex items-center gap-3"><input id={uid + 'pw'} className="flex-1 min-w-0" type="password" autoComplete="new-password" aria-label={eng.password?.[0] ?? 'Password'} placeholder={eng.password?.[1]} disabled={c.Password === 'ask'} value={c.Password === 'ask' ? '' : c.Password ?? ''} onChange={(e) => set('Password', e.target.value)} />
             <label className="flex items-center gap-1.5 whitespace-nowrap !text-left"><input type="checkbox" checked={c.Password === 'ask'} onChange={(e) => set('Password', e.target.checked ? 'ask' : '')} />Ask every time</label></div>
           <label htmlFor={uid + 'pwcmd'}>Password command</label>
           <div className="min-w-0">
@@ -348,10 +387,11 @@ function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; i
             </div>
             {presets.find((p) => c.PasswordCmd && c.PasswordCmd === p.command.split('<name>').join(c.Name || 'name'))?.note && <div className="text-ink-3 text-[11.5px] mt-0.5">{presets.find((p) => c.PasswordCmd === p.command.split('<name>').join(c.Name || 'name'))!.note.split('<name>').join(c.Name || 'name')}</div>}
           </div>
-          {field('Database', 'Database')}
+          {eng.key && field(eng.key[0], 'SSLKey', 'text', eng.key[1])}
+          {field(eng.database?.[0] ?? 'Database', 'Database', 'text', eng.database?.[1])}
           <label>SSL mode</label>
           <Select className="w-full" aria-label="SSL mode" value={c.SSLMode ?? ''} onChange={(v) => set('SSLMode', v)} options={[{ value: '', label: 'default' }, ...meta.sslModes]} />
-          {showSSL && <>{field('CA cert', 'SSLCA')}{field('Client cert', 'SSLCert')}{field('Client key', 'SSLKey')}</>}
+          {showSSL && <>{field('CA cert', 'SSLCA')}{field('Client cert', 'SSLCert')}{!eng.key && field('Client key', 'SSLKey')}</>}
           {field('SOCKS5 proxy', 'SocksProxy')}
           {['postgres', 'mysql', 'mariadb'].includes(c.Driver) && <><label>AWS IAM auth</label><label className="flex items-center gap-2 !text-left"><input type="checkbox" checked={!!c.IAMAuth} onChange={(e) => set('IAMAuth', e.target.checked)} />Use an RDS IAM token instead of the password</label></>}
         </>}
@@ -370,6 +410,10 @@ function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; i
         {colorBad && <p className="text-del m-0" style={{ gridColumn: '1 / -1' }} role="alert">Use a colour name like teal or a code like #7aa2f7.</p>}
         <label>Read only</label>
         <label className="flex items-center gap-2 !text-left"><input type="checkbox" checked={!!c.ReadOnly} onChange={(e) => set('ReadOnly', e.target.checked)} />Refuse every statement that changes data</label>
+        <label htmlFor="conn-mask">Mask columns</label>
+        <input id="conn-mask" value={(c.Mask ?? []).join(', ')} placeholder="email, users.token, *.secret_*" title="Values of these columns are hidden in everything read over this connection: column, table.column or schema.table.column, with * and ?"
+          onChange={(e) => set('Mask', e.target.value.split(',').map((m) => m.trimStart()).filter((m, i, a) => m.trim() !== '' || i === a.length - 1))}
+          onBlur={() => set('Mask', (c.Mask ?? []).map((m) => m.trim()).filter(Boolean))} />
         <label>Safe mode</label>
         <Select className="w-full" aria-label="Safe mode" value={c.SafeMode ?? ''} onChange={(v) => set('SafeMode', v)} options={[{ value: '', label: 'default' }, ...meta.safeModes]} />
         {!file && <>
@@ -382,11 +426,11 @@ function ConnForm({ meta, init, isNew, error, onSave, onClose }: { meta: Meta; i
             <label htmlFor={uid + 'ssh-pw'}>SSH password</label><input id={uid + 'ssh-pw'} type="password" autoComplete="new-password" value={c.SSH.Password} onChange={(e) => set('SSH', { ...c.SSH!, Password: e.target.value })} />
           </>}
         </>}
-        <label htmlFor={uid + 'opts'}>Options</label><input id={uid + 'opts'} aria-label="Options" placeholder="key=value ;; key=value (driver extras)" value={optText} onChange={(e) => { setOptText(e.target.value); set('Options', optsOf(e.target.value)) }} />
+        <label htmlFor={uid + 'opts'}>Options</label><input id={uid + 'opts'} aria-label="Options" placeholder={eng.options ?? 'key=value ;; key=value (driver extras)'} value={optText} onChange={(e) => { setOptText(e.target.value); set('Options', optsOf(e.target.value)) }} />
         <label htmlFor={uid + 'boot'}>Bootstrap SQL</label><input id={uid + 'boot'} aria-label="Bootstrap SQL" placeholder="statements run on every new connection, separated by ;;" value={bootText} onChange={(e) => { setBootText(e.target.value); set('Bootstrap', parts(e.target.value)) }} />
       </div>
       {error && <p className="my-[1em] text-del" role="alert">{error}</p>}
-      <div className="flex justify-end gap-2 mt-[18px]">
+      <div className={ACTIONS}>
         {test ? <span className={`flex-1 min-w-0 text-left ${test.startsWith('Connected') || test.startsWith('Testing') ? 'text-ink-2' : 'text-del'}`}>{test}</span> : why && <span className="flex-1 min-w-0 text-left text-ink-2">{why}</span>}
         <button onClick={async () => {
           setTest('Testing…')
@@ -427,7 +471,7 @@ function ExportConnsDialog({ groups, onClose }: { groups: string[]; onClose: () 
       </div>
       <p className="text-ink-2 text-[12px]">Connections from a connection source are not exported: they live in their own files.</p>
       {err && <p className="text-del" role="alert">{err}</p>}
-      <div className="flex justify-end gap-2 mt-[18px]"><button onClick={onClose}>Cancel</button><button className="btn-primary" onClick={go}>Export</button></div>
+      <div className={ACTIONS}><button onClick={onClose}>Cancel</button><button className="btn-primary" onClick={go}>Export</button></div>
     </Dialog>
   )
 }
@@ -454,7 +498,7 @@ function ImportConnsDialog({ onClose, onDone }: { onClose: () => void; onDone: (
         </div>
         <p className="text-ink-2 text-[12px]">Password commands, bootstrap statements and SSH keys in the file are always dropped: a file from someone else must not be able to run a program here. A connection whose name exists is skipped.</p>
         {err && <p className="text-del" role="alert">{err}</p>}
-        <div className="flex justify-end gap-2 mt-[18px]"><button onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!file} onClick={go}>Import</button></div>
+        <div className={ACTIONS}><button onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!file} onClick={go}>Import</button></div>
       </>}
     </Dialog>
   )

@@ -20,18 +20,18 @@ tabs, pending edits and running queries stay as they are.
 | Lock now | {{< key "C-d M-L" >}}, or **Lock** in Open Anything | {{< key "C-d M-L" >}} |
 | Locked at start | yes, when a passcode is set | yes, when a passcode is set |
 | Idle lock | after `lock_after_mins` minutes without a key press or mouse click (checked every 15 seconds, counted from the first input) | after `lock_after_mins` minutes without mouse movement, a click, a key, the wheel or a touch |
-| Lock screen | a box, **🔒 Locked**, *webtuidb is locked.*, a hidden `passcode` field; {{< key "Enter" >}} unlocks | **Locked**, a *Passcode* field and **Unlock** |
+| Lock screen | a box, **🔒 Locked**, *manydb is locked.*, a hidden `passcode` field; {{< key "Enter" >}} unlocks | **Locked**, a *Passcode* field and **Unlock** |
 | Wrong passcode | `wrong passcode (1 of 3 tries)`; after three, `wrong passcode: wait 10 s` and keys are refused until then | `Wrong passcode`; after three wrong tries from one address, each further try waits one second |
 | Way out without it | {{< key "C-d q" >}} quits; with uncommitted changes the first press says `uncommitted changes will be lost: press C-d q again to quit` | close the browser tab |
-| No passcode set | `no passcode is set: run webtuidb -set-passcode and add the line it prints to config.toml` | `No passcode is set: run webtuidb -set-passcode and add the [security] line` |
+| No passcode set | `no passcode is set: run manydb -set-passcode and add the line it prints to config.toml` | `No passcode is set: run manydb -set-passcode and add the [security] line` |
 
-Set the passcode with `webtuidb -set-passcode`: it reads the passcode twice and prints the `[security]
+Set the passcode with `manydb -set-passcode`: it reads the passcode twice and prints the `[security]
 passcode = "…"` line (a bcrypt hash) to paste into `config.toml`. The passcode itself is never shown in the
 settings editor; `lock_after_mins` is.
 
 ```toml
 [security]
-passcode = "$2a$10$…"   # from webtuidb -set-passcode
+passcode = "$2a$10$…"   # from manydb -set-passcode
 lock_after_mins = 15    # 0 = only when you lock it
 ```
 
@@ -92,7 +92,7 @@ its field and nothing is written. **Copy config path** copies the file's path.
   `web.tls_key`) are shown read only: *Set in the config file; the web UI does not write paths.*
 - Saving does not ask about comments; afterwards it says `comments in config.toml were not kept` when there
   were some.
-- A change to `[theme]` applies to the page at once; for anything else the dialog says `Saved. Restart webtuidb
+- A change to `[theme]` applies to the page at once; for anything else the dialog says `Saved. Restart manydb
   for these to apply.`
 
 **Keymap** lists every action with its description, its name and one box holding all its keys, separated by

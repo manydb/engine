@@ -5,10 +5,10 @@ import (
 	"strings"
 )
 
-// Contexts is every binding context in listing order (`webtuidb -keys`); GET /api/meta lists bindings of all of them.
+// Contexts is every binding context in listing order (`manydb -keys`); GET /api/meta lists bindings of all of them.
 var Contexts = []string{Global, Sidebar, Grid, FilterBar, Structure, Editor, Results, Console}
 
-// Listing is the text `webtuidb -keys` prints: the bindings grouped by context in a fixed context order, each group in
+// Listing is the text `manydb -keys` prints: the bindings grouped by context in a fixed context order, each group in
 // keymap table order (the order GET /api/meta and both help screens use; the M14 parity test diffs them).
 func Listing(prefix string, km *Map) string {
 	var sb strings.Builder

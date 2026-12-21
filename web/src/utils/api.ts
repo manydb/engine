@@ -4,7 +4,7 @@ import { logoutSteps } from './logout'
 import { openSessions } from './workspaces'
 
 // Types use the Go field names of the db/config structs (the API serializes them as-is).
-const KEY = 'webtuidb-token'
+const KEY = 'manydb-token'
 
 // The server prints http://host/#token=...; the fragment never reaches the server or logs.
 export function initToken() {
@@ -73,7 +73,7 @@ async function send<T>(method: string, path: string, body?: unknown, signal?: Ab
   const text = await res.text() // an aborted or truncated body throws here instead of becoming {}
   let data: any = {}
   if (text) { try { data = JSON.parse(text) } catch (e) { if (res.ok) throw e } }
-  if (res.status === 423) window.dispatchEvent(new Event('webtuidb:lock')) // the server is locked (another tab, or a restart): show the lock (Lock.tsx LOCK_EVENT)
+  if (res.status === 423) window.dispatchEvent(new Event('manydb:lock')) // the server is locked (another tab, or a restart): show the lock (Lock.tsx LOCK_EVENT)
   if (!res.ok) throw new ApiError(res.status, data.error ?? res.statusText, data)
   return data as T
 }
@@ -155,7 +155,7 @@ export type Connection = {
   Database?: string; Tag?: string; Color?: string; SafeMode?: string; Group?: string; SSLMode?: string; Encoding?: string
   SSLCA?: string; SSLCert?: string; SSLKey?: string; SocksProxy?: string; IAMAuth?: boolean; Bootstrap?: string[] | null
   Options?: Record<string, string>; SSH?: SSH | null
-  ReadOnly?: boolean; Source?: string; Open?: OpenTarget | null; Tools?: Record<string, string>
+  ReadOnly?: boolean; Mask?: string[]; Source?: string; Open?: OpenTarget | null; Tools?: Record<string, string>
   lastConnected?: string // RFC3339, or "" when never connected (GET /connections only)
 }
 export type OpenTarget = { Schema: string; Table: string; Column: string; Operation: string; Value: string; Condition: string }
@@ -191,7 +191,7 @@ export type Meta = {
   security?: { passcode: boolean; lockAfterMins: number }
   themes?: string[]; version?: string; passwordCmdPresets?: { name: string; command: string; note: string }[]
   keymap: import('./keys').Keymap
-  fileBased?: string[]; queriesDir?: string; tags?: { name: string; color: string }[]
+  fileBased?: string[]; defaultPorts?: Record<string, number>; queriesDir?: string; tags?: { name: string; color: string }[]
   mcp?: { enabled: boolean; listen: string; tls: boolean }; export?: { filename: string }; ai?: { provider: string; model: string; providers?: string[] }; csvWarning?: string
   login?: boolean; secure?: boolean
   pluginConflicts?: string[]

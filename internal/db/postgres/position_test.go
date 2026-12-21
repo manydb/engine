@@ -17,7 +17,7 @@ func TestWithPosition(t *testing.T) {
 	if !errors.As(err, new(*pgconn.PgError)) {
 		t.Error("the PgError must stay reachable")
 	}
-	wrapped := "SELECT * FROM (" + stmt + ") AS webtuidb_page LIMIT 3"
+	wrapped := "SELECT * FROM (" + stmt + ") AS manydb_page LIMIT 3"
 	pe.Position = 27 + 15
 	if got := withPosition(pe, wrapped, stmt).Error(); got != `ERROR: relation "nope" does not exist (SQLSTATE 42P01) at line 3, column 8` {
 		t.Fatalf("paged: %s", got)

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/mcp"
+	"manydb/internal/config"
+	"manydb/internal/mcp"
 
 	tea "charm.land/bubbletea/v2"
 )

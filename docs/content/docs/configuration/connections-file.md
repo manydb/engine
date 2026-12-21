@@ -4,7 +4,7 @@ description: The saved-connections file, every field and what it means per drive
 weight: 30
 ---
 
-Saved connections live in `~/.config/webtuidb/connections.toml` (or `$XDG_CONFIG_HOME/webtuidb/connections.toml`). Both UIs read and write the same file: the connection form in the terminal and in the browser edits it for you, and you can edit it by hand. This page describes the file; the forms are on [Connections](../../connections/).
+Saved connections live in `~/.config/manydb/connections.toml` (or `$XDG_CONFIG_HOME/manydb/connections.toml`). Both UIs read and write the same file: the connection form in the terminal and in the browser edits it for you, and you can edit it by hand. This page describes the file; the forms are on [Connections](../../connections/).
 
 `--config` does not move this file: it always sits in the config folder.
 
@@ -30,7 +30,7 @@ read_only = true
 bootstrap = ["SET search_path TO app, public"]
 
 [connection.options]
-application_name = "webtuidb"
+application_name = "manydb"
 
 [connection.ssh]
 host = "bastion.example.com"
@@ -45,7 +45,7 @@ pg_dump = "/opt/homebrew/opt/postgresql@16/bin/pg_dump"
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | string, required | The name shown in the list and passed on the command line (`webtuidb "Acme prod"`). Must be unique in the file. |
+| `name` | string, required | The name shown in the list and passed on the command line (`manydb "Acme prod"`). Must be unique in the file. |
 | `driver` | string, required | `postgres`, `mysql`, `mariadb`, `redshift`, `greenplum`, `vertica`, `singlestore`, `cockroachdb`, `clickhouse`, `cassandra`, `dynamodb`, `redis`, `mongodb`. |
 | `host` | string | Server host name or IP. |
 | `port` | int | Server port; omitted or `0` = the driver's default (see below). |
@@ -64,7 +64,7 @@ pg_dump = "/opt/homebrew/opt/postgresql@16/bin/pg_dump"
 | `encoding` | string | Client encoding: MySQL / MariaDB `charset`. PostgreSQL connections accept only UTF-8 (`encoding "latin1" is not supported by PostgreSQL connections (only UTF-8; leave it empty)`). Letters, digits, `-` and `_` only. |
 | `socks_proxy` | string | `host:port` of a SOCKS5 proxy for the database connection. |
 | `iam_auth` | bool | Use an AWS RDS IAM token instead of the password (PostgreSQL, MySQL, MariaDB). See below. |
-| `driver_version`, `lazy_load` | string, bool | Kept from a TablePlus URL (`driverVersion`, `lazyload`) so it can be copied back out; webtuidb itself does not use them. |
+| `driver_version`, `lazy_load` | string, bool | Kept from a TablePlus URL (`driverVersion`, `lazyload`) so it can be copied back out; manydb itself does not use them. |
 | `[connection.options]` | table of strings | Driver-specific extras (below). |
 | `[connection.ssh]` | table | An SSH tunnel (below). |
 | `[connection.tools]` | table of strings | Paths of the dump and restore tools for this connection (below). |
@@ -75,9 +75,9 @@ The command is run directly, not through a shell, so a shared `connections.toml`
 
 | Store | `password_cmd` |
 |---|---|
-| macOS Keychain | `security find-generic-password -s webtuidb -a <name> -w` |
-| Linux secret-tool | `secret-tool lookup service webtuidb account <name>` |
-| pass | `pass show webtuidb/<name>` |
+| macOS Keychain | `security find-generic-password -s manydb -a <name> -w` |
+| Linux secret-tool | `secret-tool lookup service manydb account <name>` |
+| pass | `pass show manydb/<name>` |
 | 1Password | `op read "op://Private/<name>/password"` (needs the `op` CLI signed in) |
 
 ### Per driver
@@ -109,7 +109,7 @@ The password is replaced by a 15-minute RDS IAM token built from your AWS creden
 | `password` | SSH password (plain text), when not using a key. |
 | `proxy_jump` | A `user@host:port` hop before `host`; empty = taken from `~/.ssh/config` when it has one. |
 
-`webtuidb --ssh-log <file>` writes a debug trace of the tunnel.
+`manydb --ssh-log <file>` writes a debug trace of the tunnel.
 
 ### `[connection.tools]`
 
@@ -128,7 +128,7 @@ The file is checked every time it is read. Any of these stops the program (or, i
 - `connection "x": ssh port must be 1-65535`
 - `<path>: unknown setting "connection.ssl_mod"`: a misspelled field is an error, never silently dropped. Only keys under `[connection.options]` are free-form.
 
-A connection whose driver this build no longer has (for example an old `sqlite` entry) does not break the file: it is kept and saved as it is, shown as unusable, and the start prints `webtuidb: connection "x" is unusable: driver "sqlite" is not supported by this build`.
+A connection whose driver this build no longer has (for example an old `sqlite` entry) does not break the file: it is kept and saved as it is, shown as unusable, and the start prints `manydb: connection "x" is unusable: driver "sqlite" is not supported by this build`.
 
 ## Permissions and saving
 
@@ -136,7 +136,7 @@ A connection whose driver this build no longer has (for example an old `sqlite` 
 Passwords in this file are stored in plain text. Prefer `password_cmd` or `password = "ask"`.
 {{< /callout >}}
 
-- The file is only read with owner-only permissions: if group or others can read it, webtuidb changes it to `0600`. If that fails (not the owner, read-only mount), it continues with a warning only when nobody else could read or replace the file anyway; otherwise it stops with `<path> is readable by other users and could not be fixed`.
+- The file is only read with owner-only permissions: if group or others can read it, manydb changes it to `0600`. If that fails (not the owner, read-only mount), it continues with a warning only when nobody else could read or replace the file anyway; otherwise it stops with `<path> is readable by other users and could not be fixed`.
 - Saving writes a temporary file in the same folder with mode `0600`, flushes it to disk and renames it over the old one, so a crash leaves either the old file or the new one. The folder is created with mode `0700`.
 - A save takes a lock on `connections.toml.lock`, so a terminal UI and a web server saving at the same moment do not overwrite each other. Connections another process added since this one last read the file are kept; ones this process deleted stay deleted. If the file on disk was changed into invalid TOML, the save is refused: `<path> changed on disk and is not valid TOML, refusing to overwrite it`.
 - Saving re-encodes the file: comments are not kept.
@@ -159,7 +159,7 @@ path = "~/work/infra/db-connections"
 Every `*.toml` file in each folder is read in name order, in the `connections.toml` format. These connections:
 
 - are listed with the others, and remember which file they came from;
-- are read-only: both UIs never write to source files, and webtuidb never changes their permissions;
+- are read-only: both UIs never write to source files, and manydb never changes their permissions;
 - lose to `connections.toml`: a name that already exists there (or in an earlier source file) is skipped.
 
 An error in a source file stops the load with `source <file>: <error>`.

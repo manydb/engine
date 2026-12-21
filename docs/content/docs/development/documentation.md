@@ -10,7 +10,7 @@ This site lives in `docs/` of the repository: Markdown pages, a few shortcodes, 
 
 - **Generator and theme.** [Hugo](https://gohugo.io) (extended, 0.169.0 is what the workflow pins) with the [Hextra](https://imfing.github.io/hextra/) theme (v0.13.0). Hextra is a Hugo module imported in `docs/hugo.yaml` (`module.imports: github.com/imfing/hextra`) and **vendored** in `docs/_vendor` (with `_vendor/modules.txt`), so a build needs no network and no Go module download. `docs/go.mod` and `go.sum` pin the version.
 - **Layout.** `docs/content/docs/<section>/<page>.md`, one folder per section (Getting started, Connections, Workspace … Development), each with an `_index.md` that holds the section's intro and a `{{</* cards */>}}` grid. The section order comes from the `weight` in each `_index.md`; the page order inside a section from each page's `weight` (10, 20, 30 …).
-- **Site settings** are in `docs/hugo.yaml`: the base URL (`https://outofmemory.github.io/webtuidb/`), the navigation bar, dark mode by default with a toggle, wide pages, syntax highlighting (Tokyo Night), copy buttons on code, and `enableGitInfo` (each page shows its last-updated date and an "edit this page" link built from Git history).
+- **Site settings** are in `docs/hugo.yaml`: the base URL (`https://outofmemory.github.io/manydb/`), the navigation bar, dark mode by default with a toggle, wide pages, syntax highlighting (Tokyo Night), copy buttons on code, and `enableGitInfo` (each page shows its last-updated date and an "edit this page" link built from Git history).
 - **Custom parts.** `docs/layouts/shortcodes/` (below), `docs/assets/css/custom.css` (screenshot frames and keycaps) and `docs/static/img/` (screenshots).
 - **Generated data.** `docs/data/keymap.json`, `menus.json` and `meta.json`, written by `docs/tools/export-meta.sh` (below).
 
@@ -57,7 +57,7 @@ hugo -s docs --quiet   # a plain build: prints every warning and error
 
 ## The screenshot tooling
 
-Everything is in `docs/tools/`. It runs the real binary against the Docker test databases plus a demo data set, in an isolated environment, so nothing in your own `~/.config/webtuidb` is read or written.
+Everything is in `docs/tools/`. It runs the real binary against the Docker test databases plus a demo data set, in an isolated environment, so nothing in your own `~/.config/manydb` is read or written.
 
 | File | Purpose |
 |---|---|
@@ -77,21 +77,21 @@ Prerequisites: Docker databases up (`make up`), a built binary (`make web build`
 ```sh
 make up                                   # test databases
 docs/tools/seed.sh                        # demo data (re-runnable)
-make web build                            # ./webtuidb, the binary the shots use
+make web build                            # ./manydb, the binary the shots use
 docs/tools/serve.sh &                     # web UI on port 7797
 ```
 
 ### The isolated environment
 
-`env.sh` points `XDG_CONFIG_HOME` at `docs/tools/env/config` and `XDG_DATA_HOME` at `docs/tools/env/data` (or at `$WEBTUIDB_DOCS_DATA` when set, so concurrent callers can use their own copy of the state). It also sets `WEBTUIDB_BIN` (default `./webtuidb` in the repository root), `WEBTUIDB_WEB_PORT` (7797), `WEBTUIDB_WEB_TOKEN` (`devtoken`) and `WEBTUIDB_WEB_URL`.
+`env.sh` points `XDG_CONFIG_HOME` at `docs/tools/env/config` and `XDG_DATA_HOME` at `docs/tools/env/data` (or at `$MANYDB_DOCS_DATA` when set, so concurrent callers can use their own copy of the state). It also sets `MANYDB_BIN` (default `./manydb` in the repository root), `MANYDB_WEB_PORT` (7797), `MANYDB_WEB_TOKEN` (`devtoken`) and `MANYDB_WEB_URL`.
 
-- `env/config/webtuidb/config.toml` holds the settings for the shots (`prefix = "C-d"`, defaults otherwise).
-- `env/config/webtuidb/connections.toml` defines nine connections to the compose databases: "Shop (Postgres)" (blue, `development`), "Shop prod replica" (red, `production`, read-only, safe mode `alert2`), "Shop (MySQL)", "Shop (MariaDB)", "Analytics (ClickHouse)", "Cache (Redis)", "Shop (MongoDB)", "Events (Cassandra)" and "Sessions (DynamoDB local)". These are the names you pass to `-c`.
+- `env/config/manydb/config.toml` holds the settings for the shots (`prefix = "C-d"`, defaults otherwise).
+- `env/config/manydb/connections.toml` defines nine connections to the compose databases: "Shop (Postgres)" (blue, `development`), "Shop prod replica" (red, `production`, read-only, safe mode `alert2`), "Shop (MySQL)", "Shop (MariaDB)", "Analytics (ClickHouse)", "Cache (Redis)", "Shop (MongoDB)", "Events (Cassandra)" and "Sessions (DynamoDB local)". These are the names you pass to `-c`.
 - `env/data/` (git-ignored) is the history, saved queries, boards and `state.json` of the docs session.
 
 ### The demo data
 
-`seed.sh` creates the database `shop` on PostgreSQL (user and password `webtuidb`, port 55432) with `categories`, `products`, `customers`, `orders`, `order_items`, `payments`, `reviews`, `audit_log` and a key-less `no_pk` table, the schema `analytics` with `daily_sales`, the views `paid_orders` and `customer_summary`, the materialized view `top_products`, functions, a trigger, a procedure, the enum `order_status` and the sequence `invoice_seq`. MySQL gets a smaller `shop`, Redis `shop:*` keys and MongoDB a `shop` database with `customers`, `products` and `orders`. MariaDB, ClickHouse, Cassandra and DynamoDB hold only the Compose seed. `seed.sh` talks to the containers by name (`webtuidb-test-postgres-1` and so on), so the Compose project name must stay `webtuidb-test`.
+`seed.sh` creates the database `shop` on PostgreSQL (user and password `manydb`, port 55432) with `categories`, `products`, `customers`, `orders`, `order_items`, `payments`, `reviews`, `audit_log` and a key-less `no_pk` table, the schema `analytics` with `daily_sales`, the views `paid_orders` and `customer_summary`, the materialized view `top_products`, functions, a trigger, a procedure, the enum `order_status` and the sequence `invoice_seq`. MySQL gets a smaller `shop`, Redis `shop:*` keys and MongoDB a `shop` database with `customers`, `products` and `orders`. MariaDB, ClickHouse, Cassandra and DynamoDB hold only the Compose seed. `seed.sh` talks to the containers by name (`manydb-test-postgres-1` and so on), so the Compose project name must stay `manydb-test`.
 
 Rule for every capture: never commit a destructive change to the demo databases. Showing pending edits, previews and dialogs is fine as long as you discard or cancel. If a page needs committed changes (an import, a new table, user management), create objects with a name prefixed by the section (`docs_<section>_…`) and drop them afterwards, or use a scratch database.
 
@@ -104,8 +104,8 @@ docs/tools/tui-shot.sh -o docs/static/img/tui/browsing-filter-bar.png -c "Shop (
 | Option | Meaning |
 |---|---|
 | `-o FILE` | Output PNG (required). The plain-text screen is printed to stdout. |
-| `-c NAME` | Connection to open at start (passed as the argument to webtuidb); leave out for the connection list. |
-| `-a ARGS` | Extra arguments for `webtuidb`, one string, for example `-a "-keys"`. |
+| `-c NAME` | Connection to open at start (passed as the argument to manydb); leave out for the connection list. |
+| `-a ARGS` | Extra arguments for `manydb`, one string, for example `-a "-keys"`. |
 | `-s COLSxROWS` | Terminal size, default `150x42`; `110x30` suits a single dialog. |
 | `-b SECONDS` | Wait after start before the first key (default 2). |
 | `-d SECONDS` | Wait between keys (default 0.4). |
@@ -148,6 +148,6 @@ Search is FlexSearch, built into the theme (`params.search` in `hugo.yaml`: `typ
 
 ## Publishing
 
-The `docs` workflow (`.github/workflows/docs.yml`) builds the site with Hugo 0.169.0 on every push to `main` that touches `docs/**` and deploys it to GitHub Pages; it can also be started by hand. The jobs, permissions and the full-history checkout that `enableGitInfo` needs are described on [Testing]({{< relref "testing" >}}). The Pages setting of the repository must use GitHub Actions as its source. To check the exact build the workflow does, run `hugo -s docs --minify --baseURL "https://outofmemory.github.io/webtuidb/"` locally.
+The `docs` workflow (`.github/workflows/docs.yml`) builds the site with Hugo 0.169.0 on every push to `main` that touches `docs/**` and deploys it to GitHub Pages; it can also be started by hand. The jobs, permissions and the full-history checkout that `enableGitInfo` needs are described on [Testing]({{< relref "testing" >}}). The Pages setting of the repository must use GitHub Actions as its source. To check the exact build the workflow does, run `hugo -s docs --minify --baseURL "https://outofmemory.github.io/manydb/"` locally.
 
 To update Hextra, use the standard Hugo module commands from `docs/` (`hugo mod get -u github.com/imfing/hextra`, then `hugo mod vendor`) and rebuild.

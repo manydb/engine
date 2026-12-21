@@ -18,7 +18,7 @@ import { presetName, themed } from '../../utils/theme'
 
 const TITLE = 'flex items-baseline gap-1.5 px-3 pt-3.5 pb-1 text-[11.5px] text-ink-2 select-none'
 const MI = 'menu-item'
-const colorKey = (conn: string) => `webtuidb-objcolors:${conn}`
+const colorKey = (conn: string) => `manydb-objcolors:${conn}`
 // shortcut: object colours live in this browser's localStorage (per connection); the terminal keeps its own in state.json
 const loadColors = (conn: string): Record<string, string> => { try { return JSON.parse(localStorage.getItem(colorKey(conn)) || '{}') } catch { return {} } }
 const SWATCHES = ['#7aa2f7', '#4fc4a0', '#e0af68', '#ff9a5c', '#f7768e', '#bb9af7']
@@ -68,7 +68,7 @@ export function Sidebar({ open, collapsed, sid, info, meta, onOpen, onQueryText,
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [folders, setFolders] = useState<Set<string>>(new Set()) // open Redis key folders
   // sections (Pinned, Recent, each group, each kind) fold like a dropdown; the folded ones are remembered per connection, and a filter opens them all
-  const foldKey = 'webtuidb.folded.' + info.name
+  const foldKey = 'manydb.folded.' + info.name
   const [folded, setFolded] = useState<Set<string>>(() => { try { return new Set(JSON.parse(localStorage.getItem(foldKey) ?? '[]')) } catch { return new Set() } })
   const fold = (id: string) => setFolded((c) => { const n = new Set(c); n.has(id) ? n.delete(id) : n.add(id); try { localStorage.setItem(foldKey, JSON.stringify([...n])) } catch { /* private mode: not remembered */ } return n })
   const isOpen = (id: string) => !!filter || !folded.has(id)
@@ -81,8 +81,8 @@ export function Sidebar({ open, collapsed, sid, info, meta, onOpen, onQueryText,
   const [createPlan, setCreatePlan] = useState<Plan | null>(null) // its CREATE preview: Cancel goes back to the designer
   useEffect(() => {
     const h = (e: Event) => { if (onAction.current((e as CustomEvent).detail.action)) e.preventDefault() }
-    window.addEventListener('webtuidb:action', h)
-    return () => window.removeEventListener('webtuidb:action', h)
+    window.addEventListener('manydb:action', h)
+    return () => window.removeEventListener('manydb:action', h)
   }, [])
 
   const schemas = useQuery({ queryKey: ['schemas', sid, info.database], queryFn: () => api<{ schemas: string[] | null }>('GET', `/sessions/${sid}/schemas`), enabled: info.caps.Schemas, gcTime: 0 })
@@ -173,7 +173,7 @@ export function Sidebar({ open, collapsed, sid, info, meta, onOpen, onQueryText,
     if (info.caps.Editor !== 'sql') return notify(`${info.driver} has no table designer: create it with a query`)
     const n = await ask('New table name'); if (n?.trim()) setNewTable(n.trim())
   }
-  const fireOpen = (o: DbObject, d: Record<string, unknown>) => window.dispatchEvent(new CustomEvent('webtuidb:open', { cancelable: true, detail: { obj: o, ...d } }))
+  const fireOpen = (o: DbObject, d: Record<string, unknown>) => window.dispatchEvent(new CustomEvent('manydb:open', { cancelable: true, detail: { obj: o, ...d } }))
   // menu entries are dispatched by the action name menus.SidebarObject gives them (the terminal dispatches on the same names)
   const doObject = async (a: string, o: DbObject) => {
     switch (a) {
@@ -183,7 +183,7 @@ export function Sidebar({ open, collapsed, sid, info, meta, onOpen, onQueryText,
       case 'show_structure': return fireOpen(o, { view: 'structure' })
       case 'show_ddl': if (['table', 'view', 'matview'].includes(o.Kind)) return fireOpen(o, { view: 'ddl' }); return ddl(o) // tables and views show it in their own DDL view; the rest have no tab, so it opens in an editor
       case 'edit_definition': return ddl(o)
-      case 'triggers': fireOpen(o, {}); return void setTimeout(() => window.dispatchEvent(new CustomEvent('webtuidb:action', { detail: { action: 'triggers' }, cancelable: true })), 400)
+      case 'triggers': fireOpen(o, {}); return void setTimeout(() => window.dispatchEvent(new CustomEvent('manydb:action', { detail: { action: 'triggers' }, cancelable: true })), 400)
       case 'copy_name': return copyName(o)
       case 'script_create': return script(o, 'create')
       case 'script_drop': return script(o, 'drop')

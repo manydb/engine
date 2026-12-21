@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/board"
-	"webtuidb/internal/db"
+	"manydb/internal/board"
+	"manydb/internal/db"
 )
 
 func TestM13ExporterPanelExportsItsRows(t *testing.T) {

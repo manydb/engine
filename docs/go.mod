@@ -1,4 +1,4 @@
-module webtuidb/docs
+module manydb/docs
 
 go 1.27.3
 

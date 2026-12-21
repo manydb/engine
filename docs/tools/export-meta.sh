@@ -3,7 +3,7 @@
 # so pages can render bindings with {{< action "commit" >}} and the shortcuts table stays in sync.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
-curl -sf -H "Authorization: Bearer $WEBTUIDB_WEB_TOKEN" "$WEBTUIDB_WEB_URL/api/meta" | python3 -c '
+curl -sf -H "Authorization: Bearer $MANYDB_WEB_TOKEN" "$MANYDB_WEB_URL/api/meta" | python3 -c '
 import sys, json
 m = json.load(sys.stdin)
 km = m["keymap"]
@@ -16,4 +16,4 @@ json.dump({"prefix": km["prefix"], "actions": actions, "bindings": km["bindings"
 json.dump(m.get("menus", {}), open(root + "/data/menus.json", "w"), indent=1)
 json.dump({k: m[k] for k in ("drivers", "safeModes", "sslModes", "operators", "passwordCmdPresets", "export", "tags", "themes", "version") if k in m}, open(root + "/data/meta.json", "w"), indent=1)
 print("actions:", len(actions), "bindings:", len(km["bindings"]))
-' "$WEBTUIDB_DOCS_ROOT/docs"
+' "$MANYDB_DOCS_ROOT/docs"

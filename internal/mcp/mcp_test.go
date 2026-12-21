@@ -13,9 +13,9 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 type fakeSess struct {
@@ -426,12 +426,12 @@ func TestReadOnlyNeedsPinner(t *testing.T) {
 func TestRunBoardGuards(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", dir)
-	if err := os.MkdirAll(filepath.Join(dir, "webtuidb", "boards"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "manydb", "boards"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	write := func(name, q string) {
 		body := "name = \"" + name + "\"\n[[panel]]\ntitle = \"p\"\nkind = \"table\"\nquery = \"" + q + "\"\n"
-		if err := os.WriteFile(filepath.Join(dir, "webtuidb", "boards", name+".toml"), []byte(body), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "manydb", "boards", name+".toml"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

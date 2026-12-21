@@ -1,0 +1,187 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/schedule"
+	"manydb/internal/ui"
+)
+
+// scheduler is the [[schedule]] runner of the server, built on first use (so tests that never ask pay nothing).
+type scheduler struct {
+	once   sync.Once
+	runner *schedule.Runner
+	err    error
+	mu     sync.Mutex
+	alerts []map[string]any // alert changes not yet fetched by the page (bounded)
+}
+
+func (s *Server) schedules() (*schedule.Runner, error) {
+	sc := &s.sched
+	sc.once.Do(func() {
+		if len(s.o.Cfg.Schedules) == 0 {
+			return
+		}
+		specs, err := schedule.Parse(s.o.Cfg.Schedules, s.o.Conns)
+		if err != nil {
+			sc.err = err
+			return
+		}
+		open := func(ctx context.Context, c config.Connection) (db.Session, func(), error) {
+			o, err := s.o.Connect(ctx, c) // the guarded connect: masks, the audit log and read_only hold here too
+			if err != nil {
+				return nil, nil, err
+			}
+			return o.Sess, o.Close, nil
+		}
+		sc.runner = schedule.New(specs, s.o.Conns, open, config.DataDir())
+		sc.runner.OnAlert = func(sp schedule.Spec, r schedule.Run, alert bool) {
+			sc.mu.Lock()
+			sc.alerts = append(sc.alerts, map[string]any{"name": sp.Name, "alert": alert, "message": schedule.Message(sp, r, alert), "time": r.Time})
+			if len(sc.alerts) > 50 {
+				sc.alerts = sc.alerts[len(sc.alerts)-50:]
+			}
+			sc.mu.Unlock()
+		}
+	})
+	return sc.runner, sc.err
+}
+
+// StartSchedules starts the timers; Run calls it once the server is listening.
+func (s *Server) StartSchedules(ctx context.Context) {
+	if r, _ := s.schedules(); r != nil {
+		r.Start(ctx)
+	}
+}
+
+func runJSON(r *schedule.Run) any {
+	if r == nil {
+		return nil
+	}
+	return map[string]any{"time": r.Time, "value": r.Value, "rows": r.Rows, "alert": r.Alert, "error": r.Error, "ms": r.Millis}
+}
+
+// listSchedules answers the schedules with their latest runs and the alert changes since the last call
+// (?alerts=1 drains them: the page that asks shows them once).
+func (s *Server) listSchedules(r *http.Request) (any, error) {
+	runner, err := s.schedules()
+	out := map[string]any{"configured": runner != nil, "schedules": []any{}, "alerts": []any{}}
+	if err != nil {
+		out["error"] = err.Error()
+		return out, nil
+	}
+	if runner == nil {
+		return out, nil
+	}
+	list := []any{}
+	for _, st := range runner.Status() {
+		item := map[string]any{"name": st.Name, "connection": st.Connection, "query": st.Query, "every": st.Every.String(), "alert": st.Rule.Text,
+			"running": st.Running, "alerting": !st.Since.IsZero(), "last": runJSON(st.Last)}
+		if !st.Since.IsZero() {
+			item["since"] = st.Since
+		}
+		if !st.Next.IsZero() {
+			item["next"] = st.Next
+		}
+		list = append(list, item)
+	}
+	out["schedules"], out["leader"] = list, runner.Leader()
+	if r.URL.Query().Get("alerts") == "1" {
+		s.sched.mu.Lock()
+		if len(s.sched.alerts) > 0 {
+			out["alerts"], s.sched.alerts = s.sched.alerts, nil
+		}
+		s.sched.mu.Unlock()
+	}
+	return out, nil
+}
+
+func (s *Server) runSchedule(r *http.Request) (any, error) {
+	var req struct{ Name string }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	runner, err := s.schedules()
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	if runner == nil {
+		return nil, bad("no schedules are configured")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	run, err := runner.RunNow(ctx, req.Name)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	return runJSON(&run), nil
+}
+
+// auditLog answers the newest audit entries, oldest first: ?connection= keeps one connection, ?filter= is a
+// substring of the connection, statement, user or error, ?limit= how many (default 500, at most 5000).
+func (s *Server) auditLog(r *http.Request) (any, error) {
+	sec := s.o.Cfg.Security
+	if !sec.Audit {
+		return map[string]any{"enabled": false, "entries": []any{}}, nil
+	}
+	q := r.URL.Query()
+	limit := 500
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, bad("limit must be a positive number")
+		}
+		limit = min(n, 5000)
+	}
+	es, err := guard.Read(sec.AuditFile, q.Get("filter"), 0)
+	if err != nil {
+		return nil, err
+	}
+	if c := q.Get("connection"); c != "" {
+		kept := es[:0:0]
+		for _, e := range es {
+			if e.Connection == c {
+				kept = append(kept, e)
+			}
+		}
+		es = kept
+	}
+	if len(es) > limit {
+		es = es[len(es)-limit:]
+	}
+	if es == nil {
+		es = []guard.Entry{}
+	}
+	return map[string]any{"enabled": true, "entries": es}, nil
+}
+
+// notebookReport runs the posted editor text as a notebook on the session and answers the rendered report.
+func (s *Server) notebookReport(ss *session, r *http.Request) (any, error) {
+	var req struct{ Text, Title, Format string }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		return nil, bad("the editor is empty")
+	}
+	format, ext := "html", "html"
+	switch strings.ToLower(req.Format) {
+	case "", "html":
+	case "markdown", "md":
+		format, ext = "markdown", "md"
+	default:
+		return nil, bad("unknown notebook format %q (want html or markdown)", req.Format)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	report, cells := ui.NotebookReport(ctx, ss.o.Sess, ss.conn, req.Text, req.Title, format)
+	return map[string]any{"name": "notebook." + ext, "content": report, "cells": cells}, nil
+}

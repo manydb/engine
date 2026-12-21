@@ -1,4 +1,4 @@
-// webtuidb is a terminal TablePlus: connect to PostgreSQL, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, CockroachDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB,
+// manydb is a terminal TablePlus: connect to PostgreSQL, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, CockroachDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB,
 // browse and edit data, and run queries, with tmux-style prefix key bindings.
 package main
 
@@ -17,41 +17,48 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/crashlog"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/mcp"
-	"webtuidb/internal/plugin"
-	"webtuidb/internal/store"
-	"webtuidb/internal/ui"
-	"webtuidb/internal/web"
+	"manydb/internal/config"
+	"manydb/internal/crashlog"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/mcp"
+	"manydb/internal/plugin"
+	"manydb/internal/store"
+	"manydb/internal/ui"
+	"manydb/internal/web"
 
-	_ "webtuidb/internal/db/all"
-	_ "webtuidb/internal/db/cassandra"
-	_ "webtuidb/internal/db/clickhouse"
-	_ "webtuidb/internal/db/dynamodb"
-	_ "webtuidb/internal/db/mariadb"
-	_ "webtuidb/internal/db/mongo"
-	_ "webtuidb/internal/db/mysql"
-	_ "webtuidb/internal/db/postgres"
-	_ "webtuidb/internal/db/redis"
+	_ "manydb/internal/db/all"
+	_ "manydb/internal/db/bigquery"
+	_ "manydb/internal/db/cassandra"
+	_ "manydb/internal/db/clickhouse"
+	_ "manydb/internal/db/duckdb"
+	_ "manydb/internal/db/dynamodb"
+	_ "manydb/internal/db/mariadb"
+	_ "manydb/internal/db/mongo"
+	_ "manydb/internal/db/mssql"
+	_ "manydb/internal/db/mysql"
+	_ "manydb/internal/db/oracle"
+	_ "manydb/internal/db/postgres"
+	_ "manydb/internal/db/redis"
+	_ "manydb/internal/db/snowflake"
+	_ "manydb/internal/db/sqlite"
 )
 
 // Version is set at release time with -ldflags "-X main.Version=v1.2.3".
 var Version = "dev"
 
-//go:embed man/webtuidb.1
+//go:embed man/manydb.1
 var manPage string
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "webtuidb:", err)
+		fmt.Fprintln(os.Stderr, "manydb:", err)
 		os.Exit(1)
 	}
 }
 
 func run() error {
+	config.AdoptLegacyEnv() // WEBTUIDB_* from before the rename still count
 	cfgPath := flag.String("config", filepath.Join(config.ConfigDir(), "config.toml"), "path to config.toml")
 	keys := flag.Bool("keys", false, "print the key bindings (after config overrides) and exit")
 	theme := flag.Bool("theme", false, "print the resolved theme as [theme.colors] TOML (paste it into config.toml) and exit")
@@ -70,12 +77,18 @@ func run() error {
 	listConns := flag.Bool("list-connections", false, "print the saved connection names, one per line (used by the completion scripts) and exit")
 	changelogF := flag.Bool("changelog", false, "open the release notes in your browser (prints the URL) and exit")
 	bugreport := flag.Bool("bugreport", false, "print version, OS, terminal, drivers in use and the config with secrets masked, and exit")
-	checkUpd := flag.Bool("check-update", false, "ask GitHub for the latest release and say whether yours is older and exit (webtuidb also updates itself at start: [general] auto_update)")
+	checkUpd := flag.Bool("check-update", false, "ask GitHub for the latest release and say whether yours is older and exit (manydb also updates itself at start: [general] auto_update)")
 	setPass := flag.Bool("set-passcode", false, "read a passcode twice and print the [security] passcode line for config.toml, then exit")
 	themeInst := flag.String("theme-install", "", "install a theme from a git `url`[@ref] into the themes folder and exit")
 	themeUpd := flag.Bool("theme-update", false, "git pull every installed theme and exit")
+	auditF := flag.Bool("audit", false, "print the audit log ([security] audit), oldest first, and exit")
+	auditFilter := flag.String("audit-filter", "", "with -audit: only entries whose connection, statement, user or error contains this `text`")
+	auditLast := flag.Int("audit-last", 200, "with -audit: how many of the newest entries to print (0 = all)")
+	notebookF := flag.String("notebook", "", "run a SQL `file` as a notebook on -notebook-connection, write the report and exit (statements that change data are not run)")
+	notebookConn := flag.String("notebook-connection", "", "with -notebook: the saved connection to run on")
+	notebookOut := flag.String("notebook-out", "", "with -notebook: the report `file` (.md for Markdown, anything else HTML; default: the notebook's name with .html)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: webtuidb [flags] [connection-name | URL]\n       webtuidb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb://\n\nflags:\n")
+		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb://\n\nflags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -83,13 +96,13 @@ func run() error {
 		"frontend": *frontend, "mcp": *mcpStdio, "keys": *keys, "theme": *theme, "man": *man,
 		"completion": *completion != "", "mcp-config": *mcpConfig != "", "list-connections": *listConns, "version": *version,
 		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass,
-		"theme-install": *themeInst != "", "theme-update": *themeUpd,
+		"theme-install": *themeInst != "", "theme-update": *themeUpd, "audit": *auditF, "notebook": *notebookF != "",
 	}, flag.NArg()); err != nil {
 		return err
 	}
 	switch { // these never touch the config, so they work even when it is broken
 	case *version:
-		fmt.Println("webtuidb", versionString())
+		fmt.Println("manydb", versionString())
 		return nil
 	case *man:
 		fmt.Print(manPage)
@@ -177,15 +190,18 @@ func run() error {
 		return fmt.Errorf("%s: %w", *cfgPath, err)
 	}
 	for _, w := range km.Warnings() { // T-P2-06: a [keys] entry that left another action unbound
-		fmt.Fprintln(os.Stderr, "webtuidb:", w)
+		fmt.Fprintln(os.Stderr, "manydb:", w)
 	}
 	if *theme {
 		fmt.Print(ui.ThemeTOML(cfg.Theme))
 		return nil
 	}
+	if *auditF {
+		return printAudit(os.Stdout, cfg.Security, *auditFilter, *auditLast)
+	}
 	if *keys {
 		for _, c := range pluginConflicts {
-			fmt.Fprintln(os.Stderr, "webtuidb: plugin shortcut skipped:", c)
+			fmt.Fprintln(os.Stderr, "manydb: plugin shortcut skipped:", c)
 		}
 		printKeys(cfg.General.Prefix, km)
 		return nil
@@ -201,6 +217,9 @@ func run() error {
 		}
 		return nil
 	}
+	if *notebookF != "" {
+		return runNotebook(cfg, conns, *notebookF, *notebookConn, *notebookOut)
+	}
 	data := config.DataDir()
 	connNames := make([]string, len(conns))
 	for i, c := range conns {
@@ -209,14 +228,14 @@ func run() error {
 	(&store.History{Dir: filepath.Join(data, "history")}).MigrateLegacy(connNames)
 	for _, c := range conns {
 		if c.Unusable != "" {
-			fmt.Fprintf(os.Stderr, "webtuidb: connection %q is unusable: %s\n", c.Name, c.Unusable)
+			fmt.Fprintf(os.Stderr, "manydb: connection %q is unusable: %s\n", c.Name, c.Unusable)
 		}
 	}
 	if *mcpStdio {
 		if cfg.General.AutoUpdate { // stdout is the protocol, so the one line goes to the client's log on stderr
 			go func() {
 				if m := newUpdater().run(); m != "" {
-					fmt.Fprintln(os.Stderr, "webtuidb:", m)
+					fmt.Fprintln(os.Stderr, "manydb:", m)
 				}
 			}()
 		}
@@ -232,7 +251,7 @@ func run() error {
 		return err
 	}
 	if state.Recovered != "" {
-		fmt.Fprintln(os.Stderr, "webtuidb:", state.Recovered)
+		fmt.Fprintln(os.Stderr, "manydb:", state.Recovered)
 	}
 	d := &ui.Deps{
 		Cfg: cfg, CfgPath: *cfgPath, Keys: km, Conns: conns, ConnPath: connPath, State: state,
@@ -242,14 +261,14 @@ func run() error {
 	}
 	if *frontend {
 		if *token == "" {
-			*token = os.Getenv("WEBTUIDB_TOKEN")
+			*token = os.Getenv("MANYDB_TOKEN")
 		}
 		*secure = *secure || *token != ""
-		if pw := os.Getenv("WEBTUIDB_PASSWORD"); pw != "" {
+		if pw := os.Getenv("MANYDB_PASSWORD"); pw != "" {
 			cfg.Web.Password = pw
 		}
-		if *insecure && !*secure && cfg.Web.Password == "" && os.Getenv("WEBTUIDB_INSECURE") != "1" {
-			return fmt.Errorf("--insecure-listen without authentication: pass --secure, or set WEBTUIDB_PASSWORD or WEBTUIDB_TOKEN (or [web] password / --token), or WEBTUIDB_INSECURE=1 to accept an open server")
+		if *insecure && !*secure && cfg.Web.Password == "" && os.Getenv("MANYDB_INSECURE") != "1" {
+			return fmt.Errorf("--insecure-listen without authentication: pass --secure, or set MANYDB_PASSWORD or MANYDB_TOKEN (or [web] password / --token), or MANYDB_INSECURE=1 to accept an open server")
 		}
 		return web.Run(web.Options{
 			Cfg: cfg, Conns: conns, ConnPath: connPath, CfgPath: *cfgPath, State: state, Hist: d.Hist, Queries: d.Queries,
@@ -295,13 +314,13 @@ func mcpSnippet(client, exe string, extra ...string) (snippet, file string, err 
 	ja := string(jb)
 	switch client {
 	case "claude-code":
-		return fmt.Sprintf("{\"mcpServers\":{\"webtuidb\":{\"command\":%s,\"args\":%s}}}\n", q, ja), ".mcp.json (project) or ~/.claude.json", nil
+		return fmt.Sprintf("{\"mcpServers\":{\"manydb\":{\"command\":%s,\"args\":%s}}}\n", q, ja), ".mcp.json (project) or ~/.claude.json", nil
 	case "cursor":
-		return fmt.Sprintf("{\"mcpServers\":{\"webtuidb\":{\"command\":%s,\"args\":%s}}}\n", q, ja), "~/.cursor/mcp.json", nil
+		return fmt.Sprintf("{\"mcpServers\":{\"manydb\":{\"command\":%s,\"args\":%s}}}\n", q, ja), "~/.cursor/mcp.json", nil
 	case "vscode":
-		return fmt.Sprintf("{\"servers\":{\"webtuidb\":{\"type\":\"stdio\",\"command\":%s,\"args\":%s}}}\n", q, ja), ".vscode/mcp.json", nil
+		return fmt.Sprintf("{\"servers\":{\"manydb\":{\"type\":\"stdio\",\"command\":%s,\"args\":%s}}}\n", q, ja), ".vscode/mcp.json", nil
 	case "codex": // Codex reads TOML, not JSON
-		return fmt.Sprintf("[mcp_servers.webtuidb]\ncommand = %s\nargs = %s\n", q, ja), "~/.codex/config.toml", nil
+		return fmt.Sprintf("[mcp_servers.manydb]\ncommand = %s\nargs = %s\n", q, ja), "~/.codex/config.toml", nil
 	}
 	return "", "", fmt.Errorf("unknown MCP client %q (claude-code | codex | cursor | vscode)", client)
 }
@@ -312,7 +331,7 @@ var (
 	flagFiles   = map[string]bool{"config": true, "ssh-log": true}
 )
 
-// completionScript completes the flags of fs, and connection names via `webtuidb -list-connections`.
+// completionScript completes the flags of fs, and connection names via `manydb -list-connections`.
 // shortcut: bash inserts a connection name with a space unquoted, quote it by hand.
 func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 	var b strings.Builder
@@ -324,7 +343,7 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 	}
 	switch shell {
 	case "bash":
-		fmt.Fprintf(&b, "_webtuidb() {\n  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}\n  case ${prev#-} in\n")
+		fmt.Fprintf(&b, "_manydb() {\n  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}\n  case ${prev#-} in\n")
 		for _, n := range names {
 			switch {
 			case flagChoices[n] != "":
@@ -337,10 +356,10 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 		for _, n := range names {
 			dashed = append(dashed, "--"+n)
 		}
-		fmt.Fprintf(&b, "  esac\n  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W %q -- \"$cur\"))\n  else local n; while IFS= read -r n; do [[ $n == \"$cur\"* ]] && COMPREPLY+=(\"$n\"); done < <(webtuidb -list-connections 2>/dev/null); fi\n}\ncomplete -F _webtuidb webtuidb\n", strings.Join(dashed, " "))
+		fmt.Fprintf(&b, "  esac\n  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W %q -- \"$cur\"))\n  else local n; while IFS= read -r n; do [[ $n == \"$cur\"* ]] && COMPREPLY+=(\"$n\"); done < <(manydb -list-connections 2>/dev/null); fi\n}\ncomplete -F _manydb manydb\n", strings.Join(dashed, " "))
 	case "zsh":
 		esc := strings.NewReplacer("'", `'\''`, "[", `\[`, "]", `\]`, ":", `\:`)
-		b.WriteString("#compdef webtuidb\n_webtuidb() {\n  local -a conns\n  _arguments \\\n")
+		b.WriteString("#compdef manydb\n_manydb() {\n  local -a conns\n  _arguments \\\n")
 		fs.VisitAll(func(f *flag.Flag) {
 			val := ""
 			switch {
@@ -353,10 +372,10 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 			}
 			fmt.Fprintf(&b, "    '--%s[%s]%s' \\\n", f.Name, esc.Replace(f.Usage), val)
 		})
-		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(webtuidb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n_webtuidb \"$@\"\n")
+		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n_manydb \"$@\"\n")
 	case "fish":
 		esc := strings.NewReplacer("'", `\'`)
-		b.WriteString("complete -c webtuidb -f\n")
+		b.WriteString("complete -c manydb -f\n")
 		fs.VisitAll(func(f *flag.Flag) {
 			opt := ""
 			switch {
@@ -367,9 +386,9 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 			case !isBool(f):
 				opt = " -x"
 			}
-			fmt.Fprintf(&b, "complete -c webtuidb -l %s%s -d '%s'\n", f.Name, opt, esc.Replace(f.Usage))
+			fmt.Fprintf(&b, "complete -c manydb -l %s%s -d '%s'\n", f.Name, opt, esc.Replace(f.Usage))
 		})
-		b.WriteString("complete -c webtuidb -n __fish_is_first_arg -a '(webtuidb -list-connections 2>/dev/null)'\n")
+		b.WriteString("complete -c manydb -n __fish_is_first_arg -a '(manydb -list-connections 2>/dev/null)'\n")
 	default:
 		return "", fmt.Errorf("unknown shell %q (bash | zsh | fish)", shell)
 	}
@@ -418,7 +437,7 @@ func checkModes(modes map[string]bool, nargs int) error {
 	}
 	slices.Sort(set)
 	if len(set) > 1 {
-		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --theme-install, --theme-update", strings.Join(set, " and "))
+		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
 	}
 	if len(set) == 1 && nargs > 0 {
 		return fmt.Errorf("%s takes no connection or URL argument", set[0])

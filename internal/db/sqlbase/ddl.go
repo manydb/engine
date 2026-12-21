@@ -1,0 +1,513 @@
+package sqlbase
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"manydb/internal/db"
+)
+
+// DDLRules is how an engine spells structure changes. The zero value is the SQL standard spelling.
+type DDLRules struct {
+	// AddColumn is the keyword of ALTER TABLE t <AddColumn> <definition>. "" = "ADD COLUMN".
+	AddColumn string
+	// RenameColumn is the whole statement. Nil = ALTER TABLE t RENAME COLUMN a TO b.
+	RenameColumn func(tbl string, ref db.ObjRef, old, new string) string
+	// ModifyColumn answers the statements that turn old into new (type, NULL, default). Nil = the engine
+	// cannot change a column in place.
+	ModifyColumn func(tbl string, old, new db.Column) ([]string, error)
+	// RenameTable is the whole statement. Nil = ALTER TABLE t RENAME TO new.
+	RenameTable func(tbl string, ref db.ObjRef, newName string) string
+	// DropIndex is the whole statement. Nil = DROP INDEX name (schema-qualified).
+	DropIndex func(tbl string, ref db.ObjRef, index string) string
+	// DropPK is the clause after ALTER TABLE t. Nil = DROP CONSTRAINT <name of the primary index>.
+	DropPK func(old *db.TableDef) (string, error)
+	// FixedConstraints: keys and foreign keys can only be given at CREATE TABLE (SQLite).
+	FixedConstraints bool
+	// ColumnSQL renders one column definition. Nil = name type [DEFAULT d] [NOT NULL] [extra].
+	ColumnSQL func(c db.Column) string
+	// Truncate empties a table. Nil = TRUNCATE TABLE t.
+	Truncate func(tbl string) []string
+	// Clone copies a table's structure (and rows). Nil = CREATE TABLE dst AS SELECT * FROM src [WHERE 1 = 0].
+	Clone func(src, dst string, withData bool) []string
+	// SelectTop is the "first 100 rows" script. Nil = SELECT * with the dialect's row limit.
+	SelectTop func(tbl string) string
+	// NoIndexWhere: partial indexes do not exist; NoFKActions: ON UPDATE is not accepted (Oracle).
+	NoIndexWhere bool
+	NoFKUpdate   bool
+	// NoIndexes: there is no CREATE INDEX at all (Snowflake, BigQuery).
+	NoIndexes bool
+	// KeySuffix follows a PRIMARY KEY or FOREIGN KEY clause: " NOT ENFORCED" on BigQuery, which accepts no other kind.
+	KeySuffix string
+}
+
+var kindKeyword = map[db.Kind]string{db.KindTable: "TABLE", db.KindView: "VIEW", db.KindMatView: "MATERIALIZED VIEW",
+	db.KindFunction: "FUNCTION", db.KindProcedure: "PROCEDURE", db.KindSequence: "SEQUENCE"}
+
+func (s *Session) q(name string) string { return s.E.Dialect.Quote(name) }
+
+func (s *Session) quoteList(cols []string) string {
+	qs := make([]string, len(cols))
+	for i, c := range cols {
+		qs[i] = s.q(c)
+	}
+	return strings.Join(qs, ", ")
+}
+
+func stmts(texts ...string) []db.Statement {
+	out := make([]db.Statement, len(texts))
+	for i, t := range texts {
+		out[i] = db.Statement{Text: t}
+	}
+	return out
+}
+
+// Stmts wraps statement texts for the engines' own Admin functions.
+func Stmts(texts ...string) []db.Statement { return stmts(texts...) }
+
+func (s *Session) truncate(tbl string) []string {
+	if s.E.Truncate != nil {
+		return s.E.Truncate(tbl)
+	}
+	return []string{"TRUNCATE TABLE " + tbl}
+}
+
+func (s *Session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
+	if s.E.Admin != nil {
+		if out, handled, err := s.E.Admin(s, op, ref, opts); handled || err != nil {
+			return out, err
+		}
+	}
+	d := s.E.Dialect
+	name := d.QualifiedName(ref)
+	newName := opts["new_name"]
+	switch op {
+	case db.OpDropObject:
+		kw, ok := kindKeyword[ref.Kind]
+		if !ok {
+			return nil, fmt.Errorf("cannot drop a %s", ref.Kind)
+		}
+		return stmts("DROP " + kw + " " + name), nil
+	case db.OpTruncate:
+		if opts["cascade"] == "true" {
+			return nil, fmt.Errorf("%s has no TRUNCATE ... CASCADE: empty the child tables first", s.E.Label)
+		}
+		return stmts(s.truncate(name)...), nil
+	case db.OpClone:
+		if ref.Kind != db.KindTable {
+			return nil, errors.New("only tables can be cloned")
+		}
+		if newName == "" {
+			return nil, errors.New("clone needs a new name")
+		}
+		dst := d.QualifiedName(db.ObjRef{Schema: ref.Schema, Name: newName})
+		with := opts["with_data"] == "true"
+		if s.E.Clone != nil {
+			return stmts(s.E.Clone(name, dst, with)...), nil
+		}
+		t := "CREATE TABLE " + dst + " AS SELECT * FROM " + name
+		if !with {
+			t += " WHERE 1 = 0"
+		}
+		return stmts(t), nil
+	case db.OpRenameObject:
+		if newName == "" {
+			return nil, errors.New("rename needs a new name")
+		}
+		if ref.Kind != db.KindTable {
+			return nil, fmt.Errorf("%s cannot rename a %s here: drop and create it again", s.E.Label, ref.Kind)
+		}
+		return stmts(s.renameTable(name, ref, newName)), nil
+	case db.OpCreateDatabase, db.OpDropDatabase, db.OpRenameDatabase:
+		return nil, fmt.Errorf("%s: databases are not created, dropped or renamed from here", s.E.Label)
+	case db.OpCreateSchema:
+		if !s.E.Caps.Schemas {
+			return nil, fmt.Errorf("%s has no schemas", s.E.Label)
+		}
+		n := ref.Schema
+		if n == "" {
+			n = ref.Name
+		}
+		if n == "" {
+			return nil, errors.New("create schema needs a name")
+		}
+		return stmts("CREATE SCHEMA " + s.q(n)), nil
+	case db.OpDropSchema:
+		if !s.E.Caps.Schemas {
+			return nil, fmt.Errorf("%s has no schemas", s.E.Label)
+		}
+		n := ref.Schema
+		if n == "" {
+			n = ref.Name
+		}
+		t := "DROP SCHEMA " + s.q(n)
+		if opts["cascade"] == "true" {
+			t += " CASCADE"
+		}
+		return stmts(t), nil
+	}
+	return nil, fmt.Errorf("unknown admin operation %q", op)
+}
+
+func (s *Session) renameTable(tbl string, ref db.ObjRef, newName string) string {
+	if s.E.RenameTable != nil {
+		return s.E.RenameTable(tbl, ref, newName)
+	}
+	return "ALTER TABLE " + tbl + " RENAME TO " + s.q(newName)
+}
+
+// ColumnDef is the standard column definition: name type [DEFAULT d] [NOT NULL] [extra].
+func ColumnDef(quote func(string) string, c db.Column) string {
+	t := quote(c.Name) + " " + c.Type
+	if c.HasDef || c.Default != "" {
+		t += " DEFAULT " + c.Default
+	}
+	if !c.Nullable {
+		t += " NOT NULL"
+	}
+	if c.Extra != "" {
+		t += " " + c.Extra
+	}
+	return t
+}
+
+func (s *Session) columnSQL(c db.Column) string {
+	if s.E.ColumnSQL != nil {
+		return s.E.ColumnSQL(c)
+	}
+	return ColumnDef(s.E.Dialect.Quote, c)
+}
+
+func (s *Session) fkSQL(fk db.ForeignKey) string {
+	t := ""
+	if fk.Name != "" {
+		t = "CONSTRAINT " + s.q(fk.Name) + " "
+	}
+	t += "FOREIGN KEY (" + s.quoteList(fk.Columns) + ") REFERENCES " +
+		s.E.Dialect.QualifiedName(db.ObjRef{Schema: fk.RefSchema, Name: fk.RefTable}) + " (" + s.quoteList(fk.RefColumns) + ")"
+	if fk.OnUpdate != "" && !s.E.NoFKUpdate && action(fk.OnUpdate) != "NO ACTION" {
+		t += " ON UPDATE " + fk.OnUpdate
+	}
+	if fk.OnDelete != "" && action(fk.OnDelete) != "NO ACTION" {
+		t += " ON DELETE " + fk.OnDelete
+	}
+	return t
+}
+
+// indexSQL renders CREATE INDEX; entries that are not table columns are expressions and stay raw.
+func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
+	if s.E.NoIndexes {
+		return "", fmt.Errorf("%s has no indexes", s.E.Label)
+	}
+	if len(ix.Columns) == 0 {
+		return "", fmt.Errorf("index %q has no columns", ix.Name)
+	}
+	if ix.Name == "" {
+		return "", errors.New("an index needs a name")
+	}
+	isCol := map[string]bool{}
+	for _, c := range t.Columns {
+		isCol[c.Name] = true
+	}
+	cols := make([]string, len(ix.Columns))
+	for i, c := range ix.Columns {
+		if cols[i] = c; isCol[c] {
+			cols[i] = s.q(c)
+		}
+	}
+	out := "CREATE "
+	if ix.Unique {
+		out += "UNIQUE "
+	}
+	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")"
+	if strings.TrimSpace(ix.Condition) != "" {
+		if s.E.NoIndexWhere {
+			return "", fmt.Errorf("%s has no partial indexes (index %q has a condition)", s.E.Label, ix.Name)
+		}
+		out += " WHERE " + ix.Condition
+	}
+	return out, nil
+}
+
+func pkOf(t *db.TableDef) []string {
+	if len(t.PrimaryKey) > 0 {
+		return t.PrimaryKey
+	}
+	var pk []string
+	for _, c := range t.Columns {
+		if c.PK {
+			pk = append(pk, c.Name)
+		}
+	}
+	return pk
+}
+
+func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	if new == nil {
+		return nil, errors.New("no table definition")
+	}
+	n := *new
+	if n.Schema == "" && s.E.Caps.Schemas {
+		n.Schema = s.CurrentSchema()
+	}
+	if old == nil {
+		return s.planCreate(&n, true)
+	}
+	o := *old
+	if o.Schema == "" {
+		o.Schema = n.Schema
+	}
+	return s.planAlter(&o, &n)
+}
+
+// planCreate renders CREATE TABLE and its indexes. strict refuses what the engine cannot create (a plan that
+// will run); the DDL view passes false and leaves such parts out.
+func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error) {
+	if strings.TrimSpace(t.Name) == "" || len(t.Columns) == 0 {
+		return nil, errors.New("a table needs a name and at least one column")
+	}
+	var parts []string
+	for _, c := range t.Columns {
+		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
+			return nil, fmt.Errorf("column %q needs a name and a type", c.Name)
+		}
+		parts = append(parts, "  "+s.columnSQL(c))
+	}
+	if pk := pkOf(t); len(pk) > 0 {
+		parts = append(parts, "  PRIMARY KEY ("+s.quoteList(pk)+")"+s.E.KeySuffix)
+	}
+	for _, fk := range t.ForeignKeys {
+		parts = append(parts, "  "+s.fkSQL(fk)+s.E.KeySuffix)
+	}
+	out := stmts("CREATE TABLE " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (\n" + strings.Join(parts, ",\n") + "\n)")
+	for _, ix := range t.Indexes {
+		if ix.Primary {
+			continue
+		}
+		text, err := s.indexSQL(t, ix)
+		if err != nil {
+			if strict {
+				return nil, err
+			}
+			continue
+		}
+		out = append(out, db.Statement{Text: text})
+	}
+	return out, nil
+}
+
+func same(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func action(a string) string {
+	if a = strings.ToUpper(strings.TrimSpace(a)); a == "" {
+		return "NO ACTION"
+	}
+	return a
+}
+
+func fkEqual(a, b db.ForeignKey) bool {
+	return same(a.Columns, b.Columns) && same(a.RefColumns, b.RefColumns) && a.RefTable == b.RefTable &&
+		(a.RefSchema == "" || b.RefSchema == "" || a.RefSchema == b.RefSchema) &&
+		action(a.OnUpdate) == action(b.OnUpdate) && action(a.OnDelete) == action(b.OnDelete)
+}
+
+func indexEqual(a, b db.Index) bool {
+	return same(a.Columns, b.Columns) && a.Unique == b.Unique && strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition)
+}
+
+func defOf(c db.Column) string {
+	if c.HasDef || c.Default != "" {
+		return strings.TrimSpace(c.Default)
+	}
+	return ""
+}
+
+// ColumnChanged says whether type, NULL or default differ.
+func ColumnChanged(a, b db.Column) bool {
+	return !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type)) || a.Nullable != b.Nullable || defOf(a) != defOf(b)
+}
+
+// planAlter orders statements so dependents go first: foreign keys, key and indexes drop, columns drop, rename,
+// change and add, then key, indexes and foreign keys are added and the table is renamed last.
+func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	var out []db.Statement
+	ref := db.ObjRef{Schema: old.Schema, Name: old.Name, Kind: db.KindTable}
+	tbl := s.E.Dialect.QualifiedName(ref)
+	add := func(text string) { out = append(out, db.Statement{Text: text}) }
+	alter := func(clause string) { add("ALTER TABLE " + tbl + " " + clause) }
+	fixed := func(what string) error {
+		return fmt.Errorf("%s cannot change %s of an existing table: create a new table and copy the rows", s.E.Label, what)
+	}
+
+	oldCols := map[string]db.Column{}
+	for _, c := range old.Columns {
+		oldCols[c.Name] = c
+	}
+	kept := map[string]bool{}
+	renamed := map[string]string{}
+	for _, c := range new.Columns {
+		if c.OrigName == "" {
+			continue
+		}
+		if _, ok := oldCols[c.OrigName]; !ok {
+			return nil, fmt.Errorf("column %q was renamed from %q, which does not exist", c.Name, c.OrigName)
+		}
+		kept[c.OrigName] = true
+		renamed[c.OrigName] = c.Name
+	}
+
+	newFK := map[string]db.ForeignKey{}
+	for _, fk := range new.ForeignKeys {
+		newFK[fk.Name] = fk
+	}
+	for _, fk := range old.ForeignKeys {
+		if nf, ok := newFK[fk.Name]; !ok || !fkEqual(fk, nf) {
+			if s.E.FixedConstraints {
+				return nil, fixed("the foreign keys")
+			}
+			if fk.Name == "" {
+				return nil, errors.New("a foreign key without a name cannot be dropped")
+			}
+			alter("DROP CONSTRAINT " + s.q(fk.Name))
+		}
+	}
+
+	oldPK := append([]string(nil), pkOf(old)...)
+	for i, c := range oldPK {
+		if nn, ok := renamed[c]; ok {
+			oldPK[i] = nn
+		}
+	}
+	newPK := pkOf(new)
+	pkChanged := !same(oldPK, newPK)
+	if pkChanged && s.E.FixedConstraints {
+		return nil, fixed("the primary key")
+	}
+	if pkChanged && len(oldPK) > 0 {
+		if s.E.DropPK != nil {
+			clause, err := s.E.DropPK(old)
+			if err != nil {
+				return nil, err
+			}
+			alter(clause)
+		} else {
+			name := ""
+			for _, ix := range old.Indexes {
+				if ix.Primary {
+					name = ix.Name
+				}
+			}
+			if name == "" {
+				return nil, errors.New("the primary key's constraint name is not known: drop it in the SQL editor")
+			}
+			alter("DROP CONSTRAINT " + s.q(name))
+		}
+	}
+
+	newIx := map[string]db.Index{}
+	for _, ix := range new.Indexes {
+		newIx[ix.Name] = ix
+	}
+	dropped := map[string]bool{}
+	for _, ix := range old.Indexes {
+		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
+			if s.E.DropIndex != nil {
+				add(s.E.DropIndex(tbl, ref, ix.Name))
+			} else {
+				add("DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: ix.Name}))
+			}
+			dropped[ix.Name] = true
+		}
+	}
+
+	for _, c := range old.Columns {
+		if !kept[c.Name] {
+			alter("DROP COLUMN " + s.q(c.Name))
+		}
+	}
+	for _, c := range new.Columns {
+		if c.OrigName != "" && c.OrigName != c.Name {
+			if s.E.RenameColumn != nil {
+				add(s.E.RenameColumn(tbl, ref, c.OrigName, c.Name))
+			} else {
+				alter("RENAME COLUMN " + s.q(c.OrigName) + " TO " + s.q(c.Name))
+			}
+		}
+	}
+	addKW := s.E.AddColumn
+	if addKW == "" {
+		addKW = "ADD COLUMN"
+	}
+	for _, c := range new.Columns {
+		if c.OrigName == "" {
+			if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
+				return nil, fmt.Errorf("column %q needs a name and a type", c.Name)
+			}
+			alter(addKW + " " + s.columnSQL(c))
+			continue
+		}
+		oc := oldCols[c.OrigName]
+		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
+			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
+		}
+		if !ColumnChanged(oc, c) {
+			continue
+		}
+		if s.E.ModifyColumn == nil {
+			return nil, fmt.Errorf("%s cannot change the type, NULL or default of an existing column (%q): add a new column and copy the values", s.E.Label, c.Name)
+		}
+		oc.Name = c.Name // the rename already ran
+		texts, err := s.E.ModifyColumn(tbl, oc, c)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range texts {
+			add(t)
+		}
+	}
+
+	if pkChanged && len(newPK) > 0 {
+		alter("ADD PRIMARY KEY (" + s.quoteList(newPK) + ")")
+	}
+	oldIx := map[string]bool{}
+	for _, ix := range old.Indexes {
+		oldIx[ix.Name] = !dropped[ix.Name]
+	}
+	cur := &db.TableDef{Schema: old.Schema, Name: old.Name, Columns: new.Columns} // still under the old name
+	for _, ix := range new.Indexes {
+		if !ix.Primary && !(ix.Name != "" && oldIx[ix.Name]) {
+			text, err := s.indexSQL(cur, ix)
+			if err != nil {
+				return nil, err
+			}
+			add(text)
+		}
+	}
+	oldFK := map[string]db.ForeignKey{}
+	for _, fk := range old.ForeignKeys {
+		oldFK[fk.Name] = fk
+	}
+	for _, fk := range new.ForeignKeys {
+		if of, ok := oldFK[fk.Name]; !ok || fk.Name == "" || !fkEqual(of, fk) {
+			if s.E.FixedConstraints {
+				return nil, fixed("the foreign keys")
+			}
+			alter("ADD " + s.fkSQL(fk))
+		}
+	}
+	if new.Name != old.Name {
+		add(s.renameTable(tbl, ref, new.Name))
+	}
+	return out, nil
+}

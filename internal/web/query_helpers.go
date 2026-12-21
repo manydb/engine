@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/db"
+	"manydb/internal/sqlfmt"
 	"net/http"
-	"webtuidb/internal/db"
-	"webtuidb/internal/sqlfmt"
 )
 
 func (s *Server) format(r *http.Request) (any, error) {

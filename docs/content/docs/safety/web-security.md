@@ -1,10 +1,10 @@
 ---
 title: Web security
-description: "How webtuidb --frontend keeps the browser UI to you: the access token, the optional password login, TLS, loopback-only listening, origin checks, Docker and deep links."
+description: "How manydb --frontend keeps the browser UI to you: the access token, the optional password login, TLS, loopback-only listening, origin checks, Docker and deep links."
 weight: 40
 ---
 
-`webtuidb --frontend` serves the web UI and an HTTP API that can do everything the terminal can, with your
+`manydb --frontend` serves the web UI and an HTTP API that can do everything the terminal can, with your
 saved passwords. It is built to be reachable only by you: it listens on the loopback address, every API call
 needs a secret token, and requests from other web sites are refused. This page explains each layer and what
 you must add before you expose it to a network. The terminal UI opens no port, so none of this applies to it.
@@ -16,14 +16,14 @@ you must add before you expose it to a network. The terminal UI opens no port, s
 On start the server prints one line:
 
 ```
-webtuidb web UI: http://127.0.0.1:7788/#token=3f9c…
+manydb web UI: http://127.0.0.1:7788/#token=3f9c…
 ```
 
 - The token is 32 random hex characters, new on every start, unless you fix it with `--token <value>` or the
-  environment variable `WEBTUIDB_TOKEN` (the flag wins over the variable).
+  environment variable `MANYDB_TOKEN` (the flag wins over the variable).
 - It sits after `#`, in the URL fragment. Browsers never send the fragment to a server, so it does not reach
   access logs or proxies.
-- When the page loads it moves the token into the tab's `sessionStorage` (key `webtuidb-token`) and removes it
+- When the page loads it moves the token into the tab's `sessionStorage` (key `manydb-token`) and removes it
   from the address bar, so it is not in your history or in a screenshot of the URL. If storage is blocked
   (some private modes), the token lives in memory until you reload.
 - Every API call sends it as `Authorization: Bearer <token>`. The server compares it in constant time.
@@ -36,11 +36,11 @@ webtuidb web UI: http://127.0.0.1:7788/#token=3f9c…
 - **Copy link** in the tab menu copies a plain address without the token on purpose: the fragment would hand
   the API to whoever you paste the link to.
 - **Open workspace in a new browser tab** in the tab menu hands the token to the new tab through `localStorage` (key
-  `webtuidb-handoff`): it is written just before the tab opens, read and deleted by the new tab, and ignored if
+  `manydb-handoff`): it is written just before the tab opens, read and deleted by the new tab, and ignored if
   it is older than 15 seconds. The token never shows in that tab's URL. If storage is blocked, the address gets
   the `#token=` fragment instead.
 - An address typed or pasted into a fresh tab without the token shows "This link needs the access token" with
-  "Open the address that `webtuidb --frontend` printed, then open this link in the same browser."
+  "Open the address that `manydb --frontend` printed, then open this link in the same browser."
 
 {{< ui web="safety-web-no-token" >}}A deep link opened in a tab that has no token.{{< /ui >}}
 
@@ -61,11 +61,11 @@ shared terminal or a container log:
 password = "a long passphrase"
 ```
 
-or `WEBTUIDB_PASSWORD=…` in the environment, which overrides `[web] password`. The settings screen never shows or
+or `MANYDB_PASSWORD=…` in the environment, which overrides `[web] password`. The settings screen never shows or
 edits `web.password`.
 
 - The page shows **Sign in** with a **Password** field. The button stays disabled until you type.
-- A right password returns a login cookie, `webtuidb_session`: a random value the server keeps in memory, valid for
+- A right password returns a login cookie, `manydb_session`: a random value the server keeps in memory, valid for
   12 hours, `HttpOnly` (scripts cannot read it), `SameSite=Strict` (other sites cannot send it), `Path=/`, and
   `Secure` when TLS is on. Browsers scope cookies by host name, not by port, so other local servers on the same
   host name receive it too; it is useless to them because only this server's memory knows the value.
@@ -76,7 +76,7 @@ edits `web.password`.
   can reach the port can also keep you out for a minute at a time.
 - Without a password set, `POST /api/login` answers "login is not enabled ([web] password is not set)".
 
-**Log out** (on the Connections page, and in the connection switcher of a workspace) closes this tab's database sessions, expires the login cookie and forgets the token. It is shown only when there is something to sign out of: a `[web] password`, or a token (`--secure`, `--token`, `WEBTUIDB_TOKEN`). Otherwise a session ends when:
+**Log out** (on the Connections page, and in the connection switcher of a workspace) closes this tab's database sessions, expires the login cookie and forgets the token. It is shown only when there is something to sign out of: a `[web] password`, or a token (`--secure`, `--token`, `MANYDB_TOKEN`). Otherwise a session ends when:
 
 - you close the browser tab (the token in `sessionStorage` goes with it; with a password, the cookie remains
   until it expires);
@@ -106,9 +106,9 @@ on plain HTTP the token, the login password and your data cross the network unen
 | anything else (`0.0.0.0:7788`, a LAN address) | refused: `refusing to listen on "0.0.0.0:7788": not a loopback address (pass --insecure-listen to override; credentials will cross the network)` |
 
 With `--insecure-listen` a non-loopback address is accepted, but only with authentication you chose yourself:
-without `--token`, `WEBTUIDB_TOKEN`, `[web] password` or `WEBTUIDB_PASSWORD` the start fails with
-`--insecure-listen without authentication: set WEBTUIDB_PASSWORD or WEBTUIDB_TOKEN (or [web] password / --token), or WEBTUIDB_INSECURE=1 to accept an open server`.
-`WEBTUIDB_INSECURE=1` accepts the random token alone. Without TLS on a non-loopback address the server also prints
+without `--token`, `MANYDB_TOKEN`, `[web] password` or `MANYDB_PASSWORD` the start fails with
+`--insecure-listen without authentication: set MANYDB_PASSWORD or MANYDB_TOKEN (or [web] password / --token), or MANYDB_INSECURE=1 to accept an open server`.
+`MANYDB_INSECURE=1` accepts the random token alone. Without TLS on a non-loopback address the server also prints
 "WARNING: serving plain HTTP on …; the token, any login password and your data cross the network unencrypted
 (set [web] tls_cert and tls_key)".
 
@@ -129,22 +129,22 @@ requests before it looks at the token:
 - **Content type.** Request bodies must be `application/json`; a form post from another site gets "Content-Type
   must be application/json" (HTTP 415).
 
-A refused origin gets HTTP 403 "origin not allowed (set WEBTUIDB_DEV_ORIGIN=http://host:port to allow a dev front
+A refused origin gets HTTP 403 "origin not allowed (set MANYDB_DEV_ORIGIN=http://host:port to allow a dev front
 end)". A missing or wrong token gets HTTP 401 "unauthorized". API answers are sent with `Cache-Control: no-store`.
 
-`WEBTUIDB_DEV_ORIGIN` (comma-separated origins, such as `http://localhost:5173`) allows a front end served from
+`MANYDB_DEV_ORIGIN` (comma-separated origins, such as `http://localhost:5173`) allows a front end served from
 another port during development; the token is still required, and the server prints a warning while it is set.
 See [Development](../../web-ui/development/).
 
 ## Docker
 
-The image runs `webtuidb --frontend --listen 0.0.0.0:7788 --insecure-listen`, because inside a container the
+The image runs `manydb --frontend --listen 0.0.0.0:7788 --insecure-listen`, because inside a container the
 port must be reachable from outside. The rules above therefore make it refuse to start unless you pass
-`WEBTUIDB_PASSWORD` or `WEBTUIDB_TOKEN` (or explicitly `WEBTUIDB_INSECURE=1`):
+`MANYDB_PASSWORD` or `MANYDB_TOKEN` (or explicitly `MANYDB_INSECURE=1`):
 
 ```sh
-docker run -p 127.0.0.1:7788:7788 -e WEBTUIDB_PASSWORD=… --user $(id -u) \
-  -v ~/.config/webtuidb:/home/nonroot/.config/webtuidb webtuidb
+docker run -p 127.0.0.1:7788:7788 -e MANYDB_PASSWORD=… --user $(id -u) \
+  -v ~/.config/manydb:/home/nonroot/.config/manydb manydb
 ```
 
 Publish the port on `127.0.0.1` as shown, so only your machine reaches it. The image serves plain HTTP; put TLS in
@@ -154,12 +154,12 @@ front of it, or mount a certificate and set `tls_cert` / `tls_key`, before you p
 
 | Setting | Where | Meaning |
 |---|---|---|
-| `password` | `[web]` in `config.toml`, or `WEBTUIDB_PASSWORD` | sign-in page in front of the token |
+| `password` | `[web]` in `config.toml`, or `MANYDB_PASSWORD` | sign-in page in front of the token |
 | `tls_cert`, `tls_key` | `[web]` | serve HTTPS |
-| `--token`, `WEBTUIDB_TOKEN` | flag / environment | fixed token instead of a random one |
+| `--token`, `MANYDB_TOKEN` | flag / environment | fixed token instead of a random one |
 | `--listen` | flag | address, default `127.0.0.1:7788` |
-| `--insecure-listen`, `WEBTUIDB_INSECURE=1` | flag / environment | allow a non-loopback address; accept it without a password or fixed token |
-| `WEBTUIDB_DEV_ORIGIN` | environment | extra allowed origins for development |
+| `--insecure-listen`, `MANYDB_INSECURE=1` | flag / environment | allow a non-loopback address; accept it without a password or fixed token |
+| `MANYDB_DEV_ORIGIN` | environment | extra allowed origins for development |
 
 `config.toml` is set to mode `0600` when it holds `[web] password`. See [Serving the web UI](../../web-ui/serving/)
 and the [configuration reference](../../configuration/).

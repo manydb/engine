@@ -23,7 +23,7 @@ export function Nav() {
   return (
     <header className={`fixed inset-x-0 top-0 z-40 border-b border-white/6 bg-page/75 backdrop-blur-xl transition-transform duration-300 ${shown ? 'translate-y-0' : '-translate-y-full'}`}>
       <nav aria-label="Main" className="mx-auto flex h-14 items-center gap-7 px-[clamp(28px,4.5vw,70px)]">
-        <a href="#top" className="flex items-center gap-2.5 text-[19px] font-medium no-underline"><Brand size={26} />webtuidb</a>
+        <a href="#top" className="flex items-center gap-2.5 text-[19px] font-medium no-underline"><Brand size={26} />manydb</a>
         <span className="flex-1" />
         <a href={DOCS} className="text-[15px] no-underline max-sm:hidden">Docs <ArrowOut className="inline size-3.5" /></a>
         <a href={GH} className="text-[15px] no-underline max-sm:hidden">GitHub <ArrowOut className="inline size-3.5" /></a>
@@ -39,7 +39,7 @@ export function Hero() {
       <div className={`${PANEL} flex flex-col justify-end bg-tile ${PAD} max-lg:pt-16`}>
         <Brand size={72} live layers />
         <h1 className="m-0 mt-8 text-[clamp(30px,2.3vw,36px)] font-medium leading-[1.08] tracking-[-.03em]">
-          Meet webtuidb.<span className="block text-ink-2">Every database in a browser tab.</span>
+          Meet manydb.<span className="block text-ink-2">Every database in a browser tab.</span>
         </h1>
         <div className="mt-8 flex flex-wrap gap-2">
           <Pill dark href="#install"><DownloadGlyph />Install</Pill>
@@ -60,7 +60,7 @@ export function Hero() {
           <Clip eager src={`/video/browse.mp4?v=${CLIPS_V}`} poster={`/video/browse.webp?v=${CLIPS_V}`} label="The web UI: opening the customers table, jumping to orders with Open anything, and filtering on paid" className="aspect-[1440/816]" button="bottom-3 left-3" />
         </Window>
         <div className="absolute bottom-[5%] left-1/2 flex -translate-x-1/2 max-sm:hidden items-center gap-2.5 whitespace-nowrap rounded-[18px] bg-black/35 px-4 py-2.5 font-mono text-[13.5px] shadow-[0_10px_30px_-10px_rgba(0,0,0,.6),inset_0_0_0_1px_rgba(255,255,255,.14)] backdrop-blur-xl">
-          <span className="text-ink-2">$</span> webtuidb --frontend<i className="h-4 w-2 animate-blink bg-blue" />
+          <span className="text-ink-2">$</span> manydb --frontend<i className="h-4 w-2 animate-blink bg-blue" />
         </div>
       </div>
 
@@ -82,8 +82,8 @@ export function Intro() {
   return (
     <section className={`${PANEL} glow`}>
       <div className={`${PAD} max-w-[760px] pb-0!`}>
-        <Lead dark title="webtuidb is a database client that runs on your machine and opens in your browser.">
-          Run <code className="whitespace-nowrap font-mono text-[.9em] text-moon">webtuidb --frontend</code>, open the tab, and browse, edit and query with the keyboard or the mouse. It is one binary, with no account to make.
+        <Lead dark title="manydb is a database client that runs on your machine and opens in your browser.">
+          Run <code className="whitespace-nowrap font-mono text-[.9em] text-moon">manydb --frontend</code>, open the tab, and browse, edit and query with the keyboard or the mouse. It is one binary, with no account to make.
         </Lead>
       </div>
       <Clip
@@ -113,11 +113,11 @@ export function Changes() {
 
 type Cmd = { title: string; cmd: string; out?: string[]; note?: string }
 const CMDS: Cmd[] = [
-  { title: 'Print the MCP entry for your AI client.', cmd: 'webtuidb -mcp-config claude-code', out: ['# put this in .mcp.json (project) or ~/.claude.json', '{"mcpServers":{"webtuidb":{"command":"/usr/local/bin/webtuidb","args":["--mcp"]}}}'] },
-  { title: 'Serve the tools over stdio.', cmd: 'webtuidb --mcp', note: 'Waits on stdin for the client, and exits when it closes.' },
-  { title: 'Open the web UI for this machine.', cmd: 'webtuidb --frontend', out: ['webtuidb web UI: http://127.0.0.1:7788/'] },
-  { title: 'Ask for a token as well.', cmd: 'webtuidb --frontend --secure', out: ['webtuidb web UI: http://127.0.0.1:7788/#token=4f0d9c2e7b1a8e35d6c0f9a2b7e41c58'] },
-  { title: 'List every key binding.', cmd: 'webtuidb -keys', out: ['prefix: C-d   (every action below is: prefix, then the key)', '', '[global]', '  help                       ?          list key bindings', '  open_anything              p          open anything', '  open_connection            K          open connection', '  new_query_tab              e          new SQL editor tab', '  …'] },
+  { title: 'Print the MCP entry for your AI client.', cmd: 'manydb -mcp-config claude-code', out: ['# put this in .mcp.json (project) or ~/.claude.json', '{"mcpServers":{"manydb":{"command":"/usr/local/bin/manydb","args":["--mcp"]}}}'] },
+  { title: 'Serve the tools over stdio.', cmd: 'manydb --mcp', note: 'Waits on stdin for the client, and exits when it closes.' },
+  { title: 'Open the web UI for this machine.', cmd: 'manydb --frontend', out: ['manydb web UI: http://127.0.0.1:7788/'] },
+  { title: 'Ask for a token as well.', cmd: 'manydb --frontend --secure', out: ['manydb web UI: http://127.0.0.1:7788/#token=4f0d9c2e7b1a8e35d6c0f9a2b7e41c58'] },
+  { title: 'List every key binding.', cmd: 'manydb -keys', out: ['prefix: C-d   (every action below is: prefix, then the key)', '', '[global]', '  help                       ?          list key bindings', '  open_anything              p          open anything', '  open_connection            K          open connection', '  new_query_tab              e          new SQL editor tab', '  …'] },
 ]
 
 export function Agents() {
@@ -151,7 +151,7 @@ export function Agents() {
                 <Chevron className={`size-4 shrink-0 transition-transform duration-300 ${n === i ? 'rotate-90' : ''}`} />{x.title}
               </button>
               <div className={`grid transition-[grid-template-rows] duration-300 ${n === i ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
-                <div className="overflow-hidden"><code className="mb-2 ml-7 block w-fit max-w-[calc(100%-28px)] overflow-x-auto whitespace-nowrap rounded-[10px] bg-white/6 px-4 py-2.5 font-mono text-[13.5px]"><span className="text-moon-2">$ </span><span className="text-red">webtuidb</span>{x.cmd.slice(8)}</code></div>
+                <div className="overflow-hidden"><code className="mb-2 ml-7 block w-fit max-w-[calc(100%-28px)] overflow-x-auto whitespace-nowrap rounded-[10px] bg-white/6 px-4 py-2.5 font-mono text-[13.5px]"><span className="text-moon-2">$ </span><span className="text-red">manydb</span>{x.cmd.slice(8)}</code></div>
               </div>
             </li>
           ))}
@@ -161,10 +161,10 @@ export function Agents() {
       </div>
       <div className="relative min-h-[360px] rounded-[16px] bg-[radial-gradient(rgba(255,255,255,.09)_1px,transparent_1px)] [background-size:18px_18px] lg:p-10">
         <div className="overflow-hidden rounded-[14px] bg-[#0a0b10] shadow-[0_40px_100px_-30px_rgba(0,0,0,.9)] ring-1 ring-white/10" aria-live="polite">
-          <div className="flex items-center gap-2 border-b border-white/6 px-4 py-3 text-[12.5px] text-moon-2"><Brand size={16} /><b className="font-medium text-moon">webtuidb</b> ~/code/shop</div>
+          <div className="flex items-center gap-2 border-b border-white/6 px-4 py-3 text-[12.5px] text-moon-2"><Brand size={16} /><b className="font-medium text-moon">manydb</b> ~/code/shop</div>
           <pre className="m-0 min-h-[300px] overflow-x-auto whitespace-pre-wrap break-all px-5 py-4 font-mono text-[13px] leading-[1.75]">
             <span className="text-green">❯ </span>{c.cmd.slice(0, typed)}{!done && <i className="inline-block h-[1em] w-[.55em] translate-y-[2px] animate-blink bg-moon" />}
-            {done && (c.out ?? []).map((l, n) => <span key={c.cmd + n} className={`block animate-rise ${l.startsWith('#') ? 'text-moon-2' : l.startsWith('webtuidb web UI') ? 'text-blue' : 'text-moon/85'}`} style={{ animationDelay: `${n * 50}ms` }}>{l || ' '}</span>)}
+            {done && (c.out ?? []).map((l, n) => <span key={c.cmd + n} className={`block animate-rise ${l.startsWith('#') ? 'text-moon-2' : l.startsWith('manydb web UI') ? 'text-blue' : 'text-moon/85'}`} style={{ animationDelay: `${n * 50}ms` }}>{l || ' '}</span>)}
             {done && c.note && <span className="block animate-rise text-moon-2">{c.note}</span>}
             {done && <span className="mt-1 block"><span className="text-green">❯ </span><i className="inline-block h-[1em] w-[.55em] translate-y-[2px] animate-blink bg-moon" /></span>}
           </pre>
@@ -252,8 +252,8 @@ export function Terminal() {
   return (
     <section className={`${PANEL} grid items-center gap-12 bg-tile ${PAD} lg:grid-cols-[4fr_7fr]`}>
       <div>
-        <Lead title="Prefer the terminal?">Run webtuidb without <code className="font-mono text-[.9em]">--frontend</code> and the same app opens in your terminal, with the same keys and the same config. It works over SSH like any terminal program.</Lead>
-        <CopyLine text="webtuidb" className="mt-8 w-fit" />
+        <Lead title="Prefer the terminal?">Run manydb without <code className="font-mono text-[.9em]">--frontend</code> and the same app opens in your terminal, with the same keys and the same config. It works over SSH like any terminal program.</Lead>
+        <CopyLine text="manydb" className="mt-8 w-fit" />
       </div>
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img src="/img/tui-browsing-grid-overview.webp" width={1800} height={1062} loading="lazy" alt="The terminal UI showing the orders table, with an overview of its columns, indexes and foreign keys." className="block h-auto w-full rounded-[12px] shadow-[0_30px_80px_-24px_rgba(0,0,0,.8)] ring-1 ring-white/8" />
@@ -266,7 +266,7 @@ export function Install() {
     <section id="install" className="scroll-mt-20 px-[clamp(28px,4.5vw,64px)] py-[clamp(56px,8vw,110px)]">
       <div className="flex flex-wrap items-center gap-x-7 gap-y-6">
         <Brand size={80} live layers />
-        <h2 className="m-0 text-[clamp(28px,3vw,42px)] font-medium tracking-[-.03em]">Install webtuidb</h2>
+        <h2 className="m-0 text-[clamp(28px,3vw,42px)] font-medium tracking-[-.03em]">Install manydb</h2>
         <span className="flex-1" />
         <div className="flex gap-2"><Pill href={DOCS} className="text-[18px]">Docs</Pill><Pill dark href={`${GH}/releases`} className="text-[18px]"><DownloadGlyph className="size-5" />Download</Pill></div>
       </div>
@@ -282,7 +282,7 @@ export function Install() {
 export function Footer() {
   return (
     <footer className="flex items-center gap-6 px-[clamp(28px,4.5vw,64px)] pb-10 font-mono text-[14px]">
-      <a href="#top" className="flex items-center gap-2 text-[16px] font-medium no-underline"><Brand size={20} />webtuidb</a>
+      <a href="#top" className="flex items-center gap-2 text-[16px] font-medium no-underline"><Brand size={20} />manydb</a>
       <i className="h-px flex-1 bg-white/10" />
       <a href={GH} className="no-underline">GitHub</a><a href={DOCS} className="no-underline">Docs</a><a href={`${GH}/releases`} className="no-underline max-sm:hidden">Releases</a>
     </footer>

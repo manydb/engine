@@ -1,0 +1,223 @@
+package oracle
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
+)
+
+func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
+	res, err := s.Q(ctx, `SELECT username FROM all_users WHERE oracle_maintained = 'N' OR username = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') ORDER BY username`)
+	if err != nil {
+		return nil, fmt.Errorf("list schemas: %w", err)
+	}
+	out := make([]string, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = sqlbase.Str(r[0])
+	}
+	return out, nil
+}
+
+var kinds = map[string]db.Kind{"TABLE": db.KindTable, "VIEW": db.KindView, "MATERIALIZED VIEW": db.KindMatView,
+	"PROCEDURE": db.KindProcedure, "FUNCTION": db.KindFunction, "SEQUENCE": db.KindSequence}
+
+func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
+	// A materialized view is listed twice (its container table too): keep the MATERIALIZED VIEW row only.
+	res, err := s.Q(ctx, `SELECT o.object_name, o.object_type, t.num_rows
+		FROM all_objects o LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name AND o.object_type = 'TABLE'
+		WHERE o.owner = :1 AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'SEQUENCE')
+			AND o.generated = 'N' AND o.object_name NOT LIKE 'BIN$%'
+			AND NOT (o.object_type = 'TABLE' AND EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name))
+		ORDER BY CASE o.object_type WHEN 'TABLE' THEN 0 WHEN 'VIEW' THEN 1 WHEN 'MATERIALIZED VIEW' THEN 2 ELSE 3 END, o.object_name`, schema)
+	if err != nil {
+		return nil, fmt.Errorf("list objects: %w", err)
+	}
+	out := make([]db.Object, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: kinds[sqlbase.Str(r[1])]}}
+		if r[2] != nil {
+			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
+// typeName renders a column type the way it is written in DDL.
+func typeName(typ string, length, charLen int64, charUsed string, precision, scale any) string {
+	switch typ {
+	case "VARCHAR2", "CHAR":
+		if charUsed == "C" {
+			return fmt.Sprintf("%s(%d CHAR)", typ, charLen)
+		}
+		return fmt.Sprintf("%s(%d)", typ, length)
+	case "NVARCHAR2", "NCHAR":
+		return fmt.Sprintf("%s(%d)", typ, charLen)
+	case "RAW":
+		return fmt.Sprintf("RAW(%d)", length)
+	case "NUMBER":
+		switch {
+		case precision == nil:
+			return "NUMBER"
+		case scale == nil || sqlbase.Int(scale) == 0:
+			return fmt.Sprintf("NUMBER(%d)", sqlbase.Int(precision))
+		}
+		return fmt.Sprintf("NUMBER(%d,%d)", sqlbase.Int(precision), sqlbase.Int(scale))
+	case "FLOAT":
+		if precision != nil && sqlbase.Int(precision) != 126 {
+			return fmt.Sprintf("FLOAT(%d)", sqlbase.Int(precision))
+		}
+	}
+	return typ
+}
+
+func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
+	res, err := s.Q(ctx, `SELECT c.column_name, c.data_type, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable,
+			c.data_default, c.identity_column, c.virtual_column,
+			(SELECT COUNT(*) FROM all_constraints k JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
+				WHERE k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'P' AND kc.column_name = c.column_name),
+			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name)
+		FROM all_tab_cols c WHERE c.owner = :1 AND c.table_name = :2 AND c.hidden_column = 'NO' ORDER BY c.column_id`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
+	}
+	fks, err := foreignKeys(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]db.Column, len(res.Rows))
+	for i, r := range res.Rows {
+		c := db.Column{Name: sqlbase.Str(r[0]), Type: typeName(sqlbase.Str(r[1]), sqlbase.Int(r[2]), sqlbase.Int(r[3]), sqlbase.Str(r[4]), r[5], r[6]),
+			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0}
+		def := strings.TrimSpace(sqlbase.Str(r[8]))
+		switch {
+		case sqlbase.Str(r[9]) == "YES":
+			gen := sqlbase.Str(r[12])
+			if gen == "" {
+				gen = "ALWAYS"
+			}
+			c.Extra = "GENERATED " + gen + " AS IDENTITY"
+		case sqlbase.Str(r[10]) == "YES":
+			c.Extra = "GENERATED ALWAYS AS (" + def + ") VIRTUAL"
+		case def != "" && !strings.EqualFold(def, "NULL"):
+			c.Default, c.HasDef = def, true
+		}
+		for j := range fks {
+			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {
+				c.FK = &fks[j]
+			}
+		}
+		out[i] = c
+	}
+	return out, nil
+}
+
+func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
+	res, err := s.Q(ctx, `SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name,
+			(SELECT COUNT(*) FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type = 'P' AND k.index_name = i.index_name)
+		FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+		WHERE i.table_owner = :1 AND i.table_name = :2 AND i.index_type <> 'LOB'
+		ORDER BY 5 DESC, i.index_name, ic.column_position`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
+	}
+	var out []db.Index
+	for _, r := range res.Rows {
+		name := sqlbase.Str(r[0])
+		if len(out) == 0 || out[len(out)-1].Name != name {
+			out = append(out, db.Index{Name: name, Unique: sqlbase.Str(r[1]) == "UNIQUE", Algorithm: strings.ToLower(sqlbase.Str(r[2])), Primary: sqlbase.Int(r[4]) > 0})
+		}
+		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[3]))
+	}
+	return out, nil
+}
+
+func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trigger, error) {
+	res, err := s.Q(ctx, `SELECT trigger_name, trigger_type, triggering_event, description, trigger_body FROM all_triggers
+		WHERE table_owner = :1 AND table_name = :2 ORDER BY trigger_name`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("triggers of %s: %w", ref.Name, err)
+	}
+	out := make([]db.Trigger, len(res.Rows))
+	for i, r := range res.Rows {
+		t := db.Trigger{Name: sqlbase.Str(r[0]), Event: sqlbase.Str(r[2]), Timing: "BEFORE",
+			Statement: "CREATE OR REPLACE TRIGGER " + strings.TrimSpace(sqlbase.Str(r[3])) + "\n" + strings.TrimSpace(sqlbase.Str(r[4]))}
+		typ := sqlbase.Str(r[1])
+		switch {
+		case strings.HasPrefix(typ, "AFTER"):
+			t.Timing = "AFTER"
+		case strings.HasPrefix(typ, "INSTEAD"):
+			t.Timing = "INSTEAD OF"
+		}
+		out[i] = t
+	}
+	return out, nil
+}
+
+func foreignKeys(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.ForeignKey, error) {
+	res, err := s.Q(ctx, `SELECT k.constraint_name, kc.column_name, r.owner, r.table_name, rc.column_name, k.delete_rule
+		FROM all_constraints k
+		JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
+		JOIN all_constraints r ON r.owner = k.r_owner AND r.constraint_name = k.r_constraint_name
+		JOIN all_cons_columns rc ON rc.owner = r.owner AND rc.constraint_name = r.constraint_name AND rc.position = kc.position
+		WHERE k.owner = :1 AND k.table_name = :2 AND k.constraint_type = 'R' ORDER BY k.constraint_name, kc.position`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("foreign keys of %s: %w", ref.Name, err)
+	}
+	var out []db.ForeignKey
+	for _, r := range res.Rows {
+		name := sqlbase.Str(r[0])
+		if len(out) == 0 || out[len(out)-1].Name != name {
+			out = append(out, db.ForeignKey{Name: name, RefSchema: sqlbase.Str(r[2]), RefTable: sqlbase.Str(r[3]), OnDelete: sqlbase.Str(r[5]), OnUpdate: "NO ACTION"})
+		}
+		fk := &out[len(out)-1]
+		fk.Columns = append(fk.Columns, sqlbase.Str(r[1]))
+		fk.RefColumns = append(fk.RefColumns, sqlbase.Str(r[4]))
+	}
+	return out, nil
+}
+
+var metaType = map[db.Kind]string{db.KindTable: "TABLE", "": "TABLE", db.KindView: "VIEW", db.KindMatView: "MATERIALIZED_VIEW",
+	db.KindProcedure: "PROCEDURE", db.KindFunction: "FUNCTION", db.KindSequence: "SEQUENCE"}
+
+// ddl asks DBMS_METADATA; when the account may not use it, a table's CREATE is rebuilt from the catalog.
+func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
+	typ, ok := metaType[ref.Kind]
+	if !ok {
+		return "", fmt.Errorf("Oracle: the definition of a %s cannot be read", ref.Kind)
+	}
+	res, err := s.Q(ctx, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", typ, ref.Name, ref.Schema)
+	if err == nil && len(res.Rows) == 1 && res.Rows[0][0] != nil {
+		return strings.TrimSpace(sqlbase.Str(res.Rows[0][0])) + ";", nil
+	}
+	if typ != "TABLE" {
+		if err == nil {
+			err = fmt.Errorf("not found")
+		}
+		return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+	}
+	def, derr := s.TableDef(ctx, ref)
+	if derr != nil {
+		return "", derr
+	}
+	st, derr := s.PlanTable(nil, def)
+	if derr != nil {
+		return "", derr
+	}
+	parts := make([]string, len(st))
+	for i, x := range st {
+		parts[i] = x.Text + ";"
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {
+	res, err := s.Q(ctx, "SELECT num_rows FROM all_tables WHERE owner = :1 AND table_name = :2", ref.Schema, ref.Name)
+	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] == nil {
+		return 0, false
+	}
+	return sqlbase.Int(res.Rows[0][0]), true
+}

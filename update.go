@@ -64,12 +64,12 @@ func (u *updater) run() string {
 		return "" // offline or up to date: say nothing, try again next start
 	}
 	if managed(u.exe) {
-		return fmt.Sprintf("webtuidb %s is available; update it with your package manager", rel.Tag)
+		return fmt.Sprintf("manydb %s is available; update it with your package manager", rel.Tag)
 	}
 	if err := u.install(rel); err != nil {
-		return fmt.Sprintf("webtuidb %s is available but could not be installed (%v); see %s", rel.Tag, err, releasesURL)
+		return fmt.Sprintf("manydb %s is available but could not be installed (%v); see %s", rel.Tag, err, releasesURL)
 	}
-	return fmt.Sprintf("webtuidb %s is installed; restart to use it", rel.Tag)
+	return fmt.Sprintf("manydb %s is installed; restart to use it", rel.Tag)
 }
 
 type release struct {
@@ -125,7 +125,7 @@ func (u *updater) get(url string, limit int64) ([]byte, error) {
 	return b, err
 }
 
-// install downloads this platform's archive (goreleaser's webtuidb_<version>_<os>_<arch>.tar.gz or .zip), checks it
+// install downloads this platform's archive (goreleaser's manydb_<version>_<os>_<arch>.tar.gz or .zip), checks it
 // against the release's checksums.txt, and swaps the binary in with a rename, so a failure leaves the old one.
 // shortcut: the checksum proves the download is the release's file, not who made the release; sign releases
 // (cosign / minisign) and verify that here if the GitHub account itself must not be trusted.
@@ -134,13 +134,13 @@ func (u *updater) install(rel release) error {
 	if u.goos == "windows" {
 		ext = ".zip"
 	}
-	name := fmt.Sprintf("webtuidb_%s_%s_%s%s", strings.TrimPrefix(rel.Tag, "v"), u.goos, u.goarch, ext)
+	name := fmt.Sprintf("manydb_%s_%s_%s%s", strings.TrimPrefix(rel.Tag, "v"), u.goos, u.goarch, ext)
 	archURL, sumURL := u.asset(rel, name), u.asset(rel, "checksums.txt")
 	if archURL == "" || sumURL == "" {
 		return fmt.Errorf("no %s in the release", name)
 	}
 	dir := filepath.Dir(u.exe)
-	probe, err := os.CreateTemp(dir, ".webtuidb-update-*") // a folder we cannot write: fail before downloading
+	probe, err := os.CreateTemp(dir, ".manydb-update-*") // a folder we cannot write: fail before downloading
 	if err != nil {
 		return fmt.Errorf("cannot write %s", dir)
 	}
@@ -198,9 +198,9 @@ func (u *updater) install(rel release) error {
 	return os.Rename(tmp, u.exe)
 }
 
-// extract returns the webtuidb binary from a release archive.
+// extract returns the manydb binary from a release archive.
 func extract(arch []byte, ext, exeName string) ([]byte, error) {
-	want := map[string]bool{"webtuidb": true, "webtuidb.exe": true, exeName: true}
+	want := map[string]bool{"manydb": true, "manydb.exe": true, exeName: true}
 	if ext == ".zip" {
 		zr, err := zip.NewReader(bytes.NewReader(arch), int64(len(arch)))
 		if err != nil {
@@ -216,7 +216,7 @@ func extract(arch []byte, ext, exeName string) ([]byte, error) {
 				return io.ReadAll(io.LimitReader(rc, maxArchive))
 			}
 		}
-		return nil, errors.New("no webtuidb binary in the archive")
+		return nil, errors.New("no manydb binary in the archive")
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(arch))
 	if err != nil {
@@ -226,7 +226,7 @@ func extract(arch []byte, ext, exeName string) ([]byte, error) {
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return nil, errors.New("no webtuidb binary in the archive")
+			return nil, errors.New("no manydb binary in the archive")
 		}
 		if err != nil {
 			return nil, err
@@ -237,10 +237,10 @@ func extract(arch []byte, ext, exeName string) ([]byte, error) {
 	}
 }
 
-// cleanup removes what an earlier update left: the old Windows binary, and downloads cut off when webtuidb quit.
+// cleanup removes what an earlier update left: the old Windows binary, and downloads cut off when manydb quit.
 func cleanup(dir, exe string) {
 	os.Remove(exe + ".old")
-	left, _ := filepath.Glob(filepath.Join(dir, ".webtuidb-update-*"))
+	left, _ := filepath.Glob(filepath.Join(dir, ".manydb-update-*"))
 	for _, p := range left {
 		if st, err := os.Stat(p); err == nil && time.Since(st.ModTime()) > 10*time.Minute {
 			os.Remove(p)

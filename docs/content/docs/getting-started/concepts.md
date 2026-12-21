@@ -6,7 +6,7 @@ weight: 30
 
 ## The prefix, then a key
 
-webtuidb is driven like tmux: press the prefix, {{< key "C-d" >}} by default, then one key. After the prefix a panel lists every key that is valid where you are, and {{< key "Esc" >}} cancels. {{< key "C-d C-d" >}} sends a literal Ctrl+d to the focused widget.
+manydb is driven like tmux: press the prefix, {{< key "C-d" >}} by default, then one key. After the prefix a panel lists every key that is valid where you are, and {{< key "Esc" >}} cancels. {{< key "C-d C-d" >}} sends a literal Ctrl+d to the focused widget.
 
 {{< ui tui="workspace-prefix" web="workspace-prefix" >}}The panel that opens after the prefix, in both UIs.{{< /ui >}}
 

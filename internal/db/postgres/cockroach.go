@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // CockroachDB speaks the PostgreSQL protocol and fills most of pg_catalog; these are the places where it
@@ -427,9 +427,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		return nil, err
 	}
 	old := qname(o.Schema, o.Name)
-	tmpName := o.Name + "_webtuidb_rebuild"
+	tmpName := o.Name + "_manydb_rebuild"
 	tmp := qname(o.Schema, tmpName)
-	oldName := o.Name + "_webtuidb_old"
+	oldName := o.Name + "_manydb_old"
 	var out []db.Statement
 	add := func(sql string) { out = append(out, stmt(sql)) }
 	for i := len(d.viewNames) - 1; i >= 0; i-- {
@@ -437,7 +437,7 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		add("DROP " + map[string]string{"view": "VIEW", "matview": "MATERIALIZED VIEW"}[kind] + " " + qn)
 	}
 	for _, f := range d.inFKs { // renamed, not dropped: a name dropped in this transaction cannot be used again in it
-		add("ALTER TABLE " + f[0] + " RENAME CONSTRAINT " + ident(f[1]) + " TO " + ident(f[1]+"_webtuidb_old"))
+		add("ALTER TABLE " + f[0] + " RENAME CONSTRAINT " + ident(f[1]) + " TO " + ident(f[1]+"_manydb_old"))
 	}
 	for _, seq := range d.ownedSeqs {
 		add("ALTER SEQUENCE " + seq + " OWNED BY NONE")
@@ -502,7 +502,7 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	for _, f := range d.inFKs {
 		add("ALTER TABLE " + f[0] + " ADD CONSTRAINT " + ident(f[1]) + " " + f[2])
-		add("ALTER TABLE " + f[0] + " DROP CONSTRAINT " + ident(f[1]+"_webtuidb_old"))
+		add("ALTER TABLE " + f[0] + " DROP CONSTRAINT " + ident(f[1]+"_manydb_old"))
 	}
 	for _, v := range d.views {
 		add(strings.TrimSuffix(strings.TrimSpace(v[1]), ";"))

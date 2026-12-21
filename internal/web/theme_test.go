@@ -1,10 +1,10 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"os"
 	"path/filepath"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestWebThemeResolvesNamesAndFile(t *testing.T) {

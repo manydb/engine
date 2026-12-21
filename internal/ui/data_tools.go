@@ -13,9 +13,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/tools"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 // maxFakeRows caps the fake data generator, like the web UI.

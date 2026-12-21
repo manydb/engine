@@ -2,15 +2,15 @@ package web
 
 import (
 	"context"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/ui"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/ui"
 )
 
 func TestBackupFileConfined(t *testing.T) {

@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 type HistoryEntry struct {

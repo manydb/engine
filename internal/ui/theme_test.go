@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // T-P3-16: [theme.colors] entries that do nothing are reported.
@@ -59,7 +59,7 @@ func TestM5Ansi16Fallback(t *testing.T) {
 	}
 	t.Setenv("COLORTERM", "")
 	t.Setenv("TERM", "xterm")
-	t.Setenv("WEBTUIDB_COLORS", "")
+	t.Setenv("MANYDB_COLORS", "")
 	if !limitedColors() {
 		t.Fatal("plain xterm without COLORTERM is a 16-color terminal")
 	}

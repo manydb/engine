@@ -21,7 +21,7 @@ export function PluginsDialog({ sid, ctx, onClose, onSql, notify }: { sid: strin
       for (const ef of r.effects ?? []) {
         const kind = (ef.Kind ?? (ef as any).kind) as string, text = ef.Text ?? (ef as any).text ?? '', ref = ef.Ref ?? (ef as any).ref
         if (kind === 'copy') await copyText(text).then(() => notify('Copied'), (e) => notify(msg(e)))
-        else if (kind === 'open') window.dispatchEvent(new CustomEvent('webtuidb:open', { detail: { obj: ref, newTab: true } }))
+        else if (kind === 'open') window.dispatchEvent(new CustomEvent('manydb:open', { detail: { obj: ref, newTab: true } }))
         else if (kind === 'notify') notify(text)
         else if (kind === 'sql') onSql(text)
       }

@@ -4,7 +4,7 @@ description: Edits, new rows and deletions are marks in the grid until you commi
 weight: 10
 ---
 
-webtuidb never writes to the database while you type. An edited cell, a new row and a deleted row are *marks* held in the tab, and the database only changes when you commit ({{< key "C-d s" >}}).
+manydb never writes to the database while you type. An edited cell, a new row and a deleted row are *marks* held in the tab, and the database only changes when you commit ({{< key "C-d s" >}}).
 
 {{< ui tui="editing-pending-marks" >}}An edited cell (amber, old value kept) and a deleted row (struck through) waiting to be committed.{{< /ui >}}
 

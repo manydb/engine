@@ -10,7 +10,7 @@ import (
 
 	"github.com/mattn/go-runewidth"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 type Table struct {

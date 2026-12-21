@@ -101,11 +101,9 @@
 @keyframes ic-h-plug { 0%, 40%, 100% { transform: translateX(0) } 55%, 70% { transform: translateX(7px) } 82% { transform: translateX(-1px) } 90% { transform: translateX(0) } }
 .ic-h-blink { animation-name: blink; animation-timing-function: steps(1); animation-duration: 1.06s; }
 
-/* The live logo (components/logo.tsx): the frames draw in, then the cursor appears and blinks. */
-.logo-live .logo-frame { stroke-dasharray: 1; stroke-dashoffset: 1; animation: logo-draw 1.3s cubic-bezier(.65, 0, .35, 1) .2s forwards; }
-.logo-live .logo-frame + .logo-frame { animation-delay: .5s; }
-.logo-live .logo-cursor { opacity: 0; animation: logo-in .2s 1.5s forwards, blink 1.06s steps(1) 2.4s infinite; }
-@keyframes logo-draw { to { stroke-dashoffset: 0 } }
+/* The live logo (components/logo.tsx): the dots come in around the orbit, then the cursor appears and blinks. */
+.logo-live .logo-dot { opacity: 0; animation: logo-in .25s forwards; }
+.logo-live .logo-cursor { opacity: 0; animation: logo-in .2s 1.3s forwards, blink 1.06s steps(1) 2.2s infinite; }
 @keyframes logo-in { to { opacity: 1 } }
 
 /* Engine capsules (components/Capsules.tsx): glass tiles with a rainbow rim that slowly turns, a body tinted by

@@ -6,8 +6,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/keymap"
+	"manydb/internal/config"
+	"manydb/internal/keymap"
 )
 
 func TestM15ConsoleFindCopyErrors(t *testing.T) {

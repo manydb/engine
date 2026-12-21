@@ -62,12 +62,15 @@ export function Dialog({ title, children, onClose, wide }: { title: string; chil
   }
   return (
     <div className="fixed inset-0 bg-backdrop flex items-center justify-center z-50 motion-safe:animate-fade max-[760px]:items-stretch" onMouseDown={(e) => { downOut.current = e.target === e.currentTarget }} onClick={(e) => { if (downOut.current && e.target === e.currentTarget) onClose(); downOut.current = false }}>
-      <div className={`popover motion-safe:animate-pop px-5 py-[18px] focus:outline-none ${wide ? 'w-[min(960px,94vw)]' : 'w-[min(680px,94vw)]'} max-h-[88vh] overflow-auto max-[760px]:w-full max-[760px]:max-h-none max-[760px]:h-full max-[760px]:rounded-none max-[760px]:px-4 [&_input]:bg-canvas [&_select]:bg-canvas [&_pre]:m-0 [&_pre]:bg-canvas [&_pre]:border [&_pre]:border-rule [&_pre]:rounded-[2px] [&_pre]:px-3 [&_pre]:py-[10px] [&_pre]:max-h-[40vh] [&_pre]:overflow-auto [&_pre]:text-[12px] [&_pre]:whitespace-pre-wrap`} role="dialog" aria-modal="true" aria-label={title} ref={box} tabIndex={-1} onKeyDown={trap}>
-        <div className="flex items-start gap-3 mb-[14px]">
+      <div className={`popover motion-safe:animate-pop flex flex-col focus:outline-none ${wide ? 'w-[min(960px,94vw)]' : 'w-[min(680px,94vw)]'} max-h-[88vh] overflow-hidden max-[760px]:w-full max-[760px]:max-h-none max-[760px]:h-full max-[760px]:rounded-none [&_input]:bg-canvas [&_select]:bg-canvas [&_pre]:m-0 [&_pre]:bg-canvas [&_pre]:border [&_pre]:border-rule [&_pre]:rounded-[2px] [&_pre]:px-3 [&_pre]:py-[10px] [&_pre]:max-h-[40vh] [&_pre]:overflow-auto [&_pre]:text-[12px] [&_pre]:whitespace-pre-wrap`} role="dialog" aria-modal="true" aria-label={title} ref={box} tabIndex={-1} onKeyDown={trap}>
+        {/* the title and the close button stay put; only the body scrolls, so a long form never loses its way out */}
+        <div className="flex-none flex items-start gap-3 px-5 pt-[18px] pb-[12px] max-[760px]:px-4">
           <h2 className="flex-1 min-w-0 m-0 text-[18px] leading-tight [overflow-wrap:anywhere]">{title}</h2>
           <button className="btn-ghost btn-icon -mr-1.5 -mt-0.5 text-ink-3 hover:text-ink" onClick={onClose} aria-label="Close" title="Close (Esc)"><Icon n="x" /></button>
         </div>
-        {children}
+        <div className="flex-auto min-h-0 overflow-auto px-5 pb-[18px] pt-[2px] max-[760px]:px-4">
+          {children}
+        </div>
       </div>
     </div>
   )

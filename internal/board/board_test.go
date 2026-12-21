@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 const example = `name = "Sales"

@@ -15,7 +15,7 @@ import (
 )
 
 // ErrNotTerminal means OSC 52 is not wanted here: the caller falls back to tea.SetClipboard.
-var ErrNotTerminal = errors.New("clip: not an SSH session (set WEBTUIDB_OSC52=1 to force OSC 52)")
+var ErrNotTerminal = errors.New("clip: not an SSH session (set MANYDB_OSC52=1 to force OSC 52)")
 
 // ErrNoTool means no system clipboard tool is on PATH.
 var ErrNoTool = errors.New("clip: no clipboard tool (pbcopy, wl-copy, xclip, xsel, clip)")
@@ -25,7 +25,7 @@ var tty = func() (io.WriteCloser, error) { return os.OpenFile("/dev/tty", os.O_W
 
 // Available reports whether Write will use OSC 52.
 func Available() bool {
-	return os.Getenv("WEBTUIDB_OSC52") == "1" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != ""
+	return os.Getenv("MANYDB_OSC52") == "1" || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != ""
 }
 
 var mu sync.Mutex // serialises writers only; shortcut: it cannot sync with the Bubble Tea renderer, so a sequence may still interleave with a frame

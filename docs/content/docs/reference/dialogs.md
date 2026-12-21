@@ -1,6 +1,6 @@
 ---
 title: Dialogs
-description: Every dialog in webtuidb, with what opens it, its fields, and the keys that confirm or cancel it, in the terminal and in the browser.
+description: Every dialog in manydb, with what opens it, its fields, and the keys that confirm or cancel it, in the terminal and in the browser.
 weight: 40
 ---
 

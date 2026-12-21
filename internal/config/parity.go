@@ -80,6 +80,8 @@ var Parity = []ParityKey{
 	{"queries.shared_dirs", true, true, ""},
 	{"security.passcode", true, true, ""},
 	{"security.lock_after_mins", true, true, ""},
+	{"security.audit", true, true, ""},
+	{"security.audit_file", true, true, ""},
 }
 
 // ParityKey says which UI honours a config key.

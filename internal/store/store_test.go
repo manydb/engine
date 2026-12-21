@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestHistory(t *testing.T) {

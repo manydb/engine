@@ -95,11 +95,11 @@ its own. You can give a table its own colour on top of that:
   (`diagram_colors`, keyed `schema.table`, stored as ANSI 256 codes; older palette names and sidebar hex
   colours are converted when read).
 - **Web**: right-click → **Colour** opens a colour picker; **Reset colour** goes back to the cluster colour. The
-  colours live in this browser's `localStorage` (`webtuidb-er-colors:<connection>/<database>/<schema>`), apart
+  colours live in this browser's `localStorage` (`manydb-er-colors:<connection>/<database>/<schema>`), apart
   from the sidebar's own colours and from the terminal's.
 
 The web also remembers where you dragged each table, per connection, database and schema, in `localStorage`
-(`webtuidb-er:<connection>/<database>/<schema>`). Tables that appear later get a place; places you set are kept.
+(`manydb-er:<connection>/<database>/<schema>`). Tables that appear later get a place; places you set are kept.
 
 ## Adding a foreign key
 

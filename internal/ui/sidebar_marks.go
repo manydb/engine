@@ -13,8 +13,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 // toggleMark is mark: tick or untick the table under the cursor, then step down.
@@ -150,8 +150,8 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	cfg := w.a.d.Cfg
 	isCSV := func(v map[string]string) bool { return v["format"] == "csv" }
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: []string{"csv", "json", "sql", "xlsx"}, Value: "csv"},
-		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] != "xlsx" }},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: "csv"},
+		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
 		{Key: "structure", Label: "Include structure", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] == "sql" }},
 	}
 	if warn := export.CheckCSV(cfg.CSV); warn != "" {
@@ -161,7 +161,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	f := newForm("Export "+plural(len(refs), "table")+": one file each", fields, func(v map[string]string) tea.Cmd {
 		folder := strings.TrimSpace(v["folder"])
 		fm := export.Format(v["format"])
-		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && fm != "xlsx", Dialect: w.caps.Dialect, Structure: v["structure"] == "true" && fm == "sql"}
+		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Dialect, Structure: v["structure"] == "true" && fm == "sql"}
 		ext := export.Ext(base)
 		paths := make([]string, len(refs))
 		for i, r := range refs {

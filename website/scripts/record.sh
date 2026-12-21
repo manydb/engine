@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-records the landing page's clips (public/video) from the real web UI.
-# Needs: `make up`, docs/tools/seed.sh, `make web build` (the ./webtuidb binary), docs/tools `npm install`, ffmpeg, cwebp.
+# Needs: `make up`, docs/tools/seed.sh, `make web build` (the ./manydb binary), docs/tools `npm install`, ffmpeg, cwebp.
 #   website/scripts/record.sh [browse edit query prod phone]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; root="$(cd "$here/../.." && pwd)"
@@ -8,7 +8,7 @@ video="$here/../public/video"; work="$(mktemp -d)"
 serve() { # a fresh server and data dir per clip, so saved filters and tabs never leak in
   pkill -f "listen 127.0.0.1:7797" || true; sleep 0.5
   rm -rf "$work/data"; mkdir -p "$work/data"
-  WEBTUIDB_DOCS_DATA="$work/data" "$root/docs/tools/serve.sh" > "$work/serve.log" 2>&1 &
+  MANYDB_DOCS_DATA="$work/data" "$root/docs/tools/serve.sh" > "$work/serve.log" 2>&1 &
   for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:7797/ && return; sleep 0.3; done
   echo "server did not start: $work/serve.log" >&2; exit 1
 }

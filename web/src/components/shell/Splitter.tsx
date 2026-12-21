@@ -5,7 +5,7 @@
 import type { KeyboardEvent, PointerEvent } from 'react'
 
 export type Pane = 'sb' | 'dr' | 'con' | 'tray'
-const KEY = 'webtuidb-panes'
+const KEY = 'manydb-panes'
 const VAR: Record<Pane, string> = { sb: '--sb-w', dr: '--dr-w', con: '--con-h', tray: '--tray-h' }
 
 function load(): Partial<Record<Pane, number>> {

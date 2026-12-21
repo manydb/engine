@@ -13,9 +13,9 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
 )
 
 type Plugin struct {

@@ -8,6 +8,9 @@ import { Select } from '../shell/Select'
 import { askNotify, desktopNotify } from '../../utils/theme'
 import { ACTIONS, ROW, msg } from '../shell/ui'
 
+// formats that are containers of their own: gzip on top is not offered (export.Binary on the server)
+const BINARY = new Set(['xlsx', 'parquet'])
+
 export type ExportSource =
   | { mode: 'table'; ref: ObjRef; filters: FilterSet; sort: { Column: string; Desc: boolean }[]; columns: string[]; limit: number; offset: number }
   | { mode: 'query'; text: string; columns: string[]; limit: number }
@@ -23,7 +26,7 @@ export function ExportDialog({ sid, source, onClose, notify }: { sid: string; so
   const [nullAs, setNullAs] = useState('')
   const [header, setHeader] = useState(true)
   const [lineBreak, setLineBreak] = useState('')
-  const ext = format + (gzip && format !== 'xlsx' ? '.gz' : '')
+  const ext = format + (gzip && !BINARY.has(format) ? '.gz' : '')
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [rows, setRows] = useState<number | null>(null) // a whole-table export runs as a background job: its progress
@@ -36,7 +39,7 @@ export function ExportDialog({ sid, source, onClose, notify }: { sid: string; so
     setBusy(true); setErr(''); askNotify()
     try {
       const body = {
-        mode: source.mode === 'query' ? 'query' : page ? 'page' : 'table', format, gzip: gzip && format !== 'xlsx',
+        mode: source.mode === 'query' ? 'query' : page ? 'page' : 'table', format, gzip: gzip && !BINARY.has(format),
         structure: structure && format === 'sql' && table, drop: drop && format === 'sql' && table, columns: source.columns, filename: name.trim() || undefined, fileName: name.trim() || undefined,
         header: format === 'csv' ? header : undefined,
         // shortcut: the camelCase twins are the older spelling, drop them once the server only reads the snake_case names
@@ -61,7 +64,7 @@ export function ExportDialog({ sid, source, onClose, notify }: { sid: string; so
   }
   return (
     <Dialog title={`Export ${table ? source.ref.Name : 'result'}`} onClose={() => { cancel(); onClose() }}>
-      <div className={ROW}><label className="w-28 text-ink-2">Format</label><Select aria-label="Format" value={format} onChange={setFormat} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL INSERTs' }, { value: 'xlsx', label: 'Excel (xlsx)' }]} /></div>
+      <div className={ROW}><label className="w-28 text-ink-2">Format</label><Select aria-label="Format" value={format} onChange={setFormat} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL INSERTs' }, { value: 'xlsx', label: 'Excel (xlsx)' }, { value: 'parquet', label: 'Parquet' }]} /></div>
       {table && <div className={ROW}><label className="w-28 text-ink-2">Rows</label><Select aria-label="Rows" value={page ? 'page' : 'all'} onChange={(v) => setPage(v === 'page')} options={[{ value: 'all', label: 'Whole table (filters applied)' }, { value: 'page', label: 'Current page only' }]} /></div>}
       {format === 'csv' && meta?.csvWarning && <div className="text-edit text-[12px] mb-1" role="alert">{meta.csvWarning}</div>}
       {format === 'csv' && <>
@@ -69,7 +72,7 @@ export function ExportDialog({ sid, source, onClose, notify }: { sid: string; so
         <div className={ROW}><label className="w-28 text-ink-2">NULL as</label><input className="flex-1 min-w-0" aria-label="NULL as" placeholder={meta?.config.csv.NullAs ? `${meta.config.csv.NullAs} (from the settings)` : 'empty (from the settings)'} value={nullAs} onChange={(e) => setNullAs(e.target.value)} /></div>
         <div className={ROW}><label className="w-28 text-ink-2">Line breaks</label><Select aria-label="Line breaks" value={lineBreak} onChange={setLineBreak} options={[{ value: '', label: 'As in the settings' }, { value: '\n', label: 'LF (Unix)' }, { value: '\r\n', label: 'CRLF (Windows)' }]} /></div>
       </>}
-      {format !== 'xlsx' && <label className={ROW}><input type="checkbox" checked={gzip} onChange={(e) => setGzip(e.target.checked)} />Compress with gzip</label>}
+      {!BINARY.has(format) && <label className={ROW}><input type="checkbox" checked={gzip} onChange={(e) => setGzip(e.target.checked)} />Compress with gzip</label>}
       {format === 'sql' && table && <>
         <label className={ROW}><input type="checkbox" checked={structure} onChange={(e) => setStructure(e.target.checked)} />Include the table structure (CREATE TABLE)</label>
         <label className={ROW}><input type="checkbox" checked={drop} onChange={(e) => setDrop(e.target.checked)} />Drop the table first</label>

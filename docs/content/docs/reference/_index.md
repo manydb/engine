@@ -3,7 +3,7 @@ title: Reference
 weight: 15
 ---
 
-Lookup pages for both UIs: every key binding, every action name, every context menu and dialog, the files webtuidb keeps, its known limits, fixes for common problems and the words it uses. Settings and command-line flags have their own references in [Configuration](../configuration/settings-reference/) and [CLI](../automation/cli/).
+Lookup pages for both UIs: every key binding, every action name, every context menu and dialog, the files manydb keeps, its known limits, fixes for common problems and the words it uses. Settings and command-line flags have their own references in [Configuration](../configuration/settings-reference/) and [CLI](../automation/cli/).
 
 {{< cards >}}
   {{< card link="shortcuts" title="Shortcuts" subtitle="Every default key binding, grouped by pane, and the keys a browser keeps." >}}

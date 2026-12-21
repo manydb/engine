@@ -12,8 +12,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/importer"
+	"manydb/internal/db"
+	"manydb/internal/importer"
 )
 
 func (w *Workspace) importAction() tea.Cmd {
@@ -27,7 +27,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }
 	f := newForm("Import data", []formField{
 		{Key: "path", Label: "File", Kind: fText},
-		{Key: "source", Label: "Format", Kind: fChoice, Options: []string{"csv", "json", "sql"}, Value: "csv"},
+		{Key: "source", Label: "Format", Kind: fChoice, Options: importer.Sources, Value: "csv"},
 		{Key: "header", Label: "First row is the header", Kind: fBool, Value: "true", Show: csv},
 		{Key: "delim", Label: "Delimiter", Kind: fText, Value: w.a.d.Cfg.CSV.Delimiter, Show: csv},
 		{Key: "encoding", Label: "File encoding", Kind: fChoice, Options: []string{"utf-8", "latin1", "windows-1252", "utf-16le", "utf-16be", "shift_jis", "gbk"}, Value: "utf-8"},
@@ -116,6 +116,8 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 					fl.Value = "json"
 				case ".sql":
 					fl.Value = "sql"
+				case ".parquet", ".pq":
+					fl.Value = "parquet"
 				case ".csv", ".tsv", ".txt":
 					fl.Value = "csv"
 				}

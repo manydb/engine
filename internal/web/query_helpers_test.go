@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestFormatParamsChart(t *testing.T) {

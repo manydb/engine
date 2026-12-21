@@ -14,9 +14,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/menus"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/menus"
 )
 
 var procColumns = []string{"elapsed", "id", "user", "db", "state"}

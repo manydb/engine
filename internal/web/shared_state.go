@@ -1,12 +1,12 @@
 package web
 
 import (
+	"manydb/internal/store"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"webtuidb/internal/store"
 )
 
 func (s *Server) needState() error {

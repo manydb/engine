@@ -4,7 +4,7 @@ description: Let Claude Code, Codex, Cursor, VS Code and other MCP clients list 
 weight: 20
 ---
 
-webtuidb is also a [Model Context Protocol](https://modelcontextprotocol.io) server. An MCP client (Claude Code,
+manydb is also a [Model Context Protocol](https://modelcontextprotocol.io) server. An MCP client (Claude Code,
 Codex, Cursor, VS Code, any agent that speaks MCP) can list your saved connections, open one, run read-only
 queries, and, with the right token and your approval, run statements that change data. It also reads your saved
 queries, query history and metrics boards.
@@ -13,32 +13,32 @@ There are two ways to serve it:
 
 | Mode | Start | Who can connect | Approval sheet | Activity log |
 | --- | --- | --- | --- | --- |
-| **stdio** | the client runs `webtuidb --mcp` itself | only that client | no: with `approval_for_unsafe` on, every non-read-only statement is refused | not shown anywhere |
-| **HTTP** | `[mcp] enabled = true`, then run the terminal UI or `webtuidb --frontend` | any client with a bearer token from `[[mcp.token]]` | yes, in the UI that runs the server | **MCP activity** in that UI |
+| **stdio** | the client runs `manydb --mcp` itself | only that client | no: with `approval_for_unsafe` on, every non-read-only statement is refused | not shown anywhere |
+| **HTTP** | `[mcp] enabled = true`, then run the terminal UI or `manydb --frontend` | any client with a bearer token from `[[mcp.token]]` | yes, in the UI that runs the server | **MCP activity** in that UI |
 
-## stdio: `webtuidb --mcp`
+## stdio: `manydb --mcp`
 
-The client starts webtuidb as a child process and talks JSON-RPC on its standard input and output. Print the
+The client starts manydb as a child process and talks JSON-RPC on its standard input and output. Print the
 entry for your client with `-mcp-config`:
 
 ```console
-$ webtuidb -mcp-config claude-code
+$ manydb -mcp-config claude-code
 # put this in .mcp.json (project) or ~/.claude.json
-{"mcpServers":{"webtuidb":{"command":"/usr/local/bin/webtuidb","args":["--mcp"]}}}
+{"mcpServers":{"manydb":{"command":"/usr/local/bin/manydb","args":["--mcp"]}}}
 ```
 
 | `-mcp-config` | Output | Where it goes |
 | --- | --- | --- |
-| `claude-code` | `{"mcpServers":{"webtuidb":{"command":…,"args":["--mcp"]}}}` | `.mcp.json` (project) or `~/.claude.json` |
+| `claude-code` | `{"mcpServers":{"manydb":{"command":…,"args":["--mcp"]}}}` | `.mcp.json` (project) or `~/.claude.json` |
 | `cursor` | the same JSON | `~/.cursor/mcp.json` |
-| `vscode` | `{"servers":{"webtuidb":{"type":"stdio","command":…,"args":["--mcp"]}}}` | `.vscode/mcp.json` |
-| `codex` | `[mcp_servers.webtuidb]` with `command = …` and `args = ["--mcp"]` (TOML) | `~/.codex/config.toml` |
+| `vscode` | `{"servers":{"manydb":{"type":"stdio","command":…,"args":["--mcp"]}}}` | `.vscode/mcp.json` |
+| `codex` | `[mcp_servers.manydb]` with `command = …` and `args = ["--mcp"]` (TOML) | `~/.codex/config.toml` |
 
-The `# put this in …` line goes to standard error, so `webtuidb -mcp-config vscode > .vscode/mcp.json` writes a
+The `# put this in …` line goes to standard error, so `manydb -mcp-config vscode > .vscode/mcp.json` writes a
 valid file (merge it by hand when the file already has servers). `command` is the absolute path of the running
 binary. When you also pass `-config <file>`, the entry gets `"--config", "<absolute path>"` after `--mcp`. Any
 other client name fails: `unknown MCP client "x" (claude-code | codex | cursor | vscode)`. For Claude Code you can
-also run `claude mcp add webtuidb -- webtuidb --mcp`.
+also run `claude mcp add manydb -- manydb --mcp`.
 
 How the stdio server behaves:
 
@@ -76,10 +76,10 @@ value = "another-long-random-string"
 scope = "read-only"
 ```
 
-The terminal UI starts the listener when it starts; `webtuidb --frontend` starts it too. It speaks MCP
+The terminal UI starts the listener when it starts; `manydb --frontend` starts it too. It speaks MCP
 "streamable HTTP" on any path of the address, so the client URL is `http://127.0.0.1:51003/`. Configure the
 client with the header `Authorization: Bearer <value>`, for example
-`claude mcp add --transport http webtuidb http://127.0.0.1:51003/ --header "Authorization: Bearer a-long-random-string"`.
+`claude mcp add --transport http manydb http://127.0.0.1:51003/ --header "Authorization: Bearer a-long-random-string"`.
 
 | Rule | Detail |
 | --- | --- |
@@ -87,9 +87,9 @@ client with the header `Authorization: Bearer <value>`, for example
 | Sessions | an idle session closes after 30 minutes; one token can hold at most 20 sessions at once |
 | Address | `listen` when set, else `127.0.0.1:<port>` (`port` defaults to 51003) |
 | TLS | `tls_cert` and `tls_key` must be set together (`mcp.tls_cert and mcp.tls_key must be set together` at start); then the listener is HTTPS |
-| Plain HTTP off loopback | the web server prints `webtuidb: WARNING: MCP is served as plain HTTP on …; bearer tokens cross the network unencrypted (set [mcp] tls_cert and tls_key)`; the terminal does not warn |
-| One listener per port | when the port is taken (say the terminal UI already serves it), the terminal's **MCP activity** shows `✗ could not listen: listen tcp 127.0.0.1:51003: bind: address already in use`; the web server prints `webtuidb: mcp: …` and serves the UI without MCP |
-| Errors after the bind | a certificate that does not load stops the listener just after it binds: the terminal shows `MCP server stopped: …` in the status line and in **MCP activity**; the web server prints `webtuidb: mcp: …` |
+| Plain HTTP off loopback | the web server prints `manydb: WARNING: MCP is served as plain HTTP on …; bearer tokens cross the network unencrypted (set [mcp] tls_cert and tls_key)`; the terminal does not warn |
+| One listener per port | when the port is taken (say the terminal UI already serves it), the terminal's **MCP activity** shows `✗ could not listen: listen tcp 127.0.0.1:51003: bind: address already in use`; the web server prints `manydb: mcp: …` and serves the UI without MCP |
+| Errors after the bind | a certificate that does not load stops the listener just after it binds: the terminal shows `MCP server stopped: …` in the status line and in **MCP activity**; the web server prints `manydb: mcp: …` |
 | Connections | the server sees the connections saved when it started: restart to pick up new ones |
 
 A config with a token value is chmodded to 0600, like one with a password. Token checks: a duplicate name

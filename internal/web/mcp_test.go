@@ -3,11 +3,11 @@ package web
 import (
 	"context"
 	"io"
+	"manydb/internal/config"
+	"manydb/internal/mcp"
 	"strings"
 	"testing"
 	"time"
-	"webtuidb/internal/config"
-	"webtuidb/internal/mcp"
 )
 
 func TestMcpApprovalRoundTrip(t *testing.T) {

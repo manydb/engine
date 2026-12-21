@@ -3,7 +3,7 @@ title: Getting started
 weight: 1
 ---
 
-Install webtuidb, open your first database and learn the one idea behind every key: the prefix, then a key. Both front ends, the terminal UI and the browser app, share the same connections, history and shortcuts, so everything here applies to both.
+Install manydb, open your first database and learn the one idea behind every key: the prefix, then a key. Both front ends, the terminal UI and the browser app, share the same connections, history and shortcuts, so everything here applies to both.
 
 {{< cards >}}
   {{< card link="install" title="Install" subtitle="Release binaries, Homebrew, Docker, building from source, completions and the man page." >}}

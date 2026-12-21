@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 func TestSchemaDocsAndValues(t *testing.T) {
@@ -168,7 +168,7 @@ func TestHasComments(t *testing.T) {
 	dir := t.TempDir()
 	for body, want := range map[string]bool{
 		"": false,
-		"# Rewritten by webtuidb settings; x\n[a]\nb = 1\n": false,
+		"# Rewritten by manydb settings; x\n[a]\nb = 1\n": false,
 		"# mine\n[a]\n":                     true,
 		"[a]\nb = 1 # note\n":               true,
 		"[a]\nb = \"x # not\"\n":            false,

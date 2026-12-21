@@ -10,7 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // inGroup: c is in group g or one of its sub-groups.

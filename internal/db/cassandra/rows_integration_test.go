@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func f(col, op, val string) db.Filter {

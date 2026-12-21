@@ -9,7 +9,7 @@ SQL in fenced blocks, and you copy a block or run it through the normal query pa
 "changes data" check included). Write `@orders` in a question to send that table's definition along. Chats are
 saved per connection, so you can reopen or search them later, from either UI.
 
-webtuidb has no built-in model: you point it at Anthropic (the default) or at any OpenAI-compatible endpoint
+manydb has no built-in model: you point it at Anthropic (the default) or at any OpenAI-compatible endpoint
 (OpenAI, Ollama, LM Studio, vLLM, a gateway) in `config.toml`.
 
 {{< ui tui="automation-assistant" web="automation-assistant" >}}An empty assistant tab on "Shop (Postgres)": the hint line in the terminal, the toolbar, provider and model pickers in the browser.{{< /ui >}}
@@ -55,7 +55,7 @@ shows `Stopped.` under it.
 ### @table: sending a table definition
 
 Write `@name` or `@schema.name` anywhere in a question, for example
-`How many orders per day in @orders?`. For each mention webtuidb asks the database for the object's DDL (the
+`How many orders per day in @orders?`. For each mention manydb asks the database for the object's DDL (the
 same text as the structure view's DDL) and adds it to the system prompt. Nothing else from the database is sent:
 no rows, no other tables, no statistics.
 
@@ -83,7 +83,7 @@ into the input so you can edit and resend it; it is removed from the chat.
 ## The answer and its SQL
 
 The model is told to answer with SQL (or the engine's own query language) in ` ```sql ` blocks, one statement
-per block. webtuidb picks those blocks out of the reply:
+per block. manydb picks those blocks out of the reply:
 
 | | Terminal | Web |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ them either.
 {{< ui tui="automation-assistant-history" web="automation-assistant-history" >}}The chat history of "Shop (Postgres)" before any chat was saved.{{< /ui >}}
 
 Every chat is saved after each answer, one JSON file per chat in the data directory:
-`~/.local/share/webtuidb/chats/<connection>/<id>.json` (or `$XDG_DATA_HOME/webtuidb/chats/…`). The connection
+`~/.local/share/manydb/chats/<connection>/<id>.json` (or `$XDG_DATA_HOME/manydb/chats/…`). The connection
 folder uses the same safe file name as the [query history](../../sql-editor/history/). Both UIs read and write the
 same files, so a chat from the terminal is in the browser's history and the other way round.
 

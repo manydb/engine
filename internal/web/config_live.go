@@ -1,10 +1,10 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"webtuidb/internal/config"
 )
 
 // cfg is the configuration as the settings editor last wrote it, else the one the server started with.

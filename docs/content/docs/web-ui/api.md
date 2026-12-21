@@ -1,13 +1,13 @@
 ---
 title: HTTP API
-description: "The JSON and event-stream API behind the web UI, for scripts that talk to a running webtuidb --frontend server: authentication, sessions, every endpoint, errors and a curl example."
+description: "The JSON and event-stream API behind the web UI, for scripts that talk to a running manydb --frontend server: authentication, sessions, every endpoint, errors and a curl example."
 weight: 50
 ---
 
-`webtuidb --frontend` serves a JSON API under `/api/` next to the web app. The browser app is its only first-party client, and everything the app does goes through it, including safe mode.
+`manydb --frontend` serves a JSON API under `/api/` next to the web app. The browser app is its only first-party client, and everything the app does goes through it, including safe mode.
 
 {{< callout type="warning" >}}
-**This API is internal and may change.** It exists to serve the web app that ships in the same binary, and the two are versioned together. There is no stability promise: endpoints, field names and status codes can change in any release. If you script against it, pin the webtuidb version, and check `GET /api/meta` (`version`) first. For a stable integration use the MCP server (`webtuidb --mcp`), which is designed for it.
+**This API is internal and may change.** It exists to serve the web app that ships in the same binary, and the two are versioned together. There is no stability promise: endpoints, field names and status codes can change in any release. If you script against it, pin the manydb version, and check `GET /api/meta` (`version`) first. For a stable integration use the MCP server (`manydb --mcp`), which is designed for it.
 {{< /callout >}}
 
 ## Conventions
@@ -29,7 +29,7 @@ Send the access token on every request except `POST /api/login`:
 Authorization: Bearer <token>
 ```
 
-The token is the one printed at start (`--token`, `WEBTUIDB_TOKEN`). With `[web] password` set you can instead `POST /api/login` with `{"Password": "…"}`; the answer sets an `HttpOnly` cookie, `webtuidb_session`, that works in place of the header for 12 hours.
+The token is the one printed at start (`--token`, `MANYDB_TOKEN`). With `[web] password` set you can instead `POST /api/login` with `{"Password": "…"}`; the answer sets an `HttpOnly` cookie, `manydb_session`, that works in place of the header for 12 hours.
 
 | Status | Meaning |
 |---|---|
@@ -63,7 +63,7 @@ The first call the app makes. It returns what the pages need to draw themselves:
 
 | Key | Holds |
 |---|---|
-| `version` | The webtuidb version. |
+| `version` | The manydb version. |
 | `drivers`, `sslModes`, `safeModes`, `fileBased` | Engines, SSL modes, safe mode names (`silent`, `alert1`, `alert2`, `safe1`, `safe2`), engines whose connection is a file. |
 | `operators` | Filter operators per dialect (`postgres`, `mysql`, `clickhouse`, `redis`, `mongo`, `sqlite`, `duckdb`, `cql`, `partiql`). |
 | `keymap` | `{prefix, bindings: [{Action, Key, Context, NoPrefix, Desc}]}`: the resolved keymap, your overrides and plugin shortcuts included. |
@@ -273,7 +273,7 @@ Closing the connection cancels a running statement: abort the HTTP request. The 
 
 ```sh
 BASE=http://127.0.0.1:7788
-TOKEN=...   # the value after #token= in the address webtuidb printed
+TOKEN=...   # the value after #token= in the address manydb printed
 auth="Authorization: Bearer $TOKEN"
 
 # open a session on a saved connection

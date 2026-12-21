@@ -1,18 +1,18 @@
 package web
 
 import (
+	"manydb/internal/store"
 	"net/http"
 	"os"
 	"path/filepath"
-	"webtuidb/internal/store"
 )
 
-// reveal opens the folder of a file on the machine running webtuidb; a remote browser gets a 403 and offers the download.
+// reveal opens the folder of a file on the machine running manydb; a remote browser gets a 403 and offers the download.
 func (s *Server) reveal(r *http.Request) (any, error) {
 	// a proxy in front makes every peer look local: a forwarded request, or a server listening beyond loopback, is remote
 	proxied := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != ""
 	if !loopback(r.RemoteAddr) || proxied || (s.o.Listen != "" && !loopback(s.o.Listen)) {
-		return nil, &apiErr{Code: http.StatusForbidden, Msg: "reveal works only on the machine running webtuidb"}
+		return nil, &apiErr{Code: http.StatusForbidden, Msg: "reveal works only on the machine running manydb"}
 	}
 	var in struct{ Path string }
 	if err := decode(r, &in); err != nil {

@@ -1,8 +1,8 @@
 package web
 
 import (
+	"manydb/internal/store"
 	"net/http"
-	"webtuidb/internal/store"
 )
 
 func (s *Server) getTabs(r *http.Request) (any, error) {

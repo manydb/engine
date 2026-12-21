@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/backup"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/backup"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type backupReq struct {

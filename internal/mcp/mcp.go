@@ -17,10 +17,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"webtuidb/internal/board"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/board"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/store"
 )
 
 const (
@@ -58,6 +59,7 @@ type Server struct {
 	conns []config.Connection
 	// connect is replaced in tests.
 	connect func(ctx context.Context, c config.Connection) (db.Session, func(), error)
+	audit   *guard.Log // nil = [security] audit is off
 
 	mu   sync.Mutex
 	open map[string]*open
@@ -79,7 +81,27 @@ type Approval struct {
 }
 
 func New(cfg config.Config, conns []config.Connection) *Server {
-	return &Server{cfg: cfg, conns: conns, connect: dial, open: map[string]*open{}}
+	s := &Server{cfg: cfg, conns: conns, connect: dial, open: map[string]*open{}}
+	if cfg.Security.Audit {
+		s.audit = guard.Open(cfg.Security.AuditFile)
+	}
+	return s
+}
+
+// guarded opens a connection through s.connect and wraps the session with the connection's mask rules and the
+// audit log: an agent sees masked columns masked, and its statements are logged like anyone else's.
+func (s *Server) guarded(ctx context.Context, c config.Connection) (db.Session, func(), error) {
+	sess, closer, err := s.connect(ctx, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, err := guard.Wrap(sess, c, guard.Options{Audit: s.audit, UI: "mcp"})
+	if err != nil {
+		sess.Close()
+		closer()
+		return nil, nil, err
+	}
+	return g, closer, nil
 }
 
 // dial mirrors ui.DefaultConnect (which this package cannot import: the UIs import us).
@@ -206,7 +228,7 @@ type sqlIn struct {
 }
 
 func (s *Server) build(tok *config.MCPToken) *sdk.Server {
-	srv := sdk.NewServer(&sdk.Implementation{Name: "webtuidb", Version: "0.1"}, nil)
+	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: "0.1"}, nil)
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
@@ -270,7 +292,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				if have {
 					return "already open", nil
 				}
-				sess, closer, err := s.connect(ctx, s.conns[i])
+				sess, closer, err := s.guarded(ctx, s.conns[i])
 				if err != nil {
 					return nil, err
 				}

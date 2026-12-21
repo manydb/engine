@@ -1,4 +1,4 @@
-/webtuidb
+/manydb
 /dist/
 **/.DS_Store**
 # web app
@@ -6,3 +6,5 @@ web/node_modules/
 internal/web/dist/*
 !internal/web/dist/.gitkeep
 .claude/worktrees/
+web/test-results/
+web/playwright-report/

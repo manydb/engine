@@ -12,9 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/store"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/store"
 )
 
 type sbKind int

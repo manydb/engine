@@ -15,7 +15,7 @@ drop, so it never writes a file back.
 
 | Action | Terminal | Web |
 | --- | --- | --- |
-| {{< action "open_file" >}} | form **Open a SQL file** with **File** (a path, relative to the directory webtuidb started in) | the browser's file picker (`.sql` and plain text) |
+| {{< action "open_file" >}} | form **Open a SQL file** with **File** (a path, relative to the directory manydb started in) | the browser's file picker (`.sql` and plain text) |
 | {{< action "open_recent" >}} | picker **Recent files** | dialog **Open a recent file** |
 | Open a file from the Queries list | {{< key "f" >}} on the sidebar's Queries tab: form **Open a file in a tab** | **Open file…** in the Saved queries drawer |
 | Import a file as a saved query | {{< key "i" >}} on the Queries tab | **Import…** in the Saved queries drawer |

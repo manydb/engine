@@ -1,9 +1,9 @@
 package ui
 
 import (
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 
 	tea "charm.land/bubbletea/v2"
 )

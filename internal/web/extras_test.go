@@ -1,0 +1,170 @@
+package web
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"manydb/internal/config"
+	"manydb/internal/guard"
+)
+
+func schedCfg(list ...config.Schedule) func(*config.Config) {
+	return func(c *config.Config) { c.Schedules = list }
+}
+
+func TestSchedulesAPI(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir()) // schedule.log and the lock go to the data directory
+	e := newEnv(t, "")
+	out := e.ok("GET", "/api/schedules", nil)
+	if out["configured"] != false || len(out["schedules"].([]any)) != 0 {
+		t.Errorf("none configured: %v", out)
+	}
+	if code, _ := e.call("POST", "/api/schedules/run", map[string]any{"name": "x"}, "tok"); code != 400 {
+		t.Errorf("run with none configured: %d", code)
+	}
+
+	e = newEnvCfg(t, "", schedCfg(config.Schedule{Name: "bad", Connection: "nope", Query: "SELECT 1", Every: "1s"}))
+	out = e.ok("GET", "/api/schedules", nil)
+	if msg, _ := out["error"].(string); !strings.Contains(msg, `unknown connection "nope"`) || !strings.Contains(msg, "too often") || out["configured"] != false {
+		t.Errorf("an invalid entry is reported, not hidden: %v", out)
+	}
+
+	e = newEnvCfg(t, "", schedCfg(
+		config.Schedule{Name: "ones", Connection: "c1", Query: "select count(*) from jobs", Every: "1m", Alert: "> 0"},
+		config.Schedule{Name: "writer", Connection: "c1", Query: "DELETE FROM jobs", Every: "1m"},
+		config.Schedule{Name: "broken", Connection: "c1", Query: "select boom", Every: "1m", Alert: "rows > 0"}))
+	out = e.ok("GET", "/api/schedules", nil)
+	list := out["schedules"].([]any)
+	if len(list) != 3 || out["configured"] != true {
+		t.Fatalf("%v", out)
+	}
+	first := list[0].(map[string]any) // sorted by name
+	if first["name"] != "broken" || first["last"] != nil || first["running"] != false || first["every"] != "1m0s" || first["alert"] != "rows > 0" {
+		t.Errorf("before any run: %v", first)
+	}
+	run := e.ok("POST", "/api/schedules/run", map[string]any{"name": "ones"})
+	if run["alert"] != true || run["value"] != "1" || run["rows"] != float64(1) || run["error"] != "" {
+		t.Errorf("run now: %v", run)
+	}
+	if run := e.ok("POST", "/api/schedules/run", map[string]any{"name": "writer"}); !strings.Contains(run["error"].(string), "only reads") {
+		t.Errorf("a schedule that writes: %v", run)
+	}
+	for _, x := range e.fake.execs {
+		if strings.Contains(x, "DELETE") {
+			t.Fatal("a scheduled write reached the engine")
+		}
+	}
+	if run := e.ok("POST", "/api/schedules/run", map[string]any{"name": "broken"}); run["error"] != "boom" || run["alert"] != false {
+		t.Errorf("a failing query: %v", run)
+	}
+	if code, _ := e.call("POST", "/api/schedules/run", map[string]any{"name": "ghost"}, "tok"); code != 400 {
+		t.Errorf("unknown schedule: %d", code)
+	}
+	out = e.ok("GET", "/api/schedules?alerts=1", nil)
+	alerts := out["alerts"].([]any)
+	if len(alerts) != 1 || alerts[0].(map[string]any)["message"] != "Schedule ones: value 1 (alert > 0)" {
+		t.Errorf("alerts %v", alerts)
+	}
+	if again := e.ok("GET", "/api/schedules?alerts=1", nil)["alerts"].([]any); len(again) != 0 {
+		t.Errorf("an alert is handed out once: %v", again)
+	}
+	var ones map[string]any
+	for _, s := range out["schedules"].([]any) {
+		if m := s.(map[string]any); m["name"] == "ones" {
+			ones = m
+		}
+	}
+	if ones["alerting"] != true || ones["since"] == nil || ones["last"].(map[string]any)["value"] != "1" {
+		t.Errorf("state after the run: %v", ones)
+	}
+	if code, _ := e.call("GET", "/api/schedules", nil, ""); code != 401 {
+		t.Errorf("schedules without a token: %d", code)
+	}
+}
+
+func TestAuditAPIAndGuardedSessions(t *testing.T) {
+	e := newEnv(t, "")
+	if out := e.ok("GET", "/api/audit", nil); out["enabled"] != false {
+		t.Errorf("off by default: %v", out)
+	}
+	path := filepath.Join(t.TempDir(), "audit.log")
+	e = newEnvCfg(t, "", func(c *config.Config) { c.Security.Audit, c.Security.AuditFile = true, path })
+	e.s.o.Conns[0].Mask = []string{"name"}
+	id := e.open()
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]any{"name": "t", "kind": "table"}})
+	got := rows["cells"].([]any)
+	if got[0].([]any)[1] != guard.Masked || got[1].([]any)[1] != nil || got[0].([]any)[0] == guard.Masked {
+		t.Errorf("the web session masks the connection's columns (NULL stays NULL): %v", got)
+	}
+	res := e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "select * from t1; select boom"})
+	raw, _ := json.Marshal(res)
+	if b := string(raw); strings.Contains(b, `"ann"`) || !strings.Contains(b, guard.Masked) {
+		t.Errorf("query results are masked too: %s", b)
+	}
+	out := e.ok("GET", "/api/audit", nil)
+	entries := out["entries"].([]any)
+	if out["enabled"] != true || len(entries) < 2 {
+		t.Fatalf("audit %v", out)
+	}
+	var sawOK, sawErr bool
+	for _, x := range entries {
+		m := x.(map[string]any)
+		if m["ui"] != "web" || m["connection"] != "c1" || m["user"] == "" {
+			t.Errorf("entry %v", m)
+		}
+		sawOK = sawOK || m["statement"] == "select * from t1" && m["ok"] == true
+		sawErr = sawErr || m["statement"] == "select boom" && m["ok"] == false && m["error"] == "boom"
+	}
+	if !sawOK || !sawErr {
+		t.Errorf("both the statement that worked and the one that failed are logged: %v", entries)
+	}
+	if n := len(e.ok("GET", "/api/audit?connection=other", nil)["entries"].([]any)); n != 0 {
+		t.Errorf("another connection's view shows %d entries", n)
+	}
+	if n := len(e.ok("GET", "/api/audit?filter=BOOM", nil)["entries"].([]any)); n != 1 {
+		t.Errorf("filter: %d entries", n)
+	}
+	if n := len(e.ok("GET", "/api/audit?limit=1", nil)["entries"].([]any)); n != 1 {
+		t.Errorf("limit: %d entries", n)
+	}
+	for _, bad := range []string{"0", "-3", "many"} {
+		if code, _ := e.call("GET", "/api/audit?limit="+bad, nil, "tok"); code != 400 {
+			t.Errorf("limit=%s: %d", bad, code)
+		}
+	}
+}
+
+func TestNotebookAPI(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	text := "-- name: People\n-- who is <here>?\n-- barchart x: name, y: id\nselect * from t1;\n\nDELETE FROM t1;\nselect boom;"
+	out := e.ok("POST", "/api/sessions/"+id+"/notebook", map[string]any{"text": text, "title": "My <report>", "format": "html"})
+	html, _ := out["content"].(string)
+	for _, want := range []string{"<title>My &lt;report&gt;</title>", "<h4>People</h4>", "who is &lt;here&gt;?", "<td>ann</td>", "<svg ", "this statement changes data", "class=\"err\">boom"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("report lacks %q:\n%s", want, html)
+		}
+	}
+	if out["name"] != "notebook.html" || out["cells"] != float64(3) {
+		t.Errorf("%v %v", out["name"], out["cells"])
+	}
+	for _, x := range e.fake.execs {
+		if strings.Contains(x, "DELETE") {
+			t.Fatal("a notebook ran a statement that changes data")
+		}
+	}
+	md := e.ok("POST", "/api/sessions/"+id+"/notebook", map[string]any{"text": "select * from t1", "format": "markdown"})
+	if md["name"] != "notebook.md" || !strings.Contains(md["content"].(string), "| id | name |") {
+		t.Errorf("markdown %v", md)
+	}
+	for name, body := range map[string]map[string]any{"empty": {"text": "  \n"}, "format": {"text": "select 1", "format": "pdf"}} {
+		if code, _ := e.call("POST", "/api/sessions/"+id+"/notebook", body, "tok"); code != 400 {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	if code, _ := e.call("POST", "/api/sessions/nope/notebook", map[string]any{"text": "select 1"}, "tok"); code == 200 {
+		t.Error("a notebook on an unknown session")
+	}
+}

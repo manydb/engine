@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // TableState is remembered per connection/database/table.

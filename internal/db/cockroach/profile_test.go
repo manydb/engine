@@ -3,8 +3,8 @@ package cockroach
 import (
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestAdjust(t *testing.T) {

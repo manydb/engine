@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // cellEditDlg edits one cell in a multi-line popover: JSON documents and long text do not fit an

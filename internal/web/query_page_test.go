@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestExecPage(t *testing.T) {

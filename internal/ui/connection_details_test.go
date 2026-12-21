@@ -3,8 +3,8 @@ package ui
 import (
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/safemode"
+	"manydb/internal/config"
+	"manydb/internal/safemode"
 )
 
 func TestM5CustomTagColour(t *testing.T) {

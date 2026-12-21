@@ -14,8 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestSSLMode(t *testing.T) {
@@ -31,7 +31,7 @@ func TestSSLMode(t *testing.T) {
 
 func TestConnString(t *testing.T) {
 	c := config.Connection{Host: "h", Port: 5433, User: "u@x", Password: "p/w:d", SSLMode: "verify-full",
-		Options: map[string]string{"application_name": "webtuidb"}}
+		Options: map[string]string{"application_name": "manydb"}}
 	cs, err := connString(c, "my db")
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func TestConnString(t *testing.T) {
 	if cfg.Host != "h" || cfg.Port != 5433 || cfg.User != "u@x" || cfg.Password != "p/w:d" || cfg.Database != "my db" {
 		t.Errorf("parsed %+v", cfg.Config)
 	}
-	if cfg.RuntimeParams["application_name"] != "webtuidb" {
+	if cfg.RuntimeParams["application_name"] != "manydb" {
 		t.Errorf("options lost: %v", cfg.RuntimeParams)
 	}
 	if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify {

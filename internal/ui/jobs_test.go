@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestM15JobsCentre(t *testing.T) {
@@ -64,7 +64,7 @@ func TestM15FinishSignalsOnlyWhenBlurred(t *testing.T) {
 		t.Fatalf("not a raw write: %T", cmd())
 	}
 	s, _ := raw.Msg.(string)
-	for _, want := range []string{"\a", "\x1b]9;shop export a.csv: finished\x07", "\x1b]777;notify;webtuidb;shop export a.csv: finished\x07"} {
+	for _, want := range []string{"\a", "\x1b]9;shop export a.csv: finished\x07", "\x1b]777;notify;manydb;shop export a.csv: finished\x07"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("signal lacks %q: %q", want, s)
 		}

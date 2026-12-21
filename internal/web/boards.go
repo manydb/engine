@@ -1,11 +1,11 @@
 package web
 
 import (
+	"manydb/internal/board"
+	"manydb/internal/db"
 	"net/http"
 	"os"
 	"strings"
-	"webtuidb/internal/board"
-	"webtuidb/internal/db"
 )
 
 func boardJSON(b board.Board) map[string]any {

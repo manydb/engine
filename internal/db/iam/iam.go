@@ -10,7 +10,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Token returns a token valid for 15 minutes. Credentials come from the default AWS chain; the

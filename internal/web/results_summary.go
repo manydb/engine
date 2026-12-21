@@ -2,9 +2,9 @@ package web
 
 import (
 	"fmt"
+	"manydb/internal/db"
 	"net/http"
 	"strings"
-	"webtuidb/internal/db"
 )
 
 const summarizeOver = 100

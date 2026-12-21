@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestCrdbVersion(t *testing.T) {

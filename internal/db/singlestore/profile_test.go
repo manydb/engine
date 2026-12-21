@@ -3,7 +3,7 @@ package singlestore
 import (
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestAdjust(t *testing.T) {

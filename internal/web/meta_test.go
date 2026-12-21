@@ -2,9 +2,9 @@ package web
 
 import (
 	"encoding/json"
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 // R-002: a plugin key that clashes with a default never breaks /api/meta; it is reported.
@@ -65,13 +65,13 @@ func TestMetaExtrasAndSessionInfo(t *testing.T) {
 	})
 	m := e.ok("GET", "/api/meta", nil)
 	b, _ := json.Marshal(m)
-	for _, want := range []string{`"qa"`, `#112233`, `"listen":"0.0.0.0:9000"`, `"fileBased":[]`, `"production"`} {
+	for _, want := range []string{`"qa"`, `#112233`, `"listen":"0.0.0.0:9000"`, `"fileBased":["sqlite","duckdb"]`, `"production"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("meta lacks %s: %s", want, b)
 		}
 	}
 	for _, d := range m["drivers"].([]any) {
-		if d == "sqlite" || d == "duckdb" || d == "cockroach" || d == "d1" {
+		if d == "cockroach" || d == "d1" {
 			t.Errorf("removed driver %v still listed", d)
 		}
 	}

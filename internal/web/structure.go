@@ -2,10 +2,10 @@ package web
 
 import (
 	"context"
+	"manydb/internal/db"
 	"net/http"
 	"regexp"
 	"strings"
-	"webtuidb/internal/db"
 )
 
 func (s *Server) datatypes(ss *session, r *http.Request) (any, error) {

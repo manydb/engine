@@ -13,8 +13,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/diagram"
+	"manydb/internal/db"
+	"manydb/internal/diagram"
 )
 
 // diagramAction opens the ER diagram; focus (a table name) presets the filter to that table and scrolls to it.

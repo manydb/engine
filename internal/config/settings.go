@@ -15,7 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"golang.org/x/crypto/bcrypt"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 // Field is one editable setting for the settings editor (terminal and web). Value is the current value as text;
@@ -90,7 +90,7 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 		return err
 	}
 	var buf bytes.Buffer
-	buf.WriteString("# Rewritten by webtuidb settings; comments from earlier versions of this file are not kept.\n")
+	buf.WriteString("# Rewritten by manydb settings; comments from earlier versions of this file are not kept.\n")
 	if err := toml.NewEncoder(&buf).Encode(m); err != nil {
 		return err
 	}
@@ -263,9 +263,9 @@ type Preset struct {
 // PasswordCmdPresets are the secret-store commands offered in the connection form.
 func PasswordCmdPresets() []Preset {
 	return []Preset{
-		{"macOS Keychain", "security find-generic-password -s webtuidb -a <name> -w", "add it with: security add-generic-password -s webtuidb -a <name> -w"},
-		{"Linux secret-tool", "secret-tool lookup service webtuidb account <name>", "add it with: secret-tool store --label=webtuidb service webtuidb account <name>"},
-		{"pass", "pass show webtuidb/<name>", "add it with: pass insert webtuidb/<name>"},
+		{"macOS Keychain", "security find-generic-password -s manydb -a <name> -w", "add it with: security add-generic-password -s manydb -a <name> -w"},
+		{"Linux secret-tool", "secret-tool lookup service manydb account <name>", "add it with: secret-tool store --label=manydb service manydb account <name>"},
+		{"pass", "pass show manydb/<name>", "add it with: pass insert manydb/<name>"},
 		{"1Password", `op read "op://Private/<name>/password"`, "needs the op CLI signed in"},
 	}
 }
@@ -285,7 +285,7 @@ func HasComments(path string) bool {
 			if j < 0 {
 				j = len(s) - i
 			}
-			if !strings.HasPrefix(s[i:i+j], "# Rewritten by webtuidb") {
+			if !strings.HasPrefix(s[i:i+j], "# Rewritten by manydb") {
 				return true
 			}
 			i += j

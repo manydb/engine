@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM6ExportSeveralTablesAcrossSchemas(t *testing.T) {

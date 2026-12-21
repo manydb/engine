@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 func TestM12HelpListsBindingsInTableOrder(t *testing.T) {

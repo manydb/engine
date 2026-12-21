@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func tableKey(t db.TableDef) string { return t.Schema + "\x00" + t.Name }

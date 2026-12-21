@@ -1,6 +1,6 @@
 ---
 title: Contributing
-description: What a change to webtuidb should look like, how commits are written, the shortcut comment convention for deliberate limits, review notes and how to report a bug.
+description: What a change to manydb should look like, how commits are written, the shortcut comment convention for deliberate limits, review notes and how to report a bug.
 weight: 60
 ---
 
@@ -39,7 +39,7 @@ A change comes with a test. Pure logic gets a unit test next to it; a behaviour 
 The history (`git log`) shows the style:
 
 - One short subject line in the imperative, no trailing full stop, saying what changed: `Polish the terminal UI: visible focus, one key notation, no repeated hints`, `Reorganise the tree by feature: no more phase-named files`, `Fix verification follow-ups, add transaction state and web results utilities`.
-- A lowercase area prefix, `area: what`, for a change that stays inside one area: `docs: remove webtuidb.1`; older history has `web: add pending.ts`, `tui: add …`, `store: add …`, `menus: add parity_test.go`. Use the folder or feature name.
+- A lowercase area prefix, `area: what`, for a change that stays inside one area: `docs: remove manydb.1`; older history has `web: add pending.ts`, `tui: add …`, `store: add …`, `menus: add parity_test.go`. Use the folder or feature name.
 - Commits made with an AI assistant carry a `Co-Authored-By:` trailer.
 - Small, self-contained commits. Nothing in the repository enforces the format.
 
@@ -80,10 +80,10 @@ A new engine is a package under `internal/db/<engine>` that implements `db.Sessi
 
 ## Reporting a bug
 
-Open an issue at [github.com/outofmemory/webtuidb](https://github.com/outofmemory/webtuidb). Run
+Open an issue at [github.com/outofmemory/manydb](https://github.com/outofmemory/manydb). Run
 
 ```sh
-webtuidb -bugreport
+manydb -bugreport
 ```
 
 and paste the output. It prints the version, the operating system and architecture, the Go version, `$TERM`, the drivers your connections use, and your `config.toml` with secrets masked (any key that looks like a password, passcode, API key, secret or token, and passwords inside URLs). It never prints `connections.toml`. Then add:
@@ -91,6 +91,6 @@ and paste the output. It prints the version, the operating system and architectu
 - the front end (terminal or web, and the browser), the engine and its server version (for example "PostgreSQL 16.2"; `-bugreport` lists the drivers, not server versions);
 - the steps, starting from a connection and a table;
 - what you expected and what happened, with the exact message;
-- for a crash, the end of `~/.local/share/webtuidb/crash.log` (the panic, the stack and the last console lines; it is local and nothing is sent anywhere).
+- for a crash, the end of `~/.local/share/manydb/crash.log` (the panic, the stack and the last console lines; it is local and nothing is sent anywhere).
 
-`webtuidb -changelog` opens the release notes and `webtuidb -check-update` says whether a newer release exists, which is worth doing first.
+`manydb -changelog` opens the release notes and `manydb -check-update` says whether a newer release exists, which is worth doing first.

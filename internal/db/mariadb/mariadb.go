@@ -6,9 +6,9 @@ package mariadb
 import (
 	"strings"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/mysql"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/mysql"
 )
 
 func init() { db.Register(mysql.New(config.MariaDB, adjust)) }

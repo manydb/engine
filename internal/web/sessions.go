@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/safemode"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/safemode"
+	"manydb/internal/ui"
 )
 
 const (

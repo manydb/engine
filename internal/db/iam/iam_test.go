@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestTokenRejectsNonRDSDrivers(t *testing.T) {

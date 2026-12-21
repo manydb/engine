@@ -10,10 +10,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/store"
+	"manydb/internal/ai"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/store"
 )
 
 // paneState is the per-workspace split-pane and back/forward state.
@@ -227,6 +227,12 @@ func (w *Workspace) toolsAction(name string) tea.Cmd {
 		return w.goHist(1)
 	case "mcp_log":
 		return w.mcpLog()
+	case "schedules":
+		return w.schedulesAction()
+	case "audit_log":
+		return w.auditLogAction()
+	case "notebook":
+		return w.notebookAction()
 	}
 	return nil
 }

@@ -1,16 +1,13 @@
 'use client'
 // The project's logo, drawn from the same geometry and colours as web/public/favicon.svg (the app's favicon), so
-// it can move. live: the two frames draw themselves in and the cursor then blinks, as a terminal's would.
+// it can move. live: the dots come in one after another around the orbit, and the cursor then blinks, as a terminal's would.
 // layers: two plates under the tile, like disks in a database, the way the hero shows an app icon.
-import { useId } from 'react'
-
-const FRAMES = [
-  'M338 106H150Q106 106 106 150V362Q106 406 150 406H362Q406 406 406 362V186',
-  'M166 316V198Q166 166 198 166H314Q346 166 346 198V314Q346 346 314 346H226',
+const ORBIT = ['#7aa2f7', '#bb9af7', '#73daca']
+const DOTS: [number, number, number][] = [
+  [256, 102, 0], [365, 147, 1], [410, 256, 0], [365, 365, 1], [256, 410, 2], [147, 365, 0], [102, 256, 1], [147, 147, 2],
 ]
 
 export function Brand({ size = 64, live = false, layers = false, className = '' }: { size?: number; live?: boolean; layers?: boolean; className?: string }) {
-  const id = useId().replace(/:/g, '')
   return (
     <span className={`relative inline-block shrink-0 ${className}`} style={{ width: size, height: size + (layers ? size * 0.2 : 0) }} aria-hidden="true">
       {layers && [2, 1].map((n) => (
@@ -26,15 +23,9 @@ export function Brand({ size = 64, live = false, layers = false, className = '' 
         />
       ))}
       <svg viewBox="0 0 512 512" width={size} height={size} className={`absolute left-0 top-0 ${live ? 'logo-live' : ''} ${size >= 40 ? 'drop-shadow-[0_18px_30px_rgba(88,117,178,.45)]' : ''}`}>
-        <defs>
-          <linearGradient id={`${id}b`} x1={0} y1={0} x2={1} y2={1}><stop offset={0} stopColor="#97b6f9" /><stop offset={1} stopColor="#5875b2" /></linearGradient>
-          <linearGradient id={`${id}e`} x1={0} y1={0} x2={0} y2={1}><stop offset={0} stopColor="#fff" /><stop offset={1} stopColor="#fff" stopOpacity={0.72} /></linearGradient>
-        </defs>
-        <rect width={512} height={512} rx={112} fill={`url(#${id}b)`} />
-        <g fill="none" stroke={`url(#${id}e)`} strokeWidth={46} strokeLinecap="round" strokeLinejoin="round">
-          {FRAMES.map((d) => <path key={d} d={d} pathLength={1} className="logo-frame" />)}
-        </g>
-        <rect x={232} y={222} width={48} height={68} rx={8} fill={`url(#${id}e)`} className="logo-cursor" />
+        <rect x={3} y={3} width={506} height={506} rx={109} fill="#1a1b26" stroke="rgba(255,255,255,.14)" strokeWidth={6} />
+        {DOTS.map(([cx, cy, g], i) => <circle key={i} cx={cx} cy={cy} r={28} fill={ORBIT[g]} className="logo-dot" style={live ? { animationDelay: `${0.2 + i * 0.12}s` } : undefined} />)}
+        <rect x={218} y={192} width={76} height={128} rx={20} fill="#fff" className="logo-cursor" />
       </svg>
     </span>
   )

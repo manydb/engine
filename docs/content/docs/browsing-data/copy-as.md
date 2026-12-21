@@ -13,6 +13,6 @@ weight: 100
 
 The *as…* picker offers the formats both UIs implement: plain text, CSV, TSV, JSON (array of objects), SQL `INSERT` statements for the current dialect, Markdown table, and the column names only. CSV and TSV follow the `[csv]` settings (`delimiter`, `quote`, `line_break`, `decimal`, `null_as`, `quote_mode`), and a delimiter or decimal mark that would be ambiguous for a spreadsheet is pointed out once.
 
-Values that a spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) are neutralised with a leading `'` on copy and stripped again when pasted back into webtuidb, so a round trip is lossless; negative decimals stay numbers. SQL output quotes identifiers and literals for the engine, which is why the same copy on MySQL and PostgreSQL differs.
+Values that a spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) are neutralised with a leading `'` on copy and stripped again when pasted back into manydb, so a round trip is lossless; negative decimals stay numbers. SQL output quotes identifiers and literals for the engine, which is why the same copy on MySQL and PostgreSQL differs.
 
 In the terminal the clipboard is reached through OSC 52 when the terminal supports it, which also works over SSH; otherwise the platform tool (`pbcopy`, `xclip`, `wl-copy`) is used. The browser uses the clipboard API, which needs a secure context or `localhost`.

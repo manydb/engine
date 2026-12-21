@@ -18,7 +18,7 @@ func (s *Server) scheme() string {
 }
 
 const (
-	cookieName = "webtuidb_session"
+	cookieName = "manydb_session"
 	loginTTL   = 12 * time.Hour
 )
 

@@ -12,8 +12,8 @@ import (
 
 	"github.com/xuri/excelize/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func res() *db.Result {
@@ -131,6 +131,8 @@ type pager struct {
 	db.Session
 	n, calls int
 }
+
+func (p *pager) Caps() db.Capabilities { return db.Capabilities{} } // no dialect: the export pages by OFFSET
 
 func (p *pager) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 	return []db.Column{{Name: "id", PK: true}}, nil

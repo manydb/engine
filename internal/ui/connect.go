@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -64,6 +65,29 @@ func DefaultConnect(ctx context.Context, c config.Connection) (*Opened, error) {
 		return nil, fmt.Errorf("connect %s: %w", c.Name, err)
 	}
 	return o, nil
+}
+
+// GuardConnect makes every session f opens carry the connection's mask rules and, when [security] audit is on,
+// the audit log. name says which front end opened it (tui, web). Both front ends wrap their ConnectFunc with it,
+// so a fake Connect in a test is guarded the same way.
+func GuardConnect(f ConnectFunc, audit bool, auditFile, name string) ConnectFunc {
+	var log *guard.Log
+	if audit {
+		log = guard.Open(auditFile)
+	}
+	return func(ctx context.Context, c config.Connection) (*Opened, error) {
+		o, err := f(ctx, c)
+		if err != nil || o == nil {
+			return o, err
+		}
+		sess, err := guard.Wrap(o.Sess, c, guard.Options{Audit: log, UI: name})
+		if err != nil {
+			o.Close()
+			return nil, err
+		}
+		o.Sess = sess
+		return o, nil
+	}
 }
 
 // boot runs the connection's bootstrap statements, then next(). A failing statement is shown, not fatal.

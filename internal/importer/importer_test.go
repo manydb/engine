@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type fake struct {

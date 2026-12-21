@@ -4,8 +4,8 @@ import (
 	"reflect"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestRegisteredAsMariaDB(t *testing.T) {

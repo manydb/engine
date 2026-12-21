@@ -2,11 +2,11 @@ package web
 
 import (
 	"errors"
+	"manydb/internal/store"
 	"net/http"
 	"os"
 	"regexp"
 	"strings"
-	"webtuidb/internal/store"
 )
 
 var chatIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)

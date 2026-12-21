@@ -1,0 +1,238 @@
+package guard
+
+// combos.go holds one wrapper type per combination of the four optional interfaces (Pinner, SchemaSetter,
+// UserAdmin, SQLBackup); it is written by the Python snippet kept in the repository history next to this file.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+// Options say what a wrapped session does.
+type Options struct {
+	Audit *Log   // nil = no audit log
+	UI    string // tui | web | mcp | schedule, recorded with every entry
+}
+
+// Wrap returns sess with the connection's mask rules and the audit log applied; sess itself when neither is
+// asked for. The connection's rules were validated when it was loaded; an invalid list here refuses the
+// connection rather than show unmasked data.
+func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error) {
+	rules, err := ParseRules(conn.Mask)
+	if err != nil {
+		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
+	}
+	if sess == nil || len(rules) == 0 && o.Audit == nil {
+		return sess, nil
+	}
+	if _, ok := sess.(wrapped); ok {
+		return sess, nil // already wrapped (a fake Connect in tests may hand the same session twice)
+	}
+	return pick(&session{Session: sess, conn: conn, rules: rules, o: o}), nil
+}
+
+type wrapped interface{ guarded() }
+
+type session struct {
+	db.Session
+	conn  config.Connection
+	rules []Rule
+	o     Options
+}
+
+func (s *session) guarded() {}
+
+// Unwrap returns the driver's own session.
+func Unwrap(sess db.Session) db.Session {
+	for {
+		u, ok := sess.(interface{ inner() db.Session })
+		if !ok {
+			return sess
+		}
+		sess = u.inner()
+	}
+}
+
+func (s *session) inner() db.Session { return s.Session }
+
+func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
+	if s.o.Audit == nil {
+		return nil
+	}
+	e := Entry{Time: start, UI: s.o.UI, Connection: s.conn.Name, Driver: s.conn.Driver, Database: s.Session.CurrentDatabase(),
+		Action: action, Statement: stmt, OK: err == nil, Millis: time.Since(start).Milliseconds(), Rows: rows}
+	if err != nil {
+		e.Error = err.Error()
+	}
+	return s.o.Audit.Write(e)
+}
+
+// before writes the intent of a write before it runs: a statement that changes data must not run when the audit
+// log cannot record it. Reads are logged after they ran only.
+func (s *session) before(action, stmt string) error {
+	if s.o.Audit == nil {
+		return nil
+	}
+	if _, err := s.o.Audit.probe(); err != nil {
+		return fmt.Errorf("audit log %s cannot be written, so the statement was not run: %w", s.o.Audit.Path, err)
+	}
+	return nil
+}
+
+func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	write := !db.IsReadOnly(s.Session.Caps().Dialect, stmt)
+	if write {
+		if err := s.before("exec", stmt); err != nil {
+			return nil, err
+		}
+	}
+	start := time.Now()
+	res, err := s.Session.Exec(ctx, stmt, limit)
+	var n int64
+	if res != nil {
+		n = res.Affected
+		if res.HasRows {
+			n = int64(len(res.Rows))
+		}
+	}
+	if aerr := s.audit("exec", stmt, start, n, err); aerr != nil && err == nil && !write {
+		return nil, fmt.Errorf("audit log %s cannot be written: %w", s.o.Audit.Path, aerr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(s.rules) > 0 {
+		schema, table, known := db.EditableSelect(stmt, s.Session.Caps().Dialect)
+		maskResult(s.rules, res, schema, table, known)
+	}
+	return res, nil
+}
+
+func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	res, err := s.Session.Rows(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	maskResult(s.rules, res, q.Schema, q.Name, true)
+	return res, nil
+}
+
+// Plan refuses an edit that depends on a masked value: a row identified by one (the WHERE would compare with the
+// placeholder and match nothing) and a cell set to the placeholder itself (it would overwrite the real value).
+func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
+	for _, c := range changes {
+		for _, kv := range c.Key {
+			if kv.Val == Masked {
+				return nil, fmt.Errorf("column %s of %s is masked on this connection and the row has no other key: it cannot be edited here", kv.Col, c.Name)
+			}
+		}
+		for _, kv := range c.Set {
+			if kv.Val == Masked {
+				return nil, fmt.Errorf("column %s of %s is masked: type the new value, the placeholder cannot be saved", kv.Col, c.Name)
+			}
+		}
+	}
+	return s.Session.Plan(changes)
+}
+
+func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
+	if len(stmts) == 0 {
+		return s.Session.Apply(ctx, stmts)
+	}
+	shown := make([]string, len(stmts))
+	for i, st := range stmts {
+		shown[i] = st.Shown() // the display form: values inlined, passwords hidden by the planner
+	}
+	text := strings.Join(shown, ";\n")
+	if err := s.before("apply", text); err != nil {
+		return err
+	}
+	start := time.Now()
+	err := s.Session.Apply(ctx, stmts)
+	s.audit("apply", text, start, 0, err)
+	return err
+}
+
+// Processes and Kill forward to the driver; Caps().ProcessList says whether it has them.
+func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
+	pl, ok := s.Session.(db.ProcessLister)
+	if !ok {
+		return nil, errors.New("this engine has no process list")
+	}
+	res, err := pl.Processes(ctx)
+	if len(s.rules) > 0 { // a running statement can carry the values the mask hides
+		for i := range res {
+			if res[i].Query != "" {
+				res[i].Query = Masked + " (statement text is hidden on a connection with masked columns)"
+			}
+		}
+	}
+	return res, err
+}
+
+func (s *session) Kill(ctx context.Context, id string) error {
+	pl, ok := s.Session.(db.ProcessLister)
+	if !ok {
+		return errors.New("this engine cannot stop a running statement")
+	}
+	if err := s.before("kill", id); err != nil {
+		return err
+	}
+	start := time.Now()
+	err := pl.Kill(ctx, id)
+	s.audit("kill", "kill process "+id, start, 0, err)
+	return err
+}
+
+// The mixins forward one optional interface each; pick combines them.
+type mixPinner struct{ s *session }
+
+func (m mixPinner) Pin(ctx context.Context) (db.Session, error) {
+	p, err := m.s.Session.(db.Pinner).Pin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o}
+	if _, ok := p.(db.TxReporter); ok {
+		return pinnedTx{w}, nil
+	}
+	return w, nil
+}
+
+// pinnedTx is a wrapped pinned session whose driver can say whether a transaction is open.
+type pinnedTx struct{ *session }
+
+func (p pinnedTx) InTx() bool { return p.Session.(db.TxReporter).InTx() }
+
+type mixSchemaSetter struct{ s *session }
+
+func (m mixSchemaSetter) SetSchema(ctx context.Context, name string) error {
+	return m.s.Session.(db.SchemaSetter).SetSchema(ctx, name)
+}
+
+type mixUserAdmin struct{ s *session }
+
+func (m mixUserAdmin) Users(ctx context.Context) ([]db.User, error) {
+	return m.s.Session.(db.UserAdmin).Users(ctx)
+}
+func (m mixUserAdmin) PlanUser(c db.UserChange) ([]db.Statement, error) {
+	return m.s.Session.(db.UserAdmin).PlanUser(c)
+}
+
+type mixSQLBackup struct{ s *session }
+
+func (m mixSQLBackup) BackupLocationHint() string {
+	return m.s.Session.(db.SQLBackup).BackupLocationHint()
+}
+func (m mixSQLBackup) PlanBackup(database, location string) ([]db.Statement, error) {
+	return m.s.Session.(db.SQLBackup).PlanBackup(database, location)
+}
+func (m mixSQLBackup) PlanRestore(database, location, into string) ([]db.Statement, error) {
+	return m.s.Session.(db.SQLBackup).PlanRestore(database, location, into)
+}

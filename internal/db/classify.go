@@ -59,7 +59,7 @@ func scan(dialect, s string) []tok {
 			i += 2
 			for i < n && depth > 0 {
 				switch {
-				case pg && s[i] == '/' && i+1 < n && s[i+1] == '*':
+				case (pg || r.nested) && s[i] == '/' && i+1 < n && s[i+1] == '*':
 					depth++
 					i += 2
 				case s[i] == '*' && i+1 < n && s[i+1] == '/':
@@ -75,6 +75,12 @@ func scan(dialect, s string) []tok {
 		case js && c == '/' && jsRegexEnd(s, i) > 0:
 			i = jsRegexEnd(s, i)
 			out = append(out, tok{s: "\""})
+		case r.qquote && c == '\'' && i > 0 && (s[i-1] == 'q' || s[i-1] == 'Q') && qQuoteEnd(s, i) > 0:
+			i = qQuoteEnd(s, i)
+			out = append(out, tok{s: "'"})
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(s[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(s, i)
+			out = append(out, tok{s: string(c)})
 		case c == '\'' || c == '"' || c == '`':
 			backslash := r.backslash
 			if c == '`' && (dialect == "mysql" || dialect == "mariadb") {
@@ -88,12 +94,8 @@ func scan(dialect, s string) []tok {
 			}
 			i = skipQuoted(s, i, backslash)
 			out = append(out, tok{s: string(c)})
-		case c == '[' && r.bracket: // SQLite [identifier]: no escapes, ends at the first ]
-			if j := strings.IndexByte(s[i:], ']'); j >= 0 {
-				i += j + 1
-			} else {
-				i = n
-			}
+		case c == '[' && r.bracket: // SQLite [identifier]: no escapes, ends at the first ]; SQL Server doubles ]] inside
+			i = bracketEnd(s, i, r.nested)
 			out = append(out, tok{s: "\""})
 		case c == '$' && r.dollar:
 			if tag := dollarTag(s, i); tag != "" {
@@ -365,7 +367,10 @@ type lexRules struct {
 	backslash bool // \ escapes inside '..' "..": MySQL, ClickHouse, Mongo shell
 	hash      bool // # starts a line comment
 	slashes   bool // // starts a line comment (CQL)
-	bracket   bool // [ident] quoting (SQLite)
+	bracket   bool // [ident] quoting (SQLite, SQL Server)
+	nested    bool // /* /* */ */ nests (SQL Server; PostgreSQL has it through pg)
+	qquote    bool // q'[...]' alternative quoting (Oracle)
+	triple    bool // '''...''' and """...""" strings (BigQuery)
 }
 
 func rulesFor(dialect string) lexRules {
@@ -378,6 +383,74 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{dollar: true, slashes: true}
 	case "partiql":
 		return lexRules{}
+	case "mssql":
+		return lexRules{bracket: true, nested: true}
+	case "oracle":
+		return lexRules{qquote: true}
+	case "snowflake":
+		return lexRules{dollar: true, backslash: true, slashes: true}
+	case "bigquery":
+		return lexRules{backslash: true, hash: true, triple: true}
 	}
 	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, clickhouse, redis, mongo, unknown: the cautious superset
+}
+
+// bracketEnd is the index after the ] closing the [identifier] at i. doubled: ]] is a literal ] (SQL Server).
+func bracketEnd(s string, i int, doubled bool) int {
+	for j := i + 1; j < len(s); j++ {
+		if s[j] != ']' {
+			continue
+		}
+		if doubled && j+1 < len(s) && s[j+1] == ']' {
+			j++
+			continue
+		}
+		return j + 1
+	}
+	return len(s)
+}
+
+// qQuoteEnd is the index after an Oracle q'[...]' literal whose opening quote is at i (s[i-1] is the q), or 0
+// when what follows is not one. The delimiter pairs with its bracket; any other character closes with itself.
+func qQuoteEnd(s string, i int) int {
+	if i >= 2 && isWord(s[i-2]) && !((s[i-2] == 'n' || s[i-2] == 'N') && (i < 3 || !isWord(s[i-3]))) {
+		return 0 // the q ends a longer word: an ordinary string follows an identifier
+	}
+	if i+1 >= len(s) {
+		return 0
+	}
+	open := s[i+1]
+	if open == ' ' || open == '\t' || open == '\n' || open == '\r' || open == '\'' {
+		return 0
+	}
+	end := open
+	switch open {
+	case '[':
+		end = ']'
+	case '(':
+		end = ')'
+	case '{':
+		end = '}'
+	case '<':
+		end = '>'
+	}
+	if j := strings.Index(s[i+2:], string([]byte{end, '\''})); j >= 0 {
+		return i + 2 + j + 2
+	}
+	return len(s)
+}
+
+// tripleEnd is the index after the BigQuery triple-quoted string that opens at i; a backslash escapes the next byte.
+func tripleEnd(s string, i int) int {
+	q := s[i : i+3]
+	for j := i + 3; j < len(s); j++ {
+		if s[j] == '\\' {
+			j++
+			continue
+		}
+		if strings.HasPrefix(s[j:], q) {
+			return j + 3
+		}
+	}
+	return len(s)
 }

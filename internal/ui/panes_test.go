@@ -3,7 +3,7 @@ package ui
 import (
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestM13ClosePaneKeepsEveryTab(t *testing.T) {

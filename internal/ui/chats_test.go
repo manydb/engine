@@ -3,7 +3,7 @@ package ui
 import (
 	"testing"
 
-	"webtuidb/internal/store"
+	"manydb/internal/store"
 )
 
 func TestM13NewChatSavesTheOldOne(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Query is a saved query ("favorite"): a plain .sql file whose first lines may be

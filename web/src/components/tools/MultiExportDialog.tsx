@@ -24,6 +24,9 @@ function SchemaTables({ sid, schema, picked, toggle, all }: { sid: string; schem
   )
 }
 
+// formats that are containers of their own: gzip on top is not offered (export.Binary on the server)
+const BINARY = new Set(['xlsx', 'parquet'])
+
 export function MultiExportDialog({ sid, info, initial, onClose, notify }: { sid: string; info: SessionInfo; initial: { Schema: string; Name: string }[]; onClose: () => void; notify: (m: string) => void }) {
   const meta = useQuery({ queryKey: ['meta'], queryFn: () => api<Meta>('GET', '/meta'), staleTime: Infinity }).data
   const sch = useQuery({ queryKey: ['schemas', sid, info.database], queryFn: () => api<{ schemas: string[] | null }>('GET', `/sessions/${sid}/schemas`), enabled: info.caps.Schemas, gcTime: 0 })
@@ -46,7 +49,7 @@ export function MultiExportDialog({ sid, info, initial, onClose, notify }: { sid
       let n = 0
       for (const ref of list) {
         setState(`${++n}/${list.length}: ${ref.Name}`)
-        const { job } = await api<{ job: string }>('POST', `/sessions/${sid}/export`, { mode: 'table', ref: { ...ref, Kind: 'table' }, format, gzip: gzip && format !== 'xlsx', structure: structure && format === 'sql', job: true, header: format === 'csv' ? header : undefined, filename: pattern.trim() || undefined, fileName: pattern.trim() ? pattern.trim() : several ? `${ref.Schema}.${ref.Name}.${format}${gzip ? '.gz' : ''}` : undefined })
+        const { job } = await api<{ job: string }>('POST', `/sessions/${sid}/export`, { mode: 'table', ref: { ...ref, Kind: 'table' }, format, gzip: gzip && !BINARY.has(format), structure: structure && format === 'sql', job: true, header: format === 'csv' ? header : undefined, filename: pattern.trim() || undefined, fileName: pattern.trim() ? pattern.trim() : several ? `${ref.Schema}.${ref.Name}.${format}${gzip ? '.gz' : ''}` : undefined })
         const j = await watchJob(sid, job, () => {}, ac.signal)
         if (j.error) throw new Error(`${ref.Name}: ${j.error}`)
         const f = await download(`/sessions/${sid}/jobs/${job}/file`)
@@ -65,8 +68,8 @@ export function MultiExportDialog({ sid, info, initial, onClose, notify }: { sid
           </div>
         ))}
       </div>
-      <div className="flex items-center gap-2.5 my-2 text-[12.5px]"><label className="w-28 text-ink-2">Format</label><Select aria-label="Format" value={format} onChange={setFormat} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL INSERTs' }, { value: 'xlsx', label: 'Excel (xlsx)' }]} />
-        {format !== 'xlsx' && <label className="flex items-center gap-1.5"><input type="checkbox" checked={gzip} onChange={(e) => setGzip(e.target.checked)} />gzip</label>}
+      <div className="flex items-center gap-2.5 my-2 text-[12.5px]"><label className="w-28 text-ink-2">Format</label><Select aria-label="Format" value={format} onChange={setFormat} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL INSERTs' }, { value: 'xlsx', label: 'Excel (xlsx)' }, { value: 'parquet', label: 'Parquet' }]} />
+        {!BINARY.has(format) && <label className="flex items-center gap-1.5"><input type="checkbox" checked={gzip} onChange={(e) => setGzip(e.target.checked)} />gzip</label>}
         {format === 'sql' && <label className="flex items-center gap-1.5"><input type="checkbox" checked={structure} onChange={(e) => setStructure(e.target.checked)} />structure</label>}</div>
       {format === 'csv' && <label className="flex items-center gap-1.5 text-[12.5px] my-1"><input type="checkbox" checked={header} onChange={(e) => setHeader(e.target.checked)} />Header row</label>}
       <div className="flex items-center gap-2.5 my-2 text-[12.5px]"><label className="w-28 text-ink-2">File name</label><input className="flex-1 min-w-0" aria-label="File name" placeholder={`${meta?.export?.filename || '{table}'} (per table)`} value={pattern} onChange={(e) => setPattern(e.target.value)} onKeyDown={(e) => enterSubmits(e, () => !busy && list.length > 0 && go())} /></div>

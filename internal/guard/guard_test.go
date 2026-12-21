@@ -1,0 +1,502 @@
+package guard
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+var ctx = context.Background()
+
+// stub is a minimal engine: it records what reached it and answers a fixed result.
+type stub struct {
+	db.Session // nil: the methods a test does not override panic, which is what an unexpected call should do
+	caps       db.Capabilities
+	execs      []string
+	applied    [][]db.Statement
+	res        *db.Result
+	err        error
+}
+
+func (s *stub) Caps() db.Capabilities   { return s.caps }
+func (s *stub) CurrentDatabase() string { return "shop" }
+func (s *stub) Close() error            { return nil }
+func (s *stub) clone() *db.Result {
+	if s.res == nil {
+		return nil
+	}
+	c := *s.res
+	c.Rows = make([][]any, len(s.res.Rows))
+	for i, r := range s.res.Rows {
+		c.Rows[i] = append([]any(nil), r...)
+	}
+	c.Docs = append([]string(nil), s.res.Docs...)
+	return &c
+}
+func (s *stub) Exec(_ context.Context, stmt string, _ int) (*db.Result, error) {
+	s.execs = append(s.execs, stmt)
+	return s.clone(), s.err
+}
+func (s *stub) Rows(context.Context, db.RowQuery) (*db.Result, error) { return s.clone(), s.err }
+func (s *stub) Plan(c []db.Change) ([]db.Statement, error)            { return db.PlanSQL(db.PG, c) }
+func (s *stub) Apply(_ context.Context, st []db.Statement) error {
+	s.applied = append(s.applied, st)
+	return s.err
+}
+
+type pinStub struct{ *stub }
+
+func (p pinStub) Pin(context.Context) (db.Session, error) { return txStub(p), nil }
+
+type txStub struct{ *stub }
+
+func (txStub) InTx() bool { return true }
+
+type fullStub struct{ pinStub }
+
+func (fullStub) SetSchema(context.Context, string) error            { return nil }
+func (fullStub) Users(context.Context) ([]db.User, error)           { return []db.User{{Name: "u"}}, nil }
+func (fullStub) PlanUser(db.UserChange) ([]db.Statement, error)     { return nil, nil }
+func (fullStub) BackupLocationHint() string                         { return "hint" }
+func (fullStub) PlanBackup(string, string) ([]db.Statement, error)  { return nil, nil }
+func (fullStub) PlanRestore(_, _, _ string) ([]db.Statement, error) { return nil, nil }
+func (fullStub) Processes(context.Context) ([]db.ProcessInfo, error) {
+	return []db.ProcessInfo{{ID: "1", Query: "SELECT email FROM users WHERE email = 'a@b.c'"}, {ID: "2"}}, nil
+}
+func (fullStub) Kill(context.Context, string) error { return nil }
+
+func pgStub() *stub { return &stub{caps: db.Capabilities{Dialect: "postgres", Editor: "sql"}} }
+
+func people() *db.Result {
+	return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id"}, {Name: "Email"}, {Name: "name"}, {Name: "api_token"}},
+		Rows: [][]any{{int64(1), "ann@x.io", "Ann", "tok1"}, {int64(2), nil, "Bob", ""}}}
+}
+
+func TestParseRules(t *testing.T) {
+	r, err := ParseRules([]string{" email ", "users.token", "hr.staff.salary", "*.secret_*", "", "a?c"})
+	if err != nil || len(r) != 5 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if r[0] != (Rule{"*", "*", "email"}) || r[1] != (Rule{"*", "users", "token"}) || r[2] != (Rule{"hr", "staff", "salary"}) {
+		t.Errorf("%+v", r)
+	}
+	for _, bad := range []string{"a.b.c.d", "a..b", ".a", "a.", "[oops", "t.[a-"} {
+		if _, err := ParseRules([]string{bad}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+		if err := (config.Connection{Name: "c", Driver: config.Postgres, Mask: []string{bad}}).Validate(); err == nil {
+			t.Errorf("the connection file accepted mask %q", bad)
+		}
+	}
+	if err := (config.Connection{Name: "c", Driver: config.Postgres, Mask: []string{"email", "users.*", "s.t.c"}}).Validate(); err != nil {
+		t.Errorf("valid masks refused: %v", err)
+	}
+}
+
+func TestHides(t *testing.T) {
+	rules, _ := ParseRules([]string{"email", "users.token", "hr.staff.salary", "*.secret_*"})
+	for _, c := range []struct {
+		schema, table, col string
+		known, want        bool
+	}{
+		{"", "orders", "email", true, true}, {"", "orders", "EMAIL", true, true}, {"", "orders", "email2", true, false},
+		{"", "users", "token", true, true}, {"", "USERS", "Token", true, true}, {"", "orders", "token", true, false},
+		{"hr", "staff", "salary", true, true}, {"pay", "staff", "salary", true, false}, {"", "staff", "salary", true, true},
+		{"", "x", "secret_key", true, true}, {"", "x", "secret", true, false},
+		// a free statement: the table is not known, so a table-scoped rule hides the column wherever it comes from
+		{"", "", "token", false, true}, {"", "", "salary", false, true}, {"", "", "name", false, false},
+	} {
+		if got := hides(rules, c.schema, c.table, c.col, c.known); got != c.want {
+			t.Errorf("hides(%q,%q,%q,known=%v) = %v", c.schema, c.table, c.col, c.known, got)
+		}
+	}
+}
+
+func TestMaskRowsExecAndDocs(t *testing.T) {
+	st := pgStub()
+	st.res = people()
+	s, err := Wrap(st, config.Connection{Name: "c", Mask: []string{"email", "users.api_token"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "users"}})
+	if r.Rows[0][1] != Masked || r.Rows[0][3] != Masked || r.Rows[0][2] != "Ann" || r.Rows[0][0] != int64(1) {
+		t.Errorf("row %v", r.Rows[0])
+	}
+	if r.Rows[1][1] != nil || r.Rows[1][3] != Masked {
+		t.Errorf("NULL stays NULL, an empty string is still a value: %v", r.Rows[1])
+	}
+	if st.res.Rows[0][1] != "ann@x.io" {
+		t.Error("the driver's own result was modified")
+	}
+	r, _ = s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "orders"}})
+	if r.Rows[0][1] != Masked || r.Rows[0][3] != "tok1" {
+		t.Errorf("users.api_token does not apply to orders: %v", r.Rows[0])
+	}
+	// statements: a single-table SELECT is matched by its table, anything else by column name alone
+	r, _ = s.Exec(ctx, "SELECT * FROM orders", 0)
+	if r.Rows[0][1] != Masked || r.Rows[0][3] != "tok1" {
+		t.Errorf("plain select from orders: %v", r.Rows[0])
+	}
+	r, _ = s.Exec(ctx, "SELECT * FROM orders o JOIN users u ON u.id = o.user_id", 0)
+	if r.Rows[0][3] != Masked {
+		t.Errorf("a join hides the column whatever table a rule names: %v", r.Rows[0])
+	}
+	st.res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "doc"}}, Rows: [][]any{{"x"}},
+		Docs: []string{`{"_id":1,"email":"a@b.c","nested":{"Email":"n@b.c","keep":[{"email":null},{"email":"z"}]},"big":12345678901234567890}`, `not json`}}
+	r, _ = s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "people"}})
+	if strings.Contains(r.Docs[0], "@b.c") || strings.Contains(r.Docs[0], `"z"`) || !strings.Contains(r.Docs[0], `"email":null`) || !strings.Contains(r.Docs[0], "12345678901234567890") {
+		t.Errorf("document masking: %s", r.Docs[0])
+	}
+	if r.Docs[1] != "not json" {
+		t.Errorf("text that is not JSON is left as it is: %q", r.Docs[1])
+	}
+	st.res, st.err = nil, errors.New("boom")
+	if _, err := s.Rows(ctx, db.RowQuery{}); err == nil {
+		t.Error("the driver's error was swallowed")
+	}
+}
+
+func TestPlanRefusesMaskedValues(t *testing.T) {
+	s, _ := Wrap(pgStub(), config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	ref := db.ObjRef{Name: "users"}
+	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "email", Val: Masked}}, Set: []db.KeyVal{{Col: "name", Val: "x"}}}}); err == nil {
+		t.Error("a row keyed by a masked value was planned")
+	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "email", Val: Masked}}}}); err == nil {
+		t.Error("the placeholder was written back")
+	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref, Key: []db.KeyVal{{Col: "name", Val: "x"}, {Col: "email", Val: Masked}}}}); err == nil {
+		t.Error("a delete keyed by a masked value was planned")
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "email", Val: "new@x.io"}}}})
+	if err != nil || len(st) != 1 {
+		t.Errorf("a masked column can be given a new value: %v %v", st, err)
+	}
+}
+
+func TestWrapKeepsExactlyTheOptionalInterfaces(t *testing.T) {
+	conn := config.Connection{Name: "c", Mask: []string{"email"}}
+	plain, _ := Wrap(pgStub(), conn, Options{})
+	if _, ok := plain.(db.Pinner); ok {
+		t.Error("a driver that cannot pin became a Pinner")
+	}
+	for name, ok := range map[string]bool{
+		"SchemaSetter": func() bool { _, ok := plain.(db.SchemaSetter); return ok }(),
+		"UserAdmin":    func() bool { _, ok := plain.(db.UserAdmin); return ok }(),
+		"SQLBackup":    func() bool { _, ok := plain.(db.SQLBackup); return ok }(),
+	} {
+		if ok {
+			t.Errorf("a plain driver became a %s", name)
+		}
+	}
+	pin, _ := Wrap(pinStub{pgStub()}, conn, Options{})
+	p, ok := pin.(db.Pinner)
+	if !ok {
+		t.Fatal("Pinner lost")
+	}
+	if _, ok := pin.(db.UserAdmin); ok {
+		t.Error("only Pinner was offered")
+	}
+	tx, err := p.Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := tx.(db.TxReporter); !ok || !r.InTx() {
+		t.Error("the pinned session lost TxReporter")
+	}
+	full, _ := Wrap(fullStub{pinStub{pgStub()}}, conn, Options{})
+	_, a := full.(db.Pinner)
+	_, b := full.(db.SchemaSetter)
+	ua, c := full.(db.UserAdmin)
+	sb, d := full.(db.SQLBackup)
+	pl, e := full.(db.ProcessLister)
+	if !a || !b || !c || !d || !e {
+		t.Fatalf("interfaces lost: %v %v %v %v %v", a, b, c, d, e)
+	}
+	if u, _ := ua.Users(ctx); len(u) != 1 || sb.BackupLocationHint() != "hint" {
+		t.Error("forwarding")
+	}
+	procs, _ := pl.Processes(ctx)
+	if strings.Contains(procs[0].Query, "a@b.c") || procs[1].Query != "" {
+		t.Errorf("a running statement can carry masked values: %+v", procs)
+	}
+	if _, err := plain.(db.ProcessLister).Processes(ctx); err == nil {
+		t.Error("a driver without a process list answered one")
+	}
+	// every one of the sixteen combinations reports exactly what its inner session has
+	for m := 0; m < 16; m++ {
+		var inner db.Session = pgStub()
+		base := inner.(*stub)
+		type pi struct {
+			*stub
+			db.Pinner
+		}
+		switch m { // build the combination by embedding the mixins of fullStub one by one
+		default:
+			inner = combo(base, m)
+		}
+		w, _ := Wrap(inner, conn, Options{})
+		_, a := w.(db.Pinner)
+		_, b := w.(db.SchemaSetter)
+		_, c := w.(db.UserAdmin)
+		_, d := w.(db.SQLBackup)
+		if a != (m&1 != 0) || b != (m&2 != 0) || c != (m&4 != 0) || d != (m&8 != 0) {
+			t.Errorf("combination %04b: got pinner=%v schema=%v users=%v backup=%v", m, a, b, c, d)
+		}
+		_ = pi{}
+	}
+	if w, _ := Wrap(plain, conn, Options{}); w != plain {
+		t.Error("a wrapped session was wrapped again")
+	}
+	if Unwrap(full) == full || Unwrap(Unwrap(full)) != Unwrap(full) {
+		t.Error("Unwrap")
+	}
+	bare := pgStub()
+	if w, err := Wrap(bare, config.Connection{Name: "c"}, Options{}); err != nil || w != db.Session(bare) {
+		t.Error("nothing to do: the driver's session is returned as it is")
+	}
+	if _, err := Wrap(bare, config.Connection{Name: "c", Mask: []string{"a.b.c.d"}}, Options{}); err == nil {
+		t.Error("an invalid mask list must refuse the connection")
+	}
+}
+
+type (
+	oPin struct{ db.Pinner }
+	oSch struct{ db.SchemaSetter }
+	oUsr struct{ db.UserAdmin }
+	oBak struct{ db.SQLBackup }
+)
+
+// combo builds a session that has exactly the optional interfaces named by the bits of m.
+func combo(base *stub, m int) db.Session {
+	f := fullStub{pinStub{base}}
+	type s = db.Session
+	switch m {
+	case 0:
+		return base
+	case 1:
+		return struct {
+			s
+			oPin
+		}{base, oPin{f}}
+	case 2:
+		return struct {
+			s
+			oSch
+		}{base, oSch{f}}
+	case 3:
+		return struct {
+			s
+			oPin
+			oSch
+		}{base, oPin{f}, oSch{f}}
+	case 4:
+		return struct {
+			s
+			oUsr
+		}{base, oUsr{f}}
+	case 5:
+		return struct {
+			s
+			oPin
+			oUsr
+		}{base, oPin{f}, oUsr{f}}
+	case 6:
+		return struct {
+			s
+			oSch
+			oUsr
+		}{base, oSch{f}, oUsr{f}}
+	case 7:
+		return struct {
+			s
+			oPin
+			oSch
+			oUsr
+		}{base, oPin{f}, oSch{f}, oUsr{f}}
+	case 8:
+		return struct {
+			s
+			oBak
+		}{base, oBak{f}}
+	case 9:
+		return struct {
+			s
+			oPin
+			oBak
+		}{base, oPin{f}, oBak{f}}
+	case 10:
+		return struct {
+			s
+			oSch
+			oBak
+		}{base, oSch{f}, oBak{f}}
+	case 11:
+		return struct {
+			s
+			oPin
+			oSch
+			oBak
+		}{base, oPin{f}, oSch{f}, oBak{f}}
+	case 12:
+		return struct {
+			s
+			oUsr
+			oBak
+		}{base, oUsr{f}, oBak{f}}
+	case 13:
+		return struct {
+			s
+			oPin
+			oUsr
+			oBak
+		}{base, oPin{f}, oUsr{f}, oBak{f}}
+	case 14:
+		return struct {
+			s
+			oSch
+			oUsr
+			oBak
+		}{base, oSch{f}, oUsr{f}, oBak{f}}
+	}
+	return f
+}
+
+func TestAuditEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "audit.log")
+	log := Open(path)
+	st := pgStub()
+	st.res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "a"}}, Rows: [][]any{{1}, {2}}}
+	s, _ := Wrap(st, config.Connection{Name: "prod", Driver: "postgres"}, Options{Audit: log, UI: "web"})
+	if _, err := s.Exec(ctx, "SELECT a FROM t", 0); err != nil {
+		t.Fatal(err)
+	}
+	st.res = &db.Result{Affected: 3}
+	s.Exec(ctx, "DELETE FROM t", 0)
+	st.res, st.err = nil, errors.New("relation \"gone\" does not exist")
+	s.Exec(ctx, "DROP TABLE gone", 0)
+	st.err = nil
+	s.Apply(ctx, []db.Statement{{Text: "UPDATE t SET p = $1", Args: []any{"x"}, Display: "UPDATE t SET p = 'x'"}, {Text: "ALTER USER u PASSWORD 'hunter2'", Display: "ALTER USER u PASSWORD '***'"}})
+	s.Apply(ctx, nil) // nothing to log
+	es, err := Read(path, "", 0)
+	if err != nil || len(es) != 4 {
+		t.Fatalf("%+v %v", es, err)
+	}
+	e := es[0]
+	if e.UI != "web" || e.Connection != "prod" || e.Driver != "postgres" || e.Database != "shop" || e.Action != "exec" || e.Statement != "SELECT a FROM t" || !e.OK || e.Rows != 2 || e.User == "" || e.Time.IsZero() {
+		t.Errorf("read entry %+v", e)
+	}
+	if es[1].Rows != 3 || !es[1].OK {
+		t.Errorf("write entry %+v", es[1])
+	}
+	if es[2].OK || !strings.Contains(es[2].Error, "gone") {
+		t.Errorf("failed statement %+v", es[2])
+	}
+	if es[3].Action != "apply" || es[3].Statement != "UPDATE t SET p = 'x';\nALTER USER u PASSWORD '***'" || strings.Contains(es[3].Statement, "hunter2") {
+		t.Errorf("apply logs the display form, so a password the planner hides stays hidden: %+v", es[3])
+	}
+	if got, _ := Read(path, "GONE", 0); len(got) != 1 {
+		t.Errorf("filter matches the error text without regard to case: %v", got)
+	}
+	if got, _ := Read(path, "", 2); len(got) != 2 || got[1].Action != "apply" {
+		t.Errorf("limit keeps the newest: %v", got)
+	}
+	if got, err := Read(filepath.Join(t.TempDir(), "none.log"), "", 0); err != nil || got != nil {
+		t.Errorf("a missing log is empty, not an error: %v %v", got, err)
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Errorf("log mode %v", st.Mode().Perm())
+	}
+	os.WriteFile(path, []byte("garbage\n{\"time\":\"2026-01-01T00:00:00Z\",\"statement\":\"ok\"}\n{}\n\n{broken"), 0o600)
+	if got, _ := Read(path, "", 0); len(got) != 1 || got[0].Statement != "ok" {
+		t.Errorf("damaged lines are skipped: %v", got)
+	}
+}
+
+func TestAuditRefusesUnloggedWrites(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "file")
+	os.WriteFile(blocker, nil, 0o600)
+	log := Open(filepath.Join(blocker, "audit.log")) // its folder is a file: the log can never be written
+	st := pgStub()
+	st.res = &db.Result{HasRows: true}
+	s, _ := Wrap(fullStub{pinStub{st}}, config.Connection{Name: "c"}, Options{Audit: log})
+	if _, err := s.Exec(ctx, "DELETE FROM t", 0); err == nil || !strings.Contains(err.Error(), "was not run") || len(st.execs) != 0 {
+		t.Errorf("a write ran without its audit entry: %v %v", err, st.execs)
+	}
+	if err := s.Apply(ctx, []db.Statement{{Text: "DELETE FROM t"}}); err == nil || len(st.applied) != 0 {
+		t.Errorf("apply ran without its audit entry: %v", err)
+	}
+	if err := s.(db.ProcessLister).Kill(ctx, "1"); err == nil {
+		t.Error("kill ran without its audit entry")
+	}
+	if _, err := s.Exec(ctx, "SELECT 1", 0); err == nil {
+		t.Error("a read whose entry could not be written was answered as if it were logged")
+	}
+}
+
+func TestAuditRotationTruncationAndConcurrency(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	log := Open(path)
+	log.Limit = 2000
+	big := strings.Repeat("é", maxStatement) // cut on a rune boundary, never mid-character
+	if err := log.Write(Entry{Statement: big}); err != nil {
+		t.Fatal(err)
+	}
+	es, _ := Read(path, "", 0)
+	if len(es) != 1 || !strings.HasSuffix(es[0].Statement, "-- (truncated)") || strings.ContainsRune(es[0].Statement, '\uFFFD') {
+		t.Errorf("truncation: %d entries", len(es))
+	}
+	log.Write(Entry{Statement: "after"})
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Errorf("the full log was not rotated: %v", err)
+	}
+	if es, _ := Read(path, "", 0); len(es) != 1 || es[0].Statement != "after" {
+		t.Errorf("after rotation: %v", es)
+	}
+	log.Limit = 0
+	var wg sync.WaitGroup
+	other := Open(path) // a second process (the web server next to the terminal) appends to the same file
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			l := log
+			if i%2 == 0 {
+				l = other
+			}
+			if err := l.Write(Entry{Statement: strings.Repeat("x", 3000), Time: time.Unix(int64(i), 0)}); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if es, _ := Read(path, "xxx", 0); len(es) != 50 {
+		t.Errorf("concurrent writers interleaved lines: %d whole entries of 50", len(es))
+	}
+}
+
+func TestExecStillMasksWithAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	st := pgStub()
+	st.res = people()
+	s, _ := Wrap(st, config.Connection{Name: "c", Mask: []string{"email"}}, Options{Audit: Open(path), UI: "mcp"})
+	r, err := s.Exec(ctx, "SELECT * FROM users", 0)
+	if err != nil || r.Rows[0][1] != Masked {
+		t.Fatalf("%v %v", r, err)
+	}
+	es, _ := Read(path, "", 0)
+	if len(es) != 1 || es[0].UI != "mcp" || !reflect.DeepEqual(st.execs, []string{"SELECT * FROM users"}) {
+		t.Errorf("%+v %v", es, st.execs)
+	}
+}

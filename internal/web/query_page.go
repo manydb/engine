@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
 	"time"
-	"webtuidb/internal/db"
 )
 
 // execPage fetches rows offset..offset+limit of one read-only SELECT (db.PageStatement) so "load more"

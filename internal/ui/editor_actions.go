@@ -9,8 +9,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/sqlfmt"
+	"manydb/internal/db"
+	"manydb/internal/sqlfmt"
 )
 
 func (t *queryTab) reformat(pretty bool) tea.Cmd {

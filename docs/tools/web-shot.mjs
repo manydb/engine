@@ -45,8 +45,8 @@ const flag = (name) => args.includes('--' + name)
 const out = opt('out'); if (!out) { console.error('need --out file.png'); process.exit(2) }
 // Every invocation is appended to docs/tools/shots.log so a screenshot can be regenerated later (docs/tools/reshoot.sh).
 fs.appendFileSync(new URL('./shots.log', import.meta.url), 'web\t' + args.map((a) => /^[\w./=:-]+$/.test(a) ? a : "'" + a.replace(/'/g, "'\\''") + "'").join(' ') + '\n')
-const base = opt('base', process.env.WEBTUIDB_WEB_URL || 'http://127.0.0.1:7797')
-const token = opt('token', process.env.WEBTUIDB_WEB_TOKEN || 'devtoken')
+const base = opt('base', process.env.MANYDB_WEB_URL || 'http://127.0.0.1:7797')
+const token = opt('token', process.env.MANYDB_WEB_TOKEN || 'devtoken')
 const mobile = flag('mobile')
 const width = +opt('width', mobile ? 390 : 1440), height = +opt('height', mobile ? 844 : 900)
 const withToken = (p) => base + (p.startsWith('/') ? p : '/' + p) + (p.includes('#') ? '&' : '#') + 'token=' + token

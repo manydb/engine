@@ -1,4 +1,4 @@
-// Package config loads ~/.config/webtuidb/config.toml over TablePlus-like defaults.
+// Package config loads ~/.config/manydb/config.toml over TablePlus-like defaults.
 package config
 
 import (
@@ -15,26 +15,28 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/safemode"
+	"manydb/internal/keymap"
+	"manydb/internal/safemode"
 )
 
 type Config struct {
-	General  General                   `toml:"general"`
-	Editor   Editor                    `toml:"editor"`
-	Table    Table                     `toml:"table"`
-	CSV      CSV                       `toml:"csv"`
-	Sidebar  Sidebar                   `toml:"sidebar"`
-	Theme    Theme                     `toml:"theme"`
-	AI       AI                        `toml:"ai"`
-	MCP      MCP                       `toml:"mcp"`
-	Queries  Queries                   `toml:"queries"`
-	Export   Export                    `toml:"export"`
-	Web      Web                       `toml:"web"`
-	Security Security                  `toml:"security"`
-	Tags     []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
-	Sources  []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
-	Keys     map[string]toml.Primitive `toml:"keys"`
+	General  General  `toml:"general"`
+	Editor   Editor   `toml:"editor"`
+	Table    Table    `toml:"table"`
+	CSV      CSV      `toml:"csv"`
+	Sidebar  Sidebar  `toml:"sidebar"`
+	Theme    Theme    `toml:"theme"`
+	AI       AI       `toml:"ai"`
+	MCP      MCP      `toml:"mcp"`
+	Queries  Queries  `toml:"queries"`
+	Export   Export   `toml:"export"`
+	Web      Web      `toml:"web"`
+	Security Security `toml:"security"`
+	// Schedules are read-only queries run on a timer, with an optional alert (see internal/schedule).
+	Schedules []Schedule                `toml:"schedule"`
+	Tags      []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
+	Sources   []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
+	Keys      map[string]toml.Primitive `toml:"keys"`
 
 	KeyOverrides map[string][]string `toml:"-"` // decoded from Keys
 }
@@ -140,10 +142,26 @@ type Web struct {
 	Toolbar []string `toml:"toolbar"`
 }
 
-// Security guards the app with a passcode (M13). Passcode is a bcrypt hash made by `webtuidb -set-passcode`.
+// Security guards the app with a passcode (M13). Passcode is a bcrypt hash made by `manydb -set-passcode`.
 type Security struct {
 	Passcode      string `toml:"passcode"`
 	LockAfterMins int    `toml:"lock_after_mins"` // idle minutes before the lock screen; 0 = never
+	// Audit writes every statement that reaches a server (who, when, which connection, the text, the outcome) to
+	// AuditFile as JSON Lines; a write that cannot be logged is not run. AuditFile "" = audit.log in the data directory.
+	Audit     bool   `toml:"audit"`
+	AuditFile string `toml:"audit_file"`
+}
+
+// Schedule is one [[schedule]] entry: Query runs on Connection every Every ("30s", "5m", "1h"). Alert is a
+// condition on the first value of the first row ("> 0", "value <= 0.5"), on the row count ("rows > 100") or
+// "changed"; when it starts to hold, both front ends say so and Notify (a shell command) runs.
+type Schedule struct {
+	Name       string `toml:"name"`
+	Connection string `toml:"connection"`
+	Query      string `toml:"query"`
+	Every      string `toml:"every"`
+	Alert      string `toml:"alert"`
+	Notify     string `toml:"notify"`
 }
 
 type Tag struct {
@@ -413,7 +431,7 @@ func (c Config) validate() error {
 		return errors.New("security.lock_after_mins must be >= 0 (0 = never)")
 	}
 	if p := c.Security.Passcode; p != "" && !strings.HasPrefix(p, "$2") {
-		return errors.New("security.passcode must be a bcrypt hash; make one with `webtuidb -set-passcode`")
+		return errors.New("security.passcode must be a bcrypt hash; make one with `manydb -set-passcode`")
 	}
 	for name, p := range c.AI.Providers {
 		if p.Provider != "" && !validAIProvider(p.Provider) {

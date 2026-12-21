@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var paramFormats = []string{"colon", "dollar", "at", "brace", "mustache", "question"}

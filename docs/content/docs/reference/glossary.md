@@ -1,10 +1,10 @@
 ---
 title: Glossary
-description: The words webtuidb uses in its two UIs and in these docs, one line each.
+description: The words manydb uses in its two UIs and in these docs, one line each.
 weight: 80
 ---
 
-The terms used across webtuidb and this documentation, with the page that explains each in full.
+The terms used across manydb and this documentation, with the page that explains each in full.
 
 | Term | Meaning |
 |---|---|
@@ -33,7 +33,7 @@ The terms used across webtuidb and this documentation, with the page that explai
 | **Discard** | Dropping all pending changes ({{< key "C-d Backspace" >}}). |
 | **Safe mode** | A connection's guard level for statements sent to the server: **Silent** (no question), **Alert 1** (confirm every statement), **Alert 2** (confirm all but SELECT / EXPLAIN / SHOW), **Safe 1** (password for every statement), **Safe 2** (password for all but reads). See [Safety](../../safety/). |
 | **Read-only connection** | A connection with `read_only = true`: data-changing statements are refused by the database session. |
-| **Passcode lock** | A screen that hides webtuidb until the passcode is typed (`[security] passcode`, {{< key "C-d M-L" >}}). |
+| **Passcode lock** | A screen that hides manydb until the passcode is typed (`[security] passcode`, {{< key "C-d M-L" >}}). |
 | **SQL editor** | A query tab with the editor and its results ({{< key "C-d e" >}}). |
 | **Statement** | One SQL command; the editor splits a script at `;` and runs the one at the cursor or all of them. |
 | **Result tab** | One result of a run; a script that returns several results gets one tab each. |
@@ -53,9 +53,9 @@ The terms used across webtuidb and this documentation, with the page that explai
 | **Board** | A metrics board: panels of read-only queries shown as numbers, tables or charts, refreshed on a timer ({{< key "C-d m" >}}). |
 | **ER diagram** | The tables and their foreign keys drawn as boxes ({{< key "C-d d" >}}). |
 | **Assistant** | The AI chat that can read the schema and propose SQL ({{< key "C-d A" >}}). |
-| **MCP server** | webtuidb serving its tools to AI clients over the Model Context Protocol (`--mcp`, `[mcp]`). |
+| **MCP server** | manydb serving its tools to AI clients over the Model Context Protocol (`--mcp`, `[mcp]`). |
 | **Plugin** | A TOML command or JavaScript file in the plugins folder, run on the current object or result; its action is `plugin:<name>`. |
 | **Bootstrap** | Statements a connection runs right after connecting (`bootstrap` in `connections.toml`). |
-| **Front end** | One of the two UIs: the terminal UI, or the web UI served by `webtuidb --frontend`. |
+| **Front end** | One of the two UIs: the terminal UI, or the web UI served by `manydb --frontend`. |
 | **Token** | The secret the web UI uses to call the server, printed once as `#token=…` in the address. |
-| **Data folder / config folder** | `~/.local/share/webtuidb` and `~/.config/webtuidb`. See [Files](../files/). |
+| **Data folder / config folder** | `~/.local/share/manydb` and `~/.config/manydb`. See [Files](../files/). |

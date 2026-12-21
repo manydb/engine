@@ -7,7 +7,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // themeDlg is the theme browser of the settings (theme.name), the way Ghostty's theme list works: the themes on the

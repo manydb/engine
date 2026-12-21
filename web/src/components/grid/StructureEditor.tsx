@@ -21,7 +21,7 @@ type Props = {
   onDirty?: (d: boolean) => void
 }
 
-const IN = 'w-full min-w-[5ch] bg-canvas px-1 py-0.5 text-[12px] font-mono'
+const IN = 'w-full min-w-[13ch] bg-canvas px-1 py-0.5 text-[12px] font-mono'
 const DEFAULTS = ['NULL', "''", '0', 'true', 'false', 'CURRENT_TIMESTAMP', 'now()', 'gen_random_uuid()', 'uuid()']
 type Sec = 'columns' | 'indexes' | 'fks'
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -130,21 +130,21 @@ export function StructureEditor({ sid, caps, obj, notify, onPlan, columns = [], 
       <datalist id={`types-${sid}`}>{sorted(types).map((t) => <option key={t} value={t} />)}</datalist>
       <datalist id={`defaults-${sid}`}>{DEFAULTS.map((t) => <option key={t} value={t} />)}</datalist>
       <datalist id={`tables-${sid}`}>{tables.map((t) => <option key={t} value={t} />)}</datalist>
-      <div className="flex items-center gap-2 mb-3 sticky top-0 z-[2] bg-canvas py-1">
+      <div className="flex flex-wrap items-center gap-2 mb-3 sticky top-0 z-[2] bg-canvas py-1">
         <button className="btn-primary" disabled={busy || (!changed)} onClick={preview}>{busy ? 'Planning…' : creating ? 'Preview CREATE' : 'Preview changes'}</button>
         {!creating && <button disabled={!changed} onClick={() => { setD(base); setErr('') }}>Discard</button>}
         <button onClick={() => setCopyAs(true)} title="Copy the column rows in CSV, JSON, Markdown and other formats">Copy as…</button>
-        <span className="text-ink-2">{creating ? 'Describe the table, then preview the statements.' : changed ? 'Not sent to the database yet.' : 'Edit a cell to start a change.'}</span>
+        <span className="text-ink-2 min-w-[16ch] flex-1">{creating ? 'Describe the table, then preview the statements.' : changed ? 'Not sent to the database yet.' : 'Edit a cell to start a change.'}</span>
       </div>
       {err && <div className="text-del whitespace-pre-wrap mb-2" role="alert">{err}</div>}
       <h4>Overview</h4>
       <table><tbody>
         <tr><td>Name</td><td><input className={IN} aria-label="Table name" value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} /></td></tr>
         {!creating && <tr><td>Kind</td><td>{obj.Kind}</td></tr>}
-        {!creating && total && <tr><td>Rows</td><td>{total.exact ? '' : '~'}{total.n}</td></tr>}
+        {!creating && total && <tr><td>Rows</td><td>{total.exact ? '' : '~'}{total.n.toLocaleString()}</td></tr>}
       </tbody></table>
       <h4>Columns</h4>
-      <table><thead><tr>{reorder && <th aria-label="Order" colSpan={2} />}<th>Name</th><th>Type</th><th>Null</th><th>Default</th><th>PK</th><th>Extra</th><th aria-label="Actions" /></tr></thead><tbody>
+      <div className="overflow-x-auto"><table><thead><tr>{reorder && <th aria-label="Order" colSpan={2} />}<th>Name</th><th>Type</th><th>Null</th><th>Default</th><th>PK</th><th>Extra</th><th aria-label="Actions" /></tr></thead><tbody>
         {d.cols.map((c, i) => (
           <tr key={i} aria-selected={selected === c.orig && !!c.orig} className={`${struck(c.gone)} ${selected === c.orig && c.orig ? 'bg-raised' : ''} ${dragFrom >= 0 && dragFrom !== i ? 'outline-dashed outline-1 outline-rule-2 -outline-offset-1' : ''}`}
             onDragOver={(e) => { if (dragFrom >= 0) e.preventDefault() }} onDrop={(e) => { e.preventDefault(); const from = dragFrom; setDragFrom(-1); if (from >= 0) move(from, i) }} onFocusCapture={() => { focus('columns', i)(); if (c.orig) onSelect?.(c.orig) }}>
@@ -161,11 +161,11 @@ export function StructureEditor({ sid, caps, obj, notify, onPlan, columns = [], 
             <td><input className={IN} aria-label={`Column ${i + 1} extra`} value={c.extra} disabled={c.gone} onChange={(e) => setCol(i, { extra: e.target.value })} /></td>
             <td><Del g={c.gone} what={`column ${c.name}`} onClick={() => setD({ ...d, cols: drop(d.cols, i) })} /></td>
           </tr>))}
-      </tbody></table>
+      </tbody></table></div>
       <button onClick={addCol}>Add column</button>
       {caps.Indexes && <>
         <h4 id="sec-indexes">Indexes</h4>
-        <table><thead><tr><th>Name</th><th>Columns</th><th>Unique</th><th>Algorithm</th><th>Condition</th><th aria-label="Actions" /></tr></thead><tbody>
+        {d.idx.length === 0 ? <p className="m-0 mb-2 text-ink-2 text-[12.5px]">This table has no indexes.</p> : <div className="overflow-x-auto"><table><thead><tr><th>Name</th><th>Columns</th><th>Unique</th><th>Algorithm</th><th>Condition</th><th aria-label="Actions" /></tr></thead><tbody>
           {d.idx.map((x, i) => (
             <tr key={i} className={struck(x.gone)} onFocusCapture={focus('indexes', i)}>
               <td><input className={IN} aria-label={`Index ${i + 1} name`} value={x.name} disabled={x.gone} onChange={(e) => setIdx(i, { name: e.target.value })} /></td>
@@ -175,12 +175,12 @@ export function StructureEditor({ sid, caps, obj, notify, onPlan, columns = [], 
               <td><input className={IN} aria-label={`Index ${i + 1} condition`} placeholder="WHERE …" value={x.condition} disabled={x.gone} onChange={(e) => setIdx(i, { condition: e.target.value })} /></td>
               <td><Del g={x.gone} what={`index ${x.name}`} onClick={() => setD({ ...d, idx: drop(d.idx, i) })} /></td>
             </tr>))}
-        </tbody></table>
+        </tbody></table></div>}
         <button onClick={addIdx}>Add index</button>
       </>}
       {caps.ForeignKeys && <>
         <h4 id="sec-fks">Foreign keys</h4>
-        <table><thead><tr><th>Name</th><th>Columns</th><th>References</th><th>Ref. columns</th><th>On update</th><th>On delete</th><th aria-label="Actions" /></tr></thead><tbody>
+        {d.fks.length === 0 ? <p className="m-0 mb-2 text-ink-2 text-[12.5px]">This table has no foreign keys.</p> : <div className="overflow-x-auto"><table><thead><tr><th>Name</th><th>Columns</th><th>References</th><th>Ref. columns</th><th>On update</th><th>On delete</th><th aria-label="Actions" /></tr></thead><tbody>
           {d.fks.map((x, i) => (
             <tr key={i} className={struck(x.gone)} onFocusCapture={focus('fks', i)}>
               <td><input className={IN} aria-label={`Foreign key ${i + 1} name`} value={x.name} disabled={x.gone} onChange={(e) => setFk(i, { name: e.target.value })} /></td>
@@ -191,12 +191,12 @@ export function StructureEditor({ sid, caps, obj, notify, onPlan, columns = [], 
               <td><Select className="bg-canvas" aria-label={`Foreign key ${i + 1} on delete`} value={x.onDelete || 'NO ACTION'} onChange={(v) => setFk(i, { onDelete: v })} options={FK_ACTIONS} /></td>
               <td><Del g={x.gone} what={`foreign key ${x.name || x.refTable}`} onClick={() => setD({ ...d, fks: drop(d.fks, i) })} /></td>
             </tr>))}
-        </tbody></table>
+        </tbody></table></div>}
         <button onClick={addFk}>Add foreign key</button>
       </>}
       {copyAs && <CopyAsDialog onPick={copyRows} onClose={() => setCopyAs(false)} />}
       {menu && <TabMenu x={menu.x} y={menu.y} label="Structure" onClose={() => setMenu(null)} items={items.map((it: MenuItem): [string, () => void, string?] => [it.label, () => act(it.action), whyNot(it)])} />}
-      {!creating && caps.Triggers && <><h4 id="sec-triggers">Triggers</h4><table><tbody>{(trgQ.data ?? []).map((t) => <tr key={t.Name}><td>{t.Name}</td><td>{t.Timing} {t.Event}</td></tr>)}</tbody></table></>}
+      {!creating && caps.Triggers && <><h4 id="sec-triggers">Triggers</h4>{trgQ.data && trgQ.data.length === 0 ? <p className="m-0 mb-2 text-ink-2 text-[12.5px]">This table has no triggers.</p> : <table><tbody>{(trgQ.data ?? []).map((t) => <tr key={t.Name}><td>{t.Name}</td><td>{t.Timing} {t.Event}</td></tr>)}</tbody></table>}</>}
     </div>
   )
 }

@@ -10,8 +10,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/keymap"
+	"manydb/internal/config"
+	"manydb/internal/keymap"
 )
 
 const (
@@ -48,7 +48,7 @@ func (a *App) passcodeSet() bool { return a.d.Cfg.Security.Passcode != "" }
 // lock puts the lock screen on top; without a passcode it says how to set one.
 func (a *App) lock() tea.Cmd {
 	if !a.passcodeSet() {
-		return a.fail(errors.New("no passcode is set: run webtuidb -set-passcode and add the line it prints to config.toml"))
+		return a.fail(errors.New("no passcode is set: run manydb -set-passcode and add the line it prints to config.toml"))
 	}
 	if !a.locked() {
 		a.push(&lockDlg{a: a, in: lineEdit{Secret: true}, now: time.Now})
@@ -134,7 +134,7 @@ func (l *lockDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 func (l *lockDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 46)
 	body := []string{
-		th.Dim.Render("webtuidb is locked."),
+		th.Dim.Render("manydb is locked."),
 		"",
 		th.Accent.Bold(true).Render("passcode ") + l.in.View(w-14, th, true),
 	}

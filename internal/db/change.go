@@ -80,8 +80,8 @@ func planOne(d Dialect, c Change) (Statement, error) {
 	case Insert:
 		var cols []KeyVal
 		for _, kv := range c.Set {
-			if kv.Val == Default && d.Mutate {
-				continue // ClickHouse has no DEFAULT keyword in VALUES: omit the column
+			if kv.Val == Default && (d.Mutate || d.NoDefaultKeyword) {
+				continue // ClickHouse and SQLite have no DEFAULT keyword in VALUES: omit the column
 			}
 			cols = append(cols, kv)
 		}
@@ -90,6 +90,8 @@ func planOne(d Dialect, c Change) (Statement, error) {
 			return Statement{}, errors.New("ClickHouse cannot insert a row without values: fill at least one column")
 		case len(cols) == 0 && d.Name == "mysql":
 			b.raw("INSERT INTO " + tbl + " () VALUES ()")
+		case len(cols) == 0 && d.NoDefaultValues:
+			return Statement{}, fmt.Errorf("%s cannot insert a row without values: fill at least one column", d.Name)
 		case len(cols) == 0:
 			b.raw("INSERT INTO " + tbl + " DEFAULT VALUES")
 		default:
@@ -119,6 +121,9 @@ func planOne(d Dialect, c Change) (Statement, error) {
 			b.raw("UPDATE " + tbl + " SET ")
 		}
 		for i, kv := range c.Set {
+			if kv.Val == Default && d.NoDefaultKeyword {
+				return Statement{}, fmt.Errorf("%s cannot set a column back to its default with a keyword: type the value", d.Name)
+			}
 			if i > 0 {
 				b.raw(", ")
 			}

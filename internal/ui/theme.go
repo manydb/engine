@@ -11,7 +11,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/BurntSushi/toml"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Theme is built once from a palette; [theme.colors] in config.toml overrides single entries.
@@ -328,9 +328,9 @@ func (t Theme) TagStyle(tag, color string) lipgloss.Style {
 }
 
 // limitedColors: the terminal has no truecolor or 256-color support, so #rrggbb would be guessed badly.
-// WEBTUIDB_COLORS=16 forces the 16-color palette, any other value (truecolor, 256) forbids it.
+// MANYDB_COLORS=16 forces the 16-color palette, any other value (truecolor, 256) forbids it.
 func limitedColors() bool {
-	if v := os.Getenv("WEBTUIDB_COLORS"); v != "" {
+	if v := os.Getenv("MANYDB_COLORS"); v != "" {
 		return v == "16"
 	}
 	ct, term := os.Getenv("COLORTERM"), os.Getenv("TERM")

@@ -1,5 +1,5 @@
-baseURL: https://outofmemry.github.io/webtuidb/
-title: webtuidb
+baseURL: https://outofmemry.github.io/manydb/
+title: manydb
 enableRobotsTXT: true
 enableGitInfo: true
 enableEmoji: true
@@ -19,7 +19,7 @@ languages:
   en:
     label: English
     weight: 1
-    title: webtuidb
+    title: manydb
 
 markup:
   goldmark:
@@ -50,12 +50,12 @@ menu:
         type: search
     - name: GitHub
       weight: 5
-      url: https://github.com/outofmemry/webtuidb
+      url: https://github.com/outofmemry/manydb
       params:
         icon: github
 
 params:
-  description: Documentation for webtuidb, a TablePlus-style database client for the terminal and the browser.
+  description: Documentation for manydb, a TablePlus-style database client for the terminal and the browser.
   navbar:
     displayTitle: true
     displayLogo: true
@@ -83,7 +83,7 @@ params:
       tokenize: forward
   editURL:
     enable: true
-    base: https://github.com/outofmemry/webtuidb/edit/main/docs/content
+    base: https://github.com/outofmemry/manydb/edit/main/docs/content
   highlight:
     copy:
       enable: true

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func stmts(texts ...string) []db.Statement {

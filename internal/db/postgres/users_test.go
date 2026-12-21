@@ -3,7 +3,7 @@ package postgres
 import (
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestPlanUser(t *testing.T) {

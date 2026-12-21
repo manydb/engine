@@ -5,7 +5,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/menus"
+	"manydb/internal/menus"
 )
 
 func TestM15MouseSelectsTab(t *testing.T) {

@@ -1,10 +1,10 @@
 ---
 title: Known limits
-description: Every documented limit and shortcut in webtuidb, grouped by area, with what you notice and how to work around it.
+description: Every documented limit and shortcut in manydb, grouped by area, with what you notice and how to work around it.
 weight: 60
 ---
 
-webtuidb marks each place where it takes a simpler route than the full solution with a `shortcut:` comment in the code. This page collects all of them that you can notice, plus the limits that come from the engines themselves, grouped by area. Each entry says what you see and, where there is one, the workaround. Engine-specific gaps (what a driver cannot do at all) are in [Engines](../../engines/).
+manydb marks each place where it takes a simpler route than the full solution with a `shortcut:` comment in the code. This page collects all of them that you can notice, plus the limits that come from the engines themselves, grouped by area. Each entry says what you see and, where there is one, the workaround. Engine-specific gaps (what a driver cannot do at all) are in [Engines](../../engines/).
 
 ## Keys and terminal input
 
@@ -16,7 +16,7 @@ webtuidb marks each place where it takes a simpler route than the full solution 
 | One cursor in the terminal editor | `select_next_occurrence` ({{< key "C-d D" >}}) moves the selection to the next match instead of adding a second caret, as the web does. | Use find and replace ({{< key "C-d M-f" >}}) for several occurrences. |
 | Vim keys: `:wq` on a new buffer | `:wq` on a never-saved buffer opens Save As and leaves the tab open. | Run `:q` after saving. |
 | Vim keys and soft wrap | With soft wrap on, a click on a wrapped row lands on the first part of that line. | Turn wrap off ({{< key "C-d M-g" >}}) for precise clicks. |
-| Shell completion | Bash inserts a connection name that contains a space without quotes. | Quote it by hand: `webtuidb "Shop (Postgres)"`. |
+| Shell completion | Bash inserts a connection name that contains a space without quotes. | Quote it by hand: `manydb "Shop (Postgres)"`. |
 
 ## SQL editor
 
@@ -108,7 +108,7 @@ webtuidb marks each place where it takes a simpler route than the full solution 
 | PostgreSQL bootstrap on a reused connection | After a statement changes session state (`SET`, `SET ROLE`, temporary tables), the pooled connection is reset and the `bootstrap` statements are replayed before it is used again. If a replayed statement fails, that connection is closed without a message and the next statement gets a fresh one. | Check a bootstrap that fails only some of the time in the console of a new session. |
 | Bootstrap statements | ClickHouse turns `SET k = v` bootstrap statements into client settings and runs any other statement once, on one connection. Cassandra runs bootstrap once on connect (`USE ks`, `CONSISTENCY level`). The web runs bootstrap statements one after another on the pool. | Keep bootstrap to `SET` / `USE`. |
 | A URL's `ssh_key` | A pasted URL's `ssh_key` is kept as given. | Check the path after importing a URL. |
-| The MCP server sees startup connections | Connections added after `webtuidb --frontend` started are not visible to its MCP server. | Restart the server. |
+| The MCP server sees startup connections | Connections added after `manydb --frontend` started are not visible to its MCP server. | Restart the server. |
 
 ## Web UI
 
@@ -130,7 +130,7 @@ webtuidb marks each place where it takes a simpler route than the full solution 
 | Limit | What you notice | Workaround |
 |---|---|---|
 | OSC 52 length | Some terminals drop OSC 52 copies near 100 KB. | Export instead of copying large results. |
-| tmux | tmux with `set-clipboard off` swallows OSC 52 and webtuidb cannot tell. | `set -g set-clipboard on` in `~/.tmux.conf`. |
+| tmux | tmux with `set-clipboard off` swallows OSC 52 and manydb cannot tell. | `set -g set-clipboard on` in `~/.tmux.conf`. |
 | Windows | `clip.exe` reads the ANSI code page, so non-ASCII text may arrive garbled. | |
 | Interleaving | An OSC 52 sequence can interleave with a screen redraw. | Copy again. |
 

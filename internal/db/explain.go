@@ -19,6 +19,12 @@ func ExplainStatement(mode, stmt string) string {
 		return "EXPLAIN FORMAT=JSON " + stmt
 	case "clickhouse", "cockroach":
 		return "EXPLAIN " + stmt
+	case "duckdb":
+		return "EXPLAIN (FORMAT json) " + stmt
+	case "sqlite":
+		return "EXPLAIN QUERY PLAN " + stmt
+	case "snowflake":
+		return "EXPLAIN USING TEXT " + stmt
 	}
 	return ""
 }
@@ -35,6 +41,12 @@ type ExplainNode struct {
 func ExplainTree(dialect string, res *Result) ([]ExplainNode, error) {
 	if res == nil || len(res.Rows) == 0 {
 		return nil, fmt.Errorf("explain: empty plan")
+	}
+	if dialect == "sqlite" {
+		return sqliteTree(res)
+	}
+	if dialect == "duckdb" {
+		return duckTree(res)
 	}
 	var parts []string
 	for _, r := range res.Rows {
@@ -196,4 +208,76 @@ func crdbTree(text string) []ExplainNode {
 		}
 	}
 	return out
+}
+
+// sqliteTree reads EXPLAIN QUERY PLAN rows (id, parent, notused, detail): a node's depth is its parent's plus one.
+func sqliteTree(res *Result) ([]ExplainNode, error) {
+	depth := map[string]int{}
+	var out []ExplainNode
+	for _, r := range res.Rows {
+		if len(r) < 4 {
+			return nil, fmt.Errorf("explain: not a SQLite query plan")
+		}
+		d := 0
+		if p, ok := depth[fmt.Sprint(r[1])]; ok {
+			d = p + 1
+		}
+		depth[fmt.Sprint(r[0])] = d
+		out = append(out, ExplainNode{Depth: d, Label: fmt.Sprint(textOf(r[3]))})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("explain: empty plan")
+	}
+	return out, nil
+}
+
+// duckTree reads EXPLAIN (FORMAT json): one row per root node with the columns name, children and extra_info,
+// the last two as JSON text.
+func duckTree(res *Result) ([]ExplainNode, error) {
+	col := map[string]int{}
+	for i, c := range res.Columns {
+		col[c.Name] = i
+	}
+	ni, okN := col["name"]
+	if !okN {
+		return nil, fmt.Errorf("explain: not a DuckDB JSON plan")
+	}
+	var out []ExplainNode
+	var walk func(n map[string]any, depth int)
+	walk = func(n map[string]any, depth int) {
+		node := ExplainNode{Depth: depth, Label: fmt.Sprint(n["name"])}
+		if info, ok := n["extra_info"].(map[string]any); ok {
+			for _, k := range []string{"Table", "Filters", "Join Type", "Conditions"} {
+				if v, ok := info[k]; ok {
+					node.Label += " " + strings.TrimSpace(fmt.Sprint(v))
+				}
+			}
+			if v, ok := info["Estimated Cardinality"]; ok {
+				node.Rows = fmt.Sprint(v)
+			}
+		}
+		out = append(out, node)
+		kids, _ := n["children"].([]any)
+		for _, k := range kids {
+			if m, ok := k.(map[string]any); ok {
+				walk(m, depth+1)
+			}
+		}
+	}
+	for _, r := range res.Rows {
+		n := map[string]any{"name": textOf(r[ni])}
+		for _, k := range []string{"children", "extra_info"} {
+			if i, ok := col[k]; ok && i < len(r) {
+				var v any
+				if json.Unmarshal([]byte(fmt.Sprint(textOf(r[i]))), &v) == nil {
+					n[k] = v
+				}
+			}
+		}
+		walk(n, 0)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("explain: empty plan")
+	}
+	return out, nil
 }

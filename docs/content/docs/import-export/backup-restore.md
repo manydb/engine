@@ -4,7 +4,7 @@ description: Dump a whole database with pg_dump, mysqldump, mongodump, redis-cli
 weight: 30
 ---
 
-Backup and restore run the database's own command-line tools (`pg_dump`, `mysqldump`, `mongodump`…) with the connection's host, user and password, and show their output while they run. webtuidb does not ship these tools: they must be installed on the machine that runs `webtuidb` (for the browser, the machine running the server), on `PATH` or at a path you set per connection.
+Backup and restore run the database's own command-line tools (`pg_dump`, `mysqldump`, `mongodump`…) with the connection's host, user and password, and show their output while they run. manydb does not ship these tools: they must be installed on the machine that runs `manydb` (for the browser, the machine running the server), on `PATH` or at a path you set per connection.
 
 {{< ui tui="io-backup-run" web="io-backup-run" >}}A Redis backup with `redis-cli --rdb`. The terminal shows the command line, the tool's output and "✓ done", with **r** to reveal the file; the browser shows the output as it arrives, with **Cancel** while it runs.{{< /ui >}}
 
@@ -49,7 +49,7 @@ The form is titled **Backup *database***. {{< key "Enter" >}} continues, {{< key
 
 | Field | What it does |
 |---|---|
-| **File** | Where the dump goes, relative to the folder you started `webtuidb` in. Default: the `[export] filename` pattern with `{table}` set to the database name, plus `.sql`, for example `shop-2026-10-29.sql`. Any name works; the extension does not choose the format. |
+| **File** | Where the dump goes, relative to the folder you started `manydb` in. Default: the `[export] filename` pattern with `{table}` set to the database name, plus `.sql`, for example `shop-2026-10-29.sql`. Any name works; the extension does not choose the format. |
 | **File-name pattern** | Optional. `{connection}`, `{database}` (also `{table}`), `{tag}`, `{date}`, `{time}`. When set, it replaces the file name of **File** and keeps its folder: **File** `dumps/x.sql` with pattern `{database}-{date}-{time}.dump` writes `dumps/shop-2026-10-29-153000.dump`. |
 | **Extra options** | More tool flags, separated by spaces, from an [allow-list](#extra-options). |
 | **Gzip** | Compress, see [Gzip](#gzip). |
@@ -105,9 +105,9 @@ A restore into the current database writes over its data: what happens to existi
 
 | Engine | Backup | Restore |
 |---|---|---|
-| PostgreSQL plain | `pg_dump -Z 6` (needs `pg_dump` 16 or later) | webtuidb unzips the file into `psql` |
+| PostgreSQL plain | `pg_dump -Z 6` (needs `pg_dump` 16 or later) | manydb unzips the file into `psql` |
 | PostgreSQL custom | ignored (the archive is compressed already) | ignored |
-| MySQL / MariaDB | webtuidb compresses the tool's output | webtuidb unzips the file into `mysql` |
+| MySQL / MariaDB | manydb compresses the tool's output | manydb unzips the file into `mysql` |
 | MongoDB | `--gzip` | `--gzip` |
 | Redis, ClickHouse | ignored | not applicable |
 
@@ -128,7 +128,7 @@ Extra flags are checked against an exact allow-list per tool, so no option can r
 | `mongorestore` | `--gzip` `--drop` `--oplogReplay` |
 | `redis-cli`, `clickhouse-client` | none |
 
-The common options (the checklist and the web checkboxes) are a subset of these with a description. The flags go after webtuidb's own flags and before the database name or file.
+The common options (the checklist and the web checkboxes) are a subset of these with a description. The flags go after manydb's own flags and before the database name or file.
 
 ## Tool paths
 
@@ -162,12 +162,12 @@ tools = { pg_dump = "/opt/homebrew/opt/postgresql@16/bin/pg_dump", psql = "/opt/
 
 ### The output file
 
-A dump is written to `<file>.part` (mode 0600, created before the tool starts) and renamed to `<file>` only when the tool exits successfully; the final file is mode 0600, because a dump holds all the data. On a failure or cancel the `.part` file is removed, and an existing backup of the same name is left as it was. (PostgreSQL custom archives, MongoDB archives and Redis RDB files are written by the tool itself into the `.part` file; MySQL output passes through webtuidb.)
+A dump is written to `<file>.part` (mode 0600, created before the tool starts) and renamed to `<file>` only when the tool exits successfully; the final file is mode 0600, because a dump holds all the data. On a failure or cancel the `.part` file is removed, and an existing backup of the same name is left as it was. (PostgreSQL custom archives, MongoDB archives and Redis RDB files are written by the tool itself into the `.part` file; MySQL output passes through manydb.)
 
 ## Where backups go
 
-- **Terminal**: anywhere you name in **File**, relative to the folder you started `webtuidb` in.
-- **Web**: only the `backups` folder of the data directory, `~/.local/share/webtuidb/backups` (or `$XDG_DATA_HOME/webtuidb/backups`), created with mode 0700 on first use. Give a plain file name. An absolute path elsewhere, a subfolder or `..` is refused ("backup files live in *folder*; give a file name there", "*name*: .. is not allowed"), as are a symlinked folder and a name that is not a regular file. The finished file stays on the server; the browser does not download a backup. ClickHouse is the exception: its name is on the server's `backups` disk and is passed as is (it cannot start with `-`).
+- **Terminal**: anywhere you name in **File**, relative to the folder you started `manydb` in.
+- **Web**: only the `backups` folder of the data directory, `~/.local/share/manydb/backups` (or `$XDG_DATA_HOME/manydb/backups`), created with mode 0700 on first use. Give a plain file name. An absolute path elsewhere, a subfolder or `..` is refused ("backup files live in *folder*; give a file name there", "*name*: .. is not allowed"), as are a symlinked folder and a name that is not a regular file. The finished file stays on the server; the browser does not download a backup. ClickHouse is the exception: its name is on the server's `backups` disk and is passed as is (it cannot start with `-`).
 
 ## Remembered options
 

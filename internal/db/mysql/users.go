@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // words are the privileges (static and MySQL 8 dynamic) that cannot be quoted, so only these are allowed.

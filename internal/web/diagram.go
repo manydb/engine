@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/db"
+	"manydb/internal/diagram"
 	"net/http"
-	"webtuidb/internal/db"
-	"webtuidb/internal/diagram"
 )
 
 func (s *Server) diagram(ss *session, r *http.Request) (any, error) {

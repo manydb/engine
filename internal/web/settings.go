@@ -3,11 +3,11 @@ package web
 import (
 	"bytes"
 	"fmt"
+	"manydb/internal/config"
+	"manydb/internal/keymap"
 	"net/http"
 	"net/url"
 	"slices"
-	"webtuidb/internal/config"
-	"webtuidb/internal/keymap"
 
 	"github.com/BurntSushi/toml"
 )

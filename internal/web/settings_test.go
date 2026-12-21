@@ -1,12 +1,12 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 // R-004: the lock passcode hash is never sent by GET /api/settings.

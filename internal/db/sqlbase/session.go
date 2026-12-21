@@ -1,0 +1,534 @@
+// Package sqlbase is the db.Session that the plain SQL engines share (SQLite, DuckDB, SQL Server, Oracle,
+// Snowflake, BigQuery). An Engine says how the engine differs: its dialect, its catalog queries and its DDL
+// spelling; a Backend carries statements to the server (database/sql, a command-line tool or an HTTP API).
+package sqlbase
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+// ErrReadOnly is what a read_only connection answers to anything that is not a read.
+var ErrReadOnly = errors.New("connection is read_only")
+
+// Backend carries statements to one server.
+type Backend interface {
+	// Query runs one statement and reads at most limit rows (limit <= 0: every row). A statement without a
+	// row set answers HasRows false and, where the engine tells, Affected.
+	Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error)
+	// Run executes the statements in order and reports how many finished. atomic asks for one transaction:
+	// a failure then leaves nothing applied.
+	Run(ctx context.Context, stmts []db.Statement, atomic bool) (ran int, err error)
+	Ping(ctx context.Context) error
+	Close() error
+}
+
+// PinBackend is a Backend that can lend one dedicated connection (see db.Pinner).
+type PinBackend interface {
+	Pin(ctx context.Context) (Backend, error)
+}
+
+// Engine describes one SQL engine. Catalog functions that an engine does not have stay nil.
+type Engine struct {
+	Label   string // "SQLite", used in messages
+	Caps    db.Capabilities
+	Dialect db.Dialect
+
+	Databases   func(ctx context.Context, s *Session) ([]string, error)
+	Use         func(ctx context.Context, s *Session, name string) error // nil: the connection has one database
+	Schemas     func(ctx context.Context, s *Session) ([]string, error)
+	Objects     func(ctx context.Context, s *Session, schema string) ([]db.Object, error)
+	Columns     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Column, error)
+	Indexes     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Index, error)
+	Triggers    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Trigger, error)
+	ForeignKeys func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.ForeignKey, error)
+	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
+	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
+	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
+	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
+	Plan func(s *Session, changes []db.Change) ([]db.Statement, error)
+	// Admin answers an operation itself; handled false falls through to the generic statements.
+	Admin func(s *Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) (out []db.Statement, handled bool, err error)
+	// Autocommit reports a statement that cannot run inside a transaction or commits it implicitly (Oracle DDL,
+	// SQL Server CREATE DATABASE): a batch holding one runs statement by statement.
+	Autocommit func(stmt string) bool
+	// Searchable says whether a column of this type takes part in the "Any column" filter. Nil = all.
+	Searchable func(typ string) bool
+	// Processes / Kill make the session a db.ProcessLister (set both or neither).
+	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
+	Kill      func(ctx context.Context, s *Session, id string) error
+
+	DDLRules
+}
+
+// Session implements db.Session over an Engine and a Backend.
+type Session struct {
+	E    *Engine
+	Conn config.Connection
+	B    Backend
+	Info string
+	Dial db.DialFunc // how the engine reaches the server (an SSH tunnel), for engines that reconnect to switch database
+
+	mu     sync.RWMutex
+	dbname string
+	schema string
+	cols   map[string][]db.Column
+}
+
+// New builds a session. database and schema are what CurrentDatabase and CurrentSchema answer at first.
+func New(e *Engine, conn config.Connection, b Backend, info, database, schema string) *Session {
+	return &Session{E: e, Conn: conn, B: b, Info: info, dbname: database, schema: schema, cols: map[string][]db.Column{}}
+}
+
+func (s *Session) Caps() db.Capabilities          { return s.E.Caps }
+func (s *Session) ServerInfo() string             { return s.Info }
+func (s *Session) Ping(ctx context.Context) error { return s.B.Ping(ctx) }
+func (s *Session) Close() error                   { return s.B.Close() }
+
+func (s *Session) CurrentDatabase() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dbname
+}
+
+func (s *Session) CurrentSchema() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.schema
+}
+
+// SetCurrent records the database and schema after the engine switched; it also forgets cached columns.
+func (s *Session) SetCurrent(database, schema string) {
+	s.mu.Lock()
+	s.dbname, s.schema, s.cols = database, schema, map[string][]db.Column{}
+	s.mu.Unlock()
+}
+
+// SwapBackend replaces the backend (an engine that reconnects to switch database) and returns the old one.
+func (s *Session) SwapBackend(b Backend) Backend {
+	s.mu.Lock()
+	old := s.B
+	s.B = b
+	s.mu.Unlock()
+	return old
+}
+
+// Forget drops the cached column lists (after DDL).
+func (s *Session) Forget() {
+	s.mu.Lock()
+	s.cols = map[string][]db.Column{}
+	s.mu.Unlock()
+}
+
+// Q runs a catalog query and returns every row.
+func (s *Session) Q(ctx context.Context, text string, args ...any) (*db.Result, error) {
+	return s.B.Query(ctx, text, args, 0)
+}
+
+func (s *Session) Databases(ctx context.Context) ([]string, error) {
+	if s.E.Databases == nil {
+		return []string{s.CurrentDatabase()}, nil
+	}
+	return s.E.Databases(ctx, s)
+}
+
+func (s *Session) UseDatabase(ctx context.Context, name string) error {
+	if name == s.CurrentDatabase() {
+		return nil
+	}
+	if s.E.Use == nil {
+		return fmt.Errorf("%s: a connection holds one database; open another connection for %q", s.E.Label, name)
+	}
+	return s.E.Use(ctx, s, name)
+}
+
+func (s *Session) Schemas(ctx context.Context) ([]string, error) {
+	if s.E.Schemas == nil || !s.E.Caps.Schemas {
+		return nil, nil
+	}
+	return s.E.Schemas(ctx, s)
+}
+
+// SchemaOf is the schema a reference means: its own, else the current one.
+func (s *Session) SchemaOf(ref db.ObjRef) string {
+	if ref.Schema != "" {
+		return ref.Schema
+	}
+	return s.CurrentSchema()
+}
+
+// Full fills in the current schema for engines that have schemas.
+func (s *Session) Full(ref db.ObjRef) db.ObjRef {
+	if s.E.Caps.Schemas {
+		ref.Schema = s.SchemaOf(ref)
+	}
+	return ref
+}
+
+func (s *Session) Objects(ctx context.Context, schema string) ([]db.Object, error) {
+	if s.E.Objects == nil {
+		return nil, nil
+	}
+	if schema == "" {
+		schema = s.CurrentSchema()
+	}
+	return s.E.Objects(ctx, s, schema)
+}
+
+func (s *Session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	if s.E.Columns == nil {
+		return nil, fmt.Errorf("%s: columns cannot be listed", s.E.Label)
+	}
+	ref = s.Full(ref)
+	cols, err := s.E.Columns(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.cols[ref.Schema+"\x00"+ref.Name] = cols
+	s.mu.Unlock()
+	return cols, nil
+}
+
+// CachedColumns answers Columns from the cache when the table was listed before (DDL clears the cache).
+func (s *Session) CachedColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	ref = s.Full(ref)
+	s.mu.RLock()
+	cols, ok := s.cols[ref.Schema+"\x00"+ref.Name]
+	s.mu.RUnlock()
+	if ok {
+		return cols, nil
+	}
+	return s.Columns(ctx, ref)
+}
+
+func (s *Session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error) {
+	if s.E.Indexes == nil {
+		return nil, nil
+	}
+	return s.E.Indexes(ctx, s, s.Full(ref))
+}
+
+func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
+	if s.E.Triggers == nil {
+		return nil, nil
+	}
+	return s.E.Triggers(ctx, s, s.Full(ref))
+}
+
+func (s *Session) ForeignKeys(ctx context.Context, ref db.ObjRef) ([]db.ForeignKey, error) {
+	if s.E.ForeignKeys == nil {
+		return nil, nil
+	}
+	return s.E.ForeignKeys(ctx, s, s.Full(ref))
+}
+
+func (s *Session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
+	ref = s.Full(ref)
+	if s.E.DDL != nil {
+		return s.E.DDL(ctx, s, ref)
+	}
+	if ref.Kind != db.KindTable && ref.Kind != "" {
+		return "", fmt.Errorf("%s: the definition of a %s cannot be read", s.E.Label, ref.Kind)
+	}
+	def, err := s.TableDef(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	st, err := s.planCreate(def, false)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, len(st))
+	for i, x := range st {
+		parts[i] = x.Text + ";"
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+// TableDef reads a table's structure through the catalog functions.
+func (s *Session) TableDef(ctx context.Context, ref db.ObjRef) (*db.TableDef, error) {
+	ref = s.Full(ref)
+	cols, err := s.Columns(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if len(cols) == 0 {
+		return nil, fmt.Errorf("%s not found", s.E.Dialect.QualifiedName(ref))
+	}
+	def := &db.TableDef{Schema: ref.Schema, Name: ref.Name, Columns: cols}
+	for _, c := range cols {
+		if c.PK {
+			def.PrimaryKey = append(def.PrimaryKey, c.Name)
+		}
+	}
+	if def.Indexes, err = s.Indexes(ctx, ref); err != nil {
+		return nil, err
+	}
+	for _, ix := range def.Indexes {
+		if ix.Primary && len(ix.Columns) > 0 {
+			def.PrimaryKey = ix.Columns // the index has the key order, the column list only the membership
+		}
+	}
+	if def.ForeignKeys, err = s.ForeignKeys(ctx, ref); err != nil {
+		return nil, err
+	}
+	return def, nil
+}
+
+func (s *Session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
+	name := s.E.Dialect.QualifiedName(ref)
+	switch kind {
+	case db.ScriptCreate:
+		return s.DDL(ctx, ref)
+	case db.ScriptDrop:
+		kw, ok := kindKeyword[ref.Kind]
+		if !ok {
+			return "", fmt.Errorf("cannot drop a %s", ref.Kind)
+		}
+		return "DROP " + kw + " " + name + ";", nil
+	case db.ScriptTruncate:
+		return strings.Join(s.truncate(name), ";\n") + ";", nil
+	case db.ScriptSelectTop:
+		if s.E.SelectTop != nil {
+			return s.E.SelectTop(name) + ";", nil
+		}
+		return "SELECT * FROM " + name + s.E.Dialect.PageTail(100, 0, false) + ";", nil
+	}
+	return "", fmt.Errorf("unknown script kind %q", kind)
+}
+
+// filterCols lists the columns an "Any column" filter searches.
+func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, error) {
+	if len(q.Filters.Active()) == 0 {
+		return nil, nil
+	}
+	cols, err := s.CachedColumns(ctx, q.ObjRef)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, c := range cols {
+		if s.E.Searchable == nil || s.E.Searchable(c.Type) {
+			names = append(names, c.Name)
+		}
+	}
+	return names, nil
+}
+
+func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	cols, err := s.filterCols(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	if len(q.Sort) == 0 && q.Key == nil {
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: the browse stays unordered
+			for _, c := range all {
+				if c.RowKey() {
+					q.Key = append(q.Key, c.Name)
+				}
+			}
+		}
+	}
+	text, args, err := db.BuildSelect(s.E.Dialect, q, cols)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	res, err := s.B.Query(ctx, text, args, 0)
+	if err != nil {
+		return nil, err
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
+	if estimate && len(q.Filters.Active()) == 0 && s.E.Estimate != nil {
+		if n, ok := s.E.Estimate(ctx, s, s.Full(q.ObjRef)); ok && n > 0 {
+			return db.Count{N: n}, nil
+		}
+	}
+	cols, err := s.filterCols(ctx, q)
+	if err != nil {
+		return db.Count{}, err
+	}
+	text, args, err := db.BuildCount(s.E.Dialect, q, cols)
+	if err != nil {
+		return db.Count{}, err
+	}
+	res, err := s.B.Query(ctx, text, args, 0)
+	if err != nil {
+		return db.Count{}, fmt.Errorf("count: %w", err)
+	}
+	if len(res.Rows) == 0 || len(res.Rows[0]) == 0 {
+		return db.Count{}, errors.New("count: no result")
+	}
+	return db.Count{N: Int(res.Rows[0][0]), Exact: true}, nil
+}
+
+func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if s.Conn.ReadOnly && !db.IsReadOnly(s.E.Dialect.Name, stmt) {
+		return nil, ErrReadOnly
+	}
+	start := time.Now()
+	res, err := s.B.Query(ctx, stmt, nil, limit)
+	if err != nil {
+		return nil, err
+	}
+	if !res.HasRows {
+		if res.Message == "" {
+			res.Message = AffectedMessage(res.Affected)
+		}
+		if !db.IsReadOnly(s.E.Dialect.Name, stmt) {
+			s.Forget() // it may have been DDL
+		}
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
+	if s.E.Plan != nil {
+		return s.E.Plan(s, changes)
+	}
+	return db.PlanSQL(s.E.Dialect, changes)
+}
+
+func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
+	if s.Conn.ReadOnly {
+		for _, st := range stmts {
+			if !st.ReadOnly && !db.IsReadOnly(s.E.Dialect.Name, st.Text) {
+				return ErrReadOnly
+			}
+		}
+	}
+	defer s.Forget()
+	atomic := s.E.Caps.Transactions
+	if atomic && s.E.Autocommit != nil {
+		for _, st := range stmts {
+			if s.E.Autocommit(st.Text) {
+				atomic = false
+			}
+		}
+	}
+	clean := make([]db.Statement, len(stmts))
+	for i, st := range stmts {
+		clean[i] = st
+		clean[i].Args = make([]any, len(st.Args))
+		for j, a := range st.Args {
+			clean[i].Args[j] = ConvertArg(a)
+		}
+	}
+	ran, err := s.B.Run(ctx, clean, atomic)
+	if err == nil {
+		return nil
+	}
+	shown := ""
+	if ran < len(stmts) {
+		shown = stmts[ran].Shown()
+	}
+	if atomic || ran == 0 {
+		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+	}
+	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
+		ran+1, shown, err, ran, len(stmts), s.E.Label)
+}
+
+// pinSession is a Session whose backend can lend a connection; only it satisfies db.Pinner, so the UIs do not
+// offer to hold a transaction open on engines that cannot.
+type pinSession struct{ *Session }
+
+func (s pinSession) Pin(ctx context.Context) (db.Session, error) {
+	b, err := s.B.(PinBackend).Pin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}, nil
+}
+
+// Base unwraps the *Session of a session this package opened (nil for any other).
+func Base(s db.Session) *Session {
+	switch x := s.(type) {
+	case *Session:
+		return x
+	case pinSession:
+		return x.Session
+	}
+	return nil
+}
+
+// Open is New as a db.Session: one that can be pinned when the backend can.
+func Open(e *Engine, conn config.Connection, b Backend, info, database, schema string) db.Session {
+	s := New(e, conn, b, info, database, schema)
+	if _, ok := b.(PinBackend); ok {
+		return pinSession{s}
+	}
+	return s
+}
+
+// Processes and Kill make every sqlbase session satisfy db.ProcessLister; Caps.ProcessList says whether they work.
+func (s *Session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
+	if s.E.Processes == nil {
+		return nil, fmt.Errorf("%s has no process list", s.E.Label)
+	}
+	return s.E.Processes(ctx, s)
+}
+
+func (s *Session) Kill(ctx context.Context, id string) error {
+	if s.E.Kill == nil {
+		return fmt.Errorf("%s cannot stop a running statement", s.E.Label)
+	}
+	if s.Conn.ReadOnly {
+		return ErrReadOnly
+	}
+	return s.E.Kill(ctx, s, id)
+}
+
+var (
+	_ db.Session       = (*Session)(nil)
+	_ db.Pinner        = pinSession{}
+	_ db.ProcessLister = (*Session)(nil)
+)
+
+// AffectedMessage is the message for a statement without a row set.
+func AffectedMessage(n int64) string {
+	if n == 1 {
+		return "1 row affected"
+	}
+	return fmt.Sprintf("%d rows affected", n)
+}
+
+// ConvertArg turns the UI's special cell values into driver values.
+func ConvertArg(a any) any {
+	switch a {
+	case db.Null:
+		return nil
+	case db.Empty:
+		return ""
+	}
+	if e, ok := a.(db.Expr); ok {
+		return string(e)
+	}
+	return a
+}
+
+// IsDDL reports a statement that changes structure (the first keyword decides).
+func IsDDL(text string) bool {
+	f := strings.Fields(text)
+	if len(f) == 0 {
+		return false
+	}
+	switch strings.ToUpper(f[0]) {
+	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "COMMENT", "GRANT", "REVOKE":
+		return true
+	}
+	return false
+}

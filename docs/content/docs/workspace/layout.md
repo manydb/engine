@@ -17,7 +17,7 @@ that shows key hints on its bottom edge, so one set of hints is on screen at a t
 
 | Part | What it shows |
 |---|---|
-| Top bar (first line) | The `◆ webtuidb` badge, then the path: a status dot, the connection name, its tag badge (the tag in capitals, `DEVELOPMENT`, or `●` when the connection sets only a colour), `READ-ONLY` when the connection is read only, the driver and `database.schema`, and the title of the active tab. On the right: the safe-mode state, `enc <encoding>` when the connection sets one, `● unsaved` when a tab has pending edits, `sending…` while a commit runs, and `workspace 2/3` when more than one workspace is open. On the connection list the bar shows `N connections` instead of a path. |
+| Top bar (first line) | The `◆ manydb` badge, then the path: a status dot, the connection name, its tag badge (the tag in capitals, `DEVELOPMENT`, or `●` when the connection sets only a colour), `READ-ONLY` when the connection is read only, the driver and `database.schema`, and the title of the active tab. On the right: the safe-mode state, `enc <encoding>` when the connection sets one, `● unsaved` when a tab has pending edits, `sending…` while a commit runs, and `workspace 2/3` when more than one workspace is open. On the connection list the bar shows `N connections` instead of a path. |
 | Sidebar | The object tree with three tabs set into its top edge: `1 Objects`, `2 Queries`, `3 History`. When the strip is too narrow the inactive tabs shrink to their digit. See [Sidebar](../sidebar/). |
 | Main pane | The tab bar on its top edge (`1 ≡ SQL 1   2 ▦ customers   3 ▦ orders`), the active tab inside, and that tab's key hints on the bottom edge. A tab that is loading adds a spinner and `loading…` after the tab bar. See [Tabs](../tabs/). |
 | Row details | Optional pane on the right ({{< key "C-d Space" >}}). See [Panes](../panes/). |
@@ -110,7 +110,7 @@ The web shows *Pick a table from the list, or start a new query.* with **New que
 
 ### Size
 
-The terminal needs at least 20 × 6 cells; smaller, it says `webtuidb needs at least 20×6 cells (this
+The terminal needs at least 20 × 6 cells; smaller, it says `manydb needs at least 20×6 cells (this
 terminal is W×H)`. The sidebar takes a quarter of the width (24 to 40 cells), the row-detail pane a quarter
 (30 to 46 cells) and the console a quarter of the height (5 to 12 lines). The console is only drawn when the
 body is at least 14 lines tall; when the main pane would be narrower than 20 cells the side panes are not drawn.

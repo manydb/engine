@@ -3,7 +3,7 @@ title: Web UI
 weight: 13
 ---
 
-`webtuidb --frontend` serves a browser version of the same engine as the terminal UI. It shares your connections, history, saved queries and per-table state, enforces each connection's safe mode on the server, and runs the same prefix keys. These pages are about what is specific to the browser: serving it safely, the start page and workspace chrome, links, the phone layout, the HTTP API, and building the front end. Every feature page elsewhere in this manual shows both UIs, so they are not repeated here.
+`manydb --frontend` serves a browser version of the same engine as the terminal UI. It shares your connections, history, saved queries and per-table state, enforces each connection's safe mode on the server, and runs the same prefix keys. These pages are about what is specific to the browser: serving it safely, the start page and workspace chrome, links, the phone layout, the HTTP API, and building the front end. Every feature page elsewhere in this manual shows both UIs, so they are not repeated here.
 
 {{< cards >}}
   {{< card link="serving" title="Serving the web UI" subtitle="Flags, the access token, password and TLS, Docker, reverse proxies, what is shared with the terminal" >}}

@@ -1,10 +1,10 @@
 ---
 title: Secrets and files
-description: Where webtuidb keeps passwords and other secrets, password_cmd and password = "ask", encrypted connection exports, what an import drops, -bugreport masking, the crash log and history.
+description: Where manydb keeps passwords and other secrets, password_cmd and password = "ask", encrypted connection exports, what an import drops, -bugreport masking, the crash log and history.
 weight: 50
 ---
 
-webtuidb is a local program: it keeps its secrets in files under your home directory and sends nothing anywhere
+manydb is a local program: it keeps its secrets in files under your home directory and sends nothing anywhere
 on its own. This page lists every place a secret can live, how each file is protected, and the options that
 keep passwords out of files entirely.
 
@@ -13,18 +13,18 @@ keep passwords out of files entirely.
 A connection's `password` is stored in `connections.toml` in plain text. The file is protected by its
 permissions, not by encryption:
 
-- webtuidb writes it atomically (a temporary file renamed into place) with mode `0600`, readable only by you.
+- manydb writes it atomically (a temporary file renamed into place) with mode `0600`, readable only by you.
 - When it reads the file and finds it readable by group or others, it changes it to `0600`. If that fails on a
   file system where permissions cannot be set, it prints "warning: could not chmod … to 600 (…); continuing";
   otherwise it stops with "… is readable by other users and could not be fixed".
-- Files from a `[[source]]` folder are shared files: webtuidb reads them but never changes their permissions or
+- Files from a `[[source]]` folder are shared files: manydb reads them but never changes their permissions or
   their content.
 - An unknown key in `connections.toml` (a misspelled `password_cmd`, say) stops the load with
   `unknown setting "…"` rather than being ignored.
 
 `config.toml` is set to `0600` the same way whenever it holds a secret: `[web] password`, an AI API key, an MCP
 token, or a `[security] passcode` hash (a short passcode's hash can be guessed offline). If it cannot be changed,
-webtuidb stops with "… holds secrets and is readable by other users; chmod 600 it".
+manydb stops with "… holds secrets and is readable by other users; chmod 600 it".
 
 ## Keeping the password out of the file
 
@@ -33,10 +33,10 @@ webtuidb stops with "… holds secrets and is readable by other users; chmod 600
 ```toml
 [[connection]]
 name = "Shop prod replica"
-password_cmd = "security find-generic-password -s webtuidb -a shop-prod -w"
+password_cmd = "security find-generic-password -s manydb -a shop-prod -w"
 ```
 
-On connect webtuidb runs the command and uses what it prints, without the trailing newline.
+On connect manydb runs the command and uses what it prints, without the trailing newline.
 
 - The command runs directly, **not through a shell**: no pipes, `$VARS`, `~`, globbing or `;`. It is split on
   spaces; single or double quotes group an argument with spaces (`op read "op://Private/shop/password"`). An
@@ -51,16 +51,16 @@ On connect webtuidb runs the command and uses what it prints, without the traili
 
 | Preset | Command | Store the password with |
 |---|---|---|
-| macOS Keychain | `security find-generic-password -s webtuidb -a <name> -w` | `security add-generic-password -s webtuidb -a <name> -w` |
-| Linux secret-tool | `secret-tool lookup service webtuidb account <name>` | `secret-tool store --label=webtuidb service webtuidb account <name>` |
-| pass | `pass show webtuidb/<name>` | `pass insert webtuidb/<name>` |
+| macOS Keychain | `security find-generic-password -s manydb -a <name> -w` | `security add-generic-password -s manydb -a <name> -w` |
+| Linux secret-tool | `secret-tool lookup service manydb account <name>` | `secret-tool store --label=manydb service manydb account <name>` |
+| pass | `pass show manydb/<name>` | `pass insert manydb/<name>` |
 | 1Password | `op read "op://Private/<name>/password"` | needs the `op` CLI signed in |
 
 `password_cmd` wins over `password` when both are set.
 
 ### password = "ask"
 
-`password = "ask"` stores no password at all: webtuidb asks every time you connect. The terminal shows a
+`password = "ask"` stores no password at all: manydb asks every time you connect. The terminal shows a
 password prompt; the web shows "Password for *name*". The typed password is kept in memory for that session only.
 It is also what the Safe Mode 1 and 2 [password prompts](../safe-mode/#password-safe-mode-1-and-2) compare with.
 
@@ -107,7 +107,7 @@ file is truncated". In the terminal they keep the form open.
 ## Bug reports: -bugreport
 
 ```sh
-webtuidb -bugreport
+manydb -bugreport
 ```
 
 {{< ui tui="safety-bugreport" >}}`-bugreport` with a passcode and a web password in config.toml: both are printed as "***".{{< /ui >}}
@@ -128,8 +128,8 @@ Read the output before you post it: a secret under an unusual key name (say `pw 
 
 ## The crash log
 
-If webtuidb panics it appends the error, the stack and the last 20 lines of the console log to
-`~/.local/share/webtuidb/crash.log` (the data directory; `$XDG_DATA_HOME/webtuidb` when set) and says "crashed;
+If manydb panics it appends the error, the stack and the last 20 lines of the console log to
+`~/.local/share/manydb/crash.log` (the data directory; `$XDG_DATA_HOME/manydb` when set) and says "crashed;
 details were written to … (nothing was sent anywhere)". In the web server a panic fails only that request
 ("internal error: … (see …/crash.log)") and the server keeps running.
 
@@ -139,7 +139,7 @@ details were written to … (nothing was sent anywhere)". In the web server a pa
 
 ## History
 
-Every statement you send is appended to the query history under `~/.local/share/webtuidb/history/` (files `0600`,
+Every statement you send is appended to the query history under `~/.local/share/manydb/history/` (files `0600`,
 folder `0700`), as the preview showed it. Statements that set a user's password are planned with the password
 replaced by `'********'` in what is shown and logged, on PostgreSQL and MySQL; a password you type yourself in the
 SQL editor is logged as typed.

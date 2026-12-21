@@ -1,15 +1,15 @@
 ---
 title: Plugins
-description: Add your own commands to webtuidb - a TOML file that runs any program with the current connection, table, selection and cell as JSON on stdin, or a JavaScript file that can query the database read-only, copy, open a table, notify and write SQL - with optional shortcuts, in the terminal and in the browser.
+description: Add your own commands to manydb - a TOML file that runs any program with the current connection, table, selection and cell as JSON on stdin, or a JavaScript file that can query the database read-only, copy, open a table, notify and write SQL - with optional shortcuts, in the terminal and in the browser.
 weight: 30
 ---
 
-A plugin is a file in the `plugins` folder of the config directory that adds a command to webtuidb. There are two
+A plugin is a file in the `plugins` folder of the config directory that adds a command to manydb. There are two
 kinds:
 
-- a **command plugin** (`*.toml`) runs a program you name. webtuidb writes the context (connection, database,
+- a **command plugin** (`*.toml`) runs a program you name. manydb writes the context (connection, database,
   table, selection, cell) to its standard input as JSON and shows what it prints, or puts it in the SQL editor.
-- a **JavaScript plugin** (`*.js`) runs inside webtuidb. It can run read-only queries on the open connection and
+- a **JavaScript plugin** (`*.js`) runs inside manydb. It can run read-only queries on the open connection and
   ask the UI to copy text, open a table, show a notification or open SQL in a tab.
 
 Both kinds can declare a shortcut and the panes they apply to. Both UIs run the same files.
@@ -35,7 +35,7 @@ A plugin's action `plugin:<name>` can also go in `[web] toolbar` (a button in th
 | Which plugins | those whose `contexts` include the focused pane, and those without `contexts` | the same; with no pane focused (the context is empty) every plugin is listed |
 | Each entry | the name and `sql · python3`, `text · python3` or `js · alt+P` (output or `js`, the key, the command) | the name, the output (`sql`, `text`), a `js` chip, the key |
 | Run | {{< key "Enter" >}} | click; the entry says `running…` |
-| Nothing fits | `no plugins for this pane in ~/.config/webtuidb/plugins` | `No plugins for this place. Add a .toml file to the plugins folder in the config directory.` |
+| Nothing fits | `no plugins for this pane in ~/.config/manydb/plugins` | `No plugins for this place. Add a .toml file to the plugins folder in the config directory.` |
 
 A file that does not parse, or a command plugin without `name` or `command`, is left out of both lists without a
 message. The folder is read again each time you open the list or run a plugin, so a new or edited file is picked up
@@ -85,7 +85,7 @@ Every plugin gets the same context, as JSON on standard input (command plugins) 
 ## Command plugins (`*.toml`)
 
 ```toml
-# ~/.config/webtuidb/plugins/select-star.toml
+# ~/.config/manydb/plugins/select-star.toml
 name = "select-star"                  # required: shown in the list, used in plugin:<name>
 command = "python3"                   # required: the program (looked up in PATH)
 args = ["-c", """
@@ -111,7 +111,7 @@ output = "sql"                        # optional: text (default) | sql
 | `output` | `text`: show what it prints in a window. `sql`: put it in the SQL editor |
 | `key` | a shortcut in the key map's spelling (`alt+S`, `F7`, `x`), pressed after the prefix |
 
-The program inherits webtuidb's environment and working directory, gets the context JSON on standard input, and
+The program inherits manydb's environment and working directory, gets the context JSON on standard input, and
 its standard output is the result (the first 1 MiB is kept). When it exits with an error, the message is
 `<name>: exit status 1: <its standard error>`, for example `select-star: exit status 1: select-star: no table here`.
 It is stopped after 60 seconds in the terminal and after `[general] query_timeout_secs` in the browser.
@@ -219,15 +219,15 @@ other plugins keep theirs:
 | --- | --- |
 | Terminal | a status line that stays until the next message: `plugin shortcut skipped: plugin:x (alt+p): …` |
 | Web | a notification once per page: `Plugin shortcut conflicts: plugin:x (alt+p): …` |
-| `webtuidb -keys` | `webtuidb: plugin shortcut skipped: …` on standard error |
+| `manydb -keys` | `manydb: plugin shortcut skipped: …` on standard error |
 
 A `[keys]` entry for a plugin that is not installed is ignored, so removing a plugin never breaks startup.
 
 ## Settings
 
-The plugins folder is `~/.config/webtuidb/plugins/` (or `$XDG_CONFIG_HOME/webtuidb/plugins/`). Every `*.toml` and
+The plugins folder is `~/.config/manydb/plugins/` (or `$XDG_CONFIG_HOME/manydb/plugins/`). Every `*.toml` and
 `*.js` file in it is a plugin; subfolders are not read. The examples on this page are in the repository under
-`docs/tools/env/config/webtuidb/plugins/`.
+`docs/tools/env/config/manydb/plugins/`.
 
 {{< callout type="warning" >}}
 A command plugin runs with your user's rights. Only install plugin files you have read. The browser never sends a

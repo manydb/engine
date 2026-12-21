@@ -23,7 +23,7 @@ func fakeRelease(t *testing.T, bin, sum string) *httptest.Server {
 	tw := tar.NewWriter(gz)
 	tw.WriteHeader(&tar.Header{Name: "README.md", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg})
 	tw.Write([]byte("hi"))
-	tw.WriteHeader(&tar.Header{Name: "webtuidb", Mode: 0o755, Size: int64(len(bin)), Typeflag: tar.TypeReg})
+	tw.WriteHeader(&tar.Header{Name: "manydb", Mode: 0o755, Size: int64(len(bin)), Typeflag: tar.TypeReg})
 	tw.Write([]byte(bin))
 	tw.Close()
 	gz.Close()
@@ -32,7 +32,7 @@ func fakeRelease(t *testing.T, bin, sum string) *httptest.Server {
 		s := sha256.Sum256(arch)
 		sum = hex.EncodeToString(s[:])
 	}
-	name := "webtuidb_9.9.9_linux_amd64.tar.gz"
+	name := "manydb_9.9.9_linux_amd64.tar.gz"
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -55,7 +55,7 @@ func testUpdater(srv *httptest.Server, exe, current string) *updater {
 }
 
 func TestAutoUpdateInstallsNewerRelease(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "webtuidb")
+	exe := filepath.Join(t.TempDir(), "manydb")
 	os.WriteFile(exe, []byte("old"), 0o755)
 	srv := fakeRelease(t, "new", "")
 
@@ -68,7 +68,7 @@ func TestAutoUpdateInstallsNewerRelease(t *testing.T) {
 	if st, _ := os.Stat(exe); st.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("mode = %v, the new binary must stay executable", st.Mode())
 	}
-	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(exe), ".webtuidb-update-*")); len(left) > 0 {
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(exe), ".manydb-update-*")); len(left) > 0 {
 		t.Fatalf("temporary files left: %v", left)
 	}
 	if msg := testUpdater(srv, exe, "9.9.9").run(); msg != "" {
@@ -80,7 +80,7 @@ func TestAutoUpdateInstallsNewerRelease(t *testing.T) {
 }
 
 func TestAutoUpdateRefusesBadChecksum(t *testing.T) {
-	exe := filepath.Join(t.TempDir(), "webtuidb")
+	exe := filepath.Join(t.TempDir(), "manydb")
 	os.WriteFile(exe, []byte("old"), 0o755)
 	srv := fakeRelease(t, "evil", strings.Repeat("0", 64))
 
@@ -93,9 +93,9 @@ func TestAutoUpdateRefusesBadChecksum(t *testing.T) {
 }
 
 func TestAutoUpdateLeavesManagedInstalls(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "Cellar", "webtuidb", "1.0.0", "bin")
+	dir := filepath.Join(t.TempDir(), "Cellar", "manydb", "1.0.0", "bin")
 	os.MkdirAll(dir, 0o755)
-	exe := filepath.Join(dir, "webtuidb")
+	exe := filepath.Join(dir, "manydb")
 	os.WriteFile(exe, []byte("old"), 0o755)
 	msg := testUpdater(fakeRelease(t, "new", ""), exe, "1.0.0").run()
 	if b, _ := os.ReadFile(exe); string(b) != "old" || !strings.Contains(msg, "package manager") {

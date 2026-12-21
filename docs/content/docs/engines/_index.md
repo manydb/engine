@@ -3,7 +3,7 @@ title: Engines
 weight: 12
 ---
 
-webtuidb talks to eight database servers with drivers of its own: PostgreSQL, MySQL, MariaDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB. Four more names, Redshift, Greenplum and Vertica (on the PostgreSQL driver) and SingleStore (on the MySQL driver), are profiles: the same driver with the capabilities that engine really has. Both front ends use the same drivers. What a page says about an engine is true in the terminal and in the browser, unless it says otherwise.
+manydb talks to eight database servers with drivers of its own: PostgreSQL, MySQL, MariaDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB. Four more names, Redshift, Greenplum and Vertica (on the PostgreSQL driver) and SingleStore (on the MySQL driver), are profiles: the same driver with the capabilities that engine really has. Both front ends use the same drivers. What a page says about an engine is true in the terminal and in the browser, unless it says otherwise.
 
 Each page covers the connection fields and defaults, TLS, what the sidebar lists, how rows are paged and counted, how your edits become statements, what the SQL editor accepts, how safe mode reads statements, and the engine's limits.
 

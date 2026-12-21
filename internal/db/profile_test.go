@@ -3,8 +3,8 @@ package db_test
 import (
 	"testing"
 
-	"webtuidb/internal/db"
-	_ "webtuidb/internal/db/all"
+	"manydb/internal/db"
+	_ "manydb/internal/db/all"
 )
 
 // Opening needs a server, so check what the profiles register: name, and the Caps a session

@@ -1,4 +1,4 @@
-# Learning the webtuidb codebase
+# Learning the manydb codebase
 
 A reading path through the code, from the entry point to every feature, for someone who wants to
 understand how the project is put together well enough to change it. It is not a user manual
@@ -88,10 +88,10 @@ Stages 0 to 9 are the spine and build on each other. Stages 10 to 14 can be take
 **Do**
 
 ```
-make up            # test databases in Docker (user/password webtuidb)
+make up            # test databases in Docker (user/password manydb)
 make web build     # web app into internal/web/dist, then go build
-./webtuidb         # the terminal UI
-./webtuidb --frontend --open --token dev
+./manydb         # the terminal UI
+./manydb --frontend --open --token dev
 make test
 ```
 
@@ -110,7 +110,7 @@ press it and watch what the code you just read does.
 
 **Look for**
 
-- The blank imports at the top of `main.go`: `_ "webtuidb/internal/db/postgres"` and friends, plus
+- The blank imports at the top of `main.go`: `_ "manydb/internal/db/postgres"` and friends, plus
   `internal/db/all`. Each driver registers itself in `init()`; this import list is the only place
   that decides which engines are compiled in.
 - `run()`: the flag block, then `checkModes` (at most one of `--frontend`, `--mcp`, the print
@@ -121,7 +121,7 @@ press it and watch what the code you just read does.
 - `commands.go`: the helpers behind `-bugreport` (note the secret masking), `-check-update`,
   `-theme-install`, `-set-passcode`.
 
-**You should be able to:** say what happens between `webtuidb pg-local` on the command line and the
+**You should be able to:** say what happens between `manydb pg-local` on the command line and the
 first frame on screen, in five steps.
 
 **Skip for now:** the bodies of `ui.NewApp` and `web.Run`. Stages 5 and 7.
@@ -187,7 +187,7 @@ charts). Stage 10 covers them; Stage 9 touches `change.go`.
 **Look for:** `config.LockFile`. The terminal UI and a web process can run at the same time on the
 same files; writers take the lock.
 
-**You should be able to:** for each file under `~/.config/webtuidb` and `~/.local/share/webtuidb`,
+**You should be able to:** for each file under `~/.config/manydb` and `~/.local/share/manydb`,
 name the Go type that reads it and the one that writes it.
 
 **Skip for now:** `themes.go`, `portable.go` (connection export/import), `sources.go` (extra
@@ -212,7 +212,7 @@ completely.
    the `Machine` with `Feed(ctx, key)`, the prefix state machine. Read `Feed` slowly: it is the
    whole "prefix, then key" behaviour, including the context lookup order (focused context first,
    then global).
-4. `internal/keymap/listing.go`: `Listing`, what `webtuidb -keys` prints.
+4. `internal/keymap/listing.go`: `Listing`, what `manydb -keys` prints.
 5. `internal/menus/menus.go`: `Item`, `Env`, `Holds`, and `All()`. One list of context-menu entries
    with `When` predicates (`tableish`, `cap:Indexes`, `editable`…). Both UIs render from it.
 6. `internal/menus/dialogs.go`: `Dialogs`, the list of dialog pairs. Each entry names a Go symbol
@@ -343,7 +343,7 @@ pairs each with its package.
    beside it: same states, same lookup order. `web/tests/keys.test.mjs` pins the behaviour.
 4. `web/src/routes/Workspace.tsx`: `SUPPORTED` (the set of actions the browser answers; anything
    not in it is greyed out in the help dialog), the `Machine` wiring around line 220, `act.current`
-   (the global action switch), and the `webtuidb:action` custom event that hands tab-level actions
+   (the global action switch), and the `manydb:action` custom event that hands tab-level actions
    to whichever tab is active. The focused context comes from the nearest `data-ctx` attribute.
 5. `web/src/components/grid/DataTab.tsx` with `Grid.tsx` and `web/src/utils/pending.ts`: the
    browser's table tab. `keyActions` is the twin of `tableTab.Action`; `pending.ts` is the twin of
@@ -510,7 +510,7 @@ They list, in order, the files you touched in Stages 4, 5, 7 and 8.
 - `make test`: `go vet` and every unit test. 212 test files; `internal/ui` has 80 and
   `internal/web` 48. Most UI tests drive the Bubble Tea model directly with a fake `ConnectFunc`
   (see `ui/connect.go`).
-- `make smoke`: sets `WEBTUIDB_INTEGRATION=1`. The driver integration tests are
+- `make smoke`: sets `MANYDB_INTEGRATION=1`. The driver integration tests are
   `internal/db/<engine>/<engine>_integration_test.go`; the end-to-end UI tests are
   `internal/ui/e2e_test.go`, `e2e_cassandra_test.go`, `e2e_dynamodb_test.go`; the web one is
   `internal/web/postgres_integration_test.go`. All need `make up` and the ports in

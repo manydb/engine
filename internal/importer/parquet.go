@@ -1,0 +1,213 @@
+package importer
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/parquet-go/parquet-go"
+)
+
+// spool gives random access to r: a Parquet file is read from its footer, which a stream cannot offer. A file on
+// disk is used as it is; anything else is copied to a temporary file that is removed when reading ends.
+func spool(r io.Reader) (io.ReaderAt, int64, func(), error) {
+	if f, ok := r.(*os.File); ok {
+		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
+			return f, st.Size(), func() {}, nil
+		}
+	}
+	tmp, err := os.CreateTemp("", "manydb-parquet-*")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	done := func() { tmp.Close(); os.Remove(tmp.Name()) }
+	n, err := io.Copy(tmp, r)
+	if err != nil {
+		done()
+		return nil, 0, nil, err
+	}
+	return tmp, n, done, nil
+}
+
+var (
+	decimalRe = regexp.MustCompile(`^DECIMAL\((\d+),(\d+)\)`)
+	unitRe    = regexp.MustCompile(`unit=(MILLIS|MICROS|NANOS)`)
+)
+
+// pqCol says how one leaf column's values become cell values.
+type pqCol struct {
+	name    string
+	kind    parquet.Kind
+	logical string // the logical type as the file spells it: STRING, DATE, TIMESTAMP(...), DECIMAL(p,s), JSON, UUID, ...
+	scale   int    // decimals
+}
+
+// openParquet reads a flat Parquet file: one value per column per row. Text is text, numbers are numbers, dates,
+// times and timestamps become ISO text, decimals exact decimal text, and bytes without a text type stay bytes.
+// shortcut: files with nested columns (lists, structs, maps) are refused; flatten them first.
+func openParquet(r io.Reader) ([]string, func() ([]any, error), error) {
+	ra, size, done, err := spool(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	if size < 12 {
+		done()
+		return nil, nil, errors.New("not a Parquet file (it is too short)")
+	}
+	f, err := parquet.OpenFile(ra, size)
+	if err != nil {
+		done()
+		return nil, nil, fmt.Errorf("not a readable Parquet file: %w", err)
+	}
+	var cols []pqCol
+	var names []string
+	for _, fld := range f.Schema().Fields() {
+		if !fld.Leaf() || fld.Repeated() {
+			done()
+			return nil, nil, fmt.Errorf("column %q is nested (a list, struct or map): only flat Parquet files can be imported", fld.Name())
+		}
+		c := pqCol{name: fld.Name(), kind: fld.Type().Kind()}
+		if lt := fld.Type().LogicalType(); lt != nil {
+			c.logical = strings.ToUpper(lt.String())
+		}
+		if m := decimalRe.FindStringSubmatch(c.logical); m != nil {
+			c.scale, _ = strconv.Atoi(m[2])
+		}
+		cols, names = append(cols, c), append(names, c.name)
+	}
+	rd := parquet.NewReader(f)
+	buf := make([]parquet.Row, 256)
+	var have []parquet.Row
+	closed := false
+	finish := func() {
+		if !closed {
+			closed = true
+			rd.Close()
+			done()
+		}
+	}
+	next := func() ([]any, error) {
+		for len(have) == 0 {
+			if closed {
+				return nil, io.EOF
+			}
+			n, err := rd.ReadRows(buf)
+			have = buf[:n]
+			if n == 0 {
+				finish()
+				if err == nil || err == io.EOF {
+					return nil, io.EOF
+				}
+				return nil, fmt.Errorf("read parquet: %w", err)
+			}
+		}
+		row := have[0]
+		have = have[1:]
+		out := make([]any, len(cols))
+		for _, v := range row {
+			i := v.Column()
+			if i < 0 || i >= len(cols) || v.IsNull() {
+				continue
+			}
+			out[i] = cols[i].value(v)
+		}
+		return out, nil
+	}
+	return names, next, nil
+}
+
+func (c pqCol) value(v parquet.Value) any {
+	l := c.logical
+	switch c.kind {
+	case parquet.Boolean:
+		return v.Boolean()
+	case parquet.Int32, parquet.Int64:
+		n := v.Int64()
+		if c.kind == parquet.Int32 {
+			n = int64(v.Int32())
+		}
+		switch {
+		case strings.HasPrefix(l, "DECIMAL"):
+			return scaled(big.NewInt(n), c.scale)
+		case l == "DATE":
+			return time.Unix(n*86400, 0).UTC().Format("2006-01-02")
+		case strings.HasPrefix(l, "TIMESTAMP"):
+			return trimTime(stamp(n, unitRe.FindStringSubmatch(l)).Format("2006-01-02 15:04:05.000000000"))
+		case strings.HasPrefix(l, "TIME"):
+			return trimTime(stamp(n, unitRe.FindStringSubmatch(l)).Format("15:04:05.000000000"))
+		case strings.HasPrefix(l, "INT(") && strings.Contains(l, "FALSE") && c.kind == parquet.Int64 && n < 0: // unsigned 64-bit past int64
+			return strconv.FormatUint(uint64(n), 10)
+		case strings.HasPrefix(l, "INT(32,FALSE") && n < 0:
+			return int64(uint32(n))
+		}
+		return n
+	case parquet.Int96: // the legacy timestamp: nanoseconds of the day, then the Julian day
+		b := v.Bytes()
+		if len(b) == 12 {
+			nanos := int64(binary.LittleEndian.Uint64(b[:8]))
+			days := int64(binary.LittleEndian.Uint32(b[8:])) - 2440588
+			return trimTime(time.Unix(days*86400, nanos).UTC().Format("2006-01-02 15:04:05.000000000"))
+		}
+		return v.String()
+	case parquet.Float:
+		return float64(v.Float())
+	case parquet.Double:
+		return v.Double()
+	}
+	b := append([]byte(nil), v.Bytes()...) // the reader reuses its buffers
+	switch {
+	case strings.HasPrefix(l, "DECIMAL"): // big-endian two's complement
+		n := new(big.Int).SetBytes(b)
+		if len(b) > 0 && b[0]&0x80 != 0 {
+			n.Sub(n, new(big.Int).Lsh(big.NewInt(1), uint(len(b)*8)))
+		}
+		return scaled(n, c.scale)
+	case l == "UUID" && len(b) == 16:
+		return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	case l == "STRING" || l == "JSON" || l == "ENUM" || l == "UTF8":
+		return string(b)
+	}
+	return b
+}
+
+func stamp(n int64, unit []string) time.Time {
+	switch {
+	case len(unit) == 2 && unit[1] == "MILLIS":
+		return time.UnixMilli(n).UTC()
+	case len(unit) == 2 && unit[1] == "NANOS":
+		return time.Unix(0, n).UTC()
+	}
+	return time.UnixMicro(n).UTC()
+}
+
+// trimTime drops trailing zeros of the fraction (and the point when nothing is left of it).
+func trimTime(s string) string {
+	if !strings.Contains(s, ".") {
+		return s
+	}
+	return strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+}
+
+// scaled writes n / 10^scale as exact decimal text.
+func scaled(n *big.Int, scale int) string {
+	if scale <= 0 {
+		return n.String()
+	}
+	neg := n.Sign() < 0
+	digits := new(big.Int).Abs(n).String()
+	for len(digits) <= scale {
+		digits = "0" + digits
+	}
+	out := digits[:len(digits)-scale] + "." + digits[len(digits)-scale:]
+	if neg {
+		out = "-" + out
+	}
+	return out
+}

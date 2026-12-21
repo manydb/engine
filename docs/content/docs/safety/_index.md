@@ -3,7 +3,7 @@ title: Safety
 weight: 8
 ---
 
-webtuidb sits between you and databases you may not want to break. Safe mode decides, per connection, whether a
+manydb sits between you and databases you may not want to break. Safe mode decides, per connection, whether a
 statement is sent at once, after a confirmation or only with the database password. Destructive actions ask you
 to type a name, read-only connections refuse writes, a passcode locks the app, and the web server only answers
 the browser that holds its token. Every page covers the terminal and the browser.

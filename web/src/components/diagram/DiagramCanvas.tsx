@@ -53,7 +53,7 @@ export function DiagramCanvas({ tables, storageKey, query, centerOn, canLink, co
   onStructure: (r: ObjRef) => void; onLink: (from: DiagramTable, col: string, to: DiagramTable) => void
 }) {
   const [ctx, setCtx] = useState<Ctx | null>(null)
-  const key = 'webtuidb-er:' + storageKey
+  const key = 'manydb-er:' + storageKey
   const [pos, setPos] = useState<Record<string, Pos>>(() => ({ ...autoLayout(tables), ...load(key) }))
   const posNow = pos
   const [view, setView] = useState<View>({ x: 20, y: 20, k: 1 })

@@ -39,3 +39,13 @@ Concept: the connection's colour runs the room.
   first (closing or disconnecting with unsent changes).
 - **Quality floor:** visible keyboard focus, reduced motion respected, usable at phone width (the
   object list becomes a drawer, connection rows stack).
+- **Dim text is still text:** `--ink-2` and `--ink-3` carry NULL markers, row numbers, hints and SQL comments, so both
+  hold about 4.5:1 against the canvas and the panel in either theme. Do not go dimmer for "quiet" text; use size or
+  position instead.
+- **Dialogs:** the title bar never scrolls; the body does. A dialog's button row uses `ACTIONS` (`shell/ui.ts`), which
+  sticks to the bottom of the body, so a form taller than the window keeps Save and Cancel in reach.
+- **Rows of tabs with actions:** the tabs scroll in their own box and the actions sit beside it, never inside the
+  scroller (the results strip in `QueryTab.tsx`). An action that can scroll out of sight looks like a missing feature.
+- **Keys are spelled out:** `Cmd`, `Ctrl`, `Shift`, not ⌘ and ⇧. The mono face has no such glyphs and the fallback is
+  too small to read.
+- **Empty lists say so:** a table with no indexes, a panel with no saved queries: one sentence, and the way to add one.

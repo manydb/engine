@@ -21,7 +21,7 @@ func revealCmd(goos, path string) []string {
 
 var revealRun = func(argv []string) error { return exec.Command(argv[0], argv[1:]...).Start() }
 
-// Reveal shows path in the system file manager (on the machine webtuidb runs on).
+// Reveal shows path in the system file manager (on the machine manydb runs on).
 func Reveal(path string) error {
 	if path == "" {
 		return errors.New("reveal: empty path")

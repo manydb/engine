@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var _ db.Pinner = (*session)(nil)

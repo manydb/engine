@@ -9,18 +9,18 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func open(t *testing.T) db.Session {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_URL_CLICKHOUSE")
+	url := os.Getenv("MANYDB_TEST_URL_CLICKHOUSE")
 	if url == "" {
-		url = "clickhouse://webtuidb:webtuidb@127.0.0.1:59000/webtuidb"
+		url = "clickhouse://manydb:manydb@127.0.0.1:59000/manydb"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {
@@ -34,7 +34,7 @@ func open(t *testing.T) db.Session {
 	return s
 }
 
-func tmpName() string { return fmt.Sprintf("webtuidb_test_%d", rand.Intn(1e9)) }
+func tmpName() string { return fmt.Sprintf("manydb_test_%d", rand.Intn(1e9)) }
 
 // tmpTable creates a MergeTree table and drops it at the end.
 func tmpTable(t *testing.T, s db.Session, cols string) string {
@@ -57,11 +57,11 @@ func TestSeedMetadata(t *testing.T) {
 	if err := s.Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if s.CurrentDatabase() != "webtuidb" {
+	if s.CurrentDatabase() != "manydb" {
 		t.Errorf("db %q", s.CurrentDatabase())
 	}
 	dbs, err := s.Databases(ctx)
-	if err != nil || !contains(dbs, "webtuidb") {
+	if err != nil || !contains(dbs, "manydb") {
 		t.Errorf("%v %v", dbs, err)
 	}
 	objs, err := s.Objects(ctx, "")
@@ -83,7 +83,7 @@ func TestSeedMetadata(t *testing.T) {
 		t.Errorf("%+v", cols)
 	}
 	ddl, err := s.DDL(ctx, db.ObjRef{Name: "customers"})
-	if err != nil || !strings.Contains(ddl, "CREATE TABLE webtuidb.customers") {
+	if err != nil || !strings.Contains(ddl, "CREATE TABLE manydb.customers") {
 		t.Errorf("%q %v", ddl, err)
 	}
 	if ddl, err = s.DDL(ctx, db.ObjRef{Name: "paid_orders", Kind: db.KindView}); err != nil || !strings.Contains(ddl, "VIEW") {
@@ -404,13 +404,13 @@ func TestDatabasesAdminAndUse(t *testing.T) {
 	if err != nil || len(objs) != 1 || objs[0].Name != "x" {
 		t.Errorf("objects after use: %+v %v", objs, err)
 	}
-	if err := s.UseDatabase(ctx, "webtuidb"); err != nil {
+	if err := s.UseDatabase(ctx, "manydb"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UseDatabase(ctx, "no_such_db_xyz"); err == nil {
 		t.Error("use of missing db must fail")
 	}
-	if s.CurrentDatabase() != "webtuidb" {
+	if s.CurrentDatabase() != "manydb" {
 		t.Errorf("current after failed use: %q", s.CurrentDatabase())
 	}
 	run(s.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: d + "_r"}, nil))
@@ -437,7 +437,7 @@ func TestProcesses(t *testing.T) {
 		for _, p := range ps {
 			if strings.Contains(p.Query, "sleepEachRow") {
 				id = p.ID
-				if p.User != "webtuidb" || p.DB != "webtuidb" || p.State != "Running" {
+				if p.User != "manydb" || p.DB != "manydb" || p.State != "Running" {
 					t.Errorf("%+v", p)
 				}
 			}
@@ -473,11 +473,11 @@ func TestExecUseSwitchesSession(t *testing.T) {
 			t.Fatalf("currentDatabase %v %v", r, err)
 		}
 	}
-	if _, err := s.Exec(ctx, "USE webtuidb_test_missing_db", 0); err == nil || s.CurrentDatabase() != "system" {
+	if _, err := s.Exec(ctx, "USE manydb_test_missing_db", 0); err == nil || s.CurrentDatabase() != "system" {
 		t.Errorf("bad USE: %v current %s", err, s.CurrentDatabase())
 	}
 	done := make(chan error, 2)
-	for _, name := range []string{"webtuidb", "system"} {
+	for _, name := range []string{"manydb", "system"} {
 		go func() { done <- s.UseDatabase(ctx, name) }()
 	}
 	for range 2 {

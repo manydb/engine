@@ -1,3 +1,3 @@
-USE webtuidb;
-GRANT admin TO webtuidb;
-ALTER DATABASE webtuidb OWNER TO webtuidb;
+USE manydb;
+GRANT admin TO manydb;
+ALTER DATABASE manydb OWNER TO manydb;

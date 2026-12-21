@@ -20,7 +20,7 @@ export function autoMap(file: string[], table: string[], match: string, create: 
   return Object.fromEntries(file.map((c) => [c, out[c] ?? '']))
 }
 
-const sourceOf = (file: string) => (/\.json$/i.test(file) ? 'json' : /\.sql$/i.test(file) ? 'sql' : 'csv')
+const sourceOf = (file: string) => (/\.json$/i.test(file) ? 'json' : /\.sql$/i.test(file) ? 'sql' : /\.(parquet|pq)$/i.test(file) ? 'parquet' : 'csv')
 
 // `file` starts the dialog with a file dropped on the table (the drop zones live in the grid and the sidebar).
 export function ImportDialog({ sid, table: ref, file: dropped, onClose, onDone, notify }: { sid: string; table: ObjRef; file?: File; onClose: () => void; onDone: () => void; notify: (m: string) => void }) {
@@ -97,7 +97,7 @@ export function ImportDialog({ sid, table: ref, file: dropped, onClose, onDone, 
       <div className={ROW}><input type="file" aria-label="File" accept=".csv,.tsv,.json,.sql,text/*" onChange={(e) => pick(e.target.files?.[0])} /></div>
       {file && <>
         <div className={ROW}>
-          <Select aria-label="Source" value={source} onChange={setSource} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL dump' }]} />
+          <Select aria-label="Source" value={source} onChange={setSource} options={[{ value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' }, { value: 'sql', label: 'SQL dump' }, { value: 'parquet', label: 'Parquet' }]} />
           {source !== 'sql' && <label className="flex items-center gap-1.5">Encoding <Select aria-label="Encoding" value={encoding} onChange={setEncoding} options={ENCODINGS} /></label>}
           {source === 'csv' && <>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={header} onChange={(e) => setHeader(e.target.checked)} />Header row</label>
