@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -37,7 +38,11 @@ const (
 	DuckDB     = "duckdb"
 	Cassandra  = "cassandra"
 	DynamoDB   = "dynamodb"
-	D1         = "d1" // Cloudflare D1 over the REST API: Host = account id, Password = API token, Database = database name or id
+	MSSQL      = "mssql"     // SQL Server and Azure SQL
+	Oracle     = "oracle"    // Database = the service name
+	Snowflake  = "snowflake" // Host = the account identifier, over the SQL REST API
+	BigQuery   = "bigquery"  // Database = the project id, over the REST API
+	D1         = "d1"        // Cloudflare D1 over the REST API: Host = account id, Password = API token, Database = database name or id
 
 	// Capability profiles of the postgres / mysql drivers.
 	Redshift    = "redshift"
@@ -46,12 +51,12 @@ const (
 	SingleStore = "singlestore"
 )
 
-// SQLite, DuckDB and D1 have no driver yet, so they are not in Drivers; the constants stay because the UIs
-// still name them.
-var Drivers = []string{Postgres, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, Cockroach, ClickHouse, Cassandra, DynamoDB, Redis, Mongo}
+// D1 has no driver yet, so it is not in Drivers; the constant stays because the UIs still name it.
+// The six engines added last sit at the end so the order of the older tiles and menus stays as people know it.
+var Drivers = []string{Postgres, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, Cockroach, ClickHouse, Cassandra, DynamoDB, Redis, Mongo, SQLite, DuckDB, MSSQL, Oracle, Snowflake, BigQuery}
 
 // 0 means "no port": DynamoDB (AWS endpoint unless host is set).
-var defaultPorts = map[string]int{Postgres: 5432, MySQL: 3306, MariaDB: 3306, Redshift: 5439, Greenplum: 5432, Vertica: 5433, SingleStore: 3306, Cockroach: 26257, ClickHouse: 9000, Cassandra: 9042, Redis: 6379, Mongo: 27017}
+var defaultPorts = map[string]int{Postgres: 5432, MySQL: 3306, MariaDB: 3306, Redshift: 5439, Greenplum: 5432, Vertica: 5433, SingleStore: 3306, Cockroach: 26257, ClickHouse: 9000, Cassandra: 9042, Redis: 6379, Mongo: 27017, MSSQL: 1433, Oracle: 1521}
 
 // FileBased engines open a local file named by Connection.Database; they have no host, login or SSH tunnel.
 func FileBased(driver string) bool { return driver == SQLite || driver == DuckDB }
@@ -68,30 +73,33 @@ type SSH struct {
 }
 
 type Connection struct {
-	Name        string            `toml:"name"`
-	Driver      string            `toml:"driver"`
-	Host        string            `toml:"host"`
-	Port        int               `toml:"port,omitempty"`
-	User        string            `toml:"user,omitempty"`
-	Password    string            `toml:"password,omitempty"`
-	PasswordCmd string            `toml:"password_cmd,omitempty"` // stdout becomes the password
-	Database    string            `toml:"database,omitempty"`
-	Tag         string            `toml:"tag,omitempty"`
-	Color       string            `toml:"color,omitempty"`
-	SafeMode    string            `toml:"safe_mode,omitempty"`
-	Group       string            `toml:"group,omitempty"` // "A/B" nests
-	SSLMode     string            `toml:"ssl_mode,omitempty"`
-	SSLCert     string            `toml:"ssl_cert,omitempty"`
-	SSLKey      string            `toml:"ssl_key,omitempty"`
-	SSLCA       string            `toml:"ssl_ca,omitempty"`
-	Bootstrap   []string          `toml:"bootstrap,omitempty"`
-	Encoding    string            `toml:"encoding,omitempty"`    // client encoding override: PostgreSQL client_encoding, MySQL charset
-	ReadOnly    bool              `toml:"read_only,omitempty"`   // refuse every non-read-only statement on this connection (M5)
-	SocksProxy  string            `toml:"socks_proxy,omitempty"` // "host:port" SOCKS5 proxy for the database dial (M5)
-	IAMAuth     bool              `toml:"iam_auth,omitempty"`    // AWS RDS IAM token instead of the password (postgres, mysql) (M5)
-	Unusable    string            `toml:"-"`                     // why the connection cannot be opened (e.g. its driver was removed); it is kept and saved as is
-	Source      string            `toml:"-"`                     // the [[source]] file this connection came from; "" = connections.toml
-	Tools       map[string]string `toml:"tools,omitempty"`       // dump tool paths: pg_dump, pg_restore, psql, mysqldump, mysql, mongodump... (M7)
+	Name        string   `toml:"name"`
+	Driver      string   `toml:"driver"`
+	Host        string   `toml:"host"`
+	Port        int      `toml:"port,omitempty"`
+	User        string   `toml:"user,omitempty"`
+	Password    string   `toml:"password,omitempty"`
+	PasswordCmd string   `toml:"password_cmd,omitempty"` // stdout becomes the password
+	Database    string   `toml:"database,omitempty"`
+	Tag         string   `toml:"tag,omitempty"`
+	Color       string   `toml:"color,omitempty"`
+	SafeMode    string   `toml:"safe_mode,omitempty"`
+	Group       string   `toml:"group,omitempty"` // "A/B" nests
+	SSLMode     string   `toml:"ssl_mode,omitempty"`
+	SSLCert     string   `toml:"ssl_cert,omitempty"`
+	SSLKey      string   `toml:"ssl_key,omitempty"`
+	SSLCA       string   `toml:"ssl_ca,omitempty"`
+	Bootstrap   []string `toml:"bootstrap,omitempty"`
+	Encoding    string   `toml:"encoding,omitempty"`    // client encoding override: PostgreSQL client_encoding, MySQL charset
+	ReadOnly    bool     `toml:"read_only,omitempty"`   // refuse every non-read-only statement on this connection (M5)
+	SocksProxy  string   `toml:"socks_proxy,omitempty"` // "host:port" SOCKS5 proxy for the database dial (M5)
+	IAMAuth     bool     `toml:"iam_auth,omitempty"`    // AWS RDS IAM token instead of the password (postgres, mysql) (M5)
+	// Mask lists columns whose values are hidden in everything read over this connection: "column",
+	// "table.column" or "schema.table.column", each part a name or a * / ? pattern (see internal/guard).
+	Mask     []string          `toml:"mask,omitempty"`
+	Unusable string            `toml:"-"`               // why the connection cannot be opened (e.g. its driver was removed); it is kept and saved as is
+	Source   string            `toml:"-"`               // the [[source]] file this connection came from; "" = connections.toml
+	Tools    map[string]string `toml:"tools,omitempty"` // dump tool paths: pg_dump, pg_restore, psql, mysqldump, mysql, mongodump... (M7)
 	// DriverVersion and LazyLoad come from the URL options driverVersion / lazyload (TablePlus spelling).
 	DriverVersion string `toml:"driver_version,omitempty"`
 	LazyLoad      bool   `toml:"lazy_load,omitempty"`
@@ -136,6 +144,17 @@ func (c Connection) Validate() error {
 	}
 	if c.SSH != nil && c.SSH.Host != "" && (c.SSH.Port < 0 || c.SSH.Port > 65535) {
 		return fmt.Errorf("connection %q: ssh port must be 1-65535", c.Name)
+	}
+	for _, m := range c.Mask { // a pattern that cannot match would silently show what it was meant to hide
+		parts := strings.Split(strings.TrimSpace(m), ".")
+		if len(parts) > 3 {
+			return fmt.Errorf("connection %q: mask %q: want column, table.column or schema.table.column", c.Name, m)
+		}
+		for _, p := range parts {
+			if _, err := path.Match(p, "x"); err != nil || strings.TrimSpace(p) == "" {
+				return fmt.Errorf("connection %q: mask %q is not a name or a * / ? pattern", c.Name, m)
+			}
+		}
 	}
 	if c.Driver == DynamoDB {
 		if _, _, _, err := SplitEndpointHost(c.Host); err != nil {
@@ -413,6 +432,8 @@ var urlSchemes = map[string]string{
 	"cockroachdb": Cockroach, "cockroach": Cockroach,
 	"clickhouse": ClickHouse, "cassandra": Cassandra, "dynamodb": DynamoDB,
 	"redis": Redis, "rediss": Redis, "mongodb": Mongo,
+	"sqlite": SQLite, "sqlite3": SQLite, "duckdb": DuckDB,
+	"mssql": MSSQL, "sqlserver": MSSQL, "oracle": Oracle, "snowflake": Snowflake, "bigquery": BigQuery,
 }
 
 // SSLModes are the values of Connection.SSLMode.

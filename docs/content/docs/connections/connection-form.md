@@ -40,7 +40,7 @@ The terminal groups the fields under **Server**, **Workspace**, **Transport** an
 |---|---|---|
 | — / **Connection URL** | | web only: the whole connection as a URL, masked because it carries the password. It follows the fields as you type; typing or pasting a URL (or **Paste URL…**) and leaving the box fills the fields from it. **Show** / **Hide** unmask it |
 | **Name** | `name` | required, unique; how the connection appears in lists, history and `webtuidb <name>` |
-| **Driver** | `driver` | `postgres`, `mysql`, `mariadb`, `redshift`, `greenplum`, `vertica`, `singlestore`, `cockroachdb`, `clickhouse`, `cassandra`, `dynamodb`, `redis` or `mongodb`. Changing it swaps the port for the new driver's default when the port was empty or another driver's default |
+| **Driver** | `driver` | `postgres`, `mysql`, `mariadb`, `redshift`, `greenplum`, `vertica`, `singlestore`, `cockroachdb`, `clickhouse`, `cassandra`, `dynamodb`, `redis`, `mongodb`, `sqlite`, `duckdb`, `mssql`, `oracle`, `snowflake` or `bigquery`. Changing it swaps the port for the new driver's default when the port was empty or another driver's default |
 | **Host** | `host` | server name or address; a new connection starts with `127.0.0.1` |
 | **Port** | `port` | 1-65535; empty means the driver's default (table below) |
 | **User** | `user` | the database login |
@@ -58,7 +58,8 @@ The terminal groups the fields under **Server**, **Workspace**, **Transport** an
 | **Client key** | `ssl_key` | its private key |
 | **SOCKS5 proxy** | `socks_proxy` | `host:port` of a SOCKS5 proxy for the database connection; ignored when an SSH tunnel is set |
 | **AWS IAM auth** | `iam_auth` | use an RDS IAM token instead of the password (PostgreSQL, MySQL, MariaDB). See [RDS IAM auth](../ssh-and-tls/#rds-iam-authentication) |
-| **Read only** | `read_only` | refuse every statement that changes data on this connection. PostgreSQL and MySQL enforce it on the server too |
+| **Read only** | `read_only` | refuse every statement that changes data on this connection. PostgreSQL and MySQL enforce it on the server too, and SQLite and DuckDB open the file read-only |
+| **Mask columns** | `mask` | columns whose values are hidden in everything read over this connection: `email`, `users.token`, `*.secret_*` (see [Audit log and column masking]({{< relref "/docs/safety/audit-and-masking" >}})) |
 | **Over SSH** / **SSH tunnel host** | `[connection.ssh]` | the terminal has an **Over SSH** checkbox; the web shows the other SSH fields once **SSH tunnel host** has a value |
 | **SSH host** | `ssh.host` | required when the tunnel is on (`ssh host is required when Over SSH is on`) |
 | **SSH port** | `ssh.port` | default 22 |

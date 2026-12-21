@@ -132,6 +132,8 @@ type pager struct {
 	n, calls int
 }
 
+func (p *pager) Caps() db.Capabilities { return db.Capabilities{} } // no dialect: the export pages by OFFSET
+
 func (p *pager) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 	return []db.Column{{Name: "id", PK: true}}, nil
 }

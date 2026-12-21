@@ -1,7 +1,7 @@
 // the CREATE templates the sidebar "+" menu opens in a query tab. shortcut: one template per dialect family; the user finishes the body.
 export type CreateKind = 'view' | 'matview' | 'function'
 
-const q = (dialect: string, id: string) => (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' ? '`' + id + '`' : '"' + id + '"')
+const q = (dialect: string, id: string) => (dialect === 'mssql' ? '[' + id + ']' : dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' || dialect === 'bigquery' ? '`' + id + '`' : '"' + id + '"')
 
 export function createTemplate(kind: CreateKind, dialect: string, schema = ''): string {
   const name = (schema ? q(dialect, schema) + '.' : '') + q(dialect, 'name')

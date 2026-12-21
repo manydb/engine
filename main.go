@@ -28,14 +28,20 @@ import (
 	"webtuidb/internal/web"
 
 	_ "webtuidb/internal/db/all"
+	_ "webtuidb/internal/db/bigquery"
 	_ "webtuidb/internal/db/cassandra"
 	_ "webtuidb/internal/db/clickhouse"
+	_ "webtuidb/internal/db/duckdb"
 	_ "webtuidb/internal/db/dynamodb"
 	_ "webtuidb/internal/db/mariadb"
 	_ "webtuidb/internal/db/mongo"
+	_ "webtuidb/internal/db/mssql"
 	_ "webtuidb/internal/db/mysql"
+	_ "webtuidb/internal/db/oracle"
 	_ "webtuidb/internal/db/postgres"
 	_ "webtuidb/internal/db/redis"
+	_ "webtuidb/internal/db/snowflake"
+	_ "webtuidb/internal/db/sqlite"
 )
 
 // Version is set at release time with -ldflags "-X main.Version=v1.2.3".
@@ -74,8 +80,14 @@ func run() error {
 	setPass := flag.Bool("set-passcode", false, "read a passcode twice and print the [security] passcode line for config.toml, then exit")
 	themeInst := flag.String("theme-install", "", "install a theme from a git `url`[@ref] into the themes folder and exit")
 	themeUpd := flag.Bool("theme-update", false, "git pull every installed theme and exit")
+	auditF := flag.Bool("audit", false, "print the audit log ([security] audit), oldest first, and exit")
+	auditFilter := flag.String("audit-filter", "", "with -audit: only entries whose connection, statement, user or error contains this `text`")
+	auditLast := flag.Int("audit-last", 200, "with -audit: how many of the newest entries to print (0 = all)")
+	notebookF := flag.String("notebook", "", "run a SQL `file` as a notebook on -notebook-connection, write the report and exit (statements that change data are not run)")
+	notebookConn := flag.String("notebook-connection", "", "with -notebook: the saved connection to run on")
+	notebookOut := flag.String("notebook-out", "", "with -notebook: the report `file` (.md for Markdown, anything else HTML; default: the notebook's name with .html)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: webtuidb [flags] [connection-name | URL]\n       webtuidb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb://\n\nflags:\n")
+		fmt.Fprintf(os.Stderr, "usage: webtuidb [flags] [connection-name | URL]\n       webtuidb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb://\n\nflags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -83,7 +95,7 @@ func run() error {
 		"frontend": *frontend, "mcp": *mcpStdio, "keys": *keys, "theme": *theme, "man": *man,
 		"completion": *completion != "", "mcp-config": *mcpConfig != "", "list-connections": *listConns, "version": *version,
 		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass,
-		"theme-install": *themeInst != "", "theme-update": *themeUpd,
+		"theme-install": *themeInst != "", "theme-update": *themeUpd, "audit": *auditF, "notebook": *notebookF != "",
 	}, flag.NArg()); err != nil {
 		return err
 	}
@@ -183,6 +195,9 @@ func run() error {
 		fmt.Print(ui.ThemeTOML(cfg.Theme))
 		return nil
 	}
+	if *auditF {
+		return printAudit(os.Stdout, cfg.Security, *auditFilter, *auditLast)
+	}
 	if *keys {
 		for _, c := range pluginConflicts {
 			fmt.Fprintln(os.Stderr, "webtuidb: plugin shortcut skipped:", c)
@@ -200,6 +215,9 @@ func run() error {
 			fmt.Println(c.Name)
 		}
 		return nil
+	}
+	if *notebookF != "" {
+		return runNotebook(cfg, conns, *notebookF, *notebookConn, *notebookOut)
 	}
 	data := config.DataDir()
 	connNames := make([]string, len(conns))
@@ -418,7 +436,7 @@ func checkModes(modes map[string]bool, nargs int) error {
 	}
 	slices.Sort(set)
 	if len(set) > 1 {
-		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --theme-install, --theme-update", strings.Join(set, " and "))
+		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
 	}
 	if len(set) == 1 && nargs > 0 {
 		return fmt.Errorf("%s takes no connection or URL argument", set[0])

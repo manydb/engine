@@ -174,3 +174,9 @@ The browser uses `POST /api/sessions/{sid}/import/preview` and `POST /api/sessio
 | `[web] notifications` | desktop notification when a browser import finishes while the page is hidden |
 
 See the [settings reference](../../configuration/settings-reference/).
+
+## Parquet
+
+A `.parquet` file is imported like CSV or JSON: the preview shows its columns and first rows, and columns are mapped the same way. Text is text, numbers are numbers, dates, times and timestamps arrive as ISO text, decimals as exact decimal text, UUIDs as text, and binary columns stay binary.
+
+Details and limits: only flat files are read; a file with a nested column (a list, struct or map) is refused with the column named. The file is read from its end, so an upload is spooled to a temporary file first. The text-encoding choice does not apply to it.

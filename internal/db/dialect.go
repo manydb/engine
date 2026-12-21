@@ -22,6 +22,37 @@ type Dialect struct {
 	BackslashEscapes bool
 	// Funcs: Contains / Has prefix render as contains(col, ?) / begins_with(col, ?) (PartiQL has no LIKE).
 	Funcs bool
+	// Page renders the row-limiting tail of a SELECT for engines without LIMIT/OFFSET (SQL Server, Oracle).
+	// ordered says whether the statement already ends in an ORDER BY. Nil = " LIMIT n [OFFSET m]".
+	Page func(limit, offset int, ordered bool) string
+	// LikeTail follows the pattern of a Contains / Has prefix / Has suffix filter: engines whose LIKE has no
+	// default escape character need " ESCAPE '\'" there, or an escaped % in the value would match anything.
+	LikeTail string
+	// LikeBrackets: [ opens a character class in LIKE patterns (SQL Server), so it is escaped as well.
+	LikeBrackets bool
+	// NoBool: there are no TRUE / FALSE literals; booleans display as 1 / 0 (SQL Server, Oracle).
+	NoBool bool
+	// NoDefaultKeyword: VALUES (DEFAULT) is a syntax error (SQLite): the column is left out instead.
+	NoDefaultKeyword bool
+	// NoDefaultValues: there is no INSERT ... DEFAULT VALUES (Oracle, Snowflake, BigQuery).
+	NoDefaultValues bool
+	// BareAlias: a derived table's alias is written without AS (Oracle).
+	BareAlias bool
+}
+
+// PageTail is the row-limiting clause for limit rows after offset.
+func (d Dialect) PageTail(limit, offset int, ordered bool) string {
+	if d.Page != nil {
+		return d.Page(limit, offset, ordered)
+	}
+	if limit <= 0 {
+		return ""
+	}
+	t := " LIMIT " + strconv.Itoa(limit)
+	if offset > 0 {
+		t += " OFFSET " + strconv.Itoa(offset)
+	}
+	return t
 }
 
 func quoteWith(q string) func(string) string {
@@ -46,10 +77,43 @@ var extraDialects = map[string]Dialect{}
 func RegisterDialect(d Dialect) { extraDialects[d.Name] = d }
 
 func init() {
+	esc := ` ESCAPE '\'`
 	RegisterDialect(Dialect{Name: "sqlite", Quote: quoteWith(`"`), Param: func(int) string { return "?" }, NowExpr: "CURRENT_TIMESTAMP",
-		CastText: func(e string) string { return "CAST(" + e + " AS TEXT)" }})
+		LikeTail: esc, NoDefaultKeyword: true, CastText: func(e string) string { return "CAST(" + e + " AS TEXT)" }})
 	RegisterDialect(Dialect{Name: "duckdb", Quote: quoteWith(`"`), Param: func(n int) string { return "$" + strconv.Itoa(n) }, ILike: true, NowExpr: "now()",
-		LikeCast: true, CastText: func(e string) string { return "CAST(" + e + " AS VARCHAR)" }})
+		LikeTail: esc, LikeCast: true, CastText: func(e string) string { return "CAST(" + e + " AS VARCHAR)" }})
+	// SQL Server: [name] quoting, @p1 parameters, OFFSET / FETCH paging (which needs an ORDER BY).
+	RegisterDialect(Dialect{Name: "mssql", Quote: func(s string) string { return "[" + strings.ReplaceAll(s, "]", "]]") + "]" },
+		Param: func(n int) string { return "@p" + strconv.Itoa(n) }, NowExpr: "SYSDATETIME()", LikeTail: esc, LikeBrackets: true, NoBool: true, LikeCast: true,
+		CastText: func(e string) string { return "CAST(" + e + " AS NVARCHAR(MAX))" },
+		Page: func(limit, offset int, ordered bool) string {
+			if limit <= 0 {
+				return ""
+			}
+			t := ""
+			if !ordered {
+				t = " ORDER BY (SELECT NULL)"
+			}
+			return t + " OFFSET " + strconv.Itoa(offset) + " ROWS FETCH NEXT " + strconv.Itoa(limit) + " ROWS ONLY"
+		}})
+	// Oracle 12c and later: :1 parameters, OFFSET / FETCH paging, no AS before a table alias.
+	RegisterDialect(Dialect{Name: "oracle", Quote: quoteWith(`"`), Param: func(n int) string { return ":" + strconv.Itoa(n) }, NowExpr: "SYSTIMESTAMP",
+		LikeTail: esc, NoBool: true, NoDefaultValues: true, BareAlias: true, LikeCast: true,
+		CastText: func(e string) string { return "TO_CHAR(" + e + ")" },
+		Page: func(limit, offset int, _ bool) string {
+			if limit <= 0 {
+				return ""
+			}
+			return " OFFSET " + strconv.Itoa(offset) + " ROWS FETCH NEXT " + strconv.Itoa(limit) + " ROWS ONLY"
+		}})
+	// Snowflake reads a backslash as an escape inside '...', so the ESCAPE character is spelled '\\'.
+	RegisterDialect(Dialect{Name: "snowflake", Quote: quoteWith(`"`), Param: func(int) string { return "?" }, ILike: true, NowExpr: "CURRENT_TIMESTAMP()",
+		LikeTail: ` ESCAPE '\\'`, BackslashEscapes: true, NoDefaultValues: true, LikeCast: true,
+		CastText: func(e string) string { return "TO_VARCHAR(" + e + ")" }})
+	// BigQuery: `name` quoting (a backslash escapes inside it), positional ? parameters; LIKE escapes with a backslash by itself.
+	RegisterDialect(Dialect{Name: "bigquery", Quote: func(s string) string { return "`" + strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(s) + "`" },
+		Param: func(int) string { return "?" }, NowExpr: "CURRENT_TIMESTAMP()", BackslashEscapes: true, NoDefaultValues: true, LikeCast: true,
+		CastText: func(e string) string { return "CAST(" + e + " AS STRING)" }})
 }
 
 func DialectFor(name string) (Dialect, bool) {
@@ -99,6 +163,12 @@ func (d Dialect) Literal(v any) string {
 	case []byte:
 		return fmt.Sprintf("'\\x%x'", x)
 	case bool:
+		if d.NoBool {
+			if x {
+				return "1"
+			}
+			return "0"
+		}
 		if x {
 			return "TRUE"
 		}

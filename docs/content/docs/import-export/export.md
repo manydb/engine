@@ -182,3 +182,9 @@ An empty token takes one neighbouring `-`, `_` or space with it, so `{tag}-{tabl
 | `[sidebar] load_system_schemas` | `false` | list system schemas in the several-tables picker |
 
 See the [settings reference](../../configuration/settings-reference/). The HTTP endpoint is `POST /api/sessions/{sid}/export` (`mode` `table`, `page` or `query`; `job: true` runs a table export in the background, fetched from `GET …/jobs/{id}/file`); see the [API](../../web-ui/api/).
+
+## Parquet
+
+**Parquet** is offered next to CSV, JSON, SQL and Excel. A Parquet file states each column's type before its first row, so the export types every column from the first 10,000 rows: whole numbers, doubles, booleans, timestamps (microseconds, UTC), binary, else text; every column is nullable and the column order is the result's. A column that mixes types becomes text.
+
+Details and limits: a value after the first 10,000 rows that does not fit its column's type (text in a column that looked numeric) stops the export with the column named; export that result as CSV or JSON. Two result columns with the same name need an alias. gzip is not offered: a Parquet file is compressed inside.

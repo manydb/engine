@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -46,7 +47,7 @@ func Operators(dialect string) []string {
 		return []string{"=", "<", ">", "<=", ">=", "IN", "LIKE"}
 	}
 	ops := []string{"=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "IS NULL", "IS NOT NULL", "BETWEEN", "NOT BETWEEN", "LIKE"}
-	if dialect == "postgres" {
+	if d, ok := DialectFor(dialect); ok && d.ILike {
 		ops = append(ops, "ILIKE")
 	}
 	return append(ops, "Contains", "Not contains", "Has prefix", "Has suffix")
@@ -54,6 +55,13 @@ func Operators(dialect string) []string {
 
 func likeEscape(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func (d Dialect) likeEscape(s string) string {
+	if d.LikeBrackets {
+		return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`, `[`, `\[`).Replace(s)
+	}
+	return likeEscape(s)
 }
 
 // splitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
@@ -221,13 +229,13 @@ func oneCondition(d Dialect, col string, f Filter, next func(any) string) (strin
 	case "LIKE", "ILIKE":
 		return col + " " + f.Op + " " + next(f.Value), nil
 	case "Contains":
-		return col + " " + like + " " + next("%"+likeEscape(f.Value)+"%"), nil
+		return col + " " + like + " " + next("%"+d.likeEscape(f.Value)+"%") + d.LikeTail, nil
 	case "Not contains":
-		return col + " NOT " + like + " " + next("%"+likeEscape(f.Value)+"%"), nil
+		return col + " NOT " + like + " " + next("%"+d.likeEscape(f.Value)+"%") + d.LikeTail, nil
 	case "Has prefix":
-		return col + " " + like + " " + next(likeEscape(f.Value)+"%"), nil
+		return col + " " + like + " " + next(d.likeEscape(f.Value)+"%") + d.LikeTail, nil
 	case "Has suffix":
-		return col + " " + like + " " + next("%"+likeEscape(f.Value)), nil
+		return col + " " + like + " " + next("%"+d.likeEscape(f.Value)) + d.LikeTail, nil
 	}
 	return "", fmt.Errorf("unknown filter operator %q", f.Op)
 }
@@ -248,6 +256,14 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 	if err != nil {
 		return "", nil, err
 	}
+	if q.Seek != nil && d.Name != "cql" {
+		after := d.Quote(q.Seek.Column) + " > " + strconv.FormatInt(q.Seek.After, 10)
+		if where != "" {
+			where = "(" + where + ") AND " + after // the filters may be joined by OR
+		} else {
+			where = after
+		}
+	}
 	if where != "" {
 		b.WriteString(" WHERE " + where)
 	}
@@ -267,12 +283,7 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 		}
 		b.WriteString(" ORDER BY " + strings.Join(o, ", "))
 	}
-	if q.Limit > 0 {
-		fmt.Fprintf(&b, " LIMIT %d", q.Limit)
-		if q.Offset > 0 {
-			fmt.Fprintf(&b, " OFFSET %d", q.Offset)
-		}
-	}
+	b.WriteString(d.PageTail(q.Limit, q.Offset, len(sort) > 0))
 	return b.String(), args, nil
 }
 

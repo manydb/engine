@@ -49,7 +49,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	switch req.Format {
-	case "csv", "json", "sql", "xlsx":
+	case "csv", "json", "sql", "xlsx", "parquet":
 	default:
 		return nil, bad("unknown export format %q", req.Format)
 	}
@@ -61,7 +61,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	}
 	sess := ss.o.Sess
 	o := export.Options{
-		Format: export.Format(req.Format), CSV: s.o.Cfg.CSV, Columns: req.Columns, Gzip: req.Gzip && req.Format != "xlsx",
+		Format: export.Format(req.Format), CSV: s.o.Cfg.CSV, Columns: req.Columns, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
 		Table: req.Ref.Name, Dialect: sess.Caps().Dialect, Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
 	}
 	if o.Table == "" {

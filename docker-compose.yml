@@ -71,3 +71,20 @@ services:
     ports: ["127.0.0.1:58000:8000"]
     # no AWS credentials are checked by DynamoDB Local: the tests use the dummy pair webtuidb/webtuidb in us-east-1
     healthcheck: {test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/8000'"], interval: 3s, timeout: 3s, retries: 30}
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment: {ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Webtuidb_1234"}
+    ports: ["127.0.0.1:51433:1433"]
+    # the tests log in as sa and create a throwaway database each (webtuidb_it_*), dropped when they end
+    healthcheck: {test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Webtuidb_1234 -Q 'SELECT 1' -b"], interval: 3s, timeout: 5s, retries: 60}
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    environment: {ORACLE_PASSWORD: webtuidb, APP_USER: webtuidb, APP_USER_PASSWORD: webtuidb}
+    ports: ["127.0.0.1:51521:1521"]
+    # service FREEPDB1, user webtuidb/webtuidb; the first start builds the database and takes a minute or two
+    healthcheck: {test: ["CMD", "healthcheck.sh"], interval: 5s, timeout: 10s, retries: 60}
+  bigquery:
+    image: ghcr.io/goccy/bigquery-emulator:latest
+    command: ["--project=webtuidb", "--dataset=main"]
+    ports: ["127.0.0.1:59050:9050"]
+    # an emulator: no credentials are checked, and nothing is kept when the container stops

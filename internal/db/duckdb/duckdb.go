@@ -1,0 +1,297 @@
+package duckdb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"webtuidb/internal/config"
+	"webtuidb/internal/db"
+	"webtuidb/internal/db/sqlbase"
+)
+
+func init() { db.Register(drv{}) }
+
+type drv struct{}
+
+func (drv) Name() string { return config.DuckDB }
+
+var dialect, _ = db.DialectFor("duckdb")
+
+var engine = &sqlbase.Engine{
+	Label: "DuckDB",
+	Caps: db.Capabilities{
+		Schemas: true, Indexes: true, ForeignKeys: true, Views: true, Sequences: true, Transactions: true,
+		Editor: "sql", Dialect: "duckdb", DatabaseNoun: "database", Explain: "duckdb",
+		Types: strings.Fields("INTEGER BIGINT SMALLINT TINYINT HUGEINT DOUBLE FLOAT DECIMAL(18,3) VARCHAR BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ INTERVAL UUID BLOB JSON INTEGER[] VARCHAR[]"),
+	},
+	Dialect:     dialect,
+	Schemas:     schemas,
+	Objects:     objects,
+	Columns:     columns,
+	Indexes:     indexes,
+	ForeignKeys: foreignKeys,
+	DDL:         ddl,
+	Estimate:    estimate,
+	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
+	DDLRules: sqlbase.DDLRules{
+		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
+		FixedConstraints: true,
+		NoIndexWhere:     true,
+		ModifyColumn: func(tbl string, old, new db.Column) ([]string, error) {
+			var out []string
+			col := "ALTER TABLE " + tbl + " ALTER COLUMN " + dialect.Quote(new.Name)
+			if !strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) {
+				out = append(out, col+" TYPE "+new.Type)
+			}
+			if old.Nullable != new.Nullable {
+				if new.Nullable {
+					out = append(out, col+" DROP NOT NULL")
+				} else {
+					out = append(out, col+" SET NOT NULL")
+				}
+			}
+			od, nd := strings.TrimSpace(old.Default), strings.TrimSpace(new.Default)
+			if od != nd {
+				if nd == "" {
+					out = append(out, col+" DROP DEFAULT")
+				} else {
+					out = append(out, col+" SET DEFAULT "+nd)
+				}
+			}
+			return out, nil
+		},
+	},
+}
+
+// Tool finds the duckdb command-line tool: the connection's tools.duckdb, else the PATH.
+func Tool(c config.Connection) (string, error) {
+	if p := strings.TrimSpace(c.Tools["duckdb"]); p != "" {
+		if _, err := os.Stat(p); err != nil {
+			return "", fmt.Errorf("tools.duckdb: %w", err)
+		}
+		return p, nil
+	}
+	p, err := exec.LookPath("duckdb")
+	if err != nil {
+		return "", fmt.Errorf("DuckDB connections run the duckdb command-line tool, which was not found on the PATH: install it (https://duckdb.org/docs/installation) or set the connection's tools.duckdb")
+	}
+	return p, nil
+}
+
+func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Session, error) {
+	path := strings.TrimSpace(c.Database)
+	switch {
+	case path == "":
+		return nil, fmt.Errorf("connection %q: database must be the path of the DuckDB file", c.Name)
+	case path == ":memory:":
+		return nil, fmt.Errorf("connection %q: an in-memory DuckDB database cannot be kept between statements; name a file", c.Name)
+	case path == "~" || strings.HasPrefix(path, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
+	}
+	if st, err := os.Stat(path); err == nil && st.IsDir() {
+		return nil, fmt.Errorf("%s is a folder, not a DuckDB file", path)
+	} else if err != nil && c.ReadOnly {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	} else if err != nil {
+		if _, derr := os.Stat(filepath.Dir(path)); derr != nil {
+			return nil, fmt.Errorf("open %s: the folder does not exist", path)
+		}
+	}
+	bin, err := Tool(c)
+	if err != nil {
+		return nil, err
+	}
+	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly}
+	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema()", nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 3 {
+		return nil, fmt.Errorf("open %s: %s did not answer like the duckdb tool", path, bin)
+	}
+	if len(c.Bootstrap) > 0 { // each call is its own process: only statements that change the file have an effect
+		if _, err := b.Run(ctx, sqlbase.Stmts(c.Bootstrap...), false); err != nil {
+			return nil, fmt.Errorf("bootstrap: %w", err)
+		}
+	}
+	r := res.Rows[0]
+	return sqlbase.Open(engine, c, b, "DuckDB "+sqlbase.Str(r[0]), sqlbase.Str(r[1]), sqlbase.Str(r[2])), nil
+}
+
+func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
+	res, err := s.Q(ctx, `SELECT schema_name FROM duckdb_schemas() WHERE database_name = current_database()
+		AND schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY schema_name`)
+	if err != nil {
+		return nil, fmt.Errorf("list schemas: %w", err)
+	}
+	out := make([]string, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = sqlbase.Str(r[0])
+	}
+	return out, nil
+}
+
+func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
+	res, err := s.Q(ctx, `SELECT table_name AS name, 'table' AS kind, estimated_size AS n FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
+		UNION ALL SELECT view_name, 'view', NULL FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
+		UNION ALL SELECT sequence_name, 'sequence', NULL FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1
+		ORDER BY 2, 1`, schema)
+	if err != nil {
+		return nil, fmt.Errorf("list objects: %w", err)
+	}
+	out := make([]db.Object, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: db.Kind(sqlbase.Str(r[1]))}}
+		if r[2] != nil {
+			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
+// names reads a LIST(VARCHAR) cell, which arrives as JSON text.
+func names(v any) []string {
+	var out []string
+	json.Unmarshal([]byte(sqlbase.Str(v)), &out)
+	return out
+}
+
+type constraint struct {
+	kind, name, refTable string
+	cols, refCols        []string
+}
+
+func constraints(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]constraint, error) {
+	res, err := s.Q(ctx, `SELECT constraint_type, constraint_name, constraint_column_names, referenced_table, referenced_column_names
+		FROM duckdb_constraints() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY constraint_index`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("constraints of %s: %w", ref.Name, err)
+	}
+	out := make([]constraint, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = constraint{kind: sqlbase.Str(r[0]), name: sqlbase.Str(r[1]), cols: names(r[2]), refTable: sqlbase.Str(r[3]), refCols: names(r[4])}
+	}
+	return out, nil
+}
+
+func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
+	res, err := s.Q(ctx, `SELECT column_name, data_type, is_nullable, column_default FROM duckdb_columns()
+		WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY column_index`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
+	}
+	cons, err := constraints(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	fks := fksOf(ref, cons)
+	out := make([]db.Column, len(res.Rows))
+	for i, r := range res.Rows {
+		c := db.Column{Name: sqlbase.Str(r[0]), Type: sqlbase.Str(r[1]), Nullable: sqlbase.Bool(r[2])}
+		if r[3] != nil {
+			c.Default, c.HasDef = sqlbase.Str(r[3]), true
+		}
+		for _, k := range cons {
+			if k.kind == "PRIMARY KEY" {
+				for _, n := range k.cols {
+					c.PK = c.PK || n == c.Name
+				}
+			}
+		}
+		for j := range fks {
+			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {
+				c.FK = &fks[j]
+			}
+		}
+		out[i] = c
+	}
+	return out, nil
+}
+
+func fksOf(ref db.ObjRef, cons []constraint) []db.ForeignKey {
+	var out []db.ForeignKey
+	for _, k := range cons {
+		if k.kind == "FOREIGN KEY" {
+			out = append(out, db.ForeignKey{Name: k.name, Columns: k.cols, RefSchema: ref.Schema, RefTable: k.refTable, RefColumns: k.refCols})
+		}
+	}
+	return out
+}
+
+func foreignKeys(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.ForeignKey, error) {
+	cons, err := constraints(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	return fksOf(ref, cons), nil
+}
+
+func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
+	cons, err := constraints(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	var out []db.Index
+	for _, k := range cons {
+		switch k.kind {
+		case "PRIMARY KEY":
+			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Primary: true, Algorithm: "art"})
+		case "UNIQUE":
+			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art"})
+		}
+	}
+	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+		WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY index_name`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
+	}
+	for _, r := range res.Rows {
+		ix := db.Index{Name: sqlbase.Str(r[0]), Unique: sqlbase.Bool(r[1]), Algorithm: "art"}
+		for _, e := range strings.Split(strings.Trim(sqlbase.Str(r[2]), "[]"), ",") { // "[n, t_id]"
+			if e = strings.TrimSpace(e); e != "" {
+				ix.Columns = append(ix.Columns, strings.Trim(e, `"`))
+			}
+		}
+		out = append(out, ix)
+	}
+	return out, nil
+}
+
+func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
+	res, err := s.Q(ctx, `SELECT sql FROM (
+		SELECT sql, 0 AS o FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2
+		UNION ALL SELECT sql, 0 FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND view_name = $2
+		UNION ALL SELECT sql, 0 FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1 AND sequence_name = $2
+		UNION ALL SELECT sql, 1 FROM duckdb_indexes() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2) ORDER BY o, sql`, ref.Schema, ref.Name)
+	if err != nil {
+		return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+	}
+	var parts []string
+	for _, r := range res.Rows {
+		if t := strings.TrimSpace(sqlbase.Str(r[0])); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("%s not found", ref.Name)
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {
+	res, err := s.Q(ctx, `SELECT estimated_size FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2`, ref.Schema, ref.Name)
+	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] == nil {
+		return 0, false
+	}
+	return sqlbase.Int(res.Rows[0][0]), true
+}

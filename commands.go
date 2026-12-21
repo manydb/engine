@@ -22,6 +22,8 @@ import (
 	"github.com/charmbracelet/x/term"
 
 	"webtuidb/internal/config"
+	"webtuidb/internal/guard"
+	"webtuidb/internal/ui"
 )
 
 const (
@@ -363,3 +365,85 @@ func themeUpdate(w io.Writer) error {
 	}
 	return nil
 }
+
+// printAudit writes the audit log as one tab-separated line per statement: time, front end, user, connection,
+// database, outcome, milliseconds, statement (line breaks folded to spaces).
+func printAudit(w io.Writer, sec config.Security, filter string, last int) error {
+	path := sec.AuditFile
+	if path == "" {
+		path = guard.DefaultPath()
+	}
+	entries, err := guard.Read(path, filter, last)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		if !sec.Audit {
+			fmt.Fprintln(os.Stderr, "webtuidb: the audit log is off; set [security] audit = true in config.toml")
+		} else {
+			fmt.Fprintln(os.Stderr, "webtuidb: no audit entries in", path)
+		}
+		return nil
+	}
+	for _, e := range entries {
+		outcome := "ok"
+		if !e.OK {
+			outcome = "ERROR " + strings.Join(strings.Fields(e.Error), " ")
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%dms\t%s\n", e.Time.Local().Format("2006-01-02 15:04:05"), e.UI, e.User, e.Connection, e.Database, outcome, e.Millis,
+			strings.Join(strings.Fields(e.Statement), " "))
+	}
+	return nil
+}
+
+// runNotebook is -notebook: it opens the named connection the way the front ends do (masks, the audit log and
+// read_only included), runs the file as a notebook and writes the report next to it or to out.
+func runNotebook(cfg config.Config, conns []config.Connection, file, connName, out string) error {
+	text, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(text)) == "" {
+		return fmt.Errorf("%s is empty", file)
+	}
+	if connName == "" {
+		return errors.New("-notebook needs -notebook-connection (a saved connection name; see -list-connections)")
+	}
+	var conn *config.Connection
+	for i := range conns {
+		if conns[i].Name == connName {
+			conn = &conns[i]
+		}
+	}
+	if conn == nil {
+		return fmt.Errorf("no connection named %q (see -list-connections)", connName)
+	}
+	if conn.Unusable != "" {
+		return fmt.Errorf("connection %q is unusable: %s", conn.Name, conn.Unusable)
+	}
+	if out == "" {
+		out = strings.TrimSuffix(file, filepath.Ext(file)) + ".html"
+	}
+	format := "html"
+	if ext := strings.ToLower(filepath.Ext(out)); ext == ".md" || ext == ".markdown" {
+		format = "markdown"
+	}
+	connect := ui.GuardConnect(notebookConnect, cfg.Security.Audit, cfg.Security.AuditFile, "notebook")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	o, err := connect(ctx, *conn)
+	if err != nil {
+		return err
+	}
+	defer o.Close()
+	title := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	report, cells := ui.NotebookReport(ctx, o.Sess, *conn, string(text), title, format)
+	if err := os.WriteFile(out, []byte(report), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "webtuidb: notebook report with %d cells written to %s\n", cells, out)
+	return nil
+}
+
+// notebookConnect is replaced in tests.
+var notebookConnect ui.ConnectFunc = ui.DefaultConnect

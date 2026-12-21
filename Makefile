@@ -1,4 +1,4 @@
-.PHONY: build test web-test up down smoke web release docker parity
+.PHONY: build test web-test web-e2e up down smoke web release docker parity
 # Build the web app into internal/web/dist, which the Go binary embeds (`make web build`).
 web:
 	cd web && npm ci && npm run build
@@ -10,8 +10,12 @@ test:
 # Web unit tests (pure TypeScript modules under web/tests, run by node --test).
 web-test:
 	cd web && npx tsc --noEmit -p . && node --test tests/*.test.mjs
+# Browser tests of the web UI (Playwright): the built binary serving the built app, against SQLite files it creates.
+# Needs `make web build` first and, once, `cd web && npx playwright install chromium`.
+web-e2e:
+	cd web && npx playwright test
 up:
-	docker compose up -d --wait postgres mysql clickhouse redis mongo mariadb cassandra dynamodb cockroach && docker compose run --rm redis-seed
+	docker compose up -d --wait postgres mysql clickhouse redis mongo mariadb cassandra dynamodb cockroach mssql oracle bigquery && docker compose run --rm redis-seed
 down:
 	docker compose down -v
 # Driver and end-to-end UI tests against the compose databases (needs `make up`).

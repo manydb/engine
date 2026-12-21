@@ -21,7 +21,10 @@ import (
 	"webtuidb/internal/db"
 )
 
-type Source string // "csv" | "json" | "sql"
+type Source string // "csv" | "json" | "sql" | "parquet"
+
+// Sources lists the import formats in the order the dialogs offer them.
+var Sources = []string{"csv", "json", "sql", "parquet"}
 
 type Options struct {
 	Source      Source
@@ -66,6 +69,8 @@ func open(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 		return openCSV(r, o)
 	case "json":
 		return openJSON(r)
+	case "parquet":
+		return openParquet(r)
 	}
 	return nil, nil, fmt.Errorf("unknown import source %q", o.Source)
 }
@@ -264,7 +269,7 @@ func Preview(r io.Reader, o Options, n int) (cols []string, rows [][]string, err
 // PreviewContext is Preview that stops when ctx is cancelled. An sql preview reads only as much of r as it needs
 // for n statements.
 func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []string, rows [][]string, err error) {
-	if r, err = decode(r, o.Encoding); err != nil {
+	if r, err = decodeFor(o.Source, r, o.Encoding); err != nil {
 		return nil, nil, err
 	}
 	o = defaults(o)
@@ -349,6 +354,8 @@ func cell(v any, o Options) any {
 		return x
 	case bool:
 		return x
+	case []byte: // a Parquet binary column: bound as bytes, not as text
+		return x
 	}
 	return text(v)
 }
@@ -362,7 +369,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			progress(p)
 		}
 	}()
-	if r, err = decode(r, o.Encoding); err != nil {
+	if r, err = decodeFor(o.Source, r, o.Encoding); err != nil {
 		return err
 	}
 	dialect := sess.Caps().Dialect
@@ -584,7 +591,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 // decode wraps r so the rest of the package sees UTF-8. A byte the chosen encoding cannot map would come out as
 // U+FFFD without an error (a UTF-8 file read as utf-16le becomes CJK-looking rows), so a replacement character the
 // source did not contain is an error.
-func decode(r io.Reader, name string) (io.Reader, error) {
+// decodeFor is decode for a source: a Parquet file is binary and has no text encoding to convert.
+func decodeFor(src Source, r io.Reader, name string) (io.Reader, error) {
+	if src == "parquet" {
+		return r, nil
+	}
 	switch strings.ToLower(name) {
 	case "", "utf-8", "utf8":
 		return r, nil

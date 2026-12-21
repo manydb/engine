@@ -9,7 +9,7 @@ import (
 
 func TestLegacyDriverLoadsAsUnusable(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "connections.toml")
-	os.WriteFile(p, []byte("[[connection]]\nname='old'\ndriver='sqlite'\ndatabase='/x.db'\n[[connection]]\nname='pg'\ndriver='postgres'\nhost='h'\n"), 0o600)
+	os.WriteFile(p, []byte("[[connection]]\nname='old'\ndriver='d1'\ndatabase='x'\n[[connection]]\nname='pg'\ndriver='postgres'\nhost='h'\n"), 0o600)
 	cs, err := LoadConnections(p)
 	if err != nil || len(cs) != 2 || cs[0].Unusable == "" || cs[1].Unusable != "" {
 		t.Fatalf("%v %+v", err, cs)

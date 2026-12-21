@@ -13,7 +13,11 @@ Download the archive for your platform (Linux, macOS, Windows; amd64 and arm64) 
 ## Homebrew
 
 ```bash
-brew install --HEAD outofmemry/tap/webtuidb
+brew install outofmemry/tap/webtuidb          # the latest release
+```
+
+```bash
+brew install --HEAD outofmemry/tap/webtuidb   # or build the dev branch (needs Go and Node, which brew installs)
 ```
 
 ## From source

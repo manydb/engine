@@ -17,6 +17,7 @@ import (
 	"webtuidb/internal/db"
 	"webtuidb/internal/keymap"
 	"webtuidb/internal/mcp"
+	"webtuidb/internal/schedule"
 	"webtuidb/internal/store"
 )
 
@@ -61,6 +62,8 @@ type App struct {
 	mcp       *mcp.Server                   // when [mcp] enabled
 	mcpErr    error                         // the listener could not start
 	pending   map[string]context.CancelFunc // connections being opened (by name): one attempt each, cancellable
+	sched     *schedule.Runner              // the [[schedule]] runner; nil = none configured
+	schedErr  error                         // why the configured schedules could not be used
 	mcpUI     chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
 	term      termState                     // focus, idle time and mouse state (layout.go)
 	panes     map[string]int                // pane sizes dragged with the mouse (state.json pane_sizes; layoutSized)
@@ -70,6 +73,7 @@ func NewApp(d *Deps) *App {
 	if d.Connect == nil {
 		d.Connect = DefaultConnect
 	}
+	d.Connect = GuardConnect(d.Connect, d.Cfg.Security.Audit, d.Cfg.Security.AuditFile, "tui")
 	copyCSV, autoPrettyJSON = d.Cfg.CSV, d.Cfg.Table.AutoPrettyJSON
 	var pluginConflicts []string
 	if pb := pluginBindings(); len(pb) > 0 { // plugin shortcuts are Global bindings "plugin:<name>"
@@ -87,6 +91,7 @@ func NewApp(d *Deps) *App {
 	askSecret = func(c config.Connection) (string, error) { return a.askSecret("Password", c.Name) }
 	a.welcome = newWelcome(a)
 	a.addSharedDirs()
+	a.startSchedules()
 	if d.Cfg.MCP.Enabled {
 		a.mcp = mcp.New(d.Cfg, d.Conns)
 		a.mcp.Approver = a.approve

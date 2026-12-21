@@ -28,8 +28,10 @@ export function formatRows(fmt: CopyFormat, cols: ResultCol[], rows: Cells, csv:
     case 'CSV': return rows.map((r) => csvLine(r, csv)).join(nl)
     case 'CSV with Header': return [csvLine(names, csv), ...rows.map((r) => csvLine(r, csv))].join(nl)
     case 'INSERT Statement': {
-      const q = (id: string) => (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' ? '`' + id.replace(/`/g, '``') + '`' : '"' + id.replace(/"/g, '""') + '"')
-      const bs = dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' // these read \ as an escape, like db.Bind
+      const q = (id: string) => (dialect === 'mssql' ? '[' + id.replace(/]/g, ']]') + ']'
+        : dialect === 'bigquery' ? '`' + id.replace(/\\/g, '\\\\').replace(/`/g, '\\`') + '`'
+        : dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' ? '`' + id.replace(/`/g, '``') + '`' : '"' + id.replace(/"/g, '""') + '"')
+      const bs = dialect === 'mysql' || dialect === 'mariadb' || dialect === 'clickhouse' || dialect === 'snowflake' || dialect === 'bigquery' // these read \ as an escape, like db.Bind
       const lit = (v: string | null) => (v === null ? 'NULL' : "'" + (bs ? v.replace(/\\/g, '\\\\') : v).replace(/'/g, "''") + "'")
       return rows.map((r) => `INSERT INTO ${q(table)} (${names.map(q).join(', ')}) VALUES (${r.map(lit).join(', ')});`).join('\n')
     }

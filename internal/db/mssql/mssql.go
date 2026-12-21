@@ -1,0 +1,240 @@
+// Package mssql is the SQL Server / Azure SQL driver (microsoft/go-mssqldb through database/sql).
+package mssql
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	gomssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
+
+	"webtuidb/internal/config"
+	"webtuidb/internal/db"
+	"webtuidb/internal/db/sqlbase"
+)
+
+func init() { db.Register(drv{}) }
+
+type drv struct{}
+
+func (drv) Name() string { return config.MSSQL }
+
+var dialect, _ = db.DialectFor("mssql")
+
+var q = dialect.Quote
+
+// n renders a Unicode string literal for the statements that take names as strings (sp_rename, OBJECT_ID).
+func n(s string) string { return "N'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+var dbStatement = regexp.MustCompile(`(?i)^\s*(CREATE|ALTER|DROP)\s+DATABASE\b`)
+
+var engine = &sqlbase.Engine{
+	Label: "SQL Server",
+	Caps: db.Capabilities{
+		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Sequences: true,
+		Transactions: true, ProcessList: true, RenameDB: true,
+		Editor: "sql", Dialect: "mssql", DatabaseNoun: "database", Explain: "none",
+		Types: strings.Fields("int bigint smallint tinyint bit decimal(18,2) money float real char(10) varchar(255) varchar(max) nchar(10) nvarchar(255) nvarchar(max) date time datetime datetime2 datetimeoffset uniqueidentifier binary(16) varbinary(max) xml"),
+	},
+	Dialect:     dialect,
+	Databases:   databases,
+	Use:         use,
+	Schemas:     schemas,
+	Objects:     objects,
+	Columns:     columns,
+	Indexes:     indexes,
+	Triggers:    triggers,
+	ForeignKeys: foreignKeys,
+	DDL:         ddl,
+	Estimate:    estimate,
+	Admin:       admin,
+	Processes:   processes,
+	Kill:        kill,
+	Autocommit:  dbStatement.MatchString,
+	Searchable: func(typ string) bool {
+		t := strings.ToLower(typ)
+		for _, p := range []string{"binary", "varbinary", "image", "timestamp", "rowversion", "geography", "geometry", "hierarchyid", "xml", "sql_variant"} {
+			if strings.HasPrefix(t, p) {
+				return false
+			}
+		}
+		return true
+	},
+	DDLRules: sqlbase.DDLRules{
+		AddColumn: "ADD",
+		RenameColumn: func(_ string, ref db.ObjRef, old, new string) string {
+			return "EXEC sp_rename " + n(dotted(ref)+"."+q(old)) + ", " + n(new) + ", N'COLUMN'"
+		},
+		RenameTable: func(_ string, ref db.ObjRef, newName string) string {
+			return "EXEC sp_rename " + n(dotted(ref)) + ", " + n(newName)
+		},
+		DropIndex:    func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
+		ModifyColumn: modifyColumn,
+		Clone: func(src, dst string, withData bool) []string {
+			t := "SELECT * INTO " + dst + " FROM " + src
+			if !withData {
+				t += " WHERE 1 = 0"
+			}
+			return []string{t}
+		},
+		SelectTop: func(tbl string) string { return "SELECT TOP 100 * FROM " + tbl },
+		ColumnSQL: func(c db.Column) string {
+			if strings.HasPrefix(c.Extra, "AS ") { // a computed column has no type, default or NULL clause of its own
+				return q(c.Name) + " " + c.Extra
+			}
+			return sqlbase.ColumnDef(q, c)
+		},
+	},
+}
+
+func dotted(ref db.ObjRef) string { return dialect.QualifiedName(ref) }
+
+// modifyColumn: type and NULL change together in ALTER COLUMN; a default is a named constraint, dropped by a
+// lookup (its name is generated) and added again.
+func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
+	var out []string
+	od, nd := strings.TrimSpace(old.Default), strings.TrimSpace(new.Default)
+	col := q(new.Name)
+	if od != nd && od != "" {
+		out = append(out, "DECLARE @c sysname = (SELECT dc.name FROM sys.default_constraints dc JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id"+
+			" WHERE dc.parent_object_id = OBJECT_ID("+n(tbl)+") AND c.name = "+n(new.Name)+"); IF @c IS NOT NULL BEGIN DECLARE @s nvarchar(max) = N'ALTER TABLE "+strings.ReplaceAll(tbl, "'", "''")+" DROP CONSTRAINT ' + QUOTENAME(@c); EXEC(@s); END")
+	}
+	if !strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) || old.Nullable != new.Nullable {
+		null := " NOT NULL"
+		if new.Nullable {
+			null = " NULL"
+		}
+		out = append(out, "ALTER TABLE "+tbl+" ALTER COLUMN "+col+" "+new.Type+null)
+	}
+	if od != nd && nd != "" {
+		out = append(out, "ALTER TABLE "+tbl+" ADD DEFAULT "+nd+" FOR "+col)
+	}
+	return out, nil
+}
+
+type dialer struct{ f db.DialFunc }
+
+func (d dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.f(ctx, network, addr)
+}
+
+// dsn builds the connection URL. ssl_mode maps to encrypt: "" / prefer encrypt the login only (the driver's
+// default), disable nothing, require everything without checking the certificate, verify-* everything and checked.
+func dsn(c config.Connection, database string) (string, error) {
+	qv := url.Values{}
+	if database != "" {
+		qv.Set("database", database)
+	}
+	qv.Set("app name", "webtuidb")
+	qv.Set("dial timeout", "10")
+	switch c.SSLMode {
+	case "", "prefer":
+		qv.Set("encrypt", "false")
+		qv.Set("TrustServerCertificate", "true")
+	case "disable":
+		qv.Set("encrypt", "disable")
+	case "require":
+		qv.Set("encrypt", "true")
+		qv.Set("TrustServerCertificate", "true")
+	case "verify-ca", "verify-full", "verify-identity":
+		qv.Set("encrypt", "true")
+		qv.Set("TrustServerCertificate", "false")
+		if c.SSLCA != "" {
+			qv.Set("certificate", c.SSLCA)
+		}
+	default:
+		return "", fmt.Errorf("unsupported ssl_mode %q for SQL Server", c.SSLMode)
+	}
+	if c.ReadOnly {
+		qv.Set("ApplicationIntent", "ReadOnly") // an availability group routes this to a read-only replica
+	}
+	for k, v := range c.Options { // e.g. instance, encrypt, connection timeout
+		qv.Set(k, v)
+	}
+	u := url.URL{Scheme: "sqlserver", Host: net.JoinHostPort(c.Host, strconv.Itoa(c.EffectivePort())), RawQuery: qv.Encode()}
+	if inst := c.Options["instance"]; inst != "" {
+		u.Path, u.Host = "/"+inst, c.Host
+		qv.Del("instance")
+		u.RawQuery = qv.Encode()
+	}
+	if c.User != "" {
+		u.User = url.UserPassword(c.User, c.Password)
+	}
+	return u.String(), nil
+}
+
+func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, database string) (*sql.DB, error) {
+	if strings.TrimSpace(c.Host) == "" {
+		return nil, fmt.Errorf("connection %q: host is empty", c.Name)
+	}
+	text, err := dsn(c, database)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := msdsn.Parse(text)
+	if err != nil {
+		return nil, fmt.Errorf("sql server config: %w", err)
+	}
+	conn := gomssql.NewConnectorConfig(cfg)
+	if dial != nil {
+		conn.Dialer = dialer{dial}
+	}
+	pool := sql.OpenDB(sqlbase.BootConnector{Connector: conn, Stmts: c.Bootstrap})
+	pool.SetMaxOpenConns(8)
+	pool.SetMaxIdleConns(8)
+	pool.SetConnMaxIdleTime(5 * time.Minute)
+	if err := pool.PingContext(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connect to %s: %w", net.JoinHostPort(c.Host, strconv.Itoa(c.EffectivePort())), err)
+	}
+	return pool, nil
+}
+
+var opts = sqlbase.SQLOptions{Normalize: normalize}
+
+func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
+	pool, err := openPool(ctx, c, dial, c.Database)
+	if err != nil {
+		return nil, err
+	}
+	var version, edition, cur, schema sql.NullString
+	if err := pool.QueryRowContext(ctx, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), DB_NAME(), SCHEMA_NAME()").
+		Scan(&version, &edition, &cur, &schema); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("read server version: %w", err)
+	}
+	info := "SQL Server " + version.String
+	if strings.Contains(edition.String, "Azure") {
+		info = "Azure SQL " + version.String
+	}
+	if schema.String == "" {
+		schema.String = "dbo"
+	}
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, opts), info, cur.String, schema.String)
+	sqlbase.Base(s).Dial = dial
+	return s, nil
+}
+
+// normalize: decimals and money arrive as text bytes, a uniqueidentifier as 16 bytes in SQL Server's mixed
+// byte order.
+func normalize(v any, typ string) any {
+	if b, ok := v.([]byte); ok {
+		switch typ {
+		case "DECIMAL", "NUMERIC", "MONEY", "SMALLMONEY":
+			return string(b)
+		case "UNIQUEIDENTIFIER":
+			if len(b) == 16 {
+				return fmt.Sprintf("%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%X", b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10:])
+			}
+		}
+		return b
+	}
+	return sqlbase.Widen(v)
+}

@@ -1,0 +1,188 @@
+package ui
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"webtuidb/internal/config"
+	"webtuidb/internal/guard"
+	"webtuidb/internal/schedule"
+)
+
+func TestExtrasSchedulesDialog(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("schedules")
+	h.want("No schedules yet")
+	h.want(`connection = "shop"`)
+	h.press("esc")
+
+	bad := newHarness(t, func(_ *config.Connection, c *config.Config) {
+		c.Schedules = []config.Schedule{{Name: "x", Connection: "missing", Query: "SELECT 1", Every: "1m"}}
+	})
+	bad.connect()
+	bad.run("schedules")
+	bad.want("not valid")
+	bad.want(`unknown connection "missing"`)
+
+	h = newHarness(t, func(_ *config.Connection, c *config.Config) {
+		c.Schedules = []config.Schedule{
+			{Name: "count", Connection: "shop", Query: "select count(*) from customers", Every: "1m", Alert: "rows > 0"},
+			{Name: "writer", Connection: "shop", Query: "delete from customers", Every: "1m"}}
+	})
+	h.a.d.NoTimers = true
+	if h.a.sched == nil {
+		t.Fatal("the runner was not built")
+	}
+	h.a.sched.Stop() // the harness started the timers before NoTimers was set: the test drives every run itself
+	h.connect()
+	h.run("schedules")
+	h.want("Scheduled queries")
+	h.want("1  count   · not run yet")
+	h.want("on shop every 1m0s, alert when rows > 0")
+	h.want("2  writer")
+	h.want("run count now")
+	before := len(h.fake.execs)
+	h.press("1")
+	if len(h.fake.execs) != before+1 || !strings.Contains(h.fake.execs[len(h.fake.execs)-1], "count(*)") {
+		t.Fatalf("the schedule's query did not run: %v", h.fake.execs[before:])
+	}
+	st := h.a.sched.Status()
+	if st[0].Last == nil || st[0].Last.Error != "" {
+		t.Fatalf("status %+v", st[0].Last)
+	}
+	h.press("esc")
+	h.run("schedules") // running a schedule closes the dialog: its state is stale by then
+	h.want("▲ ALERT since")
+	h.press("2")
+	if l := h.a.sched.Status()[1].Last; l == nil || !strings.Contains(l.Error, "only reads") {
+		t.Fatalf("a schedule that writes: %+v", l)
+	}
+	for _, x := range h.fake.execs {
+		if strings.Contains(x, "delete from customers") {
+			t.Fatal("a scheduled write reached the engine")
+		}
+	}
+	h.press("esc")
+	h.run("schedules")
+	h.want("last run")
+	h.want("failed: the query changes data")
+}
+
+func TestExtrasScheduleLines(t *testing.T) {
+	now := time.Now()
+	list := []schedule.Status{
+		{Spec: schedule.Spec{Name: "a\x1b[31m", Connection: "c", Query: "SELECT\n1", Every: time.Minute}, Last: &schedule.Run{Time: now, Rows: 2, Value: "v\x1b]0;x\x07"}},
+		{Spec: schedule.Spec{Name: "b", Connection: "c", Query: "q", Every: time.Hour, Rule: schedule.Rule{Subject: "value", Text: "> 0"}}, Last: &schedule.Run{Time: now, Alert: true}, Since: now},
+		{Spec: schedule.Spec{Name: "c", Connection: "c", Query: "q", Every: time.Hour}, Running: true},
+		{Spec: schedule.Spec{Name: "d", Connection: "c", Query: "q", Every: time.Hour}, Last: &schedule.Run{Time: now, Error: "boom\nline2"}},
+	}
+	text := strings.Join(scheduleLines(list, false), "\n")
+	for _, want := range []string{"Another webtuidb is running the schedules", "✓ ok", "▲ ALERT since", "… running", "✗ error", "failed: boom⏎line2", "alert when > 0", "2 rows, value v"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.ContainsRune(text, '\x1b') || strings.ContainsRune(text, '\x07') {
+		t.Error("an escape sequence from a schedule name or a database value reached the terminal")
+	}
+	if got := scheduleLines(nil, true); len(got) != 0 {
+		t.Errorf("no schedules, leader: %q", got)
+	}
+}
+
+func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("audit_log")
+	h.want("the audit log is off")
+
+	path := filepath.Join(t.TempDir(), "audit.log")
+	h = newHarness(t, func(c *config.Connection, cfg *config.Config) {
+		cfg.Security.Audit, cfg.Security.AuditFile = true, path
+		c.Mask = []string{"email"}
+	})
+	// the harness swaps in its own Connect after NewApp; guard it the way NewApp guards the real one
+	h.a.d.Connect = GuardConnect(h.a.d.Connect, true, path, "tui")
+	h.press("enter")
+	if h.a.ws() == nil {
+		t.Fatalf("no workspace:\n%s", h.screen())
+	}
+	h.press("enter") // open the customers table
+	h.want(guard.Masked)
+	h.wantNot("ann@x.io")
+	h.run("audit_log")
+	h.want("Audit log: shop")
+	h.want("no statements logged yet")
+	h.press("esc")
+	guard.Open(path).Write(guard.Entry{UI: "web", Connection: "other", Statement: "DROP\x1b[2J TABLE x", OK: false, Error: "denied"})
+	guard.Open(path).Write(guard.Entry{UI: "tui", Connection: "shop", Statement: "UPDATE customers\nSET a = 1", OK: true})
+	h.run("audit_log")
+	h.want("UPDATE customers⏎SET a = 1")
+	h.wantNot("DROP")
+	h.want("all connections")
+	h.press("a")
+	h.want("Audit log: all connections")
+	h.want("✗ denied")
+	if strings.Contains(h.screen(), "\x1b[2J") {
+		t.Error("an escape sequence from a logged statement reached the terminal")
+	}
+}
+
+func TestExtrasNotebook(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.press("enter") // a table tab is active
+	h.run("notebook")
+	h.want("open a SQL editor tab first")
+	h.run("new_query_tab")
+	h.run("notebook")
+	h.want("the editor is empty")
+	q := h.queryTab()
+	q.ed.SetText("-- name: Customers\n-- everyone we know\nselect * from customers;\n\ndelete from customers;")
+	h.run("notebook")
+	h.want("Save a notebook report")
+	out := filepath.Join(t.TempDir(), "report.html")
+	setField(t, h, "path", out)
+	setField(t, h, "title", "Q1 <b>")
+	h.press("enter")
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("no report: %v\n%s", err, h.screen())
+	}
+	html := string(raw)
+	for _, want := range []string{"<title>Q1 &lt;b&gt;</title>", "<h4>Customers</h4>", "everyone we know", "this statement changes data", "shop"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	for _, x := range h.fake.execs {
+		if strings.Contains(x, "delete from customers") {
+			t.Fatal("the notebook ran a statement that changes data")
+		}
+	}
+	h.want("notebook report with 2 cells saved")
+	// Markdown: the default file name follows the format, and an existing file asks before it is overwritten
+	h.run("notebook")
+	md := filepath.Join(filepath.Dir(out), "n.html")
+	setField(t, h, "path", md)
+	setChoice(t, h, "format", "markdown")
+	h.press("enter")
+	if raw, err := os.ReadFile(strings.TrimSuffix(md, ".html") + ".md"); err != nil || !strings.Contains(string(raw), "```sql\nselect * from customers\n```") {
+		t.Errorf("markdown report: %v %s", err, raw)
+	}
+	h.run("notebook")
+	setField(t, h, "path", out)
+	h.press("enter")
+	h.want("Overwrite")
+	// both front ends and the command line render through the same function
+	rep, n := NotebookReport(context.Background(), h.fake, config.Connection{Name: "c"}, "select 1", "T", "md")
+	if n != 1 || !strings.HasPrefix(rep, "# T\n") {
+		t.Errorf("NotebookReport: %d %q", n, rep)
+	}
+}

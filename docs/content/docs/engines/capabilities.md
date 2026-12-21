@@ -8,6 +8,8 @@ webtuidb runs one engine for both front ends, so a feature works the same in the
 
 Thirteen drivers are compiled in. Eight talk to their own server. Five are *profiles*: the PostgreSQL or MySQL driver under another name. Four of them switch some capabilities off (see [Profile drivers](../profiles/)); CockroachDB keeps all of them (see [CockroachDB](../cockroachdb/)).
 
+Six more engines were added after this matrix was drawn up and have a page each, with what works and what does not: [SQLite](../sqlite/), [DuckDB](../duckdb/), [SQL Server](../sqlserver/), [Oracle](../oracle/), [Snowflake](../snowflake/) and [BigQuery](../bigquery/). They share one session implementation (`internal/db/sqlbase`), so browsing, editing, the structure editor and safe mode behave alike on them; the tables below cover the thirteen original drivers.
+
 ## Data and objects
 
 ✓ supported · – not offered · notes in brackets.

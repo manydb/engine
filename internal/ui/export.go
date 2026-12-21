@@ -67,7 +67,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		if v["hidden"] == "true" { // hidden in the grid is not "left out of the file" unless the user says so
 			ecols = nil
 		}
-		return export.Options{Format: f, CSV: csv, Columns: ecols, Gzip: v["gzip"] == "true" && f != "xlsx", Table: name, Dialect: w.caps.Dialect,
+		return export.Options{Format: f, CSV: csv, Columns: ecols, Gzip: v["gzip"] == "true" && !export.Binary(f), Table: name, Dialect: w.caps.Dialect,
 			NoHeader: f == "csv" && v["header"] == "false", NullAs: nullAs,
 			Structure: v["structure"] == "true" && f == "sql", Drop: v["drop"] == "true" && f == "sql"}
 	}
@@ -78,12 +78,12 @@ func (w *Workspace) exportAction() tea.Cmd {
 		lb = "CRLF"
 	}
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: []string{"csv", "json", "sql", "xlsx"}, Value: "csv"},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: "csv"},
 		{Key: "header", Label: "Header row", Kind: fBool, Value: fmt.Sprint(cfg.Export.Header), Show: isCSV},
 		{Key: "null_as", Label: "NULL written as", Kind: fText, Value: cfg.CSV.NullAs, Show: isCSV},
 		{Key: "line_break", Label: "Line breaks", Kind: fChoice, Options: []string{"LF", "CRLF"}, Value: lb, Show: isCSV},
 		{Kind: fLabel, Value: "⚠ " + export.CheckCSV(cfg.CSV), Show: func(v map[string]string) bool { return isCSV(v) && export.CheckCSV(cfg.CSV) != "" }},
-		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] != "xlsx" }},
+		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
 	}
 	if ref != nil {
 		fields = append(fields,
@@ -238,9 +238,9 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 	cfg := w.a.d.Cfg
 	auto := w.exportName(name, format)
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: []string{"csv", "json", "sql", "xlsx"}, Value: format},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: format},
 		{Key: "header", Label: "Header row", Kind: fBool, Value: fmt.Sprint(cfg.Export.Header), Show: func(v map[string]string) bool { return v["format"] == "csv" }},
-		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] != "xlsx" }},
+		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
 		{Key: "path", Label: "File", Kind: fText, Value: auto},
 	}
 	if res.Truncated || len(res.Rows) >= boardExportLimit { // the panel's rows are read in memory: the file would be partial
@@ -248,7 +248,7 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 	}
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
 		fm := export.Format(v["format"])
-		o := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && fm != "xlsx", Table: name, Dialect: w.caps.Dialect,
+		o := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Table: name, Dialect: w.caps.Dialect,
 			NoHeader: fm == "csv" && v["header"] == "false"}
 		path := w.expandPath(strings.TrimSpace(v["path"]), name)
 		return w.a.ifFree(func() tea.Cmd { return w.runExport(path, o, nil, db.FilterSet{}, res) }, path)

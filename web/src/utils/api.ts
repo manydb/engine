@@ -155,7 +155,7 @@ export type Connection = {
   Database?: string; Tag?: string; Color?: string; SafeMode?: string; Group?: string; SSLMode?: string; Encoding?: string
   SSLCA?: string; SSLCert?: string; SSLKey?: string; SocksProxy?: string; IAMAuth?: boolean; Bootstrap?: string[] | null
   Options?: Record<string, string>; SSH?: SSH | null
-  ReadOnly?: boolean; Source?: string; Open?: OpenTarget | null; Tools?: Record<string, string>
+  ReadOnly?: boolean; Mask?: string[]; Source?: string; Open?: OpenTarget | null; Tools?: Record<string, string>
   lastConnected?: string // RFC3339, or "" when never connected (GET /connections only)
 }
 export type OpenTarget = { Schema: string; Table: string; Column: string; Operation: string; Value: string; Condition: string }
@@ -191,7 +191,7 @@ export type Meta = {
   security?: { passcode: boolean; lockAfterMins: number }
   themes?: string[]; version?: string; passwordCmdPresets?: { name: string; command: string; note: string }[]
   keymap: import('./keys').Keymap
-  fileBased?: string[]; queriesDir?: string; tags?: { name: string; color: string }[]
+  fileBased?: string[]; defaultPorts?: Record<string, number>; queriesDir?: string; tags?: { name: string; color: string }[]
   mcp?: { enabled: boolean; listen: string; tls: boolean }; export?: { filename: string }; ai?: { provider: string; model: string; providers?: string[] }; csvWarning?: string
   login?: boolean; secure?: boolean
   pluginConflicts?: string[]

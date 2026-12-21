@@ -65,7 +65,7 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		format = "xlsx"
 	}
 	switch format {
-	case "csv", "json", "sql", "xlsx":
+	case "csv", "json", "sql", "xlsx", "parquet":
 	default:
 		return nil, bad("unknown export format %q", format)
 	}

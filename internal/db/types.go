@@ -160,6 +160,27 @@ type RowQuery struct {
 	Limit   int
 	Offset  int
 	Key     []string // primary key columns in key order; with no Sort the rows are ordered by them so pages are stable
+	// Seek reads the page after a key value instead of skipping Offset rows, which makes walking a whole table
+	// linear: OFFSET n re-reads the n rows before it on every page. Only the engines CanSeek names honour it, and
+	// only with rows sorted by that one column ascending.
+	Seek *Seek
+}
+
+// Seek is "rows whose Column is greater than After". Column is a single integer key.
+type Seek struct {
+	Column string
+	After  int64
+}
+
+// CanSeek reports whether an engine's Rows honours RowQuery.Seek: the SQL engines that build their SELECT with
+// BuildSelect. CQL is left out (a range on a partition key is not allowed there), and so are the document and
+// key-value engines.
+func CanSeek(dialect string) bool {
+	switch dialect {
+	case "postgres", "mysql", "sqlite", "duckdb", "clickhouse", "mssql", "oracle", "snowflake", "bigquery":
+		return true
+	}
+	return false
 }
 
 type Count struct {

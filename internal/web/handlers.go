@@ -17,7 +17,7 @@ import (
 	"webtuidb/internal/store"
 )
 
-var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "cql", "partiql"}
+var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql"}
 
 // ---- meta and connections ---------------------------------------------------------
 

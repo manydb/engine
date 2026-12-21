@@ -4,7 +4,7 @@
     <p>
         One database client for the terminal and the browser.
         <br>
-        PostgreSQL, MySQL, MariaDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB, driven by tmux-style keys.
+        PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB, driven by tmux-style keys.
     </p>
     <a href="https://outofmemry.github.io/webtuidb/docs/">Documentation</a>
     ·
@@ -31,7 +31,11 @@ webtuidb starts in the terminal. Add `--frontend` and the same engine serves a b
 ### Option 1: Homebrew
 
 ```bash
-brew install --HEAD outofmemry/tap/webtuidb
+brew install outofmemry/tap/webtuidb          # the latest release
+```
+
+```bash
+brew install --HEAD outofmemry/tap/webtuidb   # or build the dev branch (needs Go and Node, which brew installs)
 ```
 
 ### Option 2: a release binary
@@ -70,12 +74,13 @@ webtuidb --mcp              # the MCP server over stdio
 Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `Ctrl+d ?` for the keys of the pane you are in. Start with [your first connection](https://outofmemry.github.io/webtuidb/docs/getting-started/first-connection/).
 
 ## What it does
-- **Eight engines, one interface.** PostgreSQL, MySQL, MariaDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB. CockroachDB, Redshift, Greenplum and Vertica run on the PostgreSQL driver and SingleStore on MySQL's.
+- **Fourteen engines, one interface.** PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB. CockroachDB, Redshift, Greenplum and Vertica run on the PostgreSQL driver and SingleStore on MySQL's. SQLite needs no server at all: `webtuidb sqlite:///path/to/file.db`.
 - **Edits wait for you.** Changes to cells and rows are kept as pending changes. You can preview the exact SQL, commit it, or discard it.
 - **Safe mode per connection.** Alert modes show you the statements and ask before running them. Safe modes ask for the database password.
+- **Audit log, masking, read-only.** Log every statement that reaches a server, hide sensitive columns on a connection (for agents too), or refuse writes on it altogether.
 - **The terminal and the browser stay in step.** Both UIs have the same actions, menus, key bindings and settings, and CI checks that they match.
 - **Keys you can rebind.** The prefix and every prefixed action can be changed in `~/.config/webtuidb/config.toml`, the way tmux bindings are.
-- **Tools beyond the grid.** A SQL editor with charts and EXPLAIN, a structure editor, an ER diagram, schema and data diff, import, export, backup and restore, a process list, metrics boards, an AI assistant and plugins.
+- **Tools beyond the grid.** A SQL editor with charts and EXPLAIN, a structure editor, an ER diagram, schema and data diff, import and export (CSV, JSON, SQL, Excel, Parquet), backup and restore, a process list, metrics boards, scheduled queries with alerts, notebook reports, an AI assistant and plugins.
 - **Every Ghostty theme.** All 1,200+ of Ghostty's themes, in both UIs: set `[theme] name = "Catppuccin Mocha"`, or pick one in settings.
 - **For your agent.** `webtuidb --mcp` lets Claude Code, Codex, Cursor or VS Code work with your connections, and each connection's safe mode still applies. `webtuidb -mcp-config claude-code` prints the entry for your client.
 

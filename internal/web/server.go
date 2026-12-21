@@ -73,6 +73,7 @@ type Server struct {
 	live      *config.Config // see cfg()
 	pass      passFails
 	unlocked  atomic.Bool // with [security] passcode set the API answers only once the passcode was entered (passcode.go)
+	sched     scheduler
 	chatOnce  sync.Once
 	chatStore *store.Chats // the default under the data dir, made on first use (chats())
 }
@@ -81,6 +82,7 @@ func New(o Options) *Server {
 	if o.Connect == nil {
 		o.Connect = ui.DefaultConnect
 	}
+	o.Connect = ui.GuardConnect(o.Connect, o.Cfg.Security.Audit, o.Cfg.Security.AuditFile, "web")
 	if o.Secure && o.Token == "" {
 		o.Token = randID(16)
 	}
@@ -165,6 +167,7 @@ func Run(o Options) error {
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 20}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	s.StartSchedules(ctx) // the [[schedule]] queries run for as long as the server does
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
@@ -476,6 +479,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET "+sp+"/jobs/{jid}/file", s.api(s.withSession(s.jobFile)))
 	m.HandleFunc("DELETE "+sp+"/jobs/{jid}", s.api(s.withSession(s.jobStop)))
 	m.HandleFunc("GET "+sp+"/processes", s.api(s.withSession(s.processes)))
+	m.HandleFunc("POST "+sp+"/notebook", s.api(s.withSession(s.notebookReport)))
 	m.HandleFunc("POST "+sp+"/processes/kill", s.api(s.withSession(s.killProcess)))
 	m.HandleFunc("GET "+sp+"/users", s.api(s.withSession(s.users)))
 	m.HandleFunc("POST "+sp+"/users/plan", s.api(s.withSession(s.usersPlan)))
@@ -521,6 +525,9 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/assistant/models", s.api(s.assistantModels))
 	m.HandleFunc("GET /api/plugins", s.api(s.plugins))
 	m.HandleFunc("GET /api/mcp/log", s.api(s.mcpLog))
+	m.HandleFunc("GET /api/schedules", s.api(s.listSchedules))
+	m.HandleFunc("POST /api/schedules/run", s.api(s.runSchedule))
+	m.HandleFunc("GET /api/audit", s.api(s.auditLog))
 	m.HandleFunc("GET /api/mcp/clients", s.api(s.mcpClients))
 	m.HandleFunc("GET /api/mcp/approvals", s.api(func(*http.Request) (any, error) { return s.ap.list(), nil }))
 	m.HandleFunc("POST /api/mcp/approvals/{id}", s.api(s.answerApproval))

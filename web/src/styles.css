@@ -2,35 +2,37 @@
 @import '@fontsource-variable/martian-mono/wdth.css';
 @import 'tailwindcss';
 
-/* Tailwind entry point. Components carry utility classes; this file only holds the palette (the
+/* The two dim inks are text colours, not decoration: NULL markers, row numbers, hints and SQL comments are set in
+   them, so both keep about 4.5:1 against the canvas and the panel in either theme (ink-3 leans blue, ink-2 neutral).
+   Tailwind entry point. Components carry utility classes; this file only holds the palette (the
    terminal UI's Tokyo-Night colours), element defaults, and the few shared utilities below.
    The connection's own colour is the only accent: the workspace sets --accent inline. */
 :root, [data-theme='dark'] {
   --canvas: #16161e; --panel: #1a1b26; --raised: #24283b; --rule: #2a2f45; --rule-2: #3b4261;
-  --ink: #c0caf5; --ink-2: #7f8796; --ink-3: #565f89;
+  --ink: #c0caf5; --ink-2: #8c94a8; --ink-3: #7780a6;
   --edit: #e0af68; --del: #f7768e; --new: #9ece6a;
   --accent: #7aa2f7; --on-accent: #1a1b26;
-  --syn-keyword: #bb9af7; --syn-string: #9ece6a; --syn-number: #ff9e64; --syn-comment: #565f89; --syn-fn: #7dcfff; --syn-type: #2ac3de;
+  --syn-keyword: #bb9af7; --syn-string: #9ece6a; --syn-number: #ff9e64; --syn-comment: #7780a6; --syn-fn: #7dcfff; --syn-type: #2ac3de;
   --backdrop: rgba(0, 0, 0, .6); --shadow: 0 20px 60px rgba(0, 0, 0, .55);
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) {
     --canvas: #eceff8; --panel: #f6f7fc; --raised: #dfe3f0; --rule: #cfd4e6; --rule-2: #b8bdd1;
-    --ink: #2c3250; --ink-2: #6c7086; --ink-3: #8a8fa8;
+    --ink: #2c3250; --ink-2: #5a5f76; --ink-3: #6b7088;
     --edit: #a8680a; --del: #c4264a; --new: #3a7d0a;
     --accent: #2e5cb8; --on-accent: #ffffff;
-    --syn-keyword: #7847bd; --syn-string: #3a7d0a; --syn-number: #b15c00; --syn-comment: #8a8fa8; --syn-fn: #006a83; --syn-type: #0f7b8c;
+    --syn-keyword: #7847bd; --syn-string: #3a7d0a; --syn-number: #b15c00; --syn-comment: #6b7088; --syn-fn: #006a83; --syn-type: #0f7b8c;
     --backdrop: rgba(30, 34, 50, .4); --shadow: 0 20px 60px rgba(30, 34, 50, .25);
     color-scheme: light;
   }
 }
 [data-theme='light'] {
   --canvas: #eceff8; --panel: #f6f7fc; --raised: #dfe3f0; --rule: #cfd4e6; --rule-2: #b8bdd1;
-  --ink: #2c3250; --ink-2: #6c7086; --ink-3: #8a8fa8;
+  --ink: #2c3250; --ink-2: #5a5f76; --ink-3: #6b7088;
   --edit: #a8680a; --del: #c4264a; --new: #3a7d0a;
   --accent: #2e5cb8; --on-accent: #ffffff;
-  --syn-keyword: #7847bd; --syn-string: #3a7d0a; --syn-number: #b15c00; --syn-comment: #8a8fa8; --syn-fn: #006a83; --syn-type: #0f7b8c;
+  --syn-keyword: #7847bd; --syn-string: #3a7d0a; --syn-number: #b15c00; --syn-comment: #6b7088; --syn-fn: #006a83; --syn-type: #0f7b8c;
   --backdrop: rgba(30, 34, 50, .4); --shadow: 0 20px 60px rgba(30, 34, 50, .25);
   color-scheme: light;
 }

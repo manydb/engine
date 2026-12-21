@@ -20,7 +20,13 @@ import (
 	"webtuidb/internal/db"
 )
 
-type Format string // "csv" | "json" | "sql" | "xlsx"
+type Format string // "csv" | "json" | "sql" | "xlsx" | "parquet"
+
+// Formats lists the export formats in the order the dialogs offer them.
+var Formats = []string{"csv", "json", "sql", "xlsx", "parquet"}
+
+// Binary reports a format that is a container of its own (and compressed inside): gzip on top is not offered.
+func Binary(f Format) bool { return f == "xlsx" || f == "parquet" }
 
 type Options struct {
 	Format    Format
@@ -44,7 +50,7 @@ const pageSize = 1000
 
 // Ext returns the file extension for o ("csv", "csv.gz", "json", "sql", "xlsx").
 func Ext(o Options) string {
-	if o.Gzip && o.Format != "xlsx" {
+	if o.Gzip && !Binary(o.Format) {
 		return string(o.Format) + ".gz"
 	}
 	return string(o.Format)
@@ -92,14 +98,32 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			sort = append(sort, db.Sort{Column: c.Name})
 		}
 	}
+	// A table with one integer key is walked by key (each page starts after the last key read) instead of by
+	// OFFSET, which re-reads every earlier row on each page: a million rows took 1000 ever-slower pages.
+	seekCol := ""
+	if len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
+		seekCol = sort[0].Column
+	}
 	var n int64
+	var seek *db.Seek
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: filters, Sort: sort, Columns: o.Columns, Limit: pageSize, Offset: int(n)})
+		q := db.RowQuery{ObjRef: ref, Filters: filters, Sort: sort, Columns: o.Columns, Limit: pageSize, Offset: int(n)}
+		if seek != nil {
+			q.Offset, q.Seek = 0, seek
+		}
+		res, err := sess.Rows(ctx, q)
 		if err != nil {
 			return err
+		}
+		last, ok := lastKey(res, seekCol)
+		if seek != nil && len(res.Rows) > 0 {
+			if first, _ := keyAt(res, seekCol, 0); first <= seek.After { // the engine ignored Seek: go on by OFFSET
+				seek, seekCol = nil, ""
+				continue
+			}
 		}
 		if err := s.add(res); err != nil {
 			return err
@@ -111,7 +135,58 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		if len(res.Rows) < pageSize {
 			return s.finish()
 		}
+		if seek = nil; ok { // a key that is not an integer (masked, text, NULL) falls back to OFFSET for the next page
+			seek = &db.Seek{Column: seekCol, After: last}
+		}
 	}
+}
+
+// lastKey is the value of the key column in the page's last row, when it is an integer.
+func lastKey(res *db.Result, col string) (int64, bool) {
+	if col == "" || len(res.Rows) == 0 {
+		return 0, false
+	}
+	return keyAt(res, col, len(res.Rows)-1)
+}
+
+func keyAt(res *db.Result, col string, row int) (int64, bool) {
+	at := -1
+	for i, c := range res.Columns {
+		if c.Name == col {
+			at = i
+			break
+		}
+	}
+	if at < 0 || at >= len(res.Rows[row]) {
+		return 0, false
+	}
+	switch v := res.Rows[row][at].(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case uint64: // ClickHouse UInt64 keys
+		if v <= math.MaxInt64 {
+			return int64(v), true
+		}
+	case uint:
+		if uint64(v) <= math.MaxInt64 {
+			return int64(v), true
+		}
+	case uint32:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint8:
+		return int64(v), true
+	}
+	return 0, false
 }
 
 type enc interface {
@@ -131,7 +206,7 @@ type stream struct {
 
 func open(w io.Writer, o Options) (*stream, error) {
 	s := &stream{o: o}
-	if o.Gzip && o.Format != "xlsx" {
+	if o.Gzip && !Binary(o.Format) {
 		s.gz = gzip.NewWriter(w)
 		w = s.gz
 	}
@@ -152,6 +227,8 @@ func open(w io.Writer, o Options) (*stream, error) {
 		s.e = &sqlEnc{w: w, d: d, o: o}
 	case "xlsx":
 		s.e = &xlsxEnc{w: w, f: excelize.NewFile(), name: o.Table}
+	case "parquet":
+		s.e = &parquetEnc{w: w}
 	default:
 		return nil, fmt.Errorf("unknown export format %q", o.Format)
 	}
@@ -203,6 +280,9 @@ func (s *stream) add(res *db.Result) error {
 // abort releases the gzip writer when an export fails part-way. The output is then incomplete (no gzip
 // trailer, no closing "]"), so the caller must discard it; every caller writes a temp file and removes it on error.
 func (s *stream) abort() {
+	if d, ok := s.e.(interface{ discard() }); ok { // an export that failed or was cancelled part way
+		d.discard()
+	}
 	if s.gz != nil && !s.done {
 		s.gz.Close()
 	}
@@ -489,9 +569,12 @@ func (e *sqlEnc) close() error {
 
 // ---- xlsx ----
 
+// xlsxEnc writes through excelize's stream writer, which spills rows to a temp file as it goes. Setting cells on
+// the in-memory sheet instead cost about 4 GB for a million rows.
 type xlsxEnc struct {
 	w     io.Writer
 	f     *excelize.File
+	sw    *excelize.StreamWriter
 	name  string
 	sheet string
 	n     int
@@ -499,11 +582,14 @@ type xlsxEnc struct {
 
 func (e *xlsxEnc) put(vals []any) error {
 	e.n++
+	if e.n > excelize.TotalRows {
+		return fmt.Errorf("an Excel sheet holds at most %d rows: export this table as CSV or Parquet, or filter it first", excelize.TotalRows)
+	}
 	cell, err := excelize.CoordinatesToCellName(1, e.n)
 	if err != nil {
 		return err
 	}
-	return e.f.SetSheetRow(e.sheet, cell, &vals)
+	return e.sw.SetRow(cell, vals)
 }
 
 func (e *xlsxEnc) head(cols []string) error {
@@ -522,6 +608,11 @@ func (e *xlsxEnc) head(cols []string) error {
 			return err
 		}
 	}
+	sw, err := e.f.NewStreamWriter(e.sheet)
+	if err != nil {
+		return err
+	}
+	e.sw = sw
 	h := make([]any, len(cols))
 	for i, c := range cols {
 		h[i] = c
@@ -545,7 +636,23 @@ func (e *xlsxEnc) row(vals []any) error {
 	return e.put(out)
 }
 
-func (e *xlsxEnc) close() error { return e.f.Write(e.w) }
+func (e *xlsxEnc) close() error {
+	defer e.discard()
+	if e.sw != nil {
+		if err := e.sw.Flush(); err != nil {
+			return err
+		}
+	}
+	return e.f.Write(e.w)
+}
+
+// discard removes the stream writer's temp file; it is safe to call twice.
+func (e *xlsxEnc) discard() {
+	if e.f != nil {
+		e.f.Close()
+		e.f = nil
+	}
+}
 
 var fileTokens = regexp.MustCompile(`\{[a-z]+\}`)
 

@@ -1,0 +1,364 @@
+package mssql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"webtuidb/internal/db"
+	"webtuidb/internal/db/sqlbase"
+)
+
+func list(res *db.Result) []string {
+	out := make([]string, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = sqlbase.Str(r[0])
+	}
+	return out
+}
+
+func databases(ctx context.Context, s *sqlbase.Session) ([]string, error) {
+	res, err := s.Q(ctx, "SELECT name FROM sys.databases WHERE state = 0 AND HAS_DBACCESS(name) = 1 ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("list databases: %w", err)
+	}
+	return list(res), nil
+}
+
+// use reconnects: USE would only change one pooled connection.
+func use(ctx context.Context, s *sqlbase.Session, name string) error {
+	pool, err := openPool(ctx, s.Conn, s.Dial, name)
+	if err != nil {
+		return err
+	}
+	schema := "dbo"
+	var sc *string
+	if pool.QueryRowContext(ctx, "SELECT SCHEMA_NAME()").Scan(&sc) == nil && sc != nil && *sc != "" {
+		schema = *sc
+	}
+	old := s.SwapBackend(sqlbase.NewSQL(pool, opts))
+	s.SetCurrent(name, schema)
+	return old.Close()
+}
+
+func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
+	res, err := s.Q(ctx, "SELECT name FROM sys.schemas WHERE schema_id < 16384 AND name NOT IN ('guest', 'INFORMATION_SCHEMA', 'sys') ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("list schemas: %w", err)
+	}
+	return list(res), nil
+}
+
+var kinds = map[string]db.Kind{"U": db.KindTable, "V": db.KindView, "P": db.KindProcedure, "FN": db.KindFunction, "IF": db.KindFunction, "TF": db.KindFunction, "SO": db.KindSequence}
+
+func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
+	res, err := s.Q(ctx, `SELECT o.name, RTRIM(o.type),
+			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
+		FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id
+		WHERE sc.name = @p1 AND o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'SO')
+		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`, schema)
+	if err != nil {
+		return nil, fmt.Errorf("list objects: %w", err)
+	}
+	out := make([]db.Object, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: kinds[sqlbase.Str(r[1])]}}
+		if o.Kind == db.KindTable && r[2] != nil {
+			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
+// oid is the argument of OBJECT_ID for a reference: [schema].[name].
+func oid(ref db.ObjRef) string { return dialect.QualifiedName(ref) }
+
+// typeName renders a column type the way it is written in DDL.
+func typeName(name string, maxLen, precision, scale int64) string {
+	switch strings.ToLower(name) {
+	case "varchar", "char", "varbinary", "binary":
+		if maxLen == -1 {
+			return name + "(max)"
+		}
+		return fmt.Sprintf("%s(%d)", name, maxLen)
+	case "nvarchar", "nchar":
+		if maxLen == -1 {
+			return name + "(max)"
+		}
+		return fmt.Sprintf("%s(%d)", name, maxLen/2)
+	case "decimal", "numeric":
+		return fmt.Sprintf("%s(%d,%d)", name, precision, scale)
+	case "datetime2", "time", "datetimeoffset":
+		if scale != 7 {
+			return fmt.Sprintf("%s(%d)", name, scale)
+		}
+	}
+	return name
+}
+
+// unwrap strips the parentheses SQL Server stores around a default: ((0)) -> 0, ('x') -> 'x', (getdate()) -> getdate().
+func unwrap(def string) string {
+	d := strings.TrimSpace(def)
+	for len(d) >= 2 && d[0] == '(' && d[len(d)-1] == ')' {
+		depth, whole := 0, true
+		for i := 0; i < len(d)-1; i++ {
+			switch d[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case '\'':
+				j := strings.IndexByte(d[i+1:], '\'')
+				for j >= 0 && i+1+j+1 < len(d) && d[i+1+j+1] == '\'' { // a doubled quote inside the literal
+					k := strings.IndexByte(d[i+1+j+2:], '\'')
+					if k < 0 {
+						j = -1
+						break
+					}
+					j += 2 + k
+				}
+				if j < 0 {
+					return d
+				}
+				i += j + 1
+			}
+			if depth == 0 {
+				whole = false
+				break
+			}
+		}
+		if !whole {
+			break
+		}
+		d = strings.TrimSpace(d[1 : len(d)-1])
+	}
+	return d
+}
+
+func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
+	res, err := s.Q(ctx, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
+			CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
+			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint)
+		FROM sys.columns c
+		JOIN sys.types t ON t.user_type_id = c.user_type_id
+		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+		LEFT JOIN sys.identity_columns ic2 ON ic2.object_id = c.object_id AND ic2.column_id = c.column_id
+		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`, oid(ref))
+	if err != nil {
+		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
+	}
+	fks, err := foreignKeys(ctx, s, ref)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]db.Column, len(res.Rows))
+	for i, r := range res.Rows {
+		c := db.Column{Name: sqlbase.Str(r[0]), Type: typeName(sqlbase.Str(r[1]), sqlbase.Int(r[2]), sqlbase.Int(r[3]), sqlbase.Int(r[4])),
+			Nullable: sqlbase.Bool(r[5]), PK: sqlbase.Int(r[10]) == 1}
+		if r[6] != nil {
+			c.Default, c.HasDef = unwrap(sqlbase.Str(r[6])), true
+		}
+		switch {
+		case sqlbase.Bool(r[7]):
+			c.Extra = fmt.Sprintf("IDENTITY(%d,%d)", sqlbase.Int(r[11]), sqlbase.Int(r[12]))
+		case sqlbase.Bool(r[8]):
+			c.Extra = "AS " + sqlbase.Str(r[9])
+		}
+		for j := range fks {
+			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {
+				c.FK = &fks[j]
+			}
+		}
+		out[i] = c
+	}
+	return out, nil
+}
+
+func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
+	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name
+		FROM sys.indexes i
+		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+		WHERE i.object_id = OBJECT_ID(@p1) AND i.name IS NOT NULL AND i.is_hypothetical = 0
+		ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal`, oid(ref))
+	if err != nil {
+		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
+	}
+	var out []db.Index
+	for _, r := range res.Rows {
+		name := sqlbase.Str(r[0])
+		if len(out) == 0 || out[len(out)-1].Name != name {
+			out = append(out, db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
+				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4]))})
+		}
+		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[5]))
+	}
+	return out, nil
+}
+
+func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trigger, error) {
+	res, err := s.Q(ctx, `SELECT t.name, t.is_instead_of_trigger, m.definition,
+			(SELECT STRING_AGG(te.type_desc, ', ') FROM sys.trigger_events te WHERE te.object_id = t.object_id)
+		FROM sys.triggers t LEFT JOIN sys.sql_modules m ON m.object_id = t.object_id
+		WHERE t.parent_id = OBJECT_ID(@p1) ORDER BY t.name`, oid(ref))
+	if err != nil {
+		return nil, fmt.Errorf("triggers of %s: %w", ref.Name, err)
+	}
+	out := make([]db.Trigger, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = db.Trigger{Name: sqlbase.Str(r[0]), Timing: "AFTER", Statement: sqlbase.Str(r[2]), Event: sqlbase.Str(r[3])}
+		if sqlbase.Bool(r[1]) {
+			out[i].Timing = "INSTEAD OF"
+		}
+	}
+	return out, nil
+}
+
+func foreignKeys(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.ForeignKey, error) {
+	res, err := s.Q(ctx, `SELECT fk.name, pc.name, SCHEMA_NAME(rt.schema_id), rt.name, rc.name, fk.update_referential_action_desc, fk.delete_referential_action_desc
+		FROM sys.foreign_keys fk
+		JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+		JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
+		JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id
+		JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+		WHERE fk.parent_object_id = OBJECT_ID(@p1) ORDER BY fk.name, fkc.constraint_column_id`, oid(ref))
+	if err != nil {
+		return nil, fmt.Errorf("foreign keys of %s: %w", ref.Name, err)
+	}
+	var out []db.ForeignKey
+	for _, r := range res.Rows {
+		name := sqlbase.Str(r[0])
+		if len(out) == 0 || out[len(out)-1].Name != name {
+			out = append(out, db.ForeignKey{Name: name, RefSchema: sqlbase.Str(r[2]), RefTable: sqlbase.Str(r[3]),
+				OnUpdate: strings.ReplaceAll(sqlbase.Str(r[5]), "_", " "), OnDelete: strings.ReplaceAll(sqlbase.Str(r[6]), "_", " ")})
+		}
+		fk := &out[len(out)-1]
+		fk.Columns = append(fk.Columns, sqlbase.Str(r[1]))
+		fk.RefColumns = append(fk.RefColumns, sqlbase.Str(r[4]))
+	}
+	return out, nil
+}
+
+// ddl: views, routines and triggers keep their text; a table's CREATE is rebuilt from the catalog, and a
+// sequence's from sys.sequences.
+func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
+	switch ref.Kind {
+	case db.KindTable, "":
+		def, err := s.TableDef(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		st, err := s.PlanTable(nil, def)
+		if err != nil {
+			return "", err
+		}
+		parts := make([]string, len(st))
+		for i, x := range st {
+			parts[i] = x.Text + ";"
+		}
+		return strings.Join(parts, "\n"), nil
+	case db.KindSequence:
+		res, err := s.Q(ctx, `SELECT TYPE_NAME(user_type_id), CAST(start_value AS bigint), CAST(increment AS bigint) FROM sys.sequences WHERE object_id = OBJECT_ID(@p1)`, oid(ref))
+		if err != nil || len(res.Rows) == 0 {
+			return "", fmt.Errorf("definition of %s: not found", ref.Name)
+		}
+		r := res.Rows[0]
+		return fmt.Sprintf("CREATE SEQUENCE %s AS %s START WITH %d INCREMENT BY %d;", oid(ref), sqlbase.Str(r[0]), sqlbase.Int(r[1]), sqlbase.Int(r[2])), nil
+	}
+	res, err := s.Q(ctx, "SELECT OBJECT_DEFINITION(OBJECT_ID(@p1))", oid(ref))
+	if err != nil {
+		return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+	}
+	if len(res.Rows) == 0 || res.Rows[0][0] == nil {
+		return "", fmt.Errorf("definition of %s: not found (or it is encrypted)", ref.Name)
+	}
+	return strings.TrimSpace(sqlbase.Str(res.Rows[0][0])), nil
+}
+
+func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {
+	res, err := s.Q(ctx, "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@p1) AND p.index_id IN (0, 1)", oid(ref))
+	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] == nil {
+		return 0, false
+	}
+	return sqlbase.Int(res.Rows[0][0]), true
+}
+
+var collationRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func admin(s *sqlbase.Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, bool, error) {
+	switch op {
+	case db.OpCreateDatabase:
+		if strings.TrimSpace(ref.Name) == "" {
+			return nil, true, errors.New("create database needs a name")
+		}
+		t := "CREATE DATABASE " + q(ref.Name)
+		if c := opts["collation"]; c != "" {
+			if !collationRe.MatchString(c) {
+				return nil, true, fmt.Errorf("bad collation %q", c)
+			}
+			t += " COLLATE " + c
+		}
+		if opts["encoding"] != "" {
+			return nil, true, errors.New("SQL Server has no database encoding: the collation decides it")
+		}
+		return sqlbase.Stmts(t), true, nil
+	case db.OpDropDatabase:
+		if strings.EqualFold(ref.Name, s.CurrentDatabase()) {
+			return nil, true, fmt.Errorf("cannot drop %s while connected to it: switch to another database first", ref.Name)
+		}
+		return sqlbase.Stmts("DROP DATABASE " + q(ref.Name)), true, nil
+	case db.OpRenameDatabase:
+		if opts["new_name"] == "" {
+			return nil, true, errors.New("rename needs a new name")
+		}
+		return sqlbase.Stmts("ALTER DATABASE " + q(ref.Name) + " MODIFY NAME = " + q(opts["new_name"])), true, nil
+	case db.OpDropSchema:
+		if opts["cascade"] == "true" {
+			return nil, true, errors.New("SQL Server has no DROP SCHEMA ... CASCADE: drop the schema's objects first")
+		}
+	case db.OpRenameObject:
+		if opts["new_name"] == "" {
+			return nil, true, errors.New("rename needs a new name")
+		}
+		if ref.Kind == db.KindSequence {
+			return nil, true, errors.New("SQL Server cannot rename a sequence here: drop and create it again")
+		}
+		return sqlbase.Stmts("EXEC sp_rename " + n(dotted(ref)) + ", " + n(opts["new_name"])), true, nil // tables, views and routines alike
+	}
+	return nil, false, nil
+}
+
+func processes(ctx context.Context, s *sqlbase.Session) ([]db.ProcessInfo, error) {
+	res, err := s.Q(ctx, `SELECT se.session_id, se.login_name, DB_NAME(se.database_id), ISNULL(r.status, se.status), ISNULL(r.total_elapsed_time, 0), ISNULL(t.text, '')
+		FROM sys.dm_exec_sessions se
+		LEFT JOIN sys.dm_exec_requests r ON r.session_id = se.session_id
+		OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t
+		WHERE se.is_user_process = 1 ORDER BY se.session_id`)
+	if err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	out := make([]db.ProcessInfo, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = db.ProcessInfo{ID: sqlbase.Str(r[0]), User: sqlbase.Str(r[1]), DB: sqlbase.Str(r[2]), State: sqlbase.Str(r[3]),
+			Elapsed: time.Duration(sqlbase.Int(r[4])) * time.Millisecond, Query: sqlbase.Str(r[5])}
+	}
+	return out, nil
+}
+
+func kill(ctx context.Context, s *sqlbase.Session, id string) error {
+	nid, err := strconv.ParseUint(id, 10, 32)
+	if err != nil {
+		return fmt.Errorf("bad process id %q", id)
+	}
+	if _, err := s.B.Query(ctx, "KILL "+strconv.FormatUint(nid, 10), nil, 0); err != nil {
+		return fmt.Errorf("kill %d: %w", nid, err)
+	}
+	return nil
+}

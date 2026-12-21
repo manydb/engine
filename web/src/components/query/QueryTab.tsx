@@ -58,6 +58,13 @@ function defineVimEx() {
 const flag = (k: string) => { try { return localStorage.getItem(k) === '1' } catch { return false } }
 const setFlag = (k: string, v: boolean) => { try { localStorage.setItem(k, v ? '1' : '0') } catch { /* private mode */ } }
 
+// the modifier of the run keys, by its name on this machine's keyboard (the symbols ⌘ and ⇧ are not in the mono face and came out too small to read)
+const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl'
+
+// the text of a result tab: the statement on one line, without the comments in front of it (a chart directive or a
+// note is not what tells two results apart)
+const tabText = (stmt: string) => { const code = stmt.replace(/^(?:\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))+/, '').trim(); return (code || stmt).replace(/\s+/g, ' ') }
+
 export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tabKey, savedName, onText, onCancel, onDirty, onTx, onClose, onSaved }: { sid: string; info: SessionInfo; meta: Meta; initial: string; tabKey: string; notify: (m: string) => void; shown?: boolean; autorun?: boolean; savedName?: string; onText?: (t: string) => void; onCancel?: () => void; onDirty?: (dirty: boolean) => void; onTx?: (open: boolean) => void; onClose?: () => void; onSaved?: (name: string) => void }) {
   const [vimOn, setVimOn] = useState(() => flag('webtuidb-vim'))
   const [invis, setInvis] = useState(() => flag('webtuidb-invisibles'))
@@ -737,13 +744,16 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
         </div>
       )}
       {showRes && <>
-      <div role="tablist" aria-label="Results" className="flex h-8 text-[12px] border-b border-rule overflow-x-auto [scrollbar-width:none] bg-canvas font-mono">
+      {/* the result tabs scroll on their own; the actions beside them never leave the row */}
+      <div className="flex h-8 text-[12px] border-b border-rule bg-canvas font-mono">
+      <div role="tablist" aria-label="Results" className="flex flex-1 min-w-0 overflow-x-auto [scrollbar-width:none]">
         {results.map((r, i) => (
           <div key={i} role="tab" id={`${uid}-tab-${i}`} aria-controls={`${uid}-panel`} aria-selected={i === active} tabIndex={i === active ? 0 : -1} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActive(i) } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const n = (i + (e.key === 'ArrowRight' ? 1 : results.length - 1)) % results.length; setActive(n); (e.currentTarget.parentElement?.children[n] as HTMLElement | undefined)?.focus() } }} className={`flex items-center gap-1.5 pl-3 pr-2.5 cursor-pointer whitespace-nowrap border-r border-rule ${i === active ? 'text-ink bg-panel shadow-[inset_0_-2px_0_var(--accent)]' : 'text-ink-2 hover:text-ink hover:bg-panel'}`} onClick={() => setActive(i)} title={r.stmt}>
-            <span role="img" className={r.error ? 'text-del' : 'text-new'} aria-label={r.error ? 'failed' : 'ok'}>{r.error ? '✗' : '✓'}</span>{pendCount(pends[r.resultId ?? '']) > 0 && <span className="text-edit" title="Pending changes">●</span>}{r.pinned && <span className="text-accent text-[10px]" title="Pinned: stays when you run again">pin</span>}<span className="text-ink-3">{i + 1}</span><span className="max-w-[28ch] truncate">{r.label ?? r.stmt.replace(/\s+/g, ' ')}</span>
+            <span role="img" className={r.error ? 'text-del' : 'text-new'} aria-label={r.error ? 'failed' : 'ok'}>{r.error ? '✗' : '✓'}</span>{pendCount(pends[r.resultId ?? '']) > 0 && <span className="text-edit" title="Pending changes">●</span>}{r.pinned && <span className="text-accent text-[10px]" title="Pinned: stays when you run again">pin</span>}<span className="text-ink-3">{i + 1}</span><span className="max-w-[28ch] truncate">{r.label ?? tabText(r.stmt)}</span>
           </div>
         ))}
-        {results.length > 0 && <span className="flex-1 min-w-[6px]" />}
+      </div>
+      <div className="flex flex-none items-center max-w-[70%] overflow-x-auto [scrollbar-width:none] pl-1.5 border-l border-rule empty:hidden">
         {cur && <button className={`btn-ghost self-center ${cur.pinned ? 'btn-on' : ''}`} aria-pressed={!!cur.pinned} title="A pinned result tab stays when you run again" onClick={() => setResults((all) => all.map((x, i) => (i === active ? { ...x, pinned: !x.pinned } : x)))}>{cur.pinned ? 'Unpin result' : 'Pin result'}</button>}
         {canEdit && !chart && !msgView && <>
           <button className="btn-ghost" onClick={addRow}>Add row</button>
@@ -760,10 +770,11 @@ export function QueryTab({ sid, info, meta, initial, notify, shown, autorun, tab
         {cur?.hasRows && !cur.error && <button className={`btn-ghost ${chart ? 'btn-on' : ''}`} aria-pressed={chart} onClick={() => setChart(!chart)}>Chart</button>}
         {results.some((r) => r.hasRows && !r.error) && <button className="btn-ghost" onClick={exportAll} title="One CSV file per result tab">Export all tabs</button>}
       </div>
+      </div>
       {error && <div className="px-3 py-2.5 text-[12.5px] text-del border-b border-rule bg-[color-mix(in_srgb,var(--del)_8%,transparent)]" role="alert">{error}</div>}
       {!results.length && !running && !error && <div className="px-8 py-10 max-w-[52ch] text-ink-2 text-[14px] leading-normal font-sans">
         <p className="m-0">Type a statement and run it. The results show here, one tab per statement.</p>
-        <p className="mt-3 mb-0 flex flex-wrap gap-x-4 gap-y-1.5 text-[12.5px] font-mono"><span><kbd>⌘</kbd> <kbd>Enter</kbd> run at the cursor</span><span><kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>Enter</kbd> run all</span><span><kbd>Tab</kbd> complete</span></p>
+        <p className="mt-3 mb-0 flex flex-wrap gap-x-4 gap-y-1.5 text-[12.5px] font-mono"><span><kbd>{MOD}</kbd> <kbd>Enter</kbd> run at the cursor</span><span><kbd>{MOD}</kbd> <kbd>Shift</kbd> <kbd>Enter</kbd> run all</span><span><kbd>Tab</kbd> complete</span></p>
       </div>}
       {running && <><div className="relative h-[2px] -mb-[2px] z-[4] overflow-hidden bg-[color-mix(in_srgb,var(--accent)_20%,transparent)] after:absolute after:inset-0 after:w-[40%] after:bg-accent after:animate-slide motion-reduce:after:animate-none motion-reduce:after:w-full motion-reduce:after:opacity-60" role="progressbar" aria-label="Running" /><div className="p-2.5 text-[12.5px] text-ink-2">Running…</div></>}
       {cur && <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-tab-${active}`} className="contents">{resultsView()}</div>}

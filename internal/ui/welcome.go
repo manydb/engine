@@ -34,6 +34,7 @@ var engineName = map[string]string{
 	config.DynamoDB: "DynamoDB", config.Redis: "Redis", config.Mongo: "MongoDB",
 	config.Redshift: "Redshift", config.Greenplum: "Greenplum", config.Vertica: "Vertica", config.SingleStore: "SingleStore",
 	config.Cockroach: "CockroachDB",
+	config.SQLite:    "SQLite", config.DuckDB: "DuckDB", config.MSSQL: "SQL Server", config.Oracle: "Oracle", config.Snowflake: "Snowflake", config.BigQuery: "BigQuery",
 }
 
 var engineArt = map[string][]string{
@@ -62,6 +63,26 @@ var engineArt = map[string][]string{
 		`-( o )-  `,
 		`-(   )-  `,
 		` /` + "`" + `|'\   `},
+	config.MSSQL: { // server rack
+		` .-----. `,
+		` |=== o| `,
+		` |=== o| `,
+		` '-----' `},
+	config.Oracle: { // the O
+		`  .---.  `,
+		` (     ) `,
+		` (     ) `,
+		`  '---'  `},
+	config.Snowflake: { // flake
+		`  \ | /  `,
+		` --=*=-- `,
+		`  / | \  `,
+		`    '    `},
+	config.BigQuery: { // magnifier over bars
+		`  .--.   `,
+		` ( || )  `,
+		`  '--'\  `,
+		`       \ `},
 	config.SQLite: { // feather
 		`    /|   `,
 		`   / |   `,
@@ -492,6 +513,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 			return server(v) && (d == "" || d == config.Postgres || d == config.MySQL || d == config.MariaDB)
 		}},
 		{Key: "read_only", Label: "Read only", Kind: fBool, Value: strconv.FormatBool(c.ReadOnly)},
+		{Key: "mask", Label: "Mask columns", Kind: fText, Value: strings.Join(c.Mask, ", ")},
 		{Key: "ssh", Label: "Over SSH", Kind: fBool, Value: sshOn, Show: server},
 		{Key: "ssh_host", Label: "  SSH host", Kind: fText, Value: ssh.Host, Show: showSSH},
 		{Key: "ssh_port", Label: "  SSH port", Kind: fText, Value: strconv.Itoa(orInt(ssh.Port, 22)), Show: showSSH},
@@ -585,6 +607,11 @@ func (w *welcome) build(v map[string]string, idx int) (config.Connection, error)
 		PasswordCmd: v["password_cmd"], Database: v["database"], Tag: v["tag"], Color: v["color"], SafeMode: v["safe_mode"], Group: strings.Trim(v["group"], "/ "),
 		SSLMode: v["ssl_mode"], SSLCA: v["ssl_ca"], SSLCert: v["ssl_cert"], SSLKey: v["ssl_key"],
 		Encoding: strings.TrimSpace(v["encoding"]), SocksProxy: strings.TrimSpace(v["socks_proxy"]), IAMAuth: v["iam_auth"] == "true", ReadOnly: v["read_only"] == "true",
+	}
+	for _, m := range strings.Split(v["mask"], ",") { // "email, users.token, *.secret_*"
+		if m = strings.TrimSpace(m); m != "" {
+			c.Mask = append(c.Mask, m)
+		}
 	}
 	var old config.Connection // settings the form has no field for survive an edit
 	if idx >= 0 && idx < len(w.a.d.Conns) {

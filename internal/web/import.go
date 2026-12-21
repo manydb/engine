@@ -116,7 +116,7 @@ func importInput(r *http.Request, spool bool, charge func(n int64) (release func
 
 func (s *Server) importOpts(req importReq) (importer.Options, error) {
 	switch req.Source {
-	case "csv", "json", "sql":
+	case "csv", "json", "sql", "parquet":
 	default:
 		return importer.Options{}, bad("unknown import source %q", req.Source)
 	}

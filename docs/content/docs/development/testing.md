@@ -4,7 +4,7 @@ description: Unit, parity, driver, end-to-end and web tests; the Docker test dat
 weight: 20
 ---
 
-There are four layers of tests: Go unit tests that need nothing, parity tests that keep the two front ends identical (their own page: [Parity]({{< relref "parity" >}})), integration tests that need the Docker test databases, and TypeScript tests for the pure modules of the web app. This page lists the command for each, the databases behind `make up`, and what the CI workflows run.
+There are five layers of tests (the fifth, browser tests of the web app, is at the end of this page). The first four are: Go unit tests that need nothing, parity tests that keep the two front ends identical (their own page: [Parity]({{< relref "parity" >}})), integration tests that need the Docker test databases, and TypeScript tests for the pure modules of the web app. This page lists the command for each, the databases behind `make up`, and what the CI workflows run.
 
 ## The commands
 
@@ -34,6 +34,9 @@ There are four layers of tests: Go unit tests that need nothing, parity tests th
 | `mariadb` | `mariadb:11.4` | 53307 | `webtuidb` / `webtuidb`, database `webtuidb`; root password `root` | `testdata/seed/mariadb.sql` |
 | `cockroach` | `cockroachdb/cockroach:v26.4.2` | 56257 | `webtuidb` (insecure mode, no password, granted `admin`), database `webtuidb` | `testdata/seed/cockroach-admin.sql`, `testdata/seed/cockroach.sql` (the PostgreSQL seed with `serial_normalization = sql_sequence`) |
 | `cassandra` | `cassandra:5.0` | 59042 | `webtuidb` / `webtuidb` (superuser role) | `testdata/seed/cassandra.cql`, applied by the Cassandra tests |
+| `mssql` | `mcr.microsoft.com/mssql/server:2022-latest` | 51433 | `sa` / `Webtuidb_1234`; each test creates and drops its own database | none: the tests seed themselves |
+| `oracle` | `gvenzl/oracle-free:23-slim` | 51521 | `webtuidb` / `webtuidb`, service `FREEPDB1` | none: the tests seed themselves |
+| `bigquery` | `ghcr.io/goccy/bigquery-emulator:latest` | 59050 | none (an emulator), project `webtuidb`, dataset `main` | none |
 | `dynamodb` | `amazon/dynamodb-local:latest` | 58000 | any key pair (DynamoDB Local does not check); the tests use `webtuidb` / `webtuidb`, region `us-east-1` | `testdata/seed/dynamodb.json`, created by the DynamoDB tests |
 
 Details worth knowing:
@@ -62,6 +65,9 @@ Setting `WEBTUIDB_INTEGRATION=1` un-skips every test that talks to a real server
 | `WEBTUIDB_TEST_URL_MONGODB` | `mongodb://webtuidb:webtuidb@127.0.0.1:57017/webtuidb?authSource=admin` |
 | `WEBTUIDB_TEST_URL_CASSANDRA` | `cassandra://webtuidb:webtuidb@127.0.0.1:59042/webtuidb` |
 | `WEBTUIDB_TEST_URL_DYNAMODB` | `dynamodb://webtuidb:webtuidb@127.0.0.1:58000/?region=us-east-1` |
+| `WEBTUIDB_TEST_URL_MSSQL` | `sqlserver://sa:Webtuidb_1234@127.0.0.1:51433/master` |
+| `WEBTUIDB_TEST_URL_ORACLE` | `oracle://webtuidb:webtuidb@127.0.0.1:51521/FREEPDB1` |
+| `WEBTUIDB_TEST_URL_BIGQUERY` | `bigquery://127.0.0.1:59050/webtuidb?dataset=main` |
 | `WEBTUIDB_TEST_POSTGRES` | `postgres://webtuidb:webtuidb@127.0.0.1:55432/webtuidb` (the web server round trip only) |
 
 Point them at other servers to test your own instances; the tests create objects with throwaway names and drop them afterwards.
@@ -92,7 +98,7 @@ One `*_integration_test.go` file per driver in `internal/db/<engine>/`. Between 
 
 The DynamoDB variant ends with the structure editor's refusal of what DynamoDB cannot do. The table names start with `webtuidb_e2e_` and are dropped on cleanup.
 
-`internal/web/postgres_integration_test.go` (`TestPostgresRoundTrip`) is the web counterpart: a real server (`httptest`) and a real PostgreSQL, open a session, read rows, plan an edit, apply it, verify, and restore the original value. There is no browser-driven test of the web app: the React code is covered by the TypeScript tests below and by the Go tests of `internal/web`.
+`internal/web/postgres_integration_test.go` (`TestPostgresRoundTrip`) is the web counterpart: a real server (`httptest`) and a real PostgreSQL, open a session, read rows, plan an edit, apply it, verify, and restore the original value. The browser-driven tests of the web app are described under "Browser tests" below.
 
 ## Unit tests without a database
 
@@ -140,3 +146,31 @@ Runs on pushes to `main` that touch `docs/**` or the workflow file, and on deman
 - `deploy`: `actions/deploy-pages` into the `github-pages` environment.
 
 The workflow has `contents: read`, `pages: write` and `id-token: write` permissions, and a `pages` concurrency group that queues rather than cancels a running deploy. The repository's Pages setting has to use "GitHub Actions" as its source. More in [Documentation]({{< relref "documentation" >}}).
+
+## Engines without a container
+
+- **SQLite** needs nothing: its tests always run, against files in a temporary folder.
+- **DuckDB** tests run when the `duckdb` command-line tool is on the PATH and skip themselves otherwise.
+- **Snowflake** has no emulator. Its tests run against a fake SQL API server in the test process, written from Snowflake's documentation: they check the requests webtuidb sends and how it reads the documented answers, not Snowflake itself.
+- **BigQuery** has both: a fake REST server for the cases an emulator cannot produce (paging, slow jobs, quota errors, credentials) and the emulator above for a real round trip.
+
+## Browser tests: `make web-e2e`
+
+`web/e2e/` holds Playwright tests that drive the real web app in Chromium. `web/e2e/server.mjs` starts the built `webtuidb --frontend` with a throwaway configuration (its own config and data folders, so nothing of yours is read or written) and four SQLite connections it seeds itself: plain, masked, alert mode and read-only. The specs cover the connections page, browsing, the SQL editor, staged edits (preview, discard, send with confirmation), safe mode, a read-only connection, masking, the prefix key, Parquet in the export dialog, scheduled queries, the audit log and notebook reports.
+
+```sh
+make web build                          # the app and the binary the tests start
+cd web && npx playwright install chromium   # once
+make web-e2e
+```
+
+`WEBTUIDB_BIN` names another binary and `WEBTUIDB_E2E_PORT` another port (default 7812). CI runs them after the parity step and uploads the Playwright report when they fail.
+
+## Latency and load
+
+`WEBTUIDB_LATENCY=1 go test -run TestLatency -v .` times connect, object list, first page and count on every
+engine against the test containers, prints a table, and fails a step that takes over three seconds.
+
+A whole-table export walks a table with one integer key by key rather than by `OFFSET`, and the Excel format is
+streamed to a temp file. `TestExportWalksByKeyOnEveryEngine` (with `WEBTUIDB_INTEGRATION=1`) checks the walk on
+every SQL engine.

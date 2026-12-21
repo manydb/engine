@@ -40,7 +40,8 @@ type detailer interface {
 }
 
 type Workspace struct {
-	a *App
+	auditAll func() tea.Cmd // set by the audit dialog: reopen it for every connection
+	a        *App
 	// focusHint is the plain text of the focused frame's key hints from the last render; the status line
 	// leaves out the pairs it already shows, so one key is not advertised twice on screen.
 	focusHint string
@@ -780,7 +781,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		return w.exportAction()
 	case "import":
 		return w.importAction()
-	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log",
+	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log", "schedules", "audit_log", "notebook",
 		"close_pane", "assistant_new", "assistant_clear", "assistant_history":
 		return w.toolsAction(name)
 	default:
@@ -1035,6 +1036,7 @@ func (w *Workspace) openAnything() tea.Cmd {
 		{"Safe mode", "safe_mode"}, {"Key bindings", "help"}, {"Reload", "reload"}, {"Process list", "process_list"}, {"Disconnect", "disconnect"},
 		{"User management", "users"}, {"ER diagram", "diagram"}, {"Metrics board", "metrics"}, {"Backup", "backup"}, {"Restore", "restore"},
 		{"AI assistant", "assistant"}, {"MCP activity", "mcp_log"}, {"Run a plugin", "plugins"},
+		{"Scheduled queries", "schedules"}, {"Audit log", "audit_log"}, {"Save a notebook report", "notebook"},
 		{"Cancel running queries", "cancel_queries"}, {"Close other tabs", "close_other_tabs"}, {"Close tabs to the right", "close_tabs_right"},
 		{"Close all tabs", "close_all_tabs"}, {"Pin connection to this tab", "pin_connection"}, {"Schema diff", "schema_diff"}, {"Data diff", "data_diff"}, {"Fake data", "fake_rows"}, {"Connection details", "connection_details"}, {"Item overview", "item_overview"}, {"Rename tab", "rename_tab"}, {"Clear console", "clear_console"},
 		{"Open a SQL file", "open_file"}, {"Open a recent file", "open_recent"}, {"Settings", "settings"}, {"Close other connections", "close_other_connections"},

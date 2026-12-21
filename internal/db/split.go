@@ -47,7 +47,7 @@ func Split(dialect, text string) []Stmt {
 				i++
 			}
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
-			c == '#' && (dialect == "mysql" || dialect == "clickhouse"),
+			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
 			for i < n && text[i] != '\n' {
 				i++
@@ -57,7 +57,7 @@ func Split(dialect, text string) []Stmt {
 			i += 2
 			for i < n && depth > 0 {
 				switch {
-				case pg && text[i] == '/' && i+1 < n && text[i+1] == '*':
+				case (pg || r.nested) && text[i] == '/' && i+1 < n && text[i+1] == '*':
 					depth++
 					i += 2
 				case text[i] == '*' && i+1 < n && text[i+1] == '/':
@@ -69,6 +69,10 @@ func Split(dialect, text string) []Stmt {
 			}
 		case dialect == "mongo" && c == '/' && jsRegexEnd(text, i) > 0: // /re/ may contain // ; or quotes
 			i = jsRegexEnd(text, i)
+		case r.qquote && c == '\'' && i > 0 && (text[i-1] == 'q' || text[i-1] == 'Q') && qQuoteEnd(text, i) > 0:
+			i = qQuoteEnd(text, i)
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(text[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(text, i)
 		case c == '\'' || c == '"' || c == '`':
 			backslash := r.backslash
 			if c == '`' && (dialect == "mysql" || dialect == "mariadb") {
@@ -78,12 +82,8 @@ func Split(dialect, text string) []Stmt {
 				backslash = true // E'...' strings treat backslash as an escape
 			}
 			i = skipQuoted(text, i, backslash)
-		case c == '[' && r.bracket: // SQLite [identifier]
-			if j := strings.IndexByte(text[i:], ']'); j >= 0 {
-				i += j + 1
-			} else {
-				i = n
-			}
+		case c == '[' && r.bracket: // SQLite and SQL Server [identifier]
+			i = bracketEnd(text, i, r.nested)
 		case pg && (isWord(c) || c > 127):
 			for i < n && (isWord(text[i]) || text[i] > 127 || text[i] == '$') { // a$$b$$ is one identifier, not a dollar quote
 				i++
@@ -109,7 +109,12 @@ func Split(dialect, text string) []Stmt {
 			}
 			i = j
 			start = i
-		case strings.HasPrefix(text[i:], term) && !(dialect == "cql" && inCQLBatch(text[start:i])):
+		case (dialect == "oracle" || dialect == "mssql") && atLineStart(text, i) && batchLine(dialect, text, i) > 0:
+			// a line holding only / (Oracle) or GO (SQL Server) ends a block or batch and is not sent to the server
+			flush(i)
+			i = batchLine(dialect, text, i)
+			start = i
+		case strings.HasPrefix(text[i:], term) && !(dialect == "cql" && inCQLBatch(text[start:i])) && !bodyOpen(dialect, text[start:i]):
 			flush(i)
 			i += len(term)
 			start = i
@@ -226,4 +231,75 @@ func StatementAt(stmts []Stmt, offset int) (Stmt, bool) {
 		return stmts[0], true
 	}
 	return Stmt{}, false
+}
+
+// batchLine returns the index after a line that holds only the block terminator (/ on Oracle, GO on SQL Server)
+// and starts at i, or 0 when the line is something else.
+func batchLine(dialect, text string, i int) int {
+	end := strings.IndexByte(text[i:], '\n')
+	if end < 0 {
+		end = len(text)
+	} else {
+		end += i
+	}
+	line := strings.TrimSpace(text[i:end])
+	if dialect == "oracle" && line == "/" || dialect == "mssql" && strings.EqualFold(line, "GO") {
+		return end
+	}
+	return 0
+}
+
+// bodyOpen reports whether seg (a statement cut at a ';') is still inside a routine body, where ';' ends an
+// inner statement:
+//   - sqlite: CREATE TRIGGER ... BEGIN ...; END (CASE ... END inside is counted)
+//   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
+//     BODY runs to a line holding only /
+//   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
+func bodyOpen(dialect, seg string) bool {
+	if dialect != "sqlite" && dialect != "oracle" && dialect != "mssql" {
+		return false
+	}
+	up := upper(scan(dialect, seg))
+	if len(up) == 0 {
+		return false
+	}
+	routine := false
+	if up[0] == "CREATE" || up[0] == "ALTER" {
+		for _, w := range up[1:min(len(up), 8)] {
+			switch w {
+			case "TRIGGER":
+				routine = true
+			case "PROCEDURE", "PROC", "FUNCTION", "PACKAGE":
+				routine = dialect != "sqlite"
+			case "TYPE":
+				routine = dialect == "oracle" && hasAny(up[:min(len(up), 8)], "BODY")
+			case "TABLE", "VIEW", "INDEX", "SEQUENCE", "SCHEMA", "DATABASE", "USER", "ROLE":
+				return false
+			}
+			if routine {
+				break
+			}
+		}
+	}
+	switch dialect {
+	case "oracle":
+		return routine || up[0] == "BEGIN" || up[0] == "DECLARE"
+	case "mssql":
+		return routine
+	}
+	if !routine {
+		return false
+	}
+	depth, began := 0, false
+	for _, w := range up {
+		switch w {
+		case "BEGIN":
+			depth, began = depth+1, true
+		case "CASE":
+			depth++
+		case "END":
+			depth--
+		}
+	}
+	return !began || depth > 0
 }

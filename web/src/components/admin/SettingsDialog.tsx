@@ -58,7 +58,7 @@ export function SettingsDialog({ onClose, notify }: { onClose: () => void; notif
       {q.error && <div className="text-del" role="alert">{q.error.message}</div>}
       {q.data && <div className="grid grid-cols-[170px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-x-5 h-[min(520px,calc(100vh-240px))] max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_minmax(0,1fr)] max-[760px]:h-[calc(100vh-210px)]">
         <nav className="flex flex-col gap-0.5 font-mono text-[12.5px] overflow-y-auto min-h-0 max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:mb-3 max-[760px]:overflow-visible" aria-label="Settings sections">
-          {[...sections, KEYMAP].map((s) => <button key={s} className={`menu-item ${s === (cur === '' ? KEYMAP : cur) ? 'btn-on' : ''}`} aria-current={s === cur || undefined} onClick={() => setSec(s)}>{s === KEYMAP ? 'Keymap' : s || 'General'}</button>)}
+          {[...sections, KEYMAP].map((s) => <button key={s} className={`menu-item ${s === (cur === '' ? KEYMAP : cur) ? 'btn-on' : ''}`} aria-current={s === cur || undefined} onClick={() => setSec(s)}>{s === KEYMAP ? 'keymap' : s || 'general'}</button>)}
         </nav>
         <div className="min-w-0 min-h-0 overflow-y-auto pr-2">
           {cur === KEYMAP ? <KeymapEditor meta={meta} notify={notify} /> : <>

@@ -45,5 +45,12 @@ func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 		return "", false
 	}
 	body := parts[0].Text
-	return fmt.Sprintf("SELECT * FROM (%s\n) AS %s LIMIT %d OFFSET %d", body, d.Quote("webtuidb_page"), limit, offset), true
+	as := "AS "
+	if d.BareAlias {
+		as = ""
+	}
+	if d.Page != nil {
+		return fmt.Sprintf("SELECT * FROM (%s\n) %s%s%s", body, as, d.Quote("webtuidb_page"), d.Page(limit, offset, false)), true
+	}
+	return fmt.Sprintf("SELECT * FROM (%s\n) %s%s LIMIT %d OFFSET %d", body, as, d.Quote("webtuidb_page"), limit, offset), true
 }

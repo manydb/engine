@@ -30,8 +30,14 @@ func (s *Server) metaExtra() map[string]any {
 	if s.o.Queries != nil {
 		dir = s.o.Queries.Root
 	}
+	ports := map[string]int{} // the port a connection gets when its Port field is empty, shown as the field's placeholder
+	for _, d := range config.Drivers {
+		if p := config.DefaultPort(d); p != 0 {
+			ports[d] = p
+		}
+	}
 	return map[string]any{
-		"fileBased": fb, "tags": tags, "queriesDir": dir,
+		"fileBased": fb, "tags": tags, "queriesDir": dir, "defaultPorts": ports,
 		"mcp":        map[string]any{"enabled": c.MCP.Enabled, "listen": s.mcpAddr(), "tls": c.MCP.TLSCert != ""},
 		"export":     map[string]any{"filename": c.Export.Filename, "header": c.Export.Header},
 		"ai":         map[string]any{"provider": c.AI.Provider, "model": c.AI.Model, "providers": config.AIProviderNames(c.AI)},

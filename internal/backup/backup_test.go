@@ -251,7 +251,7 @@ func TestOutputPath(t *testing.T) {
 	fakeTools(t, "pg_dump")
 	o := Options{Conn: mkConn("postgres"), File: "dir/old.sql", Filename: "{connection}-{database}-{tag}.sql", Tag: "prod"}
 	p := OutputPath(o)
-	if !strings.HasSuffix(p, "dir/prod-d-prod.sql") && !strings.HasSuffix(p, "dir/prod-d-prod.sql") {
+	if !strings.HasSuffix(filepath.ToSlash(p), "dir/prod-d-prod.sql") {
 		t.Errorf("OutputPath %q", p)
 	}
 	cmd, _ := Plan(o, false)

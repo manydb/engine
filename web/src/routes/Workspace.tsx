@@ -24,6 +24,9 @@ import { Splitter } from '../components/shell/Splitter'
 import { Sidebar } from '../components/sidebar/Sidebar'
 import { BackupDialog } from '../components/admin/BackupDialog'
 import { McpDialog } from '../components/admin/McpDialog'
+import { SchedulesDialog, type ScheduleList } from '../components/admin/SchedulesDialog'
+import { AuditDialog } from '../components/admin/AuditDialog'
+import { NotebookDialog } from '../components/admin/NotebookDialog'
 import { PluginsDialog, type PluginCtx } from '../components/admin/PluginsDialog'
 import { UsersDialog } from '../components/admin/UsersDialog'
 import { ProcessDialog } from '../components/tools/ProcessDialog'
@@ -103,7 +106,10 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
   const [settingsDlg, setSettingsDlg] = useState(false)
   const [recentDlg, setRecentDlg] = useState(false)
   const [tmenu, setTmenu] = useState<{ x: number; y: number; id: number } | null>(null)
-  const [tool, setTool] = useState<'' | 'search' | 'procs' | 'users' | 'backup' | 'restore' | 'plugins' | 'mcp' | 'schemadiff' | 'datadiff'>('')
+  const [tool, setTool] = useState<'' | 'search' | 'procs' | 'users' | 'backup' | 'restore' | 'plugins' | 'mcp' | 'schemadiff' | 'datadiff' | 'schedules' | 'audit'>('')
+  const [notebook, setNotebook] = useState<{ text: string; title: string } | null>(null)
+  // schedule alerts: the server queues each change (an alert starting or clearing) until a page fetches it
+  const schedAlerts = useQuery({ queryKey: ['schedulealerts'], queryFn: () => api<ScheduleList>('GET', '/schedules?alerts=1'), refetchInterval: (q) => (q.state.data?.configured ? 30000 : false), gcTime: 0 })
   const [fake, setFake] = useState<ObjRef | null>(null)
   const [pluginCtx, setPluginCtx] = useState<PluginCtx>({ context: '', selection: '', cell: '' })
   const setAskDb = (from: string | null) => { try { from ? sessionStorage.setItem(ASK_DB, from) : sessionStorage.removeItem(ASK_DB) } catch { /* private mode */ } }
@@ -221,6 +227,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
 
   // A toast is one short line; a server error can run to pages, so the rest waits behind "Details" and the toast stays until dismissed.
   const notify = useCallback((m: string) => { setToast(m); setDetails(''); if (m.length <= 140 && !m.includes('\n')) setTimeout(() => setToast((t) => (t === m ? '' : t)), 3500) }, [])
+  useEffect(() => { const a = schedAlerts.data?.alerts ?? []; if (a.length) notify(a.map((x) => x.message).join('\n')) }, [schedAlerts.data, notify])
   const km = meta.data?.keymap
   useEffect(() => {
     if (!km) return
@@ -242,7 +249,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
     window.addEventListener('pointerdown', onDown, true)
     return () => { window.removeEventListener('keydown', onKey, true); window.removeEventListener('pointerdown', onDown, true) }
   }, [km])
-  if (info.error) { forget(sid); return <div className="min-h-full bg-[radial-gradient(var(--rule)_1px,transparent_1px)] bg-[size:22px_22px]"><div className="max-w-[920px] mx-auto px-7 pt-10 pb-20 max-[760px]:px-4 max-[760px]:pt-7 max-[760px]:pb-12"><header className="flex items-baseline gap-4"><h1 className={START_H1}>This session has ended</h1></header><p className="mt-2.5 max-w-[56ch] text-[15px] text-ink-2">{info.error.message}. Connect again from the connections list.</p><p className="my-[1em]"><button className="btn-primary" onClick={() => nav({ to: '/' })}>Back to connections</button></p></div></div> }
+  if (info.error) { forget(sid); return <div className="min-h-full bg-[radial-gradient(var(--rule)_1px,transparent_1px)] bg-[size:22px_22px]"><div className="max-w-[920px] mx-auto px-7 pt-10 pb-20 max-[760px]:px-4 max-[760px]:pt-7 max-[760px]:pb-12"><header className="flex items-baseline gap-4"><h1 className={START_H1}>This session has ended</h1></header><p className="mt-2.5 max-w-[56ch] text-[15px] text-ink-2">{/no such session/i.test(info.error.message) ? 'It was closed, or the server restarted.' : `${info.error.message.replace(/^./, (c) => c.toUpperCase()).replace(/\.$/, '')}.`} Connect again from the connections list.</p><p className="my-[1em]"><button className="btn-primary" onClick={() => nav({ to: '/' })}>Back to connections</button></p></div></div> }
   if (!info.data || !meta.data) return <div className="flex flex-col h-full" role="status"><div className={PROGRESS} aria-label="Connecting" /><div className={EMPTY}>Connecting…</div></div>
   const i = info.data
   saveNow.current = () => {
@@ -562,6 +569,14 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       case 'data_diff': return setTool('datadiff')
       case 'fake_rows': { const t = tabs.find((x) => x.id === active); return t?.kind === 'table' ? setFake(t.obj) : notify('Open a table first: fake data fills the table of the current tab') }
       case 'mcp_log': return setTool('mcp')
+      case 'schedules': return setTool('schedules')
+      case 'audit_log': return setTool('audit')
+      case 'notebook': {
+        const t = tabs.find((x) => x.id === active)
+        if (t?.kind !== 'query') return notify('open a SQL editor tab first: the notebook is its text')
+        const text = texts.current[t.id] ?? t.text
+        return text.trim() ? setNotebook({ text, title: tabText(t) }) : notify('the editor is empty')
+      }
       case 'clear_console': return void api('DELETE', '/console').then(() => { qc.invalidateQueries({ queryKey: ['console'] }); notify('Console cleared') }, (e) => notify(String(e.message ?? e)))
       case 'users': return i.caps.Users ? setTool('users') : notify(`user management is not supported by ${i.driver}`)
       case 'backup': return setTool('backup')
@@ -657,7 +672,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
               {tabs.filter((t) => t.pane === pn).map((t) => (
                 <div key={t.id} role="tab" aria-selected={t.id === actives[pn]} tabIndex={t.id === actives[pn] ? 0 : -1} draggable
                   title={t.kind === 'table' ? (t.obj.Schema ? `${t.obj.Schema}.${t.obj.Name}` : t.obj.Name) : t.name}
-                  className={`group flex flex-none w-[184px] items-center gap-1 pl-3.5 pr-1.5 cursor-pointer whitespace-nowrap border-r border-rule hover:text-ink hover:bg-panel ${t.id === actives[pn] ? 'text-ink bg-[var(--tab-active-bg,var(--panel))] shadow-[inset_0_-2px_0_var(--accent)]' : 'text-ink-2'} ${dragTab === t.id ? 'opacity-40' : ''}`}
+                  className={`group flex flex-none w-[184px] max-[760px]:w-[132px] items-center gap-1 pl-3.5 pr-1.5 cursor-pointer whitespace-nowrap border-r border-rule hover:text-ink hover:bg-panel ${t.id === actives[pn] ? 'text-ink bg-[var(--tab-active-bg,var(--panel))] shadow-[inset_0_-2px_0_var(--accent)]' : 'text-ink-2'} ${dragTab === t.id ? 'opacity-40' : ''}`}
                   onClick={() => setActive(pn, t.id)} onContextMenu={(e) => { e.preventDefault(); setTmenu({ x: e.clientX, y: e.clientY, id: t.id }) }}
                   onKeyDown={(e) => { // keyboard: Enter shows the tab, shift+F10 / the menu key opens its menu, alt+arrows move it
                     if (e.target !== e.currentTarget) return
@@ -674,12 +689,12 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
                   <button className={`btn-ghost btn-icon flex-none ${dirtyIds.has(t.id) ? 'text-edit hover:text-ink' : t.id === actives[pn] ? '' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}`} aria-label={dirtyIds.has(t.id) ? `Close ${tabText(t)} (has unsent changes)` : `Close ${tabText(t)}`} title={dirtyIds.has(t.id) ? 'Unsent changes. Click to close.' : 'Close'} onClick={(e) => { e.stopPropagation(); close(t.id) }}>{dirtyIds.has(t.id) ? <><span className="group-hover:hidden [button:hover_&]:hidden">●</span><span className="hidden group-hover:inline-flex"><Icon n="x" /></span></> : <Icon n="x" />}</button>
                 </div>
               ))}
-              <button className="btn-ghost btn-icon self-center ml-1 text-ink-3 hover:text-ink" aria-label="New query tab" title={`New query (${shortcutOf('new_query_tab')})`} onClick={() => { setFocus(pn); newQuery() }}><Icon n="plus" /></button>
+              <button className="btn-ghost btn-icon self-center ml-1 flex-none sticky right-0 bg-[var(--tabs-bg,var(--canvas))] text-ink-3 hover:text-ink" aria-label="New query tab" title={`New query (${shortcutOf('new_query_tab')})`} onClick={() => { setFocus(pn); newQuery() }}><Icon n="plus" /></button>
             </div>
           ))}
           {!tabs.some((t) => t.pane === 0) && <div className={`${EMPTY} col-start-1 row-start-2 font-sans`}>
             <p className="m-0">Pick a table from the list, or start a new query.</p>
-            <p className="mt-4 mb-0 flex flex-wrap gap-2"><button className="btn-primary" onClick={() => newQuery()}>New query</button><button onClick={() => setPalette(true)}>Open anything</button><button className="btn-ghost" onClick={() => setHelp(true)}>Key bindings</button></p>
+            <p className="mt-4 mb-0 flex flex-wrap gap-2"><button className="btn-primary" onClick={() => newQuery()}>New query</button><button onClick={() => setPalette(true)}>Open anything</button><button onClick={() => setHelp(true)}>Key bindings</button></p>
             <p className="mt-5 mb-0 text-[12.5px] text-ink-3 font-mono"><kbd>{shortcutOf('new_query_tab')}</kbd> for a query, <kbd>{shortcutOf('open_anything')}</kbd> to open anything, <kbd>{shortcutOf('help')}</kbd> for the list.</p>
           </div>}
           {split && !tabs.some((t) => t.pane === 1) && <div className={`${EMPTY} col-start-2 row-start-2 max-[760px]:col-start-1 max-[760px]:row-start-4`} onMouseDownCapture={() => setFocus(1)}>This pane is empty. Open a tab here, or <button className="btn-ghost" onClick={splitRight}>close the split</button>.</div>}
@@ -721,7 +736,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       {palette && <PaletteHost sid={sid} info={i} dbs={dbs.data?.databases ?? []} bindings={bindings} onTable={(o, nt) => openObj(o, true, undefined, !!nt)} onSql={newQuery} onDb={switchDb} onAction={(a) => act.current(a)} onNotify={notify} onClose={() => setPalette(false)} />}
       {plan && <PlanDialog sid={sid} plan={plan} onClose={() => setPlan(null)} onApplied={() => { setPlan(null); qc.invalidateQueries(); notify('Changes sent') }} />}
       {pending && machine.current && (
-        <div className="popover fixed right-3 bottom-3 z-[45] w-[min(760px,calc(100vw-24px))] grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-x-[18px] gap-y-[3px] px-3.5 py-2.5 max-h-[60vh] overflow-auto text-[12px] font-mono" role="status" aria-label="Keys after the prefix">
+        <div className="popover fixed right-3 bottom-3 z-[45] w-[min(900px,calc(100vw-24px))] grid grid-cols-[repeat(auto-fill,minmax(270px,1fr))] gap-x-[18px] gap-y-[3px] px-3.5 py-2.5 max-h-[60vh] overflow-auto text-[12px] font-mono" role="status" aria-label="Keys after the prefix">
           <div className={`${WK_ROW} col-span-full mb-1 text-ink-2`}>{display(km!.prefix)} then</div>
           {[...machine.current.bindings(pending)].sort((a, b) => Number(supported(b.Action)) - Number(supported(a.Action))).map((b) => (
             <div key={b.Context + b.Key} className={`${WK_ROW} min-w-0 ${supported(b.Action) ? '' : 'text-ink-3'}`} title={b.Desc}><kbd className={`shrink-0 ${supported(b.Action) ? '' : 'text-ink-3'}`}>{display(b.Key)}</kbd><span className="truncate">{b.Desc}</span></div>
@@ -734,6 +749,9 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       {tool === 'plugins' && <PluginsDialog sid={sid} ctx={pluginCtx} notify={notify} onSql={insertSql} onClose={() => setTool('')} />}
       {approval && <ApprovalDialog key={approval.id} approval={approval} answer={answerApproval} />}
       {tool === 'mcp' && <McpDialog onClose={() => setTool('')} />}
+      {tool === 'schedules' && <SchedulesDialog connection={i.name} onClose={() => setTool('')} />}
+      {tool === 'audit' && <AuditDialog connection={i.name} onClose={() => setTool('')} />}
+      {notebook && <NotebookDialog sid={sid} text={notebook.text} title={notebook.title} notify={notify} onClose={() => setNotebook(null)} />}
       {tool === 'schemadiff' && <SchemaDiffDialog sid={sid} info={i} onPlan={setPlan} onClose={() => setTool('')} />}
       {tool === 'datadiff' && <DataDiffDialog sid={sid} info={i} onPlan={setPlan} onClose={() => setTool('')} />}
       {fake && <FakeDataDialog sid={sid} obj={fake} onPlan={setPlan} notify={notify} onClose={() => setFake(null)} />}
@@ -783,7 +801,7 @@ const ASK_DB = 'webtuidb-ask-db' // new_session: focus the database picker once 
 
 // Open Anything: tables and other objects, saved queries, databases and the actions the web UI answers (Cancel running queries among them).
 // Open Anything entries that have no key binding; the labels are the terminal's.
-const FEATURES: [string, string][] = [['Pin connection to this tab', 'pin_connection'], ['Schema diff', 'schema_diff'], ['Data diff', 'data_diff'], ['Fake data', 'fake_rows'], ['MCP activity', 'mcp_log'], ['Clear console', 'clear_console'], ['Item overview', 'show_structure']]
+const FEATURES: [string, string][] = [['Pin connection to this tab', 'pin_connection'], ['Schema diff', 'schema_diff'], ['Data diff', 'data_diff'], ['Fake data', 'fake_rows'], ['MCP activity', 'mcp_log'], ['Scheduled queries', 'schedules'], ['Audit log', 'audit_log'], ['Save a notebook report', 'notebook'], ['Clear console', 'clear_console'], ['Item overview', 'show_structure']]
 // URL operation= spellings and the filter operator they mean
 const OPEN_OPS: Record<string, string> = { eq: '=', equal: '=', equals: '=', ne: '<>', neq: '<>', '!=': '<>', gt: '>', lt: '<', gte: '>=', lte: '<=', contain: 'Contains', contains: 'Contains', like: 'LIKE', in: 'IN', isnull: 'IS NULL', isnotnull: 'IS NOT NULL', startswith: 'Has prefix', endswith: 'Has suffix' }
 
@@ -825,8 +843,8 @@ export function Help({ km, onClose }: { km: Meta['keymap']; onClose: () => void 
             <section key={c}>
               <h3 className="mt-3 mb-1 text-[12.5px] text-ink-2 break-after-avoid">{c[0].toUpperCase() + c.slice(1)}</h3>
               {list.map((b) => (
-                <div key={b.Action + b.Key} className={`break-inside-avoid flex items-center gap-2.5 py-0.5 text-[12.5px] min-w-0 ${supported(b.Action) ? '' : 'text-ink-3'}`} title={supported(b.Action) ? b.Desc : 'Not in the web UI'}>
-                  <kbd className="min-w-[8em] shrink-0 text-center">{b.NoPrefix ? '' : display(km.prefix) + ' '}{display(b.Key)}</kbd><span className="truncate">{b.Desc}</span>
+                <div key={b.Action + b.Key} className={`break-inside-avoid flex items-baseline gap-2.5 py-0.5 text-[12.5px] min-w-0 ${supported(b.Action) ? '' : 'text-ink-3'}`} title={supported(b.Action) ? b.Desc : 'Not in the web UI'}>
+                  <kbd className="min-w-[8em] shrink-0 text-center">{b.NoPrefix ? '' : display(km.prefix) + ' '}{display(b.Key)}</kbd><span className="min-w-0 [overflow-wrap:anywhere]">{b.Desc}</span>
                 </div>
               ))}
             </section>
@@ -920,9 +938,9 @@ function Drawer({ kind, conn, dir, menus, notify, onUse, onRun, onInsert, onClos
   return (
     <div className="relative w-[clamp(240px,var(--dr-w,340px),34vw)] flex-none border-l border-rule flex flex-col min-h-0 bg-canvas font-mono max-[760px]:fixed max-[760px]:z-30 max-[760px]:inset-0 max-[760px]:w-full">
       <Splitter pane="dr" edge="left" label="Resize the side panel" />
-      <div className="toolbar"><strong className="flex-1 min-w-[7em] truncate font-medium" title={kind === 'history' ? 'History' : 'Saved queries'}>{kind === 'history' ? 'History' : 'Saved queries'}</strong>
+      <div className="toolbar !flex-nowrap !gap-1"><strong className="flex-1 min-w-[4em] truncate font-medium" title={kind === 'history' ? 'History' : 'Saved queries'}>{kind === 'history' ? 'History' : 'Saved queries'}</strong>
         {kind === 'history' && <>
-          <button className="btn-ghost" onClick={async () => { try { const f = await download('/history/export' + qs({ conn, format: 'csv' })); saveBlob(f.blob, `${conn}-history.csv`) } catch (e) { fail('Could not save history')(e) } }}>Save As…</button>
+          <button className="btn-ghost" onClick={async () => { try { const f = await download('/history/export' + qs({ conn, format: 'csv' })); saveBlob(f.blob, `${conn}-history.csv`) } catch (e) { fail('Could not save history')(e) } }}>Save as…</button>
           <label className="btn-ghost cursor-pointer border border-transparent px-1.5 hover:bg-raised">Import…<input type="file" accept=".csv,.json" hidden onChange={(e) => readFile(e, async (name, text) => { try { await api('POST', '/history/import', { Conn: conn, Format: name.endsWith('.csv') ? 'csv' : 'json', Content: text }); hist.refetch(); notify('Imported history') } catch (er) { fail('Could not import')(er) } })} /></label>
           <button className="btn-ghost" onClick={async () => { if (!(await confirm('Clear history for this connection?', undefined, 'Clear'))) return; try { await api('DELETE', '/history' + qs({ conn, all: 1 })) } catch (e) { notify(`Could not clear history: ${e instanceof Error ? e.message : e}`) } finally { hist.refetch() } }}>Clear</button>
         </>}
@@ -935,6 +953,8 @@ function Drawer({ kind, conn, dir, menus, notify, onUse, onRun, onInsert, onClos
       {kind === 'queries' && <div className="px-2.5 pt-2 pb-1"><Select aria-label="Sort queries" className="w-full bg-panel border-transparent" value={sort} onChange={(v) => setSort(v as typeof sort)} options={[{ value: 'name', label: 'Sort by name' }, { value: 'modified', label: 'Sort by modified' }, { value: 'created', label: 'Sort by created' }]} /></div>}
       <div className="overflow-auto flex-1">
         {(kind === 'history' ? hist : saved).error && <div className="text-del p-2.5 text-[12.5px]">{(kind === 'history' ? hist : saved).error!.message} <button className="btn-ghost" onClick={() => (kind === 'history' ? hist : saved).refetch()}>Retry</button></div>}
+        {kind === 'history' && hist.data?.length === 0 && <p className="m-0 px-3 py-3 font-sans text-[13px] text-ink-2">{q ? 'No statement in the history matches.' : 'Nothing has run on this connection yet. Statements you run and changes you send are kept here.'}</p>}
+        {kind === 'queries' && saved.data && list.length === 0 && <p className="m-0 px-3 py-3 font-sans text-[13px] text-ink-2">No saved queries yet. Use Save query in the editor to keep one, or Import… to add a .sql file.</p>}
         {kind === 'history' && (hist.data ?? []).map((h) => (
           <div key={h.id} className={HIST} tabIndex={0} onClick={() => onUse(h.sql)} onKeyDown={(e) => { if (e.target === e.currentTarget) { if (e.key === 'Enter') onUse(h.sql); else menuKey(e, { h: { id: h.id, sql: h.sql } }) } }} onContextMenu={(e) => openMenu(e, { h: { id: h.id, sql: h.sql } })}><pre className={HIST_PRE}>{h.sql}</pre><div className="text-ink-2 text-[11.5px]">{new Date(h.time).toLocaleString()}</div>
             <div className="flex flex-wrap gap-0.5 mt-1 opacity-60 group-hover/h:opacity-100 group-focus-within/h:opacity-100" onClick={(e) => e.stopPropagation()}>

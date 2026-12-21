@@ -76,7 +76,7 @@ func TestConnectionsRoundTripAndPerms(t *testing.T) {
 }
 
 func TestConnectionsRejectBad(t *testing.T) {
-	if cs, err := LoadConnections(write(t, "[[connection]]\nname='a'\ndriver='oracle'\n")); err != nil || len(cs) != 1 || cs[0].Unusable == "" {
+	if cs, err := LoadConnections(write(t, "[[connection]]\nname='a'\ndriver='db2'\n")); err != nil || len(cs) != 1 || cs[0].Unusable == "" {
 		t.Errorf("unknown driver loads as unusable: %v %+v", err, cs)
 	}
 	if _, err := LoadConnections(write(t, "[[connection]]\nname='a'\ndriver='redis'\n[[connection]]\nname='a'\ndriver='redis'\n")); err == nil {
@@ -96,7 +96,7 @@ func TestURL(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(back, c) {
 		t.Errorf("round trip: %+v vs %+v (%v)", back, c, err)
 	}
-	if _, err := ParseURL("oracle://x"); err == nil {
+	if _, err := ParseURL("db2://x"); err == nil {
 		t.Error("unsupported scheme")
 	}
 	if c, _ := ParseURL("redis://localhost"); c.Name != "localhost" || c.EffectivePort() != 6379 {

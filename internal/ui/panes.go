@@ -227,6 +227,12 @@ func (w *Workspace) toolsAction(name string) tea.Cmd {
 		return w.goHist(1)
 	case "mcp_log":
 		return w.mcpLog()
+	case "schedules":
+		return w.schedulesAction()
+	case "audit_log":
+		return w.auditLogAction()
+	case "notebook":
+		return w.notebookAction()
 	}
 	return nil
 }
