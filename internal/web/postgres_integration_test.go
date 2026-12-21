@@ -8,22 +8,22 @@ import (
 	"os"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/store"
-	"webtuidb/internal/web"
+	"manydb/internal/config"
+	"manydb/internal/store"
+	"manydb/internal/web"
 
-	_ "webtuidb/internal/db/postgres"
+	_ "manydb/internal/db/postgres"
 )
 
 // Real driver, real server: open -> rows -> edit -> plan -> apply -> verify -> restore.
-// Run with WEBTUIDB_INTEGRATION=1 and `make up` (compose postgres).
+// Run with MANYDB_INTEGRATION=1 and `make up` (compose postgres).
 func TestPostgresRoundTrip(t *testing.T) {
-	if os.Getenv("WEBTUIDB_INTEGRATION") == "" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 (and `make up`) to run")
+	if os.Getenv("MANYDB_INTEGRATION") == "" {
+		t.Skip("set MANYDB_INTEGRATION=1 (and `make up`) to run")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_POSTGRES")
+	url := os.Getenv("MANYDB_TEST_POSTGRES")
 	if url == "" {
-		url = "postgres://webtuidb:webtuidb@127.0.0.1:55432/webtuidb"
+		url = "postgres://manydb:manydb@127.0.0.1:55432/manydb"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {

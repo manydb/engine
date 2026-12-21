@@ -5,13 +5,13 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"manydb/internal/mcp"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"webtuidb/internal/mcp"
 )
 
 func (s *Server) mcpLog(r *http.Request) (any, error) {
@@ -120,11 +120,11 @@ func (s *Server) serveMCP(ctx context.Context) {
 	}
 	tls := c.TLSCert != "" && c.TLSKey != ""
 	if tls != (c.TLSCert != "" || c.TLSKey != "") {
-		fmt.Fprintln(os.Stderr, "webtuidb: mcp: tls_cert and tls_key must be set together")
+		fmt.Fprintln(os.Stderr, "manydb: mcp: tls_cert and tls_key must be set together")
 		return
 	}
 	if !tls && !loopback(addr) {
-		fmt.Fprintf(os.Stderr, "webtuidb: WARNING: MCP is served as plain HTTP on %s; bearer tokens cross the network unencrypted (set [mcp] tls_cert and tls_key)\n", addr)
+		fmt.Fprintf(os.Stderr, "manydb: WARNING: MCP is served as plain HTTP on %s; bearer tokens cross the network unencrypted (set [mcp] tls_cert and tls_key)\n", addr)
 	}
 	srv := &http.Server{Addr: addr, Handler: s.mcp.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -140,7 +140,7 @@ func (s *Server) serveMCP(ctx context.Context) {
 		err = srv.ListenAndServe()
 	}
 	if err != nil && err != http.ErrServerClosed {
-		fmt.Fprintln(os.Stderr, "webtuidb: mcp:", err)
+		fmt.Fprintln(os.Stderr, "manydb: mcp:", err)
 	}
 }
 

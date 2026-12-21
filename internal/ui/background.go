@@ -9,7 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // liveMsg runs f on the UI loop. Background jobs report through it because wsMsg results wait

@@ -13,9 +13,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/safemode"
+	"manydb/internal/config"
+	"manydb/internal/keymap"
+	"manydb/internal/safemode"
 )
 
 // welcome is the connection list shown at startup.
@@ -736,14 +736,18 @@ func (w *welcome) view(th Theme, W, H int) string {
 	}
 	if H >= 26 {
 		for i, l := range Logo {
-			line := "  " + th.LogoStyle(i, len(Logo)).Render(Mark[i]) + "   " + th.LogoStyle(i, len(Logo)).Render(l)
+			mark := strings.Repeat(" ", markW) // the mark stands on the baseline; the row under it is the tail of the y
+			if i < len(Mark) {
+				mark = Mark[i]
+			}
+			line := "  " + th.LogoStyle(i, len(Logo)).Render(mark) + "   " + th.LogoStyle(i, len(Logo)).Render(l)
 			if W >= logoW+50 && i < len(tag) {
 				line += "   " + tag[i]
 			}
 			head = append(head, line)
 		}
 	} else {
-		head = append(head, "  "+th.LogoStyle(0, 1).Render("webtuidb")+"  "+tag[0])
+		head = append(head, "  "+th.LogoStyle(0, 1).Render("manydb")+"  "+tag[0])
 	}
 	head = append(head, "")
 	// ---- engine strip: one logo tile per driver; the cursor filters the list and pre-fills n
@@ -816,7 +820,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  "+th.chips("n", "create one"),
 			"  "+th.chips("i", "import a URL such as postgresql://user:pw@host/db"),
 			"",
-			"  "+th.Dim.Render("or start with one:  webtuidb postgresql://user:pw@host:5432/db"))
+			"  "+th.Dim.Render("or start with one:  manydb postgresql://user:pw@host:5432/db"))
 	} else {
 		list = append(list, "   "+th.Section.Render(fit("NAME", 26)+fit("DRIVER", 12)+fit("HOST", addrW)+fit("LAST", lastW)+"TAG"))
 	}
@@ -899,9 +903,9 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  " + th.chips(k(keymap.Grid, "filters"), "filter rows", k(g, "safe_mode"), "safe mode"),
 			"",
 			" " + th.Section.Render("Files"),
-			"  " + th.Dim.Render("~/.config/webtuidb/connections.toml"),
-			"  " + th.Dim.Render("~/.config/webtuidb/config.toml   keys and prefix"),
-			"  " + th.Dim.Render("webtuidb -keys prints your bindings"),
+			"  " + th.Dim.Render("~/.config/manydb/connections.toml"),
+			"  " + th.Dim.Render("~/.config/manydb/config.toml   keys and prefix"),
+			"  " + th.Dim.Render("manydb -keys prints your bindings"),
 		}
 		side := frame(th, "Quick start", "", strings.Join(qs, "\n"), sideW, bodyH, false)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, listFrame, " ", side)

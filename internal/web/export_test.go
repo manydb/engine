@@ -2,10 +2,10 @@ package web
 
 import (
 	"bytes"
+	"manydb/internal/config"
 	"os"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestExportModes(t *testing.T) {
@@ -61,7 +61,7 @@ func TestExportViaPostKeepsPassphraseOutOfURL(t *testing.T) {
 func TestSessionCloseRemovesExportFile(t *testing.T) {
 	e := newEnv(t, "")
 	id := e.open()
-	f, _ := os.CreateTemp("", "webtuidb-export-*")
+	f, _ := os.CreateTemp("", "manydb-export-*")
 	f.Close()
 	ss := e.s.sessions[id]
 	ss.jobs["j"] = &job{file: f.Name(), done: true}

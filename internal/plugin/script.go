@@ -15,7 +15,7 @@ import (
 
 	"github.com/dop251/goja"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // jsTimeout bounds one script run; the script is interrupted, not left spinning.

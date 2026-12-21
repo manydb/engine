@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"manydb/internal/db"
+	"manydb/internal/store"
 	"net/http"
 	"path"
 	"strings"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
 )
 
 func (s *Server) history(r *http.Request) (any, error) {

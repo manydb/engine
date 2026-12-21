@@ -1,6 +1,6 @@
 ---
 title: Snowflake
-description: What webtuidb supports on Snowflake over its SQL API, and how to authenticate.
+description: What manydb supports on Snowflake over its SQL API, and how to authenticate.
 weight: 105
 ---
 

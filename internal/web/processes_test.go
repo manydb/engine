@@ -2,10 +2,10 @@ package web
 
 import (
 	"context"
+	"manydb/internal/config"
+	"manydb/internal/ui"
 	"sync/atomic"
 	"testing"
-	"webtuidb/internal/config"
-	"webtuidb/internal/ui"
 )
 
 func TestProcessesKillGated(t *testing.T) {

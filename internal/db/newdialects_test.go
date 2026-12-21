@@ -221,10 +221,10 @@ func TestPlanSQLNewDialects(t *testing.T) {
 
 func TestPageStatementNewDialects(t *testing.T) {
 	for name, want := range map[string]string{
-		"sqlite":   "SELECT * FROM (SELECT a FROM t\n) AS \"webtuidb_page\" LIMIT 5 OFFSET 10",
-		"mssql":    "SELECT * FROM (SELECT a FROM t\n) AS [webtuidb_page] ORDER BY (SELECT NULL) OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
-		"oracle":   "SELECT * FROM (SELECT a FROM t\n) \"webtuidb_page\" OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
-		"bigquery": "SELECT * FROM (SELECT a FROM t\n) AS `webtuidb_page` LIMIT 5 OFFSET 10",
+		"sqlite":   "SELECT * FROM (SELECT a FROM t\n) AS \"manydb_page\" LIMIT 5 OFFSET 10",
+		"mssql":    "SELECT * FROM (SELECT a FROM t\n) AS [manydb_page] ORDER BY (SELECT NULL) OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+		"oracle":   "SELECT * FROM (SELECT a FROM t\n) \"manydb_page\" OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+		"bigquery": "SELECT * FROM (SELECT a FROM t\n) AS `manydb_page` LIMIT 5 OFFSET 10",
 	} {
 		got, ok := PageStatement(name, "SELECT a FROM t;", 5, 10)
 		if !ok || got != want {

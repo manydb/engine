@@ -17,11 +17,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"webtuidb/internal/board"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/store"
+	"manydb/internal/board"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/store"
 )
 
 const (
@@ -228,7 +228,7 @@ type sqlIn struct {
 }
 
 func (s *Server) build(tok *config.MCPToken) *sdk.Server {
-	srv := sdk.NewServer(&sdk.Implementation{Name: "webtuidb", Version: "0.1"}, nil)
+	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: "0.1"}, nil)
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 var ctx = context.Background()

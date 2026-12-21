@@ -3,11 +3,11 @@ package web
 import (
 	"encoding/json"
 	"io"
+	"manydb/internal/config"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestQueryUpdateAndDeleteGuards(t *testing.T) {

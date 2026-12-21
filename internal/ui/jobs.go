@@ -11,7 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/menus"
+	"manydb/internal/menus"
 )
 
 type jobEntry struct {
@@ -126,7 +126,7 @@ func (a *App) finishSignal(msg string) tea.Cmd {
 		}
 		return r
 	}, msg)
-	return tea.Raw("\a\x1b]9;" + msg + "\x07\x1b]777;notify;webtuidb;" + msg + "\x07")
+	return tea.Raw("\a\x1b]9;" + msg + "\x07\x1b]777;notify;manydb;" + msg + "\x07")
 }
 
 // jobsDlg lists the workspace's jobs. Enter opens the row menu (menus.Jobs); s stops, o opens the folder, d dismisses.

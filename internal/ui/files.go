@@ -12,8 +12,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 func (s *sidebar) saveHistory() tea.Cmd {

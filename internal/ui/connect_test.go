@@ -3,7 +3,7 @@ package ui
 import (
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestConnectIsGuardedAndCancellable(t *testing.T) {

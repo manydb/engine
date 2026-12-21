@@ -8,8 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
 )
 
 // structure grid columns

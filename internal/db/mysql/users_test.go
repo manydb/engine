@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestPlanUser(t *testing.T) {

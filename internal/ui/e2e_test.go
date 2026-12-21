@@ -11,19 +11,19 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/store"
 
-	_ "webtuidb/internal/db/mysql"
-	_ "webtuidb/internal/db/postgres"
+	_ "manydb/internal/db/mysql"
+	_ "manydb/internal/db/postgres"
 )
 
-// End-to-end: real UI model, real driver, real database. Run with WEBTUIDB_INTEGRATION=1 (make up first).
+// End-to-end: real UI model, real driver, real database. Run with MANYDB_INTEGRATION=1 (make up first).
 func newRealHarness(t *testing.T, urlEnv, def string) *harness {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") == "" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 (and `make up`) to run")
+	if os.Getenv("MANYDB_INTEGRATION") == "" {
+		t.Skip("set MANYDB_INTEGRATION=1 (and `make up`) to run")
 	}
 	u := os.Getenv(urlEnv)
 	if u == "" {
@@ -67,7 +67,7 @@ func (h *harness) query(sql string) []string {
 
 func e2eSQL(t *testing.T, name, urlEnv, def string) {
 	h := newRealHarness(t, urlEnv, def)
-	tbl := fmt.Sprintf("webtuidb_e2e_%d", time.Now().UnixNano()%1_000_000)
+	tbl := fmt.Sprintf("manydb_e2e_%d", time.Now().UnixNano()%1_000_000)
 	h.press("enter")
 	if h.a.ws() == nil {
 		t.Fatalf("connect failed:\n%s", h.screen())
@@ -175,9 +175,9 @@ func e2eSQL(t *testing.T, name, urlEnv, def string) {
 }
 
 func TestE2EPostgres(t *testing.T) {
-	e2eSQL(t, "postgres", "WEBTUIDB_TEST_URL_POSTGRES", "postgresql://webtuidb:webtuidb@127.0.0.1:55432/webtuidb")
+	e2eSQL(t, "postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb")
 }
 
 func TestE2EMySQL(t *testing.T) {
-	e2eSQL(t, "mysql", "WEBTUIDB_TEST_URL_MYSQL", "mysql://webtuidb:webtuidb@127.0.0.1:53306/webtuidb")
+	e2eSQL(t, "mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb")
 }

@@ -11,7 +11,7 @@ Two per-installation protections sit between both front ends (and the MCP server
 ```toml
 [security]
 audit = true
-audit_file = ""     # default: audit.log in the data folder (~/.local/share/webtuidb)
+audit_file = ""     # default: audit.log in the data folder (~/.local/share/manydb)
 ```
 
 With `audit = true`, every statement that reaches a server is appended to the log as one JSON line: the time, the front end (`tui`, `web`, `mcp`, `schedule`, `notebook`), the operating-system user, the connection, the database, the statement, whether it worked, the error, the duration and the row count. Changes made through the grid are logged in their display form, so a password the planner hides stays hidden.
@@ -21,12 +21,12 @@ With `audit = true`, every statement that reaches a server is appended to the lo
 - Read it with **Open anything → Audit log** (this connection, or all with `a` / the checkbox), or from a shell:
 
 ```sh
-webtuidb -audit                         # the newest 200 entries, oldest first
-webtuidb -audit -audit-filter prod      # entries mentioning "prod"
-webtuidb -audit -audit-last 0           # all of them
+manydb -audit                         # the newest 200 entries, oldest first
+manydb -audit -audit-filter prod      # entries mentioning "prod"
+manydb -audit -audit-last 0           # all of them
 ```
 
-Details and limits: the log records what webtuidb sent, on this machine. It is a file the same user can edit, so it is a record for review, not tamper-proof evidence. Catalog browsing (listing tables, reading rows of a table tab) is not logged; statements are.
+Details and limits: the log records what manydb sent, on this machine. It is a file the same user can edit, so it is a record for review, not tamper-proof evidence. Catalog browsing (listing tables, reading rows of a table tab) is not logged; statements are.
 
 ## Column masking
 

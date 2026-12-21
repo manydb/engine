@@ -1,4 +1,4 @@
-// webtuidb's icon set. Drawn on a 56 grid in thin ink lines (1.25px at any size), with the one part that says what
+// manydb's icon set. Drawn on a 56 grid in thin ink lines (1.25px at any size), with the one part that says what
 // the icon is about filled with the theme gradient (#wt-grad, in Gradients below: Tokyo Night blue, purple, pink,
 // orange). The four feature icons loop a small motion that acts the feature out; the grid icons move on hover.
 // The motion itself is CSS in globals.css (.ic-*), and stops under prefers-reduced-motion.

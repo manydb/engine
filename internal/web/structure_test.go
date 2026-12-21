@@ -1,8 +1,8 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"testing"
-	"webtuidb/internal/db"
 )
 
 func TestAlterColumnPlansARename(t *testing.T) {

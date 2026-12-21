@@ -8,8 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func testGrid() *Grid {

@@ -12,8 +12,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 type Var struct {

@@ -10,8 +10,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/store"
+	"manydb/internal/ai"
+	"manydb/internal/store"
 )
 
 func (w *Workspace) chatStore() *store.Chats {

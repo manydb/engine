@@ -1,6 +1,6 @@
 ---
 title: SQL Server
-description: What webtuidb supports on Microsoft SQL Server and Azure SQL.
+description: What manydb supports on Microsoft SQL Server and Azure SQL.
 weight: 103
 ---
 
@@ -33,5 +33,5 @@ options = { instance = "SQLEXPRESS" }   # a named instance, when there is one
 - There is no plan view (`EXPLAIN` does not exist; `SET SHOWPLAN` needs a session of its own).
 - Changing a default drops and re-creates its constraint (the name is looked up when the statement runs).
 - `CREATE`, `ALTER` and `DROP DATABASE` cannot run inside a transaction, so a batch holding one is applied statement by statement and the error says what stayed applied.
-- `read_only = true` is checked by webtuidb and sets `ApplicationIntent=ReadOnly`; it does not make a login unable to write.
+- `read_only = true` is checked by manydb and sets `ApplicationIntent=ReadOnly`; it does not make a login unable to write.
 - `LIKE` filters escape `[` as well, which opens a character class in T-SQL.

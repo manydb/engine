@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM13ToggleExtraAddsAndRemovesFlags(t *testing.T) {

@@ -1,8 +1,8 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
-	"webtuidb/internal/db"
 )
 
 // explain plans (never runs) one statement: ExplainStatement is plan-only, so no safe-mode gate is

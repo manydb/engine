@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"manydb/internal/db"
+	"manydb/internal/importer"
 	"mime"
 	"net/http"
 	"os"
 	"strings"
 	"time"
-	"webtuidb/internal/db"
-	"webtuidb/internal/importer"
 )
 
 const maxUpload int64 = 512 << 20
@@ -89,7 +89,7 @@ func importInput(r *http.Request, spool bool, charge func(n int64) (release func
 					return req, nil, cleanup, err
 				}
 			}
-			f, err := os.CreateTemp("", "webtuidb-import-*")
+			f, err := os.CreateTemp("", "manydb-import-*")
 			if err != nil {
 				release()
 				return req, nil, cleanup, err

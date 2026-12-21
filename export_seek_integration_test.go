@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type rowSpy struct {
@@ -31,18 +31,18 @@ func (s *rowSpy) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 // TestExportWalksByKeyOnEveryEngine exports a 2,500-row table (three pages) from each SQL engine and checks
 // every row comes out once, in key order, whichever way the engine was paged.
 func TestExportWalksByKeyOnEveryEngine(t *testing.T) {
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1")
 	}
 	const n = 2500
 	engines := []struct{ url, create, fill string }{
-		{"postgresql://webtuidb:webtuidb@127.0.0.1:55432/webtuidb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO seek_t SELECT i * 2 - 1000, 'v' || i FROM generate_series(1, 2500) i"},
-		{"cockroachdb://webtuidb@127.0.0.1:56257/webtuidb?sslmode=disable", "CREATE TABLE seek_t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO seek_t SELECT i * 2 - 1000, 'v' || i::text FROM generate_series(1, 2500) i"},
-		{"mysql://webtuidb:webtuidb@127.0.0.1:53306/webtuidb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "INSERT INTO seek_t WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 49) SELECT i * 2 - 1000, CONCAT('v', i) FROM (SELECT a.n * 50 + b.n + 1 AS i FROM d a CROSS JOIN d b) x"},
-		{"mariadb://webtuidb:webtuidb@127.0.0.1:53307/webtuidb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "INSERT INTO seek_t SELECT CAST(seq AS SIGNED) * 2 - 1000, CONCAT('v', seq) FROM seq_1_to_2500"},
-		{"clickhouse://webtuidb:webtuidb@127.0.0.1:59000/webtuidb", "CREATE TABLE seek_t (id Int64, v String) ENGINE = MergeTree ORDER BY id PRIMARY KEY id", "INSERT INTO seek_t SELECT number * 2 - 998, concat('v', toString(number + 1)) FROM numbers(2500)"},
-		{"sqlserver://sa:Webtuidb_1234@127.0.0.1:51433/master", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "WITH c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2500) INSERT INTO seek_t SELECT i * 2 - 1000, CONCAT('v', i) FROM c OPTION (MAXRECURSION 0)"},
-		{"oracle://webtuidb:webtuidb@127.0.0.1:51521/FREEPDB1", "CREATE TABLE seek_t (id NUMBER(10) PRIMARY KEY, v VARCHAR2(20))", "INSERT INTO seek_t SELECT LEVEL * 2 - 1000, 'v' || LEVEL FROM dual CONNECT BY LEVEL <= 2500"},
+		{"postgresql://manydb:manydb@127.0.0.1:55432/manydb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO seek_t SELECT i * 2 - 1000, 'v' || i FROM generate_series(1, 2500) i"},
+		{"cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable", "CREATE TABLE seek_t (id INT PRIMARY KEY, v TEXT)", "INSERT INTO seek_t SELECT i * 2 - 1000, 'v' || i::text FROM generate_series(1, 2500) i"},
+		{"mysql://manydb:manydb@127.0.0.1:53306/manydb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "INSERT INTO seek_t WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 49) SELECT i * 2 - 1000, CONCAT('v', i) FROM (SELECT a.n * 50 + b.n + 1 AS i FROM d a CROSS JOIN d b) x"},
+		{"mariadb://manydb:manydb@127.0.0.1:53307/manydb", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "INSERT INTO seek_t SELECT CAST(seq AS SIGNED) * 2 - 1000, CONCAT('v', seq) FROM seq_1_to_2500"},
+		{"clickhouse://manydb:manydb@127.0.0.1:59000/manydb", "CREATE TABLE seek_t (id Int64, v String) ENGINE = MergeTree ORDER BY id PRIMARY KEY id", "INSERT INTO seek_t SELECT number * 2 - 998, concat('v', toString(number + 1)) FROM numbers(2500)"},
+		{"sqlserver://sa:Manydb_1234@127.0.0.1:51433/master", "CREATE TABLE seek_t (id INT PRIMARY KEY, v VARCHAR(20))", "WITH c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2500) INSERT INTO seek_t SELECT i * 2 - 1000, CONCAT('v', i) FROM c OPTION (MAXRECURSION 0)"},
+		{"oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1", "CREATE TABLE seek_t (id NUMBER(10) PRIMARY KEY, v VARCHAR2(20))", "INSERT INTO seek_t SELECT LEVEL * 2 - 1000, 'v' || LEVEL FROM dual CONNECT BY LEVEL <= 2500"},
 	}
 	for _, e := range engines {
 		c, err := config.ParseURL(e.url)

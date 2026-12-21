@@ -346,7 +346,7 @@ export function DataTab({ sid, info, meta, obj, notify, active, initFilters, ini
   // column header menu: the entries come from meta.menus.header; col is the header it was opened on
   const filterColumn = (col: string) => {
     setView('data'); setShowBar(true)
-    setTimeout(() => window.dispatchEvent(new CustomEvent('webtuidb:filter-column', { detail: { column: col, sid, key: recentKey(obj) } })), 80) // FilterBar presets its blank filter to this column
+    setTimeout(() => window.dispatchEvent(new CustomEvent('manydb:filter-column', { detail: { column: col, sid, key: recentKey(obj) } })), 80) // FilterBar presets its blank filter to this column
   }
   const colAct = (action: string, col: string) => {
     const hide = () => { if (visible.length > 1) change<string[]>(setHidden)([...hidden, col]); else notify('At least one column must stay visible') }
@@ -493,17 +493,17 @@ export function DataTab({ sid, info, meta, obj, notify, active, initFilters, ini
     column_menu: () => { if (view === 'data' && res) headerAt(cc()) },
     quick_look: () => { if (selRow) setCell({ row: selRow.key, col: res!.columns[cc()]?.name ?? res!.columns[0].name, readOnly: true }) },
   }
-  useEffect(() => { // webtuidb:cell: a plugin asks for the grid cursor's value (the TUI's Cell)
+  useEffect(() => { // manydb:cell: a plugin asks for the grid cursor's value (the TUI's Cell)
     if (!active) return
     const h = (e: Event) => { if (selRow && res && view === 'data') (e as CustomEvent).detail.v = shown(selRow)[cc()] ?? '' }
-    window.addEventListener('webtuidb:cell', h)
-    return () => window.removeEventListener('webtuidb:cell', h)
+    window.addEventListener('manydb:cell', h)
+    return () => window.removeEventListener('manydb:cell', h)
   })
   useEffect(() => {
     if (!active) return
     const h = (e: Event) => { if (e.defaultPrevented) return; const f = keyActions[(e as CustomEvent).detail.action]; if (f) { e.preventDefault(); f() } } // the sidebar answers first when it holds the marked tables
-    window.addEventListener('webtuidb:action', h)
-    return () => window.removeEventListener('webtuidb:action', h)
+    window.addEventListener('manydb:action', h)
+    return () => window.removeEventListener('manydb:action', h)
   })
 
   return (

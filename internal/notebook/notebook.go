@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // Cell is one statement with the note that precedes it.

@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var errReadOnly = errors.New("connection is read_only")

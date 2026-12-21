@@ -1,4 +1,4 @@
-// Package web serves the webtuidb engine over a local HTTP+JSON API and the embedded web app.
+// Package web serves the manydb engine over a local HTTP+JSON API and the embedded web app.
 // It only wraps db.Session, store and config; the terminal UI is untouched.
 package web
 
@@ -28,11 +28,11 @@ import (
 	"syscall"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/crashlog"
-	"webtuidb/internal/mcp"
-	"webtuidb/internal/store"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/crashlog"
+	"manydb/internal/mcp"
+	"manydb/internal/store"
+	"manydb/internal/ui"
 )
 
 //go:embed all:dist
@@ -136,29 +136,29 @@ func Run(o Options) error {
 	}
 	s := New(o)
 	if d := devOrigins(); len(d) > 0 {
-		fmt.Fprintf(os.Stderr, "webtuidb: WARNING: WEBTUIDB_DEV_ORIGIN lets %s call the API (token still required); unset it outside development\n", strings.Join(d, ", "))
+		fmt.Fprintf(os.Stderr, "manydb: WARNING: MANYDB_DEV_ORIGIN lets %s call the API (token still required); unset it outside development\n", strings.Join(d, ", "))
 	}
 	ln, err := net.Listen("tcp", o.Listen)
 	if err != nil {
 		return err
 	}
 	if !s.tls() && !loopback(o.Listen) {
-		fmt.Fprintf(os.Stderr, "webtuidb: WARNING: serving plain HTTP on %s; the token, any login password and your data cross the network unencrypted (set [web] tls_cert and tls_key)\n", o.Listen)
+		fmt.Fprintf(os.Stderr, "manydb: WARNING: serving plain HTTP on %s; the token, any login password and your data cross the network unencrypted (set [web] tls_cert and tls_key)\n", o.Listen)
 	}
 	url := fmt.Sprintf("%s://%s/", s.scheme(), ln.Addr())
 	if o.Secure {
 		url += "#token=" + s.o.Token
 	}
-	fmt.Println("webtuidb web UI:", url)
+	fmt.Println("manydb web UI:", url)
 	if up := o.Update; up != nil && o.Cfg.General.AutoUpdate {
 		go func() {
 			if m := up(); m != "" {
-				fmt.Fprintln(os.Stderr, "webtuidb:", m)
+				fmt.Fprintln(os.Stderr, "manydb:", m)
 			}
 		}()
 	}
 	if _, err := fs.Stat(distFS, "dist/index.html"); err != nil {
-		fmt.Fprintln(os.Stderr, "webtuidb: the web app is not built into this binary; run `make web` then `make build` (the API still works)")
+		fmt.Fprintln(os.Stderr, "manydb: the web app is not built into this binary; run `make web` then `make build` (the API still works)")
 	}
 	if o.Open {
 		openBrowser(url)
@@ -175,7 +175,7 @@ func Run(o Options) error {
 		sh, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(sh); err != nil {
-			fmt.Fprintln(os.Stderr, "webtuidb: shutdown:", err)
+			fmt.Fprintln(os.Stderr, "manydb: shutdown:", err)
 		}
 	}()
 	go s.reapIdle(ctx, idleSessionTTL)
@@ -208,7 +208,7 @@ func openBrowser(url string) {
 		cmd = exec.Command("xdg-open", url)
 	}
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintln(os.Stderr, "webtuidb: could not open the browser:", err)
+		fmt.Fprintln(os.Stderr, "manydb: could not open the browser:", err)
 		return
 	}
 	go cmd.Wait()
@@ -232,11 +232,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-// devOrigins is the explicit allow-list in WEBTUIDB_DEV_ORIGIN (comma separated origins such as
+// devOrigins is the explicit allow-list in MANYDB_DEV_ORIGIN (comma separated origins such as
 // http://localhost:5173), for a front end served from another port. Empty = none.
 func devOrigins() []string {
 	var out []string
-	for _, o := range strings.Split(os.Getenv("WEBTUIDB_DEV_ORIGIN"), ",") {
+	for _, o := range strings.Split(os.Getenv("MANYDB_DEV_ORIGIN"), ",") {
 		if o = strings.TrimRight(strings.TrimSpace(o), "/"); o != "" {
 			out = append(out, o)
 		}
@@ -258,7 +258,7 @@ func effPort(scheme, port string) string {
 // originOK checks Origin against the configured listen address, not the client-supplied Host
 // (DNS rebinding). On a loopback listener the Origin must be a loopback host on the listen port, or
 // equal the Host header (the Vite dev server proxies without rewriting Host); any other origin must
-// be listed in WEBTUIDB_DEV_ORIGIN.
+// be listed in MANYDB_DEV_ORIGIN.
 func (s *Server) originOK(r *http.Request) bool {
 	o := r.Header.Get("Origin")
 	if o == "" {
@@ -296,7 +296,7 @@ func (s *Server) authorized(r *http.Request) bool {
 // credentialed: with --secure, the bearer token; with a [web] password, the login cookie (in place of the token).
 // Without either, any client that reached a loopback listener by a loopback name: the Host check stops DNS
 // rebinding (a foreign name resolved to 127.0.0.1), which the Origin check misses on a same-origin GET. A
-// non-loopback listener with neither is the open server main.go only starts with WEBTUIDB_INSECURE=1.
+// non-loopback listener with neither is the open server main.go only starts with MANYDB_INSECURE=1.
 func (s *Server) credentialed(r *http.Request) bool {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if s.o.Secure && subtle.ConstantTimeCompare([]byte(got), []byte(s.o.Token)) == 1 {
@@ -361,7 +361,7 @@ func (s *Server) call(h handler, r *http.Request) (v any, err error) {
 func (s *Server) api(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.originOK(r) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "origin not allowed (set WEBTUIDB_DEV_ORIGIN=http://host:port to allow a dev front end)"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "origin not allowed (set MANYDB_DEV_ORIGIN=http://host:port to allow a dev front end)"})
 			return
 		}
 		if !s.credentialed(r) {

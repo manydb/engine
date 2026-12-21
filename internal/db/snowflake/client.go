@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 type client struct {
@@ -86,7 +86,7 @@ func (c *client) do(ctx context.Context, method, path string, body any) (*respon
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "webtuidb/1.0")
+	req.Header.Set("User-Agent", "manydb/1.0")
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

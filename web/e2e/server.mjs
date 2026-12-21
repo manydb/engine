@@ -1,4 +1,4 @@
-// Starts webtuidb --frontend for the browser tests with a throwaway config: nothing of the developer's own
+// Starts manydb --frontend for the browser tests with a throwaway config: nothing of the developer's own
 // connections, history or settings is read or written. The SQLite file is created and filled by the
 // connection's bootstrap statements.
 import { spawn } from 'node:child_process'
@@ -9,13 +9,13 @@ import { fileURLToPath } from 'node:url'
 
 const port = process.argv[2] ?? '7812'
 const here = dirname(fileURLToPath(import.meta.url))
-const bin = resolve(process.env.WEBTUIDB_BIN ?? join(here, '..', '..', process.platform === 'win32' ? 'webtuidb.exe' : 'webtuidb'))
+const bin = resolve(process.env.MANYDB_BIN ?? join(here, '..', '..', process.platform === 'win32' ? 'manydb.exe' : 'manydb'))
 if (!existsSync(bin)) {
-  console.error(`webtuidb binary not found at ${bin}: run "make web build" in the repository root, or set WEBTUIDB_BIN`)
+  console.error(`manydb binary not found at ${bin}: run "make web build" in the repository root, or set MANYDB_BIN`)
   process.exit(1)
 }
-const root = mkdtempSync(join(tmpdir(), 'webtuidb-e2e-'))
-const cfg = join(root, 'config', 'webtuidb'), data = join(root, 'data')
+const root = mkdtempSync(join(tmpdir(), 'manydb-e2e-'))
+const cfg = join(root, 'config', 'manydb'), data = join(root, 'data')
 mkdirSync(cfg, { recursive: true }); mkdirSync(data, { recursive: true })
 const toml = (s) => JSON.stringify(s) // a TOML basic string takes the same escapes
 const seed = [
@@ -35,7 +35,7 @@ writeFileSync(join(cfg, 'config.toml'), `[general]\nauto_update = false\n\n[secu
 
 const child = spawn(bin, ['--frontend', '--listen', `127.0.0.1:${port}`], {
   stdio: 'inherit',
-  env: { ...process.env, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: data, HOME: root, WEBTUIDB_TOKEN: '', WEBTUIDB_PASSWORD: '' },
+  env: { ...process.env, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: data, HOME: root, MANYDB_TOKEN: '', MANYDB_PASSWORD: '' },
 })
 const stop = () => { child.kill('SIGTERM'); try { rmSync(root, { recursive: true, force: true }) } catch { /* the folder is temporary either way */ } }
 process.on('SIGTERM', () => { stop(); process.exit(0) })

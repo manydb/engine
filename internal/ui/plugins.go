@@ -10,11 +10,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/mcp"
-	"webtuidb/internal/plugin"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/mcp"
+	"manydb/internal/plugin"
 )
 
 func pluginNames() []string {

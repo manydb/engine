@@ -3,7 +3,7 @@ title: Development
 weight: 16
 ---
 
-How webtuidb is built, tested and kept consistent, for anyone who wants to build it from source, change it or send a fix. The terminal UI and the web UI share one Go engine, and most of what is here follows from that: one build produces both, one set of tests keeps them identical, and every change that touches a shortcut, a setting, a menu or a dialog goes into both.
+How manydb is built, tested and kept consistent, for anyone who wants to build it from source, change it or send a fix. The terminal UI and the web UI share one Go engine, and most of what is here follows from that: one build produces both, one set of tests keeps them identical, and every change that touches a shortcut, a setting, a menu or a dialog goes into both.
 
 {{< cards >}}
   {{< card link="building" title="Building from source" subtitle="Prerequisites, make targets, the embedded web app, versions, releases, Docker." >}}

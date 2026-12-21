@@ -8,11 +8,11 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/schedule"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/schedule"
+	"manydb/internal/ui"
 )
 
 // scheduler is the [[schedule]] runner of the server, built on first use (so tests that never ask pay nothing).

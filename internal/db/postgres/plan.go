@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var ident = db.PG.Quote

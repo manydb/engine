@@ -13,7 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // fit truncates s to w display cells with an ellipsis, or right-pads it.
@@ -204,7 +204,7 @@ func writeFile(path, text string) error {
 // writeAtomic fills a temp file next to path (mode 0600) and renames it over path, so a failed write
 // never destroys the previous file.
 func writeAtomic(path string, fill func(io.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".webtuidb-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".manydb-*")
 	if err != nil {
 		return err
 	}

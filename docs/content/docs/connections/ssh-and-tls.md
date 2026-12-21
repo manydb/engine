@@ -10,7 +10,7 @@ A connection can travel through an SSH tunnel or a SOCKS5 proxy, and can be encr
 
 ## SSH tunnels
 
-With a tunnel, webtuidb logs in to the SSH host and opens the database connection from there, so **Host** and **Port** of the connection are the database as the SSH host sees it (often `127.0.0.1`, or a private address). Every driver supports it.
+With a tunnel, manydb logs in to the SSH host and opens the database connection from there, so **Host** and **Port** of the connection are the database as the SSH host sees it (often `127.0.0.1`, or a private address). Every driver supports it.
 
 | Field | TOML key | Notes |
 |---|---|---|
@@ -35,9 +35,9 @@ user = "me"
 key = "~/.ssh/id_ed25519"  # empty: ssh-agent
 ```
 
-### How webtuidb authenticates
+### How manydb authenticates
 
-webtuidb offers, in this order, everything that is configured:
+manydb offers, in this order, everything that is configured:
 
 1. the key file, if **SSH key file** is set;
 2. the password, if **SSH password** is set;
@@ -62,7 +62,7 @@ user = "me"
 proxy_jump = "me@bastion.example.com:22"   # several hops: "a,b"
 ```
 
-When `proxy_jump` is empty, webtuidb uses the `ProxyJump` of the first `Host` block in `~/.ssh/config` that matches the SSH host (patterns with `*`, `?` and `!negation` work). `proxy_jump = "none"` turns that off.
+When `proxy_jump` is empty, manydb uses the `ProxyJump` of the first `Host` block in `~/.ssh/config` that matches the SSH host (patterns with `*`, `?` and `!negation` work). `proxy_jump = "none"` turns that off.
 
 The bastion is treated as its own host: its user comes from the `proxy_jump` spec, then its `~/.ssh/config` block (`User`), then your local login name; its address and port from `HostName` and `Port` in that block. It is offered its own `IdentityFile` when the block names one that exists, otherwise the connection's key file, plus the agent. The connection's SSH password is never sent to a bastion.
 
@@ -74,9 +74,9 @@ To see why a tunnel does not come up, trace its setup to a file:
 
 | | How |
 |---|---|
-| Terminal, at start | `webtuidb --ssh-log ~/ssh.log` |
-| Terminal, while running | [Open Anything](../../workspace/) ({{< key "C-d p" >}}), **Enable SSH log**: new tunnels are traced to `~/.local/share/webtuidb/ssh.log`. The entry then reads **Disable SSH log** |
-| Web | start the server with `webtuidb --frontend --ssh-log ~/ssh.log`. The **Enable SSH log** entry in the web's Open Anything only explains this: a page cannot switch it on |
+| Terminal, at start | `manydb --ssh-log ~/ssh.log` |
+| Terminal, while running | [Open Anything](../../workspace/) ({{< key "C-d p" >}}), **Enable SSH log**: new tunnels are traced to `~/.local/share/manydb/ssh.log`. The entry then reads **Disable SSH log** |
+| Web | start the server with `manydb --frontend --ssh-log ~/ssh.log`. The **Enable SSH log** entry in the web's Open Anything only explains this: a page cannot switch it on |
 
 {{< ui tui="connections-ssh-log" web="connections-ssh-log" >}}The SSH log entry in Open Anything.{{< /ui >}}
 
@@ -114,7 +114,7 @@ The log lists the dial (`ssh: dial host:22 as me`), the bastion hop (`via bastio
 ClickHouse, Redis and MongoDB have no opportunistic TLS: on them `ssl_mode = prefer` connects in plaintext, without a warning. Use `require` or a `verify-*` mode when the connection must be encrypted. For ClickHouse, point the port at the server's TLS port (usually 9440).
 {{< /callout >}}
 
-URLs can carry the mode in webtuidb's spelling (`sslmode=`) or the engine's own (`ssl-mode=`, `tls=`, `secure=`, `ssl=`), and `rediss://` means `require`. See [Connection URLs](../connection-urls/#query-options).
+URLs can carry the mode in manydb's spelling (`sslmode=`) or the engine's own (`ssl-mode=`, `tls=`, `secure=`, `ssl=`), and `rediss://` means `require`. See [Connection URLs](../connection-urls/#query-options).
 
 The [connection details](../connection-list/#connection-details) show the mode in use: `TLS: off` or `on (require)` in the terminal, the mode and `through an SSH tunnel` in the web.
 
@@ -129,7 +129,7 @@ The [connection details](../connection-list/#connection-details) show the mode i
 - **User** is the database user that has the `rds_iam` role (PostgreSQL) or the `AWSAuthenticationPlugin` (MySQL).
 - Credentials come from the default AWS chain: environment variables, `~/.aws` shared config and SSO, or the instance role.
 - The region comes from the option `region=` (in **Options**), else the AWS config. Without one: `iam_auth: no AWS region (set option region=... or AWS_REGION)`.
-- A token lasts 15 minutes. webtuidb signs a fresh one for every new connection in the pool, so long sessions keep working.
+- A token lasts 15 minutes. manydb signs a fresh one for every new connection in the pool, so long sessions keep working.
 - The token must not travel in clear: an empty SSL mode becomes `require`, and `disable` or `prefer` are refused with `iam_auth needs TLS: ssl_mode "prefer" would send the IAM token unencrypted (use require, verify-ca or verify-full)`.
 
 ```toml

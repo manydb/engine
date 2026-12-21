@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 // client is a sqlbase.Backend over the BigQuery REST API.

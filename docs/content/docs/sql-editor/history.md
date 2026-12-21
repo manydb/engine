@@ -4,7 +4,7 @@ description: Every statement that ran on a connection, kept per connection in a 
 weight: 100
 ---
 
-webtuidb writes every statement that ran successfully to a history file for that connection: what you
+manydb writes every statement that ran successfully to a history file for that connection: what you
 ran in the editor, and the SQL generated when you commit edits in a grid. Both UIs read the same file, so
 a query you ran in the terminal is in the browser's history too. Open an entry to run it again, insert it
 into the editor, save it as a query, or export the whole history.
@@ -95,7 +95,7 @@ The two UIs import differently:
 
 ## The history file
 
-Each connection has one file, `~/.local/share/webtuidb/history/<connection>.jsonl` (under
+Each connection has one file, `~/.local/share/manydb/history/<connection>.jsonl` (under
 `$XDG_DATA_HOME` when that is set). A name with characters other than letters, digits, `.`, `_` and `-`
 is percent-encoded, so "Shop (Postgres)" is `Shop%20%28Postgres%29.jsonl`. Every line is one JSON entry:
 
@@ -127,7 +127,7 @@ the history must not hold row data.
 
 ### MCP
 
-Statements that an MCP client runs through webtuidb's MCP server are not written to the history; they
+Statements that an MCP client runs through manydb's MCP server are not written to the history; they
 appear in the MCP server's own activity log (the last 200 calls). An MCP client with a full-scope token
 can read the history with the `list_history` tool; a read-only token cannot, because the history holds
 literals and row values. See [AI and automation](../../automation/).

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestIntegrationSetSchemaAndTx(t *testing.T) {

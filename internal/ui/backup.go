@@ -14,11 +14,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/backup"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
-	"webtuidb/internal/store"
+	"manydb/internal/backup"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
+	"manydb/internal/store"
 )
 
 // backupTools names the executables a driver's backup and restore use (the keys of Connection.Tools).

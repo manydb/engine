@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // fakeTools puts stub executables on PATH so Plan finds them.

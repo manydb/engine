@@ -20,9 +20,9 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type Options struct {
@@ -560,7 +560,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 				if c.Password == "" {
 					return fin, nil
 				}
-				f, err := os.CreateTemp("", "webtuidb-mongo-*.yaml") // CreateTemp is 0600
+				f, err := os.CreateTemp("", "manydb-mongo-*.yaml") // CreateTemp is 0600
 				if err != nil {
 					return nil, err
 				}

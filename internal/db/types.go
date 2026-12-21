@@ -8,7 +8,7 @@ import (
 	"net"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // DialFunc lets drivers connect through an SSH tunnel. Nil means net.Dialer.

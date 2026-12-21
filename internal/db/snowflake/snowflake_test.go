@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 var ctx = context.Background()
@@ -236,7 +236,7 @@ func TestQueryRowsPartitionsAndLimit(t *testing.T) {
 			stmt = x
 		}
 	}
-	if stmt != "SELECT * FROM (SELECT * FROM t\n) AS \"webtuidb_page\" LIMIT 11 OFFSET 0" {
+	if stmt != "SELECT * FROM (SELECT * FROM t\n) AS \"manydb_page\" LIMIT 11 OFFSET 0" {
 		t.Errorf("a plain SELECT is limited on the server: %q", stmt)
 	}
 }

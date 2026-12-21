@@ -9,10 +9,10 @@ import (
 	"runtime/debug"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
-// Path is ~/.local/share/webtuidb/crash.log.
+// Path is ~/.local/share/manydb/crash.log.
 func Path() string { return filepath.Join(config.DataDir(), "crash.log") }
 
 // Recover is deferred at the top of main. On a panic it appends the panic, the stack and the last 20 lines
@@ -57,9 +57,9 @@ func Record(r any, stack []byte, console func() []string) {
 		lines = lines[len(lines)-20:]
 	}
 	if err := write(Path(), r, stack, lines); err != nil {
-		fmt.Fprintln(os.Stderr, "webtuidb: could not write the crash log:", err)
+		fmt.Fprintln(os.Stderr, "manydb: could not write the crash log:", err)
 	} else {
-		fmt.Fprintln(os.Stderr, "webtuidb: crashed; details were written to", Path(), "(nothing was sent anywhere)")
+		fmt.Fprintln(os.Stderr, "manydb: crashed; details were written to", Path(), "(nothing was sent anywhere)")
 	}
 }
 

@@ -10,11 +10,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/notebook"
-	"webtuidb/internal/schedule"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/notebook"
+	"manydb/internal/schedule"
 )
 
 // startSchedules builds the runner for the [[schedule]] entries. A mistake in one of them is said once at start
@@ -50,7 +50,7 @@ func (a *App) startSchedules() {
 func scheduleLines(list []schedule.Status, leader bool) []string {
 	var lines []string
 	if !leader {
-		lines = append(lines, "Another webtuidb is running the schedules; this shows what it logged.", "")
+		lines = append(lines, "Another manydb is running the schedules; this shows what it logged.", "")
 	}
 	for i, s := range list {
 		state := "· not run yet"

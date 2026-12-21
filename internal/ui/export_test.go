@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 func TestExportUsesAppliedFiltersOnly(t *testing.T) {

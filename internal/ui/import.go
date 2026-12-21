@@ -12,8 +12,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/importer"
+	"manydb/internal/db"
+	"manydb/internal/importer"
 )
 
 func (w *Workspace) importAction() tea.Cmd {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM15SettingsEditorSavesAndReloads(t *testing.T) {

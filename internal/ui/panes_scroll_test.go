@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Scrolling right stops at the widest line instead of running into empty space, and a window with

@@ -1,6 +1,6 @@
 ---
 title: PostgreSQL
-description: What webtuidb supports on PostgreSQL, from connection fields and TLS to schemas, type handling, pinned transactions and server-side read-only.
+description: What manydb supports on PostgreSQL, from connection fields and TLS to schemas, type handling, pinned transactions and server-side read-only.
 weight: 20
 ---
 
@@ -17,7 +17,7 @@ PostgreSQL has the fullest support of any engine: schemas, every object kind, th
 | `database` | the server's default for the user | The database to open. Switch later with {{< key "C-d k" >}}. |
 | `ssl_mode`, `ssl_ca`, `ssl_cert`, `ssl_key` | libpq's `prefer` | See [TLS](#tls). The files map to `sslrootcert`, `sslcert` and `sslkey`. |
 | `encoding` | UTF-8 | Only UTF-8 is accepted. Anything else fails with `encoding "latin1" is not supported by PostgreSQL connections (only UTF-8; leave it empty)`, because pgx does no transcoding. |
-| `options` | — | Every entry is passed as a libpq connection parameter, for example `application_name = "webtuidb"` or `connect_timeout = "5"`. |
+| `options` | — | Every entry is passed as a libpq connection parameter, for example `application_name = "manydb"` or `connect_timeout = "5"`. |
 | `iam_auth` | off | Signs a 15-minute AWS RDS IAM token as the password for every new connection. `options.region` names the token's region and is not sent to the server. |
 | `bootstrap` | — | Statements run on every new pooled connection, and again after the connection is reset. |
 | `read_only` | off | Sets `default_transaction_read_only = on` on every connection, so the server refuses writes; the driver also refuses non-read-only statements with `connection is read_only`. |

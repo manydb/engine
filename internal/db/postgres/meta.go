@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func (s *session) Schemas(ctx context.Context) ([]string, error) {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestSSHConfigJump(t *testing.T) {

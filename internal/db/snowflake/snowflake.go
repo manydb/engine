@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func init() { db.Register(drv{}) }

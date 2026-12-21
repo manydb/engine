@@ -3,8 +3,8 @@
   driver = "postgres"
   host = "127.0.0.1"
   port = 55432
-  user = "webtuidb"
-  password = "webtuidb"
+  user = "manydb"
+  password = "manydb"
   database = "shop"
   tag = "development"
   color = "#7aa2f7"
@@ -15,8 +15,8 @@
   driver = "postgres"
   host = "127.0.0.1"
   port = 55432
-  user = "webtuidb"
-  password = "webtuidb"
+  user = "manydb"
+  password = "manydb"
   database = "shop"
   tag = "production"
   color = "#f7768e"
@@ -41,9 +41,9 @@
   driver = "mariadb"
   host = "127.0.0.1"
   port = 53307
-  user = "webtuidb"
-  password = "webtuidb"
-  database = "webtuidb"
+  user = "manydb"
+  password = "manydb"
+  database = "manydb"
   tag = "testing"
   group = "Other engines"
 
@@ -52,9 +52,9 @@
   driver = "clickhouse"
   host = "127.0.0.1"
   port = 59000
-  user = "webtuidb"
-  password = "webtuidb"
-  database = "webtuidb"
+  user = "manydb"
+  password = "manydb"
+  database = "manydb"
   tag = "staging"
   color = "#9ece6a"
   group = "Other engines"
@@ -64,7 +64,7 @@
   driver = "redis"
   host = "127.0.0.1"
   port = 56379
-  password = "webtuidb"
+  password = "manydb"
   database = "0"
   tag = "local"
   color = "#bb9af7"
@@ -75,8 +75,8 @@
   driver = "mongodb"
   host = "127.0.0.1"
   port = 57017
-  user = "webtuidb"
-  password = "webtuidb"
+  user = "manydb"
+  password = "manydb"
   database = "shop"
   tag = "development"
   color = "#73daca"
@@ -89,9 +89,9 @@
   driver = "cassandra"
   host = "127.0.0.1"
   port = 59042
-  user = "webtuidb"
-  password = "webtuidb"
-  database = "webtuidb"
+  user = "manydb"
+  password = "manydb"
+  database = "manydb"
   tag = "testing"
   group = "Other engines"
 

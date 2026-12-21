@@ -83,7 +83,7 @@ var settingDocs = map[string]string{
 
 	"queries.shared_dirs": "Extra folders of saved queries (comma-separated).",
 
-	"security.lock_after_mins": "Lock after this many idle minutes (0 = never). Set the passcode with webtuidb -set-passcode.",
-	"security.audit":           "Log every statement that reaches a server (who, when, which connection, the text, the outcome). Read it with webtuidb -audit.",
+	"security.lock_after_mins": "Lock after this many idle minutes (0 = never). Set the passcode with manydb -set-passcode.",
+	"security.audit":           "Log every statement that reaches a server (who, when, which connection, the text, the outcome). Read it with manydb -audit.",
 	"security.audit_file":      "Where the audit log is written (default: audit.log in the data folder).",
 }

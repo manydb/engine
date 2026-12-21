@@ -26,14 +26,14 @@ There is no component library and no state manager: pages talk to the API (`web/
 Start a server with a token you know, then the dev server:
 
 ```sh
-webtuidb --frontend --token dev          # the API on 127.0.0.1:7788
+manydb --frontend --token dev          # the API on 127.0.0.1:7788
 cd web && npm install && npm run dev     # the app on http://localhost:5173
 ```
 
-Open `http://localhost:5173/#token=dev`. The dev server proxies `/api` to `http://127.0.0.1:7788`; `WEBTUIDB_API` points it elsewhere:
+Open `http://localhost:5173/#token=dev`. The dev server proxies `/api` to `http://127.0.0.1:7788`; `MANYDB_API` points it elsewhere:
 
 ```sh
-WEBTUIDB_API=http://127.0.0.1:7797 npm run dev
+MANYDB_API=http://127.0.0.1:7797 npm run dev
 ```
 
 Two settings in `web/vite.config.ts` are deliberate:
@@ -41,10 +41,10 @@ Two settings in `web/vite.config.ts` are deliberate:
 - `changeOrigin: false`. The proxy must not rewrite the `Host` header, because the API checks `Origin` against `Host`: the browser sends `Origin: http://localhost:5173`, the proxy keeps `Host: localhost:5173`, and the two match on a loopback address. With `changeOrigin: true` the `Host` becomes `127.0.0.1:7788` and every write is refused with `403 origin not allowed`.
 - The build output goes to `../internal/web/dist`, the folder the Go binary embeds.
 
-If you open the dev server by another name (a LAN address, a container), the `Origin` is no longer loopback. Tell the API with `WEBTUIDB_DEV_ORIGIN`, a comma-separated list of origins that may call it:
+If you open the dev server by another name (a LAN address, a container), the `Origin` is no longer loopback. Tell the API with `MANYDB_DEV_ORIGIN`, a comma-separated list of origins that may call it:
 
 ```sh
-WEBTUIDB_DEV_ORIGIN=http://192.168.1.20:5173 webtuidb --frontend --token dev
+MANYDB_DEV_ORIGIN=http://192.168.1.20:5173 manydb --frontend --token dev
 ```
 
 The server prints a warning at start while it is set. Unset it outside development. See [Behind a reverse proxy](../serving/#behind-a-reverse-proxy) for the rules.
@@ -52,7 +52,7 @@ The server prints a warning at start while it is set. Unset it outside developme
 ## Build it into the binary
 
 ```sh
-make web build        # npm ci, tsc --noEmit, vite build into internal/web/dist, then go build -o webtuidb .
+make web build        # npm ci, tsc --noEmit, vite build into internal/web/dist, then go build -o manydb .
 ```
 
 `make web` runs `npm ci && npm run build` (type-check, then `vite build`) and touches `internal/web/dist/.gitkeep`; `make build` is the plain `go build`. `internal/web/server.go` embeds the folder with `//go:embed all:dist`; the built files are git-ignored except `.gitkeep`, so a fresh checkout compiles without the app. A binary built that way works, but `/` answers `503 web app not built: run make web and rebuild` and the server says at start that the app is not built into this binary (the API still works). `go install` builds without the web app for the same reason. Node 20 or newer is needed (the Dockerfile uses 22).
@@ -68,7 +68,7 @@ The tests in `web/tests/*.test.mjs` run under Node's own test runner against the
 
 ## Shortcuts and the browser
 
-A new binding has to land in both UIs in the same change: the action table in `internal/keymap/action.go`, the global `switch` in `act.current` in `web/src/routes/Workspace.tsx` (or the tab that answers the `webtuidb:action` event), and the name in `SUPPORTED`, which decides what the help dialog greys out. `GET /api/meta` carries the resolved keymap, and `web/src/utils/keys.ts` runs the same state machine as `internal/keymap`.
+A new binding has to land in both UIs in the same change: the action table in `internal/keymap/action.go`, the global `switch` in `act.current` in `web/src/routes/Workspace.tsx` (or the tab that answers the `manydb:action` event), and the name in `SUPPORTED`, which decides what the help dialog greys out. `GET /api/meta` carries the resolved keymap, and `web/src/utils/keys.ts` runs the same state machine as `internal/keymap`.
 
 ## Design rules in brief
 

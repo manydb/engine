@@ -14,9 +14,9 @@ import (
 
 	goora "github.com/sijms/go-ora/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func init() { db.Register(drv{}) }

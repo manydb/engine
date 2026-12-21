@@ -64,8 +64,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/logging"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func init() { db.Register(drv{}) }
@@ -224,7 +224,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	retryer := func() aws.Retryer {
 		return retry.AddWithMaxBackoffDelay(retry.NewStandard(func(o *retry.StandardOptions) { o.MaxAttempts = 8 }), 5*time.Second)
 	}
-	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithHTTPClient(hc), awsconfig.WithRetryer(retryer), awsconfig.WithAppID("webtuidb"), awsconfig.WithLogger(logging.Nop{})}
+	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithHTTPClient(hc), awsconfig.WithRetryer(retryer), awsconfig.WithAppID("manydb"), awsconfig.WithLogger(logging.Nop{})}
 	if region != "" {
 		opts = append(opts, awsconfig.WithRegion(region))
 	}

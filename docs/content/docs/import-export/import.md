@@ -30,7 +30,7 @@ The terminal wizard is a form. {{< key "Tab" >}} or the arrow keys move between 
 
 | Field | Shown for | What it does |
 |---|---|---|
-| **File** | always | Path of the file on this machine. Relative paths are read from the folder you started `webtuidb` in. Typing a path ending in `.json` or `.sql` switches **Format**; `.csv`, `.tsv` and `.txt` switch it to `csv`. |
+| **File** | always | Path of the file on this machine. Relative paths are read from the folder you started `manydb` in. Typing a path ending in `.json` or `.sql` switches **Format**; `.csv`, `.tsv` and `.txt` switch it to `csv`. |
 | **Format** | always | `csv`, `json` or `sql`. |
 | **First row is the header** | csv | On (default): the first row names the columns. Off: the columns are called `column1`, `column2`… and the first row is data. |
 | **Delimiter** | csv | One character. Starts with `[csv] delimiter` from `config.toml` (`,` by default). |

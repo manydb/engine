@@ -7,19 +7,19 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
-// The integration test runs against goccy/bigquery-emulator (started with --project=webtuidb --dataset=main).
+// The integration test runs against goccy/bigquery-emulator (started with --project=manydb --dataset=main).
 func openEmulator(t *testing.T) (db.Session, string) {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 to run against the test databases")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_URL_BIGQUERY")
+	url := os.Getenv("MANYDB_TEST_URL_BIGQUERY")
 	if url == "" {
-		url = "bigquery://127.0.0.1:59050/webtuidb?dataset=main"
+		url = "bigquery://127.0.0.1:59050/manydb?dataset=main"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {
@@ -42,7 +42,7 @@ func openEmulator(t *testing.T) (db.Session, string) {
 
 func TestIntegrationEmulator(t *testing.T) {
 	s, name := openEmulator(t)
-	if s.CurrentDatabase() != "webtuidb" || s.CurrentSchema() != "main" {
+	if s.CurrentDatabase() != "manydb" || s.CurrentSchema() != "main" {
 		t.Fatalf("db %q schema %q", s.CurrentDatabase(), s.CurrentSchema())
 	}
 	def := &db.TableDef{Name: name, Columns: []db.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING", Nullable: true}, {Name: "amount", Type: "NUMERIC", Nullable: true},

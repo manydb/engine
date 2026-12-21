@@ -12,7 +12,7 @@ export function pickFile(accept = '.sql,text/plain'): Promise<File | null> {
   })
 }
 
-const LOCAL = 'webtuidb-recent-files'
+const LOCAL = 'manydb-recent-files'
 export const localRecent = (): string[] => { try { return JSON.parse(localStorage.getItem(LOCAL) || '[]') } catch { return [] } }
 
 // openSqlFile asks for a .sql file.

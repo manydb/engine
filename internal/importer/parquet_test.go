@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 func all(t *testing.T, r io.Reader) ([]string, [][]any) {

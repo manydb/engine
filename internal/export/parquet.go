@@ -9,7 +9,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // parquetEnc writes Apache Parquet. A Parquet file states each column's type before its first row, but the
@@ -150,7 +150,7 @@ func (e *parquetEnc) start() error {
 		g.Group[c] = n
 		g.fields = append(g.fields, pqField{n, c})
 	}
-	e.pw = parquet.NewWriter(e.w, parquet.NewSchema("webtuidb", g))
+	e.pw = parquet.NewWriter(e.w, parquet.NewSchema("manydb", g))
 	held := e.held
 	e.held = nil
 	for _, r := range held {

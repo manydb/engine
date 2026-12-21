@@ -2,9 +2,9 @@
 package all
 
 import (
-	_ "webtuidb/internal/db/cockroach"
-	_ "webtuidb/internal/db/greenplum"
-	_ "webtuidb/internal/db/redshift"
-	_ "webtuidb/internal/db/singlestore"
-	_ "webtuidb/internal/db/vertica"
+	_ "manydb/internal/db/cockroach"
+	_ "manydb/internal/db/greenplum"
+	_ "manydb/internal/db/redshift"
+	_ "manydb/internal/db/singlestore"
+	_ "manydb/internal/db/vertica"
 )

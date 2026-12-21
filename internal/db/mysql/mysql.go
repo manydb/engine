@@ -21,9 +21,9 @@ import (
 
 	gomysql "github.com/go-sql-driver/mysql"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/iam"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/iam"
 )
 
 func init() { db.Register(drv{}) }

@@ -7,7 +7,7 @@ import (
 	"path"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // Masked is what a masked value reads as. NULL stays NULL, so "is it set" is still visible.

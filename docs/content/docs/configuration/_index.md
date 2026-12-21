@@ -3,7 +3,7 @@ title: Configuration
 weight: 14
 ---
 
-webtuidb keeps its settings in plain TOML files under `~/.config/webtuidb` and everything it remembers between runs under `~/.local/share/webtuidb`. Both UIs read the same files, so a setting you change in the terminal also applies in the browser and the other way round. You can edit the files by hand or through the settings editor ({{< key "C-d ," >}} in both UIs).
+manydb keeps its settings in plain TOML files under `~/.config/manydb` and everything it remembers between runs under `~/.local/share/manydb`. Both UIs read the same files, so a setting you change in the terminal also applies in the browser and the other way round. You can edit the files by hand or through the settings editor ({{< key "C-d ," >}} in both UIs).
 
 {{< cards >}}
   {{< card link="config-file" title="The config file" subtitle="config.toml, where it lives, how defaults are layered, the settings editor, [keys] syntax." >}}

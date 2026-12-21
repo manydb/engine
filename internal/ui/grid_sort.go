@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // sortColumns is `sort_columns`: tick the columns, then pick asc / desc for each; the ticked order is the sort priority.

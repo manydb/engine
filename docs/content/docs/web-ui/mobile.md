@@ -60,7 +60,7 @@ A query editor on a phone, with the run bar wrapped.
 - **No hardware keyboard, no prefix keys.** Everything a shortcut does is reachable another way: the **⋯** menu, **Open anything** (which lists every action by name), the buttons in each tab, and the **⋯** menus on rows and objects. With a Bluetooth keyboard the prefix keys work as on a desktop.
 - **No right-click.** Every menu that opens on a right-click also has a visible **⋯** button or a control for it. A long press opens the context menu on browsers that send a context-menu event for it.
 - **No file drag and drop** from the desktop. Use **Import…** from a table's menu in the sidebar, or **Open file…**, and the phone's own file picker.
-- **Reveal in folder** and the other actions that open the server's file manager only work on the machine running webtuidb. A phone is never that machine, so it downloads the file instead.
+- **Reveal in folder** and the other actions that open the server's file manager only work on the machine running manydb. A phone is never that machine, so it downloads the file instead.
 
 ## Settings
 

@@ -21,7 +21,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/net/proxy"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Tunnel is an open SSH connection; Dial routes driver connections through it.

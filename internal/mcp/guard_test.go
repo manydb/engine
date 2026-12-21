@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
 )
 
 func (f *fakeSess) CurrentDatabase() string { return "shop" }

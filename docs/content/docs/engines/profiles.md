@@ -4,7 +4,7 @@ description: Redshift, Greenplum and Vertica on the PostgreSQL driver and Single
 weight: 100
 ---
 
-Four engines speak the wire protocol of another: Redshift, Greenplum and Vertica speak PostgreSQL's, and SingleStore speaks MySQL's. webtuidb connects to them with the [PostgreSQL](../postgresql/) or [MySQL](../mysql/) driver under their own name (`driver = "redshift"`, `"greenplum"`, `"vertica"`, `"singlestore"`). It switches off the capabilities the engine lacks, so the UI does not offer features that would only fail. Everything else, from connection fields and TLS to paging, edits and safe mode, is the base driver's and is described on its page.
+Four engines speak the wire protocol of another: Redshift, Greenplum and Vertica speak PostgreSQL's, and SingleStore speaks MySQL's. manydb connects to them with the [PostgreSQL](../postgresql/) or [MySQL](../mysql/) driver under their own name (`driver = "redshift"`, `"greenplum"`, `"vertica"`, `"singlestore"`). It switches off the capabilities the engine lacks, so the UI does not offer features that would only fail. Everything else, from connection fields and TLS to paging, edits and safe mode, is the base driver's and is described on its page.
 
 {{< ui tui="engines-profiles-vertica" web="engines-profiles-vertica" >}}A new connection with the Vertica driver. The terminal fills in Vertica's default port 5433. In the web an empty port means the same default. AWS IAM auth is offered only for PostgreSQL, MySQL and MariaDB.{{< /ui >}}
 

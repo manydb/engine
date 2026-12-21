@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 func TestM15PasscodeLock(t *testing.T) {

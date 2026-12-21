@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 const book = `-- name: Sales report

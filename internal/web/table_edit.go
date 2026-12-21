@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
 	"strings"
-	"webtuidb/internal/db"
 )
 
 // planTableEdit plans one structure edit of an existing table through the driver's PlanTable and stores

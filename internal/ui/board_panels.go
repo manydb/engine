@@ -10,7 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/board"
+	"manydb/internal/board"
 )
 
 // interactivePanel is a kind the UI answers itself: board.Run skips it.

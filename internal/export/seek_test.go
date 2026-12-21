@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	_ "webtuidb/internal/db/sqlite"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	_ "manydb/internal/db/sqlite"
 )
 
 // spy records the row queries an export sends; with drop it hides Seek from the engine, like one that ignores it.

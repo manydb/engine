@@ -3,12 +3,12 @@ package web
 import (
 	"context"
 	"io"
+	"manydb/internal/db"
+	"manydb/internal/export"
 	"mime"
 	"net/http"
 	"os"
 	"strings"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
 )
 
 // download makes api() answer with a file instead of JSON.
@@ -152,7 +152,7 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 	if err := ss.reserve(0); err != nil { // an export's size is unknown until it ends: refuse when already full
 		return nil, err
 	}
-	f, err := os.CreateTemp("", "webtuidb-export-*")
+	f, err := os.CreateTemp("", "manydb-export-*")
 	if err != nil {
 		return nil, err
 	}

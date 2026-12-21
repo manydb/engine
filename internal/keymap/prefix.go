@@ -146,7 +146,7 @@ func BuildChecked(prefix string, overrides map[string][]string, extra ...Binding
 }
 
 // lostWarnings says, per action, which [keys] entry took its key (T-P2-06): the settings dialog refuses such an
-// edit (TakenFrom); a hand-written config.toml gets this warning at start and in `webtuidb -keys`.
+// edit (TakenFrom); a hand-written config.toml gets this warning at start and in `manydb -keys`.
 func lostWarnings(bindings, lost []Binding, by map[string]Binding) []string {
 	var out, order []string
 	ctxs := map[string][]string{}

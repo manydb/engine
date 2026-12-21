@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 // R-006: a half-set TLS pair is a config error, so a settings save cannot leave a file the next start rejects.

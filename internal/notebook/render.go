@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // Markdown renders the report as GitHub-flavoured Markdown: notes as they are, statements in sql fences, results

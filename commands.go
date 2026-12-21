@@ -21,14 +21,14 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/charmbracelet/x/term"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/guard"
+	"manydb/internal/ui"
 )
 
 const (
-	releasesURL   = "https://github.com/outofmemry/webtuidb/releases"
-	latestAPIURL  = "https://api.github.com/repos/outofmemry/webtuidb/releases/latest"
+	releasesURL   = "https://github.com/outofmemry/manydb/releases"
+	latestAPIURL  = "https://api.github.com/repos/outofmemry/manydb/releases/latest"
 	updateTimeout = 5 * time.Second
 )
 
@@ -169,7 +169,7 @@ func maskLines(toml string) string {
 
 // bugReport implements -bugreport: nothing is sent anywhere, the user pastes it into an issue.
 func bugReport(w io.Writer, version, cfgPath string) {
-	fmt.Fprintf(w, "webtuidb %s\nos/arch: %s/%s\ngo: %s\nTERM: %s\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getenv("TERM"))
+	fmt.Fprintf(w, "manydb %s\nos/arch: %s/%s\ngo: %s\nTERM: %s\n", version, runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getenv("TERM"))
 	var drivers []string
 	cfg, _ := config.Load(cfgPath) // best effort: a broken config is exactly when a bug report is wanted
 	if conns, err := config.LoadAllConnections(config.ConnectionsPath(), cfg.Sources); err == nil {
@@ -379,9 +379,9 @@ func printAudit(w io.Writer, sec config.Security, filter string, last int) error
 	}
 	if len(entries) == 0 {
 		if !sec.Audit {
-			fmt.Fprintln(os.Stderr, "webtuidb: the audit log is off; set [security] audit = true in config.toml")
+			fmt.Fprintln(os.Stderr, "manydb: the audit log is off; set [security] audit = true in config.toml")
 		} else {
-			fmt.Fprintln(os.Stderr, "webtuidb: no audit entries in", path)
+			fmt.Fprintln(os.Stderr, "manydb: no audit entries in", path)
 		}
 		return nil
 	}
@@ -441,7 +441,7 @@ func runNotebook(cfg config.Config, conns []config.Connection, file, connName, o
 	if err := os.WriteFile(out, []byte(report), 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "webtuidb: notebook report with %d cells written to %s\n", cells, out)
+	fmt.Fprintf(os.Stderr, "manydb: notebook report with %d cells written to %s\n", cells, out)
 	return nil
 }
 

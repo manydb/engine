@@ -1,10 +1,10 @@
 ---
 title: DynamoDB
-description: What webtuidb supports on Amazon DynamoDB and DynamoDB Local, from regions, endpoints and credentials to Query or Scan browsing, PartiQL edits, ExecuteTransaction and table specs.
+description: What manydb supports on Amazon DynamoDB and DynamoDB Local, from regions, endpoints and credentials to Query or Scan browsing, PartiQL edits, ExecuteTransaction and table specs.
 weight: 70
 ---
 
-DynamoDB (`driver = "dynamodb"`) uses the AWS SDK for Go v2. It works against AWS and against DynamoDB Local or any compatible endpoint. DynamoDB has no logins, hosts or databases, so webtuidb reuses the connection fields: the "database" is a **region**, tables are the only objects, and the SQL editor speaks **PartiQL**. You can browse tables (with Query when your filters pin the partition key), edit items, see Json and Tree views, add and drop global secondary indexes, create, clone and truncate tables, and commit atomically.
+DynamoDB (`driver = "dynamodb"`) uses the AWS SDK for Go v2. It works against AWS and against DynamoDB Local or any compatible endpoint. DynamoDB has no logins, hosts or databases, so manydb reuses the connection fields: the "database" is a **region**, tables are the only objects, and the SQL editor speaks **PartiQL**. You can browse tables (with Query when your filters pin the partition key), edit items, see Json and Tree views, add and drop global secondary indexes, create, clone and truncate tables, and commit atomically.
 
 {{< ui tui="engines-dynamodb" >}}A table on DynamoDB Local: the partition key `user` and sort key `started` come first, then every attribute seen in the items. Sets, lists and maps show as JSON; an item without an attribute shows `NULL`. The sidebar shows the item count and size from `DescribeTable`.{{< /ui >}}
 
@@ -26,7 +26,7 @@ DynamoDB (`driver = "dynamodb"`) uses the AWS SDK for Go v2. It works against AW
 | `endpoint` | A full URL (`http://localhost:8000`) that replaces `host` and `port`. It must not contain credentials. |
 | `scheme` | `http` or `https` for an endpoint built from `host` and `port`. |
 
-Without a region and without a custom endpoint the connection fails with `no region: add ?region=us-east-1 (or set the Database field / AWS_REGION)`. A custom endpoint without a region uses `us-east-1`. Missing credentials fail with `no AWS credentials: give an access key and secret, or configure the default chain (AWS_ACCESS_KEY_ID, ~/.aws, SSO)`. Against `localhost` or `127.0.0.1` webtuidb uses the dummy pair `local`/`local` instead, since DynamoDB Local accepts anything. Throttling (`ProvisionedThroughputExceeded` and friends) is retried up to eight times with backoff, at most five seconds apart.
+Without a region and without a custom endpoint the connection fails with `no region: add ?region=us-east-1 (or set the Database field / AWS_REGION)`. A custom endpoint without a region uses `us-east-1`. Missing credentials fail with `no AWS credentials: give an access key and secret, or configure the default chain (AWS_ACCESS_KEY_ID, ~/.aws, SSO)`. Against `localhost` or `127.0.0.1` manydb uses the dummy pair `local`/`local` instead, since DynamoDB Local accepts anything. Throttling (`ProvisionedThroughputExceeded` and friends) is retried up to eight times with backoff, at most five seconds apart.
 
 The URL form is `dynamodb://ACCESSKEY:SECRET@host:port/?region=us-east-1`, or `dynamodb:///?region=eu-west-1&profile=work` for AWS.
 

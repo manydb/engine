@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
 
 	tea "charm.land/bubbletea/v2"
 )

@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestVarsEmptyObjectStillPrompts(t *testing.T) {

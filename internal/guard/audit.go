@@ -12,14 +12,14 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Entry is one line of the audit log (JSON Lines).
 type Entry struct {
 	Time       time.Time `json:"time"`
 	UI         string    `json:"ui"`   // tui | web | mcp | schedule
-	User       string    `json:"user"` // the operating-system user running webtuidb
+	User       string    `json:"user"` // the operating-system user running manydb
 	Connection string    `json:"connection"`
 	Driver     string    `json:"driver"`
 	Database   string    `json:"database,omitempty"`

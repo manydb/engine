@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 var ctx = context.Background()
@@ -50,12 +50,12 @@ var leftovers = []string{"things", "stuff", "copy1", "copy0", "COPY 2", "BOOKS",
 
 func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 to run against the test databases")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_URL_ORACLE")
+	url := os.Getenv("MANYDB_TEST_URL_ORACLE")
 	if url == "" {
-		url = "oracle://webtuidb:webtuidb@127.0.0.1:51521/FREEPDB1"
+		url = "oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {
@@ -94,11 +94,11 @@ func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 
 func TestIntegrationCatalog(t *testing.T) {
 	s := open(t, nil)
-	if !strings.Contains(s.ServerInfo(), "Oracle") || s.CurrentSchema() != "WEBTUIDB" || s.CurrentDatabase() == "" {
+	if !strings.Contains(s.ServerInfo(), "Oracle") || s.CurrentSchema() != "MANYDB" || s.CurrentDatabase() == "" {
 		t.Errorf("info %q schema %q db %q", s.ServerInfo(), s.CurrentSchema(), s.CurrentDatabase())
 	}
 	sc, err := s.Schemas(ctx)
-	if err != nil || !contains(sc, "WEBTUIDB") || contains(sc, "SYS") {
+	if err != nil || !contains(sc, "MANYDB") || contains(sc, "SYS") {
 		t.Errorf("schemas %v %v", sc, err)
 	}
 	objs, err := s.Objects(ctx, "")
@@ -420,15 +420,15 @@ func TestIntegrationReadOnlyAndErrors(t *testing.T) {
 			t.Errorf("read_only ran %q", w)
 		}
 	}
-	c, _ := config.ParseURL("oracle://webtuidb:wrong-password@127.0.0.1:51521/FREEPDB1")
+	c, _ := config.ParseURL("oracle://manydb:wrong-password@127.0.0.1:51521/FREEPDB1")
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil || strings.Contains(err.Error(), "wrong-password") {
 		t.Errorf("wrong password: %v", err)
 	}
-	c, _ = config.ParseURL("oracle://webtuidb:webtuidb@127.0.0.1:51521/NO_SUCH_SERVICE")
+	c, _ = config.ParseURL("oracle://manydb:manydb@127.0.0.1:51521/NO_SUCH_SERVICE")
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil {
 		t.Error("connected to a missing service")
 	}
-	c, _ = config.ParseURL("oracle://webtuidb:webtuidb@127.0.0.1:51521/FREEPDB1")
+	c, _ = config.ParseURL("oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1")
 	c.Bootstrap = []string{"THIS IS NOT SQL"}
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Errorf("bad bootstrap: %v", err)

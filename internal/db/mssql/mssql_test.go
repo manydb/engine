@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestTypeName(t *testing.T) {

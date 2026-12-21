@@ -3,10 +3,10 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/db"
 	"net/http"
 	"sync/atomic"
 	"time"
-	"webtuidb/internal/db"
 )
 
 type hitJSON struct {

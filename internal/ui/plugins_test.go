@@ -4,8 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/plugin"
+	"manydb/internal/config"
+	"manydb/internal/plugin"
 )
 
 func TestM13PluginBindingsAndDetail(t *testing.T) {

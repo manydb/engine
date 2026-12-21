@@ -1,6 +1,6 @@
 // Package duckdb is the DuckDB driver. DuckDB has no pure-Go client and the release binaries are built without
 // cgo, so the driver runs the duckdb command-line tool once per call (-json output). The file is opened and
-// closed by each call: nothing stays locked while webtuidb is idle, and session state (temporary tables, SET)
+// closed by each call: nothing stays locked while manydb is idle, and session state (temporary tables, SET)
 // does not carry from one statement to the next.
 // shortcut: one process per call; link libduckdb through cgo for a long-lived connection if start-up time matters.
 package duckdb
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"sync"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 // cli is a sqlbase.Backend over the duckdb command-line tool.
@@ -29,7 +29,7 @@ type cli struct {
 	mu        sync.Mutex // DuckDB lets one process write a file: calls run one at a time
 }
 
-const stepCol = "webtuidb_step"
+const stepCol = "manydb_step"
 
 func lit(v any) string {
 	return sqlbase.Lit(v, false, func(b []byte) string { return fmt.Sprintf("from_hex('%x')", b) })

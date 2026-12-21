@@ -1,6 +1,6 @@
 ---
 title: MySQL
-description: What webtuidb supports on MySQL, from connection fields, TLS and charset to implicit DDL commits, generated columns, DELIMITER and pinned sessions.
+description: What manydb supports on MySQL, from connection fields, TLS and charset to implicit DDL commits, generated columns, DELIMITER and pinned sessions.
 weight: 30
 ---
 
@@ -83,7 +83,7 @@ The structure editor plans one `ALTER TABLE` with every change, plus a separate 
 
 - `USE db` switches the whole session (it reopens the pool on that database) and answers `Database changed`.
 - Scripts may change the statement terminator with `DELIMITER $$` lines, so routine bodies can contain `;`. The `DELIMITER` lines themselves are not sent.
-- Editing a function or procedure opens its definition in an editor tab, wrapped in `DELIMITER $$`. Running it creates the new body under the temporary name `<name>__webtuidb_new`, and drops the old routine only once that worked. MySQL cannot rename routines, so the routine keeps the temporary name until you change it back to the original name in the tab and run it again.
+- Editing a function or procedure opens its definition in an editor tab, wrapped in `DELIMITER $$`. Running it creates the new body under the temporary name `<name>__manydb_new`, and drops the old routine only once that worked. MySQL cannot rename routines, so the routine keeps the temporary name until you change it back to the original name in the tab and run it again.
 - **Pin connection to this tab** keeps one connection for the tab, so `START TRANSACTION`, `SET @x` and temporary tables carry over. If that connection drops, the next statement fails with `the pinned connection was lost (its transaction is gone); close and pin again` instead of quietly running outside your transaction. While a tab is pinned, a structure change is refused (`structure changes are DDL, which MySQL commits implicitly together with your open transaction: release the pin first`). Grid commits on the pin run inside your transaction without a `BEGIN` of their own.
 - {{< key "C-d X" >}} runs `EXPLAIN FORMAT=JSON` and shows the plan as a tree.
 

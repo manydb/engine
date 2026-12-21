@@ -13,8 +13,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 // toggleMark is mark: tick or untick the table under the cursor, then step down.

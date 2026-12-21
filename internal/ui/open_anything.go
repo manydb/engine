@@ -10,12 +10,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // docsURL is what "Open docs" opens.
-const docsURL = "https://github.com/outofmemry/webtuidb#readme"
+const docsURL = "https://github.com/outofmemry/manydb#readme"
 
 // openURL opens a web address in the system browser (macOS open, Windows start, xdg-open elsewhere).
 var openURL = func(url string) error {

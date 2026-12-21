@@ -9,7 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // newSchema is new_schema (and the item menu): CREATE SCHEMA through the safe-mode gate.

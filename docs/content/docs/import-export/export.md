@@ -44,7 +44,7 @@ The dialog is titled **Export *table*** (or **Export result**). Fields that do n
 | **Current page only** | a table | Only the rows loaded in the grid, instead of the whole table. |
 | **Pick several tables (all schemas, one file each)** | a table, engines with schemas | Opens the table checklist instead, see [Several tables](#several-tables). |
 | **All result tabs (one file each: name-1, name-2...)** | a query with more than one result tab | Writes every result tab with rows to its own file. |
-| **File** | always | Where to write. Starts with the [file-name pattern](#file-names) plus the extension, relative to the folder you started `webtuidb` in. The default name follows the format and gzip until you edit it. |
+| **File** | always | Where to write. Starts with the [file-name pattern](#file-names) plus the extension, relative to the folder you started `manydb` in. The default name follows the format and gzip until you edit it. |
 
 {{< key "Enter" >}} starts the export ("file name required" for an empty **File**). When the file exists you are asked **Overwrite *path*?** first.
 
@@ -155,7 +155,7 @@ An empty token takes one neighbouring `-`, `_` or space with it, so `{tag}-{tabl
 
 ## Where the file goes
 
-- **Terminal**: the path in **File**, relative to the folder you started `webtuidb` in. The file is written to a hidden temporary file in the same folder (`.webtuidb-*`, mode 0600) and renamed into place when complete, so a failed or cancelled export never leaves a half-written file or destroys the old one. The jobs centre ({{< key "C-d M-J" >}}) keeps the full path; {{< key "o" >}} there (or **Open folder** in its menu) opens it in the file manager.
+- **Terminal**: the path in **File**, relative to the folder you started `manydb` in. The file is written to a hidden temporary file in the same folder (`.manydb-*`, mode 0600) and renamed into place when complete, so a failed or cancelled export never leaves a half-written file or destroys the old one. The jobs centre ({{< key "C-d M-J" >}}) keeps the full path; {{< key "o" >}} there (or **Open folder** in its menu) opens it in the file manager.
 - **Web**: the file is downloaded by the browser into its download folder. A whole-table export is first written to a temporary file on the server; it is deleted after its one download. Up to three finished, not yet downloaded exports are kept per connection (older ones are deleted when a new job starts), and they count towards the 1 GiB temporary-file budget shared with import uploads ("this session's temporary files are over their 1024 MB budget; download or delete finished exports and retry"). A page or query export is streamed straight into the download. In the jobs centre, **Download** fetches a finished export that the dialog did not.
 
 ## Details and limits

@@ -23,7 +23,7 @@ func spool(r io.Reader) (io.ReaderAt, int64, func(), error) {
 			return f, st.Size(), func() {}, nil
 		}
 	}
-	tmp, err := os.CreateTemp("", "webtuidb-parquet-*")
+	tmp, err := os.CreateTemp("", "manydb-parquet-*")
 	if err != nil {
 		return nil, 0, nil, err
 	}

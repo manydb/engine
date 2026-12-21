@@ -63,8 +63,8 @@ export function ConsolePane({ conn, items, notify, onClose }: { conn: string; it
   }
   useEffect(() => {
     const h = (e: Event) => { if (!e.defaultPrevented && acts.current((e as CustomEvent).detail?.action)) e.preventDefault() }
-    window.addEventListener('webtuidb:action', h)
-    return () => window.removeEventListener('webtuidb:action', h)
+    window.addEventListener('manydb:action', h)
+    return () => window.removeEventListener('manydb:action', h)
   }, [])
   // the right-click menu is meta.menus.console (labels and order); Find focuses the box, Errors only toggles, Copy line copies the clicked line
   const run = (a: string, text: string) => (a === 'find' ? document.getElementById('console-find')?.focus() : a === 'copy' ? copy(text) : a === 'errors_only' ? setErrs((v) => !v) : clear())

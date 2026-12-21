@@ -20,9 +20,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/iam"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/iam"
 )
 
 func init() { db.Register(driver{}) }
@@ -74,7 +74,7 @@ func (d driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc)
 	return s, nil
 }
 
-// sslMode maps webtuidb's ssl_mode names to libpq's. "" keeps whatever Options say (default prefer).
+// sslMode maps manydb's ssl_mode names to libpq's. "" keeps whatever Options say (default prefer).
 func sslMode(m string) (string, error) {
 	switch m {
 	case "":

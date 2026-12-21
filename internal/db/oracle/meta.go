@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {

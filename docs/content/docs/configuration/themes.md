@@ -25,13 +25,13 @@ name = "jade-dark"
 | `silver-dark`, `jade-dark`, `polaris-dark`, `sunset-dark` | Dark variants built on `dark`. |
 | `sunset-light` | A light variant built on `light`. |
 | any Ghostty theme | Every theme Ghostty ships (1,200+, from [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes)), by its Ghostty name: `"Catppuccin Mocha"`, `"Gruvbox Dark"`, `"Rose Pine Dawn"`. The settings list in both UIs has them all, with a filter. |
-| any installed theme | The folder or file name of a theme in `~/.config/webtuidb/themes/` (see [Installing themes](#installing-themes-from-git)). |
+| any installed theme | The folder or file name of a theme in `~/.config/manydb/themes/` (see [Installing themes](#installing-themes-from-git)). |
 
 Built-in names are forgiving: `"Silver Dark"` and `"silver_dark"` both mean `silver-dark`. Ghostty names are matched exactly as Ghostty spells them. A name that is none of these stops the program: `theme.name: "nord" is not a built-in, installed or Ghostty theme`.
 
 ### Ghostty themes
 
-A Ghostty theme is a background, a text colour and the 16 terminal colours. webtuidb turns that into its full palette the same way for both UIs: the background paints the window and the editor, the text colour is the text, blue (or bright blue, whichever stands out more on the background) is the accent, magenta the keywords, green the strings and new rows, red errors and deleted rows, yellow warnings and edited rows. The grid, borders, status line and sidebar are mixed from the background and the text. A theme with a light background makes the web UI light. `[theme.colors]` still overrides single colours on top.
+A Ghostty theme is a background, a text colour and the 16 terminal colours. manydb turns that into its full palette the same way for both UIs: the background paints the window and the editor, the text colour is the text, blue (or bright blue, whichever stands out more on the background) is the accent, magenta the keywords, green the strings and new rows, red errors and deleted rows, yellow warnings and edited rows. The grid, borders, status line and sidebar are mixed from the background and the text. A theme with a light background makes the web UI light. `[theme.colors]` still overrides single colours on top.
 
 ### Colours that follow the theme
 
@@ -126,19 +126,19 @@ The web uses CSS colours, so an ANSI number such as `"33"` in `[theme.colors]` h
 ## Exporting the palette
 
 ```sh
-webtuidb -theme > my-theme.toml
+manydb -theme > my-theme.toml
 ```
 
 prints the resolved palette (name, file and overrides applied) as a complete `[theme.colors]` table, sorted by key. Paste it into `config.toml`, or save it as a theme file and point `[theme] file` at it, then edit the colours you want.
 
 ## Theme files
 
-A theme file is a TOML file with a `[theme.colors]` table, like the output of `webtuidb -theme`. Point at it with:
+A theme file is a TOML file with a `[theme.colors]` table, like the output of `manydb -theme`. Point at it with:
 
 ```toml
 [theme]
 name = "dark"                       # the base
-file = "~/dotfiles/webtuidb/ocean.toml"
+file = "~/dotfiles/manydb/ocean.toml"
 ```
 
 The web also accepts the colours as a top-level `[colors]` table in that file; the terminal reads only `[theme.colors]`.
@@ -146,19 +146,19 @@ The web also accepts the colours as a top-level `[colors]` table in that file; t
 ## Installing themes from git
 
 ```sh
-webtuidb -theme-install https://github.com/someone/webtuidb-ocean.git
-webtuidb -theme-install https://github.com/someone/webtuidb-ocean.git@v1.2   # a tag or branch
-webtuidb -theme-update                                                      # git pull every installed theme
+manydb -theme-install https://github.com/someone/manydb-ocean.git
+manydb -theme-install https://github.com/someone/manydb-ocean.git@v1.2   # a tag or branch
+manydb -theme-update                                                      # git pull every installed theme
 ```
 
-- `-theme-install` runs `git clone --depth 1` (with `--branch <ref>` after `@`) into `~/.config/webtuidb/themes/<name>`. The name is the last part of the URL without `.git`; characters other than letters, digits, `.`, `_` and `-` become `-`. An `@` inside `user@host` is not a ref.
+- `-theme-install` runs `git clone --depth 1` (with `--branch <ref>` after `@`) into `~/.config/manydb/themes/<name>`. The name is the last part of the URL without `.git`; characters other than letters, digits, `.`, `_` and `-` become `-`. An `@` inside `user@host` is not a ref.
 - The repository must have a `theme.toml` at its top level; otherwise the clone is removed: `<url> has no theme.toml at its top level; nothing was installed`.
 - Installing a name that exists fails: `theme "ocean" is already installed (<path>); use -theme-update`.
 - It prints `installed theme "ocean"; set [theme] name = "ocean"`. Then set the name in `config.toml` or pick it in the settings editor.
 - `-theme-update` runs `git pull --ff-only` in every theme folder that is a git checkout, prints each result, and fails with `could not update: <names>` when any pull failed. With none: `no git-installed themes in <dir>`.
 - git runs without prompting for credentials and has a time limit.
 
-You can also install a theme by hand: put `<name>/theme.toml` or `<name>.toml` in `~/.config/webtuidb/themes/`. Names starting with `.` are ignored.
+You can also install a theme by hand: put `<name>/theme.toml` or `<name>.toml` in `~/.config/manydb/themes/`. Names starting with `.` are ignored.
 
 An installed theme's colours go on top of `dark`. When you set both `name` (an installed theme) and `file`, `file` wins.
 
@@ -168,7 +168,7 @@ In the web, a theme whose name ends in `-light` (or `light`) switches the page t
 
 On a terminal without 256-colour or truecolor support, the terminal UI maps every `#rrggbb` colour to the nearest of the 16 ANSI colours, so it stays readable instead of guessing. It decides from `COLORTERM` and `TERM`: any `COLORTERM`, or a `TERM` containing `256`, `direct`, `truecolor`, `kitty`, `ghostty`, `wezterm` or `alacritty` counts as rich. Force it with the environment variable:
 
-| `WEBTUIDB_COLORS` | Effect |
+| `MANYDB_COLORS` | Effect |
 |---|---|
 | `16` | always use the 16-colour palette |
 | any other value (`truecolor`, `256`) | never use it |

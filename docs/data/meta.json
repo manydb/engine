@@ -194,18 +194,18 @@
  "passwordCmdPresets": [
   {
    "name": "macOS Keychain",
-   "command": "security find-generic-password -s webtuidb -a <name> -w",
-   "note": "add it with: security add-generic-password -s webtuidb -a <name> -w"
+   "command": "security find-generic-password -s manydb -a <name> -w",
+   "note": "add it with: security add-generic-password -s manydb -a <name> -w"
   },
   {
    "name": "Linux secret-tool",
-   "command": "secret-tool lookup service webtuidb account <name>",
-   "note": "add it with: secret-tool store --label=webtuidb service webtuidb account <name>"
+   "command": "secret-tool lookup service manydb account <name>",
+   "note": "add it with: secret-tool store --label=manydb service manydb account <name>"
   },
   {
    "name": "pass",
-   "command": "pass show webtuidb/<name>",
-   "note": "add it with: pass insert webtuidb/<name>"
+   "command": "pass show manydb/<name>",
+   "note": "add it with: pass insert manydb/<name>"
   },
   {
    "name": "1Password",

@@ -6,7 +6,7 @@ weight: 80
 
 Any result with a label column and a number column can be drawn as a chart, without leaving the query
 tab. A comment in the statement (`-- barchart x: month, y: revenue`) says which columns to use and which
-kind of chart to draw; without one, webtuidb picks the columns for you. The chart can be saved as a panel
+kind of chart to draw; without one, manydb picks the columns for you. The chart can be saved as a panel
 of a [metrics board](../../tools/metrics-boards/) that re-runs the query on a timer.
 
 {{< ui tui="results-chart-bar" web="results-chart-bar" >}}The saved query "Monthly revenue", whose `-- barchart x: month, y: revenue` comment picks the columns.{{< /ui >}}
@@ -95,7 +95,7 @@ The panel is titled with the board name, runs the statement (the whole text, com
 uses the comment's `x:` and `y:` columns. The terminal takes the kind from the comment; the browser takes
 the **bar** / **line** / **pie** button you picked. Bar and line charts keep their kind; a pie becomes a bar panel,
 because boards have no pie panel. The board refreshes every 30 seconds. Boards are TOML files under
-`~/.local/share/webtuidb/boards/`; open them with {{< action "metrics" >}}. See
+`~/.local/share/manydb/boards/`; open them with {{< action "metrics" >}}. See
 [Metrics boards](../../tools/metrics-boards/).
 
 The **Add to metrics board…** entry of the browser's result cell menu is greyed out; use the button in

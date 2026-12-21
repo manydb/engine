@@ -2,10 +2,10 @@
 // tabs, and the workspaces to reopen on the next start ([general] reopen_workspaces; localStorage, like the terminal's last session).
 // shortcut: the "last workspaces" list lives in this browser's localStorage, so a different port or browser starts empty; a server-side state key is the upgrade.
 
-const OPEN = 'webtuidb-open'
-const TABS = 'webtuidb-tabs-'
-const LAST = 'webtuidb-last'
-const REOPENED = 'webtuidb-reopened'
+const OPEN = 'manydb-open'
+const TABS = 'manydb-tabs-'
+const LAST = 'manydb-last'
+const REOPENED = 'manydb-reopened'
 
 const get = (s: Storage, k: string) => { try { return s.getItem(k) } catch { return null } }
 const set = (s: Storage, k: string, v: string | null) => { try { v === null ? s.removeItem(k) : s.setItem(k, v) } catch { /* private mode */ } }

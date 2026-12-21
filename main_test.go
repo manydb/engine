@@ -3,14 +3,14 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestMCPSnippet(t *testing.T) {
 	for _, c := range []string{"claude-code", "cursor", "vscode"} {
-		s, file, err := mcpSnippet(c, `/opt/my dir/webtuidb`, "--config", "/etc/w.toml")
+		s, file, err := mcpSnippet(c, `/opt/my dir/manydb`, "--config", "/etc/w.toml")
 		var v map[string]map[string]struct {
 			Command string
 			Args    []string
@@ -19,12 +19,12 @@ func TestMCPSnippet(t *testing.T) {
 			t.Fatalf("%s: %q %v", c, s, err)
 		}
 		for _, srv := range v {
-			if e := srv["webtuidb"]; e.Command != "/opt/my dir/webtuidb" || strings.Join(e.Args, " ") != "--mcp --config /etc/w.toml" {
+			if e := srv["manydb"]; e.Command != "/opt/my dir/manydb" || strings.Join(e.Args, " ") != "--mcp --config /etc/w.toml" {
 				t.Fatalf("%s: %+v", c, e)
 			}
 		}
 	}
-	if s, _, _ := mcpSnippet("codex", "/x"); !strings.Contains(s, "[mcp_servers.webtuidb]") || !strings.Contains(s, `command = "/x"`) {
+	if s, _, _ := mcpSnippet("codex", "/x"); !strings.Contains(s, "[mcp_servers.manydb]") || !strings.Contains(s, `command = "/x"`) {
 		t.Fatalf("codex: %q", s)
 	}
 	if _, _, err := mcpSnippet("emacs", "/x"); err == nil {
@@ -49,7 +49,7 @@ func TestCompletionScript(t *testing.T) {
 }
 
 func TestVersionAndMan(t *testing.T) {
-	if versionString() == "" || !strings.HasPrefix(manPage, ".TH WEBTUIDB") {
+	if versionString() == "" || !strings.HasPrefix(manPage, ".TH MANYDB") {
 		t.Fatalf("version %q, man %.20q", versionString(), manPage)
 	}
 }

@@ -15,10 +15,10 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
+	"manydb/internal/ai"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
 )
 
 // assistantTab is the AI chat. The history lives in the workspace (m3.chat), so closing and

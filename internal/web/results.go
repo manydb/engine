@@ -2,9 +2,9 @@ package web
 
 import (
 	"context"
+	"manydb/internal/db"
 	"strings"
 	"time"
-	"webtuidb/internal/db"
 )
 
 // tableInfo says which table an editable query result reads, so the client can send /plan edits for it.

@@ -42,9 +42,9 @@ export function FilterBar({ sid, obj, value, columns, operators, onApply, onExpo
         return { ...d, Filters: n }
       })
     }
-    window.addEventListener('webtuidb:action', h)
-    window.addEventListener('webtuidb:filter-column', onCol)
-    return () => { window.removeEventListener('webtuidb:action', h); window.removeEventListener('webtuidb:filter-column', onCol) }
+    window.addEventListener('manydb:action', h)
+    window.addEventListener('manydb:filter-column', onCol)
+    return () => { window.removeEventListener('manydb:action', h); window.removeEventListener('manydb:filter-column', onCol) }
   })
   const cleaned = (): FilterSet => ({ ...draft, Filters: draft.Filters.filter((f) => f.Column === RAW ? f.Value.trim() : f.Value || noValue(f.Op)) })
   const apply = () => onApply(cleaned())

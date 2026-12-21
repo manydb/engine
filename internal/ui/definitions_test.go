@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestM11TriggerEditorMakesTheSameScript(t *testing.T) {

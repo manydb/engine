@@ -14,7 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var encodings = []string{"Hex dump", "Base64", "UTF-8", "Latin-1 (ISO-8859-1)", "UTF-16"}

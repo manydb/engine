@@ -3,13 +3,13 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/crashlog"
 	"net/http"
 	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
-	"webtuidb/internal/crashlog"
 )
 
 func (j *job) summary(id string) map[string]any {

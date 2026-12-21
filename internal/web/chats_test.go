@@ -1,11 +1,11 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 // R-011: concurrent chat requests share one store without a race (run with -race).

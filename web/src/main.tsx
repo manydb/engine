@@ -1,3 +1,4 @@
+import './utils/legacy' // first: moves settings saved under the earlier name
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -28,7 +29,7 @@ const root = createRootRoute({ component: function Root() {
   if (meta.error instanceof ApiError && meta.error.status === 401) return (
     <div className="max-w-[560px] mx-auto mt-[18vh] px-4 flex flex-col gap-3 font-sans">
       <h1 className="m-0 text-[28px] font-medium font-mono">This link needs the access token</h1>
-      <p className="m-0 text-ink-2 text-[15px] leading-normal">Open the address that <code className="font-mono">webtuidb --frontend</code> printed, then open this link in the same browser.</p>
+      <p className="m-0 text-ink-2 text-[15px] leading-normal">Open the address that <code className="font-mono">manydb --frontend</code> printed, then open this link in the same browser.</p>
     </div>
   )
   return <><Lock ready={!!meta.data || !!meta.error} on={!!meta.data?.security?.passcode} afterMins={meta.data?.security?.lockAfterMins ?? 0}><Outlet /><Prompts /></Lock></>

@@ -24,7 +24,7 @@ and can create, rename, duplicate and delete them.
 ## The board file
 
 Boards live in the `boards` folder of the data directory, one `*.toml` file per board:
-`~/.local/share/webtuidb/boards/` (or `$XDG_DATA_HOME/webtuidb/boards/`). Every `*.toml` there is a board. A file
+`~/.local/share/manydb/boards/` (or `$XDG_DATA_HOME/manydb/boards/`). Every `*.toml` there is a board. A file
 that does not parse is listed in the terminal as `error: …` under its file name; the web leaves it out (and says
 `None of the boards can be read.` when no file parses).
 
@@ -261,7 +261,7 @@ input needs a variable; a drop-down needs a variable and options or a query; an 
 The web lays panels out in columns (one per 320 px of width). Drag a panel by its header onto another to move it,
 or use ◀ / ▶; − / + make it narrower or wider (in columns); drag the bottom-right corner to change its height.
 **Reset layout** forgets the arrangement. The arrangement is kept in this browser's `localStorage`
-(`webtuidb-board:<name>`), not in the file. The terminal tiles panels two per row on a window 100 columns or wider,
+(`manydb-board:<name>`), not in the file. The terminal tiles panels two per row on a window 100 columns or wider,
 one per row otherwise, ten lines each.
 
 ## Add to Metrics Board from a chart

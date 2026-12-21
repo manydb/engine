@@ -7,8 +7,8 @@ const ORDER = ['frozen', 'locked', 'masked', 'shop']
 // run that leaves them open (--repeat-each, a longer suite) would fail at the 33rd connect.
 test.afterEach(async ({ page }) => {
   await page.evaluate(async () => {
-    const open: Record<string, string> = JSON.parse(sessionStorage.getItem('webtuidb-open') ?? '{}')
-    const token = sessionStorage.getItem('webtuidb-token') ?? ''
+    const open: Record<string, string> = JSON.parse(sessionStorage.getItem('manydb-open') ?? '{}')
+    const token = sessionStorage.getItem('manydb-token') ?? ''
     for (const sid of Object.values(open)) await fetch('/api/sessions/' + sid, { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } }).catch(() => {})
   }).catch(() => {})
 })
@@ -260,11 +260,11 @@ test.describe('layout', () => {
 
   test('a session the server no longer has is not offered as Resume', async ({ page }) => {
     await page.goto('/')
-    await page.evaluate(() => sessionStorage.setItem('webtuidb-open', JSON.stringify({ shop: 'deadbeefdeadbeef' })))
+    await page.evaluate(() => sessionStorage.setItem('manydb-open', JSON.stringify({ shop: 'deadbeefdeadbeef' })))
     await page.reload()
     await expect(page.getByText('4 connections')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Resume' })).toHaveCount(0)
-    expect(await page.evaluate(() => sessionStorage.getItem('webtuidb-open'))).toBe('{}') // forgotten, not just hidden
+    expect(await page.evaluate(() => sessionStorage.getItem('manydb-open'))).toBe('{}') // forgotten, not just hidden
     await expect(page.getByRole('button', { name: 'Connect', exact: true })).toHaveCount(4)
   })
 })

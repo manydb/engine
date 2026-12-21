@@ -75,10 +75,10 @@ never gets the notification.
 ## Reveal in file manager
 
 **Open folder** (jobs centre) and **Reveal in file manager** (on a saved query) show the file in the system file
-manager of the machine webtuidb runs on: `open -R` on macOS, `explorer /select,` on Windows, `xdg-open` on the
+manager of the machine manydb runs on: `open -R` on macOS, `explorer /select,` on Windows, `xdg-open` on the
 folder elsewhere. When that fails, the path is shown instead. In the web, Reveal works only when the browser runs
 on the same machine as the server (a loopback connection); from another machine the server refuses
-(`reveal works only on the machine running webtuidb`) and the web copies the path for you instead.
+(`reveal works only on the machine running manydb`) and the web copies the path for you instead.
 
 ## Settings
 

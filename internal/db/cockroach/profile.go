@@ -4,9 +4,9 @@
 package cockroach
 
 import (
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/postgres"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/postgres"
 )
 
 func init() { db.Register(postgres.New(config.Cockroach, adjust)) }

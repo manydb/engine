@@ -1,4 +1,4 @@
-# webtuidb landing page
+# manydb landing page
 
 Next.js (static export) and Tailwind v4. Nothing here touches the app's own web UI in `../web`.
 

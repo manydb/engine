@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/ui"
 )
 
 // BEGIN on an unpinned tab pins it, the transaction shows as open, and COMMIT releases the pin again.

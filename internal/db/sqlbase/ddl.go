@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // DDLRules is how an engine spells structure changes. The zero value is the SQL standard spelling.

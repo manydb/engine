@@ -9,7 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 type helpRow struct {
@@ -46,7 +46,7 @@ func (a *App) showHelp() {
 	for _, c := range []string{ctx, keymap.Global} {
 		title := strings.ToUpper(c[:1]) + c[1:]
 		h.rows = append(h.rows, helpRow{header: title})
-		// every binding of the context in keymap table order, no-prefix ones included: the web help and `webtuidb -keys`
+		// every binding of the context in keymap table order, no-prefix ones included: the web help and `manydb -keys`
 		// list the same rows in the same order (the menus and the help screen agree), so nothing here re-sorts or filters
 		for _, b := range a.d.Keys.All() {
 			if b.Context == c {
@@ -255,8 +255,8 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 	if len(rows) == 0 {
 		body = append(body, th.Dim.Render("  no command matches"))
 	}
-	body = append(body, "", th.Dim.Render("Rebind any key in ~/.config/webtuidb/config.toml under [keys], or in Settings"),
-		th.Dim.Render("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")  ·  webtuidb -changelog  ·  webtuidb -bugreport"))
+	body = append(body, "", th.Dim.Render("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings"),
+		th.Dim.Render("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")  ·  manydb -changelog  ·  manydb -bugreport"))
 	hint := "/: search   ↑↓: move   Enter: run   Esc: close"
 	if h.searching {
 		hint = "↑↓: move   Enter: run   Esc: clear/stop"

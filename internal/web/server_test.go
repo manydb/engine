@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/store"
+	"manydb/internal/ui"
 )
 
 // fakeSess implements just the Session methods the API touches; the rest panic if called.

@@ -9,7 +9,7 @@ import (
 
 	"github.com/xuri/excelize/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func TestXLSXStreamsValuesAsTheyAre(t *testing.T) {

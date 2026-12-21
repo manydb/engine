@@ -10,10 +10,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/ai"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/store"
+	"manydb/internal/ai"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/store"
 )
 
 // paneState is the per-workspace split-pane and back/forward state.

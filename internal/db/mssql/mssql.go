@@ -15,9 +15,9 @@ import (
 	gomssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func init() { db.Register(drv{}) }
@@ -132,7 +132,7 @@ func dsn(c config.Connection, database string) (string, error) {
 	if database != "" {
 		qv.Set("database", database)
 	}
-	qv.Set("app name", "webtuidb")
+	qv.Set("app name", "manydb")
 	qv.Set("dial timeout", "10")
 	switch c.SSLMode {
 	case "", "prefer":

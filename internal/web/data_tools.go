@@ -3,11 +3,11 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/db"
+	"manydb/internal/tools"
 	"net/http"
 	"slices"
 	"time"
-	"webtuidb/internal/db"
-	"webtuidb/internal/tools"
 )
 
 // tableDefs reads every table of a schema as the editable structure the planners work on.

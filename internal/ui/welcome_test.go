@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // The welcome screen never renders a line wider than the terminal, at any size.

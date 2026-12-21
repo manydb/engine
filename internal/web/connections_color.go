@@ -1,9 +1,9 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"net/http"
 	"regexp"
-	"webtuidb/internal/config"
 )
 
 var colorRe = regexp.MustCompile(`^(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}))?$`)

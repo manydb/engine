@@ -1,10 +1,10 @@
 ---
 title: MongoDB
-description: What webtuidb supports on MongoDB, from authSource and TLS to collections as tables, sampled columns, raw filter documents, update documents, the shell evaluator and its safe-mode allow-list.
+description: What manydb supports on MongoDB, from authSource and TLS to collections as tables, sampled columns, raw filter documents, update documents, the shell evaluator and its safe-mode allow-list.
 weight: 90
 ---
 
-MongoDB (`driver = "mongodb"`) uses the official Go driver. In webtuidb a **collection is a table** and a document is a row. Its columns are the fields found in a sample of the collection, and nested documents and arrays show as JSON, with Json and Tree views for whole documents. The editor runs MongoDB shell JavaScript (`db.orders.find({...})`) or raw command documents. Your edits become `insertOne`, `updateOne` and `deleteOne` calls.
+MongoDB (`driver = "mongodb"`) uses the official Go driver. In manydb a **collection is a table** and a document is a row. Its columns are the fields found in a sample of the collection, and nested documents and arrays show as JSON, with Json and Tree views for whole documents. The editor runs MongoDB shell JavaScript (`db.orders.find({...})`) or raw command documents. Your edits become `insertOne`, `updateOne` and `deleteOne` calls.
 
 {{< ui tui="engines-mongodb" web="engines-mongodb" >}}The `customers` collection of the demo `shop` database. `_id` is the key; `tags` (an array) and `address` (a document) show as JSON. The web sidebar calls the group **Collections**; the dimmed numbers are estimated document counts.{{< /ui >}}
 
@@ -13,7 +13,7 @@ MongoDB (`driver = "mongodb"`) uses the official Go driver. In webtuidb a **coll
 | Field | Default | Meaning on MongoDB |
 |---|---|---|
 | `host` / `port` | `127.0.0.1` / `27017` | One server, connected directly (no replica-set discovery). `mongodb+srv://` URLs are refused: `mongodb+srv:// is not supported (DNS seed lists); use mongodb://host:port`. |
-| `user` / `password` | — | SCRAM login. Without a user, webtuidb still checks that the server lets you list collections, so a server that needs a login fails at connect, not later. |
+| `user` / `password` | — | SCRAM login. Without a user, manydb still checks that the server lets you list collections, so a server that needs a login fails at connect, not later. |
 | `database` | `test` | The database to open. Switch with {{< key "C-d k" >}}, or `use shop` in the editor. |
 | `options.authSource` | `admin` | The database the user is defined in. It is the only option the driver reads. |
 | `ssl_mode`, `ssl_ca`, `ssl_cert`, `ssl_key` | plain text | `require` encrypts without checking the certificate, `verify-ca` checks the chain, `verify-full` or `verify-identity` the host name too. |

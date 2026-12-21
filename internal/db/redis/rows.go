@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // fetch reads up to n elements of a key starting at element start (n<=0: up to maxLoad).

@@ -2,12 +2,12 @@ package web
 
 import (
 	"context"
+	"manydb/internal/board"
+	"manydb/internal/db"
+	"manydb/internal/export"
 	"net/http"
 	"os"
 	"strings"
-	"webtuidb/internal/board"
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
 )
 
 func boardPanelNamed(b board.Board, title string) (board.Panel, bool) {
@@ -80,7 +80,7 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	o := export.Options{Format: export.Format(format), CSV: s.o.Cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Dialect, NoHeader: !s.o.Cfg.Export.Header}
-	f, err := os.CreateTemp("", "webtuidb-export-*")
+	f, err := os.CreateTemp("", "manydb-export-*")
 	if err != nil {
 		return nil, err
 	}

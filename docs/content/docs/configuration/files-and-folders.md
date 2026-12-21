@@ -1,13 +1,13 @@
 ---
 title: Files and folders
-description: Everything webtuidb writes under ~/.config/webtuidb and ~/.local/share/webtuidb, what each file holds, limits, locks and atomic writes.
+description: Everything manydb writes under ~/.config/manydb and ~/.local/share/manydb, what each file holds, limits, locks and atomic writes.
 weight: 60
 ---
 
-webtuidb keeps what you configure in the config folder and what it remembers in the data folder. Both UIs use the same files, so a terminal UI and a web server can run side by side on one machine. Nothing is sent anywhere.
+manydb keeps what you configure in the config folder and what it remembers in the data folder. Both UIs use the same files, so a terminal UI and a web server can run side by side on one machine. Nothing is sent anywhere.
 
 {{< filetree/container >}}
-  {{< filetree/folder name="~/.config/webtuidb" >}}
+  {{< filetree/folder name="~/.config/manydb" >}}
     {{< filetree/file name="config.toml" >}}
     {{< filetree/file name="connections.toml" >}}
     {{< filetree/folder name="themes" state="closed" >}}
@@ -17,7 +17,7 @@ webtuidb keeps what you configure in the config folder and what it remembers in 
       {{< filetree/file name="<name>.toml, <name>.js" >}}
     {{< /filetree/folder >}}
   {{< /filetree/folder >}}
-  {{< filetree/folder name="~/.local/share/webtuidb" >}}
+  {{< filetree/folder name="~/.local/share/manydb" >}}
     {{< filetree/file name="state.json" >}}
     {{< filetree/folder name="history" state="closed" >}}
       {{< filetree/file name="<connection>.jsonl" >}}
@@ -42,10 +42,10 @@ webtuidb keeps what you configure in the config folder and what it remembers in 
 
 | Folder | Default | With XDG variables |
 |---|---|---|
-| Config | `~/.config/webtuidb` | `$XDG_CONFIG_HOME/webtuidb` |
-| Data | `~/.local/share/webtuidb` | `$XDG_DATA_HOME/webtuidb` |
+| Config | `~/.config/manydb` | `$XDG_CONFIG_HOME/manydb` |
+| Data | `~/.local/share/manydb` | `$XDG_DATA_HOME/manydb` |
 
-The XDG variables count only when they are absolute paths. `--config` moves only `config.toml`; everything else stays in these folders. Folders webtuidb creates get mode `0700`, files `0600`. On the first start after the rename from tuidb, `~/.config/tuidb` and `~/.local/share/tuidb` are moved here (see [The config file](../config-file/#migration-from-tuidb)).
+The XDG variables count only when they are absolute paths. `--config` moves only `config.toml`; everything else stays in these folders. Folders manydb creates get mode `0700`, files `0600`. On the first start after the rename from tuidb, `~/.config/tuidb` and `~/.local/share/tuidb` are moved here (see [The config file](../config-file/#migration-from-tuidb)).
 
 ## Config folder
 
@@ -53,7 +53,7 @@ The XDG variables count only when they are absolute paths. `--config` moves only
 |---|---|
 | `config.toml` | Your settings. Optional. [The config file](../config-file/), [Settings reference](../settings-reference/). |
 | `connections.toml` | Saved connections. [connections.toml](../connections-file/). |
-| `themes/` | Installed themes: a folder with a `theme.toml` (from `webtuidb -theme-install`) or a single `<name>.toml`. [Themes](../themes/#installing-themes-from-git). |
+| `themes/` | Installed themes: a folder with a `theme.toml` (from `manydb -theme-install`) or a single `<name>.toml`. [Themes](../themes/#installing-themes-from-git). |
 | `plugins/` | Plugins: every `*.toml` (a command plugin; `name` and `command` are required) and every `*.js` (a script plugin). A plugin file that does not parse is listed with its error instead of being dropped. See [Plugins](../../automation/). |
 
 ## Data folder
@@ -112,7 +112,7 @@ Everything the UIs remember between runs, as one indented JSON object. You never
 
 Every change re-reads the file under a lock, applies the change and writes it back, so a terminal UI and a web server never lose each other's changes. Keys written by a newer version are kept.
 
-If `state.json` is not valid JSON at start, it is renamed to `state.json.corrupt` and webtuidb starts with empty state, printing `webtuidb: <path> was not valid JSON and was moved to <path>.corrupt`. If it cannot be moved either, the start fails with `<path> is not valid JSON (…) and could not be moved aside`.
+If `state.json` is not valid JSON at start, it is renamed to `state.json.corrupt` and manydb starts with empty state, printing `manydb: <path> was not valid JSON and was moved to <path>.corrupt`. If it cannot be moved either, the start fails with `<path> is not valid JSON (…) and could not be moved aside`.
 
 ### `boards/*.toml`
 
@@ -128,15 +128,15 @@ The web UI writes backups to, and restores from, this folder only: a file name w
 
 ### `crash.log`
 
-If webtuidb crashes, the panic, the stack and up to the last 20 console lines are appended here, and it prints `webtuidb: crashed; details were written to <path> (nothing was sent anywhere)`. In the web server, a panic in one request or job is logged the same way and only that request fails. Once the file passes 2 MiB it is renamed to `crash.log.1` (one older generation is kept).
+If manydb crashes, the panic, the stack and up to the last 20 console lines are appended here, and it prints `manydb: crashed; details were written to <path> (nothing was sent anywhere)`. In the web server, a panic in one request or job is logged the same way and only that request fails. Once the file passes 2 MiB it is renamed to `crash.log.1` (one older generation is kept).
 
 ### `ssh.log`
 
-The SSH tunnel debug trace when you turn it on from Open Anything in the terminal UI ({{< key "C-d p" >}}, **Enable SSH log**; the same entry then reads **Disable SSH log**). `webtuidb --ssh-log <file>` writes the same trace to a file of your choice.
+The SSH tunnel debug trace when you turn it on from Open Anything in the terminal UI ({{< key "C-d p" >}}, **Enable SSH log**; the same entry then reads **Disable SSH log**). `manydb --ssh-log <file>` writes the same trace to a file of your choice.
 
 ## Temporary files of the web server
 
-Exports and imports started in the browser run as background jobs and spool their data in the operating system's temp folder (`webtuidb-export-*`, `webtuidb-import-*`), not in the data folder. Per browser session:
+Exports and imports started in the browser run as background jobs and spool their data in the operating system's temp folder (`manydb-export-*`, `manydb-import-*`), not in the data folder. Per browser session:
 
 | Limit | Value |
 |---|---|
@@ -147,6 +147,6 @@ Exports and imports started in the browser run as background jobs and spool thei
 
 ## Locks and safe writes
 
-- **Locks.** Files that the terminal UI and the web server may both change are written under an exclusive lock on a sibling file named `<file>.lock`: `connections.toml.lock`, `state.json.lock`, and one per history file (`history/<connection>.jsonl.lock`). On Linux and macOS this is `flock`; on Windows it is `LockFileEx` on the first byte. A second writer waits until the first is done. The `.lock` files are empty and safe to delete while webtuidb is not running.
+- **Locks.** Files that the terminal UI and the web server may both change are written under an exclusive lock on a sibling file named `<file>.lock`: `connections.toml.lock`, `state.json.lock`, and one per history file (`history/<connection>.jsonl.lock`). On Linux and macOS this is `flock`; on Windows it is `LockFileEx` on the first byte. A second writer waits until the first is done. The `.lock` files are empty and safe to delete while manydb is not running.
 - **Atomic writes.** `connections.toml`, `state.json` and `config.toml` (from the settings editor) are written to a temporary file in the same folder, flushed, and renamed over the old file, so a crash or a full disk leaves the old file or the new one, never a half-written one.
 - **History appends** check that the file ends with a newline first, so a line cut short by a crash never swallows the next entry.

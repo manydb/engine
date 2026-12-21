@@ -62,7 +62,7 @@ export function SettingsDialog({ onClose, notify }: { onClose: () => void; notif
         </nav>
         <div className="min-w-0 min-h-0 overflow-y-auto pr-2">
           {cur === KEYMAP ? <KeymapEditor meta={meta} notify={notify} /> : <>
-            {restart && <p className="mt-0 text-edit" role="status">Saved. Restart webtuidb for these to apply.</p>}
+            {restart && <p className="mt-0 text-edit" role="status">Saved. Restart manydb for these to apply.</p>}
             {err && <p className="mt-0 text-del" role="alert">{err.text}</p>}
             <div className="grid grid-cols-[minmax(0,13em)_1fr] gap-x-3 gap-y-2.5 items-start max-[760px]:grid-cols-1 max-[760px]:gap-y-1">
               {fields.filter((f) => f.Section === cur).map((f) => (

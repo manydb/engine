@@ -3,6 +3,10 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/menus"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,10 +14,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/menus"
 )
 
 // Parity checks that read the web sources. They run from internal/web, so the repo root is two levels up.
@@ -113,7 +113,7 @@ func TestParityActions(t *testing.T) {
 	}
 }
 
-// TestParityHelpListing (M14 check 2): `webtuidb -keys` and GET /api/meta carry the same bindings in the same order, and the
+// TestParityHelpListing (M14 check 2): `manydb -keys` and GET /api/meta carry the same bindings in the same order, and the
 // web help dialog renders them without re-sorting.
 func TestParityHelpListing(t *testing.T) {
 	e := newEnv(t, "")
@@ -161,7 +161,7 @@ func TestParityHelpListing(t *testing.T) {
 		t.Errorf("GET /api/meta keymap differs from the engine keymap:\n--- meta\n%s--- keymap\n%s", sb.String(), wl.String())
 	}
 	if want == "" || !strings.Contains(want, "close_pane") {
-		t.Errorf("keymap.Listing (webtuidb -keys) lacks close_pane:\n%s", want)
+		t.Errorf("keymap.Listing (manydb -keys) lacks close_pane:\n%s", want)
 	}
 	// every meta binding appears in the -keys text with its action, key and description, in the same relative order
 	pos := 0
@@ -177,7 +177,7 @@ func TestParityHelpListing(t *testing.T) {
 			line := fmt.Sprintf("  %-26s %-10s %s\n", b.Action, k, b.Desc)
 			i := strings.Index(want[pos:], line)
 			if i < 0 {
-				t.Errorf("webtuidb -keys lacks (or reorders) the binding %q %q in [%s]: %q", b.Action, b.Key, c, strings.TrimSpace(line))
+				t.Errorf("manydb -keys lacks (or reorders) the binding %q %q in [%s]: %q", b.Action, b.Key, c, strings.TrimSpace(line))
 				continue
 			}
 			pos += i + len(line)

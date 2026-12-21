@@ -2,11 +2,11 @@ package web
 
 import (
 	"encoding/json"
+	"manydb/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestLoginCookie(t *testing.T) {
@@ -88,11 +88,11 @@ func TestOriginCheckExactListenAddress(t *testing.T) {
 	if !try("http://localhost:7788", "127.0.0.1:7788") {
 		t.Error("localhost on the listen port is the same app")
 	}
-	t.Setenv("WEBTUIDB_DEV_ORIGIN", "1")
+	t.Setenv("MANYDB_DEV_ORIGIN", "1")
 	if try("http://localhost:3000", "127.0.0.1:7788") {
 		t.Error("=1 is not an allow-list entry")
 	}
-	t.Setenv("WEBTUIDB_DEV_ORIGIN", "http://localhost:3000")
+	t.Setenv("MANYDB_DEV_ORIGIN", "http://localhost:3000")
 	if !try("http://localhost:3000", "127.0.0.1:7788") || try("http://localhost:3001", "127.0.0.1:7788") {
 		t.Error("only the listed origin passes")
 	}

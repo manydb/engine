@@ -5,7 +5,7 @@ weight: 20
 ---
 
 Some actions cannot be undone: dropping a table, truncating it, dropping a schema or a database, throwing
-away edits you have not sent. webtuidb makes you type the name of the thing (or a count) before any of them,
+away edits you have not sent. manydb makes you type the name of the thing (or a count) before any of them,
 and in the terminal a reflexive {{< key "Enter" >}} never says yes to them. These prompts come before
 [safe mode](../safe-mode/): you type the name first, then the planned statements still pass the safe mode
 check of the connection.

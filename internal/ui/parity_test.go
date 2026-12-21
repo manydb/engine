@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/menus"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/menus"
 )
 
 // Parity checks for the terminal side (see also internal/web/parity_test.go and internal/menus/parity_test.go).
@@ -311,7 +311,7 @@ func setCap(c *db.Capabilities, name string, v bool) {
 	}
 }
 
-// TestParityHelpListing (M14 check 2): the terminal help lists, per context, exactly the rows `webtuidb -keys` prints
+// TestParityHelpListing (M14 check 2): the terminal help lists, per context, exactly the rows `manydb -keys` prints
 // (action, key, description, in that order), and shown() does not re-sort when no search is active.
 func TestParityHelpListing(t *testing.T) {
 	h := newHarness(t, nil)
@@ -329,7 +329,7 @@ func TestParityHelpListing(t *testing.T) {
 			ctx = strings.ToLower(r.header)
 			i := strings.Index(text, "["+ctx+"]\n")
 			if i < 0 {
-				t.Fatalf("webtuidb -keys has no [%s] section", ctx)
+				t.Fatalf("manydb -keys has no [%s] section", ctx)
 			}
 			pos[ctx] = i
 			continue
@@ -341,7 +341,7 @@ func TestParityHelpListing(t *testing.T) {
 		line := "  " + padRight(r.action, 26) + " " + padRight(k, 10) + " " + r.desc + "\n"
 		i := strings.Index(text[pos[ctx]:], line)
 		if i < 0 {
-			t.Errorf("help row %q (%s) is not in `webtuidb -keys` [%s] after the previous row: want line %q", r.action, r.key, ctx, strings.TrimSpace(line))
+			t.Errorf("help row %q (%s) is not in `manydb -keys` [%s] after the previous row: want line %q", r.action, r.key, ctx, strings.TrimSpace(line))
 			continue
 		}
 		pos[ctx] += i + len(line)

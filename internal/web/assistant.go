@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"manydb/internal/ai"
+	"manydb/internal/config"
+	"manydb/internal/db"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
-	"webtuidb/internal/ai"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
 )
 
 func (s *Server) assistant(ss *session, r *http.Request) (any, error) {

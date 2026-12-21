@@ -6,7 +6,7 @@ cascade:
   type: docs
 ---
 
-Everything webtuidb does, in the terminal and in the browser, with screenshots of both.
+Everything manydb does, in the terminal and in the browser, with screenshots of both.
 
 {{< cards >}}
   {{< card link="getting-started" title="Getting started" subtitle="Install, connect, learn the prefix key." >}}

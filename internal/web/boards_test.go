@@ -1,11 +1,11 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestBoardKeepsConnectionPin(t *testing.T) {
@@ -37,7 +37,7 @@ func TestBoardsPluginsMCP(t *testing.T) {
 		t.Fatalf("a write panel must be refused: %d", code)
 	}
 
-	pd := filepath.Join(cfgDir, "webtuidb", "plugins")
+	pd := filepath.Join(cfgDir, "manydb", "plugins")
 	os.MkdirAll(pd, 0o755)
 	os.WriteFile(filepath.Join(pd, "echo.toml"), []byte("name = \"echo\"\ncommand = \"echo\"\nargs = [\"hi\"]\ncontexts = [\"editor\"]\n"), 0o644)
 	pr := e.ok("POST", "/api/sessions/"+id+"/plugins/run", map[string]any{"Name": "echo", "Context": "editor"})

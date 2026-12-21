@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestParseRule(t *testing.T) {
@@ -349,7 +349,7 @@ func TestNotifyCommandGetsTheAlertInItsEnvironment(t *testing.T) {
 	}
 	out := filepath.Join(t.TempDir(), "out.txt")
 	e := &engine{answers: []any{one("5; rm -rf / $(evil) `x`")}}
-	specs, _ := Parse([]config.Schedule{{Name: "n", Connection: "prod", Query: "SELECT 1", Every: "1m", Alert: "changed", Notify: `printf '%s|%s|%s' "$WEBTUIDB_SCHEDULE" "$WEBTUIDB_VALUE" "$WEBTUIDB_ALERT" > ` + out}}, []config.Connection{{Name: "prod"}})
+	specs, _ := Parse([]config.Schedule{{Name: "n", Connection: "prod", Query: "SELECT 1", Every: "1m", Alert: "changed", Notify: `printf '%s|%s|%s' "$MANYDB_SCHEDULE" "$MANYDB_VALUE" "$MANYDB_ALERT" > ` + out}}, []config.Connection{{Name: "prod"}})
 	r := New(specs, []config.Connection{{Name: "prod"}}, e.open, t.TempDir())
 	r.prev["n"], r.hasPrev["n"] = "old", true
 	if run, _ := r.RunNow(ctx, "n"); !run.Alert {

@@ -1,11 +1,11 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"os"
 	"strings"
 	"sync"
 	"time"
-	"webtuidb/internal/config"
 
 	"github.com/BurntSushi/toml"
 )

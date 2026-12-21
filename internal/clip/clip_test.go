@@ -17,7 +17,7 @@ func TestWrite(t *testing.T) {
 	tty = func() (io.WriteCloser, error) { return &b, nil }
 	t.Setenv("SSH_TTY", "")
 	t.Setenv("SSH_CONNECTION", "")
-	t.Setenv("WEBTUIDB_OSC52", "")
+	t.Setenv("MANYDB_OSC52", "")
 	if err := Write("hi"); !errors.Is(err, ErrNotTerminal) || b.Len() != 0 {
 		t.Fatalf("local session wrote %q, err %v", b.String(), err)
 	}

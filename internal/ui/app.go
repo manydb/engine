@@ -13,12 +13,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/mcp"
-	"webtuidb/internal/schedule"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/mcp"
+	"manydb/internal/schedule"
+	"manydb/internal/store"
 )
 
 // Deps is everything the UI needs from the outside; tests build one with fakes.
@@ -221,7 +221,7 @@ func (a *App) init() tea.Cmd {
 	if !a.d.Cfg.General.ReopenWorkspaces {
 		return a.keepAliveTick()
 	}
-	// reopen what was open when webtuidb last quit (each in the database it was showing)
+	// reopen what was open when manydb last quit (each in the database it was showing)
 	var cmds []tea.Cmd
 	for _, ws := range a.d.State.LastSession() {
 		if c, ok := a.connByName(ws.Connection); ok {
@@ -463,7 +463,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.err != nil {
 			return a, a.fail(m.err)
 		}
-		return a, a.say("%s saved: restart webtuidb to apply changes to it", a.cfgPath())
+		return a, a.say("%s saved: restart manydb to apply changes to it", a.cfgPath())
 	case updateMsg:
 		if m == "" {
 			return a, nil
@@ -804,7 +804,7 @@ func (a *App) View() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion // for the wheel and clicks; shift-drag still selects terminal text
 	v.ReportFocus = true                  // FocusMsg / BlurMsg: finish signals only fire while unfocused
-	v.WindowTitle = "webtuidb"
+	v.WindowTitle = "manydb"
 	if c := a.th.pal["window_bg"]; strings.HasPrefix(c, "#") { // theme key window_bg paints the terminal background
 		v.BackgroundColor = lipgloss.Color(c)
 	}
@@ -816,7 +816,7 @@ func (a *App) View() tea.View {
 
 func (a *App) render() string {
 	if a.w < 20 || a.h < 6 {
-		msg := fmt.Sprintf("webtuidb needs at least 20×6 cells (this terminal is %d×%d)", a.w, a.h)
+		msg := fmt.Sprintf("manydb needs at least 20×6 cells (this terminal is %d×%d)", a.w, a.h)
 		if a.locked() { // keys still reach the lock: say it is there
 			msg = "🔒 locked: " + msg
 		} else if len(a.overlays) > 0 {
@@ -931,7 +931,7 @@ func (a *App) whichKey(w int) []string {
 func (a *App) topBar() string {
 	th := a.th
 	bar := th.StatusBar
-	l := th.TabActive.Render(" ▣ webtuidb ") + bar.Render(" ")
+	l := th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
 	var right string
 	if w := a.ws(); w != nil {
 		left, rightParts := w.crumbs(th)

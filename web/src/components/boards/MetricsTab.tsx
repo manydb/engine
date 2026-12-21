@@ -13,7 +13,7 @@ import { msg } from '../shell/ui'
 import { Icon } from '../shell/Icon'
 
 type Layout = { order: number[]; span: Record<number, number>; h: Record<number, number> }
-const layoutKey = (board: string) => 'webtuidb-board:' + board
+const layoutKey = (board: string) => 'manydb-board:' + board
 // shortcut: the arrangement lives in this browser's localStorage, not in the board's .toml (the engine's Board type would drop unknown keys on its next save)
 const loadLayout = (board: string): Layout => { try { return { order: [], span: {}, h: {}, ...JSON.parse(localStorage.getItem(layoutKey(board)) ?? '{}') } } catch { return { order: [], span: {}, h: {} } } }
 const KINDS = ['number', 'table', 'bar', 'line', 'button', 'import', 'exporter', 'input', 'dropdown']

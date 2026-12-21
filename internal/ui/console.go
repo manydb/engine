@@ -9,9 +9,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/menus"
-	"webtuidb/internal/store"
+	"manydb/internal/keymap"
+	"manydb/internal/menus"
+	"manydb/internal/store"
 )
 
 type consoleState struct {

@@ -3,9 +3,9 @@ package web
 import (
 	"bytes"
 	"encoding/base64"
+	"manydb/internal/config"
 	"net/http"
 	"strings"
-	"webtuidb/internal/config"
 )
 
 // exportConns takes {Passphrase, Passwords, Group} as a POST body, never the URL, so the passphrase stays out of

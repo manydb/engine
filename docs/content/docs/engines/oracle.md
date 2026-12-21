@@ -1,6 +1,6 @@
 ---
 title: Oracle
-description: What webtuidb supports on Oracle Database 12c and later.
+description: What manydb supports on Oracle Database 12c and later.
 weight: 104
 ---
 
@@ -28,7 +28,7 @@ As a URL: `oracle://user:password@host:1521/SERVICE`.
 ## Details and limits
 
 - Needs 12c or later (row limiting and the identity columns of the catalog).
-- Names are case-sensitive once quoted, and webtuidb quotes them: a table created as `orders` is `ORDERS`.
+- Names are case-sensitive once quoted, and manydb quotes them: a table created as `orders` is `ORDERS`.
 - Dates and timestamps are read and written as ISO text (`NLS_DATE_FORMAT` and friends are set on every connection), so a typed `2026-01-31 12:00:00` is stored as that.
 - DDL commits whatever came before it, so a batch holding DDL is applied statement by statement and the error says what stayed applied.
 - There is no `INSERT ... DEFAULT VALUES`: a new row needs at least one value. An empty string is NULL, as always in Oracle.

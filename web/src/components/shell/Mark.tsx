@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { CURSOR, FRAMES, setFavicon } from '../../utils/logo'
 
-// Mark is the webtuidb mark drawn in the theme: a hollow tube in the accent colour (the connection's own colour in a workspace),
+// Mark is the manydb mark drawn in the theme: a hollow tube in the accent colour (the connection's own colour in a workspace),
 // its core in the surface colour, so it follows light and dark and a red production database shows a red mark.
 export function Mark({ size = 36, core = 'var(--canvas)', className = '' }: { size?: number; core?: string; className?: string }) {
   return (

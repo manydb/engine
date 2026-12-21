@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/guard"
+	"manydb/internal/config"
+	"manydb/internal/guard"
 )
 
 func schedCfg(list ...config.Schedule) func(*config.Config) {

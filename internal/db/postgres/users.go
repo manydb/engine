@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // words are bare SQL keywords (attributes, privileges) that cannot be quoted, so only these are allowed.

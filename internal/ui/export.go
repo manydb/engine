@@ -11,8 +11,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/export"
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 func (w *Workspace) exportAction() tea.Cmd {

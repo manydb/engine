@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/clip"
+	"manydb/internal/clip"
 )
 
 // clipMsg reports how setClip copied: via "osc52" cannot be confirmed, err means nothing could copy (T-P2-12).

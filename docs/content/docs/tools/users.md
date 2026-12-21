@@ -112,7 +112,7 @@ Objects:
 - **MySQL**: `db.table`, `db.*` or `*.*`; a bare name means `name.*`.
 
 With columns, every privilege applies to just those columns:
-``GRANT SELECT (`email`, `city`), UPDATE (`email`, `city`) ON `shop`.`customers` TO 'webtuidb'@'%'``. Column
+``GRANT SELECT (`email`, `city`), UPDATE (`email`, `city`) ON `shop`.`customers` TO 'manydb'@'%'``. Column
 privileges exist for `SELECT`, `INSERT`, `UPDATE` and `REFERENCES`; the database refuses the others.
 
 Privilege names are checked against a fixed list before anything is planned (they are SQL keywords and cannot be
@@ -122,7 +122,7 @@ CREATE CONNECT TEMPORARY EXECUTE ALL`; on MySQL every static privilege (`ALTER R
 outside the list fails with `bad keyword "FOO"` (PostgreSQL) or `bad privilege "FOO"` (MySQL).
 
 **Revoke.** In the terminal, **Revoke privileges…** lists the account's grants; picking one fills the revoke form
-with its object, privileges and columns, which you can trim before applying (`webtuidb@% has no table grants to revoke` when there are none). In the web, **Revoke** opens an empty form like **Grant**.
+with its object, privileges and columns, which you can trim before applying (`manydb@% has no table grants to revoke` when there are none). In the web, **Revoke** opens an empty form like **Grant**.
 
 {{< callout type="warning" >}}
 PostgreSQL objects are split at the **first** dot, so a schema whose name contains a dot is mis-read:
@@ -151,7 +151,7 @@ name drops nothing. The plan is `DROP ROLE "name"` or `DROP USER 'name'@'host'`.
 
 ## Preview and safe mode
 
-{{< ui tui="tools-users-preview" web="tools-users-preview" >}}The planned grant before it is sent: ``GRANT SELECT (`email`, `city`), UPDATE (`email`, `city`) ON `shop`.`customers` TO 'webtuidb'@'%'``. Nothing runs until you apply it.{{< /ui >}}
+{{< ui tui="tools-users-preview" web="tools-users-preview" >}}The planned grant before it is sent: ``GRANT SELECT (`email`, `city`), UPDATE (`email`, `city`) ON `shop`.`customers` TO 'manydb'@'%'``. Nothing runs until you apply it.{{< /ui >}}
 
 Every action ends in a preview of the planned statements. In the terminal it is `Preview: n statement(s)`:
 {{< key "Enter" >}} applies, {{< key "Esc" >}} or {{< key "q" >}} closes. In the web it is the usual
@@ -162,7 +162,7 @@ the terminal the user list reopens afterwards with the change in it.
 ## Details and limits
 
 - There is no rename: create the new account, grant what it needs and drop the old one.
-- In the web, an account with a long list of global privileges (`root`, or `webtuidb` on the demo server) makes the
+- In the web, an account with a long list of global privileges (`root`, or `manydb` on the demo server) makes the
   table wider than the dialog: scroll the table sideways to reach the action buttons at the right end of each row.
 - PostgreSQL roles are listed with their table grants read from `pg_class` / `pg_attribute` ACLs (fast on big
   catalogs); default privileges, sequence and schema grants are not listed.

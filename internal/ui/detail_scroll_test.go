@@ -7,7 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // detailTab is a tab with many fields, to drive the row-detail pane.

@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/menus"
-	"webtuidb/internal/safemode"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/menus"
+	"manydb/internal/safemode"
+	"manydb/internal/store"
 )
 
 var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql"}

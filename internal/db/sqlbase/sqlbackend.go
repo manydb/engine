@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // conn is what *sql.DB, *sql.Conn and *sql.Tx share.

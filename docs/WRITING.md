@@ -1,4 +1,4 @@
-# Writing guide for the webtuidb docs
+# Writing guide for the manydb docs
 
 The site is Hugo + the Hextra theme (vendored in `_vendor`). `hugo server -s docs` previews it,
 `hugo -s docs --minify` builds it into `docs/public`. Search is FlexSearch over every page's content, so

@@ -1,6 +1,6 @@
 ---
 title: Actions
-description: Every action name in webtuidb, alphabetically, with its default key, the pane it works in, what it does, which UI has it and where it is documented.
+description: Every action name in manydb, alphabetically, with its default key, the pane it works in, what it does, which UI has it and where it is documented.
 weight: 20
 ---
 
@@ -275,7 +275,7 @@ To change a key, see [Key bindings](../../configuration/key-bindings/). Rebindin
 
 ## Plugin actions
 
-An installed plugin adds an action named `plugin:<name>`. It has no default key unless the plugin declares one, can be rebound under `[keys]` like any other action, and runs in both UIs (the web sends it to the server). A plugin key that clashes with an existing binding is skipped; `webtuidb -keys` prints `plugin shortcut skipped:` with the reason. See [AI and automation](../../automation/).
+An installed plugin adds an action named `plugin:<name>`. It has no default key unless the plugin declares one, can be rebound under `[keys]` like any other action, and runs in both UIs (the web sends it to the server). A plugin key that clashes with an existing binding is skipped; `manydb -keys` prints `plugin shortcut skipped:` with the reason. See [AI and automation](../../automation/).
 
 ## Counts
 

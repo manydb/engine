@@ -2,9 +2,9 @@ package web
 
 import (
 	"encoding/json"
+	"manydb/internal/store"
 	"net/http"
 	"strings"
-	"webtuidb/internal/store"
 )
 
 // exportQueries downloads every saved query (shared folders excluded) as JSON.

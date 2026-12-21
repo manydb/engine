@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 const scope = "https://www.googleapis.com/auth/bigquery"

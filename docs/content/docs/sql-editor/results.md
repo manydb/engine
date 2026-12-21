@@ -207,7 +207,7 @@ the **Load more** button under a browser result) fetches more rows.
 
 | | Terminal | Web |
 | --- | --- | --- |
-| How | runs the statement again with twice the limit (1000, then 2000, 4000…) and swaps the result in place | asks for the next page: the statement runs inside a subquery, `SELECT * FROM (<statement>) AS "webtuidb_page" LIMIT n OFFSET m`, and the rows are appended. When the statement cannot be paged that way it runs again with twice the rows it has |
+| How | runs the statement again with twice the limit (1000, then 2000, 4000…) and swaps the result in place | asks for the next page: the statement runs inside a subquery, `SELECT * FROM (<statement>) AS "manydb_page" LIMIT n OFFSET m`, and the rows are appended. When the statement cannot be paged that way it runs again with twice the rows it has |
 | Which statements | read-only ones only | read-only ones; paging needs a single plain `SELECT` or `WITH` without `LIMIT`, `OFFSET`, `FETCH`, `INTO`, `FOR`, `LOCK` or a top-level `ORDER BY` |
 | Editable results | stay editable | a paged result becomes read-only (the server's copy holds the first page only); a re-run result stays editable |
 | Pending edits | asks **Discard pending result edits?** first | asks "Loading more rows discards the pending changes in this result. Continue?" (**Discard and load**) |

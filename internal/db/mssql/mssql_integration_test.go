@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 var ctx = context.Background()
@@ -34,12 +34,12 @@ INSERT INTO [odd ]]name] VALUES (N'é ü 漢字', 1);
 
 func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 	t.Helper()
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 to run against the test databases")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	url := os.Getenv("WEBTUIDB_TEST_URL_MSSQL")
+	url := os.Getenv("MANYDB_TEST_URL_MSSQL")
 	if url == "" {
-		url = "sqlserver://sa:Webtuidb_1234@127.0.0.1:51433/master"
+		url = "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"
 	}
 	c, err := config.ParseURL(url)
 	if err != nil {
@@ -51,7 +51,7 @@ func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := fmt.Sprintf("webtuidb_it_%x", rand.Uint32())
+	name := fmt.Sprintf("manydb_it_%x", rand.Uint32())
 	st, _ := admin.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: name}, nil)
 	if err := admin.Apply(ctx, st); err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func runSeed(t *testing.T, s db.Session) {
 
 func TestIntegrationCatalog(t *testing.T) {
 	s := open(t, nil)
-	if !strings.HasPrefix(s.ServerInfo(), "SQL Server ") || s.CurrentSchema() != "dbo" || !strings.HasPrefix(s.CurrentDatabase(), "webtuidb_it_") {
+	if !strings.HasPrefix(s.ServerInfo(), "SQL Server ") || s.CurrentSchema() != "dbo" || !strings.HasPrefix(s.CurrentDatabase(), "manydb_it_") {
 		t.Errorf("info %q schema %q db %q", s.ServerInfo(), s.CurrentSchema(), s.CurrentDatabase())
 	}
 	dbs, err := s.Databases(ctx)
@@ -545,8 +545,8 @@ func TestIntegrationReadOnlyAndBootstrap(t *testing.T) {
 }
 
 func TestIntegrationOpenErrors(t *testing.T) {
-	if os.Getenv("WEBTUIDB_INTEGRATION") != "1" {
-		t.Skip("set WEBTUIDB_INTEGRATION=1 to run against the test databases")
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
 	c, _ := config.ParseURL("sqlserver://sa:wrong-password@127.0.0.1:51433/master")
 	octx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -554,7 +554,7 @@ func TestIntegrationOpenErrors(t *testing.T) {
 	if _, err := (drv{}).Open(octx, c, nil); err == nil || strings.Contains(err.Error(), "wrong-password") {
 		t.Errorf("wrong password: %v", err)
 	}
-	c, _ = config.ParseURL("sqlserver://sa:Webtuidb_1234@127.0.0.1:51433/master")
+	c, _ = config.ParseURL("sqlserver://sa:Manydb_1234@127.0.0.1:51433/master")
 	c.Bootstrap = []string{"THIS IS NOT SQL"}
 	if _, err := (drv{}).Open(octx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Errorf("bad bootstrap: %v", err)

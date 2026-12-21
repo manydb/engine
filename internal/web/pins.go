@@ -2,9 +2,9 @@ package web
 
 import (
 	"context"
+	"manydb/internal/db"
 	"net/http"
 	"time"
-	"webtuidb/internal/db"
 )
 
 const maxPins = 8

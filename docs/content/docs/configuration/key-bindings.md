@@ -4,7 +4,7 @@ description: Rebind any action in config.toml or the keymap editor, the key name
 weight: 50
 ---
 
-Every shortcut in webtuidb is an *action* with a key. Most keys are pressed after the prefix ({{< key "C-d" >}} by default), the way tmux works; a few work on their own. You can change the prefix, give any action a different key or several keys, and make a key work without the prefix. The terminal and the web read the same keymap, so a change applies to both UIs.
+Every shortcut in manydb is an *action* with a key. Most keys are pressed after the prefix ({{< key "C-d" >}} by default), the way tmux works; a few work on their own. You can change the prefix, give any action a different key or several keys, and make a key work without the prefix. The terminal and the web read the same keymap, so a change applies to both UIs.
 
 {{< ui tui="configuration-keymap" web="configuration-keymap" >}}The keymap editor: the **Key bindings** tab of the terminal settings dialog ({{< key "C-d ," >}}, then {{< key "Tab" >}}) and the **Keymap** section of the web settings dialog.{{< /ui >}}
 
@@ -99,10 +99,10 @@ run_all = ["M-Enter", "-n F5"]   # F5 runs everything without the prefix; C-d M-
 
 A no-prefix key takes the key away from the focused widget: bind `-n` only to keys you never type as text. In the web, a single printable character never fires a no-prefix binding while a text field has focus; it is typed instead.
 
-## `webtuidb -keys`
+## `manydb -keys`
 
 ```sh
-webtuidb -keys
+manydb -keys
 ```
 
 prints the resolved keymap (defaults, your `[keys]`, and installed plugins' shortcuts) and exits:
@@ -119,7 +119,7 @@ prefix: C-d   (every action below is: prefix, then the key; "-n" bindings need n
   run_all                    -n F5      run all statements
 ```
 
-Groups follow the context order above; inside a group, the order is the keymap table's, the same order both help screens ({{< key "C-d ?" >}}) use. A `[keys]` warning and skipped plugin shortcuts go to stderr first. `-keys` honours `--config`, so `webtuidb --config new.toml -keys` checks a file before you use it.
+Groups follow the context order above; inside a group, the order is the keymap table's, the same order both help screens ({{< key "C-d ?" >}}) use. A `[keys]` warning and skipped plugin shortcuts go to stderr first. `-keys` honours `--config`, so `manydb --config new.toml -keys` checks a file before you use it.
 
 ## The keymap editor
 
@@ -156,9 +156,9 @@ The editors are stricter than the file. Besides every error a hand-written `[key
 
 ## Plugin shortcuts
 
-A plugin file (`~/.config/webtuidb/plugins/*.toml` or `*.js`) can declare a `key`. It is bound in the `global` context as the action `plugin:<name>`, after the prefix, and you can rebind it under `[keys]` like any action (quote the name: `"plugin:hello" = "M-h"`).
+A plugin file (`~/.config/manydb/plugins/*.toml` or `*.js`) can declare a `key`. It is bound in the `global` context as the action `plugin:<name>`, after the prefix, and you can rebind it under `[keys]` like any action (quote the name: `"plugin:hello" = "M-h"`).
 
-A plugin shortcut that clashes with a default, a `[keys]` entry or another plugin, or that does not parse, is skipped; the other plugins and the rest of the keymap still load. The terminal shows `plugin shortcut skipped: <action> (<key>): <reason>` in its status line, `webtuidb -keys` prints it to stderr, and the web shows *Plugin shortcut conflicts: …* once when a workspace opens. A `[keys]` override for a plugin that is not installed is ignored, so removing a plugin never breaks startup.
+A plugin shortcut that clashes with a default, a `[keys]` entry or another plugin, or that does not parse, is skipped; the other plugins and the rest of the keymap still load. The terminal shows `plugin shortcut skipped: <action> (<key>): <reason>` in its status line, `manydb -keys` prints it to stderr, and the web shows *Plugin shortcut conflicts: …* once when a workspace opens. A `[keys]` override for a plugin that is not installed is ignored, so removing a plugin never breaks startup.
 
 ## In the browser
 

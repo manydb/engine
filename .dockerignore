@@ -1,5 +1,5 @@
 .git
 web/node_modules
 internal/web/dist
-/webtuidb
+/manydb
 /dist

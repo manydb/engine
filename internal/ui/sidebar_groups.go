@@ -7,8 +7,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/store"
+	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 // groupsOf names the custom groups holding the object key.

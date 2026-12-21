@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // T-P1-04: the "taking too long" prompt closes when the statement finishes, and its result is shown.

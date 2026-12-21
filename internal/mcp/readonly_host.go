@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // SideEffect returns the first function or verb in stmt that changes state or reaches outside the database

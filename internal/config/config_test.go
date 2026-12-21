@@ -316,8 +316,8 @@ func TestMigrateLegacyDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{
-		filepath.Join(cfg, "webtuidb", "connections.toml"),
-		filepath.Join(data, "webtuidb", "history"),
+		filepath.Join(cfg, "manydb", "connections.toml"),
+		filepath.Join(data, "manydb", "history"),
 	} {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("%s must exist after the migration: %v", p, err)
@@ -338,7 +338,7 @@ func TestMigrateLegacyKeepsNewDir(t *testing.T) {
 	cfg, data := t.TempDir(), t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
 	t.Setenv("XDG_DATA_HOME", data)
-	for _, d := range []string{"tuidb", "webtuidb"} {
+	for _, d := range []string{"tuidb", "manydb"} {
 		if err := os.MkdirAll(filepath.Join(cfg, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -350,12 +350,58 @@ func TestMigrateLegacyKeepsNewDir(t *testing.T) {
 	if err := MigrateLegacy(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(filepath.Join(cfg, "webtuidb", "config.toml"))
-	if err != nil || string(got) != "webtuidb" {
-		t.Errorf("existing webtuidb config must win, got %q (%v)", got, err)
+	got, err := os.ReadFile(filepath.Join(cfg, "manydb", "config.toml"))
+	if err != nil || string(got) != "manydb" {
+		t.Errorf("existing manydb config must win, got %q (%v)", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(cfg, "tuidb", "config.toml")); err != nil {
-		t.Errorf("legacy dir must be left untouched when webtuidb exists: %v", err)
+		t.Errorf("legacy dir must be left untouched when manydb exists: %v", err)
+	}
+}
+
+func TestMigrateLegacyFromWebtuidb(t *testing.T) {
+	cfg, data := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	t.Setenv("XDG_DATA_HOME", data)
+	for _, d := range []string{"tuidb", "webtuidb"} { // both on disk: the newer name is the one in use
+		if err := os.MkdirAll(filepath.Join(cfg, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg, d, "config.toml"), []byte(d), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(data, "webtuidb", "history"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateLegacy(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(cfg, "manydb", "config.toml")); err != nil || string(got) != "webtuidb" {
+		t.Errorf("the webtuidb config must become the manydb one, got %q (%v)", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "manydb", "history")); err != nil {
+		t.Errorf("data folder must move: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(cfg, "tuidb", "config.toml")); err != nil || string(got) != "tuidb" {
+		t.Errorf("the older tuidb folder must be left alone, got %q (%v)", got, err)
+	}
+	if err := MigrateLegacy(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdoptLegacyEnv(t *testing.T) {
+	t.Setenv("WEBTUIDB_COLORS", "256")
+	t.Setenv("MANYDB_COLORS", "")
+	t.Setenv("WEBTUIDB_OSC52", "1")
+	t.Setenv("MANYDB_OSC52", "0") // the new name wins when both are set
+	AdoptLegacyEnv()
+	if got := os.Getenv("MANYDB_COLORS"); got != "256" {
+		t.Errorf("MANYDB_COLORS = %q, want the legacy value", got)
+	}
+	if got := os.Getenv("MANYDB_OSC52"); got != "0" {
+		t.Errorf("MANYDB_OSC52 = %q, the new name must win", got)
 	}
 }
 

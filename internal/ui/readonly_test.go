@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // read_only is enforced by the workspace gate for every engine, not only the drivers that guard
@@ -94,7 +94,7 @@ func TestFinishRoutineSwapRestoresTheName(t *testing.T) {
 	if len(got) != 4 {
 		t.Fatalf("want create tmp, drop f, create f, drop tmp: %+v", got)
 	}
-	for i, want := range []string{"CREATE FUNCTION `f__webtuidb_new`() RETURNS int BEGIN DECLARE x int; RETURN 1; END", "DROP FUNCTION IF EXISTS `f`", "CREATE FUNCTION `f`() RETURNS int BEGIN DECLARE x int; RETURN 1; END", "DROP FUNCTION IF EXISTS `f__webtuidb_new`"} {
+	for i, want := range []string{"CREATE FUNCTION `f__manydb_new`() RETURNS int BEGIN DECLARE x int; RETURN 1; END", "DROP FUNCTION IF EXISTS `f`", "CREATE FUNCTION `f`() RETURNS int BEGIN DECLARE x int; RETURN 1; END", "DROP FUNCTION IF EXISTS `f__manydb_new`"} {
 		if !strings.HasSuffix(strings.TrimSpace(got[i].Text), want) || (i > 0 && strings.Contains(got[i].Text, "--")) {
 			t.Errorf("statement %d = %q, want ...%q", i, got[i].Text, want)
 		}

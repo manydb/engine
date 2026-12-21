@@ -4,7 +4,7 @@ description: Addresses that open a workspace, a table with filters, or a saved q
 weight: 30
 ---
 
-Every place you can be in the web UI has an address, so you can bookmark it, paste it into a chat, or open it in another browser tab. The terminal UI has no addresses; its closest equivalent is starting `webtuidb <connection>` or `webtuidb <url>`.
+Every place you can be in the web UI has an address, so you can bookmark it, paste it into a chat, or open it in another browser tab. The terminal UI has no addresses; its closest equivalent is starting `manydb <connection>` or `manydb <url>`.
 
 ## The addresses
 
@@ -60,10 +60,10 @@ When you paste a link over the address of a browser tab that already shows that 
 Every API call needs the access token. A link without it can show nothing, so the app keeps the token in the tab and moves it only through places that never reach a server log:
 
 1. **The fragment.** The address printed at start ends with `#token=…`. On load the app copies the token into this browser tab's `sessionStorage` and rewrites the address without the fragment (the path and the `?filter=` stay).
-2. **The hand-off.** When the app opens a new browser tab itself (**Open workspace in a new browser tab**), it writes the token to `localStorage` under `webtuidb-handoff` with a timestamp, opens the tab, and the new tab takes the entry out (and deletes it) if it is younger than 15 seconds and the tab has no token yet. The token is never in the new tab's address. If the browser blocks storage, the token is appended as `#token=` instead.
+2. **The hand-off.** When the app opens a new browser tab itself (**Open workspace in a new browser tab**), it writes the token to `localStorage` under `manydb-handoff` with a timestamp, opens the tab, and the new tab takes the entry out (and deletes it) if it is younger than 15 seconds and the tab has no token yet. The token is never in the new tab's address. If the browser blocks storage, the token is appended as `#token=` instead.
 3. **Your hands.** In a browser tab that already runs the app, paste a deep link over the address: the tab's `sessionStorage` survives the navigation, so the link signs in. In any other tab, add the token yourself: `…/t/public/orders#token=<token>`.
 
-A link opened in a fresh browser tab with none of these shows **This link needs the access token** and asks you to open the address `webtuidb --frontend` printed, then the link in the same browser.
+A link opened in a fresh browser tab with none of these shows **This link needs the access token** and asks you to open the address `manydb --frontend` printed, then the link in the same browser.
 
 {{< ui web="web-ui-token-needed" >}}
 A deep link opened without a token.

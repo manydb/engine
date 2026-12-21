@@ -10,7 +10,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var clusterColors = []string{"39", "208", "41", "170", "220", "203"}

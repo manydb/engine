@@ -8,7 +8,7 @@ import (
 
 	"github.com/mattn/go-runewidth"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 func tbl(name, ref string) Table {

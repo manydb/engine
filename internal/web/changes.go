@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // Val is an edited cell: a JSON string, null, {"$":"null"|"default"|"empty"} or {"$expr":"NOW()"}.

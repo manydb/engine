@@ -13,8 +13,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/keymap"
+	"manydb/internal/config"
+	"manydb/internal/keymap"
 )
 
 type settingsDoneMsg struct{ err error }

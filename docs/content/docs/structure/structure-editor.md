@@ -124,7 +124,7 @@ Type an SQL expression, or pick one:
 {{< ui tui="structure-editor-default-picker" >}}The Default value picker, with PostgreSQL's functions and one entry per sequence.{{< /ui >}}
 
 The default is an expression, not a value: write `'pending'` with quotes for a string. MySQL needs non-literal
-defaults in parentheses; webtuidb adds them (`DEFAULT (uuid())`) and leaves literals, `NULL`, `CURRENT_TIMESTAMP` and
+defaults in parentheses; manydb adds them (`DEFAULT (uuid())`) and leaves literals, `NULL`, `CURRENT_TIMESTAMP` and
 `now()` as they are. Removing a default is `DROP DEFAULT` (PostgreSQL) or `REMOVE DEFAULT` (ClickHouse).
 
 ### Primary key
@@ -302,7 +302,7 @@ Every statement is written to the console and to the connection's history. See [
 
 {{< callout type="warning" >}}
 **MySQL, MariaDB and SingleStore run DDL outside a transaction.** They commit implicitly around every `CREATE`,
-`ALTER`, `DROP`, `RENAME` and `TRUNCATE`, so webtuidb sends a batch that holds DDL one statement at a time and stops at
+`ALTER`, `DROP`, `RENAME` and `TRUNCATE`, so manydb sends a batch that holds DDL one statement at a time and stops at
 the first error. The statements before it stay applied, and the error says so:
 `statement 2 (…): … (1 of 3 statements were already applied and stay applied: mysql cannot roll back DDL)`. The
 terminal's error dialog is titled `Statement failed (earlier statements in the batch may have been applied)`. On

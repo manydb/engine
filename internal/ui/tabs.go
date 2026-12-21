@@ -7,7 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/store"
+	"manydb/internal/store"
 )
 
 // tabTitle is the name in the tab bar; a tab renamed with rename_tab keeps its name.

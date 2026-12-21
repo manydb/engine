@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../../utils/api'
 
-export const LOCK_EVENT = 'webtuidb:lock'
+export const LOCK_EVENT = 'manydb:lock'
 
 export function Lock({ on, afterMins, ready = true, children }: { on: boolean; afterMins: number; ready?: boolean; children: ReactNode }) {
   const [locked, setLocked] = useState(on) // locked at start

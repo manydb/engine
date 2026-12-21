@@ -1,6 +1,6 @@
 ---
 title: MariaDB
-description: What webtuidb supports on MariaDB, which reuses the MySQL driver and adds sequences, native UUID and INET types, JSON detection and system-versioned tables.
+description: What manydb supports on MariaDB, which reuses the MySQL driver and adds sequences, native UUID and INET types, JSON detection and system-versioned tables.
 weight: 40
 ---
 

@@ -2,11 +2,11 @@ package web
 
 import (
 	"fmt"
+	"manydb/internal/config"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"webtuidb/internal/config"
 )
 
 func expandDir(p string) string {

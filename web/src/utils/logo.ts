@@ -1,4 +1,4 @@
-// The webtuidb mark: two frames nested in each other, each open on a different side (a terminal inside a window),
+// The manydb mark: two frames nested in each other, each open on a different side (a terminal inside a window),
 // and a cursor block waiting in the middle. One drawing serves the favicon, the start page and the docs.
 export const DEFAULT_ACCENT = '#7aa2f7' // the terminal UI's blue: what the workspace shows when a connection has no colour
 

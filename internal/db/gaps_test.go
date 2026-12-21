@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"webtuidb/internal/config"
+	"manydb/internal/config"
 )
 
 // Tests of behaviour that had none: each is something a front end relies on.

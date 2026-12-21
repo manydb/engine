@@ -4,7 +4,7 @@ description: Every field of the new and edit connection form, per driver, plus p
 weight: 20
 ---
 
-The connection form creates a connection or changes a saved one. Both UIs write the same `[[connection]]` entry to `~/.config/webtuidb/connections.toml`; this page lists every field, what it does for each driver, and the TOML key it is saved under.
+The connection form creates a connection or changes a saved one. Both UIs write the same `[[connection]]` entry to `~/.config/manydb/connections.toml`; this page lists every field, what it does for each driver, and the TOML key it is saved under.
 
 {{< ui tui="connections-form" web="connections-form" >}}Editing Shop (Postgres).{{< /ui >}}
 
@@ -39,7 +39,7 @@ The terminal groups the fields under **Server**, **Workspace**, **Transport** an
 | Field (terminal / web) | TOML key | What it does |
 |---|---|---|
 | — / **Connection URL** | | web only: the whole connection as a URL, masked because it carries the password. It follows the fields as you type; typing or pasting a URL (or **Paste URL…**) and leaving the box fills the fields from it. **Show** / **Hide** unmask it |
-| **Name** | `name` | required, unique; how the connection appears in lists, history and `webtuidb <name>` |
+| **Name** | `name` | required, unique; how the connection appears in lists, history and `manydb <name>` |
 | **Driver** | `driver` | `postgres`, `mysql`, `mariadb`, `redshift`, `greenplum`, `vertica`, `singlestore`, `cockroachdb`, `clickhouse`, `cassandra`, `dynamodb`, `redis`, `mongodb`, `sqlite`, `duckdb`, `mssql`, `oracle`, `snowflake` or `bigquery`. Changing it swaps the port for the new driver's default when the port was empty or another driver's default |
 | **Host** | `host` | server name or address; a new connection starts with `127.0.0.1` |
 | **Port** | `port` | 1-65535; empty means the driver's default (table below) |
@@ -75,8 +75,8 @@ Settings that have no field are kept as they are when you edit in either form: `
 
 | Driver | Default port | Database means | Notes |
 |---|---|---|---|
-| `postgres` | 5432 | the database | Options are passed as connection parameters, for example `application_name=webtuidb ;; connect_timeout=5` |
-| `cockroachdb` | 26257 | the database | Options are passed as connection parameters, for example `application_name=webtuidb ;; connect_timeout=5` |
+| `postgres` | 5432 | the database | Options are passed as connection parameters, for example `application_name=manydb ;; connect_timeout=5` |
+| `cockroachdb` | 26257 | the database | Options are passed as connection parameters, for example `application_name=manydb ;; connect_timeout=5` |
 | `redshift` | 5439 | the database | the PostgreSQL driver with Redshift's capabilities (no indexes, triggers, materialized views or process list) |
 | `greenplum` | 5432 | the database | PostgreSQL driver profile |
 | `vertica` | 5433 | the database | PostgreSQL driver profile |
@@ -94,12 +94,12 @@ Settings that have no field are kept as they are when you edit in either form: `
 - **Database**: the region, such as `us-east-1`; the option `region=` wins when both are set. A value that is not a region name is refused.
 
 {{< callout type="info" >}}
-A new connection's Host starts as `127.0.0.1` in both forms. For DynamoDB on AWS, clear it, otherwise webtuidb looks for a local endpoint at `http://127.0.0.1`.
+A new connection's Host starts as `127.0.0.1` in both forms. For DynamoDB on AWS, clear it, otherwise manydb looks for a local endpoint at `http://127.0.0.1`.
 {{< /callout >}}
 
 ## Password commands
 
-`password_cmd` keeps the password out of the file: webtuidb runs the command each time it connects and uses what it prints, with trailing line breaks removed. When `password_cmd` is set, `password` is ignored.
+`password_cmd` keeps the password out of the file: manydb runs the command each time it connects and uses what it prints, with trailing line breaks removed. When `password_cmd` is set, `password` is ignored.
 
 The command runs directly, not through a shell: spaces separate arguments, single or double quotes group them, and pipes, `$VARIABLES` and `~` are not expanded. It has 30 seconds to finish. A failure stops the connect with `password_cmd for "<name>" failed: …`; an unbalanced quote with `unbalanced quote in …`.
 
@@ -109,15 +109,15 @@ Pick a preset instead of typing the command; `<name>` becomes the connection's n
 
 | Preset | Command | How to store the secret |
 |---|---|---|
-| macOS Keychain | `security find-generic-password -s webtuidb -a <name> -w` | `security add-generic-password -s webtuidb -a <name> -w` |
-| Linux secret-tool | `secret-tool lookup service webtuidb account <name>` | `secret-tool store --label=webtuidb service webtuidb account <name>` |
-| pass | `pass show webtuidb/<name>` | `pass insert webtuidb/<name>` |
+| macOS Keychain | `security find-generic-password -s manydb -a <name> -w` | `security add-generic-password -s manydb -a <name> -w` |
+| Linux secret-tool | `secret-tool lookup service manydb account <name>` | `secret-tool store --label=manydb service manydb account <name>` |
+| pass | `pass show manydb/<name>` | `pass insert manydb/<name>` |
 | 1Password | `op read "op://Private/<name>/password"` | needs the `op` CLI signed in |
 
 The terminal shows the "how to store" line in the status bar after you pick; the web shows it under the field.
 
 {{< callout type="warning" >}}
-The web form shows **Password command** and **Bootstrap SQL**, but the server refuses to save a changed value in either: `"<name>": password_cmd and bootstrap can only be edited in connections.toml`. Both run programs or statements on the machine that runs webtuidb, so only the file (or the terminal form) may set them. Existing values are kept when you save other changes from the web.
+The web form shows **Password command** and **Bootstrap SQL**, but the server refuses to save a changed value in either: `"<name>": password_cmd and bootstrap can only be edited in connections.toml`. Both run programs or statements on the machine that runs manydb, so only the file (or the terminal form) may set them. Existing values are kept when you save other changes from the web.
 {{< /callout >}}
 
 ## Ask for the password every time
@@ -182,9 +182,9 @@ Both UIs refuse to start when `connections.toml` (or a file in a connection sour
 | a bad encoding or SSH port | `encoding "utf 8" must be a plain charset name`, `ssh port must be 1-65535` |
 | invalid TOML | the parser's message with the file name |
 
-A connection whose driver this build does not have (an old `sqlite` entry, or a typo such as `postgress`) does not stop the start: it is kept and saved as it is, a line `webtuidb: connection "a" is unusable: driver "sqlite" is not supported by this build` is printed, and connecting to it fails.
+A connection whose driver this build does not have (an old `sqlite` entry, or a typo such as `postgress`) does not stop the start: it is kept and saved as it is, a line `manydb: connection "a" is unusable: driver "sqlite" is not supported by this build` is printed, and connecting to it fails.
 
-`connections.toml` holds passwords, so webtuidb only reads it with owner-only permissions: a file readable by others is changed to mode 0600 on load. If that fails (not your file, a read-only mount), the start is refused with `… is readable by other users and could not be fixed`, unless other users cannot read it anyway or its folder cannot be written; then it prints `warning: could not chmod … to 600 (…); continuing` and goes on. Files in connection source folders are never chmod-ed. Every save writes a new file with mode 0600 and renames it over the old one, so a crash leaves the old or the new file, never half of one. A save is refused if the file on disk no longer parses (`… changed on disk and is not valid TOML, refusing to overwrite it`).
+`connections.toml` holds passwords, so manydb only reads it with owner-only permissions: a file readable by others is changed to mode 0600 on load. If that fails (not your file, a read-only mount), the start is refused with `… is readable by other users and could not be fixed`, unless other users cannot read it anyway or its folder cannot be written; then it prints `warning: could not chmod … to 600 (…); continuing` and goes on. Files in connection source folders are never chmod-ed. Every save writes a new file with mode 0600 and renames it over the old one, so a crash leaves the old or the new file, never half of one. A save is refused if the file on disk no longer parses (`… changed on disk and is not valid TOML, refusing to overwrite it`).
 
 ## Details and limits
 

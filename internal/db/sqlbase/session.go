@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // ErrReadOnly is what a read_only connection answers to anything that is not a read.

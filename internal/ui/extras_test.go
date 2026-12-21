@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/schedule"
+	"manydb/internal/config"
+	"manydb/internal/guard"
+	"manydb/internal/schedule"
 )
 
 func TestExtrasSchedulesDialog(t *testing.T) {
@@ -83,7 +83,7 @@ func TestExtrasScheduleLines(t *testing.T) {
 		{Spec: schedule.Spec{Name: "d", Connection: "c", Query: "q", Every: time.Hour}, Last: &schedule.Run{Time: now, Error: "boom\nline2"}},
 	}
 	text := strings.Join(scheduleLines(list, false), "\n")
-	for _, want := range []string{"Another webtuidb is running the schedules", "✓ ok", "▲ ALERT since", "… running", "✗ error", "failed: boom⏎line2", "alert when > 0", "2 rows, value v"} {
+	for _, want := range []string{"Another manydb is running the schedules", "✓ ok", "▲ ALERT since", "… running", "✗ error", "failed: boom⏎line2", "alert when > 0", "2 rows, value v"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("lacks %q:\n%s", want, text)
 		}

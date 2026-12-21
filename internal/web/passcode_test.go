@@ -1,10 +1,10 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"sync"
 	"testing"
 	"time"
-	"webtuidb/internal/config"
 )
 
 // R-010: parallel wrong passcodes are serialised, so the 1 s delay adds up instead of overlapping.

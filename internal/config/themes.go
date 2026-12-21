@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// ThemesDir holds installed themes (`webtuidb -theme-install`): one folder per theme with a theme.toml, or a <name>.toml.
+// ThemesDir holds installed themes (`manydb -theme-install`): one folder per theme with a theme.toml, or a <name>.toml.
 func ThemesDir() string { return filepath.Join(ConfigDir(), "themes") }
 
 // themeFile returns the theme TOML of an installed theme, "" when there is none.

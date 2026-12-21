@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/board"
-	"webtuidb/internal/config"
+	"manydb/internal/board"
+	"manydb/internal/config"
 )
 
 func TestBoardQueuesARunAndSurvivesNarrowPanes(t *testing.T) {

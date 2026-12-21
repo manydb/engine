@@ -13,7 +13,7 @@ connection = "prod"
 query = "SELECT count(*) FROM jobs WHERE state = 'failed'"
 every = "5m"            # 10s at the least
 alert = "> 0"           # optional
-notify = "terminal-notifier -message \"$WEBTUIDB_MESSAGE\""   # optional
+notify = "terminal-notifier -message \"$MANYDB_MESSAGE\""   # optional
 ```
 
 Whichever front end is running (the terminal UI, or the web server) runs the schedules; when both run, one of them does and the other shows what it logged. **Open anything → Scheduled queries** lists each schedule with its state (not run yet, ok, ALERT, error), the last value and row count, and runs one on demand.
@@ -26,14 +26,14 @@ Whichever front end is running (the terminal UI, or the web server) runs the sch
 | `rows > 100`, `rows = 0` | the row count compares so |
 | `changed` | the first value differs from the previous successful run |
 
-When an alert starts, and when it clears, both front ends show a message. `notify` is a shell command run when an alert starts; the alert is in its environment (`WEBTUIDB_SCHEDULE`, `WEBTUIDB_CONNECTION`, `WEBTUIDB_VALUE`, `WEBTUIDB_ROWS`, `WEBTUIDB_ALERT`, `WEBTUIDB_MESSAGE`), never spliced into the command line.
+When an alert starts, and when it clears, both front ends show a message. `notify` is a shell command run when an alert starts; the alert is in its environment (`MANYDB_SCHEDULE`, `MANYDB_CONNECTION`, `MANYDB_VALUE`, `MANYDB_ROWS`, `MANYDB_ALERT`, `MANYDB_MESSAGE`), never spliced into the command line.
 
 Details and limits:
 
 - A schedule **only reads**. A query that changes data (or is more than one statement) is refused every time it would run; nothing asks before an unattended statement.
 - Each run opens the connection, runs the query (60 seconds at most, or the interval when shorter) and closes it. Masks, `read_only` and the audit log apply.
 - A failed run says nothing about the condition: an alert that was on stays on until a run succeeds without it.
-- Runs are appended to `schedule.log` in the data folder. Schedules run only while webtuidb is running; for unattended monitoring keep `webtuidb --frontend` running.
+- Runs are appended to `schedule.log` in the data folder. Schedules run only while manydb is running; for unattended monitoring keep `manydb --frontend` running.
 - A mistake in a `[[schedule]]` entry is reported in the dialog with the entry's name; the app still starts.
 
 ## Notebooks
@@ -50,8 +50,8 @@ SELECT strftime('%Y-%m', at) AS month, count(*) AS signups FROM events GROUP BY 
 **Open anything → Save a notebook report** runs the editor's text and saves one file: the notes, each statement, its result as a table and its chart. HTML is self-contained (no scripts, no outside requests, charts as inline SVG); Markdown has the tables and suits a pull request or a wiki. From a shell:
 
 ```sh
-webtuidb -notebook report.sql -notebook-connection prod                    # writes report.html
-webtuidb -notebook report.sql -notebook-connection prod -notebook-out report.md
+manydb -notebook report.sql -notebook-connection prod                    # writes report.html
+manydb -notebook report.sql -notebook-connection prod -notebook-out report.md
 ```
 
 Details and limits:

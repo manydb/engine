@@ -1,12 +1,12 @@
 ---
 title: ClickHouse
-description: What webtuidb supports on ClickHouse, from the native-protocol connection and TLS to mutations, the sorting key, USE, server-side BACKUP and the process list.
+description: What manydb supports on ClickHouse, from the native-protocol connection and TLS to mutations, the sorting key, USE, server-side BACKUP and the process list.
 weight: 50
 ---
 
 ClickHouse (`driver = "clickhouse"`) connects over the native protocol with clickhouse-go. You can browse and edit tables, views and materialized views, reorder and edit columns, rename databases, run SQL, kill queries and back up a database with the server's own `BACKUP`. ClickHouse has no transactions, foreign keys, triggers, stored functions or editable indexes, so those parts of the UI are hidden.
 
-{{< ui tui="engines-clickhouse" web="engines-clickhouse" >}}`events` in the `webtuidb` database on ClickHouse 24.8. The key marks on `ts` and `kind` are the table's sorting key, which ClickHouse reports as its primary key.{{< /ui >}}
+{{< ui tui="engines-clickhouse" web="engines-clickhouse" >}}`events` in the `manydb` database on ClickHouse 24.8. The key marks on `ts` and `kind` are the table's sorting key, which ClickHouse reports as its primary key.{{< /ui >}}
 
 ## Connecting
 

@@ -38,7 +38,7 @@ export function SchedulesDialog({ connection, onClose }: { connection: string; o
           <pre className="mt-2 p-2 border border-rule font-mono text-[12px] whitespace-pre-wrap">{`[[schedule]]\nname = "failed jobs"\nconnection = "${connection}"\nquery = "SELECT count(*) FROM jobs WHERE state = 'failed'"\nevery = "5m"\nalert = "> 0"            # or "rows > 100", "changed"; leave out for no alert\nnotify = "..."          # optional shell command, run when the alert starts`}</pre>
         </div>
       )}
-      {d?.configured && d.leader === false && <div className="text-ink-2 mb-2">Another webtuidb is running the schedules; this shows what it logged.</div>}
+      {d?.configured && d.leader === false && <div className="text-ink-2 mb-2">Another manydb is running the schedules; this shows what it logged.</div>}
       {err && <div className="text-del mb-2" role="alert">{err}</div>}
       {d?.configured && (
         <div className="overflow-auto max-h-[60vh] border border-rule">

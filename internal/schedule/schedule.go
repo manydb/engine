@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // MinEvery is the shortest interval: a schedule is a monitor, not a load test.
@@ -532,7 +532,7 @@ func notify(s Spec, r Run) {
 		sh, flag = "cmd", "/C"
 	}
 	cmd := exec.CommandContext(ctx, sh, flag, s.Notify)
-	cmd.Env = append(os.Environ(), "WEBTUIDB_SCHEDULE="+s.Name, "WEBTUIDB_CONNECTION="+s.Connection, "WEBTUIDB_VALUE="+r.Value,
-		"WEBTUIDB_ROWS="+strconv.Itoa(r.Rows), "WEBTUIDB_ALERT="+s.Rule.Text, "WEBTUIDB_MESSAGE="+Message(s, r, true))
+	cmd.Env = append(os.Environ(), "MANYDB_SCHEDULE="+s.Name, "MANYDB_CONNECTION="+s.Connection, "MANYDB_VALUE="+r.Value,
+		"MANYDB_ROWS="+strconv.Itoa(r.Rows), "MANYDB_ALERT="+s.Rule.Text, "MANYDB_MESSAGE="+Message(s, r, true))
 	cmd.Run()
 }

@@ -2,10 +2,10 @@ package ui
 
 import (
 	"errors"
+	"manydb/internal/db"
 	"strings"
 	"testing"
 	"time"
-	"webtuidb/internal/db"
 
 	tea "charm.land/bubbletea/v2"
 )

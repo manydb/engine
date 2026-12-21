@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/db/sqlbase"
+	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func list(res *db.Result) []string {

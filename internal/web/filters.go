@@ -1,8 +1,8 @@
 package web
 
 import (
+	"manydb/internal/db"
 	"net/http"
-	"webtuidb/internal/db"
 )
 
 func (s *Server) filtersSQL(ss *session, r *http.Request) (any, error) {

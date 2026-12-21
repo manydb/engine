@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/guard"
-	"webtuidb/internal/ui"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/guard"
+	"manydb/internal/ui"
 )
 
 func TestPrintAudit(t *testing.T) {

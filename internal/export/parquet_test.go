@@ -8,7 +8,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 // readBack returns the column names and rows of a Parquet file as Go values (nil for NULL).

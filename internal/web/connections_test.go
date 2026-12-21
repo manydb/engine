@@ -5,12 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"manydb/internal/config"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
-	"webtuidb/internal/config"
 )
 
 func TestConnectionsCarryLastConnected(t *testing.T) {

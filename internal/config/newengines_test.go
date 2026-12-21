@@ -100,7 +100,7 @@ func TestMaskAndSchedulesRoundTrip(t *testing.T) {
 	os.WriteFile(cfg, []byte(`
 [security]
 audit = true
-audit_file = "/var/log/webtuidb-audit.log"
+audit_file = "/var/log/manydb-audit.log"
 
 [[schedule]]
 name = "failed jobs"
@@ -108,7 +108,7 @@ connection = "prod"
 query = "SELECT count(*) FROM jobs WHERE state = 'failed'"
 every = "5m"
 alert = "> 0"
-notify = "notify-send \"$WEBTUIDB_MESSAGE\""
+notify = "notify-send \"$MANYDB_MESSAGE\""
 
 [[schedule]]
 name = "second"
@@ -120,11 +120,11 @@ every = "1h"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Security.Audit || c.Security.AuditFile != "/var/log/webtuidb-audit.log" || len(c.Schedules) != 2 {
+	if !c.Security.Audit || c.Security.AuditFile != "/var/log/manydb-audit.log" || len(c.Schedules) != 2 {
 		t.Fatalf("%+v %+v", c.Security, c.Schedules)
 	}
 	s := c.Schedules[0]
-	if s.Name != "failed jobs" || s.Connection != "prod" || s.Every != "5m" || s.Alert != "> 0" || !strings.Contains(s.Notify, "$WEBTUIDB_MESSAGE") || c.Schedules[1].Alert != "" {
+	if s.Name != "failed jobs" || s.Connection != "prod" || s.Every != "5m" || s.Alert != "> 0" || !strings.Contains(s.Notify, "$MANYDB_MESSAGE") || c.Schedules[1].Alert != "" {
 		t.Errorf("%+v", c.Schedules)
 	}
 	if d := Defaults(); d.Security.Audit || len(d.Schedules) != 0 {

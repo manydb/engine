@@ -2,8 +2,8 @@ package web
 
 import (
 	"fmt"
-	"webtuidb/internal/config"
-	"webtuidb/internal/export"
+	"manydb/internal/config"
+	"manydb/internal/export"
 )
 
 // metaExtra is what the start page and the dialogs need beyond the config sections: file based drivers,

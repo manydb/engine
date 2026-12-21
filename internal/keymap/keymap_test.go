@@ -388,7 +388,7 @@ func TestOverrideTakingAKeyWarns(t *testing.T) {
 	}
 }
 
-// T-P2-07: `webtuidb -keys` lists every context GET /api/meta reports (it sends km.All()).
+// T-P2-07: `manydb -keys` lists every context GET /api/meta reports (it sends km.All()).
 func TestListingCoversEveryContext(t *testing.T) {
 	m, _ := Build("C-d", nil)
 	seen := map[string]bool{}

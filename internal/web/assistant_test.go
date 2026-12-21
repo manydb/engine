@@ -2,11 +2,11 @@ package web
 
 import (
 	"io"
+	"manydb/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestAssistant(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"webtuidb/internal/db"
-	"webtuidb/internal/importer"
+	"manydb/internal/db"
+	"manydb/internal/importer"
 )
 
 func TestImportMappingRejectsTwoColumnsOntoOne(t *testing.T) {

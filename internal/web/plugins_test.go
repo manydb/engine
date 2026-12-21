@@ -3,15 +3,15 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/ui"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/ui"
 )
 
 // pinSess is a session that lends a pinned connection and records what ran on it.

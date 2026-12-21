@@ -48,7 +48,7 @@ import { themed, themedHex, onAccent } from '../utils/theme'
 // a deep link: /s/<sid>/t/<schema>/<table>?filter=… opens that table, /s/<sid>/q/<saved query> opens that query
 export type Target = { kind: 't'; schema: string; table: string; filter?: FilterSet } | { kind: 'q'; path: string }
 
-// Actions the web UI answers (its own plus the ones tabs and the sidebar handle via the webtuidb:action event).
+// Actions the web UI answers (its own plus the ones tabs and the sidebar handle via the manydb:action event).
 // Everything else in the keymap is listed as "not in the web UI" so the help screen stays identical to the terminal's.
 export const SUPPORTED = new Set(['help', 'new_query_tab', 'new_tab', 'close_tab', 'next_tab', 'prev_tab', 'toggle_sidebar', 'disconnect', 'reload', 'open_connection', 'new_session', 'switch_session', 'quit',
   'reload_tab', 'filters', 'columns', 'add_row', 'duplicate_rows', 'delete_rows', 'commit', 'preview', 'discard', 'undo', 'next_page', 'prev_page', 'first_row', 'last_row', 'count_exact',
@@ -166,14 +166,14 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
   const openRef = useRef<(o: ObjRef, record?: boolean, view?: 'structure' | 'ddl', newTab?: boolean) => void>(() => {})
   useEffect(() => {
     const h = (e: Event) => { const d = (e as CustomEvent).detail; if (d?.obj) { e.preventDefault(); openRef.current(d.obj, true, d.view, !!d.newTab) } }
-    window.addEventListener('webtuidb:open', h)
-    return () => window.removeEventListener('webtuidb:open', h)
+    window.addEventListener('manydb:open', h)
+    return () => window.removeEventListener('manydb:open', h)
   }, [])
   const pluginRun = useRef<(name: string) => void>(() => {})
-  useEffect(() => { // webtuidb:plugin {name}: another component asks for a plugin to run
+  useEffect(() => { // manydb:plugin {name}: another component asks for a plugin to run
     const h = (e: Event) => { const n = (e as CustomEvent).detail?.name; if (n) pluginRun.current(n) }
-    window.addEventListener('webtuidb:plugin', h)
-    return () => window.removeEventListener('webtuidb:plugin', h)
+    window.addEventListener('manydb:plugin', h)
+    return () => window.removeEventListener('manydb:plugin', h)
   }, [])
   const deepRun = useRef<() => void>(() => {})
   const deepDone = useRef(false)
@@ -277,7 +277,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
     setTabs((t) => [...t, { ...b, id, pane: p } as Tab]); setActive(p, id)
     return id
   }
-  const kick = (action: string) => setTimeout(() => window.dispatchEvent(new CustomEvent('webtuidb:action', { detail: { action }, cancelable: true })), 50)
+  const kick = (action: string) => setTimeout(() => window.dispatchEvent(new CustomEvent('manydb:action', { detail: { action }, cancelable: true })), 50)
   // the same object already open in this pane is shown; otherwise the current table tab is replaced when it has no pending changes.
   // Tabs with changes, editors and other pages are kept, and newTab (sidebar "Open in new tab") always adds.
   const openObj = (o: ObjRef, record = true, view?: 'structure' | 'ddl', newTab = false) => {
@@ -405,7 +405,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
   }
   // plugin shortcuts (plugin:<name>): run through POST /plugins/run and apply the effects, as the Plugins dialog does
   // the grid cursor's cell value (the TUI's Cell); the active data tab answers the event
-  const gridCell = () => { const o: { v?: string } = {}; window.dispatchEvent(new CustomEvent('webtuidb:cell', { detail: o })); return o.v ?? '' }
+  const gridCell = () => { const o: { v?: string } = {}; window.dispatchEvent(new CustomEvent('manydb:cell', { detail: o })); return o.v ?? '' }
   pluginRun.current = async (name) => {
     const c = contextOf(), cur = tabs.find((t) => t.id === active), context = c === 'editor' ? 'editor' : c === 'sidebar' ? 'sidebar' : c === 'global' ? '' : 'grid'
     const selection = window.getSelection()?.toString() ?? '', cell = context === 'grid' ? gridCell() : ''
@@ -473,7 +473,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
     setTool('plugins')
   }
   const insertSql = (text: string) => {
-    const ev = new CustomEvent('webtuidb:insert', { detail: { text }, cancelable: true })
+    const ev = new CustomEvent('manydb:insert', { detail: { text }, cancelable: true })
     window.dispatchEvent(ev)
     if (!ev.defaultPrevented) newQuery(text)
   }
@@ -549,7 +549,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       case 'move_tab_left': return active && moveTab(active, -1)
       case 'move_tab_right': return active && moveTab(active, 1)
       case 'jobs': return setDrawer((d) => (d === 'jobs' ? '' : 'jobs'))
-      case 'lock': return meta.data.security?.passcode ? void window.dispatchEvent(new Event(LOCK_EVENT)) : notify('No passcode is set: run webtuidb -set-passcode and add the [security] line')
+      case 'lock': return meta.data.security?.passcode ? void window.dispatchEvent(new Event(LOCK_EVENT)) : notify('No passcode is set: run manydb -set-passcode and add the [security] line')
       case 'assistant_new': case 'assistant_clear': case 'assistant_history': { // the assistant tab answers; open (or show) it first
         const ex = tabs.find((t) => t.kind === 'assistant')
         if (!ex || actives[ex.pane] !== ex.id) { openPage('assistant'); return kick(action) }
@@ -588,14 +588,14 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       case 'split_right': return splitRight()
     }
     if (action === 'next_pane' || action === 'prev_pane') { // a query tab with stacked editors answers first; otherwise the pane split does
-      const ev = new CustomEvent('webtuidb:action', { detail: { action }, cancelable: true })
+      const ev = new CustomEvent('manydb:action', { detail: { action }, cancelable: true })
       window.dispatchEvent(ev)
       if (ev.defaultPrevented) return
       return split ? setFocus(1 - focus) : notify('No split: use Split pane right or Split pane down first')
     }
     if (n) return mine[Number(n[1]) - 1] && setActive(p, mine[Number(n[1]) - 1].id)
     // tab-level actions: the active tab (or the sidebar) claims the event by calling preventDefault
-    const ev = new CustomEvent('webtuidb:action', { detail: { action }, cancelable: true })
+    const ev = new CustomEvent('manydb:action', { detail: { action }, cancelable: true })
     window.dispatchEvent(ev)
     if (!ev.defaultPrevented) notify(supported(action) || !bindings.some((b) => b.Action === action) ? `${bindings.find((b) => b.Action === action)?.Desc ?? action}: nothing to do here` : `Not in the web UI: ${bindings.find((b) => b.Action === action)?.Desc ?? action}`)
   }
@@ -605,7 +605,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
       <Favicon color={accentColor} />
       {risky && <div className="h-[3px] flex-none bg-accent" role="note" aria-label={`${i.tag} database`} title={`${i.tag}: this is not a scratch database`} />}
       <div className="relative flex items-center gap-3 h-10 text-[12px] pr-2.5 bg-panel border-b border-rule font-mono max-[760px]:h-auto max-[760px]:min-h-10 max-[760px]:flex-wrap max-[760px]:gap-x-2.5 max-[760px]:gap-y-1.5 max-[760px]:pr-2">
-        <h1 className="sr-only">webtuidb</h1>
+        <h1 className="sr-only">manydb</h1>
         <div className="self-stretch flex items-center gap-2.5 px-3.5 bg-accent text-on-accent font-semibold text-[13px] whitespace-nowrap max-[760px]:self-auto max-[760px]:h-10">
           <button className={`${BADGE_GHOST} hover:bg-transparent! hidden max-[760px]:inline-block`} onClick={() => setSide(!side)} aria-expanded={side}>Objects</button>
           <button ref={swBtn} className={`${BADGE_GHOST} flex items-center gap-2 -mx-1.5 font-semibold text-[14px] hover:bg-[rgb(255_255_255/0.16)]! aria-expanded:bg-[rgb(255_255_255/0.16)]!`} onClick={() => setSwitcher(!switcher)} aria-expanded={switcher} aria-haspopup="menu" title="Switch connection">
@@ -681,7 +681,7 @@ export function Workspace({ sid, target }: { sid: string; target?: Target }) {
                     else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) { e.preventDefault(); setTmenu({ x: r.left, y: r.bottom, id: t.id }) }
                     else if (e.altKey && e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); moveTab(t.id, e.key === 'ArrowLeft' ? -1 : 1) }
                   }}
-                  onDragStart={(e) => { setDragTab(t.id); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-webtuidb-tab', String(t.id)) }} onDragEnd={() => setDragTab(null)}
+                  onDragStart={(e) => { setDragTab(t.id); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-manydb-tab', String(t.id)) }} onDragEnd={() => setDragTab(null)}
                   onDragOver={(e) => { if (dragTab !== null && dragTab !== t.id) { e.preventDefault(); e.dataTransfer.dropEffect = 'move' } }}
                   onDrop={(e) => { if (dragTab === null) return; e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); reorder(dragTab, t.id, e.clientX > r.left + r.width / 2); setDragTab(null) }}>
                   <span className="flex-1 min-w-0 truncate mr-1">{t.kind === 'table' && t.obj.Schema && t.obj.Schema !== i.schema && <span className="text-ink-3 text-[11px]">{t.obj.Schema}.</span>}{tabLabel(t)}</span>
@@ -797,7 +797,7 @@ const ACTIONS = 'flex justify-end gap-2 mt-[18px]'
 const HIST = 'group/h px-3 py-2.5 border-b border-rule cursor-pointer hover:bg-panel'
 const HIST_PRE = 'm-0 mb-1 whitespace-pre-wrap [word-break:break-word] text-[11.5px] max-h-[5em] overflow-hidden'
 
-const ASK_DB = 'webtuidb-ask-db' // new_session: focus the database picker once the next workspace has loaded
+const ASK_DB = 'manydb-ask-db' // new_session: focus the database picker once the next workspace has loaded
 
 // Open Anything: tables and other objects, saved queries, databases and the actions the web UI answers (Cancel running queries among them).
 // Open Anything entries that have no key binding; the labels are the terminal's.
@@ -814,7 +814,7 @@ function PaletteHost({ sid, info, dbs, bindings, onTable, onSql, onDb, onAction,
     ...(saved.data ?? []).map((q) => ({ group: 'query', label: q.Name, detail: q.Folder, run: () => onSql(q.SQL) })),
     ...dbs.filter((d) => d !== info.database).map((d) => ({ group: info.caps.DatabaseNoun || 'database', label: d, run: () => onDb(d) })),
     // Help-menu equivalents. shortcut: the docs link is the project README; the SSH log needs --ssh-log on the server, which a page cannot switch on
-    { group: 'feature', label: 'Open docs', detail: 'README on GitHub', run: () => { window.open('https://github.com/outofmemory/webtuidb#readme', '_blank', 'noopener') } },
+    { group: 'feature', label: 'Open docs', detail: 'README on GitHub', run: () => { window.open('https://github.com/outofmemory/manydb#readme', '_blank', 'noopener') } },
     { group: 'feature', label: 'Enable SSH log', detail: 'web only: needs --ssh-log', run: () => onNotify('The SSH log is switched on with --ssh-log when the server starts (web only: the page cannot enable it).') },
     ...FEATURES.map(([label, action]) => ({ group: 'feature', label, detail: action, run: () => onAction(action) })),
     ...bindings.filter((b) => supported(b.Action) && !seen.has(b.Action) && seen.add(b.Action)).map((b) => ({ group: 'action', label: b.Desc, detail: b.Action, run: () => onAction(b.Action) })),

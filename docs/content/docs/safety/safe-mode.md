@@ -44,7 +44,7 @@ Typing it is the confirmation; there is no separate "send?" step.
 
 The new level applies at once to the open connection and is written to that connection's `safe_mode` in
 `connections.toml`, so the toolbar, the config file and the next session agree. A connection that comes from
-a `[[source]]` folder lives in a file webtuidb does not write: the level changes for this session only. In the
+a `[[source]]` folder lives in a file manydb does not write: the level changes for this session only. In the
 browser, if `connections.toml` no longer parses, the level also changes for the session only and the file is
 left alone.
 
@@ -192,7 +192,7 @@ allowed). `INSERT`, `UPDATE`, `DELETE`, `EXISTS` (it only exists inside transact
 
 {{< /tabs >}}
 
-The reads webtuidb makes on its own to fill the grid, the sidebar and the structure views (row pages, counts,
+The reads manydb makes on its own to fill the grid, the sidebar and the structure views (row pages, counts,
 column lists) do not go through safe mode at all.
 
 ## Where safe mode applies
@@ -223,7 +223,7 @@ What safe mode does not cover:
   naming the token and the connection. **Deny** has the focus and keys and clicks are ignored for the first
   700 ms, so a keystroke meant for the editor cannot approve a write. The web server gives up after 5
   minutes ("approval timed out after 5 minutes"); a denial reaches the client as "denied by the user". Without
-  a UI attached (`webtuidb --mcp`), such statements are refused. See the
+  a UI attached (`manydb --mcp`), such statements are refused. See the
   [Automation](../../automation/) page.
 
 ## The status indicator

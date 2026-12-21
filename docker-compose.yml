@@ -1,55 +1,55 @@
-# Test databases for webtuidb. Non-default host ports so they never clash with real servers,
+# Test databases for manydb. Non-default host ports so they never clash with real servers,
 # bound to loopback so nothing on the network can reach them, and Redis needs a password.
-# user/password/database are all "webtuidb" everywhere (mongo and clickhouse included).
-name: webtuidb-test
+# user/password/database are all "manydb" everywhere (mongo and clickhouse included).
+name: manydb-test
 services:
   postgres:
     image: postgres:16
-    environment: {POSTGRES_USER: webtuidb, POSTGRES_PASSWORD: webtuidb, POSTGRES_DB: webtuidb}
+    environment: {POSTGRES_USER: manydb, POSTGRES_PASSWORD: manydb, POSTGRES_DB: manydb}
     ports: ["127.0.0.1:55432:5432"]
     volumes: ["./testdata/seed/postgres.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro"]
-    healthcheck: {test: ["CMD-SHELL", "pg_isready -U webtuidb -d webtuidb"], interval: 2s, timeout: 3s, retries: 30}
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U manydb -d manydb"], interval: 2s, timeout: 3s, retries: 30}
   mysql:
     image: mysql:8.4
-    environment: {MYSQL_ROOT_PASSWORD: root, MYSQL_USER: webtuidb, MYSQL_PASSWORD: webtuidb, MYSQL_DATABASE: webtuidb}
+    environment: {MYSQL_ROOT_PASSWORD: root, MYSQL_USER: manydb, MYSQL_PASSWORD: manydb, MYSQL_DATABASE: manydb}
     ports: ["127.0.0.1:53306:3306"]
     volumes: ["./testdata/seed/mysql.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro"]
-    healthcheck: {test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uwebtuidb -pwebtuidb --silent"], interval: 3s, timeout: 3s, retries: 40}
+    healthcheck: {test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -umanydb -pmanydb --silent"], interval: 3s, timeout: 3s, retries: 40}
   clickhouse:
     image: clickhouse/clickhouse-server:24.8
-    environment: {CLICKHOUSE_USER: webtuidb, CLICKHOUSE_PASSWORD: webtuidb, CLICKHOUSE_DB: webtuidb, CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"}
+    environment: {CLICKHOUSE_USER: manydb, CLICKHOUSE_PASSWORD: manydb, CLICKHOUSE_DB: manydb, CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"}
     ports: ["127.0.0.1:59000:9000", "127.0.0.1:58123:8123"]
     ulimits: {nofile: {soft: 262144, hard: 262144}}
     volumes: ["./testdata/seed/clickhouse.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro"]
-    healthcheck: {test: ["CMD-SHELL", "clickhouse-client -u webtuidb --password webtuidb -q 'SELECT 1'"], interval: 3s, timeout: 3s, retries: 40}
+    healthcheck: {test: ["CMD-SHELL", "clickhouse-client -u manydb --password manydb -q 'SELECT 1'"], interval: 3s, timeout: 3s, retries: 40}
   redis:
     image: redis:7
-    command: ["redis-server", "--requirepass", "webtuidb"]
+    command: ["redis-server", "--requirepass", "manydb"]
     ports: ["127.0.0.1:56379:6379"]
-    healthcheck: {test: ["CMD", "redis-cli", "-a", "webtuidb", "ping"], interval: 2s, timeout: 3s, retries: 30}
+    healthcheck: {test: ["CMD", "redis-cli", "-a", "manydb", "ping"], interval: 2s, timeout: 3s, retries: 30}
   redis-seed:
     image: redis:7
     depends_on: {redis: {condition: service_healthy}}
     volumes: ["./testdata/seed/redis.txt:/seed/redis.txt:ro"]
-    command: ["sh", "-c", "redis-cli -h redis -a webtuidb < /seed/redis.txt"]
+    command: ["sh", "-c", "redis-cli -h redis -a manydb < /seed/redis.txt"]
     restart: "no"
   mongo:
     image: mongo:7
-    environment: {MONGO_INITDB_ROOT_USERNAME: webtuidb, MONGO_INITDB_ROOT_PASSWORD: webtuidb, MONGO_INITDB_DATABASE: webtuidb}
+    environment: {MONGO_INITDB_ROOT_USERNAME: manydb, MONGO_INITDB_ROOT_PASSWORD: manydb, MONGO_INITDB_DATABASE: manydb}
     ports: ["127.0.0.1:57017:27017"]
     volumes: ["./testdata/seed/mongo.js:/docker-entrypoint-initdb.d/10-seed.js:ro"]
-    healthcheck: {test: ["CMD-SHELL", "mongosh --quiet -u webtuidb -p webtuidb --authenticationDatabase admin --eval 'db.runCommand({ping:1}).ok' | grep 1"], interval: 3s, timeout: 5s, retries: 40}
+    healthcheck: {test: ["CMD-SHELL", "mongosh --quiet -u manydb -p manydb --authenticationDatabase admin --eval 'db.runCommand({ping:1}).ok' | grep 1"], interval: 3s, timeout: 5s, retries: 40}
   # Starting points for the later drivers: each driver's owner tunes its own block (image, auth, seed).
   mariadb:
     image: mariadb:11.4
-    environment: {MARIADB_ROOT_PASSWORD: root, MARIADB_USER: webtuidb, MARIADB_PASSWORD: webtuidb, MARIADB_DATABASE: webtuidb}
+    environment: {MARIADB_ROOT_PASSWORD: root, MARIADB_USER: manydb, MARIADB_PASSWORD: manydb, MARIADB_DATABASE: manydb}
     ports: ["127.0.0.1:53307:3306"]
     volumes: ["./testdata/seed/mariadb.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro"]
     healthcheck: {test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 3s, timeout: 3s, retries: 40}
   cockroach:
     image: cockroachdb/cockroach:v26.4.2
     command: ["start-single-node", "--insecure"]
-    environment: {COCKROACH_DATABASE: webtuidb, COCKROACH_USER: webtuidb}
+    environment: {COCKROACH_DATABASE: manydb, COCKROACH_USER: manydb}
     ports: ["127.0.0.1:56257:26257"]
     # Init scripts run once, as root, in COCKROACH_DATABASE: admin is for the users, process-list and backup tests.
     volumes:
@@ -62,29 +62,29 @@ services:
     environment: {MAX_HEAP_SIZE: 512M, HEAP_NEWSIZE: 128M}
     # The image has no env switches for these, so patch cassandra.yaml before starting: password login, plus the UDF and
     # materialized-view features the seed uses (both off by default). The healthcheck doubles as setup: it logs in as the
-    # default superuser and creates webtuidb/webtuidb.
+    # default superuser and creates manydb/manydb.
     command: ["sh", "-c", "sed -i -e 's/^authenticator:.*/authenticator: PasswordAuthenticator/' -e 's/^user_defined_functions_enabled:.*/user_defined_functions_enabled: true/' -e 's/^materialized_views_enabled:.*/materialized_views_enabled: true/' /etc/cassandra/cassandra.yaml && exec docker-entrypoint.sh cassandra -f"]
-    healthcheck: {test: ["CMD-SHELL", "cqlsh -u cassandra -p cassandra -e \"CREATE ROLE IF NOT EXISTS webtuidb WITH PASSWORD = 'webtuidb' AND SUPERUSER = true AND LOGIN = true\""], interval: 10s, timeout: 20s, retries: 40}
+    healthcheck: {test: ["CMD-SHELL", "cqlsh -u cassandra -p cassandra -e \"CREATE ROLE IF NOT EXISTS manydb WITH PASSWORD = 'manydb' AND SUPERUSER = true AND LOGIN = true\""], interval: 10s, timeout: 20s, retries: 40}
   dynamodb:
     image: amazon/dynamodb-local:latest
     command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
     ports: ["127.0.0.1:58000:8000"]
-    # no AWS credentials are checked by DynamoDB Local: the tests use the dummy pair webtuidb/webtuidb in us-east-1
+    # no AWS credentials are checked by DynamoDB Local: the tests use the dummy pair manydb/manydb in us-east-1
     healthcheck: {test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/8000'"], interval: 3s, timeout: 3s, retries: 30}
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
-    environment: {ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Webtuidb_1234"}
+    environment: {ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Manydb_1234"}
     ports: ["127.0.0.1:51433:1433"]
-    # the tests log in as sa and create a throwaway database each (webtuidb_it_*), dropped when they end
-    healthcheck: {test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Webtuidb_1234 -Q 'SELECT 1' -b"], interval: 3s, timeout: 5s, retries: 60}
+    # the tests log in as sa and create a throwaway database each (manydb_it_*), dropped when they end
+    healthcheck: {test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Manydb_1234 -Q 'SELECT 1' -b"], interval: 3s, timeout: 5s, retries: 60}
   oracle:
     image: gvenzl/oracle-free:23-slim
-    environment: {ORACLE_PASSWORD: webtuidb, APP_USER: webtuidb, APP_USER_PASSWORD: webtuidb}
+    environment: {ORACLE_PASSWORD: manydb, APP_USER: manydb, APP_USER_PASSWORD: manydb}
     ports: ["127.0.0.1:51521:1521"]
-    # service FREEPDB1, user webtuidb/webtuidb; the first start builds the database and takes a minute or two
+    # service FREEPDB1, user manydb/manydb; the first start builds the database and takes a minute or two
     healthcheck: {test: ["CMD", "healthcheck.sh"], interval: 5s, timeout: 10s, retries: 60}
   bigquery:
     image: ghcr.io/goccy/bigquery-emulator:latest
-    command: ["--project=webtuidb", "--dataset=main"]
+    command: ["--project=manydb", "--dataset=main"]
     ports: ["127.0.0.1:59050:9050"]
     # an emulator: no credentials are checked, and nothing is kept when the container stops

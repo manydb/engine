@@ -9,7 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"webtuidb/internal/keymap"
+	"manydb/internal/keymap"
 )
 
 // termState is the App state for terminal focus (finish signals), the last key (passcode idle lock) and

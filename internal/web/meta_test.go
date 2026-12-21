@@ -2,9 +2,9 @@ package web
 
 import (
 	"encoding/json"
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 // R-002: a plugin key that clashes with a default never breaks /api/meta; it is reported.

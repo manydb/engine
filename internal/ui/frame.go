@@ -6,16 +6,17 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// Logo is the welcome-page wordmark (figlet "standard" face). Five lines, 44 cells wide.
+// Logo is the welcome-page wordmark (figlet "standard" face). Six lines, 41 cells wide; the last holds only the tail of the y.
 var Logo = []string{
-	`              _     _         _     _ _     `,
-	`__      _____| |__ | |_ _   _(_) __| | |__  `,
-	`\ \ /\ / / _ \ '_ \| __| | | | |/ _` + "`" + ` | '_ \ `,
-	` \ V  V /  __/ |_) | |_| |_| | | (_| | |_) |`,
-	`  \_/\_/ \___|_.__/ \__|\__,_|_|\__,_|_.__/ `,
+	`                                 _ _     `,
+	` _ __ ___   __ _ _ __  _   _  __| | |__  `,
+	`| '_ ` + "`" + ` _ \ / _` + "`" + ` | '_ \| | | |/ _` + "`" + ` | '_ \ `,
+	`| | | | | | (_| | | | | |_| | (_| | |_) |`,
+	`|_| |_| |_|\__,_|_| |_|\__, |\__,_|_.__/ `,
+	`                       |___/             `,
 }
 
-// Mark is the webtuidb mark in box-drawing characters, as tall as Logo: two frames nested in each other, each open on a different
+// Mark is the manydb mark in box-drawing characters, one row shorter than Logo, whose last row is the descender: two frames nested in each other, each open on a different
 // side, and a cursor block in the middle. The web UI draws the same shape (web/src/utils/logo.ts).
 var Mark = []string{
 	"╭──────╴ ",
@@ -28,7 +29,7 @@ var Mark = []string{
 const markW = 9
 
 // logoW is the width of the banner: the mark, a gap, the wordmark.
-const logoW = markW + 3 + 44
+const logoW = markW + 3 + 41
 
 // frame draws content inside a rounded border with the title set into the top edge.
 // The result is exactly w cells wide and h lines tall; content is clipped or padded to fit.

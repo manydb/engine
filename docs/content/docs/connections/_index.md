@@ -3,7 +3,7 @@ title: Connections
 weight: 2
 ---
 
-A connection is a saved set of details for one database server: driver, host, login, TLS, SSH tunnel, tag, colour and safe mode. Both front ends read and write the same file, `~/.config/webtuidb/connections.toml`, so a connection you add in the terminal shows up in the browser and the other way round. These pages cover the connection list, every field of the connection form, URLs, tunnels and TLS, tags and groups, moving connections between machines, and what happens to a connection once it is open.
+A connection is a saved set of details for one database server: driver, host, login, TLS, SSH tunnel, tag, colour and safe mode. Both front ends read and write the same file, `~/.config/manydb/connections.toml`, so a connection you add in the terminal shows up in the browser and the other way round. These pages cover the connection list, every field of the connection form, URLs, tunnels and TLS, tags and groups, moving connections between machines, and what happens to a connection once it is open.
 
 {{< cards >}}
   {{< card link="connection-list" title="Connection list" subtitle="The welcome screen and the start page: filter, search, sort, groups, row menu, copy as URL." >}}

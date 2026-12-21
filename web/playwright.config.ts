@@ -1,8 +1,8 @@
 import { defineConfig } from '@playwright/test'
 
-// Browser tests of the web UI: the real webtuidb binary serving the built app, against a SQLite file it creates.
+// Browser tests of the web UI: the real manydb binary serving the built app, against a SQLite file it creates.
 // Build first (`make web build` in the repository root), then `npm run test:e2e` here, or `make web-e2e`.
-const PORT = Number(process.env.WEBTUIDB_E2E_PORT ?? 7812)
+const PORT = Number(process.env.MANYDB_E2E_PORT ?? 7812)
 
 export default defineConfig({
   testDir: 'e2e',

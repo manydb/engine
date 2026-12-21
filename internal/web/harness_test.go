@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/ui"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -13,9 +16,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/ui"
 )
 
 func writePlugin(t *testing.T, name, body string) {

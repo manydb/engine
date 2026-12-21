@@ -31,4 +31,4 @@ UPDATE orders o JOIN (SELECT order_id, SUM(quantity*unit_price) s FROM order_ite
 CREATE VIEW paid_orders AS SELECT * FROM orders WHERE status IN ('paid','shipped','delivered');
 CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW INSERT INTO audit_log(what) VALUES (CONCAT('order ', NEW.id));
 CREATE FUNCTION customer_order_count(p INT) RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM orders WHERE customer_id = p);
-GRANT ALL ON shop.* TO 'webtuidb'@'%';
+GRANT ALL ON shop.* TO 'manydb'@'%';

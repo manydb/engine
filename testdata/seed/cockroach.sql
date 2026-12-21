@@ -1,5 +1,5 @@
 -- CockroachDB seed: the PostgreSQL seed, with serial columns backed by real sequences so ids start at 1.
-USE webtuidb;
+USE manydb;
 SET serial_normalization = 'sql_sequence';
 CREATE TABLE customers (
   id serial PRIMARY KEY, name text NOT NULL, email text UNIQUE, notes text,

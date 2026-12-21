@@ -10,14 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
+	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 // TestLatency times what a person waits for on every engine: connecting, listing objects, opening a table's first
-// page and counting its rows. It needs the test containers (make up) and runs only with WEBTUIDB_LATENCY=1:
+// page and counting its rows. It needs the test containers (make up) and runs only with MANYDB_LATENCY=1:
 //
-//	WEBTUIDB_LATENCY=1 go test -run TestLatency -v .
+//	MANYDB_LATENCY=1 go test -run TestLatency -v .
 //
 // It prints a table and fails an engine only when a step is slower than latencyBudget, which is set far above
 // what a local container needs, so a failure means a regression (a missing index on a catalog query, a
@@ -25,25 +25,25 @@ import (
 const latencyBudget = 3 * time.Second
 
 func TestLatency(t *testing.T) {
-	if os.Getenv("WEBTUIDB_LATENCY") != "1" {
-		t.Skip("set WEBTUIDB_LATENCY=1")
+	if os.Getenv("MANYDB_LATENCY") != "1" {
+		t.Skip("set MANYDB_LATENCY=1")
 	}
 	dir := t.TempDir()
 	urls := []string{
 		"sqlite://" + filepath.Join(dir, "lat.db"),
 		"duckdb://" + filepath.Join(dir, "lat.duckdb"),
-		"postgresql://webtuidb:webtuidb@127.0.0.1:55432/webtuidb",
-		"mysql://webtuidb:webtuidb@127.0.0.1:53306/webtuidb",
-		"mariadb://webtuidb:webtuidb@127.0.0.1:53307/webtuidb",
-		"cockroachdb://webtuidb@127.0.0.1:56257/webtuidb?sslmode=disable",
-		"clickhouse://webtuidb:webtuidb@127.0.0.1:59000/webtuidb",
-		"sqlserver://sa:Webtuidb_1234@127.0.0.1:51433/master",
-		"oracle://webtuidb:webtuidb@127.0.0.1:51521/FREEPDB1",
-		"bigquery://127.0.0.1:59050/webtuidb?dataset=main",
-		"mongodb://webtuidb:webtuidb@127.0.0.1:57017/webtuidb?authSource=admin",
-		"redis://:webtuidb@127.0.0.1:56379/0",
-		"cassandra://webtuidb:webtuidb@127.0.0.1:59042/webtuidb",
-		"dynamodb://webtuidb:webtuidb@127.0.0.1:58000/?region=us-east-1",
+		"postgresql://manydb:manydb@127.0.0.1:55432/manydb",
+		"mysql://manydb:manydb@127.0.0.1:53306/manydb",
+		"mariadb://manydb:manydb@127.0.0.1:53307/manydb",
+		"cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable",
+		"clickhouse://manydb:manydb@127.0.0.1:59000/manydb",
+		"sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
+		"oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1",
+		"bigquery://127.0.0.1:59050/manydb?dataset=main",
+		"mongodb://manydb:manydb@127.0.0.1:57017/manydb?authSource=admin",
+		"redis://:manydb@127.0.0.1:56379/0",
+		"cassandra://manydb:manydb@127.0.0.1:59042/manydb",
+		"dynamodb://manydb:manydb@127.0.0.1:58000/?region=us-east-1",
 	}
 	fmt.Printf("\n%-12s %9s %9s %9s %9s %9s %9s  %s\n", "engine", "connect", "reconnect", "ping", "objects", "page", "count", "table")
 	for _, u := range urls {

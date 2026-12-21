@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"webtuidb/internal/db"
+	"manydb/internal/db"
 )
 
 var q = db.MySQL.Quote

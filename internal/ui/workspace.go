@@ -11,11 +11,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"webtuidb/internal/config"
-	"webtuidb/internal/db"
-	"webtuidb/internal/keymap"
-	"webtuidb/internal/safemode"
-	"webtuidb/internal/store"
+	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/keymap"
+	"manydb/internal/safemode"
+	"manydb/internal/store"
 )
 
 // tabber is one tab in a workspace: a table (data/structure/index/ddl) or a SQL editor.

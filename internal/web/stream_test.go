@@ -2,9 +2,9 @@ package web
 
 import (
 	"io"
+	"manydb/internal/config"
 	"strings"
 	"testing"
-	"webtuidb/internal/config"
 )
 
 func TestExportStreamsAndJob(t *testing.T) {

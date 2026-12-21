@@ -1,10 +1,10 @@
 ---
 title: SQLite
-description: What webtuidb supports on SQLite, a database in one local file opened without a server.
+description: What manydb supports on SQLite, a database in one local file opened without a server.
 weight: 101
 ---
 
-SQLite (`driver = "sqlite"`) opens a local file with a pure-Go driver, so it works in every release binary. The connection has one field that matters: **Database**, the path of the file (`~` expands; a relative path is relative to where webtuidb was started). There is no host, login or SSH tunnel.
+SQLite (`driver = "sqlite"`) opens a local file with a pure-Go driver, so it works in every release binary. The connection has one field that matters: **Database**, the path of the file (`~` expands; a relative path is relative to where manydb was started). There is no host, login or SSH tunnel.
 
 ```toml
 [[connection]]

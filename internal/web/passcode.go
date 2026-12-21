@@ -1,12 +1,12 @@
 package web
 
 import (
+	"manydb/internal/config"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
-	"webtuidb/internal/config"
 )
 
 type passFails struct {

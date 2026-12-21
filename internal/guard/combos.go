@@ -2,7 +2,7 @@
 
 package guard
 
-import "webtuidb/internal/db"
+import "manydb/internal/db"
 
 // pick returns the wrapper type that offers exactly the optional interfaces the inner session has: the front
 // ends decide what to offer by type assertion, so the wrapper must not claim more than the driver can do.

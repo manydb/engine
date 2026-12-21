@@ -22,7 +22,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"webtuidb/internal/safemode"
+	"manydb/internal/safemode"
 )
 
 // Driver names. Aliases accepted in URLs are mapped in ParseURL.
@@ -298,7 +298,7 @@ func loadConnections(path string, fix bool) ([]Connection, error) {
 			if !chmodTolerable(path, st.Mode().Perm(), err) {
 				return nil, fmt.Errorf("%s is readable by other users and could not be fixed: %w", path, err)
 			}
-			fmt.Fprintf(os.Stderr, "webtuidb: warning: could not chmod %s to 600 (%v); continuing\n", path, err)
+			fmt.Fprintf(os.Stderr, "manydb: warning: could not chmod %s to 600 (%v); continuing\n", path, err)
 		}
 	}
 	seen := map[string]bool{}
@@ -439,7 +439,7 @@ var urlSchemes = map[string]string{
 // SSLModes are the values of Connection.SSLMode.
 var SSLModes = []string{"disable", "prefer", "require", "verify-ca", "verify-full", "verify-identity"}
 
-// sslFromQuery reads TLS settings from a URL query in webtuidb's own spelling (sslmode=) and the
+// sslFromQuery reads TLS settings from a URL query in manydb's own spelling (sslmode=) and the
 // engines' native ones, so a URL pasted from another tool does not silently connect in plaintext.
 // It returns the mode and the query keys it consumed.
 func sslFromQuery(driver string, q url.Values) (string, []string, error) {
@@ -650,7 +650,7 @@ func (c Connection) FormatURL() string {
 		q.Set("endpoint_scheme", endpoint)
 	}
 	if c.SSLMode != "" {
-		q.Set("sslmode", c.SSLMode) // webtuidb's own spelling; ParseURL also reads the native ones
+		q.Set("sslmode", c.SSLMode) // manydb's own spelling; ParseURL also reads the native ones
 	}
 	if c.SSH != nil && c.SSH.Host != "" {
 		q.Set("ssh_host", c.SSH.Host)

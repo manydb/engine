@@ -2,9 +2,9 @@ package web
 
 import (
 	"crypto/subtle"
+	"manydb/internal/config"
+	"manydb/internal/safemode"
 	"net/http"
-	"webtuidb/internal/config"
-	"webtuidb/internal/safemode"
 )
 
 // setSafeMode changes the session's level and the saved connection's, like the terminal's picker.

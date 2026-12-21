@@ -11,8 +11,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"webtuidb/internal/board"
-	"webtuidb/internal/db"
+	"manydb/internal/board"
+	"manydb/internal/db"
 )
 
 // addToBoard saves the charted result as a one-panel board.
