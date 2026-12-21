@@ -1,20 +1,20 @@
 <div align="center">
-    <img src="docs/static/images/logo.svg" title="manydb" alt="manydb logo" width="120" />
+    <img src="https://raw.githubusercontent.com/manydb/docs/main/static/images/logo.svg" title="manydb" alt="manydb logo" width="120" />
     <h1>manydb</h1>
     <p>
         One database client for the terminal and the browser.
         <br>
         PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB, driven by tmux-style keys.
     </p>
-    <a href="https://outofmemry.github.io/manydb/docs/">Documentation</a>
+    <a href="https://github.com/manydb/docs/tree/main/content/docs">Documentation</a>
     ·
-    <a href="https://github.com/outofmemry/manydb/releases/latest">Releases</a>
+    <a href="https://github.com/manydb/engine/releases/latest">Releases</a>
     <p>
-        <a href="https://github.com/outofmemry/manydb/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/release/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=RELEASE&amp;logo=lu:Tag&amp;valueColor=60A5FA" /><img alt="Latest release" src="https://shieldcn.dev/github/release/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=RELEASE&amp;logo=lu:Tag&amp;valueColor=2563EB" /></picture></a>
-        <a href="https://github.com/outofmemry/manydb/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/downloads/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=DOWNLOADS&amp;logo=lu:CloudDownload&amp;valueColor=A78BFA" /><img alt="Total downloads" src="https://shieldcn.dev/github/downloads/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=DOWNLOADS&amp;logo=lu:CloudDownload&amp;valueColor=7C3AED" /></picture></a>
-        <a href="https://github.com/outofmemry/manydb/actions/workflows/ci.yml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;workflow=ci.yml&amp;label=BUILD&amp;logo=lu:Hammer" /><img alt="CI build status" src="https://shieldcn.dev/github/ci/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;workflow=ci.yml&amp;label=BUILD&amp;logo=lu:Hammer" /></picture></a>
-        <a href="https://github.com/outofmemry/manydb/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/stars/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=STARS&amp;logo=lu:Star&amp;valueColor=FBBF24" /><img alt="GitHub stars" src="https://shieldcn.dev/github/stars/outofmemry/manydb.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=STARS&amp;logo=lu:Star&amp;valueColor=B45309" /></picture></a>
-        <a href="https://outofmemry.github.io/manydb/docs/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/DOCS-READ.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;logo=lu:BookOpen&amp;valueColor=60A5FA" /><img alt="Read the documentation" src="https://shieldcn.dev/badge/DOCS-READ.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;logo=lu:BookOpen&amp;valueColor=2563EB" /></picture></a>
+        <a href="https://github.com/manydb/engine/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/release/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=RELEASE&amp;logo=lu:Tag&amp;valueColor=60A5FA" /><img alt="Latest release" src="https://shieldcn.dev/github/release/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=RELEASE&amp;logo=lu:Tag&amp;valueColor=2563EB" /></picture></a>
+        <a href="https://github.com/manydb/engine/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/downloads/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=DOWNLOADS&amp;logo=lu:CloudDownload&amp;valueColor=A78BFA" /><img alt="Total downloads" src="https://shieldcn.dev/github/downloads/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=DOWNLOADS&amp;logo=lu:CloudDownload&amp;valueColor=7C3AED" /></picture></a>
+        <a href="https://github.com/manydb/engine/actions/workflows/ci.yml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;workflow=ci.yml&amp;label=BUILD&amp;logo=lu:Hammer" /><img alt="CI build status" src="https://shieldcn.dev/github/ci/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;workflow=ci.yml&amp;label=BUILD&amp;logo=lu:Hammer" /></picture></a>
+        <a href="https://github.com/manydb/engine/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/stars/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;label=STARS&amp;logo=lu:Star&amp;valueColor=FBBF24" /><img alt="GitHub stars" src="https://shieldcn.dev/github/stars/manydb/engine.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;label=STARS&amp;logo=lu:Star&amp;valueColor=B45309" /></picture></a>
+        <a href="https://github.com/manydb/docs/tree/main/content/docs"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/DOCS-READ.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;logo=lu:BookOpen&amp;valueColor=60A5FA" /><img alt="Read the documentation" src="https://shieldcn.dev/badge/DOCS-READ.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;logo=lu:BookOpen&amp;valueColor=2563EB" /></picture></a>
         <br>
         <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/GO-1.27.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;logo=go&amp;valueColor=22D3EE" /><img alt="Go 1.27" src="https://shieldcn.dev/badge/GO-1.27.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;logo=go&amp;valueColor=0891B2" /></picture>
         <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/RUNS%20IN-TERMINAL%20%2B%20BROWSER.svg?variant=ghost&amp;font=geist-mono&amp;mode=dark&amp;logo=lu:SquareTerminal&amp;valueColor=A78BFA" /><img alt="Runs in the terminal and the browser" src="https://shieldcn.dev/badge/RUNS%20IN-TERMINAL%20%2B%20BROWSER.svg?variant=ghost&amp;font=geist-mono&amp;mode=light&amp;logo=lu:SquareTerminal&amp;valueColor=7C3AED" /></picture>
@@ -26,28 +26,28 @@ manydb starts in the terminal. Add `--frontend` and the same engine serves a bro
 
 ## Install
 > [!NOTE]
-> manydb is in early release. If something breaks, please [open an issue](https://github.com/outofmemry/manydb/issues).
+> manydb is in early release. If something breaks, please [open an issue](https://github.com/manydb/engine/issues).
 
 ### Option 1: Homebrew
 
 ```bash
-brew install outofmemry/tap/manydb          # the latest release
+brew install manydb/tap/manydb          # the latest release
 ```
 
 ```bash
-brew install --HEAD outofmemry/tap/manydb   # or build the dev branch (needs Go and Node, which brew installs)
+brew install --HEAD manydb/tap/manydb   # or build the dev branch (needs Go, which brew installs)
 ```
 
 ### Option 2: a release binary
 
-Download the archive for your system (Linux, macOS or Windows; amd64 or arm64) from the [latest release](https://github.com/outofmemry/manydb/releases/latest), unpack it and put `manydb` on your `PATH`.
+Download the archive for your system (Linux, macOS or Windows; amd64 or arm64) from the [latest release](https://github.com/manydb/engine/releases/latest), unpack it and put `manydb` on your `PATH`.
 
 ### Option 3: from source
 
-Needs Go, and Node 22.18+ for the web app.
+Needs Go. The web app is downloaded as a pinned build, so Node is not needed.
 
 ```bash
-make web build      # builds web/ into the binary, then go build -o manydb .
+make web build      # fetches the web app pinned in web.lock, then go build -o manydb .
 ```
 
 Plain `make build` works without Node, but then `--frontend` serves the API only.
@@ -71,7 +71,7 @@ manydb --frontend --open  # the browser app at http://127.0.0.1:7788
 manydb --mcp              # the MCP server over stdio
 ```
 
-Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `Ctrl+d ?` for the keys of the pane you are in. Start with [your first connection](https://outofmemry.github.io/manydb/docs/getting-started/first-connection/).
+Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `Ctrl+d ?` for the keys of the pane you are in. Start with [your first connection](https://github.com/manydb/docs/tree/main/content/docs/getting-started/first-connection.md).
 
 ## What it does
 - **Fourteen engines, one interface.** PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB. CockroachDB, Redshift, Greenplum and Vertica run on the PostgreSQL driver and SingleStore on MySQL's. SQLite needs no server at all: `manydb sqlite:///path/to/file.db`.
@@ -84,10 +84,10 @@ Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `C
 - **Every Ghostty theme.** All 1,200+ of Ghostty's themes, in both UIs: set `[theme] name = "Catppuccin Mocha"`, or pick one in settings.
 - **For your agent.** `manydb --mcp` lets Claude Code, Codex, Cursor or VS Code work with your connections, and each connection's safe mode still applies. `manydb -mcp-config claude-code` prints the entry for your client.
 
-The full guide is at [outofmemry.github.io/manydb](https://outofmemry.github.io/manydb/docs/).
+The full guide is in the [docs repository](https://github.com/manydb/docs/tree/main/content/docs).
 
-<p align="center"><img src="docs/static/img/web/browsing-grid-overview.png" width="800" alt="The web UI showing a table in the data grid"></p>
-<p align="center"><img src="docs/static/img/tui/browsing-grid-overview.png" width="800" alt="The terminal UI showing the same table"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/manydb/docs/main/static/img/web/browsing-grid-overview.png" width="800" alt="The web UI showing a table in the data grid"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/manydb/docs/main/static/img/tui/browsing-grid-overview.png" width="800" alt="The terminal UI showing the same table"></p>
 
 ## Development
 ```bash
@@ -97,16 +97,15 @@ make web-test    # web app typecheck and unit tests
 make smoke       # driver integration tests for every engine, and end-to-end UI tests (needs make up)
 make parity      # both UIs expose the same menus, actions and config keys
 make release     # all archives into dist/ with goreleaser; nothing is published
-make docs-serve  # preview the docs at http://localhost:1313/manydb/
 make down
 ```
 
-For the web app, run `manydb --frontend` and then `cd web && npm run dev`, which proxies `/api` to port 7788. The landing page is in `website/` (`npm run dev`, port 3100).
+The web app is its own repository, [manydb/web](https://github.com/manydb/web). To work on it, clone it next to this one, run `manydb --frontend` here and `npm run dev` there, which proxies `/api` to port 7788. `make web WEB_DIR=../web` embeds that checkout instead of the pinned build, and `make parity` compares the two UIs against it.
 
-Layout: `internal/db`, `internal/store`, `internal/config` and `internal/safemode` (the engine), `internal/ui` (the terminal UI, Bubble Tea), `web/` (the browser app) and `internal/web` (its server), `docs/` (Hugo site), `website/` (landing page).
+Layout: `internal/db`, `internal/store`, `internal/config` and `internal/safemode` (the engine), `internal/ui` (the terminal UI, Bubble Tea), `internal/web` (the server behind the browser app). The browser app is [manydb/web](https://github.com/manydb/web), the docs are [manydb/docs](https://github.com/manydb/docs) and the landing page is [manydb/website](https://github.com/manydb/website).
 
 ## Contributing
-Before contributing, please read the [contributing guide](docs/content/docs/development/contributing.md).
+Before contributing, please read the [contributing guide](https://github.com/manydb/docs/blob/main/content/docs/development/contributing.md).
 
 ## Credits
 

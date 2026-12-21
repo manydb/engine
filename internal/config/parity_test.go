@@ -1,6 +1,7 @@
 package config
 
 import (
+	"manydb/internal/websrc"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,7 +81,7 @@ func TestParityCoversEveryKey(t *testing.T) {
 	// the terminal UI reads the key itself or through the shared exporter
 	ui := append(readAll(filepath.Join(root, "internal", "ui"), ".go"), readAll(filepath.Join(root, "internal", "export"), ".go")...)
 	web := readAll(filepath.Join(root, "internal", "web"), ".go")
-	src := readAll(filepath.Join(root, "web", "src"), ".ts", ".tsx")
+	src := readAll(filepath.Join(websrc.Dir(t, root), "src"), ".ts", ".tsx")
 	for _, p := range Parity {
 		field := fieldOf[p.Key]
 		name := p.Key[strings.Index(p.Key, ".")+1:]
