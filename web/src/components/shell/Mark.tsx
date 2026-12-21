@@ -1,16 +1,14 @@
 import { useEffect } from 'react'
-import { CURSOR, FRAMES, setFavicon } from '../../utils/logo'
+import { CURSOR, DOTS, DOT_R, setFavicon } from '../../utils/logo'
 
-// Mark is the manydb mark drawn in the theme: a hollow tube in the accent colour (the connection's own colour in a workspace),
-// its core in the surface colour, so it follows light and dark and a red production database shows a red mark.
-export function Mark({ size = 36, core = 'var(--canvas)', className = '' }: { size?: number; core?: string; className?: string }) {
+// Mark is the manydb mark drawn in the theme, without its tile: the cursor in the ink colour, and the orbiting dots in
+// the accent (the connection's own colour in a workspace) and the two syntax colours, so it follows light and dark.
+const FILL = ['var(--accent)', 'var(--syn-keyword)', 'var(--syn-type)']
+export function Mark({ size = 36, className = '' }: { size?: number; className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 512 512" className={`flex-none ${className}`} aria-hidden>
-      <g fill="none" strokeLinecap="round" strokeLinejoin="round">
-        <g stroke="var(--accent)" strokeWidth={38}>{FRAMES.map((d) => <path key={d} d={d} />)}</g>
-        <g stroke={core} strokeWidth={20}>{FRAMES.map((d) => <path key={d} d={d} />)}</g>
-      </g>
-      <rect {...CURSOR} fill="var(--accent)" />
+    <svg width={size} height={size} viewBox="60 60 392 392" className={`flex-none ${className}`} aria-hidden>
+      {DOTS.map((d) => <circle key={`${d.cx}-${d.cy}`} cx={d.cx} cy={d.cy} r={DOT_R} fill={FILL[d.group]} />)}
+      <rect {...CURSOR} fill="var(--ink)" />
     </svg>
   )
 }

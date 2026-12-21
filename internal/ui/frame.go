@@ -16,14 +16,14 @@ var Logo = []string{
 	`                       |___/             `,
 }
 
-// Mark is the manydb mark in box-drawing characters, one row shorter than Logo, whose last row is the descender: two frames nested in each other, each open on a different
-// side, and a cursor block in the middle. The web UI draws the same shape (web/src/utils/logo.ts).
+// Mark is the manydb mark in terminal cells, one row shorter than Logo, whose last row is the descender: a cursor
+// block with dots in orbit around it. The web UI draws the same shape (web/src/utils/logo.ts).
 var Mark = []string{
-	"╭──────╴ ",
-	"│ ╭───╮ │",
-	"│ │ █ │ │",
-	"│  ╶──╯ │",
-	"╰───────╯",
+	"    ●    ",
+	" ●     ● ",
+	"●   █   ●",
+	" ●     ● ",
+	"    ●    ",
 }
 
 const markW = 9

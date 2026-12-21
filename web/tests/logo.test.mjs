@@ -9,7 +9,8 @@ test('shade mixes toward white or black', () => {
   assert.equal(shade('#fff', -0.5), '#808080') // short hex expands first
 })
 test('the favicon takes the connection colour, and falls back for anything that is not hex', () => {
-  assert.ok(markSvg('#f7768e').includes(shade('#f7768e', 0.22)))
+  assert.ok(markSvg('#f7768e').includes(shade('#f7768e', 0.3)) && !markSvg('#f7768e').includes('#bb9af7'))
+  assert.ok(markSvg().includes('#bb9af7') && markSvg().includes('#73daca')) // no connection colour: the three orbit colours
   assert.equal(markSvg('teal'), markSvg(DEFAULT_ACCENT))
   assert.ok(markSvg().startsWith('<svg') && markSvg().endsWith('</svg>'))
 })
