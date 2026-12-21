@@ -1,5 +1,0 @@
-{{- /* The docs have no landing page of their own (the website is the landing page): the root opens the docs. */ -}}
-{{- $to := (site.GetPage "/docs").RelPermalink -}}
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{{ site.Title }}</title><meta http-equiv="refresh" content="0; url={{ $to }}"><link rel="canonical" href="{{ $to }}"></head>
-<body><a href="{{ $to }}">Open the docs</a></body></html>

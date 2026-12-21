@@ -144,7 +144,7 @@ func TestReleaseOwnerMatchesREADME(t *testing.T) {
 	}
 	owner := string(m[1])
 	for _, u := range []string{releasesURL, latestAPIURL} {
-		if !strings.Contains(u, "/"+owner+"/manydb/") {
+		if !strings.Contains(u, "/"+owner+"/engine/") {
 			t.Errorf("%s is not under %s", u, owner)
 		}
 	}

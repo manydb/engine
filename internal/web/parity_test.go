@@ -7,6 +7,7 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/keymap"
 	"manydb/internal/menus"
+	"manydb/internal/websrc"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,7 +24,11 @@ var repoRoot = filepath.Join("..", "..")
 func readTree(t *testing.T, dir string, exts ...string) string {
 	t.Helper()
 	var b strings.Builder
-	filepath.WalkDir(filepath.Join(repoRoot, dir), func(p string, d os.DirEntry, err error) error {
+	root := filepath.Join(repoRoot, dir)
+	if rest, ok := strings.CutPrefix(dir, "web/"); ok { // the web app is its own repository
+		root = filepath.Join(websrc.Dir(t, repoRoot), rest)
+	}
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -67,7 +72,7 @@ var onlyWeb = map[string]string{}
 // TestParityActions (M14 check 1): SUPPORTED in Workspace.tsx is exactly the keymap's action set, and every action has a
 // handler in the terminal UI and in the web sources.
 func TestParityActions(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join(repoRoot, "web", "src", "routes", "Workspace.tsx"))
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, repoRoot), "src", "routes", "Workspace.tsx"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +238,7 @@ func TestParityMenusFromMeta(t *testing.T) {
 }
 
 func TestSupportedActionsParsesWorkspace(t *testing.T) {
-	b, err := os.ReadFile("../../web/src/routes/Workspace.tsx")
+	b, err := os.ReadFile(filepath.Join(websrc.Dir(t, repoRoot), "src", "routes", "Workspace.tsx"))
 	if err != nil {
 		t.Skip("web sources not present")
 	}

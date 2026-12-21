@@ -10,22 +10,26 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+      # The web app is its own repository. The build pinned in web.lock is embedded, and the same version's
+      # source is checked out for the tests that compare the two UIs.
       - run: make web && test -s internal/web/dist/index.html
-      - run: make web-test
+      - id: web
+        run: echo "version=$(sed -n 's/^version=//p' web.lock)" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: manydb/web
+          ref: v${{ steps.web.outputs.version }}
+          path: .web-src
       - run: go vet ./... && test -z "$(gofmt -l .)"
       - run: make parity
-      - name: Browser tests of the web UI
-        run: make build && cd web && npx playwright install --with-deps chromium && npx playwright test
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with: { name: playwright-report, path: web/playwright-report, if-no-files-found: ignore }
+        env:
+          MANYDB_WEB_SRC: ${{ github.workspace }}/.web-src
       - run: go test -race ./...
+        env:
+          MANYDB_WEB_SRC: ${{ github.workspace }}/.web-src
       - run: make up
       - run: make smoke
+        env:
+          MANYDB_WEB_SRC: ${{ github.workspace }}/.web-src
       - if: always()
         run: make down

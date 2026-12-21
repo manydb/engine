@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	releasesURL   = "https://github.com/outofmemry/manydb/releases"
-	latestAPIURL  = "https://api.github.com/repos/outofmemry/manydb/releases/latest"
+	releasesURL   = "https://github.com/manydb/engine/releases"
+	latestAPIURL  = "https://api.github.com/repos/manydb/engine/releases/latest"
 	updateTimeout = 5 * time.Second
 )
 

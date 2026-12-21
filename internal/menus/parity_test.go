@@ -1,6 +1,7 @@
 package menus
 
 import (
+	"manydb/internal/websrc"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,11 @@ import (
 func readTree(t *testing.T, dir string, exts ...string) string {
 	t.Helper()
 	var b strings.Builder
-	filepath.WalkDir(filepath.Join("..", "..", dir), func(p string, d os.DirEntry, err error) error {
+	root := filepath.Join("..", "..", dir)
+	if rest, ok := strings.CutPrefix(dir, "web/"); ok { // the web app is its own repository
+		root = filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), rest)
+	}
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}

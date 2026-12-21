@@ -1,19 +1,12 @@
-.PHONY: build test web-test web-e2e up down smoke web release docker parity
-# Build the web app into internal/web/dist, which the Go binary embeds (`make web build`).
+.PHONY: build test up down smoke web release docker parity
+# Put the web app into internal/web/dist, which the Go binary embeds (`make web build`). It is a release of
+# github.com/manydb/web pinned in web.lock; `make web WEB_DIR=../web` builds a local checkout of it instead.
 web:
-	cd web && npm ci && npm run build
-	touch internal/web/dist/.gitkeep
+	WEB_DIR="$(WEB_DIR)" scripts/fetch-web.sh
 build:
 	go build -o manydb .
 test:
 	go vet ./... && go test ./...
-# Web unit tests (pure TypeScript modules under web/tests, run by node --test).
-web-test:
-	cd web && npx tsc --noEmit -p . && node --test tests/*.test.mjs
-# Browser tests of the web UI (Playwright): the built binary serving the built app, against SQLite files it creates.
-# Needs `make web build` first and, once, `cd web && npx playwright install chromium`.
-web-e2e:
-	cd web && npx playwright test
 up:
 	docker compose up -d --wait postgres mysql clickhouse redis mongo mariadb cassandra dynamodb cockroach mssql oracle bigquery && docker compose run --rm redis-seed
 down:
@@ -26,15 +19,10 @@ release:
 	goreleaser release --snapshot --clean
 docker:
 	docker build -t manydb --build-arg VERSION=$$(git describe --tags --always --dirty) .
-# Both UIs offer the same menus, actions and config keys (M14).
+# Both UIs offer the same menus, actions and config keys (M14). The web side is read from a checkout of
+# github.com/manydb/web: MANYDB_WEB_SRC, or a folder called web next to this repository.
 parity:
 	go test ./internal/menus/... ./internal/config/... -run 'Parity|TestHolds' && go test ./internal/web ./internal/ui -run Parity
-# Documentation site (Hugo + Hextra, vendored). `make docs` builds into docs/public; `make docs-serve` previews.
-docs:
-	hugo -s docs --minify --quiet
-docs-serve:
-	hugo server -s docs --disableFastRender
-.PHONY: docs docs-serve
 # Ghostty's themes into internal/config/ghostty-themes.tsv. DIR is the ghostty folder of ghostty-themes.tgz from
 # https://github.com/mbadolato/iTerm2-Color-Schemes/releases (MIT; the licence is internal/config/ghostty-themes.LICENSE).
 ghostty-themes:

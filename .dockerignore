@@ -1,5 +1,4 @@
 .git
-web/node_modules
 internal/web/dist
 /manydb
 /dist

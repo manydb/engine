@@ -3,7 +3,7 @@ project_name: manydb
 
 before:
   hooks:
-    - make web # the web app is embedded into the binary
+    - make web # the web app pinned in web.lock is embedded into the binary
 
 builds:
   - id: manydb

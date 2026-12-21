@@ -5,7 +5,7 @@ name: release
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "website/**", "**.md", "**_test.go"]
+    paths-ignore: ["**.md", "**_test.go"]
   workflow_dispatch:
 permissions:
   contents: write
@@ -20,12 +20,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: make test
+      - run: make web && make test # the web app pinned in web.lock, embedded by the build
       - name: Tag the next version
         run: |
           tag=$(git tag --points-at HEAD 'v[0-9]*' | head -n1) # a re-run after a failed publish keeps its tag

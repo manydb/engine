@@ -1,5 +1,9 @@
 # Learning the manydb codebase
 
+> The browser app, the docs and the landing page are separate repositories now: [manydb/web](https://github.com/manydb/web),
+> [manydb/docs](https://github.com/manydb/docs) and [manydb/website](https://github.com/manydb/website). Paths below that start with
+> `web/` or `docs/` are in those repositories; clone them next to this one and the paths read the same.
+
 A reading path through the code, from the entry point to every feature, for someone who wants to
 understand how the project is put together well enough to change it. It is not a user manual
 (that is `docs/`) and not a design document (that is `docs/content/docs/development/architecture.md`,
