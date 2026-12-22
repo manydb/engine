@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,7 @@ var engine = &sqlbase.Engine{
 	Kill:        kill,
 	Autocommit:  dbStatement.MatchString,
 	Cursor:      rowVersions,
+	Plan:        plan,
 	Searchable: func(typ string) bool {
 		t := strings.ToLower(typ)
 		for _, p := range []string{"binary", "varbinary", "image", "timestamp", "rowversion", "geography", "geometry", "hierarchyid", "xml", "sql_variant"} {
@@ -207,8 +209,61 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)",
-	Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql",
+	Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
+
+// countsRows: SET NOCOUNT ON hides the count, and an INSTEAD OF trigger may do something else with the row.
+func countsRows(ctx context.Context, q sqlbase.Queryer, ref db.ObjRef) (bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN @@OPTIONS & 512 <> 0 OR EXISTS (SELECT 1 FROM sys.triggers
+		WHERE parent_id = OBJECT_ID(@p1) AND is_instead_of_trigger = 1 AND is_disabled = 0) THEN 0 ELSE 1 END`, dotted(ref))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var ok int64
+	for rows.Next() {
+		if err := rows.Scan(&ok); err != nil {
+			return false, err
+		}
+	}
+	return ok == 1, rows.Err()
+}
+
+// plan writes the times of datetime and time columns as text, which the server converts to the column's type. The
+// driver would send a datetimeoffset: a datetime of .123 seconds holds .1233333 then and equals no key.
+func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	isTime := func(kv db.KeyVal) bool { _, ok := kv.Val.(time.Time); return ok }
+	out := slices.Clone(changes)
+	for i := range out {
+		c := &out[i]
+		if !slices.ContainsFunc(c.Key, isTime) && !slices.ContainsFunc(c.Set, isTime) {
+			continue
+		}
+		cols, err := s.CachedColumns(ctx, c.ObjRef)
+		if err != nil {
+			return nil, err
+		}
+		types := db.ColumnTypes(cols)
+		c.Key, c.Set = slices.Clone(c.Key), slices.Clone(c.Set)
+		for _, kvs := range [][]db.KeyVal{c.Key, c.Set} {
+			for j, kv := range kvs {
+				t, ok := kv.Val.(time.Time)
+				if !ok {
+					continue
+				}
+				switch typ, _, _ := strings.Cut(strings.ToLower(types[kv.Col]), "("); typ {
+				case "datetime":
+					kvs[j].Val = t.Format("2006-01-02T15:04:05.000")
+				case "time":
+					kvs[j].Val = t.Format("15:04:05.9999999")
+				}
+			}
+		}
+	}
+	return db.PlanSQL(dialect, out)
+}
 
 func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
 	pool, err := openPool(ctx, c, dial, c.Database)

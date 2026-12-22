@@ -43,6 +43,8 @@ var engine = &sqlbase.Engine{
 	DDL:         ddl,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
+	Plan:        plan,
+	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
 		Truncate:         func(tbl string) []string { return []string{"DELETE FROM " + tbl} },
@@ -129,7 +131,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if !memory {
 		name = filepath.Base(path)
 	}
-	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize,
+	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, Arg: arg, CountsRows: countsRows, Dialect: "sqlite",
 		Savepoint: &sqlbase.Savepoint{Set: "SAVEPOINT manydb_batch", Release: "RELEASE manydb_batch", Rollback: "ROLLBACK TO manydb_batch; RELEASE manydb_batch"}}), "SQLite "+version, name, ""), nil
 }
 

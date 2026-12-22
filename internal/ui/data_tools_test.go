@@ -181,3 +181,21 @@ func TestSchemaDiffMigrationFiles(t *testing.T) {
 		t.Errorf("drops off:\n%s", text)
 	}
 }
+
+// #69: a bulk update converts typed values like a cell edit does.
+func TestBulkUpdateTypesValues(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.dialect = "mysql"
+	h.connect()
+	h.openCustomers()
+	tt := h.a.ws().tab().(*tableTab)
+	tt.filters = db.FilterSet{Filters: []db.Filter{{Column: "name", Op: "=", Value: "Bob", Enabled: true}}}
+	tt.markApplied()
+	tt.cols = append(tt.cols, db.Column{Name: "flags", Type: "bit(8)"})
+	h.run("bulk_update")
+	setField(t, h, "set", "flags=6")
+	h.press("enter", "a")
+	if len(h.fake.applied) != 1 || h.fake.applied[0][0].Args[0] != uint64(6) {
+		t.Fatalf("applied %+v", h.fake.applied)
+	}
+}

@@ -177,6 +177,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer run.release()
 	ev, err := newSSE(r)
 	if err != nil {
 		return nil, err

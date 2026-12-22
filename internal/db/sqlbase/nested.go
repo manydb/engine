@@ -17,8 +17,7 @@ type Savepoint struct {
 
 // batchTx is a *sql.Tx, or a savepoint inside the user's transaction.
 type batchTx interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	Queryer
 	Commit() error
 	Rollback() error
 }
