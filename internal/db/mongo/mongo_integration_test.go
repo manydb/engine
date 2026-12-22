@@ -394,10 +394,10 @@ func TestIntegrationWritesAndPlan(t *testing.T) {
 		t.Fatalf("types %v", types)
 	}
 	st, err := s.Plan([]db.Change{
-		{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "name", Val: "A2"}, {Col: "n", Val: "7"}, {Col: "when", Val: "2025-05-06 07:08:09"}, {Col: "ok", Val: "false"}, {Col: "z", Val: db.Default}}},
-		{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "2"}}, Set: []db.KeyVal{{Col: "name", Val: db.Null}}},
+		{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "name", Val: "A2"}, {Col: "n", Val: "7"}, {Col: "when", Val: "2025-05-06 07:08:09"}, {Col: "ok", Val: "false"}, {Col: "z", Val: db.Default}}},
+		{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: int64(2)}}, Set: []db.KeyVal{{Col: "name", Val: db.Null}}},
 		{Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "_id", Val: "4"}, {Col: "name", Val: "d"}, {Col: "extra", Val: `{"k": [1, 2]}`}}},
-		{Kind: db.Delete, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "3"}}},
+		{Kind: db.Delete, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: int64(3)}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -560,7 +560,7 @@ func TestIntegrationCursorsAndTypes(t *testing.T) {
 	if _, err := s.Columns(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
-	st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "9"}},
+	st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: int64(9)}},
 		Set: []db.KeyVal{{Col: "dec", Val: "12345678901234567890.123456789"}, {Col: "bin", Val: `\x0203ff`}}}})
 	if err != nil {
 		t.Fatal(err)

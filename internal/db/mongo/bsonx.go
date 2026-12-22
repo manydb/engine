@@ -19,7 +19,7 @@ import (
 type rawJS string
 
 func typeName(v any) string {
-	switch v.(type) {
+	switch x := v.(type) {
 	case nil, bson.Null:
 		return "null"
 	case string:
@@ -43,11 +43,21 @@ func typeName(v any) string {
 	case bson.Decimal128:
 		return "decimal"
 	case bson.Binary:
+		if isUUID(x) {
+			return "uuid"
+		}
 		return "binData"
 	case bson.Timestamp:
 		return "timestamp"
 	}
 	return "other"
+}
+
+// isUUID: subtype 4. The legacy subtype 3 has a byte order that depends on the driver that wrote it, so it stays binary.
+func isUUID(b bson.Binary) bool { return b.Subtype == bson.TypeBinaryUUID && len(b.Data) == 16 }
+
+func uuidText(b []byte) string {
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // extJSON renders any BSON value as compact relaxed extended JSON.
@@ -75,6 +85,9 @@ func cell(v any) any {
 	case bson.ObjectID:
 		return x.Hex()
 	case bson.Binary:
+		if isUUID(x) {
+			return uuidText(x.Data)
+		}
 		return x.Data
 	case bson.Decimal128:
 		return x.String()
@@ -110,8 +123,12 @@ func jsLit(v any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case float64: // integral doubles would otherwise come back as ints
-		if x == math.Trunc(x) && !math.IsInf(x, 0) && math.Abs(x) < 1e15 {
-			return `{"$numberDouble": "` + strconv.FormatFloat(x, 'f', 1, 64) + `"}`
+		if x == math.Trunc(x) && !math.IsInf(x, 0) {
+			f, prec := byte('f'), 1
+			if math.Abs(x) >= 1e15 {
+				f, prec = 'g', -1
+			}
+			return `{"$numberDouble": "` + strconv.FormatFloat(x, f, prec, 64) + `"}`
 		}
 	case int64:
 		return `{"$numberLong": "` + strconv.FormatInt(x, 10) + `"}`
@@ -159,6 +176,12 @@ func coerceTyped(s, typ string) (v any, ok bool, err error) {
 	case "decimal":
 		d, e := bson.ParseDecimal128(t)
 		return d, true, e
+	case "uuid":
+		b, e := hex.DecodeString(strings.ReplaceAll(strings.TrimPrefix(t, `\x`), "-", ""))
+		if e == nil && len(b) != 16 {
+			e = fmt.Errorf("%q is not a UUID", t)
+		}
+		return bson.Binary{Subtype: bson.TypeBinaryUUID, Data: b}, true, e
 	case "binData": // the grid shows binary as \x<hex> (db.FormatValue); the subtype is not kept, so it is generic
 		b, e := hex.DecodeString(strings.TrimPrefix(t, `\x`))
 		return bson.Binary{Data: b}, true, e
@@ -185,6 +208,11 @@ func coerceSet(v any, typ, field string) (any, error) {
 			return rawJS("new Date()"), nil
 		}
 		return rawJS(x), nil
+	case int64: // a cell holds every integer as int64: a duplicated row keeps the field's int32
+		if typ == "int32" && int64(int32(x)) == x {
+			return int32(x), nil
+		}
+		return x, nil
 	case []byte:
 		if typ == "binData" {
 			return bson.Binary{Data: x}, nil
@@ -200,6 +228,9 @@ func coerceSet(v any, typ, field string) (any, error) {
 		}
 		if jv, ok := parseJSONValue(x); ok {
 			return jv, nil
+		}
+		if t := strings.TrimSpace(x); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") { // a typo must not turn a document into text
+			return nil, fmt.Errorf("field %s: not valid JSON: %s", field, x)
 		}
 		return x, nil
 	}
