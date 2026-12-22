@@ -10,15 +10,26 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # The web app is its own repository. The build pinned in web.lock is embedded, and the same version's
+      # The web app is its own repository. The build pinned in web.lock is embedded, and its
       # source is checked out for the tests that compare the two UIs.
       - run: make web && test -s internal/web/dist/index.html
+      # On main and tags that is the pinned release. Elsewhere a feature may have a web half that is not released yet:
+      # the branch of the same name in manydb/web when there is one, else its dev.
       - id: web
-        run: echo "version=$(sed -n 's/^version=//p' web.lock)" >>"$GITHUB_OUTPUT"
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          TARGET: ${{ github.base_ref || github.ref_name }}
+        run: |
+          ref="v$(sed -n 's/^version=//p' web.lock)"
+          if [ "$GITHUB_REF_TYPE" = branch ] && [ "$TARGET" != main ]; then
+            ref=dev
+            if git ls-remote --exit-code https://github.com/manydb/web "refs/heads/$BRANCH" >/dev/null; then ref="$BRANCH"; fi
+          fi
+          echo "ref=$ref" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: manydb/web
-          ref: v${{ steps.web.outputs.version }}
+          ref: ${{ steps.web.outputs.ref }}
           path: .web-src
       - run: go vet ./... && test -z "$(gofmt -l .)"
       - run: make parity
