@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"math/big"
 	"regexp"
 	"sort"
 	"strconv"
@@ -248,6 +249,9 @@ func compareCells(a, b any) int {
 		return 1
 	}
 	sa, sb := plain(a), plain(b)
+	if sa == sb {
+		return 0
+	}
 	if fa, err := strconv.ParseFloat(sa, 64); err == nil {
 		if fb, err := strconv.ParseFloat(sb, 64); err == nil {
 			switch {
@@ -255,6 +259,15 @@ func compareCells(a, b any) int {
 				return -1
 			case fa > fb:
 				return 1
+			}
+			// one float64 can stand for several numbers (integers over 2^53, long decimals): compare those exactly. With an exponent
+			// the exact number can be huge, so the float64 is all there is.
+			if !strings.ContainsAny(sa+sb, "eExXpP") {
+				ra, oka := new(big.Rat).SetString(sa)
+				rb, okb := new(big.Rat).SetString(sb)
+				if oka && okb && ra.Cmp(rb) != 0 {
+					return ra.Cmp(rb)
+				}
 			} // equal numbers ("001", "1") still order by their text below, not fold together
 		}
 	}

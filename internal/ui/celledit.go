@@ -60,6 +60,40 @@ func (g *Grid) TabEdit(dir int) bool {
 	return g.StartEdit()
 }
 
+// keepBreaks gives edited text the line breaks of the value it came from: the editor turns every \r\n and \r into \n. The parts before
+// and after the edit come from the original as they were; line breaks typed in between are of the kind it uses first.
+func keepBreaks(orig, edited string) string {
+	if !strings.Contains(orig, "\r") {
+		return edited
+	}
+	o := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(orig)
+	a, z := 0, 0
+	for a < len(o) && a < len(edited) && o[a] == edited[a] {
+		a++
+	}
+	for z < len(o)-a && z < len(edited)-a && o[len(o)-1-z] == edited[len(edited)-1-z] {
+		z++
+	}
+	at := func(n int) int { // where byte n of o starts in orig
+		i := 0
+		for ; n > 0; n-- {
+			if strings.HasPrefix(orig[i:], "\r\n") {
+				i++
+			}
+			i++
+		}
+		return i
+	}
+	eol := "\n"
+	switch i := strings.IndexAny(orig, "\r\n"); {
+	case strings.HasPrefix(orig[i:], "\r\n"):
+		eol = "\r\n"
+	case orig[i] == '\r':
+		eol = "\r"
+	}
+	return orig[:at(a)] + strings.ReplaceAll(edited[a:len(edited)-z], "\n", eol) + orig[at(len(o)-z):]
+}
+
 func newCellEdit(column string, v any, onSave func(string) tea.Cmd) *cellEditDlg {
 	text := ""
 	if !isSpecial(v) {
@@ -71,7 +105,7 @@ func newCellEdit(column string, v any, onSave func(string) tea.Cmd) *cellEditDlg
 	}
 	ed := NewEditor(dialect, EditorOpts{TabWidth: 2, CloseBraces: true, Autocomplete: false})
 	ed.SetText(text)
-	return &cellEditDlg{title: "Edit " + column, ed: ed, start: text, onSave: onSave}
+	return &cellEditDlg{title: "Edit " + column, ed: ed, start: ed.Text(), onSave: func(s string) tea.Cmd { return onSave(keepBreaks(text, s)) }}
 }
 
 func (d *cellEditDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
