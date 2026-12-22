@@ -125,3 +125,27 @@ func TestAthenaPassthroughQuery(t *testing.T) {
 		t.Error("a Lambda function can do anything")
 	}
 }
+
+func TestESPlainPath(t *testing.T) {
+	for _, p := range []string{"/", "/people", "/people/", "/people/_search", "/.kibana/_search", "/a..b/_doc/a..b", "/people,-logs*/_search", "/caf%C3%A9/_search", "/a%2Cb%2A/_count",
+		"/%3Clogs-%7Bnow%2Fd%7D%3E/_search", "/%3Clogs-%7Bnow%2FM%7Byyyy.MM%7C%2B12%3A00%7D%7D%3E/_search", "/people/_doc/a%2Fb%20c", "/people/_doc/a%3Fb%3Bd", "/people/_doc/100%25", "/people/_doc/_x",
+		"/_all/_alias/%C3%A9t%C3%A9", "/_data_stream/%C3%A9", "/_cat/indices"} {
+		if !ESPlainPath(p) {
+			t.Errorf("%s is refused", p)
+		}
+	}
+	for _, p := range []string{"", "people", "//people/_search", "/people//_search", "/people/_search//", "/./_search", "/people/../x/_search", "/people/_search/..", "/people/.", `/people\_search`, "/people#/_search",
+		"/people/%5fdoc/_search", "/people/%5Fsearch", "/people/_%73earch", "/%2e%2e/_search", "/people/%2E%2E/_search", "/people%2F_doc/_search", "/people%2f1/_search", "/people/_search%20", "/people%3F/_doc/1",
+		"/people%23/_doc/1", "/people%3Bx/_doc/1", "/people%00/_doc/1", "/people/%c0%ae%c0%ae/_doc", "/people/%zz", "/people%252F_doc/_search", "/people/_doc/a%2F..%2Fb", "/people/_doc/a%2F_update",
+		"/people/_doc/a%252F..%252Fb", "/people/_doc/a%2F..%3B%2Fb", "/people/_doc/a%5C..%5Cb", "/people/_mapping/field%2Fx"} {
+		if ESPlainPath(p) {
+			t.Errorf("%s is accepted", p)
+		}
+	}
+	for q, want := range map[string]bool{"GET /people/_doc/a%2Fb": true, "HEAD /people/_doc/a%2Fb": true, "GET /caf%C3%A9/_search": true, "POST /caf%C3%A9/_search\n{}": true,
+		"GET /people/%5frefresh": false, "GET /people/_doc/a%2F..%2F..%2Fx": false, "HEAD /people/%2e%2e/x": false, "GET /people/./_search": false, "GET /people/_refresh/": false} {
+		if got := IsReadOnly("elasticsearch", q); got != want {
+			t.Errorf("IsReadOnly(%q) = %v", q, got)
+		}
+	}
+}

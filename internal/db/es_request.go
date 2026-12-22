@@ -2,8 +2,11 @@ package db
 
 import (
 	"encoding/json"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // The Elasticsearch editor takes SQL and raw requests in one buffer. A request is a line "METHOD /path", then its
@@ -155,6 +158,66 @@ var esGetWrites = map[string]bool{"_refresh": true, "_flush": true, "_forcemerge
 
 func init() { RegisterReadOnly("elasticsearch", esReadOnly) }
 
+// esByID are the endpoints whose next part is the _id of a document.
+var esByID = map[string]bool{"_doc": true, "_create": true, "_update": true, "_source": true, "_termvectors": true, "_explain": true}
+
+// esRounding is the /d of a date in an index name: <logs-{now/d}>.
+var esRounding = regexp.MustCompile(`/[yMwdhHms]([{}+-])`)
+
+// ESPlainPath says whether a request's path (without its query) means the same endpoint to the server and to a proxy
+// in front of it that cleans paths up, so that it can be judged by its parts. An escape is fine where a name needs one,
+// in an index, an alias or an _id.
+func ESPlainPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, `\#`) {
+		return false
+	}
+	seg := strings.Split(strings.TrimSuffix(path[1:], "/"), "/")
+	if len(seg) == 1 && seg[0] == "" {
+		return path == "/"
+	}
+	for i, s := range seg {
+		if s == "" || s == "." || s == ".." {
+			return false
+		}
+		if !strings.Contains(s, "%") {
+			continue
+		}
+		name, err := url.PathUnescape(s)
+		if err != nil || !utf8.ValidString(name) || i < 2 && s[0] == '_' {
+			return false
+		}
+		for k := 0; k < len(s); k++ {
+			if s[k] != '%' {
+				continue
+			}
+			c, _ := strconv.ParseUint(s[k+1:k+3], 16, 8)
+			if b := byte(c); b < ' ' || b == 0x7f || isWord(b) || strings.IndexByte("-.~", b) >= 0 { // no name needs these escaped
+				return false
+			}
+			k += 2
+		}
+		if i != 2 || len(seg) != 3 || !esByID[seg[1]] {
+			if strings.ContainsAny(esRounding.ReplaceAllString(name, "$1"), `/\?#;%`) {
+				return false
+			}
+			continue
+		}
+		for { // an _id can hold anything, but unescaped it must not lead to another endpoint
+			for n, part := range strings.FieldsFunc("x"+name, func(r rune) bool { return r == '/' || r == '\\' }) {
+				if part, _, _ = strings.Cut(part, ";"); n > 0 && (part == "." || part == ".." || strings.HasPrefix(part, "_")) {
+					return false
+				}
+			}
+			again, err := url.PathUnescape(name)
+			if err != nil || again == name {
+				break
+			}
+			name = again
+		}
+	}
+	return true
+}
+
 func esReadOnly(stmt string) bool {
 	at := esSkip(stmt, 0)
 	if at == len(stmt) {
@@ -168,8 +231,7 @@ func esReadOnly(stmt string) bool {
 		return false
 	}
 	path, _, _ := strings.Cut(r.Path, "?")
-	// an escape, an empty or a dot segment may name another path to the server or to a proxy before it
-	if strings.ContainsAny(path, `%\`) && r.Method != "HEAD" && r.Method != "GET" || strings.Contains(path, "//") || strings.Contains(path, "/.") && strings.Contains(path+"/", "../") {
+	if !ESPlainPath(path) {
 		return false
 	}
 	seg := strings.Split(strings.Trim(path, "/"), "/")
