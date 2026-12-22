@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,11 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 	f.lastQuery = q
 	if f.failRows != nil && len(q.Filters.Active()) > 0 {
 		return nil, f.failRows
+	}
+	for _, s := range q.Sort {
+		if !slices.ContainsFunc(customerCols, func(c db.Column) bool { return c.Name == s.Column }) {
+			return nil, fmt.Errorf("column %q does not exist", s.Column)
+		}
 	}
 	keep := func(name string) bool { // honour the visible-columns projection like a real driver
 		if len(q.Columns) == 0 {

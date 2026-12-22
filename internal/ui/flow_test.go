@@ -347,6 +347,20 @@ func TestFlowFilterBar(t *testing.T) {
 	}
 }
 
+// A saved sort can outlive its column: the table opens without it instead of failing every time.
+func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	tab.sort = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}
+	h.pump(tab.load())
+	h.wantNot("does not exist")
+	if s := h.a.d.State.Table(tab.stateKey()).Sort; len(s) != 1 || s[0].Column != "id" || len(h.fake.lastQuery.Sort) != 1 {
+		t.Errorf("sort: %+v, sent %+v", s, h.fake.lastQuery.Sort)
+	}
+}
+
 func TestFlowFilterEscHidesButKeepsFilter(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
