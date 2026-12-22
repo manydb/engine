@@ -52,3 +52,17 @@ func TestFlowBeginPinsUntilCommitAndCloseAsks(t *testing.T) {
 		t.Fatalf("closing must roll back: closed=%v tabs=%d", h.fake.pins[1].closed, len(h.a.ws().tabs))
 	}
 }
+
+// #70: SET and what relies on it run on one connection, which is given back after the batch.
+func TestFlowBatchWithSetRunsOnOneConnection(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	h.typeText("set search_path = x; select 1; select 2")
+	h.prefix("alt+enter")
+	if len(h.fake.pins) != 1 || len(h.fake.pins[0].execs) != 3 || !h.fake.pins[0].closed || q.pin != nil {
+		t.Fatalf("pins %+v, still pinned %v", h.fake.pins, q.pin != nil)
+	}
+	h.wantNot("until COMMIT or ROLLBACK")
+}

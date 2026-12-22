@@ -925,3 +925,93 @@ func TestIntegrationBitValues(t *testing.T) {
 		t.Error("abc is no BIT value")
 	}
 }
+
+// #70: what a statement leaves on its connection must not reach the next one, which can be a grid save.
+func TestIntegrationSessionStateDoesNotLeak(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	parent, child := tempTable(t, s), tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+parent+" (id int PRIMARY KEY)")
+	exec(t, s, "CREATE TABLE "+child+" (id int PRIMARY KEY, p int, FOREIGN KEY (p) REFERENCES "+parent+"(id))")
+	t.Cleanup(func() { s.db().Exec("DROP TABLE " + child) }) // before its parent
+	fk := func() any { return exec(t, s, "SELECT @@foreign_key_checks").Rows[0][0] }
+	orphan := db.Change{Kind: db.Insert, ObjRef: ref(child), Set: []db.KeyVal{{Col: "id", Val: "1"}, {Col: "p", Val: "99"}}}
+
+	exec(t, s, "SET foreign_key_checks=0")
+	if err := save(s, orphan); err == nil {
+		t.Error("a save after SET foreign_key_checks=0 wrote a row without its parent")
+	}
+	for _, q := range []string{"SET autocommit=0", "BEGIN", "LOCK TABLES " + parent + " READ"} {
+		exec(t, s, q)
+		if _, err := s.Exec(ctx, "INSERT INTO "+parent+" VALUES (1)", 0); err != nil {
+			t.Errorf("after %s: %v", q, err)
+		}
+		other := open(t)
+		if n := exec(t, other, "SELECT count(*) FROM "+parent).Rows[0][0]; n != int64(1) {
+			t.Errorf("after %s another session sees %v rows, want 1", q, n)
+		}
+		exec(t, s, "DELETE FROM "+parent)
+	}
+
+	// a dump that stops half way: its last lines would have put the settings back
+	for _, dump := range [][]string{
+		{"SET foreign_key_checks=0", "INSERT INTO " + parent + " VALUES (2)", "INSERT INTO nowhere VALUES (1)"},
+		{"SET foreign_key_checks=0", "CREATE TABLE IF NOT EXISTS " + parent + " (id int)", "INSERT INTO nowhere VALUES (1)"},
+	} {
+		var st []db.Statement
+		for _, q := range dump {
+			st = append(st, db.Statement{Text: q})
+		}
+		if err := s.Apply(ctx, st); err == nil {
+			t.Fatal("the dump has an error")
+		}
+		if v := fk(); v != int64(1) {
+			t.Errorf("after a failed %q: foreign_key_checks = %v", dump[1], v)
+		}
+	}
+	// the settings of a batch count for all of it
+	if err := s.Apply(ctx, []db.Statement{{Text: "SET foreign_key_checks=0"}, {Text: "CREATE TABLE IF NOT EXISTS " + parent + " (id int)"},
+		{Text: "INSERT INTO " + child + " VALUES (7, 99)"}, {Text: "SET foreign_key_checks=1"}}); err != nil {
+		t.Errorf("a dump with its own settings: %v", err)
+	}
+
+	// a pinned connection keeps everything, transaction included
+	pin, err := s.Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	for _, q := range []string{"SET @a = 5", "START TRANSACTION", "INSERT INTO " + parent + " VALUES (3)", "SET @b = 1"} {
+		if _, err := pin.Exec(ctx, q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, err := pin.Exec(ctx, "SELECT @a, (SELECT count(*) FROM "+parent+" WHERE id = 3)", 0); err != nil || r.Rows[0][0] != int64(5) || r.Rows[0][1] != int64(1) {
+		t.Errorf("pinned: %+v %v", r, err)
+	}
+	if n := exec(t, s, "SELECT count(*) FROM "+parent+" WHERE id = 3").Rows[0][0]; n != int64(0) {
+		t.Error("the pinned transaction was committed")
+	}
+}
+
+// #70: reading a table's structure must not change how later results are encoded.
+func TestIntegrationColumnsLeaveNoSetting(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, b binary(2) NOT NULL DEFAULT 'ab')")
+	want := exec(t, s, "SELECT @@character_set_results").Rows[0][0]
+	if _, err := s.Columns(context.Background(), ref(name)); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 { // held together, so that every connection of the pool is looked at
+		c, err := s.db().Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var got any
+		if err := c.QueryRowContext(context.Background(), "SELECT @@character_set_results").Scan(&got); err != nil || fmt.Sprintf("%s", got) != fmt.Sprint(want) {
+			t.Errorf("character_set_results = %s, want %v (%v)", got, want, err)
+		}
+	}
+}

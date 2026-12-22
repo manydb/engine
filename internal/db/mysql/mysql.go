@@ -444,13 +444,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return s.applyDDL(ctx, stmts)
 		}
 	}
-	tx, err := s.db().BeginTx(ctx, nil)
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
+	tx, err := c.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	for i, st := range stmts {
 		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
+			discard(c) // it may hold settings that the rest of the batch would have put back (a dump's SET foreign_key_checks = 0)
 			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
 		}
 	}
@@ -509,8 +515,14 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		s.cols = map[string][]string{} // DDL may have changed column lists
 		s.mu.Unlock()
 	}()
+	c, err := s.db().Conn(ctx) // one connection for the batch, so that its settings count for all of it
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
 	for i, st := range stmts {
-		if _, err := s.db().ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
+		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
+			discard(c) // see Apply
 			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
 		}
 	}
@@ -552,6 +564,9 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return nil, fmt.Errorf("get connection: %w", err)
 	}
 	defer c.Close()
+	if !s.pinned && db.ChangesSession("mysql", q) { // the driver does not reset a connection it gives back
+		defer discard(c)
+	}
 	qctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rows, err := c.QueryContext(qctx, q, args...)
@@ -585,6 +600,11 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		cancel() // closing the connection beats draining the rest of a huge result set
 	}
 	return res, err
+}
+
+// discard closes the server connection of c instead of giving it back to the pool.
+func discard(c *sql.Conn) {
+	c.Raw(func(any) error { return driver.ErrBadConn })
 }
 
 func affectedMessage(n int64) string {

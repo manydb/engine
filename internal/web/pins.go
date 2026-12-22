@@ -4,6 +4,7 @@ import (
 	"context"
 	"manydb/internal/db"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -72,10 +73,18 @@ func (ss *session) pinned(tab string) (db.Session, error) {
 // open, guessed from the statements for drivers that cannot say (db.TxReporter).
 type pinState struct{ auto, tx bool }
 
-// autoPin gives an unpinned tab its own connection when the batch starts with BEGIN / START TRANSACTION, so the
-// transaction carries over to the tab's next run instead of autocommitting on another pooled connection.
+// autoPin gives an unpinned tab its own connection when the batch opens a transaction, so that it carries over to the
+// tab's next run instead of autocommitting on another pooled connection, or when its statements build on each other
+// (SET, a temporary table). With every pin taken, only the transaction is worth an error.
 func (ss *session) autoPin(tab, pin string, stmts []db.Stmt) (string, bool) {
-	if pin != "" || tab == "" || len(stmts) == 0 || !isPinner(ss.o.Sess) || db.TxVerb(ss.o.Sess.Caps().Dialect, stmts[0].Text) != 1 {
+	dialect := ss.o.Sess.Caps().Dialect
+	if pin != "" || tab == "" || !isPinner(ss.o.Sess) || !db.OneConnection(dialect, stmts) {
+		return pin, false
+	}
+	ss.pinMu.Lock()
+	full := len(ss.pins) >= maxPins
+	ss.pinMu.Unlock()
+	if full && !slices.ContainsFunc(stmts, func(s db.Stmt) bool { return db.TxVerb(dialect, s.Text) == 1 }) {
 		return pin, false
 	}
 	return tab, true

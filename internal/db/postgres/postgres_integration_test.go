@@ -700,3 +700,23 @@ func TestIntegrationCutWriteIsCompleted(t *testing.T) {
 		t.Errorf("%v rows are still there", r.Rows[0][0])
 	}
 }
+
+// #72: the server waits for COPY data that nobody sends; every way in answers at once and the connection stays usable.
+func TestIntegrationCopyFromStdinIsRefused(t *testing.T) {
+	s := openTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pin := must(s.(db.Pinner).Pin(ctx))
+	defer pin.Close()
+	for i, x := range []db.Session{s, pin} {
+		if _, err := x.Exec(ctx, "COPY customers FROM stdin", 0); !errors.Is(err, db.ErrCopyFromStdin) {
+			t.Errorf("session %d: Exec: %v", i, err)
+		}
+		if err := x.Apply(ctx, []db.Statement{{Text: "SELECT 1"}, {Text: "COPY customers (id) FROM stdin"}}); !errors.Is(err, db.ErrCopyFromStdin) {
+			t.Errorf("session %d: Apply: %v", i, err)
+		}
+		if _, err := x.Exec(ctx, "SELECT 1", 0); err != nil {
+			t.Errorf("session %d afterwards: %v", i, err)
+		}
+	}
+}
