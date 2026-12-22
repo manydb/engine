@@ -949,6 +949,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				if err := w.a.saveConns(); err != nil {
 					return w.a.fail(err)
 				}
+				break // the save may have replaced the list
 			}
 		}
 		return w.a.say("safe mode: %s", l.Label())

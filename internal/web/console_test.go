@@ -48,10 +48,16 @@ func TestConsoleAndTabsAndHistoryFiles(t *testing.T) {
 	if out := e.ok("POST", "/api/history/import", map[string]any{"conn": "c1", "format": "csv", "content": string(csv)}); out["imported"] != float64(1) {
 		t.Fatalf("import csv: %v", out)
 	}
-	if out := e.ok("POST", "/api/history/import", map[string]any{"conn": "c1", "content": string(js)}); out["imported"] != float64(1) {
-		t.Fatalf("import json: %v", out)
+	e.ok("DELETE", "/api/history?conn=c1&all=1", nil)
+	for i, want := range []float64{1, 0} { // the second time every entry is known
+		if out := e.ok("POST", "/api/history/import", map[string]any{"conn": "c1", "content": string(js)}); out["imported"] != want {
+			t.Fatalf("import json %d: %v", i, out)
+		}
 	}
-	if l, _ := e.hist.List("c1", "", 0); len(l) != 2 || l[0].SQL != "select 'a,b'" {
+	if out := e.ok("POST", "/api/history/import", map[string]any{"conn": "c1", "content": `[{"time":"2020-01-01T00:00:00Z","sql":"select 'old'"}]`}); out["imported"] != float64(1) {
+		t.Fatalf("import an old entry: %v", out)
+	}
+	if l, _ := e.hist.List("c1", "", 0); len(l) != 2 || l[0].SQL != "select 'a,b'" || l[1].SQL != "select 'old'" { // newest first
 		t.Fatalf("history: %v", l)
 	}
 
