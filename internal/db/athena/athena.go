@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +53,7 @@ var engine = &sqlbase.Engine{
 	DDL:        ddl,
 	Estimate:   estimate,
 	CountCosts: true,
-	FilterLit:  literal,
+	FilterLit:  db.AthenaLiteral,
 	Searchable: func(typ string) bool {
 		t := strings.ToLower(typ)
 		return t != "binary" && !strings.HasPrefix(t, "array") && !strings.HasPrefix(t, "map") && !strings.HasPrefix(t, "struct")
@@ -430,44 +429,6 @@ func cell(typ, s string) any {
 		}
 	}
 	return s
-}
-
-var (
-	intRe = regexp.MustCompile(`^[+-]?\d+$`)
-	numRe = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
-)
-
-// literal writes a filter value as a literal of the column's (Hive) type. A value that does not fit stays text, and
-// Athena's own message says what is wrong.
-func literal(typ, v string) string {
-	t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(typ)), "(")
-	text := sqlbase.Lit(v, false, nil)
-	switch t {
-	case "tinyint", "smallint", "int", "integer", "bigint":
-		if intRe.MatchString(v) {
-			return v
-		}
-		if numRe.MatchString(v) {
-			return "DECIMAL " + text
-		}
-	case "decimal":
-		if numRe.MatchString(v) && !strings.ContainsAny(v, "eE") {
-			return "DECIMAL " + text
-		}
-	case "float", "real", "double":
-		if numRe.MatchString(v) {
-			return "DOUBLE " + text
-		}
-	case "boolean":
-		if b, err := strconv.ParseBool(strings.ToLower(v)); err == nil {
-			return strconv.FormatBool(b)
-		}
-	case "date":
-		return "DATE " + text
-	case "timestamp":
-		return "TIMESTAMP " + text
-	}
-	return text
 }
 
 // Run executes statements one by one (Athena has no transactions).

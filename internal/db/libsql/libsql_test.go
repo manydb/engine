@@ -433,3 +433,18 @@ func TestOpenRefusals(t *testing.T) {
 		t.Errorf("%q %q", sess.CurrentDatabase(), sess.ServerInfo())
 	}
 }
+
+func TestBootstrap(t *testing.T) {
+	s := newServer(t, token, "CREATE TABLE log (n INTEGER)")
+	sess := open(t, s, func(c *config.Connection) {
+		c.Bootstrap = []string{"INSERT INTO log VALUES (1)", "INSERT INTO log VALUES (2)"}
+	})
+	defer sess.Close()
+	if r, err := sess.Exec(ctx, "SELECT count(*), sum(n) FROM log", 5); err != nil || r.Rows[0][0] != int64(2) || r.Rows[0][1] != int64(3) {
+		t.Errorf("each statement runs once: %+v %v", r, err)
+	}
+	d, _ := db.Lookup(config.LibSQL)
+	if _, err := d.Open(ctx, config.Connection{Name: "l", Driver: config.LibSQL, Host: s.URL, Password: token, Bootstrap: []string{"SELECT x FROM nowhere"}}, nil); err == nil || !strings.Contains(err.Error(), "bootstrap (SELECT x FROM nowhere)") {
+		t.Errorf("%v", err)
+	}
+}

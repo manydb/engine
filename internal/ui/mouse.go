@@ -245,6 +245,10 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 				}
 			}
 		}
+		if t, ok := w.tab().(*builderTab); ok && t.resY > 0 && h.y-1 > t.resY {
+			t.click(h.x-2, h.y-1, false)
+			return t.resultMenu()
+		}
 		if t, ok := w.tab().(*queryTab); ok {
 			if edH, resH := t.layout(h.mainH - 2); resH > 0 && h.y-1 > edH {
 				t.clickResults(h.x-2, h.y-1-edH-1, false) // the menu acts on the cell under the pointer
@@ -311,6 +315,9 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		if double {
 			return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
+	case *builderTab:
+		w.focusSB, w.focusDetail = false, false
+		return t.click(bx, by, double)
 	case *queryTab:
 		edH, resH := t.layout(h.mainH - 2)
 		switch {

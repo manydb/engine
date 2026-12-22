@@ -487,3 +487,27 @@ func TestOpenSearch(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+func TestBootstrap(t *testing.T) {
+	f := newFake(t)
+	f.canned["GET /_boot"] = `{"ok":true}`
+	openAt(t, f, func(c *config.Connection) { c.Bootstrap = []string{"GET /_boot"} })
+	if n := len(f.grep("GET /_boot")); n != 1 {
+		t.Errorf("the bootstrap request ran %d times", n)
+	}
+	f.canned["GET /_boot"] = `400 {"error":"no","status":400}`
+	if _, err := (drv{}).Open(ctx, config.Connection{Name: "e", Driver: config.Elastic, Host: f.URL, Bootstrap: []string{"GET /_boot"}}, nil); err == nil || !strings.Contains(err.Error(), "bootstrap (GET /_boot)") {
+		t.Errorf("%v", err)
+	}
+}
+
+// A query inside a raw request can rename a masked column, and nothing follows it there.
+func TestMaskedRawSQL(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, func(c *config.Connection) { c.Mask = []string{"email"} })
+	for _, q := range []string{"POST /_sql\n{\"query\":\"SELECT email AS e FROM people\"}", "POST /_query\n{\"query\":\"FROM people | RENAME email AS e\"}"} {
+		if _, err := s.Exec(ctx, q, 5); err != errMasked {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}

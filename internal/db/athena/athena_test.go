@@ -321,3 +321,27 @@ func TestErrorsThrottleAndCancel(t *testing.T) {
 		}
 	}
 }
+
+func TestBootstrap(t *testing.T) {
+	f := newFake(t)
+	c := conn(f)
+	c.Bootstrap = []string{"SELECT 41"}
+	s, err := (drv{}).Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	n := 0
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "StartQueryExecution") && strings.Contains(call, "SELECT 41") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the bootstrap statement ran %d times", n)
+	}
+	c.Bootstrap = []string{"SELECT nowhere"}
+	if _, err := (drv{}).Open(ctx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap (SELECT nowhere)") {
+		t.Errorf("%v", err)
+	}
+}

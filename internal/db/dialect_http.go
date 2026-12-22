@@ -155,3 +155,41 @@ func influxRegexEnd(s string, i int) int {
 	}
 	return 0
 }
+
+var (
+	athenaInt = regexp.MustCompile(`^[+-]?\d+$`)
+	athenaNum = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
+)
+
+// AthenaLiteral writes a filter value as a literal of the column's (Hive) type. A value that does not fit stays text, and
+// Athena's own message says what is wrong.
+func AthenaLiteral(typ, v string) string {
+	t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(typ)), "(")
+	text := "'" + strings.ReplaceAll(v, "'", "''") + "'"
+	switch t {
+	case "tinyint", "smallint", "int", "integer", "bigint", "numeric": // numeric: an aggregate, whatever its type
+		if athenaInt.MatchString(v) {
+			return v
+		}
+		if athenaNum.MatchString(v) {
+			return "DECIMAL " + text
+		}
+	case "decimal":
+		if athenaNum.MatchString(v) && !strings.ContainsAny(v, "eE") {
+			return "DECIMAL " + text
+		}
+	case "float", "real", "double":
+		if athenaNum.MatchString(v) {
+			return "DOUBLE " + text
+		}
+	case "boolean":
+		if b, err := strconv.ParseBool(strings.ToLower(v)); err == nil {
+			return strconv.FormatBool(b)
+		}
+	case "date":
+		return "DATE " + text
+	case "timestamp":
+		return "TIMESTAMP " + text
+	}
+	return text
+}

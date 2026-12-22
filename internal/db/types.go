@@ -189,7 +189,7 @@ type Seek struct {
 // key-value engines.
 func CanSeek(dialect string) bool {
 	switch dialect {
-	case "postgres", "mysql", "sqlite", "duckdb", "clickhouse", "mssql", "oracle", "snowflake", "bigquery":
+	case "postgres", "mysql", "sqlite", "duckdb", "clickhouse", "mssql", "oracle", "snowflake", "bigquery", "athena":
 		return true
 	}
 	return false

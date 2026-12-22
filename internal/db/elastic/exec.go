@@ -164,11 +164,12 @@ func (s *session) request(ctx context.Context, r db.ESRequest, limit int) (*db.R
 }
 
 // maskable says whether the answer names every value by its field, so that masking by name covers it. Aggregations,
-// term vectors, scripts and the like do not.
+// term vectors, scripts and the like do not. Nor does a query inside a request (_sql, _query), which can rename a
+// column; SQL typed as SQL is followed (db.ResultSources).
 func maskable(method, path string) bool {
 	seg := strings.Split(strings.Trim(path, "/"), "/")
 	switch seg[0] {
-	case "", "_cat", "_cluster", "_nodes", "_resolve", "_alias", "_aliases", "_mapping", "_settings", "_stats", "_search", "_mget", "_sql", "_query", "_count", "_bulk", "_data_stream":
+	case "", "_cat", "_cluster", "_nodes", "_resolve", "_alias", "_aliases", "_mapping", "_settings", "_stats", "_search", "_mget", "_count", "_bulk", "_data_stream":
 		return !strings.HasSuffix(path, "/template") && !strings.HasSuffix(path, "/translate")
 	}
 	if strings.HasPrefix(seg[0], "_") {

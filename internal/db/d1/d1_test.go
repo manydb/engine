@@ -271,3 +271,19 @@ func TestStatementsRunOneByOne(t *testing.T) {
 		t.Error("read_only")
 	}
 }
+
+func TestBootstrap(t *testing.T) {
+	s := newServer(t, "CREATE TABLE log (n INTEGER)")
+	sess := open(t, s, func(c *config.Connection) {
+		c.Bootstrap = []string{"INSERT INTO log VALUES (1)", "INSERT INTO log VALUES (2)"}
+	})
+	defer sess.Close()
+	if r, err := sess.Exec(ctx, "SELECT count(*), sum(n) FROM log", 5); err != nil || r.Rows[0][0] != int64(2) || r.Rows[0][1] != int64(3) {
+		t.Errorf("each statement runs once: %+v %v", r, err)
+	}
+	c := conn(s)
+	c.Bootstrap = []string{"SELECT x FROM nowhere"}
+	if _, err := (drv{}).Open(ctx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap (SELECT x FROM nowhere)") {
+		t.Errorf("%v", err)
+	}
+}

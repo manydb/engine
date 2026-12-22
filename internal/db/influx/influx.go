@@ -83,7 +83,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	}
 	octx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	b := &client{api: api, db: strings.TrimSpace(c.Database)}
+	b := &client{api: api, db: strings.TrimSpace(c.Database), masked: len(c.Mask) > 0}
 	version, err := b.version(octx)
 	var ae *apiError
 	if errors.As(err, &ae) && ae.status == http.StatusUnauthorized && c.User == "" && c.Password != "" { // InfluxDB 3 names it Bearer
@@ -150,8 +150,9 @@ func (e *apiError) Error() string { return e.text }
 
 // client is a sqlbase.Backend over /query and /write.
 type client struct {
-	api *httpapi.Client
-	db  string // changed by UseDatabase only
+	api    *httpapi.Client
+	db     string // changed by UseDatabase only
+	masked bool   // the connection hides columns
 }
 
 func (c *client) refusal(status int, raw []byte) error {
@@ -210,6 +211,9 @@ func (c *client) Query(ctx context.Context, text string, args []any, limit int) 
 	text = sqlbase.StripLead(text)
 	if strings.EqualFold(sqlbase.FirstWord(text), "INSERT") {
 		return c.write(ctx, text)
+	}
+	if up := strings.ToUpper(text); c.masked && strings.HasPrefix(up, "SHOW") && (strings.Contains(up, "VALUES") || strings.Contains(up, "SERIES")) {
+		return nil, errors.New("tag values and series cannot be listed on a connection with masked columns: they show the values without the column's name")
 	}
 	if limit > 0 {
 		text, _ = db.LimitStatement("influxql", text, limit+1) // the limit counts per series, so there can still be more

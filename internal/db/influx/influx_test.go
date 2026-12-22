@@ -307,3 +307,41 @@ func TestVersion3(t *testing.T) {
 		t.Errorf("%v %v", err, f.writes)
 	}
 }
+
+func TestBootstrap(t *testing.T) {
+	f := newFake(t, "1.8.10")
+	boot := func(st string) (db.Session, error) {
+		return (drv{}).Open(ctx, config.Connection{Name: "i", Driver: config.InfluxDB, Host: f.URL, Bootstrap: []string{st}}, nil)
+	}
+	s, err := boot("SHOW DIAGNOSTICS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	n := 0
+	for _, q := range f.queries {
+		if strings.Contains(q, "DIAGNOSTICS") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the bootstrap statement ran %d times", n)
+	}
+	f.answers["oops"] = `400 {"error":"error parsing query"}`
+	if _, err := boot("oops"); err == nil || !strings.Contains(err.Error(), "bootstrap (oops)") {
+		t.Errorf("%v", err)
+	}
+}
+
+// A tag's values come back in a column called value, and a series as one text.
+func TestMaskedTagValues(t *testing.T) {
+	s := open(t, newFake(t, "1.8.10"), func(c *config.Connection) { c.Mask = []string{"email"} })
+	for _, q := range []string{`SHOW TAG VALUES WITH KEY = "email"`, "show /* x */ series from air"} {
+		if _, err := s.Exec(ctx, q, 5); err == nil || !strings.Contains(err.Error(), "masked columns") {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	if _, err := s.Exec(ctx, "SHOW TAG KEYS", 5); err != nil {
+		t.Error(err)
+	}
+}

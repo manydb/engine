@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	"manydb/internal/db"
@@ -93,13 +94,7 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known bool) 
 			cols, names = append(cols, i), append(names, c.Name)
 		}
 	}
-	for _, r := range res.Rows {
-		for _, i := range cols {
-			if i < len(r) && r[i] != nil {
-				r[i] = Masked
-			}
-		}
-	}
+	hideCols(res, cols)
 	if len(res.Docs) > 0 { // a nested document sits in its cell as JSON text
 		for _, r := range res.Rows {
 			for i, v := range r {
@@ -113,6 +108,35 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known bool) 
 		res.Docs[i] = maskDoc(rules, doc, schema, table, known)
 	}
 	return names
+}
+
+func hideCols(res *db.Result, cols []int) {
+	for _, r := range res.Rows {
+		for _, i := range cols {
+			if i < len(r) && r[i] != nil {
+				r[i] = Masked
+			}
+		}
+	}
+}
+
+// maskSources masks the columns of a free statement that show a masked column under another name: an alias, an
+// aggregate or any other expression over it.
+func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
+	if res == nil || len(res.Columns) == 0 {
+		return
+	}
+	names := make([]string, len(res.Columns))
+	for i, c := range res.Columns {
+		names[i] = c.Name
+	}
+	var cols []int
+	for i, from := range db.ResultSources(dialect, stmt, names) {
+		if slices.ContainsFunc(from, func(n string) bool { return hides(rules, "", "", n, false) }) {
+			cols = append(cols, i)
+		}
+	}
+	hideCols(res, cols)
 }
 
 // maskDoc masks matching keys of a JSON document; text that is not JSON is hidden whole when any rule could apply,
