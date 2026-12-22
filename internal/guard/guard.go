@@ -156,8 +156,12 @@ func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
 
 func (s *session) mask(stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
-		schema, table, known := db.EditableSelect(stmt, s.Session.Caps().Dialect)
+		dialect := s.Session.Caps().Dialect
+		schema, table, known := db.EditableSelect(stmt, dialect)
 		maskResult(s.rules, res, schema, table, known)
+		if !known && dialect != "redis" && dialect != "mongo" {
+			maskSources(s.rules, res, dialect, stmt)
+		}
 	}
 }
 
