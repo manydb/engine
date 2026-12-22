@@ -38,7 +38,7 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 			return nil, bad("every column needs a name and a data type")
 		}
 	}
-	if err := checkTableDef(req.New); err != nil {
+	if err := checkTableDef(ss.o.Sess.Caps().Dialect, req.New); err != nil {
 		return nil, err
 	}
 	ctx, cancel := ss.ctx(r)
@@ -172,12 +172,6 @@ func (ss *session) liveTableDef(ctx context.Context, old, nw *db.TableDef) *db.T
 	return d
 }
 
-var columnTypeRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_ ]*(\(\s*\d+(\s*,\s*\d+)?\s*\))?(\[\])?$`)
-
-// validColumnType accepts a plain SQL type name with optional length / precision and array suffix, so a
-// client cannot smuggle SQL into CREATE TABLE / ALTER TABLE through a type.
-func validColumnType(t string) bool { return len(t) <= 64 && columnTypeRE.MatchString(t) }
-
 var quotedRE = regexp.MustCompile(`'(?:[^']|'')*'`)
 
 // fkActions are the referential actions a foreign key may name; the planners write them into the DDL as they are.
@@ -186,7 +180,10 @@ var fkActions = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "
 // sqlFragment is a client-written piece of SQL the planners embed raw (a default, an index expression or condition):
 // it may be an expression, but not end the statement or hide the rest of it, which would slip a second
 // statement past the safe-mode gate under the ALTER/CREATE it classifies.
-func sqlFragment(what, s string) error {
+func sqlFragment(dialect, what, s string) error {
+	if err := db.CheckFragment(dialect, s); err != nil {
+		return bad("%s %q: %v", what, s, err)
+	}
 	s = quotedRE.ReplaceAllString(s, "''") // a ; inside a string literal ('a;b') is data
 	if strings.Contains(s, ";") || strings.Contains(s, "--") || strings.Contains(s, "/*") {
 		return bad("%s %q may not contain ; -- or /*", what, s)
@@ -195,15 +192,15 @@ func sqlFragment(what, s string) error {
 }
 
 // checkTableDef validates every client-supplied part of a definition the planners put into DDL unquoted.
-func checkTableDef(d *db.TableDef) error {
+func checkTableDef(dialect string, d *db.TableDef) error {
 	for _, c := range d.Columns {
-		if !validColumnType(strings.TrimSpace(c.Type)) {
-			return bad("invalid data type %q for column %q", c.Type, c.Name)
+		if err := db.CheckType(dialect, strings.TrimSpace(c.Type)); err != nil {
+			return bad("invalid data type %q for column %q: %v", c.Type, c.Name, err)
 		}
-		if err := sqlFragment("the default of "+c.Name, c.Default); err != nil {
+		if err := sqlFragment(dialect, "the default of "+c.Name, c.Default); err != nil {
 			return err
 		}
-		if err := sqlFragment("the extra of "+c.Name, c.Extra); err != nil {
+		if err := sqlFragment(dialect, "the extra of "+c.Name, c.Extra); err != nil {
 			return err
 		}
 	}
@@ -214,14 +211,14 @@ func checkTableDef(d *db.TableDef) error {
 	}
 	for _, ix := range d.Indexes {
 		for _, c := range ix.Columns {
-			if err := sqlFragment("index column", c); err != nil {
+			if err := sqlFragment(dialect, "index column", c); err != nil {
 				return err
 			}
 		}
-		if err := sqlFragment("index condition", ix.Condition); err != nil {
+		if err := sqlFragment(dialect, "index condition", ix.Condition); err != nil {
 			return err
 		}
-		if err := sqlFragment("index method", ix.Algorithm); err != nil {
+		if err := sqlFragment(dialect, "index method", ix.Algorithm); err != nil {
 			return err
 		}
 	}
