@@ -67,6 +67,7 @@ type tableTab struct {
 	waitCols    bool // rows are waiting for the column metadata (the query needs the names)
 	resCols     []db.ResultColumn
 	fb          filterBar
+	shown       *shownRows
 	toTop       bool // next load is a different query: put the cursor back on row 1
 	took        time.Duration
 
@@ -352,13 +353,30 @@ func (t *tableTab) Close() {
 
 func (t *tableTab) Busy() bool { return t.loading }
 
+// shownRows is what the rows on screen were loaded with; a cancelled load goes back to it.
+type shownRows struct {
+	offset, limit int
+	sort          []db.Sort
+	applied       db.FilterSet
+	count         db.Count
+	counted       bool
+}
+
 // CancelWork stops a running load (prefix . from any pane).
 func (t *tableTab) CancelWork() tea.Cmd {
 	if !t.loading || len(t.cancels) == 0 {
 		return nil
 	}
 	t.cancelLoads()
-	t.loading, t.committing, t.seq = false, false, t.seq+1
+	t.loading, t.waitCols, t.committing, t.seq = false, false, false, t.seq+1
+	if s := t.shown; s != nil { // the rows on screen stay: so do the page, order and filters they were loaded with
+		t.offset, t.limit, t.sort, t.appliedSet, t.hasApplied = s.offset, s.limit, s.sort, s.applied, true
+		t.count, t.counted, t.toTop = s.count, s.counted, false
+		t.applyCols() // editable again
+		t.saveState()
+	} else {
+		t.err = "load cancelled" // no rows is not the same as an empty table
+	}
 	return t.ws.a.say("load of %s cancelled", t.ref.Name)
 }
 
@@ -381,6 +399,38 @@ func (t *tableTab) countCmd(estimate bool) tea.Cmd {
 	})
 	t.cancels = append(t.cancels, cancel)
 	return cmd
+}
+
+// refetch asks again for a reply that was dropped because it was sent before a reload of everything: nothing else
+// would take the tab out of "loading".
+func (t *tableTab) refetch(msg tea.Msg) tea.Cmd {
+	switch m := msg.(type) {
+	case tableLoadedMsg:
+		if m.seq == t.seq && t.loading {
+			return t.load()
+		}
+	case colsMetaMsg:
+		switch {
+		case m.seq != t.seq:
+		case t.loading || t.waitCols:
+			return t.load()
+		case t.cols == nil:
+			return t.loadCols()
+		}
+	case tableCountMsg:
+		if m.seq == t.seq {
+			return t.loadCount()
+		}
+	case structureLoadedMsg:
+		if m.seq == t.structSeq {
+			return t.loadStructure()
+		}
+	case ddlLoadedMsg:
+		if m.seq == t.structSeq && !t.structPending() { // a new load would drop the edits
+			return t.loadStructure()
+		}
+	}
+	return nil
 }
 
 func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
@@ -423,6 +473,9 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 	case tableCountMsg:
 		if m.seq == t.seq && m.err == nil {
 			t.count, t.counted = m.n, true
+			if t.shown != nil && !t.loading {
+				t.shown.count, t.shown.counted = m.n, true
+			}
 			// an estimate is only worth showing for big tables; small ones get the exact number
 			if over := t.ws.a.d.Cfg.General.EstimateCountOver; !m.n.Exact && over > 0 && m.n.N < over {
 				return t.countCmd(false)
@@ -513,6 +566,7 @@ func (t *tableTab) fill(res *db.Result) {
 	}
 	t.loadedRows = len(res.Rows)
 	t.docs, t.tree = res.Docs, nil
+	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 }
 
 // applyCols puts column metadata that arrived after the rows onto the grid (key icons, types,
@@ -656,13 +710,28 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	case "<":
 		t.resizeCol(-2)
 	case "delete", "backspace":
-		g.DeleteRows()
+		return t.changed(g.DeleteRows())
 	case "i":
-		g.AddRow()
+		return t.changed(g.AddRow())
 	case "e":
-		g.StartEdit()
+		return t.changed(g.StartEdit())
 	}
 	return nil
+}
+
+// changed answers an editing key: when the grid refused it, it says why.
+func (t *tableTab) changed(ok bool) tea.Cmd {
+	switch {
+	case ok:
+		return nil
+	case t.loading:
+		return t.ws.a.say("%s is still loading", t.ref.Name)
+	case !t.grid.Editable:
+		return t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
+	case len(t.grid.Rows) == 0:
+		return t.ws.a.say("there are no rows")
+	}
+	return nil // a row marked for deletion
 }
 
 // findPrompt opens the find / replace form; n / N repeat the search.
@@ -769,13 +838,11 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	}
 	switch name {
 	case "add_row":
-		if !g.AddRow() {
-			return true, t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
-		}
+		return true, t.changed(g.AddRow())
 	case "duplicate_rows":
-		g.DuplicateRows()
+		return true, t.changed(g.DuplicateRows())
 	case "delete_rows":
-		g.DeleteRows()
+		return true, t.changed(g.DeleteRows())
 	case "copy_rows":
 		return true, t.copy(g.CopyRows(FmtCSV, t.ref.Name), "rows")
 	case "copy_cells":
@@ -894,10 +961,11 @@ func (t *tableTab) pageSettings() tea.Cmd {
 }
 
 func (t *tableTab) copy(text, what string) tea.Cmd {
-	if text == "" {
-		return nil
+	g := t.grid
+	if t.view != viewData {
+		g = t.editGrid()
 	}
-	return tea.Batch(setClip(text), t.ws.a.say("copied %s", what))
+	return t.ws.a.copyCells(g, text, what)
 }
 
 func (t *tableTab) setValueMenu() tea.Cmd {
