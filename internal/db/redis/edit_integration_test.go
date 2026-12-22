@@ -73,3 +73,40 @@ func TestGridEditsKeepOtherData(t *testing.T) {
 		t.Errorf("document of an infinite score: %v %v", r, err)
 	}
 }
+
+// Two keys that used to be listed under one name: dropping either one must remove that one.
+func TestKeysThatLookAlike(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	base := tmpKey(t, s, "alike")
+	bin, text := base+"\xff", quoteArg(base+"\xff") // the second is the text the first is shown as
+	t.Cleanup(func() { s.c().Del(ctx, bin, text) })
+	s.c().Set(ctx, bin, "binary", 0)
+	s.c().Set(ctx, text, "text", 0)
+	objs, err := s.Objects(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]string{}
+	for _, o := range objs {
+		if k := realKey(o.Name); k == bin || k == text {
+			names[k] = o.Name
+		}
+	}
+	if len(names) != 2 {
+		t.Fatalf("listed as %q", names)
+	}
+	if r := rowsOf(t, s, db.RowQuery{ObjRef: ref(names[text])}); r[0][0] != "text" {
+		t.Errorf("opening %s shows %v", names[text], r)
+	}
+	st, err := s.PlanAdmin(db.OpDropObject, ref(names[text]), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if s.c().Exists(ctx, bin).Val() != 1 || s.c().Exists(ctx, text).Val() != 0 {
+		t.Errorf("%s removed the other key", st[0].Text)
+	}
+}

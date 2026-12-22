@@ -285,9 +285,15 @@ func TestListRemovalsComeLast(t *testing.T) {
 }
 
 func TestKeyNames(t *testing.T) {
-	for _, k := range []string{"a", `"quoted"`, "k\xff\x00 \"x", "", `"\xff"`, "\xfe:a"} {
-		if n := keyName(k); !utf8.ValidString(n) || realKey(n) != k && k != `"\xff"` {
-			t.Errorf("key %q shows as %q, which reads as %q", k, n, realKey(n))
+	seen := map[string]string{}
+	for _, k := range []string{"a", `"quoted"`, "k\xff\x00 \"x", "", "\xff", `"\xff"`, `"\"\\xff\""`, "\xfe:a", `"`, "a \"b\"", `\xff`} {
+		n := keyName(k)
+		if other, dup := seen[n]; dup {
+			t.Errorf("keys %q and %q are both shown as %s", k, other, n)
+		}
+		seen[n] = k
+		if !utf8.ValidString(n) || realKey(n) != k {
+			t.Errorf("key %q shows as %s, which reads as %q", k, n, realKey(n))
 		}
 	}
 }

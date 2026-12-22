@@ -207,9 +207,10 @@ type session struct {
 }
 
 // keyName is a key as the sidebar shows it: a name that is not valid UTF-8 is written as in a command ("k\xff"),
-// since the web app could not send the bytes back. realKey is the inverse.
+// since the web app could not send the bytes back, and so is a name that starts with a quote, which could be taken for
+// one of those. realKey is the inverse; a name without a leading quote is always literal.
 func keyName(k string) string {
-	if utf8.ValidString(k) {
+	if utf8.ValidString(k) && !strings.HasPrefix(k, `"`) {
 		return k
 	}
 	return quoteArg(k)
@@ -217,7 +218,7 @@ func keyName(k string) string {
 
 func realKey(name string) string {
 	if strings.HasPrefix(name, `"`) {
-		if a, err := parseCommand(name); err == nil && len(a) == 1 && !utf8.ValidString(a[0]) && quoteArg(a[0]) == name {
+		if a, err := parseCommand(name); err == nil && len(a) == 1 && quoteArg(a[0]) == name {
 			return a[0]
 		}
 	}
