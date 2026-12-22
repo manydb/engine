@@ -3,8 +3,10 @@ package dynamodb
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
@@ -728,5 +730,19 @@ func TestFilterQuotingAndTypes(t *testing.T) {
 		if isLocalEndpoint(u) != want {
 			t.Errorf("isLocalEndpoint(%q) != %v", u, want)
 		}
+	}
+}
+
+func TestOpenReportsARefusedPortSoon(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	start := time.Now()
+	_, err = drv{}.Open(context.Background(), config.Connection{Driver: config.DynamoDB, Host: "127.0.0.1", Port: port, User: "a", Password: "b"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "refused") || time.Since(start) > 9*time.Second {
+		t.Errorf("after %s: %v", time.Since(start), err)
 	}
 }
