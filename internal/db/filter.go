@@ -66,6 +66,17 @@ func NegatedOp(op string) bool {
 	return false
 }
 
+// anyJoin joins the conditions of an Any-column filter.
+func anyJoin(op string) string {
+	if NegatedOp(op) {
+		return " AND "
+	}
+	return " OR "
+}
+
+// equalityOp: = and the operators made of it.
+func equalityOp(op string) bool { return op == "=" || op == "<>" || op == "IN" || op == "NOT IN" }
+
 func likeEscape(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
@@ -161,7 +172,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			if len(ors) == 0 {
 				return "", nil, fmt.Errorf("filter on any column needs the column list")
 			}
-			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
+			parts = append(parts, "("+strings.Join(ors, anyJoin(f.Op))+")")
 			continue
 		}
 		cond := func(col string) (string, error) { return oneCondition(d, col, f, next) }
@@ -176,7 +187,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			var ors []string
 			for _, c := range cols {
 				col := d.Quote(c)
-				if isLikeOp(f.Op) || f.Op == "=" && d.CastText != nil { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
+				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
 					col = d.CastText(col)
 				}
 				s, err := cond(col)
@@ -188,11 +199,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				}
 				ors = append(ors, s)
 			}
-			join := " OR "
-			if NegatedOp(f.Op) {
-				join = " AND "
-			}
-			parts = append(parts, "("+strings.Join(ors, join)+")")
+			parts = append(parts, "("+strings.Join(ors, anyJoin(f.Op))+")")
 			continue
 		}
 		s, err := cond(d.Quote(f.Column))
