@@ -39,6 +39,8 @@ func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 			depth--
 		case depth == 0 && (up[i] == "ORDER" || up[i] == "LIMIT" || up[i] == "OFFSET" || up[i] == "FETCH"):
 			return "", false
+		case depth == 0 && (d.Mutate && up[i] == "FORMAT" || i+2 < len(up) && up[i] == "OF" && up[i+1] == "SYSTEM" && up[i+2] == "TIME"):
+			return "", false // ClickHouse's FORMAT and CockroachDB's AS OF SYSTEM TIME only stand in the outermost statement
 		}
 	}
 	parts := Split(dialect, stmt)
