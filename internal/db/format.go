@@ -2,6 +2,8 @@ package db
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"time"
 )
 
@@ -34,6 +36,11 @@ func FormatValue(v any) string {
 			return "true"
 		}
 		return "false"
+	case float64:
+		if a := math.Abs(x); a >= 1e-6 && a < 1e21 { // 1234567.5, not 1.2345675e+06: an amount in a REAL or DOUBLE column must be readable
+			return strconv.FormatFloat(x, 'f', -1, 64)
+		}
+		return fmt.Sprint(x)
 	default:
 		return fmt.Sprint(x)
 	}
