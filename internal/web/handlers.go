@@ -354,6 +354,11 @@ func (s *Server) useDatabase(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
+	unlock, err := ss.lockDatabase()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := ss.o.Sess.UseDatabase(ctx, req.Name); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -602,7 +607,8 @@ type execRun struct {
 // done reports the tab's pin and transaction state after ran (the statements that were sent) for the response.
 func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
-	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned}
+	// USE changes the session's database: the page learns it here
+	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
 }
 
 func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit int, sess db.Session, run execRun, err error) {
@@ -706,7 +712,11 @@ const maxEditablePerBatch = 10
 // tab is the query tab that may keep a cut result open on the server ("" = none).
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
 	start := time.Now()
+	on := ss.o.Sess.CurrentDatabase()
 	res, cur, err := ss.query(r, sess, st.Text, limit, tab)
+	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
+		ss.resetCaches()
+	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
 		item.Error = err.Error()

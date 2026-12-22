@@ -41,6 +41,7 @@ type session struct {
 	once  sync.Once      // close runs once
 	live  sync.WaitGroup // in-flight handlers; close waits for them
 
+	dbMu     sync.RWMutex // held for reading while something writes to the current database, for writing while it is switched
 	mu       sync.Mutex
 	lastUsed time.Time
 	busy     int                    // handlers currently running; the reaper leaves such a session alone
@@ -263,6 +264,9 @@ func (s *Server) withSession(h sessHandler) handler {
 			ss.lastUsed = time.Now() // idle time counts from the end of a long request
 			ss.mu.Unlock()
 		}()
+		if err := ss.onDatabase(r); err != nil {
+			return nil, err
+		}
 		return h(ss, r)
 	}
 }
