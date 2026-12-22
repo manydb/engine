@@ -165,8 +165,8 @@ func TestBuildSelectOrdersByKey(t *testing.T) {
 	if sql, _, _ := BuildSelect(PG, q, nil); sql != `SELECT * FROM "shop"."items" ORDER BY "order_id", "line" LIMIT 300 OFFSET 300` {
 		t.Errorf("%s", sql)
 	}
-	q.Sort = []Sort{{Column: "total", Desc: true}} // the user's sort wins
-	if sql, _, _ := BuildSelect(PG, q, nil); sql != `SELECT * FROM "shop"."items" ORDER BY "total" DESC LIMIT 300 OFFSET 300` {
+	q.Sort = []Sort{{Column: "total", Desc: true}} // the user's sort wins, the key settles the rest
+	if sql, _, _ := BuildSelect(PG, q, nil); sql != `SELECT * FROM "shop"."items" ORDER BY "total" DESC, "order_id" DESC, "line" DESC LIMIT 300 OFFSET 300` {
 		t.Errorf("%s", sql)
 	}
 	q.Sort, q.Key = nil, nil // no key: unordered as before
@@ -547,5 +547,29 @@ func TestSplitMySQLRoutineBodies(t *testing.T) {
 	stmts, terms := SplitTerm("mysql", "$$", "a;b$$ c$$\nDELIMITER ;\nd; e")
 	if len(stmts) != 4 || !reflect.DeepEqual(terms, []string{"$$", "$$", ";", ";"}) {
 		t.Errorf("%+v %q", stmts, terms)
+	}
+}
+
+// #71: rows that sort alike need the key to have one order on every page.
+func TestBuildSelectEndsTheOrderWithTheKey(t *testing.T) {
+	q := RowQuery{ObjRef: ObjRef{Name: "t"}, Key: []string{"a", "b"}, Limit: 10}
+	for _, c := range []struct {
+		sort []Sort
+		want string
+	}{
+		{nil, `ORDER BY "a", "b" LIMIT`},
+		{[]Sort{{Column: "c"}}, `ORDER BY "c", "a", "b" LIMIT`},
+		{[]Sort{{Column: "d"}, {Column: "c", Desc: true}}, `ORDER BY "d", "c" DESC, "a" DESC, "b" DESC LIMIT`},
+		{[]Sort{{Column: "b", Desc: true}}, `ORDER BY "b" DESC, "a" DESC LIMIT`},
+		{[]Sort{{Column: "b"}, {Column: "a", Desc: true}}, `ORDER BY "b", "a" DESC LIMIT`},
+	} {
+		q.Sort = c.sort
+		if text, _, err := BuildSelect(PG, q, nil); err != nil || !strings.Contains(text, c.want) {
+			t.Errorf("%v: %s %v, want %s", c.sort, text, err, c.want)
+		}
+	}
+	q.Sort = []Sort{{Column: "c"}}
+	if text, _, _ := BuildSelect(CQL, q, nil); strings.Contains(text, `, "a"`) {
+		t.Errorf("CQL orders by clustering columns only: %s", text)
 	}
 }

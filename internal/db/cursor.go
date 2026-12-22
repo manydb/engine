@@ -58,7 +58,7 @@ func CursorStatement(dialect, stmt string) bool {
 		return false
 	}
 	up := upper(scan(dialect, stmt))
-	if len(up) == 0 || up[0] != "SELECT" && up[0] != "WITH" || hasAny(up, "INTO", "FOR", "LOCK") {
+	if len(up) == 0 || up[0] != "SELECT" && up[0] != "WITH" || hasAny(up, "INTO", "FOR", "LOCK") || ChangesSession(dialect, stmt) {
 		return false
 	}
 	switch dialect {

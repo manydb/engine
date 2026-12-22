@@ -23,7 +23,6 @@ var Dialogs = []Dialog{
 	{"Safe-mode gate with statements and password", "func (w *Workspace) gate(", "export function PlanDialog("},
 	{"Safe-mode level picker", "func (w *Workspace) pickSafeMode(", "export function SafeModeDialog("},
 	{"The server is taking too long", "taking too long", "taking too long"},
-	{"Bootstrap command failure", "Bootstrap command failed", "Bootstrap command failed"},
 	{"Import wizard", "func (w *Workspace) importWizard(", "export function ImportDialog("},
 	{"Export", "func (w *Workspace) exportAction(", "export function ExportDialog("},
 	{"Backup", "func (w *Workspace) backupAction(", "Back up database"},

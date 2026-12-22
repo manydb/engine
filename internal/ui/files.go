@@ -136,7 +136,7 @@ const maxSQLFile = 8 << 20
 
 func (a *App) openFile() tea.Cmd {
 	a.push(newForm("Open a SQL file", []formField{{Key: "path", Label: "File", Kind: fText}}, func(v map[string]string) tea.Cmd {
-		return a.openSQLFile(strings.TrimSpace(v["path"]))
+		return a.openSQLFile(homePath(strings.TrimSpace(v["path"])))
 	}))
 	return nil
 }
