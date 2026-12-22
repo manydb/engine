@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/db"
 	"manydb/internal/store"
@@ -136,4 +137,23 @@ func TestUndoRefusals(t *testing.T) {
 		undoErr(t, s, e, c.want)
 	}
 	undoOK(t, s, ok) // the mask on another column is no obstacle
+}
+
+type slowSess struct{ db.Session }
+
+func (s slowSess) Columns(ctx context.Context, _ db.ObjRef) ([]db.Column, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The log gives up on a slow server rather than hold the commit up, and the undo says so.
+func TestUndoSaysTheReadWasSlow(t *testing.T) {
+	s := open(t, nil, people, "INSERT INTO p(id,name) VALUES (1,'ann')")
+	ctx, cancel := context.WithTimeout(bg, 10*time.Millisecond)
+	defer cancel()
+	r := Before(ctx, slowSess{s}, []db.Change{change(db.Update, "p", key("id", int64(1)), key("name", "x"))}, false)
+	e := store.HistoryEntry{Database: s.CurrentDatabase(), Source: "gui", Original: r.String()}
+	if _, _, err := Undo(bg, s, e); err == nil || !strings.Contains(err.Error(), noteSlow) {
+		t.Errorf("err = %v", err)
+	}
 }
