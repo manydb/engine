@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -122,4 +124,60 @@ func TestFlowBulkUpdatePreviewEnterAndCount(t *testing.T) {
 	h.press("enter") // the preview
 	h.press("enter") // applies it, through the safe-mode gate
 	h.want("send to the server?")
+}
+
+// Migration files: the preview shows both scripts with their marks, nothing is written before saving, Esc on the save
+// form goes back to the preview, and the numbers continue from the folder.
+func TestSchemaDiffMigrationFiles(t *testing.T) {
+	dir := t.TempDir()
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.General.MigrationsDir = dir })
+	h.connect()
+	h.fake.tables = map[string][]db.Object{
+		"public": {{ObjRef: db.ObjRef{Schema: "public", Name: "old_log", Kind: db.KindTable}}},
+		"app":    {{ObjRef: db.ObjRef{Schema: "app", Name: "invoices", Kind: db.KindTable}}},
+	}
+	open := func() {
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		setField(t, h, "drops", "true")
+		setChoice(t, h, "as", asMigration)
+		h.press("enter")
+	}
+	writeTo(t, filepath.Join(dir, "0041_first.up.sql"), "-- mine", 0o644)
+	open()
+	v := h.a.overlays[len(h.a.overlays)-1].(*textViewDlg)
+	text := strings.Join(v.lines, "\n")
+	for _, want := range []string{"==== up script: 2 statements; 1 LOSES DATA, 1 NOTE ====", `-- LOSES DATA: table "old_log" goes with its rows`, "==== down script: 2 statements", "-- COMES BACK EMPTY: table \"old_log\""} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the preview lacks %q:\n%s", want, text)
+		}
+	}
+	h.press("s")
+	h.press("esc")
+	h.want("Migration files")
+	if es, _ := os.ReadDir(dir); len(es) != 1 {
+		t.Fatalf("a preview writes nothing: %v", es)
+	}
+	h.press("s")
+	setField(t, h, "name", "../Add Invoices!")
+	h.press("enter")
+	h.want("0042_add_invoices.up.sql")
+	for _, n := range []string{"0042_add_invoices.up.sql", "0042_add_invoices.down.sql"} {
+		if b, err := os.ReadFile(filepath.Join(dir, n)); err != nil || !strings.Contains(string(b), "DROP TABLE") {
+			t.Errorf("%s: %v %s", n, err, b)
+		}
+	}
+	if len(h.fake.applied) != 0 {
+		t.Error("nothing is sent to the server")
+	}
+	// drops off: the table only in FROM stays and neither script names it
+	h.press("esc")
+	h.run("schema_diff")
+	setField(t, h, "to", "app")
+	setChoice(t, h, "as", asMigration)
+	h.press("enter")
+	text = strings.Join(h.a.overlays[len(h.a.overlays)-1].(*textViewDlg).lines, "\n")
+	if strings.Contains(text, "DROP TABLE \"public\".\"old_log\"") || !strings.Contains(text, "Left alone, only in the changed schema: old_log") {
+		t.Errorf("drops off:\n%s", text)
+	}
 }

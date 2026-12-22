@@ -3,8 +3,12 @@ package web
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -99,5 +103,255 @@ func TestExecPageNotAvailableWithoutSubqueries(t *testing.T) {
 	}
 	if len(rf.execs) != n {
 		t.Fatalf("a subquery was sent: %v", rf.execs[n:])
+	}
+}
+
+// pager drives POST .../exec and .../exec/page like the query tab does.
+type pager struct {
+	*env
+	id, cursor string
+}
+
+func (p *pager) run(text, tab string) map[string]any {
+	p.t.Helper()
+	r := p.ok("POST", "/api/sessions/"+p.id+"/exec", map[string]any{"text": text, "limit": 2, "tab": tab})
+	it := r["results"].([]any)[0].(map[string]any)
+	p.cursor, _ = it["cursor"].(string)
+	return it
+}
+
+func (p *pager) page(text string, offset int) map[string]any {
+	p.t.Helper()
+	r := p.ok("POST", "/api/sessions/"+p.id+"/exec/page", map[string]any{"text": text, "limit": 2, "offset": offset, "tab": "q1", "cursor": p.cursor})
+	if it, ok := r["result"].(map[string]any); ok {
+		p.cursor, _ = it["cursor"].(string)
+	}
+	return r
+}
+
+func ids(r map[string]any) string {
+	var out []string
+	for _, row := range r["result"].(map[string]any)["cells"].([]any) {
+		out = append(out, row.([]any)[0].(string))
+	}
+	return strings.Join(out, " ")
+}
+
+func (c *fakeCursor) wait(t *testing.T) {
+	t.Helper()
+	for i := 0; !c.closed.Load(); i++ {
+		if i > 200 {
+			t.Fatal("the cursor is still open")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestExecPageReadsOnInTheCursor(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	const q = "select * from big order by id"
+	if it := p.run(q, "q1"); p.cursor == "" || it["truncated"] != true {
+		t.Fatalf("no cursor: %v", it)
+	}
+	for i, want := range []string{"3 4", "5 6", "7"} {
+		r := p.page(q, 2+2*i)
+		if ids(r) != want || r["more"] != (i < 2) || r["replace"] != nil || (p.cursor != "") != (i < 2) {
+			t.Fatalf("page %d: %v", i, r)
+		}
+	}
+	if len(cf.execs) != 1 {
+		t.Fatalf("the statement must run once: %v", cf.execs)
+	}
+	if es, _ := e.hist.List("c1", "", 10); len(es) != 1 {
+		t.Fatalf("pages are not runs: %v", es)
+	}
+}
+
+func TestExecPageRunsAgainWhenTheCursorIsGone(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	const q = "select * from big order by id"
+	p.run(q, "q1")
+	cf.curs[0].gone = "it was idle for a minute"
+	r := p.page(q, 2)
+	if r["replace"] != true || ids(r) != "1 2 3 4" || r["more"] != true || !strings.Contains(r["notice"].(string), "ran again (it was idle") {
+		t.Fatalf("%v", r)
+	}
+	if r = p.page(q, 4); r["replace"] != nil || ids(r) != "5 6" || len(cf.execs) != 2 {
+		t.Fatalf("the re-run opened no cursor: %v %v", r, cf.execs)
+	}
+	// the answer with rows 5 and 6 got lost: asking again must not hand out row 7 as row 5
+	if r = p.page(q, 4); r["replace"] != true || ids(r) != "1 2 3 4 5 6" {
+		t.Fatalf("%v", r)
+	}
+}
+
+func TestExecCursorsCloseWithTheTab(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	sp := "/api/sessions/" + p.id
+	p.run("select * from big", "")
+	if p.cursor != "" || len(cf.curs) != 0 {
+		t.Fatal("a caller without a tab cannot close a cursor, so it gets none")
+	}
+	p.run("select * from big", "q1")
+	p.run("select 1", "q1") // a new run
+	cf.curs[0].wait(t)
+	p.run("select * from big", "q1")
+	p.run("select * from big", "q2")
+	e.ok("DELETE", sp+"/cursors/q1", nil) // the tab closes
+	cf.curs[1].wait(t)
+	if cf.curs[2].closed.Load() {
+		t.Fatal("another tab's cursor closed")
+	}
+	e.ok("DELETE", sp, nil)
+	cf.curs[2].wait(t)
+}
+
+// A statement the safe mode asked about does not ask again to read on; one that never ran does.
+func TestExecPageKeepsTheGate(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	e.s.o.Conns[0].SafeMode = "alert1" // asks for reads too
+	id := e.open()
+	const q = "select * from big order by id"
+	r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": q, "limit": 2, "offset": 2, "tab": "q1"})
+	if r["supported"] != false || !strings.Contains(r["reason"].(string), "needs confirmation") || len(cf.execs) != 0 {
+		t.Fatalf("%v %v", r, cf.execs)
+	}
+	r = e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": q, "limit": 2, "tab": "q1", "confirmed": true})
+	cur := r["results"].([]any)[0].(map[string]any)["cursor"]
+	cf.curs[0].gone = "it was idle for a minute"
+	if r = e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": q, "limit": 2, "offset": 2, "tab": "q1", "cursor": cur}); ids(r) != "1 2 3 4" {
+		t.Fatalf("%v", r)
+	}
+}
+
+const editable = "select * from t1 where big"
+
+func (p *pager) more(rid string, offset int) map[string]any {
+	p.t.Helper()
+	r := p.ok("POST", "/api/sessions/"+p.id+"/exec/page", map[string]any{"text": editable, "limit": 2, "offset": offset, "tab": "q1", "cursor": p.cursor, "resultId": rid})
+	p.cursor, _ = r["result"].(map[string]any)["cursor"].(string)
+	return r
+}
+
+// plan edits the given rows, with the keys the browser shows for them.
+func (p *pager) plan(rid string, keys map[int]string) (int, map[string]any) {
+	var ups []any
+	for row, id := range keys {
+		ups = append(ups, map[string]any{"row": row, "key": map[string]string{"id": id}, "set": map[string]any{"name": "X"}})
+	}
+	return p.call("POST", "/api/sessions/"+p.id+"/plan", map[string]any{"resultId": rid, "updates": ups}, "tok")
+}
+
+func TestGrownResultStaysEditable(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	it := p.run(editable, "q1")
+	rid, _ := it["resultId"].(string)
+	if rid == "" || it["editable"] != true {
+		t.Fatalf("not editable: %v", it)
+	}
+	if code, _ := p.plan(rid, map[int]string{2: "3"}); code == 200 {
+		t.Fatal("row 3 is not loaded yet")
+	}
+	if r := p.more(rid, 2); ids(r) != "3 4" {
+		t.Fatalf("%v", r)
+	}
+	first := p.cursor
+	// the answer with rows 3 and 4 got lost: the server has them already
+	if r := p.more(rid, 2); ids(r) != "3 4" || r["more"] != true || p.cursor != first || first == "" {
+		t.Fatalf("%v", r)
+	}
+	// without a cursor the statement runs again; the rows on screen keep their numbers
+	cf.curs[0].gone = "it was not used for a minute"
+	if r := p.more(rid, 4); ids(r) != "5 6" || r["replace"] != nil || !strings.Contains(r["notice"].(string), "ran again") {
+		t.Fatalf("%v", r)
+	}
+	if r := p.more(rid, 6); ids(r) != "7" || r["more"] != false || len(cf.execs) != 2 {
+		t.Fatalf("%v %v", r, cf.execs)
+	}
+	if code, r := p.plan(rid, map[int]string{0: "1", 3: "4", 6: "7"}); code != 200 {
+		t.Fatalf("%d %v", code, r)
+	}
+	if code, _ := p.plan(rid, map[int]string{3: "3"}); code == 200 {
+		t.Fatal("a key of another row was accepted")
+	}
+}
+
+// Between the first page and the re-run row 1 was deleted and row 0 came in.
+func TestGrownResultMergesByKey(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	rid := p.run(editable, "q1")["resultId"].(string)
+	cf.curs[0].gone = "it was not used for a minute"
+	cf.rows = append([][]any{{int64(0), "new"}}, bigRows(7)[1:]...)
+	if r := p.more(rid, 2); ids(r) != "0 3 4" {
+		t.Fatalf("%v", r)
+	}
+	if r := p.more(rid, 5); ids(r) != "5 6" || len(cf.execs) != 2 { // reads on in the new cursor
+		t.Fatalf("%v %v", r, cf.execs)
+	}
+	if code, r := p.plan(rid, map[int]string{0: "1", 2: "0", 5: "5"}); code != 200 {
+		t.Fatalf("%d %v", code, r)
+	}
+}
+
+// An engine without cursors answers with subquery pages; they grow the copy as well.
+func TestGrownResultWithoutCursors(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	rid := p.run(editable, "q1")["resultId"].(string)
+	p.cursor = ""
+	cf.page = bigRows(7)[1:3] // rows moved: the page repeats row 2
+	if r := p.more(rid, 2); ids(r) != "3" || !strings.Contains(cf.execs[1], "OFFSET 2") {
+		t.Fatalf("%v %v", r, cf.execs)
+	}
+	cf.page = bigRows(2) // nothing new in it: the statement runs again
+	if r := p.more(rid, 3); ids(r) != "4 5" || !strings.Contains(r["notice"].(string), "ran again") {
+		t.Fatalf("%v %v", r, cf.execs)
+	}
+	if code, r := p.plan(rid, map[int]string{4: "5"}); code != 200 {
+		t.Fatalf("%d %v", code, r)
+	}
+}
+
+func TestExecPageRefusesAnotherResult(t *testing.T) {
+	e, _ := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	rid := p.run(editable, "q1")["resultId"].(string)
+	for _, b := range []map[string]any{{"text": "select 1", "offset": 2}, {"text": editable, "offset": 5}, {"text": editable, "offset": -1}} {
+		b["resultId"], b["limit"] = rid, 2
+		if code, r := e.call("POST", "/api/sessions/"+p.id+"/exec/page", b, "tok"); code != 400 {
+			t.Errorf("%v: %d %v", b, code, r)
+		}
+	}
+}
+
+// A result that is streamed (a high row limit) can be read on in like any other.
+func TestStreamedResultCarriesItsCursor(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	body := strings.NewReader(`{"text":"` + editable + `","limit":2,"tab":"q1"}`)
+	req, _ := http.NewRequest("POST", e.srv.URL+"/api/sessions/"+p.id+"/exec/stream", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	field := func(name string) string {
+		m := regexp.MustCompile(`"` + name + `":"(\w+)"`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("no %s in %s", name, b)
+		}
+		return string(m[1])
+	}
+	p.cursor = field("cursor")
+	if r := p.more(field("resultId"), 2); ids(r) != "3 4" || len(cf.execs) != 1 {
+		t.Fatalf("%v %v", r, cf.execs)
 	}
 }

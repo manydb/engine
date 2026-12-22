@@ -16,7 +16,7 @@ type Pinner interface {
 // doubled LIMIT: SELECT * FROM (<stmt>) AS manydb_page LIMIT n OFFSET m. It reports false for anything
 // else (several statements, a LIMIT/OFFSET/FETCH/INTO/FOR or top-level ORDER BY present, other verbs, unknown dialect);
 // the caller then falls back to the doubled limit.
-// shortcut: the subquery re-runs the statement per page (no server cursor), upgrade with Pin + a cursor.
+// shortcut: the subquery re-runs the statement per page; it serves results without an open Cursor.
 func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 	d, ok := DialectFor(dialect)
 	if !ok || limit <= 0 || offset < 0 || !IsReadOnly(dialect, stmt) {

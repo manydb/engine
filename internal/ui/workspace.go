@@ -271,11 +271,17 @@ func (w *Workspace) asyncCancel(tab int, f func(ctx context.Context, sess db.Ses
 func (w *Workspace) handle(m wsMsg) tea.Cmd {
 	if _, apply := m.msg.(applyDoneMsg); !apply && m.gen != w.gen {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
-			if qd.pinned != nil {
-				go qd.pinned.Close()
-			}
+			qd.drop()
 			for _, t := range w.tabs {
 				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == qd.batch {
+					return q.Cancel()
+				}
+			}
+		}
+		if pd, ok := m.msg.(pageDoneMsg); ok {
+			pd.drop()
+			for _, t := range w.tabs {
+				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == pd.batch {
 					return q.Cancel()
 				}
 			}
@@ -293,8 +299,8 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 			return t.Handle(m.msg)
 		}
 	}
-	if qd, ok := m.msg.(queryDoneMsg); ok && qd.pinned != nil {
-		go qd.pinned.Close()
+	if d, ok := m.msg.(interface{ drop() }); ok {
+		d.drop()
 	}
 	return nil // tab closed meanwhile
 }
@@ -798,7 +804,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		return w.exportAction()
 	case "import":
 		return w.importAction()
-	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log", "schedules", "audit_log", "notebook",
+	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log", "schedules", "audit_log", "notebook", "publish_notebook", "shared_folders",
 		"close_pane", "assistant_new", "assistant_clear", "assistant_history":
 		return w.toolsAction(name)
 	default:
@@ -1054,6 +1060,7 @@ func (w *Workspace) openAnything() tea.Cmd {
 		{"User management", "users"}, {"ER diagram", "diagram"}, {"Metrics board", "metrics"}, {"Backup", "backup"}, {"Restore", "restore"},
 		{"AI assistant", "assistant"}, {"MCP activity", "mcp_log"}, {"Run a plugin", "plugins"},
 		{"Scheduled queries", "schedules"}, {"Audit log", "audit_log"}, {"Save a notebook report", "notebook"},
+		{"Publish this notebook to a shared folder", "publish_notebook"}, {"Shared folders: pull and push", "shared_folders"},
 		{"Cancel running queries", "cancel_queries"}, {"Close other tabs", "close_other_tabs"}, {"Close tabs to the right", "close_tabs_right"},
 		{"Close all tabs", "close_all_tabs"}, {"Pin connection to this tab", "pin_connection"}, {"Schema diff", "schema_diff"}, {"Data diff", "data_diff"}, {"Fake data", "fake_rows"}, {"Connection details", "connection_details"}, {"Item overview", "item_overview"}, {"Rename tab", "rename_tab"}, {"Clear console", "clear_console"},
 		{"Open a SQL file", "open_file"}, {"Open a recent file", "open_recent"}, {"Settings", "settings"}, {"Close other connections", "close_other_connections"},

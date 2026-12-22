@@ -28,30 +28,36 @@ type keychainEntry struct {
 }
 
 func readKeychain(ctx context.Context, c Connection) (keychainEntry, error) {
+	var e keychainEntry
+	s, err := keychainGet(ctx, keychainService, c.Keychain)
+	if errors.Is(err, keyring.ErrNotFound) {
+		return e, fmt.Errorf("the password of %q is not in this machine's keychain: edit the connection and type it again", c.Name)
+	}
+	if err != nil {
+		return e, fmt.Errorf("keychain for %q: %w", c.Name, err)
+	}
+	if err := json.Unmarshal([]byte(s), &e); err != nil {
+		return e, fmt.Errorf("the keychain entry of %q is not one manydb wrote", c.Name)
+	}
+	return e, nil
+}
+
+// keychainGet reads one entry. The store may show an unlock prompt: the caller's deadline still holds.
+func keychainGet(ctx context.Context, service, entry string) (string, error) {
 	type result struct {
 		s   string
 		err error
 	}
 	ch := make(chan result, 1)
-	go func() { // the store may show an unlock prompt: the caller's deadline still holds
-		s, err := keyring.Get(keychainService, c.Keychain)
+	go func() {
+		s, err := keyring.Get(service, entry)
 		ch <- result{s, err}
 	}()
-	var e keychainEntry
 	select {
 	case <-ctx.Done():
-		return e, fmt.Errorf("keychain for %q: %w", c.Name, ctx.Err())
+		return "", ctx.Err()
 	case r := <-ch:
-		if errors.Is(r.err, keyring.ErrNotFound) {
-			return e, fmt.Errorf("the password of %q is not in this machine's keychain: edit the connection and type it again", c.Name)
-		}
-		if r.err != nil {
-			return e, fmt.Errorf("keychain for %q: %w", c.Name, r.err)
-		}
-		if err := json.Unmarshal([]byte(r.s), &e); err != nil {
-			return e, fmt.Errorf("the keychain entry of %q is not one manydb wrote", c.Name)
-		}
-		return e, nil
+		return r.s, r.err
 	}
 }
 

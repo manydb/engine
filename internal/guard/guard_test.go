@@ -500,3 +500,61 @@ func TestExecStillMasksWithAudit(t *testing.T) {
 		t.Errorf("%+v %v", es, st.execs)
 	}
 }
+
+// cursorStub answers the first row and keeps the second one open.
+type cursorStub struct {
+	*stub
+	closed int
+}
+
+func (s *cursorStub) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	r, err := s.Exec(ctx, stmt, limit)
+	return r, s, err
+}
+func (s *cursorStub) Next(context.Context, int) (*db.Result, error) { return s.clone(), s.err }
+func (s *cursorStub) Close() error                                  { s.closed++; return nil }
+
+func TestCursorPagesAreMaskedAndLogged(t *testing.T) {
+	log := &Log{Path: filepath.Join(t.TempDir(), "audit.log")}
+	st := &cursorStub{stub: pgStub()}
+	st.res = people()
+	s, err := Wrap(st, config.Connection{Name: "c", Mask: []string{"email", "users.api_token"}}, Options{Audit: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, cur, err := db.ExecCursor(ctx, s, "SELECT * FROM users", 2)
+	if err != nil || cur == nil || res.Rows[0][1] != Masked {
+		t.Fatalf("%v %v", res, err)
+	}
+	for range 2 {
+		if res, err = cur.Next(ctx, 2); err != nil || res.Rows[0][1] != Masked || res.Rows[0][3] != Masked || res.Rows[0][2] != "Ann" {
+			t.Fatalf("a later page: %v %v", res, err)
+		}
+	}
+	b, _ := os.ReadFile(log.Path)
+	if strings.Count(string(b), `"action":"exec"`) != 1 || strings.Count(string(b), `"action":"fetch"`) != 2 || strings.Contains(string(b), "ann@x.io") {
+		t.Errorf("audit log:\n%s", b)
+	}
+	// rows that cannot be logged are not shown, and the cursor does not stay open
+	log.Path = t.TempDir()
+	if _, err := cur.Next(ctx, 2); err == nil || st.closed != 1 {
+		t.Errorf("%v, closed %d", err, st.closed)
+	}
+	if _, cur, err := db.ExecCursor(ctx, s, "SELECT * FROM users", 2); err == nil || cur != nil || st.closed != 2 {
+		t.Errorf("%v %v, closed %d", cur, err, st.closed)
+	}
+}
+
+func TestCursorRefusedAndMissing(t *testing.T) {
+	st := &cursorStub{stub: pgStub()}
+	s, _ := Wrap(st, config.Connection{Name: "c", ReadOnly: true}, Options{})
+	if _, cur, err := db.ExecCursor(ctx, s, "DELETE FROM users", 2); err == nil || cur != nil || len(st.execs) != 0 {
+		t.Errorf("a write reached a read-only connection: %v", st.execs)
+	}
+	plain := pgStub()
+	plain.res = people()
+	s, _ = Wrap(plain, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	if res, cur, err := db.ExecCursor(ctx, s, "SELECT * FROM users", 2); err != nil || cur != nil || res.Rows[0][1] != Masked {
+		t.Errorf("a driver without cursors: %v %v", cur, err)
+	}
+}

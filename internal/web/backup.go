@@ -194,6 +194,9 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		j.kind, j.title, j.path = "restore", "Restore "+filepath.Base(req.File), ""
 	}
 	info["job"] = ss.startJob(j, func(ctx context.Context) error {
+		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
+			db.YieldCursors(db.CursorServer(ss.conn))
+		}
 		err := backup.Run(ctx, cmd, func(line string) {
 			j.mu.Lock()
 			defer j.mu.Unlock()

@@ -42,7 +42,7 @@ func schemaFields(c config.Config) []schemaField {
 }
 
 // pathSettings are the settings the browser may not change: they point the server at files or folders.
-var pathSettings = []string{"queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key"}
+var pathSettings = []string{"general.migrations_dir", "queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key"}
 
 const commentsWarning = "comments in config.toml were not kept"
 
@@ -169,6 +169,18 @@ func (s *Server) settings(r *http.Request) (any, error) {
 		t := &c.MCP.Tokens[i]
 		blank(&t.Value)
 		t.Name, t.Scope, t.Connections = "token", "", nil
+	}
+	c.AlertTargets = append([]config.AlertTarget(nil), c.AlertTargets...)
+	for i := range c.AlertTargets { // a webhook URL is a secret of its own
+		t := &c.AlertTargets[i]
+		blank(&t.URL)
+		blank(&t.URLCmd)
+		blank(&t.Password)
+		blank(&t.PasswordCmd)
+	}
+	c.Schedules = append([]config.Schedule(nil), c.Schedules...)
+	for i := range c.Schedules {
+		blank(&c.Schedules[i].Notify) // a script often has the webhook URL in it
 	}
 	c.Keys = nil // raw TOML primitives; the key bindings are on the help screen
 	var b bytes.Buffer

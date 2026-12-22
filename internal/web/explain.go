@@ -1,8 +1,11 @@
 package web
 
 import (
-	"manydb/internal/db"
+	"context"
 	"net/http"
+
+	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 // explain plans (never runs) one statement: ExplainStatement is plan-only, so no safe-mode gate is
@@ -53,5 +56,15 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	for i, n := range nodes {
 		out[i] = nodeJSON{n.Depth, n.Label, n.Cost, n.Rows}
 	}
-	return map[string]any{"statement": stmt, "nodes": out}, nil
+	resp := map[string]any{"statement": stmt, "nodes": out}
+	if tools.SuggestsIndexes(ss.conn.Driver) {
+		sctx, stop := context.WithTimeout(ctx, tools.SuggestTimeout)
+		defer stop()
+		l, err := tools.SuggestIndexes(sctx, ss.o.Sess, ss.conn.Driver, st[0].Text, res)
+		if err != nil { // the plan is still worth showing
+			resp["suggestError"] = err.Error()
+		}
+		resp["suggestions"], resp["indexNote"], resp["noSuggestion"] = append([]tools.IndexSuggestion{}, l...), tools.IndexNote(ss.conn.Driver), tools.NoSuggestion
+	}
+	return resp, nil
 }

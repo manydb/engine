@@ -74,10 +74,10 @@ func changelog(w io.Writer) {
 	fmt.Fprintln(w, releasesURL)
 }
 
-var secretLine = regexp.MustCompile(`(?i)^(\s*(?:[\w.-]*(?:password|passcode|api_key|secret|token)[\w.-]*|value)\s*=\s*)(.+)$`)
+var secretLine = regexp.MustCompile(`(?i)^(\s*(?:[\w.-]*(?:password|passcode|api_key|secret|token)[\w.-]*|value|url|notify)\s*=\s*)(.+)$`)
 
 var (
-	secretKey = regexp.MustCompile(`(?i)(password|passcode|api_key|secret|token|^value$)`)
+	secretKey = regexp.MustCompile(`(?i)(password|passcode|api_key|secret|token|^value$|^url$|^notify$)`) // url: a webhook's; notify: a command that often has one in it
 	urlUser   = regexp.MustCompile(`(://[^:/@\s]*):[^@\s]*@`)
 )
 
@@ -256,6 +256,39 @@ func versionsKnown(a, b string) bool {
 	_, ok1 := versionNums(a)
 	_, ok2 := versionNums(b)
 	return ok1 && ok2
+}
+
+// setAlertSecret implements -set-alert-secret: the webhook URL or SMTP password of an [[alert_target]] goes from the
+// terminal (or a pipe) into the OS keychain.
+func setAlertSecret(w io.Writer, in *os.File, cfgPath, name string) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(cfg.AlertTargets, func(t config.AlertTarget) bool { return t.Name == name })
+	if i < 0 {
+		return fmt.Errorf("no [[alert_target]] named %q in %s", name, cfgPath)
+	}
+	t := cfg.AlertTargets[i]
+	var b []byte
+	if fd := in.Fd(); term.IsTerminal(fd) {
+		fmt.Fprintf(os.Stderr, "%s of %s: ", t.SecretName(), name)
+		b, err = term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+	} else {
+		b, err = io.ReadAll(io.LimitReader(in, 64<<10))
+	}
+	if err != nil {
+		return err
+	}
+	if err := t.StoreSecret(strings.TrimRight(string(b), "\r\n")); err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "Saved in the keychain.\n")
+	if !t.Keychain {
+		fmt.Fprintf(w, "Add keychain = true to that [[alert_target]] (and remove the secret from it).\n")
+	}
+	return nil
 }
 
 // setPasscode implements -set-passcode: reads the passcode twice without echo and prints the config lines.
