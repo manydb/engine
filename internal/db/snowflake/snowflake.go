@@ -143,9 +143,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 		return nil, fmt.Errorf("connection %q: Snowflake's SQL API takes no password login: put a programmatic access token (or OAuth token) in the password field, or set ssl_key to a key-pair private key", c.Name)
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if dial != nil {
-		tr.DialContext = dial
-	}
+	dial.Use(tr)
 	cl.hc = &http.Client{Transport: tr, Timeout: 10 * time.Minute}
 	database, schema := c.Database, c.Options["schema"]
 	cl.database, cl.schema = func() string { return database }, func() string { return schema }

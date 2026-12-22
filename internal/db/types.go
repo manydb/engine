@@ -6,6 +6,7 @@ package db
 import (
 	"context"
 	"net"
+	"net/http"
 	"time"
 
 	"manydb/internal/config"
@@ -13,6 +14,14 @@ import (
 
 // DialFunc lets drivers connect through an SSH tunnel. Nil means net.Dialer.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// Use makes an HTTP transport connect through d. The proxy of the environment (HTTP_PROXY) is left out then: the
+// tunnel is the connection's own way to the server.
+func (d DialFunc) Use(tr *http.Transport) {
+	if d != nil {
+		tr.DialContext, tr.Proxy = d, nil
+	}
+}
 
 // Driver opens sessions. conn.Password is already resolved (password_cmd run by the caller).
 type Driver interface {
