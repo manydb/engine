@@ -571,7 +571,7 @@ func TestInlineAndFirstWord(t *testing.T) {
 	}
 	for in, want := range map[string]bool{"SELECT 1": true, "with a as (select 1) select * from a": true, "INSERT INTO t VALUES (1) RETURNING id": true, "UPDATE t SET a = 1": false,
 		"INSERT INTO t OUTPUT inserted.id VALUES (1)": true, "PRAGMA table_info(t)": true, "SHOW TABLES": true, "delete from t": false, "": false, "VALUES (1)": true} {
-		if got := RowStatement(in); got != want {
+		if got := RowStatement("mssql", in); got != want {
 			t.Errorf("RowStatement(%q) = %v", in, got)
 		}
 	}

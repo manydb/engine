@@ -687,3 +687,53 @@ func TestSQLImportKeepsDelimiterAcrossChunks(t *testing.T) {
 		}
 	}
 }
+
+// typed is a fake whose table has the given columns.
+type typed struct {
+	fake
+	cols []db.Column
+}
+
+func (f *typed) Columns(context.Context, db.ObjRef) ([]db.Column, error) { return f.cols, nil }
+
+// #83, #87: text is turned into what the target column takes, and only when it is the export's spelling of it.
+func TestValuesFitTheTargetColumn(t *testing.T) {
+	cols := []db.Column{{Name: "b", Type: "varbinary(9)"}, {Name: "n", Type: "decimal(10,2)"}, {Name: "s", Type: "varchar(9) COLLATE binary"}}
+	run := func(dialect, decimal, row string) string {
+		f := &typed{fake: fake{dialect: dialect}, cols: cols}
+		if err := Run(context.Background(), f, strings.NewReader("b;n;s\n"+row+"\n"), Options{Source: "csv", Header: true, Table: tbl, CSV: config.CSV{Delimiter: ";", Decimal: decimal}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, kv := range f.plans[0][0].Set {
+			out = append(out, fmt.Sprintf("%T:%s", kv.Val, db.FormatValue(kv.Val)))
+		}
+		return strings.Join(out, " ")
+	}
+	for _, c := range []struct{ dialect, decimal, row, want string }{
+		{"mysql", ",", `\x00ff;-1,50;\x00ff`, `[]uint8:\x00ff string:-1.50 string:\x00ff`},
+		{"mysql", ",", `\x;1.50;1,5`, `[]uint8:\x string:1.50 string:1,5`},               // a file written before the separator was honoured
+		{"mysql", ",", `\xzz;1,2,3;a`, `string:\xzz string:1,2,3 string:a`},              // not ours: the server decides
+		{"mysql", ".", `plain;1,5;a`, `string:plain string:1,5 string:a`},                // no separator set
+		{"postgres", ",", `\x00ff;1,5;\x00ff`, `string:\x00ff string:1.5 string:\x00ff`}, // bytea reads \x itself
+	} {
+		if got := run(c.dialect, c.decimal, c.row); got != c.want {
+			t.Errorf("%s %q %s:\n got %s\nwant %s", c.dialect, c.decimal, c.row, got, c.want)
+		}
+	}
+}
+
+// #75: a file that carries a computed column still loads, and always-identity values are kept.
+func TestGeneratedColumnsAreSkipped(t *testing.T) {
+	f := &typed{fake: fake{dialect: "postgres"}, cols: []db.Column{{Name: "id", PK: true}, {Name: "n", Extra: "GENERATED ALWAYS AS IDENTITY"}, {Name: "v"}, {Name: "g", Extra: "GENERATED ALWAYS AS (v) STORED"}}}
+	o := Options{Source: "csv", Header: true, Table: tbl, OnConflict: "update"}
+	if err := Run(context.Background(), f, strings.NewReader("id,n,v,g\n1,2,a,a\n"), o, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.applied[0][0].Text; !strings.HasPrefix(got, `INSERT INTO "t" ("id", "n", "v") OVERRIDING SYSTEM VALUE VALUES (`) || !strings.HasSuffix(got, `DO UPDATE SET "v" = EXCLUDED."v"`) {
+		t.Error(got)
+	}
+	if err := Run(context.Background(), f, strings.NewReader("g\na\n"), Options{Source: "csv", Header: true, Table: tbl}, nil); err == nil || !strings.Contains(err.Error(), "computes") {
+		t.Errorf("only a computed column: %v", err)
+	}
+}

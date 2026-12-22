@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"manydb/internal/db"
@@ -45,24 +46,26 @@ func (r *recExec) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandT
 	return pgconn.CommandTag{}, nil
 }
 
+func (r *recExec) QueryRow(context.Context, string, ...any) pgx.Row { panic("no row check planned") }
+
 func TestPinnedApplyOwnsTransaction(t *testing.T) {
 	stmts := []db.Statement{{Text: "UPDATE a"}, {Text: "UPDATE b"}, {Text: "UPDATE c"}}
 	r := &recExec{}
-	if err := applyOn(context.Background(), r, true, stmts); err != nil {
+	if err := (&session{}).applyOn(context.Background(), r, true, stmts); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(r.ran, "|"); got != "BEGIN|UPDATE a|UPDATE b|UPDATE c|COMMIT" {
 		t.Errorf("order: %s", got)
 	}
 	r = &recExec{failOn: "UPDATE b"}
-	if err := applyOn(context.Background(), r, true, stmts); err == nil {
+	if err := (&session{}).applyOn(context.Background(), r, true, stmts); err == nil {
 		t.Fatal("no error")
 	}
 	if got := strings.Join(r.ran, "|"); got != "BEGIN|UPDATE a|UPDATE b|ROLLBACK" {
 		t.Errorf("failure order: %s", got)
 	}
 	r = &recExec{} // the pin already holds a transaction: join it
-	applyOn(context.Background(), r, false, stmts)
+	(&session{}).applyOn(context.Background(), r, false, stmts)
 	if got := strings.Join(r.ran, "|"); got != "UPDATE a|UPDATE b|UPDATE c" {
 		t.Errorf("joined: %s", got)
 	}

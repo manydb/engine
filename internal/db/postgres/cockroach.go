@@ -604,7 +604,11 @@ func (s *session) crdbClone(ref db.ObjRef, qn, newName string, withData bool) ([
 			stmt("ALTER SEQUENCE "+sq+" OWNED BY "+nq+"."+ident(c[0])))
 	}
 	if withData {
-		out = append(out, stmt("INSERT INTO "+nq+" OVERRIDING SYSTEM VALUE SELECT * FROM "+qn))
+		ins, err := s.copyRows(ref, qn, nq)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, stmt(ins))
 		for _, c := range seqs {
 			sq := qname(ref.Schema, newName+"_"+c[0]+"_seq")
 			out = append(out, stmt(fmt.Sprintf("SELECT setval(%s, coalesce(max(%s), 1), max(%s) IS NOT NULL) FROM %s", lit(sq), ident(c[0]), ident(c[0]), nq)))

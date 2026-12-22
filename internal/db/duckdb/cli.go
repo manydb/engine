@@ -76,7 +76,7 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	if err != nil {
 		return nil, err
 	}
-	if !sqlbase.RowStatement(text) {
+	if !sqlbase.RowStatement("duckdb", text) {
 		if _, err := c.run(ctx, one(text)); err != nil {
 			return nil, err
 		}

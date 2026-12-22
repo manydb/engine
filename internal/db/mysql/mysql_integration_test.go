@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -804,5 +805,123 @@ func TestIntegrationEditRoutinesAndTriggers(t *testing.T) {
 	}
 	if err := s.db().QueryRow("SELECT COUNT(*) FROM information_schema.routines WHERE ROUTINE_NAME LIKE '%\\_\\_manydb\\_new'").Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d temporary routines left (%v)", left, err)
+	}
+}
+
+func save(s db.Session, ch ...db.Change) error {
+	st, err := s.Plan(ch)
+	if err != nil {
+		return err
+	}
+	return s.Apply(context.Background(), st)
+}
+
+// #61: a write with RETURNING (MariaDB), or a procedure that answers before it writes, is completed when only the first rows are shown.
+func TestIntegrationCutWriteIsCompleted(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	fill := "INSERT INTO " + name + " SELECT x.n * 1000 + y.n * 10 + z.n, REPEAT('x', 200) FROM " + digits(100) + " x, " + digits(100) + " y, " + digits(3) + " z"
+	exec(t, s, "CREATE TABLE "+name+" (id int, pad char(200))")
+	exec(t, s, fill)
+	if s.maria {
+		r, err := s.Exec(context.Background(), "DELETE FROM "+name+" RETURNING *", 300)
+		if err != nil || len(r.Rows) != 300 || !r.Truncated {
+			t.Fatalf("%v", err)
+		}
+		if n := exec(t, s, "SELECT count(*) FROM "+name).Rows[0][0]; n != int64(0) {
+			t.Errorf("%v rows are still there", n)
+		}
+		exec(t, s, fill)
+	}
+	exec(t, s, "CREATE PROCEDURE "+name+"_p() BEGIN SELECT * FROM "+name+"; DELETE FROM "+name+"; END")
+	t.Cleanup(func() { s.db().Exec("DROP PROCEDURE " + name + "_p") })
+	if _, err := s.Exec(context.Background(), "CALL "+name+"_p()", 300); err != nil {
+		t.Fatal(err)
+	}
+	if n := exec(t, s, "SELECT count(*) FROM "+name).Rows[0][0]; n != int64(0) {
+		t.Errorf("after the procedure %v rows are still there", n)
+	}
+}
+
+// digits is a derived table with the numbers 0 to n-1.
+func digits(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("SELECT %d AS n", i)
+	}
+	return "(" + strings.Join(parts, " UNION ALL ") + ")"
+}
+
+// #64: a save of a row that is gone fails and leaves nothing behind. MySQL counts changed rows, not found ones, so
+// saving the same value must still pass.
+func TestIntegrationSaveOfMissingRowFails(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, v varchar(20), up int, FOREIGN KEY (up) REFERENCES "+name+"(id) ON DELETE CASCADE)")
+	exec(t, s, "INSERT INTO "+name+" VALUES (1, 'a', NULL), (2, 'b', NULL), (3, 'c', 2)")
+	upd := func(id int64, v string) db.Change {
+		return db.Change{Kind: db.Update, ObjRef: ref(name), Key: []db.KeyVal{{Col: "id", Val: id}}, Set: []db.KeyVal{{Col: "v", Val: v}}}
+	}
+	del := func(id int64) db.Change {
+		return db.Change{Kind: db.Delete, ObjRef: ref(name), Key: []db.KeyVal{{Col: "id", Val: id}}}
+	}
+	pin, err := s.Pin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	for _, x := range []db.Session{s, pin} {
+		if err := save(x, upd(1, "a")); err != nil {
+			t.Errorf("same value: %v", err)
+		}
+		for _, ch := range []db.Change{upd(99, "x"), del(99)} {
+			if err := save(x, ch); !errors.Is(err, db.ErrRowGone) {
+				t.Errorf("%+v: %v", ch, err)
+			}
+		}
+	}
+	if err := save(s, upd(1, "changed"), upd(99, "x")); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("%v", err)
+	}
+	if v := exec(t, s, "SELECT v FROM "+name+" WHERE id = 1").Rows[0][0]; v != "a" {
+		t.Errorf("the failed save left %v", v)
+	}
+	// the transaction's snapshot still shows a row that someone else deleted since
+	if _, err := pin.Exec(context.Background(), "START TRANSACTION WITH CONSISTENT SNAPSHOT", 0); err != nil {
+		t.Fatal(err)
+	}
+	exec(t, s, "INSERT INTO "+name+" VALUES (5, 'e', NULL)")
+	pin.Exec(context.Background(), "COMMIT", 0)
+	pin.Exec(context.Background(), "SET innodb_snapshot_isolation = OFF", 0) // MariaDB answers such an UPDATE with an error of its own; MySQL has no such setting
+	pin.Exec(context.Background(), "START TRANSACTION WITH CONSISTENT SNAPSHOT", 0)
+	exec(t, s, "DELETE FROM "+name+" WHERE id = 5")
+	if err := save(pin, upd(5, "x")); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("row deleted behind the snapshot: %v", err)
+	}
+	pin.Exec(context.Background(), "ROLLBACK", 0)
+	if err := save(s, del(2), del(3)); err != nil {
+		t.Errorf("the cascade was faster: %v", err)
+	}
+}
+
+// #69: MySQL reads the text '6' for a BIT column as the character code 54.
+func TestIntegrationBitValues(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, b8 bit(8), b1 bit(1), v varchar(9))")
+	if err := save(s, db.Change{Kind: db.Insert, ObjRef: ref(name), Set: []db.KeyVal{{Col: "id", Val: "1"}, {Col: "b8", Val: "6"}, {Col: "b1", Val: "1"}, {Col: "v", Val: "6"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := exec(t, s, "SELECT b8, b1, v FROM "+name).Rows[0]; r[0] != uint64(6) || r[1] != uint64(1) || r[2] != "6" {
+		t.Errorf("stored %v", r)
+	}
+	if err := save(s, db.Change{Kind: db.Update, ObjRef: ref(name), Key: []db.KeyVal{{Col: "b8", Val: uint64(6)}}, Set: []db.KeyVal{{Col: "b1", Val: "false"}, {Col: "b8", Val: "b'101'"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := exec(t, s, "SELECT b8, b1 FROM "+name).Rows[0]; r[0] != uint64(5) || r[1] != uint64(0) {
+		t.Errorf("stored %v", r)
+	}
+	if err := save(s, db.Change{Kind: db.Update, ObjRef: ref(name), Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "b8", Val: "abc"}}}); err == nil {
+		t.Error("abc is no BIT value")
 	}
 }
