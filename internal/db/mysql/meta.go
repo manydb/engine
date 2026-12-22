@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -116,6 +117,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 	}
 	defer rows.Close()
 	var out []db.Column
+	spatial := false
 	var binDefs map[string]string // MariaDB binary defaults, which information_schema mangles
 	for rows.Next() {
 		var name, typ, nullable, extra, key, dataType, comment, tableType string
@@ -144,9 +146,40 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 		if coll.Valid { // part of the type so it stays right after it, where generated columns need it
 			c.Type += " COLLATE " + coll.String
 		}
+		spatial = spatial || slices.Contains(spatialTypes, dataType)
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if spatial && !s.maria {
+		s.addSRID(ctx, ref, out)
+	}
+	return out, nil
+}
+
+var spatialTypes = []string{"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"}
+
+// addSRID puts a spatial column's SRID into its Extra, or a MODIFY would drop it. Asked on its own: servers before
+// MySQL 8 have no SRS_ID, and no SRID on a column either.
+func (s *session) addSRID(ctx context.Context, ref db.ObjRef, cols []db.Column) {
+	rows, err := s.db().QueryContext(ctx, "SELECT COLUMN_NAME, SRS_ID FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND SRS_ID IS NOT NULL", s.schemaOf(ref), ref.Name)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var id int64
+		if rows.Scan(&name, &id) != nil {
+			return
+		}
+		for i := range cols {
+			if cols[i].Name == name {
+				cols[i].Extra = strings.TrimSpace(fmt.Sprintf("%s SRID %d", cols[i].Extra, id))
+			}
+		}
+	}
 }
 
 // binaryDefaults reads DEFAULT literals of binary columns from SHOW CREATE TABLE with binary results:

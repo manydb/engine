@@ -1015,3 +1015,92 @@ func TestIntegrationColumnsLeaveNoSetting(t *testing.T) {
 		}
 	}
 }
+
+// #71: every row is on exactly one page, whatever the sorted column repeats.
+func TestIntegrationSortedPagesShowEveryRowOnce(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, kind int, pad char(100))")
+	exec(t, s, "INSERT INTO "+name+" SELECT x.n * 100 + y.n, (x.n * 7 + y.n) % 3, 'x' FROM "+digits(50)+" x, "+digits(100)+" y")
+	seen := map[any]int{}
+	for off := 0; off < 5000; off += 300 {
+		r, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref(name), Sort: []db.Sort{{Column: "kind"}}, Limit: 300, Offset: off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range r.Rows {
+			seen[row[0]]++
+		}
+	}
+	twice := 0
+	for _, n := range seen {
+		if n > 1 {
+			twice++
+		}
+	}
+	if len(seen) != 5000 || twice > 0 {
+		t.Errorf("%d rows shown, %d of them more than once, want 5000 and 0", len(seen), twice)
+	}
+}
+
+// #77: a date without a day or month is shown as it is stored, not as another date.
+func TestIntegrationPartialDates(t *testing.T) {
+	s := open(t, "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'")
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, d date, dt datetime(3), ts timestamp(6) NULL, dt0 datetime)")
+	exec(t, s, "INSERT INTO "+name+" VALUES (1, '2024-05-00', '2024-00-00 01:02:03', '2024-05-06 07:08:09.123456', '0000-00-00'), (2, '2024-05-06', '2024-05-06 07:08:09.120', NULL, '2024-05-06'), (3, '2024-02-31', NULL, NULL, NULL)")
+	day := time.Date(2024, 5, 6, 0, 0, 0, 0, time.UTC)
+	at := func(ns int) time.Time { return time.Date(2024, 5, 6, 7, 8, 9, ns, time.UTC) }
+	want := [][]any{{int64(1), "2024-05-00", "2024-00-00 01:02:03.000", at(123456000), "0000-00-00 00:00:00"}, {int64(2), day, at(120e6), nil, day}, {int64(3), "2024-02-31", nil, nil, nil}}
+	rows, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range [][][]any{rows.Rows, exec(t, s, "SELECT * FROM "+name+" ORDER BY id").Rows} {
+		if fmt.Sprint(r) != fmt.Sprint(want) {
+			t.Errorf("read %d:\n got %v\nwant %v", i, r, want)
+		}
+	}
+	for _, r := range rows.Rows { // each value finds its row again as a key
+		if err := save(s, db.Change{Kind: db.Update, ObjRef: ref(name), Key: []db.KeyVal{{Col: "id", Val: r[0]}, {Col: "d", Val: r[1]}}, Set: []db.KeyVal{{Col: "dt0", Val: "2020-01-01"}}}); err != nil {
+			t.Errorf("key %v: %v", r[1], err)
+		}
+	}
+}
+
+// #96: MODIFY keeps the SRID of a spatial column.
+func TestIntegrationModifyKeepsSRID(t *testing.T) {
+	s := open(t)
+	if s.maria {
+		t.Skip("MariaDB has REF_SYSTEM_ID instead, which it does not list")
+	}
+	name := tempTable(t, s)
+	ctx := context.Background()
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, p point NOT NULL SRID 4326 COMMENT 'it''s', g geometry SRID 0, plain point, gen point GENERATED ALWAYS AS (p) STORED SRID 4326)")
+	load := func() []db.Column {
+		cols, err := s.Columns(ctx, ref(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cols
+	}
+	old := load()
+	if !strings.Contains(old[1].Extra, "SRID 4326") || old[2].Extra != "SRID 0" || old[3].Extra != "" || !strings.Contains(old[4].Extra, "SRID 4326") {
+		t.Errorf("%+v", old)
+	}
+	nw := append([]db.Column(nil), old...)
+	nw[1].Nullable, nw[2].Name, nw[4].Name = true, "g2", "gen2"
+	st, err := s.PlanTable(&db.TableDef{Name: name, Columns: old, PrimaryKey: []string{"id"}}, &db.TableDef{Name: name, Columns: nw, PrimaryKey: []string{"id"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if ddl, _ := s.DDL(ctx, ref(name)); strings.Count(ddl, "SRID 4326") != 2 || strings.Count(ddl, "SRID 0") != 1 {
+		t.Errorf("%s", ddl)
+	}
+	if got := load(); !got[1].Nullable || got[2].Name != "g2" {
+		t.Errorf("%+v", got)
+	}
+}
