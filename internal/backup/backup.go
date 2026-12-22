@@ -510,6 +510,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if m := c.SSLMode; m != "" {
 			env = append(env, "PGSSLMODE="+strings.Replace(m, "verify-identity", "verify-full", 1))
 		}
+		for _, f := range [][2]string{{"PGSSLROOTCERT=", c.SSLCA}, {"PGSSLCERT=", c.SSLCert}, {"PGSSLKEY=", c.SSLKey}} {
+			if f[1] != "" {
+				env = append(env, f[0]+f[1])
+			}
+		}
 		conn := []string{"-h", c.Host, "-p", o.port(), "-U", c.User}
 		scope := map[bool][]string{true: {"-a"}, false: nil}[o.DataOnly]
 		if o.SchemaOnly {

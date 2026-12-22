@@ -98,13 +98,39 @@ func DataDiff(from, to *db.Result, pk []string) []db.Change {
 }
 
 // DataDiffChecked is DataDiff that fails when two rows of a side share a key (identical rows when keyless),
-// because they would collapse into one and their changes would be missed.
-func DataDiffChecked(from, to *db.Result, pk []string) ([]db.Change, error) {
+// because they would collapse into one and their changes would be missed. cols are the columns of the table the
+// changes are written to: what its server computes is not written.
+func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) ([]db.Change, error) {
 	out, dup := dataDiff(from, to, pk)
 	if dup {
 		return nil, errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
 	}
-	return out, nil
+	return writable(out, dialect, cols), nil
+}
+
+// writable drops what the server refuses to be told: generated columns and SQL Server's rowversion everywhere, and
+// always-identity columns in an update; an insert keeps those (Change.KeepIdentity). An update left empty goes.
+func writable(changes []db.Change, dialect string, cols []db.Column) []db.Change {
+	computed, identity := map[string]bool{}, map[string]bool{}
+	for _, c := range cols {
+		computed[c.Name] = c.Generated() || dialect == "mssql" && (strings.EqualFold(c.Type, "timestamp") || strings.EqualFold(c.Type, "rowversion"))
+		identity[c.Name] = c.AlwaysIdentity()
+	}
+	out := changes[:0]
+	for _, c := range changes {
+		var set []db.KeyVal
+		for _, kv := range c.Set {
+			if computed[kv.Col] || identity[kv.Col] && c.Kind == db.Update {
+				continue
+			}
+			c.KeepIdentity = c.KeepIdentity || identity[kv.Col]
+			set = append(set, kv)
+		}
+		if c.Set = set; c.Kind != db.Update || len(set) > 0 {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {

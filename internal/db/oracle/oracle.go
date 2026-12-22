@@ -214,6 +214,13 @@ func normalize(v any, typ string) any {
 		if typ == "NUMBER" && x == float64(int64(x)) && x < 9e15 && x > -9e15 {
 			return int64(x)
 		}
+	case time.Time: // text with the offset, which a time.Time is shown without; the session's NLS format reads it back
+		if strings.HasPrefix(strings.ToUpper(typ), "TIMESTAMPTZ") {
+			if x.Nanosecond()%1000 != 0 {
+				return x.Format("2006-01-02 15:04:05.000000000 -07:00")
+			}
+			return x.Format("2006-01-02 15:04:05.000000 -07:00")
+		}
 	}
 	return sqlbase.Widen(v)
 }

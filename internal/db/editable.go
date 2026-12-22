@@ -172,7 +172,10 @@ func plainColumn(it []sqlTok) bool {
 // lexSelect splits SQL into words, quoted identifiers, string literals and single punctuation bytes, dropping
 // comments and a trailing ';'. ok is false on an unterminated quote or a second statement.
 // On MySQL/MariaDB a "double quoted" token is a string (default sql_mode), not an identifier.
-func lexSelect(s, dialect string) (toks []sqlTok, ok bool) {
+func lexSelect(s, dialect string) (toks []sqlTok, ok bool) { return lexQuery(s, dialect, false) }
+
+// lexQuery is lexSelect that can also read [name] as a quoted identifier (SQL Server).
+func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 	dqString := dialect == "mysql" || dialect == "mariadb"
 	i, n := 0, len(s)
 	for i < n {
@@ -198,6 +201,22 @@ func lexSelect(s, dialect string) (toks []sqlTok, ok bool) {
 			body := strings.ReplaceAll(s[i+1:j-1], string(c)+string(c), string(c))
 			toks = append(toks, sqlTok{s: body, quoted: true, str: c == '\'' || c == '"' && dqString})
 			i = j
+		case c == '[' && brackets:
+			var name strings.Builder
+			for i++; ; i++ {
+				if i >= n {
+					return nil, false
+				}
+				if s[i] == ']' {
+					if i+1 >= n || s[i+1] != ']' {
+						break
+					}
+					i++
+				}
+				name.WriteByte(s[i])
+			}
+			toks = append(toks, sqlTok{s: name.String(), quoted: true})
+			i++
 		case c == ';':
 			if strings.TrimSpace(strings.TrimLeft(s[i:], "; \t\r\n")) != "" {
 				return nil, false

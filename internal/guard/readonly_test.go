@@ -11,13 +11,13 @@ import (
 
 // read_only holds in the session every front end shares, for each engine whose driver does not refuse writes itself.
 func TestReadOnlyRefusesWritesWhereTheDriverDoesNot(t *testing.T) {
-	for _, c := range []struct{ driver, dialect, write, read, boot string }{
-		{config.ClickHouse, "clickhouse", "ALTER TABLE t DELETE WHERE 1", "SELECT 1", "SET max_threads = 1"},
-		{config.Cassandra, "cql", "DELETE FROM t WHERE id = 1", "SELECT * FROM t", "USE ks"},
-		{config.DynamoDB, "partiql", "DELETE FROM t WHERE id = 1", "SELECT * FROM t", ""},
-		{config.Redis, "redis", "SET k v", "GET k", "CLIENT SETNAME x"},
-		{config.Mongo, "mongo", "db.t.deleteMany({})", "db.t.find({})", ""},
-		{"a-new-driver", "postgres", "DELETE FROM t", "SELECT 1", "SET x = 1"},
+	for _, c := range []struct{ driver, dialect, write, read string }{
+		{config.ClickHouse, "clickhouse", "ALTER TABLE t DELETE WHERE 1", "SELECT 1"},
+		{config.Cassandra, "cql", "DELETE FROM t WHERE id = 1", "SELECT * FROM t"},
+		{config.DynamoDB, "partiql", "DELETE FROM t WHERE id = 1", "SELECT * FROM t"},
+		{config.Redis, "redis", "SET k v", "GET k"},
+		{config.Mongo, "mongo", "db.t.deleteMany({})", "db.t.find({})"},
+		{"a-new-driver", "postgres", "DELETE FROM t", "SELECT 1"},
 	} {
 		t.Run(c.driver, func(t *testing.T) {
 			st := &stub{caps: db.Capabilities{Dialect: c.dialect}}
@@ -48,16 +48,42 @@ func TestReadOnlyRefusesWritesWhereTheDriverDoesNot(t *testing.T) {
 			if _, err := s.Exec(ctx, c.read, 0); err != nil {
 				t.Errorf("read: %v", err)
 			}
-			if c.boot != "" {
-				if _, err := s.Exec(Bootstrap(ctx), c.boot, 0); err != nil {
-					t.Errorf("bootstrap: %v", err)
-				}
-				want = append(want, c.boot)
-			}
 			if !slices.Equal(st.execs, want) {
 				t.Errorf("sent %v, want %v", st.execs, want)
 			}
 		})
+	}
+}
+
+// The driver runs the bootstrap statements while it opens the connection, out of the guard's sight: they are logged when the
+// session is wrapped, and a log that cannot be written refuses the connection before it opens.
+func TestBootstrapIsAudited(t *testing.T) {
+	conn := config.Connection{Name: "c", Driver: config.SQLite, Bootstrap: []string{"INSERT INTO t VALUES (1)", "SET x = 1"}}
+	log := Open(filepath.Join(t.TempDir(), "audit.log"))
+	st := &stub{}
+	if err := log.ReadyFor(conn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Wrap(st, conn, Options{Audit: log, UI: "tui"}); err != nil {
+		t.Fatal(err)
+	}
+	es, err := Read(log.Path, "", 0)
+	if err != nil || len(es) != 2 || es[0].Statement != conn.Bootstrap[0] || !es[0].OK || es[0].UI != "tui" || len(st.execs) != 0 {
+		t.Fatalf("%+v, %v, ran %v", es, err, st.execs)
+	}
+	dir := Open(t.TempDir()) // a folder cannot be written as a log
+	if err := dir.ReadyFor(conn); err == nil {
+		t.Error("an unwritable log must refuse the connection")
+	}
+	if _, err := Wrap(st, conn, Options{Audit: dir}); err == nil {
+		t.Error("a log that fails later must refuse the session")
+	}
+	conn.Bootstrap = nil
+	if err := dir.ReadyFor(conn); err != nil {
+		t.Errorf("nothing to log: %v", err)
+	}
+	if err := (*Log)(nil).ReadyFor(config.Connection{Bootstrap: []string{"x"}}); err != nil {
+		t.Errorf("auditing is off: %v", err)
 	}
 }
 

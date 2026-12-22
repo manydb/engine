@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 
 	"manydb/internal/config"
+	_ "manydb/internal/db/sqlite"
 )
 
 func TestConnectIsGuardedAndCancellable(t *testing.T) {
@@ -21,13 +24,49 @@ func TestConnectIsGuardedAndCancellable(t *testing.T) {
 	}
 }
 
-func TestM3BootstrapRunsAfterConnect(t *testing.T) {
-	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.Bootstrap = []string{"SET search_path = app", "boom"} })
+// The driver runs the bootstrap statements while it opens the connection. The terminal lists them in the console and does
+// not run them again: an INSERT would insert twice and an ATTACH would fail.
+func TestBootstrapRunsOnce(t *testing.T) {
+	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.Bootstrap = []string{"SET search_path = app"} })
 	h.press("enter")
-	if len(h.fake.execs) != 2 || h.fake.execs[0] != "SET search_path = app" {
-		t.Fatalf("execs %v", h.fake.execs)
+	if len(h.fake.execs) != 0 {
+		t.Fatalf("the terminal ran %v itself", h.fake.execs)
 	}
-	h.want("Bootstrap command failed") // the failing one is shown...
-	h.press("esc")
-	h.want("customers") // ...and the workspace still loaded
+	h.want("customers")
+	if n := len(h.a.ws().console.Lines()); n != 1 {
+		t.Fatalf("%d console lines, want the bootstrap statement", n)
+	}
+	h.a.Update(reconnectedMsg{ws: h.a.ws().id, o: &Opened{Sess: h.fake}})
+	if len(h.fake.execs) != 0 || len(h.a.ws().console.Lines()) != 2 {
+		t.Fatalf("after a reconnect: ran %v, %d console lines", h.fake.execs, len(h.a.ws().console.Lines()))
+	}
+}
+
+// A real connection: one row per open, and a statement that works only once does not report a failure.
+func TestBootstrapOnSQLite(t *testing.T) {
+	dir := t.TempDir()
+	c := config.Connection{Name: "lite", Driver: config.SQLite, Database: filepath.Join(dir, "a.db"), Bootstrap: []string{
+		"CREATE TABLE IF NOT EXISTS boots (id INTEGER PRIMARY KEY)", "INSERT INTO boots DEFAULT VALUES", "ATTACH DATABASE '" + filepath.Join(dir, "b.db") + "' AS other"}}
+	open := func() *harness {
+		h := newHarness(t, func(conn *config.Connection, _ *config.Config) { *conn = c })
+		o, err := DefaultConnect(context.Background(), c) // before the key press: the harness does not wait for a slow open
+		h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return o, err }
+		h.press("enter")
+		return h
+	}
+	h := open()
+	h.wantNot("failed")
+	res, err := h.a.ws().sess.Exec(context.Background(), "SELECT count(*) FROM boots", 1)
+	if err != nil || res.Rows[0][0] != int64(1) {
+		t.Fatalf("rows %v, %v: the bootstrap must run once", res, err)
+	}
+	h.a.ws().o.Close()
+
+	c.Bootstrap = []string{"NOT SQL"} // refused, and said once
+	h = open()
+	h.want("Connection failed")
+	h.want("bootstrap (NOT SQL)")
+	if h.a.ws() != nil {
+		t.Fatal("a failing bootstrap statement must refuse the connection")
+	}
 }

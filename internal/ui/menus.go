@@ -14,6 +14,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/menus"
+	"manydb/internal/querybuild"
 	"manydb/internal/store"
 )
 
@@ -74,6 +75,7 @@ func capsMap(c db.Capabilities) map[string]bool {
 			out[v.Type().Field(i).Name] = v.Field(i).Bool()
 		}
 	}
+	out["QueryBuilder"] = querybuild.Supported(c.Dialect)
 	return out
 }
 
@@ -162,6 +164,8 @@ func (s *sidebar) objectAction(act string, r sbRow) tea.Cmd {
 		return s.addToGroup(ref)
 	case "group_remove":
 		return s.leaveGroup(r)
+	case "query_builder":
+		return w.openBuilder(&ref)
 	case "diagram":
 		return w.diagramAction(ref.Name)
 	case "set_color":

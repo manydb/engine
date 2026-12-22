@@ -5,6 +5,7 @@ package guard
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -105,6 +106,18 @@ func (l *Log) Write(e Entry) error {
 		return err
 	}
 	return f.Close()
+}
+
+// ReadyFor refuses a connection whose bootstrap statements could not be logged: the driver runs them while it opens
+// the connection, so the check comes before that. A nil log (auditing is off) allows everything.
+func (l *Log) ReadyFor(c config.Connection) error {
+	if l == nil || len(c.Bootstrap) == 0 {
+		return nil
+	}
+	if _, err := l.probe(); err != nil {
+		return fmt.Errorf("audit log %s cannot be written, so the bootstrap statements were not run: %w", l.Path, err)
+	}
+	return nil
 }
 
 // probe checks that the log can be appended to, creating it when missing.

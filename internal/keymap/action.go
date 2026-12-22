@@ -55,6 +55,7 @@ var defaults = []def{
 	{"new_session", "n", Global, "new session (connection, then database)"},
 	{"open_database", "k", Global, "open database"},
 	{"new_query_tab", "e", Global, "new SQL editor tab"},
+	{"query_builder", "Q", Global, "query builder"},
 	{"new_tab", "t", Global, "new tab"},
 	{"close_tab", "w", Global, "close tab"},
 	{"next_tab", "]", Global, "next tab"},
