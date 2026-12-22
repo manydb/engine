@@ -207,7 +207,8 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize}
+var opts = sqlbase.SQLOptions{Normalize: normalize, Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)",
+	Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
 func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
 	pool, err := openPool(ctx, c, dial, c.Database)

@@ -129,7 +129,8 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if !memory {
 		name = filepath.Base(path)
 	}
-	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize}), "SQLite "+version, name, ""), nil
+	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize,
+		Savepoint: &sqlbase.Savepoint{Set: "SAVEPOINT manydb_batch", Release: "RELEASE manydb_batch", Rollback: "ROLLBACK TO manydb_batch; RELEASE manydb_batch"}}), "SQLite "+version, name, ""), nil
 }
 
 // normalize: the driver parses DATE / DATETIME / TIMESTAMP columns into time.Time; a DATE goes back to its text.

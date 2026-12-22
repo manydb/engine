@@ -27,6 +27,8 @@ type SQLOptions struct {
 	ReturnsRows func(stmt string) bool
 	// Arg converts one bound value for the driver (after ConvertArg). Nil = as is.
 	Arg func(v any) any
+	// Savepoint joins a batch to the transaction open on a pinned connection. Nil = the engine has none to join.
+	Savepoint *Savepoint
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -203,19 +205,15 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 		}
 		return len(stmts), nil
 	}
-	var tx *sql.Tx
-	var err error
-	if b.pinned {
-		tx, err = b.conn.BeginTx(ctx, nil)
-	} else {
-		tx, err = b.DB.BeginTx(ctx, nil)
-	}
+	tx, err := b.begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
 	}
 	for i, st := range stmts {
 		if _, err := tx.ExecContext(ctx, st.Text, b.args(st.Args)...); err != nil {
-			tx.Rollback()
+			if rerr := tx.Rollback(); rerr != nil && b.pinned && b.Opts.Savepoint != nil {
+				err = fmt.Errorf("%w (the transaction open on this connection is lost, with what it did before: %v)", err, rerr)
+			}
 			return i, err
 		}
 	}

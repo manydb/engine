@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -637,6 +638,53 @@ func TestPinnedTransaction(t *testing.T) {
 	}
 	if n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "nokey"}}, false); err != nil || n.N != 3 {
 		t.Errorf("after closing the pin: %d %v", n.N, err)
+	}
+}
+
+// Staged edits sent from a tab with an open transaction join it; a batch that fails takes only itself back.
+func TestApplyInsideTransaction(t *testing.T) {
+	s, _ := open(t, nil)
+	tx, err := s.(db.Pinner).Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	run := func(q string) *db.Result {
+		t.Helper()
+		r, err := tx.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	ids := func() string { return fmt.Sprint(run("SELECT id FROM pinned ORDER BY id").Rows) }
+	ins := func(ids ...string) (out []db.Statement) {
+		for _, id := range ids {
+			out = append(out, db.Statement{Text: "INSERT INTO pinned VALUES (" + id + ")"})
+		}
+		return out
+	}
+	run("CREATE TABLE pinned (id INTEGER PRIMARY KEY)")
+	run("BEGIN")
+	run("INSERT INTO pinned VALUES (1)")
+	if err := tx.Apply(ctx, ins("2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Apply(ctx, ins("3", "3")); err == nil || ids() != "[[1] [2]]" {
+		t.Errorf("after a failed batch: %v %s", err, ids())
+	}
+	run("ROLLBACK")
+	if ids() != "[]" {
+		t.Errorf("after ROLLBACK: %s", ids())
+	}
+	if err := tx.Apply(ctx, ins("4")); err != nil { // no transaction open: the batch is one of its own
+		t.Fatal(err)
+	}
+	if err := tx.Apply(ctx, ins("5", "5")); err == nil {
+		t.Error("a duplicate key was accepted")
+	}
+	if n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "pinned"}}, false); err != nil || n.N != 1 {
+		t.Errorf("committed %d %v, want 1", n.N, err)
 	}
 }
 

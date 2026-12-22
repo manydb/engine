@@ -563,16 +563,18 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			return err
 		}
 	}
-	// shortcut: only the PostgreSQL and MySQL drivers join an open transaction in Apply. The others start one of their
-	// own there and would fail inside this one (SQLite, SQL Server), so for them each batch is a transaction.
 	// the transaction opens before the CREATE, so a failure in the data takes the new table with it
-	if (dialect == "postgres" || mysqlish) && sess.Caps().Transactions {
+	begin := map[string]string{"postgres": "BEGIN", "mysql": "BEGIN", "sqlite": "BEGIN", "mssql": "BEGIN TRANSACTION"}[dialect]
+	if mysqlish {
+		begin = "BEGIN"
+	}
+	if begin != "" && sess.Caps().Transactions { // elsewhere (Oracle) Apply does not join an open transaction
 		if pn, ok := sess.(db.Pinner); ok {
 			pin, perr := pn.Pin(ctx)
 			if perr != nil {
 				return perr
 			}
-			if _, berr := pin.Exec(ctx, "BEGIN", 0); berr != nil {
+			if _, berr := pin.Exec(ctx, begin, 0); berr != nil {
 				pin.Close()
 				return fmt.Errorf("begin: %w", berr)
 			}
@@ -638,7 +640,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if len(changes) == 0 {
 			return nil
 		}
-		stmts, err := sess.Plan(changes)
+		stmts, err := ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
 		if err != nil {
 			return err
 		}
