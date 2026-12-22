@@ -170,6 +170,18 @@ func (s *Server) settings(r *http.Request) (any, error) {
 		blank(&t.Value)
 		t.Name, t.Scope, t.Connections = "token", "", nil
 	}
+	c.AlertTargets = append([]config.AlertTarget(nil), c.AlertTargets...)
+	for i := range c.AlertTargets { // a webhook URL is a secret of its own
+		t := &c.AlertTargets[i]
+		blank(&t.URL)
+		blank(&t.URLCmd)
+		blank(&t.Password)
+		blank(&t.PasswordCmd)
+	}
+	c.Schedules = append([]config.Schedule(nil), c.Schedules...)
+	for i := range c.Schedules {
+		blank(&c.Schedules[i].Notify) // a script often has the webhook URL in it
+	}
 	c.Keys = nil // raw TOML primitives; the key bindings are on the help screen
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(c); err != nil {
