@@ -1176,7 +1176,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 		}
 		cell := th.Accent.Inherit(bg).Bold(true).Render(mark) + txt.Render(fit(c.Text, tw)+"  ") + th.Dim.Inherit(bg).Render(padLeft(c.Kind, kw)+" ")
 		line := out[y+i]
-		out[y+i] = ansi.Truncate(line, x, "") + ansi.Truncate(cell, w, "") + ansi.TruncateLeft(line, x+w, "")
+		out[y+i] = splice(line, fit(cell, w), x, w)
 	}
 }
 

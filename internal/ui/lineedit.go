@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -97,6 +98,19 @@ func (l *lineEdit) View(w int, th Theme, focused bool) string {
 	shown := l.r
 	if l.Secret {
 		shown = []rune(strings.Repeat("•", len(l.r)))
+	}
+	if slices.ContainsFunc(shown, isControl) { // one mark per character, so the cursor stays in step
+		shown = slices.Clone(shown)
+		for i, r := range shown {
+			switch m := []rune(mark(r)); {
+			case r == '\n' || r == '\r':
+				shown[i] = '⏎'
+			case isControl(r) && len(m) == 1:
+				shown[i] = m[0]
+			case isControl(r):
+				shown[i] = '·'
+			}
+		}
 	}
 	if w < 2 {
 		return ""

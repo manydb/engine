@@ -11,7 +11,7 @@ func TestM13DiagramAddForeignKeyPlansAndPreviews(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
 	h.prefix("d")
-	h.want("a: add FK")
+	h.want("a  add FK")
 	h.press("a")
 	h.want("Add foreign key")
 	setChoice(t, h, "table", "orders")

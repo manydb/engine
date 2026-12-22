@@ -269,7 +269,26 @@ func (w *Workspace) consoleRows() int {
 // tabAt maps x (relative to the frame's left edge) on group g's tab bar to an index into w.tabs, -1 for none.
 func (w *Workspace) tabAt(x, g int) int {
 	pos := 3 // "╭─" and the space before the title
-	for _, l := range w.tabLabels(g) {
+	_, _, _, W, _ := w.layout(w.a.w, w.a.bodyH())
+	active := w.cur
+	if w.panes.split {
+		if lw := splitLeftW(W); g == 0 {
+			W = lw
+		} else {
+			W -= lw + 1
+		}
+		if g != w.panes.pane {
+			active = w.indexByID(w.panes.otherID)
+		}
+	}
+	if active >= 0 && active < len(w.tabs) {
+		if b, ok := w.tabs[active].(interface{ Busy() bool }); ok && b.Busy() { // paneFrame's " ⠋ loading…"
+			W -= 11
+		}
+	}
+	labels, before, _ := w.shownTabs(g, active, W-6)
+	pos += 2 * boolInt(before)
+	for _, l := range labels {
 		if x >= pos && x < pos+width(l.text) {
 			return l.idx
 		}
@@ -341,14 +360,15 @@ func (t *queryTab) clickResults(x, y int, double bool) tea.Cmd {
 		return nil
 	}
 	if y == 0 {
-		pos := 0
-		for i, r := range t.res {
-			w := width(r.title) + 2 + 2*boolInt(r.isErr) + 2*boolInt(r.pinned) // as resultsView draws the label
-			if x >= pos && x < pos+w {
+		ws := t.resWidths()
+		from, to := tabWindow(ws, t.rc, t.resBarW)
+		pos := 2 * boolInt(from > 0)
+		for i := from; i < to; i++ {
+			if x >= pos && x < pos+ws[i] {
 				t.rc = i
 				break
 			}
-			pos += w + 1
+			pos += ws[i] + 1
 		}
 		return nil
 	}

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -67,13 +68,28 @@ func (t Theme) backdrop(s string) string {
 	return strings.Join(lines, "\n")
 }
 
+// clipBox takes lines out of a dialog taller than the screen, so its keys and its last edge stay in view: the blank
+// lines first, then the content above the keys, with a line that says how many.
+func clipBox(lines []string, H int) []string {
+	for i := len(lines) - 2; i > 0 && len(lines) > H; i-- {
+		if strings.Trim(ansi.Strip(lines[i]), "│ ") == "" {
+			lines = slices.Delete(lines, i, i+1)
+		}
+	}
+	if cut := len(lines) - H + 1; cut > 1 && H > 4 { // never silently: the lines can be the SQL to approve
+		at, w := len(lines)-2-cut, width(lines[0])
+		lines = slices.Replace(lines, at, at+cut, "│ "+fit(fmt.Sprintf("… %d lines do not fit", cut), w-4)+" │")
+	}
+	return lines
+}
+
 // composite draws box centered over base (both multi-line, base is W x H).
 func composite(base, over string, W, H int) string {
 	bl := strings.Split(base, "\n")
 	for len(bl) < H {
 		bl = append(bl, "")
 	}
-	ol := strings.Split(over, "\n")
+	ol := clipBox(strings.Split(over, "\n"), H)
 	ow := 0
 	for _, l := range ol {
 		ow = max(ow, width(l))
@@ -83,11 +99,7 @@ func composite(base, over string, W, H int) string {
 		if y+i >= len(bl) {
 			break
 		}
-		row := bl[y+i]
-		if pad := W - width(row); pad > 0 {
-			row += strings.Repeat(" ", pad)
-		}
-		bl[y+i] = ansi.Truncate(row, x, "") + l + strings.Repeat(" ", max(0, ow-width(l))) + ansi.TruncateLeft(row, x+ow, "")
+		bl[y+i] = splice(fit(bl[y+i], W), l+strings.Repeat(" ", max(0, ow-width(l))), x, ow)
 	}
 	return strings.Join(bl[:H], "\n")
 }
@@ -171,10 +183,18 @@ func (d *confirmDlg) View(th Theme, maxW, maxH int) string {
 		body = append(body, "")
 	}
 	body = append(body, padLeft(btns, w-4))
-	if d.danger {
-		return boxEdge(th, th.Err, "⚠ "+oneLine(visible(d.title)), body, hint, w)
+	title := oneLine(visible(d.title))
+	if width(title) > w-8 { // too long for the edge: the question goes in the box, whole
+		var q []string
+		for _, l := range wordWrap(title, w-4) {
+			q = append(q, th.Bold.Render(l))
+		}
+		body, title = append(append(q, ""), body...), label
 	}
-	return box(th, oneLine(visible(d.title)), body, hint, w)
+	if d.danger {
+		return boxEdge(th, th.Err, "⚠ "+title, body, hint, w)
+	}
+	return box(th, title, body, hint, w)
 }
 
 // sqlish reports whether a confirm line is a statement rather than prose: it starts with a SQL
@@ -421,9 +441,12 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 func (f *formDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 76)
 	lw := 0
-	for _, fl := range f.fields {
-		lw = max(lw, width(fl.Label))
+	for _, fl := range f.fields { // one long label must not take the room of the values beside the others
+		if n := width(fl.Label); n <= w/2-6 || fl.Kind == fText || fl.Kind == fSecret {
+			lw = max(lw, n)
+		}
 	}
+	lw = min(lw, max(8, w/2))
 	var rows []string
 	focusRow := 0
 	for i, fl := range f.fields {
@@ -446,11 +469,12 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			}
 			continue
 		}
-		mark, label := "  ", th.Dim.Render(fit(fl.Label, lw))
+		lcol := clamp(width(fl.Label), lw, w-4-4-12)
+		mark, label := "  ", th.Dim.Render(fit(fl.Label, lcol))
 		if i == f.idx {
-			mark, label = th.Accent.Render("▸ "), th.Accent.Bold(true).Render(fit(fl.Label, lw))
+			mark, label = th.Accent.Render("▸ "), th.Accent.Bold(true).Render(fit(fl.Label, lcol))
 		}
-		vw := w - 4 - lw - 4
+		vw := w - 4 - lcol - 4
 		var val string
 		switch fl.Kind {
 		case fText, fSecret:
@@ -481,7 +505,15 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 				val = th.Accent.Render("‹ ") + shown + th.Accent.Render(" ›")
 			}
 		case fLabel:
-			val = th.Dim.Render(fl.Value)
+			text := fl.Value
+			if ls := wordWrap(text, vw); !sqlish(text) && len(ls) > 1 {
+				for _, l := range ls[:len(ls)-1] {
+					rows = append(rows, mark+label+"  "+th.Dim.Render(l))
+					mark, label = "  ", strings.Repeat(" ", lcol)
+				}
+				text = ls[len(ls)-1]
+			}
+			val = th.Dim.Render(text)
 			if sqlish(fl.Value) { // the statement a password prompt guards
 				v := ansi.Truncate(fl.Value, vw, "…")
 				val = highlight(th, v, lexLines("postgres", []string{v})[0])
@@ -499,7 +531,10 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 	end := min(len(rows), f.top+vis)
 	body := rows[f.top:end]
 	if f.err != "" {
-		body = append(body, "", th.Err.Render("✗ "+f.err))
+		body = append(body, "")
+		for _, l := range wordWrap("✗ "+marks(f.err), w-4) {
+			body = append(body, th.Err.Render(l))
+		}
 	}
 	title, secrets, inputs, toggles := f.title, 0, 0, 0
 	for _, fl := range f.fields {
