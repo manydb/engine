@@ -129,9 +129,54 @@ func (ss *session) usePin(tab string) (sess db.Session, release func(), err erro
 	return sess, func() { count(-1) }, nil
 }
 
+// saveOn is the session the edits of a query tab's result are planned and sent on, as in the terminal: the tab's own
+// connection while it has one, so that they join its open transaction, else the pool.
+func (ss *session) saveOn(tab string) (db.Session, func(), error) {
+	if err := ss.lostTx(tab); err != nil {
+		return nil, nil, err
+	}
+	ss.pinMu.Lock()
+	if ss.pins[tab] == nil {
+		tab = ""
+	}
+	ss.pinMu.Unlock()
+	sess, release, err := ss.usePin(tab)
+	if err == nil && tab != "" && ss.otherNames(tab, sess) {
+		release()
+		return nil, nil, bad("%v", db.ErrOtherNames)
+	}
+	return sess, release, err
+}
+
+// atomic is whether a batch that fails on sess leaves nothing behind. A MySQL pin runs it without a BEGIN of its own,
+// which would commit the user's transaction.
+func (ss *session) atomic(sess db.Session) bool {
+	return ss.o.Sess.Caps().Transactions && !(sess != ss.o.Sess && ss.o.Sess.Caps().Dialect == "mysql")
+}
+
+// otherNames is whether a table name may mean another table on the tab's connection than on the pool.
+func (ss *session) otherNames(tab string, pin db.Session) bool {
+	ss.pinMu.Lock()
+	moved := ss.pinTx[tab].moved
+	ss.pinMu.Unlock()
+	return moved || !db.SameNames(pin, ss.o.Sess)
+}
+
+// moved notes that a statement changed what names mean on the tab's connection (db.MovesNames).
+func (ss *session) moved(tab string) {
+	ss.pinMu.Lock()
+	defer ss.pinMu.Unlock()
+	if ss.pinTx == nil {
+		ss.pinTx = map[string]pinState{}
+	}
+	st := ss.pinTx[tab]
+	st.moved = true
+	ss.pinTx[tab] = st
+}
+
 // pinState: auto = BEGIN pinned the tab (the pin is released again at COMMIT / ROLLBACK); tx = a transaction is
-// open, guessed from the statements for drivers that cannot say (db.TxReporter).
-type pinState struct{ auto, tx bool }
+// open, guessed from the statements for drivers that cannot say (db.TxReporter); moved = see otherNames.
+type pinState struct{ auto, tx, moved bool }
 
 // autoPin gives an unpinned tab its own connection when the batch opens a transaction, so that it carries over to the
 // tab's next run instead of autocommitting on another pooled connection, or when its statements build on each other

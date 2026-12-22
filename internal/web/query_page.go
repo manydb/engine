@@ -98,7 +98,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
 	if c == nil {
-		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, req.Tab)
+		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin})
 		if item.Error != "" {
 			return nil, bad("%s", item.Error)
 		}

@@ -78,6 +78,7 @@ type queryTab struct {
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
+	moved    bool              // a statement changed what table names mean on pin (db.MovesNames)
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
 	file     string            // the .sql file this tab was opened from (open_file), "" = none
 	fileText string            // the file's text as last read or written: the tab is modified when the editor differs
@@ -483,7 +484,7 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 			go m.pinned.Close()
 			return nil
 		}
-		t.pin, t.autoPin, t.inTx = m.pinned, true, false
+		t.pin, t.autoPin, t.inTx, t.moved = m.pinned, true, false, false
 		if db.TxVerb(t.ws.caps.Dialect, m.stmt.Text) == 1 {
 			cmd = t.ws.a.say("This tab now keeps one connection until COMMIT or ROLLBACK")
 		}
@@ -492,6 +493,7 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 		guess := t.inTx
 		if m.err == nil {
 			guess = db.TxAfter(t.ws.caps.Dialect, guess, []string{m.stmt.Text})
+			t.moved = t.moved || db.MovesNames(t.ws.caps.Dialect, m.stmt.Text)
 		}
 		t.inTx = db.InTx(t.pin, guess)
 	}

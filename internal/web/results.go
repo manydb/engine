@@ -17,10 +17,9 @@ type tableInfo struct {
 // editableResult marks out editable when stmt is a plain single-table SELECT on a table with a primary key
 // whose columns are all in the select list (db.EditableSelect + the pk check). The result is cached like a
 // table page, so /plan works on it with the same resultId and row numbers.
-func (ss *session) editableResult(ctx context.Context, run db.Session, stmt string, res *db.Result, out *resultJSON) {
+func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt string, res *db.Result, out *resultJSON) {
 	sess := ss.o.Sess
-	// a statement that ran on a pinned connection may see temp tables or another database: not editable
-	if !res.HasRows || ss.conn.ReadOnly || run != sess {
+	if !res.HasRows || ss.conn.ReadOnly || run != sess && ss.otherNames(tab, run) {
 		return
 	}
 	schema, name, ok := db.EditableSelect(stmt, sess.Caps().Dialect)
@@ -66,7 +65,7 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, stmt stri
 	}
 	*out = toJSON(res, cols)
 	out.Editable = true
-	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt})
+	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt, tab: tab})
 	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk}
 }
 
