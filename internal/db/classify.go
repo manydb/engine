@@ -373,7 +373,7 @@ var tsqlWriteWords = map[string]bool{}
 
 func init() {
 	for _, w := range strings.Fields(`INTO INSERT UPDATE DELETE MERGE EXEC EXECUTE CREATE ALTER DROP TRUNCATE GRANT REVOKE DENY BACKUP
-		RESTORE WRITETEXT UPDATETEXT DBCC KILL SHUTDOWN RECONFIGURE CHECKPOINT SET SETUSER REVERT USE BEGIN COMMIT ROLLBACK SAVE`) {
+		RESTORE WRITETEXT UPDATETEXT BULK ADD TRIGGER WAITFOR OPEN CLOSE DBCC KILL SHUTDOWN RECONFIGURE CHECKPOINT SET SETUSER REVERT USE BEGIN COMMIT ROLLBACK SAVE`) {
 		tsqlWriteWords[w] = true
 	}
 }
@@ -382,14 +382,32 @@ func init() {
 // "SELECT * FROM t" and a DELETE on the next line are one text. All these words are reserved: a column or alias of that
 // name must be quoted, which scan has already set apart.
 func tsqlWrite(up []string) bool {
+	at := func(i int) string {
+		if i >= 0 && i < len(up) {
+			return up[i]
+		}
+		return ""
+	}
 	for i, w := range up {
+		switch w { // Service Broker and sequences: these words are not reserved, so their neighbours decide
+		case "CONVERSATION":
+			h := at(i + 1)
+			if h == "GROUP" && at(i-1) == "GET" || at(i-1) == "ON" && at(i-2) == "SEND" || (at(i-1) == "END" || at(i-1) == "MOVE") && (h == "'" || strings.HasPrefix(h, "@")) {
+				return true
+			}
+		case "RECEIVE":
+			if at(i-1) == ";" {
+				return true
+			}
+		case "VALUE": // NEXT VALUE FOR takes a number out of the sequence
+			if at(i-1) == "NEXT" && at(i+1) == "FOR" {
+				return true
+			}
+		}
 		if !tsqlWriteWords[w] {
 			continue
 		}
-		next := ""
-		if i+1 < len(up) {
-			next = up[i+1]
-		}
+		next := at(i + 1)
 		if w == "MERGE" && (next == "JOIN" || next == "UNION") || w == "USE" && (next == "HINT" || next == "PLAN") { // query hints
 			continue
 		}
