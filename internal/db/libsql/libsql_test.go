@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -341,6 +342,38 @@ func TestApplyIsAtomic(t *testing.T) {
 		if _, err := sess.Exec(ctx, q, 0); err == nil || !strings.Contains(err.Error(), "transaction") {
 			t.Errorf("%s: %v", q, err)
 		}
+	}
+}
+
+// A save of a row that someone else deleted is an error and takes the rest of the batch back with it.
+func TestRowGone(t *testing.T) {
+	s := newServer(t, "", "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", "INSERT INTO t VALUES (1,'a'),(2,'b')")
+	sess := open(t, s, nil)
+	ch := func(kind db.ChangeKind, id int64, v string) db.Change {
+		c := db.Change{Kind: kind, ObjRef: db.ObjRef{Name: "t", Kind: db.KindTable}, Key: []db.KeyVal{{Col: "id", Val: id}}}
+		if kind == db.Update {
+			c.Set = []db.KeyVal{{Col: "v", Val: v}}
+		}
+		return c
+	}
+	apply := func(c ...db.Change) error {
+		t.Helper()
+		st, err := sess.Plan(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sess.Apply(ctx, st)
+	}
+	for _, gone := range []db.Change{ch(db.Update, 9, "x"), ch(db.Delete, 9, "")} {
+		if err := apply(ch(db.Update, 1, "lost"), gone); !errors.Is(err, db.ErrRowGone) || !strings.Contains(err.Error(), "statement 2") {
+			t.Errorf("%v", err)
+		}
+	}
+	if res, _ := sess.Exec(ctx, "SELECT v FROM t WHERE id = 1", 0); res.Rows[0][0] != "a" {
+		t.Errorf("the batch was not rolled back: %v", res.Rows)
+	}
+	if err := apply(ch(db.Update, 1, "a"), ch(db.Delete, 2, "")); err != nil {
+		t.Errorf("the same value again is no missing row: %v", err)
 	}
 }
 

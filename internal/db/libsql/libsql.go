@@ -310,11 +310,16 @@ type condition struct {
 func ok(step int) *condition { return &condition{Type: "ok", Step: &step} }
 
 // Run sends the statements as one batch between BEGIN and COMMIT: each step runs only when the one before it worked,
-// and the last rolls back unless the COMMIT did.
+// and the last rolls back unless the COMMIT did. A row that is gone has to stop the batch from inside, so the step that
+// looks for it fails on purpose: json() of a text that is no JSON is an error.
 func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
 	if !atomic {
 		for i, st := range stmts {
-			if _, err := c.Query(ctx, st.Text, st.Args, 0); err != nil {
+			res, err := c.Query(ctx, st.Text, st.Args, 0)
+			if err == nil {
+				err = sqlbase.RowStillThere(ctx, c, stmts, i, res.Affected)
+			}
+			if err != nil {
 				return i, err
 			}
 		}
@@ -325,6 +330,7 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		Stmt      stmt       `json:"stmt"`
 	}
 	steps := []step{{Stmt: stmt{SQL: "BEGIN IMMEDIATE"}}}
+	of, looks := []int{0}, map[int]bool{} // the statement behind each step, and the steps that look for its row
 	for i, st := range stmts {
 		if err := c.noTx(st.Text); err != nil {
 			return i, err
@@ -333,7 +339,14 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		if err != nil {
 			return i, err
 		}
-		steps = append(steps, step{ok(i), s})
+		steps, of = append(steps, step{ok(len(steps) - 1), s}), append(of, i)
+		if ck := db.CheckAfter(stmts, i, 0); ck != nil {
+			if s, err = newStmt("SELECT CASE WHEN changes() = 0 AND ("+ck.Text+") = 0 THEN json('gone' || changes()) END", ck.Args, false); err != nil {
+				return i, err
+			}
+			looks[len(steps)] = true
+			steps, of = append(steps, step{ok(len(steps) - 1), s}), append(of, i)
+		}
 	}
 	commit := len(steps)
 	steps = append(steps, step{ok(commit - 1), stmt{SQL: "COMMIT"}}, step{&condition{Type: "not", Cond: ok(commit)}, stmt{SQL: "ROLLBACK"}})
@@ -345,10 +358,18 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		return 0, err
 	}
 	for i, e := range r.Errors {
-		if e != nil && i <= commit {
-			e.Message = c.api.Text(e.Message)
-			return min(max(i-1, 0), len(stmts)-1), e
+		if e == nil || i > commit {
+			continue
 		}
+		at := len(stmts) - 1
+		if i < commit {
+			at = of[i]
+		}
+		if looks[i] && strings.Contains(e.Message, "malformed JSON") {
+			return at, db.ErrRowGone
+		}
+		e.Message = c.api.Text(e.Message)
+		return at, e
 	}
 	if len(r.Results) <= commit || len(r.Results[commit]) == 0 || string(r.Results[commit]) == "null" {
 		return 0, errors.New("the server did not confirm the commit: check whether the change was saved")

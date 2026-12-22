@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -251,6 +252,13 @@ func TestStatementsRunOneByOne(t *testing.T) {
 	}
 	if n, err := sess.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}}, false); err != nil || n.N != 1 {
 		t.Errorf("%v %v", n, err)
+	}
+	st, err := sess.Plan([]db.Change{{Kind: db.Delete, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "id", Val: int64(9)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Apply(ctx, st); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("a row that is gone: %v", err)
 	}
 	if _, err := sess.Exec(ctx, "BEGIN TRANSACTION", 0); err == nil {
 		t.Error("BEGIN would promise a rollback that cannot happen")

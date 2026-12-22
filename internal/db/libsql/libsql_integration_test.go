@@ -2,6 +2,7 @@ package libsql
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"reflect"
@@ -87,6 +88,9 @@ func TestRealServer(t *testing.T) {
 	}
 	if err := apply(db.Change{Kind: db.Delete, ObjRef: ref, Key: key}); err != nil {
 		t.Error(err)
+	}
+	if err := apply(db.Change{Kind: db.Delete, ObjRef: ref, Key: key}); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("a row that is gone: %v", err)
 	}
 	if n, err := s.Count(ctx, db.RowQuery{ObjRef: ref}, false); err != nil || n.N != 2 {
 		t.Errorf("%v %v", n, err)

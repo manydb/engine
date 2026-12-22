@@ -601,6 +601,22 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 		ran+1, shown, err, ran, len(stmts), s.E.Label)
 }
 
+// RowStillThere looks for the row stmts[i] should have changed, for a backend that runs the statements one by one.
+func RowStillThere(ctx context.Context, b Backend, stmts []db.Statement, i int, affected int64) error {
+	ck := db.CheckAfter(stmts, i, affected)
+	if ck == nil {
+		return nil
+	}
+	res, err := b.Query(ctx, ck.Text, ck.Args, 0)
+	if err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	if len(res.Rows) == 1 && Int(res.Rows[0][0]) == 0 {
+		return db.ErrRowGone
+	}
+	return nil
+}
+
 // pinSession is a Session whose backend can lend a connection; only it satisfies db.Pinner, so the UIs do not
 // offer to hold a transaction open on engines that cannot.
 type pinSession struct{ *Session }

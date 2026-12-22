@@ -404,7 +404,11 @@ func sameNumbers(row, typed []any) bool {
 // Run executes the statements one by one: the API has no transaction to put them in.
 func (c *client) Run(ctx context.Context, stmts []db.Statement, _ bool) (int, error) {
 	for i, st := range stmts {
-		if _, err := c.Query(ctx, st.Text, st.Args, 0); err != nil {
+		res, err := c.Query(ctx, st.Text, st.Args, 0)
+		if err == nil {
+			err = sqlbase.RowStillThere(ctx, c, stmts, i, res.Affected)
+		}
+		if err != nil {
 			return i, err
 		}
 	}
