@@ -212,9 +212,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 		return nil, err
 	}
 	hc := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
-		if dial != nil {
-			tr.DialContext = dial
-		}
+		dial.Use(tr)
 		if tc != nil {
 			tr.TLSClientConfig = tc
 		}
