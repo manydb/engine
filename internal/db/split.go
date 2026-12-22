@@ -40,6 +40,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
 	body := bodyScan{dialect: dialect}
+	depth := 0 // mongo: open brackets; a ';' inside a function body does not end the statement
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
@@ -132,7 +133,13 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			flush(i)
 			i = batchLine(dialect, text, i)
 			start = i
-		case strings.HasPrefix(text[i:], term) && (term != ";" || !body.open(text, start, i)):
+		case dialect == "mongo" && (c == '(' || c == '[' || c == '{'):
+			depth++
+			i++
+		case dialect == "mongo" && (c == ')' || c == ']' || c == '}'):
+			depth = max(depth-1, 0)
+			i++
+		case strings.HasPrefix(text[i:], term) && depth == 0 && (term != ";" || !body.open(text, start, i)):
 			flush(i)
 			i += len(term)
 			start = i
