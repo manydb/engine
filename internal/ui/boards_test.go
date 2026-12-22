@@ -6,8 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"manydb/internal/board"
 	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestBoardQueuesARunAndSurvivesNarrowPanes(t *testing.T) {
@@ -19,6 +22,13 @@ func TestBoardQueuesARunAndSurvivesNarrowPanes(t *testing.T) {
 	}
 	for _, w := range []int{0, 1, 2, 3} {
 		tile(h.a.th, &board.PanelResult{Panel: board.Panel{Title: "t", Kind: "table"}}, w, false)
+	}
+}
+
+func TestBoardEmptyTablePanel(t *testing.T) {
+	r := &board.PanelResult{Panel: board.Panel{Title: "t", Kind: "table"}, Result: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id"}}}}
+	if s := ansi.Strip(strings.Join(tile(NewTheme(config.Theme{}), r, 30, false), "\n")); !strings.Contains(s, "no rows") {
+		t.Errorf("an empty panel must say so:\n%s", s)
 	}
 }
 

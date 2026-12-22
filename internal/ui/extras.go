@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -192,18 +193,29 @@ func (w *Workspace) schedulesAction() tea.Cmd {
 	return nil
 }
 
-// auditLines renders audit entries newest first.
+// auditLines renders audit entries newest first: when and who, then the statement and its error, both indented.
 func auditLines(es []guard.Entry) []string {
 	lines := make([]string, 0, len(es))
 	for i := len(es) - 1; i >= 0; i-- {
 		e := es[i]
-		l := fmt.Sprintf("%s  %-4s %s  %s  %s", e.Time.Local().Format("2006-01-02 15:04:05"), e.UI, oneLine(cleanReply(e.User)), oneLine(cleanReply(e.Connection)), oneLine(cleanReply(e.Statement)))
+		l := fmt.Sprintf("%s  %-4s %s  %s", e.Time.Local().Format("2006-01-02 15:04:05"), e.UI, oneLine(cleanReply(e.User)), oneLine(cleanReply(e.Connection)))
+		lines = append(lines, l, "  "+oneLine(cleanReply(e.Statement)))
 		if !e.OK {
-			l += "  ✗ " + oneLine(cleanReply(e.Error))
+			lines = append(lines, "  ✗ "+oneLine(cleanReply(e.Error)))
 		}
-		lines = append(lines, l)
 	}
 	return lines
+}
+
+// auditStyle dims the line that starts an entry and shows an error in red.
+func auditStyle(th Theme, line string) lipgloss.Style {
+	switch {
+	case strings.HasPrefix(line, "  ✗ "):
+		return th.Err
+	case strings.HasPrefix(line, "  "):
+		return lipgloss.NewStyle()
+	}
+	return th.Dim
 }
 
 // auditLogAction shows the newest audit entries of this connection (all connections with "a").
@@ -238,7 +250,7 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 		if filter != "" {
 			acts = []viewAction{{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return w.auditAll() }}}
 		}
-		a.push(&textViewDlg{title: title, lines: lines, actions: acts})
+		a.push(&textViewDlg{title: title, lines: lines, actions: acts, style: auditStyle})
 		return nil
 	}
 	w.auditAll = func() tea.Cmd { return show("", "Audit log: all connections") }

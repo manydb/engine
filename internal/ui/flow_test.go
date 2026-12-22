@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +345,20 @@ func TestFlowFilterBar(t *testing.T) {
 	ts := h.a.d.State.Table(h.a.ws().tab().(*tableTab).stateKey())
 	if len(ts.Filters.Filters) != 1 || ts.Filters.Filters[0].Value != "7" {
 		t.Errorf("state: %+v", ts)
+	}
+}
+
+// A saved sort can outlive its column: the table opens without it instead of failing every time.
+func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	tab.sort = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}
+	h.pump(tab.load())
+	h.wantNot("does not exist")
+	if s := h.a.d.State.Table(tab.stateKey()).Sort; len(s) != 1 || s[0].Column != "id" || len(h.fake.lastQuery.Sort) != 1 {
+		t.Errorf("sort: %+v, sent %+v", s, h.fake.lastQuery.Sort)
 	}
 }
 
@@ -1623,4 +1638,16 @@ func TestFlowGridFindAndFilterCopyKeys(t *testing.T) {
 	if len(tt.filters.Filters) != n+1 {
 		t.Fatalf("filter_add_copy: %d -> %d", n, len(tt.filters.Filters))
 	}
+}
+
+// An engine without an estimate (InfluxDB): the footer offers the exact count instead of waiting for a number that never comes.
+func TestFlowNoEstimate(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.noEstimate = true
+	h.connect()
+	h.openCustomers()
+	h.want("of ?")
+	h.run("count_exact")
+	h.want("of " + strconv.Itoa(len(h.fake.rows)))
+	h.wantNot("of ?")
 }

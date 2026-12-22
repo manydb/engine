@@ -37,15 +37,20 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 
 // withPosition adds where in stmt the server found the error ("at line 2, column 15"): PostgreSQL reports a 1-based
 // character offset into sent, which may wrap stmt (a paged SELECT).
-// The server's hint follows on a line of its own. Its DETAIL is left out on purpose: it quotes values of the row, and a
-// masked column must not show in an error.
 func withPosition(err error, sent, stmt string) error {
 	var pe *pgconn.PgError
 	if !errors.As(err, &pe) {
 		return err
 	}
-	if err = atPosition(err, int(pe.Position), sent, stmt); pe.Hint != "" {
-		err = fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
+	return withHint(atPosition(err, int(pe.Position), sent, stmt))
+}
+
+// withHint adds the server's hint on a line of its own. Its DETAIL is left out on purpose: it quotes values of the row, and
+// a masked column must not show in an error.
+func withHint(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Hint != "" {
+		return fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
 	}
 	return err
 }
@@ -513,12 +518,12 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 					tx.Rollback(rctx)
 					cancel()
 				}
-				return fmt.Errorf("%w\nStatement: %s", err, firstLine(st.Shown()))
+				return fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
 			}
 		}
 		if tx != nil {
 			if err := tx.Commit(ctx); err != nil {
-				return fmt.Errorf("commit: %w", err)
+				return fmt.Errorf("commit: %w", withHint(err)) // a deferred constraint speaks up here
 			}
 		}
 		return nil

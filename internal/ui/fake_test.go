@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ type fakeSession struct {
 	mu               sync.Mutex
 	rows             [][]any
 	applied          [][]db.Statement
+	noEstimate       bool
 	execs            []string
 	dialect          string
 	failApply        error
@@ -151,6 +153,11 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 	if f.failRows != nil && len(q.Filters.Active()) > 0 {
 		return nil, f.failRows
 	}
+	for _, s := range q.Sort {
+		if !slices.ContainsFunc(customerCols, func(c db.Column) bool { return c.Name == s.Column }) {
+			return nil, fmt.Errorf("column %q does not exist", s.Column)
+		}
+	}
 	keep := func(name string) bool { // honour the visible-columns projection like a real driver
 		if len(q.Columns) == 0 {
 			return true
@@ -185,7 +192,10 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 	}
 	return res, nil
 }
-func (f *fakeSession) Count(context.Context, db.RowQuery, bool) (db.Count, error) {
+func (f *fakeSession) Count(_ context.Context, _ db.RowQuery, estimate bool) (db.Count, error) {
+	if f.noEstimate && estimate {
+		return db.Count{}, errors.New("no estimate")
+	}
 	return db.Count{N: int64(len(f.rows)), Exact: true}, nil
 }
 

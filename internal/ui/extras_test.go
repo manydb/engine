@@ -171,6 +171,9 @@ func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
 	h.press("a")
 	h.want("Audit log: all connections")
 	h.want("✗ denied")
+	if red := h.a.th.Err.Render("  ✗ denied"); !strings.Contains(h.a.render(), red) {
+		t.Error("an error must be red")
+	}
 	if strings.Contains(h.screen(), "\x1b[2J") {
 		t.Error("an escape sequence from a logged statement reached the terminal")
 	}

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,7 @@ type tableTab struct {
 	offset      int
 	count       db.Count
 	counted     bool
+	noCount     bool // the engine could not count or estimate
 	loading     bool
 	err         string
 	seq         int
@@ -197,6 +199,26 @@ type ddlLoadedMsg struct {
 
 // pruneHidden forgets hidden columns the table no longer has (renamed or dropped since the state was
 // saved); left in, they miscount the visible columns and keep a keyless grid read-only.
+// pruneSort drops the sort columns the table does not have (dropped or renamed since the sort was saved) and says whether there were any.
+// Only for a load that failed: a document store may sort by a field that the sampled columns miss.
+func (t *tableTab) pruneSort() bool {
+	if len(t.cols) == 0 {
+		return false
+	}
+	var keep []db.Sort
+	for _, s := range t.sort {
+		if slices.ContainsFunc(t.cols, func(c db.Column) bool { return c.Name == s.Column }) {
+			keep = append(keep, s)
+		}
+	}
+	if len(keep) == len(t.sort) {
+		return false
+	}
+	t.sort = keep
+	t.saveState()
+	return true
+}
+
 func (t *tableTab) pruneHidden() {
 	if len(t.hidden) == 0 || len(t.cols) == 0 {
 		return
@@ -265,7 +287,7 @@ func (t *tableTab) query() db.RowQuery {
 // query itself needs their names (hidden columns, an Any-column filter).
 func (t *tableTab) load() tea.Cmd {
 	t.cancelLoads() // one load at a time: holding the sort or page key must not pile up queries
-	t.loading, t.err, t.counted = true, "", false
+	t.loading, t.err, t.counted, t.noCount = true, "", false, false
 	t.grid.Editable = false // the rows are about to be replaced; typing into them would be lost
 	t.seq++
 	if t.cols == nil {
@@ -453,6 +475,9 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.waitCols = false
 			return tea.Batch(t.loadRows(), t.loadCount())
 		}
+		if t.err != "" && !t.loading && t.pruneSort() {
+			return t.load()
+		}
 		t.applyCols()
 	case tableLoadedMsg:
 		if m.seq != t.seq {
@@ -465,12 +490,18 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 				t.showFilters = true // a saved filter is the likely cause: make it visible so it can be fixed or cleared
 			}
 			t.ws.log(fmt.Sprintf("-- browse %s: %v", objKey(t.ref), m.err), m.took, m.err)
+			if t.pruneSort() {
+				return t.load()
+			}
 			return nil
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
 		t.fill(m.res)
 	case tableCountMsg:
+		if m.seq == t.seq {
+			t.noCount = m.err != nil
+		}
 		if m.seq == t.seq && m.err == nil {
 			t.count, t.counted = m.n, true
 			if t.shown != nil && !t.loading {
@@ -1362,6 +1393,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 			parts = append(parts, th.Dim.Render(fmt.Sprintf("%d hidden col(s)", len(t.hidden))))
 		}
 		total := th.Dim.Render("…")
+		if t.noCount {
+			total = th.Dim.Render("?  ") + th.chips(t.keyFor("count_exact"), "count")
+		}
 		if t.counted {
 			total = th.Bold.Render(strconv.FormatInt(t.count.N, 10))
 			if !t.count.Exact {
