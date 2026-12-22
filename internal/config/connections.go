@@ -80,6 +80,7 @@ type Connection struct {
 	User        string   `toml:"user,omitempty"`
 	Password    string   `toml:"password,omitempty"`
 	PasswordCmd string   `toml:"password_cmd,omitempty"` // stdout becomes the password
+	Keychain    string   `toml:"keychain,omitempty"`     // the OS keychain entry holding the passwords; "" = not used (see keychain.go)
 	Database    string   `toml:"database,omitempty"`
 	Tag         string   `toml:"tag,omitempty"`
 	Color       string   `toml:"color,omitempty"`
@@ -210,13 +211,14 @@ func (c Connection) EffectivePort() int {
 // ErrPasswordAsk means the password must be prompted for (password = "ask").
 var ErrPasswordAsk = errors.New("password: ask")
 
-// ResolvePassword returns the literal password, or the stdout of password_cmd.
+// ResolvePassword returns the literal password, the one in the keychain, or the stdout of password_cmd.
 func (c Connection) ResolvePassword(ctx context.Context) (string, error) {
 	if c.PasswordCmd == "" {
 		if c.Password == PasswordAsk {
 			return "", ErrPasswordAsk
 		}
-		return c.Password, nil
+		c, err := c.WithSecrets(ctx)
+		return c.Password, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -341,7 +343,7 @@ var (
 	loaded   = map[string]map[string]bool{} // path -> connection names this process last loaded/saved
 )
 
-// SaveConnections writes atomically with 0600 perms (passwords are stored in plain text).
+// SaveConnections writes atomically with 0600 perms (passwords that are not in the keychain are stored in plain text).
 func SaveConnections(path string, conns []Connection) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -356,8 +358,8 @@ func SaveConnections(path string, conns []Connection) error {
 	loadedMu.Lock()
 	known, hadSnapshot := loaded[path]
 	loadedMu.Unlock()
+	var disk connectionsFile
 	if hadSnapshot {
-		var disk connectionsFile
 		if _, err := toml.DecodeFile(path, &disk); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("%s changed on disk and is not valid TOML, refusing to overwrite it: %w", path, err)
@@ -385,6 +387,7 @@ func SaveConnections(path string, conns []Connection) error {
 	if err := WriteFileAtomic(path, buf.Bytes()); err != nil {
 		return err // the snapshot stays: nothing was written, so nothing is "known" yet
 	}
+	dropKeychain(disk.Connection, conns)
 	loadedMu.Lock()
 	loaded[path] = names
 	loadedMu.Unlock()

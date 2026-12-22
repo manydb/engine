@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -28,6 +29,13 @@ func portableKey(pass string, salt []byte) ([]byte, error) {
 func ExportConnections(w io.Writer, cs []Connection, passphrase string, withPasswords bool) error {
 	out := make([]Connection, len(cs))
 	for i, c := range cs {
+		if withPasswords {
+			var err error
+			if c, err = c.WithSecrets(context.Background()); err != nil {
+				return err
+			}
+		}
+		c.Keychain = "" // an entry of this machine's keychain means nothing on another
 		if !withPasswords {
 			if c.Password != PasswordAsk { // keep the "ask" marker so an import still prompts
 				c.Password = ""
@@ -116,6 +124,12 @@ func ImportConnectionsOpts(r io.Reader, passphrase string, allowCommands bool) (
 		}
 	}
 	var dropped []string
+	for i := range f.Connection {
+		if c := &f.Connection[i]; c.Keychain != "" { // it would send one of this machine's secrets to the file's host
+			c.Keychain = ""
+			dropped = append(dropped, c.Name+": keychain")
+		}
+	}
 	if !allowCommands {
 		for i := range f.Connection {
 			c := &f.Connection[i]

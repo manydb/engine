@@ -133,6 +133,12 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 		if err := checkTools(c, old[c.Name]); err != nil {
 			return nil, err
 		}
+		if err := s.checkKeychain(c); err != nil {
+			return nil, err
+		}
+		if err := config.LeavesKeychain(old[c.Name], c); err != nil {
+			return nil, bad("%v", err)
+		}
 		// hex only, as the colour menu (setColor) and the terminal (lipgloss) take no CSS names;
 		// only a changed colour is checked, so a hand-edited file does not block saving the rest of the list
 		if c.Color != old[c.Name].Color && !colorRe.MatchString(c.Color) {
@@ -143,6 +149,9 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 		}
 		names[c.Name] = true
 	}
+	if err := config.StashSecrets(conns); err != nil {
+		return nil, bad("%v", err)
+	}
 	if s.o.ConnPath != "" {
 		if err := config.SaveConnections(s.o.ConnPath, conns); err != nil {
 			return nil, err
@@ -152,6 +161,14 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	s.o.Conns = append(conns, fromSource...)
 	s.setStamp(r)
 	return nil, nil
+}
+
+// checkKeychain (connMu held): a connection may ask for a new keychain entry or keep one a saved connection has, not name another.
+func (s *Server) checkKeychain(c config.Connection) error {
+	if c.Keychain == "" || c.Keychain == config.KeychainNew || slices.ContainsFunc(s.o.Conns, func(o config.Connection) bool { return o.Keychain == c.Keychain }) {
+		return nil
+	}
+	return bad("%q: no saved connection has the keychain entry %q", c.Name, c.Keychain)
 }
 
 func (s *Server) testConn(r *http.Request) (any, error) {
@@ -169,6 +186,12 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	// The body is a whole connection: it must not be able to run a program on the server.
 	if c.PasswordCmd != "" || len(c.Bootstrap) > 0 {
 		return nil, bad("password_cmd and bootstrap are not accepted in a test; save the connection and open it")
+	}
+	s.connMu.Lock()
+	err := s.checkKeychain(c)
+	s.connMu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	if err := askPassword(&c, req.AskedPassword); err != nil {
 		return nil, err

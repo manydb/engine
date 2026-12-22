@@ -80,6 +80,10 @@ func sshLog(format string, a ...any) {
 // else nil (direct). closer releases the tunnel and is never nil.
 func DialFor(ctx context.Context, c config.Connection) (DialFunc, func(), error) {
 	if c.SSH != nil && c.SSH.Host != "" {
+		c, err := c.WithSecrets(ctx) // the SSH password may be in the keychain
+		if err != nil {
+			return nil, func() {}, err
+		}
 		t, err := OpenTunnel(ctx, c.SSH)
 		if err != nil {
 			return nil, func() {}, err

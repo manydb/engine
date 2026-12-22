@@ -42,6 +42,7 @@ func LoadAllConnections(path string, sources []Source) ([]Connection, error) {
 					continue // the main file wins
 				}
 				c.Source = f
+				c.Keychain = "" // a shared file must not name one of this machine's secrets and send it to its own host
 				seen[c.Name] = true
 				all = append(all, c)
 			}
