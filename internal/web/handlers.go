@@ -580,6 +580,7 @@ type execRun struct {
 	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
+	once db.Session // the connection of a request that names no tab, given back when the batch is over
 
 	release func() // ends the use of the pinned connection; call it when the batch is over
 }
@@ -588,7 +589,11 @@ type execRun struct {
 func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
 	// USE changes the session's database: the page learns it here
-	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
+	out := map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
+	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
+		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
+	}
+	return out
 }
 
 func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit int, sess db.Session, run execRun, err error) {
@@ -669,6 +674,15 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	run.pin, run.auto = ss.autoPin(req.Tab, req.Pin, stmts)
 	if sess, run.release, err = ss.usePin(run.pin); err != nil {
 		return nil, 0, nil, run, err
+	}
+	if pn, ok := ss.o.Sess.(db.Pinner); ok && run.pin == "" && req.Tab == "" && db.OneConnection(dialect, stmts) {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		p, err := pn.Pin(ctx)
+		if err != nil {
+			return nil, 0, nil, run, bad("keep one connection for these statements: %v", err)
+		}
+		sess, run.once, run.release = p, p, func() { p.Close() }
 	}
 	return stmts, limit, sess, run, nil
 }
