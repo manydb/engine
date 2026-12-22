@@ -231,7 +231,9 @@ func (s *session) openPoolAs(ctx context.Context, dbname string, interpolate boo
 	// The driver escapes by the NO_BACKSLASH_ESCAPES mode, but not by the character set (see openPool).
 	cfg.InterpolateParams = interpolate
 	if s.conn.Encoding != "" {
-		cfg.Params = map[string]string{"charset": s.conn.Encoding}
+		if err := cfg.Apply(gomysql.Charset(s.conn.Encoding, "")); err != nil { // in Params it would be sent as SET charset = ...
+			return nil, fmt.Errorf("encoding %q: %w", s.conn.Encoding, err)
+		}
 	}
 	var err error
 	tc := s.conn

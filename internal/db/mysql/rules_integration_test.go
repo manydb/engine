@@ -2,10 +2,12 @@ package mysql
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -86,5 +88,26 @@ func TestIntegrationReadOnlyFollowsSQLMode(t *testing.T) {
 	}
 	if res, err := s.Exec(t.Context(), `SELECT 'C:\', 'b'`, 0); err != nil || !slices.Equal(res.Rows[0], []any{`C:\`, "b"}) {
 		t.Errorf("%+v %v", res, err)
+	}
+}
+
+// The connection's encoding setting: SET NAMES, not a variable called charset.
+func TestIntegrationEncoding(t *testing.T) {
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1")
+	}
+	for enc, lexer := range map[string]string{"latin1": "mysql", "utf8mb4": "mysql", "gbk": "mysql+multibyte"} {
+		c := open(t).conn
+		c.Encoding = enc
+		s, err := (drv{name: config.MySQL}).Open(t.Context(), c, nil)
+		if err != nil {
+			t.Errorf("%s: %v", enc, err)
+			continue
+		}
+		res, err := s.Exec(t.Context(), "SELECT @@character_set_client, @@character_set_results", 0)
+		if err != nil || res.Rows[0][0] != enc || res.Rows[0][1] != enc || s.Caps().Lexer() != lexer {
+			t.Errorf("%s: %+v %v %s", enc, res, err, s.Caps().Lexer())
+		}
+		s.Close()
 	}
 }
