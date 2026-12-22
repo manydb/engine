@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -88,6 +89,8 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			switch {
 			case gen == "s":
 				c.Extra = "GENERATED ALWAYS AS (" + def + ") STORED"
+			case gen == "v": // CockroachDB, PostgreSQL 18
+				c.Extra = "GENERATED ALWAYS AS (" + def + ") VIRTUAL"
 			case ident == "a":
 				c.Extra = "GENERATED ALWAYS AS IDENTITY"
 			case ident == "d":
@@ -147,6 +150,7 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 			}
 			if s.crdb {
 				ix.Algorithm = crdbAlgo(ix.Algorithm)
+				ix.Columns = slices.DeleteFunc(ix.Columns, crdbShard)
 			}
 			out = append(out, ix)
 			return nil
@@ -321,6 +325,9 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 		return "", fmt.Errorf("constraint definitions: %w", err)
 	}
 	for _, c := range cons {
+		if s.crdb && strings.HasPrefix(c, "CONSTRAINT check_crdb_internal_") { // it comes with its hash-sharded index
+			continue
+		}
 		parts = append(parts, "  "+c)
 	}
 	ddl := "CREATE TABLE " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)"
