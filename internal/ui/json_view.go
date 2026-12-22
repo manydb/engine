@@ -39,6 +39,9 @@ func spacedJSON(s string) (string, bool) {
 
 // gridCellText is cellText, with JSON cells re-spaced when they fit the column (auto_pretty_json).
 func gridCellText(v any, w int) string {
+	if b, ok := v.([]byte); ok && len(b) > maxCellBytes/2 { // two hex digits a byte
+		return cellText(b[:maxCellBytes/2])
+	}
 	s, ok := v.(string)
 	if ok && len(s) > maxCellBytes { // a 1 MB value is not worked through again on every frame
 		n := maxCellBytes

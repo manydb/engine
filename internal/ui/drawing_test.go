@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -311,6 +312,9 @@ func TestGridCellsOfLongAndReorderedText(t *testing.T) {
 	long := strings.Repeat("é", 1<<20)
 	if got := gridCellText(long, 40); len(got) > maxCellBytes || !strings.HasPrefix(long, got) || fit(got, 40) != strings.Repeat("é", 39)+"…" {
 		t.Errorf("a long value is drawn with %d bytes", len(got))
+	}
+	if got := gridCellText(bytes.Repeat([]byte{0xab}, 1<<20), 40); len(got) > maxCellBytes+2 || !strings.HasPrefix(got, `\xabab`) {
+		t.Errorf("a long binary value is drawn with %d bytes", len(got))
 	}
 }
 
