@@ -308,6 +308,7 @@ func (s *Queries) Delete(path string) error {
 	return os.RemoveAll(p) // also removes a folder
 }
 
+// Move puts a query into folder. A query of the same file name there is not replaced: the error is ErrExists.
 func (s *Queries) Move(path, folder string) error {
 	from, err := s.abs(path)
 	if err != nil {
@@ -320,6 +321,17 @@ func (s *Queries) Move(path, folder string) error {
 	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
 		return err
 	}
+	if to == from {
+		return nil
+	}
+	unlock, err := config.LockFile(to) // as SaveIfAbsent: nobody creates the file between the look and the rename
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := os.Lstat(to); err == nil {
+		return fmt.Errorf("a query with the file name %s already %w in that folder", filepath.Base(to), ErrExists)
+	}
 	return os.Rename(from, to)
 }
 
@@ -331,13 +343,14 @@ func (s *Queries) MkFolder(folder string) error {
 	return os.MkdirAll(p, 0o700)
 }
 
-// List returns every saved query, folders first-class via Folder, sorted by folder then name.
+// List returns every saved query, folders first-class via Folder, sorted by folder then name. A file or folder that
+// cannot be read (a dangling link, no permission, just deleted) is left out: it must not hide the others.
 func (s *Queries) List() ([]Query, error) {
 	var out []Query
 	walk := func(root string, shared bool) error {
 		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+				if p != root || errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
 				return err
@@ -353,7 +366,7 @@ func (s *Queries) List() ([]Query, error) {
 			}
 			b, err := os.ReadFile(p)
 			if err != nil {
-				return err
+				return nil
 			}
 			rel, _ := filepath.Rel(root, p)
 			q := parse(rel, string(b))

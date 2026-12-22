@@ -79,7 +79,7 @@ func Schema(c Config) []Field {
 
 // rewrite reads the TOML at path into a generic map (a missing file is empty), lets edit change it, checks the
 // result by loading it as a Config, and replaces the file atomically (0600). Unknown-but-valid tables such as
-// [ai.providers.x] and [[tag]] survive because the map keeps everything it read.
+// [ai.providers.x] and [[tag]] survive because the map keeps everything it read. The caller holds lockSettings.
 // shortcut: comments in the file are not kept (the file gets a one-line note), keep them with a TOML AST editor.
 func rewrite(path string, edit func(m map[string]any) error) error {
 	m := map[string]any{}
@@ -97,6 +97,7 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
+	path = realPath(path) // a linked config file stays a link
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.toml")
 	if err != nil {
 		return err
@@ -118,6 +119,14 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// lockSettings makes one save of the settings a single step: the other UI, or another browser tab, may be saving too.
+func lockSettings(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	return LockFile(path)
+}
+
 func table(m map[string]any, name string) map[string]any {
 	t, ok := m[name].(map[string]any)
 	if !ok {
@@ -130,6 +139,11 @@ func table(m map[string]any, name string) map[string]any {
 // ApplyValues sets "section.key" -> text values (as Schema renders them) in the file at path. Nothing is written
 // when a value does not fit its type or the resulting config does not load.
 func ApplyValues(path string, values map[string]string) error {
+	unlock, err := lockSettings(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	before, _ := os.ReadFile(path) // put back if the result does not load (NEW-3)
 	if err := applyValues(path, values); err != nil {
 		return err
@@ -196,6 +210,11 @@ func applyValues(path string, values map[string]string) error {
 // unknown action is returned and nothing is written. An empty list resets that action to its default.
 // plugins are the installed plugins' bindings: a new key that takes a plugin's shortcut is refused too.
 func WriteKeys(path string, keys map[string][]string, plugins ...keymap.Binding) error {
+	unlock, err := lockSettings(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	cfg, err := Load(path)
 	if err != nil {
 		return err

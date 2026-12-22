@@ -66,3 +66,25 @@ func TestUseSchemaSetsTheSessionSchema(t *testing.T) {
 		t.Fatalf("an empty name: %d", code)
 	}
 }
+
+// #70: SET and what relies on it run on one connection, which is given back after the batch.
+func TestBatchWithSetRunsOnOneConnection(t *testing.T) {
+	e, rf := richEnv(t, nil)
+	id := e.open()
+	run := func(text string) map[string]any {
+		return e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": text, "tab": "q1"})
+	}
+	if r := run("set search_path = x; select 1"); r["pinned"] != false || rf.pins != 1 || len(rf.pinned.execs) != 2 {
+		t.Fatalf("%v, pins %d", r, rf.pins)
+	}
+	if run("set search_path = x"); rf.pins != 1 {
+		t.Fatal("a SET alone has nothing to carry over to")
+	}
+	for i := range maxPins {
+		e.ok("POST", "/api/sessions/"+id+"/pin/"+string(rune('a'+i)), nil)
+	}
+	run("set search_path = x; select 1") // every pin is taken: it runs as before instead of failing
+	if code, _ := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "begin", "tab": "q1"}, "tok"); code == 200 {
+		t.Error("BEGIN without a connection of its own would be lost")
+	}
+}

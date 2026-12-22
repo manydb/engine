@@ -3,6 +3,7 @@ package backup
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -396,6 +397,23 @@ func TestPlanPostgresTLSFiles(t *testing.T) {
 	cmd, err := Plan(Options{Conn: c, File: "f.sql"}, false)
 	if err != nil || strings.Contains(strings.Join(cmd.Env[len(os.Environ()):], " "), "PGSSLROOTCERT") {
 		t.Errorf("no files: %v", err)
+	}
+}
+
+// The tools dial on their own: "localhost" behind a tunnel must not become this machine.
+func TestPlanRefusesTunnels(t *testing.T) {
+	fakeTools(t, "pg_dump", "psql", "pg_restore", "mysqldump", "mysql", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")
+	for _, driver := range []string{"postgres", "mysql", "mongodb", "redis", "clickhouse"} {
+		for _, restore := range []bool{false, true} {
+			c := config.Connection{Driver: driver, Host: "localhost", User: "u", Database: "d", SSH: &config.SSH{Host: "bastion"}}
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s ssh restore=%v: %v", driver, restore, err)
+			}
+			c.SSH, c.SocksProxy = &config.SSH{}, "127.0.0.1:1080"
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s socks restore=%v: %v", driver, restore, err)
+			}
+		}
 	}
 }
 

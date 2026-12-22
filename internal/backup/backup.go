@@ -425,8 +425,23 @@ func OutputPath(o Options) string {
 	return filepath.Join(filepath.Dir(o.File), name)
 }
 
+// ErrTunnel refuses a connection the tools cannot use: they dial on their own, so "localhost" would be this machine.
+// shortcut: the tools are not sent through the tunnel; open it on a loopback port and pass that address to lift this.
+var ErrTunnel = errors.New("backup and restore do not go through an SSH tunnel or a SOCKS proxy yet: the tool would connect from this machine, maybe to another server. Run it on a machine that reaches the database directly")
+
+// CheckRoute returns ErrTunnel when conn is reached through an SSH tunnel or a SOCKS proxy.
+func CheckRoute(conn config.Connection) error {
+	if conn.SocksProxy != "" || conn.SSH != nil && conn.SSH.Host != "" {
+		return ErrTunnel
+	}
+	return nil
+}
+
 // Plan builds the command; the caller runs it with Run.
 func Plan(o Options, restore bool) (*exec.Cmd, error) {
+	if err := CheckRoute(o.Conn); err != nil {
+		return nil, err
+	}
 	extra, err := checkExtra(o.Conn.Driver, restore, o.Extra)
 	if err != nil {
 		return nil, err
