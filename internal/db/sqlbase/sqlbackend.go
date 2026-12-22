@@ -22,6 +22,8 @@ type Queryer interface {
 type SQLOptions struct {
 	// Normalize converts a scanned value (typ is the driver's type name). Nil = Widen.
 	Normalize func(v any, typ string) any
+	// TypeName is the SQL name of a driver's column type, for the result header. Nil = as is.
+	TypeName func(typ string) string
 	// ReturnsRows says whether a statement answers a row set; the others run through Exec so the affected row
 	// count is known. Nil = the first keyword decides (SELECT, WITH, SHOW, EXPLAIN, PRAGMA, ...).
 	ReturnsRows func(stmt string) bool
@@ -241,6 +243,11 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		return res, nil
 	}
 	res, err = ReadRows(rows, types, limit, b.Opts.Normalize)
+	if err == nil && b.Opts.TypeName != nil {
+		for i := range res.Columns {
+			res.Columns[i].Type = b.Opts.TypeName(res.Columns[i].Type)
+		}
+	}
 	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
 		if err := Drain(rows); err != nil {
 			return nil, err

@@ -55,6 +55,9 @@ type Engine struct {
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
 	Plan func(s *Session, changes []db.Change) ([]db.Statement, error)
+	// ReadAs is the expression a table browse reads a column with, "" for the column as it is: for a type the
+	// driver cannot read (Oracle XMLTYPE).
+	ReadAs func(c db.Column) string
 	// Admin answers an operation itself; handled false falls through to the generic statements.
 	Admin func(s *Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) (out []db.Statement, handled bool, err error)
 	// Autocommit reports a statement that cannot run inside a transaction or commits it implicitly (Oracle DDL,
@@ -394,6 +397,11 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.E.ReadAs != nil {
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
+			text = s.readAs(text, q.Columns, all)
+		}
+	}
 	start := time.Now()
 	text, types := s.asStored(ctx, q, text)
 	res, err := s.B.Query(ctx, text, args, 0)
@@ -477,6 +485,42 @@ func (s *Session) asStored(ctx context.Context, q db.RowQuery, text string) (str
 		return text, nil
 	}
 	return "SELECT " + strings.Join(list, ", ") + " FROM (" + text + ")", types
+}
+
+// readAs puts Engine.ReadAs into the select list of a BuildSelect text; names are the columns it asked for, none = *.
+func (s *Session) readAs(text string, names []string, all []db.Column) string {
+	expr := map[string]string{}
+	for _, c := range all {
+		if e := s.E.ReadAs(c); e != "" {
+			expr[c.Name] = e
+		}
+	}
+	if len(expr) == 0 {
+		return text
+	}
+	was := "*"
+	if len(names) == 0 {
+		for _, c := range all {
+			names = append(names, c.Name)
+		}
+	} else {
+		was = strings.Join(quoteAll(s.E.Dialect, names), ", ")
+	}
+	list := quoteAll(s.E.Dialect, names)
+	for i, n := range names {
+		if e := expr[n]; e != "" {
+			list[i] = e + " AS " + list[i]
+		}
+	}
+	return "SELECT " + strings.Join(list, ", ") + strings.TrimPrefix(text, "SELECT "+was)
+}
+
+func quoteAll(d db.Dialect, names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = d.Quote(n)
+	}
+	return out
 }
 
 func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
