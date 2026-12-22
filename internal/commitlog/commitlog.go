@@ -312,7 +312,7 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyV
 				fs.Filters = append(fs.Filters, equals(dialect, kv))
 			}
 		}
-		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: names})
+		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: names, AsStored: true})
 		if err != nil {
 			return out, err
 		}

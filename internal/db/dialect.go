@@ -139,6 +139,23 @@ func (d Dialect) QualifiedName(ref ObjRef) string {
 	return d.Quote(ref.Schema) + "." + d.Quote(ref.Name)
 }
 
+// BytesLiteral spells binary data so that the engine reads bytes, not the text of the hex digits.
+func (d Dialect) BytesLiteral(b []byte) string {
+	switch d.Name {
+	case "mysql", "sqlite", "clickhouse", "snowflake":
+		return fmt.Sprintf("X'%x'", b)
+	case "mssql", "cql":
+		return fmt.Sprintf("0x%x", b)
+	case "oracle":
+		return fmt.Sprintf("HEXTORAW('%x')", b)
+	case "duckdb":
+		return fmt.Sprintf("from_hex('%x')", b)
+	case "bigquery":
+		return fmt.Sprintf("FROM_HEX('%x')", b)
+	}
+	return fmt.Sprintf("'\\x%x'", b)
+}
+
 // Literal renders v as a SQL literal for Preview/history display (never used for execution).
 func (d Dialect) Literal(v any) string {
 	switch x := v.(type) {
@@ -161,7 +178,7 @@ func (d Dialect) Literal(v any) string {
 		}
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
-		return fmt.Sprintf("'\\x%x'", x)
+		return d.BytesLiteral(x)
 	case bool:
 		if d.NoBool {
 			if x {

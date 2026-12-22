@@ -13,7 +13,7 @@ import (
 )
 
 func TestXLSXStreamsValuesAsTheyAre(t *testing.T) {
-	long := strings.Repeat("long text ", 4000) // over Excel's 32,767 characters a cell: must not break the file
+	long := strings.Repeat("long text ", 3000)
 	r := &db.Result{HasRows: true,
 		Columns: []db.ResultColumn{{Name: "id"}, {Name: "v"}, {Name: "f"}, {Name: "ok"}},
 		Rows: [][]any{
@@ -54,8 +54,35 @@ func TestXLSXStreamsValuesAsTheyAre(t *testing.T) {
 	if rows[3][1] != "naïve 日本 \"q\" <x> & y" {
 		t.Errorf("special characters: %q", rows[3][1])
 	}
-	if !strings.HasPrefix(rows[4][1], "long text long text") {
-		t.Errorf("long text: %.40q", rows[4][1])
+	if rows[4][1] != long {
+		t.Errorf("long text: %d characters, want %d", len(rows[4][1]), len(long))
+	}
+}
+
+// #85: a cell over the limit used to be cut, and a number of more than 15 digits rounded by Excel.
+func TestXLSXCellLimits(t *testing.T) {
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "n"}, {Name: "body"}}, Rows: [][]any{
+		{int64(999_999_999_999_999), strings.Repeat("é", 32767)}, {int64(1234567890123456789), ""}, {int64(-1234567890123456789), nil}, {uint64(18446744073709551615), nil}}}
+	var b bytes.Buffer
+	if err := Write(&b, r, Options{Format: "xlsx", Table: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := excelize.OpenReader(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for cell, want := range map[string]string{"A2": "999999999999999", "A3": "1234567890123456789", "A4": "-1234567890123456789", "A5": "18446744073709551615"} {
+		v, _ := f.GetCellValue("t", cell, excelize.Options{RawCellValue: true})
+		typ, _ := f.GetCellType("t", cell)
+		text := typ == excelize.CellTypeInlineString || typ == excelize.CellTypeSharedString
+		if v != want || text != (cell != "A2") {
+			t.Errorf("%s = %q (text %v), want %s", cell, v, text, want)
+		}
+	}
+	r.Rows = append(r.Rows, []any{int64(5), strings.Repeat("😀", 16384)}) // Excel counts UTF-16 units
+	if err := Write(&b, r, Options{Format: "xlsx"}); err == nil || !strings.Contains(err.Error(), `"body" of row 5 has 32768 characters`) {
+		t.Errorf("got %v", err)
 	}
 }
 

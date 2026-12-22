@@ -895,15 +895,14 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 			if err != nil {
 				return nil
 			}
-			s.w.closeTabsFor(ref, op == db.OpDropObject)
-			return tea.Batch(s.load(), s.w.a.say("%s %s done", op, ref.Name))
+			return tea.Batch(s.w.closeTabsFor(ref, op == db.OpDropObject), s.load(), s.w.a.say("%s %s done", op, ref.Name))
 		})
 	}
 	verb := map[db.AdminOp]string{db.OpDropObject: "Delete", db.OpTruncate: "Truncate"}[op]
 	f := newForm(verb+" "+ref.Name+"?", []formField{
 		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
 		{Key: "restart", Label: "Restart identity", Kind: fBool, Value: "false", Show: func(map[string]string) bool { return op == db.OpTruncate && s.w.caps.Dialect == "postgres" }},
-		{Key: "warn", Label: "", Kind: fLabel, Value: "This cannot be undone. Type the name to confirm."},
+		{Key: "warn", Label: "", Kind: fLabel, Value: s.w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
 		opts["cascade"], opts["restart_identity"] = v["cascade"], v["restart"]
@@ -951,24 +950,38 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 			if err != nil {
 				return s.w.a.fail(err)
 			}
-			return s.w.execute(stmts, func(err error) tea.Cmd {
-				if err != nil {
-					return nil
-				}
-				s.w.closeTabsFor(ref, true)
-				return s.load()
-			})
+			run := func() tea.Cmd {
+				return s.w.execute(stmts, func(err error) tea.Cmd {
+					if err != nil {
+						return nil
+					}
+					return tea.Batch(s.w.closeTabsFor(ref, true), s.load())
+				})
+			}
+			if s.w.dirtyTables(ref) > 0 { // the tab closes with the old name
+				s.w.a.push(&confirmDlg{title: "Discard pending changes in the tab(s) being closed?", lines: []string{"Renaming " + ref.Name + " closes its tab; its pending edits will be lost."}, yes: "Discard", danger: true, onYes: run})
+				return nil
+			}
+			return run()
 		}))
 	return nil
 }
 
-func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) {
+// closeTabsFor closes the tabs of a dropped or renamed table; after a truncate they stay and load again.
+func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) tea.Cmd {
 	w.forget(&ref) // its structure (or existence) just changed
+	var cmds []tea.Cmd
 	for i := len(w.tabs) - 1; i >= 0; i-- {
-		if t, ok := w.tabs[i].(*tableTab); ok && t.ref == ref && closeThem {
-			w.closeTab(i)
+		if t, ok := w.tabs[i].(*tableTab); ok && t.ref == ref {
+			if closeThem {
+				w.closeTab(i)
+				continue
+			}
+			t.offset = 0
+			cmds = append(cmds, t.load())
 		}
 	}
+	return tea.Batch(cmds...)
 }
 
 // title is the sidebar's tab strip, set into the frame's top edge like the main pane's tabs. When the
