@@ -349,7 +349,20 @@ func (c *client) start(ctx context.Context, text string) (string, error) {
 		in["ResultConfiguration"] = map[string]string{"OutputLocation": c.output}
 	}
 	var out struct{ QueryExecutionId string }
-	if err := c.call(ctx, "StartQueryExecution", in, &out); err != nil {
+	// a request that is broken off can still have started the query, which is billed: wait for its id, then stop it
+	sctx, done := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer done()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	err := c.call(sctx, "StartQueryExecution", in, &out)
+	if gone := ctx.Err(); gone != nil {
+		if err == nil {
+			c.stop(out.QueryExecutionId)
+		}
+		return "", gone
+	}
+	if err != nil {
 		if strings.Contains(err.Error(), "output location") || strings.Contains(err.Error(), "outputLocation") {
 			return "", fmt.Errorf("%w (set output_location=s3://bucket/folder/ or a workgroup that has one in the connection's options)", err)
 		}

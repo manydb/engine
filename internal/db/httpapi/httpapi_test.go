@@ -3,17 +3,21 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestEndpoint(t *testing.T) {
@@ -92,5 +96,58 @@ func TestSecretsAndRedirectsStayHere(t *testing.T) {
 	}
 	if err := c.Clean(errors.New("bad " + secret)); err.Error() != "bad ***" {
 		t.Error(err)
+	}
+}
+
+func TestTLSSettingsAndScheme(t *testing.T) {
+	for _, c := range []struct {
+		base, mode, ca, want string
+	}{
+		{"http://h", "verify-full", "", "not encrypted"}, {"http://h", "require", "", "not encrypted"}, {"http://h", "", "/nowhere/ca.pem", "not encrypted"},
+		{"http://h", "disable", "", ""}, {"http://h", "", "", ""}, {"https://h", "", "/nowhere/ca.pem", "ssl_ca"}, {"https://h", "prefer", "/nowhere/ca.pem", "ssl_ca"}, {"https://h", "", "", ""},
+	} {
+		_, err := New("x", c.base, config.Connection{Name: "c", SSLMode: c.mode, SSLCA: c.ca}, nil)
+		if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	for file, ok := range map[string]bool{ca: true, "": false} {
+		cl, err := New("x", srv.URL, config.Connection{SSLCA: file}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := cl.Do(context.Background(), "GET", "/", nil, nil); (err == nil) != ok {
+			t.Errorf("ssl_ca %q: %v", file, err)
+		}
+	}
+}
+
+func TestTunnelIgnoresTheProxy(t *testing.T) {
+	for _, c := range []struct {
+		dial db.DialFunc
+		want bool
+	}{{nil, true}, {(&net.Dialer{}).DialContext, false}} {
+		cl, err := New("x", "http://h", config.Connection{}, c.dial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cl.HC.Transport.(*http.Transport).Proxy != nil; got != c.want {
+			t.Errorf("proxy %v", got)
+		}
+	}
+}
+
+func TestLibSQLScheme(t *testing.T) {
+	for _, c := range []struct{ host, mode, want string }{
+		{"db.example.com", "", "https://db.example.com:443"}, {"db.example.com", "disable", "http://db.example.com:8080"}, {"127.0.0.1", "", "http://127.0.0.1:8080"}, {"localhost", "prefer", "http://localhost:8080"},
+		{"::1", "", "http://[::1]:8080"}, {"localhost", "verify-full", "https://localhost:443"}, {"http://db.example.com", "", "http://db.example.com"}, {"10.0.0.7", "", "https://10.0.0.7:443"},
+	} {
+		if got, err := Endpoint(config.Connection{Driver: config.LibSQL, Host: c.host, SSLMode: c.mode}, "http"); err != nil || got != c.want {
+			t.Errorf("%+v: %s %v", c, got, err)
+		}
 	}
 }

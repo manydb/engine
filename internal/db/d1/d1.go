@@ -8,6 +8,7 @@ package d1
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -354,7 +355,7 @@ func (c *client) exact(ctx context.Context, text string, params []string, a *ans
 		names, picks := make([]string, len(a.Results.Columns)), make([]string, len(a.Results.Columns))
 		for i := range names {
 			names[i] = "c" + strconv.Itoa(i)
-			picks[i] = fmt.Sprintf("CASE typeof(%[1]s) WHEN 'integer' THEN 'i' || %[1]s WHEN 'real' THEN 'r' ELSE NULL END", names[i])
+			picks[i] = fmt.Sprintf("CASE typeof(%[1]s) WHEN 'integer' THEN 'i' || %[1]s WHEN 'text' THEN 't' || %[1]s WHEN 'blob' THEN 'b' || hex(%[1]s) ELSE %[1]s END", names[i])
 		}
 		body := db.Split("sqlite", text)[0].Text
 		if b, err := c.raw(ctx, "WITH manydb_exact ("+strings.Join(names, ", ")+") AS (\n"+body+"\n) SELECT "+strings.Join(picks, ", ")+" FROM manydb_exact", params); err == nil &&
@@ -363,7 +364,7 @@ func (c *client) exact(ctx context.Context, text string, params []string, a *ans
 		}
 	}
 	for r, row := range a.Results.Rows {
-		match := again != nil && sameNumbers(row, again[r])
+		match := again != nil && sameRow(row, again[r])
 		for i, v := range row {
 			if !unsafe(v) {
 				continue
@@ -372,28 +373,42 @@ func (c *client) exact(ctx context.Context, text string, params []string, a *ans
 				row[i] = v.(json.Number).String() + " (rounded by D1)"
 				continue
 			}
-			if t := again[r][i].(string); t != "r" { // a REAL is not rounded
+			if t, ok := again[r][i].(string); ok { // a REAL is not rounded
 				row[i] = json.Number(t[1:])
 			}
 		}
 	}
 }
 
-// sameNumbers says whether typed (the second read) is the same row as row: the same kinds and the same numbers.
-func sameNumbers(row, typed []any) bool {
+// sameRow says whether typed (the second read) is row: the same value in every column, integers as far as row has them.
+func sameRow(row, typed []any) bool {
 	if len(row) != len(typed) {
 		return false
 	}
 	for i, v := range row {
-		n, isNum := v.(json.Number)
-		t, isText := typed[i].(string)
-		if isNum != isText {
-			return false
+		t, tagged := typed[i].(string)
+		if !tagged || t == "" { // NULL or REAL
+			a, isNum := v.(json.Number)
+			b, _ := typed[i].(json.Number)
+			if isNum && a != b || !isNum && (v != nil || typed[i] != nil) {
+				return false
+			}
+			continue
 		}
-		if isNum && t != "r" {
+		switch kind, text := t[0], t[1:]; kind {
+		case 'i':
+			n, isNum := v.(json.Number)
 			a, err1 := n.Float64()
-			b, err2 := strconv.ParseFloat(t[1:], 64)
-			if err1 != nil || err2 != nil || a != b {
+			b, err2 := strconv.ParseFloat(text, 64)
+			if !isNum || err1 != nil || err2 != nil || a != b {
+				return false
+			}
+		case 't':
+			if v != text {
+				return false
+			}
+		default:
+			if b, ok := cell(v).([]byte); !ok || !strings.EqualFold(hex.EncodeToString(b), text) {
 				return false
 			}
 		}

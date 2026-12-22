@@ -55,6 +55,9 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	for i < n {
 		c := text[i]
 		switch {
+		case (dialect == "influxql" || dialect == "influxsql") && (c == 'I' || c == 'i') && len(text) > i+6 && strings.EqualFold(text[i:i+6], "INSERT") && !isWord(text[i+6]) && !hasCode(dialect, text[start:i]) &&
+			(dialect == "influxql" || !InfluxSQLInsert.MatchString(text[i:])):
+			i = linesEnd(text, i)
 		case dialect == "mongo" && c == '/' && i+1 < n && text[i+1] == '/': // JavaScript line comment; -- is an operator there
 			for i < n && text[i] != '\n' {
 				i++
@@ -139,6 +142,24 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	}
 	flush(n)
 	return out, terms
+}
+
+// linesEnd is where the line protocol after an INSERT at i ends: at a semicolon outside a "text field". An apostrophe,
+// -- and /* are ordinary characters there.
+func linesEnd(s string, i int) int {
+	for quoted := false; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			quoted = !quoted
+		case ';':
+			if !quoted {
+				return i
+			}
+		}
+	}
+	return len(s)
 }
 
 func splitLines(text string) []Stmt {

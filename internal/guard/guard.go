@@ -150,15 +150,26 @@ func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
 		c.Close()
 		return nil, fmt.Errorf("audit log %s cannot be written: %w", c.s.o.Audit.Path, aerr)
 	}
-	c.s.mask(c.stmt, res)
+	c.s.mask(ctx, c.stmt, res)
 	return res, nil
 }
 
-func (s *session) mask(stmt string, res *db.Result) {
+// certain says whether a rule for a table can be judged by the table's name. An Elasticsearch name can stand for other
+// indices (a pattern, a list, an alias, a data stream); then only the column's name counts.
+func (s *session) certain(ctx context.Context, table string) bool {
+	if s.Session.Caps().Dialect != "elasticsearch" {
+		return true
+	}
+	r, ok := s.Session.(db.TableResolver)
+	return ok && r.OneTable(ctx, table)
+}
+
+func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
 		dialect := s.Session.Caps().Dialect
 		schema, table, known := db.EditableSelect(stmt, dialect)
-		maskResult(s.rules, res, schema, table, known)
+		known = known && s.certain(ctx, table)
+		maskResult(s.rules, res, schema, table, known, dialect == "elasticsearch")
 		if !known && dialect != "redis" && dialect != "mongo" {
 			maskSources(s.rules, res, dialect, stmt)
 		}
@@ -190,7 +201,7 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	if err != nil {
 		return nil, err
 	}
-	s.mask(stmt, res)
+	s.mask(ctx, stmt, res)
 	return res, nil
 }
 
@@ -199,7 +210,9 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	maskResult(s.rules, res, q.Schema, q.Name, true)
+	if len(s.rules) > 0 {
+		maskResult(s.rules, res, q.Schema, q.Name, s.certain(ctx, q.Name), s.Session.Caps().Dialect == "elasticsearch")
+	}
 	return res, nil
 }
 
@@ -208,13 +221,16 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	for _, c := range changes {
 		for _, kv := range c.Key {
-			if kv.Val == Masked {
+			if db.HoldsMasked(kv.Val) {
 				return nil, fmt.Errorf("column %s of %s is masked on this connection and the row has no other key: it cannot be edited here", kv.Col, c.Name)
 			}
 		}
 		for _, kv := range c.Set {
 			if kv.Val == Masked {
 				return nil, fmt.Errorf("column %s of %s is masked: type the new value, the placeholder cannot be saved", kv.Col, c.Name)
+			}
+			if db.HoldsMasked(kv.Val) {
+				return nil, fmt.Errorf("column %s of %s has a masked value inside: replace every placeholder, it cannot be saved", kv.Col, c.Name)
 			}
 		}
 	}

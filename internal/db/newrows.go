@@ -1,12 +1,54 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
 
 // Masked is what a masked value reads as (see guard). NULL stays NULL, so "is it set" is still visible.
 const Masked = "••••••"
+
+// HoldsMasked says whether v is the placeholder or a document with it inside, at any depth. Such a value is not what the
+// database holds, so it must not be written, compared or logged.
+func HoldsMasked(v any) bool {
+	if IsNull(v) {
+		return false
+	}
+	s := FormatValue(v)
+	if s == Masked {
+		return true
+	}
+	t := strings.TrimSpace(s)
+	if t == "" || t[0] != '{' && t[0] != '[' || !strings.Contains(t, Masked) && !strings.Contains(t, `\u`) {
+		return false
+	}
+	var doc any
+	if json.Unmarshal([]byte(t), &doc) != nil { // a document in another notation (a PostgreSQL array)
+		return strings.Contains(t, Masked)
+	}
+	return holdsMasked(doc)
+}
+
+func holdsMasked(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return x == Masked
+	case []any:
+		for _, e := range x {
+			if holdsMasked(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, e := range x {
+			if holdsMasked(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // NewRows picks the rows of a later read that belong below old, the rows a result already shows, so that those keep
 // their place (pending edits point at them). fresh is the next page, or with rerun the whole statement from row 1
@@ -24,7 +66,7 @@ func NewRows(old, fresh [][]any, key []int, rerun bool) [][]any {
 	id := func(r []any) (string, bool) {
 		var b strings.Builder
 		for _, c := range key {
-			if c >= len(r) || IsNull(r[c]) || r[c] == Masked {
+			if c >= len(r) || IsNull(r[c]) || HoldsMasked(r[c]) {
 				return "", false
 			}
 			v := FormatValue(r[c])

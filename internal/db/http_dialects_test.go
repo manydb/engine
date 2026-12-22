@@ -82,3 +82,35 @@ func TestLimitStatement(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitLineProtocol(t *testing.T) {
+	for _, d := range []string{"influxql", "influxsql"} {
+		in := "SELECT 1;\nINSERT air,city=O'Hare note=\"a;b -- c\",x=\"q\\\";\" ;\nINSERT air--b v=1; SELECT 'x;y'"
+		want := []string{"SELECT 1", "INSERT air,city=O'Hare note=\"a;b -- c\",x=\"q\\\";\"", "INSERT air--b v=1", "SELECT 'x;y'"}
+		if got := texts(d, in); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %q", d, got)
+		}
+	}
+	if got := texts("influxsql", "INSERT INTO air VALUES ('a;b'); SELECT 1"); len(got) != 2 {
+		t.Errorf("an SQL INSERT keeps SQL's quotes: %q", got)
+	}
+}
+
+func TestHoldsMasked(t *testing.T) {
+	for v, want := range map[any]bool{Masked: true, `{"a":[{"b":"` + Masked + `"}]}`: true, ` ["` + Masked + `"]`: true, `{"a":"\u2022\u2022\u2022\u2022\u2022\u2022"}`: true, "{a," + Masked + "}": true,
+		RowID{ID: Masked}: true, `{"a":1}`: false, "see " + Masked: false, nil: false, Null: false, int64(3): false} {
+		if got := HoldsMasked(v); got != want {
+			t.Errorf("%v: %v", v, got)
+		}
+	}
+	if got := NewRows([][]any{{`{"k":"` + Masked + `"}`, "x"}}, [][]any{{`{"k":"` + Masked + `"}`, "y"}}, []int{0}, false); len(got) != 1 {
+		t.Errorf("a masked key tells no rows apart: %v", got)
+	}
+}
+
+func TestRowID(t *testing.T) {
+	d, _ := DialectFor("elasticsearch")
+	if v := (RowID{ID: "it's", Version: 3}); FormatValue(v) != "it's" || d.Literal(v) != "'it''s'" {
+		t.Errorf("%s %s", FormatValue(v), d.Literal(v))
+	}
+}

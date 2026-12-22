@@ -41,7 +41,6 @@ type session struct {
 
 	mu      sync.Mutex
 	metas   map[string]*meta
-	seqs    map[string]map[string]version // the name it was read through -> _id -> version
 	walks   map[string]*walk
 	streams map[string]bool // which views are data streams
 	noPIT   bool            // the server or the login has no point in time
@@ -65,7 +64,11 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	auth := ""
 	switch {
 	case c.User != "":
-		auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password))
+		key := base64.StdEncoding.EncodeToString([]byte(c.User + ":" + c.Password))
+		if c.Password != "" {
+			api.Secret = append(api.Secret, key)
+		}
+		auth = "Basic " + key
 	case c.Password != "":
 		key := c.Password
 		if strings.Contains(key, ":") { // id:api_key as Kibana can show it; the header wants both encoded
@@ -80,7 +83,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 			return nil
 		}
 	}
-	s := &session{conn: c, api: api, info: "Elasticsearch", cluster: "cluster", metas: map[string]*meta{}, seqs: map[string]map[string]version{},
+	s := &session{conn: c, api: api, info: "Elasticsearch", cluster: "cluster", metas: map[string]*meta{},
 		walks: map[string]*walk{}, streams: map[string]bool{}}
 	octx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -282,6 +285,7 @@ type field struct {
 type meta struct {
 	fields []field
 	by     map[string]field
+	index  string // the index it belongs to; "" when there are several
 }
 
 type property struct {
@@ -301,6 +305,9 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 	indices, err := object(raw)
 	if err != nil {
 		return nil, fmt.Errorf("mapping of %s: %w", index, err)
+	}
+	if len(indices) == 1 {
+		m.index = indices[0].key
 	}
 	for _, ix := range indices { // an alias or a data stream has several
 		var body struct {
@@ -356,6 +363,12 @@ func (s *session) metaOf(ctx context.Context, index string) (*meta, error) {
 		return m, nil
 	}
 	return s.loadMeta(ctx, index)
+}
+
+// OneTable is db.TableResolver: an alias, a data stream or a pattern answers with the names of its indices.
+func (s *session) OneTable(ctx context.Context, name string) bool {
+	m, err := s.metaOf(ctx, name)
+	return err == nil && m.index == name
 }
 
 func (s *session) forget() {

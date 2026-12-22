@@ -3,12 +3,14 @@ package elastic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +41,7 @@ type fake struct {
 	canned   map[string]string // "METHOD /path" -> body, a leading "NNN " is the status
 	block    chan struct{}
 	lastBulk string
+	newer    int // added to every version: someone else changed the documents
 }
 
 func newFake(t *testing.T) *fake {
@@ -122,9 +125,14 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(in["search_after"], &after); len(after) > 0 {
 			from = after[len(after)-1]
 		}
+		var q struct{ IDs *struct{ Values []string } }
+		json.Unmarshal(in["query"], &q)
 		hits := []string{}
 		for i := from + 1; i <= f.n && len(hits) < size; i++ {
-			hits = append(hits, fmt.Sprintf(`{"_index":"people","_id":"%d","_seq_no":%d,"_primary_term":1,"_source":%s,"sort":[%d]}`, i, i*10, source(i), i))
+			if q.IDs != nil && !slices.Contains(q.IDs.Values, fmt.Sprint(i)) {
+				continue
+			}
+			hits = append(hits, fmt.Sprintf(`{"_index":"people","_id":"%d","_seq_no":%d,"_primary_term":1,"_source":%s,"sort":[%d]}`, i, i*10+f.newer, source(i), i))
 		}
 		fmt.Fprintf(w, `{"timed_out":false,"pit_id":%q,"hits":{"hits":[%s]}}`, pit.ID, strings.Join(hits, ","))
 	case path == "/_bulk":
@@ -138,6 +146,10 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 			json.Unmarshal([]byte(l), &act)
 			for k, a := range act {
 				if k != "update" && k != "delete" && k != "create" {
+					continue
+				}
+				if a.ID == "3" && k == "delete" && f.newer > 0 {
+					items = append(items, `{"delete":{"_id":"3","status":404,"result":"not_found"}}`)
 					continue
 				}
 				if a.ID == "4" {
@@ -374,9 +386,6 @@ func TestEditsAreConditional(t *testing.T) {
 	if f.lastBulk != want {
 		t.Errorf("\n got %s\nwant %s", f.lastBulk, want)
 	}
-	if st := plan(db.Change{Kind: db.Delete, Key: key("1")}); st[0].Text != "DELETE /people/_doc/1?if_seq_no=900&if_primary_term=2" {
-		t.Errorf("the next edit builds on the last one: %s", st[0].Text)
-	}
 	err := s.Apply(ctx, plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")}))
 	if err == nil || !strings.Contains(err.Error(), "document 4 was changed or deleted since it was read") || !strings.Contains(err.Error(), "1 of 2 statements were already applied") {
 		t.Errorf("%v", err)
@@ -509,5 +518,92 @@ func TestMaskedRawSQL(t *testing.T) {
 		if _, err := s.Exec(ctx, q, 5); err != errMasked {
 			t.Errorf("%s: %v", q, err)
 		}
+	}
+}
+
+// The condition of a write is the version of the row that was edited, whatever was read since.
+func TestVersionBelongsToTheRow(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	read := func(edit bool) *db.Result {
+		r, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 5, AsStored: edit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	del := func(id any) string {
+		st, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: people, Key: []db.KeyVal{{Col: "_id", Val: id}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st[0].Text
+	}
+	old := read(true).Rows[0][0]
+	f.newer = 5
+	read(true) // another tab
+	if id := read(false).Rows[0][0]; id != "1" {
+		t.Errorf("an export wants plain values: %#v", id)
+	}
+	if got := del(old); got != "DELETE /people/_doc/1?if_seq_no=10&if_primary_term=1" {
+		t.Error(got)
+	}
+	if got := del("2"); got != "DELETE /people/_doc/2?if_seq_no=25&if_primary_term=1" {
+		t.Errorf("a key without a version is looked up: %s", got)
+	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: people, Key: []db.KeyVal{{Col: "_id", Val: "99"}}}}); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("%v", err)
+	}
+	if err := s.Apply(ctx, []db.Statement{{Text: del("3")}}); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("a delete that found nothing: %v", err)
+	}
+}
+
+func TestMaskedAnswerShapes(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, func(c *config.Connection) { c.Mask = []string{"email"} })
+	for body, ok := range map[string]bool{
+		`{"aggregations":{"e":{"buckets":[{"key":"a@x"}]}}}`: false, `{"suggest":{"s":[{"text":"a@x"}]}}`: false, `{"profile":{"shards":[]}}`: false, `{"anything":"a@x"}`: false,
+		`{"hits":"a@x"}`: false, `{"took":1,"_shards":{"total":1}}`: true, `{"hits":{"hits":[{"_id":"1","_source":{"n":1},"fields":{"f":["a@x"]},"highlight":{"f":["a@x"]}}]},"suggest":{"s":"a@x"}}`: true,
+	} {
+		f.canned["POST /people/_search"] = body
+		r, err := s.Exec(ctx, "POST /people/_search\n{}", 5)
+		if ok && (err != nil || strings.Contains(fmt.Sprint(r.Rows, r.Docs), "a@x")) || !ok && err != errMasked {
+			t.Errorf("%s: %+v %v", body, r, err)
+		}
+	}
+	f.canned["GET /people/_mapping/field/x"] = `{"people":{"mappings":{}}}`
+	f.canned["DELETE /_all/_alias/all"] = `{"acknowledged":true}`
+	if _, err := s.Exec(ctx, "GET /people/_mapping/field/x", 5); err != nil {
+		t.Error(err)
+	}
+	st, err := s.PlanAdmin(db.OpDropObject, db.ObjRef{Name: "all", Kind: db.KindView}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Errorf("drop an alias: %v", err)
+	}
+}
+
+func TestOneTableAndTiebreaker(t *testing.T) {
+	f := newFake(t)
+	f.open = true
+	f.canned["GET /all/_mapping"] = mapping
+	f.canned["GET /peop%2A/_mapping"] = mapping
+	s := openAt(t, f, nil)
+	r := s.(db.TableResolver)
+	if !r.OneTable(ctx, "people") || r.OneTable(ctx, "all") || r.OneTable(ctx, "peop*") || r.OneTable(ctx, "people,all") {
+		t.Error("only an index's own name is one table")
+	}
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 2}); err != nil || len(f.grep(`"sort":[{"_index":"asc"},{"_id":"asc"}]`)) == 0 {
+		t.Errorf("%v %v", err, f.reqs)
+	}
+}
+
+func TestBasicLoginIsASecret(t *testing.T) {
+	s := openAt(t, newFake(t), func(c *config.Connection) { c.User, c.Password = "elastic", "pw123456" })
+	if got := s.(*session).api.Text("bad header Basic ZWxhc3RpYzpwdzEyMzQ1Ng=="); got != "bad header Basic ***" {
+		t.Error(got)
 	}
 }

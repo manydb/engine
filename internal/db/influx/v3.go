@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,6 +139,17 @@ func (s *session3) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef
 // Rows shows the newest points first unless a sort says otherwise, over the same growing time as InfluxQL: the free
 // edition refuses a query that would read too many files.
 func (s *session3) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	cols, err := s.CachedColumns(ctx, q.ObjRef)
+	if err != nil {
+		return nil, err
+	}
+	key := append([]string{}, q.Key...)
+	for _, c := range cols { // a point is told apart by its time and its tags: pages need all of them in the order
+		if (c.Name == "time" || c.Extra == "tag") && !slices.Contains(key, c.Name) {
+			key = append(key, c.Name)
+		}
+	}
+	q.Key = key
 	if len(q.Sort) > 0 || q.Limit <= 0 {
 		return s.Session.Rows(ctx, q)
 	}
@@ -188,7 +200,7 @@ func (c *v3client) databases(ctx context.Context) ([]string, error) {
 
 func (c *v3client) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
 	text = sqlbase.StripLead(text)
-	if insertRe.MatchString(text) && !valuesRe.MatchString(text) { // the server has no SQL INSERT of its own
+	if insertRe.MatchString(text) && !db.InfluxSQLInsert.MatchString(text) { // the server has no SQL INSERT of its own
 		return c.write(ctx, text)
 	}
 	if c.db == "" {
@@ -252,8 +264,6 @@ func (c *v3client) Query(ctx context.Context, text string, args []any, limit int
 	}
 	return res, nil
 }
-
-var valuesRe = regexp.MustCompile(`(?is)^INSERT\s+INTO\s+\S+\s*(\([^)]*\)\s*)?(VALUES|SELECT)\b`)
 
 func (c *v3client) Run(ctx context.Context, stmts []db.Statement, _ bool) (int, error) {
 	for i, st := range stmts {

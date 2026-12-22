@@ -287,3 +287,24 @@ func TestBootstrap(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// The second read can come back in another order: a number is only taken from the row that has the same texts.
+func TestExactNeedsTheSameRow(t *testing.T) {
+	n := func(s string) json.Number { return json.Number(s) }
+	row := []any{n("9007199254740992"), "Ann", nil, n("1.5"), []any{n("1"), n("255")}}
+	for i, c := range []struct {
+		typed []any
+		want  bool
+	}{
+		{[]any{"i9007199254740993", "tAnn", nil, n("1.5"), "b01FF"}, true},
+		{[]any{"i9007199254740993", "tBob", nil, n("1.5"), "b01FF"}, false},
+		{[]any{"i9007199254740993", "tAnn", "t", n("1.5"), "b01FF"}, false},
+		{[]any{"i9007199254740993", "tAnn", nil, n("2.5"), "b01FF"}, false},
+		{[]any{"i9007199254740993", "tAnn", nil, n("1.5"), "b01FE"}, false},
+		{[]any{"i9007199254750000", "tAnn", nil, n("1.5"), "b01FF"}, false},
+	} {
+		if got := sameRow(row, c.typed); got != c.want {
+			t.Errorf("%d: %v", i, got)
+		}
+	}
+}

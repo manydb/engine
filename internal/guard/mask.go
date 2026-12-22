@@ -82,8 +82,9 @@ func hides(rules []Rule, schema, table, column string, known bool) bool {
 	return false
 }
 
-// maskResult replaces the values of masked columns. It returns the names it masked.
-func maskResult(rules []Rule, res *db.Result, schema, table string, known bool) []string {
+// maskResult replaces the values of masked columns. documents: cells can hold JSON documents even when res has no Docs.
+// It returns the names it masked.
+func maskResult(rules []Rule, res *db.Result, schema, table string, known, documents bool) []string {
 	if res == nil || len(rules) == 0 {
 		return nil
 	}
@@ -95,7 +96,7 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known bool) 
 		}
 	}
 	hideCols(res, cols)
-	if len(res.Docs) > 0 { // a nested document sits in its cell as JSON text
+	if documents || len(res.Docs) > 0 { // a nested document sits in its cell as JSON text
 		for _, r := range res.Rows {
 			for i, v := range r {
 				if t, ok := v.(string); ok && t != "" && (t[0] == '{' || t[0] == '[') {

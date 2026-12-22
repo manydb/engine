@@ -345,3 +345,25 @@ func TestBootstrap(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// A request that is given up while the query starts must not leave the query running: it is billed.
+func TestCancelWhileStarting(t *testing.T) {
+	f := newFake(t)
+	s := open(t, f)
+	defer s.Close()
+	cctx, cancel := context.WithCancel(ctx)
+	inner := f.Config.Handler
+	f.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartQueryExecution") {
+			cancel()
+			time.Sleep(50 * time.Millisecond)
+		}
+		inner.ServeHTTP(w, r)
+	})
+	if _, err := s.Exec(cctx, "SELECT 1", 5); err != context.Canceled {
+		t.Errorf("%v", err)
+	}
+	if got := f.last("StopQueryExecution"); !strings.Contains(got, "SELECT 1") {
+		t.Errorf("not stopped: %q", got)
+	}
+}

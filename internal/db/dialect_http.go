@@ -135,6 +135,9 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 	return "", fmt.Errorf("InfluxQL has no %s", f.Op)
 }
 
+// InfluxSQLInsert tells an SQL INSERT from line protocol (INSERT weather,city=Oslo temp=21.5) in InfluxDB 3's dialect.
+var InfluxSQLInsert = regexp.MustCompile(`(?is)^INSERT\s+INTO\s+\S+\s*(\([^)]*\)\s*)?(VALUES|SELECT)\b`)
+
 // influxRegexEnd is the index after the /regular expression/ that starts at i, or 0 when the slash is a division.
 // InfluxQL reads one only after =~ or !~ and after FROM; anywhere else the text stays code, which can only make a
 // statement look like more of a write, never less.

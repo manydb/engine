@@ -177,7 +177,7 @@ func TestRealServer(t *testing.T) {
 	}
 
 	var k struct{ Encoded string }
-	raw, err := s.(*session).do(ctx, "POST", "/_security/api_key", []byte(`{"name":"it","expiration":"1h"}`))
+	raw, err := s.(*session).do(ctx, "POST", "/_security/api_key", map[string]string{"name": "it", "expiration": "1h"})
 	if err != nil || json.Unmarshal(raw, &k) != nil || k.Encoded == "" {
 		t.Fatalf("no API key: %v", err)
 	}

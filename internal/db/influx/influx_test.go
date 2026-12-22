@@ -292,7 +292,7 @@ func TestVersion3(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(r.Rows, [][]any{{nil, nil, nil, "2024-01-01T00:00:00.123456789"}, {nil, int64(math.MaxInt64), nil, "2024-01-01T00:00:00"}}) {
 		t.Errorf("%+v %v", r, err)
 	}
-	if q := f.last(); q != `SELECT * FROM "air" ORDER BY "time" DESC LIMIT 5` {
+	if q := f.last(); q != `SELECT * FROM "air" ORDER BY "time" DESC, "city" DESC LIMIT 5` { // the tags too, or pages could skip a point
 		t.Errorf("%s", q)
 	}
 	fs := db.FilterSet{Filters: []db.Filter{{Column: "n", Op: ">", Value: "10", Enabled: true}, {Column: "time", Op: ">=", Value: "2024-01-01", Enabled: true}, {Column: "ok", Op: "=", Value: "true", Enabled: true}}}
@@ -343,5 +343,14 @@ func TestMaskedTagValues(t *testing.T) {
 	}
 	if _, err := s.Exec(ctx, "SHOW TAG KEYS", 5); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestBasicLoginIsASecret(t *testing.T) {
+	f := newFake(t, "1.8.10")
+	s := open(t, f, func(c *config.Connection) { c.User, c.Password = "me", "pw123456" })
+	f.answers["oops"] = `400 {"error":"bad header Basic bWU6cHcxMjM0NTY="}`
+	if _, err := s.Exec(ctx, "oops", 0); err == nil || strings.Contains(err.Error(), "bWU6") {
+		t.Errorf("%v", err)
 	}
 }

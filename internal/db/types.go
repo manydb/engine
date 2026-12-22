@@ -178,6 +178,21 @@ type RowQuery struct {
 	AsStored bool
 }
 
+// RowID is a key cell that carries the version of the row it was read from, for an engine that makes a write conditional
+// on it (Elasticsearch). It reads and prints as ID. Rows returns it when RowQuery.AsStored is set.
+type RowID struct {
+	ID      string
+	Version any // the driver's own; comparable
+}
+
+func (r RowID) String() string { return r.ID }
+
+// TableResolver is implemented by sessions whose table names can stand for other tables.
+type TableResolver interface {
+	// OneTable says whether name is certainly one table, and that table's own name.
+	OneTable(ctx context.Context, name string) bool
+}
+
 // Seek is "rows whose Column is greater than After". Column is a single integer key.
 type Seek struct {
 	Column string

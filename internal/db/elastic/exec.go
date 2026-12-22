@@ -160,7 +160,7 @@ func (s *session) request(ctx context.Context, r db.ESRequest, limit int) (*db.R
 	if err := s.partial(raw); err != nil {
 		return nil, err
 	}
-	return s.show(raw, limit, masked)
+	return s.show(raw, limit, masked, endpointOf(path))
 }
 
 // maskable says whether the answer names every value by its field, so that masking by name covers it. Aggregations,
@@ -168,6 +168,9 @@ func (s *session) request(ctx context.Context, r db.ESRequest, limit int) (*db.R
 // column; SQL typed as SQL is followed (db.ResultSources).
 func maskable(method, path string) bool {
 	seg := strings.Split(strings.Trim(path, "/"), "/")
+	if seg[0] == "_all" { // every index, as in the request that drops an alias
+		seg[0] = "*"
+	}
 	switch seg[0] {
 	case "", "_cat", "_cluster", "_nodes", "_resolve", "_alias", "_aliases", "_mapping", "_settings", "_stats", "_search", "_mget", "_count", "_bulk", "_data_stream":
 		return !strings.HasSuffix(path, "/template") && !strings.HasSuffix(path, "/translate")
@@ -184,6 +187,70 @@ func maskable(method, path string) bool {
 		return seg[len(seg)-1] != "template"
 	}
 	return false
+}
+
+// endpointOf is the part of a path that says what is asked: _search in /people/_search.
+func endpointOf(path string) string {
+	for i, p := range strings.SplitN(strings.Trim(path, "/"), "/", 3) {
+		if i < 2 && strings.HasPrefix(p, "_") && p != "_all" {
+			return p
+		}
+	}
+	return ""
+}
+
+// ofDocuments are the endpoints whose answers hold values of documents.
+var ofDocuments = map[string]bool{"_search": true, "_mget": true, "_doc": true, "_source": true, "_create": true, "_update": true, "_count": true, "_bulk": true,
+	"_delete_by_query": true, "_update_by_query": true}
+
+// noValues are the members of such an answer that hold no value, or hold it under the name of its field.
+var noValues = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`took timed_out terminated_early num_reduce_phases _shards _clusters _scroll_id pit_id id succeeded num_freed count
+		_index _type _id _version _seq_no _primary_term _routing _ignored found result forced_refresh get status errors items task total created updated deleted batches
+		version_conflicts noops retries throttled throttled_millis throttled_until throttled_until_millis requests_per_second failures slices`) {
+		noValues[k] = true
+	}
+}
+
+// maskedAnswer shows the shapes of an answer in which every value stands under the name of its field: documents, and
+// what noValues lists. Any other shape is errMasked.
+func maskedAnswer(endpoint string, raw []byte, has map[string]json.RawMessage) (res *db.Result, err error) {
+	var h struct{ Hits []json.RawMessage }
+	shown := ""
+	switch {
+	case endpoint == "_source": // the document itself
+		return documentRows([]json.RawMessage{raw})
+	case has["hits"] != nil:
+		shown = "hits"
+		if json.Unmarshal(has["hits"], &h) != nil {
+			return nil, errMasked
+		}
+		res, err = sources(h.Hits)
+	case has["docs"] != nil:
+		shown = "docs"
+		if json.Unmarshal(has["docs"], &h.Hits) != nil {
+			return nil, errMasked
+		}
+		res, err = sources(h.Hits)
+	case has["_source"] != nil:
+		shown = "_source"
+		res, err = sources([]json.RawMessage{raw})
+	default:
+		for k := range has {
+			if !noValues[k] {
+				return nil, errMasked
+			}
+		}
+		return documentRows([]json.RawMessage{raw})
+	}
+	for k := range has {
+		if err == nil && k != shown && !noValues[k] {
+			res.Message = "only the documents are shown on a connection with masked columns, not the rest of the answer"
+		}
+	}
+	return res, err
 }
 
 // partial finds the failures inside an answer that is itself a success: _bulk and the by-query calls.
@@ -213,7 +280,7 @@ func (s *session) partial(raw []byte) error {
 	return nil
 }
 
-func (s *session) show(raw []byte, limit int, masked bool) (*db.Result, error) {
+func (s *session) show(raw []byte, limit int, masked bool, endpoint string) (*db.Result, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return &db.Result{Message: "done"}, nil
@@ -235,15 +302,17 @@ func (s *session) show(raw []byte, limit int, masked bool) (*db.Result, error) {
 			Hits  []json.RawMessage
 		}
 		switch {
-		case has["hits"] != nil && json.Unmarshal(has["hits"], &h) == nil && (!extra || masked):
-			if !masked && anyExtra(h.Hits) { // fields, highlight, inner_hits: only the whole hit shows them
+		case masked && ofDocuments[endpoint]:
+			res, err = maskedAnswer(endpoint, raw, has)
+			if err == errMasked {
+				return nil, err
+			}
+		case has["hits"] != nil && json.Unmarshal(has["hits"], &h) == nil && !extra:
+			if anyExtra(h.Hits) { // fields, highlight, inner_hits: only the whole hit shows them
 				res, err = documentRows(h.Hits)
 				break
 			}
 			res, err = sources(h.Hits)
-			if extra && err == nil {
-				res.Message = "aggregations are not shown on a connection with masked columns"
-			}
 		case has["docs"] != nil && json.Unmarshal(has["docs"], &h.Hits) == nil && len(h.Hits) > 0 && hasSource(h.Hits[0]):
 			res, err = sources(h.Hits)
 		case has["_source"] != nil:
@@ -257,8 +326,6 @@ func (s *session) show(raw []byte, limit int, masked bool) (*db.Result, error) {
 					res.Truncated = true
 				}
 			}
-		case masked && (has["responses"] != nil || has["fields"] != nil):
-			return nil, errMasked
 		default:
 			res, err = documentRows([]json.RawMessage{raw})
 		}
@@ -511,27 +578,23 @@ func (s *session) bulk(ctx context.Context, ops []docOp) (applied int, err error
 	if err := json.Unmarshal(raw, &a); err != nil || len(a.Items) != len(ops) {
 		return 0, fmt.Errorf("%s: unexpected answer to a bulk request", s.api.Label)
 	}
-	s.mu.Lock()
-	for i, it := range a.Items { // the next edit of the same row is conditional on what this one left
-		for _, r := range it {
-			for _, m := range s.seqs {
-				v, ok := m[r.ID]
-				if !ok || r.Error != nil || v.index != ops[i].index {
-					continue
-				}
-				if ops[i].action == "delete" || r.Seq == nil || r.Term == nil {
-					delete(m, r.ID)
-					continue
-				}
-				v.seq, v.term = *r.Seq, *r.Term
-				m[r.ID] = v
+	gone := ""
+	n := 0
+	for _, it := range a.Items { // deleting what is not there is no error to _bulk
+		for action, r := range it {
+			if action == "delete" && r.Status == http.StatusNotFound && r.Error == nil || r.Error != nil && r.Error.Type == "document_missing_exception" {
+				gone, r.Error = r.ID, nil
+				it[action] = r
+				n++
 			}
 		}
 	}
-	s.mu.Unlock()
 	failed, first := bulkFailures(a.Items)
 	if failed > 0 {
-		return len(ops) - failed, errors.New(s.api.Text(first))
+		return len(ops) - failed - n, errors.New(s.api.Text(first))
+	}
+	if n > 0 {
+		return len(ops) - n, fmt.Errorf("document %s: %w", gone, db.ErrRowGone)
 	}
 	return len(ops), nil
 }

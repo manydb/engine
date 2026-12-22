@@ -488,7 +488,7 @@ var hostedEngine = map[string]bool{config.Snowflake: true, config.BigQuery: true
 
 // engineNote says what the login fields mean for the engines that use them in their own way.
 var engineNote = map[string]string{
-	config.LibSQL:   "password: the auth token, if the server wants one",
+	config.LibSQL:   "password: the auth token, if the server wants one; a server elsewhere is reached over https unless SSL mode is disable",
 	config.Turso:    "host: name-org.turso.io, password: the database token",
 	config.D1:       "host: the account id, password: an API token, database: its name or id",
 	config.Athena:   "user/password: AWS access key; options: region=… ;; workgroup=… ;; output_location=s3://…",

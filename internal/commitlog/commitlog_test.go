@@ -188,3 +188,13 @@ func (c *counting) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) 
 	}
 	return c.Session.Rows(ctx, q)
 }
+
+func TestNestedMaskedValuesAreNotLogged(t *testing.T) {
+	row := &Row{}
+	m := map[string]value{}
+	row.set(m, "address", `{"city":"`+db.Masked+`","zip":1}`)
+	row.set(m, "age", int64(3))
+	if len(m) != 1 || len(row.Masked) != 1 || row.Masked[0] != "address" {
+		t.Errorf("%v %v", m, row.Masked)
+	}
+}

@@ -21,7 +21,6 @@ const (
 	keepAlive = "2m"
 	maxWindow = 10000
 	maxWalks  = 4
-	maxSeqs   = 100000
 )
 
 type obj = map[string]any
@@ -65,10 +64,18 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.remember(q.Name, hits)
 	res, err := documents(hits, m, q.Columns)
 	if err != nil {
 		return nil, err
+	}
+	if q.AsStored { // rows that can be edited: a later write is conditional on what this read saw
+		for c, col := range res.Columns {
+			for i, h := range hits {
+				if col.Name == "_id" && h.Seq != nil && h.Term != nil {
+					res.Rows[i][c] = db.RowID{ID: h.ID, Version: version{h.Index, h.Routing, *h.Seq, *h.Term}}
+				}
+			}
+		}
 	}
 	res.Duration = time.Since(start)
 	return res, nil
@@ -122,9 +129,9 @@ func (s *session) page(ctx context.Context, index string, body obj, order []any,
 }
 
 func (s *session) openWalk(ctx context.Context, index string, order []any) (*walk, error) {
-	path, tie := "/"+esc(index)+"/_pit?keep_alive="+keepAlive, "_shard_doc"
-	if s.open {
-		path, tie = "/"+esc(index)+"/_search/point_in_time?keep_alive="+keepAlive, "_id"
+	path, tie := "/"+esc(index)+"/_pit?keep_alive="+keepAlive, []any{map[string]string{"_shard_doc": "asc"}}
+	if s.open { // an _id is unique in one index only, and an alias can have several
+		path, tie = "/"+esc(index)+"/_search/point_in_time?keep_alive="+keepAlive, []any{map[string]string{"_index": "asc"}, map[string]string{"_id": "asc"}}
 	}
 	raw, err := s.do(ctx, http.MethodPost, path, nil)
 	if err != nil {
@@ -137,7 +144,7 @@ func (s *session) openWalk(ctx context.Context, index string, order []any) (*wal
 	if err := json.Unmarshal(raw, &p); err != nil || p.ID == "" && p.Pit == "" {
 		return nil, &apiError{status: http.StatusBadRequest, text: "no point in time"}
 	}
-	return &walk{pit: p.ID + p.Pit, sort: append(append([]any{}, order...), map[string]string{tie: "asc"}), marks: map[int][]json.RawMessage{0: nil}}, nil
+	return &walk{pit: p.ID + p.Pit, sort: append(append([]any{}, order...), tie...), marks: map[int][]json.RawMessage{0: nil}}, nil
 }
 
 // follow reads a page of a walk; end says that no document follows it.
@@ -270,22 +277,6 @@ func (s *session) closePIT(id string) {
 		return
 	}
 	s.do(ctx, http.MethodDelete, "/_pit", obj{"id": id})
-}
-
-// remember keeps the version of each document that was read, for the condition of a later write.
-func (s *session) remember(name string, hits []hit) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m := s.seqs[name]
-	if m == nil || len(m) > maxSeqs {
-		m = map[string]version{}
-		s.seqs[name] = m
-	}
-	for _, h := range hits {
-		if h.Seq != nil && h.Term != nil {
-			m[h.ID] = version{h.Index, h.Routing, *h.Seq, *h.Term}
-		}
-	}
 }
 
 // documents turns hits into rows: _id, the fields of the mapping, then fields only the documents have.

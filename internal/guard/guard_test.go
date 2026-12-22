@@ -563,3 +563,65 @@ func TestCursorRefusedAndMissing(t *testing.T) {
 		t.Errorf("a driver without cursors: %v %v", cur, err)
 	}
 }
+
+func wrap(t *testing.T, s db.Session, mask []string) db.Session {
+	t.Helper()
+	w, err := Wrap(s, config.Connection{Name: "c", Mask: mask}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// aliasStub is an engine whose names can stand for other tables.
+type aliasStub struct{ *stub }
+
+func (aliasStub) OneTable(_ context.Context, name string) bool { return name == "people" }
+
+func TestMaskedDocuments(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "mongo"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "_id"}, {Name: "address"}},
+		Rows: [][]any{{"1", `{"city":"Oslo","zip":1.10}`}}, Docs: []string{`{"_id":"1","address":{"city":"Oslo","zip":1.10}}`}}}
+	s := wrap(t, st, []string{"city"})
+	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "people"}})
+	if err != nil || strings.Contains(r.Rows[0][1].(string)+r.Docs[0], "Oslo") {
+		t.Fatalf("%+v %v", r, err)
+	}
+	cell := r.Rows[0][1]
+	for _, c := range []db.Change{
+		{Kind: db.Update, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "address", Val: strings.Replace(cell.(string), "1.10", "2", 1)}}},
+		{Kind: db.Insert, Set: []db.KeyVal{{Col: "address", Val: cell}}},
+		{Kind: db.Delete, Key: []db.KeyVal{{Col: "address", Val: cell}}},
+	} {
+		if _, err := s.Plan([]db.Change{c}); err == nil || !strings.Contains(err.Error(), "masked") {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Insert, Set: []db.KeyVal{{Col: "address", Val: `{"city":"Rome"}`}}}}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestMaskWhenANameIsSeveralTables(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "elasticsearch"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "email"}, {Name: "address"}}, Rows: [][]any{{"a@b.c", `{"email":"d@b.c"}`}}}}
+	s := wrap(t, aliasStub{st}, []string{"logs.email"})
+	hidden := func(r *db.Result, err error) bool {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Rows[0][0] == Masked && !strings.Contains(r.Rows[0][1].(string), "@")
+	}
+	for q, want := range map[string]bool{`SELECT * FROM people`: false, `SELECT * FROM "lo*"`: true, `SELECT * FROM "logs,people"`: true, `SELECT * FROM everything`: true} {
+		if got := hidden(s.Exec(ctx, q, 5)); got != want {
+			t.Errorf("%s: hidden %v", q, got)
+		}
+	}
+	for n, want := range map[string]bool{"people": false, "everything": true} {
+		if got := hidden(s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: n}})); got != want {
+			t.Errorf("%s: hidden %v", n, got)
+		}
+	}
+	if !hidden(wrap(t, st, []string{"logs.email"}).Exec(ctx, `SELECT * FROM people`, 5)) {
+		t.Error("a session that cannot tell hides")
+	}
+}

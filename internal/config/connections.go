@@ -215,9 +215,30 @@ func SplitEndpointHost(host string) (scheme, hostname, port string, err error) {
 	return scheme, u.Hostname(), u.Port(), nil
 }
 
+// LibSQLScheme is what libsql:// means for the host: https, because the token travels with every request. A server on
+// this machine, or ssl_mode = disable (?tls=0), is plain http.
+func (c Connection) LibSQLScheme() string {
+	scheme, host, _, err := SplitEndpointHost(c.Host)
+	ip := net.ParseIP(host)
+	switch {
+	case err == nil && scheme != "":
+		return scheme
+	case c.SSLMode == "disable":
+		return "http"
+	case c.SSLMode != "" && c.SSLMode != "prefer":
+		return "https"
+	case strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback():
+		return "http"
+	}
+	return "https"
+}
+
 func (c Connection) EffectivePort() int {
 	if c.Port != 0 {
 		return c.Port
+	}
+	if c.Driver == LibSQL && c.LibSQLScheme() == "https" {
+		return 443
 	}
 	return DefaultPort(c.Driver)
 }

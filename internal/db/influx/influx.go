@@ -72,6 +72,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	}
 	scheme := "Token"
 	if c.Password != "" {
+		api.Secret = append(api.Secret, base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password)))
 		api.Auth = func(r *http.Request, _ []byte) error {
 			if c.User != "" {
 				r.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.User+":"+c.Password)))

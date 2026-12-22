@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 // Plan writes one request per change. An update sends only the changed fields.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
+	found, err := s.versions(changes)
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range changes {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		m, err := s.metaOf(ctx, c.Name)
@@ -25,7 +30,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		text, err := s.planOne(m, c)
+		text, err := s.planOne(m, c, found[c.Name])
 		if err != nil {
 			return nil, err
 		}
@@ -34,7 +39,53 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return out, nil
 }
 
-func (s *session) planOne(m *meta, c db.Change) (string, error) {
+// target is the document a change is for. ok says that its key carries the version the row was read with.
+func target(c db.Change) (id string, v version, ok bool) {
+	for _, kv := range c.Key {
+		if kv.Col == "_id" && !db.IsNull(kv.Val) {
+			id = db.FormatValue(kv.Val)
+			if r, isRow := kv.Val.(db.RowID); isRow {
+				v, ok = r.Version.(version)
+			}
+		}
+	}
+	return id, v, ok
+}
+
+// versions looks up the documents whose version the changes do not carry (an undo, a data comparison), so that no
+// write goes out without a condition.
+func (s *session) versions(changes []db.Change) (map[string]map[string]version, error) {
+	ask := map[string][]string{}
+	for _, c := range changes {
+		if id, _, ok := target(c); c.Kind != db.Insert && id != "" && !ok {
+			ask[c.Name] = append(ask[c.Name], id)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out := map[string]map[string]version{}
+	for name, ids := range ask {
+		out[name] = map[string]version{}
+		for part := range slices.Chunk(ids, 1000) {
+			hits, _, err := s.search(ctx, "/"+esc(name)+"/_search?allow_partial_search_results=false", obj{"query": obj{"ids": obj{"values": part}}, "size": maxWindow,
+				"_source": false, "seq_no_primary_term": true, "track_total_hits": false})
+			if err != nil {
+				return nil, fmt.Errorf("read the versions of the documents: %w", err)
+			}
+			for _, h := range hits {
+				if old, dup := out[name][h.ID]; dup && old.index != h.Index {
+					return nil, fmt.Errorf("%s has several documents with the _id %s: change it in its own index", name, h.ID)
+				}
+				if h.Seq != nil && h.Term != nil {
+					out[name][h.ID] = version{h.Index, h.Routing, *h.Seq, *h.Term}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *session) planOne(m *meta, c db.Change, found map[string]version) (string, error) {
 	var set []member
 	var unset []string
 	whole := false // an object in a partial document would be merged into the old one instead of replacing it
@@ -71,24 +122,18 @@ func (s *session) planOne(m *meta, c db.Change) (string, error) {
 		}
 		return "PUT /" + esc(c.Name) + "/_create/" + esc(id) + "\n" + pretty(json.RawMessage(compose(set))), nil
 	}
-	for _, kv := range c.Key {
-		if kv.Col == "_id" && !db.IsNull(kv.Val) {
-			id = db.FormatValue(kv.Val)
-		}
-	}
+	id, v, known := target(c)
 	if id == "" {
 		return "", errors.New("the row has no _id, so its document cannot be identified")
 	}
-	s.mu.Lock()
-	v, known := s.seqs[c.Name][id]
-	s.mu.Unlock()
-	index, query := c.Name, ""
-	if known {
-		index = v.index
-		query = fmt.Sprintf("?if_seq_no=%d&if_primary_term=%d", v.seq, v.term)
-		if v.routing != "" {
-			query += "&routing=" + url.QueryEscape(v.routing)
+	if !known {
+		if v, known = found[id]; !known {
+			return "", fmt.Errorf("document %s: %w", id, db.ErrRowGone)
 		}
+	}
+	index, query := v.index, fmt.Sprintf("?if_seq_no=%d&if_primary_term=%d", v.seq, v.term)
+	if v.routing != "" {
+		query += "&routing=" + url.QueryEscape(v.routing)
 	}
 	if c.Kind == db.Delete {
 		return "DELETE /" + esc(index) + "/_doc/" + esc(id) + query, nil

@@ -181,6 +181,8 @@ func (d Dialect) Literal(v any) string {
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
 		return d.BytesLiteral(x)
+	case RowID:
+		return d.Literal(x.ID)
 	case bool:
 		if d.NoBool {
 			if x {

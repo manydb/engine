@@ -27,11 +27,14 @@ import (
 // maxBody bounds one answer; the row limit keeps ordinary ones far below it.
 const maxBody = 256 << 20
 
-// TLS reads the connection's TLS settings for host; nil means the defaults (the system's certificates).
+// TLS reads the connection's TLS settings for host, which is reached over https; nil means the defaults (the system's
+// certificates). Without a mode that says less, the certificate is checked, against ssl_ca when there is one.
 func TLS(c config.Connection, host string) (*tls.Config, error) {
 	switch c.SSLMode {
-	case "", "disable", "prefer":
-		return nil, nil
+	case "", "disable", "prefer": // the https:// of the host wins
+		if c.SSLCA == "" && c.SSLCert == "" && c.SSLKey == "" {
+			return nil, nil
+		}
 	case "require", "verify-ca", "verify-full", "verify-identity":
 	default:
 		return nil, fmt.Errorf("unsupported ssl_mode %q for %s", c.SSLMode, c.Driver)
@@ -84,6 +87,9 @@ func Endpoint(c config.Connection, scheme string) (string, error) {
 	if host == "" {
 		return "", fmt.Errorf("connection %q: the host is missing", c.Name)
 	}
+	if c.Driver == config.LibSQL {
+		scheme = c.LibSQLScheme()
+	}
 	switch {
 	case typed != "":
 		scheme = typed
@@ -123,13 +129,20 @@ func New(label, base string, c config.Connection, dial db.DialFunc) (*Client, er
 	if err != nil {
 		return nil, fmt.Errorf("connection %q: the endpoint is not a URL", c.Name)
 	}
-	tc, err := TLS(c, u.Hostname())
-	if err != nil {
-		return nil, err
+	var tc *tls.Config
+	switch {
+	case u.Scheme == "https":
+		if tc, err = TLS(c, u.Hostname()); err != nil {
+			return nil, err
+		}
+	case c.SSLMode != "" && c.SSLMode != "disable" && c.SSLMode != "prefer":
+		return nil, fmt.Errorf("connection %q: the address starts with http://, which is not encrypted, but ssl_mode is %s: write https://, or set ssl_mode to disable", c.Name, c.SSLMode)
+	case c.SSLMode == "" && c.SSLCA+c.SSLCert+c.SSLKey != "":
+		return nil, fmt.Errorf("connection %q: there is a certificate but the connection is not encrypted: set ssl_mode, or write https:// before the host", c.Name)
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if dial != nil {
-		tr.DialContext = dial
+		tr.DialContext, tr.Proxy = dial, nil // through the tunnel, not to the proxy of the environment
 	}
 	if tc != nil {
 		tr.TLSClientConfig = tc
