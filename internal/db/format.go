@@ -3,7 +3,9 @@ package db
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -48,9 +50,25 @@ var (
 
 // EditedValue is the value to send for an edited cell. A binary cell is shown and edited as \x and hex digits, which
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
+// A SQLite column declared without a type stores what it is given, so there a number stays a number.
 func EditedValue(v, orig any, colType string) any {
 	s, ok := v.(string)
-	if !ok || !hexValue.MatchString(s) {
+	if !ok {
+		return v
+	}
+	if colType == "" {
+		switch orig.(type) {
+		case int64, float64:
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return n
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+				return f
+			}
+			return v
+		}
+	}
+	if !hexValue.MatchString(s) {
 		return v
 	}
 	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) {

@@ -41,17 +41,19 @@ func TestGridNavigationAndClamp(t *testing.T) {
 // A binary cell is edited as \x and hex digits; only PostgreSQL would read that text as bytes.
 func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
 	g := &Grid{W: 80, H: 10, Editable: true}
-	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "data", Type: "blob"}, {Name: "note", Type: "text"}, {Name: "any"}},
-		[][]any{{int64(1), nil, "a", []byte{1}}})
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "data", Type: "blob"}, {Name: "note", Type: "text"}, {Name: "any"}, {Name: "n"}},
+		[][]any{{int64(1), nil, "a", []byte{1}, int64(5)}})
 	for c := 1; c <= 3; c++ {
 		g.GoCol(c, false)
 		g.SetCell(`\x00FF`)
 	}
+	g.GoCol(4, false)
+	g.SetCell("6")
 	g.AddRow()
 	g.GoCol(1, false)
 	g.SetCell(`\x0a`)
 	ch := g.Changes(db.ObjRef{Name: "t"})
-	want := []any{[]byte{0, 0xff}, `\x00FF`, []byte{0, 0xff}} // a blob column, a text column, a cell that held bytes
+	want := []any{[]byte{0, 0xff}, `\x00FF`, []byte{0, 0xff}, int64(6)} // a blob column, a text column, a cell that held bytes, a number without a column type
 	for i, w := range want {
 		if got := ch[0].Set[i].Val; !reflect.DeepEqual(got, w) {
 			t.Errorf("%s: sent %#v, want %#v", ch[0].Set[i].Col, got, w)
