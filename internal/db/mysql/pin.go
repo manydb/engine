@@ -28,7 +28,34 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 	pool.SetMaxIdleConns(1)
 	pool.SetConnMaxIdleTime(0) // never recycle: the connection holds the session state
 	p.pool = pool
+	if db.IsForScript(ctx) {
+		return script{pinned{p}, s}, nil
+	}
 	return pinned{p}, nil
+}
+
+// script is the connection of a dump (see db.ForScript). What the dump sets, its USE included, holds for all of its
+// batches and ends with the connection.
+type script struct {
+	pinned
+	parent *session
+}
+
+func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
+	if err := s.session.Apply(ctx, stmts); err != nil {
+		return err
+	}
+	if _, err := s.db().ExecContext(ctx, "COMMIT"); err != nil { // after the dump's SET autocommit = 0 a batch with DDL is still open
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+func (s script) Close() error {
+	s.parent.mu.Lock()
+	s.parent.cols, s.parent.versioned = map[string][]string{}, map[string]bool{} // the dump may have changed the tables
+	s.parent.mu.Unlock()
+	return s.pinned.Close()
 }
 
 type pinned struct{ *session }

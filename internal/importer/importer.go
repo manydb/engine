@@ -416,6 +416,15 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 
 	if o.Source == "sql" {
+		// a dump's settings (SET foreign_key_checks = 0) must hold for all of its batches and for no other tab
+		if pn, ok := sess.(db.Pinner); ok && dialect == "mysql" {
+			pin, err := pn.Pin(db.ForScript(ctx))
+			if err != nil {
+				return err
+			}
+			defer pin.Close()
+			ap = pin
+		}
 		var stmts []db.Statement
 		err := streamSQL(ctx, r, dialect, func(text string) error {
 			stmts = append(stmts, db.Statement{Text: text})
