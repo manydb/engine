@@ -45,7 +45,7 @@ func TestLatency(t *testing.T) {
 		"cassandra://manydb:manydb@127.0.0.1:59042/manydb",
 		"dynamodb://manydb:manydb@127.0.0.1:58000/?region=us-east-1",
 		"libsql://127.0.0.1:58080",
-		"elasticsearch://127.0.0.1:59200",
+		"elasticsearch://elastic:manydb@127.0.0.1:59200",
 		"influxdb://manydb:manydb@127.0.0.1:58086/manydb",
 	}
 	fmt.Printf("\n%-12s %9s %9s %9s %9s %9s %9s  %s\n", "engine", "connect", "reconnect", "ping", "objects", "page", "count", "table")
