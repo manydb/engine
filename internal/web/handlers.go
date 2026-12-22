@@ -453,6 +453,7 @@ type colJSON struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
 	PK   bool   `json:"pk,omitempty"`
+	Auto bool   `json:"auto,omitempty"` // the server gives a new row its value (db.ServerFills)
 }
 
 type resultJSON struct {
@@ -470,8 +471,8 @@ type resultJSON struct {
 }
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
-func toJSON(res *db.Result, meta []db.Column) resultJSON {
-	pk := map[string]bool{}
+func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
+	pk, filled := map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
 		if c.PK {
 			pk[c.Name] = true
@@ -483,7 +484,7 @@ func toJSON(res *db.Result, meta []db.Column) resultJSON {
 		DurationMs: res.Duration.Milliseconds(), Truncated: res.Truncated,
 	}
 	for i, c := range res.Columns {
-		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name]}
+		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name]}
 	}
 	for i, row := range res.Rows {
 		cells := make([]*string, len(row))
@@ -529,7 +530,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out := toJSON(res, cols)
+	out := toJSON(res, ss.o.Sess.Caps().Dialect, cols)
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
@@ -732,7 +733,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if run.pin != "" && db.MovesNames(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.moved(run.pin)
 	}
-	item.resultJSON = toJSON(res, nil)
+	item.resultJSON = toJSON(res, "", nil)
 	if cur != nil {
 		item.Cursor = ss.keepCursor(run.tab, st.Text, cur, len(res.Rows))
 	}
@@ -853,6 +854,9 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	changes, err := buildChanges(c, req)
 	if err != nil {
 		return nil, err
+	}
+	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
+		return nil, bad("%v", err)
 	}
 	sess, release, err := ss.saveOn(c.tab) // it may read the rows, which only the tab's transaction sees
 	if err != nil {

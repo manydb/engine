@@ -731,3 +731,32 @@ func TestExplainAndPage(t *testing.T) {
 		t.Errorf("paged %v %v", r, err)
 	}
 }
+
+// Only the key that is the rowid gets a value by itself; SQLite stores NULL in the others that are not NOT NULL.
+func TestWhichKeySQLiteFills(t *testing.T) {
+	s, _ := open(t, nil)
+	for def, want := range map[string]bool{
+		"id INTEGER PRIMARY KEY": true, "id integer primary key AUTOINCREMENT": true, "id INTEGER, PRIMARY KEY (id)": true, "id INTEGER PRIMARY KEY, u TEXT UNIQUE": true,
+		"id INTEGER PRIMARY KEY DESC": false, "id INT PRIMARY KEY": false, "id TEXT PRIMARY KEY": false, "id INTEGER, b INTEGER, PRIMARY KEY (id, b)": false,
+	} {
+		if _, err := s.Exec(ctx, "DROP TABLE IF EXISTS k", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Exec(ctx, "CREATE TABLE k ("+def+", v)", 0); err != nil {
+			if _, err = s.Exec(ctx, "CREATE TABLE k (v, "+def+")", 0); err != nil {
+				t.Fatal(def, err)
+			}
+		}
+		cols, err := s.Columns(ctx, db.ObjRef{Name: "k", Kind: db.KindTable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Exec(ctx, "INSERT INTO k (v) VALUES (1)", 0); err != nil {
+			t.Fatal(def, err)
+		}
+		filled := rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "k"}, Columns: []string{"id"}})[0][0] != nil
+		if got := db.ServerFills("sqlite", cols)["id"]; got != want || filled != want {
+			t.Errorf("%s: ServerFills %v, SQLite filled it %v, want %v", def, got, filled, want)
+		}
+	}
+}

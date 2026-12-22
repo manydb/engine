@@ -134,7 +134,7 @@ func toPanelOut(pr board.PanelResult) panelOut {
 		p.Error = pr.Err.Error()
 	}
 	if pr.Result != nil && pr.Panel.Kind == "table" {
-		rj := toJSON(pr.Result, nil)
+		rj := toJSON(pr.Result, "", nil)
 		p.Result = &rj
 	}
 	return p

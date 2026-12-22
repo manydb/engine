@@ -152,15 +152,22 @@ func TestGridChanges(t *testing.T) {
 }
 
 func TestGridDuplicateAndSelection(t *testing.T) {
-	g := testGrid()
-	g.Move(1, 0, true) // select rows 0..1
-	g.DuplicateRows()
-	if len(g.Rows) != 5 || g.Rows[2].State != rowNew || g.Rows[2].Cur[1] != "Ann" || g.Rows[3].Cur[1] != "Bob" {
-		t.Fatalf("%d rows", len(g.Rows))
-	}
-	ch := g.Changes(db.ObjRef{Name: "t"})
-	if len(ch) != 2 || ch[0].Kind != db.Insert || len(ch[0].Set) != 3 {
-		t.Errorf("duplicates insert every column: %+v", ch)
+	for _, filled := range []bool{true, false} { // an auto increment key, and one the user gives
+		g := testGrid()
+		g.Cols[0].Filled = filled
+		g.Move(1, 0, true) // select rows 0..1
+		g.DuplicateRows()
+		if len(g.Rows) != 5 || g.Rows[2].State != rowNew || g.Rows[2].Cur[1] != "Ann" || g.Rows[3].Cur[1] != "Bob" {
+			t.Fatalf("%d rows", len(g.Rows))
+		}
+		ch := g.Changes(db.ObjRef{Name: "t"})
+		want := 3
+		if filled {
+			want = 2
+		}
+		if len(ch) != 2 || ch[0].Kind != db.Insert || len(ch[0].Set) != want || (g.Rows[2].Cur[0] == db.Default) != filled {
+			t.Errorf("filled by the server %v: %+v", filled, ch)
+		}
 	}
 }
 

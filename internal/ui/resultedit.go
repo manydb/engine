@@ -110,7 +110,9 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 		}
 	}
 	have := map[string]bool{}
+	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
+		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
@@ -185,7 +187,11 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if err := rv.grid.BadCell(); err != nil {
 		return nil, err
 	}
-	return t.sess().Plan(rv.grid.Changes(*rv.ref))
+	ch := rv.grid.Changes(*rv.ref)
+	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
+		return nil, err
+	}
+	return t.sess().Plan(ch)
 }
 
 func (t *queryTab) Commit() tea.Cmd {

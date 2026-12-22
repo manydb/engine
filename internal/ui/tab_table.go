@@ -564,7 +564,7 @@ func (t *tableTab) describeQuery() string {
 }
 
 func (t *tableTab) fill(res *db.Result) {
-	pk, shared := map[string]bool{}, map[string]bool{}
+	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
 	types := map[string]string{}
 	for _, c := range t.cols {
 		pk[c.Name], shared[c.Name], types[c.Name] = c.PK, c.KeyNotUnique, c.Type
@@ -575,7 +575,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Filled: filled[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -607,12 +607,13 @@ func (t *tableTab) applyCols() {
 	if t.cols == nil || len(t.grid.Cols) == 0 {
 		return
 	}
-	by := map[string]db.Column{}
+	by, filled := map[string]db.Column{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
 	for _, c := range t.cols {
 		by[c.Name] = c
 	}
 	for i := range t.grid.Cols {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
+			t.grid.Cols[i].Filled = filled[c.Name]
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
 			if t.grid.Cols[i].Type == "" {
 				t.grid.Cols[i].Type = c.Type
@@ -1096,7 +1097,11 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 	if err := t.grid.BadCell(); err != nil {
 		return nil, err
 	}
-	return t.ws.sess.Plan(t.grid.Changes(t.ref))
+	ch := t.grid.Changes(t.ref)
+	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
+		return nil, err
+	}
+	return t.ws.sess.Plan(ch)
 }
 
 func (t *tableTab) Discard() {
