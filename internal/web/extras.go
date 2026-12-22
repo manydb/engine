@@ -221,6 +221,6 @@ func (s *Server) notebookReport(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	report, cells := ui.NotebookReport(ctx, ss.o.Sess, ss.conn, req.Text, req.Title, format)
+	report, cells := ui.NotebookReport(ctx, ss.o.Sess, ss.connection(), req.Text, req.Title, format)
 	return map[string]any{"name": "notebook." + ext, "content": report, "cells": cells}, nil
 }

@@ -210,6 +210,49 @@ func OpenTunnel(ctx context.Context, cfg *config.SSH) (*Tunnel, error) {
 	return openTunnel(ctx, cfg, false, nil)
 }
 
+// knownHostAlgos orders the host key algorithms for addr with the types known_hosts has for it first, as ssh does: a
+// server with several keys must show the one that can be checked. nil (the library's order) for an unknown host.
+func knownHostAlgos(check ssh.HostKeyCallback, addr string) []string {
+	var ke *knownhosts.KeyError
+	if err := check(addr, &net.TCPAddr{}, noKey{}); !errors.As(err, &ke) || len(ke.Want) == 0 {
+		return nil
+	}
+	known := map[string]bool{}
+	for _, w := range ke.Want {
+		known[w.Key.Type()] = true
+		if data, err := os.ReadFile(w.Filename); err == nil { // the library does not tell a host's own key from the authority that signs it
+			if lines := strings.Split(string(data), "\n"); w.Line <= len(lines) && strings.HasPrefix(strings.TrimSpace(lines[w.Line-1]), "@cert-authority") {
+				known["cert"] = true
+			}
+		}
+	}
+	keyType := func(algo string) string {
+		switch {
+		case strings.Contains(algo, "-cert-"):
+			return "cert"
+		case algo == ssh.KeyAlgoRSASHA256 || algo == ssh.KeyAlgoRSASHA512:
+			return ssh.KeyAlgoRSA
+		}
+		return algo
+	}
+	var first, rest []string
+	for _, a := range append(ssh.SupportedAlgorithms().HostKeys, ssh.InsecureAlgorithms().HostKeys...) {
+		if known[keyType(a)] {
+			first = append(first, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return append(first, rest...)
+}
+
+// noKey is a host key no known_hosts line holds: asking for it lists the ones that are there.
+type noKey struct{}
+
+func (noKey) Type() string                        { return "none" }
+func (noKey) Marshal() []byte                     { return []byte("none") }
+func (noKey) Verify([]byte, *ssh.Signature) error { return errors.New("not a key") }
+
 func openTunnel(ctx context.Context, cfg *config.SSH, isHop bool, signer ssh.Signer) (*Tunnel, error) {
 	if cfg == nil || cfg.Host == "" {
 		return nil, errors.New("ssh tunnel needs a host")
@@ -291,7 +334,7 @@ func openTunnel(ctx context.Context, cfg *config.SSH, isHop bool, signer ssh.Sig
 	// conn when the handshake takes too long or ctx ends.
 	timer := time.AfterFunc(20*time.Second, func() { raw.Close() })
 	stopCtx := context.AfterFunc(ctx, func() { raw.Close() })
-	cc, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: cfg.User, Auth: auth, HostKeyCallback: hostKey, Timeout: 15 * time.Second})
+	cc, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: cfg.User, Auth: auth, HostKeyCallback: hostKey, HostKeyAlgorithms: knownHostAlgos(hostKey, addr), Timeout: 15 * time.Second})
 	timer.Stop()
 	stopCtx()
 	if err != nil {

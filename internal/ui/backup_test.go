@@ -144,3 +144,12 @@ func TestM7RestoreIntoANewDatabase(t *testing.T) {
 	}
 	h.want("Restore in.sql") // then the restore runs against it
 }
+
+func TestBackupThroughATunnelIsRefusedAtOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.SSH = &config.SSH{Host: "bastion"}
+	h.run("backup")
+	h.want("SSH tunnel")
+	h.wantNot("File-name pattern")
+}

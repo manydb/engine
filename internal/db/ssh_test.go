@@ -2,6 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"net"
 	"os"
 	"path/filepath"
@@ -10,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"manydb/internal/config"
 )
@@ -72,5 +80,78 @@ func TestHandshakeDeadlineAndHopNeverGetsTargetPassword(t *testing.T) {
 	_, err = OpenTunnel(context.Background(), &config.SSH{Host: "target", User: "u", Password: "x", ProxyJump: ln.Addr().String()})
 	if err == nil || !strings.Contains(err.Error(), "no key") {
 		t.Errorf("hop err = %v", err)
+	}
+}
+
+// A server with several host keys shows the one known_hosts has, whatever the library would ask for first.
+func TestTunnelAsksForTheKnownHostKey(t *testing.T) {
+	_, edKey, _ := ed25519.GenerateKey(rand.Reader)
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	cfg := &ssh.ServerConfig{PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, nil }}
+	var keys []ssh.Signer
+	for _, k := range []any{edKey, ecKey, rsaKey} {
+		s, err := ssh.NewSignerFromKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, s)
+		cfg.AddHostKey(s)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				if _, chans, reqs, err := ssh.NewServerConn(c, cfg); err == nil {
+					go ssh.DiscardRequests(reqs)
+					for ch := range chans {
+						ch.Reject(ssh.Prohibited, "")
+					}
+				}
+			}()
+		}
+	}()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SSH_AUTH_SOCK", "")
+	os.MkdirAll(filepath.Join(home, ".ssh"), 0o700)
+	known := filepath.Join(home, ".ssh", "known_hosts")
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	p, _ := strconv.Atoi(port)
+	open := func(k ssh.PublicKey) error {
+		os.WriteFile(known, []byte(knownhosts.Line([]string{knownhosts.Normalize(ln.Addr().String())}, k)+"\n"), 0o600)
+		tun, err := OpenTunnel(context.Background(), &config.SSH{Host: host, Port: p, User: "u", Password: "x"})
+		if err == nil {
+			tun.Close()
+		}
+		return err
+	}
+	for _, k := range keys {
+		if err := open(k.PublicKey()); err != nil {
+			t.Errorf("only %s is known: %v", k.PublicKey().Type(), err)
+		}
+	}
+	// a key that really changed still fails
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	s, _ := ssh.NewSignerFromKey(other)
+	if err := open(s.PublicKey()); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Errorf("a changed key: %v", err)
+	}
+	// a host known by the authority that signs its keys still asks for a certificate first
+	os.WriteFile(known, []byte("@cert-authority "+knownhosts.Line([]string{"*"}, keys[0].PublicKey())+"\n"), 0o600)
+	check, err := knownhosts.New(known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := knownHostAlgos(check, "h:22"); len(a) == 0 || !strings.Contains(a[0], "-cert-") {
+		t.Errorf("%v", a)
 	}
 }
