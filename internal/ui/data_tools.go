@@ -488,7 +488,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 			cols, err := sess.Columns(ctx, ref)
 			var stmts []db.Statement
 			if err == nil {
-				changes := tools.FakeRows(cols, n, seed)
+				changes := tools.FakeRows(sess.Caps().Dialect, cols, n, seed)
 				for i := range changes {
 					changes[i].ObjRef = ref
 				}

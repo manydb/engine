@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"manydb/internal/db"
 	"net/http"
 	"slices"
@@ -13,12 +14,20 @@ const maxPins = 8
 // pinTTL is how long a pinned connection may sit unused before it is released (an open transaction holds locks).
 var pinTTL = 10 * time.Minute
 
+// sweepPins releases the pins that have been idle for ttl; one with a statement still running is not idle. A tab that
+// had a transaction open is remembered, so its next run is refused (lostTx) instead of committing on a new connection.
 func (ss *session) sweepPins(ttl time.Duration) {
 	ss.pinMu.Lock()
 	var old []db.Session
 	for tab, p := range ss.pins {
-		if time.Since(ss.pinUsed[tab]) > ttl {
+		if ss.pinBusy[tab] == 0 && time.Since(ss.pinUsed[tab]) > ttl {
 			old = append(old, p)
+			if st := ss.pinTx[tab]; st.tx {
+				if ss.pinLost == nil {
+					ss.pinLost = map[string]lostPin{}
+				}
+				ss.pinLost[tab] = lostPin{auto: st.auto, idle: ttl}
+			}
 			delete(ss.pins, tab)
 			delete(ss.pinUsed, tab)
 			delete(ss.pinTx, tab)
@@ -31,6 +40,27 @@ func (ss *session) sweepPins(ttl time.Duration) {
 	}
 }
 
+// lostPin is a tab whose open transaction the sweep rolled back; auto as in pinState.
+type lostPin struct {
+	auto bool
+	idle time.Duration
+}
+
+// lostTx answers the first request of a tab after its open transaction was rolled back: nothing runs, because what was
+// meant for the transaction would be committed on its own. The error carries the tab's state like a run's answer does,
+// so the browser stops showing the transaction as open.
+func (ss *session) lostTx(tab string) error {
+	ss.pinMu.Lock()
+	l, ok := ss.pinLost[tab]
+	delete(ss.pinLost, tab)
+	ss.pinMu.Unlock()
+	if tab == "" || !ok {
+		return nil
+	}
+	return &apiErr{Code: http.StatusBadRequest, Msg: fmt.Sprintf("the transaction of this tab was rolled back after %d idle minutes, so this was not run; start again from BEGIN", int(l.idle.Minutes())),
+		Extra: map[string]any{"transactionLost": true, "pinned": !l.auto, "inTx": false, "autoPinned": false}}
+}
+
 func isPinner(s db.Session) bool { _, ok := s.(db.Pinner); return ok }
 
 // pinned is the session a query tab runs on: its dedicated connection (made on first use) when the tab
@@ -39,6 +69,9 @@ func isPinner(s db.Session) bool { _, ok := s.(db.Pinner); return ok }
 func (ss *session) pinned(tab string) (db.Session, error) {
 	if tab == "" {
 		return ss.o.Sess, nil
+	}
+	if err := ss.lostTx(tab); err != nil { // swept since the caller looked
+		return nil, err
 	}
 	ss.pinMu.Lock()
 	defer ss.pinMu.Unlock()
@@ -67,6 +100,33 @@ func (ss *session) pinned(tab string) (db.Session, error) {
 	}
 	ss.pins[tab] = p
 	return p, nil
+}
+
+// usePin is pinned for a run: until release is called the connection counts as in use, however long a statement takes,
+// and its idle time starts at release.
+func (ss *session) usePin(tab string) (sess db.Session, release func(), err error) {
+	if tab == "" {
+		return ss.o.Sess, func() {}, nil
+	}
+	count := func(n int) {
+		ss.pinMu.Lock()
+		defer ss.pinMu.Unlock()
+		if ss.pinBusy == nil {
+			ss.pinBusy = map[string]int{}
+		}
+		if ss.pinBusy[tab] += n; ss.pinBusy[tab] == 0 {
+			delete(ss.pinBusy, tab)
+		}
+		if ss.pins[tab] != nil {
+			ss.pinUsed[tab] = time.Now()
+		}
+	}
+	count(1) // before the connection is looked up: the sweep must not take it in between
+	if sess, err = ss.pinned(tab); err != nil {
+		count(-1)
+		return nil, nil, err
+	}
+	return sess, func() { count(-1) }, nil
 }
 
 // pinState: auto = BEGIN pinned the tab (the pin is released again at COMMIT / ROLLBACK); tx = a transaction is
@@ -122,6 +182,8 @@ func (ss *session) releasePin(tab string) {
 	p := ss.pins[tab]
 	delete(ss.pins, tab)
 	delete(ss.pinTx, tab)
+	delete(ss.pinUsed, tab)
+	delete(ss.pinLost, tab)
 	ss.pinMu.Unlock()
 	if p != nil {
 		p.Close() // ends an open transaction
@@ -144,6 +206,7 @@ func (s *Server) pinTab(ss *session, r *http.Request) (any, error) {
 		ss.releasePin(r.PathValue("tab"))
 		return nil, nil
 	}
+	ss.lostTx(r.PathValue("tab")) // pinned anew: what was open before no longer matters
 	_, err := ss.pinned(r.PathValue("tab"))
 	return nil, err
 }

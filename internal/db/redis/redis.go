@@ -110,6 +110,12 @@ func buildOptions(conn config.Connection, dial db.DialFunc) (goredis.Options, er
 			if err != nil || len(args) == 0 {
 				return opt, fmt.Errorf("bootstrap (%s): %v", b, err)
 			}
+			if strings.EqualFold(args[0], "SELECT") && len(args) == 2 { // the session's db, not one connection's: UseDatabase must still be able to change it
+				if opt.DB, err = strconv.Atoi(args[1]); err != nil || opt.DB < 0 {
+					return opt, fmt.Errorf("bootstrap (%s): db index must be a number, got %q", b, args[1])
+				}
+				continue
+			}
 			cmds = append(cmds, args)
 		}
 		opt.OnConnect = func(ctx context.Context, cn *goredis.Conn) error {

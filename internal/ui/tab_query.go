@@ -107,10 +107,7 @@ func (t *queryTab) foldKey() string {
 
 func (t *queryTab) ID() int { return t.id }
 func (t *queryTab) Title() string {
-	pin := ""
-	if t.fileDirty() {
-		pin = " ●"
-	}
+	pin := "" // the ● of unsaved changes is the tab bar's to add
 	if t.pin != nil {
 		pin += " [pinned]"
 	}
@@ -845,13 +842,11 @@ func (t *queryTab) findIn(rv *resultView, dir int) tea.Cmd {
 }
 
 func (t *queryTab) copyOut(text, what string) tea.Cmd {
-	if text == "" {
-		return nil
-	}
-	return tea.Batch(setClip(text), t.ws.a.say("copied %s", what))
+	return t.ws.a.copyCells(t.curResult().grid, text, what)
 }
 
 func (t *queryTab) Action(name string) (bool, tea.Cmd) {
+	t.ed.ac.open = false // the list belongs to the typing before the prefix key; "complete" opens it again
 	if ok, cmd := t.resultAction(name); ok {
 		return true, cmd
 	}
@@ -1053,7 +1048,7 @@ func (t *queryTab) addToQueries() tea.Cmd {
 
 func (t *queryTab) saveAs() tea.Cmd {
 	t.ws.a.push(newForm("Save SQL to file", []formField{{Key: "path", Label: "File", Kind: fText, Value: cmp.Or(t.file, "query.sql")}}, func(v map[string]string) tea.Cmd {
-		path := strings.TrimSpace(v["path"])
+		path := homePath(strings.TrimSpace(v["path"]))
 		if path == "" {
 			return t.ws.a.fail(fmt.Errorf("file name required"))
 		}
@@ -1238,9 +1233,10 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 	case rv.hasRows && rv.chart:
 		lines = append(lines, chartLines(th, rv, W, H)...)
 	case rv.hasRows:
-		rv.grid.W, rv.grid.H = W, H
+		msgLine := rv.msg != "" && H > 3 // notices of a statement that also returned rows
+		rv.grid.W, rv.grid.H = W, H-boolInt(msgLine)
 		lines = append(lines, rv.grid.View(th, t.focusResults))
-		if rv.msg != "" && H > 3 {
+		if msgLine {
 			first, rest, more := strings.Cut(rv.msg, "\n")
 			if more {
 				first += fmt.Sprintf(" (+%d more lines: m)", strings.Count(rest, "\n")+1)

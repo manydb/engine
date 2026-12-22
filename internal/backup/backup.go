@@ -390,6 +390,25 @@ func plain(o Options, env []string, name string, args ...string) *exec.Cmd {
 var sslModes = map[string]string{"disable": "DISABLED", "prefer": "PREFERRED", "require": "REQUIRED",
 	"verify-ca": "VERIFY_CA", "verify-full": "VERIFY_IDENTITY", "verify-identity": "VERIFY_IDENTITY"}
 
+// mariaSSL is the same for the MariaDB tools, which have no --ssl-mode.
+// shortcut: they cannot check the certificate without the host name, so verify-ca checks both, and they fall back
+// to plain text on a server without TLS unless they verify, so "require" relies on the connection having proved
+// that the server has it.
+var mariaSSL = map[string]string{"disable": "--skip-ssl", "prefer": "--skip-ssl-verify-server-cert", "require": "--ssl --skip-ssl-verify-server-cert",
+	"verify-ca": "--ssl --ssl-verify-server-cert", "verify-full": "--ssl --ssl-verify-server-cert", "verify-identity": "--ssl --ssl-verify-server-cert"}
+
+// mariaTool: the program is MariaDB's. The name does not say it: many systems install MariaDB's as mysqldump.
+func mariaTool(t Tool) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, t.Path, "--version")
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return strings.Contains(string(out), "MariaDB")
+	}
+	return strings.HasPrefix(t.Name, "mariadb")
+}
+
 // OutputPath is the file Plan reads (restore) or writes (backup) once Filename is applied.
 func OutputPath(o Options) string {
 	if o.Filename == "" {
@@ -406,8 +425,23 @@ func OutputPath(o Options) string {
 	return filepath.Join(filepath.Dir(o.File), name)
 }
 
+// ErrTunnel refuses a connection the tools cannot use: they dial on their own, so "localhost" would be this machine.
+// shortcut: the tools are not sent through the tunnel; open it on a loopback port and pass that address to lift this.
+var ErrTunnel = errors.New("backup and restore do not go through an SSH tunnel or a SOCKS proxy yet: the tool would connect from this machine, maybe to another server. Run it on a machine that reaches the database directly")
+
+// CheckRoute returns ErrTunnel when conn is reached through an SSH tunnel or a SOCKS proxy.
+func CheckRoute(conn config.Connection) error {
+	if conn.SocksProxy != "" || conn.SSH != nil && conn.SSH.Host != "" {
+		return ErrTunnel
+	}
+	return nil
+}
+
 // Plan builds the command; the caller runs it with Run.
 func Plan(o Options, restore bool) (*exec.Cmd, error) {
+	if err := CheckRoute(o.Conn); err != nil {
+		return nil, err
+	}
 	extra, err := checkExtra(o.Conn.Driver, restore, o.Extra)
 	if err != nil {
 		return nil, err
@@ -512,11 +546,22 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		env := []string{"MYSQL_PWD=" + c.Password}
 		args := []string{"-h", c.Host, "-P", o.port(), "-u", c.User}
 		if m := c.SSLMode; m != "" {
-			v, ok := sslModes[m]
+			modes, sep := sslModes, "--ssl-mode="
+			if mariaTool(tool) {
+				modes, sep = mariaSSL, ""
+			}
+			v, ok := modes[m]
 			if !ok {
 				return nil, fmt.Errorf("unsupported ssl_mode %q", m)
 			}
-			args = append(args, "--ssl-mode="+v)
+			for _, a := range strings.Fields(v) {
+				args = append(args, sep+a)
+			}
+			for _, f := range [][2]string{{"--ssl-ca=", c.SSLCA}, {"--ssl-cert=", c.SSLCert}, {"--ssl-key=", c.SSLKey}} {
+				if f[1] != "" && m != "disable" { // without the CA the tool would check against its own list, not the connection's
+					args = append(args, f[0]+f[1])
+				}
+			}
 		}
 		if !restore {
 			if o.DataOnly {
