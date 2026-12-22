@@ -1,0 +1,132 @@
+package postgres
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"manydb/internal/db"
+)
+
+var _ db.CursorExecer = (*session)(nil)
+
+// rowReader reads a row set page by page. It reads one row ahead, so a page knows whether more follow.
+type rowReader struct {
+	c     *conn
+	rows  pgx.Rows
+	cols  []db.ResultColumn
+	oids  []uint32
+	ahead []any
+}
+
+func newReader(c *conn, rows pgx.Rows) *rowReader {
+	r := &rowReader{c: c, rows: rows}
+	for _, fd := range rows.FieldDescriptions() {
+		r.oids = append(r.oids, fd.DataTypeOID)
+		r.cols = append(r.cols, db.ResultColumn{Name: fd.Name})
+	}
+	return r
+}
+
+// page reads up to limit rows (<= 0: all of them). An error shows in rows.Err once Truncated is false.
+func (r *rowReader) page(limit int) *db.Result {
+	res := &db.Result{HasRows: len(r.cols) > 0, Columns: append([]db.ResultColumn(nil), r.cols...)}
+	if r.ahead != nil {
+		res.Rows, r.ahead = append(res.Rows, r.ahead), nil
+	}
+	tm := r.c.TypeMap()
+	for r.rows.Next() {
+		raw := r.rows.RawValues()
+		row := make([]any, len(raw))
+		for i, b := range raw {
+			row[i] = normalize(tm, r.oids[i], b)
+		}
+		if limit > 0 && len(res.Rows) == limit {
+			r.ahead, res.Truncated = row, true
+			break
+		}
+		res.Rows = append(res.Rows, row)
+	}
+	return res
+}
+
+// ExecCursor is Exec that leaves a cut SELECT open (see db.CursorExecer). It keeps the row stream of the statement
+// as it was sent, instead of a DECLAREd cursor: the first page then costs, plans and fails exactly as Exec does.
+// The server waits with the rest until it is read; meanwhile the statement keeps its snapshot and ACCESS SHARE lock.
+func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	if !s.cursors || limit <= 0 || !db.CursorStatement("postgres", stmt) {
+		res, err := s.Exec(ctx, stmt, limit)
+		return res, nil, err
+	}
+	start := time.Now()
+	p := s.p()
+	var res *db.Result
+	var raw db.RawCursor
+	var held *conn
+	err := usePool(ctx, p, func(c *conn) error {
+		c.dirty = true
+		c.takeNotices()
+		qctx, cancel, keep := db.CursorContext(ctx)
+		rows, err := c.Query(qctx, stmt)
+		if err != nil {
+			cancel()
+			return err
+		}
+		r := newReader(c, rows)
+		res = r.page(limit)
+		if !res.Truncated {
+			rows.Close()
+			cancel()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			res = c.finish(ctx, p, r, res)
+			return nil
+		}
+		for i, oid := range r.oids { // the connection is busy: no catalog lookup, and later pages repeat these
+			r.cols[i].Type = knownTypeName(c.TypeMap(), oid)
+			res.Columns[i].Type = r.cols[i].Type
+		}
+		res.Message = c.takeNotices()
+		if !keep() {
+			cancel()
+			rows.Close()
+			c.bad = true
+			return ctx.Err()
+		}
+		c.kept, held = true, c
+		whole := false
+		raw = db.RawCursor{
+			Next: func(limit int) (*db.Result, error) {
+				res := r.page(limit)
+				if !res.Truncated {
+					rows.Close()
+					if err := rows.Err(); err != nil {
+						return nil, err
+					}
+					whole = true
+				}
+				res.Message = c.takeNotices()
+				return res, nil
+			},
+			Cancel: cancel,
+			Close: func() {
+				rows.Close()
+				cancel()
+				c.bad = c.bad || !whole // cancelled mid-result: do not reuse
+				p.put(c)
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, withPosition(err, stmt, stmt)
+	}
+	res.Duration = time.Since(start)
+	if held == nil {
+		return res, nil, nil
+	}
+	held.kept = false // use has seen it; from here the cursor owns the connection
+	return res, db.HoldCursor(db.CursorServer(s.c), p, raw), nil
+}

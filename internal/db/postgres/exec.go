@@ -22,6 +22,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if s.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
 		return nil, errReadOnly
 	}
+	db.YieldFor(db.CursorServer(s.c), "postgres", stmt)
 	res, err := s.run(ctx, stmt, nil, limit, true)
 	if err == nil { // the statement may have changed any table's columns
 		s.colMu.Lock()
@@ -76,28 +77,10 @@ func (c *conn) fetch(ctx context.Context, p *pool, stmt string, args []any, limi
 	if err != nil {
 		return nil, err
 	}
-	fds := rows.FieldDescriptions()
-	res := &db.Result{HasRows: len(fds) > 0}
-	oids := make([]uint32, len(fds))
-	for i, fd := range fds {
-		oids[i] = fd.DataTypeOID
-		res.Columns = append(res.Columns, db.ResultColumn{Name: fd.Name})
-	}
-	tm := c.TypeMap()
-	for rows.Next() {
-		if limit > 0 && len(res.Rows) == limit {
-			res.Truncated = true
-			if !c.pinned { // a cancel would abort the transaction the pin holds (25P02 on the next statement): rows.Close drains instead
-				stop() // abandon the rest instead of draining it
-			}
-			break
-		}
-		raw := rows.RawValues()
-		row := make([]any, len(raw))
-		for i, b := range raw {
-			row[i] = normalize(tm, oids[i], b)
-		}
-		res.Rows = append(res.Rows, row)
+	r := newReader(c, rows)
+	res := r.page(limit)
+	if res.Truncated && !c.pinned { // a cancel would abort the transaction the pin holds (25P02 on the next statement): rows.Close drains instead
+		stop() // abandon the rest instead of draining it
 	}
 	rows.Close()
 	if res.Truncated && !c.pinned {
@@ -105,6 +88,12 @@ func (c *conn) fetch(ctx context.Context, p *pool, stmt string, args []any, limi
 	} else if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return c.finish(ctx, p, r, res), nil
+}
+
+// finish adds what is known once a result's rows were read (or given up): the command tag, notices and column types.
+func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result) *db.Result {
+	tm, oids, rows := c.TypeMap(), r.oids, r.rows
 	tag := rows.CommandTag()
 	res.Affected = tag.RowsAffected()
 	if !res.HasRows {
@@ -122,7 +111,7 @@ func (c *conn) fetch(ctx context.Context, p *pool, stmt string, args []any, limi
 			res.Columns[i].Type = knownTypeName(tm, oid)
 		}
 	}
-	return res, nil
+	return res
 }
 
 func tagMessage(tag pgconn.CommandTag) string {
@@ -404,6 +393,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 		}
 	}
+	db.YieldCursors(db.CursorServer(s.c))
 	s.colMu.Lock()
 	s.cols = map[string][]string{} // structure may change
 	s.colMu.Unlock()

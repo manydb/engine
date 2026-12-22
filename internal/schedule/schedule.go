@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ type Spec struct {
 	Name, Connection, Query, Notify string
 	Every                           time.Duration
 	Rule                            Rule
+	Targets                         []config.AlertTarget // they may hold secrets: only their names leave this package
 }
 
 // Rule is a parsed alert condition. The zero Rule never fires.
@@ -126,15 +129,33 @@ func clip(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// Parse validates the configured schedules against the known connections. Every problem is reported with the
-// schedule's name, so one typo does not hide the others.
-func Parse(list []config.Schedule, conns []config.Connection) ([]Spec, error) {
+// Parse validates the configured schedules against the known connections and alert targets. Every problem is
+// reported with the schedule's name, so one typo does not hide the others.
+func Parse(list []config.Schedule, conns []config.Connection, alertTargets []config.AlertTarget) ([]Spec, error) {
 	var out []Spec
 	var errs []string
 	seen := map[string]bool{}
 	known := map[string]bool{}
 	for _, c := range conns {
 		known[c.Name] = true
+	}
+	targets := map[string]config.AlertTarget{}
+	for i, t := range alertTargets {
+		err := t.Validate()
+		if _, dup := targets[t.Name]; dup {
+			err = errors.New("the name is used twice")
+		}
+		if t.Name == NotifyTarget {
+			err = errors.New("the name is taken by the notify command")
+		}
+		label := t.Name
+		if strings.TrimSpace(t.Name) == "" {
+			label, err = fmt.Sprintf("#%d", i+1), errors.New("needs a name")
+		}
+		if err != nil {
+			errs = append(errs, "alert_target "+label+": "+err.Error())
+		}
+		targets[t.Name] = t
 	}
 	for i, s := range list {
 		name := strings.TrimSpace(s.Name)
@@ -173,7 +194,18 @@ func Parse(list []config.Schedule, conns []config.Connection) ([]Spec, error) {
 		if err != nil {
 			bad("%v", err)
 		}
-		out = append(out, Spec{Name: name, Connection: s.Connection, Query: s.Query, Notify: s.Notify, Every: every, Rule: rule})
+		spec := Spec{Name: name, Connection: s.Connection, Query: s.Query, Notify: s.Notify, Every: every, Rule: rule}
+		for j, n := range s.Targets {
+			t, ok := targets[n]
+			switch {
+			case !ok:
+				bad("unknown alert target %q: add an [[alert_target]] with that name", n)
+			case slices.Contains(s.Targets[:j], n):
+				bad("the target %q is listed twice", n)
+			}
+			spec.Targets = append(spec.Targets, t)
+		}
+		out = append(out, spec)
 	}
 	if len(errs) > 0 {
 		return nil, errors.New(strings.Join(errs, "; "))
@@ -199,6 +231,8 @@ type Status struct {
 	Since   time.Time // when the alert began (zero = not alerting)
 	Next    time.Time
 	Running bool
+	// Deliveries is the latest attempt per target of this schedule (none = nothing sent yet).
+	Deliveries []Delivery
 }
 
 // Open opens a session for a connection; close releases it. Both front ends pass their own connect function, so
@@ -213,24 +247,27 @@ type Runner struct {
 	logPath string
 	// OnAlert is called when a schedule starts alerting or recovers (alert false). It must not block.
 	OnAlert func(s Spec, r Run, alert bool)
+	// OnDeliveryFailed is called when an alert could not be delivered to a target. It must not block.
+	OnDeliveryFailed func(s Spec, d Delivery)
 	// Timeout bounds one run (default 60 s, or the interval when that is shorter).
 	Timeout time.Duration
 
-	mu      sync.Mutex
-	state   map[string]*Status
-	prev    map[string]string
-	hasPrev map[string]bool
-	stop    context.CancelFunc
-	wg      sync.WaitGroup
-	leader  bool
-	now     func() time.Time
+	mu        sync.Mutex
+	state     map[string]*Status
+	prev      map[string]string
+	hasPrev   map[string]bool
+	delivered map[string]map[string]Delivery // schedule -> target -> latest
+	stop      context.CancelFunc
+	wg        sync.WaitGroup
+	leader    bool
+	now       func() time.Time
 }
 
 // New builds a runner. dataDir holds schedule.log (one JSON line per run) and the lock that keeps a second
 // process from running the same schedules.
 func New(specs []Spec, conns []config.Connection, open Open, dataDir string) *Runner {
 	r := &Runner{specs: specs, conns: map[string]config.Connection{}, open: open, logPath: filepath.Join(dataDir, "schedule.log"),
-		state: map[string]*Status{}, prev: map[string]string{}, hasPrev: map[string]bool{}, now: time.Now}
+		state: map[string]*Status{}, prev: map[string]string{}, hasPrev: map[string]bool{}, delivered: map[string]map[string]Delivery{}, now: time.Now}
 	for _, c := range conns {
 		r.conns[c.Name] = c
 	}
@@ -386,8 +423,9 @@ func (r *Runner) RunNow(ctx context.Context, name string) (Run, error) {
 		if onAlert != nil {
 			onAlert(s, run, run.Alert)
 		}
-		if run.Alert && strings.TrimSpace(s.Notify) != "" {
-			go notify(s, run)
+		if run.Alert {
+			go r.deliver(context.Background(), s, alertMsg{Schedule: s.Name, Connection: s.Connection, Condition: s.Rule.Text, Value: run.Value, Rows: run.Rows,
+				Message: Message(s, run, true), Time: run.Time})
 		}
 	}
 	return run, nil
@@ -442,8 +480,14 @@ func (r *Runner) execute(ctx context.Context, s Spec, prev string, hasPrev bool)
 
 const maxLog = 8 << 20
 
-func (r *Runner) appendLog(run Run) {
-	line, err := json.Marshal(run)
+// deliveryLine is a line of the log about a delivery; it has no name, so readers of runs skip it.
+type deliveryLine struct {
+	Schedule string    `json:"schedule"`
+	Delivery *Delivery `json:"delivery"`
+}
+
+func (r *Runner) appendLog(entry any) {
+	line, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
@@ -467,6 +511,10 @@ func (r *Runner) Status() []Status {
 	r.mu.Lock()
 	leader := r.leader
 	out := make([]Status, 0, len(r.state))
+	delivered := map[string]map[string]Delivery{}
+	for n, m := range r.delivered {
+		delivered[n] = maps.Clone(m)
+	}
 	for _, st := range r.state {
 		c := *st
 		if st.Last != nil {
@@ -477,7 +525,17 @@ func (r *Runner) Status() []Status {
 	}
 	r.mu.Unlock()
 	if !leader {
-		latest := Latest(r.logPath)
+		latest, logged := readLog(r.logPath)
+		for n, m := range logged {
+			for t, d := range m {
+				if delivered[n] == nil {
+					delivered[n] = map[string]Delivery{}
+				}
+				if d.Time.After(delivered[n][t].Time) {
+					delivered[n][t] = d
+				}
+			}
+		}
 		for i := range out {
 			if l, ok := latest[out[i].Name]; ok && (out[i].Last == nil || l.Time.After(out[i].Last.Time)) {
 				l := l
@@ -489,24 +547,49 @@ func (r *Runner) Status() []Status {
 			}
 		}
 	}
+	for i := range out {
+		for _, t := range out[i].Outlets() {
+			if d, ok := delivered[out[i].Name][t]; ok {
+				out[i].Deliveries = append(out[i].Deliveries, d)
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	return out
 }
 
 // Latest reads the newest run of each schedule from a log file.
 func Latest(path string) map[string]Run {
-	out := map[string]Run{}
+	runs, _ := readLog(path)
+	return runs
+}
+
+// readLog reads the newest run of each schedule and the newest delivery to each of its targets.
+func readLog(path string) (map[string]Run, map[string]map[string]Delivery) {
+	runs, sent := map[string]Run{}, map[string]map[string]Delivery{}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return out
+		return runs, sent
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		var run Run
-		if json.Unmarshal([]byte(line), &run) == nil && run.Name != "" {
-			out[run.Name] = run
+		var e struct {
+			Run
+			deliveryLine
+		}
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		if e.Name != "" {
+			runs[e.Name] = e.Run
+		}
+		if d := e.Delivery; d != nil {
+			if sent[e.Schedule] == nil {
+				sent[e.Schedule] = map[string]Delivery{}
+			}
+			sent[e.Schedule][d.Target] = *d
 		}
 	}
-	return out
+	return runs, sent
 }
 
 // Message is the one-line text of an alert change.
@@ -524,15 +607,19 @@ func Message(s Spec, r Run, alert bool) string {
 // notify runs the schedule's command through the shell with the alert in its environment. The command is the
 // user's own, from their config file; the values from the database are passed as environment variables, never
 // spliced into the command line.
-func notify(s Spec, r Run) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func notify(ctx context.Context, s Spec, m alertMsg) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	sh, flag := "/bin/sh", "-c"
 	if runtime.GOOS == "windows" {
 		sh, flag = "cmd", "/C"
 	}
 	cmd := exec.CommandContext(ctx, sh, flag, s.Notify)
-	cmd.Env = append(os.Environ(), "MANYDB_SCHEDULE="+s.Name, "MANYDB_CONNECTION="+s.Connection, "MANYDB_VALUE="+r.Value,
-		"MANYDB_ROWS="+strconv.Itoa(r.Rows), "MANYDB_ALERT="+s.Rule.Text, "MANYDB_MESSAGE="+Message(s, r, true))
-	cmd.Run()
+	cmd.Env = append(os.Environ(), "MANYDB_SCHEDULE="+s.Name, "MANYDB_CONNECTION="+s.Connection, "MANYDB_VALUE="+m.Value,
+		"MANYDB_ROWS="+strconv.Itoa(m.Rows), "MANYDB_ALERT="+s.Rule.Text, "MANYDB_MESSAGE="+m.Message)
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return errors.New("timed out")
+	}
+	return err // an exit status: what the command printed is not kept, it may hold a secret
 }

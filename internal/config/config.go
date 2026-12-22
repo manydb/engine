@@ -33,10 +33,12 @@ type Config struct {
 	Web      Web      `toml:"web"`
 	Security Security `toml:"security"`
 	// Schedules are read-only queries run on a timer, with an optional alert (see internal/schedule).
-	Schedules []Schedule                `toml:"schedule"`
-	Tags      []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
-	Sources   []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
-	Keys      map[string]toml.Primitive `toml:"keys"`
+	Schedules []Schedule `toml:"schedule"`
+	// AlertTargets are where the alerts of the schedules that name them are sent (see alert_target.go).
+	AlertTargets []AlertTarget             `toml:"alert_target"`
+	Tags         []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
+	Sources      []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
+	Keys         map[string]toml.Primitive `toml:"keys"`
 
 	KeyOverrides map[string][]string `toml:"-"` // decoded from Keys
 }
@@ -154,14 +156,16 @@ type Security struct {
 
 // Schedule is one [[schedule]] entry: Query runs on Connection every Every ("30s", "5m", "1h"). Alert is a
 // condition on the first value of the first row ("> 0", "value <= 0.5"), on the row count ("rows > 100") or
-// "changed"; when it starts to hold, both front ends say so and Notify (a shell command) runs.
+// "changed"; when it starts to hold, both front ends say so, Notify (a shell command) runs and the [[alert_target]]s
+// named in Targets are sent the alert.
 type Schedule struct {
-	Name       string `toml:"name"`
-	Connection string `toml:"connection"`
-	Query      string `toml:"query"`
-	Every      string `toml:"every"`
-	Alert      string `toml:"alert"`
-	Notify     string `toml:"notify"`
+	Name       string   `toml:"name"`
+	Connection string   `toml:"connection"`
+	Query      string   `toml:"query"`
+	Every      string   `toml:"every"`
+	Alert      string   `toml:"alert"`
+	Notify     string   `toml:"notify"`
+	Targets    []string `toml:"targets"`
 }
 
 type Tag struct {
@@ -310,7 +314,7 @@ func expandPathSetting(p string) string {
 	return p
 }
 
-// secureConfigFile chmods config.toml to 0600 when it holds a plaintext secret (web password, AI key, MCP token)
+// secureConfigFile chmods config.toml to 0600 when it holds a plaintext secret (web password, AI key, MCP token, alert target)
 // and is readable by group/others.
 func secureConfigFile(path string, c Config) error {
 	secret := c.Web.Password != "" || c.AI.APIKey != "" || c.Security.Passcode != "" // the bcrypt hash of a short passcode is brute-forceable offline
@@ -319,6 +323,9 @@ func secureConfigFile(path string, c Config) error {
 	}
 	for _, t := range c.MCP.Tokens {
 		secret = secret || t.Value != ""
+	}
+	for _, t := range c.AlertTargets {
+		secret = secret || t.URL != "" || t.Password != ""
 	}
 	if !secret {
 		return nil
