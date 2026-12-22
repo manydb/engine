@@ -190,6 +190,12 @@ func (h *helpDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 90)
 	cw := w - 4
+	dim := func(s string) (out []string) {
+		for _, l := range wordWrap(s, cw) {
+			out = append(out, th.Dim.Render(l))
+		}
+		return
+	}
 	rows := h.shown()
 	q := strings.TrimSpace(h.q.Value())
 	slash := th.Accent.Bold(true).Render("/ ")
@@ -202,14 +208,14 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		body = append(body, slash+h.q.View(cw-2, th, h.searching),
 			th.Dim.Render(fmt.Sprintf("%d %s · Enter runs the selected one", len(rows), noun)))
 	} else {
-		body = append(body, slash+th.Dim.Render("search commands by name, description or key"),
-			th.Dim.Render(fmt.Sprintf("Every action is %s then a key · %s %s sends the raw key · Esc cancels the prefix", h.pre, h.pre, h.pre)))
+		body = append(body, slash+th.Dim.Render("search commands by name, description or key"))
+		body = append(body, dim(fmt.Sprintf("Every action is %s then a key · %s %s sends the raw key · Esc cancels the prefix", h.pre, h.pre, h.pre))...)
 	}
 	body = append(body, "")
 	// a fixed key column sized to the longest key, and a context column on the right
 	keyW, ctxW := 0, 0
 	for _, r := range h.rows {
-		keyW, ctxW = max(keyW, width(r.chord(h.pre))), max(ctxW, width(r.ctx))
+		keyW, ctxW = max(keyW, width(keyGlyph(r.chord(h.pre)))), max(ctxW, width(r.ctx))
 	}
 	keyW = min(keyW, 18)
 	// lay every row out, then window by lines so the blank lines between sections scroll too
@@ -231,7 +237,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		}
 		on := rowStyle(th, sel)
 		plain := on(lipgloss.NewStyle())
-		k := ansi.Truncate(r.chord(h.pre), keyW, "…")
+		k := ansi.Truncate(keyGlyph(r.chord(h.pre)), keyW, "…")
 		d := ansi.Truncate(r.desc, max(0, cw-2-(keyW+4)-ctxW-2), "…")
 		desc := plain.Render(d)
 		if _, ok := fuzzy(q, r.desc); ok && q != "" {
@@ -240,7 +246,13 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		left := th.chip(k) + plain.Render(strings.Repeat(" ", keyW-width(k)+2)) + desc
 		lines = append(lines, listRow(th, sel, left, on(th.Dim).Render(r.ctx), cw))
 	}
-	vis := max(3, maxH-13)
+	foot := append([]string{""}, dim("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings")...)
+	foot = append(foot, dim("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")")...)
+	foot = append(foot, dim("manydb -changelog  ·  manydb -bugreport")...)
+	if maxH < 20 { // the commands need the room
+		foot = nil
+	}
+	vis := max(3, maxH-7-len(body)-len(foot))
 	if selLine < h.top {
 		h.top = selLine
 		if h.top > 0 && head[h.top-1] { // keep a section's title in view with its first command
@@ -255,8 +267,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 	if len(rows) == 0 {
 		body = append(body, th.Dim.Render("  no command matches"))
 	}
-	body = append(body, "", th.Dim.Render("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings"),
-		th.Dim.Render("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")  ·  manydb -changelog  ·  manydb -bugreport"))
+	body = append(body, foot...)
 	hint := "/: search   ↑↓: move   Enter: run   Esc: close"
 	if h.searching {
 		hint = "↑↓: move   Enter: run   Esc: clear/stop"

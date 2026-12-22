@@ -28,7 +28,7 @@ func (w *Workspace) showDiagram(tbls []diagram.Table, schema, focus string, sche
 		byName[t.Ref.Name] = cl[t.Ref.Schema+"."+t.Ref.Name]
 	}
 	colors := w.diagramColors() // "schema.table" -> ANSI code
-	d := &paneDlg{hint: "↑↓←→: scroll  +/-: zoom  0: full  s: sort  /: filter  e: edit table  n: new table  a: add FK  x: delete table  S: schema  y: copy column  c: colour  Esc: close"}
+	d := &paneDlg{hint: "↑↓←→: scroll   +/-: zoom   0: full   s: sort   /: filter   e: edit table   n: new table   a: add FK   x: delete table   S: schema   y: copy column   c: colour   Esc: close"}
 	retitle := func() {
 		d.title = fmt.Sprintf("ER diagram · %s · %d tables · sort: %s · zoom: %s", orDefault(schema, w.sess.CurrentDatabase()), len(tbls), sortBy, zoomNames[detail])
 		if filter != "" {

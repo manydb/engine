@@ -13,6 +13,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -286,7 +287,7 @@ func (a *App) say(format string, args ...any) tea.Cmd {
 func (a *App) fail(err error) tea.Cmd { return a.notify(true, err.Error()) }
 
 func (a *App) notify(isErr bool, text string) tea.Cmd {
-	a.toast, a.toastErr = strings.ReplaceAll(text, "\n", " "), isErr
+	a.toast, a.toastErr = marks(strings.ReplaceAll(text, "\n", " ")), isErr
 	a.toastSeq++
 	if a.d.NoTimers {
 		return nil
@@ -296,7 +297,7 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 }
 
 func (a *App) errorDialog(title string, err error) {
-	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(err.Error(), "\n")})
+	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(marks(err.Error()), "\n")})
 }
 
 func (a *App) ws() *Workspace {
@@ -848,6 +849,8 @@ func (a *App) render() string {
 			wk = wk[:len(lines)]
 		}
 		lines = append(lines[:max(0, len(lines)-len(wk))], wk...)
+	} else if ep := a.errorPanel(len(lines) / 2); ep != nil {
+		lines = append(lines[:len(lines)-len(ep)], ep...)
 	}
 	out := a.topBar() + "\n" + strings.Join(lines, "\n")
 	if !a.zen() {
@@ -865,6 +868,25 @@ func (a *App) render() string {
 	}
 	return out
 }
+
+// errorPanel is an error too long for the status line, in full over the last lines of the body (at most maxH of them).
+func (a *App) errorPanel(maxH int) []string {
+	if !a.toastErr || a.toast == "" || a.statusFits(a.toast) || maxH < 2 {
+		return nil
+	}
+	out := []string{a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(strings.Repeat("─", a.w)))}
+	for i, l := range wordWrap("✗ "+a.toast, a.w-2) {
+		if i == maxH-1 {
+			out[i] = a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(fit(" "+strings.TrimSpace(ansi.Strip(out[i])), a.w-1) + "…"))
+			break
+		}
+		out = append(out, a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(fit(" "+l, a.w))))
+	}
+	return out
+}
+
+// statusFits says whether the status line has room for a notice beside its left part.
+func (a *App) statusFits(notice string) bool { return width(notice)+4 <= a.w-width(a.statusLeft()) }
 
 // whichKey is the panel shown while the prefix is pending: the bindings of the focused pane,
 // then the global ones, laid out in columns that fit the width. tab_1..9 collapse to one entry.
@@ -893,7 +915,7 @@ func (a *App) whichKey(w int) []string {
 	byDesc(global)
 	colW := 0
 	for _, e := range append(append([]entry{}, local...), global...) {
-		colW = max(colW, width(e.key)+1+width(e.desc)+3)
+		colW = max(colW, width(keyGlyph(e.key))+1+width(e.desc)+3)
 	}
 	colW = clamp(colW, 24, 40)
 	cols := max(1, w/colW)
@@ -914,7 +936,7 @@ func (a *App) whichKey(w int) []string {
 				i := c*rows + r
 				if i < len(es) {
 					e := es[i]
-					sb.WriteString(" " + a.th.chip(e.key) + strings.Repeat(" ", max(1, 11-width(e.key))) + fit(e.desc, colW-13) + " ")
+					sb.WriteString(" " + a.th.chip(e.key) + strings.Repeat(" ", max(1, 11-width(keyGlyph(e.key)))) + fit(e.desc, colW-13) + " ")
 					shown++
 				}
 			}
@@ -971,6 +993,15 @@ func (a *App) topBar() string {
 // statusLine is the last line: the prefix badge and the table context on the left, the keys
 // for the focused pane (or the latest toast) on the right.
 func (a *App) statusLine() string {
+	l, w := a.statusLeft(), a.ws()
+	if width(l) > a.w {
+		l = fit(l, a.w)
+	}
+	return a.statusRight(l, w)
+}
+
+// statusLeft is the prefix badge or the focused pane, then the table context.
+func (a *App) statusLeft() string {
 	var l string
 	w := a.ws()
 	switch {
@@ -984,9 +1015,13 @@ func (a *App) statusLine() string {
 			l += a.th.StatusBar.Foreground(lipgloss.Color(a.th.pal["dim"])).Render(" " + c + " ")
 		}
 	}
+	return l
+}
+
+func (a *App) statusRight(l string, w *Workspace) string {
 	var right string
 	switch {
-	case a.toast != "":
+	case a.toast != "" && (!a.toastErr || a.statusFits(a.toast)): // a longer error has its own panel
 		st := a.th.Notice.Foreground(lipgloss.Color(a.th.pal["status_fg"]))
 		icon := "✓ "
 		if a.toastErr {

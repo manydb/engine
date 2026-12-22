@@ -208,9 +208,8 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	}
 	f.submit = "Enter: continue"
 	f.hotHint = "Ctrl+t: tool paths   Ctrl+o: common options"
-	f.err = missing
-	if missing != "" { // f.err clears on the first key; the hint line stays
-		f.hotHint = "⚠ " + missing + "   ·   " + f.hotHint
+	if missing != "" {
+		f.fields = append(f.fields, &formField{Kind: fLabel, Value: "⚠ " + missing})
 	}
 	f.hotkeys = map[string]func(map[string]string) tea.Cmd{
 		"ctrl+t": func(map[string]string) tea.Cmd { return w.toolPaths() },

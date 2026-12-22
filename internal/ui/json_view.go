@@ -51,7 +51,7 @@ func gridCellText(v any, w int) string {
 func detailText(v any) string {
 	if s, ok := v.(string); ok && autoPrettyJSON {
 		if p := prettyValue(s); p != s {
-			return p
+			return marks(p)
 		}
 	}
 	return cellText(v)

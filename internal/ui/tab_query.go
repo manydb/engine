@@ -81,6 +81,7 @@ type queryTab struct {
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
 	file     string            // the .sql file this tab was opened from (open_file), "" = none
 	fileText string            // the file's text as last read or written: the tab is modified when the editor differs
+	resBarW  int               // the cells the result tabs had when last drawn, for clicks on them
 	sum      *batchSummary     // a run of more than summaryOver statements keeps one summary instead of a result tab each
 }
 
@@ -1177,6 +1178,15 @@ func (t *queryTab) Hint(th Theme) string {
 	return th.chips(boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query", boundKey(km, keymap.Editor, "beautify"), "beautify", boundKey(km, keymap.Editor, "explain"), "explain")
 }
 
+// resWidths are the widths of the result tabs, as resultsView draws them.
+func (t *queryTab) resWidths() []int {
+	ws := make([]int, len(t.res))
+	for i, r := range t.res {
+		ws[i] = width(r.title) + 2 + 2*boolInt(r.isErr) + 2*boolInt(r.pinned)
+	}
+	return ws
+}
+
 func (t *queryTab) resultsView(th Theme, W, H int) string {
 	if len(t.res) == 0 {
 		msg := th.Dim.Render("run a statement with ") + th.chip(t.editorKey("run_current"))
@@ -1220,7 +1230,16 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 			info = th.Warn.Render("⚠ limit reached") + th.Dim.Render(" · ") + info
 		}
 	}
-	bar := fit(strings.Join(tabs, " "), W-width(info)-2) + " " + info + " "
+	t.resBarW = W - width(info) - 2
+	from, to := tabWindow(t.resWidths(), t.rc, t.resBarW)
+	tabs = tabs[from:to]
+	if from > 0 {
+		tabs = append([]string{th.Dim.Render("‹")}, tabs...)
+	}
+	if to < len(t.res) {
+		tabs = append(tabs, th.Dim.Render("…"))
+	}
+	bar := fit(strings.Join(tabs, " "), t.resBarW) + " " + info + " "
 	lines := []string{fit(bar, W)}
 	switch {
 	case rv.isErr:
@@ -1238,7 +1257,7 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		rv.grid.W, rv.grid.H = W, H
 		lines = append(lines, rv.grid.View(th, t.focusResults))
 		if rv.msg != "" && H > 3 {
-			first, rest, more := strings.Cut(rv.msg, "\n")
+			first, rest, more := strings.Cut(marks(rv.msg), "\n")
 			if more {
 				first += fmt.Sprintf(" (+%d more lines: m)", strings.Count(rest, "\n")+1)
 			}
@@ -1274,7 +1293,7 @@ var (
 // errorLines renders a failed statement: the first line bold in the error color, the rest dim,
 // position / hint lines indented further, and a trailing "(SQLSTATE x)" moved to its own dim line.
 func errorLines(th Theme, msg string, W int) []string {
-	head, rest, _ := strings.Cut(strings.TrimSpace(msg), "\n")
+	head, rest, _ := strings.Cut(strings.TrimSpace(marks(strings.ReplaceAll(msg, "\r\n", "\n"))), "\n")
 	code := ""
 	if m := sqlStateRe.FindStringSubmatchIndex(head); m != nil {
 		code, head = head[m[2]:m[3]], head[:m[0]]

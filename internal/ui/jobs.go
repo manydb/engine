@@ -131,8 +131,8 @@ func (a *App) finishSignal(msg string) tea.Cmd {
 
 // jobsDlg lists the workspace's jobs. Enter opens the row menu (menus.Jobs); s stops, o opens the folder, d dismisses.
 type jobsDlg struct {
-	w   *Workspace
-	sel int
+	w        *Workspace
+	sel, top int
 }
 
 func (w *Workspace) jobsAction() tea.Cmd {
@@ -216,8 +216,18 @@ func (d *jobsDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 100)
 	cw := w - 4
+	vis := max(3, maxH-11) // the file of the selected job takes a line, the count of the others another
+	if d.sel < d.top {
+		d.top = d.sel
+	}
+	if d.sel >= d.top+vis {
+		d.top = d.sel - vis + 1
+	}
+	d.top = clamp(d.top, 0, max(0, len(d.w.jobs)-vis))
+	end := min(len(d.w.jobs), d.top+vis)
 	var body []string
-	for i, e := range d.w.jobs {
+	for i := d.top; i < end; i++ {
+		e := d.w.jobs[i]
 		on := rowStyle(th, i == d.sel)
 		left := on(th.Accent).Render(fit(e.kind, 8)) + on(th.Bold).Render(fit(e.title, max(10, cw/3)))
 		stat := e.status(d.w.a.spinner())
@@ -233,8 +243,13 @@ func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 			body = append(body, th.Dim.Render("   "+e.file))
 		}
 	}
+	if m := moreLine(th, d.top, len(d.w.jobs)-end); m != "" {
+		body = append(body, m)
+	}
 	if len(body) == 0 {
-		body = []string{th.Dim.Render("  no jobs yet: imports, exports, backups, restores, searches and diffs show up here")}
+		for _, l := range wordWrap("no jobs yet: imports, exports, backups, restores, searches and diffs show up here", cw-2) {
+			body = append(body, th.Dim.Render("  "+l))
+		}
 	}
 	return box(th, fmt.Sprintf("Background jobs · %s", d.w.conn.Name), body, "↑↓: move   s: stop   o: open folder   d: dismiss   Enter: menu   Esc: close", w)
 }

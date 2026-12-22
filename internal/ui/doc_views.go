@@ -555,7 +555,7 @@ func (q *quickLookDlg) View(th Theme, maxW, maxH int) string {
 	} else {
 		if q.lines == nil || q.wrapW != w-4 {
 			q.lines, q.kinds, q.wrapW = nil, nil, w-4
-			for _, l := range strings.Split(q.shown(), "\n") {
+			for _, l := range strings.Split(marks(q.shown()), "\n") {
 				k := make([]tokKind, runeLen(l)) // plain text stays uncolored
 				if q.tree != nil {
 					k = jsonKinds(l) // classified before wrapping, so a wrapped string keeps its color
