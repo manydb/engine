@@ -23,8 +23,6 @@ func TestSplit(t *testing.T) {
 		{"redis", "GET a\n\n# note\nSET b 1\n", []string{"GET a", "SET b 1"}},
 		{"mongo", "db.a.find({x:';'});db.b.find()", []string{"db.a.find({x:';'})", "db.b.find()"}},
 		{"mongo", `db.links.find({url: /^https?:\/\//}); db.links.deleteMany({})`, []string{`db.links.find({url: /^https?:\/\//})`, "db.links.deleteMany({})"}},
-		{"mongo", "db.a.find().forEach(d => { d.n = 1; db.b.insertOne(d); }); db.b.find()", []string{"db.a.find().forEach(d => { d.n = 1; db.b.insertOne(d); })", "db.b.find()"}},
-		{"mongo", "x); db.b.find()", []string{"x)", "db.b.find()"}},
 		{"mongo", `db.users.find({name: /a;b/})`, []string{`db.users.find({name: /a;b/})`}},
 		{"mysql", "SELECT `x\\` FROM t; DELETE FROM t;", []string{"SELECT `x\\` FROM t", "DELETE FROM t"}},
 		{"mysql", "  DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;", []string{"CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"}},

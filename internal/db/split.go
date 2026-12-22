@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/dop251/goja"
 )
 
 // Stmt is one statement of an editor buffer. Start/End are byte offsets into the buffer.
@@ -40,7 +42,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
 	body := bodyScan{dialect: dialect}
-	depth := 0 // mongo: open brackets; a ';' inside a function body does not end the statement
+	depth, slash := 0, false // mongo: open brackets of the statement, and whether it has a / that was read as a division
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
@@ -139,10 +141,16 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		case dialect == "mongo" && (c == ')' || c == ']' || c == '}'):
 			depth = max(depth-1, 0)
 			i++
-		case strings.HasPrefix(text[i:], term) && depth == 0 && (term != ";" || !body.open(text, start, i)):
+		case dialect == "mongo" && c == '/':
+			slash = true
+			i++
+		case dialect == "mongo" && c == ';' && !mongoStatementEnds(text[start:i], depth, slash):
+			i++
+		case strings.HasPrefix(text[i:], term) && (term != ";" || !body.open(text, start, i)):
 			flush(i)
 			i += len(term)
 			start = i
+			depth, slash = 0, false
 		default:
 			i++
 		}
@@ -167,6 +175,23 @@ func linesEnd(s string, i int) int {
 		}
 	}
 	return len(s)
+}
+
+// mongoStatementEnds reports whether a MongoDB shell statement ends at the ';' after seg, or whether that is inside a
+// function body or a for (;;). The brackets tell, unless seg has a / that may start a regex jsRegexEnd does not know
+// (after return, say), whose brackets are no brackets. Then, and before a statement is made longer, the parser decides:
+// a text that parses is complete. One that does not is sent as a whole and fails as a whole, so no part of a broken
+// function runs on its own.
+func mongoStatementEnds(seg string, depth int, slash bool) bool {
+	if depth == 0 && !slash {
+		return true
+	}
+	if t := strings.TrimSpace(seg); strings.HasPrefix(t, "{") { // a command document
+		seg = "(" + t + "\n)"
+	}
+	defer func() { recover() }() // a parser panic: not complete
+	_, err := goja.Parse("", seg)
+	return err == nil
 }
 
 func splitLines(text string) []Stmt {
