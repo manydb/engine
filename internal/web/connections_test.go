@@ -102,8 +102,8 @@ func TestConnectionsExportImport(t *testing.T) {
 		t.Fatalf("wrong passphrase: %d", code)
 	}
 	out := e.ok("POST", "/api/connections/import", map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(b), "passphrase": "s3cret"})
-	if s := out["skipped"].([]any); len(s) != 1 || s[0] != "c1" || len(out["added"].([]any)) != 0 {
-		t.Fatalf("an existing name is skipped: %v", out)
+	if s := out["renamed"].([]any); len(s) != 1 || s[0] != "c1 → c1 (imported)" || out["added"].([]any)[0] != "c1 (imported)" {
+		t.Fatalf("a taken name is renamed: %v", out)
 	}
 	// a file with a new name is added and saved
 	e.s.o.Conns[0].Name = "c9"
@@ -111,10 +111,10 @@ func TestConnectionsExportImport(t *testing.T) {
 	nb, _ := io.ReadAll(b2.Body)
 	e.s.o.Conns[0].Name = "c1"
 	out = e.ok("POST", "/api/connections/import", map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(nb), "passphrase": "s3cret"})
-	if a := out["added"].([]any); len(a) != 1 || a[0] != "c9" {
+	if a := out["added"].([]any); len(a) != 2 || a[0] != "c9" || a[1] != "c1 (imported) (imported)" {
 		t.Fatalf("add: %v", out)
 	}
-	if saved, _ := config.LoadConnections(e.s.o.ConnPath); len(saved) != 2 {
+	if saved, _ := config.LoadConnections(e.s.o.ConnPath); len(saved) != 4 || saved[0].Password != "pw" {
 		t.Fatalf("saved: %v", saved)
 	}
 }

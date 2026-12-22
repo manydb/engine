@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"manydb/internal/config"
 	"net/http"
-	"strings"
 )
 
 // exportConns takes {Passphrase, Passwords, Group} as a POST body, never the URL, so the passphrase stays out of
@@ -25,12 +24,7 @@ func (s *Server) exportConns(r *http.Request) (any, error) {
 		return nil, bad("passwords can only be exported under a passphrase")
 	}
 	s.connMu.Lock()
-	var cs []config.Connection
-	for _, c := range s.o.Conns {
-		if c.Source == "" && (group == "" || c.Group == group || strings.HasPrefix(c.Group, group+"/")) {
-			cs = append(cs, c)
-		}
-	}
+	cs, _ := config.Exportable(s.o.Conns, group) // the page says how many it leaves out: it has the list
 	s.connMu.Unlock()
 	var b bytes.Buffer
 	if err := config.ExportConnections(&b, cs, pass, withPw); err != nil {
@@ -41,7 +35,7 @@ func (s *Server) exportConns(r *http.Request) (any, error) {
 
 // importConns adds the connections of an exported file to connections.toml. The file is
 // `contentBase64` (an encrypted file is binary) or `content` (plain TOML text), plus `passphrase`.
-// A name that already exists is skipped, never overwritten.
+// A name that already exists is never overwritten: the new connection is renamed, as in the terminal.
 func (s *Server) importConns(r *http.Request) (any, error) {
 	var req struct {
 		Content, ContentBase64, Passphrase string
@@ -63,30 +57,15 @@ func (s *Server) importConns(r *http.Request) (any, error) {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	s.reloadConns()
-	have := map[string]bool{}
-	var own []config.Connection
-	for _, c := range s.o.Conns {
-		have[c.Name] = true
-		if c.Source == "" {
-			own = append(own, c)
-		}
-	}
-	added, skipped := []string{}, []string{}
-	var addedConns []config.Connection
-	for _, c := range in {
-		c.Source = ""
-		if have[c.Name] {
-			skipped = append(skipped, c.Name)
-			continue
-		}
-		have[c.Name] = true
-		own = append(own, c)
+	addedConns, renamed := config.Imported(s.o.Conns, in)
+	added := []string{}
+	for _, c := range addedConns {
 		added = append(added, c.Name)
-		addedConns = append(addedConns, c)
 	}
 	if len(added) > 0 {
 		if s.o.ConnPath != "" {
-			if err := config.SaveConnections(s.o.ConnPath, own); err != nil {
+			own, _ := config.Exportable(s.o.Conns, "")
+			if err := config.SaveConnections(s.o.ConnPath, append(own, addedConns...)); err != nil {
 				return nil, err
 			}
 			s.stamp = s.connStamp()
@@ -96,5 +75,8 @@ func (s *Server) importConns(r *http.Request) (any, error) {
 	if dropped == nil {
 		dropped = []string{}
 	}
-	return map[string]any{"added": added, "skipped": skipped, "dropped": dropped}, nil
+	if renamed == nil {
+		renamed = []string{}
+	}
+	return map[string]any{"added": added, "renamed": renamed, "dropped": dropped}, nil
 }

@@ -145,3 +145,29 @@ func TestParseURLDropsSSHPassword(t *testing.T) {
 		t.Errorf("%v %+v", err, c)
 	}
 }
+
+// Both UIs export and import through these two, so they cannot differ.
+func TestExportableAndImported(t *testing.T) {
+	cs := []Connection{{Name: "a", Group: "work"}, {Name: "b", Group: "work/eu"}, {Name: "c", Group: "workshop"}, {Name: "s", Group: "work", Source: "team.toml"}, {Name: "s2", Source: "team.toml"}}
+	names := func(cs []Connection) string {
+		var out []string
+		for _, c := range cs {
+			out = append(out, c.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	if own, left := Exportable(cs, ""); names(own) != "a,b,c" || left != 2 {
+		t.Errorf("all: %s, %d left out", names(own), left)
+	}
+	if own, left := Exportable(cs, "work"); names(own) != "a,b" || left != 1 {
+		t.Errorf("group: %s, %d left out", names(own), left)
+	}
+	// a name taken by a source connection counts too, and so does one that is twice in the file
+	added, renamed := Imported(cs, []Connection{{Name: "a"}, {Name: "s", Source: "x"}, {Name: "new"}, {Name: "new"}})
+	if names(added) != "a (imported),s (imported),new,new (imported)" || len(renamed) != 3 || renamed[0] != "a → a (imported)" || added[1].Source != "" {
+		t.Errorf("%s, renamed %v", names(added), renamed)
+	}
+	if names(cs) != "a,b,c,s,s2" {
+		t.Errorf("the list itself changed: %s", names(cs))
+	}
+}
