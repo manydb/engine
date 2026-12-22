@@ -498,6 +498,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
+		if len(m.res.Rows) == 0 && t.offset > 0 { // the last page went away (its rows were deleted): show the one before
+			t.offset = t.pageBefore()
+			return t.load()
+		}
 		t.fill(m.res)
 	case tableCountMsg:
 		if m.seq == t.seq {
@@ -547,6 +551,17 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+// pageBefore is where to go from a page without rows: one page back, or the last page when an exact count says it is
+// further back. An estimate can be far behind the table (MySQL keeps one for a day), so it does not decide.
+func (t *tableTab) pageBefore() int {
+	size := max(1, t.limit)
+	prev := max(0, t.offset-size)
+	if t.counted && t.count.Exact && t.count.N > 0 {
+		prev = min(prev, int(t.count.N-1)/size*size)
+	}
+	return prev
 }
 
 func (t *tableTab) describeQuery() string {
