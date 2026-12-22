@@ -62,6 +62,9 @@ type Engine struct {
 	Autocommit func(stmt string) bool
 	// Searchable says whether a column of this type takes part in the "Any column" filter. Nil = all.
 	Searchable func(typ string) bool
+	// AsStored names the column types whose stored text the driver replaces by a parsed value (SQLite dates), see
+	// db.RowQuery.AsStored. Nil = none.
+	AsStored func(typ string) bool
 	// Cursor says whether a cut result may stay open while others use the database (see db.CursorExecer): its reads
 	// must not block writers. Nil = never.
 	Cursor func(ctx context.Context, pool *sql.DB) bool
@@ -346,12 +349,50 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, err
 	}
 	start := time.Now()
+	text, types := s.asStored(ctx, q, text)
 	res, err := s.B.Query(ctx, text, args, 0)
 	if err != nil {
 		return nil, err
 	}
+	for i := range res.Columns {
+		if t := types[res.Columns[i].Name]; t != "" {
+			res.Columns[i].Type = t
+		}
+	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// asStored wraps the SELECT of q so that the engine's AsStored columns arrive unparsed: an expression such as +"col"
+// has no declared type for the driver to act on. The inner SELECT keeps the filters and the sorting, and with them the
+// index of a date column. types holds the declared types the result then lacks.
+func (s *Session) asStored(ctx context.Context, q db.RowQuery, text string) (string, map[string]string) {
+	if s.E.AsStored == nil || !q.AsStored {
+		return text, nil
+	}
+	cols, err := s.Columns(ctx, q.ObjRef) // not the cached ones: the list below would hide a column added since
+	if err != nil {
+		return text, nil
+	}
+	all, names := db.ColumnTypes(cols), q.Columns
+	if len(names) == 0 {
+		for _, c := range cols {
+			names = append(names, c.Name)
+		}
+	}
+	types := map[string]string{}
+	list := make([]string, len(names))
+	for i, n := range names {
+		list[i] = s.E.Dialect.Quote(n)
+		if t := strings.ToUpper(all[n]); s.E.AsStored(t) {
+			types[n] = t
+			list[i] = "+" + list[i] + " AS " + list[i]
+		}
+	}
+	if len(types) == 0 {
+		return text, nil
+	}
+	return "SELECT " + strings.Join(list, ", ") + " FROM (" + text + ")", types
 }
 
 func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
@@ -445,9 +486,11 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	clean := make([]db.Statement, len(stmts))
 	for i, st := range stmts {
 		clean[i] = st
-		clean[i].Args = make([]any, len(st.Args))
-		for j, a := range st.Args {
-			clean[i].Args[j] = ConvertArg(a)
+		clean[i].Args = convertArgs(st.Args)
+		if st.Check != nil {
+			ck := *st.Check
+			ck.Args = convertArgs(ck.Args)
+			clean[i].Check = &ck
 		}
 	}
 	ran, err := s.B.Run(ctx, clean, atomic)
@@ -527,6 +570,14 @@ func AffectedMessage(n int64) string {
 		return "1 row affected"
 	}
 	return fmt.Sprintf("%d rows affected", n)
+}
+
+func convertArgs(in []any) []any {
+	out := make([]any, len(in))
+	for i, a := range in {
+		out[i] = ConvertArg(a)
+	}
+	return out
 }
 
 // ConvertArg turns the UI's special cell values into driver values.

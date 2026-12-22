@@ -76,11 +76,10 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
 			return errReadOnly
 		}
-		args := make([]any, len(st.Args))
-		for j, a := range st.Args {
-			args[j] = convertArg(a)
-		}
-		if _, err := s.db().ExecContext(ctx, st.Text, args...); err != nil {
+		if err := applyOne(ctx, s.db(), stmts, i); err != nil {
+			if i > 0 && errors.Is(err, db.ErrRowGone) {
+				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
+			}
 			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
 		}
 	}
