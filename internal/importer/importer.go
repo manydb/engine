@@ -511,9 +511,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			p.Rows = sc.Kept
 			switch {
 			case sc.Open:
-				err = fmt.Errorf("%w (its transaction was rolled back; %d statements before it were committed and stay)", err, sc.Kept)
+				err = fmt.Errorf("%w (its transaction was rolled back; %s)", err, kept(sc.Kept, "it"))
 			case sc.Kept > 0:
-				err = fmt.Errorf("%w (%d statements before the failure were committed and stay)", err, sc.Kept)
+				err = fmt.Errorf("%w (%s)", err, kept(sc.Kept, "the failure"))
 			}
 		}
 		return err
@@ -938,4 +938,12 @@ func uniqueTargets(cols, target []string, def []db.Column, dialect string, creat
 		j++
 	}
 	return nil
+}
+
+// kept says how many statements stay in the database although the import failed.
+func kept(n int64, before string) string {
+	if n == 1 {
+		return "1 statement before " + before + " was committed and stays"
+	}
+	return fmt.Sprintf("%d statements before %s were committed and stay", n, before)
 }

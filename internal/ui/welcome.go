@@ -314,6 +314,9 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 		if r, ok := w.current(); ok {
 			return w.a.openConnection(r.conn)
 		}
+		if len(w.a.d.Conns) == 0 { // the first run: there is nothing to connect to yet
+			return w.action("new_connection")
+		}
 	case "/":
 		w.searching = true
 	case "esc":
@@ -908,7 +911,11 @@ func (w *welcome) view(th Theme, W, H int) string {
 	if len(w.a.wss) > 0 {
 		title += fmt.Sprintf(" · %d open", len(w.a.wss))
 	}
-	listFrame := frame(th, title, th.chips("↵", "connect", "n", "new", "e", "edit", "/", "search"), strings.Join(list, "\n"), listW, bodyH, true)
+	keys := th.chips("↵", "connect", "n", "new", "e", "edit", "/", "search")
+	if n == 0 {
+		keys = th.chips("↵", "new", "i", "import a URL")
+	}
+	listFrame := frame(th, title, keys, strings.Join(list, "\n"), listW, bodyH, true)
 	body := listFrame
 	if sideW > 0 {
 		k := func(ctx, action string) string { return boundKey(w.a.d.Keys, ctx, action) } // follows [keys] (T-P2-06)

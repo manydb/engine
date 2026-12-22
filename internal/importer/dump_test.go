@@ -226,6 +226,14 @@ func TestSQLiteDump(t *testing.T) {
 	}
 }
 
+func TestDumpOneStatementStays(t *testing.T) {
+	s := sqliteSession(t, filepath.Join(t.TempDir(), "a.db"))
+	err := Run(context.Background(), s, strings.NewReader("CREATE TABLE c (x int NOT NULL); INSERT INTO c VALUES (NULL);"), Options{Source: "sql", Batch: 1}, func(Progress) {})
+	if err == nil || !strings.HasSuffix(err.Error(), "(1 statement before the failure was committed and stays)") {
+		t.Fatal(err)
+	}
+}
+
 // The file's own transaction can be longer than a batch: what it takes back is gone, and not counted.
 func TestDumpTransactions(t *testing.T) {
 	for _, e := range []struct{ name, env, url, begin string }{

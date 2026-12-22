@@ -1101,6 +1101,9 @@ func (a *App) contextHintPairs() []string {
 	default:
 		if a.ws() == nil {
 			pairs = []string{"↵", "connect", "n", "new"}
+			if len(a.d.Conns) == 0 {
+				pairs = []string{"↵", "new"}
+			}
 		}
 	}
 	if w := a.ws(); w != nil { // T-P3-14: a read-only view edits nothing; the assistant runs nothing

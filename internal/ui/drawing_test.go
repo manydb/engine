@@ -287,3 +287,16 @@ func TestTallResultTextIsReadable(t *testing.T) {
 	rv.msg = "short"
 	h.wantNot("more lines")
 }
+
+// On the first run Enter does what the key line says: there is no connection to open, so it makes one.
+func TestFirstRunEnter(t *testing.T) {
+	h := newHarness(t, nil)
+	h.want("connect")
+	h.a.d.Conns = nil
+	h.want("No connections yet")
+	h.wantNot("connect   n")
+	h.press("enter")
+	if len(h.a.overlays) == 0 {
+		t.Fatalf("no form:\n%s", h.screen())
+	}
+}

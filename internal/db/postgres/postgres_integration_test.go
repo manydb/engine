@@ -406,6 +406,9 @@ func TestIntegrationApplyAndTable(t *testing.T) {
 	if n := must(s.Count(ctx, db.RowQuery{ObjRef: cref}, false)); n.N != 2 {
 		t.Errorf("rollback failed: %+v", n)
 	}
+	if err := s.Apply(ctx, []db.Statement{{Text: "SELECT labl FROM " + name + "_c"}}); err == nil || !strings.Contains(err.Error(), "\nHINT: Perhaps") {
+		t.Errorf("the hint of a failed change: %v", err)
+	}
 
 	// PlanTable alter on the temp table
 	old := &db.TableDef{Schema: "public", Name: name, Columns: must(s.Columns(ctx, ref)), Indexes: must(s.Indexes(ctx, ref)), ForeignKeys: must(s.ForeignKeys(ctx, ref))}
