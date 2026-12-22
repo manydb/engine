@@ -81,3 +81,111 @@ func TestLoadMoreWithoutCursorsRunsAgain(t *testing.T) {
 		t.Fatalf("%v: %d rows", cf.execs, q.res[0].rows)
 	}
 }
+
+// editFirst changes the name in the first row and marks the second row for deletion.
+func editFirst(h *harness) (rv *resultView) {
+	h.t.Helper()
+	rv = h.queryTab().curResult()
+	if !rv.grid.Editable {
+		h.t.Fatal("the result is not editable")
+	}
+	g := rv.grid
+	g.row, g.col = 0, 1
+	g.SetCell("X")
+	g.row = 1
+	g.DeleteRows()
+	return rv
+}
+
+func (h *harness) wantEdits(rv *resultView, rows int) {
+	h.t.Helper()
+	if rv != h.queryTab().curResult() || len(rv.grid.Rows) != rows || rv.rows != rows || !rv.grid.Editable || !rv.grid.HasPending() {
+		h.t.Fatalf("%d rows, %d in the grid, editable %v", rv.rows, len(rv.grid.Rows), rv.grid.Editable)
+	}
+	st, err := h.queryTab().Statements()
+	if err != nil || len(st) != 2 || !strings.HasPrefix(st[0].Text, "DELETE") || st[0].Args[0] != int64(2) || st[1].Args[0] != "X" || st[1].Args[1] != int64(1) {
+		h.t.Fatalf("%v %v", st, err)
+	}
+}
+
+func TestLoadMoreKeepsPendingEdits(t *testing.T) {
+	h, cf := cursorHarness(t, 9)
+	rv := editFirst(h)
+	h.run("load_more")
+	h.wantEdits(rv, 4)
+	cf.curs[0].gone = "a change was sent to the server"
+	h.run("load_more") // runs again
+	h.wantEdits(rv, 8)
+	if len(cf.execs) != 2 || rv.cursor == nil || rv.grid.Rows[7].Cur[0] != int64(8) {
+		t.Fatalf("%v, last row %v", cf.execs, rv.grid.Rows[7].Cur)
+	}
+	// undo and redo step through the edits, never through the loaded rows
+	g := rv.grid
+	g.Undo()
+	if len(g.Rows) != 8 || g.Rows[1].State == rowDeleted {
+		t.Fatalf("undo: %d rows, row 2 %v", len(g.Rows), g.Rows[1].State)
+	}
+	g.Undo()
+	if len(g.Rows) != 8 || g.HasPending() {
+		t.Fatalf("undo: %d rows, pending %v", len(g.Rows), g.HasPending())
+	}
+	g.Redo()
+	g.Redo()
+	h.wantEdits(rv, 8)
+	g.row, g.col = 6, 1 // a loaded row is editable like the first ones
+	g.SetCell("Y")
+	if st, err := h.queryTab().Statements(); err != nil || len(st) != 3 || st[2].Args[1] != int64(7) {
+		t.Fatalf("%v %v", st, err)
+	}
+}
+
+// The re-run sees other rows than the first page did: no edited row moves, none shows twice, none is skipped.
+func TestLoadMoreMergesTheReRunByKey(t *testing.T) {
+	h, cf := cursorHarness(t, 6)
+	rv := editFirst(h)
+	cf.curs[0].gone = "it was not used for a minute"
+	h.fake.rows = append([][]any{{int64(100), "new", nil}, {int64(2), "Bob", nil}, {int64(1), "Ann", nil}}, h.fake.rows[2:]...)
+	h.run("load_more")
+	h.wantEdits(rv, 4)
+	if a, b := rv.grid.Rows[2].Cur[0], rv.grid.Rows[3].Cur[0]; a != int64(100) || b != int64(3) {
+		t.Fatalf("new rows %v %v", a, b)
+	}
+}
+
+func TestLoadMoreFailureKeepsTheResult(t *testing.T) {
+	h, cf := cursorHarness(t, 6)
+	rv := editFirst(h)
+	cf.curs[0].gone = "it was not used for a minute"
+	rv.stmt += " where boom" // the re-run fails
+	h.run("load_more")
+	h.wantEdits(rv, 2)
+	h.want("syntax error near boom")
+	if h.queryTab().running || !rv.trunc {
+		t.Fatal("load more cannot be tried again")
+	}
+}
+
+func TestLoadMoreSortedResultStaysSorted(t *testing.T) {
+	h, _ := cursorHarness(t, 4)
+	rv := h.queryTab().curResult()
+	rv.grid.SortLocal("id", -1)
+	h.run("load_more")
+	if a, b := rv.grid.Rows[0].Cur[0], rv.grid.Rows[3].Cur[0]; a != int64(4) || b != int64(1) {
+		t.Fatalf("%v … %v", a, b)
+	}
+	rv.grid.SortLocal("id", 0)
+	if a, b := rv.grid.Rows[0].Cur[0], rv.grid.Rows[3].Cur[0]; a != int64(1) || b != int64(4) {
+		t.Fatalf("unsorted: %v … %v", a, b)
+	}
+}
+
+func TestCommitRefreshesTheGrownResult(t *testing.T) {
+	h, _ := cursorHarness(t, 9)
+	h.run("load_more")
+	editFirst(h)
+	h.pump(h.queryTab().Commit())
+	h.press("enter")
+	if rv := h.queryTab().curResult(); rv.rows != 4 || rv.grid.HasPending() || rv.page != 2 || len(h.fake.applied) != 1 {
+		t.Fatalf("%d rows, page %d, applied %d", rv.rows, rv.page, len(h.fake.applied))
+	}
+}

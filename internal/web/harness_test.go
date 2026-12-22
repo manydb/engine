@@ -179,6 +179,8 @@ func (f *adminFake) PlanAdmin(_ db.AdminOp, ref db.ObjRef, _ map[string]string) 
 type cursorFake struct {
 	*richFake
 	curs []*fakeCursor
+	rows [][]any // what a run finds now, nil = the 7 rows
+	page [][]any // what a subquery page answers
 }
 
 type fakeCursor struct {
@@ -212,10 +214,16 @@ func (f *cursorFake) Exec(ctx context.Context, stmt string, limit int) (*db.Resu
 		return f.richFake.Exec(ctx, stmt, limit)
 	}
 	f.execs = append(f.execs, stmt)
-	rows := bigRows(7)
+	if strings.Contains(stmt, "manydb_page") {
+		return &db.Result{HasRows: true, Columns: bigCols, Rows: f.page}, nil
+	}
+	rows := f.rows
+	if rows == nil {
+		rows = bigRows(7)
+	}
 	cut := limit > 0 && limit < len(rows)
 	if cut {
-		rows = rows[:limit]
+		rows = rows[:limit:len(rows)]
 	}
 	return &db.Result{HasRows: true, Columns: bigCols, Rows: rows, Truncated: cut}, nil
 }
@@ -225,7 +233,7 @@ func (f *cursorFake) ExecCursor(ctx context.Context, stmt string, limit int) (*d
 	if err != nil || !res.Truncated {
 		return res, nil, err
 	}
-	c := &fakeCursor{rows: bigRows(7)[len(res.Rows):]}
+	c := &fakeCursor{rows: res.Rows[limit:cap(res.Rows)]}
 	f.curs = append(f.curs, c)
 	return res, c, nil
 }
