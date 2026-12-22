@@ -22,27 +22,25 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt
 	if !res.HasRows || ss.conn.ReadOnly || sess.Caps().NoEdit || run != sess && ss.otherNames(tab, run) {
 		return
 	}
-	schema, name, ok := db.EditableSelect(stmt, sess.Caps().Dialect)
+	schema, name, ok := db.EditableSelect(stmt, sess.Caps().NameDialect())
 	if !ok {
 		return
 	}
 	if schema == "" {
 		schema = sess.CurrentSchema()
 	}
-	ref := db.ObjRef{Schema: schema, Name: name, Kind: db.KindTable}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	isTable := false
-	if objs, err := sess.Objects(ctx, schema); err == nil {
-		for _, o := range objs {
-			if o.Name == name && o.Kind == db.KindTable {
-				isTable = true
-			}
-		}
-	}
-	if !isTable {
+	objs, err := sess.Objects(ctx, schema)
+	if err != nil {
 		return
 	}
+	found, ok := db.FindTable(objs, "", name, sess.Caps().Dialect) // objs is of that schema
+	if !ok {
+		return
+	}
+	name = found.Name
+	ref := db.ObjRef{Schema: schema, Name: name, Kind: db.KindTable}
 	cols, err := ss.columns(ctx, ref)
 	if err != nil {
 		return

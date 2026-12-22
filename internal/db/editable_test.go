@@ -55,3 +55,36 @@ func TestEditableSelectDoubleQuoteByDialect(t *testing.T) {
 		}
 	}
 }
+
+// The table an edit goes to is the one the server read.
+func TestEditableSelectFoldsNames(t *testing.T) {
+	for _, c := range []struct{ dialect, in, schema, table string }{
+		{"oracle", `select * from hr.Users`, "HR", "USERS"}, {"oracle", `select * from "Users"`, "", "Users"}, {"snowflake", `select * from users`, "", "USERS"},
+		{"postgres", `SELECT * FROM Public.Users`, "public", "users"}, {"postgres", `select * from "Users"`, "", "Users"}, {"mysql", "select * from Users", "", "Users"},
+		{"postgres", "SELECT * FROM Ünder_RV", "", "Ünder_rv"}, {"postgres", "SELECT * FROM Заказы", "", "Заказы"}, {"cockroach", "SELECT * FROM Ünder", "", "ünder"}, {"oracle", "SELECT * FROM über", "", "ÜBER"},
+	} {
+		if s, tb, ok := EditableSelect(c.in, c.dialect); !ok || s != c.schema || tb != c.table {
+			t.Errorf("%s %s: %q %q %v", c.dialect, c.in, s, tb, ok)
+		}
+	}
+}
+
+func TestFindTable(t *testing.T) {
+	o := func(schema, name string, k Kind) Object {
+		return Object{ObjRef: ObjRef{Schema: schema, Name: name, Kind: k}}
+	}
+	for _, c := range []struct {
+		dialect, schema, name, want string
+		objs                        []Object
+	}{
+		{"postgres", "app", "users", "", []Object{o("app", "Users", KindTable), o("public", "users", KindTable)}}, // the server read public.users
+		{"postgres", "", "users", "users", []Object{o("", "Users", KindTable), o("", "users", KindTable)}},
+		{"oracle", "HR", "USERS", "", []Object{o("HR", "users", KindTable)}}, {"clickhouse", "", "users", "", []Object{o("", "Users", KindTable)}},
+		{"mssql", "dbo", "users", "Users", []Object{o("dbo", "Users", KindTable)}}, {"mysql", "", "USERS", "", []Object{o("", "Users", KindTable), o("", "users", KindTable)}},
+		{"sqlite", "", "v", "", []Object{o("", "v", KindView)}},
+	} {
+		if ref, ok := FindTable(c.objs, c.schema, c.name, c.dialect); ok != (c.want != "") || ok && ref.Name != c.want {
+			t.Errorf("%s %s.%s: %+v %v", c.dialect, c.schema, c.name, ref, ok)
+		}
+	}
+}

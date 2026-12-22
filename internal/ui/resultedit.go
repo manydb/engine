@@ -30,6 +30,10 @@ func editableTable(stmt, dialect string) (schema, table string, ok bool) {
 	if schema, table, ok = db.EditableSelect(stmt, dialect); ok {
 		return
 	}
+	switch dialect {
+	case "postgres", "cockroach", "oracle", "snowflake": // singleTable does not know which names the server folds
+		return "", "", false
+	}
 	return singleTable(stmt)
 }
 
@@ -62,25 +66,18 @@ func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	if t.otherNames() {
 		return nil
 	}
-	schema, table, ok := editableTable(rv.stmt, t.ws.caps.Dialect)
+	schema, table, ok := editableTable(rv.stmt, t.ws.caps.NameDialect())
 	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" || t.ws.caps.NoEdit {
 		return nil
 	}
-	var ref *db.ObjRef
 	if schema == "" { // an unqualified name resolves against the session's schema, not whatever the sidebar shows
 		schema = t.ws.sess.CurrentSchema()
 	}
-	for _, o := range t.ws.sb.objs {
-		if o.Kind == db.KindTable && strings.EqualFold(o.Name, table) && (schema == "" || strings.EqualFold(o.Schema, schema)) {
-			r := o.ObjRef
-			ref = &r
-			break
-		}
-	}
-	if ref == nil {
+	ref, ok := db.FindTable(t.ws.sb.objs, schema, table, t.ws.caps.Dialect)
+	if !ok {
 		return nil
 	}
-	batch, r, caps := t.batch, *ref, t.ws.caps
+	batch, r, caps := t.batch, ref, t.ws.caps
 	if cols, ok := t.ws.meta[r]; ok {
 		return func() tea.Msg {
 			return wsMsg{ws: t.ws.id, tab: t.id, gen: t.ws.gen, msg: resultColsMsg{batch: batch, idx: idx, ref: r, cols: cols}}

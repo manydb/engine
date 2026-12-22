@@ -2,6 +2,7 @@ package ui
 
 import (
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"strings"
 	"testing"
 )
@@ -93,5 +94,22 @@ func TestUndoCommitFromHistory(t *testing.T) {
 	es, _ := h.a.d.Hist.List("shop", "", 0)
 	if len(es) != 2 || es[0].Original == "" || es[0].Commit == "" || es[0].Commit == es[1].Commit {
 		t.Errorf("the undo is a commit of its own: %+v", es)
+	}
+}
+
+func TestEditableResultPicksTheTableTheServerRead(t *testing.T) {
+	ref := func(n string) db.ObjRef { return db.ObjRef{Schema: "HR", Name: n, Kind: db.KindTable} }
+	ws := &Workspace{caps: db.Capabilities{Dialect: "oracle", Editor: "sql"}, meta: map[db.ObjRef][]db.Column{ref("USERS"): nil, ref("Users"): nil}}
+	ws.sb = &sidebar{}
+	ws.sb.objs = []db.Object{{ObjRef: ref("Users")}, {ObjRef: ref("USERS")}}
+	for stmt, want := range map[string]string{`select * from hr.users`: "USERS", `select * from "HR"."Users"`: "Users"} {
+		q := &queryTab{ws: ws, res: []*resultView{{stmt: stmt, hasRows: true}}}
+		cmd := q.makeEditable(0)
+		if cmd == nil {
+			t.Fatalf("%s: not editable", stmt)
+		}
+		if got := cmd().(wsMsg).msg.(resultColsMsg).ref.Name; got != want {
+			t.Errorf("%s edits %s", stmt, got)
+		}
 	}
 }
