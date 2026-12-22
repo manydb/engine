@@ -137,7 +137,7 @@ func planText(r *db.Result) string {
 }
 
 func TestSuggestIndexesPostgres(t *testing.T) {
-	testSuggest(t, config.Postgres, "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:5432/manydb", suggestPG, "", []suggestCase{
+	testSuggest(t, config.Postgres, "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", suggestPG, "", []suggestCase{
 		{`select * from "Sug ix".orders where customer_id = 5 and total > 10`, []string{"orders(customer_id)"}},
 		{`select * from "Sug ix".orders where "Region" = 100 and total between 1 and 9`, []string{"orders(Region,total)"}},
 		{`select * from "Sug ix".orders o where o.created_at > '2025-09-01' and lower(o.status) = 'open'`, []string{"orders(created_at)"}},
@@ -158,7 +158,7 @@ func TestSuggestIndexesPostgres(t *testing.T) {
 }
 
 func TestSuggestIndexesMySQL(t *testing.T) {
-	testSuggest(t, config.MySQL, "MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:3306/", suggestMy, "Sug ix", []suggestCase{
+	testSuggest(t, config.MySQL, "MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:53306/", suggestMy, "Sug ix", []suggestCase{
 		{"select * from orders where customer_id = 5 and total > 10", []string{"orders(customer_id,total)"}},
 		{"select * from `Sug ix`.orders AS o where o.status = 'it''s' and o.`Region` in (1, 2)", []string{"orders(status,Region)"}},
 		{"select * from orders o where status = 'paid' order by created_at desc limit 5", []string{"orders(status,created_at)"}},
