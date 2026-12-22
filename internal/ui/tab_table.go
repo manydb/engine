@@ -984,7 +984,7 @@ func (t *tableTab) Commit() tea.Cmd {
 		return t.ws.a.fail(err)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeWith(t.preimage(), stmts, func(err error) tea.Cmd {
+		return t.ws.executeWith(t.grid.Changes(t.ref), stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}
@@ -1003,14 +1003,6 @@ func (t *tableTab) Commit() tea.Cmd {
 		return nil
 	}
 	return send()
-}
-
-// preimage is the CSV of the keys about to be changed, when general.log_original_values is on.
-func (t *tableTab) preimage() string {
-	if !t.ws.a.d.Cfg.General.LogOriginalValues {
-		return ""
-	}
-	return db.Preimage(t.grid.Changes(t.ref))
 }
 
 // sharedKey: the table's primary key is not unique (ClickHouse), so edits match the row on every value.

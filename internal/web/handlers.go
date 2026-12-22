@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/guard"
@@ -764,7 +765,7 @@ type stmtJSON struct {
 	ReadOnly bool   `json:"readOnly"`
 }
 
-func (ss *session) storePlan(stmts []db.Statement, resultID, orig string) (any, error) {
+func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
 	if err := ss.readOnlyViolation(stmts); err != nil {
 		return nil, err
 	}
@@ -774,8 +775,8 @@ func (ss *session) storePlan(stmts []db.Statement, resultID, orig string) (any, 
 	if resultID != "" {
 		ss.planSrc[id] = resultID
 	}
-	if orig != "" {
-		ss.planOrig[id] = orig
+	if len(changes) > 0 && ss.srv.o.Cfg.General.LogOriginalValues {
+		ss.planRows[id] = changes
 	}
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
@@ -805,11 +806,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	orig := ""
-	if ss.srv.o.Cfg.General.LogOriginalValues {
-		orig = db.Preimage(changes)
-	}
-	return ss.storePlan(stmts, req.ResultID, orig)
+	return ss.storePlan(stmts, req.ResultID, changes)
 }
 
 func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
@@ -834,7 +831,7 @@ func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
 		}
 		stmts = append(stmts, one...)
 	}
-	return ss.storePlan(stmts, "", "")
+	return ss.storePlan(stmts, "", nil)
 }
 
 // apply runs a stored plan after re-checking the gate. Only statements the server planned
@@ -861,10 +858,10 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "a change is still being sent; wait for it to finish"}
 	}
 	ss.applying = true
-	src, orig := ss.planSrc[req.PlanID], ss.planOrig[req.PlanID]
+	src, changes := ss.planSrc[req.PlanID], ss.planRows[req.PlanID]
 	delete(ss.plans, req.PlanID)
 	delete(ss.planSrc, req.PlanID)
-	delete(ss.planOrig, req.PlanID)
+	delete(ss.planRows, req.PlanID)
 	ss.mu.Unlock()
 	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
 	err := ss.readOnlyViolation(stmts)
@@ -877,8 +874,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if src != "" {
 			ss.planSrc[req.PlanID] = src
 		}
-		if orig != "" {
-			ss.planOrig[req.PlanID] = orig
+		if changes != nil {
+			ss.planRows[req.PlanID] = changes
 		}
 		ss.mu.Unlock()
 		return nil, err
@@ -896,6 +893,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		case <-actx.Done():
 		}
 	}()
+	rows := commitlog.Before(actx, ss.o.Sess, changes, false)
+	start = time.Now()
 	if err := ss.o.Sess.Apply(actx, stmts); err != nil {
 		partial := !ss.o.Sess.Caps().Transactions || hasDDL(stmts)
 		if !partial { // rolled back as a whole: the same plan can be sent again
@@ -904,8 +903,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 			if src != "" {
 				ss.planSrc[req.PlanID] = src
 			}
-			if orig != "" {
-				ss.planOrig[req.PlanID] = orig
+			if changes != nil {
+				ss.planRows[req.PlanID] = changes
 			}
 			ss.mu.Unlock()
 		}
@@ -914,8 +913,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	dur := time.Since(start)
 	for i, st := range stmts {
 		o := ""
-		if i == 0 { // one pre-image per commit, on its first statement
-			o = orig
+		if i == 0 { // one record per commit, on its first statement
+			o = rows.String()
 		}
 		ss.record(st.Shown(), "gui", dur/time.Duration(len(stmts)), o)
 	}

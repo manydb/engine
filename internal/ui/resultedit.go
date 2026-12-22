@@ -191,11 +191,8 @@ func (t *queryTab) Commit() tea.Cmd {
 	if err != nil {
 		return t.ws.a.fail(err)
 	}
-	idx, original := t.rc, ""
-	if t.ws.a.d.Cfg.General.LogOriginalValues {
-		original = db.Preimage(rv.grid.Changes(*rv.ref))
-	}
-	return t.ws.executeOn(t.sess(), original, stmts, func(err error) tea.Cmd {
+	idx := t.rc
+	return t.ws.executeOn(t.sess(), rv.grid.Changes(*rv.ref), stmts, func(err error) tea.Cmd {
 		if err != nil || t.closed {
 			return nil
 		}

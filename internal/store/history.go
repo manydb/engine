@@ -27,7 +27,7 @@ type HistoryEntry struct {
 	SQL      string        `json:"sql"`
 	Duration time.Duration `json:"dur,omitempty"`
 	Source   string        `json:"src"`            // "editor" | "gui"
-	Original string        `json:"orig,omitempty"` // CSV pre-image when log_original_values is on
+	Original string        `json:"orig,omitempty"` // the rows before a commit when log_original_values is on: commitlog.Record as JSON (a CSV in entries of older versions)
 }
 
 // History is one JSONL file per connection, kept to the newest maxEntries.
@@ -40,6 +40,8 @@ const (
 	maxEntries  = 5000
 	maxSQLBytes = 64 << 10 // longer statements are cut when logged
 	maxFileSize = 16 << 20 // the file is trimmed to half of this once it grows past it
+	// MaxOriginalBytes bounds the rows logged with one commit. A longer value is dropped, not cut: half a record is no record.
+	MaxOriginalBytes = 512 << 10
 )
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -100,8 +102,8 @@ func clip(e *HistoryEntry) {
 	if len(e.SQL) > maxSQLBytes {
 		e.SQL = strings.ToValidUTF8(e.SQL[:maxSQLBytes], "") + "\n-- (truncated)"
 	}
-	if len(e.Original) > maxSQLBytes {
-		e.Original = strings.ToValidUTF8(e.Original[:maxSQLBytes], "")
+	if len(e.Original) > MaxOriginalBytes {
+		e.Original = ""
 	}
 }
 
@@ -248,6 +250,11 @@ func (h *History) AppendAll(conn string, entries []HistoryEntry) (int, error) {
 // file every time, so between trims the file can hold up to about 2*maxEntries entries.
 func (h *History) trimLocked(conn string, n int) error {
 	if st, err := os.Stat(h.path(conn)); err == nil && (st.Size() > maxFileSize || st.Size() > int64(n)*maxEntries*2 && st.Size() > 1<<20) {
+		if st.Size() <= maxFileSize { // a few large commits, not many entries: counting lines is far cheaper than parsing them
+			if b, err := os.ReadFile(h.path(conn)); err == nil && bytes.Count(b, []byte{'\n'}) <= maxEntries {
+				return nil
+			}
+		}
 		all, err := h.readAll(conn)
 		if err != nil {
 			return nil

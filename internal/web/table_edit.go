@@ -113,5 +113,5 @@ func (s *Server) planTableEdit(ss *session, r *http.Request) (any, error) {
 	if len(stmts) == 0 {
 		return nil, bad("nothing to change")
 	}
-	return ss.storePlan(stmts, "", "")
+	return ss.storePlan(stmts, "", nil)
 }
