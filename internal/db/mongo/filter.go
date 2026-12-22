@@ -56,6 +56,12 @@ func loose(s, typ string) any {
 	if v, ok, err := coerceTyped(s, typ); ok && err == nil {
 		return v
 	}
+	switch typ {
+	case "object", "array", "timestamp", "other": // shown as JSON
+		if v, ok := parseJSONValue(s); ok {
+			return v
+		}
+	}
 	return s
 }
 
@@ -69,6 +75,30 @@ func candidates(s, typ string) bson.A {
 		}
 	}
 	return bson.A{loose(s, typ)}
+}
+
+// textCond matches the text of a value against a pattern. A regex alone only ever matches strings, so numbers, dates,
+// booleans and ObjectIds, which the grid shows as text too, are converted on the server.
+func textCond(col, typ, pattern, options string) bson.D {
+	re := bson.D{{Key: col, Value: bson.Regex{Pattern: pattern, Options: options}}}
+	field := "$" + col
+	var text bson.D
+	switch typ {
+	case "int32", "int64", "double", "decimal", "bool", "objectId", "mixed":
+		text = bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "string"}, {Key: "onError", Value: ""}, {Key: "onNull", Value: ""}}}}
+	case "date": // as the grid prints it
+		text = bson.D{{Key: "$dateToString", Value: bson.D{{Key: "date", Value: bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "date"}, {Key: "onError", Value: nil}}}}},
+			{Key: "format", Value: "%Y-%m-%d %H:%M:%S"}, {Key: "onNull", Value: ""}}}}
+	default:
+		return re
+	}
+	// an empty text (no value, or one without a text form) matches nothing
+	expr := bson.D{{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$ne", Value: bson.A{text, ""}}},
+		bson.D{{Key: "$regexMatch", Value: bson.D{{Key: "input", Value: text}, {Key: "regex", Value: pattern}, {Key: "options", Value: options}}}}}}}}}
+	if typ == "mixed" { // the regex also looks into arrays
+		return bson.D{{Key: "$or", Value: bson.A{re, expr}}}
+	}
+	return expr
 }
 
 func condition(col string, f db.Filter, typ string) (bson.D, error) {
@@ -118,17 +148,17 @@ func condition(col string, f db.Filter, typ string) (bson.D, error) {
 		}
 		return op("$not", rng), nil
 	case "LIKE":
-		return one(bson.Regex{Pattern: likeRegex(f.Value)}), nil
+		return textCond(col, typ, likeRegex(f.Value), "s"), nil // s: % and _ match a line break too
 	case "ILIKE":
-		return one(bson.Regex{Pattern: likeRegex(f.Value), Options: "i"}), nil
+		return textCond(col, typ, likeRegex(f.Value), "is"), nil
 	case "Contains":
-		return one(bson.Regex{Pattern: regexp.QuoteMeta(f.Value), Options: "i"}), nil
+		return textCond(col, typ, regexp.QuoteMeta(f.Value), "i"), nil
 	case "Not contains":
-		return op("$not", bson.Regex{Pattern: regexp.QuoteMeta(f.Value), Options: "i"}), nil
+		return bson.D{{Key: "$nor", Value: bson.A{textCond(col, typ, regexp.QuoteMeta(f.Value), "i")}}}, nil
 	case "Has prefix":
-		return one(bson.Regex{Pattern: "^" + regexp.QuoteMeta(f.Value), Options: "i"}), nil
+		return textCond(col, typ, "^"+regexp.QuoteMeta(f.Value), "i"), nil
 	case "Has suffix":
-		return one(bson.Regex{Pattern: regexp.QuoteMeta(f.Value) + "$", Options: "i"}), nil
+		return textCond(col, typ, regexp.QuoteMeta(f.Value)+"$", "i"), nil
 	}
 	return nil, fmt.Errorf("unknown filter operator %q", f.Op)
 }

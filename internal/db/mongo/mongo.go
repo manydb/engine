@@ -536,6 +536,11 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 				sort[i].Value = -1
 			}
 		}
+		// Rows with equal values have no fixed order, so pages could repeat some and never show others: _id decides.
+		// Not when an index gives the order: it is stable, and with _id added the server would sort the collection.
+		if _, has := lookup(sort, "_id"); !has && (len(filter) > 0 || !s.sortedByIndex(ctx, q.Name, sort)) {
+			sort = append(sort, bson.E{Key: "_id", Value: 1})
+		}
 		opts.SetSort(sort)
 	}
 	cur, err := s.client.Database(s.CurrentDatabase()).Collection(q.Name).Find(ctx, filter, opts)
@@ -547,6 +552,39 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// sortedByIndex reports whether an index over the whole collection starts with the sort's fields, in its order or the reverse.
+func (s *session) sortedByIndex(ctx context.Context, coll string, sort bson.D) bool {
+	docs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
+	if err != nil {
+		return false
+	}
+	for _, d := range docs {
+		k, _ := lookup(d, "key")
+		key, _ := k.(bson.D)
+		_, partial := lookup(d, "partialFilterExpression")
+		sparse, _ := lookup(d, "sparse")
+		hidden, _ := lookup(d, "hidden")
+		_, collation := lookup(d, "collation")
+		if len(key) < len(sort) || partial || sparse == true || hidden == true || collation {
+			continue
+		}
+		dir := int64(0)
+		ok := true
+		for i, e := range sort {
+			dv := toInt(e.Value) * toInt(key[i].Value) // 0 for "text", "hashed", ...
+			if key[i].Key != e.Key || dv == 0 || i > 0 && dv != dir {
+				ok = false
+				break
+			}
+			dir = dv
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
