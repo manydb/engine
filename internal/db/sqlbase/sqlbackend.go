@@ -87,8 +87,8 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 		return nil, fmt.Errorf("get connection: %w", err)
 	}
 	p := &SQLBackend{DB: b.DB, Opts: b.Opts, conn: c, pinned: true}
-	if db.IsForScript(ctx) {
-		if p.script, err = newScript(ctx, b.Opts.Dialect, c); err != nil {
+	if sc := db.ScriptOf(ctx); sc != nil {
+		if p.script, err = newScript(ctx, sc, b.Opts.Dialect, c); err != nil {
 			c.Close()
 			return nil, err
 		}
@@ -273,7 +273,7 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 		}
 	}
 	if b.script != nil {
-		return b.runScript(ctx, stmts)
+		return b.runScript(ctx, stmts, atomic)
 	}
 	if !atomic {
 		var q Queryer = b.DB

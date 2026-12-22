@@ -501,7 +501,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if ran < len(stmts) {
 		shown = stmts[ran].Shown()
 	}
-	if atomic || ran == 0 {
+	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
 		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
 	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
@@ -517,11 +517,7 @@ func (s pinSession) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}
-	if sb, ok := b.(*SQLBackend); ok && sb.script != nil {
-		return scriptSession{p, sb}, nil
-	}
-	return p, nil
+	return &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}, nil
 }
 
 // Base unwraps the *Session of a session this package opened (nil for any other).

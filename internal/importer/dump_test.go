@@ -226,21 +226,52 @@ func TestSQLiteDump(t *testing.T) {
 	}
 }
 
-// Without a BEGIN in the file each batch is a transaction, as on every engine.
-func TestSQLiteScriptFailures(t *testing.T) {
-	for _, c := range []struct{ name, file, count, msg string }{
-		{"no BEGIN", "CREATE TABLE a(x); INSERT INTO a VALUES(1); INSERT INTO a VALUES(2); INSERT INTO nope VALUES(3);", "1", "rows before the failure were committed"},
-		{"in its transaction", "CREATE TABLE a(x); BEGIN; INSERT INTO a VALUES(1); INSERT INTO a VALUES(2); INSERT INTO nope VALUES(3); COMMIT;", "0", "since the file's own BEGIN was rolled back"},
-		{"after its transaction", "CREATE TABLE a(x); BEGIN; INSERT INTO a VALUES(1); COMMIT; INSERT INTO a VALUES(2); INSERT INTO nope VALUES(3);", "1", "rows before the failure were committed"},
-		{"no COMMIT", "CREATE TABLE a(x); BEGIN IMMEDIATE; INSERT INTO a VALUES(1);", "0", "no COMMIT"},
+// The file's own transaction can be longer than a batch: what it takes back is gone, and not counted.
+func TestDumpTransactions(t *testing.T) {
+	for _, e := range []struct{ name, env, url, begin string }{
+		{"sqlite", "", "", "BEGIN IMMEDIATE"},
+		{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "BEGIN"},
+		{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb", "START TRANSACTION"},
+		{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master", "BEGIN TRANSACTION"},
 	} {
-		s := sqliteSession(t, filepath.Join(t.TempDir(), "a.db"))
-		err := Run(context.Background(), s, strings.NewReader(c.file), Options{Source: "sql", Batch: 2}, nil)
-		if err == nil || !strings.Contains(err.Error(), c.msg) {
-			t.Errorf("%s: %v, want %q", c.name, err, c.msg)
-		}
-		if n := ask(t, s, "SELECT count(*) FROM a"); n != c.count {
-			t.Errorf("%s: %s rows, want %s", c.name, n, c.count)
-		}
+		t.Run(e.name, func(t *testing.T) {
+			var s db.Session
+			pre := "a"
+			if e.url == "" {
+				s = sqliteSession(t, filepath.Join(t.TempDir(), "a.db"))
+			} else {
+				s, pre = dumpSessionOn(t, e.env, e.url)
+			}
+			const head = "-- a comment\nCREATE TABLE P_c (x int NOT NULL); INSERT INTO P_c VALUES (0); "
+			const four = "B; INSERT INTO P_c VALUES (1); INSERT INTO P_c VALUES (2); INSERT INTO P_c VALUES (3); INSERT INTO P_c VALUES (4); "
+			for _, c := range []struct {
+				name, file string
+				rows       string
+				count      int64
+				msg        string // "" = no error
+			}{
+				{"commit", head + four + "COMMIT; INSERT INTO P_c VALUES (5);", "6", 9, ""},
+				{"rollback", head + four + "ROLLBACK;", "1", 2, ""},
+				{"after a rollback", head + four + "ROLLBACK; INSERT INTO P_c VALUES (5); INSERT INTO P_c VALUES (6);", "3", 4, ""},
+				{"error inside", head + four + "INSERT INTO P_c VALUES (NULL); COMMIT;", "1", 2, "its transaction was rolled back; 2 statements before it were committed and stay"},
+				{"error after", head + four + "COMMIT; INSERT INTO P_c VALUES (NULL);", "5", 8, "8 statements before the failure were committed and stay"},
+				{"no commit", head + four, "1", 2, "without a COMMIT (its transaction was rolled back; 2 statements"},
+			} {
+				for _, batch := range []int{1, 3, 500} {
+					s.Exec(context.Background(), "DROP TABLE IF EXISTS "+pre+"_c", 0)
+					var last Progress
+					err := Run(context.Background(), s, strings.NewReader(strings.NewReplacer("P_", pre+"_", "B;", e.begin+";").Replace(c.file)), Options{Source: "sql", Batch: batch}, func(p Progress) { last = p })
+					if (err == nil) != (c.msg == "") || err != nil && !strings.Contains(err.Error(), c.msg) {
+						t.Errorf("%s, batch %d: %v, want %q", c.name, batch, err, c.msg)
+					}
+					if got := ask(t, s, "SELECT count(*) FROM "+pre+"_c"); got != c.rows {
+						t.Errorf("%s, batch %d: %s rows, want %s", c.name, batch, got, c.rows)
+					}
+					if last.Rows != c.count {
+						t.Errorf("%s, batch %d: %d statements counted, want %d", c.name, batch, last.Rows, c.count)
+					}
+				}
+			}
+		})
 	}
 }

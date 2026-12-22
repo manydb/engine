@@ -440,14 +440,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fileTx := o.Source == "sql" && db.InTx(ap, false) // the file's own BEGIN spans batches
 		if err := ap.Apply(ctx, stmts); err != nil {
-			if fileTx = fileTx || o.Source == "sql" && db.InTx(ap, false); fileTx {
-				err = fmt.Errorf("%w (what ran since the file's own BEGIN was rolled back, what was before it stays)", err)
-			}
 			if rows > 0 {
 				err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
-				if p.Rows > 0 && !inTx && !fileTx {
+				if p.Rows > 0 && !inTx {
 					err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, p.Rows)
 				}
 			}
@@ -462,9 +458,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 
 	if o.Source == "sql" {
-		// a dump's settings (SET foreign_key_checks = 0) must hold for all of its batches and for no other tab
-		if pn, ok := sess.(db.Pinner); ok && (dialect == "mysql" || dialect == "postgres" || dialect == "sqlite") {
-			pin, err := pn.Pin(db.ForScript(ctx))
+		var sc *db.Script // what of the file stays; nil = the engine applies each batch on its own
+		// a dump's settings (SET foreign_key_checks = 0) and its own BEGIN must hold for all of its batches and for no other tab
+		if pn, ok := sess.(db.Pinner); ok && slices.Contains([]string{"mysql", "postgres", "sqlite", "mssql"}, dialect) {
+			sc = &db.Script{}
+			pin, err := pn.Pin(db.ForScript(ctx, sc))
 			if err != nil {
 				return err
 			}
@@ -472,27 +470,53 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			ap = pin
 		}
 		var stmts []db.Statement
+		sent := int64(0)
+		send := func() error {
+			n := len(stmts)
+			batch := stmts
+			stmts = nil
+			if sc == nil || n == 0 {
+				if n == 0 {
+					return nil
+				}
+				return step(batch, n)
+			}
+			if err := ap.Apply(ctx, batch); err != nil {
+				return fmt.Errorf("rows %d-%d: %w", sent+1, sent+int64(n), err)
+			}
+			sent += int64(n)
+			p.Rows = sc.Kept + sc.Since
+			p.Batches++
+			if progress != nil {
+				progress(p)
+			}
+			return nil
+		}
 		err := streamSQL(ctx, r, dialect, func(text string) error {
-			stmts = append(stmts, db.Statement{Text: text})
-			if len(stmts) == batch {
-				err := step(stmts, len(stmts))
-				stmts = nil
-				return err
+			if stmts = append(stmts, db.Statement{Text: text}); len(stmts) == batch {
+				return send()
 			}
 			return nil
 		})
-		if err != nil {
+		if err == nil {
+			err = send()
+		}
+		if sc == nil {
 			return err
 		}
-		if len(stmts) > 0 {
-			if err := step(stmts, len(stmts)); err != nil {
-				return err
+		if err == nil && sc.Open {
+			err = errors.New("the file ends inside its own transaction, without a COMMIT")
+		}
+		if err != nil {
+			p.Rows = sc.Kept
+			switch {
+			case sc.Open:
+				err = fmt.Errorf("%w (its transaction was rolled back; %d statements before it were committed and stay)", err, sc.Kept)
+			case sc.Kept > 0:
+				err = fmt.Errorf("%w (%d statements before the failure were committed and stay)", err, sc.Kept)
 			}
 		}
-		if db.InTx(ap, false) {
-			return errors.New("the file has a BEGIN and no COMMIT: what ran since that BEGIN was rolled back")
-		}
-		return nil
+		return err
 	}
 
 	cols, next, err := open(r, o)

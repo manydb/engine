@@ -28,8 +28,8 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 		return nil, err
 	}
 	c.dirty, c.pinned = true, true // SET / temp tables must not leak into the pool: reset on return
-	if db.IsForScript(ctx) {
-		return s.script(ctx, p, c)
+	if sc := db.ScriptOf(ctx); sc != nil {
+		return s.script(ctx, sc, p, c)
 	}
 	return &pinned{session: s, p: p, c: c}, nil
 }
@@ -39,9 +39,10 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 type script struct {
 	*session
 	parent *session
+	sc     *db.Script
 }
 
-func (s *session) script(ctx context.Context, p *pool, c *conn) (db.Session, error) {
+func (s *session) script(ctx context.Context, sc *db.Script, p *pool, c *conn) (db.Session, error) {
 	if c.reused && c.Ping(ctx) != nil { // the server closed it while it was idle
 		c.bad = true
 		p.put(c)
@@ -56,11 +57,45 @@ func (s *session) script(ctx context.Context, p *pool, c *conn) (db.Session, err
 		p.put(c)
 		return nil, err
 	}
-	return script{&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, pool: p, held: c, dbName: p.name, schema: s.CurrentSchema(), version: s.version, cols: map[string][]string{}}, s}, nil
+	return script{&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, pool: p, held: c, dbName: p.name, schema: s.CurrentSchema(), version: s.version, cols: map[string][]string{}}, s, sc}, nil
 }
 
-// InTx is whether the dump left a transaction open: a batch that cannot run in one of ours does not end the dump's.
-func (s script) InTx() bool { return s.held.PgConn().TxStatus() != 'I' }
+func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
+	plain := s.crdb && !s.sc.Open
+	for _, st := range stmts {
+		if s.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly("postgres", st.Text) {
+			return errReadOnly
+		}
+		plain = plain && db.TxVerb("postgres", st.Text) == 0
+	}
+	if plain { // CockroachDB: a batch that lost a conflict runs again
+		err := s.session.Apply(ctx, stmts)
+		if err == nil {
+			s.sc.Kept += int64(len(stmts))
+		}
+		return err
+	}
+	if err := noCopy(stmts); err != nil {
+		return err
+	}
+	db.YieldCursors(db.CursorServer(s.c))
+	c := db.ScriptConn{
+		Exec: func(ctx context.Context, text string) error {
+			_, err := s.held.Exec(ctx, text)
+			return err
+		},
+		Stmt: func(i int) error { return s.applyStmt(ctx, s.held.Conn, stmts, i) },
+		Verb: func(stmt string) (int, bool) { return db.TxVerb("postgres", stmt), noTx(stmt) },
+		InTx: func() (bool, error) { return s.held.PgConn().TxStatus() != 'I', nil },
+	}
+	if s.caps.Transactions {
+		c.Begin = "BEGIN"
+	}
+	if i, err := s.sc.Run(ctx, stmts, c); err != nil {
+		return ctxErr(ctx, fmt.Errorf("%w\nStatement: %s", err, firstLine(stmts[min(i, len(stmts)-1)].Shown())))
+	}
+	return nil
+}
 
 func (s script) Close() error {
 	s.held.pinned = false

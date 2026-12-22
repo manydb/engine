@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 var _ db.Pinner = (*session)(nil)
@@ -28,8 +30,8 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 	pool.SetMaxIdleConns(1)
 	pool.SetConnMaxIdleTime(0) // never recycle: the connection holds the session state
 	p.pool = pool
-	if db.IsForScript(ctx) {
-		return script{pinned{p}, s}, nil
+	if sc := db.ScriptOf(ctx); sc != nil {
+		return script{pinned{p}, s, sc}, nil
 	}
 	return pinned{p}, nil
 }
@@ -39,14 +41,43 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 type script struct {
 	pinned
 	parent *session
+	sc     *db.Script
+}
+
+// conditional is the start of a comment whose text the server runs: /*!40101 SET … */
+var conditional = regexp.MustCompile(`/\*M?!\d*`)
+
+// verb is db.TxVerb for a dump. DDL and LOCK TABLES commit what is open. SET autocommit = 0 does not count as a BEGIN:
+// shortcut: each batch is still committed, so a later ROLLBACK in such a file undoes its own batch only.
+func verb(stmt string) (int, bool) {
+	switch text := conditional.ReplaceAllString(stmt, ""); sqlbase.FirstWord(text) {
+	case "SET":
+		return 0, false
+	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "LOCK":
+		return -1, true
+	}
+	return db.TxVerb("mysql", stmt), false
 }
 
 func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
-	if err := s.session.Apply(ctx, stmts); err != nil {
-		return err
+	for _, st := range stmts {
+		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
+			return errReadOnly
+		}
 	}
-	if _, err := s.db().ExecContext(ctx, "COMMIT"); err != nil { // after the dump's SET autocommit = 0 a batch with DDL is still open
-		return fmt.Errorf("commit: %w", err)
+	db.YieldCursors(db.CursorServer(s.conn))
+	i, err := s.sc.Run(ctx, stmts, db.ScriptConn{
+		Begin: "BEGIN",
+		Exec: func(ctx context.Context, text string) error {
+			_, err := s.db().ExecContext(ctx, text)
+			return err
+		},
+		Stmt: func(i int) error { return applyOne(ctx, s.db(), stmts, i) },
+		Verb: verb,
+	})
+	if err != nil {
+		i = min(i, len(stmts)-1)
+		return fmt.Errorf("statement %d (%s): %w", i+1, stmts[i].Shown(), err)
 	}
 	return nil
 }
