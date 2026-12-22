@@ -259,7 +259,7 @@ func (d *paneDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if !ok {
 		return d, nil
 	}
-	ks := k.Keystroke()
+	ks := keymap.FromMsg(k)
 	if f, ok := d.keys[ks]; ok {
 		cmd := f()
 		if d.done {
