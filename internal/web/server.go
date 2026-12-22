@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"manydb/internal/board"
 	"manydb/internal/config"
 	"manydb/internal/crashlog"
 	"manydb/internal/mcp"
@@ -93,6 +94,7 @@ func New(o Options) *Server {
 			o.Queries.AddDir(expandDir(d))
 		}
 	}
+	board.SetSharedDirs(o.Queries.SharedDirs())
 	s.stamp = s.connStamp()
 	if o.Cfg.MCP.Enabled {
 		s.mcp = mcp.New(o.Cfg, o.Conns)
@@ -531,8 +533,14 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/assistant/models", s.api(s.assistantModels))
 	m.HandleFunc("GET /api/plugins", s.api(s.plugins))
 	m.HandleFunc("GET /api/mcp/log", s.api(s.mcpLog))
+	m.HandleFunc("GET /api/shared", s.api(s.sharedFolders))
+	m.HandleFunc("POST /api/shared/publish", s.api(s.sharedPublish))
+	m.HandleFunc("POST /api/shared/pull", s.api(s.sharedPull))
+	m.HandleFunc("POST /api/shared/preview", s.api(s.sharedPreview))
+	m.HandleFunc("POST /api/shared/push", s.api(s.sharedPush))
 	m.HandleFunc("GET /api/schedules", s.api(s.listSchedules))
 	m.HandleFunc("POST /api/schedules/run", s.api(s.runSchedule))
+	m.HandleFunc("POST /api/schedules/test", s.api(s.testSchedule))
 	m.HandleFunc("GET /api/audit", s.api(s.auditLog))
 	m.HandleFunc("GET /api/mcp/clients", s.api(s.mcpClients))
 	m.HandleFunc("GET /api/mcp/approvals", s.api(func(*http.Request) (any, error) { return s.ap.list(), nil }))

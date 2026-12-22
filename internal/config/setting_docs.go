@@ -82,7 +82,7 @@ var settingDocs = map[string]string{
 	"web.auto_hide_scrollbars": "Show scrollbars only while scrolling.",
 	"web.toolbar":              "Actions on the web toolbar, in order (comma-separated; empty = built-in set).",
 
-	"queries.shared_dirs": "Extra folders of saved queries (comma-separated).",
+	"queries.shared_dirs": "Extra folders of saved queries and boards shared with a team (comma-separated).",
 
 	"security.lock_after_mins": "Lock after this many idle minutes (0 = never). Set the passcode with manydb -set-passcode.",
 	"security.audit":           "Log every statement that reaches a server (who, when, which connection, the text, the outcome). Read it with manydb -audit.",
