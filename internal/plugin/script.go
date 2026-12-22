@@ -128,6 +128,7 @@ func (p Plugin) runJS(ctx context.Context, in Context, host Host) (Output, error
 	defer close(done)
 	var memHit atomic.Bool
 	var base runtime.MemStats
+	runtime.GC() // garbage left from before would count as in use, and the script could grow past its cap by as much
 	runtime.ReadMemStats(&base)
 	go func() {
 		tick := time.NewTicker(10 * time.Millisecond)

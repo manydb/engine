@@ -127,13 +127,13 @@ func loadOne(t *testing.T, name, src string) Plugin {
 }
 
 func TestJSPluginMemoryCap(t *testing.T) {
-	p := loadOne(t, "grow", "var a = []; for (;;) a.push('x'.repeat(1000000) + a.length);\n")
+	p := loadOne(t, "grow", "var a = [], s = 'x'.repeat(1000000); for (;;) a.push(s + a.length);\n") // repeat once: it is slow enough under -race to reach jsTimeout before the cap
 	old := jsMemCap
 	jsMemCap = 64 << 20
 	defer func() { jsMemCap = old }()
 	st := time.Now()
 	_, err := p.Run(context.Background(), Context{}, nil)
-	if err == nil || !strings.Contains(err.Error(), "memory") || time.Since(st) > 30*time.Second { // the message proves the cap stopped it; under -race on CI that takes 8 s and more
+	if err == nil || !strings.Contains(err.Error(), "memory") || time.Since(st) > 8*time.Second {
 		t.Errorf("runaway allocation not stopped: %v after %v", err, time.Since(st))
 	}
 }
