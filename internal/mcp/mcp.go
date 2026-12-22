@@ -360,6 +360,11 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				}
 				dialect := o.sess.Caps().Dialect
 				stmts := db.Split(dialect, in.SQL)
+				if write {
+					if err := checkTx(o.sess, dialect, stmts); err != nil {
+						return nil, err
+					}
+				}
 				for _, st := range stmts {
 					// shortcut: IsReadOnly is a keyword pre-filter; execute_read_query also runs inside a server-enforced
 					// read-only transaction where the dialect and session support one (see below), otherwise only this filter guards it.
@@ -396,22 +401,25 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 					ctx, cancel = context.WithTimeout(ctx, time.Duration(t)*time.Second)
 					defer cancel()
 				}
-				runner := o.sess
-				if !write {
-					r, done, err := s.readOnlyRunner(ctx, o, in.Connection, dialect)
-					if err != nil {
-						return nil, err
+				var last *db.Result
+				var notice string
+				var err error
+				if write {
+					last, notice, err = runStatements(ctx, o.sess, dialect, stmts, s.cfg.General.RowLimit)
+				} else {
+					runner, done, rerr := s.readOnlyRunner(ctx, o, in.Connection, dialect)
+					if rerr != nil {
+						return nil, rerr
 					}
 					defer done()
-					runner = r
-				}
-				var last *db.Result
-				for _, st := range stmts {
-					r, err := runner.Exec(ctx, st.Text, s.cfg.General.RowLimit)
-					if err != nil {
-						return nil, err
+					for _, st := range stmts {
+						if last, err = runner.Exec(ctx, st.Text, s.cfg.General.RowLimit); err != nil {
+							break
+						}
 					}
-					last = r
+				}
+				if err != nil {
+					return nil, err
 				}
 				if last == nil {
 					return "no statements", nil
@@ -420,12 +428,16 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				for i, c := range last.Columns {
 					cols[i] = c.Name
 				}
-				return map[string]any{"columns": cols, "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}, nil
+				out := map[string]any{"columns": cols, "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}
+				if notice != "" {
+					out["notice"] = notice
+				}
+				return out, nil
 			})
 		}
 	}
 	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection."), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token)."), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token). The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
