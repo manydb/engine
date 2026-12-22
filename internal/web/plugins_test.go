@@ -3,8 +3,10 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/plugin"
 	"manydb/internal/ui"
 	"net/http"
 	"os"
@@ -114,5 +116,34 @@ func TestPluginRunEffectsAndReadOnlyHost(t *testing.T) {
 	}
 	if !bound {
 		t.Fatal("the plugin shortcut is not in the keymap")
+	}
+}
+
+type rowsFake struct {
+	*fakeSess
+	n int
+}
+
+func (f *rowsFake) Pin(context.Context) (db.Session, error) { return f, nil }
+func (f *rowsFake) Exec(_ context.Context, _ string, limit int) (*db.Result, error) {
+	res := &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}}}
+	for range min(f.n, limit) {
+		res.Rows = append(res.Rows, []any{[]byte("ab"), nil})
+	}
+	res.Truncated = f.n > limit
+	return res, nil
+}
+
+// query() gives a plugin the same rows as in the terminal: all of them or an error, printed as the grids print them.
+func TestPluginQueryIsWholeAndReadable(t *testing.T) {
+	f := &rowsFake{&fakeSess{}, plugin.MaxRows}
+	h := pluginHost{&session{o: &ui.Opened{Sess: f}}}
+	_, rows, err := h.Query(context.Background(), "select a, b from t")
+	if err != nil || len(rows) != plugin.MaxRows || rows[0][0] != `\x6162` || rows[0][1] != "NULL" {
+		t.Fatalf("%d rows, %v", len(rows), err)
+	}
+	f.n++
+	if _, _, err := h.Query(context.Background(), "select a, b from t"); !errors.Is(err, plugin.ErrTooManyRows) {
+		t.Fatalf("a cut result was passed on: %v", err)
 	}
 }

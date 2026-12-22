@@ -3,7 +3,6 @@ package web
 import (
 	"manydb/internal/db"
 	"net/http"
-	"unicode/utf16"
 )
 
 func foldKey(r *http.Request) (string, error) {
@@ -44,7 +43,20 @@ func (s *Server) split(r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	u := func(b int) int { return len(utf16.Encode([]rune(req.Text[:b]))) }
+	at, units := 0, 0
+	u := func(b int) int { // the statements come in order, so the text is walked once
+		if b < at {
+			at, units = 0, 0
+		}
+		for _, c := range req.Text[at:b] {
+			units++
+			if c > 0xFFFF {
+				units++
+			}
+		}
+		at = b
+		return units
+	}
 	out := [][2]int{}
 	for _, st := range db.Split(req.Dialect, req.Text) {
 		out = append(out, [2]int{u(st.Start), u(st.End)})

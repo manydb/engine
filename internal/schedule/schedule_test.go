@@ -364,3 +364,67 @@ func TestNotifyCommandGetsTheAlertInItsEnvironment(t *testing.T) {
 		t.Errorf("the value reaches the command as data, never as shell text: %q", got)
 	}
 }
+
+func TestOnlyTheLockHolderRuns(t *testing.T) {
+	dir, e := t.TempDir(), &engine{}
+	conns := []config.Connection{{Name: "prod"}}
+	specs, _ := Parse([]config.Schedule{{Name: "tick", Connection: "prod", Query: "SELECT 1", Every: "10s"}}, conns, nil)
+	specs[0].Every = 5 * time.Millisecond
+	mine, other := New(specs, conns, e.open, dir), New(specs, conns, e.open, dir)
+	if !mine.claim() || other.claim() { // both have this test's process id, as two containers may
+		t.Fatal("two runners share the lock")
+	}
+	runs := func() int { e.mu.Lock(); defer e.mu.Unlock(); return len(e.ran) }
+	cctx, cancel := context.WithCancel(ctx)
+	mine.wg.Add(1)
+	go mine.loop(cctx, specs[0], 0)
+	for deadline := time.Now().Add(5 * time.Second); runs() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if runs() == 0 {
+		t.Fatal("the holder does not run")
+	}
+	os.WriteFile(other.lockPath(), []byte(other.id), 0o600) // the other one took over
+	time.Sleep(50 * time.Millisecond)                       // a run that had begun ends
+	before := runs()
+	time.Sleep(100 * time.Millisecond)
+	if n := runs(); n != before {
+		t.Errorf("%d runs after the lock was lost", n-before)
+	}
+	cancel()
+	mine.wg.Wait()
+
+	// stopping a runner that lost the lock leaves the new owner's file
+	third := New(specs, conns, e.open, dir)
+	third.Start(ctx)
+	third.Stop()
+	if !other.owns() {
+		t.Error("the owner's lock was removed")
+	}
+}
+
+func TestASleepIsNotATakeover(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	owner, other := New(nil, nil, nil, dir), New(nil, nil, nil, dir)
+	owner.now, other.now = func() time.Time { return now }, func() time.Time { return now }
+	var a, b time.Time
+	if !owner.beat(&a) || other.beat(&b) {
+		t.Fatal("the first one holds the lock")
+	}
+	now = now.Add(time.Hour) // both slept; the other wakes first and sees a lock an hour old
+	if other.beat(&b) {
+		t.Fatal("took the lock of an owner that only slept")
+	}
+	if !owner.beat(&a) {
+		t.Fatal("the owner lost its lock")
+	}
+	os.Chtimes(owner.lockPath(), now, now)
+	for range 4 { // the owner is gone: a later heartbeat takes over
+		now = now.Add(heartbeat)
+		other.beat(&b)
+	}
+	if !other.owns() {
+		t.Fatal("a dead owner's lock was never taken")
+	}
+}

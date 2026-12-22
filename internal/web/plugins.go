@@ -36,9 +36,12 @@ func (h pluginHost) Query(ctx context.Context, sql string) ([]string, [][]string
 		return nil, nil, err
 	}
 	defer release()
-	res, err := run.Exec(ctx, st[0].Text, h.ss.rowLimit())
+	res, err := run.Exec(ctx, st[0].Text, plugin.MaxRows)
 	if err != nil {
 		return nil, nil, err
+	}
+	if res.Truncated { // a partial result would look complete to the plugin and to whatever it does with it
+		return nil, nil, plugin.ErrTooManyRows
 	}
 	cols := make([]string, len(res.Columns))
 	for i, c := range res.Columns {
@@ -48,9 +51,7 @@ func (h pluginHost) Query(ctx context.Context, sql string) ([]string, [][]string
 	for i, r := range res.Rows {
 		rows[i] = make([]string, len(r))
 		for k, v := range r {
-			if v != nil {
-				rows[i][k] = fmt.Sprint(v)
-			}
+			rows[i][k] = db.FormatValue(v)
 		}
 	}
 	return cols, rows, nil
