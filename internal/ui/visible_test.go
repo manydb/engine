@@ -10,7 +10,7 @@ import (
 
 func TestVisible(t *testing.T) {
 	for in, want := range map[string]string{
-		"a\x1b[31mb\x07\x7f":            "a␛[31mb␇␡",
+		"a\x1b[31mb\x07\x7f":           "a␛[31mb␇␡",
 		"a\u202eb\u009b":               "a<U+202E>b<U+009B>",
 		"select 1\r\n\tfrom t -- é 日本": "select 1\n→from t -- é 日本",
 		"👩\u200d💻":                     "👩\u200d💻",
