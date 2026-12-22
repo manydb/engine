@@ -982,7 +982,7 @@ func (a *App) topBar() string {
 		l += strings.Join(left, bar.Foreground(lipgloss.Color(th.pal["dim"])).Render(" ▸ "))
 		right = strings.Join(rightParts, bar.Render("  "))
 	} else {
-		l += bar.Render(fmt.Sprintf("%d connections", len(a.d.Conns)))
+		l += bar.Render(plural(len(a.d.Conns), "connection"))
 	}
 	if a.zen() && a.toast != "" { // zen has no status line: the toast takes the top bar's right side
 		st := bar.Foreground(lipgloss.Color(th.pal["ok"]))

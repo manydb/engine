@@ -54,6 +54,7 @@ type tableTab struct {
 	offset      int
 	count       db.Count
 	counted     bool
+	noCount     bool // the engine could not count or estimate
 	loading     bool
 	err         string
 	seq         int
@@ -286,7 +287,7 @@ func (t *tableTab) query() db.RowQuery {
 // query itself needs their names (hidden columns, an Any-column filter).
 func (t *tableTab) load() tea.Cmd {
 	t.cancelLoads() // one load at a time: holding the sort or page key must not pile up queries
-	t.loading, t.err, t.counted = true, "", false
+	t.loading, t.err, t.counted, t.noCount = true, "", false, false
 	t.grid.Editable = false // the rows are about to be replaced; typing into them would be lost
 	t.seq++
 	if t.cols == nil {
@@ -498,6 +499,9 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		t.ws.log(t.describeQuery(), m.took, nil)
 		t.fill(m.res)
 	case tableCountMsg:
+		if m.seq == t.seq {
+			t.noCount = m.err != nil
+		}
 		if m.seq == t.seq && m.err == nil {
 			t.count, t.counted = m.n, true
 			if t.shown != nil && !t.loading {
@@ -1389,6 +1393,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 			parts = append(parts, th.Dim.Render(fmt.Sprintf("%d hidden col(s)", len(t.hidden))))
 		}
 		total := th.Dim.Render("…")
+		if t.noCount {
+			total = th.Dim.Render("?  ") + th.chips(t.keyFor("count_exact"), "count")
+		}
 		if t.counted {
 			total = th.Bold.Render(strconv.FormatInt(t.count.N, 10))
 			if !t.count.Exact {

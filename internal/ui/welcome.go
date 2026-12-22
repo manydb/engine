@@ -489,12 +489,19 @@ func (w *welcome) importURL() tea.Cmd {
 // hostedEngine: the host field starts empty instead of at 127.0.0.1.
 var hostedEngine = map[string]bool{config.Snowflake: true, config.BigQuery: true, config.Turso: true, config.D1: true, config.Athena: true}
 
+// The login fields that an engine has no use for, as in the web's form: they are left out.
+var (
+	noUserField     = map[string]bool{config.BigQuery: true, config.LibSQL: true, config.Turso: true, config.D1: true}
+	noPortField     = map[string]bool{config.Snowflake: true, config.Turso: true, config.D1: true, config.Athena: true}
+	noDatabaseField = map[string]bool{config.Elastic: true}
+)
+
 // engineNote says what the login fields mean for the engines that use them in their own way.
 var engineNote = map[string]string{
 	config.LibSQL:   "password: the auth token, if the server wants one; a server elsewhere is reached over https unless SSL mode is disable",
 	config.Turso:    "host: name-org.turso.io, password: the database token",
 	config.D1:       "host: the account id, password: an API token, database: its name or id",
-	config.Athena:   "user/password: AWS access key; options: region=… ;; workgroup=… ;; output_location=s3://…",
+	config.Athena:   "user/password: AWS access key (temporary keys: secret:session-token); options: region=… ;; workgroup=… ;; output_location=s3://…",
 	config.Elastic:  "password without a user: an API key",
 	config.InfluxDB: "password without a user: a token; options: version=3 for InfluxDB 3",
 }
@@ -542,12 +549,12 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "name", Label: "Name", Kind: fText, Value: c.Name, Hint: "required: how it shows in the list"},
 		{Key: "driver", Label: "Driver", Kind: fChoice, Value: c.Driver, Options: config.Drivers},
 		{Key: "host", Label: "Host", Kind: fText, Value: orDefault(c.Host, "127.0.0.1"), Show: server},
-		{Key: "port", Label: "Port", Kind: fText, Value: port, Show: server},
-		{Key: "user", Label: "User", Kind: fText, Value: c.User, Hint: "the database login", Show: server},
+		{Key: "port", Label: "Port", Kind: fText, Value: port, Show: func(v map[string]string) bool { return server(v) && !noPortField[v["driver"]] }},
+		{Key: "user", Label: "User", Kind: fText, Value: c.User, Hint: "the database login", Show: func(v map[string]string) bool { return server(v) && !noUserField[v["driver"]] }},
 		{Key: "password", Label: "Password", Kind: fSecret, Value: c.Password, Hint: pwHint, Show: server},
 		{Key: "keychain", Label: "Keychain", Kind: fBool, Value: strconv.FormatBool(c.Keychain != ""), Show: server},
 		{Key: "password_cmd", Label: "Password cmd", Kind: fText, Value: c.PasswordCmd, Hint: "optional: a command that prints the password", Show: server},
-		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default"},
+		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default", Show: func(v map[string]string) bool { return !noDatabaseField[v["driver"]] }},
 		{Key: "engine_note", Label: "", Kind: fLabel, Value: engineNote[c.Driver], Show: func(v map[string]string) bool { return engineNote[v["driver"]] != "" }},
 		{Kind: fHeading, Value: "Workspace"},
 		{Key: "tag", Label: "Tag", Kind: fChoice, Value: c.Tag, Options: tags},

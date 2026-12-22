@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1637,4 +1638,16 @@ func TestFlowGridFindAndFilterCopyKeys(t *testing.T) {
 	if len(tt.filters.Filters) != n+1 {
 		t.Fatalf("filter_add_copy: %d -> %d", n, len(tt.filters.Filters))
 	}
+}
+
+// An engine without an estimate (InfluxDB): the footer offers the exact count instead of waiting for a number that never comes.
+func TestFlowNoEstimate(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.noEstimate = true
+	h.connect()
+	h.openCustomers()
+	h.want("of ?")
+	h.run("count_exact")
+	h.want("of " + strconv.Itoa(len(h.fake.rows)))
+	h.wantNot("of ?")
 }

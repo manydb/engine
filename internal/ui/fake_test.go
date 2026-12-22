@@ -24,6 +24,7 @@ type fakeSession struct {
 	mu               sync.Mutex
 	rows             [][]any
 	applied          [][]db.Statement
+	noEstimate       bool
 	execs            []string
 	dialect          string
 	failApply        error
@@ -191,7 +192,10 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 	}
 	return res, nil
 }
-func (f *fakeSession) Count(context.Context, db.RowQuery, bool) (db.Count, error) {
+func (f *fakeSession) Count(_ context.Context, _ db.RowQuery, estimate bool) (db.Count, error) {
+	if f.noEstimate && estimate {
+		return db.Count{}, errors.New("no estimate")
+	}
 	return db.Count{N: int64(len(f.rows)), Exact: true}, nil
 }
 
