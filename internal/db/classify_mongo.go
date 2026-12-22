@@ -62,9 +62,9 @@ func mongoCallsOnly(ts []tok) bool {
 // at the text is not enough: JavaScript has too many ways to spell a name ("$\out", ["$o"+"ut"]) and to call a
 // function without writing its call ((db.c.drop)(), new db.c.drop, {toJSON: db.c.drop}, [1,2].sort(db.c.drop)).
 func mongoReadOnly(stmt string) (ok bool) {
-	if mongoShow.MatchString(stmt) || len(scan("mongo", stmt)) == 0 {
+	if mongoShow.MatchString(stmt) {
 		return true
-	}
+	} // white space and comments are for the parser too: an empty program falls through to true below
 	defer func() { // a parser panic is "not known to be a read"
 		if recover() != nil {
 			ok = false

@@ -32,9 +32,7 @@ func scan(dialect, s string) []tok {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		case js && c == '/' && i+1 < n && s[i+1] == '/': // JavaScript: // comments, and -- is the decrement operator
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = jsLineEnd(s, i)
 		case r.slashes && c == '/' && i+1 < n && s[i+1] == '/': // CQL
 			for i < n && s[i] != '\n' {
 				i++
