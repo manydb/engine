@@ -367,6 +367,20 @@ func TestExec(t *testing.T) {
 	}
 }
 
+// SQLite keeps the last row count after a statement that has none, so DROP TABLE used to say "3 rows affected".
+func TestStatementsWithoutARowCount(t *testing.T) {
+	s, _ := open(t, nil)
+	for _, st := range []struct {
+		sql  string
+		want int64
+	}{{"UPDATE authors SET bio = 'x'", 3}, {"CREATE TABLE fresh (a)", 0}, {"-- note\nDELETE FROM nokey WHERE a = 'dup'", 2}, {"DROP TABLE fresh", 0}, {"ANALYZE", 0}} {
+		r, err := s.Exec(ctx, st.sql, 0)
+		if err != nil || r.Affected != st.want {
+			t.Errorf("%s: %d rows affected, want %d (%v)", st.sql, r.Affected, st.want, err)
+		}
+	}
+}
+
 func TestPlanApply(t *testing.T) {
 	s, _ := open(t, nil)
 	ref := db.ObjRef{Name: "authors"}
