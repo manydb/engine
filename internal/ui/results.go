@@ -58,7 +58,8 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 }
 
 // loadMore reads on in the result's open cursor; without one it re-runs the statement with a doubled limit and
-// swaps the result in place.
+// swaps the result in place. An editable result is not swapped but gets the rows it does not have (regrown), so
+// pending edits stay.
 // shortcut: the re-run reads from row 1; read-only statements only, because running an INSERT or UPDATE again to
 // get more rows would repeat its effect.
 func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
@@ -73,16 +74,7 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 	case !db.IsReadOnly(t.ws.caps.Dialect, rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
-	for _, r := range t.res { // the run replaces the grid in place: ask before dropping uncommitted edits
-		if r == rv && r.grid != nil && r.grid.HasPending() {
-			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Loading more replaces the result; uncommitted edits in it will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
-				rv.grid.DiscardPending()
-				return t.loadMore(rv)
-			}})
-			return nil
-		}
-	}
-	t.override, t.replace = cur*2, t.rc
+	t.override, t.replace, t.grow = cur*2, t.rc, rv.grid != nil && rv.grid.Editable
 	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
 	return tea.Batch(t.next(), t.timeoutTick())
 }
@@ -133,13 +125,51 @@ func (t *queryTab) pageDone(m pageDoneMsg) tea.Cmd {
 		m.drop()
 		return tea.Batch(done, t.ws.a.fail(m.err))
 	}
-	rv.grid.Append(r.Rows)
-	rv.raw.Rows = append(rv.raw.Rows, r.Rows...)
-	rv.rows, rv.took, rv.trunc = len(rv.raw.Rows), rv.took+r.Duration, r.Truncated
+	rv.append(db.NewRows(rv.raw.Rows, r.Rows, rv.key(), false), r)
 	if r.Truncated { // else it closed itself after the last row
 		rv.cursor = m.cursor
 	}
+	if !rv.grid.Editable { // the column lookup of the first page may have been overtaken by this one
+		done = tea.Batch(done, t.makeEditable(at))
+	}
 	return done
+}
+
+// regrown takes the re-run of an editable result: rows it already shows keep their place and their edits.
+func (t *queryTab) regrown(m queryDoneMsg) tea.Cmd {
+	rv, done := t.res[t.replace], t.closeSlowPrompt()
+	limit := t.override
+	t.cancel()
+	t.running, t.queue, t.rc, t.override, t.replace, t.grow = false, nil, t.replace, 0, -1, false
+	err := m.err
+	if err == nil && !slices.EqualFunc(m.res.Columns, rv.raw.Columns, func(a, b db.ResultColumn) bool { return a.Name == b.Name }) {
+		err = errors.New("the columns of the table changed; run the statement again")
+	}
+	if err != nil {
+		m.drop()
+		return tea.Batch(done, t.ws.a.fail(err))
+	}
+	m.res.Duration = m.took
+	rv.append(db.NewRows(rv.raw.Rows, m.res.Rows, rv.key(), true), m.res)
+	rv.limit, rv.cursor = limit, m.cursor
+	return done
+}
+
+// append puts rows, what is new in the later read r, below the result.
+func (rv *resultView) append(rows [][]any, r *db.Result) {
+	rv.grid.Append(rows)
+	rv.raw.Rows = append(rv.raw.Rows, rows...)
+	rv.rows, rv.took, rv.trunc = len(rv.raw.Rows), rv.took+r.Duration, r.Truncated
+}
+
+// key is the columns that identify a row of an editable result.
+func (rv *resultView) key() (key []int) {
+	for i, c := range rv.grid.Cols {
+		if c.PK && rv.grid.Editable {
+			key = append(key, i)
+		}
+	}
+	return key
 }
 
 // closeCursor ends the result's open cursor off the UI loop: the server may take a moment to stop the statement.

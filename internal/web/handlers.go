@@ -682,7 +682,17 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	return stmts, limit, sess, run, nil
 }
 
-// execOne runs one statement; a failure is the item's Error, not a request error.
+// query sends one statement; the cursor is non-nil when tab may keep the cut result open.
+func (ss *session) query(r *http.Request, sess db.Session, stmt string, limit int, tab string) (*db.Result, db.Cursor, error) {
+	ctx, cancel := ss.ctxNoTimeout(r) // the client's keep-waiting/cancel prompt replaces the hard timeout
+	defer cancel()
+	if tab != "" && sess == ss.o.Sess {
+		return db.ExecCursor(ctx, sess, stmt, limit)
+	}
+	res, err := sess.Exec(ctx, stmt, limit)
+	return res, nil, err
+}
+
 // maxEditablePerBatch caps how many results one batch caches as editable: the cache holds maxCachedResults, and a long
 // script of SELECTs must not evict the result a table tab's staged edits point at.
 const maxEditablePerBatch = 10
@@ -690,17 +700,8 @@ const maxEditablePerBatch = 10
 // execOne runs one statement; editable says whether an editable SELECT may be cached for edits (false for a summary);
 // tab is the query tab that may keep a cut result open on the server ("" = none).
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
-	ctx, cancel := ss.ctxNoTimeout(r) // the client's keep-waiting/cancel prompt replaces the hard timeout
 	start := time.Now()
-	var res *db.Result
-	var cur db.Cursor
-	var err error
-	if tab != "" && sess == ss.o.Sess {
-		res, cur, err = db.ExecCursor(ctx, sess, st.Text, limit)
-	} else {
-		res, err = sess.Exec(ctx, st.Text, limit)
-	}
-	cancel()
+	res, cur, err := ss.query(r, sess, st.Text, limit, tab)
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
 		item.Error = err.Error()

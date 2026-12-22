@@ -93,6 +93,31 @@ func (ss *session) nextPage(ctx context.Context, id, stmt string, offset, limit 
 	return res, true, "", nil
 }
 
+// openCursor is id when that result can still be read on from row pos, else "".
+func (ss *session) openCursor(id string, pos int) string {
+	ss.curMu.Lock()
+	defer ss.curMu.Unlock()
+	if o := ss.curs[id]; o != nil && o.cur != nil && o.pos == pos {
+		return id
+	}
+	return ""
+}
+
+// movePos corrects how far the browser is when it did not get every row of a page.
+func (ss *session) movePos(id string, pos int) {
+	ss.curMu.Lock()
+	defer ss.curMu.Unlock()
+	if o := ss.curs[id]; o != nil {
+		o.pos = pos
+	}
+}
+
+func (ss *session) forgetCursor(id string) {
+	ss.curMu.Lock()
+	defer ss.curMu.Unlock()
+	delete(ss.curs, id)
+}
+
 // dropCursors: DELETE .../cursors/{tab}, sent when a query tab closes.
 func (s *Server) dropCursors(ss *session, r *http.Request) (any, error) {
 	ss.closeCursors(r.PathValue("tab"))

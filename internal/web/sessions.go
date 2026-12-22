@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type cached struct {
 	ref  db.ObjRef // zero Name = not editable
 	cols []db.Column
 	res  *db.Result
+	stmt string // the query it came from, "" = a table page
 }
 
 type session struct {
@@ -341,6 +343,25 @@ func (ss *session) result(id string) (*cached, error) {
 		return c, nil
 	}
 	return nil, bad("unknown or evicted result %q; reload the table", id)
+}
+
+// grow puts the next rows below a cached result, so that row numbers mean the same here and in the browser.
+func (ss *session) grow(id string, c *cached, add [][]any, more bool) error {
+	if len(add) == 0 && more == c.res.Truncated {
+		return nil
+	}
+	res, next := *c.res, *c
+	res.Rows, res.Truncated, next.res = append(slices.Clip(c.res.Rows), add...), more, &res // a plan may be reading c
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	switch ss.results[id] {
+	case c:
+		ss.results[id] = &next
+	case nil: // evicted meanwhile: a commit says so
+	default:
+		return bad("another request loaded more of this result; try again")
+	}
+	return nil
 }
 
 // columns returns a table's columns with foreign keys merged in, cached per object.

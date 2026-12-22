@@ -69,6 +69,7 @@ type queryTab struct {
 	firstErr int // index of the first failed result in this batch, -1 if none
 	replace  int // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
+	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
@@ -405,7 +406,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.sum = -1, nil
+	t.replace, t.grow, t.sum = -1, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
@@ -522,7 +523,7 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
 	t.running = false
-	t.override, t.replace = 0, -1
+	t.override, t.replace, t.grow = 0, -1, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
 }
@@ -592,6 +593,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 	}
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m)
+	}
+	if t.grow && t.replace >= 0 && t.replace < len(t.res) {
+		return t.regrown(m)
 	}
 	rv := t.toResult(m)
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
