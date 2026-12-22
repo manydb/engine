@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -324,7 +325,19 @@ func (a *App) saveConns() error {
 			own = append(own, c)
 		}
 	}
-	return config.SaveConnections(a.d.ConnPath, own)
+	if err := config.SaveConnections(a.d.ConnPath, own); err != nil {
+		return err
+	}
+	// the file may hold what another window changed meanwhile: show that from here on
+	if cs, err := config.LoadConnections(a.d.ConnPath); err == nil {
+		for _, c := range a.d.Conns {
+			if c.Source != "" && !slices.ContainsFunc(cs, func(o config.Connection) bool { return o.Name == c.Name }) {
+				cs = append(cs, c) // as LoadAllConnections: the main file wins
+			}
+		}
+		a.d.Conns = cs
+	}
+	return nil
 }
 
 // tagNames lists the tags a connection can carry: the defaults, then the [[tag]] entries.

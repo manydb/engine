@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -336,6 +337,47 @@ func defaults(o Options) Options {
 	return o
 }
 
+// binaryTypes and decimalTypes are parts of the type names whose values a text file spells differently from the
+// way the server reads them.
+var (
+	binaryTypes  = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+	decimalTypes = []string{"numeric", "decimal", "number", "money", "float", "double", "real"}
+)
+
+func hasAny(typ string, parts []string) bool {
+	typ, _, _ = strings.Cut(strings.ToLower(typ), " collate ") // MySQL's type carries the collation
+	return slices.ContainsFunc(parts, func(p string) bool { return strings.Contains(typ, p) })
+}
+
+// fit turns a cell's text into what a column of type typ takes: the \x hex the exports write for binary data becomes
+// bytes, a number written with [csv] decimal gets its point back and MySQL's BIT gets a number. Text that is neither stays as it is, so a file
+// written with another separator still loads.
+func fit(v any, typ, dialect string, o Options) any {
+	s, ok := v.(string)
+	if !ok {
+		return v
+	}
+	if h, ok := strings.CutPrefix(s, `\x`); ok && dialect != "postgres" && hasAny(typ, binaryTypes) { // PostgreSQL reads \x itself
+		if b, err := hex.DecodeString(h); err == nil {
+			return b
+		}
+		return v
+	}
+	if dialect == "mysql" && strings.HasPrefix(strings.ToLower(typ), "bit") { // MySQL would store the digits' character codes
+		if n, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return n
+		}
+		return v
+	}
+	if d := o.CSV.Decimal; o.Source == "csv" && d != "" && d != "." && strings.Count(s, d) == 1 && !strings.Contains(s, ".") && hasAny(typ, decimalTypes) {
+		n := strings.Replace(s, d, ".", 1)
+		if _, err := strconv.ParseFloat(n, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+			return n
+		}
+	}
+	return v
+}
+
 // cell is the value handed to Plan.
 func cell(v any, o Options) any {
 	switch x := v.(type) {
@@ -462,6 +504,44 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	if err := uniqueTargets(cols, target, def, dialect, o.CreateTable); err != nil {
 		return err
 	}
+	types := make([]string, len(cols)) // of the target columns
+	keepIdentity := false
+	var existing []db.Column
+	var existingErr error
+	var fixed []string // columns an upsert must not set
+	if o.CreateTable {
+		j := 0
+		for i, t := range target {
+			if t != "" {
+				types[i] = def[j].Type
+				j++
+			}
+		}
+	} else if _, sql := db.DialectFor(dialect); sql {
+		// without the catalog (some PostgreSQL relatives lack part of it) the values go in as the file has them
+		existing, existingErr = sess.Columns(ctx, o.Table)
+		left := 0
+		for i, t := range target {
+			c, ok := column(existing, t)
+			switch {
+			case t == "":
+				continue
+			case ok && (c.Generated() || dialect == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion")):
+				target[i] = "" // the server computes it: a value would be refused
+				continue
+			case ok:
+				types[i] = c.Type
+				if c.AlwaysIdentity() {
+					keepIdentity = true
+					fixed = append(fixed, t)
+				}
+			}
+			left++
+		}
+		if left == 0 {
+			return fmt.Errorf("no columns to import: the server computes every one of them itself")
+		}
+	}
 	created := false
 	create := func() error {
 		stmts, err := sess.PlanTable(nil, &db.TableDef{Schema: o.Table.Schema, Name: o.Table.Name, Columns: def})
@@ -483,8 +563,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			return err
 		}
 	}
+	// shortcut: only the PostgreSQL and MySQL drivers join an open transaction in Apply. The others start one of their
+	// own there and would fail inside this one (SQLite, SQL Server), so for them each batch is a transaction.
 	// the transaction opens before the CREATE, so a failure in the data takes the new table with it
-	if o.Source != "sql" && sess.Caps().Transactions {
+	if (dialect == "postgres" || mysqlish) && sess.Caps().Transactions {
 		if pn, ok := sess.(db.Pinner); ok {
 			pin, perr := pn.Pin(ctx)
 			if perr != nil {
@@ -526,12 +608,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 	if o.OnConflict == "update" || o.OnConflict == "replace" {
 		if dialect == "postgres" || mysqlish { // ON CONFLICT needs the key columns as its target; ON DUPLICATE KEY needs them to fire
-			cols, err := sess.Columns(ctx, o.Table)
-			if err != nil {
-				return err
+			if existingErr != nil {
+				return existingErr
 			}
 			var key []string
-			for _, c := range cols {
+			for _, c := range existing {
 				if c.PK {
 					key = append(key, c.Name)
 				}
@@ -548,6 +629,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			if !mysqlish {
 				pk = key
 			}
+			setCols = slices.DeleteFunc(setCols, func(c string) bool { return slices.Contains(fixed, c) })
 		}
 	}
 
@@ -573,10 +655,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if err != nil {
 			return err
 		}
-		c := db.Change{Kind: db.Insert, ObjRef: o.Table}
+		c := db.Change{Kind: db.Insert, ObjRef: o.Table, KeepIdentity: keepIdentity}
 		for i, v := range rec {
 			if target[i] != "" {
-				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: cell(v, o)})
+				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: fit(cell(v, o), types[i], dialect, o)})
 			}
 		}
 		changes = append(changes, c)
@@ -586,6 +668,23 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			}
 		}
 	}
+}
+
+// column finds name in cols; the case may differ when only one column matches, as on MySQL.
+func column(cols []db.Column, name string) (db.Column, bool) {
+	at := -1
+	for i, c := range cols {
+		if c.Name == name {
+			return c, true
+		}
+		if strings.EqualFold(c.Name, name) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return db.Column{}, false
+	}
+	return cols[at], true
 }
 
 // decode wraps r so the rest of the package sees UTF-8. A byte the chosen encoding cannot map would come out as

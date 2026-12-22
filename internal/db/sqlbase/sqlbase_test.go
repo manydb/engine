@@ -177,8 +177,8 @@ func TestRowsCountAndCache(t *testing.T) {
 	if calls != 2 {
 		t.Errorf("after Forget the columns are read again: %d", calls)
 	}
-	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}, Sort: []db.Sort{{Column: "name", Desc: true}}}); err != nil || !strings.HasSuffix(b.queries[len(b.queries)-1], `ORDER BY "name" DESC`) {
-		t.Errorf("an explicit sort wins over the key: %s", b.queries[len(b.queries)-1])
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}, Sort: []db.Sort{{Column: "name", Desc: true}}}); err != nil || !strings.HasSuffix(b.queries[len(b.queries)-1], `ORDER BY "name" DESC, "id" DESC`) {
+		t.Errorf("an explicit sort comes first, then the key: %s", b.queries[len(b.queries)-1])
 	}
 	n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}}, true)
 	if err != nil || n.N != 7 || !n.Exact {
@@ -571,7 +571,7 @@ func TestInlineAndFirstWord(t *testing.T) {
 	}
 	for in, want := range map[string]bool{"SELECT 1": true, "with a as (select 1) select * from a": true, "INSERT INTO t VALUES (1) RETURNING id": true, "UPDATE t SET a = 1": false,
 		"INSERT INTO t OUTPUT inserted.id VALUES (1)": true, "PRAGMA table_info(t)": true, "SHOW TABLES": true, "delete from t": false, "": false, "VALUES (1)": true} {
-		if got := RowStatement(in); got != want {
+		if got := RowStatement("mssql", in); got != want {
 			t.Errorf("RowStatement(%q) = %v", in, got)
 		}
 	}

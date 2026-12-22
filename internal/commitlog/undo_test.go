@@ -157,3 +157,23 @@ func TestUndoSaysTheReadWasSlow(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// #66: SQLite keeps dates as text in many spellings, and an undo puts back the one that was there.
+func TestUndoRestoresDateText(t *testing.T) {
+	s := open(t, nil, "CREATE TABLE d (at DATETIME PRIMARY KEY, day DATE, v TEXT)",
+		"INSERT INTO d VALUES ('2024-01-02 03:04:05', '2024-01-02', 'a'), ('2024-01-02T03:04:06Z', '2024-01-02', 'b'), ('2024-01-02 03:04', NULL, 'c')")
+	text := func() string {
+		res, err := s.Exec(bg, "SELECT at || '|' || coalesce(day, '-') || '|' || v FROM d ORDER BY v", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(res.Rows)
+	}
+	before := text()
+	e := commit(t, s, change(db.Delete, "d", key("at", "2024-01-02 03:04:05"), nil), change(db.Delete, "d", key("at", "2024-01-02T03:04:06Z"), nil),
+		change(db.Update, "d", key("at", "2024-01-02 03:04"), key("v", "x")))
+	undoOK(t, s, e)
+	if got := text(); got != before {
+		t.Errorf("got  %s\nwant %s", got, before)
+	}
+}

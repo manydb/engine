@@ -172,3 +172,36 @@ func TestSQLBackupRunsOnTheServer(t *testing.T) {
 		t.Fatalf("not run: %v", e.fake.execs)
 	}
 }
+
+func TestBackupThroughATunnelIsRefused(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir()) // no tool either: the reason that cannot be fixed by installing one is given
+	e := newEnv(t, "")
+	id := e.open()
+	e.s.sessions[id].conn.SSH = &config.SSH{Host: "bastion"}
+	touchBackup(t, "x.sql")
+	for _, what := range []string{"backup", "restore"} {
+		code, r := e.call("POST", "/api/sessions/"+id+"/"+what, map[string]any{"File": "x.sql"}, "tok")
+		if msg, _ := r["error"].(string); code != 400 || !strings.Contains(msg, "SSH tunnel") {
+			t.Fatalf("%s: %d %v", what, code, r)
+		}
+	}
+}
+
+// Fails under -race when the connection is copied without the session's lock.
+func TestColorWhileABackupIsPlanned(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	e := newEnv(t, "")
+	id := e.open()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			e.call("POST", "/api/sessions/"+id+"/color", map[string]any{"color": "#112233"}, "tok")
+		}
+	}()
+	for range 20 {
+		e.call("POST", "/api/sessions/"+id+"/backup", map[string]any{"File": "x.sql"}, "tok")
+	}
+	<-done
+}

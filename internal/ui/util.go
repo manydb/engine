@@ -285,6 +285,16 @@ func (a *App) ifNoQuery(folder, name string, run func() tea.Cmd) tea.Cmd {
 	return run()
 }
 
+// homePath expands a leading ~/ in a typed path. $ stays as it is: it is legal in a file name.
+func homePath(p string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, rest)
+		}
+	}
+	return p
+}
+
 // ifFree runs run, after an overwrite confirm when any of paths already exists.
 func (a *App) ifFree(run func() tea.Cmd, paths ...string) tea.Cmd {
 	for _, p := range paths {

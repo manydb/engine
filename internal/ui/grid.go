@@ -383,7 +383,7 @@ func (g *Grid) MoveField(dc int) {
 
 func (g *Grid) StartEdit() bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(r.Cur) {
 		return false
 	}
 	text := ""
@@ -765,9 +765,12 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 	return lastClip.keep(strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r"), recs) // only the last row's own line break goes: empty rows count
 }
 
+// empty: there is no cell to copy. PostgreSQL allows a table without columns, and it can have rows.
+func (g *Grid) empty() bool { return len(g.Rows) == 0 || len(g.Cols) == 0 }
+
 // CopyRows is the selected rows with all columns; CopyCells is just the selected rectangle.
 func (g *Grid) CopyRows(f CopyFormat, table string) string {
-	if len(g.Rows) == 0 {
+	if g.empty() {
 		return ""
 	}
 	r0, _, r1, _ := g.selection()
@@ -775,7 +778,7 @@ func (g *Grid) CopyRows(f CopyFormat, table string) string {
 }
 
 func (g *Grid) CopyCells(f CopyFormat, table string) string {
-	if len(g.Rows) == 0 {
+	if g.empty() {
 		return ""
 	}
 	r0, c0, r1, c1 := g.selection()
@@ -783,6 +786,9 @@ func (g *Grid) CopyCells(f CopyFormat, table string) string {
 }
 
 func (g *Grid) CopyColumn() string {
+	if g.empty() {
+		return ""
+	}
 	var vals []string
 	var recs [][]string
 	for _, r := range g.Rows {

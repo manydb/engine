@@ -57,9 +57,10 @@ type Editor struct {
 	undo, redo []editSnap
 	lastKind   string
 	ac         struct {
-		open  bool
-		items []Candidate
-		sel   int
+		open   bool
+		items  []Candidate
+		sel    int
+		chosen bool // the entry was picked with the arrows (or the list was asked for): Enter accepts it
 	}
 	Changed bool   // set on any text change; the owner resets it
 	Invis   bool   // show spaces as · and tabs as →
@@ -523,6 +524,7 @@ func (e *Editor) refreshComplete() {
 		items = items[:50]
 	}
 	e.ac.open, e.ac.items, e.ac.sel = true, items, 0
+	e.ac.chosen = e.Opts.CompleteKey == "enter" || e.Opts.CompleteKey == "tab" // one key that does nothing else: the first entry is it
 }
 
 func (e *Editor) acceptComplete() {
@@ -674,10 +676,14 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 	if e.ac.open {
 		switch ks {
 		case "down", "ctrl+n":
-			e.ac.sel = (e.ac.sel + 1) % len(e.ac.items)
+			if e.ac.chosen {
+				e.ac.sel = (e.ac.sel + 1) % len(e.ac.items)
+			}
+			e.ac.chosen = true
 			return true
 		case "up", "ctrl+p":
 			e.ac.sel = (e.ac.sel + len(e.ac.items) - 1) % len(e.ac.items)
+			e.ac.chosen = true
 			return true
 		case "esc":
 			e.ac.open = false
@@ -688,7 +694,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 				return true
 			}
 		case "enter":
-			if e.Opts.CompleteKey != "tab" {
+			if e.Opts.CompleteKey != "tab" && e.ac.chosen { // else the word stays as typed and the line breaks
 				e.acceptComplete()
 				return true
 			}
@@ -1162,8 +1168,11 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 	for i := 0; i < n && y+i < len(out); i++ {
 		c := e.ac.items[start+i]
 		bg, txt, mark := th.Popup, th.Popup, "  "
-		if start+i == e.ac.sel {
+		switch {
+		case start+i == e.ac.sel && e.ac.chosen:
 			bg, txt, mark = th.SelRow, th.SelRow.Bold(true), "› "
+		case start+i == e.ac.sel: // Tab takes it, Enter does not
+			mark = "⇥ "
 		}
 		cell := th.Accent.Inherit(bg).Bold(true).Render(mark) + txt.Render(fit(c.Text, tw)+"  ") + th.Dim.Inherit(bg).Render(padLeft(c.Kind, kw)+" ")
 		line := out[y+i]

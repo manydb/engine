@@ -18,7 +18,7 @@ func (ss *session) processLister() (db.ProcessLister, bool) {
 	if ss.sideO == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if o, err := ss.srv.o.Connect(ctx, ss.conn); err == nil {
+		if o, err := ss.srv.o.Connect(ctx, ss.connection()); err == nil {
 			ss.sideO = o
 		}
 	}

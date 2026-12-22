@@ -40,6 +40,9 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if s.session.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
 		return nil, errReadOnly
 	}
+	if db.CopyFromStdin(stmt) {
+		return nil, db.ErrCopyFromStdin
+	}
 	if err := s.p.syncPath(ctx, s.c); err != nil {
 		return nil, err
 	}
@@ -103,6 +106,9 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			return errReadOnly
 		}
 	}
+	if err := noCopy(stmts); err != nil {
+		return err
+	}
 	db.YieldCursors(db.CursorServer(s.session.c))
 	s.session.colMu.Lock()
 	s.session.cols = map[string][]string{} // structure may change
@@ -111,18 +117,21 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		return err
 	}
 	own := wantTx(s.session.caps.Transactions, stmts) && s.c.PgConn().TxStatus() == 'I'
-	return applyOn(ctx, s.c.Conn, own, stmts)
+	return s.session.applyOn(ctx, s.c.Conn, own, stmts)
 }
 
 // applyOn runs stmts on ex, wrapped in BEGIN/COMMIT (ROLLBACK on error) when own is set.
-func applyOn(ctx context.Context, ex execer, own bool, stmts []db.Statement) error {
+func (s *session) applyOn(ctx context.Context, ex execer, own bool, stmts []db.Statement) error {
 	if own {
 		if _, err := ex.Exec(ctx, "BEGIN"); err != nil {
 			return fmt.Errorf("begin: %w", err)
 		}
 	}
-	for _, st := range stmts {
-		if _, err := ex.Exec(ctx, st.Text, st.Args...); err != nil {
+	for i, st := range stmts {
+		if err := s.applyStmt(ctx, ex, stmts, i); err != nil {
+			if i > 0 && !own && errors.Is(err, db.ErrRowGone) {
+				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
+			}
 			if own {
 				rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				ex.Exec(rctx, "ROLLBACK")
