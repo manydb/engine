@@ -78,15 +78,24 @@ type Editor struct {
 
 	ex, note string // vim ":" results for the owning tab: a command it must run (:w :q ...) and a message to show
 
+	// rev counts the changes of the text (touch). What is derived from the text below is kept until rev moves, so
+	// a key that changes nothing and a frame cost no pass over the buffer.
+	rev    uint64
+	joined struct { // Text(): the lines joined once per change, not once per caller
+		rev uint64
+		ok  bool
+		s   string
+	}
 	// render cache: lexing and statement splitting are redone only when the text changes, and
 	// lexing stops at the bottom of the viewport (a frame is drawn after every message, not just keys)
 	cache struct {
-		dirty bool
-		offs  []int // byte offset of every line start, for the current-statement highlight
-		text  string
-		kinds [][]tokKind // for lines[:len(kinds)]
-		stmts []db.Stmt
-		split bool
+		rev      uint64 // the rev the fields below were built for
+		built    bool
+		offs     []int       // byte offset of every line start, for the current-statement highlight
+		kinds    [][]tokKind // for lines[:len(kinds)]
+		stmts    []db.Stmt
+		split    bool
+		splitRev uint64 // the rev stmts was split for
 	}
 }
 
@@ -97,11 +106,29 @@ func NewEditor(dialect string, opts EditorOpts) *Editor {
 	return &Editor{lines: []string{""}, Dialect: dialect, Opts: opts}
 }
 
-func (e *Editor) Text() string { return strings.Join(e.lines, "\n") }
+// checkJoined makes Text compare what it kept with a fresh join (tests turn it on: an edit that forgot touch panics).
+var checkJoined bool
 
-// markChanged flags the buffer for the owner (Changed) and the render cache (dirty).
+// Text is the buffer as one string. It is asked for many times per key and per frame (the tab title, completion,
+// the statement list), so the lines are joined once per change.
+func (e *Editor) Text() string {
+	j := &e.joined
+	if !j.ok || j.rev != e.rev {
+		j.s, j.rev, j.ok = strings.Join(e.lines, "\n"), e.rev, true
+	} else if checkJoined && j.s != strings.Join(e.lines, "\n") {
+		panic("ui: the editor text changed without touch()")
+	}
+	return j.s
+}
+
+// touch tells the caches that the text (or what is folded) changed. Every edit of e.lines ends with it, most
+// through markChanged.
+func (e *Editor) touch() { e.rev++ }
+
+// markChanged flags the buffer for the owner (Changed) and the caches (touch).
 func (e *Editor) markChanged() {
-	e.Changed, e.cache.dirty = true, true
+	e.Changed = true
+	e.touch()
 	if len(e.folds) > 0 { // an edited statement hashes differently and unfolds; the others keep their fold
 		keep := map[uint64]bool{}
 		for _, s := range e.stmts() {
@@ -127,8 +154,8 @@ func stmtKey(s db.Stmt) uint64 {
 // stmts is the statement list for the current text, cached with the render cache.
 func (e *Editor) stmts() []db.Stmt {
 	c := &e.cache
-	if c.dirty || !c.split {
-		c.stmts, c.split = db.Split(e.Dialect, e.Text()), true
+	if !c.split || c.splitRev != e.rev {
+		c.stmts, c.split, c.splitRev = db.Split(e.Dialect, e.Text()), true, e.rev
 	}
 	return c.stmts
 }
@@ -136,7 +163,7 @@ func (e *Editor) stmts() []db.Stmt {
 func (e *Editor) SetText(s string) {
 	s = strings.ToValidUTF8(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\uFFFD")
 	e.lines = strings.Split(s, "\n")
-	e.cache.dirty = true
+	e.touch()
 	e.folds, e.lastFold = nil, nil
 	e.cur, e.anchor, e.top, e.left = pos{}, nil, 0, 0
 	e.undo, e.redo, e.lastKind = nil, nil, ""
@@ -245,7 +272,7 @@ func (e *Editor) textBetween(a, b pos) string {
 
 // CurrentStatement is the statement under the cursor (what "Run Current" executes).
 func (e *Editor) CurrentStatement() (db.Stmt, bool) {
-	return db.StatementAt(db.Split(e.Dialect, e.Text()), e.Offset())
+	return db.StatementAt(e.stmts(), e.Offset())
 }
 
 func (e *Editor) push(kind string) {
@@ -274,7 +301,7 @@ func (e *Editor) deleteSelection() bool {
 	ra, rb := e.runes(a.row), e.runes(b.row)
 	e.lines = append(append(e.lines[:a.row:a.row], string(ra[:a.col])+string(rb[b.col:])), e.lines[b.row+1:]...)
 	e.cur, e.anchor = a, nil
-	e.cache.dirty = true
+	e.touch()
 	return true
 }
 
@@ -352,7 +379,7 @@ func (e *Editor) ToggleFold() {
 			e.folds[k] = true
 			e.move(e.rowOf(s.Start), 0, false)
 		}
-		e.cache.dirty = true
+		e.touch()
 		e.foldsChanged()
 		return
 	}
@@ -982,8 +1009,8 @@ func (e *Editor) View(th Theme, focused bool) string {
 	}
 	e.scroll()
 	c := &e.cache
-	if c.dirty || c.text == "" && len(e.lines) > 0 && e.lines[0] != "" {
-		c.text, c.kinds, c.stmts, c.split, c.offs, c.dirty = e.Text(), nil, nil, false, nil, false
+	if !c.built || c.rev != e.rev {
+		c.kinds, c.offs, c.rev, c.built = nil, nil, e.rev, true
 	}
 	if need := min(len(e.lines), e.top+e.H); len(c.kinds) < need {
 		c.kinds = lexLines(e.Dialect, e.lines[:need]) // block comments carry over from earlier lines
@@ -992,10 +1019,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 	var curStmt *db.Stmt
 	var offs []int // byte offset of each line start
 	if e.Opts.Highlight {
-		if !c.split {
-			c.stmts, c.split = db.Split(e.Dialect, c.text), true
-		}
-		if s, ok := db.StatementAt(c.stmts, e.Offset()); ok {
+		if s, ok := db.StatementAt(e.stmts(), e.Offset()); ok {
 			curStmt = &s
 		}
 		if c.offs == nil {

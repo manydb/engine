@@ -84,6 +84,58 @@ type queryTab struct {
 	fileText string            // the file's text as last read or written: the tab is modified when the editor differs
 	resBarW  int               // the cells the result tabs had when last drawn, for clicks on them
 	sum      *batchSummary     // a run of more than summaryOver statements keeps one summary instead of a result tab each
+	names    textNames         // the tables and qualifiers the editor text names, kept until the text changes (see named)
+}
+
+// textNames is what completion and prefetch read out of the whole editor text.
+type textNames struct {
+	ok    bool
+	text  string
+	refs  []string // refKey of every table the text names (tableRefs), each once, in the order they first appear
+	quals []string // every word that stands before a dot, lower case, each once, in the order they first appear
+}
+
+// named returns the tables and the qualifiers the editor text names. Both are asked for on every key, by prefetch and
+// by completion, and finding them is a pass over the whole text: it is made once per change of the text.
+func (t *queryTab) named() *textNames {
+	text := t.ed.Text()
+	if n := &t.names; !n.ok || n.text != text {
+		*n = textNames{ok: true, text: text}
+		seen := map[string]bool{}
+		for _, r := range tableRefs(text) {
+			if !seen[r.key] {
+				seen[r.key] = true
+				n.refs = append(n.refs, r.key)
+			}
+		}
+		n.quals = qualifiers(text)
+	}
+	return &t.names
+}
+
+// qualifiers lists the words that stand before a dot (shop.orders, o.id), lower case, each once, in the order they
+// first appear: the matches of \b(\w+)\. as a plain scan (see nextRefKeyword for why).
+func qualifiers(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for i := 0; i < len(text); {
+		if !isWordByte(text[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && isWordByte(text[j]) {
+			j++
+		}
+		if j < len(text) && text[j] == '.' {
+			if q := strings.ToLower(text[i:j]); !seen[q] {
+				seen[q] = true
+				out = append(out, q)
+			}
+		}
+		i = j
+	}
+	return out
 }
 
 func newQueryTab(ws *Workspace, id int) *queryTab {
@@ -178,8 +230,8 @@ func (t *queryTab) complete(prefix string) []Candidate {
 			all[len(all)-1].Insert = o.Schema + "." + o.Name
 		}
 	}
-	for _, r := range tableRefs(t.ed.Text()) {
-		for _, c := range t.cols[r.key] {
+	for _, key := range t.named().refs {
+		for _, c := range t.cols[key] {
 			add(c, "column")
 		}
 	}
@@ -223,15 +275,12 @@ type schemaObjsMsg struct {
 	objs   []db.Object
 }
 
-var qualRe = regexp.MustCompile(`\b(\w+)\.`)
-
 // prefetch loads columns for tables the buffer mentions, so t.col / bare column completion works, and the objects
 // of another schema the buffer qualifies with (shop.), so schema.table completes outside the sidebar's schema.
 func (t *queryTab) prefetch() tea.Cmd {
 	var cmds []tea.Cmd
-	text := t.ed.Text()
-	for _, m := range qualRe.FindAllStringSubmatch(text, -1) {
-		sc := strings.ToLower(m[1])
+	names := t.named()
+	for _, sc := range names.quals {
 		if _, ok := t.schemaObjs[sc]; ok || t.loading["schema:"+sc] || strings.EqualFold(sc, t.ws.sb.schema) || len(cmds) >= 3 ||
 			!slices.ContainsFunc(t.ws.sb.schemas, func(s string) bool { return strings.EqualFold(s, sc) }) {
 			continue
@@ -243,8 +292,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 		}))
 	}
 	cur := t.ws.sess.CurrentSchema()
-	for _, tr := range tableRefs(text) {
-		key := tr.key
+	for _, key := range names.refs {
 		schema, short := splitRefKey(key)
 		if _, ok := t.cols[key]; ok || t.loading[key] || len(cmds) >= 3 {
 			continue
