@@ -677,8 +677,20 @@ func (s pinSession) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}, nil
+	p := &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}
+	if sb, ok := b.(*SQLBackend); ok && sb.Opts.OpenTx != nil {
+		return pinnedTx{p, sb}, nil
+	}
+	return p, nil
 }
+
+// pinnedTx is a pinned session of an engine that tells whether a transaction is open.
+type pinnedTx struct {
+	*Session
+	b *SQLBackend
+}
+
+func (s pinnedTx) InTx() bool { return s.b.inTx.Load() }
 
 // Base unwraps the *Session of a session this package opened (nil for any other).
 func Base(s db.Session) *Session {
@@ -686,6 +698,8 @@ func Base(s db.Session) *Session {
 	case *Session:
 		return x
 	case pinSession:
+		return x.Session
+	case pinnedTx:
 		return x.Session
 	}
 	return nil
@@ -721,6 +735,7 @@ func (s *Session) Kill(ctx context.Context, id string) error {
 var (
 	_ db.Session       = (*Session)(nil)
 	_ db.Pinner        = pinSession{}
+	_ db.TxReporter    = pinnedTx{}
 	_ db.ProcessLister = (*Session)(nil)
 )
 

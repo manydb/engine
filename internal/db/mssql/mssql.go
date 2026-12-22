@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -210,7 +211,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered,
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx,
 	Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
 // answered: the server refused the COMMIT, and not by dropping the connection.
@@ -218,6 +219,30 @@ func answered(err error) bool {
 	var refused gomssql.Error
 	var dropped gomssql.ServerError
 	return errors.As(err, &refused) && !errors.As(err, &dropped)
+}
+
+// openTx reads the transaction the driver sends its next request in. The server announces every beginning and end of
+// one with its answers, whatever batch, trigger or error it came from, and the driver keeps the last word, but in a
+// private field. TestTransactionField fails when an update of the driver moves it.
+func openTx(driverConn any) bool {
+	id, ok := transactionID(driverConn)
+	return ok && id != 0
+}
+
+func transactionID(driverConn any) (id uint64, ok bool) {
+	c := reflect.ValueOf(driverConn)
+	if c.Kind() != reflect.Pointer || c.Elem().Kind() != reflect.Struct {
+		return 0, false
+	}
+	sess := c.Elem().FieldByName("sess")
+	if sess.Kind() != reflect.Pointer || sess.IsNil() {
+		return 0, false
+	}
+	f := sess.Elem().FieldByName("tranid")
+	if f.Kind() != reflect.Uint64 {
+		return 0, false
+	}
+	return f.Uint(), true
 }
 
 // countsRows: SET NOCOUNT ON hides the count, and an INSTEAD OF trigger may do something else with the row.
