@@ -81,7 +81,7 @@ ORDER BY SUM("o"."total") DESC, "customers"."name"
 		"duckdb":     ansi(" AS", `CAST("o"."status" AS VARCHAR) ILIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "LIMIT 20"),
 		"mysql":      tick.Replace(ansi(" AS", `"o"."status" LIKE '%10\\%%'`, `it''s \\ new`, "LIMIT 20")),
 		"clickhouse": tick.Replace(ansi(" AS", `toString("o"."status") LIKE '%10\\%%'`, `it''s \\ new`, "LIMIT 20")),
-		"bigquery":   tick.Replace(ansi(" AS", `CAST("o"."status" AS STRING) LIKE '%10\\%%'`, `it''s \\ new`, "LIMIT 20")),
+		"bigquery":   tick.Replace(ansi(" AS", `CAST("o"."status" AS STRING) LIKE '%10\\%%'`, `it\'s \\ new`, "LIMIT 20")),
 		"snowflake":  ansi(" AS", `TO_VARCHAR("o"."status") ILIKE '%10\\%%' ESCAPE '\\'`, `it''s \\ new`, "LIMIT 20"),
 		"athena":     ansi(" AS", `CAST("o"."status" AS VARCHAR) LIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "LIMIT 20"),
 		"oracle":     ansi("", `TO_CHAR("o"."status") LIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY"),

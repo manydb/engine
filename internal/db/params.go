@@ -18,7 +18,7 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 	}
 	n, q := len(sql), 0
 	my := dialect == "mysql" || dialect == "mariadb"
-	bs := my || dialect == "clickhouse" || dialect == "influxql"
+	bs := my || dialect == "clickhouse" || dialect == "influxql" || dialect == "snowflake" || dialect == "bigquery"
 	wc := func(b byte) bool { return isWord(b) || b > 127 }
 	word := func(i int) int {
 		for i < n && wc(sql[i]) {
@@ -121,10 +121,14 @@ func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) str
 				last = e
 				return
 			}
-			if dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse" {
+			if dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse" || dialect == "snowflake" {
 				v = strings.ReplaceAll(v, `\`, `\\`)
 			}
-			v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+			if dialect == "bigquery" {
+				v = bigQueryText(v)
+			} else {
+				v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
+			}
 		}
 		if numRe.MatchString(v) && v[0] == '-' {
 			v = "(" + v + ")" // "a -$n" must not become the comment "a --5"

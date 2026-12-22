@@ -57,3 +57,23 @@ func TestBindNegative(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestBindBackslashDialects(t *testing.T) {
+	v := map[string]string{"p": "it's \\' OR 1=1\n"}
+	for d, want := range map[string]string{
+		"bigquery":  `SELECT 'it\'s \\\' OR 1=1\n'`,
+		"snowflake": `SELECT 'it''s \\'' OR 1=1` + "\n'",
+		"postgres":  `SELECT 'it''s \'' OR 1=1` + "\n'",
+	} {
+		if got := Bind("SELECT :p", "colon", v, d); got != want {
+			t.Errorf("%s: %s", d, got)
+		}
+	}
+	if got := Params(`SELECT 'it\'s :x' || :y`, "colon", "bigquery"); len(got) != 1 || got[0] != "y" {
+		t.Errorf("a parameter inside a string: %q", got)
+	}
+	bq, _ := DialectFor("bigquery")
+	if got := bq.Literal("it's\n\\"); got != `'it\'s\n\\'` {
+		t.Errorf("literal %s", got)
+	}
+}

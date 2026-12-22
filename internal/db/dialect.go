@@ -158,6 +158,11 @@ func (d Dialect) BytesLiteral(b []byte) string {
 	return fmt.Sprintf("'\\x%x'", b)
 }
 
+// bigQueryText: a doubled quote is two strings in a row to BigQuery, and a '...' string cannot span lines.
+func bigQueryText(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`, "\r", `\r`).Replace(s) + "'"
+}
+
 // Literal renders v as a SQL literal for Preview/history display (never used for execution).
 func (d Dialect) Literal(v any) string {
 	switch x := v.(type) {
@@ -175,6 +180,9 @@ func (d Dialect) Literal(v any) string {
 	case Expr:
 		return string(x)
 	case string:
+		if d.Name == "bigquery" {
+			return bigQueryText(x)
+		}
 		if d.BackslashEscapes { // the displayed literal must mean what the server will read
 			x = strings.ReplaceAll(x, `\`, `\\`)
 		}
