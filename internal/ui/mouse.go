@@ -289,7 +289,7 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		w.focusSB, w.focusDetail = false, false
 		g := t.grid
 		g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
-		if gy == 0 { // the header: grab a column's edge to resize it, click a name to sort by it
+		if gy == 0 {       // the header: grab a column's edge to resize it, click a name to sort by it
 			col, edge := g.HeaderAt(bx)
 			switch {
 			case col < 0:

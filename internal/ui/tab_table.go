@@ -136,8 +136,8 @@ func (t *tableTab) saveState() {
 	t.ws.a.d.State.SetTable(t.stateKey(), store.TableState{Hidden: hidden, Filters: t.applied(), ShowBar: t.showFilters, Sort: t.sort, ColWidths: t.ws.a.d.State.Table(t.stateKey()).ColWidths})
 }
 
-func (t *tableTab) ID() int       { return t.id }
-func (t *tableTab) Dirty() bool   { return t.grid.HasPending() || t.structPending() || t.creating }
+func (t *tableTab) ID() int     { return t.id }
+func (t *tableTab) Dirty() bool { return t.grid.HasPending() || t.structPending() || t.creating }
 
 // keepsEdits: loading now would drop edits (or the cell editor) the user has open. A tab that was loading has none.
 func (t *tableTab) keepsEdits() bool { return !t.loading && (t.grid.HasPending() || t.grid.Editing()) }
