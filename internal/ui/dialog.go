@@ -137,7 +137,7 @@ func (d *confirmDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 80)
 	var body []string
 	for _, l := range d.lines {
-		wrapped := wordWrap(l, w-4)
+		wrapped := wordWrap(visible(l), w-4) // the lines can hold SQL and names that came from elsewhere
 		if sqlish(l) {
 			// postgres rules: only '…' is a literal, so quoted identifiers do not read as strings
 			for i, k := range lexLines("postgres", wrapped) {
@@ -170,9 +170,9 @@ func (d *confirmDlg) View(th Theme, maxW, maxH int) string {
 	}
 	body = append(body, padLeft(btns, w-4))
 	if d.danger {
-		return boxEdge(th, th.Err, "⚠ "+d.title, body, hint, w)
+		return boxEdge(th, th.Err, "⚠ "+oneLine(visible(d.title)), body, hint, w)
 	}
-	return box(th, d.title, body, hint, w)
+	return box(th, oneLine(visible(d.title)), body, hint, w)
 }
 
 // sqlish reports whether a confirm line is a statement rather than prose: it starts with a SQL
