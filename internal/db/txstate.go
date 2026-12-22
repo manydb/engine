@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -42,7 +43,7 @@ func TxVerb(dialect, stmt string) int {
 		}
 	case "BEGIN":
 		switch next {
-		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT":
+		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT", "DEFERRED", "IMMEDIATE", "EXCLUSIVE": // the last three are SQLite's
 			return 1
 		}
 	case "START":
@@ -114,6 +115,46 @@ func ChangesSession(dialect, stmt string) bool {
 		}
 	}
 	return false
+}
+
+// MovesNames reports a statement after which a table name can mean another table on its connection: a temporary table
+// hides the one of the same name, and USE or the search path change where names are looked up.
+// shortcut: what a function or procedure does inside is not seen.
+func MovesNames(dialect, stmt string) bool {
+	w := upper(scan(dialect, stmt))
+	for i, x := range w {
+		switch x {
+		case "USE":
+			if i == 0 {
+				return true
+			}
+		case "TEMP", "TEMPORARY":
+			if i > 0 && (w[i-1] == "INTO" || w[0] == "CREATE" && slices.Contains([]string{"CREATE", "REPLACE", "GLOBAL", "LOCAL"}, w[i-1])) {
+				return true
+			}
+		case "SEARCH_PATH", "SCHEMA", "CURRENT_SCHEMA", "ROLE", "AUTHORIZATION":
+			if w[0] == "SET" || w[0] == "RESET" || w[0] == "ALTER" && w[1] == "SESSION" {
+				return true
+			}
+		case "ALL":
+			if w[0] == "RESET" || w[0] == "DISCARD" {
+				return true
+			}
+		case "SET_CONFIG":
+			if i+1 < len(w) && w[i+1] == "(" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ErrOtherNames is the answer to saving an edit on a connection where the table's name may mean another table.
+var ErrOtherNames = errors.New("this tab's connection changed what table names mean (USE, the search path or a temporary table), so the edit could reach another table: release the connection first, or write the UPDATE yourself")
+
+// SameNames is whether pin, a connection taken from sess, looks names up in the same database and schema.
+func SameNames(pin, sess Session) bool {
+	return pin.CurrentDatabase() == sess.CurrentDatabase() && pin.CurrentSchema() == sess.CurrentSchema()
 }
 
 // OneConnection reports a batch that has to run on one connection: it opens a transaction, or a later statement may

@@ -129,9 +129,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 		return nil, fmt.Errorf("connection %q: %w", c.Name, err)
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if dial != nil {
-		tr.DialContext = dial
-	}
+	dial.Use(tr)
 	cl := &client{base: base, project: project, location: c.Options["location"], hc: &http.Client{Transport: tr, Timeout: 5 * time.Minute}, auth: auth}
 	dataset := c.Options["dataset"]
 	cl.dataset = func() string { return dataset }

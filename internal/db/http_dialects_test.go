@@ -114,3 +114,14 @@ func TestRowID(t *testing.T) {
 		t.Errorf("%s %s", FormatValue(v), d.Literal(v))
 	}
 }
+
+func TestAthenaPassthroughQuery(t *testing.T) {
+	for q, want := range map[string]bool{`SELECT * FROM TABLE("pg"."system"."query"(query => 'DELETE FROM t'))`: true, "SELECT 'system.query(' FROM t": false, "SELECT * FROM system.queries": false} {
+		if got := EscapesReadOnly("athena", q) != ""; got != want {
+			t.Errorf("%s: %v", q, got)
+		}
+	}
+	if IsReadOnly("athena", "USING EXTERNAL FUNCTION f(x INT) RETURNS INT LAMBDA 'x' SELECT f(1)") {
+		t.Error("a Lambda function can do anything")
+	}
+}

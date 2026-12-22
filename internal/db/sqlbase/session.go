@@ -594,7 +594,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if ran < len(stmts) {
 		shown = stmts[ran].Shown()
 	}
-	if atomic || ran == 0 {
+	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
 		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
 	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",

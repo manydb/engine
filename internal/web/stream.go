@@ -184,7 +184,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	}
 	var ran []string
 	if len(stmts) > summarizeOver {
-		it, n := ss.runSummary(r, sess, stmts, limit)
+		it, n := ss.runSummary(r, sess, stmts, limit, run.pin)
 		// the same shape as the per-statement done below (and a columns event first), so the client state does not depend on the batch size
 		ev.send("columns", map[string]any{"i": 0, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
 		ev.send("done", map[string]any{"i": 0, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
@@ -198,7 +198,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	}
 	defer func() { ev.send("end", run.done(ss, ran)) }() // the pin and transaction state, also after a cancel
 	for i, st := range stmts {
-		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run.tab)
+		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 		ran = append(ran, st.Text)
 		if it.Error == "" {
 			ev.send("columns", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})

@@ -59,6 +59,21 @@ func TestPostgresRoundTrip(t *testing.T) {
 	sid := call("POST", "/api/sessions", map[string]any{"Name": "pg"})["id"].(string)
 	defer call("DELETE", "/api/sessions/"+sid, nil)
 
+	// a run that names no tab keeps its transaction on one connection too
+	run := func(text string) map[string]any {
+		return call("POST", "/api/sessions/"+sid+"/exec", map[string]any{"text": text, "confirmed": true})
+	}
+	run("DROP TABLE IF EXISTS web_no_tab; CREATE TABLE web_no_tab AS SELECT 1 AS id")
+	run("BEGIN; DELETE FROM web_no_tab; ROLLBACK")
+	if r := run("BEGIN; DELETE FROM web_no_tab"); r["rolledBack"] != true {
+		t.Errorf("a transaction left open: %v", r)
+	}
+	b, _ := json.Marshal(run("SELECT count(*) FROM web_no_tab")["results"])
+	if !bytes.Contains(b, []byte(`"cells":[["1"]]`)) {
+		t.Errorf("after the rollbacks: %s, want 1 row", b)
+	}
+	run("DROP TABLE web_no_tab")
+
 	ref := map[string]any{"Schema": "public", "Name": "customers", "Kind": "table"}
 	name := func() string {
 		r := call("POST", "/api/sessions/"+sid+"/rows", map[string]any{"ref": ref, "sort": []any{map[string]any{"Column": "id"}}})

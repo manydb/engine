@@ -44,6 +44,7 @@ type SQLBackend struct {
 	mu     sync.Mutex
 	pinned bool      // every statement runs on conn
 	conn   *sql.Conn // nil once a pinned backend is closed
+	script *script   // set when it is pinned to run a file
 }
 
 func NewSQL(pool *sql.DB, o SQLOptions) *SQLBackend { return &SQLBackend{DB: pool, Opts: o} }
@@ -68,6 +69,9 @@ func (b *SQLBackend) Close() error {
 			return nil
 		}
 		b.conn.ExecContext(context.Background(), "ROLLBACK") // no transaction open: the error is the expected answer
+		if b.script != nil {
+			b.script.restore(b.conn)
+		}
 		err := b.conn.Close()
 		b.conn = nil
 		return err
@@ -82,7 +86,14 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get connection: %w", err)
 	}
-	return &SQLBackend{DB: b.DB, Opts: b.Opts, conn: c, pinned: true}, nil
+	p := &SQLBackend{DB: b.DB, Opts: b.Opts, conn: c, pinned: true}
+	if sc := db.ScriptOf(ctx); sc != nil {
+		if p.script, err = newScript(ctx, sc, b.Opts.Dialect, c); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	return p, nil
 }
 
 var rowWords = map[string]bool{"SELECT": true, "WITH": true, "SHOW": true, "EXPLAIN": true, "DESCRIBE": true, "DESC": true, "VALUES": true,
@@ -283,6 +294,9 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 		if b.conn == nil {
 			return 0, errors.New("pinned session closed")
 		}
+	}
+	if b.script != nil {
+		return b.runScript(ctx, stmts, atomic)
 	}
 	if !atomic {
 		var q Queryer = b.DB

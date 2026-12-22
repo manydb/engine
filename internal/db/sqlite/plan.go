@@ -101,7 +101,12 @@ func stored(ctx context.Context, s *sqlbase.Session, ref db.ObjRef, col, typ str
 		args[i] = x
 	}
 	c := dialect.Quote(col)
-	res, err := s.Q(ctx, "SELECT DISTINCT +"+c+" FROM "+dialect.QualifiedName(ref)+" WHERE "+c+" IN (?"+strings.Repeat(", ?", len(in)-1)+") LIMIT 2", args...)
+	where := c + " IN (?" + strings.Repeat(", ?", len(in)-1) + ")"
+	if _, off := t.Zone(); off != 0 { // Go's own form ends in the name of the zone, which normalize dropped
+		where += " OR " + c + " GLOB ?"
+		args = append(args, t.Format("2006-01-02 15:04:05.999999999 -0700 ")+"*")
+	}
+	res, err := s.Q(ctx, "SELECT DISTINCT +"+c+" FROM "+dialect.QualifiedName(ref)+" WHERE "+where+" LIMIT 2", args...)
 	if err != nil {
 		return "", fmt.Errorf("look for the row: %w", err)
 	}

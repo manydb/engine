@@ -28,7 +28,7 @@ func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error
 	if err != nil {
 		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
 	}
-	if sess == nil || len(rules) == 0 && o.Audit == nil && !refusesWrites(conn) {
+	if sess == nil || len(rules) == 0 && o.Audit == nil && !conn.ReadOnly {
 		return sess, nil
 	}
 	if _, ok := sess.(wrapped); ok {
@@ -55,10 +55,22 @@ func refusesWrites(c config.Connection) bool { return c.ReadOnly && !driverReadO
 
 // refuse returns the read_only error when one of stmts would change data; the attempt goes to the audit log.
 func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.Statement) error {
-	if !refusesWrites(s.conn) || !db.WritesRefused(s.Session.Caps().Dialect, stmts) {
+	if !s.conn.ReadOnly {
 		return nil
 	}
-	err := errors.New(db.ReadOnlyRefusal)
+	dialect := s.Session.Caps().Dialect
+	var err error
+	if refusesWrites(s.conn) && db.WritesRefused(dialect, stmts) {
+		err = errors.New(db.ReadOnlyRefusal)
+	}
+	for _, st := range stmts { // the server's own read-only mode does not stop these
+		if fn := db.EscapesReadOnly(dialect, st.Text); err == nil && !st.ReadOnly && fn != "" {
+			err = fmt.Errorf("this connection is read-only and %s can change data all the same: it is refused", fn)
+		}
+	}
+	if err == nil {
+		return nil
+	}
 	s.audit(action, shown, time.Now(), 0, err)
 	return err
 }
@@ -205,7 +217,27 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	return res, nil
 }
 
+// refuseFilter is refuse for the conditions a user typed as SQL in the filter bar.
+func (s *session) refuseFilter(ctx context.Context, q db.RowQuery) error {
+	for _, f := range q.Filters.Active() {
+		if f.Column == db.RawColumn && db.EscapesReadOnly(s.Session.Caps().Dialect, f.Value) != "" {
+			return s.refuse(ctx, "filter", f.Value, db.Statement{Text: "SELECT " + f.Value})
+		}
+	}
+	return nil
+}
+
+func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
+	if err := s.refuseFilter(ctx, q); err != nil {
+		return db.Count{}, err
+	}
+	return s.Session.Count(ctx, q, estimate)
+}
+
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	if err := s.refuseFilter(ctx, q); err != nil {
+		return nil, err
+	}
 	res, err := s.Session.Rows(ctx, q)
 	if err != nil {
 		return nil, err

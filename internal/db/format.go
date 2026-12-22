@@ -25,6 +25,9 @@ func FormatValue(v any) string {
 	case []byte:
 		return fmt.Sprintf("\\x%x", x)
 	case time.Time:
+		if name, off := x.Zone(); off != 0 && name == "" { // the value came with an offset; a named zone is only where the driver put it
+			return x.Format("2006-01-02 15:04:05.999999999-07:00")
+		}
 		return x.Format("2006-01-02 15:04:05.999999999")
 	case bool:
 		if x {

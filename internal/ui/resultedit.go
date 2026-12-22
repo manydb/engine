@@ -59,6 +59,9 @@ type resultColsMsg struct {
 // makeEditable looks up the table behind result idx and, when its key is in the result, unlocks editing.
 func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	rv := t.res[idx]
+	if t.otherNames() {
+		return nil
+	}
 	schema, table, ok := editableTable(rv.stmt, t.ws.caps.Dialect)
 	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" || t.ws.caps.NoEdit {
 		return nil
@@ -175,6 +178,9 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	rv := t.editableResult()
 	if rv == nil {
 		return nil, nil
+	}
+	if t.otherNames() && rv.grid.HasPending() {
+		return nil, db.ErrOtherNames
 	}
 	return t.sess().Plan(rv.grid.Changes(*rv.ref))
 }

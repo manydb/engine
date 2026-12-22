@@ -29,6 +29,15 @@ type cached struct {
 	cols []db.Column
 	res  *db.Result
 	stmt string // the query it came from, "" = a table page
+	tab  string // the query tab that ran it, "" = a table page: its edits are sent on that tab's connection
+}
+
+// plan is a previewed change waiting for apply.
+type plan struct {
+	stmts []db.Statement
+	src   string      // the result it was planned from, "" = none
+	tab   string      // see cached.tab
+	rows  []db.Change // the row changes behind it, whose rows are logged before the commit (log_original_values)
 }
 
 type session struct {
@@ -44,17 +53,15 @@ type session struct {
 	dbMu     sync.RWMutex // held for reading while something writes to the current database, for writing while it is switched
 	mu       sync.Mutex
 	lastUsed time.Time
-	busy     int                    // handlers currently running; the reaper leaves such a session alone
-	gen      int                    // bumped whenever colCache is cleared, so a stale fetch is not stored
-	planSrc  map[string]string      // plan id -> result id it was planned from
-	planRows map[string][]db.Change // plan id -> the row changes behind it, whose rows are logged before the commit (log_original_values)
+	busy     int // handlers currently running; the reaper leaves such a session alone
+	gen      int // bumped whenever colCache is cleared, so a stale fetch is not stored
 	migs     map[string]*tools.Migration
 	jobs     map[string]*job // background imports and searches
 	spooled  int64           // bytes reserved by import spools in flight (guarded by mu)
 	jobDisk  int64           // per-session temp-file budget in bytes; 0 = defaultJobDisk
 	results  map[string]*cached
 	order    []string
-	plans    map[string][]db.Statement
+	plans    map[string]*plan
 	colCache map[db.ObjRef][]db.Column
 	applying bool
 	notices  map[string]string // notice id -> the result's message
@@ -114,8 +121,8 @@ func (s *Server) newSession(ctx context.Context, c config.Connection) (*session,
 	lvl, _ := safemode.Parse(def) // unknown value parses to Safe2: fail closed
 	ss := &session{
 		id: randID(8), conn: c, o: o, level: lvl, srv: s, stop: make(chan struct{}),
-		results: map[string]*cached{}, plans: map[string][]db.Statement{}, colCache: map[db.ObjRef][]db.Column{},
-		planSrc: map[string]string{}, planRows: map[string][]db.Change{}, migs: map[string]*tools.Migration{}, jobs: map[string]*job{}, lastUsed: time.Now(),
+		results: map[string]*cached{}, plans: map[string]*plan{}, colCache: map[db.ObjRef][]db.Column{},
+		migs: map[string]*tools.Migration{}, jobs: map[string]*job{}, lastUsed: time.Now(),
 	}
 	s.mu.Lock()
 	full := len(s.sessions) >= maxSessions
@@ -411,7 +418,7 @@ func (ss *session) resetCaches() {
 	ss.closeCursors("")
 	ss.mu.Lock()
 	ss.results, ss.order = map[string]*cached{}, nil
-	ss.plans, ss.planSrc, ss.planRows = map[string][]db.Statement{}, map[string]string{}, map[string][]db.Change{}
+	ss.plans = map[string]*plan{}
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
 	ss.mu.Unlock()

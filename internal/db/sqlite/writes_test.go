@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +83,8 @@ func TestDateKeys(t *testing.T) {
 	run(t, s, "CREATE TABLE ev (at DATETIME PRIMARY KEY, day DATE, v TEXT)")
 	ref := db.ObjRef{Name: "ev"}
 	for _, at := range []string{"2024-01-02 03:04:05", "2024-01-02T03:04:05Z", "2024-01-02 03:04:05.120", "2024-01-02 03:04", "2024-01-02", "2024-01-02 03:04:05+02:00",
-		"2024-01-02T03:04:05.123456", "2024-01-02 03:04:05 +0000 UTC", "not a date"} {
+		"2024-01-02T03:04:05.123456", "2024-01-02 03:04:05 +0000 UTC",
+		"2024-01-02 03:04:05 +0200 CEST", "2024-01-02T03:04:05.5" + time.Date(2024, 1, 2, 0, 0, 0, 0, time.Local).Format("-07:00"), "not a date"} {
 		run(t, s, "DELETE FROM ev", "INSERT INTO ev VALUES ('"+at+"', '2024-01-02', 'old')")
 		grid, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, AsStored: true})
 		if err != nil {
@@ -107,6 +109,29 @@ func TestDateKeys(t *testing.T) {
 	run(t, s, "DELETE FROM ev", "INSERT INTO ev VALUES ('2024-01-02', NULL, 'a'), ('2024-01-02 00:00:00', NULL, 'b')")
 	if err := save(s, db.Change{Kind: db.Delete, ObjRef: ref, Key: []db.KeyVal{{Col: "at", Val: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)}}}); err == nil {
 		t.Error("one time in two spellings: which row is meant is a guess")
+	}
+}
+
+// A result shows the offset a date text has, also when it is the one of this machine, and the time of day in a DATE.
+func TestDatesKeepOffsetAndTime(t *testing.T) {
+	old := time.Local
+	time.Local = time.FixedZone("IST", 19800)
+	defer func() { time.Local = old }()
+	s, _ := open(t, nil)
+	run(t, s, "CREATE TABLE off (id INTEGER PRIMARY KEY, at DATETIME, ts TIMESTAMP, day DATE)",
+		"INSERT INTO off VALUES (1, '2024-01-02 03:04:05+05:30', '2024-01-02T03:04:05.125-02:00', '2024-01-02 03:04:05'), (2, '2024-01-02T03:04:05Z', '2024-01-02 03:04:05 +0200 CEST', '2024-01-02'), (3, '2024-01-02', NULL, '2024-01-02 00:00:00+05:30')")
+	res, err := s.Exec(ctx, "SELECT at, ts, day FROM off ORDER BY id", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"2024-01-02 03:04:05+05:30 | 2024-01-02 03:04:05.125-02:00 | 2024-01-02 03:04:05", "2024-01-02 03:04:05 | 2024-01-02 03:04:05+02:00 | 2024-01-02", "2024-01-02 00:00:00 | NULL | 2024-01-02 00:00:00+05:30"} {
+		var got []string
+		for _, v := range res.Rows[i] {
+			got = append(got, db.FormatValue(v))
+		}
+		if g := strings.Join(got, " | "); g != want {
+			t.Errorf("row %d: %s, want %s", i+1, g, want)
+		}
 	}
 }
 

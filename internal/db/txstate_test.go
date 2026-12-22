@@ -4,7 +4,7 @@ import "testing"
 
 func TestTxVerb(t *testing.T) {
 	for stmt, want := range map[string]int{
-		"begin;": 1, "BEGIN": 1, "  begin transaction isolation level serializable": 1, "start transaction read only": 1,
+		"begin;": 1, "BEGIN IMMEDIATE": 1, "begin exclusive transaction": 1, "BEGIN DEFERRED": 1, "BEGIN": 1, "  begin transaction isolation level serializable": 1, "start transaction read only": 1,
 		"BEGIN WORK": 1, "-- note\nbegin": 1, "begin tran": 1,
 		"commit": -1, "COMMIT;": -1, "end": -1, "rollback": -1, "ROLLBACK WORK": -1, "abort": -1, "commit and chain": -1,
 		"rollback to savepoint a": 0, "begin\n  select 1;\nend": 0, "select 'begin'": 0, "update t set a = 1": 0, "": 0,
@@ -78,6 +78,20 @@ func TestCopyFromStdin(t *testing.T) {
 	} {
 		if got := CopyFromStdin(stmt); got != want {
 			t.Errorf("CopyFromStdin(%q) = %v", stmt, got)
+		}
+	}
+}
+
+func TestMovesNames(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"USE other": true, "SET search_path = x": true, "set local search_path to x": true, "SET SCHEMA 'x'": true, "SET ROLE bob": true, "RESET ALL": true,
+		"ALTER SESSION SET CURRENT_SCHEMA = x": true, "SELECT set_config('search_path', 'x', false)": true, "CREATE TEMP TABLE t (a int)": true,
+		"create or replace local temporary view t as select 1": true, "SELECT * INTO TEMP t FROM b": true,
+		"BEGIN": false, "SET statement_timeout = 5": false, "SET CONSTRAINTS ALL DEFERRED": false, "CREATE TABLE t (temp int)": false, "CREATE TABLE temp (a int)": false,
+		"SELECT temp, role FROM t": false, "ALTER TABLE t SET SCHEMA x": false, "SELECT 'USE x'": false, "": false,
+	} {
+		if got := MovesNames("postgres", stmt); got != want {
+			t.Errorf("MovesNames(%q) = %v", stmt, got)
 		}
 	}
 }
