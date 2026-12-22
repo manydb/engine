@@ -842,10 +842,7 @@ func (t *queryTab) findIn(rv *resultView, dir int) tea.Cmd {
 }
 
 func (t *queryTab) copyOut(text, what string) tea.Cmd {
-	if text == "" {
-		return nil
-	}
-	return tea.Batch(setClip(text), t.ws.a.say("copied %s", what))
+	return t.ws.a.copyCells(t.curResult().grid, text, what)
 }
 
 func (t *queryTab) Action(name string) (bool, tea.Cmd) {
@@ -1235,9 +1232,10 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 	case rv.hasRows && rv.chart:
 		lines = append(lines, chartLines(th, rv, W, H)...)
 	case rv.hasRows:
-		rv.grid.W, rv.grid.H = W, H
+		msgLine := rv.msg != "" && H > 3 // notices of a statement that also returned rows
+		rv.grid.W, rv.grid.H = W, H-boolInt(msgLine)
 		lines = append(lines, rv.grid.View(th, t.focusResults))
-		if rv.msg != "" && H > 3 {
+		if msgLine {
 			first, rest, more := strings.Cut(rv.msg, "\n")
 			if more {
 				first += fmt.Sprintf(" (+%d more lines: m)", strings.Count(rest, "\n")+1)
