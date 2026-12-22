@@ -473,7 +473,7 @@ func (r *Runner) execute(ctx context.Context, s Spec, prev string, hasPrev bool)
 	}
 	defer closer()
 	// A schedule runs unattended, so it only reads: nothing asks before a statement that changes data.
-	if !db.IsReadOnly(sess.Caps().Dialect, s.Query) {
+	if !db.IsReadOnly(sess.Caps().Lexer(), s.Query) {
 		return fail(errors.New("the query changes data (or is more than one statement): a schedule only reads"))
 	}
 	res, err := sess.Exec(ctx, s.Query, 1000)

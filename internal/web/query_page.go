@@ -65,7 +65,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if ss.o.Sess.Caps().NoSubquery { // CQL and PartiQL reject "SELECT * FROM (<stmt>)"; say so instead of sending it
 		return map[string]any{"supported": false, "reason": "load more is not available for this engine"}, nil
 	}
-	if !db.IsReadOnly(dialect, req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
+	if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
 		return map[string]any{"supported": false, "reason": "load more only re-runs read-only statements"}, nil
 	}
 	if err := ss.lostTx(req.Pin); err != nil {

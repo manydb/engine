@@ -36,6 +36,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		out = splitES(text)
 		return out, slices.Repeat([]string{term}, len(out))
 	}
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
@@ -99,7 +100,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			if pg && c == '\'' && i > 0 && (text[i-1] == 'E' || text[i-1] == 'e') && (i < 2 || !isWord(text[i-2])) {
 				backslash = true // E'...' strings treat backslash as an escape
 			}
-			i = skipQuoted(text, i, backslash)
+			i = skipQuoted(text, i, escapes(lex, c, backslash))
 		case c == '[' && r.bracket: // SQLite and SQL Server [identifier]
 			i = bracketEnd(text, i, r.nested)
 		case pg && (isWord(c) || c > 127):

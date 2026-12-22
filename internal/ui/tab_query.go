@@ -330,6 +330,9 @@ func (m queryDoneMsg) drop() {
 	}
 }
 
+// lexer is Capabilities.Lexer of the connection the tab's statements run on: a SET on a pinned one may change it.
+func (t *queryTab) lexer() string { return t.sess().Caps().Lexer() }
+
 func (t *queryTab) runCurrent() tea.Cmd {
 	stmts := t.currentStmts()
 	if stmts == nil {
@@ -341,7 +344,7 @@ func (t *queryTab) runCurrent() tea.Cmd {
 // currentStmts is what run_current runs: the selection's statements, else the statement under the cursor (nil: none).
 func (t *queryTab) currentStmts() []db.Stmt {
 	if sel := t.ed.Selection(); strings.TrimSpace(sel) != "" {
-		return db.Split(t.ws.caps.Dialect, sel)
+		return db.Split(t.lexer(), sel)
 	}
 	if s, ok := t.ed.CurrentStatement(); ok {
 		return []db.Stmt{s}
@@ -350,7 +353,7 @@ func (t *queryTab) currentStmts() []db.Stmt {
 }
 
 func (t *queryTab) runAll() tea.Cmd {
-	return t.run(db.Split(t.ws.caps.Dialect, t.ed.Text()))
+	return t.run(db.Split(t.lexer(), t.ed.Text()))
 }
 
 func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
@@ -374,7 +377,7 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 	for _, s := range stmts {
 		gated = append(gated, db.Statement{Text: s.Text})
 	}
-	go_ := func() tea.Cmd { return t.ws.gate(gated, func() tea.Cmd { return t.start(stmts) }) }
+	go_ := func() tea.Cmd { return t.ws.gateAs(t.lexer(), gated, func() tea.Cmd { return t.start(stmts) }) }
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
 		if !r.pinned && r.grid != nil && r.grid.HasPending() {
 			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: go_})
@@ -655,7 +658,7 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 		cols[i] = gridCol{Name: c.Name, Type: c.Type}
 	}
 	rv.hasRows, rv.rows, rv.raw, rv.cursor, rv.page = true, len(r.Rows), r, m.cursor, len(r.Rows)
-	rv.grid = &Grid{Dialect: t.ws.caps.Dialect, DecodeSpatial: t.ws.a.d.Cfg.Table.DecodeSpatial, NoStripes: !t.ws.a.d.Cfg.Table.AlternatingRows}
+	rv.grid = &Grid{Dialect: t.lexer(), DecodeSpatial: t.ws.a.d.Cfg.Table.DecodeSpatial, NoStripes: !t.ws.a.d.Cfg.Table.AlternatingRows}
 	rv.grid.SetData(cols, r.Rows)
 	return rv
 }

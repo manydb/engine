@@ -58,7 +58,7 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 	if !s.conn.ReadOnly {
 		return nil
 	}
-	dialect := s.Session.Caps().Dialect
+	dialect := s.Session.Caps().Lexer()
 	var err error
 	if refusesWrites(s.conn) && db.WritesRefused(dialect, stmts) {
 		err = errors.New(db.ReadOnlyRefusal)
@@ -192,7 +192,7 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	if err := s.refuse(ctx, "exec", stmt, db.Statement{Text: stmt}); err != nil {
 		return nil, err
 	}
-	write := !db.IsReadOnly(s.Session.Caps().Dialect, stmt)
+	write := !db.IsReadOnly(s.Session.Caps().Lexer(), stmt)
 	if write {
 		if err := s.before("exec", stmt); err != nil {
 			return nil, err
@@ -220,7 +220,7 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 // refuseFilter is refuse for the conditions a user typed as SQL in the filter bar.
 func (s *session) refuseFilter(ctx context.Context, q db.RowQuery) error {
 	for _, f := range q.Filters.Active() {
-		if f.Column == db.RawColumn && db.EscapesReadOnly(s.Session.Caps().Dialect, f.Value) != "" {
+		if f.Column == db.RawColumn && db.EscapesReadOnly(s.Session.Caps().Lexer(), f.Value) != "" {
 			return s.refuse(ctx, "filter", f.Value, db.Statement{Text: "SELECT " + f.Value})
 		}
 	}

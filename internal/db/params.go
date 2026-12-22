@@ -17,6 +17,7 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 		return
 	}
 	n, q := len(sql), 0
+	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
 	bs := my || dialect == "clickhouse" || dialect == "influxql" || dialect == "snowflake" || dialect == "bigquery"
 	wc := func(b byte) bool { return isWord(b) || b > 127 }
@@ -43,8 +44,9 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 				i = n
 			}
 		case c == '\'' || c == '"' || c == '`':
+			esc := escapes(lex, c, bs && c != '`')
 			for i++; i < n; i++ {
-				if bs && c != '`' && sql[i] == '\\' {
+				if esc && sql[i] == '\\' {
 					i++
 					continue
 				}
@@ -108,6 +110,10 @@ var numRe = regexp.MustCompile(`^[+-]?\d+(\.\d+)?$`)
 // Bind replaces each parameter with a literal built from vals: numbers and NULL stay bare, anything else
 // is single-quoted. A parameter with no entry in vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) string {
+	if dialect == "mariadb" {
+		dialect = "mysql"
+	}
+	d, _ := DialectFor(dialect)
 	var b strings.Builder
 	last := 0
 	scanParams(sql, f, dialect, func(s, e int, name string) {
@@ -121,14 +127,7 @@ func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) str
 				last = e
 				return
 			}
-			if dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse" || dialect == "snowflake" {
-				v = strings.ReplaceAll(v, `\`, `\\`)
-			}
-			if dialect == "bigquery" {
-				v = bigQueryText(v)
-			} else {
-				v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
-			}
+			v = d.Literal(v)
 		}
 		if numRe.MatchString(v) && v[0] == '-' {
 			v = "(" + v + ")" // "a -$n" must not become the comment "a --5"

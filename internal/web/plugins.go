@@ -24,11 +24,11 @@ type pluginHost struct {
 func (h pluginHost) Query(ctx context.Context, sql string) ([]string, [][]string, error) {
 	sess := h.ss.o.Sess
 	dialect := sess.Caps().Dialect
-	st := db.Split(dialect, sql)
-	if len(st) != 1 || !db.IsReadOnly(dialect, st[0].Text) {
+	st := db.Split(sess.Caps().Lexer(), sql)
+	if len(st) != 1 || !db.IsReadOnly(sess.Caps().Lexer(), st[0].Text) {
 		return nil, nil, errors.New("query(): only a single read-only statement is allowed")
 	}
-	if fn := mcp.SideEffect(dialect, st[0].Text); fn != "" {
+	if fn := mcp.SideEffect(sess.Caps().Lexer(), st[0].Text); fn != "" {
 		return nil, nil, fmt.Errorf("query(): %s is not allowed in a plugin query", fn)
 	}
 	run, release, err := mcp.ReadOnlyTx(ctx, sess, dialect, h.ss.conn.ReadOnly) // a read-only transaction, so a side effect cannot commit

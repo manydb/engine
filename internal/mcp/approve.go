@@ -110,16 +110,17 @@ var runsText = regexp.MustCompile(`^(crosstab\w*|connectby|xpath_table|ts_stat|t
 
 // mayWrite says why a statement has to be treated as a write ("" = it reads, as far as its text and the catalog tell).
 func mayWrite(ctx context.Context, sess db.Session, dialect, stmt string) string {
-	if !db.IsReadOnly(dialect, stmt) {
+	lexer := sess.Caps().Lexer()
+	if !db.IsReadOnly(lexer, stmt) {
 		return "is not read-only"
 	}
-	if fn := db.SideEffect(dialect, stmt); fn != "" {
+	if fn := db.SideEffect(lexer, stmt); fn != "" {
 		return "uses " + fn + ", which can change data,"
 	}
 	if dialect != "postgres" || !sess.Caps().Transactions { // no pg_proc: Vertica
 		return ""
 	}
-	names, ok := db.CalledNames(dialect, stmt)
+	names, ok := db.CalledNames(lexer, stmt)
 	if !ok {
 		return "calls a function that cannot be looked up"
 	}

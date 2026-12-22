@@ -92,7 +92,7 @@ func (t *builderTab) Title() string { return "Query builder" }
 
 // changed writes the SQL again after an edit of the query.
 func (t *builderTab) changed() {
-	sql, warn, err := querybuild.SQL(t.ws.caps.Dialect, t.q, querybuild.TypesOf(t.q, t.infoOf))
+	sql, warn, err := querybuild.SQL(t.ws.caps.Lexer(), t.q, querybuild.TypesOf(t.q, t.infoOf))
 	t.sql, t.warn, t.err = sql, warn, ""
 	if err != nil {
 		t.err = err.Error()

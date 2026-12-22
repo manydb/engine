@@ -51,7 +51,8 @@ func SideEffect(dialect, stmt string) string {
 	if m := sideEffectRe.FindStringSubmatch(c); m != nil {
 		return strings.ToLower(m[1])
 	}
-	if re := sideEffectByDialect[dialect]; re != nil {
+	base, _ := cutLexer(dialect)
+	if re := sideEffectByDialect[base]; re != nil {
 		if m := re.FindStringSubmatch(c); m != nil {
 			return strings.ToLower(strings.Join(strings.Fields(m[1]), " "))
 		}
@@ -66,26 +67,28 @@ func stripLiterals(dialect, sql string) string {
 
 func strip(dialect, sql string, name func(ident string) string) string {
 	var b strings.Builder
+	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
+	r := rulesFor(dialect)
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '#' && my:
-			for i < len(sql) && sql[i] != '\n' {
+		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash: // MySQL reads 5--3 as 5 - -3
+			for i < len(sql) && sql[i] != '\n' && !(r.cr && sql[i] == '\r') {
 				i++
 			}
 			b.WriteByte(' ')
-		case my && strings.HasPrefix(sql[i:], "/*!"):
+		case my && (strings.HasPrefix(sql[i:], "/*!") || strings.HasPrefix(sql[i:], "/*M!")):
 			// /*!50000 SELECT ... */ runs on MySQL: keep the body, drop only the marker and its version digits (NEW-2)
 			i += 3
-			for i < len(sql) && sql[i] >= '0' && sql[i] <= '9' {
+			for i < len(sql) && (sql[i] == '!' || sql[i] >= '0' && sql[i] <= '9') {
 				i++
 			}
 			b.WriteByte(' ')
 		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
 			depth := 0
 			for i < len(sql) {
-				if strings.HasPrefix(sql[i:], "/*") {
+				if strings.HasPrefix(sql[i:], "/*") && (depth == 0 || r.pg || r.nested) {
 					depth++
 					i += 2
 				} else if strings.HasPrefix(sql[i:], "*/") {
@@ -99,9 +102,16 @@ func strip(dialect, sql string, name func(ident string) string) string {
 				}
 			}
 			b.WriteByte(' ')
+		case r.qquote && c == '\'' && i > 0 && (sql[i-1] == 'q' || sql[i-1] == 'Q') && qQuoteEnd(sql, i) > 0:
+			i = qQuoteEnd(sql, i)
+			b.WriteString("''")
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(sql[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(sql, i)
+			b.WriteString("''")
 		case c == '\'':
-			// backslash escapes: MySQL always, Postgres only in E'...'
-			esc := my || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
+			// backslash escapes: PostgreSQL only in E'...'
+			esc := r.backslash || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
+			esc = escapes(lex, c, esc)
 			i++
 			for i < len(sql) {
 				if esc && sql[i] == '\\' {
@@ -133,8 +143,13 @@ func strip(dialect, sql string, name func(ident string) string) string {
 			b.WriteByte(c)
 			i++
 		case c == '"' || c == '`':
+			esc := escapes(lex, c, r.backslash && (c != '`' || !my))
 			j := i + 1
 			for j < len(sql) {
+				if esc && sql[j] == '\\' {
+					j += 2
+					continue
+				}
 				if sql[j] == c {
 					if j+1 < len(sql) && sql[j+1] == c {
 						j += 2
@@ -151,6 +166,10 @@ func strip(dialect, sql string, name func(ident string) string) string {
 			b.WriteString(name(strings.ReplaceAll(sql[i+1:min(j, len(sql))], string(c)+string(c), string(c))))
 			b.WriteByte(' ')
 			i = j + 1
+		case c == '[' && r.bracket:
+			j := bracketEnd(sql, i, r.nested)
+			b.WriteString(" " + name(strings.TrimSuffix(sql[i+1:j], "]")) + " ")
+			i = j
 		default:
 			b.WriteByte(c)
 			i++
@@ -176,7 +195,8 @@ var escapesRe = map[string]*regexp.Regexp{
 // EscapesReadOnly returns the function in stmt that a read_only connection must refuse by name, because the server's
 // read-only mode does not stop it ("" = none).
 func EscapesReadOnly(dialect, stmt string) string {
-	if dialect == "mariadb" {
+	lexer := dialect
+	if dialect, _ = cutLexer(lexer); dialect == "mariadb" {
 		dialect = "mysql"
 	}
 	re := escapesRe[dialect]
@@ -186,7 +206,7 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	if m := re.FindStringSubmatch(stripLiterals(dialect, stmt)); m != nil {
+	if m := re.FindStringSubmatch(stripLiterals(lexer, stmt)); m != nil {
 		return strings.ToLower(m[1])
 	}
 	return ""

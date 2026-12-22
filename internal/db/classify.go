@@ -24,6 +24,7 @@ type tok struct {
 func scan(dialect, s string) []tok {
 	var out []tok
 	n := len(s)
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
@@ -97,7 +98,7 @@ func scan(dialect, s string) []tok {
 			if dialect == "clickhouse" {
 				backslash = true
 			}
-			i = skipQuoted(s, i, backslash)
+			i = skipQuoted(s, i, escapes(lex, c, backslash))
 			out = append(out, tok{s: string(c)})
 		case c == '[' && r.bracket: // SQLite [identifier]: no escapes, ends at the first ]; SQL Server doubles ]] inside
 			i = bracketEnd(s, i, r.nested)
@@ -316,6 +317,11 @@ func WritesRefused(dialect string, stmts []Statement) bool {
 // function still counts as read-only. When in doubt it answers false (the user is asked once more).
 // shortcut: no real parser; replace with one if Safe Mode 2 bypasses show up in practice.
 func IsReadOnly(dialect, stmt string) bool {
+	lexer := dialect
+	dialect, lex := cutLexer(lexer)
+	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
+		return false
+	}
 	if f, ok := readOnlyExtra[dialect]; ok {
 		return f(stmt)
 	}
@@ -334,11 +340,12 @@ func IsReadOnly(dialect, stmt string) bool {
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	return sqlReadOnly(dialect, stmt)
+	return sqlReadOnly(lexer, stmt)
 }
 
-func sqlReadOnly(dialect, stmt string) bool {
-	ts := scan(dialect, stmt)
+func sqlReadOnly(lexer, stmt string) bool {
+	dialect, _ := cutLexer(lexer)
+	ts := scan(lexer, stmt)
 	for i, t := range ts {
 		if t.s == ";" && i < len(ts)-1 {
 			return false // several statements: not provably read-only

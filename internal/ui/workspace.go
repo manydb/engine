@@ -335,13 +335,18 @@ func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err erro
 
 // gate asks for confirmation / password according to the safe-mode level, then runs run.
 func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
-	if w.conn.ReadOnly && db.WritesRefused(w.caps.Dialect, stmts) { // every engine, not only the ones whose driver guards itself
+	return w.gateAs(w.caps.Lexer(), stmts, run)
+}
+
+// gateAs is gate for statements of a connection with string rules of its own (db.Capabilities.Lexer).
+func (w *Workspace) gateAs(lexer string, stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
+	if w.conn.ReadOnly && db.WritesRefused(lexer, stmts) { // every engine, not only the ones whose driver guards itself
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
 	readOnly := true
 	var lines []string
 	for _, s := range stmts {
-		if !s.ReadOnly && !db.IsReadOnly(w.caps.Dialect, s.Text) {
+		if !s.ReadOnly && !db.IsReadOnly(lexer, s.Text) {
 			readOnly = false
 		}
 		lines = append(lines, s.Shown())
