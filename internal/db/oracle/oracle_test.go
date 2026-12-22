@@ -3,6 +3,7 @@ package oracle
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -90,6 +91,7 @@ func TestNormalizeAndRows(t *testing.T) {
 	}{
 		{"42", "NUMBER", int64(42)}, {"1.5", "NUMBER", "1.5"}, {"12345678901234567890", "NUMBER", "12345678901234567890"},
 		{"42", "VARCHAR2", "42"}, {float64(3), "NUMBER", int64(3)}, {1.25, "NUMBER", 1.25}, {1e20, "NUMBER", 1e20}, {float64(3), "IBDouble", float64(3)}, {nil, "NUMBER", nil},
+		{time.Date(2024, 1, 2, 3, 4, 5, 123456000, time.FixedZone("", 19800)), "TimeStampTZ", "2024-01-02 03:04:05.123456 +05:30"},
 	} {
 		if got := normalize(c.in, c.typ); got != c.want {
 			t.Errorf("normalize(%#v, %s) = %#v, want %#v", c.in, c.typ, got, c.want)
