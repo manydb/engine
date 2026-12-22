@@ -320,6 +320,13 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	if c := ss.o.Sess.Caps(); c.NoEdit || c.NoBulkUpdate {
 		return nil, bad("%s cannot update rows in bulk here", ss.conn.Driver)
 	}
+	cols, err := ss.columns(r.Context(), req.Ref)
+	if err != nil {
+		return nil, err
+	}
+	if req.Set, err = db.TypeValues(ss.o.Sess.Caps().Dialect, db.ColumnTypes(cols), req.Set); err != nil {
+		return nil, bad("%v", err)
+	}
 	st, err := tools.BulkUpdate(req.Ref, req.Filters, req.Set, ss.o.Sess.Caps().Dialect)
 	if err != nil {
 		return nil, bad("%v", err)
@@ -351,7 +358,7 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if req.Seed == 0 {
 		req.Seed = time.Now().UnixNano()
 	}
-	changes := tools.FakeRows(cols, req.N, req.Seed)
+	changes := tools.FakeRows(ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
 	for i := range changes {
 		changes[i].ObjRef = req.Ref
 	}

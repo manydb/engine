@@ -43,6 +43,8 @@ var engine = &sqlbase.Engine{
 	DDL:         ddl,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
+	Plan:        plan,
+	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
 		Truncate:         func(tbl string) []string { return []string{"DELETE FROM " + tbl} },
@@ -145,7 +147,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if !memory {
 		name = filepath.Base(path)
 	}
-	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize}), "SQLite "+version, name, ""), nil
+	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, Arg: arg, CountsRows: countsRows, Dialect: "sqlite"}), "SQLite "+version, name, ""), nil
 }
 
 // normalize: the driver parses DATE / DATETIME / TIMESTAMP columns into time.Time; a DATE goes back to its text.
