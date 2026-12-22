@@ -24,13 +24,23 @@ type scheduler struct {
 	alerts []map[string]any // alert changes not yet fetched by the page (bounded)
 }
 
+// push keeps a message until the page fetches it.
+func (sc *scheduler) push(name string, alert bool, message string, at time.Time) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.alerts = append(sc.alerts, map[string]any{"name": name, "alert": alert, "message": message, "time": at})
+	if len(sc.alerts) > 50 {
+		sc.alerts = sc.alerts[len(sc.alerts)-50:]
+	}
+}
+
 func (s *Server) schedules() (*schedule.Runner, error) {
 	sc := &s.sched
 	sc.once.Do(func() {
 		if len(s.o.Cfg.Schedules) == 0 {
 			return
 		}
-		specs, err := schedule.Parse(s.o.Cfg.Schedules, s.o.Conns)
+		specs, err := schedule.Parse(s.o.Cfg.Schedules, s.o.Conns, s.o.Cfg.AlertTargets)
 		if err != nil {
 			sc.err = err
 			return
@@ -44,12 +54,10 @@ func (s *Server) schedules() (*schedule.Runner, error) {
 		}
 		sc.runner = schedule.New(specs, s.o.Conns, open, config.DataDir())
 		sc.runner.OnAlert = func(sp schedule.Spec, r schedule.Run, alert bool) {
-			sc.mu.Lock()
-			sc.alerts = append(sc.alerts, map[string]any{"name": sp.Name, "alert": alert, "message": schedule.Message(sp, r, alert), "time": r.Time})
-			if len(sc.alerts) > 50 {
-				sc.alerts = sc.alerts[len(sc.alerts)-50:]
-			}
-			sc.mu.Unlock()
+			sc.push(sp.Name, alert, schedule.Message(sp, r, alert), r.Time)
+		}
+		sc.runner.OnDeliveryFailed = func(sp schedule.Spec, d schedule.Delivery) {
+			sc.push(sp.Name, true, d.Failure(sp.Name), d.Time)
 		}
 	})
 	return sc.runner, sc.err
@@ -69,6 +77,14 @@ func runJSON(r *schedule.Run) any {
 	return map[string]any{"time": r.Time, "value": r.Value, "rows": r.Rows, "alert": r.Alert, "error": r.Error, "ms": r.Millis}
 }
 
+func deliveriesJSON(ds []schedule.Delivery) []any {
+	out := []any{}
+	for _, d := range ds {
+		out = append(out, map[string]any{"target": d.Target, "time": d.Time, "test": d.Test, "error": d.Error, "tries": d.Tries})
+	}
+	return out
+}
+
 // listSchedules answers the schedules with their latest runs and the alert changes since the last call
 // (?alerts=1 drains them: the page that asks shows them once).
 func (s *Server) listSchedules(r *http.Request) (any, error) {
@@ -84,7 +100,8 @@ func (s *Server) listSchedules(r *http.Request) (any, error) {
 	list := []any{}
 	for _, st := range runner.Status() {
 		item := map[string]any{"name": st.Name, "connection": st.Connection, "query": st.Query, "every": st.Every.String(), "alert": st.Rule.Text,
-			"running": st.Running, "alerting": !st.Since.IsZero(), "last": runJSON(st.Last)}
+			"running": st.Running, "alerting": !st.Since.IsZero(), "last": runJSON(st.Last),
+			"targets": append([]string{}, st.Outlets()...), "deliveries": deliveriesJSON(st.Deliveries)}
 		if !st.Since.IsZero() {
 			item["since"] = st.Since
 		}
@@ -123,6 +140,28 @@ func (s *Server) runSchedule(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return runJSON(&run), nil
+}
+
+// testSchedule sends a test alert to everything the schedule's alerts go to and answers how each went.
+func (s *Server) testSchedule(r *http.Request) (any, error) {
+	var req struct{ Name string }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	runner, err := s.schedules()
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	if runner == nil {
+		return nil, bad("no schedules are configured")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	ds, err := runner.SendTest(ctx, req.Name)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	return map[string]any{"deliveries": deliveriesJSON(ds)}, nil
 }
 
 // auditLog answers the newest audit entries, oldest first: ?connection= keeps one connection, ?filter= is a

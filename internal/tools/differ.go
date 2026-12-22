@@ -1,0 +1,469 @@
+package tools
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"manydb/internal/db"
+)
+
+// PlanFunc is db.Session.PlanTable: the statements that turn old into new (old nil = create).
+type PlanFunc func(old, new *db.TableDef) ([]db.Statement, error)
+
+// differ plans one direction of a schema diff. The state on both sides is structure only; the one thing read from
+// the server is what plan looks up for a table that is not Offline.
+type differ struct {
+	from, to   []db.TableDef // sorted by key; every to column that exists in from has its OrigName set
+	old, new   map[string]*db.TableDef
+	plan       PlanFunc
+	dialect    string
+	q          func(string) string
+	down       bool // the reverse script: what it brings back is empty
+	splitFKs   bool // foreign keys are statements of their own that can move to the front and the end
+	fromTypes  map[string]bool
+	alterPlans map[string][]db.Statement
+}
+
+func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool) *differ {
+	d := &differ{plan: plan, dialect: dialect, down: down, splitFKs: dialect == "postgres" || dialect == "mysql",
+		old: map[string]*db.TableDef{}, new: map[string]*db.TableDef{}, fromTypes: map[string]bool{}, alterPlans: map[string][]db.Statement{},
+		q: func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }}
+	if dl, ok := db.DialectFor(dialect); ok {
+		d.q = dl.Quote
+	}
+	byKey := func(ts []db.TableDef) []db.TableDef {
+		out := append([]db.TableDef(nil), ts...)
+		sort.SliceStable(out, func(i, j int) bool { return tableKey(out[i]) < tableKey(out[j]) })
+		return out
+	}
+	d.from, d.to = byKey(from), byKey(to)
+	for i := range d.from {
+		d.old[tableKey(d.from[i])] = &d.from[i]
+		for _, c := range d.from[i].Columns {
+			d.fromTypes[parseType(respell(c.Type, d.from[i].Schema, "")).base] = true
+		}
+	}
+	for i := range d.to {
+		if o := d.old[tableKey(d.to[i])]; o != nil {
+			d.to[i] = align(*o, d.to[i])
+		}
+		d.new[tableKey(d.to[i])] = &d.to[i]
+	}
+	return d
+}
+
+func (d *differ) refKey(owner string, fk db.ForeignKey) string {
+	schema := fk.RefSchema
+	if schema == "" {
+		schema, _, _ = strings.Cut(owner, "\x00")
+	}
+	return schema + "\x00" + fk.RefTable
+}
+
+// steps plans the direction. drops holds the DROP TABLE statements; everything else is in keep, in this order:
+// foreign keys that stand in the way, creates, alters, foreign keys that had to wait.
+func (d *differ) steps() (keep, drops []Step, err error) {
+	var early, creates, alters, late, gone []Step
+	fail := func(t db.TableDef, err error) ([]Step, []Step, error) {
+		return nil, nil, fmt.Errorf("%s: %w", t.Name, err)
+	}
+
+	var added, doomed []db.TableDef
+	for _, t := range d.to {
+		if d.old[tableKey(t)] == nil {
+			added = append(added, t)
+		}
+	}
+	for _, t := range d.from {
+		if d.new[tableKey(t)] == nil {
+			doomed = append(doomed, t)
+		}
+	}
+	added, doomed = depOrder(added), depOrder(doomed)
+	for i, j := 0, len(doomed)-1; i < j; i, j = i+1, j-1 { // children before the tables they reference
+		doomed[i], doomed[j] = doomed[j], doomed[i]
+	}
+
+	for i := range d.to { // which tables change at all: a new key into one of them has to wait
+		t := &d.to[i]
+		if o := d.old[tableKey(*t)]; o != nil {
+			if d.alterPlans[tableKey(*t)], err = d.plan(o, t); err != nil {
+				return fail(*t, err)
+			}
+		}
+	}
+
+	// tables on their way out: free the names a new object needs, and the keys that hold on to a changed column
+	names := d.newNames(added)
+	for i := range doomed {
+		t := doomed[i]
+		rest := withOrig(t)
+		rest.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
+			return !d.splitFKs || !(names["fk\x00"+fk.Name] || d.touched(tableKey(t), fk))
+		})
+		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool { return ix.Primary || d.dialect != "postgres" || !names["ix\x00"+ix.Name] })
+		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) {
+			continue
+		}
+		sts, err := d.plan(&t, &rest)
+		if err != nil {
+			return fail(t, err)
+		}
+		early = append(early, plain(sts)...)
+		doomed[i] = rest
+	}
+
+	for i := range d.to {
+		t := &d.to[i]
+		key := tableKey(*t)
+		o := d.old[key]
+		if o == nil {
+			continue
+		}
+		sts := d.alterPlans[key]
+		start, mid := *o, *t // the state before and after the ALTERs proper
+		if d.splitFKs {
+			first := func(fk db.ForeignKey) bool { return d.touched(key, fk) }
+			start.ForeignKeys = filter(o.ForeignKeys, func(fk db.ForeignKey) bool { return !first(fk) })
+			mid.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
+				was := findFK(o.ForeignKeys, fk)
+				if was != nil {
+					return !first(*was)
+				}
+				ref := d.refKey(key, fk)
+				return ref == key || len(d.alterPlans[ref]) == 0
+			})
+		}
+		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) {
+			bare := withOrig(start)
+			a, err := d.plan(offline(*o), &bare)
+			if err != nil {
+				return fail(*t, err)
+			}
+			if sts, err = d.plan(&start, &mid); err != nil {
+				return fail(*t, err)
+			}
+			full := withOrig(*t)
+			z, err := d.plan(offline(mid), &full)
+			if err != nil {
+				return fail(*t, err)
+			}
+			early, late = append(early, plain(a)...), append(late, d.mark(plain(z), d.keyMarks(o, t))...)
+		}
+		alters = append(alters, d.mark(plain(sts), append(d.alterMarks(o, t, sts), d.keyMarks(o, t)...))...)
+	}
+
+	done := map[string]bool{}
+	for i := range added {
+		t := added[i]
+		key := tableKey(t)
+		now := t
+		if d.splitFKs {
+			now.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
+				ref := d.refKey(key, fk)
+				if ref == key || done[ref] {
+					return true
+				}
+				if d.old[ref] != nil {
+					return len(d.alterPlans[ref]) == 0
+				}
+				return d.new[ref] == nil // outside the diff: nothing to wait for
+			})
+		}
+		done[key] = true
+		sts, err := d.plan(nil, &now)
+		if err != nil {
+			return fail(t, err)
+		}
+		creates = append(creates, d.mark(plain(sts), d.createMarks(&t))...)
+		if len(now.ForeignKeys) != len(t.ForeignKeys) {
+			full := withOrig(t)
+			if sts, err = d.plan(offline(now), &full); err != nil {
+				return fail(t, err)
+			}
+			late = append(late, plain(sts)...)
+		}
+	}
+
+	left := map[string]bool{}
+	for _, t := range doomed {
+		left[tableKey(t)] = true
+	}
+	for i := range doomed { // a table still referenced by one that is dropped after it (a cycle): cut that key first
+		delete(left, tableKey(doomed[i]))
+		for j := i + 1; d.splitFKs && j < len(doomed); j++ {
+			rest := withOrig(doomed[j])
+			rest.ForeignKeys = filter(doomed[j].ForeignKeys, func(fk db.ForeignKey) bool {
+				return d.refKey(tableKey(doomed[j]), fk) != tableKey(doomed[i])
+			})
+			if len(rest.ForeignKeys) == len(doomed[j].ForeignKeys) {
+				continue
+			}
+			sts, err := d.plan(offline(doomed[j]), &rest)
+			if err != nil {
+				return fail(doomed[j], err)
+			}
+			gone = append(gone, plain(sts)...)
+			doomed[j] = rest
+		}
+		name := d.q(doomed[i].Name)
+		if doomed[i].Schema != "" {
+			name = d.q(doomed[i].Schema) + "." + name
+		}
+		gone = append(gone, Step{Statement: db.Statement{Text: "DROP TABLE " + name}, Marks: d.dropMarks(&doomed[i], added)})
+	}
+	return append(append(append(early, creates...), alters...), late...), gone, nil
+}
+
+// newNames are the index and foreign key names the to side brings in, which a doomed table may still hold:
+// PostgreSQL index names are unique per schema, MySQL foreign key names per database.
+func (d *differ) newNames(added []db.TableDef) map[string]bool {
+	out := map[string]bool{}
+	note := func(t, o *db.TableDef) {
+		for _, ix := range t.Indexes {
+			if o == nil || !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) {
+				out["ix\x00"+ix.Name] = true
+			}
+		}
+		for _, fk := range t.ForeignKeys {
+			if d.dialect == "mysql" && (o == nil || !has(o.ForeignKeys, func(x db.ForeignKey) bool { return x.Name == fk.Name })) {
+				out["fk\x00"+fk.Name] = true
+			}
+		}
+	}
+	for i := range added {
+		note(&added[i], nil)
+	}
+	for i := range d.to {
+		if o := d.old[tableKey(d.to[i])]; o != nil {
+			note(&d.to[i], o)
+		}
+	}
+	return out
+}
+
+// touched says whether an existing foreign key is in the way of the change: one of its columns, on either side,
+// changes type or goes, or the key it points at is dropped.
+func (d *differ) touched(owner string, fk db.ForeignKey) bool {
+	if !d.splitFKs {
+		return false
+	}
+	ref := d.refKey(owner, fk)
+	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns)
+}
+
+func (d *differ) columnsChange(key string, cols []string) bool {
+	o, t := d.old[key], d.new[key]
+	if o == nil || t == nil {
+		return false
+	}
+	for _, name := range cols {
+		a, b := column(o, name), column(t, name)
+		if a != nil && (b == nil || !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *differ) keyGoes(key string, cols []string) bool {
+	o, t := d.old[key], d.new[key]
+	if o == nil || t == nil {
+		return false
+	}
+	if sameSet(keyColumns(o), cols) && !sameList(keyColumns(o), keyColumns(t)) {
+		return true
+	}
+	return has(o.Indexes, func(ix db.Index) bool {
+		return !ix.Primary && len(ix.Columns) >= len(cols) && sameSet(ix.Columns[:len(cols)], cols) &&
+			!has(t.Indexes, func(n db.Index) bool {
+				return n.Name == ix.Name && n.Unique == ix.Unique && sameList(n.Columns, ix.Columns)
+			})
+	})
+}
+
+// align prepares the to side of a table that exists on both: columns are matched by name (the planners keep a column
+// only when OrigName names it), and text that differs only in how the schema is spelled takes from's spelling.
+func align(o, t db.TableDef) db.TableDef {
+	same := func(a, b string) bool { return a != b && respell(a, o.Schema, "") == respell(b, o.Schema, "") }
+	t.Columns = append([]db.Column(nil), t.Columns...)
+	for i := range t.Columns {
+		c := &t.Columns[i]
+		c.OrigName = ""
+		oc := column(&o, c.Name)
+		if oc == nil {
+			continue
+		}
+		c.OrigName = c.Name
+		if same(oc.Type, c.Type) {
+			c.Type = oc.Type
+		}
+		if same(oc.Default, c.Default) {
+			c.Default = oc.Default
+		}
+		if same(oc.Extra, c.Extra) {
+			c.Extra = oc.Extra
+		}
+	}
+	t.Indexes = append([]db.Index(nil), t.Indexes...)
+	for i := range t.Indexes {
+		ix := &t.Indexes[i]
+		for _, ox := range o.Indexes {
+			if ox.Name != ix.Name {
+				continue
+			}
+			if same(ox.Condition, ix.Condition) {
+				ix.Condition = ox.Condition
+			}
+			if len(ox.Columns) == len(ix.Columns) {
+				ix.Columns = append([]string(nil), ix.Columns...)
+				for k := range ix.Columns {
+					if same(ox.Columns[k], ix.Columns[k]) {
+						ix.Columns[k] = ox.Columns[k]
+					}
+				}
+			}
+		}
+	}
+	return t
+}
+
+// respellDef is respell on every type, default and expression of a table.
+func respellDef(t db.TableDef, to string) ([]db.Column, []db.Index) {
+	cols, ixs := append([]db.Column(nil), t.Columns...), append([]db.Index(nil), t.Indexes...)
+	for i := range cols {
+		c := &cols[i]
+		c.Type, c.Default, c.Extra = respell(c.Type, t.Schema, to), respell(c.Default, t.Schema, to), respell(c.Extra, t.Schema, to)
+	}
+	for i := range ixs {
+		ixs[i].Condition = respell(ixs[i].Condition, t.Schema, to)
+		ixs[i].Columns = append([]string(nil), ixs[i].Columns...)
+		for k, c := range ixs[i].Columns {
+			ixs[i].Columns[k] = respell(c, t.Schema, to)
+		}
+	}
+	return cols, ixs
+}
+
+var (
+	quotedRe = regexp.MustCompile(`'(?:[^']|'')*'(?:::regclass)?`)
+	bareRe   = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+)
+
+// respell rewrites "schema." prefixes in a type or expression to another schema ("" = no prefix). String literals
+// are left alone, except the object name of a '…'::regclass (a serial's nextval).
+func respell(s, from, to string) string {
+	if from == "" || !strings.Contains(s, from) {
+		return s
+	}
+	quoted := `"` + strings.ReplaceAll(from, `"`, `""`) + `"`
+	re := regexp.MustCompile(`(^|[^\w".$])(?:` + regexp.QuoteMeta(quoted) + `|` + regexp.QuoteMeta(from) + `)\.`)
+	if to != "" {
+		if !bareRe.MatchString(to) {
+			to = `"` + strings.ReplaceAll(to, `"`, `""`) + `"`
+		}
+		to += "."
+	}
+	fix := func(x string) string { return re.ReplaceAllString(x, "${1}"+strings.ReplaceAll(to, "$", "$$")) }
+	var out strings.Builder
+	at := 0
+	for _, m := range quotedRe.FindAllStringIndex(s, -1) {
+		out.WriteString(fix(s[at:m[0]]))
+		if lit := s[m[0]:m[1]]; strings.HasSuffix(lit, "::regclass") {
+			out.WriteString("'" + fix(lit[1:]))
+		} else {
+			out.WriteString(lit)
+		}
+		at = m[1]
+	}
+	return out.String() + fix(s[at:])
+}
+
+func plain(sts []db.Statement) []Step {
+	out := make([]Step, len(sts))
+	for i, s := range sts {
+		out[i].Statement = s
+	}
+	return out
+}
+
+func statements(steps []Step) []db.Statement {
+	var out []db.Statement
+	for _, s := range steps {
+		out = append(out, s.Statement)
+	}
+	return out
+}
+
+// withOrig is t as a target that keeps every column.
+func withOrig(t db.TableDef) db.TableDef {
+	t.Columns = append([]db.Column(nil), t.Columns...)
+	for i := range t.Columns {
+		t.Columns[i].OrigName = t.Columns[i].Name
+	}
+	return t
+}
+
+func offline(t db.TableDef) *db.TableDef { t.Offline = true; return &t }
+
+func filter[T any](xs []T, keep func(T) bool) []T {
+	var out []T
+	for _, x := range xs {
+		if keep(x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func has[T any](xs []T, ok func(T) bool) bool { return len(filter(xs, ok)) > 0 }
+
+func column(t *db.TableDef, name string) *db.Column {
+	for i := range t.Columns {
+		if t.Columns[i].Name == name {
+			return &t.Columns[i]
+		}
+	}
+	return nil
+}
+
+func keyColumns(t *db.TableDef) []string {
+	if len(t.PrimaryKey) > 0 {
+		return t.PrimaryKey
+	}
+	var out []string
+	for _, c := range t.Columns {
+		if c.PK {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+func sameList(a, b []string) bool { return strings.Join(a, "\x00") == strings.Join(b, "\x00") }
+
+func sameSet(a, b []string) bool {
+	a, b = append([]string(nil), a...), append([]string(nil), b...)
+	sort.Strings(a)
+	sort.Strings(b)
+	return len(a) > 0 && sameList(a, b)
+}
+
+// findFK is the key of the same name that says the same thing, or nil.
+func findFK(fks []db.ForeignKey, fk db.ForeignKey) *db.ForeignKey {
+	act := func(s string) string {
+		if s = strings.ToUpper(strings.TrimSpace(s)); s == "" {
+			return "NO ACTION"
+		}
+		return s
+	}
+	for i, x := range fks {
+		if x.Name != "" && x.Name == fk.Name && x.RefTable == fk.RefTable && x.RefSchema == fk.RefSchema && sameList(x.Columns, fk.Columns) &&
+			sameList(x.RefColumns, fk.RefColumns) && act(x.OnDelete) == act(fk.OnDelete) && act(x.OnUpdate) == act(fk.OnUpdate) {
+			return &fks[i]
+		}
+	}
+	return nil
+}

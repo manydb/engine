@@ -13,8 +13,8 @@ func ExplainStatement(mode, stmt string) string {
 	switch mode {
 	case "text":
 		return "EXPLAIN " + stmt
-	case "postgres":
-		return "EXPLAIN (FORMAT JSON, ANALYZE false) " + stmt
+	case "postgres": // VERBOSE adds the schema and writes every column as alias.column, which tools.SuggestIndexes reads
+		return "EXPLAIN (FORMAT JSON, VERBOSE, ANALYZE false) " + stmt
 	case "mysql":
 		return "EXPLAIN FORMAT=JSON " + stmt
 	case "clickhouse", "cockroach":

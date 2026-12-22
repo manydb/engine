@@ -236,6 +236,10 @@ func (w *Workspace) toolsAction(name string) tea.Cmd {
 		return w.auditLogAction()
 	case "notebook":
 		return w.notebookAction()
+	case "publish_notebook":
+		return w.publishNotebook()
+	case "shared_folders":
+		return w.sharedFolders()
 	}
 	return nil
 }

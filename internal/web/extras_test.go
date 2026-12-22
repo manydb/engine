@@ -2,9 +2,12 @@ package web
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/guard"
@@ -81,6 +84,44 @@ func TestSchedulesAPI(t *testing.T) {
 	}
 	if code, _ := e.call("GET", "/api/schedules", nil, ""); code != 401 {
 		t.Errorf("schedules without a token: %d", code)
+	}
+}
+
+func TestScheduleTestAlertAPI(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	defer srv.Close()
+	e := newEnvCfg(t, "", func(c *config.Config) {
+		c.AlertTargets = []config.AlertTarget{{Name: "ops", Type: "webhook", URL: srv.URL + "/SECRET"}, {Name: "mail", Type: "email", SMTP: "127.0.0.1:1", User: "u", Password: "SECRET", From: "a@b.c", To: []string{"d@e.f"}}}
+		c.Schedules = []config.Schedule{{Name: "ones", Connection: "c1", Query: "select 1", Every: "1m", Alert: "rows > 0", Targets: []string{"ops"}, Notify: "true SECRET"}, {Name: "quiet", Connection: "c1", Query: "select 1", Every: "1m"}}
+	})
+	out := e.ok("POST", "/api/schedules/test", map[string]any{"name": "ones"})
+	ds := out["deliveries"].([]any)
+	if len(ds) != 2 || ds[0].(map[string]any)["error"] != "" || ds[1].(map[string]any)["error"] != "the server answered 404 Not Found" || ds[1].(map[string]any)["test"] != true {
+		t.Errorf("%v", ds)
+	}
+	for _, name := range []string{"quiet", "ghost"} {
+		if code, _ := e.call("POST", "/api/schedules/test", map[string]any{"name": name}, "tok"); code != 400 {
+			t.Errorf("%s: %d", name, code)
+		}
+	}
+	e.ok("POST", "/api/schedules/run", map[string]any{"name": "ones"}) // a real alert: the failure reaches the page as a message too
+	var text string
+	for i := 0; i < 200 && !strings.Contains(text, "was not delivered to ops: the server answered 404"); i++ {
+		time.Sleep(10 * time.Millisecond)
+		raw, _ := json.Marshal(e.ok("GET", "/api/schedules?alerts=1", nil)["alerts"])
+		text += string(raw)
+	}
+	if !strings.Contains(text, "was not delivered to ops") {
+		t.Errorf("alerts %s", text)
+	}
+	first := e.ok("GET", "/api/schedules", nil)["schedules"].([]any)[0].(map[string]any)
+	if len(first["targets"].([]any)) != 2 || len(first["deliveries"].([]any)) != 2 {
+		t.Errorf("%v", first)
+	}
+	raw, _ := json.Marshal([]any{e.ok("GET", "/api/schedules", nil), e.ok("GET", "/api/settings", nil)})
+	if strings.Contains(string(raw), "SECRET") || !strings.Contains(string(raw), "alert_target") {
+		t.Errorf("a secret in an API answer: %s", raw)
 	}
 }
 

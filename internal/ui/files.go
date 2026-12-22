@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"manydb/internal/board"
 	"manydb/internal/db"
 	"manydb/internal/store"
 )
@@ -127,6 +128,7 @@ func (a *App) addSharedDirs() {
 		}
 		a.d.Queries.AddDir(d)
 	}
+	board.SetSharedDirs(a.d.Queries.SharedDirs())
 }
 
 // maxSQLFile caps what open_file reads into an editor.
