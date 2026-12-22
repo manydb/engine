@@ -2,6 +2,8 @@ package ui
 
 import (
 	"testing"
+
+	"manydb/internal/db"
 )
 
 func TestM5PinnedTabRunsOnItsOwnConnection(t *testing.T) {
@@ -65,4 +67,44 @@ func TestFlowBatchWithSetRunsOnOneConnection(t *testing.T) {
 		t.Fatalf("pins %+v, still pinned %v", h.fake.pins, q.pin != nil)
 	}
 	h.wantNot("until COMMIT or ROLLBACK")
+}
+
+// Edits of a tab's results are saved on its own connection, unless a statement there made the name mean another table.
+func TestResultEditsOnAPinKeepToTheTable(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	runSQL(h, "select * from customers")
+	before := q.curResult()
+	runSQL(h, "begin")
+	runSQL(h, "select * from customers")
+	rv := q.editableResult()
+	if rv == nil || q.pin == nil {
+		t.Fatal("a result read inside a transaction can be edited")
+	}
+	rv.grid.col = 1
+	rv.grid.SetCell("x")
+	if st, err := q.Statements(); err != nil || len(st) != 1 {
+		t.Fatalf("%v %v", st, err)
+	}
+	rv.grid.DiscardPending()
+	runSQL(h, "create temp table customers (id int primary key, name text)")
+	q.res = append(q.res, before)
+	q.rc = len(q.res) - 1
+	before.grid.col = 1
+	before.grid.SetCell("x")
+	if st, err := q.Statements(); err != db.ErrOtherNames {
+		t.Errorf("an edit from before: %v %v", st, err)
+	}
+	before.grid.DiscardPending()
+	runSQL(h, "select * from customers")
+	if q.editableResult() != nil {
+		t.Error("the rows of a temporary table are not those of the table it hides")
+	}
+	runSQL(h, "rollback")
+	runSQL(h, "select * from customers")
+	if q.editableResult() == nil {
+		t.Error("without the pin it can be edited again")
+	}
 }

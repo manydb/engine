@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -703,11 +704,11 @@ func (ss *session) query(r *http.Request, sess db.Session, stmt string, limit in
 const maxEditablePerBatch = 10
 
 // execOne runs one statement; editable says whether an editable SELECT may be cached for edits (false for a summary);
-// tab is the query tab that may keep a cut result open on the server ("" = none).
-func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
+// run says which query tab it is for, and its connection.
+func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, run execRun) execItem {
 	start := time.Now()
 	on := ss.o.Sess.CurrentDatabase()
-	res, cur, err := ss.query(r, sess, st.Text, limit, tab)
+	res, cur, err := ss.query(r, sess, st.Text, limit, run.tab)
 	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
 		ss.resetCaches()
 	}
@@ -718,12 +719,15 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
 	}
+	if run.pin != "" && db.MovesNames(ss.o.Sess.Caps().Dialect, st.Text) {
+		ss.moved(run.pin)
+	}
 	item.resultJSON = toJSON(res, nil)
 	if cur != nil {
-		item.Cursor = ss.keepCursor(tab, st.Text, cur, len(res.Rows))
+		item.Cursor = ss.keepCursor(run.tab, st.Text, cur, len(res.Rows))
 	}
 	if editable {
-		ss.editableResult(r.Context(), sess, st.Text, res, &item.resultJSON)
+		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), st.Text, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
@@ -742,14 +746,14 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {
-		it, n := ss.runSummary(r, sess, stmts, limit)
+		it, n := ss.runSummary(r, sess, stmts, limit, run.pin)
 		out = []execItem{it}
 		for _, st := range stmts[:n] { // only what ran decides the pin and transaction state
 			ran = append(ran, st.Text)
 		}
 	} else {
 		for i, st := range stmts {
-			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run.tab)
+			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 			out, ran = append(out, item), append(ran, st.Text)
 			if item.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
 				break // otherwise later statements still run, each with its own error tab
@@ -803,13 +807,14 @@ func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db
 	}
 	id := randID(6)
 	ss.mu.Lock()
-	ss.plans[id] = stmts
-	if resultID != "" {
-		ss.planSrc[id] = resultID
+	p := &plan{stmts: stmts, src: resultID}
+	if c := ss.results[resultID]; c != nil {
+		p.tab = c.tab
 	}
-	if len(changes) > 0 && ss.srv.o.Cfg.General.LogOriginalValues {
-		ss.planRows[id] = changes
+	if ss.srv.o.Cfg.General.LogOriginalValues {
+		p.rows = changes
 	}
+	ss.plans[id] = p
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
 	for i, st := range stmts {
@@ -834,11 +839,23 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	stmts, err := ss.o.Sess.Plan(changes)
+	sess, release, err := ss.saveOn(c.tab) // it may read the rows, which only the tab's transaction sees
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	stmts, err := sess.Plan(changes)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return ss.storePlan(stmts, req.ResultID, changes)
+	out, err := ss.storePlan(stmts, req.ResultID, changes)
+	if err != nil {
+		return nil, err
+	}
+	if !ss.atomic(sess) {
+		out.(map[string]any)["transactions"] = false
+	}
+	return out, nil
 }
 
 // planUndo plans the reverse of a commit from the history ({historyId}). Like every plan it is only sent by apply,
@@ -913,7 +930,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	// lookup, the applying guard and consuming the plan are one critical section (a concurrent
 	// apply of the same plan must not slip in between); a failed gate puts the plan back.
 	ss.mu.Lock()
-	stmts, ok := ss.plans[req.PlanID]
+	p, ok := ss.plans[req.PlanID]
 	if !ok {
 		ss.mu.Unlock()
 		return nil, bad("unknown or already applied plan; preview again")
@@ -923,26 +940,22 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "a change is still being sent; wait for it to finish"}
 	}
 	ss.applying = true
-	src, changes := ss.planSrc[req.PlanID], ss.planRows[req.PlanID]
 	delete(ss.plans, req.PlanID)
-	delete(ss.planSrc, req.PlanID)
-	delete(ss.planRows, req.PlanID)
 	ss.mu.Unlock()
 	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
-	err := ss.readOnlyViolation(stmts)
+	stmts := p.stmts
+	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
+	sess, release, err := ss.saveOn(p.tab) // before the gate: with the transaction lost there is nothing to confirm
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	err = ss.readOnlyViolation(stmts)
 	if err == nil {
 		err = ss.check(ss.gate(stmts), req.Confirmed, req.Password)
 	}
 	if err != nil {
-		ss.mu.Lock()
-		ss.plans[req.PlanID] = stmts
-		if src != "" {
-			ss.planSrc[req.PlanID] = src
-		}
-		if changes != nil {
-			ss.planRows[req.PlanID] = changes
-		}
-		ss.mu.Unlock()
+		restore()
 		return nil, err
 	}
 
@@ -958,25 +971,22 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		case <-actx.Done():
 		}
 	}()
-	rows := commitlog.Before(actx, ss.o.Sess, changes, false)
+	// like the terminal: a tab's own connection counts as inside a transaction unless its driver can say that none is open
+	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
 	start = time.Now()
-	if err := ss.o.Sess.Apply(actx, stmts); err != nil {
-		partial := !ss.o.Sess.Caps().Transactions || hasDDL(stmts)
+	if err := sess.Apply(actx, stmts); err != nil {
+		partial := !ss.atomic(sess) || hasDDL(stmts)
 		if !partial { // rolled back as a whole: the same plan can be sent again
-			ss.mu.Lock()
-			ss.plans[req.PlanID] = stmts
-			if src != "" {
-				ss.planSrc[req.PlanID] = src
-			}
-			if changes != nil {
-				ss.planRows[req.PlanID] = changes
-			}
-			ss.mu.Unlock()
+			restore()
 		}
-		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: map[string]any{"partial": partial}}
+		extra := map[string]any{"partial": partial}
+		if sess != ss.o.Sess { // the error may have ended the tab's transaction: the browser has to know
+			extra["pinned"], extra["inTx"] = ss.afterRun(p.tab, false, nil)
+		}
+		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
 	}
 	dur := time.Since(start)
-	rows.After(actx, ss.o.Sess)
+	rows.After(actx, sess)
 	orig, commit := rows.String(), ""
 	if orig != "" {
 		commit = randID(6)
@@ -989,8 +999,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		ss.recordCommit(st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
 	}
 	ss.clearColCache() // structure may have changed
-	if src != "" {     // the snapshot is stale now; a retry must reload instead of re-planning old rows
-		ss.dropResult(src)
+	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
+		ss.dropResult(p.src)
 	}
 	return map[string]any{"ok": true, "durationMs": dur.Milliseconds(), "statements": len(stmts)}, nil
 }

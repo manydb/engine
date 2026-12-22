@@ -19,6 +19,11 @@ func (t *queryTab) sess() db.Session {
 	return t.ws.sess
 }
 
+// otherNames is whether a table name may mean another table on the tab's own connection than on the workspace's.
+func (t *queryTab) otherNames() bool {
+	return t.pin != nil && (t.moved || !db.SameNames(t.pin, t.ws.sess))
+}
+
 // togglePin pins one dedicated connection to this tab (BEGIN, SET and temp tables then carry over
 // between statements) or releases it.
 // shortcut: a reconnect or database switch leaves the pinned connection on the old server; unpin and pin again.
@@ -67,7 +72,7 @@ func (t *queryTab) togglePin() tea.Cmd {
 				s.Close()
 				return nil
 			}
-			t.pin = s
+			t.pin, t.moved = s, false
 			return t.ws.a.say("this tab now keeps one connection: BEGIN and SET carry over (pin again to release it)")
 		}
 	})

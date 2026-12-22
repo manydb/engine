@@ -399,7 +399,7 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 	return w.gate(stmts, func() tea.Cmd {
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
-		id, atomic := w.id, w.caps.Transactions && !hasDDL(stmts) && !(sess != w.sess && (w.conn.Driver == config.MySQL || w.conn.Driver == config.MariaDB))
+		id, atomic := w.id, w.caps.Transactions && !hasDDL(stmts) && !(sess != w.sess && w.caps.Dialect == "mysql")
 		if !w.a.d.Cfg.General.LogOriginalValues {
 			changes = nil
 		}
