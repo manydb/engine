@@ -229,7 +229,7 @@ func coerceSet(v any, typ, field string) (any, error) {
 		if jv, ok := parseJSONValue(x); ok {
 			return jv, nil
 		}
-		if t := strings.TrimSpace(x); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") { // a typo must not turn a document into text
+		if t := strings.TrimSpace(x); (typ == "object" || typ == "array") && (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) { // a typo must not turn a document into text
 			return nil, fmt.Errorf("field %s: not valid JSON: %s", field, x)
 		}
 		return x, nil

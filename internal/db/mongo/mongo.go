@@ -754,8 +754,6 @@ func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 			byColl[c.Name] = append(byColl[c.Name], i)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	for coll, idx := range byColl {
 		for ; len(idx) > 0; idx = idx[min(100, len(idx)):] {
 			part := idx[:min(100, len(idx))]
@@ -776,12 +774,8 @@ func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 			if !whole { // a projection reads "a.b" as a path
 				opts.SetProjection(proj)
 			}
-			cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, opts)
+			docs, err := s.readByID(coll, ids, opts)
 			if err != nil {
-				return nil, fmt.Errorf("read the documents to change in %s: %w", coll, err)
-			}
-			var docs []bson.D
-			if err := cur.All(ctx, &docs); err != nil {
 				return nil, fmt.Errorf("read the documents to change in %s: %w", coll, err)
 			}
 			for _, i := range part {
@@ -805,6 +799,20 @@ func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 	}
 	return out, nil
 }
+
+// readByID has its own short limit per query: the terminal UI plans on its event loop, so it stands still meanwhile, and a
+// find by _id that takes seconds means the server does not answer.
+func (s *session) readByID(coll string, ids bson.A, opts *options.FindOptionsBuilder) (docs []bson.D, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), planTimeout)
+	defer cancel()
+	cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, opts)
+	if err == nil {
+		err = cur.All(ctx, &docs)
+	}
+	return docs, err
+}
+
+const planTimeout = 5 * time.Second
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	var t string

@@ -17,8 +17,18 @@ func TestKeepTypesAndIDCandidates(t *testing.T) {
 	if got := idCandidates("1"); got[0] != "1" {
 		t.Errorf("a string _id is a candidate for its own text: %v", got)
 	}
+	for _, id := range []string{`{"$gt":1}`, `{"$regularExpression":{"pattern":"a","options":""}}`, `[1]`} {
+		if got := idCandidates(id); !reflect.DeepEqual(got, bson.A{id}) {
+			t.Errorf("idCandidates(%s) = %v", id, got)
+		}
+	}
 	if _, err := coerceSet(`{"a":1`, "object", "doc"); err == nil {
 		t.Error("broken JSON was stored as text")
+	}
+	for _, typ := range []string{"", "null", "mixed", "string"} { // only a field that holds a document can have such a typo
+		if got, err := coerceSet("[draft] call back", typ, "notes"); err != nil || got != "[draft] call back" {
+			t.Errorf("text in a %q field = %#v, %v", typ, got, err)
+		}
 	}
 	if got, _ := coerceSet(int64(5), "int32", "n"); got != int32(5) {
 		t.Errorf("a duplicated int32 cell became %T", got)

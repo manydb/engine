@@ -38,7 +38,7 @@ func idCandidates(v any) bson.A {
 				out = append(out, c)
 			}
 		}
-		if c, ok := parseJSONValue(x); ok {
+		if c, ok := parseJSONValue(x); ok && canBeID(c) {
 			out = append(out, c)
 		}
 		return out
@@ -49,6 +49,22 @@ func idCandidates(v any) bson.A {
 		return bson.A{nil}
 	}
 	return bson.A{v}
+}
+
+// canBeID: an _id is never a regular expression or an array, and its fields never start with $. In the $in list the first
+// would match other documents and the last would make the server refuse the whole query.
+func canBeID(v any) bool {
+	switch x := v.(type) {
+	case bson.Regex, bson.A:
+		return false
+	case bson.D:
+		for _, e := range x {
+			if strings.HasPrefix(e.Key, "$") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func sameCell(a, b any) bool {

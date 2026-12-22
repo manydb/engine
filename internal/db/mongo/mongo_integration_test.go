@@ -13,16 +13,20 @@ import (
 	"manydb/internal/db"
 )
 
-func open(t *testing.T) (*session, context.Context) {
+func testURL(t *testing.T) string {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	url := os.Getenv("MANYDB_TEST_URL_MONGODB")
-	if url == "" {
-		url = "mongodb://manydb:manydb@127.0.0.1:57017/manydb?authSource=admin"
+	if url := os.Getenv("MANYDB_TEST_URL_MONGODB"); url != "" {
+		return url
 	}
-	c, err := config.ParseURL(url)
+	return "mongodb://manydb:manydb@127.0.0.1:57017/manydb?authSource=admin"
+}
+
+func open(t *testing.T) (*session, context.Context) {
+	t.Helper()
+	c, err := config.ParseURL(testURL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

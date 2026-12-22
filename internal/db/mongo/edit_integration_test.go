@@ -1,11 +1,16 @@
 package mongo
 
 import (
+	"context"
+	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -17,7 +22,7 @@ func TestIntegrationEditKeepsDocumentAndTypes(t *testing.T) {
 	c := s.client.Database("manydb").Collection(name)
 	oid := bson.NewObjectID()
 	uuid := bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}
-	ids := []any{int32(1), "1", oid, "text", uuid, bson.D{{Key: "a", Value: int32(1)}}, 2.5, "true", bson.Binary{Subtype: 5, Data: []byte("0123456789abcdef")}, "2.50", bson.Binary{Subtype: 0, Data: []byte{1, 2, 3}}}
+	ids := []any{int32(1), "1", oid, "text", uuid, bson.D{{Key: "a", Value: int32(1)}}, 2.5, "true", bson.Binary{Subtype: 5, Data: []byte("0123456789abcdef")}, "2.50", `{"$gt":1}`, `{"$regularExpression":{"pattern":"a","options":""}}`, "[1]", bson.Binary{Subtype: 0, Data: []byte{1, 2, 3}}}
 	for _, id := range ids {
 		if _, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: id}, {Key: "v", Value: "7"}, {Key: "n", Value: int64(5)}, {Key: "u", Value: uuid},
 			{Key: "b", Value: bson.Binary{Subtype: 0x80, Data: []byte("x")}}, {Key: "a.b", Value: "dot"}, {Key: "$d", Value: int32(1)}, {Key: "big", Value: 1e20},
@@ -76,4 +81,41 @@ func TestIntegrationEditKeepsDocumentAndTypes(t *testing.T) {
 	if n, err := s.Count(ctx, db.RowQuery{ObjRef: ref, Filters: db.FilterSet{Filters: []db.Filter{{Column: "u", Op: "=", Value: "00112233-4455-6677-8899-aabbccddeeff", Enabled: true}}}}, false); err != nil || n.N != int64(len(ids)-1) {
 		t.Errorf("filter on a UUID: %v %v", n, err)
 	}
+}
+
+// Plan runs on the terminal UI's event loop: with a server that stopped answering it must give up in seconds.
+func TestIntegrationPlanGivesUpOnASilentServer(t *testing.T) {
+	c, err := config.ParseURL(testURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var silent atomic.Bool
+	d := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		return &mutableConn{conn, &silent}, err
+	}
+	sess, err := driver{}.Open(context.Background(), c, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { silent.Store(false); sess.Close() }()
+	silent.Store(true)
+	start := time.Now()
+	_, err = sess.Plan([]db.Change{{Kind: db.Delete, ObjRef: db.ObjRef{Name: "customers"}, Key: []db.KeyVal{{Col: "_id", Val: int64(1)}}}})
+	if took := time.Since(start); err == nil || took > planTimeout+3*time.Second {
+		t.Errorf("after %s: %v", took, err)
+	}
+}
+
+// mutableConn swallows what is written while silent is set, like a network that drops the packets.
+type mutableConn struct {
+	net.Conn
+	silent *atomic.Bool
+}
+
+func (c *mutableConn) Write(b []byte) (int, error) {
+	if c.silent.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
 }
