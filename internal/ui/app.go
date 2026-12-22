@@ -668,12 +668,14 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 		if keymap.FromMsg(k) == a.d.Keys.Prefix { // prefix twice: deliver the raw key
 			return a.forward(k)
 		}
-		q := boundKey(a.d.Keys, keymap.Global, "quit")
-		if n := lockQuitNoPrefix(a.d.Keys); n != "" { // a no-prefix quit is the quicker answer
-			q = keymap.Display(n)
-		}
-		if keymap.FromMsg(k) == "ctrl+c" && a.context() != keymap.Editor && q != "" {
-			return tea.Batch(a.forward(k), a.say("Quit with %s", q)) // T-P3-11: Ctrl+C does not quit; say what does
+		if keymap.FromMsg(k) == "ctrl+c" && a.context() != keymap.Editor { // T-P3-11: Ctrl+C does not quit; say what does
+			q := boundKey(a.d.Keys, keymap.Global, "quit")
+			if n := lockQuitNoPrefix(a.d.Keys); n != "" { // a no-prefix quit is the quicker answer
+				q = keymap.Display(n)
+			}
+			if q != "" {
+				return tea.Batch(a.forward(k), a.say("Quit with %s", q))
+			}
 		}
 		return a.forward(k)
 	}
