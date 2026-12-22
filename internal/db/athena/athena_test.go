@@ -34,7 +34,9 @@ type fake struct {
 }
 
 func newFake(t *testing.T) *fake {
-	f := &fake{answer: func(string) (string, string, []string) { return "SUCCEEDED", "", []string{page("", "bigint:n", "n", "1")} }}
+	f := &fake{answer: func(string) (string, string, []string) {
+		return "SUCCEEDED", "", []string{page("", "bigint:n", "n", "1")}
+	}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
 	return f
@@ -269,7 +271,9 @@ func TestErrorsThrottleAndCancel(t *testing.T) {
 	if _, err := s.Exec(ctx, "SELECT 1", 0); err != nil {
 		t.Errorf("throttling is waited out: %v", err)
 	}
-	f.answer = func(string) (string, string, []string) { return "FAILED", "TABLE_NOT_FOUND: line 1:15: Table 'x' does not exist", nil }
+	f.answer = func(string) (string, string, []string) {
+		return "FAILED", "TABLE_NOT_FOUND: line 1:15: Table 'x' does not exist", nil
+	}
 	if _, err := s.Exec(ctx, "SELECT * FROM x", 0); err == nil || !strings.HasPrefix(err.Error(), "TABLE_NOT_FOUND") {
 		t.Errorf("%v", err)
 	}

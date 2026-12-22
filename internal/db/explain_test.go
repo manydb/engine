@@ -7,7 +7,7 @@ import (
 
 func TestExplainStatement(t *testing.T) {
 	for d, want := range map[string]string{
-		"postgres":   "EXPLAIN (FORMAT JSON, ANALYZE false) select 1",
+		"postgres":   "EXPLAIN (FORMAT JSON, VERBOSE, ANALYZE false) select 1",
 		"mysql":      "EXPLAIN FORMAT=JSON select 1",
 		"clickhouse": "EXPLAIN select 1",
 		"redis":      "",

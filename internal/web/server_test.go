@@ -18,6 +18,7 @@ import (
 
 // fakeSess implements just the Session methods the API touches; the rest panic if called.
 type fakeSess struct {
+	plan func(explain string) string // the answer to an EXPLAIN
 	db.Session
 	applied [][]db.Statement
 	changes []db.Change
@@ -87,6 +88,9 @@ func (f *fakeSess) Exec(_ context.Context, stmt string, limit int) (*db.Result, 
 	f.execs = append(f.execs, stmt)
 	if strings.Contains(stmt, "boom") {
 		return nil, fmt.Errorf("boom")
+	}
+	if strings.HasPrefix(stmt, "EXPLAIN") && f.plan != nil {
+		return &db.Result{Rows: [][]any{{f.plan(stmt)}}, HasRows: true}, nil
 	}
 	if strings.HasPrefix(stmt, "EXPLAIN") {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "QUERY PLAN"}}, Rows: [][]any{{`[{"Plan":{"Node Type":"Seq Scan","Relation Name":"t","Total Cost":1.5,"Plan Rows":3}}]`}}, HasRows: true}, nil

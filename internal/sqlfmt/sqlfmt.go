@@ -25,6 +25,62 @@ type tok struct {
 
 const opChars = "<>=!|+-*/%&^~"
 
+// dashComment: MySQL and MariaDB start a comment at -- only before a blank; 5--3 is 5 - -3 there.
+func dashComment(s, dialect string) bool {
+	return strings.HasPrefix(s, "--") && (dialect != "mysql" && dialect != "mariadb" || len(s) == 2 || unicode.IsSpace(rune(s[2])))
+}
+
+func digit(s string, i int) bool { return i < len(s) && s[i] >= '0' && s[i] <= '9' }
+
+// numberLen is the length of the number at the start of s, 0 when there is none. The sign of an exponent belongs to
+// it: 1e - 5 is an error.
+func numberLen(s string) int {
+	i := 0
+	for digit(s, i) {
+		i++
+	}
+	if i < len(s) && s[i] == '.' && (i > 0 || digit(s, 1)) {
+		for i++; digit(s, i); i++ {
+		}
+	}
+	if i == 0 {
+		return 0
+	}
+	if e := i; e < len(s) && (s[e] == 'e' || s[e] == 'E') {
+		e++
+		if e < len(s) && (s[e] == '+' || s[e] == '-') {
+			e++
+		}
+		if digit(s, e) {
+			for i = e; digit(s, i); i++ {
+			}
+		}
+	}
+	for i < len(s) && isW(s[i]) { // 0x1F, 1_000, 2nd: as one word
+		i++
+	}
+	return i
+}
+
+// qQuoteLen is the length of an Oracle q'[...]' (or nq'[...]') string at the start of s, 0 when there is none.
+func qQuoteLen(s string) int {
+	n := 0
+	if s[0] == 'n' || s[0] == 'N' {
+		n = 1
+	}
+	if len(s) < n+4 || s[n] != 'q' && s[n] != 'Q' || s[n+1] != '\'' || strings.IndexByte(" \t\r\n'", s[n+2]) >= 0 {
+		return 0
+	}
+	end := s[n+2]
+	if i := strings.IndexByte("[({<", end); i >= 0 {
+		end = "])}>"[i]
+	}
+	if j := strings.Index(s[n+3:], string([]byte{end, '\''})); j >= 0 {
+		return n + 3 + j + 2
+	}
+	return len(s)
+}
+
 func multiOp(s string, my bool) int {
 	for _, o := range multiOps {
 		if strings.HasPrefix(s, o) && !(my && o[0] != ':' && o[0] != '?') {
@@ -61,7 +117,7 @@ func lex(s, dialect string) []tok {
 		case unicode.IsSpace(rune(c)):
 			i++
 			continue
-		case c == '-' && strings.HasPrefix(s[i:], "--"), c == '#' && my:
+		case dashComment(s[i:], dialect), c == '#' && my:
 			for i < len(s) && s[i] != '\n' {
 				i++
 			}
@@ -74,6 +130,14 @@ func lex(s, dialect string) []tok {
 				i = len(s)
 			}
 			out = append(out, tok{'b', s[st:i]})
+			continue
+		case dialect == "oracle" && (i == 0 || !isW(s[i-1])) && qQuoteLen(s[i:]) > 0:
+			i += qQuoteLen(s[i:])
+			out = append(out, tok{'q', s[st:i]})
+			continue
+		case (i == 0 || !isW(s[i-1])) && numberLen(s[i:]) > 0:
+			i += numberLen(s[i:])
+			out = append(out, tok{'w', s[st:i]})
 			continue
 		case c == '\'' || c == '"' || c == '`' || c == '[':
 			end := c
@@ -132,7 +196,7 @@ func lex(s, dialect string) []tok {
 		case strings.HasPrefix(s[i:], "::"):
 			i += 2
 		case strings.IndexByte(opChars, c) >= 0:
-			for i < len(s) && strings.IndexByte(opChars, s[i]) >= 0 && !strings.HasPrefix(s[i:], "--") {
+			for i < len(s) && strings.IndexByte(opChars, s[i]) >= 0 && !dashComment(s[i:], dialect) && !(i > st && s[i] == '-' && s[i-1] == '-') { // two minus signs written as one operator could become a comment
 				i++
 			}
 		case isW(c) || (c == ':' || c == '@' || c == '?') && i+1 < len(s) && isW(s[i+1]) || c == '?':

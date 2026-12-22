@@ -155,6 +155,11 @@ func (t *queryTab) Dirty() bool {
 	if t.inTx || t.fileDirty() { // closing rolls the transaction back / loses the file edits: ask first (askClose)
 		return true
 	}
+	return t.unsaved()
+}
+
+// unsaved: text or result edits that closing the tab throws away.
+func (t *queryTab) unsaved() bool {
 	if t.other != nil && strings.TrimSpace(t.other.Text()) != "" { // the unfocused pane's text is not saved with the tab: ask before closing
 		return true
 	}

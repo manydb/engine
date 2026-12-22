@@ -349,7 +349,7 @@ func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
 		pw := w.o.Password
 		f := newForm(w.level.Label()+": enter the database password", []formField{
 			{Key: "pw", Label: "Password", Kind: fSecret},
-			{Key: "sql", Label: "", Kind: fLabel, Value: truncLines(lines, 3)},
+			{Key: "sql", Label: "", Kind: fLabel, Value: visible(truncLines(lines, 3))},
 		}, func(map[string]string) tea.Cmd { return run() })
 		f.validate = func(v map[string]string) error {
 			if v["pw"] != pw {
@@ -804,7 +804,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		return w.exportAction()
 	case "import":
 		return w.importAction()
-	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log", "schedules", "audit_log", "notebook",
+	case "users", "diagram", "metrics", "backup", "restore", "split_right", "next_pane", "prev_pane", "assistant", "plugins", "go_back", "go_forward", "mcp_log", "schedules", "audit_log", "notebook", "publish_notebook", "shared_folders",
 		"close_pane", "assistant_new", "assistant_clear", "assistant_history":
 		return w.toolsAction(name)
 	default:
@@ -899,6 +899,12 @@ type reconnectedMsg struct {
 
 func (w *Workspace) disconnect() tea.Cmd {
 	lines := []string{"All of its tabs are closed."}
+	if names := w.openTx(); len(names) > 0 {
+		lines = append(lines, txLost(names))
+	}
+	if n := w.unsaved(); n > 0 {
+		lines = append(lines, editsLost(n, w.conn.Name))
+	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
@@ -1060,6 +1066,7 @@ func (w *Workspace) openAnything() tea.Cmd {
 		{"User management", "users"}, {"ER diagram", "diagram"}, {"Metrics board", "metrics"}, {"Backup", "backup"}, {"Restore", "restore"},
 		{"AI assistant", "assistant"}, {"MCP activity", "mcp_log"}, {"Run a plugin", "plugins"},
 		{"Scheduled queries", "schedules"}, {"Audit log", "audit_log"}, {"Save a notebook report", "notebook"},
+		{"Publish this notebook to a shared folder", "publish_notebook"}, {"Shared folders: pull and push", "shared_folders"},
 		{"Cancel running queries", "cancel_queries"}, {"Close other tabs", "close_other_tabs"}, {"Close tabs to the right", "close_tabs_right"},
 		{"Close all tabs", "close_all_tabs"}, {"Pin connection to this tab", "pin_connection"}, {"Schema diff", "schema_diff"}, {"Data diff", "data_diff"}, {"Fake data", "fake_rows"}, {"Connection details", "connection_details"}, {"Item overview", "item_overview"}, {"Rename tab", "rename_tab"}, {"Clear console", "clear_console"},
 		{"Open a SQL file", "open_file"}, {"Open a recent file", "open_recent"}, {"Settings", "settings"}, {"Close other connections", "close_other_connections"},

@@ -270,14 +270,27 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if o.Schema == "" {
 		o.Schema = n.Schema
 	}
-	cons, pk, err := s.constraintNames(&o)
-	if err != nil {
-		return nil, err
+	var cons map[string]string
+	pk := defaultKeyName(o.Name)
+	if !o.Offline { // an offline structure was built by our own statements: plain unique indexes and a key PostgreSQL named
+		var err error
+		if cons, pk, err = s.constraintNames(&o); err != nil {
+			return nil, err
+		}
 	}
 	if s.crdb {
 		return s.crdbPlanAlter(&o, &n, cons, pk)
 	}
 	return planAlter(&o, &n, cons, pk)
+}
+
+// defaultKeyName is the name ADD PRIMARY KEY gives the constraint: the table's, cut so the whole fits in 63 bytes.
+func defaultKeyName(table string) string {
+	const room = 63 - len("_pkey")
+	if len(table) > room {
+		table = strings.ToValidUTF8(table[:room], "")
+	}
+	return table + "_pkey"
 }
 
 // constraintNames maps the indexes behind UNIQUE/EXCLUDE constraints to the constraint name and returns
@@ -471,7 +484,12 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
 			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 		}
+		od, nd := defOf(oc), defOf(c)
 		if !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)) {
+			if od != "" && od != nd { // the old default may have no cast to the new type, which fails the whole ALTER
+				alter("ALTER COLUMN " + col + " DROP DEFAULT")
+				od = ""
+			}
 			alter("ALTER COLUMN " + col + " TYPE " + c.Type + " USING " + col + "::" + c.Type)
 		}
 		if oc.Nullable != c.Nullable {
@@ -481,7 +499,7 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 				alter("ALTER COLUMN " + col + " SET NOT NULL")
 			}
 		}
-		if od, nd := defOf(oc), defOf(c); od != nd {
+		if od != nd {
 			if nd == "" {
 				alter("ALTER COLUMN " + col + " DROP DEFAULT")
 			} else {

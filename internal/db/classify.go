@@ -3,6 +3,8 @@ package db
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // tok is one lexical token outside comments and string literals. Strings and quoted identifiers
@@ -39,7 +41,7 @@ func scan(dialect, s string) []tok {
 				i++
 			}
 		case !js && c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\n' || s[i+2] == '\r'):
-			for i < n && s[i] != '\n' {
+			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
 				i++
 			}
 		case c == '#' && r.hash:
@@ -112,6 +114,15 @@ func scan(dialect, s string) []tok {
 			}
 			out = append(out, tok{s: "$"})
 			i++
+		case dialect == "mssql" && (isWord(c) || c > 127 || c == '@' || c == '#'):
+			j := tsqlWordEnd(s, i)
+			if j == i { // a Unicode blank: SQL Server takes these for spaces
+				_, w := utf8.DecodeRuneInString(s[i:])
+				i += w
+				continue
+			}
+			out = append(out, tok{s: s[i:j], word: true})
+			i = j
 		case isWord(c) || c > 127:
 			j := i
 			for j < n && (isWord(s[j]) || s[j] > 127 || pg && s[j] == '$') { // PostgreSQL identifiers may contain $ after the first char
@@ -125,6 +136,39 @@ func scan(dialect, s string) []tok {
 		}
 	}
 	return out
+}
+
+// tsqlWordEnd is the index after the T-SQL name, @variable, #table or number at i; i itself when the character there
+// belongs to none. A number ends where its digits do: SELECT 1DELETE FROM t is two statements to SQL Server.
+func tsqlWordEnd(s string, i int) int {
+	digits := func(j int, hex bool) int {
+		for j < len(s) && (s[j] >= '0' && s[j] <= '9' || hex && (s[j]|32 >= 'a' && s[j]|32 <= 'f')) {
+			j++
+		}
+		return j
+	}
+	if s[i] >= '0' && s[i] <= '9' {
+		if s[i] == '0' && i+1 < len(s) && s[i+1]|32 == 'x' {
+			return digits(i+2, true)
+		}
+		j := digits(i, false)
+		if j < len(s) && s[j]|32 == 'e' {
+			j++
+			if j < len(s) && (s[j] == '+' || s[j] == '-') {
+				j++
+			}
+			j = digits(j, false)
+		}
+		return j
+	}
+	for i < len(s) {
+		c, w := utf8.DecodeRuneInString(s[i:])
+		if !(c == '_' || c == '@' || c == '#' || c == '$' || unicode.IsLetter(c) || unicode.IsDigit(c) || unicode.IsMark(c)) {
+			break
+		}
+		i += w
+	}
+	return i
 }
 
 func upper(ts []tok) []string {
@@ -294,6 +338,9 @@ func sqlReadOnly(dialect, stmt string) bool {
 	if dialect == "postgres" && bracketWrite(ts, up) {
 		return false
 	}
+	if dialect == "mssql" {
+		return (up[0] == "SELECT" || up[0] == "WITH") && !tsqlWrite(up)
+	}
 	switch up[0] {
 	case "SELECT", "VALUES", "TABLE":
 		if dialect == "mysql" && advancesSequence(up) { // MariaDB: reading NEXTVAL moves the sequence
@@ -307,6 +354,35 @@ func sqlReadOnly(dialect, stmt string) bool {
 	case "EXPLAIN":
 		if hasAny(up[1:], "ANALYZE", "ANALYSE") {
 			return !hasWrite(ts[1:]) // EXPLAIN ANALYZE runs the statement; EXECUTE/CALL/DO count as writes
+		}
+		return true
+	}
+	return false
+}
+
+var tsqlWriteWords = map[string]bool{}
+
+func init() {
+	for _, w := range strings.Fields(`INTO INSERT UPDATE DELETE MERGE EXEC EXECUTE CREATE ALTER DROP TRUNCATE GRANT REVOKE DENY BACKUP
+		RESTORE WRITETEXT UPDATETEXT DBCC KILL SHUTDOWN RECONFIGURE CHECKPOINT SET SETUSER REVERT USE BEGIN COMMIT ROLLBACK SAVE`) {
+		tsqlWriteWords[w] = true
+	}
+}
+
+// tsqlWrite finds a statement that changes something behind a SELECT: T-SQL needs no ; between statements, so
+// "SELECT * FROM t" and a DELETE on the next line are one text. All these words are reserved: a column or alias of that
+// name must be quoted, which scan has already set apart.
+func tsqlWrite(up []string) bool {
+	for i, w := range up {
+		if !tsqlWriteWords[w] {
+			continue
+		}
+		next := ""
+		if i+1 < len(up) {
+			next = up[i+1]
+		}
+		if w == "MERGE" && (next == "JOIN" || next == "UNION") || w == "USE" && (next == "HINT" || next == "PLAN") { // query hints
+			continue
 		}
 		return true
 	}
@@ -377,13 +453,14 @@ type lexRules struct {
 	bracket   bool // [ident] quoting (SQLite, SQL Server)
 	nested    bool // /* /* */ */ nests (SQL Server; PostgreSQL has it through pg)
 	qquote    bool // q'[...]' alternative quoting (Oracle)
+	cr        bool // a carriage return ends a -- comment too (PostgreSQL, SQL Server)
 	triple    bool // '''...''' and """...""" strings (BigQuery)
 }
 
 func rulesFor(dialect string) lexRules {
 	switch dialect {
 	case "postgres", "duckdb": // DuckDB parses with libpg_query: same comments, E'' and $$ rules
-		return lexRules{pg: true, dollar: true}
+		return lexRules{pg: true, dollar: true, cr: true}
 	case "sqlite":
 		return lexRules{bracket: true}
 	case "cql":
@@ -395,7 +472,7 @@ func rulesFor(dialect string) lexRules {
 	case "influxql":
 		return lexRules{backslash: true}
 	case "mssql":
-		return lexRules{bracket: true, nested: true}
+		return lexRules{bracket: true, nested: true, cr: true}
 	case "oracle":
 		return lexRules{qquote: true}
 	case "snowflake":

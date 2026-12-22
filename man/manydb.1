@@ -6,9 +6,10 @@ manydb \- a terminal TablePlus with an optional web front end
 [\fIflags\fR] [\fIconnection-name\fR | \fIURL\fR]
 .br
 .B manydb \-\-frontend
-[\-\-listen \fIaddr\fR] [\-\-open] [\-\-token \fItoken\fR]
+[\-\-listen \fIaddr\fR] [\-\-open] [\-\-secure] [\-\-token \fItoken\fR]
 .SH DESCRIPTION
-manydb connects to PostgreSQL, MySQL, MariaDB, ClickHouse, Cassandra, DynamoDB, Redis and MongoDB
+manydb connects to PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery,
+Cassandra, DynamoDB, Redis and MongoDB
 (plus the CockroachDB, Redshift, Greenplum, Vertica and SingleStore profiles), browses and edits data with pending changes,
 runs queries, and is driven by tmux-style key bindings: the prefix key, then a key.
 The same engine also serves a browser app with \fB\-\-frontend\fR.
@@ -39,8 +40,11 @@ With \-\-frontend: address to listen on (default 127.0.0.1:7788).
 .B \-open
 With \-\-frontend: open the browser.
 .TP
+.B \-secure
+With \-\-frontend: require an API token, printed in the address. Without it any program on this machine may use the API.
+.TP
 .B \-token \fItoken\fR
-With \-\-frontend: API token (default: random, printed once).
+With \-\-frontend: the API token to require (implies \-\-secure; default: random).
 .TP
 .B \-insecure\-listen
 With \-\-frontend: allow a non-loopback \-\-listen address. Credentials then cross the network.
@@ -53,6 +57,48 @@ Print the MCP server entry for claude-code, codex, cursor or vscode. The file it
 .TP
 .B \-ssh\-log \fIpath\fR
 Write an SSH tunnel debug log to \fIpath\fR.
+.TP
+.B \-notebook \fIfile\fR
+Run a SQL file as a notebook, write the report and exit. Statements that change data are not run.
+.TP
+.B \-notebook\-connection \fIname\fR
+With \-notebook: the saved connection to run on.
+.TP
+.B \-notebook\-out \fIfile\fR
+With \-notebook: the report file, Markdown when it ends in .md, else HTML (default: the notebook's name with .html).
+.TP
+.B \-audit
+Print the audit log, oldest entry first, and exit. [security] audit turns the log on.
+.TP
+.B \-audit\-filter \fItext\fR
+With \-audit: only entries whose connection, statement, user or error contains \fItext\fR.
+.TP
+.B \-audit\-last \fIn\fR
+With \-audit: how many of the newest entries to print (default 200; 0 = all).
+.TP
+.B \-set\-passcode
+Read a passcode twice, print the [security] passcode line for config.toml and exit.
+.TP
+.B \-set\-alert\-secret \fIname\fR
+Read the webhook URL or SMTP password of that [[alert_target]], keep it in the system keychain and exit.
+.TP
+.B \-theme\-install \fIurl\fR[@\fIref\fR]
+Install a theme from a git repository into the themes folder and exit.
+.TP
+.B \-theme\-update
+Run git pull in every installed theme and exit.
+.TP
+.B \-list\-connections
+Print the names of the saved connections, one per line, and exit.
+.TP
+.B \-check\-update
+Ask GitHub for the latest release, say whether this one is older, and exit.
+.TP
+.B \-changelog
+Open the release notes in the browser, print their address and exit.
+.TP
+.B \-bugreport
+Print version, system, terminal, drivers in use and the config with secrets masked, and exit.
 .TP
 .B \-completion \fIshell\fR
 Print a completion script for bash, zsh or fish.
@@ -69,7 +115,7 @@ you are in, or run \fBmanydb \-keys\fR. Prefix twice sends a literal prefix key 
 Settings: [general], [keys], [editor], [table], [sidebar], [queries], [export], [web], [theme].
 .TP
 .I ~/.config/manydb/connections.toml
-Saved connections (mode 0600). Passwords are stored in plain text unless password_cmd is used.
+Saved connections (mode 0600). Passwords are stored in plain text unless they are in the system keychain or password_cmd is used.
 .TP
 .I ~/.local/share/manydb/
 Query history (history/*.jsonl), saved queries (queries/*.sql) and UI state (state.json).
