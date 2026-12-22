@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -223,7 +225,8 @@ SELECT setval(pg_get_serial_sequence('"shop"."orders"', 'n'), coalesce(max("n"),
 
 func TestSQLLiterals(t *testing.T) {
 	r := &db.Result{Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}, {Name: "c"}}, Rows: [][]any{{[]byte{0xde, 0xad}, math.NaN(), time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 3600))}}}
-	for d, want := range map[string]string{"mysql": "VALUES (X'dead', 'NaN', '2024-01-02T03:04:05+01:00')", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
+	for d, want := range map[string]string{"mysql": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05')", "sqlite": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05+01:00')",
+		"mssql": "VALUES (0xdead, ", "oracle": "VALUES (HEXTORAW('dead'), ", "duckdb": "VALUES (from_hex('dead'), ", "bigquery": "VALUES (FROM_HEX('dead'), ", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
 		var b bytes.Buffer
 		if err := Write(&b, r, Options{Format: "sql", Table: "t", Dialect: d}); err != nil || !strings.Contains(b.String(), want) {
 			t.Errorf("%s: %v %q", d, err, b.String())
@@ -322,5 +325,120 @@ func TestFilename(t *testing.T) {
 	}
 	if got := Filename("{date}", nil); len(got) != 10 {
 		t.Errorf("default date: %q", got)
+	}
+}
+
+// #62: a join returns two columns of one name, and each keeps its own values.
+func TestRepeatedColumnNames(t *testing.T) {
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}, {Name: "id"}, {Name: "name"}, {Name: "id_2"}}, Rows: [][]any{{int64(1), "user", int64(2), "order", "x"}}}
+	names := []string{"id", "name", "id", "name", "id_2"}
+	for f, want := range map[Format]string{
+		"csv":  "id,name,id,name,id_2\n1,user,2,order,x\n",
+		"json": `{"id": 1, "name": "user", "id_3": 2, "name_2": "order", "id_2": "x"}`,
+		"sql":  `("id", "name", "id_3", "name_2", "id_2") VALUES (1, 'user', 2, 'order', 'x');`,
+	} {
+		for _, cols := range [][]string{nil, names} {
+			var b bytes.Buffer
+			if err := Write(&b, r, Options{Format: f, Table: "t", Dialect: "postgres", Columns: cols}); err != nil || !strings.Contains(b.String(), want) {
+				t.Errorf("%s %v: %v\n%s", f, cols, err, b.String())
+			}
+		}
+	}
+	var b bytes.Buffer
+	if err := Write(&b, r, Options{Format: "csv", NoHeader: true, Columns: []string{"id", "id"}}); err != nil || b.String() != "1,2\n" {
+		t.Errorf("a repeated name picks the next column of that name: %v %q", err, b.String())
+	}
+	if err := Write(&b, r, Options{Format: "csv", Columns: []string{"name", "name", "name"}}); err == nil {
+		t.Error("there is no third name column")
+	}
+	if err := Write(&b, r, Options{Format: "xlsx"}); err != nil {
+		t.Error(err)
+	}
+}
+
+// #87: numeric columns arrive as text and take the separator like floats do; text and money with a sign do not.
+func TestCSVDecimalSeparator(t *testing.T) {
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "f", Type: "float8"}, {Name: "n", Type: "numeric"}, {Name: "s", Type: "text"}, {Name: "m", Type: "money"}},
+		Rows: [][]any{{1.5, "-1.50", "1.5", "$1,234.50"}, {nil, "NaN", "", nil}}}
+	var b bytes.Buffer
+	c := config.CSV{Delimiter: ";", Decimal: ","}
+	if err := Write(&b, r, Options{Format: "csv", CSV: c, NoHeader: true}); err != nil || b.String() != "1,5;-1,50;1.5;$1,234.50\n;NaN;;\n" {
+		t.Errorf("%v %q", err, b.String())
+	}
+}
+
+// catalog answers Columns with cols and records the sort and columns of the page queries.
+type catalog struct {
+	db.Session
+	dialect, info string
+	cols          []db.Column
+	q             db.RowQuery
+}
+
+func (c *catalog) Caps() db.Capabilities { return db.Capabilities{Dialect: c.dialect} }
+func (c *catalog) ServerInfo() string    { return c.info }
+func (c *catalog) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
+	return c.cols, nil
+}
+func (c *catalog) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
+	c.q = q
+	r, row := &db.Result{}, []any{}
+	for _, col := range c.cols {
+		if len(q.Columns) == 0 || slices.Contains(q.Columns, col.Name) {
+			r.Columns = append(r.Columns, db.ResultColumn{Name: col.Name})
+			row = append(row, "v")
+		}
+	}
+	r.Rows = [][]any{row}
+	return r, nil
+}
+
+// #76: a column the engine cannot sort by stays out of ORDER BY.
+func TestTableSortsWithoutUnsortableColumns(t *testing.T) {
+	cols := []db.Column{{Name: "a", Type: "integer"}, {Name: "j", Type: "json"}, {Name: "js", Type: "json[]"}, {Name: "p", Type: "point"}, {Name: "b", Type: "jsonb"}}
+	for _, c := range []struct {
+		dialect, info string
+		kind          db.Kind
+		want          string
+	}{
+		{"postgres", "PostgreSQL 16.2", db.KindTable, "[{a false} {b false} {tableoid false} {ctid false}]"},
+		{"postgres", "PostgreSQL 16.2", db.KindView, "[{a false} {b false}]"},
+		{"postgres", "CockroachDB v25.4.1", db.KindTable, "[{a false} {b false}]"},
+		{"mysql", "MySQL 8.4", db.KindTable, "[{a false} {j false} {js false} {p false} {b false}]"},
+	} {
+		s := &catalog{dialect: c.dialect, info: c.info, cols: cols}
+		if err := Table(context.Background(), s, db.ObjRef{Name: "t", Kind: c.kind}, db.FilterSet{}, Options{Format: "csv", Dialect: c.dialect}, io.Discard, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(s.q.Sort); got != c.want {
+			t.Errorf("%s %s: sorted by %s, want %s", c.info, c.kind, got, c.want)
+		}
+	}
+}
+
+// #75: computed columns are left out of INSERTs, and always-identity values are kept.
+func TestTableSQLGeneratedColumns(t *testing.T) {
+	for _, c := range []struct {
+		dialect string
+		cols    []db.Column
+		pick    []string
+		want    string
+	}{
+		{"postgres", []db.Column{{Name: "id", PK: true, Extra: "GENERATED ALWAYS AS IDENTITY"}, {Name: "a"}, {Name: "g", Extra: "GENERATED ALWAYS AS (a * 2) STORED"}}, nil,
+			`INSERT INTO "t" ("id", "a") OVERRIDING SYSTEM VALUE VALUES ('v', 'v');`},
+		{"postgres", []db.Column{{Name: "id", PK: true, Extra: "GENERATED ALWAYS AS IDENTITY"}, {Name: "a"}, {Name: "g", Extra: "GENERATED ALWAYS AS (a * 2) STORED"}}, []string{"g", "a"},
+			`INSERT INTO "t" ("a") VALUES ('v');`},
+		{"mysql", []db.Column{{Name: "id", PK: true, Extra: "auto_increment"}, {Name: "g", Extra: "GENERATED ALWAYS AS (id) VIRTUAL"}}, nil, "INSERT INTO `t` (`id`) VALUES ('v');"},
+		{"mssql", []db.Column{{Name: "id", PK: true, Extra: "IDENTITY(1,1)"}, {Name: "g", Extra: "AS ([id])"}, {Name: "rv", Type: "timestamp"}}, nil,
+			"SET IDENTITY_INSERT [t] ON INSERT INTO [t] ([id]) VALUES ('v') SET IDENTITY_INSERT [t] OFF;\n"},
+	} {
+		var b bytes.Buffer
+		s := &catalog{dialect: c.dialect, cols: c.cols}
+		if err := Table(context.Background(), s, db.ObjRef{Name: "t"}, db.FilterSet{}, Options{Format: "sql", Dialect: c.dialect, Columns: c.pick}, &b, nil); err != nil || !strings.HasPrefix(b.String(), c.want) {
+			t.Errorf("%s: %v\n%s\nwant %s", c.dialect, err, b.String(), c.want)
+		}
+		if err := Table(context.Background(), s, db.ObjRef{Name: "t"}, db.FilterSet{}, Options{Format: "sql", Dialect: c.dialect, Columns: []string{"g"}}, &b, nil); err == nil || !strings.Contains(err.Error(), "only generated columns") {
+			t.Errorf("%s: only a generated column: %v", c.dialect, err)
+		}
 	}
 }

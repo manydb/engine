@@ -6,13 +6,17 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/xuri/excelize/v2"
 
@@ -84,24 +88,17 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	if err != nil {
 		return err
 	}
-	var sort []db.Sort
-	for _, c := range cols {
-		if c.PK {
-			sort = append(sort, db.Sort{Column: c.Name})
+	if e, ok := s.e.(*sqlEnc); ok {
+		if o.Columns, err = e.columns(cols, o.Columns); err != nil {
+			return err
 		}
-		if e, ok := s.e.(*sqlEnc); ok && o.Dialect == "postgres" && (c.Extra == "serial" || strings.HasSuffix(c.Extra, "AS IDENTITY")) {
-			e.seq = append(e.seq, c.Name)
-		}
+		s.o.Columns = o.Columns
 	}
-	if len(sort) == 0 {
-		for _, c := range cols {
-			sort = append(sort, db.Sort{Column: c.Name})
-		}
-	}
+	sort, unique := order(sess, ref, cols)
 	// A table with one integer key is walked by key (each page starts after the last key read) instead of by
 	// OFFSET, which re-reads every earlier row on each page: a million rows took 1000 ever-slower pages.
 	seekCol := ""
-	if len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
+	if unique && len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
 		seekCol = sort[0].Column
 	}
 	var n int64
@@ -139,6 +136,46 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			seek = &db.Seek{Column: seekCol, After: last}
 		}
 	}
+}
+
+// unsortable are the column types an engine cannot put in ORDER BY.
+var unsortable = map[string][]string{
+	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
+	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
+	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry"},
+}
+
+// order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
+// (or when rows can share the key) every column that can be sorted. Rows that then still tie are equal, unless
+// a column was left out.
+func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, unique bool) {
+	var rest []db.Sort
+	left := false
+	dialect := sess.Caps().Dialect
+	for _, c := range cols {
+		typ, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(c.Type), "[]"), "(")
+		switch {
+		case c.RowKey():
+			unique = true
+			fallthrough
+		case c.PK:
+			sort = append(sort, db.Sort{Column: c.Name})
+		case slices.Contains(unsortable[dialect], typ):
+			left = true
+		default:
+			rest = append(rest, db.Sort{Column: c.Name})
+		}
+	}
+	if unique {
+		return sort, true
+	}
+	sort = append(sort, rest...)
+	// Rows that differ only in a column left out would come in any order: PostgreSQL's row address tells them apart.
+	// shortcut: SQL Server and Oracle have no such column to sort by, and neither does a view.
+	if left && strings.HasPrefix(sess.ServerInfo(), "PostgreSQL ") && (ref.Kind == db.KindTable || ref.Kind == db.KindMatView) {
+		sort = append(sort, db.Sort{Column: "tableoid"}, db.Sort{Column: "ctid"})
+	}
+	return sort, false
 }
 
 // lastKey is the value of the key column in the page's last row, when it is an integer.
@@ -190,7 +227,7 @@ func keyAt(res *db.Result, col string, row int) (int64, bool) {
 }
 
 type enc interface {
-	head(cols []string) error
+	head(cols, types []string) error // types are lower case, as the driver names them
 	row(vals []any) error
 	close() error
 }
@@ -236,37 +273,30 @@ func open(w io.Writer, o Options) (*stream, error) {
 }
 
 func (s *stream) add(res *db.Result) error {
-	at := map[string]int{}
-	for i, c := range res.Columns {
-		at[c.Name] = i
-	}
 	if !s.started {
 		s.started = true
-		if len(s.o.Columns) == 0 {
+		s.names = s.o.Columns
+		if len(s.names) == 0 {
 			for _, c := range res.Columns {
 				s.names = append(s.names, c.Name)
 			}
 		}
-		for _, want := range s.o.Columns {
-			if _, ok := at[want]; !ok {
-				return fmt.Errorf("no column %q", want)
+		types := make([]string, len(s.names))
+		for i, j := range positions(res, s.names) {
+			if j < 0 {
+				return fmt.Errorf("no column %q", s.names[i])
 			}
-			s.names = append(s.names, want)
+			types[i] = strings.ToLower(res.Columns[j].Type)
 		}
-		if err := s.e.head(s.names); err != nil {
+		if err := s.e.head(s.names, types); err != nil {
 			return err
 		}
-		if je, ok := s.e.(*jsonEnc); ok {
-			je.raw = make([]bool, len(s.names))
-			for i, n := range s.names {
-				je.raw[i] = strings.Contains(strings.ToLower(res.Columns[at[n]].Type), "json")
-			}
-		}
 	}
+	at := positions(res, s.names)
 	for _, r := range res.Rows {
 		vals := make([]any, len(s.names))
-		for i, n := range s.names {
-			if j, ok := at[n]; ok && j < len(r) {
+		for i, j := range at {
+			if j >= 0 && j < len(r) {
 				vals[i] = r[j]
 			}
 		}
@@ -275,6 +305,41 @@ func (s *stream) add(res *db.Result) error {
 		}
 	}
 	return nil
+}
+
+// positions finds each name's column in res, -1 when it is not there. A join can return two columns of one name:
+// the second time the name is asked for, it is the second of them.
+func positions(res *db.Result, names []string) []int {
+	where := map[string][]int{}
+	for i, c := range res.Columns {
+		where[c.Name] = append(where[c.Name], i)
+	}
+	at, used := make([]int, len(names)), map[string]int{}
+	for i, n := range names {
+		at[i] = -1
+		if used[n] < len(where[n]) {
+			at[i] = where[n][used[n]]
+		}
+		used[n]++
+	}
+	return at
+}
+
+// distinct numbers repeated names (id, id_2), for the formats where a name can stand only once.
+func distinct(names []string) []string {
+	taken := map[string]bool{}
+	for _, n := range names {
+		taken[n] = true
+	}
+	out, seen := make([]string, len(names)), map[string]bool{}
+	for i, n := range names {
+		out[i] = n
+		for k := 2; seen[n] && taken[out[i]]; k++ {
+			out[i] = fmt.Sprintf("%s_%d", n, k)
+		}
+		seen[n], taken[out[i]] = true, true
+	}
+	return out
 }
 
 // abort releases the gzip writer when an export fails part-way. The output is then incomplete (no gzip
@@ -313,6 +378,7 @@ type csvEnc struct {
 
 	noHead bool
 	null   string
+	num    []bool // exact numeric columns: they arrive as text and still take the decimal separator
 }
 
 // Neutralize defuses a spreadsheet formula for callers outside this package (the clipboard CSV).
@@ -369,7 +435,11 @@ func (e *csvEnc) write(cells []string) error {
 	return err
 }
 
-func (e *csvEnc) head(cols []string) error {
+func (e *csvEnc) head(cols, types []string) error {
+	e.num = make([]bool, len(types))
+	for i, t := range types {
+		e.num[i] = exactNumber(t)
+	}
 	if e.noHead {
 		return nil
 	}
@@ -394,11 +464,35 @@ func (e *csvEnc) row(vals []any) error {
 		} else {
 			cells[i] = db.FormatValue(v)
 		}
-		if _, ok := v.(float64); ok && e.c.Decimal != "" {
+		if e.c.Decimal != "" && e.decimal(i, v) {
 			cells[i] = strings.Replace(cells[i], ".", e.c.Decimal, 1)
 		}
 	}
 	return e.write(cells)
+}
+
+// decimal: the cell is a number, not text that looks like one.
+func (e *csvEnc) decimal(i int, v any) bool {
+	switch x := v.(type) {
+	case float64:
+		return true
+	case string:
+		if e.num[i] {
+			_, err := strconv.ParseFloat(x, 64) // a money value such as $1,234.50 stays as it is
+			return err == nil || errors.Is(err, strconv.ErrRange)
+		}
+	}
+	return false
+}
+
+// exactNumber: a lower-case type name of decimal numbers that drivers hand over as text.
+func exactNumber(typ string) bool {
+	for _, t := range []string{"numeric", "decimal", "number", "money"} {
+		if strings.Contains(typ, t) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *csvEnc) close() error { return nil }
@@ -419,8 +513,11 @@ type jsonEnc struct {
 	n    int
 }
 
-func (e *jsonEnc) head(cols []string) error {
-	e.cols = cols
+func (e *jsonEnc) head(cols, types []string) error {
+	e.cols, e.raw = distinct(cols), make([]bool, len(types))
+	for i, t := range types {
+		e.raw[i] = strings.Contains(t, "json")
+	}
 	_, err := io.WriteString(e.w, "[")
 	return err
 }
@@ -493,20 +590,64 @@ func jsonValue(v any) any {
 // ---- sql ----
 
 type sqlEnc struct {
-	w   io.Writer
-	d   db.Dialect
-	o   Options
-	ins string
-	seq []string // postgres, set by Table: serial/identity columns whose sequence is moved past the data
+	w     io.Writer
+	d     db.Dialect
+	o     Options
+	ins   string
+	end   string
+	types []string
+	seq   []string // postgres, set by Table: serial/identity columns whose sequence is moved past the data
+	keep  bool     // set by Table: the rows carry values of a column the server numbers itself
 }
 
-func (e *sqlEnc) head(cols []string) error {
+// columns is the list to export: want (empty = all) without the columns the server computes, which an INSERT
+// cannot set. It also notes the serial and identity columns.
+func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
+	computed := map[string]bool{}
+	var out []string
+	for _, c := range cols {
+		if c.Generated() || e.d.Name == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion") {
+			computed[c.Name] = true
+			continue
+		}
+		if len(want) == 0 || slices.Contains(want, c.Name) {
+			e.keep = e.keep || c.AlwaysIdentity()
+		}
+		if e.d.Name == "postgres" && (c.Extra == "serial" || strings.HasSuffix(c.Extra, "AS IDENTITY")) {
+			e.seq = append(e.seq, c.Name)
+		}
+		out = append(out, c.Name)
+	}
+	if len(computed) == 0 {
+		return want, nil
+	}
+	if len(want) > 0 {
+		out = slices.DeleteFunc(slices.Clone(want), func(n string) bool { return computed[n] })
+	}
+	if len(out) == 0 {
+		return nil, errors.New("only generated columns are selected, and an INSERT cannot set those: pick another column or format")
+	}
+	return out, nil
+}
+
+func (e *sqlEnc) head(cols, types []string) error {
+	e.types = types
 	q := make([]string, len(cols))
-	for i, c := range cols {
+	for i, c := range distinct(cols) {
 		q[i] = e.d.Quote(c)
 	}
 	t := e.d.QualifiedName(db.ObjRef{Schema: e.o.Schema, Name: e.o.Table})
-	e.ins = fmt.Sprintf("INSERT INTO %s (%s) VALUES (", t, strings.Join(q, ", "))
+	override := ""
+	e.ins, e.end = "", ");\n"
+	if e.keep {
+		switch e.d.Name {
+		case "postgres":
+			override = " OVERRIDING SYSTEM VALUE"
+		case "mssql": // no ; in between: the setting belongs to a connection, and one statement never changes it half way
+			e.ins, e.end = "SET IDENTITY_INSERT "+t+" ON ", ") SET IDENTITY_INSERT "+t+" OFF;\n"
+		}
+	}
+	e.ins += fmt.Sprintf("INSERT INTO %s (%s)%s VALUES (", t, strings.Join(q, ", "), override)
 	if e.o.Drop {
 		if _, err := fmt.Fprintf(e.w, "DROP TABLE IF EXISTS %s;\n", t); err != nil {
 			return err
@@ -524,20 +665,20 @@ func (e *sqlEnc) head(cols []string) error {
 func (e *sqlEnc) row(vals []any) error {
 	lits := make([]string, len(vals))
 	for i, v := range vals {
-		lits[i] = e.lit(v)
+		lits[i] = e.lit(v, e.types[i])
 	}
-	_, err := io.WriteString(e.w, e.ins+strings.Join(lits, ", ")+");\n")
+	_, err := io.WriteString(e.w, e.ins+strings.Join(lits, ", ")+e.end)
 	return err
 }
 
-// lit is Dialect.Literal (display-only) fixed up for binary, special floats and zoned times.
-func (e *sqlEnc) lit(v any) string {
+// lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
+// the column's type.
+func (e *sqlEnc) lit(v any, typ string) string {
 	switch x := v.(type) {
-	case []byte:
-		if e.d.BackslashEscapes {
-			return fmt.Sprintf("X'%x'", x)
+	case string:
+		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
+			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
-		return fmt.Sprintf("'\\x%x'", x)
 	case float64:
 		switch {
 		case math.IsNaN(x):
@@ -548,9 +689,31 @@ func (e *sqlEnc) lit(v any) string {
 			return "'-Infinity'"
 		}
 	case time.Time:
-		return "'" + x.Format(time.RFC3339Nano) + "'"
+		return "'" + x.Format(e.timeLayout(x, typ)) + "'"
 	}
 	return e.d.Literal(v)
+}
+
+// timeLayout is how the engine spells a time of a column of type typ. MySQL and ClickHouse refuse the T and Z of
+// RFC 3339, and SQLite keeps whatever text it is given, so there it has to be the usual one.
+func (e *sqlEnc) timeLayout(t time.Time, typ string) string {
+	digits := ".999999999"
+	switch e.d.Name {
+	case "mysql":
+		digits = ".999999"
+	case "sqlite":
+		if _, off := t.Zone(); off != 0 {
+			digits += "-07:00"
+		}
+	case "clickhouse":
+		typ = strings.TrimPrefix(typ, "nullable(")
+	default:
+		return time.RFC3339Nano
+	}
+	if typ == "date" || strings.HasPrefix(typ, "date)") || strings.HasPrefix(typ, "date32") {
+		return "2006-01-02"
+	}
+	return "2006-01-02 15:04:05" + digits
 }
 
 // close moves each serial/identity sequence past the inserted ids (like pg_dump), so the next insert works.
@@ -577,8 +740,12 @@ type xlsxEnc struct {
 	sw    *excelize.StreamWriter
 	name  string
 	sheet string
+	cols  []string
 	n     int
 }
+
+// xlsxMaxInt is the largest whole number Excel keeps exactly (15 digits); a longer one is written as text.
+const xlsxMaxInt = 999_999_999_999_999
 
 func (e *xlsxEnc) put(vals []any) error {
 	e.n++
@@ -592,7 +759,8 @@ func (e *xlsxEnc) put(vals []any) error {
 	return e.sw.SetRow(cell, vals)
 }
 
-func (e *xlsxEnc) head(cols []string) error {
+func (e *xlsxEnc) head(cols, _ []string) error {
+	e.cols = cols
 	e.sheet = "Sheet1"
 	if e.name != "" { // Excel caps sheet names at 31 chars
 		e.sheet = strings.Map(func(r rune) rune {
@@ -625,11 +793,24 @@ func (e *xlsxEnc) row(vals []any) error {
 	for i, v := range vals {
 		switch x := v.(type) {
 		case nil:
-		case int64, uint64, float64, bool, string:
+		case int64:
+			if out[i] = x; x > xlsxMaxInt || x < -xlsxMaxInt {
+				out[i] = strconv.FormatInt(x, 10)
+			}
+		case uint64:
+			if out[i] = x; x > xlsxMaxInt {
+				out[i] = strconv.FormatUint(x, 10)
+			}
+		case float64, bool, string:
 			out[i] = x
 		default:
 			if !db.IsNull(v) {
 				out[i] = db.FormatValue(v)
+			}
+		}
+		if s, ok := out[i].(string); ok && len(s) > excelize.TotalCellChars {
+			if n := len(utf16.Encode([]rune(s))); n > excelize.TotalCellChars { // excelize would cut it without a word
+				return fmt.Errorf("column %q of row %d has %d characters and an Excel cell holds at most %d: export as CSV or Parquet, or leave the column out", e.cols[i], e.n, n, excelize.TotalCellChars)
 			}
 		}
 	}

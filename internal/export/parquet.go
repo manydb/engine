@@ -43,7 +43,7 @@ const (
 	pqText
 )
 
-func (e *parquetEnc) head(cols []string) error {
+func (e *parquetEnc) head(cols, _ []string) error {
 	seen := map[string]bool{}
 	for _, c := range cols {
 		if seen[c] {

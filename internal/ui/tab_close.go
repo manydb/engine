@@ -5,8 +5,11 @@ package ui
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
+
+	"manydb/internal/db"
 )
 
 // removeOverlay takes o off the dialog stack wherever it is, and replays the results that waited behind it.
@@ -104,6 +107,53 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 		return
 	}
 	w.a.push(&confirmDlg{title: "Close " + t.Title() + " with unsaved changes?", lines: []string{"Pending edits in this tab will be lost."}, yes: "Close", danger: true, onYes: done})
+}
+
+// openTx names the workspace's tabs with an open transaction.
+func (w *Workspace) openTx() (names []string) {
+	for _, t := range w.tabs {
+		if q, ok := t.(*queryTab); ok && q.inTx {
+			names = append(names, q.name)
+		}
+	}
+	return names
+}
+
+// unsaved counts the tabs with pending edits; an open transaction alone is openTx's.
+func (w *Workspace) unsaved() (n int) {
+	for _, t := range w.tabs {
+		if q, ok := t.(*queryTab); ok && !q.unsaved() && !q.fileDirty() || !t.Dirty() {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func txLost(names []string) string {
+	return "Open transaction in " + strings.Join(names, ", ") + ": everything since BEGIN is rolled back. COMMIT first to keep it."
+}
+
+func editsLost(tabs int, conn string) string {
+	return "Pending edits in " + plural(tabs, "tab") + " of " + conn + " will be lost."
+}
+
+// dirtyTables counts the open tabs of refs that hold pending edits.
+func (w *Workspace) dirtyTables(refs ...db.ObjRef) (n int) {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok && slices.Contains(refs, tt.ref) && tt.Dirty() {
+			n++
+		}
+	}
+	return n
+}
+
+// lostNote is the warning a drop or truncate form shows when it takes unsaved edits with it.
+func (w *Workspace) lostNote(refs ...db.ObjRef) string {
+	if n := w.dirtyTables(refs...); n > 0 {
+		return "Pending edits in " + plural(n, "tab") + " will be lost. "
+	}
+	return ""
 }
 
 // askSave offers Save / Don't save / Cancel for a modified file tab; then runs after Save or Don't save.

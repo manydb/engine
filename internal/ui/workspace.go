@@ -350,7 +350,7 @@ func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
 		pw := w.o.Password
 		f := newForm(w.level.Label()+": enter the database password", []formField{
 			{Key: "pw", Label: "Password", Kind: fSecret},
-			{Key: "sql", Label: "", Kind: fLabel, Value: truncLines(lines, 3)},
+			{Key: "sql", Label: "", Kind: fLabel, Value: visible(truncLines(lines, 3))},
 		}, func(map[string]string) tea.Cmd { return run() })
 		f.validate = func(v map[string]string) error {
 			if v["pw"] != pw {
@@ -902,6 +902,12 @@ type reconnectedMsg struct {
 
 func (w *Workspace) disconnect() tea.Cmd {
 	lines := []string{"All of its tabs are closed."}
+	if names := w.openTx(); len(names) > 0 {
+		lines = append(lines, txLost(names))
+	}
+	if n := w.unsaved(); n > 0 {
+		lines = append(lines, editsLost(n, w.conn.Name))
+	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}

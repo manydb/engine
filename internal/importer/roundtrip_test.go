@@ -1,0 +1,197 @@
+package importer
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+	_ "manydb/internal/db/clickhouse"
+	_ "manydb/internal/db/duckdb"
+	_ "manydb/internal/db/mariadb"
+	_ "manydb/internal/db/mssql"
+	_ "manydb/internal/db/mysql"
+	_ "manydb/internal/db/postgres"
+	_ "manydb/internal/db/sqlite"
+	"manydb/internal/export"
+)
+
+// trip is a table with one column of every type that has a spelling of its own, and rows for it.
+type trip struct {
+	name, env, url string
+	ddl            string // T stands for the table
+	fill           []string
+	check          string // the values as the server itself describes them, for what a driver would smooth over
+}
+
+var trips = []trip{
+	{"sqlite", "", "",
+		`CREATE TABLE T (id INTEGER PRIMARY KEY, txt TEXT, bin BLOB, dt DATETIME, d DATE, n DECIMAL(10,2), f REAL, g TEXT GENERATED ALWAYS AS (txt || '!') STORED, v INTEGER AS (id * 2) VIRTUAL)`,
+		[]string{`INSERT INTO T (id,txt,bin,dt,d,n,f) VALUES (1, 'it''s \ é', X'00ff27', '2024-01-02 03:04:05', '2024-01-02', 1.5, -0.25), (2, NULL, NULL, NULL, NULL, NULL, NULL), (3, '', X'', '2024-01-02 03:04:05.123', '1999-12-31', 0, 1e300)`},
+		`SELECT id, typeof(bin), quote(bin), quote(dt || ''), quote(d || ''), g, v FROM T ORDER BY id`},
+	{"duckdb", "", "",
+		`CREATE TABLE T (id INTEGER PRIMARY KEY, txt VARCHAR, bin BLOB, ts TIMESTAMP, d DATE, n DECIMAL(10,2), f DOUBLE)`,
+		[]string{`INSERT INTO T VALUES (1, 'it''s \ é', from_hex('00ff27'), '2024-01-02 03:04:05.123456', '2024-01-02', -1.50, -0.25), (2, NULL, NULL, NULL, NULL, NULL, NULL)`},
+		`SELECT id, hex(bin), ts::VARCHAR, d::VARCHAR FROM T ORDER BY id`},
+	{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb",
+		`CREATE TABLE T (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, txt text, bin bytea, ts timestamp, tz timestamptz, d date, n numeric(10,2), f float8, ok bool, j json, a int[], g text GENERATED ALWAYS AS (upper(txt)) STORED)`,
+		[]string{`INSERT INTO T (txt,bin,ts,tz,d,n,f,ok,j,a) VALUES ('it''s \ é', '\x00ff27', '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05+05:30', '2024-01-02', -1.50, -0.25, true, '{"k": [1]}', '{1,NULL}')`, `INSERT INTO T (txt) VALUES (NULL)`, `INSERT INTO T (txt, bin) VALUES ('', '')`},
+		`SELECT id, encode(bin, 'hex'), ts::text, d::text, g FROM T ORDER BY id`},
+	{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb",
+		`CREATE TABLE T (id int AUTO_INCREMENT PRIMARY KEY, txt text, bin varbinary(9), bl blob, dt datetime(6), ts timestamp NULL, d date, t time, n decimal(10,2), f double, b bit(9), j json, y year, g varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED, v int AS (year(d)) VIRTUAL)`,
+		[]string{`INSERT INTO T (txt,bin,bl,dt,ts,d,t,n,f,b,j,y) VALUES ('it''s \\ é', X'00ff27', X'00ff27', '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05', '2024-01-02', '-12:30:00', -1.50, -0.25, b'101', '{"k": [1]}', 2024)`, `INSERT INTO T (txt) VALUES (NULL)`, `INSERT INTO T (txt, bin) VALUES ('', '')`},
+		`SELECT id, HEX(bin), HEX(bl), CAST(dt AS CHAR), CAST(ts AS CHAR), CAST(d AS CHAR), b + 0, g, v FROM T ORDER BY id`},
+	{"mariadb", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb",
+		`CREATE TABLE T (id int AUTO_INCREMENT PRIMARY KEY, txt text, bin varbinary(9), dt datetime(6), d date, n decimal(10,2), f double, u uuid, g varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED)`,
+		[]string{`INSERT INTO T (txt,bin,dt,d,n,f,u) VALUES ('it''s \\ é', X'00ff27', '2024-01-02 03:04:05.123456', '2024-01-02', -1.50, -0.25, '6f9619ff-8b86-d011-b42d-00c04fc964ff')`, `INSERT INTO T (txt) VALUES (NULL)`},
+		`SELECT id, HEX(bin), CAST(dt AS CHAR), CAST(d AS CHAR), g FROM T ORDER BY id`},
+	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
+		`CREATE TABLE T (id int IDENTITY(1,1) PRIMARY KEY, txt nvarchar(max), bin varbinary(9), dt datetime, dt2 datetime2, d date, dto datetimeoffset, n decimal(10,2), f float, b bit, g AS (upper(txt)), rv rowversion)`,
+		[]string{`INSERT INTO T (txt,bin,dt,dt2,d,dto,n,f,b) VALUES (N'it''s \ é 日本', 0x00ff27, '2024-01-02T03:04:05.123', '2024-01-02 03:04:05.1234567', '2024-01-02', '2024-01-02 03:04:05 +05:30', -1.50, -0.25, 1)`, `INSERT INTO T (txt) VALUES (NULL)`},
+		`SELECT id, CONVERT(varchar(40), bin, 1), CONVERT(varchar(40), dt, 126), CONVERT(varchar(40), dt2, 126), CONVERT(varchar(40), d, 126), CONVERT(varchar(40), dto, 126), g FROM T ORDER BY id`},
+	{"clickhouse", "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb",
+		`CREATE TABLE T (id Int64, txt String, dt DateTime, d64 DateTime64(3), d Date, n Decimal(10,2), f Float64, m UInt64 MATERIALIZED id * 2) ENGINE = MergeTree ORDER BY id`,
+		[]string{`INSERT INTO T (id,txt,dt,d64,d,n,f) VALUES (1, 'it''s \\ é', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123', '2024-01-02', -1.50, -0.25)`},
+		`SELECT id, txt, toString(dt), toString(d64), toString(d), m FROM T ORDER BY id`},
+}
+
+// each opens every engine's session with its table made and filled; the servers need MANYDB_INTEGRATION=1.
+func each(t *testing.T, run func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string)) {
+	for _, c := range trips {
+		t.Run(c.name, func(t *testing.T) {
+			conn := config.Connection{Driver: c.name, Database: filepath.Join(t.TempDir(), "t.db")}
+			if _, err := exec.LookPath("duckdb"); c.name == config.DuckDB && err != nil {
+				t.Skip("the duckdb command-line tool is not installed")
+			}
+			if c.url != "" {
+				if os.Getenv("MANYDB_INTEGRATION") != "1" {
+					t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
+				}
+				url := os.Getenv(c.env)
+				if url == "" {
+					url = c.url
+				}
+				var err error
+				if conn, err = config.ParseURL(url); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, err := db.Lookup(conn.Driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			s, err := d.Open(ctx, conn, nil)
+			if err != nil {
+				t.Skipf("%s: %v", c.name, err)
+			}
+			defer s.Close()
+			tbl := fmt.Sprintf("trip_%d", rand.IntN(1e9))
+			on := func(q string) string {
+				return strings.NewReplacer("TABLE T ", "TABLE "+tbl+" ", "INTO T ", "INTO "+tbl+" ", "FROM T ", "FROM "+tbl+" ").Replace(q)
+			}
+			defer s.Exec(context.Background(), "DROP TABLE "+tbl, 0)
+			for _, q := range append([]string{c.ddl}, c.fill...) {
+				query(t, s, on(q))
+			}
+			run(t, s, conn.Driver, db.ObjRef{Schema: s.CurrentSchema(), Name: tbl, Kind: db.KindTable}, c, on)
+		})
+	}
+}
+
+func query(t *testing.T, s db.Session, q string) *db.Result {
+	t.Helper()
+	res, err := s.Exec(context.Background(), q, 0)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return res
+}
+
+// content is the table as the driver reads it and as the server describes it.
+func content(t *testing.T, s db.Session, ref db.ObjRef, check string) string {
+	t.Helper()
+	res, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref, Sort: []db.Sort{{Column: "id"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, r := range res.Rows {
+		for i, v := range r {
+			if res.Columns[i].Name != "rv" { // a rowversion is new after every write
+				fmt.Fprintf(&b, "%s=%T:%s ", res.Columns[i].Name, v, db.FormatValue(v))
+			}
+		}
+		b.WriteString("\n")
+	}
+	for _, r := range query(t, s, check).Rows {
+		for _, v := range r {
+			b.WriteString(db.FormatValue(v) + "|")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// TestSQLRoundTrip: a table exported as SQL and imported again holds what it held.
+func TestSQLRoundTrip(t *testing.T) {
+	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
+		ctx := context.Background()
+		before := content(t, s, ref, on(c.check))
+		var b bytes.Buffer
+		if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: "sql", Dialect: s.Caps().Dialect}, &b, nil); err != nil {
+			t.Fatal(err)
+		}
+		query(t, s, on("DROP TABLE T "))
+		query(t, s, on(c.ddl))
+		// one statement a batch, so nothing may depend on the statement before it
+		if err := Run(ctx, s, strings.NewReader(b.String()), Options{Source: "sql", Driver: driver, Batch: 1}, nil); err != nil {
+			t.Fatalf("%v\n%s", err, b.String())
+		}
+		if after := content(t, s, ref, on(c.check)); after != before {
+			t.Errorf("before\n%s\nafter\n%s\nfile\n%s", before, after, b.String())
+		}
+	})
+}
+
+// TestEveryRowIsExported: tables without a unique key, or with columns the engine cannot sort by, keep all their
+// rows across the pages of an export (#63, #76).
+func TestEveryRowIsExported(t *testing.T) {
+	ddl := map[string][2]string{
+		"sqlite": {"CREATE TABLE T (id INTEGER, n INTEGER)", "INSERT INTO T WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3500) SELECT i / 1500, i FROM c"},
+		"postgres": {"CREATE TABLE T (id int, j json, x xml, p point, js json[])",
+			"INSERT INTO T SELECT 1, json_build_object('n', i), '<a/>', point(i, 1), ARRAY['1'::json] FROM generate_series(1, 3500) i"},
+		"clickhouse": {"CREATE TABLE T (id Int64, n Int64, m Map(String, Int64)) ENGINE = MergeTree ORDER BY id", "INSERT INTO T SELECT intDiv(number, 1500), number, map('n', number) FROM numbers(3500)"},
+		"mssql": {"CREATE TABLE T (id int, n int, x xml, t text)",
+			"WITH c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3500) INSERT INTO T SELECT 1, i, '<a/>', 'x' FROM c OPTION (MAXRECURSION 0)"},
+	}
+	each(t, func(t *testing.T, s db.Session, _ string, ref db.ObjRef, c trip, on func(string) string) {
+		q, ok := ddl[c.name]
+		if !ok {
+			t.Skip("nothing special about its keys")
+		}
+		query(t, s, on("DROP TABLE T "))
+		query(t, s, on(q[0]))
+		query(t, s, on(q[1]))
+		var b bytes.Buffer
+		if err := export.Table(context.Background(), s, ref, db.FilterSet{}, export.Options{Format: "csv", NoHeader: true, Dialect: s.Caps().Dialect}, &b, nil); err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for _, l := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+			seen[l] = true
+		}
+		if len(seen) != 3500 {
+			t.Errorf("%d different rows in the file, want 3500", len(seen))
+		}
+	})
+}

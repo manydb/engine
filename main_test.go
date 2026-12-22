@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"flag"
 	"manydb/internal/config"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -51,6 +53,24 @@ func TestCompletionScript(t *testing.T) {
 func TestVersionAndMan(t *testing.T) {
 	if versionString() == "" || !strings.HasPrefix(manPage, ".TH MANYDB") {
 		t.Fatalf("version %q, man %.20q", versionString(), manPage)
+	}
+}
+
+// Every flag that main.go defines has an entry in the man page.
+func TestManListsEveryFlag(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := regexp.MustCompile(`flag\.(?:Bool|String|Int|Duration)\("([^"]+)"`).FindAllStringSubmatch(string(src), -1)
+	if len(flags) < 20 {
+		t.Fatalf("only %d flags found in main.go: does the pattern still match?", len(flags))
+	}
+	for _, f := range flags {
+		entry := `(?m)^\.B \\-` + regexp.QuoteMeta(strings.ReplaceAll(f[1], "-", `\-`)) + `( |$)`
+		if !regexp.MustCompile(entry).MatchString(manPage) {
+			t.Errorf("man/manydb.1 has no entry for -%s", f[1])
+		}
 	}
 }
 

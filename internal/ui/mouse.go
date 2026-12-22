@@ -229,6 +229,7 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 			switch {
 			case gy == 0:
 				if col, edge := t.grid.HeaderAt(h.x - 2); col >= 0 && !edge {
+					t.grid.FinishEdit(true)
 					t.grid.col = col
 					w.focusSB = false
 					return w.a.run("column_menu")
@@ -237,6 +238,7 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 				return t.filterBarMenu()
 			case gy > 0:
 				if row, col, ok := t.grid.CellAt(h.x-2, gy); ok {
+					t.grid.FinishEdit(true)
 					t.grid.row, t.grid.col = row, col
 					t.grid.scroll()
 					return t.gridMenu()
@@ -290,7 +292,8 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		}
 		w.focusSB, w.focusDetail = false, false
 		g := t.grid
-		if gy == 0 { // the header: grab a column's edge to resize it, click a name to sort by it
+		g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
+		if gy == 0 {       // the header: grab a column's edge to resize it, click a name to sort by it
 			col, edge := g.HeaderAt(bx)
 			switch {
 			case col < 0:
