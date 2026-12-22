@@ -21,7 +21,7 @@ import (
 // gridMenu is right click on a data tab cell: menus.Grid.
 func (t *tableTab) gridMenu() tea.Cmd {
 	t.ws.focusSB, t.ws.focusDetail = false, false
-	t.ws.a.pushMenu("Cell menu", menus.Grid, menus.Env{Editable: t.grid.Editable}, func(it menus.Item) tea.Cmd { return t.ws.a.run(it.Action) })
+	t.ws.a.pushMenu("Cell menu", menus.Grid, menus.Env{Editable: t.grid.Editable, Caps: capsMap(t.ws.caps)}, func(it menus.Item) tea.Cmd { return t.ws.a.run(it.Action) })
 	return nil
 }
 
@@ -77,6 +77,11 @@ func capsMap(c db.Capabilities) map[string]bool {
 	}
 	out["QueryBuilder"] = querybuild.Supported(c.Dialect)
 	return out
+}
+
+// cannot answers an action the engine has no way to do; the menus do not offer it, a key still reaches it.
+func (w *Workspace) cannot(what string) tea.Cmd {
+	return w.a.say("manydb cannot %s on %s", what, engineName[w.conn.Driver])
 }
 
 // menuRows renders the items that hold in env; an item the terminal cannot do stays in the list, dimmed, with
@@ -454,6 +459,9 @@ func (s *sidebar) databaseMenu(name string) tea.Cmd {
 }
 
 func (s *sidebar) dropDatabase(name string) tea.Cmd {
+	if s.w.caps.NoDatabases {
+		return s.w.cannot("drop a " + s.w.caps.DatabaseNoun)
+	}
 	if name == s.w.sess.CurrentDatabase() {
 		return s.w.a.say("the open database cannot be dropped; open another one first")
 	}

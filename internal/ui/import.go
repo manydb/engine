@@ -23,6 +23,9 @@ func (w *Workspace) importAction() tea.Cmd {
 
 // importWizard is the import dialog aimed at ref (hasRef: it is a real target, not just a default).
 func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
+	if w.caps.NoEdit {
+		return w.cannot("import rows")
+	}
 	csv := func(v map[string]string) bool { return v["source"] == "csv" }
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }
 	f := newForm("Import data", []formField{

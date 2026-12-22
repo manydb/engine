@@ -6,6 +6,8 @@ package sqlfmt
 import (
 	"strings"
 	"unicode"
+
+	"manydb/internal/db"
 )
 
 type Options struct {
@@ -144,7 +146,7 @@ func lex(s, dialect string) []tok {
 			if c == '[' {
 				end = ']'
 			}
-			bs := my && end != ']' && end != '`'
+			bs := (my || dialect == "influxql") && end != ']' && end != '`'
 			if c == '\'' { // E'', X'', N'', B'', U&'' and _utf8'' stay one token
 				j := st
 				for j > 0 && isW(s[j-1]) {
@@ -437,7 +439,31 @@ func multiline(t []tok) bool {
 	return false
 }
 
-func Beautify(sql string, o Options) string { return format(sql, &o, o.Dialect) }
+func Beautify(sql string, o Options) string {
+	if verbatim(sql, o.Dialect) {
+		return sql
+	}
+	return format(sql, &o, o.Dialect)
+}
+
+// verbatim: text that is not SQL, where a moved blank changes the meaning: raw Elasticsearch requests and InfluxDB
+// line protocol.
+func verbatim(text, dialect string) bool {
+	if dialect != "elasticsearch" && dialect != "influxql" && dialect != "influxsql" {
+		return false
+	}
+	for _, st := range db.Split(dialect, text) {
+		if dialect == "elasticsearch" && db.IsESRequest(st.Text) || dialect != "elasticsearch" && !db.IsReadOnly(dialect, st.Text) {
+			return true
+		}
+	}
+	return false
+}
 
 // Uglify minifies sql; dialect is as in Options.Dialect.
-func Uglify(sql, dialect string) string { return format(sql, nil, dialect) }
+func Uglify(sql, dialect string) string {
+	if verbatim(sql, dialect) {
+		return sql
+	}
+	return format(sql, nil, dialect)
+}

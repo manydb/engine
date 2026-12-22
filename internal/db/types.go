@@ -43,13 +43,19 @@ type Capabilities struct {
 	Transactions   bool // Apply() is atomic
 	ProcessList    bool
 	Users          bool
-	Document       bool     // grid also offers Json/Tree views (MongoDB, Redis, DynamoDB)
+	Document       bool     // grid also offers Json/Tree views (MongoDB, Redis, DynamoDB, Elasticsearch)
 	Editor         string   // "sql" | "redis" | "mongo"
-	Dialect        string   // "postgres" | "mysql" | "clickhouse" | "redis" | "mongo" | "sqlite" | "duckdb" | "cql" | "partiql"
+	Dialect        string   // "postgres" | "mysql" | "clickhouse" | "redis" | "mongo" | "sqlite" | "duckdb" | "cql" | "partiql" | "athena" | "elasticsearch" | "influxql" | "influxsql"
 	DatabaseNoun   string   // "database" (SQL, Mongo) or "db index" (Redis)
 	Types          []string // column types offered by the structure editor / Set Value; empty = the PostgreSQL list
-	NoSubquery     bool     // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
-	Explain        string   // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
+	// What the menus and buttons must not offer, because the engine or its API has no way to do it.
+	NoEdit       bool   // rows are read only: no cell edits, no added, pasted, bulk updated or imported rows
+	NoDesign     bool   // no table designer: no new table, structure change, clone or rename
+	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
+	NoDrop       bool   // tables are not truncated or dropped from the sidebar
+	NoDatabases  bool   // databases are not created or dropped
+	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
+	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
 // ExplainMode is the key ExplainStatement and ExplainTree take: the Dialect unless the profile says otherwise.
@@ -181,6 +187,21 @@ type RowQuery struct {
 	AsStored bool
 }
 
+// RowID is a key cell that carries the version of the row it was read from, for an engine that makes a write conditional
+// on it (Elasticsearch). It reads and prints as ID. Rows returns it when RowQuery.AsStored is set.
+type RowID struct {
+	ID      string
+	Version any // the driver's own; comparable
+}
+
+func (r RowID) String() string { return r.ID }
+
+// TableResolver is implemented by sessions whose table names can stand for other tables.
+type TableResolver interface {
+	// OneTable says whether name is certainly one table, and that table's own name.
+	OneTable(ctx context.Context, name string) bool
+}
+
 // Seek is "rows whose Column is greater than After". Column is a single integer key.
 type Seek struct {
 	Column string
@@ -192,7 +213,7 @@ type Seek struct {
 // key-value engines.
 func CanSeek(dialect string) bool {
 	switch dialect {
-	case "postgres", "mysql", "sqlite", "duckdb", "clickhouse", "mssql", "oracle", "snowflake", "bigquery":
+	case "postgres", "mysql", "sqlite", "duckdb", "clickhouse", "mssql", "oracle", "snowflake", "bigquery", "athena":
 		return true
 	}
 	return false

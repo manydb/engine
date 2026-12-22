@@ -101,6 +101,10 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	if unique && len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
 		seekCol = sort[0].Column
 	}
+	pageSize := pageSize
+	if sess.Caps().Dialect == "athena" { // every page is a query of its own that scans, and bills, the whole table
+		pageSize = 100_000
+	}
 	var n int64
 	var seek *db.Seek
 	for {
@@ -143,6 +147,8 @@ var unsortable = map[string][]string{
 	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
 	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
 	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry"},
+	"athena":   {"map", "array", "struct", "uniontype"},
+	"influxql": {"tag", "float", "integer", "unsigned", "boolean", "string"}, // only time
 }
 
 // order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
@@ -154,6 +160,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 	dialect := sess.Caps().Dialect
 	for _, c := range cols {
 		typ, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(c.Type), "[]"), "(")
+		typ, _, _ = strings.Cut(typ, "<") // Athena: map<string,int>
 		switch {
 		case c.RowKey():
 			unique = true
@@ -683,8 +690,20 @@ func (e *sqlEnc) lit(v any, typ string) string {
 		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
 			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
+		if e.d.Name == "athena" { // Trino converts no text by itself
+			switch t, _, _ := strings.Cut(typ, "("); t {
+			case "decimal", "date", "timestamp":
+				return strings.ToUpper(t) + " " + e.d.Literal(x)
+			}
+		}
 	case float64:
 		switch {
+		case e.d.Name == "athena" && math.IsNaN(x):
+			return "nan()"
+		case e.d.Name == "athena" && math.IsInf(x, 1):
+			return "infinity()"
+		case e.d.Name == "athena" && math.IsInf(x, -1):
+			return "-infinity()"
 		case math.IsNaN(x):
 			return "'NaN'"
 		case math.IsInf(x, 1):

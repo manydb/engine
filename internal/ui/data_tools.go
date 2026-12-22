@@ -43,6 +43,9 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 	if w.caps.Editor != "sql" {
 		return w.a.say("schema diff is for SQL engines")
 	}
+	if w.caps.NoDesign {
+		return w.cannot("change tables")
+	}
 	others := []string{"this connection"}
 	for _, c := range w.a.d.Conns {
 		if c.Name != w.conn.Name && tools.SQLFamily(c.Driver) == tools.SQLFamily(w.conn.Driver) { // same dialect only
@@ -383,6 +386,9 @@ func (w *Workspace) confirmBulk(title string, stmts []db.Statement, apply func()
 
 // bulkUpdate is the bulk_update action on a filtered grid: one UPDATE for every row the filter matches.
 func (t *tableTab) bulkUpdate() tea.Cmd {
+	if t.ws.caps.NoEdit || t.ws.caps.NoBulkUpdate {
+		return t.ws.cannot("update rows in bulk")
+	}
 	applied := t.applied()
 	if len(applied.Active()) == 0 {
 		return t.ws.a.fail(fmt.Errorf("filter the rows first: a bulk update changes every row the filter matches"))
@@ -459,6 +465,9 @@ func parseAssignments(s string) ([]db.KeyVal, error) {
 
 // fakeRows inserts n generated rows into a table (the same seed gives the same rows).
 func (w *Workspace) fakeRows() tea.Cmd {
+	if w.caps.NoEdit {
+		return w.cannot("add rows")
+	}
 	names, refs := w.tableChoices()
 	if len(names) == 0 {
 		return w.a.say("no tables to fill")

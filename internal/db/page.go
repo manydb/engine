@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strconv"
 )
 
 // Pinner is implemented by sessions that can lend one dedicated connection. Every Exec on the returned
@@ -53,4 +54,33 @@ func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 		return fmt.Sprintf("SELECT * FROM (%s\n) %s%s%s", body, as, d.Quote("manydb_page"), d.Page(limit, offset, false)), true
 	}
 	return fmt.Sprintf("SELECT * FROM (%s\n) %s%s LIMIT %d OFFSET %d", body, as, d.Quote("manydb_page"), limit, offset), true
+}
+
+// LimitStatement adds LIMIT n to a plain read-only SELECT or WITH that has no row limit of its own, for APIs that send
+// every row of a result at once. ok is false (and the statement must run as it is) for anything else.
+func LimitStatement(dialect, stmt string, n int) (string, bool) {
+	if n <= 0 || !IsReadOnly(dialect, stmt) {
+		return stmt, false
+	}
+	up := upper(scan(dialect, stmt))
+	if len(up) == 0 || up[0] != "SELECT" && up[0] != "WITH" {
+		return stmt, false
+	}
+	for depth, i := 0, 0; i < len(up); i++ {
+		switch {
+		case up[i] == "(":
+			depth++
+		case up[i] == ")":
+			depth--
+		case depth == 0 && (up[i] == "LIMIT" || up[i] == "OFFSET" || up[i] == "FETCH" || up[i] == "FOR"):
+			return stmt, false
+		case dialect == "influxql" && depth == 0 && (up[i] == "SLIMIT" || up[i] == "SOFFSET" || up[i] == "TZ"): // LIMIT goes before them
+			return stmt, false
+		}
+	}
+	parts := Split(dialect, stmt)
+	if len(parts) != 1 {
+		return stmt, false
+	}
+	return parts[0].Text + "\nLIMIT " + strconv.Itoa(n), true // on its own line: the statement may end in a comment
 }

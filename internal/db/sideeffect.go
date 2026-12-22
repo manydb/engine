@@ -170,6 +170,7 @@ var escapesRe = map[string]*regexp.Regexp{
 	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config)\s*\(`),
 	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(`),
 	"mssql":    regexp.MustCompile(`(?i)\b(openquery|openrowset)\s*\(`),
+	"athena":   regexp.MustCompile(`(?i)\b(system\s*\.\s*query)\s*\(`), // sends its text to the database behind a federated catalog
 }
 
 // EscapesReadOnly returns the function in stmt that a read_only connection must refuse by name, because the server's

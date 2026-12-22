@@ -12,9 +12,17 @@ import "strings"
 // the columns of every table.
 func ResultSources(dialect, stmt string, names []string) [][]string {
 	out := make([][]string, len(names))
+	if dialect == "influxql" {
+		stmt = influxPlain(stmt)
+	}
 	toks, ok := lexQuery(stmt, dialect, dialect == "mssql")
+	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
+		toks = fieldPaths(toks)
+	}
 	aliases := map[string][]string{}
-	if ok {
+	if dialect == "influxql" {
+		influxSources(toks, ok, names, out, aliases)
+	} else if ok {
 		collectAliases(toks, aliases)
 		positions(toks, out)
 	}
@@ -212,4 +220,141 @@ func onlySubquery(toks []sqlTok, from int) []sqlTok {
 		return nil
 	}
 	return toks[from+2 : end]
+}
+
+// fieldPaths makes every part of a.b.c a mention of its own, by dropping the dots: a may be a masked object and b a
+// field of it, or b a sub-field that holds the same text (Elasticsearch's email.keyword). A table alias called like a
+// masked column hides too much then, which is the safe side.
+func fieldPaths(toks []sqlTok) []sqlTok {
+	out := make([]sqlTok, 0, len(toks))
+	for i, t := range toks {
+		if t.is(".") && i > 0 && i+1 < len(toks) && toks[i-1].ident() && toks[i+1].ident() {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// influxPlain rewrites what lexQuery cannot read of InfluxQL: a backslash escapes a quote there, and a regular
+// expression may stand for the fields it matches, like *.
+func influxPlain(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\'' || c == '"':
+			b.WriteByte(c)
+			for i++; i < len(s) && s[i] != c; i++ {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+				}
+				if s[i] == c {
+					b.WriteByte(c)
+				}
+				b.WriteByte(s[i])
+			}
+			if i < len(s) {
+				b.WriteByte(c)
+			}
+		case c == '-' && strings.HasPrefix(s[i:], "--"):
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			b.WriteByte('\n')
+		case c == '/' && strings.HasPrefix(s[i:], "/*"):
+			n := strings.Index(s[i+2:], "*/")
+			if n < 0 {
+				return b.String()
+			}
+			i += n + 3
+			b.WriteByte(' ')
+		case c == '/':
+			before := strings.TrimRight(b.String(), " \t\r\n")
+			end := influxRegexEnd(s, i)
+			if end == 0 && (strings.HasSuffix(before, "(") || strings.HasSuffix(before, ",") || strings.EqualFold(before[max(0, len(before)-6):], "select")) {
+				for end = i + 1; end < len(s) && s[end] != '/'; end++ {
+					if s[end] == '\\' {
+						end++
+					}
+				}
+				end = min(end+1, len(s))
+			}
+			if end == 0 {
+				b.WriteByte(c)
+				continue
+			}
+			b.WriteString("*")
+			i = end - 1
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// influxSources is collectAliases and positions for InfluxQL. Its results start with the tags of GROUP BY and the time,
+// so the select list is matched from the end. It names a column itself where no alias does: mean, mean_1, temp_n for
+// temp * n, and mean_temp for MEAN(*).
+func influxSources(toks []sqlTok, ok bool, names []string, out [][]string, aliases map[string][]string) {
+	used := map[string]bool{}
+	for _, t := range toks {
+		if t.ident() {
+			used[strings.ToLower(t.s)] = true
+		}
+	}
+	if !ok { // it cannot be read, so every column may hold every name in it
+		for i, n := range names {
+			if n != "time" {
+				for u := range used {
+					out[i] = append(out[i], u)
+				}
+			}
+		}
+		return
+	}
+	collectAliases(toks, aliases)
+	var all []string
+	each, star := false, false // MEAN(*): a column for each field; *: the fields themselves
+	selects := 0
+	for i, t := range toks {
+		if !t.is("select") {
+			continue
+		}
+		items, _ := listItems(toks, i+1)
+		var values [][]sqlTok
+		for _, it := range items {
+			all = append(all, mentions(it)...)
+			for k, x := range it {
+				if x.is("*") && k > 0 && it[k-1].is("(") {
+					each = true
+				}
+			}
+			star = star || len(it) > 0 && it[0].is("*")
+			if len(it) != 1 || !strings.EqualFold(it[0].s, "time") {
+				values = append(values, it)
+			}
+		}
+		if selects++; selects == 1 && len(values) <= len(out) {
+			place(values, out[len(out)-len(values):])
+		}
+	}
+	for i, n := range names {
+		low := strings.ToLower(n)
+		if low == "time" || used[low] {
+			continue
+		}
+		if base := strings.TrimRight(low, "0123456789"); base != low && strings.HasSuffix(base, "_") {
+			out[i] = append(out[i], aliases[strings.TrimSuffix(base, "_")]...)
+		}
+		if !star || selects > 1 {
+			out[i] = append(out[i], all...)
+		}
+		if each {
+			for k, c := range n {
+				if c == '_' {
+					out[i] = append(out[i], n[k+1:])
+				}
+			}
+		}
+	}
 }

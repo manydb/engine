@@ -394,6 +394,9 @@ func (g *gen) condition(f Filter) (string, error) {
 	}
 	d.Param = func(n int) string {
 		if s, ok := args[n-1].(string); ok && ordinary(f.Op) {
+			if g.d.Name == "athena" { // it converts no text: a date is only compared with DATE '...'
+				return db.AthenaLiteral(typ, s)
+			}
 			return g.d.Literal(typed(s, typ))
 		}
 		return g.d.Literal(args[n-1])

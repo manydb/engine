@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func quote(ident string) string { return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"` }
@@ -468,28 +469,7 @@ func (l *scanner) json(into any) error {
 	return l.end()
 }
 
-// stripLead removes leading whitespace and comments and a trailing semicolon.
-func stripLead(stmt string) string {
-	s := strings.TrimSpace(stmt)
-	for {
-		switch {
-		case strings.HasPrefix(s, "--"):
-			i := strings.IndexByte(s, '\n')
-			if i < 0 {
-				return ""
-			}
-			s = strings.TrimSpace(s[i:])
-		case strings.HasPrefix(s, "/*"):
-			i := strings.Index(s, "*/")
-			if i < 0 {
-				return ""
-			}
-			s = strings.TrimSpace(s[i+2:])
-		default:
-			return strings.TrimSpace(strings.TrimSuffix(s, ";"))
-		}
-	}
-}
+var stripLead = sqlbase.StripLead
 
 const adminUsage = `want CREATE TABLE "t" {json} | CREATE TABLE "t" LIKE "src" [WITH DATA] | DROP TABLE "t" | TRUNCATE TABLE "t" | ALTER TABLE "t" ADD INDEX {json} | ALTER TABLE "t" DROP INDEX "i"`
 

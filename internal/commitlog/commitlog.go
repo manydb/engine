@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"manydb/internal/db"
-	"manydb/internal/guard"
 	"manydb/internal/store"
 )
 
@@ -243,7 +242,7 @@ func pkOf(row *Row) (names []string) {
 
 // set stores a cell, unless the connection's mask hides it: the placeholder must not pass for data.
 func (row *Row) set(m map[string]value, col string, v any) {
-	if v == guard.Masked {
+	if db.HoldsMasked(v) {
 		if !slices.Contains(row.Masked, col) {
 			row.Masked = append(row.Masked, col)
 			slices.Sort(row.Masked)
@@ -269,7 +268,7 @@ func isKey(pk []string, key []db.KeyVal) bool {
 		return false
 	}
 	for _, kv := range key {
-		if !slices.Contains(pk, kv.Col) || db.IsNull(kv.Val) || kv.Val == db.Default || kv.Val == guard.Masked {
+		if !slices.Contains(pk, kv.Col) || db.IsNull(kv.Val) || kv.Val == db.Default || db.HoldsMasked(kv.Val) {
 			return false
 		}
 		if _, ok := kv.Val.(db.Expr); ok {

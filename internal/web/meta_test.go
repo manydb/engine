@@ -71,7 +71,7 @@ func TestMetaExtrasAndSessionInfo(t *testing.T) {
 		}
 	}
 	for _, d := range m["drivers"].([]any) {
-		if d == "cockroach" || d == "d1" {
+		if d == "cockroach" {
 			t.Errorf("removed driver %v still listed", d)
 		}
 	}

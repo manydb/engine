@@ -14,6 +14,18 @@ func TestHolds(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("view menu:\n got %q\nwant %q", got, want)
 	}
+	none := map[string]bool{"NoEdit": true, "NoDesign": true, "NoDrop": true, "NoDatabases": true, "NoBulkUpdate": true}
+	if got := Labels(SidebarNew, Env{Caps: none}); !reflect.DeepEqual(got, []string{"New item group…"}) {
+		t.Errorf("an engine that can only be read still offers %q", got)
+	}
+	if got := Labels(Database, Env{Kind: "database", Caps: none}); !reflect.DeepEqual(got, []string{"Open in current tab", "Open in new workspace", "Copy database name"}) {
+		t.Errorf("an engine that can only be read still offers %q", got)
+	}
+	for _, it := range Filter(Grid, Env{Editable: true, Caps: none}) {
+		if it.Action == "add_row" || it.Action == "bulk_update" || it.Action == "import" || it.Action == "delete_rows" {
+			t.Errorf("a read-only grid offers %s", it.Label)
+		}
+	}
 	for _, l := range Labels(SidebarObject, Env{Kind: "table"}) { // Triggers… needs cap:Triggers
 		if l == "Triggers…" {
 			t.Fatal("Triggers shown without the capability")

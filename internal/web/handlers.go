@@ -19,7 +19,7 @@ import (
 	"manydb/internal/store"
 )
 
-var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql"}
+var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql", "athena", "elasticsearch", "influxql", "influxsql"}
 
 // ---- meta and connections ---------------------------------------------------------
 
@@ -525,7 +525,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.conn.ReadOnly && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, res: res})
 	}

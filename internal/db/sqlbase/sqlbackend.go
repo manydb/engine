@@ -127,6 +127,29 @@ func FirstWord(stmt string) string {
 	return strings.ToUpper(s[:end])
 }
 
+// StripLead removes leading whitespace and comments and a trailing semicolon.
+func StripLead(stmt string) string {
+	s := strings.TrimSpace(stmt)
+	for {
+		switch {
+		case strings.HasPrefix(s, "--"):
+			i := strings.IndexByte(s, '\n')
+			if i < 0 {
+				return ""
+			}
+			s = strings.TrimSpace(s[i:])
+		case strings.HasPrefix(s, "/*"):
+			i := strings.Index(s, "*/")
+			if i < 0 {
+				return ""
+			}
+			s = strings.TrimSpace(s[i+2:])
+		default:
+			return strings.TrimSpace(strings.TrimSuffix(s, ";"))
+		}
+	}
+}
+
 // RowStatement is the default ReturnsRows: the first keyword, or a RETURNING / OUTPUT clause.
 func RowStatement(dialect, stmt string) bool {
 	return rowWords[FirstWord(stmt)] || db.ReturnsRows(dialect, stmt)

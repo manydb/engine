@@ -63,7 +63,7 @@ func (t *queryTab) makeEditable(idx int) tea.Cmd {
 		return nil
 	}
 	schema, table, ok := editableTable(rv.stmt, t.ws.caps.Dialect)
-	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" {
+	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" || t.ws.caps.NoEdit {
 		return nil
 	}
 	var ref *db.ObjRef

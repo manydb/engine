@@ -19,7 +19,7 @@ func bare(s string) string {
 	}, s)
 }
 
-var fuzzDialects = []string{"postgres", "mysql", "clickhouse", "mongo", "redis", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery"}
+var fuzzDialects = []string{"postgres", "mysql", "clickhouse", "mongo", "redis", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "athena", "elasticsearch", "influxql", "influxsql"}
 
 // bareFor is bare for a dialect: a line holding only the batch terminator (/ on Oracle, GO on SQL Server) is a
 // terminator too, not code.
