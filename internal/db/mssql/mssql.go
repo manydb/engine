@@ -209,7 +209,8 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql"}
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql",
+	Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
 // countsRows: SET NOCOUNT ON hides the count, and an INSTEAD OF trigger may do something else with the row.
 func countsRows(ctx context.Context, q sqlbase.Queryer, ref db.ObjRef) (bool, error) {
