@@ -349,7 +349,7 @@ func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
 		pw := w.o.Password
 		f := newForm(w.level.Label()+": enter the database password", []formField{
 			{Key: "pw", Label: "Password", Kind: fSecret},
-			{Key: "sql", Label: "", Kind: fLabel, Value: truncLines(lines, 3)},
+			{Key: "sql", Label: "", Kind: fLabel, Value: visible(truncLines(lines, 3))},
 		}, func(map[string]string) tea.Cmd { return run() })
 		f.validate = func(v map[string]string) error {
 			if v["pw"] != pw {
