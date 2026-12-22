@@ -149,6 +149,7 @@ type session struct {
 
 	mu      sync.RWMutex
 	pool    *pool
+	held    *conn // runs every statement when set (see script)
 	dbName  string
 	schema  string
 	version string
@@ -227,11 +228,17 @@ func (s *session) p() *pool {
 }
 
 func (s *session) use(ctx context.Context, f func(*conn) error) error {
+	if s.held != nil {
+		return ctxErr(ctx, f(s.held))
+	}
 	return usePool(ctx, s.p(), f)
 }
 
 func usePool(ctx context.Context, p *pool, f func(*conn) error) error {
-	err := p.use(ctx, f)
+	return ctxErr(ctx, p.use(ctx, f))
+}
+
+func ctxErr(ctx context.Context, err error) error {
 	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
 		err = fmt.Errorf("%w: %v", ctx.Err(), err) // pgx may report the server's "canceling statement" instead
 	}

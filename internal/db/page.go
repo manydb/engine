@@ -12,15 +12,6 @@ type Pinner interface {
 	Pin(ctx context.Context) (Session, error)
 }
 
-type scriptKey struct{}
-
-// ForScript asks Pin for a connection that runs a whole script, such as a SQL dump, and not the statements of a user
-// who may have a transaction open there: Apply then takes structure changes too, and commits each batch.
-func ForScript(ctx context.Context) context.Context { return context.WithValue(ctx, scriptKey{}, true) }
-
-// IsForScript is for the drivers' Pin.
-func IsForScript(ctx context.Context) bool { return ctx.Value(scriptKey{}) != nil }
-
 // PageStatement wraps a plain read-only SELECT/WITH so one page can be fetched without re-running a
 // doubled LIMIT: SELECT * FROM (<stmt>) AS manydb_page LIMIT n OFFSET m. It reports false for anything
 // else (several statements, a LIMIT/OFFSET/FETCH/INTO/FOR or top-level ORDER BY present, other verbs, unknown dialect);
