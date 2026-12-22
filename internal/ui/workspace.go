@@ -16,6 +16,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/keymap"
+	"manydb/internal/querybuild"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
 )
@@ -273,7 +274,7 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
 			qd.drop()
 			for _, t := range w.tabs {
-				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == qd.batch {
+				if q := queryOf(t); q != nil && q.ID() == m.tab && q.batch == qd.batch {
 					return q.Cancel()
 				}
 			}
@@ -281,7 +282,7 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 		if pd, ok := m.msg.(pageDoneMsg); ok {
 			pd.drop()
 			for _, t := range w.tabs {
-				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == pd.batch {
+				if q := queryOf(t); q != nil && q.ID() == m.tab && q.batch == pd.batch {
 					return q.Cancel()
 				}
 			}
@@ -691,7 +692,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 	}
 	switch name { // the console pane is below the tabs: focus_down reaches it, the other focus moves leave it
 	case "focus_down":
-		if q, ok := w.tab().(*queryTab); w.showConsole && !w.focusConsole && !(ok && len(q.res) > 0 && !q.hideResults && !q.focusResults && !w.focusSB) {
+		if q := queryOf(w.tab()); w.showConsole && !w.focusConsole && !(q != nil && len(q.res) > 0 && !q.hideResults && !q.focusResults && !w.focusSB) {
 			w.focusConsole, w.focusSB, w.focusDetail = true, false, false
 			return nil
 		}
@@ -720,6 +721,8 @@ func (w *Workspace) action(name string) tea.Cmd {
 	switch name {
 	case "new_query_tab":
 		return w.newQueryTab("")
+	case "query_builder":
+		return w.openBuilder(nil)
 	case "new_tab":
 		if w.a.d.Cfg.General.NewTabOpens == "empty" { // as on the web: the sidebar's search opens
 			w.showSB, w.focusSB, w.sb.searching = true, true, true
@@ -1081,6 +1084,9 @@ func (w *Workspace) openAnything() tea.Cmd {
 	} {
 		all = append(all, pickItem{Label: f.label, Detail: "feature", Value: target{kind: "action", name: f.act}})
 	}
+	if querybuild.Supported(w.caps.Dialect) {
+		all = append(all, pickItem{Label: "Query builder", Detail: "feature", Value: target{kind: "action", name: "query_builder"}})
+	}
 	for _, n := range pluginNames() {
 		all = append(all, pickItem{Label: n, Detail: "plugin", Value: target{kind: "plugin", name: n}})
 	}
@@ -1342,6 +1348,9 @@ func (w *Workspace) tabLabels(g int) []tabLabel {
 		icon := "▦"
 		if _, ok := t.(*queryTab); ok {
 			icon = "≡"
+		}
+		if _, ok := t.(*builderTab); ok {
+			icon = "⧉"
 		}
 		if tt, ok := t.(*tableTab); ok { // a view gets the sidebar's view icon (T-P3-14)
 			icon = objIcon(tt.ref.Kind)

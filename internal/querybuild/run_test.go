@@ -1,0 +1,165 @@
+package querybuild
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+	_ "manydb/internal/db/mysql"
+	_ "manydb/internal/db/postgres"
+	_ "manydb/internal/db/sqlite"
+)
+
+func TestRunSQLite(t *testing.T) {
+	runOn(t, config.Connection{Name: "b", Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "b.db")})
+}
+
+func TestRunServers(t *testing.T) {
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
+	}
+	for env, url := range map[string]string{"MANYDB_TEST_URL_POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "MANYDB_TEST_URL_MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb"} {
+		t.Run(env, func(t *testing.T) {
+			if u := os.Getenv(env); u != "" {
+				url = u
+			}
+			c, err := config.ParseURL(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runOn(t, c)
+		})
+	}
+}
+
+// runOn builds queries over real tables, with the joins the database's own foreign keys suggest, and compares rows.
+func runOn(t *testing.T, c config.Connection) {
+	ctx := context.Background()
+	drv, err := db.Lookup(c.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := drv.Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop := func() {
+		for _, n := range []string{"qb_bills", "qb_people", "qb_orgs"} {
+			s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0)
+		}
+	}
+	t.Cleanup(func() { drop(); s.Close() })
+	drop()
+	for _, stmt := range []string{
+		"CREATE TABLE qb_orgs (region varchar(10) NOT NULL, nr int NOT NULL, title varchar(40), PRIMARY KEY (region, nr))",
+		"CREATE TABLE qb_people (id int PRIMARY KEY, name varchar(40), boss int, region varchar(10), org int, FOREIGN KEY (boss) REFERENCES qb_people (id), FOREIGN KEY (region, org) REFERENCES qb_orgs (region, nr))",
+		"CREATE TABLE qb_bills (id int PRIMARY KEY, person int, total decimal(10,2), status varchar(20), FOREIGN KEY (person) REFERENCES qb_people (id))",
+		`INSERT INTO qb_orgs VALUES ('eu', 1, 'North'), ('us', 1, 'West')`,
+		`INSERT INTO qb_people VALUES (1, 'Ann', NULL, 'eu', 1), (2, 'Bob O''Neil', 1, 'us', 1), (3, '100%', 1, NULL, NULL)`,
+		`INSERT INTO qb_bills VALUES (1, 1, 5, 'paid'), (2, 1, 100, 'new'), (3, 2, 9, 'paid')`,
+	} {
+		if _, err := s.Exec(ctx, stmt, 0); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	dialect := s.Caps().Dialect
+	info := func(ref db.ObjRef) Info {
+		cols, err := s.Columns(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fks, err := s.ForeignKeys(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Info{cols, fks}
+	}
+	people, bills, orgs := "qb_people", "qb_bills", "qb_orgs"
+	col := func(t, n string) Column { return Column{Table: t, Name: n} }
+	for _, tc := range []struct {
+		name   string
+		tables []string
+		f      func(*Query)
+		want   string // rows split by |, values by comma
+	}{
+		{"inner join", []string{people, bills}, func(q *Query) {
+			q.Columns, q.Sort = []Column{col(people, "name"), col(bills, "id")}, []Sort{{Table: bills, Name: "id", Desc: true}}
+		}, "Bob O'Neil,3|Ann,2|Ann,1"},
+		{"left join from the other side", []string{people, bills}, func(q *Query) {
+			q.Tables[1].Join = "left"
+			q.Columns = []Column{col(people, "name")}
+			q.Groups = []Group{{Filters: []Filter{{Table: bills, Name: "id", Op: "IS NULL"}}}}
+		}, "100%"},
+		{"right join", []string{bills, people}, func(q *Query) {
+			q.Tables[1].Join = "right"
+			q.Columns = []Column{col(people, "id"), {Table: bills, Name: "id", Agg: "count"}}
+			q.Sort = []Sort{{Table: people, Name: "id"}}
+		}, "1,2|2,1|3,0"},
+		{"composite key", []string{people, orgs}, func(q *Query) {
+			q.Columns, q.Sort = []Column{col(people, "id"), col(orgs, "title")}, []Sort{{Table: people, Name: "id"}}
+		}, "1,North|2,West"},
+		{"self join", []string{people, people}, func(q *Query) {
+			q.Columns = []Column{col(people, "name"), col(people+"_2", "name")}
+			q.Sort = []Sort{{Table: people + "_2", Name: "id"}}
+		}, "Ann,Bob O'Neil|Ann,100%"},
+		{"sum compares as a number", []string{people, bills}, func(q *Query) { // 105 > 9 is false as text
+			q.Columns = []Column{col(people, "name"), {Table: bills, Name: "*", Agg: "count"}}
+			q.Groups = []Group{{Filters: []Filter{{Table: bills, Name: "total", Agg: "sum", Op: ">", Value: "9"}, {Table: bills, Name: "total", Agg: "max", Op: ">", Value: "9"}}}}
+		}, "Ann,2"},
+		{"OR group and an AND group", []string{bills}, func(q *Query) {
+			q.Columns, q.Sort = []Column{col(bills, "id")}, []Sort{{Table: bills, Name: "id"}}
+			q.Groups = []Group{{Or: true, Filters: []Filter{{Table: bills, Name: "id", Op: "=", Value: "1"}, {Table: bills, Name: "id", Op: "=", Value: "2"}}}, {Filters: []Filter{{Table: bills, Name: "status", Op: "=", Value: "paid"}}}}
+		}, "1"},
+		{"values are text, not SQL", []string{people}, func(q *Query) {
+			q.Or = true
+			q.Columns, q.Sort = []Column{col(people, "id")}, []Sort{{Table: people, Name: "id"}}
+			q.Groups = []Group{{Filters: []Filter{{Table: people, Name: "name", Op: "=", Value: "x' OR '1'='1"}}}, {Filters: []Filter{{Table: people, Name: "name", Op: "=", Value: "Bob O'Neil"}}}, {Filters: []Filter{{Table: people, Name: "name", Op: "Has suffix", Value: "0%"}}}}
+		}, "2|3"},
+		{"distinct with a limit", []string{bills}, func(q *Query) {
+			q.Distinct, q.Limit = true, 1
+			q.Columns, q.Sort = []Column{col(bills, "status")}, []Sort{{Table: bills, Name: "status", Desc: true}}
+		}, "paid"},
+		{"cross join", []string{orgs, bills}, func(q *Query) { q.Columns = []Column{{Table: bills, Name: "*", Agg: "count"}} }, "6"},
+	} {
+		var q Query
+		for _, n := range tc.tables {
+			q = Add(q, db.ObjRef{Name: n, Kind: db.KindTable}, info)
+		}
+		tc.f(&q)
+		text, _, err := SQL(dialect, q, TypesOf(q, info))
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		r, err := s.Exec(ctx, text, 100)
+		if err != nil {
+			t.Errorf("%s: %v\n%s", tc.name, err, text)
+			continue
+		}
+		var rows []string
+		for _, row := range r.Rows {
+			var vals []string
+			for _, v := range row {
+				vals = append(vals, fmt.Sprint(v))
+			}
+			rows = append(rows, strings.Join(vals, ","))
+		}
+		if got := strings.Join(rows, "|"); got != tc.want {
+			t.Errorf("%s: %s, want %s\n%s", tc.name, got, tc.want, text)
+		}
+	}
+	if dialect != "mysql" { // people without an organisation and organisations without people
+		q := Add(Add(Query{}, db.ObjRef{Name: bills}, info), db.ObjRef{Name: people}, info)
+		q.Tables[1].Join = "full"
+		q.Columns = []Column{{Table: people, Name: "*", Agg: "count"}}
+		text, _, _ := SQL(dialect, q, nil)
+		if r, err := s.Exec(ctx, text, 10); err != nil || fmt.Sprint(r.Rows[0][0]) != "4" {
+			t.Errorf("full join: %v %v", r, err)
+		}
+	}
+}

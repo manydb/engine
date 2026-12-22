@@ -505,6 +505,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/boards/run", s.api(s.withSession(s.boardRun)))
 	m.HandleFunc("POST "+sp+"/boards/panel", s.api(s.withSession(s.boardPanel)))
 	m.HandleFunc("POST "+sp+"/filters/sql", s.api(s.withSession(s.filtersSQL)))
+	m.HandleFunc("POST "+sp+"/builder/tables", s.api(s.withSession(s.builderTables)))
+	m.HandleFunc("POST "+sp+"/builder/sql", s.api(s.withSession(s.builderSQL)))
 	m.HandleFunc("POST "+sp+"/color", s.api(s.withSession(s.setColor)))
 	m.HandleFunc("POST "+sp+"/plugins/run", s.api(s.withSession(holdsDatabase(s.pluginRun))))
 	m.HandleFunc("POST "+sp+"/assistant", s.api(s.withSession(s.assistant)))
