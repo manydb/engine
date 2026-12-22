@@ -534,7 +534,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: db.EditedValue(r.Cur[c], nil, g.Cols[c].Type)})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
 			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set})
@@ -544,7 +544,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: db.EditedValue(r.Cur[c], r.Orig[c], g.Cols[c].Type)})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
 			updates = append(updates, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
@@ -552,6 +552,34 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 	}
 	// deletes first, inserts last: a key freed by a delete or update can be reused by an insert
 	return append(append(deletes, updates...), inserts...)
+}
+
+// edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
+func (g *Grid) edited(r *gridRow, c int) any {
+	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type)
+	if err != nil {
+		return r.Cur[c]
+	}
+	return v
+}
+
+// BadCell is why a changed cell cannot be sent as it is typed.
+func (g *Grid) BadCell() error {
+	for i, r := range g.Rows {
+		for c := range r.Dirty {
+			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
+				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *gridRow) orig(c int) any {
+	if c < len(r.Orig) {
+		return r.Orig[c]
+	}
+	return nil // a new row
 }
 
 func (g *Grid) DiscardPending() {

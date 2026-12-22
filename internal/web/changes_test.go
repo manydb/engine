@@ -45,6 +45,13 @@ func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var half editReq
+	if err := json.Unmarshal([]byte(`{"updates":[{"row":0,"set":{"data":"\\x00f"}}]}`), &half); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildChanges(c, half); err == nil {
+		t.Error("half a byte was accepted")
+	}
 	for _, x := range ch {
 		if !reflect.DeepEqual(x.Set[0].Val, []byte{0, 0xff}) || x.Set[1].Val != `\x00ff` {
 			t.Errorf("sent %#v", x.Set)

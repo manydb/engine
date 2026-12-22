@@ -1093,6 +1093,9 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 		}
 		return t.structStatements()
 	}
+	if err := t.grid.BadCell(); err != nil {
+		return nil, err
+	}
 	return t.ws.sess.Plan(t.grid.Changes(t.ref))
 }
 

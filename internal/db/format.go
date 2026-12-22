@@ -2,10 +2,12 @@ package db
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,42 +45,37 @@ func FormatValue(v any) string {
 	}
 }
 
-var (
-	hexValue   = regexp.MustCompile(`(?i)^\\x([0-9a-f]{2})*$`)
-	binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
-)
+var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
 
 // EditedValue is the value to send for an edited cell. A binary cell is shown and edited as \x and hex digits, which
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
 // A SQLite column declared without a type stores what it is given, so there a number stays a number.
-func EditedValue(v, orig any, colType string) any {
+// \x with anything else behind it is refused: it is a slip, and stored as text it would replace the bytes.
+func EditedValue(v, orig any, colType string) (any, error) {
 	s, ok := v.(string)
 	if !ok {
-		return v
+		return v, nil
 	}
 	if colType == "" {
 		switch orig.(type) {
 		case int64, float64:
 			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return n
+				return n, nil
 			}
 			if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
-				return f
+				return f, nil
 			}
-			return v
+			return v, nil
 		}
 	}
-	if !hexValue.MatchString(s) {
-		return v
-	}
-	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) {
-		return v
+	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) || len(s) < 2 || !strings.EqualFold(s[:2], `\x`) {
+		return v, nil
 	}
 	b, err := hex.DecodeString(s[2:])
 	if err != nil {
-		return v
+		return nil, errors.New("not whole bytes: \\x is followed by two hex digits for each byte")
 	}
-	return b
+	return b, nil
 }
 
 // IsNull reports whether a pending-edit value means SQL NULL.

@@ -139,7 +139,11 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 				if orig != nil {
 					old = orig[i]
 				}
-				out = append(out, db.KeyVal{Col: col.Name, Val: db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]))})
+				val, err := db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]))
+				if err != nil {
+					return nil, bad("column %q: %v", col.Name, err)
+				}
+				out = append(out, db.KeyVal{Col: col.Name, Val: val})
 			}
 		}
 		return out, nil

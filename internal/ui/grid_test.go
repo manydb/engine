@@ -62,6 +62,15 @@ func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
 	if got := ch[1].Set[0].Val; !reflect.DeepEqual(got, []byte{0x0a}) {
 		t.Errorf("new row: sent %#v", got)
 	}
+	if err := g.BadCell(); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{`\x0`, `\x00f`, `\xzz`, "\\x41\n"} { // stored as text it would replace the bytes
+		g.SetCell(bad)
+		if err := g.BadCell(); err == nil || !strings.Contains(err.Error(), "row 2, column data: not whole bytes") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
 }
 
 func TestGridEditTracksDirtyAndUndo(t *testing.T) {
