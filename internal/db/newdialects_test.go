@@ -275,3 +275,10 @@ func TestLiteralNoBool(t *testing.T) {
 		t.Error("boolean literals")
 	}
 }
+
+func TestSplitOracleWithFunction(t *testing.T) {
+	got := Split("oracle", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual\n/\nWITH a AS (SELECT 1 x FROM dual) SELECT * FROM a; SELECT 2 FROM dual;")
+	if len(got) != 3 || !strings.HasSuffix(got[0].Text, "SELECT f FROM dual") {
+		t.Errorf("%+v", got)
+	}
+}

@@ -52,6 +52,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Plan:        plan,
 	ReadAs:      readAs,
+	Warnings:    compileErrors,
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
@@ -191,7 +192,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if name.String == "" {
 		name.String = c.Database
 	}
-	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalizer(sessionZone(zone.String)), ReturnsRows: returnsRows, TypeName: shownType, Dialect: "oracle", Answered: answered,
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalizer(sessionZone(zone.String)), ReturnsRows: returnsRows, TypeName: shownType, Locks: forUpdateRe.MatchString, Dialect: "oracle", Answered: answered,
 		CountsRows: func(context.Context, sqlbase.Queryer, db.ObjRef) (bool, error) { return true, nil }}), info, name.String, schema.String)
 	sqlbase.Base(s).Dial = dial
 	return s, nil
@@ -211,6 +212,43 @@ func returnsRows(stmt string) bool {
 		return true
 	}
 	return false
+}
+
+var forUpdateRe = regexp.MustCompile(`(?i)\bfor\s+update\b`)
+
+const nameRe = `("[^"]+"|[\w$#]+)`
+
+var routineRe = regexp.MustCompile(`(?is)\b(PROCEDURE|FUNCTION|PACKAGE\s+BODY|PACKAGE|TRIGGER|TYPE\s+BODY|TYPE)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:` + nameRe + `\s*\.\s*)?` + nameRe)
+
+// compileErrors: CREATE PROCEDURE and its kin succeed when the body does not compile, and the object is then invalid.
+func compileErrors(ctx context.Context, s *sqlbase.Session, stmt string) string {
+	if w := sqlbase.FirstWord(stmt); w != "CREATE" && w != "ALTER" {
+		return ""
+	}
+	m := routineRe.FindStringSubmatch(stmt)
+	if m == nil {
+		return ""
+	}
+	name := func(n string) string {
+		if strings.HasPrefix(n, `"`) {
+			return strings.Trim(n, `"`)
+		}
+		return strings.ToUpper(n)
+	}
+	owner := name(m[2])
+	if owner == "" {
+		owner = s.CurrentSchema()
+	}
+	kind := strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
+	res, err := s.Q(ctx, `SELECT line, position, text FROM all_errors WHERE owner = :1 AND name = :2 AND type = :3 AND attribute = 'ERROR' ORDER BY sequence`, owner, name(m[3]), kind)
+	if err != nil || len(res.Rows) == 0 {
+		return ""
+	}
+	out := []string{strings.ToLower(kind) + " " + name(m[3]) + " was stored with compilation errors and cannot be used:"}
+	for _, r := range res.Rows {
+		out = append(out, fmt.Sprintf("line %d, column %d: %s", sqlbase.Int(r[0]), sqlbase.Int(r[1]), strings.TrimSpace(sqlbase.Str(r[2]))))
+	}
+	return strings.Join(out, "\n")
 }
 
 // normalize: NUMBER arrives as text when it does not fit a float exactly; whole numbers become int64 so the

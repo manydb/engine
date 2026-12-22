@@ -58,6 +58,8 @@ type Engine struct {
 	// ReadAs is the expression a table browse reads a column with, "" for the column as it is: for a type the
 	// driver cannot read (Oracle XMLTYPE).
 	ReadAs func(c db.Column) string
+	// Warnings says what is wrong after a statement that worked, "" for nothing (Oracle compiles a routine with errors).
+	Warnings func(ctx context.Context, s *Session, stmt string) string
 	// Admin answers an operation itself; handled false falls through to the generic statements.
 	Admin func(s *Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) (out []db.Statement, handled bool, err error)
 	// Autocommit reports a statement that cannot run inside a transaction or commits it implicitly (Oracle DDL,
@@ -569,6 +571,11 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		if !db.IsReadOnly(s.E.Dialect.Name, stmt) {
 			s.Forget() // it may have been DDL
+			if s.E.Warnings != nil {
+				if w := s.E.Warnings(ctx, s, stmt); w != "" {
+					res.Message = w
+				}
+			}
 		}
 	}
 	res.Duration = time.Since(start)

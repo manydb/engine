@@ -22,6 +22,9 @@ type Queryer interface {
 type SQLOptions struct {
 	// Normalize converts a scanned value (typ is the driver's type name). Nil = Widen.
 	Normalize func(v any, typ string) any
+	// Locks reports a query that takes row locks which outlive it (Oracle SELECT ... FOR UPDATE has no autocommit): off
+	// a pinned connection they are given back at once, as every other engine does.
+	Locks func(stmt string) bool
 	// TypeName is the SQL name of a driver's column type, for the result header. Nil = as is.
 	TypeName func(typ string) string
 	// ReturnsRows says whether a statement answers a row set; the others run through Exec so the affected row
@@ -221,7 +224,18 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		if n < 0 {
 			n = 0
 		}
+		if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
+			return &db.Result{Message: "Statement executed"}, nil
+		}
 		return &db.Result{Affected: n, Message: AffectedMessage(n)}, nil
+	}
+	if !b.pinned && b.Opts.Locks != nil && b.Opts.Locks(text) {
+		tx, err := b.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		q = tx
 	}
 	qctx, cancel := context.WithCancel(ctx)
 	defer cancel()
