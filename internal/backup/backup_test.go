@@ -3,6 +3,7 @@ package backup
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -368,6 +369,23 @@ func TestCommonOptionsForTool(t *testing.T) {
 		for _, o := range CommonOptionsFor("postgres", true, file) {
 			if _, err := Plan(Options{Conn: mkConn("postgres"), File: file, Extra: strings.Fields(o.Flag)}, true); err != nil {
 				t.Errorf("%s offered %q but Plan refuses: %v", file, o.Flag, err)
+			}
+		}
+	}
+}
+
+// The tools dial on their own: "localhost" behind a tunnel must not become this machine.
+func TestPlanRefusesTunnels(t *testing.T) {
+	fakeTools(t, "pg_dump", "psql", "pg_restore", "mysqldump", "mysql", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")
+	for _, driver := range []string{"postgres", "mysql", "mongodb", "redis", "clickhouse"} {
+		for _, restore := range []bool{false, true} {
+			c := config.Connection{Driver: driver, Host: "localhost", User: "u", Database: "d", SSH: &config.SSH{Host: "bastion"}}
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s ssh restore=%v: %v", driver, restore, err)
+			}
+			c.SSH, c.SocksProxy = &config.SSH{}, "127.0.0.1:1080"
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s socks restore=%v: %v", driver, restore, err)
 			}
 		}
 	}
