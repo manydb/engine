@@ -2,9 +2,12 @@ package ui
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,6 +97,45 @@ func TestExtrasScheduleLines(t *testing.T) {
 	if got := scheduleLines(nil, true); len(got) != 0 {
 		t.Errorf("no schedules, leader: %q", got)
 	}
+}
+
+func TestExtrasAlertTargets(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	var posts atomic.Int32
+	code := http.StatusNotFound
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { posts.Add(1); w.WriteHeader(code) }))
+	defer srv.Close()
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) {
+		c.AlertTargets = []config.AlertTarget{{Name: "ops", Type: "webhook", URL: srv.URL + "/SECRET"}}
+		c.Schedules = []config.Schedule{{Name: "count", Connection: "shop", Query: "select count(*) from customers", Every: "1m", Alert: "rows > 0", Targets: []string{"ops"}},
+			{Name: "quiet", Connection: "shop", Query: "select 1", Every: "1m"}}
+	})
+	h.a.d.NoTimers = true
+	h.a.sched.Stop()
+	h.connect()
+	h.run("schedules")
+	h.want("alerts go to ops")
+	h.want("send a test alert")
+	if posts.Load() != 0 {
+		t.Fatal("opening the dialog sent something")
+	}
+	h.press("t") // only one schedule sends alerts anywhere: no question
+	h.want("Test alert: count")
+	h.want("✗ test alert not delivered to ops")
+	h.want("404 Not Found")
+	h.wantNot("SECRET")
+	h.press("esc")
+	code = http.StatusOK
+	h.run("schedules")
+	h.want("test alert not delivered to ops")
+	h.press("1") // the run alerts, and the alert is delivered
+	for i := 0; i < 200 && posts.Load() < 2; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	h.press("esc")
+	h.run("schedules")
+	h.want("✓ alert sent to ops")
 }
 
 func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {

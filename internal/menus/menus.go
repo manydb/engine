@@ -121,6 +121,7 @@ var SidebarQuery = []Item{
 	{Label: "Insert into editor", Action: "insert"},
 	{Label: "Rename…", Action: "rename"},
 	{Label: "Move to folder…", Action: "move"},
+	{Label: "Publish to a shared folder…", Action: "publish"},
 	{Label: "Reveal in file manager", Action: "reveal"},
 	{Label: "Delete…", Action: "delete_item"},
 }

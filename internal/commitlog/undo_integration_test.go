@@ -121,6 +121,9 @@ func TestUndoOnServers(t *testing.T) {
 				return b.String()
 			}
 			res := read()
+			if _, err := s.Columns(ctx, ref); err != nil { // the first look at the catalog of a server that just started can outlast readTimeout
+				t.Fatal(err)
+			}
 			before := text(res)
 			// every writable column of a row set to NULL, then put back by the undo
 			id := func(i int) any { return res.Rows[i][0] }

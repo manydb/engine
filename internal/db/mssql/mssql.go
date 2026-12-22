@@ -58,6 +58,7 @@ var engine = &sqlbase.Engine{
 	Processes:   processes,
 	Kill:        kill,
 	Autocommit:  dbStatement.MatchString,
+	Cursor:      rowVersions,
 	Searchable: func(typ string) bool {
 		t := strings.ToLower(typ)
 		for _, p := range []string{"binary", "varbinary", "image", "timestamp", "rowversion", "geography", "geometry", "hierarchyid", "xml", "sql_variant"} {
@@ -170,6 +171,15 @@ func dsn(c config.Connection, database string) (string, error) {
 	return u.String(), nil
 }
 
+// rowVersions: with READ_COMMITTED_SNAPSHOT a read keeps row versions instead of locks. Without it an open read holds
+// locks on the pages it stopped at, and other people's writes would wait for our cursor.
+func rowVersions(ctx context.Context, pool *sql.DB) bool {
+	var ok bool
+	err := pool.QueryRowContext(ctx, `SELECT CAST(CASE WHEN d.is_read_committed_snapshot_on = 1 AND s.transaction_isolation_level = 2 THEN 1 ELSE 0 END AS bit)
+		FROM sys.databases d, sys.dm_exec_sessions s WHERE d.database_id = DB_ID() AND s.session_id = @@SPID`).Scan(&ok)
+	return err == nil && ok
+}
+
 func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, database string) (*sql.DB, error) {
 	if strings.TrimSpace(c.Host) == "" {
 		return nil, fmt.Errorf("connection %q: host is empty", c.Name)
@@ -187,7 +197,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 		conn.Dialer = dialer{dial}
 	}
 	pool := sql.OpenDB(sqlbase.BootConnector{Connector: conn, Stmts: c.Bootstrap})
-	pool.SetMaxOpenConns(8)
+	pool.SetMaxOpenConns(8 + db.MaxCursors)
 	pool.SetMaxIdleConns(8)
 	pool.SetConnMaxIdleTime(5 * time.Minute)
 	if err := pool.PingContext(ctx); err != nil {

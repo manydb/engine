@@ -56,6 +56,12 @@ func (s pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, e
 	return s.session.Exec(ctx, stmt, limit)
 }
 
+// ExecCursor never leaves a result open: the connection holds the user's transaction and serves the next statement.
+func (s pinned) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	res, err := s.Exec(ctx, stmt, limit)
+	return res, nil, err
+}
+
 // Apply runs the statements on the pinned connection as they are.
 // shortcut: no BEGIN of its own (it would implicitly commit the user's open transaction), so a failure
 // midway leaves the earlier statements to the user's transaction, or applied under autocommit.
@@ -65,6 +71,7 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			return errors.New("structure changes are DDL, which MySQL commits implicitly together with your open transaction: release the pin first")
 		}
 	}
+	db.YieldCursors(db.CursorServer(s.conn))
 	for i, st := range stmts {
 		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
 			return errReadOnly

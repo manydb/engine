@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -33,10 +35,12 @@ type Config struct {
 	Web      Web      `toml:"web"`
 	Security Security `toml:"security"`
 	// Schedules are read-only queries run on a timer, with an optional alert (see internal/schedule).
-	Schedules []Schedule                `toml:"schedule"`
-	Tags      []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
-	Sources   []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
-	Keys      map[string]toml.Primitive `toml:"keys"`
+	Schedules []Schedule `toml:"schedule"`
+	// AlertTargets are where the alerts of the schedules that name them are sent (see alert_target.go).
+	AlertTargets []AlertTarget             `toml:"alert_target"`
+	Tags         []Tag                     `toml:"tag"`    // [[tag]] custom tags with colours (M4)
+	Sources      []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
+	Keys         map[string]toml.Primitive `toml:"keys"`
 
 	KeyOverrides map[string][]string `toml:"-"` // decoded from Keys
 }
@@ -55,6 +59,7 @@ type General struct {
 	EstimateCountOver  int64  `toml:"estimate_count_over"`
 	DefaultSafeMode    string `toml:"default_safe_mode"`
 	LogOriginalValues  bool   `toml:"log_original_values"`
+	MigrationsDir      string `toml:"migrations_dir"` // where a schema diff saves its up and down files; "" = see MigrationsDirFor
 	// Hints are the actions shown in the terminal status line, in order; empty = the built-in set (M13).
 	Hints []string `toml:"hints"`
 	// AutoUpdate installs a newer release in the background at start; it is used from the next start.
@@ -154,14 +159,16 @@ type Security struct {
 
 // Schedule is one [[schedule]] entry: Query runs on Connection every Every ("30s", "5m", "1h"). Alert is a
 // condition on the first value of the first row ("> 0", "value <= 0.5"), on the row count ("rows > 100") or
-// "changed"; when it starts to hold, both front ends say so and Notify (a shell command) runs.
+// "changed"; when it starts to hold, both front ends say so, Notify (a shell command) runs and the [[alert_target]]s
+// named in Targets are sent the alert.
 type Schedule struct {
-	Name       string `toml:"name"`
-	Connection string `toml:"connection"`
-	Query      string `toml:"query"`
-	Every      string `toml:"every"`
-	Alert      string `toml:"alert"`
-	Notify     string `toml:"notify"`
+	Name       string   `toml:"name"`
+	Connection string   `toml:"connection"`
+	Query      string   `toml:"query"`
+	Every      string   `toml:"every"`
+	Alert      string   `toml:"alert"`
+	Notify     string   `toml:"notify"`
+	Targets    []string `toml:"targets"`
 }
 
 type Tag struct {
@@ -299,6 +306,30 @@ func Load(path string) (Config, error) {
 	return c, c.validate()
 }
 
+// MigrationsDirFor is where the migration files of a connection go: dir ([general] migrations_dir) when set, else a
+// folder of its own under migrations in the data directory.
+func MigrationsDirFor(dir, conn string) string {
+	if strings.TrimSpace(dir) != "" {
+		return ExpandFolder(dir)
+	}
+	name := strings.Trim(strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, conn), "_")
+	return filepath.Join(DataDir(), "migrations", cmp.Or(name, "connection"))
+}
+
+// ExpandFolder expands $VAR and ~ in a folder and makes it absolute.
+func ExpandFolder(d string) string {
+	d = expandPathSetting(strings.TrimSpace(d))
+	if abs, err := filepath.Abs(d); err == nil {
+		return abs
+	}
+	return d
+}
+
 // expandPathSetting expands $VAR and a leading ~/ like [[source]] path does.
 func expandPathSetting(p string) string {
 	p = os.ExpandEnv(p)
@@ -310,7 +341,7 @@ func expandPathSetting(p string) string {
 	return p
 }
 
-// secureConfigFile chmods config.toml to 0600 when it holds a plaintext secret (web password, AI key, MCP token)
+// secureConfigFile chmods config.toml to 0600 when it holds a plaintext secret (web password, AI key, MCP token, alert target)
 // and is readable by group/others.
 func secureConfigFile(path string, c Config) error {
 	secret := c.Web.Password != "" || c.AI.APIKey != "" || c.Security.Passcode != "" // the bcrypt hash of a short passcode is brute-forceable offline
@@ -319,6 +350,9 @@ func secureConfigFile(path string, c Config) error {
 	}
 	for _, t := range c.MCP.Tokens {
 		secret = secret || t.Value != ""
+	}
+	for _, t := range c.AlertTargets {
+		secret = secret || t.URL != "" || t.Password != ""
 	}
 	if !secret {
 		return nil

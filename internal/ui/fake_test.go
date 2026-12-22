@@ -29,8 +29,9 @@ type fakeSession struct {
 	lastQuery        db.RowQuery
 	lastOld, lastNew *db.TableDef
 	document         bool
-	objs             []db.Object // overrides Objects when set
-	editor           string      // overrides Caps.Editor ("redis")
+	objs             []db.Object            // overrides Objects when set
+	tables           map[string][]db.Object // the objects of each schema, when set
+	editor           string                 // overrides Caps.Editor ("redis")
 	curDB            string
 	schema           string
 	failRows         error // Rows returns this error
@@ -40,8 +41,9 @@ type fakeSession struct {
 	usersOn          bool // Caps().Users: the user-management tests
 	ulist            []db.User
 	pins             []*pinnedFake
-	reorder          bool // Caps().ReorderColumns
-	sharedKey        bool // Columns marks the primary key as not unique
+	reorder          bool                        // Caps().ReorderColumns
+	plan             func(explain string) string // the answer to an EXPLAIN
+	sharedKey        bool                        // Columns marks the primary key as not unique
 	adminOpts        []map[string]string
 	userChanges      []db.UserChange
 }
@@ -103,6 +105,9 @@ func orStr(s, d string) string {
 func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error) {
 	if f.objs != nil {
 		return f.objs, nil
+	}
+	if f.tables != nil {
+		return f.tables[sc], nil
 	}
 	sc = orStr(sc, "public")
 	return []db.Object{
@@ -191,6 +196,9 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 	switch {
 	case strings.HasPrefix(stmt, "EXPLAIN (FORMAT JSON"):
 		plan := `[{"Plan":{"Node Type":"Hash Join","Total Cost":12.5,"Plan Rows":3,"Plans":[{"Node Type":"Seq Scan","Relation Name":"customers","Total Cost":1.5,"Plan Rows":3}]}}]`
+		if f.plan != nil {
+			plan = f.plan(stmt)
+		}
 		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "QUERY PLAN", Type: "json"}}, Rows: [][]any{{plan}}}, nil
 	case strings.Contains(stmt, "boom"):
 		return nil, errors.New("syntax error near boom")
@@ -221,6 +229,9 @@ func (f *fakeSession) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]st
 }
 func (f *fakeSession) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	f.lastOld, f.lastNew = old, new
+	if old == nil && f.tables != nil {
+		return []db.Statement{{Text: "CREATE TABLE " + new.Name}}, nil
+	}
 	return []db.Statement{{Text: "ALTER TABLE " + new.Name}}, nil
 }
 func (f *fakeSession) Apply(_ context.Context, st []db.Statement) error {
@@ -428,4 +439,68 @@ func (f *fakeSession) Pin(context.Context) (db.Session, error) {
 	f.pins = append(f.pins, p)
 	f.mu.Unlock()
 	return p, nil
+}
+
+// cursorFake is a fakeSession that keeps a cut "select * from customers" open.
+type cursorFake struct {
+	*fakeSession
+	curs []*fakeCursor
+}
+
+type fakeCursor struct {
+	rows   [][]any
+	pages  []int // the limit of every page read
+	gone   string
+	closed atomic.Bool
+}
+
+func (c *fakeCursor) Close() error { c.closed.Store(true); return nil }
+func (c *fakeCursor) Next(_ context.Context, limit int) (*db.Result, error) {
+	if c.gone != "" {
+		return nil, &db.CursorGone{Why: c.gone}
+	}
+	c.pages = append(c.pages, limit)
+	n := min(limit, len(c.rows))
+	res := &db.Result{HasRows: true, Rows: c.rows[:n], Truncated: n < len(c.rows)}
+	c.rows = c.rows[n:]
+	return res, nil
+}
+
+func (f *cursorFake) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	res, err := f.Exec(ctx, stmt, limit)
+	if err != nil || limit <= 0 || len(res.Rows) <= limit {
+		return res, nil, err
+	}
+	c := &fakeCursor{rows: res.Rows[limit:]}
+	res.Rows, res.Truncated = res.Rows[:limit], true
+	f.curs = append(f.curs, c)
+	return res, c, nil
+}
+
+// cursorHarness is connected to a cursorFake with n customers and shows the first two of them in a query tab.
+func cursorHarness(t *testing.T, n int) (*harness, *cursorFake) {
+	h := newHarness(t, nil)
+	cf := &cursorFake{fakeSession: h.fake}
+	for i := len(h.fake.rows); i < n; i++ {
+		h.fake.rows = append(h.fake.rows, []any{int64(i + 1), fmt.Sprintf("c%d", i+1), nil})
+	}
+	h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return &Opened{Sess: cf}, nil }
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	q.limit = 2
+	q.ed.SetText("select * from customers")
+	h.run("run_current")
+	q.focusResults = true
+	return h, cf
+}
+
+func (h *harness) wantClosed(c *fakeCursor) {
+	h.t.Helper()
+	for i := 0; !c.closed.Load(); i++ { // closed off the UI loop
+		if i > 200 {
+			h.t.Fatal("the cursor is still open")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

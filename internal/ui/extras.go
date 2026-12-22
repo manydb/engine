@@ -24,7 +24,7 @@ func (a *App) startSchedules() {
 	if len(d.Cfg.Schedules) == 0 {
 		return
 	}
-	specs, err := schedule.Parse(d.Cfg.Schedules, d.Conns)
+	specs, err := schedule.Parse(d.Cfg.Schedules, d.Conns, d.Cfg.AlertTargets)
 	if err != nil {
 		a.schedErr = err
 		return
@@ -40,6 +40,10 @@ func (a *App) startSchedules() {
 	a.sched.OnAlert = func(s schedule.Spec, r schedule.Run, alert bool) {
 		text := schedule.Message(s, r, alert)
 		go func() { a.mcpUI <- func() tea.Cmd { return a.notify(alert, text) } }() // the runner must not wait for the UI loop
+	}
+	a.sched.OnDeliveryFailed = func(s schedule.Spec, dl schedule.Delivery) {
+		text := oneLine(cleanReply(dl.Failure(s.Name)))
+		go func() { a.mcpUI <- func() tea.Cmd { return a.notify(true, text) } }()
 	}
 	if !d.NoTimers {
 		a.sched.Start(context.Background())
@@ -78,9 +82,63 @@ func scheduleLines(list []schedule.Status, leader bool) []string {
 			}
 			lines = append(lines, detail)
 		}
+		if to := s.Outlets(); len(to) > 0 {
+			lines = append(lines, "   alerts go to "+oneLine(cleanReply(strings.Join(to, ", "))))
+		}
+		for _, d := range s.Deliveries {
+			lines = append(lines, "   "+deliveryLine(d))
+		}
 		lines = append(lines, "")
 	}
 	return lines
+}
+
+// deliveryLine says how the latest attempt to send an alert to one target went.
+func deliveryLine(d schedule.Delivery) string {
+	kind := map[bool]string{true: "test alert", false: "alert"}[d.Test]
+	if d.Error == "" {
+		return fmt.Sprintf("✓ %s sent to %s %s", kind, oneLine(cleanReply(d.Target)), ago(d.Time))
+	}
+	tries := ""
+	if d.Tries > 1 {
+		tries = fmt.Sprintf(" (%d tries)", d.Tries)
+	}
+	return fmt.Sprintf("✗ %s not delivered to %s %s: %s%s", kind, oneLine(cleanReply(d.Target)), ago(d.Time), oneLine(cleanReply(d.Error)), tries)
+}
+
+// testAlert sends a test alert to everything the schedule's alerts go to and shows how each went.
+func (a *App) testAlert(name string) tea.Cmd {
+	return tea.Batch(a.say("Sending a test alert for %s…", oneLine(cleanReply(name))), liveCmd(func() func() tea.Cmd {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		ds, err := a.sched.SendTest(ctx, name)
+		return func() tea.Cmd {
+			if err != nil {
+				return a.fail(err)
+			}
+			var lines []string
+			failed := false
+			for _, d := range ds {
+				lines = append(lines, deliveryLine(d))
+				failed = failed || d.Error != ""
+			}
+			a.push(&textViewDlg{title: "Test alert: " + oneLine(cleanReply(name)), danger: failed, lines: lines})
+			return nil
+		}
+	}))
+}
+
+// pickTestAlert asks which schedule to send a test alert for (at once when only one sends its alerts anywhere).
+func (a *App) pickTestAlert(names []string) tea.Cmd {
+	if len(names) == 1 {
+		return a.testAlert(names[0])
+	}
+	var items []pickItem
+	for _, n := range names {
+		items = append(items, pickItem{Label: oneLine(cleanReply(n)), Value: n})
+	}
+	a.push(&pickerDlg{title: "Send a test alert for", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return a.testAlert(it.Value.(string)) }})
+	return nil
 }
 
 // schedulesAction shows the scheduled queries with their latest outcome; a digit runs that schedule now.
@@ -93,7 +151,8 @@ func (w *Workspace) schedulesAction() tea.Cmd {
 	if a.sched == nil {
 		a.push(&textViewDlg{title: "Scheduled queries", lines: []string{"No schedules yet. Add one to config.toml:", "",
 			"[[schedule]]", `name = "failed jobs"`, `connection = "` + w.conn.Name + `"`, `query = "SELECT count(*) FROM jobs WHERE state = 'failed'"`,
-			`every = "5m"`, `alert = "> 0"            # or "rows > 100", "changed"; leave out for no alert`, `notify = "..."          # optional shell command, run when the alert starts`}})
+			`every = "5m"`, `alert = "> 0"            # or "rows > 100", "changed"; leave out for no alert`, `targets = ["ops"]       # optional: the [[alert_target]]s it is sent to`, `notify = "..."          # optional shell command, run when the alert starts`,
+			"", "[[alert_target]]", `name = "ops"`, `type = "slack"           # or "webhook", "email"`, `url_cmd = "..."         # a command that prints the webhook URL`}})
 		return nil
 	}
 	list := a.sched.Status()
@@ -119,6 +178,15 @@ func (w *Workspace) schedulesAction() tea.Cmd {
 				}
 			})
 		}})
+	}
+	var testable []string
+	for _, s := range list {
+		if len(s.Outlets()) > 0 {
+			testable = append(testable, s.Name)
+		}
+	}
+	if len(testable) > 0 {
+		acts = append(acts, viewAction{Key: "t", Label: "t: send a test alert", Do: func() tea.Cmd { return a.pickTestAlert(testable) }})
 	}
 	a.push(&textViewDlg{title: "Scheduled queries", lines: scheduleLines(list, a.sched.Leader() || a.d.NoTimers), actions: acts})
 	return nil

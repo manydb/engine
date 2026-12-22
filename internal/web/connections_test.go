@@ -95,7 +95,7 @@ func TestConnectionsExportImport(t *testing.T) {
 	}
 	r := e.raw("POST", "/api/connections/export", strings.NewReader(`{"passphrase":"s3cret","passwords":true}`), nil)
 	b, _ := io.ReadAll(r.Body)
-	if r.StatusCode != 200 || strings.Contains(string(b), "pw") || !strings.HasPrefix(string(b), "WTDB1") {
+	if r.StatusCode != 200 || strings.Contains(string(b), `"pw"`) || strings.Contains(string(b), "'pw'") || !strings.HasPrefix(string(b), "WTDB1") {
 		t.Fatalf("export: %d %q", r.StatusCode, b)
 	}
 	if code, _ := e.call("POST", "/api/connections/import", map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(b), "passphrase": "wrong"}, "tok"); code != 400 {

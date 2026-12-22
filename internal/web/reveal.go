@@ -22,7 +22,7 @@ func (s *Server) reveal(r *http.Request) (any, error) {
 		return nil, bad("an absolute path is required")
 	}
 	if !s.revealable(filepath.Clean(in.Path)) { // not an open-anything primitive: only files this app made or keeps
-		return nil, &apiErr{Code: http.StatusForbidden, Msg: "only saved queries and backup files can be revealed"}
+		return nil, &apiErr{Code: http.StatusForbidden, Msg: "only saved queries, migration files and backup files can be revealed"}
 	}
 	if _, err := os.Stat(in.Path); err != nil {
 		return nil, bad("%v", err)
@@ -33,13 +33,16 @@ func (s *Server) reveal(r *http.Request) (any, error) {
 	return nil, nil
 }
 
-// revealable: p is a saved query (main or shared folder) or the file of a finished backup job.
+// revealable: p is a saved query (main or shared folder), a migration file saved since the start or the file of a finished backup job.
 func (s *Server) revealable(p string) bool {
 	if s.o.Queries != nil && s.o.Queries.Owns(p) {
 		return true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saved[p] {
+		return true
+	}
 	for _, ss := range s.sessions {
 		ss.mu.Lock()
 		for _, j := range ss.jobs {

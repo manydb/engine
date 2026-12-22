@@ -23,7 +23,7 @@ type Entry struct {
 	Connection string    `json:"connection"`
 	Driver     string    `json:"driver"`
 	Database   string    `json:"database,omitempty"`
-	Action     string    `json:"action"` // exec | apply | kill
+	Action     string    `json:"action"` // exec | fetch | apply | kill
 	Statement  string    `json:"statement"`
 	OK         bool      `json:"ok"`
 	Error      string    `json:"error,omitempty"`
