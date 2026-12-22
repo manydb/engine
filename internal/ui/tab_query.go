@@ -1039,17 +1039,21 @@ func (t *queryTab) saveAs() tea.Cmd {
 
 // ---- view -------------------------------------------------------------------------------
 
-func (t *queryTab) View(th Theme, W, H int) string {
-	showRes := !t.hideResults // an empty results pane says how to fill it
-	edH := H - 1
-	resH := 0
-	if showRes {
+// layout is the editor's and the results pane's height in a tab body H lines tall; the run bar sits between them.
+func (t *queryTab) layout(H int) (edH, resH int) {
+	edH = H - 1
+	if !t.hideResults { // an empty results pane says how to fill it
 		resH = max(4, (H-1)*45/100)
 		edH = H - 1 - resH
 	}
 	if edH < 3 {
 		edH, resH = max(1, H-1), 0
 	}
+	return edH, resH
+}
+
+func (t *queryTab) View(th Theme, W, H int) string {
+	edH, resH := t.layout(H)
 	editorFocused := !t.ws.focusSB && !(t.focusResults && resH > 0)
 	parts := []string{t.editorsView(th, W, edH, editorFocused), t.runBar(th, W)}
 	if resH > 0 {

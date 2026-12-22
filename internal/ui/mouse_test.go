@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -127,5 +128,101 @@ func TestPaneDragResizesSidebar(t *testing.T) {
 	h.a.panes["sidebar"] = 500 // far wider than the window
 	if _, _, _, mainW, _ := w.layout(W, H); mainW < minMainW {
 		t.Fatalf("main pane squeezed to %d columns", mainW)
+	}
+}
+
+func (h *harness) click(x, y int) {
+	h.t.Helper()
+	h.a.term.mouse.lastAt = time.Time{} // never the second half of a double click
+	_, cmd := h.a.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	h.pump(cmd)
+}
+
+// #20: in a query tab a click picks the result cell, sorts by a column name and switches result tabs.
+func TestMouseClicksInQueryResults(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	queryResult(h, "select * from customers")
+	q := h.queryTab()
+	g := q.curResult().grid
+	q.focusResults = false
+	x, y := h.at("Cy")
+	h.click(x, y)
+	if !q.focusResults || g.row != 2 || g.Cols[g.col].Name != "name" {
+		t.Fatalf("result click: focus %v row %d col %d", q.focusResults, g.row, g.col)
+	}
+	_, cmd := h.a.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft}) // the same cell again at once: a double click
+	h.pump(cmd)
+	if len(h.a.overlays) == 0 {
+		t.Fatal("a double click opens the cell")
+	}
+	h.press("esc")
+	first := y - 1 - 2 // row 2's line, up to the header
+	for i, want := range []string{"asc", "desc", "none"} {
+		h.click(x, first)
+		if got := map[bool]string{true: map[bool]string{true: "desc", false: "asc"}[g.SortDesc], false: "none"}[g.SortCol == "name"]; got != want {
+			t.Errorf("header click %d: %s, want %s", i+1, got, want)
+		}
+	}
+
+	h.press("esc")
+	q.ed.SetText("select 1; select 2; select 3")
+	h.run("run_all")
+	if len(q.res) != 3 {
+		t.Fatalf("%d results", len(q.res))
+	}
+	q.rc = 0
+	h.screen()
+	_, edY := h.at("run all")
+	mainX, _, _, _, _ := h.a.ws().layout(h.a.w, h.a.bodyH())
+	pos := mainX + 1 + 2
+	for i, r := range q.res {
+		h.click(pos+1, edY+1)
+		if q.rc != i {
+			t.Errorf("clicking result tab %d shows %d", i, q.rc)
+		}
+		pos += width(r.title) + 2 + 1
+	}
+	q.hideResults, q.focusResults = true, false // the whole tab is the editor then
+	h.click(mainX+6, edY+2)
+	if q.focusResults {
+		t.Error("a click where hidden results would be moved the focus there")
+	}
+}
+
+// #20: a click focuses the split pane it lands in, and acts there.
+func TestMouseClicksFocusSplitPanes(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.run("new_query_tab")
+	h.run("split_right") // the editor moves right, the table stays left
+	w := h.a.ws()
+	if !w.panes.split || w.panes.pane != 1 {
+		t.Fatalf("split %v pane %d", w.panes.split, w.panes.pane)
+	}
+	x, y := h.at("Cy")
+	h.click(x, y)
+	tt, ok := w.tab().(*tableTab)
+	if !ok || w.panes.pane != 0 || tt.grid.row != 2 || tt.grid.col != 1 || w.focusSB {
+		t.Fatalf("left pane: pane %d tab %T", w.panes.pane, w.tab())
+	}
+	sbW, _, _, mainW, _ := w.layout(h.a.w, h.a.bodyH())
+	right := sbW + 1 + splitLeftW(mainW) + 1
+	h.click(right+6, 4)
+	if _, ok := w.tab().(*queryTab); !ok || w.panes.pane != 1 {
+		t.Fatalf("right pane: pane %d tab %T", w.panes.pane, w.tab())
+	}
+	h.click(right-1, 4) // the blank column between them belongs to neither
+	if w.panes.pane != 1 {
+		t.Error("the gap changed the pane")
+	}
+	h.click(sbW+1+3+2, 1) // the left pane's own tab bar
+	if _, ok := w.tab().(*tableTab); !ok || w.panes.pane != 0 {
+		t.Fatalf("left tab bar: pane %d tab %T", w.panes.pane, w.tab())
+	}
+	h.a.Update(tea.MouseClickMsg{X: right + 5, Y: 1, Button: tea.MouseRight})
+	if got, want := h.menuLabels(), menus.Labels(menus.Tab, menus.Env{}); w.panes.pane != 1 || !sameLabels(got, want) {
+		t.Errorf("right click on the other pane's tab: pane %d menu %v", w.panes.pane, got)
 	}
 }
