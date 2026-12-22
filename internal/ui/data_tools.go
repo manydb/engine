@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -36,65 +37,6 @@ func toolValue(s string) any {
 // shortcut: local copy until db.CheckExpr exists; it is a token check, not a parser.
 func checkExpr(e string) error { return db.CheckExpr(e) }
 
-// tableDefs reads every table of a schema as the structure the planners work on.
-func tableDefs(ctx context.Context, sess db.Session, schema string, progress func(done, total int)) ([]db.TableDef, error) {
-	objs, err := sess.Objects(ctx, schema)
-	if err != nil {
-		return nil, err
-	}
-	var out []db.TableDef
-	total := 0
-	for _, o := range objs {
-		if o.Kind == db.KindTable {
-			total++
-		}
-	}
-	for _, o := range objs {
-		if o.Kind != db.KindTable {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if progress != nil {
-			progress(len(out), total)
-		}
-		cols, err := sess.Columns(ctx, o.ObjRef)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", o.Name, err)
-		}
-		d := db.TableDef{Schema: schema, Name: o.Name, Columns: cols}
-		for _, c := range cols {
-			if c.PK {
-				d.PrimaryKey = append(d.PrimaryKey, c.Name)
-			}
-		}
-		if sess.Caps().Indexes {
-			if d.Indexes, err = sess.Indexes(ctx, o.ObjRef); err != nil {
-				return nil, fmt.Errorf("%s indexes: %w", o.Name, err)
-			}
-		}
-		if sess.Caps().ForeignKeys {
-			if d.ForeignKeys, err = sess.ForeignKeys(ctx, o.ObjRef); err != nil {
-				return nil, fmt.Errorf("%s foreign keys: %w", o.Name, err)
-			}
-		}
-		out = append(out, d)
-	}
-	return out, nil
-}
-
-// sqlFamily groups the drivers that speak one SQL dialect, so a diff never crosses engines.
-func sqlFamily(driver string) string {
-	switch driver {
-	case config.MySQL, config.MariaDB:
-		return "mysql"
-	case config.Postgres, config.Cockroach:
-		return "postgres"
-	}
-	return driver
-}
-
 // schemaDiff compares a schema of this connection with a schema of this or another connection and writes
 // the statements that turn the first into the second into a new editor tab (nothing is sent).
 func (w *Workspace) schemaDiff() tea.Cmd {
@@ -103,7 +45,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 	}
 	others := []string{"this connection"}
 	for _, c := range w.a.d.Conns {
-		if c.Name != w.conn.Name && sqlFamily(c.Driver) == sqlFamily(w.conn.Driver) { // same dialect only
+		if c.Name != w.conn.Name && tools.SQLFamily(c.Driver) == tools.SQLFamily(w.conn.Driver) { // same dialect only
 			others = append(others, c.Name)
 		}
 	}
@@ -112,7 +54,8 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		{Key: "from", Label: "FROM schema (the SQL runs here)", Kind: fText, Value: w.sess.CurrentSchema(), Show: hasSchemas},
 		{Key: "with", Label: "TO is in", Kind: fChoice, Options: others, Value: others[0]},
 		{Key: "to", Label: "TO schema", Kind: fText, Hint: "empty: that connection's current schema", Show: hasSchemas},
-		{Key: "drops", Label: "Include DROP TABLE for tables missing in TO", Kind: fBool, Hint: "off: they are written as comments"},
+		{Key: "drops", Label: "Include DROP TABLE for tables missing in TO", Kind: fBool, Hint: "off: comments in the tab; migration files leave those tables alone"},
+		{Key: "as", Label: "Write", Kind: fChoice, Options: []string{asTab, asMigration}, Value: asTab, Hint: "migration files: an up and a down script, previewed first"},
 	}, func(v map[string]string) tea.Cmd {
 		from, to, with := strings.TrimSpace(v["from"]), strings.TrimSpace(v["to"]), v["with"]
 		withDrops := v["drops"] == "true"
@@ -122,6 +65,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		connect, byName := w.a.d.Connect, w.a.connByName
 		var text string
 		var nstmts, ndrops int
+		var mig *tools.Migration
 		return w.job("schema diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -152,20 +96,20 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				}
 				return err
 			}
-			a, err := tableDefs(ctx, sess, from, prog("FROM"))
+			a, err := tools.ReadTables(ctx, sess, from, prog("FROM"))
 			if err != nil {
 				return slow(err)
 			}
-			b, err := tableDefs(ctx, other, to, prog("TO"))
+			b, err := tools.ReadTables(ctx, other, to, prog("TO"))
 			if err != nil {
 				return slow(err)
 			}
 			tools.Rebase(b, from) // the statements run against FROM, so a table is the same table in both
-			var quote []func(string) string
-			if d, ok := db.DialectFor(sess.Caps().Dialect); ok {
-				quote = append(quote, d.Quote)
+			if v["as"] == asMigration {
+				mig, err = tools.PlanMigration(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
+				return err
 			}
-			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, quote...)
+			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, sess.Caps().Dialect)
 			if err != nil {
 				return err
 			}
@@ -175,12 +119,66 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 			}
 			return nil
 		}, func() (string, tea.Cmd) {
+			if mig != nil && !mig.Empty() {
+				return "schema diff: check both scripts, then save them", w.previewMigration(mig)
+			}
+			if mig != nil && len(mig.Kept) > 0 {
+				return fmt.Sprintf("nothing to migrate: %s only in FROM stay", plural(len(mig.Kept), "table")), nil
+			}
 			if nstmts == 0 && ndrops == 0 {
 				return "the schemas are the same", nil
 			}
 			return fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement")), w.newQueryTab(text)
 		})
 	}))
+	return nil
+}
+
+const (
+	asTab       = "editor tab"
+	asMigration = "migration files"
+)
+
+// previewMigration shows both scripts with their marks; s asks where to save them.
+func (w *Workspace) previewMigration(m *tools.Migration) tea.Cmd {
+	head := func(name string, steps []tools.Step) string {
+		s := "==== " + name + " script: " + plural(len(steps), "statement")
+		if sum := tools.Summary(steps); sum != "" {
+			s += "; " + sum
+		}
+		return s + " ===="
+	}
+	lines := append([]string{head("up", m.Up)}, sqlLines(m.Text(false))...)
+	lines = append(append(lines, "", head("down", m.Down)), sqlLines(m.Text(true))...)
+	w.a.push(&textViewDlg{title: "Migration files", lines: lines, actions: []viewAction{
+		{Key: "s", Label: "s: save files…", Do: func() tea.Cmd { return w.saveMigration(m) }},
+	}})
+	return nil
+}
+
+func (w *Workspace) saveMigration(m *tools.Migration) tea.Cmd {
+	dir := config.MigrationsDirFor(w.a.d.Cfg.General.MigrationsDir, w.conn.Name)
+	f := newForm("Save migration files", []formField{
+		{Key: "dir", Label: "Folder", Kind: fText, Value: dir, Hint: "created when missing; files already there are never replaced"},
+		{Key: "name", Label: "Name", Kind: fText, Value: "schema_diff"},
+		{Key: "style", Label: "Numbering", Kind: fChoice, Options: []string{tools.Numbered, tools.Timestamped}, Value: tools.MigrationStyle(dir), Hint: "continues after the last file in the folder"},
+	}, func(v map[string]string) tea.Cmd {
+		up, down, err := tools.SaveMigration(config.ExpandFolder(v["dir"]), v["style"], v["name"], m, time.Now())
+		if err != nil {
+			return tea.Batch(w.a.fail(err), w.previewMigration(m))
+		}
+		w.a.push(&textViewDlg{title: "Migration saved", lines: []string{"In " + filepath.Dir(up) + ":", "  " + filepath.Base(up), "  " + filepath.Base(down)}})
+		return w.a.say("migration files saved")
+	})
+	f.validate = func(v map[string]string) error {
+		if strings.TrimSpace(v["dir"]) == "" {
+			return errors.New("a folder is required")
+		}
+		return nil
+	}
+	f.submit = "Enter: save"
+	f.onCancel = func() tea.Cmd { return w.previewMigration(m) }
+	w.a.push(f)
 	return nil
 }
 

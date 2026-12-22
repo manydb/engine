@@ -564,3 +564,16 @@ func TestIntegrationOpenErrors(t *testing.T) {
 		t.Error("connected to a closed port")
 	}
 }
+
+// #60: the server runs a DELETE that follows a SELECT without a ;, so a read_only connection must refuse the text.
+func TestIntegrationReadOnlyRefusesWriteBehindSelect(t *testing.T) {
+	s := open(t, func(c *config.Connection) { c.ReadOnly = true })
+	for _, stmt := range []string{"SELECT * FROM nokey\nDELETE FROM nokey", "SELECT 1DELETE FROM nokey", "SELECT 1 --x\rDELETE FROM nokey"} {
+		if _, err := s.Exec(ctx, stmt, 300); err == nil {
+			t.Errorf("%q ran on a read_only connection", stmt)
+		}
+	}
+	if r, err := s.Exec(ctx, "SELECT count(*) AS [delete] FROM nokey", 0); err != nil || r.Rows[0][0] != int64(3) {
+		t.Fatalf("%+v %v", r, err)
+	}
+}

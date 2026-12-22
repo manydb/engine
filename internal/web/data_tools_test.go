@@ -2,6 +2,8 @@ package web
 
 import (
 	"manydb/internal/config"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -67,5 +69,78 @@ func TestDataDiffRefusesTruncatedRead(t *testing.T) {
 	code, out := e.call("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "t1"}, "to": map[string]string{"Name": "d2"}}, "tok")
 	if code != 400 || !strings.Contains(out["error"].(string), "row limit") {
 		t.Errorf("%d %v", code, out)
+	}
+}
+
+// A diff previewed as an up and a down file: nothing is written before saving, the browser cannot pick the folder, a
+// preview is saved once, and the numbers continue from the folder.
+func TestMigrationFiles(t *testing.T) {
+	dir := t.TempDir()
+	e := newEnvCfg(t, "", func(c *config.Config) { c.General.MigrationsDir = dir })
+	id := e.open()
+	base := "/api/sessions/" + id + "/tools/migration"
+	os.WriteFile(filepath.Join(dir, "007_mine.sql"), []byte("mine"), 0o600)
+	files := func() (out []string) {
+		es, _ := os.ReadDir(dir)
+		for _, x := range es {
+			out = append(out, x.Name())
+		}
+		return
+	}
+	p := e.ok("POST", base, map[string]any{"from": "public", "to": "other", "drops": true})
+	up, down := p["up"].(map[string]any), p["down"].(map[string]any)
+	if !strings.Contains(up["text"].(string), "CREATE t3;") || !strings.Contains(up["text"].(string), `-- LOSES DATA: table "t2"`) || !strings.Contains(up["summary"].(string), "LOSES DATA") {
+		t.Errorf("up: %v", up)
+	}
+	if !strings.Contains(down["text"].(string), "CREATE t2;") || !strings.Contains(down["text"].(string), `DROP TABLE "public"."t3"`) {
+		t.Errorf("down: %v", down)
+	}
+	if p["folder"] != dir || p["style"] != "numbered" || len(files()) != 1 || len(e.fake.applied) != 0 {
+		t.Fatalf("a preview writes nothing: %v %v", p, files())
+	}
+	if code, _ := e.call("POST", base+"/save", map[string]any{"id": p["id"], "name": "x", "style": "roman"}, "tok"); code != 400 {
+		t.Errorf("unknown numbering: %d", code)
+	}
+	s := e.ok("POST", base+"/save", map[string]any{"id": p["id"], "name": "../../Add t3", "style": "numbered", "folder": "/tmp"}) // a refused save keeps the preview
+	if s["up"] != filepath.Join(dir, "008_add_t3.up.sql") || s["down"] != filepath.Join(dir, "008_add_t3.down.sql") {
+		t.Fatalf("saved %v", s)
+	}
+	if b, err := os.ReadFile(s["up"].(string)); err != nil || string(b) != up["text"] {
+		t.Errorf("the file is not the preview: %v", err)
+	}
+	if code, _ := e.call("POST", base+"/save", map[string]any{"id": p["id"], "name": "x", "style": "numbered"}, "tok"); code != 400 || len(files()) != 3 {
+		t.Errorf("a preview is saved once: %d %v", code, files())
+	}
+	if !e.s.revealable(s["up"].(string)) || e.s.revealable(filepath.Join(dir, "007_mine.sql")) {
+		t.Error("only the files saved here can be revealed")
+	}
+	if p = e.ok("POST", base, map[string]any{"from": "public", "to": "other"}); strings.Contains(p["up"].(map[string]any)["text"].(string), "DROP TABLE") || p["kept"].([]any)[0] != "t2" {
+		t.Errorf("without drops t2 stays: %v", p)
+	}
+	if code, _ := e.call("POST", base, map[string]any{"from": "public", "to": "nope"}, "tok"); code != 400 {
+		t.Errorf("unknown schema: %d", code)
+	}
+}
+
+// TO can be in another saved connection of the same SQL family, which is how engines without schemas compare.
+func TestSchemaDiffWithConnection(t *testing.T) {
+	e := newEnv(t, "")
+	e.s.o.Conns = append(e.s.o.Conns, config.Connection{Name: "c2", Driver: config.Postgres}, config.Connection{Name: "my", Driver: config.MySQL},
+		config.Connection{Name: "asks", Driver: config.Postgres, Password: config.PasswordAsk})
+	id := e.open()
+	path := "/api/sessions/" + id + "/tools/schema-diff"
+	if c := e.ok("GET", path, nil)["connections"].([]any); len(c) != 1 || c[0] != "c2" {
+		t.Errorf("targets %v", c)
+	}
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2", "to": "other"}); len(p["statements"].([]any)) != 2 {
+		t.Errorf("diff %v", p)
+	}
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 { // the same schema name elsewhere is a fair comparison
+		t.Errorf("same %v", p)
+	}
+	for _, with := range []string{"my", "asks", "nope"} {
+		if code, _ := e.call("POST", path, map[string]any{"from": "public", "with": with, "to": "other"}, "tok"); code < 400 || code >= 500 {
+			t.Errorf("%s: %d", with, code)
+		}
 	}
 }

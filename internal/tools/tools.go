@@ -19,16 +19,16 @@ func tableKey(t db.TableDef) string { return t.Schema + "\x00" + t.Name }
 // plan(nil, t), tables in both go through plan(old, new), tables only in from are dropped. Statements
 // come out creates, then alters, then drops. Creates follow foreign-key dependencies (a referenced table
 // first), drops run the other way (a referencing table first); ties and cycles fall back to name order.
-// quote spells the identifiers of the DROP TABLE text (default: ANSI double quotes; pass
-// db.Dialect.Quote for MySQL or ClickHouse).
-func SchemaDiff(from, to []db.TableDef, plan func(old, new *db.TableDef) ([]db.Statement, error), quote ...func(string) string) ([]db.Statement, error) {
-	keep, drops, err := SchemaDiffParts(from, to, plan, quote...)
+// dialect (db.Capabilities.Dialect) spells the identifiers of the DROP TABLE text (default: ANSI double quotes);
+// on PostgreSQL and MySQL foreign keys that would stand in the way of a change are dropped first and added last.
+func SchemaDiff(from, to []db.TableDef, plan PlanFunc, dialect ...string) ([]db.Statement, error) {
+	keep, drops, err := SchemaDiffParts(from, to, plan, dialect...)
 	return append(keep, drops...), err
 }
 
 // Rebase moves the TO tables of a schema diff into the FROM schema, where the statements run: each table, and
 // each foreign key that referenced the table's own (TO) schema, now names FROM, so a created table references
-// FROM's tables. Keys into a third schema are left alone.
+// FROM's tables; types, defaults and index expressions that name the TO schema follow. Keys into a third schema are left alone.
 func Rebase(to []db.TableDef, from string) {
 	for i := range to {
 		fks := append([]db.ForeignKey(nil), to[i].ForeignKeys...)
@@ -37,75 +37,17 @@ func Rebase(to []db.TableDef, from string) {
 				fks[k].RefSchema = from
 			}
 		}
+		if to[i].Schema != "" && to[i].Schema != from {
+			to[i].Columns, to[i].Indexes = respellDef(to[i], from)
+		}
 		to[i].Schema, to[i].ForeignKeys = from, fks
 	}
 }
 
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
-func SchemaDiffParts(from, to []db.TableDef, plan func(old, new *db.TableDef) ([]db.Statement, error), quote ...func(string) string) (keep, drops []db.Statement, err error) {
-	q := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
-	if len(quote) > 0 {
-		q = quote[0]
-	}
-	old := map[string]*db.TableDef{}
-	for i := range from {
-		old[tableKey(from[i])] = &from[i]
-	}
-	var creates, alters []db.Statement
-	seen := map[string]bool{}
-	var added []db.TableDef
-	for _, t := range to {
-		seen[tableKey(t)] = true
-		if old[tableKey(t)] == nil {
-			added = append(added, t)
-		}
-	}
-	sorted := append([]db.TableDef(nil), to...)
-	sort.Slice(sorted, func(i, j int) bool { return tableKey(sorted[i]) < tableKey(sorted[j]) })
-	createOrder := map[string]int{}
-	for i, t := range depOrder(added) {
-		createOrder[tableKey(t)] = i
-	}
-	var newTables []*db.TableDef
-	for i := range sorted {
-		t := &sorted[i]
-		o := old[tableKey(*t)]
-		if o == nil {
-			newTables = append(newTables, t)
-			continue
-		}
-		sts, err := plan(o, t)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", t.Name, err)
-		}
-		alters = append(alters, sts...)
-	}
-	sort.SliceStable(newTables, func(i, j int) bool {
-		return createOrder[tableKey(*newTables[i])] < createOrder[tableKey(*newTables[j])]
-	})
-	for _, t := range newTables {
-		sts, err := plan(nil, t)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", t.Name, err)
-		}
-		creates = append(creates, sts...)
-	}
-	var gone []db.TableDef
-	for _, t := range from {
-		if !seen[tableKey(t)] {
-			gone = append(gone, t)
-		}
-	}
-	order := depOrder(gone)
-	for i := len(order) - 1; i >= 0; i-- { // children before the tables they reference
-		t := order[i]
-		name := q(t.Name)
-		if t.Schema != "" {
-			name = q(t.Schema) + "." + name
-		}
-		drops = append(drops, db.Statement{Text: "DROP TABLE " + name})
-	}
-	return append(creates, alters...), drops, nil
+func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
+	k, d, err := newDiffer(from, to, plan, strings.Join(dialect, ""), false).steps()
+	return statements(k), statements(d), err
 }
 
 // depOrder sorts tables so that each comes after the tables it references (within the set). Tables

@@ -26,7 +26,7 @@ func TestSchemaDiff(t *testing.T) {
 	if want := []string{"create b", "alter a", `DROP TABLE "s"."c"`}; err != nil || !reflect.DeepEqual(txt, want) {
 		t.Errorf("%v %v", txt, err)
 	}
-	got, _ = SchemaDiff([]db.TableDef{a}, nil, plan, db.MySQL.Quote)
+	got, _ = SchemaDiff([]db.TableDef{a}, nil, plan, "mysql")
 	if got[0].Text != "DROP TABLE `a`" {
 		t.Error(got[0].Text)
 	}

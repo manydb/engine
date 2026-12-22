@@ -15,6 +15,7 @@ var settingDocs = map[string]string{
 	"general.estimate_count_over":  "Estimate the row count instead of counting when the table is larger than this.",
 	"general.default_safe_mode":    "Safe mode for new connections: silent, alert1, alert2, safe1 or safe2.",
 	"general.log_original_values":  "Keep the changed rows of each commit in the history, so it can be undone.",
+	"general.migrations_dir":       "Folder a schema diff saves its up and down files in (empty: a folder per connection in the data folder).",
 	"general.auto_update":          "Check for a newer release at start and install it in the background; it is used from the next start.",
 	"general.hints":                "Actions shown in the terminal status line, in order (comma-separated; empty = built-in set).",
 
@@ -81,7 +82,7 @@ var settingDocs = map[string]string{
 	"web.auto_hide_scrollbars": "Show scrollbars only while scrolling.",
 	"web.toolbar":              "Actions on the web toolbar, in order (comma-separated; empty = built-in set).",
 
-	"queries.shared_dirs": "Extra folders of saved queries (comma-separated).",
+	"queries.shared_dirs": "Extra folders of saved queries and boards shared with a team (comma-separated).",
 
 	"security.lock_after_mins": "Lock after this many idle minutes (0 = never). Set the passcode with manydb -set-passcode.",
 	"security.audit":           "Log every statement that reaches a server (who, when, which connection, the text, the outcome). Read it with manydb -audit.",

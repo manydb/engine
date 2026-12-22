@@ -231,7 +231,7 @@ func (s *sidebar) queryMenu(q store.Query) tea.Cmd {
 	if q.Shared { // a shared folder is read-only
 		list = nil
 		for _, it := range menus.SidebarQuery {
-			if it.Action != "rename" && it.Action != "move" && it.Action != "delete_item" {
+			if it.Action != "rename" && it.Action != "move" && it.Action != "publish" && it.Action != "delete_item" {
 				list = append(list, it)
 			}
 		}
@@ -249,6 +249,8 @@ func (s *sidebar) queryMenu(q store.Query) tea.Cmd {
 			return s.renameQuery(q)
 		case "move":
 			return s.moveQuery(q)
+		case "publish":
+			return w.publishQuery(q)
 		case "reveal":
 			return w.reveal(s.queryFile(q))
 		case "delete_item":
