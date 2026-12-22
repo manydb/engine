@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"manydb/internal/config"
+	_ "manydb/internal/db/mssql"
 	_ "manydb/internal/db/mysql"
 	_ "manydb/internal/db/postgres"
 )
@@ -27,9 +28,13 @@ func realConn(t *testing.T, name string) config.Connection {
 }
 
 func TestCallIsOneTransactionOnRealServers(t *testing.T) {
-	for _, name := range []string{"POSTGRES", "MYSQL"} {
+	for _, name := range []string{"POSTGRES", "MYSQL", "MSSQL"} {
 		t.Run(name, func(t *testing.T) {
 			c := realConn(t, name)
+			begin := "BEGIN"
+			if name == "MSSQL" { // BEGIN alone starts a block there
+				begin = "BEGIN TRANSACTION"
+			}
 			s := New(config.Config{General: config.General{RowLimit: 10, QueryTimeoutSecs: 30}}, []config.Connection{c})
 			tok := &config.MCPToken{Name: "f", Scope: "full"}
 			run := func(sql string) string {
@@ -54,22 +59,28 @@ func TestCallIsOneTransactionOnRealServers(t *testing.T) {
 					t.Errorf("after %s: %s, want %d rows", after, out, want)
 				}
 			}
-			run("BEGIN; DELETE FROM " + tbl + "; ROLLBACK")
+			run(begin + "; DELETE FROM " + tbl + "; ROLLBACK")
 			count(3, "a rolled back delete")
-			if out := run("BEGIN; DELETE FROM " + tbl); !strings.Contains(out, "rolled back") {
+			if out := run(begin + "; DELETE FROM " + tbl); !strings.Contains(out, "rolled back") {
 				t.Errorf("the answer does not say that the open transaction was rolled back: %s", out)
 			}
 			count(3, "a transaction left open")
-			if out, bad := call(t, s, tok, "execute_query", map[string]any{"connection": "c", "sql": "BEGIN; DELETE FROM " + tbl + "; SELECT nope FROM " + tbl}); !bad || !strings.Contains(out, "rolled back") {
+			if out, bad := call(t, s, tok, "execute_query", map[string]any{"connection": "c", "sql": begin + "; DELETE FROM " + tbl + "; SELECT nope FROM " + tbl}); !bad || !strings.Contains(out, "rolled back") {
 				t.Errorf("a failed transaction: %v %s", bad, out)
 			}
 			count(3, "a failed transaction")
-			if out := run("BEGIN; DELETE FROM " + tbl + " WHERE id = 1; COMMIT"); strings.Contains(out, "rolled back") {
+			if out := run(begin + "; DELETE FROM " + tbl + " WHERE id = 1; COMMIT"); strings.Contains(out, "rolled back") {
 				t.Errorf("a committed transaction: %s", out)
 			}
 			count(2, "a commit")
 			run("DELETE FROM " + tbl + " WHERE id = 2; SELECT 1") // no transaction: each statement is committed
 			count(1, "a plain delete")
+			if name == "MSSQL" { // the inner COMMIT ends only the inner BEGIN
+				if out := run(begin + "; " + begin + "; DELETE FROM " + tbl + "; COMMIT"); !strings.Contains(out, "rolled back") {
+					t.Errorf("a nested transaction: %s", out)
+				}
+				count(1, "a nested transaction")
+			}
 			if name == "MYSQL" {
 				if out := run("SET autocommit = 0; DELETE FROM " + tbl); !strings.Contains(out, "rolled back") {
 					t.Errorf("autocommit off: %s", out)
