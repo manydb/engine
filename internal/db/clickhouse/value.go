@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"math/big"
 	"reflect"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -247,25 +245,7 @@ func mapExpr(t, object string) (string, bool) {
 	if !strings.HasPrefix(t, "Map(") || strings.Contains(t, "Tuple(") || dec.Decode(&m) != nil || m == nil {
 		return "", false
 	}
-	return "CAST(" + sqlExpr(m) + ", " + dialect.Literal(t) + ")", true
-}
-
-func sqlExpr(v any) string {
-	switch x := v.(type) {
-	case map[string]any:
-		var parts []string
-		for _, k := range slices.Sorted(maps.Keys(x)) {
-			parts = append(parts, dialect.Literal(k), sqlExpr(x[k]))
-		}
-		return "map(" + strings.Join(parts, ", ") + ")"
-	case []any:
-		parts := make([]string, len(x))
-		for i, e := range x {
-			parts[i] = sqlExpr(e)
-		}
-		return "[" + strings.Join(parts, ", ") + "]"
-	}
-	return dialect.Literal(v) // text, json.Number, bool, nil
+	return "CAST(" + db.ClickHouseExpr(m) + ", " + dialect.Literal(t) + ")", true
 }
 
 func str(v any) string {
