@@ -22,6 +22,9 @@ func (s *Server) history(r *http.Request) (any, error) {
 	if l == nil {
 		l = []store.HistoryEntry{}
 	}
+	for i := range l { // up to 512 KB each, and the list does not show them; the export has them
+		l[i].Original = ""
+	}
 	return l, err
 }
 

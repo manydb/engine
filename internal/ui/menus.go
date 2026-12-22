@@ -305,6 +305,8 @@ func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {
 			return s.addHistoryToQueries(h.SQL)
 		case "copy":
 			return setClip(h.SQL)
+		case "undo_commit":
+			return w.undoCommit(h)
 		case "clear_all":
 			w.a.push(&confirmDlg{title: "Clear all history of " + conn + "?", lines: []string{"This cannot be undone."}, yes: "Clear", danger: true, onYes: func() tea.Cmd {
 				if err := w.a.d.Hist.Clear(conn); err != nil {

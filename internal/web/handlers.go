@@ -735,9 +735,14 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 }
 
 func (ss *session) record(sql, source string, dur time.Duration, orig string) {
+	ss.recordCommit(sql, source, dur, orig, "")
+}
+
+// recordCommit is record for a statement of a commit whose rows were logged under the id commit.
+func (ss *session) recordCommit(sql, source string, dur time.Duration, orig, commit string) {
 	ss.srv.con.add(ss.conn.Name, sql)
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.conn.Name, store.HistoryEntry{Database: ss.o.Sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig})
+		h.Append(ss.conn.Name, store.HistoryEntry{Database: ss.o.Sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
 	}
 }
 
@@ -807,6 +812,39 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return ss.storePlan(stmts, req.ResultID, changes)
+}
+
+// planUndo plans the reverse of a commit from the history ({historyId}). Like every plan it is only sent by apply,
+// after the preview and the safe-mode gate. warnings say what undoing it will overwrite or leave out.
+func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
+	var req struct{ HistoryID string }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if s.o.Hist == nil || req.HistoryID == "" {
+		return nil, bad("historyId is required")
+	}
+	e, err := s.o.Hist.CommitOf(ss.conn.Name, req.HistoryID)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	changes, warnings, err := commitlog.Undo(ctx, ss.o.Sess, e)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	stmts, err := ss.o.Sess.Plan(changes)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	plan, err := ss.storePlan(stmts, "", changes)
+	if err != nil {
+		return nil, err
+	}
+	out := plan.(map[string]any)
+	out["warnings"] = warnings
+	return out, nil
 }
 
 func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
@@ -911,12 +949,17 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: map[string]any{"partial": partial}}
 	}
 	dur := time.Since(start)
+	rows.After(actx, ss.o.Sess)
+	orig, commit := rows.String(), ""
+	if orig != "" {
+		commit = randID(6)
+	}
 	for i, st := range stmts {
 		o := ""
 		if i == 0 { // one record per commit, on its first statement
-			o = rows.String()
+			o = orig
 		}
-		ss.record(st.Shown(), "gui", dur/time.Duration(len(stmts)), o)
+		ss.recordCommit(st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
 	}
 	ss.clearColCache() // structure may have changed
 	if src != "" {     // the snapshot is stale now; a retry must reload instead of re-planning old rows

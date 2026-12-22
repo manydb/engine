@@ -94,3 +94,23 @@ func TestEntryIDCoversAllFields(t *testing.T) {
 		t.Fatalf("n=%d err=%v, entries collapsed", n, err)
 	}
 }
+
+func TestCommitOfAndLoggedRows(t *testing.T) {
+	h := &History{Dir: t.TempDir()}
+	h.Append("c", HistoryEntry{SQL: "one", Source: "gui", Original: `{"v":1}`, Commit: "a"})
+	h.Append("c", HistoryEntry{SQL: "two", Source: "gui", Commit: "a"})
+	h.Append("c", HistoryEntry{SQL: "alone", Source: "gui"})
+	h.Append("c", HistoryEntry{SQL: "huge", Source: "gui", Original: strings.Repeat("x", MaxOriginalBytes+1)})
+	es, err := h.List("c", "", 0)
+	if err != nil || len(es) != 4 || es[0].Original != "" {
+		t.Fatalf("rows too large to log are dropped whole: %d %v", len(es), err)
+	}
+	for i, want := range []string{"huge", "alone", "one", "one"} {
+		if e, err := h.CommitOf("c", es[i].ID); err != nil || e.SQL != want {
+			t.Errorf("%s: got %q %v", es[i].SQL, e.SQL, err)
+		}
+	}
+	if _, err := h.CommitOf("c", "nope"); err == nil {
+		t.Error("unknown id accepted")
+	}
+}

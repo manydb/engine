@@ -87,9 +87,10 @@ func TestBeforeReadsWholeRows(t *testing.T) {
 		change(db.Update, "c", key("a", int64(1), "b", "y"), key("v", "X")),
 		change(db.Delete, "p", key("id", int64(77)), nil),
 	}, false)
-	if len(r.Rows) != 4 {
+	if len(r.Rows) != 5 || r.Rows[2].Op != opInsert || r.Rows[2].Before != nil {
 		t.Fatalf("%s", r)
 	}
+	r.Rows = append(r.Rows[:2], r.Rows[3:]...)
 	if b := r.Rows[0].Before; b["name"].v != "bob" || b["note"].v != "NULL" || len(b) != 4 {
 		t.Errorf("deleted row %v", b)
 	}
@@ -102,8 +103,8 @@ func TestBeforeReadsWholeRows(t *testing.T) {
 	if x := r.Rows[3]; x.Before != nil || x.Note != noteMissing || x.Key["id"].v != int64(77) {
 		t.Errorf("missing row %+v", x)
 	}
-	if Before(bg, s, []db.Change{change(db.Insert, "p", nil, key("id", "9"))}, false).String() != "" {
-		t.Error("an insert alone has no rows to log")
+	if Before(bg, s, nil, false).String() != "" {
+		t.Error("nothing to log")
 	}
 }
 

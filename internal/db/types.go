@@ -220,6 +220,9 @@ type Change struct {
 	ObjRef
 	Key []KeyVal
 	Set []KeyVal
+	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
+	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
+	KeepIdentity bool
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.
