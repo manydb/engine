@@ -40,8 +40,9 @@ type fakeSession struct {
 	usersOn          bool // Caps().Users: the user-management tests
 	ulist            []db.User
 	pins             []*pinnedFake
-	reorder          bool // Caps().ReorderColumns
-	sharedKey        bool // Columns marks the primary key as not unique
+	reorder          bool                        // Caps().ReorderColumns
+	plan             func(explain string) string // the answer to an EXPLAIN
+	sharedKey        bool                        // Columns marks the primary key as not unique
 	adminOpts        []map[string]string
 	userChanges      []db.UserChange
 }
@@ -191,6 +192,9 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 	switch {
 	case strings.HasPrefix(stmt, "EXPLAIN (FORMAT JSON"):
 		plan := `[{"Plan":{"Node Type":"Hash Join","Total Cost":12.5,"Plan Rows":3,"Plans":[{"Node Type":"Seq Scan","Relation Name":"customers","Total Cost":1.5,"Plan Rows":3}]}}]`
+		if f.plan != nil {
+			plan = f.plan(stmt)
+		}
 		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "QUERY PLAN", Type: "json"}}, Rows: [][]any{{plan}}}, nil
 	case strings.Contains(stmt, "boom"):
 		return nil, errors.New("syntax error near boom")
