@@ -99,12 +99,11 @@ func (w *Workspace) showDiagram(tbls []diagram.Table, schema, focus string, sche
 			}})
 			return nil
 		},
-		"a":       handover(func() tea.Cmd { return w.diagramAddFK(tbls, schema, reopen) }),
-		"x":       handover(func() tea.Cmd { return w.diagramDropTable(tbls, reopen) }),
-		"S":       switchSchema,
-		"shift+S": switchSchema,
-		"y":       func() tea.Cmd { return w.diagramCopyColumn(tbls) },
-		"c":       func() tea.Cmd { return w.diagramSetColor(tbls, schema, colors) },
+		"a": handover(func() tea.Cmd { return w.diagramAddFK(tbls, schema, reopen) }),
+		"x": handover(func() tea.Cmd { return w.diagramDropTable(tbls, reopen) }),
+		"S": switchSchema,
+		"y": func() tea.Cmd { return w.diagramCopyColumn(tbls) },
+		"c": func() tea.Cmd { return w.diagramSetColor(tbls, schema, colors) },
 	}
 	w.a.push(d)
 }

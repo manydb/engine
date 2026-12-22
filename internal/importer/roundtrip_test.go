@@ -226,3 +226,30 @@ func TestEveryRowIsExported(t *testing.T) {
 		}
 	})
 }
+
+// TestImportIsOneTransaction: a bad row in a later batch leaves nothing behind, a table the import made included.
+func TestImportIsOneTransaction(t *testing.T) {
+	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
+		if c.name == "duckdb" || c.name == "clickhouse" || c.name == "oracle" {
+			t.Skip("each batch is on its own here")
+		}
+		count := func() string { return db.FormatValue(query(t, s, on("SELECT COUNT(*) FROM T ")).Rows[0][0]) }
+		before := count()
+		o := Options{Source: "csv", Header: true, Table: ref, Driver: driver, Batch: 1}
+		err := Run(context.Background(), s, strings.NewReader("id,txt\n77,a\n78,b\n77,c\n"), o, nil)
+		if err == nil || !strings.Contains(err.Error(), "rolled back, no rows were imported") || count() != before {
+			t.Errorf("%v; %s rows, want %s", err, count(), before)
+		}
+		if err := Run(context.Background(), s, strings.NewReader("id,txt\n77,a\n78,b\n"), o, nil); err != nil {
+			t.Error(err)
+		}
+		if c.name == "mysql" || c.name == "mariadb" {
+			return // they commit CREATE TABLE
+		}
+		query(t, s, on("DROP TABLE T "))
+		o.CreateTable, o.ColumnTypes = true, map[string]string{"n": "int"}
+		if err := Run(context.Background(), s, strings.NewReader("n\n1\n2\n"), o, nil); err != nil || count() != "2" {
+			t.Errorf("new table: %v", err)
+		}
+	})
+}

@@ -18,6 +18,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/export"
+	"manydb/internal/keymap"
 	"manydb/internal/store"
 )
 
@@ -324,7 +325,7 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if !ok {
 		return d, nil
 	}
-	switch k.Keystroke() {
+	switch keymap.FromMsg(k) {
 	case "esc", "ctrl+c", "q":
 		if !d.running {
 			return nil, nil
