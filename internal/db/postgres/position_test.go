@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,6 +22,10 @@ func TestWithPosition(t *testing.T) {
 	pe.Position = 27 + 15
 	if got := withPosition(pe, wrapped, stmt).Error(); got != `ERROR: relation "nope" does not exist (SQLSTATE 42P01) at line 3, column 8` {
 		t.Fatalf("paged: %s", got)
+	}
+	pe.Hint, pe.Detail = "Perhaps you meant nap.", "Key (email)=(ann@x.io)"
+	if got := withPosition(pe, stmt+strings.Repeat(" ", 20), stmt).Error(); !strings.HasSuffix(got, "\nHINT: Perhaps you meant nap.") || strings.Contains(got, "ann@") {
+		t.Fatalf("hint: %s", got)
 	}
 	plain := errors.New("x")
 	if withPosition(plain, stmt, stmt) != plain {
