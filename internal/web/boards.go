@@ -13,7 +13,7 @@ func boardJSON(b board.Board) map[string]any {
 	if b.Err != nil {
 		e = b.Err.Error()
 	}
-	return map[string]any{"name": b.Name, "refreshSecs": b.RefreshSecs, "connection": b.Connection, "vars": nonNil(b.Vars), "panels": nonNil(b.Panels), "error": e}
+	return map[string]any{"name": b.Name, "refreshSecs": b.RefreshSecs, "connection": b.Connection, "vars": nonNil(b.Vars), "panels": nonNil(b.Panels), "error": e, "shared": b.Shared}
 }
 
 func nonNil[T any](l []T) []T {
@@ -126,7 +126,7 @@ func (s *Server) boardDuplicate(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.Name, b.Path = strings.TrimSpace(req.NewName), ""
+	b.Name, b.Path, b.Shared = strings.TrimSpace(req.NewName), "", false
 	if err := b.Save(); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -207,6 +207,9 @@ func (s *Server) boardPut(r *http.Request) (any, error) {
 	}
 	nb := board.Board{Name: req.Name, RefreshSecs: req.RefreshSecs, Connection: req.Connection, Vars: req.Vars, Panels: req.Panels}
 	old, had := boardNamed(r.PathValue("name"))
+	if old.Shared {
+		return nil, bad("%v", board.ErrShared)
+	}
 	if had && req.Connection == "" { // the pin (set in the terminal or earlier) survives a save that does not name one
 		nb.Connection = old.Connection
 	}
@@ -228,6 +231,9 @@ func (s *Server) boardDelete(r *http.Request) (any, error) {
 	b, ok := boardNamed(r.PathValue("name"))
 	if !ok {
 		return nil, bad("no board named %q", r.PathValue("name"))
+	}
+	if b.Shared {
+		return nil, bad("%v", board.ErrShared)
 	}
 	return nil, os.Remove(b.Path)
 }

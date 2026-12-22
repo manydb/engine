@@ -131,7 +131,7 @@ func (u *undo) check(row *Row) error {
 			return has(row.Before, row.Masked)
 		}
 		for _, c := range u.cols[row.ref] {
-			if _, ok := row.Before[c.Name]; ok && identityAlways(c) && u.sess.Caps().Dialect == "oracle" {
+			if _, ok := row.Before[c.Name]; ok && c.AlwaysIdentity() && u.sess.Caps().Dialect == "oracle" {
 				return fmt.Errorf("Oracle does not take a value for %s, which it always generates", c.Name)
 			}
 		}
@@ -224,13 +224,12 @@ func (u *undo) reverse(row *Row) (db.Change, bool) {
 		c.Kind = db.Insert
 		for _, col := range u.cols[row.ref] {
 			v, ok := row.Before[col.Name]
-			extra := strings.ToUpper(col.Extra)
 			switch {
 			case !ok: // added to the table since: it gets its default
-			case strings.Contains(extra, "GENERATED ALWAYS AS (") || strings.HasPrefix(extra, "AS "): // computed from the others
+			case col.Generated(): // computed from the others
 			case u.sess.Caps().Dialect == "mssql" && (strings.EqualFold(col.Type, "timestamp") || strings.EqualFold(col.Type, "rowversion")):
 			default:
-				c.KeepIdentity = c.KeepIdentity || identityAlways(col)
+				c.KeepIdentity = c.KeepIdentity || col.AlwaysIdentity()
 				c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: v.v})
 			}
 		}
@@ -241,12 +240,6 @@ func (u *undo) reverse(row *Row) (db.Change, bool) {
 		}
 	}
 	return c, true
-}
-
-// identityAlways: the server refuses a value for the column unless it is told to keep it (db.Change.KeepIdentity).
-func identityAlways(c db.Column) bool {
-	extra := strings.ToUpper(c.Extra)
-	return strings.Contains(extra, "GENERATED ALWAYS AS IDENTITY") || strings.HasPrefix(extra, "IDENTITY(")
 }
 
 func (u *undo) names(row *Row) (out []string) {

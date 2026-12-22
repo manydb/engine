@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"manydb/internal/store"
 	"strings"
 	"testing"
@@ -105,5 +106,27 @@ func TestHistoryListLeavesRowsOut(t *testing.T) {
 	defer res.Body.Close()
 	if body, _ := io.ReadAll(res.Body); strings.Contains(string(body), "secret") || !strings.Contains(string(body), "DELETE") {
 		t.Errorf("%s", body)
+	}
+}
+
+// T-SQL needs no ; between statements: a DELETE behind a SELECT is refused on a read-only connection and asked about
+// in safe mode, a column named like a write is not (#60).
+func TestTSQLWriteBehindSelectIsGated(t *testing.T) {
+	const write, read = "select 1\ndelete from t", "with c as (select [delete] from t) select * from c"
+	for _, c := range []struct {
+		readOnly bool
+		safe     string
+		code     int
+	}{{true, "", 403}, {false, "alert2", 409}} {
+		e := newEnv(t, c.safe)
+		e.s.o.Conns[0].ReadOnly = c.readOnly
+		e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "mssql", Editor: "sql", Transactions: true} }
+		id := e.open()
+		if code, _ := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": write}, "tok"); code != c.code {
+			t.Errorf("write with %+v: %d", c, code)
+		}
+		if code, _ := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": read}, "tok"); code != 200 {
+			t.Errorf("read with %+v: %d", c, code)
+		}
 	}
 }

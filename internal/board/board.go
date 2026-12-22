@@ -4,16 +4,20 @@ package board
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/share"
 )
 
 type Var struct {
@@ -39,6 +43,7 @@ type Board struct {
 	Vars        []Var   `toml:"var"`
 	Panels      []Panel `toml:"panel"`
 	Path        string  `toml:"-"`
+	Shared      bool    `toml:"-"` // from a shared folder: read-only, and Name starts with the folder's
 	Err         error   `toml:"-"`
 }
 
@@ -48,6 +53,18 @@ type PanelResult struct {
 	Series db.ChartSeries
 	Number string
 	Err    error
+}
+
+var (
+	sharedMu   sync.RWMutex
+	sharedDirs []string
+)
+
+// SetSharedDirs says which shared folders ([queries] shared_dirs) List looks for boards in, besides Dir.
+func SetSharedDirs(dirs []string) {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	sharedDirs = slices.Clone(dirs)
 }
 
 func Dir() string { return filepath.Join(config.DataDir(), "boards") }
@@ -60,7 +77,8 @@ func Load(path string) (Board, error) {
 	return b, nil
 }
 
-// List parses every *.toml in Dir; a bad file becomes a Board named after the file with Err set.
+// List parses every *.toml in Dir, then those in the boards folder of each shared folder; a bad file becomes a Board
+// named after the file with Err set.
 func List() ([]Board, error) {
 	files, err := filepath.Glob(filepath.Join(Dir(), "*.toml"))
 	if err != nil {
@@ -74,7 +92,62 @@ func List() ([]Board, error) {
 		}
 		out = append(out, b)
 	}
+	sharedMu.RLock()
+	dirs := sharedDirs
+	sharedMu.RUnlock()
+	for _, d := range dirs {
+		es, _ := os.ReadDir(filepath.Join(d, share.BoardsDir)) // no such folder: it shares no boards
+		for _, e := range es {
+			f := filepath.Join(d, share.BoardsDir, e.Name())
+			if e.IsDir() || filepath.Ext(f) != ".toml" || !share.Inside(d, f) {
+				continue
+			}
+			b, err := Load(f)
+			if err != nil {
+				b = Board{Name: e.Name(), Err: err}
+			}
+			b.Path, b.Shared, b.Name = f, true, filepath.Base(d)+"/"+b.Name
+			out = append(out, b)
+		}
+	}
 	return out, nil
+}
+
+// OwnName is the board's name without the shared folder in front.
+func (b Board) OwnName() string {
+	if _, n, ok := strings.Cut(b.Name, "/"); ok && b.Shared {
+		return n
+	}
+	return b.Name
+}
+
+// ErrShared refuses a change to a board of a shared folder.
+var ErrShared = errors.New("a shared board is read-only: duplicate it and change the copy")
+
+// Publish writes the board into the shared folder dir. An existing file is share.ErrExists unless overwrite is set.
+func Publish(dir string, b Board, overwrite bool) error {
+	n, err := b.fileName()
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(b); err != nil {
+		return err
+	}
+	return share.Write(dir, share.BoardsDir+"/"+n, buf.Bytes(), overwrite)
+}
+
+func (b Board) fileName() (string, error) {
+	n := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == 0 {
+			return '_'
+		}
+		return r
+	}, b.Name)
+	if n == "" || n == "." || n == ".." {
+		return "", fmt.Errorf("board needs a usable name")
+	}
+	return n + ".toml", nil
 }
 
 // Save writes b to b.Path, or <Dir>/<name>.toml when Path is empty. It works on a copy; use b.Save to
@@ -83,22 +156,20 @@ func Save(b Board) error { return b.Save() }
 
 // Save writes b to b.Path, or <Dir>/<name>.toml when Path is empty (and records it in b).
 func (b *Board) Save() error {
+	if b.Shared {
+		return ErrShared
+	}
 	if rel, err := filepath.Rel(Dir(), b.Path); b.Path != "" && (err != nil || strings.HasPrefix(rel, "..")) {
 		b.Path = "" // a Path outside the boards dir is not ours to write
 	}
 	if b.Path == "" {
-		n := strings.Map(func(r rune) rune {
-			if r == '/' || r == '\\' || r == 0 {
-				return '_'
-			}
-			return r
-		}, b.Name)
-		if n == "" || n == "." || n == ".." {
-			return fmt.Errorf("board needs a usable name")
+		n, err := b.fileName()
+		if err != nil {
+			return err
 		}
-		b.Path = filepath.Join(Dir(), n+".toml")
+		b.Path = filepath.Join(Dir(), n)
 		if _, err := os.Stat(b.Path); err == nil {
-			return fmt.Errorf("board %q already exists", n)
+			return fmt.Errorf("board %q already exists", strings.TrimSuffix(n, ".toml"))
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(b.Path), 0o700); err != nil {

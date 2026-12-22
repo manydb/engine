@@ -43,5 +43,7 @@ var Dialogs = []Dialog{
 	{"New table", "func (ws *Workspace) newTableDialog(", "New table"},
 	{"Column header menu", "func (m colMenu) open(", "export function ItemMenu("},
 	{"Open anything", "Open anything", "export function Palette("},
+	{"Shared folders (pull, preview, push)", "func (w *Workspace) sharedFolders(", "export function SharedDialog("},
+	{"Publish to a shared folder", "func (w *Workspace) publish(", "export function PublishDialog("},
 	{"Key bindings help", "type helpDlg struct", "function Help("},
 }

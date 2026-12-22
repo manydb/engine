@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -52,6 +53,29 @@ func oneLine(s string) string {
 	return strings.NewReplacer("\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\t", "→").Replace(s)
 }
 
+// visible draws the characters of s that a terminal acts on or that reorder text, so the text shown is the text the
+// string holds: control characters as their picture (␛), C1 and bidirectional controls as <U+202E>. Line breaks stay.
+func visible(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ReplaceAll(s, "\r\n", "\n") {
+		switch {
+		case r == '\n':
+			b.WriteRune(r)
+		case r == '\t':
+			b.WriteRune('→')
+		case r < 0x20:
+			b.WriteRune(0x2400 + r)
+		case r == 0x7f:
+			b.WriteRune('␡')
+		case r < 0xa0 && r > 0x7f, r == 0x61c, r == 0x200b, r == 0x200e, r == 0x200f, r >= 0x2028 && r <= 0x202e, r >= 0x2060 && r <= 0x2069, r == 0xfeff:
+			fmt.Fprintf(&b, "<U+%04X>", r)
+		default:
+			b.WriteRune(r) // an invalid byte becomes U+FFFD here
+		}
+	}
+	return b.String()
+}
+
 // savedQueryName checks the "Add to saved queries" form before it closes (store.Queries.Save would refuse it).
 func savedQueryName(v map[string]string) error {
 	name := v["name"]
@@ -65,13 +89,7 @@ func savedQueryName(v map[string]string) error {
 }
 
 // sqlLines splits a statement for a preview: line breaks stay, a tab shows as → like in the grid.
-func sqlLines(s string) []string {
-	ls := strings.Split(s, "\n")
-	for i, l := range ls {
-		ls[i] = oneLine(l)
-	}
-	return ls
-}
+func sqlLines(s string) []string { return strings.Split(visible(s), "\n") }
 
 // cellText is how a value is shown in the grid.
 func cellText(v any) string {
