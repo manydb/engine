@@ -109,3 +109,10 @@ func TestIntegrationEditsOfHarderKeysAndTypes(t *testing.T) {
 		t.Errorf("IN with a quoted comma: %v %v", r, err)
 	}
 }
+
+func TestIntegrationUnknownKeyspace(t *testing.T) {
+	s := open(t)
+	if _, err := s.Exec(context.Background(), "USE nowhere", 0); err == nil || !strings.Contains(err.Error(), `keyspace "nowhere"`) {
+		t.Errorf("USE of a keyspace that does not exist: %v", err)
+	}
+}
