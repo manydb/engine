@@ -63,6 +63,8 @@ type session struct {
 	pinMu    sync.Mutex
 	pins     map[string]db.Session // query tab id -> its dedicated connection (db.Pinner)
 	pinUsed  map[string]time.Time  // query tab id -> last statement (guarded by pinMu)
+	pinBusy  map[string]int        // query tab id -> runs in progress on its connection (guarded by pinMu)
+	pinLost  map[string]lostPin    // query tab id -> its open transaction was rolled back by the sweep (guarded by pinMu)
 	curMu    sync.Mutex
 	curs     map[string]*openResult // cursor id -> a cut result still open on the server (cursors.go)
 	pinTx    map[string]pinState    // query tab id -> how it was pinned and whether a transaction is open (guarded by pinMu)

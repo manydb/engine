@@ -595,6 +595,8 @@ type execRun struct {
 	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
+
+	release func() // ends the use of the pinned connection; call it when the batch is over
 }
 
 // done reports the tab's pin and transaction state after ran (the statements that were sent) for the response.
@@ -618,6 +620,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
+		return nil, 0, nil, run, err
+	}
+	if err := ss.lostTx(req.Pin); err != nil { // before the gate: there is nothing to confirm
 		return nil, 0, nil, run, err
 	}
 	dialect := ss.o.Sess.Caps().Dialect
@@ -676,7 +681,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		ss.closeCursors(run.tab)
 	}
 	run.pin, run.auto = ss.autoPin(req.Tab, req.Pin, stmts)
-	if sess, err = ss.pinned(run.pin); err != nil {
+	if sess, run.release, err = ss.usePin(run.pin); err != nil {
 		return nil, 0, nil, run, err
 	}
 	return stmts, limit, sess, run, nil
@@ -729,6 +734,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer run.release()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {
