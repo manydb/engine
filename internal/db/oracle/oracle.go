@@ -185,7 +185,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if name.String == "" {
 		name.String = c.Database
 	}
-	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, ReturnsRows: returnsRows}), info, name.String, schema.String)
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, ReturnsRows: returnsRows, Dialect: "oracle"}), info, name.String, schema.String)
 	sqlbase.Base(s).Dial = dial
 	return s, nil
 }

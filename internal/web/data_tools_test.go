@@ -1,7 +1,9 @@
 package web
 
 import (
+	"fmt"
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,5 +144,22 @@ func TestSchemaDiffWithConnection(t *testing.T) {
 		if code, _ := e.call("POST", path, map[string]any{"from": "public", "with": with, "to": "other"}, "tok"); code < 400 || code >= 500 {
 			t.Errorf("%s: %d", with, code)
 		}
+	}
+}
+
+// #69: a bulk update converts typed values like a cell edit does.
+func TestBulkUpdateTypesValues(t *testing.T) {
+	e := newEnv(t, "")
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "mysql", Editor: "sql", Transactions: true} }
+	id := e.open()
+	body := func(val string) map[string]any {
+		return map[string]any{"ref": map[string]string{"Name": "bits"}, "set": []map[string]any{{"col": "flags", "val": val}},
+			"filters": map[string]any{"Filters": []map[string]any{{"Column": "id", "Op": "=", "Value": "1", "Enabled": true}}}}
+	}
+	if out := e.ok("POST", "/api/sessions/"+id+"/tools/bulk-update", body("6")); !strings.Contains(fmt.Sprint(out["statements"]), "`flags` = 6 ") {
+		t.Errorf("%v", out)
+	}
+	if code, out := e.call("POST", "/api/sessions/"+id+"/tools/bulk-update", body("abc"), "tok"); code != 400 {
+		t.Errorf("abc for a BIT column: %d %v", code, out)
 	}
 }

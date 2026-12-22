@@ -492,7 +492,7 @@ type rowsReq struct {
 }
 
 func (q rowsReq) query() db.RowQuery {
-	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset}
+	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
 }
 
 func (s *Server) rows(ss *session, r *http.Request) (any, error) {
