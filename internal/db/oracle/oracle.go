@@ -120,12 +120,6 @@ func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
 	return []string{"ALTER TABLE " + tbl + " MODIFY (" + t + ")"}, nil
 }
 
-type dialer struct{ f db.DialFunc }
-
-func (d dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return d.f(ctx, network, addr)
-}
-
 // nls makes dates and timestamps read and written as ISO text, whatever the server's territory.
 var nls = []string{
 	"ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
@@ -168,10 +162,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if err != nil {
 		return nil, err
 	}
-	conn := goora.NewConnector(text)
-	if oc, ok := conn.(*goora.OracleConnector); ok && dial != nil {
-		oc.Dialer(dialer{dial})
-	}
+	conn := connector{Connector: goora.NewConnector(text), text: text, dial: dial}
 	pool := sql.OpenDB(sqlbase.BootConnector{Connector: conn, Stmts: append(append([]string{}, nls...), c.Bootstrap...)})
 	pool.SetMaxOpenConns(8)
 	pool.SetMaxIdleConns(8)

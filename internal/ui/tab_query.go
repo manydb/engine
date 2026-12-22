@@ -505,12 +505,12 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 func (t *queryTab) Close() {
 	t.closed = true
 	t.closeCursors()
-	if t.pin != nil {
-		t.pin.Close() // ends an open transaction: the close paths asked first (askClose)
-		t.pin, t.inTx = nil, false
-	}
-	if t.cancel != nil {
+	if t.cancel != nil { // before the pin: closing it waits for the statement that runs on it
 		t.cancel()
+	}
+	if t.pin != nil {
+		go t.pin.Close() // ends an open transaction: the close paths asked first (askClose). It may wait for a stuck statement
+		t.pin, t.inTx = nil, false
 	}
 	t.queue = nil
 	t.running = false

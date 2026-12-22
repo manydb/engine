@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"manydb/internal/db"
 )
@@ -53,17 +54,41 @@ type SQLBackend struct {
 	pinned bool      // every statement runs on conn
 	conn   *sql.Conn // nil once a pinned backend is closed
 	script *script   // set when it is pinned to run a file
+	abort  func()    // ends a statement that is still running on conn, and the connection with it; nil = no way to
+}
+
+// Aborter is a driver connection that can be ended while a statement runs on it.
+type Aborter interface{ Abort() }
+
+// closeWait is how long closing a pinned connection waits for the statement that runs on it.
+var closeWait = 5 * time.Second
+
+var errPinBusy = errors.New("the statement before this one is still running on the tab's connection: wait for it, or close the tab, which ends its transaction")
+
+// lock takes a pinned connection for one statement, or gives up with ctx.
+func (b *SQLBackend) lock(ctx context.Context) error {
+	for !b.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (%w)", errPinBusy, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if b.conn == nil {
+		b.mu.Unlock()
+		return errors.New("pinned session closed")
+	}
+	return nil
 }
 
 func NewSQL(pool *sql.DB, o SQLOptions) *SQLBackend { return &SQLBackend{DB: pool, Opts: o} }
 
 func (b *SQLBackend) Ping(ctx context.Context) error {
 	if b.pinned {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.conn == nil {
-			return errors.New("pinned session closed")
+		if err := b.lock(ctx); err != nil {
+			return err
 		}
+		defer b.mu.Unlock()
 		return b.conn.PingContext(ctx)
 	}
 	return b.DB.PingContext(ctx)
@@ -71,6 +96,16 @@ func (b *SQLBackend) Ping(ctx context.Context) error {
 
 func (b *SQLBackend) Close() error {
 	if b.pinned { // a pinned backend returns its connection; an open transaction is rolled back first
+		if b.abort != nil { // a statement that waits for a lock would keep the tab open for as long
+			wait, cancel := context.WithTimeout(context.Background(), closeWait)
+			err := b.lock(wait)
+			cancel()
+			if err == nil {
+				b.mu.Unlock()
+			} else if errors.Is(err, errPinBusy) {
+				b.abort()
+			}
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.conn == nil {
@@ -101,6 +136,12 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 			return nil, err
 		}
 	}
+	c.Raw(func(dc any) error {
+		if a, ok := dc.(Aborter); ok {
+			p.abort = a.Abort
+		}
+		return nil
+	})
 	return p, nil
 }
 
@@ -192,11 +233,10 @@ func (b *SQLBackend) args(in []any) []any {
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
 	var q Queryer = b.DB
 	if b.pinned {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.conn == nil {
-			return nil, errors.New("pinned session closed")
+		if err := b.lock(ctx); err != nil {
+			return nil, err
 		}
+		defer b.mu.Unlock()
 		q = b.conn
 	}
 	if !b.pinned && db.TxVerb(b.Opts.Dialect, text) == 1 { // the pool does not end a transaction on a connection it takes back
@@ -230,6 +270,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		return &db.Result{Affected: n, Message: AffectedMessage(n)}, nil
 	}
 	if !b.pinned && b.Opts.Locks != nil && b.Opts.Locks(text) {
+		ctx = db.OwnTx(ctx)
 		tx, err := b.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
@@ -313,11 +354,10 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 
 func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
 	if b.pinned {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.conn == nil {
-			return 0, errors.New("pinned session closed")
+		if err := b.lock(ctx); err != nil {
+			return 0, err
 		}
+		defer b.mu.Unlock()
 	}
 	if b.script != nil {
 		return b.runScript(ctx, stmts, atomic)
@@ -337,6 +377,9 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 	tx, err := b.begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
+	}
+	if _, joined := tx.(savepoint); !joined {
+		ctx = db.OwnTx(ctx)
 	}
 	for i := range stmts {
 		if err := b.runOne(ctx, tx, stmts, i); err != nil {
