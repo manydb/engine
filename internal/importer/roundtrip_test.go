@@ -43,7 +43,7 @@ var trips = []trip{
 		`SELECT id, hex(bin), ts::VARCHAR, d::VARCHAR FROM T ORDER BY id`},
 	{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb",
 		`CREATE TABLE T (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, txt text, bin bytea, ts timestamp, tz timestamptz, d date, n numeric(10,2), f float8, ok bool, j json, a int[], g text GENERATED ALWAYS AS (upper(txt)) STORED)`,
-		[]string{`INSERT INTO T (txt,bin,ts,tz,d,n,f,ok,j,a) VALUES ('it''s \ é', '\x00ff27', '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05+05:30', '2024-01-02', -1.50, -0.25, true, '{"k": [1]}', '{1,NULL}')`, `INSERT INTO T (txt) VALUES (NULL)`, `INSERT INTO T (txt, bin) VALUES ('', '')`},
+		[]string{`INSERT INTO T (txt,bin,ts,tz,d,n,f,ok,j,a) VALUES ('it''s \ é', '\x00ff27', '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05+05:30', '2024-01-02', -1.50, -0.25, true, '{"k":[1]}', '{1,NULL}')`, `INSERT INTO T (txt) VALUES (NULL)`, `INSERT INTO T (txt, bin) VALUES ('', '')`},
 		`SELECT id, encode(bin, 'hex'), ts::text, d::text, g FROM T ORDER BY id`},
 	{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb",
 		`CREATE TABLE T (id int AUTO_INCREMENT PRIMARY KEY, txt text, bin varbinary(9), bl blob, dt datetime(6), ts timestamp NULL, d date, t time, n decimal(10,2), f double, b bit(9), j json, y year, g varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED, v int AS (year(d)) VIRTUAL)`,
@@ -159,6 +159,32 @@ func TestSQLRoundTrip(t *testing.T) {
 		}
 		if after := content(t, s, ref, on(c.check)); after != before {
 			t.Errorf("before\n%s\nafter\n%s\nfile\n%s", before, after, b.String())
+		}
+	})
+}
+
+// TestTextRoundTrip: the same through CSV with a decimal comma, and through JSON.
+func TestTextRoundTrip(t *testing.T) {
+	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
+		ctx := context.Background()
+		if c.name == "mssql" { // a text cell has six decimals and no offset
+			query(t, s, strings.Replace(on("FROM T "), "FROM", "UPDATE", 1)+"SET dt2 = NULL, dto = NULL")
+		}
+		before := content(t, s, ref, on(c.check))
+		comma := config.CSV{Delimiter: ";", Decimal: ",", NullAs: `\N`}
+		for _, f := range []string{"csv", "json"} {
+			var b bytes.Buffer
+			if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: export.Format(f), CSV: comma, Dialect: s.Caps().Dialect}, &b, nil); err != nil {
+				t.Fatal(err)
+			}
+			query(t, s, on("DROP TABLE T "))
+			query(t, s, on(c.ddl))
+			if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: Source(f), CSV: comma, Header: true, Table: ref, Driver: driver}, nil); err != nil {
+				t.Fatalf("%s: %v\n%s", f, err, b.String())
+			}
+			if after := content(t, s, ref, on(c.check)); after != before {
+				t.Errorf("%s: before\n%s\nafter\n%s\nfile\n%s", f, before, after, b.String())
+			}
 		}
 	})
 }
