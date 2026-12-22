@@ -176,25 +176,53 @@ func lexSelect(s, dialect string) (toks []sqlTok, ok bool) { return lexQuery(s, 
 
 // lexQuery is lexSelect that can also read [name] as a quoted identifier (SQL Server).
 func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
-	dqString := dialect == "mysql" || dialect == "mariadb"
+	dialect, lex := cutLexer(dialect)
+	if dialect == "mariadb" {
+		dialect = "mysql"
+	}
+	r, my := rulesFor(dialect), dialect == "mysql"
+	dqString := my && !strings.Contains(lex, LexAnsi)
+	execComment := 0 // inside /*! ... */, which MySQL runs
 	i, n := 0, len(s)
 	for i < n {
 		c := s[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
-		case c == '-' && i+1 < n && s[i+1] == '-':
-			for i < n && s[i] != '\n' {
+		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash:
+			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
 				i++
 			}
-		case c == '/' && i+1 < n && s[i+1] == '*':
-			j := strings.Index(s[i+2:], "*/")
-			if j < 0 {
-				return nil, false
+		case my && (strings.HasPrefix(s[i:], "/*!") || strings.HasPrefix(s[i:], "/*M!")):
+			execComment++
+			for i += 3; i < n && (s[i] == '!' || s[i] >= '0' && s[i] <= '9'); i++ {
 			}
-			i += j + 4
+		case execComment > 0 && strings.HasPrefix(s[i:], "*/"):
+			execComment--
+			i += 2
+		case c == '/' && i+1 < n && s[i+1] == '*':
+			depth := 1
+			for i += 2; depth > 0; i++ {
+				switch {
+				case i+1 >= n:
+					return nil, false
+				case s[i] == '*' && s[i+1] == '/':
+					depth--
+					i++
+				case (r.pg || r.nested) && s[i] == '/' && s[i+1] == '*':
+					depth++
+					i++
+				}
+			}
+		case r.qquote && c == '\'' && i > 0 && (s[i-1] == 'q' || s[i-1] == 'Q') && qQuoteEnd(s, i) > 0:
+			i = qQuoteEnd(s, i)
+			toks = append(toks, sqlTok{quoted: true, str: true})
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(s[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(s, i)
+			toks = append(toks, sqlTok{quoted: true, str: true})
 		case c == '\'' || c == '"' || c == '`':
-			j := skipQuoted(s, i, false)
+			backslash := r.backslash && (c != '`' || !my) || r.pg && c == '\'' && i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') && (i < 2 || !isWord(s[i-2]))
+			j := skipQuoted(s, i, escapes(lex, c, backslash))
 			if j > n || j <= i+1 || s[j-1] != c {
 				return nil, false
 			}
@@ -222,6 +250,14 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 				return nil, false
 			}
 			return toks, true
+		case r.dollar && dollarTag(s, i) != "":
+			tag := dollarTag(s, i)
+			j := strings.Index(s[i+len(tag):], tag)
+			if j < 0 {
+				return nil, false
+			}
+			toks = append(toks, sqlTok{s: s[i+len(tag) : i+len(tag)+j], quoted: true, str: true})
+			i += j + 2*len(tag)
 		case isWord(c) || c > 127 || c == '$':
 			j := i
 			for j < n && (isWord(s[j]) || s[j] > 127 || s[j] == '$') {
