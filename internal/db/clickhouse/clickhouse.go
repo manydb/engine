@@ -73,6 +73,8 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	for _, b := range c.Bootstrap {
 		if m := setRe.FindStringSubmatch(b); m != nil {
 			opts.Settings[m[1]] = settingValue(m[2])
+		} else if m := useRe.FindStringSubmatch(b); m != nil { // the session's database, not one connection's
+			opts.Auth.Database = m[1] + m[2] + m[3]
 		} else {
 			once = append(once, b)
 		}

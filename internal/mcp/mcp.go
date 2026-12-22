@@ -91,6 +91,9 @@ func New(cfg config.Config, conns []config.Connection) *Server {
 // guarded opens a connection through s.connect and wraps the session with the connection's mask rules and the
 // audit log: an agent sees masked columns masked, and its statements are logged like anyone else's.
 func (s *Server) guarded(ctx context.Context, c config.Connection) (db.Session, func(), error) {
+	if err := s.audit.ReadyFor(c); err != nil {
+		return nil, nil, err
+	}
 	sess, closer, err := s.connect(ctx, c)
 	if err != nil {
 		return nil, nil, err
