@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -53,6 +56,7 @@ type sidebar struct {
 	loading     bool
 	open        map[string]bool // expanded Redis key folders
 	loadSeq     int
+	loads       int // object lists taken in so far
 	prefetchSeq int
 	err         string
 	q           lineEdit
@@ -66,6 +70,79 @@ type sidebar struct {
 	qsort       string             // saved-queries order: name | created | modified
 	marks       map[string]bool    // multi-select (mark): objKey of the ticked tables
 	colsPending map[db.ObjRef]bool // column fetches in flight for expanded tables
+	built       struct {           // the list rows() built last, kept while everything it was built from is the same
+		ok   bool
+		from rowsFrom
+		meta []metaUsed
+		rows []sbRow
+	}
+}
+
+// rowsFrom is everything rows() reads apart from the column lists (metaUsed). The object, query and history lists
+// are replaced as a whole when they are loaded, never changed in place, so where they start and how long they are
+// tells one list from the next (loads counts the object lists too: a driver may hand out the same slice again).
+type rowsFrom struct {
+	tab, nobjs, nqueries, nhist, loads                           int
+	objs                                                         *db.Object
+	queries                                                      *store.Query
+	hist                                                         *store.HistoryEntry
+	q, qsort, pins, recent, groups                               string
+	showRecent, showFn, showSeq, showTypes, fuzzy, redis, sorted bool
+	open, cols                                                   uint64
+}
+
+// metaUsed is a column list rows() showed under an expanded table: the rows are stale once the list is another one.
+type metaUsed struct {
+	ref  db.ObjRef
+	cols *db.Column
+	n    int
+	ok   bool
+}
+
+func metaOf(m map[db.ObjRef][]db.Column, ref db.ObjRef) metaUsed {
+	cols, ok := m[ref]
+	return metaUsed{ref: ref, cols: first(cols), n: len(cols), ok: ok}
+}
+
+// first is where a list starts (nil for an empty one): with its length, which list it is.
+func first[T any](l []T) *T {
+	if len(l) == 0 {
+		return nil
+	}
+	return &l[0]
+}
+
+// setHash is a hash of the keys of m that are set, whatever order the map gives them in.
+func setHash(m map[string]bool) (h uint64) {
+	for k, on := range m {
+		if on {
+			f := fnv.New64a()
+			f.Write([]byte(k))
+			h += f.Sum64() | 1
+		}
+	}
+	return h
+}
+
+// rowsFrom collects what the list is built from. The stored lists (pinned, recent, groups) are short.
+func (s *sidebar) rowsFrom() rowsFrom {
+	showRecent, showFn, showSeq, showTypes, fz := s.cfg()
+	f := rowsFrom{tab: s.tab, q: s.q.Value(), qsort: s.qsort, showRecent: showRecent, showFn: showFn, showSeq: showSeq, showTypes: showTypes, fuzzy: fz,
+		redis: s.w.caps.Editor == "redis", sorted: s.w.a.d.Cfg.Sidebar.SortColumns, loads: s.loads,
+		objs: first(s.objs), nobjs: len(s.objs), queries: first(s.queries), nqueries: len(s.queries), hist: first(s.hist), nhist: len(s.hist)}
+	if s.tab != 0 {
+		return f
+	}
+	f.open, f.cols = setHash(s.open), setHash(s.cols)
+	st, conn := s.w.a.d.State, s.w.conn.Name
+	f.pins = strings.Join(st.Pinned(conn), "\x00")
+	if showRecent {
+		f.recent = strings.Join(st.Recent(conn), "\x00")
+	}
+	for _, g := range st.Groups(conn) {
+		f.groups += g.Name + "\x00" + strings.Join(g.Items, "\x00") + "\x01"
+	}
+	return f
 }
 
 func newSidebar(w *Workspace) *sidebar {
@@ -152,6 +229,7 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		keepID := s.selectedID() // the list is re-sorted: the cursor follows the item, not the position
 		s.colsPending = nil
 		s.err, s.objs, s.schemas = "", m.objs, nil
+		s.loads++
 		for _, sc := range m.schemas {
 			if s.keepSchema(sc) {
 				s.schemas = append(s.schemas, sc)
@@ -294,8 +372,31 @@ func objIcon(k db.Kind) string {
 	return "▦"
 }
 
-// rows flattens the visible list for the current tab and search text.
+// rows flattens the visible list for the current tab and search text. It is asked for by every frame and several
+// times by every key, and building it costs a row per object (a tree per key on Redis): the list built last is
+// handed out again while nothing it was built from has changed. Callers read it and do not change it.
 func (s *sidebar) rows() []sbRow {
+	from := s.rowsFrom()
+	if b := &s.built; b.ok && b.from == from && !slices.ContainsFunc(b.meta, func(u metaUsed) bool { return u != metaOf(s.w.meta, u.ref) }) {
+		if checkRows {
+			meta := slices.Clone(b.meta)
+			if fresh := s.buildRows(); !reflect.DeepEqual(fresh, b.rows) {
+				panic("ui: the sidebar list changed without anything in rowsFrom changing")
+			}
+			b.meta = meta
+		}
+		return b.rows
+	}
+	s.built.meta = s.built.meta[:0]
+	s.built.ok, s.built.from, s.built.rows = true, from, s.buildRows()
+	return s.built.rows
+}
+
+// checkRows makes rows() build the list every time and compare it with the kept one (tests turn it on: something
+// the list is built from that rowsFrom leaves out panics there).
+var checkRows bool
+
+func (s *sidebar) buildRows() []sbRow {
 	q := s.q.Value()
 	var out []sbRow
 	switch s.tab {
@@ -330,10 +431,6 @@ func (s *sidebar) rows() []sbRow {
 		}
 		return true
 	}
-	byKey := map[string]db.Object{}
-	for _, o := range s.objs {
-		byKey[objKey(o.ObjRef)] = o
-	}
 	if q != "" { // search: one flat list ranked by score
 		type sc struct {
 			o db.Object
@@ -353,6 +450,10 @@ func (s *sidebar) rows() []sbRow {
 			out = append(out, sbRow{kind: sbObject, obj: h.o})
 		}
 		return out
+	}
+	byKey := map[string]db.Object{} // for the stored lists below (pinned, recent, groups), which name objects by key
+	for _, o := range s.objs {
+		byKey[objKey(o.ObjRef)] = o
 	}
 	pins := s.w.a.d.State.Pinned(s.w.conn.Name)
 	pinned := map[string]bool{}
@@ -404,21 +505,23 @@ func (s *sidebar) rows() []sbRow {
 		}
 	}
 	section := db.Kind("")
+	out = slices.Grow(out, len(s.objs)+2*len(counts))
 	for _, o := range s.objs {
 		if !visible(o) {
 			continue
 		}
-		title := map[db.Kind]string{db.KindTable: "Tables", db.KindView: "Views", db.KindMatView: "Materialized views", db.KindFunction: "Functions",
-			db.KindProcedure: "Procedures", db.KindSequence: "Sequences", db.KindType: "Types"}[o.Kind]
 		if o.Kind != section {
-			out = appendSection(out, sbRow{kind: sbHeader, text: title, count: counts[o.Kind]})
+			out = appendSection(out, sbRow{kind: sbHeader, text: sectionTitle[o.Kind], count: counts[o.Kind]})
 			section = o.Kind
 		}
-		out = append(out, sbRow{kind: sbObject, obj: o, star: pinned[objKey(o.ObjRef)]})
+		out = append(out, sbRow{kind: sbObject, obj: o, star: len(pinned) > 0 && pinned[objKey(o.ObjRef)]})
 		out = s.columnRows(out, o)
 	}
 	return out
 }
+
+var sectionTitle = map[db.Kind]string{db.KindTable: "Tables", db.KindView: "Views", db.KindMatView: "Materialized views", db.KindFunction: "Functions",
+	db.KindProcedure: "Procedures", db.KindSequence: "Sequences", db.KindType: "Types"}
 
 // columnRows lists the columns of an expanded table (sidebar.show_columns): fetched when first expanded.
 func (s *sidebar) columnRows(out []sbRow, o db.Object) []sbRow {
@@ -426,6 +529,7 @@ func (s *sidebar) columnRows(out []sbRow, o db.Object) []sbRow {
 		return out
 	}
 	cols, ok := s.w.meta[o.ObjRef]
+	s.built.meta = append(s.built.meta, metaOf(s.w.meta, o.ObjRef))
 	if !ok {
 		return append(out, sbRow{kind: sbHeader, text: "   loading columns…"})
 	}
@@ -480,6 +584,9 @@ func (s *sidebar) fetchCols(ref db.ObjRef) tea.Cmd {
 // fetchMissingCols re-requests the columns of every expanded table whose metadata was dropped
 // (a commit or a reload clears it), so the rows never stay on "loading columns…".
 func (s *sidebar) fetchMissingCols() tea.Cmd {
+	if len(s.cols) == 0 { // nothing expanded: no key to build for every object after every key press
+		return nil
+	}
 	var cmds []tea.Cmd
 	for _, o := range s.objs {
 		if !s.cols[objKey(o.ObjRef)] {
