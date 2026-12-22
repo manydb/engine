@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -479,6 +481,10 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				}
 				q, err := s.Queries.Read(in.Name)
 				if err != nil {
+					var pe *fs.PathError
+					if errors.As(err, &pe) { // its text names the data folder on the user's machine
+						return nil, fmt.Errorf("saved query %q: %v", in.Name, pe.Err)
+					}
 					return nil, err
 				}
 				return q.SQL, nil
