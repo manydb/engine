@@ -9,7 +9,7 @@ import (
 
 // SideEffect returns the first function or verb in stmt that changes state or reaches outside the database
 // ("" = none), the check execute_query's read-only path uses. Plugin hosts use it too.
-func SideEffect(dialect, stmt string) string { return sideEffectFunc(dialect, stmt) }
+func SideEffect(dialect, stmt string) string { return db.SideEffect(dialect, stmt) }
 
 // ReadOnlyTx returns the session read-only statements must run on, and a func that releases it. A connection
 // marked read_only is already enforced by the server for the dialects in serverReadOnly; otherwise the session must be able to pin one connection

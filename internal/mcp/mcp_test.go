@@ -389,15 +389,15 @@ func TestSideEffectFunc(t *testing.T) {
 		{"SELECT * FROM t /* nextval(1) */", ""},
 		{"SELECT 'it''s copy(' , 1", ""},
 	} {
-		if got := sideEffectFunc("postgres", c.sql); got != c.want {
-			t.Errorf("sideEffectFunc(%q) = %q, want %q", c.sql, got, c.want)
+		if got := SideEffect("postgres", c.sql); got != c.want {
+			t.Errorf("SideEffect(%q) = %q, want %q", c.sql, got, c.want)
 		}
 	}
 	// a literal cannot open a window for what follows it
-	if got := sideEffectFunc("mysql", `SELECT 'a\'', lo_import(1) -- '`); got != "lo_import" {
+	if got := SideEffect("mysql", `SELECT 'a\'', lo_import(1) -- '`); got != "lo_import" {
 		t.Errorf("mysql backslash escape: %q", got)
 	}
-	if got := sideEffectFunc("postgres", `SELECT E'a\'' , nextval('s')`); got != "nextval" {
+	if got := SideEffect("postgres", `SELECT E'a\'' , nextval('s')`); got != "nextval" {
 		t.Errorf("postgres E string: %q", got)
 	}
 }
@@ -472,8 +472,8 @@ func TestSideEffectReviewCases(t *testing.T) {
 		{"clickhouse", `SELECT * FROM url('http://169.254.169.254/')`, "url"},
 		{"clickhouse", `SELECT 1`, ""},
 	} {
-		if got := sideEffectFunc(c.dialect, c.sql); got != c.want {
-			t.Errorf("sideEffectFunc(%s, %q) = %q, want %q", c.dialect, c.sql, got, c.want)
+		if got := SideEffect(c.dialect, c.sql); got != c.want {
+			t.Errorf("SideEffect(%s, %q) = %q, want %q", c.dialect, c.sql, got, c.want)
 		}
 	}
 }

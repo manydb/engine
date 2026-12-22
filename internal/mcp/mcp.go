@@ -379,60 +379,48 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return nil, fmt.Errorf("not a read-only statement; use execute_query")
 					}
 					if !write {
-						if fn := sideEffectFunc(dialect, st.Text); fn != "" {
+						if fn := db.SideEffect(dialect, st.Text); fn != "" {
 							return nil, fmt.Errorf("%s is not allowed in a read-only query; use execute_query", fn)
 						}
 					}
-					if write && !ro && s.cfg.MCP.ApprovalForUnsafe {
-						if s.Approver == nil {
-							return nil, fmt.Errorf("needs approval: %.60q is not read-only and approval_for_unsafe is on", st.Text)
-						}
-						ok, err := s.Approver(ctx, Approval{Token: name, Connection: in.Connection, SQL: st.Text})
-						if err != nil {
-							return nil, err
-						}
-						if !ok {
-							return nil, fmt.Errorf("denied by the user: %.60q", st.Text)
-						}
+				}
+				ask := func(st db.Stmt, why string) error {
+					if s.Approver == nil {
+						return fmt.Errorf("needs approval: %.60q %s and approval_for_unsafe is on", st.Text, why)
 					}
+					ok, err := s.Approver(ctx, Approval{Token: name, Connection: in.Connection, SQL: st.Text})
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return fmt.Errorf("denied by the user: %.60q", st.Text)
+					}
+					return nil
+				}
+				if write {
+					last, notice, err := s.runApproved(ctx, o.sess, dialect, stmts, s.connReadOnly(in.Connection), ask)
+					if err != nil {
+						return nil, err
+					}
+					return answer(last, notice), nil
 				}
 				if t := s.cfg.General.QueryTimeoutSecs; t > 0 {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(ctx, time.Duration(t)*time.Second)
 					defer cancel()
 				}
-				var last *db.Result
-				var notice string
-				var err error
-				if write {
-					last, notice, err = runStatements(ctx, o.sess, dialect, stmts, s.cfg.General.RowLimit)
-				} else {
-					runner, done, rerr := s.readOnlyRunner(ctx, o, in.Connection, dialect)
-					if rerr != nil {
-						return nil, rerr
-					}
-					defer done()
-					for _, st := range stmts {
-						if last, err = runner.Exec(ctx, st.Text, s.cfg.General.RowLimit); err != nil {
-							break
-						}
-					}
-				}
+				runner, done, err := s.readOnlyRunner(ctx, o, in.Connection, dialect)
 				if err != nil {
 					return nil, err
 				}
-				if last == nil {
-					return "no statements", nil
+				defer done()
+				var last *db.Result
+				for _, st := range stmts {
+					if last, err = runner.Exec(ctx, st.Text, s.cfg.General.RowLimit); err != nil {
+						return nil, err
+					}
 				}
-				cols := make([]string, len(last.Columns))
-				for i, c := range last.Columns {
-					cols[i] = c.Name
-				}
-				out := map[string]any{"columns": cols, "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}
-				if notice != "" {
-					out["notice"] = notice
-				}
-				return out, nil
+				return answer(last, ""), nil
 			})
 		}
 	}
@@ -573,7 +561,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					if p.Kind == "button" || p.Kind == "import" {
 						continue
 					}
-					if fn := sideEffectFunc(dialect, p.Query); fn != "" {
+					if fn := db.SideEffect(dialect, p.Query); fn != "" {
 						return nil, fmt.Errorf("panel %q: %s is not allowed in a read-only query", p.Title, fn)
 					}
 				}
@@ -734,153 +722,3 @@ var strLit = regexp.MustCompile(`'(?:[^']|'')*'`)
 // redact hides string literals (passwords in ALTER ROLE ... PASSWORD 'x') before they reach the log.
 // shortcut: backslash escapes and $tag$ strings are not recognised; upgrade to the db scanner.
 func redact(sql string) string { return strLit.ReplaceAllString(sql, "'…'") }
-
-// sideEffectRe matches functions that change state or reach outside the database even inside a statement the
-// keyword classifier calls read-only. A trailing identifier tail (dblink_exec, lo_put, ...) is part of the match,
-// and a call needs the "(" so a column that happens to be named copy is fine. The query_to_xml and cursor_to_xml
-// families run the SQL text they are given, which string concatenation can hide from this filter, so they are refused outright.
-// CockroachDB's crdb_internal functions include ones that reset statistics, request bundles or force errors; the
-// postgres dialect covers it, and no PostgreSQL function lives in a schema of that name.
-var sideEffectRe = regexp.MustCompile(`(?i)\b(dblink\w*|lo_\w+|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_switch_wal|pg_create_restore_point|pg_reload_conf|pg_rotate_logfile|pg_advisory_\w+|query_to_xml\w*|cursor_to_xml\w*|setval|nextval|copy|crdb_internal\s*\.\s*\w+)\s*\(`)
-
-// sideEffectByDialect adds each dialect's own file, network and lock primitives. LOAD_FILE and INTO OUTFILE pass
-// START TRANSACTION READ ONLY; ClickHouse table functions read files and URLs.
-var sideEffectByDialect = map[string]*regexp.Regexp{
-	"mysql":      mysqlSideEffect,
-	"mariadb":    mysqlSideEffect,
-	"clickhouse": regexp.MustCompile(`(?i)\b(file|url|urlcluster|s3|s3cluster|remote|remotesecure|hdfs|hdfscluster|executable|azureblobstorage|gcs|mysql|postgresql|mongodb|odbc|jdbc|sqlite|input|cluster|clusterallreplicas|deltalake|iceberg|hudi)\s*\(`),
-}
-
-var mysqlSideEffect = regexp.MustCompile(`(?i)\b(load_file|get_lock|release_lock|release_all_locks|sleep|benchmark|sys_exec|sys_eval|into\s+(?:outfile|dumpfile)|load\s+data)\b`)
-
-// copyStmtRe is COPY used as a statement keyword (COPY t TO PROGRAM ...), which has no "(" after it.
-var copyStmtRe = regexp.MustCompile(`(?i)^\s*copy\b`)
-
-// uescRe is a Postgres U&"..." identifier, whose \XXXX escapes can spell any function name past the filter.
-var uescRe = regexp.MustCompile(`(?i)\bu&\s*"`)
-
-// dollarTagRe is db's tag rule: digits are allowed after the first character ($a1$), or the closing tag is
-// missed and the rest of the statement is blanked in the copy the deny-list sees.
-var dollarTagRe = regexp.MustCompile(`^\$(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$`)
-
-// sideEffectFunc returns the first denied function or verb in stmt ("" = none). It matches on a copy of the
-// statement with comments and string literals removed and quoted identifiers unquoted, so 'copy' in a literal or
-// "-- copy this" does not trip it while "dblink_exec"(...) still does.
-func sideEffectFunc(dialect, stmt string) string {
-	if uescRe.MatchString(stmt) {
-		return "a unicode-escaped identifier"
-	}
-	c := stripLiterals(dialect, stmt)
-	if copyStmtRe.MatchString(c) {
-		return "copy"
-	}
-	if m := sideEffectRe.FindStringSubmatch(c); m != nil {
-		return strings.ToLower(m[1])
-	}
-	if re := sideEffectByDialect[dialect]; re != nil {
-		if m := re.FindStringSubmatch(c); m != nil {
-			return strings.ToLower(strings.Join(strings.Fields(m[1]), " "))
-		}
-	}
-	return ""
-}
-
-// stripLiterals blanks comments and string literals and unquotes "ident" and `ident`.
-func stripLiterals(dialect, sql string) string {
-	var b strings.Builder
-	my := dialect == "mysql" || dialect == "mariadb"
-	for i := 0; i < len(sql); {
-		c := sql[i]
-		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '#' && my:
-			for i < len(sql) && sql[i] != '\n' {
-				i++
-			}
-			b.WriteByte(' ')
-		case my && strings.HasPrefix(sql[i:], "/*!"):
-			// /*!50000 SELECT ... */ runs on MySQL: keep the body, drop only the marker and its version digits (NEW-2)
-			i += 3
-			for i < len(sql) && sql[i] >= '0' && sql[i] <= '9' {
-				i++
-			}
-			b.WriteByte(' ')
-		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
-			depth := 0
-			for i < len(sql) {
-				if strings.HasPrefix(sql[i:], "/*") {
-					depth++
-					i += 2
-				} else if strings.HasPrefix(sql[i:], "*/") {
-					depth--
-					i += 2
-					if depth == 0 {
-						break
-					}
-				} else {
-					i++
-				}
-			}
-			b.WriteByte(' ')
-		case c == '\'':
-			// backslash escapes: MySQL always, Postgres only in E'...'
-			esc := my || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !isIdentByte(sql[i-2])))
-			i++
-			for i < len(sql) {
-				if esc && sql[i] == '\\' {
-					i += 2
-					continue
-				}
-				if sql[i] == '\'' {
-					if i+1 < len(sql) && sql[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					break
-				}
-				i++
-			}
-			i++
-			b.WriteString("''")
-		case c == '$' && dialect != "mysql" && dialect != "mariadb":
-			if tag := dollarTagRe.FindString(sql[i:]); tag != "" && (i == 0 || !isIdentByte(sql[i-1])) {
-				end := strings.Index(sql[i+len(tag):], tag)
-				if end < 0 {
-					i = len(sql)
-				} else {
-					i += len(tag) + end + len(tag)
-				}
-				b.WriteString("''")
-				break
-			}
-			b.WriteByte(c)
-			i++
-		case c == '"' || c == '`':
-			j := i + 1
-			for j < len(sql) {
-				if sql[j] == c {
-					if j+1 < len(sql) && sql[j+1] == c {
-						j += 2
-						continue
-					}
-					break
-				}
-				j++
-			}
-			if j > len(sql) {
-				j = len(sql)
-			}
-			b.WriteByte(' ')
-			b.WriteString(strings.NewReplacer(string(c)+string(c), string(c)).Replace(sql[i+1 : min(j, len(sql))]))
-			b.WriteByte(' ')
-			i = j + 1
-		default:
-			b.WriteByte(c)
-			i++
-		}
-	}
-	return b.String()
-}
-
-func isIdentByte(c byte) bool {
-	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
-}

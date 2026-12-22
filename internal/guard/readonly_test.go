@@ -112,3 +112,45 @@ func TestEveryDriverIsReadOnlySomewhere(t *testing.T) {
 		t.Error("a normal connection is not guarded")
 	}
 }
+
+// The server's read-only mode does not stop these, so the guard refuses them for the drivers that rely on it too.
+func TestReadOnlyRefusesWhatTheServerDoesNotStop(t *testing.T) {
+	const write = "SELECT dblink_exec('x', 'DELETE FROM t')"
+	st := &stub{caps: db.Capabilities{Dialect: "postgres"}}
+	open := func(ro bool) db.Session {
+		s, err := Wrap(pinStub{st}, config.Connection{Name: "c", Driver: config.Postgres, ReadOnly: ro}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open(true)
+	pin, err := s.(db.Pinner).Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := db.RowQuery{Filters: db.FilterSet{Filters: []db.Filter{{Column: db.RawColumn, Value: "dblink_exec('x', 'y') = ''", Enabled: true}}}}
+	for _, x := range []db.Session{s, pin} {
+		if _, err := x.Exec(ctx, write, 0); err == nil {
+			t.Error("exec")
+		}
+		if _, _, err := db.ExecCursor(ctx, x, write, 0); err == nil {
+			t.Error("cursor")
+		}
+		if err := x.Apply(ctx, []db.Statement{{Text: write}}); err == nil {
+			t.Error("apply")
+		}
+		if _, err := x.Rows(ctx, raw); err == nil {
+			t.Error("rows with a filter typed as SQL")
+		}
+		if _, err := x.Count(ctx, raw, false); err == nil {
+			t.Error("count with a filter typed as SQL")
+		}
+	}
+	if len(st.execs) != 0 || len(st.applied) != 0 {
+		t.Fatalf("sent %v %v", st.execs, st.applied)
+	}
+	if _, err := open(false).Exec(ctx, write, 0); err != nil {
+		t.Errorf("a connection that is not read_only: %v", err)
+	}
+}
