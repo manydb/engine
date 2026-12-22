@@ -25,11 +25,3 @@ func cqlReadOnly(stmt string) bool {
 	}
 	return false
 }
-
-// inCQLBatch reports whether seg (a statement cut at a ';') is a BEGIN [UNLOGGED|COUNTER] BATCH whose APPLY BATCH
-// has not arrived yet: the ';' ends one statement inside the batch, not the batch.
-func inCQLBatch(seg string) bool {
-	up := upper(scan("cql", seg))
-	n := len(up)
-	return n > 0 && up[0] == "BEGIN" && !(n >= 2 && up[n-2] == "APPLY" && up[n-1] == "BATCH")
-}

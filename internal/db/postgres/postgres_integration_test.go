@@ -613,3 +613,21 @@ func TestIntegrationRetryAfterDroppedConnection(t *testing.T) {
 		t.Errorf("first query after the drop: %v", err)
 	}
 }
+
+// #74: what Split makes of a SQL-standard body and of a rule with two actions has to be what the server accepts.
+func TestIntegrationSplitBodies(t *testing.T) {
+	s := openTest(t)
+	const script = `CREATE TABLE split_a (n int); CREATE TABLE split_b (n int);
+		CREATE FUNCTION split_f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END;
+		CREATE RULE split_r AS ON INSERT TO split_a DO ALSO (INSERT INTO split_b VALUES (1); INSERT INTO split_b VALUES (2));
+		INSERT INTO split_a VALUES (split_f());`
+	for _, st := range db.Split("postgres", script) {
+		if _, err := s.Exec(context.Background(), st.Text, 0); err != nil {
+			t.Fatalf("%s: %v", st.Text, err)
+		}
+	}
+	r, err := s.Exec(context.Background(), "SELECT (SELECT n FROM split_a), (SELECT count(*) FROM split_b)", 0)
+	if err != nil || r.Rows[0][0] != int64(2) || r.Rows[0][1] != int64(2) {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
