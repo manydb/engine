@@ -531,15 +531,16 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
 		for i, so := range q.Sort {
-			sort[i] = bson.E{Key: so.Column, Value: 1}
+			sort[i] = bson.E{Key: so.Column, Value: int32(1)}
 			if so.Desc {
-				sort[i].Value = -1
+				sort[i].Value = int32(-1)
 			}
 		}
 		// Rows with equal values have no fixed order, so pages could repeat some and never show others: _id decides.
-		// Not when an index gives the order: it is stable, and with _id added the server would sort the collection.
-		if _, has := lookup(sort, "_id"); !has && (len(filter) > 0 || !s.sortedByIndex(ctx, q.Name, sort)) {
-			sort = append(sort, bson.E{Key: "_id", Value: 1})
+		// Not when an index can give the order: it is stable, and with _id added the server would read and sort every
+		// document that matches for each page.
+		if _, has := lookup(sort, "_id"); !has && !sortedByIndex(s.indexSpecs(ctx, q.Name, ci), sort) {
+			sort = append(sort, bson.E{Key: "_id", Value: int32(1)})
 		}
 		opts.SetSort(sort)
 	}
@@ -554,13 +555,36 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
 }
 
-// sortedByIndex reports whether an index over the whole collection starts with the sort's fields, in its order or the reverse.
-func (s *session) sortedByIndex(ctx context.Context, coll string, sort bson.D) bool {
-	docs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
-	if err != nil {
-		return false
+// indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
+func (s *session) indexSpecs(ctx context.Context, coll string, ci *colInfo) []bson.D {
+	s.mu.Lock()
+	specs, known := ci.indexes, ci.indexed
+	s.mu.Unlock()
+	if known {
+		return specs
 	}
-	for _, d := range docs {
+	specs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
+	if err != nil { // a view, or not allowed: sort by _id too
+		specs = nil
+	}
+	s.mu.Lock()
+	ci.indexes, ci.indexed = specs, err == nil || ctx.Err() == nil
+	s.mu.Unlock()
+	return specs
+}
+
+// forgetIndexes: a statement of the editor may have created or dropped one.
+func (s *session) forgetIndexes() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ci := range s.cache {
+		ci.indexes, ci.indexed = nil, false
+	}
+}
+
+// sortedByIndex reports whether an index over the whole collection starts with the sort's fields, in its order or the reverse.
+func sortedByIndex(specs []bson.D, sort bson.D) bool {
+	for _, d := range specs {
 		k, _ := lookup(d, "key")
 		key, _ := k.(bson.D)
 		_, partial := lookup(d, "partialFilterExpression")
@@ -617,6 +641,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	start := time.Now()
 	t := strings.TrimSpace(stmt)
+	if !db.IsReadOnly("mongo", stmt) {
+		defer s.forgetIndexes()
+	}
 	var res *db.Result
 	var err error
 	if strings.HasPrefix(t, "{") {

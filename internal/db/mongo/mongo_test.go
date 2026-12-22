@@ -124,7 +124,7 @@ func TestLikeRegex(t *testing.T) {
 }
 
 func TestBuildFilter(t *testing.T) {
-	ci := &colInfo{names: []string{"_id", "name", "age"}, types: map[string]string{"_id": "int32", "name": "string", "age": "int32", "m": "mixed"}}
+	ci := &colInfo{names: []string{"_id", "name", "age"}, types: map[string]string{"_id": "int32", "name": "string", "age": "int32", "m": "mixed", "tags": "array"}}
 	raw := func(s string) (bson.D, error) { return bson.D{{Key: "raw", Value: s}}, nil }
 	f := func(col, op, val string) db.Filter { return db.Filter{Column: col, Op: op, Value: val, Enabled: true} }
 	cases := []struct {
@@ -140,6 +140,8 @@ func TestBuildFilter(t *testing.T) {
 		{"null", db.FilterSet{Filters: []db.Filter{f("name", "IS NULL", "")}}, bson.D{{Key: "name", Value: nil}}},
 		{"between", db.FilterSet{Filters: []db.Filter{f("age", "BETWEEN", "1 AND 3")}}, bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int32(1)}, {Key: "$lte", Value: int32(3)}}}}},
 		{"contains", db.FilterSet{Filters: []db.Filter{f("name", "Contains", "a.b")}}, bson.D{{Key: "name", Value: bson.Regex{Pattern: `a\.b`, Options: "i"}}}},
+		{"array eq", db.FilterSet{Filters: []db.Filter{f("tags", "=", "007"), f("tags", "=", "5")}}, bson.D{{Key: "$and", Value: bson.A{
+			bson.D{{Key: "tags", Value: bson.D{{Key: "$eq", Value: "007"}}}}, bson.D{{Key: "tags", Value: bson.D{{Key: "$in", Value: bson.A{int32(5), "5"}}}}}}}}},
 		{"raw", db.FilterSet{Filters: []db.Filter{f(db.RawColumn, "", "x")}}, bson.D{{Key: "raw", Value: "x"}}},
 		{"or", db.FilterSet{Or: true, Filters: []db.Filter{f("age", "=", "1"), f("age", "=", "2")}}, bson.D{{Key: "$or", Value: bson.A{
 			bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(1)}}}}, bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(2)}}}}}}}},
@@ -160,6 +162,30 @@ func TestBuildFilter(t *testing.T) {
 	}
 	if _, err := buildFilter(db.FilterSet{Filters: []db.Filter{f("a", "BETWEEN", "1")}}, ci, raw); err == nil {
 		t.Error("BETWEEN without AND must fail")
+	}
+}
+
+func TestSortedByIndex(t *testing.T) {
+	spec := func(extra bson.D, key ...bson.E) bson.D {
+		return append(bson.D{{Key: "key", Value: bson.D(key)}}, extra...)
+	}
+	k := func(n string, dir any) bson.E { return bson.E{Key: n, Value: dir} }
+	up, down := int32(1), int32(-1)
+	for _, c := range []struct {
+		name string
+		spec bson.D
+		sort bson.D
+		want bool
+	}{
+		{"same", spec(nil, k("a", up)), bson.D{k("a", up)}, true}, {"reverse", spec(nil, k("a", up)), bson.D{k("a", down)}, true}, {"double in the key", spec(nil, k("a", 1.0)), bson.D{k("a", up)}, true},
+		{"prefix", spec(nil, k("a", up), k("b", up)), bson.D{k("a", up)}, true}, {"second field", spec(nil, k("a", up), k("b", up)), bson.D{k("b", up)}, false},
+		{"both reversed", spec(nil, k("a", up), k("b", down)), bson.D{k("a", down), k("b", up)}, true}, {"one reversed", spec(nil, k("a", up), k("b", up)), bson.D{k("a", up), k("b", down)}, false},
+		{"text", spec(nil, k("a", "text")), bson.D{k("a", up)}, false}, {"partial", spec(bson.D{k("partialFilterExpression", bson.D{})}, k("a", up)), bson.D{k("a", up)}, false},
+		{"sparse", spec(bson.D{k("sparse", true)}, k("a", up)), bson.D{k("a", up)}, false}, {"hidden", spec(bson.D{k("hidden", true)}, k("a", up)), bson.D{k("a", up)}, false},
+	} {
+		if got := sortedByIndex([]bson.D{c.spec}, c.sort); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
