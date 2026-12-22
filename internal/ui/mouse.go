@@ -49,6 +49,7 @@ func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 					return nil
 				}
 				ms.pane = &paneDrag{key: k, x: mm.X, y: mm.Y, size: size}
+				return nil // the press only takes hold of the border
 			}
 			return w.mouseClick(mm.X, mm.Y, double)
 		case tea.MouseRight:

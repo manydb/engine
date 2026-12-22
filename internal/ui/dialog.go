@@ -9,6 +9,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"manydb/internal/keymap"
 )
 
 // Overlay is a modal layer. Update returns (nil, cmd) to close itself.
@@ -718,7 +720,7 @@ type textViewDlg struct {
 
 func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if k, ok := msg.(tea.KeyPressMsg); ok {
-		ks := k.Keystroke()
+		ks := keymap.FromMsg(k)
 		for _, a := range t.actions {
 			if ks == a.Key {
 				return nil, a.Do()
@@ -791,7 +793,7 @@ func (c *checklistDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if !ok {
 		return c, nil
 	}
-	switch k.Keystroke() {
+	switch keymap.FromMsg(k) {
 	case "esc":
 		return nil, nil
 	case "enter":
@@ -808,7 +810,7 @@ func (c *checklistDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 				c.items[c.sel].Seq = c.seq
 			}
 		}
-	case "A", "shift+A": // uncheck all
+	case "A": // uncheck all
 		for i := range c.items {
 			c.items[i].Checked = false
 		}

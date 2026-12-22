@@ -350,11 +350,12 @@ func keyMsg(s string) tea.KeyPressMsg {
 	}
 	r := []rune(s)[0]
 	k.Code = r
+	if r >= 'A' && r <= 'Z' { // as the decoder reports a capital letter
+		k.Code, k.ShiftedCode = r+'a'-'A', r
+		k.Mod |= tea.ModShift
+	}
 	if k.Mod&(tea.ModCtrl|tea.ModAlt) == 0 {
 		k.Text = s
-		if r >= 'A' && r <= 'Z' {
-			k.Mod |= tea.ModShift
-		}
 	}
 	return tea.KeyPressMsg(k)
 }

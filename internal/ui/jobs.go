@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"manydb/internal/keymap"
 	"manydb/internal/menus"
 )
 
@@ -180,7 +181,7 @@ func (d *jobsDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 		return d, nil
 	}
 	e := d.cur()
-	switch k.Keystroke() {
+	switch keymap.FromMsg(k) {
 	case "esc", "q", "alt+J":
 		return nil, nil
 	case "down", "j", "ctrl+n":
