@@ -158,7 +158,42 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 	if len(s.cfg.MCP.Tokens) > 0 {
 		tok = &s.cfg.MCP.Tokens[0]
 	}
-	return s.build(tok).Run(ctx, stdioTransport{in: os.Stdin, out: os.Stdout})
+	defer s.closeAll()
+	srv := s.build(tok)
+	srv.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler { // the SDK waits for running calls: ctx ends them
+		return func(c context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			c, cancel := context.WithCancel(c)
+			defer cancel()
+			defer context.AfterFunc(ctx, cancel)()
+			return next(c, method, req)
+		}
+	})
+	err := srv.Run(ctx, stdioTransport{in: os.Stdin, out: os.Stdout})
+	if ctx.Err() != nil { // told to stop: not a failure
+		return nil
+	}
+	return err
+}
+
+// closeAll closes the open connections. It gives the calls still running a moment to cancel their statement on the
+// server, which would run on there if the process just ended.
+func (s *Server) closeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for name, o := range s.open {
+		for !o.use.TryLock() {
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		o.closed = true
+		o.sess.Close()
+		o.closer()
+		o.use.Unlock()
+		delete(s.open, name)
+	}
 }
 
 // Handler serves streamable HTTP; the Bearer token picks the scope. The verifier returns the token
