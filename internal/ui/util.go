@@ -24,9 +24,21 @@ func fit(s string, w int) string {
 	}
 	n := ansi.StringWidth(s)
 	if n > w {
-		return ansi.Truncate(s, w, "…")
+		s = ansi.Truncate(s, w, "…")
+		n = ansi.StringWidth(s) // one cell short when the cut fell inside a wide character
 	}
-	return s + strings.Repeat(" ", w-n)
+	return s + strings.Repeat(" ", max(0, w-n))
+}
+
+// splice draws over on top of line, w cells wide from cell x on. A wide character cut at either edge leaves a blank,
+// so over and what follows it stay in their columns.
+func splice(line, over string, x, w int) string {
+	left, right, n := ansi.Truncate(line, x, ""), ansi.TruncateLeft(line, x+w, ""), width(line)
+	right = strings.Repeat(" ", max(0, n-x-w-width(right))) + right
+	if rw := max(0, n-x-w); width(right) > rw { // TruncateLeft kept the whole of a character that over covers half of
+		right = " " + ansi.TruncateLeft(line, x+w+1, "")
+	}
+	return left + strings.Repeat(" ", max(0, x-width(left))) + over + right
 }
 
 func padLeft(s string, w int) string {
@@ -47,30 +59,51 @@ func clamp(v, lo, hi int) int {
 
 // oneLine makes a value safe for a single grid cell.
 func oneLine(s string) string {
-	if !strings.ContainsAny(s, "\r\n\t") {
-		return s
-	}
-	return strings.NewReplacer("\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\t", "→").Replace(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(marks(strings.ReplaceAll(s, "\r", "\n")), "\n", "⏎")
 }
 
-// visible draws the characters of s that a terminal acts on or that reorder text, so the text shown is the text the
-// string holds: control characters as their picture (␛), C1 and bidirectional controls as <U+202E>. Line breaks stay.
+func isControl(r rune) bool { return r < 0x20 || r >= 0x7f && r < 0xa0 }
+
+// mark is the picture of a control character: → for a tab, ␛ for an escape, ␡, and <U+009B> for the C1 ones, which have none.
+func mark(r rune) string {
+	switch {
+	case r == '\t':
+		return "→"
+	case r < 0x20:
+		return string(0x2400 + r)
+	case r == 0x7f:
+		return "␡"
+	}
+	return fmt.Sprintf("<U+%04X>", r)
+}
+
+// marks draws the control characters of s, which the terminal would act on, as their marks. Line breaks stay.
+func marks(s string) string {
+	if utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool { return r != '\n' && isControl(r) }) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s { // an invalid byte becomes U+FFFD here
+		if r != '\n' && isControl(r) {
+			b.WriteString(mark(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// visible is marks for text a person approves: the characters that reorder or hide text show too, as <U+202E>, so the
+// text shown is the text the string holds.
 func visible(s string) string {
 	var b strings.Builder
-	for _, r := range strings.ReplaceAll(s, "\r\n", "\n") {
+	for _, r := range marks(strings.ReplaceAll(s, "\r\n", "\n")) {
 		switch {
-		case r == '\n':
-			b.WriteRune(r)
-		case r == '\t':
-			b.WriteRune('→')
-		case r < 0x20:
-			b.WriteRune(0x2400 + r)
-		case r == 0x7f:
-			b.WriteRune('␡')
-		case r < 0xa0 && r > 0x7f, r == 0x61c, r == 0x200b, r == 0x200e, r == 0x200f, r >= 0x2028 && r <= 0x202e, r >= 0x2060 && r <= 0x2069, r == 0xfeff:
+		case r == 0x61c, r == 0x200b, r == 0x200e, r == 0x200f, r >= 0x2028 && r <= 0x202e, r >= 0x2060 && r <= 0x2069, r == 0xfeff:
 			fmt.Fprintf(&b, "<U+%04X>", r)
 		default:
-			b.WriteRune(r) // an invalid byte becomes U+FFFD here
+			b.WriteRune(r)
 		}
 	}
 	return b.String()

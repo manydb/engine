@@ -526,6 +526,50 @@ func TestIntegrationDatabasesAndPin(t *testing.T) {
 	}
 }
 
+// Staged edits sent from a tab with an open transaction join it; a batch that fails takes only itself back, unless the
+// server ended the whole transaction, which the error then says.
+func TestIntegrationApplyInsideTransaction(t *testing.T) {
+	s := open(t, nil)
+	tx, err := s.(db.Pinner).Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	run := func(q string) *db.Result {
+		t.Helper()
+		r, err := tx.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	ids := func() string { return fmt.Sprint(run("SELECT id FROM pinned ORDER BY id").Rows) }
+	ins := func(vals ...string) (out []db.Statement) {
+		for _, v := range vals {
+			out = append(out, db.Statement{Text: "INSERT INTO pinned VALUES (" + v + ")"})
+		}
+		return out
+	}
+	run("CREATE TABLE pinned (id int PRIMARY KEY)")
+	run("BEGIN TRANSACTION")
+	run("INSERT INTO pinned VALUES (1)")
+	if err := tx.Apply(ctx, ins("2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Apply(ctx, ins("3", "3")); err == nil || strings.Contains(err.Error(), "is lost") || ids() != "[[1] [2]]" {
+		t.Errorf("after a failed batch: %v %s", err, ids())
+	}
+	if err := tx.Apply(ctx, ins("4", "CAST('x' AS int)")); err == nil || !strings.Contains(err.Error(), "is lost") || ids() != "[]" {
+		t.Errorf("a conversion error ends the transaction: %v %s", err, ids())
+	}
+	if err := tx.Apply(ctx, ins("5")); err != nil { // no transaction open: the batch is one of its own
+		t.Fatal(err)
+	}
+	if n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Schema: "dbo", Name: "pinned"}}, false); err != nil || n.N != 1 {
+		t.Errorf("committed %d %v, want 1", n.N, err)
+	}
+}
+
 func TestIntegrationReadOnlyAndBootstrap(t *testing.T) {
 	s := open(t, func(c *config.Connection) { c.ReadOnly = true; c.Bootstrap = []string{"SET LANGUAGE us_english"} })
 	if r, err := s.Exec(ctx, "SELECT COUNT(*) FROM books", 0); err != nil || r.Rows[0][0] != int64(3) {

@@ -119,7 +119,7 @@ func (t Theme) hintChips(hint string) string {
 		if piece == "" {
 			continue
 		}
-		if k, label, ok := strings.Cut(piece, ": "); ok && !strings.Contains(k, " ") || ok && len(k) <= 12 {
+		if k, label, ok := strings.Cut(piece, ": "); ok && !strings.Contains(k, " ") || ok && runeLen(k) <= 12 {
 			parts = append(parts, t.chip(k)+t.Hint.Render(" "+label))
 		} else {
 			parts = append(parts, t.Hint.Render(piece))

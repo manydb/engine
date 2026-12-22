@@ -819,15 +819,16 @@ func (w *welcome) view(th Theme, W, H int) string {
 	const lastW = 9
 	last := w.a.d.State.LastConnected()
 	bodyH := max(6, H-len(head))
+	const fixedW = 4 + 41 + 12 + lastW // the list's edges and every column but the host
 	sideW := 0
-	if W >= 118 {
+	if W-54-1-fixedW >= 20 { // the quick start must not squeeze the host column
 		sideW = 54
 	}
 	listW := W - sideW
 	if sideW > 0 {
 		listW--
 	}
-	addrW := clamp(listW-4-41-12-lastW, 4, 26) // host column shrinks first so the TAG badge (up to 12 cells) stays visible
+	addrW := clamp(listW-fixedW, 4, 26) // host column shrinks first so the TAG badge (up to 12 cells) stays visible
 	var list []string
 	if w.searching || w.search.Value() != "" {
 		list = append(list, th.Accent.Render(" / ")+w.search.View(listW-6, th, w.searching), "")
@@ -845,7 +846,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"",
 			"  "+th.Dim.Render("or start with one:  manydb postgresql://user:pw@host:5432/db"))
 	} else {
-		list = append(list, "   "+th.Section.Render(fit("NAME", 26)+fit("DRIVER", 12)+fit("HOST", addrW)+fit("LAST", lastW)+"TAG"))
+		list = append(list, "   "+th.Section.Render(fit("NAME", 26)+fit("DRIVER", 12)+fit(fit("HOST", addrW-1), addrW)+fit("LAST", lastW)+"TAG"))
 	}
 	listH := max(1, bodyH-2-len(list))
 	w.sel = clamp(w.sel, 0, max(0, len(rows)-1))

@@ -90,7 +90,7 @@ func (w *Workspace) assistantHistory() tea.Cmd {
 		}
 		return out
 	}
-	p := &pickerDlg{title: "Assistant chats", filter: true, dynamic: items, hint: "type to search  Enter: open  ctrl+x: delete  Esc: close", empty: "no saved chats"}
+	p := &pickerDlg{title: "Assistant chats", filter: true, dynamic: items, hint: "type to search   Enter: open   ctrl+x: delete   Esc: close", empty: "no saved chats"}
 	p.items = items("")
 	p.keys = map[string]func(pickItem, bool) tea.Cmd{"ctrl+x": func(it pickItem, ok bool) tea.Cmd {
 		if !ok {
