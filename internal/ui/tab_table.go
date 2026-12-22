@@ -315,6 +315,7 @@ func (t *tableTab) loadCols() tea.Cmd {
 
 func (t *tableTab) loadRows() tea.Cmd {
 	seq, q := t.seq, t.query()
+	q.AsStored = true
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		start := time.Now()
 		res, err := sess.Rows(ctx, q)

@@ -195,6 +195,22 @@ func hasWrite(ts []tok) bool {
 	return false
 }
 
+// ReturnsRows reports a write that answers with rows: a RETURNING clause, or T-SQL's OUTPUT. The word counts as a
+// clause only outside strings, comments and quoted names, and not as a column that is set or listed.
+func ReturnsRows(dialect, stmt string) bool {
+	ts := scan(dialect, stmt)
+	for i, t := range ts {
+		w := strings.ToUpper(t.s)
+		if !t.word || w != "RETURNING" && (w != "OUTPUT" || dialect != "mssql") || i > 0 && ts[i-1].s == "." || i+1 == len(ts) {
+			continue
+		}
+		if n := ts[i+1].s; n != "=" && n != "," && n != ")" && n != "." {
+			return true
+		}
+	}
+	return false
+}
+
 var redisRead = map[string]bool{}
 
 func init() {

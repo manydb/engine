@@ -314,6 +314,13 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	if req.Ref.Name == "" || len(req.Set) == 0 {
 		return nil, bad("ref.name and at least one column to set are required")
 	}
+	cols, err := ss.columns(r.Context(), req.Ref)
+	if err != nil {
+		return nil, err
+	}
+	if req.Set, err = db.TypeValues(ss.o.Sess.Caps().Dialect, db.ColumnTypes(cols), req.Set); err != nil {
+		return nil, bad("%v", err)
+	}
 	st, err := tools.BulkUpdate(req.Ref, req.Filters, req.Set, ss.o.Sess.Caps().Dialect)
 	if err != nil {
 		return nil, bad("%v", err)

@@ -413,6 +413,9 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		for _, c := range t.cols {
 			cols = append(cols, c.Name)
 		}
+		if set, err = db.TypeValues(d.Name, db.ColumnTypes(t.cols), set); err != nil {
+			return t.ws.a.fail(err)
+		}
 		st, err := db.BulkUpdate(d, t.ref, applied, set, cols)
 		if err != nil {
 			return t.ws.a.fail(err)
