@@ -1063,7 +1063,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 		body = append(body, th.Warn.Render(" "+s.w.a.spinner())+th.Dim.Render(" loading…"))
 	case s.err != "":
 		body = append(body, " "+th.Err.Bold(true).Render("✗ Could not load"))
-		for _, l := range wrapText(s.err, max(8, W-3)) {
+		for _, l := range wordWrap(s.err, max(8, W-3)) {
 			body = append(body, "   "+l)
 		}
 		body = append(body, "", " "+th.chips("r", "reload"))

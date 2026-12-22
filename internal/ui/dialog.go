@@ -713,7 +713,7 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 			lw -= width(d) + 2
 			det = on(th.Dim).Render(d)
 		}
-		lbl := ansi.Truncate(ansi.Strip(it.Label), lw, "…")
+		lbl := cutLabel(ansi.Strip(it.Label), lw)
 		left := on(lipgloss.NewStyle()).Render(lbl)
 		if it.Dim {
 			left = on(th.Dim).Render(lbl)
@@ -883,7 +883,7 @@ func (c *checklistDlg) View(th Theme, maxW, maxH int) string {
 		if c.items[i].Checked {
 			chk = plain.Render("[") + on(th.OK.Bold(true)).Render("x") + plain.Render("]")
 		}
-		left := chk + plain.Render(" "+ansi.Truncate(c.items[i].Label, cw-6, "…"))
+		left := chk + plain.Render(" "+cutLabel(c.items[i].Label, cw-6))
 		body = append(body, listRow(th, i == c.sel, left, "", cw))
 	}
 	if m := moreLine(th, c.top, len(c.items)-end); m != "" {

@@ -300,7 +300,7 @@ func (t *assistantTab) View(th Theme, W, H int) string {
 	for i, m := range chat {
 		if m.Role == "user" {
 			lines = append(lines, "", th.Accent.Bold(true).Render(" you"))
-			for _, l := range wrapText(m.Content, W-3) {
+			for _, l := range wordWrap(m.Content, W-3) {
 				lines = append(lines, "  "+l)
 			}
 			continue

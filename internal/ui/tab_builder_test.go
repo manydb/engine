@@ -290,3 +290,42 @@ func TestBuilderLargeSchema(t *testing.T) {
 	h.press("enter")
 	h.wantSQL("SELECT *\nFROM \"orders\"")
 }
+
+// Long names are shortened, so every control of a row is on screen at 80x24: a value must not be typed unseen.
+func TestBuilderLongNamesNarrow(t *testing.T) {
+	h := builderHarness(t, nil)
+	const long = "customer_relationship_management_contacts"
+	if _, err := h.a.ws().sess.Exec(context.Background(), "CREATE TABLE "+long+" (id integer PRIMARY KEY, order_id integer REFERENCES orders (id), correspondence_address_for_invoices text, correspondence_address_for_reminders text)", 0); err != nil {
+		t.Fatal(err)
+	}
+	h.size(80, 24)
+	h.prefix("Q")
+	h.pump(h.builder().addTable(db.ObjRef{Schema: "main", Name: "orders", Kind: db.KindTable}))
+	h.pump(h.builder().addTable(db.ObjRef{Schema: "main", Name: long, Kind: db.KindTable}))
+	b := h.builder()
+	b.focusOn("+c", 0)
+	h.press("enter")
+	h.want("for_invoices")
+	h.want("for_reminders")
+	h.press("esc")
+	b.focusOn("+f", 0)
+	h.press("enter")
+	h.typeText("reminders")
+	h.press("enter")
+	h.typeText("x7")
+	h.want("= ▾  x7")
+	b.focusOn("+s", 0)
+	h.press("enter")
+	h.typeText("invoices")
+	h.press("enter")
+	h.want("[ascending]")
+	for i, r := range b.rows() { // the join as well
+		b.row = i
+		h.screen()
+		for ci := range r.cells {
+			if !slices.ContainsFunc(b.hits, func(x bHit) bool { return x.row == i && x.cell == ci && x.x1 <= 80-24-3 }) {
+				t.Fatalf("row %s, control %d is past the edge:\n%s", r.id, ci, h.screen())
+			}
+		}
+	}
+}

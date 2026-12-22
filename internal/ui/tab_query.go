@@ -773,6 +773,12 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		rv.pinned = !rv.pinned
 		return t.ws.a.say("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
 	}
+	if key == "enter" && rv.isText() {
+		title := map[bool]string{true: "✗ " + rv.title, false: "Messages of " + rv.title}[rv.isErr]
+		t.ws.a.push(&textViewDlg{title: title, danger: rv.isErr, lines: strings.Split(marks(strings.ReplaceAll(rv.msg, "\r\n", "\n")), "\n"),
+			actions: []viewAction{{Key: "c", Label: "c: copy", Do: func() tea.Cmd { return setClip(rv.msg) }}}})
+		return nil
+	}
 	g := rv.grid
 	if g == nil {
 		return nil
@@ -1166,6 +1172,9 @@ func plural(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
+// isText is whether the result shows text in place of rows: an error, the messages, or what a statement without rows did.
+func (rv *resultView) isText() bool { return rv.isErr || rv.msgView || !rv.hasRows }
+
 // Hint is shown in the frame's bottom edge.
 func (t *queryTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
@@ -1245,7 +1254,7 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		lines = append(lines, errorLines(th, rv.msg, W)...)
 	case rv.msgView:
 		lines = append(lines, "")
-		for _, l := range wrapText(orDefault(rv.msg, "(no messages)"), W-6) {
+		for _, l := range wordWrap(orDefault(rv.msg, "(no messages)"), W-6) {
 			lines = append(lines, "  "+l)
 		}
 		lines = append(lines, "", "  "+th.Dim.Render("m: back to the rows   s: save as text"))
@@ -1264,7 +1273,7 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		}
 	default:
 		lines = append(lines, "")
-		for i, l := range wrapText(rv.msg, W-6) {
+		for i, l := range wordWrap(rv.msg, W-6) {
 			if i == 0 {
 				lines = append(lines, "  "+th.OK.Render("✓ ")+l+th.Dim.Render(" · "+tookStr(rv.took)))
 			} else {
@@ -1273,6 +1282,13 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		}
 	}
 	out := strings.Split(strings.Join(lines, "\n"), "\n")
+	if cut := len(out) - H; cut > 1 && H > 1 && rv.isText() {
+		key := "↵"
+		if !t.focusResults {
+			key = boundKey(t.ws.a.d.Keys, keymap.Global, "focus_down") + " ↵"
+		}
+		out[H] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
+	}
 	for len(out) < H+1 {
 		out = append(out, strings.Repeat(" ", W))
 	}
@@ -1299,7 +1315,7 @@ func errorLines(th Theme, msg string, W int) []string {
 	}
 	bold := th.Err.Bold(true)
 	var out []string
-	for i, l := range wrapText(head, W-6) {
+	for i, l := range wordWrap(head, W-6) {
 		lead := "    "
 		if i == 0 {
 			lead = "  " + bold.Render("✗") + " "
@@ -1312,7 +1328,7 @@ func errorLines(th Theme, msg string, W int) []string {
 			if errHintRe.MatchString(l) {
 				ind = "      "
 			}
-			for _, w := range wrapText(strings.TrimRight(l, " \t\r"), W-len(ind)-2) {
+			for _, w := range wordWrap(strings.TrimRight(l, " \t\r"), W-len(ind)-2) {
 				out = append(out, ind+th.Dim.Render(w))
 			}
 		}

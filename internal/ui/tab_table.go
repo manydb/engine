@@ -1209,7 +1209,7 @@ func (t *tableTab) bodyView(th Theme, W, H int) string {
 	switch {
 	case t.err != "" && t.view == viewData: // a failed row load must not hide the structure / DDL views
 		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+t.ref.Name))
-		for _, l := range wrapText(t.err, max(10, W-6)) {
+		for _, l := range wordWrap(t.err, max(10, W-6)) {
 			msg = append(msg, "    "+l)
 		}
 		msg = append(msg, "")

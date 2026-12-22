@@ -523,7 +523,7 @@ func tile(th Theme, r *board.PanelResult, tw int, sel bool) []string {
 	case r.Panel.Kind == "exporter":
 		body = centered("[ ↵ ] export " + orDefault(r.Panel.Format, "csv"))
 	case r.Err != nil:
-		body = wrapText(r.Err.Error(), iw)
+		body = wordWrap(r.Err.Error(), iw)
 		for i := range body {
 			body[i] = th.Err.Render(body[i])
 		}
