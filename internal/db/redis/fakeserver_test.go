@@ -98,7 +98,7 @@ func TestExecRunsACommandOnce(t *testing.T) {
 	if _, err := s.Exec(context.Background(), "INCR n", 0); err == nil || runs.Load() != 1 {
 		t.Errorf("a command whose reply was lost ran %d times, error %v", runs.Load(), err)
 	}
-	runs.Store(0)
+	runs.Store(0) // the client never retried a transaction, so this half guards the commit and did not fail before
 	if err := s.Apply(context.Background(), []db.Statement{{Text: "RPUSH l a"}}); err == nil || runs.Load() != 1 {
 		t.Errorf("a commit whose reply was lost ran %d times, error %v", runs.Load(), err)
 	}
