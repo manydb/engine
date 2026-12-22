@@ -123,7 +123,18 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	for _, c := range s.o.Conns {
 		old[c.Name] = c
 	}
-	for _, c := range conns {
+	for i, c := range conns {
+		if names[c.Name] {
+			return nil, bad("duplicate connection name %q", c.Name)
+		}
+		names[c.Name] = true
+		// an entry that comes back as it is stored is kept and not checked: one this version cannot use (the driver of
+		// a newer version, a typo made by hand) must not block a change to the others
+		if o, ok := old[c.Name]; ok && config.SameSaved(c, o) {
+			conns[i] = o
+			continue
+		}
+		conns[i].Unusable = "" // the server's own note: a changed entry passes Validate, so it can be used
 		if err := c.Validate(); err != nil {
 			return nil, bad("%v", err)
 		}
@@ -145,10 +156,6 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 		if c.Color != old[c.Name].Color && !colorRe.MatchString(c.Color) {
 			return nil, bad("%q: Use a colour code like #7aa2f7.", c.Name)
 		}
-		if names[c.Name] {
-			return nil, bad("duplicate connection name %q", c.Name)
-		}
-		names[c.Name] = true
 	}
 	if err := config.StashSecrets(conns); err != nil {
 		return nil, bad("%v", err)
@@ -276,6 +283,9 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	c, ok := s.findConn(req.Name)
 	if !ok {
 		return nil, bad("no saved connection named %q", req.Name)
+	}
+	if err := c.CheckUsable(); err != nil {
+		return nil, bad("%v", err)
 	}
 	if err := askPassword(&c, req.Password); err != nil {
 		return nil, err

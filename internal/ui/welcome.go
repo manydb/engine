@@ -433,6 +433,9 @@ func (w *welcome) duplicate() tea.Cmd {
 		return nil
 	}
 	c := r.conn
+	if err := c.Validate(); err != nil { // a copy is a new entry, as in the browser
+		return w.a.fail(err)
+	}
 	c.Source = "" // a copy of a source connection is a local, editable one
 	base := c.Name + " copy"
 	c.Name = base
@@ -458,10 +461,12 @@ func (w *welcome) remove() tea.Cmd {
 	}
 	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: []string{"This removes it from connections.toml. The database itself is untouched."}, yes: "Delete", danger: true,
 		onYes: func() tea.Cmd {
-			w.a.d.Conns = append(w.a.d.Conns[:r.idx:r.idx], w.a.d.Conns[r.idx+1:]...)
+			old := w.a.d.Conns
+			w.a.d.Conns = append(old[:r.idx:r.idx], old[r.idx+1:]...)
 			w.sel = 0
 			w.move(0)
 			if err := w.a.saveConns(); err != nil {
+				w.a.d.Conns = old // still on disk: the list must go on showing it
 				return w.a.fail(err)
 			}
 			return w.a.say("deleted %s", r.conn.Name)

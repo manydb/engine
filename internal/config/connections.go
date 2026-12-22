@@ -332,11 +332,8 @@ func loadConnections(path string, fix bool) ([]Connection, error) {
 	} else if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	for _, k := range md.Undecoded() { // a misspelled ssl_mode or safe_mode must not vanish silently
-		if len(k) >= 3 && k[2] == "options" {
-			continue
-		}
-		return nil, fmt.Errorf("%s: unknown setting %q", path, k.String())
+	if k := unknownKey(md); k != "" { // a misspelled ssl_mode or safe_mode must not vanish silently
+		return nil, fmt.Errorf("%s: unknown setting %q", path, k)
 	}
 	// The file holds plaintext passwords: it is only ever read with owner-only permissions.
 	if st, err := os.Stat(path); fix && err == nil && st.Mode().Perm()&0o077 != 0 {
@@ -378,6 +375,24 @@ func loadConnections(path string, fix bool) ([]Connection, error) {
 	return f.Connection, nil
 }
 
+// unknownKey is the first setting of a connections file that this version does not know; "" = none.
+func unknownKey(md toml.MetaData) string {
+	for _, k := range md.Undecoded() {
+		if len(k) < 3 || k[2] != "options" {
+			return k.String()
+		}
+	}
+	return ""
+}
+
+// CheckUsable refuses to open an entry that is only kept (see Unusable), before anything asks for its password.
+func (c Connection) CheckUsable() error {
+	if c.Unusable == "" {
+		return nil
+	}
+	return fmt.Errorf("connection %q is unusable: %s", c.Name, c.Unusable)
+}
+
 var (
 	loadedMu sync.Mutex
 	loaded   = map[string]map[string]string{} // path -> connection name -> its TOML, as this process last loaded/saved it
@@ -389,6 +404,10 @@ func connTOML(c Connection) string {
 	_ = toml.NewEncoder(&b).Encode(c) // a Connection always encodes; the save itself reports an error
 	return b.String()
 }
+
+// SameSaved reports whether a and b are the same entry in connections.toml. The fields that are never saved do not
+// count, and an empty list is the same as none, so an entry that went through JSON still equals the stored one.
+func SameSaved(a, b Connection) bool { return connTOML(a) == connTOML(b) }
 
 func snapshot(conns []Connection) map[string]string {
 	m := make(map[string]string, len(conns))
@@ -450,10 +469,12 @@ func SaveConnections(path string, conns []Connection) error {
 	loadedMu.Unlock()
 	var disk connectionsFile
 	if hadSnapshot {
-		if _, err := toml.DecodeFile(path, &disk); err != nil {
+		if md, err := toml.DecodeFile(path, &disk); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("%s changed on disk and is not valid TOML, refusing to overwrite it: %w", path, err)
 			}
+		} else if k := unknownKey(md); k != "" { // written by a newer version meanwhile: the save would drop it
+			return fmt.Errorf("%s changed on disk and has the unknown setting %q, refusing to overwrite it", path, k)
 		} else {
 			onDisk := map[string]Connection{}
 			for _, c := range disk.Connection {
@@ -471,6 +492,8 @@ func SaveConnections(path string, conns []Connection) error {
 					return fmt.Errorf("another manydb window added a connection named %q: use another name", c.Name)
 				case seen && mine == base && !there:
 					continue // deleted elsewhere
+				case seen && mine == base && there && !slices.Contains(Drivers, d.Driver):
+					c = d // not ours to change, and mergeConn takes only a connection this version can use
 				case seen && there && connTOML(d) != base:
 					c = mergeConn(base, c, d)
 				}
