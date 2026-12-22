@@ -134,10 +134,17 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, Arg: arg, CountsRows: countsRows, Dialect: "sqlite"}), "SQLite "+version, name, ""), nil
 }
 
-// normalize: the driver parses DATE / DATETIME / TIMESTAMP columns into time.Time; a DATE goes back to its text.
+// normalize: the driver parses DATE / DATETIME / TIMESTAMP columns into time.Time; a DATE goes back to its text,
+// unless it holds a time of day as well. An offset in the text becomes a zone without a name, also when it is the one
+// of this machine: db.FormatValue shows those.
 func normalize(v any, typ string) any {
-	if t, ok := v.(time.Time); ok && strings.EqualFold(typ, "DATE") {
-		return t.Format("2006-01-02")
+	if t, ok := v.(time.Time); ok {
+		if _, off := t.Zone(); off != 0 {
+			return t.In(time.FixedZone("", off))
+		}
+		if strings.EqualFold(typ, "DATE") && t.Equal(t.Truncate(24*time.Hour)) {
+			return t.Format("2006-01-02")
+		}
 	}
 	return sqlbase.Widen(v)
 }
