@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,7 +180,7 @@ type session struct {
 	conn     chdriver.Conn
 	cur      string
 	colCache map[string][]string
-	rowCols  map[string][]string // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
+	rowCols  map[string][]rowCol // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
 }
 
 var dialect = db.ClickHouse
@@ -297,16 +298,16 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		}
 		out[i] = c
 	}
-	names := []string{}
+	names := []rowCol{}
 	for i, c := range out {
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
-			names = append(names, c.Name)
+			names = append(names, rowCol{c.Name, c.Type})
 		}
 	}
 	cacheKey := s.dbOf(ref) + "." + ref.Name
 	s.mu.Lock()
 	if s.rowCols == nil {
-		s.rowCols = map[string][]string{}
+		s.rowCols = map[string][]rowCol{}
 	}
 	s.rowCols[cacheKey] = names
 	s.mu.Unlock()
@@ -540,16 +541,95 @@ func (s *session) invalidate() {
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
+	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
+		if st.Check == nil {
+			continue
+		}
+		rows, err := s.rows(ctx, st.Check.Text, st.Check.Args...)
+		if err != nil {
+			return fmt.Errorf("%s: %w", st.Shown(), err)
+		}
+		if rows[0][0] == uint64(0) {
+			return fmt.Errorf("nothing was sent: %w: %s", db.ErrRowGone, st.Shown())
+		}
+	}
 	for _, st := range stmts {
 		if !rowMutation.MatchString(st.Text) { // DDL may change the columns Plan matches rows on
 			s.forgetRowCols()
 		}
-		if _, err := s.run(ctx, st.Text, st.Args...); err != nil {
+		var before []mutation
+		var berr error
+		if st.Check != nil {
+			before, berr = s.mutations(ctx, st.Check.Ref)
+		}
+		_, err := s.run(ctx, st.Text, st.Args...)
+		if err != nil && st.Check != nil {
+			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", st.Shown(), err)
 		}
 	}
 	return nil
 }
+
+type mutation struct {
+	id     string
+	done   bool
+	failed string // the last error, while it is not done
+}
+
+func (s *session) mutations(ctx context.Context, ref db.ObjRef) ([]mutation, error) {
+	rows, err := s.rows(ctx, "SELECT mutation_id, toBool(is_done), latest_fail_reason FROM system.mutations WHERE database = ? AND table = ?", s.dbOf(ref), ref.Name)
+	out := make([]mutation, len(rows))
+	for i, r := range rows {
+		out[i] = mutation{str(r[0]), r[1] == true, str(r[2])}
+	}
+	return out, err
+}
+
+// afterFailedEdit says what became of an edit that came back with err. A mutation is a job of the server's: it goes on
+// when nobody waits for it any more, and one that failed is tried again for ever, fails every later change of the
+// table with it, and would still be applied once the cause is gone. So that one is killed.
+func (s *session) afterFailedEdit(ctx context.Context, err error, ref db.ObjRef, before []mutation, known bool) error {
+	var ex *ch.Exception
+	gaveUp := ctx.Err() != nil
+	if !gaveUp && (!errors.As(err, &ex) || ex.Code != codeUnfinished) {
+		return err // refused: there is no mutation
+	}
+	qctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	now, qerr := s.mutations(qctx, ref)
+	var ours []mutation
+	for _, m := range now {
+		if !slices.ContainsFunc(before, func(b mutation) bool { return b.id == m.id }) && (gaveUp || strings.Contains(ex.Message, m.id)) {
+			ours = append(ours, m)
+		}
+	}
+	if !known || qerr != nil || len(ours) != 1 { // none, or another client's of the same moment
+		if gaveUp {
+			return fmt.Errorf("%w (nobody waits for the change any more, and it is not known whether the server has it: reload the table before you repeat it)", err)
+		}
+		return fmt.Errorf("%w (the failed change may still be waiting on the server, where it blocks every later one: look in system.mutations and end it with KILL MUTATION)", err)
+	}
+	m := ours[0]
+	switch {
+	case gaveUp && m.done:
+		return nil
+	case gaveUp && m.failed == "":
+		return fmt.Errorf("%w (manydb stopped waiting, but the server is still working on the change and will apply it: reload the table in a while; KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id)
+	}
+	if gaveUp {
+		err = fmt.Errorf("%w: %s", err, m.failed)
+	}
+	if _, kerr := s.rows(qctx, "KILL MUTATION WHERE database = ? AND table = ? AND mutation_id = ? SYNC", s.dbOf(ref), ref.Name, m.id); kerr != nil {
+		return fmt.Errorf("%w (the failed change is still waiting on the server, where it blocks every later one: KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id)
+	}
+	return fmt.Errorf("%w (manydb ended the failed mutation: nothing of it is left on the server)", err)
+}
+
+// codeUnfinished is UNFINISHED: a mutation that was waited for failed.
+const codeUnfinished = 341
 
 // rowMutation matches the statements Plan generates for row edits: they leave the columns as they were.
 var rowMutation = regexp.MustCompile(`(?is)^\s*(insert\s|alter\s+table\s+\S+\s+(update|delete)\b)`)
@@ -567,24 +647,34 @@ const noteMatchAll = "  -- matches the row on every column value: the ClickHouse
 // many rows can share), so an UPDATE or DELETE is only addressed to one row when it matches on every
 // column; an edit keyed on less is refused instead of silently changing every row that shares the key.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
-	out, err := db.PlanSQL(dialect, changes)
-	if err != nil {
-		return nil, err
-	}
+	typed := make([]db.Change, len(changes))
 	for i, c := range changes {
-		if c.Kind == db.Insert {
-			continue
-		}
+		typed[i] = c
 		cols, err := s.matchCols(c.ObjRef)
 		if err != nil {
 			return nil, err
+		}
+		types := map[string]string{}
+		for _, col := range cols {
+			types[col.name] = col.typ
+		}
+		typed[i].Set = make([]db.KeyVal, len(c.Set))
+		for j, kv := range c.Set {
+			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
+		}
+		if c.Kind == db.Insert {
+			continue
+		}
+		typed[i].Key = make([]db.KeyVal, len(c.Key))
+		for j, kv := range c.Key {
+			typed[i].Key[j] = db.KeyVal{Col: kv.Col, Val: keyValue(kv.Col, types[kv.Col], kv.Val)}
 		}
 		have := map[string]bool{}
 		for _, k := range c.Key {
 			have[k.Col] = true
 		}
-		for _, n := range cols {
-			if !have[n] {
+		for _, col := range cols {
+			if n := col.name; !have[n] {
 				verb := "update"
 				if c.Kind == db.Delete {
 					verb = "delete from"
@@ -592,13 +682,23 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, fmt.Errorf("cannot %s %s: the ClickHouse sorting key is not unique, so the row can only be addressed by all of its column values, and %q is not among them (show every column)", verb, c.Name, n)
 			}
 		}
+	}
+	out, err := db.PlanSQL(dialect, typed)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range typed {
+		if c.Kind == db.Insert {
+			continue
+		}
 		out[i].Display = out[i].Shown() + noteMatchAll
+		out[i].Check = db.CheckOf(dialect, c)
 	}
 	return out, nil
 }
 
 // matchCols are the columns of ref that a row match must cover.
-func (s *session) matchCols(ref db.ObjRef) ([]string, error) {
+func (s *session) matchCols(ref db.ObjRef) ([]rowCol, error) {
 	key := s.dbOf(ref) + "." + ref.Name
 	s.mu.RLock()
 	cols, ok := s.rowCols[key]

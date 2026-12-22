@@ -1,18 +1,27 @@
 package clickhouse
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"math/big"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
+
+	"manydb/internal/db"
 )
 
 var decimalScaleRe = regexp.MustCompile(`^(?:Nullable\()?Decimal\w*\(\s*(?:\d+\s*,\s*)?(\d+)\s*\)`)
+
+var bareNumRe = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 
 // normalize maps a scanned ClickHouse value to the types db.Result documents.
 // typ is the ClickHouse type name, used to keep Decimal scale.
@@ -57,11 +66,206 @@ func normalize(v any, typ string) any {
 	case reflect.String:
 		return rv.String()
 	case reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
-		if b, err := json.Marshal(rv.Interface()); err == nil {
-			return string(b)
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(jsonValue(rv, typ)); err == nil {
+			return strings.TrimSuffix(b.String(), "\n")
 		}
 	}
 	return fmt.Sprint(rv.Interface())
+}
+
+// jsonValue is a container's value as encoding/json should write it: Array(UInt8) as numbers (Go sees bytes and would
+// write base64), dates the way the grid shows them, and whole numbers too big for JSON readers as text.
+func jsonValue(rv reflect.Value, typ string) any {
+	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
+		if rv.IsNil() {
+			return nil
+		}
+		if _, ok := rv.Interface().(json.Marshaler); ok && rv.Elem().Kind() == reflect.Struct { // JSON, big.Int
+			break
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil
+	}
+	switch x := rv.Interface().(type) {
+	case *big.Int:
+		if x.IsInt64() || x.IsUint64() {
+			return x
+		}
+		return x.String()
+	case time.Time:
+		if strings.Contains(typ, "DateTime") {
+			return x.Format("2006-01-02 15:04:05.999999999")
+		}
+		return x.Format(time.DateOnly)
+	case json.Marshaler:
+		return x
+	case fmt.Stringer:
+		return x.String()
+	}
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		out := make([]any, rv.Len())
+		for i := range out {
+			out[i] = jsonValue(rv.Index(i), typ)
+		}
+		return out
+	case reflect.Map:
+		out := map[string]any{}
+		for _, k := range rv.MapKeys() {
+			out[fmt.Sprint(jsonValue(k, typ))] = jsonValue(rv.MapIndex(k), typ)
+		}
+		return out
+	case reflect.Float32, reflect.Float64:
+		if f := rv.Float(); math.IsNaN(f) || math.IsInf(f, 0) { // not JSON numbers
+			return fmt.Sprint(f)
+		}
+	case reflect.Struct:
+		if rv.CanAddr() { // the JSON type marshals itself through its pointer only
+			return rv.Addr().Interface()
+		}
+	}
+	return rv.Interface()
+}
+
+// rowCol is a column that SELECT * returns.
+type rowCol struct{ name, typ string }
+
+// baseType strips Nullable( ) and LowCardinality( ).
+func baseType(typ string) string {
+	for {
+		t := typ
+		for _, p := range []string{"LowCardinality(", "Nullable("} {
+			if strings.HasPrefix(t, p) {
+				t = strings.TrimSuffix(t[len(p):], ")")
+			}
+		}
+		if t == typ {
+			return t
+		}
+		typ = t
+	}
+}
+
+func isContainer(t string) bool {
+	for _, p := range []string{"Array(", "Map(", "Tuple(", "Nested(", "Point", "Ring", "LineString", "MultiLineString", "Polygon", "MultiPolygon"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// keyValue makes the value a row was read with compare equal to the column it came from. Bound as it is, a time loses
+// its fraction, a Float32 is compared as a Float64, NaN equals nothing, and the JSON a container is shown as is not
+// ClickHouse's spelling of one.
+func keyValue(col, typ string, v any) any {
+	t, q := baseType(typ), dialect.Quote(col)
+	switch x := v.(type) {
+	case time.Time:
+		switch {
+		case strings.HasPrefix(t, "DateTime64"):
+			return x.Format("2006-01-02 15:04:05.999999999") // the wall clock of the column's zone, as the server reads it
+		case strings.HasPrefix(t, "Date32"):
+			return x.Format(time.DateOnly)
+		}
+	case float64:
+		if math.IsNaN(x) {
+			return db.Match{Pre: "isNaN(" + q + ")"}
+		}
+		if t == "Float32" {
+			return strconv.FormatFloat(x, 'g', -1, 32)
+		}
+	case string:
+		if !isContainer(t) {
+			break
+		}
+		get := ", " + dialect.Literal(t) + ")"
+		if strings.HasPrefix(t, "Map(") { // the client reads a map without its order
+			if m, ok := mapExpr(t, x); ok {
+				return db.Match{Pre: "mapSort(" + q + ") = mapSort(" + m + ")"}
+			}
+			return db.Match{Pre: "mapSort(" + q + ") = mapSort(JSONExtract(", Val: x, Post: get + ")"}
+		}
+		var list []json.RawMessage
+		if strings.HasPrefix(t, "Array(") && json.Unmarshal([]byte(x), &list) == nil {
+			// JSONExtract answers [] for what it cannot read: the length keeps that from matching another row
+			get += fmt.Sprintf(" AND length(%s) = %d", q, len(list))
+		}
+		return db.Match{Pre: q + " = JSONExtract(", Val: x, Post: get}
+	}
+	return v
+}
+
+// cellValue turns JSON typed into an array, map or unnamed tuple cell, which is how the grid shows it, into ClickHouse's
+// spelling; the server reads '...' strings only. Anything else is left for the server to judge.
+func cellValue(typ string, v any) any {
+	s, ok := v.(string)
+	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {
+		return v
+	} else if m, ok := mapExpr(t, s); ok {
+		return db.Expr(m)
+	} else if s = strings.TrimSpace(s); (strings.HasPrefix(t, "Tuple(") || t == "Point") && strings.HasPrefix(s, "[") {
+		s = "(" + s[1:len(s)-1] + ")"
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != '"' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for s[j] != '"' {
+			if s[j] == '\\' {
+				j++
+			}
+			j++
+		}
+		var text string
+		json.Unmarshal([]byte(s[i:j+1]), &text)
+		if bareNumRe.MatchString(text) && !strings.Contains(typ, "String") { // a Decimal or an Int256: shown as text, read bare
+			b.WriteString(text)
+		} else {
+			b.WriteString(dialect.Literal(text))
+		}
+		i = j + 1
+	}
+	return b.String()
+}
+
+// mapExpr writes a JSON object as an expression of the map type t: ClickHouse casts no text to a Map. It does not know
+// the order of a named tuple's fields, so maps of tuples are left out.
+func mapExpr(t, object string) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(object))
+	dec.UseNumber()
+	var m map[string]any
+	if !strings.HasPrefix(t, "Map(") || strings.Contains(t, "Tuple(") || dec.Decode(&m) != nil || m == nil {
+		return "", false
+	}
+	return "CAST(" + sqlExpr(m) + ", " + dialect.Literal(t) + ")", true
+}
+
+func sqlExpr(v any) string {
+	switch x := v.(type) {
+	case map[string]any:
+		var parts []string
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			parts = append(parts, dialect.Literal(k), sqlExpr(x[k]))
+		}
+		return "map(" + strings.Join(parts, ", ") + ")"
+	case []any:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = sqlExpr(e)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	return dialect.Literal(v) // text, json.Number, bool, nil
 }
 
 func str(v any) string {

@@ -202,7 +202,7 @@ func TestUseRe(t *testing.T) {
 // ClickHouse's primary key is a sorting key that rows share, so an edit keyed on it could change many
 // rows: Plan only addresses a row by every column value and refuses anything less, saying which.
 func TestPlanMatchesRowOnEveryColumn(t *testing.T) {
-	s := &session{cur: "app", rowCols: map[string][]string{"app.events": {"id", "kind"}}}
+	s := &session{cur: "app", rowCols: map[string][]rowCol{"app.events": {{"id", "Int64"}, {"kind", "String"}}}}
 	ref := db.ObjRef{Name: "events", Kind: db.KindTable}
 	both := []db.KeyVal{{Col: "id", Val: int64(1)}, {Col: "kind", Val: "a"}}
 	set := []db.KeyVal{{Col: "kind", Val: "b"}}
