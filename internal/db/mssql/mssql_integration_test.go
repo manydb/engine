@@ -33,16 +33,20 @@ INSERT INTO nokey VALUES (N'dup', 1), (N'dup', 1), (NULL, 2);
 INSERT INTO [odd ]]name] VALUES (N'é ü 漢字', 1);
 `
 
+// testURL is the server under test.
+func testURL() string {
+	if url := os.Getenv("MANYDB_TEST_URL_MSSQL"); url != "" {
+		return url
+	}
+	return "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"
+}
+
 func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	url := os.Getenv("MANYDB_TEST_URL_MSSQL")
-	if url == "" {
-		url = "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"
-	}
-	c, err := config.ParseURL(url)
+	c, err := config.ParseURL(testURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,13 +597,14 @@ func TestIntegrationOpenErrors(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	c, _ := config.ParseURL("sqlserver://sa:wrong-password@127.0.0.1:51433/master")
+	c, _ := config.ParseURL(testURL())
+	c.Password = "wrong-password"
 	octx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if _, err := (drv{}).Open(octx, c, nil); err == nil || strings.Contains(err.Error(), "wrong-password") {
 		t.Errorf("wrong password: %v", err)
 	}
-	c, _ = config.ParseURL("sqlserver://sa:Manydb_1234@127.0.0.1:51433/master")
+	c, _ = config.ParseURL(testURL())
 	c.Bootstrap = []string{"THIS IS NOT SQL"}
 	if _, err := (drv{}).Open(octx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Errorf("bad bootstrap: %v", err)
