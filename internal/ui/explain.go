@@ -33,6 +33,12 @@ func (t *queryTab) explain() tea.Cmd {
 		}
 		text = strings.TrimSpace(s.Text)
 	}
+	if st := db.Split(t.ws.caps.Dialect, text); len(st) != 1 { // a second selected statement would run, not be explained
+		return t.ws.a.say("explain needs exactly one statement")
+	}
+	if !db.Explainable(text) {
+		return t.ws.a.fail(db.ErrNotExplainable)
+	}
 	q := db.ExplainStatement(t.ws.caps.ExplainMode(), strings.TrimRight(text, "; \n"))
 	if q == "" {
 		return t.ws.a.say("explain is not available for %s", t.ws.conn.Driver)
