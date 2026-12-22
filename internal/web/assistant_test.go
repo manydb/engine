@@ -99,3 +99,32 @@ func TestAssistantProvider(t *testing.T) {
 		t.Fatalf("known provider: %d", code)
 	}
 }
+
+// #10: the browser gets the answer as it is written, and an error keeps the text that came before it.
+func TestAssistantStream(t *testing.T) {
+	end := "data: [DONE]\n\n"
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"`+"```sql\\nselect 1"+`"}}]}`+"\n\n"+`data: {"choices":[{"delta":{"content":"`+"\\n```"+`"}}]}`+"\n\n"+end)
+	}))
+	defer llm.Close()
+	e := newEnvCfg(t, "", func(c *config.Config) {
+		c.AI = config.AI{Provider: "openai", Model: "m", APIKey: "k", BaseURL: llm.URL}
+	})
+	path := "/api/sessions/" + e.open() + "/assistant/stream"
+	ask := func() string {
+		resp := e.post(path, map[string]any{"messages": []map[string]string{{"role": "user", "content": "hi"}}})
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	out := ask()
+	if strings.Count(out, "event: text\n") != 2 || !strings.Contains(out, `"blocks":[{"sql":"select 1","readOnly":true}]`) || strings.Contains(out, `"error"`) {
+		t.Fatalf("stream: %s", out)
+	}
+	end = "" // the connection drops
+	if out = ask(); !strings.Contains(out, "before the answer was complete") || !strings.Contains(out, `"reply":"`) || !strings.Contains(out, "select 1") {
+		t.Fatalf("cut off: %s", out)
+	}
+	if code, _ := e.call("POST", path, map[string]any{"messages": []map[string]string{{"role": "system", "content": "x"}}}, "tok"); code != 400 {
+		t.Fatalf("a bad request is refused before the stream starts: %d", code)
+	}
+}

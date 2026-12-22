@@ -13,7 +13,15 @@ import (
 	"time"
 )
 
-func (s *Server) assistant(ss *session, r *http.Request) (any, error) {
+// aiCall is a checked assistant request, ready to send.
+type aiCall struct {
+	client  *ai.Client
+	system  string
+	msgs    []ai.Message
+	dialect string
+}
+
+func (s *Server) aiCall(ss *session, r *http.Request) (*aiCall, error) {
 	var req struct {
 		Messages []ai.Message
 		Model    string // overrides [ai] model for this call (the picker)
@@ -63,11 +71,51 @@ func (s *Server) assistant(ss *session, r *http.Request) (any, error) {
 	if req.Model != "" {
 		cfg.Model = req.Model
 	}
-	reply, err := ai.New(cfg, key).Chat(ctx, ai.SystemPrompt(sess.Caps().Dialect, sess.CurrentDatabase(), ddl), req.Messages)
+	dialect := sess.Caps().Dialect
+	return &aiCall{ai.New(cfg, key), ai.SystemPrompt(dialect, sess.CurrentDatabase(), ddl), req.Messages, dialect}, nil
+}
+
+// aiCtx bounds one answer as the terminal does; the query timeout is about the database.
+func (ss *session) aiCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	base, stop := ss.ctxNoTimeout(r)
+	ctx, cancel := context.WithTimeout(base, 5*time.Minute)
+	return ctx, func() { cancel(); stop() }
+}
+
+func (s *Server) assistant(ss *session, r *http.Request) (any, error) {
+	c, err := s.aiCall(ss, r)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := ss.aiCtx(r)
+	defer cancel()
+	reply, err := c.client.Chat(ctx, c.system, c.msgs)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return map[string]any{"reply": reply, "blocks": sqlBlocks(sess.Caps().Dialect, reply)}, nil
+	return map[string]any{"reply": reply, "blocks": sqlBlocks(c.dialect, reply)}, nil
+}
+
+// assistantStream answers as `text` events ({text}, what arrived since the last one) and a final `done`
+// ({reply, blocks, error}). reply is the text to keep; with an error it is what arrived before it.
+func (s *Server) assistantStream(ss *session, r *http.Request) (any, error) {
+	c, err := s.aiCall(ss, r)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := newSSE(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := ss.aiCtx(r)
+	defer cancel()
+	reply, err := c.client.Stream(ctx, c.system, c.msgs, func(t string) { ev.send("text", map[string]any{"text": t}) })
+	done := map[string]any{"reply": reply, "blocks": sqlBlocks(c.dialect, reply)}
+	if err != nil {
+		done["error"] = err.Error()
+	}
+	ev.send("done", done)
+	return streamed{}, nil
 }
 
 type sqlBlock struct {
