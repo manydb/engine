@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -998,4 +1003,47 @@ func TestUpdateKeepsTheTypeOfTheItem(t *testing.T) {
 		}
 	}
 	apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "num"}}, Set: []db.KeyVal{{Col: "v", Val: "abc"}}}) // a mixed attribute may change its type
+}
+
+// A policy may allow Scan and PartiQL but not GetItem.
+func TestUpdateOfAMixedAttributeNeedsTheItem(t *testing.T) {
+	s := open(t)
+	tb := tempTable(t, s, false)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'text', 'v': '77', 'n': 1}`)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'num', 'v': 77, 'n': 2}`)
+	rows(t, s, db.RowQuery{ObjRef: ref(tb)})
+	target, err := url.Parse(s.endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".GetItem") {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"__type":"com.amazon.coral.service#AccessDeniedException","message":"not authorized to perform: dynamodb:GetItem"}`)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	c := testConn(t)
+	c.Options = map[string]string{"region": "us-east-1", "endpoint": srv.URL}
+	d, err := drv{}.Open(context.Background(), c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Rows(context.Background(), db.RowQuery{ObjRef: ref(tb)}); err != nil {
+		t.Fatal(err)
+	}
+	up := func(col, v string) error {
+		_, err := d.Plan([]db.Change{{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "text"}}, Set: []db.KeyVal{{Col: col, Val: v}}}})
+		return err
+	}
+	if err := up("v", "78"); err == nil || !strings.Contains(err.Error(), "GetItem") {
+		t.Errorf("mixed attribute: %v", err)
+	}
+	if err := up("n", "3"); err != nil {
+		t.Errorf("attribute of one type: %v", err)
+	}
 }
