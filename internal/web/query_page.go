@@ -18,9 +18,9 @@ type pageReq struct {
 }
 
 // execPage fetches the rows after offset ("load more"). In order of preference: from the result's open cursor; as a
-// page of one read-only SELECT (db.PageStatement); by running the statement again with a larger limit, which answers
-// replace=true and the whole result, or for an editable result just the rows it does not have. supported=false comes
-// with the reason.
+// page of one read-only SELECT (db.PageStatement); by running the statement again with a larger limit. That answers
+// the rows after offset, for an editable result those it does not have yet, and replace=true with the whole result
+// when a cursor or the copy was lost. supported=false comes with the reason.
 func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	var req pageReq
 	if err := decode(r, &req); err != nil {
@@ -90,15 +90,19 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		}
 		notice = db.RerunNotice("its rows moved")
 	}
-	if !allowed {
-		if err := ss.check(ss.gate([]db.Statement{{Text: req.Text}}), false, ""); err != nil {
-			return nil, err
-		}
+	if g := ss.gate([]db.Statement{{Text: req.Text}}); !allowed && (g.Confirm || g.Password) {
+		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
 	if c == nil {
 		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, req.Tab)
 		if item.Error != "" {
 			return nil, bad("%s", item.Error)
+		}
+		if _, sql := db.DialectFor(dialect); sql && req.Cursor == "" && req.ResultID == "" { // only the new rows, which are not editable
+			ss.dropResult(item.ResultID)
+			item.ResultID, item.Editable, item.Table = "", false, nil
+			item.Cells = item.Cells[min(req.Offset, len(item.Cells)):]
+			return map[string]any{"supported": true, "result": item, "more": item.Truncated}, nil
 		}
 		ss.forgetCursor(req.Cursor)
 		return map[string]any{"supported": true, "replace": true, "result": item, "more": item.Truncated, "notice": notice}, nil
