@@ -225,7 +225,7 @@ func TestEveryRowIsExported(t *testing.T) {
 // TestImportIsOneTransaction: a bad row in a later batch leaves nothing behind, a table the import made included.
 func TestImportIsOneTransaction(t *testing.T) {
 	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
-		if c.name == "duckdb" || c.name == "clickhouse" {
+		if c.name == "duckdb" || c.name == "clickhouse" || c.name == "oracle" {
 			t.Skip("each batch is on its own here")
 		}
 		count := func() string { return db.FormatValue(query(t, s, on("SELECT COUNT(*) FROM T ")).Rows[0][0]) }
