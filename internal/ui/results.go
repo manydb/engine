@@ -3,7 +3,10 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,16 +57,19 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 	return nil
 }
 
-// loadMore re-runs the statement with a doubled limit and swaps the result in place.
-// shortcut: re-reads from row 1 (a server cursor would continue where it stopped); read-only statements only,
-// because running an INSERT or UPDATE again to get more rows would repeat its effect.
+// loadMore reads on in the result's open cursor; without one it re-runs the statement with a doubled limit and
+// swaps the result in place.
+// shortcut: the re-run reads from row 1; read-only statements only, because running an INSERT or UPDATE again to
+// get more rows would repeat its effect.
 func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
-	cur := max(rv.limit, t.limit)
+	cur := max(rv.limit, t.limit, rv.rows)
 	switch {
 	case !rv.trunc:
 		return t.ws.a.say("this result is complete")
 	case t.running:
 		return t.ws.a.say("a query is already running; cancel it first")
+	case rv.cursor != nil:
+		return t.nextPage(rv)
 	case !db.IsReadOnly(t.ws.caps.Dialect, rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
@@ -78,7 +84,76 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 	}
 	t.override, t.replace = cur*2, t.rc
 	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
-	return t.next()
+	return tea.Batch(t.next(), t.timeoutTick())
+}
+
+// pageDoneMsg is the next page of rv, read from its open cursor.
+type pageDoneMsg struct {
+	batch  int
+	rv     *resultView
+	cursor db.Cursor
+	res    *db.Result
+	err    error
+}
+
+// drop: a page nobody shows leaves the cursor past rows the result does not have, so the next load more re-runs.
+func (m pageDoneMsg) drop() { go m.cursor.Close() }
+
+func (t *queryTab) nextPage(rv *resultView) tea.Cmd {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.running, t.queue, t.cancel, t.batch, t.started = true, nil, cancel, t.batch+1, time.Now()
+	ws, tab, gen, m, page := t.ws.id, t.id, t.ws.gen, pageDoneMsg{batch: t.batch, rv: rv, cursor: rv.cursor}, rv.page
+	rv.cursor = nil // with the message until the page is in
+	return tea.Batch(func() tea.Msg {
+		m.res, m.err = m.cursor.Next(ctx, page)
+		return wsMsg{ws: ws, tab: tab, gen: gen, msg: m}
+	}, t.timeoutTick())
+}
+
+// pageDone adds a page to its result; when the cursor was gone the statement runs again, and the user is told.
+func (t *queryTab) pageDone(m pageDoneMsg) tea.Cmd {
+	at := slices.Index(t.res, m.rv)
+	if m.batch != t.batch || at < 0 { // cancelled, or the result was closed
+		m.drop()
+		if m.batch == t.batch {
+			return t.next()
+		}
+		return nil
+	}
+	t.running = false
+	t.cancel()
+	done := t.closeSlowPrompt()
+	rv, r := m.rv, m.res
+	var gone *db.CursorGone
+	switch {
+	case errors.As(m.err, &gone):
+		t.rc = at
+		return tea.Batch(done, t.loadMore(rv), t.ws.a.say("%s", db.RerunNotice(gone.Why)))
+	case m.err != nil:
+		m.drop()
+		return tea.Batch(done, t.ws.a.fail(m.err))
+	}
+	rv.grid.Append(r.Rows)
+	rv.raw.Rows = append(rv.raw.Rows, r.Rows...)
+	rv.rows, rv.took, rv.trunc = len(rv.raw.Rows), rv.took+r.Duration, r.Truncated
+	if r.Truncated { // else it closed itself after the last row
+		rv.cursor = m.cursor
+	}
+	return done
+}
+
+// closeCursor ends the result's open cursor off the UI loop: the server may take a moment to stop the statement.
+func (rv *resultView) closeCursor() {
+	if rv.cursor != nil {
+		go rv.cursor.Close()
+		rv.cursor = nil
+	}
+}
+
+func (t *queryTab) closeCursors() {
+	for _, r := range t.res {
+		r.closeCursor()
+	}
 }
 
 // saveMessage writes the Message view (notices and status lines) to a text file.

@@ -42,11 +42,19 @@ var engine = &sqlbase.Engine{
 	ForeignKeys: foreignKeys,
 	DDL:         ddl,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
+	Cursor:      walMode,
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
 		Truncate:         func(tbl string) []string { return []string{"DELETE FROM " + tbl} },
 		DropIndex:        func(_ string, _ db.ObjRef, index string) string { return "DROP INDEX " + dialect.Quote(index) },
 	},
+}
+
+// walMode: only with a write-ahead log can others write while a read is open; the other journal modes would answer
+// them "database is locked" until the cursor closes.
+func walMode(ctx context.Context, pool *sql.DB) bool {
+	var mode string
+	return pool.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode) == nil && strings.EqualFold(mode, "wal")
 }
 
 // Path resolves the file a connection names: ~ expands, a relative path stays relative to the working directory.
@@ -102,7 +110,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if memory {
 		pool.SetMaxOpenConns(1) // every connection would get its own empty database
 	} else {
-		pool.SetMaxOpenConns(4)
+		pool.SetMaxOpenConns(4 + db.MaxCursors)
 	}
 	pool.SetConnMaxIdleTime(5 * time.Minute)
 	var version string

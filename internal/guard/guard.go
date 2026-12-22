@@ -112,6 +112,56 @@ func (s *session) before(action, stmt string) error {
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	return s.exec(ctx, stmt, func() (*db.Result, error) { return s.Session.Exec(ctx, stmt, limit) })
+}
+
+// ExecCursor forwards db.CursorExecer. Every session claims it, because "no cursor" is a valid answer: it needs no
+// place in combos.go.
+func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	var cur db.Cursor
+	res, err := s.exec(ctx, stmt, func() (res *db.Result, err error) {
+		res, cur, err = db.ExecCursor(ctx, s.Session, stmt, limit)
+		return res, err
+	})
+	if cur == nil {
+		return res, nil, err
+	}
+	if err != nil { // read, but the audit log could not record it
+		cur.Close()
+		return nil, nil, err
+	}
+	return res, &cursor{Cursor: cur, s: s, stmt: stmt}, nil
+}
+
+// cursor masks and logs the later pages of a result like its first one.
+type cursor struct {
+	db.Cursor
+	s    *session
+	stmt string
+}
+
+func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
+	start := time.Now()
+	res, err := c.Cursor.Next(ctx, limit)
+	if err != nil {
+		return nil, err // nothing was shown; the statement runs again and is logged then
+	}
+	if aerr := c.s.audit("fetch", c.stmt, start, int64(len(res.Rows)), nil); aerr != nil {
+		c.Close()
+		return nil, fmt.Errorf("audit log %s cannot be written: %w", c.s.o.Audit.Path, aerr)
+	}
+	c.s.mask(c.stmt, res)
+	return res, nil
+}
+
+func (s *session) mask(stmt string, res *db.Result) {
+	if len(s.rules) > 0 {
+		schema, table, known := db.EditableSelect(stmt, s.Session.Caps().Dialect)
+		maskResult(s.rules, res, schema, table, known)
+	}
+}
+
+func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result, error)) (*db.Result, error) {
 	if err := s.refuse(ctx, "exec", stmt, db.Statement{Text: stmt}); err != nil {
 		return nil, err
 	}
@@ -122,7 +172,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 	}
 	start := time.Now()
-	res, err := s.Session.Exec(ctx, stmt, limit)
+	res, err := run()
 	var n int64
 	if res != nil {
 		n = res.Affected
@@ -136,10 +186,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if err != nil {
 		return nil, err
 	}
-	if len(s.rules) > 0 {
-		schema, table, known := db.EditableSelect(stmt, s.Session.Caps().Dialect)
-		maskResult(s.rules, res, schema, table, known)
-	}
+	s.mask(stmt, res)
 	return res, nil
 }
 
