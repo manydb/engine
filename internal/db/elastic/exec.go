@@ -136,7 +136,7 @@ func (s *session) request(ctx context.Context, r db.ESRequest, limit int) (*db.R
 		full += "?" + query
 	}
 	masked := len(s.conn.Mask) > 0
-	if masked && !maskable(r.Method, path) {
+	if masked && !(db.ESPlainPath(path) && maskable(r.Method, path)) {
 		return nil, errMasked
 	}
 	var body []byte
