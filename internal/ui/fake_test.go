@@ -29,8 +29,9 @@ type fakeSession struct {
 	lastQuery        db.RowQuery
 	lastOld, lastNew *db.TableDef
 	document         bool
-	objs             []db.Object // overrides Objects when set
-	editor           string      // overrides Caps.Editor ("redis")
+	objs             []db.Object            // overrides Objects when set
+	tables           map[string][]db.Object // the objects of each schema, when set
+	editor           string                 // overrides Caps.Editor ("redis")
 	curDB            string
 	schema           string
 	failRows         error // Rows returns this error
@@ -103,6 +104,9 @@ func orStr(s, d string) string {
 func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error) {
 	if f.objs != nil {
 		return f.objs, nil
+	}
+	if f.tables != nil {
+		return f.tables[sc], nil
 	}
 	sc = orStr(sc, "public")
 	return []db.Object{
@@ -221,6 +225,9 @@ func (f *fakeSession) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]st
 }
 func (f *fakeSession) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	f.lastOld, f.lastNew = old, new
+	if old == nil && f.tables != nil {
+		return []db.Statement{{Text: "CREATE TABLE " + new.Name}}, nil
+	}
 	return []db.Statement{{Text: "ALTER TABLE " + new.Name}}, nil
 }
 func (f *fakeSession) Apply(_ context.Context, st []db.Statement) error {

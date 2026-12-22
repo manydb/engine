@@ -16,6 +16,7 @@ var Parity = []ParityKey{
 	{"general.estimate_count_over", true, true, ""},
 	{"general.default_safe_mode", true, true, ""},
 	{"general.log_original_values", true, true, ""},
+	{"general.migrations_dir", true, true, "set in config.toml only: the web does not write paths"},
 	{"general.auto_update", true, true, "the binary updates itself at start, in either mode"},
 	{"general.hints", true, false, "terminal status-line hint chips; the web has a toolbar ([web] toolbar) instead"},
 	{"editor.autocomplete", true, true, ""},

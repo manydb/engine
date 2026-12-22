@@ -3,34 +3,13 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/tools"
 	"net/http"
 	"slices"
 	"time"
 )
-
-// tableDefs reads every table of a schema as the editable structure the planners work on.
-func (ss *session) tableDefs(r *http.Request, schema string) ([]db.TableDef, error) {
-	ctx, cancel := ss.ctx(r)
-	defer cancel()
-	objs, err := ss.o.Sess.Objects(ctx, schema)
-	if err != nil {
-		return nil, err
-	}
-	var out []db.TableDef
-	for _, o := range objs {
-		if o.Kind != db.KindTable {
-			continue
-		}
-		d, err := ss.tableDef(ctx, o.ObjRef, schema)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, nil
-}
 
 // tableDef reads one table's structure.
 func (ss *session) tableDef(ctx context.Context, ref db.ObjRef, schema string) (db.TableDef, error) {
@@ -58,53 +37,174 @@ func (ss *session) tableDef(ctx context.Context, ref db.ObjRef, schema string) (
 	return d, nil
 }
 
-// schemaDiff plans the statements that turn schema `from` into schema `to` of this connection
-// ({from, to}, default: the current schema for both). The plan is stored: send its planId to /apply,
-// which holds the safe-mode gate, to run it against `from`.
-func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
-	var req struct{ From, To string }
-	if err := decode(r, &req); err != nil {
-		return nil, err
+type schemaDiffReq struct {
+	From, To string
+	With     string // the saved connection TO is in; "" = this one
+}
+
+// schemaDiffTargets lists the other connections a schema of this one can be compared with: those of the same SQL family.
+func (s *Server) schemaDiffTargets(ss *session, r *http.Request) (any, error) {
+	names := []string{}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	for _, c := range s.o.Conns {
+		if c.Name != ss.conn.Name && tools.SQLFamily(c.Driver) == tools.SQLFamily(ss.conn.Driver) && c.Password != config.PasswordAsk {
+			names = append(names, c.Name)
+		}
 	}
+	return map[string]any{"connections": names}, nil
+}
+
+// diffSides reads the two schemas ({from, to, with}, default: the current schema for both), with TO rebased into FROM,
+// where the statements run.
+func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (from, to []db.TableDef, err error) {
 	sess := ss.o.Sess
+	other, here := sess, req.With == "" || req.With == ss.conn.Name
+	if !here {
+		c, ok := s.findConn(req.With)
+		if !ok {
+			return nil, nil, bad("no connection named %q", req.With)
+		}
+		if tools.SQLFamily(c.Driver) != tools.SQLFamily(ss.conn.Driver) {
+			return nil, nil, bad("%s is not the same SQL dialect as %s", c.Name, ss.conn.Name)
+		}
+		if err := askPassword(&c, ""); err != nil {
+			return nil, nil, err
+		}
+		o, err := s.o.Connect(r.Context(), c)
+		if err != nil {
+			return nil, nil, bad("%s: %v", c.Name, err)
+		}
+		defer o.Close()
+		other = o.Sess
+	}
 	if req.From == "" {
 		req.From = sess.CurrentSchema()
 	}
 	if req.To == "" {
-		req.To = sess.CurrentSchema()
+		req.To = other.CurrentSchema()
 	}
-	if req.From == req.To {
-		return nil, bad("pick two different schemas to compare")
+	if here && req.From == req.To {
+		return nil, nil, bad("pick two different schemas to compare")
 	}
-	if sess.Caps().Schemas { // an unknown schema lists no tables, which would plan a DROP for every one on the other side
-		known, err := sess.Schemas(r.Context())
+	read := func(se db.Session, schema string) ([]db.TableDef, error) {
+		if se.Caps().Schemas { // an unknown schema lists no tables, which would plan a DROP for every one on the other side
+			known, err := se.Schemas(r.Context())
+			if err != nil {
+				return nil, bad("%v", err)
+			}
+			if !slices.Contains(known, schema) {
+				return nil, bad("schema %q does not exist", schema)
+			}
+		}
+		ctx, cancel := ss.ctx(r)
+		defer cancel()
+		defs, err := tools.ReadTables(ctx, se, schema, nil)
 		if err != nil {
 			return nil, bad("%v", err)
 		}
-		for _, n := range []string{req.From, req.To} {
-			if !slices.Contains(known, n) {
-				return nil, bad("schema %q does not exist", n)
-			}
-		}
+		return defs, nil
 	}
-	from, err := ss.tableDefs(r, req.From)
-	if err != nil {
-		return nil, bad("%v", err)
+	if from, err = read(sess, req.From); err != nil {
+		return nil, nil, err
 	}
-	to, err := ss.tableDefs(r, req.To)
-	if err != nil {
-		return nil, bad("%v", err)
+	if to, err = read(other, req.To); err != nil {
+		return nil, nil, err
 	}
 	tools.Rebase(to, req.From) // the statements run against `from`, so a table is the same table in both
-	var quote []func(string) string
-	if d, ok := db.DialectFor(sess.Caps().Dialect); ok {
-		quote = append(quote, d.Quote)
+	return from, to, nil
+}
+
+// schemaDiff plans the statements that turn schema `from` into schema `to`. The plan is stored: send its planId to
+// /apply, which holds the safe-mode gate, to run it against `from`.
+func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
+	var req schemaDiffReq
+	if err := decode(r, &req); err != nil {
+		return nil, err
 	}
-	stmts, err := tools.SchemaDiff(from, to, sess.PlanTable, quote...)
+	from, to, err := s.diffSides(ss, r, req)
+	if err != nil {
+		return nil, err
+	}
+	sess := ss.o.Sess
+	stmts, err := tools.SchemaDiff(from, to, sess.PlanTable, sess.Caps().Dialect)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	return ss.storePlan(stmts, "", nil)
+}
+
+const maxMigrations = 20 // previewed and not saved, per session
+
+// planMigration previews the diff as an up and a down file; nothing is written until /tools/migration/save names its id.
+func (s *Server) planMigration(ss *session, r *http.Request) (any, error) {
+	var req struct {
+		schemaDiffReq
+		Drops bool // let the up script drop the tables that exist only in From
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	from, to, err := s.diffSides(ss, r, req.schemaDiffReq)
+	if err != nil {
+		return nil, err
+	}
+	sess := ss.o.Sess
+	m, err := tools.PlanMigration(from, to, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: req.Drops})
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	kept := append([]string{}, m.Kept...)
+	if m.Empty() {
+		return map[string]any{"empty": true, "kept": kept}, nil
+	}
+	id := randID(6)
+	ss.mu.Lock()
+	if len(ss.migs) >= maxMigrations {
+		clear(ss.migs)
+	}
+	ss.migs[id] = m
+	ss.mu.Unlock()
+	dir := ss.migrationsDir()
+	return map[string]any{
+		"id": id, "kept": kept, "folder": dir, "style": tools.MigrationStyle(dir),
+		"up":   map[string]string{"text": m.Text(false), "summary": tools.Summary(m.Up)},
+		"down": map[string]string{"text": m.Text(true), "summary": tools.Summary(m.Down)},
+	}, nil
+}
+
+func (ss *session) migrationsDir() string {
+	return config.MigrationsDirFor(ss.srv.cfg().General.MigrationsDir, ss.conn.Name)
+}
+
+// saveMigration writes a previewed pair ({id, name, style}). The browser names the migration, never the folder: that is
+// [general] migrations_dir or the data folder.
+func (s *Server) saveMigration(ss *session, r *http.Request) (any, error) {
+	var req struct{ ID, Name, Style string }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	ss.mu.Lock()
+	m := ss.migs[req.ID]
+	delete(ss.migs, req.ID) // one save per preview: a double click must not write the pair twice
+	ss.mu.Unlock()
+	if m == nil {
+		return nil, bad("unknown or already saved migration; compare again")
+	}
+	up, down, err := tools.SaveMigration(ss.migrationsDir(), req.Style, req.Name, m, time.Now())
+	if err != nil {
+		ss.mu.Lock()
+		ss.migs[req.ID] = m
+		ss.mu.Unlock()
+		return nil, bad("%v", err)
+	}
+	s.mu.Lock()
+	if s.saved == nil {
+		s.saved = map[string]bool{}
+	}
+	s.saved[up], s.saved[down] = true, true
+	s.mu.Unlock()
+	return map[string]any{"up": up, "down": down}, nil
 }
 
 type dataDiffReq struct {

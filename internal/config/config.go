@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -55,6 +57,7 @@ type General struct {
 	EstimateCountOver  int64  `toml:"estimate_count_over"`
 	DefaultSafeMode    string `toml:"default_safe_mode"`
 	LogOriginalValues  bool   `toml:"log_original_values"`
+	MigrationsDir      string `toml:"migrations_dir"` // where a schema diff saves its up and down files; "" = see MigrationsDirFor
 	// Hints are the actions shown in the terminal status line, in order; empty = the built-in set (M13).
 	Hints []string `toml:"hints"`
 	// AutoUpdate installs a newer release in the background at start; it is used from the next start.
@@ -297,6 +300,30 @@ func Load(path string) (Config, error) {
 		}
 	}
 	return c, c.validate()
+}
+
+// MigrationsDirFor is where the migration files of a connection go: dir ([general] migrations_dir) when set, else a
+// folder of its own under migrations in the data directory.
+func MigrationsDirFor(dir, conn string) string {
+	if strings.TrimSpace(dir) != "" {
+		return ExpandFolder(dir)
+	}
+	name := strings.Trim(strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, conn), "_")
+	return filepath.Join(DataDir(), "migrations", cmp.Or(name, "connection"))
+}
+
+// ExpandFolder expands $VAR and ~ in a folder and makes it absolute.
+func ExpandFolder(d string) string {
+	d = expandPathSetting(strings.TrimSpace(d))
+	if abs, err := filepath.Abs(d); err == nil {
+		return abs
+	}
+	return d
 }
 
 // expandPathSetting expands $VAR and a leading ~/ like [[source]] path does.

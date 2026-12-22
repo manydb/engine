@@ -1,0 +1,73 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+// ReadTables reads every table of a schema as the structure the planners work on.
+func ReadTables(ctx context.Context, sess db.Session, schema string, progress func(done, total int)) ([]db.TableDef, error) {
+	objs, err := sess.Objects(ctx, schema)
+	if err != nil {
+		return nil, err
+	}
+	var out []db.TableDef
+	total := 0
+	for _, o := range objs {
+		if o.Kind == db.KindTable {
+			total++
+		}
+	}
+	for _, o := range objs {
+		if o.Kind != db.KindTable {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if progress != nil {
+			progress(len(out), total)
+		}
+		cols, err := sess.Columns(ctx, o.ObjRef)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", o.Name, err)
+		}
+		d := db.TableDef{Schema: schema, Name: o.Name, Columns: cols}
+		for _, c := range cols {
+			if c.PK {
+				d.PrimaryKey = append(d.PrimaryKey, c.Name)
+			}
+		}
+		if sess.Caps().Indexes {
+			if d.Indexes, err = sess.Indexes(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s indexes: %w", o.Name, err)
+			}
+			for _, ix := range d.Indexes { // the columns come in table order, the key has its own
+				if ix.Primary && sameSet(ix.Columns, d.PrimaryKey) {
+					d.PrimaryKey = append([]string(nil), ix.Columns...)
+				}
+			}
+		}
+		if sess.Caps().ForeignKeys {
+			if d.ForeignKeys, err = sess.ForeignKeys(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s foreign keys: %w", o.Name, err)
+			}
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// SQLFamily groups the drivers that speak one SQL dialect, so a diff never crosses engines.
+func SQLFamily(driver string) string {
+	switch driver {
+	case config.MySQL, config.MariaDB:
+		return "mysql"
+	case config.Postgres, config.Cockroach:
+		return "postgres"
+	}
+	return driver
+}

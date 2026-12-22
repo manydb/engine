@@ -42,7 +42,7 @@ func schemaFields(c config.Config) []schemaField {
 }
 
 // pathSettings are the settings the browser may not change: they point the server at files or folders.
-var pathSettings = []string{"queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key"}
+var pathSettings = []string{"general.migrations_dir", "queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key"}
 
 const commentsWarning = "comments in config.toml were not kept"
 
