@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	awsddb "github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"manydb/internal/config"
@@ -976,4 +977,25 @@ func TestSeedIsComplete(t *testing.T) {
 			t.Errorf("%s: %+v %v", n, c, err)
 		}
 	}
+}
+
+func TestUpdateKeepsTheTypeOfTheItem(t *testing.T) {
+	s := open(t)
+	tb := tempTable(t, s, false)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'text', 'v': '77', 'n': '5'}`)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'num', 'v': 77, 'n': NULL}`)
+	rows(t, s, db.RowQuery{ObjRef: ref(tb)}) // v is mixed now
+	for _, id := range []string{"text", "num"} {
+		apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: id}}, Set: []db.KeyVal{{Col: "v", Val: "78"}, {Col: "n", Val: "6"}}})
+	}
+	for id, want := range map[string]string{"text": "S", "num": "N"} {
+		it, err := s.client().GetItem(context.Background(), &awsddb.GetItemInput{TableName: &tb, Key: map[string]types.AttributeValue{"id": &types.AttributeValueMemberS{Value: id}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := typeName(it.Item["v"]); got != want || db.FormatValue(cell(it.Item["v"])) != "78" {
+			t.Errorf("%s: v is now %s %v, want %s 78", id, got, cell(it.Item["v"]), want)
+		}
+	}
+	apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "num"}}, Set: []db.KeyVal{{Col: "v", Val: "abc"}}}) // a mixed attribute may change its type
 }

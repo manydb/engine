@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -60,13 +62,23 @@ func (s *session) planMeta(table string) (*tableMeta, error) {
 // NULL stores a DynamoDB NULL attribute; DEFAULT removes the attribute (UPDATE) or leaves it out (INSERT).
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
-	for _, c := range changes {
+	stored := s.storedTypes(changes)
+	for i, c := range changes {
 		m, err := s.planMeta(c.Name)
 		if err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
-		st, err := planOne(m, c)
+		var st db.Statement
+		if stored[i] != nil { // what this item holds comes before the type sampled from the table
+			own := *m
+			own.attrs = maps.Clone(m.attrs)
+			maps.Copy(own.attrs, stored[i])
+			st, err = planOne(&own, c)
+		}
+		if stored[i] == nil || err != nil { // the new value does not fit the old type: an attribute of mixed type may change it
+			st, err = planOne(m, c)
+		}
 		s.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -74,6 +86,63 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// storedTypes reads the types of the attributes that each update replaces, so that '77' stays a string in a table where
+// other items hold a number there. An entry is nil for other changes, and when the item could not be read.
+func (s *session) storedTypes(changes []db.Change) []map[string]string {
+	out := make([]map[string]string, len(changes))
+	cl := s.client()
+	if cl == nil { // planning without a server (unit tests)
+		return out
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, c := range changes {
+		m, err := s.planMeta(c.Name)
+		if c.Kind != db.Update || err != nil {
+			continue
+		}
+		key := map[string]types.AttributeValue{}
+		s.mu.Lock() // guards m.attrs
+		for _, kv := range c.Key {
+			if m.isKey(kv.Col) {
+				if av, err := coerce(kv.Val, m.attrs[kv.Col], kv.Col); err == nil {
+					key[kv.Col] = av
+				}
+			}
+		}
+		s.mu.Unlock()
+		e := newExpr()
+		var ph []string
+		for _, kv := range c.Set {
+			ph = append(ph, e.name(kv.Col))
+		}
+		if len(key) != len(m.keys()) || len(ph) == 0 {
+			continue // planOne says what is wrong
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			got, err := cl.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(c.Name), Key: key, ConsistentRead: aws.Bool(true),
+				ProjectionExpression: aws.String(strings.Join(ph, ", ")), ExpressionAttributeNames: e.names})
+			if err != nil {
+				return
+			}
+			own := map[string]string{}
+			for n, v := range got.Item {
+				if t := typeName(v); t != "NULL" {
+					own[n] = t
+				}
+			}
+			out[i] = own
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {

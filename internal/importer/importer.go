@@ -455,6 +455,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	batch := o.Batch
 	if batch <= 0 {
 		batch = 500
+		if dialect == "partiql" { // a batch is one transaction, and DynamoDB takes at most 100 statements in it
+			batch = 100
+		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
 	inTx := false
