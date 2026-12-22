@@ -103,6 +103,29 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 	g.wktCache, g.unsorted, g.SortCol, g.SortDesc, g.Sorts = nil, nil, "", false, nil
 }
 
+// Append adds the next page of the same result below the loaded rows. Pending edits, marks, the undo history, the
+// cursor and a column sort stay.
+func (g *Grid) Append(rows [][]any) {
+	add := make([]*gridRow, len(rows))
+	for i, r := range rows {
+		add[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
+	}
+	g.Rows = append(g.Rows, add...)
+	for _, h := range [][]gridSnapshot{g.undo, g.redo} { // an undo step takes back an edit, not the loaded rows
+		for i := range h {
+			h[i].rows = append(h[i].rows, add...)
+		}
+	}
+	if g.unsorted != nil {
+		g.unsorted = append(g.unsorted, add...)
+		dir := 1
+		if g.SortDesc {
+			dir = -1
+		}
+		g.SortLocal(g.SortCol, dir)
+	}
+}
+
 func sameNames(old map[string]int, cols []gridCol) bool {
 	if len(old) != len(cols) {
 		return false

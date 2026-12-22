@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -171,4 +173,66 @@ type adminFake struct{ *fakeSess }
 
 func (f *adminFake) PlanAdmin(_ db.AdminOp, ref db.ObjRef, _ map[string]string) ([]db.Statement, error) {
 	return []db.Statement{{Text: "CREATE DATABASE " + ref.Name}}, nil
+}
+
+// cursorFake keeps cut results open: "select * from big" has 7 rows.
+type cursorFake struct {
+	*richFake
+	curs []*fakeCursor
+}
+
+type fakeCursor struct {
+	rows   [][]any
+	gone   string
+	closed atomic.Bool
+}
+
+func (c *fakeCursor) Close() error { c.closed.Store(true); return nil }
+func (c *fakeCursor) Next(_ context.Context, limit int) (*db.Result, error) {
+	if c.gone != "" {
+		return nil, &db.CursorGone{Why: c.gone}
+	}
+	n := min(limit, len(c.rows))
+	res := &db.Result{HasRows: true, Columns: bigCols, Rows: c.rows[:n], Truncated: n < len(c.rows)}
+	c.rows = c.rows[n:]
+	return res, nil
+}
+
+var bigCols = []db.ResultColumn{{Name: "id"}, {Name: "name"}}
+
+func bigRows(n int) (rows [][]any) {
+	for i := range n {
+		rows = append(rows, []any{int64(i + 1), fmt.Sprintf("n%d", i+1)})
+	}
+	return rows
+}
+
+func (f *cursorFake) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if !strings.Contains(stmt, "big") {
+		return f.richFake.Exec(ctx, stmt, limit)
+	}
+	f.execs = append(f.execs, stmt)
+	rows := bigRows(7)
+	cut := limit > 0 && limit < len(rows)
+	if cut {
+		rows = rows[:limit]
+	}
+	return &db.Result{HasRows: true, Columns: bigCols, Rows: rows, Truncated: cut}, nil
+}
+
+func (f *cursorFake) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	res, err := f.Exec(ctx, stmt, limit)
+	if err != nil || !res.Truncated {
+		return res, nil, err
+	}
+	c := &fakeCursor{rows: bigRows(7)[len(res.Rows):]}
+	f.curs = append(f.curs, c)
+	return res, c, nil
+}
+
+func cursorEnv(t *testing.T, mutate func(*config.Config)) (*env, *cursorFake) {
+	e, rf := richEnv(t, mutate)
+	cf := &cursorFake{richFake: rf}
+	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) { return &ui.Opened{Sess: cf}, nil }
+	return e, cf
 }

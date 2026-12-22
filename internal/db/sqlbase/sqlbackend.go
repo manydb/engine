@@ -65,6 +65,7 @@ func (b *SQLBackend) Close() error {
 		b.conn = nil
 		return err
 	}
+	db.CloseCursors(b.DB) // an open cursor keeps its connection: DB.Close would leave it
 	return b.DB.Close()
 }
 
@@ -175,43 +176,11 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		res.Message = "OK"
 		return res, nil
 	}
-	names := make([]string, len(types))
-	for i, t := range types {
-		names[i] = t.DatabaseTypeName()
-		res.Columns = append(res.Columns, db.ResultColumn{Name: t.Name(), Type: names[i]})
+	res, err = ReadRows(rows, types, limit, b.Opts.Normalize)
+	if err == nil && res.Truncated && !b.pinned { // a pinned connection is drained by rows.Close, not cancelled: cancelling could end its transaction
+		cancel()
 	}
-	res.HasRows = true
-	norm := b.Opts.Normalize
-	vals := make([]any, len(types))
-	ptrs := make([]any, len(types))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	for rows.Next() {
-		if limit > 0 && len(res.Rows) == limit {
-			res.Truncated = true
-			if !b.pinned { // a pinned connection is drained by rows.Close, not cancelled: cancelling could end its transaction
-				cancel()
-			}
-			return res, nil
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, fmt.Errorf("scan: %w", err)
-		}
-		row := make([]any, len(vals))
-		for i, v := range vals {
-			if norm != nil {
-				row[i] = norm(v, names[i])
-			} else {
-				row[i] = Widen(v)
-			}
-		}
-		res.Rows = append(res.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read rows: %w", err)
-	}
-	return res, nil
+	return res, err
 }
 
 func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {

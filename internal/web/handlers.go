@@ -583,6 +583,7 @@ type execItem struct {
 	Stmt     string `json:"stmt"`
 	Label    string `json:"label,omitempty"` // from a leading "-- name:" (or label: / tab:) comment: the result tab's title
 	Error    string `json:"error,omitempty"`
+	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
 }
@@ -591,6 +592,7 @@ type execItem struct {
 // split, bind parameters, safe-mode gate, row limit. Shared by /exec and /exec/stream.
 // execRun is how a prepared batch runs: on a pinned tab's connection (pin, "" = the pool), auto when BEGIN pinned it.
 type execRun struct {
+	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
 }
@@ -612,7 +614,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Vars        map[string]string // query parameter values; nil = ask when the statements have any
 		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
 		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
-		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin)
+		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
@@ -670,6 +672,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, err
 	}
 	limit = ss.clampLimit(req.Limit)
+	if run.tab = req.Tab; run.tab != "" {
+		ss.closeCursors(run.tab)
+	}
 	run.pin, run.auto = ss.autoPin(req.Tab, req.Pin, stmts)
 	if sess, err = ss.pinned(run.pin); err != nil {
 		return nil, 0, nil, run, err
@@ -682,11 +687,19 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 // script of SELECTs must not evict the result a table tab's staged edits point at.
 const maxEditablePerBatch = 10
 
-// execOne runs one statement; editable says whether an editable SELECT may be cached for edits (false for a summary).
-func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool) execItem {
+// execOne runs one statement; editable says whether an editable SELECT may be cached for edits (false for a summary);
+// tab is the query tab that may keep a cut result open on the server ("" = none).
+func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
 	ctx, cancel := ss.ctxNoTimeout(r) // the client's keep-waiting/cancel prompt replaces the hard timeout
 	start := time.Now()
-	res, err := sess.Exec(ctx, st.Text, limit)
+	var res *db.Result
+	var cur db.Cursor
+	var err error
+	if tab != "" && sess == ss.o.Sess {
+		res, cur, err = db.ExecCursor(ctx, sess, st.Text, limit)
+	} else {
+		res, err = sess.Exec(ctx, st.Text, limit)
+	}
 	cancel()
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
@@ -696,6 +709,9 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 		return item
 	}
 	item.resultJSON = toJSON(res, nil)
+	if cur != nil {
+		item.Cursor = ss.keepCursor(tab, st.Text, cur, len(res.Rows))
+	}
 	if editable {
 		ss.editableResult(r.Context(), sess, st.Text, res, &item.resultJSON)
 	}
@@ -722,7 +738,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		}
 	} else {
 		for i, st := range stmts {
-			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch)
+			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run.tab)
 			out, ran = append(out, item), append(ran, st.Text)
 			if item.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
 				break // otherwise later statements still run, each with its own error tab

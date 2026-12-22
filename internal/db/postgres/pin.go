@@ -43,6 +43,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if err := s.p.syncPath(ctx, s.c); err != nil {
 		return nil, err
 	}
+	db.YieldFor(db.CursorServer(s.session.c), "postgres", stmt)
 	// fetch never cancels on a pinned connection (it drains the rest), but draining a huge result is slow:
 	// let the server stop at limit+1 rows instead when the statement is a plain SELECT.
 	sql, trim := stmt, 0
@@ -62,6 +63,12 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// ExecCursor never leaves a result open: the connection holds the user's transaction and serves the next statement.
+func (s *pinned) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	res, err := s.Exec(ctx, stmt, limit)
+	return res, nil, err
 }
 
 // InTx asks the connection whether a transaction is open (or failed and waiting for ROLLBACK).
@@ -96,6 +103,7 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			return errReadOnly
 		}
 	}
+	db.YieldCursors(db.CursorServer(s.session.c))
 	s.session.colMu.Lock()
 	s.session.cols = map[string][]string{} // structure may change
 	s.session.colMu.Unlock()

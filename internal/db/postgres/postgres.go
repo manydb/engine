@@ -59,7 +59,7 @@ func (d driver) Name() string {
 }
 
 func (d driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
-	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach}
+	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, cursors: d.Name() == config.Postgres}
 	if d.adjust != nil {
 		d.adjust(&s.caps)
 	}
@@ -139,11 +139,12 @@ var caps = db.Capabilities{Schemas: true, Indexes: true, Triggers: true, Foreign
 	Editor: "sql", Dialect: "postgres", DatabaseNoun: "database"}
 
 type session struct {
-	c     config.Connection
-	dial  db.DialFunc
-	caps  db.Capabilities
-	reset string // see resetSQL
-	crdb  bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
+	c       config.Connection
+	dial    db.DialFunc
+	caps    db.Capabilities
+	reset   string // see resetSQL
+	cursors bool   // cut results may stay open (cursor.go)
+	crdb    bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
 
 	mu      sync.RWMutex
 	pool    *pool
@@ -182,7 +183,7 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 	cfg.BuildContextWatcherHandler = func(pc *pgconn.PgConn) ctxwatch.Handler {
 		return &pgconn.CancelRequestContextWatcherHandler{Conn: pc, DeadlineDelay: time.Second}
 	}
-	p := &pool{cfg: cfg, bootstrap: s.c.Bootstrap, resetSQL: s.reset, sem: make(chan struct{}, maxConns)}
+	p := &pool{cfg: cfg, bootstrap: s.c.Bootstrap, resetSQL: s.reset, sem: make(chan struct{}, maxConns+db.MaxCursors)}
 	if s.c.IAMAuth { // a fresh token for every new pooled connection: they expire after 15 minutes
 		c := s.c
 		p.token = func(ctx context.Context) (string, error) { return iam.Token(ctx, c) }
@@ -225,7 +226,11 @@ func (s *session) p() *pool {
 }
 
 func (s *session) use(ctx context.Context, f func(*conn) error) error {
-	err := s.p().use(ctx, f)
+	return usePool(ctx, s.p(), f)
+}
+
+func usePool(ctx context.Context, p *pool, f func(*conn) error) error {
+	err := p.use(ctx, f)
 	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
 		err = fmt.Errorf("%w: %v", ctx.Err(), err) // pgx may report the server's "canceling statement" instead
 	}
@@ -237,6 +242,7 @@ func (s *session) Ping(ctx context.Context) error {
 }
 
 func (s *session) Close() error {
+	db.CloseCursors(s.p())
 	s.p().close()
 	return nil
 }
@@ -273,6 +279,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	s.colMu.Lock()
 	s.cols = map[string][]string{}
 	s.colMu.Unlock()
+	db.CloseCursors(old)
 	old.close()
 	return nil
 }
@@ -323,6 +330,7 @@ type conn struct {
 	reused  bool   // taken from the idle list, so the server may have dropped it meanwhile
 	dirty   bool   // ran user SQL (SET, temp tables, ...): reset the session before reuse
 	pinned  bool   // lent out by Pin: holds the user's transaction, so a statement is never cancelled
+	kept    bool   // a cursor reads from it: use does not put it back, the cursor does
 	path    string // the pool's search_path as last applied to this connection
 }
 
@@ -495,7 +503,9 @@ func (p *pool) use(ctx context.Context, f func(*conn) error) error {
 		}
 		err = f(c)
 	}
-	p.put(c)
+	if !c.kept {
+		p.put(c)
+	}
 	return err
 }
 

@@ -16,7 +16,7 @@ func (ss *session) runSummary(r *http.Request, sess db.Session, stmts []db.Stmt,
 	var rows, got, ms int64
 	var firstErrs []string
 	for _, st := range stmts {
-		it := ss.execOne(r, sess, st, limit, false)
+		it := ss.execOne(r, sess, st, limit, false, "")
 		ran++
 		ms += it.DurationMs
 		rows += it.Affected
