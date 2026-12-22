@@ -29,6 +29,7 @@ var (
 	kRight = tea.KeyPressMsg{Code: tea.KeyRight}
 	kUp    = tea.KeyPressMsg{Code: tea.KeyUp}
 	kBack  = tea.KeyPressMsg{Code: tea.KeyBackspace}
+	kDown  = tea.KeyPressMsg{Code: tea.KeyDown}
 	kEnter = tea.KeyPressMsg{Code: tea.KeyEnter}
 	kTab   = tea.KeyPressMsg{Code: tea.KeyTab}
 	kSLeft = tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModShift}
@@ -199,7 +200,7 @@ func TestEditorAutocomplete(t *testing.T) {
 	typ(e, "s")
 	e.SetText("")
 	typ(e, "sel")
-	press(e, kEnter)
+	press(e, kDown, kEnter)
 	if e.Text() != "SELECT" {
 		t.Errorf("enter accepts keyword uppercased: %q", e.Text())
 	}
@@ -221,6 +222,39 @@ func TestEditorAutocomplete(t *testing.T) {
 	typ(e, "zzz")
 	if e.ac.open {
 		t.Error("no matches, no popup")
+	}
+}
+
+// #124: Enter takes a completion only when an entry was picked; otherwise the typed word stays and the line breaks.
+func TestEnterKeepsTheTypedWord(t *testing.T) {
+	all := []Candidate{{Text: "people", Kind: "table"}, {Text: "INDEX", Kind: "keyword"}, {Text: "PRIMARY", Kind: "keyword"}}
+	for _, c := range []struct {
+		key, typed string
+		keys       []tea.KeyPressMsg
+		want       string
+	}{
+		{"enter_or_tab", "select p.* from people p", []tea.KeyPressMsg{kEnter}, "select p.* from people p\n"},
+		{"enter_or_tab", "select id", []tea.KeyPressMsg{kEnter}, "select id\n"},
+		{"enter_or_tab", "from peo", []tea.KeyPressMsg{kTab}, "from people"},
+		{"enter_or_tab", "from peo", []tea.KeyPressMsg{kDown, kEnter}, "from people"},
+		{"enter", "from peo", []tea.KeyPressMsg{kEnter}, "from people"},
+	} {
+		e := newEd()
+		e.Opts.CompleteKey = c.key
+		e.Complete = func(p string) []Candidate { return RankCandidates(p, all, 10) }
+		typ(e, c.typed)
+		press(e, c.keys...)
+		if e.Text() != c.want {
+			t.Errorf("%s: %q, want %q", c.key, e.Text(), c.want)
+		}
+	}
+	e := newEd()
+	e.Complete = func(p string) []Candidate { return RankCandidates(p, all, 10) }
+	typ(e, "from peo")
+	e.openComplete() // the list was asked for
+	press(e, kEnter)
+	if e.Text() != "from people" {
+		t.Errorf("asked for: %q", e.Text())
 	}
 }
 

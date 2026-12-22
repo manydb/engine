@@ -217,7 +217,7 @@ func (w *Workspace) itemOverview() tea.Cmd {
 // saveAs writes the cell's bytes to a file (quick look on a binary cell).
 func (q *quickLookDlg) saveAs() tea.Cmd {
 	q.a.push(newForm("Save the cell as a file", []formField{{Key: "path", Label: "File", Kind: fText, Value: "cell.bin"}}, func(v map[string]string) tea.Cmd {
-		path := strings.TrimSpace(v["path"])
+		path := homePath(strings.TrimSpace(v["path"]))
 		if path == "" {
 			return q.a.fail(fmt.Errorf("file name required"))
 		}

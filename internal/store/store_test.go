@@ -395,3 +395,40 @@ func TestRevealArgv(t *testing.T) {
 		t.Error("reveal")
 	}
 }
+
+func TestMoveDoesNotReplaceAnotherQuery(t *testing.T) {
+	s := &Queries{Root: t.TempDir()}
+	for _, f := range []string{"", "x"} {
+		if _, err := s.Save(f, "a", nil, "select '"+f+"'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Move("a.sql", "x"); !errors.Is(err, ErrExists) {
+		t.Fatalf("want ErrExists, got %v", err)
+	}
+	if qs, _ := s.List(); len(qs) != 2 || qs[0].SQL != "select ''" || qs[1].SQL != "select 'x'" {
+		t.Fatalf("%+v", qs)
+	}
+	if err := s.Move("a.sql", ""); err != nil { // where it already is
+		t.Fatal(err)
+	}
+}
+
+func TestListSkipsWhatCannotBeRead(t *testing.T) {
+	s, shared := &Queries{Root: t.TempDir()}, t.TempDir()
+	s.AddDir(shared)
+	if _, err := s.Save("", "good", nil, "select 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "team.sql"), []byte("select 2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{s.Root, shared} {
+		if err := os.Symlink(filepath.Join(d, "gone"), filepath.Join(d, "dangling.sql")); err != nil {
+			t.Skip(err)
+		}
+	}
+	if qs, err := s.List(); err != nil || len(qs) != 2 {
+		t.Fatalf("%v %+v", err, qs)
+	}
+}

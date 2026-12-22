@@ -12,8 +12,8 @@ import (
 	"manydb/internal/db"
 )
 
-// conn is what *sql.DB, *sql.Conn and *sql.Tx share.
-type queryer interface {
+// Queryer is what *sql.DB, *sql.Conn and *sql.Tx share.
+type Queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
@@ -27,6 +27,11 @@ type SQLOptions struct {
 	ReturnsRows func(stmt string) bool
 	// Arg converts one bound value for the driver (after ConvertArg). Nil = as is.
 	Arg func(v any) any
+	// CountsRows says whether "0 rows affected" can be believed for changes to ref (no NOCOUNT, no INSTEAD OF
+	// trigger). Asked only when a planned change of one row changed nothing and the row is not there; the save
+	// then fails. Nil = such a save passes as before.
+	CountsRows func(ctx context.Context, q Queryer, ref db.ObjRef) (bool, error)
+	Dialect    string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -110,12 +115,23 @@ func FirstWord(stmt string) string {
 }
 
 // RowStatement is the default ReturnsRows: the first keyword, or a RETURNING / OUTPUT clause.
-func RowStatement(stmt string) bool {
-	if rowWords[FirstWord(stmt)] {
-		return true
+func RowStatement(dialect, stmt string) bool {
+	return rowWords[FirstWord(stmt)] || db.ReturnsRows(dialect, stmt)
+}
+
+// Drain reads what is left of a statement that writes. Closing the rows early cancels it on some servers, and they
+// roll back what it did; an error after the last row we kept has to be seen too.
+func Drain(rows *sql.Rows) error {
+	for {
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if !rows.NextResultSet() {
+			return rows.Err()
+		}
 	}
-	up := strings.ToUpper(stmt)
-	return strings.Contains(up, "RETURNING") || strings.Contains(up, "OUTPUT ")
 }
 
 func (b *SQLBackend) args(in []any) []any {
@@ -130,7 +146,7 @@ func (b *SQLBackend) args(in []any) []any {
 }
 
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
-	var q queryer = b.DB
+	var q Queryer = b.DB
 	if b.pinned {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -139,12 +155,23 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 		q = b.conn
 	}
-	args = b.args(args)
-	rowsBack := RowStatement
-	if b.Opts.ReturnsRows != nil {
-		rowsBack = b.Opts.ReturnsRows
+	if !b.pinned && db.TxVerb(b.Opts.Dialect, text) == 1 { // the pool does not end a transaction on a connection it takes back
+		c, err := b.DB.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("get connection: %w", err)
+		}
+		defer c.Close()
+		defer c.ExecContext(context.Background(), "ROLLBACK")
+		q = c
 	}
-	if !rowsBack(text) {
+	args = b.args(args)
+	rowsBack := false
+	if b.Opts.ReturnsRows != nil {
+		rowsBack = b.Opts.ReturnsRows(text)
+	} else {
+		rowsBack = RowStatement(b.Opts.Dialect, text)
+	}
+	if !rowsBack {
 		r, err := q.ExecContext(ctx, text, args...)
 		if err != nil {
 			return nil, err
@@ -168,19 +195,60 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	}
 	res := &db.Result{}
 	if len(types) == 0 { // a statement the keyword check took for a query (EXEC of a procedure without a result)
-		for rows.Next() {
-		}
-		if err := rows.Err(); err != nil {
+		if err := Drain(rows); err != nil {
 			return nil, err
 		}
 		res.Message = "OK"
 		return res, nil
 	}
 	res, err = ReadRows(rows, types, limit, b.Opts.Normalize)
+	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
+		if err := Drain(rows); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
 	if err == nil && res.Truncated && !b.pinned { // a pinned connection is drained by rows.Close, not cancelled: cancelling could end its transaction
 		cancel()
 	}
 	return res, err
+}
+
+// runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
+func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement, i int) error {
+	r, err := q.ExecContext(ctx, stmts[i].Text, b.args(stmts[i].Args)...)
+	if err != nil || b.Opts.CountsRows == nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	ck := db.CheckAfter(stmts, i, n)
+	if err != nil || ck == nil {
+		return nil
+	}
+	rows, err := q.QueryContext(ctx, ck.Text, b.args(ck.Args)...)
+	if err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	defer rows.Close()
+	var found int64
+	for rows.Next() {
+		if err := rows.Scan(&found); err != nil {
+			return fmt.Errorf("look for the row: %w", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	rows.Close()
+	if found > 0 {
+		return nil
+	}
+	if sure, err := b.Opts.CountsRows(ctx, q, ck.Ref); err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	} else if sure {
+		return db.ErrRowGone
+	}
+	return nil
 }
 
 func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
@@ -192,12 +260,12 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 		}
 	}
 	if !atomic {
-		var q queryer = b.DB
+		var q Queryer = b.DB
 		if b.pinned {
 			q = b.conn
 		}
-		for i, st := range stmts {
-			if _, err := q.ExecContext(ctx, st.Text, b.args(st.Args)...); err != nil {
+		for i := range stmts {
+			if err := b.runOne(ctx, q, stmts, i); err != nil {
 				return i, err
 			}
 		}
@@ -213,8 +281,8 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 	if err != nil {
 		return 0, fmt.Errorf("begin: %w", err)
 	}
-	for i, st := range stmts {
-		if _, err := tx.ExecContext(ctx, st.Text, b.args(st.Args)...); err != nil {
+	for i := range stmts {
+		if err := b.runOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
 			return i, err
 		}

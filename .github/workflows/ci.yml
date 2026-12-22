@@ -6,6 +6,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # The test databases listen on 51433-59050, inside the range Linux gives to outgoing connections (32768-60999): any
+      # connection of an earlier step could hold one of them, and `make up` failed. Keep outgoing connections below.
+      - run: sudo sysctl -w net.ipv4.ip_local_port_range="32768 50999"
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:

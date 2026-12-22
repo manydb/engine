@@ -286,6 +286,11 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 				}
 			}
 		}
+		for _, t := range w.tabs {
+			if tt, ok := t.(*tableTab); ok && tt.ID() == m.tab {
+				return tt.refetch(m.msg)
+			}
+		}
 		return nil // from before a database switch / reconnect: not this session's data
 	}
 	if cm, ok := m.msg.(colsMetaMsg); ok && cm.err == nil && cm.cols != nil && m.tab < 0 { // a table tab caches its own, after its seq check
@@ -680,7 +685,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 			return w.a.say("nothing is running")
 		}
 		if d := w.caps.Dialect; (d == "postgres" || d == "mysql") && w.caps.ProcessList { // see what else is still running on the server
-			cmds = append(cmds, w.processList())
+			cmds = append(cmds, w.processesLeft())
 		}
 		return tea.Batch(cmds...)
 	}
@@ -799,7 +804,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "search_in_database":
 		return w.searchInDatabase()
 	case "process_list":
-		return w.processList()
+		return w.processList(false)
 	case "export":
 		return w.exportAction()
 	case "import":
@@ -899,6 +904,12 @@ type reconnectedMsg struct {
 
 func (w *Workspace) disconnect() tea.Cmd {
 	lines := []string{"All of its tabs are closed."}
+	if names := w.openTx(); len(names) > 0 {
+		lines = append(lines, txLost(names))
+	}
+	if n := w.unsaved(); n > 0 {
+		lines = append(lines, editsLost(n, w.conn.Name))
+	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
@@ -943,6 +954,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				if err := w.a.saveConns(); err != nil {
 					return w.a.fail(err)
 				}
+				break // the save may have replaced the list
 			}
 		}
 		return w.a.say("safe mode: %s", l.Label())

@@ -59,7 +59,7 @@ func (d driver) Name() string {
 }
 
 func (d driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
-	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, cursors: d.Name() == config.Postgres}
+	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, counts: d.Name() == config.Postgres || d.name == config.Cockroach, cursors: d.Name() == config.Postgres}
 	if d.adjust != nil {
 		d.adjust(&s.caps)
 	}
@@ -144,6 +144,7 @@ type session struct {
 	caps    db.Capabilities
 	reset   string // see resetSQL
 	cursors bool   // cut results may stay open (cursor.go)
+	counts  bool   // "UPDATE 0" can be believed and pg_trigger asked (see applyStmt)
 	crdb    bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
 
 	mu      sync.RWMutex

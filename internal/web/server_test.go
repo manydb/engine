@@ -65,6 +65,9 @@ func (f *fakeSess) CurrentDatabase() string                     { return "app" }
 func (f *fakeSess) CurrentSchema() string                       { return "public" }
 func (f *fakeSess) Databases(context.Context) ([]string, error) { return []string{"app"}, nil }
 func (f *fakeSess) Columns(_ context.Context, ref db.ObjRef) ([]db.Column, error) {
+	if ref.Name == "bits" {
+		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "flags", Type: "bit(8)"}}, nil
+	}
 	return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "name", Type: "text", Nullable: true}}, nil
 }
 func (f *fakeSess) Indexes(context.Context, db.ObjRef) ([]db.Index, error) { return nil, nil }

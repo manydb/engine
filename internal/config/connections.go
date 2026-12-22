@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -291,7 +292,7 @@ func loadConnections(path string, fix bool) ([]Connection, error) {
 	md, err := toml.DecodeFile(path, &f)
 	if errors.Is(err, os.ErrNotExist) {
 		loadedMu.Lock()
-		loaded[path] = map[string]bool{}
+		loaded[path] = map[string]string{}
 		loadedMu.Unlock()
 		return nil, nil
 	} else if err != nil {
@@ -337,20 +338,64 @@ func loadConnections(path string, fix bool) ([]Connection, error) {
 		}
 		seen[c.Name] = true
 	}
-	names := map[string]bool{}
-	for _, c := range f.Connection {
-		names[c.Name] = true
-	}
 	loadedMu.Lock()
-	loaded[path] = names
+	loaded[path] = snapshot(f.Connection)
 	loadedMu.Unlock()
 	return f.Connection, nil
 }
 
 var (
 	loadedMu sync.Mutex
-	loaded   = map[string]map[string]bool{} // path -> connection names this process last loaded/saved
+	loaded   = map[string]map[string]string{} // path -> connection name -> its TOML, as this process last loaded/saved it
 )
+
+// connTOML is one connection as TOML: text, so a later change through a shared map or pointer (options, ssh) does not reach it.
+func connTOML(c Connection) string {
+	var b strings.Builder
+	_ = toml.NewEncoder(&b).Encode(c) // a Connection always encodes; the save itself reports an error
+	return b.String()
+}
+
+func snapshot(conns []Connection) map[string]string {
+	m := make(map[string]string, len(conns))
+	for _, c := range conns {
+		m[c.Name] = connTOML(c)
+	}
+	return m
+}
+
+// mergeConn is mine with the settings only the other process changed: base is what this process loaded, disk what the
+// file holds now. A setting both changed is mine. When the mix is not a valid connection, mine is kept whole.
+func mergeConn(base string, mine, disk Connection) Connection {
+	var b, m, d map[string]any
+	for _, x := range []struct {
+		text string
+		to   *map[string]any
+	}{{base, &b}, {connTOML(mine), &m}, {connTOML(disk), &d}} {
+		if _, err := toml.Decode(x.text, x.to); err != nil {
+			return mine
+		}
+	}
+	for k, v := range m {
+		if !reflect.DeepEqual(v, b[k]) {
+			d[k] = v
+		}
+	}
+	for k := range b {
+		if _, ok := m[k]; !ok {
+			delete(d, k)
+		}
+	}
+	var buf bytes.Buffer
+	var out Connection
+	if toml.NewEncoder(&buf).Encode(d) != nil {
+		return mine
+	}
+	if _, err := toml.Decode(buf.String(), &out); err != nil || out.Validate() != nil {
+		return mine
+	}
+	return out
+}
 
 // SaveConnections writes atomically with 0600 perms (passwords that are not in the keychain are stored in plain text).
 func SaveConnections(path string, conns []Connection) error {
@@ -362,8 +407,10 @@ func SaveConnections(path string, conns []Connection) error {
 		return err
 	}
 	defer unlock()
-	// Keep connections another process added since this one loaded/saved (names we never saw);
-	// names we knew and no longer have are deliberate deletions.
+	// Another process may have changed the file since this one loaded/saved it. Its additions (names we never saw) stay,
+	// and so do its edits and deletions of the connections we did not change; names we knew and no longer have are
+	// deliberate deletions.
+	held := snapshot(conns) // what the caller goes on working with, so its next save compares with that
 	loadedMu.Lock()
 	known, hadSnapshot := loaded[path]
 	loadedMu.Unlock()
@@ -374,20 +421,34 @@ func SaveConnections(path string, conns []Connection) error {
 				return fmt.Errorf("%s changed on disk and is not valid TOML, refusing to overwrite it: %w", path, err)
 			}
 		} else {
+			onDisk := map[string]Connection{}
+			for _, c := range disk.Connection {
+				onDisk[c.Name] = c
+			}
 			have := map[string]bool{}
+			merged := make([]Connection, 0, len(conns))
 			for _, c := range conns {
 				have[c.Name] = true
+				d, there := onDisk[c.Name]
+				base, seen := known[c.Name]
+				mine := connTOML(c)
+				switch {
+				case !seen && there && connTOML(d) != mine:
+					return fmt.Errorf("another manydb window added a connection named %q: use another name", c.Name)
+				case seen && mine == base && !there:
+					continue // deleted elsewhere
+				case seen && there && connTOML(d) != base:
+					c = mergeConn(base, c, d)
+				}
+				merged = append(merged, c)
 			}
 			for _, c := range disk.Connection {
-				if !have[c.Name] && !known[c.Name] {
-					conns = append(conns[:len(conns):len(conns)], c)
+				if _, seen := known[c.Name]; !have[c.Name] && !seen {
+					merged = append(merged, c)
 				}
 			}
+			conns = merged
 		}
-	}
-	names := map[string]bool{}
-	for _, c := range conns {
-		names[c.Name] = true
 	}
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(connectionsFile{Connection: conns}); err != nil {
@@ -398,17 +459,19 @@ func SaveConnections(path string, conns []Connection) error {
 	}
 	dropKeychain(disk.Connection, conns)
 	loadedMu.Lock()
-	loaded[path] = names
+	loaded[path] = held
 	loadedMu.Unlock()
 	return nil
 }
 
 // WriteFileAtomic writes data to a temp file in the same directory, fsyncs it, renames it over
 // path and fsyncs the directory, so a crash leaves either the old or the new file, never an empty one.
+// A path that is a link keeps being one: the file it points to is replaced (dotfiles kept in a repository).
 func WriteFileAtomic(path string, data []byte) error {
 	if path == "" {
 		return errors.New("WriteFileAtomic: empty path")
 	}
+	path = realPath(path)
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
@@ -436,6 +499,14 @@ func WriteFileAtomic(path string, data []byte) error {
 		d.Close()
 	}
 	return nil
+}
+
+// realPath follows links to the file itself; a path that does not exist yet is returned as it is.
+func realPath(path string) string {
+	if p, err := filepath.EvalSymlinks(path); err == nil {
+		return p
+	}
+	return path
 }
 
 var urlSchemes = map[string]string{

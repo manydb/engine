@@ -631,3 +631,92 @@ func TestIntegrationSplitBodies(t *testing.T) {
 		t.Fatalf("%+v %v", r, err)
 	}
 }
+
+// #64: a save of a row that is gone fails and leaves nothing behind; harmless saves pass.
+func TestIntegrationSaveOfMissingRowFails(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	schema := tempName()
+	must(s.Exec(ctx, "CREATE SCHEMA "+schema, 0))
+	t.Cleanup(func() { s.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE", 0) })
+	for _, q := range []string{
+		"CREATE TABLE @.t (id int PRIMARY KEY, v text)", "INSERT INTO @.t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+		"CREATE TABLE @.nokey (a int)", "INSERT INTO @.nokey VALUES (1), (1)",
+		"CREATE TABLE @.tree (id int PRIMARY KEY, up int REFERENCES @.tree ON DELETE CASCADE)", "INSERT INTO @.tree VALUES (1, NULL), (2, 1)",
+		"CREATE TABLE @.part (id int, v text) PARTITION BY RANGE (id)", "CREATE TABLE @.part1 PARTITION OF @.part FOR VALUES FROM (0) TO (10)", "INSERT INTO @.part VALUES (1, 'a')",
+		"CREATE TABLE @.ruled (id int, v text)", "INSERT INTO @.ruled VALUES (1, 'a')", "CREATE RULE r AS ON DELETE TO @.ruled DO INSTEAD UPDATE @.ruled SET id = -id WHERE id = OLD.id",
+		"CREATE TABLE @.skip (id int, v text)", "INSERT INTO @.skip VALUES (1, 'a')",
+		"CREATE FUNCTION @.nothing() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+		"CREATE TRIGGER s BEFORE UPDATE ON @.skip FOR EACH ROW EXECUTE FUNCTION @.nothing()",
+		"CREATE TRIGGER p BEFORE UPDATE ON @.part1 FOR EACH ROW EXECUTE FUNCTION @.nothing()",
+	} {
+		must(s.Exec(ctx, strings.ReplaceAll(q, "@", schema), 0))
+	}
+	upd := func(table string, id any, v string) db.Change {
+		return db.Change{Kind: db.Update, ObjRef: db.ObjRef{Schema: schema, Name: table}, Key: []db.KeyVal{{Col: "id", Val: id}}, Set: []db.KeyVal{{Col: "v", Val: v}}}
+	}
+	del := func(table, col string, id any) db.Change {
+		return db.Change{Kind: db.Delete, ObjRef: db.ObjRef{Schema: schema, Name: table}, Key: []db.KeyVal{{Col: col, Val: id}}}
+	}
+	save := func(x db.Session, ch ...db.Change) error { return x.Apply(ctx, must(x.Plan(ch))) }
+	pin := must(s.(db.Pinner).Pin(ctx))
+	defer pin.Close()
+	for _, x := range []db.Session{s, pin} {
+		for _, ch := range [][]db.Change{{upd("t", 1, "changed"), upd("t", 99, "x")}, {upd("t", 99, "x")}, {del("t", "id", 99)}, {upd("t", 1, "changed"), del("t", "id", 99)}} {
+			if err := save(x, ch...); !errors.Is(err, db.ErrRowGone) {
+				t.Errorf("%+v: %v", ch, err)
+			}
+		}
+	}
+	if r := must(s.Exec(ctx, "SELECT v FROM "+schema+".t WHERE id = 1", 0)); r.Rows[0][0] != "a" {
+		t.Errorf("a failed save left %v", r.Rows)
+	}
+	must(pin.Exec(ctx, "BEGIN", 0))
+	if err := save(pin, upd("t", 1, "changed"), upd("t", 99, "x")); !errors.Is(err, db.ErrRowGone) || !strings.Contains(err.Error(), "roll back your transaction") {
+		t.Errorf("inside a transaction: %v", err)
+	}
+	must(pin.Exec(ctx, "ROLLBACK", 0))
+	for name, ch := range map[string][]db.Change{
+		"same value": {upd("t", 1, "a")}, "trigger skips the row": {upd("skip", 1, "z")}, "trigger of a partition": {upd("part", 1, "z")},
+		"rule changes the key": {del("ruled", "id", 1)}, "cascade was faster": {del("tree", "id", 1), del("tree", "id", 2)},
+		"two equal rows": {del("nokey", "a", 1), del("nokey", "a", 1)},
+	} {
+		if err := save(s, ch...); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// #61: a write with RETURNING is completed when only its first rows are shown.
+func TestIntegrationCutWriteIsCompleted(t *testing.T) {
+	s := openTest(t)
+	name := tempName()
+	must(s.Exec(context.Background(), "CREATE TABLE "+name+" AS SELECT i, repeat('x', 500) AS pad FROM generate_series(1, 200000) i", 0))
+	t.Cleanup(func() { s.Exec(context.Background(), "DROP TABLE "+name, 0) })
+	if r := must(s.Exec(context.Background(), "DELETE FROM "+name+" RETURNING *", 300)); len(r.Rows) != 300 || !r.Truncated || r.Affected != 200000 {
+		t.Errorf("%d rows, cut %v, affected %d", len(r.Rows), r.Truncated, r.Affected)
+	}
+	if r := must(s.Exec(context.Background(), "SELECT count(*) FROM "+name, 0)); r.Rows[0][0] != int64(0) {
+		t.Errorf("%v rows are still there", r.Rows[0][0])
+	}
+}
+
+// #72: the server waits for COPY data that nobody sends; every way in answers at once and the connection stays usable.
+func TestIntegrationCopyFromStdinIsRefused(t *testing.T) {
+	s := openTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pin := must(s.(db.Pinner).Pin(ctx))
+	defer pin.Close()
+	for i, x := range []db.Session{s, pin} {
+		if _, err := x.Exec(ctx, "COPY customers FROM stdin", 0); !errors.Is(err, db.ErrCopyFromStdin) {
+			t.Errorf("session %d: Exec: %v", i, err)
+		}
+		if err := x.Apply(ctx, []db.Statement{{Text: "SELECT 1"}, {Text: "COPY customers (id) FROM stdin"}}); !errors.Is(err, db.ErrCopyFromStdin) {
+			t.Errorf("session %d: Apply: %v", i, err)
+		}
+		if _, err := x.Exec(ctx, "SELECT 1", 0); err != nil {
+			t.Errorf("session %d afterwards: %v", i, err)
+		}
+	}
+}

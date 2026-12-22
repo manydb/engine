@@ -195,3 +195,19 @@ func TestAskPasswordOverTheWire(t *testing.T) {
 		t.Errorf("with a password: %d", code)
 	}
 }
+
+// An import must not write the list from memory over a file that was edited by hand and has a mistake in it.
+func TestConnectionsImportLeavesABrokenFileAlone(t *testing.T) {
+	e := newEnv(t, "")
+	const edited = "[[connection]]\nname = \"c1\"\ndriver = \"postgres\"\nhost = \"by-hand\"\nsafe_mode = \"bogus\"\n"
+	if err := os.WriteFile(e.s.o.ConnPath, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := base64.StdEncoding.EncodeToString([]byte("[[connection]]\nname = \"new\"\ndriver = \"postgres\"\nhost = \"h\"\n"))
+	if code, r := e.call("POST", "/api/connections/import", map[string]any{"contentBase64": src}, "tok"); code != 409 {
+		t.Fatalf("%d %v", code, r)
+	}
+	if b, _ := os.ReadFile(e.s.o.ConnPath); string(b) != edited {
+		t.Fatalf("the file was rewritten: %s", b)
+	}
+}

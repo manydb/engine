@@ -250,7 +250,7 @@ func TestParseClip(t *testing.T) {
 		"single":                        {{"single"}},
 		"":                              nil,
 	} {
-		got := ParseClip(in)
+		got := ParseClip(in, false)
 		if len(got) != len(want) {
 			t.Errorf("%q: %v", in, got)
 			continue

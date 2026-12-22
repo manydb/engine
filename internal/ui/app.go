@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -322,7 +324,19 @@ func (a *App) saveConns() error {
 			own = append(own, c)
 		}
 	}
-	return config.SaveConnections(a.d.ConnPath, own)
+	if err := config.SaveConnections(a.d.ConnPath, own); err != nil {
+		return err
+	}
+	// the file may hold what another window changed meanwhile: show that from here on
+	if cs, err := config.LoadConnections(a.d.ConnPath); err == nil {
+		for _, c := range a.d.Conns {
+			if c.Source != "" && !slices.ContainsFunc(cs, func(o config.Connection) bool { return o.Name == c.Name }) {
+				cs = append(cs, c) // as LoadAllConnections: the main file wins
+			}
+		}
+		a.d.Conns = cs
+	}
+	return nil
 }
 
 // tagNames lists the tags a connection can carry: the defaults, then the [[tag]] entries.
@@ -500,7 +514,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
 		a.active, a.inWS = len(a.wss)-1, true
-		cmds := []tea.Cmd{a.say("connected to %s", c.Name), w.boot(w.init), w.restoreTabs()}
+		w.logBootstrap()
+		cmds := []tea.Cmd{a.say("connected to %s", c.Name), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))
 		}
@@ -528,15 +543,13 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.lost = false
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
 		old.Close()
-		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.boot(func() tea.Cmd {
-			loads := []tea.Cmd{w.sb.load()}
-			for _, t := range w.tabs {
-				if tt, ok := t.(*tableTab); ok {
-					loads = append(loads, tt.load())
-				}
+		w.logBootstrap()
+		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.sb.load()}
+		for _, t := range w.tabs {
+			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
+				cmds = append(cmds, tt.load())
 			}
-			return tea.Batch(loads...)
-		})}
+		}
 		return a, tea.Batch(cmds...)
 	case wsMsg:
 		if len(a.overlays) > 0 && !a.passesSlowPrompt(m) { // results that would open a dialog over the current one wait until it closes
@@ -724,39 +737,48 @@ func (a *App) quitNow() tea.Cmd {
 
 func (a *App) confirmQuit() tea.Cmd {
 	quit := a.quitNow
+	// one question, named after the worst loss; its lines say everything that is lost
+	title, yes := "", "Quit"
+	var lines []string
 	for _, w := range a.wss {
 		if w.applying {
-			a.push(&confirmDlg{title: "A commit is still running. Quit anyway?", lines: []string{"Quitting now cuts the running statements off."}, yes: "Quit", danger: true, onYes: quit})
-			return nil
+			title = "A commit is still running. Quit anyway?"
+			lines = append(lines, "Quitting now cuts the running statements off.")
 		}
 	}
-	for _, w := range a.wss { // a modified .sql file asks to be saved, an open transaction says it is rolled back
+	for _, w := range a.wss { // a modified .sql file asks to be saved
 		for _, t := range w.tabs {
-			if q, ok := t.(*queryTab); ok && q.fileDirty() {
+			if q, ok := t.(*queryTab); ok && q.fileDirty() && title == "" {
 				q.askSave(a.confirmQuit)
 				return nil
 			}
 		}
-		for _, t := range w.tabs {
-			if q, ok := t.(*queryTab); ok && q.inTx {
-				a.push(&confirmDlg{title: q.name + " has an open transaction. Quit and roll back?", lines: []string{"Everything since BEGIN is rolled back. COMMIT first to keep it."}, yes: "Roll back and quit", danger: true, onYes: quit})
-				return nil
+	}
+	for _, w := range a.wss {
+		if names := w.openTx(); len(names) > 0 {
+			if title == "" {
+				title, yes = names[0]+" has an open transaction. Quit and roll back?", "Roll back and quit"
 			}
+			lines = append(lines, txLost(names))
 		}
 	}
 	for _, w := range a.wss {
 		if w.jobCancel != nil {
-			a.push(&confirmDlg{title: "A background job is still running. Quit anyway?", lines: []string{"The export, import, search or backup in " + w.conn.Name + " is stopped; its output may be incomplete."}, yes: "Quit", danger: true, onYes: quit})
-			return nil
+			title = cmp.Or(title, "A background job is still running. Quit anyway?")
+			lines = append(lines, "The export, import, search or backup in "+w.conn.Name+" is stopped; its output may be incomplete.")
 		}
 	}
 	for _, w := range a.wss {
-		if w.dirty() {
-			a.push(&confirmDlg{title: "Quit with uncommitted changes?", lines: []string{"Pending edits will be lost."}, yes: "Quit", danger: true, onYes: quit})
-			return nil
+		if n := w.unsaved(); n > 0 {
+			title = cmp.Or(title, "Quit with uncommitted changes?")
+			lines = append(lines, editsLost(n, w.conn.Name))
 		}
 	}
-	return quit()
+	if title == "" {
+		return quit()
+	}
+	a.push(&confirmDlg{title: title, lines: lines, yes: yes, danger: true, onYes: quit})
+	return nil
 }
 
 // pickConnection lists saved connections; askDB makes the new workspace offer its database list next.
