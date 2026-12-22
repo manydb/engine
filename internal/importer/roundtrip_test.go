@@ -35,9 +35,9 @@ type trip struct {
 
 var trips = []trip{
 	{"sqlite", "", "",
-		`CREATE TABLE T (id INTEGER PRIMARY KEY, txt TEXT, bin BLOB, dt DATETIME, d DATE, n DECIMAL(10,2), f REAL, g TEXT GENERATED ALWAYS AS (txt || '!') STORED, v INTEGER AS (id * 2) VIRTUAL)`,
-		[]string{`INSERT INTO T (id,txt,bin,dt,d,n,f) VALUES (1, 'it''s \ é', X'00ff27', '2024-01-02 03:04:05', '2024-01-02', 1.5, -0.25), (2, NULL, NULL, NULL, NULL, NULL, NULL), (3, '', X'', '2024-01-02 03:04:05.123', '1999-12-31', 0, 1e300)`},
-		`SELECT id, typeof(bin), quote(bin), quote(dt || ''), quote(d || ''), g, v FROM T ORDER BY id`},
+		`CREATE TABLE T (id INTEGER PRIMARY KEY, txt TEXT, bin BLOB, dt DATETIME, d DATE, tz DATETIME, n DECIMAL(10,2), f REAL, g TEXT GENERATED ALWAYS AS (txt || '!') STORED, v INTEGER AS (id * 2) VIRTUAL)`,
+		[]string{`INSERT INTO T (id,txt,bin,dt,d,tz,n,f) VALUES (1, 'it''s \ é', X'00ff27', '2024-01-02 03:04:05', '2024-01-02', '2024-01-02 03:04:05+05:30', 1.5, -0.25), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (3, '', X'', '2024-01-02 03:04:05.123', '1999-12-31 23:59:58', '2024-01-02 03:04:05.5-02:00', 0, 1e300)`},
+		`SELECT id, typeof(bin), quote(bin), quote(dt || ''), quote(d || ''), quote(tz || ''), g, v FROM T ORDER BY id`},
 	{"duckdb", "", "",
 		`CREATE TABLE T (id INTEGER PRIMARY KEY, txt VARCHAR, bin BLOB, ts TIMESTAMP, d DATE, n DECIMAL(10,2), f DOUBLE)`,
 		[]string{`INSERT INTO T VALUES (1, 'it''s \ é', from_hex('00ff27'), '2024-01-02 03:04:05.123456', '2024-01-02', -1.50, -0.25), (2, NULL, NULL, NULL, NULL, NULL, NULL)`},

@@ -721,7 +721,7 @@ func (e *sqlEnc) timeLayout(t time.Time, typ string) string {
 	default:
 		return time.RFC3339Nano
 	}
-	if typ == "date" || strings.HasPrefix(typ, "date)") || strings.HasPrefix(typ, "date32") {
+	if typ == "date" && e.d.Name != "sqlite" || strings.HasPrefix(typ, "date)") || strings.HasPrefix(typ, "date32") {
 		return "2006-01-02"
 	}
 	return "2006-01-02 15:04:05" + digits
