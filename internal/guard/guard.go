@@ -34,7 +34,13 @@ func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error
 	if _, ok := sess.(wrapped); ok {
 		return sess, nil // already wrapped (a fake Connect in tests may hand the same session twice)
 	}
-	return pick(&session{Session: sess, conn: conn, rules: rules, o: o}), nil
+	s := &session{Session: sess, conn: conn, rules: rules, o: o}
+	for _, b := range conn.Bootstrap { // the driver ran them while it opened sess
+		if err := s.audit("exec", b, time.Now(), 0, nil); err != nil {
+			return nil, fmt.Errorf("audit log %s cannot be written: %w", o.Audit.Path, err)
+		}
+	}
+	return pick(s), nil
 }
 
 // driverReadOnly are the drivers that refuse writes on a read_only connection themselves (most also on the server).
@@ -47,15 +53,9 @@ var driverReadOnly = map[string]bool{
 
 func refusesWrites(c config.Connection) bool { return c.ReadOnly && !driverReadOnly[c.Driver] }
 
-type bootKey struct{}
-
-// Bootstrap marks ctx as running the connection's own bootstrap statements. They are session settings (USE, SET,
-// CONSISTENCY) from the connection's configuration, which the classifier does not call reads.
-func Bootstrap(ctx context.Context) context.Context { return context.WithValue(ctx, bootKey{}, true) }
-
 // refuse returns the read_only error when one of stmts would change data; the attempt goes to the audit log.
 func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.Statement) error {
-	if !refusesWrites(s.conn) || ctx.Value(bootKey{}) != nil || !db.WritesRefused(s.Session.Caps().Dialect, stmts) {
+	if !refusesWrites(s.conn) || !db.WritesRefused(s.Session.Caps().Dialect, stmts) {
 		return nil
 	}
 	err := errors.New(db.ReadOnlyRefusal)
@@ -156,8 +156,12 @@ func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
 
 func (s *session) mask(stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
-		schema, table, known := db.EditableSelect(stmt, s.Session.Caps().Dialect)
+		dialect := s.Session.Caps().Dialect
+		schema, table, known := db.EditableSelect(stmt, dialect)
 		maskResult(s.rules, res, schema, table, known)
+		if !known && dialect != "redis" && dialect != "mongo" {
+			maskSources(s.rules, res, dialect, stmt)
+		}
 	}
 }
 

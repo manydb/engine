@@ -50,3 +50,15 @@ func TestExplainSuggestsIndex(t *testing.T) {
 		t.Errorf("%v", x)
 	}
 }
+
+func TestExplainNeverSendsAnalyze(t *testing.T) {
+	e := newEnv(t, "safe1")
+	id := e.open()
+	code, r := e.call("POST", "/api/sessions/"+id+"/explain", map[string]any{"text": "ANALYZE DELETE FROM t"}, "tok")
+	if msg, _ := r["error"].(string); code != 400 || !strings.Contains(msg, "ANALYZE") {
+		t.Fatalf("%d %v", code, r)
+	}
+	if len(e.fake.execs) != 0 {
+		t.Fatalf("sent: %v", e.fake.execs)
+	}
+}

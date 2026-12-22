@@ -59,7 +59,7 @@ func (a *App) passesSlowPrompt(m wsMsg) bool {
 		return false
 	}
 	for _, t := range w.tabs {
-		if q, ok := t.(*queryTab); ok && q.ID() == m.tab {
+		if q := queryOf(t); q != nil && q.ID() == m.tab {
 			return q.slowDlg == top
 		}
 	}

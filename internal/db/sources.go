@@ -1,0 +1,215 @@
+// sources.go: Which columns a result column of a free statement is made of. Masking follows it through aliases,
+// aggregates and subqueries.
+
+package db
+
+import "strings"
+
+// ResultSources lists, for each of the names of a statement's result columns, the identifiers its value is made of:
+// the name itself, what the select list has at that place, and everything an alias on the way stands for. It works
+// on names alone, without the schema, so it can name too much but not where a value came from.
+// shortcut: whole rows (row_to_json(u)) and the column lists of WITH t(a, b) are not followed; resolving them needs
+// the columns of every table.
+func ResultSources(dialect, stmt string, names []string) [][]string {
+	out := make([][]string, len(names))
+	toks, ok := lexQuery(stmt, dialect, dialect == "mssql")
+	aliases := map[string][]string{}
+	if ok {
+		collectAliases(toks, aliases)
+		positions(toks, out)
+	}
+	for i, n := range names {
+		seen := map[string]bool{}
+		todo := append([]string{n}, out[i]...)
+		out[i] = nil
+		for len(todo) > 0 {
+			id := todo[0]
+			todo = todo[1:]
+			key := strings.ToLower(id)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out[i] = append(out[i], id)
+			todo = append(todo, aliases[key]...)
+		}
+	}
+	return out
+}
+
+func (t sqlTok) is(words ...string) bool { return !t.quoted && isOneOf(t.s, words...) }
+
+// closing is the index of the ) that belongs to the ( at i, len(toks) without one.
+func closing(toks []sqlTok, i int) int {
+	depth := 0
+	for ; i < len(toks); i++ {
+		if toks[i].is("(") {
+			depth++
+		} else if toks[i].is(")") {
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return i
+}
+
+// find is the first of words outside parentheses from index i on, len(toks) without one. It stops at the end of
+// the parentheses toks[i] is in.
+func find(toks []sqlTok, i int, words ...string) int {
+	for ; i < len(toks); i++ {
+		if toks[i].is("(") {
+			if i = closing(toks, i); i >= len(toks) {
+				return len(toks)
+			}
+			continue
+		}
+		if toks[i].is(")") {
+			return len(toks)
+		}
+		if toks[i].is(words...) {
+			return i
+		}
+	}
+	return len(toks)
+}
+
+// listItems splits the select list that starts at i into its items; end is where it stops.
+func listItems(toks []sqlTok, i int) (items [][]sqlTok, end int) {
+	if i < len(toks) && toks[i].is("distinct", "all") {
+		i++
+	}
+	start := i
+	for i < len(toks) {
+		switch t := toks[i]; {
+		case t.is("("):
+			i = closing(toks, i)
+		case i > start && toks[i-1].is(".", "as"), t.is("limit", "offset", "fetch", "minus") && i+1 < len(toks) && toks[i+1].is(",", "as", "from"):
+			// a column or an alias that is called like a keyword
+		case t.is(")", "from", "into", "where", "group", "having", "order", "limit", "offset", "fetch", "union", "intersect", "except", "minus"):
+			return append(items, toks[start:i]), i
+		case t.is(","):
+			items = append(items, toks[start:i])
+			start = i + 1
+		}
+		i++
+	}
+	return append(items, toks[min(start, len(toks)):]), len(toks)
+}
+
+// mentions are the identifiers of an expression that can be columns: no qualifiers, function names or keywords.
+func mentions(item []sqlTok) []string {
+	var out []string
+	for i, t := range item {
+		if !t.ident() || t.is("as", "case", "when", "then", "else", "end", "and", "or", "not", "null", "is", "in", "like", "between", "distinct", "select", "from", "by", "over", "partition", "asc", "desc", "true", "false") {
+			continue
+		}
+		if i+1 < len(item) && (item[i+1].is(".") || item[i+1].is("(") && !t.quoted) {
+			continue
+		}
+		out = append(out, t.s)
+	}
+	return out
+}
+
+// resultName is what the engine is expected to call an item: its alias, its column, or for a bare expression the
+// name of its function (PostgreSQL) and ?column?.
+func resultName(item []sqlTok) []string {
+	n := len(item)
+	if n == 0 {
+		return nil
+	}
+	last := item[n-1]
+	if n > 1 && item[n-2].is("as") {
+		return []string{last.s}
+	}
+	if last.ident() && !last.is("end") && (n == 1 || item[n-2].is(".", ")", "end") || item[n-2].quoted || item[n-2].ident() || item[n-2].s[0] >= '0' && item[n-2].s[0] <= '9') {
+		return []string{last.s}
+	}
+	return []string{"?column?", item[0].s}
+}
+
+// collectAliases records what every named item of every select list in the statement, at any depth, is made of.
+func collectAliases(toks []sqlTok, into map[string][]string) {
+	for i, t := range toks {
+		if !t.is("select") {
+			continue
+		}
+		items, _ := listItems(toks, i+1)
+		for _, it := range items {
+			for _, name := range resultName(it) {
+				key := strings.ToLower(name)
+				into[key] = append(into[key], mentions(it)...)
+			}
+		}
+	}
+}
+
+// positions adds to out[i] what the statement's select list has at place i, for every branch of a UNION. A * stands
+// for an unknown number of columns, so the items after it are counted from the end.
+func positions(toks []sqlTok, out [][]string) {
+	for len(toks) > 0 && toks[0].is("(") && closing(toks, 0) == len(toks)-1 {
+		toks = toks[1 : len(toks)-1]
+	}
+	if len(toks) == 0 {
+		return
+	}
+	if r := find(toks, 0, "returning"); r < len(toks) {
+		items, _ := listItems(toks, r+1)
+		place(items, out)
+		return
+	}
+	if !toks[0].is("select", "with", "(") { // the rows of EXPLAIN SELECT ... are not the select list
+		return
+	}
+	for start := 0; start < len(toks); {
+		end := find(toks, start, "union", "intersect", "except", "minus")
+		branch := toks[start:end]
+		if len(branch) > 0 && branch[0].is("(") {
+			positions(branch, out)
+		} else if s := find(branch, 0, "select"); s < len(branch) {
+			items, from := listItems(branch, s+1)
+			place(items, out)
+			if sub := onlySubquery(branch, from); len(items) == 1 && len(items[0]) > 0 && items[0][len(items[0])-1].is("*") && sub != nil {
+				positions(sub, out) // SELECT * FROM (...) has the columns of the subquery
+			}
+		}
+		for start = end + 1; start < len(toks) && toks[start].is("all", "distinct"); start++ {
+		}
+	}
+}
+
+func place(items [][]sqlTok, out [][]string) {
+	first, last := len(items), -1
+	for i, it := range items {
+		if len(it) > 0 && it[len(it)-1].is("*") && (len(it) == 1 || it[len(it)-2].is(".")) {
+			first, last = min(first, i), i
+		}
+	}
+	if last < 0 && len(items) != len(out) {
+		return
+	}
+	for i, it := range items {
+		at := i
+		if i > last && last >= 0 {
+			at = len(out) - len(items) + i
+		} else if i >= first {
+			continue
+		}
+		if at >= 0 && at < len(out) {
+			out[at] = append(out[at], mentions(it)...)
+		}
+	}
+}
+
+// onlySubquery is the statement inside FROM (...) when nothing is joined to it, else nil.
+func onlySubquery(toks []sqlTok, from int) []sqlTok {
+	if from+1 >= len(toks) || !toks[from].is("from") || !toks[from+1].is("(") {
+		return nil
+	}
+	end := closing(toks, from+1)
+	if end >= len(toks) || find(toks, end+1, "join", ",", "apply") < len(toks) && find(toks, end+1, "join", ",", "apply") < find(toks, end+1, "where", "group", "order") {
+		return nil
+	}
+	return toks[from+2 : end]
+}

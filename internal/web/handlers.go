@@ -13,7 +13,6 @@ import (
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
-	"manydb/internal/guard"
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
@@ -257,7 +256,7 @@ func redactURL(msg, raw string) string {
 func (ss *session) info() map[string]any {
 	sess := ss.o.Sess
 	return map[string]any{
-		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": sess.Caps(), "serverInfo": sess.ServerInfo(),
+		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
 		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
 		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
@@ -296,29 +295,10 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 		}
 		s.connMu.Unlock()
 	}
-	out := ss.info()
-	if bad := ss.runBootstrap(r.Context()); len(bad) > 0 { // the terminal shows "Bootstrap command failed (the connection is still open)"
-		out["bootstrapErrors"] = bad
+	for _, st := range c.Bootstrap { // the driver ran them while it opened the connection; a failing one refused it
+		ss.record(st, "bootstrap", 0, "")
 	}
-	return out, nil
-}
-
-// runBootstrap runs the connection's bootstrap statements once the session is open, as the terminal's workspace does; it
-// returns "statement\n  error" for each failure (the connection stays open), and logs every statement to the console.
-// shortcut: statements run one after another on the pool, a driver that bootstraps per physical connection does that itself.
-func (ss *session) runBootstrap(ctx context.Context) []string {
-	var bad []string
-	for _, st := range ss.conn.Bootstrap {
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		start := time.Now()
-		_, err := ss.o.Sess.Exec(guard.Bootstrap(cctx), st, 1)
-		cancel()
-		ss.record(st, "bootstrap", time.Since(start), "")
-		if err != nil {
-			bad = append(bad, st+"\n  "+err.Error())
-		}
-	}
-	return bad
+	return ss.info(), nil
 }
 
 // closeSession is not wrapped in withSession: close waits for in-flight handlers, which would include itself.
