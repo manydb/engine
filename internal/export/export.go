@@ -681,8 +681,12 @@ func (e *sqlEnc) row(vals []any) error {
 // lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
 // the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
+	zoned := e.d.Name == "oracle" && (strings.Contains(typ, "time zone") || strings.HasPrefix(typ, "timestamptz"))
 	switch x := v.(type) {
 	case string:
+		if zoned {
+			return "TIMESTAMP " + e.d.Literal(x)
+		}
 		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
 			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
@@ -708,6 +712,13 @@ func (e *sqlEnc) lit(v any, typ string) string {
 			return "'-Infinity'"
 		}
 	case time.Time:
+		if e.d.Name == "oracle" { // a plain string is read with the session's NLS format; a DATE column takes this too
+			layout := "2006-01-02 15:04:05.999999999"
+			if zoned {
+				layout += " -07:00"
+			}
+			return "TIMESTAMP '" + x.Format(layout) + "'"
+		}
 		return "'" + x.Format(e.timeLayout(x, typ)) + "'"
 	}
 	return e.d.Literal(v)

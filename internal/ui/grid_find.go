@@ -72,7 +72,7 @@ func (a *App) findForm(title string, g *Grid, spec *FindSpec, canReplace bool) {
 	}}
 	f.title = caseTitle(title, spec.Case)
 	if g.Editable && canReplace {
-		f.hotHint += " · Alt+r: replace · Alt+a: replace all"
+		f.hotHint += "   Alt+r: replace   Alt+a: replace all"
 		for k, v := range map[string]func(map[string]string) tea.Cmd{
 			"alt+r": func(v map[string]string) tea.Cmd {
 				*spec = read(v)

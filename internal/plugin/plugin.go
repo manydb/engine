@@ -57,6 +57,11 @@ type Output struct {
 	Effects []Effect `json:"effects"`
 }
 
+// MaxRows caps what query() returns. More is ErrTooManyRows, not a cut result.
+const MaxRows = 1000
+
+var ErrTooManyRows = fmt.Errorf("the query returned more than %d rows; add a LIMIT or aggregate in SQL", MaxRows)
+
 // Host lets a JS plugin query the connection it runs on. A nil Host means query() throws.
 type Host interface {
 	Query(ctx context.Context, sql string) (cols []string, rows [][]string, err error)

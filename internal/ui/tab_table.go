@@ -696,7 +696,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 		}
 		return editCellInPopover(t.ws, g)
 	case "space":
-		t.ws.showDetail = !t.ws.showDetail
+		return t.ws.toggleDetail()
 	case "s":
 		return t.cycleSort()
 	case "/":

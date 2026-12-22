@@ -280,7 +280,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if len(a.Rows) > limit || len(b.Rows) > limit {
 		return nil, bad("a table has more than %d rows, the row limit: raise the limit or diff a smaller table", limit)
 	}
-	changes, err := tools.DataDiffChecked(a, b, req.PK)
+	changes, err := tools.DataDiffChecked(a, b, req.PK, ss.o.Sess.Caps().Dialect, fc)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

@@ -3,6 +3,8 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"manydb/internal/db"
 	"manydb/internal/importer"
@@ -14,6 +16,25 @@ import (
 )
 
 const maxUpload int64 = 512 << 20
+
+// uploadStall is how long an upload may send nothing. The server's ReadTimeout covers a whole request, which a large file
+// on a slow line cannot meet.
+var uploadStall = 2 * time.Minute
+
+// stallReader moves the connection's read deadline along as data arrives.
+type stallReader struct {
+	io.ReadCloser
+	c *http.ResponseController
+}
+
+func (s stallReader) Read(p []byte) (int, error) {
+	_ = s.c.SetReadDeadline(time.Now().Add(uploadStall)) // not supported (a test's recorder): the old deadline stays
+	n, err := s.ReadCloser.Read(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = fmt.Errorf("no data arrived for %s", uploadStall)
+	}
+	return n, err
+}
 
 type importReq struct {
 	Source           string
@@ -41,6 +62,7 @@ type importReq struct {
 // pre (may be nil) vets the options before any of the file is read, so a refused import stores nothing.
 func importInput(r *http.Request, spool bool, charge func(n int64) (release func(), err error), pre func(importReq) error) (req importReq, in io.Reader, cleanup func(), err error) {
 	cleanup = func() {}
+	r.Body = stallReader{r.Body, http.NewResponseController(rw(r))}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "multipart/form-data" {
 		if err = decode(r, &req); err != nil {
 			return
@@ -94,6 +116,9 @@ func importInput(r *http.Request, spool bool, charge func(n int64) (release func
 				release()
 				return req, nil, cleanup, err
 			}
+			// the file is only used through f: without a name it is gone however the server ends
+			// shortcut: Windows keeps an open file, so a server stopped during an import leaves it there; sweep them at the start
+			os.Remove(f.Name())
 			cleanup = func() { f.Close(); os.Remove(f.Name()); release() }
 			got, err := io.Copy(f, p)
 			if err != nil {

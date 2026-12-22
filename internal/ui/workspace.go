@@ -630,7 +630,7 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 				w.focusDetail = false
 				return nil
 			}
-			return d.DetailKey(k.Keystroke())
+			return d.DetailKey(keymap.FromMsg(k))
 		}
 		return nil
 	}
@@ -745,8 +745,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 			w.focusSB = false
 		}
 	case "toggle_row_detail":
-		w.showDetail = !w.showDetail
-		w.focusDetail = w.focusDetail && w.showDetail
+		return w.toggleDetail()
 	case "toggle_console":
 		w.showConsole = !w.showConsole
 		w.focusConsole = w.focusConsole && w.showConsole
@@ -763,6 +762,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 			w.focusDetail = false
 		} else if w.showSB {
 			w.focusSB = true
+			if sbW, detW, _, _, _ := w.layout(w.a.w, w.a.bodyH()); sbW == 0 && detW > 0 { // the details took the sidebar's room
+				w.showDetail = false
+			}
 		}
 	case "focus_right":
 		if w.tab() == nil {
@@ -1225,6 +1227,21 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	return left, right
 }
 
+// toggleDetail shows or hides the row details; a terminal with no room for them says so.
+func (w *Workspace) toggleDetail() tea.Cmd {
+	w.showDetail = !w.showDetail
+	if w.showDetail {
+		sbW, detW, _, _, _ := w.layout(w.a.w, w.a.bodyH())
+		if detW == 0 {
+			w.showDetail = false
+			return w.a.fail(fmt.Errorf("the terminal is too narrow for the row details"))
+		}
+		w.focusSB = w.focusSB && sbW > 0
+	}
+	w.focusDetail = w.focusDetail && w.showDetail
+	return nil
+}
+
 // layout is the pane geometry of a W x H body: sidebar, detail and console sizes and the main pane.
 func layoutOf(showSB, showDetail, showConsole bool, W, H int) (sbW, detW, conH, mainW, mainH int) {
 	return layoutSized(showSB, showDetail, showConsole, W, H, nil)
@@ -1277,6 +1294,9 @@ func layoutSized(showSB, showDetail, showConsole bool, W, H int, size map[string
 	if detW > 0 {
 		mainW--
 	}
+	if mainW < 20 && detW > 0 && sbW > 0 { // no room for both side panes: the details, opened last, win
+		mainW, sbW = mainW+sbW+1, 0
+	}
 	if mainW < 20 {
 		mainW, sbW, detW = W, 0, 0
 	}
@@ -1315,9 +1335,13 @@ func borderCol(th Theme, h int) string {
 
 // tabBar renders "1 ▦ customers ●" per tab for the main frame's top edge; the active one is
 // highlighted, dimmed while the sidebar has focus.
-func (w *Workspace) tabBar(th Theme, g, active int, focused bool) string {
+func (w *Workspace) tabBar(th Theme, g, active int, focused bool, W int) string {
 	var bar []string
-	for _, l := range w.tabLabels(g) {
+	labels, before, after := w.shownTabs(g, active, W)
+	if before {
+		bar = append(bar, th.Dim.Render("‹"))
+	}
+	for _, l := range labels {
 		switch {
 		case l.idx == active && focused:
 			bar = append(bar, th.TabActive.Render(l.text))
@@ -1326,6 +1350,9 @@ func (w *Workspace) tabBar(th Theme, g, active int, focused bool) string {
 		default:
 			bar = append(bar, th.TabIdle.Render(l.text))
 		}
+	}
+	if after {
+		bar = append(bar, th.Dim.Render("…"))
 	}
 	return strings.Join(bar, " ")
 }
@@ -1336,7 +1363,41 @@ type tabLabel struct {
 	text string
 }
 
-// tabLabels are the labels of group g in bar order; the mouse maps a click on the bar back to a tab with them.
+// tabWindow picks the tabs [from, to) of widths ws that fit a bar of W cells with a blank between them, the active one
+// always among them. A mark and a blank stand for the tabs left out on either side.
+func tabWindow(ws []int, active, W int) (from, to int) {
+	used := func(from, to int) int {
+		n := 2*boolInt(from > 0) + 2*boolInt(to < len(ws)) + to - from - 1
+		for _, w := range ws[from:to] {
+			n += w
+		}
+		return n
+	}
+	active = clamp(active, 0, len(ws)-1)
+	for from < active && used(from, active+1) > W {
+		from++
+	}
+	for to = min(active+1, len(ws)); to < len(ws) && used(from, to+1) <= W; to++ {
+	}
+	return from, to
+}
+
+// shownTabs are the labels of group g that a bar of W cells shows, and whether tabs are left out before and after them.
+// The bar and the mouse, which maps a click on it back to a tab, both use it.
+func (w *Workspace) shownTabs(g, active, W int) (shown []tabLabel, before, after bool) {
+	ls := w.tabLabels(g)
+	ws, at := make([]int, len(ls)), 0
+	for i, l := range ls {
+		ws[i] = width(l.text)
+		if l.idx == active {
+			at = i
+		}
+	}
+	from, to := tabWindow(ws, at, W)
+	return ls[from:to], from > 0, to < len(ls)
+}
+
+// tabLabels are the labels of group g in bar order.
 func (w *Workspace) tabLabels(g int) []tabLabel {
 	var out []tabLabel
 	n := 0
@@ -1370,10 +1431,11 @@ func (w *Workspace) paneFrame(th Theme, t tabber, g, W, H int, focused, barLit b
 	title, hint := w.conn.Name, ""
 	body := ""
 	if t != nil {
-		title = w.tabBar(th, g, indexOf(w.tabs, t), barLit)
+		busy := ""
 		if b, ok := t.(interface{ Busy() bool }); ok && b.Busy() {
-			title += th.Warn.Render(" " + w.a.spinner() + " loading…")
+			busy = th.Warn.Render(" " + w.a.spinner() + " loading…")
 		}
+		title = w.tabBar(th, g, indexOf(w.tabs, t), barLit, W-6-width(busy)) + busy
 		if h, ok := t.(interface{ Hint(Theme) string }); ok {
 			hint = h.Hint(th)
 		}
