@@ -16,6 +16,27 @@ type Stmt struct {
 
 var labelRe = regexp.MustCompile(`(?im)^\s*(?:--|#)\s*(?:name|label|tab)\s*:\s*(.+?)\s*$`)
 
+// mayHaveLabel is a cheap test for what labelRe needs, a colon and a line that starts with -- or #, so the
+// regular expression (most of the cost of splitting a script) only runs on statements that can match it.
+func mayHaveLabel(t string) bool {
+	if strings.IndexByte(t, ':') < 0 {
+		return false
+	}
+	for len(t) > 0 {
+		line := t
+		if i := strings.IndexByte(t, '\n'); i >= 0 {
+			line, t = t[:i], t[i+1:]
+		} else {
+			t = ""
+		}
+		line = strings.TrimLeftFunc(line, unicode.IsSpace)
+		if strings.HasPrefix(line, "--") || strings.HasPrefix(line, "#") {
+			return true
+		}
+	}
+	return false
+}
+
 // Split cuts text into statements for the given dialect name (postgres, mysql, clickhouse, redis, mongo).
 // ';' inside quotes, comments and (postgres) dollar quotes does not split. Redis splits on lines.
 // MySQL scripts may switch the terminator with DELIMITER lines, which are dropped.
@@ -46,8 +67,10 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			lead := len(seg) - len(strings.TrimLeftFunc(seg, unicode.IsSpace))
 			t := strings.TrimSpace(seg)
 			s := Stmt{Text: t, Start: start + lead, End: start + lead + len(t)}
-			if m := labelRe.FindStringSubmatch(t); m != nil {
-				s.Label = m[1]
+			if mayHaveLabel(t) {
+				if m := labelRe.FindStringSubmatch(t); m != nil {
+					s.Label = m[1]
+				}
 			}
 			out, terms = append(out, s), append(terms, term)
 		}
