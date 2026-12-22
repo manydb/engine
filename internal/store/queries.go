@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"manydb/internal/config"
+	"manydb/internal/share"
 )
 
 // Query is a saved query ("favorite"): a plain .sql file whose first lines may be
@@ -34,7 +35,7 @@ type Queries struct {
 	shared []string
 }
 
-// AddDir lists the .sql files under path beside the main folder, read-only ([queries] shared_dirs).
+// AddDir lists the .sql files under path beside the main folder, read-only but for Publish ([queries] shared_dirs).
 // $VAR / ${VAR} are expanded as in the other path settings; a relative path or "~" is made absolute, since shared
 // queries are addressed by absolute path.
 func (s *Queries) AddDir(path string) {
@@ -50,6 +51,14 @@ func (s *Queries) AddDir(path string) {
 	s.shared = append(s.shared, path)
 }
 
+// SharedDirs are the shared folders, as absolute paths.
+func (s *Queries) SharedDirs() []string {
+	if s == nil {
+		return nil
+	}
+	return slices.Clone(s.shared)
+}
+
 // sharedAbs reports whether p is an absolute path inside one of the shared folders.
 func (s *Queries) sharedAbs(p string) bool {
 	for _, d := range s.shared {
@@ -58,6 +67,14 @@ func (s *Queries) sharedAbs(p string) bool {
 		}
 	}
 	return false
+}
+
+// insideShared reports whether p, with its links followed, is still in a shared folder (or is not there at all).
+func (s *Queries) insideShared(p string) bool {
+	if _, err := os.Stat(p); err != nil {
+		return true // the read reports it
+	}
+	return slices.ContainsFunc(s.shared, func(d string) bool { return share.Inside(d, p) })
 }
 
 // SortQueries orders qs by "name", "created" or "modified" (newest first); folders stay grouped.
@@ -151,23 +168,53 @@ func (s *Queries) SaveIfAbsent(folder, name string, keywords []string, sql strin
 	return s.save(folder, name, keywords, sql, false)
 }
 
-func (s *Queries) save(folder, name string, keywords []string, sql string, overwrite bool) (Query, error) {
+// Publish writes a query into the shared folder dir, one of SharedDirs. An existing file is share.ErrExists unless
+// overwrite is set.
+func (s *Queries) Publish(dir, folder, name string, keywords []string, sql string, overwrite bool) (Query, error) {
+	if !slices.Contains(s.shared, dir) {
+		return Query{}, fmt.Errorf("%q is not one of the shared folders", dir)
+	}
+	folder, name, err := splitName(folder, name, keywords)
+	if err != nil {
+		return Query{}, err
+	}
+	head := header(name, keywords)
+	if q := parse("x.sql", sql); q.SQL != sql { // it starts with a "-- name:" of its own (a notebook's heading): the blank line keeps it in the text
+		head += "\n"
+	}
+	rel := path.Join(strings.Trim(filepath.ToSlash(folder), "/ "), fileName(name))
+	if err := share.Write(dir, rel, []byte(head+sql), overwrite); err != nil {
+		return Query{}, err
+	}
+	return s.Read(filepath.ToSlash(filepath.Join(dir, filepath.FromSlash(rel))))
+}
+
+// splitName checks a query's name and moves the folders typed in it into folder: "reports/by status" is "by status"
+// in the folder reports (below folder, if one is given).
+func splitName(folder, name string, keywords []string) (string, string, error) {
 	if strings.TrimSpace(name) == "" {
-		return Query{}, errors.New("a saved query needs a name")
+		return "", "", errors.New("a saved query needs a name")
 	}
 	if strings.ContainsAny(name+strings.Join(keywords, ","), "\r\n") { // a newline would end the "-- name:" comment and leave live SQL
-		return Query{}, errors.New("a query name and its keywords cannot contain a line break")
+		return "", "", errors.New("a query name and its keywords cannot contain a line break")
 	}
-	// "reports/by status" saves "by status" in the folder reports (below folder, if one is given)
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		dir, base := name[:i], name[i+1:]
 		if strings.HasPrefix(name, "/") || slices.Contains(strings.Split(dir, "/"), "..") {
-			return Query{}, fmt.Errorf("invalid query folder %q", dir)
+			return "", "", fmt.Errorf("invalid query folder %q", dir)
 		}
 		if strings.TrimSpace(base) == "" {
-			return Query{}, errors.New("a saved query needs a name")
+			return "", "", errors.New("a saved query needs a name")
 		}
 		folder, name = path.Join(folder, dir), base
+	}
+	return folder, name, nil
+}
+
+func (s *Queries) save(folder, name string, keywords []string, sql string, overwrite bool) (Query, error) {
+	folder, name, err := splitName(folder, name, keywords)
+	if err != nil {
+		return Query{}, err
 	}
 	rel := filepath.Join(filepath.FromSlash(folder), fileName(name))
 	p, err := s.abs(rel)
@@ -216,6 +263,9 @@ func (s *Queries) Read(path string) (Query, error) {
 		if p, err = s.abs(path); err != nil {
 			return Query{}, err
 		}
+	}
+	if shared && !s.insideShared(p) {
+		return Query{}, fmt.Errorf("%s is a link out of the shared folder", path)
 	}
 	if shared && !strings.HasSuffix(p, ".sql") { // a shared directory is the user's own tree: only .sql files leave it
 		return Query{}, fmt.Errorf("%s is not a .sql file", path)
@@ -292,7 +342,13 @@ func (s *Queries) List() ([]Query, error) {
 				}
 				return err
 			}
+			if d.IsDir() && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
 			if d.IsDir() || !strings.HasSuffix(p, ".sql") {
+				return nil
+			}
+			if shared && d.Type()&fs.ModeSymlink != 0 && !share.Inside(root, p) { // what a teammate pushed must not show a file of yours
 				return nil
 			}
 			b, err := os.ReadFile(p)

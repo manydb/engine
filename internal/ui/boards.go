@@ -40,9 +40,9 @@ func (w *Workspace) duplicateBoard(b board.Board) tea.Cmd {
 		return w.a.fail(b.Err)
 	}
 	nb := b
-	nb.Path = ""
+	nb.Path, nb.Shared = "", false
 	for n := 1; ; n++ {
-		nb.Name = b.Name + " copy"
+		nb.Name = b.OwnName() + " copy"
 		if n > 1 {
 			nb.Name += " " + strconv.Itoa(n)
 		}
@@ -57,7 +57,7 @@ func (w *Workspace) duplicateBoard(b board.Board) tea.Cmd {
 }
 
 func (w *Workspace) metricsAction() tea.Cmd {
-	p := &pickerDlg{title: "Metrics boards", hint: "Enter: open   n: new   e: rename   d: duplicate   x: delete   Esc: close",
+	p := &pickerDlg{title: "Metrics boards", hint: "Enter: open   n: new   e: rename   d: duplicate   x: delete   p: publish   Esc: close",
 		empty: "no boards in " + board.Dir() + ": press n to make one"}
 	rebuild := func() error {
 		bs, err := board.List()
@@ -67,6 +67,9 @@ func (w *Workspace) metricsAction() tea.Cmd {
 		p.items = nil
 		for _, b := range bs {
 			detail := fmt.Sprintf("%d panel(s), %d variable(s)", len(b.Panels), len(b.Vars))
+			if b.Shared {
+				detail += ", shared"
+			}
 			if b.Err != nil {
 				detail = "error: " + b.Err.Error()
 			}
@@ -93,6 +96,7 @@ func (w *Workspace) metricsAction() tea.Cmd {
 		"e":      pick(func(b board.Board) tea.Cmd { return w.renameBoard(b, func() { rebuild() }) }),
 		"d":      pick(func(b board.Board) tea.Cmd { return after(w.duplicateBoard(b)) }),
 		"x":      del,
+		"p":      pick(w.publishBoard),
 		"delete": del,
 	}
 	p.onPick = func(it pickItem, _ bool) tea.Cmd {
@@ -169,6 +173,9 @@ func (w *Workspace) renameBoard(b board.Board, done func()) tea.Cmd {
 	if b.Err != nil {
 		return w.a.fail(b.Err)
 	}
+	if b.Shared {
+		return w.a.fail(board.ErrShared)
+	}
 	w.a.push(newForm("Rename board "+b.Name, []formField{{Key: "name", Label: "New name", Kind: fText, Value: b.Name}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
 		if name == "" || name == b.Name {
@@ -189,6 +196,9 @@ func (w *Workspace) renameBoard(b board.Board, done func()) tea.Cmd {
 }
 
 func (w *Workspace) deleteBoard(b board.Board, done func()) tea.Cmd {
+	if b.Shared {
+		return w.a.fail(board.ErrShared)
+	}
 	f := newForm("Delete board "+b.Name+"?", []formField{
 		{Kind: fLabel, Value: "This removes " + b.Path + "."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
