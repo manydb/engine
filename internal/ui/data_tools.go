@@ -385,6 +385,9 @@ func (w *Workspace) confirmBulk(title string, stmts []db.Statement, apply func()
 
 // bulkUpdate is the bulk_update action on a filtered grid: one UPDATE for every row the filter matches.
 func (t *tableTab) bulkUpdate() tea.Cmd {
+	if t.ws.caps.NoBulkUpdate {
+		return t.ws.cannot("update rows in bulk")
+	}
 	applied := t.applied()
 	if len(applied.Active()) == 0 {
 		return t.ws.a.fail(fmt.Errorf("filter the rows first: a bulk update changes every row the filter matches"))

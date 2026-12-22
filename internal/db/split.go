@@ -32,6 +32,10 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		out = splitLines(text)
 		return out, slices.Repeat([]string{term}, len(out))
 	}
+	if dialect == "elasticsearch" {
+		out = splitES(text)
+		return out, slices.Repeat([]string{term}, len(out))
+	}
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
@@ -77,6 +81,8 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			}
 		case dialect == "mongo" && c == '/' && jsRegexEnd(text, i) > 0: // /re/ may contain // ; or quotes
 			i = jsRegexEnd(text, i)
+		case dialect == "influxql" && c == '/' && influxRegexEnd(text, i) > 0:
+			i = influxRegexEnd(text, i)
 		case r.qquote && c == '\'' && i > 0 && (text[i-1] == 'q' || text[i-1] == 'Q') && qQuoteEnd(text, i) > 0:
 			i = qQuoteEnd(text, i)
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(text[i:], strings.Repeat(string(c), 3)):

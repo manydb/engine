@@ -214,6 +214,9 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	if req.Ref.Name == "" || len(req.Set) == 0 {
 		return nil, bad("ref.name and at least one column to set are required")
 	}
+	if c := ss.o.Sess.Caps(); c.NoEdit || c.NoBulkUpdate {
+		return nil, bad("%s cannot update rows in bulk here", ss.conn.Driver)
+	}
 	st, err := tools.BulkUpdate(req.Ref, req.Filters, req.Set, ss.o.Sess.Caps().Dialect)
 	if err != nil {
 		return nil, bad("%v", err)

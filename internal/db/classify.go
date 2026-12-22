@@ -75,6 +75,9 @@ func scan(dialect, s string) []tok {
 		case js && c == '/' && jsRegexEnd(s, i) > 0:
 			i = jsRegexEnd(s, i)
 			out = append(out, tok{s: "\""})
+		case dialect == "influxql" && c == '/' && influxRegexEnd(s, i) > 0:
+			i = influxRegexEnd(s, i)
+			out = append(out, tok{s: "\""})
 		case r.qquote && c == '\'' && i > 0 && (s[i-1] == 'q' || s[i-1] == 'Q') && qQuoteEnd(s, i) > 0:
 			i = qQuoteEnd(s, i)
 			out = append(out, tok{s: "'"})
@@ -271,6 +274,10 @@ func IsReadOnly(dialect, stmt string) bool {
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
+	return sqlReadOnly(dialect, stmt)
+}
+
+func sqlReadOnly(dialect, stmt string) bool {
 	ts := scan(dialect, stmt)
 	for i, t := range ts {
 		if t.s == ";" && i < len(ts)-1 {
@@ -381,8 +388,12 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{bracket: true}
 	case "cql":
 		return lexRules{dollar: true, slashes: true}
-	case "partiql":
+	case "partiql", "elasticsearch":
 		return lexRules{}
+	case "athena", "influxsql": // Trino does not nest comments, DataFusion does
+		return lexRules{nested: dialect == "influxsql"}
+	case "influxql":
+		return lexRules{backslash: true}
 	case "mssql":
 		return lexRules{bracket: true, nested: true}
 	case "oracle":

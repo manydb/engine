@@ -34,13 +34,19 @@ type Capabilities struct {
 	Transactions   bool // Apply() is atomic
 	ProcessList    bool
 	Users          bool
-	Document       bool     // grid also offers Json/Tree views (MongoDB, Redis, DynamoDB)
+	Document       bool     // grid also offers Json/Tree views (MongoDB, Redis, DynamoDB, Elasticsearch)
 	Editor         string   // "sql" | "redis" | "mongo"
-	Dialect        string   // "postgres" | "mysql" | "clickhouse" | "redis" | "mongo" | "sqlite" | "duckdb" | "cql" | "partiql"
+	Dialect        string   // "postgres" | "mysql" | "clickhouse" | "redis" | "mongo" | "sqlite" | "duckdb" | "cql" | "partiql" | "athena" | "elasticsearch" | "influxql" | "influxsql"
 	DatabaseNoun   string   // "database" (SQL, Mongo) or "db index" (Redis)
 	Types          []string // column types offered by the structure editor / Set Value; empty = the PostgreSQL list
-	NoSubquery     bool     // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
-	Explain        string   // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
+	// What the menus and buttons must not offer, because the engine or its API has no way to do it.
+	NoEdit       bool   // rows are read only: no cell edits, no added, pasted, bulk updated or imported rows
+	NoDesign     bool   // no table designer: no new table, structure change, clone or rename
+	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
+	NoDrop       bool   // tables are not truncated or dropped from the sidebar
+	NoDatabases  bool   // databases are not created or dropped
+	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
+	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
 // ExplainMode is the key ExplainStatement and ExplainTree take: the Dialect unless the profile says otherwise.

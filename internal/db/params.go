@@ -13,8 +13,11 @@ type ParamFormat string
 // shortcut: no $tag$ dollar quote awareness, so such a literal can hide or invent a param; borrow Split's lexer rules if that shows up.
 // scanParams calls fn for every parameter occurrence outside strings and comments.
 func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end int, name string)) {
+	if dialect == "elasticsearch" && IsESRequest(sql) { // {"a":true} is JSON, not a parameter
+		return
+	}
 	n, q := len(sql), 0
-	bs := dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse"
+	bs := dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse" || dialect == "influxql"
 	wc := func(b byte) bool { return isWord(b) || b > 127 }
 	word := func(i int) int {
 		for i < n && wc(sql[i]) {
@@ -111,6 +114,11 @@ func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) str
 			return
 		}
 		if (!numRe.MatchString(v) || len(v) > 15 || len(v) > 1 && v[0] == '0' && v[1] != '.') && !strings.EqualFold(v, "null") { // long ids and 007 would lose digits as numbers
+			if dialect == "influxql" { // it escapes a quote with a backslash, not by doubling it
+				b.WriteString(sql[last:s] + InfluxString(v))
+				last = e
+				return
+			}
 			if dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse" {
 				v = strings.ReplaceAll(v, `\`, `\\`)
 			}

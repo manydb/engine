@@ -38,6 +38,8 @@ type Dialect struct {
 	NoDefaultValues bool
 	// BareAlias: a derived table's alias is written without AS (Oracle).
 	BareAlias bool
+	// Cond renders a whole filter itself, for engines whose conditions are not SQL's (InfluxQL).
+	Cond func(col string, f Filter) (string, error)
 }
 
 // PageTail is the row-limiting clause for limit rows after offset.

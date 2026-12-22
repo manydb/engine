@@ -43,6 +43,11 @@ const (
 	Snowflake  = "snowflake" // Host = the account identifier, over the SQL REST API
 	BigQuery   = "bigquery"  // Database = the project id, over the REST API
 	D1         = "d1"        // Cloudflare D1 over the REST API: Host = account id, Password = API token, Database = database name or id
+	LibSQL     = "libsql"    // a libSQL server (sqld) over HTTP; Password = the auth token
+	Turso      = "turso"     // the hosted libSQL: https and a token
+	Athena     = "athena"    // User / Password = AWS access key, Database = the Glue database, Options region, workgroup, output_location
+	Elastic    = "elasticsearch"
+	InfluxDB   = "influxdb"
 
 	// Capability profiles of the postgres / mysql drivers.
 	Redshift    = "redshift"
@@ -51,15 +56,23 @@ const (
 	SingleStore = "singlestore"
 )
 
-// D1 has no driver yet, so it is not in Drivers; the constant stays because the UIs still name it.
-// The six engines added last sit at the end so the order of the older tiles and menus stays as people know it.
-var Drivers = []string{Postgres, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, Cockroach, ClickHouse, Cassandra, DynamoDB, Redis, Mongo, SQLite, DuckDB, MSSQL, Oracle, Snowflake, BigQuery}
+// The engines added last sit at the end so the order of the older tiles and menus stays as people know it.
+var Drivers = []string{Postgres, MySQL, MariaDB, Redshift, Greenplum, Vertica, SingleStore, Cockroach, ClickHouse, Cassandra, DynamoDB, Redis, Mongo, SQLite, DuckDB, MSSQL, Oracle, Snowflake, BigQuery, LibSQL, Turso, D1, Athena, Elastic, InfluxDB}
 
-// 0 means "no port": DynamoDB (AWS endpoint unless host is set).
-var defaultPorts = map[string]int{Postgres: 5432, MySQL: 3306, MariaDB: 3306, Redshift: 5439, Greenplum: 5432, Vertica: 5433, SingleStore: 3306, Cockroach: 26257, ClickHouse: 9000, Cassandra: 9042, Redis: 6379, Mongo: 27017, MSSQL: 1433, Oracle: 1521}
+// 0 means "no port": DynamoDB and Athena (AWS endpoint unless host is set), and the hosted engines behind https.
+var defaultPorts = map[string]int{Postgres: 5432, MySQL: 3306, MariaDB: 3306, Redshift: 5439, Greenplum: 5432, Vertica: 5433, SingleStore: 3306, Cockroach: 26257, ClickHouse: 9000, Cassandra: 9042, Redis: 6379, Mongo: 27017, MSSQL: 1433, Oracle: 1521, LibSQL: 8080, Elastic: 9200, InfluxDB: 8086}
 
 // FileBased engines open a local file named by Connection.Database; they have no host, login or SSH tunnel.
 func FileBased(driver string) bool { return driver == SQLite || driver == DuckDB }
+
+// HTTPEndpoint engines take a host field that may carry its scheme ("http://localhost:8000").
+func HTTPEndpoint(driver string) bool {
+	switch driver {
+	case DynamoDB, LibSQL, Turso, Athena, Elastic, InfluxDB:
+		return true
+	}
+	return false
+}
 
 func DefaultPort(driver string) int { return defaultPorts[driver] }
 
@@ -157,7 +170,7 @@ func (c Connection) Validate() error {
 			}
 		}
 	}
-	if c.Driver == DynamoDB {
+	if HTTPEndpoint(c.Driver) {
 		if _, _, _, err := SplitEndpointHost(c.Host); err != nil {
 			return fmt.Errorf("connection %q: host: %w", c.Name, err)
 		}
@@ -165,7 +178,7 @@ func (c Connection) Validate() error {
 	return nil
 }
 
-// SplitEndpointHost reads the host field of an engine that talks HTTP (DynamoDB): a bare host
+// SplitEndpointHost reads the host field of an engine that talks HTTP (see HTTPEndpoint): a bare host
 // ("localhost", "localhost:8000", "[::1]:8000") or one with a scheme ("http://localhost:8000",
 // optionally ending in "/"). The scheme is returned when present ("" otherwise) and then wins over the
 // scheme options; the port is "" unless the host carried one. Anything else (another scheme, a path,
@@ -446,6 +459,7 @@ var urlSchemes = map[string]string{
 	"redis": Redis, "rediss": Redis, "mongodb": Mongo,
 	"sqlite": SQLite, "sqlite3": SQLite, "duckdb": DuckDB,
 	"mssql": MSSQL, "sqlserver": MSSQL, "oracle": Oracle, "snowflake": Snowflake, "bigquery": BigQuery,
+	"libsql": LibSQL, "turso": Turso, "d1": D1, "athena": Athena, "elasticsearch": Elastic, "opensearch": Elastic, "influxdb": InfluxDB,
 }
 
 // SSLModes are the values of Connection.SSLMode.
@@ -498,7 +512,7 @@ func sslFromQuery(driver string, q url.Values) (string, []string, error) {
 			m, err := flag("secure")
 			return m, []string{"secure"}, err
 		}
-	case Mongo:
+	case Mongo, LibSQL:
 		for _, k := range []string{"tls", "ssl"} {
 			if q.Get(k) != "" {
 				m, err := flag(k)
@@ -551,7 +565,7 @@ func ParseURL(raw string) (Connection, error) {
 	c.Name = q.Get("name")
 	c.Tag = q.Get("env")
 	mode, consumed, err := sslFromQuery(driver, q)
-	if s := strings.ToLower(q.Get("endpoint_scheme")); driver == DynamoDB && (s == "http" || s == "https") { // FormatURL's DynamoDB endpoint
+	if s := strings.ToLower(q.Get("endpoint_scheme")); HTTPEndpoint(driver) && (s == "http" || s == "https") { // FormatURL's HTTP endpoint
 		c.Host, c.Port = s+"://"+u.Host, 0
 		consumed = append(consumed, "endpoint_scheme")
 	}
@@ -570,6 +584,10 @@ func ParseURL(raw string) (Connection, error) {
 	}
 	if q.Get("password") == PasswordAsk {
 		c.Password = PasswordAsk
+	}
+	consumed = append(consumed, c.takeToken(q)...)
+	if h := strings.ToLower(c.Host); driver == LibSQL && strings.HasSuffix(h, ".turso.io") { // Turso prints its URLs as libsql://
+		c.Driver = Turso
 	}
 	if viaSSH {
 		if FileBased(driver) || q.Get("ssh_host") == "" {
@@ -625,6 +643,33 @@ func ParseURL(raw string) (Connection, error) {
 	return c, c.Validate()
 }
 
+// takeToken moves a token written as a URL option (libsql://host?authToken=...) to the password, where it is handled as
+// a secret; Options are saved in plain text. It returns the options it took.
+func (c *Connection) takeToken(q url.Values) (taken []string) {
+	names := []string{"authtoken", "auth_token", "token", "access_token", "api_key", "apikey"}
+	switch c.Driver {
+	case LibSQL, Turso, D1, Elastic, InfluxDB:
+	case Athena:
+		names = []string{"session_token"}
+	default:
+		return nil
+	}
+	for k, v := range q {
+		if !slices.Contains(names, strings.ToLower(k)) {
+			continue
+		}
+		taken = append(taken, k)
+		switch {
+		case v[0] == "":
+		case c.Driver == Athena:
+			c.Password += ":" + v[0] // the driver reads "secret key:session token"
+		case c.Password == "":
+			c.Password = v[0]
+		}
+	}
+	return taken
+}
+
 // FormatURL is the inverse of ParseURL ("Copy as URL"); it includes the password.
 func (c Connection) FormatURL() string {
 	scheme := c.Driver
@@ -632,8 +677,8 @@ func (c Connection) FormatURL() string {
 		scheme = "postgresql"
 	}
 	host, endpoint := c.Host, ""
-	if s, h, p, err := SplitEndpointHost(c.Host); c.Driver == DynamoDB && err == nil && s != "" {
-		// a DynamoDB endpoint carries its scheme: the URL holds host:port and ?endpoint_scheme=, which ParseURL puts back together
+	if s, h, p, err := SplitEndpointHost(c.Host); HTTPEndpoint(c.Driver) && err == nil && s != "" {
+		// an HTTP endpoint carries its scheme: the URL holds host:port and ?endpoint_scheme=, which ParseURL puts back together
 		endpoint, host = s, h
 		if p != "" && c.Port == 0 {
 			host = net.JoinHostPort(h, p)
@@ -653,6 +698,8 @@ func (c Connection) FormatURL() string {
 		if c.Password == "" {
 			u.User = url.User(c.User)
 		}
+	} else if c.Password != "" { // a token without a user name
+		u.User = url.UserPassword("", c.Password)
 	}
 	q := url.Values{}
 	for k, v := range c.Options {

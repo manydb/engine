@@ -60,6 +60,13 @@ func match(pattern, name string) bool {
 // of a free statement): then the column name alone decides, whatever table a rule names. Hiding too much is
 // the safe side.
 func hides(rules []Rule, schema, table, column string, known bool) bool {
+	if i := strings.IndexByte(column, '.'); i > 0 { // Elasticsearch names a nested field user.email: a rule on either part hides it
+		for _, part := range strings.Split(column, ".") {
+			if part != "" && hides(rules, schema, table, part, known) {
+				return true
+			}
+		}
+	}
 	for _, r := range rules {
 		if !match(r.Column, column) {
 			continue
@@ -90,6 +97,15 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known bool) 
 		for _, i := range cols {
 			if i < len(r) && r[i] != nil {
 				r[i] = Masked
+			}
+		}
+	}
+	if len(res.Docs) > 0 { // a nested document sits in its cell as JSON text
+		for _, r := range res.Rows {
+			for i, v := range r {
+				if t, ok := v.(string); ok && t != "" && (t[0] == '{' || t[0] == '[') {
+					r[i] = maskDoc(rules, t, schema, table, known)
+				}
 			}
 		}
 	}

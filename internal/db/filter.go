@@ -46,6 +46,9 @@ func Operators(dialect string) []string {
 	if dialect == "cql" { // CQL has no <>, NOT IN, IS NULL, BETWEEN or substring matching (LIKE needs a SASI index)
 		return []string{"=", "<", ">", "<=", ">=", "IN", "LIKE"}
 	}
+	if dialect == "influxql" { // no NULL test, no LIKE; substring tests are regular expressions
+		return []string{"=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "BETWEEN", "Contains", "Not contains", "Has prefix", "Has suffix"}
+	}
 	ops := []string{"=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "IS NULL", "IS NOT NULL", "BETWEEN", "NOT BETWEEN", "LIKE"}
 	if d, ok := DialectFor(dialect); ok && d.ILike {
 		ops = append(ops, "ILIKE")
@@ -132,6 +135,25 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			}
 			continue
 		}
+		if d.Cond != nil {
+			names := []string{f.Column}
+			if f.Column == AnyColumn {
+				names = cols
+			}
+			var ors []string
+			for _, c := range names {
+				s, err := d.Cond(c, f)
+				if err != nil {
+					return "", nil, err
+				}
+				ors = append(ors, s)
+			}
+			if len(ors) == 0 {
+				return "", nil, fmt.Errorf("filter on any column needs the column list")
+			}
+			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
+			continue
+		}
 		cond := func(col string) (string, error) { return oneCondition(d, col, f, next) }
 		if isLikeOp(f.Op) && d.LikeCast && f.Column != AnyColumn {
 			quoted := d.Quote(f.Column)
@@ -189,6 +211,9 @@ func isLikeOp(op string) bool {
 	}
 	return false
 }
+
+// ComparesValues says whether an operator compares with values of the column's own type (not a text search or NULL test).
+func ComparesValues(op string) bool { return !isLikeOp(op) && !strings.HasPrefix(op, "IS ") }
 
 func oneCondition(d Dialect, col string, f Filter, next func(any) string) (string, error) {
 	like := "LIKE"

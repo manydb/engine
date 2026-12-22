@@ -36,6 +36,7 @@ var engineName = map[string]string{
 	config.Redshift: "Redshift", config.Greenplum: "Greenplum", config.Vertica: "Vertica", config.SingleStore: "SingleStore",
 	config.Cockroach: "CockroachDB",
 	config.SQLite:    "SQLite", config.DuckDB: "DuckDB", config.MSSQL: "SQL Server", config.Oracle: "Oracle", config.Snowflake: "Snowflake", config.BigQuery: "BigQuery",
+	config.LibSQL: "libSQL", config.Turso: "Turso", config.D1: "Cloudflare D1", config.Athena: "Athena", config.Elastic: "Elasticsearch", config.InfluxDB: "InfluxDB",
 }
 
 var engineArt = map[string][]string{
@@ -114,6 +115,31 @@ var engineArt = map[string][]string{
 		` .(    ) `,
 		`(  D1   )`,
 		` ` + "`" + `-----' `},
+	config.LibSQL: { // a feather in a ring
+		`  .---.  `,
+		` (  /| ) `,
+		` ( /_| ) `,
+		`  '---'  `},
+	config.Turso: { // bull's head
+		` \_   _/ `,
+		`  |o o|  `,
+		`   \_/   `,
+		`   '-'   `},
+	config.Athena: { // temple
+		`   /^\   `,
+		` /_____\ `,
+		`  | | |  `,
+		` ======= `},
+	config.Elastic: { // three layers
+		`  .---.  `,
+		` ( ====  `,
+		` ( ====  `,
+		`  '---'  `},
+	config.InfluxDB: { // a line in a hexagon
+		`  /---\  `,
+		` / /\  \ `,
+		` \/  \// `,
+		`  \---/  `},
 	config.Redis: { // stacked boxes
 		`  .---.  `,
 		` /_____\ `,
@@ -457,6 +483,19 @@ func (w *welcome) importURL() tea.Cmd {
 	return nil
 }
 
+// hostedEngine: the host field starts empty instead of at 127.0.0.1.
+var hostedEngine = map[string]bool{config.Snowflake: true, config.BigQuery: true, config.Turso: true, config.D1: true, config.Athena: true}
+
+// engineNote says what the login fields mean for the engines that use them in their own way.
+var engineNote = map[string]string{
+	config.LibSQL:   "password: the auth token, if the server wants one",
+	config.Turso:    "host: name-org.turso.io, password: the database token",
+	config.D1:       "host: the account id, password: an API token, database: its name or id",
+	config.Athena:   "user/password: AWS access key; options: region=… ;; workgroup=… ;; output_location=s3://…",
+	config.Elastic:  "password without a user: an API key",
+	config.InfluxDB: "password without a user: a token; options: version=3 for InfluxDB 3",
+}
+
 var sslModes = append([]string{""}, config.SSLModes...)
 
 // form opens the create/edit dialog. idx<0 creates a new connection.
@@ -506,6 +545,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "keychain", Label: "Keychain", Kind: fBool, Value: strconv.FormatBool(c.Keychain != ""), Show: server},
 		{Key: "password_cmd", Label: "Password cmd", Kind: fText, Value: c.PasswordCmd, Hint: "optional: a command that prints the password", Show: server},
 		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default"},
+		{Key: "engine_note", Label: "", Kind: fLabel, Value: engineNote[c.Driver], Show: func(v map[string]string) bool { return engineNote[v["driver"]] != "" }},
 		{Kind: fHeading, Value: "Workspace"},
 		{Key: "tag", Label: "Tag", Kind: fChoice, Value: c.Tag, Options: tags},
 		{Key: "color", Label: "Status color", Kind: fText, Value: c.Color, Hint: "optional: #rrggbb or a name such as red"},
@@ -558,6 +598,16 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 				old := fl.edit.Value()
 				if old == "" || v["driver"] != c.Driver && (old == strconv.Itoa(config.DefaultPort(c.Driver)) || isDefaultPort(old)) { // only when the driver really changed
 					fl.edit.Set(portText(config.DefaultPort(v["driver"])))
+				}
+			}
+			if fl.Key == "engine_note" {
+				fl.Value = engineNote[v["driver"]]
+			}
+			if h := v["host"]; fl.Key == "host" && (h == "" || h == "127.0.0.1") { // a hosted engine is not on this machine
+				if hostedEngine[v["driver"]] {
+					fl.edit.Set("")
+				} else {
+					fl.edit.Set("127.0.0.1")
 				}
 			}
 		}

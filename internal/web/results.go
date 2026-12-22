@@ -20,7 +20,7 @@ type tableInfo struct {
 func (ss *session) editableResult(ctx context.Context, run db.Session, stmt string, res *db.Result, out *resultJSON) {
 	sess := ss.o.Sess
 	// a statement that ran on a pinned connection may see temp tables or another database: not editable
-	if !res.HasRows || ss.conn.ReadOnly || run != sess {
+	if !res.HasRows || ss.conn.ReadOnly || run != sess || sess.Caps().NoEdit {
 		return
 	}
 	schema, name, ok := db.EditableSelect(stmt, sess.Caps().Dialect)

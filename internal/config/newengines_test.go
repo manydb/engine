@@ -24,6 +24,17 @@ func TestURLsOfTheNewEngines(t *testing.T) {
 		{"snowflake://me:tok@myorg-acct/DB1?warehouse=WH&role=R", Snowflake, "myorg-acct", "DB1", "me", "tok", 0},
 		{"bigquery:///my-project?dataset=main&location=EU", BigQuery, "", "my-project", "", "", 0},
 		{"bigquery://127.0.0.1:9050/proj", BigQuery, "127.0.0.1", "proj", "", "", 9050},
+		{"libsql://:tok@db.example.com/", LibSQL, "db.example.com", "", "", "tok", 8080},
+		{"libsql://127.0.0.1:9000/?tls=0", LibSQL, "127.0.0.1", "", "", "", 9000},
+		{"libsql://shop-acme.turso.io?authToken=ey.J0.x", Turso, "shop-acme.turso.io", "", "", "ey.J0.x", 0},
+		{"turso://:ey.J0.x@shop-acme.turso.io", Turso, "shop-acme.turso.io", "", "", "ey.J0.x", 0},
+		{"d1://:tok@0123456789abcdef0123456789abcdef/shop", D1, "0123456789abcdef0123456789abcdef", "shop", "", "tok", 0},
+		{"athena://AKIA1:se%2Fcret@/sales?region=eu-west-1&workgroup=primary", Athena, "", "sales", "AKIA1", "se/cret", 0},
+		{"athena://AKIA1:secret@/sales?region=eu-west-1&session_token=FwoG", Athena, "", "sales", "AKIA1", "secret:FwoG", 0},
+		{"elasticsearch://elastic:pw@es:9201/", Elastic, "es", "", "elastic", "pw", 9201},
+		{"opensearch://es/", Elastic, "es", "", "", "", 9200},
+		{"elasticsearch://es.example.com:443/?endpoint_scheme=https&api_key=aWQ6a2V5", Elastic, "https://es.example.com:443", "", "", "aWQ6a2V5", 9200},
+		{"influxdb://u:p@metrics/telegraf", InfluxDB, "metrics", "telegraf", "u", "p", 8086},
 	} {
 		got, err := ParseURL(c.url)
 		if err != nil {
@@ -45,6 +56,12 @@ func TestURLsOfTheNewEngines(t *testing.T) {
 	if sf.Options["warehouse"] != "WH" || sf.Options["role"] != "R" {
 		t.Errorf("driver options are kept: %v", sf.Options)
 	}
+	for _, u := range []string{"libsql://h?authToken=s3cret", "d1://acc/db?api_key=s3cret", "influxdb://h/db?token=s3cret", "athena://a:b@/db?session_token=s3cret"} {
+		c, err := ParseURL(u)
+		if err != nil || !strings.HasSuffix(c.Password, "s3cret") || len(c.Options) != 0 {
+			t.Errorf("%s: a token belongs in the password, not in the options: %+v %v", u, c, err)
+		}
+	}
 	if c, _ := ParseURL("sqlite:///var/data/app.db"); c.Name != "app.db" {
 		t.Errorf("a file connection is named after its file: %q", c.Name)
 	}
@@ -58,7 +75,7 @@ func TestURLsOfTheNewEngines(t *testing.T) {
 			t.Errorf("FileBased(%q)", d)
 		}
 	}
-	for _, d := range []string{SQLite, DuckDB, MSSQL, Oracle, Snowflake, BigQuery} {
+	for _, d := range []string{SQLite, DuckDB, MSSQL, Oracle, Snowflake, BigQuery, LibSQL, Turso, D1, Athena, Elastic, InfluxDB} {
 		found := false
 		for _, x := range Drivers {
 			found = found || x == d
@@ -67,7 +84,7 @@ func TestURLsOfTheNewEngines(t *testing.T) {
 			t.Errorf("%s is not in Drivers", d)
 		}
 	}
-	if Drivers[0] != Postgres || Drivers[len(Drivers)-1] != BigQuery {
+	if Drivers[0] != Postgres || Drivers[len(Drivers)-1] != InfluxDB {
 		t.Errorf("the older engines keep their place, the new ones follow: %v", Drivers)
 	}
 }

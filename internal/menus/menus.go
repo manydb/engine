@@ -10,7 +10,7 @@ import "strings"
 // key), else a menu-only id both UIs dispatch on. When is a ';'-separated list of predicates that must
 // all hold: an object kind (table, view, matview, function, procedure, sequence, type, collection, key,
 // schema, database, query, history), "tableish" (table | view | matview), "definition" (view | matview |
-// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field),
+// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field; "!cap:<Name>" when it is off),
 // "marked" (the item is in the sidebar multi-select) or "group" (the item is in a custom group).
 // UI is "" for both, "web" or "tui" when a UI cannot do it (the other UI greys it out and says why in Why).
 type Item struct {
@@ -59,6 +59,10 @@ func (it Item) Holds(env Env) bool {
 			if !env.InGroup {
 				return false
 			}
+		case strings.HasPrefix(p, "!cap:"):
+			if env.Caps[strings.TrimPrefix(p, "!cap:")] {
+				return false
+			}
 		case strings.HasPrefix(p, "cap:"):
 			if !env.Caps[strings.TrimPrefix(p, "cap:")] {
 				return false
@@ -87,23 +91,23 @@ func Filter(list []Item, env Env) []Item {
 var SidebarObject = []Item{
 	{Label: "Open", Action: "open"},
 	{Label: "Open in new tab", Action: "open_new_tab"},
-	{Label: "New table…", Action: "new_table"},
+	{Label: "New table…", Action: "new_table", When: "!cap:NoDesign"},
 	{Label: "Open structure", Action: "show_structure", When: "tableish"},
 	{Label: "Edit definition", Action: "edit_definition", When: "definition"},
 	{Label: "Triggers…", Action: "triggers", When: "table;cap:Triggers"},
 	{Label: "Show DDL", Action: "show_ddl"},
 	{Label: "Copy name", Action: "copy_name"},
 	{Label: "Copy script: CREATE", Action: "script_create"},
-	{Label: "Copy script: DROP", Action: "script_drop"},
-	{Label: "Copy script: TRUNCATE", Action: "script_truncate", When: "table"},
+	{Label: "Copy script: DROP", Action: "script_drop", When: "!cap:NoDrop"},
+	{Label: "Copy script: TRUNCATE", Action: "script_truncate", When: "table;!cap:NoDrop"},
 	{Label: "Copy script: SELECT top 100", Action: "script_select100", When: "table"},
 	{Label: "Export…", Action: "export"},
 	{Label: "Export several tables…", Action: "export_many", When: "tableish"},
-	{Label: "Import into this table…", Action: "import", When: "table"},
-	{Label: "Clone…", Action: "clone", When: "table"},
-	{Label: "Rename…", Action: "rename", When: "table"},
-	{Label: "Truncate…", Action: "truncate", When: "table"},
-	{Label: "Delete…", Action: "delete_item"},
+	{Label: "Import into this table…", Action: "import", When: "table;!cap:NoEdit"},
+	{Label: "Clone…", Action: "clone", When: "table;!cap:NoDesign"},
+	{Label: "Rename…", Action: "rename", When: "table;!cap:NoDesign"},
+	{Label: "Truncate…", Action: "truncate", When: "table;!cap:NoDrop"},
+	{Label: "Delete…", Action: "delete_item", When: "!cap:NoDrop"},
 	{Label: "Pin / unpin", Action: "pin"},
 	{Label: "Mark / unmark", Action: "mark"},
 	{Label: "Add to group…", Action: "group_add"},
@@ -137,12 +141,12 @@ var SidebarHistory = []Item{
 
 // SidebarNew is the sidebar "+" menu.
 var SidebarNew = []Item{
-	{Label: "New table…", Action: "new_table"},
+	{Label: "New table…", Action: "new_table", When: "!cap:NoDesign"},
 	{Label: "New view…", Action: "new_view", When: "cap:Views"},
 	{Label: "New materialized view…", Action: "new_matview", When: "cap:MatViews"},
 	{Label: "New function / procedure…", Action: "new_function", When: "cap:Functions"},
 	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas"},
-	{Label: "New database…", Action: "new_database"},
+	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases"},
 	{Label: "New item group…", Action: "new_group"},
 }
 
@@ -151,35 +155,35 @@ var Database = []Item{
 	{Label: "Open in current tab", Action: "open"},
 	{Label: "Open in new workspace", Action: "open_workspace"},
 	{Label: "Copy database name", Action: "copy_name"},
-	{Label: "New database…", Action: "new_database"},
+	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases"},
 	{Label: "Rename…", Action: "rename", When: "cap:RenameDB"},
-	{Label: "Drop…", Action: "drop"},
+	{Label: "Drop…", Action: "drop", When: "!cap:NoDatabases"},
 }
 
 // Grid is the data tab's cell / row menu.
 var Grid = []Item{
 	{Label: "Quick look", Action: "quick_look"},
-	{Label: "Set value…", Action: "set_value"},
-	{Label: "Add row", Action: "add_row"},
-	{Label: "Duplicate rows", Action: "duplicate_rows"},
-	{Label: "Delete rows", Action: "delete_rows"},
+	{Label: "Set value…", Action: "set_value", When: "!cap:NoEdit"},
+	{Label: "Add row", Action: "add_row", When: "!cap:NoEdit"},
+	{Label: "Duplicate rows", Action: "duplicate_rows", When: "!cap:NoEdit"},
+	{Label: "Delete rows", Action: "delete_rows", When: "!cap:NoEdit"},
 	{Label: "Copy rows", Action: "copy_rows"},
 	{Label: "Copy rows as…", Action: "copy_rows_as"},
 	{Label: "Copy selected cells", Action: "copy_cells"},
 	{Label: "Copy selected cells as…", Action: "copy_cells_as"},
 	{Label: "Copy all column values", Action: "copy_column"},
-	{Label: "Paste rows", Action: "paste_rows"},
-	{Label: "Paste into selected cells", Action: "paste_cells"},
+	{Label: "Paste rows", Action: "paste_rows", When: "!cap:NoEdit"},
+	{Label: "Paste into selected cells", Action: "paste_cells", When: "!cap:NoEdit"},
 	{Label: "Quick filter on this cell", Action: "quick_filter"},
 	{Label: "Open the row a foreign key points to", Action: "follow_fk"},
 	{Label: "Hide this column", Action: "hide_column"},
 	{Label: "Show all columns", Action: "show_all_columns"},
 	{Label: "Sort by several columns…", Action: "sort_columns"},
-	{Label: "Bulk update…", Action: "bulk_update"},
+	{Label: "Bulk update…", Action: "bulk_update", When: "!cap:NoEdit;!cap:NoBulkUpdate"},
 	{Label: "Row limit and offset…", Action: "page_settings"},
 	{Label: "Count rows exactly", Action: "count_exact"},
 	{Label: "Export…", Action: "export"},
-	{Label: "Import…", Action: "import"},
+	{Label: "Import…", Action: "import", When: "!cap:NoEdit"},
 }
 
 // Result is the query result's cell / row menu.
