@@ -28,7 +28,48 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 		return nil, err
 	}
 	c.dirty, c.pinned = true, true // SET / temp tables must not leak into the pool: reset on return
+	if db.IsForScript(ctx) {
+		return s.script(ctx, p, c)
+	}
 	return &pinned{session: s, p: p, c: c}, nil
+}
+
+// script is the connection of a dump (see db.ForScript). What the dump sets, such as its search_path, holds for all
+// of its batches and ends with it.
+type script struct {
+	*session
+	parent *session
+}
+
+func (s *session) script(ctx context.Context, p *pool, c *conn) (db.Session, error) {
+	if c.reused && c.Ping(ctx) != nil { // the server closed it while it was idle
+		c.bad = true
+		p.put(c)
+		var err error
+		if c, err = p.get(ctx); err != nil {
+			return nil, err
+		}
+		c.dirty, c.pinned = true, true
+	}
+	if err := p.syncPath(ctx, c); err != nil { // only here: from now on the dump decides
+		c.pinned = false
+		p.put(c)
+		return nil, err
+	}
+	return script{&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, pool: p, held: c, dbName: p.name, schema: s.CurrentSchema(), version: s.version, cols: map[string][]string{}}, s}, nil
+}
+
+// InTx is whether the dump left a transaction open: a batch that cannot run in one of ours does not end the dump's.
+func (s script) InTx() bool { return s.held.PgConn().TxStatus() != 'I' }
+
+func (s script) Close() error {
+	s.held.pinned = false
+	s.held.bad = s.held.bad || s.pool.resetSQL == "" // Vertica cannot undo what the dump set
+	s.pool.put(s.held)
+	s.parent.colMu.Lock()
+	s.parent.cols = map[string][]string{} // the dump may have changed the tables
+	s.parent.colMu.Unlock()
+	return nil
 }
 
 func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {

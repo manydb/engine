@@ -42,7 +42,7 @@ func TxVerb(dialect, stmt string) int {
 		}
 	case "BEGIN":
 		switch next {
-		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT":
+		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT", "DEFERRED", "IMMEDIATE", "EXCLUSIVE": // the last three are SQLite's
 			return 1
 		}
 	case "START":

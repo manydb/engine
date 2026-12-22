@@ -4,7 +4,7 @@ import "testing"
 
 func TestTxVerb(t *testing.T) {
 	for stmt, want := range map[string]int{
-		"begin;": 1, "BEGIN": 1, "  begin transaction isolation level serializable": 1, "start transaction read only": 1,
+		"begin;": 1, "BEGIN IMMEDIATE": 1, "begin exclusive transaction": 1, "BEGIN DEFERRED": 1, "BEGIN": 1, "  begin transaction isolation level serializable": 1, "start transaction read only": 1,
 		"BEGIN WORK": 1, "-- note\nbegin": 1, "begin tran": 1,
 		"commit": -1, "COMMIT;": -1, "end": -1, "rollback": -1, "ROLLBACK WORK": -1, "abort": -1, "commit and chain": -1,
 		"rollback to savepoint a": 0, "begin\n  select 1;\nend": 0, "select 'begin'": 0, "update t set a = 1": 0, "": 0,

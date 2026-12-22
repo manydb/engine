@@ -440,10 +440,14 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		fileTx := o.Source == "sql" && db.InTx(ap, false) // the file's own BEGIN spans batches
 		if err := ap.Apply(ctx, stmts); err != nil {
+			if fileTx = fileTx || o.Source == "sql" && db.InTx(ap, false); fileTx {
+				err = fmt.Errorf("%w (what ran since the file's own BEGIN was rolled back, what was before it stays)", err)
+			}
 			if rows > 0 {
 				err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
-				if p.Rows > 0 && !inTx {
+				if p.Rows > 0 && !inTx && !fileTx {
 					err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, p.Rows)
 				}
 			}
@@ -459,7 +463,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 
 	if o.Source == "sql" {
 		// a dump's settings (SET foreign_key_checks = 0) must hold for all of its batches and for no other tab
-		if pn, ok := sess.(db.Pinner); ok && dialect == "mysql" {
+		if pn, ok := sess.(db.Pinner); ok && (dialect == "mysql" || dialect == "postgres" || dialect == "sqlite") {
 			pin, err := pn.Pin(db.ForScript(ctx))
 			if err != nil {
 				return err
@@ -481,7 +485,12 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			return err
 		}
 		if len(stmts) > 0 {
-			return step(stmts, len(stmts))
+			if err := step(stmts, len(stmts)); err != nil {
+				return err
+			}
+		}
+		if db.InTx(ap, false) {
+			return errors.New("the file has a BEGIN and no COMMIT: what ran since that BEGIN was rolled back")
 		}
 		return nil
 	}

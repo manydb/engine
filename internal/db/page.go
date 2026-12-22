@@ -15,7 +15,8 @@ type Pinner interface {
 type scriptKey struct{}
 
 // ForScript asks Pin for a connection that runs a whole script, such as a SQL dump, and not the statements of a user
-// who may have a transaction open there: Apply then takes structure changes too, and commits each batch.
+// who may have a transaction open there: Apply then takes structure changes too, and commits
+// each batch, unless the script opened a transaction itself that spans batches (SQLite).
 func ForScript(ctx context.Context) context.Context { return context.WithValue(ctx, scriptKey{}, true) }
 
 // IsForScript is for the drivers' Pin.

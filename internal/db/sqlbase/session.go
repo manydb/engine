@@ -517,7 +517,11 @@ func (s pinSession) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}, nil
+	p := &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}
+	if sb, ok := b.(*SQLBackend); ok && sb.script != nil {
+		return scriptSession{p, sb}, nil
+	}
+	return p, nil
 }
 
 // Base unwraps the *Session of a session this package opened (nil for any other).
