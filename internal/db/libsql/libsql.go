@@ -5,6 +5,7 @@
 // Each request opens and closes its own stream. A set of grid edits goes out as one batch that begins, runs and
 // commits (or rolls back) on the server, so it is atomic. A transaction is not held open between requests: the server
 // drops an idle stream after a few seconds and rolls it back, which would lose a user's work without a word.
+// shortcut: so BEGIN is refused in the editor; upgrade: keep the stream open with a heartbeat and offer db.Pinner.
 package libsql
 
 import (
@@ -41,6 +42,7 @@ func (d drv) Name() string { return d.name }
 
 func engineFor(label string) *sqlbase.Engine {
 	e := sqlite.Engine(label)
+	e.AsStored = nil // the values come as they are stored: nothing here parses a date
 	objects := e.Objects
 	e.Objects = func(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
 		all, err := objects(ctx, s, schema)

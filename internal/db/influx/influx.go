@@ -599,6 +599,7 @@ const maxCounted = 100000
 
 // Count: COUNT counts the values of a field, not points. With one field that is the number of points; with more the
 // points are read to be counted, up to a limit.
+// shortcut: past maxCounted points the count is an error, not a guess; upgrade: read the times in chunks and count them.
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
 	if estimate && len(q.Filters.Active()) == 0 {
 		return db.Count{}, errors.New("InfluxDB has no estimate of the number of points")

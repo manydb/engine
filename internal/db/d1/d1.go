@@ -33,6 +33,7 @@ func (drv) Name() string { return config.D1 }
 
 var engine = func() *sqlbase.Engine {
 	e := sqlite.Engine("Cloudflare D1")
+	e.AsStored = nil // the values come as they are stored: nothing here parses a date
 	e.Caps.Transactions = false
 	e.Sparse = true // a SELECT without rows may come back without its columns
 	e.Databases, e.Use = databases, use

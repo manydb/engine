@@ -132,6 +132,7 @@ func value(f field, v any) (json.RawMessage, error) {
 		s = db.FormatValue(v)
 	}
 	t := strings.TrimSpace(s)
+	// shortcut: a text that is a JSON array itself cannot be typed into a cell, it becomes a list; a raw request can write it.
 	if strings.HasPrefix(t, "[") && json.Valid([]byte(t)) {
 		return json.RawMessage(t), nil
 	}
