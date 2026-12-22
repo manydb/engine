@@ -33,11 +33,15 @@ const (
 )
 
 // readOnlyBegin starts a server-enforced read-only transaction, for the dialects that have one.
-var readOnlyBegin = map[string]string{"postgres": "BEGIN READ ONLY", "mysql": "START TRANSACTION READ ONLY", "mariadb": "START TRANSACTION READ ONLY"}
+var readOnlyBegin = map[string]string{"postgres": "BEGIN READ ONLY", "mysql": "START TRANSACTION READ ONLY", "mariadb": "START TRANSACTION READ ONLY",
+	"sqlite": "PRAGMA query_only = ON"}
 
-// serverReadOnly are the dialects whose driver refuses writes on a read_only connection at the server. Others
+// readOnlyEnd undoes readOnlyBegin where that is not ROLLBACK: SQLite's switch belongs to the connection.
+var readOnlyEnd = map[string]string{"sqlite": "PRAGMA query_only = OFF"}
+
+// serverReadOnly are the dialects whose driver refuses writes on a read_only connection at the server (SQLite opens the file read-only). Others
 // (ClickHouse, ...) only have a keyword filter, which cannot stop file()/url() table functions.
-var serverReadOnly = map[string]bool{"postgres": true, "mysql": true, "mariadb": true}
+var serverReadOnly = map[string]bool{"postgres": true, "mysql": true, "mariadb": true, "sqlite": true}
 
 type Entry struct {
 	Time       time.Time
