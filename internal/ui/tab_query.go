@@ -129,8 +129,6 @@ func (t *queryTab) Context() string {
 
 var noticeRe = regexp.MustCompile(`^(NOTICE|WARNING|INFO|LOG|DEBUG\d?): `)
 
-var refRe = regexp.MustCompile(`(?i)\b(?:from|join|update|into|table)\s+((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)`)
-
 func (t *queryTab) complete(prefix string) []Candidate {
 	var all []Candidate
 	qual := ""
@@ -178,8 +176,8 @@ func (t *queryTab) complete(prefix string) []Candidate {
 			all[len(all)-1].Insert = o.Schema + "." + o.Name
 		}
 	}
-	for _, m := range refRe.FindAllStringSubmatch(t.ed.Text(), -1) {
-		for _, c := range t.cols[refKey(m[1])] {
+	for _, r := range tableRefs(t.ed.Text()) {
+		for _, c := range t.cols[r.key] {
 			add(c, "column")
 		}
 	}
@@ -243,8 +241,8 @@ func (t *queryTab) prefetch() tea.Cmd {
 		}))
 	}
 	cur := t.ws.sess.CurrentSchema()
-	for _, m := range refRe.FindAllStringSubmatch(text, -1) {
-		key := refKey(m[1])
+	for _, tr := range tableRefs(text) {
+		key := tr.key
 		schema, short := splitRefKey(key)
 		if _, ok := t.cols[key]; ok || t.loading[key] || len(cmds) >= 3 {
 			continue

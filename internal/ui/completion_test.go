@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"strings"
 	"testing"
 )
@@ -19,6 +20,35 @@ func TestM5AliasAwareComplete(t *testing.T) {
 	got := q.complete("c.na")
 	if len(got) == 0 || got[0].Text != "name" {
 		t.Fatalf("complete %+v", got)
+	}
+}
+
+// #12: every table of a comma-separated FROM resolves, not only the first.
+func TestAliasesInCommaSeparatedFrom(t *testing.T) {
+	for sql, want := range map[string]map[string]string{
+		"select * from customers c, orders o where c.id = o.cid":           {"c": "customers", "o": "orders"},
+		"select * from customers, app.orders as o, \"Items\" i order by 1": {"o": "app.orders", "i": "items"},
+		"select * from (select a, b from inner_t t) s, orders o":           {"t": "inner_t", "o": "orders"},
+		"select * from a x join b y on x.id = y.id, c z where 1 in (1, 2)": {"x": "a", "y": "b", "z": "c"},
+		"select * from a x /* , no n */, b y -- , no m":                    {"x": "a", "y": "b"},
+		"update a x, b y set x.n = 1, y.m = 2":                             {"x": "a", "y": "b"},
+		"select extract(year from d), n from t x":                          {"x": "t"},
+		"insert into a select p, q from b y":                               {"y": "b"},
+		"select * from a x, ":                                              {"x": "a"},
+	} {
+		if got := aliasesIn(sql); !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", sql, got, want)
+		}
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	q.ed.SetText("select o. from customers c, orders o")
+	h.pump(q.prefetch()) // the second table's columns are loaded too
+	q.ed.move(0, 9, false)
+	if got := q.complete("o."); len(got) == 0 || got[0].Kind != "column" {
+		t.Fatalf("no columns for the second table's alias: %+v", got)
 	}
 }
 
