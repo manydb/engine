@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"regexp"
@@ -350,6 +351,10 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 			c := r.conn
 			w.a.push(&confirmDlg{title: "Copy the URL with the password to the clipboard?", lines: []string{"Clipboard managers and synced clipboards keep what is copied."}, yes: "Copy", danger: true,
 				onYes: func() tea.Cmd {
+					c, err := c.WithSecrets(context.Background())
+					if err != nil {
+						return w.a.fail(err)
+					}
 					return tea.Batch(setClip(c.FormatURL()), w.a.say("copied %s with its password", c.Name))
 				}})
 		}
@@ -482,6 +487,10 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 	server := func(v map[string]string) bool { return !config.FileBased(v["driver"]) } // file engines: only Database (the path)
 	showSSH := func(v map[string]string) bool { return server(v) && v["ssh"] == "true" }
 	showSSL := func(v map[string]string) bool { return v["ssl_mode"] != "" && v["ssl_mode"] != "disable" }
+	pwHint := ""
+	if c.Keychain != "" {
+		pwHint = "in the keychain; type to replace it"
+	}
 	title := "New connection"
 	if idx >= 0 {
 		title = "Edit connection"
@@ -493,7 +502,8 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "host", Label: "Host", Kind: fText, Value: orDefault(c.Host, "127.0.0.1"), Show: server},
 		{Key: "port", Label: "Port", Kind: fText, Value: port, Show: server},
 		{Key: "user", Label: "User", Kind: fText, Value: c.User, Hint: "the database login", Show: server},
-		{Key: "password", Label: "Password", Kind: fSecret, Value: c.Password, Show: server},
+		{Key: "password", Label: "Password", Kind: fSecret, Value: c.Password, Hint: pwHint, Show: server},
+		{Key: "keychain", Label: "Keychain", Kind: fBool, Value: strconv.FormatBool(c.Keychain != ""), Show: server},
 		{Key: "password_cmd", Label: "Password cmd", Kind: fText, Value: c.PasswordCmd, Hint: "optional: a command that prints the password", Show: server},
 		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default"},
 		{Kind: fHeading, Value: "Workspace"},
@@ -617,7 +627,13 @@ func (w *welcome) build(v map[string]string, idx int) (config.Connection, error)
 	if idx >= 0 && idx < len(w.a.d.Conns) {
 		old = w.a.d.Conns[idx]
 		c.DriverVersion, c.LazyLoad = old.DriverVersion, old.LazyLoad
+		c.Keychain = old.Keychain
 		c.Tools, c.Source = old.Tools, old.Source // Options come from the form's options text alone: a deleted option stays deleted
+	}
+	if v["keychain"] != "true" {
+		c.Keychain = ""
+	} else if c.Keychain == "" {
+		c.Keychain = config.KeychainNew
 	}
 	if p := strings.TrimSpace(v["port"]); p != "" {
 		n, err := strconv.Atoi(p)
@@ -674,7 +690,7 @@ func (w *welcome) build(v map[string]string, idx int) (config.Connection, error)
 		}
 	}
 	if config.FileBased(c.Driver) { // hidden fields must not carry stale values from another driver
-		c.Host, c.Port, c.User, c.Password, c.PasswordCmd, c.SSH = "", 0, "", "", "", nil
+		c.Host, c.Port, c.User, c.Password, c.PasswordCmd, c.Keychain, c.SSH = "", 0, "", "", "", "", nil
 	}
 	return c, nil
 }
@@ -707,11 +723,18 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	}
 	old := slices.Clone(w.a.d.Conns)
 	if idx >= 0 {
+		if err := config.LeavesKeychain(old[idx], c); err != nil {
+			return w.a.fail(err)
+		}
 		w.a.d.Conns[idx] = c
 	} else {
 		w.a.d.Conns = append(w.a.d.Conns, c)
 	}
-	if err := w.a.saveConns(); err != nil {
+	err = config.StashSecrets(w.a.d.Conns)
+	if err == nil {
+		err = w.a.saveConns()
+	}
+	if err != nil {
 		w.a.d.Conns = old // not on disk: the list must not show it either
 		return w.a.fail(err)
 	}

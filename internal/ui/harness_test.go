@@ -52,6 +52,9 @@ func setField(t *testing.T, h *harness, key, val string) {
 	for _, fl := range f.fields {
 		if fl.Key == key {
 			fl.edit = newLine(val)
+			if fl.Kind == fBool {
+				fl.Value = val
+			}
 			return
 		}
 	}
