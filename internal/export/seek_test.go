@@ -187,3 +187,28 @@ func TestTableSeekAtExactPageBoundaryAndEmpty(t *testing.T) {
 		t.Errorf("empty table exported as %q", got)
 	}
 }
+
+// shared marks the key as one that rows can share, as the ClickHouse sorting key is.
+type shared struct{ *spy }
+
+func (s shared) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	cols, err := s.spy.Columns(ctx, ref)
+	for i := range cols {
+		cols[i].PK, cols[i].KeyNotUnique = i == 0, i == 0
+	}
+	return cols, err
+}
+
+// #63: walking by a key that repeats skipped the rest of a key's rows at every page boundary.
+func TestTableExportsEveryRowOfASharedKey(t *testing.T) {
+	s := seekDB(t, "CREATE TABLE k (g INTEGER, n INTEGER)", fill+"INSERT INTO k SELECT i / 1500, i FROM c")
+	var b bytes.Buffer
+	if err := Table(context.Background(), shared{s}, db.ObjRef{Name: "k"}, db.FilterSet{}, Options{Format: "csv", NoHeader: true}, &b, nil); err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for i := 1; i <= 3500; i++ {
+		want = append(want, fmt.Sprintf("%d,%d", i/1500, i))
+	}
+	wantSeq(t, strings.Split(strings.TrimSpace(b.String()), "\n"), want)
+}
