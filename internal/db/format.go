@@ -1,7 +1,9 @@
 package db
 
 import (
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"time"
 )
 
@@ -37,6 +39,28 @@ func FormatValue(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+var (
+	hexValue   = regexp.MustCompile(`(?i)^\\x([0-9a-f]{2})*$`)
+	binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
+)
+
+// EditedValue is the value to send for an edited cell. A binary cell is shown and edited as \x and hex digits, which
+// only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
+func EditedValue(v, orig any, colType string) any {
+	s, ok := v.(string)
+	if !ok || !hexValue.MatchString(s) {
+		return v
+	}
+	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) {
+		return v
+	}
+	b, err := hex.DecodeString(s[2:])
+	if err != nil {
+		return v
+	}
+	return b
 }
 
 // IsNull reports whether a pending-edit value means SQL NULL.

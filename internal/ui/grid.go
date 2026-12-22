@@ -534,7 +534,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: r.Cur[c]})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: db.EditedValue(r.Cur[c], nil, g.Cols[c].Type)})
 				}
 			}
 			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set})
@@ -544,7 +544,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: r.Cur[c]})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: db.EditedValue(r.Cur[c], r.Orig[c], g.Cols[c].Type)})
 				}
 			}
 			updates = append(updates, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})

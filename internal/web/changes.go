@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -121,16 +122,24 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 	if req.DeleteKeys != nil && len(req.DeleteKeys) != len(req.Deletes) {
 		return nil, bad("deleteKeys must match deletes")
 	}
-	set := func(m map[string]Val) ([]db.KeyVal, error) {
+	types := map[string]string{}
+	for _, col := range c.cols {
+		types[col.Name] = col.Type
+	}
+	set := func(m map[string]Val, orig []any) ([]db.KeyVal, error) { // orig: the row as loaded, nil for a new one
 		for n := range m {
 			if _, ok := idx[n]; !ok {
 				return nil, bad("unknown column %q", n)
 			}
 		}
 		var out []db.KeyVal
-		for _, col := range c.res.Columns { // result order keeps the SQL deterministic
+		for i, col := range c.res.Columns { // result order keeps the SQL deterministic
 			if v, ok := m[col.Name]; ok {
-				out = append(out, db.KeyVal{Col: col.Name, Val: v.V})
+				var old any
+				if orig != nil {
+					old = orig[i]
+				}
+				out = append(out, db.KeyVal{Col: col.Name, Val: db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]))})
 			}
 		}
 		return out, nil
@@ -168,7 +177,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		s, err := set(u.Set)
+		s, err := set(u.Set, c.res.Rows[*u.Row])
 		if err != nil {
 			return nil, err
 		}
@@ -178,7 +187,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		out = append(out, db.Change{Kind: db.Update, ObjRef: c.ref, Key: k, Set: s})
 	}
 	for _, ins := range req.Inserts {
-		s, err := set(ins)
+		s, err := set(ins, nil)
 		if err != nil {
 			return nil, err
 		}
