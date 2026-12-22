@@ -107,7 +107,7 @@ func (w *Workspace) boot(next func() tea.Cmd) tea.Cmd {
 		var out []done
 		for _, s := range stmts {
 			start := time.Now()
-			_, err := sess.Exec(ctx, s, 1)
+			_, err := sess.Exec(guard.Bootstrap(ctx), s, 1)
 			out = append(out, done{s, time.Since(start), err})
 		}
 		return func() tea.Cmd {

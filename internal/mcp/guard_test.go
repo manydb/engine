@@ -57,3 +57,16 @@ func TestAgentSessionsAreMaskedAndAudited(t *testing.T) {
 		t.Error("a server with auditing off wrote to the log")
 	}
 }
+
+// A read_only connection refuses an agent's write whatever its token allows, on engines whose driver has no check.
+func TestAgentCannotWriteOnAReadOnlyConnection(t *testing.T) {
+	fs := &fakeSess{}
+	s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: config.ClickHouse, ReadOnly: true}})
+	s.connect = func(context.Context, config.Connection) (db.Session, func(), error) { return fs, func() {}, nil }
+	tok := &config.MCPToken{Name: "agent", Scope: "full"}
+	call(t, s, tok, "open_connection", map[string]any{"connection": "c"})
+	out, bad := call(t, s, tok, "execute_query", map[string]any{"connection": "c", "sql": "DELETE FROM t WHERE 1"})
+	if !bad || !strings.Contains(out, db.ReadOnlyRefusal) {
+		t.Errorf("the write was not refused: %s", out)
+	}
+}
