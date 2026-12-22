@@ -79,6 +79,8 @@ func TestIsReadOnly(t *testing.T) {
 		{"mysql", "select 'delete' as a", true},
 		{"clickhouse", "SELECT 1", true},
 		{"clickhouse", "ALTER TABLE t DELETE WHERE 1", false},
+		{"clickhouse", "FROM t SELECT a", true},
+		{"clickhouse", "FROM t SELECT a INTO OUTFILE 'x'", false},
 		{"postgres", "", true},
 		{"postgres", "DROP TABLE t", false},
 		{"redis", "get foo", true},
@@ -302,6 +304,7 @@ func TestSplitFollowsServerLexing(t *testing.T) {
 		// ... but MySQL comments do not nest, so DROP is real code there
 		{"mysql", `/* a /* b */ SELECT 1; SELECT 2 */`, []string{`/* a /* b */ SELECT 1`, `SELECT 2 */`}},
 		{"clickhouse", "SELECT 1 # ; DROP TABLE x\n; SELECT 2", []string{"SELECT 1 # ; DROP TABLE x", "SELECT 2"}},
+		{"clickhouse", "SELECT $x$it's; a$x$; SELECT 2", []string{"SELECT $x$it's; a$x$", "SELECT 2"}},
 	} {
 		var got []string
 		for _, s := range Split(c.d, c.in) {

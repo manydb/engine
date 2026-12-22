@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"reflect"
@@ -180,7 +181,8 @@ type session struct {
 	conn     chdriver.Conn
 	cur      string
 	colCache map[string][]string
-	rowCols  map[string][]rowCol // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
+	rowCols  map[string][]rowCol          // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
+	states   map[string]map[string]string // per table: its columns that are read with an expression (readAs), filled by Columns
 }
 
 var dialect = db.ClickHouse
@@ -298,8 +300,9 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		}
 		out[i] = c
 	}
-	names := []rowCol{}
+	names, states := []rowCol{}, map[string]string{}
 	for i, c := range out {
+		states[c.Name] = readAs(c.Name, c.Type)
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
 			names = append(names, rowCol{c.Name, c.Type})
 		}
@@ -309,6 +312,10 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	if s.rowCols == nil {
 		s.rowCols = map[string][]rowCol{}
 	}
+	if s.states == nil {
+		s.states = map[string]map[string]string{}
+	}
+	s.states[cacheKey] = states
 	s.rowCols[cacheKey] = names
 	s.mu.Unlock()
 	return out, nil
@@ -335,7 +342,7 @@ func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef)
 	case db.ScriptCreate:
 		return s.DDL(ctx, ref)
 	case db.ScriptDrop:
-		return "DROP " + dropWord(ref) + " " + name + ";", nil
+		return "DROP " + s.kindWord(ref) + " " + name + ";", nil
 	case db.ScriptTruncate:
 		return "TRUNCATE TABLE " + name + ";", nil
 	case db.ScriptSelectTop:
@@ -400,6 +407,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	sql = s.finalize(q, sql)
 	start := time.Now()
 	res, err := s.query(ctx, sql, 0, args...)
 	if err != nil {
@@ -407,6 +415,34 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// finalize puts readAs into the select list: one column that the client cannot decode made the whole table unreadable.
+func (s *session) finalize(q db.RowQuery, sql string) string {
+	s.mu.RLock()
+	states, names := s.states[s.dbOf(q.ObjRef)+"."+q.Name], q.Columns
+	if len(names) == 0 {
+		for _, c := range s.rowCols[s.dbOf(q.ObjRef)+"."+q.Name] {
+			names = append(names, c.name)
+		}
+	}
+	s.mu.RUnlock()
+	was, list, found := make([]string, len(names)), make([]string, len(names)), false
+	for i, n := range names {
+		was[i] = dialect.Quote(n)
+		list[i] = was[i]
+		if states[n] != "" {
+			list[i], found = states[n]+" AS "+was[i], true
+		}
+	}
+	if !found {
+		return sql
+	}
+	old := "SELECT *"
+	if len(q.Columns) > 0 {
+		old = "SELECT " + strings.Join(was, ", ")
+	}
+	return "SELECT " + strings.Join(list, ", ") + strings.TrimPrefix(sql, old)
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
@@ -500,6 +536,12 @@ var useRe = regexp.MustCompile("(?is)^" + chWS + "use" + chWS1 + "(?:`([^`]+)`|\
 const chWS = `(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*`
 const chWS1 = `(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)+`
 
+// rowsRe matches the statements that are not reads and still answer rows: what CHECK TABLE found, what KILL stopped.
+var rowsRe = regexp.MustCompile("(?i)^" + chWS + `(check|kill|backup|restore)\b`)
+
+// outfileRe finds SELECT ... INTO OUTFILE 'name'. The server ignores the clause and answers the rows.
+var outfileRe = regexp.MustCompile(`(?is)^` + chWS + `(select|with|from)\b.*\binto` + chWS1 + `outfile` + chWS + `'`)
+
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
@@ -509,11 +551,19 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
 	var res *db.Result
-	if db.IsReadOnly("clickhouse", stmt) {
-		var err error
-		if res, err = s.query(ctx, stmt, limit); err != nil {
+	read := db.IsReadOnly("clickhouse", stmt)
+	if read || rowsRe.MatchString(stmt) {
+		err := s.checkReadable(ctx, stmt)
+		if err != nil {
 			return nil, err
 		}
+		if res, err = s.query(ctx, stmt, limit); !read && errors.Is(err, io.EOF) { // KILL that found nothing ends without a header
+			res = &db.Result{Message: "Nothing to stop"}
+		} else if err != nil {
+			return nil, err
+		}
+	} else if outfileRe.MatchString(stmt) {
+		return nil, errors.New("INTO OUTFILE is a feature of clickhouse-client, nothing was written: run the query without it and export the result")
 	} else {
 		n, err := s.run(ctx, stmt)
 		if err != nil {
@@ -523,6 +573,8 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		if n > 0 {
 			res.Message = fmt.Sprintf("%d rows affected", n)
 		}
+	}
+	if !read {
 		s.invalidate()
 		s.forgetRowCols()
 	}
@@ -735,7 +787,9 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 }
 
 func (s *session) Kill(ctx context.Context, id string) error {
-	if _, err := s.rows(ctx, "KILL QUERY WHERE query_id = ? SYNC", id); err != nil {
+	if _, err := s.rows(ctx, "KILL QUERY WHERE query_id = ? SYNC", id); errors.Is(err, io.EOF) {
+		return errors.New("kill query: it has already ended")
+	} else if err != nil {
 		return fmt.Errorf("kill query: %w", err)
 	}
 	return nil
