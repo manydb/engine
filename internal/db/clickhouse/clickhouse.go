@@ -409,7 +409,11 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	sql = s.finalize(q, sql)
 	start := time.Now()
-	res, err := s.query(ctx, sql, 0, args...)
+	res, err := s.query(ctx, s.pageOrder(ctx, q, sql), 0, args...)
+	var ex *ch.Exception
+	if errors.As(err, &ex) && (ex.Code == codeUnknownIdentifier || ex.Code == codeReadonly) { // an old server, or a user who may not change settings
+		res, err = s.query(ctx, sql, 0, args...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +447,94 @@ func (s *session) finalize(q db.RowQuery, sql string) string {
 		old = "SELECT " + strings.Join(was, ", ")
 	}
 	return "SELECT " + strings.Join(list, ", ") + strings.TrimPrefix(sql, old)
+}
+
+const (
+	codeUnknownIdentifier = 47
+	codeReadonly          = 164
+)
+
+// pageOrder gives the pages of a MergeTree table one order. ClickHouse reads its parts in parallel, so without it the
+// pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted column.
+//
+// The order is that of the sorting key: the server reads the parts in it and stops at the end of the page, and its
+// merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so there the
+// place of the row on disk decides between equal ones. A table without a sorting key is read with one thread, which
+// goes through the parts one after another; an account that may not change settings gets no fixed order there.
+func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) string {
+	if q.Limit <= 0 {
+		return sql
+	}
+	rows, err := s.rows(ctx, "SELECT sorting_key FROM system.tables WHERE database = ? AND name = ? AND engine LIKE '%MergeTree'", s.dbOf(q.ObjRef), q.Name)
+	if err != nil || len(rows) != 1 {
+		return sql
+	}
+	key := str(rows[0][0])
+	tail := dialect.PageTail(q.Limit, q.Offset, true)
+	switch {
+	case len(q.Sort) > 0 || len(q.Key) > 0:
+		order := ", _part, _part_offset"
+		if rest, ok := restOfKey(key, q.Sort); ok && len(q.Key) == 0 {
+			order = rest
+		}
+		return strings.TrimSuffix(sql, tail) + order + tail
+	case key != "":
+		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail
+	}
+	return sql + " SETTINGS max_threads = 1"
+}
+
+// restOfKey is what has to follow a sort by the first columns of the sorting key, all in one direction, to make it a
+// sort by the whole key; ok is false for any other sort.
+func restOfKey(key string, sort []db.Sort) (rest string, ok bool) {
+	parts := splitKey(key)
+	if len(sort) > len(parts) {
+		return "", false
+	}
+	for i, x := range sort {
+		if parts[i] != x.Column && parts[i] != dialect.Quote(x.Column) || x.Desc != sort[0].Desc {
+			return "", false
+		}
+	}
+	for _, p := range parts[len(sort):] {
+		if strings.HasSuffix(p, " DESC") { // servers from 24.10 on: a key of two directions
+			return "", false
+		}
+		if rest += ", " + p; sort[0].Desc {
+			rest += " DESC"
+		}
+	}
+	return rest, true
+}
+
+// splitKey cuts a sorting key at its outer commas: g, toDate(ts), `a,b`.
+func splitKey(key string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case '`', '\'', '"':
+			for q := key[i]; i+1 < len(key) && key[i+1] != q; i++ {
+				if key[i+1] == '\\' {
+					i++
+				}
+			}
+			i++
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(key[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if last := strings.TrimSpace(key[start:]); last != "" {
+		out = append(out, last)
+	}
+	return out
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
