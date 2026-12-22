@@ -37,12 +37,24 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 
 // withPosition adds where in stmt the server found the error ("at line 2, column 15"): PostgreSQL reports a 1-based
 // character offset into sent, which may wrap stmt (a paged SELECT).
+// The server's hint follows on a line of its own. Its DETAIL is left out on purpose: it quotes values of the row, and a
+// masked column must not show in an error.
 func withPosition(err error, sent, stmt string) error {
 	var pe *pgconn.PgError
-	if !errors.As(err, &pe) || pe.Position <= 0 {
+	if !errors.As(err, &pe) {
 		return err
 	}
-	pos := int(pe.Position) - 1
+	if err = atPosition(err, int(pe.Position), sent, stmt); pe.Hint != "" {
+		err = fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
+	}
+	return err
+}
+
+func atPosition(err error, position int, sent, stmt string) error {
+	if position <= 0 {
+		return err
+	}
+	pos := position - 1
 	if i := strings.Index(sent, stmt); i > 0 {
 		pos -= len([]rune(sent[:i]))
 	}
