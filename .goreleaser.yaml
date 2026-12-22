@@ -12,6 +12,7 @@ builds:
     env: [CGO_ENABLED=0]
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    flags: [-trimpath] # no build-machine paths in the binary, as in the Dockerfile
     ldflags: ["-s -w -X main.Version={{.Version}}"]
 
   # The program was called webtuidb before. Installed copies of that name update themselves from an
@@ -23,6 +24,7 @@ builds:
     env: [CGO_ENABLED=0]
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    flags: [-trimpath]
     ldflags: ["-s -w -X main.Version={{.Version}}"]
 
 archives:
