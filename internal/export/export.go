@@ -158,6 +158,9 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 	var rest []db.Sort
 	left := false
 	dialect := sess.Caps().Dialect
+	if dialect == "cql" { // Cassandra reads a table in token order, always the same, and refuses ORDER BY outside one partition
+		return nil, false
+	}
 	for _, c := range cols {
 		typ, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(c.Type), "[]"), "(")
 		typ, _, _ = strings.Cut(typ, "<") // Athena: map<string,int>

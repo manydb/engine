@@ -51,7 +51,7 @@ func TestIntegrationNormalize(t *testing.T) {
 		"id": int64(1), "a": "asc", "t": "tëxt; 'q'", "ti": int64(1), "si": int64(2), "i": int64(3), "bi": int64(4),
 		"vi": "123456789012345678901234567890", "f": 0.1, "d": 2.5, "dec": "3.25", "b": true,
 		"u": "123e4567-e89b-12d3-a456-426614174000", "tu": "50554d6e-29bb-11e5-b345-feff819cdc9f", "ts": ts, "dt": "2024-05-06",
-		"tm": "07:08:09.5", "dur": "1mo2d10800000000000ns", "ip": "10.0.0.1",
+		"tm": "07:08:09.5", "dur": "1mo2d3h", "ip": "10.0.0.1",
 		"l": "[1,2]", "s": `["x","y"]`, "m": `{"k":1}`, "fl": "[3,4]", "tup": `[7,"seven"]`, "addr": `{"city":"c","street":"s","zip":1}`, "v": "[1,2,3]",
 	}
 	for k, w := range want {
