@@ -67,8 +67,8 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// splitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
-func splitList(v string) []string {
+// SplitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
+func SplitList(v string) []string {
 	var out []string
 	var cur strings.Builder
 	var q byte
@@ -108,7 +108,7 @@ func splitList(v string) []string {
 
 var andSep = regexp.MustCompile(`(?i) and `) // not ToUpper+Index: upper-casing can change the byte length
 
-func splitBetween(v string) (string, string, error) {
+func SplitBetween(v string) (string, string, error) {
 	loc := andSep.FindStringIndex(v)
 	if loc == nil {
 		return "", "", fmt.Errorf("BETWEEN needs two values: low AND high")
@@ -238,14 +238,14 @@ func oneCondition(d Dialect, col string, f Filter, next func(any) string) (strin
 	case "IS NULL", "IS NOT NULL":
 		return col + " " + f.Op, nil
 	case "IN", "NOT IN":
-		items := splitList(f.Value)
+		items := SplitList(f.Value)
 		ph := make([]string, len(items))
 		for i, it := range items {
 			ph[i] = next(it)
 		}
 		return col + " " + f.Op + " (" + strings.Join(ph, ", ") + ")", nil
 	case "BETWEEN", "NOT BETWEEN":
-		lo, hi, err := splitBetween(f.Value)
+		lo, hi, err := SplitBetween(f.Value)
 		if err != nil {
 			return "", err
 		}

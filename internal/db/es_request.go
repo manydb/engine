@@ -197,3 +197,6 @@ func esReadOnly(stmt string) bool {
 	}
 	return len(seg) > 1 && (!strings.HasPrefix(seg[0], "_") || seg[0] == "_all") && esReads[strings.Join(seg[1:], "/")]
 }
+
+// TrimESComments drops the blanks and comments before a statement; # and // are the editor's own.
+func TrimESComments(stmt string) string { return stmt[esSkip(stmt, 0):] }

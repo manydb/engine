@@ -1,0 +1,536 @@
+package elastic
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"manydb/internal/db"
+	"manydb/internal/db/httpapi"
+	"manydb/internal/db/sqlbase"
+)
+
+var errMasked = errors.New("this answer cannot be shown on a connection with masked columns: it can hold their values under other names")
+
+// Exec runs one SQL statement or one raw request.
+func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	start := time.Now()
+	if s.conn.ReadOnly && !db.IsReadOnly("elasticsearch", stmt) {
+		return nil, sqlbase.ErrReadOnly
+	}
+	r, ok := db.ParseESRequest(stmt)
+	var res *db.Result
+	var err error
+	switch {
+	case ok:
+		if !db.IsReadOnly("elasticsearch", stmt) {
+			defer s.forget() // it may change a mapping
+		}
+		res, err = s.request(ctx, r, limit)
+	case db.IsESRequest(stmt):
+		return nil, errors.New("one request at a time: the text after the first request's body is not part of it")
+	default:
+		res, err = s.sql(ctx, stmt, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+// table is a page of a query endpoint: _sql names its parts columns and rows, ES|QL columns and values, OpenSearch
+// schema and datarows.
+type table struct {
+	Values   [][]json.RawMessage
+	Columns  []struct{ Name, Type string }
+	Rows     [][]json.RawMessage
+	Schema   []struct{ Name, Alias, Type string }
+	Datarows [][]json.RawMessage
+	Cursor   string
+}
+
+func (t *table) into(res *db.Result, limit int) (full bool) {
+	if len(res.Columns) == 0 {
+		for _, c := range t.Columns {
+			res.Columns = append(res.Columns, db.ResultColumn{Name: c.Name, Type: c.Type})
+		}
+		for _, c := range t.Schema {
+			if c.Alias != "" {
+				c.Name = c.Alias
+			}
+			res.Columns = append(res.Columns, db.ResultColumn{Name: c.Name, Type: c.Type})
+		}
+	}
+	for _, r := range append(append(t.Rows, t.Values...), t.Datarows...) {
+		if limit > 0 && len(res.Rows) == limit {
+			res.Truncated = true
+			return true
+		}
+		row := make([]any, len(res.Columns))
+		for i := range row {
+			if i < len(r) {
+				row[i] = cell(r[i])
+			}
+		}
+		res.Rows = append(res.Rows, row)
+	}
+	return false
+}
+
+func (s *session) sql(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	text := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(db.TrimESComments(stmt)), "; \n"))
+	if text == "" {
+		return &db.Result{Message: "empty statement"}, nil
+	}
+	if w := strings.ToUpper(sqlbase.FirstWord(text)); w == "GET" || w == "POST" || w == "PUT" || w == "DELETE" && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text[6:])), "FROM") || w == "HEAD" {
+		return nil, fmt.Errorf("a request is written as %s /path: the path starts with a slash", w)
+	}
+	size := 1000
+	if limit > 0 {
+		size = min(size, limit+1)
+	}
+	path, shut := "/_sql?format=json", "/_sql/close"
+	if s.open {
+		path, shut = "/_plugins/_sql", "/_plugins/_sql/close"
+	}
+	res := &db.Result{HasRows: true}
+	body := obj{"query": text, "fetch_size": size}
+	for {
+		raw, err := s.do(ctx, http.MethodPost, path, body)
+		if err != nil {
+			return nil, err
+		}
+		var t table
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return nil, fmt.Errorf("%s: unexpected answer to SQL: %w", s.api.Label, err)
+		}
+		full := t.into(res, limit)
+		if t.Cursor == "" {
+			return res, nil
+		}
+		if full {
+			cctx, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			s.do(cctx, http.MethodPost, shut, obj{"cursor": t.Cursor})
+			done()
+			return res, nil
+		}
+		body = obj{"cursor": t.Cursor}
+	}
+}
+
+// request runs a raw request. A search shows its documents, a table of columns and rows itself, anything else its JSON.
+func (s *session) request(ctx context.Context, r db.ESRequest, limit int) (*db.Result, error) {
+	path, query, _ := strings.Cut(r.Path, "?")
+	if strings.HasPrefix(path, "/_cat") && !strings.Contains("&"+query, "&format=") && !strings.Contains("&"+query, "&help") {
+		query = strings.TrimPrefix(query+"&format=json", "&")
+	}
+	full := path
+	if query != "" {
+		full += "?" + query
+	}
+	masked := len(s.conn.Mask) > 0
+	if masked && !maskable(r.Method, path) {
+		return nil, errMasked
+	}
+	var body []byte
+	head := map[string]string{}
+	if r.Body != "" {
+		body = []byte(r.Body)
+		if strings.HasSuffix(path, "/_bulk") || strings.HasSuffix(path, "/_msearch") || strings.HasSuffix(path, "/_msearch/template") {
+			body, head["Content-Type"] = append(body, '\n'), "application/x-ndjson"
+		}
+	}
+	status, _, raw, err := s.api.Do(ctx, r.Method, full, head, body)
+	if err != nil {
+		return nil, err
+	}
+	if r.Method == http.MethodHead {
+		return &db.Result{Message: fmt.Sprintf("%d %s", status, http.StatusText(status))}, nil
+	}
+	if status >= 300 {
+		return nil, s.refusal(status, raw)
+	}
+	if err := s.partial(raw); err != nil {
+		return nil, err
+	}
+	return s.show(raw, limit, masked)
+}
+
+// maskable says whether the answer names every value by its field, so that masking by name covers it. Aggregations,
+// term vectors, scripts and the like do not.
+func maskable(method, path string) bool {
+	seg := strings.Split(strings.Trim(path, "/"), "/")
+	switch seg[0] {
+	case "", "_cat", "_cluster", "_nodes", "_resolve", "_alias", "_aliases", "_mapping", "_settings", "_stats", "_search", "_mget", "_sql", "_query", "_count", "_bulk", "_data_stream":
+		return !strings.HasSuffix(path, "/template") && !strings.HasSuffix(path, "/translate")
+	}
+	if strings.HasPrefix(seg[0], "_") {
+		return false
+	}
+	if len(seg) == 1 {
+		return method != http.MethodPost
+	}
+	switch seg[1] {
+	case "_search", "_doc", "_create", "_update", "_source", "_mapping", "_settings", "_alias", "_aliases", "_count", "_mget", "_stats", "_bulk",
+		"_refresh", "_flush", "_forcemerge", "_open", "_close", "_delete_by_query", "_update_by_query":
+		return seg[len(seg)-1] != "template"
+	}
+	return false
+}
+
+// partial finds the failures inside an answer that is itself a success: _bulk and the by-query calls.
+func (s *session) partial(raw []byte) error {
+	var a struct {
+		Errors   bool
+		Items    []map[string]bulkItem
+		Failures []struct{ Cause, Reason *struct{ Reason string } }
+	}
+	if json.Unmarshal(raw, &a) != nil {
+		return nil
+	}
+	if a.Errors {
+		if failed, first := bulkFailures(a.Items); failed > 0 {
+			return fmt.Errorf("%d of %d operations failed (the others were applied): %s", failed, len(a.Items), s.api.Text(first))
+		}
+	}
+	if len(a.Failures) > 0 {
+		why := "no reason given"
+		for _, r := range []*struct{ Reason string }{a.Failures[0].Cause, a.Failures[0].Reason} {
+			if r != nil && r.Reason != "" {
+				why = r.Reason
+			}
+		}
+		return fmt.Errorf("%d documents failed: %s", len(a.Failures), s.api.Text(why))
+	}
+	return nil
+}
+
+func (s *session) show(raw []byte, limit int, masked bool) (*db.Result, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return &db.Result{Message: "done"}, nil
+	}
+	var res *db.Result
+	switch raw[0] {
+	case '{':
+		top, err := object(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: unexpected answer: %w", s.api.Label, err)
+		}
+		has := map[string]json.RawMessage{}
+		for _, m := range top {
+			has[m.key] = m.val
+		}
+		extra := has["aggregations"] != nil || has["suggest"] != nil || has["profile"] != nil
+		var h struct {
+			Total json.RawMessage
+			Hits  []json.RawMessage
+		}
+		switch {
+		case has["hits"] != nil && json.Unmarshal(has["hits"], &h) == nil && (!extra || masked):
+			if !masked && anyExtra(h.Hits) { // fields, highlight, inner_hits: only the whole hit shows them
+				res, err = documentRows(h.Hits)
+				break
+			}
+			res, err = sources(h.Hits)
+			if extra && err == nil {
+				res.Message = "aggregations are not shown on a connection with masked columns"
+			}
+		case has["docs"] != nil && json.Unmarshal(has["docs"], &h.Hits) == nil && len(h.Hits) > 0 && hasSource(h.Hits[0]):
+			res, err = sources(h.Hits)
+		case has["_source"] != nil:
+			res, err = sources([]json.RawMessage{raw})
+		case has["columns"] != nil && (has["rows"] != nil || has["values"] != nil) || has["schema"] != nil && has["datarows"] != nil:
+			var t table
+			if err = json.Unmarshal(raw, &t); err == nil {
+				res = &db.Result{HasRows: true}
+				t.into(res, limit)
+				if t.Cursor != "" {
+					res.Truncated = true
+				}
+			}
+		case masked && (has["responses"] != nil || has["fields"] != nil):
+			return nil, errMasked
+		default:
+			res, err = documentRows([]json.RawMessage{raw})
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: unexpected answer: %w", s.api.Label, err)
+		}
+	case '[':
+		var l []json.RawMessage
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return nil, fmt.Errorf("%s: unexpected answer: %w", s.api.Label, err)
+		}
+		var err error
+		if res, err = documentRows(l); err != nil { // a list of plain values
+			if masked {
+				return nil, errMasked
+			}
+			res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "value"}}}
+			for _, v := range l {
+				res.Rows = append(res.Rows, []any{cell(v)})
+			}
+		}
+	default: // text: _cat with a format of its own, _nodes/hot_threads
+		if masked {
+			return nil, errMasked
+		}
+		return &db.Result{Message: s.api.Text(string(raw))}, nil
+	}
+	if limit > 0 && len(res.Rows) > limit {
+		res.Rows, res.Truncated = res.Rows[:limit], true
+		if len(res.Docs) > limit {
+			res.Docs = res.Docs[:limit]
+		}
+	}
+	return res, nil
+}
+
+func hasSource(raw json.RawMessage) bool {
+	var h struct {
+		Source json.RawMessage `json:"_source"`
+	}
+	return json.Unmarshal(raw, &h) == nil && len(h.Source) > 0
+}
+
+func anyExtra(hits []json.RawMessage) bool {
+	for _, raw := range hits {
+		var h map[string]json.RawMessage
+		if json.Unmarshal(raw, &h) == nil && (h["fields"] != nil || h["highlight"] != nil || h["inner_hits"] != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// sources shows the documents themselves, as the grid of a table does.
+func sources(raws []json.RawMessage) (*db.Result, error) {
+	hits := make([]hit, len(raws))
+	for i, r := range raws {
+		if err := json.Unmarshal(r, &hits[i]); err != nil {
+			return nil, err
+		}
+	}
+	return documents(hits, &meta{}, nil)
+}
+
+// documentRows shows JSON objects as rows of their members.
+func documentRows(raws []json.RawMessage) (*db.Result, error) {
+	res := &db.Result{HasRows: true}
+	at := map[string]int{}
+	for _, raw := range raws {
+		ms, err := object(raw)
+		if err != nil {
+			return nil, err
+		}
+		row := make([]any, len(res.Columns), len(res.Columns)+len(ms))
+		for _, m := range ms {
+			c, ok := at[m.key]
+			if !ok {
+				c = len(res.Columns)
+				at[m.key] = c
+				res.Columns = append(res.Columns, db.ResultColumn{Name: m.key})
+				row = append(row, nil)
+			}
+			row[c] = cell(m.val)
+		}
+		res.Rows, res.Docs = append(res.Rows, row), append(res.Docs, compose(ms))
+	}
+	for i, r := range res.Rows {
+		res.Rows[i] = append(r, make([]any, len(res.Columns)-len(r))...)
+	}
+	return res, nil
+}
+
+type bulkItem struct {
+	ID     string `json:"_id"`
+	Status int
+	Seq    *int64 `json:"_seq_no"`
+	Term   *int64 `json:"_primary_term"`
+	Error  *cause
+}
+
+func bulkFailures(items []map[string]bulkItem) (n int, first string) {
+	for _, it := range items {
+		for _, b := range it {
+			if b.Error == nil {
+				continue
+			}
+			if n++; n == 1 {
+				first = b.Error.Reason
+				if b.Error.Caused != nil && !strings.Contains(first, b.Error.Caused.Reason) {
+					first += ": " + b.Error.Caused.Reason
+				}
+				if b.Error.Type == "version_conflict_engine_exception" {
+					first = fmt.Sprintf("document %s was changed or deleted since it was read, or its _id is already taken: reload and try again", b.ID)
+				}
+			}
+		}
+	}
+	return n, first
+}
+
+// Apply runs the statements in order. Consecutive changes of single documents go in one _bulk request; there is no
+// transaction, so the error of a commit that failed half way says how much of it was applied.
+func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
+	if s.conn.ReadOnly {
+		for _, st := range stmts {
+			if !db.IsReadOnly("elasticsearch", st.Text) {
+				return sqlbase.ErrReadOnly
+			}
+		}
+	}
+	defer s.forget()
+	const batch = 500
+	done := 0
+	fail := func(err error) error {
+		if len(stmts) > 1 {
+			return fmt.Errorf("%w (%d of %d statements were already applied; %s has no transactions)", err, done, len(stmts), s.api.Label)
+		}
+		return err
+	}
+	var ops []docOp
+	flush := func() error {
+		if len(ops) == 0 {
+			return nil
+		}
+		n, err := s.bulk(ctx, ops)
+		done, ops = done+n, nil
+		return err
+	}
+	for _, st := range stmts {
+		r, ok := db.ParseESRequest(st.Text)
+		if !ok {
+			return fail(fmt.Errorf("not a request: %s", st.Shown()))
+		}
+		if op, ok := docOpOf(r); ok {
+			if ops = append(ops, op); len(ops) < batch {
+				continue
+			}
+			if err := flush(); err != nil {
+				return fail(err)
+			}
+			continue
+		}
+		if err := flush(); err != nil {
+			return fail(err)
+		}
+		if _, err := s.request(ctx, r, 1); err != nil {
+			return fail(err)
+		}
+		done++
+	}
+	if err := flush(); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
+// docOp is a change of one document, as _bulk takes it.
+type docOp struct {
+	action string
+	index  string
+	meta   obj
+	body   string
+}
+
+// docOpOf reads the requests Plan writes back into bulk operations.
+func docOpOf(r db.ESRequest) (docOp, bool) {
+	path, query, _ := strings.Cut(r.Path, "?")
+	seg := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	params, err := url.ParseQuery(query)
+	if err != nil || len(seg) < 2 || len(seg) > 3 {
+		return docOp{}, false
+	}
+	for i := range seg {
+		if seg[i], err = url.PathUnescape(seg[i]); err != nil {
+			return docOp{}, false
+		}
+	}
+	op := docOp{index: seg[0], meta: obj{"_index": seg[0]}}
+	switch {
+	case len(seg) == 2 && r.Method == http.MethodPost && seg[1] == "_doc":
+		op.action = "create"
+	case len(seg) == 3 && r.Method == http.MethodPut && seg[1] == "_create":
+		op.action = "create"
+	case len(seg) == 3 && r.Method == http.MethodPost && seg[1] == "_update":
+		op.action = "update"
+	case len(seg) == 3 && r.Method == http.MethodDelete && seg[1] == "_doc":
+		op.action = "delete"
+	default:
+		return docOp{}, false
+	}
+	if len(seg) == 3 {
+		op.meta["_id"] = seg[2]
+	}
+	for k, v := range params {
+		switch k {
+		case "if_seq_no", "if_primary_term":
+			op.meta[k] = json.Number(v[0])
+		case "routing":
+			op.meta[k] = v[0]
+		default: // someone's own request: run it as it is written
+			return docOp{}, false
+		}
+	}
+	if op.action != "delete" {
+		var b bytes.Buffer
+		if json.Compact(&b, []byte(r.Body)) != nil {
+			return docOp{}, false
+		}
+		op.body = b.String()
+	}
+	return op, true
+}
+
+func (s *session) bulk(ctx context.Context, ops []docOp) (applied int, err error) {
+	var b bytes.Buffer
+	for _, op := range ops {
+		b.WriteString(httpapi.JSON(obj{op.action: op.meta}) + "\n")
+		if op.body != "" {
+			b.WriteString(op.body + "\n")
+		}
+	}
+	status, _, raw, err := s.api.Do(ctx, http.MethodPost, "/_bulk?refresh=true", map[string]string{"Content-Type": "application/x-ndjson"}, b.Bytes())
+	if err != nil {
+		return 0, err
+	}
+	if status >= 300 {
+		return 0, s.refusal(status, raw)
+	}
+	var a struct{ Items []map[string]bulkItem }
+	if err := json.Unmarshal(raw, &a); err != nil || len(a.Items) != len(ops) {
+		return 0, fmt.Errorf("%s: unexpected answer to a bulk request", s.api.Label)
+	}
+	s.mu.Lock()
+	for i, it := range a.Items { // the next edit of the same row is conditional on what this one left
+		for _, r := range it {
+			for _, m := range s.seqs {
+				v, ok := m[r.ID]
+				if !ok || r.Error != nil || v.index != ops[i].index {
+					continue
+				}
+				if ops[i].action == "delete" || r.Seq == nil || r.Term == nil {
+					delete(m, r.ID)
+					continue
+				}
+				v.seq, v.term = *r.Seq, *r.Term
+				m[r.ID] = v
+			}
+		}
+	}
+	s.mu.Unlock()
+	failed, first := bulkFailures(a.Items)
+	if failed > 0 {
+		return len(ops) - failed, errors.New(s.api.Text(first))
+	}
+	return len(ops), nil
+}

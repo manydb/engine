@@ -1,0 +1,489 @@
+package elastic
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+var ctx = context.Background()
+
+const apiKey = "VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw=="
+
+const mapping = `{"people":{"mappings":{"properties":{"name":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},
+"age":{"type":"long"},"bio":{"type":"text"},"email":{"type":"keyword"},"address":{"properties":{"city":{"type":"keyword"}}},"tags":{"type":"keyword"},"joined":{"type":"date"}}}}}`
+
+// fake is one index of n documents behind the paging protocol, with canned answers for the rest.
+type fake struct {
+	*httptest.Server
+	mu       sync.Mutex
+	reqs     []string // "METHOD /path?query body"
+	auth     string   // the header that is accepted; "" = any
+	n        int
+	open     bool
+	noPIT    bool
+	pits     map[string]bool
+	made     int
+	canned   map[string]string // "METHOD /path" -> body, a leading "NNN " is the status
+	block    chan struct{}
+	lastBulk string
+}
+
+func newFake(t *testing.T) *fake {
+	f := &fake{n: 5, pits: map[string]bool{}, canned: map[string]string{}}
+	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.Close)
+	return f
+}
+
+func source(i int) string {
+	return fmt.Sprintf(`{"name":"P%d","age":%d,"address":{"city":"Oslo","zip":1.10},"tags":["a","b"]}`, i, math.MaxInt64-i)
+}
+
+func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.reqs = append(f.reqs, r.Method+" "+r.URL.RequestURI()+" "+string(raw))
+	f.mu.Unlock()
+	fail := func(status int, typ, reason string) {
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"error":{"root_cause":[{"type":%q,"reason":%q}],"type":%q,"reason":%q},"status":%d}`, typ, reason, typ, reason, status)
+	}
+	if f.auth != "" && r.Header.Get("Authorization") != f.auth {
+		fail(401, "security_exception", "unable to authenticate with provided credentials "+r.Header.Get("Authorization"))
+		return
+	}
+	if c, ok := f.canned[r.Method+" "+r.URL.Path]; ok {
+		status := 200
+		if len(c) > 4 && c[3] == ' ' {
+			fmt.Sscanf(c, "%d", &status)
+			c = c[4:]
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, c)
+		return
+	}
+	var in map[string]json.RawMessage
+	json.Unmarshal(raw, &in)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch path := r.URL.Path; {
+	case path == "/":
+		dist := ""
+		if f.open {
+			dist = `"distribution":"opensearch",`
+		}
+		fmt.Fprintf(w, `{"cluster_name":"c1","version":{%s"number":"8.15.0"}}`, dist)
+	case path == "/people/_mapping":
+		io.WriteString(w, mapping)
+	case path == "/people/_count":
+		fmt.Fprintf(w, `{"count":%d,"_shards":{"failed":0}}`, f.n)
+	case r.Method == "POST" && (path == "/people/_pit" || path == "/people/_search/point_in_time"):
+		if f.noPIT {
+			fail(405, "", "")
+			return
+		}
+		f.made++
+		id := fmt.Sprintf("pit%d", f.made)
+		f.pits[id] = true
+		if f.open {
+			fmt.Fprintf(w, `{"pit_id":%q}`, id)
+		} else {
+			fmt.Fprintf(w, `{"id":%q}`, id)
+		}
+	case r.Method == "DELETE" && path == "/_pit":
+		var id string
+		json.Unmarshal(in["id"], &id)
+		delete(f.pits, id)
+		io.WriteString(w, `{"succeeded":true}`)
+	case path == "/_search", path == "/people/_search":
+		var pit struct{ ID string }
+		json.Unmarshal(in["pit"], &pit)
+		if path == "/_search" && !f.pits[pit.ID] {
+			fail(404, "search_context_missing_exception", "No search context found for id [1]")
+			return
+		}
+		from, size := 0, 10
+		var after []int
+		json.Unmarshal(in["from"], &from)
+		json.Unmarshal(in["size"], &size)
+		if json.Unmarshal(in["search_after"], &after); len(after) > 0 {
+			from = after[len(after)-1]
+		}
+		hits := []string{}
+		for i := from + 1; i <= f.n && len(hits) < size; i++ {
+			hits = append(hits, fmt.Sprintf(`{"_index":"people","_id":"%d","_seq_no":%d,"_primary_term":1,"_source":%s,"sort":[%d]}`, i, i*10, source(i), i))
+		}
+		fmt.Fprintf(w, `{"timed_out":false,"pit_id":%q,"hits":{"hits":[%s]}}`, pit.ID, strings.Join(hits, ","))
+	case path == "/_bulk":
+		f.lastBulk = string(raw)
+		items, errs := []string{}, false
+		for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var act map[string]struct {
+				ID  string `json:"_id"`
+				Seq *int   `json:"if_seq_no"`
+			}
+			json.Unmarshal([]byte(l), &act)
+			for k, a := range act {
+				if k != "update" && k != "delete" && k != "create" {
+					continue
+				}
+				if a.ID == "4" {
+					errs = true
+					items = append(items, fmt.Sprintf(`{%q:{"_id":"4","status":409,"error":{"type":"version_conflict_engine_exception","reason":"[4]: version conflict"}}}`, k))
+					continue
+				}
+				items = append(items, fmt.Sprintf(`{%q:{"_id":%q,"status":200,"_seq_no":900,"_primary_term":2}}`, k, a.ID))
+			}
+		}
+		fmt.Fprintf(w, `{"errors":%t,"items":[%s]}`, errs, strings.Join(items, ","))
+	case path == "/_slow/x":
+		f.mu.Unlock()
+		select {
+		case <-r.Context().Done():
+		case <-f.block:
+		}
+		f.mu.Lock()
+	default:
+		fail(404, "index_not_found_exception", "no such index ["+strings.Trim(path, "/")+"]")
+	}
+}
+
+func (f *fake) grep(sub string) (out []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.reqs {
+		if strings.Contains(r, sub) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func openAt(t *testing.T, f *fake, mutate func(*config.Connection)) db.Session {
+	t.Helper()
+	c := config.Connection{Name: "e", Driver: config.Elastic, Host: f.URL}
+	if mutate != nil {
+		mutate(&c)
+	}
+	s, err := (drv{}).Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+var people = db.ObjRef{Name: "people", Kind: db.KindTable}
+
+func ids(r *db.Result) (out []string) {
+	for _, row := range r.Rows {
+		out = append(out, row[0].(string))
+	}
+	return out
+}
+
+func TestLogin(t *testing.T) {
+	f := newFake(t)
+	f.auth = "ApiKey " + apiKey
+	openAt(t, f, func(c *config.Connection) { c.Password = apiKey })
+	openAt(t, f, func(c *config.Connection) { c.Password = "VuaCfGcBCdbkQm-e5aOx:ui2lp2axTNmsyakw9tvNnw" }) // id:api_key
+	for _, c := range []config.Connection{{Password: "wrong-api-key-0001"}, {User: "elastic", Password: "wrong-password-1"}} {
+		c.Name, c.Driver, c.Host = "e", config.Elastic, f.URL
+		_, err := (drv{}).Open(ctx, c, nil)
+		if err == nil || !strings.Contains(err.Error(), "refused the login") || strings.Contains(err.Error(), "wrong-") {
+			t.Errorf("%v", err)
+		}
+	}
+	f.auth = "Basic ZWxhc3RpYzpwdw=="
+	if s := openAt(t, f, func(c *config.Connection) { c.User, c.Password = "elastic", "pw" }); s.ServerInfo() != "Elasticsearch 8.15.0" || s.CurrentDatabase() != "c1" {
+		t.Errorf("%s %s", s.ServerInfo(), s.CurrentDatabase())
+	}
+}
+
+func TestPagesThroughAPointInTime(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	get := func(off, lim int) *db.Result {
+		t.Helper()
+		r, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Offset: off, Limit: lim, Sort: []db.Sort{{Column: "_id"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := get(0, 2)
+	if want := []any{"1", "P1", int64(math.MaxInt64 - 1), nil, nil, `{"city":"Oslo","zip":1.10}`, `["a","b"]`, nil}; !reflect.DeepEqual(r.Rows[0], want) {
+		t.Errorf("%#v", r.Rows[0])
+	}
+	if want := `{"_id":"1",` + source(1)[1:]; r.Docs[0] != want {
+		t.Errorf("the document keeps its order and digits:\n%s\n%s", r.Docs[0], want)
+	}
+	if got := ids(get(2, 2)); !reflect.DeepEqual(got, []string{"3", "4"}) {
+		t.Errorf("%v", got)
+	}
+	if n := len(f.grep("POST /_search")); n != 2 {
+		t.Errorf("the second page took %d searches", n)
+	}
+	if got := ids(get(4, 2)); !reflect.DeepEqual(got, []string{"5"}) {
+		t.Errorf("%v", got)
+	}
+	f.mu.Lock()
+	f.pits = map[string]bool{} // the server closed it: too long ago
+	f.mu.Unlock()
+	if got := ids(get(2, 2)); !reflect.DeepEqual(got, []string{"3", "4"}) {
+		t.Errorf("after the point in time expired: %v", got)
+	}
+	if strings.Contains(strings.Join(f.grep("/_search"), ""), `"_id":"asc"`) {
+		t.Error("servers may refuse to sort by _id")
+	}
+	if r := get(0, 0); len(r.Rows) != 5 {
+		t.Errorf("all rows: %d", len(r.Rows))
+	}
+	f.noPIT = true
+	if got := ids(get(0, 3)); len(got) != 3 {
+		t.Errorf("without a point in time: %v", got)
+	}
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Offset: 10000, Limit: 10}); err == nil || !strings.Contains(err.Error(), "10000") {
+		t.Errorf("%v", err)
+	}
+	if n, err := s.Count(ctx, db.RowQuery{ObjRef: people}, true); err != nil || n.N != 5 || !n.Exact {
+		t.Errorf("%v %v", n, err)
+	}
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "gone"}, Limit: 1}); err == nil || !strings.Contains(err.Error(), "no such index [gone") {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestObjectsAndDefinition(t *testing.T) {
+	f := newFake(t)
+	f.canned["GET /_resolve/index/*"] = `{"indices":[{"name":"people"},{"name":".kibana_1"},{"name":".ds-logs-1","data_stream":"logs"},{"name":"books"}],"aliases":[{"name":"all"}],"data_streams":[{"name":"logs"}]}`
+	f.canned["GET /people"] = `{"people":{"aliases":{},"mappings":{"properties":{"b":{"type":"long"},"a":{"type":"text"}}},"settings":{"index":{"number_of_shards":"1","uuid":"x","creation_date":"1","provided_name":"people","version":{"created":"8"}}}}}`
+	f.canned["GET /all"] = `{"people":{"aliases":{"all":{}},"mappings":{},"settings":{"index":{}}}}`
+	s := openAt(t, f, nil)
+	objs, err := s.Objects(ctx, "")
+	got := ""
+	for _, o := range objs {
+		got += o.Name + ":" + string(o.Kind) + " "
+	}
+	if err != nil || got != "books:table people:table all:view logs:view " {
+		t.Errorf("%s %v", got, err)
+	}
+	ddl, err := s.DDL(ctx, people)
+	if r, ok := db.ParseESRequest(ddl); err != nil || !ok || r.Method != "PUT" || strings.Contains(ddl, "uuid") || strings.Index(ddl, `"b"`) > strings.Index(ddl, `"a"`) {
+		t.Errorf("%s %v", ddl, err)
+	}
+	if ddl, err := s.DDL(ctx, db.ObjRef{Name: "all", Kind: db.KindView}); err != nil || !strings.HasPrefix(ddl, "POST /_aliases\n") {
+		t.Errorf("%s %v", ddl, err)
+	}
+	for ref, want := range map[db.ObjRef]string{people: "DELETE /people", {Name: "all", Kind: db.KindView}: "DELETE /_all/_alias/all", {Name: "logs", Kind: db.KindView}: "DELETE /_data_stream/logs"} {
+		if st, err := s.PlanAdmin(db.OpDropObject, ref, nil); err != nil || st[0].Text != want {
+			t.Errorf("%v %v", st, err)
+		}
+	}
+}
+
+func TestFilters(t *testing.T) {
+	m := &meta{by: map[string]field{"name": {name: "name", typ: "text", keyword: "name.keyword", above: 5}, "bio": {name: "bio", typ: "text"}, "age": {name: "age", typ: "long"},
+		"email": {name: "email", typ: "keyword"}, "address": {name: "address", typ: "object"}}}
+	for _, c := range []struct{ col, op, v, want string }{
+		{"age", "=", "9007199254740993", `{"term":{"age":{"value":"9007199254740993"}}}`},
+		{"name", "=", "Ann", `{"term":{"name.keyword":{"value":"Ann"}}}`},
+		{"name", "=", "Longer than", `{"match_phrase":{"name":"Longer than"}}`},
+		{"email", "<>", "x", `{"bool":{"must":[{"exists":{"field":"email"}}],"must_not":[{"term":{"email":{"value":"x"}}}]}}`},
+		{"email", "Contains", "a*b", `{"wildcard":{"email":{"case_insensitive":true,"value":"*a\\*b*"}}}`},
+		{"email", "LIKE", `a%_\%`, `{"wildcard":{"email":{"value":"a*?%"}}}`},
+		{"age", "BETWEEN", "1 AND 5", `{"range":{"age":{"gte":"1","lte":"5"}}}`},
+		{"age", "IN", "1,2", `{"bool":{"minimum_should_match":1,"should":[{"term":{"age":{"value":"1"}}},{"term":{"age":{"value":"2"}}}]}}`},
+		{"address", "IS NULL", "", `{"bool":{"must_not":[{"exists":{"field":"address"}}]}}`},
+		{"_id", "IN", "a,b", `{"ids":{"values":["a","b"]}}`},
+		{db.RawColumn, "", "age:>3", `{"query_string":{"query":"age:>3"}}`},
+	} {
+		got, err := m.clause(db.Filter{Column: c.col, Op: c.op, Value: c.v})
+		b, _ := json.Marshal(got)
+		if s := strings.NewReplacer(`\u003e`, ">").Replace(string(b)); err != nil || s != c.want {
+			t.Errorf("%s %s %s\n got %s %v\nwant %s", c.col, c.op, c.v, s, err, c.want)
+		}
+	}
+	for _, f := range []db.Filter{{Column: "age", Op: "Contains", Value: "1"}, {Column: "address", Op: "=", Value: "x"}, {Column: "bio", Op: "Has prefix", Value: "x"}, {Column: "_id", Op: ">", Value: "x"}} {
+		if _, err := m.clause(f); err == nil {
+			t.Errorf("%+v accepted", f)
+		}
+	}
+	if _, err := m.order([]db.Sort{{Column: "bio"}}); err == nil {
+		t.Error("analyzed text cannot be sorted")
+	}
+}
+
+func TestEditsAreConditional(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 5}); err != nil {
+		t.Fatal(err)
+	}
+	key := func(id string) []db.KeyVal { return []db.KeyVal{{Col: "_id", Val: id}} }
+	plan := func(c ...db.Change) []db.Statement {
+		t.Helper()
+		for i := range c {
+			c[i].ObjRef = people
+		}
+		st, err := s.Plan(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range st {
+			if db.IsReadOnly("elasticsearch", x.Text) || len(db.Split("elasticsearch", x.Text)) != 1 {
+				t.Errorf("not one write: %s", x.Text)
+			}
+		}
+		return st
+	}
+	st := plan(db.Change{Kind: db.Update, Key: key("1"), Set: []db.KeyVal{{Col: "age", Val: "9223372036854775806"}, {Col: "name", Val: `say "hi"; <b>`}, {Col: "email", Val: db.Null}}},
+		db.Change{Kind: db.Update, Key: key("2"), Set: []db.KeyVal{{Col: "address", Val: `{"city":"Rome"}`}, {Col: "bio", Val: db.Default}}},
+		db.Change{Kind: db.Delete, Key: key("3")},
+		db.Change{Kind: db.Insert, Set: []db.KeyVal{{Col: "_id", Val: "a/b?c;d"}, {Col: "tags", Val: `["x"]`}}},
+		db.Change{Kind: db.Insert, Set: []db.KeyVal{{Col: "name", Val: db.Empty}}})
+	if !strings.HasPrefix(st[0].Text, "POST /people/_update/1?if_seq_no=10&if_primary_term=1\n") || !strings.HasPrefix(st[3].Text, "PUT /people/_create/a%2Fb%3Fc%3Bd\n") {
+		t.Errorf("%s\n%s", st[0].Text, st[3].Text)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"update":{"_id":"1","_index":"people","if_primary_term":1,"if_seq_no":10}}
+{"doc":{"age":9223372036854775806,"name":"say \"hi\"; <b>","email":null}}
+{"update":{"_id":"2","_index":"people","if_primary_term":1,"if_seq_no":20}}
+{"script":{"params":{"set":{"address":{"city":"Rome"}},"unset":["bio"]},"source":"ctx._source.putAll(params.set); for (k in params.unset) { ctx._source.remove(k) }"}}
+{"delete":{"_id":"3","_index":"people","if_primary_term":1,"if_seq_no":30}}
+{"create":{"_id":"a/b?c;d","_index":"people"}}
+{"tags":["x"]}
+{"create":{"_index":"people"}}
+{"name":""}
+`
+	if f.lastBulk != want {
+		t.Errorf("\n got %s\nwant %s", f.lastBulk, want)
+	}
+	if st := plan(db.Change{Kind: db.Delete, Key: key("1")}); st[0].Text != "DELETE /people/_doc/1?if_seq_no=900&if_primary_term=2" {
+		t.Errorf("the next edit builds on the last one: %s", st[0].Text)
+	}
+	err := s.Apply(ctx, plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")}))
+	if err == nil || !strings.Contains(err.Error(), "document 4 was changed or deleted since it was read") || !strings.Contains(err.Error(), "1 of 2 statements were already applied") {
+		t.Errorf("%v", err)
+	}
+	for _, kv := range []db.KeyVal{{Col: "age", Val: "1.5"}, {Col: "age", Val: "007"}, {Col: "address", Val: "x"}, {Col: "nope", Val: "1"}, {Col: "name", Val: db.Expr("NOW()")}, {Col: "_id", Val: "z"}} {
+		if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: people, Key: key("1"), Set: []db.KeyVal{kv}}}); err == nil {
+			t.Errorf("%v accepted", kv)
+		}
+	}
+}
+
+func TestEditorSQLAndRequests(t *testing.T) {
+	f := newFake(t)
+	f.canned["GET /_cat/indices"] = `[{"index":"people","docs.count":"5"},{"index":"books","health":"green"}]`
+	f.canned["POST /people/_refresh"] = `{"_shards":{"total":1}}`
+	f.canned["POST /people/_search"] = `{"hits":{"hits":[{"_id":"1","_source":{"email":"a@x"}}]},"aggregations":{"e":{"buckets":[{"key":"a@x"}]}}}`
+	f.canned["GET /people/_termvectors/1"] = `{"term_vectors":{}}`
+	f.canned["POST /people/_delete_by_query"] = `{"deleted":1,"failures":[{"cause":{"reason":"shard is read only"}}]}`
+	f.canned["POST /_query"] = `{"columns":[{"name":"n","type":"long"}],"values":[[9007199254740993]]}`
+	page := 0
+	sql := []string{`{"columns":[{"name":"n","type":"long"}],"rows":[[9223372036854775807],[null]],"cursor":"c1"}`, `{"rows":[[3]],"cursor":"c2"}`, `{"rows":[]}`}
+	f.canned["POST /_sql/close"] = `{"succeeded":true}`
+	inner := f.Config.Handler
+	f.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_sql" {
+			io.WriteString(w, sql[page])
+			page++
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	s := openAt(t, f, nil)
+	r, err := s.Exec(ctx, "# all of them\nSELECT n FROM people;", 0)
+	if err != nil || len(r.Rows) != 3 || r.Rows[0][0] != int64(math.MaxInt64) || r.Rows[1][0] != nil {
+		t.Errorf("%+v %v", r, err)
+	}
+	page = 0
+	if r, err = s.Exec(ctx, "SELECT n FROM people", 2); err != nil || len(r.Rows) != 2 || !r.Truncated || len(f.grep("POST /_sql/close")) != 1 {
+		t.Errorf("an open cursor is closed: %+v %v", r, err)
+	}
+	if r, err = s.Exec(ctx, "GET /_cat/indices?v", 0); err != nil || len(r.Rows) != 2 || len(r.Columns) != 3 || r.Rows[0][2] != nil || len(f.grep("format=json")) != 1 {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r, err = s.Exec(ctx, "POST /people/_search\n{\"size\":1}", 0); err != nil || !strings.Contains(r.Docs[0], "aggregations") {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r, err = s.Exec(ctx, "POST /_query\n{\"query\":\"FROM people\"}", 0); err != nil || r.Rows[0][0] != int64(9007199254740993) {
+		t.Errorf("%+v %v", r, err)
+	}
+	if _, err = s.Exec(ctx, "POST /people/_delete_by_query\n{\"query\":{\"match_all\":{}}}", 0); err == nil || !strings.Contains(err.Error(), "shard is read only") {
+		t.Errorf("%v", err)
+	}
+	if _, err = s.Exec(ctx, "POST /_bulk\n{\"delete\":{\"_index\":\"people\",\"_id\":\"4\"}}\n{\"delete\":{\"_index\":\"people\",\"_id\":\"5\"}}", 0); err == nil || !strings.Contains(err.Error(), "1 of 2 operations failed") || !strings.HasSuffix(f.lastBulk, "\n") {
+		t.Errorf("a bulk answer is 200 with failures inside: %v", err)
+	}
+	if _, err = s.Exec(ctx, "GET _search", 0); err == nil || !strings.Contains(err.Error(), "slash") {
+		t.Errorf("%v", err)
+	}
+
+	ro := openAt(t, f, func(c *config.Connection) { c.ReadOnly = true })
+	for _, q := range []string{"DELETE /people", "PUT /x", "POST /people/_doc/_search\n{}", "POST /people/_delete_by_query\n{}"} {
+		if _, err := ro.Exec(ctx, q, 0); err == nil {
+			t.Errorf("read_only let %s through", q)
+		}
+	}
+	masked := openAt(t, f, func(c *config.Connection) { c.Mask = []string{"email"} })
+	if r, err = masked.Exec(ctx, "POST /people/_search\n{}", 0); err != nil || strings.Contains(strings.Join(r.Docs, ""), "aggregations") || r.Message == "" {
+		t.Errorf("a bucket key is a masked value under another name: %+v %v", r, err)
+	}
+	if _, err = masked.Exec(ctx, "GET /people/_termvectors/1", 0); err == nil {
+		t.Error("term vectors hold the words of a masked field")
+	}
+}
+
+func TestCancelAndErrors(t *testing.T) {
+	f := newFake(t)
+	f.block = make(chan struct{})
+	defer close(f.block)
+	f.canned["POST /_sql"] = `400 {"error":{"root_cause":[{"type":"verification_exception","reason":"Found 1 problem\nline 1:8: Unknown column [x]"}],"type":"verification_exception","reason":"Found 1 problem\nline 1:8: Unknown column [x]"},"status":400}`
+	f.canned["GET /plain"] = `502 <html>bad gateway</html>`
+	s := openAt(t, f, nil)
+	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := s.Exec(cctx, "GET /_slow/x", 0); err != context.DeadlineExceeded {
+		t.Errorf("%v", err)
+	}
+	if _, err := s.Exec(ctx, "SELECT x FROM people", 0); err == nil || err.Error() != "Found 1 problem\nline 1:8: Unknown column [x]" {
+		t.Errorf("%v", err)
+	}
+	if _, err := s.Exec(ctx, "GET /plain", 0); err == nil || err.Error() != "Elasticsearch: 502 Bad Gateway" {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestOpenSearch(t *testing.T) {
+	f := newFake(t)
+	f.open = true
+	f.canned["POST /_plugins/_sql"] = `{"schema":[{"name":"count(*)","alias":"n","type":"long"}],"datarows":[[5]],"total":1,"size":1,"status":200}`
+	s := openAt(t, f, nil)
+	if s.ServerInfo() != "OpenSearch 8.15.0" {
+		t.Error(s.ServerInfo())
+	}
+	r, err := s.Exec(ctx, "SELECT count(*) n FROM people", 10)
+	if err != nil || r.Columns[0].Name != "n" || r.Rows[0][0] != int64(5) {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 2}); err != nil || len(r.Rows) != 2 || len(f.grep(`"_id":"asc"`)) != 1 {
+		t.Errorf("%v", err)
+	}
+}

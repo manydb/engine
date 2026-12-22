@@ -75,7 +75,7 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 	}
 	list := func(op, join string) (string, error) {
 		var parts []string
-		for _, v := range splitList(f.Value) {
+		for _, v := range SplitList(f.Value) {
 			l, err := lit(v)
 			if err != nil {
 				return "", err
@@ -107,7 +107,7 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 	case "NOT IN":
 		return list("!=", " AND ")
 	case "BETWEEN":
-		lo, hi, err := splitBetween(f.Value)
+		lo, hi, err := SplitBetween(f.Value)
 		if err != nil {
 			return "", err
 		}

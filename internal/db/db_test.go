@@ -465,8 +465,8 @@ func TestReviewFixesDB(t *testing.T) {
 		{`'it''s', "a""b"`, []string{"it's", `a"b`}},
 		{`1, '2' ,3`, []string{"1", "2", "3"}},
 	} {
-		if got := splitList(c.in); !reflect.DeepEqual(got, c.want) {
-			t.Errorf("splitList(%q) = %q, want %q", c.in, got, c.want)
+		if got := SplitList(c.in); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("SplitList(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 	for _, c := range []struct {
@@ -484,10 +484,10 @@ func TestReviewFixesDB(t *testing.T) {
 }
 
 func TestSplitBetweenNoPanicOnFoldedCase(t *testing.T) {
-	if lo, hi, err := splitBetween("ɐɐɐɐɐɐ and z"); err != nil || lo != "ɐɐɐɐɐɐ" || hi != "z" {
+	if lo, hi, err := SplitBetween("ɐɐɐɐɐɐ and z"); err != nil || lo != "ɐɐɐɐɐɐ" || hi != "z" {
 		t.Errorf("%q %q %v", lo, hi, err)
 	}
-	if lo, hi, err := splitBetween("1 AnD 2"); err != nil || lo != "1" || hi != "2" {
+	if lo, hi, err := SplitBetween("1 AnD 2"); err != nil || lo != "1" || hi != "2" {
 		t.Errorf("%q %q %v", lo, hi, err)
 	}
 }
