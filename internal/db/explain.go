@@ -2,14 +2,46 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
 
-// ExplainStatement wraps stmt in the engine's plan-only EXPLAIN, or returns "" for engines without one.
-// mode is Capabilities.ExplainMode: a dialect, or "text" for engines that only print a plain-text plan.
+var (
+	explainLead = regexp.MustCompile(`^(?:\s+|--[^\n]*|#[^\n]*|/\*(?:[^!+](?s:.*?))?\*/)+`) // not "/*!" and "/*+": some servers read those
+	explainWord = regexp.MustCompile(`^[A-Za-z]+`)
+)
+
+// ErrNotExplainable is what the UIs answer when Explainable is false.
+var ErrNotExplainable = errors.New("explain takes one plain statement, without ANALYZE or options in front: with them the server would run it")
+
+// Explainable reports whether putting EXPLAIN in front of stmt only plans it. Text that goes on as "EXPLAIN ANALYZE ..."
+// or "EXPLAIN (ANALYZE) ..." would run, past safe mode; so would a start this cannot read, so that is refused too.
+func Explainable(stmt string) bool {
+	s := explainLead.ReplaceAllString(stmt, "")
+	paren := false
+	for strings.HasPrefix(s, "(") { // a query in brackets, or EXPLAIN's options
+		paren = true
+		s = explainLead.ReplaceAllString(s[1:], "")
+	}
+	switch w := strings.ToUpper(explainWord.FindString(s)); w {
+	case "", "ANALYZE", "ANALYSE", "EXPLAIN", "VERBOSE":
+		return false
+	case "SELECT", "WITH", "VALUES", "TABLE", "FROM":
+		return true
+	default:
+		return !paren
+	}
+}
+
+// ExplainStatement wraps stmt in the engine's plan-only EXPLAIN, or returns "" for engines without one and for text
+// that is not Explainable. mode is Capabilities.ExplainMode: a dialect, or "text" for engines that only print a plain-text plan.
 func ExplainStatement(mode, stmt string) string {
+	if !Explainable(stmt) {
+		return ""
+	}
 	switch mode {
 	case "text":
 		return "EXPLAIN " + stmt

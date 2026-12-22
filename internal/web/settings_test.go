@@ -113,8 +113,13 @@ func TestSettingsSchemaReadOnly(t *testing.T) {
 		}
 		seen[k] = ro
 	}
-	if !seen["theme.file"] || !seen["web.tls_cert"] {
-		t.Errorf("path settings missing or editable: %v", seen)
+	if !seen["theme.file"] || !seen["web.tls_cert"] || !seen["security.audit"] || !seen["security.audit_file"] {
+		t.Errorf("path or audit settings missing or editable: %v", seen)
+	}
+	for k, v := range map[string]string{"security.audit": "false", "security.audit_file": filepath.Join(t.TempDir(), "x")} {
+		if code, r := e.call("PUT", "/api/settings", map[string]any{"values": map[string]string{k: v}}, "tok"); code != 400 {
+			t.Errorf("%s was changed from the browser: %d %v", k, code, r)
+		}
 	}
 }
 
