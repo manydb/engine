@@ -500,6 +500,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/color", s.api(s.withSession(s.setColor)))
 	m.HandleFunc("POST "+sp+"/plugins/run", s.api(s.withSession(s.pluginRun)))
 	m.HandleFunc("POST "+sp+"/assistant", s.api(s.withSession(s.assistant)))
+	m.HandleFunc("POST "+sp+"/assistant/stream", s.api(s.withSession(s.assistantStream)))
 	m.HandleFunc("GET /api/boards", s.api(s.boards))
 	m.HandleFunc("POST /api/boards", s.api(s.boardSave))
 	m.HandleFunc("POST /api/boards/duplicate", s.api(s.boardDuplicate))

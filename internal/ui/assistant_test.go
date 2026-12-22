@@ -2,9 +2,15 @@ package ui
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/ai"
 	"manydb/internal/config"
@@ -122,4 +128,76 @@ func TestM7ProviderPickerPerChat(t *testing.T) {
 	if c := at.aiCfg(); c.Model != "llama" || c.Provider != "openai" || at.Title() != "AI assistant · local" {
 		t.Fatalf("cfg %+v title %q", c, at.Title())
 	}
+}
+
+// #10: the answer shows as it arrives, and Esc keeps what is there.
+func TestAssistantStreamsAndStopKeepsThePartialAnswer(t *testing.T) {
+	more := make(chan string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for {
+			select {
+			case s := <-more:
+				fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", s)
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) {
+		c.AI = config.AI{Provider: "openai", Model: "m", BaseURL: srv.URL, APIKey: "k"}
+	})
+	h.connect()
+	h.prefix("A")
+	h.typeText("hi")
+	at := h.a.ws().tab().(*assistantTab)
+	msgs := make(chan tea.Msg)
+	var start func(tea.Cmd) // runs commands as the program does, off the test's goroutine
+	start = func(c tea.Cmd) {
+		if c != nil {
+			go func() { msgs <- c() }()
+		}
+	}
+	step := func(until func() bool) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for !until() {
+			select {
+			case m := <-msgs:
+				if b, ok := m.(tea.BatchMsg); ok {
+					for _, c := range b {
+						start(c)
+					}
+				} else if lm, ok := m.(liveMsg); ok {
+					_, c := h.a.Update(lm)
+					start(c)
+				}
+			case <-deadline:
+				t.Fatalf("timed out: partial %q\n%s", at.partial, h.screen())
+			}
+		}
+	}
+	start(at.send())
+	for i := range 40 {
+		more <- fmt.Sprintf("line %d\n", i)
+	}
+	step(func() bool { return strings.Contains(at.partial, "line 39") })
+	h.want("line 39")
+	h.want("answering…")
+	at.back = 10
+	h.screen()
+	before := h.screen()
+	more <- "x\ny\nz\n"
+	step(func() bool { return strings.HasSuffix(at.partial, "z\n") })
+	if after := h.screen(); !strings.Contains(before, "line 25") || !strings.Contains(after, "line 25") || strings.Contains(after, "z\n") || at.back != 13 {
+		t.Errorf("scrolled up, the view moved (back %d):\n%s", at.back, after)
+	}
+	at.CancelWork()
+	step(func() bool { return !at.running })
+	chat := h.a.ws().panes.chat
+	if len(chat) != 2 || chat[1].Role != "assistant" || !strings.HasSuffix(chat[1].Content, "x\ny\nz\n") || at.in.Value() != "" {
+		t.Fatalf("chat %+v input %q", chat, at.in.Value())
+	}
+	h.want("answer so far is kept")
 }

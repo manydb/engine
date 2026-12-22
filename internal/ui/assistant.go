@@ -29,7 +29,9 @@ type assistantTab struct {
 	in      lineEdit
 	running bool
 	cancel  context.CancelFunc
-	back    int // lines scrolled up from the newest
+	partial string // what has arrived of the answer in flight, as sent (View cleans it)
+	back    int    // lines scrolled up from the newest
+	drawn   int    // lines in the last View, to hold the place while an answer grows
 	closed  bool
 }
 
@@ -135,7 +137,7 @@ func (t *assistantTab) send() tea.Cmd {
 	}
 	w.panes.chat = append(w.panes.chat, ai.Message{Role: "user", Content: text})
 	t.in.Set("")
-	t.back, t.running = 0, true
+	t.back, t.running, t.partial = 0, true, ""
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.cancel = cancel
 	msgs, sess, dialect, database := append([]ai.Message(nil), w.panes.chat...), w.sess, w.caps.Dialect, w.sess.CurrentDatabase()
@@ -143,7 +145,7 @@ func (t *assistantTab) send() tea.Cmd {
 	if len(missed) > 0 {
 		note = w.a.say("no table %s in this schema: mention skipped", strings.Join(missed, ", "))
 	}
-	return tea.Batch(note, liveCmd(func() func() tea.Cmd {
+	ask := func(onText func(string)) func() tea.Cmd {
 		defer cancel()
 		key, kerr := config.ResolveAIKey(cfg) // may run api_key_cmd: keep it off the UI loop
 		if cfg.BaseURL != "" && kerr != nil { // a local OpenAI-compatible server needs no key: a failing api_key_cmd is not fatal
@@ -161,20 +163,34 @@ func (t *assistantTab) send() tea.Cmd {
 				ddl[r.Name] = d
 			}
 		}
-		reply, err := ai.New(cfg, key).Chat(ctx, ai.SystemPrompt(dialect, database, ddl), msgs)
+		reply, err := ai.New(cfg, key).Stream(ctx, ai.SystemPrompt(dialect, database, ddl), msgs, onText)
 		stopped := ctx.Err() == context.Canceled
 		return func() tea.Cmd {
-			if err != nil {
+			reply = cleanReply(reply)
+			if err != nil && strings.TrimSpace(reply) == "" {
 				return t.sendFailed(text, err, stopped)
 			}
-			t.running = false
+			t.running, t.partial = false, ""
 			if t.closed {
 				return nil
 			}
-			w.panes.chat = append(w.panes.chat, ai.Message{Role: "assistant", Content: cleanReply(reply)})
-			return w.persistChat()
+			w.panes.chat = append(w.panes.chat, ai.Message{Role: "assistant", Content: reply})
+			save := w.persistChat()
+			switch {
+			case err == nil:
+				return save
+			case stopped:
+				return tea.Batch(w.a.say("assistant: stopped; the answer so far is kept"), save)
+			}
+			return tea.Batch(save, w.a.fail(fmt.Errorf("assistant: %w; the answer so far is kept", err)))
 		}
-	}))
+	}
+	ch := make(chan func() tea.Cmd, 64)
+	go func() {
+		defer close(ch)
+		ch <- ask(func(s string) { ch <- func() tea.Cmd { t.partial += s; return nil } })
+	}()
+	return tea.Batch(note, pump(ch))
 }
 
 var errNoAIKey = errors.New("the assistant needs an API key: set api_key or api_key_cmd under [ai] in the config")
@@ -183,7 +199,7 @@ var errNoAIKey = errors.New("the assistant needs an API key: set api_key or api_
 // and only if the messages dialog has not already deleted it.
 func (t *assistantTab) sendFailed(text string, err error, stopped bool) tea.Cmd {
 	w := t.ws
-	t.running = false
+	t.running, t.partial = false, ""
 	if t.closed {
 		return nil
 	}
@@ -276,7 +292,12 @@ func (w *Workspace) runSQL(sql string) tea.Cmd {
 
 func (t *assistantTab) View(th Theme, W, H int) string {
 	var lines []string
-	for _, m := range t.ws.panes.chat {
+	chat := t.ws.panes.chat
+	partial := t.running && t.partial != ""
+	if partial {
+		chat = append(chat[:len(chat):len(chat)], ai.Message{Role: "assistant", Content: cleanReply(t.partial)})
+	}
+	for i, m := range chat {
 		if m.Role == "user" {
 			lines = append(lines, "", th.Accent.Bold(true).Render(" you"))
 			for _, l := range wrapText(m.Content, W-3) {
@@ -300,7 +321,7 @@ func (t *assistantTab) View(th Theme, W, H int) string {
 				lines = append(lines, "  "+l)
 			}
 		}
-		if n := len(ai.SQLBlocks(m.Content)); n > 0 {
+		if n := len(ai.SQLBlocks(m.Content)); n > 0 && !(partial && i == len(chat)-1) { // ^o lists finished answers only
 			lines = append(lines, "  "+th.Hints("^o", fmt.Sprintf("copy or run the %d SQL block(s)", n)))
 		}
 	}
@@ -308,9 +329,17 @@ func (t *assistantTab) View(th Theme, W, H int) string {
 		lines = []string{"", th.Dim.Render("  Ask about your data. Mention tables with @name to send their definition."), th.Dim.Render("  Enter sends · Esc stops · ^o copies or runs the SQL in a reply · ^l model · ^t messages (copy, resend, delete)")}
 	}
 	if t.running {
-		lines = append(lines, "", th.Warn.Render("  "+t.ws.a.spinner()+" thinking…"))
+		what := " thinking…"
+		if partial {
+			what = " answering…"
+		}
+		lines = append(lines, "", th.Warn.Render("  "+t.ws.a.spinner()+what))
 	}
 	room := max(1, H-2)
+	if t.running && t.back > 0 && t.drawn > 0 { // scrolled up: new lines must not move what is being read
+		t.back += max(0, len(lines)-t.drawn)
+	}
+	t.drawn = len(lines)
 	t.back = clamp(t.back, 0, max(0, len(lines)-room))
 	end := len(lines) - t.back
 	body := lines[max(0, end-room):end]
