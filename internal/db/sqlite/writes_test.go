@@ -186,3 +186,18 @@ func TestUnpinnedBeginDoesNotBlockSaves(t *testing.T) {
 		}
 	}
 }
+
+// #71: every row is on exactly one page, whatever the sorted column repeats.
+func TestSortedPagesShowEveryRowOnce(t *testing.T) {
+	s, _ := open(t, nil)
+	run(t, s, "CREATE TABLE p (id INTEGER PRIMARY KEY, kind INTEGER, pad TEXT)", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO p SELECT i, i * 7 % 3, 'x' FROM n")
+	got, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "p"}, Sort: []db.Sort{{Column: "kind", Desc: true}}, Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(got.Rows); i++ {
+		if a, b := got.Rows[i-1], got.Rows[i]; a[1] == b[1] && a[0].(int64) <= b[0].(int64) {
+			t.Fatalf("rows %d and %d sort alike and are not in key order: %v %v", i-1, i, a, b)
+		}
+	}
+}

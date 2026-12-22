@@ -309,7 +309,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(q.Sort) == 0 && q.Key == nil {
+	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	sql, args, err := db.BuildSelect(db.PG, q, cols)
