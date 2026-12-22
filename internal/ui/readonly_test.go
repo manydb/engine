@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -52,13 +54,39 @@ func TestReadOnlyConnectionRefusesGridCommit(t *testing.T) {
 	h := newHarness(t, func(cn *config.Connection, _ *config.Config) { cn.ReadOnly = true })
 	h.connect()
 	h.openCustomers()
+	h.want("quick look")
 	h.press("l", "e")
 	h.typeText("ie")
 	h.press("enter")
+	h.press("esc")
+	h.wantNot("customers ●") // nothing can be staged, as in the web
+	g := h.a.ws().tab().(*tableTab).grid
+	g.Editable = true // and should a change get there, the commit is refused
+	g.SetCell("Annie")
 	h.prefix("s")
 	h.want("this connection is read-only")
 	if len(h.fake.applied) != 0 {
 		t.Fatalf("a read-only connection sent %+v", h.fake.applied)
+	}
+}
+
+// Nothing starts work on a read_only connection that is only refused at its end.
+func TestReadOnlyConnectionRefusesAtTheStart(t *testing.T) {
+	h := newHarness(t, func(cn *config.Connection, _ *config.Config) { cn.ReadOnly = true })
+	h.connect()
+	h.openCustomers()
+	for _, view := range []string{"show_data", "show_structure"} {
+		h.run(view)
+		for _, offer := range []string{" edit", "commit", "add row"} {
+			h.wantNot(offer)
+		}
+	}
+	for what, f := range map[string]func() tea.Cmd{"new table": h.a.ws().newTableDialog, "import": h.a.ws().importAction} {
+		h.pump(f())
+		h.want(db.ReadOnlyRefusal)
+		if len(h.a.overlays) != 0 {
+			t.Errorf("%s opened a dialog", what)
+		}
 	}
 }
 

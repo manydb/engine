@@ -1109,8 +1109,11 @@ func (a *App) contextHintPairs() []string {
 	if w := a.ws(); w != nil { // T-P3-14: a read-only view edits nothing; the assistant runs nothing
 		switch t := w.tab().(type) {
 		case *tableTab:
-			if a.context() == keymap.Grid && t.ref.Kind != db.KindTable {
+			if a.context() == keymap.Grid && t.noEdits() {
 				pairs = []string{"↵", "quick look", k("filters"), "filter", k("new_query_tab"), "sql"}
+			}
+			if a.context() == keymap.Structure && t.noDesign() {
+				pairs = []string{k("new_query_tab"), "sql"}
 			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {
