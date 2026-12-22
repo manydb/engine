@@ -394,7 +394,7 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		return t.ws.a.fail(fmt.Errorf("filter the rows first: a bulk update changes every row the filter matches"))
 	}
 	if !t.grid.Editable {
-		return t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
+		return t.ws.a.fail(t.readOnly())
 	}
 	d, ok := db.DialectFor(t.ws.caps.Dialect)
 	if !ok {

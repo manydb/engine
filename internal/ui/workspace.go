@@ -43,8 +43,7 @@ type detailer interface {
 }
 
 type Workspace struct {
-	auditAll func() tea.Cmd // set by the audit dialog: reopen it for every connection
-	a        *App
+	a *App
 	// focusHint is the plain text of the focused frame's key hints from the last render; the status line
 	// leaves out the pairs it already shows, so one key is not advertised twice on screen.
 	focusHint string

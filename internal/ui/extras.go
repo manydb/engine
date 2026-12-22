@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -218,22 +220,23 @@ func auditStyle(th Theme, line string) lipgloss.Style {
 	return th.Dim
 }
 
-// auditLogAction shows the newest audit entries of this connection (all connections with "a").
+// auditLogAction shows the newest audit entries of this connection (all connections with "a", a filter with "/").
 func (w *Workspace) auditLogAction() tea.Cmd {
 	a := w.a
 	sec := a.d.Cfg.Security
 	if !sec.Audit {
 		return a.say("the audit log is off: set audit = true under [security]")
 	}
-	show := func(filter, title string) tea.Cmd {
-		es, err := guard.Read(sec.AuditFile, "", 0)
+	var show func(conn, text string) tea.Cmd
+	show = func(conn, text string) tea.Cmd {
+		es, err := guard.Read(sec.AuditFile, text, 0)
 		if err != nil {
 			return a.fail(err)
 		}
-		if filter != "" {
+		if conn != "" {
 			kept := es[:0:0]
 			for _, e := range es {
-				if e.Connection == filter {
+				if e.Connection == conn {
 					kept = append(kept, e)
 				}
 			}
@@ -245,16 +248,28 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 		lines := auditLines(es)
 		if len(lines) == 0 {
 			lines = []string{"no statements logged yet"}
+			if text != "" {
+				lines = []string{"nothing matches " + strconv.Quote(text)}
+			}
 		}
-		var acts []viewAction
-		if filter != "" {
-			acts = []viewAction{{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return w.auditAll() }}}
+		title := "Audit log: " + cmp.Or(conn, "all connections")
+		if text != "" {
+			title += " · " + strconv.Quote(text)
+		}
+		acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
+			f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
+				func(v map[string]string) tea.Cmd { return show(conn, strings.TrimSpace(v["text"])) })
+			f.onCancel = func() tea.Cmd { return show(conn, text) }
+			a.push(f)
+			return nil
+		}}}
+		if conn != "" {
+			acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
 		}
 		a.push(&textViewDlg{title: title, lines: lines, actions: acts, style: auditStyle})
 		return nil
 	}
-	w.auditAll = func() tea.Cmd { return show("", "Audit log: all connections") }
-	return show(w.conn.Name, "Audit log: "+w.conn.Name)
+	return show(w.conn.Name, "")
 }
 
 // notebookAction runs the SQL editor's text as a notebook and saves the report. Only statements that read are

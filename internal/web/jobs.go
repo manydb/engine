@@ -41,7 +41,7 @@ func (j *job) summary(id string) map[string]any {
 	return m
 }
 
-// jobs lists the session's jobs, newest first.
+// jobs lists the session's jobs, newest first, and says whether the last ping failed (the page asks for this list all the time).
 func (s *Server) jobs(ss *session, r *http.Request) (any, error) {
 	ss.mu.Lock()
 	type kv struct {
@@ -58,7 +58,8 @@ func (s *Server) jobs(ss *session, r *http.Request) (any, error) {
 	for _, e := range l {
 		out = append(out, e.j.summary(e.id))
 	}
-	return map[string]any{"jobs": out}, nil
+	lost, _ := ss.lost.Load().(string)
+	return map[string]any{"jobs": out, "lost": lost}, nil
 }
 
 // jobCancel stops a running job; it stays listed (failed/cancelled) until dismissed with DELETE.

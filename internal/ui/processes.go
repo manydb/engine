@@ -85,6 +85,9 @@ func (w *Workspace) closeSide() {
 	}
 }
 
+// cancelSettles is how long the server gets to end a cancelled query before the list of what still runs is read.
+var cancelSettles = time.Second
+
 // processesLeft opens the process list after a cancel, only when the server still runs something. Keys pressed since then
 // were meant for the pane, so the list does not open under them.
 func (w *Workspace) processesLeft() tea.Cmd { return w.processList(true) }
@@ -166,6 +169,9 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 	var refresh func() tea.Cmd
 	refresh = func() tea.Cmd {
 		return withLister(func(ctx context.Context, pl db.ProcessLister) func() tea.Cmd {
+			if left {
+				time.Sleep(cancelSettles)
+			}
 			ps, err := pl.Processes(ctx)
 			return func() tea.Cmd {
 				p.empty = "no processes"

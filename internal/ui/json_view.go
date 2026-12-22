@@ -4,7 +4,9 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // autoPrettyJSON is [table] auto_pretty_json (set by NewApp).
@@ -38,6 +40,36 @@ func spacedJSON(s string) (string, bool) {
 // gridCellText is cellText, with JSON cells re-spaced when they fit the column (auto_pretty_json).
 func gridCellText(v any, w int) string {
 	s, ok := v.(string)
+	if ok && len(s) > maxCellBytes { // a 1 MB value is not worked through again on every frame
+		n := maxCellBytes
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		return markOrder(cellText(s[:n]))
+	}
+	return markOrder(jsonCellText(v, s, ok, w))
+}
+
+const maxCellBytes = 4000 // far more than a column shows
+
+// markOrder shows the characters that reorder text as <U+202E>: drawn as they are, they would turn the rest of the row around too.
+func markOrder(s string) string {
+	order := func(r rune) bool { return r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 }
+	if strings.IndexFunc(s, order) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if order(r) {
+			fmt.Fprintf(&b, "<U+%04X>", r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func jsonCellText(v any, s string, ok bool, w int) string {
 	if !autoPrettyJSON || !ok {
 		return cellText(v)
 	}

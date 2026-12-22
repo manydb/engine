@@ -300,3 +300,44 @@ func TestFirstRunEnter(t *testing.T) {
 		t.Fatalf("no form:\n%s", h.screen())
 	}
 }
+
+func TestGridCellsOfLongAndReorderedText(t *testing.T) {
+	if got := gridCellText("x\u202egnp.exe", 40); got != "x<U+202E>gnp.exe" {
+		t.Errorf("drawn as %q", got)
+	}
+	if got := gridCellText("שלום 👩‍👩‍👧", 40); got != "שלום 👩‍👩‍👧" { // text that needs no mark keeps its form
+		t.Errorf("drawn as %q", got)
+	}
+	long := strings.Repeat("é", 1<<20)
+	if got := gridCellText(long, 40); len(got) > maxCellBytes || !strings.HasPrefix(long, got) || fit(got, 40) != strings.Repeat("é", 39)+"…" {
+		t.Errorf("a long value is drawn with %d bytes", len(got))
+	}
+}
+
+func TestDriverTabsStayOutOfErrorPanes(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.failRows = errors.New("failed to connect:\n\t127.0.0.1:1: refused")
+	h.connect()
+	h.openCustomers()
+	h.prefix("f")
+	h.typeText("Ann")
+	h.press("enter")
+	h.want("Could not load customers")
+	if strings.Contains(h.screen(), "\t") {
+		t.Errorf("a tab reached the terminal:\n%q", h.screen())
+	}
+	h.want("127.0.0.1:1: refused")
+}
+
+func TestReadOnlyTableSaysWhy(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	tab.hidden = map[string]bool{"id": true}
+	h.pump(tab.load())
+	h.run("set_value")
+	if !strings.Contains(h.a.toast, "the key column id is hidden: show it (C-d ") {
+		t.Errorf("toast %q", h.a.toast)
+	}
+}

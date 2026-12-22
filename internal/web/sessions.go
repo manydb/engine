@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"manydb/internal/config"
@@ -53,8 +54,9 @@ type session struct {
 	dbMu     sync.RWMutex // held for reading while something writes to the current database, for writing while it is switched
 	mu       sync.Mutex
 	lastUsed time.Time
-	busy     int // handlers currently running; the reaper leaves such a session alone
-	gen      int // bumped whenever colCache is cleared, so a stale fetch is not stored
+	lost     atomic.Value // string: why the last keep-alive ping failed, "" = it answered
+	busy     int          // handlers currently running; the reaper leaves such a session alone
+	gen      int          // bumped whenever colCache is cleared, so a stale fetch is not stored
 	migs     map[string]*tools.Migration
 	jobs     map[string]*job // background imports and searches
 	spooled  int64           // bytes reserved by import spools in flight (guarded by mu)
@@ -150,13 +152,21 @@ func (ss *session) keepAlive() {
 	for {
 		select {
 		case <-t.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			ss.o.Sess.Ping(ctx)
-			cancel()
+			ss.pingOnce()
 		case <-ss.stop:
 			return
 		}
 	}
+}
+
+func (ss *session) pingOnce() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	msg := ""
+	if err := ss.o.Sess.Ping(ctx); err != nil {
+		msg = err.Error()
+	}
+	ss.lost.Store(msg)
 }
 
 // close is idempotent. It waits (bounded) for in-flight handlers so they do not lose the pool.

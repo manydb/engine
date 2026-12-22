@@ -288,7 +288,7 @@ func (a *App) say(format string, args ...any) tea.Cmd {
 func (a *App) fail(err error) tea.Cmd { return a.notify(true, err.Error()) }
 
 func (a *App) notify(isErr bool, text string) tea.Cmd {
-	a.toast, a.toastErr = marks(strings.ReplaceAll(text, "\n", " ")), isErr
+	a.toast, a.toastErr = marks(strings.NewReplacer("\n\t", " ", "\n", " ").Replace(text)), isErr
 	a.toastSeq++
 	if a.d.NoTimers {
 		return nil

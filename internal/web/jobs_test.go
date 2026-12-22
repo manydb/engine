@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"manydb/internal/db"
 )
 
 // R-008: a panic in a handler is a 500 for that request, not a dead server, and a panicking job ends as failed.
@@ -98,3 +101,29 @@ func TestJobDiskBudget(t *testing.T) {
 	}
 	_ = io.Discard
 }
+
+// A failed keep-alive ping is in the answer the page asks for all the time, and goes when a ping gets through.
+func TestJobsSayThatTheConnectionIsLost(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	ss := e.s.sessions[id]
+	lost := func() any { return e.ok("GET", "/api/sessions/"+id+"/jobs", nil)["lost"] }
+	if got := lost(); got != "" {
+		t.Fatalf("lost = %v", got)
+	}
+	ok := ss.o.Sess
+	ss.o.Sess = &downSess{ok}
+	ss.pingOnce()
+	if got := lost(); got != "connection refused" {
+		t.Fatalf("lost = %v", got)
+	}
+	ss.o.Sess = ok
+	ss.pingOnce()
+	if got := lost(); got != "" {
+		t.Fatalf("lost = %v", got)
+	}
+}
+
+type downSess struct{ db.Session }
+
+func (*downSess) Ping(context.Context) error { return errors.New("connection refused") }

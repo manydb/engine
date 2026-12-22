@@ -174,6 +174,20 @@ func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
 	if red := h.a.th.Err.Render("  ✗ denied"); !strings.Contains(h.a.render(), red) {
 		t.Error("an error must be red")
 	}
+	h.press("/")
+	h.typeText("DENIED")
+	h.press("enter")
+	h.want(`Audit log: all connections · "DENIED"`)
+	h.want("DROP")
+	h.wantNot("UPDATE customers")
+	h.press("/", "ctrl+u")
+	h.typeText("nowhere")
+	h.press("enter")
+	h.want(`nothing matches "nowhere"`)
+	h.press("/", "esc") // the log comes back as it was
+	h.want(`nothing matches "nowhere"`)
+	h.press("/", "ctrl+u", "enter")
+	h.want("DROP")
 	if strings.Contains(h.screen(), "\x1b[2J") {
 		t.Error("an escape sequence from a logged statement reached the terminal")
 	}

@@ -612,7 +612,7 @@ func TestFlowHiddenKeyColumnMakesGridReadOnly(t *testing.T) {
 	h.press("esc")
 	h.wantNot("customers ●")
 	h.prefix("i")
-	h.want("read-only")
+	h.want("the key column id is hidden")
 	if len(h.a.ws().tab().(*tableTab).grid.Rows) != 3 {
 		t.Error("no row may be added to a grid without its key")
 	}
