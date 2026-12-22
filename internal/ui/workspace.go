@@ -878,11 +878,23 @@ func (w *Workspace) preview() tea.Cmd {
 }
 
 func (w *Workspace) discard() tea.Cmd {
-	if t, ok := w.tab().(interface{ Discard() }); ok {
+	t, ok := w.tab().(interface {
+		Discard()
+		Pending() int
+	})
+	if !ok {
+		return nil
+	}
+	do := func() tea.Cmd {
 		t.Discard()
 		return w.a.say("changes discarded")
 	}
-	return nil
+	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
+	if n := t.Pending(); n > 1 {
+		w.a.push(&confirmDlg{title: fmt.Sprintf("Discard the changes in %d rows?", n), lines: []string{"They cannot be brought back with undo."}, yes: "Discard", danger: true, onYes: do})
+		return nil
+	}
+	return do()
 }
 
 func (w *Workspace) reconnect() tea.Cmd {
