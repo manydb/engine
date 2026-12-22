@@ -102,6 +102,9 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	if sb, ok := w.sess.(db.SQLBackup); ok { // the server backs up itself, to a location it reaches
 		return w.sqlBackup(sb, verb, dbName, restore)
 	}
+	if err := backup.CheckRoute(w.conn); err != nil {
+		return w.a.fail(err)
+	}
 	// T-P3-17: say a missing tool before the form is filled in (a pg restore picks psql or pg_restore by the file).
 	// The form still opens, because Ctrl+t inside it is where the path gets set.
 	missing := ""

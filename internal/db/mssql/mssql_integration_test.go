@@ -2,6 +2,7 @@ package mssql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -575,5 +576,113 @@ func TestIntegrationReadOnlyRefusesWriteBehindSelect(t *testing.T) {
 	}
 	if r, err := s.Exec(ctx, "SELECT count(*) AS [delete] FROM nokey", 0); err != nil || r.Rows[0][0] != int64(3) {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+func save(s db.Session, ch ...db.Change) error {
+	st, err := s.Plan(ch)
+	if err != nil {
+		return err
+	}
+	return s.Apply(ctx, st)
+}
+
+// #61: a write that answers with more rows than are shown is completed, also what a procedure does after them.
+func TestIntegrationCutWriteIsCompleted(t *testing.T) {
+	s := open(t, nil)
+	run := func(q string, limit int) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, q, limit)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	const fill = "INSERT INTO big SELECT TOP 20000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), REPLICATE('x', 200) FROM sys.all_columns a, sys.all_columns b"
+	run("CREATE TABLE big (id int, pad char(200))", 0)
+	run(fill, 0)
+	if r := run("DELETE FROM big OUTPUT deleted.*", 300); len(r.Rows) != 300 || !r.Truncated {
+		t.Errorf("%d rows, cut %v", len(r.Rows), r.Truncated)
+	}
+	if n := run("SELECT count(*) FROM big", 0).Rows[0][0]; n != int64(0) {
+		t.Errorf("%v rows are still there", n)
+	}
+	run(fill, 0)
+	run("CREATE PROCEDURE sweep AS BEGIN SELECT id, pad FROM big; DELETE FROM big; END", 0)
+	run("EXEC sweep", 300)
+	if n := run("SELECT count(*) FROM big", 0).Rows[0][0]; n != int64(0) {
+		t.Errorf("after the procedure %v rows are still there", n)
+	}
+	run("CREATE PROCEDURE late AS BEGIN SELECT 1 AS a; THROW 50001, 'late error', 1; END", 0)
+	if _, err := s.Exec(ctx, "EXEC late", 300); err == nil || !strings.Contains(err.Error(), "late error") {
+		t.Errorf("an error after the rows: %v", err)
+	}
+}
+
+// #64, #65
+func TestIntegrationSaveFindsItsRow(t *testing.T) {
+	s := open(t, nil)
+	run := func(q string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	run("CREATE TABLE ev (at datetime, tm time, small smalldatetime, dt2 datetime2, zoned datetimeoffset, day date, v nvarchar(20))")
+	run("INSERT INTO ev VALUES ('2024-01-02T03:04:05.123', '03:04:05.1234567', '2024-01-02T03:04:00', '2024-01-02T03:04:05.1234567', '2024-01-02T03:04:05.1234567+02:00', '2024-01-02', 'old')," +
+		"('2024-01-02T03:04:05.127', '00:00', '2024-01-02', '2024-01-02', '2024-01-02', '2024-01-02', 'old'), ('2024-01-02T23:59:59.997', '23:59:59.9999999', '2024-01-02', '2024-01-02', '2024-01-02', '2024-01-02', 'old')")
+	ev := db.ObjRef{Schema: "dbo", Name: "ev"}
+	for i, row := range run("SELECT * FROM ev").Rows {
+		for j, col := range []string{"at", "tm", "small", "dt2", "zoned", "day"} { // each column as the only key, so that none hides another
+			val := fmt.Sprintf("%d %s", i, col)
+			key := []db.KeyVal{{Col: col, Val: row[j]}}
+			if err := save(s, db.Change{Kind: db.Update, ObjRef: ev, Key: key, Set: []db.KeyVal{{Col: "v", Val: val}}}); err != nil {
+				t.Errorf("key %s = %v: %v", col, row[j], err)
+			}
+		}
+		if err := save(s, db.Change{Kind: db.Update, ObjRef: ev, Key: []db.KeyVal{{Col: "at", Val: row[0]}}, Set: []db.KeyVal{{Col: "at", Val: row[0]}, {Col: "tm", Val: row[1]}}}); err != nil {
+			t.Errorf("writing the times back: %v", err)
+		}
+		if n := run("SELECT count(*) FROM ev WHERE at IN ('2024-01-02T03:04:05.123', '2024-01-02T03:04:05.127', '2024-01-02T23:59:59.997')").Rows[0][0]; n != int64(3) {
+			t.Errorf("writing a datetime back changed it: %v", run("SELECT CONVERT(varchar(40), at, 126) FROM ev").Rows)
+		}
+	}
+
+	nokey := func(a, b any) db.Change {
+		return db.Change{Kind: db.Delete, ObjRef: db.ObjRef{Schema: "dbo", Name: "nokey"}, Key: []db.KeyVal{{Col: "a", Val: a}, {Col: "b", Val: b}}}
+	}
+	author := func(id int64, name string) db.Change {
+		return db.Change{Kind: db.Update, ObjRef: db.ObjRef{Schema: "dbo", Name: "authors"}, Key: []db.KeyVal{{Col: "id", Val: id}}, Set: []db.KeyVal{{Col: "name", Val: name}}}
+	}
+	if err := save(s, author(1, "changed"), author(99, "x")); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("update of a missing row: %v", err)
+	}
+	if v := run("SELECT name FROM authors WHERE id = 1").Rows[0][0]; v != "Ann" {
+		t.Errorf("the failed save left %v", v)
+	}
+	if err := save(s, author(1, "Ann")); err != nil {
+		t.Errorf("same value: %v", err)
+	}
+	if err := save(s, nokey("dup", int64(1)), nokey("dup", int64(1))); err != nil {
+		t.Errorf("two equal rows: %v", err)
+	}
+	// a trigger that writes without SET NOCOUNT, and one that does nothing to other rows
+	run("CREATE TABLE log1 (id int)")
+	run("CREATE TRIGGER authors_log ON authors AFTER UPDATE AS BEGIN INSERT INTO log1 SELECT id FROM inserted; DELETE FROM log1 WHERE id = -1; END")
+	run("CREATE TRIGGER ev_instead ON ev INSTEAD OF DELETE AS UPDATE ev SET v = 'archived' WHERE 1 = 0")
+	run("CREATE VIEW ev_view AS SELECT id, name FROM authors WHERE name <> 'gone'")
+	run("CREATE TRIGGER ev_view_del ON ev_view INSTEAD OF DELETE AS SET NOCOUNT ON; UPDATE authors SET name = 'gone' WHERE id IN (SELECT id FROM deleted)")
+	if err := save(s, author(2, "Bob2")); err != nil {
+		t.Errorf("table with a trigger: %v", err)
+	}
+	if err := save(s, db.Change{Kind: db.Delete, ObjRef: db.ObjRef{Schema: "dbo", Name: "ev_view"}, Key: []db.KeyVal{{Col: "id", Val: int64(2)}}}); err != nil {
+		t.Errorf("INSTEAD OF trigger: %v", err)
+	}
+
+	quiet := open(t, func(c *config.Connection) { c.Bootstrap = []string{"SET NOCOUNT ON"} })
+	if err := save(quiet, nokey(db.Null, int64(2))); err != nil {
+		t.Errorf("a connection with SET NOCOUNT ON: %v", err)
 	}
 }

@@ -68,10 +68,14 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if !db.IsReadOnly(dialect, req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
 		return map[string]any{"supported": false, "reason": "load more only re-runs read-only statements"}, nil
 	}
-	sess, err := ss.pinned(req.Pin)
+	if err := ss.lostTx(req.Pin); err != nil {
+		return nil, err
+	}
+	sess, release, err := ss.usePin(req.Pin)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 	if stmt, ok := db.PageStatement(dialect, req.Text, req.Limit, req.Offset); ok && req.Cursor == "" { // a result that had a cursor gets a new one below
 		start := time.Now()
 		res, err := sess.Exec(ctx, stmt, 0)

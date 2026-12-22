@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -267,10 +268,15 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 	if where != "" {
 		b.WriteString(" WHERE " + where)
 	}
-	sort := q.Sort
-	if len(sort) == 0 { // LIMIT/OFFSET over an unordered scan shows an updated row twice or not at all
+	sort := slices.Clip(q.Sort)
+	// LIMIT/OFFSET over an unordered scan, or among rows that sort alike, shows a row twice or not at all: the key
+	// settles the order. It follows the last column's direction, so that an index on that column still serves both.
+	if len(sort) == 0 || d.Name != "cql" {
+		desc := len(sort) > 0 && sort[len(sort)-1].Desc
 		for _, k := range q.Key {
-			sort = append(sort, Sort{Column: k})
+			if !slices.ContainsFunc(q.Sort, func(s Sort) bool { return s.Column == k }) {
+				sort = append(sort, Sort{Column: k, Desc: desc})
+			}
 		}
 	}
 	if len(sort) > 0 {

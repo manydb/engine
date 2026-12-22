@@ -26,6 +26,8 @@ type exportReq struct {
 	Limit     int // page and query: like exec, 0 = the connection's row limit, <0 = none
 	Offset    int
 	Text      string
+	ResultID  string // query: the server's copy of an editable result, exported as it is instead of running the statement again
+	Loaded    int    // query: the rows the client shows, Load more included; the file holds as many, whatever the row limit
 	Format    string
 	Gzip      bool
 	Structure bool
@@ -40,7 +42,7 @@ type exportReq struct {
 }
 
 // export writes the file into the response as it is produced (a whole table is paged through
-// export.Table, never held in memory). Page and query exports are bounded by the row limit.
+// export.Table, never held in memory). A page export is bounded by the row limit, a query export by it or by the rows loaded.
 // With Job set a table export runs in the background into a temp file, with progress on the job
 // (poll it or GET .../jobs/{jid}/events) and the finished file at GET .../jobs/{jid}/file.
 func (s *Server) export(ss *session, r *http.Request) (any, error) {
@@ -113,6 +115,12 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 			write = func(w io.Writer) error { return export.Write(w, res, o) }
 		}
 	case "query":
+		if c, _ := ss.result(req.ResultID); req.ResultID != "" && c != nil && c.stmt == req.Text && req.Loaded > 0 && len(c.res.Rows) >= req.Loaded {
+			res := *c.res
+			res.Rows = res.Rows[:req.Loaded]
+			write = func(w io.Writer) error { return export.Write(w, &res, o) }
+			break
+		}
 		dialect := sess.Caps().Dialect
 		st := db.Split(dialect, req.Text)
 		// running it again must not change anything: only read-only statements are exported
@@ -120,6 +128,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 			return nil, bad("only a single read-only statement can be exported")
 		}
 		limit := ss.clampLimit(req.Limit)
+		if req.Loaded > 0 { // the client has fetched this many rows already, page by page
+			limit = req.Loaded
+		}
 		var res *db.Result
 		if res, err = sess.Exec(ctx, st[0].Text, limit); err == nil {
 			if !res.HasRows {

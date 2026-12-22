@@ -162,11 +162,14 @@ type RowQuery struct {
 	Columns []string // visible columns; empty = all
 	Limit   int
 	Offset  int
-	Key     []string // primary key columns in key order; with no Sort the rows are ordered by them so pages are stable
+	Key     []string // primary key columns in key order; they come last in the order of the rows, so that pages are stable
 	// Seek reads the page after a key value instead of skipping Offset rows, which makes walking a whole table
 	// linear: OFFSET n re-reads the n rows before it on every page. Only the engines CanSeek names honour it, and
 	// only with rows sorted by that one column ascending.
 	Seek *Seek
+	// AsStored asks for the text a table holds where the driver would parse it (SQLite dates): for rows that are
+	// edited or restored. An export wants the parsed value.
+	AsStored bool
 }
 
 // Seek is "rows whose Column is greater than After". Column is a single integer key.
@@ -235,6 +238,7 @@ type Statement struct {
 	Args     []any
 	Display  string // Text with args inlined, for Preview/history; falls back to Text
 	ReadOnly bool
+	Check    *RowCheck `json:"-"` // set on a planned change of one row: how to tell that the row is gone
 }
 
 func (s Statement) Shown() string {

@@ -1,12 +1,15 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"manydb/internal/config"
 	"manydb/internal/db"
+	_ "manydb/internal/db/sqlite"
 	"manydb/internal/keymap"
 	"manydb/internal/menus"
+	"manydb/internal/ui"
 	"manydb/internal/websrc"
 	"os"
 	"path/filepath"
@@ -328,14 +331,29 @@ func TestParityCapabilityGating(t *testing.T) {
 	}
 }
 
-// TestParityBootstrapFailureReported: the terminal shows "Bootstrap command failed"; the web returns the failures from POST /sessions.
-func TestParityBootstrapFailureReported(t *testing.T) {
+// TestParityBootstrapRunsOnce: the driver runs the bootstrap statements while it opens the connection. Neither UI runs them
+// again; both list them in the console, and a failing one refuses the connection in both (ui.TestBootstrapOnSQLite).
+func TestParityBootstrapRunsOnce(t *testing.T) {
+	dir := t.TempDir()
 	e := newEnv(t, "")
-	e.s.o.Conns[0].Bootstrap = []string{"select 1", "boom"}
-	e.fake.capsFn = nil
+	e.s.o.Connect = ui.DefaultConnect
+	lite := config.Connection{Name: "c1", Driver: config.SQLite, Database: filepath.Join(dir, "a.db"), Bootstrap: []string{
+		"CREATE TABLE IF NOT EXISTS boots (id INTEGER PRIMARY KEY)", "INSERT INTO boots DEFAULT VALUES", "ATTACH DATABASE '" + filepath.Join(dir, "b.db") + "' AS other"}}
+	bad := lite
+	bad.Name, bad.Bootstrap = "bad", []string{"NOT SQL"}
+	e.s.o.Conns = []config.Connection{lite, bad}
 	out := e.ok("POST", "/api/sessions", map[string]any{"name": "c1"})
-	_ = out["id"]
-	if l, _ := out["bootstrapErrors"].([]any); len(l) != 1 || !strings.Contains(l[0].(string), "boom") {
-		t.Errorf("bootstrapErrors = %v", out["bootstrapErrors"])
+	ss := e.s.sessions[out["id"].(string)]
+	t.Cleanup(ss.close)
+	res, err := ss.o.Sess.Exec(context.Background(), "SELECT count(*) FROM boots", 1)
+	if err != nil || res.Rows[0][0] != int64(1) {
+		t.Fatalf("rows %v, %v: the bootstrap must run once", res, err)
+	}
+	if h, _ := e.hist.List("c1", "", 0); len(h) != 3 || h[0].Source != "bootstrap" {
+		t.Errorf("history = %+v, want the three statements", h)
+	}
+	code, out := e.call("POST", "/api/sessions", map[string]any{"name": "bad"}, "tok")
+	if msg, _ := out["error"].(string); code < 400 || strings.Count(msg, "NOT SQL") != 1 || len(e.s.sessions) != 1 {
+		t.Errorf("a failing bootstrap: %d %v, %d sessions", code, out, len(e.s.sessions))
 	}
 }

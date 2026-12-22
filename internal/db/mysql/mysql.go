@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -176,7 +177,7 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	cfg.Net = "tcp"
 	cfg.Addr = net.JoinHostPort(s.conn.Host, strconv.Itoa(s.conn.EffectivePort()))
 	cfg.DBName = dbname
-	cfg.ParseTime, cfg.Loc = true, time.UTC
+	cfg.Loc = time.UTC // ParseTime stays off: the driver turns 2024-05-00 into 2024-04-30 (see fromBytes)
 	cfg.Timeout = 10 * time.Second
 	cfg.DialFunc = s.dial
 	// Client-side placeholder interpolation: one round trip per query instead of prepare + execute.
@@ -338,7 +339,58 @@ func (s *session) isVersioned(schema, name string) bool {
 }
 
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
-	return db.PlanSQL(db.MySQL, changes)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out := slices.Clone(changes)
+	for i := range out {
+		c := &out[i]
+		if !slices.ContainsFunc(c.Set, func(kv db.KeyVal) bool { _, ok := kv.Val.(string); return ok }) {
+			continue
+		}
+		bits, err := s.bitCols(ctx, c.ObjRef)
+		if err != nil {
+			return nil, err
+		}
+		if c.Set, err = db.TypeValues("mysql", bits, c.Set); err != nil {
+			return nil, err
+		}
+	}
+	return db.PlanSQL(db.MySQL, out)
+}
+
+// bitCols maps the BIT columns of a table to their type (cached with the filter columns, so DDL clears it).
+func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string, error) {
+	key := "bit\x00" + ref.Schema + "." + ref.Name
+	s.mu.RLock()
+	names, ok := s.cols[key]
+	pool := s.pool
+	s.mu.RUnlock()
+	if !ok && pool != nil {
+		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'", s.schemaOf(ref), ref.Name)
+		if err != nil {
+			return nil, fmt.Errorf("column types: %w", err)
+		}
+		defer rows.Close()
+		names = []string{}
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				return nil, fmt.Errorf("column types: %w", err)
+			}
+			names = append(names, n)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("column types: %w", err)
+		}
+		s.mu.Lock()
+		s.cols[key] = names
+		s.mu.Unlock()
+	}
+	out := map[string]string{}
+	for _, n := range names {
+		out[n] = "bit"
+	}
+	return out, nil
 }
 
 // convertArg turns the UI's special cell values into driver values.
@@ -392,17 +444,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return s.applyDDL(ctx, stmts)
 		}
 	}
-	tx, err := s.db().BeginTx(ctx, nil)
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
+	tx, err := c.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	for i, st := range stmts {
-		args := make([]any, len(st.Args))
-		for j, a := range st.Args {
-			args[j] = convertArg(a)
-		}
-		if _, err := tx.ExecContext(ctx, st.Text, args...); err != nil {
+		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
+			discard(c) // it may hold settings that the rest of the batch would have put back (a dump's SET foreign_key_checks = 0)
 			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
 		}
 	}
@@ -415,6 +469,44 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
+// applyOne runs stmts[i] and fails when it is a change of one row and that row is gone.
+func applyOne(ctx context.Context, q interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, stmts []db.Statement, i int) error {
+	r, err := q.ExecContext(ctx, stmts[i].Text, convertArgs(stmts[i].Args)...)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	ck := db.CheckAfter(stmts, i, n)
+	if err != nil || ck == nil {
+		return nil
+	}
+	var found int64
+	// FOR UPDATE reads what is there now, as the UPDATE did; a plain SELECT would still see the transaction's snapshot
+	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(&found)
+	var me *gomysql.MySQLError
+	if errors.As(err, &me) && slices.Contains([]uint16{1064, 1142, 1143, 1235}, me.Number) {
+		return nil // no locking reads on this server, or not for this user: we cannot know
+	}
+	if err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	if found == 0 {
+		return db.ErrRowGone
+	}
+	return nil
+}
+
+func convertArgs(in []any) []any {
+	out := make([]any, len(in))
+	for i, a := range in {
+		out[i] = convertArg(a)
+	}
+	return out
+}
+
 // applyDDL runs a batch holding DDL one statement at a time without a transaction (it could not
 // roll DDL back anyway), stops at the first error and says what was already applied.
 func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
@@ -423,12 +515,14 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		s.cols = map[string][]string{} // DDL may have changed column lists
 		s.mu.Unlock()
 	}()
+	c, err := s.db().Conn(ctx) // one connection for the batch, so that its settings count for all of it
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
 	for i, st := range stmts {
-		args := make([]any, len(st.Args))
-		for j, a := range st.Args {
-			args[j] = convertArg(a)
-		}
-		if _, err := s.db().ExecContext(ctx, st.Text, args...); err != nil {
+		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
+			discard(c) // see Apply
 			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
 		}
 	}
@@ -470,6 +564,9 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return nil, fmt.Errorf("get connection: %w", err)
 	}
 	defer c.Close()
+	if !s.pinned && db.ChangesSession("mysql", q) { // the driver does not reset a connection it gives back
+		defer discard(c)
+	}
 	qctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rows, err := c.QueryContext(qctx, q, args...)
@@ -493,10 +590,21 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return &db.Result{Affected: n, Message: affectedMessage(n)}, nil
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
+	if err == nil && !db.IsReadOnly("mysql", q) {
+		if err := sqlbase.Drain(rows); err != nil {
+			return nil, fmt.Errorf("query: %w", err)
+		}
+		return res, nil
+	}
 	if err == nil && res.Truncated && !s.pinned { // shortcut: a pinned connection is drained (rows.Close), not cancelled, or its transaction would die
 		cancel() // closing the connection beats draining the rest of a huge result set
 	}
 	return res, err
+}
+
+// discard closes the server connection of c instead of giving it back to the pool.
+func discard(c *sql.Conn) {
+	c.Raw(func(any) error { return driver.ErrBadConn })
 }
 
 func affectedMessage(n int64) string {
@@ -512,13 +620,6 @@ func normalize(v any, typ string) any {
 	switch x := v.(type) {
 	case []byte:
 		return fromBytes(x, typ)
-	case time.Time:
-		if x.IsZero() { // the driver maps 0000-00-00 to Go's zero time
-			if typ == "DATE" {
-				return "0000-00-00"
-			}
-			return "0000-00-00 00:00:00"
-		}
 	case int8:
 		return int64(x)
 	case int16:
@@ -560,6 +661,14 @@ func fromBytes(b []byte, typ string) any {
 			var buf [8]byte
 			copy(buf[8-len(b):], b)
 			return binary.BigEndian.Uint64(buf[:])
+		}
+	case "DATE", "DATETIME", "TIMESTAMP":
+		layout := "2006-01-02 15:04:05"
+		if typ == "DATE" {
+			layout = "2006-01-02"
+		}
+		if t, err := time.Parse(layout, string(b)); err == nil { // 2024-05-00, 0000-00-00 and 2024-02-31 stay text
+			return t
 		}
 	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "GEOMETRY", "VECTOR":
 		return b
@@ -649,7 +758,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			return nil, err
 		}
 	}
-	if len(q.Sort) == 0 && q.Key == nil {
+	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	text, args, err := db.BuildSelect(db.MySQL, q, cols)

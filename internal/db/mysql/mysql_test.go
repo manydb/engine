@@ -37,8 +37,8 @@ func TestNormalize(t *testing.T) {
 		{int32(3), "INT", int64(3)},
 		{uint16(3), "UNSIGNED SMALLINT", uint64(3)},
 		{float32(1.5), "FLOAT", 1.5},
-		{time.Time{}, "DATE", "0000-00-00"},
-		{time.Time{}, "DATETIME", "0000-00-00 00:00:00"},
+		{[]byte("0000-00-00"), "DATE", "0000-00-00"},
+		{[]byte("0000-00-00 00:00:00"), "DATETIME", "0000-00-00 00:00:00"},
 		{time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), "DATETIME", time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)},
 		{[]byte("junk"), "INT", "junk"},
 	}

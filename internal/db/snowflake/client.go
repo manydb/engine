@@ -184,7 +184,7 @@ func (c *client) Query(ctx context.Context, text string, args []any, limit int) 
 	if err != nil {
 		return nil, err
 	}
-	run, isRows := strings.TrimRight(strings.TrimSpace(text), "; \t\r\n"), sqlbase.RowStatement(text)
+	run, isRows := strings.TrimRight(strings.TrimSpace(text), "; \t\r\n"), sqlbase.RowStatement("snowflake", text)
 	if w, ok := db.PageStatement("snowflake", run, limit+1, 0); ok && limit > 0 {
 		run = w // let the warehouse stop instead of sending every partition
 	}

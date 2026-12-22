@@ -24,7 +24,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		res     *db.Result // a query result, or the current page of a table
 		page    *db.Result
 	)
-	q, _ := w.tab().(*queryTab)
+	q := queryOf(w.tab())
 	switch t, isTable := w.tab().(*tableTab); {
 	case w.focusSB || w.tab() == nil:
 		if refs := w.sb.markedRefs(); len(refs) > 0 { // marked tables: one file each

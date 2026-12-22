@@ -251,7 +251,10 @@ func (w *Workspace) consoleView(th Theme, W, H int) string {
 		} else {
 			shown = highlight(th, sql, lexLines(w.caps.Dialect, []string{sql})[0])
 		}
-		line := " " + th.Dim.Render(l.At.Format("15:04:05")) + " " + mark + " " + shown + th.Dim.Render("  "+l.Dur.Round(time.Millisecond).String())
+		line := " " + th.Dim.Render(l.At.Format("15:04:05")) + " " + mark + " " + shown
+		if l.Dur > 0 { // a bootstrap statement is not timed: the driver ran it
+			line += th.Dim.Render("  " + l.Dur.Round(time.Millisecond).String())
+		}
 		if w.focusConsole && i == cur {
 			line = th.SelRow.Render(fit(line, W))
 		}

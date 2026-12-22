@@ -3,6 +3,7 @@ package backup
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -370,5 +371,73 @@ func TestCommonOptionsForTool(t *testing.T) {
 				t.Errorf("%s offered %q but Plan refuses: %v", file, o.Flag, err)
 			}
 		}
+	}
+}
+
+// The tools dial on their own: "localhost" behind a tunnel must not become this machine.
+func TestPlanRefusesTunnels(t *testing.T) {
+	fakeTools(t, "pg_dump", "psql", "pg_restore", "mysqldump", "mysql", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")
+	for _, driver := range []string{"postgres", "mysql", "mongodb", "redis", "clickhouse"} {
+		for _, restore := range []bool{false, true} {
+			c := config.Connection{Driver: driver, Host: "localhost", User: "u", Database: "d", SSH: &config.SSH{Host: "bastion"}}
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s ssh restore=%v: %v", driver, restore, err)
+			}
+			c.SSH, c.SocksProxy = &config.SSH{}, "127.0.0.1:1080"
+			if _, err := Plan(Options{Conn: c, File: "f"}, restore); !errors.Is(err, ErrTunnel) {
+				t.Errorf("%s socks restore=%v: %v", driver, restore, err)
+			}
+		}
+	}
+}
+
+// #73: MariaDB's tools have no --ssl-mode, and they are often installed under MySQL's names.
+func TestPlanMariaDBSSL(t *testing.T) {
+	dir := t.TempDir()
+	tool := func(name, version string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n[ \"$1\" = --version ] && echo '"+version+"'\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/bin")
+	args := func(driver, mode string, restore bool) string {
+		c := config.Connection{Driver: driver, Host: "h", Port: 1, User: "u", Database: "d", SSLMode: mode, SSLCA: "ca.pem", SSLCert: "c.pem", SSLKey: "k.pem"}
+		cmd, err := Plan(Options{Conn: c, File: "f"}, restore)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := strings.Join(cmd.Args[1:], " ")
+		_, a, _ = strings.Cut(a, "-u u ")
+		a, _, _ = strings.Cut(strings.Replace(a, " --single-transaction", " --", 1), " -- ")
+		return strings.TrimSuffix(a, " --")
+	}
+	const files = " --ssl-ca=ca.pem --ssl-cert=c.pem --ssl-key=k.pem"
+	tool("mariadb-dump", "mariadb-dump from 11.4.14-MariaDB, client 10.19 for debian-linux-gnu (aarch64)")
+	tool("mariadb", "") // says nothing: the name decides
+	for mode, want := range map[string]string{
+		"disable":         "--skip-ssl",
+		"prefer":          "--skip-ssl-verify-server-cert" + files,
+		"require":         "--ssl --skip-ssl-verify-server-cert" + files,
+		"verify-ca":       "--ssl --ssl-verify-server-cert" + files,
+		"verify-full":     "--ssl --ssl-verify-server-cert" + files,
+		"verify-identity": "--ssl --ssl-verify-server-cert" + files,
+	} {
+		for _, restore := range []bool{false, true} {
+			if got := args("mariadb", mode, restore); got != want {
+				t.Errorf("%s restore=%v: %q, want %q", mode, restore, got, want)
+			}
+		}
+	}
+	tool("mysqldump", "mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for debian-linux-gnu (x86_64)")
+	if got := args("mysql", "require", false); got != "--ssl --skip-ssl-verify-server-cert"+files {
+		t.Errorf("MariaDB's mysqldump: %q", got)
+	}
+	tool("mysqldump", "mysqldump  Ver 8.4.13 for Linux on aarch64 (MySQL Community Server - GPL)")
+	if got := args("mysql", "verify-ca", false); got != "--ssl-mode=VERIFY_CA"+files {
+		t.Errorf("MySQL's mysqldump: %q", got)
+	}
+	os.Remove(filepath.Join(dir, "mariadb-dump"))
+	if got := args("mariadb", "require", false); got != "--ssl-mode=REQUIRED"+files {
+		t.Errorf("MariaDB with MySQL's mysqldump: %q", got)
 	}
 }

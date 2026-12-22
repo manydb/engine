@@ -80,6 +80,14 @@ func TestBuildOptions(t *testing.T) {
 	if _, err := buildOptions(config.Connection{Host: "h", Bootstrap: []string{`SET "x`}}, nil); err == nil {
 		t.Error("bad bootstrap accepted")
 	}
+	// SELECT picks the session's db, so the db shown is the db used and it can be changed later
+	o, err = buildOptions(config.Connection{Host: "h", Database: "3", Bootstrap: []string{"select 5"}}, nil)
+	if err != nil || o.DB != 5 || o.OnConnect == nil || o.OnConnect(t.Context(), nil) != nil {
+		t.Errorf("SELECT in bootstrap: db %d, %v", o.DB, err)
+	}
+	if _, err := buildOptions(config.Connection{Host: "h", Bootstrap: []string{"SELECT x"}}, nil); err == nil {
+		t.Error("SELECT x accepted")
+	}
 }
 
 func TestRender(t *testing.T) {

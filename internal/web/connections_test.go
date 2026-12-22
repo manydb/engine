@@ -102,8 +102,8 @@ func TestConnectionsExportImport(t *testing.T) {
 		t.Fatalf("wrong passphrase: %d", code)
 	}
 	out := e.ok("POST", "/api/connections/import", map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(b), "passphrase": "s3cret"})
-	if s := out["skipped"].([]any); len(s) != 1 || s[0] != "c1" || len(out["added"].([]any)) != 0 {
-		t.Fatalf("an existing name is skipped: %v", out)
+	if s := out["renamed"].([]any); len(s) != 1 || s[0] != "c1 → c1 (imported)" || out["added"].([]any)[0] != "c1 (imported)" {
+		t.Fatalf("a taken name is renamed: %v", out)
 	}
 	// a file with a new name is added and saved
 	e.s.o.Conns[0].Name = "c9"
@@ -111,10 +111,10 @@ func TestConnectionsExportImport(t *testing.T) {
 	nb, _ := io.ReadAll(b2.Body)
 	e.s.o.Conns[0].Name = "c1"
 	out = e.ok("POST", "/api/connections/import", map[string]any{"contentBase64": base64.StdEncoding.EncodeToString(nb), "passphrase": "s3cret"})
-	if a := out["added"].([]any); len(a) != 1 || a[0] != "c9" {
+	if a := out["added"].([]any); len(a) != 2 || a[0] != "c9" || a[1] != "c1 (imported) (imported)" {
 		t.Fatalf("add: %v", out)
 	}
-	if saved, _ := config.LoadConnections(e.s.o.ConnPath); len(saved) != 2 {
+	if saved, _ := config.LoadConnections(e.s.o.ConnPath); len(saved) != 4 || saved[0].Password != "pw" {
 		t.Fatalf("saved: %v", saved)
 	}
 }
@@ -193,5 +193,21 @@ func TestAskPasswordOverTheWire(t *testing.T) {
 	}
 	if code, _ = e.call("POST", "/api/sessions", map[string]any{"name": "ask", "password": "pw"}, "tok"); code != 200 {
 		t.Errorf("with a password: %d", code)
+	}
+}
+
+// An import must not write the list from memory over a file that was edited by hand and has a mistake in it.
+func TestConnectionsImportLeavesABrokenFileAlone(t *testing.T) {
+	e := newEnv(t, "")
+	const edited = "[[connection]]\nname = \"c1\"\ndriver = \"postgres\"\nhost = \"by-hand\"\nsafe_mode = \"bogus\"\n"
+	if err := os.WriteFile(e.s.o.ConnPath, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := base64.StdEncoding.EncodeToString([]byte("[[connection]]\nname = \"new\"\ndriver = \"postgres\"\nhost = \"h\"\n"))
+	if code, r := e.call("POST", "/api/connections/import", map[string]any{"contentBase64": src}, "tok"); code != 409 {
+		t.Fatalf("%d %v", code, r)
+	}
+	if b, _ := os.ReadFile(e.s.o.ConnPath); string(b) != edited {
+		t.Fatalf("the file was rewritten: %s", b)
 	}
 }

@@ -8,10 +8,13 @@ import (
 
 var colorRe = regexp.MustCompile(`^(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}))?$`)
 
-func (ss *session) color() string {
+func (ss *session) color() string { return ss.connection().Color }
+
+// connection is a copy of the session's connection: setColor may be changing it, so the whole struct is only read here.
+func (ss *session) connection() config.Connection {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	return ss.conn.Color
+	return ss.conn
 }
 
 // setColor changes the colour of the open session and of the saved connection (not one from a [[source]] file).

@@ -63,3 +63,20 @@ func TestM5ExplainShowsTree(t *testing.T) {
 		t.Fatalf("execs %v", h.fake.execs)
 	}
 }
+
+func TestExplainNeverRunsAStatement(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.typeText("ANALYZE DELETE FROM customers")
+	before := len(h.fake.execs)
+	h.run("explain")
+	h.want("ANALYZE")
+	h.queryTab().ed.SetText("select 1; delete from customers")
+	h.queryTab().ed.SelectAll()
+	h.run("explain")
+	h.want("exactly one statement")
+	if len(h.fake.execs) != before {
+		t.Fatalf("sent %v", h.fake.execs[before:])
+	}
+}
