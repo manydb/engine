@@ -245,6 +245,48 @@ func (p *pager) plan(rid string, keys map[int]string) (int, map[string]any) {
 	return p.call("POST", "/api/sessions/"+p.id+"/plan", map[string]any{"resultId": rid, "updates": ups}, "tok")
 }
 
+// web#71: a query export holds the rows that are loaded, not only the first page.
+func TestExportAfterLoadMore(t *testing.T) {
+	e, cf := cursorEnv(t, nil)
+	p := &pager{env: e, id: e.open()}
+	export := func(body map[string]any) string {
+		t.Helper()
+		body["mode"], body["format"] = "query", "csv"
+		b, _ := io.ReadAll(e.post("/api/sessions/"+p.id+"/export", body).Body)
+		return strings.ReplaceAll(strings.TrimSpace(string(b)), "\r", "")
+	}
+	rid, _ := p.run(editable, "q1")["resultId"].(string)
+	p.more(rid, 2)
+	n := len(cf.execs)
+	got := export(map[string]any{"text": editable, "resultId": rid, "loaded": 4})
+	if lines := strings.Split(got, "\n"); len(lines) != 5 || !strings.HasPrefix(lines[4], "4,") {
+		t.Errorf("the copy of an editable result: %q", got)
+	}
+	if len(cf.execs) != n {
+		t.Errorf("it ran the statement again: %v", cf.execs[n:])
+	}
+	for _, body := range []map[string]any{
+		{"text": "delete from t1", "resultId": rid, "loaded": 4}, // not that result's statement
+		{"text": "delete from t1", "loaded": 4},
+	} {
+		if got := export(body); !strings.Contains(got, "read-only statement") {
+			t.Errorf("%v: %s", body, got)
+		}
+	}
+
+	e2 := newEnvCfg(t, "", func(c *config.Config) { c.General.RowLimit = 2 })
+	var limits []int
+	e2.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) {
+		return &ui.Opened{Sess: orderedSess{e2.fake, 9, &limits}}, nil
+	}
+	e, p = e2, &pager{env: e2, id: e2.open()}
+	export(map[string]any{"text": "select id from t", "limit": 2, "loaded": 6})
+	export(map[string]any{"text": "select id from t", "limit": 50})
+	if fmt.Sprint(limits) != "[6 2]" {
+		t.Errorf("limits = %v, want the loaded rows, then the row limit", limits)
+	}
+}
+
 func TestGrownResultStaysEditable(t *testing.T) {
 	e, cf := cursorEnv(t, nil)
 	p := &pager{env: e, id: e.open()}
