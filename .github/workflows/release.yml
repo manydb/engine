@@ -40,9 +40,15 @@ jobs:
             git push origin "$tag"
           fi
           echo "Releasing $tag" >>"$GITHUB_STEP_SUMMARY"
+      - id: sign
+        name: Sign the release when a public key is committed
+        run: |
+          if go run ./scripts/relsign enabled; then echo "skip=" >>"$GITHUB_OUTPUT"
+          else echo "skip=--skip=sign" >>"$GITHUB_OUTPUT"; echo "::warning::release_keys.pub lists no key: this release is not signed"; fi
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean
+          args: release --clean ${{ steps.sign.outputs.skip }}
         env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

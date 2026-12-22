@@ -45,5 +45,13 @@ archives:
 checksum:
   name_template: checksums.txt
 
+# checksums.txt.sig, which update.go verifies. The release workflow skips this until a public key is in
+# internal/relsign/release_keys.pub; from then on a release without RELEASE_SIGNING_KEY fails.
+signs:
+  - artifacts: checksum
+    signature: "${artifact}.sig"
+    cmd: go
+    args: ["run", "./scripts/relsign", "sign", "${artifact}", "${signature}"]
+
 changelog:
   sort: asc

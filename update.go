@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"manydb/internal/relsign"
 )
 
 const maxArchive = 200 << 20 // a release archive is ~30 MB; anything far bigger is not ours
@@ -31,6 +34,8 @@ type updater struct {
 	exe     string // the binary to replace
 	goos    string
 	goarch  string
+	keys    []ed25519.PublicKey // release keys this build trusts; with none, only the checksum is checked
+	keysErr error
 }
 
 func newUpdater() *updater {
@@ -38,7 +43,8 @@ func newUpdater() *updater {
 	if p, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = p
 	}
-	return &updater{client: &http.Client{Timeout: 2 * time.Minute}, api: latestAPIURL, current: versionString(), exe: exe, goos: runtime.GOOS, goarch: runtime.GOARCH}
+	keys, err := relsign.Keys()
+	return &updater{client: &http.Client{Timeout: 2 * time.Minute}, api: latestAPIURL, current: versionString(), exe: exe, goos: runtime.GOOS, goarch: runtime.GOARCH, keys: keys, keysErr: err}
 }
 
 // managed: a package manager owns this binary and updates it itself.
@@ -125,10 +131,9 @@ func (u *updater) get(url string, limit int64) ([]byte, error) {
 	return b, err
 }
 
-// install downloads this platform's archive (goreleaser's manydb_<version>_<os>_<arch>.tar.gz or .zip), checks it
-// against the release's checksums.txt, and swaps the binary in with a rename, so a failure leaves the old one.
-// shortcut: the checksum proves the download is the release's file, not who made the release; sign releases
-// (cosign / minisign) and verify that here if the GitHub account itself must not be trusted.
+// install downloads this platform's archive (goreleaser's manydb_<version>_<os>_<arch>.tar.gz or .zip), checks the
+// signature of the release's checksums.txt and the archive against it, and swaps the binary in with a rename, so a
+// failure leaves the old one. The archive's name carries the version, so an old signed release cannot pass as a new one.
 func (u *updater) install(rel release) error {
 	ext := ".tar.gz"
 	if u.goos == "windows" {
@@ -150,6 +155,9 @@ func (u *updater) install(rel release) error {
 
 	sums, err := u.get(sumURL, 1<<20)
 	if err != nil {
+		return err
+	}
+	if err := u.verify(rel, sums); err != nil {
 		return err
 	}
 	want := ""
@@ -196,6 +204,25 @@ func (u *updater) install(rel release) error {
 		return nil
 	}
 	return os.Rename(tmp, u.exe)
+}
+
+// verify checks checksums.txt against its signature. A build that trusts a key refuses an unsigned release.
+func (u *updater) verify(rel release, sums []byte) error {
+	if u.keysErr != nil {
+		return u.keysErr
+	}
+	if len(u.keys) == 0 {
+		return nil
+	}
+	sigURL := u.asset(rel, relsign.SigName)
+	if sigURL == "" {
+		return errors.New("the release is not signed")
+	}
+	sig, err := u.get(sigURL, 4<<10)
+	if err != nil {
+		return err
+	}
+	return relsign.Verify(u.keys, sums, sig)
 }
 
 // extract returns the manydb binary from a release archive.

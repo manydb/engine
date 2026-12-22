@@ -16,7 +16,7 @@ smoke:
 	MANYDB_INTEGRATION=1 go test -count=1 ./...
 # Cross-platform archives into dist/ without publishing (needs goreleaser).
 release:
-	goreleaser release --snapshot --clean
+	goreleaser release --snapshot --clean --skip=sign
 docker:
 	docker build -t manydb --build-arg VERSION=$$(git describe --tags --always --dirty) .
 # Both UIs offer the same menus, actions and config keys (M14). The web side is read from a checkout of
