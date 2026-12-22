@@ -578,7 +578,21 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no such endpoint"})
 	})
 	m.HandleFunc("/", s.static)
-	return m
+	return noFrames(m)
+}
+
+// noFrames keeps the app out of other pages: it shows no frames itself, and nothing else has a reason to show it in one.
+func noFrames(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		switch r.Header.Get("Sec-Fetch-Dest") {
+		case "iframe", "frame", "embed", "object":
+			http.Error(w, "manydb cannot be shown inside another page", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // static serves the embedded Vite build; unknown paths fall back to index.html (SPA routing).

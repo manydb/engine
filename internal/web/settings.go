@@ -41,8 +41,9 @@ func schemaFields(c config.Config) []schemaField {
 	return out
 }
 
-// pathSettings are the settings the browser may not change: they point the server at files or folders.
-var pathSettings = []string{"general.migrations_dir", "queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key"}
+// pathSettings are the settings the browser may not change: they point the server at files or folders, or, for the
+// audit log, would let a session end its own record.
+var pathSettings = []string{"general.migrations_dir", "queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key", "security.audit", "security.audit_file"}
 
 const commentsWarning = "comments in config.toml were not kept"
 
@@ -55,9 +56,9 @@ func (s *Server) putSettings(r *http.Request) (any, error) {
 	if len(in.Values) == 0 {
 		return nil, bad("no values to save")
 	}
-	for _, k := range pathSettings { // these name files or folders on the server: only config.toml itself may set them
+	for _, k := range pathSettings { // only config.toml itself may set these
 		if _, ok := in.Values[k]; ok {
-			return nil, bad("%s names a path on the server and can only be edited in config.toml", k)
+			return nil, bad("%s can only be edited in config.toml, not from the browser", k)
 		}
 	}
 	had := config.HasComments(s.configPath())
