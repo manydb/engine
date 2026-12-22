@@ -20,21 +20,47 @@ type Options struct {
 	UI    string // tui | web | mcp | schedule, recorded with every entry
 }
 
-// Wrap returns sess with the connection's mask rules and the audit log applied; sess itself when neither is
-// asked for. The connection's rules were validated when it was loaded; an invalid list here refuses the
+// Wrap returns sess with the connection's mask rules, the audit log and read_only applied; sess itself when none
+// is needed. The connection's rules were validated when it was loaded; an invalid list here refuses the
 // connection rather than show unmasked data.
 func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error) {
 	rules, err := ParseRules(conn.Mask)
 	if err != nil {
 		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
 	}
-	if sess == nil || len(rules) == 0 && o.Audit == nil {
+	if sess == nil || len(rules) == 0 && o.Audit == nil && !refusesWrites(conn) {
 		return sess, nil
 	}
 	if _, ok := sess.(wrapped); ok {
 		return sess, nil // already wrapped (a fake Connect in tests may hand the same session twice)
 	}
 	return pick(&session{Session: sess, conn: conn, rules: rules, o: o}), nil
+}
+
+// driverReadOnly are the drivers that refuse writes on a read_only connection themselves (most also on the server).
+// Every other driver, a new one included, is guarded here, so no front end can forget the check.
+var driverReadOnly = map[string]bool{
+	config.Postgres: true, config.Cockroach: true, config.Redshift: true, config.Greenplum: true, config.Vertica: true,
+	config.MySQL: true, config.MariaDB: true, config.SingleStore: true,
+	config.SQLite: true, config.DuckDB: true, config.MSSQL: true, config.Oracle: true, config.Snowflake: true, config.BigQuery: true,
+}
+
+func refusesWrites(c config.Connection) bool { return c.ReadOnly && !driverReadOnly[c.Driver] }
+
+type bootKey struct{}
+
+// Bootstrap marks ctx as running the connection's own bootstrap statements. They are session settings (USE, SET,
+// CONSISTENCY) from the connection's configuration, which the classifier does not call reads.
+func Bootstrap(ctx context.Context) context.Context { return context.WithValue(ctx, bootKey{}, true) }
+
+// refuse returns the read_only error when one of stmts would change data; the attempt goes to the audit log.
+func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.Statement) error {
+	if !refusesWrites(s.conn) || ctx.Value(bootKey{}) != nil || !db.WritesRefused(s.Session.Caps().Dialect, stmts) {
+		return nil
+	}
+	err := errors.New(db.ReadOnlyRefusal)
+	s.audit(action, shown, time.Now(), 0, err)
+	return err
 }
 
 type wrapped interface{ guarded() }
@@ -86,6 +112,9 @@ func (s *session) before(action, stmt string) error {
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if err := s.refuse(ctx, "exec", stmt, db.Statement{Text: stmt}); err != nil {
+		return nil, err
+	}
 	write := !db.IsReadOnly(s.Session.Caps().Dialect, stmt)
 	if write {
 		if err := s.before("exec", stmt); err != nil {
@@ -150,6 +179,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		shown[i] = st.Shown() // the display form: values inlined, passwords hidden by the planner
 	}
 	text := strings.Join(shown, ";\n")
+	if err := s.refuse(ctx, "apply", text, stmts...); err != nil {
+		return err
+	}
 	if err := s.before("apply", text); err != nil {
 		return err
 	}
@@ -180,6 +212,9 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	pl, ok := s.Session.(db.ProcessLister)
 	if !ok {
 		return errors.New("this engine cannot stop a running statement")
+	}
+	if err := s.refuse(ctx, "kill", "kill process "+id, db.Statement{Text: "KILL " + id}); err != nil {
+		return err
 	}
 	if err := s.before("kill", id); err != nil {
 		return err

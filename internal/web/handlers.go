@@ -12,6 +12,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/guard"
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
@@ -286,7 +287,7 @@ func (ss *session) runBootstrap(ctx context.Context) []string {
 	for _, st := range ss.conn.Bootstrap {
 		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		start := time.Now()
-		_, err := ss.o.Sess.Exec(cctx, st, 1)
+		_, err := ss.o.Sess.Exec(guard.Bootstrap(cctx), st, 1)
 		cancel()
 		ss.record(st, "bootstrap", time.Since(start), "")
 		if err != nil {
