@@ -607,3 +607,33 @@ func TestBasicLoginIsASecret(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// With masks a request is judged by its path, so a path that can be read in two ways is not sent.
+func TestMaskedPaths(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, func(c *config.Connection) { c.Mask = []string{"email"} })
+	for _, p := range []string{"/people/_mapping/../_search", "/people/./_search", "/people//_search", "/people/_mapping/%2e%2e/_search", "/people/%5fsearch", "/people%2F_search/_mapping"} {
+		before := len(f.grep("GET /"))
+		if _, err := s.Exec(ctx, "GET "+p, 5); err != errMasked {
+			t.Errorf("%s: %v", p, err)
+		}
+		if len(f.grep("GET /")) != before {
+			t.Errorf("%s was sent", p)
+		}
+	}
+	f.canned["GET /people/_doc/a/b c"] = `{"_id":"a/b c","_source":{"n":1}}`
+	f.canned["GET /café/_search"] = `{"hits":{"hits":[{"_id":"1","_source":{"n":1}}]}}`
+	f.canned["DELETE /_all/_alias/été"] = `{"acknowledged":true}`
+	for _, q := range []string{"GET /people/_doc/a%2Fb%20c", "GET /caf%C3%A9/_search"} {
+		if r, err := s.Exec(ctx, q, 5); err != nil || len(r.Rows) != 1 {
+			t.Errorf("%s: %+v %v", q, r, err)
+		}
+	}
+	st, err := s.PlanAdmin(db.OpDropObject, db.ObjRef{Name: "été", Kind: db.KindView}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Errorf("drop an alias with an escaped name: %v", err)
+	}
+}
