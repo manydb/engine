@@ -158,7 +158,7 @@ func (g *Grid) lastVisible() int {
 func (g *Grid) Resize(col, dx int) {
 	if col >= 0 && col < len(g.Cols) {
 		c := &g.Cols[col]
-		c.Width = clamp(c.Width+dx, 4, 120)
+		c.Width, c.Sized = clamp(c.Width+dx, 4, 120), true
 	}
 }
 

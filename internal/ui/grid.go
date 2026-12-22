@@ -32,6 +32,7 @@ type gridCol struct {
 	PK     bool
 	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
 	Width  int
+	Sized  bool // the user chose Width, so new rows do not change it
 }
 
 type gridRow struct {
@@ -75,9 +76,9 @@ type Grid struct {
 
 // SetData replaces the contents with a fresh result (drops pending edits and undo history).
 func (g *Grid) SetData(cols []gridCol, rows [][]any) {
-	old := map[string]int{}
+	old := map[string]gridCol{}
 	for _, c := range g.Cols {
-		old[c.Name] = c.Width
+		old[c.Name] = c
 	}
 	g.Cols = cols
 	g.Rows = make([]*gridRow, len(rows))
@@ -85,10 +86,11 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 		g.Rows[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
 	}
 	for i := range g.Cols {
-		if w, ok := old[g.Cols[i].Name]; ok && w > 0 {
-			g.Cols[i].Width = w
+		// A column only grows on its own: another page or sort order can hold longer values than the first rows.
+		if o := old[g.Cols[i].Name]; o.Sized {
+			g.Cols[i].Width, g.Cols[i].Sized = o.Width, true
 		} else {
-			g.Cols[i].Width = autoWidth(g.Cols[i], rows, i)
+			g.Cols[i].Width = max(o.Width, autoWidth(g.Cols[i], rows, i))
 		}
 	}
 	// Keep the cursor when the same columns come back (reload after commit/sort); otherwise start over.
@@ -111,6 +113,11 @@ func (g *Grid) Append(rows [][]any) {
 		add[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
 	}
 	g.Rows = append(g.Rows, add...)
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, autoWidth(*c, rows, i))
+		}
+	}
 	for _, h := range [][]gridSnapshot{g.undo, g.redo} { // an undo step takes back an edit, not the loaded rows
 		for i := range h {
 			h[i].rows = append(h[i].rows, add...)
@@ -126,7 +133,7 @@ func (g *Grid) Append(rows [][]any) {
 	}
 }
 
-func sameNames(old map[string]int, cols []gridCol) bool {
+func sameNames(old map[string]gridCol, cols []gridCol) bool {
 	if len(old) != len(cols) {
 		return false
 	}

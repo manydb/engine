@@ -609,3 +609,26 @@ func TestReplaceFoldNonASCII(t *testing.T) {
 		t.Fatalf("got %q %v", got, ok)
 	}
 }
+
+func TestColumnsGrowWithLaterPages(t *testing.T) {
+	cols := func() []gridCol { return []gridCol{{Name: "id"}, {Name: "label"}} }
+	g := &Grid{W: 80, H: 10}
+	g.SetData(cols(), [][]any{{int64(1), "label 1"}})
+	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
+	if v := stripANSI(g.View(NewTheme(configTheme()), true)); !strings.Contains(v, "99901│label 99901") {
+		t.Errorf("a later page is cut:\n%s", v)
+	}
+	g.SetData(cols(), [][]any{{int64(2), "x"}})
+	if w := g.Cols[1].Width; w != 11 {
+		t.Errorf("a column shrank to %d between pages", w)
+	}
+	g.Append([][]any{{int64(1234567), "x"}}) // Load more
+	if w := g.Cols[0].Width; w != 7 {
+		t.Errorf("Load more left the id column %d wide", w)
+	}
+	g.Resize(1, -5)
+	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
+	if w := g.Cols[1].Width; w != 6 {
+		t.Errorf("the width the user chose became %d", w)
+	}
+}
