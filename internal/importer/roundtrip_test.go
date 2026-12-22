@@ -231,7 +231,7 @@ func TestEveryRowIsExported(t *testing.T) {
 func TestImportIsOneTransaction(t *testing.T) {
 	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
 		if c.name == "duckdb" || c.name == "clickhouse" || c.name == "oracle" {
-			t.Skip("each batch is on its own here")
+			t.Skip("each batch is on its own here, and Oracle commits CREATE TABLE (its rows: TestIntegrationImport)")
 		}
 		count := func() string { return db.FormatValue(query(t, s, on("SELECT COUNT(*) FROM T ")).Rows[0][0]) }
 		before := count()
