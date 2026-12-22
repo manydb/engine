@@ -195,7 +195,7 @@ func (d Dialect) Literal(v any) string {
 		}
 		return "FALSE"
 	case time.Time:
-		return "'" + x.Format("2006-01-02 15:04:05.999999") + "'"
+		return "'" + x.Format("2006-01-02 15:04:05.999999999") + "'"
 	default:
 		return fmt.Sprint(x)
 	}
