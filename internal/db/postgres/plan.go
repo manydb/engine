@@ -128,7 +128,11 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		nq := qname(ref.Schema, newName)
 		out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL)")}
 		if opt(opts, "with_data") {
-			out = append(out, stmt("INSERT INTO "+nq+" OVERRIDING SYSTEM VALUE SELECT * FROM "+qn), stmt(resyncSequences(ref.Schema, newName, nq)))
+			ins, err := s.copyRows(ref, qn, nq)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, stmt(ins), stmt(resyncSequences(ref.Schema, newName, nq)))
 		}
 		return out, nil
 	case db.OpRenameObject:
@@ -138,6 +142,34 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		return []db.Statement{stmt("ALTER " + word + " " + qn + " RENAME TO " + ident(newName))}, nil
 	}
 	return nil, fmt.Errorf("unsupported operation %q", op)
+}
+
+// copyRows is the INSERT that copies every row of ref (qn) into its clone nq. Generated columns are left out: the
+// clone computes them again, and an INSERT cannot set them.
+func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
+	into, from := "", "*"
+	if s.p() != nil { // no connection (unit tests): copy everything
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cols, err := s.columns(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		var names []string
+		for _, c := range cols {
+			if !c.Generated() {
+				names = append(names, c.Name)
+			}
+		}
+		if len(names) == 0 && len(cols) > 0 {
+			return "", errors.New("clone: the table has no copyable columns")
+		}
+		if len(names) < len(cols) {
+			from = quoteList(names)
+			into = " (" + from + ")"
+		}
+	}
+	return "INSERT INTO " + nq + into + " OVERRIDING SYSTEM VALUE SELECT " + from + " FROM " + qn, nil
 }
 
 // resyncSequences gives a clone its own sequence for every serial column (LIKE copies the source's

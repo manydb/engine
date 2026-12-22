@@ -245,7 +245,7 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if req.Seed == 0 {
 		req.Seed = time.Now().UnixNano()
 	}
-	changes := tools.FakeRows(cols, req.N, req.Seed)
+	changes := tools.FakeRows(ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
 	for i := range changes {
 		changes[i].ObjRef = req.Ref
 	}
