@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"regexp"
 	"sort"
 	"strconv"
@@ -83,6 +84,7 @@ func (s *session) fetch(ctx context.Context, key, typ string, start, n int) ([][
 		for i, v := range vs {
 			rows = append(rows, []any{int64(start + i), cell(v)})
 		}
+		s.rememberList(key, start, vs)
 	case "zset":
 		zs, err := cl.ZRangeWithScores(ctx, key, int64(start), int64(start+n-1)).Result()
 		if err != nil {
@@ -122,6 +124,24 @@ func (s *session) fetch(ctx context.Context, key, typ string, start, n int) ([][
 		return window(rows, start, n), nil
 	}
 	return rows, nil
+}
+
+var listSeed = maphash.MakeSeed()
+
+// rememberList keeps a hash of the loaded list elements: an edit names its element by index only, and a push at the
+// head by another client moves every element, so Plan checks that the index still holds what was shown.
+func (s *session) rememberList(key string, start int, vs []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lists == nil || s.lists[key] == nil && len(s.lists) >= 32 { // shortcut: past 32 open lists the older ones lose the check
+		s.lists = map[string]map[int]uint64{}
+	}
+	if s.lists[key] == nil || start == 0 {
+		s.lists[key] = map[int]uint64{}
+	}
+	for i, v := range vs {
+		s.lists[key][start+i] = maphash.String(listSeed, v)
+	}
 }
 
 // streamMark says the stream entries from offset on are read by XRANGE starting at from. sig is
@@ -184,6 +204,7 @@ func (s *session) loadAll(ctx context.Context, key, typ string) (rows [][]any, c
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	q.Name = realKey(q.Name)
 	typ, err := s.typeOf(ctx, q.Name)
 	if err != nil {
 		return nil, err
@@ -258,8 +279,9 @@ func rowDoc(typ string, names []string, row []any) string {
 	for i, n := range names {
 		v := row[i]
 		if b, ok := v.([]byte); ok {
-			v = string(b)
+			v = db.FormatValue(b)
 		}
+		v = finite(v)
 		if typ == "stream" && n == "fields" {
 			v = json.RawMessage(str(v))
 		}
@@ -270,6 +292,7 @@ func rowDoc(typ string, names []string, row []any) string {
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, _ bool) (db.Count, error) {
+	q.Name = realKey(q.Name)
 	typ, err := s.typeOf(ctx, q.Name)
 	if err != nil {
 		return db.Count{}, err
