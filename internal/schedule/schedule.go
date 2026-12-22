@@ -5,6 +5,7 @@ package schedule
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -245,6 +246,7 @@ type Runner struct {
 	conns   map[string]config.Connection
 	open    Open
 	logPath string
+	id      string // this runner in the lock file
 	// OnAlert is called when a schedule starts alerting or recovers (alert false). It must not block.
 	OnAlert func(s Spec, r Run, alert bool)
 	// OnDeliveryFailed is called when an alert could not be delivered to a target. It must not block.
@@ -266,7 +268,7 @@ type Runner struct {
 // New builds a runner. dataDir holds schedule.log (one JSON line per run) and the lock that keeps a second
 // process from running the same schedules.
 func New(specs []Spec, conns []config.Connection, open Open, dataDir string) *Runner {
-	r := &Runner{specs: specs, conns: map[string]config.Connection{}, open: open, logPath: filepath.Join(dataDir, "schedule.log"),
+	r := &Runner{specs: specs, conns: map[string]config.Connection{}, open: open, logPath: filepath.Join(dataDir, "schedule.log"), id: rand.Text(),
 		state: map[string]*Status{}, prev: map[string]string{}, hasPrev: map[string]bool{}, delivered: map[string]map[string]Delivery{}, now: time.Now}
 	for _, c := range conns {
 		r.conns[c.Name] = c
@@ -285,23 +287,37 @@ const (
 )
 
 // claim takes the lock when nobody holds a fresh one. The lock is a file whose modification time its owner
-// refreshes; that works the same on every platform and survives a crashed owner.
+// refreshes; that works the same on every platform and survives a crashed owner. It holds a random id: two containers
+// that share the folder often have the same process id.
 func (r *Runner) claim() bool {
 	path := r.lockPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false
 	}
-	me := strconv.Itoa(os.Getpid())
-	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != me {
+	if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) != r.id {
 		if st, err := os.Stat(path); err == nil && r.now().Sub(st.ModTime()) < stale {
 			return false
 		}
 	}
-	if err := os.WriteFile(path, []byte(me), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(r.id), 0o600); err != nil {
 		return false
 	}
-	raw, err := os.ReadFile(path) // two starters wrote at once: the one whose id is in the file keeps it
-	return err == nil && strings.TrimSpace(string(raw)) == me
+	return r.owns() // two starters wrote at once: the one whose id is in the file keeps it
+}
+
+// owns reports whether the lock is still this runner's.
+func (r *Runner) owns() bool {
+	raw, err := os.ReadFile(r.lockPath())
+	return err == nil && strings.TrimSpace(string(raw)) == r.id
+}
+
+// beat is one heartbeat: it claims or refreshes the lock. After the computer slept every lock looks old, so its owner,
+// who slept too, gets this heartbeat to refresh it before anybody takes it over.
+func (r *Runner) beat(last *time.Time) bool {
+	now := r.now().Round(0) // wall clock: the monotonic one stands still during the sleep
+	slept := !last.IsZero() && now.Sub(*last) > 2*heartbeat
+	*last = now
+	return (!slept || r.owns()) && r.claim()
 }
 
 // Start runs every schedule until ctx ends or Stop is called. The first run of each is staggered a little so
@@ -317,8 +333,9 @@ func (r *Runner) Start(ctx context.Context) {
 		started := false
 		t := time.NewTicker(heartbeat)
 		defer t.Stop()
+		var last time.Time
 		for {
-			held := r.claim()
+			held := r.beat(&last)
 			r.mu.Lock()
 			r.leader = held
 			r.mu.Unlock()
@@ -331,7 +348,7 @@ func (r *Runner) Start(ctx context.Context) {
 			}
 			select {
 			case <-ctx.Done():
-				if held {
+				if r.owns() {
 					os.Remove(r.lockPath())
 				}
 				return
@@ -367,7 +384,9 @@ func (r *Runner) loop(ctx context.Context, s Spec, first time.Duration) {
 			return
 		case <-timer.C:
 		}
-		r.RunNow(ctx, s.Name)
+		if r.owns() { // another process may have taken over since the last heartbeat
+			r.RunNow(ctx, s.Name)
+		}
 		r.setNext(s.Name, r.now().Add(s.Every))
 		timer.Reset(s.Every)
 	}

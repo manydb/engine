@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"regexp"
@@ -239,6 +240,10 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 	// run logs the call and wraps its text/error result.
 	run := func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, none, error) {
 		v, err := f()
+		var b []byte
+		if err == nil {
+			b, err = json.Marshal(v)
+		}
 		e := Entry{Token: name, Tool: tool, Connection: conn, SQL: redact(sql)}
 		if err != nil {
 			e.Err = redact(err.Error())
@@ -247,7 +252,6 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		if err != nil {
 			return nil, none{}, err
 		}
-		b, _ := json.Marshal(v)
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, none{}, nil
 	}
 	tool := func(n, d string) *sdk.Tool { return &sdk.Tool{Name: n, Description: d} }
@@ -416,7 +420,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				for i, c := range last.Columns {
 					cols[i] = c.Name
 				}
-				return map[string]any{"columns": cols, "rows": last.Rows, "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}, nil
+				return map[string]any{"columns": cols, "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}, nil
 			})
 		}
 	}
@@ -573,15 +577,59 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					case r.Err != nil:
 						m["error"] = r.Err.Error()
 					case r.Panel.Kind == "number":
-						m["number"] = r.Number
+						m["number"] = jsonValue(r.Number)
 					case r.Result != nil:
-						m["columns"], m["rows"] = colNames(r.Result), r.Result.Rows
+						m["columns"], m["rows"] = colNames(r.Result), jsonRows(r.Result.Rows)
 					}
 					out = append(out, m)
 				}
 				return out, nil
 			})
 		})
+}
+
+// jsonRows is rows with the values JSON has no form for, or a misleading one, as the text the grids show: NaN and the
+// infinities (which fail the whole answer) and bytes (base64 with nothing that says so).
+func jsonRows(rows [][]any) [][]any {
+	out := make([][]any, len(rows))
+	for i, r := range rows {
+		out[i] = make([]any, len(r))
+		for k, v := range r {
+			out[i][k] = jsonValue(v)
+		}
+	}
+	return out
+}
+
+func jsonValue(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		return db.FormatValue(x)
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return db.FormatValue(x)
+		}
+	case float32:
+		if f := float64(x); math.IsNaN(f) || math.IsInf(f, 0) {
+			return db.FormatValue(x)
+		}
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = jsonValue(e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = jsonValue(e)
+		}
+		return out
+	}
+	return v
 }
 
 func colNames(r *db.Result) []string {
