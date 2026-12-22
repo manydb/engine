@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -164,5 +165,39 @@ func TestBooleanAndAffectedCount(t *testing.T) {
 	}
 	if v := one(t, s, "SELECT typeof(ok) || typeof(tx) || (SELECT count(*) FROM f WHERE ok) FROM f WHERE id = 50"); v != "integertext1" {
 		t.Errorf("stored as %v", v)
+	}
+}
+
+// #70: BEGIN without a pinned connection ends with its statement, also on the one connection of a :memory: database.
+func TestUnpinnedBeginDoesNotBlockSaves(t *testing.T) {
+	file, _ := open(t, nil)
+	mem, err := drv{}.Open(ctx, config.Connection{Name: "m", Driver: config.SQLite, Database: ":memory:"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	run(t, mem, "CREATE TABLE authors (id INTEGER PRIMARY KEY, bio TEXT)", "INSERT INTO authors VALUES (1, 'none')")
+	for name, s := range map[string]db.Session{"file": file, "memory": mem} {
+		run(t, s, "BEGIN")
+		if err := save(s, db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "authors"}, Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "bio", Val: "saved"}}}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if v := one(t, s, "SELECT bio FROM authors WHERE id = 1"); v != "saved" {
+			t.Errorf("%s: %v", name, v)
+		}
+	}
+}
+
+// #71: every row is on exactly one page, whatever the sorted column repeats.
+func TestSortedPagesShowEveryRowOnce(t *testing.T) {
+	s, _ := open(t, nil)
+	run(t, s, "CREATE TABLE p (id INTEGER PRIMARY KEY, kind INTEGER, pad TEXT)", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO p SELECT i, i * 7 % 3, 'x' FROM n")
+	got, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "p"}, Sort: []db.Sort{{Column: "kind", Desc: true}}, Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(got.Rows); i++ {
+		if a, b := got.Rows[i-1], got.Rows[i]; a[1] == b[1] && a[0].(int64) <= b[0].(int64) {
+			t.Fatalf("rows %d and %d sort alike and are not in key order: %v %v", i-1, i, a, b)
+		}
 	}
 }

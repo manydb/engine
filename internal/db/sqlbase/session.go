@@ -378,7 +378,7 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(q.Sort) == 0 && q.Key == nil {
+	if q.Key == nil {
 		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: the browse stays unordered
 			for _, c := range all {
 				if c.RowKey() {

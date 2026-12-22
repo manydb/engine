@@ -85,11 +85,17 @@ func (w *Workspace) closeSide() {
 	}
 }
 
-func (w *Workspace) processList() tea.Cmd {
+// processesLeft opens the process list after a cancel, only when the server still runs something. Keys pressed since then
+// were meant for the pane, so the list does not open under them.
+func (w *Workspace) processesLeft() tea.Cmd { return w.processList(true) }
+
+// processList opens the list; with left it stays closed until the first answer has a row (see processesLeft).
+func (w *Workspace) processList(left bool) tea.Cmd {
 	if _, ok := w.sess.(db.ProcessLister); !w.caps.ProcessList || !ok {
 		return w.a.say("the process list is not supported by %s", w.conn.Driver)
 	}
 	p := &pickerDlg{title: "Processes", empty: "loading…", hint: "Enter: show query   Space: mark   k: kill   s: sort   c: copy as   e: export   m: menu   r: refresh   Esc: dismiss"}
+	asked := time.Now()
 	var procs []db.ProcessInfo
 	sortBy := 0                 // index into procColumns; the slowest first for Elapsed
 	rev := false                // the opposite of the column's natural order
@@ -124,7 +130,13 @@ func (w *Workspace) processList() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			fail := func(err error) func() tea.Cmd {
-				return func() tea.Cmd { p.empty = err.Error(); return w.a.fail(err) }
+				return func() tea.Cmd {
+					if left {
+						return nil // nobody asked for the list
+					}
+					p.empty = err.Error()
+					return w.a.fail(err)
+				}
 			}
 			fresh := false
 			if side == nil {
@@ -162,6 +174,12 @@ func (w *Workspace) processList() tea.Cmd {
 				}
 				procs = ps
 				show()
+				if left {
+					left = false
+					if len(ps) > 0 && !w.a.term.lastKey.After(asked) && len(w.a.overlays) == 0 && w.a.ws() == w {
+						w.a.push(dismissOnQ{p})
+					}
+				}
 				return nil
 			}
 		})
@@ -295,7 +313,9 @@ func (w *Workspace) processList() tea.Cmd {
 		},
 	}
 	p.onPick = func(it pickItem, _ bool) tea.Cmd { return quickLook(it, true) }
-	w.a.push(dismissOnQ{p}) // Esc and q both dismiss the list
+	if !left {
+		w.a.push(dismissOnQ{p}) // Esc and q both dismiss the list
+	}
 	return refresh()
 }
 

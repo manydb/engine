@@ -40,6 +40,9 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if s.session.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
 		return nil, errReadOnly
 	}
+	if db.CopyFromStdin(stmt) {
+		return nil, db.ErrCopyFromStdin
+	}
 	if err := s.p.syncPath(ctx, s.c); err != nil {
 		return nil, err
 	}
@@ -102,6 +105,9 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		if s.session.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly("postgres", st.Text) {
 			return errReadOnly
 		}
+	}
+	if err := noCopy(stmts); err != nil {
+		return err
 	}
 	db.YieldCursors(db.CursorServer(s.session.c))
 	s.session.colMu.Lock()

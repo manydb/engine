@@ -18,3 +18,66 @@ func TestTxVerb(t *testing.T) {
 		t.Error("TxAfter")
 	}
 }
+
+func TestAutocommitOffOpensATransaction(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		want          int
+	}{
+		{"mysql", "SET autocommit=0", 1}, {"mysql", "set session autocommit = OFF", 1}, {"mysql", "SET @@autocommit := 0", 1}, {"mysql", "SET sql_mode = '', autocommit = 0", 1},
+		{"mysql", "SET autocommit = 1", -1}, {"mysql", "SET GLOBAL autocommit = 0", 0}, {"mysql", "SET @x = 0", 0}, {"mysql", "SET x = 'autocommit = 0'", 0},
+		{"mssql", "SET IMPLICIT_TRANSACTIONS ON", 1}, {"mssql", "SET IMPLICIT_TRANSACTIONS OFF", 0}, {"postgres", "SET autocommit = 0", 0},
+	} {
+		if got := TxVerb(c.dialect, c.stmt); got != c.want {
+			t.Errorf("TxVerb(%s, %q) = %d, want %d", c.dialect, c.stmt, got, c.want)
+		}
+	}
+}
+
+func TestChangesSession(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		want          bool
+	}{
+		{"mysql", "SET foreign_key_checks = 0", true}, {"mysql", "/*!40101 SET NAMES utf8 */", true}, {"mysql", "LOCK TABLES t WRITE", true}, {"mysql", "CALL p()", true},
+		{"mysql", "SELECT @n := 5", true}, {"mysql", "SELECT a INTO @n FROM t", true}, {"mysql", "SELECT GET_LOCK('a', 1)", true}, {"mysql", "CREATE TEMPORARY TABLE x (a int)", true},
+		{"mysql", "SELECT @n", false}, {"mysql", "UPDATE t SET a = 1", false}, {"mysql", "SELECT ':= GET_LOCK('", false}, {"mysql", "CREATE TABLE temporary_x (temp int)", false},
+		{"mysql", "LOAD DATA INFILE 'f' INTO TABLE t", false}, {"mysql", "SHOW TABLES", false},
+		{"postgres", "SET search_path = x", true}, {"postgres", "CREATE TEMP TABLE x AS SELECT 1", true}, {"postgres", "SELECT set_config('a.b', '1', false)", true},
+		{"postgres", "UPDATE t SET a = 1", false}, {"postgres", "CREATE TABLE t (temp int)", false}, {"postgres", "EXECUTE p", false},
+		{"mssql", "SELECT * INTO #x FROM t", true}, {"mssql", "CREATE TABLE #x (a int)", true}, {"mssql", "SELECT * INTO x FROM t", false},
+		{"sqlite", "CREATE TEMP TABLE x (a)", false},
+	} {
+		if got := ChangesSession(c.dialect, c.stmt); got != c.want {
+			t.Errorf("ChangesSession(%s, %q) = %v", c.dialect, c.stmt, got)
+		}
+	}
+	batch := func(text ...string) (out []Stmt) {
+		for _, x := range text {
+			out = append(out, Stmt{Text: x})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		stmts []Stmt
+		want  bool
+	}{
+		{batch("SET @a = 1", "SELECT @a"), true}, {batch("SELECT 1", "BEGIN"), true}, {batch("BEGIN"), true},
+		{batch("SET @a = 1"), false}, {batch("SELECT 1", "SET @a = 1"), false}, {batch("SELECT 1", "SELECT 2"), false}, {nil, false},
+	} {
+		if got := OneConnection("mysql", c.stmts); got != c.want {
+			t.Errorf("OneConnection(%+v) = %v", c.stmts, got)
+		}
+	}
+}
+
+func TestCopyFromStdin(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"COPY t FROM stdin": true, "copy public.t (a, \"from\") FROM STDIN WITH (FORMAT csv)": true, "-- dump\nCOPY t (a) FROM stdin": true,
+		"COPY t FROM '/tmp/stdin'": false, "COPY t TO STDOUT": false, "COPY (SELECT * FROM stdin) TO STDOUT": false, "SELECT * FROM stdin": false, "": false,
+	} {
+		if got := CopyFromStdin(stmt); got != want {
+			t.Errorf("CopyFromStdin(%q) = %v", stmt, got)
+		}
+	}
+}

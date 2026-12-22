@@ -925,3 +925,182 @@ func TestIntegrationBitValues(t *testing.T) {
 		t.Error("abc is no BIT value")
 	}
 }
+
+// #70: what a statement leaves on its connection must not reach the next one, which can be a grid save.
+func TestIntegrationSessionStateDoesNotLeak(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	parent, child := tempTable(t, s), tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+parent+" (id int PRIMARY KEY)")
+	exec(t, s, "CREATE TABLE "+child+" (id int PRIMARY KEY, p int, FOREIGN KEY (p) REFERENCES "+parent+"(id))")
+	t.Cleanup(func() { s.db().Exec("DROP TABLE " + child) }) // before its parent
+	fk := func() any { return exec(t, s, "SELECT @@foreign_key_checks").Rows[0][0] }
+	orphan := db.Change{Kind: db.Insert, ObjRef: ref(child), Set: []db.KeyVal{{Col: "id", Val: "1"}, {Col: "p", Val: "99"}}}
+
+	exec(t, s, "SET foreign_key_checks=0")
+	if err := save(s, orphan); err == nil {
+		t.Error("a save after SET foreign_key_checks=0 wrote a row without its parent")
+	}
+	for _, q := range []string{"SET autocommit=0", "BEGIN", "LOCK TABLES " + parent + " READ"} {
+		exec(t, s, q)
+		if _, err := s.Exec(ctx, "INSERT INTO "+parent+" VALUES (1)", 0); err != nil {
+			t.Errorf("after %s: %v", q, err)
+		}
+		other := open(t)
+		if n := exec(t, other, "SELECT count(*) FROM "+parent).Rows[0][0]; n != int64(1) {
+			t.Errorf("after %s another session sees %v rows, want 1", q, n)
+		}
+		exec(t, s, "DELETE FROM "+parent)
+	}
+
+	// a dump that stops half way: its last lines would have put the settings back
+	for _, dump := range [][]string{
+		{"SET foreign_key_checks=0", "INSERT INTO " + parent + " VALUES (2)", "INSERT INTO nowhere VALUES (1)"},
+		{"SET foreign_key_checks=0", "CREATE TABLE IF NOT EXISTS " + parent + " (id int)", "INSERT INTO nowhere VALUES (1)"},
+	} {
+		var st []db.Statement
+		for _, q := range dump {
+			st = append(st, db.Statement{Text: q})
+		}
+		if err := s.Apply(ctx, st); err == nil {
+			t.Fatal("the dump has an error")
+		}
+		if v := fk(); v != int64(1) {
+			t.Errorf("after a failed %q: foreign_key_checks = %v", dump[1], v)
+		}
+	}
+	// the settings of a batch count for all of it
+	if err := s.Apply(ctx, []db.Statement{{Text: "SET foreign_key_checks=0"}, {Text: "CREATE TABLE IF NOT EXISTS " + parent + " (id int)"},
+		{Text: "INSERT INTO " + child + " VALUES (7, 99)"}, {Text: "SET foreign_key_checks=1"}}); err != nil {
+		t.Errorf("a dump with its own settings: %v", err)
+	}
+
+	// a pinned connection keeps everything, transaction included
+	pin, err := s.Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	for _, q := range []string{"SET @a = 5", "START TRANSACTION", "INSERT INTO " + parent + " VALUES (3)", "SET @b = 1"} {
+		if _, err := pin.Exec(ctx, q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, err := pin.Exec(ctx, "SELECT @a, (SELECT count(*) FROM "+parent+" WHERE id = 3)", 0); err != nil || r.Rows[0][0] != int64(5) || r.Rows[0][1] != int64(1) {
+		t.Errorf("pinned: %+v %v", r, err)
+	}
+	if n := exec(t, s, "SELECT count(*) FROM "+parent+" WHERE id = 3").Rows[0][0]; n != int64(0) {
+		t.Error("the pinned transaction was committed")
+	}
+}
+
+// #70: reading a table's structure must not change how later results are encoded.
+func TestIntegrationColumnsLeaveNoSetting(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, b binary(2) NOT NULL DEFAULT 'ab')")
+	want := exec(t, s, "SELECT @@character_set_results").Rows[0][0]
+	if _, err := s.Columns(context.Background(), ref(name)); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 { // held together, so that every connection of the pool is looked at
+		c, err := s.db().Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var got any
+		if err := c.QueryRowContext(context.Background(), "SELECT @@character_set_results").Scan(&got); err != nil || fmt.Sprintf("%s", got) != fmt.Sprint(want) {
+			t.Errorf("character_set_results = %s, want %v (%v)", got, want, err)
+		}
+	}
+}
+
+// #71: every row is on exactly one page, whatever the sorted column repeats.
+func TestIntegrationSortedPagesShowEveryRowOnce(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, kind int, pad char(100))")
+	exec(t, s, "INSERT INTO "+name+" SELECT x.n * 100 + y.n, (x.n * 7 + y.n) % 3, 'x' FROM "+digits(50)+" x, "+digits(100)+" y")
+	seen := map[any]int{}
+	for off := 0; off < 5000; off += 300 {
+		r, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref(name), Sort: []db.Sort{{Column: "kind"}}, Limit: 300, Offset: off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range r.Rows {
+			seen[row[0]]++
+		}
+	}
+	twice := 0
+	for _, n := range seen {
+		if n > 1 {
+			twice++
+		}
+	}
+	if len(seen) != 5000 || twice > 0 {
+		t.Errorf("%d rows shown, %d of them more than once, want 5000 and 0", len(seen), twice)
+	}
+}
+
+// #77: a date without a day or month is shown as it is stored, not as another date.
+func TestIntegrationPartialDates(t *testing.T) {
+	s := open(t, "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'")
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, d date, dt datetime(3), ts timestamp(6) NULL, dt0 datetime)")
+	exec(t, s, "INSERT INTO "+name+" VALUES (1, '2024-05-00', '2024-00-00 01:02:03', '2024-05-06 07:08:09.123456', '0000-00-00'), (2, '2024-05-06', '2024-05-06 07:08:09.120', NULL, '2024-05-06'), (3, '2024-02-31', NULL, NULL, NULL)")
+	day := time.Date(2024, 5, 6, 0, 0, 0, 0, time.UTC)
+	at := func(ns int) time.Time { return time.Date(2024, 5, 6, 7, 8, 9, ns, time.UTC) }
+	want := [][]any{{int64(1), "2024-05-00", "2024-00-00 01:02:03.000", at(123456000), "0000-00-00 00:00:00"}, {int64(2), day, at(120e6), nil, day}, {int64(3), "2024-02-31", nil, nil, nil}}
+	rows, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref(name)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range [][][]any{rows.Rows, exec(t, s, "SELECT * FROM "+name+" ORDER BY id").Rows} {
+		if fmt.Sprint(r) != fmt.Sprint(want) {
+			t.Errorf("read %d:\n got %v\nwant %v", i, r, want)
+		}
+	}
+	for _, r := range rows.Rows { // each value finds its row again as a key
+		if err := save(s, db.Change{Kind: db.Update, ObjRef: ref(name), Key: []db.KeyVal{{Col: "id", Val: r[0]}, {Col: "d", Val: r[1]}}, Set: []db.KeyVal{{Col: "dt0", Val: "2020-01-01"}}}); err != nil {
+			t.Errorf("key %v: %v", r[1], err)
+		}
+	}
+}
+
+// #96: MODIFY keeps the SRID of a spatial column.
+func TestIntegrationModifyKeepsSRID(t *testing.T) {
+	s := open(t)
+	if s.maria {
+		t.Skip("MariaDB has REF_SYSTEM_ID instead, which it does not list")
+	}
+	name := tempTable(t, s)
+	ctx := context.Background()
+	exec(t, s, "CREATE TABLE "+name+" (id int PRIMARY KEY, p point NOT NULL SRID 4326 COMMENT 'it''s', g geometry SRID 0, plain point, gen point GENERATED ALWAYS AS (p) STORED SRID 4326)")
+	load := func() []db.Column {
+		cols, err := s.Columns(ctx, ref(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cols
+	}
+	old := load()
+	if !strings.Contains(old[1].Extra, "SRID 4326") || old[2].Extra != "SRID 0" || old[3].Extra != "" || !strings.Contains(old[4].Extra, "SRID 4326") {
+		t.Errorf("%+v", old)
+	}
+	nw := append([]db.Column(nil), old...)
+	nw[1].Nullable, nw[2].Name, nw[4].Name = true, "g2", "gen2"
+	st, err := s.PlanTable(&db.TableDef{Name: name, Columns: old, PrimaryKey: []string{"id"}}, &db.TableDef{Name: name, Columns: nw, PrimaryKey: []string{"id"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if ddl, _ := s.DDL(ctx, ref(name)); strings.Count(ddl, "SRID 4326") != 2 || strings.Count(ddl, "SRID 0") != 1 {
+		t.Errorf("%s", ddl)
+	}
+	if got := load(); !got[1].Nullable || got[2].Name != "g2" {
+		t.Errorf("%+v", got)
+	}
+}

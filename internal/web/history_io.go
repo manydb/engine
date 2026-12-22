@@ -52,7 +52,7 @@ func (s *Server) importHistory(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	n := 0
+	entries := in[:0]
 	for _, e := range in {
 		if strings.TrimSpace(e.SQL) == "" {
 			continue
@@ -60,10 +60,11 @@ func (s *Server) importHistory(r *http.Request) (any, error) {
 		if e.Source == "" {
 			e.Source = "editor"
 		}
-		if err := s.o.Hist.Append(req.Conn, e); err != nil {
-			return nil, err
-		}
-		n++
+		entries = append(entries, e)
+	}
+	n, err := s.o.Hist.AppendAll(req.Conn, entries) // in time order, without the entries that are already there
+	if err != nil {
+		return nil, err
 	}
 	return map[string]any{"imported": n}, nil
 }

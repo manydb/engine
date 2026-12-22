@@ -178,6 +178,15 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 		q = b.conn
 	}
+	if !b.pinned && db.TxVerb(b.Opts.Dialect, text) == 1 { // the pool does not end a transaction on a connection it takes back
+		c, err := b.DB.Conn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("get connection: %w", err)
+		}
+		defer c.Close()
+		defer c.ExecContext(context.Background(), "ROLLBACK")
+		q = c
+	}
 	args = b.args(args)
 	rowsBack := false
 	if b.Opts.ReturnsRows != nil {
