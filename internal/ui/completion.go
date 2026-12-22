@@ -21,7 +21,7 @@ func (e *Editor) openComplete() bool {
 	if len(items) > 50 {
 		items = items[:50]
 	}
-	e.ac.open, e.ac.items, e.ac.sel = true, items, 0
+	e.ac.open, e.ac.items, e.ac.sel, e.ac.chosen = true, items, 0, true // asked for: Enter takes the first entry
 	return true
 }
 

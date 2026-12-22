@@ -177,7 +177,7 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	cfg.Net = "tcp"
 	cfg.Addr = net.JoinHostPort(s.conn.Host, strconv.Itoa(s.conn.EffectivePort()))
 	cfg.DBName = dbname
-	cfg.ParseTime, cfg.Loc = true, time.UTC
+	cfg.Loc = time.UTC // ParseTime stays off: the driver turns 2024-05-00 into 2024-04-30 (see fromBytes)
 	cfg.Timeout = 10 * time.Second
 	cfg.DialFunc = s.dial
 	// Client-side placeholder interpolation: one round trip per query instead of prepare + execute.
@@ -444,13 +444,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return s.applyDDL(ctx, stmts)
 		}
 	}
-	tx, err := s.db().BeginTx(ctx, nil)
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
+	tx, err := c.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	for i, st := range stmts {
 		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
+			discard(c) // it may hold settings that the rest of the batch would have put back (a dump's SET foreign_key_checks = 0)
 			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
 		}
 	}
@@ -509,8 +515,14 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		s.cols = map[string][]string{} // DDL may have changed column lists
 		s.mu.Unlock()
 	}()
+	c, err := s.db().Conn(ctx) // one connection for the batch, so that its settings count for all of it
+	if err != nil {
+		return fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
 	for i, st := range stmts {
-		if _, err := s.db().ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
+		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
+			discard(c) // see Apply
 			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
 		}
 	}
@@ -552,6 +564,9 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return nil, fmt.Errorf("get connection: %w", err)
 	}
 	defer c.Close()
+	if !s.pinned && db.ChangesSession("mysql", q) { // the driver does not reset a connection it gives back
+		defer discard(c)
+	}
 	qctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rows, err := c.QueryContext(qctx, q, args...)
@@ -587,6 +602,11 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	return res, err
 }
 
+// discard closes the server connection of c instead of giving it back to the pool.
+func discard(c *sql.Conn) {
+	c.Raw(func(any) error { return driver.ErrBadConn })
+}
+
 func affectedMessage(n int64) string {
 	if n == 1 {
 		return "1 row affected"
@@ -600,13 +620,6 @@ func normalize(v any, typ string) any {
 	switch x := v.(type) {
 	case []byte:
 		return fromBytes(x, typ)
-	case time.Time:
-		if x.IsZero() { // the driver maps 0000-00-00 to Go's zero time
-			if typ == "DATE" {
-				return "0000-00-00"
-			}
-			return "0000-00-00 00:00:00"
-		}
 	case int8:
 		return int64(x)
 	case int16:
@@ -648,6 +661,14 @@ func fromBytes(b []byte, typ string) any {
 			var buf [8]byte
 			copy(buf[8-len(b):], b)
 			return binary.BigEndian.Uint64(buf[:])
+		}
+	case "DATE", "DATETIME", "TIMESTAMP":
+		layout := "2006-01-02 15:04:05"
+		if typ == "DATE" {
+			layout = "2006-01-02"
+		}
+		if t, err := time.Parse(layout, string(b)); err == nil { // 2024-05-00, 0000-00-00 and 2024-02-31 stay text
+			return t
 		}
 	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "GEOMETRY", "VECTOR":
 		return b
@@ -737,7 +758,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			return nil, err
 		}
 	}
-	if len(q.Sort) == 0 && q.Key == nil {
+	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	text, args, err := db.BuildSelect(db.MySQL, q, cols)

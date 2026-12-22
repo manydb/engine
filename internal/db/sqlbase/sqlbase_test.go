@@ -177,8 +177,8 @@ func TestRowsCountAndCache(t *testing.T) {
 	if calls != 2 {
 		t.Errorf("after Forget the columns are read again: %d", calls)
 	}
-	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}, Sort: []db.Sort{{Column: "name", Desc: true}}}); err != nil || !strings.HasSuffix(b.queries[len(b.queries)-1], `ORDER BY "name" DESC`) {
-		t.Errorf("an explicit sort wins over the key: %s", b.queries[len(b.queries)-1])
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}, Sort: []db.Sort{{Column: "name", Desc: true}}}); err != nil || !strings.HasSuffix(b.queries[len(b.queries)-1], `ORDER BY "name" DESC, "id" DESC`) {
+		t.Errorf("an explicit sort comes first, then the key: %s", b.queries[len(b.queries)-1])
 	}
 	n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "t"}}, true)
 	if err != nil || n.N != 7 || !n.Exact {
