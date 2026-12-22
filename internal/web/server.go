@@ -536,6 +536,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/shared/push", s.api(s.sharedPush))
 	m.HandleFunc("GET /api/schedules", s.api(s.listSchedules))
 	m.HandleFunc("POST /api/schedules/run", s.api(s.runSchedule))
+	m.HandleFunc("POST /api/schedules/test", s.api(s.testSchedule))
 	m.HandleFunc("GET /api/audit", s.api(s.auditLog))
 	m.HandleFunc("GET /api/mcp/clients", s.api(s.mcpClients))
 	m.HandleFunc("GET /api/mcp/approvals", s.api(func(*http.Request) (any, error) { return s.ap.list(), nil }))

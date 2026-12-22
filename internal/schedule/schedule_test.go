@@ -64,11 +64,11 @@ func TestRuleFires(t *testing.T) {
 func TestParseSchedules(t *testing.T) {
 	conns := []config.Connection{{Name: "prod"}}
 	ok := []config.Schedule{{Name: " jobs ", Connection: "prod", Query: "SELECT 1", Every: "5m", Alert: "> 0", Notify: "true"}, {Name: "plain", Connection: "prod", Query: "SELECT 2", Every: "10s"}}
-	specs, err := Parse(ok, conns)
+	specs, err := Parse(ok, conns, nil)
 	if err != nil || len(specs) != 2 || specs[0].Name != "jobs" || specs[0].Every != 5*time.Minute || specs[0].Rule.Op != ">" || specs[1].Rule.Subject != "" {
 		t.Fatalf("%+v %v", specs, err)
 	}
-	if s, err := Parse(nil, conns); err != nil || len(s) != 0 {
+	if s, err := Parse(nil, conns, nil); err != nil || len(s) != 0 {
 		t.Errorf("no schedules: %v %v", s, err)
 	}
 	bad := []config.Schedule{
@@ -82,7 +82,7 @@ func TestParseSchedules(t *testing.T) {
 		{Name: "g", Connection: "prod", Query: "SELECT 1", Every: "1m"}, {Name: "G", Connection: "prod", Query: "SELECT 1", Every: "1m"},
 		{Name: "h", Connection: "prod", Query: "SELECT 1", Every: "-1m"},
 	}
-	_, err = Parse(bad, conns)
+	_, err = Parse(bad, conns, nil)
 	if err == nil {
 		t.Fatal("accepted")
 	}
@@ -144,7 +144,7 @@ func one(v any) *db.Result {
 
 func runner(t *testing.T, e *engine, alert, query string) (*Runner, *[]string) {
 	t.Helper()
-	specs, err := Parse([]config.Schedule{{Name: "jobs", Connection: "prod", Query: query, Every: "1m", Alert: alert}}, []config.Connection{{Name: "prod"}})
+	specs, err := Parse([]config.Schedule{{Name: "jobs", Connection: "prod", Query: query, Every: "1m", Alert: alert}}, []config.Connection{{Name: "prod"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestTimeoutAndNoOverlap(t *testing.T) {
 func TestStartRunsOnATimerAndOneProcessLeads(t *testing.T) {
 	e := &engine{}
 	dir := t.TempDir()
-	specs, _ := Parse([]config.Schedule{{Name: "tick", Connection: "prod", Query: "SELECT 1", Every: "10s"}}, []config.Connection{{Name: "prod"}})
+	specs, _ := Parse([]config.Schedule{{Name: "tick", Connection: "prod", Query: "SELECT 1", Every: "10s"}}, []config.Connection{{Name: "prod"}}, nil)
 	first := New(specs, []config.Connection{{Name: "prod"}}, e.open, dir)
 	if !first.claim() {
 		t.Fatal("could not take a free lock")
@@ -349,7 +349,7 @@ func TestNotifyCommandGetsTheAlertInItsEnvironment(t *testing.T) {
 	}
 	out := filepath.Join(t.TempDir(), "out.txt")
 	e := &engine{answers: []any{one("5; rm -rf / $(evil) `x`")}}
-	specs, _ := Parse([]config.Schedule{{Name: "n", Connection: "prod", Query: "SELECT 1", Every: "1m", Alert: "changed", Notify: `printf '%s|%s|%s' "$MANYDB_SCHEDULE" "$MANYDB_VALUE" "$MANYDB_ALERT" > ` + out}}, []config.Connection{{Name: "prod"}})
+	specs, _ := Parse([]config.Schedule{{Name: "n", Connection: "prod", Query: "SELECT 1", Every: "1m", Alert: "changed", Notify: `printf '%s|%s|%s' "$MANYDB_SCHEDULE" "$MANYDB_VALUE" "$MANYDB_ALERT" > ` + out}}, []config.Connection{{Name: "prod"}}, nil)
 	r := New(specs, []config.Connection{{Name: "prod"}}, e.open, t.TempDir())
 	r.prev["n"], r.hasPrev["n"] = "old", true
 	if run, _ := r.RunNow(ctx, "n"); !run.Alert {

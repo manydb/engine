@@ -220,18 +220,27 @@ func (c Connection) ResolvePassword(ctx context.Context) (string, error) {
 		c, err := c.WithSecrets(ctx)
 		return c.Password, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	argv, err := splitCommand(c.PasswordCmd)
 	if err != nil {
 		return "", fmt.Errorf("password_cmd for %q: %w", c.Name, err)
 	}
-	// Run the program directly: a shared connections.toml must not be able to run shell code.
+	s, err := runSecretCmd(ctx, argv)
+	if err != nil {
+		return "", fmt.Errorf("password_cmd for %q failed: %w", c.Name, err)
+	}
+	return s, nil
+}
+
+// runSecretCmd returns what a command that prints a secret prints. It runs the program directly: a shared
+// connections.toml must not be able to run shell code.
+func runSecretCmd(ctx context.Context, argv []string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("password_cmd for %q failed: %w", c.Name, err)
+		return "", err
 	}
 	return strings.TrimRight(out.String(), "\r\n"), nil
 }

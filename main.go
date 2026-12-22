@@ -79,6 +79,7 @@ func run() error {
 	bugreport := flag.Bool("bugreport", false, "print version, OS, terminal, drivers in use and the config with secrets masked, and exit")
 	checkUpd := flag.Bool("check-update", false, "ask GitHub for the latest release and say whether yours is older and exit (manydb also updates itself at start: [general] auto_update)")
 	setPass := flag.Bool("set-passcode", false, "read a passcode twice and print the [security] passcode line for config.toml, then exit")
+	alertSecret := flag.String("set-alert-secret", "", "read the webhook URL or SMTP password of the [[alert_target]] with this `name`, keep it in the OS keychain and exit")
 	themeInst := flag.String("theme-install", "", "install a theme from a git `url`[@ref] into the themes folder and exit")
 	themeUpd := flag.Bool("theme-update", false, "git pull every installed theme and exit")
 	auditF := flag.Bool("audit", false, "print the audit log ([security] audit), oldest first, and exit")
@@ -95,7 +96,7 @@ func run() error {
 	if err := checkModes(map[string]bool{
 		"frontend": *frontend, "mcp": *mcpStdio, "keys": *keys, "theme": *theme, "man": *man,
 		"completion": *completion != "", "mcp-config": *mcpConfig != "", "list-connections": *listConns, "version": *version,
-		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass,
+		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": *alertSecret != "",
 		"theme-install": *themeInst != "", "theme-update": *themeUpd, "audit": *auditF, "notebook": *notebookF != "",
 	}, flag.NArg()); err != nil {
 		return err
@@ -122,6 +123,8 @@ func run() error {
 		return nil
 	case *setPass:
 		return setPasscode(os.Stdout)
+	case *alertSecret != "":
+		return setAlertSecret(os.Stdout, os.Stdin, *cfgPath, *alertSecret)
 	case *themeInst != "":
 		return themeInstall(os.Stdout, *themeInst)
 	case *themeUpd:
@@ -437,7 +440,7 @@ func checkModes(modes map[string]bool, nargs int) error {
 	}
 	slices.Sort(set)
 	if len(set) > 1 {
-		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
+		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --set-alert-secret, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
 	}
 	if len(set) == 1 && nargs > 0 {
 		return fmt.Errorf("%s takes no connection or URL argument", set[0])

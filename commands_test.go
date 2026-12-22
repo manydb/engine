@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zalando/go-keyring"
+
 	"manydb/internal/config"
 )
 
@@ -26,6 +28,49 @@ func TestMaskSecrets(t *testing.T) {
 		if !strings.Contains(out, keep) {
 			t.Errorf("lost %q:\n%s", keep, out)
 		}
+	}
+}
+
+func TestMaskSecretsAlertTargets(t *testing.T) {
+	in := "[[alert_target]]\nname = \"ops\"\nurl = \"https://hooks.test/SECRET\"\n[[schedule]]\nnotify = \"curl https://hooks.test/SECRET\"\nevery = \"5m\"\n"
+	for _, src := range []string{in, in + "broken = = =\n"} {
+		if out := maskSecrets(src); strings.Contains(out, "SECRET") || !strings.Contains(out, `every = "5m"`) || !strings.Contains(out, `name = "ops"`) {
+			t.Errorf("masked:\n%s", out)
+		}
+	}
+}
+
+func TestSetAlertSecret(t *testing.T) {
+	keyring.MockInit()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.toml")
+	os.WriteFile(cfg, []byte("[[alert_target]]\nname = \"ops\"\ntype = \"slack\"\nkeychain = true\n"), 0o600)
+	pipe := func(text string) *os.File {
+		p := filepath.Join(dir, "in")
+		os.WriteFile(p, []byte(text), 0o600)
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	var b strings.Builder
+	if err := setAlertSecret(&b, pipe("https://hooks.test/SECRET\n"), cfg, "ops"); err != nil || strings.Contains(b.String(), "SECRET") {
+		t.Fatalf("%v %s", err, b.String())
+	}
+	c, err := config.Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := c.AlertTargets[0].Secret(t.Context()); err != nil || s != "https://hooks.test/SECRET" {
+		t.Errorf("%q %v", s, err)
+	}
+	if err := setAlertSecret(&b, pipe("x"), cfg, "nope"); err == nil {
+		t.Error("stored a secret for a target that does not exist")
+	}
+	if err := setAlertSecret(&b, pipe("ftp://SECRET"), cfg, "ops"); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("%v", err)
 	}
 }
 
