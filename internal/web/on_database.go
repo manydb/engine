@@ -1,0 +1,67 @@
+package web
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+// Two browser tabs may show one session, and a session has one current database. A page names the database (and, for
+// SQL, the schema) it is showing in these headers, percent-encoded; when the session is on another one by then, because
+// the other tab switched it, the request is refused instead of running there. A client that sends no header is not checked.
+const (
+	onDatabaseHeader = "X-Manydb-Database"
+	onSchemaHeader   = "X-Manydb-Schema"
+)
+
+// switchWait is how long a database switch waits for a write that is still running.
+var switchWait = 2 * time.Second
+
+// onDatabase refuses a request whose page shows another database or schema than the session is on.
+func (ss *session) onDatabase(r *http.Request) error {
+	check := func(header, what, now string) error {
+		v := r.Header.Values(header)
+		if len(v) == 0 {
+			return nil
+		}
+		want, err := url.PathUnescape(v[0])
+		if err != nil {
+			return bad("%s is not percent-encoded", header)
+		}
+		if want == now {
+			return nil
+		}
+		return &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("nothing was run: this workspace was switched from %s %q to %q in another window", what, want, now),
+			Extra: map[string]any{"moved": what, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}}
+	}
+	if err := check(onDatabaseHeader, "database", ss.o.Sess.CurrentDatabase()); err != nil {
+		return err
+	}
+	return check(onSchemaHeader, "schema", ss.o.Sess.CurrentSchema())
+}
+
+// holdsDatabase is a handler that plans or writes: from its check to its end the session stays on the database the page named.
+func holdsDatabase(h sessHandler) sessHandler {
+	return func(ss *session, r *http.Request) (any, error) {
+		if len(r.Header.Values(onDatabaseHeader)) == 0 {
+			return h(ss, r)
+		}
+		ss.dbMu.RLock()
+		defer ss.dbMu.RUnlock()
+		if err := ss.onDatabase(r); err != nil { // again: a switch may have ended while this waited
+			return nil, err
+		}
+		return h(ss, r)
+	}
+}
+
+// lockDatabase waits for the writes in flight and keeps new ones out until unlock.
+func (ss *session) lockDatabase() (unlock func(), err error) {
+	for end := time.Now().Add(switchWait); !ss.dbMu.TryLock(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			return nil, &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("a statement or an import is still running on %s; wait for it or cancel it, then switch", ss.o.Sess.CurrentDatabase())}
+		}
+	}
+	return ss.dbMu.Unlock, nil
+}
