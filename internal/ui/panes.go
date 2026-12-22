@@ -164,9 +164,12 @@ func (w *Workspace) cyclePane() tea.Cmd {
 	return nil
 }
 
+// splitLeftW is the width of the left of two split panes in a main pane W wide.
+func splitLeftW(W int) int { return (W - 1) / 2 }
+
 // splitFrames draws the two groups side by side.
 func (w *Workspace) splitFrames(th Theme, W, H int) string {
-	lw := (W - 1) / 2
+	lw := splitLeftW(W)
 	var frames []string
 	for g, fw := range []int{lw, W - 1 - lw} {
 		i := w.cur

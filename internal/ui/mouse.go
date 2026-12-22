@@ -8,73 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-// click handles a left click at screen cell (x, y): row 0 is the top bar, the body follows.
-// shortcut: only the sidebar list and the table data grid react; tabs, dialogs, query results and split panes ignore clicks.
-func (w *Workspace) click(x, y int) tea.Cmd {
-	sbW, _, _, mainW, mainH := w.layout(w.W, w.H)
-	y-- // the top bar
-	if y < 0 || y >= mainH || w.panes.split {
-		return nil
-	}
-	switch {
-	case x < sbW:
-		w.focusSB = true
-		rows := w.sb.rows()
-		i := w.sb.top + (y - 1 - 2) // frame border, then the two header lines of the sidebar
-		if i < 0 || i >= len(rows) {
-			return nil
-		}
-		if i == w.sb.sel { // a second click on the selected item opens it
-			return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
-		}
-		w.sb.sel = i
-	case sbW > 0 && x == sbW, x >= sbW+boolInt(sbW > 0)+mainW:
-	default:
-		t, ok := w.tab().(*tableTab)
-		if !ok {
-			return nil
-		}
-		mainX := sbW + boolInt(sbW > 0)
-		if t.Click(x-(mainX+2), y-1) { // frame border and padding (x only)
-			w.focusSB, w.focusDetail = false, false
-		}
-	}
-	return nil
-}
-
-// Click moves the grid cursor to the cell under (x, y), relative to the tab's view; the filter bar sits above the grid.
-func (t *tableTab) Click(x, y int) bool {
-	if t.view != viewData {
-		return false
-	}
-	bar := len(t.filterView(t.ws.a.th, t.grid.W))
-	if !t.showFilters && len(t.filters.Active()) > 0 {
-		bar = 1
-	}
-	return t.grid.Click(x, y-bar)
-}
-
-// Click puts the cursor on the cell at (x, y) of the grid view (y 0 is the header) and drops the selection.
-func (g *Grid) Click(x, y int) bool {
-	ri := g.top + y - 1
-	if y < 1 || ri >= len(g.Rows) || x < 0 {
-		return false
-	}
-	used := g.gutterW()
-	for ci := g.left; ci < len(g.Cols); ci++ {
-		used += g.Cols[ci].Width + 1
-		if x < used {
-			if x < used-g.Cols[ci].Width-1 { // the gutter
-				return false
-			}
-			g.row, g.col, g.selecting = ri, ci, false
-			g.scroll()
-			return true
-		}
-	}
-	return false
-}
-
 type mouseState struct {
 	lastAt       time.Time
 	lastX, lastY int
@@ -182,6 +115,7 @@ type hit struct {
 	pane   string // top | sidebar | main | detail | console | none
 	x, y   int    // relative to the pane's frame (0,0 is its top-left corner)
 	sx     int    // the screen column
+	group  int    // main: the split pane (0 left, 1 right)
 	mainW  int
 	mainH  int
 	conTop int
@@ -203,6 +137,14 @@ func (w *Workspace) hitTest(x, y int) hit {
 	case x == sbW && sbW > 0:
 	case x < sbW+boolInt(sbW > 0)+mainW:
 		h.pane, h.x, h.y = "main", x-(sbW+boolInt(sbW > 0)), y
+		if lw := splitLeftW(mainW); w.panes.split {
+			switch { // as splitFrames draws them: left, a blank column, right
+			case h.x == lw:
+				h.pane = "none"
+			case h.x > lw:
+				h.group, h.x = 1, h.x-lw-1
+			}
+		}
 	case detW > 0 && x > sbW+boolInt(sbW > 0)+mainW:
 		h.pane, h.x, h.y = "detail", x-(sbW+boolInt(sbW > 0)+mainW+1), y
 	}
@@ -242,12 +184,10 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
 		}
 	case "main":
-		if w.panes.split {
-			return nil
-		}
 		w.focusConsole = false
+		w.focusGroup(h.group)
 		if h.y == 0 { // the tab bar sits on the frame's top edge
-			if i := w.tabAt(h.x); i >= 0 {
+			if i := w.tabAt(h.x, h.group); i >= 0 {
 				w.selectTab(i)
 			}
 			return nil
@@ -255,6 +195,14 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 		return w.clickTab(h, double)
 	}
 	return nil
+}
+
+// focusGroup gives a split pane the focus; without a split it does nothing.
+func (w *Workspace) focusGroup(g int) {
+	if w.panes.split && g != w.panes.pane {
+		w.cyclePane()
+		w.focusDetail = false
+	}
 }
 
 func (w *Workspace) mouseRight(x, y int) tea.Cmd {
@@ -269,11 +217,9 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 	case "console":
 		return w.consoleMenu()
 	case "main":
-		if w.panes.split {
-			return nil
-		}
+		w.focusGroup(h.group)
 		if h.y == 0 {
-			if i := w.tabAt(h.x); i >= 0 {
+			if i := w.tabAt(h.x, h.group); i >= 0 {
 				return w.tabMenu(i)
 			}
 			return nil
@@ -298,7 +244,8 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 			}
 		}
 		if t, ok := w.tab().(*queryTab); ok {
-			if edH, resH := queryLayout(h.mainH - 2); resH > 0 && h.y-1 > edH {
+			if edH, resH := t.layout(h.mainH - 2); resH > 0 && h.y-1 > edH {
+				t.clickResults(h.x-2, h.y-1-edH-1, false) // the menu acts on the cell under the pointer
 				return t.resultMenu()
 			}
 		}
@@ -312,10 +259,10 @@ func (w *Workspace) consoleRows() int {
 	return max(1, conH-2-boolInt(w.con.searching))
 }
 
-// tabAt maps x (relative to the main frame's left edge) on the tab bar to an index into w.tabs, -1 for none.
-func (w *Workspace) tabAt(x int) int {
+// tabAt maps x (relative to the frame's left edge) on group g's tab bar to an index into w.tabs, -1 for none.
+func (w *Workspace) tabAt(x, g int) int {
 	pos := 3 // "╭─" and the space before the title
-	for _, l := range w.tabLabels(0) {
+	for _, l := range w.tabLabels(g) {
 		if x >= pos && x < pos+width(l.text) {
 			return l.idx
 		}
@@ -362,7 +309,7 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 	case *queryTab:
-		edH, resH := queryLayout(h.mainH - 2)
+		edH, resH := t.layout(h.mainH - 2)
 		switch {
 		case by < edH:
 			w.focusSB, w.focusDetail = false, false
@@ -370,19 +317,58 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		case resH > 0 && by > edH:
 			w.focusSB, w.focusDetail = false, false
 			t.focusResults = len(t.res) > 0
+			return t.clickResults(bx, by-edH-1, double)
 		}
 	}
 	return nil
 }
 
-// queryLayout mirrors queryTab.View: the editor and results heights of a tab body H lines tall.
-func queryLayout(H int) (edH, resH int) {
-	resH = max(4, (H-1)*45/100)
-	edH = H - 1 - resH
-	if edH < 3 {
-		edH, resH = max(1, H-1), 0
+// clickResults handles a click at (x, y) of the results pane, whose first line is the result tabs: a tab is shown,
+// a cell gets the cursor (a double click is Enter on it), a column name is sorted by.
+func (t *queryTab) clickResults(x, y int, double bool) tea.Cmd {
+	if len(t.res) == 0 || x < 0 {
+		return nil
 	}
-	return
+	if y == 0 {
+		pos := 0
+		for i, r := range t.res {
+			w := width(r.title) + 2 + 2*boolInt(r.isErr) + 2*boolInt(r.pinned) // as resultsView draws the label
+			if x >= pos && x < pos+w {
+				t.rc = i
+				break
+			}
+			pos += w + 1
+		}
+		return nil
+	}
+	rv := t.curResult()
+	if rv == nil || rv.isErr || rv.msgView || rv.chart || !rv.hasRows || rv.grid == nil {
+		return nil
+	}
+	g := rv.grid
+	if y == 1 { // the header: ascending, descending, then the loaded order again
+		if col, edge := g.HeaderAt(x); col >= 0 && !edge {
+			g.FinishEdit(true)
+			g.col = col
+			dir, name := 1, g.Cols[col].Name
+			if g.SortCol == name {
+				dir = map[bool]int{false: -1, true: 0}[g.SortDesc]
+			}
+			g.SortLocal(name, dir)
+		}
+		return nil
+	}
+	row, col, ok := g.CellAt(x, y-1)
+	if !ok {
+		return nil
+	}
+	g.FinishEdit(true) // a value being typed belongs to the cell it was typed in
+	g.row, g.col, g.selecting = row, col, false
+	g.scroll()
+	if double {
+		return t.ws.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return nil
 }
 
 // clickEditor puts the cursor of the editor under (x, y); with a split editor the click also picks the pane.
