@@ -209,10 +209,14 @@ func sqlish(l string) bool {
 }
 
 // rowStyle puts st on the selection background for the selected row, so the styled pieces of a
-// highlighted list row keep their colors without punching holes in the highlight.
+// highlighted list row keep their colors without punching holes in the highlight. Dim text takes the normal text color
+// there: on the highlight it would be at 2.4:1 against the background.
 func rowStyle(th Theme, sel bool) func(lipgloss.Style) lipgloss.Style {
 	return func(st lipgloss.Style) lipgloss.Style {
 		if sel {
+			if st.GetForeground() == th.Dim.GetForeground() {
+				st = st.UnsetForeground()
+			}
 			return st.Inherit(th.SelRow)
 		}
 		return st
@@ -749,6 +753,7 @@ type textViewDlg struct {
 	danger  bool // an error: red frame
 	lines   []string
 	actions []viewAction
+	style   func(th Theme, line string) lipgloss.Style // the style of one of lines, nil = plain text
 	top     int
 	wrap    int
 }
@@ -785,7 +790,14 @@ func (t *textViewDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 110)
 	var all []string
 	for _, l := range t.lines {
-		all = append(all, wordWrap(l, w-4)...)
+		part := wordWrap(l, w-4)
+		if t.style != nil {
+			st := t.style(th, l)
+			for i := range part {
+				part[i] = st.Render(part[i])
+			}
+		}
+		all = append(all, part...)
 	}
 	vis := max(4, maxH-8)
 	t.top = clamp(t.top, 0, max(0, len(all)-vis))

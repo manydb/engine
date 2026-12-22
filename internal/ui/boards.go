@@ -66,7 +66,7 @@ func (w *Workspace) metricsAction() tea.Cmd {
 		}
 		p.items = nil
 		for _, b := range bs {
-			detail := fmt.Sprintf("%d panel(s), %d variable(s)", len(b.Panels), len(b.Vars))
+			detail := plural(len(b.Panels), "panel") + ", " + plural(len(b.Vars), "variable")
 			if b.Shared {
 				detail += ", shared"
 			}
@@ -547,6 +547,9 @@ func tile(th Theme, r *board.PanelResult, tw int, sel bool) []string {
 				cs = append(cs, fit(oneLine(plain(c)), cw))
 			}
 			body = append(body, strings.Join(cs, " "))
+		}
+		if len(r.Result.Rows) == 0 {
+			body = append(body, th.Dim.Render(fit("no rows", iw)))
 		}
 	}
 	mark := " "

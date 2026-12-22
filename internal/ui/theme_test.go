@@ -82,3 +82,16 @@ func TestGhosttyThemePalette(t *testing.T) {
 		t.Error("keys a Ghostty theme does not set come from the light palette")
 	}
 }
+
+// Dim text on the highlighted row of a list is hard to read (2.4:1 in the dark theme): it takes the normal text color.
+func TestSelectedRowHasNoDimText(t *testing.T) {
+	for _, name := range []string{"dark", "light"} {
+		th := NewTheme(config.Theme{Name: name})
+		if got := rowStyle(th, true)(th.Dim).GetForeground(); got == th.Dim.GetForeground() {
+			t.Errorf("%s: dim on the highlight", name)
+		}
+		if got := rowStyle(th, true)(th.Accent).GetForeground(); got != th.Accent.GetForeground() {
+			t.Errorf("%s: the accent must stay", name)
+		}
+	}
+}
