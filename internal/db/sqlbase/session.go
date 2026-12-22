@@ -5,6 +5,7 @@ package sqlbase
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -61,6 +62,9 @@ type Engine struct {
 	Autocommit func(stmt string) bool
 	// Searchable says whether a column of this type takes part in the "Any column" filter. Nil = all.
 	Searchable func(typ string) bool
+	// Cursor says whether a cut result may stay open while others use the database (see db.CursorExecer): its reads
+	// must not block writers. Nil = never.
+	Cursor func(ctx context.Context, pool *sql.DB) bool
 	// Processes / Kill make the session a db.ProcessLister (set both or neither).
 	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
 	Kill      func(ctx context.Context, s *Session, id string) error
@@ -378,6 +382,7 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if s.Conn.ReadOnly && !db.IsReadOnly(s.E.Dialect.Name, stmt) {
 		return nil, ErrReadOnly
 	}
+	db.YieldFor(db.CursorServer(s.Conn), s.E.Dialect.Name, stmt)
 	start := time.Now()
 	res, err := s.B.Query(ctx, stmt, nil, limit)
 	if err != nil {
@@ -393,6 +398,23 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// ExecCursor is Exec that leaves a cut SELECT open for the next page (see db.CursorExecer). A pinned session never
+// does: its connection may hold the user's transaction.
+func (s *Session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	b, ok := s.B.(*SQLBackend)
+	if !ok || b.pinned || s.E.Cursor == nil || limit <= 0 || b.DB.Stats().MaxOpenConnections == 1 || !db.CursorStatement(s.E.Dialect.Name, stmt) {
+		res, err := s.Exec(ctx, stmt, limit)
+		return res, nil, err
+	}
+	start := time.Now()
+	res, cur, err := QueryCursor(ctx, b.DB, db.CursorServer(s.Conn), stmt, limit, b.Opts.Normalize, func(ctx context.Context) bool { return s.E.Cursor(ctx, b.DB) })
+	if err != nil {
+		return nil, nil, err
+	}
+	res.Duration = time.Since(start)
+	return res, cur, nil
 }
 
 func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
@@ -411,6 +433,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	defer s.Forget()
+	db.YieldCursors(db.CursorServer(s.Conn))
 	atomic := s.E.Caps.Transactions
 	if atomic && s.E.Autocommit != nil {
 		for _, st := range stmts {

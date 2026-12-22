@@ -42,7 +42,12 @@ func (t *queryTab) closeSlowPrompt() tea.Cmd {
 // instead of waiting behind the prompt, so the batch goes on, the time is the statement's own and the prompt
 // closes when the batch is done.
 func (a *App) passesSlowPrompt(m wsMsg) bool {
-	if _, ok := m.msg.(queryDoneMsg); !ok || len(a.overlays) == 0 {
+	switch m.msg.(type) {
+	case queryDoneMsg, pageDoneMsg:
+	default:
+		return false
+	}
+	if len(a.overlays) == 0 {
 		return false
 	}
 	top, ok := a.overlays[len(a.overlays)-1].(*pickerDlg)

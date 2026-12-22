@@ -10,8 +10,8 @@ import (
 	"manydb/internal/db"
 )
 
-// Masked is what a masked value reads as. NULL stays NULL, so "is it set" is still visible.
-const Masked = "••••••"
+// Masked is what a masked value reads as.
+const Masked = db.Masked
 
 // Rule is one entry of a connection's mask list: column, table.column or schema.table.column, each part a
 // name or a pattern with * and ? (matched without regard to case).

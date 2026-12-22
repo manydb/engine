@@ -271,11 +271,17 @@ func (w *Workspace) asyncCancel(tab int, f func(ctx context.Context, sess db.Ses
 func (w *Workspace) handle(m wsMsg) tea.Cmd {
 	if _, apply := m.msg.(applyDoneMsg); !apply && m.gen != w.gen {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
-			if qd.pinned != nil {
-				go qd.pinned.Close()
-			}
+			qd.drop()
 			for _, t := range w.tabs {
 				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == qd.batch {
+					return q.Cancel()
+				}
+			}
+		}
+		if pd, ok := m.msg.(pageDoneMsg); ok {
+			pd.drop()
+			for _, t := range w.tabs {
+				if q, ok := t.(*queryTab); ok && q.ID() == m.tab && q.batch == pd.batch {
 					return q.Cancel()
 				}
 			}
@@ -293,8 +299,8 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 			return t.Handle(m.msg)
 		}
 	}
-	if qd, ok := m.msg.(queryDoneMsg); ok && qd.pinned != nil {
-		go qd.pinned.Close()
+	if d, ok := m.msg.(interface{ drop() }); ok {
+		d.drop()
 	}
 	return nil // tab closed meanwhile
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type cached struct {
 	ref  db.ObjRef // zero Name = not editable
 	cols []db.Column
 	res  *db.Result
+	stmt string // the query it came from, "" = a table page
 }
 
 type session struct {
@@ -59,7 +61,9 @@ type session struct {
 	pinMu    sync.Mutex
 	pins     map[string]db.Session // query tab id -> its dedicated connection (db.Pinner)
 	pinUsed  map[string]time.Time  // query tab id -> last statement (guarded by pinMu)
-	pinTx    map[string]pinState   // query tab id -> how it was pinned and whether a transaction is open (guarded by pinMu)
+	curMu    sync.Mutex
+	curs     map[string]*openResult // cursor id -> a cut result still open on the server (cursors.go)
+	pinTx    map[string]pinState    // query tab id -> how it was pinned and whether a transaction is open (guarded by pinMu)
 }
 
 // putNotice remembers a result's server notices (kept apart from results so they never evict an editable one).
@@ -153,6 +157,7 @@ func (ss *session) close() {
 		case <-done:
 		case <-time.After(10 * time.Second):
 		}
+		ss.closeCursors("")
 		ss.releasePins()
 		ss.sideMu.Lock()
 		if ss.sideO != nil {
@@ -340,6 +345,25 @@ func (ss *session) result(id string) (*cached, error) {
 	return nil, bad("unknown or evicted result %q; reload the table", id)
 }
 
+// grow puts the next rows below a cached result, so that row numbers mean the same here and in the browser.
+func (ss *session) grow(id string, c *cached, add [][]any, more bool) error {
+	if len(add) == 0 && more == c.res.Truncated {
+		return nil
+	}
+	res, next := *c.res, *c
+	res.Rows, res.Truncated, next.res = append(slices.Clip(c.res.Rows), add...), more, &res // a plan may be reading c
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	switch ss.results[id] {
+	case c:
+		ss.results[id] = &next
+	case nil: // evicted meanwhile: a commit says so
+	default:
+		return bad("another request loaded more of this result; try again")
+	}
+	return nil
+}
+
 // columns returns a table's columns with foreign keys merged in, cached per object.
 func (ss *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
 	ss.mu.Lock()
@@ -376,6 +400,7 @@ func (ss *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, err
 }
 
 func (ss *session) resetCaches() {
+	ss.closeCursors("")
 	ss.mu.Lock()
 	ss.results, ss.order = map[string]*cached{}, nil
 	ss.plans, ss.planSrc, ss.planRows = map[string][]db.Statement{}, map[string]string{}, map[string][]db.Change{}

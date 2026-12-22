@@ -199,6 +199,9 @@ func (t *queryTab) Commit() tea.Cmd {
 		// refresh only this result in place so other results (and their edits) stay
 		rv.grid.DiscardPending()
 		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: rv.stmt}}, t.batch+1
+		if t.limit > 0 && rv.rows > t.limit { // grown by load more: refresh all of it
+			t.override = rv.rows
+		}
 		t.started = time.Now()
 		t.focusResults = true
 		return tea.Batch(t.next(), t.ws.a.say("committed %d statement(s)", len(stmts)))
