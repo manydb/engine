@@ -74,6 +74,8 @@ func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
 		},
 		Stmt: func(i int) error { return applyOne(ctx, s.db(), stmts, i) },
 		Verb: verb,
+
+		Answered: answered,
 	})
 	if err != nil {
 		i = min(i, len(stmts)-1)

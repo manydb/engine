@@ -422,6 +422,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		if err == nil || errors.Is(err, goredis.Nil) {
 			return nil
 		}
+		if re := goredis.Error(nil); !errors.As(err, &re) { // no answer to EXEC
+			return db.Unconfirmed(err)
+		}
 		var done, failed []string
 		for i, c := range cmds {
 			if e := c.Err(); e != nil && !errors.Is(e, goredis.Nil) {

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -1650,4 +1651,37 @@ func TestFlowNoEstimate(t *testing.T) {
 	h.run("count_exact")
 	h.want("of " + strconv.Itoa(len(h.fake.rows)))
 	h.wantNot("of ?")
+}
+
+// A commit the server did not confirm: the dialog, the console and the history say that nobody knows, and the edit stays.
+func TestCommitNotConfirmed(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.press("l", "e")
+	h.typeText("x")
+	h.press("enter")
+	h.fake.failApply = db.Unconfirmed(io.ErrUnexpectedEOF)
+	h.prefix("s")
+	h.want("Commit not confirmed (reload and check")
+	h.wantNot("nothing was committed")
+	w := h.a.ws()
+	if l := w.console.Lines(); len(l) == 0 || !l[len(l)-1].Unknown || l[len(l)-1].Failed {
+		t.Errorf("console: %+v", l)
+	}
+	hist, _ := h.a.d.Hist.List(w.conn.Name, "", 0)
+	if len(hist) == 0 || !hist[0].Unknown {
+		t.Fatalf("history: %+v", hist)
+	}
+	h.press("esc")
+	if !w.tab().(*tableTab).grid.HasPending() {
+		t.Error("the edit is gone")
+	}
+	n := len(hist)
+	h.fake.failApply = errors.New("commit: violates foreign key constraint")
+	h.prefix("s")
+	h.want("nothing was committed")
+	if hist, _ = h.a.d.Hist.List(w.conn.Name, "", 0); len(hist) != n {
+		t.Errorf("a refused commit is not history: %+v", hist)
+	}
 }

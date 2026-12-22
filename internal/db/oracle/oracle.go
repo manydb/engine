@@ -13,6 +13,7 @@ import (
 	"time"
 
 	goora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/network"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -185,9 +186,16 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if name.String == "" {
 		name.String = c.Database
 	}
-	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, ReturnsRows: returnsRows, Dialect: "oracle"}), info, name.String, schema.String)
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, ReturnsRows: returnsRows, Dialect: "oracle", Answered: answered}), info, name.String, schema.String)
 	sqlbase.Base(s).Dial = dial
 	return s, nil
+}
+
+// answered: the server refused the COMMIT, and not because it or the connection went away. ORA-02054 is a distributed
+// transaction in doubt.
+func answered(err error) bool {
+	var oe *network.OracleError
+	return errors.As(err, &oe) && !oe.Bad() && oe.ErrCode != 2054
 }
 
 // returnsRows: only queries answer rows; CALL and EXECUTE do not, and RETURNING goes INTO a variable.

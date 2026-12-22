@@ -1166,7 +1166,11 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.h.Time.Format(time.DateOnly) == time.Now().Format(time.DateOnly) { // today: the time is enough
 				when = r.h.Time.Format("15:04")
 			}
-			line = fit(" "+th.Dim.Render(fit(when, 6))+" "+strings.Join(strings.Fields(r.h.SQL), " "), W)
+			unknown := ""
+			if r.h.Unknown { // a commit the server did not confirm
+				unknown = th.Warn.Render("? ")
+			}
+			line = fit(" "+th.Dim.Render(fit(when, 6))+" "+unknown+strings.Join(strings.Fields(r.h.SQL), " "), W)
 		}
 		if i == s.sel && r.kind != sbHeader {
 			st := th.SelRow

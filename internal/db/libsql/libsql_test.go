@@ -448,3 +448,30 @@ func TestBootstrap(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// The batch and its COMMIT are one request: without a whole answer nobody knows what became of it.
+func TestCommitUnanswered(t *testing.T) {
+	s := newServer(t, token, "CREATE TABLE t (id INTEGER PRIMARY KEY, p INTEGER REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "PRAGMA foreign_keys = ON")
+	sess := open(t, s, nil)
+	stmts := []db.Statement{{Text: "INSERT INTO t VALUES (1, NULL)"}, {Text: "INSERT INTO t VALUES (2, 99)"}}
+	if err := sess.Apply(ctx, stmts); err == nil || db.OutcomeUnknown(err) {
+		t.Errorf("a deferred constraint is an answer: %v", err)
+	}
+	for name, h := range map[string]http.HandlerFunc{
+		"cut off": func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+		"gateway": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "timeout", http.StatusGatewayTimeout) },
+		"no reply": func(w http.ResponseWriter, _ *http.Request) {
+			w.Write([]byte(`{"results":[{"type":"ok","response":{"result":{}}}]}`))
+		},
+	} {
+		s.Config.Handler = h
+		if err := sess.Apply(ctx, stmts[:1]); !db.OutcomeUnknown(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	s.Close()
+	sess.Apply(ctx, stmts[:1]) // finds out that the open connection is closed
+	if err := sess.Apply(ctx, stmts[:1]); err == nil || db.OutcomeUnknown(err) {
+		t.Errorf("nothing was sent: %v", err)
+	}
+}

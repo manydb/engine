@@ -33,7 +33,10 @@ type SQLOptions struct {
 	// trigger). Asked only when a planned change of one row changed nothing and the row is not there; the save
 	// then fails. Nil = such a save passes as before.
 	CountsRows func(ctx context.Context, q Queryer, ref db.ObjRef) (bool, error)
-	Dialect    string // the db.Dialect name, to tell reads from writes
+	// Answered says whether an error of a COMMIT is the server's own refusal (see db.CommitError). Nil = always: the
+	// database is a file this process writes.
+	Answered func(err error) bool
+	Dialect  string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -210,7 +213,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	if !rowsBack {
 		r, err := q.ExecContext(ctx, text, args...)
 		if err != nil {
-			return nil, err
+			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 		}
 		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
 		if n < 0 {
@@ -323,8 +326,8 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 			return i, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return len(stmts) - 1, fmt.Errorf("commit: %w", err)
+	if err := db.CommitTx(ctx, tx, b.Opts.Answered); err != nil {
+		return len(stmts) - 1, err
 	}
 	return len(stmts), nil
 }

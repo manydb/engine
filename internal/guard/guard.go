@@ -106,7 +106,7 @@ func (s *session) audit(action, stmt string, start time.Time, rows int64, err er
 	e := Entry{Time: start, UI: s.o.UI, Connection: s.conn.Name, Driver: s.conn.Driver, Database: s.Session.CurrentDatabase(),
 		Action: action, Statement: stmt, OK: err == nil, Millis: time.Since(start).Milliseconds(), Rows: rows}
 	if err != nil {
-		e.Error = err.Error()
+		e.Error, e.Unknown = err.Error(), db.OutcomeUnknown(err)
 	}
 	return s.o.Audit.Write(e)
 }

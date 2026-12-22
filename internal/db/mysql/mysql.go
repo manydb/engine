@@ -463,10 +463,13 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	s.mu.Lock()
 	s.cols = map[string][]string{} // DDL may have changed column lists
 	s.mu.Unlock()
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
+	return db.CommitTx(ctx, tx, answered)
+}
+
+// answered: the server refused the COMMIT itself, and was not going away or killing the connection meanwhile.
+func answered(err error) bool {
+	var me *gomysql.MySQLError
+	return errors.As(err, &me) && !slices.Contains([]uint16{1053, 1077, 1079, 1927, 3169, 4031}, me.Number)
 }
 
 // applyOne runs stmts[i] and fails when it is a change of one row and that row is gone.
@@ -571,7 +574,7 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	defer cancel()
 	rows, err := c.QueryContext(qctx, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: %w", err)
+		return nil, db.StatementError("mysql", q, fmt.Errorf("query: %w", err), answered)
 	}
 	defer rows.Close()
 	types, err := rows.ColumnTypes()

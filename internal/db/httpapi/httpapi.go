@@ -198,6 +198,12 @@ func (c *Client) Do(ctx context.Context, method, path string, header map[string]
 	return resp.StatusCode, resp.Header, raw, nil
 }
 
+// NotSent says that err, from Do, comes from connecting: the server never saw the request.
+func NotSent(err error) bool {
+	var oe *net.OpError
+	return errors.As(err, &oe) && oe.Op == "dial"
+}
+
 func (c *Client) transport(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()

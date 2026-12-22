@@ -87,6 +87,8 @@ func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
 		Stmt: func(i int) error { return s.applyStmt(ctx, s.held.Conn, stmts, i) },
 		Verb: func(stmt string) (int, bool) { return db.TxVerb("postgres", stmt), noTx(stmt) },
 		InTx: func() (bool, error) { return s.held.PgConn().TxStatus() != 'I', nil },
+
+		Answered: answered,
 	}
 	if s.caps.Transactions {
 		c.Begin = "BEGIN"
@@ -135,7 +137,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	}
 	res, err := s.c.fetch(ctx, s.p, sql, nil, limit)
 	if err != nil {
-		return nil, withPosition(err, sql, stmt)
+		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
 	}
 	if trim > 0 && len(res.Rows) > trim {
 		res.Rows, res.Truncated = res.Rows[:trim], true
@@ -192,8 +194,10 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 	if err := s.p.syncPath(ctx, s.c); err != nil {
 		return err
 	}
-	own := wantTx(s.session.caps.Transactions, stmts) && s.c.PgConn().TxStatus() == 'I'
-	return s.session.applyOn(ctx, s.c.Conn, own, stmts)
+	idle := s.c.PgConn().TxStatus() == 'I'
+	own := idle && wantTx(s.session.caps.Transactions, stmts)
+	err := s.session.applyOn(ctx, s.c.Conn, own, stmts)
+	return autocommitError(err, idle && !own && s.c.IsClosed())
 }
 
 // applyOn runs stmts on ex, wrapped in BEGIN/COMMIT (ROLLBACK on error) when own is set.
@@ -217,9 +221,8 @@ func (s *session) applyOn(ctx context.Context, ex execer, own bool, stmts []db.S
 		}
 	}
 	if own {
-		if _, err := ex.Exec(ctx, "COMMIT"); err != nil {
-			return fmt.Errorf("commit: %w", err)
-		}
+		_, err := ex.Exec(ctx, "COMMIT")
+		return db.CommitError(withHint(err), answered)
 	}
 	return nil
 }

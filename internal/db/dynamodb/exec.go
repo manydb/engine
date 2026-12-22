@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 
 	"manydb/internal/db"
 )
@@ -212,6 +213,10 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 						return fmt.Errorf("%s: %s: %s (transaction cancelled, nothing was applied)", g.texts[j], c, aws.ToString(r.Message))
 					}
 				}
+			}
+			var ae smithy.APIError
+			if !errors.As(err, &ae) || ae.ErrorFault() == smithy.FaultServer {
+				return db.Unconfirmed(wrap("transaction", err))
 			}
 			return wrap("transaction", err)
 		}

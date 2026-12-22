@@ -650,6 +650,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					}
 				} else if _, cerr := pin.Exec(context.Background(), "COMMIT", 0); cerr != nil {
 					err = fmt.Errorf("commit: %w", cerr)
+					if !db.OutcomeUnknown(cerr) { // a deferred constraint
+						err = fmt.Errorf("%w (rolled back, no rows were imported)", err)
+					}
 				}
 			}()
 		}

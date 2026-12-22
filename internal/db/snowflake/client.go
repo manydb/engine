@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"manydb/internal/db"
+	"manydb/internal/db/httpapi"
 	"manydb/internal/db/sqlbase"
 )
 
@@ -78,7 +79,7 @@ func (c *client) do(ctx context.Context, method, path string, body any) (*respon
 	}
 	tok, kind, err := c.token()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, refusal{err}
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if kind != "" {
@@ -117,7 +118,10 @@ func (c *client) do(ctx context.Context, method, path string, body any) (*respon
 	if out.Message == "" {
 		out.Message = resp.Status
 	}
-	return &out, resp.StatusCode, errors.New(out.Message)
+	if resp.StatusCode >= 500 {
+		return &out, resp.StatusCode, errors.New(out.Message)
+	}
+	return &out, resp.StatusCode, refusal{errors.New(out.Message)}
 }
 
 func lit(v any) string {
@@ -276,7 +280,7 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 	if !atomic || len(texts) == 1 {
 		for i, t := range texts {
 			if _, err := c.submit(ctx, t, ""); err != nil {
-				return i, err
+				return i, unconfirmed(err)
 			}
 		}
 		return len(texts), nil
@@ -284,9 +288,22 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 	script := "BEGIN TRANSACTION;\n" + strings.Join(texts, ";\n") + ";\nCOMMIT"
 	if _, err := c.submit(ctx, script, strconv.Itoa(len(texts)+2)); err != nil {
 		// shortcut: the API does not say which statement of the request failed; its message names the problem.
-		return 0, err
+		return 0, unconfirmed(err)
 	}
 	return len(texts), nil
+}
+
+// refusal is an error the server answered with: the statement did not run, or was rolled back.
+type refusal struct{ error }
+
+func (r refusal) Unwrap() error { return r.error }
+
+// unconfirmed marks an error of a batch that the server did not answer with: the batch, its COMMIT included, may have run.
+func unconfirmed(err error) error {
+	if errors.As(err, &refusal{}) || httpapi.NotSent(err) {
+		return err
+	}
+	return db.Unconfirmed(err)
 }
 
 func (c *client) Ping(ctx context.Context) error {

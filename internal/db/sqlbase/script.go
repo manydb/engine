@@ -53,6 +53,8 @@ func (b *SQLBackend) runScript(ctx context.Context, stmts []db.Statement, atomic
 			_, err := b.conn.ExecContext(ctx, text)
 			return err
 		},
+		Answered: b.Opts.Answered,
+
 		Stmt: func(i int) error { return b.runOne(ctx, b.conn, stmts, i) },
 		Verb: func(stmt string) (int, bool) {
 			return db.TxVerb(b.Opts.Dialect, stmt), b.Opts.Dialect == "sqlite" && alone[FirstWord(stmt)]

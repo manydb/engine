@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"manydb/internal/config"
@@ -128,5 +130,55 @@ func TestTSQLWriteBehindSelectIsGated(t *testing.T) {
 		if code, _ := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": read}, "tok"); code != 200 {
 			t.Errorf("read with %+v: %d", c, code)
 		}
+	}
+}
+
+// unconfirmed is a session whose commit breaks before the server answers.
+type unconfirmed struct {
+	db.Session
+	err error
+}
+
+func (u *unconfirmed) Apply(context.Context, []db.Statement) error { return u.err }
+
+// A commit the server did not confirm is neither done nor failed: the answer says so, the plan is used up, the history
+// marks it and Undo refuses it. A refused commit stays "nothing was saved", with the plan still there.
+func TestApplyUnknownOutcome(t *testing.T) {
+	e := newEnvCfg(t, "", func(c *config.Config) { c.General.LogOriginalValues = true })
+	id := e.open()
+	ss := e.s.sessions[id]
+	real := ss.o.Sess
+	plan := func() any {
+		ss.o.Sess = real
+		rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+		return e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{0, 1}})["planId"]
+	}
+	send := func(p any, err error) (int, map[string]any) {
+		ss.o.Sess = &unconfirmed{real, err}
+		return e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p, "confirmed": true}, "tok")
+	}
+	p, refused := plan(), errors.New("commit: violates foreign key constraint")
+	for range 2 { // the plan is still there the second time
+		if code, out := send(p, refused); code != 400 || out["unknown"] != false || out["partial"] != false {
+			t.Fatalf("refused: %d %v", code, out)
+		}
+	}
+	if h, _ := e.hist.List("c1", "", 0); len(h) != 0 {
+		t.Fatalf("a refused commit is not history: %+v", h)
+	}
+	p = plan()
+	if code, out := send(p, db.Unconfirmed(io.ErrUnexpectedEOF)); code != 400 || out["unknown"] != true {
+		t.Fatalf("unknown: %d %v", code, out)
+	}
+	if code, out := send(p, nil); code == 200 {
+		t.Errorf("the same plan was sent twice: %v", out)
+	}
+	h, _ := e.hist.List("c1", "", 0)
+	if len(h) != 2 || !h[0].Unknown || !h[1].Unknown || !strings.Contains(h[1].Original, `"op":"delete"`) {
+		t.Fatalf("%+v", h)
+	}
+	code, out := e.call("POST", "/api/sessions/"+id+"/plan/undo", map[string]any{"historyId": h[0].ID}, "tok")
+	if code != 400 || !strings.Contains(fmt.Sprint(out), "did not confirm this commit") {
+		t.Errorf("undo: %d %v", code, out)
 	}
 }

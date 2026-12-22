@@ -28,6 +28,7 @@ type Entry struct {
 	Statement  string    `json:"statement"`
 	OK         bool      `json:"ok"`
 	Error      string    `json:"error,omitempty"`
+	Unknown    bool      `json:"unknown,omitempty"` // the server did not confirm the commit: it may have been saved (ok is false)
 	Millis     int64     `json:"ms"`
 	Rows       int64     `json:"rows,omitempty"` // rows returned or affected
 }

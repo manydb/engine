@@ -37,6 +37,8 @@ type ScriptConn struct {
 	// Verb is TxVerb, and whether a statement must not run in a transaction of ours.
 	Verb func(stmt string) (verb int, alone bool)
 	InTx func() (bool, error) // asks the server for an open transaction; nil = Verb tells
+	// Answered is for CommitError.
+	Answered func(err error) bool
 }
 
 // Run runs a batch of the file. It returns how many statements ran before an error.
@@ -53,7 +55,7 @@ func (s *Script) Run(ctx context.Context, stmts []Statement, c ScriptConn) (int,
 		}
 		if err := c.Exec(ctx, "COMMIT"); err != nil {
 			undo()
-			return err
+			return CommitError(err, c.Answered)
 		}
 		s.Kept += n
 		ours, n = false, 0
@@ -73,7 +75,7 @@ func (s *Script) Run(ctx context.Context, stmts []Statement, c ScriptConn) (int,
 		}
 		if err := c.Stmt(i); err != nil {
 			undo()
-			return i, err
+			return i, StatementError("", st.Text, err, c.Answered)
 		}
 		if ours {
 			n++
