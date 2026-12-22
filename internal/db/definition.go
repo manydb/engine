@@ -99,11 +99,15 @@ func TriggerSQL(dialect string, ref ObjRef, t Trigger) string {
 			t.Name, t.Statement, d.Quote(t.Name), tbl, d.Quote(t.Name), tbl, strings.ReplaceAll(t.Statement, "'", "''"))
 	}
 	body := strings.TrimSuffix(strings.TrimSpace(t.Statement), ";")
-	if strings.Contains(body, ";") && (dialect == "mysql" || dialect == "mariadb") { // BEGIN …; …; END: switch the terminator, as routines do
-		return fmt.Sprintf("-- Run all replaces the trigger: it is dropped, then created again. If the server rejects the new body, the trigger\n"+
-			"-- is gone until a corrected version runs.\nDROP TRIGGER IF EXISTS %s;\nDELIMITER $$\n%s FOR EACH ROW\n  %s$$\nDELIMITER ;\n", d.Quote(t.Name), head, body)
+	drop := fmt.Sprintf("DROP TRIGGER IF EXISTS %s;\n", d.Quote(t.Name))
+	if dialect == "mysql" || dialect == "mariadb" { // no transaction can take the DROP back
+		drop = "-- Run all replaces the trigger: it is dropped, then created again. If the server rejects the new body, the trigger\n" +
+			"-- is gone until a corrected version runs.\n" + drop
+		if strings.Contains(body, ";") { // BEGIN …; …; END: switch the terminator, as routines do
+			return fmt.Sprintf("%sDELIMITER $$\n%s FOR EACH ROW\n  %s$$\nDELIMITER ;\n", drop, head, body)
+		}
 	}
-	return fmt.Sprintf("DROP TRIGGER IF EXISTS %s;\n%s FOR EACH ROW\n  %s;\n", d.Quote(t.Name), head, body)
+	return fmt.Sprintf("%s%s FOR EACH ROW\n  %s;\n", drop, head, body)
 }
 
 func NewTriggerSQL(dialect string, ref ObjRef) string {
