@@ -58,7 +58,15 @@ func TestParityMenusMatchLists(t *testing.T) {
 		h.wantMenu("sidebar_new", menus.SidebarNew, menus.Env{Caps: capsMap(w.caps)})
 	}
 	w.sb.databaseMenu("shop")
-	h.wantMenu("database", menus.Database, menus.Env{Kind: "database"})
+	h.wantMenu("database", menus.Database, menus.Env{Kind: "database", Caps: capsMap(w.caps)})
+	// what an engine cannot do at all (Athena, InfluxDB) leaves the menus
+	keep := w.caps
+	w.caps.NoEdit, w.caps.NoDesign, w.caps.NoDrop, w.caps.NoDatabases, w.caps.NoBulkUpdate = true, true, true, true, true
+	w.sb.objectMenu(row(db.KindTable))
+	h.wantMenu("sidebar_object", menus.SidebarObject, w.sb.objectEnv(row(db.KindTable)))
+	w.sb.newMenu()
+	h.wantMenu("sidebar_new", menus.SidebarNew, menus.Env{Caps: capsMap(w.caps)})
+	w.caps = keep
 	w.consoleMenu()
 	h.wantMenu("console", menus.Console, menus.Env{})
 
@@ -76,7 +84,7 @@ func TestParityMenusMatchLists(t *testing.T) {
 	h.wantMenu("tab", menus.Tab, menus.Env{})
 	tt := w.tab().(*tableTab)
 	tt.gridMenu()
-	h.wantMenu("grid", menus.Grid, menus.Env{Editable: tt.grid.Editable})
+	h.wantMenu("grid", menus.Grid, menus.Env{Editable: tt.grid.Editable, Caps: capsMap(w.caps)})
 	tt.columnMenu()
 	h.wantMenu("header", menus.Header, menus.Env{})
 	tt.filterBarMenu()
@@ -353,4 +361,31 @@ func padRight(s string, n int) string {
 		s += " "
 	}
 	return s
+}
+
+// An engine that manydb can only read (Athena, InfluxDB): the menus leave the actions out, and their keys say why.
+func TestReadOnlyEngineRefusesActions(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	w.caps.NoEdit, w.caps.NoDesign, w.caps.NoDrop, w.caps.NoDatabases, w.caps.NoBulkUpdate = true, true, true, true, true
+	for _, action := range []string{"import", "schema_diff", "fake_rows"} {
+		h.a.toast = ""
+		h.run(action)
+		if !strings.Contains(h.a.toast, "manydb cannot") {
+			t.Errorf("%s: %q", action, h.a.toast)
+		}
+		h.a.overlays = nil
+	}
+	h.openCustomers()
+	tt := w.tab().(*tableTab)
+	if tt.grid.Editable {
+		t.Error("the grid takes edits")
+	}
+	for _, action := range []string{"add_row", "bulk_update"} {
+		h.run(action)
+		if tt.Dirty() || len(h.a.overlays) > 0 {
+			t.Errorf("%s did something", action)
+		}
+	}
 }

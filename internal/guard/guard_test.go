@@ -157,6 +157,11 @@ func TestMaskRowsExecAndDocs(t *testing.T) {
 	if strings.Contains(r.Docs[0], "@b.c") || strings.Contains(r.Docs[0], `"z"`) || !strings.Contains(r.Docs[0], `"email":null`) || !strings.Contains(r.Docs[0], "12345678901234567890") {
 		t.Errorf("document masking: %s", r.Docs[0])
 	}
+	// Elasticsearch: a nested object is JSON text in its cell, and a field of it has a dotted name
+	st.res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "user"}, {Name: "user.email"}, {Name: "note"}}, Rows: [][]any{{`{"email":"q@b.c","n":1}`, "q@b.c", "{x"}}, Docs: []string{`{}`}}
+	if m, _ := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "people"}}); strings.Contains(m.Rows[0][0].(string), "@") || m.Rows[0][1] != Masked || m.Rows[0][2] != "{x" {
+		t.Errorf("nested masking: %v", m.Rows[0])
+	}
 	if r.Docs[1] != "not json" {
 		t.Errorf("text that is not JSON is left as it is: %q", r.Docs[1])
 	}

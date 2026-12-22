@@ -226,7 +226,7 @@ SELECT setval(pg_get_serial_sequence('"shop"."orders"', 'n'), coalesce(max("n"),
 func TestSQLLiterals(t *testing.T) {
 	r := &db.Result{Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}, {Name: "c"}}, Rows: [][]any{{[]byte{0xde, 0xad}, math.NaN(), time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 3600))}}}
 	for d, want := range map[string]string{"mysql": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05')", "sqlite": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05+01:00')",
-		"mssql": "VALUES (0xdead, ", "oracle": "VALUES (HEXTORAW('dead'), ", "duckdb": "VALUES (from_hex('dead'), ", "bigquery": "VALUES (FROM_HEX('dead'), ", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
+		"mssql": "VALUES (0xdead, ", "oracle": "VALUES (HEXTORAW('dead'), ", "duckdb": "VALUES (from_hex('dead'), ", "bigquery": "VALUES (FROM_HEX('dead'), ", "athena": "VALUES (X'dead', nan(), ", "influxsql": "VALUES (X'dead', ", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
 		var b bytes.Buffer
 		if err := Write(&b, r, Options{Format: "sql", Table: "t", Dialect: d}); err != nil || !strings.Contains(b.String(), want) {
 			t.Errorf("%s: %v %q", d, err, b.String())

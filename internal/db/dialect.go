@@ -144,7 +144,7 @@ func (d Dialect) QualifiedName(ref ObjRef) string {
 // BytesLiteral spells binary data so that the engine reads bytes, not the text of the hex digits.
 func (d Dialect) BytesLiteral(b []byte) string {
 	switch d.Name {
-	case "mysql", "sqlite", "clickhouse", "snowflake":
+	case "mysql", "sqlite", "clickhouse", "snowflake", "athena", "influxsql":
 		return fmt.Sprintf("X'%x'", b)
 	case "mssql", "cql":
 		return fmt.Sprintf("0x%x", b)

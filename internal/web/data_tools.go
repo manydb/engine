@@ -59,6 +59,9 @@ func (s *Server) schemaDiffTargets(ss *session, r *http.Request) (any, error) {
 // where the statements run.
 func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (from, to []db.TableDef, err error) {
 	sess := ss.o.Sess
+	if sess.Caps().NoDesign {
+		return nil, nil, bad("manydb cannot change tables on %s", ss.conn.Driver)
+	}
 	other, here := sess, req.With == "" || req.With == ss.conn.Name
 	if !here {
 		c, ok := s.findConn(req.With)

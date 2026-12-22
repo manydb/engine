@@ -1119,7 +1119,7 @@ func (t *tableTab) Detail() []string {
 
 func (t *tableTab) setView(v int) tea.Cmd {
 	if (v == viewJSON || v == viewTree) && !t.ws.caps.Document {
-		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB)"))
+		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB, Elasticsearch)"))
 	}
 	t.view = v
 	if v >= viewJSON {
