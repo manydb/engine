@@ -88,3 +88,21 @@ func TestBatchWithSetRunsOnOneConnection(t *testing.T) {
 		t.Error("BEGIN without a connection of its own would be lost")
 	}
 }
+
+// A request that names no tab has nowhere to keep a transaction: it gets one connection for the batch, given back at the end.
+func TestTransactionWithoutATab(t *testing.T) {
+	e, rf := richEnv(t, nil)
+	id := e.open()
+	run := func(text string) map[string]any {
+		return e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": text})
+	}
+	if r := run("begin; select 1; rollback"); rf.pins != 1 || len(rf.pinned.execs) != 3 || r["rolledBack"] != nil {
+		t.Fatalf("%v, pins %d", r, rf.pins)
+	}
+	if r := run("begin; select 1"); rf.pins != 2 || r["rolledBack"] != true || r["pinned"] != false {
+		t.Fatalf("left open: %v, pins %d", r, rf.pins)
+	}
+	if run("select 1; select 2"); rf.pins != 2 {
+		t.Fatal("statements that do not build on each other need no connection of their own")
+	}
+}
