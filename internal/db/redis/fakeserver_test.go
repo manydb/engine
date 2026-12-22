@@ -2,10 +2,14 @@ package redis
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,5 +120,27 @@ func TestConnectGivesUp(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("the connect took %s", d)
+	}
+}
+
+// The client library logs a failed dial to stderr, which lands in the middle of the terminal UI. Its logger takes
+// stderr when the program starts, so a second process does the dial.
+func TestClientDoesNotWriteToStderr(t *testing.T) {
+	if port, err := strconv.Atoi(os.Getenv("MANYDB_TEST_CLOSED_PORT")); err == nil {
+		driver{}.Open(context.Background(), config.Connection{Driver: "redis", Host: "127.0.0.1", Port: port}, nil)
+		return
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClientDoesNotWriteToStderr$")
+	cmd.Env = append(os.Environ(), "MANYDB_TEST_CLOSED_PORT="+strconv.Itoa(port))
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil || out.Len() > 0 {
+		t.Errorf("error %v, written to stderr: %s", err, out.String())
 	}
 }

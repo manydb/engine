@@ -31,7 +31,14 @@ var maxLoad = 100000
 
 var connectTimeout = 10 * time.Second // a var so tests can lower it
 
-func init() { db.Register(driver{}) }
+func init() {
+	db.Register(driver{})
+	goredis.SetLogger(noLog{}) // it writes to stderr, over the terminal UI's screen; the errors reach the caller anyway
+}
+
+type noLog struct{}
+
+func (noLog) Printf(context.Context, string, ...any) {}
 
 type driver struct{}
 
