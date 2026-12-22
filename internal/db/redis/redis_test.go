@@ -146,6 +146,7 @@ func TestFilterAndSort(t *testing.T) {
 		{f("field", "Not contains", "a"), 1},
 		{f("value", "Has suffix", ".io"), 1},
 		{f(db.AnyColumn, "Has prefix", "ann"), 1},
+		{f(db.AnyColumn, "Not contains", "nn"), 2}, // no column contains it
 		{f("field", "LIKE", "n%"), 2},
 		{f("field", "LIKE", "_ge"), 1},
 		{f("field", "LIKE", `100\%`), 0},

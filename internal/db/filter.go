@@ -57,6 +57,15 @@ func Operators(dialect string) []string {
 	return append(ops, "Contains", "Not contains", "Has prefix", "Has suffix")
 }
 
+// NegatedOp: on "Any column" such an operator must hold for every column ("no column contains x"); the others need one.
+func NegatedOp(op string) bool {
+	switch op {
+	case "Not contains", "<>", "NOT IN", "NOT BETWEEN":
+		return true
+	}
+	return false
+}
+
 func likeEscape(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
@@ -174,9 +183,16 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				if err != nil {
 					return "", nil, err
 				}
+				if NegatedOp(f.Op) { // NULL does not contain x either, but NULL NOT LIKE is not true
+					s = "(" + s + " OR " + d.Quote(c) + " IS NULL)"
+				}
 				ors = append(ors, s)
 			}
-			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
+			join := " OR "
+			if NegatedOp(f.Op) {
+				join = " AND "
+			}
+			parts = append(parts, "("+strings.Join(ors, join)+")")
 			continue
 		}
 		s, err := cond(d.Quote(f.Column))

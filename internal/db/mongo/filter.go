@@ -150,8 +150,7 @@ func buildFilter(fs db.FilterSet, ci *colInfo, rawDoc func(string) (bson.D, erro
 		case db.AnyColumn:
 			// a negated operator must hold for every column ("no column contains x"), the others for any
 			join := "$or"
-			switch f.Op {
-			case "Not contains", "<>", "NOT IN", "NOT BETWEEN":
+			if db.NegatedOp(f.Op) {
 				join = "$and"
 			}
 			var ors bson.A
