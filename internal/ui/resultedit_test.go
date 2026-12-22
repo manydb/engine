@@ -49,7 +49,7 @@ func TestM2CommitLogsPreimage(t *testing.T) {
 	h.press("enter")
 	h.prefix("s")
 	es, _ := h.a.d.Hist.List("shop", "", 10)
-	if len(es) == 0 || !strings.Contains(es[0].Original, "update") {
+	if len(es) == 0 || !strings.Contains(es[0].Original, `"op":"update"`) || !strings.Contains(es[0].Original, `"before":{`) {
 		t.Fatalf("history %+v\n%s", es, h.screen())
 	}
 }

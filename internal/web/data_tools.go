@@ -104,7 +104,7 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return ss.storePlan(stmts, "", "")
+	return ss.storePlan(stmts, "", nil)
 }
 
 type dataDiffReq struct {
@@ -191,7 +191,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	plan, err := ss.storePlan(stmts, "", "") // a read-only connection refuses here (403), not with a nil-map panic
+	plan, err := ss.storePlan(stmts, "", nil) // a read-only connection refuses here (403), not with a nil-map panic
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +218,7 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return ss.storePlan([]db.Statement{st}, "", "")
+	return ss.storePlan([]db.Statement{st}, "", nil)
 }
 
 const maxFakeRows = 5000
@@ -253,7 +253,7 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	plan, err := ss.storePlan(stmts, "", "")
+	plan, err := ss.storePlan(stmts, "", nil)
 	if err != nil {
 		return nil, err
 	}

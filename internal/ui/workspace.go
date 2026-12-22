@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/keymap"
@@ -367,16 +368,17 @@ func truncLines(l []string, n int) string {
 
 // execute runs stmts through Apply, logging each; used by commit and admin operations.
 func (w *Workspace) execute(stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-	return w.executeWith("", stmts, then)
+	return w.executeWith(nil, stmts, then)
 }
 
-// executeWith also stores original (the pre-image of a commit) on the first history entry.
-func (w *Workspace) executeWith(original string, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-	return w.executeOn(w.sess, original, stmts, then)
+// executeWith is execute for row changes: with general.log_original_values on, the rows are read before the commit
+// and stored on its first history entry.
+func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+	return w.executeOn(w.sess, changes, stmts, then)
 }
 
 // executeOn is executeWith on an explicit session: a pinned query tab commits on its pin.
-func (w *Workspace) executeOn(sess db.Session, original string, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
 		return w.a.say("a change is still being sent; wait for it to finish")
 	}
@@ -384,10 +386,15 @@ func (w *Workspace) executeOn(sess db.Session, original string, stmts []db.State
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
 		id, atomic := w.id, w.caps.Transactions && !hasDDL(stmts) && !(sess != w.sess && (w.conn.Driver == config.MySQL || w.conn.Driver == config.MariaDB))
+		if !w.a.d.Cfg.General.LogOriginalValues {
+			changes = nil
+		}
 		return func() tea.Msg { // no deadline: a commit must never be cut off half way
+			// a pinned tab counts as inside a transaction unless its driver can say that none is open
+			rows := commitlog.Before(context.Background(), sess, changes, db.InTx(sess, sess != w.sess))
 			start := time.Now()
 			err := sess.Apply(context.Background(), stmts)
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: time.Since(start), then: then, atomic: atomic, original: original}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: time.Since(start), then: then, atomic: atomic, original: rows.String()}}
 		}
 	})
 }
@@ -416,8 +423,8 @@ type applyDoneMsg struct {
 	err      error
 	dur      time.Duration
 	then     func(err error) tea.Cmd
-	atomic   bool // the driver ran the batch in one transaction
-	original string
+	atomic   bool   // the driver ran the batch in one transaction
+	original string // the changed rows as they were (commitlog)
 }
 
 // ---- tabs -------------------------------------------------------------------------------

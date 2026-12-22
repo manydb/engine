@@ -43,5 +43,5 @@ func (s *Server) usersPlan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return ss.storePlan(stmts, "", "")
+	return ss.storePlan(stmts, "", nil)
 }

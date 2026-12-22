@@ -55,7 +55,7 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 	if len(stmts) == 0 {
 		return nil, bad("no structure changes")
 	}
-	return ss.storePlan(stmts, "", "")
+	return ss.storePlan(stmts, "", nil)
 }
 
 // liveTableDef is the table's current definition read from the server (what the terminal UI's oldDef holds),

@@ -41,7 +41,7 @@ func TestLogOriginalValues(t *testing.T) {
 	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{0}})
 	e.ok("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p["planId"], "confirmed": true})
 	h, _ := e.hist.List("c1", "", 0)
-	if len(h) != 1 || !strings.Contains(h[0].Original, "delete") {
+	if len(h) != 1 || !strings.Contains(h[0].Original, `"op":"delete"`) || !strings.Contains(h[0].Original, `"name":"ann"`) {
 		t.Fatalf("history must carry the pre-image: %+v", h)
 	}
 }

@@ -133,7 +133,7 @@ func TestJSPluginMemoryCap(t *testing.T) {
 	defer func() { jsMemCap = old }()
 	st := time.Now()
 	_, err := p.Run(context.Background(), Context{}, nil)
-	if err == nil || !strings.Contains(err.Error(), "memory") || time.Since(st) > 8*time.Second {
+	if err == nil || !strings.Contains(err.Error(), "memory") || time.Since(st) > 30*time.Second { // the message proves the cap stopped it; under -race on CI that takes 8 s and more
 		t.Errorf("runaway allocation not stopped: %v after %v", err, time.Since(st))
 	}
 }

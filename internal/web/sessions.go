@@ -40,13 +40,13 @@ type session struct {
 
 	mu       sync.Mutex
 	lastUsed time.Time
-	busy     int               // handlers currently running; the reaper leaves such a session alone
-	gen      int               // bumped whenever colCache is cleared, so a stale fetch is not stored
-	planSrc  map[string]string // plan id -> result id it was planned from
-	planOrig map[string]string // plan id -> CSV pre-image (log_original_values)
-	jobs     map[string]*job   // background imports and searches
-	spooled  int64             // bytes reserved by import spools in flight (guarded by mu)
-	jobDisk  int64             // per-session temp-file budget in bytes; 0 = defaultJobDisk
+	busy     int                    // handlers currently running; the reaper leaves such a session alone
+	gen      int                    // bumped whenever colCache is cleared, so a stale fetch is not stored
+	planSrc  map[string]string      // plan id -> result id it was planned from
+	planRows map[string][]db.Change // plan id -> the row changes behind it, whose rows are logged before the commit (log_original_values)
+	jobs     map[string]*job        // background imports and searches
+	spooled  int64                  // bytes reserved by import spools in flight (guarded by mu)
+	jobDisk  int64                  // per-session temp-file budget in bytes; 0 = defaultJobDisk
 	results  map[string]*cached
 	order    []string
 	plans    map[string][]db.Statement
@@ -106,7 +106,7 @@ func (s *Server) newSession(ctx context.Context, c config.Connection) (*session,
 	ss := &session{
 		id: randID(8), conn: c, o: o, level: lvl, srv: s, stop: make(chan struct{}),
 		results: map[string]*cached{}, plans: map[string][]db.Statement{}, colCache: map[db.ObjRef][]db.Column{},
-		planSrc: map[string]string{}, planOrig: map[string]string{}, jobs: map[string]*job{}, lastUsed: time.Now(),
+		planSrc: map[string]string{}, planRows: map[string][]db.Change{}, jobs: map[string]*job{}, lastUsed: time.Now(),
 	}
 	s.mu.Lock()
 	full := len(s.sessions) >= maxSessions
@@ -378,7 +378,7 @@ func (ss *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, err
 func (ss *session) resetCaches() {
 	ss.mu.Lock()
 	ss.results, ss.order = map[string]*cached{}, nil
-	ss.plans, ss.planSrc, ss.planOrig = map[string][]db.Statement{}, map[string]string{}, map[string]string{}
+	ss.plans, ss.planSrc, ss.planRows = map[string][]db.Statement{}, map[string]string{}, map[string][]db.Change{}
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
 	ss.mu.Unlock()
