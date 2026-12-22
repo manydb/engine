@@ -5,6 +5,7 @@ import (
 	"manydb/internal/db"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -44,6 +45,9 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 	defer cancel()
 	old := req.Old
 	if live := ss.liveTableDef(ctx, req.Old, req.New); live != nil {
+		if what := changedSince(req.Old, live); what != "" { // the draft does not know it, so the plan would drop it or put it back
+			return nil, bad("the table was changed since you opened it (%s): press Reload, then make your change again", what)
+		}
 		old = live // never trust the client's copy of what the table looks like now
 	} else if req.Old != nil && req.Old.Name != "" { // an ALTER of a table the server does not have: say so now, not at /apply
 		return nil, bad("no table %q to change", req.Old.Name)
@@ -56,6 +60,62 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 		return nil, bad("no structure changes")
 	}
 	return ss.storePlan(stmts, "", nil)
+}
+
+// changedSince names the first column, index or foreign key that differs between the definition the client's draft
+// started from and the live table, "" when they agree. A client that sends no columns in old has nothing to compare.
+func changedSince(old, live *db.TableDef) string {
+	if old == nil || len(old.Columns) == 0 {
+		return ""
+	}
+	typ := map[string]string{}
+	for _, c := range old.Columns {
+		typ[c.Name] = c.Type
+	}
+	for _, c := range live.Columns {
+		t, ok := typ[c.Name]
+		if !ok {
+			return "column " + c.Name + " is new"
+		}
+		if strings.TrimSpace(t) != strings.TrimSpace(c.Type) {
+			return "column " + c.Name + " is now " + c.Type
+		}
+		delete(typ, c.Name)
+	}
+	for _, c := range old.Columns {
+		if _, gone := typ[c.Name]; gone {
+			return "column " + c.Name + " is gone"
+		}
+	}
+	names := func(d *db.TableDef) (ix, fk []string) {
+		for _, x := range d.Indexes {
+			if !x.Primary {
+				ix = append(ix, x.Name)
+			}
+		}
+		for _, x := range d.ForeignKeys {
+			fk = append(fk, x.Name)
+		}
+		return
+	}
+	oi, of := names(old)
+	li, lf := names(live)
+	for _, x := range []struct {
+		kind     string
+		old, now []string
+	}{{"index", oi, li}, {"foreign key", of, lf}} {
+		for _, n := range x.now {
+			if !slices.Contains(x.old, n) {
+				return strings.TrimSpace(x.kind+" "+n) + " is new"
+			}
+		}
+		for _, n := range x.old {
+			if !slices.Contains(x.now, n) {
+				return strings.TrimSpace(x.kind+" "+n) + " is gone"
+			}
+		}
+	}
+	return ""
 }
 
 // liveTableDef is the table's current definition read from the server (what the terminal UI's oldDef holds),
