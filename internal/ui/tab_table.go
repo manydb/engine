@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -460,7 +461,7 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 	case colsMetaMsg:
 		if m.err != nil {
 			if m.seq == t.seq && (t.loading || t.waitCols) {
-				t.loading, t.waitCols, t.err = false, false, m.err.Error()
+				t.loading, t.waitCols, t.err = false, false, errText(m.err)
 			}
 			return nil
 		}
@@ -485,7 +486,7 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		}
 		t.loading, t.committing = false, false
 		if m.err != nil {
-			t.err = m.err.Error()
+			t.err = errText(m.err)
 			if len(t.filters.Active()) > 0 {
 				t.showFilters = true // a saved filter is the likely cause: make it visible so it can be fixed or cleared
 			}
@@ -675,7 +676,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		if !done {
-			return t.ws.a.fail(fmt.Errorf("nothing pasted: the clipboard is empty or %s is read-only", t.ref.Name))
+			return t.ws.a.fail(t.notPasted())
 		}
 		return t.ws.a.say("pasted %d row(s)", len(data))
 	}
@@ -758,11 +759,41 @@ func (t *tableTab) changed(ok bool) tea.Cmd {
 	case t.loading:
 		return t.ws.a.say("%s is still loading", t.ref.Name)
 	case !t.grid.Editable:
-		return t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
+		return t.ws.a.fail(t.readOnly())
 	case len(t.grid.Rows) == 0:
 		return t.ws.a.say("there are no rows")
 	}
 	return nil // a row marked for deletion
+}
+
+// readOnly says why the rows cannot be changed, and what to do where something can be done.
+func (t *tableTab) readOnly() error {
+	var key []string
+	hasKey := false
+	for _, c := range t.cols {
+		if c.RowKey() {
+			hasKey = true
+			if t.hidden[c.Name] {
+				key = append(key, c.Name)
+			}
+		}
+	}
+	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
+		switch {
+		case len(key) > 0:
+			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
+		case !hasKey && t.hiddenCount() > 0:
+			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))
+		}
+	}
+	return fmt.Errorf("%s is read-only", t.ref.Name)
+}
+
+func (t *tableTab) notPasted() error {
+	if !t.grid.Editable {
+		return t.readOnly()
+	}
+	return errors.New("nothing pasted: the clipboard is empty")
 }
 
 // findPrompt opens the find / replace form; n / N repeat the search.
@@ -890,7 +921,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 		return true, t.setValueMenu()
 	case "paste_rows", "paste_cells":
 		if !g.Editable {
-			return true, t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
+			return true, t.ws.a.fail(t.readOnly())
 		}
 		t.paste = strings.TrimPrefix(name, "paste_")
 		return true, tea.ReadClipboard
@@ -1001,7 +1032,7 @@ func (t *tableTab) copy(text, what string) tea.Cmd {
 
 func (t *tableTab) setValueMenu() tea.Cmd {
 	if !t.grid.Editable {
-		return t.ws.a.fail(fmt.Errorf("%s is read-only", t.ref.Name))
+		return t.ws.a.fail(t.readOnly())
 	}
 	items := []pickItem{{Label: "NULL", Value: db.Null}, {Label: "DEFAULT", Value: db.Default}, {Label: "EMPTY", Value: db.Empty}, {Label: "NOW()", Value: db.Expr("NOW()")}}
 	if t.ws.caps.Dialect == "clickhouse" {

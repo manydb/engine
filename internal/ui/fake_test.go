@@ -273,6 +273,8 @@ type harness struct {
 	wait      time.Duration // how long pump waits for a command before treating it as a timer
 }
 
+func init() { cancelSettles = 0 } // the fake server ends a query at once
+
 func newHarness(t *testing.T, mutate func(*config.Connection, *config.Config)) *harness {
 	t.Helper()
 	dir := t.TempDir()

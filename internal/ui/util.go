@@ -82,6 +82,9 @@ func oneLine(s string) string {
 	return strings.ReplaceAll(marks(strings.ReplaceAll(s, "\r", "\n")), "\n", "⏎")
 }
 
+// errText is an error for a pane: a driver indents its lines with tabs, which the terminal would act on.
+func errText(err error) string { return marks(strings.ReplaceAll(err.Error(), "\n\t", "\n  ")) }
+
 func isControl(r rune) bool { return r < 0x20 || r >= 0x7f && r < 0xa0 }
 
 // mark is the picture of a control character: → for a tab, ␛ for an escape, ␡, and <U+009B> for the C1 ones, which have none.

@@ -146,7 +146,7 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		s.loading = false
 		if m.err != nil {
-			s.err = m.err.Error()
+			s.err = errText(m.err)
 			return s.w.a.fail(m.err)
 		}
 		keepID := s.selectedID() // the list is re-sorted: the cursor follows the item, not the position
