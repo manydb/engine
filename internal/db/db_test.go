@@ -519,3 +519,33 @@ func TestIsReadOnlyCockroachBrackets(t *testing.T) {
 		}
 	}
 }
+
+// #13: a MySQL routine body is one statement without DELIMITER, and a DELIMITER still decides on its own.
+func TestSplitMySQLRoutineBodies(t *testing.T) {
+	proc := "CREATE DEFINER=`u`@`%` PROCEDURE p(n INT)\nBEGIN\n  IF n > 1 THEN SELECT 'a;b'; END IF;\n  WHILE n > 0 DO SET n = n - 1; END WHILE;\n  CASE n WHEN 0 THEN SELECT 1; END CASE;\n  BEGIN SELECT CASE WHEN n THEN 1 END; END;\nEND"
+	trig := "-- note\nCREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.x = 1; SET NEW.y = 2; END"
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{proc + ";\nSELECT 2;", []string{proc, "SELECT 2"}},
+		{trig + "; SELECT 2", []string{trig, "SELECT 2"}},
+		{"CREATE OR REPLACE DEFINER=CURRENT_USER() AGGREGATE FUNCTION f(x INT) RETURNS INT BEGIN DECLARE a INT; RETURN a; END; SELECT 1", []string{"CREATE OR REPLACE DEFINER=CURRENT_USER() AGGREGATE FUNCTION f(x INT) RETURNS INT BEGIN DECLARE a INT; RETURN a; END", "SELECT 1"}},
+		{"CREATE FUNCTION f() RETURNS INT RETURN 0; SELECT 1", []string{"CREATE FUNCTION f() RETURNS INT RETURN 0", "SELECT 1"}},
+		{"BEGIN; DELETE FROM t; COMMIT", []string{"BEGIN", "DELETE FROM t", "COMMIT"}}, // a transaction is not a body
+		{"CREATE VIEW v AS SELECT CASE WHEN 1 THEN 2 END; SELECT 1", []string{"CREATE VIEW v AS SELECT CASE WHEN 1 THEN 2 END", "SELECT 1"}},
+		{"DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1;$$\nDELIMITER ;\nSELECT 2", []string{"CREATE PROCEDURE p() BEGIN SELECT 1;", "SELECT 2"}},
+	} {
+		var got []string
+		for _, s := range Split("mysql", tc.in) {
+			got = append(got, s.Text)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q\n got %q\nwant %q", tc.in, got, tc.want)
+		}
+	}
+	stmts, terms := SplitTerm("mysql", "$$", "a;b$$ c$$\nDELIMITER ;\nd; e")
+	if len(stmts) != 4 || !reflect.DeepEqual(terms, []string{"$$", "$$", ";", ";"}) {
+		t.Errorf("%+v %q", stmts, terms)
+	}
+}

@@ -757,3 +757,52 @@ func TestIntegrationUsers(t *testing.T) {
 		t.Fatalf("users %v %v", us, err)
 	}
 }
+
+// #13: routines and triggers with ';' in their body run without DELIMITER, and the edit scripts replace them in place.
+func TestIntegrationEditRoutinesAndTriggers(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	run := func(text string) {
+		t.Helper()
+		for _, st := range db.FinishRoutineSwap("mysql", db.Split("mysql", text)) {
+			if _, err := s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%v\n%s", err, st.Text)
+			}
+		}
+	}
+	tbl := tempTable(t, s)
+	proc, fn, trg := tbl+"_p", tbl+"_f", tbl+"_t"
+	t.Cleanup(func() {
+		s.db().Exec("DROP PROCEDURE IF EXISTS " + q(proc))
+		s.db().Exec("DROP FUNCTION IF EXISTS " + q(fn))
+	})
+	run("CREATE TABLE " + q(tbl) + " (id INT PRIMARY KEY, a INT, b INT);\n" +
+		"CREATE PROCEDURE " + q(proc) + "(n INT) BEGIN IF n > 0 THEN INSERT INTO " + q(tbl) + " (id) VALUES (n); END IF; SELECT 1; END;\n" +
+		"CREATE FUNCTION " + q(fn) + "() RETURNS INT DETERMINISTIC BEGIN DECLARE x INT; SET x = CASE WHEN 1 THEN 10 END; RETURN x; END;\n" +
+		"CREATE TRIGGER " + q(trg) + " BEFORE INSERT ON " + q(tbl) + " FOR EACH ROW BEGIN SET NEW.a = 1; SET NEW.b = 2; END;")
+
+	for _, ref := range []db.ObjRef{{Name: proc, Kind: db.KindProcedure}, {Name: fn, Kind: db.KindFunction}} {
+		ddl, err := s.DDL(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(strings.NewReplacer("VALUES (n)", "VALUES (n + 100)", "THEN 10", "THEN 20").Replace(db.EditableDDL("mysql", ref, ddl)))
+	}
+	ref := db.ObjRef{Name: tbl, Kind: db.KindTable}
+	trs, err := s.Triggers(ctx, ref)
+	if err != nil || len(trs) != 1 {
+		t.Fatalf("%v %+v", err, trs)
+	}
+	run(strings.Replace(db.TriggerSQL("mysql", ref, trs[0]), "NEW.b = 2", "NEW.b = 3", 1))
+
+	run("CALL " + q(proc) + "(5)")
+	var id, a, b, f, left int
+	if err := s.db().QueryRow("SELECT id, a, b, "+q(fn)+"() FROM "+q(tbl)).Scan(&id, &a, &b, &f); err != nil {
+		t.Fatal(err)
+	}
+	if id != 105 || a != 1 || b != 3 || f != 20 {
+		t.Errorf("id %d a %d b %d f %d, want 105 1 3 20", id, a, b, f)
+	}
+	if err := s.db().QueryRow("SELECT COUNT(*) FROM information_schema.routines WHERE ROUTINE_NAME LIKE '%\\_\\_manydb\\_new'").Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d temporary routines left (%v)", left, err)
+	}
+}
