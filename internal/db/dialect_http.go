@@ -41,7 +41,10 @@ func InfluxString(s string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`).Replace(s) + "'"
 }
 
-var influxNumber = regexp.MustCompile(`^[+-]?\d+(\.\d+)?$`)
+var (
+	influxNumber = regexp.MustCompile(`^[+-]?\d+(\.\d+)?$`)
+	influxNow    = regexp.MustCompile(`(?i)^now\(\)(\s*[-+]\s*\d+(ns|u|µ|ms|s|m|h|d|w))?$`)
+)
 
 // InfluxCond renders one filter in InfluxQL, which has no LIKE, IN, BETWEEN or IS NULL: lists become OR, substring
 // tests a regular expression. typ is the column's type: float, integer, boolean, string, tag or time; "" (unknown, for
@@ -68,7 +71,7 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 				return v, nil
 			}
 		}
-		if c == "time" && influxNumber.MatchString(v) { // nanoseconds since 1970
+		if c == "time" && (influxNumber.MatchString(v) || influxNow.MatchString(v)) { // nanoseconds since 1970, or now() - 1h
 			return v, nil
 		}
 		return InfluxString(v), nil
@@ -94,6 +97,9 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 			return "", fmt.Errorf("%s cannot search for a line break", f.Op)
 		}
 		return c + " " + op + " /" + before + strings.ReplaceAll(regexp.QuoteMeta(f.Value), "/", `\/`) + after + "/", nil
+	}
+	if c == "time" && (f.Op == "<>" || f.Op == "IN" || f.Op == "NOT IN") { // it reads time from ANDed ranges only, and drops the rest silently
+		return "", fmt.Errorf("InfluxQL cannot filter time with %s: use a range", f.Op)
 	}
 	switch f.Op {
 	case "=", "<", ">", "<=", ">=":

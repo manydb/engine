@@ -74,6 +74,8 @@ func LimitStatement(dialect, stmt string, n int) (string, bool) {
 			depth--
 		case depth == 0 && (up[i] == "LIMIT" || up[i] == "OFFSET" || up[i] == "FETCH" || up[i] == "FOR"):
 			return stmt, false
+		case dialect == "influxql" && depth == 0 && (up[i] == "SLIMIT" || up[i] == "SOFFSET" || up[i] == "TZ"): // LIMIT goes before them
+			return stmt, false
 		}
 	}
 	parts := Split(dialect, stmt)

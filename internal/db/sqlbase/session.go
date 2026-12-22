@@ -398,15 +398,15 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	if s.E.Sparse && len(q.Columns) == 0 {
 		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
-			res = fill(res, all)
+			res = Fill(res, all)
 		}
 	}
 	res.Duration = time.Since(start)
 	return res, nil
 }
 
-// fill gives res every column of cols, in their order; columns the catalog does not know follow.
-func fill(res *db.Result, cols []db.Column) *db.Result {
+// Fill gives res every column of cols, in their order; columns the catalog does not know follow.
+func Fill(res *db.Result, cols []db.Column) *db.Result {
 	at := map[string]int{}
 	for i, c := range res.Columns {
 		at[c.Name] = i
