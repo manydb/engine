@@ -117,9 +117,12 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		return nil, err
 	}
 	req.File = file
-	conn := ss.conn
+	conn := ss.connection()
 	if conn.ReadOnly { // the dump tools log in on their own, so the session's read-only guard does not cover them
 		return nil, bad("this connection is read only; backup and restore are refused")
+	}
+	if err := backup.CheckRoute(conn); err != nil {
+		return nil, bad("%v", err)
 	}
 	if restore && !exists && ss.conn.Driver != config.ClickHouse {
 		return nil, bad("%q does not exist in the backups folder", filepath.Base(file))
@@ -195,7 +198,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	}
 	info["job"] = ss.startJob(j, func(ctx context.Context) error {
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
-			db.YieldCursors(db.CursorServer(ss.conn))
+			db.YieldCursors(db.CursorServer(ss.connection()))
 		}
 		err := backup.Run(ctx, cmd, func(line string) {
 			j.mu.Lock()

@@ -13,7 +13,6 @@ import (
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
-	"manydb/internal/guard"
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
@@ -296,29 +295,10 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 		}
 		s.connMu.Unlock()
 	}
-	out := ss.info()
-	if bad := ss.runBootstrap(r.Context()); len(bad) > 0 { // the terminal shows "Bootstrap command failed (the connection is still open)"
-		out["bootstrapErrors"] = bad
+	for _, st := range c.Bootstrap { // the driver ran them while it opened the connection; a failing one refused it
+		ss.record(st, "bootstrap", 0, "")
 	}
-	return out, nil
-}
-
-// runBootstrap runs the connection's bootstrap statements once the session is open, as the terminal's workspace does; it
-// returns "statement\n  error" for each failure (the connection stays open), and logs every statement to the console.
-// shortcut: statements run one after another on the pool, a driver that bootstraps per physical connection does that itself.
-func (ss *session) runBootstrap(ctx context.Context) []string {
-	var bad []string
-	for _, st := range ss.conn.Bootstrap {
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		start := time.Now()
-		_, err := ss.o.Sess.Exec(guard.Bootstrap(cctx), st, 1)
-		cancel()
-		ss.record(st, "bootstrap", time.Since(start), "")
-		if err != nil {
-			bad = append(bad, st+"\n  "+err.Error())
-		}
-	}
-	return bad
+	return ss.info(), nil
 }
 
 // closeSession is not wrapped in withSession: close waits for in-flight handlers, which would include itself.
@@ -354,6 +334,11 @@ func (s *Server) useDatabase(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
+	unlock, err := ss.lockDatabase()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := ss.o.Sess.UseDatabase(ctx, req.Name); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -595,12 +580,15 @@ type execRun struct {
 	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
+
+	release func() // ends the use of the pinned connection; call it when the batch is over
 }
 
 // done reports the tab's pin and transaction state after ran (the statements that were sent) for the response.
 func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
-	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned}
+	// USE changes the session's database: the page learns it here
+	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
 }
 
 func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit int, sess db.Session, run execRun, err error) {
@@ -618,6 +606,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
+		return nil, 0, nil, run, err
+	}
+	if err := ss.lostTx(req.Pin); err != nil { // before the gate: there is nothing to confirm
 		return nil, 0, nil, run, err
 	}
 	dialect := ss.o.Sess.Caps().Dialect
@@ -676,7 +667,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		ss.closeCursors(run.tab)
 	}
 	run.pin, run.auto = ss.autoPin(req.Tab, req.Pin, stmts)
-	if sess, err = ss.pinned(run.pin); err != nil {
+	if sess, run.release, err = ss.usePin(run.pin); err != nil {
 		return nil, 0, nil, run, err
 	}
 	return stmts, limit, sess, run, nil
@@ -701,7 +692,11 @@ const maxEditablePerBatch = 10
 // tab is the query tab that may keep a cut result open on the server ("" = none).
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
 	start := time.Now()
+	on := ss.o.Sess.CurrentDatabase()
 	res, cur, err := ss.query(r, sess, st.Text, limit, tab)
+	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
+		ss.resetCaches()
+	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
 		item.Error = err.Error()
@@ -729,6 +724,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer run.release()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {

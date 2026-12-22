@@ -31,6 +31,9 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	if len(st) != 1 {
 		return nil, bad("explain needs exactly one statement")
 	}
+	if !db.Explainable(st[0].Text) {
+		return nil, bad("%v", db.ErrNotExplainable)
+	}
 	mode := ss.o.Sess.Caps().ExplainMode()
 	stmt := db.ExplainStatement(mode, st[0].Text)
 	if stmt == "" {
