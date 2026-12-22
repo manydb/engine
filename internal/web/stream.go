@@ -171,7 +171,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 // in batches of 100, then `done` {i, affected, message, noticeId, durationMs, truncated, hasRows, error};
 // `end` closes the stream. The gate, parameters and row limit are exactly /exec's, and fail the
 // same way (a JSON error before the stream starts).
-// shortcut: db.Session has no row cursor, so a statement's rows are fetched whole and then sent in batches; upgrade when the drivers expose one.
+// shortcut: a statement's rows are fetched whole (up to the limit) and then sent in batches; a db.Cursor could feed them page by page.
 func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	stmts, limit, sess, run, err := s.execPrep(ss, r)
 	if err != nil {
@@ -197,7 +197,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	}
 	defer func() { ev.send("end", run.done(ss, ran)) }() // the pin and transaction state, also after a cancel
 	for i, st := range stmts {
-		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch)
+		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run.tab)
 		ran = append(ran, st.Text)
 		if it.Error == "" {
 			ev.send("columns", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
@@ -207,7 +207,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		}
 		ev.send("done", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
 			"durationMs": it.DurationMs, "truncated": it.Truncated, "hasRows": it.HasRows, "docs": it.Docs,
-			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID})
+			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID, "cursor": it.Cursor})
 		if it.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
 			break
 		}

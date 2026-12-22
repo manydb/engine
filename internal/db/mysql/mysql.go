@@ -24,6 +24,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/db/iam"
+	"manydb/internal/db/sqlbase"
 )
 
 func init() { db.Register(drv{}) }
@@ -67,11 +68,14 @@ type session struct {
 	info  string
 	maria bool
 
+	cursors bool            // cut results may stay open (cursor.go)
+	locking map[string]bool // database -> it has tables whose readers block writers (guarded by mu, see mvccOnly)
+
 	pinned bool // set by Pin: the one connection holds a transaction, so it is never cancelled or silently replaced
 }
 
 func (d drv) Open(ctx context.Context, conn config.Connection, dial db.DialFunc) (db.Session, error) {
-	s := &session{conn: conn, dial: dial, caps: caps, cols: map[string][]string{}, versioned: map[string]bool{}}
+	s := &session{conn: conn, dial: dial, caps: caps, cols: map[string][]string{}, versioned: map[string]bool{}, cursors: d.Name() == config.MySQL || d.Name() == config.MariaDB}
 	if d.adjust != nil {
 		d.adjust(&s.caps)
 	}
@@ -210,8 +214,11 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	if s.conn.ReadOnly { // the server refuses writes too, not only the client keyword check
 		boot = append([]string{"SET SESSION TRANSACTION READ ONLY"}, boot...)
 	}
+	if s.cursors {
+		base = patientConnector{base}
+	}
 	pool := sql.OpenDB(bootConnector{base, boot})
-	pool.SetMaxOpenConns(8)
+	pool.SetMaxOpenConns(8 + db.MaxCursors)
 	pool.SetMaxIdleConns(8) // the default of 2 would close and reopen connections under the UI's parallel loads
 	pool.SetConnMaxIdleTime(5 * time.Minute)
 	if err := pool.PingContext(ctx); err != nil {
@@ -273,7 +280,10 @@ func tlsConfig(c config.Connection) (*tls.Config, bool, error) {
 
 func (s *session) Caps() db.Capabilities { return s.caps }
 func (s *session) ServerInfo() string    { return s.info }
-func (s *session) Close() error          { return s.db().Close() }
+func (s *session) Close() error {
+	db.CloseCursors(s.db())
+	return s.db().Close()
+}
 func (s *session) Ping(ctx context.Context) error {
 	return s.db().PingContext(ctx)
 }
@@ -303,6 +313,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	old := s.pool
 	s.pool, s.dbname, s.cols, s.versioned = pool, name, map[string][]string{}, map[string]bool{}
 	s.mu.Unlock()
+	db.CloseCursors(old)
 	old.Close()
 	return nil
 }
@@ -375,6 +386,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 		}
 	}
+	db.YieldCursors(db.CursorServer(s.conn))
 	for _, st := range stmts {
 		if isDDL(st.Text) {
 			return s.applyDDL(ctx, stmts)
@@ -435,6 +447,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if s.conn.ReadOnly && !db.IsReadOnly("mysql", stmt) && !useRe.MatchString(stmt) {
 		return nil, errReadOnly
 	}
+	db.YieldFor(db.CursorServer(s.conn), "mysql", stmt)
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
 		if err := s.UseDatabase(ctx, m[1]+m[2]); err != nil {
@@ -468,7 +481,6 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	if err != nil {
 		return nil, fmt.Errorf("read columns: %w", err)
 	}
-	res := &db.Result{}
 	if len(types) == 0 { // no row set: ask the same connection how many rows changed
 		rows.Close()
 		var n int64
@@ -478,41 +490,13 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		if n < 0 {
 			n = 0
 		}
-		res.Affected, res.Message = n, affectedMessage(n)
-		return res, nil
+		return &db.Result{Affected: n, Message: affectedMessage(n)}, nil
 	}
-	names := make([]string, len(types))
-	for i, t := range types {
-		names[i] = t.DatabaseTypeName()
-		res.Columns = append(res.Columns, db.ResultColumn{Name: t.Name(), Type: names[i]})
+	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
+	if err == nil && res.Truncated && !s.pinned { // shortcut: a pinned connection is drained (rows.Close), not cancelled, or its transaction would die
+		cancel() // closing the connection beats draining the rest of a huge result set
 	}
-	res.HasRows = true
-	vals := make([]any, len(types))
-	ptrs := make([]any, len(types))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	for rows.Next() {
-		if limit > 0 && len(res.Rows) == limit {
-			res.Truncated = true
-			if !s.pinned { // shortcut: a pinned connection is drained (rows.Close), not cancelled, or its transaction would die
-				cancel() // closing the connection beats draining the rest of a huge result set
-			}
-			return res, nil
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, fmt.Errorf("scan: %w", err)
-		}
-		row := make([]any, len(vals))
-		for i, v := range vals {
-			row[i] = normalize(v, names[i])
-		}
-		res.Rows = append(res.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read rows: %w", err)
-	}
-	return res, nil
+	return res, err
 }
 
 func affectedMessage(n int64) string {

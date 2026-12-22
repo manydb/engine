@@ -436,3 +436,67 @@ func (f *fakeSession) Pin(context.Context) (db.Session, error) {
 	f.mu.Unlock()
 	return p, nil
 }
+
+// cursorFake is a fakeSession that keeps a cut "select * from customers" open.
+type cursorFake struct {
+	*fakeSession
+	curs []*fakeCursor
+}
+
+type fakeCursor struct {
+	rows   [][]any
+	pages  []int // the limit of every page read
+	gone   string
+	closed atomic.Bool
+}
+
+func (c *fakeCursor) Close() error { c.closed.Store(true); return nil }
+func (c *fakeCursor) Next(_ context.Context, limit int) (*db.Result, error) {
+	if c.gone != "" {
+		return nil, &db.CursorGone{Why: c.gone}
+	}
+	c.pages = append(c.pages, limit)
+	n := min(limit, len(c.rows))
+	res := &db.Result{HasRows: true, Rows: c.rows[:n], Truncated: n < len(c.rows)}
+	c.rows = c.rows[n:]
+	return res, nil
+}
+
+func (f *cursorFake) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
+	res, err := f.Exec(ctx, stmt, limit)
+	if err != nil || limit <= 0 || len(res.Rows) <= limit {
+		return res, nil, err
+	}
+	c := &fakeCursor{rows: res.Rows[limit:]}
+	res.Rows, res.Truncated = res.Rows[:limit], true
+	f.curs = append(f.curs, c)
+	return res, c, nil
+}
+
+// cursorHarness is connected to a cursorFake with n customers and shows the first two of them in a query tab.
+func cursorHarness(t *testing.T, n int) (*harness, *cursorFake) {
+	h := newHarness(t, nil)
+	cf := &cursorFake{fakeSession: h.fake}
+	for i := len(h.fake.rows); i < n; i++ {
+		h.fake.rows = append(h.fake.rows, []any{int64(i + 1), fmt.Sprintf("c%d", i+1), nil})
+	}
+	h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return &Opened{Sess: cf}, nil }
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	q.limit = 2
+	q.ed.SetText("select * from customers")
+	h.run("run_current")
+	q.focusResults = true
+	return h, cf
+}
+
+func (h *harness) wantClosed(c *fakeCursor) {
+	h.t.Helper()
+	for i := 0; !c.closed.Load(); i++ { // closed off the UI loop
+		if i > 200 {
+			h.t.Fatal("the cursor is still open")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

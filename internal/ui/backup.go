@@ -393,6 +393,9 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		return func() tea.Cmd { d.add(line); d.running, d.ok = false, ok; return nil }
 	}
 	return w.job(strings.ToLower(verb)+" "+name, func(ctx context.Context, _ db.Session, report func(func() tea.Cmd)) error {
+		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
+			db.YieldCursors(db.CursorServer(w.conn))
+		}
 		err := backup.Run(ctx, cmd, func(line string) { report(add(line)) })
 		switch {
 		case ctx.Err() != nil:

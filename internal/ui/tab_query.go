@@ -33,6 +33,8 @@ type resultView struct {
 	find    FindSpec
 	raw     *db.Result // the rows as the server sent them: export and chart read these
 	chart   bool       // show the chart instead of the grid
+	cursor  db.Cursor  // the result was cut and is still open on the server: load more reads on in it (nil = it re-runs)
+	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
 	msgView bool       // show the message lines (notices, status) instead of the rows
 }
@@ -67,6 +69,7 @@ type queryTab struct {
 	firstErr int // index of the first failed result in this batch, -1 if none
 	replace  int // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
+	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
@@ -315,6 +318,17 @@ type queryDoneMsg struct {
 	err    error
 	took   time.Duration
 	pinned db.Session // BEGIN pinned a connection for this statement (adoptPin takes it)
+	cursor db.Cursor  // the rest of a cut result, still open
+}
+
+// drop closes what a result nobody will show has open.
+func (m queryDoneMsg) drop() {
+	if m.pinned != nil {
+		go m.pinned.Close()
+	}
+	if m.cursor != nil {
+		go m.cursor.Close()
+	}
 }
 
 func (t *queryTab) runCurrent() tea.Cmd {
@@ -385,13 +399,14 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	if t.running || t.closed {
 		return nil
 	}
+	t.closeCursors()
 	var keep []*resultView // pinned results stay; everything else is replaced (result_mode = append keeps all)
 	for _, r := range t.res {
 		if r.pinned || t.ws.a.d.Cfg.Editor.ResultMode == "append" {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.sum = -1, nil
+	t.replace, t.grow, t.sum = -1, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
@@ -422,6 +437,7 @@ func (t *queryTab) next() tea.Cmd {
 	if t.override > 0 {
 		limit = t.override
 	}
+	summary := t.sum != nil && t.replace < 0
 	var pinner db.Pinner
 	if t.pinWant {
 		pinner, _ = t.ws.sess.(db.Pinner)
@@ -438,7 +454,11 @@ func (t *queryTab) next() tea.Cmd {
 			sess, done.pinned = p, p
 		}
 		start := time.Now()
-		done.res, done.err = sess.Exec(ctx, s.Text, limit)
+		if summary {
+			done.res, done.err = sess.Exec(ctx, s.Text, limit)
+		} else {
+			done.res, done.cursor, done.err = db.ExecCursor(ctx, sess, s.Text, limit)
+		}
 		done.took = time.Since(start)
 		return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 	}
@@ -481,6 +501,7 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 // Close cancels a running statement when the tab goes away.
 func (t *queryTab) Close() {
 	t.closed = true
+	t.closeCursors()
 	if t.pin != nil {
 		t.pin.Close() // ends an open transaction: the close paths asked first (askClose)
 		t.pin, t.inTx = nil, false
@@ -502,7 +523,7 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
 	t.running = false
-	t.override, t.replace = 0, -1
+	t.override, t.replace, t.grow = 0, -1, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
 }
@@ -545,9 +566,13 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 	case queryDoneMsg:
 		pinNote := t.adoptPin(m)
 		if m.batch != t.batch {
+			m.pinned = nil // adoptPin closed it
+			m.drop()
 			return nil
 		}
 		return tea.Batch(pinNote, t.statementDone(m))
+	case pageDoneMsg:
+		return t.pageDone(m)
 	default:
 		if cmd, ok := t.ws.handleGlobal(msg); ok {
 			return cmd
@@ -569,11 +594,17 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m)
 	}
+	if t.grow && t.replace >= 0 && t.replace < len(t.res) {
+		return t.regrown(m)
+	}
 	rv := t.toResult(m)
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
 		old := t.res[t.replace]
 		rv.title, rv.pinned, rv.chart, rv.find, rv.msgView = old.title, old.pinned, old.chart, old.find, old.msgView
-		rv.limit, t.override = t.override, 0
+		old.closeCursor()
+		if rv.limit, t.override = t.override, 0; old.page > 0 {
+			rv.page = old.page
+		}
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
 		t.focusResults = true
@@ -620,7 +651,7 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 	for i, c := range r.Columns {
 		cols[i] = gridCol{Name: c.Name, Type: c.Type}
 	}
-	rv.hasRows, rv.rows, rv.raw = true, len(r.Rows), r
+	rv.hasRows, rv.rows, rv.raw, rv.cursor, rv.page = true, len(r.Rows), r, m.cursor, len(r.Rows)
 	rv.grid = &Grid{Dialect: t.ws.caps.Dialect, DecodeSpatial: t.ws.a.d.Cfg.Table.DecodeSpatial, NoStripes: !t.ws.a.d.Cfg.Table.AlternatingRows}
 	rv.grid.SetData(cols, r.Rows)
 	return rv

@@ -454,6 +454,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/exec/stream", s.api(s.withSession(s.execStream)))
 	m.HandleFunc("GET "+sp+"/notices/{rid}", s.api(s.withSession(s.notices)))
 	m.HandleFunc("POST "+sp+"/exec/page", s.api(s.withSession(s.execPage)))
+	m.HandleFunc("DELETE "+sp+"/cursors/{tab}", s.api(s.withSession(s.dropCursors)))
 	m.HandleFunc("POST "+sp+"/pin/{tab}", s.api(s.withSession(s.pinTab)))
 	m.HandleFunc("DELETE "+sp+"/pin/{tab}", s.api(s.withSession(s.pinTab)))
 	m.HandleFunc("POST "+sp+"/plan/table", s.api(s.withSession(s.planTableEdit)))
