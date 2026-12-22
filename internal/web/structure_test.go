@@ -1,7 +1,11 @@
 package web
 
 import (
+	"context"
+	"fmt"
 	"manydb/internal/db"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -37,9 +41,9 @@ func TestValidColumnType(t *testing.T) {
 func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	p := "/api/sessions/" + e.open()
-	// the client claims the table has one column; t1 really has id and name (fake Columns)
+	// the client's copy has no primary key; t1 really has one, on id (fake Columns)
 	e.ok("POST", p+"/structure/plan", map[string]any{
-		"old": map[string]any{"Schema": "public", "Name": "t1", "Columns": []map[string]any{{"Name": "zzz", "Type": "int"}}},
+		"old": map[string]any{"Schema": "public", "Name": "t1", "Columns": t1Cols(t, rf)},
 		"new": map[string]any{"Schema": "public", "Name": "t1", "Columns": []map[string]any{{"Name": "id", "Type": "int"}}},
 	})
 	if rf.old == nil || len(rf.old.Columns) != 2 || rf.old.Columns[1].OrigName != "name" || len(rf.old.PrimaryKey) != 1 {
@@ -47,6 +51,52 @@ func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	}
 	if code, _ := e.call("POST", p+"/structure/plan", map[string]any{"new": map[string]any{"Name": "n", "Columns": []map[string]any{{"Name": "a", "Type": "int); DROP TABLE x;--"}}}}, "tok"); code != 400 {
 		t.Fatalf("bad type: %d", code)
+	}
+}
+
+// t1Cols is t1's columns by name and type, as a client that has just loaded them sends them.
+func t1Cols(t *testing.T, rf *richFake) (out []map[string]any) {
+	t.Helper()
+	cols, err := rf.Columns(context.Background(), db.ObjRef{Schema: "public", Name: "t1", Kind: db.KindTable})
+	if err != nil || len(cols) < 2 {
+		t.Fatalf("columns: %v %v", err, cols)
+	}
+	for _, c := range cols {
+		out = append(out, map[string]any{"Name": c.Name, "Type": c.Type})
+	}
+	return out
+}
+
+// #79: a draft that predates a change to the table is refused: planned against the live table, the column it never saw would be dropped.
+func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
+	e, rf := richEnv(t, nil)
+	p := "/api/sessions/" + e.open()
+	cols := t1Cols(t, rf)
+	extra := append(slices.Clone(cols), map[string]any{"Name": "old_col", "Type": "int"})
+	retyped := append([]map[string]any{{"Name": cols[0]["Name"], "Type": "bigserial"}}, cols[1:]...)
+	for what, old := range map[string]map[string]any{
+		"is new":  {"Columns": cols[:1]},
+		"is gone": {"Columns": extra},
+		"is now":  {"Columns": retyped},
+	} {
+		old["Schema"], old["Name"] = "public", "t1"
+		code, body := e.call("POST", p+"/structure/plan", map[string]any{"old": old, "new": map[string]any{"Schema": "public", "Name": "t1", "Columns": append(slices.Clone(cols[:1]), map[string]any{"Name": "added", "Type": "int"})}}, "tok")
+		if msg := fmt.Sprint(body["error"]); code != 400 || !strings.Contains(msg, what) || !strings.Contains(msg, "Reload") {
+			t.Errorf("%s: %d %s", what, code, body)
+		}
+	}
+	live := &db.TableDef{Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "ix"}}, ForeignKeys: []db.ForeignKey{{Name: "fk"}}}
+	for _, c := range []struct {
+		old  *db.TableDef
+		want string
+	}{
+		{nil, ""}, {&db.TableDef{Name: "t"}, ""}, {live, ""},
+		{&db.TableDef{Columns: live.Columns, ForeignKeys: live.ForeignKeys}, "index ix is new"},
+		{&db.TableDef{Columns: live.Columns, Indexes: live.Indexes}, "foreign key fk is new"},
+	} {
+		if got := changedSince(c.old, live); got != c.want {
+			t.Errorf("changedSince(%+v) = %q, want %q", c.old, got, c.want)
+		}
 	}
 }
 

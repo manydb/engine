@@ -15,7 +15,7 @@ import (
 )
 
 // docsURL is what "Open docs" opens.
-const docsURL = "https://github.com/manydb/engine#readme"
+const docsURL = "https://github.com/manydb/docs/tree/main/content/docs"
 
 // openURL opens a web address in the system browser (macOS open, Windows start, xdg-open elsewhere).
 var openURL = func(url string) error {

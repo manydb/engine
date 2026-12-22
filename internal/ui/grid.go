@@ -662,10 +662,12 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 	}
 	cell := func(r, c int) any { return g.Rows[r].Cur[c] }
 	var b strings.Builder
+	var recs [][]string // what a paste of this text gives back
 	switch f {
 	case FmtCSV, FmtCSVHeader:
 		if f == FmtCSVHeader {
 			b.WriteString(csvLine(names))
+			recs = append(recs, names)
 		}
 		for r := r0; r <= r1; r++ {
 			rec := make([]string, 0, len(names))
@@ -673,6 +675,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 				rec = append(rec, clipCell(cell(r, c)))
 			}
 			b.WriteString(csvJoin(rec))
+			recs = append(recs, rec)
 		}
 	case FmtJSON: // written object by object so the keys keep the column order (a map is sorted: T-P3-19)
 		enc := func(v any, ind string) string {
@@ -748,16 +751,18 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		}
 	default: // plain: tab separated
 		for r := r0; r <= r1; r++ {
+			rec := make([]string, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				if c > c0 {
-					b.WriteByte('\t')
-				}
-				b.WriteString(clipCell(cell(r, c)))
+				rec = append(rec, clipCell(cell(r, c)))
 			}
-			b.WriteByte('\n')
+			b.WriteString(strings.Join(rec, "\t") + "\n")
+			recs = append(recs, rec)
 		}
 	}
-	return strings.TrimRight(b.String(), "\r\n")
+	if recs == nil {
+		return strings.TrimRight(b.String(), "\r\n")
+	}
+	return lastClip.keep(strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r"), recs) // only the last row's own line break goes: empty rows count
 }
 
 // CopyRows is the selected rows with all columns; CopyCells is just the selected rectangle.
@@ -779,10 +784,12 @@ func (g *Grid) CopyCells(f CopyFormat, table string) string {
 
 func (g *Grid) CopyColumn() string {
 	var vals []string
+	var recs [][]string
 	for _, r := range g.Rows {
-		vals = append(vals, clipCell(r.Cur[g.col]))
+		v := clipCell(r.Cur[g.col])
+		vals, recs = append(vals, v), append(recs, []string{v})
 	}
-	return strings.Join(vals, "\n")
+	return lastClip.keep(strings.Join(vals, "\n"), recs)
 }
 
 // CursorValue is the raw value under the cursor.
@@ -904,19 +911,42 @@ func (g *Grid) View(th Theme, focused bool) string {
 	return strings.Join(lines, "\n")
 }
 
-// ParseClip splits clipboard text into rows of fields: tab separated if there is any tab
-// (what "copy cells" produces), otherwise CSV (what "copy rows" produces).
-func ParseClip(text string) [][]string {
-	text = strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+// clipCopy is the last text copied from a grid with its cells: pasting that text gives the same cells back, whatever
+// line breaks, tabs, commas or empty values they hold.
+type clipCopy struct {
+	text string
+	recs [][]string
+}
+
+var lastClip clipCopy // used on the UI loop only
+
+func (c *clipCopy) keep(text string, recs [][]string) string {
+	c.text, c.recs = clipText(text), recs
+	return text
+}
+
+// clipText is s as a clipboard may hand it back: line breaks as \n, one at the end dropped.
+func clipText(s string) string {
+	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+}
+
+// ParseClip splits clipboard text into rows of fields. Text copied from a grid here gives its cells back. Other text is
+// tab separated (spreadsheets, the web's Copy rows), every line a row, an empty one too. Without a tab it is one value per line
+// for cells (a comma in a name must not split it, as on the web) and CSV for rows.
+func ParseClip(text string, cells bool) [][]string {
+	text = clipText(text)
+	if text == lastClip.text && lastClip.recs != nil {
+		return lastClip.recs
+	}
 	if text == "" {
 		return nil
 	}
+	if cells || strings.Contains(text, "\t") {
+		return parseTabs(text)
+	}
 	r := csv.NewReader(strings.NewReader(text))
 	r.FieldsPerRecord, r.LazyQuotes = -1, true
-	if strings.Contains(text, "\t") {
-		r.Comma = '\t'
-		r.LazyQuotes = true
-	} else if d := []rune(copyCSV.Delimiter); len(d) == 1 && d[0] != '"' && d[0] != '\n' && d[0] != '\r' {
+	if d := []rune(copyCSV.Delimiter); len(d) == 1 && d[0] != '"' && d[0] != '\n' && d[0] != '\r' {
 		r.Comma = d[0] // copy rows wrote [csv] delimiter: read it back with the same one
 	}
 	recs, err := r.ReadAll()
@@ -924,6 +954,52 @@ func ParseClip(text string) [][]string {
 		return [][]string{{text}}
 	}
 	return recs
+}
+
+// parseTabs reads tab separated text. A field that is quoted as a whole, as spreadsheets write one with a tab or line break in it, is unquoted.
+func parseTabs(text string) [][]string {
+	recs, rec := [][]string{}, []string{}
+	for {
+		var f string
+		if q, n := quotedField(text); n > 0 {
+			f, text = q, text[n:]
+		} else {
+			n := strings.IndexAny(text, "\t\n")
+			if n < 0 {
+				n = len(text)
+			}
+			f, text = text[:n], text[n:]
+		}
+		rec = append(rec, f)
+		if text == "" {
+			return append(recs, rec)
+		}
+		if text[0] == '\n' {
+			recs, rec = append(recs, rec), []string{}
+		}
+		text = text[1:]
+	}
+}
+
+// quotedField is the "…" field s starts with and its length, 0 when the quotes do not enclose the whole field.
+func quotedField(s string) (string, int) {
+	if !strings.HasPrefix(s, `"`) {
+		return "", 0
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] != '"' {
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '"' {
+			i++
+			continue
+		}
+		if i+1 == len(s) || s[i+1] == '\t' || s[i+1] == '\n' {
+			return strings.ReplaceAll(s[1:i], `""`, `"`), i + 1
+		}
+		return "", 0
+	}
+	return "", 0
 }
 
 // clipValue keeps pasted text as text: a cell whose value is the word NULL stays that word

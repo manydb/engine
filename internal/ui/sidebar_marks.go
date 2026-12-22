@@ -63,7 +63,7 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 	f := newForm(strings.ToUpper(verb[:1])+verb[1:]+" "+plural(len(refs), "table")+"?", []formField{
 		{Kind: fLabel, Value: strings.Join(names, ", ")},
 		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
-		{Kind: fLabel, Value: "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
+		{Kind: fLabel, Value: s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
 		{Key: "confirm", Label: "Type " + word, Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
 		var stmts []db.Statement
@@ -78,11 +78,12 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 			if err != nil { // a MySQL batch may be half applied: show what is there now
 				return s.load()
 			}
+			cmds := []tea.Cmd{s.load()}
 			for _, r := range refs {
-				s.w.closeTabsFor(r, op == db.OpDropObject)
+				cmds = append(cmds, s.w.closeTabsFor(r, op == db.OpDropObject))
 			}
 			s.marks = nil
-			return tea.Batch(s.load(), s.w.a.say("%s done for %s", verb, plural(len(refs), "table")))
+			return tea.Batch(append(cmds, s.w.a.say("%s done for %s", verb, plural(len(refs), "table")))...)
 		})
 	})
 	f.validate = func(v map[string]string) error {

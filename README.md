@@ -93,7 +93,6 @@ The full guide is in the [docs repository](https://github.com/manydb/docs/tree/m
 ```bash
 make up          # seeded test databases in docker compose on 127.0.0.1 (user and password: manydb)
 make test        # go vet and unit tests
-make web-test    # web app typecheck and unit tests
 make smoke       # driver integration tests for every engine, and end-to-end UI tests (needs make up)
 make parity      # both UIs expose the same menus, actions and config keys
 make release     # all archives into dist/ with goreleaser; nothing is published
@@ -110,7 +109,7 @@ Before contributing, please read the [contributing guide](https://github.com/man
 ## Credits
 
 ### We believe in open source
-manydb exists because other people published their work for anyone to build on. Every line of the engine, both UIs, the docs and the landing page is in this repository, so you can read exactly what runs against your databases.
+manydb exists because other people published their work for anyone to build on. Every line of it is public too: the engine and the terminal UI here, the browser app in [manydb/web](https://github.com/manydb/web), the docs in [manydb/docs](https://github.com/manydb/docs) and the landing page in [manydb/website](https://github.com/manydb/website). You can read exactly what runs against your databases.
 
 ### Charm
 The terminal UI is built on [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss).
