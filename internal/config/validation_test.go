@@ -115,3 +115,31 @@ func TestDynamoDBHostIsValidatedAndSplit(t *testing.T) {
 		t.Errorf("postgres host: %v", err)
 	}
 }
+
+// What another program writes into the file while this one runs is not lost, also when this version cannot use it.
+func TestSaveKeepsWhatThisVersionDoesNotKnow(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "connections.toml")
+	pg := "[[connection]]\nname='pg'\ndriver='postgres'\nhost='h'\n"
+	future := "[[connection]]\nname='future'\ndriver='newdb'\nhost='h'\n"
+	os.WriteFile(p, []byte(pg+future), 0o600)
+	cs, err := LoadConnections(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(p, []byte(pg+strings.Replace(future, "host='h'", "host='edited'", 1)), 0o600)
+	cs[0].Host = "h2"
+	if err := SaveConnections(p, cs); err != nil {
+		t.Fatal(err)
+	}
+	if cs, err = LoadConnections(p); err != nil || cs[0].Host != "h2" || cs[1].Host != "edited" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	text := pg + future + "new_setting=1\n"
+	os.WriteFile(p, []byte(text), 0o600)
+	if err := SaveConnections(p, cs); err == nil || !strings.Contains(err.Error(), "new_setting") {
+		t.Fatalf("%v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != text {
+		t.Fatalf("the file was changed: %s", b)
+	}
+}

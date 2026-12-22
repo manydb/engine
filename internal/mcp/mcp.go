@@ -110,6 +110,9 @@ func (s *Server) guarded(ctx context.Context, c config.Connection) (db.Session, 
 
 // dial mirrors ui.DefaultConnect (which this package cannot import: the UIs import us).
 func dial(ctx context.Context, c config.Connection) (db.Session, func(), error) {
+	if err := c.CheckUsable(); err != nil {
+		return nil, nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	pw, err := c.ResolvePassword(ctx)

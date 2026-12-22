@@ -35,6 +35,9 @@ type ConnectFunc func(ctx context.Context, c config.Connection) (*Opened, error)
 
 // DefaultConnect resolves password_cmd, opens the SSH tunnel when configured, then the driver.
 func DefaultConnect(ctx context.Context, c config.Connection) (*Opened, error) {
+	if err := c.CheckUsable(); err != nil {
+		return nil, err
+	}
 	rctx, rcancel := context.WithTimeout(ctx, 30*time.Second) // password_cmd only
 	pw, err := c.ResolvePassword(rctx)
 	rcancel()
