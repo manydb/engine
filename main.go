@@ -98,11 +98,13 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	// a value flag counts as given even when its value is empty: `--completion "$shell"` with shell unset must fail, not start the terminal UI
+	completionSet, mcpConfigSet, themeInstSet, notebookSet, alertSecretSet := flagGiven(flag.CommandLine, "completion"), flagGiven(flag.CommandLine, "mcp-config"), flagGiven(flag.CommandLine, "theme-install"), flagGiven(flag.CommandLine, "notebook"), flagGiven(flag.CommandLine, "set-alert-secret")
 	if err := checkModes(map[string]bool{
 		"frontend": *frontend, "mcp": *mcpStdio, "keys": *keys, "theme": *theme, "man": *man,
-		"completion": *completion != "", "mcp-config": *mcpConfig != "", "list-connections": *listConns, "version": *version,
-		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": *alertSecret != "",
-		"theme-install": *themeInst != "", "theme-update": *themeUpd, "audit": *auditF, "notebook": *notebookF != "",
+		"completion": completionSet, "mcp-config": mcpConfigSet, "list-connections": *listConns, "version": *version,
+		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": alertSecretSet,
+		"theme-install": themeInstSet, "theme-update": *themeUpd, "audit": *auditF, "notebook": notebookSet,
 	}, flag.NArg()); err != nil {
 		return err
 	}
@@ -128,13 +130,13 @@ func run() error {
 		return nil
 	case *setPass:
 		return setPasscode(os.Stdout)
-	case *alertSecret != "":
+	case alertSecretSet:
 		return setAlertSecret(os.Stdout, os.Stdin, *cfgPath, *alertSecret)
-	case *themeInst != "":
+	case themeInstSet:
 		return themeInstall(os.Stdout, *themeInst)
 	case *themeUpd:
 		return themeUpdate(os.Stdout)
-	case *mcpConfig != "":
+	case mcpConfigSet:
 		exe, err := os.Executable()
 		if err != nil {
 			return err
@@ -154,7 +156,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "# put this in", file) // stderr: stdout stays a valid file body
 		fmt.Print(snippet)
 		return nil
-	case *completion != "":
+	case completionSet:
 		s, err := completionScript(*completion, flag.CommandLine)
 		if err != nil {
 			return err
@@ -225,7 +227,7 @@ func run() error {
 		}
 		return nil
 	}
-	if *notebookF != "" {
+	if notebookSet {
 		return runNotebook(cfg, conns, *notebookF, *notebookConn, *notebookOut)
 	}
 	data := config.DataDir()
@@ -446,9 +448,12 @@ func pick(d *ui.Deps, arg string) (config.Connection, error) {
 }
 
 // configGiven reports whether --config was passed explicitly.
-func configGiven(fs *flag.FlagSet) bool {
+func configGiven(fs *flag.FlagSet) bool { return flagGiven(fs, "config") }
+
+// flagGiven reports whether the flag was on the command line, whatever its value.
+func flagGiven(fs *flag.FlagSet, name string) bool {
 	given := false
-	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "config" })
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
 	return given
 }
 

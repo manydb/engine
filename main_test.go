@@ -109,6 +109,22 @@ func TestMCPSnippetDefaultArgs(t *testing.T) {
 	}
 }
 
+// A value flag given with an empty value was taken for "not given": `manydb --completion ""` started the terminal UI.
+func TestFlagGivenWithEmptyValue(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.String("completion", "", "")
+	fs.String("notebook", "", "")
+	if err := fs.Parse([]string{"--completion", ""}); err != nil {
+		t.Fatal(err)
+	}
+	if !flagGiven(fs, "completion") || flagGiven(fs, "notebook") {
+		t.Fatalf("completion given: %v, notebook given: %v", flagGiven(fs, "completion"), flagGiven(fs, "notebook"))
+	}
+	if err := runNotebook(config.Config{}, nil, "", "x", ""); err == nil || !strings.Contains(err.Error(), "needs the SQL file") {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestCheckModes(t *testing.T) {
 	if err := checkModes(map[string]bool{"mcp": true, "frontend": true}, 0); err == nil || !strings.Contains(err.Error(), "--frontend and --mcp") {
 		t.Fatalf("%v", err)
