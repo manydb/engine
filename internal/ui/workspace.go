@@ -899,6 +899,12 @@ type reconnectedMsg struct {
 
 func (w *Workspace) disconnect() tea.Cmd {
 	lines := []string{"All of its tabs are closed."}
+	if names := w.openTx(); len(names) > 0 {
+		lines = append(lines, txLost(names))
+	}
+	if n := w.unsaved(); n > 0 {
+		lines = append(lines, editsLost(n, w.conn.Name))
+	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
