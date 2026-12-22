@@ -22,6 +22,9 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if s.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
 		return nil, errReadOnly
 	}
+	if db.CopyFromStdin(stmt) {
+		return nil, db.ErrCopyFromStdin
+	}
 	db.YieldFor(db.CursorServer(s.c), "postgres", stmt)
 	res, err := s.run(ctx, stmt, nil, limit, true)
 	if err == nil { // the statement may have changed any table's columns
@@ -432,6 +435,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 		}
 	}
+	if err := noCopy(stmts); err != nil {
+		return err
+	}
 	db.YieldCursors(db.CursorServer(s.c))
 	s.colMu.Lock()
 	s.cols = map[string][]string{} // structure may change
@@ -442,6 +448,15 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	return s.applyBody(ctx, stmts)
+}
+
+func noCopy(stmts []db.Statement) error {
+	for i, st := range stmts {
+		if db.CopyFromStdin(st.Text) {
+			return fmt.Errorf("statement %d (%s): %w", i+1, firstLine(st.Shown()), db.ErrCopyFromStdin)
+		}
+	}
+	return nil
 }
 
 // applyBody runs stmts, in one transaction when the engine and the statements allow it. CockroachDB aborts a

@@ -75,8 +75,8 @@ type queryTab struct {
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
 	pinning  bool              // a pin or unpin is in flight
 	pin      db.Session        // a dedicated connection (db.Pinner): every statement of this tab runs on it
-	pinWant  bool              // the batch starts with BEGIN on an unpinned tab: its first statement pins (see next)
-	autoPin  bool              // BEGIN made the pin: it is released again when the transaction is over
+	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
+	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
 	file     string            // the .sql file this tab was opened from (open_file), "" = none
@@ -413,8 +413,9 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	t.running, t.queue, t.res, t.rc, t.status, t.firstErr = true, stmts, keep, max(0, len(keep)-1), "", -1
 	t.override = 0
 	_, pinnable := t.ws.sess.(db.Pinner)
-	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK
-	t.pinWant = t.pin == nil && pinnable && db.TxVerb(t.ws.caps.Dialect, stmts[0].Text) == 1
+	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
+	// with SET or a temporary table in it gets one for as long as it runs.
+	t.pinWant = t.pin == nil && pinnable && db.OneConnection(t.ws.caps.Dialect, stmts)
 	t.batch++
 	t.started = time.Now()
 	t.focusResults = false
@@ -448,7 +449,7 @@ func (t *queryTab) next() tea.Cmd {
 		if pinner != nil {
 			p, err := pinner.Pin(ctx)
 			if err != nil {
-				done.err = fmt.Errorf("keep one connection for BEGIN: %w", err)
+				done.err = fmt.Errorf("keep one connection for these statements: %w", err)
 				return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 			}
 			sess, done.pinned = p, p
@@ -486,7 +487,9 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 			return nil
 		}
 		t.pin, t.autoPin, t.inTx = m.pinned, true, false
-		cmd = t.ws.a.say("This tab now keeps one connection until COMMIT or ROLLBACK")
+		if db.TxVerb(t.ws.caps.Dialect, m.stmt.Text) == 1 {
+			cmd = t.ws.a.say("This tab now keeps one connection until COMMIT or ROLLBACK")
+		}
 	}
 	if t.pin != nil && m.batch == t.batch {
 		guess := t.inTx

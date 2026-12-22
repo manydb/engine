@@ -157,6 +157,7 @@ func (s *session) binaryDefaults(ctx context.Context, ref db.ObjRef) (map[string
 		return nil, fmt.Errorf("binary defaults: %w", err)
 	}
 	defer conn.Close()
+	defer discard(conn) // the setting must not reach a result that is shown
 	if _, err := conn.ExecContext(ctx, "SET character_set_results = NULL"); err != nil {
 		return nil, fmt.Errorf("binary defaults: %w", err)
 	}

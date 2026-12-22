@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -164,5 +165,24 @@ func TestBooleanAndAffectedCount(t *testing.T) {
 	}
 	if v := one(t, s, "SELECT typeof(ok) || typeof(tx) || (SELECT count(*) FROM f WHERE ok) FROM f WHERE id = 50"); v != "integertext1" {
 		t.Errorf("stored as %v", v)
+	}
+}
+
+// #70: BEGIN without a pinned connection ends with its statement, also on the one connection of a :memory: database.
+func TestUnpinnedBeginDoesNotBlockSaves(t *testing.T) {
+	file, _ := open(t, nil)
+	mem, err := drv{}.Open(ctx, config.Connection{Name: "m", Driver: config.SQLite, Database: ":memory:"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	run(t, mem, "CREATE TABLE authors (id INTEGER PRIMARY KEY, bio TEXT)", "INSERT INTO authors VALUES (1, 'none')")
+	for name, s := range map[string]db.Session{"file": file, "memory": mem} {
+		run(t, s, "BEGIN")
+		if err := save(s, db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "authors"}, Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "bio", Val: "saved"}}}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if v := one(t, s, "SELECT bio FROM authors WHERE id = 1"); v != "saved" {
+			t.Errorf("%s: %v", name, v)
+		}
 	}
 }

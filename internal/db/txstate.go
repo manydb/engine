@@ -1,6 +1,10 @@
 package db
 
-import "context"
+import (
+	"context"
+	"errors"
+	"strings"
+)
 
 // SchemaSetter is implemented by sessions whose unqualified names resolve through a current schema that can be
 // changed (PostgreSQL's search_path). Both UIs call it when the sidebar switches schema, so the SQL editor,
@@ -27,6 +31,15 @@ func TxVerb(dialect, stmt string) int {
 		next = w[1]
 	}
 	switch w[0] {
+	case "SET": // without autocommit every statement joins a transaction that only COMMIT ends
+		switch v := setTo(w, "AUTOCOMMIT"); {
+		case dialect == "mysql" && (v == "0" || v == "OFF" || v == "FALSE"):
+			return 1
+		case dialect == "mysql" && (v == "1" || v == "ON" || v == "TRUE"):
+			return -1 // commits what is open
+		case dialect == "mssql" && next == "IMPLICIT_TRANSACTIONS" && len(w) > 2 && w[2] == "ON":
+			return 1
+		}
 	case "BEGIN":
 		switch next {
 		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT":
@@ -50,6 +63,91 @@ func TxVerb(dialect, stmt string) int {
 	}
 	return 0
 }
+
+// setTo is the value a SET statement gives the session variable name, "" when it does not.
+func setTo(w []string, name string) string {
+	for i := 1; i+2 < len(w); i++ {
+		if w[i] == name && w[i-1] != "GLOBAL" && w[i-1] != "PERSIST" {
+			if w[i+1] == ":" && i+3 < len(w) {
+				return w[i+3]
+			}
+			return w[i+2]
+		}
+	}
+	return ""
+}
+
+// ChangesSession reports a statement that leaves something behind on its connection: a setting, a transaction, a
+// lock, a temporary table, a prepared statement or a variable. A pooled connection must not carry that to the next
+// statement, which can be a grid save, and a script that relies on it needs one connection for all its statements.
+func ChangesSession(dialect, stmt string) bool {
+	if dialect != "mysql" && dialect != "postgres" && dialect != "mssql" {
+		return false
+	}
+	w := upper(scan(dialect, stmt))
+	if len(w) == 0 {
+		return false
+	}
+	switch w[0] {
+	case "SET", "BEGIN", "PREPARE", "DECLARE", "LISTEN", "LOAD":
+		return dialect != "mysql" || w[0] != "LOAD" // MySQL's LOAD DATA is an import
+	case "START", "XA", "LOCK", "CALL", "FLUSH", "HANDLER", "EXECUTE":
+		return dialect == "mysql" || w[0] == "START"
+	case "CREATE":
+		for i := 1; i < len(w) && i < 5; i++ {
+			switch {
+			case w[i] == "TEMPORARY" || w[i] == "TEMP", dialect == "mssql" && strings.HasPrefix(w[i], "#"):
+				return true
+			case w[i] == "(" || w[i] == "AS":
+				return false
+			}
+		}
+	}
+	for i := 0; i+1 < len(w); i++ {
+		switch {
+		case dialect == "mysql" && (w[i] == ":" && w[i+1] == "=" || w[i] == "INTO" && w[i+1] == "@" || w[i] == "GET_LOCK" && w[i+1] == "("):
+			return true
+		case dialect == "postgres" && w[i+1] == "(" && (w[i] == "SET_CONFIG" || strings.HasPrefix(w[i], "PG_ADVISORY_LOCK") || strings.HasPrefix(w[i], "PG_TRY_ADVISORY_LOCK")):
+			return true
+		case dialect == "mssql" && w[i] == "INTO" && strings.HasPrefix(w[i+1], "#"):
+			return true
+		}
+	}
+	return false
+}
+
+// OneConnection reports a batch that has to run on one connection: it opens a transaction, or a later statement may
+// rely on what an earlier one left behind.
+func OneConnection(dialect string, stmts []Stmt) bool {
+	for i, s := range stmts {
+		if TxVerb(dialect, s.Text) == 1 || i < len(stmts)-1 && ChangesSession(dialect, s.Text) {
+			return true
+		}
+	}
+	return false
+}
+
+// CopyFromStdin reports PostgreSQL's COPY t FROM STDIN: the server then waits for data that no statement carries.
+func CopyFromStdin(stmt string) bool {
+	w := upper(scan("postgres", stmt))
+	depth := 0
+	for i, x := range w {
+		switch x {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		case "FROM":
+			if depth == 0 && w[0] == "COPY" && i+1 < len(w) && w[i+1] == "STDIN" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ErrCopyFromStdin is the answer to it.
+var ErrCopyFromStdin = errors.New("COPY … FROM stdin waits for data that cannot be sent this way: write the dump with pg_dump --inserts, use Restore with psql, or import the rows from a file")
 
 // TxAfter is whether a transaction is open after stmts ran, starting from open (a client-side guess for drivers
 // that are not TxReporters).
