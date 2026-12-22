@@ -18,6 +18,7 @@ func TestReadOnlyConnectionRefusesWritesOnEveryEngine(t *testing.T) {
 		{"partiql", "DELETE FROM t WHERE id = 1", "select * from t"},
 		{"redis", "SET k v", "GET k"},
 		{"mongo", "db.t.deleteMany({})", "db.t.find({})"},
+		{"mssql", "select 1 delete from t", "select [delete] from t"}, // T-SQL needs no ; in between
 	} {
 		t.Run(c.dialect, func(t *testing.T) {
 			h := newHarness(t, func(cn *config.Connection, _ *config.Config) { cn.ReadOnly = true })
@@ -108,4 +109,14 @@ func TestFinishRoutineSwapRestoresTheName(t *testing.T) {
 	if other := db.Split("mysql", "SELECT 1; DROP FUNCTION IF EXISTS `g`"); len(db.FinishRoutineSwap("mysql", other)) != 2 {
 		t.Error("unrelated scripts are left alone")
 	}
+}
+
+func TestSafeModeAsksForTSQLWriteBehindSelect(t *testing.T) {
+	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "alert2" })
+	h.fake.dialect = "mssql"
+	h.connect()
+	h.prefix("e")
+	h.typeText("select 1 delete from t")
+	h.prefix("alt+enter")
+	h.want("Alert Mode 2: send to the server?")
 }
