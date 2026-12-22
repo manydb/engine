@@ -4,7 +4,7 @@
     <p>
         One database client for the terminal and the browser.
         <br>
-        PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB, driven by tmux-style keys.
+        PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis, MongoDB, libSQL, Turso, Cloudflare D1, Athena, Elasticsearch and InfluxDB, driven by tmux-style keys.
     </p>
     <a href="https://github.com/manydb/docs/tree/main/content/docs">Documentation</a>
     ·
@@ -74,7 +74,7 @@ manydb --mcp              # the MCP server over stdio
 Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `Ctrl+d ?` for the keys of the pane you are in. Start with [your first connection](https://github.com/manydb/docs/tree/main/content/docs/getting-started/first-connection.md).
 
 ## What it does
-- **Fourteen engines, one interface.** PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis and MongoDB. CockroachDB, Redshift, Greenplum and Vertica run on the PostgreSQL driver and SingleStore on MySQL's. SQLite needs no server at all: `manydb sqlite:///path/to/file.db`.
+- **Twenty engines, one interface.** PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, Snowflake, BigQuery, Cassandra, DynamoDB, Redis, MongoDB, libSQL, Turso, Cloudflare D1, Athena, Elasticsearch and InfluxDB. OpenSearch runs on the Elasticsearch driver, CockroachDB, Redshift, Greenplum and Vertica run on the PostgreSQL driver and SingleStore on MySQL's. SQLite needs no server at all: `manydb sqlite:///path/to/file.db`.
 - **Edits wait for you.** Changes to cells and rows are kept as pending changes. You can preview the exact SQL, commit it, or discard it.
 - **Safe mode per connection.** Alert modes show you the statements and ask before running them. Safe modes ask for the database password.
 - **Audit log, masking, read-only.** Log every statement that reaches a server, hide sensitive columns on a connection (for agents too), or refuse writes on it altogether.

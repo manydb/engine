@@ -83,6 +83,7 @@ ORDER BY SUM("o"."total") DESC, "customers"."name"
 		"clickhouse": tick.Replace(ansi(" AS", `toString("o"."status") LIKE '%10\\%%'`, `it''s \\ new`, "LIMIT 20")),
 		"bigquery":   tick.Replace(ansi(" AS", `CAST("o"."status" AS STRING) LIKE '%10\\%%'`, `it''s \\ new`, "LIMIT 20")),
 		"snowflake":  ansi(" AS", `TO_VARCHAR("o"."status") ILIKE '%10\\%%' ESCAPE '\\'`, `it''s \\ new`, "LIMIT 20"),
+		"athena":     ansi(" AS", `CAST("o"."status" AS VARCHAR) LIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "LIMIT 20"),
 		"oracle":     ansi("", `TO_CHAR("o"."status") LIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY"),
 		"mssql":      brackets(ansi(" AS", `CAST("o"."status" AS NVARCHAR(MAX)) LIKE '%10\%%' ESCAPE '\'`, `it''s \ new`, "OFFSET 0 ROWS FETCH NEXT 20 ROWS ONLY")),
 	} {
@@ -93,7 +94,7 @@ ORDER BY SUM("o"."total") DESC, "customers"."name"
 			t.Errorf("%s: the read-only guard would refuse the statement", dialect)
 		}
 	}
-	for _, dialect := range []string{"cql", "partiql", "redis", "mongo", ""} {
+	for _, dialect := range []string{"cql", "partiql", "redis", "mongo", "elasticsearch", "influxql", "influxsql", ""} {
 		if _, _, err := SQL(dialect, tables("customers"), nil); err == nil || Supported(dialect) {
 			t.Errorf("%q has no SELECT with joins", dialect)
 		}
@@ -272,5 +273,17 @@ func TestRemoveAndRename(t *testing.T) {
 	}
 	if first := Remove(tables("customers", "orders"), 0); sqlOf(t, "postgres", first) != "SELECT *\nFROM \"orders\"" {
 		t.Errorf("%+v", first)
+	}
+}
+
+// Athena compares a column only with a literal of its type.
+func TestAthenaLiterals(t *testing.T) {
+	q := tables("customers")
+	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "born", Op: ">", Value: "2024-01-01"}, {Table: "customers", Name: "id", Op: "IN", Value: "1,2"}, {Table: "customers", Name: "name", Op: "=", Value: "5"}}}}
+	got, _, err := SQL("athena", q, func(_, c string) string {
+		return map[string]string{"born": "date", "id": "bigint", "name": "varchar(9)"}[c]
+	})
+	if err != nil || !strings.Contains(got, `"born" > DATE '2024-01-01'`) || !strings.Contains(got, `"id" IN (1, 2)`) || !strings.Contains(got, `"name" = '5'`) {
+		t.Errorf("%s %v", got, err)
 	}
 }

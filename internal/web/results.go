@@ -19,7 +19,7 @@ type tableInfo struct {
 // table page, so /plan works on it with the same resultId and row numbers.
 func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt string, res *db.Result, out *resultJSON) {
 	sess := ss.o.Sess
-	if !res.HasRows || ss.conn.ReadOnly || run != sess && ss.otherNames(tab, run) {
+	if !res.HasRows || ss.conn.ReadOnly || sess.Caps().NoEdit || run != sess && ss.otherNames(tab, run) {
 		return
 	}
 	schema, name, ok := db.EditableSelect(stmt, sess.Caps().Dialect)

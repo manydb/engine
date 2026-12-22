@@ -105,7 +105,8 @@ func TestEveryDriverIsReadOnlySomewhere(t *testing.T) {
 			here = append(here, d)
 		}
 	}
-	if want := []string{config.ClickHouse, config.Cassandra, config.DynamoDB, config.Redis, config.Mongo}; !slices.Equal(here, want) {
+	if want := []string{config.ClickHouse, config.Cassandra, config.DynamoDB, config.Redis, config.Mongo,
+		config.LibSQL, config.Turso, config.D1, config.Athena, config.Elastic, config.InfluxDB}; !slices.Equal(here, want) {
 		t.Errorf("guarded here: %v, want %v; a new driver needs its own read_only check before it goes in driverReadOnly", here, want)
 	}
 	if refusesWrites(config.Connection{Driver: config.Redis}) {

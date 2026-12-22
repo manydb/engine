@@ -38,6 +38,8 @@ type Dialect struct {
 	NoDefaultValues bool
 	// BareAlias: a derived table's alias is written without AS (Oracle).
 	BareAlias bool
+	// Cond renders a whole filter itself, for engines whose conditions are not SQL's (InfluxQL).
+	Cond func(col string, f Filter) (string, error)
 }
 
 // PageTail is the row-limiting clause for limit rows after offset.
@@ -142,7 +144,7 @@ func (d Dialect) QualifiedName(ref ObjRef) string {
 // BytesLiteral spells binary data so that the engine reads bytes, not the text of the hex digits.
 func (d Dialect) BytesLiteral(b []byte) string {
 	switch d.Name {
-	case "mysql", "sqlite", "clickhouse", "snowflake":
+	case "mysql", "sqlite", "clickhouse", "snowflake", "athena", "influxsql":
 		return fmt.Sprintf("X'%x'", b)
 	case "mssql", "cql":
 		return fmt.Sprintf("0x%x", b)
@@ -179,6 +181,8 @@ func (d Dialect) Literal(v any) string {
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
 		return d.BytesLiteral(x)
+	case RowID:
+		return d.Literal(x.ID)
 	case bool:
 		if d.NoBool {
 			if x {

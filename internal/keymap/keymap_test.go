@@ -432,7 +432,7 @@ func TestDocumentViewHelpNamesEveryDocumentEngine(t *testing.T) {
 			continue
 		}
 		seen++
-		for _, eng := range []string{"MongoDB", "Redis", "DynamoDB"} {
+		for _, eng := range []string{"MongoDB", "Redis", "DynamoDB", "Elasticsearch"} {
 			if !strings.Contains(b.desc, eng) {
 				t.Errorf("%s: %q does not name %s", b.action, b.desc, eng)
 			}

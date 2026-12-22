@@ -47,6 +47,9 @@ func Operators(dialect string) []string {
 	if dialect == "cql" { // CQL has no <>, NOT IN, IS NULL, BETWEEN or substring matching (LIKE needs a SASI index)
 		return []string{"=", "<", ">", "<=", ">=", "IN", "LIKE"}
 	}
+	if dialect == "influxql" { // no NULL test, no LIKE; substring tests are regular expressions
+		return []string{"=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "BETWEEN", "Contains", "Not contains", "Has prefix", "Has suffix"}
+	}
 	ops := []string{"=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "IS NULL", "IS NOT NULL", "BETWEEN", "NOT BETWEEN", "LIKE"}
 	if d, ok := DialectFor(dialect); ok && d.ILike {
 		ops = append(ops, "ILIKE")
@@ -65,8 +68,8 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// splitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
-func splitList(v string) []string {
+// SplitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
+func SplitList(v string) []string {
 	var out []string
 	var cur strings.Builder
 	var q byte
@@ -106,7 +109,7 @@ func splitList(v string) []string {
 
 var andSep = regexp.MustCompile(`(?i) and `) // not ToUpper+Index: upper-casing can change the byte length
 
-func splitBetween(v string) (string, string, error) {
+func SplitBetween(v string) (string, string, error) {
 	loc := andSep.FindStringIndex(v)
 	if loc == nil {
 		return "", "", fmt.Errorf("BETWEEN needs two values: low AND high")
@@ -131,6 +134,25 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				}
 				parts = append(parts, v)
 			}
+			continue
+		}
+		if d.Cond != nil {
+			names := []string{f.Column}
+			if f.Column == AnyColumn {
+				names = cols
+			}
+			var ors []string
+			for _, c := range names {
+				s, err := d.Cond(c, f)
+				if err != nil {
+					return "", nil, err
+				}
+				ors = append(ors, s)
+			}
+			if len(ors) == 0 {
+				return "", nil, fmt.Errorf("filter on any column needs the column list")
+			}
+			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
 			continue
 		}
 		cond := func(col string) (string, error) { return oneCondition(d, col, f, next) }
@@ -191,6 +213,9 @@ func isLikeOp(op string) bool {
 	return false
 }
 
+// ComparesValues says whether an operator compares with values of the column's own type (not a text search or NULL test).
+func ComparesValues(op string) bool { return !isLikeOp(op) && !strings.HasPrefix(op, "IS ") }
+
 func oneCondition(d Dialect, col string, f Filter, next func(any) string) (string, error) {
 	like := "LIKE"
 	if d.ILike {
@@ -214,14 +239,14 @@ func oneCondition(d Dialect, col string, f Filter, next func(any) string) (strin
 	case "IS NULL", "IS NOT NULL":
 		return col + " " + f.Op, nil
 	case "IN", "NOT IN":
-		items := splitList(f.Value)
+		items := SplitList(f.Value)
 		ph := make([]string, len(items))
 		for i, it := range items {
 			ph[i] = next(it)
 		}
 		return col + " " + f.Op + " (" + strings.Join(ph, ", ") + ")", nil
 	case "BETWEEN", "NOT BETWEEN":
-		lo, hi, err := splitBetween(f.Value)
+		lo, hi, err := SplitBetween(f.Value)
 		if err != nil {
 			return "", err
 		}

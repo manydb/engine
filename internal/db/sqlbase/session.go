@@ -62,6 +62,14 @@ type Engine struct {
 	Autocommit func(stmt string) bool
 	// Searchable says whether a column of this type takes part in the "Any column" filter. Nil = all.
 	Searchable func(typ string) bool
+	// FilterLit renders a filter's value as a literal of the column's type, for engines that do not convert text
+	// themselves (Athena answers TYPE_MISMATCH to id = '5'). Nil = the values are bound as text.
+	FilterLit func(typ, value string) string
+	// Sparse: the API leaves columns out of a result when no row has a value there, or when there are no rows; a browsed
+	// table then shows the columns of the catalog.
+	Sparse bool
+	// CountCosts: COUNT(*) reads the whole table and is billed (Athena), so it only runs when the exact number is asked for.
+	CountCosts bool
 	// AsStored names the column types whose stored text the driver replaces by a parsed value (SQLite dates), see
 	// db.RowQuery.AsStored. Nil = none.
 	AsStored func(typ string) bool
@@ -330,6 +338,41 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	return names, nil
 }
 
+// typedFilters renders each filter with literals of its column's type when the engine asks for that (FilterLit).
+func (s *Session) typedFilters(ctx context.Context, q db.RowQuery, names []string) (db.FilterSet, error) {
+	active := q.Filters.Active()
+	if s.E.FilterLit == nil || len(active) == 0 {
+		return q.Filters, nil
+	}
+	cols, err := s.CachedColumns(ctx, q.ObjRef)
+	if err != nil {
+		return q.Filters, err
+	}
+	out := db.FilterSet{Or: q.Filters.Or}
+	for _, f := range active {
+		if f.Column != db.RawColumn {
+			text, args, err := db.FilterSet{Filters: []db.Filter{f}}.Where(s.E.Dialect, names, 1)
+			if err != nil {
+				return q.Filters, err
+			}
+			lit := func(v any) string { return Lit(v, s.E.Dialect.BackslashEscapes, nil) }
+			if db.ComparesValues(f.Op) {
+				for _, c := range cols {
+					if c.Name == f.Column {
+						lit = func(v any) string { return s.E.FilterLit(c.Type, Str(v)) }
+					}
+				}
+			}
+			if text, err = Inline(text, args, s.E.Dialect.Param, lit); err != nil {
+				return q.Filters, err
+			}
+			f = db.Filter{Column: db.RawColumn, Value: text, Enabled: true}
+		}
+		out.Filters = append(out.Filters, f)
+	}
+	return out, nil
+}
+
 func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	cols, err := s.filterCols(ctx, q)
 	if err != nil {
@@ -344,6 +387,9 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			}
 		}
 	}
+	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
+		return nil, err
+	}
 	text, args, err := db.BuildSelect(s.E.Dialect, q, cols)
 	if err != nil {
 		return nil, err
@@ -354,6 +400,11 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.E.Sparse && len(q.Columns) == 0 {
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
+			res = Fill(res, all)
+		}
+	}
 	for i := range res.Columns {
 		if t := types[res.Columns[i].Name]; t != "" {
 			res.Columns[i].Type = t
@@ -361,6 +412,39 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// Fill gives res every column of cols, in their order; columns the catalog does not know follow.
+func Fill(res *db.Result, cols []db.Column) *db.Result {
+	at := map[string]int{}
+	for i, c := range res.Columns {
+		at[c.Name] = i
+	}
+	from := make([]int, 0, len(cols))
+	out := *res
+	out.Columns, out.Rows, out.HasRows = nil, make([][]any, len(res.Rows)), true
+	for _, c := range cols {
+		i, ok := at[c.Name]
+		if delete(at, c.Name); !ok {
+			i = -1
+		}
+		from = append(from, i)
+		out.Columns = append(out.Columns, db.ResultColumn{Name: c.Name, Type: c.Type})
+	}
+	for i, c := range res.Columns {
+		if _, left := at[c.Name]; left {
+			from, out.Columns = append(from, i), append(out.Columns, c)
+		}
+	}
+	for r, row := range res.Rows {
+		out.Rows[r] = make([]any, len(from))
+		for i, src := range from {
+			if src >= 0 && src < len(row) {
+				out.Rows[r][i] = row[src]
+			}
+		}
+	}
+	return &out
 }
 
 // asStored wraps the SELECT of q so that the engine's AsStored columns arrive unparsed: an expression such as +"col"
@@ -401,8 +485,14 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{N: n}, nil
 		}
 	}
+	if estimate && s.E.CountCosts && len(q.Filters.Active()) == 0 {
+		return db.Count{}, fmt.Errorf("%s has no row estimate for this table; an exact count reads all of it", s.E.Label)
+	}
 	cols, err := s.filterCols(ctx, q)
 	if err != nil {
+		return db.Count{}, err
+	}
+	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
 		return db.Count{}, err
 	}
 	text, args, err := db.BuildCount(s.E.Dialect, q, cols)
@@ -459,6 +549,9 @@ func (s *Session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 }
 
 func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
+	if s.E.Caps.NoEdit {
+		return nil, fmt.Errorf("%s: rows cannot be edited here", s.E.Label)
+	}
 	if s.E.Plan != nil {
 		return s.E.Plan(s, changes)
 	}
@@ -506,6 +599,22 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
 		ran+1, shown, err, ran, len(stmts), s.E.Label)
+}
+
+// RowStillThere looks for the row stmts[i] should have changed, for a backend that runs the statements one by one.
+func RowStillThere(ctx context.Context, b Backend, stmts []db.Statement, i int, affected int64) error {
+	ck := db.CheckAfter(stmts, i, affected)
+	if ck == nil {
+		return nil
+	}
+	res, err := b.Query(ctx, ck.Text, ck.Args, 0)
+	if err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	if len(res.Rows) == 1 && Int(res.Rows[0][0]) == 0 {
+		return db.ErrRowGone
+	}
+	return nil
 }
 
 // pinSession is a Session whose backend can lend a connection; only it satisfies db.Pinner, so the UIs do not

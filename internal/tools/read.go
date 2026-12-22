@@ -68,6 +68,8 @@ func SQLFamily(driver string) string {
 		return "mysql"
 	case config.Postgres, config.Cockroach:
 		return "postgres"
+	case config.SQLite, config.LibSQL, config.Turso, config.D1:
+		return "sqlite"
 	}
 	return driver
 }

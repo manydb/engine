@@ -95,7 +95,7 @@ type tableTab struct {
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
 	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Dialect}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
-	t.grid.Editable = ref.Kind == db.KindTable
+	t.grid.Editable = ref.Kind == db.KindTable && !ws.caps.NoEdit
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
 	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
@@ -554,7 +554,7 @@ func (t *tableTab) fill(res *db.Result) {
 	// Rows are identified by their primary key: with a key column hidden (or, for a table
 	// without a key, any column hidden) an edit could hit other rows, so the grid turns read-only.
 	// Until the column metadata has arrived the key is unknown, so the grid starts read-only.
-	t.grid.Editable = t.ref.Kind == db.KindTable && t.cols != nil && t.keyVisible(res.Columns)
+	t.grid.Editable = !t.ws.caps.NoEdit && t.ref.Kind == db.KindTable && t.cols != nil && t.keyVisible(res.Columns)
 	if t.toTop {
 		t.grid.ToTop()
 		t.toTop = false
@@ -587,7 +587,7 @@ func (t *tableTab) applyCols() {
 			}
 		}
 	}
-	t.grid.Editable = !t.loading && t.ref.Kind == db.KindTable && t.keyVisible(t.resCols)
+	t.grid.Editable = !t.ws.caps.NoEdit && !t.loading && t.ref.Kind == db.KindTable && t.keyVisible(t.resCols)
 }
 
 // keyVisible says whether the loaded columns still identify rows safely.
@@ -1188,7 +1188,7 @@ func (t *tableTab) Detail() []string {
 
 func (t *tableTab) setView(v int) tea.Cmd {
 	if (v == viewJSON || v == viewTree) && !t.ws.caps.Document {
-		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB)"))
+		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB, Elasticsearch)"))
 	}
 	t.view = v
 	if v >= viewJSON {

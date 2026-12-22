@@ -38,34 +38,28 @@ package dynamodb
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
-	"github.com/aws/smithy-go/logging"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/db/awsconf"
+	"manydb/internal/db/httpapi"
 )
 
 func init() { db.Register(drv{}) }
@@ -85,58 +79,7 @@ type session struct {
 	metas  map[string]*tableMeta // table -> key schema and sampled attributes, per region
 }
 
-var regionRe = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-\d+$`)
-
-// regions is a static list: listing them needs ec2:DescribeRegions, which a DynamoDB-only login lacks.
-var regions = strings.Fields(`af-south-1 ap-east-1 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-south-1 ap-south-2
-	ap-southeast-1 ap-southeast-2 ap-southeast-3 ap-southeast-4 ca-central-1 eu-central-1 eu-central-2 eu-north-1 eu-south-1
-	eu-south-2 eu-west-1 eu-west-2 eu-west-3 il-central-1 me-central-1 me-south-1 sa-east-1 us-east-1 us-east-2 us-west-1 us-west-2`)
-
-func tlsConfig(c config.Connection, host string) (*tls.Config, error) {
-	switch c.SSLMode {
-	case "", "disable", "prefer":
-		return nil, nil
-	case "require", "verify-ca", "verify-full", "verify-identity":
-	default:
-		return nil, fmt.Errorf("unsupported ssl_mode %q for dynamodb", c.SSLMode)
-	}
-	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	if c.SSLCA != "" {
-		pem, err := os.ReadFile(c.SSLCA)
-		if err != nil {
-			return nil, fmt.Errorf("ssl_ca: %w", err)
-		}
-		cfg.RootCAs = x509.NewCertPool()
-		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("ssl_ca %s: no certificates found", c.SSLCA)
-		}
-	}
-	if c.SSLCert != "" || c.SSLKey != "" {
-		cert, err := tls.LoadX509KeyPair(c.SSLCert, c.SSLKey)
-		if err != nil {
-			return nil, fmt.Errorf("ssl_cert/ssl_key: %w", err)
-		}
-		cfg.Certificates = []tls.Certificate{cert}
-	}
-	switch c.SSLMode {
-	case "require":
-		cfg.InsecureSkipVerify = true
-	case "verify-ca": // verify the chain but not the host name
-		cfg.InsecureSkipVerify = true
-		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return errors.New("server sent no certificate")
-			}
-			opts := x509.VerifyOptions{Roots: cfg.RootCAs, Intermediates: x509.NewCertPool()}
-			for _, ic := range cs.PeerCertificates[1:] {
-				opts.Intermediates.AddCert(ic)
-			}
-			_, err := cs.PeerCertificates[0].Verify(opts)
-			return err
-		}
-	}
-	return cfg, nil
-}
+var regionRe, regions = awsconf.RegionRe, awsconf.Regions
 
 // endpointOf resolves the custom endpoint ("" = the AWS endpoint of the region).
 func endpointOf(c config.Connection) (string, error) {
@@ -197,17 +140,11 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if region == "" {
 		region = c.Database
 	}
-	if region != "" && !regionRe.MatchString(region) {
-		return nil, fmt.Errorf("region %q is not an AWS region name (like us-east-1)", region)
-	}
-	if (c.User == "") != (c.Password == "") {
-		return nil, errors.New("give both the access key id (user) and the secret access key (password), or neither to use the default AWS credential chain")
-	}
 	host := c.Host
 	if u, err := url.Parse(endpoint); err == nil && u.Hostname() != "" {
 		host = u.Hostname()
 	}
-	tc, err := tlsConfig(c, host)
+	tc, err := httpapi.TLS(c, host)
 	if err != nil {
 		return nil, err
 	}
@@ -217,24 +154,9 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 			tr.TLSClientConfig = tc
 		}
 	})
-	// throttling (ProvisionedThroughputExceeded and friends) is retried with exponential backoff, at most 5s apart;
-	// the SDK logger would write over the terminal UI, so it is silenced
-	retryer := func() aws.Retryer {
-		return retry.AddWithMaxBackoffDelay(retry.NewStandard(func(o *retry.StandardOptions) { o.MaxAttempts = 8 }), 5*time.Second)
-	}
-	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithHTTPClient(hc), awsconfig.WithRetryer(retryer), awsconfig.WithAppID("manydb"), awsconfig.WithLogger(logging.Nop{})}
-	if region != "" {
-		opts = append(opts, awsconfig.WithRegion(region))
-	}
-	if p := c.Options["profile"]; p != "" {
-		opts = append(opts, awsconfig.WithSharedConfigProfile(p))
-	}
-	if c.User != "" {
-		opts = append(opts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(c.User, c.Password, c.Options["session_token"])))
-	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	cfg, err := awsconf.Load(ctx, c, hc, region, c.Password, c.Options["session_token"])
 	if err != nil {
-		return nil, fmt.Errorf("aws config: %w", err)
+		return nil, err
 	}
 	if cfg.Region == "" {
 		if endpoint == "" {

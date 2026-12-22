@@ -283,3 +283,39 @@ func TestDumpTransactions(t *testing.T) {
 		})
 	}
 }
+
+// testdata/pg_dump_inserts.sql is an unedited file of pg_dump 16 --inserts: \restrict lines, and values that look like them.
+func TestIntegrationPgDumpFile(t *testing.T) {
+	file, err := os.ReadFile("testdata/pg_dump_inserts.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range []int{1, 7, 500} {
+		s, _ := dumpSessionOn(t, "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb")
+		drop := func() { s.Exec(context.Background(), "DROP SCHEMA IF EXISTS dumped CASCADE", 0) }
+		drop()
+		err := Run(context.Background(), s, strings.NewReader(string(file)), Options{Source: "sql", Batch: batch}, nil)
+		if err != nil {
+			t.Fatalf("batch %d: %v", batch, err)
+		}
+		if got := ask(t, s, `SELECT string_agg(body, '|' ORDER BY id) || '|' || dumped.f() || '|' || (SELECT count(*) FROM dumped.child) FROM dumped.note`); got != "plain|a line\n\\restrict inside\n\\connect too|back\\slash; it's|x\\y|1" {
+			t.Errorf("batch %d: %q", batch, got)
+		}
+		drop()
+	}
+}
+
+func TestPsqlCommandsInAFile(t *testing.T) {
+	f := &fake{dialect: "postgres"}
+	err := Run(context.Background(), f, strings.NewReader("\\restrict a1\nSELECT 1;\n\\connect other\nSELECT 2;"), Options{Source: "sql"}, nil)
+	if err == nil || !strings.Contains(err.Error(), `\connect is a command of the psql program`) || len(f.applied) != 1 || len(f.applied[0]) != 1 || f.applied[0][0].Text != "SELECT 1" {
+		t.Errorf("%v %+v", err, f.applied)
+	}
+	f = &fake{dialect: "mysql"} // no psql there: the server judges
+	if err := Run(context.Background(), f, strings.NewReader("\\restrict a1\nSELECT 1;"), Options{Source: "sql"}, nil); err != nil || !strings.HasPrefix(f.applied[0][0].Text, `\restrict`) {
+		t.Errorf("%v %+v", err, f.applied)
+	}
+	if _, rows, err := Preview(strings.NewReader("\\restrict a1\n\nSELECT 1;\n\\unrestrict a1\n"), Options{Source: "sql"}, 5); err != nil || len(rows) != 1 || rows[0][0] != "SELECT 1" {
+		t.Errorf("preview: %q %v", rows, err)
+	}
+}

@@ -88,3 +88,34 @@ services:
     command: ["--project=manydb", "--dataset=main"]
     ports: ["127.0.0.1:59050:9050"]
     # an emulator: no credentials are checked, and nothing is kept when the container stops
+  libsql:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    mem_limit: 512m
+    ports: ["127.0.0.1:58080:8080"]
+    # no login; the tests make their tables themselves
+    healthcheck: {test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/8080'"], interval: 3s, timeout: 3s, retries: 30}
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    mem_limit: 1536m
+    environment:
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+      ELASTIC_PASSWORD: manydb
+      discovery.type: single-node
+      xpack.security.http.ssl.enabled: "false" # login elastic/manydb over plain HTTP on loopback
+      xpack.ml.enabled: "false"
+      cluster.routing.allocation.disk.threshold_enabled: "false" # a nearly full disk would make every index read only
+    ports: ["127.0.0.1:59200:9200"]
+    healthcheck: {test: ["CMD-SHELL", "curl -fs -u elastic:manydb 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s'"], interval: 5s, timeout: 5s, retries: 40}
+  influxdb:
+    image: influxdb:1.8
+    mem_limit: 512m
+    environment: {INFLUXDB_DB: manydb, INFLUXDB_HTTP_AUTH_ENABLED: "true", INFLUXDB_ADMIN_USER: manydb, INFLUXDB_ADMIN_PASSWORD: manydb, INFLUXDB_REPORTING_DISABLED: "true"}
+    ports: ["127.0.0.1:58086:8086"]
+    healthcheck: {test: ["CMD-SHELL", "influx -username manydb -password manydb -execute 'SHOW DATABASES' | grep manydb"], interval: 3s, timeout: 3s, retries: 30}
+  influxdb3:
+    image: influxdb:3-core
+    mem_limit: 1g
+    # in memory and without tokens: nothing is kept when the container stops
+    command: ["influxdb3", "serve", "--node-id=manydb", "--object-store=memory", "--without-auth"]
+    ports: ["127.0.0.1:58181:8181"]
+    healthcheck: {test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/8181'"], interval: 3s, timeout: 3s, retries: 30}

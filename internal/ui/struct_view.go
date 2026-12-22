@@ -208,8 +208,8 @@ func (t *tableTab) buildStructure(m structureLoadedMsg) {
 	t.ddlTop = 0
 }
 
-// readOnlyKind: views and materialized views have no editable structure.
-func (t *tableTab) readOnlyKind() bool { return t.ref.Kind != db.KindTable }
+// readOnlyKind: views and materialized views have no editable structure, and some engines have none at all.
+func (t *tableTab) readOnlyKind() bool { return t.ref.Kind != db.KindTable || t.ws.caps.NoDesign }
 
 func (t *tableTab) structPending() bool {
 	return (t.structGrid != nil && t.structGrid.HasPending()) || (t.idxGrid != nil && t.idxGrid.HasPending()) || t.structReordered()
@@ -795,6 +795,9 @@ func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 // ---- new table --------------------------------------------------------------------------
 
 func (ws *Workspace) newTableDialog() tea.Cmd {
+	if ws.caps.NoDesign {
+		return ws.cannot("design tables")
+	}
 	if ws.caps.Editor != "sql" {
 		return ws.a.say("%s has no table designer; use the editor to create keys/collections", ws.conn.Driver)
 	}

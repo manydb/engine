@@ -281,6 +281,11 @@ func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []
 			if len(rows) >= n {
 				return stop
 			}
+			if t, err := db.WithoutPsql(text); err == nil { // an error is for Run: the file may be for another engine
+				if text = t; text == "" {
+					return nil
+				}
+			}
 			rows = append(rows, []string{text})
 			if len(rows) >= n {
 				return stop
@@ -493,6 +498,18 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			return nil
 		}
 		err := streamSQL(ctx, r, dialect, func(text string) error {
+			if dialect == "postgres" {
+				t, err := db.WithoutPsql(text)
+				if err != nil {
+					if serr := send(); serr != nil { // what is before it runs first: a COPY … FROM stdin has the better message
+						return serr
+					}
+					return err
+				}
+				if text = t; text == "" {
+					return nil
+				}
+			}
 			if stmts = append(stmts, db.Statement{Text: text}); len(stmts) == batch {
 				return send()
 			}

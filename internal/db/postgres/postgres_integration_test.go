@@ -620,6 +620,10 @@ func TestIntegrationRetryAfterDroppedConnection(t *testing.T) {
 // #74: what Split makes of a SQL-standard body and of a rule with two actions has to be what the server accepts.
 func TestIntegrationSplitBodies(t *testing.T) {
 	s := openTest(t)
+	t.Cleanup(func() {
+		s.Exec(context.Background(), "DROP TABLE IF EXISTS split_a, split_b", 0)
+		s.Exec(context.Background(), "DROP FUNCTION IF EXISTS split_f()", 0)
+	})
 	const script = `CREATE TABLE split_a (n int); CREATE TABLE split_b (n int);
 		CREATE FUNCTION split_f() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END;
 		CREATE RULE split_r AS ON INSERT TO split_a DO ALSO (INSERT INTO split_b VALUES (1); INSERT INTO split_b VALUES (2));

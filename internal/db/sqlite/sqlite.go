@@ -52,6 +52,22 @@ var engine = &sqlbase.Engine{
 	},
 }
 
+// Engine is the SQLite dialect and catalog for a server that holds a SQLite database behind an API (libSQL, Cloudflare D1).
+func Engine(label string) *sqlbase.Engine {
+	e := *engine
+	e.Label, e.Cursor, e.Caps.NoDatabases = label, nil, true
+	return &e
+}
+
+// TxControl reports a statement that opens, ends or marks a transaction, which an API without sessions cannot honour.
+func TxControl(stmt string) bool {
+	switch sqlbase.FirstWord(stmt) {
+	case "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE":
+		return true
+	}
+	return false
+}
+
 // walMode: only with a write-ahead log can others write while a read is open; the other journal modes would answer
 // them "database is locked" until the cursor closes.
 func walMode(ctx context.Context, pool *sql.DB) bool {
@@ -296,8 +312,8 @@ func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trig
 
 // ddl is the text SQLite keeps: the object's CREATE statement, then its indexes and triggers.
 func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
-	res, err := s.Q(ctx, `SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name = ?1 OR tbl_name = ?1)
-		ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`, ref.Name)
+	res, err := s.Q(ctx, `SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND (name = ? OR tbl_name = ?)
+		ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`, ref.Name, ref.Name)
 	if err != nil {
 		return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
 	}

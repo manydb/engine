@@ -59,6 +59,9 @@ func (s *Server) schemaDiffTargets(ss *session, r *http.Request) (any, error) {
 // where the statements run.
 func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (from, to []db.TableDef, err error) {
 	sess := ss.o.Sess
+	if sess.Caps().NoDesign {
+		return nil, nil, bad("manydb cannot change tables on %s", ss.conn.Driver)
+	}
 	other, here := sess, req.With == "" || req.With == ss.conn.Name
 	if !here {
 		c, ok := s.findConn(req.With)
@@ -313,6 +316,9 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	}
 	if req.Ref.Name == "" || len(req.Set) == 0 {
 		return nil, bad("ref.name and at least one column to set are required")
+	}
+	if c := ss.o.Sess.Caps(); c.NoEdit || c.NoBulkUpdate {
+		return nil, bad("%s cannot update rows in bulk here", ss.conn.Driver)
 	}
 	cols, err := ss.columns(r.Context(), req.Ref)
 	if err != nil {

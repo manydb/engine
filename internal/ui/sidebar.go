@@ -818,7 +818,12 @@ func (s *sidebar) menu() tea.Cmd {
 func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	cur := s.w.sess.CurrentDatabase()
 	noun := s.w.caps.DatabaseNoun
-	items := []pickItem{{Label: "＋ New " + noun + "…", Value: "\x00new"}}
+	var items []pickItem
+	hint := "Enter: open   Esc: cancel"
+	if !s.w.caps.NoDatabases {
+		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
+	}
 	for _, d := range dbs {
 		mark := ""
 		if d == cur {
@@ -826,7 +831,7 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 		}
 		items = append(items, pickItem{Label: d, Detail: mark, Value: d})
 	}
-	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, hint: "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel",
+	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, hint: hint,
 		onPick: func(it pickItem, ctrl bool) tea.Cmd {
 			name := it.Value.(string)
 			switch {
@@ -841,6 +846,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
+	if s.w.caps.NoDatabases {
+		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
+	}
 	noun := s.w.caps.DatabaseNoun
 	s.w.a.push(newForm("New "+noun, []formField{
 		{Key: "name", Label: "Name", Kind: fText},
@@ -877,6 +885,9 @@ type scriptMsg struct {
 }
 
 func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
+	if s.w.caps.NoDrop {
+		return s.w.cannot("drop or truncate tables")
+	}
 	if refs := s.markedRefs(); len(refs) > 0 { // marked tables win over the one under the cursor
 		return s.adminMany(op, refs)
 	}
@@ -921,6 +932,9 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 }
 
 func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
+	if s.w.caps.NoDesign {
+		return s.w.cannot("clone tables")
+	}
 	withData := "true"
 	if s.w.caps.Dialect == "cql" { // Cassandra cannot copy rows: default to structure only
 		withData = "false"
@@ -944,6 +958,9 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 }
 
 func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
+	if s.w.caps.NoDesign {
+		return s.w.cannot("rename tables")
+	}
 	s.w.a.push(newForm("Rename "+ref.Name, []formField{{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name}},
 		func(v map[string]string) tea.Cmd {
 			stmts, err := s.w.sess.PlanAdmin(db.OpRenameObject, ref, map[string]string{"new_name": v["new_name"]})

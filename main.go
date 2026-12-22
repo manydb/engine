@@ -28,11 +28,16 @@ import (
 	"manydb/internal/web"
 
 	_ "manydb/internal/db/all"
+	_ "manydb/internal/db/athena"
 	_ "manydb/internal/db/bigquery"
 	_ "manydb/internal/db/cassandra"
 	_ "manydb/internal/db/clickhouse"
+	_ "manydb/internal/db/d1"
 	_ "manydb/internal/db/duckdb"
 	_ "manydb/internal/db/dynamodb"
+	_ "manydb/internal/db/elastic"
+	_ "manydb/internal/db/influx"
+	_ "manydb/internal/db/libsql"
 	_ "manydb/internal/db/mariadb"
 	_ "manydb/internal/db/mongo"
 	_ "manydb/internal/db/mssql"
@@ -89,7 +94,7 @@ func run() error {
 	notebookConn := flag.String("notebook-connection", "", "with -notebook: the saved connection to run on")
 	notebookOut := flag.String("notebook-out", "", "with -notebook: the report `file` (.md for Markdown, anything else HTML; default: the notebook's name with .html)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb://\n\nflags:\n")
+		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb:// libsql:// turso:// d1:// athena:// elasticsearch:// opensearch:// influxdb://\n\nflags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()

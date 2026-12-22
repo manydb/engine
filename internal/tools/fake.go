@@ -117,6 +117,12 @@ func fakeValue(rng *rand.Rand, now time.Time, dialect, x, typ string) any {
 	name, _, _ := strings.Cut(x, "(")
 	name, _, _ = strings.Cut(name, " ")
 	switch {
+	case dialect == "elasticsearch" && (x == "long" || x == "unsigned_long" || x == "short" || x == "byte"):
+		return int64(rng.IntN(100))
+	case dialect == "elasticsearch" && x == "keyword":
+		return fakeText(rng, 0)
+	case dialect == "elasticsearch" && x == "date": // the default format wants the T
+		return now.Add(-time.Duration(rng.IntN(365*24)) * time.Hour).UTC().Format(time.RFC3339)
 	case strings.HasPrefix(x, "enum") || strings.HasPrefix(x, "set("):
 		opts := quoted.FindAllStringSubmatch(typ, -1)
 		if len(opts) == 0 {
