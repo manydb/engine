@@ -373,7 +373,7 @@ func (w *Workspace) diagramDropTable(tbls []diagram.Table, reopen func() tea.Cmd
 	w.a.push(&pickerDlg{title: "Delete which table?", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
 		ref := it.Value.(db.ObjRef)
 		f := newForm("Delete "+ref.Name+"?", []formField{
-			{Kind: fLabel, Value: "This cannot be undone. Type the name to confirm."},
+			{Kind: fLabel, Value: w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
 			{Key: "confirm", Label: "Type its name", Kind: fText},
 		}, func(map[string]string) tea.Cmd {
 			stmts, err := w.sess.PlanAdmin(db.OpDropObject, ref, map[string]string{})
