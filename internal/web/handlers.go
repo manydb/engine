@@ -256,7 +256,7 @@ func redactURL(msg, raw string) string {
 func (ss *session) info() map[string]any {
 	sess := ss.o.Sess
 	return map[string]any{
-		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": sess.Caps(), "serverInfo": sess.ServerInfo(),
+		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
 		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
 		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),

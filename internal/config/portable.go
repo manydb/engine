@@ -23,6 +23,43 @@ func portableKey(pass string, salt []byte) ([]byte, error) {
 	return scrypt.Key([]byte(pass), salt, 1<<15, 8, 1, 32)
 }
 
+// Exportable is what an export of group ("" = all, sub-groups included) holds, and how many connections it leaves out
+// because they come from a [[source]] file: those live in their own files, which are shared as they are.
+func Exportable(cs []Connection, group string) (own []Connection, left int) {
+	for _, c := range cs {
+		switch {
+		case group != "" && c.Group != group && !strings.HasPrefix(c.Group, group+"/"):
+		case c.Source != "":
+			left++
+		default:
+			own = append(own, c)
+		}
+	}
+	return own, left
+}
+
+// Imported readies the connections of a file to be added to have. A name that is taken gets " (imported)" appended, so
+// nothing is overwritten; renamed lists those as "old → new".
+func Imported(have, in []Connection) (added []Connection, renamed []string) {
+	taken := map[string]bool{}
+	for _, c := range have {
+		taken[c.Name] = true
+	}
+	for _, c := range in {
+		old := c.Name
+		for taken[c.Name] {
+			c.Name += " (imported)"
+		}
+		if c.Name != old {
+			renamed = append(renamed, old+" → "+c.Name)
+		}
+		taken[c.Name] = true
+		c.Source = ""
+		added = append(added, c)
+	}
+	return added, renamed
+}
+
 // ExportConnections writes cs as TOML, sealed with AES-256-GCM under a scrypt key of passphrase
 // (plain TOML when passphrase is ""). Without withPasswords the stored passwords are blanked;
 // password_cmd is a command, not a secret, and stays.
