@@ -624,7 +624,7 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 				w.focusDetail = false
 				return nil
 			}
-			return d.DetailKey(k.Keystroke())
+			return d.DetailKey(keymap.FromMsg(k))
 		}
 		return nil
 	}

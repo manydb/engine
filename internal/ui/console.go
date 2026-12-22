@@ -114,7 +114,7 @@ func (w *Workspace) consoleInput(msg tea.Msg) tea.Cmd {
 	if act, ok := w.a.d.Keys.Lookup(keymap.Console, key); ok && strings.HasPrefix(act, "console_") {
 		return w.consoleKeyAction(act)
 	}
-	switch k.Keystroke() {
+	switch key {
 	case "esc":
 		if c.find != "" {
 			c.find = ""
