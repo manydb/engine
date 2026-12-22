@@ -1,7 +1,10 @@
 package web
 
 import (
+	"fmt"
+	"io"
 	"manydb/internal/config"
+	"manydb/internal/store"
 	"strings"
 	"testing"
 )
@@ -61,5 +64,46 @@ func TestRowLimitExposed(t *testing.T) {
 		if out := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": ref, "limit": c.limit}); out["truncated"] != c.want {
 			t.Errorf("limit %d: truncated %v", c.limit, out["truncated"])
 		}
+	}
+}
+
+func TestPlanUndo(t *testing.T) {
+	e := newEnvCfg(t, "", func(c *config.Config) { c.General.LogOriginalValues = true })
+	id := e.open()
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{0, 1}})
+	e.ok("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p["planId"], "confirmed": true})
+	h, _ := e.hist.List("c1", "", 0) // newest first: the second statement, which finds the rows through its commit id
+	if len(h) != 2 || h[0].Original != "" || h[0].Commit == "" || h[0].Commit != h[1].Commit {
+		t.Fatalf("%+v", h)
+	}
+	// the fake server never deletes, so both rows are still there: the undo has nothing to do and says so
+	code, out := e.call("POST", "/api/sessions/"+id+"/plan/undo", map[string]any{"historyId": h[0].ID}, "tok")
+	if msg := fmt.Sprint(out); code != 400 || !strings.Contains(msg, "nothing to undo") || !strings.Contains(msg, "t row id=1 exists again") {
+		t.Errorf("%d %s", code, msg)
+	}
+	for _, c := range []string{"", "nope"} {
+		if code, _ := e.call("POST", "/api/sessions/"+id+"/plan/undo", map[string]any{"historyId": c}, "tok"); code != 400 {
+			t.Errorf("history id %q: %d", c, code)
+		}
+	}
+	rec := strings.Replace(h[1].Original, `"op":"delete"`, `"op":"update","set":["name"],"after":{"id":{"i":"1"},"name":"zed"}`, 1)
+	rec = strings.Replace(strings.Split(rec, `},{"op":"delete"`)[0]+"}]}", `"before":{"id":{"i":"1"},"name":"ann"}`, `"before":{"id":{"i":"1"},"name":"old"}`, 1)
+	e.hist.Append("c1", store.HistoryEntry{SQL: "UPDATE t", Source: "gui", Original: rec, Database: h[0].Database})
+	h, _ = e.hist.List("c1", "UPDATE t", 1)
+	out = e.ok("POST", "/api/sessions/"+id+"/plan/undo", map[string]any{"historyId": h[0].ID})
+	if msg := fmt.Sprint(out); out["planId"] == "" || !strings.Contains(msg, "has changed since the commit (name)") {
+		t.Errorf("%s", msg)
+	}
+}
+
+// The list is what the page shows; the logged rows can be large and stay out of it.
+func TestHistoryListLeavesRowsOut(t *testing.T) {
+	e := newEnv(t, "")
+	e.hist.Append("c1", store.HistoryEntry{SQL: "DELETE", Source: "gui", Original: "{secret}"})
+	res := e.raw("GET", "/api/history?conn=c1", nil, map[string]string{"Authorization": "Bearer tok"})
+	defer res.Body.Close()
+	if body, _ := io.ReadAll(res.Body); strings.Contains(string(body), "secret") || !strings.Contains(string(body), "DELETE") {
+		t.Errorf("%s", body)
 	}
 }

@@ -73,7 +73,7 @@ func (b *builder) where(key []KeyVal) {
 	}
 }
 
-func planOne(d Dialect, c Change) (Statement, error) {
+func planOne(d Dialect, c Change) (st Statement, err error) {
 	b := &builder{d: d}
 	tbl := d.QualifiedName(c.ObjRef)
 	switch c.Kind {
@@ -99,7 +99,20 @@ func planOne(d Dialect, c Change) (Statement, error) {
 			for i, kv := range cols {
 				names[i] = d.Quote(kv.Col)
 			}
-			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ") VALUES (")
+			override := ""
+			if c.KeepIdentity {
+				switch d.Name {
+				case "postgres":
+					override = " OVERRIDING SYSTEM VALUE"
+				case "mssql": // one statement text, so all of it runs on one connection
+					b.raw("SET IDENTITY_INSERT " + tbl + " ON; ")
+					defer func() {
+						st.Text += "; SET IDENTITY_INSERT " + tbl + " OFF"
+						st.Display += "; SET IDENTITY_INSERT " + tbl + " OFF"
+					}()
+				}
+			}
+			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES (")
 			for i, kv := range cols {
 				if i > 0 {
 					b.raw(", ")

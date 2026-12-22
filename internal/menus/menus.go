@@ -131,6 +131,7 @@ var SidebarHistory = []Item{
 	{Label: "Run in a new tab", Action: "open_new_tab"},
 	{Label: "Add to saved queries…", Action: "add_to_queries"},
 	{Label: "Copy", Action: "copy"},
+	{Label: "Undo this commit…", Action: "undo_commit"},
 	{Label: "Clear all…", Action: "clear_all"},
 }
 

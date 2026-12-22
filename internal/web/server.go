@@ -462,6 +462,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("DELETE "+sp+"/results/{rid}", s.api(s.withSession(s.dropResult)))
 	m.HandleFunc("POST "+sp+"/plan", s.api(s.withSession(s.plan)))
 	m.HandleFunc("POST "+sp+"/plan/admin", s.api(s.withSession(s.planAdmin)))
+	m.HandleFunc("POST "+sp+"/plan/undo", s.api(s.withSession(s.planUndo)))
 	m.HandleFunc("POST "+sp+"/apply", s.api(s.withSession(s.apply)))
 	m.HandleFunc("POST "+sp+"/export", s.api(s.withSession(s.export)))
 	m.HandleFunc("POST "+sp+"/import/preview", s.api(s.withSession(s.importPreview)))

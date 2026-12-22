@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -305,13 +306,14 @@ func (w *Workspace) log(sql string, dur time.Duration, err error) {
 // record writes an executed statement to the console and, when it changed something or came from
 // the user, to the per-connection history.
 func (w *Workspace) record(sql, source string, dur time.Duration, err error) {
-	w.recordOrig(sql, source, dur, err, "")
+	w.recordCommit(sql, source, dur, err, "", "")
 }
 
-func (w *Workspace) recordOrig(sql, source string, dur time.Duration, err error, original string) {
+// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit.
+func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err error, original, commit string) {
 	w.log(sql, dur, err)
 	if err == nil && strings.TrimSpace(sql) != "" {
-		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original})
+		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit})
 		w.sb.hist = nil // reload lazily
 	}
 }
@@ -394,7 +396,11 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 			rows := commitlog.Before(context.Background(), sess, changes, db.InTx(sess, sess != w.sess))
 			start := time.Now()
 			err := sess.Apply(context.Background(), stmts)
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: time.Since(start), then: then, atomic: atomic, original: rows.String()}}
+			dur := time.Since(start)
+			if err == nil {
+				rows.After(context.Background(), sess)
+			}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic, original: rows.String()}}
 		}
 	})
 }
@@ -547,12 +553,16 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 	switch m := msg.(type) {
 	case applyDoneMsg:
 		w.applying = false
+		commit := ""
+		if m.original != "" {
+			commit = fmt.Sprintf("%012x", rand.Uint64()&(1<<48-1))
+		}
 		for i, s := range m.stmts {
 			orig := ""
 			if i == 0 {
 				orig = m.original
 			}
-			w.recordOrig(s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig)
+			w.recordCommit(s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
 		}
 		if m.err != nil {
 			title := "Statement failed (nothing was committed)"

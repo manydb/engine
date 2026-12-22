@@ -26,8 +26,10 @@ type HistoryEntry struct {
 	Database string        `json:"db,omitempty"`
 	SQL      string        `json:"sql"`
 	Duration time.Duration `json:"dur,omitempty"`
-	Source   string        `json:"src"`            // "editor" | "gui"
-	Original string        `json:"orig,omitempty"` // the rows before a commit when log_original_values is on: commitlog.Record as JSON (a CSV in entries of older versions)
+	Source   string        `json:"src"` // "editor" | "gui"
+	// Commit is shared by the statements of one commit whose rows were logged; the first of them holds Original.
+	Commit   string `json:"commit,omitempty"`
+	Original string `json:"orig,omitempty"` // the rows before a commit when log_original_values is on: commitlog.Record as JSON (a CSV in entries of older versions)
 }
 
 // History is one JSONL file per connection, kept to the newest maxEntries.
@@ -315,6 +317,31 @@ func (h *History) List(conn, search string, limit int) ([]HistoryEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// CommitOf returns the entry that holds the logged rows of the commit that entry id belongs to: itself, or the first
+// statement of the same commit. An entry without logged rows comes back as it is.
+func (h *History) CommitOf(conn, id string) (HistoryEntry, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	all, err := h.readAll(conn)
+	if err != nil {
+		return HistoryEntry{}, err
+	}
+	for _, e := range all {
+		if e.ID != id {
+			continue
+		}
+		if e.Original == "" && e.Commit != "" {
+			for _, o := range all {
+				if o.Commit == e.Commit && o.Original != "" {
+					return o, nil
+				}
+			}
+		}
+		return e, nil
+	}
+	return HistoryEntry{}, errors.New("this history entry no longer exists")
 }
 
 func (h *History) rewrite(conn string, keep func(HistoryEntry) bool) error {
