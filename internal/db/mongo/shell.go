@@ -12,7 +12,6 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/token"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mdb "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -132,52 +131,6 @@ func (sh *shell) eval(src string) (_ *finished, err error) {
 	return &f, nil
 }
 
-// valueHelpers are the only functions shell-syntax documents may call (Date and RegExp also with new).
-var valueHelpers = map[string]bool{"ObjectId": true, "ISODate": true, "NumberLong": true, "NumberInt": true, "NumberDecimal": true,
-	"Date": true, "RegExp": true, "UUID": true, "BinData": true, "Timestamp": true, "MinKey": true, "MaxKey": true}
-
-// plainValue reports whether e is literal data: literals, object/array literals and value-helper calls.
-// Anything else (identifiers, member access, templates, functions, assignments...) is rejected.
-func plainValue(e ast.Expression) bool {
-	switch x := e.(type) {
-	case nil: // array hole
-		return true
-	case *ast.StringLiteral, *ast.NumberLiteral, *ast.BooleanLiteral, *ast.NullLiteral, *ast.RegExpLiteral:
-		return true
-	case *ast.UnaryExpression:
-		return !x.Postfix && (x.Operator == token.MINUS || x.Operator == token.PLUS) && plainValue(x.Operand)
-	case *ast.ArrayLiteral:
-		return allPlain(x.Value)
-	case *ast.ObjectLiteral:
-		for _, p := range x.Value {
-			k, ok := p.(*ast.PropertyKeyed)
-			if !ok || k.Computed || k.Kind != ast.PropertyKindValue || !plainValue(k.Value) {
-				return false
-			}
-		}
-		return true
-	case *ast.CallExpression:
-		return helperCall(x.Callee, x.ArgumentList)
-	case *ast.NewExpression:
-		return helperCall(x.Callee, x.ArgumentList)
-	}
-	return false
-}
-
-func allPlain(es []ast.Expression) bool {
-	for _, e := range es {
-		if !plainValue(e) {
-			return false
-		}
-	}
-	return true
-}
-
-func helperCall(callee ast.Expression, args []ast.Expression) bool {
-	id, ok := callee.(*ast.Identifier)
-	return ok && valueHelpers[id.Name.String()] && allPlain(args)
-}
-
 var errNotPlain = errors.New("not a plain document: only values and BSON helpers like ObjectId() are allowed here")
 
 // parseDoc reads a document written as extended JSON or in shell syntax ({status: 'paid', _id: ObjectId('...')}).
@@ -199,7 +152,7 @@ func parseDoc(text string) (bson.D, error) {
 		return nil, errNotPlain
 	}
 	st, ok := prg.Body[0].(*ast.ExpressionStatement)
-	if !ok || !plainValue(st.Expression) {
+	if !ok || !db.MongoPlainValue(st.Expression) {
 		return nil, errNotPlain
 	}
 	if _, ok := st.Expression.(*ast.ObjectLiteral); !ok {
