@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 type explainMsg struct {
@@ -17,6 +18,9 @@ type explainMsg struct {
 	res  *db.Result
 	err  error
 	took time.Duration
+
+	suggest    []tools.IndexSuggestion
+	suggestErr error
 }
 
 // explain runs the plan-only EXPLAIN of the selection or current statement and shows it as a tree.
@@ -33,11 +37,17 @@ func (t *queryTab) explain() tea.Cmd {
 	if q == "" {
 		return t.ws.a.say("explain is not available for %s", t.ws.conn.Driver)
 	}
-	sess := t.sess()
-	return t.ws.async(t.id, func(ctx context.Context, _ db.Session) tea.Msg {
+	sess, driver := t.sess(), t.ws.conn.Driver
+	return t.ws.async(t.id, func(ctx context.Context, pool db.Session) tea.Msg {
 		start := time.Now()
 		res, err := sess.Exec(ctx, q, 0)
-		return explainMsg{stmt: q, res: res, err: err, took: time.Since(start)}
+		m := explainMsg{stmt: q, res: res, err: err, took: time.Since(start)}
+		if err == nil { // on the pool, not on a pinned connection: a statement that fails there would break an open transaction
+			ctx, cancel := context.WithTimeout(ctx, tools.SuggestTimeout)
+			defer cancel()
+			m.suggest, m.suggestErr = tools.SuggestIndexes(ctx, pool, driver, text, res)
+		}
+		return m
 	})
 }
 
@@ -61,6 +71,28 @@ func (t *queryTab) showExplain(m explainMsg) tea.Cmd {
 		}
 		lines = append(lines, l)
 	}
-	t.ws.a.push(&textViewDlg{title: "Explain", lines: lines})
+	dlg := &textViewDlg{title: "Explain"}
+	if tools.SuggestsIndexes(t.ws.conn.Driver) {
+		lines = append(lines, "", "Index suggestions")
+		switch {
+		case m.suggestErr != nil:
+			lines = append(lines, "could not be checked: "+m.suggestErr.Error())
+		case len(m.suggest) == 0:
+			lines = append(lines, "none: "+tools.NoSuggestion)
+		}
+		for _, s := range m.suggest {
+			lines = append(lines, "", s.Reason, "  "+s.SQL)
+		}
+		if len(m.suggest) > 0 {
+			sql := tools.SuggestionScript(m.suggest)
+			lines = append(lines, "", tools.IndexNote(t.ws.conn.Driver))
+			dlg.actions = []viewAction{ // never run from here: it opens as text, or is copied
+				{Key: "c", Label: "c: copy CREATE INDEX", Do: func() tea.Cmd { return t.ws.a.copyText(sql, "CREATE INDEX") }},
+				{Key: "o", Label: "o: open in an editor tab", Do: func() tea.Cmd { return t.ws.newQueryTab(sql) }},
+			}
+		}
+	}
+	dlg.lines = lines
+	t.ws.a.push(dlg)
 	return nil
 }
