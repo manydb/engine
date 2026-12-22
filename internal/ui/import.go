@@ -63,7 +63,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	var cols []string // the preview validate read
 	var rows [][]string
 	f.onSubmit = func(v map[string]string) tea.Cmd {
-		path, o, cols, rows := strings.TrimSpace(v["path"]), opts(v), cols, rows
+		path, o, cols, rows := homePath(strings.TrimSpace(v["path"])), opts(v), cols, rows
 		if o.Source == "sql" {
 			return w.startImport(path, o)
 		}
@@ -88,7 +88,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	}
 	f.validate = func(v map[string]string) error {
 		w.lastImport = v
-		path := strings.TrimSpace(v["path"])
+		path := homePath(strings.TrimSpace(v["path"]))
 		if st, err := os.Stat(path); err != nil || st.IsDir() {
 			return fmt.Errorf("cannot read that file")
 		}
@@ -106,6 +106,9 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second) // IO-7; runs on the UI loop, so kept short (shortcut: move the preview into a job if 5 s is not enough)
 		defer pcancel()
 		cols, rows, err = importer.PreviewContext(pctx, file, opts(v), 100) // a file the importer cannot read keeps the form open
+		if err == nil && len(rows) == 0 && v["create"] != "true" {
+			err = fmt.Errorf("the file has column names but no rows")
+		}
 		return err
 	}
 	f.onChange = func(key string, v map[string]string) { // pick the format from the file extension
@@ -114,7 +117,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		}
 		for _, fl := range f.fields {
 			if fl.Key == "source" {
-				switch strings.ToLower(filepath.Ext(v["path"])) {
+				switch strings.ToLower(filepath.Ext(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v["path"])), ".gz"))) {
 				case ".json":
 					fl.Value = "json"
 				case ".sql":
@@ -150,6 +153,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		fields = append(fields, formField{Kind: fLabel, Value: fit(strings.Join(r, " | "), 60)})
 	}
 	fields = append(fields, formField{Kind: fHeading, Value: "Column mapping: file column → " + o.Table.Name})
+	var alone []string // file columns without a table column of that name
 	for i, c := range fileCols {
 		def := skip
 		for _, tc := range tableCols {
@@ -157,7 +161,13 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 				def = tc
 			}
 		}
+		if def == skip {
+			alone = append(alone, c)
+		}
 		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: append([]string{skip}, tableCols...), Value: def})
+	}
+	if len(alone) > 0 {
+		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(alone, ", "), 76)})
 	}
 	f := newForm("Import "+filepath.Base(path), fields, func(v map[string]string) tea.Cmd {
 		o.Mapping = map[string]string{}
@@ -186,6 +196,9 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 			}
 			from[strings.ToLower(t)] = c
 		}
+		if len(from) == 0 {
+			return fmt.Errorf("every file column is skipped: pick a table column for at least one")
+		}
 		return nil
 	}
 	w.a.push(f)
@@ -194,7 +207,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 
 func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	// importing writes to the table, so it goes through safe mode like any other write
-	gate := []db.Statement{{Text: "IMPORT " + path + " INTO " + o.Table.Name}}
+	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
 	return w.gate(gate, func() tea.Cmd {
 		var rows int64
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
@@ -205,11 +218,12 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 			defer f.Close()
 			return importer.Run(ctx, sess, f, o, func(p importer.Progress) {
 				rows = p.Rows
-				report(func() tea.Cmd { return w.a.say("importing… %d rows in %d batches", p.Rows, p.Batches) })
+				unit := map[bool]string{false: "rows", true: "statements"}[o.Source == "sql"]
+				report(func() tea.Cmd { return w.a.say("importing… %d %s in %d batches", p.Rows, unit, p.Batches) })
 			})
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
-			if o.CreateTable {
+			if o.CreateTable || o.Source == "sql" {
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
 			}
@@ -217,6 +231,9 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 				if tt, ok := t.(*tableTab); ok && tt.ref == o.Table {
 					cmds = append(cmds, tt.load())
 				}
+			}
+			if o.Source == "sql" { // the file names its own tables
+				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path), tea.Batch(cmds...)
 			}
 			return fmt.Sprintf("processed %d rows into %s", rows, o.Table.Name), tea.Batch(cmds...)
 		})

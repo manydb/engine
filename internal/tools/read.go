@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -10,6 +11,15 @@ import (
 
 // ReadTables reads every table of a schema as the structure the planners work on.
 func ReadTables(ctx context.Context, sess db.Session, schema string, progress func(done, total int)) ([]db.TableDef, error) {
+	if sess.Caps().Schemas { // an unknown schema lists no tables, which would plan a DROP for every one on the other side
+		known, err := sess.Schemas(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(known, schema) {
+			return nil, fmt.Errorf("schema %q does not exist", schema)
+		}
+	}
 	objs, err := sess.Objects(ctx, schema)
 	if err != nil {
 		return nil, err

@@ -60,9 +60,17 @@ type importReq struct {
 // must come first, because the file is consumed as it arrives. With spool the file goes to a
 // temp file (the import runs after the request ends); without it the reader is the part itself.
 // pre (may be nil) vets the options before any of the file is read, so a refused import stores nothing.
+//
+// A file that is refused is still received to its end: the server closes a connection it did not read, and a browser
+// that is still sending then reports a broken connection in place of the answer.
 func importInput(r *http.Request, spool bool, charge func(n int64) (release func(), err error), pre func(importReq) error) (req importReq, in io.Reader, cleanup func(), err error) {
 	cleanup = func() {}
 	r.Body = stallReader{r.Body, http.NewResponseController(rw(r))}
+	defer func() {
+		if err != nil {
+			drain(r)
+		}
+	}()
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "multipart/form-data" {
 		if err = decode(r, &req); err != nil {
 			return
@@ -139,6 +147,9 @@ func importInput(r *http.Request, spool bool, charge func(n int64) (release func
 	}
 }
 
+// drain reads what is left of an upload, up to its limit.
+func drain(r *http.Request) { io.Copy(io.Discard, io.LimitReader(r.Body, maxUpload)) }
+
 func (s *Server) importOpts(req importReq) (importer.Options, error) {
 	switch req.Source {
 	case "csv", "json", "sql", "parquet":
@@ -175,6 +186,7 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer cleanup()
+	defer drain(r) // the preview needs only the start of the file
 	o, err := s.importOpts(req)
 	if err != nil {
 		return nil, err

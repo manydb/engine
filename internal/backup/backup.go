@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,6 +258,16 @@ func ToolFor(driver string, restore bool) Tool {
 	return ToolForConn(config.Connection{Driver: driver}, restore)
 }
 
+// psqlTool is what a plain-SQL restore on PostgreSQL runs.
+func psqlTool(cn config.Connection) Tool {
+	if p := cn.Tools["psql"]; p != "" {
+		_, err := os.Stat(p)
+		return Tool{Name: "psql", Path: p, Found: err == nil}
+	}
+	p, err := exec.LookPath("psql")
+	return Tool{Name: "psql", Path: p, Found: err == nil}
+}
+
 // ToolForConn is ToolFor honouring the connection's `tools` overrides (a path used instead of the PATH lookup).
 func ToolForConn(cn config.Connection, restore bool) Tool {
 	c := candidates(cn.Driver, restore)
@@ -447,8 +458,10 @@ func Plan(o Options, restore bool) (*exec.Cmd, error) {
 		return nil, err
 	}
 	o.File = OutputPath(o)
-	if restore && o.Conn.Driver == config.Postgres && o.Format != "custom" && pgRestoreTool(o.File, "") == "pg_restore" {
-		o.Format = "custom" // a .dump / .tar archive or a directory: psql cannot read it
+	if restore {
+		if o, err = byFile(o); err != nil {
+			return nil, err
+		}
 	}
 	if restore && o.Conn.Driver == config.Postgres && o.Format != "custom" { // plain SQL goes to psql, which takes few of pg_restore's flags
 		if err := checkPsqlExtra(extra); err != nil {
@@ -483,6 +496,77 @@ func Plan(o Options, restore bool) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// byFile settles the format and gzip of a restore: the file itself says what it is, whatever its name and the ticks say.
+func byFile(o Options) (Options, error) {
+	if o.Conn.Driver == config.ClickHouse { // a name on the server's disk
+		return o, nil
+	}
+	archive, gz, err := sniff(o.File)
+	if err != nil {
+		return o, err
+	}
+	if o.Conn.Driver != config.Mongo { // shortcut: mongorestore is told what the tick says
+		o.Gzip = gz
+	}
+	if o.Conn.Driver == config.Postgres && o.Format != "custom" && (archive || pgRestoreTool(o.File, "") == "pg_restore") {
+		o.Format = "custom" // a .dump / .tar archive or a directory: psql cannot read it
+	}
+	return o, nil
+}
+
+// ToolForPlan is the program Plan runs for o: a PostgreSQL restore takes psql or pg_restore, by the file.
+// The error is about the file.
+func ToolForPlan(o Options, restore bool) (Tool, error) {
+	if restore {
+		o, err := byFile(o)
+		if err != nil {
+			return Tool{}, err
+		}
+		if o.Conn.Driver == config.Postgres && o.Format != "custom" {
+			return psqlTool(o.Conn), nil
+		}
+	}
+	return ToolForConn(o.Conn, restore), nil
+}
+
+// Ended is the error of a run in words that say what it left behind. err is what Run returned for cmd.
+func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	left := "no file was written"
+	if restore {
+		left = "what it restored before that stays in the database"
+		if slices.Contains(cmd.Args, "--single-transaction") || slices.Contains(cmd.Args, "-1") {
+			left = "it ran in one transaction, so nothing was restored"
+		}
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("stopped (%s)", left)
+	}
+	return fmt.Errorf("%w (%s)", err, left)
+}
+
+// sniff looks at the first bytes of a file to restore: a pg_dump archive, or gzip. An empty file is refused, because
+// the tools report success for it. A folder, or a file that cannot be read here, is left to the tool.
+func sniff(file string) (archive, gz bool, err error) {
+	st, err := os.Stat(file)
+	if err != nil || !st.Mode().IsRegular() {
+		return false, false, nil
+	}
+	if st.Size() == 0 {
+		return false, false, fmt.Errorf("%s is empty: there is nothing to restore", filepath.Base(file))
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return false, false, err
+	}
+	defer f.Close()
+	head := make([]byte, 5)
+	n, _ := io.ReadFull(f, head)
+	return string(head[:n]) == "PGDMP", n > 1 && head[0] == 0x1f && head[1] == 0x8b, nil
+}
+
 func plan(o Options, restore bool) (*exec.Cmd, error) {
 	if restore && o.NewDatabase != "" {
 		o.Database = o.NewDatabase
@@ -498,6 +582,9 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		return nil, errors.New("data-only and schema-only exclude each other")
 	}
 	tool := ToolForConn(c, restore)
+	if restore && c.Driver == config.Postgres && o.Format != "custom" { // Plan has settled the format
+		tool = psqlTool(c)
+	}
 	if tool.Name == "" {
 		return nil, fmt.Errorf("backup is not supported for %s", c.Driver)
 	}
@@ -535,18 +622,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			conn = append(conn, "-d", "dbname='"+strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(d)+"'") // pg_restore without -d prints the script instead of restoring
 			return plain(o, env, tool.Path, append(append(conn, scope...), o.File)...), nil
 		}
-		psql := c.Tools["psql"]
-		if psql == "" {
-			var err error
-			if psql, err = exec.LookPath("psql"); err != nil {
-				return nil, errors.New("psql not found on PATH")
-			}
-		}
 		args := []string{"-h", c.Host, "-p", o.port(), "-U", c.User, "-v", "ON_ERROR_STOP=1"}
 		if o.Gzip {
-			return load(plain(o, env, psql, args...), o.File, true), nil
+			return load(plain(o, env, tool.Path, args...), o.File, true), nil
 		}
-		return plain(o, env, psql, append(args, "-f", o.File)...), nil
+		return plain(o, env, tool.Path, append(args, "-f", o.File)...), nil
 	case config.MySQL, config.MariaDB:
 		env := []string{"MYSQL_PWD=" + c.Password}
 		args := []string{"-h", c.Host, "-P", o.port(), "-u", c.User}

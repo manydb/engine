@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -465,5 +466,64 @@ func TestPlanMariaDBSSL(t *testing.T) {
 	os.Remove(filepath.Join(dir, "mariadb-dump"))
 	if got := args("mariadb", "require", false); got != "--ssl-mode=REQUIRED"+files {
 		t.Errorf("MariaDB with MySQL's mysqldump: %q", got)
+	}
+}
+
+func TestRestoreGoesByTheFile(t *testing.T) {
+	fakeTools(t, "psql", "pg_restore")
+	dir := t.TempDir()
+	file := func(name, text string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	pg := config.Connection{Driver: "postgres", Host: "h", User: "u", Database: "d"}
+	for _, c := range []struct{ name, text, tool, show string }{
+		{"a.sql", "select 1;", "psql", "-f "},
+		{"b.sql", "PGDMP\x01\x0e", "pg_restore", "b.sql"},     // an archive under a .sql name
+		{"c.sql", "\x1f\x8b\x08\x00\x00", "psql", "< " + dir}, // gzip, the tick left off
+	} {
+		o := Options{Conn: pg, File: file(c.name, c.text)}
+		cmd, err := Plan(o, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool, err := ToolForPlan(o, true)
+		if err != nil || tool.Name != c.tool || filepath.Base(cmd.Args[0]) != c.tool || !strings.Contains(Display(cmd), c.show) {
+			t.Errorf("%s: %v %v %s", c.name, tool, err, Display(cmd))
+		}
+	}
+	if _, err := Plan(Options{Conn: pg, File: file("empty.sql", "")}, true); err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Errorf("an empty file: %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if tool, _ := ToolForPlan(Options{Conn: pg, File: filepath.Join(dir, "a.sql")}, true); tool.Found || tool.Name != "psql" {
+		t.Errorf("the missing tool is %+v", tool)
+	}
+}
+
+func TestEndedSaysWhatIsLeft(t *testing.T) {
+	boom, bg := errors.New("exit status 3"), context.Background()
+	gone, cancel := context.WithCancel(bg)
+	cancel()
+	for _, c := range []struct {
+		ctx     context.Context
+		args    []string
+		restore bool
+		want    string
+	}{
+		{bg, nil, false, "exit status 3 (no file was written)"},
+		{gone, nil, false, "stopped (no file was written)"},
+		{bg, nil, true, "exit status 3 (what it restored before that stays in the database)"},
+		{bg, []string{"--single-transaction"}, true, "exit status 3 (it ran in one transaction, so nothing was restored)"},
+	} {
+		if err := Ended(c.ctx, exec.Command("x", c.args...), c.restore, boom); err.Error() != c.want {
+			t.Errorf("%q, want %q", err, c.want)
+		}
+	}
+	if Ended(bg, exec.Command("x"), true, nil) != nil {
+		t.Error("a finished run has no error")
 	}
 }

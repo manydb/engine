@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,5 +73,19 @@ func TestM15FinishSignalsOnlyWhenBlurred(t *testing.T) {
 	h.a.Update(tea.FocusMsg{})
 	if h.a.finishSignal("x") != nil {
 		t.Error("focused again: no signal")
+	}
+}
+
+func TestAStoppedJobSaysWhatStays(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	h.pump(w.job("import a.csv", func(context.Context, db.Session, func(func() tea.Cmd)) error {
+		w.jobCancel()
+		return errors.New("stopped (rolled back, no rows were imported)")
+	}, nil))
+	h.want("import a.csv: stopped (rolled back")
+	if s := w.jobs[0].status(""); s != "■ stopped (rolled back, no rows were imported)" {
+		t.Error(s)
 	}
 }

@@ -16,6 +16,7 @@ import (
 )
 
 type jobEntry struct {
+	left     string // a stopped job: "stopped (…)", what stays of it
 	id       int
 	kind     string // import | export | backup | restore | search | diff
 	title    string
@@ -100,7 +101,7 @@ func (e *jobEntry) status(spin string) string {
 		}
 		return s
 	case e.stopped:
-		return "■ stopped"
+		return "■ " + orDefault(e.left, "stopped")
 	case e.err != nil:
 		return "✗ " + strings.ReplaceAll(cleanReply(e.err.Error()), "\n", " ")
 	}

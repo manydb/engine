@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +118,43 @@ func TestM9ExportFileNamePattern(t *testing.T) {
 	}
 	if got := ws.expandPath("/tmp/{nope}/a.csv", "orders"); !strings.Contains(got, "/a.csv") {
 		t.Errorf("only the file name is expanded: %q", got)
+	}
+}
+
+// A pattern without {table} gives every table the same name: one file must not replace another.
+func TestExportOfSeveralTablesKeepsEveryFile(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.d.Cfg.Export.Filename = "dump"
+	dir := t.TempDir()
+	refs := []db.ObjRef{{Schema: "public", Name: "customers", Kind: db.KindTable}, {Schema: "public", Name: "orders", Kind: db.KindTable}}
+	h.pump(h.a.ws().exportTables(refs))
+	setField(t, h, "folder", dir)
+	h.press("enter")
+	h.want("exported 2 tables")
+	for _, n := range []string{"dump.csv", "dump-2.csv"} {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestExportToAPlaceThatCannotBeWritten(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	dir := t.TempDir()
+	h.prefix("E")
+	setField(t, h, "path", dir)
+	h.press("enter")
+	h.want("is a folder")
+	h.press("esc")
+	if err := writeAtomic(filepath.Join(dir, "none", "a.csv"), nil); err == nil || strings.Contains(err.Error(), ".manydb-") || !strings.Contains(err.Error(), "cannot write to the folder") {
+		t.Errorf("%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := someWritten(ctx, errors.New("x"), 1, 3); err.Error() != "stopped (1 of 3 files were written)" {
+		t.Error(err)
 	}
 }

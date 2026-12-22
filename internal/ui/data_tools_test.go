@@ -94,6 +94,15 @@ func TestM5Diffs(t *testing.T) {
 	h.want("nothing to change")
 }
 
+func TestSchemaDiffRefusesAnUnknownSchema(t *testing.T) { // it lists no tables: the diff would drop every one
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("schema_diff")
+	setField(t, h, "to", "ap")
+	h.press("enter")
+	h.want(`schema "ap" does not exist`)
+}
+
 func TestCheckExpr(t *testing.T) {
 	for _, ok := range []string{"now()", "coalesce(a, 'it''s')"} {
 		if err := checkExpr(ok); err != nil {

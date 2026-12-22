@@ -7,7 +7,6 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/tools"
 	"net/http"
-	"slices"
 	"time"
 )
 
@@ -91,15 +90,6 @@ func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (fro
 		return nil, nil, bad("pick two different schemas to compare")
 	}
 	read := func(se db.Session, schema string) ([]db.TableDef, error) {
-		if se.Caps().Schemas { // an unknown schema lists no tables, which would plan a DROP for every one on the other side
-			known, err := se.Schemas(r.Context())
-			if err != nil {
-				return nil, bad("%v", err)
-			}
-			if !slices.Contains(known, schema) {
-				return nil, bad("schema %q does not exist", schema)
-			}
-		}
 		ctx, cancel := ss.ctx(r)
 		defer cancel()
 		defs, err := tools.ReadTables(ctx, se, schema, nil)

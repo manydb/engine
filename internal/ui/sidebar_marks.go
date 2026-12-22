@@ -160,17 +160,24 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	}
 	fields = append(fields, formField{Key: "folder", Label: "Folder", Kind: fText, Value: "."})
 	f := newForm("Export "+plural(len(refs), "table")+": one file each", fields, func(v map[string]string) tea.Cmd {
-		folder := strings.TrimSpace(v["folder"])
+		folder := homePath(strings.TrimSpace(v["folder"]))
 		fm := export.Format(v["format"])
 		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Dialect, Structure: v["structure"] == "true" && fm == "sql"}
 		ext := export.Ext(base)
-		paths := make([]string, len(refs))
+		paths, taken := make([]string, len(refs)), map[string]bool{}
 		for i, r := range refs {
 			name := r.Name
 			if r.Schema != "" && w.caps.Schemas {
 				name = r.Schema + "." + r.Name
 			}
-			paths[i] = filepath.Join(folder, w.exportName(name, ext))
+			path := filepath.Join(folder, w.exportName(name, ext))
+			// a pattern without {table}, or names that differ only in case: one file must not replace another
+			for n := 1; paths[i] == "" || taken[strings.ToLower(paths[i])]; n++ {
+				if paths[i] = path; n > 1 {
+					paths[i] = numberedPath(path, n)
+				}
+			}
+			taken[strings.ToLower(paths[i])] = true
 		}
 		run := func() tea.Cmd {
 			if err := os.MkdirAll(folder, 0o755); err != nil {
@@ -183,13 +190,13 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 					if o.Structure {
 						ddl, err := sess.DDL(ctx, r)
 						if err != nil {
-							return err
+							return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 						}
 						o.DDL = ddl
 					}
 					err := writeAtomic(paths[i], func(out io.Writer) error { return export.Table(ctx, sess, r, db.FilterSet{}, o, out, nil) })
 					if err != nil {
-						return fmt.Errorf("%s: %w", r.Name, err)
+						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 					}
 					n := i + 1
 					report(func() tea.Cmd { return w.a.say("exported %d of %d tables…", n, len(refs)) })
