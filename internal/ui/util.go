@@ -30,6 +30,25 @@ func fit(s string, w int) string {
 	return s + strings.Repeat(" ", max(0, w-n))
 }
 
+// cutMiddle shortens s to w cells by leaving out some of its middle: long names of
+// one schema often start alike, and the end tells them apart.
+func cutMiddle(s string, w int) string {
+	n := width(s)
+	if n <= w || w < 3 {
+		return ansi.Truncate(s, max(0, w), "…")
+	}
+	end := (w - 1) * 3 / 5
+	return ansi.Truncate(s, w-1-end, "") + "…" + ansi.TruncateLeft(s, n-end, "")
+}
+
+// cutLabel is for lists: a name is cut in its middle, a text (it has spaces) at its end.
+func cutLabel(s string, w int) string {
+	if strings.Contains(s, " ") {
+		return ansi.Truncate(s, w, "…")
+	}
+	return cutMiddle(s, w)
+}
+
 // splice draws over on top of line, w cells wide from cell x on. A wide character cut at either edge leaves a blank,
 // so over and what follows it stay in their columns.
 func splice(line, over string, x, w int) string {

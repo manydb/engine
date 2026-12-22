@@ -265,3 +265,25 @@ func TestSmallTerminals(t *testing.T) {
 		}
 	}
 }
+
+// An error or a message taller than the results says so, and Enter shows all of it; it breaks between words.
+func TestTallResultTextIsReadable(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.size(80, 24)
+	h.prefix("e")
+	h.typeText("select 1")
+	h.prefix("enter")
+	rv := h.queryTab().curResult()
+	rv.isErr, rv.hasRows, rv.grid = true, false, nil
+	rv.msg = "update or delete on table customers violates a foreign key constraint of orders (SQLSTATE 23503)\nDETAIL: still referenced" + strings.Repeat("\nWHERE: line", 8) + "\nHINT: remove the orders first"
+	h.want("violates")
+	h.want("more lines")
+	h.wantNot("remove the orders")
+	h.queryTab().focusResults = true
+	h.press("enter")
+	h.want("HINT: remove the orders first")
+	h.press("esc")
+	rv.msg = "short"
+	h.wantNot("more lines")
+}

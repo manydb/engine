@@ -706,13 +706,13 @@ func (t *builderTab) sqlBar(th Theme, W int) string {
 func (t *builderTab) sqlView(th Theme, W int) []string {
 	var out []string
 	if t.err != "" {
-		for _, l := range wrapText(t.err, W-4) {
+		for _, l := range wordWrap(t.err, W-4) {
 			out = append(out, "  "+th.Dim.Render(l))
 		}
 		return out
 	}
 	for _, w := range t.warn {
-		for i, l := range wrapText(w, W-4) {
+		for i, l := range wordWrap(w, W-4) {
 			out = append(out, map[bool]string{true: th.Warn.Render("⚠ "), false: "  "}[i == 0]+th.Warn.Render(l))
 		}
 	}
@@ -721,6 +721,36 @@ func (t *builderTab) sqlView(th Theme, W int) []string {
 		out = append(out, "  "+highlight(th, lines[i], k))
 	}
 	return out
+}
+
+// fitCells marks the lists and shortens the longest buttons until the row has room for all its controls: one past the
+// edge would take keys unseen. Text fields keep 12 cells and use what is left.
+// shortcut: a button keeps 10 cells, so a pane under some 45 columns can still cut the last control.
+func fitCells(cells []bCell, W int) []bCell {
+	cells, ws, room := slices.Clone(cells), make([]int, len(cells)), W
+	for i, c := range cells {
+		if c.set != nil {
+			room -= 13
+			continue
+		}
+		ws[i] = width(c.text)
+		room -= ws[i] + 3 + 2*boolInt(c.menu)
+	}
+	for ; room < 0; room++ {
+		i := slices.Index(ws, slices.Max(ws))
+		if ws[i] <= 10 {
+			break
+		}
+		ws[i]--
+	}
+	for i := range cells {
+		if c := &cells[i]; c.set == nil {
+			if c.text = cutMiddle(c.text, ws[i]); c.menu {
+				c.text += " ▾"
+			}
+		}
+	}
+	return cells
 }
 
 func (t *builderTab) listView(th Theme, W, H int) []string {
@@ -747,11 +777,9 @@ func (t *builderTab) listView(th Theme, W, H int) []string {
 			mark = th.Accent.Render("▸") + " "
 		}
 		line, x := mark+th.Dim.Render(r.lead), 2+width(r.lead)
-		for ci, c := range r.cells {
+		cells := fitCells(r.cells, W-x)
+		for ci, c := range cells {
 			focused := active && i == t.row && ci == t.cell
-			if c.menu {
-				c.text += " ▾"
-			}
 			var s string
 			switch {
 			case c.set != nil:

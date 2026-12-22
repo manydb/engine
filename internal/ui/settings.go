@@ -418,7 +418,7 @@ func (s *settingsDlg) View(th Theme, maxW, maxH int) string {
 		doc = rows[s.sel].f.Doc
 	}
 	body = append(body, "")
-	for _, l := range wrapText(doc, cw)[:min(2, len(wrapText(doc, cw)))] {
+	for _, l := range wordWrap(doc, cw)[:min(2, len(wordWrap(doc, cw)))] {
 		body = append(body, th.Dim.Render(l))
 	}
 	if s.msg != "" {
@@ -426,7 +426,7 @@ func (s *settingsDlg) View(th Theme, maxW, maxH int) string {
 		if s.msgErr {
 			st = th.Err
 		}
-		for _, l := range wrapText(s.msg, cw) {
+		for _, l := range wordWrap(s.msg, cw) {
 			body = append(body, st.Render(l))
 		}
 	}
