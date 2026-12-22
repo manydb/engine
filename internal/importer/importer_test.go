@@ -661,3 +661,29 @@ func TestMySQLOnConflictNeedsKeyColumn(t *testing.T) { // IO-9
 		}
 	}
 }
+
+// #13: a DELIMITER holds across the chunks a file is read in, whatever the chunk size.
+func TestSQLImportKeepsDelimiterAcrossChunks(t *testing.T) {
+	old := sqlChunk
+	defer func() { sqlChunk = old }()
+	var want []string
+	sb := strings.Builder{}
+	sb.WriteString("insert into t values (0);\nDELIMITER $$\n")
+	want = append(want, "insert into t values (0)")
+	for i := range 6 {
+		p := fmt.Sprintf("CREATE PROCEDURE p%d() BEGIN SELECT 1; IF 1 THEN SELECT 2; END IF; END", i)
+		want = append(want, p)
+		sb.WriteString(p + "$$\n")
+	}
+	sb.WriteString("DELIMITER ;\ninsert into t values (1);\ninsert into t values (2);\n")
+	want = append(want, "insert into t values (1)", "insert into t values (2)")
+	for _, sqlChunk = range []int{1, 7, 16, 33, 100, 1 << 20} {
+		var got []string
+		if err := streamSQL(context.Background(), strings.NewReader(sb.String()), "mysql", func(s string) error { got = append(got, s); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("chunk %d: got %q", sqlChunk, got)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package db
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -19,14 +20,21 @@ var labelRe = regexp.MustCompile(`(?im)^\s*(?:--|#)\s*(?:name|label|tab)\s*:\s*(
 // ';' inside quotes, comments and (postgres) dollar quotes does not split. Redis splits on lines.
 // MySQL scripts may switch the terminator with DELIMITER lines, which are dropped.
 func Split(dialect, text string) []Stmt {
+	out, _ := SplitTerm(dialect, ";", text)
+	return out
+}
+
+// SplitTerm is Split for a text that starts with the terminator term in effect, which only a MySQL DELIMITER line
+// changes. terms[i] is the terminator in effect where statement i starts, so a file read in pieces can be split
+// from that statement on.
+func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	if dialect == "redis" {
-		return splitLines(text)
+		out = splitLines(text)
+		return out, slices.Repeat([]string{term}, len(out))
 	}
-	var out []Stmt
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
-	term := ";" // MySQL scripts switch it with DELIMITER so routine bodies can contain ';'
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
@@ -36,7 +44,7 @@ func Split(dialect, text string) []Stmt {
 			if m := labelRe.FindStringSubmatch(t); m != nil {
 				s.Label = m[1]
 			}
-			out = append(out, s)
+			out, terms = append(out, s), append(terms, term)
 		}
 	}
 	for i < n {
@@ -114,7 +122,7 @@ func Split(dialect, text string) []Stmt {
 			flush(i)
 			i = batchLine(dialect, text, i)
 			start = i
-		case strings.HasPrefix(text[i:], term) && !(dialect == "cql" && inCQLBatch(text[start:i])) && !bodyOpen(dialect, text[start:i]):
+		case strings.HasPrefix(text[i:], term) && !(dialect == "cql" && inCQLBatch(text[start:i])) && (term != ";" || !bodyOpen(dialect, text[start:i])):
 			flush(i)
 			i += len(term)
 			start = i
@@ -123,7 +131,7 @@ func Split(dialect, text string) []Stmt {
 		}
 	}
 	flush(n)
-	return out
+	return out, terms
 }
 
 func splitLines(text string) []Stmt {
@@ -255,7 +263,11 @@ func batchLine(dialect, text string, i int) int {
 //   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
 //     BODY runs to a line holding only /
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
+//   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
 func bodyOpen(dialect, seg string) bool {
+	if dialect == "mysql" {
+		return mysqlBodyOpen(seg)
+	}
 	if dialect != "sqlite" && dialect != "oracle" && dialect != "mssql" {
 		return false
 	}
@@ -302,4 +314,52 @@ func bodyOpen(dialect, seg string) bool {
 		}
 	}
 	return !began || depth > 0
+}
+
+// mysqlRoutineRe is a cheap test for the statements that may have a body, so a dump's INSERTs are not scanned twice.
+var mysqlRoutineRe = regexp.MustCompile(`(?is)^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*.*?\*/)*(?:CREATE|ALTER)\b.*\b(?:BEGIN|CASE)\b`)
+
+// mysqlBodyOpen counts BEGIN and CASE against their END; END IF, END LOOP, END WHILE, END REPEAT and MariaDB's END FOR
+// close blocks that are not counted.
+// shortcut: a body that is a bare IF or loop without BEGIN is still cut at its first ';' and needs DELIMITER.
+func mysqlBodyOpen(seg string) bool {
+	if !mysqlRoutineRe.MatchString(seg) {
+		return false
+	}
+	up := upper(scan("mysql", seg))
+	routine := false
+	for _, w := range up[1:min(len(up), 14)] { // CREATE OR REPLACE DEFINER = `u` @ `h` AGGREGATE FUNCTION
+		switch w {
+		case "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT":
+			routine = true
+		case "TABLE", "VIEW", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE":
+			return false
+		}
+		if routine {
+			break
+		}
+	}
+	if !routine {
+		return false
+	}
+	depth := 0
+	for i, w := range up {
+		switch w {
+		case "BEGIN":
+			depth++
+		case "CASE":
+			if up[i-1] != "END" { // END CASE was counted at its END
+				depth++
+			}
+		case "END":
+			if i+1 < len(up) {
+				switch up[i+1] {
+				case "IF", "LOOP", "WHILE", "REPEAT", "FOR":
+					continue
+				}
+			}
+			depth--
+		}
+	}
+	return depth > 0
 }

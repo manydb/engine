@@ -107,28 +107,28 @@ func TestFlowDocumentViews(t *testing.T) {
 
 func TestEditableDDLAndTriggerSQL(t *testing.T) {
 	fn := db.ObjRef{Schema: "public", Name: "f", Kind: db.KindFunction}
-	if got := editableDDL("postgres", fn, "CREATE OR REPLACE FUNCTION f() ..."); strings.Contains(got, "DROP") || !strings.Contains(got, "CREATE OR REPLACE FUNCTION f()") {
+	if got := db.EditableDDL("postgres", fn, "CREATE OR REPLACE FUNCTION f() ..."); strings.Contains(got, "DROP") || !strings.Contains(got, "CREATE OR REPLACE FUNCTION f()") {
 		t.Errorf("postgres functions replace in place: %q", got)
 	}
-	if got := editableDDL("mysql", db.ObjRef{Name: "f", Kind: db.KindFunction}, "CREATE DEFINER=`u`@`%` FUNCTION `f`() RETURNS int BEGIN RETURN 1; END"); !strings.Contains(got, "DELIMITER $$\nCREATE FUNCTION `f__manydb_new`() RETURNS int BEGIN RETURN 1; END$$\nDROP FUNCTION IF EXISTS `f`$$") || strings.Index(got, "DROP") < strings.Index(got, "CREATE") {
+	if got := db.EditableDDL("mysql", db.ObjRef{Name: "f", Kind: db.KindFunction}, "CREATE DEFINER=`u`@`%` FUNCTION `f`() RETURNS int BEGIN RETURN 1; END"); !strings.Contains(got, "DELIMITER $$\nCREATE FUNCTION `f__manydb_new`() RETURNS int BEGIN RETURN 1; END$$\nDROP FUNCTION IF EXISTS `f`$$") || strings.Index(got, "DROP") < strings.Index(got, "CREATE") {
 		t.Errorf("mysql routines are created under a new name first, then the old one dropped, with a DELIMITER: %q", got)
 	}
-	if got := editableDDL("mysql", db.ObjRef{Name: "v", Kind: db.KindView}, "CREATE ALGORITHM=UNDEFINED VIEW v AS select 1"); !strings.Contains(got, "CREATE OR REPLACE ALGORITHM") {
+	if got := db.EditableDDL("mysql", db.ObjRef{Name: "v", Kind: db.KindView}, "CREATE ALGORITHM=UNDEFINED VIEW v AS select 1"); !strings.Contains(got, "CREATE OR REPLACE ALGORITHM") {
 		t.Errorf("mysql views: %q", got)
 	}
-	if got := editableDDL("postgres", db.ObjRef{Schema: "s", Name: "m", Kind: db.KindMatView}, "CREATE MATERIALIZED VIEW m AS select 1"); !strings.Contains(got, `DROP MATERIALIZED VIEW IF EXISTS "s"."m";`) {
+	if got := db.EditableDDL("postgres", db.ObjRef{Schema: "s", Name: "m", Kind: db.KindMatView}, "CREATE MATERIALIZED VIEW m AS select 1"); !strings.Contains(got, `DROP MATERIALIZED VIEW IF EXISTS "s"."m";`) {
 		t.Errorf("matviews are dropped first: %q", got)
 	}
 	tr := db.Trigger{Name: "audit", Timing: "AFTER", Event: "INSERT", Statement: "FOR EACH ROW EXECUTE FUNCTION log()"}
-	pg := triggerSQL("postgres", db.ObjRef{Schema: "public", Name: "orders"}, tr)
+	pg := db.TriggerSQL("postgres", db.ObjRef{Schema: "public", Name: "orders"}, tr)
 	if !strings.HasPrefix(pg, `DROP TRIGGER IF EXISTS "audit" ON "public"."orders";`) || !strings.Contains(pg, `CREATE TRIGGER "audit" AFTER INSERT ON "public"."orders"`) || !strings.Contains(pg, "EXECUTE FUNCTION log();") {
 		t.Errorf("postgres trigger: %q", pg)
 	}
-	my := triggerSQL("mysql", db.ObjRef{Name: "orders"}, db.Trigger{Name: "a", Timing: "AFTER", Event: "INSERT", Statement: "SET @x = 1"})
+	my := db.TriggerSQL("mysql", db.ObjRef{Name: "orders"}, db.Trigger{Name: "a", Timing: "AFTER", Event: "INSERT", Statement: "SET @x = 1"})
 	if !strings.Contains(my, "DROP TRIGGER IF EXISTS `a`;") || !strings.Contains(my, "ON `orders` FOR EACH ROW\n  SET @x = 1;") {
 		t.Errorf("mysql trigger: %q", my)
 	}
-	if triggerSQL("redis", db.ObjRef{}, tr) != "" || newTriggerSQL("mongo", db.ObjRef{}) != "" {
+	if db.TriggerSQL("redis", db.ObjRef{}, tr) != "" || db.NewTriggerSQL("mongo", db.ObjRef{}) != "" {
 		t.Error("engines without triggers produce nothing")
 	}
 }

@@ -401,7 +401,7 @@ func refFrom(r *http.Request) db.ObjRef {
 	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind"))}
 }
 
-// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|script}?schema=&name=&kind=
+// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|definition|trigger|script}?schema=&name=&kind=
 func (s *Server) object(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
@@ -421,6 +421,27 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 	case "ddl":
 		t, err := sess.DDL(ctx, ref)
 		return map[string]string{"text": t}, err
+	case "definition": // the DDL as a script that replaces the object, for the editor
+		t, err := sess.DDL(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"text": db.EditableDDL(sess.Caps().Dialect, ref, t)}, nil
+	case "trigger": // the script that replaces the table's trigger ?trigger=, or that creates one when it is empty
+		dialect, name := sess.Caps().Dialect, r.URL.Query().Get("trigger")
+		if name == "" {
+			return map[string]string{"text": db.NewTriggerSQL(dialect, ref)}, nil
+		}
+		list, err := sess.Triggers(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range list {
+			if t.Name == name {
+				return map[string]string{"text": db.TriggerSQL(dialect, ref, t)}, nil
+			}
+		}
+		return nil, bad("no trigger %q on %s", name, ref.Name)
 	case "script":
 		t, err := sess.Script(ctx, db.ScriptKind(r.URL.Query().Get("script")), ref)
 		return map[string]string{"text": t}, err
@@ -611,6 +632,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	if len(stmts) == 0 {
 		return nil, 0, nil, run, bad("nothing to run")
 	}
+	stmts = db.FinishRoutineSwap(dialect, stmts) // as the terminal: the edit script of a MySQL routine ends under its own name
 	ed := ss.srv.o.Cfg.Editor
 	if req.Vars != nil || ed.QueryParams || req.ParamFormat != "" {
 		pf := db.ParamFormat(ed.ParamFormat)

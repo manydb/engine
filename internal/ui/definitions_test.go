@@ -21,7 +21,7 @@ func TestM11TriggerEditorMakesTheSameScript(t *testing.T) {
 	if got.Timing != "BEFORE" || got.Name != "audit" || got.Event != "INSERT" {
 		t.Fatalf("grid fields: %+v", got)
 	}
-	want := triggerSQL(h.a.ws().caps.Dialect, ref, got)
+	want := db.TriggerSQL(h.a.ws().caps.Dialect, ref, got)
 	n := len(h.a.ws().tabs)
 	d.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	if len(h.a.ws().tabs) != n+1 {
@@ -35,7 +35,7 @@ func TestM11TriggerEditorMakesTheSameScript(t *testing.T) {
 
 // P1-016: a multi-statement MySQL trigger body stays one CREATE statement.
 func TestTriggerSQLMultiStatementMySQL(t *testing.T) {
-	s := triggerSQL("mysql", db.ObjRef{Name: "t"}, db.Trigger{Name: "tr", Timing: "BEFORE", Event: "INSERT", Statement: "BEGIN SET @a = 1; SET @b = 2; END"})
+	s := db.TriggerSQL("mysql", db.ObjRef{Name: "t"}, db.Trigger{Name: "tr", Timing: "BEFORE", Event: "INSERT", Statement: "BEGIN SET @a = 1; SET @b = 2; END"})
 	var creates int
 	for _, st := range db.Split("mysql", s) {
 		if strings.HasPrefix(strings.TrimSpace(st.Text), "CREATE TRIGGER") {

@@ -89,8 +89,8 @@ func TestSharedKeyEditMatchesOnEveryValue(t *testing.T) {
 // drops the old routine, creates the same body under the original name and drops the temporary one.
 func TestFinishRoutineSwapRestoresTheName(t *testing.T) {
 	ref := db.ObjRef{Name: "f", Kind: db.KindFunction}
-	text := editableDDL("mysql", ref, "CREATE DEFINER=`u`@`%` FUNCTION `f`() RETURNS int BEGIN DECLARE x int; RETURN 1; END")
-	got := finishRoutineSwap("mysql", db.Split("mysql", text))
+	text := db.EditableDDL("mysql", ref, "CREATE DEFINER=`u`@`%` FUNCTION `f`() RETURNS int BEGIN DECLARE x int; RETURN 1; END")
+	got := db.FinishRoutineSwap("mysql", db.Split("mysql", text))
 	if len(got) != 4 {
 		t.Fatalf("want create tmp, drop f, create f, drop tmp: %+v", got)
 	}
@@ -99,13 +99,13 @@ func TestFinishRoutineSwapRestoresTheName(t *testing.T) {
 			t.Errorf("statement %d = %q, want ...%q", i, got[i].Text, want)
 		}
 	}
-	if again := finishRoutineSwap("mysql", got); len(again) != 4 {
+	if again := db.FinishRoutineSwap("mysql", got); len(again) != 4 {
 		t.Errorf("running an expanded script must not expand it twice: %d statements", len(again))
 	}
-	if pg := finishRoutineSwap("postgres", db.Split("mysql", text)); len(pg) != 2 {
+	if pg := db.FinishRoutineSwap("postgres", db.Split("mysql", text)); len(pg) != 2 {
 		t.Errorf("only MySQL routines are swapped: %d", len(pg))
 	}
-	if other := db.Split("mysql", "SELECT 1; DROP FUNCTION IF EXISTS `g`"); len(finishRoutineSwap("mysql", other)) != 2 {
+	if other := db.Split("mysql", "SELECT 1; DROP FUNCTION IF EXISTS `g`"); len(db.FinishRoutineSwap("mysql", other)) != 2 {
 		t.Error("unrelated scripts are left alone")
 	}
 }
