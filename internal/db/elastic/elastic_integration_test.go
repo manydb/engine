@@ -10,6 +10,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 // TestRealServer runs the driver against the elasticsearch service of docker-compose.yml.
@@ -131,6 +132,13 @@ func TestRealServer(t *testing.T) {
 	if len(r.Rows) != 3 || r.Rows[1][at["email"]] != "new@example.com" || r.Rows[1][at["age"]] != int64(math.MaxInt64-1) {
 		t.Errorf("%+v", r.Rows)
 	}
+
+	if err := s.Apply(ctx, plan(tools.FakeRows("elasticsearch", cols, 20, 1)...)); err != nil {
+		t.Errorf("fake rows: %v", err)
+	} else if n, err := s.Count(ctx, db.RowQuery{ObjRef: ref, Filters: flt("born", "IS NOT NULL", "")}, false); err != nil || n.N < 20 {
+		t.Errorf("fake rows: %v %v", n, err)
+	}
+	exec("POST /it_people/_delete_by_query?refresh=true\n{\"query\":{\"bool\":{\"must_not\":[{\"ids\":{\"values\":[\"1\",\"2\",\"a/b c\"]}}]}}}")
 
 	// more documents than one page of the server's (10 000), walked with a point in time
 	var b strings.Builder
