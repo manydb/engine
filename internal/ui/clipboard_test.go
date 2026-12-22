@@ -56,7 +56,7 @@ func TestClipRoundTrip(t *testing.T) {
 	g := &Grid{Editable: true, Cols: []gridCol{{Name: "id"}, {Name: "name"}}, Rows: []*gridRow{{Cur: []any{"1", "'=foo"}}}}
 	clip := g.FormatRect(0, 0, 0, 1, FmtCSVHeader, "t")
 	n := len(g.Rows)
-	g.PasteRows(ParseClip(clip))
+	g.PasteRows(ParseClip(clip, false))
 	if len(g.Rows) != n+1 {
 		t.Fatalf("pasted %d rows from %q", len(g.Rows)-n, clip)
 	}

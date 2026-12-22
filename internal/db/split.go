@@ -35,6 +35,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
+	body := bodyScan{dialect: dialect}
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
@@ -57,7 +58,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
-			for i < n && text[i] != '\n' {
+			for i < n && text[i] != '\n' && !(r.cr && text[i] == '\r') {
 				i++
 			}
 		case c == '/' && i+1 < n && text[i+1] == '*':
@@ -122,7 +123,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			flush(i)
 			i = batchLine(dialect, text, i)
 			start = i
-		case strings.HasPrefix(text[i:], term) && !(dialect == "cql" && inCQLBatch(text[start:i])) && (term != ";" || !bodyOpen(dialect, text[start:i])):
+		case strings.HasPrefix(text[i:], term) && (term != ";" || !body.open(text, start, i)):
 			flush(i)
 			i += len(term)
 			start = i
@@ -257,109 +258,151 @@ func batchLine(dialect, text string, i int) int {
 	return 0
 }
 
-// bodyOpen reports whether seg (a statement cut at a ';') is still inside a routine body, where ';' ends an
-// inner statement:
+// bodyScan tells whether a ';' is still inside a routine body, where it ends an inner statement:
 //   - sqlite: CREATE TRIGGER ... BEGIN ...; END (CASE ... END inside is counted)
 //   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
 //     BODY runs to a line holding only /
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
-func bodyOpen(dialect, seg string) bool {
-	if dialect == "mysql" {
-		return mysqlBodyOpen(seg)
-	}
-	if dialect != "sqlite" && dialect != "oracle" && dialect != "mssql" {
-		return false
-	}
-	up := upper(scan(dialect, seg))
-	if len(up) == 0 {
-		return false
-	}
-	routine := false
-	if up[0] == "CREATE" || up[0] == "ALTER" {
-		for _, w := range up[1:min(len(up), 8)] {
-			switch w {
-			case "TRIGGER":
-				routine = true
-			case "PROCEDURE", "PROC", "FUNCTION", "PACKAGE":
-				routine = dialect != "sqlite"
-			case "TYPE":
-				routine = dialect == "oracle" && hasAny(up[:min(len(up), 8)], "BODY")
-			case "TABLE", "VIEW", "INDEX", "SEQUENCE", "SCHEMA", "DATABASE", "USER", "ROLE":
-				return false
-			}
-			if routine {
-				break
-			}
-		}
-	}
-	switch dialect {
-	case "oracle":
-		return routine || up[0] == "BEGIN" || up[0] == "DECLARE"
-	case "mssql":
-		return routine
-	}
-	if !routine {
-		return false
-	}
-	depth, began := 0, false
-	for _, w := range up {
-		switch w {
-		case "BEGIN":
-			depth, began = depth+1, true
-		case "CASE":
-			depth++
-		case "END":
-			depth--
-		}
-	}
-	return !began || depth > 0
+//   - postgres: CREATE FUNCTION / PROCEDURE ... BEGIN ATOMIC ...; END, and the (...; ...) actions of CREATE RULE
+//   - cql: BEGIN BATCH ...; APPLY BATCH
+//
+// It reads every part of a statement once and keeps the depth: a routine of thousands of statements read again from
+// its CREATE at each ';' took seconds.
+type bodyScan struct {
+	dialect string
+	begun   bool // the first part of the statement at start was read
+	start   int  // where that statement starts
+	next    int  // everything before it was read
+	kind    bodyKind
+	depth   int
+	began   bool // the BEGIN of the body was seen
 }
 
-// mysqlRoutineRe is a cheap test for the statements that may have a body, so a dump's INSERTs are not scanned twice.
-var mysqlRoutineRe = regexp.MustCompile(`(?is)^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*.*?\*/)*(?:CREATE|ALTER)\b.*\b(?:BEGIN|CASE)\b`)
+type bodyKind int
 
-// mysqlBodyOpen counts BEGIN and CASE against their END; END IF, END LOOP, END WHILE, END REPEAT and MariaDB's END FOR
-// close blocks that are not counted.
-// shortcut: a body that is a bare IF or loop without BEGIN is still cut at its first ';' and needs DELIMITER.
-func mysqlBodyOpen(seg string) bool {
-	if !mysqlRoutineRe.MatchString(seg) {
-		return false
-	}
-	up := upper(scan("mysql", seg))
-	routine := false
-	for _, w := range up[1:min(len(up), 14)] { // CREATE OR REPLACE DEFINER = `u` @ `h` AGGREGATE FUNCTION
-		switch w {
-		case "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT":
-			routine = true
-		case "TABLE", "VIEW", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE":
+const (
+	noBody    bodyKind = iota
+	batchBody          // everything up to a / or GO line
+	blockBody          // BEGIN ... END
+	ruleBody           // PostgreSQL's parenthesised rule actions
+	cqlBatch
+)
+
+// open reports whether the statement that starts at start goes on after the ';' at end.
+func (b *bodyScan) open(text string, start, end int) bool {
+	if !b.begun || b.start != start {
+		*b = bodyScan{dialect: b.dialect, begun: true, start: start, next: start}
+		if !mayHaveBody(b.dialect, text[start:end]) {
 			return false
 		}
-		if routine {
-			break
-		}
+		b.kind = bodyOf(b.dialect, upper(scan(b.dialect, text[start:end])))
 	}
-	if !routine {
-		return false
+	if b.kind == noBody || b.kind == batchBody {
+		return b.kind == batchBody
 	}
-	depth := 0
+	up := upper(scan(b.dialect, text[b.next:end])) // a ';' outside strings and comments: no token spans two parts
+	b.next = end
+	if b.kind == cqlBatch {
+		n := len(up)
+		return !(n >= 2 && up[n-2] == "APPLY" && up[n-1] == "BATCH")
+	}
 	for i, w := range up {
-		switch w {
-		case "BEGIN":
-			depth++
-		case "CASE":
-			if up[i-1] != "END" { // END CASE was counted at its END
-				depth++
+		prev, next := "", ""
+		if i > 0 {
+			prev = up[i-1]
+		}
+		if i+1 < len(up) {
+			next = up[i+1]
+		}
+		switch {
+		case b.kind == ruleBody:
+			switch w {
+			case "(":
+				b.depth++
+			case ")":
+				b.depth--
 			}
-		case "END":
-			if i+1 < len(up) {
-				switch up[i+1] {
+		case w == "BEGIN" && (b.dialect != "postgres" || next == "ATOMIC"):
+			b.depth, b.began = b.depth+1, true
+		case b.dialect == "postgres" && (!b.began || prev == "." || prev == "AS"): // before the body, or a name
+		case w == "CASE" && !(b.dialect == "mysql" && prev == "END"): // MySQL's END CASE was counted at its END
+			b.depth++
+		case w == "END":
+			if b.dialect == "mysql" {
+				switch next { // END IF and the like close blocks that are not counted; END FOR is MariaDB's
 				case "IF", "LOOP", "WHILE", "REPEAT", "FOR":
 					continue
 				}
 			}
-			depth--
+			b.depth--
 		}
 	}
-	return depth > 0
+	return b.depth > 0 || b.dialect == "sqlite" && !b.began
+}
+
+var createHeadRe = regexp.MustCompile(`(?is)^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*.*?\*/)*(?:CREATE|ALTER)\b`)
+
+// mayHaveBody is a cheap test, so that a dump's INSERTs are not scanned twice.
+func mayHaveBody(dialect, seg string) bool {
+	switch dialect {
+	case "mysql", "postgres":
+		return createHeadRe.MatchString(seg)
+	}
+	return dialect == "sqlite" || dialect == "oracle" || dialect == "mssql" || dialect == "cql"
+}
+
+// bodyOf tells from the start of a statement (up to its first ';') what kind of body it opens.
+func bodyOf(dialect string, up []string) bodyKind {
+	if len(up) == 0 {
+		return noBody
+	}
+	switch {
+	case dialect == "cql" && up[0] == "BEGIN":
+		return cqlBatch
+	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE"):
+		return batchBody
+	case up[0] != "CREATE" && up[0] != "ALTER":
+		return noBody
+	}
+	head := up[1:min(len(up), 8)]
+	switch dialect {
+	case "mysql":
+		head = up[1:min(len(up), 14)] // CREATE OR REPLACE DEFINER = `u` @ `h` AGGREGATE FUNCTION
+	case "postgres":
+		head = up[1:min(len(up), 4)] // CREATE OR REPLACE FUNCTION
+	}
+	for _, w := range head {
+		routine := false
+		switch w {
+		case "TRIGGER":
+			routine = dialect != "postgres" // it only names a function there
+		case "PROCEDURE", "FUNCTION":
+			routine = dialect != "sqlite"
+		case "PROC", "PACKAGE":
+			routine = dialect == "oracle" || dialect == "mssql"
+		case "EVENT":
+			routine = dialect == "mysql"
+		case "TYPE":
+			routine = dialect == "oracle" && hasAny(up[:min(len(up), 8)], "BODY")
+		case "RULE":
+			if dialect == "postgres" {
+				return ruleBody
+			}
+		case "TABLE", "VIEW", "INDEX", "DATABASE", "SCHEMA", "USER", "ROLE":
+			return noBody
+		case "SEQUENCE":
+			if dialect != "mysql" {
+				return noBody
+			}
+		}
+		switch {
+		case !routine:
+		case dialect == "oracle" || dialect == "mssql":
+			return batchBody
+		default:
+			return blockBody // shortcut: a MySQL body that is a bare IF or loop without BEGIN is still cut at its first ';' and needs DELIMITER
+		}
+	}
+	return noBody
 }

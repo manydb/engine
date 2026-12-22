@@ -14,7 +14,8 @@ type ParamFormat string
 // scanParams calls fn for every parameter occurrence outside strings and comments.
 func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end int, name string)) {
 	n, q := len(sql), 0
-	bs := dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse"
+	my := dialect == "mysql" || dialect == "mariadb"
+	bs := my || dialect == "clickhouse"
 	wc := func(b byte) bool { return isWord(b) || b > 127 }
 	word := func(i int) int {
 		for i < n && wc(sql[i]) {
@@ -27,7 +28,8 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 	for i := 0; i < n; {
 		c := sql[i]
 		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--"):
+		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= n || strings.IndexByte(" \t\r\n", sql[i+2]) >= 0), // MySQL reads 5--3 as 5 - -3
+			c == '#' && (my || dialect == "clickhouse" || dialect == "bigquery"):
 			for i < n && sql[i] != '\n' {
 				i++
 			}

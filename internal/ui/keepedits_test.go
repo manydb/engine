@@ -1,0 +1,170 @@
+package ui
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+
+	"manydb/internal/db"
+)
+
+// editName opens customers and leaves the unsent edit "XX" on row 1's name.
+func editName(h *harness) *tableTab {
+	h.t.Helper()
+	h.connect()
+	h.openCustomers()
+	h.press("right", "e")
+	h.typeText("XX")
+	h.press("enter")
+	t := h.a.ws().tab().(*tableTab)
+	if !t.grid.HasPending() {
+		h.t.Fatal("no pending edit")
+	}
+	return t
+}
+
+// #118: the open cell editor saves into its own cell when the mouse moves the cursor.
+func TestClickWhileEditingKeepsTheCell(t *testing.T) {
+	for name, act := range map[string]func(h *harness, x, y int){
+		"click": func(h *harness, x, y int) { h.click(x, y) },
+		"right click": func(h *harness, x, y int) {
+			_, c := h.a.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseRight})
+			h.pump(c)
+			h.press("esc")
+		},
+	} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.openCustomers()
+		h.press("right", "e")
+		h.typeText("XX")
+		x, y := h.at("cy@x.io")
+		act(h, x, y)
+		h.press("esc")
+		g := h.a.ws().tab().(*tableTab).grid
+		if got := g.Rows[0].Cur[1]; got != "AnnXX" || g.Rows[2].Cur[2] != "cy@x.io" || len(g.Rows[2].Dirty) > 0 || g.row != 2 {
+			t.Errorf("%s: row 1 name %v, row 3 %v dirty %v, cursor row %d", name, got, g.Rows[2].Cur, g.Rows[2].Dirty, g.row)
+		}
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.press("right", "e")
+	h.typeText("XX")
+	x, y := h.at("email")
+	h.click(x, y)
+	h.want("Discard pending changes?") // sorting reloads: the typed text is an edit now, so it is asked about
+}
+
+// #119: what is copied from a grid is pasted cell for cell; other text splits at tabs only.
+func TestPasteKeepsPlaces(t *testing.T) {
+	grid := func(vals ...any) *Grid {
+		g := &Grid{Editable: true}
+		var rows [][]any
+		for _, v := range vals {
+			rows = append(rows, []any{v, "-"})
+		}
+		g.SetData([]gridCol{{Name: "a"}, {Name: "b"}}, rows)
+		return g
+	}
+	in := []any{"Smith, John", "", "two\nlines", "tab\there", `"q"`, ""}
+	src, dst := grid(in...), grid("1", "2", "3", "4", "5", "6")
+	dst.PasteCells(ParseClip(strings.ReplaceAll(src.CopyColumn(), "\n", "\r\n"), true))
+	for i, want := range in {
+		if got := dst.Rows[i].Cur; got[0] != want || got[1] != "-" {
+			t.Errorf("row %d: %q, want %q", i+1, got, want)
+		}
+	}
+	for _, c := range []struct {
+		text  string
+		cells bool
+		want  [][]string
+	}{
+		{"Doe, Jane\n\nx\n", true, [][]string{{"Doe, Jane"}, {""}, {"x"}}},
+		{"a\tb\n\t\nc\t", false, [][]string{{"a", "b"}, {"", ""}, {"c", ""}}},
+		{"\"two\nlines\"\t\"say \"\"hi\"\"\"\n\"a\" b\t\"open", true, [][]string{{"two\nlines", `say "hi"`}, {`"a" b`, `"open`}}},
+		{"7,\"Doe, Jane\"", false, [][]string{{"7", "Doe, Jane"}}},
+	} {
+		if got := ParseClip(c.text, c.cells); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%q: %q, want %q", c.text, got, c.want)
+		}
+	}
+	g := grid("x", "", "")
+	if got := g.FormatRect(0, 0, 2, 0, FmtPlain, "t"); got != "x\n\n" {
+		t.Errorf("empty rows at the end are part of the copy: %q", got)
+	}
+}
+
+// #120: a reconnect keeps unsent edits and loads the other tabs again.
+func TestReconnectKeepsEdits(t *testing.T) {
+	h := newHarness(t, nil)
+	tt := editName(h)
+	h.run("reconnect")
+	h.press("y")
+	if !tt.grid.HasPending() || !tt.grid.Editable || tt.grid.Rows[0].Cur[1] != "AnnXX" {
+		t.Fatalf("pending %v editable %v row %v", tt.grid.HasPending(), tt.grid.Editable, tt.grid.Rows[0].Cur)
+	}
+	tt.Discard()
+	h.fake.rows = [][]any{{int64(9), "New", "n@x.io"}}
+	h.run("reconnect")
+	h.press("y")
+	h.want("New")
+}
+
+// #122: renaming a table whose tab has unsent edits asks before the tab closes.
+func TestRenameAsksAboutEdits(t *testing.T) {
+	h := newHarness(t, nil)
+	tt := editName(h)
+	rename := func() {
+		h.pump(h.a.ws().sb.renameDialog(tt.ref))
+		h.typeText("2")
+		h.press("enter")
+	}
+	rename()
+	h.want("Discard pending changes in the tab(s) being closed?")
+	h.press("esc")
+	if len(h.a.ws().tabs) != 1 || !tt.grid.HasPending() {
+		t.Fatal("cancel keeps the tab and its edits")
+	}
+	rename()
+	h.press("y")
+	if len(h.a.ws().tabs) != 0 {
+		t.Fatal("the tab of the old name is still open")
+	}
+}
+
+// #123, #134: quitting and disconnecting name everything that is lost.
+func TestQuitAndDisconnectNameLosses(t *testing.T) {
+	h := newHarness(t, nil)
+	editName(h)
+	h.prefix("e")
+	h.queryTab().inTx = true
+	h.a.ws().jobCancel = func() {}
+	h.a.confirmQuit()
+	h.want("has an open transaction. Quit and roll back?")
+	h.want("everything since BEGIN is rolled back")
+	h.want("The export, import, search or backup in shop is stopped")
+	h.want("Pending edits in 1 tab of shop will be lost.")
+	h.press("esc")
+	h.a.ws().disconnect()
+	h.want("All of its tabs are closed.")
+	h.want("everything since BEGIN is rolled back")
+	h.want("Pending edits in 1 tab of shop will be lost.")
+}
+
+// #136: a truncate loads the open tab again, and its form says when edits go with it.
+func TestTruncateReloadsTheTab(t *testing.T) {
+	h := newHarness(t, nil)
+	tt := editName(h)
+	h.press("ctrl+h")
+	h.fake.rows = nil
+	h.pump(h.a.ws().sb.adminOp(db.OpTruncate))
+	h.want("Pending edits in 1 tab will be lost.")
+	h.typeText("customers")
+	h.press("enter")
+	if len(tt.grid.Rows) != 0 {
+		t.Fatalf("%d rows still shown", len(tt.grid.Rows))
+	}
+}
