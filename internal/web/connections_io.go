@@ -62,7 +62,9 @@ func (s *Server) importConns(r *http.Request) (any, error) {
 	}
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	s.reloadConns()
+	if err := s.reloadConns(); err != nil { // the list in memory would replace a file that was just edited by hand
+		return nil, &apiErr{Code: http.StatusConflict, Msg: "connections.toml does not parse, so nothing can be saved until it is fixed: " + err.Error()}
+	}
 	have := map[string]bool{}
 	var own []config.Connection
 	for _, c := range s.o.Conns {

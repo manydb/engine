@@ -103,6 +103,7 @@ func TestM7CancelOpensTheProcessListWhileBusy(t *testing.T) {
 	if !tab.running {
 		t.Fatal("the query should be running")
 	}
+	h.fake.procs = []db.ProcessInfo{{ID: "7", Query: "select 1"}} // someone else's: nothing left would keep the list closed
 	n := len(h.connected)
 	h.run("process_list") // the same key: cancel while something runs, and the list opens on the side session
 	if tab.running {

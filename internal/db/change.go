@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -71,6 +72,33 @@ func (b *builder) where(key []KeyVal) {
 		b.raw(" = ")
 		b.arg(k.Val)
 	}
+}
+
+// RowCheck counts the rows that the key of a planned update or delete matches.
+type RowCheck struct {
+	Ref    ObjRef
+	Text   string
+	Args   []any
+	Delete bool
+}
+
+// ErrRowGone answers a save whose row is not there any more.
+var ErrRowGone = errors.New("no row matches the key: it was changed or deleted by someone else; reload the table")
+
+// CheckAfter is the check to run after stmts[i] changed affected rows, nil when there is nothing to look into. No row
+// changed is not an error by itself: MySQL does not count a save of the same value, a trigger may skip the row, and an
+// earlier statement of the batch may have done the work (a cascade, two rows with the same values and no key).
+func CheckAfter(stmts []Statement, i int, affected int64) *RowCheck {
+	ck := stmts[i].Check
+	if ck == nil || affected != 0 {
+		return nil
+	}
+	for _, st := range stmts[:i] {
+		if p := st.Check; p != nil && (p.Delete && ck.Delete || p.Text == ck.Text && reflect.DeepEqual(p.Args, ck.Args)) {
+			return nil
+		}
+	}
+	return ck
 }
 
 func planOne(d Dialect, c Change) (st Statement, err error) {
@@ -157,5 +185,12 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 	default:
 		return Statement{}, fmt.Errorf("unknown change kind %d", c.Kind)
 	}
-	return Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String()}, nil
+	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String()}
+	if c.Kind != Insert && !d.Mutate {
+		k := &builder{d: d}
+		k.raw("SELECT COUNT(*) FROM " + tbl)
+		k.where(c.Key)
+		st.Check = &RowCheck{Ref: c.ObjRef, Text: k.text.String(), Args: k.args, Delete: c.Kind == Delete}
+	}
+	return st, nil
 }

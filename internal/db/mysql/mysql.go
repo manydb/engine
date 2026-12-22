@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -338,7 +339,58 @@ func (s *session) isVersioned(schema, name string) bool {
 }
 
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
-	return db.PlanSQL(db.MySQL, changes)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out := slices.Clone(changes)
+	for i := range out {
+		c := &out[i]
+		if !slices.ContainsFunc(c.Set, func(kv db.KeyVal) bool { _, ok := kv.Val.(string); return ok }) {
+			continue
+		}
+		bits, err := s.bitCols(ctx, c.ObjRef)
+		if err != nil {
+			return nil, err
+		}
+		if c.Set, err = db.TypeValues("mysql", bits, c.Set); err != nil {
+			return nil, err
+		}
+	}
+	return db.PlanSQL(db.MySQL, out)
+}
+
+// bitCols maps the BIT columns of a table to their type (cached with the filter columns, so DDL clears it).
+func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string, error) {
+	key := "bit\x00" + ref.Schema + "." + ref.Name
+	s.mu.RLock()
+	names, ok := s.cols[key]
+	pool := s.pool
+	s.mu.RUnlock()
+	if !ok && pool != nil {
+		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'", s.schemaOf(ref), ref.Name)
+		if err != nil {
+			return nil, fmt.Errorf("column types: %w", err)
+		}
+		defer rows.Close()
+		names = []string{}
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				return nil, fmt.Errorf("column types: %w", err)
+			}
+			names = append(names, n)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("column types: %w", err)
+		}
+		s.mu.Lock()
+		s.cols[key] = names
+		s.mu.Unlock()
+	}
+	out := map[string]string{}
+	for _, n := range names {
+		out[n] = "bit"
+	}
+	return out, nil
 }
 
 // convertArg turns the UI's special cell values into driver values.
@@ -397,11 +449,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		return fmt.Errorf("begin: %w", err)
 	}
 	for i, st := range stmts {
-		args := make([]any, len(st.Args))
-		for j, a := range st.Args {
-			args[j] = convertArg(a)
-		}
-		if _, err := tx.ExecContext(ctx, st.Text, args...); err != nil {
+		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
 		}
@@ -415,6 +463,44 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
+// applyOne runs stmts[i] and fails when it is a change of one row and that row is gone.
+func applyOne(ctx context.Context, q interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, stmts []db.Statement, i int) error {
+	r, err := q.ExecContext(ctx, stmts[i].Text, convertArgs(stmts[i].Args)...)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	ck := db.CheckAfter(stmts, i, n)
+	if err != nil || ck == nil {
+		return nil
+	}
+	var found int64
+	// FOR UPDATE reads what is there now, as the UPDATE did; a plain SELECT would still see the transaction's snapshot
+	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(&found)
+	var me *gomysql.MySQLError
+	if errors.As(err, &me) && slices.Contains([]uint16{1064, 1142, 1143, 1235}, me.Number) {
+		return nil // no locking reads on this server, or not for this user: we cannot know
+	}
+	if err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	if found == 0 {
+		return db.ErrRowGone
+	}
+	return nil
+}
+
+func convertArgs(in []any) []any {
+	out := make([]any, len(in))
+	for i, a := range in {
+		out[i] = convertArg(a)
+	}
+	return out
+}
+
 // applyDDL runs a batch holding DDL one statement at a time without a transaction (it could not
 // roll DDL back anyway), stops at the first error and says what was already applied.
 func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
@@ -424,11 +510,7 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		s.mu.Unlock()
 	}()
 	for i, st := range stmts {
-		args := make([]any, len(st.Args))
-		for j, a := range st.Args {
-			args[j] = convertArg(a)
-		}
-		if _, err := s.db().ExecContext(ctx, st.Text, args...); err != nil {
+		if _, err := s.db().ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
 		}
 	}
@@ -493,6 +575,12 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return &db.Result{Affected: n, Message: affectedMessage(n)}, nil
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
+	if err == nil && !db.IsReadOnly("mysql", q) {
+		if err := sqlbase.Drain(rows); err != nil {
+			return nil, fmt.Errorf("query: %w", err)
+		}
+		return res, nil
+	}
 	if err == nil && res.Truncated && !s.pinned { // shortcut: a pinned connection is drained (rows.Close), not cancelled, or its transaction would die
 		cancel() // closing the connection beats draining the rest of a huge result set
 	}

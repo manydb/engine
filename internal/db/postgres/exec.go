@@ -79,11 +79,12 @@ func (c *conn) fetch(ctx context.Context, p *pool, stmt string, args []any, limi
 	}
 	r := newReader(c, rows)
 	res := r.page(limit)
-	if res.Truncated && !c.pinned { // a cancel would abort the transaction the pin holds (25P02 on the next statement): rows.Close drains instead
+	cut := res.Truncated && !c.pinned && db.IsReadOnly("postgres", stmt)
+	if cut { // not for a write, which the server would roll back; and a cancel would abort the transaction the pin holds (25P02 on the next statement): rows.Close drains instead
 		stop() // abandon the rest instead of draining it
 	}
 	rows.Close()
-	if res.Truncated && !c.pinned {
+	if cut {
 		c.bad = true // cancelled mid-result: do not reuse
 	} else if err := rows.Err(); err != nil {
 		return nil, err
@@ -361,6 +362,44 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 
 type execer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// rowsElsewhere: a BEFORE or INSTEAD OF trigger or a rule may do something else with a row than the statement says,
+// also one on a partition.
+const rowsElsewhere = `WITH RECURSIVE r (oid) AS (
+	SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2
+	UNION SELECT i.inhrelid FROM pg_inherits i JOIN r ON i.inhparent = r.oid)
+	SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN r ON t.tgrelid = r.oid WHERE NOT t.tgisinternal AND t.tgtype & 66 <> 0)
+		OR EXISTS (SELECT 1 FROM pg_rewrite w JOIN r ON w.ev_class = r.oid WHERE w.ev_type <> '1')`
+
+// applyStmt runs stmts[i] and fails when it is a change of one row and that row is gone.
+func (s *session) applyStmt(ctx context.Context, ex execer, stmts []db.Statement, i int) error {
+	tag, err := ex.Exec(ctx, stmts[i].Text, stmts[i].Args...)
+	if err != nil {
+		return err
+	}
+	ck := db.CheckAfter(stmts, i, tag.RowsAffected())
+	if ck == nil || !s.counts || !tag.Update() && !tag.Delete() {
+		return nil
+	}
+	var found int64
+	if err := ex.QueryRow(ctx, ck.Text, ck.Args...).Scan(&found); err != nil {
+		return fmt.Errorf("look for the row: %w", err)
+	}
+	if found > 0 {
+		return nil
+	}
+	if !s.crdb {
+		var elsewhere bool
+		if err := ex.QueryRow(ctx, rowsElsewhere, ck.Ref.Schema, ck.Ref.Name).Scan(&elsewhere); err != nil {
+			return fmt.Errorf("look for the row: %w", err)
+		}
+		if elsewhere {
+			return nil
+		}
+	}
+	return db.ErrRowGone
 }
 
 // noTx statements cannot run inside a transaction block.
@@ -440,8 +479,8 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 				}
 			}
 		}
-		for _, st := range stmts {
-			if _, err := ex.Exec(ctx, st.Text, st.Args...); err != nil {
+		for i, st := range stmts {
+			if err := s.applyStmt(ctx, ex, stmts, i); err != nil {
 				if tx != nil {
 					rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					tx.Rollback(rctx)

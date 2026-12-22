@@ -354,6 +354,11 @@ func (s *Server) useDatabase(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
+	unlock, err := ss.lockDatabase()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := ss.o.Sess.UseDatabase(ctx, req.Name); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -512,7 +517,7 @@ type rowsReq struct {
 }
 
 func (q rowsReq) query() db.RowQuery {
-	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset}
+	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
 }
 
 func (s *Server) rows(ss *session, r *http.Request) (any, error) {
@@ -595,12 +600,15 @@ type execRun struct {
 	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
+
+	release func() // ends the use of the pinned connection; call it when the batch is over
 }
 
 // done reports the tab's pin and transaction state after ran (the statements that were sent) for the response.
 func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
-	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned}
+	// USE changes the session's database: the page learns it here
+	return map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
 }
 
 func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit int, sess db.Session, run execRun, err error) {
@@ -618,6 +626,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
+		return nil, 0, nil, run, err
+	}
+	if err := ss.lostTx(req.Pin); err != nil { // before the gate: there is nothing to confirm
 		return nil, 0, nil, run, err
 	}
 	dialect := ss.o.Sess.Caps().Dialect
@@ -676,7 +687,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		ss.closeCursors(run.tab)
 	}
 	run.pin, run.auto = ss.autoPin(req.Tab, req.Pin, stmts)
-	if sess, err = ss.pinned(run.pin); err != nil {
+	if sess, run.release, err = ss.usePin(run.pin); err != nil {
 		return nil, 0, nil, run, err
 	}
 	return stmts, limit, sess, run, nil
@@ -701,7 +712,11 @@ const maxEditablePerBatch = 10
 // tab is the query tab that may keep a cut result open on the server ("" = none).
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, tab string) execItem {
 	start := time.Now()
+	on := ss.o.Sess.CurrentDatabase()
 	res, cur, err := ss.query(r, sess, st.Text, limit, tab)
+	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
+		ss.resetCaches()
+	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
 		item.Error = err.Error()
@@ -729,6 +744,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer run.release()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {
