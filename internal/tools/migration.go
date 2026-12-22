@@ -1,0 +1,252 @@
+package tools
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"manydb/internal/db"
+)
+
+// Migration is a schema diff in both directions: Up turns from into to, Down turns the result back.
+type Migration struct {
+	Up, Down []Step
+	Kept     []string // tables only in from that neither script touches
+	dialect  string
+}
+
+// MigrationOptions: Drops lets the up script drop the tables that exist only in from; without it they stay.
+type MigrationOptions struct {
+	Dialect string // db.Capabilities.Dialect
+	Drops   bool
+}
+
+// PlanMigration plans both scripts. from is what the server has now, to is already rebased into its schema (Rebase).
+// The down script is not the up script read backwards: it is planned from the structure up leaves behind, so it
+// names what up created (Offline), and it is marked for what it cannot bring back.
+func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	m := &Migration{dialect: o.Dialect}
+	if !o.Drops {
+		in := map[string]bool{}
+		for _, t := range to {
+			in[tableKey(t)] = true
+		}
+		for _, t := range from {
+			if !in[tableKey(t)] {
+				m.Kept = append(m.Kept, t.Name)
+				to = append(to[:len(to):len(to)], t) // on both sides: no change of its own, but its keys can still be in the way
+			}
+		}
+	}
+	dir := func(a, b []db.TableDef, down bool) ([]Step, error) {
+		keep, drops, err := newDiffer(a, b, plan, o.Dialect, down).steps()
+		return append(keep, drops...), err
+	}
+	var err error
+	if m.Up, err = dir(from, to, false); err != nil {
+		return nil, err
+	}
+	after := append([]db.TableDef(nil), to...)
+	for i := range after {
+		after[i].Offline = true
+	}
+	if m.Down, err = dir(after, from, true); err != nil {
+		return nil, fmt.Errorf("the down script: %w", err)
+	}
+	return m, nil
+}
+
+// Empty: the two sides are the same.
+func (m *Migration) Empty() bool { return len(m.Up) == 0 && len(m.Down) == 0 }
+
+// Summary counts the marked statements of a script, worst first: "2 LOSES DATA, 1 MAY FAIL".
+func Summary(steps []Step) string {
+	n := map[string]int{}
+	for _, s := range steps {
+		seen := map[string]bool{}
+		for _, m := range s.Marks {
+			if !seen[m.Kind] {
+				n[m.Kind]++
+			}
+			seen[m.Kind] = true
+		}
+	}
+	var out []string
+	for _, k := range []string{LosesData, MayLoseData, NotUndone, BackEmpty, MayFail, Note} {
+		if n[k] > 0 {
+			out = append(out, fmt.Sprintf("%d %s", n[k], k))
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// Text is the content of one file. The marks are comments above their statement, so any migration tool runs the file.
+func (m *Migration) Text(down bool) string {
+	steps, name := m.Up, "up"
+	if down {
+		steps, name = m.Down, "down"
+	}
+	var sb strings.Builder
+	line := func(format string, a ...any) { sb.WriteString("-- " + oneLine(fmt.Sprintf(format, a...)) + "\n") }
+	line("Migration, %s script, written by manydb from a schema diff. Read it before you run it.", name)
+	if s := Summary(steps); s != "" {
+		line("Marked statements: %s.", s)
+	}
+	if down {
+		line("This reverses the structure only: rows and values the up script dropped are not in here.")
+		if m.dialect == "mysql" {
+			line("A column that is added back goes to the end of its table.")
+		} else {
+			line("A column that is added back goes to the end of its table, a unique constraint comes back as a unique index, a primary key may get its default name.")
+		}
+	}
+	if len(m.Kept) > 0 && !down {
+		line("Left alone, only in the changed schema: %s.", strings.Join(m.Kept, ", "))
+	}
+	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
+	line("check constraints, grants, comments on tables, table options, index details such as DESC or INCLUDE.")
+	if m.dialect == "mysql" {
+		line("Each statement commits by itself: when one fails, the ones before it stay.")
+	}
+	for _, s := range steps {
+		sb.WriteString("\n")
+		for _, k := range s.Marks {
+			line("%s: %s", k.Kind, k.Text)
+		}
+		sb.WriteString(strings.TrimRight(s.Shown(), "; \n") + ";\n")
+	}
+	if len(steps) == 0 {
+		sb.WriteString("\n-- Nothing to do.\n")
+	}
+	return sb.String()
+}
+
+// Numbering styles of migration files.
+const (
+	Numbered    = "numbered"
+	Timestamped = "timestamp"
+)
+
+const stampLayout = "20060102150405"
+
+var versionRe = regexp.MustCompile(`^(\d+)`)
+
+// folderState is the highest version in dir, its width, and the style it speaks for. A missing folder is empty.
+func folderState(dir string) (last uint64, width int, style string, err error) {
+	es, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, "", err
+	}
+	for _, e := range es {
+		m := versionRe.FindString(e.Name())
+		if m == "" || !strings.HasSuffix(strings.ToLower(e.Name()), ".sql") {
+			continue
+		}
+		n, err := strconv.ParseUint(m, 10, 64)
+		if err != nil || n == ^uint64(0) {
+			return 0, 0, "", fmt.Errorf("%s: the number is too long to continue from", e.Name())
+		}
+		if width == 0 || n >= last {
+			last, width = n, len(m)
+		}
+	}
+	style = Numbered
+	if width >= len("20060102") { // a date or a date and time: nobody numbers that far
+		style = Timestamped
+	}
+	return last, width, style, nil
+}
+
+// MigrationStyle is the numbering dir already uses (numbered for an empty folder).
+func MigrationStyle(dir string) string {
+	if _, _, style, err := folderState(dir); err == nil {
+		return style
+	}
+	return Numbered
+}
+
+// MigrationNames are the names of the next pair in dir: after every file already there, whichever style they use.
+func MigrationNames(dir, style, name string, now time.Time) (up, down string, err error) {
+	last, width, _, err := folderState(dir)
+	if err != nil {
+		return "", "", err
+	}
+	next := last + 1
+	switch style {
+	case Numbered:
+		if width == 0 {
+			width = 6
+		}
+	case Timestamped:
+		stamp, _ := strconv.ParseUint(now.UTC().Format(stampLayout), 10, 64)
+		next, width = max(next, stamp), len(stampLayout)
+	default:
+		return "", "", fmt.Errorf("numbering is %s or %s, not %q", Numbered, Timestamped, style)
+	}
+	base := fmt.Sprintf("%0*d_%s", width, next, slug(name))
+	return base + ".up.sql", base + ".down.sql", nil
+}
+
+// slug makes a file name part of what the user typed: letters, digits and single underscores.
+func slug(s string) string {
+	out := strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }), "_")
+	if r := []rune(out); len(r) > 60 {
+		out = strings.TrimRight(string(r[:60]), "_")
+	}
+	if out == "" {
+		return "schema_diff"
+	}
+	return out
+}
+
+var migrationMu sync.Mutex // two saves of this process never pick the same number
+
+// SaveMigration writes the pair into dir (created when missing) and returns the paths. It never replaces a file:
+// both are created exclusively, and when the second cannot be written the first is removed again.
+// shortcut: another program that adds a file with the same number and another name in the same instant is not noticed.
+func SaveMigration(dir, style, name string, m *Migration, now time.Time) (up, down string, err error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", "", errors.New("a folder is required")
+	}
+	migrationMu.Lock()
+	defer migrationMu.Unlock()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	u, d, err := MigrationNames(dir, style, name, now)
+	if err != nil {
+		return "", "", err
+	}
+	up, down = filepath.Join(dir, u), filepath.Join(dir, d)
+	if err := writeNew(up, m.Text(false)); err != nil {
+		return "", "", err
+	}
+	if err := writeNew(down, m.Text(true)); err != nil {
+		os.Remove(up)
+		return "", "", err
+	}
+	return up, down, nil
+}
+
+func writeNew(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path) // ours: the exclusive create made it
+	}
+	return err
+}

@@ -12,6 +12,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/safemode"
+	"manydb/internal/tools"
 	"manydb/internal/ui"
 )
 
@@ -46,9 +47,10 @@ type session struct {
 	gen      int                    // bumped whenever colCache is cleared, so a stale fetch is not stored
 	planSrc  map[string]string      // plan id -> result id it was planned from
 	planRows map[string][]db.Change // plan id -> the row changes behind it, whose rows are logged before the commit (log_original_values)
-	jobs     map[string]*job        // background imports and searches
-	spooled  int64                  // bytes reserved by import spools in flight (guarded by mu)
-	jobDisk  int64                  // per-session temp-file budget in bytes; 0 = defaultJobDisk
+	migs     map[string]*tools.Migration
+	jobs     map[string]*job // background imports and searches
+	spooled  int64           // bytes reserved by import spools in flight (guarded by mu)
+	jobDisk  int64           // per-session temp-file budget in bytes; 0 = defaultJobDisk
 	results  map[string]*cached
 	order    []string
 	plans    map[string][]db.Statement
@@ -110,7 +112,7 @@ func (s *Server) newSession(ctx context.Context, c config.Connection) (*session,
 	ss := &session{
 		id: randID(8), conn: c, o: o, level: lvl, srv: s, stop: make(chan struct{}),
 		results: map[string]*cached{}, plans: map[string][]db.Statement{}, colCache: map[db.ObjRef][]db.Column{},
-		planSrc: map[string]string{}, planRows: map[string][]db.Change{}, jobs: map[string]*job{}, lastUsed: time.Now(),
+		planSrc: map[string]string{}, planRows: map[string][]db.Change{}, migs: map[string]*tools.Migration{}, jobs: map[string]*job{}, lastUsed: time.Now(),
 	}
 	s.mu.Lock()
 	full := len(s.sessions) >= maxSessions
