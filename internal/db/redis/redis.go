@@ -29,6 +29,8 @@ const maxKeys = 10000 // Objects stops listing here
 // cannot start deeper than this; a var so tests can lower it.
 var maxLoad = 100000
 
+var connectTimeout = 10 * time.Second // a var so tests can lower it
+
 func init() { db.Register(driver{}) }
 
 type driver struct{}
@@ -42,8 +44,15 @@ func (driver) Open(ctx context.Context, conn config.Connection, dial db.DialFunc
 	}
 	s := &session{opt: opt, cl: goredis.NewClient(&opt)}
 	s.db = opt.DB
-	if err := s.Ping(ctx); err != nil {
+	// The client dials five times per attempt and tries four times: without a limit a host that does not answer, or a
+	// TLS handshake with a port that does not speak TLS, holds the connect for as long as the caller waits.
+	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if err := s.Ping(pctx); err != nil {
 		s.cl.Close()
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("connect: no answer from %s within %s", opt.Addr, connectTimeout)
+		}
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 	s.info = "Redis"
@@ -71,6 +80,8 @@ func buildOptions(conn config.Connection, dial db.DialFunc) (goredis.Options, er
 		Username: conn.User,
 		Password: conn.Password,
 		PoolSize: 8,
+		// Without it a read ignores the caller's deadline.
+		ContextTimeoutEnabled: true,
 		// Maintenance notifications are a cluster-upgrade handshake we never need.
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	}
