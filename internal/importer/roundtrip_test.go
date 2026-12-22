@@ -55,7 +55,7 @@ var trips = []trip{
 		`SELECT id, HEX(bin), CAST(dt AS CHAR), CAST(d AS CHAR), g FROM T ORDER BY id`},
 	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
 		`CREATE TABLE T (id int IDENTITY(1,1) PRIMARY KEY, txt nvarchar(max), bin varbinary(9), dt datetime, dt2 datetime2, d date, dto datetimeoffset, n decimal(10,2), f float, b bit, g AS (upper(txt)), rv rowversion)`,
-		[]string{`INSERT INTO T (txt,bin,dt,dt2,d,dto,n,f,b) VALUES (N'it''s \ é 日本', 0x00ff27, '2024-01-02T03:04:05.123', '2024-01-02 03:04:05.1234567', '2024-01-02', '2024-01-02 03:04:05 +05:30', -1.50, -0.25, 1)`, `INSERT INTO T (txt) VALUES (NULL)`},
+		[]string{`INSERT INTO T (txt,bin,dt,dt2,d,dto,n,f,b) VALUES (N'it''s \ é 日本', 0x00ff27, '2024-01-02T03:04:05.123', '2024-01-02 03:04:05.1234567', '2024-01-02', '2024-01-02 03:04:05.1234567 +05:30', -1.50, -0.25, 1)`, `INSERT INTO T (txt) VALUES (NULL)`},
 		`SELECT id, CONVERT(varchar(40), bin, 1), CONVERT(varchar(40), dt, 126), CONVERT(varchar(40), dt2, 126), CONVERT(varchar(40), d, 126), CONVERT(varchar(40), dto, 126), g FROM T ORDER BY id`},
 	{"clickhouse", "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb",
 		`CREATE TABLE T (id Int64, txt String, dt DateTime, d64 DateTime64(3), d Date, n Decimal(10,2), f Float64, m UInt64 MATERIALIZED id * 2) ENGINE = MergeTree ORDER BY id`,
@@ -167,9 +167,6 @@ func TestSQLRoundTrip(t *testing.T) {
 func TestTextRoundTrip(t *testing.T) {
 	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
 		ctx := context.Background()
-		if c.name == "mssql" { // a text cell has six decimals and no offset
-			query(t, s, strings.Replace(on("FROM T "), "FROM", "UPDATE", 1)+"SET dt2 = NULL, dto = NULL")
-		}
 		before := content(t, s, ref, on(c.check))
 		comma := config.CSV{Delimiter: ";", Decimal: ",", NullAs: `\N`}
 		for _, f := range []string{"csv", "json"} {

@@ -3,6 +3,7 @@ package mssql
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -48,6 +49,13 @@ func TestNormalize(t *testing.T) {
 	}
 	if got := normalize([]byte{1}, "UNIQUEIDENTIFIER"); len(got.([]byte)) != 1 {
 		t.Errorf("a short guid stays as it is")
+	}
+	at := time.Date(2024, 1, 2, 3, 4, 5, 123456700, time.FixedZone("", 19800))
+	if got := normalize(at, "DATETIMEOFFSET"); got != "2024-01-02 03:04:05.1234567 +05:30" {
+		t.Errorf("datetimeoffset %v", got)
+	}
+	if got := db.FormatValue(normalize(at.UTC(), "DATETIME2")); got != "2024-01-01 21:34:05.1234567" {
+		t.Errorf("datetime2 %v", got)
 	}
 	if normalize(int32(5), "INT") != int64(5) || normalize(nil, "INT") != nil {
 		t.Error("numbers widen, NULL stays")

@@ -25,7 +25,7 @@ func FormatValue(v any) string {
 	case []byte:
 		return fmt.Sprintf("\\x%x", x)
 	case time.Time:
-		return x.Format("2006-01-02 15:04:05.999999")
+		return x.Format("2006-01-02 15:04:05.999999999")
 	case bool:
 		if x {
 			return "true"

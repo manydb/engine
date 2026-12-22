@@ -306,7 +306,7 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if err != nil {
 				return err
 			}
-			changes, err := tools.DataDiffChecked(a, b, pk)
+			changes, err := tools.DataDiffChecked(a, b, pk, sess.Caps().Dialect, fc)
 			if err != nil {
 				return err
 			}
