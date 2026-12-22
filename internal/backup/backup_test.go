@@ -374,6 +374,32 @@ func TestCommonOptionsForTool(t *testing.T) {
 	}
 }
 
+// #164: pg_dump, pg_restore and psql trust and present what the connection does.
+func TestPlanPostgresTLSFiles(t *testing.T) {
+	fakeTools(t, "pg_dump", "pg_restore", "psql")
+	c := config.Connection{Driver: "postgres", Host: "h", Port: 1, User: "u", Database: "d", SSLMode: "verify-full", SSLCA: "ca.pem", SSLCert: "c.pem", SSLKey: "k.pem"}
+	for _, o := range []struct {
+		format  string
+		restore bool
+	}{{"", false}, {"custom", false}, {"", true}, {"custom", true}} {
+		cmd, err := Plan(Options{Conn: c, File: "f.sql", Format: o.format}, o.restore)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := "\n" + strings.Join(cmd.Env, "\n") + "\n"
+		for _, want := range []string{"PGSSLMODE=verify-full", "PGSSLROOTCERT=ca.pem", "PGSSLCERT=c.pem", "PGSSLKEY=k.pem"} {
+			if !strings.Contains(env, "\n"+want+"\n") {
+				t.Errorf("%+v: %s is missing", o, want)
+			}
+		}
+	}
+	c.SSLCA, c.SSLCert, c.SSLKey = "", "", ""
+	cmd, err := Plan(Options{Conn: c, File: "f.sql"}, false)
+	if err != nil || strings.Contains(strings.Join(cmd.Env[len(os.Environ()):], " "), "PGSSLROOTCERT") {
+		t.Errorf("no files: %v", err)
+	}
+}
+
 // The tools dial on their own: "localhost" behind a tunnel must not become this machine.
 func TestPlanRefusesTunnels(t *testing.T) {
 	fakeTools(t, "pg_dump", "psql", "pg_restore", "mysqldump", "mysql", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")

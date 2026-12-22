@@ -80,3 +80,24 @@ func TestExplainTreeCockroach(t *testing.T) {
 		t.Error("statement")
 	}
 }
+
+// Whatever stands in front, the text sent must only plan: "EXPLAIN " + "ANALYZE DELETE ..." runs the DELETE.
+func TestExplainRefusesWhatWouldRun(t *testing.T) {
+	for _, s := range []string{"ANALYZE DELETE FROM t", "analyse delete from t", "(ANALYZE) DELETE FROM t", " ( analyze, verbose ) delete from t", "(DEBUG) DELETE FROM t",
+		"-- c\nANALYZE DELETE FROM t", "/* c */ANALYZE DELETE FROM t", "(/* c */ ANALYZE) DELETE FROM t", "/* a /* b */ */ ANALYZE DELETE FROM t", "/*!ANALYZE*/ DELETE FROM t",
+		"EXPLAIN ANALYZE DELETE FROM t", "VERBOSE ANALYZE DELETE FROM t", ""} {
+		if Explainable(s) {
+			t.Errorf("%q is explainable", s)
+		}
+		for _, mode := range []string{"text", "cockroach", "clickhouse", "postgres", "mysql"} {
+			if q := ExplainStatement(mode, s); q != "" {
+				t.Errorf("%s: %q becomes %q", mode, s, q)
+			}
+		}
+	}
+	for _, s := range []string{"SELECT 1", "(SELECT 1) UNION (SELECT 2)", "((select 1))", "-- name: x\nwith a as (select 1) select * from a", "DELETE FROM t", "analyzer_table", "/* c */ update t set a = 1"} {
+		if !Explainable(s) {
+			t.Errorf("%q is refused", s)
+		}
+	}
+}

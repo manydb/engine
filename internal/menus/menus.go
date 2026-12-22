@@ -10,7 +10,7 @@ import "strings"
 // key), else a menu-only id both UIs dispatch on. When is a ';'-separated list of predicates that must
 // all hold: an object kind (table, view, matview, function, procedure, sequence, type, collection, key,
 // schema, database, query, history), "tableish" (table | view | matview), "definition" (view | matview |
-// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field),
+// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field, or QueryBuilder: the dialect has a SELECT with joins),
 // "marked" (the item is in the sidebar multi-select) or "group" (the item is in a custom group).
 // UI is "" for both, "web" or "tui" when a UI cannot do it (the other UI greys it out and says why in Why).
 type Item struct {
@@ -108,6 +108,7 @@ var SidebarObject = []Item{
 	{Label: "Mark / unmark", Action: "mark"},
 	{Label: "Add to group…", Action: "group_add"},
 	{Label: "Remove from group", Action: "group_remove", When: "group"},
+	{Label: "Build a query…", Action: "query_builder", When: "tableish;cap:QueryBuilder"},
 	{Label: "Diagram", Action: "diagram", When: "tableish"},
 	{Label: "Set colour…", Action: "set_color", When: "tableish"},
 	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas"},

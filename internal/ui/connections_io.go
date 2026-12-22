@@ -28,17 +28,19 @@ func (w *welcome) exportConns() tea.Cmd {
 		{Key: "pass", Label: "Passphrase", Kind: fSecret, Hint: "required with passwords; empty writes plain TOML"},
 		{Key: "pw", Label: "Include passwords", Kind: fBool, Value: "false"},
 	}, func(v map[string]string) tea.Cmd {
-		var cs []config.Connection
-		for _, c := range w.a.d.Conns {
-			if v["scope"] == "all" || c.Group == v["scope"] || strings.HasPrefix(c.Group, v["scope"]+"/") {
-				cs = append(cs, c)
-			}
+		group := v["scope"]
+		if group == "all" {
+			group = ""
 		}
+		cs, left := config.Exportable(w.a.d.Conns, group)
 		path := strings.TrimSpace(v["path"])
 		return w.a.ifFree(func() tea.Cmd {
 			err := writeAtomic(path, func(f io.Writer) error { return config.ExportConnections(f, cs, v["pass"], v["pw"] == "true") })
 			if err != nil {
 				return w.a.fail(err)
+			}
+			if left > 0 {
+				return w.a.say("exported %s, left out %d from a connection source: %s", plural(len(cs), "connection"), left, path)
 			}
 			return w.a.say("exported %s to %s", plural(len(cs), "connection"), path)
 		}, path)
@@ -70,25 +72,22 @@ func (w *welcome) importConns() tea.Cmd {
 			return w.a.fail(err)
 		}
 		old := slices.Clone(w.a.d.Conns)
-		taken := map[string]bool{}
-		for _, c := range w.a.d.Conns {
-			taken[c.Name] = true
-		}
-		for _, c := range cs {
-			for taken[c.Name] {
-				c.Name += " (imported)"
-			}
-			taken[c.Name] = true
-			c.Source = ""
-			w.a.d.Conns = append(w.a.d.Conns, c)
-		}
+		added, renamed := config.Imported(old, cs)
+		w.a.d.Conns = append(w.a.d.Conns, added...)
 		if err := w.a.saveConns(); err != nil {
 			w.a.d.Conns = old // nothing reached connections.toml: show nothing imported
 			return w.a.fail(err)
 		}
 		msg := "imported " + plural(len(cs), "connection")
+		var lines []string // in a window: the status line would cut the lists
+		if len(renamed) > 0 {
+			lines = append(append(lines, "Renamed, the name was taken:"), renamed...)
+		}
 		if len(dropped) > 0 { // password_cmd, bootstrap and key files from a shared file are not trusted
-			msg += "; left out for safety: " + strings.Join(dropped, ", ")
+			lines = append(append(lines, "Left out for safety:"), dropped...)
+		}
+		if len(lines) > 0 {
+			w.a.push(&textViewDlg{title: "I" + msg[1:], lines: cleanLines(lines)}) // the names are the file's
 		}
 		return w.a.say("%s", msg)
 	}).checked(func(v map[string]string) error { // a missing file or a wrong passphrase keeps the form open
