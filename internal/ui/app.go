@@ -501,7 +501,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
 		a.active, a.inWS = len(a.wss)-1, true
-		cmds := []tea.Cmd{a.say("connected to %s", c.Name), w.boot(w.init), w.restoreTabs()}
+		w.logBootstrap()
+		cmds := []tea.Cmd{a.say("connected to %s", c.Name), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))
 		}
@@ -529,15 +530,13 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.lost = false
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
 		old.Close()
-		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.boot(func() tea.Cmd {
-			loads := []tea.Cmd{w.sb.load()}
-			for _, t := range w.tabs {
-				if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
-					loads = append(loads, tt.load())
-				}
+		w.logBootstrap()
+		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.sb.load()}
+		for _, t := range w.tabs {
+			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
+				cmds = append(cmds, tt.load())
 			}
-			return tea.Batch(loads...)
-		})}
+		}
 		return a, tea.Batch(cmds...)
 	case wsMsg:
 		if len(a.overlays) > 0 && !a.passesSlowPrompt(m) { // results that would open a dialog over the current one wait until it closes
