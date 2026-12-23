@@ -142,7 +142,7 @@ func (ss *session) usePin(tab string) (sess db.Session, release func(), err erro
 
 // saveOn is the session the edits of a query tab's result are planned and sent on, as in the terminal: the tab's own
 // connection while it has one, so that they join its open transaction, else the pool.
-func (ss *session) saveOn(tab string) (db.Session, func(), error) {
+func (ss *session) saveOn(tab string, ref db.ObjRef) (db.Session, func(), error) {
 	if err := ss.lostTx(tab); err != nil {
 		return nil, nil, err
 	}
@@ -152,7 +152,7 @@ func (ss *session) saveOn(tab string) (db.Session, func(), error) {
 	}
 	ss.pinMu.Unlock()
 	sess, release, err := ss.usePin(tab)
-	if err == nil && tab != "" && ss.otherNames(tab, sess) {
+	if err == nil && tab != "" && ss.otherNames(tab, sess) && !db.SameTable(ref, sess, ss.o.Sess) {
 		release()
 		return nil, nil, bad("%v", db.ErrOtherNames)
 	}
