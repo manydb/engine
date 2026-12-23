@@ -160,6 +160,9 @@ func (d Dialect) BytesLiteral(b []byte) string {
 
 // Literal renders v as a SQL literal for Preview/history display (never used for execution).
 func (d Dialect) Literal(v any) string {
+	if t, ok := v.(time.Time); ok && t.Location() == dayOnly {
+		return "'" + FormatValue(t) + "'"
+	}
 	switch x := v.(type) {
 	case nil:
 		return "NULL"

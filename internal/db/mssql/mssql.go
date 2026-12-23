@@ -310,6 +310,9 @@ func normalize(v any, typ string) any {
 		}
 		return b
 	}
+	if t, ok := v.(time.Time); ok && typ == "DATE" {
+		return db.Day(t)
+	}
 	if t, ok := v.(time.Time); ok && typ == "DATETIMEOFFSET" { // text, as PostgreSQL's timestamptz: a time.Time is shown without its offset
 		return t.Format("2006-01-02 15:04:05.9999999 -07:00")
 	}

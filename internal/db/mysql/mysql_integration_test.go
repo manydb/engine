@@ -274,7 +274,7 @@ func TestIntegrationExecValues(t *testing.T) {
 		asJSON = "'{\"a\": 1}'"
 	}
 	r := exec(t, s, "SELECT CAST(1 AS DECIMAL(10,2)), CAST(-1 AS SIGNED), CAST(1 AS UNSIGNED), 1.5e0, 'x', X'01ff', DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05', NULL, "+asJSON+", TIME '12:30:00'")
-	want := []any{"1.00", int64(-1), uint64(1), 1.5, "x", []byte{1, 0xff}, time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), nil, `{"a": 1}`, "12:30:00"}
+	want := []any{"1.00", int64(-1), uint64(1), 1.5, "x", []byte{1, 0xff}, db.Day(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)), time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), nil, `{"a": 1}`, "12:30:00"}
 	if s.maria { // MariaDB types CAST(.. AS UNSIGNED) as an unsigned INT, which the driver reads as int64
 		want[2], want[9] = int64(1), `{"a": 1}`
 	}
@@ -431,7 +431,7 @@ func TestIntegrationPlanApply(t *testing.T) {
 		{Col: "made", Val: db.Expr("NOW()")}, {Col: "n", Val: db.Default}}})
 	apply(db.Change{Kind: db.Update, ObjRef: o, Key: []db.KeyVal{{Col: "id", Val: "7"}}, Set: []db.KeyVal{{Col: "name", Val: db.Empty}, {Col: "amount", Val: db.Null}, {Col: "d", Val: "2025-03-04"}}})
 	r := exec(t, s, "SELECT id, name, d, amount, n FROM "+q(tbl))
-	if len(r.Rows) != 1 || r.Rows[0][0] != int64(7) || r.Rows[0][1] != "" || r.Rows[0][2] != time.Date(2025, 3, 4, 0, 0, 0, 0, time.UTC) || r.Rows[0][3] != nil || r.Rows[0][4] != int64(5) {
+	if len(r.Rows) != 1 || r.Rows[0][0] != int64(7) || r.Rows[0][1] != "" || r.Rows[0][2] != db.Day(time.Date(2025, 3, 4, 0, 0, 0, 0, time.UTC)) || r.Rows[0][3] != nil || r.Rows[0][4] != int64(5) {
 		t.Errorf("after update: %#v", r.Rows)
 	}
 	apply(db.Change{Kind: db.Delete, ObjRef: o, Key: []db.KeyVal{{Col: "id", Val: "7"}}})
@@ -1069,7 +1069,7 @@ func TestIntegrationPartialDates(t *testing.T) {
 	exec(t, s, "INSERT INTO "+name+" VALUES (1, '2024-05-00', '2024-00-00 01:02:03', '2024-05-06 07:08:09.123456', '0000-00-00'), (2, '2024-05-06', '2024-05-06 07:08:09.120', NULL, '2024-05-06'), (3, '2024-02-31', NULL, NULL, NULL)")
 	day := time.Date(2024, 5, 6, 0, 0, 0, 0, time.UTC)
 	at := func(ns int) time.Time { return time.Date(2024, 5, 6, 7, 8, 9, ns, time.UTC) }
-	want := [][]any{{int64(1), "2024-05-00", "2024-00-00 01:02:03.000", at(123456000), "0000-00-00 00:00:00"}, {int64(2), day, at(120e6), nil, day}, {int64(3), "2024-02-31", nil, nil, nil}}
+	want := [][]any{{int64(1), "2024-05-00", "2024-00-00 01:02:03.000", at(123456000), "0000-00-00 00:00:00"}, {int64(2), db.Day(day), at(120e6), nil, day}, {int64(3), "2024-02-31", nil, nil, nil}}
 	rows, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref(name)})
 	if err != nil {
 		t.Fatal(err)

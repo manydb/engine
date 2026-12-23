@@ -670,6 +670,9 @@ func fromBytes(b []byte, typ string) any {
 			layout = "2006-01-02"
 		}
 		if t, err := time.Parse(layout, string(b)); err == nil { // 2024-05-00, 0000-00-00 and 2024-02-31 stay text
+			if typ == "DATE" {
+				return db.Day(t)
+			}
 			return t
 		}
 	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "GEOMETRY", "VECTOR":

@@ -202,6 +202,12 @@ func normalize(tm *pgtype.Map, oid uint32, b []byte) any {
 	case pgtype.DateOID, pgtype.TimestampOID:
 		var t time.Time
 		if err := tm.Scan(oid, pgtype.TextFormatCode, b, &t); err == nil { // infinity falls through as text
+			switch {
+			case oid == pgtype.DateOID && t.Year() < 1: // 0044-03-15 BC is the year -43 to Go: the server's text is right
+				return s
+			case oid == pgtype.DateOID:
+				return db.Day(t)
+			}
 			return t
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplit(t *testing.T) {
@@ -571,5 +572,20 @@ func TestBuildSelectEndsTheOrderWithTheKey(t *testing.T) {
 	q.Sort = []Sort{{Column: "c"}}
 	if text, _, _ := BuildSelect(CQL, q, nil); strings.Contains(text, `, "a"`) {
 		t.Errorf("CQL orders by clustering columns only: %s", text)
+	}
+}
+
+// A calendar day is printed without a clock and stays a time; midnight of a timestamp keeps its clock.
+func TestDay(t *testing.T) {
+	at := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
+	day := Day(at)
+	if got := FormatValue(day); got != "2020-01-02" {
+		t.Errorf("day %s", got)
+	}
+	if got := FormatValue(at); got != "2020-01-02 00:00:00" {
+		t.Errorf("midnight %s", got)
+	}
+	if !day.Equal(at) || (Dialect{}).Literal(day) != "'2020-01-02'" || (Dialect{}).Literal(at) != "'2020-01-02 00:00:00'" {
+		t.Errorf("%v %s %s", day, (Dialect{}).Literal(day), (Dialect{}).Literal(at))
 	}
 }
