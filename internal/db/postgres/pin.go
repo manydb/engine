@@ -132,8 +132,12 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if db.CopyFromStdin(stmt) {
 		return nil, db.ErrCopyFromStdin
 	}
+	if s.c.IsClosed() {
+		s.inTx.Store(false)
+		return nil, db.ErrPinGone
+	}
 	if err := s.p.syncPath(ctx, s.c); err != nil {
-		return nil, err
+		return nil, s.lost(err)
 	}
 	db.YieldFor(db.CursorServer(s.session.c), "postgres", stmt)
 	// fetch never cancels on a pinned connection (it drains the rest), but draining a huge result is slow:
@@ -148,10 +152,13 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	}
 	res, err := s.c.fetch(ctx, s.p, sql, nil, limit)
 	s.escapes.Store(s.c.backslashEscapes())
-	s.inTx.Store(s.c.PgConn().TxStatus() != 'I')
 	s.forgetDefinitions(stmt)
 	if err != nil {
-		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
+		err = s.lost(db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered))
+	}
+	s.inTx.Store(!s.c.IsClosed() && s.c.PgConn().TxStatus() != 'I') // pgx keeps the last status of a closed connection
+	if err != nil {
+		return nil, err
 	}
 	s.c.moved = s.c.moved || db.MovesNames("postgres", stmt)
 	if trim > 0 && len(res.Rows) > trim {
@@ -160,6 +167,15 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// lost completes err when the connection broke on it. No other one takes its place: what was meant for the transaction
+// would be saved on its own there.
+func (s *pinned) lost(err error) error {
+	if err == nil || !s.c.IsClosed() {
+		return err
+	}
+	return db.PinLost(err, s.inTx.Swap(false))
 }
 
 // ExecCursor never leaves a result open: the connection holds the user's transaction and serves the next statement.
@@ -201,18 +217,22 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 	if err := noCopy(stmts); err != nil {
 		return err
 	}
+	if s.c.IsClosed() {
+		s.inTx.Store(false)
+		return db.ErrPinGone
+	}
 	db.YieldCursors(db.CursorServer(s.session.c))
 	defer s.forgetAllDefinitions()
 	s.session.colMu.Lock()
 	s.session.cols = map[string][]string{} // structure may change
 	s.session.colMu.Unlock()
 	if err := s.p.syncPath(ctx, s.c); err != nil {
-		return err
+		return s.lost(err)
 	}
 	idle := s.c.PgConn().TxStatus() == 'I'
 	own := idle && wantTx(s.session.caps.Transactions, stmts)
 	err := s.session.applyOn(ctx, s.c.Conn, own, stmts)
-	return autocommitError(err, idle && !own && s.c.IsClosed())
+	return s.lost(autocommitError(err, idle && !own && s.c.IsClosed()))
 }
 
 // applyOn runs stmts on ex, wrapped in BEGIN/COMMIT (ROLLBACK on error) when own is set.
