@@ -151,7 +151,7 @@ func TestSplitLineProtocol(t *testing.T) {
 
 func TestHoldsMasked(t *testing.T) {
 	for v, want := range map[any]bool{Masked: true, `{"a":[{"b":"` + Masked + `"}]}`: true, ` ["` + Masked + `"]`: true, `{"a":"\u2022\u2022\u2022\u2022\u2022\u2022"}`: true, "{a," + Masked + "}": true,
-		RowID{ID: Masked}: true, `{"a":1}`: false, "see " + Masked: false, nil: false, Null: false, int64(3): false} {
+		RowID{ID: Masked}: true, JSONValue(`"` + Masked + `"`): true, JSONValue(`{"a":"` + Masked + `"}`): true, JSONValue(`"see ` + Masked + `"`): false, JSONValue("5"): false, `{"a":1}`: false, "see " + Masked: false, nil: false, Null: false, int64(3): false} {
 		if got := HoldsMasked(v); got != want {
 			t.Errorf("%v: %v", v, got)
 		}

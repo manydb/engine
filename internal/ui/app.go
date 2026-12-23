@@ -178,7 +178,7 @@ func (a *App) Init() tea.Cmd {
 	if a.passcodeSet() { // the app starts locked
 		a.lock()
 	}
-	if themeName(a.d.Cfg.Theme.Name) == "auto" {
+	if a.d.Cfg.Theme.Name == "auto" {
 		cmds = append(cmds, tea.RequestBackgroundColor) // answered by a BackgroundColorMsg
 	}
 	if up := a.d.Update; up != nil && a.d.Cfg.General.AutoUpdate {

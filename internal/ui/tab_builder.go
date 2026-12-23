@@ -732,6 +732,8 @@ func (t *builderTab) sqlView(th Theme, W int) []string {
 func fitCells(cells []bCell, W int) []bCell {
 	cells, ws, room := slices.Clone(cells), make([]int, len(cells)), W
 	for i, c := range cells {
+		c.text = oneLine(c.text)
+		cells[i].text = c.text
 		if c.set != nil {
 			room -= 13
 			continue
