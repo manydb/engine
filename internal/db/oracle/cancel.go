@@ -115,7 +115,11 @@ func (c *conn) watch(ctx context.Context) func(error) error {
 func (c *conn) panicked(err *error) {
 	if p := recover(); p != nil {
 		c.Abort()
-		*err = fmt.Errorf("the driver failed on this result (%v): leave out or convert the columns of unusual types", p)
+		lost := ""
+		if c.inTx.Load() {
+			lost = "; its connection was closed, which rolled the open transaction back"
+		}
+		*err = fmt.Errorf("the driver failed on this result (%v): leave out or convert the columns of unusual types%s", p, lost)
 	}
 }
 

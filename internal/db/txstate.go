@@ -59,6 +59,9 @@ func TxVerb(dialect, stmt string) int {
 			return 1
 		}
 	case "COMMIT", "END", "ABORT":
+		if w[0] != "COMMIT" && (dialect == "mssql" || dialect == "oracle") { // the end of a block
+			return 0
+		}
 		if next == "" || next == ";" || next == "TRANSACTION" || next == "WORK" || next == "TRAN" || next == "AND" {
 			return -1
 		}
@@ -69,6 +72,19 @@ func TxVerb(dialect, stmt string) int {
 			}
 		}
 		return -1
+	}
+	return 0
+}
+
+// LoneTxVerb is TxVerb for a statement that is the verb and nothing else, 0 for any other: a T-SQL batch or a block may
+// begin with BEGIN TRANSACTION and go on, and COMMIT or ROLLBACK may name what they end.
+func LoneTxVerb(dialect, stmt string) int {
+	w := upper(scan(dialect, stmt))
+	for len(w) > 0 && w[len(w)-1] == ";" {
+		w = w[:len(w)-1]
+	}
+	if len(w) == 1 || len(w) == 2 && (w[1] == "TRANSACTION" || w[1] == "TRAN" || w[1] == "WORK") {
+		return TxVerb(dialect, stmt)
 	}
 	return 0
 }

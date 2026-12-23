@@ -721,7 +721,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			target[i] = m
 		}
 		if target[i] != "" {
-			typ := "TEXT"
+			typ := textType(dialect)
 			if t := o.ColumnTypes[target[i]]; t != "" {
 				typ = t
 			} else if t := o.ColumnTypes[c]; t != "" {
@@ -796,11 +796,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 	}
 	// the transaction opens before the CREATE, so a failure in the data takes the new table with it
-	begin := map[string]string{"postgres": "BEGIN", "mysql": "BEGIN", "sqlite": "BEGIN", "mssql": "BEGIN TRANSACTION"}[dialect]
+	begin := map[string]string{"postgres": "BEGIN", "mysql": "BEGIN", "sqlite": "BEGIN", "oracle": "BEGIN", "mssql": "BEGIN TRANSACTION"}[dialect]
 	if mysqlish {
 		begin = "BEGIN"
 	}
-	if begin != "" && sess.Caps().Transactions { // elsewhere (Oracle) Apply does not join an open transaction
+	if begin != "" && sess.Caps().Transactions {
 		if pn, ok := sess.(db.Pinner); ok {
 			pin, perr := pn.Pin(ctx)
 			if perr != nil {
@@ -810,7 +810,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				pin.Close()
 				return fmt.Errorf("begin: %w", berr)
 			}
-			ap, inTx = pin, true
+			ap, inTx, ctx = pin, true, db.OwnTx(ctx)
 			defer func() { // one transaction for the whole file: all rows or none
 				defer pin.Close()
 				if err != nil {
@@ -822,6 +822,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					if created && (o.Driver == config.MySQL || o.Driver == config.MariaDB) {
 						// MySQL commits CREATE TABLE implicitly, so the rollback does not take the table with it
 						err = fmt.Errorf("%w (rolled back; the new table stays, MySQL commits CREATE TABLE)", err)
+					} else if created && dialect == "oracle" {
+						err = fmt.Errorf("%w (rolled back; the new table stays, Oracle commits CREATE TABLE)", err)
 					} else {
 						err = fmt.Errorf("%w (rolled back, no rows were imported)", err)
 					}
@@ -1019,6 +1021,17 @@ func input(r io.Reader, o Options) (io.Reader, error) {
 		return nil, fmt.Errorf("this is not a text file, so not %s", strings.ToUpper(string(o.Source)))
 	}
 	return decode(br, o.Encoding)
+}
+
+// textType is the type of a created column: any text.
+func textType(dialect string) string {
+	switch dialect {
+	case "oracle":
+		return "VARCHAR2(4000)"
+	case "bigquery":
+		return "STRING"
+	}
+	return "TEXT"
 }
 
 // decode wraps r so the rest of the package sees UTF-8. A byte the chosen encoding cannot map would come out as

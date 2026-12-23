@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"manydb/internal/db"
@@ -23,6 +24,13 @@ type Queryer interface {
 type SQLOptions struct {
 	// Normalize converts a scanned value (typ is the driver's type name). Nil = Widen.
 	Normalize func(v any, typ string) any
+	// HoldTx: the driver commits every statement unless database/sql holds the transaction (Oracle), so a BEGIN, COMMIT
+	// or ROLLBACK that stands alone (db.LoneTxVerb) goes through it on a pinned connection. Everything else is sent.
+	HoldTx bool
+	// OpenTx reads from the driver's connection whether the statements that ran on it left a transaction open (SQL Server:
+	// nothing in the text of a batch tells). It must not send anything: a query of ours would change what the user's next
+	// statement finds in @@ROWCOUNT and @@ERROR. A pinned session then answers db.TxReporter. Nil = the UIs guess.
+	OpenTx func(driverConn any) bool
 	// Locks reports a query that takes row locks which outlive it (Oracle SELECT ... FOR UPDATE has no autocommit): off
 	// a pinned connection they are given back at once, as every other engine does.
 	Locks func(stmt string) bool
@@ -51,10 +59,12 @@ type SQLBackend struct {
 	Opts SQLOptions
 
 	mu     sync.Mutex
-	pinned bool      // every statement runs on conn
-	conn   *sql.Conn // nil once a pinned backend is closed
-	script *script   // set when it is pinned to run a file
-	abort  func()    // ends a statement that is still running on conn, and the connection with it; nil = no way to
+	pinned bool        // every statement runs on conn
+	conn   *sql.Conn   // nil once a pinned backend is closed
+	script *script     // set when it is pinned to run a file
+	abort  func()      // ends a statement that is still running on conn, and the connection with it; nil = no way to
+	tx     *sql.Tx     // HoldTx: the open transaction of a pinned connection
+	inTx   atomic.Bool // OpenTx: its answer after the last statement
 }
 
 // Aborter is a driver connection that can be ended while a statement runs on it.
@@ -110,6 +120,10 @@ func (b *SQLBackend) Close() error {
 		defer b.mu.Unlock()
 		if b.conn == nil {
 			return nil
+		}
+		if b.tx != nil {
+			b.tx.Rollback()
+			b.tx = nil
 		}
 		b.conn.ExecContext(context.Background(), "ROLLBACK") // no transaction open: the error is the expected answer
 		if b.script != nil {
@@ -238,6 +252,17 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 		defer b.mu.Unlock()
 		q = b.conn
+		if b.Opts.OpenTx != nil {
+			defer b.askTx()
+		}
+		if b.Opts.HoldTx {
+			if done, err := b.txVerb(text); done {
+				return &db.Result{Message: "Statement executed"}, err
+			}
+		}
+		if b.tx != nil {
+			q = b.tx
+		}
 	}
 	if !b.pinned && db.TxVerb(b.Opts.Dialect, text) == 1 { // the pool does not end a transaction on a connection it takes back
 		c, err := b.DB.Conn(ctx)
@@ -352,12 +377,44 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 	return nil
 }
 
+// txVerb runs a BEGIN, COMMIT or ROLLBACK of a pinned connection (mu held); done is false for any other statement.
+func (b *SQLBackend) txVerb(text string) (done bool, err error) {
+	switch v := db.LoneTxVerb(b.Opts.Dialect, text); {
+	case v > 0 && b.tx != nil:
+		return true, errors.New("a transaction is already open")
+	case v > 0: // not the statement's context: the transaction outlives it
+		b.tx, err = b.conn.BeginTx(context.Background(), nil)
+		return true, err
+	case v < 0 && b.tx != nil:
+		tx := b.tx
+		b.tx = nil
+		if FirstWord(text) == "ROLLBACK" {
+			return true, tx.Rollback()
+		}
+		return true, db.StatementError(b.Opts.Dialect, text, tx.Commit(), b.Opts.Answered)
+	}
+	return false, nil
+}
+
+// askTx asks OpenTx about the pinned connection (mu held). A connection that is lost has no transaction.
+func (b *SQLBackend) askTx() (open bool) {
+	b.conn.Raw(func(dc any) error {
+		open = b.Opts.OpenTx(dc)
+		return nil
+	})
+	b.inTx.Store(open)
+	return open
+}
+
 func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
 	if b.pinned {
 		if err := b.lock(ctx); err != nil {
 			return 0, err
 		}
 		defer b.mu.Unlock()
+		if b.Opts.OpenTx != nil {
+			defer b.askTx()
+		}
 	}
 	if b.script != nil {
 		return b.runScript(ctx, stmts, atomic)
@@ -366,6 +423,9 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 		var q Queryer = b.DB
 		if b.pinned {
 			q = b.conn
+		}
+		if b.tx != nil {
+			q = b.tx
 		}
 		for i := range stmts {
 			if err := b.runOne(ctx, q, stmts, i); err != nil {

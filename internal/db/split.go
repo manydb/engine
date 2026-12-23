@@ -430,6 +430,8 @@ func bodyOf(dialect string, up []string) bodyKind {
 		return noBody
 	}
 	switch {
+	case dialect == "oracle" && len(up) == 1 && up[0] == "BEGIN": // BEGIN; opens no block, but a transaction on a pinned connection
+		return noBody
 	case dialect == "cql" && up[0] == "BEGIN":
 		return cqlBatch
 	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE" || up[0] == "WITH" && len(up) > 1 && (up[1] == "FUNCTION" || up[1] == "PROCEDURE")):
