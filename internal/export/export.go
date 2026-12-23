@@ -177,7 +177,6 @@ var unsortable = map[string][]string{
 // a column was left out.
 func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, unique bool) {
 	var rest []db.Sort
-	left := false
 	dialect := sess.Caps().Dialect
 	if dialect == "cql" { // Cassandra reads a table in token order, always the same, and refuses ORDER BY outside one partition
 		return nil, false
@@ -192,7 +191,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 		case c.PK:
 			sort = append(sort, db.Sort{Column: c.Name})
 		case slices.Contains(unsortable[dialect], typ):
-			left = true
+			continue // shortcut: rows that differ only here come in any order
 		default:
 			rest = append(rest, db.Sort{Column: c.Name})
 		}
@@ -200,13 +199,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 	if unique {
 		return sort, true
 	}
-	sort = append(sort, rest...)
-	// Rows that differ only in a column left out would come in any order: PostgreSQL's row address tells them apart.
-	// shortcut: SQL Server and Oracle have no such column to sort by, and neither does a view.
-	if left && strings.HasPrefix(sess.ServerInfo(), "PostgreSQL ") && (ref.Kind == db.KindTable || ref.Kind == db.KindMatView) {
-		sort = append(sort, db.Sort{Column: "tableoid"}, db.Sort{Column: "ctid"})
-	}
-	return sort, false
+	return append(sort, rest...), false
 }
 
 // lastKey is the value of the key column in the page's last row, when it is an integer.

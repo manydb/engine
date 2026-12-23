@@ -186,6 +186,7 @@ type RowQuery struct {
 	Limit   int
 	Offset  int
 	Key     []string // primary key columns in key order; they come last in the order of the rows, so that pages are stable
+	Tie     []string // SQL expressions that order rows with equal values where there is no Key: a row address. Only drivers set it
 	// Seek reads the page after a key value instead of skipping Offset rows, which makes walking a whole table
 	// linear: OFFSET n re-reads the n rows before it on every page. Only the engines CanSeek names honour it, and
 	// only with rows sorted by that one column ascending.

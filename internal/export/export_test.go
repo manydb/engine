@@ -401,7 +401,7 @@ func TestTableSortsWithoutUnsortableColumns(t *testing.T) {
 		kind          db.Kind
 		want          string
 	}{
-		{"postgres", "PostgreSQL 16.2", db.KindTable, "[{a false} {b false} {tableoid false} {ctid false}]"},
+		{"postgres", "PostgreSQL 16.2", db.KindTable, "[{a false} {b false}]"},
 		{"postgres", "PostgreSQL 16.2", db.KindView, "[{a false} {b false}]"},
 		{"postgres", "CockroachDB v25.4.1", db.KindTable, "[{a false} {b false}]"},
 		{"mysql", "MySQL 8.4", db.KindTable, "[{a false} {j false} {js false} {p false} {b false}]"},

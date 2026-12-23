@@ -62,6 +62,7 @@ var engine = &sqlbase.Engine{
 	Kill:        kill,
 	Autocommit:  dbStatement.MatchString,
 	Cursor:      rowVersions,
+	PageOrder:   pageOrder,
 	Plan:        plan,
 	Searchable: func(typ string) bool {
 		t := strings.ToLower(typ)

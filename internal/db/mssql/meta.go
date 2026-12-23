@@ -290,6 +290,22 @@ func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bo
 	return sqlbase.Int(res.Rows[0][0]), true
 }
 
+// pageOrder: a heap or a clustered index is read in the order it is stored in, unless several threads share the work, so
+// that costs nothing. Another sort, or a filter, for which an index may be used for one page and not for the next, is
+// settled by the place of the row on disk. Column stores and memory-optimized tables have no such place.
+func pageOrder(ctx context.Context, s *sqlbase.Session, q *db.RowQuery) (func(string) string, bool) {
+	res, err := s.Q(ctx, `SELECT 1 FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id
+		WHERE i.object_id = OBJECT_ID(@p1) AND i.type IN (0, 1) AND t.is_external = 0 AND t.is_memory_optimized = 0`, oid(s.Full(q.ObjRef)))
+	if err != nil || len(res.Rows) != 1 {
+		return nil, false
+	}
+	if len(q.Sort) == 0 && len(q.Filters.Active()) == 0 {
+		return func(text string) string { return text + " OPTION (MAXDOP 1)" }, true
+	}
+	q.Tie = []string{"%%physloc%%"}
+	return nil, true
+}
+
 var collationRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 func admin(s *sqlbase.Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, bool, error) {
