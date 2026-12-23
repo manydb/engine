@@ -3,6 +3,7 @@ package db
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // joinRe finds the words that can make several statements of a T-SQL script one batch. Most scripts have none.
@@ -154,9 +155,86 @@ func lastUse(w []string, used map[string]int, end int) int {
 	return last
 }
 
-// mariaBlock is the state of a compound statement outside a routine (MariaDB): IF … THEN …; END IF, CASE, LOOP, WHILE,
-// REPEAT, FOR and BEGIN NOT ATOMIC. stack holds the open blocks, "(CASE" for a CASE expression.
-type mariaBlock struct{ stack []string }
+// flowBlock is the state of a compound statement outside a routine (MariaDB): IF … THEN …; END IF, CASE, LOOP, WHILE,
+// REPEAT, FOR and BEGIN NOT ATOMIC. stack holds the open blocks, "(CASE" for a CASE expression. On BigQuery and Snowflake
+// it reads routines too, BEGIN alone opens a block there, and "DECLARE" on the stack is a Snowflake block before its BEGIN.
+type flowBlock struct {
+	dialect string // "bigquery", "snowflake" or "" for MariaDB
+	stack   []string
+	head    bool // in the head of a routine: the BEGIN or DECLARE to come is its body
+	routine int  // how many blocks were open where the routine being read began, itself included; 0 = none
+	leaves  bool // BigQuery: a RETURN or RAISE that ends the script, and so decides about all that follows
+}
+
+// scripted are the engines whose scripting language is read by flowBlock, routines included.
+func scripted(dialect string) bool { return dialect == "bigquery" || dialect == "snowflake" }
+
+// plainSpace makes each Unicode blank an ASCII one, for scan, which takes most of them for letters.
+func plainSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\r' && unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// opensScript: a BigQuery or Snowflake statement whose first words say that it holds others.
+func opensScript(dialect string, up []string) bool {
+	if dialect == "bigquery" && len(up) > 2 && up[1] == ":" { // a label
+		up = up[2:]
+	}
+	if len(up) == 0 {
+		return false
+	}
+	switch up[0] {
+	case "IF", "CASE", "LOOP", "WHILE", "REPEAT", "FOR", "DECLARE":
+		return true
+	case "BEGIN":
+		return !beginsTx(dialect, up)
+	case "RETURN", "RAISE":
+		return dialect == "bigquery"
+	case "WITH": // WITH p AS PROCEDURE () … AS BEGIN … END CALL p()
+		return dialect == "snowflake" && len(up) > 3 && up[2] == "AS" && up[3] == "PROCEDURE"
+	}
+	return false
+}
+
+// beginsTx tells the BEGIN of a transaction from that of a block: up starts with it and ends where its ; is.
+func beginsTx(dialect string, up []string) bool {
+	if len(up) == 1 || up[1] == ";" {
+		return true
+	}
+	switch up[1] {
+	case "TRANSACTION":
+	case "WORK", "NAME":
+		if dialect != "snowflake" {
+			return false
+		}
+	default:
+		return false
+	}
+	return len(up) < 3 || up[2] != ":" // BEGIN name := 1
+}
+
+// makesRoutine: a CREATE or ALTER of something that can have a block for its body.
+func makesRoutine(dialect string, up []string) bool {
+	if len(up) == 0 || up[0] != "CREATE" && up[0] != "ALTER" {
+		return false
+	}
+	for _, w := range up[1:min(len(up), 8)] {
+		switch w {
+		case "OR", "REPLACE", "ALTER", "TEMP", "TEMPORARY", "SECURE":
+		case "PROCEDURE":
+			return true
+		case "FUNCTION", "TASK", "ALERT":
+			return dialect == "snowflake"
+		default:
+			return false
+		}
+	}
+	return false
+}
 
 // opensMariaBlock: a statement that starts with one of the words, after a label or not. MySQL has none of them outside a
 // routine, and a plain BEGIN is a transaction on both.
@@ -178,8 +256,8 @@ func opensMariaBlock(up []string) bool {
 
 // read takes in the text up to the next ; and reports whether a block is still open after it. IF and
 // REPEAT are functions too and CASE is an expression, so a word only opens a block where a statement can start.
-func (b *mariaBlock) read(up []string) bool {
-	start, declare := true, false
+func (b *flowBlock) read(up []string) bool {
+	start, declare, script := true, false, b.dialect != ""
 	for i := 0; i < len(up); i++ {
 		w, here := up[i], start
 		start = false
@@ -188,11 +266,50 @@ func (b *mariaBlock) read(up []string) bool {
 			top = b.stack[len(b.stack)-1]
 		}
 		if here && w != ";" {
-			declare = w == "DECLARE"
+			declare = w == "DECLARE" && !script
+		}
+		if script {
+			prev := ""
+			if i > 0 {
+				prev = up[i-1]
+			}
+			if prev == "." || prev == ":" && b.dialect == "snowflake" { // a name, a bound variable or a path into a VARIANT
+				continue
+			}
+			switch {
+			case here && makesRoutine(b.dialect, up[i:]), b.dialect == "snowflake" && w == "PROCEDURE" && (prev == "AS" || top == "DECLARE"):
+				b.head = true
+			case b.head && (w == "BEGIN" || w == "DECLARE" && b.dialect == "snowflake") && prev != "(" && prev != ",": // not an argument
+				b.head, b.stack, start = false, append(b.stack, w), true
+				if b.routine == 0 {
+					b.routine = len(b.stack)
+				}
+				continue
+			case here && w == "DECLARE" && b.dialect == "snowflake":
+				b.stack = append(b.stack, w)
+				start = true
+			case here && w == "BEGIN" && beginsTx(b.dialect, up[i:]):
+				continue
+			case here && w == "BEGIN" && top == "DECLARE":
+				b.stack[len(b.stack)-1], start = w, true
+				continue
+			case here && (w == "RETURN" || w == "RAISE"):
+				b.leaves = b.leaves || b.dialect == "bigquery" && b.routine == 0
+			case w == "THEN" && top == "BEGIN": // EXCEPTION WHEN … THEN
+				start = true
+				continue
+			case w == "LOOP" && !here && (top == "WHILE" || top == "FOR"): // Snowflake takes it for DO
+				start = true
+				continue
+			case w == "END" && !here && top != "(CASE" && !(top == "REPEAT" && i+1 < len(up) && up[i+1] == top): // a name: only UNTIL has no ; before it
+				continue
+			case w == ":" && b.dialect == "snowflake": // its labels stand behind END only
+				continue
+			}
 		}
 		switch w {
 		case ";": // the one that ended the part before
-			start = true
+			start, b.head = true, false
 		case "IF", "WHILE", "FOR":
 			if here {
 				b.stack = append(b.stack, w)
@@ -218,18 +335,21 @@ func (b *mariaBlock) read(up []string) bool {
 		case "DO":
 			start = !here && (top == "WHILE" || top == "FOR")
 		case ":": // a label
-			start = len(up) > i+1 && top != "(CASE" && (opensMariaBlock(up[i+1:]) || top != "" && up[i+1] == "BEGIN")
+			start = len(up) > i+1 && top != "(CASE" && (opensMariaBlock(up[i+1:]) || (top != "" || script) && up[i+1] == "BEGIN")
 		case "END":
 			if top == "" {
 				continue
 			}
 			b.stack = b.stack[:len(b.stack)-1]
+			if len(b.stack) < b.routine {
+				b.routine = 0
+			}
 			if top != "(CASE" && i+1 < len(up) && up[i+1] == top {
 				i++
 			}
 		}
 	}
-	return len(b.stack) > 0
+	return len(b.stack) > 0 || b.leaves
 }
 
 // Compound reports a statement that is a block of others (IF, WHILE, BEGIN … END, a T-SQL batch with variables): its first
@@ -239,6 +359,8 @@ func Compound(dialect, stmt string) bool {
 	switch base {
 	case "mysql", "mariadb":
 		return opensMariaBlock(upper(scanN(dialect, stmt, 5)))
+	case "bigquery", "snowflake":
+		return opensScript(base, upper(scanN(dialect, plainSpace(stmt), 5)))
 	case "mssql":
 		return joinRe.MatchString(stmt) && compoundTSQL(upper(scan(dialect, stmt)))
 	}

@@ -26,7 +26,12 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 		toks = fieldPaths(toks)
 	}
 	aliases := map[string][]string{}
-	if dialect == "influxql" {
+	if batch && scripted(dialect) { // a variable is a plain name, and may hold what any statement before gave it
+		all := mentions(toks)
+		for i := range out {
+			out[i] = all
+		}
+	} else if dialect == "influxql" {
 		influxSources(toks, ok, names, out, aliases)
 	} else if ok && batch {
 		for _, st := range selects(toks) { // which of them a result belongs to is not known, so it can come from each
