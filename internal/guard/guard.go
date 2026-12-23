@@ -179,11 +179,12 @@ func (s *session) certain(ctx context.Context, table string) bool {
 func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
 		dialect := s.Session.Caps().Dialect
-		schema, table, known := db.EditableSelect(stmt, dialect)
+		lexer := s.Session.Caps().Lexer()
+		schema, table, known := db.EditableSelect(stmt, lexer)
 		known = known && s.certain(ctx, table)
 		maskResult(s.rules, res, schema, table, known, dialect == "elasticsearch")
 		if !known && dialect != "redis" && dialect != "mongo" {
-			maskSources(s.rules, res, dialect, stmt)
+			maskSources(s.rules, res, lexer, stmt)
 		}
 	}
 }
