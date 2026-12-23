@@ -54,7 +54,6 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
-	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
