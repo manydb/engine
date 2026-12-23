@@ -1067,6 +1067,12 @@ func TestFlowPasteRowsAndCells(t *testing.T) {
 	}
 	h.want("customers ●")
 	h.prefix("backspace")
+	h.want("Discard the changes in 2 rows?")
+	h.press("esc")
+	h.want("customers ●")
+	h.prefix("backspace")
+	h.press("y")
+	h.wantNot("customers ●")
 	h.press("g")
 	h.press("l")
 	h.prefix("V")

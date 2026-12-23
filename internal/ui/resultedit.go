@@ -228,6 +228,13 @@ func (t *queryTab) Commit() tea.Cmd {
 	})
 }
 
+func (t *queryTab) Pending() int {
+	if rv := t.editableResult(); rv != nil {
+		return rv.grid.PendingRows()
+	}
+	return 0
+}
+
 func (t *queryTab) Discard() {
 	if rv := t.editableResult(); rv != nil {
 		rv.grid.DiscardPending()

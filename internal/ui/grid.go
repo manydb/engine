@@ -503,13 +503,17 @@ func (g *Grid) DeleteRows() bool {
 	return true
 }
 
-func (g *Grid) HasPending() bool {
+func (g *Grid) HasPending() bool { return g.PendingRows() > 0 }
+
+// PendingRows counts the rows with uncommitted edits, inserts or deletes.
+func (g *Grid) PendingRows() int {
+	n := 0
 	for _, r := range g.Rows {
 		if r.State != rowClean || len(r.Dirty) > 0 {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // Changes turns the pending edits into db.Changes for table ref. Rows are identified by their PK

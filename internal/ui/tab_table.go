@@ -1104,6 +1104,21 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 	return t.ws.sess.Plan(ch)
 }
 
+// Pending counts the marks Discard drops in the view that is open.
+func (t *tableTab) Pending() int {
+	if t.view == viewStructure || t.view == viewIndex {
+		if t.structGrid == nil || t.idxGrid == nil {
+			return 0
+		}
+		n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
+		if t.structReordered() { // a move marks no row, but it changes the place of two
+			n = max(n, 2)
+		}
+		return n
+	}
+	return t.grid.PendingRows()
+}
+
 func (t *tableTab) Discard() {
 	if t.view == viewStructure || t.view == viewIndex {
 		t.discardStructure()
@@ -1397,17 +1412,6 @@ func (t *tableTab) filterPills(th Theme) string {
 	return s
 }
 
-// pendingRows counts the rows with uncommitted edits, inserts or deletes.
-func (t *tableTab) pendingRows() int {
-	n := 0
-	for _, r := range t.grid.Rows {
-		if r.State != rowClean || len(r.Dirty) > 0 {
-			n++
-		}
-	}
-	return n
-}
-
 func (t *tableTab) footer(th Theme, W int) string {
 	var names, keys []string
 	active := 0
@@ -1425,7 +1429,7 @@ func (t *tableTab) footer(th Theme, W int) string {
 		if t.loading {
 			parts = append(parts, th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading"))
 		}
-		if n := t.pendingRows(); n > 0 {
+		if n := t.grid.PendingRows(); n > 0 {
 			parts = append(parts, th.Warn.Render(fmt.Sprintf("● %d pending", n)))
 		}
 		if len(t.hidden) > 0 {
