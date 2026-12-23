@@ -678,6 +678,12 @@ func TestMaskInABatch(t *testing.T) {
 	if err != nil || r.Rows[0][0] != Masked || r.Rows[0][1] != int64(1) {
 		t.Errorf("%+v %v", r, err)
 	}
+	st.res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "n"}, {Name: "m"}}, Rows: [][]any{{int64(1), int64(2)}}, // and in every result after the first
+		More: []*db.Result{{HasRows: true, Columns: []db.ResultColumn{{Name: "email"}}, Rows: [][]any{{"ann@x.io"}}}, {HasRows: true, Columns: []db.ResultColumn{{Name: "e"}}, Rows: [][]any{{"ann@x.io"}}}}}
+	r, err = s.Exec(ctx, "SELECT 1 AS n, 2 AS m SELECT email FROM users SELECT email AS e FROM users", 0)
+	if err != nil || r.Rows[0][0] != int64(1) || r.More[0].Rows[0][0] != Masked || r.More[1].Rows[0][0] != Masked {
+		t.Errorf("%v %v %v %v", r.Rows, r.More[0].Rows, r.More[1].Rows, err)
+	}
 }
 
 func TestMaskMongoOtherNames(t *testing.T) {

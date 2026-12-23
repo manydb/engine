@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -38,6 +39,7 @@ type resultView struct {
 	grown   db.Grown   // puts the later pages below the rows that are there
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
+	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
 	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
@@ -94,6 +96,8 @@ type queryTab struct {
 	resBarW  int               // the cells the result tabs had when last drawn, for clicks on them
 	sum      *batchSummary     // a run of more than summaryOver statements keeps one summary instead of a result tab each
 	names    textNames         // the tables and qualifiers the editor text names, kept until the text changes (see named)
+
+	fileRaw atomic.Pointer[string] // the file's bytes as last read or written; for the jobs that write it
 }
 
 // textNames is what completion and prefetch read out of the whole editor text.
@@ -743,11 +747,21 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.focusResults = true
 		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt(), note)
 	}
+	at := len(t.res)
 	t.res = append(t.res, rv)
 	if m.err != nil && t.firstErr < 0 {
-		t.firstErr = len(t.res) - 1
+		t.firstErr = at
 	}
-	t.rc = len(t.res) - 1
+	t.rc = at
+	if m.res != nil {
+		for i, r := range m.res.More {
+			next := t.toResult(queryDoneMsg{stmt: m.stmt, res: r, took: m.took})
+			if next.follows = true; m.stmt.Label != "" {
+				next.title = fmt.Sprintf("%s (%d)", m.stmt.Label, i+2)
+			}
+			t.res = append(t.res, next)
+		}
+	}
 	if t.firstErr >= 0 {
 		t.rc = t.firstErr // show the failure, not whatever ran after it
 	}
@@ -755,7 +769,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.queue = nil
 	}
 	t.status = tookStr(time.Since(t.started)) // the run bar adds the statement and failure counts
-	cmd := tea.Batch(t.next(), t.makeEditable(len(t.res)-1))
+	cmd := tea.Batch(t.next(), t.makeEditable(at))
 	if !t.running && m.err != nil && len(t.res) == 1 {
 		return tea.Batch(cmd, t.ws.a.fail(m.err))
 	}
@@ -1214,16 +1228,19 @@ func (t *queryTab) saveAs() tea.Cmd {
 		}
 		text := t.ed.Text()
 		return t.ws.a.ifFree(func() tea.Cmd {
-			ed := t.ed
-			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+			saved := func(err error) tea.Cmd {
 				if err != nil {
 					return t.ws.a.fail(err)
 				}
-				if t.file != "" && path == t.file {
-					t.fileText, t.fileEd = text, ed
-				}
 				return t.ws.a.did("saved %s", path)
-			})
+			}
+			if t.file != "" && path == t.file {
+				return t.writeFrom(t.ed, false, saved)
+			}
+			if t.file != "" && t.ed == t.fileEditor() { // a copy of the file: with its line ends
+				text = likeFile(*t.fileRaw.Load(), text)
+			}
+			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, saved)
 		}, path)
 	}))
 	return nil
@@ -1273,6 +1290,9 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	case t.status != "":
 		failed, count := 0, len(t.res)
 		for _, r := range t.res {
+			if r.follows {
+				count--
+			}
 			if r.isErr {
 				failed++
 			}

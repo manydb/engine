@@ -71,6 +71,18 @@ func TestDocumentMappingEdges(t *testing.T) {
 	if f, _, err := run("partiql", `[{"a":1}]`, Options{CreateTable: true}); err == nil || !strings.Contains(err.Error(), "create it first") || len(f.applied) != 0 {
 		t.Errorf("create on DynamoDB: %v", err)
 	}
+	for _, src := range []Source{"json", "csv"} {
+		f := &fake{dialect: "elasticsearch"}
+		if err := Run(context.Background(), f, strings.NewReader(`{"a":1}`), Options{Source: src, Table: tbl, CreateTable: true}, nil); err == nil || !strings.Contains(err.Error(), "create it first") || len(f.applied) != 0 {
+			t.Errorf("create on Elasticsearch from %s: %v", src, err)
+		}
+	}
+	if f, n, err := run("elasticsearch", `[{"a":[1]},{"b":{"c":"0150"}}]`, Options{}); err != nil || n != 2 || !reflect.DeepEqual(f.plans[0][1].Set, []db.KeyVal{{Col: "b", Val: db.JSONValue(`{"c":"0150"}`)}}) {
+		t.Errorf("documents of Elasticsearch: %d rows, %v, %+v", n, err, f.plans)
+	}
+	if !KeepsFields("elasticsearch", "json") || KeepsFields("elasticsearch", "csv") || !KeepsFields("mongo", "csv") || KeepsFields("postgres", "json") {
+		t.Error("KeepsFields")
+	}
 }
 
 func (f *fake) Objects(context.Context, string) ([]db.Object, error) {
