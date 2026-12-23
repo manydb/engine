@@ -69,15 +69,17 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 		{Kind: fLabel, Value: s.w.onPlace(refs[0]) + s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
 		{Key: "confirm", Label: "Type " + word, Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
-		var stmts []db.Statement
-		for _, r := range refs {
-			st, err := s.w.sess.PlanAdmin(op, r, map[string]string{"cascade": v["cascade"]})
-			if err != nil {
-				return s.w.a.fail(err)
+		plan := func(sess db.Session) (stmts []db.Statement, err error) {
+			for _, r := range refs {
+				st, err := sess.PlanAdmin(op, r, map[string]string{"cascade": v["cascade"]})
+				if err != nil {
+					return nil, err
+				}
+				stmts = append(stmts, st...)
 			}
-			stmts = append(stmts, st...)
+			return stmts, nil
 		}
-		return s.w.execute(stmts, func(err error) tea.Cmd {
+		return s.w.planExec(plan, func(err error) tea.Cmd {
 			if err != nil { // a MySQL batch may be half applied: show what is there now
 				return s.load()
 			}
@@ -186,11 +188,11 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 			taken[strings.ToLower(paths[i])] = true
 		}
 		run := func() tea.Cmd {
-			if err := os.MkdirAll(folder, 0o755); err != nil {
-				return w.a.fail(err)
-			}
 			w.jobFile = paths[0]
 			return w.job("export "+plural(len(refs), "table"), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
+				if err := os.MkdirAll(folder, 0o755); err != nil {
+					return err
+				}
 				for i, r := range refs {
 					o := base
 					if o.Structure {

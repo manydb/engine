@@ -353,6 +353,7 @@ func (h *harness) pump(cmd tea.Cmd) {
 		}
 	}
 	launch(cmd)
+	files := time.Now().Add(5 * time.Second) // a file is on its way: the machine is only busy
 	for pending > 0 {
 		select {
 		case msg := <-msgs:
@@ -368,6 +369,9 @@ func (h *harness) pump(cmd tea.Cmd) {
 				launch(next)
 			}
 		case <-time.After(h.wait):
+			if h.a.offWork.Load() > 0 && time.Now().Before(files) {
+				continue
+			}
 			return // what is left are timers or deliberately blocked queries
 		}
 	}

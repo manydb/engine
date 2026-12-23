@@ -344,29 +344,54 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 	return d, nil
 }
 
-func (t *tableTab) structStatements() ([]db.Statement, error) {
+// structDraft is a copy of the edited structure (nil: nothing was changed).
+func (t *tableTab) structDraft() (*draft, error) {
+	if t.structGrid == nil || !t.structLoaded {
+		return nil, fmt.Errorf("the structure is still loading")
+	}
+	if !t.structPending() && !t.creating {
+		return nil, nil
+	}
 	nd, err := t.newDef()
 	if err != nil {
 		return nil, err
 	}
-	return t.ws.sess.PlanTable(t.oldDef(), nd)
+	sess, old := t.ws.sess, t.oldDef()
+	return &draft{sess: sess, edits: [2]*db.TableDef{old, nd}, plan: func() ([]db.Statement, error) { return sess.PlanTable(old, nd) }}, nil
 }
 
 func (t *tableTab) commitStructure() tea.Cmd {
 	if !t.structPending() && !t.creating {
 		return t.ws.a.say("no structure changes")
 	}
-	if t.creating {
-		return t.sendStructure()
+	if why := t.notNow(); why != "" {
+		return t.ws.a.say("%s; wait before committing", why)
 	}
-	if err := t.ws.elsewhere(); err != nil {
-		return t.ws.a.fail(err)
+	return t.ws.planEdits(t, true, "no structure changes")
+}
+
+func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
+	name := t.ref.Name
+	send := func() tea.Cmd {
+		return t.ws.executeOn(p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
+			if err != nil {
+				return nil
+			}
+			t.creating = false
+			t.cols, t.structLoaded, t.fkEdits = nil, false, map[string]*db.ForeignKey{}
+			t.ws.forget(&t.ref)
+			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
+		})
 	}
-	sess, ref, old := t.ws.sess, t.ref, t.oldDef()
+	old := t.oldDef()
+	if old == nil {
+		return send()
+	}
+	ref := t.ref
 	return t.ws.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		live, err := loadDef(ctx, sess, ref)
+		live, err := loadDef(ctx, p.sess, ref)
 		return func() tea.Cmd {
 			if err != nil {
 				return t.ws.a.fail(err)
@@ -374,28 +399,8 @@ func (t *tableTab) commitStructure() tea.Cmd {
 			if what := db.ChangedSince(old, &live); what != "" { // the draft does not know it, so the plan would drop it or put it back
 				return t.ws.a.fail(fmt.Errorf("the table was changed since you opened it (%s): reload, then make your change again", what))
 			}
-			return t.sendStructure()
+			return send()
 		}
-	})
-}
-
-func (t *tableTab) sendStructure() tea.Cmd {
-	stmts, err := t.structStatements()
-	if err != nil {
-		return t.ws.a.fail(err)
-	}
-	if len(stmts) == 0 {
-		return t.ws.a.say("no structure changes")
-	}
-	name := t.ref.Name
-	return t.ws.execute(stmts, func(err error) tea.Cmd {
-		if err != nil {
-			return nil
-		}
-		t.creating = false
-		t.cols, t.structLoaded, t.fkEdits = nil, false, map[string]*db.ForeignKey{}
-		t.ws.forget(&t.ref)
-		return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
 	})
 }
 

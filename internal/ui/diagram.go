@@ -257,8 +257,9 @@ func (w *Workspace) previewExec(stmts []db.Statement, then func(err error) tea.C
 	for _, s := range stmts {
 		lines = append(append(lines, sqlLines(s.Shown()+";")...), "")
 	}
+	send := w.sender()
 	w.a.push(&textViewDlg{title: fmt.Sprintf("Preview: %d statement(s)", len(stmts)), lines: lines, actions: []viewAction{{Key: "enter", Label: "Enter: apply", Do: func() tea.Cmd {
-		return w.execute(stmts, then)
+		return send(nil, stmts, then)
 	}}}})
 	return nil
 }
@@ -330,13 +331,13 @@ func (w *Workspace) diagramAddFK(tbls []diagram.Table, schema string, reopen fun
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
+			var stmts []db.Statement
 			old, err := loadDef(ctx, sess, t.Ref)
-			return func() tea.Cmd {
-				if err != nil {
-					return w.a.fail(err)
-				}
+			if err == nil {
 				nd := diagram.WithFK(old, fk)
-				stmts, err := sess.PlanTable(&old, &nd)
+				stmts, err = sess.PlanTable(&old, &nd)
+			}
+			return func() tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
@@ -381,11 +382,7 @@ func (w *Workspace) diagramDropTable(tbls []diagram.Table, reopen func() tea.Cmd
 			{Kind: fLabel, Value: w.onPlace(ref) + w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
 			{Key: "confirm", Label: "Type its name", Kind: fText},
 		}, func(map[string]string) tea.Cmd {
-			stmts, err := w.sess.PlanAdmin(db.OpDropObject, ref, map[string]string{})
-			if err != nil {
-				return w.a.fail(err)
-			}
-			return w.execute(stmts, func(err error) tea.Cmd {
+			return w.planAdmin(db.OpDropObject, ref, map[string]string{}, func(err error) tea.Cmd {
 				if err != nil {
 					return nil
 				}

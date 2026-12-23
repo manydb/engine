@@ -21,6 +21,7 @@ type pinned struct {
 	c  *conn // nil once closed
 
 	escapes atomic.Bool // backslashEscapes after the last statement
+	inTx    atomic.Bool // InTx after the last statement
 }
 
 func (s *pinned) Caps() db.Capabilities { return s.capsAs(&s.escapes) }
@@ -147,6 +148,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	}
 	res, err := s.c.fetch(ctx, s.p, sql, nil, limit)
 	s.escapes.Store(s.c.backslashEscapes())
+	s.inTx.Store(s.c.PgConn().TxStatus() != 'I')
 	s.forgetDefinitions(stmt)
 	if err != nil {
 		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
@@ -166,12 +168,9 @@ func (s *pinned) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Re
 	return res, nil, err
 }
 
-// InTx asks the connection whether a transaction is open (or failed and waiting for ROLLBACK).
-func (s *pinned) InTx() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.c != nil && s.c.PgConn().TxStatus() != 'I'
-}
+// InTx says whether the last statement left a transaction open (or failed and waiting for ROLLBACK). It does not wait for
+// a statement that runs: the terminal asks on its UI loop.
+func (s *pinned) InTx() bool { return s.inTx.Load() }
 
 func (s *pinned) Close() error {
 	s.mu.Lock()
@@ -180,6 +179,7 @@ func (s *pinned) Close() error {
 		s.c.pinned = false
 		s.p.put(s.c) // closes the connection if a transaction is still open, which rolls it back
 		s.c = nil
+		s.inTx.Store(false)
 	}
 	return nil
 }

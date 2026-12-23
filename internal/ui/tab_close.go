@@ -78,13 +78,14 @@ func (t *queryTab) fileEditor() *Editor {
 }
 
 // writeBack saves the file's editor (not the focused scratch pane) to the file the tab came from.
-func (t *queryTab) writeBack() error {
-	text := t.fileEditor().Text()
-	if err := writeFile(t.file, text); err != nil {
-		return err
-	}
-	t.fileText = text
-	return nil
+func (t *queryTab) writeBack(done func(error) tea.Cmd) tea.Cmd {
+	path, text := t.file, t.fileEditor().Text()
+	return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+		if err == nil {
+			t.fileText = text
+		}
+		return done(err)
+	})
 }
 
 // askClose asks before a tab with something to lose closes: a modified file offers to save, an open transaction
@@ -106,7 +107,11 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 			yes: "Roll back and close", danger: true, onYes: done})
 		return
 	}
-	w.a.push(&confirmDlg{title: "Close " + t.Title() + " with unsaved changes?", lines: []string{"Pending edits in this tab will be lost."}, yes: "Close", danger: true, onYes: done})
+	lines := []string{"Pending edits in this tab will be lost."}
+	if w.commitWaits(t) {
+		lines = append(lines, notSentYet)
+	}
+	w.a.push(&confirmDlg{title: "Close " + t.Title() + " with unsaved changes?", lines: lines, yes: "Close", danger: true, onYes: done})
 }
 
 // openTx names the workspace's tabs with an open transaction.
@@ -178,9 +183,18 @@ func (t *queryTab) askSave(then func() tea.Cmd) {
 		onPick: func(it pickItem, _ bool) tea.Cmd {
 			switch it.Value.(string) {
 			case "save":
-				if err := t.writeBack(); err != nil {
-					return t.ws.a.fail(err)
-				}
+				return t.writeBack(func(err error) tea.Cmd {
+					switch {
+					case err != nil:
+						return t.ws.a.fail(err)
+					case t.closed: // saved and closed twice, or its connection is gone
+						return nil
+					case t.fileDirty(): // typed on while it was being written
+						t.askSave(then)
+						return nil
+					}
+					return then()
+				})
 			case "discard":
 				t.fileText = t.fileEditor().Text() // asked once: quitting does not ask again
 			default:

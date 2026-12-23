@@ -689,14 +689,15 @@ func (s *sidebar) switchTab(t int) tea.Cmd {
 	s.q.Set("")
 	s.find.stop()
 	s.searching = false
+	var cmd tea.Cmd
 	switch t {
 	case 1:
-		s.queries, _ = s.w.a.d.Queries.List()
+		s.queries, cmd = s.w.a.queries, s.w.a.readQueries()
 	case 2:
-		s.hist, _ = s.w.a.d.Hist.List(s.w.conn.Name, "", 500)
+		cmd = s.readHistory()
 	}
 	s.step(0)
-	return nil
+	return cmd
 }
 
 func (s *sidebar) input(msg tea.Msg) tea.Cmd {
@@ -996,11 +997,7 @@ func (s *sidebar) newDatabase() tea.Cmd {
 }
 
 func (s *sidebar) databaseAdmin(op db.AdminOp, name string, opts map[string]string, done string) tea.Cmd {
-	stmts, err := s.w.sess.PlanAdmin(op, db.ObjRef{Name: name}, opts)
-	if err != nil {
-		return s.w.a.fail(err)
-	}
-	return s.w.execute(stmts, func(err error) tea.Cmd {
+	return s.w.planAdmin(op, db.ObjRef{Name: name}, opts, func(err error) tea.Cmd {
 		if err != nil {
 			return nil
 		}
@@ -1030,11 +1027,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	}
 	opts := map[string]string{}
 	run := func() tea.Cmd {
-		stmts, err := s.w.sess.PlanAdmin(op, ref, opts)
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		return s.w.execute(stmts, func(err error) tea.Cmd {
+		return s.w.planAdmin(op, ref, opts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -1076,11 +1069,7 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 		{Key: "with_data", Label: "Duplicate content", Kind: fBool, Value: withData},
 		{Kind: fLabel, Value: s.w.caps.CloneNote, Show: func(map[string]string) bool { return s.w.caps.CloneNote != "" }},
 	}, func(v map[string]string) tea.Cmd {
-		stmts, err := s.w.sess.PlanAdmin(db.OpClone, ref, map[string]string{"new_name": v["new_name"], "with_data": v["with_data"]})
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		return s.w.execute(stmts, func(err error) tea.Cmd {
+		return s.w.planAdmin(db.OpClone, ref, map[string]string{"new_name": v["new_name"], "with_data": v["with_data"]}, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -1096,12 +1085,8 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 	}
 	s.w.a.push(newForm("Rename "+ref.Name, []formField{{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name}},
 		func(v map[string]string) tea.Cmd {
-			stmts, err := s.w.sess.PlanAdmin(db.OpRenameObject, ref, map[string]string{"new_name": v["new_name"]})
-			if err != nil {
-				return s.w.a.fail(err)
-			}
 			run := func() tea.Cmd {
-				return s.w.execute(stmts, func(err error) tea.Cmd {
+				return s.w.planAdmin(db.OpRenameObject, ref, map[string]string{"new_name": v["new_name"]}, func(err error) tea.Cmd {
 					if err != nil {
 						return nil
 					}
@@ -1354,27 +1339,47 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 		if name == "" || name == q.Name {
 			return nil
 		}
-		cur, err := s.w.a.d.Queries.Read(q.Path) // the tab may have auto-saved since the list was read
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		nq, err := s.w.a.d.Queries.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
-		if errors.Is(err, store.ErrExists) {
-			return s.w.a.fail(fmt.Errorf("a saved query named %q already exists", name))
-		}
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		if err := s.w.a.d.Queries.Delete(q.Path); err != nil {
-			return s.w.a.fail(err)
-		}
-		for _, tb := range s.w.tabs { // open editors keep auto-saving into the renamed file
+		var nq store.Query
+		st := s.w.a.d.Queries
+		// open editors keep auto-saving into the renamed file; until it is there they hold their saves back
+		var open []*queryTab
+		for _, tb := range s.w.tabs {
 			if qt, ok := tb.(*queryTab); ok && qt.savedAs == q.Path {
-				qt.savedAs = nq.Path
+				qt.savedAs, open = "", append(open, qt)
 			}
 		}
-		s.queries, _ = s.w.a.d.Queries.List()
-		return s.w.a.did("renamed to %s", nq.Name)
+		return s.w.a.queriesDo("the saved query "+name, func() error {
+			cur, err := st.Read(q.Path) // the tab may have auto-saved since the list was read
+			if err != nil {
+				return err
+			}
+			nq, err = st.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
+			if errors.Is(err, store.ErrExists) {
+				return fmt.Errorf("a saved query named %q already exists", name)
+			}
+			if err != nil {
+				return err
+			}
+			return st.Delete(q.Path)
+		}, func(err error) tea.Cmd {
+			to := nq.Path
+			if err != nil {
+				to = q.Path
+			}
+			cmds := []tea.Cmd{nil}
+			for _, qt := range open {
+				if qt.savedAs == "" {
+					qt.savedAs = to
+					cmds = append(cmds, qt.autoSave())
+				}
+			}
+			if err != nil {
+				cmds[0] = s.w.a.fail(err)
+			} else {
+				cmds[0] = s.w.a.did("renamed to %s", nq.Name)
+			}
+			return tea.Batch(cmds...)
+		})
 	}))
 	return nil
 }
@@ -1394,12 +1399,7 @@ func (s *sidebar) addHistoryToQueries(sql string) tea.Cmd {
 		}
 		folder := strings.Trim(v["folder"], "/ ")
 		return s.w.a.ifNoQuery(folder, v["name"], func() tea.Cmd {
-			q, err := s.w.a.d.Queries.Save(folder, v["name"], kws, sql)
-			if err != nil {
-				return s.w.a.fail(err)
-			}
-			s.queries, _ = s.w.a.d.Queries.List()
-			return s.w.a.did("saved %s", q.Name)
+			return s.w.a.saveQuery(folder, v["name"], kws, sql, nil)
 		})
 	}).checked(savedQueryName))
 	return nil

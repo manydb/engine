@@ -1314,7 +1314,10 @@ func TestReviewCommitTwiceSendsOnce(t *testing.T) {
 	h.press("enter")
 	tab := h.a.ws().tab().(*tableTab)
 	_, cmd := h.a.Update(keyMsg("ctrl+d"))
-	_, cmd = h.a.Update(keyMsg("s")) // commit sent, nothing landed yet
+	_, cmd = h.a.Update(keyMsg("s")) // commit asked for, nothing landed yet
+	h.prefix("s")
+	h.want("still being prepared")
+	_, cmd = h.a.Update(cmd().(tea.BatchMsg)[0]()) // the statements are here and on their way to the server
 	if !h.a.ws().applying {
 		t.Fatal("applying flag")
 	}

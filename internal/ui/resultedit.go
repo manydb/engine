@@ -176,12 +176,21 @@ func (t *queryTab) unsaved() bool {
 	return false
 }
 
+// Statements is as tableTab.Statements.
 func (t *queryTab) Statements() ([]db.Statement, error) {
+	d, err := t.draft()
+	if d == nil {
+		return nil, err
+	}
+	return d.plan()
+}
+
+func (t *queryTab) draft() (*draft, error) {
 	rv := t.editableResult()
-	if rv == nil {
+	if rv == nil || !rv.grid.HasPending() {
 		return nil, nil
 	}
-	if t.otherNames() && rv.grid.HasPending() && !db.SameTable(*rv.ref, t.pin, t.ws.sess) {
+	if t.otherNames() && !db.SameTable(*rv.ref, t.pin, t.ws.sess) {
 		return nil, db.ErrOtherNames
 	}
 	if err := rv.grid.BadCell(); err != nil {
@@ -191,7 +200,26 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
 		return nil, err
 	}
-	return t.sess().Plan(ch)
+	sess := t.sess()
+	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
+}
+
+func (t *queryTab) notNow() string {
+	if why := t.ws.notNow(); why != "" && (t.pin == nil || t.ws.applying) { // a pinned connection stays where it is
+		return why
+	}
+	switch rv := t.editableResult(); {
+	case t.running:
+		return "a query is running"
+	case rv != nil && rv.grid.Editing():
+		return "a cell is being edited"
+	}
+	for _, r := range t.res {
+		if r != t.editableResult() && r.grid != nil && r.grid.HasPending() {
+			return "another result has edits too"
+		}
+	}
+	return ""
 }
 
 func (t *queryTab) Commit() tea.Cmd {
@@ -207,12 +235,15 @@ func (t *queryTab) Commit() tea.Cmd {
 	if t.running {
 		return t.ws.a.say("a query is running; wait for it")
 	}
-	stmts, err := t.Statements()
-	if err != nil {
-		return t.ws.a.fail(err)
+	if why := t.notNow(); why != "" {
+		return t.ws.a.say("%s; wait before committing", why)
 	}
-	idx := t.rc
-	return t.ws.executeOn(t.sess(), rv.grid.Changes(*rv.ref), stmts, func(err error) tea.Cmd {
+	return t.ws.planEdits(t, true, "no pending result edits")
+}
+
+func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
+	rv, idx := t.editableResult(), t.rc
+	return t.ws.executeOn(p.sess, p.stale, p.draft.edits.([]db.Change), stmts, func(err error) tea.Cmd {
 		if err != nil || t.closed {
 			return nil
 		}

@@ -63,6 +63,9 @@ func Record(r any, stack []byte, console func() []string) {
 	}
 }
 
+// Save appends a panic to the crash log without a word: the terminal shows what happened in its own screen.
+func Save(r any, stack []byte) error { return write(Path(), r, stack, nil) }
+
 // maxLogBytes is when the log rolls over to path+".1".
 const maxLogBytes = 2 << 20
 

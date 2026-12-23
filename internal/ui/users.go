@@ -257,14 +257,19 @@ func (w *Workspace) attrChanges(u db.User, items []checkItem) []db.UserChange {
 // userApply plans the changes, shows them in a Preview and sends them through the normal commit path
 // (safe mode gate, Apply, history). Enter in the preview applies.
 func (w *Workspace) userApply(ua db.UserAdmin, done string, chs ...db.UserChange) tea.Cmd {
-	var stmts []db.Statement
-	for _, c := range chs {
-		s, err := ua.PlanUser(c)
-		if err != nil {
-			return w.a.fail(err)
+	return w.planThen(func(db.Session) (stmts []db.Statement, err error) {
+		for _, c := range chs {
+			s, err := ua.PlanUser(c)
+			if err != nil {
+				return nil, err
+			}
+			stmts = append(stmts, s...)
 		}
-		stmts = append(stmts, s...)
-	}
+		return stmts, nil
+	}, func(stmts []db.Statement) tea.Cmd { return w.userPreview(stmts, done) })
+}
+
+func (w *Workspace) userPreview(stmts []db.Statement, done string) tea.Cmd {
 	if len(stmts) == 0 {
 		return w.a.say("no changes")
 	}
@@ -272,8 +277,9 @@ func (w *Workspace) userApply(ua db.UserAdmin, done string, chs ...db.UserChange
 	for _, s := range stmts {
 		lines = append(append(lines, sqlLines(s.Shown()+";")...), "")
 	}
+	send := w.sender()
 	w.a.push(&textViewDlg{title: fmt.Sprintf("Preview: %d statement(s)", len(stmts)), lines: lines, actions: []viewAction{{Key: "enter", Label: "Enter: apply", Do: func() tea.Cmd {
-		return w.execute(stmts, func(err error) tea.Cmd {
+		return send(nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}

@@ -1114,14 +1114,24 @@ func (t *tableTab) Do(name string) tea.Cmd {
 	return nil
 }
 
+// Statements plans the pending edits at once, waiting for the server if need be; the app itself goes through planEdits.
 func (t *tableTab) Statements() ([]db.Statement, error) {
-	if t.view == viewStructure || t.view == viewIndex {
-		if t.structGrid == nil || !t.structLoaded {
-			return nil, fmt.Errorf("the structure is still loading")
-		}
-		return t.structStatements()
+	d, err := t.draft()
+	if d == nil {
+		return nil, err
 	}
-	if now := t.ws.sess.CurrentDatabase(); t.database != "" && now != t.database && t.grid.HasPending() { // the same name there is another table or key
+	return d.plan()
+}
+
+// draft is a copy of the pending edits of the view that is open.
+func (t *tableTab) draft() (*draft, error) {
+	if t.view == viewStructure || t.view == viewIndex {
+		return t.structDraft()
+	}
+	if !t.grid.HasPending() {
+		return nil, nil
+	}
+	if now := t.ws.sess.CurrentDatabase(); t.ws.away == nil && t.database != "" && now != t.database { // the same name there is another table or key (away: startPlan says to wait)
 		return nil, fmt.Errorf("these rows are from %s, but the connection is now on %s: switch back to send the changes", t.database, now)
 	}
 	if err := t.grid.BadCell(); err != nil {
@@ -1131,7 +1141,21 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
 		return nil, err
 	}
-	return t.ws.sess.Plan(ch)
+	sess := t.ws.sess
+	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
+}
+
+// notNow is why the edits cannot be sent at this moment (see committer).
+func (t *tableTab) notNow() string {
+	why := t.ws.notNow()
+	switch g := t.editGrid(); {
+	case why != "":
+	case t.view == viewData && (t.loading || t.committing):
+		why = "the table is still loading"
+	case t.view == viewData && t.grid.Editing() || t.view != viewData && g != nil && g.Editing():
+		why = "a cell is being edited"
+	}
+	return why
 }
 
 // Pending counts the marks Discard drops in the view that is open.
@@ -1167,12 +1191,20 @@ func (t *tableTab) Commit() tea.Cmd {
 	if t.loading || t.committing {
 		return t.ws.a.say("still loading; wait before committing again")
 	}
-	stmts, err := t.Statements()
-	if err != nil {
-		return t.ws.a.fail(err)
+	if why := t.notNow(); why != "" {
+		return t.ws.a.say("%s; wait before committing", why)
+	}
+	return t.ws.planEdits(t, true, "no pending changes")
+}
+
+// send sends the statements of p, which still are what the tab holds (see planJob.stale).
+func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
+	changes, rows := p.draft.edits.([]db.Change)
+	if !rows {
+		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeWith(t.grid.Changes(t.ref), stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}

@@ -267,11 +267,12 @@ func (s *sidebar) queryMenu(q store.Query) tea.Cmd {
 			return w.reveal(s.queryFile(q))
 		case "delete_item":
 			w.a.push(&confirmDlg{title: "Delete saved query " + q.Name + "?", yes: "Delete", danger: true, onYes: func() tea.Cmd {
-				if err := w.a.d.Queries.Delete(q.Path); err != nil {
-					return w.a.fail(err)
-				}
-				s.queries, _ = w.a.d.Queries.List()
-				return nil
+				return w.a.queriesDo("the deletion of "+q.Name, func() error { return w.a.d.Queries.Delete(q.Path) }, func(err error) tea.Cmd {
+					if err != nil {
+						return w.a.fail(err)
+					}
+					return nil
+				})
 			}})
 		}
 		return nil
@@ -289,21 +290,24 @@ func (s *sidebar) queryFile(q store.Query) string {
 
 func (s *sidebar) moveQuery(q store.Query) tea.Cmd {
 	s.w.a.push(newForm("Move "+q.Name, []formField{{Key: "folder", Label: "Folder", Kind: fText, Value: q.Folder, Hint: "empty: the top level"}}, func(v map[string]string) tea.Cmd {
-		if err := s.w.a.d.Queries.Move(q.Path, strings.Trim(v["folder"], "/ ")); err != nil {
-			return s.w.a.fail(err)
-		}
-		s.queries, _ = s.w.a.d.Queries.List()
-		return s.w.a.did("moved %s", q.Name)
+		return s.w.a.queriesDo("the saved query "+q.Name, func() error { return s.w.a.d.Queries.Move(q.Path, strings.Trim(v["folder"], "/ ")) }, func(err error) tea.Cmd {
+			if err != nil {
+				return s.w.a.fail(err)
+			}
+			return s.w.a.did("moved %s", q.Name)
+		})
 	}))
 	return nil
 }
 
 // reveal shows path in the file manager (store.Reveal); where that fails the path is in the status line.
 func (w *Workspace) reveal(path string) tea.Cmd {
-	if err := store.Reveal(path); err != nil {
-		return w.a.say("could not open the file manager (%v): %s", err, path)
-	}
-	return nil
+	return w.a.offLoop("", func() error { return store.Reveal(path) }, func(err error) tea.Cmd {
+		if err != nil {
+			return w.a.say("could not open the file manager (%v): %s", err, path)
+		}
+		return nil
+	})
 }
 
 func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {

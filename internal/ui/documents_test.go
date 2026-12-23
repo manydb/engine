@@ -37,7 +37,7 @@ func TestImportKeepsNewFieldsOnDocumentEngines(t *testing.T) {
 		}
 	}
 	v["path"], v["source"], v["create"] = file, "json", "true"
-	if err := f.validate(v); err != nil {
+	if err := verified(f, v); err != nil {
 		t.Fatal(err)
 	}
 	h.pump(f.onSubmit(v))

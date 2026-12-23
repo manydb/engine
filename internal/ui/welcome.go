@@ -380,11 +380,13 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 			c := r.conn
 			w.a.push(&confirmDlg{title: "Copy the URL with the password to the clipboard?", lines: []string{"Clipboard managers and synced clipboards keep what is copied."}, yes: "Copy", danger: true,
 				onYes: func() tea.Cmd {
-					c, err := c.WithSecrets(context.Background())
-					if err != nil {
-						return w.a.fail(err)
-					}
-					return tea.Batch(setClip(c.FormatURL()), w.a.did("copied %s with its password", c.Name))
+					full := c
+					return w.a.offLoop("", func() (err error) { full, err = c.WithSecrets(context.Background()); return err }, func(err error) tea.Cmd {
+						if err != nil {
+							return w.a.fail(err)
+						}
+						return tea.Batch(setClip(full.FormatURL()), w.a.did("copied %s with its password", c.Name))
+					})
 				}})
 		}
 	case "tab":
@@ -464,17 +466,33 @@ func (w *welcome) remove() tea.Cmd {
 	}
 	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: []string{"This removes it from connections.toml. The database itself is untouched."}, yes: "Delete", danger: true,
 		onYes: func() tea.Cmd {
-			old := w.a.d.Conns
-			w.a.d.Conns = append(old[:r.idx:r.idx], old[r.idx+1:]...)
-			w.sel = 0
-			w.move(0)
-			if err := w.a.saveConns(); err != nil {
-				w.a.d.Conns = old // still on disk: the list must go on showing it
-				return w.a.fail(err)
+			old, i := w.a.d.Conns, w.find(r.conn.Name, r.idx)
+			if i < 0 {
+				return w.a.fail(errGone(r.conn.Name))
 			}
-			return w.a.did("deleted %s", r.conn.Name)
+			return w.a.storeConns(append(old[:i:i], old[i+1:]...), nil, func(err error) tea.Cmd {
+				if err != nil {
+					return w.a.fail(err)
+				}
+				w.sel = 0
+				w.move(0)
+				return w.a.did("deleted %s", r.conn.Name)
+			})
 		}})
 	return nil
+}
+
+// find is where the connection of that name is now, -1 when it is gone: the list can change while a dialog is open or a
+// save is on its way. at is where it was.
+func (w *welcome) find(name string, at int) int {
+	if at < len(w.a.d.Conns) && w.a.d.Conns[at].Name == name {
+		return at
+	}
+	return slices.IndexFunc(w.a.d.Conns, func(c config.Connection) bool { return c.Name == name })
+}
+
+func errGone(name string) error {
+	return fmt.Errorf("%s is not in the list any more: nothing was changed", name)
 }
 
 func (w *welcome) importURL() tea.Cmd {
@@ -545,6 +563,13 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 	if c.Keychain != "" {
 		pwHint = "in the keychain; type to replace it"
 	}
+	was := c.Name
+	now := func() int { // where the edited connection is, -1 for a new one
+		if idx < 0 {
+			return -1
+		}
+		return w.find(was, idx)
+	}
 	title := "New connection"
 	if idx >= 0 {
 		title = "Edit connection"
@@ -590,15 +615,21 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "options_note", Label: "", Kind: fLabel, Value: "driver extras as key=value, separated by ' ;; ' (DynamoDB: region=..., Cassandra: keyspace=...)"},
 		{Key: "bootstrap", Label: "Bootstrap SQL", Kind: fText, Value: strings.Join(c.Bootstrap, " ;; ")},
 		{Key: "note", Label: "", Kind: fLabel, Value: "statements run on every new connection, separated by ' ;; '"},
-	}, func(v map[string]string) tea.Cmd { return w.save(v, idx) })
+	}, func(v map[string]string) tea.Cmd { return w.save(v, now()) })
 	f.validate = func(v map[string]string) error {
-		_, err := w.build(v, idx)
+		if w.a.connsBusy {
+			return errConnsBusy
+		}
+		if idx >= 0 && now() < 0 {
+			return errGone(was)
+		}
+		_, err := w.build(v, now())
 		return err
 	}
 	f.submit = "Enter: save"
 	f.hotHint = "Ctrl+t: test   Ctrl+o: password cmd preset"
 	f.hotkeys = map[string]func(map[string]string) tea.Cmd{"ctrl+t": func(v map[string]string) tea.Cmd {
-		c, err := w.build(v, idx)
+		c, err := w.build(v, now())
 		if err != nil {
 			return w.a.fail(err)
 		}
@@ -786,24 +817,21 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	if err != nil {
 		return w.a.fail(err)
 	}
-	old := slices.Clone(w.a.d.Conns)
+	next := slices.Clone(w.a.d.Conns)
+	var first func() error
 	if idx >= 0 {
-		if err := config.LeavesKeychain(old[idx], c); err != nil {
+		old := next[idx]
+		first = func() error { return config.LeavesKeychain(old, c) }
+		next[idx] = c
+	} else {
+		next = append(next, c)
+	}
+	return w.a.storeConns(next, first, func(err error) tea.Cmd {
+		if err != nil {
 			return w.a.fail(err)
 		}
-		w.a.d.Conns[idx] = c
-	} else {
-		w.a.d.Conns = append(w.a.d.Conns, c)
-	}
-	err = config.StashSecrets(w.a.d.Conns)
-	if err == nil {
-		err = w.a.saveConns()
-	}
-	if err != nil {
-		w.a.d.Conns = old // not on disk: the list must not show it either
-		return w.a.fail(err)
-	}
-	return w.a.did("saved %s", c.Name)
+		return w.a.did("saved %s", c.Name)
+	})
 }
 
 func (w *welcome) view(th Theme, W, H int) string {

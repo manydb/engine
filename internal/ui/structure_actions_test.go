@@ -95,10 +95,12 @@ func TestStructureChangedMeanwhile(t *testing.T) {
 	setField(t, h, "name", "ident")
 	h.press("enter")
 	h.fake.moreCols = []db.Column{{Name: "added_by_bob", Type: "int"}}
-	h.fake.lastNew = nil
 	h.pump(h.a.ws().tab().(*tableTab).commitStructure())
 	h.want("changed since you opened it")
-	if h.fake.lastNew != nil {
-		t.Error("a plan was made")
-	}
+	h.a.toast, h.a.overlays = "", nil
+	h.prefix("P")
+	h.want("Preview")
+	h.press("enter") // commits what the preview shows
+	h.want("changed since you opened it")
+	h.wantSent(0)
 }

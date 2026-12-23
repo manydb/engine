@@ -43,10 +43,12 @@ func sshLogLabel() string {
 func (w *Workspace) openAnythingExtra(name string) (tea.Cmd, bool) {
 	switch name {
 	case "open_docs":
-		if err := openURL(docsURL); err != nil {
-			return w.a.say("could not open a browser (%v): %s", err, docsURL), true
-		}
-		return w.a.did("opened %s", docsURL), true
+		return w.a.offLoop("", func() error { return openURL(docsURL) }, func(err error) tea.Cmd {
+			if err != nil {
+				return w.a.say("could not open a browser (%v): %s", err, docsURL)
+			}
+			return w.a.did("opened %s", docsURL)
+		}), true
 	case "ssh_log":
 		return w.toggleSSHLog(), true
 	case "new_menu":

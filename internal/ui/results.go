@@ -202,10 +202,7 @@ func (t *queryTab) saveMessage(rv *resultView) tea.Cmd {
 			return t.ws.a.fail(fmt.Errorf("file name required"))
 		}
 		return t.ws.a.ifFree(func() tea.Cmd {
-			if err := writeFile(path, rv.msg+"\n"); err != nil {
-				return t.ws.a.fail(err)
-			}
-			return t.ws.a.did("saved %s", path)
+			return t.ws.a.saveFile(path, textOf(rv.msg+"\n"), "saved "+path)
 		}, path)
 	}))
 	return nil

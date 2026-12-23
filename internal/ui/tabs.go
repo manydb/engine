@@ -123,10 +123,15 @@ func (w *Workspace) restoreTabs() tea.Cmd {
 		}
 		cmds = append(cmds, w.newQueryTab(ot.Text))
 		if ot.SavedAs != "" { // keep auto-saving into the saved query, unless it is gone or shared (read-only)
-			if q, err := w.a.d.Queries.Read(ot.SavedAs); err == nil && !q.Shared {
-				if t, ok := w.tab().(*queryTab); ok {
+			if t, ok := w.tab().(*queryTab); ok {
+				var q store.Query
+				cmds = append(cmds, w.a.offLoop("queries", func() (err error) { q, err = w.a.d.Queries.Read(ot.SavedAs); return err }, func(err error) tea.Cmd {
+					if err != nil || q.Shared || t.closed || t.savedAs != "" {
+						return nil
+					}
 					t.savedAs, t.lastAuto = q.Path, ot.Text
-				}
+					return t.autoSave() // typed meanwhile
+				}))
 			}
 		}
 		if ot.Name != "" {

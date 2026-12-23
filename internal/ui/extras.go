@@ -237,51 +237,63 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 	var show func(conn, text string) tea.Cmd
 	show = func(conn, text string) tea.Cmd {
 		q := guard.Query{Connection: conn, Filter: text, Limit: guard.PageSize}
-		es, older, err := guard.ReadPage(sec.AuditFile, q)
-		if err != nil {
-			return a.fail(err)
-		}
-		dlg := &textViewDlg{title: "Audit log: " + cmp.Or(conn, "all connections"), lines: auditLines(es), style: auditStyle}
-		if len(es) == 0 {
-			dlg.lines = []string{"no statements logged yet"}
-			if text != "" {
-				dlg.lines = []string{"nothing matches " + strconv.Quote(text)}
+		var es []guard.Entry
+		var older string
+		return a.offLoop("", func() (err error) { es, older, err = guard.ReadPage(sec.AuditFile, q); return err }, func(err error) tea.Cmd {
+			if err != nil {
+				return a.fail(err)
 			}
-		}
-		if text != "" {
-			dlg.title += " · " + strconv.Quote(text)
-		}
-		acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
-			f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
-				func(v map[string]string) tea.Cmd { return show(conn, strings.TrimSpace(v["text"])) })
-			f.onCancel = func() tea.Cmd { return show(conn, text) }
-			a.push(f)
-			return nil
-		}}}
-		if conn != "" {
-			acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
-		}
-		dlg.actions = acts
-		if older != "" {
-			dlg.actions = append(slices.Clip(acts), viewAction{Key: "o", Label: "o: load older", Do: func() tea.Cmd {
-				a.push(dlg) // an action closes its dialog: the log stays, where it was scrolled to
-				q.Before = older
-				es, next, err := guard.ReadPage(sec.AuditFile, q)
-				if err != nil {
-					return a.fail(err)
+			dlg := &textViewDlg{title: "Audit log: " + cmp.Or(conn, "all connections"), lines: auditLines(es), style: auditStyle}
+			if len(es) == 0 {
+				dlg.lines = []string{"no statements logged yet"}
+				if text != "" {
+					dlg.lines = []string{"nothing matches " + strconv.Quote(text)}
 				}
-				dlg.lines = append(dlg.lines, auditLines(es)...)
-				if older = next; older == "" {
-					dlg.actions = acts
-				}
-				if len(es) == 0 {
-					return a.say("no older entries")
-				}
+			}
+			if text != "" {
+				dlg.title += " · " + strconv.Quote(text)
+			}
+			acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
+				f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
+					func(v map[string]string) tea.Cmd { return show(conn, strings.TrimSpace(v["text"])) })
+				f.onCancel = func() tea.Cmd { return show(conn, text) }
+				a.push(f)
 				return nil
-			}})
-		}
-		a.push(dlg)
-		return nil
+			}}}
+			if conn != "" {
+				acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
+			}
+			dlg.actions = acts
+			reading := false
+			if older != "" {
+				dlg.actions = append(slices.Clip(acts), viewAction{Key: "o", Label: "o: load older", Do: func() tea.Cmd {
+					a.push(dlg)  // an action closes its dialog: the log stays, where it was scrolled to
+					if reading { // the same page twice otherwise
+						return nil
+					}
+					reading, q.Before = true, older
+					var es []guard.Entry
+					var next string
+					page := q
+					return a.offLoop("", func() (err error) { es, next, err = guard.ReadPage(sec.AuditFile, page); return err }, func(err error) tea.Cmd {
+						reading = false
+						if err != nil {
+							return a.fail(err)
+						}
+						dlg.lines = append(dlg.lines, auditLines(es)...)
+						if older = next; older == "" {
+							dlg.actions = acts
+						}
+						if len(es) == 0 {
+							return a.say("no older entries")
+						}
+						return nil
+					})
+				}})
+			}
+			a.push(dlg)
+			return nil
+		})
 	}
 	return show(w.conn.Name, "")
 }

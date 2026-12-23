@@ -45,9 +45,10 @@ func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
 			for _, s := range stmts {
 				lines = append(lines, sqlLines(s.Shown())...)
 			}
+			send := w.sender()
 			w.a.push(&textViewDlg{title: "Undo commit (" + plural(len(stmts), "statement") + ") on " + w.where(""), lines: lines, actions: []viewAction{
 				{Key: "enter", Label: "Enter: undo", Do: func() tea.Cmd {
-					return w.executeWith(changes, stmts, func(err error) tea.Cmd {
+					return send(changes, stmts, func(err error) tea.Cmd {
 						if err != nil {
 							return nil
 						}

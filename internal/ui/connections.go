@@ -31,7 +31,7 @@ func (a *App) closeOthers() tea.Cmd {
 		if w == cur {
 			continue
 		}
-		if w.applying || w.jobCancel != nil { // closing would cut a commit or an import/export/backup off half way
+		if w.applying || w.jobCancel != nil || w.unsent() != "" { // closing would cut a commit or an import/export/backup off half way
 			applying++
 		} else if w.dirty() {
 			dirty++

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 )
@@ -38,11 +39,13 @@ func BenchmarkCompleteWithSavedQueries(b *testing.B) {
 	}
 }
 
-// Completion offers the keywords of the saved queries from a list that is read once (store.Queries.List keeps
-// it): a query saved, changed or removed since, here or by another program, is offered or gone at the next key.
+// Completion offers the keywords of the saved queries from a list that is read off the UI loop (App.staleQueries): a query
+// saved, changed or removed since, here or by another program, is offered or gone at a key two seconds later.
 func TestCompletionFollowsTheSavedQueries(t *testing.T) {
 	h, q := savedQueries(t, 3)
 	offered := func(word string) string {
+		h.a.queriesAt = time.Time{} // two seconds later
+		h.pump(h.a.staleQueries())
 		for _, c := range q.complete(word) {
 			if c.Kind == "saved" && c.Text == word {
 				return c.Insert

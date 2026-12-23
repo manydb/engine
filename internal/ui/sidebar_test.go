@@ -57,7 +57,7 @@ func TestM4SortSavedQueries(t *testing.T) {
 	h.a.d.Queries.Save("", "zeta", nil, "select 1")
 	h.a.d.Queries.Save("", "alpha", nil, "select 2")
 	s := h.a.ws().sb
-	s.switchTab(1)
+	h.pump(s.switchTab(1))
 	s.qsort = "name"
 	rows := s.rows()
 	if len(rows) != 2 || rows[0].q.Name != "alpha" {

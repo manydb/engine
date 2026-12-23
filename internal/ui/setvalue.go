@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,27 +72,67 @@ func (a *App) pickSetValue(g *Grid, v any) tea.Cmd {
 	case setValueFile:
 		a.push(newForm("Add a file", []formField{{Key: "path", Label: "File", Kind: fText}}, func(m map[string]string) tea.Cmd {
 			path := strings.TrimSpace(m["path"])
-			fh, err := os.Open(path)
-			if err != nil {
-				return a.fail(err)
-			}
-			defer fh.Close()
-			b, err := io.ReadAll(io.LimitReader(fh, maxCellFile+1)) // the cap holds even if the file grows after a size check
-			switch {
-			case err != nil:
-				return a.fail(err)
-			case len(b) > maxCellFile:
-				return a.fail(fmt.Errorf("%s is over %d MB: such files are not loaded into a cell", path, maxCellFile>>20))
-			}
-			if !g.SetCell(b) {
-				return a.say("this grid is read-only: nothing was set")
-			}
-			return a.did("loaded %d bytes from %s", len(b), path)
+			var b []byte
+			row, col := g.cur(), g.col
+			_, shown := a.gridOf(g)
+			return a.offLoop("", func() error {
+				fh, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				defer fh.Close()
+				b, err = io.ReadAll(io.LimitReader(fh, maxCellFile+1)) // the cap holds even if the file grows after a size check
+				if err == nil && len(b) > maxCellFile {
+					err = fmt.Errorf("%s is over %d MB: such files are not loaded into a cell", path, maxCellFile>>20)
+				}
+				return err
+			}, func(err error) tea.Cmd {
+				if err != nil {
+					return a.fail(err)
+				}
+				why, still := a.gridOf(g)
+				if shown && !still {
+					why = "its tab was closed"
+				}
+				if why != "" { // SetCell would work, and the end of the commit throws the edits away
+					return a.fail(fmt.Errorf("%s was not loaded: %s", path, why))
+				}
+				if g.cur() != row || g.col != col { // the file is for the cell it was asked for
+					return a.fail(fmt.Errorf("%s was not loaded: the cursor left its cell while the file was read", path))
+				}
+				if !g.SetCell(b) {
+					return a.say("this grid is read-only: nothing was set")
+				}
+				return a.did("loaded %d bytes from %s", len(b), path)
+			})
 		}))
 	default:
 		return a.setOrSay(g, v)
 	}
 	return nil
+}
+
+// gridOf looks for g in the open tabs: busy says why it takes no edits at this moment.
+func (a *App) gridOf(g *Grid) (busy string, open bool) {
+	for _, w := range a.wss {
+		for _, t := range w.tabs {
+			tt, _ := t.(*tableTab)
+			mine := tt != nil && (tt.grid == g || tt.structGrid == g || tt.idxGrid == g)
+			if q := queryOf(t); q != nil {
+				mine = slices.ContainsFunc(q.res, func(r *resultView) bool { return r.grid == g })
+			}
+			switch {
+			case !mine:
+			case w.applying:
+				return "a change is still being sent", true
+			case tt != nil && tt.committing:
+				return "the table is being read again after the commit", true
+			default:
+				return "", true
+			}
+		}
+	}
+	return "", false
 }
 
 // setOrSay sets the cursor cell, or says why it cannot (a read-only grid, a deleted row).

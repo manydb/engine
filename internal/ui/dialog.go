@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -339,6 +340,36 @@ type formDlg struct {
 	hotkeys  map[string]func(vals map[string]string) tea.Cmd // extra keys while the form is open, e.g. ctrl+t
 	hotHint  string
 	onCancel func() tea.Cmd // Esc
+	// verify is validate for what has to be read from a file: work runs off the UI loop once validate has passed, and done
+	// on it when work found nothing wrong, before onSubmit.
+	verify func(vals map[string]string) (work func() error, done func())
+	verSeq int // the check on its way; a key that changes the form or closes it ends it
+	verNow bool
+	armed  time.Time // as confirmDlg.armed
+}
+
+// check runs f's verify and submits f when it passes. A form that was closed or changed meanwhile is left alone.
+func (a *App) check(f *formDlg, vals map[string]string) tea.Cmd {
+	if !maps.Equal(vals, f.values()) { // a key got in between
+		return nil
+	}
+	f.verSeq++
+	f.verNow, f.err = true, ""
+	seq := f.verSeq
+	work, done := f.verify(vals)
+	return a.offLoop("", work, func(err error) tea.Cmd {
+		if !f.verNow || f.verSeq != seq || !slices.Contains(a.overlays, Overlay(f)) {
+			return nil
+		}
+		f.verNow = false
+		if err != nil {
+			f.err = err.Error()
+			return nil
+		}
+		done()
+		cmd := f.onSubmit(vals) // may open the next dialog above this one
+		return tea.Batch(cmd, a.removeOverlay(f))
+	})
 }
 
 func newForm(title string, fields []formField, onSubmit func(map[string]string) tea.Cmd) *formDlg {
@@ -405,6 +436,9 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 			fl.edit.Handle(m)
 		}
 	case tea.KeyPressMsg:
+		if time.Now().Before(f.armed) {
+			return f, nil
+		}
 		ks := m.Keystroke()
 		if h, ok := f.hotkeys[ks]; ok {
 			return f, h(f.values())
@@ -422,6 +456,12 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 					f.err = err.Error()
 					return f, nil
 				}
+			}
+			if f.verify != nil {
+				if f.verNow {
+					return f, nil
+				}
+				return f, func() tea.Msg { return checkFormMsg{f, vals} }
 			}
 			return nil, f.onSubmit(vals)
 		case "tab", "down":
@@ -455,12 +495,18 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 				}
 			}
 		}
-		f.err = ""
+		f.err, f.verNow = "", false
 		if f.onChange != nil {
 			f.onChange(fl.Key, f.values())
 		}
 	}
 	return f, nil
+}
+
+// checkFormMsg asks the app to run f's verify: a form does not know the app.
+type checkFormMsg struct {
+	f    *formDlg
+	vals map[string]string
 }
 
 func (f *formDlg) View(th Theme, maxW, maxH int) string {
@@ -575,6 +621,9 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 	}
 	// only the keys this form can use: a one-field prompt has no fields to move between
 	hint := f.submit + "   Esc: cancel"
+	if f.verNow {
+		hint = "checking the file…   Esc: cancel"
+	}
 	if inputs > 1 {
 		hint += "   Tab/↑↓: move"
 	}
@@ -603,6 +652,7 @@ type pickItem struct {
 }
 
 type pickerDlg struct {
+	armed   time.Time // as confirmDlg.armed
 	title   string
 	items   []pickItem
 	q       lineEdit
@@ -656,6 +706,9 @@ func (p *pickerDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 		p.q.Handle(m)
 		p.refresh()
 	case tea.KeyPressMsg:
+		if time.Now().Before(p.armed) {
+			return p, nil
+		}
 		ks := m.Keystroke()
 		if f, ok := p.keys[ks]; ok {
 			if len(items) == 0 {
@@ -801,6 +854,7 @@ type textViewDlg struct {
 	actions []viewAction
 	style   func(th Theme, line string) lipgloss.Style // the style of one of lines, nil = plain text
 	top     int
+	armed   time.Time // as confirmDlg.armed
 	// lines wrapped to a width, and which line each came from: kept while the dialog scrolls (the audit log is long)
 	wrapped  []string
 	from     []int
@@ -810,6 +864,9 @@ type textViewDlg struct {
 
 func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if k, ok := msg.(tea.KeyPressMsg); ok {
+		if time.Now().Before(t.armed) {
+			return t, nil
+		}
 		ks := keymap.FromMsg(k)
 		for _, a := range t.actions {
 			if ks == a.Key {

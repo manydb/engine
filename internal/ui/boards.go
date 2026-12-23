@@ -27,44 +27,47 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 			return w.a.fail(fmt.Errorf("a board needs a name"))
 		}
 		nb := board.FromChart(name, rv.stmt, spec)
-		if err := nb.Save(); err != nil {
-			return w.a.fail(err)
-		}
-		return w.a.did("saved board %s: open it with the metrics key", name)
+		return w.a.boardDo(name, nb.Save, func() tea.Cmd { return w.a.did("saved board %s: open it with the metrics key", name) })
 	}))
 	return nil
 }
 
-func (w *Workspace) duplicateBoard(b board.Board) tea.Cmd {
+// boardDo changes the board files, off the UI loop: some are in shared folders.
+func (a *App) boardDo(name string, work func() error, done func() tea.Cmd) tea.Cmd {
+	return a.offWrite("boards", "the board "+name, work, func(err error) tea.Cmd {
+		if err != nil {
+			return a.fail(err)
+		}
+		return done()
+	})
+}
+
+func (w *Workspace) duplicateBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 	if b.Err != nil {
 		return w.a.fail(b.Err)
 	}
 	nb := b
 	nb.Path, nb.Shared = "", false
-	for n := 1; ; n++ {
-		nb.Name = b.OwnName() + " copy"
-		if n > 1 {
-			nb.Name += " " + strconv.Itoa(n)
+	return w.a.boardDo(b.OwnName()+" copy", func() error {
+		for n := 1; ; n++ {
+			nb.Name = b.OwnName() + " copy"
+			if n > 1 {
+				nb.Name += " " + strconv.Itoa(n)
+			}
+			if err := nb.Save(); err == nil || n > 20 || !strings.Contains(err.Error(), "already exists") {
+				return err
+			}
 		}
-		err := nb.Save()
-		if err == nil {
-			return w.a.did("duplicated as %s (reopen the boards list to see it)", nb.Name)
-		}
-		if n > 20 || !strings.Contains(err.Error(), "already exists") {
-			return w.a.fail(err)
-		}
-	}
+	}, func() tea.Cmd {
+		return tea.Batch(done(), w.a.did("duplicated as %s", nb.Name))
+	})
 }
 
 func (w *Workspace) metricsAction() tea.Cmd {
 	p := &pickerDlg{title: "Metrics boards", hint: "Enter: open   n: new   e: rename   d: duplicate   x: delete   p: publish   Esc: close",
-		empty: "no boards in " + board.Dir() + ": press n to make one"}
-	rebuild := func() error {
-		bs, err := board.List()
-		if err != nil {
-			return err
-		}
-		p.items = nil
+		empty: "loading…"}
+	fill := func(bs []board.Board) {
+		p.items, p.empty = nil, "no boards in "+board.Dir()+": press n to make one"
 		for _, b := range bs {
 			detail := plural(len(b.Panels), "panel") + ", " + plural(len(b.Vars), "variable")
 			if b.Shared {
@@ -76,10 +79,17 @@ func (w *Workspace) metricsAction() tea.Cmd {
 			p.items = append(p.items, pickItem{Label: b.Name, Detail: detail, Value: b})
 		}
 		p.sel = clamp(p.sel, 0, max(0, len(p.items)-1))
-		return nil
 	}
-	if err := rebuild(); err != nil {
-		return w.a.fail(err)
+	rebuild := func() tea.Cmd {
+		var bs []board.Board
+		return w.a.offLoop("boards", func() (err error) { bs, err = board.List(); return err }, func(err error) tea.Cmd {
+			if err != nil {
+				p.empty = err.Error()
+				return w.a.fail(err)
+			}
+			fill(bs)
+			return nil
+		})
 	}
 	pick := func(f func(b board.Board) tea.Cmd) func(pickItem, bool) tea.Cmd {
 		return func(it pickItem, ok bool) tea.Cmd {
@@ -89,12 +99,11 @@ func (w *Workspace) metricsAction() tea.Cmd {
 			return f(it.Value.(board.Board))
 		}
 	}
-	after := func(cmd tea.Cmd) tea.Cmd { rebuild(); return cmd }
-	del := pick(func(b board.Board) tea.Cmd { return w.deleteBoard(b, func() { rebuild() }) })
+	del := pick(func(b board.Board) tea.Cmd { return w.deleteBoard(b, rebuild) })
 	p.keys = map[string]func(pickItem, bool) tea.Cmd{
-		"n":      func(pickItem, bool) tea.Cmd { return w.newBoard(func() { rebuild() }) },
-		"e":      pick(func(b board.Board) tea.Cmd { return w.renameBoard(b, func() { rebuild() }) }),
-		"d":      pick(func(b board.Board) tea.Cmd { return after(w.duplicateBoard(b)) }),
+		"n":      func(pickItem, bool) tea.Cmd { return w.newBoard(rebuild) },
+		"e":      pick(func(b board.Board) tea.Cmd { return w.renameBoard(b, rebuild) }),
+		"d":      pick(func(b board.Board) tea.Cmd { return w.duplicateBoard(b, rebuild) }),
 		"x":      del,
 		"p":      pick(w.publishBoard),
 		"delete": del,
@@ -107,11 +116,11 @@ func (w *Workspace) metricsAction() tea.Cmd {
 		return w.openBoard(b)
 	}
 	w.a.push(p)
-	return nil
+	return rebuild()
 }
 
 // newBoard asks for a name and a first panel.
-func (w *Workspace) newBoard(done func()) tea.Cmd {
+func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 	f := newForm("New metrics board", []formField{
 		{Key: "name", Label: "Board name", Kind: fText},
 		{Key: "title", Label: "First panel title", Kind: fText},
@@ -138,12 +147,7 @@ func (w *Workspace) newBoard(done func()) tea.Cmd {
 			p.Format = v["format"]
 		}
 		nb := board.Board{Name: strings.TrimSpace(v["name"]), Panels: []board.Panel{p}}
-		err := nb.Save()
-		if err != nil {
-			return w.a.fail(err)
-		}
-		done()
-		return w.a.did("created board %s", strings.TrimSpace(v["name"]))
+		return w.a.boardDo(nb.Name, nb.Save, func() tea.Cmd { return tea.Batch(done(), w.a.did("created board %s", nb.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		k, q := v["kind"], strings.TrimSpace(v["query"])
@@ -169,7 +173,7 @@ func (w *Workspace) newBoard(done func()) tea.Cmd {
 }
 
 // renameBoard saves the board under the new name, then removes the old file.
-func (w *Workspace) renameBoard(b board.Board, done func()) tea.Cmd {
+func (w *Workspace) renameBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 	if b.Err != nil {
 		return w.a.fail(b.Err)
 	}
@@ -183,19 +187,17 @@ func (w *Workspace) renameBoard(b board.Board, done func()) tea.Cmd {
 		}
 		nb := b
 		nb.Name, nb.Path = name, ""
-		if err := nb.Save(); err != nil {
-			return w.a.fail(err)
-		}
-		if err := removeBoardFile(b.Path); err != nil {
-			return w.a.fail(err)
-		}
-		done()
-		return w.a.did("renamed to %s", name)
+		return w.a.boardDo(name, func() error {
+			if err := nb.Save(); err != nil {
+				return err
+			}
+			return removeBoardFile(b.Path)
+		}, func() tea.Cmd { return tea.Batch(done(), w.a.did("renamed to %s", name)) })
 	}))
 	return nil
 }
 
-func (w *Workspace) deleteBoard(b board.Board, done func()) tea.Cmd {
+func (w *Workspace) deleteBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 	if b.Shared {
 		return w.a.fail(board.ErrShared)
 	}
@@ -203,11 +205,7 @@ func (w *Workspace) deleteBoard(b board.Board, done func()) tea.Cmd {
 		{Kind: fLabel, Value: "This removes " + b.Path + "."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(map[string]string) tea.Cmd {
-		if err := removeBoardFile(b.Path); err != nil {
-			return w.a.fail(err)
-		}
-		done()
-		return w.a.did("deleted board %s", b.Name)
+		return w.a.boardDo(b.Name, func() error { return removeBoardFile(b.Path) }, func() tea.Cmd { return tea.Batch(done(), w.a.did("deleted board %s", b.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != b.Name {

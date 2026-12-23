@@ -71,8 +71,9 @@ type queryTab struct {
 	loading  map[string]bool
 	savedAs  string // path of the saved query this tab edits (auto-save)
 	lastAuto string
-	firstErr int // index of the first failed result in this batch, -1 if none
-	replace  int // >= 0: the next result replaces this index instead of starting a new set
+	autoBusy bool // a write to savedAs is on its way (updateSaved)
+	firstErr int  // index of the first failed result in this batch, -1 if none
+	replace  int  // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
 	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
 	more     bool              // the re-run in place of result replace is a load more
@@ -178,7 +179,7 @@ func (t *queryTab) Title() string {
 	}
 	return t.name + pin + t.ed.vimBadge() + t.ed.blockBadge()
 }
-func (t *queryTab) Init() tea.Cmd { return nil }
+func (t *queryTab) Init() tea.Cmd { return t.ws.a.staleQueries() }
 
 func (t *queryTab) Context() string {
 	if t.focusResults && !t.hideResults && len(t.res) > 0 {
@@ -254,16 +255,14 @@ func (t *queryTab) complete(prefix string) []Candidate {
 			add(c, "column")
 		}
 	}
-	if qs, err := t.ws.a.d.Queries.List(); err == nil {
-		for k, q := range store.Keywords(qs) {
-			if !seen[strings.ToLower(k)] {
-				seen[strings.ToLower(k)] = true
-				c := Candidate{Text: k, Kind: "saved", Insert: q.SQL}
-				if sn, ok := strings.CutPrefix(k, "snippet:"); ok { // a saved query keyworded snippet:<trigger> expands from <trigger>
-					c.Text, c.Kind = sn, "snippet"
-				}
-				all = append(all, c)
+	for k, q := range store.Keywords(t.ws.a.queries) {
+		if !seen[strings.ToLower(k)] {
+			seen[strings.ToLower(k)] = true
+			c := Candidate{Text: k, Kind: "saved", Insert: q.SQL}
+			if sn, ok := strings.CutPrefix(k, "snippet:"); ok { // a saved query keyworded snippet:<trigger> expands from <trigger>
+				c.Text, c.Kind = sn, "snippet"
 			}
+			all = append(all, c)
 		}
 	}
 	switch {
@@ -604,6 +603,10 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 
 // Close cancels a running statement when the tab goes away.
 func (t *queryTab) Close() {
+	if text := t.ed.Text(); t.ws.a.d.Cfg.Editor.AutoSaveQueries && t.autoBusy && text != t.lastAuto && t.savedAs != "" { // typed while the last auto-save was on its way
+		st, path := t.ws.a.d.Queries, t.savedAs
+		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, nil) // a failure is told when manydb ends
+	}
 	t.closed = true
 	t.closeCursors()
 	if t.cancel != nil { // before the pin: closing it waits for the statement that runs on it
@@ -839,17 +842,31 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	var cmds []tea.Cmd
-	cmds = append(cmds, t.prefetch())
-	if t.savedAs != "" && t.ws.a.d.Cfg.Editor.AutoSaveQueries {
-		if text := t.ed.Text(); text != t.lastAuto { // saved queries auto-save while editing
-			t.lastAuto = text
-			if err := t.ws.a.d.Queries.Update(t.savedAs, text); err != nil {
-				cmds = append(cmds, t.ws.a.fail(err))
-			}
-		}
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+}
+
+// autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.
+func (t *queryTab) autoSave() tea.Cmd {
+	text := t.ed.Text()
+	if t.savedAs == "" || !t.ws.a.d.Cfg.Editor.AutoSaveQueries || t.autoBusy || text == t.lastAuto {
+		return nil
 	}
-	return tea.Batch(cmds...)
+	return t.updateSaved(text, func(err error) tea.Cmd {
+		if err != nil {
+			return t.ws.a.fail(err)
+		}
+		return t.autoSave() // what was typed meanwhile
+	})
+}
+
+// updateSaved writes text to the saved query of the tab.
+func (t *queryTab) updateSaved(text string, done func(error) tea.Cmd) tea.Cmd {
+	st, path := t.ws.a.d.Queries, t.savedAs
+	t.autoBusy, t.lastAuto = true, text
+	return t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, func(err error) tea.Cmd {
+		t.autoBusy = false
+		return done(err)
+	})
 }
 
 func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
@@ -1173,14 +1190,14 @@ func (t *queryTab) addToQueries() tea.Cmd {
 		}
 		folder := strings.Trim(v["folder"], "/ ")
 		return t.ws.a.ifNoQuery(folder, v["name"], func() tea.Cmd {
-			q, err := t.ws.a.d.Queries.Save(folder, v["name"], kws, text)
-			if err != nil {
-				return t.ws.a.fail(err)
-			}
-			if text == t.ed.Text() { // the whole buffer was saved: keep auto-saving it
-				t.savedAs, t.lastAuto = q.Path, text
-			}
-			return t.ws.a.did("saved %s", q.Name)
+			whole := text == t.ed.Text()
+			return t.ws.a.saveQuery(folder, v["name"], kws, text, func(q store.Query) tea.Cmd {
+				if !whole {
+					return nil
+				}
+				t.savedAs, t.lastAuto = q.Path, text // the whole buffer was saved: keep auto-saving it
+				return t.autoSave()                  // what was typed meanwhile
+			})
 		})
 	}).checked(savedQueryName))
 	return nil
@@ -1194,13 +1211,16 @@ func (t *queryTab) saveAs() tea.Cmd {
 		}
 		text := t.ed.Text()
 		return t.ws.a.ifFree(func() tea.Cmd {
-			if err := writeFile(path, text); err != nil {
-				return t.ws.a.fail(err)
-			}
-			if t.file != "" && path == t.file {
-				t.fileText, t.fileEd = text, t.ed
-			}
-			return t.ws.a.did("saved %s", path)
+			ed := t.ed
+			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+				if err != nil {
+					return t.ws.a.fail(err)
+				}
+				if t.file != "" && path == t.file {
+					t.fileText, t.fileEd = text, ed
+				}
+				return t.ws.a.did("saved %s", path)
+			})
 		}, path)
 	}))
 	return nil

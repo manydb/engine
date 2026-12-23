@@ -19,7 +19,6 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/export"
 	"manydb/internal/keymap"
-	"manydb/internal/store"
 )
 
 // backupTools names the executables a driver's backup and restore use (the keys of Connection.Tools).
@@ -75,17 +74,20 @@ func (w *Workspace) toolPaths() tea.Cmd {
 		}
 		return w.a.did("tool paths saved")
 	})
-	f.validate = func(v map[string]string) error {
-		for _, n := range names {
-			if p := strings.TrimSpace(v[n]); p != "" {
-				if st, err := os.Stat(p); err != nil || st.IsDir() {
-					return fmt.Errorf("%s: no such file", p)
-				} else if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
-					return fmt.Errorf("%s is not executable (chmod +x it)", p)
+	f.validate = w.a.connsIdle
+	f.verify = func(v map[string]string) (func() error, func()) {
+		return func() error {
+			for _, n := range names {
+				if p := strings.TrimSpace(v[n]); p != "" {
+					if st, err := os.Stat(p); err != nil || st.IsDir() {
+						return fmt.Errorf("%s: no such file", p)
+					} else if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+						return fmt.Errorf("%s is not executable (chmod +x it)", p)
+					}
 				}
 			}
-		}
-		return nil
+			return nil
+		}, func() {}
 	}
 	w.a.push(f)
 	return nil
@@ -174,44 +176,54 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			// a restore overwrites data: same gate as DROP, with the command line as the statement
 			yes = func() tea.Cmd { return w.gate([]db.Statement{{Text: shown}}, run) }
 		}
-		lines := []string{shown}
-		if restore && newDB != "" {
-			create, err := w.sess.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: newDB}, map[string]string{})
-			if err != nil {
-				return w.a.fail(err)
+		ask := func(lines []string, yes func() tea.Cmd) {
+			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: lines, yes: verb, danger: restore, onYes: yes})
+		}
+		if !restore || newDB == "" {
+			ask([]string{shown}, yes)
+			return nil
+		}
+		admin := func(op db.AdminOp) func(sess db.Session) ([]db.Statement, error) {
+			return func(sess db.Session) ([]db.Statement, error) {
+				return sess.PlanAdmin(op, db.ObjRef{Name: newDB}, map[string]string{})
 			}
-			restoreOnly := yes
-			onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
-				drop, err := w.sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
-				if err != nil {
-					return nil
-				}
+		}
+		onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
+			return w.planThen(admin(db.OpDropDatabase), func(drop []db.Statement) tea.Cmd {
+				send := w.sender()
 				w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
-					onYes: func() tea.Cmd { return w.execute(drop, func(error) tea.Cmd { return nil }) }})
+					onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
 				return nil
-			}
-			yes = func() tea.Cmd { // create the database through the gate, then restore into it
-				return w.execute(create, func(err error) tea.Cmd {
+			})
+		}
+		return w.planThen(admin(db.OpCreateDatabase), func(create []db.Statement) tea.Cmd {
+			send := w.sender()
+			ask(append([]string{"First creates database " + newDB + ":"}, append(stmtTexts(create), "", shown)...), func() tea.Cmd { // create the database through the gate, then restore into it
+				return send(nil, create, func(err error) tea.Cmd {
 					if err != nil {
 						return nil
 					}
-					return restoreOnly()
+					return yes()
 				})
-			}
-			lines = append([]string{"First creates database " + newDB + ":"}, append(stmtTexts(create), "", shown)...)
-		}
-		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: lines, yes: verb, danger: restore, onYes: yes})
-		return nil
+			})
+			return nil
+		})
 	})
 	f.validate = func(v map[string]string) error {
-		p := homePath(strings.TrimSpace(v["file"]))
-		if p == "" {
+		if strings.TrimSpace(v["file"]) == "" {
 			return fmt.Errorf("file name required")
 		}
-		if st, err := os.Stat(p); restore && (err != nil || st.IsDir()) {
-			return fmt.Errorf("cannot read that file")
-		}
 		return nil
+	}
+	if restore {
+		f.verify = func(v map[string]string) (func() error, func()) {
+			return func() error {
+				if st, err := os.Stat(homePath(strings.TrimSpace(v["file"]))); err != nil || st.IsDir() {
+					return fmt.Errorf("cannot read that file")
+				}
+				return nil
+			}, func() {}
+		}
 	}
 	f.submit = "Enter: continue"
 	f.hotHint = "Ctrl+t: tool paths   Ctrl+o: common options"
@@ -345,9 +357,7 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 			}})
 	case "r":
 		if !d.running && d.ok && d.reveal != "" {
-			if err := store.Reveal(d.reveal); err != nil {
-				return d, d.w.a.fail(err)
-			}
+			return d, d.w.reveal(d.reveal)
 		}
 	case "up", "k":
 		d.back++
@@ -440,26 +450,23 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 		{Key: "newdb", Label: "Restore into a new database", Kind: fText, Hint: "empty: replace " + dbName + " (the current copy is kept under another name)", Show: func(map[string]string) bool { return restore }},
 	}, func(v map[string]string) tea.Cmd {
 		loc := strings.TrimSpace(v["location"])
-		var stmts []db.Statement
-		var err error
-		if restore {
-			stmts, err = sb.PlanRestore(dbName, loc, strings.TrimSpace(v["newdb"]))
-		} else {
-			stmts, err = sb.PlanBackup(dbName, loc)
-		}
-		if err != nil {
-			return w.a.fail(err)
-		}
-		cur := w.a.d.State.BackupOptions(w.conn.Name)
-		if cur == nil {
-			cur = map[string]string{}
-		}
-		cur[pre+"location"] = loc
-		w.a.d.State.SetBackupOptions(w.conn.Name, cur)
-		run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+dbName) }
-		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
-			onYes: func() tea.Cmd { return w.gate(stmts, run) }})
-		return nil
+		return w.planThen(func(db.Session) ([]db.Statement, error) {
+			if restore {
+				return sb.PlanRestore(dbName, loc, strings.TrimSpace(v["newdb"]))
+			}
+			return sb.PlanBackup(dbName, loc)
+		}, func(stmts []db.Statement) tea.Cmd {
+			cur := w.a.d.State.BackupOptions(w.conn.Name)
+			if cur == nil {
+				cur = map[string]string{}
+			}
+			cur[pre+"location"] = loc
+			w.a.d.State.SetBackupOptions(w.conn.Name, cur)
+			run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+dbName) }
+			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
+				onYes: func() tea.Cmd { return w.gate(stmts, run) }})
+			return nil
+		})
 	})
 	f.validate = func(v map[string]string) error {
 		if strings.TrimSpace(v["location"]) == "" {
