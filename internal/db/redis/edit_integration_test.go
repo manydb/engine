@@ -2,9 +2,12 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -71,6 +74,66 @@ func TestGridEditsKeepOtherData(t *testing.T) {
 	s.c().ZAdd(ctx, z, goredis.Z{Score: math.Inf(-1), Member: "low"})
 	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: ref(z)}); err != nil || r.Docs[0] != `{"member":"low","score":"-Inf"}` {
 		t.Errorf("document of an infinite score: %v %v", r, err)
+	}
+}
+
+// A commit brought a key back whose TTL had run out, or an element that another client had removed: as one field, without a TTL.
+func TestEditOfAGoneRow(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	str, h, l, st, z := tmpKey(t, s, "str"), tmpKey(t, s, "hash"), tmpKey(t, s, "list"), tmpKey(t, s, "set"), tmpKey(t, s, "zset")
+	seed := func() {
+		s.c().Del(ctx, str, h, l, st, z)
+		run(t, s, "SET "+str+" v")
+		run(t, s, "HSET "+h+" user 7 cart abc")
+		run(t, s, "RPUSH "+l+" a b")
+		run(t, s, "SADD "+st+" e f")
+		run(t, s, "ZADD "+z+" 1 e 2 f")
+		rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
+	}
+	for name, c := range map[string]struct {
+		ch  db.Change
+		one string // removes the row and leaves its key
+	}{
+		"string":       {db.Change{Kind: db.Update, ObjRef: ref(str), Key: kv("value", "v"), Set: kv("value", "w")}, ""},
+		"drop string":  {db.Change{Kind: db.Delete, ObjRef: ref(str), Key: kv("value", "v")}, ""},
+		"hash":         {db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "user"), Set: kv("value", "8")}, "HDEL " + h + " user"},
+		"rename field": {db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "user"), Set: kv("field", "uid")}, "HDEL " + h + " user"},
+		"drop field":   {db.Change{Kind: db.Delete, ObjRef: ref(h), Key: kv("field", "user")}, "HDEL " + h + " user"},
+		"list":         {db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(1)), Set: kv("value", "B")}, "RPOP " + l},
+		"set":          {db.Change{Kind: db.Update, ObjRef: ref(st), Key: kv("member", "e"), Set: kv("member", "g")}, "SREM " + st + " e"},
+		"score":        {db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "e"), Set: kv("score", "9")}, "ZREM " + z + " e"},
+		"drop member":  {db.Change{Kind: db.Delete, ObjRef: ref(z), Key: kv("member", "e")}, "ZREM " + z + " e"},
+	} {
+		key := c.ch.Name
+		for _, remove := range []string{"PEXPIRE " + key + " 1", c.one} {
+			if remove == "" {
+				continue
+			}
+			lose := func() string {
+				run(t, s, remove)
+				time.Sleep(5 * time.Millisecond)
+				return s.c().Dump(ctx, key).Val()
+			}
+			seed()
+			left := lose()
+			if _, err := s.Plan([]db.Change{c.ch}); err == nil || c.ch.Name != l && !errors.Is(err, db.ErrRowGone) {
+				t.Errorf("%s, %s before the plan: %v", name, remove, err)
+			}
+			seed()
+			other := db.Change{Kind: db.Insert, ObjRef: ref(tmpKey(t, s, "other")), Set: kv("value", "x")} // nothing of the commit is sent
+			stmts, err := s.Plan([]db.Change{other, c.ch})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			lose()
+			if err := s.Apply(ctx, stmts); !errors.Is(err, db.ErrRowGone) || !strings.Contains(err.Error(), "nothing was applied") {
+				t.Errorf("%s, %s before the commit: %v", name, remove, err)
+			}
+			if got := s.c().Dump(ctx, key).Val(); got != left || s.c().Exists(ctx, other.Name).Val() != 0 {
+				t.Errorf("%s, %s: the commit wrote", name, remove)
+			}
+		}
 	}
 }
 

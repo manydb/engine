@@ -208,8 +208,21 @@ type answer struct {
 
 var insertRe = regexp.MustCompile(`(?is)^INSERT\s+(?:INTO\s+("(?:[^"\\]|\\.)*"|[\w.]+)\s+)?(\S.*)$`)
 
+// lead drops the comments before a statement. What is left is what runs, so it may not be a write when the whole text
+// passed for a read: that is a comment the two read differently.
+func lead(dialect, text string) (string, error) {
+	out := sqlbase.StripLead(text)
+	if !db.IsReadOnly(dialect, out) && db.IsReadOnly(dialect, text) {
+		return "", errors.New("the comment before the statement cannot be read: take it out")
+	}
+	return out, nil
+}
+
 func (c *client) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
-	text = sqlbase.StripLead(text)
+	text, err := lead("influxql", text)
+	if err != nil {
+		return nil, err
+	}
 	if strings.EqualFold(sqlbase.FirstWord(text), "INSERT") {
 		return c.write(ctx, text)
 	}
@@ -473,6 +486,9 @@ func (s *session) where(ctx context.Context, q db.RowQuery) (text string, timed 
 		switch f.Column {
 		case db.RawColumn:
 			if strings.TrimSpace(f.Value) != "" {
+				if !db.IsReadOnly("influxql", "SELECT * FROM a WHERE ("+f.Value+")") { // the server runs what follows a ;
+					return "", false, errors.New("the condition cannot be read, or holds another statement: write only what belongs after WHERE")
+				}
 				parts = append(parts, "("+f.Value+")")
 				timed = timed || timeRe.MatchString(f.Value)
 			}

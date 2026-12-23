@@ -241,54 +241,35 @@ func fieldPaths(toks []sqlTok) []sqlTok {
 // expression may stand for the fields it matches, like *.
 func influxPlain(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
+	prev := tok{}
+	for i := 0; i < len(s); {
+		end, t := influxToken(s, i, prev)
 		switch c := s[i]; {
-		case c == '\'' || c == '"':
+		case t.s == "": // a blank or a comment
+			b.WriteByte(' ')
+		case t.s == "'" || t.s == "\"" && c == '"':
 			b.WriteByte(c)
-			for i++; i < len(s) && s[i] != c; i++ {
-				if s[i] == '\\' && i+1 < len(s) {
-					i++
+			for j := i + 1; j < end-1; j++ {
+				if s[j] == '\\' {
+					j++
 				}
-				if s[i] == c {
+				if s[j] == c {
 					b.WriteByte(c)
 				}
-				b.WriteByte(s[i])
+				b.WriteByte(s[j])
 			}
-			if i < len(s) {
-				b.WriteByte(c)
-			}
-		case c == '-' && strings.HasPrefix(s[i:], "--"):
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			b.WriteByte('\n')
-		case c == '/' && strings.HasPrefix(s[i:], "/*"):
-			n := strings.Index(s[i+2:], "*/")
-			if n < 0 {
-				return b.String()
-			}
-			i += n + 3
-			b.WriteByte(' ')
-		case c == '/':
-			before := strings.TrimRight(b.String(), " \t\r\n")
-			end := influxRegexEnd(s, i)
-			if end == 0 && (strings.HasSuffix(before, "(") || strings.HasSuffix(before, ",") || strings.EqualFold(before[max(0, len(before)-6):], "select")) {
-				for end = i + 1; end < len(s) && s[end] != '/'; end++ {
-					if s[end] == '\\' {
-						end++
-					}
-				}
-				end = min(end+1, len(s))
-			}
-			if end == 0 {
-				b.WriteByte(c)
-				continue
-			}
-			b.WriteString("*")
-			i = end - 1
-		default:
 			b.WriteByte(c)
+		case t.s == "\"": // a regular expression
+			b.WriteByte('*')
+		case t.word: // 1.5AS is two words
+			b.WriteString(t.s + " ")
+		default:
+			b.WriteString(s[i:end])
 		}
+		if t.s != "" {
+			prev = t
+		}
+		i = end
 	}
 	return b.String()
 }
