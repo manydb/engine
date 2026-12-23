@@ -33,7 +33,7 @@ func (ss *session) onDatabase(r *http.Request) error {
 		if want == now {
 			return nil
 		}
-		return &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("nothing was run: this workspace was switched from %s %q to %q in another window", what, want, now),
+		return &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("nothing was run: this page is on %s %q, and the connection is on %q now", what, want, now),
 			Extra: map[string]any{"moved": what, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}}
 	}
 	if err := check(onDatabaseHeader, "database", ss.o.Sess.CurrentDatabase()); err != nil {

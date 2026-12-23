@@ -491,7 +491,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 			return w.a.fail(fmt.Errorf("rows must be 1 to %d and the seed a number", maxFakeRows))
 		}
 		ref, sess := refs[v["table"]], w.sess
-		return liveCmd(func() func() tea.Cmd {
+		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			cols, err := sess.Columns(ctx, ref)
