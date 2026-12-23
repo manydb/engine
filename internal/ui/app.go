@@ -56,8 +56,9 @@ type App struct {
 	toast     string
 	toastErr  bool
 	toastSeq  int
-	spin      int  // current spinner frame
-	spinning  bool // a spinner tick is in flight
+	trouble   string // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
+	spin      int    // current spinner frame
+	spinning  bool   // a spinner tick is in flight
 	nextID    int
 	quit      bool
 	deferred  []wsMsg // async results held back while a dialog is open
@@ -288,6 +289,9 @@ func (a *App) say(format string, args ...any) tea.Cmd {
 func (a *App) fail(err error) tea.Cmd { return a.notify(true, err.Error()) }
 
 func (a *App) notify(isErr bool, text string) tea.Cmd {
+	if a.trouble != "" {
+		isErr, text, a.trouble = true, text+"  ·  "+a.trouble, ""
+	}
 	a.toast, a.toastErr = marks(strings.NewReplacer("\n\t", " ", "\n", " ").Replace(text)), isErr
 	a.toastSeq++
 	if a.d.NoTimers {

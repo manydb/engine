@@ -356,6 +356,12 @@ func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err 
 	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
 		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
 		w.sb.hist = nil // reload lazily
+		if m := w.a.d.Hist.Trouble(); m != "" {
+			m = "it ran, but was " + m
+			w.console.AddLine(store.ConsoleLine{SQL: "-- " + m, Failed: true})
+			w.a.toast, w.a.toastErr, w.a.trouble = marks(m), true, m
+			w.a.toastSeq++ // it stays until the next toast, which repeats it
+		}
 	}
 }
 
