@@ -86,11 +86,44 @@ func TestParseSchedules(t *testing.T) {
 	if err == nil {
 		t.Fatal("accepted")
 	}
-	for _, want := range []string{"schedule #1: needs a name", `schedule a: unknown connection "nope"`, "schedule b: needs a query", "schedule c: needs every", `"soon" is not a duration`,
+	for _, want := range []string{"schedule #1: needs a name", "schedule b: needs a query", "schedule c: needs every", `"soon" is not a duration`,
 		"schedule e: every 5s is too often", "schedule f: alert", "schedule G: the name is used twice", "schedule h: every -1m is too often"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q:\n%v", want, err)
 		}
+	}
+}
+
+// A schedule whose connection is gone does not stop the ones around it.
+func TestOneScheduleWithoutItsConnection(t *testing.T) {
+	list := []config.Schedule{{Name: "a", Connection: "prod", Query: "SELECT 1", Every: "1m"}, {Name: "b", Connection: "gone", Query: "SELECT 1", Every: "1m"}, {Name: "c", Connection: "prod", Query: "SELECT 1", Every: "1m"}}
+	conns := []config.Connection{{Name: "prod"}}
+	specs, err := Parse(list, conns, nil)
+	if err != nil || len(specs) != 3 {
+		t.Fatalf("%v %v", specs, err)
+	}
+	e := &engine{}
+	r := New(specs, conns, func(_ context.Context, c config.Connection) (db.Session, func(), error) {
+		if c.Name != "prod" && c.Name != "live" {
+			t.Errorf("opened %q", c.Name)
+		}
+		return e, func() {}, nil
+	}, t.TempDir())
+	st := r.Status()
+	if len(st) != 3 || st[0].Last != nil || st[2].Last != nil || st[1].Last == nil || !strings.Contains(st[1].Last.Error, `unknown connection "gone"`) {
+		t.Fatalf("%+v", st)
+	}
+	for _, n := range []string{"a", "c"} {
+		if run, err := r.RunNow(ctx, n); err != nil || run.Error != "" {
+			t.Errorf("%s: %+v %v", n, run, err)
+		}
+	}
+	if run, _ := r.RunNow(ctx, "b"); !strings.Contains(run.Error, `unknown connection "gone"`) {
+		t.Errorf("b: %+v", run)
+	}
+	r.Renamed("prod", "live")
+	if run, _ := r.RunNow(ctx, "a"); run.Error != "" || r.Status()[0].Connection != "live" {
+		t.Errorf("after the rename: %+v %+v", run, r.Status()[0])
 	}
 }
 

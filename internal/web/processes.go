@@ -44,6 +44,9 @@ func (s *Server) processes(ss *session, r *http.Request) (any, error) {
 	out := make([]map[string]any, len(l))
 	for i, p := range l {
 		out[i] = map[string]any{"id": p.ID, "user": p.User, "db": p.DB, "state": p.State, "elapsedMs": p.Elapsed.Milliseconds(), "query": p.Query}
+		if p.Idle {
+			out[i]["idle"] = true // the page opens the list after a cancel only for one that is not
+		}
 		if p.Ends {
 			out[i]["ends"] = p.Note // the page adds it to its question, and sends Ends with the kill
 		} else if p.Note != "" {

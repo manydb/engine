@@ -982,7 +982,7 @@ func TestIntegrationKillIdleInTransaction(t *testing.T) {
 		}
 		return nil
 	}
-	if p := find(); p == nil || !p.Ends || p.State != "idle in transaction" {
+	if p := find(); p == nil || !p.Ends || !p.Idle || p.State != "idle in transaction" {
 		t.Fatalf("listed as %+v", p)
 	}
 	if err := pl.Kill(ctx, pid); err == nil || !strings.Contains(err.Error(), "holds its transaction open") || find() == nil {
