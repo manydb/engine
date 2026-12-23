@@ -985,7 +985,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	var items []pickItem
 	hint := "Enter: open   Esc: cancel"
 	if !s.w.caps.NoDatabases {
-		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		if !s.w.caps.NoNewDB {
+			items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		}
 		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
 	}
 	for _, d := range dbs {
@@ -1010,7 +1012,7 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases {
+	if s.w.caps.NoDatabases || s.w.caps.NoNewDB {
 		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
 	}
 	noun := s.w.caps.DatabaseNoun

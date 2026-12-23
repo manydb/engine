@@ -698,6 +698,9 @@ func TestPlanAdminErrors(t *testing.T) {
 			t.Errorf("%s accepted: %+v", name, st)
 		}
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 	for op, want := range map[db.AdminOp]string{db.OpDropObject: `DROP TABLE "t"`, db.OpTruncate: `TRUNCATE TABLE "t"`} {
 		if st, err := s.PlanAdmin(op, r, nil); err != nil || st[0].Text != want || st[0].ReadOnly || db.IsReadOnly("partiql", st[0].Text) {
 			t.Errorf("%s: %+v %v", op, st, err)

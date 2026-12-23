@@ -594,6 +594,9 @@ func TestPlanAdmin(t *testing.T) {
 			t.Errorf("%s was planned", name)
 		}
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 // A clone is the same table under another name, not only its rows.

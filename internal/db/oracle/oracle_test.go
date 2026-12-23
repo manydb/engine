@@ -119,6 +119,9 @@ func TestAdminRefusals(t *testing.T) {
 	if _, _, err := admin(nil, db.OpRenameObject, db.ObjRef{Name: "T", Kind: db.KindTable}, nil); err == nil {
 		t.Error("rename without a name")
 	}
+	if !engine.Caps.NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 func TestZonesAndBoundValues(t *testing.T) {
