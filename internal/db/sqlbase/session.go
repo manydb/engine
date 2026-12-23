@@ -58,6 +58,8 @@ type Engine struct {
 	// ReadAs is the expression a table browse reads a column with, "" for the column as it is: for a type the
 	// driver cannot read (Oracle XMLTYPE).
 	ReadAs func(c db.Column) string
+	// ReadAsKeeps: that expression is only another spelling of the value, and the result shows the column's own type.
+	ReadAsKeeps bool
 	// Warnings says what is wrong after a statement that worked, "" for nothing (Oracle compiles a routine with errors).
 	Warnings func(ctx context.Context, s *Session, stmt string) string
 	// Printed gives the context to run a statement of the user's with and, for afterwards, what the statement printed on
@@ -466,9 +468,31 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			res.Columns[i].Type = t
 		}
 	}
+	s.keepTypes(ctx, q, res)
 	res.Unordered = !fixed && db.Loose(q, res)
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// keepTypes gives the columns that ReadAs spelled differently their own type back (see ReadAsKeeps).
+func (s *Session) keepTypes(ctx context.Context, q db.RowQuery, res *db.Result) {
+	if !s.E.ReadAsKeeps {
+		return
+	}
+	all, err := s.CachedColumns(ctx, q.ObjRef)
+	if err != nil {
+		return
+	}
+	for _, c := range all {
+		if s.E.ReadAs(c) == "" {
+			continue
+		}
+		for i := range res.Columns {
+			if res.Columns[i].Name == c.Name {
+				res.Columns[i].Type = c.Type
+			}
+		}
+	}
 }
 
 // Fill gives res every column of cols, in their order; columns the catalog does not know follow.
