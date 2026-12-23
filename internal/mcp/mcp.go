@@ -151,6 +151,7 @@ func (s *Server) Log() []Entry {
 
 func (s *Server) record(e Entry) {
 	e.Time = time.Now()
+	e.Connection, e.SQL, e.Err = sizedText(e.Connection, maxLogged), sizedText(e.SQL, maxLogged), sizedText(e.Err, maxLogged)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logs = append(s.logs, e); len(s.logs) > logSize {
@@ -198,33 +199,14 @@ func (s *Server) closeAll() {
 // Handler serves streamable HTTP; the Bearer token picks the scope. The verifier returns the token
 // name as UserID so the SDK binds each session to the token that created it.
 func (s *Server) Handler() http.Handler {
-	var mu sync.Mutex
-	live := map[string][]*httpSession{} // token name -> sessions
+	type sessionKey struct{}
+	sessions := &httpSessions{s: s, live: map[string][]*httpSession{}}
+	other := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: Version}, nil) // the SDK asks it for its protocol versions only
 	h := sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
-		t := s.auth(r)
-		key := ""
-		if t != nil {
-			key = t.Name
+		if x, _ := r.Context().Value(sessionKey{}).(*httpSession); x != nil {
+			return x.srv
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		keep, n := live[key][:0], 0
-		for _, x := range live[key] {
-			c := 0
-			for range x.srv.Sessions() {
-				c++
-			}
-			if c > 0 || x.made.Err() == nil { // one that is closed is dropped
-				keep, n = append(keep, x), n+c
-			}
-		}
-		live[key] = keep
-		if n >= maxSessionsPerToken {
-			return nil
-		}
-		x := s.newHTTPSession(r)
-		live[key] = append(keep, x)
-		return x.srv
+		return other
 	}, &sdk.StreamableHTTPOptions{SessionTimeout: sessionTimeout})
 	verify := func(_ context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
 		t := s.auth(r)
@@ -234,32 +216,26 @@ func (s *Server) Handler() http.Handler {
 		return &auth.TokenInfo{UserID: t.Name, Expiration: time.Now().Add(time.Hour), Extra: map[string]any{requestKey: r.Context()}}, nil
 	}
 	guarded := auth.RequireBearerToken(verify, nil)(h)
-	// end stops the calls of the session that r closes: the SDK waits for them before it answers. The result closes the
-	// session if the SDK did not, which can refuse r for another header.
-	end := func(r *http.Request) (closed func()) {
-		t, id := s.auth(r), r.Header.Get("Mcp-Session-Id")
-		if t == nil || id == "" {
-			return func() {}
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		for _, x := range live[t.Name] {
-			for ss := range x.srv.Sessions() {
-				if ss.ID() == id {
-					x.end(errSessionEnded)
-					return func() { ss.Close() }
-				}
-			}
-		}
-		return func() {}
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(s.cfg.MCP.Tokens) == 0 { // HTTP always needs a token: say why every request fails instead of a bare 401
 			http.Error(w, "this MCP server has no [[mcp.token]] in config.toml; add one and send it as a Bearer token", http.StatusUnauthorized)
 			return
 		}
-		if r.Method == http.MethodDelete {
-			defer end(r)()
+		if t := s.auth(r); t != nil {
+			x, leave, err := sessions.enter(r, t)
+			defer leave()
+			if err != nil {
+				s.record(Entry{Token: t.Name, Tool: "initialize", Err: err.Error()})
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
+			if x != nil && r.Method == http.MethodDelete { // the SDK waits for the calls that run before it answers
+				x.end(errSessionEnded)
+				if ss := x.session(""); ss != nil {
+					defer ss.Close() // the SDK can refuse r for another header, which would leave half a session
+				}
+			}
+			r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, x))
 		}
 		guarded.ServeHTTP(w, r)
 	})
@@ -325,7 +301,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 		s.record(e)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
 	}
@@ -673,7 +649,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 					m := map[string]any{"title": r.Panel.Title, "kind": r.Panel.Kind}
 					switch {
 					case r.Err != nil:
-						m["error"] = r.Err.Error()
+						m["error"] = sizedText(r.Err.Error(), min(room, maxValue))
 					case r.Panel.Kind == "number":
 						if m["number"] = nil; r.Number != "" { // NULL, or no row
 							m["number"], _ = sizedValue(r.Number, maxValue)

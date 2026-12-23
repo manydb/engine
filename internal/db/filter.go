@@ -96,6 +96,7 @@ func (d Dialect) likeEscape(s string) string {
 // Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
 // SQLite: text becomes a number only next to a column with a numeric type. A computed column of a view has none, and there
 // every number is less than any text.
+// MySQL reads text next to a number as a number, and text that is none as 0: 'true' found the rows that are false.
 // MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
 // comparison for json at all: there the value is sent as JSON.
 func (d Dialect) WithColumns(cols []Column) Dialect {
@@ -109,6 +110,12 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		}
 		if d.Name == "postgres" {
 			return d
+		}
+		d.number = map[string]string{}
+		for _, c := range cols {
+			if typ := strings.ToLower(c.Type); mysqlNumeric.MatchString(typ) {
+				d.number[c.Name] = typ
+			}
 		}
 	case "sqlite", "mssql", "oracle", "duckdb":
 	default:
@@ -207,6 +214,36 @@ func looseCondition(d Dialect, col string, f Filter, next func(any) string) (con
 	}
 	text, err := oneCondition(d, col, f, next)
 	return "CASE WHEN typeof(" + col + ") IN ('integer', 'real') THEN " + num + " ELSE " + text + " END", true, err
+}
+
+var (
+	mysqlNumeric = regexp.MustCompile(`^((tiny|small|medium|big)?int|integer|bool|boolean|bit|dec|decimal|numeric|fixed|float|double|real)\b`)
+	numberText   = regexp.MustCompile(`^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$`)
+)
+
+// numberCondition compares a numeric MySQL column of type typ: true and false are 1 and 0 where the type is used for them,
+// and other text that is no number is refused.
+func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
+	var bad error
+	s, err := oneCondition(d, col, f, func(v any) string {
+		text, ok := v.(string)
+		if !ok || numberText.MatchString(text) {
+			return next(v)
+		}
+		as := typ
+		if strings.HasPrefix(typ, "tinyint(1)") || strings.HasPrefix(typ, "bool") {
+			as = "bit"
+		}
+		n, ok := mysqlBit(as, v)
+		if _, still := n.(string); (!ok || still) && bad == nil {
+			bad = fmt.Errorf("%q is not a number: the column is %s", text, typ)
+		}
+		return next(n)
+	})
+	if err == nil {
+		err = bad
+	}
+	return s, err
 }
 
 // jsonCondition compares the values of a JSON column of type typ as JSON. Text that is no JSON stands for the JSON string of
@@ -375,6 +412,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
 			case bare && ComparesValues(f.Op) && d.json[name] != "":
 				return jsonCondition(d, col, d.json[name], f, next)
+			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
+				return numberCondition(d, col, d.number[name], f, next)
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
 				if _, ok := stored(f.Value, d.loose[name]); ok && f.Op == "=" {
 					f.Op = "IN"

@@ -30,7 +30,7 @@ var engine = &sqlbase.Engine{
 	Label: "BigQuery",
 	Caps: db.Capabilities{
 		Schemas: true, Views: true, MatViews: true, ForeignKeys: true,
-		Editor: "sql", Dialect: "bigquery", DatabaseNoun: "project", Explain: "none",
+		Editor: "sql", Dialect: "bigquery", DatabaseNoun: "project", NoDatabases: true, Explain: "none",
 		Types: strings.Fields("INT64 FLOAT64 NUMERIC BIGNUMERIC BOOL STRING BYTES DATE DATETIME TIME TIMESTAMP JSON GEOGRAPHY ARRAY<STRING> STRUCT<a_INT64>"),
 	},
 	Dialect:     dialect,

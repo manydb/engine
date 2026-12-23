@@ -985,7 +985,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	var items []pickItem
 	hint := "Enter: open   Esc: cancel"
 	if !s.w.caps.NoDatabases {
-		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		if !s.w.caps.NoNewDB {
+			items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		}
 		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
 	}
 	for _, d := range dbs {
@@ -1010,12 +1012,14 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases {
+	if s.w.caps.NoDatabases || s.w.caps.NoNewDB {
 		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
 	}
 	noun := s.w.caps.DatabaseNoun
+	mongo := s.w.caps.Dialect == "mongo"
 	s.w.a.push(newForm("New "+noun, []formField{
 		{Key: "name", Label: "Name", Kind: fText},
+		{Key: "collection", Label: "First collection", Kind: fText, Show: func(map[string]string) bool { return mongo }},
 		{Key: "encoding", Label: "Encoding", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "collation", Label: "Collation", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "strategy", Label: "Replication strategy", Kind: fText, Value: "SimpleStrategy", Show: func(map[string]string) bool { return s.w.caps.Dialect == "cql" }},
@@ -1025,7 +1029,12 @@ func (s *sidebar) newDatabase() tea.Cmd {
 		if name == "" {
 			return s.w.a.fail(fmt.Errorf("a %s needs a name", noun))
 		}
-		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"]}, "created")
+		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"], "collection": strings.TrimSpace(v["collection"])}, "created")
+	}).checked(func(v map[string]string) error {
+		if mongo && strings.TrimSpace(v["collection"]) == "" {
+			return errors.New("MongoDB makes a database with its first collection: name one")
+		}
+		return nil
 	}))
 	return nil
 }
@@ -1379,8 +1388,7 @@ func (w *Workspace) insertIntoEditor(sql string) tea.Cmd {
 	return t.afterEdit()
 }
 
-// renameQuery renames a saved query: written under the new name, then the old file goes
-// (shortcut: store.Queries has no Rename, so this is not atomic; a crash between the two leaves both files).
+// renameQuery asks for a saved query's new name; the folder stays.
 func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 	s.w.a.push(newForm("Rename "+q.Name, []formField{{Key: "name", Label: "New name", Kind: fText, Value: q.Name}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
@@ -1397,18 +1405,12 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 			}
 		}
 		return s.w.a.queriesDo("the saved query "+name, func() error {
-			cur, err := st.Read(q.Path) // the tab may have auto-saved since the list was read
-			if err != nil {
-				return err
-			}
-			nq, err = st.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
+			var err error
+			nq, err = st.Rename(q.Path, q.Folder, name)
 			if errors.Is(err, store.ErrExists) {
 				return fmt.Errorf("a saved query named %q already exists", name)
 			}
-			if err != nil {
-				return err
-			}
-			return st.Delete(q.Path)
+			return err
 		}, func(err error) tea.Cmd {
 			to := nq.Path
 			if err != nil {
