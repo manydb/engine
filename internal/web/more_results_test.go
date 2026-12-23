@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -34,12 +33,7 @@ func TestEveryResultOfAStatement(t *testing.T) {
 	if len(out) != 4 || strings.Join(got[:3], " ") != "a:calls b:calls (2) c:calls (3)" {
 		t.Errorf("%q", got)
 	}
-	req, _ := http.NewRequest("POST", e.srv.URL+p+"/exec/stream", strings.NewReader(`{"text":"CALL late(); SELECT 1"}`))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := e.post(p+"/exec/stream", map[string]any{"text": "CALL late(); SELECT 1"})
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	var at []string
