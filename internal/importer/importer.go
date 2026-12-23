@@ -57,6 +57,8 @@ type Options struct {
 	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
+
+	line *int // csv, set by Run: the line on which the last row read starts
 }
 
 // KeepsFields says whether every field of the file goes in under its own name, also one the table does not show yet: on the
@@ -180,6 +182,9 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 		if len(rec) != len(cols) {
 			line, _ := cr.FieldPos(0)
 			return nil, fmt.Errorf("line %d has %d fields, expected %d", line, len(rec), len(cols))
+		}
+		if o.line != nil {
+			*o.line, _ = cr.FieldPos(0)
 		}
 		out := make([]any, len(cols))
 		for i := range out {
@@ -753,7 +758,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 	if o.Source == "json" && db.DocumentJSON(dialect) {
 		err := importDocs(r, o, batch, func(changes []db.Change) error {
-			stmts, err := sess.Plan(changes)
+			stmts, err := planDocs(sess, changes, p.Rows, func(i int) string { return fmt.Sprintf("row %d", p.Rows+int64(i)+1) })
 			if err != nil {
 				return err
 			}
@@ -765,6 +770,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
+	docs := o.Source == "csv" && db.DocumentJSON(dialect)
+	line, lines := 0, []int(nil) // of the rows in changes
+	o.line = &line
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -954,13 +962,19 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if len(changes) == 0 {
 			return nil
 		}
-		stmts, err := ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		var stmts []db.Statement
+		var err error
+		if docs {
+			stmts, err = planDocs(sess, changes, p.Rows, func(i int) string { return fmt.Sprintf("line %d", lines[i]) })
+		} else {
+			stmts, err = ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		}
 		if err != nil {
 			return err
 		}
 		stmts = upsert(stmts, o.OnConflict, dialect, pk, setCols)
 		n := len(changes)
-		changes, size = nil, 0
+		changes, lines, size = nil, nil, 0
 		return step(stmts, n)
 	}
 	for {
@@ -975,6 +989,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		for i, v := range rec {
 			if target[i] != "" {
 				val := cell(v, o)
+				if docs && val == "" { // nothing between the commas: the export writes that for a field the document does not have
+					continue
+				}
 				if o.Source == "json" && jsonColumn(types[i], dialect) {
 					val = asJSON(v, val, jsonText[i])
 				} else {
@@ -986,13 +1003,32 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				}
 			}
 		}
-		changes = append(changes, c)
+		changes, lines = append(changes, c), append(lines, line)
 		if len(changes) == batch || size >= maxBatchBytes {
 			if err := flush(); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// planDocs plans a batch for a document engine. A row that cannot be stored stops the import; the error names it with at,
+// because the engine refuses the whole request without saying which of its rows was wrong. done rows are stored already.
+func planDocs(sess db.Session, changes []db.Change, done int64, at func(i int) string) ([]db.Statement, error) {
+	stmts, err := sess.Plan(changes)
+	if err == nil {
+		return stmts, nil
+	}
+	for i := range changes {
+		if _, bad := sess.Plan(changes[i : i+1]); bad != nil {
+			err = fmt.Errorf("%s: %w", at(i), bad)
+			break
+		}
+	}
+	if done > 0 {
+		err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, done)
+	}
+	return nil, err
 }
 
 // maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB.

@@ -159,9 +159,9 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	cfg := w.a.d.Cfg
 	isCSV := func(v map[string]string) bool { return v["format"] == "csv" }
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: "csv"},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.FormatsFor(w.caps.Lexer()), Value: "csv"},
 		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
-		{Key: "structure", Label: "Include structure", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] == "sql" }},
+		{Key: "structure", Label: "Include structure", Kind: fBool, Show: func(v map[string]string) bool { return v["format"] == "sql" && export.SQLStructure(w.caps.Lexer()) }},
 	}
 	if warn := export.CheckCSV(cfg.CSV); warn != "" {
 		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + warn, Show: isCSV})

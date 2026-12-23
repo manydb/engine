@@ -69,6 +69,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		var text string
 		var nstmts, ndrops int
 		var mig *tools.Migration
+		var left tools.NotPlanned
 		return w.job("schema diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -113,10 +114,10 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				return err
 			}
 			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, sess.Caps().Dialect)
-			if err != nil {
+			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
-			text, nstmts, ndrops = schemaDiffText(keep, drops, withDrops), len(keep), len(drops)
+			text, nstmts, ndrops = schemaDiffText(keep, drops, withDrops, left), len(keep), len(drops)
 			if withDrops {
 				nstmts += ndrops
 			}
@@ -131,7 +132,11 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 			if nstmts == 0 && ndrops == 0 {
 				return "the schemas are the same", nil
 			}
-			return fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement")), w.newQueryTab(text)
+			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement"))
+			if len(left) > 0 {
+				said += "; not all could be planned, see its first lines"
+			}
+			return said, w.newQueryTab(text)
 		})
 	}))
 	return nil
@@ -200,7 +205,8 @@ func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 
 // schemaDiffText is the editor text of a schema diff: a header with the counts, the changes, then the
 // DROP TABLE statements (live when withDrops, otherwise commented out so running the tab cannot lose a table).
-func schemaDiffText(keep, drops []db.Statement, withDrops bool) string {
+// left is what could not be planned.
+func schemaDiffText(keep, drops []db.Statement, withDrops bool, left []string) string {
 	var sb strings.Builder
 	write := func(prefix string, sts []db.Statement) {
 		for _, s := range sts {
@@ -216,6 +222,9 @@ func schemaDiffText(keep, drops []db.Statement, withDrops bool) string {
 		}
 	}
 	sb.WriteString("\n")
+	for _, l := range left {
+		sb.WriteString("-- NOT PLANNED, still to do by hand: " + strings.Join(strings.Fields(l), " ") + "\n")
+	}
 	write("", keep)
 	if withDrops {
 		write("", drops)
