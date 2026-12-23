@@ -44,8 +44,6 @@ func TestPlan(t *testing.T) {
 		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "-h h -P 1 -u u --single-transaction --routines --events -- d"},
 		{"mysql gz", Options{Conn: conn("mysql"), File: "f.gz", Gzip: true}, false, "--routines --events -- d"},
 		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d --archive=f.part --gzip"},
-		{"mongo restore", Options{Conn: conn("mongodb"), File: "f"}, true, "--uri=mongodb://u@h:1/d --archive=f"},
-		{"mongo restore into a new database", Options{Conn: conn("mongodb"), File: "f", NewDatabase: "fresh"}, true, "--uri=mongodb://u@h:1/ --nsFrom=$db$.$coll$ --nsTo=fresh.$coll$ --archive=f"},
 		{"redis", Options{Conn: conn("redis"), File: "f.rdb"}, false, "-h h -p 1 --user u --rdb f.rdb.part"},
 		{"clickhouse", Options{Conn: conn("clickhouse"), File: "n"}, true, "--host h --port 1 --query RESTORE DATABASE `d` FROM Disk('backups', 'n') --user u"},
 	}

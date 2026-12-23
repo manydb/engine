@@ -441,7 +441,7 @@ func (a *App) spinner() string { return spinFrames[a.spin%len(spinFrames)] }
 
 func (a *App) anyBusy() bool {
 	for _, w := range a.wss {
-		if w.busy() || w.applying || w.sb.loading || w.sb.find.busy || w.sb.past.running() {
+		if w.busy() || w.applying || w.sb.loading || w.sb.find.busy {
 			return true
 		}
 	}

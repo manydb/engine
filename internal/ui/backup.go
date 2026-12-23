@@ -183,25 +183,20 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			ask([]string{shown}, yes)
 			return nil
 		}
+		admin := func(op db.AdminOp) func(sess db.Session) ([]db.Statement, error) {
+			return func(sess db.Session) ([]db.Statement, error) {
+				return sess.PlanAdmin(op, db.ObjRef{Name: newDB}, map[string]string{})
+			}
+		}
 		onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
-			return w.planThen(func(sess db.Session) ([]db.Statement, error) {
-				return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
-			}, func(drop []db.Statement) tea.Cmd {
+			return w.planThen(admin(db.OpDropDatabase), func(drop []db.Statement) tea.Cmd {
 				send := w.sender()
 				w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
 					onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
 				return nil
 			})
 		}
-		return w.planThen(func(sess db.Session) ([]db.Statement, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			return backup.PlanNewDatabase(ctx, sess, conn.Driver, newDB, map[string]string{})
-		}, func(create []db.Statement) tea.Cmd {
-			if len(create) == 0 {
-				ask([]string{"Into the new database " + newDB + ":", shown}, yes)
-				return nil
-			}
+		return w.planThen(admin(db.OpCreateDatabase), func(create []db.Statement) tea.Cmd {
 			send := w.sender()
 			ask(append([]string{"First creates database " + newDB + ":"}, append(stmtTexts(create), "", shown)...), func() tea.Cmd { // create the database through the gate, then restore into it
 				return send(nil, create, func(err error) tea.Cmd {

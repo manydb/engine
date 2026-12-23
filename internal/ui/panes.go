@@ -252,15 +252,7 @@ type paneDlg struct {
 	top, left   int
 	done        bool // a key handler sets this to close the window
 	onClose     func()
-
-	// a window whose text holds things to choose from (the panels of a board) sets both: what is chosen stays in sight
-	focus    func(W int) (from, to int) // the lines of what is chosen, at text width W
-	scrolled func(W, top, vis int)      // the user scrolled to these lines: choose something that is on them
-	shown    paneSize                   // what the last View drew
 }
-
-// paneSize is the size of a window's text, and which part of it is chosen.
-type paneSize struct{ W, vis, total, from, to int }
 
 func (d *paneDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	k, ok := msg.(tea.KeyPressMsg)
@@ -276,7 +268,6 @@ func (d *paneDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 		}
 		return d, cmd
 	}
-	top := d.top
 	switch ks {
 	case "esc", "q":
 		d.close()
@@ -298,12 +289,6 @@ func (d *paneDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	case "left", "h":
 		d.left = max(0, d.left-8)
 	}
-	if v := &d.shown; d.scrolled != nil && v.total > 0 {
-		if d.top = clamp(d.top, 0, max(0, v.total-v.vis)); d.top != top {
-			d.scrolled(v.W, d.top, v.vis)
-			v.from, v.to = d.focus(v.W) // View leaves the window where the user scrolled it
-		}
-	}
 	return d, nil
 }
 
@@ -316,14 +301,6 @@ func (d *paneDlg) close() {
 func (d *paneDlg) View(th Theme, maxW, maxH int) string {
 	w, vis := maxW-2, max(4, maxH-6)
 	all := d.lines(th, w-4)
-	if d.focus != nil { // something else was chosen, or the window or the text has another size: scroll to it
-		now := paneSize{W: w - 4, vis: vis, total: len(all)}
-		now.from, now.to = d.focus(w - 4)
-		if now != d.shown {
-			d.top = min(max(d.top, now.to-vis), now.from)
-		}
-		d.shown = now
-	}
 	d.top = clamp(d.top, 0, max(0, len(all)-vis))
 	widest := 0
 	for _, l := range all {
