@@ -122,7 +122,7 @@ func (f *fakeSession) EndSession(ctx context.Context, id string) error {
 
 func TestProcessListEndsAnIdleTransaction(t *testing.T) {
 	h := newHarness(t, nil)
-	h.fake.procs = []db.ProcessInfo{{ID: "7", User: "ann", State: "active", Elapsed: 5 * time.Second}, {ID: "8", User: "bob", State: "idle in transaction", Ends: true}}
+	h.fake.procs = []db.ProcessInfo{{ID: "7", User: "ann", State: "active", Elapsed: 5 * time.Second}, {ID: "8", User: "bob", State: "idle in transaction", Ends: true, Note: db.EndsNote}}
 	h.connect()
 	h.run("process_list")
 	h.press("space", "space")

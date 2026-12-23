@@ -103,13 +103,27 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	if unique && len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
 		seekCol = sort[0].Column
 	}
+	add, finish := s.add, s.finish
+	if db.DocumentJSON(sess.Caps().Dialect) && len(o.Columns) == 0 && o.Format != "json" { // json has whole documents
+		sp, err := newSpool(w)
+		if err != nil {
+			return err
+		}
+		defer sp.close()
+		add, finish = sp.add, func() error {
+			if err := sp.replay(ctx, s.add); err != nil {
+				return err
+			}
+			return s.finish()
+		}
+	}
 	var n int64
 	q := db.RowQuery{ObjRef: ref, Filters: filters, Columns: o.Columns}
 	if unique { // else the order would only be there to page by
 		q.Sort = sort
 	}
 	err = db.StreamRows(ctx, sess, q, func(res *db.Result) error {
-		if err := s.add(res); err != nil {
+		if err := add(res); err != nil {
 			return err
 		}
 		if n += int64(len(res.Rows)); progress != nil {
@@ -118,7 +132,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		return nil
 	})
 	if err == nil {
-		return s.finish()
+		return finish()
 	}
 	if !errors.Is(err, db.ErrNoStream) {
 		return err
@@ -147,7 +161,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 				continue
 			}
 		}
-		if err := s.add(res); err != nil {
+		if err := add(res); err != nil {
 			return err
 		}
 		n += int64(len(res.Rows))
@@ -155,21 +169,12 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			progress(n)
 		}
 		if len(res.Rows) < pageSize {
-			return s.finish()
+			return finish()
 		}
 		if seek = nil; ok { // a key that is not an integer (masked, text, NULL) falls back to OFFSET for the next page
 			seek = &db.Seek{Column: seekCol, After: last}
 		}
 	}
-}
-
-// unsortable are the column types an engine cannot put in ORDER BY.
-var unsortable = map[string][]string{
-	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
-	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
-	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry"},
-	"athena":   {"map", "array", "struct", "uniontype"},
-	"influxql": {"tag", "float", "integer", "unsigned", "boolean", "string"}, // only time
 }
 
 // order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
@@ -190,7 +195,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 			fallthrough
 		case c.PK:
 			sort = append(sort, db.Sort{Column: c.Name})
-		case slices.Contains(unsortable[dialect], typ):
+		case slices.Contains(db.Unsortable[dialect], typ):
 			continue // shortcut: rows that differ only here come in any order
 		default:
 			rest = append(rest, db.Sort{Column: c.Name})

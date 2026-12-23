@@ -2,6 +2,7 @@ package ui
 
 import (
 	"manydb/internal/config"
+	"math"
 	"strings"
 	"testing"
 
@@ -637,5 +638,20 @@ func TestEditorEscapedQuote(t *testing.T) {
 	e.handleKey(tea.KeyPressMsg{Code: tea.KeyBackspace})
 	if got := e.Text(); got != "'it's'" {
 		t.Fatalf("backspace %q", got)
+	}
+}
+
+// TestEditorTabWithABadWidth: a negative indent_width ended the program at the first Tab.
+func TestEditorTabWithABadWidth(t *testing.T) {
+	for _, c := range []struct{ width, want int }{{-1, 4}, {0, 4}, {1, 1}, {16, 16}, {17, 4}, {math.MaxInt, 4}} {
+		e := NewEditor("postgres", EditorOpts{TabWidth: c.width})
+		e.Handle(tea.KeyPressMsg{Code: tea.KeyTab})
+		if got := e.Text(); got != strings.Repeat(" ", c.want) {
+			t.Errorf("width %d: Tab wrote %d bytes, want %d blanks", c.width, len(got), c.want)
+		}
+		e.Handle(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		if got := e.Text(); got != "" {
+			t.Errorf("width %d: Shift+Tab left %q", c.width, got)
+		}
 	}
 }
