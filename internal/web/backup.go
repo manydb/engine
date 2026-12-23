@@ -152,7 +152,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	gated := []db.Statement{{Text: display}}
 	var create []db.Statement
 	if req.NewDatabase != "" { // the new database is created first, through the same gate
-		if create, err = ss.o.Sess.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: req.NewDatabase}, req.CreateOpts); err != nil {
+		if create, err = backup.PlanNewDatabase(r.Context(), ss.o.Sess, ss.conn.Driver, req.NewDatabase, req.CreateOpts); err != nil {
 			return nil, bad("%v", err)
 		}
 		gated = append(create, gated...)
@@ -215,6 +215,9 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if err == nil {
 			ss.clearColCache()
 			ss.record(display, "backup", 0, "")
+		}
+		if err != nil && req.NewDatabase != "" && len(create) == 0 {
+			err = fmt.Errorf("%w (the new database %s may be there with a part of the data; drop it if you do not want it)", err, req.NewDatabase)
 		}
 		if err != nil && len(create) > 0 { // shortcut: not dropped automatically (that would need its own gate); say so
 			err = fmt.Errorf("%w (database %s was created before the restore and is still there; drop it if you do not want it)", err, req.NewDatabase)
