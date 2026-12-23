@@ -2,6 +2,7 @@ package oracle
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -432,5 +433,34 @@ func TestIntegrationReadOnlyAndErrors(t *testing.T) {
 	c.Bootstrap = []string{"THIS IS NOT SQL"}
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Errorf("bad bootstrap: %v", err)
+	}
+}
+
+// The server commits a statement of its own before it looks at the cancel, and answers ORA-01013 all the same.
+func TestIntegrationCancelledWriteIsNotSaved(t *testing.T) {
+	s := open(t, nil)
+	run := func(q string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	run("CREATE OR REPLACE FUNCTION manydb_slow RETURN number IS BEGIN dbms_session.sleep(1); RETURN 1; END;")
+	defer run("DROP FUNCTION manydb_slow")
+	run("CREATE TABLE things (a number)")
+	run("INSERT INTO things VALUES (1)")
+	cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	if _, err := s.Exec(cctx, "UPDATE things SET a = a + manydb_slow()", 0); err == nil {
+		t.Error("the cancelled update succeeded")
+	}
+	if r := run("SELECT a FROM things"); fmt.Sprint(r.Rows[0][0]) != "1" {
+		t.Errorf("the cancelled update was saved: %v", r.Rows)
+	}
+	run("UPDATE things SET a = 5")
+	if r := run("SELECT a FROM things"); fmt.Sprint(r.Rows[0][0]) != "5" {
+		t.Errorf("an update that was not cancelled: %v", r.Rows)
 	}
 }

@@ -36,7 +36,10 @@ type SQLOptions struct {
 	// Answered says whether an error of a COMMIT is the server's own refusal (see db.CommitError). Nil = always: the
 	// database is a file this process writes.
 	Answered func(err error) bool
-	Dialect  string // the db.Dialect name, to tell reads from writes
+	// OwnTx runs a write in a transaction of its own instead of the driver's autocommit: the server may commit the
+	// statement before a cancel reaches it and answer the cancel all the same.
+	OwnTx   bool
+	Dialect string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -210,6 +213,9 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	} else {
 		rowsBack = RowStatement(b.Opts.Dialect, text)
 	}
+	if !rowsBack && b.Opts.OwnTx && b.script == nil && !IsDDL(text) && db.TxVerb(b.Opts.Dialect, text) == 0 {
+		return b.inOwnTx(ctx, q, text, args)
+	}
 	if !rowsBack {
 		r, err := q.ExecContext(ctx, text, args...)
 		if err != nil {
@@ -251,6 +257,25 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		cancel()
 	}
 	return res, err
+}
+
+func (b *SQLBackend) inOwnTx(ctx context.Context, q Queryer, text string, args []any) (*db.Result, error) {
+	tx, err := q.(interface {
+		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+	}).BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin: %w", err)
+	}
+	r, err := tx.ExecContext(ctx, text, args...)
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	n, _ := r.RowsAffected()
+	if err := db.CommitTx(ctx, tx, b.Opts.Answered); err != nil {
+		return nil, err
+	}
+	return &db.Result{Affected: max(n, 0), Message: AffectedMessage(max(n, 0))}, nil
 }
 
 // runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
