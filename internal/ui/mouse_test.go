@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -106,6 +107,23 @@ func TestM5MouseClickSelects(t *testing.T) {
 	w := h.a.ws()
 	if r, ok := w.sb.current(); !w.focusSB || !ok || r.obj.Name != "orders" {
 		t.Fatalf("sidebar selection %+v focus %v", r, w.focusSB)
+	}
+}
+
+func TestMouseClickSidebarTabs(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	for _, c := range []struct {
+		digit string
+		tab   int
+	}{{"3", 2}, {"2", 1}, {"1", 0}} {
+		l := strings.Split(h.screen(), "\n")[1]
+		x := len([]rune(l[:strings.Index(l, c.digit)]))
+		_, cmd := h.a.Update(tea.MouseClickMsg{X: x, Y: 1, Button: tea.MouseLeft})
+		h.pump(cmd)
+		if w := h.a.ws(); w.sb.tab != c.tab || !w.focusSB {
+			t.Fatalf("a click on %s shows tab %d:\n%s", c.digit, w.sb.tab, h.screen())
+		}
 	}
 }
 

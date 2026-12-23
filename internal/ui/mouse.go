@@ -171,6 +171,13 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 		}
 	case "sidebar":
 		w.focusSB, w.focusConsole, w.focusDetail = true, false, false
+		if h.y == 0 { // Objects, Queries and History on the frame's top edge
+			sbW, _, _, _, _ := w.layout(w.a.w, w.a.bodyH())
+			if i := w.sb.tabAt(h.x-3, sbW-6); i >= 0 && i != w.sb.tab {
+				return w.sb.switchTab(i)
+			}
+			return nil
+		}
 		rows := w.sb.rows()
 		i := w.sb.top + (h.y - 1 - 2) // frame border, then the two header lines of the sidebar
 		if i < 0 || i >= len(rows) {
