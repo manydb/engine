@@ -1475,10 +1475,10 @@ func (t *tableTab) filterPills(th Theme) string {
 			col, f.Op = "sql", "" // raw SQL has no operator
 		}
 		if !f.Enabled {
-			pills = append(pills, th.Dim.Background(bg).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
+			pills = append(pills, th.on(th.CurRow, th.Dim).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
 			continue
 		}
-		p := th.Bold.Background(bg).Render(" "+col) + th.Dim.Background(bg).Render(" "+f.Op)
+		p := th.Bold.Background(bg).Render(" "+col) + th.on(th.CurRow, th.Dim).Render(" "+f.Op)
 		if f.Value != "" {
 			p += lipgloss.NewStyle().Background(bg).Render(" " + f.Value)
 		}

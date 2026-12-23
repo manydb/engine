@@ -208,7 +208,7 @@ func (d *confirmDlg) buttons(th Theme, label string, w int) []string {
 	yes, no := th.TabActive, th.TabIdle
 	yk, nk := "↵/y", "Esc/n"
 	if d.danger {
-		yes = yes.Background(th.Err.GetForeground())
+		yes = th.on(lipgloss.NewStyle().Background(th.Err.GetForeground()).Bold(true), lipgloss.NewStyle().Foreground(lipgloss.Color(th.pal["sel_cell_fg"])))
 		yk, nk = "y", "↵/Esc/n"
 	}
 	y := yes.Render(" " + cutLabel(label, w-4-width(yk)) + "  " + yk + " ")
@@ -239,7 +239,7 @@ func rowStyle(th Theme, sel bool) func(lipgloss.Style) lipgloss.Style {
 			if st.GetForeground() == th.Dim.GetForeground() {
 				st = st.UnsetForeground()
 			}
-			return st.Inherit(th.SelRow)
+			return th.on(th.SelRow, st)
 		}
 		return st
 	}
@@ -554,7 +554,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			if fl.Hint != "" && fl.edit.Value() == "" && vw > 2 { // an empty field shows what goes in it
 				ph := th.Dim.Italic(true)
 				if i == f.idx {
-					val = th.SelCell.Render(" ") + ph.Background(th.CurRow.GetBackground()).Render(fit(" "+fl.Hint, vw-1))
+					val = th.SelCell.Render(" ") + th.on(th.CurRow, ph).Render(fit(" "+fl.Hint, vw-1))
 				} else {
 					val = ph.Render(fit(fl.Hint, vw))
 				}

@@ -954,6 +954,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
 	var hdr strings.Builder
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
+	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
 	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
@@ -972,12 +973,12 @@ func (g *Grid) View(th Theme, focused bool) string {
 			}
 		}
 		if mark != "" { // the sorted column is the one the eye looks for
-			st = st.Foreground(lipgloss.Color(th.pal["accent"]))
+			st = keyed
 			name += " " + mark
 		}
 		cell := st.Render(fit(name, c.Width))
 		if c.PK {
-			cell = th.HeaderCell.Foreground(lipgloss.Color(th.pal["accent"])).Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -1005,6 +1006,8 @@ func (g *Grid) View(th Theme, focused bool) string {
 		case ri%2 == 1 && !g.NoStripes:
 			base = th.AltRow
 		}
+		// worked out once per row, not once per cell
+		null, num, boolean := th.on(base, th.Null), th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground())), th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
@@ -1028,11 +1031,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = base.Inherit(th.Null)
+				st = null
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = base.Foreground(th.Number.GetForeground())
+				st = num
 			case isBool(v):
-				st = base.Foreground(th.Keyword.GetForeground())
+				st = boolean
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}

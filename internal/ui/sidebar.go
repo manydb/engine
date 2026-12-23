@@ -1346,7 +1346,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 		if i == s.sel && r.kind != sbHeader {
 			st := th.SelRow
 			if !focused {
-				st = th.SelRow.Faint(true)
+				st = th.SelBlur
 			}
 			line = st.Render(stripANSI(line))
 		}
