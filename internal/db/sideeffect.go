@@ -48,8 +48,17 @@ func SideEffect(dialect, stmt string) string {
 	if uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	for _, l := range readings(dialect, stmt) {
-		if fn := sideEffectIn(dialect, stripLiterals(l, stmt)); fn != "" {
+	return anyReading(dialect, stmt, func(text string) string { return sideEffectIn(dialect, text) })
+}
+
+// anyReading is the first thing that check finds in one of the readings of stmt, without its comments and literals.
+func anyReading(lexer, stmt string, check func(text string) string) string {
+	all := readings(lexer, stmt)
+	if len(all) == 0 {
+		return "a comment that not every server reads alike"
+	}
+	for _, r := range all {
+		if fn := check(stripLiterals(r.lexer, r.stmt)); fn != "" {
 			return fn
 		}
 	}
@@ -214,10 +223,10 @@ func identByte(c byte) bool {
 
 // escapesRe are the functions that still change something inside a read-only transaction: dblink runs its SQL on a
 // connection of its own, the file functions write on the server, outlivesTx is not undone, sys_exec runs a program,
-// and set_config can turn the read-only setting of the connection off.
+// INTO OUTFILE writes a file on the server, and set_config can turn the read-only setting of the connection off.
 var escapesRe = map[string]*regexp.Regexp{
 	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config|` + outlivesTx + `)\s*\(`),
-	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(`),
+	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(|\b(into\s+(?:outfile|dumpfile))\b`),
 	"mssql":    regexp.MustCompile(`(?i)\b(openquery|openrowset)\s*\(`),
 	"athena":   regexp.MustCompile(`(?i)\b(system\s*\.\s*query)\s*\(`), // sends its text to the database behind a federated catalog
 }
@@ -236,17 +245,12 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	for _, l := range readings(lexer, stmt) {
-		if fn := escapesIn(dialect, stripLiterals(l, stmt)); fn != "" {
-			return fn
-		}
-	}
-	return ""
+	return anyReading(lexer, stmt, func(text string) string { return escapesIn(dialect, text) })
 }
 
 func escapesIn(dialect, c string) string {
 	if m := escapesRe[dialect].FindStringSubmatch(c); m != nil {
-		return strings.ToLower(m[1])
+		return strings.ToLower(strings.Join(strings.Fields(strings.Join(m[1:], "")), " "))
 	}
 	return ""
 }
