@@ -209,7 +209,11 @@ func indexSQL(ix db.Index) (string, error) {
 			parts[i] = q(m[1]) + m[2] + m[3]
 		}
 	}
-	return kw + " (" + strings.Join(parts, ", ") + ")", nil
+	t := kw + " (" + strings.Join(parts, ", ") + ")"
+	if ix.Options != "" {
+		t += " " + ix.Options
+	}
+	return t, nil
 }
 
 var fkRules = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "CASCADE": true, "SET NULL": true, "SET DEFAULT": true}
@@ -283,6 +287,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if old == nil {
 		return planCreate(new)
 	}
+	old, new = db.FollowRenames(old, new)
 	tbl := qualified(old.Schema, old.Name)
 	renames := map[string]string{} // old column name -> new name
 	kept := map[string]bool{}
@@ -299,7 +304,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 			renames[c.OrigName] = c.Name
 		}
 	}
-	mapNames := func(names []string) []string {
+	mapNames := func(names []string) []string { // for the key; FollowRenames did the rest
 		out := make([]string, len(names))
 		for i, n := range names {
 			if r, ok := renames[n]; ok {
@@ -318,7 +323,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	oldFK := map[string]db.ForeignKey{}
 	for _, fk := range old.ForeignKeys {
 		oldFK[fk.Name] = fk
-		if n, ok := newFK[fk.Name]; !ok || !sameFK(fk, n, mapNames) {
+		if n, ok := newFK[fk.Name]; !ok || !sameFK(old.Schema, fk, n) {
 			fkDrops = append(fkDrops, "DROP FOREIGN KEY "+q(fk.Name))
 		}
 	}
@@ -329,12 +334,18 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	oldIx := map[string]db.Index{}
+	ixNow, moved := db.RenamedIndexes(old, new, sameIndex), map[string]bool{}
 	for _, ix := range old.Indexes {
 		if ix.Primary {
 			continue
 		}
 		oldIx[ix.Name] = ix
-		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n, mapNames) {
+		if to, ok := ixNow[ix.Name]; ok {
+			clauses = append(clauses, "RENAME INDEX "+q(ix.Name)+" TO "+q(to))
+			moved[to] = true
+			continue
+		}
+		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n) {
 			clauses = append(clauses, "DROP INDEX "+q(ix.Name))
 		}
 	}
@@ -394,7 +405,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	for _, ix := range new.Indexes {
-		if o, ok := oldIx[ix.Name]; ix.Primary || ok && sameIndex(o, ix, mapNames) {
+		if o, ok := oldIx[ix.Name]; ix.Primary || moved[ix.Name] || ok && sameIndex(o, ix) {
 			continue
 		}
 		t, err := indexSQL(ix)
@@ -405,7 +416,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	var fkAdds []string
 	for _, fk := range new.ForeignKeys {
-		if o, ok := oldFK[fk.Name]; ok && sameFK(o, fk, mapNames) {
+		if o, ok := oldFK[fk.Name]; ok && sameFK(old.Schema, o, fk) {
 			continue
 		}
 		t, err := fkSQL(fk)
@@ -474,7 +485,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	return stmts("CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)"), nil
 }
 
-func sameIndex(a, b db.Index, mapOld func([]string) []string) bool {
+func sameIndex(a, b db.Index) bool {
 	special := func(x db.Index) string {
 		u := strings.ToUpper(x.Algorithm)
 		if u == "FULLTEXT" || u == "SPATIAL" {
@@ -482,18 +493,24 @@ func sameIndex(a, b db.Index, mapOld func([]string) []string) bool {
 		}
 		return ""
 	}
-	return a.Unique == b.Unique && special(a) == special(b) && equalStrings(mapOld(a.Columns), b.Columns)
+	return a.Unique == b.Unique && special(a) == special(b) && equalStrings(a.Columns, b.Columns) && a.Options == b.Options
 }
 
-func sameFK(a, b db.ForeignKey, mapOld func([]string) []string) bool {
+func sameFK(schema string, a, b db.ForeignKey) bool {
+	ref := func(s string) string { // a key into its own database has none
+		if s == "" {
+			return schema
+		}
+		return s
+	}
 	rule := func(r string) string {
 		if r = strings.ToUpper(r); r == "" {
 			return "NO ACTION"
 		}
 		return r
 	}
-	return a.RefTable == b.RefTable && a.RefSchema == b.RefSchema && rule(a.OnDelete) == rule(b.OnDelete) && rule(a.OnUpdate) == rule(b.OnUpdate) &&
-		equalStrings(mapOld(a.Columns), b.Columns) && equalStrings(a.RefColumns, b.RefColumns)
+	return a.RefTable == b.RefTable && ref(a.RefSchema) == ref(b.RefSchema) && rule(a.OnDelete) == rule(b.OnDelete) && rule(a.OnUpdate) == rule(b.OnUpdate) &&
+		equalStrings(a.Columns, b.Columns) && equalStrings(a.RefColumns, b.RefColumns)
 }
 
 func equalStrings(a, b []string) bool {

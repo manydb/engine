@@ -116,6 +116,7 @@ type ForeignKey struct {
 	RefColumns []string
 	OnUpdate   string // NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 	OnDelete   string
+	Options    string // what else the engine says about the key, as SQL (MATCH FULL, DEFERRABLE); kept when the key is made again
 }
 
 type Index struct {
@@ -125,6 +126,7 @@ type Index struct {
 	Primary   bool
 	Algorithm string
 	Condition string
+	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
 }
 
 type Trigger struct {

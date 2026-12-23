@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -724,6 +725,88 @@ func TestIntegrationCopyFromStdinIsRefused(t *testing.T) {
 		}
 		if _, err := x.Exec(ctx, "SELECT 1", 0); err != nil {
 			t.Errorf("session %d afterwards: %v", i, err)
+		}
+	}
+}
+
+// A change to one property of a table must leave the others as they are: what CREATE INDEX and the constraints say
+// beyond the columns, a collation, and the names next to it.
+func TestIntegrationStructureKeepsTheRest(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) string {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		out := ""
+		for _, row := range r.Rows {
+			out += fmt.Sprintln(row...)
+		}
+		return out
+	}
+	drop := `DROP TABLE IF EXISTS manydb_keep, manydb_keep_p`
+	defer run(drop)
+	for name, tc := range map[string]struct {
+		edit func(d *db.TableDef)
+		want string
+	}{
+		"type": {func(d *db.TableDef) { d.Columns[1].Type = "varchar(90)" }, `COLLATE pg_catalog."C"`},
+		"rename an index": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_desc" })].Name = "k_new"
+		},
+			`CREATE INDEX k_new ON public.manydb_keep USING btree (city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor='70')`},
+		"the condition of an index": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_desc" })].Condition = "id > 5"
+		},
+			`(city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor='70') WHERE (id > 5)`},
+		"a UNIQUE constraint": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_uq" })].Columns = []string{"name"}
+		}, `UNIQUE (name) DEFERRABLE`},
+		"an action":       {func(d *db.TableDef) { d.ForeignKeys[0].OnDelete = "CASCADE" }, `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`},
+		"rename a key":    {func(d *db.TableDef) { d.ForeignKeys[0].Name = "k_fk2" }, `k_fk2 FOREIGN KEY`},
+		"swap two names":  {func(d *db.TableDef) { d.Columns[1].Name, d.Columns[2].Name = "city", "name" }, `UNIQUE (city, name) DEFERRABLE`},
+		"the primary key": {func(d *db.TableDef) { d.PrimaryKey = []string{"id", "A, b"} }, `k_pk PRIMARY KEY (id, "A, b")`},
+	} {
+		run(drop)
+		run(`CREATE TABLE manydb_keep_p(id int PRIMARY KEY)`)
+		run(`CREATE TABLE manydb_keep(id int CONSTRAINT k_pk PRIMARY KEY, name varchar(80) COLLATE "C", city text, "A, b" int, "a" int, "A" int, p int CONSTRAINT k_fk REFERENCES manydb_keep_p(id) DEFERRABLE INITIALLY DEFERRED, CONSTRAINT k_uq UNIQUE(name, city) DEFERRABLE)`)
+		run(`COMMENT ON COLUMN manydb_keep."A, b" IS 'it''s kept'`)
+		run(`CREATE INDEX k_desc ON manydb_keep(city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor=70)`)
+		ref := db.ObjRef{Schema: "public", Name: "manydb_keep", Kind: db.KindTable}
+		old := &db.TableDef{Schema: "public", Name: ref.Name}
+		var err error
+		if old.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		old.PrimaryKey = []string{"id"}
+		if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if old.ForeignKeys, err = s.ForeignKeys(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		nw := *old
+		nw.Columns, nw.Indexes, nw.ForeignKeys = slices.Clone(old.Columns), slices.Clone(old.Indexes), slices.Clone(old.ForeignKeys)
+		for i := range nw.Columns {
+			nw.Columns[i].OrigName = nw.Columns[i].Name
+		}
+		if st, err := s.PlanTable(old, &nw); err != nil || len(st) > 0 {
+			t.Fatalf("no change plans %v (%v)", st, err)
+		}
+		tc.edit(&nw)
+		st, err := s.PlanTable(old, &nw)
+		if err == nil {
+			err = s.Apply(ctx, st)
+		}
+		if err != nil {
+			t.Errorf("%s: %v\n%v", name, err, st)
+			continue
+		}
+		ddl, err := s.DDL(ctx, ref)
+		if err != nil || !strings.Contains(ddl, tc.want) || !strings.Contains(ddl, `."A, b" IS 'it''s kept';`) {
+			t.Errorf("%s: want %s in\n%s (%v)", name, tc.want, ddl, err)
 		}
 	}
 }

@@ -236,7 +236,7 @@ func TestPlanTableAlter(t *testing.T) {
 	want := []string{
 		T + `DROP CONSTRAINT "old_fk"`,
 		T + `DROP CONSTRAINT "t_pkey"`,
-		`DROP INDEX "public"."old_idx"`,
+		`ALTER INDEX "public"."old_idx" RENAME TO "new_idx"`,
 		T + `DROP COLUMN "gone"`,
 		T + `RENAME COLUMN "a" TO "b"`,
 		T + `ALTER COLUMN "b" TYPE varchar(20) USING "b"::varchar(20)`,
@@ -244,7 +244,6 @@ func TestPlanTableAlter(t *testing.T) {
 		T + `ALTER COLUMN "b" SET DEFAULT 'z'`,
 		T + `ADD COLUMN "fresh" int`,
 		T + `ADD PRIMARY KEY ("id", "fresh")`,
-		`CREATE INDEX "new_idx" ON "public"."t" ("b")`,
 		T + `ADD CONSTRAINT "new_fk" FOREIGN KEY ("o") REFERENCES "public"."p" ("id") ON DELETE SET NULL`,
 		T + `RENAME TO "t2"`,
 	}
@@ -315,7 +314,7 @@ func TestPlanAlterConstraintNames(t *testing.T) {
 		Indexes: []db.Index{{Name: "t_email_key", Unique: true, Columns: []string{"email"}}, {Name: "plain", Columns: []string{"email"}}}}
 	nw := &db.TableDef{Schema: "public", Name: "t", PrimaryKey: []string{"email"},
 		Columns: []db.Column{{Name: "id", OrigName: "id", Type: "int"}, {Name: "email", OrigName: "email", Type: "text", Nullable: true}}}
-	got, err := planAlter(old, nw, map[string]string{"t_email_key": "email_uniq"}, "my_pk")
+	got, err := planAlter(old, nw, map[string]constraint{"t_email_key": {name: "email_uniq"}}, constraint{name: "my_pk"})
 	if err != nil {
 		t.Fatal(err)
 	}

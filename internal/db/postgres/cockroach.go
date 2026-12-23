@@ -290,7 +290,7 @@ func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	return !same(oldOrder, kept)
 }
 
-func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]string, pk string) ([]db.Statement, error) {
+func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
 	var body []db.Statement
 	var err error
 	if crdbNeedsRebuild(o, n) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1120,5 +1121,57 @@ func TestIntegrationModifyKeepsSRID(t *testing.T) {
 	}
 	if got := load(); !got[1].Nullable || got[2].Name != "g2" {
 		t.Errorf("%+v", got)
+	}
+}
+
+// A change to one property of a table must leave the others as they are.
+func TestIntegrationStructureKeepsTheRest(t *testing.T) {
+	s := open(t)
+	if s.maria {
+		t.Skip("the DDL below is MySQL's")
+	}
+	ctx := context.Background()
+	at := func(d *db.TableDef, name string) *db.Index {
+		return &d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == name })]
+	}
+	for what, tc := range map[string]struct {
+		edit func(d *db.TableDef)
+		want string
+	}{
+		"rename an index":     {func(d *db.TableDef) { at(d, "k_inv").Name = "k_new" }, "KEY `k_new` (`A, b`) COMMENT 'why; so' /*!80000 INVISIBLE */"},
+		"make it unique":      {func(d *db.TableDef) { at(d, "k_inv").Unique = true }, "UNIQUE KEY `k_inv` (`A, b`) COMMENT 'why; so' /*!80000 INVISIBLE */"},
+		"a full-text parser":  {func(d *db.TableDef) { at(d, "k_ft").Columns = []string{"txt", "txt2"} }, "FULLTEXT KEY `k_ft` (`txt`,`txt2`) /*!50100 WITH PARSER `ngram` */"},
+		"a binary default":    {func(d *db.TableDef) { d.Columns[2].Nullable = false }, "`bin` varbinary(8) NOT NULL DEFAULT 0xFF00"},
+		"swap two names":      {func(d *db.TableDef) { d.Columns[3].Name, d.Columns[4].Name = "txt2", "txt" }, "KEY `k_two` (`txt2`(5),`txt`(6))"},
+		"rename a key column": {func(d *db.TableDef) { d.Columns[1].Name = "plain" }, "KEY `k_inv` (`plain`)"},
+	} {
+		name := tempTable(t, s)
+		exec(t, s, "CREATE TABLE "+q(name)+" (id int PRIMARY KEY, `A, b` int, bin varbinary(8) DEFAULT 0xFF00, txt text, txt2 text, KEY k_inv (`A, b`) COMMENT 'why; so' INVISIBLE, FULLTEXT KEY k_ft (txt) WITH PARSER ngram, KEY k_two (txt(5), txt2(6)))")
+		ref := db.ObjRef{Name: name, Kind: db.KindTable}
+		old := &db.TableDef{Name: name, PrimaryKey: []string{"id"}}
+		var err error
+		if old.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		nw := *old
+		nw.Columns, nw.Indexes = slices.Clone(old.Columns), slices.Clone(old.Indexes)
+		if st, err := s.PlanTable(old, &nw); err != nil || len(st) > 0 {
+			t.Fatalf("no change plans %v (%v)", st, err)
+		}
+		tc.edit(&nw)
+		st, err := s.PlanTable(old, &nw)
+		if err == nil {
+			err = s.Apply(ctx, st)
+		}
+		if err != nil {
+			t.Errorf("%s: %v\n%v", what, err, st)
+			continue
+		}
+		if ddl, err := s.DDL(ctx, ref); err != nil || !strings.Contains(ddl, tc.want) {
+			t.Errorf("%s: want %s in\n%s (%v)", what, tc.want, ddl, err)
+		}
 	}
 }

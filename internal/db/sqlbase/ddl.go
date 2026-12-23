@@ -348,6 +348,7 @@ func ColumnChanged(a, b db.Column) bool {
 // planAlter orders statements so dependents go first: foreign keys, key and indexes drop, columns drop, rename,
 // change and add, then key, indexes and foreign keys are added and the table is renamed last.
 func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	old, new = db.FollowRenames(old, new)
 	var out []db.Statement
 	ref := db.ObjRef{Schema: old.Schema, Name: old.Name, Kind: db.KindTable}
 	tbl := s.E.Dialect.QualifiedName(ref)
@@ -443,13 +444,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			alter("DROP COLUMN " + s.q(c.Name))
 		}
 	}
-	for _, c := range new.Columns {
-		if c.OrigName != "" && c.OrigName != c.Name {
-			if s.E.RenameColumn != nil {
-				add(s.E.RenameColumn(tbl, ref, c.OrigName, c.Name))
-			} else {
-				alter("RENAME COLUMN " + s.q(c.OrigName) + " TO " + s.q(c.Name))
-			}
+	for _, r := range db.RenameOrder(new) {
+		if s.E.RenameColumn != nil {
+			add(s.E.RenameColumn(tbl, ref, r[0], r[1]))
+		} else {
+			alter("RENAME COLUMN " + s.q(r[0]) + " TO " + s.q(r[1]))
 		}
 	}
 	addKW := s.E.AddColumn

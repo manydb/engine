@@ -21,6 +21,10 @@ import (
 
 // fakeSession is an in-memory db.Session with one table, "customers".
 type fakeSession struct {
+	moreCols []db.Column // beside customerCols
+	idxs     []db.Index
+	fks      []db.ForeignKey
+
 	mu               sync.Mutex
 	rows             [][]any
 	applied          [][]db.Statement
@@ -126,16 +130,16 @@ func (f *fakeSession) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 	if f.sharedKey { // ClickHouse: the primary key is a sorting key, not a unique one
 		cols[0].KeyNotUnique = true
 	}
-	return cols, nil
+	return append(cols, f.moreCols...), nil
 }
 func (f *fakeSession) Indexes(context.Context, db.ObjRef) ([]db.Index, error) {
-	return []db.Index{{Name: "customers_pkey", Columns: []string{"id"}, Unique: true, Primary: true}}, nil
+	return append([]db.Index{{Name: "customers_pkey", Columns: []string{"id"}, Unique: true, Primary: true}}, f.idxs...), nil
 }
 func (f *fakeSession) Triggers(context.Context, db.ObjRef) ([]db.Trigger, error) {
 	return []db.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Statement: "FOR EACH ROW EXECUTE FUNCTION log_order()"}}, nil
 }
 func (f *fakeSession) ForeignKeys(context.Context, db.ObjRef) ([]db.ForeignKey, error) {
-	return nil, nil
+	return f.fks, nil
 }
 func (f *fakeSession) DDL(_ context.Context, r db.ObjRef) (string, error) {
 	if r.Kind == db.KindFunction {

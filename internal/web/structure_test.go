@@ -25,15 +25,20 @@ func TestAlterColumnPlansARename(t *testing.T) {
 	}
 }
 
-func TestValidColumnType(t *testing.T) {
-	for _, ok := range []string{"int", "varchar(255)", "numeric( 10 , 2 )", "double precision", "text[]", "_int4"} {
-		if !validColumnType(ok) {
-			t.Errorf("%q should be valid", ok)
+// Any change to a table was refused when one of its columns had an enum, a collation, a quoted type or a precision in
+// the middle.
+func TestColumnTypes(t *testing.T) {
+	for _, x := range [][2]string{{"postgres", "int"}, {"postgres", "numeric( 10 , 2 )"}, {"postgres", "double precision"}, {"postgres", "text[]"}, {"postgres", "_int4"}, {"postgres", "int[][]"}, {"postgres", "numeric(12,4)[]"},
+		{"postgres", "timestamp(3) with time zone"}, {"postgres", `"Odd Mood"`}, {"postgres", `app."a;b"[]`}, {"postgres", "geometry(Point,4326)"}, {"mysql", "enum('a','b;c','o''k')"}, {"mysql", `enum('a\'; b')`}, {"mysql", "decimal(10,2) unsigned zerofill"},
+		{"mysql", "varchar(80) COLLATE latin1_bin"}, {"mssql", "[dbo].[My Type]"}, {"clickhouse", "Enum8('a' = 1, 'b' = 2)"}} {
+		if err := checkType(x[0], "c", x[1]); err != nil {
+			t.Errorf("%v: %v", x, err)
 		}
 	}
-	for _, bad := range []string{"", "int); DROP TABLE x;--", "text default 'a'", "1int", "varchar(", "int(a)", "a;b", "int -- c"} {
-		if validColumnType(bad) {
-			t.Errorf("%q should be rejected", bad)
+	for _, x := range [][2]string{{"postgres", ""}, {"postgres", "int); DROP TABLE x;--"}, {"postgres", "1int"}, {"postgres", "varchar("}, {"postgres", "a;b"}, {"postgres", "int -- c"}, {"postgres", "int, DROP COLUMN b"}, {"postgres", "int) (b"},
+		{"postgres", "enum('a"}, {"postgres", `x'a\'; DROP TABLE y'`}, {"mysql", "int # c"}, {"mysql", "int /* c"}} {
+		if checkType(x[0], "c", x[1]) == nil {
+			t.Errorf("%v should be refused", x)
 		}
 	}
 }
@@ -41,7 +46,6 @@ func TestValidColumnType(t *testing.T) {
 func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	p := "/api/sessions/" + e.open()
-	// the client's copy has no primary key; t1 really has one, on id (fake Columns)
 	e.ok("POST", p+"/structure/plan", map[string]any{
 		"old": map[string]any{"Schema": "public", "Name": "t1", "Columns": t1Cols(t, rf)},
 		"new": map[string]any{"Schema": "public", "Name": "t1", "Columns": []map[string]any{{"Name": "id", "Type": "int"}}},
@@ -54,7 +58,7 @@ func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	}
 }
 
-// t1Cols is t1's columns by name and type, as a client that has just loaded them sends them.
+// t1Cols is t1's columns, as a client that has just loaded them sends them.
 func t1Cols(t *testing.T, rf *richFake) (out []map[string]any) {
 	t.Helper()
 	cols, err := rf.Columns(context.Background(), db.ObjRef{Schema: "public", Name: "t1", Kind: db.KindTable})
@@ -62,7 +66,7 @@ func t1Cols(t *testing.T, rf *richFake) (out []map[string]any) {
 		t.Fatalf("columns: %v %v", err, cols)
 	}
 	for _, c := range cols {
-		out = append(out, map[string]any{"Name": c.Name, "Type": c.Type})
+		out = append(out, map[string]any{"Name": c.Name, "Type": c.Type, "Nullable": c.Nullable, "Default": c.Default, "HasDef": c.HasDef, "PK": c.PK, "Extra": c.Extra})
 	}
 	return out
 }
@@ -94,7 +98,7 @@ func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
 		{&db.TableDef{Columns: live.Columns, ForeignKeys: live.ForeignKeys}, "index ix is new"},
 		{&db.TableDef{Columns: live.Columns, Indexes: live.Indexes}, "foreign key fk is new"},
 	} {
-		if got := changedSince(c.old, live); got != c.want {
+		if got := db.ChangedSince(c.old, live); got != c.want {
 			t.Errorf("changedSince(%+v) = %q, want %q", c.old, got, c.want)
 		}
 	}
@@ -103,7 +107,7 @@ func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
 // P1-044/045/046: client-written defaults, FK actions and index expressions cannot carry a second statement.
 func TestCheckTableDefRefusesInjection(t *testing.T) {
 	ok := &db.TableDef{Name: "t", Columns: []db.Column{{Name: "a", Type: "text", Default: "'x;y'"}}}
-	if err := checkTableDef(ok); err != nil {
+	if err := checkTableDef("postgres", ok, nil); err != nil {
 		t.Fatalf("a ; in a string literal is data: %v", err)
 	}
 	for _, d := range []*db.TableDef{
@@ -111,8 +115,9 @@ func TestCheckTableDefRefusesInjection(t *testing.T) {
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: "0; DROP TABLE u"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{OnDelete: "CASCADE; DROP TABLE u; --"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a); DROP TABLE u; --"}}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: "0, DROP COLUMN b"}}},
 	} {
-		if checkTableDef(d) == nil {
+		if checkTableDef("postgres", d, nil) == nil {
 			t.Errorf("accepted %+v", d)
 		}
 	}

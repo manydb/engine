@@ -310,12 +310,11 @@ func TestGenericPlanTable(t *testing.T) {
 	want := []string{
 		tb + `DROP CONSTRAINT "fk_drop"`,
 		tb + `DROP CONSTRAINT "t_pkey"`,
-		`DROP INDEX "public"."t_a"`, `DROP INDEX "public"."t_old"`,
+		`DROP INDEX "public"."t_old"`,
 		tb + `DROP COLUMN "gone"`,
 		tb + `RENAME COLUMN "a" TO "b"`,
 		tb + `ADD COLUMN "n" int DEFAULT 0 NOT NULL`,
 		tb + `ADD PRIMARY KEY ("n")`,
-		`CREATE INDEX "t_a" ON "public"."t" ("b")`,
 		`CREATE UNIQUE INDEX "t_new" ON "public"."t" (lower(b)) WHERE b IS NOT NULL`,
 		tb + `ADD CONSTRAINT "fk_new" FOREIGN KEY ("n") REFERENCES "o"."v" ("k") ON DELETE CASCADE`,
 		tb + `RENAME TO "t2"`,
@@ -354,7 +353,7 @@ func TestGenericPlanTable(t *testing.T) {
 	for _, x := range st {
 		joined += x.Text + "\n"
 	}
-	for _, w := range []string{"DROP PRIMARY KEY", `DROPIX t_a ON "public"."t"`, `RENAMECOL "public"."t" a b`, tb + `ADD "n" int`, `RENAMETBL "public"."t" t2`} {
+	for _, w := range []string{"DROP PRIMARY KEY", `DROPIX t_old ON "public"."t"`, `RENAMECOL "public"."t" a b`, tb + `ADD "n" int`, `RENAMETBL "public"."t" t2`} {
 		if !strings.Contains(joined, w) {
 			t.Errorf("missing %q in\n%s", w, joined)
 		}
