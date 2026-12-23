@@ -104,7 +104,8 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		seekCol = sort[0].Column
 	}
 	add, finish := s.add, s.finish
-	if db.DocumentJSON(sess.Caps().Dialect) && len(o.Columns) == 0 && o.Format != "json" { // json has whole documents
+	_, hasDocs := s.e.(docEnc)
+	if db.DocumentJSON(sess.Caps().Dialect) && len(o.Columns) == 0 && !hasDocs { // a file of whole documents has no columns
 		sp, err := newSpool(w)
 		if err != nil {
 			return err
@@ -261,6 +262,12 @@ type enc interface {
 	close() error
 }
 
+// docEnc writes a row of a document store from its document, without columns.
+type docEnc interface {
+	enc
+	doc(string) error
+}
+
 type stream struct {
 	e       enc
 	o       Options
@@ -272,6 +279,9 @@ type stream struct {
 }
 
 func open(w io.Writer, o Options) (*stream, error) {
+	if err := Check(o); err != nil {
+		return nil, err
+	}
 	// The encoders write a row at a time, and w is a file or a network connection: without the buffer a million
 	// rows were a million write calls.
 	s := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}
@@ -290,6 +300,10 @@ func open(w io.Writer, o Options) (*stream, error) {
 	case "json":
 		s.e = &jsonEnc{w: w, bq: o.Dialect == "bigquery"}
 	case "sql":
+		if o.Dialect == "partiql" {
+			s.e = &partiqlEnc{w: w, table: o.Table, cols: o.Columns}
+			break
+		}
 		d, ok := db.DialectFor(o.Dialect)
 		if !ok {
 			d = db.PG
@@ -326,11 +340,11 @@ func (s *stream) add(res *db.Result) error {
 		}
 	}
 	at := positions(res, s.names)
-	je, isJSON := s.e.(*jsonEnc)
-	docs := isJSON && len(s.o.Columns) == 0 && db.DocumentJSON(s.o.Dialect) && len(res.Docs) == len(res.Rows)
+	de, docs := s.e.(docEnc)
+	docs = docs && db.DocumentJSON(s.o.Dialect) && len(res.Docs) == len(res.Rows) && (len(s.o.Columns) == 0 || s.o.Format == "sql") // PartiQL picks the columns itself
 	for k, r := range res.Rows {
 		if docs { // the whole document in its own JSON: types a cell cannot show, and no null for a field it does not have
-			if err := je.doc(res.Docs[k]); err != nil {
+			if err := de.doc(res.Docs[k]); err != nil {
 				return err
 			}
 			continue
@@ -394,8 +408,8 @@ func (s *stream) abort() {
 	}
 	if s.gz != nil {
 		s.gz.Close()
-	}
-	s.out.Flush() // what was encoded so far reaches w, as it did when every row was written at once
+		s.out.Flush()
+	} // else what is still in the buffer stays there: while nothing was sent, the browser can be told why the export failed
 }
 
 func (s *stream) finish() error {

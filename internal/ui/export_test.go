@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,4 +171,45 @@ func TestExportOfACutResultSaysSo(t *testing.T) {
 	h.run("export")
 	h.want("Export result")
 	h.wantNot("Only the first")
+}
+
+// An SQL file is only offered where the engine can read it back.
+func TestExportFormatsOfTheEngine(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	options := func() (formats []string, structure bool) {
+		t.Helper()
+		f, ok := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+		if !ok {
+			t.Fatalf("no form:\n%s", h.screen())
+		}
+		for _, fl := range f.fields {
+			if fl.Key == "format" {
+				formats = fl.Options
+			}
+			if fl.Key == "structure" {
+				structure = fl.Show(map[string]string{"format": "sql"})
+			}
+		}
+		h.press("esc")
+		return formats, structure
+	}
+	ref := db.ObjRef{Name: "customers", Kind: db.KindTable}
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "a"}}, HasRows: true}
+	for _, e := range []struct {
+		dialect        string
+		sql, structure bool
+	}{{"postgres", true, true}, {"partiql", true, false}, {"mongo", false, true}, {"redis", false, true}} {
+		h.a.ws().caps.Dialect = e.dialect
+		for what, open := range map[string]func(){"table": func() { h.pump(h.a.ws().exportAction()) }, "several": func() { h.pump(h.a.ws().exportTables([]db.ObjRef{ref})) }} {
+			open()
+			if f, s := options(); slices.Contains(f, "sql") != e.sql || s != e.structure {
+				t.Errorf("%s, %s: formats %v, structure %v", e.dialect, what, f, s)
+			}
+		}
+		h.a.ws().exportResultForm("panel", res, "sql") // the format a board's panel asks for
+		if f, _ := options(); slices.Contains(f, "sql") != e.sql {
+			t.Errorf("%s, panel: %v", e.dialect, f)
+		}
+	}
 }
