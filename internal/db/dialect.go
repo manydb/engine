@@ -46,6 +46,8 @@ type Dialect struct {
 	// binary are the columns that hold bytes: a filter value spelled \x and hex digits, as cells show them, is bound as
 	// bytes (see WithColumns).
 	binary map[string]bool
+	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
+	loose map[string]bool
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.
