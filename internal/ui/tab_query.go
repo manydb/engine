@@ -823,7 +823,7 @@ func (t *queryTab) Input(msg tea.Msg) tea.Cmd {
 			}
 			return nil
 		case "ctrl+v":
-			return tea.ReadClipboard
+			return t.ws.a.readClip()
 		case "esc":
 			t.ed.anchor, t.ed.blk = nil, nil
 			t.ed.vimEsc()
@@ -885,9 +885,12 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 			return nil
 		case tea.KeyPressMsg:
 			if m.Keystroke() == "ctrl+v" {
-				return tea.ReadClipboard
+				return t.ws.a.readClip()
 			}
 		}
+	}
+	if _, ok := msg.(tea.PasteMsg); ok && rv.grid != nil {
+		return t.ws.a.say(noResultPaste)
 	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
