@@ -534,3 +534,24 @@ func TestRenameIndexNeedsMariaDB1052(t *testing.T) {
 		}
 	}
 }
+
+// The partitions of SHOW CREATE TABLE, as MySQL and as MariaDB write them, are one clause.
+func TestPartitionClause(t *testing.T) {
+	my := "CREATE TABLE `t` (\n  `y` int NOT NULL COMMENT 'PARTITION BY x'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n/*!50100 PARTITION BY RANGE (`y`)\n(PARTITION p0 VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q' ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */;"
+	maria := "CREATE TABLE `t` (\n  `y` int(11) NOT NULL\n) ENGINE=InnoDB\n PARTITION BY RANGE (`y`)\n(PARTITION `p0` VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q' ENGINE = InnoDB,\n PARTITION `p1` VALUES LESS THAN MAXVALUE ENGINE = InnoDB);"
+	want := "RANGE (`y`)\n(PARTITION p0 VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q',\n PARTITION p1 VALUES LESS THAN MAXVALUE)"
+	if got := partitionClause(my); got != want {
+		t.Errorf("%q", got)
+	}
+	if a, b := partitionText(partitionClause(my)), partitionText(partitionClause(maria)); a != b {
+		t.Errorf("%q\n%q", a, b)
+	}
+	if got := partitionClause("CREATE TABLE `t` (\n  `y` int\n) ENGINE=InnoDB COMMENT='\\n PARTITION BY x';"); got != "" {
+		t.Errorf("an ordinary table: %q", got)
+	}
+	cols := []db.Column{{Name: "y", OrigName: "y", Type: "int"}}
+	st, err := planTable(&db.TableDef{Name: "t", Columns: cols, Partition: db.Partition{By: partitionClause(my)}}, &db.TableDef{Name: "t", Columns: cols}, true)
+	if err != nil || len(st) != 1 || st[0].Text != "ALTER TABLE `t`\n  REMOVE PARTITIONING" {
+		t.Errorf("%v %v", st, err)
+	}
+}

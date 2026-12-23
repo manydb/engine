@@ -500,7 +500,15 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 		fkAdds = append(fkAdds, "ADD "+t)
 	}
-	clauses = append(clauses, fkAdds...)
+	spread := "" // it comes last, without a comma, and has to be done before a foreign key: a partitioned table has none
+	if a, b := partitionText(old.Partition.By), partitionText(new.Partition.By); a != b && b == "" {
+		spread = "REMOVE PARTITIONING"
+	} else if a != b {
+		spread = "PARTITION BY " + new.Partition.By
+	}
+	if spread == "" {
+		clauses, fkAdds = append(clauses, fkAdds...), nil
+	}
 	if new.Name != old.Name || new.Schema != old.Schema {
 		clauses = append(clauses, "RENAME TO "+qualified(new.Schema, new.Name))
 	}
@@ -514,7 +522,47 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 	// A dropped and re-added foreign key of the same name must be two ALTERs.
 	alter(fkDrops)
 	alter(clauses)
+	if spread != "" && len(clauses) > 0 {
+		out[len(out)-1].Text += "\n  " + spread
+	} else if spread != "" {
+		alter([]string{spread})
+	}
+	alter(fkAdds)
 	return out, nil
+}
+
+var (
+	partitionBy = regexp.MustCompile(`(?s)\n\).*?\n(?:/\*!\d+ *)? *PARTITION BY (.*)$`)
+	engineOrStr = regexp.MustCompile("(?:'(?:[^'\\\\]|\\\\.|'')*')|(?:`(?:[^`]|``)*`)| ENGINE = \\w+")
+	quotedName  = regexp.MustCompile("'(?:[^'\\\\]|\\\\.|'')*'|`(\\w+)`|\\s+")
+)
+
+// partitionClause is what follows PARTITION BY in the text of SHOW CREATE TABLE, without the engine, which is the table's.
+func partitionClause(ddl string) string {
+	m := partitionBy.FindStringSubmatch(ddl)
+	if m == nil {
+		return ""
+	}
+	by := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[1]), ";")), "*/"))
+	return engineOrStr.ReplaceAllStringFunc(by, func(s string) string {
+		if strings.HasPrefix(s, " ENGINE") {
+			return ""
+		}
+		return s
+	})
+}
+
+// partitionText is a clause to compare: MySQL and MariaDB differ in what they quote and where they break a line.
+func partitionText(by string) string {
+	return quotedName.ReplaceAllStringFunc(by, func(s string) string {
+		switch s[0] {
+		case '\'':
+			return s
+		case '`':
+			return s[1 : len(s)-1]
+		}
+		return " "
+	})
 }
 
 // movePos keeps the position clause only for columns that actually moved.
@@ -557,7 +605,11 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		}
 		parts = append(parts, s)
 	}
-	return stmts("CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)"), nil
+	text := "CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)"
+	if t.Partition.By != "" {
+		text += "\nPARTITION BY " + t.Partition.By
+	}
+	return stmts(text), nil
 }
 
 func sameIndex(a, b db.Index) bool {
