@@ -28,10 +28,10 @@ func TestParseSets(t *testing.T) {
 		t.Errorf("names keep order and duplicates: %v", sets[0].names)
 	}
 	want := []any{int64(1), int64(2), `x"y`, nil, true, 1.5, "170141183460469231731687303715884105727", "[1,2]", `{"k":"v"}`, "NaN", "-Infinity", "NaN stays"}
-	if !reflect.DeepEqual(sets[0].rows[0], want) {
-		t.Errorf("values\n got %#v\nwant %#v", sets[0].rows[0], want)
+	if got := sets[0].cells(nil)[0]; !reflect.DeepEqual(got, want) {
+		t.Errorf("values\n got %#v\nwant %#v", got, want)
 	}
-	if len(sets[1].rows) != 0 || sets[2].rows[0][0] != int64(9007199254740993) {
+	if len(sets[1].rows) != 0 || sets[2].cells(nil)[0][0] != int64(9007199254740993) {
 		t.Errorf("empty set / exact big integer: %v %v", sets[1], sets[2])
 	}
 	if s, err := parseSets(nil); err != nil || len(s) != 0 {
