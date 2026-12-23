@@ -169,9 +169,6 @@ func (s *Server) boardPanel(ss *session, r *http.Request) (any, error) {
 		if !panelRuns(p) {
 			return nil, bad("panel %q is a %s panel: the UI acts on it", p.Title, p.Kind)
 		}
-		if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), p.Query) {
-			return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
-		}
 		ctx, cancel := ss.ctx(r)
 		defer cancel()
 		deps := []string{}
