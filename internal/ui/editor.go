@@ -1199,7 +1199,21 @@ func (e *Editor) View(th Theme, focused bool) string {
 }
 
 func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
-	n := min(len(e.ac.items), 8)
+	left, cy := e.left, e.cur.row-e.top
+	if e.curY >= 0 {
+		left, cy = e.curFrom, e.curY
+	}
+	// below the cursor's line, else above it, else shortened to the larger of the two: never over the line itself
+	n, y := min(len(e.ac.items), 8), cy+1
+	if above, below := cy, len(out)-cy-1; n > below {
+		n = min(n, max(above, below))
+		if above > below {
+			y = cy - n
+		}
+	}
+	if n < 1 {
+		return
+	}
 	start := clamp(e.ac.sel-n+1, 0, len(e.ac.items)-n)
 	if e.ac.sel < start {
 		start = e.ac.sel
@@ -1212,16 +1226,8 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 	w := min(2+tw+2+kw+1, e.W-gw) // "› text  kind "
 	tw = max(1, w-5-kw)
 	_, st := e.prefixAtCursor()
-	left, cy := e.left, e.cur.row-e.top
-	if e.curY >= 0 {
-		left, cy = e.curFrom, e.curY
-	}
 	x := clamp(gw+cellsOf(e.text(e.cur.row)[min(left, st):st])-2, gw, max(gw, e.W-w)) // the text column lines up with the word being completed
-	y := cy + 1
-	if y+n > e.H {
-		y = max(0, cy-n)
-	}
-	for i := 0; i < n && y+i < len(out); i++ {
+	for i := range n {
 		c := e.ac.items[start+i]
 		bg, txt, mark := th.Popup, th.Popup, "  "
 		switch {
