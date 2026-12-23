@@ -352,6 +352,70 @@ func (s *Queries) Delete(path string) error {
 	return os.RemoveAll(p) // also removes a folder
 }
 
+// Rename gives the query at p another name, in folder; its keywords and SQL stay. ErrExists when another query has the
+// file of that name.
+func (s *Queries) Rename(p, folder, name string) (Query, error) {
+	q, err := s.Read(p)
+	if err != nil {
+		return Query{}, err
+	}
+	if q.Shared {
+		return Query{}, errors.New("shared queries are read-only")
+	}
+	folder, name, err = splitName(folder, name, nil)
+	if err != nil {
+		return Query{}, err
+	}
+	from, err := s.abs(p)
+	if err != nil {
+		return Query{}, err
+	}
+	rel := filepath.Join(filepath.FromSlash(folder), fileName(name))
+	to, err := s.abs(rel)
+	if err != nil {
+		return Query{}, err
+	}
+	if sameFile(from, to) { // its own file: "top: customers" to "top customers", or another case on a disk that ignores it
+		unlock, err := config.LockFile(from)
+		if err != nil {
+			return Query{}, err
+		}
+		defer unlock()
+		if q, err = s.Read(p); err != nil { // the other UI may have saved it meanwhile
+			return Query{}, err
+		}
+		defer s.forget("")
+		text := header(name, q.Keywords) + q.SQL
+		if err := config.WriteFileAtomic(from, []byte(text)); err != nil {
+			return Query{}, err
+		}
+		if err := os.Rename(from, to); err != nil {
+			return Query{}, err
+		}
+		return parse(rel, text), nil
+	}
+	nq, err := s.SaveIfAbsent(folder, name, q.Keywords, q.SQL) // shortcut: not atomic, a crash before the delete leaves both files
+	if err != nil {
+		return Query{}, err
+	}
+	if err := s.Delete(p); err != nil { // the old file stays: take the new one back, so a retry does not hit ErrExists
+		s.Delete(nq.Path)
+		return Query{}, err
+	}
+	return nq, nil
+}
+
+// sameFile reports whether a and b are one file under one name but for its case. Two names of one file through a link
+// are not: renaming the one onto the other would lose it.
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sa, errA := os.Lstat(a)
+	sb, errB := os.Lstat(b)
+	return errA == nil && errB == nil && strings.EqualFold(a, b) && os.SameFile(sa, sb)
+}
+
 // Move puts a query into folder. A query of the same file name there is not replaced: the error is ErrExists.
 func (s *Queries) Move(path, folder string) error {
 	from, err := s.abs(path)
