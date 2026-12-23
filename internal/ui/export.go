@@ -36,6 +36,9 @@ func (w *Workspace) exportAction() tea.Cmd {
 	case isTable: // any view of a table tab: the table is known (the page is the data grid's)
 		r := t.ref
 		ref, name, filters, cols, page = &r, r.Name, t.applied(), t.visibleCols(), gridResult(t.grid)
+		if !t.grid.HasPending() && len(t.docs) == len(page.Rows) { // whole documents, as the other exports write them
+			page.Docs = t.docs
+		}
 	case q != nil && q.curResult() != nil && q.curResult().raw != nil:
 		name, res = "result", q.curResult().raw
 	}

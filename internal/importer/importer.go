@@ -53,6 +53,8 @@ type Options struct {
 	// Quote is the CSV quote character, default CSV.Quote, else '"'.
 	// shortcut: ASCII only, done by swapping it with '"' around encoding/csv; add a hand parser for more.
 	Quote rune
+	// Documents: the target is a document engine (db.DocumentJSON), so the objects of a JSON file may have different keys.
+	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
 }
@@ -203,6 +205,10 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 	return keys, vals, err
 }
 
+var errNoColumns = errors.New("no columns to import")
+
+var errCutJSON = errors.New("the JSON file ends before its closing ]: it is not complete")
+
 func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 	br := bufio.NewReader(r)
 	var first byte
@@ -228,6 +234,9 @@ func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 	}
 	nextObj := func() ([]string, []any, error) {
 		if array && !dec.More() {
+			if _, err := dec.Token(); err == io.EOF {
+				return nil, nil, errCutJSON
+			}
 			return nil, nil, io.EOF
 		}
 		return object(dec)
@@ -256,6 +265,108 @@ func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 		}
 		return out, nil
 	}, nil
+}
+
+// openDocs reads a JSON file object by object, each with its own keys and its values as they are written (key order in a
+// nested document counts on MongoDB).
+func openDocs(r io.Reader) func() (keys []string, vals []json.RawMessage, err error) {
+	dec := json.NewDecoder(r)
+	started, array := false, false
+	return func() ([]string, []json.RawMessage, error) {
+		t, err := dec.Token()
+		if !started && err == nil && t == json.Delim('[') {
+			array = true
+			if !dec.More() {
+				return nil, nil, io.EOF
+			}
+			t, err = dec.Token()
+		}
+		started = true
+		if array && err == io.EOF {
+			return nil, nil, errCutJSON
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if array && t == json.Delim(']') {
+			return nil, nil, io.EOF
+		}
+		if t != json.Delim('{') {
+			return nil, nil, fmt.Errorf("expected a JSON object, got %v", t)
+		}
+		var keys []string
+		var vals []json.RawMessage
+		for dec.More() {
+			k, err := dec.Token()
+			if err != nil {
+				return nil, nil, err
+			}
+			var v json.RawMessage
+			if err := dec.Decode(&v); err != nil {
+				return nil, nil, err
+			}
+			keys, vals = append(keys, k.(string)), append(vals, v)
+		}
+		_, err = dec.Token()
+		return keys, vals, err
+	}
+}
+
+// docCell is cell for a value of a document file.
+func docCell(raw json.RawMessage, o Options) any {
+	if string(raw) == "null" {
+		return db.Null
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil && (o.NullAs != "" && s == o.NullAs || o.EmptyIsNull && s == "") {
+		return db.Null
+	}
+	return db.JSONValue(raw)
+}
+
+// previewDocs is the preview of a document file: the columns are the keys of the rows shown.
+func previewDocs(r io.Reader, o Options, n int) (cols []string, rows [][]string, err error) {
+	next := openDocs(r)
+	for len(rows) < n {
+		keys, vals, err := next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		row := make([]string, len(cols))
+		for i := range row {
+			row[i] = "NULL"
+		}
+		for i, k := range keys {
+			at := slices.Index(cols, k)
+			if at < 0 {
+				at = len(cols)
+				cols, row = append(cols, k), append(row, "")
+				for j := range rows {
+					rows[j] = append(rows[j], "NULL")
+				}
+			}
+			row[at] = "NULL"
+			if c := docCell(vals[i], o); !db.IsNull(c) {
+				var v any
+				dec := json.NewDecoder(bytes.NewReader(vals[i]))
+				dec.UseNumber()
+				if err := dec.Decode(&v); err != nil {
+					return nil, nil, err
+				}
+				if row[at] = string(vals[i]); !strings.ContainsAny(row[at][:1], "{[") {
+					row[at] = text(v)
+				}
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return nil, nil, errEmpty
+	}
+	return cols, rows, nil
 }
 
 func text(v any) string {
@@ -310,6 +421,9 @@ func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []
 			return nil, nil, errNoStatements
 		}
 		return []string{"statement"}, rows, nil
+	}
+	if o.Documents && o.Source == "json" {
+		return previewDocs(r, o, n)
 	}
 	cols, next, err := open(r, o)
 	if err != nil {
@@ -565,6 +679,33 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
+	if o.CreateTable && dialect == "mongo" { // the first insert creates the collection
+		have, err := sess.Objects(ctx, "")
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(have, func(b db.Object) bool { return b.Name == o.Table.Name }) {
+			return fmt.Errorf("collection %q already exists: import into it, or give another name", o.Table.Name)
+		}
+		o.CreateTable = false
+	}
+	if o.CreateTable && dialect == "partiql" {
+		return errors.New("DynamoDB needs the key attributes and their types to create a table: create it first, then import into it")
+	}
+	if o.Source == "json" && db.DocumentJSON(dialect) {
+		err := importDocs(r, o, batch, func(changes []db.Change) error {
+			stmts, err := sess.Plan(changes)
+			if err != nil {
+				return err
+			}
+			return step(stmts, len(changes))
+		})
+		if err != nil && ctx.Err() != nil && !db.OutcomeUnknown(err) {
+			err = fmt.Errorf("%w (%d rows were processed before that and stay)", stopped{}, p.Rows)
+		}
+		return err
+	}
+
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -590,7 +731,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 	}
 	if len(def) == 0 {
-		return fmt.Errorf("no columns to import")
+		return errNoColumns
 	}
 	if err := uniqueTargets(cols, target, def, dialect, o.CreateTable); err != nil {
 		return err
@@ -775,6 +916,56 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				return err
 			}
 		}
+	}
+}
+
+// importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name
+// unless the mapping gives another or skips it.
+func importDocs(r io.Reader, o Options, batch int, send func([]db.Change) error) error {
+	var changes []db.Change
+	row, kept := 0, 0
+	next := openDocs(r)
+	for {
+		keys, vals, err := next()
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(changes) == batch || err == io.EOF && len(changes) > 0 {
+			if serr := send(changes); serr != nil {
+				return serr
+			}
+			changes = nil
+		}
+		if err == io.EOF {
+			switch {
+			case row == 0:
+				return errEmpty
+			case kept == 0:
+				return errNoColumns
+			}
+			return nil
+		}
+		row++
+		c := db.Change{Kind: db.Insert, ObjRef: o.Table}
+		seen := map[string]bool{}
+		for i, k := range keys {
+			if m, ok := o.Mapping[k]; ok {
+				k = m
+			}
+			if k == "" {
+				continue
+			}
+			if seen[k] {
+				return fmt.Errorf("row %d: two values for the column %q", row, k)
+			}
+			seen[k] = true
+			c.Set = append(c.Set, db.KeyVal{Col: k, Val: docCell(vals[i], o)})
+		}
+		if len(keys) > 0 && len(c.Set) == 0 { // every field skipped: not an empty document in its place
+			continue
+		}
+		kept++
+		changes = append(changes, c)
 	}
 }
 

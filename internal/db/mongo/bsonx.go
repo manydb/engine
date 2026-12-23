@@ -95,6 +95,28 @@ func cell(v any) any {
 	return extJSON(v)
 }
 
+// typedLongs writes every int64 as {"$numberLong": "..."}: relaxed extended JSON has a plain number for it, which reads
+// back as an int32, in an export as well as in a document copied from the Json view.
+func typedLongs(v any) any {
+	switch x := v.(type) {
+	case int64:
+		return bson.D{{Key: "$numberLong", Value: strconv.FormatInt(x, 10)}}
+	case bson.D:
+		out := make(bson.D, len(x))
+		for i, e := range x {
+			out[i] = bson.E{Key: e.Key, Value: typedLongs(e.Value)}
+		}
+		return out
+	case bson.A:
+		out := make(bson.A, len(x))
+		for i, e := range x {
+			out[i] = typedLongs(e)
+		}
+		return out
+	}
+	return v
+}
+
 func jsonString(s string) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -203,6 +225,8 @@ func coerceSet(v any, typ, field string) (any, error) {
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
+	case db.JSONValue:
+		return fromJSONValue(string(x), typ, field)
 	case db.Expr:
 		if e := strings.ToUpper(string(x)); e == "NOW()" || e == "CURRENT_TIMESTAMP" {
 			return rawJS("new Date()"), nil
@@ -239,6 +263,32 @@ func coerceSet(v any, typ, field string) (any, error) {
 		return nil, nil
 	case v == db.Empty:
 		return "", nil
+	}
+	return v, nil
+}
+
+// fromJSONValue reads a value of an imported document. It says itself what it is; the field's type only decides what plain
+// JSON has no form for: a date or an ObjectId written as a string, and the width of a number.
+func fromJSONValue(text, typ, field string) (any, error) {
+	v, ok := parseJSONValue(text)
+	if !ok {
+		return nil, fmt.Errorf("field %s: not valid extended JSON: %s", field, text)
+	}
+	switch x := v.(type) {
+	case string:
+		switch typ {
+		case "date", "objectId", "uuid", "decimal", "binData":
+			if t, ok, err := coerceTyped(x, typ); ok && err == nil {
+				return t, nil
+			}
+		}
+	case int32, int64, float64:
+		switch typ {
+		case "int64", "double", "decimal":
+			if t, ok, err := coerceTyped(strings.Trim(text, " \t\r\n"), typ); ok && err == nil {
+				return t, nil
+			}
+		}
 	}
 	return v, nil
 }
@@ -316,7 +366,7 @@ func render(docs []bson.D, known []string, ktypes map[string]string) *db.Result 
 			seen[i][typeName(e.Value)] = true
 		}
 		res.Rows = append(res.Rows, row)
-		if b, err := bson.MarshalExtJSON(d, false, false); err == nil {
+		if b, err := bson.MarshalExtJSON(typedLongs(d), false, false); err == nil {
 			res.Docs = append(res.Docs, string(b))
 		} else {
 			res.Docs = append(res.Docs, "{}")
