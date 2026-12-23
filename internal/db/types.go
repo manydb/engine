@@ -55,6 +55,7 @@ type Capabilities struct {
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
 	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
+	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
@@ -204,6 +205,27 @@ func (r RowID) String() string { return r.ID }
 type TableResolver interface {
 	// OneTable says whether name is certainly one table, and that table's own name.
 	OneTable(ctx context.Context, name string) bool
+}
+
+// ObjectFinder is implemented by sessions that can hold more objects than Objects lists (Caps.ObjectLimit): Redis keys.
+type ObjectFinder interface {
+	// ObjectTotal is how many objects there are, listed or not.
+	ObjectTotal(ctx context.Context) (int64, error)
+	// FindObjects asks the server for the objects with text in their name, in any case, at most limit of them. ^ and $
+	// anchor it as in the sidebar's filter; text with a * is a pattern for the whole name.
+	FindObjects(ctx context.Context, text string, limit int) (FoundObjects, error)
+}
+
+type FoundObjects struct {
+	Objects []Object
+	More    bool // stopped at the limit: there are more matches
+	Partial bool // stopped after some time: not every name was looked at
+}
+
+// Finder is sess as an ObjectFinder, when its list of objects can be cut.
+func Finder(sess Session) (ObjectFinder, bool) {
+	f, ok := sess.(ObjectFinder)
+	return f, ok && sess.Caps().ObjectLimit > 0
 }
 
 // Seek is "rows whose Column is greater than After". Column is a single integer key.
