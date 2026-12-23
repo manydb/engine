@@ -55,6 +55,8 @@ type Capabilities struct {
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
 	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
+	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
+	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
@@ -66,6 +68,11 @@ func (c Capabilities) ExplainMode() string {
 		return c.Explain
 	}
 	return c.Dialect
+}
+
+// CanCascade is whether a drop or truncate of a kind may be asked to take the dependents along. Oracle has it for tables only.
+func (c Capabilities) CanCascade(k Kind) bool {
+	return c.Cascade && (k == KindTable || c.Dialect == "postgres")
 }
 
 type Kind string
@@ -85,6 +92,7 @@ type ObjRef struct {
 	Schema string
 	Name   string
 	Kind   Kind
+	Args   string `json:",omitempty"` // PostgreSQL functions and procedures: "(a integer)", which tells overloads apart; empty: not said
 }
 
 type Object struct {
@@ -119,6 +127,7 @@ type ForeignKey struct {
 	RefColumns []string
 	OnUpdate   string // NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 	OnDelete   string
+	Options    string // what else the engine says about the key, as SQL (MATCH FULL, DEFERRABLE); kept when the key is made again
 }
 
 type Index struct {
@@ -128,6 +137,7 @@ type Index struct {
 	Primary   bool
 	Algorithm string
 	Condition string
+	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
 }
 
 type Trigger struct {
@@ -135,6 +145,10 @@ type Trigger struct {
 	Timing    string // BEFORE | AFTER | INSTEAD OF
 	Event     string // INSERT | UPDATE | DELETE...
 	Statement string
+
+	OrigName   string `json:",omitempty"` // the name before an edit, when the editor changed it
+	Constraint bool   `json:",omitempty"` // PostgreSQL: CREATE CONSTRAINT TRIGGER
+	State      string `json:",omitempty"` // PostgreSQL: DISABLE | ENABLE REPLICA | ENABLE ALWAYS, empty for a trigger that is on
 }
 
 // TableDef is the editable structure of a table.
@@ -146,7 +160,7 @@ type TableDef struct {
 	Indexes     []Index
 	ForeignKeys []ForeignKey
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
-	// leaves behind), so the planner must not look its constraints up there.
+	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
 }
 

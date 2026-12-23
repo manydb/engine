@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -663,6 +664,10 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 		if m.batch != t.batch {
 			m.pinned = nil // adoptPin closed it
 			m.drop()
+			if note := db.CancelNote(t.ws.caps.Dialect, m.stmt.Text, t.pin != nil && db.InTx(t.pin, t.inTx), m.err); note != "" {
+				t.status = "cancelled, but see the message"
+				t.ws.a.errorDialog("The cancel came too late", errors.New(note))
+			}
 			return nil
 		}
 		return tea.Batch(pinNote, t.statementDone(m))

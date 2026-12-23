@@ -37,7 +37,7 @@ var engine = &sqlbase.Engine{
 	Label: "Oracle",
 	Caps: db.Capabilities{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true, Functions: true, Sequences: true,
-		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none",
+		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none", Cascade: true,
 		Types: strings.Fields("NUMBER NUMBER(10) NUMBER(10,2) FLOAT BINARY_DOUBLE VARCHAR2(255) NVARCHAR2(255) CHAR(1) CLOB NCLOB BLOB RAW(16) DATE TIMESTAMP TIMESTAMP(6)_WITH_TIME_ZONE INTERVAL_DAY_TO_SECOND JSON BOOLEAN"),
 	},
 	Dialect:     dialect,
@@ -183,7 +183,7 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if name.String == "" {
 		name.String = c.Database
 	}
-	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalizer(sessionZone(zone.String)), ReturnsRows: returnsRows, TypeName: shownType, HoldTx: true, Locks: forUpdateRe.MatchString, Dialect: "oracle", Answered: answered,
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalizer(sessionZone(zone.String)), ReturnsRows: returnsRows, TypeName: shownType, HoldTx: true, Locks: forUpdateRe.MatchString, Dialect: "oracle", Answered: answered, OwnTx: true,
 		CountsRows: func(context.Context, sqlbase.Queryer, db.ObjRef) (bool, error) { return true, nil }}), info, name.String, schema.String)
 	sqlbase.Base(s).Dial = dial
 	return s, nil

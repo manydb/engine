@@ -24,7 +24,8 @@ type fakeSess struct {
 	changes []db.Change
 	execs   []string
 	killed  []string
-	capsFn  func() db.Capabilities // overrides Caps (the M14 capability gating test)
+	late    func(ctx context.Context, stmt string) (*db.Result, error) // answers a statement that names "late"
+	capsFn  func() db.Capabilities                                     // overrides Caps (the M14 capability gating test)
 }
 
 func (f *fakeSess) Caps() db.Capabilities {
@@ -87,8 +88,11 @@ func (f *fakeSess) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 		HasRows: true,
 	}, nil
 }
-func (f *fakeSess) Exec(_ context.Context, stmt string, limit int) (*db.Result, error) {
+func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	f.execs = append(f.execs, stmt)
+	if f.late != nil && strings.Contains(stmt, "late") {
+		return f.late(ctx, stmt)
+	}
 	if strings.Contains(stmt, "boom") {
 		return nil, fmt.Errorf("boom")
 	}

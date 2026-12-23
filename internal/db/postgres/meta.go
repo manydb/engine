@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -53,7 +55,11 @@ func (s *session) Objects(ctx context.Context, schema string) ([]db.Object, erro
 			if err := r.Scan(&k, &name, &detail); err != nil {
 				return err
 			}
-			out = append(out, db.Object{ObjRef: db.ObjRef{Schema: schema, Name: name, Kind: kindOf[k]}, Detail: detail})
+			o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: name, Kind: kindOf[k]}, Detail: detail}
+			if o.Kind == db.KindFunction || o.Kind == db.KindProcedure {
+				o.Args = detail
+			}
+			out = append(out, o)
 			return nil
 		})
 	if err != nil {
@@ -139,18 +145,24 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 	err := s.query(ctx, `SELECT ic.relname::text, i.indisunique, i.indisprimary, am.amname::text, coalesce(pg_get_expr(i.indpred, i.indrelid), ''),
 			(SELECT coalesce(array_agg(CASE WHEN i.indkey[k - 1] <> 0
 				THEN (SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1])
-				ELSE pg_get_indexdef(i.indexrelid, k, true) END ORDER BY k), '{}')::text[] FROM generate_series(1, i.indnkeyatts::int) k)
+				ELSE pg_get_indexdef(i.indexrelid, k, true) END ORDER BY k), '{}')::text[] FROM generate_series(1, i.indnkeyatts::int) k),
+			coalesce(pg_get_indexdef(i.indexrelid), ''),
+			ARRAY(SELECT i.indkey[k - 1] <> 0 FROM generate_series(1, i.indnkeyatts::int) k)
 		FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = ic.relam
 		WHERE n.nspname = $1 AND c.relname = $2 ORDER BY i.indisprimary DESC, ic.relname`,
 		[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
 			var ix db.Index
-			if err := r.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Algorithm, &ix.Condition, &ix.Columns); err != nil {
+			var def string
+			var isCol []bool
+			if err := r.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Algorithm, &ix.Condition, &ix.Columns, &def, &isCol); err != nil {
 				return err
 			}
 			if s.crdb {
 				ix.Algorithm = crdbAlgo(ix.Algorithm)
-				ix.Columns = slices.DeleteFunc(ix.Columns, crdbShard)
+				crdbIndexDetails(&ix, isCol, def)
+			} else {
+				indexDetails(&ix, isCol, def)
 			}
 			out = append(out, ix)
 			return nil
@@ -161,19 +173,57 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 	return out, nil
 }
 
-var trigRe = regexp.MustCompile(`^CREATE (?:CONSTRAINT )?TRIGGER (?:"(?:[^"]|"")*"|\S+) (BEFORE|AFTER|INSTEAD OF) (.+?) ON `)
+// indexDetails adds what CREATE INDEX says beyond the columns: DESC, COLLATE and operator classes behind each column
+// (Columns entries read by db.KeyPart), and INCLUDE, NULLS NOT DISTINCT and WITH as Options.
+func indexDetails(ix *db.Index, isCol []bool, def string) {
+	quote := false
+	at := strings.IndexFunc(def, func(r rune) bool { // the first bracket that is not part of a name
+		if r == '"' {
+			quote = !quote
+		}
+		return r == '(' && !quote
+	})
+	if at < 0 {
+		return
+	}
+	keys, rest := cutBracket(def[at+1:])
+	parts := db.SplitKeys(keys, func(string) bool { return false })
+	if len(parts) != len(ix.Columns) || len(isCol) != len(parts) {
+		return
+	}
+	for i, p := range parts {
+		if !isCol[i] {
+			ix.Columns[i] = p
+			continue
+		}
+		name := ix.Columns[i]
+		tail, ok := strings.CutPrefix(p, ident(name))
+		if !ok {
+			tail, ok = strings.CutPrefix(p, name) // the server quotes only where it must
+		}
+		if ok {
+			ix.Columns[i] = name + tail
+		}
+	}
+	if ix.Condition != "" {
+		if i := strings.LastIndex(rest, "WHERE "+ix.Condition); i >= 0 {
+			rest = rest[:i]
+		}
+	}
+	ix.Options = strings.TrimSpace(rest)
+}
 
-// parseTrigger splits pg_get_triggerdef output into timing, event and the "FOR EACH ... EXECUTE ..." tail.
+var trigRe = regexp.MustCompile(`^CREATE (?:CONSTRAINT )?TRIGGER (?:"(?:[^"]|"")*"|\S+) (BEFORE|AFTER|INSTEAD OF) ((?:"(?:[^"]|"")*"|[^"])+?) ON (?:(?:"(?:[^"]|"")*"|[^". ]+)\.)?(?:"(?:[^"]|"")*"|[^". ]+) `)
+
+// parseTrigger splits pg_get_triggerdef output into timing, event and what follows the table.
 func parseTrigger(name, def string) db.Trigger {
 	t := db.Trigger{Name: name, Statement: def}
 	if m := trigRe.FindStringSubmatch(def); m != nil {
 		t.Timing, t.Event = m[1], m[2]
 	}
-	for _, marker := range []string{" FOR EACH ", " EXECUTE "} {
-		if i := strings.Index(def, marker); i >= 0 {
-			t.Statement = def[i+1:]
-			break
-		}
+	if loc := trigRe.FindStringIndex(def); loc != nil { // all that follows the table: FROM, DEFERRABLE, REFERENCING, FOR EACH, WHEN, EXECUTE
+		t.Constraint = strings.HasPrefix(def, "CREATE CONSTRAINT ")
+		t.Statement = def[loc[1]:]
 	}
 	return t
 }
@@ -181,15 +231,17 @@ func parseTrigger(name, def string) db.Trigger {
 func (s *session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
 	ref = s.ref(ref)
 	var out []db.Trigger
-	err := s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid)
+	err := s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text
 		FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal ORDER BY t.tgname`,
 		[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
-			var name, def string
-			if err := r.Scan(&name, &def); err != nil {
+			var name, def, on string
+			if err := r.Scan(&name, &def, &on); err != nil {
 				return err
 			}
-			out = append(out, parseTrigger(name, def))
+			t := parseTrigger(name, def)
+			t.State = map[string]string{"D": "DISABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}[on]
+			out = append(out, t)
 			return nil
 		})
 	if err != nil {
@@ -203,20 +255,49 @@ var fkActions = map[string]string{"a": "NO ACTION", "r": "RESTRICT", "c": "CASCA
 func (s *session) ForeignKeys(ctx context.Context, ref db.ObjRef) ([]db.ForeignKey, error) {
 	ref = s.ref(ref)
 	var out []db.ForeignKey
+	setCols := `coalesce(row_to_json(con)->>'confdelsetcols', '')` // read as JSON: the column is there from PostgreSQL 15 on
+	if s.crdb {
+		setCols = `''`
+	}
 	err := s.query(ctx, `SELECT con.conname::text,
 			(SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum)::text[],
 			rn.nspname::text, rc.relname::text,
 			(SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum)::text[],
-			con.confupdtype::text, con.confdeltype::text
+			con.confupdtype::text, con.confdeltype::text, con.confmatchtype = 'f', con.condeferrable, con.condeferred, con.convalidated,
+			con.conkey::int[], `+setCols+`
 		FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_class rc ON rc.oid = con.confrelid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 		WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 ORDER BY con.conname`,
 		[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
 			var fk db.ForeignKey
 			var upd, del string
-			if err := r.Scan(&fk.Name, &fk.Columns, &fk.RefSchema, &fk.RefTable, &fk.RefColumns, &upd, &del); err != nil {
+			var full, deferrable, deferred, valid bool
+			var key, set []int
+			var setText string
+			if err := r.Scan(&fk.Name, &fk.Columns, &fk.RefSchema, &fk.RefTable, &fk.RefColumns, &upd, &del, &full, &deferrable, &deferred, &valid, &key, &setText); err != nil {
 				return err
 			}
+			if setText != "" {
+				if err := json.Unmarshal([]byte(setText), &set); err != nil {
+					return err
+				}
+			}
+			var at []string // SET NULL (b): the places of these columns in the key, which a rename does not change
+			for i, k := range key {
+				if slices.Contains(set, k) {
+					at = append(at, strconv.Itoa(i+1))
+				}
+			}
+			var opts []string // in the order the grammar wants them
+			for _, o := range []struct {
+				on   bool
+				text string
+			}{{full, "MATCH FULL"}, {len(at) > 0, "ON DELETE COLUMNS " + strings.Join(at, ",")}, {deferrable, "DEFERRABLE"}, {deferred, "INITIALLY DEFERRED"}, {!valid && !s.crdb, "NOT VALID"}} {
+				if o.on {
+					opts = append(opts, o.text)
+				}
+			}
+			fk.Options = strings.Join(opts, " ")
 			fk.OnUpdate, fk.OnDelete = fkActions[upd], fkActions[del]
 			out = append(out, fk)
 			return nil
@@ -247,7 +328,17 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		}
 		def := strings.TrimSuffix(strings.TrimSpace(defs[0]), ";")
 		if ref.Kind == db.KindView {
-			return "CREATE OR REPLACE VIEW " + qn + " AS\n" + def + ";", nil
+			// CREATE OR REPLACE takes the options away that it does not name, security_invoker and check_option among them
+			opts, err := s.strings(ctx, `SELECT o FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, unnest(c.reloptions) o
+				WHERE n.nspname = $1 AND c.relname = $2`, ref.Schema, ref.Name)
+			if err != nil {
+				return "", fmt.Errorf("options of view %s: %w", ref.Name, err)
+			}
+			with := ""
+			if len(opts) > 0 {
+				with = " WITH (" + strings.Join(opts, ", ") + ")"
+			}
+			return "CREATE OR REPLACE VIEW " + qn + with + " AS\n" + def + ";", nil
 		}
 		idx, err := s.indexDefs(ctx, ref)
 		if err != nil {
@@ -256,7 +347,8 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		return strings.Join(append([]string{"CREATE MATERIALIZED VIEW " + qn + " AS\n" + def + ";"}, idx...), "\n"), nil
 	case db.KindFunction, db.KindProcedure:
 		defs, err := s.strings(ctx, `SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p') ORDER BY p.oid`, ref.Schema, ref.Name)
+			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p')
+			  AND ($3 = '' OR '(' || pg_get_function_identity_arguments(p.oid) || ')' = $3) ORDER BY p.oid`, ref.Schema, ref.Name, ref.Args)
 		if err != nil || len(defs) == 0 {
 			return "", notFound("function definition of "+ref.Name, err)
 		}
@@ -285,24 +377,26 @@ func (s *session) indexDefs(ctx context.Context, ref db.ObjRef) ([]string, error
 }
 
 func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (string, error) {
-	// a plain CREATE TABLE would silently describe a different object
-	odd, err := s.strings(ctx, `SELECT CASE WHEN c.relkind = 'f' THEN 'foreign table' ELSE 'partition' END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relname = $2 AND (c.relkind = 'f' OR c.relispartition)`, ref.Schema, ref.Name)
+	x, err := s.tableExtras(ctx, ref, qn)
 	if err != nil {
 		return "", err
-	}
-	if len(odd) > 0 {
-		return "", fmt.Errorf("%s is a %s: a create script is not supported for it", ref.Name, odd[0])
 	}
 	cols, err := s.columns(ctx, ref)
 	if err != nil {
 		return "", err
 	}
-	if len(cols) == 0 {
-		return "", fmt.Errorf("table %s not found", ref.Name)
-	}
 	var parts, pre, post []string
+	coll := map[string]string{}
+	if !s.crdb {
+		if coll, err = s.collations(ctx, qn); err != nil {
+			return "", err
+		}
+	}
 	for _, c := range cols {
+		c.Type += x.colOpts[c.Name]
+		if coll[c.Name] != "" {
+			c.Type += " COLLATE " + coll[c.Name]
+		}
 		parts = append(parts, "  "+columnSQL(c))
 		if c.Extra != "serial" {
 			continue
@@ -330,7 +424,7 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 		}
 		parts = append(parts, "  "+c)
 	}
-	ddl := "CREATE TABLE " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)"
+	ddl := "CREATE " + x.kind + " " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)" + x.inherits
 	partBy, err := s.strings(ctx, `SELECT pg_get_partkeydef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'p'`, ref.Schema, ref.Name)
 	if err != nil {
@@ -339,11 +433,122 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 	if len(partBy) > 0 {
 		ddl += " PARTITION BY " + partBy[0]
 	}
+	ddl += x.tail
+	if x.attach != "" { // made as a table of its own and then attached, as pg_dump does: its defaults and checks may differ from the parent's
+		post = append(post, x.attach)
+	}
 	idx, err := s.indexDefs(ctx, ref)
 	if err != nil {
 		return "", err
 	}
-	return strings.Join(append(append(pre, ddl+";"), append(idx, post...)...), "\n"), nil
+	notes, err := s.comments(ctx, qn)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(slices.Concat(pre, []string{ddl + ";"}, idx, post, notes, x.left), "\n"), nil
+}
+
+// tableExtras is what sets a table apart from a plain one, for its create script.
+type tableExtras struct {
+	kind     string            // TABLE, UNLOGGED TABLE, FOREIGN TABLE
+	colOpts  map[string]string // the options of a foreign table's columns
+	inherits string
+	tail     string   // WITH (...) or SERVER ... OPTIONS (...)
+	attach   string   // the statement that makes it a partition
+	left     []string // a comment that names what the script does not hold
+}
+
+func (s *session) tableExtras(ctx context.Context, ref db.ObjRef, qn string) (tableExtras, error) {
+	x := tableExtras{kind: "TABLE", colOpts: map[string]string{}}
+	if s.crdb {
+		return x, nil
+	}
+	const opts = `(SELECT string_agg(quote_ident(o.option_name) || ' ' || quote_literal(o.option_value), ', ') FROM pg_options_to_table(%s) o)`
+	found := false
+	err := s.query(ctx, `SELECT c.relkind = 'f', c.relpersistence = 'u', c.relispartition, coalesce(pg_get_expr(c.relpartbound, c.oid), ''),
+			coalesce((SELECT string_agg(i.inhparent::regclass::text, ', ' ORDER BY i.inhseqno) FROM pg_inherits i WHERE i.inhrelid = c.oid), ''),
+			coalesce(array_to_string(c.reloptions, ', '), ''), coalesce(quote_ident(fs.srvname), ''), coalesce(`+fmt.Sprintf(opts, "ft.ftoptions")+`, ''),
+			(SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid), c.relrowsecurity
+		FROM pg_class c LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid LEFT JOIN pg_foreign_server fs ON fs.oid = ft.ftserver
+		WHERE c.oid = to_regclass($1)`, []any{qn}, func(r pgx.Rows) error {
+		var foreign, unlogged, partition, rls bool
+		var bound, parents, with, server, options string
+		var triggers, policies int
+		if err := r.Scan(&foreign, &unlogged, &partition, &bound, &parents, &with, &server, &options, &triggers, &policies, &rls); err != nil {
+			return err
+		}
+		found = true
+		switch {
+		case foreign:
+			x.kind = "FOREIGN TABLE"
+		case unlogged:
+			x.kind = "UNLOGGED TABLE"
+		}
+		if partition {
+			x.attach = "ALTER TABLE " + parents + " ATTACH PARTITION " + qn + " " + bound + ";"
+		} else if parents != "" {
+			x.inherits = " INHERITS (" + parents + ")"
+		}
+		if with != "" {
+			x.tail = " WITH (" + with + ")"
+		}
+		if foreign {
+			if x.tail = " SERVER " + server; options != "" {
+				x.tail += " OPTIONS (" + options + ")"
+			}
+		}
+		var left []string
+		if triggers > 0 {
+			left = append(left, fmt.Sprintf("%d trigger(s)", triggers))
+		}
+		if rls || policies > 0 {
+			left = append(left, fmt.Sprintf("row level security (%d policies)", policies))
+		}
+		if len(left) > 0 {
+			x.left = []string{"-- Not in this script: " + strings.Join(left, ", ") + "."}
+		}
+		return nil
+	})
+	if err != nil {
+		return x, fmt.Errorf("properties of %s: %w", ref.Name, err)
+	}
+	if !found {
+		return x, fmt.Errorf("table %s not found", ref.Name)
+	}
+	if x.kind != "FOREIGN TABLE" {
+		return x, nil
+	}
+	return x, s.query(ctx, `SELECT a.attname::text, `+fmt.Sprintf(opts, "a.attfdwoptions")+` FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attfdwoptions IS NOT NULL AND NOT a.attisdropped`,
+		[]any{qn}, func(r pgx.Rows) error {
+			var col, o string
+			if err := r.Scan(&col, &o); err != nil {
+				return err
+			}
+			x.colOpts[col] = " OPTIONS (" + o + ")"
+			return nil
+		})
+}
+
+// comments are the COMMENT ON statements of a table and its columns.
+func (s *session) comments(ctx context.Context, qn string) ([]string, error) {
+	var out []string
+	err := s.query(ctx, `SELECT coalesce(a.attname::text, ''), d.description FROM pg_description d LEFT JOIN pg_attribute a ON a.attrelid = d.objoid AND a.attnum = d.objsubid AND d.objsubid > 0
+		WHERE d.objoid = $1::regclass AND d.classoid = 'pg_class'::regclass ORDER BY d.objsubid`, []any{qn}, func(r pgx.Rows) error {
+		var col, text string
+		if err := r.Scan(&col, &text); err != nil {
+			return err
+		}
+		on := "TABLE " + qn
+		if col != "" {
+			on = "COLUMN " + qn + "." + ident(col)
+		}
+		out = append(out, "COMMENT ON "+on+" IS "+lit(text)+";")
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("comments of %s: %w", qn, err)
+	}
+	return out, nil
 }
 
 func (s *session) sequenceDDL(ctx context.Context, ref db.ObjRef, qn string) (string, error) {
