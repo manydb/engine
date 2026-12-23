@@ -170,6 +170,9 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 var rowWords = map[string]bool{"SELECT": true, "WITH": true, "SHOW": true, "EXPLAIN": true, "DESCRIBE": true, "DESC": true, "VALUES": true,
 	"PRAGMA": true, "TABLE": true, "FROM": true, "SUMMARIZE": true, "EXEC": true, "EXECUTE": true, "CALL": true}
 
+// duckWords answer with rows on DuckDB, besides rowWords.
+var duckWords = map[string]bool{"PIVOT": true, "PIVOT_WIDER": true, "PIVOT_LONGER": true, "UNPIVOT": true}
+
 // FirstWord is the first keyword of a statement, upper-cased, after comments and opening parentheses.
 func FirstWord(stmt string) string {
 	s := stmt
@@ -224,7 +227,7 @@ func StripLead(stmt string) string {
 // RowStatement is the default ReturnsRows: the first keyword (of a WITH the one behind its CTEs), or a RETURNING / OUTPUT clause.
 func RowStatement(dialect, stmt string) bool {
 	w := FirstWord(stmt)
-	return rowWords[w] && !(w == "WITH" && db.WithWrites(dialect, stmt)) || db.ReturnsRows(dialect, stmt)
+	return dialect == "duckdb" && duckWords[w] || rowWords[w] && !(w == "WITH" && db.WithWrites(dialect, stmt)) || db.ReturnsRows(dialect, stmt)
 }
 
 // Drain reads what is left of a statement that writes. Closing the rows early cancels it on some servers, and they

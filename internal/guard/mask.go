@@ -143,13 +143,31 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 	if res == nil || len(res.Columns) == 0 {
 		return
 	}
-	names := make([]string, len(res.Columns))
+	hidden := func(n string) bool { return hides(rules, "", "", n, false) }
+	names, every := make([]string, len(res.Columns)), make([]int, len(res.Columns))
 	for i, c := range res.Columns {
-		names[i] = c.Name
+		names[i], every[i] = c.Name, i
+	}
+	shape := db.Reshaped(dialect, stmt, hidden)
+	if shape.All {
+		hideCols(res, every)
+	}
+	if shape.Names {
+		res.Columns = slices.Clone(res.Columns)
+		for i := range res.Columns {
+			res.Columns[i].Name = fmt.Sprintf("%s %d", Masked, i+1)
+		}
+	}
+	if shape.Stats && len(names) > 2 { // column_name, column_type, min, max, ...
+		for i, r := range res.Rows {
+			if n, ok := r[0].(string); ok && hidden(n) {
+				hideCols(&db.Result{Rows: res.Rows[i : i+1]}, every[2:])
+			}
+		}
 	}
 	var cols []int
 	for i, from := range db.ResultSources(dialect, stmt, names) {
-		if slices.ContainsFunc(from, func(n string) bool { return hides(rules, "", "", n, false) }) {
+		if slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}
 	}
