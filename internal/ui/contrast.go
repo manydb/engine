@@ -20,7 +20,7 @@ var drawnColours = colorprofile.TrueColor
 
 // drawnAs is c as the terminal draws it.
 func drawnAs(c color.Color) color.Color {
-	if drawnColours == colorprofile.ANSI256 {
+	if drawnColours == colorprofile.ANSI256 || drawnColours == colorprofile.ANSI {
 		c = drawnColours.Convert(c)
 	}
 	if b, ok := c.(ansi.BasicColor); ok && int(b) < len(ansiRGB) {
@@ -64,8 +64,8 @@ func readable(fg, bg, text color.Color) color.Color {
 		pole = black
 	}
 	from := fg
+	_, basic := bg.(ansi.BasicColor) // on a terminal with 16 colours there is nothing to mix
 	for _, to := range []color.Color{text, pole} {
-		_, basic := to.(ansi.BasicColor) // one of the terminal's own 16 colours cannot be mixed
 		for f := 0.1; f < 1 && !basic; f += 0.1 {
 			if c := lipgloss.Color(blend(hexOf(from), hexOf(to), f)); contrast(c, bg) >= minContrast {
 				return c
