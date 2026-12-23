@@ -187,6 +187,7 @@ func TestPlanAdmin(t *testing.T) {
 		opts map[string]string
 	}{
 		{db.OpTruncate, map[string]string{"cascade": "true"}},
+		{db.OpDropObject, map[string]string{"cascade": "true"}},
 		{db.OpClone, nil},
 		{db.OpRenameDatabase, map[string]string{"new_name": "x"}},
 		{db.OpCreateDatabase, map[string]string{"encoding": "x; DROP DATABASE y"}},

@@ -50,6 +50,7 @@ var caps = db.Capabilities{
 	Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true,
 	ReorderColumns: true, Transactions: true, ProcessList: true, Users: true,
 	Editor: "sql", Dialect: "mysql", DatabaseNoun: "database",
+	CloneNote: "Foreign keys and triggers are not copied.",
 }
 
 type session struct {

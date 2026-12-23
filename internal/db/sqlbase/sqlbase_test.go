@@ -459,6 +459,12 @@ func TestGenericAdminScriptsAndDDL(t *testing.T) {
 	if _, err := s.PlanAdmin(db.OpCreateSchema, db.ObjRef{Name: "x"}, nil); err == nil {
 		t.Error("a schema on an engine without schemas")
 	}
+	if _, err := s.PlanAdmin(db.OpDropObject, db.ObjRef{Name: "m", Kind: db.KindView}, map[string]string{"cascade": "true"}); err == nil {
+		t.Error("a cascade the engine does not have is refused, not left out")
+	}
+	if c := s.Caps(); !strings.Contains(c.CloneNote, "no keys") {
+		t.Errorf("clone note: %q", c.CloneNote)
+	}
 	// an engine's own Admin answers first; an error from it is final
 	e.Admin = func(_ *Session, op db.AdminOp, _ db.ObjRef, _ map[string]string) ([]db.Statement, bool, error) {
 		switch op {

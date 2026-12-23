@@ -55,6 +55,8 @@ type Capabilities struct {
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
 	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
+	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
+	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
@@ -64,6 +66,11 @@ func (c Capabilities) ExplainMode() string {
 		return c.Explain
 	}
 	return c.Dialect
+}
+
+// CanCascade is whether a drop or truncate of a kind may be asked to take the dependents along. Oracle has it for tables only.
+func (c Capabilities) CanCascade(k Kind) bool {
+	return c.Cascade && (k == KindTable || c.Dialect == "postgres")
 }
 
 type Kind string

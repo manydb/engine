@@ -92,6 +92,9 @@ func (s *Session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if !ok {
 			return nil, fmt.Errorf("cannot drop a %s", ref.Kind)
 		}
+		if opts["cascade"] == "true" {
+			return nil, fmt.Errorf("%s has no DROP %s ... CASCADE here: drop what depends on it first", s.E.Label, kw)
+		}
 		return stmts("DROP " + kw + " " + name), nil
 	case db.OpTruncate:
 		if opts["cascade"] == "true" {

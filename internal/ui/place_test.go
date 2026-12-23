@@ -232,3 +232,24 @@ func TestPinnedUseMovesOnlyItsTab(t *testing.T) {
 		t.Fatalf("the list does not say where it ran:\n%s", row)
 	}
 }
+
+// Cascade is offered where the server has it, and a clone says what it leaves out.
+func TestDropAndCloneSayWhatTheServerDoes(t *testing.T) {
+	for _, can := range []bool{true, false} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.openCustomers()
+		h.press("ctrl+h")
+		w := h.a.ws()
+		w.caps.Dialect, w.caps.Cascade, w.caps.CloneNote = "mysql", can, "Foreign keys and triggers are not copied."
+		h.pump(w.sb.adminOp(db.OpDropObject))
+		if h.want("Type its name"); can {
+			h.want("Cascade")
+		} else {
+			h.wantNot("Cascade")
+		}
+		h.press("esc")
+		h.pump(w.sb.cloneDialog(db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable}))
+		h.want("Foreign keys and triggers are not copied.")
+	}
+}

@@ -911,7 +911,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	}
 	verb := map[db.AdminOp]string{db.OpDropObject: "Delete", db.OpTruncate: "Truncate"}[op]
 	f := newForm(verb+" "+ref.Name+"?", []formField{
-		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
+		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false", Show: func(map[string]string) bool { return s.w.caps.CanCascade(ref.Kind) }},
 		{Key: "restart", Label: "Restart identity", Kind: fBool, Value: "false", Show: func(map[string]string) bool { return op == db.OpTruncate && s.w.caps.Dialect == "postgres" }},
 		{Key: "warn", Label: "", Kind: fLabel, Value: s.w.onPlace(ref) + s.w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
@@ -942,6 +942,7 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 	s.w.a.push(newForm("Clone "+ref.Name, []formField{
 		{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name + "_clone"},
 		{Key: "with_data", Label: "Duplicate content", Kind: fBool, Value: withData},
+		{Kind: fLabel, Value: s.w.caps.CloneNote, Show: func(map[string]string) bool { return s.w.caps.CloneNote != "" }},
 	}, func(v map[string]string) tea.Cmd {
 		stmts, err := s.w.sess.PlanAdmin(db.OpClone, ref, map[string]string{"new_name": v["new_name"], "with_data": v["with_data"]})
 		if err != nil {

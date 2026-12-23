@@ -34,7 +34,7 @@ var engine = &sqlbase.Engine{
 	Label: "Oracle",
 	Caps: db.Capabilities{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true, Functions: true, Sequences: true,
-		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none",
+		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none", Cascade: true,
 		Types: strings.Fields("NUMBER NUMBER(10) NUMBER(10,2) FLOAT BINARY_DOUBLE VARCHAR2(255) NVARCHAR2(255) CHAR(1) CLOB NCLOB BLOB RAW(16) DATE TIMESTAMP TIMESTAMP(6)_WITH_TIME_ZONE INTERVAL_DAY_TO_SECOND JSON BOOLEAN"),
 	},
 	Dialect:     dialect,
