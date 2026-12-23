@@ -47,7 +47,7 @@ func (s *Server) schemaDiffTargets(ss *session, r *http.Request) (any, error) {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	for _, c := range s.o.Conns {
-		if c.Name != ss.conn.Name && tools.SQLFamily(c.Driver) == tools.SQLFamily(ss.conn.Driver) && c.Password != config.PasswordAsk {
+		if c.Name != ss.name() && tools.SQLFamily(c.Driver) == tools.SQLFamily(ss.conn.Driver) && c.Password != config.PasswordAsk {
 			names = append(names, c.Name)
 		}
 	}
@@ -61,14 +61,14 @@ func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (fro
 	if sess.Caps().NoDesign {
 		return nil, nil, bad("manydb cannot change tables on %s", ss.conn.Driver)
 	}
-	other, here := sess, req.With == "" || req.With == ss.conn.Name
+	other, here := sess, req.With == "" || req.With == ss.name()
 	if !here {
 		c, ok := s.findConn(req.With)
 		if !ok {
 			return nil, nil, bad("no connection named %q", req.With)
 		}
 		if tools.SQLFamily(c.Driver) != tools.SQLFamily(ss.conn.Driver) {
-			return nil, nil, bad("%s is not the same SQL dialect as %s", c.Name, ss.conn.Name)
+			return nil, nil, bad("%s is not the same SQL dialect as %s", c.Name, ss.name())
 		}
 		if err := askPassword(&c, ""); err != nil {
 			return nil, nil, err
@@ -167,7 +167,7 @@ func (s *Server) planMigration(ss *session, r *http.Request) (any, error) {
 }
 
 func (ss *session) migrationsDir() string {
-	return config.MigrationsDirFor(ss.srv.cfg().General.MigrationsDir, ss.conn.Name)
+	return config.MigrationsDirFor(ss.srv.cfg().General.MigrationsDir, ss.name())
 }
 
 // saveMigration writes a previewed pair ({id, name, style}). The browser names the migration, never the folder: that is
