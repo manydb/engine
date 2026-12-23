@@ -426,7 +426,7 @@ func (t *tableTab) structView(th Theme, W, H int) string {
 		pk := func(r *gridRow) bool { return cellStr(r.Cur[scPK]) == "YES" }
 		if t.creating {
 			H--
-			head := fit(" "+th.OK.Render("+")+" "+th.Bold.Render("new table "+t.ref.Name)+
+			head := fit(" "+th.OK.Render("+")+" "+th.Bold.Render("new table "+oneLine(t.ref.Name))+
 				th.Dim.Render("  ·  add columns with the add-row key, then commit to create it"), W)
 			return head + "\n" + railView(th, t.structGrid, W, H, pk)
 		}

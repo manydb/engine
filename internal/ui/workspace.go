@@ -1278,7 +1278,7 @@ func (w *Workspace) statusContext() string {
 		if s.Desc {
 			dir = "▼"
 		}
-		parts = append(parts, s.Column+" "+dir)
+		parts = append(parts, oneLine(s.Column)+" "+dir)
 	}
 	if n := len(t.filters.Active()); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d filter(s)", n))
@@ -1309,9 +1309,9 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	if w.caps.Schemas && w.sb.schema != "" {
 		where += "." + w.sb.schema
 	}
-	left = append(left, th.DriverStyle(c.Driver).Background(bg).Render(c.Driver)+th.StatusBar.Render(" "+where))
+	left = append(left, th.DriverStyle(c.Driver).Background(bg).Render(c.Driver)+th.StatusBar.Render(" "+oneLine(where)))
 	if t := w.tab(); t != nil {
-		left = append(left, th.StatusBar.Bold(true).Render(t.Title()))
+		left = append(left, th.StatusBar.Bold(true).Render(oneLine(t.Title())))
 	}
 	if w.level == safemode.Silent && c.Tag == "production" { // nothing asks before a write on production: say so loudly
 		right = append(right, th.Warn.Background(bg).Render("safe mode off"))
@@ -1530,7 +1530,7 @@ func (w *Workspace) tabLabels(g int) []tabLabel {
 		if tt, ok := t.(*tableTab); ok { // a view gets the sidebar's view icon (T-P3-14)
 			icon = objIcon(tt.ref.Kind)
 		}
-		title := w.tabTitle(t)
+		title := oneLine(w.tabTitle(t))
 		if t.Dirty() {
 			title += " ●"
 		}
@@ -1571,7 +1571,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 	}
 	lines = append(lines, "",
 		"   "+th.Title.Render(w.conn.Name)+"  "+th.DriverStyle(w.conn.Driver).Render(w.conn.Driver)+th.Dim.Render("  "+w.sess.ServerInfo()),
-		"   "+th.Dim.Render(w.sess.CurrentDatabase()+"  ·  ")+objs,
+		"   "+th.Dim.Render(oneLine(w.sess.CurrentDatabase())+"  ·  ")+objs,
 		"",
 		"   "+th.Section.Render("Get started"),
 		"   "+th.chips("↵", "open the highlighted table in the sidebar"),
