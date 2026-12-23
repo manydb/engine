@@ -87,6 +87,28 @@ func TestM15HeaderClickSortsAndDragResizes(t *testing.T) {
 	}
 }
 
+// An earlier version saved the width of every column with the one the user dragged.
+func TestSavedWidthsOfUntouchedColumnsStayAutomatic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	ts := h.a.d.State.Table(tab.stateKey())
+	ts.ColWidths = map[string]int{}
+	for _, c := range tab.grid.Cols {
+		ts.ColWidths[c.Name] = c.Width
+	}
+	ts.ColWidths["name"] = 25
+	h.a.d.State.SetTable(tab.stateKey(), ts)
+	h.prefix("w")
+	h.openCustomers()
+	for _, c := range h.a.ws().tab().(*tableTab).grid.Cols {
+		if c.Sized != (c.Name == "name") {
+			t.Errorf("%s: width %d, chosen by the user: %v", c.Name, c.Width, c.Sized)
+		}
+	}
+}
+
 func TestM5MouseClickSelects(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()

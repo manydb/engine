@@ -806,7 +806,7 @@ func (t *tableTab) findPrompt(g *Grid) tea.Cmd {
 func (t *tableTab) resizeCol(d int) {
 	if t.grid.col < len(t.grid.Cols) {
 		c := &t.grid.Cols[t.grid.col]
-		c.Width = clamp(c.Width+d, 4, 120)
+		c.Width, c.Sized = clamp(c.Width+d, 4, 120), true
 	}
 }
 

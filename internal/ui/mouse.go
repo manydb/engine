@@ -444,16 +444,19 @@ func (t *tableTab) saveWidths() {
 	ts := t.ws.a.d.State.Table(t.stateKey())
 	ts.ColWidths = map[string]int{}
 	for _, c := range t.grid.Cols {
-		ts.ColWidths[c.Name] = c.Width
+		if c.Sized {
+			ts.ColWidths[c.Name] = c.Width
+		}
 	}
 	t.ws.a.d.State.SetTable(t.stateKey(), ts)
 }
 
-// restoreWidths applies the saved widths to the columns that just arrived.
+// restoreWidths applies the saved widths to the columns that just arrived. An earlier version saved the width of every
+// column with the one that was dragged: one that is just what the column has by itself was not chosen.
 func (t *tableTab) restoreWidths() {
 	for i := range t.grid.Cols {
-		if w := t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name]; w > 0 {
-			t.grid.Cols[i].Width = clamp(w, 4, 120)
+		if w := clamp(t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name], 0, 120); w > 0 && w != t.grid.Cols[i].Width {
+			t.grid.Cols[i].Width, t.grid.Cols[i].Sized = max(w, 4), true
 		}
 	}
 }
