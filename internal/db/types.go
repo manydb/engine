@@ -330,7 +330,8 @@ type Statement struct {
 	Args     []any
 	Display  string // Text with args inlined, for Preview/history; falls back to Text
 	ReadOnly bool
-	Check    *RowCheck `json:"-"` // set on a planned change of one row: how to tell that the row is gone
+	Check    *RowCheck  `json:"-"` // set on a planned change of one row: how to tell that the row is gone
+	Row      *InsertRow `json:"-"` // set on a planned insert: see JoinRows
 }
 
 func (s Statement) Shown() string {
