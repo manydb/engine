@@ -401,6 +401,21 @@ func (g *Grid) SetColumn(v any) int {
 	return g.MapColumn(func(old any) (any, bool) { return v, !sameValue(v, old) })
 }
 
+// setSelected stages v in the cursor column of every selected row (Set Value) and returns how many took it.
+func (g *Grid) setSelected(v any) int {
+	return g.MapColumn(func(any) (any, bool) { return v, true })
+}
+
+// settable counts the selected rows that take a value: not the ones marked for deletion.
+func (g *Grid) settable() (n int) {
+	for _, r := range g.selectedRowPtrs() {
+		if r.State != rowDeleted {
+			n++
+		}
+	}
+	return n
+}
+
 // MoveField moves the cursor column without touching the row selection (the row detail pane walks fields
 // while the rows it edits stay selected).
 func (g *Grid) MoveField(dc int) {
@@ -470,6 +485,14 @@ func (g *Grid) selectedRows() []int {
 	var out []int
 	for i := r0; i <= r1 && i < len(g.Rows); i++ {
 		out = append(out, i)
+	}
+	return out
+}
+
+func (g *Grid) selectedRowPtrs() []*gridRow {
+	var out []*gridRow
+	for _, i := range g.selectedRows() {
+		out = append(out, g.Rows[i])
 	}
 	return out
 }

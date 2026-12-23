@@ -289,21 +289,35 @@ func IsReadOnly(dialect, stmt string) bool {
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	for _, l := range readings(lexer, stmt) {
-		if !sqlReadOnly(l, stmt) {
+	all := readings(lexer, stmt)
+	for _, r := range all {
+		if !sqlReadOnly(r.lexer, r.stmt) {
 			return false
 		}
 	}
-	return true
+	return len(all) > 0
 }
 
-// readings are the lexers to judge a statement with when the servers behind one dialect do not read it alike: it is a
-// read only when it is one for each of them.
-func readings(lexer, stmt string) []string {
-	if dialect, _ := cutLexer(lexer); dialect == "postgres" && (strings.Contains(stmt, "b'") || strings.Contains(stmt, "\r")) {
-		return []string{lexer, lexer + "+" + LexCockroach}
+type reading struct{ lexer, stmt string }
+
+// readings are the ways in which the servers behind one dialect read a statement: it is a read only when it is one in
+// each of them. None = that cannot be said.
+func readings(lexer, stmt string) []reading {
+	one := []reading{{lexer, stmt}}
+	switch dialect, _ := cutLexer(lexer); dialect {
+	case "postgres":
+		if strings.Contains(stmt, "b'") || strings.Contains(stmt, "\r") {
+			return append(one, reading{lexer + "+" + LexCockroach, stmt})
+		}
+	case "mysql", "mariadb":
+		if oddDashRe.MatchString(stmt) {
+			return nil
+		}
+		if strings.Contains(stmt, "/*!") || strings.Contains(stmt, "/*M!") {
+			return versionedReadings(lexer, stmt)
+		}
 	}
-	return []string{lexer}
+	return one
 }
 
 func sqlReadOnly(lexer, stmt string) bool {
@@ -337,7 +351,7 @@ func sqlReadOnly(lexer, stmt string) bool {
 		}
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
-		return true
+		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
 	case "FROM": // ClickHouse: FROM t SELECT a
 		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":

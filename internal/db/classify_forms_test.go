@@ -89,14 +89,82 @@ func TestReadOnlyExplain(t *testing.T) {
 			{"EXPLAIN SELECT analyze FROM t", true},
 		})
 	}
-	checkReads(t, "mysql", []readCase{{"EXPLAIN ANALYZE FORMAT=TREE SELECT 1", true}, {"EXPLAIN ANALYZE FORMAT=TREE DELETE FROM t", false}, {"EXPLAIN FORMAT=JSON UPDATE t SET a = 1", true}})
+	checkReads(t, "mysql", []readCase{{"EXPLAIN ANALYZE FORMAT=TREE SELECT 1", true}, {"DESC ANALYZE FORMAT=TREE DELETE FROM t", false}, {"DESCRIBE ANALYZE SELECT 1", true}, {"DESC t", true}, {"DESCRIBE UPDATE t SET a = 1", true}, {"EXPLAIN ANALYZE FORMAT=TREE DELETE FROM t", false}, {"EXPLAIN FORMAT=JSON UPDATE t SET a = 1", true}})
 }
 
 // Whatever a CockroachDB session is asked, its own reading never makes a read of what PostgreSQL's calls a write.
 func TestCockroachReadingOnlyAdds(t *testing.T) {
 	for _, s := range []string{`SELECT b'\' INTO t -- '`, "SELECT 1 -- \r INTO t", "DELETE FROM t -- b'\r"} {
 		if len(readings("postgres", s)) != 2 || IsReadOnly("postgres", s) {
-			t.Errorf("%q: %v", s, strings.Join(readings("postgres", s), " "))
+			t.Errorf("%q: %v", s, readings("postgres", s))
 		}
+	}
+}
+
+// Which versioned comments a server runs is not known here, so a statement is a read only when it is one with and
+// without each of them. All of these were tried on MySQL 8.4 and MariaDB 11.4.
+func TestReadOnlyMySQLComments(t *testing.T) {
+	for _, d := range []string{"mysql", "mysql+plain", "mysql+ansi"} {
+		checkReads(t, d, []readCase{
+			{"WITH c AS (SELECT 1 a) /*!99999 ' */ DELETE FROM t WHERE v='a'", false},
+			{"WITH c AS (SELECT 1 a) /*M!999999 ' */ DELETE FROM t WHERE v='a'", false},
+			{"WITH c AS (SELECT 1 a) /*!99999 /* ' */ ' */ DELETE FROM t WHERE v='a'", false},
+			{"/*!50000 WITH c AS (SELECT 1 a) /*!99999 ' */ DELETE FROM t WHERE v='a' */", false},
+			{"/*!99999 SELECT */ /*!50000 DELETE FROM t WHERE v='a' */", false},
+			{"/*!99999 SELECT */ /*!50000 FLUSH TABLES */", false},
+			{"/*!99999 SELECT 1 */ DROP TABLE t", false},
+			{"SELECT 1 /*!99999 ' */ INTO OUTFILE '/tmp/x' -- '", false},
+			{"SELECT 1 /*!99999 # */ INTO OUTFILE '/tmp/x'", false},
+			{"SELECT 1 /*!99999 -- */ INTO OUTFILE '/tmp/x'", false},
+			{"SELECT 1 /*!99999 ` */ INTO OUTFILE '/tmp/x' -- `", false},
+			{"SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */", false},
+			{"SELECT 1 /*! INTO @x */", false},
+			{"SELECT 1 /*M!100100 INTO @x */", false},
+			{"SELECT 1 /*M!100100 /* */ , 2 */", false},                                                         // where it ends differs between the two
+			{"SELECT 1 /*!50001 , 1 */ /*!50002 , 1 */ /*!50003 , 1 */ /*!50004 , 1 */ /*!50005 , 1 */", false}, // too many to try
+			{"SELECT /*!40001 SQL_NO_CACHE */ * FROM t /*!50100 WHERE a = 'it''s' */", true},
+			{"/*!50000 SELECT */ /*!50000 1 */", true},
+			{"SELECT '/*!99999 ', 1 -- INTO", true},
+			{"SELECT 1 /* it's /*!99999 */", true},
+			{"SELECT 1 /*! , 2 */", true},
+			// -- and what follows it
+			{"WITH c AS (SELECT 1 a) --\f'\nDELETE FROM t WHERE v='a'", false},
+			{"WITH c AS (SELECT 1 a) --\v'\nDELETE FROM t WHERE v='a'", false},
+			{"WITH c AS (SELECT 1 a) --\x01'\nDELETE FROM t WHERE v='a'", false},
+			{"WITH c AS (SELECT 1 a) --\x7f'\nDELETE FROM t WHERE v='a'", false},
+			{"SELECT 5--3 INTO @x", false},
+			{"SELECT 1 --\x01 a", false},
+			{"SELECT 5--/*!50000 3, */ 1 INTO @x", false},
+			{"SELECT 1 /*!99999 a", false},
+			// other literals
+			{"SELECT x'00', b'01', 0x27, N'a', _utf8mb4'b' FROM t", true},
+		})
+	}
+	checkReads(t, "mysql", []readCase{{`WITH c AS (SELECT N'\'' a) DELETE FROM t`, false}, {`SELECT N'\' INTO @x -- '`, true}, {`SELECT 1 /*!99999 '\' */ INTO @x -- '`, false}})
+}
+
+func TestSideEffectMySQLComments(t *testing.T) {
+	for _, s := range []string{
+		"SELECT LENGTH( /*!99999 ' */ LOAD_FILE('/etc/passwd')) -- '",
+		"SELECT 1 /*M!999999 ' */ INTO OUTFILE '/tmp/x' -- '",
+		"SELECT 1 /*!50000 INTO */ DUMPFILE '/tmp/x'",
+		"SELECT 1 --\x7f'\n INTO OUTFILE '/tmp/x' -- '",
+		"SELECT 5--/*!50000 3 */ INTO OUTFILE '/tmp/x'",
+		"SELECT 1 INTO /* x */\nOUTFILE '/tmp/x'",
+	} {
+		if SideEffect("mysql", s) == "" {
+			t.Errorf("SideEffect(%q): not found", s)
+		}
+		if fn := EscapesReadOnly("mysql", s); (fn == "") != strings.Contains(s, "LOAD_FILE") { // reading a file changes nothing
+			t.Errorf("EscapesReadOnly(%q) = %q", s, fn)
+		}
+	}
+	for _, s := range []string{"SELECT /*!40001 SQL_NO_CACHE */ 'into outfile' FROM t", "SELECT sys_exec FROM t", "SELECT 1 /* INTO OUTFILE */"} {
+		if a, b := SideEffect("mysql", s), EscapesReadOnly("mysql", s); b != "" || a != "" && a != "sys_exec" {
+			t.Errorf("%q: %q %q", s, a, b)
+		}
+	}
+	if got := EscapesReadOnly("mysql", "1=1) INTO  OUTFILE '/tmp/x' -- "); got != "into outfile" { // a condition typed in the filter bar
+		t.Errorf("%q", got)
 	}
 }
