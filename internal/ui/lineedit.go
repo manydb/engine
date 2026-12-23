@@ -12,6 +12,7 @@ type lineEdit struct {
 	r      []rune
 	pos    int
 	Secret bool // render as bullets (passwords)
+	Lines  bool // a cell: pasted line breaks and tabs stay (drawn ⏎ and →), a field turns them into blanks
 }
 
 func newLine(s string) lineEdit { r := []rune(s); return lineEdit{r: r, pos: len(r)} }
@@ -21,7 +22,12 @@ func (l *lineEdit) Value() string { return string(l.r) }
 func (l *lineEdit) Set(s string) { l.r = []rune(s); l.pos = len(l.r) }
 
 func (l *lineEdit) insert(s string) {
-	in := []rune(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s))
+	if l.Lines {
+		s = strings.TrimSuffix(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s), "\n") // a copied line ends with one
+	} else {
+		s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+	}
+	in := []rune(s)
 	l.r = append(l.r[:l.pos], append(in, l.r[l.pos:]...)...)
 	l.pos += len(in)
 }

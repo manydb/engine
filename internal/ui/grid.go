@@ -402,6 +402,7 @@ func (g *Grid) StartEdit() bool {
 		text = db.FormatValue(v)
 	}
 	e := newLine(text)
+	e.Lines = true
 	g.edit, g.editStart = &e, text
 	return true
 }
