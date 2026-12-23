@@ -174,6 +174,16 @@ func TestLikeEscapingPerDialect(t *testing.T) {
 	}
 }
 
+func TestPlanSQLNow(t *testing.T) {
+	for name, want := range map[string]string{"sqlite": "CURRENT_TIMESTAMP", "mssql": "SYSDATETIME()", "oracle": "SYSTIMESTAMP", "mysql": "NOW()"} {
+		d, _ := DialectFor(name)
+		st, err := PlanSQL(d, []Change{{Kind: Update, ObjRef: ObjRef{Name: "t"}, Key: []KeyVal{{Col: "id", Val: int64(1)}}, Set: []KeyVal{{Col: "at", Val: Expr("NOW()")}}}})
+		if err != nil || !strings.Contains(st[0].Text, "= "+want+" ") {
+			t.Errorf("%s: %+v %v", name, st, err)
+		}
+	}
+}
+
 func TestPlanSQLNewDialects(t *testing.T) {
 	ref := ObjRef{Name: "t"}
 	ins := []Change{{Kind: Insert, ObjRef: ref, Set: []KeyVal{{Col: "a", Val: "x"}, {Col: "b", Val: Default}, {Col: "c", Val: Null}, {Col: "d", Val: Empty}, {Col: "e", Val: true}}}}
