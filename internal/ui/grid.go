@@ -40,6 +40,7 @@ type gridCol struct {
 // own. Write only to a row that own returned.
 type gridRow struct {
 	Orig  []any // values as loaded; nil for new rows
+	Src   []any // a new row that is a copy: the values of the loaded row behind it, which say what an edited cell held
 	Cur   []any // values with pending edits applied
 	Dirty map[int]bool
 	State rowState
@@ -401,6 +402,21 @@ func (g *Grid) SetColumn(v any) int {
 	return g.MapColumn(func(old any) (any, bool) { return v, !sameValue(v, old) })
 }
 
+// setSelected stages v in the cursor column of every selected row (Set Value) and returns how many took it.
+func (g *Grid) setSelected(v any) int {
+	return g.MapColumn(func(any) (any, bool) { return v, true })
+}
+
+// settable counts the selected rows that take a value: not the ones marked for deletion.
+func (g *Grid) settable() (n int) {
+	for _, r := range g.selectedRowPtrs() {
+		if r.State != rowDeleted {
+			n++
+		}
+	}
+	return n
+}
+
 // MoveField moves the cursor column without touching the row selection (the row detail pane walks fields
 // while the rows it edits stay selected).
 func (g *Grid) MoveField(dc int) {
@@ -474,6 +490,14 @@ func (g *Grid) selectedRows() []int {
 	return out
 }
 
+func (g *Grid) selectedRowPtrs() []*gridRow {
+	var out []*gridRow
+	for _, i := range g.selectedRows() {
+		out = append(out, g.Rows[i])
+	}
+	return out
+}
+
 // DuplicateRows adds a copy of the selected rows. What the server fills by itself is left to it; any other key is copied,
 // so a commit fails until the user has changed it.
 func (g *Grid) DuplicateRows() bool {
@@ -485,7 +509,10 @@ func (g *Grid) DuplicateRows() bool {
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig}
+		if src.State == rowNew {
+			d.Src = src.Src
+		}
 		var has map[string]json.RawMessage
 		if src.Doc != "" && json.Unmarshal([]byte(src.Doc), &has) != nil {
 			has = nil
@@ -644,6 +671,9 @@ func (g *Grid) BadCell() error {
 func (r *gridRow) orig(c int) any {
 	if c < len(r.Orig) {
 		return r.Orig[c]
+	}
+	if c < len(r.Src) {
+		return r.Src[c]
 	}
 	return nil // a new row
 }
@@ -1144,19 +1174,20 @@ func (g *Grid) PasteRows(data [][]string) bool {
 	return true
 }
 
-// PasteCells writes the parsed block into existing cells starting at the cursor (clipped at the grid edge).
+// PasteCells writes the parsed block into existing cells from the top left of the selection on, or from the cursor (clipped at the grid edge).
 func (g *Grid) PasteCells(data [][]string) bool {
 	if !g.Editable || len(data) == 0 || len(g.Rows) == 0 {
 		return false
 	}
+	r0, c0, _, _ := g.selection()
 	g.snapshot()
 	for i, rec := range data {
-		r := g.row + i
+		r := r0 + i
 		if r >= len(g.Rows) || g.Rows[r].State == rowDeleted {
 			continue
 		}
 		for j, f := range rec {
-			c := g.col + j
+			c := c0 + j
 			if c >= len(g.Cols) {
 				break
 			}

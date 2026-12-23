@@ -52,19 +52,13 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 			i = jsLineEnd(s, i)
 		case r.slashes && c == '/' && i+1 < n && s[i+1] == '/': // CQL
 			*comment = true
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case !js && c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\n' || s[i+2] == '\r'):
 			*comment = true
-			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case c == '#' && r.hash:
 			*comment = true
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case c == '/' && i+1 < n && s[i+1] == '*':
 			*comment = true
 			if my && i+2 < n && (s[i+2] == '!' || (s[i+2] == 'M' && i+3 < n && s[i+3] == '!')) {
@@ -102,7 +96,7 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 			i = tripleEnd(s, i)
 			out = append(out, tok{s: string(c)})
 		case pg && c == '\'':
-			i = pgString(s, i, escapes(lex, c, pgEscapes(s, i)))
+			i = pgString(s, i, escapes(lex, c, pgEscapesIn(lex, s, i)))
 			out = append(out, tok{s: "'"})
 		case c == '\'' || c == '"' || c == '`' && !r.tick:
 			backslash := r.backslash
@@ -280,16 +274,72 @@ func IsReadOnly(dialect, stmt string) bool {
 	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
 		return false
 	}
-	if f, ok := readOnlyExtra[dialect]; ok {
-		return f(stmt)
-	}
 	switch dialect {
 	case "redis":
 		return redisReadOnly(stmt)
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	return sqlReadOnly(lexer, stmt)
+	extra := readOnlyExtra[dialect]
+	all := readings(lexer, stmt)
+	for _, r := range all {
+		if extra != nil && !extra(r.stmt) || extra == nil && !sqlReadOnly(r.lexer, r.stmt) {
+			return false
+		}
+	}
+	return len(all) > 0
+}
+
+type reading struct{ lexer, stmt string }
+
+// readings are the ways in which the servers behind one dialect read a statement: it is a read only when it is one in
+// each of them. None = that cannot be said.
+func readings(lexer, stmt string) []reading {
+	var out []reading
+	dialect, _ := cutLexer(lexer)
+	for _, text := range lineReadings(stmt) {
+		switch {
+		case dialect == "postgres" && strings.Contains(text, "b'"):
+			out = append(out, reading{lexer, text}, reading{lexer + "+" + LexCockroach, text})
+		case (dialect == "mysql" || dialect == "mariadb") && oddDashRe.MatchString(text):
+			return nil
+		case (dialect == "mysql" || dialect == "mariadb") && (strings.Contains(text, "/*!") || strings.Contains(text, "/*M!")):
+			versions := versionedReadings(lexer, text)
+			if versions == nil {
+				return nil
+			}
+			out = append(out, versions...)
+		default:
+			out = append(out, reading{lexer, text})
+		}
+	}
+	return out
+}
+
+// oddLineEnds are the characters besides a line feed that end a line for some programs, and so perhaps a comment for
+// some server. A \r\n is no question: its \n ends the line for all of them.
+var oddLineEnds = strings.NewReplacer("\v", "\n", "\f", "\n", "\u0085", "\n", "\u2028", "\n", "\u2029", "\n")
+
+// lineReadings are the texts that stmt can be when it is not known which characters end a -- comment. Cassandra,
+// BigQuery, PostgreSQL and SQL Server take a \r alone for one, MySQL, CockroachDB, SQLite and ClickHouse do not, and
+// some servers cannot be asked. So each kind is tried as a line feed and as a blank; for the text around the comments
+// and in strings the two are the same.
+func lineReadings(stmt string) []string {
+	out := []string{stmt}
+	crlf := strings.Count(stmt, "\r\n")
+	if strings.Count(stmt, "\r") > crlf {
+		const kept = "\x00\n" // stands for \r\n meanwhile
+		s := strings.ReplaceAll(stmt, "\r\n", kept)
+		for _, as := range []string{"\n", " "} {
+			out = append(out, strings.ReplaceAll(strings.ReplaceAll(s, "\r", as), kept, "\r\n"))
+		}
+	}
+	if oddLineEnds.Replace(stmt) != stmt {
+		for _, s := range out[max(0, len(out)-2):] {
+			out = append(out, oddLineEnds.Replace(s))
+		}
+	}
+	return out
 }
 
 func sqlReadOnly(lexer, stmt string) bool {
@@ -310,7 +360,7 @@ func sqlReadOnly(lexer, stmt string) bool {
 		return true
 	}
 	up := upper(ts)
-	if dialect == "postgres" && bracketWrite(ts, up) {
+	if dialect == "postgres" && (bracketWrite(ts, up) || cteWrite(up)) {
 		return false
 	}
 	if dialect == "mssql" {
@@ -323,18 +373,48 @@ func sqlReadOnly(lexer, stmt string) bool {
 		}
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
-		return true
+		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
 	case "FROM": // ClickHouse: FROM t SELECT a
 		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
-		if hasAny(up[1:], "ANALYZE", "ANALYSE") {
-			return !hasWrite(ts[1:]) // EXPLAIN ANALYZE runs the statement; EXECUTE/CALL/DO count as writes
-		}
-		return true
+		return explainReads(ts[1:])
 	}
 	return false
+}
+
+// readVerbs start the statements that EXPLAIN ANALYZE, which runs them, and a CockroachDB CTE may hold and still read.
+var readVerbs = map[string]bool{"SELECT": true, "WITH": true, "VALUES": true, "TABLE": true, "SHOW": true, "FROM": true}
+
+// explainReads judges what follows EXPLAIN. Without ANALYZE nothing runs. An option in quotes can be ANALYZE as well:
+// EXPLAIN ("analyze") DELETE FROM t deletes.
+func explainReads(ts []tok) bool {
+	up := upper(ts)
+	runs, i := hasAny(up, "ANALYZE", "ANALYSE"), 0
+options:
+	for i < len(ts) {
+		switch {
+		case up[i] == "ANALYZE" || up[i] == "ANALYSE" || up[i] == "VERBOSE":
+			i++
+		case up[i] == "FORMAT" && i+2 < len(ts) && ts[i+1].s == "=":
+			i += 3
+		case ts[i].s == "(" && i+1 < len(ts) && ts[i+1].s != "(" && !readVerbs[up[i+1]]:
+			for ; i < len(ts) && ts[i].s != ")"; i++ {
+				runs = runs || ts[i].s == "\""
+			}
+			i++
+		default:
+			break options
+		}
+	}
+	if !runs {
+		return true
+	}
+	for i < len(ts) && ts[i].s == "(" {
+		i++
+	}
+	return i < len(ts) && readVerbs[up[i]] && !hasWrite(ts)
 }
 
 var tsqlWriteWords = map[string]bool{}
@@ -384,25 +464,60 @@ func tsqlWrite(up []string) bool {
 	return false
 }
 
-// bracketWrite finds CockroachDB's statement source, FROM [stmt], holding anything but a read:
+// bracketWrite finds CockroachDB's statement source, FROM [stmt] or TABLE [stmt], holding anything but a read:
 // SELECT * FROM [DELETE FROM t RETURNING *] deletes. PostgreSQL has no such syntax, so on it this never matches
-// (a [ after FROM, JOIN or a comma is a syntax error there).
+// (a [ after one of these words, a bracket or a comma is a syntax error there, save in ARRAY[[1], [2]]).
 func bracketWrite(ts []tok, up []string) bool {
 	for i := 1; i+1 < len(ts); i++ {
-		if ts[i].s != "[" || !(up[i-1] == "FROM" || up[i-1] == "JOIN" || ts[i-1].s == ",") {
+		if ts[i].s != "[" {
 			continue
 		}
 		switch up[i+1] {
 		case "SELECT", "SHOW", "VALUES", "TABLE", "WITH":
-			if !hasWrite(ts[i+1:]) {
-				continue
+			if hasWrite(ts[i+1:]) {
+				return true
 			}
+			continue
 		case "EXPLAIN":
-			if !hasAny(up[i+1:], "ANALYZE", "ANALYSE") {
-				continue
+			if hasAny(up[i+2:], "ANALYZE", "ANALYSE") || !explainReads(ts[i+2:]) {
+				return true
+			}
+			continue
+		case "INSERT", "UPDATE", "UPSERT", "DELETE": // never an index, whatever stands before the [
+			return true
+		}
+		switch up[i-1] {
+		case "FROM", "JOIN", "TABLE", "LATERAL", "ONLY", "USING", ",", "(":
+			return true
+		}
+	}
+	return false
+}
+
+// cteWrite finds a CTE that holds anything but a read: CockroachDB takes any statement there that answers with rows,
+// so WITH a AS (RESTORE ...) SELECT 1 restores. hasWrite knows the usual verbs; this refuses the ones it does not.
+func cteWrite(up []string) bool {
+	if up[0] != "WITH" {
+		return false
+	}
+	for depth, i := 0, 1; i < len(up); i++ {
+		switch w := up[i]; {
+		case w == "(":
+			depth++
+		case w == ")":
+			depth--
+		case depth > 0:
+		case readVerbs[w] && up[i-1] == ")": // the statement itself; elsewhere it is a name, WITH show AS (...)
+			return false
+		case w == "AS":
+			j := i + 1
+			for j < len(up) && (up[j] == "NOT" || up[j] == "MATERIALIZED" || up[j] == "(") {
+				j++
+			}
+			if j < len(up) && !readVerbs[up[j]] && up[j] != "EXPLAIN" {
+				return true
 			}
 		}
-		return true
 	}
 	return false
 }
@@ -448,9 +563,17 @@ type lexRules struct {
 	bracket   bool // [ident] quoting (SQLite, SQL Server)
 	nested    bool // /* /* */ */ nests (SQL Server; PostgreSQL has it through pg)
 	qquote    bool // q'[...]' alternative quoting (Oracle)
-	cr        bool // a carriage return ends a -- comment too (PostgreSQL, SQL Server)
+	cr        bool // a carriage return ends a line comment too (PostgreSQL, SQL Server, Cassandra, BigQuery). Where that is not known, readings tries both
 	tick      bool // ` is a character of operators, not a quote (PostgreSQL)
 	triple    bool // '''...''' and """...""" strings (BigQuery)
+}
+
+// lineEnd is the index of the end of the line comment at i.
+func lineEnd(s string, i int, r lexRules) int {
+	for i < len(s) && s[i] != '\n' && !(r.cr && s[i] == '\r') {
+		i++
+	}
+	return i
 }
 
 func rulesFor(dialect string) lexRules {
@@ -460,7 +583,7 @@ func rulesFor(dialect string) lexRules {
 	case "sqlite":
 		return lexRules{bracket: true}
 	case "cql":
-		return lexRules{dollar: true, slashes: true}
+		return lexRules{dollar: true, slashes: true, cr: true}
 	case "partiql", "elasticsearch":
 		return lexRules{}
 	case "athena", "influxsql": // Trino does not nest comments, DataFusion does
@@ -474,7 +597,7 @@ func rulesFor(dialect string) lexRules {
 	case "snowflake":
 		return lexRules{dollar: true, backslash: true, slashes: true}
 	case "bigquery":
-		return lexRules{backslash: true, hash: true, triple: true}
+		return lexRules{backslash: true, hash: true, triple: true, cr: true}
 	case "clickhouse":
 		return lexRules{backslash: true, hash: true, dollar: true}
 	}

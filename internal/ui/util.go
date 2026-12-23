@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -275,8 +276,10 @@ func writeFile(path, text string) error {
 }
 
 // writeAtomic fills a temp file next to path (mode 0600) and renames it over path, so a failed write
-// never destroys the previous file.
+// never destroys the previous file. A link stays one: the file it points to is written. A file that is replaced
+// keeps its mode.
 func writeAtomic(path string, fill func(io.Writer) error) error {
+	path = config.RealPath(path)
 	f, err := os.CreateTemp(filepath.Dir(path), ".manydb-*")
 	if err != nil {
 		var pe *os.PathError
@@ -286,6 +289,9 @@ func writeAtomic(path string, fill func(io.Writer) error) error {
 		return fmt.Errorf("cannot write to the folder %s: %w", filepath.Dir(path), err)
 	}
 	err = fill(f)
+	if st, serr := os.Stat(path); err == nil && serr == nil && st.Mode().IsRegular() {
+		err = f.Chmod(st.Mode().Perm())
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

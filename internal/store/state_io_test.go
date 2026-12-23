@@ -123,3 +123,12 @@ func TestConsole(t *testing.T) {
 		t.Fatal("not cleared")
 	}
 }
+
+// #403: letters that are not UTF-8 are not replaced behind the user's back.
+func TestImportSQLFileRefusesOtherEncodings(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "latin1.sql")
+	os.WriteFile(p, []byte("select 'caf\xe9'"), 0o600)
+	if q, err := ImportSQLFile(p); err == nil || !strings.Contains(err.Error(), "latin1.sql is not UTF-8 text") {
+		t.Fatalf("%+v %v", q, err)
+	}
+}
