@@ -541,6 +541,25 @@ func TestBigTablePaging(t *testing.T) {
 	if len(r.Rows) != 50 {
 		t.Errorf("filtered window: %d rows", len(r.Rows))
 	}
+	// a sort the server cannot do says so where the table has more pages, and only there
+	for _, c := range []struct {
+		q    db.RowQuery
+		want string
+	}{
+		{db.RowQuery{Limit: 100, Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Offset: 550, Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Sort: []db.Sort{{Column: "sk"}}}, "only with a filter id = …: only the rows of this page"},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "sk"}}}, ""},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "id"}}}, ""},
+		{db.RowQuery{Limit: 1000, Sort: []db.Sort{{Column: "pad"}}}, ""},
+		{db.RowQuery{Limit: 100}, ""},
+	} {
+		c.q.ObjRef = ref(name)
+		if got := rows(t, s, c.q).PageSort; c.want == "" && got != "" || !strings.Contains(got, c.want) {
+			t.Errorf("sort %v, offset %d, filters %v: note %q, want %q", c.q.Sort, c.q.Offset, c.q.Filters.Filters, got, c.want)
+		}
+	}
 	// exec without a limit follows NextToken to the end
 	if res := exec(t, s, `SELECT id, sk FROM `+quote(name)); len(res.Rows) != 600 {
 		t.Errorf("select all: %d rows", len(res.Rows))
@@ -1019,6 +1038,22 @@ func TestUpdateKeepsTheTypeOfTheItem(t *testing.T) {
 		}
 	}
 	apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "num"}}, Set: []db.KeyVal{{Col: "v", Val: "abc"}}}) // a mixed attribute may change its type
+}
+
+// The item holds a list and another one a string: a typing mistake must not store the list as a string.
+func TestTypoInAListOfAMixedAttribute(t *testing.T) {
+	s := open(t)
+	tb := tempTable(t, s, false)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'list', 'v': ['a', 'b']}`)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'text', 'v': 'a'}`)
+	rows(t, s, db.RowQuery{ObjRef: ref(tb)})
+	c := db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "list"}}, Set: []db.KeyVal{{Col: "v", Val: `["a", "c"`}}}
+	if st, err := s.Plan([]db.Change{c}); err == nil || !strings.Contains(err.Error(), "attribute v: not valid JSON: ") {
+		t.Errorf("planned %v, %v", st, err)
+	}
+	c.Set[0].Val = `["a", "c"]`
+	apply(t, s, c)
+	eq(t, "v", col(rows(t, s, db.RowQuery{ObjRef: ref(tb), Filters: flt("id", "=", "list")}), "v"), `["a","c"]`)
 }
 
 // A policy may allow Scan and PartiQL but not GetItem.

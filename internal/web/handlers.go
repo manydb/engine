@@ -181,8 +181,11 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 
 // listChanged makes what is stored per connection, and the open sessions, follow a saved change of the list.
 func (s *Server) listChanged(before, after []config.Connection) error {
-	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats()}.ListChanged(before, after)
+	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats(), Config: s.configPath(), Data: config.DataDir()}.ListChanged(before, after)
 	if from, to := store.Renamed(before, after); to != "" {
+		if r, _ := s.schedules(); r != nil {
+			r.Renamed(from, to)
+		}
 		s.mu.Lock()
 		for _, ss := range s.sessions {
 			if ss.name() == from {
@@ -525,6 +528,7 @@ type resultJSON struct {
 	Truncated  bool        `json:"truncated"`
 	Editable   bool        `json:"editable"`
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
+	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 }
 
@@ -601,6 +605,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
 	}
+	out.PageSort = res.PageSort
 	if cerr != nil { // "no primary key" and "the column details failed" must not look the same
 		out.Message = "column details could not be read (" + cerr.Error() + "), so rows cannot be edited here"
 	}
@@ -1092,10 +1097,15 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		ss.mu.Unlock()
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "a change is still being sent; wait for it to finish"}
 	}
-	ss.applying = true
+	// a commit must never be cut off half way by a client disconnect: detach from the request's cancellation, but bound it
+	// so a lock wait cannot wedge the session forever. Only applyCancel and closing the session stop it.
+	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), applyTimeout)
+	defer acancel()
+	run := &applyRun{plan: req.PlanID, cancel: acancel}
+	ss.applying, ss.apply = true, run
 	delete(ss.plans, req.PlanID)
 	ss.mu.Unlock()
-	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
+	defer func() { ss.mu.Lock(); ss.applying, ss.apply = false, nil; ss.mu.Unlock() }()
 	stmts := p.stmts
 	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
 	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
@@ -1112,11 +1122,9 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 
-	start := time.Now()
-	// a commit must never be cut off half way by a client disconnect: detach from the request's
-	// cancellation, but bound it so a lock wait cannot wedge the session forever
-	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), applyTimeout)
-	defer acancel()
+	ss.mu.Lock()
+	run.atomic = ss.atomic(sess) && db.Atomic(sess, stmts)
+	ss.mu.Unlock()
 	go func() { // closing the session cancels the commit (the driver rolls it back) before the pool goes away under it
 		select {
 		case <-ss.stop:
@@ -1126,8 +1134,13 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	}()
 	// like the terminal: a tab's own connection counts as inside a transaction unless its driver can say that none is open
 	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
-	start = time.Now()
-	if err := sess.Apply(actx, stmts); err != nil {
+	start := time.Now()
+	err = sess.Apply(actx, stmts)
+	ss.mu.Lock()
+	ss.apply = nil // nothing is left to stop
+	stopped := run.stopped
+	ss.mu.Unlock()
+	if err != nil {
 		saved := db.SavedChanges(stmts, err)
 		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
@@ -1147,7 +1160,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		} else if !partial { // rolled back as a whole: the same plan can be sent again
 			restore()
 		}
-		extra := map[string]any{"partial": partial, "unknown": unknown}
+		extra := map[string]any{"partial": partial, "unknown": unknown, "cancelled": stopped}
 		if saved != nil { // the browser takes their marks off: sent again they would be stored twice
 			var at []int
 			for i, ok := range saved {
@@ -1163,7 +1176,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
 	}
 	dur := time.Since(start)
-	rows.After(actx, sess)
+	rows.After(context.WithoutCancel(actx), sess) // a cancel that came too late must not cost the record
 	orig, commit := rows.String(), ""
 	if orig != "" {
 		commit = randID(6)
@@ -1185,6 +1198,38 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 }
 
 const applyTimeout = 5 * time.Minute
+
+// applyRun is the plan that apply is sending (guarded by session.mu).
+type applyRun struct {
+	plan    string
+	cancel  context.CancelFunc
+	atomic  bool // a cancel leaves nothing behind
+	stopped bool // the user cancelled it
+}
+
+// applyCancel stops the plan that is being sent, like the terminal's cancelSend: a batch that is not atomic is cut off half way,
+// so that has to be confirmed. What became of the change is the answer of /apply, not this one: it may go through all the same.
+func (s *Server) applyCancel(ss *session, r *http.Request) (any, error) {
+	var req struct {
+		PlanID    string
+		Confirmed bool
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	run := ss.apply
+	if run == nil || run.plan != req.PlanID {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: "the change had already been sent"}
+	}
+	if !run.atomic && !req.Confirmed {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: "What the server has already done of it stays.", Extra: map[string]any{"partial": true}}
+	}
+	run.stopped = true
+	run.cancel()
+	return nil, nil
+}
 
 func atoi(s string, def int) int {
 	if n, err := strconv.Atoi(s); err == nil {
