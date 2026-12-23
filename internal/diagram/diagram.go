@@ -92,7 +92,7 @@ func Cluster(tables []Table) map[string]int {
 		k := key(t.Ref.Schema, t.Ref.Name)
 		find(k)
 		for _, fk := range t.FKs {
-			parent[find(k)] = find(key(fk.RefSchema, fk.RefTable))
+			parent[find(k)] = find(refKey(t, fk))
 		}
 	}
 	ids, out := map[string]int{}, map[string]int{}
@@ -105,6 +105,14 @@ func Cluster(tables []Table) map[string]int {
 		out[k] = ids[r]
 	}
 	return out
+}
+
+// refKey is the table a foreign key points at; an engine that names no schema means the table's own.
+func refKey(t Table, fk db.ForeignKey) string {
+	if fk.RefSchema == "" {
+		return key(t.Ref.Schema, fk.RefTable)
+	}
+	return key(fk.RefSchema, fk.RefTable)
 }
 
 // Detail is how much of a table a box shows: the terminal's zoom (a terminal cannot scale text, so zooming out
@@ -124,7 +132,11 @@ func box(t Table, detail Detail) []string {
 		for _, c := range fk.Columns {
 			fkCols[c] = true
 		}
-		refs = append(refs, "-> "+fk.RefTable+" ("+strings.Join(fk.Columns, ",")+")")
+		to := fk.RefTable
+		if fk.RefSchema != "" && fk.RefSchema != t.Ref.Schema { // not the table of that name in this diagram
+			to = fk.RefSchema + "." + to
+		}
+		refs = append(refs, "-> "+to+" ("+strings.Join(fk.Columns, ",")+")")
 	}
 	body := []string{t.Ref.Name}
 	for _, c := range t.Columns {
@@ -195,7 +207,7 @@ func Canvas(tables []Table, width int, sortBy, filter string, detail Detail, dot
 		for _, t := range tables {
 			k := key(t.Ref.Schema, t.Ref.Name)
 			for _, fk := range t.FKs {
-				r := key(fk.RefSchema, fk.RefTable)
+				r := refKey(t, fk)
 				if hit[k] {
 					near[r] = true
 				}
