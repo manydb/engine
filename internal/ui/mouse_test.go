@@ -266,3 +266,83 @@ func TestMouseClicksFocusSplitPanes(t *testing.T) {
 		t.Errorf("right click on the other pane's tab: pane %d menu %v", w.panes.pane, got)
 	}
 }
+
+// TestDoubleClickInTheSidebar: the first click on the highlighted table opened it, which put it into "Recent" and moved
+// the list by a row or two, and the second click then chose the table that had come under the pointer.
+func TestDoubleClickInTheSidebar(t *testing.T) {
+	h := newHarness(t, nil)
+	names := sevenTables(h.fake)
+	h.press("enter")
+	h.want("golf")
+	w := h.a.ws()
+	click := func(b tea.MouseButton, x, y int) {
+		_, cmd := h.a.Update(tea.MouseClickMsg{X: x, Y: y, Button: b})
+		h.pump(cmd)
+		h.screen()
+	}
+	row := func(name string) (int, int) { // its last row: the one in the full list
+		t.Helper()
+		h.screen()
+		for i := len(w.sb.rows()) - 1; i >= 0; i-- {
+			if r := w.sb.rows()[i]; r.kind == sbObject && r.obj.Name == name {
+				return 4, 1 + 1 + 2 + i - w.sb.top
+			}
+		}
+		t.Fatalf("%s is not in the sidebar", name)
+		return 0, 0
+	}
+	later := func() { h.a.term.mouse.lastAt = time.Time{} } // the next click is not the second one of a double click
+	opened := func(when, name string) {
+		t.Helper()
+		if tab, ok := w.tab().(*tableTab); !ok || tab.ref.Name != name {
+			t.Fatalf("%s: %s is not open", when, name)
+		}
+		if r, ok := w.sb.current(); !ok || r.obj.Name != name || w.focusSB {
+			t.Fatalf("%s: %s is open, the sidebar's cursor is on %q, the keyboard in the sidebar: %v", when, name, r.obj.Name, w.focusSB)
+		}
+	}
+	for i, name := range names { // the first one is highlighted after connecting
+		x, y := row(name)
+		if i%2 == 1 { // highlighted by an earlier click; the others by the double click itself
+			click(tea.MouseLeft, x, y)
+			later()
+		}
+		click(tea.MouseLeft, x, y)
+		click(tea.MouseLeft, x, y)
+		opened("double click", name)
+		click(tea.MouseLeft, x, y) // a third click in a row
+		opened("triple click", name)
+		later()
+	}
+	// two slow clicks: select, open
+	x, y := row("bravo")
+	click(tea.MouseLeft, x, y)
+	if r, _ := w.sb.current(); r.obj.Name != "bravo" || !w.focusSB {
+		t.Fatalf("one click selects: %q, focus %v", r.obj.Name, w.focusSB)
+	}
+	later()
+	click(tea.MouseLeft, x, y)
+	opened("second slow click", "bravo")
+	later()
+	// while a search is typed the first click only ends the typing
+	h.press("ctrl+h", "/")
+	h.typeText("echo")
+	x, y = row("echo")
+	click(tea.MouseLeft, x, y)
+	click(tea.MouseLeft, x, y)
+	opened("double click while searching", "echo")
+	later()
+	h.press("ctrl+h", "esc")
+	// a right click takes the keyboard from the console too, on the highlighted row and on another one
+	for _, name := range []string{"echo", "delta"} {
+		w.showConsole, w.focusSB, w.focusConsole = true, false, true
+		x, y = row(name)
+		click(tea.MouseRight, x, y)
+		h.pickLabel("Rename")
+		h.wantDialog("Rename " + name)
+		h.press("esc")
+		if !w.focusSB || w.focusConsole {
+			t.Fatalf("right click on %s: sidebar %v, console %v", name, w.focusSB, w.focusConsole)
+		}
+	}
+}
