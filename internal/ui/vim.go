@@ -59,6 +59,7 @@ func (e *Editor) vimEsc() {
 // vimSel is the visual selection as a half-open range: 'v' includes the character under the cursor,
 // 'V' covers whole lines.
 func (e *Editor) vimSel() (pos, pos, bool) {
+	e.vim.va = e.inText(e.vim.va)
 	a, b := e.vim.va, e.cur
 	if b.row < a.row || b.row == a.row && b.col < a.col {
 		a, b = b, a
@@ -381,7 +382,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 			e.vimOp(ch, a, b, v.vmode == 'V' || ch == ">" || ch == "<")
 			e.vimFinish()
 		case "o":
-			v.va, e.cur = e.cur, v.va
+			v.va, e.cur = e.cur, e.inText(v.va)
 			e.anchor = &v.va
 		case ":":
 			e.vimLeaveVisual()

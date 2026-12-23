@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -302,5 +303,44 @@ func TestGridColumnsOfWideText(t *testing.T) {
 	g.GoCol(2, false)
 	if got := g.CopyCells(FmtPlain, "t"); strings.TrimSpace(got) != "عَرَبِي" {
 		t.Errorf("copied %q", got)
+	}
+}
+
+// Random edits with every kind of character: nothing panics, the text stays valid, the cursor stays on a character.
+func TestEditorSurvivesAnyText(t *testing.T) {
+	th := NewTheme(configTheme())
+	rnd := rand.New(rand.NewSource(2))
+	keys := []string{"left", "right", "up", "down", "home", "end", "backspace", "delete", "enter", "shift+left", "shift+right", "shift+down", "alt+left", "alt+right", "ctrl+w", "ctrl+z", "ctrl+y", "tab", "shift+tab", "pgup", "pgdown"}
+	vim := []string{"h", "l", "j", "k", "w", "b", "e", "x", "d", "y", "p", "v", "V", "$", "0", "G", "i", "a", "o", "u", "esc", "D"}
+	for run := range 60 {
+		e := NewEditor("postgres", EditorOpts{Wrap: run%2 == 0, CloseBraces: run%3 == 0, Highlight: true})
+		if run%4 == 1 {
+			e.extra("vim_mode")
+		}
+		for step := range 250 {
+			switch rnd.Intn(4) {
+			case 0:
+				e.Handle(tea.PasteMsg{Content: chars[rnd.Intn(len(chars))] + []string{"", "\r\n", "\n", "\t"}[rnd.Intn(4)] + chars[rnd.Intn(len(chars))]})
+			case 1:
+				if e.vim.on {
+					e.Handle(press1(vim[rnd.Intn(len(vim))]))
+					break
+				}
+				e.Handle(tea.KeyPressMsg{Text: chars[rnd.Intn(len(chars))], Code: tea.KeyExtended})
+			case 2:
+				e.ClickAt(rnd.Intn(50), rnd.Intn(8))
+			default:
+				e.Handle(press1(keys[rnd.Intn(len(keys))]))
+			}
+			e.W, e.H = 8+rnd.Intn(40), 1+rnd.Intn(8)
+			for i, l := range strings.Split(e.View(th, true), "\n") {
+				if width(l) != e.W {
+					t.Fatalf("run %d step %d: line %d is %d cells wide, not %d: %q", run, step, i, width(l), e.W, ansi.Strip(l))
+				}
+			}
+			if !utf8.ValidString(e.Text()) || e.cur.row >= len(e.lines) || e.cur.col > runeLen(e.lines[e.cur.row]) {
+				t.Fatalf("run %d step %d: cursor %v in %q", run, step, e.cur, e.Text())
+			}
+		}
 	}
 }

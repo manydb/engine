@@ -62,3 +62,21 @@ func TestVimNormalModeIgnoresEditingKeys(t *testing.T) {
 		}
 	}
 }
+
+// Undo in visual mode can take away the line the selection began on.
+func TestVimUndoInVisualMode(t *testing.T) {
+	e := NewEditor("postgres", EditorOpts{})
+	e.W, e.H = 40, 5
+	e.Handle(tea.PasteMsg{Content: "a"})
+	e.Handle(tea.PasteMsg{Content: "\nselect 1\nselect 2"})
+	e.extra("vim_mode")
+	for _, k := range []string{"v", "k", "ctrl+z"} {
+		e.Handle(keyMsg(k))
+	}
+	e.View(NewTheme(configTheme()), true)
+	e.Handle(keyMsg("o"))
+	e.Handle(keyMsg("y"))
+	if e.Text() != "a" || e.cur.row != 0 {
+		t.Errorf("text %q, cursor %v", e.Text(), e.cur)
+	}
+}

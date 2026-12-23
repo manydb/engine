@@ -193,3 +193,10 @@ func (e *Editor) rowInWrap() int {
 	}
 	return len(rs) - 1
 }
+
+// inText is p, or the nearest place in the text when an edit (an undo in visual mode) left it outside.
+func (e *Editor) inText(p pos) pos {
+	p.row = clamp(p.row, 0, len(e.lines)-1)
+	p.col = snap(e.runes(p.row), p.col)
+	return p
+}
