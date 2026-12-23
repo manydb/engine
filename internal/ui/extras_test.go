@@ -153,7 +153,10 @@ func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
 	})
 	// the harness swaps in its own Connect after NewApp; guard it the way NewApp guards the real one
 	h.a.d.Connect = GuardConnect(h.a.d.Connect, true, path, "tui")
+	quick := h.wait
+	h.wait = 2 * time.Second // the guarded connect opens the audit log first: with the race detector on a busy machine that outlasts the harness's idle window
 	h.press("enter")
+	h.wait = quick
 	if h.a.ws() == nil {
 		t.Fatalf("no workspace:\n%s", h.screen())
 	}
