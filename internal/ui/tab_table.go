@@ -67,6 +67,7 @@ type tableTab struct {
 	find        FindSpec
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
+	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
 	pkDesc      bool
@@ -506,7 +507,14 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.offset = t.pageBefore()
 			return t.load()
 		}
+		var keep []pendingRow
+		if t.carry {
+			keep = t.grid.pendingRows()
+		}
 		t.fill(m.res)
+		if t.carry = false; t.grid.putBack(keep) > 0 {
+			return t.ws.a.say("The table was reloaded: pending changes to rows that moved or are gone were dropped")
+		}
 		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
@@ -673,7 +681,10 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	if !t.grid.HasPending() {
 		return then()
 	}
-	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: then})
+	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		t.carry = false
+		return then()
+	}})
 	return nil
 }
 
@@ -1221,6 +1232,11 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 	}
 	send := func() tea.Cmd {
 		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+			if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
+				t.grid.Saved(saved)
+				t.committing, t.carry = true, true
+				return t.load()
+			}
 			if err != nil || t.closed {
 				return nil
 			}

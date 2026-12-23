@@ -1,0 +1,92 @@
+package ui
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	"manydb/internal/db"
+)
+
+// A commit that broke off half way on an engine without transactions: what it saved is not pending any more, and the next
+// commit sends only the rest. A new row that was sent again was stored twice.
+func TestPartlySavedCommitKeepsOnlyTheRest(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	g := tab.grid
+	g.row, g.col = 0, 1
+	g.DeleteRows()
+	g.row = 1
+	g.SetCell("edited")
+	kept := db.FormatValue(g.Rows[1].Orig[0])
+	add := func(name string) {
+		g.row = len(g.Rows) - 1
+		g.AddRow()
+		g.SetCell(name)
+	}
+	add("NEW")
+	add("BAD")
+	all := len(g.Changes(tab.ref))
+	if all != 4 {
+		t.Fatalf("%d changes", all)
+	}
+	h.fake.failApply = db.PartlyApplied(errors.New("E11000 duplicate key"), []int{0, 2}) // the delete and the first new row
+	h.fake.rows = slices.Delete(slices.Clone(h.fake.rows), 0, 1)
+	h.fake.rows = append([][]any{append([]any{int64(500), "NEW"}, make([]any, len(h.fake.rows[0])-2)...)}, h.fake.rows...) // it pushes the others down
+	h.run("commit")
+	h.want("2 of 4 changes saved, 2 still pending")
+	h.want("E11000")
+	h.press("esc")
+	left := g.Changes(tab.ref)
+	if len(left) != 2 || left[0].Kind != db.Update || db.FormatValue(left[0].Key[0].Val) != kept || left[0].Set[0].Val != "edited" || left[1].Kind != db.Insert ||
+		!slices.ContainsFunc(left[1].Set, func(kv db.KeyVal) bool { return kv.Val == "BAD" }) {
+		t.Fatalf("still pending: %+v", left)
+	}
+	if g.Undo() {
+		t.Error("undo brings back marks of saved changes")
+	}
+	h.fake.failApply = nil
+	h.run("commit")
+	if n := len(h.fake.applied); n != 1 || len(h.fake.applied[0]) != 2 || g.HasPending() {
+		t.Errorf("the second commit: %+v", h.fake.applied)
+	}
+}
+
+// Rolled back as a whole, nothing is saved and everything stays.
+func TestFailedCommitOfATransactionKeepsAll(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	tab.grid.row, tab.grid.col = 0, 1
+	tab.grid.SetCell("a")
+	tab.grid.row = 1
+	tab.grid.SetCell("b")
+	h.fake.failApply = errors.New("statement 2: refused")
+	h.run("commit")
+	h.want("nothing was committed")
+	if n := tab.grid.PendingRows(); n != 2 {
+		t.Errorf("%d rows pending", n)
+	}
+}
+
+// Pending edits that a reload has no row for are counted, not put on another row.
+func TestPutBackFindsRowsByKey(t *testing.T) {
+	g := &Grid{Editable: true}
+	cols := []gridCol{{Name: "id", PK: true}, {Name: "name"}}
+	g.SetData(cols, [][]any{{int64(1), "a"}, {int64(2), "b"}, {int64(3), "c"}})
+	g.row, g.col = 1, 1
+	g.SetCell("B")
+	g.row = 2
+	g.SetCell("C")
+	keep := g.pendingRows()
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "extra"}, {Name: "name"}}, [][]any{{int64(2), nil, "b2"}, {int64(9), nil, "z"}})
+	if lost := g.putBack(keep); lost != 1 {
+		t.Errorf("%d lost", lost)
+	}
+	if ch := g.Changes(db.ObjRef{Name: "t"}); len(ch) != 1 || ch[0].Key[0].Val != int64(2) || ch[0].Set[0] != (db.KeyVal{Col: "name", Val: "B"}) {
+		t.Errorf("%+v", ch)
+	}
+}

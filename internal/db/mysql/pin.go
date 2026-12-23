@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
 )
@@ -149,7 +151,12 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			if i > 0 && errors.Is(err, db.ErrRowGone) {
 				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
 			}
-			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			var me *gomysql.MySQLError
+			failed := fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			if s.InTx() && errors.As(err, &me) && me.Number == 1213 || !errors.Is(err, db.ErrRowGone) && !answered(err) { // a deadlock or a lost connection takes the open transaction with it
+				return failed
+			}
+			return db.StoppedAt(i, failed)
 		}
 	}
 	s.mu.Lock()

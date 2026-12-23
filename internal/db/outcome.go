@@ -32,6 +32,68 @@ func OutcomeUnknown(err error) bool {
 	return errors.As(err, &u)
 }
 
+// partlyApplied is the error of a commit that broke off on an engine that takes nothing back: the statements done, by their
+// place in the commit, are saved.
+type partlyApplied struct {
+	err  error
+	done []int
+}
+
+func (e *partlyApplied) Error() string { return e.err.Error() }
+
+func (e *partlyApplied) Unwrap() error { return e.err }
+
+// PartlyApplied marks err, the error of a commit, as leaving the statements done saved.
+func PartlyApplied(err error, done []int) error {
+	if err == nil || len(done) == 0 {
+		return err
+	}
+	return &partlyApplied{err, done}
+}
+
+// StoppedAt is PartlyApplied for a commit whose statements ran in order up to stmts[i].
+func StoppedAt(i int, err error) error {
+	done := make([]int, i)
+	for j := range done {
+		done[j] = j
+	}
+	return PartlyApplied(err, done)
+}
+
+// SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
+// nil: none is, or it is not known. A change is saved when all of its statements are.
+func SavedChanges(stmts []Statement, err error) []bool {
+	var p *partlyApplied
+	if !errors.As(err, &p) {
+		return nil
+	}
+	done := map[int]bool{}
+	for _, i := range p.done {
+		done[i] = true
+	}
+	n := 0
+	for _, st := range stmts {
+		if st.Change == 0 {
+			return nil
+		}
+		n = max(n, st.Change)
+	}
+	saved, some := make([]bool, n), false
+	for i := range saved {
+		saved[i] = true
+	}
+	for i, st := range stmts {
+		saved[st.Change-1] = saved[st.Change-1] && done[i]
+	}
+	for _, s := range saved {
+		some = some || s
+	}
+	if !some {
+		return nil
+	}
+	return saved
+}
+
 // CommitError is the error of a COMMIT. answered says whether an error is the server's own refusal, which rolls back (a
 // deferred constraint); any other error leaves the outcome unknown. nil = the engine runs in this process and always answers.
 func CommitError(err error, answered func(error) bool) error {

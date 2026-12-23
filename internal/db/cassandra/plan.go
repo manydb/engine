@@ -362,7 +362,7 @@ func (b *stmt) where(types map[string]gocql.TypeInfo, key []db.KeyVal) error {
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
 	roles := map[db.ObjRef]map[string]string{} // table -> column -> Columns' Extra, read for the tables of updates
-	for _, c := range changes {
+	for i, c := range changes {
 		if c.Kind == db.Update { // Key is the primary key, and Cassandra cannot SET a key column
 			for _, kv := range c.Set {
 				for _, k := range c.Key {
@@ -469,7 +469,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		default:
 			return nil, fmt.Errorf("unknown change kind %d", c.Kind)
 		}
-		out = append(out, b.statement())
+		st := b.statement()
+		st.Change = i + 1
+		out = append(out, st)
 	}
 	return out, nil
 }
@@ -528,8 +530,8 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 func (s *session) oneByOne(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		if err := s.query(st.Text, st.Args...).ExecContext(ctx); err != nil {
-			return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: Cassandra cannot roll back)",
-				i+1, st.Shown(), err, i, len(stmts))
+			return db.StoppedAt(i, fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: Cassandra cannot roll back)",
+				i+1, st.Shown(), err, i, len(stmts)))
 		}
 	}
 	return nil

@@ -11,11 +11,12 @@ import (
 // Text uses placeholders; Display inlines literals for Preview, history and the console.
 func PlanSQL(d Dialect, changes []Change) ([]Statement, error) {
 	var out []Statement
-	for _, c := range changes {
+	for i, c := range changes {
 		st, err := planOne(d, c)
 		if err != nil {
 			return nil, err
 		}
+		st.Change = i + 1
 		out = append(out, st)
 	}
 	return out, nil

@@ -386,7 +386,11 @@ func TestEditsAreConditional(t *testing.T) {
 	if f.lastBulk != want {
 		t.Errorf("\n got %s\nwant %s", f.lastBulk, want)
 	}
-	err := s.Apply(ctx, plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")}))
+	st = plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")})
+	err := s.Apply(ctx, st)
+	if saved := db.SavedChanges(st, err); !slices.Equal(saved, []bool{false, true}) { // a bulk request goes on after a failure
+		t.Errorf("saved %v", saved)
+	}
 	if err == nil || !strings.Contains(err.Error(), "document 4 was changed or deleted since it was read") || !strings.Contains(err.Error(), "1 of 2 statements were already applied") {
 		t.Errorf("%v", err)
 	}

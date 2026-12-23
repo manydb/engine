@@ -726,7 +726,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return fmt.Errorf("nothing was sent: %w: %s", db.ErrRowGone, st.Shown())
 		}
 	}
-	for _, st := range stmts {
+	for i, st := range stmts {
 		if !rowMutation.MatchString(st.Text) { // DDL may change the columns Plan matches rows on
 			s.forgetRowCols()
 		}
@@ -742,7 +742,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			err = stopped(ctx, err)
 		}
 		if err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), err)
+			return db.StoppedAt(i, fmt.Errorf("%s: %w", st.Shown(), err))
 		}
 	}
 	return nil

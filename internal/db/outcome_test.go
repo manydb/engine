@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -94,5 +96,41 @@ func TestCancelNote(t *testing.T) {
 		if got := CancelNote(c.dialect, c.stmt, c.inTx, c.err); (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%+v: %q", c, got)
 		}
+	}
+}
+
+func TestSavedChanges(t *testing.T) {
+	stmts := func(changes ...int) (out []Statement) {
+		for _, c := range changes {
+			out = append(out, Statement{Change: c})
+		}
+		return out
+	}
+	broke := errors.New("duplicate key")
+	for name, c := range map[string]struct {
+		stmts []Statement
+		err   error
+		want  []bool
+	}{
+		"in order":                {stmts(1, 2, 3), StoppedAt(1, broke), []bool{true, false, false}},
+		"wrapped":                 {stmts(1, 2), fmt.Errorf("apply: %w", Unconfirmed(StoppedAt(1, broke))), []bool{true, false}},
+		"any of a bulk request":   {stmts(1, 2, 3), PartlyApplied(broke, []int{0, 2}), []bool{true, false, true}},
+		"half of a change":        {stmts(1, 2, 2), PartlyApplied(broke, []int{0, 1}), []bool{true, false}},
+		"first one failed":        {stmts(1, 2), StoppedAt(0, broke), nil},
+		"only half of the first":  {stmts(1, 1), StoppedAt(1, broke), nil},
+		"rolled back as a whole":  {stmts(1, 2), broke, nil},
+		"statements of no change": {stmts(1, 0), StoppedAt(1, broke), nil},
+		"saved":                   {stmts(1), nil, nil},
+	} {
+		if got := SavedChanges(c.stmts, c.err); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+		if c.err != nil && !errors.Is(c.err, broke) {
+			t.Errorf("%s: the cause is lost", name)
+		}
+	}
+	st, err := PlanSQL(PG, []Change{{Kind: Delete, ObjRef: ObjRef{Name: "t"}, Key: []KeyVal{{Col: "id", Val: 1}}}, {Kind: Insert, ObjRef: ObjRef{Name: "t"}, Set: []KeyVal{{Col: "id", Val: 2}}}})
+	if err != nil || st[0].Change != 1 || st[1].Change != 2 {
+		t.Errorf("planned statements name their change: %+v %v", st, err)
 	}
 }

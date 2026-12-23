@@ -173,9 +173,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
 	// Removing a list element moves the ones after it, so every removal waits until the other changes, which name their
 	// element by its index, are done.
-	var removals [][]string
+	var removals []db.Statement
 	gone := map[[2]string]bool{} // key and field or member removed by an earlier change of this plan
-	for _, c := range changes {
+	for n, c := range changes {
 		key := realKey(c.Name)
 		typ, err := lk.typ(key)
 		if err != nil {
@@ -384,7 +384,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					}
 					marker := "__manydb_deleted_" + hex.EncodeToString(b) + "__"
 					add("LSET", key, idx, marker)
-					removals = append(removals, []string{"LREM", key, "1", marker})
+					removals = append(removals, db.Statement{Text: formatCommand("LREM", key, "1", marker), Change: n + 1})
 				default:
 					idx, err := atIndex()
 					if err != nil {
@@ -506,13 +506,10 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		for _, a := range cmds {
-			out = append(out, db.Statement{Text: formatCommand(a...), Check: check})
+			out = append(out, db.Statement{Text: formatCommand(a...), Check: check, Change: n + 1})
 		}
 	}
-	for _, a := range removals {
-		out = append(out, db.Statement{Text: formatCommand(a...)})
-	}
-	return out, nil
+	return append(out, removals...), nil
 }
 
 func truthy(s string) bool {
@@ -632,17 +629,18 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return db.Unconfirmed(err)
 		}
 		var done, failed []string
+		var applied []int
 		for i, c := range cmds {
 			if e := c.Err(); e != nil && !errors.Is(e, goredis.Nil) {
 				failed = append(failed, fmt.Sprintf("statement %d (%s): %v", i+1, stmts[i].Text, e))
 			} else {
-				done = append(done, strconv.Itoa(i+1))
+				done, applied = append(done, strconv.Itoa(i+1)), append(applied, i)
 			}
 		}
 		if len(done) == 0 {
 			return fmt.Errorf("%w; nothing was applied", err)
 		}
-		return fmt.Errorf("%s; statements %s were applied and cannot be rolled back", strings.Join(failed, "; "), strings.Join(done, ", "))
+		return db.PartlyApplied(fmt.Errorf("%s; statements %s were applied and cannot be rolled back", strings.Join(failed, "; "), strings.Join(done, ", ")), applied)
 	}, keys...)
 	if err != nil {
 		return fmt.Errorf("apply: %w", err)
