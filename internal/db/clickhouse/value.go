@@ -45,6 +45,9 @@ func normalize(v any, typ string) any {
 		}
 		return x.String()
 	case time.Time:
+		if isDate(baseType(typ)) {
+			return db.Day(x)
+		}
 		return x
 	case fmt.Stringer: // UUID, IPv4/IPv6
 		return x.String()
@@ -149,6 +152,8 @@ func baseType(typ string) string {
 	}
 }
 
+func isDate(t string) bool { return t == "Date" || t == "Date32" }
+
 func isContainer(t string) bool {
 	for _, p := range []string{"Array(", "Map(", "Tuple(", "Nested(", "Point", "Ring", "LineString", "MultiLineString", "Polygon", "MultiPolygon"} {
 		if strings.HasPrefix(t, p) {
@@ -168,7 +173,7 @@ func keyValue(col, typ string, v any) any {
 		switch {
 		case strings.HasPrefix(t, "DateTime64"):
 			return x.Format("2006-01-02 15:04:05.999999999") // the wall clock of the column's zone, as the server reads it
-		case strings.HasPrefix(t, "Date32"):
+		case isDate(t):
 			return x.Format(time.DateOnly)
 		}
 	case float64:
@@ -202,6 +207,9 @@ func keyValue(col, typ string, v any) any {
 // cellValue turns JSON typed into an array, map or unnamed tuple cell, which is how the grid shows it, into ClickHouse's
 // spelling; the server reads '...' strings only. Anything else is left for the server to judge.
 func cellValue(typ string, v any) any {
+	if d, ok := v.(time.Time); ok && isDate(baseType(typ)) { // the client would send a time of the zone that db.Day names
+		return d.Format(time.DateOnly)
+	}
 	s, ok := v.(string)
 	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {
 		return v
