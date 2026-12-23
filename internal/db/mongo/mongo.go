@@ -531,10 +531,16 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
 		for i, so := range q.Sort {
-			sort[i] = bson.E{Key: so.Column, Value: 1}
+			sort[i] = bson.E{Key: so.Column, Value: int32(1)}
 			if so.Desc {
-				sort[i].Value = -1
+				sort[i].Value = int32(-1)
 			}
+		}
+		// Rows with equal values have no fixed order, so pages could repeat some and never show others: _id decides.
+		// Not when an index can give the order: it is stable, and with _id added the server would read and sort every
+		// document that matches for each page.
+		if _, has := lookup(sort, "_id"); !has && !sortedByIndex(s.indexSpecs(ctx, q.Name, ci), sort) {
+			sort = append(sort, bson.E{Key: "_id", Value: int32(1)})
 		}
 		opts.SetSort(sort)
 	}
@@ -547,6 +553,62 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
+func (s *session) indexSpecs(ctx context.Context, coll string, ci *colInfo) []bson.D {
+	s.mu.Lock()
+	specs, known := ci.indexes, ci.indexed
+	s.mu.Unlock()
+	if known {
+		return specs
+	}
+	specs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
+	if err != nil { // a view, or not allowed: sort by _id too
+		specs = nil
+	}
+	s.mu.Lock()
+	ci.indexes, ci.indexed = specs, err == nil || ctx.Err() == nil
+	s.mu.Unlock()
+	return specs
+}
+
+// forgetIndexes: a statement of the editor may have created or dropped one.
+func (s *session) forgetIndexes() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ci := range s.cache {
+		ci.indexes, ci.indexed = nil, false
+	}
+}
+
+// sortedByIndex reports whether an index over the whole collection starts with the sort's fields, in its order or the reverse.
+func sortedByIndex(specs []bson.D, sort bson.D) bool {
+	for _, d := range specs {
+		k, _ := lookup(d, "key")
+		key, _ := k.(bson.D)
+		_, partial := lookup(d, "partialFilterExpression")
+		sparse, _ := lookup(d, "sparse")
+		hidden, _ := lookup(d, "hidden")
+		_, collation := lookup(d, "collation")
+		if len(key) < len(sort) || partial || sparse == true || hidden == true || collation {
+			continue
+		}
+		dir := int64(0)
+		ok := true
+		for i, e := range sort {
+			dv := toInt(e.Value) * toInt(key[i].Value) // 0 for "text", "hashed", ...
+			if key[i].Key != e.Key || dv == 0 || i > 0 && dv != dir {
+				ok = false
+				break
+			}
+			dir = dv
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
@@ -579,6 +641,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	start := time.Now()
 	t := strings.TrimSpace(stmt)
+	if !db.IsReadOnly("mongo", stmt) {
+		defer s.forgetIndexes()
+	}
 	var res *db.Result
 	var err error
 	if strings.HasPrefix(t, "{") {
