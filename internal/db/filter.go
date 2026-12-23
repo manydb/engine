@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -95,9 +96,21 @@ func (d Dialect) likeEscape(s string) string {
 // Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
 // SQLite: text becomes a number only next to a column with a numeric type. A computed column of a view has none, and there
 // every number is less than any text.
+// MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
+// comparison for json at all: there the value is sent as JSON.
 func (d Dialect) WithColumns(cols []Column) Dialect {
 	switch d.Name {
-	case "mysql", "sqlite", "mssql", "oracle", "duckdb":
+	case "mysql", "postgres":
+		d.json = map[string]string{}
+		for _, c := range cols {
+			if typ := strings.ToLower(c.Type); (typ == "json" || typ == "jsonb") && !c.JSONText {
+				d.json[c.Name] = typ
+			}
+		}
+		if d.Name == "postgres" {
+			return d
+		}
+	case "sqlite", "mssql", "oracle", "duckdb":
 	default:
 		return d
 	}
@@ -196,6 +209,51 @@ func looseCondition(d Dialect, col string, f Filter, next func(any) string) (con
 	return "CASE WHEN typeof(" + col + ") IN ('integer', 'real') THEN " + num + " ELSE " + text + " END", true, err
 }
 
+// jsonCondition compares the values of a JSON column of type typ as JSON. Text that is no JSON stands for the JSON string of
+// it: a value typed without its quotes is found, and a mistyped one finds nothing instead of failing.
+func jsonCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
+	as := func(v any) string {
+		s := fmt.Sprint(v)
+		if !json.Valid([]byte(s)) {
+			b, _ := json.Marshal(s)
+			s = string(b)
+		}
+		if d.Name == "mysql" {
+			return "CAST(" + next(s) + " AS JSON)"
+		}
+		return next(s)
+	}
+	if d.Name == "postgres" {
+		if typ == "json" {
+			col = "CAST(" + col + " AS jsonb)"
+		}
+		return oneCondition(d, col, f, as)
+	}
+	each := func(op, join string, vals []string) string { // MySQL has no IN and no BETWEEN for JSON values
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = col + " " + op + " " + as(v)
+		}
+		return "(" + strings.Join(parts, join) + ")"
+	}
+	switch f.Op {
+	case "IN":
+		return each("=", " OR ", SplitList(f.Value)), nil
+	case "NOT IN":
+		return each("<>", " AND ", SplitList(f.Value)), nil
+	case "BETWEEN", "NOT BETWEEN":
+		lo, hi, err := SplitBetween(f.Value)
+		if err != nil {
+			return "", err
+		}
+		if f.Op == "BETWEEN" {
+			return "(" + col + " >= " + as(lo) + " AND " + col + " <= " + as(hi) + ")", nil
+		}
+		return "(" + col + " < " + as(lo) + " OR " + col + " > " + as(hi) + ")", nil
+	}
+	return oneCondition(d, col, f, as)
+}
+
 // asPadded makes next cast text to the type of a padded column. A text longer than any CHAR equals none, and the cast
 // would cut it to one that does.
 func asPadded(typ string, next func(any) string) func(any) string {
@@ -257,6 +315,14 @@ func SplitBetween(v string) (string, string, error) {
 	return strings.TrimSpace(v[:loc[0]]), strings.TrimSpace(v[loc[1]:]), nil
 }
 
+// ListItem spells one value so that SplitList reads it back whole.
+func ListItem(v string) string {
+	if slices.Equal(SplitList(v), []string{v}) {
+		return v
+	}
+	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
+}
+
 // Where renders the active filters as a WHERE body (without the keyword) plus args.
 // cols are all column names, used by Any-column filters. startArg is the first placeholder number.
 func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any, error) {
@@ -307,6 +373,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			}
 			f := f
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
+			case bare && ComparesValues(f.Op) && d.json[name] != "":
+				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
 				if _, ok := stored(f.Value, d.loose[name]); ok && f.Op == "=" {
 					f.Op = "IN"

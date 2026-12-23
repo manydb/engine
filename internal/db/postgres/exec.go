@@ -376,35 +376,45 @@ func (s *session) ref(r db.ObjRef) db.ObjRef {
 	return r
 }
 
-// filterCols returns the column names Any-column filters expand to (cached per table).
-func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, error) {
-	hasAny := false
+// filterCols returns the column names Any-column filters expand to, and the dialect that knows the types of the JSON
+// columns (both cached per table).
+func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.Dialect, error) {
+	hasAny, named := false, false
 	for _, f := range q.Filters.Active() {
 		hasAny = hasAny || f.Column == db.AnyColumn
+		named = named || f.Column != db.AnyColumn && f.Column != db.RawColumn && db.ComparesValues(f.Op)
 	}
-	if !hasAny {
-		return nil, nil
+	if !hasAny && !named {
+		return nil, db.PG, nil
 	}
 	key := q.Schema + "." + q.Name
 	s.colMu.Lock()
 	cols, ok := s.cols[key]
+	types := s.cols["types\x00"+key]
 	s.colMu.Unlock()
-	if ok {
-		return cols, nil
-	}
-	cs, err := s.columns(ctx, q.ObjRef)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range cs {
-		if searchable(c.Type) {
-			cols = append(cols, c.Name)
+	if !ok {
+		cs, err := s.columns(ctx, q.ObjRef)
+		if err != nil {
+			if hasAny || ctx.Err() != nil {
+				return nil, db.PG, err
+			}
+			return nil, db.PG, nil // a relative without that catalog: the filter names its column itself
 		}
+		for _, c := range cs {
+			if searchable(c.Type) {
+				cols = append(cols, c.Name)
+			}
+			types = append(types, c.Name, c.Type)
+		}
+		s.colMu.Lock()
+		s.cols[key], s.cols["types\x00"+key] = cols, types
+		s.colMu.Unlock()
 	}
-	s.colMu.Lock()
-	s.cols[key] = cols
-	s.colMu.Unlock()
-	return cols, nil
+	cs := make([]db.Column, len(types)/2)
+	for i := range cs {
+		cs[i] = db.Column{Name: types[2*i], Type: types[2*i+1]}
+	}
+	return cols, db.PG.WithColumns(cs), nil
 }
 
 // searchable: the "Any column" filter casts every listed column to text for every row; binary and
@@ -451,7 +461,7 @@ func (s *session) pkey(ctx context.Context, ref db.ObjRef) []string {
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	q.ObjRef = s.ref(q.ObjRef)
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +469,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	scan, fixed := s.diskOrder(ctx, &q)
-	sql, args, err := db.BuildSelect(db.PG, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -500,11 +510,11 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{N: n}, nil
 		}
 	}
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return db.Count{}, err
 	}
-	sql, args, err := db.BuildCount(db.PG, q, cols)
+	sql, args, err := db.BuildCount(d, q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
