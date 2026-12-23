@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"fmt"
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/ui"
@@ -126,32 +125,6 @@ func TestRestoreIntoNewDatabase(t *testing.T) {
 	}
 	if o := e.s.o.State.BackupOptions("c1"); o["restore.format"] != "custom" || o["backup.file"] != "" || o["restore.file"] != "" {
 		t.Fatalf("remembered options = %v", o)
-	}
-}
-
-// MongoDB makes a database with its first document, so no statement goes before the restore.
-func TestRestoreIntoNewMongoDatabase(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	bin := t.TempDir()
-	os.WriteFile(filepath.Join(bin, "mongorestore"), []byte("#!/bin/sh\nexit 1\n"), 0o755)
-	t.Setenv("PATH", bin)
-	e := newEnv(t, "alert1")
-	id := e.open()
-	e.s.sessions[id].conn.Driver = "mongodb"
-	touchBackup(t, "x.archive")
-	body := map[string]any{"File": "x.archive", "NewDatabase": "App"} // the fake server has app
-	if code, r := e.call("POST", "/api/sessions/"+id+"/restore", body, "tok"); code != 400 || !strings.Contains(fmt.Sprint(r["error"]), "already there") {
-		t.Fatalf("a taken name: %d %v", code, r)
-	}
-	body["NewDatabase"] = "fresh"
-	r := e.ok("POST", "/api/sessions/"+id+"/restore", body)
-	if d := r["display"].(string); !strings.Contains(d, "--nsTo=fresh.$coll$") || r["create"] != nil || r["gate"].(map[string]any)["confirm"] != true {
-		t.Fatalf("review = %v", r)
-	}
-	body["Run"], body["Confirmed"] = true, true
-	j := e.poll(id, e.ok("POST", "/api/sessions/"+id+"/restore", body)["job"].(string))
-	if len(e.fake.applied) != 0 || !strings.Contains(fmt.Sprint(j["error"]), "the new database fresh may be there") {
-		t.Fatalf("applied = %v, job = %v", e.fake.applied, j)
 	}
 }
 

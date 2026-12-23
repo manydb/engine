@@ -330,7 +330,7 @@ func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {
 				if err := w.a.d.Hist.Clear(conn); err != nil {
 					return w.a.fail(err)
 				}
-				s.hist, s.past, s.sel, s.top = nil, nil, 0, 0
+				s.hist, s.sel, s.top = nil, 0, 0
 				return w.a.did("history cleared")
 			}})
 		}
