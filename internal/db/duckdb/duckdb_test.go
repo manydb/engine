@@ -278,6 +278,10 @@ func TestExec(t *testing.T) {
 	if err != nil || r.HasRows || r.Message == "" {
 		t.Errorf("update %+v %v", r, err)
 	}
+	r, err = s.Exec(ctx, "WITH c AS (SELECT 77 a) DELETE FROM nokey WHERE b = (SELECT a FROM c)", 0)
+	if err != nil || r.HasRows || r.Message != "OK" {
+		t.Errorf("WITH ... DELETE %+v %v", r, err)
+	}
 	r, err = s.Exec(ctx, "DELETE FROM nokey WHERE b = 2 RETURNING a, b", 0)
 	if err != nil || !r.HasRows || len(r.Rows) != 1 || r.Rows[0][1] != int64(2) {
 		t.Errorf("RETURNING %+v %v", r, err)
@@ -430,6 +434,9 @@ func TestPlanTableAndAdmin(t *testing.T) {
 	sc, _ := s.Schemas(ctx)
 	if !reflect.DeepEqual(sc, []string{"fresh", "main"}) {
 		t.Errorf("schemas after admin: %v", sc)
+	}
+	if _, err := s.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: "d"}, nil); err == nil || !s.Caps().NoDatabases {
+		t.Errorf("create database: %v, offered: %v", err, !s.Caps().NoDatabases)
 	}
 }
 

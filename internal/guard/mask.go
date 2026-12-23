@@ -53,7 +53,8 @@ func ParseRules(list []string) ([]Rule, error) {
 }
 
 func match(pattern, name string) bool {
-	ok, _ := path.Match(strings.ToLower(pattern), strings.ToLower(name))
+	plain := func(s string) string { return strings.ReplaceAll(strings.ToLower(s), "/", "\x00") } // a * in a path stops at a slash, one in a name does not
+	ok, _ := path.Match(plain(pattern), plain(name))
 	return ok
 }
 
@@ -143,13 +144,31 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 	if res == nil || len(res.Columns) == 0 {
 		return
 	}
-	names := make([]string, len(res.Columns))
+	hidden := func(n string) bool { return hides(rules, "", "", n, false) }
+	names, every := make([]string, len(res.Columns)), make([]int, len(res.Columns))
 	for i, c := range res.Columns {
-		names[i] = c.Name
+		names[i], every[i] = c.Name, i
+	}
+	shape := db.Reshaped(dialect, stmt, hidden)
+	if shape.All {
+		hideCols(res, every)
+	}
+	if shape.Names {
+		res.Columns = slices.Clone(res.Columns)
+		for i := range res.Columns {
+			res.Columns[i].Name = fmt.Sprintf("%s %d", Masked, i+1)
+		}
+	}
+	if shape.Stats && len(names) > 2 { // column_name, column_type, min, max, ...
+		for i, r := range res.Rows {
+			if n, ok := r[0].(string); ok && hidden(n) {
+				hideCols(&db.Result{Rows: res.Rows[i : i+1]}, every[2:])
+			}
+		}
 	}
 	var cols []int
 	for i, from := range db.ResultSources(dialect, stmt, names) {
-		if slices.ContainsFunc(from, func(n string) bool { return hides(rules, "", "", n, false) }) {
+		if slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}
 	}
@@ -208,10 +227,8 @@ func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
 
 // maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name.
 func maskJSON(doc, at string, hide func(path, name string) bool) string {
-	dec := json.NewDecoder(strings.NewReader(doc))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	v, ok := parseJSON(doc)
+	if !ok {
 		return doc
 	}
 	changed := false
@@ -241,11 +258,23 @@ func maskJSON(doc, at string, hide func(path, name string) bool) string {
 	if !changed {
 		return doc
 	}
+	return jsonText(v, doc)
+}
+
+func parseJSON(text string) (v any, ok bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	err := dec.Decode(&v)
+	return v, err == nil
+}
+
+// jsonText is v as JSON with <, > and & as they are, or instead when it has no such form.
+func jsonText(v any, instead string) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	if enc.Encode(v) != nil {
-		return doc
+		return instead
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -183,7 +183,7 @@ func (s *sidebar) objectAction(act string, r sbRow) tea.Cmd {
 	case "drop_schema":
 		return s.dropSchema()
 	}
-	return w.a.say("%q is not available here", act)
+	return w.nothing(act)
 }
 
 // leaveGroup removes ref from the group it is shown under, or asks which when it is in several.

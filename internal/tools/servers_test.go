@@ -159,8 +159,8 @@ func TestFakeRowsSkipAndFit(t *testing.T) {
 			t.Fatalf("%+v", r.Set)
 		}
 	}
-	for _, r := range FakeRows("clickhouse", []db.Column{{Name: "a", Type: "Nullable(FixedString(4))"}, {Name: "b", Type: "Int8"}}, 50, 1) {
-		if len(strings.TrimSpace(r.Set[0].Val.(string))) != 4 || r.Set[1].Val.(int64) > 127 {
+	for _, r := range FakeRows("clickhouse", []db.Column{{Name: "a", Type: "Nullable(FixedString(4))"}, {Name: "b", Type: "Int8"}, {Name: "c", Type: "UInt8", PK: true}}, 50, 1) {
+		if len(strings.TrimSpace(r.Set[0].Val.(string))) != 4 || r.Set[1].Val.(int64) > 127 || r.Set[2].Val.(int64) > 127 {
 			t.Fatalf("%+v", r.Set)
 		}
 	}

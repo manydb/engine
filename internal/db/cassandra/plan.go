@@ -232,13 +232,20 @@ func (b *stmt) value(ti gocql.TypeInfo, col string, v any, forKey bool) error {
 // keyLiteral writes a frozen collection, tuple or user type of a primary key as a CQL literal: in WHERE fromJson() is not
 // allowed, and the driver would want the Go types. text is the cell's JSON; every scalar goes through goValue and literal.
 func keyLiteral(ti gocql.TypeInfo, text string) (string, error) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return "", fmt.Errorf("%q is not valid JSON", text)
+	v, err := parseJSON(text)
+	if err != nil {
+		return "", err
 	}
 	return cqlLiteral(ti, v)
+}
+
+func parseJSON(text string) (v any, err error) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber() // a bigint does not fit a float64
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("%q is not valid JSON", text)
+	}
+	return v, nil
 }
 
 func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
@@ -264,8 +271,9 @@ func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
 			for _, k := range slices.Sorted(maps.Keys(obj)) {
 				var key any = k
 				if _, nested := viaJSON(t.Key); nested {
-					if err := json.Unmarshal([]byte(k), &key); err != nil {
-						return "", fmt.Errorf("map key %q: %w", k, err)
+					var err error
+					if key, err = parseJSON(k); err != nil {
+						return "", fmt.Errorf("map key: %w", err)
 					}
 				}
 				ks, err := cqlLiteral(t.Key, key)

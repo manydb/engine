@@ -578,27 +578,40 @@ func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.Fil
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
-	ci, err := s.info4(ctx, q.Name)
+	cur, ci, err := s.find(ctx, q)
 	if err != nil {
 		return nil, err
 	}
+	var docs []bson.D
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, fmt.Errorf("find %s: %w", q.Name, err)
+	}
+	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// find sends the query of a table's rows.
+func (s *session) find(ctx context.Context, q db.RowQuery) (*mdb.Cursor, *colInfo, error) {
+	ci, err := s.info4(ctx, q.Name)
+	if err != nil {
+		return nil, nil, err
+	}
 	if ci, err = s.learn(ctx, q.Name, ci, q.Filters); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	opts := options.Find().SetSkip(int64(q.Offset))
 	if q.Limit > 0 {
 		opts.SetLimit(int64(q.Limit))
 	}
 	if slices.ContainsFunc(q.Sort, func(so db.Sort) bool { return oddName(so.Column) }) {
-		docs, err := s.sortedByOddName(ctx, q, filter)
+		cur, err := s.sortedByOddName(ctx, q, filter)
 		if err != nil {
-			return nil, fmt.Errorf("find %s: %w", q.Name, err)
+			return nil, nil, fmt.Errorf("find %s: %w", q.Name, err)
 		}
-		return project(render(docs, ci.names, ci.types), q.Columns), nil
+		return cur, ci, nil
 	}
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
@@ -618,18 +631,14 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	cur, err := s.client.Database(s.CurrentDatabase()).Collection(q.Name).Find(ctx, filter, opts)
 	if err != nil {
-		return nil, fmt.Errorf("find %s: %w", q.Name, err)
+		return nil, nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
-	var docs []bson.D
-	if err := cur.All(ctx, &docs); err != nil {
-		return nil, fmt.Errorf("find %s: %w", q.Name, err)
-	}
-	return project(render(docs, ci.names, ci.types), q.Columns), nil
+	return cur, ci, nil
 }
 
 // sortedByOddName reads a page sorted by a field whose name a plain sort would read as a path (see oddName), through a
 // computed copy of it.
-func (s *session) sortedByOddName(ctx context.Context, q db.RowQuery, filter bson.D) (docs []bson.D, err error) {
+func (s *session) sortedByOddName(ctx context.Context, q db.RowQuery, filter bson.D) (*mdb.Cursor, error) {
 	keys, order := bson.D{}, bson.D{}
 	for i, so := range q.Sort {
 		k, dir := fmt.Sprintf("k%d", i), int32(1)
@@ -644,11 +653,7 @@ func (s *session) sortedByOddName(ctx context.Context, q db.RowQuery, filter bso
 		pipe = append(pipe, bson.D{{Key: "$limit", Value: int64(q.Limit)}})
 	}
 	pipe = append(pipe, bson.D{{Key: "$replaceWith", Value: "$doc"}})
-	cur, err := s.client.Database(s.CurrentDatabase()).Collection(q.Name).Aggregate(ctx, pipe, options.Aggregate().SetAllowDiskUse(true))
-	if err == nil {
-		err = cur.All(ctx, &docs)
-	}
-	return docs, err
+	return s.client.Database(s.CurrentDatabase()).Collection(q.Name).Aggregate(ctx, pipe, options.Aggregate().SetAllowDiskUse(true))
 }
 
 // indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
@@ -859,6 +864,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				continue
 			} else if ok && v != nil { // the type this document has, which may differ from the sample's
 				typ, old = typeName(v), v
+				if err := checkDocText(v, kv.Val, kv.Col); err != nil {
+					return nil, err
+				}
 			}
 			v, err := coerceSet(kv.Val, typ, kv.Col)
 			if err != nil && types[kv.Col] == "mixed" { // such a field may change its type
@@ -1073,7 +1081,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		}
 	case db.OpCreateDatabase:
 		if opts["collection"] == "" {
-			return nil, errors.New("MongoDB creates databases lazily: give the first collection name (opts collection)")
+			return nil, errors.New("MongoDB makes a database with its first collection: name one (opts collection)")
 		}
 		t = "db.getSiblingDB(" + jsonString(ref.Name) + ").createCollection(" + jsonString(opts["collection"]) + ")"
 	case db.OpDropDatabase:

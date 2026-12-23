@@ -49,13 +49,13 @@ func runOn(t *testing.T, c config.Connection) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sameAsFilterBar(t, s)
 	drop := func() {
 		for _, n := range []string{"qb_bills", "qb_people", "qb_orgs"} {
 			s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0)
 		}
 	}
 	t.Cleanup(func() { drop(); s.Close() })
+	sameAsFilterBar(t, s) // after the line above: its tables go before the session does
 	drop()
 	for _, stmt := range []string{
 		"CREATE TABLE qb_orgs (region varchar(10) NOT NULL, nr int NOT NULL, title varchar(40), PRIMARY KEY (region, nr))",
@@ -189,15 +189,40 @@ func sameAsFilterBar(t *testing.T, s db.Session) {
 		}
 	}
 	info := func(ref db.ObjRef) Info { cols, _ := s.Columns(ctx, ref); return Info{Columns: cols} }
-	for _, c := range []struct{ table, col, op, val, want string }{
+	type filter struct{ table, col, op, val, want string }
+	var more []filter
+	if dialect == "mysql" { // text that is no number counts as 0 there
+		const flags = "qb_types_b"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+flags, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+flags, 0) })
+		for _, stmt := range []string{"CREATE TABLE " + flags + " (id int PRIMARY KEY, v boolean, b bit(1), n decimal(6,2))", "INSERT INTO " + flags + " VALUES (1, true, b'1', 1.5), (2, false, b'0', 0), (3, NULL, NULL, NULL)"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, col := range []string{"v", "b"} {
+			more = append(more, filter{flags, col, "=", "true", "[1]"}, filter{flags, col, "=", "false", "[2]"}, filter{flags, col, "=", "1", "[1]"}, filter{flags, col, "=", "0", "[2]"},
+				filter{flags, col, "<>", "true", "[2]"}, filter{flags, col, "<>", "false", "[1]"}, filter{flags, col, "<>", "0", "[1]"}, filter{flags, col, "IN", "true, false", "[1 2]"}, filter{flags, col, "NOT IN", "TRUE", "[2]"},
+				filter{flags, col, ">", "false", "[1]"}, filter{flags, col, "IS NULL", "", "[3]"}, filter{flags, col, "IS NOT NULL", "", "[1 2]"}, filter{flags, col, "=", "x", "refused"})
+		}
+		more = append(more, filter{flags, "n", "=", "x", "refused"}, filter{flags, "n", "=", "1.50", "[1]"}, filter{flags, "n", "BETWEEN", "0 AND 1", "[2]"})
+	}
+	for _, c := range append(more, []filter{
 		{name, "b", "=", `\x0102ff`, "[1]"}, {name, "b", "IN", `\x0102ff, x`, "[1]"},
 		{name, "j", "=", `{"a": 1}`, "[1]"}, {name, "j", "<>", `{"a": 1}`, "[2 3]"}, {name, "j", "IN", `'{"a": 1}', 5`, "[1 2]"}, {name, "j", "=", `"abc"`, "[3]"},
 		{"qb_types_v", "n", ">", "5", "[2 3]"}, {"qb_types_v", "n", "=", "15", "[3]"}, {"qb_types_v", "n", "BETWEEN", "9 AND 11", "[2]"},
-	} {
+	}...) {
 		q := Add(Query{}, db.ObjRef{Schema: s.CurrentSchema(), Name: c.table}, info)
 		q.Columns, q.Sort = []Column{{Table: c.table, Name: "id"}}, []Sort{{Table: c.table, Name: "id"}}
 		q.Groups = []Group{{Filters: []Filter{{Table: c.table, Name: c.col, Op: c.op, Value: c.val}}}}
 		text, _, err := SQL(s.Caps().Lexer(), q, TypesOf(q, info))
+		if c.want == "refused" {
+			_, rerr := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Limit: 100, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}})
+			if err == nil || rerr == nil || !strings.Contains(err.Error(), "is not a number") || !strings.Contains(rerr.Error(), "is not a number") {
+				t.Errorf("%s %s %s: builder %v, filter bar %v", c.col, c.op, c.val, err, rerr)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

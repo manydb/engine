@@ -13,7 +13,30 @@ import (
 const (
 	maxValue  = 64 << 10 // bytes shown of one value
 	maxAnswer = 1 << 20  // bytes of the rows of one answer, all panels of a board together
+	maxLogged = 2 << 10  // bytes of a statement and of an error in the activity log, which an open view reads again every 3 seconds
 )
+
+// sizedText is s within limit bytes, with its full length when it is cut.
+func sizedText(s string, limit int) string {
+	v, _ := sizedValue(s, limit)
+	return v.(string)
+}
+
+// sizedError is err with a text of at most limit bytes: a server can quote a whole value in one.
+func sizedError(err error, limit int) error {
+	if err == nil || len(err.Error()) <= limit {
+		return err
+	}
+	return shortError{sizedText(err.Error(), limit), err}
+}
+
+type shortError struct {
+	text string
+	error
+}
+
+func (e shortError) Error() string { return e.text }
+func (e shortError) Unwrap() error { return e.error }
 
 // sizedRows is jsonRows within the limits: a long value is cut and says its length, and the rows stop when room bytes
 // are full. The first row always comes, with shorter values when it has to. notice says what was cut ("" = nothing).

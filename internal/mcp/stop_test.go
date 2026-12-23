@@ -20,9 +20,10 @@ type slowSess struct {
 	cancelled, closed atomic.Bool
 }
 
-func (s *slowSess) Caps() db.Capabilities { return db.Capabilities{Dialect: "postgres"} }
-func (s *slowSess) ServerInfo() string    { return "slow" }
-func (s *slowSess) Close() error          { s.closed.Store(true); return nil }
+func (s *slowSess) Caps() db.Capabilities   { return db.Capabilities{Dialect: "postgres"} }
+func (s *slowSess) ServerInfo() string      { return "slow" }
+func (s *slowSess) CurrentDatabase() string { return "" }
+func (s *slowSess) Close() error            { s.closed.Store(true); return nil }
 func (s *slowSess) Exec(ctx context.Context, _ string, _ int) (*db.Result, error) {
 	close(s.started)
 	<-ctx.Done()
