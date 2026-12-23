@@ -425,8 +425,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return nil, fmt.Errorf("not a read-only statement; use execute_query")
 					}
 					if !write {
-						if fn := db.SideEffect(lexer, st.Text); fn != "" {
-							return nil, fmt.Errorf("%s is not allowed in a read-only query; use execute_query", fn)
+						if err := refuseSideEffect(ctx, o.sess, st.Text, "a read-only query; use execute_query"); err != nil {
+							return nil, err
 						}
 					}
 				}
@@ -614,8 +614,8 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					if board.SkipKind(p.Kind) {
 						continue
 					}
-					if fn := db.SideEffect(o.sess.Caps().Lexer(), p.Query); fn != "" {
-						return nil, fmt.Errorf("panel %q: %s is not allowed in a read-only query", p.Title, fn)
+					if err := refuseSideEffect(ctx, o.sess, p.Query, "a read-only query"); err != nil {
+						return nil, fmt.Errorf("panel %q: %w", p.Title, err)
 					}
 				}
 				if t := s.cfg.General.QueryTimeoutSecs; t > 0 {
@@ -633,7 +633,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					if err != nil {
 						return nil, err
 					}
-					r := board.RunPanel(ctx, runner, bs[i], p, in.Vars, s.cfg.General.RowLimit)
+					r := board.RunPanel(ctx, checkedReads{runner, o.sess}, bs[i], p, in.Vars, s.cfg.General.RowLimit)
 					done()
 					m := map[string]any{"title": r.Panel.Title, "kind": r.Panel.Kind}
 					switch {

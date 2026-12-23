@@ -27,6 +27,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	}
 	db.YieldFor(db.CursorServer(s.c), "postgres", stmt)
 	res, err := s.run(ctx, stmt, nil, limit, true)
+	s.forgetDefinitions(stmt)
 	if err == nil { // the statement may have changed any table's columns
 		s.colMu.Lock()
 		s.cols = map[string][]string{}
@@ -600,6 +601,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		return err
 	}
 	db.YieldCursors(db.CursorServer(s.c))
+	defer s.forgetAllDefinitions()
 	s.colMu.Lock()
 	s.cols = map[string][]string{} // structure may change
 	s.colMu.Unlock()

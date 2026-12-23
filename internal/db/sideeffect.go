@@ -48,7 +48,11 @@ func SideEffect(dialect, stmt string) string {
 	if uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	c := stripLiterals(dialect, stmt)
+	return sideEffectIn(dialect, stripLiterals(dialect, stmt))
+}
+
+// sideEffectIn is SideEffect on a text that has no comments and literals any more.
+func sideEffectIn(dialect, c string) string {
 	if copyStmtRe.MatchString(c) {
 		return "copy"
 	}
@@ -66,10 +70,14 @@ func SideEffect(dialect, stmt string) string {
 
 // stripLiterals blanks comments and string literals and unquotes "ident" and `ident`.
 func stripLiterals(dialect, sql string) string {
-	return strip(dialect, sql, func(ident string) string { return ident })
+	return strip(dialect, sql, func(ident string) string { return ident }, nil)
 }
 
-func strip(dialect, sql string, name func(ident string) string) string {
+// strip writes name's answer for each quoted identifier and lit's for each '...' and $tag$...$tag$ string (nil = an empty string).
+func strip(dialect, sql string, name, lit func(text string) string) string {
+	if lit == nil {
+		lit = func(string) string { return "''" }
+	}
 	var b strings.Builder
 	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
@@ -117,6 +125,7 @@ func strip(dialect, sql string, name func(ident string) string) string {
 			esc := r.backslash || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
 			esc = escapes(lex, c, esc)
 			i++
+			from := i
 			for i < len(sql) {
 				if esc && sql[i] == '\\' {
 					i += 2
@@ -131,17 +140,14 @@ func strip(dialect, sql string, name func(ident string) string) string {
 				}
 				i++
 			}
+			b.WriteString(lit(strings.ReplaceAll(sql[from:min(i, len(sql))], "''", "'")))
 			i++
-			b.WriteString("''")
 		case c == '$' && dialect != "mysql" && dialect != "mariadb":
 			if tag := dollarTagRe.FindString(sql[i:]); tag != "" && (i == 0 || !identByte(sql[i-1])) {
-				end := strings.Index(sql[i+len(tag):], tag)
-				if end < 0 {
-					i = len(sql)
-				} else {
-					i += len(tag) + end + len(tag)
-				}
-				b.WriteString("''")
+				i += len(tag)
+				body, _, _ := strings.Cut(sql[i:], tag)
+				b.WriteString(lit(body))
+				i = min(i+len(body)+len(tag), len(sql))
 				break
 			}
 			b.WriteByte(c)
@@ -210,7 +216,11 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	if m := re.FindStringSubmatch(stripLiterals(lexer, stmt)); m != nil {
+	return escapesIn(dialect, stripLiterals(lexer, stmt))
+}
+
+func escapesIn(dialect, c string) string {
+	if m := escapesRe[dialect].FindStringSubmatch(c); m != nil {
 		return strings.ToLower(m[1])
 	}
 	return ""
@@ -229,7 +239,7 @@ func CalledNames(dialect, stmt string) (names []string, ok bool) {
 			}
 		}
 		return ident
-	})
+	}, nil)
 	seen := map[string]bool{}
 	for _, m := range calledRe.FindAllStringSubmatch(c, -1) {
 		if m[1] == "\x01" {

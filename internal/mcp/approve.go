@@ -117,7 +117,11 @@ func mayWrite(ctx context.Context, sess db.Session, dialect, stmt string) string
 	if !db.IsReadOnly(lexer, stmt) {
 		return "is not read-only"
 	}
-	if fn := db.SideEffect(lexer, stmt); fn != "" {
+	fn, err := db.SideEffectReached(ctx, sess, stmt)
+	if err != nil {
+		return "may change data (" + err.Error() + ")"
+	}
+	if fn != "" {
 		return "uses " + fn + ", which can change data,"
 	}
 	if dialect != "postgres" || !sess.Caps().Transactions { // no pg_proc: Vertica

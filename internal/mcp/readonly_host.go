@@ -7,9 +7,23 @@ import (
 	"manydb/internal/db"
 )
 
-// SideEffect returns the first function or verb in stmt that changes state or reaches outside the database
-// ("" = none), the check execute_query's read-only path uses. Plugin hosts use it too.
-func SideEffect(dialect, stmt string) string { return db.SideEffect(dialect, stmt) }
+// refuseSideEffect is the error for a read that uses a function that changes state or reaches outside the database, in
+// its text or inside a view or function it uses, or for which that cannot be known. where ends the message.
+func refuseSideEffect(ctx context.Context, sess db.Session, stmt, where string) error {
+	fn, err := db.SideEffectReached(ctx, sess, stmt)
+	if err != nil {
+		return fmt.Errorf("%w; that is not allowed in %s", err, where)
+	}
+	if fn != "" {
+		return fmt.Errorf("%s is not allowed in %s", fn, where)
+	}
+	return nil
+}
+
+// PluginSideEffect is refuseSideEffect for the plugin hosts.
+func PluginSideEffect(ctx context.Context, sess db.Session, stmt string) error {
+	return refuseSideEffect(ctx, sess, stmt, "a plugin query")
+}
 
 // ReadOnlyTx returns the session read-only statements must run on, and a func that releases it. A connection
 // marked read_only is already enforced by the server for the dialects in serverReadOnly; otherwise the session must be able to pin one connection
@@ -42,4 +56,17 @@ func ReadOnlyTx(ctx context.Context, sess db.Session, dialect string, connReadOn
 		p.Exec(context.Background(), end, 0)
 		p.Close()
 	}, nil
+}
+
+// checkedReads checks each statement again as it is sent: a board's variables are in it only then.
+type checkedReads struct {
+	db.Session
+	on db.Session // looks the definitions up, outside the transaction the reads run in
+}
+
+func (c checkedReads) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if err := refuseSideEffect(ctx, c.on, stmt, "a read-only query"); err != nil {
+		return nil, err
+	}
+	return c.Session.Exec(ctx, stmt, limit)
 }
