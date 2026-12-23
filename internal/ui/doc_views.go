@@ -310,7 +310,7 @@ func (t *docTree) view(th Theme, W, H int) string {
 		// paint keeps each piece's color and lays the cursor-row tint underneath it
 		paint := func(st lipgloss.Style, s string) string {
 			if i == t.sel {
-				st = st.Inherit(th.CurRow)
+				st = th.on(th.CurRow, st)
 			}
 			return st.Render(s)
 		}

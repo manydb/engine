@@ -1371,14 +1371,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if r.isErr { // the mark keeps the tab's background; on an idle tab it also takes the error color
 			mark := st.Render(" ✗")
 			if i != t.rc {
-				mark = th.Err.Inherit(st).Render(" ✗")
+				mark = th.on(st, th.Err).Render(" ✗")
 			}
 			label = mark + label
 		}
 		if r.pinned {
 			mark := st.Render(" ◆")
 			if i != t.rc {
-				mark = th.Warn.Inherit(st).Render(" ◆")
+				mark = th.on(st, th.Warn).Render(" ◆")
 			}
 			label = mark + label
 		}

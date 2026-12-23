@@ -947,6 +947,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
 	var hdr strings.Builder
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
+	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
 	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
@@ -965,12 +966,12 @@ func (g *Grid) View(th Theme, focused bool) string {
 			}
 		}
 		if mark != "" { // the sorted column is the one the eye looks for
-			st = st.Foreground(lipgloss.Color(th.pal["accent"]))
+			st = keyed
 			name += " " + mark
 		}
 		cell := st.Render(fit(name, c.Width))
 		if c.PK {
-			cell = th.HeaderCell.Foreground(lipgloss.Color(th.pal["accent"])).Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -1021,11 +1022,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = base.Inherit(th.Null)
+				st = th.on(base, th.Null)
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = base.Foreground(th.Number.GetForeground())
+				st = th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground()))
 			case isBool(v):
-				st = base.Foreground(th.Keyword.GetForeground())
+				st = th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}

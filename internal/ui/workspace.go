@@ -1309,44 +1309,44 @@ func (w *Workspace) statusContext() string {
 // state badges on the right (safe mode, unsaved edits, sending, workspace index).
 func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	c := w.conn
-	bg := lipgloss.Color(th.pal["status_bg"])
-	dot := th.OK.Background(bg).Render("● ")
+	on := func(st lipgloss.Style) lipgloss.Style { return th.on(th.StatusBar, st) }
+	dot := on(th.OK).Render("● ")
 	if w.lost {
-		dot = th.Err.Background(bg).Render("✗ ")
+		dot = on(th.Err).Render("✗ ")
 	} else if w.busy() || w.applying {
-		dot = th.Warn.Background(bg).Render(w.a.spinner() + " ")
+		dot = on(th.Warn).Render(w.a.spinner() + " ")
 	}
 	name := dot + th.StatusKey.Render(c.Name)
 	if c.Tag != "" || c.Color != "" {
 		name += th.StatusBar.Render(" ") + th.TagStyle(c.Tag, w.a.tagColor(c)).Render(" "+strings.ToUpper(orDefault(c.Tag, "●"))+" ")
 	}
 	if c.ReadOnly {
-		name += th.StatusBar.Render(" ") + th.Warn.Background(bg).Bold(true).Render("READ-ONLY")
+		name += th.StatusBar.Render(" ") + on(th.Warn).Bold(true).Render("READ-ONLY")
 	}
 	left = append(left, name)
 	where := w.sess.CurrentDatabase()
 	if w.caps.Schemas && w.sb.schema != "" {
 		where += "." + w.sb.schema
 	}
-	left = append(left, th.DriverStyle(c.Driver).Background(bg).Render(c.Driver)+th.StatusBar.Render(" "+where))
+	left = append(left, on(th.DriverStyle(c.Driver)).Render(c.Driver)+th.StatusBar.Render(" "+where))
 	if t := w.tab(); t != nil {
 		left = append(left, th.StatusBar.Bold(true).Render(t.Title()))
 	}
 	if w.level == safemode.Silent && c.Tag == "production" { // nothing asks before a write on production: say so loudly
-		right = append(right, th.Warn.Background(bg).Render("safe mode off"))
+		right = append(right, on(th.Warn).Render("safe mode off"))
 	} else if w.level == safemode.Silent {
-		right = append(right, th.StatusBar.Foreground(lipgloss.Color(th.pal["dim"])).Render("safe mode off"))
+		right = append(right, on(th.Dim).Render("safe mode off"))
 	} else {
-		right = append(right, th.Warn.Background(bg).Bold(true).Render("⚠ "+w.level.Label()))
+		right = append(right, on(th.Warn).Bold(true).Render("⚠ "+w.level.Label()))
 	}
 	if c.Encoding != "" {
 		right = append(right, th.StatusBar.Render("enc "+c.Encoding))
 	}
 	if w.dirty() {
-		right = append(right, th.Warn.Background(bg).Bold(true).Render("● unsaved"))
+		right = append(right, on(th.Warn).Bold(true).Render("● unsaved"))
 	}
 	if w.applying {
-		right = append(right, th.Accent.Background(bg).Render("sending…"))
+		right = append(right, on(th.Accent).Render("sending…"))
 	}
 	if len(w.a.wss) > 1 {
 		right = append(right, th.StatusBar.Render(fmt.Sprintf("workspace %d/%d", w.a.active+1, len(w.a.wss))))

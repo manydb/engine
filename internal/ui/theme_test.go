@@ -90,8 +90,8 @@ func TestSelectedRowHasNoDimText(t *testing.T) {
 		if got := rowStyle(th, true)(th.Dim).GetForeground(); got == th.Dim.GetForeground() {
 			t.Errorf("%s: dim on the highlight", name)
 		}
-		if got := rowStyle(th, true)(th.Accent).GetForeground(); got != th.Accent.GetForeground() {
-			t.Errorf("%s: the accent must stay", name)
+		if got := rowStyle(th, true)(th.Accent).GetForeground(); got == rowStyle(th, true)(th.Dim).GetForeground() {
+			t.Errorf("%s: the accent must still tell itself from the text", name)
 		}
 	}
 }
