@@ -37,6 +37,8 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
+		case c == BOM[0] && strings.HasPrefix(s[i:], BOM): // at the start of a word a blank, as SQLite reads it
+			i += len(BOM)
 		case dialect == "influxql":
 			end, t := influxToken(s, i, prev)
 			if t.s != "" {
@@ -238,6 +240,38 @@ func ReturnsRows(dialect, stmt string) bool {
 	return false
 }
 
+// WithWrites reports a WITH whose own statement, behind the last CTE, is an INSERT, UPDATE, DELETE, MERGE or REPLACE. It
+// tells a count from rows, not a write from a read: that is IsReadOnly's, which doubts more.
+func WithWrites(dialect, stmt string) bool {
+	up := upper(scan(dialect, stmt))
+	for len(up) > 0 && up[0] == "(" {
+		up = up[1:]
+	}
+	if len(up) == 0 || up[0] != "WITH" {
+		return false
+	}
+	for depth, i := 0, 1; i < len(up); i++ {
+		switch up[i] {
+		case "(":
+			depth++
+			continue
+		case ")":
+			depth--
+			continue
+		}
+		if depth > 0 || up[i-1] != ")" { // the statement follows the ) of a CTE; elsewhere the word is a name
+			continue
+		}
+		switch up[i] {
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE":
+			return true
+		case "SELECT", "VALUES", "TABLE", "FROM":
+			return false
+		}
+	}
+	return false
+}
+
 var redisRead = map[string]bool{}
 
 func init() {
@@ -374,8 +408,10 @@ func sqlReadOnly(lexer, stmt string) bool {
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
 		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
-	case "FROM": // ClickHouse: FROM t SELECT a
-		return dialect == "clickhouse" && !hasWrite(ts)
+	case "FROM": // ClickHouse and DuckDB: FROM t SELECT a
+		return (dialect == "clickhouse" || dialect == "duckdb") && !hasWrite(ts)
+	case "PIVOT", "PIVOT_WIDER", "PIVOT_LONGER", "UNPIVOT", "SUMMARIZE":
+		return dialect == "duckdb" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":

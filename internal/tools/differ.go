@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -93,6 +94,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			if d.alterPlans[tableKey(*t)], err = d.plan(o, t); err != nil {
 				return fail(*t, err)
 			}
+			if child := d.remadeUnder(t); child != "" {
+				return fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
+			}
 		}
 	}
 
@@ -104,7 +108,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		rest.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
 			return !d.splitFKs || !(names["fk\x00"+fk.Name] || d.touched(tableKey(t), fk))
 		})
-		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool { return ix.Primary || d.dialect != "postgres" || !names["ix\x00"+ix.Name] })
+		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool {
+			return ix.Primary || d.dialect != "postgres" && d.dialect != "sqlite" || !names["ix\x00"+ix.Name]
+		})
 		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) {
 			continue
 		}
@@ -218,8 +224,27 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 	return append(append(append(early, creates...), alters...), late...), gone, nil
 }
 
+// remadeUnder is a table with rows that references t while the plan of t drops it and makes it again (SQLite), on either side of
+// the diff; "" for none. The planner only sees the keys the server has now.
+func (d *differ) remadeUnder(t *db.TableDef) string {
+	if d.dialect != "sqlite" || !slices.ContainsFunc(d.alterPlans[tableKey(*t)], func(s db.Statement) bool { return strings.HasPrefix(s.Text, "DROP TABLE ") }) {
+		return ""
+	}
+	for i, side := range [][]db.TableDef{d.from, d.to} {
+		for _, c := range side {
+			if i == 1 && d.old[tableKey(c)] == nil || strings.EqualFold(c.Name, t.Name) { // a new table is empty
+				continue
+			}
+			if has(c.ForeignKeys, func(fk db.ForeignKey) bool { return strings.EqualFold(fk.RefTable, t.Name) }) {
+				return c.Name
+			}
+		}
+	}
+	return ""
+}
+
 // newNames are the index and foreign key names the to side brings in, which a doomed table may still hold:
-// PostgreSQL index names are unique per schema, MySQL foreign key names per database.
+// PostgreSQL and SQLite index names are unique per schema, MySQL foreign key names per database.
 func (d *differ) newNames(added []db.TableDef) map[string]bool {
 	out := map[string]bool{}
 	note := func(t, o *db.TableDef) {

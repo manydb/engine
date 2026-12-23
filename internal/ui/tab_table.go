@@ -87,7 +87,7 @@ type tableTab struct {
 	loaded              structureLoadedMsg
 	structSeq           int
 	structCancel        []context.CancelFunc
-	fkEdits             map[string]*db.ForeignKey
+	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
@@ -159,8 +159,8 @@ func (t *tableTab) Context() string {
 	switch t.view {
 	case viewData:
 		return keymap.Grid
-	case viewDDL:
-		return keymap.Structure
+	case viewDDL, viewJSON, viewTree: // text to read, with keys of their own (viewKeys): no column to add or cell to set, as on the web
+		return keymap.Global
 	}
 	return keymap.Structure
 }
@@ -1220,7 +1220,7 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}
@@ -1325,10 +1325,10 @@ func (t *tableTab) DetailInfo() string {
 	}
 	for _, c := range t.cols {
 		if c.Name == g.Cols[g.col].Name {
-			return g.Cols[g.col].Name + ": " + columnInfo(c)
+			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
 	}
-	return g.Cols[g.col].Name + ": " + g.Cols[g.col].Type
+	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
 func (t *tableTab) Detail() []string {
@@ -1342,7 +1342,7 @@ func (t *tableTab) Detail() []string {
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, c.Name, detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(r.Cur[i])), "")
 	}
 	return out
 }
@@ -1371,7 +1371,7 @@ func (t *tableTab) View(th Theme, W, H int) string {
 func (t *tableTab) bodyView(th Theme, W, H int) string {
 	switch {
 	case t.err != "" && t.view == viewData: // a failed row load must not hide the structure / DDL views
-		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+t.ref.Name))
+		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+oneLine(t.ref.Name)))
 		for _, l := range wordWrap(t.err, max(10, W-6)) {
 			msg = append(msg, "    "+l)
 		}
@@ -1384,7 +1384,7 @@ func (t *tableTab) bodyView(th Theme, W, H int) string {
 		}
 		return pad(strings.Join(msg, "\n"), W, H)
 	case t.loading && len(t.grid.Cols) == 0 && t.view == viewData:
-		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+t.ref.Name+"…"), W, H)
+		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+oneLine(t.ref.Name)+"…"), W, H)
 	}
 	switch t.view {
 	case viewJSON:
@@ -1466,18 +1466,19 @@ func (t *tableTab) filterPills(th Theme) string {
 	}
 	var pills []string
 	for _, f := range ap.Filters {
-		col := f.Column
-		switch col {
+		col := oneLine(f.Column)
+		f.Value = oneLine(f.Value) // the filter as it is drawn
+		switch f.Column {
 		case db.AnyColumn:
 			col = "any column"
 		case db.RawColumn:
 			col, f.Op = "sql", "" // raw SQL has no operator
 		}
 		if !f.Enabled {
-			pills = append(pills, th.Dim.Background(bg).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
+			pills = append(pills, th.on(th.CurRow, th.Dim).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
 			continue
 		}
-		p := th.Bold.Background(bg).Render(" "+col) + th.Dim.Background(bg).Render(" "+f.Op)
+		p := th.Bold.Background(bg).Render(" "+col) + th.on(th.CurRow, th.Dim).Render(" "+f.Op)
 		if f.Value != "" {
 			p += lipgloss.NewStyle().Background(bg).Render(" " + f.Value)
 		}
@@ -1566,13 +1567,19 @@ func (t *tableTab) Hint(th Theme) string {
 		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
 		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
+	}
+	return th.chips(t.viewKeys()...)
+}
+
+// viewKeys are the key/label pairs of a view that is only read: DDL, Json and Tree.
+func (t *tableTab) viewKeys() []string {
+	switch {
 	case t.view == viewTree:
-		return th.chips("↵", "fold", "E/C", "expand/collapse all")
+		return []string{"↵", "fold", "E/C", "expand/collapse all"}
+	case t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView):
+		return []string{"j/k", "scroll", "c", "copy", "e", "edit view"}
 	}
-	if t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView) {
-		return th.chips("j/k", "scroll", "c", "copy", "e", "edit view")
-	}
-	return th.chips("j/k", "scroll", "c", "copy")
+	return []string{"j/k", "scroll", "c", "copy"}
 }
 
 func hexDump(b []byte) string {

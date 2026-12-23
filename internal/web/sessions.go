@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,8 @@ import (
 
 const (
 	maxCachedResults = 50
+	maxCachedBytes   = 256 << 20 // of all cached results together
+	smallResult      = 1 << 20   // one below this is never dropped for its bytes: 50 of them are nothing, and somebody may be editing it
 	maxSessions      = 32
 	idleSessionTTL   = time.Hour
 )
@@ -32,6 +35,7 @@ type cached struct {
 	stmt  string   // the query it came from, "" = a table page
 	grown db.Grown // for the rows Load more adds
 	tab   string   // the query tab that ran it, "" = a table page: its edits are sent on that tab's connection
+	size  int64    // about how many bytes res holds
 }
 
 // plan is a previewed change waiting for apply.
@@ -59,6 +63,7 @@ type session struct {
 	lost     atomic.Value // string: why the last keep-alive ping failed, "" = it answered
 	busy     int          // handlers currently running; the reaper leaves such a session alone
 	gen      int          // bumped whenever colCache is cleared, so a stale fetch is not stored
+	switches int          // bumped by resetCaches; a result's id ends with it, so one of another database is not read again on this one
 	migs     map[string]*tools.Migration
 	jobs     map[string]*job // background imports and searches
 	spooled  int64           // bytes reserved by import spools in flight (guarded by mu)
@@ -353,18 +358,53 @@ func (ss *session) rowLimit() int {
 	return st.RowLimit(ss.conn.Name, ss.srv.cfg().General.RowLimit)
 }
 
-// put stores a result and evicts the oldest beyond maxCachedResults.
+// put stores a result and evicts the oldest ones that are too many or too large together.
 func (ss *session) put(c *cached) string {
-	id := randID(6)
+	c.size = valueBytes(c.res.Rows, c.res.Docs)
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
+	id := fmt.Sprintf("%s%04x", randID(6), ss.switches)
 	ss.results[id] = c
 	ss.order = append(ss.order, id)
-	for len(ss.order) > maxCachedResults {
-		delete(ss.results, ss.order[0])
-		ss.order = ss.order[1:]
-	}
+	ss.evict(id)
 	return id
+}
+
+// evict drops the oldest results beyond maxCachedResults and maxCachedBytes, never the one named keep (caller holds ss.mu).
+func (ss *session) evict(keep string) {
+	n, total := len(ss.order), int64(0)
+	for _, id := range ss.order {
+		total += ss.results[id].size
+	}
+	ss.order = slices.DeleteFunc(ss.order, func(id string) bool {
+		size := ss.results[id].size
+		if id == keep || n <= maxCachedResults && (total <= maxCachedBytes || size < smallResult) {
+			return false
+		}
+		delete(ss.results, id)
+		n, total = n-1, total-size
+		return true
+	})
+}
+
+// valueBytes is about what rows and their documents take in memory: the text and bytes of the values, and a fixed part for each.
+func valueBytes(rows [][]any, docs []string) int64 {
+	n := 0
+	for _, row := range rows {
+		n += 32 * len(row)
+		for _, v := range row {
+			switch x := v.(type) {
+			case string:
+				n += len(x)
+			case []byte:
+				n += len(x)
+			}
+		}
+	}
+	for _, d := range docs { // a nested value is counted here
+		n += len(d)
+	}
+	return int64(n)
 }
 
 func (ss *session) result(id string) (*cached, error) {
@@ -373,18 +413,24 @@ func (ss *session) result(id string) (*cached, error) {
 	if c := ss.results[id]; c != nil {
 		return c, nil
 	}
-	return nil, bad("unknown or evicted result %q; reload the table", id)
+	e := &apiErr{Code: http.StatusBadRequest, Msg: fmt.Sprintf("unknown or evicted result %q; reload the table", id)}
+	if strings.HasSuffix(id, fmt.Sprintf("%04x", ss.switches)) { // the web reads the rows again and keeps the changes made on them
+		e.Extra = map[string]any{"evicted": true}
+	}
+	return nil, e
 }
 
 // grow puts the next rows below a cached result, so that row numbers mean the same here and in the browser.
 func (ss *session) grow(id string, c *cached, add [][]any, more bool, grown db.Grown) error {
 	res, next := *c.res, *c
 	res.Rows, res.Truncated, next.res, next.grown = append(slices.Clip(c.res.Rows), add...), more, &res, grown // a plan may be reading c
+	next.size += valueBytes(add, nil)
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	switch ss.results[id] {
 	case c:
 		ss.results[id] = &next
+		ss.evict(id)
 	case nil: // evicted meanwhile: a commit says so
 	default:
 		return bad("another request loaded more of this result; try again")
@@ -434,6 +480,7 @@ func (ss *session) resetCaches() {
 	ss.plans = map[string]*plan{}
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
+	ss.switches++
 	ss.mu.Unlock()
 }
 

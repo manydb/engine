@@ -26,8 +26,8 @@ func ProgramOptions() []tea.ProgramOption {
 
 // colourProfile takes over what Bubble Tea found out about the terminal.
 func (a *App) colourProfile(p colorprofile.Profile) {
-	if none := p == colorprofile.NoTTY || p == colorprofile.ASCII; none != noColours {
-		noColours = none
+	if none := p == colorprofile.NoTTY || p == colorprofile.ASCII; none != noColours || p != drawnColours {
+		noColours, drawnColours = none, p
 		a.th = NewTheme(a.d.Cfg.Theme)
 	}
 }
@@ -37,7 +37,7 @@ func withoutColours(t Theme) Theme {
 	if noColours {
 		t.SelRow, t.TabActive, t.Prefix = t.SelRow.Reverse(true), t.TabActive.Reverse(true), t.Prefix.Reverse(true)
 		t.SelCell = t.SelCell.Reverse(true) // bold, which tells the cursor from the selection around it
-		t.Modified = t.Modified.Underline(true)
+		t.Modified, t.SelBlur = t.Modified.Underline(true), t.SelRow.Faint(true)
 	}
 	return t
 }

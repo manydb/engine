@@ -257,6 +257,11 @@ func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if new == nil {
 		return nil, errors.New("no table definition")
 	}
+	if s.E.PlanTable != nil {
+		if out, handled, err := s.E.PlanTable(s, old, new); handled || err != nil {
+			return out, err
+		}
+	}
 	n := *new
 	if n.Schema == "" && s.E.Caps.Schemas {
 		n.Schema = s.CurrentSchema()
