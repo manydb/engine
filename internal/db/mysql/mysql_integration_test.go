@@ -516,6 +516,98 @@ func TestIntegrationProcesses(t *testing.T) {
 	}
 }
 
+// #488: KILL QUERY does nothing to a connection that is asleep: it has to be ended to free its locks, and only when the
+// user was told so.
+func TestIntegrationKillSleeping(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	tbl := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+q(tbl)+" (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=InnoDB")
+	exec(t, s, "INSERT INTO "+q(tbl)+" VALUES (5, 'a')")
+	pin := func() (db.Session, string) {
+		p, err := s.Pin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.Close() })
+		r, err := p.Exec(ctx, "SELECT CONNECTION_ID()", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, db.FormatValue(r.Rows[0][0])
+	}
+	find := func(id string) *db.ProcessInfo {
+		ps, err := s.Processes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range ps {
+			if p.ID == id {
+				return &p
+			}
+		}
+		return nil
+	}
+	holder, id := pin()
+	for _, stmt := range []string{"BEGIN", "UPDATE " + q(tbl) + " SET v = 'locked' WHERE id = 5"} {
+		if _, err := holder.Exec(ctx, stmt, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p := find(id); p == nil || !p.Ends || p.State != "Sleep" || !strings.Contains(p.Note, "ends the connection") {
+		t.Fatalf("listed as %+v", p)
+	}
+	if err := s.Kill(ctx, id); err == nil || !strings.Contains(err.Error(), "its statement has ended") || find(id) == nil {
+		t.Errorf("Kill, which was only asked to stop a statement: %v", err)
+	}
+	exec(t, s, "KILL QUERY "+id) // of another client: MariaDB shows the connection as Killed from now on, and it stays
+	if p := find(id); p == nil || !p.Ends {
+		t.Fatalf("after a KILL QUERY listed as %+v", p)
+	}
+	if err := db.EndProcess(ctx, s, id, true); err != nil {
+		t.Fatal(err)
+	}
+	if p := find(id); p != nil {
+		t.Errorf("still there: %+v", p)
+	}
+	other, _ := pin()
+	for _, stmt := range []string{"SET innodb_lock_wait_timeout = 2", "UPDATE " + q(tbl) + " SET v = 'x' WHERE id = 5 AND v = 'a'"} {
+		if r, err := other.Exec(ctx, stmt, 0); err != nil || strings.HasPrefix(stmt, "UPDATE") && r.Affected != 1 {
+			t.Errorf("the lock is still held, or the change was kept: %+v %v", r, err)
+		}
+	}
+	for _, ends := range []bool{false, true} {
+		if err := db.EndProcess(ctx, s, id, ends); err == nil || !strings.Contains(err.Error(), "no such process") {
+			t.Errorf("gone, ends %v: %v", ends, err)
+		}
+	}
+
+	// a connection that runs a statement again by now is not ended
+	busy, id := pin()
+	done := make(chan error, 1)
+	go func() { _, err := busy.Exec(ctx, "SELECT SLEEP(20) /* qa_fix_proc */", 0); done <- err }()
+	for i := 0; i < 50 && find(id).Ends; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if p := find(id); p.Ends || !strings.Contains(p.Note, "the connection stays") {
+		t.Errorf("listed as %+v", p)
+	}
+	if err := db.EndProcess(ctx, s, id, true); err == nil || !strings.Contains(err.Error(), "not asleep any more") {
+		t.Errorf("%v", err)
+	}
+	if err := s.Kill(ctx, id); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the statement still runs")
+	}
+	if r, err := busy.Exec(ctx, "SELECT CONNECTION_ID()", 0); err != nil || db.FormatValue(r.Rows[0][0]) != id {
+		t.Errorf("its connection: %+v %v", r, err)
+	}
+}
+
 func TestIntegrationPlanApply(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()
