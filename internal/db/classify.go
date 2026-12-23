@@ -95,13 +95,13 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(s[i:], strings.Repeat(string(c), 3)):
 			i = tripleEnd(s, i)
 			out = append(out, tok{s: string(c)})
-		case c == '\'' || c == '"' || c == '`':
+		case pg && c == '\'':
+			i = pgString(s, i, escapes(lex, c, pgEscapes(s, i)))
+			out = append(out, tok{s: "'"})
+		case c == '\'' || c == '"' || c == '`' && !r.tick:
 			backslash := r.backslash
 			if c == '`' && (dialect == "mysql" || dialect == "mariadb") {
 				backslash = false
-			}
-			if pg && c == '\'' && i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') && (i < 2 || !isWord(s[i-2])) {
-				backslash = true // E'...' strings
 			}
 			if dialect == "clickhouse" {
 				backslash = true
@@ -129,6 +129,21 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 				_, w := utf8.DecodeRuneInString(s[i:])
 				i += w
 				continue
+			}
+			out = append(out, tok{s: s[i:j], word: true})
+			i = j
+		case pg && c >= '0' && c <= '9': // servers before 15 read 1INTO as two words
+			j := i
+			for j < n && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			if e := j; e < n && s[e]|32 == 'e' {
+				if e++; e < n && (s[e] == '+' || s[e] == '-') {
+					e++
+				}
+				for ; e < n && s[e] >= '0' && s[e] <= '9'; e++ {
+					j = e + 1
+				}
 			}
 			out = append(out, tok{s: s[i:j], word: true})
 			i = j
@@ -425,13 +440,14 @@ type lexRules struct {
 	nested    bool // /* /* */ */ nests (SQL Server; PostgreSQL has it through pg)
 	qquote    bool // q'[...]' alternative quoting (Oracle)
 	cr        bool // a carriage return ends a -- comment too (PostgreSQL, SQL Server)
+	tick      bool // ` is a character of operators, not a quote (PostgreSQL)
 	triple    bool // '''...''' and """...""" strings (BigQuery)
 }
 
 func rulesFor(dialect string) lexRules {
 	switch dialect {
 	case "postgres", "duckdb": // DuckDB parses with libpg_query: same comments, E'' and $$ rules
-		return lexRules{pg: true, dollar: true, cr: true}
+		return lexRules{pg: true, dollar: true, cr: true, tick: true}
 	case "sqlite":
 		return lexRules{bracket: true}
 	case "cql":

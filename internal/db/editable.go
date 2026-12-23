@@ -291,8 +291,16 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(s[i:], strings.Repeat(string(c), 3)):
 			i = tripleEnd(s, i)
 			toks = append(toks, sqlTok{quoted: true, str: true})
-		case c == '\'' || c == '"' || c == '`':
-			backslash := r.backslash && (c != '`' || !my) || r.pg && c == '\'' && i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') && (i < 2 || !isWord(s[i-2]))
+		case r.pg && c == '\'':
+			esc := escapes(lex, c, pgEscapes(s, i))
+			j := pgString(s, i, esc)
+			if j <= i+1 || s[j-1] != c {
+				return nil, false
+			}
+			toks = append(toks, sqlTok{s: pgStringValue(s, i, j, esc), quoted: true, str: true})
+			i = j
+		case c == '\'' || c == '"' || c == '`' && !r.tick:
+			backslash := r.backslash && (c != '`' || !my)
 			j := skipQuoted(s, i, escapes(lex, c, backslash))
 			if j > n || j <= i+1 || s[j-1] != c {
 				return nil, false

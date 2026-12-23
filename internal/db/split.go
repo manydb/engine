@@ -116,13 +116,12 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			i = qQuoteEnd(text, i)
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(text[i:], strings.Repeat(string(c), 3)):
 			i = tripleEnd(text, i)
-		case c == '\'' || c == '"' || c == '`':
+		case pg && c == '\'':
+			i = pgString(text, i, escapes(lex, c, pgEscapes(text, i)))
+		case c == '\'' || c == '"' || c == '`' && !r.tick:
 			backslash := r.backslash
 			if c == '`' && (dialect == "mysql" || dialect == "mariadb") {
 				backslash = false // only doubling escapes inside MySQL backticks
-			}
-			if pg && c == '\'' && i > 0 && (text[i-1] == 'E' || text[i-1] == 'e') && (i < 2 || !isWord(text[i-2])) {
-				backslash = true // E'...' strings treat backslash as an escape
 			}
 			i = skipQuoted(text, i, escapes(lex, c, backslash))
 		case c == '[' && r.bracket: // SQLite and SQL Server [identifier]
@@ -302,7 +301,7 @@ func skipQuoted(s string, i int, backslash bool) int {
 	return i
 }
 
-var dollarRe = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)?\$`)
+var dollarRe = regexp.MustCompile(`^\$([A-Za-z_\x80-\x{10ffff}][A-Za-z0-9_\x80-\x{10ffff}]*)?\$`)
 
 func dollarTag(s string, i int) string {
 	// $1 style parameters are not tags: the regexp requires $ident$ or $$.

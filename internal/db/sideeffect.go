@@ -120,6 +120,21 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(sql[i:], strings.Repeat(string(c), 3)):
 			i = tripleEnd(sql, i)
 			b.WriteString("''")
+		case r.pg && c == '\'':
+			esc := escapes(lex, c, pgEscapes(sql, i))
+			end := pgString(sql, i, esc)
+			b.WriteString(lit(pgStringValue(sql, i, end, esc)))
+			i = end
+		case r.pg && c == '\v': // a blank to PostgreSQL 16, but not to a regular expression
+			b.WriteByte(' ')
+			i++
+		case r.pg && identByte(c): // whole, so that the $ in a name opens no string
+			j := i
+			for j < len(sql) && pgIdent(sql[j]) {
+				j++
+			}
+			b.WriteString(sql[i:j])
+			i = j
 		case c == '\'':
 			// backslash escapes: PostgreSQL only in E'...'
 			esc := r.backslash || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
@@ -152,7 +167,7 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 			}
 			b.WriteByte(c)
 			i++
-		case c == '"' || c == '`':
+		case c == '"' || c == '`' && !r.tick:
 			esc := escapes(lex, c, r.backslash && (c != '`' || !my))
 			j := i + 1
 			for j < len(sql) {
