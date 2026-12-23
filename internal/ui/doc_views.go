@@ -55,8 +55,11 @@ func parseOrdered(dec *json.Decoder) (*jnode, error) {
 	case json.Number:
 		return &jnode{kind: 'v', val: d.String()}, nil
 	default:
-		b, _ := json.Marshal(d)
-		return &jnode{kind: 'v', val: string(b)}, nil
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // & < > as they are stored
+		enc.Encode(d)
+		return &jnode{kind: 'v', val: strings.TrimSuffix(b.String(), "\n")}, nil
 	}
 }
 

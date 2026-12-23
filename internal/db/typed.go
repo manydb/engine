@@ -4,12 +4,22 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // TypeValues turns the text typed for a cell into the value its column needs, for the types where the server would
 // store the text as something else without an error: MySQL reads '6' for a BIT column as the character code 54, and
-// SQLite keeps 'true' in a BOOLEAN column as text, which counts as false. types maps column names to their types.
+// SQLite keeps 'true' in a BOOLEAN column as text, which counts as false. types maps column names to their types. On
+// ClickHouse nothing is converted: a value that the column cannot hold is an error (see ClickHouseHolds).
 func TypeValues(dialect string, types map[string]string, kvs []KeyVal) ([]KeyVal, error) {
+	if dialect == "clickhouse" {
+		for _, kv := range kvs {
+			if why := ClickHouseHolds(types[kv.Col], kv.Val, func() *time.Location { return time.UTC }); why != "" {
+				return nil, fmt.Errorf("column %q: %s", kv.Col, why)
+			}
+		}
+		return kvs, nil
+	}
 	conv := map[string]func(string, any) (any, bool){"mysql": mysqlBit, "sqlite": sqliteBool}[dialect]
 	if conv == nil {
 		return kvs, nil

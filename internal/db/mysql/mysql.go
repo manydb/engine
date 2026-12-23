@@ -457,6 +457,25 @@ func (s *session) colsOfType(ctx context.Context, ref db.ObjRef, typ string) (ma
 	return out, nil
 }
 
+type exactKey struct{}
+
+// exact makes the queries of ctx prepared ones when the table has a FLOAT column: in the text that the server sends
+// otherwise, such a value has six digits, and a row whose key was cut is not found again.
+func (s *session) exact(ctx context.Context, ref db.ObjRef) context.Context {
+	if cols, err := s.colsOfType(ctx, ref, "float"); err != nil || len(cols) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, exactKey{}, true)
+}
+
+// exactSelect is exact for a statement of the editor whose rows can be edited.
+func (s *session) exactSelect(ctx context.Context, stmt string) context.Context {
+	if schema, table, ok := db.EditableSelect(stmt, s.Caps().Lexer()); ok {
+		return s.exact(ctx, db.ObjRef{Schema: schema, Name: table})
+	}
+	return ctx
+}
+
 // convertArg turns the UI's special cell values into driver values.
 func convertArg(a any) any {
 	switch a {
@@ -486,7 +505,7 @@ func isDDL(text string) bool {
 		return false
 	}
 	switch strings.ToUpper(f[0]) {
-	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE":
+	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "GRANT", "REVOKE":
 		return true
 	}
 	return false
@@ -644,7 +663,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if db.SwitchesDatabase("mysql", stmt) {
 		return s.useUnnamed(ctx, stmt)
 	}
-	res, err := s.query(ctx, stmt, nil, limit)
+	res, err := s.query(s.exactSelect(ctx, stmt), stmt, nil, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -755,6 +774,10 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	if len(types) == 0 { // no row set: ask the same connection how many rows changed
 		rows.Close()
+		switch sqlbase.FirstWord(q) {
+		case "SAVEPOINT", "RELEASE", "ROLLBACK": // they never change rows, and an import sends two for each batch
+			return &db.Result{Message: affectedMessage(0)}, nil
+		}
 		var n int64
 		if err := c.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&n); err != nil {
 			return nil, fmt.Errorf("row count: %w", err)
@@ -795,6 +818,10 @@ func normalize(v any, typ string) any {
 	switch x := v.(type) {
 	case []byte:
 		return fromBytes(x, typ)
+	case int64:
+		if typ == "UNSIGNED BIGINT" { // a prepared statement answers the small ones so
+			return uint64(x)
+		}
 	case int8:
 		return int64(x)
 	case int16:
@@ -969,7 +996,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		text = edit(text)
 	}
 	start := time.Now()
-	res, err := s.query(ctx, text, args, 0)
+	res, err := s.query(s.exact(ctx, q.ObjRef), text, args, 0)
 	if err != nil {
 		return nil, err
 	}

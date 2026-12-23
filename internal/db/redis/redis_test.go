@@ -339,6 +339,9 @@ func TestPlanAdmin(t *testing.T) {
 	if _, err := s.PlanTable(nil, nil); err == nil {
 		t.Error("PlanTable should fail")
 	}
+	if c := s.Caps(); !c.NoNewDB || c.NoDatabases {
+		t.Errorf("a db index is emptied, not created: %+v", c)
+	}
 }
 
 func TestParseClientList(t *testing.T) {

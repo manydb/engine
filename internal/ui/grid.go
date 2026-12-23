@@ -50,6 +50,7 @@ type gridRow struct {
 
 type gridSnapshot struct {
 	rows     []*gridRow
+	extra    any
 	row, col int
 }
 
@@ -69,6 +70,7 @@ type Grid struct {
 	edit                 *lineEdit
 	editStart            string // text the cell editor opened with
 	undo, redo           []gridSnapshot
+	extra                any // edits of the owner that belong to no single row, for undo: replaced, never changed in place
 	SortCol              string
 	SortDesc             bool
 	Sorts                []db.Sort // server-side sort keys: with more than one the header numbers them (▲1 ▼2)
@@ -274,7 +276,7 @@ func (g *Grid) inSelection(r, c int) bool {
 // snapshot keeps the old row and an undo step costs one pointer per row, not a copy of every cell.
 func (g *Grid) snapshot() {
 	g.untouched = false
-	s := gridSnapshot{row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
+	s := gridSnapshot{extra: g.extra, row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
 	g.undo = append(g.undo, s)
 	depth := 50
 	if len(g.Rows) > 20000 { // huge results: keep the undo stack small
@@ -301,7 +303,7 @@ func (g *Grid) own(i int) *gridRow {
 }
 
 func (g *Grid) restore(s gridSnapshot) {
-	g.Rows, g.row, g.col = s.rows, s.row, s.col
+	g.Rows, g.extra, g.row, g.col = s.rows, s.extra, s.row, s.col
 	g.row = clamp(g.row, 0, len(g.Rows)-1)
 	g.selecting, g.edit = false, nil // the old anchor may point past the restored rows
 	g.scroll()

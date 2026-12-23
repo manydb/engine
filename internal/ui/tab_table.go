@@ -87,7 +87,7 @@ type tableTab struct {
 	loaded              structureLoadedMsg
 	structSeq           int
 	structCancel        []context.CancelFunc
-	fkEdits             map[string]*db.ForeignKey
+	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
@@ -159,8 +159,8 @@ func (t *tableTab) Context() string {
 	switch t.view {
 	case viewData:
 		return keymap.Grid
-	case viewDDL:
-		return keymap.Structure
+	case viewDDL, viewJSON, viewTree: // text to read, with keys of their own (viewKeys): no column to add or cell to set, as on the web
+		return keymap.Global
 	}
 	return keymap.Structure
 }
@@ -1220,7 +1220,7 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}
@@ -1567,13 +1567,19 @@ func (t *tableTab) Hint(th Theme) string {
 		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
 		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
+	}
+	return th.chips(t.viewKeys()...)
+}
+
+// viewKeys are the key/label pairs of a view that is only read: DDL, Json and Tree.
+func (t *tableTab) viewKeys() []string {
+	switch {
 	case t.view == viewTree:
-		return th.chips("↵", "fold", "E/C", "expand/collapse all")
+		return []string{"↵", "fold", "E/C", "expand/collapse all"}
+	case t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView):
+		return []string{"j/k", "scroll", "c", "copy", "e", "edit view"}
 	}
-	if t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView) {
-		return th.chips("j/k", "scroll", "c", "copy", "e", "edit view")
-	}
-	return th.chips("j/k", "scroll", "c", "copy")
+	return []string{"j/k", "scroll", "c", "copy"}
 }
 
 func hexDump(b []byte) string {

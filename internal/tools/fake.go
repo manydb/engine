@@ -15,8 +15,12 @@ import (
 var words = strings.Fields("alpha bravo cedar delta ember fjord grove harbor iris juniper kilo lumen maple nova onyx pearl quartz river sable tundra")
 
 // intMax is the largest value of the integer type x (unsigned halves are not worth the guess).
-func intMax(x string) int64 {
+func intMax(dialect, x string) int64 {
 	switch {
+	case dialect == "clickhouse" && strings.Contains(x, "int8"): // eight bytes on PostgreSQL
+		return 127
+	case dialect == "clickhouse" && strings.Contains(x, "int16"):
+		return 1<<15 - 1
 	case strings.Contains(x, "tinyint"):
 		return 127
 	case strings.Contains(x, "smallint"):
@@ -53,7 +57,7 @@ func FakeRows(dialect string, cols []db.Column, n int, seed int64) []db.Change {
 			var v any
 			if col.PK && wholeNumber(x) {
 				// a seeded offset keeps clear of the 1..N ids a table usually already has; tiny types wrap and the insert fails loudly
-				hi := intMax(x)
+				hi := intMax(dialect, x)
 				v = (pkBase(hi, n, seed) + int64(i) + 1) % (hi + 1)
 			} else if v = fakeValue(rng, now, dialect, x, col.Type); v == nil {
 				switch {
@@ -158,10 +162,7 @@ func fakeValue(rng *rand.Rand, now time.Time, dialect, x, typ string) any {
 	case name == "oid":
 		return int64(rng.IntN(1000) + 1)
 	case wholeNumber(x):
-		if dialect == "clickhouse" && name == "int8" {
-			return int64(rng.IntN(128))
-		}
-		return int64(rng.IntN(int(min(1000, intMax(x)))))
+		return int64(rng.IntN(int(min(1000, intMax(dialect, x)))))
 	case has("bool"):
 		return rng.IntN(2) == 0
 	case has("numeric", "decimal", "number"):

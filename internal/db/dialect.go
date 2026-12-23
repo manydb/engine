@@ -50,6 +50,8 @@ type Dialect struct {
 	loose map[string]bool
 	// json are the types (json or jsonb) of the JSON columns: a value is compared with them as JSON, not as text.
 	json map[string]string
+	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.
+	number map[string]string
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

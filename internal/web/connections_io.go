@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"manydb/internal/config"
 	"net/http"
+	"slices"
 )
 
 // exportConns takes {Passphrase, Passwords, Group} as a POST body, never the URL, so the passphrase stays out of
@@ -72,7 +73,11 @@ func (s *Server) importConns(r *http.Request) (any, error) {
 			}
 			s.stamp = s.connStamp()
 		}
-		s.o.Conns = append(s.o.Conns, addedConns...)
+		before := s.o.Conns
+		s.o.Conns = append(slices.Clone(before), addedConns...)
+		if err := s.listChanged(before, s.o.Conns); err != nil {
+			return nil, err
+		}
 	}
 	if dropped == nil {
 		dropped = []string{}

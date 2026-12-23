@@ -139,3 +139,72 @@ func TestRealServer(t *testing.T) {
 		t.Error("read_only let a DELETE through")
 	}
 }
+
+// TestRealServerSchemaDiff plans and sends a change that needs the table made again, over the pipeline endpoint.
+func TestRealServerSchemaDiff(t *testing.T) {
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
+	}
+	url := os.Getenv("MANYDB_TEST_URL_LIBSQL")
+	if url == "" {
+		url = "libsql://127.0.0.1:58080"
+	}
+	c, err := config.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := db.Lookup(config.LibSQL)
+	s, err := d.Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	exec := func(q string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	ref := db.ObjRef{Name: "it_diff", Kind: db.KindTable}
+	def := func(create ...string) *db.TableDef {
+		t.Helper()
+		exec("DROP TABLE IF EXISTS it_diff")
+		for _, q := range create {
+			exec(q)
+		}
+		out := &db.TableDef{Name: ref.Name}
+		var err error
+		if out.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if out.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if out.Source, err = s.(db.TableSourcer).TableSource(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	defer exec("DROP TABLE IF EXISTS it_diff")
+	want := def("CREATE TABLE it_diff (id INTEGER PRIMARY KEY, a TEXT DEFAULT (lower('Q')), b INT AS (id * 2), c TEXT UNIQUE)", "CREATE INDEX it_diff_a ON it_diff (lower(a))")
+	have := def("CREATE TABLE it_diff (id INTEGER PRIMARY KEY, a INT)", "INSERT INTO it_diff VALUES (1, 10), (2, 20)")
+	st, err := s.PlanTable(have, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatalf("%v\n%v", err, st)
+	}
+	if got := exec("SELECT id, a, b FROM it_diff ORDER BY id").Rows; !reflect.DeepEqual(got, [][]any{{int64(1), "10", int64(2)}, {int64(2), "20", int64(4)}}) {
+		t.Error(got)
+	}
+	now := &db.TableDef{Name: ref.Name}
+	now.Columns, _ = s.Columns(ctx, ref)
+	now.Indexes, _ = s.Indexes(ctx, ref)
+	now.Source, _ = s.(db.TableSourcer).TableSource(ctx, ref)
+	if st, err := s.PlanTable(now, want); err != nil || len(st) > 0 {
+		t.Errorf("a second diff: %v %v", st, err)
+	}
+}
