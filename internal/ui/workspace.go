@@ -797,7 +797,10 @@ func (w *Workspace) action(name string) tea.Cmd {
 		}
 		return w.newQueryTab("")
 	case "close_tab":
-		if t := w.tab(); t != nil && t.Dirty() {
+		if w.tab() == nil {
+			return w.a.say("no tabs open")
+		}
+		if t := w.tab(); t.Dirty() {
 			w.askClose(t, func() tea.Cmd { w.closeTab(indexOf(w.tabs, t)); return nil })
 			return nil
 		}
@@ -851,6 +854,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if t, ok := w.tab().(interface{ Do(string) tea.Cmd }); ok {
 			return t.Do(name)
 		}
+		return w.nothing(name)
 	case "triggers":
 		if t, ok := w.tab().(*tableTab); ok {
 			return w.triggerMenu(t.ref)
@@ -902,9 +906,107 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if cmd, ok := w.paletteAction(name); ok {
 			return cmd
 		}
-		return w.a.say("%q is not available here", name)
+		if t := w.tab(); t != nil && w.focusSB { // as on the web, the open tab answers whichever pane has the keys
+			ctx := w.bindingOf(name).Context
+			if ok, cmd := t.Action(name); ok {
+				if view := strings.HasPrefix(name, "show_") && (w.caps.Document || name != "show_json" && name != "show_tree"); view || ctx != keymap.Global {
+					w.focusSB = false // the keys go to what was asked for
+				}
+				return cmd
+			}
+		}
+		return w.nothing(name)
 	}
 	return nil
+}
+
+// bindingOf is the binding whose words name an action: of the focused pane, then of the open tab, then of any.
+func (w *Workspace) bindingOf(action string) keymap.Binding {
+	ctxs := []string{w.context(), keymap.Global}
+	if t := w.tab(); t != nil {
+		ctxs = append(ctxs, t.Context())
+	}
+	all := w.a.d.Keys.All()
+	for _, ctx := range ctxs {
+		for _, b := range all {
+			if b.Action == action && b.Context == ctx {
+				return b
+			}
+		}
+	}
+	for _, b := range all {
+		if b.Action == action {
+			return b
+		}
+	}
+	return keymap.Binding{Action: action, Desc: strings.ReplaceAll(action, "_", " ")}
+}
+
+// nothing says that an action does nothing here, in the words of the help (and of the web).
+func (w *Workspace) nothing(action string) tea.Cmd {
+	return w.a.say("%s: nothing to do here", w.bindingOf(action).Desc)
+}
+
+var paneNames = map[string]string{keymap.Sidebar: "the sidebar", keymap.Grid: "the data grid", keymap.Structure: "the structure view",
+	keymap.Editor: "the SQL editor", keymap.Results: "the results", keymap.FilterBar: "the filter bar"}
+
+// elsewhereKey is the text for a key after the prefix that only works in another pane: where, and the key that goes
+// there from here. "" when no pane has the key.
+func (w *Workspace) elsewhereKey(key string) string {
+	here, t := w.context(), w.tab()
+	type place struct{ ctx, by string }
+	var places []place
+	if t != nil {
+		inTab := here != keymap.Sidebar && here != keymap.Console
+		step := func(by string) string { // a move between the panes of the tab
+			if !inTab {
+				return "" // two steps away
+			}
+			return by
+		}
+		if !inTab {
+			places = append(places, place{t.Context(), "focus_right"})
+		}
+		if q := queryOf(t); q != nil {
+			places = append(places, place{keymap.Editor, step("focus_up")})
+			by := "" // nothing to go to before a run
+			if len(q.res) > 0 && !q.hideResults {
+				by = step("focus_down")
+			}
+			places = append(places, place{keymap.Results, by})
+		} else if tt, ok := t.(*tableTab); ok && tt.view != viewData {
+			places = append(places, place{keymap.Grid, "show_data"})
+		} else if ok {
+			places = append(places, place{keymap.Structure, "show_structure"})
+		}
+	}
+	places = append(places, place{keymap.Sidebar, "focus_left"})
+	for _, ctx := range []string{keymap.Grid, keymap.Editor, keymap.Results, keymap.Structure, keymap.FilterBar} { // not open now
+		places = append(places, place{ctx, ""})
+	}
+	for _, p := range places {
+		for _, b := range w.a.d.Keys.All() {
+			if b.Context != p.ctx || b.Key != key || b.NoPrefix || b.Context == here {
+				continue
+			}
+			msg := b.Desc + " works in " + paneNames[p.ctx]
+			if k := w.goKey(p.by); k != "" {
+				msg += " (" + k + " goes there)"
+			}
+			return msg
+		}
+	}
+	return ""
+}
+
+// goKey is the key of a global action as it is typed: without the prefix when it has such a binding.
+func (w *Workspace) goKey(action string) string {
+	for _, b := range w.a.d.Keys.All() {
+		if b.NoPrefix && b.Context == keymap.Global && b.Action == action {
+			return keymap.Display(b.Key)
+		}
+	}
+	return boundKey(w.a.d.Keys, keymap.Global, action)
 }
 
 func (w *Workspace) reloadTab() tea.Cmd {
@@ -934,7 +1036,7 @@ func (w *Workspace) discard() tea.Cmd {
 		Pending() int
 	})
 	if !ok {
-		return nil
+		return w.nothing("discard")
 	}
 	do := func() tea.Cmd {
 		t.Discard()
