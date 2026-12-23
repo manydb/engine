@@ -118,7 +118,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 	defer rows.Close()
 	var out []db.Column
 	spatial := false
-	var binDefs map[string]string // MariaDB binary defaults, which information_schema mangles
+	var binDefs map[string]string // binary defaults, which information_schema mangles
 	for rows.Next() {
 		var name, typ, nullable, extra, key, dataType, comment, tableType string
 		var def, coll, gen sql.NullString
@@ -132,7 +132,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 		}
 		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI"}
 		c.Default, c.HasDef = columnDefault(dataType, def, extra, s.maria)
-		if s.maria && c.HasDef && (dataType == "binary" || dataType == "varbinary") {
+		if c.HasDef && !strings.Contains(extra, "DEFAULT_GENERATED") && (dataType == "binary" || dataType == "varbinary") {
 			if binDefs == nil {
 				if binDefs, err = s.binaryDefaults(ctx, ref); err != nil {
 					return nil, err
@@ -152,7 +152,10 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if spatial && !s.maria {
+	if s.maria {
+		rows.Close() // a pinned session has one connection
+		s.addMariaExtras(ctx, ref, out, spatial)
+	} else if spatial {
 		s.addSRID(ctx, ref, out)
 	}
 	return out, nil
@@ -183,7 +186,8 @@ func (s *session) addSRID(ctx context.Context, ref db.ObjRef, cols []db.Column) 
 }
 
 // binaryDefaults reads DEFAULT literals of binary columns from SHOW CREATE TABLE with binary results:
-// information_schema.COLUMN_DEFAULT has already pushed them through utf8 (0xFF -> '?'). Returns column -> 0x... literal.
+// information_schema.COLUMN_DEFAULT has already pushed them through utf8 (MariaDB: 0xFF -> '?') or cut the zero bytes at
+// the end (MySQL 8: 0xFF00 -> 0xFF). Returns column -> 0x... literal.
 func (s *session) binaryDefaults(ctx context.Context, ref db.ObjRef) (map[string]string, error) {
 	conn, err := s.db().Conn(ctx)
 	if err != nil {
@@ -201,6 +205,10 @@ func (s *session) binaryDefaults(ctx context.Context, ref db.ObjRef) (map[string
 	}
 	out := map[string]string{}
 	for _, line := range strings.Split(string(ddl), "\n") {
+		if m := hexDefaultLine.FindStringSubmatch(line); m != nil {
+			out[strings.ReplaceAll(m[1], "``", "`")] = m[2]
+			continue
+		}
 		m := binDefaultLine.FindStringSubmatch(line)
 		if m == nil {
 			continue
@@ -211,6 +219,8 @@ func (s *session) binaryDefaults(ctx context.Context, ref db.ObjRef) (map[string
 }
 
 var binDefaultLine = regexp.MustCompile("^  `((?:[^`]|``)+)` (?:var)?binary\\(\\d+\\).* DEFAULT '((?:[^'\\\\]|\\\\.|'')*)'")
+
+var hexDefaultLine = regexp.MustCompile("^  `((?:[^`]|``)+)` (?:var)?binary\\(\\d+\\)[^']* DEFAULT (0x[0-9A-Fa-f]+)")
 
 // unquoteBytes undoes the escaping of a SQL string literal body.
 func unquoteBytes(s string) string {
@@ -338,8 +348,39 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 		last := &out[len(out)-1]
 		last.Columns = append(last.Columns, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.indexOptions(ctx, ref, out)
+	return out, nil
 }
+
+// indexOptions reads what information_schema does not tell in every version, a comment, INVISIBLE / IGNORED and the
+// full-text parser, from the end of each key's line in SHOW CREATE TABLE. Without it the indexes are still right to show.
+func (s *session) indexOptions(ctx context.Context, ref db.ObjRef, ixs []db.Index) {
+	if len(ixs) == 0 || len(ixs) == 1 && ixs[0].Primary {
+		return
+	}
+	ddl, err := s.DDL(ctx, db.ObjRef{Schema: ref.Schema, Name: ref.Name, Kind: db.KindTable})
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(ddl, "\n") {
+		m := keyLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		name := strings.ReplaceAll(m[1], "``", "`")
+		if i := slices.IndexFunc(ixs, func(x db.Index) bool { return x.Name == name }); i >= 0 {
+			ixs[i].Options = strings.TrimSpace(versioned.ReplaceAllString(m[2], "$1"))
+		}
+	}
+}
+
+var (
+	keyLine   = regexp.MustCompile("^  (?:UNIQUE |FULLTEXT |SPATIAL )?KEY `((?:[^`]|``)+)` \\(.*?\\)((?: (?:USING \\w+|KEY_BLOCK_SIZE=\\d+|COMMENT '(?:[^'\\\\]|\\\\.|'')*'|IGNORED|/\\*!\\d+ .*? ?\\*/))*) *,?$")
+	versioned = regexp.MustCompile(`/\*!\d+ (.*?) ?\*/`)
+)
 
 // hasIndexExpr: statistics.EXPRESSION (functional key parts) exists since MySQL 8.0.13; MariaDB has neither.
 func hasIndexExpr(info string) bool {

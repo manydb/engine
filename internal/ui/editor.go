@@ -517,8 +517,33 @@ func wordStart(r []rune, col int) int {
 	return col
 }
 
+// redisWordStart is where the argument under col begins on a Redis command line: a key holds colons, dots and dashes, and
+// blanks inside quotes.
+func redisWordStart(r []rune, col int) int {
+	st, quote := 0, rune(0)
+	for i := 0; i < col; i++ {
+		switch c := r[i]; {
+		case quote == '"' && c == '\\':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case unicode.IsSpace(c):
+			st = i + 1
+		case (c == '"' || c == '\'') && i == st:
+			quote = c
+		}
+	}
+	return st
+}
+
 func (e *Editor) prefixAtCursor() (string, int) {
 	r := e.runes(e.cur.row)
+	if e.Dialect == "redis" {
+		st := redisWordStart(r, e.cur.col)
+		return string(r[st:e.cur.col]), st
+	}
 	st := wordStart(r, e.cur.col)
 	// include a qualifier like "t." so t.<col> completes columns of t
 	for st > 0 && r[st-1] == '.' {
@@ -550,7 +575,7 @@ func (e *Editor) refreshComplete() {
 func (e *Editor) acceptComplete() {
 	c := e.ac.items[e.ac.sel]
 	p, st := e.prefixAtCursor()
-	if i := strings.LastIndex(p, "."); i >= 0 { // schema. / alias. / db.coll. stay: only the word after the last dot is replaced
+	if i := strings.LastIndex(p, "."); i >= 0 && e.Dialect != "redis" { // schema. / alias. / db.coll. stay: only the word after the last dot is replaced
 		st += utf8.RuneCountInString(p[:i+1])
 	}
 	text := c.Text
@@ -570,7 +595,11 @@ func (e *Editor) acceptComplete() {
 	e.push("complete")
 	e.deleteSelection()
 	r := e.runes(e.cur.row)
-	e.lines[e.cur.row] = string(r[:st]) + string(r[e.cur.col:])
+	end := e.cur.col
+	if e.Dialect == "redis" && p != "" && strings.ContainsRune(`"'`, r[st]) && end < len(r) && r[end] == r[st] { // the entry brings its own quotes
+		end++
+	}
+	e.lines[e.cur.row] = string(r[:st]) + string(r[end:])
 	e.cur.col = st
 	e.Insert(text) // Insert splits multi-line text into lines and places the cursor
 	e.ac.open = false

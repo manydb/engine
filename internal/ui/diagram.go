@@ -303,7 +303,7 @@ func (w *Workspace) diagramAddFK(tbls []diagram.Table, schema string, reopen fun
 			}
 			return nil
 		}
-		cols, refc := splitList(v["cols"]), splitList(v["refcols"])
+		cols, refc := db.SplitKeys(v["cols"], anyName), db.SplitKeys(v["refcols"], anyName)
 		if err := have(t, cols); err != nil {
 			return err
 		}
@@ -318,8 +318,8 @@ func (w *Workspace) diagramAddFK(tbls []diagram.Table, schema string, reopen fun
 	f.onSubmit = func(v map[string]string) tea.Cmd {
 		t, _ := findTable(tbls, v["table"])
 		r, _ := findTable(tbls, v["ref"])
-		fk := db.ForeignKey{Name: strings.TrimSpace(v["name"]), Columns: splitList(v["cols"]), RefSchema: r.Ref.Schema, RefTable: r.Ref.Name,
-			RefColumns: splitList(v["refcols"]), OnUpdate: v["upd"], OnDelete: v["del"]}
+		fk := db.ForeignKey{Name: strings.TrimSpace(v["name"]), Columns: db.SplitKeys(v["cols"], anyName), RefSchema: r.Ref.Schema, RefTable: r.Ref.Name,
+			RefColumns: db.SplitKeys(v["refcols"], anyName), OnUpdate: v["upd"], OnDelete: v["del"]}
 		sess := w.sess
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

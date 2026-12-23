@@ -2,6 +2,8 @@ package ui
 
 import (
 	"testing"
+
+	"manydb/internal/db"
 )
 
 func TestM5MoveStructureColumn(t *testing.T) {
@@ -52,5 +54,51 @@ func TestM8StructureRowFormEditsEveryAttribute(t *testing.T) {
 	}
 	if len(r.Dirty) != 4 {
 		t.Fatalf("four attributes changed: %v", r.Dirty)
+	}
+}
+
+// What nobody touched is planned as the server said it: names that differ in case only, with commas or blanks at the
+// ends, index expressions, a key into another schema.
+func TestStructureKeepsWhatWasNotTouched(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.moreCols = []db.Column{{Name: "Weird, col", Type: "int"}, {Name: "ID", Type: "int"}, {Name: " edge ", Type: "int"}}
+	h.fake.idxs = []db.Index{{Name: "i", Columns: []string{"Weird, col", "coalesce(name, 'x, y')", " edge "}, Options: "INCLUDE (id)"}}
+	h.fake.fks = []db.ForeignKey{{Name: "f", Columns: []string{"ID"}, RefSchema: "other", RefTable: "dep", RefColumns: []string{"a, b"}, Options: "DEFERRABLE"}}
+	h.connect()
+	h.openCustomers()
+	h.prefix(")")
+	h.want("column_name")
+	tt := h.a.ws().tab().(*tableTab)
+	nd, err := tt.newDef()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := db.ChangedSince(tt.oldDef(), nd); got != "" {
+		t.Errorf("an untouched draft: %s", got)
+	}
+	if nd.Indexes[0].Options != "INCLUDE (id)" || nd.ForeignKeys[0].Options != "DEFERRABLE" {
+		t.Errorf("options lost: %+v %+v", nd.Indexes, nd.ForeignKeys)
+	}
+	if got := tt.fkTable(nd.ForeignKeys[0]); got != "other.dep" {
+		t.Errorf("the key's table is shown as %q", got)
+	}
+}
+
+// The web refuses a draft of a table that somebody else changed; the terminal wrote the old state back.
+func TestStructureChangedMeanwhile(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.prefix(")")
+	h.want("column_name")
+	h.press("space")
+	setField(t, h, "name", "ident")
+	h.press("enter")
+	h.fake.moreCols = []db.Column{{Name: "added_by_bob", Type: "int"}}
+	h.fake.lastNew = nil
+	h.pump(h.a.ws().tab().(*tableTab).commitStructure())
+	h.want("changed since you opened it")
+	if h.fake.lastNew != nil {
+		t.Error("a plan was made")
 	}
 }

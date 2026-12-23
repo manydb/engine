@@ -107,7 +107,17 @@ func New(e *Engine, conn config.Connection, b Backend, info, database, schema st
 	return &Session{E: e, Conn: conn, B: b, Info: info, dbname: database, schema: schema, cols: map[string][]db.Column{}}
 }
 
-func (s *Session) Caps() db.Capabilities          { return s.E.Caps }
+func (s *Session) Caps() db.Capabilities {
+	c := s.E.Caps
+	switch {
+	case s.E.Clone != nil || c.NoDesign || c.CloneNote != "":
+	case c.Dialect == "sqlite":
+		c.CloneNote = "Foreign keys and triggers are not copied."
+	default: // CREATE TABLE ... AS SELECT
+		c.CloneNote = "Only the columns and rows are copied: no keys, indexes, defaults or triggers."
+	}
+	return c
+}
 func (s *Session) ServerInfo() string             { return s.Info }
 func (s *Session) Ping(ctx context.Context) error { return s.B.Ping(ctx) }
 func (s *Session) Close() error                   { return s.B.Close() }

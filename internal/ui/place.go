@@ -56,7 +56,7 @@ func (w *Workspace) follow() tea.Cmd {
 	}
 	w.panes.hist, w.panes.cur = nil, 0
 	w.forget(nil)
-	w.sb.objs, w.sb.schemas, w.sb.schema, w.sb.sel, w.sb.top = nil, nil, w.sess.CurrentSchema(), 0, 0
+	w.sb.objs, w.sb.total, w.sb.schemas, w.sb.schema, w.sb.sel, w.sb.top = nil, 0, nil, w.sess.CurrentSchema(), 0, 0
 	msg := "now using " + now
 	if n > 0 {
 		msg += fmt.Sprintf("; closed %s of %s", plural(n, "table tab"), was)

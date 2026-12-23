@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1125,8 +1126,13 @@ func (w *Workspace) openAnything() tea.Cmd {
 		q    store.Query
 	}
 	var all []pickItem
-	for _, o := range w.sb.objs {
-		all = append(all, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: target{kind: "object", ref: o.ObjRef}})
+	find := &finder{w: w}
+	objects := func() []pickItem { // a search adds to the list (finder)
+		out := make([]pickItem, 0, len(w.sb.objs))
+		for _, o := range w.sb.objs {
+			out = append(out, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: target{kind: "object", ref: o.ObjRef}})
+		}
+		return out
 	}
 	qs, _ := w.a.d.Queries.List()
 	for _, q := range qs {
@@ -1156,7 +1162,23 @@ func (w *Workspace) openAnything() tea.Cmd {
 	for _, n := range pluginNames() {
 		all = append(all, pickItem{Label: n, Detail: "plugin", Value: target{kind: "plugin", name: n}})
 	}
+	rest := all
+	all = append(objects(), rest...)
 	p := &pickerDlg{title: "Open anything  (^name anchors the start, name$ the end)", filter: true, items: all}
+	p.onType = func(q string) tea.Cmd {
+		return find.search(q, 100, func() tea.Cmd {
+			all = append(objects(), rest...)
+			p.keepItem()
+			return nil
+		})
+	}
+	p.note = func() string {
+		if find.busy {
+			return "searching all keys…"
+		}
+		return find.note
+	}
+	p.onClose = find.stop
 	p.dynamic = func(q string) []pickItem {
 		type sc struct {
 			it pickItem
@@ -1164,15 +1186,12 @@ func (w *Workspace) openAnything() tea.Cmd {
 		}
 		var hits []sc
 		for _, it := range all {
-			if s, ok := matchName(q, it.Label, true); ok {
+			s, ok := matchName(q, it.Label, true)
+			if t := it.Value.(target); ok || t.kind == "object" && find.hits[t.ref.Name] {
 				hits = append(hits, sc{it, s})
 			}
 		}
-		for i := 1; i < len(hits); i++ {
-			for j := i; j > 0 && hits[j].s > hits[j-1].s; j-- {
-				hits[j], hits[j-1] = hits[j-1], hits[j]
-			}
-		}
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].s > hits[j].s })
 		var out []pickItem
 		for _, h := range hits {
 			out = append(out, h.it)
@@ -1521,7 +1540,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 	pre := keymap.Display(w.a.d.Keys.Prefix)
 	k := func(action string) string { return pre + " " + keymap.Display(firstKey(w.a.d.Keys, action)) }
 	var lines []string
-	objs := th.Dim.Render(fmt.Sprintf("%d objects", len(w.sb.objs)))
+	objs := th.Dim.Render(w.sb.listed() + " objects")
 	if w.sb.err != "" { // the list failed: "0 objects" would read as an empty database (T-P3-20)
 		objs = th.Err.Render("Could not load objects")
 	}

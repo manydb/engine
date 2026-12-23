@@ -134,6 +134,10 @@ func TestParseTrigger(t *testing.T) {
 	if tr.Timing != "AFTER" || tr.Event != "INSERT" || tr.Statement != "FOR EACH ROW EXECUTE FUNCTION log_order()" {
 		t.Errorf("%+v", tr)
 	}
+	tr = parseTrigger("c", `CREATE CONSTRAINT TRIGGER c AFTER UPDATE OF "x ON y" ON "s ch"."t ON b" FROM other DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()`)
+	if !tr.Constraint || tr.Event != `UPDATE OF "x ON y"` || tr.Statement != "FROM other DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()" {
+		t.Errorf("constraint trigger: %+v", tr)
+	}
 	tr = parseTrigger("x", `CREATE TRIGGER "my trg" INSTEAD OF INSERT OR UPDATE OF a ON "my view" FOR EACH ROW EXECUTE FUNCTION f()`)
 	if tr.Timing != "INSTEAD OF" || tr.Event != "INSERT OR UPDATE OF a" {
 		t.Errorf("%+v", tr)
@@ -238,7 +242,7 @@ func TestPlanTableAlter(t *testing.T) {
 	want := []string{
 		T + `DROP CONSTRAINT "old_fk"`,
 		T + `DROP CONSTRAINT "t_pkey"`,
-		`DROP INDEX "public"."old_idx"`,
+		`ALTER INDEX "public"."old_idx" RENAME TO "new_idx"`,
 		T + `DROP COLUMN "gone"`,
 		T + `RENAME COLUMN "a" TO "b"`,
 		T + `ALTER COLUMN "b" TYPE varchar(20) USING "b"::varchar(20)`,
@@ -246,7 +250,6 @@ func TestPlanTableAlter(t *testing.T) {
 		T + `ALTER COLUMN "b" SET DEFAULT 'z'`,
 		T + `ADD COLUMN "fresh" int`,
 		T + `ADD PRIMARY KEY ("id", "fresh")`,
-		`CREATE INDEX "new_idx" ON "public"."t" ("b")`,
 		T + `ADD CONSTRAINT "new_fk" FOREIGN KEY ("o") REFERENCES "public"."p" ("id") ON DELETE SET NULL`,
 		T + `RENAME TO "t2"`,
 	}
@@ -317,7 +320,7 @@ func TestPlanAlterConstraintNames(t *testing.T) {
 		Indexes: []db.Index{{Name: "t_email_key", Unique: true, Columns: []string{"email"}}, {Name: "plain", Columns: []string{"email"}}}}
 	nw := &db.TableDef{Schema: "public", Name: "t", PrimaryKey: []string{"email"},
 		Columns: []db.Column{{Name: "id", OrigName: "id", Type: "int"}, {Name: "email", OrigName: "email", Type: "text", Nullable: true}}}
-	got, err := planAlter(old, nw, map[string]string{"t_email_key": "email_uniq"}, "my_pk")
+	got, err := planAlter(old, nw, map[string]constraint{"t_email_key": {name: "email_uniq"}}, constraint{name: "my_pk"})
 	if err != nil {
 		t.Fatal(err)
 	}

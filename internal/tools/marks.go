@@ -147,7 +147,8 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	}
 	for _, ix := range o.Indexes {
 		drop := "DROP CONSTRAINT " + d.q(ix.Name)
-		if ix.Primary || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) {
+		if ix.Primary || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
+			slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE") }) { // changed: it stays a constraint, both ways
 			continue
 		}
 		if ix.Unique {
@@ -164,7 +165,7 @@ func (d *differ) keyMarks(o, t *db.TableDef) []want {
 	var out []want
 	add := func(text string, clauses ...string) { out = append(out, want{Mark{MayFail, text}, clauses}) }
 	if pk := keyColumns(t); len(pk) > 0 && !sameList(pk, keyColumns(o)) {
-		add("the new primary key is refused when rows share it or hold NULL in it", "ADD PRIMARY KEY")
+		add("the new primary key is refused when rows share it or hold NULL in it", "ADD PRIMARY KEY", " PRIMARY KEY (") // the second: a key that keeps its name
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) && d.taken(t, ix.Name) {
@@ -173,7 +174,7 @@ func (d *differ) keyMarks(o, t *db.TableDef) []want {
 		if ix.Primary || !ix.Unique || has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Unique && sameList(x.Columns, ix.Columns) }) {
 			continue
 		}
-		add(fmt.Sprintf("unique index %q is refused when rows share a value", ix.Name), "UNIQUE INDEX "+d.q(ix.Name), "UNIQUE INDEX "+d.q(t.Schema)+"."+d.q(ix.Name))
+		add(fmt.Sprintf("unique index %q is refused when rows share a value", ix.Name), "UNIQUE INDEX "+d.q(ix.Name), "UNIQUE INDEX "+d.q(t.Schema)+"."+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE")
 	}
 	for _, fk := range t.ForeignKeys {
 		if findFK(o.ForeignKeys, fk) == nil {
