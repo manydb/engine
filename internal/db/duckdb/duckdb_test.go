@@ -308,6 +308,23 @@ func TestExec(t *testing.T) {
 	}
 }
 
+// DuckDB 2 warns about an OFFSET on rows without a fixed order, on stdout: the warning must not end up in the result.
+func TestUnorderedRowsStayRows(t *testing.T) {
+	s := open(t, false)
+	for _, q := range []string{"SELECT id % 2 AS g, count(*) AS n FROM books GROUP BY 1", "SELECT a.id, b.id FROM books a JOIN books b USING (id)",
+		"SELECT DISTINCT id, title FROM books", "SELECT id, title FROM books UNION SELECT id, name FROM authors", "SELECT id, count(*) AS n FROM books GROUP BY 1 LIMIT 5 OFFSET 1"} {
+		if r, err := s.Exec(ctx, q, 100); err != nil || len(r.Columns) != 2 || len(r.Rows) < 2 || r.Columns[0].Type == "" {
+			t.Errorf("%s: %+v %v", q, r, err)
+		}
+	}
+	if _, err := s.Exec(ctx, "CREATE VIEW per_author AS SELECT author_id, count(*) AS n FROM books GROUP BY 1", 0); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "per_author"}, Limit: 1, Offset: 1}); err != nil || len(r.Columns) != 2 || len(r.Rows) != 1 {
+		t.Errorf("second page of a view: %+v %v", r, err)
+	}
+}
+
 func TestPlanApply(t *testing.T) {
 	s := open(t, false)
 	ref := db.ObjRef{Name: "authors"}
