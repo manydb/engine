@@ -687,7 +687,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	} else {
 		n, err := s.run(ctx, stmt)
 		if err != nil {
-			return nil, fmt.Errorf("exec: %w", err)
+			return nil, fmt.Errorf("exec: %w", stopped(ctx, err))
 		}
 		res = &db.Result{Affected: int64(n), Message: "Statement executed"}
 		if n > 0 {
@@ -738,12 +738,23 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		_, err := s.run(ctx, st.Text, st.Args...)
 		if err != nil && st.Check != nil {
 			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		} else if err != nil {
+			err = stopped(ctx, err)
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", st.Shown(), err)
 		}
 	}
 	return nil
+}
+
+// stopped is the error of a write that was cancelled or ran out of time. ClickHouse takes nothing back: a mutation (ALTER
+// TABLE ... UPDATE or DELETE) goes on without us, and an INSERT keeps the blocks it has written.
+func stopped(ctx context.Context, err error) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	return db.Unconfirmed(fmt.Errorf("%w (a mutation goes on in the background, see system.mutations; KILL MUTATION ends it)", err))
 }
 
 type mutation struct {
@@ -781,7 +792,7 @@ func (s *session) afterFailedEdit(ctx context.Context, err error, ref db.ObjRef,
 	}
 	if !known || qerr != nil || len(ours) != 1 { // none, or another client's of the same moment
 		if gaveUp {
-			return fmt.Errorf("%w (nobody waits for the change any more, and it is not known whether the server has it: reload the table before you repeat it)", err)
+			return db.Unconfirmed(fmt.Errorf("%w (nobody waits for the change any more, and it is not known whether the server has it: reload the table before you repeat it)", err))
 		}
 		return fmt.Errorf("%w (the failed change may still be waiting on the server, where it blocks every later one: look in system.mutations and end it with KILL MUTATION)", err)
 	}
@@ -790,7 +801,7 @@ func (s *session) afterFailedEdit(ctx context.Context, err error, ref db.ObjRef,
 	case gaveUp && m.done:
 		return nil
 	case gaveUp && m.failed == "":
-		return fmt.Errorf("%w (manydb stopped waiting, but the server is still working on the change and will apply it: reload the table in a while; KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id)
+		return db.Unconfirmed(fmt.Errorf("%w (manydb stopped waiting, but the server is still working on the change and will apply it: reload the table in a while; KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id))
 	}
 	if gaveUp {
 		err = fmt.Errorf("%w: %s", err, m.failed)

@@ -392,3 +392,14 @@ func TestStreamedResultCarriesItsCursor(t *testing.T) {
 		t.Fatalf("%v %v", r, cf.execs)
 	}
 }
+
+// DynamoDB and Elasticsearch send a document with each row: the rows Load more adds bring theirs.
+func TestAddPageKeepsDocuments(t *testing.T) {
+	cols := []db.ResultColumn{{Name: "id"}}
+	c := &cached{cols: []db.Column{{Name: "id", PK: true}}, res: &db.Result{HasRows: true, Columns: cols, Rows: [][]any{{"2"}}, Docs: []string{"b"}}}
+	ss := &session{o: &ui.Opened{Sess: &fakeSess{}}, results: map[string]*cached{"r": c}}
+	out, err := ss.addPage(pageReq{ResultID: "r"}, c, &db.Result{HasRows: true, Columns: cols, Rows: [][]any{{"1"}, {"2"}, {"3"}}, Docs: []string{"a", "b", "c"}}, true)
+	if err != nil || strings.Join(out.Docs, "") != "ac" || len(out.Cells) != 2 {
+		t.Fatalf("%v %q %v", err, out.Docs, out.Cells)
+	}
+}

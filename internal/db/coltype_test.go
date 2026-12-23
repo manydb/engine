@@ -7,9 +7,9 @@ import (
 
 func TestCheckType(t *testing.T) {
 	for d, good := range map[string][]string{
-		"postgres": {"int", "varchar(255)", "numeric( 10 , 2 )", "double precision", "text[]", "_int4", "int[][]", "int[3]", "app.mood", `app."My Mood"`, `"char"`, `text COLLATE "de-x-icu"`,
+		"postgres": {"int", "varchar(255)", "numeric( 10 , 2 )", "double precision", "text[]", "_int4", "int[][]", "numeric(12,4)[]", `app."a;b"[]`, "int[3]", "app.mood", `app."My Mood"`, `"char"`, `text COLLATE "de-x-icu"`,
 			"timestamp(3) with time zone", "timestamp without time zone", "interval day to second(3)", "geometry(Point,4326)", "bit varying(5)"},
-		"mysql": {"int unsigned", "decimal(10,2) unsigned zerofill", "enum('a','b;''c')", "set('a', 'b')", "varchar(20) COLLATE utf8mb4_bin", "varchar(9) character set latin1 collate latin1_bin", `enum('C:\\','x\ny','größe')`},
+		"mysql": {"int unsigned", "point REF_SYSTEM_ID=4326", "decimal(10,2) unsigned zerofill", "enum('a','b;''c')", "set('a', 'b')", "varchar(20) COLLATE utf8mb4_bin", "varchar(9) character set latin1 collate latin1_bin", `enum('C:\\','x\ny','größe')`},
 		"clickhouse": {"LowCardinality(Nullable(String))", "Enum8('x' = -1, 'y' = 2)", "Map(String, Array(UInt8))", "DateTime64(3, 'Asia/Tokyo')", "Tuple(a UInt64, comment String)", "Nested(key UInt8, value String)",
 			"SimpleAggregateFunction(sum, UInt64)", "AggregateFunction(quantiles(0.5, 0.9), UInt64)", `Enum8('it\'s' = 1, 'b' = 2)`, `Enum8('it''s' = 1)`, `Enum8('a\nb' = 1, '\\' = 2, '' = 3, '--;' = 4, ')' = 5)`, "Tuple(a UInt8, `b c` String)", "Tuple(`b\\`c` String, `d'` UInt8)"},
 		"bigquery":  {"STRUCT<a INT64, b ARRAY<STRING>>", "ARRAY<STRUCT<key STRING, default INT64>>", "NUMERIC(10, 2)", "STRING COLLATE 'und:ci'", "STRUCT<`a b` STRING(5)>"},
@@ -50,13 +50,15 @@ var typeDialects = []string{"postgres", "mysql", "clickhouse", "sqlite", "duckdb
 
 func TestCheckFragment(t *testing.T) {
 	for _, c := range [][2]string{{"postgres", "'a;b'"}, {"postgres", "nextval('s'::regclass)"}, {"postgres", `E'it\'s; x'`}, {"mssql", "(getdate())"}, {"mssql", "[a;b] + 1"}, {"mysql", "CURRENT_TIMESTAMP"}, {"oracle", "q'[a;b]'"}, {"bigquery", "'''a;b'''"}, {"sqlite", ""},
-		{"mssql", "NEXT VALUE FOR dbo.seq"}, {"mssql", "(next value for [dbo].[a;b])"}, {"mssql", "NEXT VALUE FOR s OVER (ORDER BY a)"}} {
+		{"mssql", "NEXT VALUE FOR dbo.seq"}, {"mssql", "(next value for [dbo].[a;b])"}, {"mssql", "NEXT VALUE FOR s OVER (ORDER BY a)"},
+		{"postgres", "ARRAY[1, 2]"}, {"postgres", "$$a, 'b$$"}, {"postgres", "coalesce(a, '-- /*')"}, {"mysql+plain", `'\'`}, {"mysql", "COMMENT 'a, b'"}, {"postgres", "INCLUDE (a, b) WITH (fillfactor=70)"}} {
 		if err := CheckFragment(c[0], c[1]); err != nil {
 			t.Errorf("%s %s: %v", c[0], c[1], err)
 		}
 	}
 	for _, c := range [][2]string{{"postgres", "0; x"}, {"postgres", "0) x (0"}, {"postgres", "'a"}, {"postgres", "(0"}, {"mysql", "0 -- "}, {"mysql", "0 #"}, {"oracle", "0 /*"}, {"mssql", "0 DROP TABLE x"}, {"mssql", "0 EXEC p"},
-		{"mssql", "NEXT VALUE FOR s DROP TABLE x"}, {"mssql", "NEXT VALUE FOR s EXEC p"}, {"mssql", "NEXT VALUE FOR s; x"}} {
+		{"mssql", "NEXT VALUE FOR s DROP TABLE x"}, {"mssql", "NEXT VALUE FOR s EXEC p"}, {"mssql", "NEXT VALUE FOR s; x"},
+		{"postgres", "0, x"}, {"postgres", `E'\'', x b`}, {"postgres", "$$'$$, x b"}, {"postgres", "ARRAY[1, x"}, {"postgres", "(1]"}, {"postgres", "0 /* x */"}, {"mysql", "0 /*! x */"}, {"mysql", "0 # x\n"}, {"mysql+plain", `'\', x b, y ''`}, {"postgres+escapes", `'\'', x b`}} {
 		if CheckFragment(c[0], c[1]) == nil {
 			t.Errorf("%s %q accepted", c[0], c[1])
 		}

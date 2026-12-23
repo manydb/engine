@@ -129,6 +129,7 @@ func (ss *session) addPage(req pageReq, c *cached, res *db.Result, rerun bool) (
 	add := *res
 	var grown db.Grown
 	add.Rows, grown = c.grown.NewRows(c.res.Rows, res.Rows, key, rerun)
+	add.Docs = db.NewDocs(res, add.Rows)
 	if err := ss.grow(req.ResultID, c, add.Rows, res.Truncated, grown); err != nil {
 		return resultJSON{}, err
 	}

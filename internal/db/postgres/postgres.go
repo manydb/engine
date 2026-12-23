@@ -137,7 +137,8 @@ func connString(c config.Connection, database string) (string, error) {
 
 var caps = db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true,
 	Functions: true, Sequences: true, RenameDB: true, Transactions: true, ProcessList: true, Users: true,
-	Editor: "sql", Dialect: "postgres", DatabaseNoun: "database"}
+	Editor: "sql", Dialect: "postgres", DatabaseNoun: "database",
+	Cascade: true, CloneNote: "Foreign keys, triggers, row level security and grants are not copied."}
 
 type session struct {
 	c       config.Connection

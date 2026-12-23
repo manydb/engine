@@ -160,7 +160,9 @@ func (t *queryTab) regrown(m queryDoneMsg) tea.Cmd {
 func (rv *resultView) append(r *db.Result, rerun bool) {
 	var rows [][]any
 	rows, rv.grown = rv.grown.NewRows(rv.raw.Rows, r.Rows, rv.key(), rerun)
-	rv.grid.Append(rows)
+	docs := db.NewDocs(r, rows)
+	rv.grid.Append(rows, docs...)
+	rv.raw.Docs = append(rv.raw.Docs, docs...)
 	rv.raw.Rows = append(rv.raw.Rows, rows...)
 	rv.rows, rv.took, rv.trunc = len(rv.raw.Rows), rv.took+r.Duration, r.Truncated
 }

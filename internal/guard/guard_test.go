@@ -72,6 +72,10 @@ func (fullStub) PlanRestore(_, _, _ string) ([]db.Statement, error) { return nil
 func (fullStub) Processes(context.Context) ([]db.ProcessInfo, error) {
 	return []db.ProcessInfo{{ID: "1", Query: "SELECT email FROM users WHERE email = 'a@b.c'"}, {ID: "2"}}, nil
 }
+func (fullStub) ObjectTotal(context.Context) (int64, error) { return 7, nil }
+func (fullStub) FindObjects(_ context.Context, text string, _ int) (db.FoundObjects, error) {
+	return db.FoundObjects{Objects: []db.Object{{ObjRef: db.ObjRef{Name: text}}}, More: true}, nil
+}
 func (fullStub) Kill(context.Context, string) error { return nil }
 
 func pgStub() *stub { return &stub{caps: db.Capabilities{Dialect: "postgres", Editor: "sql"}} }
@@ -237,6 +241,22 @@ func TestWrapKeepsExactlyTheOptionalInterfaces(t *testing.T) {
 	}
 	if _, err := plain.(db.ProcessLister).Processes(ctx); err == nil {
 		t.Error("a driver without a process list answered one")
+	}
+	cut := pgStub()
+	cut.caps.ObjectLimit = 1
+	cutSess, _ := Wrap(fullStub{pinStub{cut}}, conn, Options{})
+	fi, _ := db.Finder(cutSess)
+	if n, err := fi.ObjectTotal(ctx); n != 7 || err != nil {
+		t.Errorf("total %d %v", n, err)
+	}
+	if f, err := fi.FindObjects(ctx, "k", 1); err != nil || len(f.Objects) != 1 || f.Objects[0].Name != "k" || !f.More {
+		t.Errorf("found %+v %v", f, err)
+	}
+	if _, ok := db.Finder(plain); ok {
+		t.Error("an engine that lists every object is no finder")
+	}
+	if _, err := plain.(db.ObjectFinder).FindObjects(ctx, "k", 1); err == nil {
+		t.Error("a driver without a search answered one")
 	}
 	// every one of the sixteen combinations reports exactly what its inner session has
 	for m := 0; m < 16; m++ {

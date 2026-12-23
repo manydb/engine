@@ -76,16 +76,17 @@ func (s *session) Users(ctx context.Context) ([]db.User, error) {
 	}
 	// Read the ACLs straight from pg_class/pg_attribute: the information_schema views replan a correlated
 	// NOT EXISTS per row and take ~10 s on a stock cluster. System schemas are left out.
-	err = s.query(ctx, `SELECT r.rolname::text, n.nspname || '.' || c.relname, string_agg(DISTINCT a.privilege_type, ',' ORDER BY a.privilege_type)
+	err = s.query(ctx, `SELECT r.rolname::text, n.nspname::text, c.relname::text, string_agg(DISTINCT a.privilege_type, ',' ORDER BY a.privilege_type)
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
 		JOIN pg_roles r ON r.oid = a.grantee
 		WHERE c.relkind IN ('r','v','f','p') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
-		GROUP BY 1, 2 ORDER BY 1, 2`, nil, func(r pgx.Rows) error {
-		var who, obj, privs string
-		if err := r.Scan(&who, &obj, &privs); err != nil {
+		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, nil, func(r pgx.Rows) error {
+		var who, schema, table, privs string
+		if err := r.Scan(&who, &schema, &table, &privs); err != nil {
 			return err
 		}
+		obj := db.ObjectText("postgres", schema, table)
 		if i, ok := idx[who]; ok {
 			out[i].Grants = append(out[i].Grants, db.Grant{Object: obj, Privs: strings.Split(privs, ",")})
 		}
@@ -95,19 +96,21 @@ func (s *session) Users(ctx context.Context) ([]db.User, error) {
 		return nil, err
 	}
 	// Column grants only: attacl holds just the explicit column-level ACL entries.
-	err = s.query(ctx, `SELECT r.rolname::text, n.nspname || '.' || c.relname, a.privilege_type, string_agg(att.attname::text, ',' ORDER BY att.attname)
+	err = s.query(ctx, `SELECT r.rolname::text, n.nspname::text, c.relname::text, a.privilege_type, array_agg(att.attname::text ORDER BY att.attname)
 		FROM pg_attribute att JOIN pg_class c ON c.oid = att.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		CROSS JOIN LATERAL aclexplode(att.attacl) a
 		JOIN pg_roles r ON r.oid = a.grantee
 		WHERE att.attacl IS NOT NULL AND att.attnum > 0 AND NOT att.attisdropped
 			AND c.relkind IN ('r','v','f','p') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
-		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, nil, func(r pgx.Rows) error {
-		var who, obj, priv, cols string
-		if err := r.Scan(&who, &obj, &priv, &cols); err != nil {
+		GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`, nil, func(r pgx.Rows) error {
+		var who, schema, table, priv string
+		var cols []string
+		if err := r.Scan(&who, &schema, &table, &priv, &cols); err != nil {
 			return err
 		}
+		obj := db.ObjectText("postgres", schema, table)
 		if i, ok := idx[who]; ok {
-			out[i].Grants = append(out[i].Grants, db.Grant{Object: obj, Privs: []string{priv}, Columns: strings.Split(cols, ",")})
+			out[i].Grants = append(out[i].Grants, db.Grant{Object: obj, Privs: []string{priv}, Columns: cols})
 		}
 		return nil
 	})
@@ -162,10 +165,9 @@ func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 		if err != nil || privs == "" {
 			return nil, fmt.Errorf("grant needs privileges")
 		}
-		// shortcut: splits at the first dot, so a schema name containing a dot is mis-split; upgrade: check the first part against the schema list.
-		schema, table, ok := strings.Cut(c.Grant.Object, ".")
-		if !ok {
-			schema, table = "public", schema
+		schema, table := db.ParseObject("postgres", c.Grant.Object)
+		if schema == "" {
+			schema = "public"
 		}
 		obj := q(schema) + "." + q(table)
 		if len(c.Grant.Columns) > 0 { // GRANT SELECT (a, b), UPDATE (a, b) ON ...

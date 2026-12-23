@@ -187,7 +187,7 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 	}
 	defer cleanup()
 	defer drain(r) // the preview needs only the start of the file
-	o, err := s.importOpts(ss.o.Sess.Caps().Dialect, req)
+	o, err := s.importOpts(ss.o.Sess.Caps().Lexer(), req)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +228,7 @@ func (s *Server) importStart(ss *session, r *http.Request) (any, error) {
 		}
 		return func() { ss.release(n) }, nil
 	}, func(req importReq) (err error) {
-		if o, err = s.importOpts(ss.o.Sess.Caps().Dialect, req); err != nil {
+		if o, err = s.importOpts(ss.o.Sess.Caps().Lexer(), req); err != nil {
 			return err
 		}
 		o.Driver = ss.conn.Driver

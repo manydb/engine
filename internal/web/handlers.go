@@ -393,12 +393,43 @@ func (s *Server) objects(ss *session, r *http.Request) (any, error) {
 	return l, err
 }
 
-func refFrom(r *http.Request) db.ObjRef {
-	q := r.URL.Query()
-	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind"))}
+// findMax bounds one answer of findObjects; the page asks for fewer.
+const findMax = 1000
+
+// findObjects searches the server's names for ?text=, for an engine whose object list can be cut (Caps.ObjectLimit).
+// The page drops the request when the text changes, which ends the search.
+func (s *Server) findObjects(ss *session, r *http.Request) (any, error) {
+	f, ok := db.Finder(ss.o.Sess)
+	if !ok {
+		return nil, bad("%s lists all its objects", ss.conn.Driver)
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > findMax {
+		limit = findMax
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	return f.FindObjects(ctx, r.URL.Query().Get("text"), limit)
 }
 
-// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|definition|trigger|script}?schema=&name=&kind=
+// objectTotal is how many objects there are, for the same engines: the list says how many of them it shows.
+func (s *Server) objectTotal(ss *session, r *http.Request) (any, error) {
+	f, ok := db.Finder(ss.o.Sess)
+	if !ok {
+		return nil, bad("%s lists all its objects", ss.conn.Driver)
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	n, err := f.ObjectTotal(ctx)
+	return map[string]int64{"total": n}, err
+}
+
+func refFrom(r *http.Request) db.ObjRef {
+	q := r.URL.Query()
+	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind")), Args: q.Get("args")}
+}
+
+// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|definition|trigger|script}?schema=&name=&kind=&args=
 func (s *Server) object(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
@@ -772,6 +803,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	} else {
 		send()
 	}
+	ss.noteLate(r, sess, run, st.Text, err)
 	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
 		ss.resetCaches()
 	}
@@ -809,6 +841,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer run.release()
+	defer ss.startRun(r, run.tab)()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {
@@ -982,6 +1015,9 @@ func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
 	}
 	var stmts []db.Statement
 	for _, ref := range refs {
+		if a := ref.Args; a != "" && (a[0] != '(' || a[len(a)-1] != ')' || sqlFragment(ss.o.Sess.Caps().Dialect, "the arguments", a) != nil) {
+			return nil, bad("the arguments of %s must be a list in brackets", ref.Name)
+		}
 		one, err := ss.o.Sess.PlanAdmin(req.Op, ref, req.Opts)
 		if err != nil {
 			return nil, bad("%v", err)

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +23,7 @@ import (
 	"manydb/internal/db"
 )
 
-const maxKeys = 10000 // Objects stops listing here
+const maxKeys = 10000 // Objects stops listing here; FindObjects finds the others
 
 // shortcut: filtering/sorting loads at most this many elements of one key, and hash/set pages
 // cannot start deeper than this; a var so tests can lower it.
@@ -251,7 +250,7 @@ func (s *session) c() *goredis.Client {
 
 func (s *session) Caps() db.Capabilities {
 	return db.Capabilities{Transactions: true, ProcessList: true, Document: true,
-		Editor: "redis", Dialect: "redis", DatabaseNoun: "db index"}
+		Editor: "redis", Dialect: "redis", DatabaseNoun: "db index", ObjectLimit: maxKeys}
 }
 
 func (s *session) ServerInfo() string { return s.info }
@@ -312,50 +311,11 @@ func (s *session) PlanTable(_, _ *db.TableDef) ([]db.Statement, error) {
 
 func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 	cl := s.c()
-	seen := map[string]bool{}
-	var cursor uint64
-	for len(seen) < maxKeys {
-		keys, next, err := cl.Scan(ctx, cursor, "*", 1000).Result()
-		if err != nil {
-			return nil, fmt.Errorf("scan keys: %w", err)
-		}
-		for _, k := range keys {
-			seen[k] = true
-		}
-		if cursor = next; cursor == 0 {
-			break
-		}
+	keys, err := scanKeys(ctx, cl, maxKeys)
+	if err != nil {
+		return nil, err
 	}
-	keys := make([]string, 0, len(seen))
-	for k := range seen {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	if len(keys) > maxKeys {
-		keys = keys[:maxKeys]
-	}
-	out := make([]db.Object, 0, len(keys))
-	for lo := 0; lo < len(keys); lo += 1000 {
-		chunk := keys[lo:min(lo+1000, len(keys))]
-		pipe := cl.Pipeline()
-		types := make([]*goredis.StatusCmd, len(chunk))
-		ttls := make([]*goredis.DurationCmd, len(chunk))
-		for i, k := range chunk {
-			types[i], ttls[i] = pipe.Type(ctx, k), pipe.PTTL(ctx, k)
-		}
-		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-			return nil, fmt.Errorf("key types: %w", err)
-		}
-		for i, k := range chunk {
-			d := types[i].Val()
-			if t := ttls[i].Val(); t > 0 {
-				d += fmt.Sprintf(" ttl %ds", ceilSecs(t))
-			}
-			out = append(out, db.Object{ObjRef: db.ObjRef{Name: keyName(k), Kind: db.KindTable}, Detail: d})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name }) // a quoted name (see keyName) moves
-	return out, nil
+	return describe(ctx, cl, keys)
 }
 
 func ceilSecs(d time.Duration) int64 { return int64((d + time.Second - 1) / time.Second) }
@@ -504,21 +464,12 @@ func (s *session) createScript(ctx context.Context, key string) (string, error) 
 	case "zset":
 		cmd("ZADD", func(r []any) []string { return []string{str(r[1]), str(r[0])} })
 	case "stream":
-		for _, r := range rows {
-			m := map[string]string{}
-			if err := jsonUnmarshal(str(r[1]), &m); err != nil {
-				return "", err
-			}
-			args := []string{"XADD", key, str(r[0])}
-			names := make([]string, 0, len(m))
-			for k := range m {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			for _, k := range names {
-				args = append(args, k, m[k])
-			}
-			add(args...)
+		es, err := xrange(ctx, s.c(), key, "-", maxLoad) // from the entries, not the rows: these hold every field as text
+		if err != nil {
+			return "", err
+		}
+		for _, e := range es {
+			add(append([]string{"XADD", key, e.id}, e.kv...)...)
 		}
 	}
 	if d, err := s.c().PTTL(ctx, key).Result(); err == nil && d > 0 {

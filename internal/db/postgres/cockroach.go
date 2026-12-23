@@ -58,15 +58,15 @@ func (s *session) crdbEstimate(ctx context.Context, ref db.ObjRef) (int64, error
 
 // crdbGrants lists table, view and sequence privileges per grantee.
 func (s *session) crdbGrants(ctx context.Context, add func(who, obj, privs string)) error {
-	return s.query(ctx, `SELECT grantee::text, table_schema || '.' || table_name, string_agg(privilege_type, ',' ORDER BY privilege_type)
+	return s.query(ctx, `SELECT grantee::text, table_schema::text, table_name::text, string_agg(privilege_type, ',' ORDER BY privilege_type)
 		FROM information_schema.role_table_grants
 		WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension')
-		GROUP BY 1, 2 ORDER BY 1, 2`, nil, func(r pgx.Rows) error {
-		var who, obj, privs string
-		if err := r.Scan(&who, &obj, &privs); err != nil {
+		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, nil, func(r pgx.Rows) error {
+		var who, schema, table, privs string
+		if err := r.Scan(&who, &schema, &table, &privs); err != nil {
 			return err
 		}
-		add(who, obj, privs)
+		add(who, db.ObjectText("postgres", schema, table), privs)
 		return nil
 	})
 }
@@ -296,13 +296,14 @@ func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	return !same(oldOrder, kept)
 }
 
-func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]string, pk string) ([]db.Statement, error) {
+func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
 	var body []db.Statement
 	var err error
 	if crdbNeedsRebuild(o, n) {
 		body, err = s.crdbRebuild(o, n)
 	} else {
 		body, err = planAlter(o, n, cons, pk)
+		body = crdbReplace(body)
 	}
 	if err != nil || len(body) == 0 {
 		return body, err
@@ -312,7 +313,13 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]string, pk st
 		after, body = append([]db.Statement{body[len(body)-1]}, after...), body[:len(body)-1]
 	}
 	pre, post := []db.Statement{crdbLock(o.Schema, o.Name, false)}, []db.Statement{crdbLock(n.Schema, n.Name, true)}
-	for _, t := range crdbTouched(body, qname(o.Schema, o.Name)) { // tables whose foreign keys the rebuild re-creates
+	touched := crdbTouched(body, qname(o.Schema, o.Name)) // tables whose foreign keys the rebuild re-creates
+	for _, t := range crdbReferenced(body) {
+		if t != qname(o.Schema, o.Name) && t != qname(n.Schema, n.Name) && !slices.Contains(touched, t) {
+			touched = append(touched, t)
+		}
+	}
+	for _, t := range touched {
 		pre, post = append(pre, stmt("ALTER TABLE "+t+" SET (schema_locked = false)")), append(post, stmt("ALTER TABLE "+t+" SET (schema_locked = true)"))
 	}
 	return append(append(append(pre, body...), post...), after...), nil
@@ -640,9 +647,6 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 			parts = append(parts, "  CONSTRAINT "+ident(ck[0])+" "+ck[1])
 		}
 	}
-	for _, fk := range n.ForeignKeys {
-		parts = append(parts, "  "+fkSQL(fk))
-	}
 	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)")
 	if len(into) > 0 {
 		add("INSERT INTO " + tmp + " (" + strings.Join(into, ", ") + ") OVERRIDING SYSTEM VALUE SELECT " + strings.Join(from, ", ") + " FROM " + old)
@@ -651,6 +655,15 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	// and reusing its name in the same transaction leaves CockroachDB's DROP job running forever.
 	add("ALTER TABLE " + old + " RENAME TO " + ident(oldName))
 	add("ALTER TABLE " + tmp + " RENAME TO " + ident(o.Name))
+	var valid []db.Statement
+	for _, fk := range n.ForeignKeys { // not in CREATE TABLE: a table with a foreign key takes no rows before the transaction ends
+		if fk.Name == "" {
+			fk.Name = o.Name + "_" + strings.Join(fk.Columns, "_") + "_fkey"
+		}
+		add("ALTER TABLE " + old + " ADD " + fkSQL(fk))
+		v := "ALTER TABLE " + qname(n.Schema, n.Name) + " VALIDATE CONSTRAINT " + ident(fk.Name) // made with the table, it is NOT VALID
+		valid = append(valid, db.Statement{Text: v, Display: v + crdbAfterCommit})
+	}
 	at := &db.TableDef{Schema: o.Schema, Name: o.Name, Columns: n.Columns}
 	for _, ix := range n.Indexes {
 		if ix.Primary {
@@ -717,6 +730,7 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	if len(d.inFKs) > 0 { // CockroachDB fails to drop a table whose foreign keys were moved in the same transaction
 		out = append(out, db.Statement{Text: dropOld, Display: dropOld + crdbAfterCommit})
 	}
+	out = append(out, valid...)
 	for _, a := range d.viewLater {
 		out = append(out, db.Statement{Text: a, Display: a + crdbAfterCommit})
 	}

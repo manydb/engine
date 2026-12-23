@@ -62,3 +62,26 @@ func TestTypedUseMovesTheSession(t *testing.T) {
 		t.Fatalf("a USE that failed: on %s, %v", s.CurrentDatabase(), err)
 	}
 }
+
+// late is a server that commits a statement by itself before the cancel reaches it, and answers the cancel.
+type late struct {
+	breaking
+	inTx, saved *bool
+}
+
+func (l late) Connect(context.Context) (driver.Conn, error) { return l, nil }
+func (l late) Begin() (driver.Tx, error)                    { *l.inTx = true; return l, nil }
+func (l late) Exec(string, []driver.Value) (driver.Result, error) {
+	*l.saved = !*l.inTx
+	return nil, errors.New("ORA-01013: user requested cancel")
+}
+
+func TestACancelledWriteIsNotSaved(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		var inTx, saved bool
+		s := session(engine(), NewSQL(sql.OpenDB(late{inTx: &inTx, saved: &saved}), SQLOptions{Dialect: "oracle", OwnTx: own}), func(*config.Connection) {})
+		if _, err := s.Exec(context.Background(), "UPDATE t SET a = 1", 0); err == nil || saved == own {
+			t.Errorf("own transaction %v: saved %v, %v", own, saved, err)
+		}
+	}
+}

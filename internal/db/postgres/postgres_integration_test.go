@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -767,5 +768,191 @@ func TestIntegrationCopyFromStdinIsRefused(t *testing.T) {
 		if _, err := x.Exec(ctx, "SELECT 1", 0); err != nil {
 			t.Errorf("session %d afterwards: %v", i, err)
 		}
+	}
+}
+
+// A change to one property of a table must leave the others as they are: what CREATE INDEX and the constraints say
+// beyond the columns, a collation, and the names next to it.
+// The create script of a table that is not a plain one makes the same table again.
+func TestIntegrationCreateScriptOfOddTables(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) {
+		t.Helper()
+		for _, st := range db.Split("postgres", q) {
+			if _, err := s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+	}
+	drop := `DROP SCHEMA IF EXISTS manydb_odd CASCADE; DROP SERVER IF EXISTS manydb_odd_srv CASCADE`
+	run(drop)
+	defer run(drop)
+	run(`CREATE EXTENSION IF NOT EXISTS postgres_fdw; CREATE SERVER manydb_odd_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'nowhere')`)
+	run(`CREATE SCHEMA manydb_odd;
+		CREATE TABLE manydb_odd.none(); CREATE TABLE manydb_odd.p(id int NOT NULL, d date NOT NULL, PRIMARY KEY (id, d)) PARTITION BY RANGE (d);
+		CREATE TABLE manydb_odd.p1 PARTITION OF manydb_odd.p FOR VALUES FROM ('2026-01-01') TO ('2027-01-01'); ALTER TABLE manydb_odd.p1 ALTER COLUMN id SET DEFAULT 7; CREATE TABLE manydb_odd.p2 PARTITION OF manydb_odd.p DEFAULT;
+		CREATE TABLE manydb_odd.base(a int); CREATE TABLE manydb_odd.kid(b int) INHERITS (manydb_odd.base); CREATE UNLOGGED TABLE manydb_odd.unl(a int) WITH (fillfactor=70);
+		CREATE FOREIGN TABLE manydb_odd.far(a int OPTIONS (column_name 'it''s'), b text) SERVER manydb_odd_srv OPTIONS (table_name 'x y')`)
+	for _, name := range []string{"none", "p1", "p2", "kid", "unl", "far"} {
+		ref := db.ObjRef{Schema: "manydb_odd", Name: name, Kind: db.KindTable}
+		script, err := s.DDL(ctx, ref)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if name == "far" {
+			run(`DROP FOREIGN TABLE manydb_odd.far`)
+		} else {
+			run(`DROP TABLE manydb_odd.` + name)
+		}
+		run(script)
+		if again, err := s.DDL(ctx, ref); err != nil || again != script {
+			t.Errorf("%s: %v\n%s\nis now\n%s", name, err, script, again)
+		}
+	}
+	run(`ALTER TABLE manydb_odd.unl ENABLE ROW LEVEL SECURITY`)
+	if script, _ := s.DDL(ctx, db.ObjRef{Schema: "manydb_odd", Name: "unl", Kind: db.KindTable}); !strings.Contains(script, "-- Not in this script: row level security") {
+		t.Errorf("a script without the policies does not say so:\n%s", script)
+	}
+}
+
+func TestIntegrationStructureKeepsTheRest(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) string {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		out := ""
+		for _, row := range r.Rows {
+			out += fmt.Sprintln(row...)
+		}
+		return out
+	}
+	drop := `DROP TABLE IF EXISTS manydb_keep, manydb_keep_p`
+	defer run(drop)
+	for name, tc := range map[string]struct {
+		edit func(d *db.TableDef)
+		want string
+	}{
+		"type": {func(d *db.TableDef) { d.Columns[1].Type = "varchar(90)" }, `COLLATE pg_catalog."C"`},
+		"rename an index": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_desc" })].Name = "k_new"
+		},
+			`CREATE INDEX k_new ON public.manydb_keep USING btree (city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor='70')`},
+		"the condition of an index": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_desc" })].Condition = "id > 5"
+		},
+			`(city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor='70') WHERE (id > 5)`},
+		"a UNIQUE constraint": {func(d *db.TableDef) {
+			d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == "k_uq" })].Columns = []string{"name"}
+		}, `UNIQUE (name) DEFERRABLE`},
+		"an action":       {func(d *db.TableDef) { d.ForeignKeys[0].OnDelete = "CASCADE" }, `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`},
+		"rename a key":    {func(d *db.TableDef) { d.ForeignKeys[0].Name = "k_fk2" }, `k_fk2 FOREIGN KEY`},
+		"swap two names":  {func(d *db.TableDef) { d.Columns[1].Name, d.Columns[2].Name = "city", "name" }, `UNIQUE (city, name) DEFERRABLE`},
+		"the primary key": {func(d *db.TableDef) { d.PrimaryKey = []string{"id", "A, b"} }, `k_pk PRIMARY KEY (id, "A, b")`},
+	} {
+		run(drop)
+		run(`CREATE TABLE manydb_keep_p(id int PRIMARY KEY)`)
+		run(`CREATE TABLE manydb_keep(id int CONSTRAINT k_pk PRIMARY KEY, name varchar(80) COLLATE "C", city text, "A, b" int, "a" int, "A" int, p int CONSTRAINT k_fk REFERENCES manydb_keep_p(id) DEFERRABLE INITIALLY DEFERRED, CONSTRAINT k_uq UNIQUE(name, city) DEFERRABLE)`)
+		run(`COMMENT ON COLUMN manydb_keep."A, b" IS 'it''s kept'`)
+		run(`CREATE INDEX k_desc ON manydb_keep(city DESC NULLS LAST) INCLUDE ("A, b") WITH (fillfactor=70)`)
+		ref := db.ObjRef{Schema: "public", Name: "manydb_keep", Kind: db.KindTable}
+		old := &db.TableDef{Schema: "public", Name: ref.Name}
+		var err error
+		if old.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		old.PrimaryKey = []string{"id"}
+		if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if old.ForeignKeys, err = s.ForeignKeys(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		nw := *old
+		nw.Columns, nw.Indexes, nw.ForeignKeys = slices.Clone(old.Columns), slices.Clone(old.Indexes), slices.Clone(old.ForeignKeys)
+		for i := range nw.Columns {
+			nw.Columns[i].OrigName = nw.Columns[i].Name
+		}
+		if st, err := s.PlanTable(old, &nw); err != nil || len(st) > 0 {
+			t.Fatalf("no change plans %v (%v)", st, err)
+		}
+		tc.edit(&nw)
+		st, err := s.PlanTable(old, &nw)
+		if err == nil {
+			err = s.Apply(ctx, st)
+		}
+		if err != nil {
+			t.Errorf("%s: %v\n%v", name, err, st)
+			continue
+		}
+		ddl, err := s.DDL(ctx, ref)
+		if err != nil || !strings.Contains(ddl, tc.want) || !strings.Contains(ddl, `."A, b" IS 'it''s kept';`) {
+			t.Errorf("%s: want %s in\n%s (%v)", name, tc.want, ddl, err)
+		}
+	}
+}
+
+// SET NULL (b) of PostgreSQL 15 leaves a alone; losing the list would empty a as well. And the server drops indexes and
+// checks with their column without saying so: the plan names them.
+func TestIntegrationSetNullColumnsAndLostIndexes(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) *db.Result {
+		t.Helper()
+		var r *db.Result
+		for _, st := range db.Split("postgres", q) {
+			var err error
+			if r, err = s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+		return r
+	}
+	drop := `DROP TABLE IF EXISTS manydb_set, manydb_set_p`
+	run(drop)
+	defer run(drop)
+	run(`CREATE TABLE manydb_set_p(a int, b int, PRIMARY KEY(a, b)); CREATE TABLE manydb_set(id int PRIMARY KEY, a int, b int, "c */" text CONSTRAINT ck CHECK ("c */" <> ''),
+		CONSTRAINT k_set FOREIGN KEY (a, b) REFERENCES manydb_set_p ON DELETE SET NULL (b) DEFERRABLE);
+		CREATE INDEX k_two ON manydb_set("c */", id); CREATE INDEX k_low ON manydb_set(lower("c */")); CREATE INDEX k_part ON manydb_set(id) WHERE "c */" IS NOT NULL; CREATE INDEX k_stay ON manydb_set(a)`)
+	ref := db.ObjRef{Schema: "public", Name: "manydb_set", Kind: db.KindTable}
+	old := &db.TableDef{Schema: "public", Name: ref.Name, PrimaryKey: []string{"id"}}
+	var err error
+	if old.Columns, err = s.Columns(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if old.ForeignKeys, err = s.ForeignKeys(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	nw := *old
+	nw.Columns, nw.ForeignKeys = slices.Clone(old.Columns[:3]), slices.Clone(old.ForeignKeys)
+	for i := range nw.Columns {
+		nw.Columns[i].OrigName = nw.Columns[i].Name
+	}
+	nw.Columns[2].Name = "b2"
+	nw.ForeignKeys[0].OnUpdate = "CASCADE"
+	st, err := s.PlanTable(old, &nw)
+	if err == nil {
+		err = s.Apply(ctx, st)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%v", err, st)
+	}
+	plan := ""
+	for _, x := range st {
+		plan += x.Text + "\n"
+	}
+	if want := `DROP COLUMN "c */" /* the server drops with it: index "k_low", index "k_part", index "k_two", constraint "ck" */`; !strings.Contains(plan, want) {
+		t.Errorf("want %s in\n%s", want, plan)
+	}
+	if ddl, err := s.DDL(ctx, ref); err != nil || !strings.Contains(ddl, "ON UPDATE CASCADE ON DELETE SET NULL (b2) DEFERRABLE") || !strings.Contains(ddl, "k_stay") {
+		t.Errorf("%s (%v)", ddl, err)
 	}
 }

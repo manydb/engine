@@ -118,3 +118,27 @@ func TestLoneTxVerb(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 }
+
+func TestTxAfterStatementsThatCommit(t *testing.T) {
+	for _, c := range []struct {
+		stmts []string
+		want  bool
+	}{
+		{[]string{"BEGIN", "ALTER TABLE t ADD c int"}, false},
+		{[]string{"BEGIN", "TRUNCATE t"}, false},
+		{[]string{"BEGIN", "DROP TEMPORARY TABLE t"}, true},
+		{[]string{"BEGIN", "DROP PREPARE s"}, true},
+		{[]string{"BEGIN", "ANALYZE TABLE t"}, false},
+		{[]string{"BEGIN", "SET @a = 1"}, true},
+		{[]string{"SET autocommit = 0", "CREATE TABLE t (a int)"}, false},
+		{[]string{"SET autocommit = 0", "CREATE TABLE t (a int)", "INSERT INTO t VALUES (1)"}, true},
+		{[]string{"SET autocommit = 0", "INSERT INTO t VALUES (1)", "SET autocommit = 1", "INSERT INTO t VALUES (1)"}, false},
+	} {
+		if got := TxAfter("mysql", false, c.stmts); got != c.want {
+			t.Errorf("%q: %v", c.stmts, got)
+		}
+	}
+	if !TxAfter("postgres", false, []string{"BEGIN", "ALTER TABLE t ADD c int"}) {
+		t.Error("PostgreSQL keeps DDL in the transaction")
+	}
+}

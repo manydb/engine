@@ -54,6 +54,9 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
+	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
+	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
+	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
@@ -64,6 +67,11 @@ func (c Capabilities) ExplainMode() string {
 		return c.Explain
 	}
 	return c.Dialect
+}
+
+// CanCascade is whether a drop or truncate of a kind may be asked to take the dependents along. Oracle has it for tables only.
+func (c Capabilities) CanCascade(k Kind) bool {
+	return c.Cascade && (k == KindTable || c.Dialect == "postgres")
 }
 
 type Kind string
@@ -83,6 +91,7 @@ type ObjRef struct {
 	Schema string
 	Name   string
 	Kind   Kind
+	Args   string `json:",omitempty"` // PostgreSQL functions and procedures: "(a integer)", which tells overloads apart; empty: not said
 }
 
 type Object struct {
@@ -117,6 +126,7 @@ type ForeignKey struct {
 	RefColumns []string
 	OnUpdate   string // NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 	OnDelete   string
+	Options    string // what else the engine says about the key, as SQL (MATCH FULL, DEFERRABLE); kept when the key is made again
 }
 
 type Index struct {
@@ -126,6 +136,7 @@ type Index struct {
 	Primary   bool
 	Algorithm string
 	Condition string
+	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
 }
 
 type Trigger struct {
@@ -133,6 +144,10 @@ type Trigger struct {
 	Timing    string // BEFORE | AFTER | INSTEAD OF
 	Event     string // INSERT | UPDATE | DELETE...
 	Statement string
+
+	OrigName   string `json:",omitempty"` // the name before an edit, when the editor changed it
+	Constraint bool   `json:",omitempty"` // PostgreSQL: CREATE CONSTRAINT TRIGGER
+	State      string `json:",omitempty"` // PostgreSQL: DISABLE | ENABLE REPLICA | ENABLE ALWAYS, empty for a trigger that is on
 }
 
 // TableDef is the editable structure of a table.
@@ -144,7 +159,7 @@ type TableDef struct {
 	Indexes     []Index
 	ForeignKeys []ForeignKey
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
-	// leaves behind), so the planner must not look its constraints up there.
+	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
 }
 
@@ -210,6 +225,27 @@ func (r RowID) String() string { return r.ID }
 type TableResolver interface {
 	// OneTable says whether name is certainly one table, and that table's own name.
 	OneTable(ctx context.Context, name string) bool
+}
+
+// ObjectFinder is implemented by sessions that can hold more objects than Objects lists (Caps.ObjectLimit): Redis keys.
+type ObjectFinder interface {
+	// ObjectTotal is how many objects there are, listed or not.
+	ObjectTotal(ctx context.Context) (int64, error)
+	// FindObjects asks the server for the objects with text in their name, in any case, at most limit of them. ^ and $
+	// anchor it as in the sidebar's filter; text with a * is a pattern for the whole name.
+	FindObjects(ctx context.Context, text string, limit int) (FoundObjects, error)
+}
+
+type FoundObjects struct {
+	Objects []Object
+	More    bool // stopped at the limit: there are more matches
+	Partial bool // stopped after some time: not every name was looked at
+}
+
+// Finder is sess as an ObjectFinder, when its list of objects can be cut.
+func Finder(sess Session) (ObjectFinder, bool) {
+	f, ok := sess.(ObjectFinder)
+	return f, ok && sess.Caps().ObjectLimit > 0
 }
 
 // Seek is "rows whose Column is greater than After". Column is a single integer key.

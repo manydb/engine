@@ -151,10 +151,10 @@ func (w *Workspace) userMenu(ua db.UserAdmin, u db.User) tea.Cmd {
 		case "grant":
 			obj := "public"
 			if r, ok := w.targetRef(); ok {
-				obj = r.Schema + "." + r.Name
+				obj = db.ObjectText(w.caps.Dialect, r.Schema, r.Name)
 			}
 			if !w.isPG() {
-				obj = w.sess.CurrentDatabase() + ".*"
+				obj = db.ObjectText(w.caps.Dialect, w.sess.CurrentDatabase(), "*")
 			}
 			w.grantForm(ua, u, "grant", obj, "SELECT", "")
 		case "revoke":
@@ -167,7 +167,7 @@ func (w *Workspace) userMenu(ua db.UserAdmin, u db.User) tea.Cmd {
 			}
 			w.a.push(&pickerDlg{title: "Revoke from " + userLabel(u), filter: true, items: gi, onPick: func(it pickItem, _ bool) tea.Cmd {
 				g := it.Value.(db.Grant)
-				w.grantForm(ua, u, "revoke", g.Object, strings.Join(g.Privs, ", "), strings.Join(g.Columns, ", "))
+				w.grantForm(ua, u, "revoke", g.Object, strings.Join(g.Privs, ", "), db.JoinKeys(g.Columns, anyName))
 				return nil
 			}})
 		case "drop":
@@ -204,7 +204,7 @@ func (w *Workspace) grantForm(ua db.UserAdmin, u db.User, kind, obj, privs, cols
 				ps = append(ps, p)
 			}
 		}
-		return w.userApply(ua, kind+" done for "+userLabel(u), db.UserChange{Kind: kind, User: u, Grant: db.Grant{Object: strings.TrimSpace(v["obj"]), Privs: ps, Columns: splitList(v["cols"])}})
+		return w.userApply(ua, kind+" done for "+userLabel(u), db.UserChange{Kind: kind, User: u, Grant: db.Grant{Object: strings.TrimSpace(v["obj"]), Privs: ps, Columns: db.SplitKeys(v["cols"], anyName)}})
 	})
 	f.validate = func(v map[string]string) error {
 		if strings.TrimSpace(v["obj"]) == "" || strings.TrimSpace(v["privs"]) == "" {
