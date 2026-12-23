@@ -68,6 +68,7 @@ type State struct {
 	Recovered string // set when a corrupt file was moved aside at load
 	mu        sync.Mutex
 	d         stateFile
+	seen      os.FileInfo // the file d was read from or written to
 }
 
 func LoadState(path string) (*State, error) {
@@ -79,9 +80,15 @@ func LoadState(path string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &s.d); err != nil {
+	if len(bytes.TrimSpace(b)) == 0 { // a crash or a full disk left it empty: there is nothing to keep for inspection
+		return s, nil
+	}
+	if s.d, err = parseState(b); err != nil {
 		// Keep the unreadable file for inspection and start fresh instead of refusing to launch.
 		bad := path + ".corrupt"
+		if _, statErr := os.Lstat(bad); statErr == nil { // an earlier one may be the only copy of somebody's tabs
+			bad += time.Now().Format("-20060102-150405")
+		}
 		if renameErr := os.Rename(path, bad); renameErr != nil {
 			return nil, fmt.Errorf("%s is not valid JSON (%v) and could not be moved aside: %w", path, err, renameErr)
 		}
@@ -89,6 +96,36 @@ func LoadState(path string) (*State, error) {
 		s.Recovered = fmt.Sprintf("%s was not valid JSON and was moved to %s", path, bad)
 	}
 	return s, nil
+}
+
+// parseState reads the file. A key of another shape (written by another version) is left out, the others still count.
+func parseState(b []byte) (stateFile, error) {
+	var d stateFile
+	err := json.Unmarshal(b, &d)
+	var shape *json.UnmarshalTypeError
+	if errors.As(err, &shape) && bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		err = nil
+	}
+	return d, err
+}
+
+// read locks s for reading and first takes over what another manydb process (terminal or web) wrote since: tabs restored
+// from an old copy would be saved over its newer ones.
+func (s *State) read() (unlock func()) {
+	s.mu.Lock()
+	if st, err := os.Stat(s.Path); err == nil && !s.isSeen(st) {
+		if b, err := os.ReadFile(s.Path); err == nil {
+			if d, err := parseState(b); err == nil {
+				s.d = d
+			}
+			s.seen = st
+		}
+	}
+	return s.mu.Unlock
+}
+
+func (s *State) isSeen(st os.FileInfo) bool {
+	return s.seen != nil && os.SameFile(s.seen, st) && s.seen.ModTime().Equal(st.ModTime()) && s.seen.Size() == st.Size()
 }
 
 // do mutates under the lock and saves atomically.
@@ -105,8 +142,7 @@ func (s *State) do(f func(*stateFile)) error {
 	defer unlock()
 	var raw map[string]json.RawMessage // keys this build does not know (written by another version) are kept
 	if b, err := os.ReadFile(s.Path); err == nil {
-		var cur stateFile
-		if json.Unmarshal(b, &cur) == nil {
+		if cur, err := parseState(b); err == nil {
 			s.d = cur
 		}
 		_ = json.Unmarshal(b, &raw) // also when a known key changed shape in another version: the other keys still survive
@@ -138,7 +174,11 @@ func (s *State) do(f func(*stateFile)) error {
 	if err := json.Indent(&out, b, "", " "); err != nil {
 		return err
 	}
-	return config.WriteFileAtomic(s.Path, out.Bytes())
+	if err := config.WriteFileAtomic(s.Path, out.Bytes()); err != nil {
+		return err
+	}
+	s.seen, _ = os.Stat(s.Path)
+	return nil
 }
 
 func TableKey(conn, database, table string) string { return conn + "\x00" + database + "\x00" + table }
@@ -146,8 +186,7 @@ func TableKey(conn, database, table string) string { return conn + "\x00" + data
 // Table returns a copy: callers edit filters in place, which must not leak into the saved state
 // until SetTable is called.
 func (s *State) Table(key string) TableState {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	t := s.d.Tables[key]
 	t.Hidden = append([]string(nil), t.Hidden...)
 	t.Sort = append([]db.Sort(nil), t.Sort...)
@@ -172,8 +211,7 @@ func (s *State) SetTable(key string, t TableState) error {
 }
 
 func (s *State) Pinned(conn string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]string(nil), s.d.Pinned[conn]...)
 }
 
@@ -197,8 +235,7 @@ func (s *State) TogglePin(conn, item string) (pinned bool, err error) {
 }
 
 func (s *State) Recent(conn string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]string(nil), s.d.Recent[conn]...)
 }
 
@@ -219,16 +256,14 @@ func (s *State) Touch(conn, item string) error {
 }
 
 func (s *State) LastSession() []Workspace {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]Workspace(nil), s.d.Last...)
 }
 
 func (s *State) SetLastSession(w []Workspace) error { return s.do(func(d *stateFile) { d.Last = w }) }
 
 func (s *State) RowLimit(conn string, def int) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	if n, ok := s.d.RowLimit[conn]; ok {
 		return n
 	}
@@ -246,8 +281,7 @@ func (s *State) SetRowLimit(conn string, n int) error {
 
 // Folds returns the folded statement indexes remembered for an editor key.
 func (s *State) Folds(key string) []int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]int(nil), s.d.Folds[key]...)
 }
 
@@ -267,8 +301,7 @@ func (s *State) SetFolds(key string, folded []int) error {
 
 // OpenTabs returns the tabs saved for a connection.
 func (s *State) OpenTabs(conn string) []OpenTab {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]OpenTab(nil), s.d.Tabs[conn]...)
 }
 
@@ -294,8 +327,7 @@ type ItemGroup struct {
 
 // BackupOptions returns the backup/restore dialog options last used on a connection.
 func (s *State) BackupOptions(conn string) map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	m := map[string]string{}
 	for k, v := range s.d.Backup[conn] {
 		m[k] = v
@@ -326,8 +358,7 @@ func (s *State) SetBackupOptions(conn string, opts map[string]string) error {
 
 // RecentFiles lists files opened with open_file, newest first.
 func (s *State) RecentFiles() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return append([]string(nil), s.d.Files...)
 }
 
@@ -352,8 +383,7 @@ func (s *State) AddRecentFile(path string, max int) error {
 
 // ConnectionSort is the connection list order ("name", "tag" or "driver"); "" means the config default.
 func (s *State) ConnectionSort() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	return s.d.Sort
 }
 
@@ -361,8 +391,7 @@ func (s *State) SetConnectionSort(by string) error { return s.do(func(d *stateFi
 
 // Groups returns the custom item groups of a connection.
 func (s *State) Groups(conn string) []ItemGroup {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	out := make([]ItemGroup, 0, len(s.d.Groups[conn]))
 	for _, g := range s.d.Groups[conn] {
 		out = append(out, ItemGroup{g.Name, append([]string(nil), g.Items...)})
@@ -396,8 +425,7 @@ func (s *State) TouchConnected(conn string) error {
 
 // LastConnected returns a copy of the conn -> last connect time map.
 func (s *State) LastConnected() map[string]time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	out := make(map[string]time.Time, len(s.d.LastConnected))
 	for k, v := range s.d.LastConnected {
 		out[k] = v
@@ -407,8 +435,7 @@ func (s *State) LastConnected() map[string]time.Time {
 
 // DiagramColors returns a copy of conn's "schema.table" -> colour overrides.
 func (s *State) DiagramColors(conn string) map[string]string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	out := make(map[string]string, len(s.d.DiagramColors[conn]))
 	for k, v := range s.d.DiagramColors[conn] {
 		out[k] = v
@@ -432,8 +459,7 @@ func (s *State) SetDiagramColors(conn string, colors map[string]string) error {
 
 // PaneSizes returns the dragged terminal pane sizes (sidebar, detail, console); a missing one has its default size.
 func (s *State) PaneSizes() map[string]int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.read()()
 	out := make(map[string]int, len(s.d.PaneSizes))
 	for k, v := range s.d.PaneSizes {
 		out[k] = v

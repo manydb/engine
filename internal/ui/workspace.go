@@ -267,6 +267,7 @@ func (w *Workspace) asyncCancel(tab int, f func(ctx context.Context, sess db.Ses
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(secs)*time.Second)
 	}
 	return func() tea.Msg {
+		defer w.a.working()()
 		defer cancel()
 		return wsMsg{ws: id, tab: tab, gen: gen, msg: f(ctx, sess)}
 	}, cancel
@@ -356,6 +357,12 @@ func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err 
 	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
 		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
 		w.sb.hist = nil // reload lazily
+		if m := w.a.d.Hist.Trouble(); m != "" {
+			m = "it ran, but was " + m
+			w.console.AddLine(store.ConsoleLine{SQL: "-- " + m, Failed: true})
+			w.a.toast, w.a.toastErr, w.a.trouble = marks(m), true, m
+			w.a.toastSeq++ // it stays until the next toast, which repeats it
+		}
 	}
 }
 
@@ -441,6 +448,7 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 			changes = nil
 		}
 		return func() tea.Msg { // no deadline: a commit must never be cut off half way
+			defer w.a.working()()
 			// a pinned tab counts as inside a transaction unless its driver can say that none is open
 			rows := commitlog.Before(context.Background(), sess, changes, db.InTx(sess, sess != w.sess))
 			start := time.Now()
@@ -953,6 +961,9 @@ func (w *Workspace) disconnect() tea.Cmd {
 	}
 	if n := w.unsaved(); n > 0 {
 		lines = append(lines, editsLost(n, w.conn.Name))
+	}
+	if n := w.runs(); n > 0 {
+		lines = append(lines, runsLost(n, w.conn.Name))
 	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")

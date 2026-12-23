@@ -447,6 +447,7 @@ func (t *queryTab) next() tea.Cmd {
 		t.pinWant = false
 	}
 	return func() tea.Msg {
+		defer ws.a.working()()
 		done := queryDoneMsg{batch: batch, stmt: s}
 		if pinner != nil {
 			p, err := pinner.Pin(ctx)

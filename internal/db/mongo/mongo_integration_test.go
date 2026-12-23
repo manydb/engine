@@ -2,6 +2,7 @@ package mongo
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -607,6 +608,28 @@ func TestIntegrationDatabaseAdmin(t *testing.T) {
 	}
 	if s.CurrentDatabase() != "manydb" {
 		t.Errorf("current database changed to %s", s.CurrentDatabase())
+	}
+}
+
+// The driver only closes its socket at a cancel; the server went on with the update to its last document.
+func TestIntegrationCancelledUpdateStops(t *testing.T) {
+	s, ctx := open(t)
+	defer s.Exec(ctx, `db.manydb_cancel.drop()`, 0)
+	if _, err := s.Exec(ctx, `db.manydb_cancel.insertMany([{x: 1}, {x: 1}, {x: 1}])`, 0); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(300*time.Millisecond, cancel)
+	if _, err := s.Exec(cctx, `db.manydb_cancel.updateMany({$where: "sleep(700) || true"}, {$set: {x: 2}})`, 0); err == nil {
+		t.Fatal("the cancelled update succeeded")
+	}
+	time.Sleep(2500 * time.Millisecond)
+	r, err := s.Exec(ctx, `db.manydb_cancel.countDocuments({x: 2})`, 0)
+	if err != nil || fmt.Sprint(r.Rows[0][0]) != "0" {
+		t.Fatalf("documents changed after the cancel: %v %v", r, err)
+	}
+	if _, err := s.Exec(ctx, `{"insert": "manydb_cancel", "documents": [{"x": 3}], "writeConcern": {"w": 0}}`, 0); err != nil {
+		t.Errorf("a write without an answer: %v", err)
 	}
 }
 
