@@ -113,6 +113,9 @@ func goValue(ti gocql.TypeInfo, v any) (any, error) {
 			return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute + time.Duration(t.Second())*time.Second + time.Duration(t.Nanosecond()), nil
 		}
 	case gocql.TypeBlob:
+		if b, ok := v.([]byte); ok && b == nil { // as the driver returns an empty blob, and it would send this as NULL
+			return []byte{}, nil
+		}
 		if isStr {
 			b, err := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s), "0x"), `\x`))
 			if err != nil {
@@ -296,7 +299,7 @@ func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
 		if isObj {
 			var parts []string
 			for _, f := range t.Elements {
-				s, err := cqlLiteral(f.Type, obj[f.Name])
+				s, err := cqlLiteral(f.Type, obj[jsonField(f.Name)])
 				if err != nil {
 					return "", err
 				}
