@@ -48,6 +48,8 @@ type Dialect struct {
 	binary map[string]bool
 	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
 	loose map[string]bool
+	// flag are SQLite's BOOLEAN columns: true and false are stored as 1 and 0 there, and by some programs as text.
+	flag map[string]bool
 	// json are the types (json or jsonb) of the JSON columns: a value is compared with them as JSON, not as text.
 	json map[string]string
 	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.

@@ -55,9 +55,10 @@ type tableTab struct {
 	offset      int
 	count       db.Count
 	counted     bool
-	unordered   bool // the page shown is db.Result.Unordered
-	unorderTold bool // the user was told what that means
-	noCount     bool // the engine could not count or estimate
+	unordered   bool   // the page shown is db.Result.Unordered
+	unorderTold bool   // the user was told what that means
+	noteTold    string // the db.Result.Message of the page shown: told when it is another one
+	noCount     bool   // the engine could not count or estimate
 	loading     bool
 	err         string
 	seq         int
@@ -510,6 +511,11 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
+		}
+		if note := m.res.Message; note != t.noteTold { // what the driver has to say about the filter, once and not on every page
+			if t.noteTold = note; note != "" {
+				return t.ws.a.say("%s", note)
+			}
 		}
 	case tableCountMsg:
 		if m.seq == t.seq {
