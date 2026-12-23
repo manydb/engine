@@ -377,7 +377,12 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 	return res, err
 }
 
-func (s *session) Kill(ctx context.Context, id string) error {
+func (s *session) Kill(ctx context.Context, id string) error { return s.kill(ctx, id, false) }
+
+// EndSession forwards db.SessionEnder; only a driver that has it sets ProcessInfo.Ends.
+func (s *session) EndSession(ctx context.Context, id string) error { return s.kill(ctx, id, true) }
+
+func (s *session) kill(ctx context.Context, id string, ends bool) error {
 	pl, ok := s.Session.(db.ProcessLister)
 	if !ok {
 		return errors.New("this engine cannot stop a running statement")
@@ -389,7 +394,7 @@ func (s *session) Kill(ctx context.Context, id string) error {
 		return err
 	}
 	start := time.Now()
-	err := pl.Kill(ctx, id)
+	err := db.EndProcess(ctx, pl, id, ends)
 	s.audit("kill", "kill process "+id, start, 0, err)
 	return err
 }
