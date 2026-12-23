@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,7 +120,17 @@ func (s pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, e
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
-	return s.session.Exec(ctx, stmt, limit)
+	res, err := s.session.Exec(ctx, stmt, limit)
+	if db.ChangesObjects("mysql", stmt) {
+		s.forgetCols()
+	}
+	return res, err
+}
+
+func (s pinned) forgetCols() {
+	s.mu.Lock()
+	s.cols = map[string][]string{}
+	s.mu.Unlock()
 }
 
 // ExecCursor never leaves a result open: the connection holds the user's transaction and serves the next statement.
@@ -155,8 +166,10 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			return s.lost(fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err), st.Text)
 		}
 	}
-	s.mu.Lock()
-	s.cols = map[string][]string{}
-	s.mu.Unlock()
+	// An open transaction keeps others from changing the tables it wrote to, so the next batch of an import need not ask
+	// for their columns again.
+	if !s.InTx() || slices.ContainsFunc(stmts, func(st db.Statement) bool { return db.ChangesObjects("mysql", st.Text) }) {
+		s.forgetCols()
+	}
 	return nil
 }

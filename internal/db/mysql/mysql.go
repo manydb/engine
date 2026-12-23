@@ -755,6 +755,10 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	if len(types) == 0 { // no row set: ask the same connection how many rows changed
 		rows.Close()
+		switch sqlbase.FirstWord(q) {
+		case "SAVEPOINT", "RELEASE", "ROLLBACK": // they never change rows, and an import sends two for each batch
+			return &db.Result{Message: affectedMessage(0)}, nil
+		}
 		var n int64
 		if err := c.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&n); err != nil {
 			return nil, fmt.Errorf("row count: %w", err)
