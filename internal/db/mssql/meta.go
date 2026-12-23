@@ -144,12 +144,14 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	res, err := s.Q(ctx, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
 			CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
-			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint)
+			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint),
+			CASE WHEN c.collation_name <> CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) THEN c.collation_name END, c.is_sparse, mc.masking_function
 		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
 		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 		LEFT JOIN sys.identity_columns ic2 ON ic2.object_id = c.object_id AND ic2.column_id = c.column_id
+		LEFT JOIN sys.masked_columns mc ON mc.object_id = c.object_id AND mc.column_id = c.column_id AND mc.is_masked = 1
 		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`, oid(ref))
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
@@ -170,6 +172,18 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			c.Extra = fmt.Sprintf("IDENTITY(%d,%d)", sqlbase.Int(r[11]), sqlbase.Int(r[12]))
 		case sqlbase.Bool(r[8]):
 			c.Extra = "AS " + sqlbase.Str(r[9])
+		}
+		if !sqlbase.Bool(r[8]) { // what ALTER COLUMN would drop without a word (columnProps)
+			if r[13] != nil {
+				c.Extra += " COLLATE " + sqlbase.Str(r[13])
+			}
+			if sqlbase.Bool(r[14]) {
+				c.Extra += " SPARSE"
+			}
+			if r[15] != nil {
+				c.Extra += " MASKED WITH (FUNCTION = '" + sqlbase.Str(r[15]) + "')" // kept by the server as it was typed, quotes doubled
+			}
+			c.Extra = strings.TrimSpace(c.Extra)
 		}
 		for j := range fks {
 			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {

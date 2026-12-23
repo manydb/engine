@@ -17,6 +17,8 @@ type DDLRules struct {
 	// ModifyColumn answers the statements that turn old into new (type, NULL, default). Nil = the engine
 	// cannot change a column in place.
 	ModifyColumn func(tbl string, old, new db.Column) ([]string, error)
+	// FixedExtra is the part of Column.Extra that ModifyColumn cannot change (identity, computed). Nil = all of it.
+	FixedExtra func(extra string) string
 	// RenameTable is the whole statement. Nil = ALTER TABLE t RENAME TO new.
 	RenameTable func(tbl string, ref db.ObjRef, newName string) string
 	// DropIndex is the whole statement. Nil = DROP INDEX name (schema-qualified).
@@ -467,10 +469,14 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			continue
 		}
 		oc := oldCols[c.OrigName]
-		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
+		fixedExtra := s.E.FixedExtra
+		if fixedExtra == nil {
+			fixedExtra = strings.TrimSpace
+		}
+		if !strings.EqualFold(fixedExtra(oc.Extra), fixedExtra(c.Extra)) {
 			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 		}
-		if !ColumnChanged(oc, c) {
+		if !ColumnChanged(oc, c) && (s.E.FixedExtra == nil || strings.TrimSpace(oc.Extra) == strings.TrimSpace(c.Extra)) {
 			continue
 		}
 		if s.E.ModifyColumn == nil {
