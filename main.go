@@ -301,7 +301,7 @@ func run() error {
 	}
 	// WithoutCatchPanics lets a panic in Update/View reach crashlog.Recover above; Kill restores the terminal first.
 	// shortcut: a panic inside a tea.Cmd goroutine is not on this stack and still ends the process without a log.
-	prog := tea.NewProgram(app, tea.WithoutCatchPanics())
+	prog := tea.NewProgram(app, ui.ProgramOptions()...)
 	defer func() {
 		if r := recover(); r != nil {
 			prog.Kill()

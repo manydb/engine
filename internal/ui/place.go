@@ -34,10 +34,13 @@ func (w *Workspace) onPlace(ref db.ObjRef) string { return "On " + w.where(ref.S
 // go on showing rows of the old database and send its edits to the table of the same name in the new one.
 func (w *Workspace) follow() tea.Cmd {
 	was, now := w.shown, w.sess.CurrentDatabase()
-	if now == was || w.switching { // dbSwitchedMsg does it all for a switch made in the app
+	if w.switching { // dbSwitchedMsg does it all for a switch made in the app
 		return nil
 	}
-	w.shown = now
+	if now == was {
+		return w.back()
+	}
+	w.shown, w.away = now, nil
 	keep := w.tab()
 	n := 0
 	for i := len(w.tabs) - 1; i >= 0; i-- {
@@ -45,7 +48,7 @@ func (w *Workspace) follow() tea.Cmd {
 			w.closeTab(i)
 			n++
 		} else if q := queryOf(w.tabs[i]); q != nil {
-			q.freezeResults()
+			q.freezeResults(nil)
 		}
 	}
 	if i := indexOf(w.tabs, keep); i >= 0 {
@@ -58,13 +61,14 @@ func (w *Workspace) follow() tea.Cmd {
 	if n > 0 {
 		msg += fmt.Sprintf("; closed %s of %s", plural(n, "table tab"), was)
 	}
-	return tea.Batch(w.sb.load(), w.a.say("%s", msg))
+	return tea.Batch(w.sb.load(), w.a.did("%s", msg))
 }
 
 // freezeResults makes the results of an earlier database read-only: an edit in them would go to the one that is open now.
-func (t *queryTab) freezeResults() {
+// Those in keep stay as they are.
+func (t *queryTab) freezeResults(keep map[*resultView]bool) {
 	for _, r := range t.res {
-		if r.ref != nil && r.grid != nil {
+		if !keep[r] && r.ref != nil && r.grid != nil {
 			r.grid.DiscardPending()
 			r.ref, r.grid.Editable = nil, false
 		}
@@ -99,7 +103,11 @@ func (t *queryTab) leaves(stmts []db.Stmt, run func() tea.Cmd) tea.Cmd {
 		if n == 0 {
 			return run()
 		}
-		w.a.push(&confirmDlg{title: "Switch database with unsaved changes?", lines: []string{fmt.Sprintf("Pending edits in %s belong to %s. They are lost when the statement switches the database.", plural(n, "tab"), w.sess.CurrentDatabase())},
+		line := fmt.Sprintf("Pending edits in %s belong to %s. They are lost when the statement switches the database.", plural(n, "tab"), w.sess.CurrentDatabase())
+		if returns(d, w.sess.CurrentDatabase(), stmts) {
+			line = fmt.Sprintf("Pending edits in %s belong to %s. The statements go back there at the end; if they stop before that, the edits are lost.", plural(n, "tab"), w.sess.CurrentDatabase())
+		}
+		w.a.push(&confirmDlg{title: "Switch database with unsaved changes?", lines: []string{line},
 			yes: "Switch", danger: true, onYes: run})
 		return nil
 	}

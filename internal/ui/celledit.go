@@ -191,7 +191,7 @@ func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
 		if n == 0 {
 			return nil
 		}
-		return ws.a.say("staged %s in %d row(s); commit to apply", col, n)
+		return ws.a.did("staged %s in %d row(s); commit to apply", col, n)
 	}))
 	return nil
 }

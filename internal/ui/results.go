@@ -74,6 +74,9 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
+	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
+		return t.ws.a.fail(err)
+	}
 	t.override, t.replace, t.more, t.grow = cur*2, t.rc, true, rv.grid != nil && rv.grid.Editable
 	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
 	return tea.Batch(t.next(), t.timeoutTick())
@@ -202,7 +205,7 @@ func (t *queryTab) saveMessage(rv *resultView) tea.Cmd {
 			if err := writeFile(path, rv.msg+"\n"); err != nil {
 				return t.ws.a.fail(err)
 			}
-			return t.ws.a.say("saved %s", path)
+			return t.ws.a.did("saved %s", path)
 		}, path)
 	}))
 	return nil

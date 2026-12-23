@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"slices"
 	"strings"
 	"unicode"
 
@@ -13,6 +12,7 @@ type lineEdit struct {
 	r      []rune
 	pos    int
 	Secret bool // render as bullets (passwords)
+	Lines  bool // a cell: pasted line breaks and tabs stay (drawn ⏎ and →), a field turns them into blanks
 }
 
 func newLine(s string) lineEdit { r := []rune(s); return lineEdit{r: r, pos: len(r)} }
@@ -22,7 +22,12 @@ func (l *lineEdit) Value() string { return string(l.r) }
 func (l *lineEdit) Set(s string) { l.r = []rune(s); l.pos = len(l.r) }
 
 func (l *lineEdit) insert(s string) {
-	in := []rune(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s))
+	if l.Lines {
+		s = strings.TrimSuffix(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s), "\n") // a copied line ends with one
+	} else {
+		s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+	}
+	in := []rune(s)
 	l.r = append(l.r[:l.pos], append(in, l.r[l.pos:]...)...)
 	l.pos += len(in)
 }
@@ -42,17 +47,18 @@ func (l *lineEdit) Handle(msg tea.Msg) bool {
 		switch m.Keystroke() {
 		case "backspace", "ctrl+h":
 			if l.pos > 0 {
-				l.r = append(l.r[:l.pos-1], l.r[l.pos:]...)
-				l.pos--
+				at := charStart(l.r, l.pos)
+				l.r = append(l.r[:at], l.r[l.pos:]...)
+				l.pos = at
 			}
 		case "delete", "ctrl+d":
 			if l.pos < len(l.r) {
-				l.r = append(l.r[:l.pos], l.r[l.pos+1:]...)
+				l.r = append(l.r[:l.pos], l.r[nextChar(l.r, l.pos, 1):]...)
 			}
 		case "left", "ctrl+b":
-			l.pos = max(0, l.pos-1)
+			l.pos = prevChar(l.r, l.pos, 1)
 		case "right", "ctrl+f":
-			l.pos = min(len(l.r), l.pos+1)
+			l.pos = nextChar(l.r, l.pos, 1)
 		case "home", "ctrl+a":
 			l.pos = 0
 		case "end", "ctrl+e":
@@ -99,41 +105,31 @@ func (l *lineEdit) View(w int, th Theme, focused bool) string {
 	if l.Secret {
 		shown = []rune(strings.Repeat("•", len(l.r)))
 	}
-	if slices.ContainsFunc(shown, isControl) { // one mark per character, so the cursor stays in step
-		shown = slices.Clone(shown)
-		for i, r := range shown {
-			switch m := []rune(mark(r)); {
-			case r == '\n' || r == '\r':
-				shown[i] = '⏎'
-			case isControl(r) && len(m) == 1:
-				shown[i] = m[0]
-			case isControl(r):
-				shown[i] = '·'
-			}
-		}
-	}
+	shown = drawn(shown)
 	if w < 2 {
 		return ""
 	}
-	// window by display cells: wide runes (CJK, emoji) take two cells each
-	cur := " "
+	// window by display cells: a character can be several code points and take two cells
+	cur, end := " ", l.pos
 	if l.pos < len(shown) {
-		cur = string(shown[l.pos])
+		end = nextChar(shown, l.pos, 1)
+		cur = string(shown[l.pos:end])
 	}
 	budget := w - 1 - width(cur)
 	start, used := l.pos, 0
-	for start > 0 && used+width(string(shown[start-1])) <= budget {
-		start--
-		used += width(string(shown[start]))
-	}
-	before := string(shown[start:l.pos])
-	after, rest := "", w-1-width(before)-width(cur)
-	for i := l.pos + 1; i < len(shown); i++ {
-		ch := string(shown[i])
-		if width(after)+width(ch) > rest {
+	for start > 0 {
+		p := charStart(shown, start)
+		if used += cellsOf(shown[p:start]); used > budget {
 			break
 		}
-		after += ch
+		start = p
+	}
+	before := string(shown[start:l.pos])
+	after := ""
+	if rest := w - 1 - width(before) - width(cur); rest > 0 && end < len(shown) {
+		if after = string(shown[end:fitEnd(shown, end, rest)]); width(after) > rest {
+			after = "" // the next character alone is wider
+		}
 	}
 	if !focused {
 		return fit(before+cur+after, w)

@@ -51,6 +51,10 @@ func (w *Workspace) liveCmd(f func() func() tea.Cmd) tea.Cmd {
 // job runs work in the background (one at a time per workspace; prefix . cancels it). work reports
 // progress as UI-loop callbacks; then runs on success and returns the final message.
 func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error, then func() (string, tea.Cmd)) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		w.jobFile = ""
+		return w.a.fail(err)
+	}
 	if w.jobCancel != nil {
 		return w.a.say("another export, import or search is still running (cancel it first)")
 	}
@@ -94,7 +98,7 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 				return tea.Batch(w.a.fail(fmt.Errorf("%s: %s", label, cleanReply(err.Error()))), je.finish(w, err, false)) // tool output may carry escapes (NEW-4)
 			}
 			msg, cmd := then()
-			return tea.Batch(w.a.say("%s", msg), cmd, je.finish(w, nil, false))
+			return tea.Batch(w.a.did("%s", msg), cmd, je.finish(w, nil, false))
 		}
 		ch <- func() tea.Cmd { return w.a.late(w, end) }
 	}()

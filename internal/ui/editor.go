@@ -441,7 +441,7 @@ func (e *Editor) move(row, col int, extend bool) {
 			}
 		}
 	}
-	next.col = clamp(col, 0, len(e.runes(next.row)))
+	next.col = snap(e.runes(next.row), col)
 	if extend && next == e.cur && e.anchor != nil && *e.anchor == e.cur {
 		e.anchor = nil // a shift-move that goes nowhere must not leave an empty, stale selection
 	}
@@ -464,7 +464,7 @@ func (e *Editor) scroll() {
 			e.top = e.cur.row
 		}
 		for e.top < e.cur.row {
-			n := e.cur.col / e.textW()
+			n := e.rowInWrap()
 			for r := e.top; r < e.cur.row; r++ {
 				if !hid[r] {
 					n += e.chunks(r)
@@ -498,20 +498,13 @@ func (e *Editor) scroll() {
 			e.top = e.cur.row - e.H + 1
 		}
 	}
-	tw := e.textW()
-	if e.cur.col < e.left {
-		e.left = e.cur.col
-	}
-	if e.cur.col >= e.left+tw-1 {
-		e.left = e.cur.col - tw + 2
-	}
+	e.scrollX(e.textW())
 }
 
 // gutterW is the line-number column plus " │ " before the text.
 // chunks is how many screen rows line r takes when wrapped.
 func (e *Editor) chunks(r int) int {
-	n, tw := runeLen(e.lines[r]), e.textW()
-	return max(1, (n+tw-1)/tw)
+	return len(rows(e.text(r), e.textW()))
 }
 
 func (e *Editor) gutterW() int { return max(3, len(fmt.Sprint(len(e.lines)))) + 3 }
@@ -773,7 +766,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 			return true
 		}
 		if col > 0 {
-			e.move(row, col-1, extend)
+			e.move(row, prevChar(e.runes(row), col, 1), extend)
 		} else if row > 0 {
 			e.move(row-1, runeLen(e.lines[row-1]), extend)
 		}
@@ -783,7 +776,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 			return true
 		}
 		if col < runeLen(e.lines[row]) {
-			e.move(row, col+1, extend)
+			e.move(row, nextChar(e.runes(row), col, 1), extend)
 		} else if row < len(e.lines)-1 {
 			e.move(row+1, 0, extend)
 		}
@@ -791,13 +784,13 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 		if row == 0 {
 			e.move(0, 0, extend)
 		} else {
-			e.move(row-1, col, extend)
+			e.moveRow(row-1, extend)
 		}
 	case "down":
 		if row == len(e.lines)-1 {
 			e.move(row, runeLen(e.lines[row]), extend)
 		} else {
-			e.move(row+1, col, extend)
+			e.moveRow(row+1, extend)
 		}
 	case "home", "ctrl+a":
 		if ks == "ctrl+a" && !extend { // ctrl+a = select all, like cmd+a
@@ -815,9 +808,9 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 	case "end", "ctrl+e":
 		e.move(row, runeLen(e.lines[row]), extend)
 	case "pgup":
-		e.move(row-max(1, e.H-1), col, extend)
+		e.moveRow(row-max(1, e.H-1), extend)
 	case "pgdown":
-		e.move(row+max(1, e.H-1), col, extend)
+		e.moveRow(row+max(1, e.H-1), extend)
 	case "alt+left", "ctrl+left", "alt+b":
 		r := e.runes(row)
 		c := col
@@ -876,7 +869,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 		case e.deleteSelection():
 		case col > 0:
 			r := e.runes(row)
-			n := 1
+			n := col - charStart(r, col)
 			if e.Opts.CloseBraces && col < len(r) && closers[r[col-1]] == r[col] && closers[r[col-1]] != 0 && !escapedQuote(r, col) {
 				n = 1
 				e.lines[row] = string(r[:col-1]) + string(r[col+1:]) // remove the auto-inserted pair
@@ -899,7 +892,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 		case e.deleteSelection():
 		case col < runeLen(e.lines[row]):
 			r := e.runes(row)
-			e.lines[row] = string(r[:col]) + string(r[col+1:])
+			e.lines[row] = string(r[:col]) + string(r[nextChar(r, col, 1):])
 		case row < len(e.lines)-1:
 			e.lines[row] += e.lines[row+1]
 			e.lines = append(e.lines[:row+1], e.lines[row+2:]...)
@@ -1097,16 +1090,19 @@ func (e *Editor) View(th Theme, focused bool) string {
 		if n := foldN[ri]; n > 0 {
 			r = append(r, []rune(fmt.Sprintf(" … (%d lines)", n))...)
 		}
-		mk := e.markRow(r)
-		segs := [][2]int{{e.left, min(len(r), e.left+tw)}}
-		if e.Opts.Wrap {
-			n := max(1, (len(r)+tw-1)/tw)
-			if ri == e.cur.row && len(r) > 0 && e.cur.col == len(r) && len(r)%tw == 0 {
-				n++ // the cursor sits just past a full row: it needs a row of its own
+		dr := drawn(append([]rune(nil), r...))
+		for i := range r {
+			if g := e.shown(r[i]); g != r[i] { // a tab, or a blank with the invisibles on
+				dr[i] = g
 			}
-			segs = segs[:0]
-			for i := 0; i < n; i++ {
-				segs = append(segs, [2]int{i * tw, min(len(r), (i+1)*tw)})
+		}
+		mk := e.markRow(r)
+		from := snap(dr, e.left)
+		segs := [][2]int{{from, max(from, fitEnd(dr, from, tw))}}
+		if e.Opts.Wrap {
+			segs = rows(dr, tw)
+			if last := segs[len(segs)-1]; ri == e.cur.row && len(r) > 0 && e.cur.col == len(r) && cellsOf(dr[last[0]:]) >= tw {
+				segs = append(segs, [2]int{len(r), len(r)}) // the cursor sits just past a full row: it needs a row of its own
 			}
 		}
 		for si, seg := range segs {
@@ -1124,7 +1120,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 			}
 			sb.WriteString(num + rule)
 			curLine := focused && e.Opts.Highlight && ri == e.cur.row
-			if ri == e.cur.row && e.cur.col >= from && (e.cur.col < from+tw || !e.Opts.Wrap) {
+			if ri == e.cur.row && e.cur.col >= from && (e.cur.col < end || !e.Opts.Wrap || si == len(segs)-1) {
 				e.curY, e.curFrom = len(out), from
 			}
 			bytePos := 0
@@ -1140,7 +1136,14 @@ func (e *Editor) View(th Theme, focused bool) string {
 					run = run[:0]
 				}
 			}
+			next := from // where the next character starts: one character has one style
 			for ci := from; ci < end; ci++ {
+				if ci < next {
+					run = append(run, dr[ci])
+					bytePos += utf8.RuneLen(r[ci])
+					continue
+				}
+				next, _ = charEnd(dr, ci)
 				key := 0
 				if ri < len(kinds) && ci < len(kinds[ri]) {
 					key = int(kinds[ri][ci])
@@ -1167,11 +1170,11 @@ func (e *Editor) View(th Theme, focused bool) string {
 					flush()
 					runKey = key
 				}
-				run = append(run, e.shown(r[ci]))
+				run = append(run, dr[ci])
 				bytePos += len(string(r[ci]))
 			}
 			flush()
-			if focused && ri == e.cur.row && e.cur.col >= end && e.cur.col-from < tw {
+			if focused && ri == e.cur.row && e.cur.col >= end && e.cur.col >= from && si == len(segs)-1 && cellsOf(dr[from:end]) < tw {
 				sb.WriteString(th.SelCell.Render(" "))
 			}
 			line := ansi.Truncate(sb.String(), e.W, "")
@@ -1213,7 +1216,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 	if e.curY >= 0 {
 		left, cy = e.curFrom, e.curY
 	}
-	x := clamp(gw+st-left-2, gw, max(gw, e.W-w)) // the text column lines up with the word being completed
+	x := clamp(gw+cellsOf(e.text(e.cur.row)[min(left, st):st])-2, gw, max(gw, e.W-w)) // the text column lines up with the word being completed
 	y := cy + 1
 	if y+n > e.H {
 		y = max(0, cy-n)

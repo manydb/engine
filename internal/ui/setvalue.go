@@ -86,7 +86,7 @@ func (a *App) pickSetValue(g *Grid, v any) tea.Cmd {
 			if !g.SetCell(b) {
 				return a.say("this grid is read-only: nothing was set")
 			}
-			return a.say("loaded %d bytes from %s", len(b), path)
+			return a.did("loaded %d bytes from %s", len(b), path)
 		}))
 	default:
 		return a.setOrSay(g, v)

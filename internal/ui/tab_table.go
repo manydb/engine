@@ -703,7 +703,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 		if !done {
 			return t.ws.a.fail(t.notPasted())
 		}
-		return t.ws.a.say("pasted %d row(s)", len(data))
+		return t.ws.a.did("pasted %d row(s)", len(data))
 	}
 	if g.Editing() {
 		if p, ok := msg.(tea.PasteMsg); ok {
@@ -1178,7 +1178,7 @@ func (t *tableTab) Commit() tea.Cmd {
 			}
 			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
 			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
-			return tea.Batch(t.load(), t.ws.a.say("committed %d statement(s)", len(stmts)))
+			return tea.Batch(t.load(), t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}
 	if t.keylessWrites() {
@@ -1247,7 +1247,7 @@ func (t *tableTab) DetailKey(key string) tea.Cmd {
 		if n == 0 {
 			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.say("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }

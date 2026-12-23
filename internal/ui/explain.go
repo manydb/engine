@@ -43,6 +43,9 @@ func (t *queryTab) explain() tea.Cmd {
 	if q == "" {
 		return t.ws.a.say("explain is not available for %s", t.ws.conn.Driver)
 	}
+	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
+		return t.ws.a.fail(err)
+	}
 	sess, driver := t.sess(), t.ws.conn.Driver
 	return t.ws.async(t.id, func(ctx context.Context, pool db.Session) tea.Msg {
 		start := time.Now()

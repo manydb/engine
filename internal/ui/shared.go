@@ -56,7 +56,7 @@ func (w *Workspace) publish(title, name, folder string, askFolder bool, do func(
 				return w.a.fail(err)
 			}
 			w.sb.queries, _ = w.a.d.Queries.List()
-			return w.a.say("published %s in %s; to send a git folder, open Shared folders and push", name, to.Name)
+			return w.a.did("published %s in %s; to send a git folder, open Shared folders and push", name, to.Name)
 		}
 		return run(false)
 	}))
@@ -193,9 +193,9 @@ func (w *Workspace) pullShared(f share.Folder) tea.Cmd {
 			}
 			w.sb.queries, _ = a.d.Queries.List()
 			if len(changed) == 0 {
-				return a.say("%s is up to date", f.Name)
+				return a.did("%s is up to date", f.Name)
 			}
-			return a.say("pulled %s: %s changed", f.Name, plural(len(changed), "file"))
+			return a.did("pulled %s: %s changed", f.Name, plural(len(changed), "file"))
 		}
 	}))
 }
@@ -248,7 +248,7 @@ func (w *Workspace) pushShared(f share.Folder, message, token string) tea.Cmd {
 				a.errorDialog("Push stopped: "+f.Name, cleanErr(err))
 				return nil
 			}
-			return a.say("%s", oneLine(cleanReply(said)))
+			return a.did("%s", oneLine(cleanReply(said)))
 		}
 	}))
 }

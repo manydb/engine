@@ -68,12 +68,12 @@ func (w *Workspace) toolPaths() tea.Cmd {
 			}
 		}
 		if w.conn.Source != "" { // from a [[source]] folder: kept for this session only
-			return w.a.say("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
+			return w.a.did("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
 		}
 		if err := w.a.saveConns(); err != nil {
 			return w.a.fail(err)
 		}
-		return w.a.say("tool paths saved")
+		return w.a.did("tool paths saved")
 	})
 	f.validate = func(v map[string]string) error {
 		for _, n := range names {
@@ -95,6 +95,9 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	verb, dbName := map[bool]string{false: "Backup", true: "Restore"}[restore], w.sess.CurrentDatabase()
 	if w.conn.ReadOnly { // the dump tools log in on their own, so the driver-level read-only guard does not apply
 		return w.a.fail(fmt.Errorf("%s is read-only: backup and restore are refused", w.conn.Name))
+	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
 	}
 	if w.jobCancel != nil {
 		return w.a.fail(fmt.Errorf("another export, import, backup or search is still running (cancel it first)"))
@@ -385,6 +388,10 @@ func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 
 // runBackup runs cmd as the workspace job and streams its output into a backupRunDlg.
 func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func() tea.Cmd) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		w.jobFile = ""
+		return w.a.fail(err)
+	}
 	d := &backupRunDlg{w: w, title: verb + " " + name, running: true, lines: []string{cleanReply("$ " + backup.Display(cmd)), ""}}
 	d.stops = "The tool is stopped. What it restored so far stays in the database."
 	if !restore {
@@ -468,6 +475,9 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 // runSQLBackup runs the statements as the workspace job, each logged to the console and the history, with the
 // rows the server answers (a job id, sizes) in the run dialog.
 func (w *Workspace) runSQLBackup(stmts []db.Statement, title string) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	d := &backupRunDlg{w: w, title: title, running: true, stops: "No more statements are sent. The server may go on with the one it has."}
 	w.a.push(d)
 	return w.job(strings.ToLower(title), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {

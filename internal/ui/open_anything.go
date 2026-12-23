@@ -46,7 +46,7 @@ func (w *Workspace) openAnythingExtra(name string) (tea.Cmd, bool) {
 		if err := openURL(docsURL); err != nil {
 			return w.a.say("could not open a browser (%v): %s", err, docsURL), true
 		}
-		return w.a.say("opened %s", docsURL), true
+		return w.a.did("opened %s", docsURL), true
 	case "ssh_log":
 		return w.toggleSSHLog(), true
 	case "new_menu":
@@ -64,7 +64,7 @@ func (w *Workspace) toggleSSHLog() tea.Cmd {
 			c.Close()
 		}
 		db.SSHLog = nil
-		return w.a.say("SSH log off")
+		return w.a.did("SSH log off")
 	}
 	path := filepath.Join(config.DataDir(), "ssh.log")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -75,5 +75,5 @@ func (w *Workspace) toggleSSHLog() tea.Cmd {
 		return w.a.fail(err)
 	}
 	db.SSHLog = f
-	return w.a.say("SSH log on: new tunnels are traced to %s", path)
+	return w.a.did("SSH log on: new tunnels are traced to %s", path)
 }

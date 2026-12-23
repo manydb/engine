@@ -114,10 +114,10 @@ func (t *queryTab) editVars() tea.Cmd {
 			run = t.currentStmts()
 		}
 		if len(run) == 0 {
-			return t.ws.a.say("variables saved (nothing to run at the cursor)")
+			return t.ws.a.did("variables saved (nothing to run at the cursor)")
 		}
 		if t.running {
-			return t.ws.a.say("variables saved; a query is already running")
+			return t.ws.a.did("variables saved; a query is already running")
 		}
 		return t.runBound(t.bindAs(run, vals, f))
 	})

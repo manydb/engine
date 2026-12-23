@@ -30,7 +30,7 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 		if err := nb.Save(); err != nil {
 			return w.a.fail(err)
 		}
-		return w.a.say("saved board %s: open it with the metrics key", name)
+		return w.a.did("saved board %s: open it with the metrics key", name)
 	}))
 	return nil
 }
@@ -48,7 +48,7 @@ func (w *Workspace) duplicateBoard(b board.Board) tea.Cmd {
 		}
 		err := nb.Save()
 		if err == nil {
-			return w.a.say("duplicated as %s (reopen the boards list to see it)", nb.Name)
+			return w.a.did("duplicated as %s (reopen the boards list to see it)", nb.Name)
 		}
 		if n > 20 || !strings.Contains(err.Error(), "already exists") {
 			return w.a.fail(err)
@@ -143,7 +143,7 @@ func (w *Workspace) newBoard(done func()) tea.Cmd {
 			return w.a.fail(err)
 		}
 		done()
-		return w.a.say("created board %s", strings.TrimSpace(v["name"]))
+		return w.a.did("created board %s", strings.TrimSpace(v["name"]))
 	})
 	f.validate = func(v map[string]string) error {
 		k, q := v["kind"], strings.TrimSpace(v["query"])
@@ -190,7 +190,7 @@ func (w *Workspace) renameBoard(b board.Board, done func()) tea.Cmd {
 			return w.a.fail(err)
 		}
 		done()
-		return w.a.say("renamed to %s", name)
+		return w.a.did("renamed to %s", name)
 	}))
 	return nil
 }
@@ -207,7 +207,7 @@ func (w *Workspace) deleteBoard(b board.Board, done func()) tea.Cmd {
 			return w.a.fail(err)
 		}
 		done()
-		return w.a.say("deleted board %s", b.Name)
+		return w.a.did("deleted board %s", b.Name)
 	})
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != b.Name {
@@ -277,15 +277,24 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 func (v *boardView) session() db.Session {
 	b := v.b
 	if b.Connection == "" || b.Connection == v.w.conn.Name {
-		return v.w.sess
+		return v.sessionOf(v.w)
 	}
 	for _, o := range v.w.a.wss {
 		if o.conn.Name == b.Connection && !o.closed {
-			return o.sess
+			return v.sessionOf(o)
 		}
 	}
 	v.failure = fmt.Sprintf("connection %q is not open: connect to it first (this board runs there)", b.Connection)
 	return nil
+}
+
+// sessionOf is w's session, nil while a script holds it in another database: the panels would show the numbers of that one.
+func (v *boardView) sessionOf(w *Workspace) db.Session {
+	if err := w.elsewhere(); err != nil {
+		v.failure = err.Error()
+		return nil
+	}
+	return w.sess
 }
 
 func (v *boardView) valsCopy() map[string]string {

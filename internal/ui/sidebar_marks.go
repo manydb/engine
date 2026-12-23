@@ -86,7 +86,7 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 				cmds = append(cmds, s.w.closeTabsFor(r, op == db.OpDropObject))
 			}
 			s.marks = nil
-			return tea.Batch(append(cmds, s.w.a.say("%s done for %s", verb, plural(len(refs), "table")))...)
+			return tea.Batch(append(cmds, s.w.a.did("%s done for %s", verb, plural(len(refs), "table")))...)
 		})
 	})
 	f.validate = func(v map[string]string) error {
@@ -103,6 +103,9 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 
 // pickExportTables lists the tables of every schema; the ticked ones are exported together.
 func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	sess, sysOK := w.sess, w.a.d.Cfg.Sidebar.LoadSystemSchemas
 	cur := w.sess.CurrentSchema()
 	return liveCmd(func() func() tea.Cmd {

@@ -165,7 +165,7 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(runeLen(c.Name)+2, 40)
+	w := min(width(c.Name)+2, 40)
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
 			w = max(w, min(width(cellText(rows[r][i])), 40))
@@ -415,6 +415,7 @@ func (g *Grid) StartEdit() bool {
 		text = db.FormatValue(v)
 	}
 	e := newLine(text)
+	e.Lines = true
 	g.edit, g.editStart = &e, text
 	return true
 }
@@ -973,7 +974,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 			base = th.AltRow
 		}
 		var sb strings.Builder
-		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + " "))
+		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
 			c := g.Cols[ci]
 			used += c.Width + 1

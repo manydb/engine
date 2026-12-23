@@ -96,7 +96,7 @@ func (w *Workspace) paneEdge(x, y int) (string, int) {
 	case conH > 0 && y == mainH:
 		return "console", conH
 	case y < 0 || y >= mainH:
-	case sbW > 0 && (x == sbW-1 || x == sbW):
+	case sbW > 0 && sbW < W && (x == sbW-1 || x == sbW):
 		return "sidebar", sbW
 	case detW > 0 && (x == W-detW || x == W-detW-1):
 		return "detail", detW
