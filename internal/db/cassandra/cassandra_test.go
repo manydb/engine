@@ -527,10 +527,10 @@ func TestFilterChecks(t *testing.T) {
 	types := map[string]gocql.TypeInfo{"n": gocql.NewNativeType(4, gocql.TypeInt, ""), "s": gocql.NewNativeType(4, gocql.TypeText, "")}
 	fl := db.FilterSet{Filters: []db.Filter{{Column: "n", Op: "IN", Value: "1, 2", Enabled: true}, {Column: db.RawColumn, Value: "x = 1", Enabled: true}, {Column: "s", Op: "=", Value: "a", Enabled: true}}}
 	args := []any{"1", " 2", "a"}
-	if err := filterArgs(fl, types, args); err != nil || args[0] != int64(1) || args[1] != int64(2) || args[2] != "a" {
+	if _, args, err := filterArgs(fl, types, "", args); err != nil || args[0] != int64(1) || args[1] != int64(2) || args[2] != "a" {
 		t.Errorf("args %v %v", args, err)
 	}
-	if err := filterArgs(db.FilterSet{Filters: []db.Filter{{Column: "n", Op: "=", Value: "x", Enabled: true}}}, types, []any{"x"}); err == nil || !strings.Contains(err.Error(), "filter on n") {
+	if _, _, err := filterArgs(db.FilterSet{Filters: []db.Filter{{Column: "n", Op: "=", Value: "x", Enabled: true}}}, types, "", []any{"x"}); err == nil || !strings.Contains(err.Error(), "filter on n") {
 		t.Errorf("bad int: %v", err)
 	}
 	text, args2, err := db.BuildSelect(db.CQL, db.RowQuery{ObjRef: db.ObjRef{Schema: "ks", Name: "t"}, Filters: db.FilterSet{Filters: []db.Filter{{Column: db.RawColumn, Value: "a = 1 AND b = 2", Enabled: true}, {Column: "n", Op: ">", Value: "3", Enabled: true}}}, Limit: 5}, nil)
@@ -575,7 +575,7 @@ func TestFilterArgsWithQuotedCommas(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := map[string]gocql.TypeInfo{"i": gocql.NewNativeType(4, gocql.TypeInt, "")}
-	if err := filterArgs(fs, types, args); err != nil || len(args) != 3 || args[0] != "a,b" || args[2] != int64(5) {
+	if _, args, err := filterArgs(fs, types, "", args); err != nil || len(args) != 3 || args[0] != "a,b" || args[2] != int64(5) {
 		t.Errorf("args %#v, %v", args, err)
 	}
 }
@@ -586,5 +586,11 @@ func TestDurationText(t *testing.T) {
 		if got := durationText(d); got != want {
 			t.Errorf("%+v = %s, want %s", d, got, want)
 		}
+	}
+}
+
+func TestInlineSkipsQuotedQuestionMarks(t *testing.T) {
+	if got := inline(`SELECT "a?" WHERE x = '?' AND "k?" = ? AND n = ? AND m = ?`, []string{"['?']", "", "2d"}); got != `SELECT "a?" WHERE x = '?' AND "k?" = ['?'] AND n = ? AND m = 2d` {
+		t.Error(got)
 	}
 }

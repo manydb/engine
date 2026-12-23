@@ -314,6 +314,9 @@ type Change struct {
 	ObjRef
 	Key []KeyVal
 	Set []KeyVal
+	// Like is the document (in the form of Result.Docs) that a new row is a copy of, "" for any other change. The document
+	// engines (see DocumentJSON) take the types of the copied values from it, which their text does not show: 5 or "5".
+	Like string
 	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
 	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
 	KeepIdentity bool

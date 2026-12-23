@@ -762,8 +762,13 @@ func (e *sqlEnc) lit(v any, typ string) string {
 				return x
 			}
 		}
+		if e.d.Name == "cql" {
+			return cqlText(typ, e.d.Literal(x), x)
+		}
 	case float64:
 		switch {
+		case e.d.Name == "cql" && (math.IsNaN(x) || math.IsInf(x, 0)): // a word, not a string
+			return strings.Trim(strings.Replace(fmt.Sprint(x), "Inf", "Infinity", 1), "+")
 		case e.d.Name == "athena" && math.IsNaN(x):
 			return "nan()"
 		case e.d.Name == "athena" && math.IsInf(x, 1):
@@ -790,6 +795,25 @@ func (e *sqlEnc) lit(v any, typ string) string {
 	return e.d.Literal(v)
 }
 
+var cqlBare = regexp.MustCompile(`^[-+0-9A-Za-zµ.]+$`)
+
+// cqlText writes a value that the grid holds as text. CQL converts no string to a number, a uuid or a duration, and a
+// collection, tuple, user type or vector has its JSON text, which fromJson() reads.
+func cqlText(typ, quoted, x string) string {
+	switch typ = strings.ToLower(typ); typ {
+	case "decimal", "varint", "uuid", "timeuuid", "duration":
+		if cqlBare.MatchString(x) {
+			return x
+		}
+	case "", "text", "varchar", "ascii", "inet", "date", "time", "timestamp":
+	default:
+		if json.Valid([]byte(x)) {
+			return "fromJson(" + quoted + ")"
+		}
+	}
+	return quoted
+}
+
 // timeLayout is how the engine spells a time of a column of type typ. MySQL and ClickHouse refuse the T and Z of
 // RFC 3339, and SQLite keeps whatever text it is given, so there it has to be the usual one.
 func (e *sqlEnc) timeLayout(t time.Time, typ string) string {
@@ -803,6 +827,8 @@ func (e *sqlEnc) timeLayout(t time.Time, typ string) string {
 		}
 	case "clickhouse":
 		typ = strings.TrimPrefix(typ, "nullable(")
+	case "cql":
+		return "2006-01-02 15:04:05.000-0700"
 	default:
 		return time.RFC3339Nano
 	}
