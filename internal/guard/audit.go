@@ -34,7 +34,7 @@ type Entry struct {
 }
 
 const (
-	maxStatement = 64 << 10 // longer statements are cut in the log
+	maxStatement = 64 << 10 // longer statements and errors are cut in the log
 	maxLogSize   = 64 << 20 // the log is rotated to audit.log.1 past this size
 )
 
@@ -74,6 +74,9 @@ func (l *Log) Write(e Entry) error {
 	}
 	if len(e.Statement) > maxStatement {
 		e.Statement = strings.ToValidUTF8(e.Statement[:maxStatement], "") + "\n-- (truncated)"
+	}
+	if len(e.Error) > maxStatement { // a server can quote a whole value in it
+		e.Error = strings.ToValidUTF8(e.Error[:maxStatement], "") + " (truncated)"
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
