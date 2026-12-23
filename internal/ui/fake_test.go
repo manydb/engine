@@ -442,10 +442,23 @@ type pinnedFake struct {
 	owner  *fakeSession
 	closed bool
 	execs  []string
+	name   string // the database a USE on this connection went to
+}
+
+func (p *pinnedFake) CurrentDatabase() string {
+	p.owner.mu.Lock()
+	defer p.owner.mu.Unlock()
+	return orStr(p.name, orStr(p.owner.curDB, "shop"))
 }
 
 func (p *pinnedFake) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	p.execs = append(p.execs, stmt)
+	if name, ok := db.UseTarget(stmt); ok {
+		p.owner.mu.Lock()
+		defer p.owner.mu.Unlock()
+		p.name = name
+		return &db.Result{Message: "Database changed"}, nil
+	}
 	return p.fakeSession.Exec(ctx, stmt, limit)
 }
 func (p *pinnedFake) Close() error { p.closed = true; return nil }

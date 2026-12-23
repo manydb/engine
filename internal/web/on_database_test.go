@@ -179,3 +179,26 @@ func TestLoneSetSaysThatItIsOver(t *testing.T) {
 		t.Errorf("a SET with a statement after it: %q", m)
 	}
 }
+
+func (m *moving) Pin(context.Context) (db.Session, error) {
+	return &moving{fakeSess: m.fakeSess, name: m.CurrentDatabase()}, nil
+}
+
+// A tab's own connection may be on another database: the question and the history name that one.
+func TestPinnedTabNamesItsOwnDatabase(t *testing.T) {
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	e.ok("POST", sp+"/exec", map[string]any{"Text": "USE other", "Pin": "q1"})
+	e.ok("POST", sp+"/exec", map[string]any{"Text": "delete from t1", "Pin": "q1"})
+	if l, err := e.s.o.Hist.List("c1", "delete", 10); err != nil || len(l) != 1 || l[0].Database != "other" {
+		t.Fatalf("history: %+v %v", l, err)
+	}
+	e.ok("POST", sp+"/safe-mode", map[string]any{"Level": "alert2"})
+	code, r := e.call("POST", sp+"/exec", map[string]any{"Text": "delete from t1", "Pin": "q1"}, "tok")
+	if on, _ := r["on"].(map[string]any); code != 409 || on["database"] != "other" {
+		t.Fatalf("%d %v", code, r)
+	}
+	if code, r = e.call("POST", sp+"/exec", map[string]any{"Text": "delete from t1"}, "tok"); code != 409 || r["on"] != nil {
+		t.Fatalf("an unpinned tab: %d %v", code, r)
+	}
+}

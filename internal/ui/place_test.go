@@ -210,3 +210,25 @@ func TestDropNamesThePlace(t *testing.T) {
 	h.pump(h.a.ws().sb.adminOp(db.OpDropObject))
 	h.want("On shop · shop.public.")
 }
+
+// A tab's own connection may be on another database: only that tab moves, and the history says where its statements ran.
+func TestPinnedUseMovesOnlyItsTab(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	h.prefix("e")
+	h.run("pin_connection")
+	h.typeText("USE beta; delete from customers")
+	h.run("run_all")
+	if db := w.sess.CurrentDatabase(); db != "shop" {
+		t.Fatalf("the workspace moved to %s", db)
+	}
+	l, err := h.a.d.Hist.List(w.conn.Name, "delete", 10)
+	if err != nil || len(l) != 1 || l[0].Database != "beta" {
+		t.Fatalf("history: %+v %v", l, err)
+	}
+	w.sb.hist, w.sb.tab = l, 2
+	if row := stripANSI(w.sb.view(h.a.th, 60, 20, false)); !strings.Contains(row, "beta: delete from customers") {
+		t.Fatalf("the list does not say where it ran:\n%s", row)
+	}
+}

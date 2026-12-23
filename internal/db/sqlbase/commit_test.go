@@ -40,3 +40,25 @@ func TestApplySaysWhenTheCommitIsUnanswered(t *testing.T) {
 		}
 	}
 }
+
+// SQL Server answers a USE with success, but the next statement gets another pooled connection: the session moves as a whole.
+func TestTypedUseMovesTheSession(t *testing.T) {
+	e := engine()
+	e.Dialect.Name = "mssql"
+	var to []string
+	e.Use = func(_ context.Context, s *Session, name string) error {
+		if name == "gone" {
+			return errors.New("no such database")
+		}
+		to = append(to, name)
+		s.SetCurrent(name, "dbo")
+		return nil
+	}
+	s := session(e, NewSQL(sql.OpenDB(breaking{}), SQLOptions{Dialect: "mssql"}), func(c *config.Connection) { c.ReadOnly = true })
+	if _, err := s.Exec(context.Background(), "-- go\nUSE [beta];", 0); err != nil || s.CurrentDatabase() != "beta" || len(to) != 1 {
+		t.Fatalf("on %s after %v: %v", s.CurrentDatabase(), to, err)
+	}
+	if _, err := s.Exec(context.Background(), "USE gone", 0); err == nil || s.CurrentDatabase() != "beta" {
+		t.Fatalf("a USE that failed: on %s, %v", s.CurrentDatabase(), err)
+	}
+}

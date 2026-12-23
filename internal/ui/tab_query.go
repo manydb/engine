@@ -317,6 +317,7 @@ type queryDoneMsg struct {
 	err    error
 	took   time.Duration
 	pinned db.Session // BEGIN pinned a connection for this statement (adoptPin takes it)
+	on     string     // the database it ran on: the tab may have a connection of its own
 	cursor db.Cursor  // the rest of a cut result, still open
 }
 
@@ -461,7 +462,7 @@ func (t *queryTab) next() tea.Cmd {
 		} else {
 			done.res, done.cursor, done.err = db.ExecCursor(ctx, sess, s.Text, limit)
 		}
-		done.took = time.Since(start)
+		done.took, done.on = time.Since(start), sess.CurrentDatabase()
 		return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 	}
 }
@@ -588,7 +589,7 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 
 // statementDone shows one statement's result and starts the next statement of the batch.
 func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
-	t.ws.record(t.typed(m.stmt), "editor", m.took, m.err)
+	t.ws.recordCommit(m.on, t.typed(m.stmt), "editor", m.took, m.err, "", "")
 	if m.res != nil {
 		for _, l := range strings.Split(m.res.Message, "\n") {
 			if noticeRe.MatchString(l) {

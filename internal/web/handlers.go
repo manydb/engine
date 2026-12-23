@@ -692,6 +692,11 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	if err := ss.check(g, req.Confirmed, req.Password); err != nil {
 		if ae, ok := err.(*apiErr); ok {
 			ae.Extra["statements"] = shown
+			if req.Pin != "" { // a typed USE moves only the tab's own connection: the question names where that one is
+				if sess, perr := ss.pinned(req.Pin); perr == nil {
+					ae.Extra["on"] = map[string]string{"database": sess.CurrentDatabase(), "schema": sess.CurrentSchema()}
+				}
+			}
 		}
 		return nil, 0, nil, run, err
 	}
@@ -770,7 +775,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
-	ss.record(st.Text, "editor", time.Since(start), "")
+	ss.recordOn(sess, st.Text, "editor", time.Since(start), "", "")
 	return item
 }
 
@@ -804,18 +809,18 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 }
 
 func (ss *session) record(sql, source string, dur time.Duration, orig string) {
-	ss.recordCommit(sql, source, dur, orig, "")
+	ss.recordOn(ss.o.Sess, sql, source, dur, orig, "")
 }
 
-// recordCommit is record for a statement of a commit whose rows were logged under the id commit.
-func (ss *session) recordCommit(sql, source string, dur time.Duration, orig, commit string) {
+// recordOn is record for a statement that ran on sess: a tab's own connection may be on another database. commit is the
+// id of a commit whose rows were logged.
+func (ss *session) recordOn(sess db.Session, sql, source string, dur time.Duration, orig, commit string) {
 	ss.srv.con.add(ss.conn.Name, sql)
-	ss.addHistory(store.HistoryEntry{SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+	ss.addHistory(store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
 }
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		e.Database = ss.o.Sess.CurrentDatabase()
 		h.Append(ss.conn.Name, e)
 	}
 }
@@ -1022,7 +1027,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
-				e := store.HistoryEntry{SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
+				e := store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
 				if i == 0 {
 					e.Original = rows.String()
 				}
@@ -1053,7 +1058,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if i == 0 { // one record per commit, on its first statement
 			o = orig
 		}
-		ss.recordCommit(st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
+		ss.recordOn(sess, st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
 	}
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows

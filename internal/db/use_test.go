@@ -54,3 +54,19 @@ func TestLostSetting(t *testing.T) {
 		}
 	}
 }
+
+func TestChangesObjects(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		want          bool
+	}{
+		{"postgres", "create table t(id int)", true}, {"postgres", "/* a */ DROP VIEW v", true}, {"postgres", "ALTER TABLE t RENAME TO u", true},
+		{"mysql", "RENAME TABLE a TO b", true}, {"postgres", "SELECT * INTO u FROM t", true}, {"mysql", "CALL p()", true}, {"postgres", "COMMIT", true},
+		{"postgres", "SELECT 1", false}, {"postgres", "INSERT INTO t VALUES (1)", false}, {"mysql", "UPDATE t SET a = 1", false}, {"postgres", "BEGIN", false},
+		{"mongo", "db.a.drop()", true}, {"mongo", "db.a.find()", false},
+	} {
+		if got := ChangesObjects(c.dialect, c.stmt); got != c.want {
+			t.Errorf("ChangesObjects(%s, %q) = %v", c.dialect, c.stmt, got)
+		}
+	}
+}

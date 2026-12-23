@@ -516,6 +516,29 @@ func TestIntegrationDatabasesAndPin(t *testing.T) {
 	if n, _ := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "nokey"}}, false); n.N != 3 {
 		t.Errorf("after closing the pin: %d", n.N)
 	}
+	name := func(s db.Session) any {
+		r, err := s.Exec(ctx, "SELECT DB_NAME()", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Rows[0][0]
+	}
+	if tx, err = p.Pin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "-- a comment\nUSE [master];", 0); err != nil || name(tx) != "master" || tx.CurrentDatabase() != "master" || name(s) != home {
+		t.Errorf("USE on a pin: %v, it is on %v, the session on %v", err, name(tx), name(s))
+	}
+	tx.Close()
+	if _, err := s.Exec(ctx, "USE master", 0); err != nil || name(s) != "master" || s.CurrentDatabase() != "master" {
+		t.Errorf("a typed USE: %v, on %v", err, name(s))
+	}
+	if _, err := s.Exec(ctx, "USE no_such_database_here", 0); err == nil || name(s) != "master" {
+		t.Errorf("a typed USE of a missing database: %v, on %v", err, name(s))
+	}
+	if _, err := s.Exec(ctx, "USE "+q(home), 0); err != nil || name(s) != home {
+		t.Fatalf("back: %v, on %v", err, name(s))
+	}
 	pl := s.(db.ProcessLister)
 	procs, err := pl.Processes(ctx)
 	if err != nil || len(procs) == 0 {

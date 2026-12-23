@@ -1170,6 +1170,9 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.h.Unknown { // a commit the server did not confirm
 				unknown = th.Warn.Render("? ")
 			}
+			if db := s.w.sess.CurrentDatabase(); r.h.Database != "" && r.h.Database != db { // the list is of the connection
+				unknown += th.Dim.Render(r.h.Database + ": ")
+			}
 			line = fit(" "+th.Dim.Render(fit(when, 6))+" "+unknown+strings.Join(strings.Fields(r.h.SQL), " "), W)
 		}
 		if i == s.sel && r.kind != sbHeader {

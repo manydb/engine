@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -344,15 +345,16 @@ func (w *Workspace) log(sql string, dur time.Duration, err error) {
 // record writes an executed statement to the console and, when it changed something or came from
 // the user, to the per-connection history.
 func (w *Workspace) record(sql, source string, dur time.Duration, err error) {
-	w.recordCommit(sql, source, dur, err, "", "")
+	w.recordCommit("", sql, source, dur, err, "", "")
 }
 
-// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit.
-func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err error, original, commit string) {
+// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit, and for one
+// that ran on another database than the workspace is on (on, else "").
+func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err error, original, commit string) {
 	w.log(sql, dur, err)
 	unknown := db.OutcomeUnknown(err)
 	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
-		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
+		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
 		w.sb.hist = nil // reload lazily
 	}
 }
@@ -609,7 +611,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			if i == 0 {
 				orig = m.original
 			}
-			w.recordCommit(s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
+			w.recordCommit("", s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
 		}
 		if m.err != nil {
 			title := "Statement failed (nothing was committed)"
