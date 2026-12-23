@@ -1214,7 +1214,7 @@ func TestFlowQueryResultStaysReadOnlyWithoutItsKey(t *testing.T) {
 	h.want("Quick look")
 	h.press("esc")
 	h.prefix("i")
-	h.want("is not available here") // add_row does nothing on a read-only result
+	h.want("add row (editable result): nothing to do here") // add_row does nothing on a read-only result
 }
 
 func TestFlowDefaultSafeModeAppliesToConnectionsWithoutOne(t *testing.T) {
@@ -1348,11 +1348,11 @@ func TestReviewRunBlockedWhileApplyingAndCancelFromSidebar(t *testing.T) {
 	h.connect()
 	h.prefix("e")
 	h.typeText("select 1")
-	h.a.ws().applying = true
+	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = true, &applyRun{tab: tab} // its own result edits are being sent
 	h.prefix("alt+enter")
 	h.want("still being sent")
-	h.a.ws().applying = false
-	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = false, nil
 	tab.running = true
 	tab.cancel = func() {}
 	h.prefix("alt+h") // sidebar focused

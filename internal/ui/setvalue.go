@@ -136,7 +136,7 @@ func (a *App) gridOf(g *Grid) (busy string, open bool) {
 			}
 			switch {
 			case !mine:
-			case w.applying:
+			case w.frozen(t):
 				return "a change is still being sent", true
 			case tt != nil && tt.committing:
 				return "the table is being read again after the commit", true

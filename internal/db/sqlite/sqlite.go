@@ -188,7 +188,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 // affects: after CREATE, DROP, BEGIN and the like SQLite still answers the row count of the last INSERT, UPDATE or DELETE.
 func affects(stmt string) bool {
 	switch sqlbase.FirstWord(stmt) {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH": // a WITH that is asked about writes
 		return true
 	}
 	return false
