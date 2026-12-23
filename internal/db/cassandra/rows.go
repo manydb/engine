@@ -21,14 +21,12 @@ func filterArgs(fs db.FilterSet, types map[string]gocql.TypeInfo, args []any) er
 		if f.Column == db.RawColumn {
 			continue
 		}
-		n := 1
-		switch f.Op {
-		case "IN", "NOT IN":
-			n = len(strings.Split(f.Value, ","))
-		case "IS NULL", "IS NOT NULL":
-			n = 0
+		// ask Where how many placeholders the filter has: an IN list may hold quoted commas
+		_, own, err := db.FilterSet{Filters: []db.Filter{f}}.Where(db.CQL, nil, 1)
+		if err != nil {
+			return err
 		}
-		for ; n > 0; n-- {
+		for range own {
 			v, err := goValue(types[f.Column], args[i])
 			if err != nil {
 				return fmt.Errorf("filter on %s: %w", f.Column, err)

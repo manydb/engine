@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -77,6 +78,7 @@ type session struct {
 	region string
 	cl     *dynamodb.Client
 	metas  map[string]*tableMeta // table -> key schema and sampled attributes, per region
+	marks  map[string][]pageMark // where the pages of a read ended, see fetch
 }
 
 var regionRe, regions = awsconf.RegionRe, awsconf.Regions
@@ -221,8 +223,12 @@ func (s *session) Caps() db.Capabilities {
 func (s *session) ServerInfo() string { return s.info }
 func (s *session) Close() error       { return nil }
 
+// Ping tries twice, not the eight times of other calls: those are for throttling, and a refused port would only be
+// reported after half a minute.
 func (s *session) Ping(ctx context.Context) error {
-	_, err := s.client().ListTables(ctx, &dynamodb.ListTablesInput{Limit: aws.Int32(1)})
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := s.client().ListTables(ctx, &dynamodb.ListTablesInput{Limit: aws.Int32(1)}, func(o *dynamodb.Options) { o.RetryMaxAttempts = 2 })
 	return wrap("ping", err)
 }
 
@@ -251,7 +257,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 		return wrap("region "+name, err)
 	}
 	s.mu.Lock()
-	s.region, s.cl, s.metas = name, cl, map[string]*tableMeta{}
+	s.region, s.cl, s.metas, s.marks = name, cl, map[string]*tableMeta{}, nil
 	s.mu.Unlock()
 	return nil
 }
@@ -431,7 +437,7 @@ func (s *session) meta(ctx context.Context, table string) (*tableMeta, error) {
 
 func (s *session) forget() {
 	s.mu.Lock()
-	s.metas = map[string]*tableMeta{}
+	s.metas, s.marks = map[string]*tableMeta{}, nil
 	s.mu.Unlock()
 }
 

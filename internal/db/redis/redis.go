@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -29,7 +30,16 @@ const maxKeys = 10000 // Objects stops listing here
 // cannot start deeper than this; a var so tests can lower it.
 var maxLoad = 100000
 
-func init() { db.Register(driver{}) }
+var connectTimeout = 10 * time.Second // a var so tests can lower it
+
+func init() {
+	db.Register(driver{})
+	goredis.SetLogger(noLog{}) // it writes to stderr, over the terminal UI's screen; the errors reach the caller anyway
+}
+
+type noLog struct{}
+
+func (noLog) Printf(context.Context, string, ...any) {}
 
 type driver struct{}
 
@@ -42,8 +52,15 @@ func (driver) Open(ctx context.Context, conn config.Connection, dial db.DialFunc
 	}
 	s := &session{opt: opt, cl: goredis.NewClient(&opt)}
 	s.db = opt.DB
-	if err := s.Ping(ctx); err != nil {
+	// The client dials five times per attempt and tries four times: without a limit a host that does not answer, or a
+	// TLS handshake with a port that does not speak TLS, holds the connect for as long as the caller waits.
+	pctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	if err := s.Ping(pctx); err != nil {
 		s.cl.Close()
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("connect: no answer from %s within %s", opt.Addr, connectTimeout)
+		}
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 	s.info = "Redis"
@@ -71,6 +88,8 @@ func buildOptions(conn config.Connection, dial db.DialFunc) (goredis.Options, er
 		Username: conn.User,
 		Password: conn.Password,
 		PoolSize: 8,
+		// Without it a read ignores the caller's deadline.
+		ContextTimeoutEnabled: true,
 		// Maintenance notifications are a cluster-upgrade handshake we never need.
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	}
@@ -202,6 +221,26 @@ type session struct {
 	// marks remembers, per stream key, where the last pages started and ended so the next page
 	// continues from an entry ID instead of re-reading the stream from its head.
 	marks map[string][2]streamMark
+	lists map[string]map[int]uint64 // see rememberList
+}
+
+// keyName is a key as the sidebar shows it: a name that is not valid UTF-8 is written as in a command ("k\xff"),
+// since the web app could not send the bytes back, and so is a name that starts with a quote, which could be taken for
+// one of those. realKey is the inverse; a name without a leading quote is always literal.
+func keyName(k string) string {
+	if utf8.ValidString(k) && !strings.HasPrefix(k, `"`) {
+		return k
+	}
+	return quoteArg(k)
+}
+
+func realKey(name string) string {
+	if strings.HasPrefix(name, `"`) {
+		if a, err := parseCommand(name); err == nil && len(a) == 1 && quoteArg(a[0]) == name {
+			return a[0]
+		}
+	}
+	return name
 }
 
 func (s *session) c() *goredis.Client {
@@ -255,7 +294,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	}
 	s.mu.Lock()
 	old := s.cl
-	s.cl, s.db, s.marks = cl, n, nil
+	s.cl, s.db, s.marks, s.lists = cl, n, nil, nil
 	s.mu.Unlock()
 	return old.Close()
 }
@@ -312,9 +351,10 @@ func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 			if t := ttls[i].Val(); t > 0 {
 				d += fmt.Sprintf(" ttl %ds", ceilSecs(t))
 			}
-			out = append(out, db.Object{ObjRef: db.ObjRef{Name: k, Kind: db.KindTable}, Detail: d})
+			out = append(out, db.Object{ObjRef: db.ObjRef{Name: keyName(k), Kind: db.KindTable}, Detail: d})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name }) // a quoted name (see keyName) moves
 	return out, nil
 }
 
@@ -353,6 +393,7 @@ func colNames(typ string) ([]string, error) {
 var colTypes = map[string]string{"index": "int", "score": "double"}
 
 func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	ref.Name = realKey(ref.Name)
 	typ, err := s.typeOf(ctx, ref.Name)
 	if err != nil {
 		return nil, err
@@ -373,6 +414,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 }
 
 func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
+	ref.Name = realKey(ref.Name)
 	cl := s.c()
 	typ, err := s.typeOf(ctx, ref.Name)
 	if err != nil {
@@ -394,7 +436,7 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 }
 
 func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
-	key := ref.Name
+	key := realKey(ref.Name)
 	switch kind {
 	case db.ScriptDrop, db.ScriptTruncate:
 		return formatCommand("DEL", key), nil

@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
 
@@ -19,6 +21,8 @@ import (
 type lookup struct {
 	typ func(key string) (string, error)
 	do  func(args ...string) (string, error)
+	// moved: the element at index is no longer the one the grid loaded
+	moved func(key, index string) (bool, error)
 }
 
 func (s *session) lookup() lookup {
@@ -27,7 +31,7 @@ func (s *session) lookup() lookup {
 		defer cancel()
 		return f(ctx)
 	}
-	return lookup{
+	lk := lookup{
 		typ: func(key string) (string, error) {
 			return call(func(ctx context.Context) (string, error) { return s.c().Type(ctx, key).Result() })
 		},
@@ -38,6 +42,24 @@ func (s *session) lookup() lookup {
 			})
 		},
 	}
+	lk.moved = func(key, index string) (bool, error) {
+		i, err := strconv.Atoi(index)
+		if err != nil {
+			return false, nil
+		}
+		s.mu.RLock()
+		sum, ok := s.lists[key][i]
+		s.mu.RUnlock()
+		if !ok {
+			return false, nil
+		}
+		v, err := lk.do("LINDEX", key, index)
+		if errors.Is(err, goredis.Nil) {
+			return true, nil
+		}
+		return err == nil && maphash.String(listSeed, v) != sum, err
+	}
+	return lk
 }
 
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
@@ -72,6 +94,37 @@ func cellText(v any) (string, error) {
 	return str(v), nil
 }
 
+// hexBytes reads \x68656c.. , the way the grid shows a value that is not valid UTF-8.
+func hexBytes(text string) (string, bool) {
+	h, ok := strings.CutPrefix(text, `\x`)
+	if !ok || h == "" {
+		return "", false
+	}
+	b, err := hex.DecodeString(h)
+	return string(b), err == nil
+}
+
+// editedText is an edited cell as it is sent: \x hex text that replaces a binary value stands for bytes, any other
+// text is taken literally. old is only asked for when it matters.
+func editedText(v any, old func() (string, error)) (string, error) {
+	t, err := cellText(v)
+	if _, typed := v.(string); err != nil || !typed {
+		return t, err
+	}
+	b, ok := hexBytes(t)
+	if !ok {
+		return t, nil
+	}
+	o, err := old()
+	if err != nil && !errors.Is(err, goredis.Nil) {
+		return "", err
+	}
+	if !utf8.ValidString(o) {
+		return b, nil
+	}
+	return t, nil
+}
+
 func inferType(c db.Change) string {
 	has := func(n string) bool {
 		_, a := find(c.Key, n)
@@ -93,20 +146,56 @@ func inferType(c db.Change) string {
 
 func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
+	// Removing a list element moves the ones after it, so every removal waits until the other changes, which name their
+	// element by its index, are done.
+	var removals [][]string
+	gone := map[[2]string]bool{} // key and field or member removed by an earlier change of this plan
 	for _, c := range changes {
-		key := c.Name
+		key := realKey(c.Name)
 		typ, err := lk.typ(key)
 		if err != nil {
 			return nil, fmt.Errorf("type of %q: %w", key, err)
 		}
-		if typ == "none" {
+		exists := typ != "none"
+		if !exists {
 			typ = inferType(c)
 		}
-		// get returns the new value of a column (Set) or, failing that, the original (Key).
+		// binary reads the value a cell replaces, see editedText. In an inserted row (often a duplicate) \x hex text stands
+		// for bytes when they are not valid UTF-8, which is the only time the grid shows a value that way.
+		binary := func(col string) (string, error) {
+			if v, ok := find(c.Key, col); ok {
+				return cellText(v)
+			}
+			if c.Kind == db.Insert {
+				v, _ := find(c.Set, col)
+				t, _ := cellText(v)
+				b, _ := hexBytes(t)
+				return b, nil
+			}
+			if len(c.Key) == 0 {
+				return "", nil
+			}
+			row, err := cellText(c.Key[0].Val)
+			if err != nil {
+				return "", err
+			}
+			switch typ {
+			case "hash":
+				return lk.do("HGET", key, row)
+			case "list":
+				return lk.do("LINDEX", key, row)
+			}
+			return "", nil
+		}
+		// get returns the value of a column in Set or in Key; the ones in Key are the original values.
 		get := func(kvs []db.KeyVal, col string) (string, bool, error) {
 			v, ok := find(kvs, col)
 			if !ok {
 				return "", false, nil
+			}
+			if len(c.Set) > 0 && &kvs[0] == &c.Set[0] {
+				s, err := editedText(v, func() (string, error) { return binary(col) })
+				return s, true, err
 			}
 			s, err := cellText(v)
 			return s, true, err
@@ -120,13 +209,44 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 		}
 		var cmds [][]string
 		add := func(args ...string) { cmds = append(cmds, args) }
+		// taken: writing name would overwrite another field or member (cmd answers nil when there is none)
+		taken := func(cmd, name string) (bool, error) {
+			if gone[[2]string{key, name}] {
+				return false, nil
+			}
+			v, err := lk.do(cmd, key, name)
+			if errors.Is(err, goredis.Nil) {
+				return false, nil
+			}
+			return err == nil && (v != "0" || cmd == "ZSCORE"), err
+		}
+		atIndex := func() (string, error) {
+			idx, ok := find(c.Key, "index")
+			if !ok {
+				return "", errors.New(`missing column "index"`)
+			}
+			i, err := cellText(idx)
+			if err != nil || lk.moved == nil {
+				return i, err
+			}
+			if m, err := lk.moved(key, i); err != nil {
+				return "", fmt.Errorf("check element %s: %w", i, err)
+			} else if m {
+				return "", fmt.Errorf("the list changed since it was loaded: element %s is not the one shown; reload it", i)
+			}
+			return i, nil
+		}
 		err = func() error {
 			switch typ {
 			case "string":
 				switch c.Kind {
 				case db.Delete:
+					gone[[2]string{key, ""}] = true
 					add("DEL", key)
 				default:
+					if c.Kind == db.Insert && exists && !gone[[2]string{key, ""}] {
+						return errors.New("the key exists and holds one value: edit it instead of adding a row")
+					}
 					v, err := need(c.Set, "value")
 					if err != nil {
 						return err
@@ -148,12 +268,18 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if err != nil {
 						return err
 					}
+					if t, err := taken("HEXISTS", f); err != nil {
+						return fmt.Errorf("check field %q: %w", f, err)
+					} else if t {
+						return fmt.Errorf("field %q already exists", f)
+					}
 					add("HSET", key, f, v)
 				case db.Delete:
 					f, err := need(c.Key, "field")
 					if err != nil {
 						return err
 					}
+					gone[[2]string{key, f}] = true
 					add("HDEL", key, f)
 				default:
 					old, err := need(c.Key, "field")
@@ -178,9 +304,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						add("HSET", key, nf, v)
 						return nil
 					}
-					if e, err := lk.do("HEXISTS", key, nf); err != nil {
+					if t, err := taken("HEXISTS", nf); err != nil {
 						return fmt.Errorf("check field %q: %w", nf, err)
-					} else if e == "1" {
+					} else if t {
 						return fmt.Errorf("field %q already exists", nf)
 					}
 					if !hasV { // renaming a field keeps its value
@@ -188,8 +314,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 							return fmt.Errorf("read value of field %q: %w", old, err)
 						}
 					}
-					add("HDEL", key, old)
+					// the new one first: a key that loses its last element is deleted, and its TTL with it
 					add("HSET", key, nf, v)
+					add("HDEL", key, old)
 				}
 			case "list":
 				switch c.Kind {
@@ -202,7 +329,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 				case db.Delete:
 					// LREM removes by value, which hits the first duplicate, not the row the user chose.
 					// Overwrite that index with a unique marker and remove the marker instead.
-					idx, err := need(c.Key, "index")
+					idx, err := atIndex()
 					if err != nil {
 						return err
 					}
@@ -212,9 +339,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					}
 					marker := "__manydb_deleted_" + hex.EncodeToString(b) + "__"
 					add("LSET", key, idx, marker)
-					add("LREM", key, "1", marker)
+					removals = append(removals, []string{"LREM", key, "1", marker})
 				default:
-					idx, err := need(c.Key, "index")
+					idx, err := atIndex()
 					if err != nil {
 						return err
 					}
@@ -240,6 +367,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if err != nil {
 						return err
 					}
+					gone[[2]string{key, m}] = true
 					add("SREM", key, m)
 				default:
 					old, err := need(c.Key, "member")
@@ -250,8 +378,16 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if err != nil {
 						return err
 					}
-					add("SREM", key, old)
+					if m == old {
+						return errors.New("nothing to update")
+					}
+					if t, err := taken("SISMEMBER", m); err != nil {
+						return fmt.Errorf("check member %q: %w", m, err)
+					} else if t {
+						return fmt.Errorf("member %q already exists", m)
+					}
 					add("SADD", key, m)
+					add("SREM", key, old)
 				}
 			case "zset":
 				switch c.Kind {
@@ -267,12 +403,18 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if !ok {
 						score = "0"
 					}
+					if t, err := taken("ZSCORE", m); err != nil {
+						return fmt.Errorf("check member %q: %w", m, err)
+					} else if t {
+						return fmt.Errorf("member %q already exists", m)
+					}
 					add("ZADD", key, score, m)
 				case db.Delete:
 					m, err := need(c.Key, "member")
 					if err != nil {
 						return err
 					}
+					gone[[2]string{key, m}] = true
 					add("ZREM", key, m)
 				default:
 					old, err := need(c.Key, "member")
@@ -297,18 +439,18 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						add("ZADD", key, score, m)
 						return nil
 					}
-					if _, err := lk.do("ZSCORE", key, m); err == nil {
-						return fmt.Errorf("member %q already exists", m)
-					} else if !errors.Is(err, goredis.Nil) {
+					if t, err := taken("ZSCORE", m); err != nil {
 						return fmt.Errorf("check member %q: %w", m, err)
+					} else if t {
+						return fmt.Errorf("member %q already exists", m)
 					}
 					if !hasS {
 						if score, err = lk.do("ZSCORE", key, old); err != nil {
 							return fmt.Errorf("read score of %q: %w", old, err)
 						}
 					}
-					add("ZREM", key, old)
 					add("ZADD", key, score, m)
+					add("ZREM", key, old)
 				}
 			default:
 				return fmt.Errorf("a %s key is read-only", typ)
@@ -322,6 +464,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			out = append(out, db.Statement{Text: formatCommand(a...)})
 		}
 	}
+	for _, a := range removals {
+		out = append(out, db.Statement{Text: formatCommand(a...)})
+	}
 	return out, nil
 }
 
@@ -334,6 +479,9 @@ func truthy(s string) bool {
 }
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
+	if op != db.OpDropDatabase {
+		ref.Name = realKey(ref.Name)
+	}
 	st := func(args ...string) ([]db.Statement, error) {
 		return []db.Statement{{Text: formatCommand(args...)}}, nil
 	}

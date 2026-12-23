@@ -32,12 +32,48 @@ func newReader(cols []gocql.ColumnInfo) *reader {
 			elems = t.Elems
 		}
 		for _, e := range elems {
-			p := reflect.New(reflect.PointerTo(reflect.TypeOf(e.Zero())))
+			p := reflect.New(reflect.PointerTo(destType(e)))
 			r.ptrs[i] = append(r.ptrs[i], p)
 			r.dest = append(r.dest, p.Interface())
 		}
 	}
 	return r
+}
+
+// destType is the Go type a value of a CQL type is read into: the driver's own, with udtRow for user-defined types.
+func destType(ti gocql.TypeInfo) reflect.Type {
+	switch t := ti.(type) {
+	case gocql.UDTTypeInfo:
+		return reflect.TypeFor[udtRow]()
+	case gocql.CollectionType:
+		if t.Type() != gocql.TypeMap {
+			return reflect.SliceOf(destType(t.Elem))
+		}
+		if k := reflect.TypeOf(t.Key.Zero()); k.Comparable() {
+			return reflect.MapOf(k, destType(t.Elem))
+		}
+	}
+	return reflect.TypeOf(ti.Zero())
+}
+
+// udtRow reads a user-defined type. The driver's map holds 0 or "" for a NULL field, and an edit of another field would
+// write that back.
+type udtRow map[string]any
+
+func (u *udtRow) UnmarshalUDT(name string, ti gocql.TypeInfo, data []byte) error {
+	if *u == nil {
+		*u = udtRow{}
+	}
+	if data == nil {
+		(*u)[name] = nil
+		return nil
+	}
+	p := reflect.New(destType(ti))
+	if err := gocql.Unmarshal(ti, data, p.Interface()); err != nil {
+		return err
+	}
+	(*u)[name] = p.Elem().Interface()
+	return nil
 }
 
 // row converts the last scanned row.
@@ -112,29 +148,48 @@ func clock(d time.Duration) string {
 	return t.Format("15:04:05.999999999")
 }
 
-// durationText is a CQL duration literal, which round-trips through fromJson().
+// durationText is a CQL duration literal, which round-trips through fromJson(). The parts of a duration have one sign,
+// and it is written once, in front.
 func durationText(d gocql.Duration) string {
 	if d == (gocql.Duration{}) {
 		return "0s"
 	}
 	var b strings.Builder
-	for _, p := range []struct {
-		n int64
-		u string
-	}{{int64(d.Months), "mo"}, {int64(d.Days), "d"}, {d.Nanoseconds, "ns"}} {
-		if p.n != 0 {
-			b.WriteString(strconv.FormatInt(p.n, 10) + p.u)
+	if d.Months < 0 || d.Days < 0 || d.Nanoseconds < 0 {
+		b.WriteByte('-')
+	}
+	abs := func(n int64) uint64 { // also right for the smallest int64
+		if n < 0 {
+			return -uint64(n)
 		}
+		return uint64(n)
+	}
+	add := func(n uint64, u string) {
+		if n != 0 {
+			b.WriteString(strconv.FormatUint(n, 10) + u)
+		}
+	}
+	add(abs(int64(d.Months)), "mo")
+	add(abs(int64(d.Days)), "d")
+	ns := abs(d.Nanoseconds)
+	for _, p := range []struct {
+		n uint64
+		u string
+	}{{3600e9, "h"}, {60e9, "m"}, {1e9, "s"}, {1e6, "ms"}, {1e3, "us"}, {1, "ns"}} {
+		add(ns/p.n, p.u)
+		ns %= p.n
 	}
 	return b.String()
 }
 
 func jsonText(ti gocql.TypeInfo, v any) string {
-	b, err := json.Marshal(jsonValue(ti, v))
-	if err != nil {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // a<b, not a\u003cb
+	if err := enc.Encode(jsonValue(ti, v)); err != nil {
 		return fmt.Sprint(v)
 	}
-	return string(b)
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // jsonValue builds the JSON-ready form of v following its CQL type, so dates, decimals and uuids inside a collection read
@@ -165,6 +220,9 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 		return out
 	case gocql.UDTTypeInfo:
 		m := map[string]any{}
+		if u, ok := v.(udtRow); ok {
+			v = map[string]any(u)
+		}
 		if mv, ok := v.(map[string]any); ok {
 			for _, f := range t.Elements {
 				if fv, ok := mv[f.Name]; ok && !isNull(fv) {
@@ -194,8 +252,7 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 	}
 }
 
-// isNull is true for nil and for the typed nils gocql stores in a UDT map for NULL fields.
-// shortcut: zero scalars (0, zero UUID) in a UDT map are indistinguishable from NULL ones and stay as values.
+// isNull is true for nil and for the typed nils of NULL collections.
 func isNull(v any) bool {
 	if v == nil {
 		return true

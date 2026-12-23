@@ -657,6 +657,9 @@ func ParseURL(raw string) (Connection, error) {
 	if !ok {
 		return Connection{}, fmt.Errorf("unsupported URL scheme %q", u.Scheme)
 	}
+	if driver == Mongo && strings.Contains(u.Host, ",") { // it would be looked up as one host name
+		return Connection{}, fmt.Errorf("a mongodb:// URL with several hosts is not supported: manydb connects to one server, so keep one host:port")
+	}
 	c := Connection{Driver: driver, Host: u.Hostname(), Database: strings.TrimPrefix(u.Path, "/")}
 	if FileBased(driver) { // sqlite:///abs/x.db and sqlite://rel/x.db: the whole thing after // is the path
 		c.Host, c.Database = "", u.Host+u.Path

@@ -65,6 +65,17 @@ func TestJSONForms(t *testing.T) {
 	}
 }
 
+// One batch is one DynamoDB transaction, which takes 100 statements: with 500 every larger import failed.
+func TestDynamoDBBatches(t *testing.T) {
+	f := &fake{dialect: "partiql"}
+	if err := Run(context.Background(), f, strings.NewReader("a\n"+strings.Repeat("1\n", 250)), Options{Source: "csv", Header: true, Table: tbl}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.applied) != 3 || len(f.applied[0]) != 100 || len(f.applied[2]) != 50 {
+		t.Errorf("%d batches", len(f.applied))
+	}
+}
+
 func TestRunBatchesAndMapping(t *testing.T) {
 	f := &fake{}
 	var last Progress

@@ -2,6 +2,7 @@ package cassandra
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"net"
 	"strings"
@@ -564,5 +565,26 @@ func TestReviewFixes(t *testing.T) {
 	got := jsonValue(udt, map[string]any{"v": (*big.Int)(nil), "d": (*inf.Dec)(nil)}).(map[string]any)
 	if got["v"] != nil || got["d"] != nil {
 		t.Errorf("udt typed nils: %v", got)
+	}
+}
+
+func TestFilterArgsWithQuotedCommas(t *testing.T) {
+	fs := db.FilterSet{Filters: []db.Filter{{Column: "t", Op: "IN", Value: "'a,b','c'", Enabled: true}, {Column: "i", Op: "=", Value: "5", Enabled: true}}}
+	_, args, err := fs.Where(db.CQL, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := map[string]gocql.TypeInfo{"i": gocql.NewNativeType(4, gocql.TypeInt, "")}
+	if err := filterArgs(fs, types, args); err != nil || len(args) != 3 || args[0] != "a,b" || args[2] != int64(5) {
+		t.Errorf("args %#v, %v", args, err)
+	}
+}
+
+func TestDurationText(t *testing.T) {
+	for want, d := range map[string]gocql.Duration{"0s": {}, "1mo2d3h": {Months: 1, Days: 2, Nanoseconds: 3 * 3600e9}, "-2d3h": {Days: -2, Nanoseconds: -3 * 3600e9},
+		"1h2m3s4ms5us6ns": {Nanoseconds: 3600e9 + 120e9 + 3e9 + 4e6 + 5e3 + 6}, "-2562047h47m16s854ms775us808ns": {Nanoseconds: math.MinInt64}} {
+		if got := durationText(d); got != want {
+			t.Errorf("%+v = %s, want %s", d, got, want)
+		}
 	}
 }
