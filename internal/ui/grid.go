@@ -401,6 +401,21 @@ func (g *Grid) SetColumn(v any) int {
 	return g.MapColumn(func(old any) (any, bool) { return v, !sameValue(v, old) })
 }
 
+// setSelected stages v in the cursor column of every selected row (Set Value) and returns how many took it.
+func (g *Grid) setSelected(v any) int {
+	return g.MapColumn(func(any) (any, bool) { return v, true })
+}
+
+// settable counts the selected rows that take a value: not the ones marked for deletion.
+func (g *Grid) settable() (n int) {
+	for _, r := range g.selectedRowPtrs() {
+		if r.State != rowDeleted {
+			n++
+		}
+	}
+	return n
+}
+
 // MoveField moves the cursor column without touching the row selection (the row detail pane walks fields
 // while the rows it edits stay selected).
 func (g *Grid) MoveField(dc int) {
@@ -470,6 +485,14 @@ func (g *Grid) selectedRows() []int {
 	var out []int
 	for i := r0; i <= r1 && i < len(g.Rows); i++ {
 		out = append(out, i)
+	}
+	return out
+}
+
+func (g *Grid) selectedRowPtrs() []*gridRow {
+	var out []*gridRow
+	for _, i := range g.selectedRows() {
+		out = append(out, g.Rows[i])
 	}
 	return out
 }
@@ -1144,19 +1167,20 @@ func (g *Grid) PasteRows(data [][]string) bool {
 	return true
 }
 
-// PasteCells writes the parsed block into existing cells starting at the cursor (clipped at the grid edge).
+// PasteCells writes the parsed block into existing cells from the top left of the selection on, or from the cursor (clipped at the grid edge).
 func (g *Grid) PasteCells(data [][]string) bool {
 	if !g.Editable || len(data) == 0 || len(g.Rows) == 0 {
 		return false
 	}
+	r0, c0, _, _ := g.selection()
 	g.snapshot()
 	for i, rec := range data {
-		r := g.row + i
+		r := r0 + i
 		if r >= len(g.Rows) || g.Rows[r].State == rowDeleted {
 			continue
 		}
 		for j, f := range rec {
-			c := g.col + j
+			c := c0 + j
 			if c >= len(g.Cols) {
 				break
 			}

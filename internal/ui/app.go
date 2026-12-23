@@ -80,6 +80,8 @@ type App struct {
 	mcpUI       chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
 	term        termState                     // focus, idle time and mouse state (layout.go)
 	panes       map[string]int                // pane sizes dragged with the mouse (state.json pane_sizes; layoutSized)
+
+	clipAsked, clipAnswered int // reads of the clipboard, and the last one that got an answer
 }
 
 func NewApp(d *Deps) *App {
@@ -480,6 +482,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.check(m.f, m.vals)
 	case clipMsg:
 		return a, a.clipDone(m)
+	case clipLateMsg:
+		return a, a.clipLate(m)
 	case runActionMsg:
 		return a, a.run(m.action)
 	case keepAliveMsg:
@@ -637,6 +641,10 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, tea.Batch(cmds...)
 	case tea.ClipboardMsg:
+		a.clipAnswered = a.clipAsked
+		if m.Content == "" {
+			return a, a.fail(errClipEmpty)
+		}
 		if len(a.overlays) == 0 {
 			return a, a.forward(m)
 		}
