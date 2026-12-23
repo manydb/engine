@@ -80,7 +80,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 		if i >= len(ref) || !ref[i].ident() {
 			return
 		}
-		parts = append(parts, ref[i].s)
+		parts = append(parts, serverName(ref[i], dialect))
 		i++
 		if i+1 < len(ref) && !ref[i].quoted && ref[i].s == "." {
 			i++
@@ -107,6 +107,54 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 		return parts[0], parts[1], true
 	}
 	return "", parts[0], true
+}
+
+// serverName is the name the server looks up: an unquoted one is folded, so select * from users reads USERS on Oracle,
+// even when a table "users" exists too.
+func serverName(t sqlTok, dialect string) string {
+	switch {
+	case t.quoted:
+	case dialect == "oracle" || dialect == "snowflake": // every letter, as Oracle does with ü, ß and ı too
+		return strings.ToUpper(t.s)
+	case dialect == "cockroach":
+		return strings.ToLower(t.s)
+	case dialect == "postgres": // A to Z only: Ünder stays Ünder
+		return strings.Map(func(r rune) rune {
+			if r >= 'A' && r <= 'Z' {
+				return r + 'a' - 'A'
+			}
+			return r
+		}, t.s)
+	}
+	return t.s
+}
+
+// NameDialect is the dialect EditableSelect needs for a connection: CockroachDB speaks PostgreSQL's, but folds names
+// differently.
+func (c Capabilities) NameDialect() string {
+	if c.Explain == "cockroach" {
+		return c.Explain
+	}
+	return c.Dialect
+}
+
+// FindTable is the table of objs that a name from EditableSelect stands for; schema "" matches any. Where the server
+// does not tell upper from lower case, a name written in another case is found too, as long as only one table fits.
+func FindTable(objs []Object, schema, name, dialect string) (ref ObjRef, ok bool) {
+	fits := 0
+	for _, o := range objs {
+		if o.Kind != KindTable {
+			continue
+		}
+		if o.Name == name && (schema == "" || o.Schema == schema) {
+			return o.ObjRef, true
+		}
+		if strings.EqualFold(o.Name, name) && (schema == "" || strings.EqualFold(o.Schema, schema)) {
+			ref = o.ObjRef
+			fits++
+		}
+	}
+	return ref, fits == 1 && isOneOf(dialect, "mysql", "mariadb", "sqlite", "duckdb", "mssql")
 }
 
 func isOneOf(s string, words ...string) bool {
