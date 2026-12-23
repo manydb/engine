@@ -754,7 +754,11 @@ func TestOpenReportsARefusedPortSoon(t *testing.T) {
 func TestStoredTypesPerAttribute(t *testing.T) {
 	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "a": "mixed", "b": "mixed"}, names: []string{"pk", "a", "b"}, indexOf: map[string][]string{}}
 	c := db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "pk", Val: "k"}}, Set: []db.KeyVal{{Col: "a", Val: "abc"}, {Col: "b", Val: "78"}}}
-	st, err := planOne(withTypes(m, c, map[string]string{"a": "N", "b": "S"}), c) // abc does not fit a's number: only a changes its type
+	own, err := withTypes(m, c, map[string]string{"a": "N", "b": "S"}) // abc does not fit a's number: only a changes its type
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := planOne(own, c)
 	if err != nil || typeName(st.Args[0].(types.AttributeValue)) != "S" || typeName(st.Args[1].(types.AttributeValue)) != "S" {
 		t.Errorf("%s %v", st.Shown(), err)
 	}
@@ -764,5 +768,36 @@ func TestStoredTypesPerAttribute(t *testing.T) {
 	m.attrs["a"], m.attrs["b"] = "S", "N"
 	if err := guessRefused(m, c, errors.New("denied")); err != nil {
 		t.Errorf("attributes of one type need no read: %v", err)
+	}
+}
+
+// One item with a string in the attribute makes it mixed, which let a typing mistake in the others through as a string.
+func TestTypoInAListMapOrSet(t *testing.T) {
+	c := db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "pk", Val: "k"}}}
+	for _, e := range []struct{ stored, text, want string }{
+		{"L", `["admin","dev"`, ""}, {"L", `["a"]]`, ""}, {"L", "admin", ""}, {"L", "", ""}, {"L", `[{"$binary":1}]`, ""},
+		{"M", `{"a":1,}`, ""}, {"M", `{"a":1}}`, ""},
+		{"SS", `["a"`, ""}, {"SS", `["a","a"]`, ""}, {"SS", `[]`, ""}, {"NS", `[1,"x"]`, ""}, {"BS", `["AQ=="`, ""},
+		{"L", `["a"]`, "L"}, {"L", ` ["a"] `, "L"}, {"L", `{"a":1}`, "M"}, {"L", `"admin"`, "S"}, {"M", "5", "N"}, {"M", "null", "NULL"}, {"SS", `["b"]`, "SS"}, {"SS", `"b"`, "S"},
+		{"S", `["a"`, "S"}, {"N", "abc", "S"},
+	} {
+		for _, sampled := range []string{"mixed", "S"} { // S: the item is not one of those that were sampled
+			m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "a": sampled}, names: []string{"pk", "a"}, indexOf: map[string][]string{}}
+			c.Set = []db.KeyVal{{Col: "a", Val: e.text}}
+			var st db.Statement
+			own, err := withTypes(m, c, map[string]string{"a": e.stored})
+			if err == nil {
+				st, err = planOne(own, c)
+			}
+			if e.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "attribute a: ") {
+					t.Errorf("%s in place of %s: %v %s", e.text, e.stored, err, st.Shown())
+				}
+				continue
+			}
+			if err != nil || typeName(st.Args[0].(types.AttributeValue)) != e.want {
+				t.Errorf("%s in place of %s (sampled %s): %v %s, want %s", e.text, e.stored, sampled, err, st.Shown(), e.want)
+			}
+		}
 	}
 }

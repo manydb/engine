@@ -1021,6 +1021,22 @@ func TestUpdateKeepsTheTypeOfTheItem(t *testing.T) {
 	apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "num"}}, Set: []db.KeyVal{{Col: "v", Val: "abc"}}}) // a mixed attribute may change its type
 }
 
+// The item holds a list and another one a string: a typing mistake must not store the list as a string.
+func TestTypoInAListOfAMixedAttribute(t *testing.T) {
+	s := open(t)
+	tb := tempTable(t, s, false)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'list', 'v': ['a', 'b']}`)
+	exec(t, s, `INSERT INTO "`+tb+`" VALUE {'id': 'text', 'v': 'a'}`)
+	rows(t, s, db.RowQuery{ObjRef: ref(tb)})
+	c := db.Change{Kind: db.Update, ObjRef: ref(tb), Key: []db.KeyVal{{Col: "id", Val: "list"}}, Set: []db.KeyVal{{Col: "v", Val: `["a", "c"`}}}
+	if st, err := s.Plan([]db.Change{c}); err == nil || !strings.Contains(err.Error(), "attribute v: not valid JSON: ") {
+		t.Errorf("planned %v, %v", st, err)
+	}
+	c.Set[0].Val = `["a", "c"]`
+	apply(t, s, c)
+	eq(t, "v", col(rows(t, s, db.RowQuery{ObjRef: ref(tb), Filters: flt("id", "=", "list")}), "v"), `["a","c"]`)
+}
+
 // A policy may allow Scan and PartiQL but not GetItem.
 func TestUpdateOfAMixedAttributeNeedsTheItem(t *testing.T) {
 	s := open(t)
