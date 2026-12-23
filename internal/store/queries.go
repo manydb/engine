@@ -321,8 +321,16 @@ func (s *Queries) Read(path string) (Query, error) {
 	return q, nil
 }
 
-// Update rewrites the SQL of an existing query in place, keeping name and keywords (editor auto-save).
-func (s *Queries) Update(path, sql string) error {
+// ErrChanged is what UpdateFrom returns when the query's file no longer holds the text the caller goes on from.
+var ErrChanged = errors.New("it was changed somewhere else since it was opened")
+
+// Update rewrites the SQL of an existing query in place, keeping name and keywords.
+func (s *Queries) Update(path, sql string) error { return s.update(path, sql, nil) }
+
+// UpdateFrom is Update for a caller that read or wrote was last (editor auto-save): another text in the file is not replaced.
+func (s *Queries) UpdateFrom(path, was, sql string) error { return s.update(path, sql, &was) }
+
+func (s *Queries) update(path, sql string, was *string) error {
 	p, err := s.abs(path)
 	if err != nil {
 		if s.sharedAbs(filepath.FromSlash(path)) {
@@ -338,6 +346,14 @@ func (s *Queries) Update(path, sql string) error {
 	q, err := s.Read(path)
 	if err != nil {
 		return err
+	}
+	if was != nil {
+		read := func(sql string) string { // as it is read back: a "-- name:" on top becomes part of the header
+			return strings.ReplaceAll(parse(path, header(q.Name, q.Keywords)+sql).SQL, "\r\n", "\n") // an editor has only \n
+		}
+		if now := strings.ReplaceAll(q.SQL, "\r\n", "\n"); now != read(*was) && now != read(sql) {
+			return ErrChanged
+		}
 	}
 	defer s.forget(p)
 	return config.WriteFileAtomic(p, []byte(header(q.Name, q.Keywords)+sql))

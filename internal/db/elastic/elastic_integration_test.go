@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,7 +45,7 @@ func TestRealServer(t *testing.T) {
 		}
 		return r
 	}
-	for _, x := range []string{"it_people", "it_bulk"} {
+	for _, x := range []string{"it_people", "it_bulk", "it_long"} {
 		s.Exec(ctx, "DELETE /"+x, 0) // left over from a run that was stopped
 	}
 	exec(`PUT /it_people
@@ -59,6 +60,29 @@ func TestRealServer(t *testing.T) {
 {"name":"Bob","age":9007199254740993,"email":"bob@example.com","address":{"city":"Rome"}}
 {"create":{"_index":"it_people","_id":"3"}}
 {"name":"Cy","age":null}`)
+
+	// #409: the definition of an alias, run as it stands, leaves the alias as it was
+	exec(`POST /_aliases
+{"actions":[{"add":{"index":"it_people","alias":"it_some","filter":{"term":{"email":"ann@example.com"}},"index_routing":"r1","search_routing":"r1,r2","is_write_index":true,"is_hidden":true}}]}`)
+	aliasOf := func() string {
+		raw, err := s.(*session).do(ctx, "GET", "/_alias/it_some", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	was := aliasOf()
+	def, err := s.DDL(ctx, db.ObjRef{Name: "it_some", Kind: db.KindView})
+	if err != nil || !strings.Contains(was, "ann@example.com") {
+		t.Fatalf("%s %v", was, err)
+	}
+	if exec(def); aliasOf() != was {
+		t.Errorf("after the definition ran: %s\nbefore: %s", aliasOf(), was)
+	}
+	exec("DELETE /it_people/_alias/it_some")
+	if exec(def); aliasOf() != was {
+		t.Errorf("made again from the definition: %s\nbefore: %s", aliasOf(), was)
+	}
 
 	ref := db.ObjRef{Name: "it_people", Kind: db.KindTable}
 	kinds := map[string]db.Kind{}
@@ -105,6 +129,40 @@ func TestRealServer(t *testing.T) {
 	}
 	if n, err := s.Count(ctx, db.RowQuery{ObjRef: ref, Filters: flt("email", "IS NOT NULL", "")}, false); err != nil || n.N != 2 || !n.Exact {
 		t.Errorf("%v %v", n, err)
+	}
+
+	// #408: texts longer than ignore_above are found too
+	long := strings.Repeat("x", 300)
+	exec(`PUT /it_long
+{"mappings":{"properties":{"note":{"type":"text","fields":{"keyword":{"type":"keyword","ignore_above":256}}},"code":{"type":"keyword","ignore_above":5}}}}`)
+	defer exec("DELETE /it_long")
+	exec(`POST /_bulk?refresh=true
+{"create":{"_index":"it_long","_id":"1"}}
+{"note":"` + long + ` Tail part","code":"abcdefgh"}
+{"create":{"_index":"it_long","_id":"2"}}
+{"note":["short","y` + long + `"],"code":["abc",["zzzzzzzzz",null]]}
+{"create":{"_index":"it_long","_id":"3"}}
+{"note":"xxx tail part","code":"abc"}
+{"create":{"_index":"it_long","_id":"4"}}
+{}`)
+	for _, x := range []struct{ col, op, v, want string }{
+		{"note", "Has prefix", "xxx", "1,3"}, {"note", "Has suffix", "PART", "1,3"}, {"note", "LIKE", "xxx%", "1,3"}, {"note", "LIKE", "%Tail_part", "1"}, {"note", "Contains", "tail pa", "1,3"},
+		{"note", "Not contains", "tail pa", "2"}, {"note", "=", long + " Tail part", "1"}, {"note", "=", long + " tail part", ""}, {"note", "<>", long + " Tail part", "2,3"},
+		{"note", "Contains", "short", "2"}, {"note", ">", "y", "2"}, {"note", "IS NULL", "", "4"},
+		{"code", "IS NULL", "", "4"}, {"code", "IS NOT NULL", "", "1,2,3"}, {"code", "=", "abcdefgh", "1"}, {"code", "<>", "abc", "1"}, {"code", "NOT IN", "abcdefgh,x", "2,3"},
+		{"code", "Not contains", "ZZZ", "1,3"}, {"code", "BETWEEN", "abcd AND abd", "1"},
+	} {
+		q := db.RowQuery{ObjRef: db.ObjRef{Name: "it_long", Kind: db.KindTable}, Limit: 10, Filters: flt(x.col, x.op, x.v)}
+		r, err := s.Rows(ctx, q)
+		if err != nil {
+			t.Fatalf("%s %s: %v", x.col, x.op, err)
+		}
+		got := ids(r)
+		slices.Sort(got)
+		n, err := s.Count(ctx, q, false)
+		if strings.Join(got, ",") != x.want || r.Message != "" || err != nil || n.N != int64(len(got)) {
+			t.Errorf("%s %s %.20s: %v, want %s; count %v %v %s", x.col, x.op, x.v, got, x.want, n.N, err, r.Message)
+		}
 	}
 
 	key := func(id string) []db.KeyVal { return []db.KeyVal{{Col: "_id", Val: id}} }
