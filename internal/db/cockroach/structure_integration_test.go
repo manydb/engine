@@ -22,7 +22,7 @@ func TestIntegrationReplaceIndexAndForeignKey(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Exec(ctx, `DROP TABLE IF EXISTS "`+name+`", "`+parent+`" CASCADE`, 0) })
 	run(`CREATE TABLE "` + parent + `" (id int PRIMARY KEY)`)
-	run(`CREATE TABLE "` + name + `" (id int PRIMARY KEY, p int, a int, b text, c int, CONSTRAINT "f k" FOREIGN KEY (p) REFERENCES "` + parent + `" (id), INDEX i1 (a DESC, b) STORING (c), INDEX i2 (c) USING HASH)`)
+	run(`CREATE TABLE "` + name + `" (id int PRIMARY KEY, p int, a int, b text, c int, CONSTRAINT "f k" FOREIGN KEY (p) REFERENCES "` + parent + `" (id), INDEX i1 (a DESC, b) STORING (c), INDEX i2 (c) USING HASH, INDEX i3 (b DESC) WHERE c > 0)`)
 	run(`INSERT INTO "` + parent + `" VALUES (1)`)
 	run(`INSERT INTO "` + name + `" VALUES (1, 1, 1, 'x', 1)`)
 	ref := db.ObjRef{Schema: "public", Name: name, Kind: db.KindTable}
@@ -62,6 +62,7 @@ func TestIntegrationReplaceIndexAndForeignKey(t *testing.T) {
 	}
 	want(change(func(d *db.TableDef) { d.ForeignKeys[0].OnDelete = "CASCADE" }), `CONSTRAINT "f k" FOREIGN KEY (p)`, "ON DELETE CASCADE")
 	want(change(func(d *db.TableDef) { ix(d, "i1").Unique = true }), "UNIQUE INDEX i1 (a DESC, b ASC) STORING (c)")
+	want(change(func(d *db.TableDef) { ix(d, "i3").Unique = true }), "UNIQUE INDEX i3 (b DESC) WHERE c > 0")
 	want(change(func(d *db.TableDef) { ix(d, "i2").Columns = []string{"c", "a"} }), "INDEX i2 (c ASC, a ASC) USING HASH")
 	ddl := change(func(d *db.TableDef) { d.Columns[3].Type = "varchar(20)" })
 	want(ddl, "b VARCHAR(20)", `CONSTRAINT "f k" FOREIGN KEY (p)`, "ON DELETE CASCADE", "i1 (a DESC, b ASC) STORING (c)")

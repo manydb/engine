@@ -63,7 +63,7 @@ func crdbIndexDetails(ix *db.Index, isCol []bool, def string) {
 	if len(ix.Columns) == len(isCol) && len(isCol) > 1 && crdbShard.MatchString(ix.Columns[0]) {
 		ix.Columns, isCol = ix.Columns[1:], isCol[1:]
 	}
-	indexDetails(ix, isCol, def)
+	indexDetails(ix, isCol, strings.TrimSuffix(def, " WHERE ("+ix.Condition+")"))
 	for i, c := range ix.Columns {
 		ix.Columns[i] = strings.TrimSuffix(c, " ASC")
 	}

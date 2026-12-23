@@ -701,9 +701,11 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		}
 	}
 
-	for _, c := range old.Columns {
-		if !kept[c.Name] {
-			alter("DROP COLUMN " + ident(c.Name))
+	for _, generated := range []bool{true, false} { // they first: the server does not drop a column that one is made from
+		for _, c := range old.Columns {
+			if !kept[c.Name] && strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS (") == generated {
+				alter("DROP COLUMN " + ident(c.Name))
+			}
 		}
 	}
 	for _, r := range db.RenameOrder(new) {
