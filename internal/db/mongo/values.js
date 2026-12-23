@@ -15,6 +15,11 @@
   g.NumberLong = function (n) { return { "$numberLong": String(n) }; };
   g.NumberInt = function (n) { return { "$numberInt": String(Math.trunc(Number(n))) }; };
   g.NumberDecimal = function (s) { return { "$numberDecimal": String(s) }; };
+  // the names mongosh uses today
+  g.Long = g.NumberLong;
+  g.Int32 = g.NumberInt;
+  g.Double = function (n) { return { "$numberDouble": String(Number(n)) }; };
+  g.Decimal128 = g.NumberDecimal;
   g.UUID = function (s) { return { "$uuid": String(s) }; };
   g.BinData = function (t, b) { return { "$binary": { base64: String(b), subType: ("0" + Number(t).toString(16)).slice(-2) } }; };
   g.Timestamp = function (t, i) { return { "$timestamp": { t: Number(t), i: Number(i) } }; };

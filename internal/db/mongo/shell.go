@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -207,7 +208,7 @@ func (sh *shell) opNative(dbn, coll, op, argsJSON string) (string, error) {
 	if err != nil {
 		return "", sh.fail(fmt.Errorf("%s: %w", op, err))
 	}
-	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: v}, {Key: "m", Value: msg}}, false, false)
+	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: exactLongs(v)}, {Key: "m", Value: msg}}, false, false)
 	return string(b), err
 }
 
@@ -222,10 +223,35 @@ func (sh *shell) runNative(specJSON string) (string, error) {
 	}
 	arr := make(bson.A, len(docs))
 	for i, d := range docs {
-		arr[i] = d
+		arr[i] = exactLongs(d)
 	}
 	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: arr}}, false, false)
 	return string(b), err
+}
+
+// exactLongs wraps the int64 values a JavaScript number cannot hold (beyond 2^53) as {"$numberLong": "..."}, which
+// comes back from the script as the same int64; the others stay plain numbers, so scripts can calculate with them.
+func exactLongs(v any) any {
+	const max = 1 << 53
+	switch x := v.(type) {
+	case int64:
+		if x > max || x < -max {
+			return bson.D{{Key: "$numberLong", Value: strconv.FormatInt(x, 10)}}
+		}
+	case bson.D:
+		out := make(bson.D, len(x))
+		for i, e := range x {
+			out[i] = bson.E{Key: e.Key, Value: exactLongs(e.Value)}
+		}
+		return out
+	case bson.A:
+		out := make(bson.A, len(x))
+		for i, e := range x {
+			out[i] = exactLongs(e)
+		}
+		return out
+	}
+	return v
 }
 
 type argv bson.A
@@ -444,6 +470,17 @@ func (sh *shell) update(dbn, coll, op string, a argv) (any, string, error) {
 	}
 	if a.at(1) == nil {
 		return nil, "", errors.New("argument 2 (update) is required")
+	}
+	// The server tells an update from a replacement by the first key only, and a replacement drops every other field:
+	// like mongosh, refuse the form that does not belong to the method.
+	if d, ok := a.at(1).(bson.D); ok {
+		operators := len(d) > 0 && strings.HasPrefix(d[0].Key, "$")
+		if op == "replaceOne" && operators {
+			return nil, "", errors.New("the replacement document must not contain update operators such as $set: use updateOne")
+		}
+		if op != "replaceOne" && !operators {
+			return nil, "", errors.New("the update document needs update operators such as $set: use replaceOne to replace the whole document")
+		}
 	}
 	o, _ := a.doc(2)
 	u := bson.D{{Key: "q", Value: f}, {Key: "u", Value: a.at(1)}, {Key: "multi", Value: op == "updateMany"}}
