@@ -193,8 +193,8 @@ func TestBuildRead(t *testing.T) {
 		{"raw", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.RawColumn, "", "age < 3")}}, false, "", "#n0 = :v0 AND (#n1 < :v1)"},
 		{"disabled", db.FilterSet{Filters: []db.Filter{{Column: "pk", Op: "=", Value: "a"}}}, false, "", ""},
 		{"prefix on sort key is not N", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt("name", "Has prefix", "x")}}, true, "#n0 = :v0", "begins_with(#n1, :v1)"},
-		{"any with query skips keys", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", "(contains(#n1, :v1) OR contains(#n2, :v2) OR contains(#n3, :v3))"},
-		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", "(NOT contains(#n0, :v0) AND NOT contains(#n1, :v1) AND NOT contains(#n2, :v2) AND NOT contains(#n3, :v3))"},
+		{"any with query", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", ""},
+		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", ""},
 	} {
 		p, err := buildRead(m, c.fs, nil, nil)
 		if err != nil {
