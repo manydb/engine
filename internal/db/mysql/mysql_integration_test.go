@@ -338,6 +338,11 @@ func TestIntegrationCancel(t *testing.T) {
 	if err == nil || time.Since(start) > 1500*time.Millisecond {
 		t.Fatalf("cancel: err=%v after %v", err, time.Since(start))
 	}
+	// the server ends it too: a closed socket alone leaves the statement running, and commits a write
+	var n int
+	if err := s.db().QueryRow("SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP(5)%'").Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d still running on the server (%v)", n, err)
+	}
 	// the pool keeps working, repeatedly
 	for range 6 {
 		if r, err := s.Exec(context.Background(), "SELECT 1", 0); err != nil || r.Rows[0][0] != int64(1) {
