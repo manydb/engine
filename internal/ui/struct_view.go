@@ -271,6 +271,11 @@ func (t *tableTab) oldDef() *db.TableDef {
 	return d
 }
 
+// untyped: a loaded column without a type, which SQLite allows.
+func untyped(r *gridRow) bool {
+	return r.State != rowNew && r.Orig != nil && cellStr(r.Orig[scType]) == ""
+}
+
 func (t *tableTab) newDef() (*db.TableDef, error) {
 	d := &db.TableDef{Schema: t.ref.Schema, Name: t.ref.Name}
 	seen := map[string]bool{}
@@ -280,7 +285,7 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 			continue
 		}
 		name, typ := nameCell(r, scName), cellStr(r.Cur[scType])
-		if name == "" || typ == "" {
+		if name == "" || typ == "" && !untyped(r) {
 			return nil, fmt.Errorf("every column needs a name and a data type")
 		}
 		if seen[name] { // exact: PostgreSQL has "ID" next to "id", and a server that does not says so itself

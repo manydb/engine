@@ -1725,3 +1725,12 @@ func TestCommitNotConfirmed(t *testing.T) {
 		t.Errorf("a refused commit is not history: %+v", hist)
 	}
 }
+
+func TestUntypedColumn(t *testing.T) {
+	row := func(state rowState, orig any) *gridRow {
+		return &gridRow{State: state, Orig: []any{int64(1), "a", orig, "YES", nil, "NO", ""}}
+	}
+	if !untyped(row(rowClean, "")) || untyped(row(rowClean, "TEXT")) || untyped(&gridRow{State: rowNew}) {
+		t.Error("only a loaded column that has no type may stay without one")
+	}
+}

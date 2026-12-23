@@ -633,7 +633,7 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		return false
 	}
 	if it.halt && i < n-1 {
-		it.Error += "\n" + db.NotRun(n-1-i)
+		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
 		return true
 	}
 	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
@@ -813,7 +813,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
-		item.Error, item.halt = err.Error(), db.MovesNames(dialect, st.Text) || db.SwitchesDatabase(dialect, st.Text)
+		item.Error, item.halt = err.Error(), db.HaltsRun(dialect, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
 		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
