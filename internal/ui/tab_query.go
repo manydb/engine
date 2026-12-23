@@ -374,7 +374,9 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 	for _, s := range stmts {
 		gated = append(gated, db.Statement{Text: s.Text})
 	}
-	go_ := func() tea.Cmd { return t.ws.gate(gated, func() tea.Cmd { return t.start(stmts) }) }
+	go_ := func() tea.Cmd {
+		return t.leaves(stmts, func() tea.Cmd { return t.ws.gateAt(t.place(), gated, func() tea.Cmd { return t.start(stmts) }) })
+	}
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
 		if !r.pinned && r.grid != nil && r.grid.HasPending() {
 			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: go_})
@@ -594,13 +596,25 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 			}
 		}
 	}
+	left := ""
+	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && (db.MovesNames(d, m.stmt.Text) || db.SwitchesDatabase(d, m.stmt.Text)) {
+		left, t.queue = db.NotRun(len(t.queue)), nil
+	}
 	if t.sum != nil && t.replace < 0 {
-		return t.summaryStep(m)
+		return t.summaryStep(m, left)
 	}
 	if t.grow && t.replace >= 0 && t.replace < len(t.res) {
 		return t.regrown(m)
 	}
 	rv := t.toResult(m)
+	if left != "" {
+		rv.msg += "\n" + left
+	}
+	if len(t.queue) == 0 && m.err == nil && (t.pin == nil || t.autoPin) {
+		if note := db.LostSetting(t.ws.caps.Dialect, []db.Stmt{m.stmt}); note != "" {
+			rv.msg = strings.TrimSpace(rv.msg + "\n" + note)
+		}
+	}
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
 		old := t.res[t.replace]
 		rv.title, rv.pinned, rv.chart, rv.find, rv.msgView = old.title, old.pinned, old.chart, old.find, old.msgView

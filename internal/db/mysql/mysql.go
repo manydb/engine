@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -538,16 +537,15 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 		i+1, shown, err, i, n, engine)
 }
 
-var useRe = regexp.MustCompile("(?is)^\\s*use\\s+(?:`([^`]+)`|([^\\s;`]+))\\s*;?\\s*$")
-
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
-	if s.conn.ReadOnly && !db.IsReadOnly("mysql", stmt) && !useRe.MatchString(stmt) {
+	name, use := db.UseTarget(stmt)
+	if s.conn.ReadOnly && !db.IsReadOnly("mysql", stmt) && !use {
 		return nil, errReadOnly
 	}
 	db.YieldFor(db.CursorServer(s.conn), "mysql", stmt)
 	start := time.Now()
-	if m := useRe.FindStringSubmatch(stmt); m != nil {
-		if err := s.UseDatabase(ctx, m[1]+m[2]); err != nil {
+	if use {
+		if err := s.UseDatabase(ctx, name); err != nil {
 			return nil, err
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil

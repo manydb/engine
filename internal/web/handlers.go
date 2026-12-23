@@ -582,6 +582,22 @@ type execItem struct {
 	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
+	halt bool // the statement that failed decides where the ones after it look for their tables
+}
+
+// after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
+func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
+	if it.Error == "" {
+		if note := db.LostSetting(ss.o.Sess.Caps().Dialect, []db.Stmt{{Text: it.Stmt}}); note != "" && i == n-1 && (run.pin == "" || run.auto) {
+			it.Message = strings.TrimSpace(it.Message + "\n" + note)
+		}
+		return false
+	}
+	if it.halt && i < n-1 {
+		it.Error += "\n" + db.NotRun(n-1-i)
+		return true
+	}
+	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
 }
 
 // execPrep decodes an exec request and does everything before the first statement runs:
@@ -601,6 +617,7 @@ func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
 	// USE changes the session's database: the page learns it here
 	out := map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
+	out["objects"] = slices.ContainsFunc(ran, func(s string) bool { return db.ChangesObjects(ss.o.Sess.Caps().Dialect, s) }) // the page reads its lists again
 	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
 		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
 	}
@@ -717,19 +734,29 @@ const maxEditablePerBatch = 10
 // run says which query tab it is for, and its connection.
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, run execRun) execItem {
 	start := time.Now()
-	on := ss.o.Sess.CurrentDatabase()
-	res, cur, err := ss.query(r, sess, st.Text, limit, run.tab)
+	on, dialect := ss.o.Sess.CurrentDatabase(), ss.o.Sess.Caps().Dialect
+	var res *db.Result
+	var cur db.Cursor
+	var err error
+	send := func() { res, cur, err = ss.query(r, sess, st.Text, limit, run.tab) }
+	if sess == ss.o.Sess && db.SwitchesDatabase(dialect, st.Text) {
+		if werr := ss.typedUse(r, send); werr != nil {
+			err = werr
+		}
+	} else {
+		send()
+	}
 	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
 		ss.resetCaches()
 	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
-		item.Error = err.Error()
+		item.Error, item.halt = err.Error(), db.MovesNames(dialect, st.Text) || db.SwitchesDatabase(dialect, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
 		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
 	}
-	if run.pin != "" && db.MovesNames(ss.o.Sess.Caps().Dialect, st.Text) {
+	if run.pin != "" && db.MovesNames(dialect, st.Text) {
 		ss.moved(run.pin)
 	}
 	item.resultJSON = toJSON(res, nil)
@@ -764,9 +791,10 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	} else {
 		for i, st := range stmts {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
+			stop := item.after(ss, run, i, len(stmts))
 			out, ran = append(out, item), append(ran, st.Text)
-			if item.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
-				break // otherwise later statements still run, each with its own error tab
+			if stop {
+				break
 			}
 		}
 	}

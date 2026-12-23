@@ -432,6 +432,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	m, cmd := a.update(msg)
+	a.showHeld()
 	if !a.spinning && !a.d.NoTimers && a.anyBusy() {
 		a.spinning = true
 		cmd = tea.Batch(cmd, spinTick())
@@ -541,7 +542,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		old := w.o
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
-		w.lost = false
+		w.lost, w.shown = false, m.o.Sess.CurrentDatabase()
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
 		old.Close()
 		w.logBootstrap()
@@ -558,7 +559,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if w := a.wsByID(m.ws); w != nil {
-			return a, w.handle(m)
+			return a, a.late(w, func() tea.Cmd { return w.handle(m) })
 		}
 		return a, nil
 	case tea.BackgroundColorMsg: // theme.name = "auto" follows the terminal

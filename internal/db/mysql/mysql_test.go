@@ -134,18 +134,6 @@ func TestTLSConfig(t *testing.T) {
 	}
 }
 
-func TestUseRe(t *testing.T) {
-	for in, want := range map[string]string{"USE foo": "foo", "use `my db`;": "my db", "  Use\nbar ;": "bar"} {
-		m := useRe.FindStringSubmatch(in)
-		if m == nil || m[1]+m[2] != want {
-			t.Errorf("useRe(%q) = %v", in, m)
-		}
-	}
-	if useRe.MatchString("USER()") || useRe.MatchString("SELECT 1") {
-		t.Error("useRe too greedy")
-	}
-}
-
 // DDL on a pinned connection would commit the user's open transaction, so Apply refuses it before any I/O.
 func TestPinnedApplyRefusesDDL(t *testing.T) {
 	p := pinned{&session{pinned: true}}

@@ -1,0 +1,173 @@
+// place.go: Which connection, database and schema a workspace is on, and what happens when a statement or another workspace changes that.
+
+package ui
+
+import (
+	"context"
+	"fmt"
+
+	tea "charm.land/bubbletea/v2"
+
+	"manydb/internal/config"
+	"manydb/internal/db"
+)
+
+// where names the place a statement goes to: connection · database, with the schema when there is one.
+func (w *Workspace) where(schema string) string { return w.whereOn(w.sess, schema) }
+
+// whereOn is where for a query tab that has a connection of its own.
+func (w *Workspace) whereOn(sess db.Session, schema string) string {
+	s := w.conn.Name
+	if d := sess.CurrentDatabase(); d != "" {
+		s += " · " + d
+		if schema != "" {
+			s += "." + schema
+		}
+	}
+	return s
+}
+
+// onPlace is the start of a warning about ref: a table of the same name may exist elsewhere.
+func (w *Workspace) onPlace(ref db.ObjRef) string { return "On " + w.where(ref.Schema) + ". " }
+
+// follow makes the workspace show the database the session is on. A typed USE switches it below the tabs: a table tab would
+// go on showing rows of the old database and send its edits to the table of the same name in the new one.
+func (w *Workspace) follow() tea.Cmd {
+	was, now := w.shown, w.sess.CurrentDatabase()
+	if now == was || w.switching { // dbSwitchedMsg does it all for a switch made in the app
+		return nil
+	}
+	w.shown = now
+	keep := w.tab()
+	n := 0
+	for i := len(w.tabs) - 1; i >= 0; i-- {
+		if _, ok := w.tabs[i].(*tableTab); ok {
+			w.closeTab(i)
+			n++
+		} else if q := queryOf(w.tabs[i]); q != nil {
+			q.freezeResults()
+		}
+	}
+	if i := indexOf(w.tabs, keep); i >= 0 {
+		w.cur = i
+	}
+	w.panes.hist, w.panes.cur = nil, 0
+	w.forget(nil)
+	w.sb.objs, w.sb.schemas, w.sb.schema, w.sb.sel, w.sb.top = nil, nil, w.sess.CurrentSchema(), 0, 0
+	msg := "now using " + now
+	if n > 0 {
+		msg += fmt.Sprintf("; closed %s of %s", plural(n, "table tab"), was)
+	}
+	return tea.Batch(w.sb.load(), w.a.say("%s", msg))
+}
+
+// freezeResults makes the results of an earlier database read-only: an edit in them would go to the one that is open now.
+func (t *queryTab) freezeResults() {
+	for _, r := range t.res {
+		if r.ref != nil && r.grid != nil {
+			r.grid.DiscardPending()
+			r.ref, r.grid.Editable = nil, false
+		}
+	}
+}
+
+// leaves asks before statements that switch the database run in t: the table tabs close with it.
+func (t *queryTab) leaves(stmts []db.Stmt, run func() tea.Cmd) tea.Cmd {
+	w, d := t.ws, t.ws.caps.Dialect
+	_, pinnable := w.sess.(db.Pinner)
+	if t.pin != nil || pinnable && db.OneConnection(d, stmts) { // it changes that connection only
+		return run()
+	}
+	for _, s := range stmts {
+		if !db.SwitchesDatabase(d, s.Text) {
+			continue
+		}
+		if name, ok := db.UseTarget(s.Text); ok && name == w.sess.CurrentDatabase() {
+			continue
+		}
+		if w.busy() || w.applying {
+			return w.a.say("something is still running on %s; wait for it or cancel it before switching database", w.sess.CurrentDatabase())
+		}
+		n := 0
+		for _, x := range w.tabs {
+			if tt, ok := x.(*tableTab); ok && tt.Dirty() {
+				n++
+			} else if q := queryOf(x); q != nil && q != t && q.pendingResults() {
+				n++
+			}
+		}
+		if n == 0 {
+			return run()
+		}
+		w.a.push(&confirmDlg{title: "Switch database with unsaved changes?", lines: []string{fmt.Sprintf("Pending edits in %s belong to %s. They are lost when the statement switches the database.", plural(n, "tab"), w.sess.CurrentDatabase())},
+			yes: "Switch", danger: true, onYes: run})
+		return nil
+	}
+	return run()
+}
+
+// place is where the statements of t go. After SET search_path on its own connection only the server knows the schema.
+func (t *queryTab) place() string {
+	if t.pin != nil && t.moved {
+		return t.ws.whereOn(t.pin, "")
+	}
+	return t.ws.whereOn(t.sess(), t.ws.sess.CurrentSchema())
+}
+
+func (t *queryTab) pendingResults() bool {
+	for _, r := range t.res {
+		if r.grid != nil && r.grid.HasPending() {
+			return true
+		}
+	}
+	return false
+}
+
+// reopen connects again and goes back to schema: a new session starts in the connection's own one, where a bare table
+// name means another table. It fails rather than land there.
+func reopen(ctx context.Context, connect func(context.Context, config.Connection) (*Opened, error), c config.Connection, schema string) (*Opened, error) {
+	o, err := connect(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	if set, ok := o.Sess.(db.SchemaSetter); ok && schema != "" && schema != o.Sess.CurrentSchema() {
+		if err := set.SetSchema(ctx, schema); err != nil {
+			o.Close()
+			return nil, fmt.Errorf("go back to the schema %s: %w", schema, err)
+		}
+	}
+	return o, nil
+}
+
+// late runs f, the answer to something w asked for. When another workspace is on screen by then its toast says which one
+// it is about, and a dialog waits until w is shown again: answered there, it would seem to be about the wrong connection.
+func (a *App) late(w *Workspace, f func() tea.Cmd) tea.Cmd {
+	if w == a.ws() || a.locked() {
+		return f()
+	}
+	n, seq := len(a.overlays), a.toastSeq
+	cmd := f()
+	if w == a.ws() {
+		return cmd
+	}
+	if a.toastSeq != seq {
+		a.toast = w.where("") + ": " + a.toast
+	}
+	if len(a.overlays) > n {
+		w.held = append(w.held, a.overlays[n:]...)
+		a.overlays = a.overlays[:n:n]
+		return tea.Batch(cmd, a.say("%s has an answer waiting; it opens when you go back there", w.where("")))
+	}
+	return cmd
+}
+
+// showHeld opens what waited for the workspace on screen.
+func (a *App) showHeld() {
+	if w := a.ws(); w != nil && len(w.held) > 0 && len(a.overlays) == 0 {
+		held := w.held
+		w.held = nil
+		for _, o := range held {
+			a.push(o)
+		}
+	}
+}

@@ -70,7 +70,7 @@ func (s *sidebar) dropSchema() tea.Cmd {
 		name := it.Value.(string)
 		f := newForm("Drop schema "+name+"?", []formField{
 			{Key: "cascade", Label: "Cascade (drops what is in it)", Kind: fBool, Value: "false"},
-			{Kind: fLabel, Value: "This cannot be undone. Type the name to confirm."},
+			{Kind: fLabel, Value: s.w.onPlace(db.ObjRef{}) + "This cannot be undone. Type the name to confirm."},
 			{Key: "confirm", Label: "Type its name", Kind: fText},
 		}, func(v map[string]string) tea.Cmd {
 			return s.schemaAdmin(db.OpDropSchema, name, map[string]string{"cascade": v["cascade"]}, "dropped")

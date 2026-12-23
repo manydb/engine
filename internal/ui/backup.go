@@ -197,7 +197,7 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			}
 			lines = append([]string{"First creates database " + newDB + ":"}, append(stmtTexts(create), "", shown)...)
 		}
-		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s?", verb, dbName), lines: lines, yes: verb, danger: restore, onYes: yes})
+		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: lines, yes: verb, danger: restore, onYes: yes})
 		return nil
 	})
 	f.validate = func(v map[string]string) error {
@@ -450,7 +450,7 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 		cur[pre+"location"] = loc
 		w.a.d.State.SetBackupOptions(w.conn.Name, cur)
 		run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+dbName) }
-		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s?", verb, dbName), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
+		w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
 			onYes: func() tea.Cmd { return w.gate(stmts, run) }})
 		return nil
 	})

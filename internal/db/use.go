@@ -1,0 +1,77 @@
+package db
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+const useGap = `(?:\s|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*(?:[^*]|\*+[^*/])*\*+/)`
+
+// useRe is one USE with comments around it. The name may be quoted the MySQL way, in brackets or in double quotes.
+var useRe = regexp.MustCompile("(?i)^" + useGap + "*use" + useGap + "+(?:`((?:[^`]|``)+)`|\\[((?:[^\\]]|\\]\\])+)\\]|\"((?:[^\"]|\"\")+)\"|([^\\s;`\"\\[/]+))(?:;|" + useGap + ")*$")
+
+// UseTarget is the database a USE statement of MySQL or SQL Server names. The drivers switch the whole session to it:
+// sent as it is, it would change one connection of the pool, and the next statement would run in the database before.
+func UseTarget(stmt string) (string, bool) {
+	m := useRe.FindStringSubmatch(stmt)
+	if m == nil {
+		return "", false
+	}
+	return strings.ReplaceAll(m[1], "``", "`") + strings.ReplaceAll(m[2], "]]", "]") + strings.ReplaceAll(m[3], `""`, `"`) + m[4], true
+}
+
+// SwitchesDatabase reports a statement that moves the session to another database when it does not run on a connection
+// of its own: what the other tabs show then belongs to the database before.
+func SwitchesDatabase(dialect, stmt string) bool {
+	if dialect == "snowflake" { // each request is its own session there
+		return false
+	}
+	w := upper(scan(dialect, stmt))
+	return len(w) > 1 && (w[0] == "USE" || dialect == "redis" && w[0] == "SELECT")
+}
+
+// LostSetting is the note under a SET that ran alone on a pooled connection: it is over with that run, which matters
+// most when it was meant to change where the next statement looks for its tables. "" when there is nothing to say.
+func LostSetting(dialect string, stmts []Stmt) string {
+	if len(stmts) == 0 || !ChangesSession(dialect, stmts[len(stmts)-1].Text) || TxVerb(dialect, stmts[len(stmts)-1].Text) != 0 {
+		return ""
+	}
+	last := stmts[len(stmts)-1].Text
+	w := upper(scan(dialect, last))
+	if w[0] != "SET" || dialect == "mysql" && hasAny(w, "GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "DEFAULT") { // those stay
+		return ""
+	}
+	if MovesNames(dialect, last) {
+		return "This held for this run only: the next one looks for its tables where it did before. Switch the schema in the sidebar, or pin the tab and run it again."
+	}
+	return "This held for this run only. Pin the tab and run it again to keep it."
+}
+
+// ChangesObjects reports a statement after which the list of tables, or a table's columns, may not be what it was. The
+// end of a transaction counts too: that is when the others see the DDL in it.
+func ChangesObjects(dialect, stmt string) bool {
+	w := upper(scan(dialect, stmt))
+	if len(w) == 0 {
+		return false
+	}
+	switch w[0] {
+	case "CREATE", "ALTER", "DROP", "RENAME", "UNDROP", "EXEC", "EXECUTE", "CALL", "DO":
+		return true
+	case "SELECT", "WITH":
+		return (dialect == "postgres" || dialect == "mssql") && hasAny(w, "INTO")
+	}
+	if dialect == "mongo" {
+		return hasAny(w, "CREATECOLLECTION", "CREATEVIEW", "RENAMECOLLECTION", "DROP", "DROPDATABASE")
+	}
+	return TxVerb(dialect, stmt) == -1
+}
+
+// NotRun is what a run says when a statement failed that decides where the ones after it look for their tables. They
+// are not sent then, whatever return_on_error says: they would run in the database or schema before.
+func NotRun(n int) string {
+	if n == 1 {
+		return "The statement after it was not run: it would have run in the wrong place."
+	}
+	return fmt.Sprintf("The %d statements after it were not run: they would have run in the wrong place.", n)
+}

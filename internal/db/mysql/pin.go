@@ -106,9 +106,9 @@ func (s pinned) UseDatabase(ctx context.Context, name string) error {
 
 // Exec answers USE on the pinned connection; session.Exec would call the unpinned UseDatabase and swap the pool.
 func (s pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
-	if m := useRe.FindStringSubmatch(stmt); m != nil {
+	if name, ok := db.UseTarget(stmt); ok {
 		start := time.Now()
-		if err := s.UseDatabase(ctx, m[1]+m[2]); err != nil {
+		if err := s.UseDatabase(ctx, name); err != nil {
 			return nil, err
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil

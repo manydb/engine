@@ -43,7 +43,7 @@ func (w *Workspace) liveCmd(f func() func() tea.Cmd) tea.Cmd {
 			if w.closed || w.gen != gen {
 				return nil
 			}
-			return cb()
+			return w.a.late(w, cb)
 		}
 	})
 }
@@ -72,7 +72,7 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 			err = work(ctx, sess, func(f func() tea.Cmd) { ch <- je.noting(w, f) })
 		}()
 		stopped := err != nil && ctx.Err() != nil // decided when the work ended, not when the callback runs
-		ch <- func() tea.Cmd {
+		end := func() tea.Cmd {
 			cancel()
 			if w.jobSeq == seq {
 				w.jobCancel = nil
@@ -95,6 +95,7 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 			msg, cmd := then()
 			return tea.Batch(w.a.say("%s", msg), cmd, je.finish(w, nil, false))
 		}
+		ch <- func() tea.Cmd { return w.a.late(w, end) }
 	}()
 	return tea.Batch(w.a.say("%s…", label), pump(ch))
 }

@@ -216,8 +216,8 @@ func (ss *session) startJob(j *job, fn func(ctx context.Context) error) string {
 	}
 	ss.jobs[id] = j
 	ss.mu.Unlock()
-	writes := j.kind == "import" || j.kind == "restore" // batch after batch on the session: its database stays until the end
-	if writes {
+	holds := j.kind != "backup" // batch after batch or page after page on the session: its database stays until the end
+	if holds {
 		ss.dbMu.RLock()
 	}
 	go func() {
@@ -235,7 +235,7 @@ func (ss *session) startJob(j *job, fn func(ctx context.Context) error) string {
 			})
 			err = fn(ctx)
 		}()
-		if writes {
+		if holds {
 			ss.dbMu.RUnlock()
 		}
 		j.mu.Lock()

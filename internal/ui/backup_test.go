@@ -85,7 +85,7 @@ func TestM3RestoreGoesThroughSafeMode(t *testing.T) {
 	h.prefix("B")
 	setField(t, h, "file", dump)
 	h.press("enter")
-	h.want("Restore shop?")
+	h.want("Restore shop on shop?")
 	h.press("y")
 	h.want("send to the server?") // the safe-mode gate, with the command line as the statement
 	h.press("n")

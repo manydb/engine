@@ -200,6 +200,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	for i, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 		ran = append(ran, st.Text)
+		stop := it.after(ss, run, i, len(stmts))
 		if it.Error == "" {
 			ev.send("columns", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
 			for from := 0; from < len(it.Cells); from += 100 {
@@ -209,7 +210,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		ev.send("done", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
 			"durationMs": it.DurationMs, "truncated": it.Truncated, "hasRows": it.HasRows, "docs": it.Docs,
 			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID, "cursor": it.Cursor})
-		if it.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
+		if stop {
 			break
 		}
 		if r.Context().Err() != nil {

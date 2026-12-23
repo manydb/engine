@@ -231,7 +231,7 @@ type batchSummary struct {
 }
 
 // summaryStep counts one finished statement of a summarised run; the last one produces the "Summary" tab.
-func (t *queryTab) summaryStep(m queryDoneMsg) tea.Cmd {
+func (t *queryTab) summaryStep(m queryDoneMsg, left string) tea.Cmd {
 	s := t.sum
 	s.done++
 	switch {
@@ -253,6 +253,9 @@ func (t *queryTab) summaryStep(m queryDoneMsg) tea.Cmd {
 			fmt.Sprintf("Rows returned: %d", s.rows), fmt.Sprintf("Rows affected: %d", s.affected)}
 		if s.firstErr != "" {
 			lines = append(lines, "First failure: "+s.firstErr)
+		}
+		if left != "" {
+			lines = append(lines, left)
 		}
 		t.res = append(t.res, &resultView{title: "Summary", msg: strings.Join(lines, "\n"), took: time.Since(t.started)})
 		t.rc = len(t.res) - 1

@@ -28,7 +28,7 @@ func (m *moving) UseDatabase(_ context.Context, name string) error {
 	return nil
 }
 func (m *moving) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
-	if n, ok := strings.CutPrefix(stmt, "USE "); ok {
+	if n, ok := strings.CutPrefix(stmt, "USE "); ok && !strings.Contains(n, "boom") {
 		return &db.Result{Message: "Database changed"}, m.UseDatabase(ctx, n)
 	}
 	return m.fakeSess.Exec(ctx, stmt, limit)
@@ -110,4 +110,72 @@ func TestSwitchWaitsForAnImport(t *testing.T) {
 	close(stop)
 	waitJob(t, e, id, jid)
 	e.ok("POST", "/api/sessions/"+id+"/database", map[string]any{"Name": "other"})
+}
+
+// A typed USE waits like a switch made in the app: a job or a script of another tab would go on in the new database.
+func TestTypedUseWaitsForOtherWork(t *testing.T) {
+	defer func(d time.Duration) { switchWait = d }(switchWait)
+	switchWait = 50 * time.Millisecond
+	e, id := newMoving(t)
+	ss, sp := e.s.sessions[id], "/api/sessions/"+id
+	for _, kind := range []string{"import", "export"} {
+		stop := make(chan struct{})
+		jid := ss.startJob(&job{kind: kind}, func(context.Context) error { <-stop; return nil })
+		n := len(e.fake.execs)
+		if got := e.on(sp+"/exec", `{"Text":"USE other; delete from t1"}`, "app", "public"); got != 200 {
+			t.Fatalf("exec: %d", got)
+		}
+		if db := ss.o.Sess.CurrentDatabase(); db != "app" || len(e.fake.execs) != n {
+			t.Fatalf("under an %s: on %s, sent %v", kind, db, e.fake.execs[n:])
+		}
+		close(stop)
+		waitJob(t, e, id, jid)
+	}
+	if got := e.on(sp+"/exec", `{"Text":"USE other"}`, "app", "public"); got != 200 || ss.o.Sess.CurrentDatabase() != "other" {
+		t.Fatalf("after the jobs: %d, on %s", got, ss.o.Sess.CurrentDatabase())
+	}
+	e.ok("POST", sp+"/database", map[string]any{"Name": "app"}) // the request gave its lock back
+}
+
+// After a USE that failed the rest of the script would run on the database before, whatever return_on_error says.
+func TestFailedUseStopsTheScript(t *testing.T) {
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	n := len(e.fake.execs)
+	r := e.ok("POST", sp+"/exec", map[string]any{"Text": "USE boom boom; delete from t1; delete from t1"})
+	res := r["results"].([]any)
+	if len(res) != 1 || !strings.Contains(res[0].(map[string]any)["error"].(string), "The 2 statements after it were not run") {
+		t.Fatalf("%v", res)
+	}
+	for _, x := range e.fake.execs[n:] {
+		if strings.HasPrefix(x, "delete") {
+			t.Fatal("the rest of the script ran on the old database")
+		}
+	}
+}
+
+func TestRunTellsThePageWhatToReadAgain(t *testing.T) {
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	for text, want := range map[string]bool{"select 1": false, "create table x(id int)": true, "select 1; drop table x": true, "update t1 set a = 1": false} {
+		if r := e.ok("POST", sp+"/exec", map[string]any{"Text": text}); r["objects"] != want {
+			t.Errorf("%q: objects = %v", text, r["objects"])
+		}
+	}
+}
+
+func TestLoneSetSaysThatItIsOver(t *testing.T) {
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	msg := func(text string) string {
+		res := e.ok("POST", sp+"/exec", map[string]any{"Text": text})["results"].([]any)
+		s, _ := res[0].(map[string]any)["message"].(string)
+		return s
+	}
+	if m := msg("SET search_path TO other"); !strings.Contains(m, "This held for this run only") {
+		t.Errorf("a lone SET: %q", m)
+	}
+	if m := msg("SET search_path TO other; select 1"); strings.Contains(m, "held for this run") {
+		t.Errorf("a SET with a statement after it: %q", m)
+	}
 }

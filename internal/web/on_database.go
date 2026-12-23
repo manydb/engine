@@ -60,8 +60,25 @@ func holdsDatabase(h sessHandler) sessHandler {
 func (ss *session) lockDatabase() (unlock func(), err error) {
 	for end := time.Now().Add(switchWait); !ss.dbMu.TryLock(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(end) {
-			return nil, &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("a statement or an import is still running on %s; wait for it or cancel it, then switch", ss.o.Sess.CurrentDatabase())}
+			return nil, &apiErr{Code: http.StatusConflict, Msg: fmt.Sprintf("a statement or a job is still running on %s; wait for it or cancel it, then switch", ss.o.Sess.CurrentDatabase())}
 		}
 	}
 	return ss.dbMu.Unlock, nil
+}
+
+// typedUse runs a USE that came as SQL. It waits like a switch made in the app, so a script or a job of another tab does
+// not go on in the new database. The request that carries it holds the lock for reading: it lets go for that long.
+func (ss *session) typedUse(r *http.Request, use func()) error {
+	held := len(r.Header.Values(onDatabaseHeader)) > 0
+	if held {
+		ss.dbMu.RUnlock()
+		defer ss.dbMu.RLock()
+	}
+	unlock, err := ss.lockDatabase()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	use()
+	return nil
 }

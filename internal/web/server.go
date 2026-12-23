@@ -471,7 +471,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/plan/admin", s.api(s.withSession(holdsDatabase(s.planAdmin))))
 	m.HandleFunc("POST "+sp+"/plan/undo", s.api(s.withSession(holdsDatabase(s.planUndo))))
 	m.HandleFunc("POST "+sp+"/apply", s.api(s.withSession(holdsDatabase(s.apply))))
-	m.HandleFunc("POST "+sp+"/export", s.api(s.withSession(s.export)))
+	m.HandleFunc("POST "+sp+"/export", s.api(s.withSession(holdsDatabase(s.export))))
 	m.HandleFunc("POST "+sp+"/import/preview", s.api(s.withSession(s.importPreview)))
 	m.HandleFunc("POST "+sp+"/import", s.api(s.withSession(holdsDatabase(s.importStart))))
 	m.HandleFunc("POST "+sp+"/search", s.api(s.withSession(s.searchStart)))

@@ -370,7 +370,7 @@ func (w *Workspace) confirmBulk(title string, stmts []db.Statement, apply func()
 	}
 	f := newForm("Apply "+plural(len(stmts), "statement")+"?", []formField{
 		{Kind: fLabel, Value: title},
-		{Kind: fLabel, Value: warn},
+		{Kind: fLabel, Value: w.onPlace(db.ObjRef{}) + warn},
 		{Key: "confirm", Label: "Type " + want + " to confirm", Kind: fText},
 	}, func(map[string]string) tea.Cmd { return apply() })
 	f.validate = func(v map[string]string) error {

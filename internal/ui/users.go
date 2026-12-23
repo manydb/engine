@@ -172,7 +172,7 @@ func (w *Workspace) userMenu(ua db.UserAdmin, u db.User) tea.Cmd {
 			}})
 		case "drop":
 			f := newForm("Drop user "+userLabel(u)+"?", []formField{
-				{Kind: fLabel, Value: "This cannot be undone. Type the name to confirm."},
+				{Kind: fLabel, Value: "On " + w.conn.Name + ". This cannot be undone. Type the name to confirm."},
 				{Key: "confirm", Label: "Type its name", Kind: fText},
 			}, func(map[string]string) tea.Cmd {
 				return w.userApply(ua, "dropped "+userLabel(u), db.UserChange{Kind: "drop", User: u})
