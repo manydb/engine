@@ -100,6 +100,7 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	mcp.Version = versionString()
 	// a value flag counts as given even when its value is empty: `--completion "$shell"` with shell unset must fail, not start the terminal UI
 	completionSet, mcpConfigSet, themeInstSet, notebookSet, alertSecretSet := flagGiven(flag.CommandLine, "completion"), flagGiven(flag.CommandLine, "mcp-config"), flagGiven(flag.CommandLine, "theme-install"), flagGiven(flag.CommandLine, "notebook"), flagGiven(flag.CommandLine, "set-alert-secret")
 	if err := checkModes(map[string]bool{
