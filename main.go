@@ -306,7 +306,14 @@ func run() error {
 			panic(r)
 		}
 	}()
+	// a closed terminal window ends the program like quit does (see End). Not under nohup, which ignores it.
+	if !signal.Ignored(syscall.SIGHUP) {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() { <-hup; prog.Send(tea.QuitMsg{}) }()
+	}
 	_, err = prog.Run()
+	app.End()
 	return err
 }
 

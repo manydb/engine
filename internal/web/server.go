@@ -168,7 +168,11 @@ func Run(o Options) error {
 	}
 	// ReadTimeout bounds a dribbled body (slowloris); no WriteTimeout, because the SSE streams write for as long as a job runs.
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 20}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	stops := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // the terminal window it was started from is closed; nohup keeps it running
+		stops = append(stops, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), stops...)
 	defer stop()
 	s.StartSchedules(ctx) // the [[schedule]] queries run for as long as the server does
 	drained := make(chan struct{})

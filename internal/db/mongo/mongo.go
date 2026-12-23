@@ -40,6 +40,7 @@ func (d dialer) DialContext(ctx context.Context, network, addr string) (net.Conn
 type session struct {
 	client *mdb.Client
 	info   string
+	noAck  bool // w=0: the driver allows no session of our own (see killable)
 
 	mu    sync.Mutex
 	cur   string
@@ -118,7 +119,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	if err != nil {
 		return nil, fmt.Errorf("mongodb connect: %w", err)
 	}
-	s := &session{client: cl, cur: c.Database, cache: map[string]*colInfo{}}
+	s := &session{noAck: c.Options["w"] == "0", client: cl, cur: c.Database, cache: map[string]*colInfo{}}
 	if s.cur == "" {
 		s.cur = "test"
 	}
@@ -581,11 +582,14 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	t := strings.TrimSpace(stmt)
 	var res *db.Result
 	var err error
-	if strings.HasPrefix(t, "{") {
-		res, err = s.execCommand(ctx, t, limit)
-	} else {
-		res, err = s.execShell(ctx, t, limit)
-	}
+	err = s.killable(ctx, t, func(ctx context.Context) (err error) {
+		if strings.HasPrefix(t, "{") {
+			res, err = s.execCommand(ctx, t, limit)
+		} else {
+			res, err = s.execShell(ctx, t, limit)
+		}
+		return err
+	})
 	if res != nil {
 		res.Duration = time.Since(start)
 	}
