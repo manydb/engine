@@ -343,6 +343,19 @@ func TestIntegrationCancel(t *testing.T) {
 	if err := s.db().QueryRow("SELECT COUNT(*) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP(5)%'").Scan(&n); err != nil || n != 0 {
 		t.Errorf("%d still running on the server (%v)", n, err)
 	}
+	// an UPDATE with parameters, which used to be saved seconds after its cancel
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+q(name)+" (id INT PRIMARY KEY, a INT)")
+	exec(t, s, "INSERT INTO "+q(name)+" VALUES (1, 1)")
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	if _, err := s.db().ExecContext(ctx, "UPDATE "+q(name)+" SET a = ? WHERE SLEEP(1) = 0", 2); err == nil {
+		t.Error("the cancelled update succeeded")
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if r := exec(t, s, "SELECT a FROM "+q(name)); r.Rows[0][0] != int64(1) {
+		t.Errorf("the cancelled update was saved: %v", r.Rows)
+	}
 	// the pool keeps working, repeatedly
 	for range 6 {
 		if r, err := s.Exec(context.Background(), "SELECT 1", 0); err != nil || r.Rows[0][0] != int64(1) {

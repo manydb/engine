@@ -9,6 +9,8 @@ import (
 	"time"
 
 	gomysql "github.com/go-sql-driver/mysql"
+
+	"manydb/internal/db/sqlbase"
 )
 
 // A cancelled context only makes the driver close its socket, which the server does not notice before it has something to
@@ -62,18 +64,23 @@ type fullConn interface {
 // whoami returns the connection's id and the server it is on: behind a load balancer the KILL may reach another server,
 // where the same id is somebody else's.
 func whoami(ctx context.Context, c driver.QueryerContext) (id, on string, err error) {
-	rows, err := c.QueryContext(ctx, "SELECT CONCAT(CONNECTION_ID(), ' ', @@hostname, ' ', @@port)", nil)
+	s, err := scalar(ctx, c, "SELECT CONCAT(CONNECTION_ID(), ' ', @@hostname, ' ', @@port)")
+	id, on, _ = strings.Cut(s, " ")
+	return id, on, err
+}
+
+func scalar(ctx context.Context, c driver.QueryerContext, q string) (string, error) {
+	rows, err := c.QueryContext(ctx, q, nil)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer rows.Close()
 	v := make([]driver.Value, 1)
 	if err := rows.Next(v); err != nil {
-		return "", "", err
+		return "", err
 	}
 	b, _ := v[0].([]byte)
-	id, on, _ = strings.Cut(string(b), " ")
-	return id, on, nil
+	return string(b), nil
 }
 
 type killConn struct {
@@ -95,7 +102,7 @@ func (c *killConn) ResetSession(ctx context.Context) error {
 func (c *killConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	r, err := c.fullConn.ExecContext(ctx, q, args)
 	if err != nil {
-		c.stop(ctx)
+		c.stop(ctx, q)
 	}
 	return r, err
 }
@@ -103,17 +110,17 @@ func (c *killConn) ExecContext(ctx context.Context, q string, args []driver.Name
 func (c *killConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	rows, err := c.fullConn.QueryContext(ctx, q, args)
 	if err != nil {
-		c.stop(ctx)
+		c.stop(ctx, q)
 		return nil, err
 	}
 	if f, ok := rows.(fullRows); ok {
-		return &killRows{fullRows: f, c: c, ctx: ctx}, nil
+		return &killRows{fullRows: f, c: c, ctx: ctx, q: q}, nil
 	}
 	return rows, nil
 }
 
-// stop ends the connection on the server when ctx was cancelled under a statement.
-func (c *killConn) stop(ctx context.Context) {
+// stop ends the connection on the server when ctx was cancelled under q.
+func (c *killConn) stop(ctx context.Context, q string) {
 	if c.dead || c.id == "" || ctx.Err() == nil || errors.Is(context.Cause(ctx), errEnough) {
 		return
 	}
@@ -132,7 +139,25 @@ func (c *killConn) stop(ctx context.Context) {
 	if _, on, err := whoami(kctx, s); err != nil || on != c.on {
 		return
 	}
+	// a proxy may have sent the statement elsewhere, and the id is then of a connection that does something else
+	info, err := scalar(kctx, s, "SELECT info FROM information_schema.processlist WHERE id = "+c.id)
+	if err != nil || !runs(info, q) {
+		return
+	}
 	s.ExecContext(kctx, "KILL "+c.id, nil)
+}
+
+// runs reports whether info, what the server says a connection is doing, is the statement q: its start, up to the first
+// parameter, which the driver has filled in, or a letter that the process list may show in another way. Inside a procedure the server names the statement of the procedure.
+func runs(info, q string) bool {
+	if sqlbase.FirstWord(q) == "CALL" {
+		return info != ""
+	}
+	q = strings.TrimSpace(q)
+	if i := strings.IndexFunc(q, func(r rune) bool { return r == '?' || r < ' ' || r > '~' }); i > 0 {
+		q = q[:i]
+	}
+	return info != "" && strings.HasPrefix(strings.TrimSpace(info), strings.TrimSpace(q[:min(len(q), 60)]))
 }
 
 type fullRows interface {
@@ -149,6 +174,7 @@ type killRows struct {
 	fullRows
 	c   *killConn
 	ctx context.Context
+	q   string
 	end bool
 }
 
@@ -161,7 +187,7 @@ func (r *killRows) Next(dest []driver.Value) error {
 func (r *killRows) Close() error {
 	err := r.fullRows.Close()
 	if !r.end {
-		r.c.stop(r.ctx)
+		r.c.stop(r.ctx, r.q)
 	}
 	return err
 }
