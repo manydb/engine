@@ -134,6 +134,20 @@ func txLost(names []string) string {
 	return "Open transaction in " + strings.Join(names, ", ") + ": everything since BEGIN is rolled back. COMMIT first to keep it."
 }
 
+// runs counts the query tabs with a statement on its way.
+func (w *Workspace) runs() (n int) {
+	for _, t := range w.tabs {
+		if q := queryOf(t); q != nil && q.running {
+			n++
+		}
+	}
+	return n
+}
+
+func runsLost(tabs int, conn string) string {
+	return "What still runs in " + plural(tabs, "query tab") + " of " + conn + " is cancelled; the statements after it are not run."
+}
+
 func editsLost(tabs int, conn string) string {
 	return "Pending edits in " + plural(tabs, "tab") + " of " + conn + " will be lost."
 }

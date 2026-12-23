@@ -256,6 +256,7 @@ func (s *session) openPoolAs(ctx context.Context, dbname string, interpolate boo
 		cfg.AllowCleartextPasswords = true
 		base = iamConnector{cfg, s.conn}
 	}
+	side := base
 	if s.pinned {
 		base = &onceConnector{Connector: base}
 	}
@@ -266,7 +267,7 @@ func (s *session) openPoolAs(ctx context.Context, dbname string, interpolate boo
 	if s.cursors {
 		base = patientConnector{base}
 	}
-	pool := sql.OpenDB(bootConnector{base, boot, func(r string) { s.strings.Store(r) }})
+	pool := sql.OpenDB(bootConnector{killConnector{base, side}, boot, func(r string) { s.strings.Store(r) }})
 	pool.SetMaxOpenConns(8 + db.MaxCursors)
 	pool.SetMaxIdleConns(8) // the default of 2 would close and reopen connections under the UI's parallel loads
 	pool.SetConnMaxIdleTime(5 * time.Minute)
@@ -630,8 +631,8 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 			}
 		}()
 	}
-	qctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	qctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(errEnough)
 	rows, err := c.QueryContext(qctx, q, args...)
 	if err != nil {
 		return nil, db.StatementError("mysql", q, fmt.Errorf("query: %w", err), answered)
@@ -660,7 +661,7 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return res, nil
 	}
 	if err == nil && res.Truncated && !s.pinned { // shortcut: a pinned connection is drained (rows.Close), not cancelled, or its transaction would die
-		cancel() // closing the connection beats draining the rest of a huge result set
+		cancel(errEnough) // closing the connection beats draining the rest of a huge result set
 	}
 	return res, err
 }

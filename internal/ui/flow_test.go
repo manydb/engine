@@ -1224,10 +1224,42 @@ func TestFlowDefaultSafeModeAppliesToConnectionsWithoutOne(t *testing.T) {
 func TestFlowInterruptSavesSessionAndCloses(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	h.a.Update(tea.InterruptMsg{})
-	if !h.a.quit || len(h.a.d.State.LastSession()) != 1 {
-		t.Fatal("SIGINT/Ctrl+C must save the session and tear down")
+	// the library ends the loop at a signal without calling Update, so main calls End
+	p := tea.NewProgram(h.a, tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutSignalHandler())
+	go p.Send(tea.QuitMsg{})
+	if _, err := p.Run(); err != nil {
+		t.Fatal(err)
 	}
+	stopped, done := make(chan struct{}), h.a.working()
+	go func() { time.Sleep(100 * time.Millisecond); close(stopped); done() }()
+	h.a.End()
+	if !h.a.quit || len(h.a.d.State.LastSession()) != 1 || !h.a.wss[0].closed {
+		t.Fatal("a signal must save the session and tear down")
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("the program ends before a cancelled statement has")
+	}
+}
+
+func TestQuitAsksWhileAStatementRuns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("new_query_tab")
+	h.a.confirmQuit()
+	if !h.a.quit {
+		t.Fatal("nothing runs: no question")
+	}
+	h.a.quit = false
+	h = newHarness(t, nil)
+	h.connect()
+	h.run("new_query_tab")
+	h.queryTab().running = true
+	if h.a.confirmQuit(); h.a.quit {
+		t.Fatal("quit under a running statement without a question")
+	}
+	h.want("A statement is still running. Quit and cancel it?")
 }
 
 // ---- second review round ------------------------------------------------------------------

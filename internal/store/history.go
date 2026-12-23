@@ -38,6 +38,21 @@ type HistoryEntry struct {
 type History struct {
 	Dir string
 	mu  sync.Mutex
+
+	failing, news bool  // the last write failed; nobody was told yet (see Trouble)
+	failure       error // why
+}
+
+// Trouble says that entries are not being written (a full disk, a folder that is read only), once until a write works
+// again; "" otherwise. A statement has run by then, so it does not fail: the UI only has to say that its record is missing.
+func (h *History) Trouble() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.news {
+		return ""
+	}
+	h.news = false
+	return "not written to the history: " + h.failure.Error()
 }
 
 const (
@@ -114,6 +129,13 @@ func clip(e *HistoryEntry) {
 func (h *History) Append(conn string, e HistoryEntry) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	err := h.append(conn, e)
+	h.news = err != nil && (h.news || !h.failing)
+	h.failing, h.failure = err != nil, err
+	return err
+}
+
+func (h *History) append(conn string, e HistoryEntry) error {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}

@@ -69,6 +69,7 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 					err = fmt.Errorf("internal error: %v", r)
 				}
 			}()
+			defer w.a.working()()
 			err = work(ctx, sess, func(f func() tea.Cmd) { ch <- je.noting(w, f) })
 		}()
 		stopped := err != nil && ctx.Err() != nil // decided when the work ended, not when the callback runs

@@ -268,7 +268,7 @@ func (ss *session) info() map[string]any {
 		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
 		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
-		"host": ss.conn.Host, "port": ss.conn.EffectivePort(), "user": ss.conn.User, "sslMode": ss.conn.SSLMode, "ssh": ss.conn.SSH != nil && ss.conn.SSH.Host != "",
+		"host": ss.conn.Host, "port": ss.conn.EffectivePort(), "user": ss.conn.User, "sslMode": ss.conn.SSLMode, "ssh": ss.conn.SSH != nil && ss.conn.SSH.Host != "", "place": ss.conn.Place(),
 	}
 }
 
@@ -621,7 +621,18 @@ func (x execRun) done(ss *session, ran []string) map[string]any {
 	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
 		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
 	}
+	ss.trouble(out)
 	return out
+}
+
+// trouble adds to an answer that the history cannot be written, once until it can again.
+func (ss *session) trouble(out map[string]any) {
+	if h := ss.srv.o.Hist; h != nil {
+		if m := h.Trouble(); m != "" {
+			out["trouble"] = m
+			ss.srv.con.add(ss.conn.Name, "ERROR: "+m)
+		}
+	}
 }
 
 func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit int, sess db.Session, run execRun, err error) {
@@ -1066,7 +1077,9 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
 		ss.dropResult(p.src)
 	}
-	return map[string]any{"ok": true, "durationMs": dur.Milliseconds(), "statements": len(stmts)}, nil
+	out := map[string]any{"ok": true, "durationMs": dur.Milliseconds(), "statements": len(stmts)}
+	ss.trouble(out)
+	return out, nil
 }
 
 const applyTimeout = 5 * time.Minute
