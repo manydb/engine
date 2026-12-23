@@ -173,7 +173,8 @@ func TestFilterAndSort(t *testing.T) {
 
 func TestPlanChanges(t *testing.T) {
 	types := map[string]string{"s": "string", "h": "hash", "l": "list", "st": "set", "z": "zset", "x": "stream", "new": "none"}
-	reads := map[string]string{"HGET h old": "val", "HEXISTS h new": "0", "HEXISTS h taken": "1", "ZSCORE z a": "7", "ZSCORE z taken": "1", "LINDEX l 1": "second", "SISMEMBER st taken": "1", "HGET h bin": "\xff\x00", "HGET h txt": `\x41`}
+	reads := map[string]string{"HGET h old": "val", "HEXISTS h new": "0", "HEXISTS h taken": "1", "ZSCORE z a": "7", "ZSCORE z taken": "1", "LINDEX l 1": "second", "SISMEMBER st taken": "1", "HGET h bin": "\xff\x00", "HGET h txt": `\x41`,
+		"HEXISTS h f": "1", "HEXISTS h old": "1", "HEXISTS h bin": "1", "HEXISTS h txt": "1", "SISMEMBER st a": "1"}
 	lk := lookup{
 		typ: func(k string) (string, error) { return types[k], nil },
 		do: func(a ...string) (string, error) {
@@ -201,7 +202,7 @@ func TestPlanChanges(t *testing.T) {
 		{db.Change{Kind: db.Delete, ObjRef: ref("s")}, []string{`DEL s`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "f"), Set: kv("value", "v")}, []string{`HSET h f v`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "old"), Set: kv("field", "new")}, []string{`HSET h new val`, `HDEL h old`}},
-		{db.Change{Kind: db.Insert, ObjRef: ref("h"), Set: both(kv("field", "f"), kv("value", db.Empty))}, []string{`HSET h f ""`}},
+		{db.Change{Kind: db.Insert, ObjRef: ref("h"), Set: both(kv("field", "f2"), kv("value", db.Empty))}, []string{`HSET h f2 ""`}},
 		{db.Change{Kind: db.Delete, ObjRef: ref("h"), Key: kv("field", "f")}, []string{`HDEL h f`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("l"), Key: both(kv("index", int64(1)), kv("value", "x")), Set: kv("value", "y")}, []string{`LSET l 1 y`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("l"), Set: kv("value", "y")}, []string{`RPUSH l y`}},
@@ -254,6 +255,11 @@ func TestPlanChanges(t *testing.T) {
 		{Kind: db.Insert, ObjRef: ref("h"), Set: both(kv("field", "taken"), kv("value", "x"))},
 		{Kind: db.Insert, ObjRef: ref("z"), Set: both(kv("member", "taken"), kv("score", "2"))},
 		{Kind: db.Insert, ObjRef: ref("s"), Set: kv("value", "x")},
+		{Kind: db.Update, ObjRef: ref("new"), Key: kv("value", "a"), Set: kv("value", "b")}, // the key expired
+		{Kind: db.Delete, ObjRef: ref("new"), Key: kv("field", "f")},
+		{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "gone"), Set: kv("value", "b")},
+		{Kind: db.Update, ObjRef: ref("st"), Key: kv("member", "gone"), Set: kv("member", "b")},
+		{Kind: db.Update, ObjRef: ref("z"), Key: kv("member", "gone"), Set: kv("score", 1)},
 	} {
 		if _, err := planChanges(lk, []db.Change{c}); err == nil {
 			t.Errorf("%+v should fail", c)
