@@ -227,10 +227,25 @@ func (s *session) runCmd(ctx context.Context, dbn string, cmd bson.D) (bson.D, e
 	return out, nil
 }
 
+// collections lists the collections of a database. A user who has rights on single collections only may not list them all,
+// but may ask for the names of those.
+func (s *session) collections(ctx context.Context, dbn string) ([]mdb.CollectionSpecification, error) {
+	d := s.client.Database(dbn)
+	specs, err := d.ListCollectionSpecifications(ctx, bson.D{})
+	var ce mdb.CommandError
+	if errors.As(err, &ce) && ce.Code == 13 { // Unauthorized
+		own, oerr := d.ListCollectionSpecifications(ctx, bson.D{}, options.ListCollections().SetNameOnly(true).SetAuthorizedCollections(true))
+		if oerr == nil {
+			return own, nil
+		}
+	}
+	return specs, err
+}
+
 func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 	dbn := s.CurrentDatabase()
 	d := s.client.Database(dbn)
-	specs, err := d.ListCollectionSpecifications(ctx, bson.D{})
+	specs, err := s.collections(ctx, dbn)
 	if err != nil {
 		return nil, fmt.Errorf("list collections: %w", err)
 	}
