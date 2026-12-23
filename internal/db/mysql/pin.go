@@ -128,6 +128,9 @@ func (s pinned) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Res
 	return res, nil, err
 }
 
+// Atomic is db.AtomicSession, see Apply.
+func (s pinned) Atomic([]db.Statement) bool { return false }
+
 // Apply runs the statements on the pinned connection as they are.
 // shortcut: no BEGIN of its own (it would implicitly commit the user's open transaction), so a failure
 // midway leaves the earlier statements to the user's transaction, or applied under autocommit.
