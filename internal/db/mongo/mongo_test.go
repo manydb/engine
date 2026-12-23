@@ -3,6 +3,7 @@ package mongo
 import (
 	"context"
 	"crypto/tls"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -303,6 +304,22 @@ func TestParseDoc(t *testing.T) {
 	}
 	if _, ok := d[len(d)-2].Value.(bson.Regex); !ok || len(d) != 12 {
 		t.Errorf("doc %#v", d)
+	}
+	d, err = rawFilter(`{a: NaN, b: {$gt: -Infinity}, c: -0, d: 0}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := d[0].Value.(float64); !ok || !math.IsNaN(n) {
+		t.Errorf("NaN became %#v", d[0].Value)
+	}
+	if n, _ := lookup(d, "b.$gt"); n != math.Inf(-1) {
+		t.Errorf("-Infinity became %#v", n)
+	}
+	if n, ok := d[2].Value.(float64); !ok || !math.Signbit(n) || d[3].Value != int32(0) {
+		t.Errorf("-0 and 0 became %#v and %#v", d[2].Value, d[3].Value)
+	}
+	if _, err := rawFilter(`{a: ISODate('x')}`); err == nil {
+		t.Error("an invalid date became null")
 	}
 	bad := []string{"{a: db.manydb_test_x.drop()}", "db.dropDatabase`x`", "new db.c.drop", "{a: (function(){return 1})()}", `{$where: "1"}`,
 		`{"$where": "1"}`, `{a: {$expr: {$function: {body: "1", args: [], lang: "js"}}}}`, "{a: `x`}", "{a: db.x}", "{a: x = 1}", "{a: (1, 2)}",
