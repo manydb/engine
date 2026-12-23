@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -188,6 +190,7 @@ func TestPlanAdmin(t *testing.T) {
 		opts map[string]string
 	}{
 		{db.OpTruncate, map[string]string{"cascade": "true"}},
+		{db.OpDropObject, map[string]string{"cascade": "true"}},
 		{db.OpClone, nil},
 		{db.OpRenameDatabase, map[string]string{"new_name": "x"}},
 		{db.OpCreateDatabase, map[string]string{"encoding": "x; DROP DATABASE y"}},
@@ -426,6 +429,20 @@ func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
 	}
 }
 
+func TestDDLFailureWithoutAnAnswer(t *testing.T) {
+	for _, c := range []struct {
+		err     error
+		unknown bool
+	}{{&gomysql.MySQLError{Number: 1146, Message: "no table"}, false}, {gomysql.ErrInvalidConn, true}, {context.DeadlineExceeded, true}, {&gomysql.MySQLError{Number: 1053, Message: "shutdown"}, true}} {
+		for _, i := range []int{0, 1} {
+			err := ddlFailure("MySQL", i, 2, "ALTER TABLE t ADD c int", c.err)
+			if db.OutcomeUnknown(err) != c.unknown || strings.Contains(err.Error(), "nothing was changed") != (i == 0 && !c.unknown) || !errors.Is(err, c.err) {
+				t.Errorf("statement %d: %v", i+1, err)
+			}
+		}
+	}
+}
+
 func TestReadOnlyRefusesWrites(t *testing.T) {
 	s := &session{conn: config.Connection{ReadOnly: true}}
 	if _, err := s.Exec(context.Background(), "DELETE FROM t", 10); !errors.Is(err, errReadOnly) {
@@ -467,5 +484,22 @@ func TestReadOnlyGatesKillAndPinnedApply(t *testing.T) {
 	}
 	if err := (pinned{s}).Apply(context.Background(), []db.Statement{{Text: "DELETE FROM t"}}); !errors.Is(err, errReadOnly) {
 		t.Errorf("pinned Apply: %v", err)
+	}
+}
+
+// The server takes a dropped column out of the indexes that name it; the plan says so.
+func TestPlanSaysWhatADroppedColumnTakesAlong(t *testing.T) {
+	old := &db.TableDef{Name: "t", PrimaryKey: []string{"id"}, Columns: []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "c", Type: "varchar(20)"}, {Name: "d", Type: "int"}},
+		Indexes: []db.Index{{Name: "PRIMARY", Columns: []string{"id"}, Primary: true}, {Name: "one", Columns: []string{"c(5) DESC"}}, {Name: "u", Columns: []string{"c", "d"}, Unique: true}, {Name: "other", Columns: []string{"d"}}, {Name: "gone", Columns: []string{"c"}}}}
+	nw := *old
+	nw.Columns = []db.Column{{Name: "id", OrigName: "id", Type: "int", PK: true}, {Name: "d", OrigName: "d", Type: "int"}}
+	nw.Indexes = old.Indexes[:4]
+	st, err := (&session{}).PlanTable(old, &nw)
+	if err != nil || len(st) != 1 || !strings.HasSuffix(st[0].Text, "DROP COLUMN `c` /* index `one` goes with it; unique key `u` is left on (d) alone */") {
+		t.Errorf("%v %v", st, err)
+	}
+	nw.Columns = append(nw.Columns, db.Column{Name: "c", OrigName: "c", Type: "int"})
+	if st, _ := (&session{}).PlanTable(old, &nw); len(st) != 1 || strings.Contains(st[0].Text, "/*") {
+		t.Errorf("nothing is lost: %v", st)
 	}
 }

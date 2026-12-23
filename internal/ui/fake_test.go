@@ -21,6 +21,10 @@ import (
 
 // fakeSession is an in-memory db.Session with one table, "customers".
 type fakeSession struct {
+	moreCols []db.Column // beside customerCols
+	idxs     []db.Index
+	fks      []db.ForeignKey
+
 	from             *db.ObjRef // what Exec says it read (db.Result.From)
 	mu               sync.Mutex
 	rows             [][]any
@@ -49,6 +53,11 @@ type fakeSession struct {
 	sharedKey        bool                        // Columns marks the primary key as not unique
 	adminOpts        []map[string]string
 	userChanges      []db.UserChange
+	limit            int             // Caps().ObjectLimit
+	hidden           []db.Object     // what Objects leaves out and FindObjects finds
+	finds            []string        // the texts searched for
+	found            db.FoundObjects // More and Partial of every answer
+	failFind         error
 }
 
 func (f *fakeSession) Processes(context.Context) ([]db.ProcessInfo, error) {
@@ -72,7 +81,7 @@ func newFake() *fakeSession {
 }
 
 func (f *fakeSession) Caps() db.Capabilities {
-	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: true, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder}
+	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: true, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, ObjectLimit: f.limit}
 }
 func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }
@@ -106,6 +115,23 @@ func orStr(s, d string) string {
 	return s
 }
 
+func (f *fakeSession) ObjectTotal(context.Context) (int64, error) {
+	return int64(len(f.objs) + len(f.hidden)), nil
+}
+
+func (f *fakeSession) FindObjects(_ context.Context, text string, limit int) (db.FoundObjects, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finds = append(f.finds, text)
+	out := f.found
+	for _, o := range f.hidden {
+		if t := strings.Trim(strings.ToLower(text), "^*"); strings.Contains(strings.ToLower(o.Name), t) && len(out.Objects) < limit {
+			out.Objects = append(out.Objects, o)
+		}
+	}
+	return out, f.failFind
+}
+
 func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error) {
 	if f.objs != nil {
 		return f.objs, nil
@@ -127,16 +153,16 @@ func (f *fakeSession) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 	if f.sharedKey { // ClickHouse: the primary key is a sorting key, not a unique one
 		cols[0].KeyNotUnique = true
 	}
-	return cols, nil
+	return append(cols, f.moreCols...), nil
 }
 func (f *fakeSession) Indexes(context.Context, db.ObjRef) ([]db.Index, error) {
-	return []db.Index{{Name: "customers_pkey", Columns: []string{"id"}, Unique: true, Primary: true}}, nil
+	return append([]db.Index{{Name: "customers_pkey", Columns: []string{"id"}, Unique: true, Primary: true}}, f.idxs...), nil
 }
 func (f *fakeSession) Triggers(context.Context, db.ObjRef) ([]db.Trigger, error) {
 	return []db.Trigger{{Name: "audit", Timing: "AFTER", Event: "INSERT", Statement: "FOR EACH ROW EXECUTE FUNCTION log_order()"}}, nil
 }
 func (f *fakeSession) ForeignKeys(context.Context, db.ObjRef) ([]db.ForeignKey, error) {
-	return nil, nil
+	return f.fks, nil
 }
 func (f *fakeSession) DDL(_ context.Context, r db.ObjRef) (string, error) {
 	if r.Kind == db.KindFunction {

@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"manydb/internal/db"
 )
@@ -50,6 +54,15 @@ func kindWord(k db.Kind) (string, error) {
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	newName := strings.TrimSpace(opts["new_name"])
+	if !s.crdb {
+		names := []string{newName}
+		if op == db.OpCreateDatabase || op == db.OpCreateSchema {
+			names = append(names, ref.Name, ref.Schema)
+		}
+		if err := db.CheckNames("postgres", names...); err != nil {
+			return nil, err
+		}
+	}
 	switch op {
 	case db.OpCreateDatabase:
 		if s.crdb {
@@ -95,7 +108,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	if err != nil {
 		return nil, err
 	}
-	qn := db.PG.QualifiedName(ref)
+	qn := db.PG.QualifiedName(ref) + ref.Args
 	switch op {
 	case db.OpDropObject:
 		t := "DROP " + word + " " + qn
@@ -228,17 +241,40 @@ func newColumnSQL(c db.Column) string {
 	return columnSQL(c)
 }
 
+// setColsRe is how ForeignKeys writes the column list of ON DELETE SET NULL / SET DEFAULT into the options.
+var setColsRe = regexp.MustCompile(`ON DELETE COLUMNS ([\d,]+)`)
+
 func fkSQL(fk db.ForeignKey) string {
 	t := ""
 	if fk.Name != "" {
 		t = "CONSTRAINT " + ident(fk.Name) + " "
 	}
 	t += "FOREIGN KEY (" + quoteList(fk.Columns) + ") REFERENCES " + qname(fk.RefSchema, fk.RefTable) + " (" + quoteList(fk.RefColumns) + ")"
+	set := "" // SET NULL (b) leaves the other columns of the key alone
+	opts := setColsRe.ReplaceAllStringFunc(fk.Options, func(m string) string {
+		var cols []string
+		for _, n := range strings.Split(setColsRe.FindStringSubmatch(m)[1], ",") {
+			if i, _ := strconv.Atoi(n); i > 0 && i <= len(fk.Columns) {
+				cols = append(cols, fk.Columns[i-1])
+			}
+		}
+		if len(cols) > 0 && strings.HasPrefix(fk.OnDelete, "SET ") {
+			set = " (" + quoteList(cols) + ")"
+		}
+		return ""
+	})
+	rest, full := strings.CutPrefix(strings.TrimSpace(opts), "MATCH FULL")
+	if full {
+		t += " MATCH FULL"
+	}
 	if fk.OnUpdate != "" {
 		t += " ON UPDATE " + fk.OnUpdate
 	}
 	if fk.OnDelete != "" {
-		t += " ON DELETE " + fk.OnDelete
+		t += " ON DELETE " + fk.OnDelete + set
+	}
+	if rest = strings.TrimSpace(rest); rest != "" {
+		t += " " + rest
 	}
 	return t
 }
@@ -253,6 +289,8 @@ func indexSQL(t *db.TableDef, ix db.Index) string {
 	for i, c := range ix.Columns {
 		if cols[i] = c; isCol[c] {
 			cols[i] = ident(c)
+		} else if base, rest := db.KeyPart(c); isCol[base] { // "city DESC"
+			cols[i] = ident(base) + rest
 		}
 	}
 	s := "CREATE "
@@ -268,10 +306,39 @@ func indexSQL(t *db.TableDef, ix db.Index) string {
 		s += " USING " + ix.Algorithm
 	}
 	s += " (" + strings.Join(cols, ", ") + ")"
+	if ix.Options != "" {
+		s += " " + ix.Options
+	}
 	if ix.Condition != "" {
 		s += " WHERE " + ix.Condition
 	}
 	return s
+}
+
+func isColumn(t *db.TableDef, name string) bool {
+	return slices.ContainsFunc(t.Columns, func(c db.Column) bool { return c.Name == name })
+}
+
+// cutBracket splits s, which starts inside a bracket, at the one that closes it.
+func cutBracket(s string) (in, rest string) {
+	depth, quote := 1, byte(0)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth--; depth == 0 {
+				return s[:i], strings.TrimSpace(s[i+1:])
+			}
+		}
+	}
+	return s, ""
 }
 
 func pkOf(t *db.TableDef) []string {
@@ -295,6 +362,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if n.Schema == "" {
 		n.Schema = s.CurrentSchema()
 	}
+	if !s.crdb { // CockroachDB has no limit
+		if err := db.CheckNames("postgres", db.NewNames(old, new)...); err != nil {
+			return nil, err
+		}
+	}
 	if old == nil {
 		return planCreate(&n)
 	}
@@ -302,18 +374,71 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if o.Schema == "" {
 		o.Schema = n.Schema
 	}
-	var cons map[string]string
-	pk := defaultKeyName(o.Name)
-	if !o.Offline { // an offline structure was built by our own statements: plain unique indexes and a key PostgreSQL named
+	var cons map[string]constraint
+	pk := constraint{name: defaultKeyName(o.Name)}
+	if o.Offline && !s.crdb {
 		var err error
-		if cons, pk, err = s.constraintNames(&o); err != nil {
+		if cons, pk, err = s.constraintsAfter(&o); err != nil {
+			return nil, err
+		}
+	} else if !o.Offline {
+		var err error
+		if cons, pk, err = s.constraints(&o); err != nil {
+			return nil, err
+		}
+		if n.Columns, err = s.keepCollations(&o, &n); err != nil {
 			return nil, err
 		}
 	}
 	if s.crdb {
 		return s.crdbPlanAlter(&o, &n, cons, pk)
 	}
-	return planAlter(&o, &n, cons, pk)
+	out, err := planAlter(&o, &n, cons, pk)
+	if err != nil || o.Offline {
+		return out, err
+	}
+	return s.sayLost(&o, out)
+}
+
+// sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column
+// only in an expression or condition, and constraints. What stands in the way of the drop (a view) is the server's to say.
+func (s *session) sayLost(old *db.TableDef, plan []db.Statement) ([]db.Statement, error) {
+	tbl, by := qname(old.Schema, old.Name), map[string]int{}
+	for i, st := range plan {
+		if q, ok := strings.CutPrefix(st.Text, "ALTER TABLE "+tbl+" DROP COLUMN "); ok {
+			by[q] = i
+		}
+	}
+	if s.p() == nil || len(by) == 0 {
+		return plan, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	lost, seen := map[int][]string{}, map[string]bool{}
+	err := s.query(ctx, `SELECT a.attname::text, coalesce(con.conname, ic.relname)::text, CASE WHEN con.oid IS NULL THEN 'index ' ELSE 'constraint ' END
+		FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+		LEFT JOIN pg_constraint con ON d.classid = 'pg_constraint'::regclass AND con.oid = d.objid
+		LEFT JOIN pg_class ic ON d.classid = 'pg_class'::regclass AND ic.oid = d.objid AND ic.relkind IN ('i', 'I')
+		WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass AND d.deptype = 'a' AND (con.oid IS NOT NULL OR ic.oid IS NOT NULL)
+		ORDER BY 3 DESC, 2`, []any{tbl}, func(r pgx.Rows) error {
+		var col, name, kind string
+		if err := r.Scan(&col, &name, &kind); err != nil {
+			return err
+		}
+		i, ok := by[ident(col)]
+		gone := slices.ContainsFunc(plan, func(st db.Statement) bool {
+			return st.Text == "DROP INDEX "+qname(old.Schema, name) || st.Text == "ALTER TABLE "+tbl+" DROP CONSTRAINT "+ident(name)
+		})
+		if ok && !gone && !seen[kind+name] {
+			seen[kind+name] = true
+			lost[i] = append(lost[i], kind+ident(name))
+		}
+		return nil
+	})
+	for i, l := range lost {
+		plan[i].Text += db.Remark("the server drops with it: " + strings.Join(l, ", "))
+	}
+	return plan, err
 }
 
 // defaultKeyName is the name ADD PRIMARY KEY gives the constraint: the table's, cut so the whole fits in 63 bytes.
@@ -325,22 +450,82 @@ func defaultKeyName(table string) string {
 	return table + "_pkey"
 }
 
-// constraintNames maps the indexes behind UNIQUE/EXCLUDE constraints to the constraint name and returns
-// the real primary key constraint name; they are not droppable (or named) the way a plain index is.
-func (s *session) constraintNames(t *db.TableDef) (map[string]string, string, error) {
-	cons, pk := map[string]string{}, ""
+// constraint is what the server knows about a key beyond its columns: UNIQUE NULLS NOT DISTINCT (a) DEFERRABLE is
+// head, columns and tail.
+type constraint struct{ name, typ, head, tail string }
+
+func (c constraint) sql(cols []string) string {
+	return strings.TrimSpace("CONSTRAINT " + ident(c.name) + " " + c.head + " (" + quoteList(cols) + ") " + c.tail)
+}
+
+// keepCollations writes the collation of a column behind its new type: ALTER COLUMN TYPE without one resets it.
+func (s *session) keepCollations(old, new *db.TableDef) ([]db.Column, error) {
+	was := map[string]string{}
+	for _, c := range old.Columns {
+		was[c.Name] = c.Type
+	}
+	changed := func(c db.Column) bool {
+		return c.OrigName != "" && c.Type != was[c.OrigName] && textTypes.MatchString(c.Type)
+	}
+	if s.p() == nil || s.crdb || !slices.ContainsFunc(new.Columns, changed) {
+		return new.Columns, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	coll, err := s.collations(ctx, qname(old.Schema, old.Name))
+	if err != nil {
+		return nil, err
+	}
+	out := slices.Clone(new.Columns)
+	for i, c := range out {
+		if changed(c) && coll[c.OrigName] != "" {
+			out[i].Type += " COLLATE " + coll[c.OrigName]
+		}
+	}
+	return out, nil
+}
+
+// textTypes: the types that take a collation, without one of their own.
+var textTypes = regexp.MustCompile(`(?i)^\s*(?:text|varchar|character varying|char|character|bpchar|name)\s*(?:\(\s*\d+\s*\))?\s*(?:\[\])*\s*$`)
+
+// collations maps the columns of rel whose collation is not their type's own to it.
+func (s *session) collations(ctx context.Context, rel string) (map[string]string, error) {
+	out := map[string]string{}
+	err := s.query(ctx, `SELECT a.attname::text, quote_ident(n.nspname) || '.' || quote_ident(c.collname) FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+		JOIN pg_collation c ON c.oid = a.attcollation JOIN pg_namespace n ON n.oid = c.collnamespace
+		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> t.typcollation`, []any{rel}, func(r pgx.Rows) error {
+		var col, name string
+		err := r.Scan(&col, &name)
+		out[col] = name
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("collations of %s: %w", rel, err)
+	}
+	return out, nil
+}
+
+// constraints maps the indexes behind UNIQUE/EXCLUDE constraints to the constraint and returns the real primary key
+// constraint; they are not droppable (or named) the way a plain index is.
+func (s *session) constraints(t *db.TableDef) (map[string]constraint, constraint, error) {
+	cons, pk := map[string]constraint{}, constraint{}
 	if s.p() == nil { // no connection (unit tests): fall back to the default names
 		return cons, pk, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err := s.query(ctx, `SELECT ic.relname::text, k.conname::text, k.contype::text FROM pg_constraint k JOIN pg_class ic ON ic.oid = k.conindid
+	err := s.query(ctx, `SELECT ic.relname::text, k.conname::text, k.contype::text, pg_get_constraintdef(k.oid) FROM pg_constraint k JOIN pg_class ic ON ic.oid = k.conindid
 		WHERE k.conrelid = $1::regclass AND k.contype IN ('p','u','x')`, []any{qname(t.Schema, t.Name)}, func(r pgx.Rows) error {
-		var ix, con, typ string
-		if err := r.Scan(&ix, &con, &typ); err != nil {
+		var ix, def string
+		var con constraint
+		if err := r.Scan(&ix, &con.name, &con.typ, &def); err != nil {
 			return err
 		}
-		if typ == "p" {
+		if head, rest, ok := strings.Cut(def, "("); ok && con.typ != "x" {
+			con.head = strings.TrimSpace(head)
+			_, con.tail = cutBracket(rest)
+		}
+		if con.typ == "p" {
 			pk = con
 		} else {
 			cons[ix] = con
@@ -348,9 +533,38 @@ func (s *session) constraintNames(t *db.TableDef) (map[string]string, string, er
 		return nil
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("list constraints of %s: %w", t.Name, err)
+		return nil, pk, fmt.Errorf("list constraints of %s: %w", t.Name, err)
 	}
 	return cons, pk, nil
+}
+
+// constraintsAfter are the constraints of a table that our own plan from the live table to t has changed: a primary key
+// keeps its name and a changed UNIQUE stays a constraint (see planAlter); all else is a plain index, or a key that
+// PostgreSQL named.
+func (s *session) constraintsAfter(t *db.TableDef) (map[string]constraint, constraint, error) {
+	unnamed := constraint{name: defaultKeyName(t.Name)}
+	cons, pk, err := s.constraints(t)
+	if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) && (pe.Code == "42P01" || pe.Code == "3F000") { // the plan creates it
+		return nil, unnamed, nil
+	}
+	if err != nil {
+		return nil, pk, err
+	}
+	if pk.name == "" {
+		pk = unnamed
+	}
+	stays := map[string]constraint{}
+	for _, ix := range t.Indexes {
+		if con, ok := cons[ix.Name]; ok && !ix.Primary && con.fits(t, ix) {
+			stays[ix.Name] = con
+		}
+	}
+	return stays, pk, nil
+}
+
+// fits tells whether the index can still be the one behind a UNIQUE constraint.
+func (c constraint) fits(t *db.TableDef, ix db.Index) bool {
+	return c.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(t, c) })
 }
 
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
@@ -401,7 +615,7 @@ func action(a string) string {
 func fkEqual(a, b db.ForeignKey) bool {
 	return same(a.Columns, b.Columns) && same(a.RefColumns, b.RefColumns) && a.RefTable == b.RefTable &&
 		(a.RefSchema == "" || b.RefSchema == "" || a.RefSchema == b.RefSchema) &&
-		action(a.OnUpdate) == action(b.OnUpdate) && action(a.OnDelete) == action(b.OnDelete)
+		action(a.OnUpdate) == action(b.OnUpdate) && action(a.OnDelete) == action(b.OnDelete) && a.Options == b.Options
 }
 
 func algo(a string) string {
@@ -413,7 +627,7 @@ func algo(a string) string {
 
 func indexEqual(a, b db.Index) bool {
 	return same(a.Columns, b.Columns) && a.Unique == b.Unique && algo(a.Algorithm) == algo(b.Algorithm) &&
-		strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition)
+		strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition) && a.Options == b.Options
 }
 
 func defOf(c db.Column) string {
@@ -425,7 +639,8 @@ func defOf(c db.Column) string {
 
 // planAlter orders statements so dependents go first: FKs/PK/indexes drop, columns drop/rename/alter/add,
 // then PK/indexes/FKs are added and the table is renamed last (everything before uses the old name).
-func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]db.Statement, error) {
+func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constraint) ([]db.Statement, error) {
+	old, new = db.FollowRenames(old, new)
 	var out []db.Statement
 	tbl := qname(old.Schema, old.Name)
 	alter := func(clause string) { out = append(out, stmt("ALTER TABLE "+tbl+" "+clause)) }
@@ -451,10 +666,24 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 	for _, fk := range new.ForeignKeys {
 		newFK[fk.Name] = fk
 	}
+	fkNow := map[string]bool{} // foreign keys that only got this new name
 	for _, fk := range old.ForeignKeys {
-		if nf, ok := newFK[fk.Name]; !ok || !fkEqual(fk, nf) {
-			alter("DROP CONSTRAINT " + ident(fk.Name))
+		if nf, ok := newFK[fk.Name]; ok && fkEqual(fk, nf) {
+			continue
+		} else if !ok {
+			i := slices.IndexFunc(new.ForeignKeys, func(n db.ForeignKey) bool {
+				if n.Options == "" {
+					n.Options = fk.Options
+				}
+				return n.Name != "" && !fkNow[n.Name] && !slices.ContainsFunc(old.ForeignKeys, func(o db.ForeignKey) bool { return o.Name == n.Name }) && fkEqual(fk, n)
+			})
+			if i >= 0 {
+				alter("RENAME CONSTRAINT " + ident(fk.Name) + " TO " + ident(new.ForeignKeys[i].Name))
+				fkNow[new.ForeignKeys[i].Name] = true
+				continue
+			}
 		}
+		alter("DROP CONSTRAINT " + ident(fk.Name))
 	}
 
 	oldPK := append([]string(nil), pkOf(old)...)
@@ -472,8 +701,8 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 				name = ix.Name
 			}
 		}
-		if pkName != "" {
-			name = pkName
+		if pkCon.name != "" {
+			name = pkCon.name
 		}
 		alter("DROP CONSTRAINT " + ident(name))
 	}
@@ -483,10 +712,23 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
+	ixNow, moved := db.RenamedIndexes(old, new, indexEqual), map[string]bool{}
 	for _, ix := range old.Indexes {
+		if to, ok := ixNow[ix.Name]; ok {
+			if con, ok := cons[ix.Name]; ok {
+				alter("RENAME CONSTRAINT " + ident(con.name) + " TO " + ident(to))
+			} else {
+				out = append(out, stmt("ALTER INDEX "+qname(old.Schema, ix.Name)+" RENAME TO "+ident(to)))
+			}
+			moved[to] = true
+			continue
+		}
 		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
-			if con, ok := cons[ix.Name]; ok { // backing index of a UNIQUE/EXCLUDE constraint
-				alter("DROP CONSTRAINT " + ident(con))
+			if con, isCon := cons[ix.Name]; isCon { // backing index of a UNIQUE/EXCLUDE constraint
+				if ok && con.typ == "x" {
+					return nil, fmt.Errorf("index %q belongs to an EXCLUDE constraint: change it in the SQL editor", ix.Name)
+				}
+				alter("DROP CONSTRAINT " + ident(con.name))
 			} else {
 				out = append(out, stmt("DROP INDEX "+qname(old.Schema, ix.Name)))
 			}
@@ -494,15 +736,15 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 		}
 	}
 
-	for _, c := range old.Columns {
-		if !kept[c.Name] {
-			alter("DROP COLUMN " + ident(c.Name))
+	for _, generated := range []bool{true, false} { // they first: the server does not drop a column that one is made from
+		for _, c := range old.Columns {
+			if !kept[c.Name] && strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS (") == generated {
+				alter("DROP COLUMN " + ident(c.Name))
+			}
 		}
 	}
-	for _, c := range new.Columns {
-		if c.OrigName != "" && c.OrigName != c.Name {
-			alter("RENAME COLUMN " + ident(c.OrigName) + " TO " + ident(c.Name))
-		}
+	for _, r := range db.RenameOrder(new) {
+		alter("RENAME COLUMN " + ident(r[0]) + " TO " + ident(r[1]))
 	}
 	for _, c := range new.Columns {
 		if c.OrigName == "" {
@@ -522,7 +764,11 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 				alter("ALTER COLUMN " + col + " DROP DEFAULT")
 				od = ""
 			}
-			alter("ALTER COLUMN " + col + " TYPE " + c.Type + " USING " + col + "::" + c.Type)
+			if using, _, _ := strings.Cut(c.Type, " COLLATE "); strings.Contains(c.Extra, " AS (") { // a generated column is computed again; USING is refused there
+				alter("ALTER COLUMN " + col + " TYPE " + c.Type)
+			} else {
+				alter("ALTER COLUMN " + col + " TYPE " + c.Type + " USING " + col + "::" + using)
+			}
 		}
 		if oc.Nullable != c.Nullable {
 			if c.Nullable {
@@ -541,7 +787,11 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 	}
 
 	if pkChanged && len(newPK) > 0 {
-		alter("ADD PRIMARY KEY (" + quoteList(newPK) + ")")
+		if len(oldPK) > 0 && pkCon.head != "" && (pkCon.name != defaultKeyName(old.Name) || pkCon.tail != "") { // its own name, INCLUDE, DEFERRABLE
+			alter("ADD " + pkCon.sql(newPK))
+		} else {
+			alter("ADD PRIMARY KEY (" + quoteList(newPK) + ")")
+		}
 	}
 	oldIx := map[string]bool{}
 	for _, ix := range old.Indexes {
@@ -549,7 +799,12 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 	}
 	cur := &db.TableDef{Schema: old.Schema, Name: old.Name, Columns: new.Columns} // still under the old name
 	for _, ix := range new.Indexes {
-		if !ix.Primary && !(ix.Name != "" && oldIx[ix.Name]) {
+		if ix.Primary || moved[ix.Name] || ix.Name != "" && oldIx[ix.Name] {
+			continue
+		}
+		if con, ok := cons[ix.Name]; ok && con.fits(new, ix) {
+			alter("ADD " + con.sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
+		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))
 		}
 	}
@@ -558,6 +813,9 @@ func planAlter(old, new *db.TableDef, cons map[string]string, pkName string) ([]
 		oldFK[fk.Name] = fk
 	}
 	for _, fk := range new.ForeignKeys {
+		if fkNow[fk.Name] {
+			continue
+		}
 		if of, ok := oldFK[fk.Name]; !ok || fk.Name == "" || !fkEqual(of, fk) {
 			alter("ADD " + fkSQL(fk))
 		}

@@ -640,6 +640,8 @@ type pickerDlg struct {
 	keys    map[string]func(it pickItem, ok bool) tea.Cmd // extra keys on the selected row (ok: there is one)
 	onClose func()                                        // Esc, for dialogs that own a background job
 	onMove  func(it pickItem)                             // the selected row changed (the theme picker previews it)
+	onType  func(q string) tea.Cmd                        // the search text changed
+	note    func() string                                 // a line under the list, "" = none
 }
 
 func (p *pickerDlg) shown() []pickItem {
@@ -672,7 +674,7 @@ func (p *pickerDlg) shown() []pickItem {
 }
 
 func (p *pickerDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
-	items := p.shown()
+	items, text := p.shown(), p.q.Value()
 	switch m := msg.(type) {
 	case tea.PasteMsg:
 		p.q.Handle(m)
@@ -713,7 +715,24 @@ func (p *pickerDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if items = p.shown(); p.onMove != nil && len(items) > 0 {
 		p.onMove(items[clamp(p.sel, 0, len(items)-1)])
 	}
+	if p.onType != nil && p.q.Value() != text {
+		return p, p.onType(p.q.Value())
+	}
 	return p, nil
+}
+
+// keepItem works the dynamic items out again when their source has grown. The selection stays on its item, or on the
+// first one when it has not been moved.
+func (p *pickerDlg) keepItem() {
+	var label string
+	if p.sel > 0 && p.sel < len(p.items) {
+		label = p.items[p.sel].Label
+	}
+	sel := p.sel
+	p.items = p.dynamic(p.q.Value())
+	if i := slices.IndexFunc(p.items, func(it pickItem) bool { return it.Label == label }); sel > 0 && i >= 0 {
+		p.sel = i
+	}
 }
 
 func (p *pickerDlg) refresh() {
@@ -781,6 +800,11 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 			e = "no matches"
 		}
 		body = append(body, th.Dim.Render("  "+e))
+	}
+	if p.note != nil {
+		if n := p.note(); n != "" {
+			body = append(body, th.Warn.Render("  "+n))
+		}
 	}
 	return box(th, p.title, body, hint, w)
 }

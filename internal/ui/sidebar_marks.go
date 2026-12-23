@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,7 +63,9 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 	word := fmt.Sprint(len(refs)) // the count, not the generic verb: a stale mark cannot be confirmed by habit
 	f := newForm(strings.ToUpper(verb[:1])+verb[1:]+" "+plural(len(refs), "table")+"?", []formField{
 		{Kind: fLabel, Value: strings.Join(names, ", ")},
-		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
+		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false", Show: func(map[string]string) bool {
+			return !slices.ContainsFunc(refs, func(r db.ObjRef) bool { return !s.w.caps.CanCascade(r.Kind) })
+		}},
 		{Kind: fLabel, Value: s.w.onPlace(refs[0]) + s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
 		{Key: "confirm", Label: "Type " + word, Kind: fText},
 	}, func(v map[string]string) tea.Cmd {

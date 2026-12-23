@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,7 +27,8 @@ const serverTakes = 3 * time.Second
 // CurrentDatabase, CurrentSchema, InTx) stays quick.
 type slowSession struct {
 	*fakeSession
-	in db.Session // the fakeSession, or what it pinned
+	in       db.Session   // the fakeSession, or what it pinned
+	searches atomic.Int64 // answered FindObjects
 }
 
 func slow(f *fakeSession, in db.Session) *slowSession { return &slowSession{fakeSession: f, in: in} }
@@ -126,6 +128,12 @@ func (s *slowSession) PlanUser(c db.UserChange) ([]db.Statement, error) {
 }
 func (s *slowSession) OneTable(ctx context.Context, _ string) bool {
 	return slowErr(ctx, func() error { return nil }) == nil
+}
+func (s *slowSession) ObjectTotal(ctx context.Context) (int64, error) {
+	return slowly(ctx, func() (int64, error) { return s.fakeSession.ObjectTotal(ctx) })
+}
+func (s *slowSession) FindObjects(ctx context.Context, text string, limit int) (db.FoundObjects, error) {
+	return slowly(ctx, func() (db.FoundObjects, error) { s.searches.Add(1); return s.fakeSession.FindObjects(ctx, text, limit) })
 }
 func (s *slowSession) Pin(ctx context.Context) (db.Session, error) {
 	return slowly(ctx, func() (db.Session, error) {
@@ -270,6 +278,22 @@ var slowScreens = map[string]func(u *slowUI){
 		u.table()
 		u.open("show_json")
 	},
+	// a list that is cut: names are searched on the server while they are typed (finder). The search is on its way.
+	"searching sidebar": func(u *slowUI) { u.cutList(); u.run("sidebar_search"); u.key("u", "s", "e"); u.answers(time.Second) },
+	"found in sidebar":  func(u *slowUI) { u.cutList(); u.run("sidebar_search"); u.key("u", "s", "e"); u.found("user:900") },
+	"searching anything": func(u *slowUI) {
+		u.cutList()
+		u.run("open_anything")
+		u.key("u", "s", "e")
+		u.answers(time.Second)
+	},
+	"found anything": func(u *slowUI) { u.cutList(); u.run("open_anything"); u.key("u", "s", "e"); u.found("user:900") },
+	"completing a key": func(u *slowUI) {
+		u.cutList()
+		u.run("new_query_tab")
+		u.key("G", "E", "T", "space", "u", "s", "e")
+		u.found("user:900")
+	},
 	"running query": func(u *slowUI) { u.editor(); u.run("run_current"); u.answers(time.Second) },
 	"saved queries": func(u *slowUI) {
 		u.connect()
@@ -284,13 +308,33 @@ var slowScreens = map[string]func(u *slowUI){
 }
 
 // keysOnly are screens where the actions do what they do on another one.
-var keysOnly = []string{"vim", "builder", "metrics", "assistant", "saved queries", "history"}
+var keysOnly = []string{"vim", "builder", "metrics", "assistant", "saved queries", "history",
+	"searching sidebar", "found in sidebar", "searching anything", "found anything", "completing a key"}
 
 // open runs an action and waits for what it shows.
 func (u *slowUI) open(action string) {
 	u.t.Helper()
 	u.run(action)
 	u.answers(30 * time.Second)
+}
+
+// cutList connects to a Redis whose list of keys leaves some out.
+func (u *slowUI) cutList() {
+	u.t.Helper()
+	f := u.h.fake
+	f.editor, f.dialect, f.limit = "redis", "redis", 3
+	f.objs, f.hidden = keys("counter", "user:1", "user:2"), keys("user:900")
+	u.connect()
+}
+
+// found waits for the search that is on its way and wants what it brings on screen.
+func (u *slowUI) found(name string) {
+	u.t.Helper()
+	u.answers(10 * time.Second)
+	if u.h.a.ws().sess.(*slowSession).searches.Load() == 0 {
+		u.t.Fatal("the server was not searched")
+	}
+	u.h.want(name)
 }
 
 func (u *slowUI) connect() {

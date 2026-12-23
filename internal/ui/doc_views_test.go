@@ -128,6 +128,36 @@ func TestEditableDDLAndTriggerSQL(t *testing.T) {
 	if !strings.Contains(my, "DROP TRIGGER IF EXISTS `a`;") || !strings.Contains(my, "ON `orders` FOR EACH ROW\n  SET @x = 1;") {
 		t.Errorf("mysql trigger: %q", my)
 	}
+	in := db.ObjRef{Schema: "other", Name: "orders"}
+	if my := db.TriggerSQL("mysql", in, db.Trigger{Name: "new", OrigName: "old", Timing: "AFTER", Event: "INSERT", Statement: "SET @x = 1"}); !strings.Contains(my, "DROP TRIGGER IF EXISTS `other`.`old`;\nCREATE TRIGGER `other`.`new` AFTER") {
+		t.Errorf("a renamed trigger of another database: %q", my)
+	}
+	if got := db.TriggerSQL("postgres", in, db.Trigger{Name: "c", Timing: "AFTER", Event: "INSERT", Statement: "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()", Constraint: true, State: "DISABLE"}); !strings.Contains(got, `CREATE CONSTRAINT TRIGGER "c"`) || !strings.HasSuffix(got, `ALTER TABLE "other"."orders" DISABLE TRIGGER "c";`+"\n") {
+		t.Errorf("a constraint trigger that is off: %q", got)
+	}
+	whole := "CREATE TRIGGER tr AFTER INSERT ON orders BEGIN SELECT 1; END"
+	for dialect, want := range map[string]string{
+		"sqlite": "DROP TRIGGER IF EXISTS \"tr\";\n" + whole + ";\n",
+		"mssql":  "CREATE OR ALTER TRIGGER tr AFTER INSERT ON orders BEGIN SELECT 1; END;\nGO\n",
+		"oracle": "CREATE OR REPLACE TRIGGER tr AFTER INSERT ON orders BEGIN SELECT 1; END;\n/\n",
+	} {
+		if got := db.TriggerSQL(dialect, in, db.Trigger{Name: "tr", Timing: "AFTER", Event: "INSERT", Statement: whole}); got != want {
+			t.Errorf("%s keeps the whole statement: %q", dialect, got)
+		}
+	}
+	long := strings.Repeat("f", 60)
+	var texts []string
+	script := db.EditableDDL("mysql", db.ObjRef{Schema: "other", Name: long, Kind: db.KindFunction}, "CREATE DEFINER=`u`@`%` FUNCTION `"+long+"`() RETURNS int RETURN 1")
+	for _, st := range db.FinishRoutineSwap("mysql", db.Split("mysql", script)) {
+		texts = append(texts, st.Text)
+	}
+	tmp := long[:52] + "__manydb_new"
+	if got := strings.Join(texts, "|"); len(texts) != 4 || !strings.Contains(got, "CREATE FUNCTION `other`.`"+tmp+"`()") || !strings.HasSuffix(got, "CREATE FUNCTION `other`.`"+long+"`() RETURNS int RETURN 1|DROP FUNCTION IF EXISTS `other`.`"+tmp+"`") {
+		t.Errorf("a routine of another database with a long name: %q", got)
+	}
+	if got := db.EditableDDL("sqlite", db.ObjRef{Name: "v", Kind: db.KindView}, "CREATE VIEW v AS select 1"); !strings.Contains(got, "DROP VIEW IF EXISTS \"v\";\nCREATE VIEW v") {
+		t.Errorf("sqlite views: %q", got)
+	}
 	if db.TriggerSQL("redis", db.ObjRef{}, tr) != "" || db.NewTriggerSQL("mongo", db.ObjRef{}) != "" {
 		t.Error("engines without triggers produce nothing")
 	}

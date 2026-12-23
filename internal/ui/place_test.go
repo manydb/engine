@@ -233,6 +233,27 @@ func TestPinnedUseMovesOnlyItsTab(t *testing.T) {
 	}
 }
 
+// Cascade is offered where the server has it, and a clone says what it leaves out.
+func TestDropAndCloneSayWhatTheServerDoes(t *testing.T) {
+	for _, can := range []bool{true, false} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.openCustomers()
+		h.press("ctrl+h")
+		w := h.a.ws()
+		w.caps.Dialect, w.caps.Cascade, w.caps.CloneNote = "mysql", can, "Foreign keys and triggers are not copied."
+		h.pump(w.sb.adminOp(db.OpDropObject))
+		if h.want("Type its name"); can {
+			h.want("Cascade")
+		} else {
+			h.wantNot("Cascade")
+		}
+		h.press("esc")
+		h.pump(w.sb.cloneDialog(db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable}))
+		h.want("Foreign keys and triggers are not copied.")
+	}
+}
+
 // Rows prepared for a table are not offered once the workspace is on another database: the name is another table's there.
 func TestFakeRowsStayWithTheirDatabase(t *testing.T) {
 	h := newHarness(t, nil)

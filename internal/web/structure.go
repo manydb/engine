@@ -4,7 +4,6 @@ import (
 	"context"
 	"manydb/internal/db"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -38,19 +37,19 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 			return nil, bad("every column needs a name and a data type")
 		}
 	}
-	if err := checkTableDef(ss.o.Sess.Caps().Dialect, req.New); err != nil {
-		return nil, err
-	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	old := req.Old
 	if live := ss.liveTableDef(ctx, req.Old, req.New); live != nil {
-		if what := changedSince(req.Old, live); what != "" { // the draft does not know it, so the plan would drop it or put it back
+		if what := db.ChangedSince(req.Old, live); what != "" { // the draft does not know it, so the plan would drop it or put it back
 			return nil, bad("the table was changed since you opened it (%s): press Reload, then make your change again", what)
 		}
 		old = live // never trust the client's copy of what the table looks like now
 	} else if req.Old != nil && req.Old.Name != "" { // an ALTER of a table the server does not have: say so now, not at /apply
 		return nil, bad("no table %q to change", req.Old.Name)
+	}
+	if err := checkTableDef(ss.o.Sess.Caps().Lexer(), req.New, old); err != nil {
+		return nil, err
 	}
 	stmts, err := ss.o.Sess.PlanTable(old, req.New)
 	if err != nil {
@@ -60,62 +59,6 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 		return nil, bad("no structure changes")
 	}
 	return ss.storePlan(stmts, "", nil)
-}
-
-// changedSince names the first column, index or foreign key that differs between the definition the client's draft
-// started from and the live table, "" when they agree. A client that sends no columns in old has nothing to compare.
-func changedSince(old, live *db.TableDef) string {
-	if old == nil || len(old.Columns) == 0 {
-		return ""
-	}
-	typ := map[string]string{}
-	for _, c := range old.Columns {
-		typ[c.Name] = c.Type
-	}
-	for _, c := range live.Columns {
-		t, ok := typ[c.Name]
-		if !ok {
-			return "column " + c.Name + " is new"
-		}
-		if strings.TrimSpace(t) != strings.TrimSpace(c.Type) {
-			return "column " + c.Name + " is now " + c.Type
-		}
-		delete(typ, c.Name)
-	}
-	for _, c := range old.Columns {
-		if _, gone := typ[c.Name]; gone {
-			return "column " + c.Name + " is gone"
-		}
-	}
-	names := func(d *db.TableDef) (ix, fk []string) {
-		for _, x := range d.Indexes {
-			if !x.Primary {
-				ix = append(ix, x.Name)
-			}
-		}
-		for _, x := range d.ForeignKeys {
-			fk = append(fk, x.Name)
-		}
-		return
-	}
-	oi, of := names(old)
-	li, lf := names(live)
-	for _, x := range []struct {
-		kind     string
-		old, now []string
-	}{{"index", oi, li}, {"foreign key", of, lf}} {
-		for _, n := range x.now {
-			if !slices.Contains(x.old, n) {
-				return strings.TrimSpace(x.kind+" "+n) + " is new"
-			}
-		}
-		for _, n := range x.old {
-			if !slices.Contains(x.now, n) {
-				return strings.TrimSpace(x.kind+" "+n) + " is gone"
-			}
-		}
-	}
-	return ""
 }
 
 // liveTableDef is the table's current definition read from the server (what the terminal UI's oldDef holds),
@@ -172,55 +115,89 @@ func (ss *session) liveTableDef(ctx context.Context, old, nw *db.TableDef) *db.T
 	return d
 }
 
-var quotedRE = regexp.MustCompile(`'(?:[^']|'')*'`)
-
 // fkActions are the referential actions a foreign key may name; the planners write them into the DDL as they are.
 var fkActions = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "CASCADE": true, "SET NULL": true, "SET DEFAULT": true}
 
-// sqlFragment is a client-written piece of SQL the planners embed raw (a default, an index expression or condition):
-// it may be an expression, but not end the statement or hide the rest of it, which would slip a second
-// statement past the safe-mode gate under the ALTER/CREATE it classifies.
+// sqlFragment is a client-written piece of SQL the planners embed raw (a default, an index expression or condition): it may be
+// any expression, but not end the statement, hide the rest of it, or leave its own place (DEFAULT 0, DROP COLUMN b), which
+// would slip something past the preview's reader and the safe-mode gate under the ALTER/CREATE it classifies.
 func sqlFragment(dialect, what, s string) error {
 	if err := db.CheckFragment(dialect, s); err != nil {
 		return bad("%s %q: %v", what, s, err)
 	}
-	s = quotedRE.ReplaceAllString(s, "''") // a ; inside a string literal ('a;b') is data
-	if strings.Contains(s, ";") || strings.Contains(s, "--") || strings.Contains(s, "/*") {
-		return bad("%s %q may not contain ; -- or /*", what, s)
-	}
 	return nil
 }
 
-// checkTableDef validates every client-supplied part of a definition the planners put into DDL unquoted.
-func checkTableDef(dialect string, d *db.TableDef) error {
+// checkTableDef validates every client-supplied part of a definition the planners put into DDL unquoted. What live, the
+// table as the server has it (nil: a new table), says itself needs no check. dialect is Capabilities.Lexer.
+func checkTableDef(dialect string, d, live *db.TableDef) error {
+	was, wasIx, options := map[string]db.Column{}, map[string]db.Index{}, map[string]bool{"": true}
+	if live != nil {
+		for _, c := range live.Columns {
+			was[c.Name] = c
+		}
+		for _, x := range live.Indexes {
+			wasIx[x.Name] = x
+			options[x.Options] = true
+		}
+		for _, x := range live.ForeignKeys {
+			options[x.Options] = true
+		}
+	}
 	for _, c := range d.Columns {
-		if err := db.CheckType(dialect, strings.TrimSpace(c.Type)); err != nil {
-			return bad("invalid data type %q for column %q: %v", c.Type, c.Name, err)
+		o, known := was[c.OrigName]
+		if !known || c.Type != o.Type {
+			if err := db.CheckType(dialect, strings.TrimSpace(c.Type)); err != nil {
+				return bad("invalid data type %q for column %q: %v", c.Type, c.Name, err)
+			}
 		}
-		if err := sqlFragment(dialect, "the default of "+c.Name, c.Default); err != nil {
-			return err
-		}
-		if err := sqlFragment(dialect, "the extra of "+c.Name, c.Extra); err != nil {
-			return err
+		for _, f := range [][3]string{{"default", c.Default, o.Default}, {"extra", c.Extra, o.Extra}} {
+			if known && f[1] == f[2] {
+				continue
+			}
+			if err := sqlFragment(dialect, "the "+f[0]+" of "+c.Name, f[1]); err != nil {
+				return err
+			}
 		}
 	}
 	for _, fk := range d.ForeignKeys {
 		if !fkActions[strings.ToUpper(strings.TrimSpace(fk.OnUpdate))] || !fkActions[strings.ToUpper(strings.TrimSpace(fk.OnDelete))] {
 			return bad("foreign key actions must be NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT")
 		}
+		if !options[fk.Options] { // of any key of the table: it may have a new name
+			if err := sqlFragment(dialect, "the options of "+fk.Name, fk.Options); err != nil {
+				return err
+			}
+		}
 	}
 	for _, ix := range d.Indexes {
+		o := wasIx[ix.Name]
 		for _, c := range ix.Columns {
+			if slices.Contains(o.Columns, c) || isColumn(d, c) {
+				continue
+			}
 			if err := sqlFragment(dialect, "index column", c); err != nil {
 				return err
 			}
 		}
-		if err := sqlFragment(dialect, "index condition", ix.Condition); err != nil {
-			return err
+		if ix.Condition != o.Condition {
+			if err := sqlFragment(dialect, "index condition", ix.Condition); err != nil {
+				return err
+			}
+		}
+		if !options[ix.Options] {
+			if err := sqlFragment(dialect, "index options", ix.Options); err != nil {
+				return err
+			}
 		}
 		if err := sqlFragment(dialect, "index method", ix.Algorithm); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// isColumn: the planners quote a name that is a column.
+func isColumn(d *db.TableDef, name string) bool {
+	return slices.ContainsFunc(d.Columns, func(c db.Column) bool { return c.Name == name })
 }

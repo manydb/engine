@@ -28,7 +28,6 @@ func TestAlterColumnPlansARename(t *testing.T) {
 func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	p := "/api/sessions/" + e.open()
-	// the client's copy has no primary key; t1 really has one, on id (fake Columns)
 	e.ok("POST", p+"/structure/plan", map[string]any{
 		"old": map[string]any{"Schema": "public", "Name": "t1", "Columns": t1Cols(t, rf)},
 		"new": map[string]any{"Schema": "public", "Name": "t1", "Columns": []map[string]any{{"Name": "id", "Type": "int"}}},
@@ -41,7 +40,7 @@ func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	}
 }
 
-// t1Cols is t1's columns by name and type, as a client that has just loaded them sends them.
+// t1Cols is t1's columns, as a client that has just loaded them sends them.
 func t1Cols(t *testing.T, rf *richFake) (out []map[string]any) {
 	t.Helper()
 	cols, err := rf.Columns(context.Background(), db.ObjRef{Schema: "public", Name: "t1", Kind: db.KindTable})
@@ -49,7 +48,7 @@ func t1Cols(t *testing.T, rf *richFake) (out []map[string]any) {
 		t.Fatalf("columns: %v %v", err, cols)
 	}
 	for _, c := range cols {
-		out = append(out, map[string]any{"Name": c.Name, "Type": c.Type})
+		out = append(out, map[string]any{"Name": c.Name, "Type": c.Type, "Nullable": c.Nullable, "Default": c.Default, "HasDef": c.HasDef, "PK": c.PK, "Extra": c.Extra})
 	}
 	return out
 }
@@ -81,7 +80,7 @@ func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
 		{&db.TableDef{Columns: live.Columns, ForeignKeys: live.ForeignKeys}, "index ix is new"},
 		{&db.TableDef{Columns: live.Columns, Indexes: live.Indexes}, "foreign key fk is new"},
 	} {
-		if got := changedSince(c.old, live); got != c.want {
+		if got := db.ChangedSince(c.old, live); got != c.want {
 			t.Errorf("changedSince(%+v) = %q, want %q", c.old, got, c.want)
 		}
 	}
@@ -90,7 +89,7 @@ func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
 // P1-044/045/046: client-written defaults, FK actions and index expressions cannot carry a second statement.
 func TestCheckTableDefRefusesInjection(t *testing.T) {
 	ok := &db.TableDef{Name: "t", Columns: []db.Column{{Name: "a", Type: "text", Default: "'x;y'"}}}
-	if err := checkTableDef("postgres", ok); err != nil {
+	if err := checkTableDef("postgres", ok, nil); err != nil {
 		t.Fatalf("a ; in a string literal is data: %v", err)
 	}
 	for _, d := range []*db.TableDef{
@@ -98,9 +97,18 @@ func TestCheckTableDefRefusesInjection(t *testing.T) {
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: "0; DROP TABLE u"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{OnDelete: "CASCADE; DROP TABLE u; --"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a); DROP TABLE u; --"}}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: "0, DROP COLUMN b"}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: `E'\'', DROP COLUMN b`}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a"}, Options: "INCLUDE (a), DROP COLUMN b"}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{Name: "f", Options: "MATCH FULL, DROP COLUMN b"}}},
 	} {
-		if checkTableDef("postgres", d) == nil {
+		if checkTableDef("postgres", d, nil) == nil {
 			t.Errorf("accepted %+v", d)
 		}
+	}
+	// what the server said itself, also under a new name
+	live := &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "f", Options: "ON DELETE COLUMNS 1,2"}}}
+	if err := checkTableDef("postgres", &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "g", Options: "ON DELETE COLUMNS 1,2"}}}, live); err != nil {
+		t.Error(err)
 	}
 }

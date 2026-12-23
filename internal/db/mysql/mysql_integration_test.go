@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -377,6 +378,25 @@ func TestIntegrationCancel(t *testing.T) {
 	if r := exec(t, s, "SELECT a FROM "+q(name)); r.Rows[0][0] != int64(1) {
 		t.Errorf("the cancelled update was saved: %v", r.Rows)
 	}
+	// a CALL and a trigger, where the process list names the statement inside
+	proc, tr := name+"_p", name+"_t"
+	exec(t, s, "CREATE PROCEDURE "+q(proc)+"() BEGIN DO SLEEP(1); UPDATE "+q(name)+" SET a = 3; END")
+	defer exec(t, s, "DROP PROCEDURE "+q(proc))
+	exec(t, s, "CREATE TRIGGER "+q(tr)+" BEFORE INSERT ON "+q(name)+" FOR EACH ROW BEGIN DO SLEEP(1); SET NEW.a = 4; END")
+	for _, st := range []string{"CALL " + q(proc) + "()", "INSERT INTO " + q(name) + " VALUES (2, 2)"} {
+		ctx, cancel = context.WithCancel(context.Background())
+		time.AfterFunc(300*time.Millisecond, cancel)
+		if _, err := s.db().ExecContext(ctx, st); err == nil {
+			t.Errorf("%s: the cancelled statement succeeded", st)
+		}
+		time.Sleep(1200 * time.Millisecond)
+		if r := exec(t, s, "SELECT COUNT(*) FROM "+q(name)+" WHERE a = 1"); r.Rows[0][0] != int64(1) {
+			t.Errorf("%s: saved after its cancel", st)
+		}
+		if r := exec(t, s, "SELECT COUNT(*) FROM "+q(name)); r.Rows[0][0] != int64(1) {
+			t.Errorf("%s: saved after its cancel", st)
+		}
+	}
 	// the pool keeps working, repeatedly
 	for range 6 {
 		if r, err := s.Exec(context.Background(), "SELECT 1", 0); err != nil || r.Rows[0][0] != int64(1) {
@@ -388,6 +408,71 @@ func TestIntegrationCancel(t *testing.T) {
 	cancel()
 	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: ref("customers")}); err == nil {
 		t.Error("cancelled Rows succeeded")
+	}
+}
+
+// A pinned tab knows whether a transaction is open after DDL, also one that failed, and without autocommit.
+func TestIntegrationDDLEndsTheTransaction(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+q(name)+" (id INT PRIMARY KEY)")
+	for i, c := range []struct {
+		stmts []string
+		open  bool
+	}{
+		{[]string{"BEGIN", "INSERT"}, true},
+		{[]string{"BEGIN", "INSERT", "ALTER TABLE " + q(name) + " COMMENT 'x'"}, false},
+		{[]string{"BEGIN", "INSERT", "ALTER TABLE " + q(name+"_gone") + " COMMENT 'x'"}, false},
+		{[]string{"BEGIN", "INSERT", "ALTER TABEL x"}, true},
+		{[]string{"BEGIN", "INSERT", "CREATE TEMPORARY TABLE " + q(name+"_tmp") + " (a INT)"}, true},
+		{[]string{"SET autocommit = 0", "ALTER TABLE " + q(name) + " COMMENT 'y'", "INSERT"}, true},
+		{[]string{"SET autocommit = 0", "INSERT", "ALTER TABLE " + q(name) + " COMMENT 'z'"}, false},
+	} {
+		p, err := s.Pin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range c.stmts {
+			if st == "INSERT" {
+				st = fmt.Sprintf("INSERT INTO %s VALUES (%d)", q(name), i)
+			}
+			p.Exec(ctx, st, 0)
+		}
+		if got := p.(db.TxReporter).InTx(); got != c.open {
+			t.Errorf("%q: open %v", c.stmts, got)
+		}
+		p.Close() // rolls back what is open
+		if r := exec(t, s, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = %d", q(name), i)); r.Rows[0][0] == int64(1) == c.open {
+			t.Errorf("%q: saved %v", c.stmts, r.Rows[0][0])
+		}
+	}
+}
+
+// The rights that SHOW GRANTS lists as ALL ... WITH GRANT OPTION go in one change and come back in one.
+func TestIntegrationAllWithGrantOption(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	who := db.User{Name: "manydb_it_all", Host: "%"}
+	exec(t, s, "DROP USER IF EXISTS manydb_it_all")
+	exec(t, s, "CREATE USER manydb_it_all")
+	defer exec(t, s, "DROP USER manydb_it_all")
+	g := db.Grant{Object: "manydb_it_all.*", Privs: []string{"ALL", "GRANT OPTION"}}
+	for _, kind := range []string{"grant", "revoke"} {
+		stmts, err := s.PlanUser(db.UserChange{Kind: kind, User: who, Grant: g})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(ctx, stmts); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		us, err := s.Users(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range us {
+			if u.Name == who.Name && (len(u.Grants) == 1 && slices.Equal(u.Grants[0].Privs, g.Privs)) != (kind == "grant") {
+				t.Errorf("after %s: %+v", kind, u.Grants)
+			}
+		}
 	}
 }
 
@@ -1183,5 +1268,57 @@ func TestIntegrationModifyKeepsSRID(t *testing.T) {
 	}
 	if got := load(); !got[1].Nullable || got[2].Name != "g2" {
 		t.Errorf("%+v", got)
+	}
+}
+
+// A change to one property of a table must leave the others as they are.
+func TestIntegrationStructureKeepsTheRest(t *testing.T) {
+	s := open(t)
+	if s.maria {
+		t.Skip("the DDL below is MySQL's")
+	}
+	ctx := context.Background()
+	at := func(d *db.TableDef, name string) *db.Index {
+		return &d.Indexes[slices.IndexFunc(d.Indexes, func(x db.Index) bool { return x.Name == name })]
+	}
+	for what, tc := range map[string]struct {
+		edit func(d *db.TableDef)
+		want string
+	}{
+		"rename an index":     {func(d *db.TableDef) { at(d, "k_inv").Name = "k_new" }, "KEY `k_new` (`A, b`) COMMENT 'why; so' /*!80000 INVISIBLE */"},
+		"make it unique":      {func(d *db.TableDef) { at(d, "k_inv").Unique = true }, "UNIQUE KEY `k_inv` (`A, b`) COMMENT 'why; so' /*!80000 INVISIBLE */"},
+		"a full-text parser":  {func(d *db.TableDef) { at(d, "k_ft").Columns = []string{"txt", "txt2"} }, "FULLTEXT KEY `k_ft` (`txt`,`txt2`) /*!50100 WITH PARSER `ngram` */"},
+		"a binary default":    {func(d *db.TableDef) { d.Columns[2].Nullable = false }, "`bin` varbinary(8) NOT NULL DEFAULT 0xFF00"},
+		"swap two names":      {func(d *db.TableDef) { d.Columns[3].Name, d.Columns[4].Name = "txt2", "txt" }, "KEY `k_two` (`txt2`(5),`txt`(6))"},
+		"rename a key column": {func(d *db.TableDef) { d.Columns[1].Name = "plain" }, "KEY `k_inv` (`plain`)"},
+	} {
+		name := tempTable(t, s)
+		exec(t, s, "CREATE TABLE "+q(name)+" (id int PRIMARY KEY, `A, b` int, bin varbinary(8) DEFAULT 0xFF00, txt text, txt2 text, KEY k_inv (`A, b`) COMMENT 'why; so' INVISIBLE, FULLTEXT KEY k_ft (txt) WITH PARSER ngram, KEY k_two (txt(5), txt2(6)))")
+		ref := db.ObjRef{Name: name, Kind: db.KindTable}
+		old := &db.TableDef{Name: name, PrimaryKey: []string{"id"}}
+		var err error
+		if old.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		nw := *old
+		nw.Columns, nw.Indexes = slices.Clone(old.Columns), slices.Clone(old.Indexes)
+		if st, err := s.PlanTable(old, &nw); err != nil || len(st) > 0 {
+			t.Fatalf("no change plans %v (%v)", st, err)
+		}
+		tc.edit(&nw)
+		st, err := s.PlanTable(old, &nw)
+		if err == nil {
+			err = s.Apply(ctx, st)
+		}
+		if err != nil {
+			t.Errorf("%s: %v\n%v", what, err, st)
+			continue
+		}
+		if ddl, err := s.DDL(ctx, ref); err != nil || !strings.Contains(ddl, tc.want) {
+			t.Errorf("%s: want %s in\n%s (%v)", what, tc.want, ddl, err)
+		}
 	}
 }

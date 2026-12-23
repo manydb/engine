@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1143,18 +1144,22 @@ func (w *Workspace) openAnything() tea.Cmd {
 		name string
 		q    store.Query
 	}
-	var all, queries []pickItem
-	for _, o := range w.sb.objs {
-		all = append(all, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: target{kind: "object", ref: o.ObjRef}})
+	var all []pickItem
+	find := &finder{w: w}
+	objects := func() []pickItem { // a search adds to the list (finder)
+		out := make([]pickItem, 0, len(w.sb.objs))
+		for _, o := range w.sb.objs {
+			out = append(out, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: target{kind: "object", ref: o.ObjRef}})
+		}
+		return out
 	}
+	var queries []pickItem
 	readQs := func() {
 		queries = nil
 		for _, q := range w.a.queries {
 			queries = append(queries, pickItem{Label: q.Name, Detail: "saved query", Value: target{kind: "query", q: q}})
 		}
 	}
-	readQs()
-	nobjs := len(all)
 	for _, name := range w.sb.dbs {
 		all = append(all, pickItem{Label: name, Detail: "database", Value: target{kind: "database", name: name}})
 	}
@@ -1179,23 +1184,37 @@ func (w *Workspace) openAnything() tea.Cmd {
 	for _, n := range pluginNames() {
 		all = append(all, pickItem{Label: n, Detail: "plugin", Value: target{kind: "plugin", name: n}})
 	}
+	rest := all
+	readQs()
+	all = slices.Concat(objects(), queries, rest)
 	p := &pickerDlg{title: "Open anything  (^name anchors the start, name$ the end)", filter: true, items: all}
+	p.onType = func(q string) tea.Cmd {
+		return find.search(q, 100, func() tea.Cmd {
+			all = slices.Concat(objects(), queries, rest)
+			p.keepItem()
+			return nil
+		})
+	}
+	p.note = func() string {
+		if find.busy {
+			return "searching all keys…"
+		}
+		return find.note
+	}
+	p.onClose = find.stop
 	p.dynamic = func(q string) []pickItem {
 		type sc struct {
 			it pickItem
 			s  int
 		}
 		var hits []sc
-		for _, it := range slices.Concat(all[:nobjs], queries, all[nobjs:]) {
-			if s, ok := matchName(q, it.Label, true); ok {
+		for _, it := range all {
+			s, ok := matchName(q, it.Label, true)
+			if t := it.Value.(target); ok || t.kind == "object" && find.hits[t.ref.Name] {
 				hits = append(hits, sc{it, s})
 			}
 		}
-		for i := 1; i < len(hits); i++ {
-			for j := i; j > 0 && hits[j].s > hits[j-1].s; j-- {
-				hits[j], hits[j-1] = hits[j-1], hits[j]
-			}
-		}
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].s > hits[j].s })
 		var out []pickItem
 		for _, h := range hits {
 			out = append(out, h.it)
@@ -1230,14 +1249,10 @@ func (w *Workspace) openAnything() tea.Cmd {
 	}}
 	p.hint = "Enter: open   Alt+Enter: new tab   Tab: complete   Esc: close"
 	w.a.push(p)
-	return w.a.queriesDo(nil, func(error) tea.Cmd { // the list on hand may be old: the cursor stays on its item when the new one comes
-		was := pickItem{}
-		if p.sel < len(p.items) {
-			was = p.items[p.sel]
-		}
+	return w.a.queriesDo(nil, func(error) tea.Cmd { // the list on hand may be old
 		readQs()
-		p.items = p.dynamic(p.q.Value())
-		p.sel = max(0, slices.IndexFunc(p.items, func(it pickItem) bool { return it.Label == was.Label && it.Detail == was.Detail }))
+		all = slices.Concat(objects(), queries, rest)
+		p.keepItem()
 		return nil
 	})
 }
@@ -1547,7 +1562,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 	pre := keymap.Display(w.a.d.Keys.Prefix)
 	k := func(action string) string { return pre + " " + keymap.Display(firstKey(w.a.d.Keys, action)) }
 	var lines []string
-	objs := th.Dim.Render(fmt.Sprintf("%d objects", len(w.sb.objs)))
+	objs := th.Dim.Render(w.sb.listed() + " objects")
 	if w.sb.err != "" { // the list failed: "0 objects" would read as an empty database (T-P3-20)
 		objs = th.Err.Render("Could not load objects")
 	}

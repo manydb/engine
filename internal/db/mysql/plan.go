@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,11 +44,21 @@ var identRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	name := db.MySQL.QualifiedName(ref)
 	newName := opts["new_name"]
+	names := []string{newName}
+	if op == db.OpCreateDatabase {
+		names = append(names, ref.Name)
+	}
+	if err := db.CheckNames("mysql", names...); err != nil {
+		return nil, err
+	}
 	switch op {
 	case db.OpDropObject:
 		kw, ok := kindKeyword[ref.Kind]
 		if !ok {
 			return nil, fmt.Errorf("cannot drop a %s", ref.Kind)
+		}
+		if opts["cascade"] == "true" { // the server reads the word and does nothing with it
+			return nil, fmt.Errorf("%s has no DROP %s ... CASCADE: drop what depends on it first", s.engine(), kw)
 		}
 		return stmts("DROP " + kw + " " + name), nil
 	case db.OpTruncate:
@@ -152,6 +163,7 @@ func columnSQL(c db.Column) (string, error) {
 	if c.Name == "" || strings.TrimSpace(c.Type) == "" {
 		return "", fmt.Errorf("column %q needs a name and a type", c.Name)
 	}
+	c.Extra = renameIn(c.Extra, c.OrigName, c.Name)
 	t := q(c.Name) + " " + c.Type
 	if strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED ALWAYS AS") { // the AS clause goes first; no DEFAULT allowed
 		t += " " + c.Extra
@@ -209,7 +221,11 @@ func indexSQL(ix db.Index) (string, error) {
 			parts[i] = q(m[1]) + m[2] + m[3]
 		}
 	}
-	return kw + " (" + strings.Join(parts, ", ") + ")", nil
+	t := kw + " (" + strings.Join(parts, ", ") + ")"
+	if ix.Options != "" {
+		t += " " + ix.Options
+	}
+	return t, nil
 }
 
 var fkRules = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "CASCADE": true, "SET NULL": true, "SET DEFAULT": true}
@@ -243,7 +259,20 @@ func fkSQL(fk db.ForeignKey) (string, error) {
 }
 
 func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	if err := db.CheckNames("mysql", db.NewNames(old, new)...); err != nil {
+		return nil, err
+	}
 	out, err := planTable(old, new)
+	if err == nil && old != nil && len(out) > 0 {
+		l, err := lostWithColumns(old, new, s.maria)
+		if err != nil {
+			return nil, err
+		}
+		if len(l) > 0 {
+			i := slices.IndexFunc(out, func(st db.Statement) bool { return strings.Contains(st.Text, "DROP COLUMN ") })
+			out[max(i, 0)].Text += db.Remark(strings.Join(l, "; "))
+		}
+	}
 	if err == nil && old != nil && s.isVersioned(old.Schema, old.Name) {
 		// MariaDB refuses every ALTER of a system-versioned table unless history is kept (error 4119).
 		for i := range out {
@@ -251,6 +280,45 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	return out, err
+}
+
+// lostWithColumns says what the server does to the indexes that name a dropped column: it takes the column out of them, so
+// a unique key gets stricter, and one without columns is gone. MariaDB refuses the first of these with a misleading message.
+func lostWithColumns(old, new *db.TableDef, maria bool) ([]string, error) {
+	kept, isOld := map[string]bool{}, map[string]bool{}
+	for _, c := range new.Columns {
+		kept[c.OrigName] = true
+	}
+	for _, c := range old.Columns {
+		isOld[c.Name] = true
+	}
+	var out []string
+	for _, ix := range old.Indexes {
+		if i := slices.IndexFunc(new.Indexes, func(n db.Index) bool { return n.Name == ix.Name }); ix.Primary || i < 0 || !slices.Equal(new.Indexes[i].Columns, ix.Columns) {
+			continue // the plan itself drops or replaces it
+		}
+		left := slices.DeleteFunc(slices.Clone(ix.Columns), func(k string) bool {
+			base, _ := db.KeyPart(k)
+			if isOld[k] {
+				base = k
+			}
+			return isOld[base] && !kept[base]
+		})
+		word := "index "
+		if ix.Unique {
+			word = "unique key "
+		}
+		switch {
+		case len(left) == len(ix.Columns):
+		case len(left) == 0:
+			out = append(out, word+q(ix.Name)+" goes with it")
+		case maria && ix.Unique:
+			return nil, fmt.Errorf("unique key %s names a column you drop: change its columns or drop it too", q(ix.Name))
+		default:
+			out = append(out, word+q(ix.Name)+" is left on ("+strings.Join(left, ", ")+") alone")
+		}
+	}
+	return out, nil
 }
 
 // emptyTable is TRUNCATE, which a system-versioned table refuses (error 4137): its rows are deleted
@@ -283,6 +351,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if old == nil {
 		return planCreate(new)
 	}
+	old, new = db.FollowRenames(old, new)
 	tbl := qualified(old.Schema, old.Name)
 	renames := map[string]string{} // old column name -> new name
 	kept := map[string]bool{}
@@ -299,7 +368,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 			renames[c.OrigName] = c.Name
 		}
 	}
-	mapNames := func(names []string) []string {
+	mapNames := func(names []string) []string { // for the key; FollowRenames did the rest
 		out := make([]string, len(names))
 		for i, n := range names {
 			if r, ok := renames[n]; ok {
@@ -318,7 +387,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	oldFK := map[string]db.ForeignKey{}
 	for _, fk := range old.ForeignKeys {
 		oldFK[fk.Name] = fk
-		if n, ok := newFK[fk.Name]; !ok || !sameFK(fk, n, mapNames) {
+		if n, ok := newFK[fk.Name]; !ok || !sameFK(old.Schema, fk, n) {
 			fkDrops = append(fkDrops, "DROP FOREIGN KEY "+q(fk.Name))
 		}
 	}
@@ -329,12 +398,18 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	oldIx := map[string]db.Index{}
+	ixNow, moved := db.RenamedIndexes(old, new, sameIndex), map[string]bool{}
 	for _, ix := range old.Indexes {
 		if ix.Primary {
 			continue
 		}
 		oldIx[ix.Name] = ix
-		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n, mapNames) {
+		if to, ok := ixNow[ix.Name]; ok {
+			clauses = append(clauses, "RENAME INDEX "+q(ix.Name)+" TO "+q(to))
+			moved[to] = true
+			continue
+		}
+		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n) {
 			clauses = append(clauses, "DROP INDEX "+q(ix.Name))
 		}
 	}
@@ -394,7 +469,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	for _, ix := range new.Indexes {
-		if o, ok := oldIx[ix.Name]; ix.Primary || ok && sameIndex(o, ix, mapNames) {
+		if o, ok := oldIx[ix.Name]; ix.Primary || moved[ix.Name] || ok && sameIndex(o, ix) {
 			continue
 		}
 		t, err := indexSQL(ix)
@@ -405,7 +480,7 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	var fkAdds []string
 	for _, fk := range new.ForeignKeys {
-		if o, ok := oldFK[fk.Name]; ok && sameFK(o, fk, mapNames) {
+		if o, ok := oldFK[fk.Name]; ok && sameFK(old.Schema, o, fk) {
 			continue
 		}
 		t, err := fkSQL(fk)
@@ -474,7 +549,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	return stmts("CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)"), nil
 }
 
-func sameIndex(a, b db.Index, mapOld func([]string) []string) bool {
+func sameIndex(a, b db.Index) bool {
 	special := func(x db.Index) string {
 		u := strings.ToUpper(x.Algorithm)
 		if u == "FULLTEXT" || u == "SPATIAL" {
@@ -482,18 +557,24 @@ func sameIndex(a, b db.Index, mapOld func([]string) []string) bool {
 		}
 		return ""
 	}
-	return a.Unique == b.Unique && special(a) == special(b) && equalStrings(mapOld(a.Columns), b.Columns)
+	return a.Unique == b.Unique && special(a) == special(b) && equalStrings(a.Columns, b.Columns) && a.Options == b.Options
 }
 
-func sameFK(a, b db.ForeignKey, mapOld func([]string) []string) bool {
+func sameFK(schema string, a, b db.ForeignKey) bool {
+	ref := func(s string) string { // a key into its own database has none
+		if s == "" {
+			return schema
+		}
+		return s
+	}
 	rule := func(r string) string {
 		if r = strings.ToUpper(r); r == "" {
 			return "NO ACTION"
 		}
 		return r
 	}
-	return a.RefTable == b.RefTable && a.RefSchema == b.RefSchema && rule(a.OnDelete) == rule(b.OnDelete) && rule(a.OnUpdate) == rule(b.OnUpdate) &&
-		equalStrings(mapOld(a.Columns), b.Columns) && equalStrings(a.RefColumns, b.RefColumns)
+	return a.RefTable == b.RefTable && ref(a.RefSchema) == ref(b.RefSchema) && rule(a.OnDelete) == rule(b.OnDelete) && rule(a.OnUpdate) == rule(b.OnUpdate) &&
+		equalStrings(a.Columns, b.Columns) && equalStrings(a.RefColumns, b.RefColumns)
 }
 
 func equalStrings(a, b []string) bool {
