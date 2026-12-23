@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -34,6 +35,41 @@ func TestGridNavigationAndClamp(t *testing.T) {
 	empty.Page(1, false)
 	if empty.AddRow() {
 		t.Error("read-only grid must refuse to add rows")
+	}
+}
+
+// A binary cell is edited as \x and hex digits; only PostgreSQL would read that text as bytes.
+func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
+	g := &Grid{W: 80, H: 10, Editable: true}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "data", Type: "blob"}, {Name: "note", Type: "text"}, {Name: "any"}, {Name: "n"}},
+		[][]any{{int64(1), nil, "a", []byte{1}, int64(5)}})
+	for c := 1; c <= 3; c++ {
+		g.GoCol(c, false)
+		g.SetCell(`\x00FF`)
+	}
+	g.GoCol(4, false)
+	g.SetCell("6")
+	g.AddRow()
+	g.GoCol(1, false)
+	g.SetCell(`\x0a`)
+	ch := g.Changes(db.ObjRef{Name: "t"})
+	want := []any{[]byte{0, 0xff}, `\x00FF`, []byte{0, 0xff}, int64(6)} // a blob column, a text column, a cell that held bytes, a number without a column type
+	for i, w := range want {
+		if got := ch[0].Set[i].Val; !reflect.DeepEqual(got, w) {
+			t.Errorf("%s: sent %#v, want %#v", ch[0].Set[i].Col, got, w)
+		}
+	}
+	if got := ch[1].Set[0].Val; !reflect.DeepEqual(got, []byte{0x0a}) {
+		t.Errorf("new row: sent %#v", got)
+	}
+	if err := g.BadCell(); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{`\x0`, `\x00f`, `\xzz`, "\\x41\n"} { // stored as text it would replace the bytes
+		g.SetCell(bad)
+		if err := g.BadCell(); err == nil || !strings.Contains(err.Error(), "row 2, column data: not whole bytes") {
+			t.Errorf("%q: %v", bad, err)
+		}
 	}
 }
 
@@ -116,15 +152,22 @@ func TestGridChanges(t *testing.T) {
 }
 
 func TestGridDuplicateAndSelection(t *testing.T) {
-	g := testGrid()
-	g.Move(1, 0, true) // select rows 0..1
-	g.DuplicateRows()
-	if len(g.Rows) != 5 || g.Rows[2].State != rowNew || g.Rows[2].Cur[1] != "Ann" || g.Rows[3].Cur[1] != "Bob" {
-		t.Fatalf("%d rows", len(g.Rows))
-	}
-	ch := g.Changes(db.ObjRef{Name: "t"})
-	if len(ch) != 2 || ch[0].Kind != db.Insert || len(ch[0].Set) != 3 {
-		t.Errorf("duplicates insert every column: %+v", ch)
+	for _, filled := range []bool{true, false} { // an auto increment key, and one the user gives
+		g := testGrid()
+		g.Cols[0].Filled = filled
+		g.Move(1, 0, true) // select rows 0..1
+		g.DuplicateRows()
+		if len(g.Rows) != 5 || g.Rows[2].State != rowNew || g.Rows[2].Cur[1] != "Ann" || g.Rows[3].Cur[1] != "Bob" {
+			t.Fatalf("%d rows", len(g.Rows))
+		}
+		ch := g.Changes(db.ObjRef{Name: "t"})
+		want := 3
+		if filled {
+			want = 2
+		}
+		if len(ch) != 2 || ch[0].Kind != db.Insert || len(ch[0].Set) != want || (g.Rows[2].Cur[0] == db.Default) != filled {
+			t.Errorf("filled by the server %v: %+v", filled, ch)
+		}
 	}
 }
 
@@ -607,5 +650,28 @@ func TestReplaceFoldNonASCII(t *testing.T) {
 	got, ok := FindSpec{Text: "kelly", Op: FindContains}.replaceIn("Kelly!", "X")
 	if !ok || got != "X!" {
 		t.Fatalf("got %q %v", got, ok)
+	}
+}
+
+func TestColumnsGrowWithLaterPages(t *testing.T) {
+	cols := func() []gridCol { return []gridCol{{Name: "id"}, {Name: "label"}} }
+	g := &Grid{W: 80, H: 10}
+	g.SetData(cols(), [][]any{{int64(1), "label 1"}})
+	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
+	if v := stripANSI(g.View(NewTheme(configTheme()), true)); !strings.Contains(v, "99901│label 99901") {
+		t.Errorf("a later page is cut:\n%s", v)
+	}
+	g.SetData(cols(), [][]any{{int64(2), "x"}})
+	if w := g.Cols[1].Width; w != 11 {
+		t.Errorf("a column shrank to %d between pages", w)
+	}
+	g.Append([][]any{{int64(1234567), "x"}}) // Load more
+	if w := g.Cols[0].Width; w != 7 {
+		t.Errorf("Load more left the id column %d wide", w)
+	}
+	g.Resize(1, -5)
+	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
+	if w := g.Cols[1].Width; w != 6 {
+		t.Errorf("the width the user chose became %d", w)
 	}
 }
