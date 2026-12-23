@@ -313,8 +313,9 @@ func TestIntegrationRowsAndCount(t *testing.T) {
 	if row[5] != `{"os": "linux"}` || r.Rows[1][5] != nil {
 		t.Errorf("json column %#v / %#v", row[5], r.Rows[1][5])
 	}
-	// "Any column" filters cast every column to text, including UUID and INET6
-	fe80 := db.FilterSet{Filters: []db.Filter{{Column: db.AnyColumn, Op: "Contains", Value: "fe80", Enabled: true}}}
+	// "Any column" filters cast every column to text, including UUID and INET6. The colons keep the value out of the ids:
+	// a UUID made by the server has "fe80" as its second group for seven minutes every 326 days.
+	fe80 := db.FilterSet{Filters: []db.Filter{{Column: db.AnyColumn, Op: "Contains", Value: "fe80::", Enabled: true}}}
 	rf, err := s.Rows(ctx, db.RowQuery{ObjRef: ref("devices"), Filters: fe80})
 	if err != nil || len(rf.Rows) != 1 || rf.Rows[0][1] != "192.168.1.7" {
 		t.Errorf("any-column filter: %v %v", rf, err)

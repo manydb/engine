@@ -50,6 +50,35 @@ func TestCompletionScript(t *testing.T) {
 	}
 }
 
+// A flag that takes a file completes to files, one that takes a connection to the saved names, and free text to
+// nothing (bash used to offer connection names after every flag it did not know, fish refused files for -notebook).
+func TestCompletionValues(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.Bool("keys", false, "print [keys] and exit")
+	fs.String("notebook", "", "run a SQL `file` as a notebook")
+	fs.String("notebook-connection", "", "the saved connection to run on")
+	fs.String("listen", "", "address to listen on")
+	want := map[string][]string{
+		"bash": {`notebook|-notebook) COMPREPLY=($(compgen -f -- "$cur")); return;;`, `notebook-connection|-notebook-connection) while IFS= read -r n;`, `listen|-listen) return;;`},
+		"zsh":  {`'--notebook[run a SQL file as a notebook]:file:_files'`, `'--notebook-connection[the saved connection to run on]:connection:->conn'`, `'--listen[address to listen on]:value:'`},
+		"fish": {`-l notebook -r -F -d 'run a SQL file as a notebook'`, `-l notebook-connection -x -a '(manydb -list-connections 2>/dev/null)'`, `-l listen -x -d`},
+	}
+	for shell, lines := range want {
+		s, err := completionScript(shell, fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range lines {
+			if !strings.Contains(s, l) {
+				t.Errorf("%s: no %q in\n%s", shell, l, s)
+			}
+		}
+		if strings.Contains(s, "`") {
+			t.Errorf("%s: the usage's backquotes are in the script:\n%s", shell, s)
+		}
+	}
+}
+
 func TestVersionAndMan(t *testing.T) {
 	if versionString() == "" || !strings.HasPrefix(manPage, ".TH MANYDB") {
 		t.Fatalf("version %q, man %.20q", versionString(), manPage)
@@ -77,6 +106,22 @@ func TestManListsEveryFlag(t *testing.T) {
 func TestMCPSnippetDefaultArgs(t *testing.T) {
 	if s, _, _ := mcpSnippet("codex", "/x"); !strings.Contains(s, `args = ["--mcp"]`) {
 		t.Fatalf("%q", s)
+	}
+}
+
+// A value flag given with an empty value was taken for "not given": `manydb --completion ""` started the terminal UI.
+func TestFlagGivenWithEmptyValue(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.String("completion", "", "")
+	fs.String("notebook", "", "")
+	if err := fs.Parse([]string{"--completion", ""}); err != nil {
+		t.Fatal(err)
+	}
+	if !flagGiven(fs, "completion") || flagGiven(fs, "notebook") {
+		t.Fatalf("completion given: %v, notebook given: %v", flagGiven(fs, "completion"), flagGiven(fs, "notebook"))
+	}
+	if err := runNotebook(config.Config{}, nil, "", "x", ""); err == nil || !strings.Contains(err.Error(), "needs the SQL file") {
+		t.Fatalf("%v", err)
 	}
 }
 

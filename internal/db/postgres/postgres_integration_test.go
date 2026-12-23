@@ -15,16 +15,20 @@ import (
 	"manydb/internal/db"
 )
 
+// testURL is the server the integration tests use: the compose one unless MANYDB_TEST_URL_POSTGRES names another.
+func testURL() string {
+	if url := os.Getenv("MANYDB_TEST_URL_POSTGRES"); url != "" {
+		return url
+	}
+	return "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+}
+
 func openTest(t *testing.T, bootstrap ...string) db.Session {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	url := os.Getenv("MANYDB_TEST_URL_POSTGRES")
-	if url == "" {
-		url = "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
-	}
-	c, err := config.ParseURL(url)
+	c, err := config.ParseURL(testURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +545,7 @@ func TestIntegrationBootstrap(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	c, _ := config.ParseURL("postgresql://manydb:manydb@127.0.0.1:55432/manydb")
+	c, _ := config.ParseURL(testURL())
 	c.Bootstrap = []string{"SET search_path TO app"}
 	d, _ := db.Lookup("postgres")
 	s, err := d.Open(context.Background(), c, nil)

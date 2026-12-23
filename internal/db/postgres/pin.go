@@ -152,6 +152,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	s.c.moved = s.c.moved || db.MovesNames("postgres", stmt)
 	if trim > 0 && len(res.Rows) > trim {
 		res.Rows, res.Truncated = res.Rows[:trim], true
+		res.Affected = int64(trim) // the tag counted the wrapped statement, which asked for one row more
 	}
 	res.Duration = time.Since(start)
 	return res, nil
