@@ -213,11 +213,34 @@ func coerceTyped(s, typ string) (v any, ok bool, err error) {
 
 // parseJSONValue reads s as one extended JSON value (number, bool, null, object, array...).
 func parseJSONValue(s string) (any, bool) {
-	var w bson.D
-	if err := bson.UnmarshalExtJSON([]byte(`{"v":`+s+`}`), false, &w); err != nil || len(w) != 1 {
-		return nil, false
+	v, err := readJSONValue(s)
+	return v, err == nil
+}
+
+func readJSONValue(s string) (any, error) {
+	var syntax json.RawMessage // the driver's parser stops at the closing bracket and says nothing about what follows it
+	if err := json.Unmarshal([]byte(s), &syntax); err != nil {
+		return nil, err
 	}
-	return w[0].Value, true
+	var w bson.D
+	if err := bson.UnmarshalExtJSON([]byte(`{"v":`+s+`}`), false, &w); err != nil {
+		return nil, err
+	}
+	return w[0].Value, nil
+}
+
+// checkDocText refuses the edited text of a field that holds a document, a list or another value the grid shows as JSON when
+// it is not JSON any more: it would take the place of the document as a string.
+func checkDocText(old, val any, field string) error {
+	text, ok := val.(string)
+	shown, _ := cell(old).(string)
+	if _, isText := old.(string); !ok || isText || !strings.HasPrefix(shown, "{") && !strings.HasPrefix(shown, "[") {
+		return nil
+	}
+	if _, err := readJSONValue(text); err != nil {
+		return fmt.Errorf("field %s: not valid JSON: %w (a text in its place has to be in double quotes)", field, err)
+	}
+	return nil
 }
 
 // coerceSet turns a GUI edit value into the BSON value to store, guided by the field's cached type.

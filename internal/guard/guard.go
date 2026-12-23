@@ -220,6 +220,12 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 		} else if !known && dialect != "redis" {
 			maskSources(s.rules, res, lexer, stmt)
 		}
+		if res != nil {
+			for _, m := range res.More { // of any table
+				maskResult(s.rules, m, "", "", false, false)
+				maskSources(s.rules, m, lexer, stmt)
+			}
+		}
 	}
 }
 
@@ -240,6 +246,9 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 		n = res.Affected
 		if res.HasRows {
 			n = int64(len(res.Rows))
+		}
+		for _, m := range res.More {
+			n += int64(len(m.Rows))
 		}
 	}
 	if aerr := s.audit("exec", stmt, start, n, err); aerr != nil && err == nil && !write {

@@ -124,6 +124,15 @@ func TestConsole(t *testing.T) {
 	}
 }
 
+// #404: the mark hid the "-- name:" line and stayed in the text.
+func TestImportSQLFileWithAByteOrderMark(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "bom.sql")
+	os.WriteFile(p, []byte("\xef\xbb\xbf-- name: Nice\nselect 2"), 0o600)
+	if q, err := ImportSQLFile(p); err != nil || q.Name != "Nice" || q.SQL != "select 2" {
+		t.Fatalf("%+v %v", q, err)
+	}
+}
+
 // #403: letters that are not UTF-8 are not replaced behind the user's back.
 func TestImportSQLFileRefusesOtherEncodings(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "latin1.sql")

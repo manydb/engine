@@ -178,7 +178,7 @@ type onceConnector struct {
 
 func (o *onceConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if o.n.Add(1) > 1 {
-		return nil, errors.New("the pinned connection was lost (its transaction is gone); close and pin again")
+		return nil, db.ErrPinGone
 	}
 	return o.Connector.Connect(ctx)
 }
@@ -691,10 +691,28 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	res, err := s.run(ctx, q, args, limit)
 	if s.pinned {
 		s.mu.Lock()
-		s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		if !s.gone() {
+			s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		}
 		s.mu.Unlock()
+		err = s.lost(err, q)
 	}
 	return res, err
+}
+
+// gone: the pool of a pinned session has no connection any more, and opens no second one (onceConnector).
+func (s *session) gone() bool { return s.pool.Stats().OpenConnections == 0 }
+
+// lost ends the transaction of a pinned session whose connection broke, and completes err with that. stmt is what it broke on.
+func (s *session) lost(err error, stmt string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.gone() {
+		return err
+	}
+	open := s.tx.Open && !db.CommitsItself("mysql", stmt) // such a one may have saved the transaction first
+	s.tx = db.TxTrack{}
+	return db.PinLost(err, open)
 }
 
 // ranDDL: a statement that commits by itself does so before it is looked at, so also when it then fails, but not when
@@ -724,6 +742,9 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	qctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errEnough)
 	rows, err := c.QueryContext(qctx, q, args...)
+	if errors.Is(err, driver.ErrBadConn) { // found broken before anything was sent: also a COMMIT did not happen
+		return nil, fmt.Errorf("query: %w", err)
+	}
 	if err != nil {
 		return nil, db.StatementError("mysql", q, fmt.Errorf("query: %w", err), answered)
 	}
@@ -745,7 +766,7 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
 	if err == nil && !db.IsReadOnly(s.Caps().Lexer(), q) {
-		if err := sqlbase.Drain(rows); err != nil {
+		if err := sqlbase.ReadMore(rows, res, limit, normalize); err != nil {
 			return nil, fmt.Errorf("query: %w", err)
 		}
 		return res, nil
@@ -868,6 +889,9 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 	for _, c := range cols {
 		if searchable(c.Type) {
 			names = append(names, c.Name)
+		}
+		if c.JSONText {
+			c.Type = "longtext"
 		}
 		types = append(types, c.Name, c.Type)
 	}
