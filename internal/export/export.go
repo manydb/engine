@@ -755,6 +755,11 @@ func (e *sqlEnc) lit(v any, typ string) string {
 				return x
 			}
 		}
+		if e.d.Name == "duckdb" {
+			if x, ok := db.DuckDBNested(typ, x); ok {
+				return string(x)
+			}
+		}
 		if e.d.Name == "cql" {
 			return cqlText(typ, e.d.Literal(x), x)
 		}

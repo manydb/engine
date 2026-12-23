@@ -420,6 +420,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 							w = "an unclassifiable statement"
 						}
 						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, w)
+					} else if buried := db.BuriedDDL(lexer, st.Text); write && scope == "read-write" && buried != "" {
+						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, buried)
 					}
 					if !write && !ro {
 						return nil, fmt.Errorf("not a read-only statement; use execute_query")
@@ -470,8 +472,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		}
 	}
-	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit: truncated is then true."), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit: truncated is then true. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large."), exec("execute_read_query", false))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
@@ -577,7 +579,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return out, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "run_board", Description: "Run a metrics board's read-only panels on an open connection."},
+	sdk.AddTool(srv, &sdk.Tool{Name: "run_board", Description: "Run a metrics board's read-only panels on an open connection. Rows are cut as in execute_read_query."},
 		func(ctx context.Context, _ *sdk.CallToolRequest, in boardIn) (res, any, error) {
 			return run("run_board", in.Connection, "", func() (any, error) {
 				if !s.Boards {
@@ -624,6 +626,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					defer cancel()
 				}
 				out := []map[string]any{}
+				room := maxAnswer / max(len(bs[i].Panels), 1)
 				for _, p := range bs[i].Panels {
 					if board.SkipKind(p.Kind) {
 						continue
@@ -640,9 +643,13 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					case r.Err != nil:
 						m["error"] = r.Err.Error()
 					case r.Panel.Kind == "number":
-						m["number"] = jsonValue(r.Number)
+						m["number"], _ = sizedValue(r.Number, maxValue)
 					case r.Result != nil:
-						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), jsonRows(r.Result.Rows), r.Result.Truncated
+						rows, notice := sizedRows(r.Result, room)
+						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""
+						if notice != "" {
+							m["notice"] = notice
+						}
 					}
 					out = append(out, m)
 				}

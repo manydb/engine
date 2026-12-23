@@ -97,7 +97,7 @@ func (d Dialect) likeEscape(s string) string {
 // every number is less than any text.
 func (d Dialect) WithColumns(cols []Column) Dialect {
 	switch d.Name {
-	case "mysql", "sqlite", "mssql", "oracle":
+	case "mysql", "sqlite", "mssql", "oracle", "duckdb":
 	default:
 		return d
 	}
