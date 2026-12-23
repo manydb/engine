@@ -363,6 +363,43 @@ func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
 	}
 }
 
+// A server that refuses a sort leaves the rows in the order they were in, and a saved sort it refuses does not lock the table.
+func TestRefusedSortKeepsTheRows(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.fake.noSort = "id"
+	tab := h.a.ws().tab().(*tableTab)
+	saved := func() []db.Sort { return h.a.d.State.Table(tab.stateKey()).Sort }
+	h.pump(tab.sortBy("name"))
+	h.pump(tab.sortBy("id"))
+	h.want("Not sorted by id: cannot sort by id")
+	if len(tab.sort) != 1 || tab.sort[0].Column != "name" || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 1 || saved()[0].Column != "name" {
+		t.Fatalf("sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	tab.sort = []db.Sort{{Column: "id"}}
+	tab.saveState()
+	h.run("close_tab")
+	h.openCustomers()
+	tab = h.a.ws().tab().(*tableTab)
+	h.want("Not sorted by id")
+	if len(tab.sort) != 0 || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 0 {
+		t.Fatalf("opened: sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	// a load that fails without the sort too keeps the sort: it was not the reason
+	tab.sort = []db.Sort{{Column: "name"}}
+	tab.saveState()
+	tab.filters = db.FilterSet{Filters: []db.Filter{{Column: "name", Op: "=", Value: "x", Enabled: true}}}
+	tab.markApplied()
+	h.fake.failRows = errors.New("the server is down")
+	h.pump(tab.load())
+	if tab.err != "the server is down" || len(tab.sort) != 1 || len(saved()) != 1 {
+		t.Fatalf("sort %v, saved %v, error %q", tab.sort, saved(), tab.err)
+	}
+}
+
 func TestFlowFilterEscHidesButKeepsFilter(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()

@@ -267,8 +267,11 @@ func (a *App) listChanged(before, after []config.Connection) tea.Cmd {
 	if chats == nil {
 		chats = store.DefaultChats()
 	}
-	err := store.Kept{State: a.d.State, Hist: a.d.Hist, Chats: chats}.ListChanged(before, after)
+	err := store.Kept{State: a.d.State, Hist: a.d.Hist, Chats: chats, Config: a.cfgPath(), Data: config.DataDir()}.ListChanged(before, after)
 	if from, to := store.Renamed(before, after); to != "" {
+		if a.sched != nil {
+			a.sched.Renamed(from, to)
+		}
 		for _, w := range a.wss {
 			if w.conn.Name == from {
 				w.conn.Name = to
