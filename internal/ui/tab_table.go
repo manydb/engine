@@ -55,6 +55,8 @@ type tableTab struct {
 	offset      int
 	count       db.Count
 	counted     bool
+	unordered   bool // the page shown is db.Result.Unordered
+	unorderTold bool // the user was told what that means
 	noCount     bool // the engine could not count or estimate
 	loading     bool
 	err         string
@@ -504,6 +506,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			return t.load()
 		}
 		t.fill(m.res)
+		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
+			t.unorderTold = true
+			return t.ws.a.say(db.UnorderedNote)
+		}
 	case tableCountMsg:
 		if m.seq == t.seq {
 			t.noCount = m.err != nil
@@ -613,7 +619,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows = len(res.Rows)
+	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
@@ -1475,6 +1481,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 			parts = append(parts, th.Dim.Render("No rows")) // the web footer says the same
 		} else {
 			parts = append(parts, th.Dim.Render("rows ")+th.Bold.Render(fmt.Sprintf("%d–%d", t.offset+1, t.offset+t.loadedRows))+th.Dim.Render(" of ")+total)
+		}
+		if t.unordered {
+			parts = append(parts, th.Warn.Render("no fixed order"))
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))

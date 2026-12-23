@@ -35,6 +35,7 @@ type resultView struct {
 	raw     *db.Result // the rows as the server sent them: export and chart read these
 	chart   bool       // show the chart instead of the grid
 	cursor  db.Cursor  // the result was cut and is still open on the server: load more reads on in it (nil = it re-runs)
+	grown   db.Grown   // puts the later pages below the rows that are there
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
 	msgView bool       // show the message lines (notices, status) instead of the rows
@@ -74,6 +75,7 @@ type queryTab struct {
 	replace  int // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
 	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
+	more     bool              // the re-run in place of result replace is a load more
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
@@ -497,7 +499,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.grow, t.sum = -1, false, nil
+	t.replace, t.more, t.grow, t.sum = -1, false, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
@@ -619,7 +621,7 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
 	t.running = false
-	t.override, t.replace, t.grow = 0, -1, false
+	t.override, t.replace, t.more, t.grow = 0, -1, false, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
 }
@@ -711,7 +713,17 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
-		old := t.res[t.replace]
+		old, more := t.res[t.replace], t.more
+		t.more = false
+		if more && m.err != nil { // the rows that are there stay
+			t.running, t.queue, t.rc, t.override, t.replace = false, nil, t.replace, 0, -1
+			t.cancel()
+			return tea.Batch(t.closeSlowPrompt(), t.ws.a.fail(m.err))
+		}
+		var note tea.Cmd
+		if more && old.raw != nil && !db.StartsWith(rv.raw.Rows, old.raw.Rows) {
+			note = t.ws.a.say(db.ReorderedNotice)
+		}
 		rv.title, rv.pinned, rv.chart, rv.find, rv.msgView = old.title, old.pinned, old.chart, old.find, old.msgView
 		old.closeCursor()
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
@@ -720,7 +732,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
 		t.focusResults = true
-		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt())
+		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt(), note)
 	}
 	t.res = append(t.res, rv)
 	if m.err != nil && t.firstErr < 0 {

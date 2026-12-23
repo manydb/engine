@@ -217,7 +217,7 @@ func (s *session) client() *dynamodb.Client {
 
 func (s *session) Caps() db.Capabilities {
 	return db.Capabilities{Indexes: true, Transactions: true, Document: true, Editor: "sql", Dialect: "partiql",
-		DatabaseNoun: "region", NoSubquery: true, Types: []string{"S", "N", "B"}}
+		DatabaseNoun: "region", Types: []string{"S", "N", "B"}}
 }
 
 func (s *session) ServerInfo() string { return s.info }

@@ -34,7 +34,7 @@ type drv struct{}
 func (drv) Name() string { return config.InfluxDB }
 
 func caps(dialect string) db.Capabilities {
-	return db.Capabilities{Editor: "sql", Dialect: dialect, DatabaseNoun: "database", Explain: "text", NoSubquery: dialect == "influxql",
+	return db.Capabilities{Editor: "sql", Dialect: dialect, DatabaseNoun: "database", Explain: "text",
 		NoEdit: true, NoDesign: true, NoDrop: true, NoDatabases: true, NoBulkUpdate: true, Types: strings.Fields("float integer unsigned string boolean tag")}
 }
 

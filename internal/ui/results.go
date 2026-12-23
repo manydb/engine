@@ -74,7 +74,7 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
-	t.override, t.replace, t.grow = cur*2, t.rc, rv.grid != nil && rv.grid.Editable
+	t.override, t.replace, t.more, t.grow = cur*2, t.rc, true, rv.grid != nil && rv.grid.Editable
 	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
 	return tea.Batch(t.next(), t.timeoutTick())
 }
@@ -126,7 +126,7 @@ func (t *queryTab) pageDone(m pageDoneMsg) tea.Cmd {
 		m.drop()
 		return tea.Batch(done, t.ws.a.fail(m.err))
 	}
-	rv.append(db.NewRows(rv.raw.Rows, r.Rows, rv.key(), false), r)
+	rv.append(r, false)
 	if r.Truncated { // else it closed itself after the last row
 		rv.cursor = m.cursor
 	}
@@ -141,7 +141,7 @@ func (t *queryTab) regrown(m queryDoneMsg) tea.Cmd {
 	rv, done := t.res[t.replace], t.closeSlowPrompt()
 	limit := t.override
 	t.cancel()
-	t.running, t.queue, t.rc, t.override, t.replace, t.grow = false, nil, t.replace, 0, -1, false
+	t.running, t.queue, t.rc, t.override, t.replace, t.more, t.grow = false, nil, t.replace, 0, -1, false, false
 	err := m.err
 	if err == nil && !slices.EqualFunc(m.res.Columns, rv.raw.Columns, func(a, b db.ResultColumn) bool { return a.Name == b.Name }) {
 		err = errors.New("the columns of the table changed; run the statement again")
@@ -151,13 +151,15 @@ func (t *queryTab) regrown(m queryDoneMsg) tea.Cmd {
 		return tea.Batch(done, t.ws.a.fail(err))
 	}
 	m.res.Duration = m.took
-	rv.append(db.NewRows(rv.raw.Rows, m.res.Rows, rv.key(), true), m.res)
+	rv.append(m.res, true)
 	rv.limit, rv.cursor = limit, m.cursor
 	return done
 }
 
-// append puts rows, what is new in the later read r, below the result.
-func (rv *resultView) append(rows [][]any, r *db.Result) {
+// append puts what is new in the later read r (rerun: the statement from row 1 again) below the result.
+func (rv *resultView) append(r *db.Result, rerun bool) {
+	var rows [][]any
+	rows, rv.grown = rv.grown.NewRows(rv.raw.Rows, r.Rows, rv.key(), rerun)
 	docs := db.NewDocs(r, rows)
 	rv.grid.Append(rows, docs...)
 	rv.raw.Docs = append(rv.raw.Docs, docs...)
