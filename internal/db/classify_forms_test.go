@@ -95,7 +95,7 @@ func TestReadOnlyExplain(t *testing.T) {
 // Whatever a CockroachDB session is asked, its own reading never makes a read of what PostgreSQL's calls a write.
 func TestCockroachReadingOnlyAdds(t *testing.T) {
 	for _, s := range []string{`SELECT b'\' INTO t -- '`, "SELECT 1 -- \r INTO t", "DELETE FROM t -- b'\r"} {
-		if len(readings("postgres", s)) != 2 || IsReadOnly("postgres", s) {
+		if len(readings("postgres", s)) < 2 || IsReadOnly("postgres", s) {
 			t.Errorf("%q: %v", s, readings("postgres", s))
 		}
 	}
@@ -165,6 +165,58 @@ func TestSideEffectMySQLComments(t *testing.T) {
 		}
 	}
 	if got := EscapesReadOnly("mysql", "1=1) INTO  OUTFILE '/tmp/x' -- "); got != "into outfile" { // a condition typed in the filter bar
+		t.Errorf("%q", got)
+	}
+}
+
+// Which character ends a line comment differs between the servers, and where it is not known both ways have to be a read.
+func TestReadOnlyLineEnds(t *testing.T) {
+	for _, d := range fuzzDialects {
+		if d == "mongo" || d == "redis" { // JavaScript has its own rules, and Redis has no comments
+			continue
+		}
+		write := "DROP TABLE t"
+		for _, end := range []string{"\r", "\u2028", "\u2029", "\u0085", "\v", "\f"} {
+			for _, s := range []string{
+				"-- " + end + write + " /*\nSELECT 1 */",
+				"SELECT 1 -- a" + end + "; " + write,
+				"-- a" + end + "SELECT 1 -- b\n" + end + "; " + write,
+				"-- " + end + "SELECT ' \n " + write + " -- '",
+			} {
+				ro := true
+				for _, st := range Split(d, s) {
+					ro = ro && IsReadOnly(d, st.Text)
+				}
+				if ro {
+					t.Errorf("%s: %q passes as a read", d, s)
+				}
+			}
+		}
+		for _, s := range []string{"-- a\r\nSELECT 1 -- b\r\n", "-- a\rSELECT 1", "SELECT 'a\rb' -- it's\r\n"} {
+			if d == "influxql" && strings.Contains(s, "'a") { // a string may hold no line end there
+				continue
+			}
+			if !IsReadOnly(d, s) {
+				t.Errorf("%s: %q is no read any more", d, s)
+			}
+		}
+	}
+	for _, c := range [][2]string{{"cql", "// \rTRUNCATE t /*\nSELECT */"}, {"bigquery", "# \rDELETE FROM t WHERE true /*\nSELECT */"}, {"snowflake", "// \rDROP TABLE t /*\nSELECT */"}} {
+		if IsReadOnly(c[0], c[1]) {
+			t.Errorf("%s: %q passes as a read", c[0], c[1])
+		}
+	}
+	for _, d := range []string{"cql", "bigquery"} {
+		if got := Split(d, "SELECT 1 -- a\r; SELECT 2"); len(got) != 2 {
+			t.Errorf("%s: %+v", d, got)
+		}
+	}
+	for _, c := range [][2]string{{"postgres", "SELECT 1 -- \u2028'\n, dblink('x') -- '"}, {"mysql", "SELECT 1 -- \r'\n, sys_exec('x') -- '"}, {"snowflake", "SELECT 1 // it's\n, SYSTEM$ABORT_SESSION(1) -- '"}} {
+		if SideEffect(c[0], c[1]) == "" {
+			t.Errorf("%s: %q: not found", c[0], c[1])
+		}
+	}
+	if got := Bind("SELECT 1 -- a\r, :v", "colon", map[string]string{"v": "7"}, "cql"); got != "SELECT 1 -- a\r, 7" {
 		t.Errorf("%q", got)
 	}
 }
