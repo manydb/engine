@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -464,14 +465,21 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 	row, col := e.cur.row, e.cur.col
 	r := e.runes(row)
 	// motions (extend the selection in visual mode)
-	if to, kind, ok := e.vimMotion("", ch, n, counted); ok {
-		e.vmove(to.row, to.col)
-		if kind == 'l' && ch != "G" && ch != "gg" || ch == "$" {
+	if to, _, ok := e.vimMotion("", ch, n, counted); ok {
+		switch ch {
+		case "j", "k":
+			e.moveRow(to.row, false)
+			if v.vmode != 0 {
+				e.anchor = &v.va
+			}
 			e.vimClamp()
-		}
-		if ch == "j" || ch == "k" {
-			e.cur.col = col
+			e.setGoal(e.goal.x)
+		case "$": // j and k go on along the line ends
+			e.vmove(to.row, to.col)
 			e.vimClamp()
+			e.setGoal(math.MaxInt)
+		default:
+			e.vmove(to.row, to.col)
 		}
 		return true
 	}
@@ -701,6 +709,6 @@ func (e *Editor) ClickAt(x, y int) {
 	if e.vim.on && !e.vim.insert {
 		e.vimClamp()
 	}
-	e.lastKind, e.vim.joined = "", false
+	e.lastKind, e.vim.joined, e.goal.on = "", false, false
 	e.scroll()
 }
