@@ -85,6 +85,38 @@ func TestNoNewDatabaseWhereTheEngineRefuses(t *testing.T) {
 	}
 }
 
+// Redis: "Drop…" empties the open db index, the only one the server can empty, and leaves it open (engine#491).
+func TestDropEmptiesTheOpenDatabaseOnly(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	w := h.a.ws()
+	w.caps.NoNewDB, w.caps.DatabaseNoun = true, "db index"
+	cur := w.sess.CurrentDatabase()
+	h.pump(w.sb.dropDatabase("other"))
+	h.want("only the open db index can be emptied; open other first")
+	if len(h.a.overlays) != 0 {
+		t.Fatal("a db index that cannot be emptied is asked about")
+	}
+	h.pump(w.sb.dropDatabase(cur))
+	h.want("Empty db index " + cur + "?")
+	h.press("enter")
+	h.want("to confirm")
+	if len(h.fake.applied) != 0 {
+		t.Fatalf("sent without the typed name: %+v", h.fake.applied)
+	}
+	h.typeText(cur)
+	h.press("enter")
+	if len(h.fake.applied) != 1 || h.fake.applied[0][0].Text != "-- drop_database "+cur {
+		t.Fatalf("applied: %+v", h.fake.applied)
+	}
+	h.want("db index " + cur + " emptied")
+	h.wantNot("Open database")
+	if len(w.tabs) != 1 {
+		t.Fatalf("%d tabs", len(w.tabs))
+	}
+}
+
 func TestM6NewDatabaseSendsEncodingAndCollation(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -97,6 +129,30 @@ func TestM6NewDatabaseSendsEncodingAndCollation(t *testing.T) {
 	last := h.fake.adminOpts[len(h.fake.adminOpts)-1]
 	if last["encoding"] != "UTF8" || last["collation"] != "C" {
 		t.Fatalf("opts %v", last)
+	}
+}
+
+// MongoDB has no empty database: the form asks for the first collection, and only there (engine#490).
+func TestNewDatabaseAsksForTheFirstCollectionOnMongo(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().sb.newDatabase()
+	h.wantNot("First collection")
+	h.press("esc")
+	h.a.ws().caps.Dialect = "mongo"
+	h.run("open_database")
+	h.pickLabel("New database")
+	h.wantNot("Encoding")
+	setField(t, h, "name", "fresh")
+	h.press("enter")
+	h.want("name one") // the form stays open with what was typed
+	if n := len(h.fake.adminOpts); n != 0 {
+		t.Fatalf("planned without a collection: %v", h.fake.adminOpts)
+	}
+	setField(t, h, "collection", " first ")
+	h.press("enter")
+	if n := len(h.fake.adminOpts); n != 1 || h.fake.adminOpts[0]["collection"] != "first" {
+		t.Fatalf("opts %v", h.fake.adminOpts)
 	}
 }
 
