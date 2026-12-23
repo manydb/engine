@@ -707,8 +707,8 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	left := ""
-	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && (db.MovesNames(d, m.stmt.Text) || db.SwitchesDatabase(d, m.stmt.Text)) {
-		left, t.queue = db.NotRun(len(t.queue)), nil
+	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && db.HaltsRun(d, m.stmt.Text) {
+		left, t.queue = db.NotRun(d, m.stmt.Text, len(t.queue)), nil
 	}
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m, left)
@@ -1391,14 +1391,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if r.isErr { // the mark keeps the tab's background; on an idle tab it also takes the error color
 			mark := st.Render(" ✗")
 			if i != t.rc {
-				mark = th.Err.Inherit(st).Render(" ✗")
+				mark = th.on(st, th.Err).Render(" ✗")
 			}
 			label = mark + label
 		}
 		if r.pinned {
 			mark := st.Render(" ◆")
 			if i != t.rc {
-				mark = th.Warn.Inherit(st).Render(" ◆")
+				mark = th.on(st, th.Warn).Render(" ◆")
 			}
 			label = mark + label
 		}

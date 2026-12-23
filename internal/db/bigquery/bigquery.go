@@ -44,7 +44,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
-		return !strings.HasPrefix(t, "BYTES") && !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "GEOGRAPHY"
+		return !strings.HasPrefix(t, "BYTES") && !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "GEOGRAPHY" && t != "JSON"
 	},
 	DDLRules: sqlbase.DDLRules{
 		NoIndexes:        true,
@@ -389,12 +389,38 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		if nc.Key, err = conv(c.Key); err != nil {
 			return nil, err
 		}
-		if nc.Set, err = conv(c.Set); err != nil {
+		set := c.Set
+		if c.Kind == db.Insert { // an import or a new row: a list or a record comes as its JSON text
+			if set, err = nestedValues(c.Set, types); err != nil {
+				return nil, err
+			}
+		}
+		if nc.Set, err = conv(set); err != nil {
 			return nil, err
 		}
 		typedChanges[i] = nc
 	}
 	return db.PlanSQL(dialect, typedChanges)
+}
+
+// nestedValues spells the ARRAY, STRUCT and JSON values of a new row out in the statement: the parameter of a list or a
+// record would need its type described field by field, and the emulator stores a JSON parameter as a string.
+func nestedValues(in []db.KeyVal, types map[string]string) ([]db.KeyVal, error) {
+	out := make([]db.KeyVal, len(in))
+	for i, kv := range in {
+		out[i] = kv
+		if t := strings.ToUpper(types[kv.Col]); !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "JSON" {
+			continue
+		}
+		lit, ok, err := db.BigQueryLiteral(types[kv.Col], kv.Val)
+		if err != nil {
+			return nil, fmt.Errorf("column %s: %w", kv.Col, err)
+		}
+		if ok {
+			out[i].Val = db.Expr(lit)
+		}
+	}
+	return out, nil
 }
 
 // typedValue converts text typed into a cell to the column's type.
