@@ -419,7 +419,15 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 			if strings.HasPrefix(n, ".ds-") {
 				return "", fmt.Errorf("%s is a data stream: its definition is its index template (GET /_index_template)", ref.Name)
 			}
-			acts = append(acts, obj{"add": map[string]string{"index": n, "alias": ref.Name}})
+			var aliases map[string]map[string]json.RawMessage
+			if err := json.Unmarshal(all[n].Aliases, &aliases); err != nil {
+				return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+			}
+			add := obj{"index": n, "alias": ref.Name} // and its filter, routing and flags: added again without them, it loses them
+			for k, v := range aliases[ref.Name] {
+				add[k] = v
+			}
+			acts = append(acts, obj{"add": add})
 		}
 		return "POST /_aliases\n" + pretty(obj{"actions": acts}), nil
 	}

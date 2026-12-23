@@ -100,14 +100,12 @@ func (s *Server) saveNew(folder, name string, kw []string, sql string, overwrite
 		return s.o.Queries.Save(folder, name, kw, sql)
 	}
 	q, err := s.o.Queries.SaveIfAbsent(folder, name, kw, sql)
-	if errors.Is(err, store.ErrExists) {
-		return nil, &apiErr{Code: http.StatusConflict, Msg: "a saved query with this name already exists", Extra: map[string]any{"exists": true}}
-	}
-	return q, err
+	return q, queryExists(err)
 }
 
 func (s *Server) updateQuery(r *http.Request) (any, error) {
-	var req struct{ SQL *string } // a pointer: a missing field is not the empty query
+	// pointers: a missing field is not the empty query. Was is the text the page read or saved last.
+	var req struct{ SQL, Was *string }
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
@@ -129,7 +127,15 @@ func (s *Server) updateQuery(r *http.Request) (any, error) {
 			return nil, &apiErr{Code: http.StatusConflict, Msg: "this saved query changed elsewhere; reload it before saving"}
 		}
 	}
-	if err := s.o.Queries.Update(p, *req.SQL); err != nil {
+	if req.Was != nil {
+		err = s.o.Queries.UpdateFrom(p, *req.Was, *req.SQL)
+	} else {
+		err = s.o.Queries.Update(p, *req.SQL)
+	}
+	if errors.Is(err, store.ErrChanged) {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: err.Error(), Extra: map[string]any{"changed": true}}
+	}
+	if err != nil {
 		return nil, err
 	}
 	if w := rw(r); w != nil {
@@ -265,15 +271,15 @@ func (s *Server) touch(r *http.Request) (any, error) {
 	return nil, s.o.State.Touch(req.Conn, req.Item)
 }
 
-// renameQuery moves a saved query to a new path. store.Queries has no Rename, so (like the TUI) it saves the
-// new file and deletes the old one; an existing target is a 409.
-// shortcut: not atomic, a crash between the two steps leaves both files; add Queries.Rename.
+// renameQuery renames a saved query ({from, name}: the folder stays, as in the terminal) or moves its file ({from, to}: with
+// the same file name in another folder the query keeps its name, with another one it is named after it). A name that
+// another query has is a 409.
 func (s *Server) renameQuery(r *http.Request) (any, error) {
-	var req struct{ From, To string }
+	var req struct{ From, To, Name string }
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	if !strings.HasSuffix(req.From, ".sql") || !strings.HasSuffix(req.To, ".sql") {
+	if !strings.HasSuffix(req.From, ".sql") || req.Name == "" && !strings.HasSuffix(req.To, ".sql") {
 		return nil, bad("from and to must be saved query files (.sql)")
 	}
 	s.queryMu.Lock()
@@ -285,26 +291,32 @@ func (s *Server) renameQuery(r *http.Request) (any, error) {
 	if q.Shared {
 		return nil, bad("shared queries are read-only")
 	}
-	to := strings.TrimPrefix(strings.ReplaceAll(req.To, "\\", "/"), "/")
-	if to == req.From { // unchanged: not a conflict with itself
-		return q, nil
-	}
-	folder, base := "", to
-	if i := strings.LastIndex(to, "/"); i >= 0 {
-		folder, base = to[:i], to[i+1:]
-	}
-	nq, err := s.saveNew(folder, strings.TrimSuffix(base, ".sql"), q.Keywords, q.SQL, false)
-	if err != nil {
-		return nil, err
-	}
-	if saved, ok := nq.(store.Query); ok && saved.Path == req.From {
-		return nq, nil // same file name after sanitizing: nothing to delete
-	}
-	if err := s.o.Queries.Delete(req.From); err != nil {
-		if saved, ok := nq.(store.Query); ok { // the old file stays: take the new copy back, so a retry does not hit "exists"
-			s.o.Queries.Delete(saved.Path)
+	folder, name := q.Folder, req.Name
+	if name == "" {
+		to := strings.TrimPrefix(strings.ReplaceAll(req.To, "\\", "/"), "/")
+		if to == req.From { // unchanged: not a conflict with itself
+			return q, nil
 		}
-		return nil, err
+		base := path.Base(to)
+		folder, name = strings.TrimSuffix(strings.TrimSuffix(to, base), "/"), strings.TrimSuffix(base, ".sql")
+		if base == path.Base(req.From) {
+			if err := s.o.Queries.Move(req.From, folder); err != nil {
+				return nil, queryExists(err)
+			}
+			return s.o.Queries.Read(path.Join(folder, base))
+		}
 	}
-	return nq, nil
+	q, err = s.o.Queries.Rename(req.From, folder, name)
+	if err != nil {
+		return nil, queryExists(err)
+	}
+	return q, nil
+}
+
+// queryExists makes a 409 {exists:true} of store.ErrExists; another error stays as it is.
+func queryExists(err error) error {
+	if errors.Is(err, store.ErrExists) {
+		return &apiErr{Code: http.StatusConflict, Msg: "a saved query with this name already exists", Extra: map[string]any{"exists": true}}
+	}
+	return err
 }
