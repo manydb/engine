@@ -116,6 +116,10 @@ func (m *Migration) Text(down bool) string {
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}
+	if has(steps, func(s Step) bool { return strings.HasPrefix(s.Text, `INSERT INTO "`+db.CopyPrefix) }) {
+		line("SQLite cannot make every change in place: a table is copied, dropped and renamed. Run the script")
+		line("in one transaction, with a tool that stops at the first error (sqlite3 -bail): after a failed copy the DROP TABLE must not run.")
+	}
 	for _, s := range steps {
 		sb.WriteString("\n")
 		for _, k := range s.Marks {

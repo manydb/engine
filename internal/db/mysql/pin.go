@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,7 +120,17 @@ func (s pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, e
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
-	return s.session.Exec(ctx, stmt, limit)
+	res, err := s.session.Exec(ctx, stmt, limit)
+	if db.ChangesObjects("mysql", stmt) {
+		s.forgetCols()
+	}
+	return res, err
+}
+
+func (s pinned) forgetCols() {
+	s.mu.Lock()
+	s.cols = map[string][]string{}
+	s.mu.Unlock()
 }
 
 // ExecCursor never leaves a result open: the connection holds the user's transaction and serves the next statement.
@@ -127,6 +138,9 @@ func (s pinned) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Res
 	res, err := s.Exec(ctx, stmt, limit)
 	return res, nil, err
 }
+
+// Atomic is db.AtomicSession, see Apply.
+func (s pinned) Atomic([]db.Statement) bool { return false }
 
 // Apply runs the statements on the pinned connection as they are.
 // shortcut: no BEGIN of its own (it would implicitly commit the user's open transaction), so a failure
@@ -149,11 +163,13 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			if i > 0 && errors.Is(err, db.ErrRowGone) {
 				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
 			}
-			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			return s.lost(fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err), st.Text)
 		}
 	}
-	s.mu.Lock()
-	s.cols = map[string][]string{}
-	s.mu.Unlock()
+	// An open transaction keeps others from changing the tables it wrote to, so the next batch of an import need not ask
+	// for their columns again.
+	if !s.InTx() || slices.ContainsFunc(stmts, func(st db.Statement) bool { return db.ChangesObjects("mysql", st.Text) }) {
+		s.forgetCols()
+	}
 	return nil
 }

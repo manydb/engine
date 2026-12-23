@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,11 @@ type PinBackend interface {
 	Pin(ctx context.Context) (Backend, error)
 }
 
+// StreamBackend is a Backend that is no database/sql pool and can still read a whole result bit by bit (see db.RowStreamer).
+type StreamBackend interface {
+	Stream(ctx context.Context, text string, args []any, each func(*db.Result) error) error
+}
+
 // Engine describes one SQL engine. Catalog functions that an engine does not have stay nil.
 type Engine struct {
 	Label   string // "SQLite", used in messages
@@ -51,6 +57,10 @@ type Engine struct {
 	Triggers    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Trigger, error)
 	ForeignKeys func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.ForeignKey, error)
 	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
+	// Source is db.TableDef.Source; PlanTable plans a change between two tables that have one, handled false falls through to
+	// the generic planner.
+	Source    func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
@@ -256,6 +266,13 @@ func (s *Session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 		return nil, nil
 	}
 	return s.E.Indexes(ctx, s, s.Full(ref))
+}
+
+func (s *Session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
+	if s.E.Source == nil {
+		return nil, nil
+	}
+	return s.E.Source(ctx, s, s.Full(ref))
 }
 
 func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
@@ -704,6 +721,11 @@ func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return db.PlanSQL(s.E.Dialect, changes)
 }
 
+// Atomic is db.AtomicSession: one transaction, unless the engine has none or one of the statements commits by itself.
+func (s *Session) Atomic(stmts []db.Statement) bool {
+	return s.E.Caps.Transactions && (s.E.Autocommit == nil || !slices.ContainsFunc(stmts, func(st db.Statement) bool { return s.E.Autocommit(st.Text) }))
+}
+
 func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.Conn.ReadOnly {
 		for _, st := range stmts {
@@ -714,14 +736,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	defer s.Forget()
 	db.YieldCursors(db.CursorServer(s.Conn))
-	atomic := s.E.Caps.Transactions
-	if atomic && s.E.Autocommit != nil {
-		for _, st := range stmts {
-			if s.E.Autocommit(st.Text) {
-				atomic = false
-			}
-		}
-	}
+	atomic := s.Atomic(stmts)
 	clean := make([]db.Statement, len(stmts))
 	for i, st := range stmts {
 		clean[i] = st
@@ -741,7 +756,11 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 		shown = stmts[ran].Shown()
 	}
 	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
-		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		if !atomic && s.E.Caps.Transactions && ok && sb.script == nil && sb.Opts.Answered != nil && sb.Opts.Answered(err) { // the server refused the first one
+			return db.NothingSaved(failed)
+		}
+		return failed
 	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
 		ran+1, shown, err, ran, len(stmts), s.E.Label)

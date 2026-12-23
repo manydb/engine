@@ -2,6 +2,7 @@ package export
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,5 +127,52 @@ func TestXLSXAbortRemovesItsTempFile(t *testing.T) {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			t.Errorf("temp file left behind: %s", p)
 		}
+	}
+}
+
+// Drivers hand NUMERIC and DECIMAL over as text. Excel gets a number as long as it keeps every digit (15), else the text.
+func TestXLSXDecimals(t *testing.T) {
+	col := func(n, typ string) db.ResultColumn { return db.ResultColumn{Name: n, Type: typ} }
+	r := &db.Result{HasRows: true, Columns: []db.ResultColumn{col("total", "NUMERIC(20,2)"), col("code", "TEXT")}}
+	cells := []struct {
+		in, raw, shown string
+		number         bool
+	}{
+		{"11.11", "11.11", "11.11", true}, {"20.00", "20", "20.00", true}, {"-0.10", "-0.1", "-0.10", true}, {"0", "0", "0", true}, {".5", "0.5", "0.5", true},
+		{"9999999999999.99", "9999999999999.99", "9999999999999.99", true}, {"0.000000000000000001", "0.000000000000000001", "0.000000000000000001", true},
+		{"-12345678901234.56", "-12345678901234.56", "-12345678901234.56", false}, {"9007199254740993", "9007199254740993", "9007199254740993", false},
+		{"123456789012345678901234567890.1234567890", "123456789012345678901234567890.1234567890", "123456789012345678901234567890.1234567890", false},
+		{"007", "007", "007", false}, {"NaN", "NaN", "NaN", false}, {"1e5", "1e5", "1e5", false}, {"$1,234.50", "$1,234.50", "$1,234.50", false},
+	}
+	for _, c := range cells {
+		r.Rows = append(r.Rows, []any{c.in, c.in})
+	}
+	r.Rows = append(r.Rows, []any{nil, nil})
+	var b bytes.Buffer
+	if err := Write(&b, r, Options{Format: "xlsx", Table: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := excelize.OpenReader(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	text := func(cell string) bool {
+		typ, _ := f.GetCellType("t", cell)
+		return typ == excelize.CellTypeInlineString || typ == excelize.CellTypeSharedString
+	}
+	for i, c := range cells {
+		at := fmt.Sprintf("A%d", i+2)
+		raw, _ := f.GetCellValue("t", at, excelize.Options{RawCellValue: true})
+		shown, _ := f.GetCellValue("t", at)
+		if raw != c.raw || shown != c.shown || text(at) == c.number {
+			t.Errorf("%s: raw %q, shown %q, text %v", c.in, raw, shown, text(at))
+		}
+		if !text(fmt.Sprintf("B%d", i+2)) {
+			t.Errorf("%s in a text column became a number", c.in)
+		}
+	}
+	if v, _ := f.GetCellValue("t", fmt.Sprintf("A%d", len(cells)+2)); v != "" {
+		t.Errorf("NULL: %q", v)
 	}
 }

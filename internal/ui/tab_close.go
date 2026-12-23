@@ -3,6 +3,9 @@
 package ui
 
 import (
+	"cmp"
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -78,14 +81,96 @@ func (t *queryTab) fileEditor() *Editor {
 }
 
 // writeBack saves the file's editor (not the focused scratch pane) to the file the tab came from.
-func (t *queryTab) writeBack(done func(error) tea.Cmd) tea.Cmd {
-	path, text := t.file, t.fileEditor().Text()
-	return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+func (t *queryTab) writeBack(force bool, done func(error) tea.Cmd) tea.Cmd {
+	return t.writeFrom(t.fileEditor(), force, done)
+}
+
+var errFileChanged = errors.New("it changed on disk since it was opened")
+
+// writeFrom saves ed to the file the tab came from. When the file no longer holds what was read or written last, it
+// asks first, unless force is set; done runs once it is written or could not be.
+func (t *queryTab) writeFrom(ed *Editor, force bool, done func(error) tea.Cmd) tea.Cmd {
+	path, text := t.file, ed.Text()
+	return t.ws.a.offWrite(path, path, func() error {
+		was := *t.fileRaw.Load() // here, not before: a save of the same file may just have ended
+		out := likeFile(was, text)
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && !force {
+			now, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if string(now) != was && string(now) != out {
+				return errFileChanged
+			}
+		}
+		err := writeFile(path, out)
 		if err == nil {
-			t.fileText = text
+			t.fileRaw.Store(&out)
+		}
+		return err
+	}, func(err error) tea.Cmd {
+		if errors.Is(err, errFileChanged) {
+			t.ws.a.push(&confirmDlg{title: filepath.Base(path) + " changed on disk since it was opened. Overwrite it?",
+				lines: []string{"Another program wrote " + path + ". Overwriting it replaces that text with the text of this tab."},
+				yes:   "Overwrite", danger: true, onYes: func() tea.Cmd { return t.writeFrom(ed, true, done) }})
+			return nil
+		}
+		if err == nil {
+			t.fileText, t.fileEd = text, ed
 		}
 		return done(err)
 	})
+}
+
+// likeFile is text, which has \n line ends, with the byte order mark and the line ends of raw, the file it was read from. The unchanged lines
+// at the start and at the end keep the ones they have, the lines between get the one raw uses most.
+func likeFile(raw, text string) string {
+	if rest, ok := strings.CutPrefix(raw, db.BOM); ok {
+		return db.BOM + likeFile(rest, text)
+	}
+	if !strings.Contains(raw, "\r") {
+		return text
+	}
+	var lines, ends []string
+	seen, usual := map[string]int{}, ""
+	for rest := raw; ; {
+		i := strings.IndexAny(rest, "\r\n")
+		if i < 0 {
+			lines, ends = append(lines, rest), append(ends, "")
+			break
+		}
+		end := rest[i : i+1]
+		if strings.HasPrefix(rest[i:], "\r\n") {
+			end = "\r\n"
+		}
+		lines, ends, rest = append(lines, rest[:i]), append(ends, end), rest[i+len(end):]
+		if seen[end]++; seen[end] > seen[usual] {
+			usual = end
+		}
+	}
+	now := strings.Split(text, "\n")
+	short, head, tail := min(len(lines), len(now)), 0, 0
+	for head < short && lines[head] == now[head] {
+		head++
+	}
+	for tail < short-head && lines[len(lines)-1-tail] == now[len(now)-1-tail] {
+		tail++
+	}
+	var b strings.Builder
+	for i, l := range now {
+		b.WriteString(l)
+		if i == len(now)-1 {
+			break
+		}
+		end := ""
+		if i < head {
+			end = ends[i]
+		} else if i >= len(now)-tail {
+			end = ends[len(lines)-len(now)+i]
+		}
+		b.WriteString(cmp.Or(end, usual))
+	}
+	return b.String()
 }
 
 // askClose asks before a tab with something to lose closes: a modified file offers to save, an open transaction
@@ -183,7 +268,7 @@ func (t *queryTab) askSave(then func() tea.Cmd) {
 		onPick: func(it pickItem, _ bool) tea.Cmd {
 			switch it.Value.(string) {
 			case "save":
-				return t.writeBack(func(err error) tea.Cmd {
+				return t.writeBack(false, func(err error) tea.Cmd {
 					switch {
 					case err != nil:
 						return t.ws.a.fail(err)

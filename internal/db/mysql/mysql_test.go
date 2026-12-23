@@ -388,7 +388,7 @@ func TestMariaDBSequencesAndVersionedTables(t *testing.T) {
 }
 
 func TestIsDDL(t *testing.T) {
-	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true,
+	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true, "GRANT SELECT ON *.* TO `a`@`%`": true, "REVOKE ALL PRIVILEGES ON *.* FROM `a`@`%`": true,
 		"SET STATEMENT system_versioning_alter_history=KEEP FOR ALTER TABLE t ADD COLUMN a INT": true, "set statement a=1 for update t set a=2": false,
 		"SET STATEMENT a=1": false, "SET @a = 1": false,
 		"INSERT INTO t VALUES (1)": false, "UPDATE t SET a = 1": false, "": false} {
@@ -427,6 +427,22 @@ func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing %q", err, want)
 		}
+	}
+}
+
+func TestDDLFailureOfTheFirstStatement(t *testing.T) {
+	refused := &gomysql.MySQLError{Number: 1146, Message: "no table"}
+	for text, partial := range map[string]bool{"ALTER TABLE t ADD c int": false, "DROP TABLE t": false, "DROP TABLE t, u": true, "DROP DATABASE d": true} {
+		stmts := []db.Statement{{Text: text}, {Text: "ALTER TABLE t ADD d int"}}
+		if got := db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 0, 2, text, refused)); got != partial {
+			t.Errorf("%s: %v", text, got)
+		}
+		if !db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 1, 2, stmts[1].Text, refused)) {
+			t.Error("the first statement stays")
+		}
+	}
+	if data := []db.Statement{{Text: "UPDATE t SET a = 1"}}; !db.Atomic(&session{}, data) || db.Atomic(pinned{&session{}}, data) {
+		t.Error("data changes run in one transaction, except on a pinned connection")
 	}
 }
 

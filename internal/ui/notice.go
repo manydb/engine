@@ -31,9 +31,9 @@ func (a *App) toastLook(base lipgloss.Style) (mark string, st lipgloss.Style) {
 	mark, st = "•", base.Foreground(lipgloss.Color(a.th.pal["status_fg"]))
 	switch {
 	case a.toastErr:
-		mark, st = "✗", base.Foreground(lipgloss.Color(a.th.pal["error"])).Bold(true)
+		mark, st = "✗", a.th.on(base, a.th.Err).Bold(true)
 	case a.toastDone:
-		mark, st = "✓", base.Foreground(lipgloss.Color(a.th.pal["ok"]))
+		mark, st = "✓", a.th.on(base, a.th.OK)
 	}
 	return mark, st
 }

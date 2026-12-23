@@ -12,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"manydb/internal/share"
 )
 
@@ -118,13 +120,26 @@ func SortQueries(qs []Query, by string) {
 	})
 }
 
+// SQLText is the text of the .sql file at path, whose bytes are b, without a byte order mark. A file that is not UTF-8 is an error: every other
+// letter in it would be replaced, on the screen, in what is run and in what is saved.
+func SQLText(path string, b []byte) (string, error) {
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("%s is not UTF-8 text: convert it to UTF-8 to open it", filepath.Base(path))
+	}
+	return strings.TrimPrefix(string(b), db.BOM), nil
+}
+
 // ImportSQLFile reads a .sql file as a query: its `-- name:` header, else the file name. Save it to keep it.
 func ImportSQLFile(path string) (Query, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return Query{}, err
 	}
-	q := parse(filepath.Base(path), string(b))
+	text, err := SQLText(path, b)
+	if err != nil {
+		return Query{}, err
+	}
+	q := parse(filepath.Base(path), text)
 	q.Path = "" // not in a store yet
 	return q, nil
 }
@@ -143,7 +158,7 @@ func parse(path, raw string) Query {
 		q.Folder = ""
 	}
 	q.Name = strings.TrimSuffix(filepath.Base(path), ".sql")
-	rest := raw
+	rest := strings.TrimPrefix(raw, db.BOM)
 	for {
 		line, after, found := strings.Cut(rest, "\n")
 		l := strings.TrimSpace(line)

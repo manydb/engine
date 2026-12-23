@@ -376,35 +376,45 @@ func (s *session) ref(r db.ObjRef) db.ObjRef {
 	return r
 }
 
-// filterCols returns the column names Any-column filters expand to (cached per table).
-func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, error) {
-	hasAny := false
+// filterCols returns the column names Any-column filters expand to, and the dialect that knows the types of the JSON
+// columns (both cached per table).
+func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.Dialect, error) {
+	hasAny, named := false, false
 	for _, f := range q.Filters.Active() {
 		hasAny = hasAny || f.Column == db.AnyColumn
+		named = named || f.Column != db.AnyColumn && f.Column != db.RawColumn && db.ComparesValues(f.Op)
 	}
-	if !hasAny {
-		return nil, nil
+	if !hasAny && !named {
+		return nil, db.PG, nil
 	}
 	key := q.Schema + "." + q.Name
 	s.colMu.Lock()
 	cols, ok := s.cols[key]
+	types := s.cols["types\x00"+key]
 	s.colMu.Unlock()
-	if ok {
-		return cols, nil
-	}
-	cs, err := s.columns(ctx, q.ObjRef)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range cs {
-		if searchable(c.Type) {
-			cols = append(cols, c.Name)
+	if !ok {
+		cs, err := s.columns(ctx, q.ObjRef)
+		if err != nil {
+			if hasAny || ctx.Err() != nil {
+				return nil, db.PG, err
+			}
+			return nil, db.PG, nil // a relative without that catalog: the filter names its column itself
 		}
+		for _, c := range cs {
+			if searchable(c.Type) {
+				cols = append(cols, c.Name)
+			}
+			types = append(types, c.Name, c.Type)
+		}
+		s.colMu.Lock()
+		s.cols[key], s.cols["types\x00"+key] = cols, types
+		s.colMu.Unlock()
 	}
-	s.colMu.Lock()
-	s.cols[key] = cols
-	s.colMu.Unlock()
-	return cols, nil
+	cs := make([]db.Column, len(types)/2)
+	for i := range cs {
+		cs[i] = db.Column{Name: types[2*i], Type: types[2*i+1]}
+	}
+	return cols, db.PG.WithColumns(cs), nil
 }
 
 // searchable: the "Any column" filter casts every listed column to text for every row; binary and
@@ -451,7 +461,7 @@ func (s *session) pkey(ctx context.Context, ref db.ObjRef) []string {
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	q.ObjRef = s.ref(q.ObjRef)
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +469,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	scan, fixed := s.diskOrder(ctx, &q)
-	sql, args, err := db.BuildSelect(db.PG, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -500,11 +510,11 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{N: n}, nil
 		}
 	}
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return db.Count{}, err
 	}
-	sql, args, err := db.BuildCount(db.PG, q, cols)
+	sql, args, err := db.BuildCount(d, q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
@@ -584,6 +594,19 @@ func wantTx(transactions bool, stmts []db.Statement) bool {
 		transactions = transactions && !noTx(st.Text)
 	}
 	return transactions
+}
+
+// Atomic is db.AtomicSession: DDL is rolled back with the rest. Not on CockroachDB, which finishes some schema changes after the
+// COMMIT, and not for CONCURRENTLY, which leaves an invalid index behind when it fails.
+func (s *session) Atomic(stmts []db.Statement) bool {
+	if s.crdb && db.ChangesSchema(stmts) {
+		return false
+	}
+	return wantTx(s.caps.Transactions, stmts) || len(stmts) == 1 && !concurrently(stmts[0].Text)
+}
+
+func concurrently(text string) bool {
+	return noTx(text) && strings.Contains(strings.ToUpper(strings.Join(strings.Fields(text), " ")), " CONCURRENTLY")
 }
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
@@ -723,12 +746,15 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 			if err := r.Scan(&p.ID, &p.User, &p.DB, &p.State, &secs, &p.Query); err != nil {
 				return err
 			}
-			p.Elapsed = time.Duration(secs * float64(time.Second))
+			p.Elapsed, p.Ends = time.Duration(secs*float64(time.Second)), strings.HasPrefix(p.State, idleInTx)
 			out = append(out, p)
 			return nil
 		})
 	return out, err
 }
+
+// idleInTx starts the two states of a session that waits for its client with a transaction open.
+const idleInTx = "idle in transaction"
 
 func (s *session) Kill(ctx context.Context, id string) error {
 	if s.c.ReadOnly {
@@ -737,20 +763,63 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	if s.crdb {
 		return s.crdbKill(ctx, id)
 	}
-	pid, err := strconv.Atoi(id)
-	if err != nil {
-		return fmt.Errorf("bad process id %q", id)
-	}
-	var ok bool
-	if err := s.use(ctx, func(c *conn) error {
-		return c.QueryRow(ctx, "SELECT pg_cancel_backend($1)", pid).Scan(&ok)
-	}); err != nil {
+	state, sent, err := s.signal(ctx, id, "pg_cancel_backend", "(state LIKE 'idle%') IS NOT TRUE")
+	switch {
+	case err != nil:
 		return fmt.Errorf("cancel backend: %w", err)
-	}
-	if !ok {
+	case !sent && strings.HasPrefix(state, idleInTx): // the server says true for it and does nothing
+		return errors.New("its statement has ended, but the session holds its transaction open: read the list again and kill it there to end the session")
+	case !sent && state == "idle":
+		return errors.New("its statement has ended already")
+	case !sent:
 		return errors.New("cancel backend: no such process")
 	}
 	return nil
+}
+
+// signal calls fn, one of PostgreSQL's two functions that stop a backend, on process id if when holds for it. state is
+// the one the process was in, "" when there is none.
+func (s *session) signal(ctx context.Context, id, fn, when string) (state string, sent bool, err error) {
+	pid, err := strconv.Atoi(id)
+	if err != nil {
+		return "", false, fmt.Errorf("bad process id %q", id)
+	}
+	err = s.use(ctx, func(c *conn) error {
+		err := c.QueryRow(ctx, "SELECT coalesce(state, '')::text, CASE WHEN "+when+" THEN "+fn+"(pid) ELSE false END FROM pg_stat_activity WHERE pid = $1", pid).Scan(&state, &sent)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return state, sent, err
+}
+
+var _ db.SessionEnder = (*session)(nil)
+
+// EndSession ends a session that is idle in a transaction, which rolls the transaction back and frees its locks.
+func (s *session) EndSession(ctx context.Context, id string) error {
+	if s.c.ReadOnly {
+		return errReadOnly
+	}
+	if s.crdb {
+		return errors.New("the process list of CockroachDB has running statements only")
+	}
+	state, sent, err := s.signal(ctx, id, "pg_terminate_backend", "state LIKE '"+idleInTx+"%'")
+	switch {
+	case err != nil:
+		return fmt.Errorf("terminate backend: %w", err)
+	case !sent && state == "":
+		return errors.New("terminate backend: no such process")
+	case !sent:
+		return fmt.Errorf("the session is not idle in a transaction any more (%s), so it was not ended: read the list again", state)
+	}
+	for wait := time.Now().Add(3 * time.Second); time.Now().Before(wait); time.Sleep(50 * time.Millisecond) { // the signal is only on its way
+		state, _, err := s.signal(ctx, id, "pg_terminate_backend", "false")
+		if err != nil || state == "" {
+			return err
+		}
+	}
+	return errors.New("the server was told to end the session, but it is still there")
 }
 
 var _ db.ProcessLister = (*session)(nil)

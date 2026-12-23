@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/db"
 )
@@ -221,4 +222,25 @@ func TestDropdownTruncatedCountsRawRows(t *testing.T) { // NULLs are skipped, bu
 	if err != nil || len(o) != 1 || !cut {
 		t.Errorf("%v %d %v", err, len(o), cut)
 	}
+}
+
+// A number panel shows what the grid shows for the value, and nothing for NULL.
+func TestNumberPanelValue(t *testing.T) {
+	for want, v := range map[string]any{"": nil, "1234567.75": 1234567.75, "13285000": 1.3285e7, "2026-02-02 12:00:00": time.Date(2026, 2, 2, 12, 0, 0, 0, time.UTC),
+		"2001-07-07": db.Day(time.Date(2001, 7, 7, 0, 0, 0, 0, time.UTC)), `\xdead`: []byte{0xde, 0xad}, "0.10": "0.10"} {
+		r := RunPanel(context.Background(), one{v: v}, Board{}, Panel{Title: "n", Kind: "number", Query: "select 1"}, nil, 10)
+		if r.Err != nil || r.Number != want {
+			t.Errorf("%v: %q %v, want %q", v, r.Number, r.Err, want)
+		}
+	}
+}
+
+type one struct {
+	fake
+	v any
+}
+
+func (o one) Caps() db.Capabilities { return db.Capabilities{Dialect: "postgres"} }
+func (o one) Exec(context.Context, string, int) (*db.Result, error) {
+	return &db.Result{Columns: []db.ResultColumn{{Name: "c"}}, Rows: [][]any{{o.v}}}, nil
 }

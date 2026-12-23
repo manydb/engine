@@ -32,7 +32,7 @@ var engine = &sqlbase.Engine{
 	Label: "SQLite",
 	Caps: db.Capabilities{
 		Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Transactions: true,
-		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", Explain: "sqlite",
+		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", NoDatabases: true, Explain: "sqlite",
 		Types: strings.Fields("INTEGER REAL TEXT BLOB NUMERIC BOOLEAN DATE DATETIME VARCHAR(255) DECIMAL(10,2) JSON"),
 	},
 	Dialect:     dialect,
@@ -48,6 +48,8 @@ var engine = &sqlbase.Engine{
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
 	Plan:        plan,
+	Source:      source,
+	PlanTable:   planTable,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
@@ -59,7 +61,7 @@ var engine = &sqlbase.Engine{
 // Engine is the SQLite dialect and catalog for a server that holds a SQLite database behind an API (libSQL, Cloudflare D1).
 func Engine(label string) *sqlbase.Engine {
 	e := *engine
-	e.Label, e.Cursor, e.Caps.NoDatabases = label, nil, true
+	e.Label, e.Cursor = label, nil
 	return &e
 }
 
@@ -186,7 +188,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 // affects: after CREATE, DROP, BEGIN and the like SQLite still answers the row count of the last INSERT, UPDATE or DELETE.
 func affects(stmt string) bool {
 	switch sqlbase.FirstWord(stmt) {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH": // a WITH that is asked about writes
 		return true
 	}
 	return false

@@ -14,6 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"manydb/internal/db"
 	"manydb/internal/keymap"
@@ -41,6 +42,7 @@ type sbRow struct {
 	star   bool
 	depth  int
 	group  string // the custom group whose section this row is in
+	stored string // the section of a stored list this row is in: "pinned" or "recent"
 	label  string // object name relative to its folder
 	path   string // folder path, the key into sidebar.open
 	open   bool
@@ -238,7 +240,6 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 			s.err = errText(m.err)
 			return s.w.a.fail(m.err)
 		}
-		keepID := s.selectedID() // the list is re-sorted: the cursor follows the item, not the position
 		s.colsPending = nil
 		s.err, s.objs, s.total, s.schemas = "", m.objs, m.total, nil
 		s.loads++
@@ -248,7 +249,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 			}
 		}
 		sortObjects(s.objs)
-		s.selectID(keepID)
+		s.step(0) // rows keeps the cursor on its item, this puts the first load on one
+
 		return tea.Batch(s.fetchMissingCols(), s.findInList()) // expanded tables whose columns a reload dropped; the filter's text on the new list
 	case foundMsg:
 		return s.found(m)
@@ -404,8 +406,15 @@ func (s *sidebar) rows() []sbRow {
 		}
 		return b.rows
 	}
+	at, follow := rowKey{}, s.built.ok && from.tab == s.built.from.tab && from.q == s.built.from.q && from.tab != 2 // the history starts at the newest entry
+	if follow && s.sel >= 0 && s.sel < len(s.built.rows) && s.built.rows[s.sel].kind != sbHeader {
+		at = rowID(s.built.rows[s.sel])
+	}
 	s.built.meta = s.built.meta[:0]
 	s.built.ok, s.built.from, s.built.rows = true, from, s.buildRows()
+	if at != (rowKey{}) { // the list changed around the cursor (an opened table goes to "Recent", above it): it stays on its item
+		s.selectID(at)
+	}
 	return s.built.rows
 }
 
@@ -478,7 +487,7 @@ func (s *sidebar) buildRows() []sbRow {
 		out = append(out, sbRow{kind: sbHeader, text: "★ Pinned"})
 		for _, p := range pins {
 			if o, ok := s.stored(byKey, p); ok {
-				out = append(out, sbRow{kind: sbObject, obj: o, star: true})
+				out = append(out, sbRow{kind: sbObject, obj: o, star: true, stored: "pinned"})
 				pinned[p] = true
 			}
 		}
@@ -488,7 +497,7 @@ func (s *sidebar) buildRows() []sbRow {
 		for _, r := range s.w.a.d.State.Recent(s.w.conn.Name) {
 			r = strings.TrimPrefix(r, ".") // kept as schema.name, and this engine has no schemas
 			if o, ok := s.stored(byKey, r); ok && !pinned[r] {
-				rec = append(rec, sbRow{kind: sbObject, obj: o})
+				rec = append(rec, sbRow{kind: sbObject, obj: o, stored: "recent"})
 			}
 		}
 		if len(rec) > 0 {
@@ -617,27 +626,52 @@ func (s *sidebar) fetchMissingCols() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// rowID names the row under the cursor independent of its position.
-func rowID(r sbRow) string {
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%s", r.kind, objKey(r.obj.ObjRef), r.label, r.path, r.q.Path, r.h.ID)
+// rowKey names a row independent of its position: the item, and the section it is listed in (a table can be in several).
+type rowKey struct {
+	item struct {
+		kind              sbKind
+		ref               db.ObjRef
+		col, path, q, his string
+	}
+	stored, group string
 }
 
-// selectedID is the identity of the selected row ("" when none).
-func (s *sidebar) selectedID() string {
+func rowID(r sbRow) (k rowKey) {
+	k.item.kind, k.item.ref, k.item.path, k.item.q, k.item.his = r.kind, r.obj.ObjRef, r.path, r.q.Path, r.h.ID
+	if r.kind == sbColumn { // of a key in the tree it is only how much of the name is drawn
+		k.item.col = r.label
+	}
+	k.stored, k.group = r.stored, r.group
+	return k
+}
+
+// selectedID is the identity of the selected row (the zero value when none).
+func (s *sidebar) selectedID() rowKey {
 	if r, ok := s.current(); ok {
 		return rowID(r)
 	}
-	return ""
+	return rowKey{}
 }
 
-// selectID moves the cursor onto the row with that identity, else onto the nearest selectable row.
-func (s *sidebar) selectID(id string) {
-	if id != "" {
+// selectID moves the cursor onto the row with that identity, else onto the same item in another section (the last one:
+// the full lists are at the end), else onto the nearest selectable row.
+func (s *sidebar) selectID(id rowKey) {
+	if id != (rowKey{}) {
+		other := -1
 		for i, r := range s.rows() {
-			if r.kind != sbHeader && rowID(r) == id {
+			if r.kind == sbHeader {
+				continue
+			}
+			if k := rowID(r); k == id {
 				s.sel = i
 				return
+			} else if k.item == id.item {
+				other = i
 			}
+		}
+		if other >= 0 {
+			s.sel = other
+			return
 		}
 	}
 	s.step(0)
@@ -951,7 +985,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	var items []pickItem
 	hint := "Enter: open   Esc: cancel"
 	if !s.w.caps.NoDatabases {
-		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		if !s.w.caps.NoNewDB {
+			items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		}
 		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
 	}
 	for _, d := range dbs {
@@ -976,7 +1012,7 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases {
+	if s.w.caps.NoDatabases || s.w.caps.NoNewDB {
 		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
 	}
 	noun := s.w.caps.DatabaseNoun
@@ -1175,6 +1211,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	if s.w.caps.Schemas {
 		where += "." + s.schema
 	}
+	where = oneLine(where)
 	switch {
 	case s.searching || s.q.Value() != "":
 		head = append(head, " "+th.Accent.Render("/")+" "+s.q.View(W-4, th, s.searching))
@@ -1236,7 +1273,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.count > 0 {
 				count = th.Dim.Render(fmt.Sprintf(" · %d", r.count))
 			}
-			line = fit(" "+th.Section.Render(r.text)+count, W)
+			line = fit(" "+th.Section.Render(oneLine(r.text))+count, W)
 		case sbObject:
 			mark := " "
 			if r.star {
@@ -1247,7 +1284,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			}
 			detail := ""
 			if r.obj.Detail != "" {
-				detail = th.Dim.Render(" " + r.obj.Detail)
+				detail = th.Dim.Render(" " + oneLine(r.obj.Detail))
 			}
 			name := r.obj.Name
 			if r.label != "" {
@@ -1260,7 +1297,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if hex := s.itemColour(r.obj.ObjRef); hex != "" { // "Set colour…" (shared with the diagram)
 				st = st.Foreground(lipgloss.Color(hex))
 			}
-			name = st.Render(name)
+			name = st.Render(oneLine(name))
 			arrow := ""
 			if s.w.a.d.Cfg.Sidebar.ShowColumns && kindOrder(r.obj.Kind) <= kindOrder(db.KindMatView) {
 				arrow = th.Dim.Render("▸ ")
@@ -1269,17 +1306,17 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 				}
 			}
 			if !s.w.a.d.Cfg.Sidebar.LazyLoad && r.obj.Schema != "" && s.w.caps.Schemas {
-				name += th.Dim.Render(" " + r.obj.Schema)
+				name += th.Dim.Render(" " + oneLine(r.obj.Schema))
 			}
 			line = fit(open+strings.Repeat("  ", r.depth)+mark+arrow+objStyle(th, r.obj.Kind).Render(objIcon(r.obj.Kind))+" "+name+detail, W)
 		case sbColumn:
-			line = fit("     "+th.Dim.Render("· ")+r.label+th.Dim.Render("  "+r.text), W)
+			line = fit("     "+th.Dim.Render("· ")+oneLine(r.label)+th.Dim.Render("  "+oneLine(r.text)), W)
 		case sbFolder:
 			arrow := "▸"
 			if r.open {
 				arrow = "▾"
 			}
-			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+r.text+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
+			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+oneLine(r.text)+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
 		case sbQuery:
 			name := th.Bold.Render(r.q.Name)
 			if r.q.Folder != "" {
@@ -1311,13 +1348,26 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 		if i == s.sel && r.kind != sbHeader {
 			st := th.SelRow
 			if !focused {
-				st = th.SelRow.Faint(true)
+				st = th.SelBlur
 			}
 			line = st.Render(stripANSI(line))
 		}
 		body = append(body, line)
 	}
-	return th.SidebarBG.Render(strings.Join(padLines(append(head, body...), W, H), "\n")) // sidebar_bg theme key
+	return onBackground(th.SidebarBG, padLines(append(head, body...), W, H)) // sidebar_bg theme key
+}
+
+// onBackground joins lines that hold styled pieces on the background of st. Each piece ends with a reset, which ends the background too: it is set again there.
+func onBackground(st lipgloss.Style, lines []string) string {
+	on, _, _ := strings.Cut(st.Render("x"), "x")
+	if on == "" {
+		return strings.Join(lines, "\n")
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = on + strings.ReplaceAll(l, ansi.ResetStyle, ansi.ResetStyle+on) + ansi.ResetStyle
+	}
+	return strings.Join(out, "\n")
 }
 
 // insertIntoEditor types sql at the cursor of the current SQL editor; with none open it opens one holding sql.

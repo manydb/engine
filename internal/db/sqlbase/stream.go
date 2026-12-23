@@ -22,6 +22,13 @@ func (s *Session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 			return s.walk(ctx, q, addr, each)
 		}
 	}
+	if b, ok := s.B.(StreamBackend); ok {
+		text, args, err := s.selectText(ctx, q)
+		if err != nil {
+			return err
+		}
+		return b.Stream(ctx, text, args, each)
+	}
 	b, ok := s.B.(*SQLBackend)
 	if !ok || b.pinned || b.DB.Stats().MaxOpenConnections == 1 { // the one connection has others to serve
 		return db.ErrNoStream
