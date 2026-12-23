@@ -28,7 +28,7 @@ var engine = &sqlbase.Engine{
 	Label: "DuckDB",
 	Caps: db.Capabilities{
 		Schemas: true, Indexes: true, ForeignKeys: true, Views: true, Sequences: true, Transactions: true,
-		Editor: "sql", Dialect: "duckdb", DatabaseNoun: "database", Explain: "duckdb",
+		Editor: "sql", Dialect: "duckdb", DatabaseNoun: "database", NoDatabases: true, Explain: "duckdb",
 		Types: strings.Fields("INTEGER BIGINT SMALLINT TINYINT HUGEINT DOUBLE FLOAT DECIMAL(18,3) VARCHAR BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ INTERVAL UUID BLOB JSON INTEGER[] VARCHAR[]"),
 	},
 	Dialect:     dialect,

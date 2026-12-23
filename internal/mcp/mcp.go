@@ -151,6 +151,7 @@ func (s *Server) Log() []Entry {
 
 func (s *Server) record(e Entry) {
 	e.Time = time.Now()
+	e.Connection, e.SQL, e.Err = sizedText(e.Connection, maxLogged), sizedText(e.SQL, maxLogged), sizedText(e.Err, maxLogged)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logs = append(s.logs, e); len(s.logs) > logSize {
@@ -325,7 +326,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 		s.record(e)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
 	}
@@ -673,9 +674,11 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 					m := map[string]any{"title": r.Panel.Title, "kind": r.Panel.Kind}
 					switch {
 					case r.Err != nil:
-						m["error"] = r.Err.Error()
+						m["error"] = sizedText(r.Err.Error(), min(room, maxValue))
 					case r.Panel.Kind == "number":
-						m["number"], _ = sizedValue(r.Number, maxValue)
+						if m["number"] = nil; r.Number != "" { // NULL, or no row
+							m["number"], _ = sizedValue(r.Number, maxValue)
+						}
 					case r.Result != nil:
 						rows, notice := sizedRows(r.Result, room)
 						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""

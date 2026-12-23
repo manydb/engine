@@ -309,8 +309,8 @@ func (r *PanelResult) run(ctx context.Context, sess db.Session, vals map[string]
 	r.Result = res
 	switch r.Panel.Kind {
 	case "number":
-		if len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
-			r.Number = fmt.Sprint(res.Rows[0][0])
+		if len(res.Rows) > 0 && len(res.Rows[0]) > 0 && !db.IsNull(res.Rows[0][0]) { // NULL (a sum of no rows) shows as no value
+			r.Number = db.FormatValue(res.Rows[0][0])
 		}
 	case "bar", "line":
 		spec, _ := db.ParseChart("-- " + r.Panel.Kind + "chart " + r.Panel.Chart)

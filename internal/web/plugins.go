@@ -102,7 +102,7 @@ func (s *Server) pluginRun(ss *session, r *http.Request) (any, error) {
 		}
 		ctx, cancel := ss.ctx(r)
 		defer cancel()
-		out, err := p.Run(ctx, plugin.Context{Connection: ss.conn.Name, Driver: ss.conn.Driver, Database: ss.o.Sess.CurrentDatabase(), Context: req.Context, Object: req.Object, Selection: req.Selection, Cell: req.Cell}, pluginHost{ss})
+		out, err := p.Run(ctx, plugin.Context{Connection: ss.name(), Driver: ss.conn.Driver, Database: ss.o.Sess.CurrentDatabase(), Context: req.Context, Object: req.Object, Selection: req.Selection, Cell: req.Cell}, pluginHost{ss})
 		if err != nil {
 			return nil, bad("%v", err)
 		}

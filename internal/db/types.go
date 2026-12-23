@@ -55,6 +55,7 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
+	NoNewDB      bool   // databases are not created; dropping one empties it (Redis: FLUSHDB)
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
@@ -170,6 +171,14 @@ type TableDef struct {
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
+	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
+	// TableSourcer). The other fields say the same, less exactly.
+	Source []string `json:"-"`
+}
+
+// TableSourcer is implemented by sessions that may keep the text of a table's definition; nil = the engine does not.
+type TableSourcer interface {
+	TableSource(ctx context.Context, ref ObjRef) ([]string, error)
 }
 
 type ResultColumn struct {
