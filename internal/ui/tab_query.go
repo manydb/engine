@@ -65,6 +65,7 @@ type queryTab struct {
 	cols       map[string][]string    // refKey (schema.table as written) -> column names (autocomplete)
 	schemaObjs map[string][]db.Object // lower-case schema -> its objects, for shop.<table> outside the sidebar's schema
 
+	find     finder // keys for the completion that the sidebar does not list
 	loading  map[string]bool
 	savedAs  string // path of the saved query this tab edits (auto-save)
 	lastAuto string
@@ -189,7 +190,10 @@ func (t *queryTab) complete(prefix string) []Candidate {
 	var all []Candidate
 	qual := ""
 	word := prefix
-	if i := strings.LastIndex(prefix, "."); i >= 0 {
+	redis := t.ws.caps.Dialect == "redis"
+	if redis {
+		word = strings.TrimLeft(prefix, `"'`)
+	} else if i := strings.LastIndex(prefix, "."); i >= 0 {
 		qual, word = refKey(prefix[:i]), strings.Trim(prefix[i+1:], `"`)
 		qual = t.aliasAtCursor(qual) // "c." where c is an alias of shop.customers
 	}
@@ -225,6 +229,14 @@ func (t *queryTab) complete(prefix string) []Candidate {
 	for _, o := range t.ws.sb.objs {
 		fn := o.Kind == db.KindFunction || o.Kind == db.KindProcedure
 		if fn && !cfg.CompleteFunctions || !fn && !cfg.CompleteTables {
+			continue
+		}
+		if redis { // keys differ in case
+			c := Candidate{Text: o.Name, Kind: string(o.Kind)}
+			if arg := db.RedisKeyArg(o.Name); arg != o.Name {
+				c.Insert = arg
+			}
+			all = append(all, c)
 			continue
 		}
 		add(o.Name, string(o.Kind))
@@ -280,6 +292,9 @@ type schemaObjsMsg struct {
 // prefetch loads columns for tables the buffer mentions, so t.col / bare column completion works, and the objects
 // of another schema the buffer qualifies with (shop.), so schema.table completes outside the sidebar's schema.
 func (t *queryTab) prefetch() tea.Cmd {
+	if t.ws.caps.Dialect == "redis" {
+		return t.findKeys()
+	}
 	var cmds []tea.Cmd
 	names := t.named()
 	for _, sc := range names.quals {
@@ -342,6 +357,24 @@ func (t *queryTab) prefetch() tea.Cmd {
 		}))
 	}
 	return tea.Batch(cmds...)
+}
+
+// findKeys searches for the keys that start with the word at the cursor when the sidebar does not list them all, and
+// opens the completion again with what was found.
+func (t *queryTab) findKeys() tea.Cmd {
+	p, _ := t.ed.prefixAtCursor()
+	word := strings.TrimLeft(p, `"'`)
+	if len(word) < 2 || strings.Contains(word, "*") || !t.ed.Opts.Autocomplete {
+		t.find.stop()
+		return nil
+	}
+	t.find.w = t.ws
+	return t.find.search("^"+word, 50, func() tea.Cmd {
+		if now, _ := t.ed.prefixAtCursor(); now == p && !t.focusResults && !(t.ed.ac.open && t.ed.ac.chosen) { // chosen: an entry is being picked
+			t.ed.refreshComplete()
+		}
+		return nil
+	})
 }
 
 // ---- running ----------------------------------------------------------------------------

@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -100,46 +99,7 @@ func unhex(c byte) int {
 	return -1
 }
 
-// quoteArg renders s so parseCommand returns it unchanged.
-func quoteArg(s string) string {
-	bare := s != ""
-	for _, r := range s {
-		if !(r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-.:/@%+=,*", r))) {
-			bare = false
-			break
-		}
-	}
-	if bare {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for i := 0; i < len(s); {
-		r, w := utf8.DecodeRuneInString(s[i:])
-		switch {
-		case r == utf8.RuneError && w == 1:
-			fmt.Fprintf(&b, `\x%02x`, s[i])
-		case r == '"' || r == '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case !unicode.IsPrint(r):
-			for _, c := range []byte(s[i : i+w]) {
-				fmt.Fprintf(&b, `\x%02x`, c)
-			}
-		default:
-			b.WriteRune(r)
-		}
-		i += w
-	}
-	b.WriteByte('"')
-	return b.String()
-}
+func quoteArg(s string) string { return db.RedisArg(s) }
 
 func formatCommand(args ...string) string {
 	q := make([]string, len(args))
