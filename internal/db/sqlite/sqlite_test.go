@@ -275,6 +275,7 @@ func TestRowsFiltersPaging(t *testing.T) {
 		{"name", "Contains", "_", 1},
 		{"name", "Has prefix", "100%", 1}, {"name", "Has suffix", "nn", 1}, {"name", "Not contains", "o", 2},
 		{db.AnyColumn, "Contains", "x.io", 2}, {db.AnyColumn, "=", "Bob", 1}, {db.AnyColumn, "Contains", "zzz", 0},
+		{db.AnyColumn, "Not contains", "x.io", 1}, {db.AnyColumn, "<>", "Bob", 2}, // no column contains it, NULLs included
 		{db.RawColumn, "", "id > 1 AND email IS NOT NULL", 1}, {"name", "=", "x' OR '1'='1", 0},
 	} {
 		if got := f(c.col, c.op, c.val); got != c.want {

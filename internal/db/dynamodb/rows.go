@@ -296,7 +296,7 @@ func rawCond(e *expr, text string) (string, error) {
 	return "(" + b.String() + ")", nil
 }
 
-// anyCond is a filter on every column: an OR over the columns the value makes sense for.
+// anyCond is a filter on every column: an OR over the columns the value makes sense for, an AND for a negated operator.
 func anyCond(m *tableMeta, e *expr, f db.Filter, skipKeys bool) (string, error) {
 	var ors []string
 	var last error
@@ -330,7 +330,11 @@ func anyCond(m *tableMeta, e *expr, f db.Filter, skipKeys bool) (string, error) 
 		}
 		return "", fmt.Errorf("no column can be searched with %s", f.Op)
 	}
-	return "(" + strings.Join(ors, " OR ") + ")", nil
+	join := " OR "
+	if db.NegatedOp(f.Op) {
+		join = " AND "
+	}
+	return "(" + strings.Join(ors, join) + ")", nil
 }
 
 // sortKeyOps are the sort-key conditions a KeyConditionExpression accepts.

@@ -364,13 +364,14 @@ func filterRows(rows [][]any, names []string, fs db.FilterSet) ([][]any, error) 
 	for _, r := range rows {
 		keep := !fs.Or
 		for i, f := range active {
-			ok := false
+			every := idx[i] < 0 && db.NegatedOp(f.Op) // "no column contains x"
+			ok := every
 			for c := range r {
 				if idx[i] >= 0 && idx[i] != c {
 					continue
 				}
-				if m, _ := match(f.Op, text(r[c]), f.Value); m {
-					ok = true
+				if m, _ := match(f.Op, text(r[c]), f.Value); m != every {
+					ok = !every
 					break
 				}
 			}

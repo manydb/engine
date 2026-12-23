@@ -476,6 +476,24 @@ func TestAnyColumnCastsOnlyForLike(t *testing.T) {
 	}
 }
 
+func TestAnyColumnEqualityComparesAsText(t *testing.T) {
+	for _, c := range []struct {
+		d               Dialect
+		op, value, want string
+	}{
+		{MySQL, "<>", "Bob", "((CAST(`id` AS CHAR) <> ? OR `id` IS NULL) AND (CAST(`name` AS CHAR) <> ? OR `name` IS NULL))"},
+		{MySQL, "IN", "a,b", "(CAST(`id` AS CHAR) IN (?, ?) OR CAST(`name` AS CHAR) IN (?, ?))"},
+		{PG, "NOT IN", "a,b", `((CAST("id" AS TEXT) NOT IN ($1, $2) OR "id" IS NULL) AND (CAST("name" AS TEXT) NOT IN ($3, $4) OR "name" IS NULL))`},
+		{PG, "<>", "Bob", `((CAST("id" AS TEXT) <> $1 OR "id" IS NULL) AND (CAST("name" AS TEXT) <> $2 OR "name" IS NULL))`},
+		{PG, "NOT BETWEEN", "1 AND 2", `(("id" NOT BETWEEN $1 AND $2 OR "id" IS NULL) AND ("name" NOT BETWEEN $3 AND $4 OR "name" IS NULL))`}, // a range compares in the column's type
+	} {
+		fs := FilterSet{Filters: []Filter{{Column: AnyColumn, Op: c.op, Value: c.value, Enabled: true}}}
+		if got, _, err := fs.Where(c.d, []string{"id", "name"}, 1); err != nil || got != c.want {
+			t.Errorf("%s %s:\n got %s (%v)\nwant %s", c.d.Name, c.op, got, err, c.want)
+		}
+	}
+}
+
 func TestSplitMySQLDelimiter(t *testing.T) {
 	in := "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END$$\nDROP PROCEDURE q$$\nDELIMITER ;\nSELECT 3; SELECT 4"
 	var got []string
