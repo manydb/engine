@@ -33,6 +33,9 @@ func openCounting(t *testing.T) (s db.Session, table string, dials *atomic.Int64
 	if err != nil {
 		t.Fatal(err)
 	}
+	if c.SSLMode == "" || c.SSLMode == "prefer" { // pgx then asks for TLS first and dials again when the server has none: here a dial has to be a connection
+		c.SSLMode = "disable"
+	}
 	dials = new(atomic.Int64)
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dials.Add(1)
