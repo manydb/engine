@@ -42,6 +42,7 @@ type sbRow struct {
 	star   bool
 	depth  int
 	group  string // the custom group whose section this row is in
+	sec    string // the stored list this copy of an object is in (Pinned, Recent, a group); "" under the kind sections
 	label  string // object name relative to its folder
 	path   string // folder path, the key into sidebar.open
 	open   bool
@@ -405,9 +406,32 @@ func (s *sidebar) rows() []sbRow {
 		}
 		return b.rows
 	}
+	kept := s.keptRow(from)
 	s.built.meta = s.built.meta[:0]
 	s.built.ok, s.built.from, s.built.rows = true, from, s.buildRows()
+	if kept != "" { // the list changed under the cursor (a table opened into Recent, say): it stays on its row
+		for i, r := range s.built.rows {
+			if r.kind != sbHeader && rowID(r) == kept {
+				s.sel = i
+				break
+			}
+		}
+	}
 	return s.built.rows
+}
+
+// keptRow is the identity of the row under the cursor before the list is built again ("" when there is none). Not when
+// the tab, the filter text or the search results changed: the list is then replaced as a whole, and the code that
+// changed it has put the cursor where it wants it.
+func (s *sidebar) keptRow(from rowsFrom) string {
+	b := &s.built
+	if !b.ok || b.from.tab != from.tab || b.from.q != from.q || b.from.found != from.found {
+		return ""
+	}
+	if s.sel < 0 || s.sel >= len(b.rows) || b.rows[s.sel].kind == sbHeader {
+		return ""
+	}
+	return rowID(b.rows[s.sel])
 }
 
 // checkRows makes rows() build the list every time and compare it with the kept one (tests turn it on: something
@@ -479,7 +503,7 @@ func (s *sidebar) buildRows() []sbRow {
 		out = append(out, sbRow{kind: sbHeader, text: "★ Pinned"})
 		for _, p := range pins {
 			if o, ok := s.stored(byKey, p); ok {
-				out = append(out, sbRow{kind: sbObject, obj: o, star: true})
+				out = append(out, sbRow{kind: sbObject, obj: o, star: true, sec: "★ Pinned"})
 				pinned[p] = true
 			}
 		}
@@ -489,7 +513,7 @@ func (s *sidebar) buildRows() []sbRow {
 		for _, r := range s.w.a.d.State.Recent(s.w.conn.Name) {
 			r = strings.TrimPrefix(r, ".") // kept as schema.name, and this engine has no schemas
 			if o, ok := s.stored(byKey, r); ok && !pinned[r] {
-				rec = append(rec, sbRow{kind: sbObject, obj: o})
+				rec = append(rec, sbRow{kind: sbObject, obj: o, sec: "Recent"})
 			}
 		}
 		if len(rec) > 0 {
@@ -509,7 +533,7 @@ func (s *sidebar) buildRows() []sbRow {
 		var rows []sbRow
 		for _, k := range g.Items {
 			if o, ok := byKey[k]; ok && visible(o) {
-				rows = append(rows, sbRow{kind: sbObject, obj: o, star: pinned[k], group: g.Name})
+				rows = append(rows, sbRow{kind: sbObject, obj: o, star: pinned[k], group: g.Name, sec: "▣ " + g.Name})
 			}
 		}
 		if len(rows) > 0 {
@@ -618,9 +642,10 @@ func (s *sidebar) fetchMissingCols() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// rowID names the row under the cursor independent of its position.
+// rowID names the row under the cursor independent of its position. A table in Recent, in a group and under Tables is
+// three rows: the section tells them apart, so the cursor does not jump to the first copy.
 func rowID(r sbRow) string {
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%s", r.kind, objKey(r.obj.ObjRef), r.label, r.path, r.q.Path, r.h.ID)
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s", r.kind, objKey(r.obj.ObjRef), r.label, r.path, r.q.Path, r.h.ID, r.sec)
 }
 
 // selectedID is the identity of the selected row ("" when none).

@@ -30,6 +30,46 @@ func TestSidebarSelectionFollowsTheItem(t *testing.T) {
 	}
 }
 
+// Opening a table puts it into Recent, which shifts every row down: the cursor stays on the table that was opened, so
+// Down goes to the next one and Delete does not act on another table.
+func TestSidebarCursorStaysOnOpenedTable(t *testing.T) {
+	h := newHarness(t, nil)
+	var objs []db.Object
+	for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
+		objs = append(objs, db.Object{ObjRef: db.ObjRef{Schema: "public", Name: n, Kind: db.KindTable}})
+	}
+	h.fake.objs = objs
+	h.connect()
+	s := h.a.ws().sb
+	cursor := func() sbRow {
+		t.Helper()
+		r, ok := s.current()
+		if !ok {
+			t.Fatal("no row under the cursor")
+		}
+		return r
+	}
+	for i, want := range []string{"alpha", "bravo", "charlie", "delta"} {
+		if i > 0 {
+			s.key("down")
+		}
+		if r := cursor(); r.obj.Name != want || r.sec != "" {
+			t.Fatalf("before opening %s the cursor is on %q in %q", want, r.obj.Name, r.sec)
+		}
+		h.pump(s.activate(false)) // Enter
+		if r := cursor(); r.obj.Name != want || r.sec != "" {
+			t.Fatalf("after opening %s the cursor is on %q in %q, not on the table under Tables", want, r.obj.Name, r.sec)
+		}
+	}
+	recent := false
+	for _, r := range s.rows() {
+		recent = recent || r.kind == sbHeader && r.text == "Recent"
+	}
+	if !recent {
+		t.Fatal("the opened tables are not in Recent: the list did not change")
+	}
+}
+
 func TestM4SidebarShowColumnsAndSystemSchemas(t *testing.T) {
 	h := newHarness(t, func(_ *config.Connection, c *config.Config) {
 		c.Sidebar.ShowColumns, c.Sidebar.SortColumns = true, true
