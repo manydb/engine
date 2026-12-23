@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -152,6 +153,26 @@ func TestFailedUseStopsTheScript(t *testing.T) {
 			t.Fatal("the rest of the script ran on the old database")
 		}
 	}
+}
+
+// Between the USE and the statement after it another tab can get the lock: the rest must not run where that tab went.
+func TestSwitchRightAfterTypedUseStopsTheScript(t *testing.T) {
+	defer func() { useGap = nil }()
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	for _, path := range []string{"/exec", "/exec/stream"} {
+		n := len(e.fake.execs)
+		useGap = func() { useGap = nil; e.ok("POST", sp+"/database", map[string]any{"Name": "third"}) }
+		res := e.raw("POST", sp+path, strings.NewReader(`{"Text":"USE other; delete from t1; delete from t1"}`), map[string]string{onDatabaseHeader: e.s.sessions[id].o.Sess.CurrentDatabase()})
+		b, _ := io.ReadAll(res.Body)
+		if !strings.Contains(string(b), "another tab switched the connection to third") || !strings.Contains(string(b), "The 2 statements after it were not run") {
+			t.Errorf("%s: %s", path, b)
+		}
+		if len(e.fake.execs) != n {
+			t.Errorf("%s: ran on the other tab's database: %v", path, e.fake.execs[n:])
+		}
+	}
+	e.ok("POST", sp+"/database", map[string]any{"Name": "app"}) // the lock was given back
 }
 
 func TestRunTellsThePageWhatToReadAgain(t *testing.T) {
