@@ -136,3 +136,29 @@ func TestParamsSkipHashComments(t *testing.T) {
 		}
 	}
 }
+
+// SQL Server refuses a MERGE without its ; (#473), and Split takes the last one off.
+func TestEndMerge(t *testing.T) {
+	const merge = "MERGE m USING s ON m.i = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i)"
+	for script, want := range map[string][]string{
+		merge + "; SELECT 1;":                           {merge + "\n;", "SELECT 1"},
+		merge + " -- done":                              {merge + " -- done\n;"},
+		merge + "; -- done\nGO\nSELECT 2":               {merge + "\n;", "SELECT 2"},
+		"WITH c AS (SELECT 1 a) merge m USING c ON 1=1": {"WITH c AS (SELECT 1 a) merge m USING c ON 1=1\n;"},
+		"IF 1 = 1 BEGIN " + merge + "; END;":            {"IF 1 = 1 BEGIN " + merge + "; END\n;"},
+		"DECLARE @i int = 1; " + merge + " OUTPUT @i;":  {"DECLARE @i int = 1; " + merge + " OUTPUT @i\n;"},
+		"CREATE PROCEDURE p AS " + merge + ";\nGO":      {"CREATE PROCEDURE p AS " + merge + ";"},
+		"SELECT 'merge', [merge] -- MERGE":              {"SELECT 'merge', [merge] -- MERGE"},
+	} {
+		var got []string
+		for _, s := range Split("mssql", script) {
+			got = append(got, EndMerge(s.Text))
+			if strings.Contains(strings.ToUpper(s.Text), "MERGE M ") && IsReadOnly("mssql", EndMerge(s.Text)) {
+				t.Errorf("a read: %q", s.Text)
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%q\n got %q\nwant %q", script, got, want)
+		}
+	}
+}

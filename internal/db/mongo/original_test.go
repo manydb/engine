@@ -2,6 +2,7 @@ package mongo
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -28,6 +29,18 @@ func TestKeepTypesAndIDCandidates(t *testing.T) {
 	for _, typ := range []string{"", "null", "mixed", "string"} { // only a field that holds a document can have such a typo
 		if got, err := coerceSet("[draft] call back", typ, "notes"); err != nil || got != "[draft] call back" {
 			t.Errorf("text in a %q field = %#v, %v", typ, got, err)
+		}
+	}
+	for text, bad := range map[string]bool{`{"a":1,}`: true, `"a":1}`: true, `{"a":1}}, "b":2}`: true, "now a text": true, "": true, `"now a text"`: false, "null": false, `[1]`: false, "5": false} {
+		for _, old := range []any{bson.D{{Key: "a", Value: int32(1)}}, bson.A{int32(1)}, bson.Regex{Pattern: "a"}} {
+			if err := checkDocText(old, text, "doc"); (err != nil) != bad || bad && !strings.Contains(err.Error(), "field doc: not valid JSON: ") {
+				t.Errorf("%s in place of %v: %v", text, old, err)
+			}
+		}
+		for _, old := range []any{`{"a":1}`, int32(1), nil} {
+			if err := checkDocText(old, text, "doc"); err != nil {
+				t.Errorf("%s in place of %v: %v", text, old, err)
+			}
 		}
 	}
 	if got, _ := coerceSet(int64(5), "int32", "n"); got != int32(5) {
