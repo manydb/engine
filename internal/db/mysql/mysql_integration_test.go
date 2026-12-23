@@ -1062,6 +1062,48 @@ func TestIntegrationSortedPagesShowEveryRowOnce(t *testing.T) {
 }
 
 // #77: a date without a day or month is shown as it is stored, not as another date.
+// A USE is a USE with a comment beside it: the session follows, and no pooled connection stays behind on the other database.
+func TestIntegrationUseWithComments(t *testing.T) {
+	root, ctx := open(t), context.Background()
+	home, other := root.CurrentDatabase(), "manydb_use_test"
+	if _, err := root.Exec(ctx, "CREATE DATABASE "+other, 0); err != nil {
+		t.Skipf("the test user cannot create a database: %v", err)
+	}
+	t.Cleanup(func() { root.Exec(ctx, "DROP DATABASE "+other, 0) })
+	agree := func(s db.Session, what, want string) {
+		t.Helper()
+		for range 4 {
+			r, err := s.Exec(ctx, "SELECT DATABASE()", 0)
+			if err != nil || r.Rows[0][0] != want || s.CurrentDatabase() != want {
+				t.Fatalf("%q: the session says %s, the server %v (%v), want %s", what, s.CurrentDatabase(), r, err, want)
+			}
+		}
+	}
+	for _, q := range []string{"/*!50000 USE %s */ -- the copy", "-- go\nUSE %s", "USE %s -- the copy", "/* x */ USE %s", "USE %s /* x */;", "# a note\nUSE %s;", "USE /* c */ %s", "/*!50000 USE %s */"} {
+		s := open(t)
+		r, err := s.Exec(ctx, fmt.Sprintf(q, other), 0)
+		if err != nil || r.Message != "Database changed" {
+			t.Fatalf("%q: %v %v", q, r, err)
+		}
+		agree(s, q, other)
+		pin, err := s.Pin(ctx) // a tab's own connection moves alone
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pin.Exec(ctx, fmt.Sprintf(q, home), 0); err != nil {
+			t.Fatal(err)
+		}
+		agree(pin, q, home)
+		agree(s, q, other)
+		pin.Close()
+	}
+	s := open(t)
+	for _, q := range []string{"/*!50000 USE %s */ -- the copy", "-- go\nUSE no_such_database", "/*!50000 USE no_such_database */", "/*!999999 USE " + other + " */", "/*!50000 SET @a = 1 */", "SELECT /*!40001 SQL_NO_CACHE */ 1"} {
+		s.Exec(ctx, q, 0)
+		agree(s, q, home)
+	}
+}
+
 func TestIntegrationPartialDates(t *testing.T) {
 	s := open(t, "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'")
 	name := tempTable(t, s)
