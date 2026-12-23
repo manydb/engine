@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+
 	"manydb/internal/db"
 )
 
@@ -126,6 +128,7 @@ func (s *session) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 	tbl := dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: old.Name})
 	alter := "ALTER TABLE " + tbl + " "
 	var out []string
+	converts := map[int]*db.Conversion{} // by the place in out
 
 	oldByName := map[string]db.Column{}
 	for _, c := range old.Columns {
@@ -188,6 +191,15 @@ func (s *session) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 			}
 			cur = append(cur[:i], append([]string{c.Name}, cur[i:]...)...)
 		}
+		if from, to := effType(o), effType(c); from != to && to != "Nullable("+from+")" && !strings.HasPrefix(o.Extra, "ALIAS ") && !strings.HasPrefix(o.Extra, "EPHEMERAL ") { // these two hold no data
+			back := o
+			back.Name = c.Name
+			conv := &db.Conversion{Ref: db.ObjRef{Schema: old.Schema, Name: old.Name}, Column: o.Name, Type: to, Undo: []string{alter + "MODIFY COLUMN " + colDef(back)}}
+			if (c.HasDef || c.Default != "") && !o.HasDef && o.Default == "" {
+				conv.Undo = append(conv.Undo, alter+"MODIFY COLUMN "+dialect.Quote(c.Name)+" REMOVE DEFAULT")
+			}
+			converts[len(out)] = conv
+		}
 		out = append(out, alter+"MODIFY COLUMN "+colDef(c)+pos)
 		if !c.HasDef && c.Default == "" && (o.HasDef || o.Default != "") {
 			out = append(out, alter+"MODIFY COLUMN "+dialect.Quote(c.Name)+" REMOVE DEFAULT")
@@ -196,7 +208,60 @@ func (s *session) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 	if nw.Name != old.Name {
 		out = append(out, "RENAME TABLE "+tbl+" TO "+dialect.QualifiedName(db.ObjRef{Schema: nw.Schema, Name: nw.Name}))
 	}
-	return stmts(out...), nil
+	planned := stmts(out...)
+	for i, c := range converts {
+		planned[i].Convert = c
+	}
+	return planned, nil
+}
+
+// convertible tries a change of a column's type on the values of the column. ClickHouse changes the definition first and
+// converts the data afterwards: when one value does not fit, nobody can read the column any more. _CAST is the function
+// that the server converts with, so its error is the one the change would end in.
+func (s *session) convertible(ctx context.Context, c *db.Conversion) error {
+	engine, err := s.rows(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", s.dbOf(c.Ref), c.Ref.Name)
+	if err != nil || len(engine) != 1 || !strings.HasSuffix(str(engine[0][0]), "MergeTree") { // the others convert nothing, and reading a Kafka table takes its messages
+		return err
+	}
+	read := func(expr string) error {
+		_, err := s.rows(ctx, "SELECT count() FROM "+dialect.QualifiedName(c.Ref)+" WHERE NOT ignore("+expr+")")
+		return err
+	}
+	col := dialect.Quote(c.Column)
+	err = read("_CAST(" + col + ", " + dialect.Literal(c.Type) + ")")
+	var ex *ch.Exception
+	if err == nil || !errors.As(err, &ex) {
+		return err
+	}
+	if ex.Code == codeDenied || ex.Code == codeNoFunction { // this account or this server cannot try it
+		return nil
+	}
+	if ctx.Err() == nil && read(col) != nil { // already unreadable: this may be the change that repairs it
+		return nil
+	}
+	return err
+}
+
+const (
+	codeNoFunction = 46
+	codeDenied     = 497
+)
+
+// unconvert gives a column its old type back after its values, one written since convertible looked for example, did
+// not fit the new one.
+func (s *session) unconvert(err error, c *db.Conversion) error {
+	var ex *ch.Exception
+	if !errors.As(err, &ex) || ex.Code != codeUnfinished {
+		return err // refused: the table was not touched
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for _, text := range c.Undo {
+		if _, uerr := s.run(ctx, text); uerr != nil {
+			return fmt.Errorf("%w (the column has its new type now and cannot be read, and setting it back failed: %v; run %s)", err, uerr, strings.Join(c.Undo, "; "))
+		}
+	}
+	return fmt.Errorf("%w (manydb gave the column its old type back, so the table can be read)", err)
 }
 
 func createTable(t *db.TableDef) ([]db.Statement, error) {

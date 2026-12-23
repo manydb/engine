@@ -10,6 +10,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	_ "manydb/internal/db/mariadb"
 	_ "manydb/internal/db/mysql"
 	_ "manydb/internal/db/postgres"
 	_ "manydb/internal/db/sqlite"
@@ -23,7 +24,7 @@ func TestRunServers(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
 	}
-	for env, url := range map[string]string{"MANYDB_TEST_URL_POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "MANYDB_TEST_URL_MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb"} {
+	for env, url := range map[string]string{"MANYDB_TEST_URL_POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "MANYDB_TEST_URL_MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb", "MANYDB_TEST_URL_MARIADB": "mariadb://manydb:manydb@127.0.0.1:53307/manydb"} {
 		t.Run(env, func(t *testing.T) {
 			if u := os.Getenv(env); u != "" {
 				url = u
@@ -48,6 +49,7 @@ func runOn(t *testing.T, c config.Connection) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sameAsFilterBar(t, s)
 	drop := func() {
 		for _, n := range []string{"qb_bills", "qb_people", "qb_orgs"} {
 			s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0)
@@ -160,6 +162,64 @@ func runOn(t *testing.T, c config.Connection) {
 		text, _, _ := SQL(dialect, q, nil)
 		if r, err := s.Exec(ctx, text, 10); err != nil || fmt.Sprint(r.Rows[0][0]) != "4" {
 			t.Errorf("full join: %v %v", r, err)
+		}
+	}
+}
+
+// sameAsFilterBar: a filter of the builder finds the rows that the filter bar finds, in the columns where text is not
+// simply compared (bytes, JSON, a computed column on SQLite).
+func sameAsFilterBar(t *testing.T, s db.Session) {
+	ctx, dialect := context.Background(), s.Caps().Dialect
+	const name = "qb_types"
+	s.Exec(ctx, "DROP VIEW IF EXISTS qb_types_v", 0)
+	s.Exec(ctx, "DROP TABLE IF EXISTS "+name, 0)
+	t.Cleanup(func() { s.Exec(ctx, "DROP VIEW IF EXISTS qb_types_v", 0); s.Exec(ctx, "DROP TABLE IF EXISTS "+name, 0) })
+	bytes := map[string]string{"postgres": "bytea", "mysql": "binary(3)", "sqlite": "blob"}[dialect]
+	lit := map[string]string{"postgres": `'\x0102ff'`}[dialect]
+	if lit == "" {
+		lit = "X'0102ff'"
+	}
+	for _, stmt := range []string{
+		"CREATE TABLE " + name + " (id int PRIMARY KEY, b " + bytes + ", j json)",
+		"INSERT INTO " + name + " VALUES (1, " + lit + `, '{"a": 1}'), (2, NULL, '5'), (3, NULL, '"abc"')`,
+		"CREATE VIEW qb_types_v AS SELECT id, id * 5 AS n FROM " + name,
+	} {
+		if _, err := s.Exec(ctx, stmt, 0); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	info := func(ref db.ObjRef) Info { cols, _ := s.Columns(ctx, ref); return Info{Columns: cols} }
+	for _, c := range []struct{ table, col, op, val, want string }{
+		{name, "b", "=", `\x0102ff`, "[1]"}, {name, "b", "IN", `\x0102ff, x`, "[1]"},
+		{name, "j", "=", `{"a": 1}`, "[1]"}, {name, "j", "<>", `{"a": 1}`, "[2 3]"}, {name, "j", "IN", `'{"a": 1}', 5`, "[1 2]"}, {name, "j", "=", `"abc"`, "[3]"},
+		{"qb_types_v", "n", ">", "5", "[2 3]"}, {"qb_types_v", "n", "=", "15", "[3]"}, {"qb_types_v", "n", "BETWEEN", "9 AND 11", "[2]"},
+	} {
+		q := Add(Query{}, db.ObjRef{Schema: s.CurrentSchema(), Name: c.table}, info)
+		q.Columns, q.Sort = []Column{{Table: c.table, Name: "id"}}, []Sort{{Table: c.table, Name: "id"}}
+		q.Groups = []Group{{Filters: []Filter{{Table: c.table, Name: c.col, Op: c.op, Value: c.val}}}}
+		text, _, err := SQL(s.Caps().Lexer(), q, TypesOf(q, info))
+		if err != nil {
+			t.Fatal(err)
+		}
+		built, err := s.Exec(ctx, text, 100)
+		if err != nil {
+			t.Errorf("%s: %v", text, err)
+			continue
+		}
+		bar, err := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Columns: []string{"id"}, Sort: []db.Sort{{Column: "id"}}, Limit: 100, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}})
+		if err != nil {
+			t.Errorf("filter bar, %s %s %s: %v", c.col, c.op, c.val, err)
+			continue
+		}
+		ids := func(r *db.Result) string {
+			out := []any{}
+			for _, row := range r.Rows {
+				out = append(out, row[0])
+			}
+			return fmt.Sprint(out)
+		}
+		if ids(built) != c.want || ids(bar) != c.want {
+			t.Errorf("%s %s %s: builder %s, filter bar %s, want %s\n%s", c.col, c.op, c.val, ids(built), ids(bar), c.want, text)
 		}
 	}
 }

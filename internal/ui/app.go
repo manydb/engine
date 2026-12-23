@@ -178,7 +178,7 @@ func (a *App) Init() tea.Cmd {
 	if a.passcodeSet() { // the app starts locked
 		a.lock()
 	}
-	if themeName(a.d.Cfg.Theme.Name) == "auto" {
+	if a.d.Cfg.Theme.Name == "auto" {
 		cmds = append(cmds, tea.RequestBackgroundColor) // answered by a BackgroundColorMsg
 	}
 	if up := a.d.Update; up != nil && a.d.Cfg.General.AutoUpdate {
@@ -705,7 +705,12 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 	case res.Action != "":
 		return a.run(res.Action)
 	case res.Unknown:
-		return a.notify(true, "no binding for that key after the prefix (C-d ? lists them)")
+		if w := a.ws(); w != nil {
+			if where := w.elsewhereKey(keymap.FromMsg(k)); where != "" {
+				return a.say("%s", where)
+			}
+		}
+		return a.notify(true, "no binding for that key after the prefix ("+keymap.Display(a.d.Keys.Prefix)+" ? lists them)")
 	case res.Pending:
 		return nil
 	case res.Passthrough:
@@ -1023,7 +1028,7 @@ func (a *App) whichKey(w int) []string {
 	pre := keymap.Display(a.d.Keys.Prefix)
 	out := []string{
 		a.th.Popup.Render(a.th.Border.Render(strings.Repeat("─", w))),
-		a.th.Popup.Render(fit(a.th.Prefix.Render(" "+pre+" … ")+a.th.Popup.Bold(true).Render(" press a key")+a.th.Popup.Foreground(lipgloss.Color(a.th.pal["dim"])).Render("   Esc cancels  ·  "+pre+" again sends it literally"), w)),
+		a.th.Popup.Render(fit(a.th.Prefix.Render(" "+pre+" … ")+a.th.Popup.Bold(true).Render(" press a key")+a.th.on(a.th.Popup, a.th.Dim).Render("   Esc cancels  ·  "+pre+" again sends it literally"), w)),
 	}
 	out = append(out, layout(local, title)...)
 	out = append(out, layout(global, "Global")...)
@@ -1059,7 +1064,7 @@ func (a *App) topParts() (l, right string) {
 		return l + bar.Render(plural(len(a.d.Conns), "connection")), ""
 	}
 	left, rightParts := w.crumbs(th)
-	return l + strings.Join(left, bar.Foreground(lipgloss.Color(th.pal["dim"])).Render(" ▸ ")), strings.Join(rightParts, bar.Render("  "))
+	return l + strings.Join(left, th.on(bar, th.Dim).Render(" ▸ ")), strings.Join(rightParts, bar.Render("  "))
 }
 
 // statusLine is the last line: the prefix badge and the table context on the left, the keys
@@ -1087,7 +1092,7 @@ func (a *App) statusLeft() string {
 	}
 	if w != nil {
 		if c := w.statusContext(); c != "" {
-			l += a.th.StatusBar.Foreground(lipgloss.Color(a.th.pal["dim"])).Render(" " + c + " ")
+			l += a.th.on(a.th.StatusBar, a.th.Dim).Render(" " + c + " ")
 		}
 	}
 	return l
@@ -1197,10 +1202,10 @@ func (a *App) withFillers(pairs []string, shown string) []string {
 }
 
 func (a *App) renderHints(pairs []string) string {
-	bar := lipgloss.NewStyle().Background(lipgloss.Color(a.th.pal["status_bg"]))
+	bar, label := a.th.StatusBar, a.th.on(a.th.StatusBar, a.th.Dim)
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
-		parts = append(parts, a.th.chip(pairs[i])+bar.Foreground(lipgloss.Color(a.th.pal["dim"])).Render(" "+pairs[i+1]))
+		parts = append(parts, a.th.chip(pairs[i])+label.Render(" "+pairs[i+1]))
 	}
 	return strings.Join(parts, bar.Render("  "))
 }

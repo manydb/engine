@@ -859,6 +859,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				continue
 			} else if ok && v != nil { // the type this document has, which may differ from the sample's
 				typ, old = typeName(v), v
+				if err := checkDocText(v, kv.Val, kv.Col); err != nil {
+					return nil, err
+				}
 			}
 			v, err := coerceSet(kv.Val, typ, kv.Col)
 			if err != nil && types[kv.Col] == "mixed" { // such a field may change its type

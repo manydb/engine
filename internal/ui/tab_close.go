@@ -122,9 +122,12 @@ func (t *queryTab) writeFrom(ed *Editor, force bool, done func(error) tea.Cmd) t
 	})
 }
 
-// likeFile is text, which has \n line ends, with the line ends of raw, the file it was read from. The unchanged lines
+// likeFile is text, which has \n line ends, with the byte order mark and the line ends of raw, the file it was read from. The unchanged lines
 // at the start and at the end keep the ones they have, the lines between get the one raw uses most.
 func likeFile(raw, text string) string {
+	if rest, ok := strings.CutPrefix(raw, db.BOM); ok {
+		return db.BOM + likeFile(rest, text)
+	}
 	if !strings.Contains(raw, "\r") {
 		return text
 	}
