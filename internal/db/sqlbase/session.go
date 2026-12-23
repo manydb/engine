@@ -37,6 +37,11 @@ type PinBackend interface {
 	Pin(ctx context.Context) (Backend, error)
 }
 
+// StreamBackend is a Backend that is no database/sql pool and can still read a whole result bit by bit (see db.RowStreamer).
+type StreamBackend interface {
+	Stream(ctx context.Context, text string, args []any, each func(*db.Result) error) error
+}
+
 // Engine describes one SQL engine. Catalog functions that an engine does not have stay nil.
 type Engine struct {
 	Label   string // "SQLite", used in messages
