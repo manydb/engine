@@ -500,8 +500,8 @@ const maxBatch = 100
 
 // Apply runs the statements. Cassandra has no transactions: when every statement is an INSERT/UPDATE/DELETE (and none is a
 // counter update, which cannot join a logged batch) they go in one LOGGED BATCH, which the cluster applies all-or-nothing
-// (eventually, and without isolation). Anything else, or more than maxBatch statements, runs one by one and stops at the
-// first error, and the error says how many were already applied.
+// (eventually, and without isolation). Anything else, more than maxBatch statements, or a batch the server finds too large
+// (batch_size_fail_threshold), runs one by one and stops at the first error, and the error says how many were already applied.
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate() // DDL may have changed column lists
 	if batchable(stmts) {
@@ -509,7 +509,11 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		for _, st := range stmts {
 			b.Query(st.Text, st.Args...)
 		}
-		if err := b.ExecContext(ctx); err != nil {
+		err := b.ExecContext(ctx)
+		if err != nil && strings.Contains(err.Error(), "Batch too large") { // refused before anything was applied
+			return s.oneByOne(ctx, stmts)
+		}
+		if err != nil {
 			var wt *gocql.RequestErrWriteTimeout
 			if errors.As(err, &wt) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gocql.ErrTimeoutNoResponse) {
 				return fmt.Errorf("batch of %d statements: %w (timed out: the batch may still be applied, verify the data before retrying)", len(stmts), err)
@@ -518,6 +522,10 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 		return nil
 	}
+	return s.oneByOne(ctx, stmts)
+}
+
+func (s *session) oneByOne(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		if err := s.query(st.Text, st.Args...).ExecContext(ctx); err != nil {
 			return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: Cassandra cannot roll back)",

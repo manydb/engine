@@ -92,3 +92,19 @@ func TestIntegrationFiltersOnFrozenValues(t *testing.T) {
 		}
 	}
 }
+
+// batch_size_fail_threshold is 50 KiB: a few long texts in one commit, or the last rows of an import, were refused.
+func TestIntegrationLargeRowsInOneCommit(t *testing.T) {
+	s := open(t)
+	qaTables(t, s, []string{"qa_large"}, "CREATE TABLE qa_large (id int PRIMARY KEY, v text)")
+	var cs []db.Change
+	for i := range 4 {
+		cs = append(cs, db.Change{Kind: db.Insert, ObjRef: ref("qa_large"), Set: []db.KeyVal{{Col: "id", Val: int64(i)}, {Col: "v", Val: strings.Repeat("x", 30<<10)}}})
+	}
+	if err := save(t, s, cs...); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(exec(t, s, "SELECT id FROM qa_large").Rows); n != 4 {
+		t.Errorf("%d of 4 rows", n)
+	}
+}
