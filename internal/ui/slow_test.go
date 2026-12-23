@@ -7,6 +7,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -402,7 +403,8 @@ func TestNoKeyWaitsForTheServer(t *testing.T) {
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_DATA_HOME", dir)
 	tried := map[string]bool{}
-	for name, open := range slowScreens {
+	for _, name := range slices.Sorted(maps.Keys(slowScreens)) { // in order: what was tried on one screen is left out on the next
+		open := slowScreens[name]
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var u *slowUI

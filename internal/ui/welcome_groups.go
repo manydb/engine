@@ -70,7 +70,7 @@ func (w *welcome) renameGroup(g string) tea.Cmd {
 			return w.a.fail(err)
 		}
 		return w.a.say("moved %s to %s", plural(n, "connection"), to)
-	}))
+	}).checked(w.a.connsIdle))
 	return nil
 }
 
@@ -92,7 +92,7 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 			if !slices.Contains(gone, ws.conn.Name) {
 				continue
 			}
-			if ws.applying || ws.jobCancel != nil { // a running import/export/backup is cut off like a commit
+			if ws.applying || ws.jobCancel != nil || ws.unsent() != "" { // a running import/export/backup is cut off like a commit
 				applying = append(applying, ws.conn.Name)
 			} else if ws.dirty() {
 				dirty = append(dirty, ws.conn.Name)
@@ -121,7 +121,7 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 			}
 			var open []*Workspace
 			for _, ws := range w.a.wss { // workspaces of the deleted connections go too
-				if slices.Contains(gone, ws.conn.Name) {
+				if slices.Contains(gone, ws.conn.Name) && !ws.applying && ws.jobCancel == nil && ws.unsent() == "" { // begun while the list was saved
 					ws.close()
 				} else {
 					open = append(open, ws)
@@ -137,6 +137,9 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 		})
 	})
 	f.validate = func(v map[string]string) error {
+		if w.a.connsBusy {
+			return errConnsBusy
+		}
 		if _, applying := openWarn(); len(applying) > 0 {
 			return fmt.Errorf("%s is still sending a change or running a background job: wait for it to finish", strings.Join(applying, ", "))
 		}

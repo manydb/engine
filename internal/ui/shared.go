@@ -47,7 +47,7 @@ func (w *Workspace) publish(title, name, folder string, askFolder bool, do func(
 		to, name := fs[max(0, slices.Index(labels, v["to"]))], strings.TrimSpace(v["name"])
 		var run func(overwrite bool) tea.Cmd
 		run = func(overwrite bool) tea.Cmd {
-			return w.a.queriesDo(func() error { return do(to.Path, strings.Trim(v["folder"], "/ "), name, overwrite) }, func(err error) tea.Cmd {
+			return w.a.queriesDo(name+" in "+to.Name, func() error { return do(to.Path, strings.Trim(v["folder"], "/ "), name, overwrite) }, func(err error) tea.Cmd {
 				if errors.Is(err, share.ErrExists) {
 					w.a.push(&confirmDlg{title: fmt.Sprintf("%s already has %s. Replace it for everyone?", to.Name, name), yes: "Replace", danger: true, onYes: func() tea.Cmd { return run(true) }})
 					return nil

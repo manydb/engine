@@ -1337,7 +1337,7 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 				qt.savedAs, open = "", append(open, qt)
 			}
 		}
-		return s.w.a.queriesDo(func() error {
+		return s.w.a.queriesDo("the saved query "+name, func() error {
 			cur, err := st.Read(q.Path) // the tab may have auto-saved since the list was read
 			if err != nil {
 				return err

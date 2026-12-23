@@ -25,7 +25,7 @@ func (s *sidebar) saveHistory() tea.Cmd {
 	}, func(v map[string]string) tea.Cmd {
 		path, hist, n := strings.TrimSpace(v["path"]), s.w.a.d.Hist, 0
 		return s.w.a.ifFree(func() tea.Cmd {
-			return s.w.a.offLoop(path, func() error {
+			return s.w.a.offWrite(path, path, func() error {
 				all, err := hist.List(conn, "", 0)
 				if err != nil {
 					return err
@@ -57,7 +57,7 @@ func (s *sidebar) importFile() tea.Cmd {
 					return s.w.a.fail(err)
 				}
 				return s.w.a.ifNoQuery("", q.Name, func() tea.Cmd {
-					return s.w.a.queriesDo(func() error {
+					return s.w.a.queriesDo("the saved query "+q.Name, func() error {
 						_, err := s.w.a.d.Queries.Save("", q.Name, q.Keywords, q.SQL)
 						return err
 					}, func(err error) tea.Cmd {

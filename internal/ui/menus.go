@@ -264,7 +264,7 @@ func (s *sidebar) queryMenu(q store.Query) tea.Cmd {
 			return w.reveal(s.queryFile(q))
 		case "delete_item":
 			w.a.push(&confirmDlg{title: "Delete saved query " + q.Name + "?", yes: "Delete", danger: true, onYes: func() tea.Cmd {
-				return w.a.queriesDo(func() error { return w.a.d.Queries.Delete(q.Path) }, func(err error) tea.Cmd {
+				return w.a.queriesDo("the deletion of "+q.Name, func() error { return w.a.d.Queries.Delete(q.Path) }, func(err error) tea.Cmd {
 					if err != nil {
 						return w.a.fail(err)
 					}
@@ -287,7 +287,7 @@ func (s *sidebar) queryFile(q store.Query) string {
 
 func (s *sidebar) moveQuery(q store.Query) tea.Cmd {
 	s.w.a.push(newForm("Move "+q.Name, []formField{{Key: "folder", Label: "Folder", Kind: fText, Value: q.Folder, Hint: "empty: the top level"}}, func(v map[string]string) tea.Cmd {
-		return s.w.a.queriesDo(func() error { return s.w.a.d.Queries.Move(q.Path, strings.Trim(v["folder"], "/ ")) }, func(err error) tea.Cmd {
+		return s.w.a.queriesDo("the saved query "+q.Name, func() error { return s.w.a.d.Queries.Move(q.Path, strings.Trim(v["folder"], "/ ")) }, func(err error) tea.Cmd {
 			if err != nil {
 				return s.w.a.fail(err)
 			}

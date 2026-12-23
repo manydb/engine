@@ -301,7 +301,7 @@ func writeAtomic(path string, fill func(io.Writer) error) error {
 // ifNoQuery runs run, after an overwrite confirm when a saved query of that name exists in folder.
 // shortcut: matches by name via List; use store.SaveIfAbsent once it exists.
 func (a *App) ifNoQuery(folder, name string, run func() tea.Cmd) tea.Cmd {
-	return a.queriesDo(nil, func(error) tea.Cmd {
+	return a.queriesDo("", nil, func(error) tea.Cmd {
 		for _, q := range a.queries {
 			if q.Name == name && q.Folder == folder && !q.Shared {
 				a.push(&confirmDlg{title: "Overwrite saved query " + name + "?", yes: "Overwrite", danger: true, onYes: run})

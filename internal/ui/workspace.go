@@ -570,13 +570,14 @@ func (w *Workspace) openObject(ref db.ObjRef, newTab bool) tea.Cmd {
 	return w.addTab(nt)
 }
 
+// indexOf is the place of t in ts, -1 when it is not there (any more).
 func indexOf(ts []tabber, t tabber) int {
 	for i := range ts {
 		if ts[i] == t {
 			return i
 		}
 	}
-	return 0
+	return -1
 }
 
 func (w *Workspace) showDDL(ref db.ObjRef) tea.Cmd {
@@ -996,13 +997,13 @@ func (w *Workspace) disconnect() tea.Cmd {
 	if n := w.runs(); n > 0 {
 		lines = append(lines, runsLost(n, w.conn.Name))
 	}
-	if w.commitWaits(nil) {
-		lines = append(lines, notSentYet)
+	if why := w.unsent(); why != "" {
+		lines = append(lines, why)
 	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
-	w.a.push(&confirmDlg{title: "Disconnect " + w.conn.Name + "?", lines: lines, yes: "Disconnect", danger: w.dirty() || w.jobCancel != nil, onYes: func() tea.Cmd {
+	w.a.push(&confirmDlg{title: "Disconnect " + w.conn.Name + "?", lines: lines, yes: "Disconnect", danger: w.dirty() || w.jobCancel != nil || w.unsent() != "", onYes: func() tea.Cmd {
 		w.close()
 		for i, x := range w.a.wss {
 			if x == w {
@@ -1249,7 +1250,7 @@ func (w *Workspace) openAnything() tea.Cmd {
 	}}
 	p.hint = "Enter: open   Alt+Enter: new tab   Tab: complete   Esc: close"
 	w.a.push(p)
-	return w.a.queriesDo(nil, func(error) tea.Cmd { // the list on hand may be old
+	return w.a.queriesDo("", nil, func(error) tea.Cmd { // the list on hand may be old
 		readQs()
 		all = slices.Concat(objects(), queries, rest)
 		p.keepItem()

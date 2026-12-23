@@ -120,7 +120,8 @@ func (w *Workspace) startPlan(p *planJob) tea.Cmd {
 	p.began, w.plan = time.Now(), p
 	id, plan := w.id, p.draft.plan
 	cmd := func() tea.Msg {
-		stmts, err := plan()
+		var stmts []db.Statement
+		err := safely(func() (err error) { stmts, err = plan(); return err })
 		return wsMsg{ws: id, tab: -2, msg: plannedMsg{p: p, stmts: stmts, err: err}}
 	}
 	if w.a.d.NoTimers {
@@ -215,19 +216,30 @@ func (w *Workspace) planned(m plannedMsg) tea.Cmd {
 	if strings.HasPrefix(w.a.toast, "preparing the statements…") {
 		w.a.toast = ""
 	}
-	n := len(w.a.overlays)
-	cmd := p.use(m.stmts)
-	if w.a.term.lastKey.After(p.began) && len(w.a.overlays) > n { // keys meant for the screen below must not answer it
-		until := time.Now().Add(stray)
-		switch d := w.a.overlays[len(w.a.overlays)-1].(type) {
-		case *confirmDlg:
-			d.armed = until
-		case *textViewDlg:
-			d.armed = until
+	return w.a.lateDialog(p.began, func() tea.Cmd { return p.use(m.stmts) })
+}
+
+// lateDialog runs f, the end of something that began at began. A dialog that f opens ignores keys for a moment when there
+// were any since: they were meant for the screen below and must not answer it.
+func (a *App) lateDialog(began time.Time, f func() tea.Cmd) tea.Cmd {
+	top := func() Overlay {
+		if len(a.overlays) == 0 {
+			return nil
 		}
+		return a.overlays[len(a.overlays)-1]
+	}
+	was := top()
+	cmd := f()
+	if d, ok := top().(interface{ arm(time.Time) }); ok && top() != was && a.term.lastKey.After(began) {
+		d.arm(time.Now().Add(stray))
 	}
 	return cmd
 }
+
+func (d *confirmDlg) arm(t time.Time)  { d.armed = t }
+func (d *textViewDlg) arm(t time.Time) { d.armed = t }
+func (d *pickerDlg) arm(t time.Time)   { d.armed = t }
+func (d *formDlg) arm(t time.Time)     { d.armed = t }
 
 // stray is how long a dialog that pops up by itself ignores keys.
 const stray = 700 * time.Millisecond
@@ -245,6 +257,17 @@ func (w *Workspace) dropPlan(t tabber) (commit bool) {
 // commitWaits: a commit of t (nil: of any tab) is still being prepared.
 func (w *Workspace) commitWaits(t tabber) bool {
 	return w.plan != nil && w.plan.commit && (t == nil || w.plan.tab.ID() == t.ID())
+}
+
+// unsent says what is lost when w goes away now: something was confirmed, and its statements are still being prepared.
+func (w *Workspace) unsent() string {
+	switch {
+	case w.commitWaits(nil):
+		return notSentYet
+	case w.plan != nil && w.plan.tab == nil:
+		return "The change you asked for in " + w.conn.Name + " has not been sent yet: its statements are still being prepared."
+	}
+	return ""
 }
 
 const notSentYet = "The commit you asked for has not been sent yet: its statements are still being prepared."

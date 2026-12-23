@@ -80,7 +80,7 @@ func (t *queryTab) fileEditor() *Editor {
 // writeBack saves the file's editor (not the focused scratch pane) to the file the tab came from.
 func (t *queryTab) writeBack(done func(error) tea.Cmd) tea.Cmd {
 	path, text := t.file, t.fileEditor().Text()
-	return t.ws.a.offLoop(path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+	return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
 		if err == nil {
 			t.fileText = text
 		}
@@ -187,6 +187,8 @@ func (t *queryTab) askSave(then func() tea.Cmd) {
 					switch {
 					case err != nil:
 						return t.ws.a.fail(err)
+					case t.closed: // saved and closed twice, or its connection is gone
+						return nil
 					case t.fileDirty(): // typed on while it was being written
 						t.askSave(then)
 						return nil

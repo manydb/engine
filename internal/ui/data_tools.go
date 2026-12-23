@@ -176,7 +176,7 @@ func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 	}, func(v map[string]string) tea.Cmd {
 		var up, down string
 		dir := config.ExpandFolder(v["dir"])
-		return w.a.offLoop(dir, func() (err error) {
+		return w.a.offWrite(dir, "the migration files", func() (err error) {
 			up, down, err = tools.SaveMigration(dir, v["style"], v["name"], m, time.Now())
 			return err
 		}, func(err error) tea.Cmd {

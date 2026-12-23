@@ -81,6 +81,7 @@ func (w *welcome) importConns() tea.Cmd {
 		}
 		return w.a.say("%s", msg)
 	})
+	f.validate = w.a.connsIdle
 	f.verify = func(v map[string]string) (func() error, func()) { // a missing file or a wrong passphrase keeps the form open
 		var got []config.Connection
 		var left []string

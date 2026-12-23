@@ -466,8 +466,11 @@ func (w *welcome) remove() tea.Cmd {
 	}
 	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: []string{"This removes it from connections.toml. The database itself is untouched."}, yes: "Delete", danger: true,
 		onYes: func() tea.Cmd {
-			old := w.a.d.Conns
-			return w.a.storeConns(append(old[:r.idx:r.idx], old[r.idx+1:]...), nil, func(err error) tea.Cmd {
+			old, i := w.a.d.Conns, w.find(r.conn.Name, r.idx)
+			if i < 0 {
+				return w.a.fail(errGone(r.conn.Name))
+			}
+			return w.a.storeConns(append(old[:i:i], old[i+1:]...), nil, func(err error) tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
@@ -477,6 +480,19 @@ func (w *welcome) remove() tea.Cmd {
 			})
 		}})
 	return nil
+}
+
+// find is where the connection of that name is now, -1 when it is gone: the list can change while a dialog is open or a
+// save is on its way. at is where it was.
+func (w *welcome) find(name string, at int) int {
+	if at < len(w.a.d.Conns) && w.a.d.Conns[at].Name == name {
+		return at
+	}
+	return slices.IndexFunc(w.a.d.Conns, func(c config.Connection) bool { return c.Name == name })
+}
+
+func errGone(name string) error {
+	return fmt.Errorf("%s is not in the list any more: nothing was changed", name)
 }
 
 func (w *welcome) importURL() tea.Cmd {
@@ -547,6 +563,13 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 	if c.Keychain != "" {
 		pwHint = "in the keychain; type to replace it"
 	}
+	was := c.Name
+	now := func() int { // where the edited connection is, -1 for a new one
+		if idx < 0 {
+			return -1
+		}
+		return w.find(was, idx)
+	}
 	title := "New connection"
 	if idx >= 0 {
 		title = "Edit connection"
@@ -592,15 +615,21 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "options_note", Label: "", Kind: fLabel, Value: "driver extras as key=value, separated by ' ;; ' (DynamoDB: region=..., Cassandra: keyspace=...)"},
 		{Key: "bootstrap", Label: "Bootstrap SQL", Kind: fText, Value: strings.Join(c.Bootstrap, " ;; ")},
 		{Key: "note", Label: "", Kind: fLabel, Value: "statements run on every new connection, separated by ' ;; '"},
-	}, func(v map[string]string) tea.Cmd { return w.save(v, idx) })
+	}, func(v map[string]string) tea.Cmd { return w.save(v, now()) })
 	f.validate = func(v map[string]string) error {
-		_, err := w.build(v, idx)
+		if w.a.connsBusy {
+			return errConnsBusy
+		}
+		if idx >= 0 && now() < 0 {
+			return errGone(was)
+		}
+		_, err := w.build(v, now())
 		return err
 	}
 	f.submit = "Enter: save"
 	f.hotHint = "Ctrl+t: test   Ctrl+o: password cmd preset"
 	f.hotkeys = map[string]func(map[string]string) tea.Cmd{"ctrl+t": func(v map[string]string) tea.Cmd {
-		c, err := w.build(v, idx)
+		c, err := w.build(v, now())
 		if err != nil {
 			return w.a.fail(err)
 		}

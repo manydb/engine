@@ -33,12 +33,19 @@ type lockDlg struct {
 // quit is the lock screen's way out: the bound quit key after the prefix. Dialogs cannot open over the lock, so
 // uncommitted changes are confirmed by pressing it a second time.
 func (l *lockDlg) quit() tea.Cmd {
+	ask := ""
+	if len(l.a.writes.pending()) > 0 {
+		ask = "something is still being saved"
+	}
 	for _, w := range l.a.wss {
-		if (w.dirty() || w.applying) && !l.armed {
-			l.armed = true
-			l.err = "uncommitted changes will be lost: press " + boundKey(l.a.d.Keys, keymap.Global, "quit") + " again to quit"
-			return nil
+		if w.dirty() || w.applying || w.unsent() != "" {
+			ask = "uncommitted changes will be lost"
 		}
+	}
+	if ask != "" && !l.armed {
+		l.armed = true
+		l.err = ask + ": press " + boundKey(l.a.d.Keys, keymap.Global, "quit") + " again to quit"
+		return nil
 	}
 	return l.a.quitNow()
 }

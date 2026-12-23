@@ -61,6 +61,7 @@ type App struct {
 	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
 	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
 	offWork     atomic.Int64             // offLoop work on its way; the tests wait for it
+	writes      writes                   // what is being saved off the loop (offWrite)
 	queries     []store.Query            // the saved queries as last read (readQueries)
 	queriesAt   time.Time
 	queriesBusy int  // reads of them on their way
@@ -770,12 +771,13 @@ func (a *App) quitNow() tea.Cmd {
 }
 
 // End is called once the program has stopped, for whatever reason. A signal (kill, a closed terminal window) stops it
-// without a word to Update, so the tabs are remembered and the connections closed here.
-func (a *App) End() {
+// without a word to Update, so the tabs are remembered and the connections closed here. It returns what could not be saved.
+func (a *App) End() (lost []string) {
 	if !a.quit {
 		a.quitNow()
 	}
 	a.settle(3 * time.Second)
+	return a.writes.lost()
 }
 
 func (a *App) confirmQuit() tea.Cmd {
@@ -812,9 +814,9 @@ func (a *App) confirmQuit() tea.Cmd {
 		}
 	}
 	for _, w := range a.wss {
-		if w.commitWaits(nil) {
-			title = cmp.Or(title, "A commit has not been sent yet. Quit anyway?")
-			lines = append(lines, notSentYet)
+		if why := w.unsent(); why != "" {
+			title = cmp.Or(title, map[bool]string{true: "A commit has not been sent yet. Quit anyway?", false: "A change has not been sent yet. Quit anyway?"}[w.commitWaits(nil)])
+			lines = append(lines, why)
 		}
 	}
 	for _, w := range a.wss {
@@ -828,6 +830,10 @@ func (a *App) confirmQuit() tea.Cmd {
 			title = cmp.Or(title, "Quit with uncommitted changes?")
 			lines = append(lines, editsLost(n, w.conn.Name))
 		}
+	}
+	if names := a.writes.pending(); len(names) > 0 {
+		title = cmp.Or(title, "Something is still being saved. Quit anyway?")
+		lines = append(lines, "Quitting waits up to three seconds for "+strings.Join(names, ", ")+".")
 	}
 	if title == "" {
 		return quit()

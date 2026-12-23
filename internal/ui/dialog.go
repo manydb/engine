@@ -324,6 +324,7 @@ type formDlg struct {
 	verify func(vals map[string]string) (work func() error, done func())
 	verSeq int // the check on its way; a key that changes the form or closes it ends it
 	verNow bool
+	armed  time.Time // as confirmDlg.armed
 }
 
 // check runs f's verify and submits f when it passes. A form that was closed or changed meanwhile is left alone.
@@ -414,6 +415,9 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 			fl.edit.Handle(m)
 		}
 	case tea.KeyPressMsg:
+		if time.Now().Before(f.armed) {
+			return f, nil
+		}
 		ks := m.Keystroke()
 		if h, ok := f.hotkeys[ks]; ok {
 			return f, h(f.values())
@@ -627,6 +631,7 @@ type pickItem struct {
 }
 
 type pickerDlg struct {
+	armed   time.Time // as confirmDlg.armed
 	title   string
 	items   []pickItem
 	q       lineEdit
@@ -680,6 +685,9 @@ func (p *pickerDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 		p.q.Handle(m)
 		p.refresh()
 	case tea.KeyPressMsg:
+		if time.Now().Before(p.armed) {
+			return p, nil
+		}
 		ks := m.Keystroke()
 		if f, ok := p.keys[ks]; ok {
 			if len(items) == 0 {

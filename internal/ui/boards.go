@@ -27,14 +27,14 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 			return w.a.fail(fmt.Errorf("a board needs a name"))
 		}
 		nb := board.FromChart(name, rv.stmt, spec)
-		return w.a.boardDo(nb.Save, func() tea.Cmd { return w.a.say("saved board %s: open it with the metrics key", name) })
+		return w.a.boardDo(name, nb.Save, func() tea.Cmd { return w.a.say("saved board %s: open it with the metrics key", name) })
 	}))
 	return nil
 }
 
 // boardDo changes the board files, off the UI loop: some are in shared folders.
-func (a *App) boardDo(work func() error, done func() tea.Cmd) tea.Cmd {
-	return a.offLoop("boards", work, func(err error) tea.Cmd {
+func (a *App) boardDo(name string, work func() error, done func() tea.Cmd) tea.Cmd {
+	return a.offWrite("boards", "the board "+name, work, func(err error) tea.Cmd {
 		if err != nil {
 			return a.fail(err)
 		}
@@ -48,7 +48,7 @@ func (w *Workspace) duplicateBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 	}
 	nb := b
 	nb.Path, nb.Shared = "", false
-	return w.a.boardDo(func() error {
+	return w.a.boardDo(b.OwnName()+" copy", func() error {
 		for n := 1; ; n++ {
 			nb.Name = b.OwnName() + " copy"
 			if n > 1 {
@@ -147,7 +147,7 @@ func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 			p.Format = v["format"]
 		}
 		nb := board.Board{Name: strings.TrimSpace(v["name"]), Panels: []board.Panel{p}}
-		return w.a.boardDo(nb.Save, func() tea.Cmd { return tea.Batch(done(), w.a.say("created board %s", nb.Name)) })
+		return w.a.boardDo(nb.Name, nb.Save, func() tea.Cmd { return tea.Batch(done(), w.a.say("created board %s", nb.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		k, q := v["kind"], strings.TrimSpace(v["query"])
@@ -187,7 +187,7 @@ func (w *Workspace) renameBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 		}
 		nb := b
 		nb.Name, nb.Path = name, ""
-		return w.a.boardDo(func() error {
+		return w.a.boardDo(name, func() error {
 			if err := nb.Save(); err != nil {
 				return err
 			}
@@ -205,7 +205,7 @@ func (w *Workspace) deleteBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 		{Kind: fLabel, Value: "This removes " + b.Path + "."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(map[string]string) tea.Cmd {
-		return w.a.boardDo(func() error { return removeBoardFile(b.Path) }, func() tea.Cmd { return tea.Batch(done(), w.a.say("deleted board %s", b.Name)) })
+		return w.a.boardDo(b.Name, func() error { return removeBoardFile(b.Path) }, func() tea.Cmd { return tea.Batch(done(), w.a.say("deleted board %s", b.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != b.Name {

@@ -597,9 +597,9 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 
 // Close cancels a running statement when the tab goes away.
 func (t *queryTab) Close() {
-	if text := t.ed.Text(); t.autoBusy && text != t.lastAuto && t.savedAs != "" { // typed while the last auto-save was on its way
+	if text := t.ed.Text(); t.ws.a.d.Cfg.Editor.AutoSaveQueries && t.autoBusy && text != t.lastAuto && t.savedAs != "" { // typed while the last auto-save was on its way
 		st, path := t.ws.a.d.Queries, t.savedAs
-		t.ws.a.behind("queries", func() { st.Update(path, text) })
+		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, nil) // a failure is told when manydb ends
 	}
 	t.closed = true
 	t.closeCursors()
@@ -847,7 +847,7 @@ func (t *queryTab) autoSave() tea.Cmd {
 func (t *queryTab) updateSaved(text string, done func(error) tea.Cmd) tea.Cmd {
 	st, path := t.ws.a.d.Queries, t.savedAs
 	t.autoBusy, t.lastAuto = true, text
-	return t.ws.a.offLoop("queries", func() error { return st.Update(path, text) }, func(err error) tea.Cmd {
+	return t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, func(err error) tea.Cmd {
 		t.autoBusy = false
 		return done(err)
 	})
@@ -1174,10 +1174,13 @@ func (t *queryTab) addToQueries() tea.Cmd {
 		}
 		folder := strings.Trim(v["folder"], "/ ")
 		return t.ws.a.ifNoQuery(folder, v["name"], func() tea.Cmd {
-			return t.ws.a.saveQuery(folder, v["name"], kws, text, func(q store.Query) {
-				if text == t.ed.Text() { // the whole buffer was saved: keep auto-saving it
-					t.savedAs, t.lastAuto = q.Path, text
+			whole := text == t.ed.Text()
+			return t.ws.a.saveQuery(folder, v["name"], kws, text, func(q store.Query) tea.Cmd {
+				if !whole {
+					return nil
 				}
+				t.savedAs, t.lastAuto = q.Path, text // the whole buffer was saved: keep auto-saving it
+				return t.autoSave()                  // what was typed meanwhile
 			})
 		})
 	}).checked(savedQueryName))
@@ -1193,7 +1196,7 @@ func (t *queryTab) saveAs() tea.Cmd {
 		text := t.ed.Text()
 		return t.ws.a.ifFree(func() tea.Cmd {
 			ed := t.ed
-			return t.ws.a.offLoop(path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
 				if err != nil {
 					return t.ws.a.fail(err)
 				}

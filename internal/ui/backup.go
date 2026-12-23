@@ -74,6 +74,7 @@ func (w *Workspace) toolPaths() tea.Cmd {
 		}
 		return w.a.say("tool paths saved")
 	})
+	f.validate = w.a.connsIdle
 	f.verify = func(v map[string]string) (func() error, func()) {
 		return func() error {
 			for _, n := range names {

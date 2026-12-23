@@ -315,7 +315,9 @@ func run() error {
 		go func() { <-hup; prog.Send(tea.QuitMsg{}) }()
 	}
 	_, err = prog.Run()
-	app.End()
+	for _, line := range app.End() {
+		fmt.Fprintln(os.Stderr, "manydb:", line)
+	}
 	return err
 }
 
