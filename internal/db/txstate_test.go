@@ -95,3 +95,26 @@ func TestMovesNames(t *testing.T) {
 		}
 	}
 }
+
+// Only a statement that is the verb and nothing else may be answered without sending it.
+func TestLoneTxVerb(t *testing.T) {
+	for _, d := range []string{"oracle", "mssql"} {
+		for stmt, want := range map[string]int{
+			"BEGIN": 1, "begin;": 1, "-- c\nBEGIN /* x */ TRANSACTION ;": 1, "BEGIN TRAN": 1, "COMMIT": -1, "commit work;": -1, "ROLLBACK": -1, "rollback tran": -1,
+			"BEGIN TRANSACTION\nUPDATE t SET a = 1\nCOMMIT": 0, "BEGIN TRAN t1": 0, "BEGIN UPDATE t SET a = 1 END": 0, "BEGIN TRY SELECT 1 END TRY": 0, "BEGIN NULL; END;": 0,
+			"COMMIT TRAN t1": 0, "ROLLBACK TRAN t1": 0, "ROLLBACK TO a": 0, "COMMIT COMMENT 'x'": 0, "COMMIT SELECT 1": 0, "BEGIN;UPDATE t SET a = 1": 0,
+			"END": 0, "END;": 0, "END TRY": 0, "ABORT": 0, "SAVE TRANSACTION a": 0, "": 0, "SELECT 'BEGIN'": 0, "'BEGIN'": 0, `"BEGIN"`: 0,
+		} {
+			if got := LoneTxVerb(d, stmt); got != want {
+				t.Errorf("%s %q = %d, want %d", d, stmt, got, want)
+			}
+		}
+	}
+	if TxVerb("postgres", "END") != -1 || TxVerb("mssql", "END") != 0 {
+		t.Error("END ends a transaction on PostgreSQL and a block on SQL Server")
+	}
+	got := Split("oracle", "BEGIN;\nUPDATE t SET a = 1;\nCOMMIT;\nBEGIN NULL; END;\n/\nBEGIN\n  p; END;")
+	if len(got) != 5 || got[0].Text != "BEGIN" || got[3].Text != "BEGIN NULL; END;" {
+		t.Errorf("%+v", got)
+	}
+}
