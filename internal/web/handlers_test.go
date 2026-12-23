@@ -133,6 +133,20 @@ func TestTSQLWriteBehindSelectIsGated(t *testing.T) {
 	}
 }
 
+// A commit that broke off half way names the changes it saved, so that the browser does not send them again.
+func TestApplySaysWhatWasSaved(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	ss := e.s.sessions[id]
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{1}, "inserts": []any{map[string]any{"name": "new"}, map[string]any{"name": "bad"}}})
+	ss.o.Sess = &unconfirmed{ss.o.Sess, db.StoppedAt(2, errors.New("duplicate key"))}
+	code, out := e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p["planId"], "confirmed": true}, "tok")
+	if code != 400 || fmt.Sprint(out["saved"]) != "[0 1]" || out["changes"] != 3.0 || out["partial"] != true { // partial also where the engine says it has transactions (Redis)
+		t.Errorf("%d %v", code, out)
+	}
+}
+
 // unconfirmed is a session whose commit breaks before the server answers.
 type unconfirmed struct {
 	db.Session
