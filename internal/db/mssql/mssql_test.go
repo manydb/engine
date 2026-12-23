@@ -111,6 +111,31 @@ func TestModifyColumn(t *testing.T) {
 	}
 }
 
+// ALTER COLUMN drops what it does not repeat.
+func TestModifyColumnKeepsProperties(t *testing.T) {
+	const mask = "MASKED WITH (FUNCTION = 'partial(1,\"SPARSE\",0)')"
+	for _, c := range []struct{ typ, extra, to, want string }{
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "varchar(30)", "varchar(30) COLLATE Latin1_General_BIN NULL"},
+		{"varchar(10)", mask, "varchar(80)", "varchar(80) " + mask + " NULL"},
+		{"int", "SPARSE", "bigint", "bigint SPARSE NULL"},
+		{"varchar(10)", mask + " SPARSE COLLATE Latin1_General_BIN", "varchar(20)", "varchar(20) COLLATE Latin1_General_BIN SPARSE " + mask + " NULL"},
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "int", "int NULL"},
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "varchar(10) COLLATE Latin1_General_CI_AS", "varchar(10) COLLATE Latin1_General_CI_AS NULL"},
+		{"int", "IDENTITY(1,1) MASKED WITH (FUNCTION = 'default()')", "bigint", "bigint MASKED WITH (FUNCTION = 'default()') NULL"},
+	} {
+		got, _ := modifyColumn("[t]", db.Column{Name: "a", Type: c.typ, Extra: c.extra, Nullable: true}, db.Column{Name: "a", Type: c.to, Extra: c.extra, Nullable: true})
+		if want := "ALTER TABLE [t] ALTER COLUMN [a] " + c.want; len(got) != 1 || got[0] != want {
+			t.Errorf("%s %s: %q, want %q", c.typ, c.extra, got, want)
+		}
+	}
+	if got := engine.ColumnSQL(db.Column{Name: "a", Type: "int", Default: "0", HasDef: true, Extra: "IDENTITY(1,1) MASKED WITH (FUNCTION = 'default()')"}); got != "[a] int MASKED WITH (FUNCTION = 'default()') DEFAULT 0 NOT NULL IDENTITY(1,1)" {
+		t.Errorf("definition %q", got)
+	}
+	if fixed := engine.FixedExtra; fixed("IDENTITY(1,1) SPARSE") != "IDENTITY(1,1)" || fixed("AS ([a]+' SPARSE ')") != "AS ([a]+' SPARSE ')" || fixed("SPARSE x") != "x" {
+		t.Error("only the properties of ALTER COLUMN may be edited")
+	}
+}
+
 func TestAdminRefusals(t *testing.T) {
 	for name, f := range map[string]func() error{
 		"bad collation": func() error {
