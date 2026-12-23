@@ -58,3 +58,16 @@ func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestInsertsBringTheDocumentTheyCopy(t *testing.T) {
+	c := &cached{ref: db.ObjRef{Name: "t"}, res: &db.Result{Columns: []db.ResultColumn{{Name: "a"}}}}
+	req := editReq{Inserts: []map[string]Val{{"a": {"5"}}, {"a": {"6"}}}, Like: []string{`{"a":5}`, ""}}
+	got, err := buildChanges(c, req)
+	if err != nil || len(got) != 2 || got[0].Like != `{"a":5}` || got[1].Like != "" {
+		t.Errorf("%+v %v", got, err)
+	}
+	req.Like = req.Like[:1]
+	if _, err := buildChanges(c, req); err == nil {
+		t.Error("a document too few was accepted")
+	}
+}

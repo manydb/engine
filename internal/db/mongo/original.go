@@ -113,8 +113,10 @@ func keepTypes(v, old any) any {
 	return v
 }
 
-// literalName: $set reads a dot as a path and refuses a leading $, so such a field needs $setField.
-func literalName(n string) bool { return strings.Contains(n, ".") || strings.HasPrefix(n, "$") }
+// literalName: $set reads a dot as a path and refuses a leading $ and an empty name, so such a field needs $setField.
+func literalName(n string) bool {
+	return n == "" || strings.Contains(n, ".") || strings.HasPrefix(n, "$")
+}
 
 func literalNames(ds ...bson.D) bool {
 	for _, d := range ds {

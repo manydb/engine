@@ -50,10 +50,18 @@
     m.count = m.countDocuments;
     m.remove = m.deleteMany;
     m.insert = function (d) { return Array.isArray(d) ? m.insertMany(d) : m.insertOne(d); };
-    return new Proxy(m, {
-      get: function (t, p) {
+    return callable(m, name, function (p) { return mkColl(dbn, name + "." + p); });
+  }
+
+  // A name that is no method is a collection (db.a.b). Calling it is a method this shell does not have.
+  function callable(m, name, coll) {
+    return new Proxy(function () {}, {
+      get: function (_, p) {
         if (typeof p !== "string") return undefined;
-        return hasOwn(t, p) ? t[p] : mkColl(dbn, name + "." + p);
+        return hasOwn(m, p) ? m[p] : coll(p);
+      },
+      apply: function () {
+        throw new Error("the method " + name.slice(name.lastIndexOf(".") + 1) + "() is not available here: send the server's own command with db.runCommand({...})");
       }
     });
   }
@@ -70,12 +78,7 @@
       runCommand: function (c) { return call(dbn, "", "runCommand", [c]); },
       adminCommand: function (c) { return call("admin", "", "runCommand", [c]); }
     };
-    return new Proxy(m, {
-      get: function (t, p) {
-        if (typeof p !== "string") return undefined;
-        return hasOwn(t, p) ? t[p] : mkColl(dbn, p);
-      }
-    });
+    return callable(m, dbn, function (p) { return mkColl(dbn, p); });
   }
   g.db = mkDB(__db);
 

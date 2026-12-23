@@ -713,7 +713,7 @@ func TestPlanAdminErrors(t *testing.T) {
 }
 
 func TestFilterQuotingAndTypes(t *testing.T) {
-	if got := splitList(`'x,y', z, "a,b"`); len(got) != 3 || got[0] != "x,y" || got[1] != "z" || got[2] != "a,b" {
+	if got := db.SplitList(`'x,y', z, "a,b"`); len(got) != 3 || got[0] != "x,y" || got[1] != "z" || got[2] != "a,b" {
 		t.Errorf("splitList = %q", got)
 	}
 	if lo, hi, err := splitBetween(`'A AND B' and 'Z'`); err != nil || lo != "'A AND B'" || hi != "'Z'" {

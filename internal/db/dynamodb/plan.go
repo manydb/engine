@@ -64,6 +64,12 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
 	stored, unread := s.storedTypes(changes)
 	for i, c := range changes {
+		if c.Kind == db.Insert && c.Like != "" {
+			var err error
+			if c, stored[i], err = copyOf(c); err != nil {
+				return nil, err
+			}
+		}
 		m, err := s.planMeta(c.Name)
 		if err != nil {
 			return nil, err
@@ -83,6 +89,41 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// copyOf puts the values of the copied item in place of the text that the new row shows for them, which looks the same for 5
+// and '5'. The map has the type of each attribute of that item, for the values that were changed.
+func copyOf(c db.Change) (_ db.Change, _ map[string]string, _ error) {
+	var item map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(c.Like), &item); err != nil {
+		return c, nil, fmt.Errorf("the copied item cannot be read: %w", err)
+	}
+	set, own := make([]db.KeyVal, len(c.Set)), map[string]string{}
+	for i, kv := range c.Set {
+		set[i] = kv
+		raw, ok := item[kv.Col]
+		if !ok {
+			continue
+		}
+		v, err := parseJSON(string(raw))
+		if err != nil {
+			return c, nil, err
+		}
+		av, err := fromJSON(v)
+		if err != nil {
+			return c, nil, fmt.Errorf("attribute %s: %w", kv.Col, err)
+		}
+		old := cell(av)
+		if old == nil {
+			continue
+		}
+		own[kv.Col] = typeName(av)
+		if !db.IsNull(kv.Val) && kv.Val != db.Default && db.FormatValue(old) == db.FormatValue(kv.Val) {
+			set[i].Val = av
+		}
+	}
+	c.Set = set
+	return c, own, nil
 }
 
 // withTypes is the table's structure with the types this item holds in place of the ones sampled from the table. A new value
