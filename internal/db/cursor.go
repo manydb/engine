@@ -52,6 +52,12 @@ func RerunNotice(why string) string {
 	return "The statement ran again (" + why + "), so rows that changed in between may differ"
 }
 
+// ReorderedNotice is what they say when the rows of the second run do not start with the ones that were on screen.
+const ReorderedNotice = "The statement ran again and its rows came in another order, so the whole result was replaced"
+
+// UnorderedNote is what they say about a page that is Unordered.
+const UnorderedNote = "The pages of this table have no fixed order: a row may be on two of them, and another on none. Sort by a column with different values."
+
 // CursorStatement reports a statement a cursor may keep open: one plain SELECT / WITH that writes and locks nothing.
 func CursorStatement(lexer, stmt string) bool {
 	if _, ok := DialectFor(lexer); !ok || !IsReadOnly(lexer, stmt) || len(Split(lexer, stmt)) != 1 {
@@ -250,7 +256,7 @@ func (h *heldCursor) Next(ctx context.Context, limit int) (*Result, error) {
 	return res, nil
 }
 
-func closeCursors(server, why string, match func(*heldCursor) bool) {
+func closeCursors(server, why string, match func(*heldCursor) bool) (closed bool) {
 	cursors.Lock()
 	var list []*heldCursor
 	for s, m := range cursors.open {
@@ -267,6 +273,7 @@ func closeCursors(server, why string, match func(*heldCursor) bool) {
 		go func() { defer wg.Done(); h.close(why) }()
 	}
 	wg.Wait()
+	return len(list) > 0
 }
 
 // CloseCursors closes the cursors held on a driver's pool; the driver calls it before it closes the pool.
@@ -278,6 +285,12 @@ func CloseCursors(owner any) {
 // anything that may write: a structure change (or, on some engines, any write) would wait for the lock of our own cursor.
 func YieldCursors(server string) {
 	closeCursors(server, "a change was sent to the server", func(*heldCursor) bool { return true })
+}
+
+// SpareCursors closes the cursors this process has open on server because another statement was refused for want of
+// what they hold (memory, a place among the running queries); true when there were any, so that it is worth sending again.
+func SpareCursors(server string) bool {
+	return closeCursors(server, "the server had no room for another query", func(*heldCursor) bool { return true })
 }
 
 // YieldFor is YieldCursors when stmt may write. Transaction control and session settings are neither.

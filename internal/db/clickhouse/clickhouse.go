@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -46,7 +45,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	opts := &ch.Options{
 		Addr:         []string{net.JoinHostPort(c.Host, strconv.Itoa(c.EffectivePort()))},
 		Auth:         ch.Auth{Database: c.Database, Username: user, Password: c.Password},
-		MaxOpenConns: 8,
+		MaxOpenConns: 8 + db.MaxCursors,
 		MaxIdleConns: 2,
 		Settings:     ch.Settings{},
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
@@ -57,15 +56,18 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 			} else {
 				conn, err = (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", addr)
 			}
-			if err != nil || tc == nil {
-				return conn, err
+			if err != nil {
+				return nil, err
+			}
+			if tc == nil {
+				return newWire(conn), nil
 			}
 			tconn := tls.Client(conn, tc)
 			if err := tconn.HandshakeContext(ctx); err != nil {
 				conn.Close()
 				return nil, err
 			}
-			return tconn, nil
+			return newWire(tconn), nil
 		},
 	}
 	// shortcut: the native client has no per-connection init hook, so `SET k = v` bootstrap
@@ -81,7 +83,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 			once = append(once, b)
 		}
 	}
-	s := &session{opts: *opts}
+	s := &session{opts: *opts, server: db.CursorServer(c)}
 	if s.conn, err = ch.Open(opts); err != nil {
 		return nil, fmt.Errorf("open clickhouse: %w", err)
 	}
@@ -93,7 +95,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 		return fail(fmt.Errorf("connect to clickhouse: %w", err))
 	}
 	for _, b := range once {
-		if err := s.conn.Exec(ctx, b); err != nil {
+		if err := s.conn.Exec(untimed{ctx}, b); err != nil {
 			return fail(fmt.Errorf("bootstrap (%s): %w", b, err))
 		}
 	}
@@ -177,8 +179,9 @@ func tlsConfig(c config.Connection) (*tls.Config, error) {
 }
 
 type session struct {
-	opts ch.Options
-	info string
+	opts   ch.Options
+	info   string
+	server string // see db.CursorServer
 
 	mu       sync.RWMutex
 	conn     chdriver.Conn
@@ -205,7 +208,11 @@ func (s *session) c() chdriver.Conn {
 
 func (s *session) Ping(ctx context.Context) error { return s.c().Ping(ctx) }
 
-func (s *session) Close() error { return s.c().Close() }
+func (s *session) Close() error {
+	c := s.c()
+	db.CloseCursors(c)
+	return c.Close()
+}
 
 func (s *session) CurrentDatabase() string {
 	s.mu.RLock()
@@ -230,6 +237,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	old := s.conn
 	s.conn, s.cur, s.colCache, s.opts = c, name, nil, opts
 	s.mu.Unlock()
+	db.CloseCursors(old)
 	old.Close()
 	return nil
 }
@@ -412,14 +420,17 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	sql = s.finalize(q, sql)
 	start := time.Now()
-	res, err := s.query(ctx, s.pageOrder(ctx, q, sql), 0, args...)
+	paged, fixed := s.pageOrder(ctx, q, sql)
+	res, err := s.query(ctx, paged, 0, args...)
 	var ex *ch.Exception
 	if errors.As(err, &ex) && (ex.Code == codeUnknownIdentifier || ex.Code == codeReadonly) { // an old server, or a user who may not change settings
+		fixed = false
 		res, err = s.query(ctx, sql, 0, args...)
 	}
 	if err != nil {
 		return nil, err
 	}
+	res.Unordered = !fixed && q.Cut(len(res.Rows))
 	res.Duration = time.Since(start)
 	return res, nil
 }
@@ -457,35 +468,68 @@ const (
 	codeReadonly          = 164
 )
 
-// pageOrder gives the pages of a MergeTree table one order. ClickHouse reads its parts in parallel, so without it the
-// pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted column.
+// pageOrder gives the pages of a table one order; fixed is false where it cannot. ClickHouse reads in parallel, so without
+// an order the pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted
+// column.
 //
-// The order is that of the sorting key: the server reads the parts in it and stops at the end of the page, and its
-// merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so there the
-// place of the row on disk decides between equal ones. A table without a sorting key is read with one thread, which
-// goes through the parts one after another; an account that may not change settings gets no fixed order there.
-func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) string {
+// The order of a MergeTree table is that of the sorting key: the server reads the parts in it and stops at the end of the
+// page, and its merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so
+// there the place of the row on disk decides between equal ones, or, where rows have none (the other engines, a view), the
+// other columns. Without a sort those are read with one thread, which goes through them one after another; an account that
+// may not change settings gets no fixed order there, and neither do the rows that several servers send.
+func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) (paged string, fixed bool) {
 	if q.Limit <= 0 {
-		return sql
+		return sql, true
 	}
-	rows, err := s.rows(ctx, "SELECT sorting_key FROM system.tables WHERE database = ? AND name = ? AND engine LIKE '%MergeTree'", s.dbOf(q.ObjRef), q.Name)
+	rows, err := s.rows(ctx, "SELECT sorting_key, engine, as_select FROM system.tables WHERE database = ? AND name = ?", s.dbOf(q.ObjRef), q.Name)
 	if err != nil || len(rows) != 1 {
-		return sql
+		return sql, false
 	}
-	key := str(rows[0][0])
+	key, engine, view := str(rows[0][0]), str(rows[0][1]), strings.ToUpper(str(rows[0][2]))
+	merge := strings.HasSuffix(engine, "MergeTree")
 	tail := dialect.PageTail(q.Limit, q.Offset, true)
 	switch {
-	case len(q.Sort) > 0 || len(q.Key) > 0:
+	case merge && (len(q.Sort) > 0 || len(q.Key) > 0):
 		order := ", _part, _part_offset"
 		if rest, ok := restOfKey(key, q.Sort); ok && len(q.Key) == 0 {
 			order = rest
 		}
-		return strings.TrimSuffix(sql, tail) + order + tail
-	case key != "":
-		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail
+		return strings.TrimSuffix(sql, tail) + order + tail, true
+	case merge && key != "":
+		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail, true
+	case !merge && (len(q.Sort) > 0 || len(q.Key) > 0):
+		cols, all := s.otherCols(q)
+		if len(cols) > 0 {
+			sql = strings.TrimSuffix(sql, tail) + ", " + strings.Join(cols, ", ") + tail
+		}
+		return sql, all
+	case engine == "View" && strings.Contains(view, "GROUP BY") && !strings.Contains(view, "ORDER BY"):
+		// it reads everything for each page: sorting what comes out costs less than doing all of it with one thread
+		if cols, all := s.otherCols(q); all && len(cols) > 0 {
+			return strings.TrimSuffix(sql, tail) + " ORDER BY " + strings.Join(cols, ", ") + tail, true
+		}
 	}
-	return sql + " SETTINGS max_threads = 1"
+	return sql + " SETTINGS max_threads = 1", engine != "Distributed"
 }
+
+// otherCols are the columns, quoted, that can follow the sort of q; all is false when some cannot.
+func (s *session) otherCols(q db.RowQuery) (out []string, all bool) {
+	cols, err := s.matchCols(q.ObjRef)
+	all = err == nil
+	for _, c := range cols {
+		switch {
+		case slices.ContainsFunc(q.Sort, func(x db.Sort) bool { return x.Column == c.name }) || slices.Contains(q.Key, c.name):
+		case notSortable.MatchString(c.typ):
+			all = false
+		default:
+			out = append(out, dialect.Quote(c.name))
+		}
+	}
+	return out, all
+}
+
+// notSortable: types the server does not sort by, or only when a setting allows it.
+var notSortable = regexp.MustCompile(`\b(AggregateFunction|JSON|Object|Dynamic|Variant)\b`)
 
 // restOfKey is what has to follow a sort by the first columns of the sorting key, all in one direction, to make it a
 // sort by the whole key; ok is false for any other sort.
@@ -580,37 +624,17 @@ func (s *session) rows(ctx context.Context, sql string, args ...any) ([][]any, e
 func (s *session) query(ctx context.Context, sql string, limit int, args ...any) (*db.Result, error) {
 	ctx, cancel := context.WithCancel(ctx) // closing rows early would drain the whole result: cancel instead
 	defer cancel()
-	rows, err := s.c().Query(ctx, sql, args...)
+	r, err := s.send(ctx, s.c(), sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	cts := rows.ColumnTypes()
-	res := &db.Result{HasRows: len(cts) > 0}
-	for _, ct := range cts {
-		res.Columns = append(res.Columns, db.ResultColumn{Name: ct.Name(), Type: ct.DatabaseTypeName()})
+	defer r.rows.Close()
+	res, err := r.page(limit)
+	if err != nil {
+		return nil, err
 	}
-	for rows.Next() {
-		if limit > 0 && len(res.Rows) == limit {
-			res.Truncated = true
-			cancel()
-			return res, nil
-		}
-		dest := make([]any, len(cts))
-		for i, ct := range cts {
-			dest[i] = reflect.New(ct.ScanType()).Interface()
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("scan: %w", err)
-		}
-		row := make([]any, len(cts))
-		for i, d := range dest {
-			row[i] = normalize(d, res.Columns[i].Type)
-		}
-		res.Rows = append(res.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("query: %w", err)
+	if res.Truncated {
+		cancel()
 	}
 	return res, nil
 }
@@ -619,7 +643,7 @@ func (s *session) query(ctx context.Context, sql string, limit int, args ...any)
 // sees their effect at once; the setting is skipped for reads because readonly users may not set it.
 func (s *session) run(ctx context.Context, sql string, args ...any) (uint64, error) {
 	var wrote atomic.Uint64
-	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
+	ctx = ch.Context(untimed{ctx}, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
 	err := s.c().Exec(ctx, sql, args...)
 	return wrote.Load(), err
 }
@@ -645,6 +669,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
+	db.YieldFor(s.server, "clickhouse", stmt)
 	var res *db.Result
 	read := db.IsReadOnly("clickhouse", stmt)
 	if read || rowsRe.MatchString(stmt) {
@@ -688,6 +713,7 @@ func (s *session) invalidate() {
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
+	db.YieldCursors(s.server)
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
 		if st.Check == nil {
 			continue
