@@ -1104,7 +1104,8 @@ var sqlChunk = 1 << 20
 
 // streamSQL reads r chunk by chunk and calls fn for every statement in order, without holding the whole file.
 // The last statement in the buffer may be cut off by the chunk boundary, so it is carried into the next chunk and
-// only run once more text shows it is complete (or at EOF). ctx is checked per statement and per read.
+// only run once more text shows it is complete (or at EOF). shortcut: on SQL Server so is all that follows a DECLARE, up
+// to a GO line. ctx is checked per statement and per read.
 // The splitter restarts at the carried statement with the terminator that was in effect there (MySQL DELIMITER).
 func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text string) error) error {
 	buf := make([]byte, sqlChunk)
@@ -1119,12 +1120,12 @@ func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text st
 			return rerr
 		}
 		text := carry + string(buf[:n])
-		stmts, terms := db.SplitTerm(dialect, term, text)
+		stmts, terms, sure := db.SplitPart(dialect, term, text)
 		run := stmts
 		carry = text
 		if !eof && len(stmts) > 0 {
-			run = stmts[:len(stmts)-1]
-			carry, term = text[stmts[len(stmts)-1].Start:], terms[len(stmts)-1]
+			run = stmts[:sure]
+			carry, term = text[stmts[sure].Start:], terms[sure]
 		} else if !eof {
 			run = nil
 		} else {
