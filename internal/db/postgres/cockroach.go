@@ -57,15 +57,15 @@ func (s *session) crdbEstimate(ctx context.Context, ref db.ObjRef) (int64, error
 
 // crdbGrants lists table, view and sequence privileges per grantee.
 func (s *session) crdbGrants(ctx context.Context, add func(who, obj, privs string)) error {
-	return s.query(ctx, `SELECT grantee::text, table_schema || '.' || table_name, string_agg(privilege_type, ',' ORDER BY privilege_type)
+	return s.query(ctx, `SELECT grantee::text, table_schema::text, table_name::text, string_agg(privilege_type, ',' ORDER BY privilege_type)
 		FROM information_schema.role_table_grants
 		WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension')
-		GROUP BY 1, 2 ORDER BY 1, 2`, nil, func(r pgx.Rows) error {
-		var who, obj, privs string
-		if err := r.Scan(&who, &obj, &privs); err != nil {
+		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, nil, func(r pgx.Rows) error {
+		var who, schema, table, privs string
+		if err := r.Scan(&who, &schema, &table, &privs); err != nil {
 			return err
 		}
-		add(who, obj, privs)
+		add(who, db.ObjectText("postgres", schema, table), privs)
 		return nil
 	})
 }

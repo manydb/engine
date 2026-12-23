@@ -111,3 +111,25 @@ func TestScanLimitsNeverHalfFilled(t *testing.T) {
 		t.Errorf("a clean read: %+v", us)
 	}
 }
+
+// A database and a table with dots and quotes, a routine, and the right to pass rights on.
+func TestGrantObjectsRoundTrip(t *testing.T) {
+	var u db.User
+	for _, l := range []string{"GRANT SELECT, INSERT (`b,c`, `x ON y`) ON `g.x`.`t``y` TO `a TO b`@`%` WITH GRANT OPTION", "GRANT EXECUTE ON PROCEDURE `d`.`p` TO `a`@`%`",
+		"GRANT USAGE ON `e`.* TO `a`@`%` WITH GRANT OPTION", "GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION"} {
+		addGrant(&u, l)
+	}
+	var got []string
+	for _, g := range u.Grants {
+		st, err := (&session{}).PlanUser(db.UserChange{Kind: "revoke", User: db.User{Name: "a"}, Grant: g})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, st[0].Text)
+	}
+	want := []string{"REVOKE SELECT, GRANT OPTION ON `g.x`.`t``y` FROM 'a'@'%'", "REVOKE INSERT (`b,c`, `x ON y`) ON `g.x`.`t``y` FROM 'a'@'%'",
+		"REVOKE EXECUTE ON PROCEDURE `d`.`p` FROM 'a'@'%'", "REVOKE GRANT OPTION ON `e`.* FROM 'a'@'%'"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+}

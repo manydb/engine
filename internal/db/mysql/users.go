@@ -2,8 +2,11 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"manydb/internal/db"
 )
@@ -51,9 +54,18 @@ func acct(name, host string) string {
 	return db.MySQL.Literal(name) + "@" + db.MySQL.Literal(host)
 }
 
-// object turns "db.table" / "db.*" / "*.*" into quoted SQL.
+// object turns "db.table" / "db.*" / "*.*" / "PROCEDURE db.name" into quoted SQL.
 func object(o string) string {
-	d, t, _ := strings.Cut(o, ".")
+	kind := ""
+	for _, k := range []string{"PROCEDURE ", "FUNCTION "} {
+		if rest, ok := strings.CutPrefix(o, k); ok {
+			kind, o = k, rest
+		}
+	}
+	d, t := db.ParseObject("mysql", o)
+	if d == "" { // a database alone
+		d, t = t, "*"
+	}
 	if t == "" {
 		t = "*"
 	}
@@ -63,7 +75,43 @@ func object(o string) string {
 		}
 		return db.MySQL.Quote(p)
 	}
-	return part(d) + "." + part(t)
+	return kind + part(d) + "." + part(t)
+}
+
+// exactDB names one database in "db.*". MySQL reads _ and % there as wildcards, so a grant on my_db would hold for myxdb
+// too: the name of a database that exists is escaped, unless partial_revokes has turned the wildcards off. A pattern
+// that is no database's name is left as it was typed. A REVOKE names the entry the account really has.
+func (s *session) exactDB(c db.UserChange) (string, error) {
+	d, t := db.ParseObject("mysql", c.Grant.Object)
+	if t != "*" || !strings.ContainsAny(d, "_%") || strings.Contains(d, `\`) || s.db() == nil {
+		return c.Grant.Object, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	esc := strings.NewReplacer("_", `\_`, "%", `\%`).Replace(d)
+	host := c.User.Host
+	if host == "" {
+		host = "%"
+	}
+	var n int
+	if c.Kind == "revoke" {
+		err := s.db().QueryRowContext(ctx, "SELECT COUNT(*) FROM mysql.db WHERE User = ? AND Host = ? AND Db = ?", c.User.Name, host, d).Scan(&n)
+		if err != nil || n > 0 { // mysql.db is not readable: the server says whether there is such a grant
+			return c.Grant.Object, nil
+		}
+		return db.ObjectText("mysql", esc, "*"), nil
+	}
+	if err := s.db().QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE SCHEMA_NAME = ?", d).Scan(&n); err != nil {
+		return "", fmt.Errorf("look up database %s: %w", d, err)
+	}
+	var name, on string
+	if err := s.db().QueryRowContext(ctx, "SHOW VARIABLES LIKE 'partial_revokes'").Scan(&name, &on); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("read partial_revokes: %w", err)
+	}
+	if n == 0 || on == "ON" {
+		return c.Grant.Object, nil
+	}
+	return db.ObjectText("mysql", esc, "*"), nil
 }
 
 // shortcut: privileges come from parsing SHOW GRANTS (one query per account); roles are skipped. Upgrade to mysql.db / mysql.tables_priv if that gets slow.
@@ -108,27 +156,38 @@ func addGrant(u *db.User, line string) {
 	if !ok {
 		return
 	}
-	privs, rest, ok := strings.Cut(rest, " ON ")
-	if !ok {
+	privs, rest, ok := cutOutside(rest, " ON ")
+	if !ok || privs == "PROXY" {
 		return // a role grant
 	}
-	obj, _, _ := strings.Cut(rest, " TO ")
+	obj, to, _ := cutOutside(rest, " TO ")
 	var ps []string
 	var colGrants []db.Grant
-	obj = strings.ReplaceAll(obj, "`", "")
+	kind := ""
+	for _, k := range []string{"PROCEDURE ", "FUNCTION "} {
+		if o, ok := strings.CutPrefix(obj, k); ok {
+			kind, obj = k, o
+		}
+	}
+	d, t := db.ParseObject("mysql", obj)
+	obj = kind + db.ObjectText("mysql", d, t)
 	for _, p := range splitPrivs(privs) {
 		if p == "ALL PRIVILEGES" {
 			p = "ALL"
 		}
 		if name, cols, ok := strings.Cut(p, " ("); ok { // SELECT (a, b)
 			var cs []string
-			for _, c := range strings.Split(strings.TrimSuffix(cols, ")"), ",") {
-				cs = append(cs, strings.Trim(strings.TrimSpace(c), "`"))
+			for _, c := range splitPrivs(strings.TrimSuffix(cols, ")")) {
+				_, c = db.ParseObject("mysql", c)
+				cs = append(cs, c)
 			}
 			colGrants = append(colGrants, db.Grant{Object: obj, Privs: []string{name}, Columns: cs})
 		} else if p != "USAGE" {
 			ps = append(ps, p)
 		}
+	}
+	if strings.HasSuffix(to, " WITH GRANT OPTION") { // a REVOKE of the rest leaves it, so it is listed as one
+		ps = append(ps, "GRANT OPTION")
 	}
 	if obj == "*.*" {
 		u.Attrs = append(u.Attrs, ps...)
@@ -140,12 +199,28 @@ func addGrant(u *db.User, line string) {
 	u.Grants = append(u.Grants, colGrants...)
 }
 
-// splitPrivs splits "SELECT (a, b), UPDATE" on the commas outside parentheses.
+// cutOutside is strings.Cut that does not look inside `names`.
+func cutOutside(s, sep string) (string, string, bool) {
+	quoted := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			quoted = !quoted
+		} else if !quoted && strings.HasPrefix(s[i:], sep) {
+			return s[:i], s[i+len(sep):], true
+		}
+	}
+	return s, "", false
+}
+
+// splitPrivs splits "SELECT (a, b), UPDATE" on the commas outside parentheses and `names`.
 func splitPrivs(s string) []string {
 	var out []string
-	depth, start := 0, 0
+	depth, start, quoted := 0, 0, false
 	for i, c := range s {
 		switch {
+		case c == '`':
+			quoted = !quoted
+		case quoted:
 		case c == '(':
 			depth++
 		case c == ')':
@@ -213,10 +288,14 @@ func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 			cols := "(" + strings.Join(qs, ", ") + ")"
 			privs = strings.ReplaceAll(privs, ", ", " "+cols+", ") + " " + cols
 		}
-		if c.Kind == "grant" {
-			return []db.Statement{{Text: "GRANT " + privs + " ON " + object(c.Grant.Object) + " TO " + who}}, nil
+		obj, err := s.exactDB(c)
+		if err != nil {
+			return nil, err
 		}
-		return []db.Statement{{Text: "REVOKE " + privs + " ON " + object(c.Grant.Object) + " FROM " + who}}, nil
+		if c.Kind == "grant" {
+			return []db.Statement{{Text: "GRANT " + privs + " ON " + object(obj) + " TO " + who}}, nil
+		}
+		return []db.Statement{{Text: "REVOKE " + privs + " ON " + object(obj) + " FROM " + who}}, nil
 	}
 	return nil, fmt.Errorf("unknown user change %q", c.Kind)
 }
