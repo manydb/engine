@@ -696,6 +696,11 @@ func (e *sqlEnc) lit(v any, typ string) string {
 				return strings.ToUpper(t) + " " + e.d.Literal(x)
 			}
 		}
+		if e.d.Name == "clickhouse" { // it reads no JSON as an array or a map
+			if x, ok := db.ClickHouseContainer(typ, x); ok {
+				return x
+			}
+		}
 	case float64:
 		switch {
 		case e.d.Name == "athena" && math.IsNaN(x):

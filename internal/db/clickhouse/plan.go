@@ -1,9 +1,11 @@
 package clickhouse
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"manydb/internal/db"
 )
@@ -20,7 +22,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	var texts []string
 	switch op {
 	case db.OpDropObject:
-		texts = []string{"DROP " + dropWord(ref) + " " + name}
+		texts = []string{"DROP " + s.kindWord(ref) + " " + name}
 	case db.OpTruncate:
 		texts = []string{"TRUNCATE TABLE " + name}
 	case db.OpClone:
@@ -37,7 +39,11 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if err != nil {
 			return nil, err
 		}
-		texts = []string{"RENAME TABLE " + name + " TO " + n}
+		word := "TABLE" // views too
+		if s.kindWord(ref) == "DICTIONARY" {
+			word = "DICTIONARY"
+		}
+		texts = []string{"RENAME " + word + " " + name + " TO " + n}
 	case db.OpCreateDatabase:
 		texts = []string{"CREATE DATABASE " + dialect.Quote(ref.Name)}
 	case db.OpDropDatabase:
@@ -54,6 +60,22 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		return nil, fmt.Errorf("clickhouse does not support %q", op)
 	}
 	return stmts(texts...), nil
+}
+
+// kindWord is dropWord for an object on the server: a dictionary is listed among the tables, but is dropped and renamed
+// as a dictionary only.
+func (s *session) kindWord(ref db.ObjRef) string {
+	word := dropWord(ref)
+	if word != "TABLE" || s.conn == nil {
+		return word
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	rows, err := s.rows(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", s.dbOf(ref), ref.Name)
+	if err == nil && len(rows) == 1 && str(rows[0][0]) == "Dictionary" {
+		return "DICTIONARY"
+	}
+	return word
 }
 
 func stmts(texts ...string) []db.Statement {

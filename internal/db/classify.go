@@ -365,6 +365,8 @@ func sqlReadOnly(dialect, stmt string) bool {
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
 		return true
+	case "FROM": // ClickHouse: FROM t SELECT a
+		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
@@ -513,8 +515,10 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{dollar: true, backslash: true, slashes: true}
 	case "bigquery":
 		return lexRules{backslash: true, hash: true, triple: true}
+	case "clickhouse":
+		return lexRules{backslash: true, hash: true, dollar: true}
 	}
-	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, clickhouse, redis, mongo, unknown: the cautious superset
+	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, redis, mongo, unknown: the cautious superset
 }
 
 // bracketEnd is the index after the ] closing the [identifier] at i. doubled: ]] is a literal ] (SQL Server).
