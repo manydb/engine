@@ -106,7 +106,11 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 			yes: "Roll back and close", danger: true, onYes: done})
 		return
 	}
-	w.a.push(&confirmDlg{title: "Close " + t.Title() + " with unsaved changes?", lines: []string{"Pending edits in this tab will be lost."}, yes: "Close", danger: true, onYes: done})
+	lines := []string{"Pending edits in this tab will be lost."}
+	if w.commitWaits(t) {
+		lines = append(lines, notSentYet)
+	}
+	w.a.push(&confirmDlg{title: "Close " + t.Title() + " with unsaved changes?", lines: lines, yes: "Close", danger: true, onYes: done})
 }
 
 // openTx names the workspace's tabs with an open transaction.

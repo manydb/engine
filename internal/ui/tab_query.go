@@ -77,6 +77,7 @@ type queryTab struct {
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
 	pinning  bool              // a pin or unpin is in flight
 	pin      db.Session        // a dedicated connection (db.Pinner): every statement of this tab runs on it
+	leaving  bool              // the batch switches the database of the shared connection
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
@@ -473,6 +474,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
 	// with SET or a temporary table in it gets one for as long as it runs.
 	t.pinWant = t.pin == nil && pinnable && db.OneConnection(t.ws.caps.Dialect, stmts)
+	t.leaving = t.pin == nil && !t.pinWant && slices.ContainsFunc(stmts, func(s db.Stmt) bool { return db.SwitchesDatabase(t.ws.caps.Dialect, s.Text) })
 	t.batch++
 	t.started = time.Now()
 	t.focusResults = false
@@ -481,7 +483,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 
 func (t *queryTab) next() tea.Cmd {
 	if len(t.queue) == 0 {
-		t.running = false
+		t.running, t.leaving = false, false
 		if t.cancel != nil {
 			t.cancel()
 		}
@@ -584,7 +586,7 @@ func (t *queryTab) Cancel() tea.Cmd {
 	}
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
-	t.running = false
+	t.running, t.leaving = false, false
 	t.override, t.replace, t.grow = 0, -1, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))

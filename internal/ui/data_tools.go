@@ -339,7 +339,8 @@ func (w *Workspace) previewStatements(title string, stmts []db.Statement, then f
 	for _, s := range stmts {
 		lines = append(lines, sqlLines(s.Shown())...)
 	}
-	apply := func() tea.Cmd { return w.confirmBulk(title, stmts, func() tea.Cmd { return w.execute(stmts, then) }) }
+	send := w.sender()
+	apply := func() tea.Cmd { return w.confirmBulk(title, stmts, func() tea.Cmd { return send(nil, stmts, then) }) }
 	w.a.push(&textViewDlg{title: fmt.Sprintf("%s (%s)", title, plural(len(stmts), "statement")), lines: lines, actions: []viewAction{
 		{Key: "enter", Label: "Enter: apply", Do: apply}, {Key: "a", Do: apply}, // Enter like every other preview; a kept for old habits
 	}})

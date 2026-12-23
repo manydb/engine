@@ -756,10 +756,14 @@ type textViewDlg struct {
 	style   func(th Theme, line string) lipgloss.Style // the style of one of lines, nil = plain text
 	top     int
 	wrap    int
+	armed   time.Time // as confirmDlg.armed
 }
 
 func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 	if k, ok := msg.(tea.KeyPressMsg); ok {
+		if time.Now().Before(t.armed) {
+			return t, nil
+		}
 		ks := keymap.FromMsg(k)
 		for _, a := range t.actions {
 			if ks == a.Key {

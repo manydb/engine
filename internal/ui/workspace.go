@@ -70,6 +70,7 @@ type Workspace struct {
 	names        map[int]string // tab id -> name set by rename_tab
 	W, H         int
 	closed       bool
+	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
 	applying     bool               // statements are being sent: edits and a second commit are refused meanwhile
 	jobCancel    context.CancelFunc // the running export / import / search, nil when none
 	jobSeq       int                // bumped per job: a cancelled job's late callback must not clear its successor's jobCancel
@@ -201,6 +202,7 @@ func (w *Workspace) close() {
 		if w.reconnCancel != nil {
 			w.reconnCancel()
 		}
+		w.plan = nil
 		for i := len(w.tabs) - 1; i >= 0; i-- {
 			w.closeTab(i) // cancels running statements
 		}
@@ -293,6 +295,9 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 }
 
 func (w *Workspace) route(m wsMsg) tea.Cmd {
+	if pm, ok := m.msg.(plannedMsg); ok { // whatever the generation: it checks by itself, and says when nothing was sent
+		return w.planned(pm)
+	}
 	if _, apply := m.msg.(applyDoneMsg); !apply && m.gen != w.gen {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
 			qd.drop()
@@ -430,17 +435,21 @@ func (w *Workspace) execute(stmts []db.Statement, then func(err error) tea.Cmd) 
 // executeWith is execute for row changes: with general.log_original_values on, the rows are read before the commit
 // and stored on its first history entry.
 func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-	return w.executeOn(w.sess, changes, stmts, then)
+	return w.executeOn(w.sess, w.origin(w.sess).moved, changes, stmts, then)
 }
 
-// executeOn is executeWith on an explicit session: a pinned query tab commits on its pin.
-func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+// executeOn is executeWith on an explicit session: a pinned query tab commits on its pin. stale says why stmts must not
+// be sent (any more); it is asked now, and again when the safe-mode question is answered.
+func (w *Workspace) executeOn(sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
 		return w.a.say("a change is still being sent; wait for it to finish")
 	}
+	if why := stale(); why != "" {
+		return w.a.fail(errors.New("nothing was sent: " + why))
+	}
 	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
-		if now := w.sess.CurrentDatabase(); sess == w.sess && now != w.shown { // a USE ran while a dialog was up
-			return w.a.fail(fmt.Errorf("nothing was sent: this was prepared on %s, and the connection is on %s now", w.shown, now))
+		if why := stale(); why != "" { // a USE ran while a dialog was up
+			return w.a.fail(errors.New("nothing was sent: " + why))
 		}
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
@@ -507,6 +516,7 @@ func (w *Workspace) closeTab(i int) {
 	if i < 0 || i >= len(w.tabs) {
 		return
 	}
+	w.dropPlan(w.tabs[i])
 	if c, ok := w.tabs[i].(interface{ Close() }); ok {
 		c.Close()
 	}
@@ -698,7 +708,7 @@ func (w *Workspace) busy() bool {
 			return true
 		}
 	}
-	return w.jobCancel != nil || w.reconnCancel != nil
+	return w.jobCancel != nil || w.reconnCancel != nil || w.plan != nil
 }
 
 func (w *Workspace) action(name string) tea.Cmd {
@@ -724,6 +734,13 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if w.reconnCancel != nil {
 			w.reconnCancel()
 			cmds = append(cmds, w.a.say("reconnect cancelled"))
+		}
+		if w.plan != nil {
+			if w.dropPlan(nil) {
+				cmds = append(cmds, w.a.say("cancelled: nothing was sent"))
+			} else {
+				cmds = append(cmds, w.a.say("preview cancelled"))
+			}
 		}
 		for _, t := range w.tabs {
 			if c, ok := t.(interface{ CancelWork() tea.Cmd }); ok {
@@ -900,26 +917,10 @@ func (w *Workspace) commit() tea.Cmd {
 }
 
 func (w *Workspace) preview() tea.Cmd {
-	t, ok := w.tab().(interface {
-		Statements() ([]db.Statement, error)
-	})
-	if !ok {
-		return w.a.say("nothing to preview here")
+	if t, ok := w.tab().(committer); ok {
+		return w.planEdits(t, false, "no pending changes")
 	}
-	stmts, err := t.Statements()
-	if err != nil {
-		return w.a.fail(err)
-	}
-	if len(stmts) == 0 {
-		return w.a.say("no pending changes")
-	}
-	var lines []string
-	for _, s := range stmts {
-		lines = append(append(lines, sqlLines(s.Shown()+";")...), "")
-	}
-	w.a.push(&textViewDlg{title: fmt.Sprintf("Preview: %d statement(s)", len(stmts)), lines: lines,
-		actions: []viewAction{{Key: "enter", Label: "Enter: commit", Do: w.commit}}})
-	return nil
+	return w.a.say("nothing to preview here")
 }
 
 func (w *Workspace) discard() tea.Cmd {
@@ -932,6 +933,9 @@ func (w *Workspace) discard() tea.Cmd {
 	}
 	do := func() tea.Cmd {
 		t.Discard()
+		if w.dropPlan(w.tab()) {
+			return w.a.say("changes discarded; the commit was not sent")
+		}
 		return w.a.say("changes discarded")
 	}
 	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
@@ -977,6 +981,9 @@ func (w *Workspace) disconnect() tea.Cmd {
 	}
 	if n := w.runs(); n > 0 {
 		lines = append(lines, runsLost(n, w.conn.Name))
+	}
+	if w.commitWaits(nil) {
+		lines = append(lines, notSentYet)
 	}
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")

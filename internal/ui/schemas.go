@@ -32,11 +32,7 @@ func (s *sidebar) newSchema() tea.Cmd {
 }
 
 func (s *sidebar) schemaAdmin(op db.AdminOp, name string, opts map[string]string, done string) tea.Cmd {
-	stmts, err := s.w.sess.PlanAdmin(op, db.ObjRef{Schema: name, Name: name}, opts)
-	if err != nil {
-		return s.w.a.fail(err)
-	}
-	return s.w.execute(stmts, func(err error) tea.Cmd {
+	return s.w.planAdmin(op, db.ObjRef{Schema: name, Name: name}, opts, func(err error) tea.Cmd {
 		if err != nil {
 			return nil
 		}

@@ -545,7 +545,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.o.Close()
 			return a, nil
 		}
-		old := w.o
+		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
 		w.lost, w.shown = false, m.o.Sess.CurrentDatabase()
@@ -553,6 +553,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		old.Close()
 		w.logBootstrap()
 		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.sb.load()}
+		if unsent {
+			cmds[0] = a.fail(fmt.Errorf("reconnected to %s; what was being prepared was not sent: do it again", w.conn.Name))
+		}
 		for _, t := range w.tabs {
 			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
 				cmds = append(cmds, tt.load())
@@ -785,6 +788,12 @@ func (a *App) confirmQuit() tea.Cmd {
 		if w.jobCancel != nil {
 			title = cmp.Or(title, "A background job is still running. Quit anyway?")
 			lines = append(lines, "The export, import, search or backup in "+w.conn.Name+" is stopped; its output may be incomplete.")
+		}
+	}
+	for _, w := range a.wss {
+		if w.commitWaits(nil) {
+			title = cmp.Or(title, "A commit has not been sent yet. Quit anyway?")
+			lines = append(lines, notSentYet)
 		}
 	}
 	for _, w := range a.wss {

@@ -974,11 +974,7 @@ func (s *sidebar) newDatabase() tea.Cmd {
 }
 
 func (s *sidebar) databaseAdmin(op db.AdminOp, name string, opts map[string]string, done string) tea.Cmd {
-	stmts, err := s.w.sess.PlanAdmin(op, db.ObjRef{Name: name}, opts)
-	if err != nil {
-		return s.w.a.fail(err)
-	}
-	return s.w.execute(stmts, func(err error) tea.Cmd {
+	return s.w.planAdmin(op, db.ObjRef{Name: name}, opts, func(err error) tea.Cmd {
 		if err != nil {
 			return nil
 		}
@@ -1005,11 +1001,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	ref := r.obj.ObjRef
 	opts := map[string]string{}
 	run := func() tea.Cmd {
-		stmts, err := s.w.sess.PlanAdmin(op, ref, opts)
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		return s.w.execute(stmts, func(err error) tea.Cmd {
+		return s.w.planAdmin(op, ref, opts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -1050,11 +1042,7 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 		{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name + "_clone"},
 		{Key: "with_data", Label: "Duplicate content", Kind: fBool, Value: withData},
 	}, func(v map[string]string) tea.Cmd {
-		stmts, err := s.w.sess.PlanAdmin(db.OpClone, ref, map[string]string{"new_name": v["new_name"], "with_data": v["with_data"]})
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		return s.w.execute(stmts, func(err error) tea.Cmd {
+		return s.w.planAdmin(db.OpClone, ref, map[string]string{"new_name": v["new_name"], "with_data": v["with_data"]}, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -1070,12 +1058,8 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 	}
 	s.w.a.push(newForm("Rename "+ref.Name, []formField{{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name}},
 		func(v map[string]string) tea.Cmd {
-			stmts, err := s.w.sess.PlanAdmin(db.OpRenameObject, ref, map[string]string{"new_name": v["new_name"]})
-			if err != nil {
-				return s.w.a.fail(err)
-			}
 			run := func() tea.Cmd {
-				return s.w.execute(stmts, func(err error) tea.Cmd {
+				return s.w.planAdmin(db.OpRenameObject, ref, map[string]string{"new_name": v["new_name"]}, func(err error) tea.Cmd {
 					if err != nil {
 						return nil
 					}
