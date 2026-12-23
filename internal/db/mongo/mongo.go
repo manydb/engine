@@ -854,7 +854,10 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				continue
 			}
 			typ, old := types[kv.Col], any(nil)
-			if v, ok := field(orig, kv.Col); ok && v != nil { // the type this document has, which may differ from the sample's
+			if v, ok := field(orig, kv.Col); ok && sameText(v, kv.Val) {
+				set = append(set, bson.E{Key: kv.Col, Value: v})
+				continue
+			} else if ok && v != nil { // the type this document has, which may differ from the sample's
 				typ, old = typeName(v), v
 			}
 			v, err := coerceSet(kv.Val, typ, kv.Col)
@@ -908,6 +911,12 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return out, nil
 }
 
+// sameText reports that a cell still reads as the stored value v does, so v is what it stands for.
+func sameText(v, val any) bool {
+	old := cell(v)
+	return old != nil && !db.IsNull(val) && val != db.Default && db.FormatValue(old) == db.FormatValue(val)
+}
+
 // planned is a change as the values to send. Its text is for the preview: evaluated as JavaScript it would lose a field
 // named __proto__ and move fields whose names are numbers to the front of their document, which also makes it another _id.
 type planned struct {
@@ -956,9 +965,17 @@ func (s *session) run(ctx context.Context, st db.Statement) error {
 
 // originals reads the documents that updates and deletes name, so a change is planned against the stored _id and the
 // types the document really has. The grid only knows the text of a value: 1 and "1", or an ObjectId and its hex string,
-// look the same there. The result has one entry per change: nil for an insert and when planning without a server.
+// look the same there. A copy brings its document along. The result has one entry per change: nil for any other insert and
+// when planning without a server.
 func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 	out := make([]bson.D, len(changes))
+	for i, c := range changes {
+		if c.Kind == db.Insert && c.Like != "" {
+			if err := bson.UnmarshalExtJSON([]byte(c.Like), false, &out[i]); err != nil {
+				return nil, fmt.Errorf("the copied document cannot be read: %w", err)
+			}
+		}
+	}
 	if s.client == nil { // unit tests
 		return out, nil
 	}
