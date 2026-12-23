@@ -1325,10 +1325,10 @@ func (t *tableTab) DetailInfo() string {
 	}
 	for _, c := range t.cols {
 		if c.Name == g.Cols[g.col].Name {
-			return g.Cols[g.col].Name + ": " + columnInfo(c)
+			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
 	}
-	return g.Cols[g.col].Name + ": " + g.Cols[g.col].Type
+	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
 func (t *tableTab) Detail() []string {
@@ -1342,7 +1342,7 @@ func (t *tableTab) Detail() []string {
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, c.Name, detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(r.Cur[i])), "")
 	}
 	return out
 }
@@ -1371,7 +1371,7 @@ func (t *tableTab) View(th Theme, W, H int) string {
 func (t *tableTab) bodyView(th Theme, W, H int) string {
 	switch {
 	case t.err != "" && t.view == viewData: // a failed row load must not hide the structure / DDL views
-		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+t.ref.Name))
+		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+oneLine(t.ref.Name)))
 		for _, l := range wordWrap(t.err, max(10, W-6)) {
 			msg = append(msg, "    "+l)
 		}
@@ -1384,7 +1384,7 @@ func (t *tableTab) bodyView(th Theme, W, H int) string {
 		}
 		return pad(strings.Join(msg, "\n"), W, H)
 	case t.loading && len(t.grid.Cols) == 0 && t.view == viewData:
-		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+t.ref.Name+"…"), W, H)
+		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+oneLine(t.ref.Name)+"…"), W, H)
 	}
 	switch t.view {
 	case viewJSON:
@@ -1466,18 +1466,19 @@ func (t *tableTab) filterPills(th Theme) string {
 	}
 	var pills []string
 	for _, f := range ap.Filters {
-		col := f.Column
-		switch col {
+		col := oneLine(f.Column)
+		f.Value = oneLine(f.Value) // the filter as it is drawn
+		switch f.Column {
 		case db.AnyColumn:
 			col = "any column"
 		case db.RawColumn:
 			col, f.Op = "sql", "" // raw SQL has no operator
 		}
 		if !f.Enabled {
-			pills = append(pills, th.Dim.Background(bg).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
+			pills = append(pills, th.on(th.CurRow, th.Dim).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
 			continue
 		}
-		p := th.Bold.Background(bg).Render(" "+col) + th.Dim.Background(bg).Render(" "+f.Op)
+		p := th.Bold.Background(bg).Render(" "+col) + th.on(th.CurRow, th.Dim).Render(" "+f.Op)
 		if f.Value != "" {
 			p += lipgloss.NewStyle().Background(bg).Render(" " + f.Value)
 		}

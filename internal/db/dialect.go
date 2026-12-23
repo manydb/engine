@@ -48,6 +48,8 @@ type Dialect struct {
 	binary map[string]bool
 	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
 	loose map[string]bool
+	// json are the types (json or jsonb) of the JSON columns: a value is compared with them as JSON, not as text.
+	json map[string]string
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

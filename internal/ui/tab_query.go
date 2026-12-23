@@ -39,6 +39,7 @@ type resultView struct {
 	grown   db.Grown   // puts the later pages below the rows that are there
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
+	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
 	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
@@ -746,11 +747,21 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.focusResults = true
 		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt(), note)
 	}
+	at := len(t.res)
 	t.res = append(t.res, rv)
 	if m.err != nil && t.firstErr < 0 {
-		t.firstErr = len(t.res) - 1
+		t.firstErr = at
 	}
-	t.rc = len(t.res) - 1
+	t.rc = at
+	if m.res != nil {
+		for i, r := range m.res.More {
+			next := t.toResult(queryDoneMsg{stmt: m.stmt, res: r, took: m.took})
+			if next.follows = true; m.stmt.Label != "" {
+				next.title = fmt.Sprintf("%s (%d)", m.stmt.Label, i+2)
+			}
+			t.res = append(t.res, next)
+		}
+	}
 	if t.firstErr >= 0 {
 		t.rc = t.firstErr // show the failure, not whatever ran after it
 	}
@@ -758,7 +769,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.queue = nil
 	}
 	t.status = tookStr(time.Since(t.started)) // the run bar adds the statement and failure counts
-	cmd := tea.Batch(t.next(), t.makeEditable(len(t.res)-1))
+	cmd := tea.Batch(t.next(), t.makeEditable(at))
 	if !t.running && m.err != nil && len(t.res) == 1 {
 		return tea.Batch(cmd, t.ws.a.fail(m.err))
 	}
@@ -1279,6 +1290,9 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	case t.status != "":
 		failed, count := 0, len(t.res)
 		for _, r := range t.res {
+			if r.follows {
+				count--
+			}
 			if r.isErr {
 				failed++
 			}
@@ -1377,14 +1391,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if r.isErr { // the mark keeps the tab's background; on an idle tab it also takes the error color
 			mark := st.Render(" ✗")
 			if i != t.rc {
-				mark = th.Err.Inherit(st).Render(" ✗")
+				mark = th.on(st, th.Err).Render(" ✗")
 			}
 			label = mark + label
 		}
 		if r.pinned {
 			mark := st.Render(" ◆")
 			if i != t.rc {
-				mark = th.Warn.Inherit(st).Render(" ◆")
+				mark = th.on(st, th.Warn).Render(" ◆")
 			}
 			label = mark + label
 		}
