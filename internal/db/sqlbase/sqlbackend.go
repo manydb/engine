@@ -223,9 +223,10 @@ func StripLead(stmt string) string {
 	}
 }
 
-// RowStatement is the default ReturnsRows: the first keyword, or a RETURNING / OUTPUT clause.
+// RowStatement is the default ReturnsRows: the first keyword (of a WITH the one behind its CTEs), or a RETURNING / OUTPUT clause.
 func RowStatement(dialect, stmt string) bool {
-	return rowWords[FirstWord(stmt)] || db.ReturnsRows(dialect, stmt)
+	w := FirstWord(stmt)
+	return rowWords[w] && !(w == "WITH" && db.WithWrites(dialect, stmt)) || db.ReturnsRows(dialect, stmt)
 }
 
 // Drain reads what is left of a statement that writes. Closing the rows early cancels it on some servers, and they

@@ -76,3 +76,32 @@ func TestReturnsRows(t *testing.T) {
 		}
 	}
 }
+
+// #438: a WITH answers with rows or with a count. Whatever it is, one that writes stays a write for safe mode and read_only.
+func TestWithWrites(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		writes, reads bool
+	}{
+		{"mssql", "WITH c AS (SELECT * FROM t) UPDATE c SET v = 'q' WHERE id >= 2", true, false},
+		{"mssql", "WITH c (a) AS (SELECT 1), d AS (SELECT 2 a) MERGE t USING c ON t.a = c.a WHEN MATCHED THEN DELETE;", true, false},
+		{"mssql", "-- n\nWITH [c] AS (SELECT 1 a) INSERT INTO t SELECT a FROM c", true, false},
+		{"mssql", "WITH c AS (SELECT 1 a) SELECT * INTO x FROM c", false, false},
+		{"sqlite", "WITH c AS (SELECT 1 a) DELETE FROM t WHERE i = (SELECT a FROM c)", true, false},
+		{"sqlite", "WITH RECURSIVE c(a) AS MATERIALIZED (SELECT 1) REPLACE INTO t SELECT a FROM c", true, false},
+		{"sqlite", "WITH c AS (SELECT 1 a) DELETE FROM t RETURNING *", true, false},
+		{"sqlite", "WITH c AS (SELECT 1 a) SELECT replace(a, 1, 2) FROM c", false, true},
+		{"sqlite", "WITH c AS (SELECT 1 a) SELECT max(a) copy FROM c", false, false}, // rows, whatever IsReadOnly doubts
+		{"duckdb", "WITH c AS (SELECT 1 a) DELETE FROM t WHERE i IN (FROM c)", true, false},
+		{"duckdb", "WITH RECURSIVE c(a) USING KEY (a) AS (SELECT 1) FROM c", false, true},
+		{"duckdb", "(WITH c AS (SELECT 1 a) SELECT * FROM c)", false, true},
+		{"sqlite", "DELETE FROM t", false, false},
+	} {
+		if got := WithWrites(c.dialect, c.stmt); got != c.writes {
+			t.Errorf("WithWrites(%s, %q) = %v", c.dialect, c.stmt, got)
+		}
+		if got := IsReadOnly(c.dialect, c.stmt); got != c.reads {
+			t.Errorf("IsReadOnly(%s, %q) = %v", c.dialect, c.stmt, got)
+		}
+	}
+}
