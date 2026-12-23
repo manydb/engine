@@ -115,9 +115,10 @@ func FollowRenames(old, new *TableDef) (*TableDef, *TableDef) {
 	for i, x := range n.Indexes {
 		was := slices.IndexFunc(old.Indexes, func(y Index) bool { return y.Name == x.Name })
 		n.Indexes[i].Columns = follow(x.Columns, was >= 0 && slices.Equal(old.Indexes[was].Columns, x.Columns))
-		if was >= 0 && x.Options == "" { // no form edits them
+		if was >= 0 && x.Options == "" && !new.Exact { // no form edits them
 			n.Indexes[i].Options = old.Indexes[was].Options
 		}
+		n.Indexes[i].Options = followIncluded(n.Indexes[i].Options, follow, was >= 0 && old.Indexes[was].Options == n.Indexes[i].Options)
 	}
 	for i, x := range n.ForeignKeys {
 		was := slices.IndexFunc(old.ForeignKeys, func(y ForeignKey) bool { return y.Name == x.Name })
@@ -125,12 +126,13 @@ func FollowRenames(old, new *TableDef) (*TableDef, *TableDef) {
 		if self(old, x) {
 			n.ForeignKeys[i].RefColumns = follow(x.RefColumns, was >= 0 && slices.Equal(old.ForeignKeys[was].RefColumns, x.RefColumns))
 		}
-		if was >= 0 && x.Options == "" {
+		if was >= 0 && x.Options == "" && !new.Exact {
 			n.ForeignKeys[i].Options = old.ForeignKeys[was].Options
 		}
 	}
 	for i, x := range o.Indexes {
 		o.Indexes[i].Columns = follow(x.Columns, true)
+		o.Indexes[i].Options = followIncluded(x.Options, follow, true)
 	}
 	for i, x := range o.ForeignKeys {
 		o.ForeignKeys[i].Columns = follow(x.Columns, true)
@@ -139,6 +141,25 @@ func FollowRenames(old, new *TableDef) (*TableDef, *TableDef) {
 		}
 	}
 	return &o, &n
+}
+
+var includedRe = regexp.MustCompile(`^((?:INCLUDE|STORING) \()((?:"(?:[^"]|"")*"|[^")])*)\)`)
+
+// followIncluded puts the new names into the columns that an index only carries: INCLUDE (a, "b c").
+func followIncluded(options string, follow func([]string, bool) []string, all bool) string {
+	m := includedRe.FindStringSubmatch(options)
+	if m == nil {
+		return options
+	}
+	was := SplitKeys(m[2], func(string) bool { return true })
+	now := follow(was, all)
+	if slices.Equal(was, now) {
+		return options
+	}
+	for i, c := range now {
+		now[i] = PG.Quote(c)
+	}
+	return m[1] + strings.Join(now, ", ") + ")" + options[len(m[0]):]
 }
 
 // RenameOrder lists the column renames of new as statements can run them one after the other: a name that is still in
@@ -187,7 +208,7 @@ func RenamedIndexes(old, new *TableDef, equal func(a, b Index) bool) map[string]
 		}
 		for _, b := range new.Indexes {
 			if c := b; !b.Primary && b.Name != "" && !used[b.Name] && !has(old, b.Name) {
-				if c.Options == "" {
+				if c.Options == "" && !new.Exact {
 					c.Options = a.Options
 				}
 				if equal(a, c) {

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -226,9 +227,9 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 		if mv, ok := v.(map[string]any); ok {
 			for _, f := range t.Elements {
 				if fv, ok := mv[f.Name]; ok && !isNull(fv) {
-					m[f.Name] = jsonValue(f.Type, fv)
+					m[jsonField(f.Name)] = jsonValue(f.Type, fv)
 				} else {
-					m[f.Name] = nil
+					m[jsonField(f.Name)] = nil
 				}
 			}
 		}
@@ -251,6 +252,17 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 		return x
 	}
 }
+
+// jsonField is the key of a user type's field in the server's JSON: a name that is not all lower case keeps its CQL quotes
+// there, and fromJson() does not find it without them.
+func jsonField(name string) string {
+	if plainName.MatchString(name) {
+		return name
+	}
+	return `"` + name + `"`
+}
+
+var plainName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // isNull is true for nil and for the typed nils of NULL collections.
 func isNull(v any) bool {

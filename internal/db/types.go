@@ -158,6 +158,9 @@ type TableDef struct {
 	PrimaryKey  []string
 	Indexes     []Index
 	ForeignKeys []ForeignKey
+	// Exact: as the new side of PlanTable, an index or a key without Options has none. A form does not know them and leaves
+	// them empty, which keeps what is there.
+	Exact bool `json:"-"`
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
@@ -312,6 +315,9 @@ type Change struct {
 	ObjRef
 	Key []KeyVal
 	Set []KeyVal
+	// Like is the document (in the form of Result.Docs) that a new row is a copy of, "" for any other change. The document
+	// engines (see DocumentJSON) take the types of the copied values from it, which their text does not show: 5 or "5".
+	Like string
 	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
 	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
 	KeepIdentity bool

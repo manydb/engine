@@ -18,6 +18,9 @@ func TestDuplicateLeavesMissingFieldsOut(t *testing.T) {
 		for _, kv := range ch.Set {
 			names = append(names, kv.Col)
 		}
+		if ch.Like != `{"_id":"1","a":null,"c":"x"}` {
+			t.Errorf("the copy does not bring its document: %q", ch.Like)
+		}
 		if strings.Join(names, ",") != "_id,a,c" {
 			t.Errorf("sets %v", names)
 		}

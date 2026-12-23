@@ -213,7 +213,7 @@ func cols(defs ...string) []db.Column { // "name type" or "name type null"
 
 func plan(t *testing.T, old, new *db.TableDef) string {
 	t.Helper()
-	st, err := planTable(old, new)
+	st, err := planTable(old, new, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestPlanTableAlter(t *testing.T) {
 
 	n = clone()
 	n.Columns[1].Type = ""
-	if _, err := planTable(old, n); err == nil {
+	if _, err := planTable(old, n, true); err == nil {
 		t.Error("empty type accepted")
 	}
 }
@@ -501,5 +501,19 @@ func TestPlanSaysWhatADroppedColumnTakesAlong(t *testing.T) {
 	nw.Columns = append(nw.Columns, db.Column{Name: "c", OrigName: "c", Type: "int"})
 	if st, _ := (&session{}).PlanTable(old, &nw); len(st) != 1 || strings.Contains(st[0].Text, "/*") {
 		t.Errorf("nothing is lost: %v", st)
+	}
+}
+
+func TestRenameIndexNeedsMariaDB1052(t *testing.T) {
+	old := &db.TableDef{Name: "t", Columns: cols("a int"), Indexes: []db.Index{{Name: "i", Columns: []string{"a"}}}}
+	nw := &db.TableDef{Name: "t", Columns: cols("a int"), Indexes: []db.Index{{Name: "j", Columns: []string{"a"}}}}
+	for info, rename := range map[string]bool{"MySQL 5.7.44": true, "MySQL 8.4.3": true, "MariaDB 11.4.2": true, "MariaDB 10.6.1": true, "MariaDB 10.5.2": true, "MariaDB 10.5.1": false, "MariaDB 10.4.34": false} {
+		st, err := planTable(old, nw, renamesIndexes(info))
+		if err != nil || len(st) != 1 {
+			t.Fatalf("%s: %v %v", info, st, err)
+		}
+		if got := st[0].Text; strings.Contains(got, "RENAME INDEX") != rename || strings.Contains(got, "DROP INDEX `i`") == rename || !strings.Contains(got, "`j`") {
+			t.Errorf("%s: %s", info, got)
+		}
 	}
 }

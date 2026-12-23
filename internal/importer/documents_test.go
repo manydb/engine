@@ -76,3 +76,24 @@ func TestDocumentMappingEdges(t *testing.T) {
 func (f *fake) Objects(context.Context, string) ([]db.Object, error) {
 	return []db.Object{{ObjRef: db.ObjRef{Name: "taken", Kind: db.KindTable}}}, nil
 }
+
+// DynamoDB takes at most 4 MB in one transaction, whatever the number of items.
+func TestDynamoBatchesStayBelow4MB(t *testing.T) {
+	const n = 100
+	big := strings.Repeat("x", 90<<10)
+	for source, in := range map[string]string{"json": strings.Repeat(`{"a":"`+big+`"}`+"\n", n), "csv": "a\n" + strings.Repeat(big+"\n", n)} {
+		f := &fake{dialect: "partiql"}
+		if err := Run(context.Background(), f, strings.NewReader(in), Options{Source: Source(source), Table: tbl, Header: true}, nil); err != nil {
+			t.Fatal(source, err)
+		}
+		rows := 0
+		for _, p := range f.plans {
+			if rows += len(p); len(p)*len(big) > 4<<20 {
+				t.Errorf("%s: %d items of 90 KB in one batch", source, len(p))
+			}
+		}
+		if rows != n {
+			t.Errorf("%s: %d of %d items", source, rows, n)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,9 +15,12 @@ import (
 
 const filteringNote = "ALLOW FILTERING was added: no key or index covers this filter, so Cassandra reads the rows and filters them server-side (slow on big tables)"
 
-// filterArgs turns the filter bar's text values into driver values, in placeholder order.
-func filterArgs(fs db.FilterSet, types map[string]gocql.TypeInfo, args []any) error {
+// filterArgs turns the filter bar's text values into driver values, in placeholder order. A frozen collection, a tuple, a user
+// type, a vector or a duration goes into the text as a literal, as in the key of an edit: the driver wants Go types for it.
+func filterArgs(fs db.FilterSet, types map[string]gocql.TypeInfo, text string, args []any) (string, []any, error) {
 	i := 0
+	var out []any
+	var lits []string // per placeholder; "" = stays bound
 	for _, f := range fs.Active() {
 		if f.Column == db.RawColumn {
 			continue
@@ -24,18 +28,57 @@ func filterArgs(fs db.FilterSet, types map[string]gocql.TypeInfo, args []any) er
 		// ask Where how many placeholders the filter has: an IN list may hold quoted commas
 		_, own, err := db.FilterSet{Filters: []db.Filter{f}}.Where(db.CQL, nil, 1)
 		if err != nil {
-			return err
+			return "", nil, err
 		}
 		for range own {
-			v, err := goValue(types[f.Column], args[i])
-			if err != nil {
-				return fmt.Errorf("filter on %s: %w", f.Column, err)
+			ti, lit := types[f.Column], ""
+			v := args[i]
+			if ti != nil {
+				if raw, ok := viaJSON(ti); ok && raw {
+					lit, err = keyLiteral(ti, fmt.Sprint(v))
+				} else if ok {
+					if lit = strings.TrimSpace(fmt.Sprint(v)); !durationRe.MatchString(lit) {
+						err = fmt.Errorf("%q is not a duration (want 1mo2d3h4m5s)", lit)
+					}
+				} else {
+					v, err = goValue(ti, v)
+				}
 			}
-			args[i] = v
+			if err != nil {
+				return "", nil, fmt.Errorf("filter on %s: %w", f.Column, err)
+			}
+			if lits = append(lits, lit); lit == "" {
+				out = append(out, v)
+			}
 			i++
 		}
 	}
-	return nil
+	return inline(text, lits), out, nil
+}
+
+var durationRe = regexp.MustCompile(`^(?i)-?(\d+(y|mo|w|d|h|ms|us|µs|ns|m|s))+$`)
+
+// inline puts the literals in place of their placeholders. A ? inside a quoted name or string is none.
+func inline(text string, lits []string) string {
+	var b strings.Builder
+	n, quote := 0, rune(0)
+	for _, r := range text {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == '?' && n < len(lits):
+			if n++; lits[n-1] != "" {
+				b.WriteString(lits[n-1])
+				continue
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // checkFilters rejects what CQL cannot express before the server does with a cryptic message.
@@ -136,7 +179,7 @@ func (s *session) selectRows(ctx context.Context, rq db.RowQuery, run func(text 
 	if err != nil {
 		return false, err
 	}
-	if err := filterArgs(rq.Filters, types, args); err != nil {
+	if text, args, err = filterArgs(rq.Filters, types, text, args); err != nil {
 		return false, err
 	}
 	err = run(text, args)
@@ -174,7 +217,7 @@ func (s *session) Count(ctx context.Context, rq db.RowQuery, estimate bool) (db.
 	if err != nil {
 		return db.Count{}, err
 	}
-	if err := filterArgs(rq.Filters, types, args); err != nil {
+	if text, args, err = filterArgs(rq.Filters, types, text, args); err != nil {
 		return db.Count{}, err
 	}
 	count := func(text string) (n int64, err error) {
