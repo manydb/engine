@@ -45,7 +45,10 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if !ok {
 		return dc, nil
 	}
-	return &conn{Connection: oc, raw: d.conn}, nil
+	c2 := &conn{Connection: oc, raw: d.conn}
+	_, err = c2.exec(ctx, enableOutput, nil)
+	c2.prints = err == nil // an account without the right to DBMS_OUTPUT works as before
+	return c2, nil
 }
 
 // lastDial remembers the connection it made (the last one: a listener may redirect).
@@ -67,6 +70,10 @@ type conn struct {
 	raw    net.Conn
 	closed atomic.Bool
 	inTx   atomic.Bool
+	prints bool        // DBMS_OUTPUT is on
+	reader *goora.Stmt // readOutput
+	open   bool        // a statement outside inTx may have left a transaction open
+	stale  bool        // its buffer may hold lines of a statement whose output nobody took
 }
 
 // IsValid keeps a closed connection out of the pool.
@@ -130,11 +137,13 @@ func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue)
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	end := c.watch(ctx)
+	end, p := c.watch(ctx), printedOf(ctx)
+	c.before(p)
 	r, err := c.exec(ctx, query, args)
 	if err == nil {
 		err = c.commitCall(ctx, query)
 	}
+	c.after(p, query, err)
 	return r, end(err)
 }
 
@@ -160,8 +169,16 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	end := c.watch(ctx)
+	end, p := c.watch(ctx), printedOf(ctx)
+	c.before(p)
 	r, err := c.query(ctx, query, args)
+	if err != nil {
+		c.after(p, query, err)
+	} else if p == nil {
+		c.after(nil, query, nil)
+	} else { // its output is read when its rows were
+		c.track(query, nil)
+	}
 	if err != nil && (strings.HasPrefix(err.Error(), "TTC error") || strings.Contains(err.Error(), "invalid size for GetInt64")) {
 		err = fmt.Errorf("%w (the driver cannot read this result: a NULL in an XMLTYPE column does that, select the column as XMLSERIALIZE(CONTENT col AS CLOB))", err)
 	}
@@ -169,7 +186,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return nil, err
 	}
 	if d, ok := r.(*goora.DataSet); ok {
-		return &rows{DataSet: d, c: c}, nil
+		return &rows{DataSet: d, c: c, p: p}, nil
 	}
 	return r, nil
 }
@@ -178,6 +195,18 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 type rows struct {
 	*goora.DataSet
 	c *conn
+	p *printed
+}
+
+// Close reads the output of a query too: a function it calls may print.
+func (r *rows) Close() error {
+	err := r.DataSet.Close()
+	if r.p != nil {
+		end := r.c.watch(r.p.ctx)
+		r.p.text = r.c.takeOutput(r.p.ctx)
+		end(nil)
+	}
+	return err
 }
 
 func (r *rows) Next(dest []driver.Value) (err error) {
@@ -199,5 +228,5 @@ type tx struct {
 	c *conn
 }
 
-func (t *tx) Commit() error   { t.c.inTx.Store(false); return t.Tx.Commit() }
-func (t *tx) Rollback() error { t.c.inTx.Store(false); return t.Tx.Rollback() }
+func (t *tx) Commit() error   { t.c.inTx.Store(false); t.c.open = false; return t.Tx.Commit() }
+func (t *tx) Rollback() error { t.c.inTx.Store(false); t.c.open = false; return t.Tx.Rollback() }

@@ -54,6 +54,7 @@ var engine = &sqlbase.Engine{
 	ReadAs:      readAs,
 	PageOrder:   pageOrder,
 	Warnings:    compileErrors,
+	Printed:     collectOutput,
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)

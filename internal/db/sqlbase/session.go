@@ -60,6 +60,9 @@ type Engine struct {
 	ReadAs func(c db.Column) string
 	// Warnings says what is wrong after a statement that worked, "" for nothing (Oracle compiles a routine with errors).
 	Warnings func(ctx context.Context, s *Session, stmt string) string
+	// Printed gives the context to run a statement of the user's with and, for afterwards, what the statement printed on
+	// the server (Oracle DBMS_OUTPUT). It joins the result's message. Nil = the engine has nothing of the kind.
+	Printed func(ctx context.Context) (context.Context, func() string)
 	// Admin answers an operation itself; handled false falls through to the generic statements.
 	Admin func(s *Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) (out []db.Statement, handled bool, err error)
 	// Autocommit reports a statement that cannot run inside a transaction or commits it implicitly (Oracle DDL,
@@ -613,8 +616,15 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
-	res, err := s.B.Query(ctx, stmt, nil, limit)
+	run, printed := ctx, func() string { return "" }
+	if s.E.Printed != nil {
+		run, printed = s.E.Printed(ctx)
+	}
+	res, err := s.B.Query(run, stmt, nil, limit)
 	if err != nil {
+		if p := printed(); p != "" {
+			err = fmt.Errorf("%w\nprinted before the error:\n%s", err, p)
+		}
 		return nil, err
 	}
 	if use {
@@ -632,6 +642,12 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 				}
 			}
 		}
+	}
+	if p := printed(); p != "" {
+		if res.Message != "" {
+			p = res.Message + "\n" + p
+		}
+		res.Message = p
 	}
 	res.Duration = time.Since(start)
 	return res, nil
