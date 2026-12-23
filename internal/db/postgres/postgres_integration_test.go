@@ -648,12 +648,15 @@ func TestIntegrationUsers(t *testing.T) {
 func TestIntegrationRetryAfterDroppedConnection(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
-	if _, err := s.Exec(ctx, "SELECT 1", 10); err != nil { // leaves an idle pooled connection
-		t.Fatal(err)
+	res, err := s.Exec(ctx, "SELECT pg_backend_pid()", 10) // leaves an idle pooled connection, and says which one
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatal(res, err)
 	}
+	// only that one: the other packages' tests are on the same server at the same time, and dropping every connection
+	// of the database ended an import of theirs in the middle
 	killer := openTest(t)
-	if _, err := killer.Exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database()", 10); err != nil {
-		t.Fatal(err)
+	if res, err := killer.Exec(ctx, fmt.Sprintf("SELECT pg_terminate_backend(%v)", res.Rows[0][0]), 10); err != nil || len(res.Rows) != 1 || res.Rows[0][0] != true {
+		t.Fatal(res, err)
 	}
 	if _, err := s.Exec(ctx, "SELECT 2", 10); err != nil {
 		t.Errorf("first query after the drop: %v", err)
