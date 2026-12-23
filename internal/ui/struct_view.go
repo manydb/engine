@@ -373,7 +373,7 @@ func (t *tableTab) commitStructure() tea.Cmd {
 func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	name := t.ref.Name
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -426,7 +426,7 @@ func (t *tableTab) structView(th Theme, W, H int) string {
 		pk := func(r *gridRow) bool { return cellStr(r.Cur[scPK]) == "YES" }
 		if t.creating {
 			H--
-			head := fit(" "+th.OK.Render("+")+" "+th.Bold.Render("new table "+t.ref.Name)+
+			head := fit(" "+th.OK.Render("+")+" "+th.Bold.Render("new table "+oneLine(t.ref.Name))+
 				th.Dim.Render("  ·  add columns with the add-row key, then commit to create it"), W)
 			return head + "\n" + railView(th, t.structGrid, W, H, pk)
 		}

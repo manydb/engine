@@ -98,7 +98,11 @@ func (s *Server) openRecentFile(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return map[string]any{"name": filepath.Base(in.Path), "text": string(b)}, nil
+	text, err := store.SQLText(in.Path, b)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	return map[string]any{"name": filepath.Base(in.Path), "text": text}, nil
 }
 
 func (s *Server) getConnSort(r *http.Request) (any, error) {

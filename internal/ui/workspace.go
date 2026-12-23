@@ -73,7 +73,8 @@ type Workspace struct {
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
-	applying     bool               // statements are being sent: edits and a second commit are refused meanwhile
+	applying     bool               // statements are being sent: edits and a second commit are refused meanwhile (see frozen)
+	apply        *applyRun          // the sending while applying
 	jobCancel    context.CancelFunc // the running export / import / search, nil when none
 	jobSeq       int                // bumped per job: a cancelled job's late callback must not clear its successor's jobCancel
 	switching    bool               // a database switch is in flight: tab input is refused, the tabs are about to close
@@ -439,14 +440,15 @@ func (w *Workspace) execute(stmts []db.Statement, then func(err error) tea.Cmd) 
 // executeWith is execute for row changes: with general.log_original_values on, the rows are read before the commit
 // and stored on its first history entry.
 func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-	return w.executeOn(w.sess, w.origin(w.sess).moved, changes, stmts, then)
+	return w.executeOn(nil, w.sess, w.origin(w.sess).moved, changes, stmts, then)
 }
 
-// executeOn is executeWith on an explicit session: a pinned query tab commits on its pin. stale says why stmts must not
-// be sent (any more); it is asked now, and again when the safe-mode question is answered.
-func (w *Workspace) executeOn(sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+// executeOn is executeWith on an explicit session: a pinned query tab commits on its pin. tab is the one whose edits are
+// sent (nil: none). stale says why stmts must not be sent (any more); it is asked now, and again when the safe-mode
+// question is answered.
+func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
-		return w.a.say("a change is still being sent; wait for it to finish")
+		return w.a.say("%s", w.sending())
 	}
 	if why := stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
@@ -455,25 +457,100 @@ func (w *Workspace) executeOn(sess db.Session, stale func() string, changes []db
 		if why := stale(); why != "" { // a USE ran while a dialog was up
 			return w.a.fail(errors.New("nothing was sent: " + why))
 		}
-		w.applying = true
+		ctx, cancel := context.WithCancel(context.Background())
+		run := &applyRun{tab: tab, cancel: cancel}
+		w.applying, w.apply = true, run
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
 		id, atomic := w.id, w.caps.Transactions && !(sess != w.sess && w.caps.Dialect == "mysql")
 		if !w.a.d.Cfg.General.LogOriginalValues {
 			changes = nil
 		}
-		return func() tea.Msg { // no deadline: a commit must never be cut off half way
+		run.atomic = atomic && db.Atomic(sess, stmts)
+		return tea.Batch(w.sendSlow(run), func() tea.Msg { // no deadline: only the user may cut a commit off (cancelSend)
 			defer w.a.working()()
+			defer cancel()
 			// a pinned tab counts as inside a transaction unless its driver can say that none is open
-			rows := commitlog.Before(context.Background(), sess, changes, db.InTx(sess, sess != w.sess))
+			rows := commitlog.Before(ctx, sess, changes, db.InTx(sess, sess != w.sess))
 			start := time.Now()
-			err := sess.Apply(context.Background(), stmts)
+			err := sess.Apply(ctx, stmts)
 			dur := time.Since(start)
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
 			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
-		}
+		})
 	})
+}
+
+// applyRun is one sending of statements (executeOn).
+type applyRun struct {
+	tab     tabber // the tab whose edits are sent, nil when they come from none
+	cancel  context.CancelFunc
+	atomic  bool // a cancel leaves nothing behind
+	stopped bool // the user cancelled it
+}
+
+// frozen reports whether t takes no edits because statements are being sent: the reload after them would wipe what is typed.
+// A SQL tab goes on, unless its own result edits are the ones that are sent: the commit may wait for its transaction.
+func (w *Workspace) frozen(t tabber) bool {
+	if !w.applying {
+		return false
+	}
+	return queryOf(t) == nil || w.apply != nil && w.apply.tab != nil && w.apply.tab.ID() == t.ID()
+}
+
+// sending is why something has to wait while statements are being sent, and what ends the wait.
+func (w *Workspace) sending() string {
+	return "a change is still being sent; wait for it to finish or cancel it (" + w.cancelKey() + ")"
+}
+
+// slowSend is how long a commit may take before the status line says what it may be waiting for.
+const slowSend = 2 * time.Second
+
+func (w *Workspace) sendSlow(run *applyRun) tea.Cmd {
+	if w.a.d.NoTimers {
+		return nil
+	}
+	return tea.Tick(slowSend, func(time.Time) tea.Msg {
+		return liveMsg{func() tea.Cmd {
+			if w.apply != run || run.stopped {
+				return nil
+			}
+			again := w.sendSlow(run) // it stays for as long as the wait does
+			if t := w.a.toast; t != "" && !strings.HasPrefix(t, stillSending) {
+				return again
+			}
+			return tea.Batch(w.a.say("%s", w.waitsFor()), again)
+		}}
+	})
+}
+
+const stillSending = "still sending"
+
+// waitsFor explains a commit that takes long: a lock of a transaction that is open in another tab is the usual reason.
+func (w *Workspace) waitsFor() string {
+	if names := w.openTx(); len(names) > 0 {
+		return fmt.Sprintf(stillSending+": it may be waiting for a lock. %s has an open transaction: COMMIT or ROLLBACK there, or cancel the change (%s)", strings.Join(names, ", "), w.cancelKey())
+	}
+	return stillSending + ": it may be waiting for a lock of another session (" + w.cancelKey() + " cancels it)"
+}
+
+// cancelSend stops the statements that are being sent. A batch that is not atomic is cut off half way, so that is asked.
+func (w *Workspace) cancelSend() tea.Cmd {
+	run := w.apply
+	stop := func() tea.Cmd {
+		if w.apply != run {
+			return w.a.say("the change had already been sent")
+		}
+		run.stopped = true
+		run.cancel()
+		return w.a.say("cancelling the change…")
+	}
+	if run.atomic {
+		return stop()
+	}
+	w.a.push(&confirmDlg{title: "Stop sending the change?", lines: []string{"What the server has already done of it stays."}, yes: "Stop", danger: true, onYes: stop})
+	return nil
 }
 
 type applyDoneMsg struct {
@@ -621,7 +698,11 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 	}
 	switch m := msg.(type) {
 	case applyDoneMsg:
-		w.applying = false
+		stopped := w.apply != nil && w.apply.stopped
+		w.applying, w.apply = false, nil
+		if strings.HasPrefix(w.a.toast, stillSending) || strings.HasPrefix(w.a.toast, "a change is still being sent") {
+			w.a.toast = "" // it no longer is
+		}
 		commit := ""
 		if m.original != "" {
 			commit = fmt.Sprintf("%012x", rand.Uint64()&(1<<48-1))
@@ -633,7 +714,10 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			w.recordCommit("", s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
 		}
-		if m.err != nil {
+		var note tea.Cmd
+		if m.err != nil && stopped && m.atomic && !db.OutcomeUnknown(m.err) {
+			note = w.a.say("cancelled: nothing was saved")
+		} else if m.err != nil {
 			title := "Statement failed (nothing was committed)"
 			if db.OutcomeUnknown(m.err) {
 				title = "Commit not confirmed (reload and check before you send it again)"
@@ -643,9 +727,9 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			w.a.errorDialog(title, m.err)
 		}
 		if m.then != nil {
-			return m.then(m.err), true
+			return tea.Batch(note, m.then(m.err)), true
 		}
-		return nil, true
+		return note, true
 	case pingMsg:
 		switch {
 		case m.err != nil && !w.lost:
@@ -680,7 +764,13 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 	if w.focusSB || w.tab() == nil {
 		return w.sb.input(msg)
 	}
-	if w.applying || w.switching {
+	if w.switching {
+		return nil
+	}
+	if w.frozen(w.tab()) {
+		if _, key := msg.(tea.KeyPressMsg); key {
+			return w.a.say("%s", w.sending())
+		}
 		return nil
 	}
 	_, isClip := msg.(tea.ClipboardMsg) // the paste keys work from the row detail pane too
@@ -698,10 +788,13 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 }
 
 // mutating actions are refused while statements are in flight, so edits typed in that window
-// cannot be wiped by the reload that follows the commit.
+// cannot be wiped by the reload that follows the commit. A SQL tab that is not frozen goes on; see moving.
 var mutating = map[string]bool{"commit": true, "discard": true, "undo": true, "redo": true, "add_row": true, "duplicate_rows": true,
 	"delete_rows": true, "set_value": true, "paste_rows": true, "paste_cells": true, "reload_tab": true, "delete_item": true, "truncate": true,
 	"run_current": true, "run_all": true, "open_database": true, "reconnect": true, "disconnect": true}
+
+// moving actions replace the connection or the database under the statements in flight, whichever tab they are asked in.
+var moving = map[string]bool{"open_database": true, "reconnect": true, "disconnect": true}
 
 // busy reports whether any tab has a running query or load.
 func (w *Workspace) busy() bool {
@@ -714,8 +807,8 @@ func (w *Workspace) busy() bool {
 }
 
 func (w *Workspace) action(name string) tea.Cmd {
-	if w.applying && mutating[name] {
-		return w.a.say("a change is still being sent; wait for it to finish")
+	if w.applying && mutating[name] && (moving[name] || w.focusSB || w.tab() == nil || w.frozen(w.tab())) {
+		return w.a.say("%s", w.sending())
 	}
 	if w.switching && mutating[name] {
 		return w.a.say("the database is being switched; wait for it to finish")
@@ -723,11 +816,18 @@ func (w *Workspace) action(name string) tea.Cmd {
 	if name == "cancel_queries" {
 		name = "cancel_query"
 	}
-	if name == "process_list" && w.busy() {
+	if name == "process_list" && (w.busy() || w.apply != nil && !w.apply.stopped) {
 		name = "cancel_query" // the same key: cancel while something runs, process list otherwise
 	}
 	if name == "cancel_query" { // works from any pane: the running tab is found, not the focused one
 		var cmds []tea.Cmd
+		if w.apply != nil && !w.apply.stopped {
+			stop := w.cancelSend()
+			if !w.busy() { // its end says what became of it: no process list on top
+				return stop
+			}
+			cmds = append(cmds, stop)
+		}
 		if w.jobCancel != nil {
 			w.jobCancel()
 			w.jobCancel = nil // a new job may start now; the old one's late callback leaves this alone (jobSeq)
@@ -750,6 +850,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 			}
 		}
 		if len(cmds) == 0 {
+			if w.applying {
+				return w.a.say("cancelling the change…")
+			}
 			return w.a.say("nothing is running")
 		}
 		if d := w.caps.Dialect; (d == "postgres" || d == "mysql") && w.caps.ProcessList { // see what else is still running on the server
@@ -797,7 +900,10 @@ func (w *Workspace) action(name string) tea.Cmd {
 		}
 		return w.newQueryTab("")
 	case "close_tab":
-		if t := w.tab(); t != nil && t.Dirty() {
+		if w.tab() == nil {
+			return w.a.say("no tabs open")
+		}
+		if t := w.tab(); t.Dirty() {
 			w.askClose(t, func() tea.Cmd { w.closeTab(indexOf(w.tabs, t)); return nil })
 			return nil
 		}
@@ -851,6 +957,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if t, ok := w.tab().(interface{ Do(string) tea.Cmd }); ok {
 			return t.Do(name)
 		}
+		return w.nothing(name)
 	case "triggers":
 		if t, ok := w.tab().(*tableTab); ok {
 			return w.triggerMenu(t.ref)
@@ -902,9 +1009,107 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if cmd, ok := w.paletteAction(name); ok {
 			return cmd
 		}
-		return w.a.say("%q is not available here", name)
+		if t := w.tab(); t != nil && w.focusSB { // as on the web, the open tab answers whichever pane has the keys
+			ctx := w.bindingOf(name).Context
+			if ok, cmd := t.Action(name); ok {
+				if view := strings.HasPrefix(name, "show_") && (w.caps.Document || name != "show_json" && name != "show_tree"); view || ctx != keymap.Global {
+					w.focusSB = false // the keys go to what was asked for
+				}
+				return cmd
+			}
+		}
+		return w.nothing(name)
 	}
 	return nil
+}
+
+// bindingOf is the binding whose words name an action: of the focused pane, then of the open tab, then of any.
+func (w *Workspace) bindingOf(action string) keymap.Binding {
+	ctxs := []string{w.context(), keymap.Global}
+	if t := w.tab(); t != nil {
+		ctxs = append(ctxs, t.Context())
+	}
+	all := w.a.d.Keys.All()
+	for _, ctx := range ctxs {
+		for _, b := range all {
+			if b.Action == action && b.Context == ctx {
+				return b
+			}
+		}
+	}
+	for _, b := range all {
+		if b.Action == action {
+			return b
+		}
+	}
+	return keymap.Binding{Action: action, Desc: strings.ReplaceAll(action, "_", " ")}
+}
+
+// nothing says that an action does nothing here, in the words of the help (and of the web).
+func (w *Workspace) nothing(action string) tea.Cmd {
+	return w.a.say("%s: nothing to do here", w.bindingOf(action).Desc)
+}
+
+var paneNames = map[string]string{keymap.Sidebar: "the sidebar", keymap.Grid: "the data grid", keymap.Structure: "the structure view",
+	keymap.Editor: "the SQL editor", keymap.Results: "the results", keymap.FilterBar: "the filter bar"}
+
+// elsewhereKey is the text for a key after the prefix that only works in another pane: where, and the key that goes
+// there from here. "" when no pane has the key.
+func (w *Workspace) elsewhereKey(key string) string {
+	here, t := w.context(), w.tab()
+	type place struct{ ctx, by string }
+	var places []place
+	if t != nil {
+		inTab := here != keymap.Sidebar && here != keymap.Console
+		step := func(by string) string { // a move between the panes of the tab
+			if !inTab {
+				return "" // two steps away
+			}
+			return by
+		}
+		if !inTab {
+			places = append(places, place{t.Context(), "focus_right"})
+		}
+		if q := queryOf(t); q != nil {
+			places = append(places, place{keymap.Editor, step("focus_up")})
+			by := "" // nothing to go to before a run
+			if len(q.res) > 0 && !q.hideResults {
+				by = step("focus_down")
+			}
+			places = append(places, place{keymap.Results, by})
+		} else if tt, ok := t.(*tableTab); ok && tt.view != viewData {
+			places = append(places, place{keymap.Grid, "show_data"})
+		} else if ok {
+			places = append(places, place{keymap.Structure, "show_structure"})
+		}
+	}
+	places = append(places, place{keymap.Sidebar, "focus_left"})
+	for _, ctx := range []string{keymap.Grid, keymap.Editor, keymap.Results, keymap.Structure, keymap.FilterBar} { // not open now
+		places = append(places, place{ctx, ""})
+	}
+	for _, p := range places {
+		for _, b := range w.a.d.Keys.All() {
+			if b.Context != p.ctx || b.Key != key || b.NoPrefix || b.Context == here {
+				continue
+			}
+			msg := b.Desc + " works in " + paneNames[p.ctx]
+			if k := w.goKey(p.by); k != "" {
+				msg += " (" + k + " goes there)"
+			}
+			return msg
+		}
+	}
+	return ""
+}
+
+// goKey is the key of a global action as it is typed: without the prefix when it has such a binding.
+func (w *Workspace) goKey(action string) string {
+	for _, b := range w.a.d.Keys.All() {
+		if b.NoPrefix && b.Context == keymap.Global && b.Action == action {
+			return keymap.Display(b.Key)
+		}
+	}
+	return boundKey(w.a.d.Keys, keymap.Global, action)
 }
 
 func (w *Workspace) reloadTab() tea.Cmd {
@@ -934,7 +1139,7 @@ func (w *Workspace) discard() tea.Cmd {
 		Pending() int
 	})
 	if !ok {
-		return nil
+		return w.nothing("discard")
 	}
 	do := func() tea.Cmd {
 		t.Discard()
@@ -1278,7 +1483,7 @@ func (w *Workspace) statusContext() string {
 		if s.Desc {
 			dir = "▼"
 		}
-		parts = append(parts, s.Column+" "+dir)
+		parts = append(parts, oneLine(s.Column)+" "+dir)
 	}
 	if n := len(t.filters.Active()); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d filter(s)", n))
@@ -1290,44 +1495,44 @@ func (w *Workspace) statusContext() string {
 // state badges on the right (safe mode, unsaved edits, sending, workspace index).
 func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	c := w.conn
-	bg := lipgloss.Color(th.pal["status_bg"])
-	dot := th.OK.Background(bg).Render("● ")
+	on := func(st lipgloss.Style) lipgloss.Style { return th.on(th.StatusBar, st) }
+	dot := on(th.OK).Render("● ")
 	if w.lost {
-		dot = th.Err.Background(bg).Render("✗ ")
+		dot = on(th.Err).Render("✗ ")
 	} else if w.busy() || w.applying {
-		dot = th.Warn.Background(bg).Render(w.a.spinner() + " ")
+		dot = on(th.Warn).Render(w.a.spinner() + " ")
 	}
 	name := dot + th.StatusKey.Render(c.Name)
 	if c.Tag != "" || c.Color != "" {
 		name += th.StatusBar.Render(" ") + th.TagStyle(c.Tag, w.a.tagColor(c)).Render(" "+strings.ToUpper(orDefault(c.Tag, "●"))+" ")
 	}
 	if c.ReadOnly {
-		name += th.StatusBar.Render(" ") + th.Warn.Background(bg).Bold(true).Render("READ-ONLY")
+		name += th.StatusBar.Render(" ") + on(th.Warn).Bold(true).Render("READ-ONLY")
 	}
 	left = append(left, name)
 	where := w.sess.CurrentDatabase()
 	if w.caps.Schemas && w.sb.schema != "" {
 		where += "." + w.sb.schema
 	}
-	left = append(left, th.DriverStyle(c.Driver).Background(bg).Render(c.Driver)+th.StatusBar.Render(" "+where))
+	left = append(left, on(th.DriverStyle(c.Driver)).Render(c.Driver)+th.StatusBar.Render(" "+oneLine(where)))
 	if t := w.tab(); t != nil {
-		left = append(left, th.StatusBar.Bold(true).Render(t.Title()))
+		left = append(left, th.StatusBar.Bold(true).Render(oneLine(t.Title())))
 	}
 	if w.level == safemode.Silent && c.Tag == "production" { // nothing asks before a write on production: say so loudly
-		right = append(right, th.Warn.Background(bg).Render("safe mode off"))
+		right = append(right, on(th.Warn).Render("safe mode off"))
 	} else if w.level == safemode.Silent {
-		right = append(right, th.StatusBar.Foreground(lipgloss.Color(th.pal["dim"])).Render("safe mode off"))
+		right = append(right, on(th.Dim).Render("safe mode off"))
 	} else {
-		right = append(right, th.Warn.Background(bg).Bold(true).Render("⚠ "+w.level.Label()))
+		right = append(right, on(th.Warn).Bold(true).Render("⚠ "+w.level.Label()))
 	}
 	if c.Encoding != "" {
 		right = append(right, th.StatusBar.Render("enc "+c.Encoding))
 	}
 	if w.dirty() {
-		right = append(right, th.Warn.Background(bg).Bold(true).Render("● unsaved"))
+		right = append(right, on(th.Warn).Bold(true).Render("● unsaved"))
 	}
 	if w.applying {
-		right = append(right, th.Accent.Background(bg).Render("sending…"))
+		right = append(right, on(th.Accent).Render("sending…"))
 	}
 	if len(w.a.wss) > 1 {
 		right = append(right, th.StatusBar.Render(fmt.Sprintf("workspace %d/%d", w.a.active+1, len(w.a.wss))))
@@ -1530,7 +1735,7 @@ func (w *Workspace) tabLabels(g int) []tabLabel {
 		if tt, ok := t.(*tableTab); ok { // a view gets the sidebar's view icon (T-P3-14)
 			icon = objIcon(tt.ref.Kind)
 		}
-		title := w.tabTitle(t)
+		title := oneLine(w.tabTitle(t))
 		if t.Dirty() {
 			title += " ●"
 		}
@@ -1571,7 +1776,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 	}
 	lines = append(lines, "",
 		"   "+th.Title.Render(w.conn.Name)+"  "+th.DriverStyle(w.conn.Driver).Render(w.conn.Driver)+th.Dim.Render("  "+w.sess.ServerInfo()),
-		"   "+th.Dim.Render(w.sess.CurrentDatabase()+"  ·  ")+objs,
+		"   "+th.Dim.Render(oneLine(w.sess.CurrentDatabase())+"  ·  ")+objs,
 		"",
 		"   "+th.Section.Render("Get started"),
 		"   "+th.chips("↵", "open the highlighted table in the sidebar"),
