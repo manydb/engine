@@ -1313,7 +1313,11 @@ func layoutOf(showSB, showDetail, showConsole bool, W, H int) (sbW, detW, conH, 
 
 // layout is the pane layout of this workspace: the default sizes, or the ones dragged with the mouse.
 func (w *Workspace) layout(W, H int) (sbW, detW, conH, mainW, mainH int) {
-	return layoutSized(w.showSB, w.showDetail, w.showConsole, W, H, w.a.panes)
+	sbW, detW, conH, mainW, mainH = layoutSized(w.showSB, w.showDetail, w.showConsole, W, H, w.a.panes)
+	if sbW == 0 && detW == 0 && w.showSB && w.focusSB { // no room for two panes: the one that has the keys is shown
+		sbW, mainW = W, 0
+	}
+	return
 }
 
 const (
@@ -1374,7 +1378,9 @@ func (w *Workspace) view(th Theme, W, H int) string {
 	if sbW > 0 {
 		cols = append(cols, w.frame(th, w.sb.title(th, sbW-6, w.focusSB), w.sb.hint(th), w.sb.view(th, sbW-4, mainH-2, w.focusSB), sbW, mainH, w.focusSB), " ")
 	}
-	if w.panes.split {
+	if mainW == 0 {
+		cols = cols[:1]
+	} else if w.panes.split {
 		cols = append(cols, w.splitFrames(th, mainW, mainH))
 	} else {
 		cols = append(cols, w.paneFrame(th, w.tab(), 0, mainW, mainH, !w.focusSB && !w.focusDetail, !w.focusSB))
