@@ -48,6 +48,7 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool)
 	for i := range d.to {
 		if o := d.old[tableKey(d.to[i])]; o != nil {
 			d.to[i] = align(*o, d.to[i])
+			d.to[i].Exact = true
 		}
 		d.new[tableKey(d.to[i])] = &d.to[i]
 	}
