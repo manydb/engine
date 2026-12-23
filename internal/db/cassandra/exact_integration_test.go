@@ -69,3 +69,26 @@ func TestIntegrationCaseSensitiveTypeAndEmptyBlobKey(t *testing.T) {
 		t.Errorf("%d rows left", n)
 	}
 }
+
+func TestIntegrationFiltersOnFrozenValues(t *testing.T) {
+	s := open(t)
+	qaTables(t, s, []string{"qa_frozenf"}, `CREATE TYPE qa_case (street text, "Zip Code" int)`,
+		"CREATE TABLE qa_frozenf (k frozen<list<text>>, c frozen<map<text, int>>, u frozen<qa_case>, tp tuple<int, text>, du duration, n int, PRIMARY KEY (k, c))",
+		`INSERT INTO qa_frozenf (k, c, u, tp, du, n) VALUES (['a', 'it''s?'], {'x': 1}, {street: 's', "Zip Code": 9}, (1, 'b'), 1mo2d, 7)`, "INSERT INTO qa_frozenf (k, c) VALUES (['z'], {})")
+	for col, v := range map[string]string{"k": `["a","it's?"]`, "c": `{"x":1}`, "u": `{"street":"s","\"Zip Code\"":9}`, "tp": `[1,"b"]`, "du": "1mo2d"} {
+		q := db.RowQuery{ObjRef: ref("qa_frozenf"), Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: "=", Value: v, Enabled: true}, {Column: "n", Op: "=", Value: "7", Enabled: true}}}}
+		r, err := s.Rows(context.Background(), q)
+		if err != nil || len(r.Rows) != 1 {
+			t.Errorf("%s = %s: %v %v", col, v, r, err)
+		}
+		if n, err := s.Count(context.Background(), q, false); err != nil || n.N != 1 {
+			t.Errorf("count %s = %s: %v %v", col, v, n, err)
+		}
+	}
+	for col, v := range map[string]string{"k": "a", "tp": "[1]", "du": "soon'"} {
+		_, err := s.Rows(context.Background(), db.RowQuery{ObjRef: ref("qa_frozenf"), Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: "=", Value: v, Enabled: true}}}})
+		if err == nil || !strings.Contains(err.Error(), "filter on "+col) {
+			t.Errorf("%s = %s: %v", col, v, err)
+		}
+	}
+}
