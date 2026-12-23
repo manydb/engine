@@ -38,6 +38,7 @@ type plan struct {
 	stmts []db.Statement
 	src   string      // the result it was planned from, "" = none
 	tab   string      // see cached.tab
+	ref   db.ObjRef   // the table of that result
 	rows  []db.Change // the row changes behind it, whose rows are logged before the commit (log_original_values)
 }
 

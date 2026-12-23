@@ -27,7 +27,7 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.dirty, c.pinned = true, true // SET / temp tables must not leak into the pool: reset on return
+	c.dirty, c.pinned, c.moved = true, true, false // SET / temp tables must not leak into the pool: reset on return
 	if sc := db.ScriptOf(ctx); sc != nil {
 		return s.script(ctx, sc, p, c)
 	}
@@ -139,6 +139,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if err != nil {
 		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
 	}
+	s.c.moved = s.c.moved || db.MovesNames("postgres", stmt)
 	if trim > 0 && len(res.Rows) > trim {
 		res.Rows, res.Truncated = res.Rows[:trim], true
 	}

@@ -163,6 +163,8 @@ type Result struct {
 	Message   string   // server notices, "3 rows affected"
 	Duration  time.Duration
 	Truncated bool // stopped at the row limit
+
+	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 
 type Sort struct {

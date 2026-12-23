@@ -123,6 +123,9 @@ func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result
 	if n := c.takeNotices(); n != "" {
 		res.Message = strings.TrimSpace(res.Message + "\n" + n)
 	}
+	if c.moved && !c.bad {
+		res.From = c.tableOf(ctx, rows.FieldDescriptions())
+	}
 	if !c.bad {
 		for i, oid := range oids {
 			res.Columns[i].Type = c.typeName(ctx, p, oid)
@@ -133,6 +136,27 @@ func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result
 		}
 	}
 	return res
+}
+
+// tableOf is the one table all columns come from, by the server's description of the result. A temporary table is left out: no
+// other connection can read or write it.
+func (c *conn) tableOf(ctx context.Context, cols []pgconn.FieldDescription) *db.ObjRef {
+	var oid uint32
+	for i, f := range cols {
+		if i > 0 && f.TableOID != oid {
+			return nil
+		}
+		oid = f.TableOID
+	}
+	if oid == 0 {
+		return nil
+	}
+	ref := db.ObjRef{Kind: db.KindTable}
+	if err := c.QueryRow(ctx, `SELECT n.nspname, c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = $1::oid AND c.relkind IN ('r', 'p') AND c.relpersistence <> 't'`, strconv.FormatUint(uint64(oid), 10)).Scan(&ref.Schema, &ref.Name); err != nil {
+		return nil
+	}
+	return &ref
 }
 
 func tagMessage(tag pgconn.CommandTag) string {

@@ -18,6 +18,12 @@ func StatementRangeAt(dialect, text string, offset int) (start, end int, ok bool
 // function or subquery in the select list or FROM. WHERE, ORDER BY and LIMIT may be anything.
 // The caller still has to check the primary key columns are in the select list.
 func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
+	schema, table, _, _, ok = editableSelect(stmt, dialect)
+	return
+}
+
+// editableSelect also says where the table's name is written: stmt[at:to].
+func editableSelect(stmt, dialect string) (schema, table string, at, to int, ok bool) {
 	toks, good := lexSelect(stmt, dialect)
 	if !good || len(toks) == 0 || !strings.EqualFold(toks[0].s, "select") || toks[0].quoted {
 		return
@@ -91,6 +97,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 	if len(parts) > 2 {
 		return
 	}
+	first, last := ref[0].at, ref[i-1].end
 	if i < len(ref) && !ref[i].quoted && strings.EqualFold(ref[i].s, "as") {
 		i++
 	}
@@ -104,9 +111,23 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 		return
 	}
 	if len(parts) == 2 {
-		return parts[0], parts[1], true
+		return parts[0], parts[1], first, last, true
 	}
-	return "", parts[0], true
+	return "", parts[0], first, last, true
+}
+
+// NameWhatWasRead writes the schema of the table the server says it read (Result.From) into a SELECT that names the table without one.
+// The statement then means that table on every connection: an edit, a refresh and Load more need no search path.
+func NameWhatWasRead(stmt string, res *Result, caps Capabilities) string {
+	if res == nil || res.From == nil || res.From.Schema == "" {
+		return stmt
+	}
+	schema, table, at, to, ok := editableSelect(stmt, caps.NameDialect())
+	d, known := DialectFor(caps.Dialect)
+	if !ok || !known || schema != "" || table != res.From.Name {
+		return stmt
+	}
+	return stmt[:at] + d.QualifiedName(*res.From) + stmt[to:]
 }
 
 // serverName is the name the server looks up: an unquoted one is folded, so select * from users reads USERS on Oracle,
@@ -170,6 +191,8 @@ type sqlTok struct {
 	s      string
 	quoted bool // a quoted identifier (s is unquoted) or a string literal
 	str    bool
+
+	at, end int // where it is written
 }
 
 func (t sqlTok) ident() bool {
@@ -227,7 +250,7 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 	dqString := dialect == "mysql" || dialect == "mariadb"
 	i, n := 0, len(s)
 	for i < n {
-		c := s[i]
+		c, at, had := s[i], i, len(toks)
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
@@ -280,6 +303,9 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 		default:
 			toks = append(toks, sqlTok{s: string(c)})
 			i++
+		}
+		if len(toks) > had {
+			toks[had].at, toks[had].end = at, i
 		}
 	}
 	return toks, true

@@ -37,6 +37,8 @@ type resultView struct {
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
 	msgView bool       // show the message lines (notices, status) instead of the rows
+
+	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
 type queryTab struct {
@@ -649,6 +651,9 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 			rv.msg = plural(int(r.Affected), "row") + " affected"
 		}
 		return rv
+	}
+	if rv.otherNames = t.otherNames(); rv.otherNames { // decided now: the connection of a run may be given back before the result is looked at
+		rv.stmt = db.NameWhatWasRead(rv.stmt, r, t.ws.caps)
 	}
 	cols := make([]gridCol, len(r.Columns))
 	for i, c := range r.Columns {

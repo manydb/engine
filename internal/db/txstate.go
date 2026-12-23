@@ -157,6 +157,12 @@ func SameNames(pin, sess Session) bool {
 	return pin.CurrentDatabase() == sess.CurrentDatabase() && pin.CurrentSchema() == sess.CurrentSchema()
 }
 
+// SameTable is whether ref means the same table on pin as on sess, whatever names mean there: it carries its schema, and both are on
+// one database. A temporary table never hides a name that has its schema.
+func SameTable(ref ObjRef, pin, sess Session) bool {
+	return ref.Schema != "" && pin.CurrentDatabase() == sess.CurrentDatabase()
+}
+
 // OneConnection reports a batch that has to run on one connection: it opens a transaction, or a later statement may
 // rely on what an earlier one left behind.
 func OneConnection(dialect string, stmts []Stmt) bool {
