@@ -116,6 +116,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
+	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	FK           *ForeignKey
 }
 
