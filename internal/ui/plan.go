@@ -148,7 +148,7 @@ func (w *Workspace) startPlan(p *planJob) tea.Cmd {
 }
 
 func (w *Workspace) cancelKey() string {
-	return orDefault(boundKey(w.a.d.Keys, "global", "cancel_query"), "cancel_query")
+	return orDefault(boundKey(w.a.d.Keys, "global", "cancel_queries"), "cancel_queries")
 }
 
 // planEdits prepares the statements of t's edits for a commit, or for a preview.
@@ -203,7 +203,7 @@ func (w *Workspace) planAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]stri
 func (w *Workspace) sender() func([]db.Change, []db.Statement, func(err error) tea.Cmd) tea.Cmd {
 	o := w.origin(w.sess)
 	return func(changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-		return w.executeOn(o.sess, o.moved, changes, stmts, then)
+		return w.executeOn(nil, o.sess, o.moved, changes, stmts, then)
 	}
 }
 

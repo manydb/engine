@@ -37,6 +37,8 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
+		case c == BOM[0] && strings.HasPrefix(s[i:], BOM): // at the start of a word a blank, as SQLite reads it
+			i += len(BOM)
 		case dialect == "influxql":
 			end, t := influxToken(s, i, prev)
 			if t.s != "" {
@@ -233,6 +235,38 @@ func ReturnsRows(dialect, stmt string) bool {
 		}
 		if n := ts[i+1].s; n != "=" && n != "," && n != ")" && n != "." {
 			return true
+		}
+	}
+	return false
+}
+
+// WithWrites reports a WITH whose own statement, behind the last CTE, is an INSERT, UPDATE, DELETE, MERGE or REPLACE. It
+// tells a count from rows, not a write from a read: that is IsReadOnly's, which doubts more.
+func WithWrites(dialect, stmt string) bool {
+	up := upper(scan(dialect, stmt))
+	for len(up) > 0 && up[0] == "(" {
+		up = up[1:]
+	}
+	if len(up) == 0 || up[0] != "WITH" {
+		return false
+	}
+	for depth, i := 0, 1; i < len(up); i++ {
+		switch up[i] {
+		case "(":
+			depth++
+			continue
+		case ")":
+			depth--
+			continue
+		}
+		if depth > 0 || up[i-1] != ")" { // the statement follows the ) of a CTE; elsewhere the word is a name
+			continue
+		}
+		switch up[i] {
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE":
+			return true
+		case "SELECT", "VALUES", "TABLE", "FROM":
+			return false
 		}
 	}
 	return false
