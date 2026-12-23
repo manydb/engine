@@ -844,6 +844,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 		typed[i].Set = make([]db.KeyVal, len(c.Set))
 		for j, kv := range c.Set {
+			if why := db.ClickHouseHolds(types[kv.Col], kv.Val, s.serverZone); why != "" {
+				return nil, fmt.Errorf("column %q: %s", kv.Col, why)
+			}
 			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
 		}
 		if c.Kind == db.Insert {
@@ -879,6 +882,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out[i].Check = db.CheckOf(dialect, c)
 	}
 	return out, nil
+}
+
+// serverZone is the time zone of the columns that name none.
+func (s *session) serverZone() *time.Location {
+	if v, err := s.c().ServerVersion(); err == nil && v.Timezone != nil {
+		return v.Timezone
+	}
+	return time.UTC
 }
 
 // matchCols are the columns of ref that a row match must cover.
