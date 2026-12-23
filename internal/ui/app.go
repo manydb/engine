@@ -242,7 +242,7 @@ func (a *App) init() tea.Cmd {
 func (a *App) saveSession() {
 	var last []store.Workspace
 	for _, w := range a.wss {
-		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.sess.CurrentDatabase()})
+		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.home()})
 	}
 	a.d.State.SetLastSession(last)
 }
@@ -549,11 +549,18 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		old := w.o
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
-		w.lost, w.shown = false, m.o.Sess.CurrentDatabase()
+		w.lost = false
+		trip := w.away != nil
+		if !trip {
+			w.shown = m.o.Sess.CurrentDatabase()
+		}
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
 		old.Close()
 		w.logBootstrap()
 		cmds := []tea.Cmd{a.did("reconnected to %s", w.conn.Name), w.sb.load()}
+		if trip { // the run that was elsewhere ended with the old session
+			cmds = append(cmds, w.away.q.CancelWork(), w.follow())
+		}
 		for _, t := range w.tabs {
 			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
 				cmds = append(cmds, tt.load())

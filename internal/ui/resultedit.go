@@ -83,9 +83,8 @@ func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	}
 	batch, r, caps := t.batch, ref, t.ws.caps
 	if cols, ok := t.ws.meta[r]; ok {
-		return func() tea.Msg {
-			return wsMsg{ws: t.ws.id, tab: t.id, gen: t.ws.gen, msg: resultColsMsg{batch: batch, idx: idx, ref: r, cols: cols}}
-		}
+		m := wsMsg{ws: t.ws.id, tab: t.id, gen: t.ws.gen, msg: resultColsMsg{batch: batch, idx: idx, ref: r, cols: cols}} // gen of now: after a switch these are of the old database
+		return func() tea.Msg { return m }
 	}
 	return t.ws.async(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		cols, err := fetchColumns(ctx, sess, caps, r)

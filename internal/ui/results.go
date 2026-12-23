@@ -74,6 +74,9 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
+	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
+		return t.ws.a.fail(err)
+	}
 	t.override, t.replace, t.grow = cur*2, t.rc, rv.grid != nil && rv.grid.Editable
 	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
 	return tea.Batch(t.next(), t.timeoutTick())

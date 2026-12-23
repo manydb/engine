@@ -103,6 +103,9 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 
 // pickExportTables lists the tables of every schema; the ticked ones are exported together.
 func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	sess, sysOK := w.sess, w.a.d.Cfg.Sidebar.LoadSystemSchemas
 	cur := w.sess.CurrentSchema()
 	return liveCmd(func() func() tea.Cmd {

@@ -198,6 +198,9 @@ var fkActions = []string{"NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DE
 
 // diagramFor loads the diagram of schema ("" = the sidebar's) and opens it.
 func (w *Workspace) diagramFor(schema, focus string) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	sess := w.sess
 	return w.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -320,6 +323,9 @@ func (w *Workspace) diagramAddFK(tbls []diagram.Table, schema string, reopen fun
 		r, _ := findTable(tbls, v["ref"])
 		fk := db.ForeignKey{Name: strings.TrimSpace(v["name"]), Columns: db.SplitKeys(v["cols"], anyName), RefSchema: r.Ref.Schema, RefTable: r.Ref.Name,
 			RefColumns: db.SplitKeys(v["refcols"], anyName), OnUpdate: v["upd"], OnDelete: v["del"]}
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		sess := w.sess
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

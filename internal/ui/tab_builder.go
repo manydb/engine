@@ -103,6 +103,9 @@ func (t *builderTab) infoOf(ref db.ObjRef) querybuild.Info { return t.info[ref] 
 
 // addTable loads the table's columns and keys, then adds it joined by the first key that fits.
 func (t *builderTab) addTable(ref db.ObjRef) tea.Cmd {
+	if err := t.ws.elsewhere(); err != nil {
+		return t.ws.a.fail(err)
+	}
 	caps := t.ws.caps
 	return t.ws.async(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		m := builderInfoMsg{ref: ref}

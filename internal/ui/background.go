@@ -51,6 +51,10 @@ func (w *Workspace) liveCmd(f func() func() tea.Cmd) tea.Cmd {
 // job runs work in the background (one at a time per workspace; prefix . cancels it). work reports
 // progress as UI-loop callbacks; then runs on success and returns the final message.
 func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error, then func() (string, tea.Cmd)) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		w.jobFile = ""
+		return w.a.fail(err)
+	}
 	if w.jobCancel != nil {
 		return w.a.say("another export, import or search is still running (cancel it first)")
 	}

@@ -168,6 +168,9 @@ func (w *Workspace) runPlugin(p plugin.Plugin, ctxName string) tea.Cmd {
 			in.Cell = plain(v)
 		}
 	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	host := sessionHost{sess: w.sess, readOnly: w.conn.ReadOnly}
 	return w.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

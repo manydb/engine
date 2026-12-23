@@ -109,6 +109,9 @@ var openAliases = map[string]string{"eq": "=", "equal": "=", "equals": "=", "ne"
 // openTarget opens the table a URL named (schema, table), filtered by column / operation / value;
 // condition "or" joins the filters with OR.
 func (w *Workspace) openTarget(t config.OpenTarget) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	ref := db.ObjRef{Schema: t.Schema, Name: t.Table, Kind: db.KindTable}
 	if ref.Schema == "" && w.caps.Schemas {
 		ref.Schema = w.sess.CurrentSchema()

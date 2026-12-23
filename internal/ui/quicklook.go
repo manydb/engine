@@ -171,6 +171,9 @@ func (w *Workspace) itemOverview() tea.Cmd {
 			detail = o.Detail
 		}
 	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg {
 		m := overviewMsg{ref: ref}
 		cols, err := sess.Columns(ctx, ref)

@@ -3,6 +3,10 @@
 package ui
 
 import (
+	"errors"
+	"fmt"
+	"slices"
+
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
@@ -38,6 +42,40 @@ func (w *Workspace) followRun(tab int, m queryDoneMsg) tea.Cmd {
 		}
 	}
 	return w.follow()
+}
+
+// elsewhere says why the shared session cannot be used for what is on screen: a script holds it in another database, or is
+// about to switch it. Everything that takes w.sess for more than reading a table into its tab asks here first (such a tab is
+// read again, see back); an import would else go to the table of the same name in the other database.
+func (w *Workspace) elsewhere() error {
+	now := w.sess.CurrentDatabase()
+	if w.away != nil && now != w.shown {
+		return fmt.Errorf("a script is using the database %s: wait until it is back on %s, or cancel it", now, w.shown)
+	}
+	if w.away != nil || slices.ContainsFunc(w.tabs, func(t tabber) bool { q := queryOf(t); return q != nil && q.switches() }) {
+		return errors.New("a script switches the database: wait until it is over, or cancel it")
+	}
+	if now != w.shown {
+		return fmt.Errorf("this was prepared on %s, and the connection is on %s now", w.shown, now)
+	}
+	return nil
+}
+
+// home is the database the screen shows: the one the connection is on, unless a script holds it elsewhere for a while.
+func (w *Workspace) home() string {
+	if w.away != nil {
+		return w.shown
+	}
+	return w.sess.CurrentDatabase()
+}
+
+// switches reports a run on the shared session whose statement under way, or a later one, switches the database.
+func (t *queryTab) switches() bool {
+	if !t.running || !t.shares {
+		return false
+	}
+	d := t.ws.caps.Dialect
+	return db.SwitchesDatabase(d, t.at.Text) || slices.ContainsFunc(t.queue, func(s db.Stmt) bool { return db.SwitchesDatabase(d, s.Text) })
 }
 
 func (w *Workspace) leave(q *queryTab) {

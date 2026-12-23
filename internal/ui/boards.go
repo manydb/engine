@@ -277,15 +277,24 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 func (v *boardView) session() db.Session {
 	b := v.b
 	if b.Connection == "" || b.Connection == v.w.conn.Name {
-		return v.w.sess
+		return v.sessionOf(v.w)
 	}
 	for _, o := range v.w.a.wss {
 		if o.conn.Name == b.Connection && !o.closed {
-			return o.sess
+			return v.sessionOf(o)
 		}
 	}
 	v.failure = fmt.Sprintf("connection %q is not open: connect to it first (this board runs there)", b.Connection)
 	return nil
+}
+
+// sessionOf is w's session, nil while a script holds it in another database: the panels would show the numbers of that one.
+func (v *boardView) sessionOf(w *Workspace) db.Session {
+	if err := w.elsewhere(); err != nil {
+		v.failure = err.Error()
+		return nil
+	}
+	return w.sess
 }
 
 func (v *boardView) valsCopy() map[string]string {

@@ -303,6 +303,7 @@ func (w *Workspace) route(m wsMsg) tea.Cmd {
 					return tea.Batch(q.Cancel(), w.follow())
 				}
 			}
+			return w.follow() // its tab was closed
 		}
 		if pd, ok := m.msg.(pageDoneMsg); ok {
 			pd.drop()
@@ -440,9 +441,12 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 	if w.applying {
 		return w.a.say("a change is still being sent; wait for it to finish")
 	}
+	if err := w.elsewhere(); sess == w.sess && err != nil {
+		return w.a.fail(fmt.Errorf("nothing was sent: %w", err))
+	}
 	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
-		if now := w.sess.CurrentDatabase(); sess == w.sess && now != w.shown { // a USE ran while a dialog was up
-			return w.a.fail(fmt.Errorf("nothing was sent: this was prepared on %s, and the connection is on %s now", w.shown, now))
+		if err := w.elsewhere(); sess == w.sess && err != nil { // a USE ran while a dialog was up
+			return w.a.fail(fmt.Errorf("nothing was sent: %w", err))
 		}
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
@@ -570,6 +574,9 @@ func indexOf(ts []tabber, t tabber) int {
 }
 
 func (w *Workspace) showDDL(ref db.ObjRef) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	return w.async(-2, func(ctx context.Context, sess db.Session) tea.Msg {
 		d, err := sess.DDL(ctx, ref)
 		return ddlShownMsg{ref: ref, ddl: d, err: err}
@@ -844,6 +851,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "close_other_tabs", "close_tabs_right", "close_all_tabs", "rename_tab", "clear_console":
 		return w.tabAction(name)
 	case "reload":
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		w.forget(nil)
 		return tea.Batch(w.sb.load(), w.reloadTab())
 	case "reconnect":
@@ -951,8 +961,11 @@ func (w *Workspace) reconnect() tea.Cmd {
 		if w.reconnCancel != nil {
 			return w.a.say("already reconnecting (cancel_queries stops it)")
 		}
-		c.Database = w.sess.CurrentDatabase() // come back to the database that is open now, not the configured one
+		c.Database = w.home() // come back to the database that is open now, not the configured one
 		connect, schema := w.a.d.Connect, w.sess.CurrentSchema()
+		if w.away != nil {
+			schema = w.sb.schema
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		w.reconnCancel = cancel
 		return tea.Batch(w.a.say("reconnecting to %s…", c.Name), func() tea.Msg {
@@ -1096,6 +1109,9 @@ type dbSwitchedMsg struct {
 // useSchema shows name in the sidebar and makes it the session's current schema (db.SchemaSetter), so the SQL
 // editor, search in database, completion and the schema diff work in the schema on screen.
 func (w *Workspace) useSchema(name string) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	if _, ok := w.sess.(db.SchemaSetter); ok && name != w.sess.CurrentSchema() {
 		return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg { // off the UI loop: a slow server must not freeze the app
 			set, _ := sess.(db.SchemaSetter)

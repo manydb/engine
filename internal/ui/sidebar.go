@@ -302,6 +302,7 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		s.w.tabs, s.w.cur, s.w.focusSB = nil, 0, true
 		s.w.panes.reset()
+		s.w.away = nil
 		s.sel, s.top, s.w.shown = 0, 0, s.w.sess.CurrentDatabase()
 		s.w.forget(nil)
 		return tea.Batch(s.load(), s.w.a.did("now using %s", m.name))

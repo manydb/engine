@@ -19,6 +19,9 @@ type defMsg struct {
 }
 
 func (w *Workspace) editDefinition(ref db.ObjRef) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	return w.async(-2, func(ctx context.Context, sess db.Session) tea.Msg {
 		ddl, err := sess.DDL(ctx, ref)
 		return defMsg{ref: ref, text: ddl, err: err}
@@ -35,6 +38,9 @@ type triggersMsg struct {
 func (w *Workspace) triggerMenu(ref db.ObjRef) tea.Cmd {
 	if !w.caps.Triggers {
 		return w.a.say("%s has no triggers", w.conn.Driver)
+	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
 	}
 	return w.async(-2, func(ctx context.Context, sess db.Session) tea.Msg {
 		list, err := sess.Triggers(ctx, ref)

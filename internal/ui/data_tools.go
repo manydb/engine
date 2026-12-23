@@ -490,6 +490,9 @@ func (w *Workspace) fakeRows() tea.Cmd {
 		if err != nil || err2 != nil || n < 1 || n > maxFakeRows {
 			return w.a.fail(fmt.Errorf("rows must be 1 to %d and the seed a number", maxFakeRows))
 		}
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		ref, sess := refs[v["table"]], w.sess
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

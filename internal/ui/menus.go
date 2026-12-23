@@ -142,6 +142,9 @@ func (s *sidebar) objectAction(act string, r sbRow) tea.Cmd {
 	case "copy_name":
 		return tea.Batch(setClip(ref.Name), w.a.did("copied %s", ref.Name))
 	case "script_create", "script_drop", "script_truncate", "script_select100":
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		kind := db.ScriptKind(strings.TrimPrefix(act, "script_"))
 		return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg {
 			text, err := sess.Script(ctx, kind, ref)

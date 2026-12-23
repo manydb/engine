@@ -301,6 +301,9 @@ func (w *Workspace) notebookAction() tea.Cmd {
 		if v["format"] == "markdown" && strings.EqualFold(filepath.Ext(path), ".html") { // the default name follows the format
 			path = strings.TrimSuffix(path, filepath.Ext(path)) + ".md"
 		}
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		sess, conn := w.sess, w.conn
 		return w.a.ifFree(func() tea.Cmd {
 			return w.liveCmd(func() func() tea.Cmd {

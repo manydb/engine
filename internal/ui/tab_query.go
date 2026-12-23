@@ -79,6 +79,8 @@ type queryTab struct {
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
 	pinning  bool              // a pin or unpin is in flight
 	pin      db.Session        // a dedicated connection (db.Pinner): every statement of this tab runs on it
+	shares   bool              // the run is on the workspace's session, so a USE in it moves the workspace
+	at       db.Stmt           // the statement sent last
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
@@ -490,6 +492,9 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	if t.running || t.closed {
 		return nil
 	}
+	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
+		return t.ws.a.fail(err)
+	}
 	t.closeCursors()
 	var keep []*resultView // pinned results stay; everything else is replaced (result_mode = append keeps all)
 	for _, r := range t.res {
@@ -507,6 +512,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
 	// with SET or a temporary table in it gets one for as long as it runs.
 	t.pinWant = t.pin == nil && pinnable && db.OneConnection(t.ws.caps.Dialect, stmts)
+	t.shares = t.pin == nil && !t.pinWant
 	t.batch++
 	t.started = time.Now()
 	t.focusResults = false
@@ -522,7 +528,7 @@ func (t *queryTab) next() tea.Cmd {
 		return tea.Batch(t.releaseAutoPin(), t.closeSlowPrompt())
 	}
 	s := t.queue[0]
-	t.queue = t.queue[1:]
+	t.queue, t.at = t.queue[1:], s
 	ctx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
 	ws, sess, batch, tab, limit, gen := t.ws, t.sess(), t.batch, t.id, t.limit, t.ws.gen

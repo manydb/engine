@@ -117,6 +117,9 @@ func (t *assistantTab) send() tea.Cmd {
 	case t.running:
 		return w.a.say("the assistant is still answering (Esc stops it)")
 	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	cfg := t.aiCfg()
 	if w.panes.model != "" {
 		cfg.Model = w.panes.model

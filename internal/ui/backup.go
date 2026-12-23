@@ -96,6 +96,9 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	if w.conn.ReadOnly { // the dump tools log in on their own, so the driver-level read-only guard does not apply
 		return w.a.fail(fmt.Errorf("%s is read-only: backup and restore are refused", w.conn.Name))
 	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	if w.jobCancel != nil {
 		return w.a.fail(fmt.Errorf("another export, import, backup or search is still running (cancel it first)"))
 	}
@@ -468,6 +471,9 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 // runSQLBackup runs the statements as the workspace job, each logged to the console and the history, with the
 // rows the server answers (a job id, sizes) in the run dialog.
 func (w *Workspace) runSQLBackup(stmts []db.Statement, title string) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	d := &backupRunDlg{w: w, title: title, running: true, stops: "No more statements are sent. The server may go on with the one it has."}
 	w.a.push(d)
 	return w.job(strings.ToLower(title), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {

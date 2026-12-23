@@ -359,6 +359,9 @@ func (t *tableTab) commitStructure() tea.Cmd {
 	if t.creating {
 		return t.sendStructure()
 	}
+	if err := t.ws.elsewhere(); err != nil {
+		return t.ws.a.fail(err)
+	}
 	sess, ref, old := t.ws.sess, t.ref, t.oldDef()
 	return t.ws.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
