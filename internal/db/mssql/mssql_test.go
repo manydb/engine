@@ -57,6 +57,9 @@ func TestNormalize(t *testing.T) {
 	if got := db.FormatValue(normalize(at.UTC(), "DATETIME2")); got != "2024-01-01 21:34:05.1234567" {
 		t.Errorf("datetime2 %v", got)
 	}
+	if got := db.FormatValue(normalize(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), "DATE")); got != "2024-01-02" {
+		t.Errorf("date %v", got)
+	}
 	if normalize(int32(5), "INT") != int64(5) || normalize(nil, "INT") != nil {
 		t.Error("numbers widen, NULL stays")
 	}
