@@ -36,11 +36,15 @@ func TestPinKeepsTransactionAndTempTable(t *testing.T) {
 type recExec struct {
 	ran    []string
 	failOn string
+	err    error // of failOn; nil = boom
 }
 
 func (r *recExec) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
 	r.ran = append(r.ran, sql)
 	if sql == r.failOn {
+		if r.err != nil {
+			return pgconn.CommandTag{}, r.err
+		}
 		return pgconn.CommandTag{}, errors.New("boom")
 	}
 	return pgconn.CommandTag{}, nil

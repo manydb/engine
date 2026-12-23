@@ -202,7 +202,10 @@ func auditLines(es []guard.Entry) []string {
 		e := es[i]
 		l := fmt.Sprintf("%s  %-4s %s  %s", e.Time.Local().Format("2006-01-02 15:04:05"), e.UI, oneLine(cleanReply(e.User)), oneLine(cleanReply(e.Connection)))
 		lines = append(lines, l, "  "+oneLine(cleanReply(e.Statement)))
-		if !e.OK {
+		switch {
+		case e.Unknown:
+			lines = append(lines, "  ? "+oneLine(cleanReply(e.Error)))
+		case !e.OK:
 			lines = append(lines, "  ✗ "+oneLine(cleanReply(e.Error)))
 		}
 	}
@@ -214,6 +217,8 @@ func auditStyle(th Theme, line string) lipgloss.Style {
 	switch {
 	case strings.HasPrefix(line, "  ✗ "):
 		return th.Err
+	case strings.HasPrefix(line, "  ? "):
+		return th.Warn
 	case strings.HasPrefix(line, "  "):
 		return lipgloss.NewStyle()
 	}

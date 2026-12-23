@@ -218,6 +218,11 @@ func (c *client) noTx(text string) error {
 }
 
 // pipeline sends one request on a stream of its own and decodes its result into out.
+// noAnswer is an error after which the server may have run the request.
+type noAnswer struct{ error }
+
+func (e noAnswer) Unwrap() error { return e.error }
+
 func (c *client) pipeline(ctx context.Context, request map[string]any, out any) error {
 	body, err := json.Marshal(map[string]any{"baton": nil, "requests": []any{request, map[string]string{"type": "close"}}})
 	if err != nil {
@@ -225,7 +230,13 @@ func (c *client) pipeline(ctx context.Context, request map[string]any, out any) 
 	}
 	status, _, raw, err := c.api.Do(ctx, http.MethodPost, "/v2/pipeline", nil, body)
 	if err != nil {
-		return err
+		if httpapi.NotSent(err) {
+			return err
+		}
+		return noAnswer{err}
+	}
+	if status >= 500 {
+		return noAnswer{c.refused(status, raw)}
 	}
 	if status >= 300 {
 		return c.refused(status, raw)
@@ -240,7 +251,7 @@ func (c *client) pipeline(ctx context.Context, request map[string]any, out any) 
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(raw, &ans); err != nil || len(ans.Results) == 0 {
-		return fmt.Errorf("%s: the answer is not a pipeline result: is this a libSQL server?", c.api.Label)
+		return noAnswer{fmt.Errorf("%s: the answer is not a pipeline result: is this a libSQL server?", c.api.Label)}
 	}
 	if e := ans.Results[0].Error; e != nil {
 		e.Message = c.api.Text(e.Message)
@@ -281,6 +292,10 @@ func (c *client) Query(ctx context.Context, text string, args []any, limit int) 
 	}
 	var r stmtResult
 	if err := c.pipeline(ctx, map[string]any{"type": "execute", "stmt": st}, &r); err != nil {
+		var na noAnswer
+		if errors.As(err, &na) {
+			err = na.error
+		}
 		return nil, err
 	}
 	res := &db.Result{Affected: r.Affected, HasRows: len(r.Cols) > 0}
@@ -355,6 +370,9 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		Errors  []*apiError       `json:"step_errors"`
 	}
 	if err := c.pipeline(ctx, map[string]any{"type": "batch", "batch": map[string]any{"steps": steps}}, &r); err != nil {
+		if errors.As(err, &noAnswer{}) {
+			err = db.Unconfirmed(err)
+		}
 		return 0, err
 	}
 	for i, e := range r.Errors {
@@ -372,7 +390,7 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		return at, e
 	}
 	if len(r.Results) <= commit || len(r.Results[commit]) == 0 || string(r.Results[commit]) == "null" {
-		return 0, errors.New("the server did not confirm the commit: check whether the change was saved")
+		return 0, db.Unconfirmed(errors.New("libsql: the answer has no result for the commit"))
 	}
 	return len(stmts), nil
 }

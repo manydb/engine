@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -131,11 +132,15 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	if req.Database == "" {
 		req.Database = ss.o.Sess.CurrentDatabase()
 	}
-	tool := backup.ToolForConn(conn, restore)
 	if !restore {
 		req.NewDatabase = ""
 	}
-	cmd, err := backup.Plan(backup.Options{Conn: conn, Database: req.Database, File: req.File, Gzip: req.Gzip, Format: req.Format, DataOnly: req.DataOnly, SchemaOnly: req.SchemaOnly, NewDatabase: req.NewDatabase, Extra: req.Extra}, restore)
+	o := backup.Options{Conn: conn, Database: req.Database, File: req.File, Gzip: req.Gzip, Format: req.Format, DataOnly: req.DataOnly, SchemaOnly: req.SchemaOnly, NewDatabase: req.NewDatabase, Extra: req.Extra}
+	tool, err := backup.ToolForPlan(o, restore)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	cmd, err := backup.Plan(o, restore)
 	if err != nil {
 		if !tool.Found && !req.Run { // let the dialog name the missing executable
 			return map[string]any{"display": "", "tool": tool, "levelLabel": ss.lvl().Label()}, nil
@@ -200,13 +205,13 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(ss.connection()))
 		}
-		err := backup.Run(ctx, cmd, func(line string) {
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) {
 			j.mu.Lock()
 			defer j.mu.Unlock()
 			if len(j.lines) < 5000 { // shortcut: output past 5000 lines is dropped
 				j.lines = append(j.lines, line)
 			}
-		})
+		}))
 		if err == nil {
 			ss.clearColCache()
 			ss.record(display, "backup", 0, "")
@@ -285,6 +290,9 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 			start := time.Now()
 			res, err := ss.o.Sess.Exec(ctx, st.Text, 0)
 			if err != nil {
+				if ctx.Err() != nil {
+					err = errors.New("stopped (the server may go on with the statement it has)")
+				}
 				return err
 			}
 			ss.record(st.Shown(), "backup", time.Since(start), "")

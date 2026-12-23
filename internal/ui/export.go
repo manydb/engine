@@ -153,6 +153,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
 // file name part are expanded (the folder is kept as typed).
 func (w *Workspace) expandPath(path, table string) string {
+	path = homePath(path)
 	if !strings.Contains(path, "{") {
 		return path
 	}
@@ -206,17 +207,25 @@ func (w *Workspace) runExportAll(path string, o export.Options, results []*db.Re
 	w.jobFile = numberedPath(path, 1)
 	return w.job("export "+plural(len(results), "result"), func(ctx context.Context, _ db.Session, _ func(func() tea.Cmd)) error {
 		for i, res := range results {
-			if err := ctx.Err(); err != nil {
-				return err
+			if ctx.Err() != nil {
+				return someWritten(ctx, nil, i, len(results))
 			}
 			if err := writeAtomic(numberedPath(path, i+1), func(f io.Writer) error { return export.Write(f, res, o) }); err != nil {
-				return err
+				return someWritten(ctx, err, i, len(results))
 			}
 		}
 		return nil
 	}, func() (string, tea.Cmd) {
 		return fmt.Sprintf("exported %s next to %s", plural(len(results), "file"), path), nil
 	})
+}
+
+// someWritten is the error of an export into several files that ended early: the files before it are there.
+func someWritten(ctx context.Context, err error, n, of int) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("stopped (%d of %d files were written)", n, of)
+	}
+	return fmt.Errorf("%w (%d of %d files were written)", err, n, of)
 }
 
 // exportName expands [export] filename ({connection} {database} {table} {tag} {date} {time}) plus the extension.

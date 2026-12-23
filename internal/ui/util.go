@@ -279,7 +279,11 @@ func writeFile(path, text string) error {
 func writeAtomic(path string, fill func(io.Writer) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".manydb-*")
 	if err != nil {
-		return err
+		var pe *os.PathError
+		if errors.As(err, &pe) { // without the name of the temporary file
+			err = pe.Err
+		}
+		return fmt.Errorf("cannot write to the folder %s: %w", filepath.Dir(path), err)
 	}
 	err = fill(f)
 	if cerr := f.Close(); err == nil {
@@ -320,7 +324,9 @@ func homePath(p string) string {
 // ifFree runs run, after an overwrite confirm when any of paths already exists.
 func (a *App) ifFree(run func() tea.Cmd, paths ...string) tea.Cmd {
 	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return a.fail(fmt.Errorf("%s is a folder: give a file name", p))
+		} else if err == nil {
 			a.push(&confirmDlg{title: "Overwrite " + p + "?", yes: "Overwrite", danger: true, onYes: run})
 			return nil
 		}

@@ -169,6 +169,9 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	}
 	if ran >= len(stmts) { // every statement ran and the COMMIT failed
 		ran = len(stmts) - 1
+		if atomic && ctx.Err() != nil { // the tool was stopped somewhere in the COMMIT
+			err = db.Unconfirmed(err)
+		}
 	}
 	return ran, err
 }

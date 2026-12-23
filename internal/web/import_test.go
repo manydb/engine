@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -100,4 +101,31 @@ func TestImportDropsCommandsAndReportsThem(t *testing.T) {
 	if n := len(e.s.o.Conns); n != 2 {
 		t.Errorf("conns: %d", n)
 	}
+}
+
+// The answer must reach a browser that is still sending: a refused or previewed file is read to its end.
+func TestImportAnswersWhileTheFileIsStillSent(t *testing.T) {
+	e := newEnv(t, "alert1")
+	id := e.open()
+	file := "id,name\n" + strings.Repeat("1,a\n", 2<<20)
+	for path, want := range map[string]int{"/import": 409, "/import/preview": 200} {
+		for range 5 {
+			body, ct := multipartBody([2]string{"options", `{"source":"csv","header":true,"ref":{"Name":"t"}}`}, [2]string{"file", file})
+			n := &countReader{r: body}
+			if r := e.raw("POST", "/api/sessions/"+id+path, n, map[string]string{"Content-Type": ct}); r.StatusCode != want || n.n < len(file) {
+				t.Fatalf("%s: %d after %d of %d bytes", path, r.StatusCode, n.n, len(file))
+			}
+		}
+	}
+}
+
+type countReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }

@@ -2,6 +2,7 @@ package importer
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -735,5 +736,58 @@ func TestGeneratedColumnsAreSkipped(t *testing.T) {
 	}
 	if err := Run(context.Background(), f, strings.NewReader("g\na\n"), Options{Source: "csv", Header: true, Table: tbl}, nil); err == nil || !strings.Contains(err.Error(), "computes") {
 		t.Errorf("only a computed column: %v", err)
+	}
+}
+
+func gz(s string) string {
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	w.Write([]byte(s))
+	w.Close()
+	return b.String()
+}
+
+func TestWrongAndEmptyFilesAreNamed(t *testing.T) {
+	for _, c := range []struct{ source, in, want string }{
+		{"csv", "", "the file is empty"},
+		{"json", "[]", "the file is empty"},
+		{"sql", "", "no statements"},
+		{"sql", "-- only a comment\n", "no statements"},
+		{"csv", gz(""), "the file is empty"},
+		{"csv", "PK\x03\x04\x14\x00", "Excel workbook"},
+		{"csv", "PAR1\x15\x04", "Parquet file"},
+		{"sql", "PGDMP\x01\x0e\x00", "pg_dump archive"},
+		{"csv", "\xff\xfea\x00\n\x00", "UTF-16"},
+		{"json", "\x89PNG\r\n\x1a\n\x00\x00", "not a text file, so not JSON"},
+	} {
+		o := Options{Source: Source(c.source), Header: true, Table: db.ObjRef{Name: "t"}}
+		_, _, perr := Preview(strings.NewReader(c.in), o, 5)
+		f := &fake{dialect: "postgres"}
+		rerr := Run(context.Background(), f, strings.NewReader(c.in), o, nil)
+		for _, err := range []error{perr, rerr} {
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%s %q: %v, want %q", c.source, c.in, err, c.want)
+			}
+		}
+		if len(f.applied) != 0 {
+			t.Errorf("%s %q: something was sent", c.source, c.in)
+		}
+	}
+}
+
+func TestGzipIsUnpacked(t *testing.T) {
+	f := &fake{dialect: "postgres"}
+	if err := runCSV(f, gz("id,name\n1,a\n2,b\n"), Options{Header: true}); err != nil || len(f.plans) != 1 || len(f.plans[0]) != 2 {
+		t.Errorf("%v %v", err, f.plans)
+	}
+}
+
+func TestAStopSaysWhatStays(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cf := &cancelFake{fake: &fake{dialect: "postgres"}, cancel: cancel}
+	var last Progress
+	err := Run(ctx, cf, strings.NewReader("id\n1\n2\n3\n"), Options{Source: "csv", Header: true, Batch: 1, Table: db.ObjRef{Name: "t"}}, func(p Progress) { last = p })
+	if !errors.Is(err, context.Canceled) || err.Error() != "stopped (1 rows were processed before that and stay)" || last.Rows != 1 {
+		t.Errorf("%v %+v", err, last)
 	}
 }

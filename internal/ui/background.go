@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -82,7 +83,12 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 			w.log("-- "+label, time.Since(start), err)
 			switch {
 			case stopped:
-				return tea.Batch(w.a.say("%s: stopped", label), je.finish(w, nil, true))
+				how := "stopped"
+				if strings.HasPrefix(err.Error(), "stopped (") { // the job says what stays
+					how = cleanReply(err.Error())
+					je.left = how
+				}
+				return tea.Batch(w.a.say("%s: %s", label, how), je.finish(w, nil, true))
 			case err != nil:
 				return tea.Batch(w.a.fail(fmt.Errorf("%s: %s", label, cleanReply(err.Error()))), je.finish(w, err, false)) // tool output may carry escapes (NEW-4)
 			}

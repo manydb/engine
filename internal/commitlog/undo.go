@@ -59,6 +59,8 @@ func Undo(ctx context.Context, sess db.Session, e store.HistoryEntry) ([]db.Chan
 
 func parse(e store.HistoryEntry) (*Record, error) {
 	switch {
+	case e.Unknown:
+		return nil, errors.New("the server did not confirm this commit, so it may not have been saved: look at the rows and change them back by hand")
 	case e.Source != "gui":
 		return nil, errors.New("only changes committed from a grid can be undone")
 	case e.Original == "":

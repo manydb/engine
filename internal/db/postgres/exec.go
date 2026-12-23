@@ -488,6 +488,16 @@ func (s *session) applyBody(ctx context.Context, stmts []db.Statement) error {
 	return err
 }
 
+// answered: the server refused the COMMIT. A server that goes away during a COMMIT (57P, 08)
+// may have saved the transaction, and 40003 is CockroachDB saying that it does not know.
+func answered(err error) bool {
+	if errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, pgx.ErrTxClosed) {
+		return true
+	}
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code != "40003" && pe.Code != "57P01" && pe.Code != "57P02" && pe.Code != "57P05" && !strings.HasPrefix(pe.Code, "08")
+}
+
 func isRetry(err error) bool {
 	var pe *pgconn.PgError
 	return errors.As(err, &pe) && pe.Code == "40001"
@@ -495,13 +505,14 @@ func isRetry(err error) bool {
 
 func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 	useTx := wantTx(s.caps.Transactions, stmts)
-	return s.use(ctx, func(c *conn) error {
+	broke := false
+	err := s.use(ctx, func(c *conn) error {
 		var ex execer = c.Conn
 		var tx pgx.Tx
 		if useTx {
 			var err error
 			if tx, err = c.Begin(ctx); err != nil {
-				return fmt.Errorf("begin: %w", err)
+				return notSent{fmt.Errorf("begin: %w", err)}
 			}
 			ex = tx
 			if s.crdb { // DDL must stay in the batch's transaction: CockroachDB 25+ commits before each DDL by default
@@ -510,6 +521,8 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 					return fmt.Errorf("begin: %w", err)
 				}
 			}
+		} else if err := c.wake(ctx); err != nil {
+			return err
 		}
 		for i, st := range stmts {
 			if err := s.applyStmt(ctx, ex, stmts, i); err != nil {
@@ -518,16 +531,31 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 					tx.Rollback(rctx)
 					cancel()
 				}
+				broke = tx == nil && c.IsClosed()
 				return fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
+			}
+			if tx == nil {
+				c.reused = false // this one stays: pool.use must not run the batch again on another connection
 			}
 		}
 		if tx != nil {
-			if err := tx.Commit(ctx); err != nil {
-				return fmt.Errorf("commit: %w", withHint(err)) // a deferred constraint speaks up here
+			known := answered                     // a deferred constraint speaks up here
+			if ctx.Err() != nil || c.IsClosed() { // no COMMIT is sent
+				known = nil
 			}
+			return db.CommitError(withHint(tx.Commit(ctx)), known)
 		}
 		return nil
 	})
+	return autocommitError(err, broke)
+}
+
+// autocommitError is the error of a statement that commits itself. broke says that the connection is gone with it.
+func autocommitError(err error, broke bool) error {
+	if err != nil && broke && !answered(err) {
+		return db.Unconfirmed(err)
+	}
+	return err
 }
 
 func firstLine(s string) string {

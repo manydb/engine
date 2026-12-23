@@ -149,7 +149,7 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 		conn := w.conn
 		conn.Password = w.o.Password
 		newDB := strings.TrimSpace(v["newdb"])
-		o := backup.Options{Conn: conn, Database: dbName, File: strings.TrimSpace(v["file"]), Gzip: v["gzip"] == "true", Format: v["format"],
+		o := backup.Options{Conn: conn, Database: dbName, File: homePath(strings.TrimSpace(v["file"])), Gzip: v["gzip"] == "true", Format: v["format"],
 			DataOnly: v["data"] == "true", SchemaOnly: v["schema"] == "true", NewDatabase: newDB,
 			Extra: strings.Fields(v["extra"]), Filename: strings.TrimSpace(v["pattern"]), Tag: conn.Tag}
 		if restore {
@@ -201,7 +201,7 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 		return nil
 	})
 	f.validate = func(v map[string]string) error {
-		p := strings.TrimSpace(v["file"])
+		p := homePath(strings.TrimSpace(v["file"]))
 		if p == "" {
 			return fmt.Errorf("file name required")
 		}
@@ -307,6 +307,7 @@ type backupRunDlg struct {
 	back    int // lines scrolled up from the newest
 	running bool
 	ok      bool
+	stops   string // what a cancel leaves
 	reveal  string // the file to show in the file manager when the backup succeeded
 }
 
@@ -332,7 +333,7 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 		if k.Keystroke() == "q" {
 			return d, nil
 		}
-		d.w.a.push(&confirmDlg{title: "Cancel the " + strings.ToLower(strings.Fields(d.title)[0]) + "?", lines: []string{"The tool is stopped; a partial file may be left behind."}, yes: "Cancel it", danger: true,
+		d.w.a.push(&confirmDlg{title: "Cancel the " + strings.ToLower(strings.Fields(d.title)[0]) + "?", lines: []string{d.stops}, yes: "Cancel it", danger: true,
 			onYes: func() tea.Cmd {
 				if d.w.jobCancel != nil {
 					d.w.jobCancel()
@@ -385,8 +386,9 @@ func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 // runBackup runs cmd as the workspace job and streams its output into a backupRunDlg.
 func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func() tea.Cmd) tea.Cmd {
 	d := &backupRunDlg{w: w, title: verb + " " + name, running: true, lines: []string{cleanReply("$ " + backup.Display(cmd)), ""}}
+	d.stops = "The tool is stopped. What it restored so far stays in the database."
 	if !restore {
-		d.reveal = out
+		d.reveal, d.stops = out, "The tool is stopped and no file is written."
 	}
 	w.a.push(d)
 	add := func(s string) func() tea.Cmd {
@@ -399,10 +401,13 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(w.conn))
 		}
-		err := backup.Run(ctx, cmd, func(line string) { report(add(line)) })
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) { report(add(line)) }))
+		if restore { // also after an error: a part may be there
+			report(func() tea.Cmd { w.forget(nil); return w.sb.load() })
+		}
 		switch {
 		case ctx.Err() != nil:
-			report(finish(false, "-- cancelled"))
+			report(finish(false, "-- "+err.Error()))
 			if onFail != nil { // a cancelled restore into a new database leaves it behind too: offer the same cleanup
 				report(onFail)
 			}
@@ -463,7 +468,7 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 // runSQLBackup runs the statements as the workspace job, each logged to the console and the history, with the
 // rows the server answers (a job id, sizes) in the run dialog.
 func (w *Workspace) runSQLBackup(stmts []db.Statement, title string) tea.Cmd {
-	d := &backupRunDlg{w: w, title: title, running: true}
+	d := &backupRunDlg{w: w, title: title, running: true, stops: "No more statements are sent. The server may go on with the one it has."}
 	w.a.push(d)
 	return w.job(strings.ToLower(title), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 		for _, st := range stmts {

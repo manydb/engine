@@ -240,13 +240,18 @@ func usePool(ctx context.Context, p *pool, f func(*conn) error) error {
 
 func ctxErr(ctx context.Context, err error) error {
 	if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
-		err = fmt.Errorf("%w: %v", ctx.Err(), err) // pgx may report the server's "canceling statement" instead
+		err = fmt.Errorf("%w: %w", ctx.Err(), err) // pgx may report the server's "canceling statement" instead
 	}
 	return err
 }
 
 func (s *session) Ping(ctx context.Context) error {
-	return s.use(ctx, func(c *conn) error { return c.Ping(ctx) })
+	return s.use(ctx, func(c *conn) error {
+		if err := c.Ping(ctx); err != nil {
+			return notSent{err}
+		}
+		return nil
+	})
 }
 
 func (s *session) Close() error {
@@ -487,7 +492,7 @@ func (p *pool) use(ctx context.Context, f func(*conn) error) error {
 	inner := f
 	f = func(c *conn) error {
 		if err := p.syncPath(ctx, c); err != nil {
-			return err
+			return notSent{err}
 		}
 		return inner(c)
 	}
@@ -522,10 +527,29 @@ func (p *pool) use(ctx context.Context, f func(*conn) error) error {
 // administrator killed on purpose, which must not be started again.
 const retryWindow = 2 * time.Second
 
-// retryable: no byte of this statement reached the server (pgconn.SafeToRetry), or the server answered with
+// notSent is an error from before the first statement that matters, such as that of a BEGIN.
+type notSent struct{ error }
+
+func (e notSent) Unwrap() error { return e.error }
+
+// wake finds out whether a connection that sat idle still works, before a statement goes out that must not run twice.
+func (c *conn) wake(ctx context.Context) error {
+	if !c.reused {
+		return nil
+	}
+	if err := c.Ping(ctx); err != nil {
+		return notSent{err}
+	}
+	return nil
+}
+
+// retryable: nothing that matters was sent (notSent, or pgconn.SafeToRetry), or the server answered with
 // a connection-fatal 57P01 admin_shutdown / 57P02 crash_shutdown / 57P05 idle_session_timeout. A terminated
 // backend never commits, so replaying the one statement on a new connection cannot apply it twice.
 func retryable(err error, took time.Duration) bool {
+	if db.OutcomeUnknown(err) { // a COMMIT may have gone through
+		return false
+	}
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) {
 		switch pe.Code {
@@ -534,7 +558,11 @@ func retryable(err error, took time.Duration) bool {
 		}
 		return false
 	}
-	return dropped(err) && pgconn.SafeToRetry(err)
+	if errors.As(err, &notSent{}) {
+		return dropped(err)
+	}
+	// pgx answers "conn closed", safe to retry, also when the connection broke after a statement without arguments was sent
+	return dropped(err) && pgconn.SafeToRetry(err) && !errors.Is(err, pgconn.ErrConnClosed)
 }
 
 // dropped reports a lost socket, as opposed to an error the server answered with.

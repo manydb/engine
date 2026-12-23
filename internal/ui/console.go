@@ -46,7 +46,7 @@ func (w *Workspace) consoleLines() []store.ConsoleLine {
 	}
 	var out []store.ConsoleLine
 	for _, l := range all {
-		if l.Failed {
+		if l.Failed || l.Unknown {
 			out = append(out, l)
 		}
 	}
@@ -243,6 +243,8 @@ func (w *Workspace) consoleView(th Theme, W, H int) string {
 		mark := th.OK.Render("✓")
 		if l.Failed {
 			mark = th.Err.Render("✗")
+		} else if l.Unknown {
+			mark = th.Warn.Render("?")
 		}
 		sql := strings.Join(strings.Fields(l.SQL), " ")
 		var shown string

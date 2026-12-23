@@ -4,6 +4,7 @@ package importer
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/csv"
 	"encoding/hex"
@@ -62,6 +63,16 @@ type Progress struct {
 	Rows, Batches int64
 	Err           error
 }
+
+// errEmpty: importing it would report success for nothing.
+var errEmpty, errNoStatements = errors.New("the file is empty"), errors.New("the file holds no statements")
+
+// stopped is the error of an import that was cancelled: the database's own words for it ("canceling statement due to
+// user request") read like a failure.
+type stopped struct{}
+
+func (stopped) Error() string { return "stopped" }
+func (stopped) Unwrap() error { return context.Canceled }
 
 // open returns the file's columns and a pull function over its rows (io.EOF at the end).
 func open(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
@@ -270,7 +281,7 @@ func Preview(r io.Reader, o Options, n int) (cols []string, rows [][]string, err
 // PreviewContext is Preview that stops when ctx is cancelled. An sql preview reads only as much of r as it needs
 // for n statements.
 func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []string, rows [][]string, err error) {
-	if r, err = decodeFor(o.Source, r, o.Encoding); err != nil {
+	if r, err = input(r, o); err != nil {
 		return nil, nil, err
 	}
 	o = defaults(o)
@@ -295,11 +306,17 @@ func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []
 		if err != nil && err != stop {
 			return nil, nil, err
 		}
+		if len(rows) == 0 {
+			return nil, nil, errNoStatements
+		}
 		return []string{"statement"}, rows, nil
 	}
 	cols, next, err := open(r, o)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(cols) == 0 {
+		return nil, nil, errEmpty
 	}
 	for len(rows) < n {
 		rec, err := next()
@@ -416,7 +433,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			progress(p)
 		}
 	}()
-	if r, err = decodeFor(o.Source, r, o.Encoding); err != nil {
+	if r, err = input(r, o); err != nil {
 		return err
 	}
 	dialect := sess.Caps().Dialect
@@ -518,7 +535,16 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if err == nil {
 			err = send()
 		}
+		if err == nil && p.Batches == 0 {
+			return errNoStatements
+		}
+		if err != nil && ctx.Err() != nil && !db.OutcomeUnknown(err) {
+			err = stopped{}
+		}
 		if sc == nil {
+			if err == (stopped{}) && p.Rows > 0 {
+				err = fmt.Errorf("%w (%s)", err, kept(p.Rows, "that"))
+			}
 			return err
 		}
 		if err == nil && sc.Open {
@@ -530,7 +556,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			case sc.Open:
 				err = fmt.Errorf("%w (its transaction was rolled back; %s)", err, kept(sc.Kept, "it"))
 			case sc.Kept > 0:
-				err = fmt.Errorf("%w (%s)", err, kept(sc.Kept, "the failure"))
+				err = fmt.Errorf("%w (%s)", err, kept(sc.Kept, map[bool]string{false: "the failure", true: "that"}[ctx.Err() != nil]))
 			}
 		}
 		return err
@@ -539,6 +565,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
+	}
+	if len(cols) == 0 {
+		return errEmpty
 	}
 	target := make([]string, len(cols)) // "" = skipped
 	var def []db.Column
@@ -641,6 +670,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			defer func() { // one transaction for the whole file: all rows or none
 				defer pin.Close()
 				if err != nil {
+					if ctx.Err() != nil {
+						err = stopped{}
+					}
+					p.Rows = 0 // what the progress counted is gone
 					pin.Exec(context.Background(), "ROLLBACK", 0)
 					if created && (o.Driver == config.MySQL || o.Driver == config.MariaDB) {
 						// MySQL commits CREATE TABLE implicitly, so the rollback does not take the table with it
@@ -650,9 +683,20 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					}
 				} else if _, cerr := pin.Exec(context.Background(), "COMMIT", 0); cerr != nil {
 					err = fmt.Errorf("commit: %w", cerr)
+					if !db.OutcomeUnknown(cerr) { // a deferred constraint
+						err = fmt.Errorf("%w (rolled back, no rows were imported)", err)
+					}
 				}
 			}()
 		}
+	}
+
+	if !inTx {
+		defer func() {
+			if err != nil && ctx.Err() != nil && !db.OutcomeUnknown(err) {
+				err = fmt.Errorf("%w (%d rows were processed before that and stay)", stopped{}, p.Rows)
+			}
+		}()
 	}
 
 	if o.CreateTable && !mysqlish {
@@ -748,14 +792,45 @@ func column(cols []db.Column, name string) (db.Column, bool) {
 	return cols[at], true
 }
 
+// input is the file as text (Parquet: as it is): unpacked when it is gzip, which the exports can write, and in UTF-8.
+// A file of another kind is named here; read as text it would load as garbage or as no rows at all.
+func input(r io.Reader, o Options) (io.Reader, error) {
+	if o.Source == "parquet" { // read from its end: it needs the file itself
+		return r, nil
+	}
+	const peek = 512
+	br := bufio.NewReaderSize(r, peek)
+	head, _ := br.Peek(4)
+	if bytes.HasPrefix(head, []byte{0x1f, 0x8b}) {
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("not a readable gzip file: %w", err)
+		}
+		br = bufio.NewReaderSize(zr, peek)
+	}
+	head, _ = br.Peek(peek)
+	has := func(magic string) bool { return bytes.HasPrefix(head, []byte(magic)) }
+	enc := strings.ToLower(o.Encoding)
+	switch {
+	case has("PK\x03\x04"):
+		return nil, errors.New("this is an Excel workbook or a zip archive: save the sheet as CSV first")
+	case has("PAR1"):
+		return nil, errors.New("this is a Parquet file: pick parquet as the format")
+	case has("PGDMP"):
+		return nil, errors.New("this is a pg_dump archive: load it with Restore")
+	case enc != "" && enc != "utf-8" && enc != "utf8":
+	case has("\xff\xfe"), has("\xfe\xff"):
+		return nil, errors.New("this file is UTF-16: pick utf-16le or utf-16be as the encoding")
+	case bytes.IndexByte(head, 0) >= 0:
+		return nil, fmt.Errorf("this is not a text file, so not %s", strings.ToUpper(string(o.Source)))
+	}
+	return decode(br, o.Encoding)
+}
+
 // decode wraps r so the rest of the package sees UTF-8. A byte the chosen encoding cannot map would come out as
 // U+FFFD without an error (a UTF-8 file read as utf-16le becomes CJK-looking rows), so a replacement character the
 // source did not contain is an error.
-// decodeFor is decode for a source: a Parquet file is binary and has no text encoding to convert.
-func decodeFor(src Source, r io.Reader, name string) (io.Reader, error) {
-	if src == "parquet" {
-		return r, nil
-	}
+func decode(r io.Reader, name string) (io.Reader, error) {
 	switch strings.ToLower(name) {
 	case "", "utf-8", "utf8":
 		return r, nil

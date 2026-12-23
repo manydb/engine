@@ -174,7 +174,13 @@ func isUnknownSetting(err error) bool {
 }
 
 func (s *session) crdbExec(ctx context.Context, sql string) error {
-	return s.use(ctx, func(c *conn) error { _, err := c.Exec(ctx, sql); return err })
+	return s.use(ctx, func(c *conn) error {
+		if err := c.wake(ctx); err != nil {
+			return err
+		}
+		_, err := c.Exec(ctx, sql)
+		return err
+	})
 }
 
 // crdbApply runs a batch that carries schema_locked statements: each table that is locked is unlocked on its

@@ -311,7 +311,8 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 }
 
 func (w *Workspace) log(sql string, dur time.Duration, err error) {
-	w.console.Add(sql, err != nil, dur)
+	unknown := db.OutcomeUnknown(err)
+	w.console.AddLine(store.ConsoleLine{SQL: sql, Failed: err != nil && !unknown, Unknown: unknown, Dur: dur})
 }
 
 // record writes an executed statement to the console and, when it changed something or came from
@@ -323,8 +324,9 @@ func (w *Workspace) record(sql, source string, dur time.Duration, err error) {
 // recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit.
 func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err error, original, commit string) {
 	w.log(sql, dur, err)
-	if err == nil && strings.TrimSpace(sql) != "" {
-		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit})
+	unknown := db.OutcomeUnknown(err)
+	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
+		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
 		w.sb.hist = nil // reload lazily
 	}
 }
@@ -577,7 +579,9 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 		}
 		if m.err != nil {
 			title := "Statement failed (nothing was committed)"
-			if !m.atomic {
+			if db.OutcomeUnknown(m.err) {
+				title = "Commit not confirmed (reload and check before you send it again)"
+			} else if !m.atomic {
 				title = "Statement failed (earlier statements in the batch may have been applied)"
 			}
 			w.a.errorDialog(title, m.err)

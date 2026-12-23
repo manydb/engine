@@ -782,8 +782,13 @@ func (ss *session) record(sql, source string, dur time.Duration, orig string) {
 // recordCommit is record for a statement of a commit whose rows were logged under the id commit.
 func (ss *session) recordCommit(sql, source string, dur time.Duration, orig, commit string) {
 	ss.srv.con.add(ss.conn.Name, sql)
+	ss.addHistory(store.HistoryEntry{SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+}
+
+func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.conn.Name, store.HistoryEntry{Database: ss.o.Sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+		e.Database = ss.o.Sess.CurrentDatabase()
+		h.Append(ss.conn.Name, e)
 	}
 }
 
@@ -985,11 +990,25 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
 	start = time.Now()
 	if err := sess.Apply(actx, stmts); err != nil {
-		partial := !ss.atomic(sess) || hasDDL(stmts)
-		if !partial { // rolled back as a whole: the same plan can be sent again
+		partial, unknown := !ss.atomic(sess) || hasDDL(stmts), db.OutcomeUnknown(err)
+		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
+			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
+			for i, st := range stmts {
+				e := store.HistoryEntry{SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
+				if i == 0 {
+					e.Original = rows.String()
+				}
+				ss.srv.con.add(ss.conn.Name, "NOT CONFIRMED, may or may not be saved: "+e.SQL)
+				ss.addHistory(e)
+			}
+			ss.clearColCache()
+			if p.src != "" {
+				ss.dropResult(p.src)
+			}
+		} else if !partial { // rolled back as a whole: the same plan can be sent again
 			restore()
 		}
-		extra := map[string]any{"partial": partial}
+		extra := map[string]any{"partial": partial, "unknown": unknown}
 		if sess != ss.o.Sess { // the error may have ended the tab's transaction: the browser has to know
 			extra["pinned"], extra["inTx"] = ss.afterRun(p.tab, false, nil)
 		}

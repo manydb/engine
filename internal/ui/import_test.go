@@ -71,3 +71,42 @@ func TestM2ImportCSVRunsInserts(t *testing.T) {
 		t.Fatal("nothing was applied")
 	}
 }
+
+func TestImportOfFilesThatDoNotFit(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	try := func(name, text string) {
+		t.Helper()
+		writeTo(t, filepath.Join(home, name), text, 0o644)
+		h.prefix("I")
+		setField(t, h, "path", "~/"+name)
+		if strings.HasSuffix(name, ".sql") {
+			for _, fl := range h.a.overlays[len(h.a.overlays)-1].(*formDlg).fields {
+				if fl.Key == "source" {
+					fl.Value = "sql"
+				}
+			}
+		}
+		h.press("enter")
+	}
+	try("empty.csv", "")
+	h.want("the file is empty")
+	h.press("esc")
+	try("header.csv", "id,name\n")
+	h.want("no rows")
+	h.press("esc")
+	try("other.csv", "foo,bar\n1,2\n")
+	h.want("Skipped, customers has no column of that name: foo, bar")
+	h.press("enter")
+	h.want("every file column is skipped")
+	if len(h.fake.applied) != 0 {
+		t.Fatalf("applied %+v", h.fake.applied)
+	}
+	h.press("esc")
+	try("some.sql", "INSERT INTO a VALUES (1);\nINSERT INTO b VALUES (2);\n")
+	h.want("statements of some.sql") // the fake does not count them
+}

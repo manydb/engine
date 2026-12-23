@@ -421,7 +421,11 @@ func printAudit(w io.Writer, sec config.Security, filter string, last int) error
 	for _, e := range entries {
 		outcome := "ok"
 		if !e.OK {
-			outcome = "ERROR " + strings.Join(strings.Fields(e.Error), " ")
+			outcome = "ERROR "
+			if e.Unknown {
+				outcome = "UNKNOWN "
+			}
+			outcome += strings.Join(strings.Fields(e.Error), " ")
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%dms\t%s\n", e.Time.Local().Format("2006-01-02 15:04:05"), e.UI, e.User, e.Connection, e.Database, outcome, e.Millis,
 			strings.Join(strings.Fields(e.Statement), " "))

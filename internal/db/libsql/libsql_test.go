@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -446,5 +447,36 @@ func TestBootstrap(t *testing.T) {
 	d, _ := db.Lookup(config.LibSQL)
 	if _, err := d.Open(ctx, config.Connection{Name: "l", Driver: config.LibSQL, Host: s.URL, Password: token, Bootstrap: []string{"SELECT x FROM nowhere"}}, nil); err == nil || !strings.Contains(err.Error(), "bootstrap (SELECT x FROM nowhere)") {
 		t.Errorf("%v", err)
+	}
+}
+
+// The batch and its COMMIT are one request: without a whole answer nobody knows what became of it.
+func TestCommitUnanswered(t *testing.T) {
+	s := newServer(t, token, "CREATE TABLE t (id INTEGER PRIMARY KEY, p INTEGER REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "PRAGMA foreign_keys = ON")
+	var now atomic.Value // what answers: a running server's own handler must not be changed
+	now.Store(http.HandlerFunc(s.Config.Handler.ServeHTTP))
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { now.Load().(http.HandlerFunc)(w, r) }))
+	defer front.Close()
+	sess := open(t, &server{Server: front, token: token}, nil)
+	stmts := []db.Statement{{Text: "INSERT INTO t VALUES (1, NULL)"}, {Text: "INSERT INTO t VALUES (2, 99)"}}
+	if err := sess.Apply(ctx, stmts); err == nil || db.OutcomeUnknown(err) {
+		t.Errorf("a deferred constraint is an answer: %v", err)
+	}
+	for name, h := range map[string]http.HandlerFunc{
+		"cut off": func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) },
+		"gateway": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "timeout", http.StatusGatewayTimeout) },
+		"no reply": func(w http.ResponseWriter, _ *http.Request) {
+			w.Write([]byte(`{"results":[{"type":"ok","response":{"result":{}}}]}`))
+		},
+	} {
+		now.Store(h)
+		if err := sess.Apply(ctx, stmts[:1]); !db.OutcomeUnknown(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	front.Close()
+	sess.Apply(ctx, stmts[:1]) // finds out that the open connection is closed
+	if err := sess.Apply(ctx, stmts[:1]); err == nil || db.OutcomeUnknown(err) {
+		t.Errorf("nothing was sent: %v", err)
 	}
 }
