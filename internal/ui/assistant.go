@@ -267,7 +267,7 @@ func (t *assistantTab) blocks() tea.Cmd {
 			if !ok {
 				return nil
 			}
-			return tea.Batch(setClip(it.Value.(string)), w.a.say("copied"))
+			return tea.Batch(setClip(it.Value.(string)), w.a.did("copied"))
 		}},
 		onPick: func(it pickItem, _ bool) tea.Cmd { return w.runSQL(it.Value.(string)) }})
 	return nil
@@ -369,7 +369,7 @@ func (t *assistantTab) pickModel() tea.Cmd {
 		w.a.push(&pickerDlg{title: "Assistant model (this session)", filter: true, items: items, empty: "the provider returned no models",
 			onPick: func(it pickItem, _ bool) tea.Cmd {
 				w.panes.model = it.Value.(string)
-				return w.a.say("assistant model: %s", w.panes.model)
+				return w.a.did("assistant model: %s", w.panes.model)
 			}})
 	}
 	if cfg.Provider != "openai" {
@@ -511,7 +511,7 @@ func (t *assistantTab) pickProvider() tea.Cmd {
 	}
 	w.a.push(&pickerDlg{title: "Assistant provider (this chat)", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
 		w.panes.provider, w.panes.model = it.Value.(string), "" // the model of the old provider does not carry over
-		return w.a.say("assistant provider: %s", orDefault(w.panes.provider, "default"))
+		return w.a.did("assistant provider: %s", orDefault(w.panes.provider, "default"))
 	}})
 	return nil
 }

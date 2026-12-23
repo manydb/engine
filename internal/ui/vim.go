@@ -515,14 +515,14 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 			if err := t.writeBack(); err != nil {
 				return t.ws.a.fail(err)
 			}
-			cmds = append(cmds, t.ws.a.say("saved %s", t.file))
+			cmds = append(cmds, t.ws.a.did("saved %s", t.file))
 		} else if t.savedAs != "" {
 			text := t.ed.Text()
 			if err := t.ws.a.d.Queries.Update(t.savedAs, text); err != nil {
 				return t.ws.a.fail(err)
 			}
 			t.lastAuto = text
-			cmds = append(cmds, t.ws.a.say("saved %s", t.savedAs))
+			cmds = append(cmds, t.ws.a.did("saved %s", t.savedAs))
 		} else {
 			// shortcut: :wq on a never-saved buffer only opens Save As; the tab stays open, run :q after saving
 			return t.saveAs()

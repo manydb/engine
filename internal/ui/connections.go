@@ -48,7 +48,7 @@ func (a *App) closeOthers() tea.Cmd {
 			}
 		}
 		a.wss, a.active = []*Workspace{cur}, 0
-		return a.say("closed %s", plural(n, "connection"))
+		return a.did("closed %s", plural(n, "connection"))
 	}
 	if dirty > 0 {
 		a.push(&confirmDlg{title: "Close the other connections?", lines: []string{plural(dirty, "of them") + " have unsaved changes that will be lost."}, yes: "Close", danger: true, onYes: do})

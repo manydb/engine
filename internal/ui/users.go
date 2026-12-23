@@ -274,7 +274,7 @@ func (w *Workspace) userApply(ua db.UserAdmin, done string, chs ...db.UserChange
 			if err != nil {
 				return nil
 			}
-			return tea.Batch(w.a.say("%s", done), w.usersAction())
+			return tea.Batch(w.a.did("%s", done), w.usersAction())
 		})
 	}}}})
 	return nil

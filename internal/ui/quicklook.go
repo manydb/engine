@@ -226,7 +226,7 @@ func (q *quickLookDlg) saveAs() tea.Cmd {
 			if err != nil {
 				return q.a.fail(err)
 			}
-			return q.a.say("saved %d bytes to %s", len(q.rawBytes), path)
+			return q.a.did("saved %d bytes to %s", len(q.rawBytes), path)
 		}, path)
 	}))
 	return nil

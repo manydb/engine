@@ -64,7 +64,7 @@ func (w *Workspace) exportProcesses(ps []db.ProcessInfo) tea.Cmd {
 			if err != nil {
 				return w.a.fail(err)
 			}
-			return w.a.say("saved %s to %s", plural(len(ps), "process"), path)
+			return w.a.did("saved %s to %s", plural(len(ps), "process"), path)
 		}, path)
 	}))
 	return nil
@@ -228,7 +228,7 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 						if len(failed) > 0 {
 							return tea.Batch(w.a.fail(fmt.Errorf("%s", strings.Join(failed, "\n"))), refresh())
 						}
-						return tea.Batch(w.a.say("killed %s", plural(len(victims), "process")), refresh())
+						return tea.Batch(w.a.did("killed %s", plural(len(victims), "process")), refresh())
 					}
 				})
 			})

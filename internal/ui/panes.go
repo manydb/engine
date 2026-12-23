@@ -332,7 +332,7 @@ func (t *queryTab) splitDown() tea.Cmd {
 	}
 	drop := func() tea.Cmd {
 		t.other, t.focusBottom = nil, false
-		return t.ws.a.say("closed the other editor pane")
+		return t.ws.a.did("closed the other editor pane")
 	}
 	if strings.TrimSpace(t.other.Text()) != "" {
 		t.ws.a.push(&confirmDlg{title: "Close the other editor pane?", lines: []string{"Its text is dropped."}, yes: "Close", danger: true, onYes: drop})

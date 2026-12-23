@@ -40,9 +40,9 @@ func (w *welcome) exportConns() tea.Cmd {
 				return w.a.fail(err)
 			}
 			if left > 0 {
-				return w.a.say("exported %s, left out %d from a connection source: %s", plural(len(cs), "connection"), left, path)
+				return w.a.did("exported %s, left out %d from a connection source: %s", plural(len(cs), "connection"), left, path)
 			}
-			return w.a.say("exported %s to %s", plural(len(cs), "connection"), path)
+			return w.a.did("exported %s to %s", plural(len(cs), "connection"), path)
 		}, path)
 	}).checked(func(v map[string]string) error {
 		if strings.TrimSpace(v["path"]) == "" {
@@ -89,7 +89,7 @@ func (w *welcome) importConns() tea.Cmd {
 		if len(lines) > 0 {
 			w.a.push(&textViewDlg{title: "I" + msg[1:], lines: cleanLines(lines)}) // the names are the file's
 		}
-		return w.a.say("%s", msg)
+		return w.a.did("%s", msg)
 	}).checked(func(v map[string]string) error { // a missing file or a wrong passphrase keeps the form open
 		f, err := os.Open(strings.TrimSpace(v["path"]))
 		if err != nil {

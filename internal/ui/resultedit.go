@@ -225,7 +225,7 @@ func (t *queryTab) Commit() tea.Cmd {
 		}
 		t.started = time.Now()
 		t.focusResults = true
-		return tea.Batch(t.next(), t.ws.a.say("committed %d statement(s)", len(stmts)))
+		return tea.Batch(t.next(), t.ws.a.did("committed %d statement(s)", len(stmts)))
 	})
 }
 

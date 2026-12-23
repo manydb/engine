@@ -847,7 +847,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		}
 	case "p":
 		rv.pinned = !rv.pinned
-		return t.ws.a.say("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
+		return t.ws.a.did("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
 	}
 	if key == "enter" && rv.isText() {
 		title := map[bool]string{true: "✗ " + rv.title, false: "Messages of " + rv.title}[rv.isErr]
@@ -1004,7 +1004,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	case "wrap_lines":
 		t.ed.Opts.Wrap = !t.ed.Opts.Wrap
 		t.ed.left = 0
-		return true, t.ws.a.say("line wrap %s", map[bool]string{true: "on", false: "off"}[t.ed.Opts.Wrap])
+		return true, t.ws.a.did("line wrap %s", map[bool]string{true: "on", false: "off"}[t.ed.Opts.Wrap])
 	case "explain":
 		return true, t.explain()
 	case "complete":
@@ -1040,7 +1040,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 			return true, t.ws.a.say("put the cursor on a word or select some text first")
 		}
 		t.edFind = q
-		return true, t.ws.a.say("find text is now %q (the find action jumps to the next match)", q)
+		return true, t.ws.a.did("find text is now %q (the find action jumps to the next match)", q)
 	case "jump_to_selection":
 		t.ed.scroll()
 		t.focusResults = false
@@ -1048,7 +1048,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	case "cleanup_variables":
 		n := len(t.ws.vars)
 		t.ws.vars = nil
-		return true, t.ws.a.say("forgot %s", plural(n, "remembered variable"))
+		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil
 }
@@ -1123,7 +1123,7 @@ func (t *queryTab) addToQueries() tea.Cmd {
 			if text == t.ed.Text() { // the whole buffer was saved: keep auto-saving it
 				t.savedAs, t.lastAuto = q.Path, text
 			}
-			return t.ws.a.say("saved %s", q.Name)
+			return t.ws.a.did("saved %s", q.Name)
 		})
 	}).checked(savedQueryName))
 	return nil
@@ -1143,7 +1143,7 @@ func (t *queryTab) saveAs() tea.Cmd {
 			if t.file != "" && path == t.file {
 				t.fileText, t.fileEd = text, t.ed
 			}
-			return t.ws.a.say("saved %s", path)
+			return t.ws.a.did("saved %s", path)
 		}, path)
 	}))
 	return nil

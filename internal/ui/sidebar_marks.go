@@ -83,7 +83,7 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 				cmds = append(cmds, s.w.closeTabsFor(r, op == db.OpDropObject))
 			}
 			s.marks = nil
-			return tea.Batch(append(cmds, s.w.a.say("%s done for %s", verb, plural(len(refs), "table")))...)
+			return tea.Batch(append(cmds, s.w.a.did("%s done for %s", verb, plural(len(refs), "table")))...)
 		})
 	})
 	f.validate = func(v map[string]string) error {

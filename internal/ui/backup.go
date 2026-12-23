@@ -68,12 +68,12 @@ func (w *Workspace) toolPaths() tea.Cmd {
 			}
 		}
 		if w.conn.Source != "" { // from a [[source]] folder: kept for this session only
-			return w.a.say("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
+			return w.a.did("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
 		}
 		if err := w.a.saveConns(); err != nil {
 			return w.a.fail(err)
 		}
-		return w.a.say("tool paths saved")
+		return w.a.did("tool paths saved")
 	})
 	f.validate = func(v map[string]string) error {
 		for _, n := range names {

@@ -54,7 +54,7 @@ func (t *queryTab) resultMenu() tea.Cmd {
 		switch it.Action {
 		case "pin":
 			rv.pinned = !rv.pinned
-			return t.ws.a.say("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
+			return t.ws.a.did("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
 		case "add_to_board":
 			if rv.raw == nil {
 				return t.ws.a.say("nothing to chart: this result has no rows")
@@ -140,7 +140,7 @@ func (s *sidebar) objectAction(act string, r sbRow) tea.Cmd {
 	case "show_ddl":
 		return w.showDDL(ref)
 	case "copy_name":
-		return tea.Batch(setClip(ref.Name), w.a.say("copied %s", ref.Name))
+		return tea.Batch(setClip(ref.Name), w.a.did("copied %s", ref.Name))
 	case "script_create", "script_drop", "script_truncate", "script_select100":
 		kind := db.ScriptKind(strings.TrimPrefix(act, "script_"))
 		return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg {
@@ -225,7 +225,7 @@ func (s *sidebar) pickItemColour(ref db.ObjRef) tea.Cmd {
 		if err := st.SetDiagramColors(conn, cols); err != nil {
 			return s.w.a.fail(err)
 		}
-		return s.w.a.say("colour of %s saved", ref.Name)
+		return s.w.a.did("colour of %s saved", ref.Name)
 	}})
 	return nil
 }
@@ -290,7 +290,7 @@ func (s *sidebar) moveQuery(q store.Query) tea.Cmd {
 			return s.w.a.fail(err)
 		}
 		s.queries, _ = s.w.a.d.Queries.List()
-		return s.w.a.say("moved %s", q.Name)
+		return s.w.a.did("moved %s", q.Name)
 	}))
 	return nil
 }
@@ -324,7 +324,7 @@ func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {
 					return w.a.fail(err)
 				}
 				s.hist, s.sel, s.top = nil, 0, 0
-				return w.a.say("history cleared")
+				return w.a.did("history cleared")
 			}})
 		}
 		return nil
@@ -425,7 +425,7 @@ func (s *sidebar) newGroup() tea.Cmd {
 		if err != nil {
 			return s.w.a.fail(err)
 		}
-		return s.w.a.say("group %s has %s", name, plural(len(refs), "item"))
+		return s.w.a.did("group %s has %s", name, plural(len(refs), "item"))
 	}))
 	return nil
 }
@@ -440,7 +440,7 @@ func (s *sidebar) databaseMenu(name string) tea.Cmd {
 			c.Database = name
 			return s.w.a.openConnection(c)
 		case "copy_name":
-			return tea.Batch(setClip(name), s.w.a.say("copied %s", name))
+			return tea.Batch(setClip(name), s.w.a.did("copied %s", name))
 		case "new_database":
 			return s.newDatabase()
 		case "rename":
@@ -518,7 +518,7 @@ func (w *welcome) menu() tea.Cmd {
 			return w.testConn(c)
 		case "copy_url":
 			c.Password = ""
-			return tea.Batch(setClip(c.FormatURL()), w.a.say("copied %s as URL without the password", c.Name))
+			return tea.Batch(setClip(c.FormatURL()), w.a.did("copied %s as URL without the password", c.Name))
 		case "copy_url_password":
 			return w.input(tea.KeyPressMsg{Code: 'U', Text: "U"})
 		case "import_url":

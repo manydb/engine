@@ -71,7 +71,7 @@ func (w *Workspace) mcpExportCSV(es []mcp.Entry) tea.Cmd {
 			if err != nil {
 				return w.a.fail(err)
 			}
-			return w.a.say("saved %s to %s", plural(len(es), "request"), path)
+			return w.a.did("saved %s to %s", plural(len(es), "request"), path)
 		}, path)
 	}))
 	return nil

@@ -171,7 +171,7 @@ func (w *Workspace) saveMigration(m *tools.Migration) tea.Cmd {
 			return tea.Batch(w.a.fail(err), w.previewMigration(m))
 		}
 		w.a.push(&textViewDlg{title: "Migration saved", lines: []string{"In " + filepath.Dir(up) + ":", "  " + filepath.Base(up), "  " + filepath.Base(down)}})
-		return w.a.say("migration files saved")
+		return w.a.did("migration files saved")
 	})
 	f.validate = func(v map[string]string) error {
 		if strings.TrimSpace(v["dir"]) == "" {
@@ -512,7 +512,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 						return nil
 					}
 					w.forget(&ref)
-					return tea.Batch(w.a.say("inserted %s into %s", plural(n, "row"), ref.Name), w.reloadTab(), w.sb.load())
+					return tea.Batch(w.a.did("inserted %s into %s", plural(n, "row"), ref.Name), w.reloadTab(), w.sb.load())
 				})
 			}
 		})

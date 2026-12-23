@@ -58,7 +58,7 @@ func (w *Workspace) follow() tea.Cmd {
 	if n > 0 {
 		msg += fmt.Sprintf("; closed %s of %s", plural(n, "table tab"), was)
 	}
-	return tea.Batch(w.sb.load(), w.a.say("%s", msg))
+	return tea.Batch(w.sb.load(), w.a.did("%s", msg))
 }
 
 // freezeResults makes the results of an earlier database read-only: an edit in them would go to the one that is open now.

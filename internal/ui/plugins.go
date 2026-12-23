@@ -194,7 +194,7 @@ func (w *Workspace) pluginOutput(p plugin.Plugin, out plugin.Output) tea.Cmd {
 	case p.Output == "sql":
 		if q, ok := w.tab().(*queryTab); ok && !w.focusSB {
 			q.ed.Handle(tea.PasteMsg{Content: text})
-			cmds = append(cmds, q.afterEdit(), w.a.say("%s: inserted into the editor", p.Name))
+			cmds = append(cmds, q.afterEdit(), w.a.did("%s: inserted into the editor", p.Name))
 		} else {
 			cmds = append(cmds, w.newQueryTab(text))
 		}
@@ -204,7 +204,7 @@ func (w *Workspace) pluginOutput(p plugin.Plugin, out plugin.Output) tea.Cmd {
 	for _, e := range out.Effects {
 		switch e.Kind {
 		case "copy":
-			cmds = append(cmds, setClip(e.Text), w.a.say("%s: copied", p.Name))
+			cmds = append(cmds, setClip(e.Text), w.a.did("%s: copied", p.Name))
 		case "open":
 			ref := e.Ref
 			if ref.Kind == "" {

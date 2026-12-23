@@ -94,7 +94,7 @@ func (w *Workspace) job(label string, work func(ctx context.Context, sess db.Ses
 				return tea.Batch(w.a.fail(fmt.Errorf("%s: %s", label, cleanReply(err.Error()))), je.finish(w, err, false)) // tool output may carry escapes (NEW-4)
 			}
 			msg, cmd := then()
-			return tea.Batch(w.a.say("%s", msg), cmd, je.finish(w, nil, false))
+			return tea.Batch(w.a.did("%s", msg), cmd, je.finish(w, nil, false))
 		}
 		ch <- func() tea.Cmd { return w.a.late(w, end) }
 	}()

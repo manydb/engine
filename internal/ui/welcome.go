@@ -373,7 +373,7 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 		if r, ok := w.current(); ok {
 			c := r.conn
 			c.Password = ""
-			return tea.Batch(setClip(c.FormatURL()), w.a.say("copied %s as URL without the password (U includes it)", c.Name))
+			return tea.Batch(setClip(c.FormatURL()), w.a.did("copied %s as URL without the password (U includes it)", c.Name))
 		}
 	case "U":
 		if r, ok := w.current(); ok {
@@ -384,7 +384,7 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 					if err != nil {
 						return w.a.fail(err)
 					}
-					return tea.Batch(setClip(c.FormatURL()), w.a.say("copied %s with its password", c.Name))
+					return tea.Batch(setClip(c.FormatURL()), w.a.did("copied %s with its password", c.Name))
 				}})
 		}
 	case "tab":
@@ -451,7 +451,7 @@ func (w *welcome) duplicate() tea.Cmd {
 		w.a.d.Conns = old
 		return w.a.fail(err)
 	}
-	return w.a.say("duplicated %s", r.conn.Name)
+	return w.a.did("duplicated %s", r.conn.Name)
 }
 
 func (w *welcome) remove() tea.Cmd {
@@ -472,7 +472,7 @@ func (w *welcome) remove() tea.Cmd {
 				w.a.d.Conns = old // still on disk: the list must go on showing it
 				return w.a.fail(err)
 			}
-			return w.a.say("deleted %s", r.conn.Name)
+			return w.a.did("deleted %s", r.conn.Name)
 		}})
 	return nil
 }
@@ -803,7 +803,7 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 		w.a.d.Conns = old // not on disk: the list must not show it either
 		return w.a.fail(err)
 	}
-	return w.a.say("saved %s", c.Name)
+	return w.a.did("saved %s", c.Name)
 }
 
 func (w *welcome) view(th Theme, W, H int) string {

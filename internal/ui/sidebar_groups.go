@@ -50,7 +50,7 @@ func (s *sidebar) addToGroup(ref db.ObjRef) tea.Cmd {
 		if err != nil {
 			return s.w.a.fail(err)
 		}
-		return s.w.a.say("%s is in group %s", ref.Name, name)
+		return s.w.a.did("%s is in group %s", ref.Name, name)
 	}
 	items := []pickItem{{Label: "＋ New group…", Value: ""}}
 	for _, g := range s.w.a.d.State.Groups(s.w.conn.Name) {
@@ -91,5 +91,5 @@ func (s *sidebar) removeFromGroup(ref db.ObjRef, group string) tea.Cmd {
 	if err != nil {
 		return s.w.a.fail(err)
 	}
-	return s.w.a.say("%s left group %s", ref.Name, group)
+	return s.w.a.did("%s left group %s", ref.Name, group)
 }

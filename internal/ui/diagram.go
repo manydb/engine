@@ -339,7 +339,7 @@ func (w *Workspace) diagramAddFK(tbls []diagram.Table, schema string, reopen fun
 						return nil
 					}
 					w.forget(&t.Ref)
-					return tea.Batch(w.a.say("foreign key added to %s", t.Ref.Name), reopen())
+					return tea.Batch(w.a.did("foreign key added to %s", t.Ref.Name), reopen())
 				})
 			}
 		})
@@ -384,7 +384,7 @@ func (w *Workspace) diagramDropTable(tbls []diagram.Table, reopen func() tea.Cmd
 					return nil
 				}
 				w.closeTabsFor(ref, true)
-				return tea.Batch(w.sb.load(), w.a.say("dropped %s", ref.Name), reopen())
+				return tea.Batch(w.sb.load(), w.a.did("dropped %s", ref.Name), reopen())
 			})
 		})
 		f.validate = func(v map[string]string) error {

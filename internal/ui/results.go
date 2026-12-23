@@ -198,7 +198,7 @@ func (t *queryTab) saveMessage(rv *resultView) tea.Cmd {
 			if err := writeFile(path, rv.msg+"\n"); err != nil {
 				return t.ws.a.fail(err)
 			}
-			return t.ws.a.say("saved %s", path)
+			return t.ws.a.did("saved %s", path)
 		}, path)
 	}))
 	return nil

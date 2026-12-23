@@ -61,13 +61,13 @@ func (a *App) copyCells(g *Grid, text, what string) tea.Cmd {
 	case g == nil || g.empty():
 		return a.say("nothing to copy")
 	case text == "":
-		return tea.Batch(setClip(""), a.say("copied an empty value"))
+		return tea.Batch(setClip(""), a.did("copied an empty value"))
 	}
 	return a.copyText(text, what)
 }
 
 func (a *App) copyText(text, what string) tea.Cmd {
-	return tea.Batch(setClip(text), a.say("copied %s", what))
+	return tea.Batch(setClip(text), a.did("copied %s", what))
 }
 
 // pushCopyAs asks for one of the formats, then runs do with it.

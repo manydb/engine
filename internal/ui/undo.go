@@ -48,7 +48,7 @@ func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
 						if err != nil {
 							return nil
 						}
-						return tea.Batch(w.a.say("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
+						return tea.Batch(w.a.did("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
 					})
 				}},
 			}})

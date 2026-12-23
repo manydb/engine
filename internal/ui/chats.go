@@ -62,7 +62,7 @@ func (w *Workspace) assistantNew() tea.Cmd {
 	}
 	save := w.persistChat()
 	w.panes.chat, w.panes.curChat = nil, nil
-	return tea.Batch(save, w.assistantAction(), w.a.say("new chat"))
+	return tea.Batch(save, w.assistantAction(), w.a.did("new chat"))
 }
 
 func (w *Workspace) assistantClear() tea.Cmd {
@@ -71,7 +71,7 @@ func (w *Workspace) assistantClear() tea.Cmd {
 	}
 	w.panes.chat = nil
 	save := w.persistChat() // the chat keeps its id; its messages are gone
-	return tea.Batch(save, w.a.say("chat cleared"))
+	return tea.Batch(save, w.a.did("chat cleared"))
 }
 
 func (w *Workspace) assistantHistory() tea.Cmd {
@@ -123,7 +123,7 @@ func (w *Workspace) assistantHistory() tea.Cmd {
 			w.panes.chat = append(w.panes.chat, ai.Message{Role: m.Role, Content: m.Content})
 		}
 		w.panes.curChat = ch
-		return tea.Batch(save, w.assistantAction(), w.a.say("loaded chat: %s", strings.TrimSpace(ch.Title)))
+		return tea.Batch(save, w.assistantAction(), w.a.did("loaded chat: %s", strings.TrimSpace(ch.Title)))
 	}
 	w.a.push(p)
 	return nil

@@ -50,10 +50,10 @@ func (s *sidebar) schemaAdmin(op db.AdminOp, name string, opts map[string]string
 					}
 				}
 			}
-			return tea.Batch(s.w.useSchema(next), s.w.a.say("schema %s %s", name, done))
+			return tea.Batch(s.w.useSchema(next), s.w.a.did("schema %s %s", name, done))
 		}
 		s.sel, s.top = 0, 0
-		return tea.Batch(s.load(), s.w.a.say("schema %s %s", name, done))
+		return tea.Batch(s.load(), s.w.a.did("schema %s %s", name, done))
 	})
 }
 

@@ -177,7 +177,7 @@ func (w *Workspace) schedulesAction() tea.Cmd {
 					case run.Error != "":
 						return a.notify(true, "Schedule "+name+": "+oneLine(cleanReply(run.Error)))
 					}
-					return a.say("Schedule %s ran: %d rows%s", name, run.Rows, map[bool]string{true: ", ALERT", false: ""}[run.Alert])
+					return a.counted(1-boolInt(run.Alert), "Schedule %s ran: %d rows%s", name, run.Rows, map[bool]string{true: ", ALERT", false: ""}[run.Alert])
 				}
 			})
 		}})
@@ -312,7 +312,7 @@ func (w *Workspace) notebookAction() tea.Cmd {
 					if err != nil {
 						return w.a.fail(err)
 					}
-					return w.a.say("notebook report with %d cells saved to %s", n, path)
+					return w.a.did("notebook report with %d cells saved to %s", n, path)
 				}
 			})
 		}, path)

@@ -68,12 +68,12 @@ func (w *Workspace) pickColour() tea.Cmd {
 			}
 		}
 		if w.conn.Source != "" {
-			return w.a.say("colour set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
+			return w.a.did("colour set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
 		}
 		if err := w.a.saveConns(); err != nil {
 			return w.a.fail(err)
 		}
-		return w.a.say("colour saved")
+		return w.a.did("colour saved")
 	}
 	w.a.push(&pickerDlg{title: "Status colour of " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
 		hex := it.Value.(string)

@@ -182,17 +182,17 @@ func (w *Workspace) consoleAction(act string) tea.Cmd {
 			return w.a.say("the console is empty")
 		}
 		sql := ls[w.consoleSel(len(ls))].SQL
-		return tea.Batch(setClip(sql), w.a.say("copied the line"))
+		return tea.Batch(setClip(sql), w.a.did("copied the line"))
 	case "errors_only":
 		c.errorsOnly, c.sel = !c.errorsOnly, -1
 		if c.errorsOnly {
-			return w.a.say("console: failed statements only")
+			return w.a.did("console: failed statements only")
 		}
-		return w.a.say("console: all statements")
+		return w.a.did("console: all statements")
 	case "clear_console":
 		w.console.Clear()
 		c.sel = -1
-		return w.a.say("console cleared")
+		return w.a.did("console cleared")
 	}
 	return nil
 }

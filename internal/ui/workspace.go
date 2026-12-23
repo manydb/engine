@@ -642,14 +642,14 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s R to reconnect", w.conn.Name, m.err, keymap.Display(w.a.d.Keys.Prefix))), true
 		case m.err == nil && w.lost:
 			w.lost = false
-			return w.a.say("%s is reachable again", w.conn.Name), true
+			return w.a.did("%s is reachable again", w.conn.Name), true
 		}
 		return nil, true
 	case scriptMsg:
 		if m.err != nil {
 			return w.a.fail(m.err), true
 		}
-		return tea.Batch(setClip(m.text), w.a.say("script copied to the clipboard")), true
+		return tea.Batch(setClip(m.text), w.a.did("script copied to the clipboard")), true
 	case ddlShownMsg:
 		if m.err != nil {
 			return w.a.fail(m.err), true
@@ -932,7 +932,7 @@ func (w *Workspace) discard() tea.Cmd {
 	}
 	do := func() tea.Cmd {
 		t.Discard()
-		return w.a.say("changes discarded")
+		return w.a.did("changes discarded")
 	}
 	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
 	if n := t.Pending(); n > 1 {
@@ -1017,7 +1017,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				w.a.d.Conns[i].SafeMode = string(l)
 				w.conn.SafeMode = string(l)
 				if w.conn.Source != "" { // [[source]] files are read-only: say so instead of claiming it was saved
-					return w.a.say("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
+					return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
 				}
 				if err := w.a.saveConns(); err != nil {
 					return w.a.fail(err)
@@ -1025,7 +1025,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				break // the save may have replaced the list
 			}
 		}
-		return w.a.say("safe mode: %s", l.Label())
+		return w.a.did("safe mode: %s", l.Label())
 	}
 	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
 		l := it.Value.(safemode.Level)
@@ -1248,7 +1248,7 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	bg := lipgloss.Color(th.pal["status_bg"])
 	dot := th.OK.Background(bg).Render("● ")
 	if w.lost {
-		dot = th.Err.Background(bg).Render("● ")
+		dot = th.Err.Background(bg).Render("✗ ")
 	} else if w.busy() || w.applying {
 		dot = th.Warn.Background(bg).Render(w.a.spinner() + " ")
 	}

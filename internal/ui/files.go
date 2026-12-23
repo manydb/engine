@@ -32,7 +32,7 @@ func (s *sidebar) saveHistory() tea.Cmd {
 			if err := writeAtomic(path, func(f io.Writer) error { return store.ExportHistory(f, all, v["format"]) }); err != nil {
 				return s.w.a.fail(err)
 			}
-			return s.w.a.say("saved %s to %s", plural(len(all), "entry"), path)
+			return s.w.a.did("saved %s to %s", plural(len(all), "entry"), path)
 		}, path)
 	}))
 	return nil
@@ -52,7 +52,7 @@ func (s *sidebar) importFile() tea.Cmd {
 					return s.w.a.fail(err)
 				}
 				s.queries, _ = s.w.a.d.Queries.List()
-				return s.w.a.say("imported %s", q.Name)
+				return s.w.a.did("imported %s", q.Name)
 			})
 		}))
 	case 2:
