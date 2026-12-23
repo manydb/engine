@@ -861,6 +861,8 @@ type xlsxEnc struct {
 	name  string
 	sheet string
 	cols  []string
+	num   []bool      // exact numeric columns: they arrive as text, see number
+	style map[int]int // the style that shows so many decimals
 	n     int
 }
 
@@ -879,8 +881,42 @@ func (e *xlsxEnc) put(vals []any) error {
 	return e.sw.SetRow(cell, vals)
 }
 
-func (e *xlsxEnc) head(cols, _ []string) error {
-	e.cols = cols
+var plainDecimal = regexp.MustCompile(`^-?(?:0|[1-9]\d*|(?:0|[1-9]\d*)?\.\d+)$`)
+
+// number is the cell for the text of an exact number, which shows as many decimals as the text has. ok is false when Excel
+// would change the value, as it keeps 15 digits: that one stays text.
+func (e *xlsxEnc) number(s string) (cell excelize.Cell, ok bool, err error) {
+	if !plainDecimal.MatchString(s) {
+		return cell, false, nil
+	}
+	whole, dec, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
+	if digits := strings.TrimLeft(whole+strings.TrimRight(dec, "0"), "0"); len(digits) > 15 || len(dec) > 30 { // 30: the decimals a number format can have
+		return cell, false, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return cell, false, nil
+	}
+	cell.Value = f
+	if len(dec) > 0 {
+		id, known := e.style[len(dec)]
+		if !known {
+			format := "0." + strings.Repeat("0", len(dec))
+			if id, err = e.f.NewStyle(&excelize.Style{CustomNumFmt: &format}); err != nil {
+				return cell, false, err
+			}
+			e.style[len(dec)] = id
+		}
+		cell.StyleID = id
+	}
+	return cell, true, nil
+}
+
+func (e *xlsxEnc) head(cols, types []string) error {
+	e.cols, e.num, e.style = cols, make([]bool, len(cols)), map[int]int{}
+	for i := range min(len(cols), len(types)) {
+		e.num[i] = exactNumber(types[i])
+	}
 	e.sheet = "Sheet1"
 	if e.name != "" { // Excel caps sheet names at 31 chars
 		e.sheet = strings.Map(func(r rune) rune {
@@ -926,6 +962,13 @@ func (e *xlsxEnc) row(vals []any) error {
 		default:
 			if !db.IsNull(v) {
 				out[i] = db.FormatValue(v)
+			}
+		}
+		if s, ok := out[i].(string); ok && i < len(e.num) && e.num[i] {
+			if cell, ok, err := e.number(s); err != nil {
+				return err
+			} else if ok {
+				out[i] = cell
 			}
 		}
 		if s, ok := out[i].(string); ok && len(s) > excelize.TotalCellChars {
