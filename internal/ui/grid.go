@@ -36,6 +36,8 @@ type gridCol struct {
 	Sized  bool // the user chose Width, so new rows do not change it
 }
 
+// A loaded row costs no copy until it is edited: Cur is the same slice as Orig and Dirty is nil until own gives the row its
+// own. Write only to a row that own returned.
 type gridRow struct {
 	Orig  []any // values as loaded; nil for new rows
 	Cur   []any // values with pending edits applied
@@ -86,7 +88,7 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 	g.Cols = cols
 	g.Rows = make([]*gridRow, len(rows))
 	for i, r := range rows {
-		g.Rows[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
+		g.Rows[i] = &gridRow{Orig: r, Cur: r}
 	}
 	for i := range g.Cols {
 		// A column only grows on its own: another page or sort order can hold longer values than the first rows.
@@ -123,7 +125,7 @@ func (g *Grid) SetDocs(docs []string) {
 func (g *Grid) Append(rows [][]any, docs ...string) {
 	add := make([]*gridRow, len(rows))
 	for i, r := range rows {
-		add[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
+		add[i] = &gridRow{Orig: r, Cur: r}
 		if len(docs) == len(rows) {
 			add[i].Doc = docs[i]
 		}
@@ -283,7 +285,8 @@ func (g *Grid) snapshot() {
 	g.redo = nil
 }
 
-// own returns row i, cloned first so the snapshot that still points at the old struct is untouched.
+// own returns row i, cloned first so the snapshot that still points at the old struct is untouched, and so are the
+// loaded values, which a row nobody edited shares with its result.
 func (g *Grid) own(i int) *gridRow {
 	r := g.Rows[i]
 	c := *r
@@ -652,8 +655,7 @@ func (g *Grid) DiscardPending() {
 			continue
 		}
 		r.State = rowClean
-		r.Cur = append([]any(nil), r.Orig...)
-		r.Dirty = map[int]bool{}
+		r.Cur, r.Dirty = r.Orig, nil
 		kept = append(kept, r)
 	}
 	g.Rows, g.undo, g.redo, g.edit, g.selecting = kept, nil, nil, nil, false
