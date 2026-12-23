@@ -469,22 +469,47 @@ func (s *sidebar) dropDatabase(name string) tea.Cmd {
 	if s.w.caps.NoDatabases {
 		return s.w.cannot("drop a " + s.w.caps.DatabaseNoun)
 	}
-	if name == s.w.sess.CurrentDatabase() {
+	open, noun := name == s.w.sess.CurrentDatabase(), s.w.caps.DatabaseNoun
+	title, warn, submit := "Drop "+name+"?", "This deletes the database and everything in it from "+s.w.conn.Name+".", "Enter: drop"
+	run := func(map[string]string) tea.Cmd { return s.databaseAdmin(db.OpDropDatabase, name, nil, "dropped") }
+	switch {
+	case s.w.caps.NoNewDB && !open: // it is emptied, and the server empties only the one that is open
+		return s.w.a.say("only the open %s can be emptied; open %s first", noun, name)
+	case s.w.caps.NoNewDB:
+		title, warn, submit = "Empty "+noun+" "+name+"?", "This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
+		run = func(map[string]string) tea.Cmd { return s.emptyDatabase(name) }
+	case open:
 		return s.w.a.say("the open database cannot be dropped; open another one first")
 	}
-	f := newForm("Drop "+name+"?", []formField{
-		{Key: "warn", Label: "", Kind: fLabel, Value: "This deletes the database and everything in it from " + s.w.conn.Name + "."},
+	f := newForm(title, []formField{
+		{Key: "warn", Label: "", Kind: fLabel, Value: warn},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
-	}, func(map[string]string) tea.Cmd { return s.databaseAdmin(db.OpDropDatabase, name, nil, "dropped") })
+	}, run)
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != name {
 			return fmt.Errorf("type “%s” to confirm", name)
 		}
 		return nil
 	}
-	f.submit = "Enter: drop"
+	f.submit = submit
 	s.w.a.push(f)
 	return nil
+}
+
+// emptyDatabase deletes what is in the open database, which stays: the sidebar and the open tables are read again.
+func (s *sidebar) emptyDatabase(name string) tea.Cmd {
+	return s.w.planAdmin(db.OpDropDatabase, db.ObjRef{Name: name}, nil, func(err error) tea.Cmd {
+		if err != nil {
+			return nil
+		}
+		cmds := []tea.Cmd{s.load(), s.w.a.did("%s %s emptied", s.w.caps.DatabaseNoun, name)}
+		for _, t := range s.w.tabs {
+			if t, ok := t.(*tableTab); ok {
+				cmds = append(cmds, s.w.closeTabsFor(t.ref, false))
+			}
+		}
+		return tea.Batch(cmds...)
+	})
 }
 
 // tabMenu is the menu of tab i (right click on the tab bar, or the Open Anything entry "Tab menu").
