@@ -705,7 +705,12 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 	case res.Action != "":
 		return a.run(res.Action)
 	case res.Unknown:
-		return a.notify(true, "no binding for that key after the prefix (C-d ? lists them)")
+		if w := a.ws(); w != nil {
+			if where := w.elsewhereKey(keymap.FromMsg(k)); where != "" {
+				return a.say("%s", where)
+			}
+		}
+		return a.notify(true, "no binding for that key after the prefix ("+keymap.Display(a.d.Keys.Prefix)+" ? lists them)")
 	case res.Pending:
 		return nil
 	case res.Passthrough:
@@ -1170,6 +1175,9 @@ func (a *App) contextHintPairs() []string {
 			}
 			if a.context() == keymap.Structure && t.noDesign() {
 				pairs = []string{k("new_query_tab"), "sql"}
+			}
+			if a.context() == keymap.Global {
+				pairs = t.viewKeys()
 			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {

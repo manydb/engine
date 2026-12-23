@@ -240,6 +240,38 @@ func ReturnsRows(dialect, stmt string) bool {
 	return false
 }
 
+// WithWrites reports a WITH whose own statement, behind the last CTE, is an INSERT, UPDATE, DELETE, MERGE or REPLACE. It
+// tells a count from rows, not a write from a read: that is IsReadOnly's, which doubts more.
+func WithWrites(dialect, stmt string) bool {
+	up := upper(scan(dialect, stmt))
+	for len(up) > 0 && up[0] == "(" {
+		up = up[1:]
+	}
+	if len(up) == 0 || up[0] != "WITH" {
+		return false
+	}
+	for depth, i := 0, 1; i < len(up); i++ {
+		switch up[i] {
+		case "(":
+			depth++
+			continue
+		case ")":
+			depth--
+			continue
+		}
+		if depth > 0 || up[i-1] != ")" { // the statement follows the ) of a CTE; elsewhere the word is a name
+			continue
+		}
+		switch up[i] {
+		case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE":
+			return true
+		case "SELECT", "VALUES", "TABLE", "FROM":
+			return false
+		}
+	}
+	return false
+}
+
 var redisRead = map[string]bool{}
 
 func init() {

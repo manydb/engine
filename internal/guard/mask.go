@@ -53,7 +53,8 @@ func ParseRules(list []string) ([]Rule, error) {
 }
 
 func match(pattern, name string) bool {
-	ok, _ := path.Match(strings.ToLower(pattern), strings.ToLower(name))
+	plain := func(s string) string { return strings.ReplaceAll(strings.ToLower(s), "/", "\x00") } // a * in a path stops at a slash, one in a name does not
+	ok, _ := path.Match(plain(pattern), plain(name))
 	return ok
 }
 
@@ -208,10 +209,8 @@ func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
 
 // maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name.
 func maskJSON(doc, at string, hide func(path, name string) bool) string {
-	dec := json.NewDecoder(strings.NewReader(doc))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	v, ok := parseJSON(doc)
+	if !ok {
 		return doc
 	}
 	changed := false
@@ -241,11 +240,23 @@ func maskJSON(doc, at string, hide func(path, name string) bool) string {
 	if !changed {
 		return doc
 	}
+	return jsonText(v, doc)
+}
+
+func parseJSON(text string) (v any, ok bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	err := dec.Decode(&v)
+	return v, err == nil
+}
+
+// jsonText is v as JSON with <, > and & as they are, or instead when it has no such form.
+func jsonText(v any, instead string) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	if enc.Encode(v) != nil {
-		return doc
+		return instead
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
