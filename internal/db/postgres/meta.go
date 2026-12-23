@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -250,11 +252,16 @@ var fkActions = map[string]string{"a": "NO ACTION", "r": "RESTRICT", "c": "CASCA
 func (s *session) ForeignKeys(ctx context.Context, ref db.ObjRef) ([]db.ForeignKey, error) {
 	ref = s.ref(ref)
 	var out []db.ForeignKey
+	setCols := `coalesce(row_to_json(con)->>'confdelsetcols', '')` // read as JSON: the column is there from PostgreSQL 15 on
+	if s.crdb {
+		setCols = `''`
+	}
 	err := s.query(ctx, `SELECT con.conname::text,
 			(SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum)::text[],
 			rn.nspname::text, rc.relname::text,
 			(SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum)::text[],
-			con.confupdtype::text, con.confdeltype::text, con.confmatchtype = 'f', con.condeferrable, con.condeferred, con.convalidated
+			con.confupdtype::text, con.confdeltype::text, con.confmatchtype = 'f', con.condeferrable, con.condeferred, con.convalidated,
+			con.conkey::int[], `+setCols+`
 		FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		JOIN pg_class rc ON rc.oid = con.confrelid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 		WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 ORDER BY con.conname`,
@@ -262,14 +269,27 @@ func (s *session) ForeignKeys(ctx context.Context, ref db.ObjRef) ([]db.ForeignK
 			var fk db.ForeignKey
 			var upd, del string
 			var full, deferrable, deferred, valid bool
-			if err := r.Scan(&fk.Name, &fk.Columns, &fk.RefSchema, &fk.RefTable, &fk.RefColumns, &upd, &del, &full, &deferrable, &deferred, &valid); err != nil {
+			var key, set []int
+			var setText string
+			if err := r.Scan(&fk.Name, &fk.Columns, &fk.RefSchema, &fk.RefTable, &fk.RefColumns, &upd, &del, &full, &deferrable, &deferred, &valid, &key, &setText); err != nil {
 				return err
+			}
+			if setText != "" {
+				if err := json.Unmarshal([]byte(setText), &set); err != nil {
+					return err
+				}
+			}
+			var at []string // SET NULL (b): the places of these columns in the key, which a rename does not change
+			for i, k := range key {
+				if slices.Contains(set, k) {
+					at = append(at, strconv.Itoa(i+1))
+				}
 			}
 			var opts []string // in the order the grammar wants them
 			for _, o := range []struct {
 				on   bool
 				text string
-			}{{full, "MATCH FULL"}, {deferrable, "DEFERRABLE"}, {deferred, "INITIALLY DEFERRED"}, {!valid && !s.crdb, "NOT VALID"}} {
+			}{{full, "MATCH FULL"}, {len(at) > 0, "ON DELETE COLUMNS " + strings.Join(at, ",")}, {deferrable, "DEFERRABLE"}, {deferred, "INITIALLY DEFERRED"}, {!valid && !s.crdb, "NOT VALID"}} {
 				if o.on {
 					opts = append(opts, o.text)
 				}

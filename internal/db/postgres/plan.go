@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -239,13 +240,29 @@ func newColumnSQL(c db.Column) string {
 	return columnSQL(c)
 }
 
+// setColsRe is how ForeignKeys writes the column list of ON DELETE SET NULL / SET DEFAULT into the options.
+var setColsRe = regexp.MustCompile(`ON DELETE COLUMNS ([\d,]+)`)
+
 func fkSQL(fk db.ForeignKey) string {
 	t := ""
 	if fk.Name != "" {
 		t = "CONSTRAINT " + ident(fk.Name) + " "
 	}
 	t += "FOREIGN KEY (" + quoteList(fk.Columns) + ") REFERENCES " + qname(fk.RefSchema, fk.RefTable) + " (" + quoteList(fk.RefColumns) + ")"
-	rest, full := strings.CutPrefix(fk.Options, "MATCH FULL")
+	set := "" // SET NULL (b) leaves the other columns of the key alone
+	opts := setColsRe.ReplaceAllStringFunc(fk.Options, func(m string) string {
+		var cols []string
+		for _, n := range strings.Split(setColsRe.FindStringSubmatch(m)[1], ",") {
+			if i, _ := strconv.Atoi(n); i > 0 && i <= len(fk.Columns) {
+				cols = append(cols, fk.Columns[i-1])
+			}
+		}
+		if len(cols) > 0 && strings.HasPrefix(fk.OnDelete, "SET ") {
+			set = " (" + quoteList(cols) + ")"
+		}
+		return ""
+	})
+	rest, full := strings.CutPrefix(strings.TrimSpace(opts), "MATCH FULL")
 	if full {
 		t += " MATCH FULL"
 	}
@@ -253,7 +270,7 @@ func fkSQL(fk db.ForeignKey) string {
 		t += " ON UPDATE " + fk.OnUpdate
 	}
 	if fk.OnDelete != "" {
-		t += " ON DELETE " + fk.OnDelete
+		t += " ON DELETE " + fk.OnDelete + set
 	}
 	if rest = strings.TrimSpace(rest); rest != "" {
 		t += " " + rest
@@ -370,7 +387,52 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if s.crdb {
 		return s.crdbPlanAlter(&o, &n, cons, pk)
 	}
-	return planAlter(&o, &n, cons, pk)
+	out, err := planAlter(&o, &n, cons, pk)
+	if err != nil || o.Offline {
+		return out, err
+	}
+	return s.sayLost(&o, out)
+}
+
+// sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column
+// only in an expression or condition, and constraints. What stands in the way of the drop (a view) is the server's to say.
+func (s *session) sayLost(old *db.TableDef, plan []db.Statement) ([]db.Statement, error) {
+	tbl, by := qname(old.Schema, old.Name), map[string]int{}
+	for i, st := range plan {
+		if q, ok := strings.CutPrefix(st.Text, "ALTER TABLE "+tbl+" DROP COLUMN "); ok {
+			by[q] = i
+		}
+	}
+	if s.p() == nil || len(by) == 0 {
+		return plan, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	lost, seen := map[int][]string{}, map[string]bool{}
+	err := s.query(ctx, `SELECT a.attname::text, coalesce(con.conname, ic.relname)::text, CASE WHEN con.oid IS NULL THEN 'index ' ELSE 'constraint ' END
+		FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+		LEFT JOIN pg_constraint con ON d.classid = 'pg_constraint'::regclass AND con.oid = d.objid
+		LEFT JOIN pg_class ic ON d.classid = 'pg_class'::regclass AND ic.oid = d.objid AND ic.relkind IN ('i', 'I')
+		WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass AND d.deptype = 'a' AND (con.oid IS NOT NULL OR ic.oid IS NOT NULL)
+		ORDER BY 3 DESC, 2`, []any{tbl}, func(r pgx.Rows) error {
+		var col, name, kind string
+		if err := r.Scan(&col, &name, &kind); err != nil {
+			return err
+		}
+		i, ok := by[ident(col)]
+		gone := slices.ContainsFunc(plan, func(st db.Statement) bool {
+			return st.Text == "DROP INDEX "+qname(old.Schema, name) || st.Text == "ALTER TABLE "+tbl+" DROP CONSTRAINT "+ident(name)
+		})
+		if ok && !gone && !seen[kind+name] {
+			seen[kind+name] = true
+			lost[i] = append(lost[i], kind+ident(name))
+		}
+		return nil
+	})
+	for i, l := range lost {
+		plan[i].Text += db.Remark("the server drops with it: " + strings.Join(l, ", "))
+	}
+	return plan, err
 }
 
 // defaultKeyName is the name ADD PRIMARY KEY gives the constraint: the table's, cut so the whole fits in 63 bytes.

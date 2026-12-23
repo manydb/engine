@@ -321,3 +321,9 @@ func NewNames(old, new *TableDef) []string {
 	had := names(old)
 	return slices.DeleteFunc(names(new), func(n string) bool { return slices.Contains(had, n) })
 }
+
+// Remark is a comment behind a planned statement: what the server does with it without saying so. It is sent along, so the
+// preview stays what is sent.
+func Remark(text string) string {
+	return " /* " + strings.ReplaceAll(strings.ReplaceAll(text, "*/", "* /"), "/*", "/ *") + " */"
+}

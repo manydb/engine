@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -261,6 +262,12 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		return nil, err
 	}
 	out, err := planTable(old, new)
+	if err == nil && old != nil && len(out) > 0 {
+		if l := lostWithColumns(old, new); len(l) > 0 {
+			i := slices.IndexFunc(out, func(st db.Statement) bool { return strings.Contains(st.Text, "DROP COLUMN ") })
+			out[max(i, 0)].Text += db.Remark(strings.Join(l, "; "))
+		}
+	}
 	if err == nil && old != nil && s.isVersioned(old.Schema, old.Name) {
 		// MariaDB refuses every ALTER of a system-versioned table unless history is kept (error 4119).
 		for i := range out {
@@ -268,6 +275,43 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	return out, err
+}
+
+// lostWithColumns says what the server does to the indexes that name a dropped column: it takes the column out of them, so
+// a unique key gets stricter, and one without columns is gone.
+func lostWithColumns(old, new *db.TableDef) []string {
+	kept, isOld := map[string]bool{}, map[string]bool{}
+	for _, c := range new.Columns {
+		kept[c.OrigName] = true
+	}
+	for _, c := range old.Columns {
+		isOld[c.Name] = true
+	}
+	var out []string
+	for _, ix := range old.Indexes {
+		if i := slices.IndexFunc(new.Indexes, func(n db.Index) bool { return n.Name == ix.Name }); ix.Primary || i < 0 || !slices.Equal(new.Indexes[i].Columns, ix.Columns) {
+			continue // the plan itself drops or replaces it
+		}
+		left := slices.DeleteFunc(slices.Clone(ix.Columns), func(k string) bool {
+			base, _ := db.KeyPart(k)
+			if isOld[k] {
+				base = k
+			}
+			return isOld[base] && !kept[base]
+		})
+		word := "index "
+		if ix.Unique {
+			word = "unique key "
+		}
+		switch {
+		case len(left) == len(ix.Columns):
+		case len(left) == 0:
+			out = append(out, word+q(ix.Name)+" goes with it")
+		default:
+			out = append(out, word+q(ix.Name)+" is left on ("+strings.Join(left, ", ")+") alone")
+		}
+	}
+	return out
 }
 
 // emptyTable is TRUNCATE, which a system-versioned table refuses (error 4137): its rows are deleted

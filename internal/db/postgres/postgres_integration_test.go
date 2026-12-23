@@ -854,3 +854,63 @@ func TestIntegrationStructureKeepsTheRest(t *testing.T) {
 		}
 	}
 }
+
+// SET NULL (b) of PostgreSQL 15 leaves a alone; losing the list would empty a as well. And the server drops indexes and
+// checks with their column without saying so: the plan names them.
+func TestIntegrationSetNullColumnsAndLostIndexes(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) *db.Result {
+		t.Helper()
+		var r *db.Result
+		for _, st := range db.Split("postgres", q) {
+			var err error
+			if r, err = s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+		return r
+	}
+	drop := `DROP TABLE IF EXISTS manydb_set, manydb_set_p`
+	run(drop)
+	defer run(drop)
+	run(`CREATE TABLE manydb_set_p(a int, b int, PRIMARY KEY(a, b)); CREATE TABLE manydb_set(id int PRIMARY KEY, a int, b int, "c */" text CONSTRAINT ck CHECK ("c */" <> ''),
+		CONSTRAINT k_set FOREIGN KEY (a, b) REFERENCES manydb_set_p ON DELETE SET NULL (b) DEFERRABLE);
+		CREATE INDEX k_two ON manydb_set("c */", id); CREATE INDEX k_low ON manydb_set(lower("c */")); CREATE INDEX k_part ON manydb_set(id) WHERE "c */" IS NOT NULL; CREATE INDEX k_stay ON manydb_set(a)`)
+	ref := db.ObjRef{Schema: "public", Name: "manydb_set", Kind: db.KindTable}
+	old := &db.TableDef{Schema: "public", Name: ref.Name, PrimaryKey: []string{"id"}}
+	var err error
+	if old.Columns, err = s.Columns(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if old.Indexes, err = s.Indexes(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if old.ForeignKeys, err = s.ForeignKeys(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	nw := *old
+	nw.Columns, nw.ForeignKeys = slices.Clone(old.Columns[:3]), slices.Clone(old.ForeignKeys)
+	for i := range nw.Columns {
+		nw.Columns[i].OrigName = nw.Columns[i].Name
+	}
+	nw.Columns[2].Name = "b2"
+	nw.ForeignKeys[0].OnUpdate = "CASCADE"
+	st, err := s.PlanTable(old, &nw)
+	if err == nil {
+		err = s.Apply(ctx, st)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%v", err, st)
+	}
+	plan := ""
+	for _, x := range st {
+		plan += x.Text + "\n"
+	}
+	if want := `DROP COLUMN "c */" /* the server drops with it: index "k_low", index "k_part", index "k_two", constraint "ck" */`; !strings.Contains(plan, want) {
+		t.Errorf("want %s in\n%s", want, plan)
+	}
+	if ddl, err := s.DDL(ctx, ref); err != nil || !strings.Contains(ddl, "ON UPDATE CASCADE ON DELETE SET NULL (b2) DEFERRABLE") || !strings.Contains(ddl, "k_stay") {
+		t.Errorf("%s (%v)", ddl, err)
+	}
+}
