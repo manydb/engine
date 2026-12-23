@@ -213,6 +213,9 @@ func TestTableExportWhileWritten(t *testing.T) {
 						default:
 						}
 						i++
+						if e.name == "sqlite" { // a file lock has no queue: a writer that never rests can keep the reader out for longer than the five seconds it waits
+							time.Sleep(time.Millisecond)
+						}
 						at := i * 7919 % n
 						writer.Exec(ctx, fmt.Sprintf("UPDATE page_export SET pad = 'changed' WHERE id BETWEEN %d AND %d", at, at+5), 0)
 						writer.Exec(ctx, fmt.Sprintf("INSERT INTO page_export VALUES (%d, 1, 'new')", -i), 0)

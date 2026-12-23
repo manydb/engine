@@ -83,6 +83,37 @@ func findServer(t *testing.T, scan func(n int32) string) (*session, *atomic.Int3
 	return s.(*session), &scans
 }
 
+// The caller's time can run out while the keys that were found are described (a slow server, a busy machine): what was
+// described by then is the answer, and it says that it is not everything.
+func TestFindObjectsAnswersWhenDescribingRunsOutOfTime(t *testing.T) {
+	var scans atomic.Int32
+	c, err := driver{}.Open(context.Background(), fakeServer(t, func(cmd string) string {
+		switch cmd {
+		case "SCAN":
+			return "*2\r\n$1\r\n7\r\n" + bulk(fmt.Sprintf("a%d", scans.Add(1)))
+		case "TYPE":
+			time.Sleep(2 * time.Millisecond) // a few hundred keys take longer than the caller has left
+			return "+string\r\n"
+		case "PTTL":
+			return ":-1\r\n"
+		}
+		return okReply(cmd)
+	}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	old := findTime
+	findTime = time.Hour
+	defer func() { findTime = old }()
+	short, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	f, err := c.(*session).FindObjects(short, "a", 1<<30)
+	if err != nil || !f.Partial {
+		t.Fatalf("partial %v, %d objects, %d scans: %v", f.Partial, len(f.Objects), scans.Load(), err)
+	}
+}
+
 func TestFindObjectsStops(t *testing.T) {
 	ctx := context.Background()
 	s, scans := findServer(t, func(n int32) string {

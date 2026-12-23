@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -70,8 +71,22 @@ func (s *session) FindObjects(ctx context.Context, text string, limit int) (db.F
 			break
 		}
 	}
-	out.Objects, err = describe(ctx, cl, keys)
-	return out, err
+	// describing the keys takes time as well, and the caller's time can run out in it (a slow server, a busy machine):
+	// the keys described by then are the answer, said to be not everything
+	out.Objects = make([]db.Object, 0, len(keys))
+	for chunk := range slices.Chunk(keys, 1000) {
+		objs, err := describe(ctx, cl, chunk)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				out.Partial = true
+				break
+			}
+			return out, err
+		}
+		out.Objects = append(out.Objects, objs...)
+	}
+	sort.Slice(out.Objects, func(i, j int) bool { return out.Objects[i].Name < out.Objects[j].Name })
+	return out, nil
 }
 
 // describe turns keys into the objects the sidebar lists, with type and TTL, sorted by the name shown.
