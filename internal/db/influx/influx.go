@@ -226,7 +226,7 @@ func (c *client) Query(ctx context.Context, text string, args []any, limit int) 
 	if strings.EqualFold(sqlbase.FirstWord(text), "INSERT") {
 		return c.write(ctx, text)
 	}
-	if up := strings.ToUpper(text); c.masked && strings.HasPrefix(up, "SHOW") && (strings.Contains(up, "VALUES") || strings.Contains(up, "SERIES")) {
+	if c.masked && db.InfluxListsValues(text) {
 		return nil, errors.New("tag values and series cannot be listed on a connection with masked columns: they show the values without the column's name")
 	}
 	if limit > 0 {
@@ -399,10 +399,14 @@ func use(ctx context.Context, s *sqlbase.Session, name string) error {
 }
 
 func swapped(b sqlbase.Backend, name string) sqlbase.Backend {
-	if c, ok := b.(*v3client); ok {
-		return &v3client{client{api: c.api, db: name}}
+	if c, ok := b.(*v3client); ok { // copies: a field of the client that is not carried over (masked) is lost with the switch
+		next := *c
+		next.db = name
+		return &next
 	}
-	return &client{api: b.(*client).api, db: name}
+	next := *b.(*client)
+	next.db = name
+	return &next
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {

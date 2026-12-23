@@ -201,6 +201,13 @@ func influxToken(s string, i int, prev tok) (end int, t tok) {
 	return i + 1, tok{s: string(rune(c))}
 }
 
+// InfluxListsValues reports SHOW TAG VALUES and SHOW SERIES anywhere in an InfluxQL text. All three words are reserved: a
+// column of that name is quoted.
+func InfluxListsValues(stmt string) bool {
+	up := upper(scan("influxql", stmt))
+	return hasAny(up, "SHOW") && hasAny(up, "VALUES", "SERIES")
+}
+
 // influxOperand reports a token after which a slash divides (or, at the start of a statement, is an error).
 func influxOperand(t tok) bool {
 	if t.word {
