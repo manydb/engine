@@ -205,8 +205,8 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 		for _, x := range victims {
 			stmts = append(stmts, db.Statement{Text: "KILL " + x.ID})
 			lines = append(lines, x.ID+"  "+x.User+"@"+x.DB+"  "+oneLine(x.Query))
-			if x.Ends {
-				lines = append(lines, x.ID+"  "+db.EndsNote)
+			if x.Note != "" {
+				lines = append(lines, x.ID+"  "+x.Note)
 			}
 		}
 		do := func() tea.Cmd {
