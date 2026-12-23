@@ -2,9 +2,12 @@ package sqlbase
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"manydb/internal/db"
 )
 
 // Str renders a catalog cell as text ("" for NULL).
@@ -91,6 +94,24 @@ func Widen(v any) any {
 		return float64(x)
 	}
 	return v
+}
+
+// Short is a 32-bit float with the digits the server's own client prints: 0.1, where float64(x) is 0.10000000149011612.
+func Short(x float32) float64 {
+	f, _ := strconv.ParseFloat(strconv.FormatFloat(float64(x), 'g', -1, 32), 64)
+	return f
+}
+
+// RealKeys gives the keys that belong to a 32-bit float column the value the server compares with: no such column equals
+// the 0.1 that Short shows. isReal answers by column name.
+func RealKeys(key []db.KeyVal, isReal func(col string) bool) []db.KeyVal {
+	out := slices.Clone(key)
+	for i, kv := range out {
+		if f, ok := kv.Val.(float64); ok && isReal(kv.Col) {
+			out[i].Val = float64(float32(f))
+		}
+	}
+	return out
 }
 
 // Lit renders a value as a SQL literal that is safe to execute on engines whose strings escape a quote by

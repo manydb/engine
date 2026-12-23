@@ -702,7 +702,8 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 	if w.applying || w.switching {
 		return nil
 	}
-	if d, ok := w.tab().(detailer); ok && w.focusDetail && w.showDetail {
+	_, isClip := msg.(tea.ClipboardMsg) // the paste keys work from the row detail pane too
+	if d, ok := w.tab().(detailer); ok && w.focusDetail && w.showDetail && !isClip {
 		if k, ok := msg.(tea.KeyPressMsg); ok {
 			if k.Keystroke() == "esc" {
 				w.focusDetail = false
