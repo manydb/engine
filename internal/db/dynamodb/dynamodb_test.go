@@ -766,3 +766,19 @@ func TestStoredTypesPerAttribute(t *testing.T) {
 		t.Errorf("attributes of one type need no read: %v", err)
 	}
 }
+
+// The server refuses the whole transaction and does not say which of its items had the empty value.
+func TestNewItemWithoutAKeyValue(t *testing.T) {
+	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "g": "S", "o": "S"}, names: []string{"pk", "g", "o"}, indexOf: map[string][]string{"g": {"by_g"}}}
+	for _, e := range []struct {
+		col  string
+		val  any
+		want string
+	}{{"g", "", "attribute g is a key of index by_g"}, {"g", db.Null, "attribute g is a key of index by_g"}, {"g", db.JSONValue(`""`), "attribute g is a key of index by_g"}, {"g", "x", ""}, {"g", db.Default, ""}, {"o", "", ""}, {"pk", "", `needs a value for key attribute "pk"`}} {
+		set := []db.KeyVal{{Col: "pk", Val: "k"}, {Col: e.col, Val: e.val}}
+		_, err := planOne(m, db.Change{Kind: db.Insert, ObjRef: db.ObjRef{Name: "t"}, Set: set})
+		if e.want == "" && err != nil || e.want != "" && (err == nil || !strings.Contains(err.Error(), e.want)) {
+			t.Errorf("%s = %v: %v, want %q", e.col, e.val, err, e.want)
+		}
+	}
+}
