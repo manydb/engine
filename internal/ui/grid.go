@@ -907,6 +907,36 @@ func clipCell(v any) string {
 	return export.Neutralize(s)
 }
 
+// clipWord is clipCell for tab separated text, where a bare NULL is read as a real one (parseTabs, and the web): the text "NULL"
+// goes in quotes. One value alone is copied as it is.
+func clipWord(v any, alone bool) string {
+	s := clipCell(v)
+	if s == "NULL" && !db.IsNull(v) && !alone {
+		return `"NULL"`
+	}
+	return s
+}
+
+// clipHeld is v as the app's own paste gets it: a NULL, DEFAULT or expression as itself, anything else as its text on the clipboard.
+func clipHeld(v any) any {
+	switch {
+	case db.IsNull(v):
+		return nil
+	case isSpecial(v) && v != db.Empty:
+		return v
+	}
+	return clipCell(v)
+}
+
+// clipFields is a record of texts as a paste takes it.
+func clipFields(rec []string) []any {
+	out := make([]any, len(rec))
+	for i, s := range rec {
+		out[i] = s
+	}
+	return out
+}
+
 // quotedFormula: s is apostrophes then a formula character (apostrophe-equals-x, two apostrophes-plus-x): the shape clipCell quotes once more.
 func quotedFormula(s string) bool {
 	k := len(s) - len(strings.TrimLeft(s, "'"))
@@ -921,20 +951,20 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 	}
 	cell := func(r, c int) any { return g.Rows[r].Cur[c] }
 	var b strings.Builder
-	var recs [][]string // what a paste of this text gives back
+	var recs [][]any // what a paste of this text gives back
 	switch f {
 	case FmtCSV, FmtCSVHeader:
 		if f == FmtCSVHeader {
 			b.WriteString(csvLine(names))
-			recs = append(recs, names)
+			recs = append(recs, clipFields(names))
 		}
 		for r := r0; r <= r1; r++ {
-			rec := make([]string, 0, len(names))
+			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec = append(rec, clipCell(cell(r, c)))
+				rec, held = append(rec, clipCell(cell(r, c))), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(csvJoin(rec))
-			recs = append(recs, rec)
+			recs = append(recs, held)
 		}
 	case FmtJSON: // written object by object so the keys keep the column order (a map is sorted: T-P3-19)
 		enc := func(v any, ind string) string {
@@ -1010,12 +1040,12 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		}
 	default: // plain: tab separated
 		for r := r0; r <= r1; r++ {
-			rec := make([]string, 0, len(names))
+			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec = append(rec, clipCell(cell(r, c)))
+				rec, held = append(rec, clipWord(cell(r, c), r0 == r1 && c0 == c1)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(strings.Join(rec, "\t") + "\n")
-			recs = append(recs, rec)
+			recs = append(recs, held)
 		}
 	}
 	if recs == nil {
@@ -1049,10 +1079,10 @@ func (g *Grid) CopyColumn() string {
 		return ""
 	}
 	var vals []string
-	var recs [][]string
+	var recs [][]any
 	for _, r := range g.Rows {
-		v := clipCell(r.Cur[g.col])
-		vals, recs = append(vals, v), append(recs, []string{v})
+		v := r.Cur[g.col]
+		vals, recs = append(vals, clipWord(v, len(g.Rows) == 1)), append(recs, []any{clipHeld(v)})
 	}
 	return lastClip.keep(strings.Join(vals, "\n"), recs)
 }
@@ -1183,12 +1213,12 @@ func (g *Grid) View(th Theme, focused bool) string {
 // line breaks, tabs, commas or empty values they hold.
 type clipCopy struct {
 	text string
-	recs [][]string
+	recs [][]any // nil = NULL, see clipHeld
 }
 
 var lastClip clipCopy // used on the UI loop only
 
-func (c *clipCopy) keep(text string, recs [][]string) string {
+func (c *clipCopy) keep(text string, recs [][]any) string {
 	c.text, c.recs = clipText(text), recs
 	return text
 }
@@ -1200,8 +1230,8 @@ func clipText(s string) string {
 
 // ParseClip splits clipboard text into rows of fields. Text copied from a grid here gives its cells back. Other text is
 // tab separated (spreadsheets, the web's Copy rows), every line a row, an empty one too. Without a tab it is one value per line
-// for cells (a comma in a name must not split it, as on the web) and CSV for rows.
-func ParseClip(text string, cells bool) [][]string {
+// for cells (a comma in a name must not split it, as on the web) and CSV for rows. A field is a string, or nil for NULL.
+func ParseClip(text string, cells bool) [][]any {
 	text = clipText(text)
 	if text == lastClip.text && lastClip.recs != nil {
 		return lastClip.recs
@@ -1219,16 +1249,21 @@ func ParseClip(text string, cells bool) [][]string {
 	}
 	recs, err := r.ReadAll()
 	if err != nil {
-		return [][]string{{text}}
+		return [][]any{{text}}
 	}
-	return recs
+	out := make([][]any, len(recs))
+	for i, rec := range recs {
+		out[i] = clipFields(rec)
+	}
+	return out
 }
 
 // parseTabs reads tab separated text. A field that is quoted as a whole, as spreadsheets write one with a tab or line break in it, is unquoted.
-func parseTabs(text string) [][]string {
-	recs, rec := [][]string{}, []string{}
+// NULL without quotes is NULL, as on the web: both UIs copy it like that, and the text "NULL" with quotes.
+func parseTabs(text string) [][]any {
+	recs, rec := [][]any{}, []any{}
 	for {
-		var f string
+		var f any
 		if q, n := quotedField(text); n > 0 {
 			f, text = q, text[n:]
 		} else {
@@ -1236,14 +1271,17 @@ func parseTabs(text string) [][]string {
 			if n < 0 {
 				n = len(text)
 			}
-			f, text = text[:n], text[n:]
+			if f = text[:n]; f == "NULL" {
+				f = nil
+			}
+			text = text[n:]
 		}
 		rec = append(rec, f)
 		if text == "" {
 			return append(recs, rec)
 		}
 		if text[0] == '\n' {
-			recs, rec = append(recs, rec), []string{}
+			recs, rec = append(recs, rec), []any{}
 		}
 		text = text[1:]
 	}
@@ -1270,9 +1308,13 @@ func quotedField(s string) (string, int) {
 	return "", 0
 }
 
-// clipValue keeps pasted text as text: a cell whose value is the word NULL stays that word
-// (use Set Value > NULL for a real NULL), so a copy/paste round trip cannot change the data.
-func clipValue(s string) any {
+// clipValue is the value a pasted field stands for. Text stays text: ParseClip has made the NULLs nil already, so a cell
+// whose value is the word NULL stays that word and a copy/paste round trip cannot change the data.
+func clipValue(f any) any {
+	s, ok := f.(string)
+	if !ok {
+		return f
+	}
 	if quotedFormula(s) {
 		return s[1:] // undo the quote clipCell (or export.Neutralize) put in front of a formula
 	}
@@ -1280,8 +1322,8 @@ func clipValue(s string) any {
 }
 
 // PasteRows inserts the parsed rows as new rows after the cursor. Values go to columns in order;
-// columns the clipboard does not cover stay DEFAULT and are left out of the INSERT.
-func (g *Grid) PasteRows(data [][]string) bool {
+// columns the clipboard does not cover, or has as DEFAULT, stay DEFAULT and are left out of the INSERT.
+func (g *Grid) PasteRows(data [][]any) bool {
 	if !g.Editable || len(data) == 0 {
 		return false
 	}
@@ -1295,7 +1337,7 @@ func (g *Grid) PasteRows(data [][]string) bool {
 		dirty := map[int]bool{}
 		for c := range cur {
 			cur[c] = db.Default
-			if c < len(rec) {
+			if c < len(rec) && rec[c] != db.Default {
 				cur[c], dirty[c] = clipValue(rec[c]), true
 			}
 		}
@@ -1309,7 +1351,7 @@ func (g *Grid) PasteRows(data [][]string) bool {
 }
 
 // PasteCells writes the parsed block into existing cells from the top left of the selection on, or from the cursor (clipped at the grid edge).
-func (g *Grid) PasteCells(data [][]string) bool {
+func (g *Grid) PasteCells(data [][]any) bool {
 	if !g.Editable || len(data) == 0 || len(g.Rows) == 0 {
 		return false
 	}
@@ -1547,7 +1589,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 }
 
 // isHeader: rec is this grid's column names, in order (the first line of a "CSV with Header" copy).
-func (g *Grid) isHeader(rec []string) bool {
+func (g *Grid) isHeader(rec []any) bool {
 	if len(rec) == 0 || len(rec) > len(g.Cols) {
 		return false
 	}
