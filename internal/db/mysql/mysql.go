@@ -178,7 +178,7 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	cfg.DBName = dbname
 	cfg.Loc = time.UTC // ParseTime stays off: the driver turns 2024-05-00 into 2024-04-30 (see fromBytes)
 	cfg.Timeout = 10 * time.Second
-	cfg.DialFunc = s.dial
+	cfg.DialFunc = hearGreeting(s.dial)
 	// Client-side placeholder interpolation: one round trip per query instead of prepare + execute.
 	// The driver escapes with the connection's charset and NO_BACKSLASH_ESCAPES mode.
 	cfg.InterpolateParams = true

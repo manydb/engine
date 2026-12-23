@@ -357,6 +357,25 @@ func TestIntegrationCancel(t *testing.T) {
 	if r := exec(t, s, "SELECT a FROM "+q(name)); r.Rows[0][0] != int64(1) {
 		t.Errorf("the cancelled update was saved: %v", r.Rows)
 	}
+	// a CALL and a trigger, where the process list names the statement inside
+	proc, tr := name+"_p", name+"_t"
+	exec(t, s, "CREATE PROCEDURE "+q(proc)+"() BEGIN DO SLEEP(1); UPDATE "+q(name)+" SET a = 3; END")
+	defer exec(t, s, "DROP PROCEDURE "+q(proc))
+	exec(t, s, "CREATE TRIGGER "+q(tr)+" BEFORE INSERT ON "+q(name)+" FOR EACH ROW BEGIN DO SLEEP(1); SET NEW.a = 4; END")
+	for _, st := range []string{"CALL " + q(proc) + "()", "INSERT INTO " + q(name) + " VALUES (2, 2)"} {
+		ctx, cancel = context.WithCancel(context.Background())
+		time.AfterFunc(300*time.Millisecond, cancel)
+		if _, err := s.db().ExecContext(ctx, st); err == nil {
+			t.Errorf("%s: the cancelled statement succeeded", st)
+		}
+		time.Sleep(1200 * time.Millisecond)
+		if r := exec(t, s, "SELECT COUNT(*) FROM "+q(name)+" WHERE a = 1"); r.Rows[0][0] != int64(1) {
+			t.Errorf("%s: saved after its cancel", st)
+		}
+		if r := exec(t, s, "SELECT COUNT(*) FROM "+q(name)); r.Rows[0][0] != int64(1) {
+			t.Errorf("%s: saved after its cancel", st)
+		}
+	}
 	// the pool keeps working, repeatedly
 	for range 6 {
 		if r, err := s.Exec(context.Background(), "SELECT 1", 0); err != nil || r.Rows[0][0] != int64(1) {

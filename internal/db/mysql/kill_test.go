@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeConn answers whoami and fails every other statement as the driver does after a cancel.
@@ -24,7 +25,7 @@ func (f fakeConn) QueryContext(ctx context.Context, q string, _ []driver.NamedVa
 		return nil, context.Cause(ctx)
 	}
 	if strings.Contains(q, "processlist") {
-		return &fakeRows{who: f.info}, nil
+		return &fakeRows{who: "1 0 " + f.info}, nil
 	}
 	return &fakeRows{who: f.who}, nil
 }
@@ -98,12 +99,50 @@ func TestRunsKnowsItsStatement(t *testing.T) {
 		{"update t set a = 'x' where id = 1", "  update t set a = ? where id = ?", true},
 		{"select 1", "select 1;", false}, // not sent like this: the script is split before
 		{"select a\nfrom t", "select a\r\nfrom t", true},
-		{"update t set n = n + 1", "call p()", true},
-		{"", "call p()", false},
+		{"update t set n = n + 1", "call p()", false},
 		{"select 2", "select 1", false},
 	} {
 		if got := runs(tc.info, tc.q); got != tc.want {
 			t.Errorf("%q / %q: %v", tc.info, tc.q, got)
 		}
+	}
+}
+
+// Inside a procedure the list names another statement: only a connection no proxy shares may be ended then.
+func TestOursInsideAProcedure(t *testing.T) {
+	for _, tc := range []struct {
+		row, q string
+		direct bool
+		want   bool
+	}{
+		{"1 3 update t set n = n + 1", "call p()", true, true},
+		{"1 3 update t set n = n + 1", "insert into t values (1)", true, true}, // a trigger
+		{"1 3 update t set n = n + 1", "call p()", false, false},
+		{"0 3 update t set n = n + 1", "call p()", true, false},
+		{"1 90 update t set n = n + 1", "call p()", true, false}, // at work since before we sent anything
+		{"", "call p()", true, false},                            // idle: CONCAT with NULL
+		{"1 90 slow", "slow", false, true},
+	} {
+		c := &killConn{direct: tc.direct, since: time.Now().Add(-5 * time.Second)}
+		if got := c.ours(tc.row, tc.q); got != tc.want {
+			t.Errorf("%+v: %v", tc, got)
+		}
+	}
+}
+
+func TestGreeting(t *testing.T) {
+	packet := append([]byte{60, 0, 0, 0, 10}, "8.4.0\x00\x07\x01\x00\x00salt"...)
+	for _, cut := range []int{1, 4, 5, 9, 12, len(packet)} { // the network hands it over in any pieces
+		g := &greeting{}
+		g.feed(packet[:cut])
+		g.feed(packet[cut:])
+		if !g.isFrom("263") || !g.isFrom("4294967559") || g.isFrom("7") || g.isFrom("") {
+			t.Errorf("cut at %d: %+v", cut, g)
+		}
+	}
+	g := &greeting{}
+	g.feed([]byte{9, 0, 0, 0, 255, 1, 2, 'e', 0, 0, 0, 0, 0}) // an error packet
+	if g.isFrom("0") {
+		t.Error("an error is no greeting")
 	}
 }
