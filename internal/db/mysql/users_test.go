@@ -3,6 +3,7 @@ package mysql
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"manydb/internal/db"
@@ -35,6 +36,28 @@ func TestPlanUser(t *testing.T) {
 	}
 	if _, err := s.PlanUser(db.UserChange{Kind: "grant", User: db.User{Name: "a"}, Grant: db.Grant{Object: "d.*", Privs: []string{"X;"}}}); err == nil {
 		t.Error("injection accepted")
+	}
+}
+
+// ALL and GRANT OPTION, which addGrant lists together, have no common GRANT or REVOKE.
+func TestAllWithGrantOption(t *testing.T) {
+	g := db.Grant{Object: "shop.*", Privs: []string{"ALL", "GRANT OPTION"}}
+	for _, c := range []struct {
+		c    db.UserChange
+		want string
+	}{
+		{db.UserChange{Kind: "revoke", User: db.User{Name: "a"}, Grant: g}, "REVOKE ALL PRIVILEGES ON `shop`.* FROM 'a'@'%'; REVOKE GRANT OPTION ON `shop`.* FROM 'a'@'%'"},
+		{db.UserChange{Kind: "grant", User: db.User{Name: "a"}, Grant: g}, "GRANT ALL PRIVILEGES ON `shop`.* TO 'a'@'%'; GRANT GRANT OPTION ON `shop`.* TO 'a'@'%'"},
+		{db.UserChange{Kind: "attrs", User: db.User{Name: "a", Attrs: g.Privs}}, "GRANT ALL PRIVILEGES ON *.* TO 'a'@'%'; GRANT GRANT OPTION ON *.* TO 'a'@'%'"},
+	} {
+		st, err := (&session{}).PlanUser(c.c)
+		var got []string
+		for _, s := range st {
+			got = append(got, s.Text)
+		}
+		if strings.Join(got, "; ") != c.want || err != nil {
+			t.Errorf("%q %v", got, err)
+		}
 	}
 }
 

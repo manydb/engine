@@ -54,8 +54,11 @@ type SQLOptions struct {
 	Answered func(err error) bool
 	// OwnTx runs a write in a transaction of its own instead of the driver's autocommit: the server may commit the
 	// statement before a cancel reaches it and answer the cancel all the same.
-	OwnTx   bool
-	Dialect string // the db.Dialect name, to tell reads from writes
+	OwnTx bool
+	// LateCancel: the server commits a write by itself and may have done so when a cancel arrives, but answers the same
+	// either way, so the error of a cancelled write says that it may be saved.
+	LateCancel bool
+	Dialect    string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -249,7 +252,7 @@ func (b *SQLBackend) args(in []any) []any {
 	return out
 }
 
-func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
+func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
 	var q Queryer = b.DB
 	if b.pinned {
 		if err := b.lock(ctx); err != nil {
@@ -277,6 +280,9 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		defer c.Close()
 		defer c.ExecContext(context.Background(), "ROLLBACK")
 		q = c
+	}
+	if b.Opts.LateCancel && ctx.Err() == nil {
+		defer func(open bool) { err = b.late(ctx, text, open, err) }(b.pinned && b.Opts.OpenTx != nil && b.askTx())
 	}
 	args = b.args(args)
 	rowsBack := false
@@ -347,6 +353,15 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		cancel()
 	}
 	return res, err
+}
+
+// late marks the error of a cancelled write that no transaction (open: before it ran, or one that it began) holds back.
+func (b *SQLBackend) late(ctx context.Context, text string, open bool, err error) error {
+	if err == nil || ctx.Err() == nil || open || db.IsReadOnly(b.Opts.Dialect, text) || db.LoneTxVerb(b.Opts.Dialect, text) != 0 ||
+		b.pinned && b.Opts.OpenTx != nil && b.askTx() {
+		return err
+	}
+	return db.Unconfirmed(err)
 }
 
 func (b *SQLBackend) inOwnTx(ctx context.Context, text string, args ...any) (sql.Result, error) {
@@ -455,7 +470,11 @@ func (b *SQLBackend) Run(ctx context.Context, stmts []db.Statement, atomic bool)
 			q = b.tx
 		}
 		for i := range stmts {
+			sent, open := ctx.Err() == nil, b.pinned && b.Opts.OpenTx != nil && b.askTx()
 			if err := b.runOne(ctx, q, stmts, i); err != nil {
+				if b.Opts.LateCancel && sent {
+					err = b.late(ctx, stmts[i].Text, open, err)
+				}
 				return i, err
 			}
 		}

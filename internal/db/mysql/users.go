@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -274,7 +275,7 @@ func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 		if err != nil || privs == "" {
 			return nil, fmt.Errorf("attrs needs privileges")
 		}
-		return []db.Statement{{Text: "GRANT " + privs + " ON *.* TO " + who}}, nil
+		return each(privs, "GRANT ", " ON *.* TO "+who), nil
 	case "grant", "revoke":
 		privs, err := keywords(c.Grant.Privs)
 		if err != nil || privs == "" {
@@ -293,11 +294,20 @@ func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 			return nil, err
 		}
 		if c.Kind == "grant" {
-			return []db.Statement{{Text: "GRANT " + privs + " ON " + object(obj) + " TO " + who}}, nil
+			return each(privs, "GRANT ", " ON "+object(obj)+" TO "+who), nil
 		}
-		return []db.Statement{{Text: "REVOKE " + privs + " ON " + object(obj) + " FROM " + who}}, nil
+		return each(privs, "REVOKE ", " ON "+object(obj)+" FROM "+who), nil
 	}
 	return nil, fmt.Errorf("unknown user change %q", c.Kind)
+}
+
+// each writes the statement around privs, as two when ALL comes with GRANT OPTION: the grammar has no list with both.
+func each(privs, before, after string) []db.Statement {
+	list := strings.Split(privs, ", ")
+	if slices.Contains(list, "ALL PRIVILEGES") && slices.Contains(list, "GRANT OPTION") {
+		return []db.Statement{{Text: before + "ALL PRIVILEGES" + after}, {Text: before + "GRANT OPTION" + after}}
+	}
+	return []db.Statement{{Text: before + privs + after}}
 }
 
 var _ db.UserAdmin = (*session)(nil)

@@ -158,7 +158,8 @@ type killConn struct {
 	id, on string
 	direct bool      // no proxy shares the connection, see greeting
 	since  time.Time // when the statement was sent
-	inTx   bool      // a transaction is open: what is not committed is rolled back with the connection
+	inTx   bool      // manydb began a transaction: what is not committed is rolled back with the connection
+	typed  db.TxTrack
 	side   driver.Connector
 	dead   bool // killed: never give it back to the pool. database/sql uses a connection from one goroutine at a time.
 }
@@ -205,10 +206,9 @@ func (c *killConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, 
 // outcome ends q on the server when it was cancelled. A write that commits itself and could not be stopped may be saved,
 // and its error says so.
 func (c *killConn) outcome(ctx context.Context, q string, err error) error {
-	if v := db.TxVerb("mysql", q); v != 0 && err == nil {
-		c.inTx = v > 0
-	}
-	if err != nil && c.stop(ctx, q) && !c.inTx && !db.IsReadOnly("mysql", q) {
+	kept := (c.inTx || c.typed.Open || c.typed.Manual) && !db.CommitsItself("mysql", q) // a COMMIT decides, or decided against it
+	c.typed.Ran("mysql", q, err == nil, ranDDL(err))
+	if err != nil && c.stop(ctx, q) && !kept && !db.IsReadOnly("mysql", q) {
 		return db.Unconfirmed(err)
 	}
 	return err
@@ -236,26 +236,30 @@ func (c *killConn) stop(ctx context.Context, q string) (late bool) {
 		return true
 	}
 	// a proxy may have sent the statement elsewhere, and the id is then of a connection that does something else
-	row, err := scalar(kctx, s, "SELECT CONCAT(user = SUBSTRING_INDEX(USER(), '@', 1), ' ', time, ' ', info) FROM information_schema.processlist WHERE id = "+c.id)
-	if err != nil || !c.ours(row, q) {
+	row, err := scalar(kctx, s, "SELECT CONCAT(user = SUBSTRING_INDEX(USER(), '@', 1), ' ', time, ' ', REPLACE(IFNULL(state, ''), ' ', '_'), ' ', info) FROM information_schema.processlist WHERE id = "+c.id)
+	at, ours := c.ours(row, q)
+	if err != nil || !ours {
 		return true // it had just ended, or goes on
 	}
 	s.ExecContext(kctx, "KILL "+c.id, nil)
 	state, err := scalar(kctx, s, "SELECT state FROM information_schema.processlist WHERE id = "+c.id)
-	return err == nil && strings.Contains(strings.ToLower(state), "commit")
+	return committing(at) || err == nil && committing(state) // before too: a commit that has ended since leaves no row
 }
 
-// ours reports whether row, "is it our account, seconds, statement" of the connection's id, is the statement q. A shared
+func committing(state string) bool { return strings.Contains(strings.ToLower(state), "commit") }
+
+// ours reports whether row, "is it our account, seconds, state, statement" of the connection's id, is the statement q. A shared
 // connection has to show the text of q. Inside a procedure, a function or a trigger the server names the statement there,
 // so for those it takes a connection that is ours alone, under our account, at work no longer than we have waited.
-func (c *killConn) ours(row, q string) bool {
+func (c *killConn) ours(row, q string) (state string, ok bool) {
 	mine, rest, _ := strings.Cut(row, " ")
-	secs, info, _ := strings.Cut(rest, " ")
+	secs, rest, _ := strings.Cut(rest, " ")
+	state, info, _ := strings.Cut(rest, " ")
 	if runs(info, q) {
-		return true
+		return state, true
 	}
 	n, err := strconv.ParseFloat(secs, 64)
-	return c.direct && mine == "1" && info != "" && err == nil && n <= time.Since(c.since).Seconds()+1
+	return state, c.direct && mine == "1" && info != "" && err == nil && n <= time.Since(c.since).Seconds()+1
 }
 
 // runs reports whether info, what the server says a connection is doing, is the statement q: its start, up to the first

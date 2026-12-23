@@ -93,6 +93,12 @@ func (s script) Close() error {
 
 type pinned struct{ *session }
 
+func (s pinned) InTx() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tx.Open
+}
+
 // UseDatabase runs USE on the one connection; reopening the pool would drop the pinned state.
 func (s pinned) UseDatabase(ctx context.Context, name string) error {
 	if _, err := s.query(ctx, "USE `"+strings.ReplaceAll(name, "`", "``")+"`", nil, 0); err != nil {

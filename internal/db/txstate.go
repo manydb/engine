@@ -220,18 +220,69 @@ func CopyFromStdin(stmt string) bool {
 // ErrCopyFromStdin is the answer to it.
 var ErrCopyFromStdin = errors.New("COPY … FROM stdin waits for data that cannot be sent this way: write the dump with pg_dump --inserts, use Restore with psql, or import the rows from a file")
 
+// CommitsItself reports a MySQL statement that commits the open transaction before it runs, which cannot be taken back.
+// shortcut: a CALL whose procedure does so is not seen.
+func CommitsItself(dialect, stmt string) bool {
+	if base, _ := cutLexer(dialect); base != "mysql" {
+		return false
+	}
+	w := upper(scanN(dialect, stmt, 5))
+	if len(w) < 2 {
+		return false
+	}
+	switch w[0] {
+	case "ALTER", "RENAME", "TRUNCATE", "GRANT", "REVOKE", "LOCK", "FLUSH", "RESET", "CHANGE", "STOP", "INSTALL", "UNINSTALL", "CACHE", "IMPORT":
+		return true
+	case "CREATE", "DROP": // a temporary table leaves the transaction open
+		return !slices.Contains(w, "TEMPORARY") && w[1] != "PREPARE"
+	case "ANALYZE", "CHECK", "OPTIMIZE", "REPAIR":
+		return slices.Contains(w[:min(len(w), 3)], "TABLE") || w[len(w)-1] == "TABLES"
+	case "START":
+		return w[1] != "TRANSACTION"
+	case "SET":
+		return w[1] == "PASSWORD"
+	case "LOAD":
+		return w[1] == "INDEX"
+	}
+	return false
+}
+
+// TxTrack follows the transaction of a connection by the statements that ran on it, for drivers that cannot ask.
+type TxTrack struct {
+	Open   bool
+	Manual bool // SET autocommit = 0: each statement joins a transaction that only COMMIT ends
+}
+
+// Ran notes a statement: ok when it succeeded, began when the server at least started on it.
+func (t *TxTrack) Ran(dialect, stmt string, ok, began bool) {
+	set := false
+	if w := upper(scanN(dialect, stmt, 1)); len(w) > 0 {
+		set = w[0] == "SET"
+	}
+	switch v := TxVerb(dialect, stmt); {
+	case CommitsItself(dialect, stmt):
+		if began {
+			t.Open = false
+		}
+	case !ok:
+	case v != 0:
+		t.Open = v > 0
+		if set {
+			t.Manual = v > 0
+		}
+	case t.Manual && !set:
+		t.Open = true
+	}
+}
+
 // TxAfter is whether a transaction is open after stmts ran, starting from open (a client-side guess for drivers
 // that are not TxReporters).
 func TxAfter(dialect string, open bool, stmts []string) bool {
+	t := TxTrack{Open: open}
 	for _, s := range stmts {
-		switch TxVerb(dialect, s) {
-		case 1:
-			open = true
-		case -1:
-			open = false
-		}
+		t.Ran(dialect, s, true, true)
 	}
-	return open
+	return t.Open
 }
 
 // InTx is whether sess holds an open transaction: the server's answer when sess can give one, else guess.

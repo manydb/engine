@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -423,6 +425,20 @@ func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
 	for _, want := range []string{"statement 3 (ALTER TABLE t ADD c int)", "boom", "2 of 4 statements were already applied", "MySQL cannot roll back DDL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing %q", err, want)
+		}
+	}
+}
+
+func TestDDLFailureWithoutAnAnswer(t *testing.T) {
+	for _, c := range []struct {
+		err     error
+		unknown bool
+	}{{&gomysql.MySQLError{Number: 1146, Message: "no table"}, false}, {gomysql.ErrInvalidConn, true}, {context.DeadlineExceeded, true}, {&gomysql.MySQLError{Number: 1053, Message: "shutdown"}, true}} {
+		for _, i := range []int{0, 1} {
+			err := ddlFailure("MySQL", i, 2, "ALTER TABLE t ADD c int", c.err)
+			if db.OutcomeUnknown(err) != c.unknown || strings.Contains(err.Error(), "nothing was changed") != (i == 0 && !c.unknown) || !errors.Is(err, c.err) {
+				t.Errorf("statement %d: %v", i+1, err)
+			}
 		}
 	}
 }

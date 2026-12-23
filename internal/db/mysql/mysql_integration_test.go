@@ -411,6 +411,71 @@ func TestIntegrationCancel(t *testing.T) {
 	}
 }
 
+// A pinned tab knows whether a transaction is open after DDL, also one that failed, and without autocommit.
+func TestIntegrationDDLEndsTheTransaction(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+q(name)+" (id INT PRIMARY KEY)")
+	for i, c := range []struct {
+		stmts []string
+		open  bool
+	}{
+		{[]string{"BEGIN", "INSERT"}, true},
+		{[]string{"BEGIN", "INSERT", "ALTER TABLE " + q(name) + " COMMENT 'x'"}, false},
+		{[]string{"BEGIN", "INSERT", "ALTER TABLE " + q(name+"_gone") + " COMMENT 'x'"}, false},
+		{[]string{"BEGIN", "INSERT", "ALTER TABEL x"}, true},
+		{[]string{"BEGIN", "INSERT", "CREATE TEMPORARY TABLE " + q(name+"_tmp") + " (a INT)"}, true},
+		{[]string{"SET autocommit = 0", "ALTER TABLE " + q(name) + " COMMENT 'y'", "INSERT"}, true},
+		{[]string{"SET autocommit = 0", "INSERT", "ALTER TABLE " + q(name) + " COMMENT 'z'"}, false},
+	} {
+		p, err := s.Pin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range c.stmts {
+			if st == "INSERT" {
+				st = fmt.Sprintf("INSERT INTO %s VALUES (%d)", q(name), i)
+			}
+			p.Exec(ctx, st, 0)
+		}
+		if got := p.(db.TxReporter).InTx(); got != c.open {
+			t.Errorf("%q: open %v", c.stmts, got)
+		}
+		p.Close() // rolls back what is open
+		if r := exec(t, s, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = %d", q(name), i)); r.Rows[0][0] == int64(1) == c.open {
+			t.Errorf("%q: saved %v", c.stmts, r.Rows[0][0])
+		}
+	}
+}
+
+// The rights that SHOW GRANTS lists as ALL ... WITH GRANT OPTION go in one change and come back in one.
+func TestIntegrationAllWithGrantOption(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	who := db.User{Name: "manydb_it_all", Host: "%"}
+	exec(t, s, "DROP USER IF EXISTS manydb_it_all")
+	exec(t, s, "CREATE USER manydb_it_all")
+	defer exec(t, s, "DROP USER manydb_it_all")
+	g := db.Grant{Object: "manydb_it_all.*", Privs: []string{"ALL", "GRANT OPTION"}}
+	for _, kind := range []string{"grant", "revoke"} {
+		stmts, err := s.PlanUser(db.UserChange{Kind: kind, User: who, Grant: g})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(ctx, stmts); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		us, err := s.Users(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range us {
+			if u.Name == who.Name && (len(u.Grants) == 1 && slices.Equal(u.Grants[0].Privs, g.Privs)) != (kind == "grant") {
+				t.Errorf("after %s: %+v", kind, u.Grants)
+			}
+		}
+	}
+}
+
 func TestIntegrationProcesses(t *testing.T) {
 	s := open(t)
 	ps, err := s.Processes(context.Background())
