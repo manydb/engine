@@ -301,7 +301,7 @@ func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 
 // StreamRows forwards db.RowStreamer. Every session claims it, because db.ErrNoStream is a valid answer.
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
-	if err := s.refuseFilter(ctx, q); err != nil {
+	if err := s.refuseRows(ctx, q); err != nil {
 		return err
 	}
 	return db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {

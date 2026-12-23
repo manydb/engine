@@ -205,11 +205,12 @@ func TestReadOnlyRefusesWhatAViewDoes(t *testing.T) {
 		refused("rows", err)
 		_, err = s.Count(ctx, q, false)
 		refused("count", err)
+		refused("stream", db.StreamRows(ctx, s, q, func(*db.Result) error { return nil })) // the rows of a table tab can come this way too
 	}
 	if len(st.execs) != 0 || len(st.applied) != 0 {
 		t.Fatalf("sent %v %v", st.execs, st.applied)
 	}
-	if es, err := Read(path, "", 0); err != nil || len(es) != 15 || es[0].OK {
+	if es, err := Read(path, "", 0); err != nil || len(es) != 18 || es[0].OK {
 		t.Errorf("refusals are logged as failed: %d %v", len(es), err)
 	}
 	if _, err := s.Exec(ctx, "SELECT * FROM t", 0); err != nil {
