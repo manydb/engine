@@ -600,20 +600,30 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				}
 				dialect := o.sess.Caps().Dialect
 				for _, p := range bs[i].Panels {
-					if p.Kind == "button" || p.Kind == "import" {
+					if board.SkipKind(p.Kind) {
 						continue
 					}
 					if fn := db.SideEffect(dialect, p.Query); fn != "" {
 						return nil, fmt.Errorf("panel %q: %s is not allowed in a read-only query", p.Title, fn)
 					}
 				}
-				runner, done, err := s.readOnlyRunner(ctx, o, conn, dialect)
-				if err != nil {
-					return nil, err
+				if t := s.cfg.General.QueryTimeoutSecs; t > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(t)*time.Second)
+					defer cancel()
 				}
-				defer done()
 				out := []map[string]any{}
-				for _, r := range board.Run(ctx, runner, bs[i], in.Vars, s.cfg.General.RowLimit) {
+				for _, p := range bs[i].Panels {
+					if board.SkipKind(p.Kind) {
+						continue
+					}
+					// a transaction per panel: after an error PostgreSQL refuses everything else in the same one
+					runner, done, err := s.readOnlyRunner(ctx, o, conn, dialect)
+					if err != nil {
+						return nil, err
+					}
+					r := board.RunPanel(ctx, runner, bs[i], p, in.Vars, s.cfg.General.RowLimit)
+					done()
 					m := map[string]any{"title": r.Panel.Title, "kind": r.Panel.Kind}
 					switch {
 					case r.Err != nil:

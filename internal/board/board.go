@@ -188,7 +188,7 @@ func Run(ctx context.Context, sess db.Session, b Board, vals map[string]string, 
 	dialect := sess.Caps().Dialect
 	out := make([]PanelResult, 0, len(b.Panels))
 	for _, p := range b.Panels {
-		if skipKind(p.Kind) { // the UIs handle these
+		if SkipKind(p.Kind) { // the UIs handle these
 			continue
 		}
 		out = append(out, runPanel(ctx, sess, p, known, dialect, limit))
@@ -196,7 +196,8 @@ func Run(ctx context.Context, sess db.Session, b Board, vals map[string]string, 
 	return out
 }
 
-func skipKind(k string) bool {
+// SkipKind is whether panels of kind k have no result of their own: Run leaves them to the UIs.
+func SkipKind(k string) bool {
 	switch k {
 	case "button", "import", "input", "dropdown", "exporter":
 		return true
