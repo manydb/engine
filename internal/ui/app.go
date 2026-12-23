@@ -1176,6 +1176,9 @@ func (a *App) contextHintPairs() []string {
 			if a.context() == keymap.Structure && t.noDesign() {
 				pairs = []string{k("new_query_tab"), "sql"}
 			}
+			if a.context() == keymap.Global {
+				pairs = t.viewKeys()
+			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {
 				pairs = []string{"↵", "send"}
