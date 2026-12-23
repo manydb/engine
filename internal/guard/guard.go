@@ -215,7 +215,9 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 		if dialect == "influxql" {
 			maskRenamed(s.rules, res, schema, table, known)
 		}
-		if !known && dialect != "redis" && dialect != "mongo" {
+		if dialect == "mongo" {
+			maskMongo(s.rules, res, stmt)
+		} else if !known && dialect != "redis" {
 			maskSources(s.rules, res, lexer, stmt)
 		}
 	}
