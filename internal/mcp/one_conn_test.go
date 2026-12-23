@@ -122,3 +122,20 @@ func TestTransactionRefusedWithoutAPin(t *testing.T) {
 		t.Errorf("ran %q", got)
 	}
 }
+
+// The server's read-only mode is a setting of its connection. A function can turn it off, so on a read_only connection
+// no statement gets the connection of the one before.
+func TestReadOnlyConnectionLendsNone(t *testing.T) {
+	for _, approval := range []bool{true, false} {
+		l := &lender{}
+		s := New(config.Config{MCP: config.MCP{ApprovalForUnsafe: approval}, General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake", ReadOnly: true}})
+		s.connect = func(context.Context, config.Connection) (db.Session, func(), error) { return l, func() {}, nil }
+		s.Approver = func(context.Context, Approval) (bool, error) { return true, nil }
+		tok := &config.MCPToken{Name: "f", Scope: "full"}
+		call(t, s, tok, "open_connection", map[string]any{"connection": "c"})
+		out, bad := call(t, s, tok, "execute_query", map[string]any{"connection": "c", "sql": "SELECT mode_off(); SELECT writes()"})
+		if bad || len(l.lent) != 0 || !slices.Contains(l.log(), "SELECT writes()") {
+			t.Errorf("approval %v: %d connections lent, the pool ran %v: %s", approval, len(l.lent), l.log(), out)
+		}
+	}
+}
