@@ -4,6 +4,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ func (w *Workspace) importAction() tea.Cmd {
 func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	if w.caps.NoEdit {
 		return w.cannot("import rows")
+	}
+	if w.conn.ReadOnly {
+		return w.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
 	csv := func(v map[string]string) bool { return v["source"] == "csv" }
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }

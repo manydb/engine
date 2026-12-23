@@ -98,7 +98,7 @@ type tableTab struct {
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
 	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Dialect}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
-	t.grid.Editable = ref.Kind == db.KindTable && !ws.caps.NoEdit
+	t.grid.Editable = !t.noEdits()
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
 	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
@@ -586,7 +586,7 @@ func (t *tableTab) fill(res *db.Result) {
 	// Rows are identified by their primary key: with a key column hidden (or, for a table
 	// without a key, any column hidden) an edit could hit other rows, so the grid turns read-only.
 	// Until the column metadata has arrived the key is unknown, so the grid starts read-only.
-	t.grid.Editable = !t.ws.caps.NoEdit && t.ref.Kind == db.KindTable && t.cols != nil && t.keyVisible(res.Columns)
+	t.grid.Editable = !t.noEdits() && t.cols != nil && t.keyVisible(res.Columns)
 	if t.toTop {
 		t.grid.ToTop()
 		t.toTop = false
@@ -620,7 +620,7 @@ func (t *tableTab) applyCols() {
 			}
 		}
 	}
-	t.grid.Editable = !t.ws.caps.NoEdit && !t.loading && t.ref.Kind == db.KindTable && t.keyVisible(t.resCols)
+	t.grid.Editable = !t.loading && !t.noEdits() && t.keyVisible(t.resCols)
 }
 
 // keyVisible says whether the loaded columns still identify rows safely.
@@ -778,6 +778,9 @@ func (t *tableTab) readOnly() error {
 				key = append(key, c.Name)
 			}
 		}
+	}
+	if t.ws.conn.ReadOnly {
+		return errors.New(db.ReadOnlyRefusal)
 	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
@@ -1475,10 +1478,12 @@ func (t *tableTab) Hint(th Theme) string {
 	switch {
 	case t.view == viewData && t.showFilters && t.fb.focus:
 		return th.chips("↵", "apply", "Tab", "field", "Space", "pick", "M-n", "add", "Esc", "hide")
-	case t.view == viewData && t.ref.Kind != db.KindTable: // a view is read-only: nothing to edit or commit (T-P3-14)
+	case t.view == viewData && t.noEdits(): // nothing to edit or commit (T-P3-14)
 		return th.chips("↵", "quick look", "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
 	case t.view == viewData:
 		return th.chips("↵", "edit", "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
+	case (t.view == viewStructure || t.view == viewIndex) && t.noDesign():
+		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
 		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
 	case t.view == viewTree:
