@@ -178,7 +178,7 @@ type onceConnector struct {
 
 func (o *onceConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if o.n.Add(1) > 1 {
-		return nil, errors.New("the pinned connection was lost (its transaction is gone); close and pin again")
+		return nil, db.ErrPinGone
 	}
 	return o.Connector.Connect(ctx)
 }
@@ -494,6 +494,11 @@ func isDDL(text string) bool {
 
 var errReadOnly = errors.New("connection is read_only")
 
+// Atomic is db.AtomicSession: a batch with DDL runs without a transaction (applyDDL).
+func (s *session) Atomic(stmts []db.Statement) bool {
+	return !slices.ContainsFunc(stmts, func(st db.Statement) bool { return isDDL(st.Text) })
+}
+
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.conn.ReadOnly {
 		for _, st := range stmts {
@@ -596,6 +601,12 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
+// dropsSeveral: such a statement can fail after a part of it is done (MariaDB, MySQL before 8.0).
+func dropsSeveral(text string) bool {
+	f := strings.Fields(strings.ToUpper(text))
+	return len(f) > 1 && f[0] == "DROP" && (f[1] == "DATABASE" || f[1] == "SCHEMA" || strings.Contains(text, ","))
+}
+
 // ddlFailure names the failed statement and says that the ones before it are committed for good. A statement the server
 // gave no answer to may still be finished there.
 func ddlFailure(engine string, i, n int, shown string, err error) error {
@@ -604,7 +615,10 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 		if !known {
 			return db.Unconfirmed(fmt.Errorf("statement 1 (%s): %w", shown, err))
 		}
-		return fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err)
+		if dropsSeveral(shown) {
+			return fmt.Errorf("statement 1 (%s): %w", shown, err)
+		}
+		return db.NothingSaved(fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err))
 	}
 	err = fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
 		i+1, shown, err, i, n, engine)
@@ -677,10 +691,28 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	res, err := s.run(ctx, q, args, limit)
 	if s.pinned {
 		s.mu.Lock()
-		s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		if !s.gone() {
+			s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		}
 		s.mu.Unlock()
+		err = s.lost(err, q)
 	}
 	return res, err
+}
+
+// gone: the pool of a pinned session has no connection any more, and opens no second one (onceConnector).
+func (s *session) gone() bool { return s.pool.Stats().OpenConnections == 0 }
+
+// lost ends the transaction of a pinned session whose connection broke, and completes err with that. stmt is what it broke on.
+func (s *session) lost(err error, stmt string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.gone() {
+		return err
+	}
+	open := s.tx.Open && !db.CommitsItself("mysql", stmt) // such a one may have saved the transaction first
+	s.tx = db.TxTrack{}
+	return db.PinLost(err, open)
 }
 
 // ranDDL: a statement that commits by itself does so before it is looked at, so also when it then fails, but not when
@@ -710,6 +742,9 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	qctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errEnough)
 	rows, err := c.QueryContext(qctx, q, args...)
+	if errors.Is(err, driver.ErrBadConn) { // found broken before anything was sent: also a COMMIT did not happen
+		return nil, fmt.Errorf("query: %w", err)
+	}
 	if err != nil {
 		return nil, db.StatementError("mysql", q, fmt.Errorf("query: %w", err), answered)
 	}
@@ -731,7 +766,7 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
 	if err == nil && !db.IsReadOnly(s.Caps().Lexer(), q) {
-		if err := sqlbase.Drain(rows); err != nil {
+		if err := sqlbase.ReadMore(rows, res, limit, normalize); err != nil {
 			return nil, fmt.Errorf("query: %w", err)
 		}
 		return res, nil

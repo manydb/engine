@@ -71,7 +71,7 @@ func TestFlowSplitFileTabKeepsFile(t *testing.T) {
 		t.Fatal("an empty new pane does not make the file dirty")
 	}
 	h.typeText("select 2;")
-	h.pump(q.writeBack(func(err error) tea.Cmd {
+	h.pump(q.writeBack(false, func(err error) tea.Cmd {
 		if err != nil {
 			t.Error(err)
 		}

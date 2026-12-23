@@ -34,9 +34,7 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 		switch {
 		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= n || strings.IndexByte(" \t\r\n", sql[i+2]) >= 0), // MySQL reads 5--3 as 5 - -3
 			c == '#' && (my || dialect == "clickhouse" || dialect == "bigquery"):
-			for i < n && sql[i] != '\n' {
-				i++
-			}
+			i = lineEnd(sql, i, rulesFor(dialect))
 		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
 			if j := strings.Index(sql[i+2:], "*/"); j >= 0 {
 				i += j + 4
