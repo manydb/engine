@@ -270,6 +270,10 @@ func TestStoreTools(t *testing.T) {
 	if out, bad := call(t, s, ro, "get_saved_query", map[string]any{"name": q.Path}); bad || !strings.Contains(out, "select 1") {
 		t.Errorf("get: %s", out)
 	}
+	// a name that is not there: say so, without the folder the queries are kept in
+	if out, bad := call(t, s, ro, "get_saved_query", map[string]any{"name": "nope.sql"}); !bad || !strings.Contains(out, `"nope.sql"`) || !strings.Contains(out, "no such file") || strings.Contains(out, s.Queries.Root) {
+		t.Errorf("missing: %s", out)
+	}
 	s.Hist.Append("c", store.HistoryEntry{ID: "1", SQL: "select 2"})
 	if out, bad := call(t, s, ro, "list_history", map[string]any{"connection": "c", "limit": 5}); !bad {
 		t.Errorf("history must be withheld from a read-only token: %s", out)

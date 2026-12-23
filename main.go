@@ -100,11 +100,13 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	// a value flag counts as given even when its value is empty: `--completion "$shell"` with shell unset must fail, not start the terminal UI
+	completionSet, mcpConfigSet, themeInstSet, notebookSet, alertSecretSet := flagGiven(flag.CommandLine, "completion"), flagGiven(flag.CommandLine, "mcp-config"), flagGiven(flag.CommandLine, "theme-install"), flagGiven(flag.CommandLine, "notebook"), flagGiven(flag.CommandLine, "set-alert-secret")
 	if err := checkModes(map[string]bool{
 		"frontend": *frontend, "mcp": *mcpStdio, "keys": *keys, "theme": *theme, "man": *man,
-		"completion": *completion != "", "mcp-config": *mcpConfig != "", "list-connections": *listConns, "version": *version,
-		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": *alertSecret != "",
-		"theme-install": *themeInst != "", "theme-update": *themeUpd, "audit": *auditF, "notebook": *notebookF != "",
+		"completion": completionSet, "mcp-config": mcpConfigSet, "list-connections": *listConns, "version": *version,
+		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": alertSecretSet,
+		"theme-install": themeInstSet, "theme-update": *themeUpd, "audit": *auditF, "notebook": notebookSet,
 	}, flag.NArg()); err != nil {
 		return err
 	}
@@ -130,13 +132,13 @@ func run() error {
 		return nil
 	case *setPass:
 		return setPasscode(os.Stdout)
-	case *alertSecret != "":
+	case alertSecretSet:
 		return setAlertSecret(os.Stdout, os.Stdin, *cfgPath, *alertSecret)
-	case *themeInst != "":
+	case themeInstSet:
 		return themeInstall(os.Stdout, *themeInst)
 	case *themeUpd:
 		return themeUpdate(os.Stdout)
-	case *mcpConfig != "":
+	case mcpConfigSet:
 		exe, err := os.Executable()
 		if err != nil {
 			return err
@@ -156,7 +158,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "# put this in", file) // stderr: stdout stays a valid file body
 		fmt.Print(snippet)
 		return nil
-	case *completion != "":
+	case completionSet:
 		s, err := completionScript(*completion, flag.CommandLine)
 		if err != nil {
 			return err
@@ -227,7 +229,7 @@ func run() error {
 		}
 		return nil
 	}
-	if *notebookF != "" {
+	if notebookSet {
 		return runNotebook(cfg, conns, *notebookF, *notebookConn, *notebookOut)
 	}
 	data := config.DataDir()
@@ -342,10 +344,11 @@ func mcpSnippet(client, exe string, extra ...string) (snippet, file string, err 
 	return "", "", fmt.Errorf("unknown MCP client %q (claude-code | codex | cursor | vscode)", client)
 }
 
-// flagChoices and flagFiles say what a flag's value completes to; every other value-taking flag completes to nothing.
+// flagChoices, flagFiles and flagConns say what a flag's value completes to; every other value-taking flag completes to nothing.
 var (
 	flagChoices = map[string]string{"mcp-config": "claude-code codex cursor vscode", "completion": "bash zsh fish"}
-	flagFiles   = map[string]bool{"config": true, "ssh-log": true}
+	flagFiles   = map[string]bool{"config": true, "ssh-log": true, "notebook": true, "notebook-out": true}
+	flagConns   = map[string]bool{"notebook-connection": true}
 )
 
 // completionScript completes the flags of fs, and connection names via `manydb -list-connections`.
@@ -360,20 +363,30 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 	}
 	switch shell {
 	case "bash":
-		fmt.Fprintf(&b, "_manydb() {\n  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}\n  case ${prev#-} in\n")
-		for _, n := range names {
+		const conns = `while IFS= read -r n; do [[ $n == "$cur"* ]] && COMPREPLY+=("$n"); done < <(manydb -list-connections 2>/dev/null)`
+		fmt.Fprintf(&b, "_manydb() {\n  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} n\n  case ${prev#-} in\n")
+		var plain []string // flags whose value is free text: nothing to offer, and certainly not a connection name
+		fs.VisitAll(func(f *flag.Flag) {
+			n := f.Name
 			switch {
 			case flagChoices[n] != "":
 				fmt.Fprintf(&b, "    %[1]s|-%[1]s) COMPREPLY=($(compgen -W %q -- \"$cur\")); return;;\n", n, flagChoices[n])
 			case flagFiles[n]:
 				fmt.Fprintf(&b, "    %[1]s|-%[1]s) COMPREPLY=($(compgen -f -- \"$cur\")); return;;\n", n)
+			case flagConns[n]:
+				fmt.Fprintf(&b, "    %[1]s|-%[1]s) %[2]s; return;;\n", n, conns)
+			case !isBool(f):
+				plain = append(plain, n+"|-"+n)
 			}
+		})
+		if len(plain) > 0 {
+			fmt.Fprintf(&b, "    %s) return;;\n", strings.Join(plain, "|"))
 		}
 		var dashed []string
 		for _, n := range names {
 			dashed = append(dashed, "--"+n)
 		}
-		fmt.Fprintf(&b, "  esac\n  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W %q -- \"$cur\"))\n  else local n; while IFS= read -r n; do [[ $n == \"$cur\"* ]] && COMPREPLY+=(\"$n\"); done < <(manydb -list-connections 2>/dev/null); fi\n}\ncomplete -F _manydb manydb\n", strings.Join(dashed, " "))
+		fmt.Fprintf(&b, "  esac\n  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W %q -- \"$cur\"))\n  else %s; fi\n}\ncomplete -F _manydb manydb\n", strings.Join(dashed, " "), conns)
 	case "zsh":
 		esc := strings.NewReplacer("'", `'\''`, "[", `\[`, "]", `\]`, ":", `\:`)
 		b.WriteString("#compdef manydb\n_manydb() {\n  local -a conns\n  _arguments \\\n")
@@ -384,10 +397,13 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 				val = ":value:(" + flagChoices[f.Name] + ")"
 			case flagFiles[f.Name]:
 				val = ":file:_files"
+			case flagConns[f.Name]:
+				val = ":connection:->conn"
 			case !isBool(f):
 				val = ":value:"
 			}
-			fmt.Fprintf(&b, "    '--%s[%s]%s' \\\n", f.Name, esc.Replace(f.Usage), val)
+			_, usage := flag.UnquoteUsage(f) // without the backquotes that name the value in -help
+			fmt.Fprintf(&b, "    '--%s[%s]%s' \\\n", f.Name, esc.Replace(usage), val)
 		})
 		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n_manydb \"$@\"\n")
 	case "fish":
@@ -400,10 +416,13 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 				opt = fmt.Sprintf(" -x -a '%s'", flagChoices[f.Name])
 			case flagFiles[f.Name]:
 				opt = " -r -F"
+			case flagConns[f.Name]:
+				opt = " -x -a '(manydb -list-connections 2>/dev/null)'"
 			case !isBool(f):
 				opt = " -x"
 			}
-			fmt.Fprintf(&b, "complete -c manydb -l %s%s -d '%s'\n", f.Name, opt, esc.Replace(f.Usage))
+			_, usage := flag.UnquoteUsage(f)
+			fmt.Fprintf(&b, "complete -c manydb -l %s%s -d '%s'\n", f.Name, opt, esc.Replace(usage))
 		})
 		b.WriteString("complete -c manydb -n __fish_is_first_arg -a '(manydb -list-connections 2>/dev/null)'\n")
 	default:
@@ -438,9 +457,12 @@ func pick(d *ui.Deps, arg string) (config.Connection, error) {
 }
 
 // configGiven reports whether --config was passed explicitly.
-func configGiven(fs *flag.FlagSet) bool {
+func configGiven(fs *flag.FlagSet) bool { return flagGiven(fs, "config") }
+
+// flagGiven reports whether the flag was on the command line, whatever its value.
+func flagGiven(fs *flag.FlagSet, name string) bool {
 	given := false
-	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "config" })
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
 	return given
 }
 

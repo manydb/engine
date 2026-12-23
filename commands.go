@@ -436,6 +436,9 @@ func printAudit(w io.Writer, sec config.Security, filter string, last int) error
 // runNotebook is -notebook: it opens the named connection the way the front ends do (masks, the audit log and
 // read_only included), runs the file as a notebook and writes the report next to it or to out.
 func runNotebook(cfg config.Config, conns []config.Connection, file, connName, out string) error {
+	if file == "" {
+		return errors.New("-notebook needs the SQL file to run")
+	}
 	text, err := os.ReadFile(file)
 	if err != nil {
 		return err
