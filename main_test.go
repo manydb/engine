@@ -5,6 +5,7 @@ import (
 	"flag"
 	"manydb/internal/config"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -99,6 +100,24 @@ func TestManListsEveryFlag(t *testing.T) {
 		entry := `(?m)^\.B \\-` + regexp.QuoteMeta(strings.ReplaceAll(f[1], "-", `\-`)) + `( |$)`
 		if !regexp.MustCompile(entry).MatchString(manPage) {
 			t.Errorf("man/manydb.1 has no entry for -%s", f[1])
+		}
+	}
+}
+
+// Every section of config.toml is named in the man page.
+func TestManListsEverySection(t *testing.T) {
+	c := reflect.TypeOf(config.Config{})
+	for i := 0; i < c.NumField(); i++ {
+		name := c.Field(i).Tag.Get("toml")
+		if name == "-" {
+			continue
+		}
+		want := "[" + name + "]"
+		if c.Field(i).Type.Kind() == reflect.Slice {
+			want = "[" + want + "]"
+		}
+		if !strings.Contains(manPage, want) {
+			t.Errorf("man/manydb.1 does not name %s", want)
 		}
 	}
 }
