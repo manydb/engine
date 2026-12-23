@@ -919,9 +919,12 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 }
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
-	for _, st := range stmts {
+	for i, st := range stmts {
 		if _, err := s.Exec(ctx, st.Text, 0); err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), err)
+			if len(stmts) == 1 {
+				return fmt.Errorf("%s: %w", st.Shown(), err)
+			}
+			return fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not sent: MongoDB commits are not atomic)", i+1, len(stmts), st.Shown(), err, i)
 		}
 	}
 	return nil
