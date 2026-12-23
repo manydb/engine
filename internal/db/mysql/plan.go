@@ -262,7 +262,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err := db.CheckNames("mysql", db.NewNames(old, new)...); err != nil {
 		return nil, err
 	}
-	out, err := planTable(old, new)
+	out, err := planTable(old, new, renamesIndexes(s.info))
 	if err == nil && old != nil && len(out) > 0 {
 		l, err := lostWithColumns(old, new, s.maria)
 		if err != nil {
@@ -344,7 +344,15 @@ func primaryKey(t *db.TableDef) []string {
 	return pk
 }
 
-func planTable(old, new *db.TableDef) ([]db.Statement, error) {
+// renamesIndexes: MariaDB knows RENAME INDEX from 10.5.2 on, every MySQL since 5.7. info is session.info.
+func renamesIndexes(info string) bool {
+	v, maria := strings.CutPrefix(info, "MariaDB ")
+	var a, b, c int
+	n, _ := fmt.Sscanf(v, "%d.%d.%d", &a, &b, &c)
+	return !maria || n < 2 || a > 10 || a == 10 && (b > 5 || b == 5 && c >= 2)
+}
+
+func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 	if new == nil || new.Name == "" {
 		return nil, errors.New("table needs a name")
 	}
@@ -398,7 +406,10 @@ func planTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	oldIx := map[string]db.Index{}
-	ixNow, moved := db.RenamedIndexes(old, new, sameIndex), map[string]bool{}
+	ixNow, moved := map[string]string{}, map[string]bool{}
+	if renameIx {
+		ixNow = db.RenamedIndexes(old, new, sameIndex)
+	}
 	for _, ix := range old.Indexes {
 		if ix.Primary {
 			continue

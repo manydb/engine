@@ -159,6 +159,9 @@ type TableDef struct {
 	PrimaryKey  []string
 	Indexes     []Index
 	ForeignKeys []ForeignKey
+	// Exact: as the new side of PlanTable, an index or a key without Options has none. A form does not know them and leaves
+	// them empty, which keeps what is there.
+	Exact bool `json:"-"`
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
