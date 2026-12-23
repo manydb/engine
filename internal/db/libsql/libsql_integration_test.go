@@ -78,6 +78,10 @@ func TestRealServer(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(r.Rows, want) {
 		t.Errorf("%#v %v", r, err)
 	}
+	bytes := db.FilterSet{Filters: []db.Filter{{Column: "b", Op: "=", Value: `\x00ff`, Enabled: true}}}
+	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: bytes}); err != nil || len(r.Rows) != 1 || r.Rows[0][0] != int64(1) {
+		t.Errorf("a blob by the text its cell shows: %+v %v", r, err)
+	}
 	key := []db.KeyVal{{Col: "id", Val: int64(1)}}
 	err = apply(db.Change{Kind: db.Update, ObjRef: ref, Key: key, Set: []db.KeyVal{{Col: "s", Val: "lost"}}}, db.Change{Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: "2"}}})
 	if err == nil || !strings.Contains(err.Error(), "UNIQUE") {

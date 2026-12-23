@@ -843,15 +843,29 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
+	var types []string
 	for _, c := range cols {
 		if searchable(c.Type) {
 			names = append(names, c.Name)
 		}
+		types = append(types, c.Name, c.Type)
 	}
 	s.mu.Lock()
-	s.cols[key] = names
+	s.cols[key], s.cols["types\x00"+key] = names, types
 	s.mu.Unlock()
 	return names, nil
+}
+
+// filterDialect is the dialect that knows the column types of ref, once colNames has read them for the filters.
+func (s *session) filterDialect(ref db.ObjRef) db.Dialect {
+	s.mu.RLock()
+	types := s.cols["types\x00"+ref.Schema+"."+ref.Name]
+	s.mu.RUnlock()
+	cols := make([]db.Column, len(types)/2)
+	for i := range cols {
+		cols[i] = db.Column{Name: types[2*i], Type: types[2*i+1]}
+	}
+	return db.MySQL.WithColumns(cols)
 }
 
 // pkey returns the primary key columns in key order, or those of a unique index without NULLs (cached with the filter
@@ -902,7 +916,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
 	edit, fixed := s.order(ctx, &q)
-	text, args, err := db.BuildSelect(db.MySQL, q, cols)
+	text, args, err := db.BuildSelect(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -939,7 +953,7 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{}, err
 		}
 	}
-	text, args, err := db.BuildCount(db.MySQL, q, cols)
+	text, args, err := db.BuildCount(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
