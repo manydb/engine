@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -56,9 +57,10 @@ type App struct {
 	toast     string
 	toastErr  bool
 	toastSeq  int
-	trouble   string // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
-	spin      int    // current spinner frame
-	spinning  bool   // a spinner tick is in flight
+	atWork    atomic.Int64 // statements and jobs on their way (see working)
+	trouble   string       // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
+	spin      int          // current spinner frame
+	spinning  bool         // a spinner tick is in flight
 	nextID    int
 	quit      bool
 	deferred  []wsMsg // async results held back while a dialog is open
@@ -572,16 +574,6 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.th = NewTheme(a.d.Cfg.Theme)
 		}
 		return a, nil
-	case tea.InterruptMsg, tea.QuitMsg: // Ctrl+C as a signal, SIGTERM, SIGHUP: same teardown as quit
-		if a.quit {
-			return a, nil // already torn down: tea.Quit itself arrives here as a QuitMsg
-		}
-		a.saveSession()
-		for _, w := range a.wss {
-			w.close()
-		}
-		a.quit = true
-		return a, tea.Quit
 	case tea.KeyPressMsg:
 		a.term.lastKey = time.Now()
 		return a, a.key(m)
@@ -731,14 +723,33 @@ func (a *App) run(action string) tea.Cmd {
 	return a.welcome.action(action)
 }
 
+// working marks a statement or a job as on its way until the returned function is called.
+func (a *App) working() (done func()) { a.atWork.Add(1); return func() { a.atWork.Add(-1) } }
+
+// settle waits for the statements that quitting cancelled, up to d: a cancel is a message to the server, and one that is
+// not sent leaves an UPDATE running that is saved after manydb has gone. A commit gets the same time to end.
+func (a *App) settle(d time.Duration) {
+	for end := time.Now().Add(d); a.atWork.Load() > 0 && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	}
+}
+
 // quitNow saves the session, closes every workspace and ends the program (no questions asked).
 func (a *App) quitNow() tea.Cmd {
+	a.quit = true
 	a.saveSession()
 	for _, w := range a.wss {
 		w.close()
 	}
-	a.quit = true
 	return tea.Quit
+}
+
+// End is called once the program has stopped, for whatever reason. A signal (kill, a closed terminal window) stops it
+// without a word to Update, so the tabs are remembered and the connections closed here.
+func (a *App) End() {
+	if !a.quit {
+		a.quitNow()
+	}
+	a.settle(3 * time.Second)
 }
 
 func (a *App) confirmQuit() tea.Cmd {
@@ -772,6 +783,12 @@ func (a *App) confirmQuit() tea.Cmd {
 		if w.jobCancel != nil {
 			title = cmp.Or(title, "A background job is still running. Quit anyway?")
 			lines = append(lines, "The export, import, search or backup in "+w.conn.Name+" is stopped; its output may be incomplete.")
+		}
+	}
+	for _, w := range a.wss {
+		if n := w.runs(); n > 0 {
+			title = cmp.Or(title, "A statement is still running. Quit and cancel it?")
+			lines = append(lines, runsLost(n, w.conn.Name))
 		}
 	}
 	for _, w := range a.wss {

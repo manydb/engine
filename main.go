@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
+	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -302,7 +304,14 @@ func run() error {
 			panic(r)
 		}
 	}()
+	// a closed terminal window ends the program like quit does (see End). Not under nohup, which ignores it.
+	if !signal.Ignored(syscall.SIGHUP) {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() { <-hup; prog.Send(tea.QuitMsg{}) }()
+	}
 	_, err = prog.Run()
+	app.End()
 	return err
 }
 
