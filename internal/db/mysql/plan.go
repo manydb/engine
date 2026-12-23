@@ -163,6 +163,7 @@ func columnSQL(c db.Column) (string, error) {
 	if c.Name == "" || strings.TrimSpace(c.Type) == "" {
 		return "", fmt.Errorf("column %q needs a name and a type", c.Name)
 	}
+	c.Extra = renameIn(c.Extra, c.OrigName, c.Name)
 	t := q(c.Name) + " " + c.Type
 	if strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED ALWAYS AS") { // the AS clause goes first; no DEFAULT allowed
 		t += " " + c.Extra
@@ -263,7 +264,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	out, err := planTable(old, new)
 	if err == nil && old != nil && len(out) > 0 {
-		if l := lostWithColumns(old, new); len(l) > 0 {
+		l, err := lostWithColumns(old, new, s.maria)
+		if err != nil {
+			return nil, err
+		}
+		if len(l) > 0 {
 			i := slices.IndexFunc(out, func(st db.Statement) bool { return strings.Contains(st.Text, "DROP COLUMN ") })
 			out[max(i, 0)].Text += db.Remark(strings.Join(l, "; "))
 		}
@@ -278,8 +283,8 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 }
 
 // lostWithColumns says what the server does to the indexes that name a dropped column: it takes the column out of them, so
-// a unique key gets stricter, and one without columns is gone.
-func lostWithColumns(old, new *db.TableDef) []string {
+// a unique key gets stricter, and one without columns is gone. MariaDB refuses the first of these with a misleading message.
+func lostWithColumns(old, new *db.TableDef, maria bool) ([]string, error) {
 	kept, isOld := map[string]bool{}, map[string]bool{}
 	for _, c := range new.Columns {
 		kept[c.OrigName] = true
@@ -307,11 +312,13 @@ func lostWithColumns(old, new *db.TableDef) []string {
 		case len(left) == len(ix.Columns):
 		case len(left) == 0:
 			out = append(out, word+q(ix.Name)+" goes with it")
+		case maria && ix.Unique:
+			return nil, fmt.Errorf("unique key %s names a column you drop: change its columns or drop it too", q(ix.Name))
 		default:
 			out = append(out, word+q(ix.Name)+" is left on ("+strings.Join(left, ", ")+") alone")
 		}
 	}
-	return out
+	return out, nil
 }
 
 // emptyTable is TRUNCATE, which a system-versioned table refuses (error 4137): its rows are deleted

@@ -152,7 +152,10 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if spatial && !s.maria {
+	if s.maria {
+		rows.Close() // a pinned session has one connection
+		s.addMariaExtras(ctx, ref, out, spatial)
+	} else if spatial {
 		s.addSRID(ctx, ref, out)
 	}
 	return out, nil
