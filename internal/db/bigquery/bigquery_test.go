@@ -619,3 +619,10 @@ func TestCredentialLookupOrder(t *testing.T) {
 		t.Error("an explicit file that is missing must be an error, even for an emulator")
 	}
 }
+
+func TestTimestampInExponentForm(t *testing.T) {
+	got, _ := scalar("TIMESTAMP", "1.714979289123456E9").(time.Time)
+	if want := time.Date(2024, 5, 6, 7, 8, 9, 123456000, time.UTC); !got.Equal(want) {
+		t.Errorf("got %v", got.Format(time.RFC3339Nano))
+	}
+}
