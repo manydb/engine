@@ -45,3 +45,40 @@ func TestBinaryFilters(t *testing.T) {
 		t.Errorf("bulk update %+v, %v", st, err)
 	}
 }
+
+// SQLite: a number in a column without a type is compared as a number, and text there as before.
+func TestLooseFilters(t *testing.T) {
+	d, _ := DialectFor("sqlite")
+	d = d.WithColumns([]Column{{Name: "x"}, {Name: "n", Type: "INTEGER"}, {Name: "s", Type: "TEXT"}})
+	for _, c := range []struct {
+		col, op, val, want string
+		args               []any
+	}{
+		{"x", "=", "5", `"x" IN (?, ?)`, []any{"5", int64(5)}},
+		{"x", "<>", "1.5", `"x" NOT IN (?, ?)`, []any{"1.5", 1.5}},
+		{"x", "IN", "a, 5", `"x" IN (?, ?, ?)`, []any{"a", "5", int64(5)}},
+		{"x", ">", "5", `CASE WHEN typeof("x") IN ('integer', 'real') THEN "x" > ? ELSE "x" > ? END`, []any{int64(5), "5"}},
+		{"x", "BETWEEN", "1 AND 5", `CASE WHEN typeof("x") IN ('integer', 'real') THEN "x" BETWEEN ? AND ? ELSE "x" BETWEEN ? AND ? END`, []any{int64(1), int64(5), "1", "5"}},
+		{"x", "BETWEEN", "1 AND b", `"x" BETWEEN ? AND ?`, []any{"1", "b"}},
+		{"x", ">", "a", `"x" > ?`, []any{"a"}},
+		{"x", "=", " 5", `"x" = ?`, []any{" 5"}},
+		{"x", "Contains", "5", `"x" LIKE ? ESCAPE '\'`, []any{"%5%"}},
+		{"n", "=", "5", `"n" = ?`, []any{"5"}},
+		{"n", ">", "5", `"n" > ?`, []any{"5"}},
+		{"s", "IN", "5, 6", `"s" IN (?, ?)`, []any{"5", "6"}},
+		{AnyColumn, "=", "5", `(CAST("x" AS TEXT) = ? OR CAST("n" AS TEXT) = ?)`, []any{"5", "5"}},
+		{AnyColumn, "<", "5", `(CASE WHEN typeof("x") IN ('integer', 'real') THEN "x" < ? ELSE "x" < ? END OR "n" < ?)`, []any{int64(5), "5", "5"}},
+	} {
+		got, args, err := FilterSet{Filters: []Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}.Where(d, []string{"x", "n"}, 1)
+		if err != nil || got != c.want || !reflect.DeepEqual(args, c.args) {
+			t.Errorf("%q %s %s: %s %v %v, want %s %v", c.col, c.op, c.val, got, args, err, c.want, c.args)
+		}
+	}
+	if _, _, err := (FilterSet{Filters: []Filter{{Column: "x", Op: "BETWEEN", Value: "1", Enabled: true}}}).Where(d, nil, 1); err == nil {
+		t.Error("BETWEEN with one value")
+	}
+	w, err := WhereText(d, FilterSet{Filters: []Filter{{Column: "x", Op: ">", Value: "5", Enabled: true}}}, nil)
+	if want := `CASE WHEN typeof("x") IN ('integer', 'real') THEN "x" > 5 ELSE "x" > '5' END`; err != nil || w != want {
+		t.Errorf("shown as %s, %v", w, err)
+	}
+}

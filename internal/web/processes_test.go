@@ -22,6 +22,10 @@ func TestProcessesKillGated(t *testing.T) {
 	if len(e.fake.killed) != 1 {
 		t.Fatal("kill did not run")
 	}
+	e.ok("POST", "/api/sessions/"+id+"/processes/kill", map[string]any{"ID": "8", "Ends": true, "Confirmed": true})
+	if e.fake.killed[1] != "ended 8" {
+		t.Fatalf("killed %v", e.fake.killed)
+	}
 }
 
 // the process list opens its own connection, once, and it is closed with the session

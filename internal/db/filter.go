@@ -93,15 +93,20 @@ func (d Dialect) likeEscape(s string) string {
 // Oracle: a CHAR(5) that holds ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two
 // CHARs are compared without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
 // Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
+// SQLite: text becomes a number only next to a column with a numeric type. A computed column of a view has none, and there
+// every number is less than any text.
 func (d Dialect) WithColumns(cols []Column) Dialect {
 	switch d.Name {
-	case "mysql", "sqlite", "mssql", "oracle":
+	case "mysql", "sqlite", "mssql", "oracle", "duckdb":
 	default:
 		return d
 	}
-	d.padded, d.binary = map[string]string{}, map[string]bool{}
+	d.padded, d.binary, d.loose = map[string]string{}, map[string]bool{}, map[string]bool{}
 	for _, c := range cols {
 		d.binary[c.Name] = binaryType.MatchString(c.Type)
+		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
+			d.loose[c.Name] = true
+		}
 		if d.Name != "oracle" {
 			continue
 		}
@@ -134,16 +139,61 @@ func asBytes(next func(any) string) func(any) string {
 	}
 }
 
-// alsoBytes adds the bytes to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB column,
-// a cell shows both alike, and the two never equal each other.
-func alsoBytes(next func(any) string) func(any) string {
+// stored are the other values that a SQLite cell shows as s: its bytes, or in a loose column the number.
+func stored(s string, loose bool) (v any, ok bool) {
+	if b, ok := shownBytes(s); ok {
+		return b, true
+	}
+	if loose {
+		return shownNumber(s)
+	}
+	return nil, false
+}
+
+// shownNumber is the number that a cell shows as s.
+func shownNumber(s string) (any, bool) {
+	v, _ := EditedValue(s, int64(0), "")
+	_, text := v.(string)
+	return v, !text
+}
+
+// alsoStored adds those values to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB
+// column, a cell shows both alike, and the two never equal each other.
+func alsoStored(loose bool, next func(any) string) func(any) string {
 	return func(v any) string {
 		p := next(v)
-		if b, ok := shownBytes(fmt.Sprint(v)); ok {
-			p += ", " + next(b)
+		if o, ok := stored(fmt.Sprint(v), loose); ok {
+			p += ", " + next(o)
 		}
 		return p
 	}
+}
+
+// looseCondition compares the numbers in a loose column with the value as a number, and everything else with it as text.
+// ok is false when the value is not a number.
+func looseCondition(d Dialect, col string, f Filter, next func(any) string) (cond string, ok bool, err error) {
+	vals := []string{f.Value}
+	if strings.HasSuffix(f.Op, "BETWEEN") {
+		lo, hi, err := SplitBetween(f.Value)
+		if err != nil {
+			return "", false, err
+		}
+		vals = []string{lo, hi}
+	}
+	for _, v := range vals {
+		if _, ok := shownNumber(v); !ok {
+			return "", false, nil
+		}
+	}
+	num, err := oneCondition(d, col, f, func(v any) string {
+		n, _ := shownNumber(fmt.Sprint(v))
+		return next(n)
+	})
+	if err != nil {
+		return "", false, err
+	}
+	text, err := oneCondition(d, col, f, next)
+	return "CASE WHEN typeof(" + col + ") IN ('integer', 'real') THEN " + num + " ELSE " + text + " END", true, err
 }
 
 // asPadded makes next cast text to the type of a padded column. A text longer than any CHAR equals none, and the cast
@@ -258,16 +308,23 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			f := f
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
-				if _, ok := shownBytes(f.Value); ok && f.Op == "=" {
+				if _, ok := stored(f.Value, d.loose[name]); ok && f.Op == "=" {
 					f.Op = "IN"
 				} else if ok && f.Op == "<>" {
 					f.Op = "NOT IN"
 				}
 				if strings.HasSuffix(f.Op, "IN") {
-					next = alsoBytes(next)
+					next = alsoStored(d.loose[name], next)
 				}
-			case bare && d.binary[name] && ComparesValues(f.Op):
-				next = asBytes(next)
+			case bare && ComparesValues(f.Op) && (d.loose[name] || d.binary[name]):
+				if d.loose[name] {
+					if s, ok, err := looseCondition(d, col, f, next); ok || err != nil {
+						return s, err
+					}
+				}
+				if d.binary[name] {
+					next = asBytes(next)
+				}
 			}
 			return oneCondition(d, col, f, next)
 		}

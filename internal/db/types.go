@@ -5,6 +5,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"time"
@@ -116,6 +117,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
+	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	FK           *ForeignKey
 }
 
@@ -417,11 +419,32 @@ type ProcessInfo struct {
 	State   string
 	Elapsed time.Duration
 	Query   string
+	Ends    bool // it runs nothing that Kill could stop, but holds a transaction open: EndProcess ends the session
 }
 
 type ProcessLister interface {
 	Processes(ctx context.Context) ([]ProcessInfo, error)
 	Kill(ctx context.Context, id string) error
+}
+
+// SessionEnder is implemented by a ProcessLister whose Processes can set Ends.
+type SessionEnder interface {
+	EndSession(ctx context.Context, id string) error
+}
+
+// EndsNote is what the UIs add to the question about a process with Ends.
+const EndsNote = "runs nothing: Kill ends the session and rolls its transaction back"
+
+// EndProcess kills a process as the list showed it. The two are kept apart, because the state may have changed since:
+// nobody who was asked about a statement agreed to lose a transaction.
+func EndProcess(ctx context.Context, pl ProcessLister, id string, ends bool) error {
+	if !ends {
+		return pl.Kill(ctx, id)
+	}
+	if e, ok := pl.(SessionEnder); ok {
+		return e.EndSession(ctx, id)
+	}
+	return errors.New("this engine cannot end a session")
 }
 
 // User is a database role (PostgreSQL) or account (MySQL).
