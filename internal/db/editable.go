@@ -247,6 +247,11 @@ func lexSelect(s, dialect string) (toks []sqlTok, ok bool) { return lexQuery(s, 
 
 // lexQuery is lexSelect that can also read [name] as a quoted identifier (SQL Server).
 func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
+	return lexStatements(s, dialect, brackets, false)
+}
+
+// lexStatements is lexQuery that takes several statements when many is set: a ; between them is a token then.
+func lexStatements(s, dialect string, brackets, many bool) (toks []sqlTok, ok bool) {
 	dialect, lex := cutLexer(dialect)
 	if dialect == "mariadb" {
 		dialect = "mysql"
@@ -325,10 +330,14 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 			toks = append(toks, sqlTok{s: name.String(), quoted: true})
 			i++
 		case c == ';':
-			if strings.TrimSpace(strings.TrimLeft(s[i:], "; \t\r\n")) != "" {
+			if strings.TrimSpace(strings.TrimLeft(s[i:], "; \t\r\n")) == "" {
+				return toks, true
+			}
+			if !many {
 				return nil, false
 			}
-			return toks, true
+			toks = append(toks, sqlTok{s: ";"})
+			i++
 		case r.dollar && dollarTag(s, i) != "":
 			tag := dollarTag(s, i)
 			j := strings.Index(s[i+len(tag):], tag)
