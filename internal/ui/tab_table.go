@@ -77,6 +77,9 @@ type tableTab struct {
 	toTop       bool // next load is a different query: put the cursor back on row 1
 	took        time.Duration
 
+	pageSort     string // db.Result.PageSort of the page shown
+	pageSortTold string // the last one the user was told
+
 	// structure / index / ddl views (read-only until stage B)
 	structGrid, idxGrid *Grid
 	ddl                 string
@@ -511,6 +514,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
 		}
+		if t.pageSort != t.pageSortTold && t.pageSort != "" { // once for each column
+			t.pageSortTold = t.pageSort
+			return t.ws.a.say("%s", t.pageSort)
+		}
 	case tableCountMsg:
 		if m.seq == t.seq {
 			t.noCount = m.err != nil
@@ -620,7 +627,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
+	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
@@ -1533,6 +1540,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 		if t.unordered {
 			parts = append(parts, th.Warn.Render("no fixed order"))
+		}
+		if t.pageSort != "" {
+			parts = append(parts, th.Warn.Render("only this page sorted"))
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))
