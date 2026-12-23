@@ -1083,7 +1083,7 @@ type databasesMsg struct {
 }
 
 func (w *Workspace) openDatabase(name string) tea.Cmd {
-	if name != w.sess.CurrentDatabase() && w.busy() {
+	if (w.away != nil || name != w.sess.CurrentDatabase()) && w.busy() {
 		return w.a.say("a query is still running; cancel it before switching database")
 	}
 	if name != w.sess.CurrentDatabase() && w.dirty() {

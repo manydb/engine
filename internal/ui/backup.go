@@ -388,6 +388,10 @@ func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 
 // runBackup runs cmd as the workspace job and streams its output into a backupRunDlg.
 func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func() tea.Cmd) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		w.jobFile = ""
+		return w.a.fail(err)
+	}
 	d := &backupRunDlg{w: w, title: verb + " " + name, running: true, lines: []string{cleanReply("$ " + backup.Display(cmd)), ""}}
 	d.stops = "The tool is stopped. What it restored so far stays in the database."
 	if !restore {

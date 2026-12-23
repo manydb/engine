@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -194,6 +195,7 @@ func TestNothingElseRunsDuringTheTrip(t *testing.T) {
 		"definition": func() tea.Cmd { return w.editDefinition(ref) },
 		"ddl":        func() tea.Cmd { return w.showDDL(ref) },
 		"tables":     func() tea.Cmd { return w.pickExportTables(nil) },
+		"tool":       func() tea.Cmd { return w.runBackup(exec.Command("false"), "Backup", "x", out, false, nil) },
 		"schema":     func() tea.Cmd { return w.useSchema("x") },
 		"search": func() tea.Cmd {
 			w.searchInDatabase()
@@ -230,6 +232,10 @@ func TestNothingElseRunsDuringTheTrip(t *testing.T) {
 		t.Fatal("not away")
 	}
 	check("away", "a script is using the database other: wait until it is back on shop, or cancel it")
+	h.pump(w.openDatabase("other"))
+	if w.switching || w.away == nil || tableTabs(w) != 1 {
+		t.Error("the database was switched under the run")
+	}
 	h.pump(cmd)
 	if err := w.elsewhere(); err != nil || w.away != nil || tableTabs(w) != 1 {
 		t.Fatalf("after the run: %v, away %v, %d table tabs", err, w.away != nil, tableTabs(w))
