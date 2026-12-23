@@ -97,7 +97,7 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	path = realPath(path) // a linked config file stays a link
+	path = RealPath(path) // a linked config file stays a link
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.toml")
 	if err != nil {
 		return err

@@ -14,6 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"manydb/internal/db"
 	"manydb/internal/keymap"
@@ -1317,7 +1318,20 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 		}
 		body = append(body, line)
 	}
-	return th.SidebarBG.Render(strings.Join(padLines(append(head, body...), W, H), "\n")) // sidebar_bg theme key
+	return onBackground(th.SidebarBG, padLines(append(head, body...), W, H)) // sidebar_bg theme key
+}
+
+// onBackground joins lines that hold styled pieces on the background of st. Each piece ends with a reset, which ends the background too: it is set again there.
+func onBackground(st lipgloss.Style, lines []string) string {
+	on, _, _ := strings.Cut(st.Render("x"), "x")
+	if on == "" {
+		return strings.Join(lines, "\n")
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = on + strings.ReplaceAll(l, ansi.ResetStyle, ansi.ResetStyle+on) + ansi.ResetStyle
+	}
+	return strings.Join(out, "\n")
 }
 
 // insertIntoEditor types sql at the cursor of the current SQL editor; with none open it opens one holding sql.
