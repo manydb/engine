@@ -81,8 +81,8 @@ var engine = &sqlbase.Engine{
 		RenameTable: func(_ string, ref db.ObjRef, newName string) string {
 			return "EXEC sp_rename " + n(dotted(ref)) + ", " + n(newName)
 		},
-		DropIndex:    func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
-		ModifyColumn: modifyColumn,
+		DropIndex:     func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
+		ModifyColumns: modifyColumns,
 		Clone: func(src, dst string, withData bool) []string {
 			t := "SELECT * INTO " + dst + " FROM " + src
 			if !withData {
@@ -133,30 +133,19 @@ func columnProps(c db.Column) (props, rest string) {
 	return props, strings.Join(strings.Fields(rest), " ")
 }
 
-// modifyColumn: type and NULL change together in ALTER COLUMN, which drops every property of the column that it does not
-// repeat (columnProps); a default is a named constraint, dropped by a
-// lookup (its name is generated) and added again.
-func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
-	var out []string
-	od, nd := strings.TrimSpace(old.Default), strings.TrimSpace(new.Default)
-	col := q(new.Name)
-	if od != nd && od != "" {
-		out = append(out, "DECLARE @c sysname = (SELECT dc.name FROM sys.default_constraints dc JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id"+
-			" WHERE dc.parent_object_id = OBJECT_ID("+n(tbl)+") AND c.name = "+n(new.Name)+"); IF @c IS NOT NULL BEGIN DECLARE @s nvarchar(max) = N'ALTER TABLE "+strings.ReplaceAll(tbl, "'", "''")+" DROP CONSTRAINT ' + QUOTENAME(@c); EXEC(@s); END")
-	}
+// alterColumn sets type and NULL together, "" when neither changes. ALTER COLUMN drops every property of the column that it
+// does not repeat (columnProps).
+func alterColumn(tbl string, old, new db.Column) string {
 	was, _ := columnProps(old)
 	props, _ := columnProps(new)
-	if !strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) || old.Nullable != new.Nullable || was != props {
-		null := " NOT NULL"
-		if new.Nullable {
-			null = " NULL"
-		}
-		out = append(out, "ALTER TABLE "+tbl+" ALTER COLUMN "+col+" "+new.Type+props+null)
+	if strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) && old.Nullable == new.Nullable && was == props {
+		return ""
 	}
-	if od != nd && nd != "" {
-		out = append(out, "ALTER TABLE "+tbl+" ADD DEFAULT "+nd+" FOR "+col)
+	null := " NOT NULL"
+	if new.Nullable {
+		null = " NULL"
 	}
-	return out, nil
+	return "ALTER TABLE " + tbl + " ALTER COLUMN " + q(new.Name) + " " + new.Type + props + null
 }
 
 type dialer struct{ f db.DialFunc }
