@@ -9,6 +9,10 @@ import (
 	"github.com/dop251/goja"
 )
 
+// BOM is the UTF-8 byte order mark that Windows programs put at the start of a file. It is not part of the SQL: SQLite
+// and DuckDB read it as a blank, PostgreSQL and MySQL as the start of a name.
+const BOM = "\uFEFF"
+
 // Stmt is one statement of an editor buffer. Start/End are byte offsets into the buffer.
 type Stmt struct {
 	Text       string // trimmed, includes leading comments
@@ -58,6 +62,13 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 // SplitPart is SplitTerm for the first part of a longer text. sure is how many of the statements are whole and stay as
 // they are whatever follows; the rest has to be split again with more text.
 func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int) {
+	if rest, ok := strings.CutPrefix(text, BOM); ok {
+		out, terms, sure = SplitPart(dialect, term, rest)
+		for i := range out {
+			out[i].Start, out[i].End = out[i].Start+len(BOM), out[i].End+len(BOM)
+		}
+		return out, terms, sure
+	}
 	if dialect == "redis" {
 		out = splitLines(text)
 		return out, slices.Repeat([]string{term}, len(out)), max(len(out)-1, 0)
@@ -77,8 +88,9 @@ func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
-			lead := len(seg) - len(strings.TrimLeftFunc(seg, unicode.IsSpace))
-			t := strings.TrimSpace(seg)
+			t := strings.TrimLeftFunc(seg, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' }) // the mark also stands between files put one after another
+			lead := len(seg) - len(t)
+			t = strings.TrimSpace(t)
 			s := Stmt{Text: t, Start: start + lead, End: start + lead + len(t)}
 			if mayHaveLabel(t) {
 				if m := labelRe.FindStringSubmatch(t); m != nil {
@@ -105,9 +117,7 @@ func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
-			for i < n && text[i] != '\n' && !(r.cr && text[i] == '\r') {
-				i++
-			}
+			i = lineEnd(text, i, r)
 		case c == '/' && i+1 < n && text[i+1] == '*':
 			depth := 1 // PostgreSQL nests block comments; MySQL and ClickHouse do not
 			i += 2

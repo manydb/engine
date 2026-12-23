@@ -398,6 +398,34 @@ func TestWantTx(t *testing.T) {
 	}
 }
 
+func TestAtomic(t *testing.T) {
+	pg := &session{caps: db.Capabilities{Transactions: true}}
+	crdb, vertica := &session{caps: pg.caps, crdb: true}, &session{}
+	for _, c := range []struct {
+		s     *session
+		stmts []string
+		want  bool
+	}{
+		{pg, []string{"ALTER TABLE t RENAME a TO b", "ALTER TABLE t ALTER b TYPE int"}, true},
+		{pg, []string{"ALTER TABLE t ADD c int", "CREATE INDEX CONCURRENTLY i ON t (c)"}, false},
+		{pg, []string{"CREATE INDEX\nCONCURRENTLY i ON t (c)"}, false}, // leaves an invalid index
+		{pg, []string{"CREATE DATABASE a"}, true},
+		{pg, []string{"CREATE DATABASE a", "CREATE DATABASE b"}, false},
+		{crdb, []string{"UPDATE t SET a = 1", "UPDATE t SET a = 2"}, true},
+		{crdb, []string{"UPDATE t SET a = 1", "ALTER TABLE t ADD c int"}, false},
+		{vertica, []string{"UPDATE t SET a = 1"}, true},
+		{vertica, []string{"UPDATE t SET a = 1", "UPDATE t SET a = 2"}, false},
+	} {
+		var stmts []db.Statement
+		for _, x := range c.stmts {
+			stmts = append(stmts, db.Statement{Text: x})
+		}
+		if got := db.Atomic(c.s, stmts); got != c.want {
+			t.Errorf("%q: %v", c.stmts, got)
+		}
+	}
+}
+
 func TestResetSQL(t *testing.T) {
 	for name, want := range map[string]string{"": "DISCARD ALL", "postgres": "DISCARD ALL", "greenplum": "DISCARD ALL", "redshift": "RESET ALL", "vertica": ""} {
 		if got := resetSQL(name); got != want {

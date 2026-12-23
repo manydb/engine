@@ -275,8 +275,22 @@ type sqlIn struct {
 	SQL        string `json:"sql" jsonschema:"the statement(s) to run"`
 }
 
+// Version is the program's, as the client sees it; main sets it.
+var Version = "dev"
+
+// tool describes a tool. Without hints a client has to take each of them for one that can destroy data. They bind
+// nobody: what a tool may do is checked when it runs.
+func tool(name, description string, hints *sdk.ToolAnnotations) *sdk.Tool {
+	return &sdk.Tool{Name: name, Description: description, Annotations: hints}
+}
+
+var (
+	yes, no = true, false
+	reads   = &sdk.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &no}
+)
+
 func (s *Server) build(tok *config.MCPToken) *sdk.Server {
-	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: "0.1"}, nil)
+	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: Version}, nil)
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
@@ -299,9 +313,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
 	}
-	tool := func(n, d string) *sdk.Tool { return &sdk.Tool{Name: n, Description: d} }
 
-	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver)."),
+	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
 			return run("list_connections", "", "", func() (any, error) {
 				out := []map[string]string{}
@@ -313,7 +326,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return out, nil
 			})
 		})
-	sdk.AddTool(srv, tool("list_open_connections", "List the connections currently open."),
+	sdk.AddTool(srv, tool("list_open_connections", "List the connections currently open.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
 			return run("list_open_connections", "", "", func() (any, error) {
 				s.mu.Lock()
@@ -328,7 +341,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return out, nil
 			})
 		})
-	sdk.AddTool(srv, tool("open_connection", "Open a saved connection by name."),
+	sdk.AddTool(srv, tool("open_connection", "Open a saved connection by name.", &sdk.ToolAnnotations{DestructiveHint: &no, IdempotentHint: true}),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
 			return run("open_connection", in.Connection, "", func() (any, error) {
 				if !allowed(tok, in.Connection) {
@@ -359,7 +372,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return "opened " + sess.ServerInfo(), nil
 			})
 		})
-	sdk.AddTool(srv, tool("disconnect", "Close an open connection."),
+	sdk.AddTool(srv, tool("disconnect", "Close an open connection.", &sdk.ToolAnnotations{DestructiveHint: &no}),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
 			return run("disconnect", in.Connection, "", func() (any, error) {
 				if scope == "read-only" {
@@ -472,8 +485,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		}
 	}
-	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large."), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large.", reads), exec("execute_read_query", false))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
@@ -502,7 +515,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 		name, scope = tok.Name, tok.Scope
 	}
 	type res = *sdk.CallToolResult
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_saved_queries", Description: "List the saved queries (path, name, keywords)."},
+	sdk.AddTool(srv, tool("list_saved_queries", "List the saved queries (path, name, keywords).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
 			return run("list_saved_queries", "", "", func() (any, error) {
 				if s.Queries == nil {
@@ -516,7 +529,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return out, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "get_saved_query", Description: "Return the SQL of a saved query (by path from list_saved_queries)."},
+	sdk.AddTool(srv, tool("get_saved_query", "Return the SQL of a saved query (by path from list_saved_queries).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in nameIn) (res, any, error) {
 			return run("get_saved_query", "", "", func() (any, error) {
 				if s.Queries == nil {
@@ -533,7 +546,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return q.SQL, nil
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_history", Description: "List the newest query history entries of a connection."},
+	sdk.AddTool(srv, tool("list_history", "List the newest query history entries of a connection.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in histIn) (res, any, error) {
 			return run("list_history", in.Connection, "", func() (any, error) {
 				if s.Hist == nil {
@@ -558,7 +571,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return es, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_boards", Description: "List the metrics boards (name, connection, panel titles)."},
+	sdk.AddTool(srv, tool("list_boards", "List the metrics boards (name, connection, panel titles).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
 			return run("list_boards", "", "", func() (any, error) {
 				if !s.Boards {
@@ -579,7 +592,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return out, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "run_board", Description: "Run a metrics board's read-only panels on an open connection. Rows are cut as in execute_read_query."},
+	sdk.AddTool(srv, tool("run_board", "Run a metrics board's read-only panels on an open connection. Rows are cut as in execute_read_query.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in boardIn) (res, any, error) {
 			return run("run_board", in.Connection, "", func() (any, error) {
 				if !s.Boards {
