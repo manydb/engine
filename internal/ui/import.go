@@ -46,7 +46,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		{Key: "nullas", Label: "NULL as", Kind: fText, Hint: "cell text that becomes NULL (empty: the [csv] null_as setting)", Show: notSQL},
 		{Key: "emptynull", Label: "Empty is NULL", Kind: fBool, Value: "false", Show: notSQL},
 		{Key: "keepquote", Label: "Keep formula apostrophe", Kind: fBool, Value: "false", Show: notSQL},
-		{Key: "create", Label: "Create the table", Kind: fBool, Show: func(v map[string]string) bool { return notSQL(v) && !docs }}, // MongoDB creates a collection by itself, DynamoDB needs a key first
+		{Key: "create", Label: "Create the table", Kind: fBool, Show: func(v map[string]string) bool { return notSQL(v) && !docs }}, // MongoDB creates a collection by itself, DynamoDB needs a key first, Elasticsearch a mapping
 		{Key: "table", Label: "Table", Kind: fText, Value: ref.Name, Show: notSQL},
 	}, nil)
 	for _, fl := range f.fields { // the last answers come back (a failed or finished import must not cost the typing)
@@ -59,7 +59,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	}
 	opts := func(v map[string]string) importer.Options {
 		o := importer.Options{Source: importer.Source(v["source"]), CSV: w.a.d.Cfg.CSV, Header: v["header"] == "true", CreateTable: v["create"] == "true" && !docs, Encoding: v["encoding"], Driver: w.conn.Driver,
-			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true", Documents: docs}
+			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true", Documents: importer.KeepsFields(w.caps.Dialect, importer.Source(v["source"]))}
 		if d := v["delim"]; d != "" {
 			o.CSV.Delimiter = d
 		}
