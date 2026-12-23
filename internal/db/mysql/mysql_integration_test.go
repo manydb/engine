@@ -479,8 +479,26 @@ func TestIntegrationAllWithGrantOption(t *testing.T) {
 func TestIntegrationProcesses(t *testing.T) {
 	s := open(t)
 	ps, err := s.Processes(context.Background())
-	if err != nil || len(ps) == 0 {
+	if err != nil {
 		t.Fatalf("processes %v %v", ps, err)
+	}
+	// #455: what waits for work is no statement that a cancel has left running, nor is the reading of the list
+	for _, p := range ps {
+		if p.Idle != (p.Query == "") || p.State == "Sleep" && !p.Idle {
+			t.Errorf("listed as %+v", p)
+		}
+	}
+	c, err := s.db().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var own string
+	if err := c.QueryRowContext(context.Background(), "SELECT CONNECTION_ID()").Scan(&own); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := find(context.Background(), c, own); ok || err != nil {
+		t.Errorf("the connection that reads the list is in it, or %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -492,7 +510,7 @@ func TestIntegrationProcesses(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		ps, _ = s.Processes(context.Background())
 		for _, p := range ps {
-			if strings.Contains(p.Query, "manydb-kill-me") {
+			if strings.Contains(p.Query, "manydb-kill-me") && !p.Idle {
 				id = p.ID
 			}
 		}

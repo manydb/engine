@@ -16,7 +16,7 @@ func TestProcessesKillGated(t *testing.T) {
 	if p["supported"] != true || len(l) != 2 {
 		t.Fatalf("processes: %v", p)
 	}
-	if a, b := l[0].(map[string]any), l[1].(map[string]any); a["note"] != "stops" || a["ends"] != nil || b["ends"] != "ends it" {
+	if a, b := l[0].(map[string]any), l[1].(map[string]any); a["note"] != "stops" || a["ends"] != nil || b["ends"] != "ends it" || a["idle"] != nil || b["idle"] != true {
 		t.Errorf("what a kill does: %v", l)
 	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/processes/kill", map[string]any{"ID": "7"}, "tok"); code != 409 || len(e.fake.killed) != 0 {
