@@ -1073,7 +1073,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		}
 	case db.OpCreateDatabase:
 		if opts["collection"] == "" {
-			return nil, errors.New("MongoDB creates databases lazily: give the first collection name (opts collection)")
+			return nil, errors.New("MongoDB makes a database with its first collection: name one (opts collection)")
 		}
 		t = "db.getSiblingDB(" + jsonString(ref.Name) + ").createCollection(" + jsonString(opts["collection"]) + ")"
 	case db.OpDropDatabase:
