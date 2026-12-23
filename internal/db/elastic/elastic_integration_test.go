@@ -141,7 +141,7 @@ func TestRealServer(t *testing.T) {
 	exec("POST /it_people/_delete_by_query?refresh=true\n{\"query\":{\"bool\":{\"must_not\":[{\"ids\":{\"values\":[\"1\",\"2\",\"a/b c\"]}}]}}}")
 
 	// a document of a JSON file: a field the mapping does not have, and a text that looks like a list
-	doc := map[string]string{"name": `"[1,2]"`, "address": `[{"city":"Oslo"},{"city":"Rome"}]`, "extra": `{"n":[1,2.50]}`, "email": "null"}
+	doc := map[string]string{"name": `"[1,2]"`, "address": `[{"city":"Oslo"},{"city":"Rome"}]`, "extra": `{"n":[1,2],"m":2.50}`, "email": "null"}
 	set := []db.KeyVal{{Col: "_id", Val: db.JSONValue(`"0150"`)}}
 	for f, v := range doc {
 		set = append(set, db.KeyVal{Col: f, Val: db.JSONValue(v)})
