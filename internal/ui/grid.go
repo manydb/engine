@@ -1107,6 +1107,10 @@ func isNumber(v any) bool {
 	return false
 }
 
+// shownWidth is the width column c is drawn with when used cells of the line are taken: at the right edge what is left there, so that
+// a value that does not fit ends in … like in any other narrow column, and a number never looks like another one.
+func (g *Grid) shownWidth(c, used int) int { return min(g.Cols[c].Width, g.W-used-1) }
+
 func (g *Grid) View(th Theme, focused bool) string {
 	if g.W < 8 || g.H < 2 {
 		return ""
@@ -1119,7 +1123,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
 	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
-		c := g.Cols[i]
+		c, w := g.Cols[i], g.shownWidth(i, used)
 		used += c.Width + 1
 		name, st := oneLine(c.Name), th.HeaderCell
 		mark := ""
@@ -1137,9 +1141,9 @@ func (g *Grid) View(th Theme, focused bool) string {
 			st = keyed
 			name += " " + mark
 		}
-		cell := st.Render(fit(name, c.Width))
-		if c.PK {
-			cell = keyed.Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
+		cell := st.Render(fit(name, w))
+		if c.PK && w > 0 {
+			cell = keyed.Render("⚷") + st.Render(fit(name, w-1)) // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -1172,16 +1176,16 @@ func (g *Grid) View(th Theme, focused bool) string {
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
-			c := g.Cols[ci]
-			used += c.Width + 1
+			w := g.shownWidth(ci, used)
+			used += g.Cols[ci].Width + 1
 			v := r.Cur[ci]
 			if g.edit != nil && ri == g.row && ci == g.col {
-				sb.WriteString(sep + g.edit.View(c.Width, th, true))
+				sb.WriteString(sep + g.edit.View(w, th, true))
 				continue
 			}
-			cell := fit(g.cellString(r, ci, c.Width), c.Width)
+			cell := fit(g.cellString(r, ci, w), w)
 			if isNumber(v) {
-				cell = padLeft(strings.TrimRight(cell, " "), c.Width)
+				cell = padLeft(strings.TrimRight(cell, " "), w)
 			}
 			st := base
 			switch {
