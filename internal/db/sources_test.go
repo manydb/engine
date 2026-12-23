@@ -47,6 +47,8 @@ func TestResultSources(t *testing.T) {
 		{"influxql", `SELECT * FROM air`, "time,email,n,work_email", "1"},
 		{"influxql", `SELECT * FROM (SELECT mean(n), mean(email) FROM air)`, "time,mean,mean_1", "1,2"},
 		{"influxql", `SELECT email AS e FROM air WHERE city = 'O\'Hare' AND note =~ /it's/`, "time,e", "1"},
+		{"influxql", "SELECT n -- '\r, email AS e FROM air", "time,n,e", "2"},
+		{"influxql", `SELECT n*1.5AS x, email AS e FROM air GROUP BY /it's/`, "time,x,e", "2"},
 		{"mysql", "SELECT 'unfinished", "a", ""},
 		{"postgres", "", "a", ""},
 		{"postgres", "SELECT (((", "a", ""},

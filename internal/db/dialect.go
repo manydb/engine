@@ -43,6 +43,11 @@ type Dialect struct {
 	// padded are the columns that blanks fill up to their length, where a bound text is compared with those blanks: the
 	// type a value is cast to, by column name (Oracle CHAR and NCHAR, see WithColumns).
 	padded map[string]string
+	// binary are the columns that hold bytes: a filter value spelled \x and hex digits, as cells show them, is bound as
+	// bytes (see WithColumns).
+	binary map[string]bool
+	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
+	loose map[string]bool
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

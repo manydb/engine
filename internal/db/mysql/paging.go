@@ -175,7 +175,7 @@ func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 		}
 	}
 	q.Limit, q.Offset, q.Seek, q.Key, q.Tie = 0, 0, nil, nil, nil
-	text, args, err := db.BuildSelect(db.MySQL, q, cols)
+	text, args, err := db.BuildSelect(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return err
 	}

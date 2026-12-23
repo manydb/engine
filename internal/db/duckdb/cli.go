@@ -26,6 +26,7 @@ import (
 type cli struct {
 	bin, path string
 	readOnly  bool
+	quiet     bool       // the tool logs warnings, to stdout and so in front of the JSON: every script turns that off (an older tool has no such setting)
 	mu        sync.Mutex // DuckDB lets one process write a file: calls run one at a time
 }
 
@@ -40,6 +41,9 @@ func lit(v any) string {
 func (c *cli) run(ctx context.Context, script string) (out []byte, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.quiet {
+		script = "SET enable_logging = false;\n" + script
+	}
 	args := []string{"-json", "-bail", "-no-init", "-batch"}
 	if c.readOnly {
 		args = append(args, "-readonly")

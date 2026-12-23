@@ -210,7 +210,8 @@ func TestBrowseIsBoundedButComplete(t *testing.T) {
 		}
 	}
 	for _, fs := range []db.FilterSet{{Filters: []db.Filter{flt("n", "=", "x")}}, {Filters: []db.Filter{flt("temp", "Contains", "1")}}, {Filters: []db.Filter{flt("time", "<>", "0")}},
-		{Or: true, Filters: []db.Filter{flt("time", ">", "0"), flt("n", "=", "1")}}} {
+		{Or: true, Filters: []db.Filter{flt("time", ">", "0"), flt("n", "=", "1")}},
+		{Filters: []db.Filter{flt(db.RawColumn, "", "n > 0); DROP MEASUREMENT air; SELECT n FROM air WHERE (n > 0")}}, {Filters: []db.Filter{flt(db.RawColumn, "", "note = 'a")}}} {
 		if _, err := s.Rows(ctx, db.RowQuery{ObjRef: air, Limit: 9, Filters: fs}); err == nil {
 			t.Errorf("%+v accepted", fs)
 		}
@@ -269,10 +270,26 @@ func TestEditor(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 	ro := open(t, f, func(c *config.Connection) { c.ReadOnly = true })
-	for _, q := range []string{"INSERT air v=1", "SELECT * INTO b FROM air", "DROP MEASUREMENT air", "DELETE FROM air", "SELECT 1; DROP MEASUREMENT air", "KILL QUERY 1", "GRANT ALL TO u"} {
+	for _, q := range []string{"INSERT air v=1", "SELECT * INTO b FROM air", "DROP MEASUREMENT air", "DELETE FROM air", "SELECT 1; DROP MEASUREMENT air", "KILL QUERY 1", "GRANT ALL TO u",
+		`SELECT /v|'/ FROM air; DROP MEASUREMENT air; SELECT n FROM air WHERE note = 'a'`} {
 		if _, err := ro.Exec(ctx, q, 0); err == nil {
 			t.Errorf("read_only let %s through", q)
 		}
+	}
+}
+
+func TestLeadingCommentHidesNoWrite(t *testing.T) {
+	f := newFake(t, "1.8.10")
+	s := open(t, f, nil)
+	for _, q := range []string{"/*/ DROP MEASUREMENT air -- */ SELECT * FROM air", "/*/ INSERT air v=1 -- */ SELECT * FROM air"} {
+		if s.Exec(ctx, q, 0); strings.HasPrefix(f.last(), "DROP") || len(f.writes) > 0 {
+			t.Errorf("%s ran %q %q", q, f.last(), f.writes)
+		}
+	}
+	f = newFake(t, "3.2.0")
+	s = open(t, f, func(c *config.Connection) { c.Database = "weather" })
+	if _, err := s.Exec(ctx, "/* /* */ INSERT air v=1 -- */ SELECT 1", 0); err == nil || len(f.writes) > 0 { // comments nest there
+		t.Errorf("%v %q", err, f.writes)
 	}
 }
 
@@ -336,10 +353,23 @@ func TestBootstrap(t *testing.T) {
 // A tag's values come back in a column called value, and a series as one text.
 func TestMaskedTagValues(t *testing.T) {
 	s := open(t, newFake(t, "1.8.10"), func(c *config.Connection) { c.Mask = []string{"email"} })
-	for _, q := range []string{`SHOW TAG VALUES WITH KEY = "email"`, "show /* x */ series from air"} {
-		if _, err := s.Exec(ctx, q, 5); err == nil || !strings.Contains(err.Error(), "masked columns") {
-			t.Errorf("%s: %v", q, err)
+	refused := func() {
+		t.Helper()
+		for _, q := range []string{`SHOW TAG VALUES WITH KEY = "email"`, "show /* x */ series from air", "SELECT n FROM air; SHOW SERIES", "; SHOW SERIES", "/*/ */ SHOW SERIES"} {
+			if _, err := s.Exec(ctx, q, 5); err == nil || !strings.Contains(err.Error(), "masked columns") {
+				t.Errorf("%s: %v", q, err)
+			}
 		}
+	}
+	refused()
+	for _, name := range []string{"other", "weather"} {
+		if err := s.UseDatabase(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		refused()
+	}
+	if _, err := s.Exec(ctx, `SELECT "values" FROM series_of_air`, 5); err != nil {
+		t.Error(err)
 	}
 	if _, err := s.Exec(ctx, "SHOW TAG KEYS", 5); err != nil {
 		t.Error(err)

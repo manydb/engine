@@ -138,25 +138,82 @@ func InfluxCond(col, typ string, f Filter) (string, error) {
 // InfluxSQLInsert tells an SQL INSERT from line protocol (INSERT weather,city=Oslo temp=21.5) in InfluxDB 3's dialect.
 var InfluxSQLInsert = regexp.MustCompile(`(?is)^INSERT\s+INTO\s+\S+\s*(\([^)]*\)\s*)?(VALUES|SELECT)\b`)
 
-// influxRegexEnd is the index after the /regular expression/ that starts at i, or 0 when the slash is a division.
-// InfluxQL reads one only after =~ or !~ and after FROM; anywhere else the text stays code, which can only make a
-// statement look like more of a write, never less.
-func influxRegexEnd(s string, i int) int {
-	j := i
-	for j > 0 && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\n' || s[j-1] == '\r') {
-		j--
-	}
-	if !(j > 1 && s[j-1] == '~' && (s[j-2] == '=' || s[j-2] == '!')) && !(j > 4 && strings.EqualFold(s[j-4:j], "FROM") && !isWord(s[j-5])) {
+// influxBroken is the token of a text InfluxQL cannot read (an open string, a character 0): no read for certain.
+const influxBroken = "\x00"
+
+// influxToken reads the token at s[i] as InfluxQL's own scanner does; prev is the token before it in the statement.
+// A blank or a comment has no text. A string, a quoted name and a /regular expression/ are placeholders, as in scan.
+func influxToken(s string, i int, prev tok) (end int, t tok) {
+	at := func(j int) byte {
+		if j < len(s) {
+			return s[j]
+		}
 		return 0
 	}
-	for k := i + 1; k < len(s) && s[k] != '\n'; k++ {
-		if s[k] == '\\' {
-			k++
-		} else if s[k] == '/' {
-			return k + 1
+	digits := func(j int) int {
+		for at(j) >= '0' && at(j) <= '9' {
+			j++
 		}
+		return j
 	}
-	return 0
+	c := s[i]
+	switch {
+	case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		return i + 1, tok{}
+	case c == '-' && at(i+1) == '-': // a carriage return is a line end to it, and a character 0 ends the comment too
+		if j := strings.IndexAny(s[i:], "\n\r\x00"); j >= 0 {
+			return i + j, tok{}
+		}
+		return len(s), tok{}
+	case c == '/' && at(i+1) == '*':
+		if j := strings.Index(s[i+2:], "*/"); j >= 0 {
+			return i + j + 4, tok{}
+		}
+		return len(s), tok{}
+	case c == '/' && influxOperand(prev): // a division
+		return i + 1, tok{s: "/"}
+	case c == '/': // the server reads a regular expression here, or refuses the whole text
+		for j := i + 1; j < len(s) && s[j] != '\n' && s[j] != '\r' && s[j] != 0; j++ {
+			if s[j] == '\\' && at(j+1) == '/' { // the only escape: in \\/ the second backslash escapes the slash
+				j++
+			} else if s[j] == '/' {
+				return j + 1, tok{s: "\""}
+			}
+		}
+		return i + 1, tok{s: influxBroken}
+	case c == '\'' || c == '"' || c == '`': // it has no backticks and refuses them
+		end = min(skipQuoted(s, i, true), len(s))
+		if end < i+2 || s[end-1] != c || strings.ContainsAny(s[i:end], "\n\r\x00") {
+			return end, tok{s: influxBroken}
+		}
+		return end, tok{s: string(c)}
+	case c >= '0' && c <= '9' || c == '.' && at(i+1) >= '0' && at(i+1) <= '9':
+		if j := digits(i); at(j) == '.' { // a decimal number ends with its digits: 1.5INTO is two words
+			j = digits(j + 1)
+			return j, tok{s: s[i:j], word: true}
+		}
+		fallthrough // 10m, 1h30m
+	case isWord(c) || c > 127:
+		for end = i + 1; end < len(s) && (isWord(s[end]) || s[end] > 127); end++ {
+		}
+		return end, tok{s: s[i:end], word: true}
+	}
+	return i + 1, tok{s: string(rune(c))}
+}
+
+// InfluxListsValues reports SHOW TAG VALUES and SHOW SERIES anywhere in an InfluxQL text. All three words are reserved: a
+// column of that name is quoted.
+func InfluxListsValues(stmt string) bool {
+	up := upper(scan("influxql", stmt))
+	return hasAny(up, "SHOW") && hasAny(up, "VALUES", "SERIES")
+}
+
+// influxOperand reports a token after which a slash divides (or, at the start of a statement, is an error).
+func influxOperand(t tok) bool {
+	if t.word {
+		return !isOneOf(t.s, "select", "from", "by")
+	}
+	return t.s == "" || strings.Contains(";'\"`)*", t.s)
 }
 
 var (

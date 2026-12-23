@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +53,7 @@ type curSpec struct {
 	A     bson.A `bson:"a"`
 	Sort  bson.D `bson:"sort"`
 	Proj  any    `bson:"proj"`
+	Opts  any    `bson:"opts"` // the options that are no method of the cursor
 	Limit int64  `bson:"limit"`
 	Skip  int64  `bson:"skip"`
 }
@@ -177,7 +179,7 @@ func parseDoc(text string) (bson.D, error) {
 	}
 	v, err := vm.RunProgram(p)
 	if err == nil {
-		v, err = ser(goja.Undefined(), v)
+		v, err = ser(goja.Undefined(), v, goja.Undefined(), vm.ToValue(true))
 	}
 	if err != nil {
 		return nil, err
@@ -280,11 +282,65 @@ func (a argv) str(i int) (string, error) {
 	return "", fmt.Errorf("argument %d must be a string", i+1)
 }
 
+// need is doc for an argument that must be there. A filter that is missing is not an empty one, which means every document.
+func (a argv) need(i int) (bson.D, error) {
+	if a.at(i) == nil {
+		return nil, fmt.Errorf("missing required argument at position %d ({} means every document)", i)
+	}
+	return a.doc(i)
+}
+
+// options reads the option document at argument i. A key that is not in known is an error: a statement that runs without one
+// of its options does something else than it says.
+func (a argv) options(i int, known ...string) (bson.D, error) {
+	d, err := a.doc(i)
+	if err != nil {
+		return nil, err
+	}
+	out := bson.D{}
+	for _, e := range d {
+		if e.Value == nil { // not given
+			continue
+		}
+		if !slices.Contains(known, e.Key) {
+			return nil, fmt.Errorf("the option %s is not supported here: send the server's own command with db.runCommand({...})", e.Key)
+		}
+		switch e.Key {
+		case "upsert", "ordered", "justOne", "bypassDocumentValidation":
+			if _, ok := e.Value.(bool); !ok {
+				return nil, fmt.Errorf("the option %s must be true or false", e.Key)
+			}
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// pick returns the elements of d with these keys.
+func pick(d bson.D, keys ...string) bson.D {
+	var out bson.D
+	for _, e := range d {
+		if slices.Contains(keys, e.Key) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// maxArgs is how many arguments each operation reads.
+var maxArgs = map[string]int{"createCollection": 1, "createView": 3, "runCommand": 1, "findOne": 3, "countDocuments": 2, "distinct": 3, "insertOne": 2, "insertMany": 2,
+	"updateOne": 3, "updateMany": 3, "replaceOne": 3, "deleteOne": 2, "deleteMany": 2, "remove": 2, "createIndex": 2, "dropIndex": 1, "renameCollection": 2}
+
 func ok1(extra ...bson.E) bson.D { return append(bson.D{{Key: "acknowledged", Value: true}}, extra...) }
 
 func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 	ctx, cl := sh.ctx, sh.s.client
 	c := cl.Database(dbn).Collection(coll)
+	for i := maxArgs[op]; i < len(a); i++ {
+		if a[i] != nil {
+			return nil, "", fmt.Errorf("takes at most %d arguments here: send the server's own command with db.runCommand({...})", maxArgs[op])
+		}
+	}
 	switch op {
 	case "listDatabaseNames":
 		names, err := sh.s.databases(ctx)
@@ -298,22 +354,25 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		sort.Strings(names)
 		return strs(names), "", err
 	case "createCollection":
-		cmd := bson.D{{Key: "create", Value: coll}}
-		if o, _ := a.doc(0); o != nil {
-			cmd = append(cmd, o...)
+		o, err := a.doc(0)
+		if err != nil {
+			return nil, "", err
 		}
-		_, err := sh.s.runCmd(ctx, dbn, cmd)
+		_, err = sh.s.runCmd(ctx, dbn, append(bson.D{{Key: "create", Value: coll}}, o...))
 		return ok1(), "created collection " + coll, err
 	case "createView":
 		src, err := a.str(0)
 		if err != nil {
 			return nil, "", err
 		}
-		cmd := bson.D{{Key: "create", Value: coll}, {Key: "viewOn", Value: src}, {Key: "pipeline", Value: a.at(1)}}
-		if o, _ := a.doc(2); o != nil {
-			cmd = append(cmd, o...)
+		o, err := a.doc(2)
+		if err != nil {
+			return nil, "", err
 		}
-		_, err = sh.s.runCmd(ctx, dbn, cmd)
+		if _, ok := a.at(1).(bson.A); !ok {
+			return nil, "", errors.New("argument 2 (pipeline) must be an array")
+		}
+		_, err = sh.s.runCmd(ctx, dbn, append(bson.D{{Key: "create", Value: coll}, {Key: "viewOn", Value: src}, {Key: "pipeline", Value: a.at(1)}}, o...))
 		return ok1(), "created view " + coll, err
 	case "dropDatabase":
 		err := cl.Database(dbn).Drop(ctx)
@@ -331,30 +390,59 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		}
 		return out, "", err
 	case "findOne":
-		f, err := a.doc(0)
+		f, err := a.need(0)
 		if err != nil {
 			return nil, "", err
 		}
-		opts := options.Find().SetLimit(1)
-		if p := a.at(1); p != nil {
-			opts.SetProjection(p)
-		}
-		cur, err := c.Find(ctx, f, opts)
+		o, err := a.options(2, append([]string{"sort", "skip", "projection"}, findOpts...)...)
 		if err != nil {
 			return nil, "", err
 		}
-		var docs []bson.D
-		if err := cur.All(ctx, &docs); err != nil || len(docs) == 0 {
+		sp := curSpec{DB: dbn, Coll: coll, Kind: "find", A: bson.A{f}, Proj: a.at(1), Limit: 1, Opts: pick(o, findOpts...)}
+		if v, ok := lookup(o, "sort"); ok {
+			if sp.Sort, ok = v.(bson.D); !ok {
+				return nil, "", errors.New("the option sort must be a document")
+			}
+		}
+		if v, ok := lookup(o, "skip"); ok {
+			if sp.Skip = toInt(v); sp.Skip == 0 && v != int32(0) {
+				return nil, "", errors.New("the option skip must be a whole number")
+			}
+		}
+		if v, ok := lookup(o, "projection"); ok && sp.Proj == nil {
+			sp.Proj = v
+		}
+		docs, _, err := sh.s.runCursor(ctx, sp, 0)
+		if err != nil || len(docs) == 0 {
 			return nil, "", err
 		}
 		return docs[0], "", nil
 	case "countDocuments":
-		f, err := a.doc(0)
+		f, err := a.need(0)
 		if err != nil {
 			return nil, "", err
 		}
-		n, err := c.CountDocuments(ctx, f)
-		return n, "", err
+		o, err := a.options(1, "limit", "skip", "collation", "hint", "let", "comment", "maxTimeMS")
+		if err != nil {
+			return nil, "", err
+		}
+		if len(o) == 0 {
+			n, err := c.CountDocuments(ctx, f)
+			return n, "", err
+		}
+		pipe := bson.A{bson.D{{Key: "$match", Value: f}}}
+		for _, k := range []string{"skip", "limit"} {
+			if v, ok := lookup(o, k); ok {
+				pipe = append(pipe, bson.D{{Key: "$" + k, Value: v}})
+			}
+		}
+		pipe = append(pipe, bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}}}})
+		docs, _, err := sh.s.runCursor(ctx, curSpec{DB: dbn, Coll: coll, Kind: "aggregate", A: bson.A{pipe}, Opts: pick(o, aggOpts...)}, 0)
+		if err != nil || len(docs) == 0 {
+			return int64(0), "", err
+		}
+		n, _ := lookup(docs[0], "n")
+		return toInt(n), "", nil
 	case "estimatedDocumentCount":
 		n, err := c.EstimatedDocumentCount(ctx)
 		return n, "", err
@@ -367,15 +455,33 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		var vals bson.A
-		err = c.Distinct(ctx, field, f).Decode(&vals)
+		o, err := a.options(2, "collation", "hint", "comment", "maxTimeMS")
+		if err != nil {
+			return nil, "", err
+		}
+		out, err := sh.s.runCmd(ctx, dbn, append(bson.D{{Key: "distinct", Value: coll}, {Key: "key", Value: field}, {Key: "query", Value: f}}, o...))
+		vals, _ := lookup(out, "values")
 		return vals, "", err
 	case "insertOne":
+		if a.at(0) == nil {
+			return nil, "", errors.New("missing required argument at position 0 (the document)")
+		}
 		d, err := a.doc(0)
 		if err != nil {
 			return nil, "", err
 		}
-		r, err := c.InsertOne(ctx, d)
+		o, err := a.options(1, "ordered", "comment", "bypassDocumentValidation") // one document has no order
+		if err != nil {
+			return nil, "", err
+		}
+		opts := options.InsertOne()
+		if v, ok := lookup(o, "comment"); ok {
+			opts.SetComment(v)
+		}
+		if v, ok := lookup(o, "bypassDocumentValidation"); ok {
+			opts.SetBypassDocumentValidation(v.(bool))
+		}
+		r, err := c.InsertOne(ctx, d, opts)
 		if err != nil {
 			return nil, "", err
 		}
@@ -386,7 +492,21 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		if len(docs) == 0 {
 			return nil, "", errors.New("argument 1 must be a non-empty array of documents")
 		}
-		r, err := c.InsertMany(ctx, []any(docs))
+		o, err := a.options(1, "ordered", "comment", "bypassDocumentValidation")
+		if err != nil {
+			return nil, "", err
+		}
+		opts := options.InsertMany()
+		if v, ok := lookup(o, "ordered"); ok {
+			opts.SetOrdered(v.(bool))
+		}
+		if v, ok := lookup(o, "comment"); ok {
+			opts.SetComment(v)
+		}
+		if v, ok := lookup(o, "bypassDocumentValidation"); ok {
+			opts.SetBypassDocumentValidation(v.(bool))
+		}
+		r, err := c.InsertMany(ctx, []any(docs), opts)
 		if err != nil {
 			return nil, "", err
 		}
@@ -398,16 +518,32 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		return ok1(bson.E{Key: "insertedIds", Value: ids}), fmt.Sprintf("inserted %d documents", len(ids)), nil
 	case "updateOne", "updateMany", "replaceOne":
 		return sh.update(dbn, coll, op, a)
-	case "deleteOne", "deleteMany":
-		f, err := a.doc(0)
+	case "deleteOne", "deleteMany", "remove":
+		f, err := a.need(0)
 		if err != nil {
 			return nil, "", err
 		}
+		known := []string{"collation", "hint", "let", "comment", "maxTimeMS"}
+		one := op == "deleteOne"
+		if op == "remove" { // the second argument is justOne, or the options
+			if b, ok := a.at(1).(bool); ok {
+				one, a = b, a[:1]
+			}
+			known = append(known, "justOne")
+		}
+		o, err := a.options(1, known...)
+		if err != nil {
+			return nil, "", err
+		}
+		if v, ok := lookup(o, "justOne"); ok {
+			one = v.(bool)
+		}
 		limit := int32(0)
-		if op == "deleteOne" {
+		if one {
 			limit = 1
 		}
-		out, err := sh.s.runCmd(ctx, dbn, bson.D{{Key: "delete", Value: coll}, {Key: "deletes", Value: bson.A{bson.D{{Key: "q", Value: f}, {Key: "limit", Value: limit}}}}})
+		del := append(bson.D{{Key: "q", Value: f}, {Key: "limit", Value: limit}}, pick(o, "collation", "hint")...)
+		out, err := sh.s.runCmd(ctx, dbn, append(bson.D{{Key: "delete", Value: coll}, {Key: "deletes", Value: bson.A{del}}}, pick(o, "let", "comment", "maxTimeMS")...))
 		if err != nil {
 			return nil, "", err
 		}
@@ -419,7 +555,10 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		if err != nil || len(keys) == 0 {
 			return nil, "", errors.New("createIndex needs a key document")
 		}
-		o, _ := a.doc(1)
+		o, err := a.doc(1)
+		if err != nil {
+			return nil, "", err
+		}
 		spec := bson.D{{Key: "key", Value: keys}}
 		if _, has := lookup(o, "name"); !has {
 			parts := make([]string, 0, len(keys))
@@ -433,6 +572,9 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		name, _ := lookup(spec, "name")
 		return ok1(bson.E{Key: "name", Value: name}), fmt.Sprintf("created index %v", name), err
 	case "dropIndex":
+		if v := a.at(0); v == nil || v == "*" { // "*" drops them all
+			return nil, "", errors.New("argument 1 must be the name or the keys of one index: db.runCommand({dropIndexes: \"collection\", index: \"*\"}) drops them all")
+		}
 		_, err := sh.s.runCmd(ctx, dbn, bson.D{{Key: "dropIndexes", Value: coll}, {Key: "index", Value: a.at(0)}})
 		return ok1(), "dropped index", err
 	case "getIndexes":
@@ -449,7 +591,11 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		_, err = sh.s.runCmd(ctx, "admin", bson.D{{Key: "renameCollection", Value: dbn + "." + coll}, {Key: "to", Value: dbn + "." + to}})
+		cmd := bson.D{{Key: "renameCollection", Value: dbn + "." + coll}, {Key: "to", Value: dbn + "." + to}}
+		if v := a.at(1); v != nil {
+			cmd = append(cmd, bson.E{Key: "dropTarget", Value: v})
+		}
+		_, err = sh.s.runCmd(ctx, "admin", cmd)
 		return ok1(), "renamed " + coll + " to " + to, err
 	}
 	return nil, "", fmt.Errorf("unsupported operation")
@@ -464,7 +610,7 @@ func strs(ss []string) bson.A {
 }
 
 func (sh *shell) update(dbn, coll, op string, a argv) (any, string, error) {
-	f, err := a.doc(0)
+	f, err := a.need(0)
 	if err != nil {
 		return nil, "", err
 	}
@@ -473,7 +619,11 @@ func (sh *shell) update(dbn, coll, op string, a argv) (any, string, error) {
 	}
 	// The server tells an update from a replacement by the first key only, and a replacement drops every other field:
 	// like mongosh, refuse the form that does not belong to the method.
-	if d, ok := a.at(1).(bson.D); ok {
+	d, ok := a.at(1).(bson.D)
+	if !ok && op == "replaceOne" { // the server would run a pipeline as an update
+		return nil, "", errors.New("the replacement must be a document")
+	}
+	if ok {
 		operators := len(d) > 0 && strings.HasPrefix(d[0].Key, "$")
 		if op == "replaceOne" && operators {
 			return nil, "", errors.New("the replacement document must not contain update operators such as $set: use updateOne")
@@ -482,15 +632,13 @@ func (sh *shell) update(dbn, coll, op string, a argv) (any, string, error) {
 			return nil, "", errors.New("the update document needs update operators such as $set: use replaceOne to replace the whole document")
 		}
 	}
-	o, _ := a.doc(2)
-	u := bson.D{{Key: "q", Value: f}, {Key: "u", Value: a.at(1)}, {Key: "multi", Value: op == "updateMany"}}
-	for _, e := range o {
-		switch e.Key {
-		case "upsert", "arrayFilters", "collation", "hint":
-			u = append(u, e)
-		}
+	each, whole := []string{"upsert", "arrayFilters", "collation", "hint", "sort"}, []string{"let", "comment", "maxTimeMS", "bypassDocumentValidation"}
+	o, err := a.options(2, append(each, whole...)...)
+	if err != nil {
+		return nil, "", err
 	}
-	out, err := sh.s.runCmd(sh.ctx, dbn, bson.D{{Key: "update", Value: coll}, {Key: "updates", Value: bson.A{u}}})
+	u := append(bson.D{{Key: "q", Value: f}, {Key: "u", Value: a.at(1)}, {Key: "multi", Value: op == "updateMany"}}, pick(o, each...)...)
+	out, err := sh.s.runCmd(sh.ctx, dbn, append(bson.D{{Key: "update", Value: coll}, {Key: "updates", Value: bson.A{u}}}, pick(o, whole...)...))
 	if err != nil {
 		return nil, "", err
 	}
@@ -582,6 +730,11 @@ func (s *session) execShell(ctx context.Context, stmt string, limit int) (*db.Re
 	return r, nil
 }
 
+var (
+	findOpts = []string{"collation", "hint", "let", "comment", "maxTimeMS", "min", "max", "returnKey", "showRecordId", "allowDiskUse", "batchSize", "noCursorTimeout"}
+	aggOpts  = []string{"collation", "hint", "let", "comment", "maxTimeMS", "allowDiskUse", "bypassDocumentValidation", "batchSize"}
+)
+
 // runCursor executes a find/aggregate spec; max>0 caps the rows (one extra is read to flag truncation).
 func (s *session) runCursor(ctx context.Context, sp curSpec, max int) ([]bson.D, bool, error) {
 	eff := sp.Limit
@@ -591,13 +744,21 @@ func (s *session) runCursor(ctx context.Context, sp curSpec, max int) ([]bson.D,
 	if max > 0 && (eff == 0 || eff > int64(max)+1) {
 		eff = int64(max) + 1
 	}
-	c := s.client.Database(sp.DB).Collection(sp.Coll)
+	d := s.client.Database(sp.DB)
+	c := d.Collection(sp.Coll)
+	known := findOpts
+	if sp.Kind == "aggregate" {
+		known = aggOpts
+	}
+	extra, err := argv{sp.Opts}.options(0, known...)
+	if err != nil {
+		return nil, false, err
+	}
 	var arg0 any
 	if len(sp.A) > 0 {
 		arg0 = sp.A[0]
 	}
 	var cur *mdb.Cursor
-	var err error
 	if sp.Kind == "aggregate" {
 		if arg0 == nil {
 			arg0 = bson.A{}
@@ -611,28 +772,47 @@ func (s *session) runCursor(ctx context.Context, sp curSpec, max int) ([]bson.D,
 			if sp.Skip > 0 {
 				pipe = append(pipe, bson.D{{Key: "$skip", Value: sp.Skip}})
 			}
+			if sp.Proj != nil {
+				pipe = append(pipe, bson.D{{Key: "$project", Value: sp.Proj}})
+			}
 			arg0 = pipe
 		}
-		cur, err = c.Aggregate(ctx, arg0)
+		if len(extra) > 0 { // the server knows its options, and checks their values
+			size := pick(extra, "batchSize")
+			cmd := bson.D{{Key: "aggregate", Value: sp.Coll}, {Key: "pipeline", Value: arg0}, {Key: "cursor", Value: append(bson.D{}, size...)}}
+			cur, err = d.RunCommandCursor(ctx, append(cmd, slices.DeleteFunc(extra, func(e bson.E) bool { return e.Key == "batchSize" })...))
+		} else {
+			cur, err = c.Aggregate(ctx, arg0)
+		}
 	} else {
-		if arg0 == nil {
-			arg0 = bson.D{}
+		if _, ok := arg0.(bson.D); !ok {
+			return nil, false, errors.New("the filter must be a document")
 		}
-		opts := options.Find().SetSkip(sp.Skip)
-		if eff > 0 {
-			opts.SetLimit(eff)
+		if len(extra) > 0 {
+			cmd := bson.D{{Key: "find", Value: sp.Coll}, {Key: "filter", Value: arg0}, {Key: "skip", Value: sp.Skip}}
+			if eff > 0 {
+				cmd = append(cmd, bson.E{Key: "limit", Value: eff})
+			}
+			if len(sp.Sort) > 0 {
+				cmd = append(cmd, bson.E{Key: "sort", Value: sp.Sort})
+			}
+			if sp.Proj != nil {
+				cmd = append(cmd, bson.E{Key: "projection", Value: sp.Proj})
+			}
+			cur, err = d.RunCommandCursor(ctx, append(cmd, extra...))
+		} else {
+			opts := options.Find().SetSkip(sp.Skip)
+			if eff > 0 {
+				opts.SetLimit(eff)
+			}
+			if len(sp.Sort) > 0 {
+				opts.SetSort(sp.Sort)
+			}
+			if sp.Proj != nil {
+				opts.SetProjection(sp.Proj)
+			}
+			cur, err = c.Find(ctx, arg0, opts)
 		}
-		if len(sp.Sort) > 0 {
-			opts.SetSort(sp.Sort)
-		}
-		proj := sp.Proj
-		if proj == nil && len(sp.A) > 1 {
-			proj = sp.A[1]
-		}
-		if proj != nil {
-			opts.SetProjection(proj)
-		}
-		cur, err = c.Find(ctx, arg0, opts)
 	}
 	if err != nil {
 		return nil, false, err

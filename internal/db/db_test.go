@@ -260,6 +260,8 @@ func TestIsReadOnlyAdversarial(t *testing.T) {
 		{"mongo", `db.c.find({$where: "sleep(1000)"})`, false},
 		{"mongo", `x = db.c.find()`, false},
 		{"mongo", `db.c.find({a:1}).sort({a:1}).limit(5).toArray()`, true},
+		{"mongo", `db.c.find({a: {$in: [NaN, Infinity, -Infinity]}})`, true},
+		{"mongo", `db.c.find({a: undefinedName})`, false},
 		{"mongo", `db.getCollection("c").find({_id: ObjectId("507f1f77bcf86cd799439011")})`, true},
 		{"mongo", `db.c.aggregate([{$match:{a:{$in:[1,2]}}},{$group:{_id:"$a"}}])`, true},
 		{"mongo", `db.getCollectionNames()`, true},

@@ -32,10 +32,19 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
+	prev := tok{}    // influxql: the token before this one
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
 	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
+		case dialect == "influxql":
+			end, t := influxToken(s, i, prev)
+			if t.s != "" {
+				out, prev = append(out, t), t
+			} else if c == '-' || c == '/' {
+				*comment = true
+			}
+			i = end
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		case js && c == '/' && i+1 < n && s[i+1] == '/': // JavaScript: // comments, and -- is the decrement operator
@@ -85,9 +94,6 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 			i += 2
 		case js && c == '/' && jsRegexEnd(s, i) > 0:
 			i = jsRegexEnd(s, i)
-			out = append(out, tok{s: "\""})
-		case dialect == "influxql" && c == '/' && influxRegexEnd(s, i) > 0:
-			i = influxRegexEnd(s, i)
 			out = append(out, tok{s: "\""})
 		case r.qquote && c == '\'' && i > 0 && (s[i-1] == 'q' || s[i-1] == 'Q') && qQuoteEnd(s, i) > 0:
 			i = qQuoteEnd(s, i)
@@ -293,6 +299,9 @@ func sqlReadOnly(lexer, stmt string) bool {
 		if t.s == ";" && i < len(ts)-1 {
 			return false // several statements: not provably read-only
 		}
+		if dialect == "influxql" && t.s == influxBroken {
+			return false
+		}
 	}
 	for len(ts) > 0 && ts[0].s == "(" {
 		ts = ts[1:]
@@ -456,8 +465,8 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{}
 	case "athena", "influxsql": // Trino does not nest comments, DataFusion does
 		return lexRules{nested: dialect == "influxsql"}
-	case "influxql":
-		return lexRules{backslash: true}
+	case "influxql": // scan and Split read it with influxToken
+		return lexRules{backslash: true, cr: true}
 	case "mssql":
 		return lexRules{bracket: true, nested: true, cr: true}
 	case "oracle":
