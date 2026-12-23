@@ -177,3 +177,59 @@ func TestDeleteEndsOnlyOnesOwnSession(t *testing.T) {
 		t.Error("the session is still there", r, err)
 	}
 }
+
+// Over the limit of a token the session that has been idle the longest makes room: clients that were killed do not keep the
+// next one out. One with a call or an open stream stays, and when all have one the answer says so.
+func TestNewSessionTakesThePlaceOfAnIdleOne(t *testing.T) {
+	s := New(config.Config{MCP: config.MCP{Tokens: []config.MCPToken{{Name: "a", Value: "ta", Scope: "full"}, {Name: "b", Value: "tb", Scope: "full"}}}}, nil)
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave() // before Close, which waits for the open streams
+	start := func(tok string) *httpClient {
+		c := &httpClient{t: t, url: srv.URL, tok: tok}
+		if st, body := c.start(); st != http.StatusOK || c.sid == "" {
+			t.Fatalf("%d %s", st, body)
+		}
+		return c
+	}
+	alive := func(c *httpClient) bool {
+		out, err := c.call(context.Background(), "list_connections", `{}`)
+		return err == nil && strings.Contains(out, "result")
+	}
+	listen := func(c *httpClient) {
+		r, err := c.send(ctx, "GET", "")
+		if err != nil || r.StatusCode != http.StatusOK {
+			t.Fatal(r, err)
+		}
+	}
+	first, second := start("ta"), start("ta")
+	listen(first)
+	var rest []*httpClient
+	for range maxSessionsPerToken - 2 {
+		rest = append(rest, start("ta"))
+	}
+	if !alive(second) { // used last
+		t.Fatal("second")
+	}
+	last := start("ta")
+	if alive(rest[0]) || !alive(first) || !alive(second) || !alive(rest[1]) || !alive(last) {
+		t.Error("another session than the one that was idle the longest was closed")
+	}
+	for _, c := range append(rest[1:], second, last) {
+		listen(c)
+	}
+	c := &httpClient{t: t, url: srv.URL, tok: "ta"}
+	const want = `token "a" has 20 sessions in use: close one, or use another token`
+	if st, body := c.start(); st != http.StatusTooManyRequests || strings.TrimSpace(body) != want {
+		t.Errorf("%d %s", st, body)
+	}
+	if log := s.Log(); log[len(log)-1].Err != want {
+		t.Errorf("activity log: %+v", log[len(log)-1])
+	}
+	start("tb")
+	if r, err := second.send(context.Background(), "DELETE", ""); err != nil || r.StatusCode != http.StatusNoContent {
+		t.Error(r, err)
+	}
+	start("ta")
+}

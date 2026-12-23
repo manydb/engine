@@ -301,6 +301,16 @@ func TestObjectsAndDefinition(t *testing.T) {
 	if ddl, err := s.DDL(ctx, db.ObjRef{Name: "all", Kind: db.KindView}); err != nil || !strings.HasPrefix(ddl, "POST /_aliases\n") {
 		t.Errorf("%s %v", ddl, err)
 	}
+	// #409: run as it stands, the definition must not take the filter, the routing or a flag from the alias
+	f.canned["GET /some"] = `{"b":{"aliases":{"other":{},"some":{"is_write_index":true,"is_hidden":true}},"mappings":{},"settings":{"index":{}}},
+"a":{"aliases":{"some":{"filter":{"term":{"n":9007199254740993}},"index_routing":"r1","search_routing":"r1,r2"}},"mappings":{},"settings":{"index":{}}}}`
+	ddl, err = s.DDL(ctx, db.ObjRef{Name: "some", Kind: db.KindView})
+	r, _ := db.ParseESRequest(ddl)
+	var body bytes.Buffer
+	json.Compact(&body, []byte(r.Body))
+	if want := `{"actions":[{"add":{"alias":"some","filter":{"term":{"n":9007199254740993}},"index":"a","index_routing":"r1","search_routing":"r1,r2"}},{"add":{"alias":"some","index":"b","is_hidden":true,"is_write_index":true}}]}`; err != nil || body.String() != want {
+		t.Errorf("%s %v\nwant %s", body.String(), err, want)
+	}
 	for ref, want := range map[db.ObjRef]string{people: "DELETE /people", {Name: "all", Kind: db.KindView}: "DELETE /_all/_alias/all", {Name: "logs", Kind: db.KindView}: "DELETE /_data_stream/logs"} {
 		if st, err := s.PlanAdmin(db.OpDropObject, ref, nil); err != nil || st[0].Text != want {
 			t.Errorf("%v %v", st, err)
