@@ -191,6 +191,10 @@ type Result struct {
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
 
+	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
+	// cannot be edited.
+	More []*Result
+
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 

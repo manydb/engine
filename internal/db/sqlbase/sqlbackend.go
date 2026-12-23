@@ -241,6 +241,44 @@ func Drain(rows *sql.Rows) error {
 	}
 }
 
+// maxMore is how many results of one statement are kept after the first: a loop can send any number.
+const maxMore = 50
+
+// ReadMore is Drain that keeps the results after the first one in res.More, each with up to limit rows (0 = all).
+func ReadMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) error {
+	left := 0
+	for {
+		for rows.Next() { // what the limit cut
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if !rows.NextResultSet() {
+			break
+		}
+		types, err := rows.ColumnTypes()
+		if err != nil {
+			return fmt.Errorf("read columns: %w", err)
+		}
+		if len(types) == 0 {
+			continue
+		}
+		if len(res.More) == maxMore {
+			left++
+			continue
+		}
+		m, err := ReadRows(rows, types, limit, norm)
+		if err != nil {
+			return err
+		}
+		res.More = append(res.More, m)
+	}
+	if left > 0 {
+		res.Message = strings.TrimSpace(fmt.Sprintf("%s\nThe statement answered with %d results; the last %d are not shown.", res.Message, left+maxMore+1, left))
+	}
+	return rows.Err()
+}
+
 func (b *SQLBackend) args(in []any) []any {
 	if b.Opts.Arg == nil || len(in) == 0 {
 		return in
@@ -344,8 +382,15 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 	}
 	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
-		if err := Drain(rows); err != nil {
+		if err := ReadMore(rows, res, limit, b.Opts.Normalize); err != nil {
 			return nil, err
+		}
+		if b.Opts.TypeName != nil {
+			for _, m := range res.More {
+				for i := range m.Columns {
+					m.Columns[i].Type = b.Opts.TypeName(m.Columns[i].Type)
+				}
+			}
 		}
 		return res, nil
 	}
