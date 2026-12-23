@@ -337,7 +337,7 @@ func (t *tableTab) quickFilter() tea.Cmd {
 	type qf struct{ op, val string }
 	opts := []pickItem{{Label: "= " + val, Value: qf{"=", val}}, {Label: "<> " + val, Value: qf{"<>", val}},
 		{Label: "Contains " + val, Value: qf{"Contains", val}}, {Label: "Has prefix " + val, Value: qf{"Has prefix", val}},
-		{Label: "IN (" + val + ")", Value: qf{"IN", val}}, {Label: "IS NULL", Value: qf{"IS NULL", ""}}, {Label: "IS NOT NULL", Value: qf{"IS NOT NULL", ""}}}
+		{Label: "IN (" + val + ")", Value: qf{"IN", db.ListItem(val)}}, {Label: "IS NULL", Value: qf{"IS NULL", ""}}, {Label: "IS NOT NULL", Value: qf{"IS NOT NULL", ""}}}
 	if v == nil {
 		opts = opts[5:]
 	}

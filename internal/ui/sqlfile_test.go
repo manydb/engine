@@ -159,6 +159,16 @@ func TestSaveKeepsLineEnds(t *testing.T) {
 	fileIs(t, copied, "--\r\nselect 1;\r\nselect 2;\r\n")
 }
 
+// #404: the byte order mark is not in the editor, and is there again in the saved file.
+func TestSaveKeepsTheByteOrderMark(t *testing.T) {
+	h, q, path := openIn(t, "\ufeffselect 1;\n")
+	if q.ed.Text() != "-select 1;\n" {
+		t.Fatalf("the editor holds %q", q.ed.Text())
+	}
+	h.ex(q, "w")
+	fileIs(t, path, "\ufeff-select 1;\n")
+}
+
 func TestLikeFile(t *testing.T) {
 	for _, c := range []struct{ raw, text, want string }{
 		{"a\nb", "a\nc\nb", "a\nc\nb"},
@@ -170,6 +180,8 @@ func TestLikeFile(t *testing.T) {
 		{"a\r\nb", "", ""},
 		{"\r\n", "x", "x"},
 		{"a\rb\rc", "a\nB\nc", "a\rB\rc"},
+		{"\ufeffa\r\nb", "a\nc\nb", "\ufeffa\r\nc\r\nb"},
+		{"\ufeffa", "b", "\ufeffb"},
 		{"x\r\nx\r\nx", "x\nx\nx\nx", "x\r\nx\r\nx\r\nx"},
 	} {
 		if got := likeFile(c.raw, c.text); got != c.want {
