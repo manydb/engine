@@ -17,10 +17,10 @@ type pageReq struct {
 	ResultID      string // the cached copy an editable result is committed from: it grows by the same rows
 }
 
-// execPage fetches the rows after offset ("load more"). In order of preference: from the result's open cursor; as a
-// page of one read-only SELECT (db.PageStatement); by running the statement again with a larger limit. That answers
-// the rows after offset, for an editable result those it does not have yet, and replace=true with the whole result
-// when a cursor or the copy was lost. supported=false comes with the reason.
+// execPage fetches the rows after offset ("load more"): from the result's open cursor, else by running the statement
+// again with a larger limit. That answers the rows an editable result does not have yet, and any other result whole
+// (replace=true): a page of a second run fits below the first only on a server that answers in the same order every time,
+// which few do. supported=false comes with the reason.
 func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	var req pageReq
 	if err := decode(r, &req); err != nil {
@@ -76,37 +76,15 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer release()
-	if stmt, ok := db.PageStatement(dialect, req.Text, req.Limit, req.Offset); ok && req.Cursor == "" { // a result that had a cursor gets a new one below
-		start := time.Now()
-		res, err := sess.Exec(ctx, stmt, 0)
-		if err != nil {
-			return nil, bad("%v", err)
-		}
-		ss.recordOn(sess, req.Text, "editor", time.Since(start), "", "") // what the user ran, not the paging wrapper
-		more := len(res.Rows) >= req.Limit
-		res.Truncated = more
-		out, err := ss.addPage(req, c, res, false)
-		if err != nil {
-			return nil, err
-		}
-		if len(out.Cells) > 0 || !more { // else the rows moved: every one of the page is there already
-			return pageAnswer(out, more, "", ""), nil
-		}
-		notice = db.RerunNotice("its rows moved")
-	}
-	if g := ss.gate([]db.Statement{{Text: req.Text}}); !allowed && (g.Confirm || g.Password) {
+	// one plain SELECT was always paged without asking again; a cursor's entry says that the statement went through the gate
+	_, plain := db.PageStatement(dialect, req.Text, req.Limit, req.Offset)
+	if g := ss.gate([]db.Statement{{Text: req.Text}}); !allowed && !plain && (g.Confirm || g.Password) {
 		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
 	if c == nil {
 		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin})
 		if item.Error != "" {
 			return nil, bad("%s", item.Error)
-		}
-		if _, sql := db.DialectFor(dialect); sql && req.Cursor == "" && req.ResultID == "" { // only the new rows, which are not editable
-			ss.dropResult(item.ResultID)
-			item.ResultID, item.Editable, item.Table = "", false, nil
-			item.Cells = item.Cells[min(req.Offset, len(item.Cells)):]
-			return map[string]any{"supported": true, "result": item, "more": item.Truncated}, nil
 		}
 		ss.forgetCursor(req.Cursor)
 		return map[string]any{"supported": true, "replace": true, "result": item, "more": item.Truncated, "notice": notice}, nil
@@ -152,8 +130,9 @@ func (ss *session) addPage(req pageReq, c *cached, res *db.Result, rerun bool) (
 		}
 	}
 	add := *res
-	add.Rows = db.NewRows(c.res.Rows, res.Rows, key, rerun)
-	if err := ss.grow(req.ResultID, c, add.Rows, res.Truncated); err != nil {
+	var grown db.Grown
+	add.Rows, grown = c.grown.NewRows(c.res.Rows, res.Rows, key, rerun)
+	if err := ss.grow(req.ResultID, c, add.Rows, res.Truncated, grown); err != nil {
 		return resultJSON{}, err
 	}
 	return toJSON(&add, ss.o.Sess.Caps().Dialect, c.cols), nil

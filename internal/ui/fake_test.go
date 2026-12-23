@@ -21,6 +21,8 @@ import (
 
 // fakeSession is an in-memory db.Session with one table, "customers".
 type fakeSession struct {
+	unordered        bool       // its table pages are db.Result.Unordered
+	failSelect       error      // what "select * from customers" fails with
 	from             *db.ObjRef // what Exec says it read (db.Result.From)
 	mu               sync.Mutex
 	rows             [][]any
@@ -171,7 +173,7 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 		}
 		return false
 	}
-	res := &db.Result{HasRows: true}
+	res := &db.Result{HasRows: true, Unordered: f.unordered}
 	var idx []int
 	for i, c := range customerCols {
 		if keep(c.Name) {
@@ -223,6 +225,9 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 		<-ctx.Done()
 		return nil, ctx.Err()
 	case strings.HasPrefix(strings.ToLower(stmt), "select * from customers"):
+		if f.failSelect != nil {
+			return nil, f.failSelect
+		}
 		res := &db.Result{HasRows: true, From: f.from}
 		for _, c := range customerCols {
 			res.Columns = append(res.Columns, db.ResultColumn{Name: c.Name, Type: c.Type})

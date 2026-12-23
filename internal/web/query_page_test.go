@@ -19,7 +19,7 @@ func TestExecPage(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	id := e.open()
 	r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": "select 1", "limit": 1, "offset": 5})
-	if r["supported"] != true || r["more"] != true || !strings.Contains(rf.execs[len(rf.execs)-1], "OFFSET 5") {
+	if r["supported"] != true || r["replace"] != true || rf.execs[len(rf.execs)-1] != "select 1" {
 		t.Fatalf("page = %v execs=%v", r, rf.execs)
 	}
 	if r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": "delete from t", "limit": 1}); r["supported"] != false {
@@ -47,8 +47,9 @@ func (s orderedSess) Exec(_ context.Context, stmt string, limit int) (*db.Result
 	return res, nil
 }
 
-// #38: a statement with a top-level ORDER BY cannot be wrapped. The page still gets past row_limit.
-func TestExecPageOrderBy(t *testing.T) {
+// Without an open result the statement runs again and its answer replaces the one before: the rows behind the offset of a
+// second run would repeat some and leave others out where the server answers in another order each time.
+func TestExecPageRunsAgainAndReplaces(t *testing.T) {
 	e := newEnvCfg(t, "", func(c *config.Config) { c.General.RowLimit = 2 })
 	var limits []int
 	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) {
@@ -59,16 +60,17 @@ func TestExecPageOrderBy(t *testing.T) {
 		return e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": text, "limit": 2, "offset": offset})
 	}
 	for _, c := range []struct {
+		text   string
 		offset int
 		cells  string
 		more   bool
-	}{{2, "[[3] [4]]", true}, {4, "[[5]]", false}, {9, "[]", false}} {
-		r := page("select id from t order by id", c.offset)
-		if r["supported"] != true || r["more"] != c.more || fmt.Sprint(r["result"].(map[string]any)["cells"]) != c.cells {
-			t.Errorf("offset %d: %v", c.offset, r)
+	}{{"select id from t order by id", 2, "[[1] [2] [3] [4]]", true}, {"select id from t", 2, "[[1] [2] [3] [4]]", true}, {"select id from t", 4, "[[1] [2] [3] [4] [5]]", false}} {
+		r := page(c.text, c.offset)
+		if r["supported"] != true || r["replace"] != true || r["more"] != c.more || fmt.Sprint(r["result"].(map[string]any)["cells"]) != c.cells {
+			t.Errorf("%s, offset %d: %v", c.text, c.offset, r)
 		}
 	}
-	if fmt.Sprint(limits) != "[4 6 11]" {
+	if fmt.Sprint(limits) != "[4 4 6]" {
 		t.Errorf("limits = %v", limits)
 	}
 	for _, text := range []string{"select 1; select 2", "delete from t"} {
@@ -85,6 +87,9 @@ func TestExecPageOrderByAsksInSafeMode(t *testing.T) {
 	n := len(e.fake.execs)
 	if r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": "select 1 order by 1", "limit": 1, "offset": 1}); r["supported"] != false || len(e.fake.execs) != n {
 		t.Fatalf("page = %v execs=%v", r, e.fake.execs[n:])
+	}
+	if r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": "select 1", "limit": 1, "offset": 1}); r["supported"] != true { // one plain SELECT may be read on
+		t.Fatalf("page = %v", r)
 	}
 }
 
@@ -340,21 +345,18 @@ func TestGrownResultMergesByKey(t *testing.T) {
 	}
 }
 
-// An engine without cursors answers with subquery pages; they grow the copy as well.
+// An engine without cursors runs the statement again; what is new in it grows the copy as well.
 func TestGrownResultWithoutCursors(t *testing.T) {
 	e, cf := cursorEnv(t, nil)
 	p := &pager{env: e, id: e.open()}
 	rid := p.run(editable, "q1")["resultId"].(string)
 	p.cursor = ""
-	cf.page = bigRows(7)[1:3] // rows moved: the page repeats row 2
-	if r := p.more(rid, 2); ids(r) != "3" || !strings.Contains(cf.execs[1], "OFFSET 2") {
+	all := bigRows(7)
+	cf.rows = [][]any{all[4], all[1], all[3], all[0], all[2], all[5], all[6]} // another order
+	if r := p.more(rid, 2); ids(r) != "5 4" || cf.execs[1] != editable {
 		t.Fatalf("%v %v", r, cf.execs)
 	}
-	cf.page = bigRows(2) // nothing new in it: the statement runs again
-	if r := p.more(rid, 3); ids(r) != "4 5" || !strings.Contains(r["notice"].(string), "ran again") {
-		t.Fatalf("%v %v", r, cf.execs)
-	}
-	if code, r := p.plan(rid, map[int]string{4: "5"}); code != 200 {
+	if code, r := p.plan(rid, map[int]string{2: "5"}); code != 200 {
 		t.Fatalf("%d %v", code, r)
 	}
 }

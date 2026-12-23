@@ -166,6 +166,10 @@ type Result struct {
 	Duration  time.Duration
 	Truncated bool // stopped at the row limit
 
+	// Unordered is set by Rows on one page of several when nothing gives them an order: another page may hold some of
+	// its rows again, and a row may be on none. The UIs say so.
+	Unordered bool
+
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 
@@ -190,6 +194,9 @@ type RowQuery struct {
 	// edited or restored. An export wants the parsed value.
 	AsStored bool
 }
+
+// Cut says whether a page with that many rows is one of several.
+func (q RowQuery) Cut(rows int) bool { return q.Limit > 0 && (q.Offset > 0 || rows >= q.Limit) }
 
 // RowID is a key cell that carries the version of the row it was read from, for an engine that makes a write conditional
 // on it (Elasticsearch). It reads and prints as ID. Rows returns it when RowQuery.AsStored is set.

@@ -1,8 +1,12 @@
 package ui
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
+
+	"manydb/internal/config"
 )
 
 func TestLoadMoreReadsOnInTheOpenCursor(t *testing.T) {
@@ -80,6 +84,52 @@ func TestLoadMoreWithoutCursorsRunsAgain(t *testing.T) {
 	if len(cf.execs) != 2 || q.res[0].rows != 4 || strings.Contains(h.screen(), "ran again") {
 		t.Fatalf("%v: %d rows", cf.execs, q.res[0].rows)
 	}
+}
+
+// The second run replaces the first one's rows: that is said when they come in another order, and a run that fails
+// leaves the rows on screen.
+func TestLoadMoreSaysWhenTheOrderChanged(t *testing.T) {
+	h, cf := cursorHarness(t, 9)
+	q := h.queryTab()
+	q.ed.SetText("select * from customers group by id") // not editable, so the re-run replaces it
+	h.run("run_current")
+	q.focusResults = true
+	q.res[0].closeCursor()
+	h.run("load_more")
+	if q.res[0].rows != 4 || strings.Contains(h.screen(), "another order") {
+		t.Fatalf("%d rows", q.res[0].rows)
+	}
+	q.res[0].closeCursor()
+	slices.Reverse(cf.fakeSession.rows)
+	h.run("load_more")
+	if q.res[0].rows != 8 || q.res[0].grid.Rows[0].Cur[0] != int64(9) {
+		t.Fatalf("%d rows", q.res[0].rows)
+	}
+	h.want("came in another order")
+	q.res[0].closeCursor()
+	cf.failSelect = errors.New("timeout exceeded")
+	h.run("load_more")
+	h.want("timeout exceeded")
+	if rv := q.res[0]; rv.isErr || rv.rows != 8 || !rv.trunc || q.running {
+		t.Fatalf("%d rows, error %v", rv.rows, rv.isErr)
+	}
+	cf.failSelect = nil
+	if h.run("load_more"); q.res[0].rows != 9 {
+		t.Fatalf("%d rows", q.res[0].rows)
+	}
+}
+
+func TestTablePageWithoutAnOrderSaysSo(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.General.RowLimit = 2 })
+	h.connect()
+	h.openCustomers()
+	h.wantNot("no fixed order")
+	h.fake.unordered = true
+	h.run("reload")
+	h.want("no fixed order")
+	h.wantNot("a row may be on two of them") // told with the first page that can hold a row again
+	h.run("next_page")
+	h.want("a row may be on two of them")
 }
 
 // editFirst changes the name in the first row and marks the second row for deletion.

@@ -3,6 +3,7 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -50,34 +51,45 @@ func holdsMasked(v any) bool {
 	return false
 }
 
+// Grown is what NewRows has to remember from one page of a result to the next. The zero value is for a fresh result.
+type Grown struct {
+	owed map[string]int // rows the result shows that its present run has not brought yet, by rowID
+}
+
 // NewRows picks the rows of a later read that belong below old, the rows a result already shows, so that those keep
 // their place (pending edits point at them). fresh is the next page, or with rerun the whole statement from row 1
 // read again. key holds the columns that identify a row: a row that is already there is left out, whatever moved in
-// between. Without a key, or when its values do not tell the rows apart (a masked key), the position decides.
-func NewRows(old, fresh [][]any, key []int, rerun bool) [][]any {
-	byPlace := fresh
-	if rerun {
-		byPlace = fresh[min(len(old), len(fresh)):]
+// between. Without a key, or when its values do not tell the rows apart (a masked key), the next page is all new, and of
+// a second run the rows that old does not hold as often: engines answer it in another order (ClickHouse always does), so
+// what old holds beyond them comes on a later page and is left out there.
+func (g Grown) NewRows(old, fresh [][]any, key []int, rerun bool) ([][]any, Grown) {
+	noKey := func() ([][]any, Grown) {
+		if rerun {
+			g = Grown{make(map[string]int, len(old))}
+			for _, r := range old {
+				g.owed[rowID(r)]++
+			}
+		}
+		return g.unseen(fresh)
 	}
 	if len(key) == 0 {
-		return byPlace
+		return noKey()
 	}
 	have := make(map[string]bool, len(old)+len(fresh))
 	id := func(r []any) (string, bool) {
-		var b strings.Builder
-		for _, c := range key {
+		vals := make([]any, len(key))
+		for i, c := range key {
 			if c >= len(r) || IsNull(r[c]) || HoldsMasked(r[c]) {
 				return "", false
 			}
-			v := FormatValue(r[c])
-			fmt.Fprintf(&b, "%d:%s", len(v), v)
+			vals[i] = r[c]
 		}
-		return b.String(), true
+		return rowID(vals), true
 	}
 	for _, r := range old {
 		k, ok := id(r)
 		if !ok || have[k] {
-			return byPlace
+			return noKey()
 		}
 		have[k] = true
 	}
@@ -86,12 +98,59 @@ func NewRows(old, fresh [][]any, key []int, rerun bool) [][]any {
 	for _, r := range fresh {
 		k, ok := id(r)
 		if !ok || seen[k] {
-			return byPlace
+			return noKey()
 		}
 		seen[k] = true
 		if !have[k] {
 			out = append(out, r)
 		}
 	}
-	return out
+	return out, Grown{}
+}
+
+// rowID is one text for the values of a row.
+func rowID(vals []any) string {
+	var b strings.Builder
+	for _, v := range vals {
+		if IsNull(v) {
+			b.WriteString("-:")
+			continue
+		}
+		t := FormatValue(v)
+		fmt.Fprintf(&b, "%d:%s", len(t), t)
+	}
+	return b.String()
+}
+
+// unseen is fresh less what is owed, and what is owed after it.
+func (g Grown) unseen(fresh [][]any) (out [][]any, left Grown) {
+	if len(g.owed) == 0 {
+		return fresh, Grown{}
+	}
+	g.owed = maps.Clone(g.owed) // the caller may have to keep the old account
+	for _, r := range fresh {
+		k := rowID(r)
+		switch n := g.owed[k]; n {
+		case 0:
+			out = append(out, r)
+		case 1:
+			delete(g.owed, k)
+		default:
+			g.owed[k] = n - 1
+		}
+	}
+	return out, g
+}
+
+// StartsWith says whether the rows of a second run begin with old, the ones of the first.
+func StartsWith(rows, old [][]any) bool {
+	if len(rows) < len(old) {
+		return false
+	}
+	for i, r := range old {
+		if rowID(r) != rowID(rows[i]) {
+			return false
+		}
+	}
+	return true
 }
