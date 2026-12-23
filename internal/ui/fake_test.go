@@ -77,10 +77,9 @@ func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }
 func (f *fakeSession) Close() error               { return nil }
 func (f *fakeSession) CurrentDatabase() string {
-	if f.curDB != "" {
-		return f.curDB
-	}
-	return "shop"
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return orStr(f.curDB, "shop")
 }
 func (f *fakeSession) CurrentSchema() string { return orStr(f.schema, "public") }
 func (f *fakeSession) SetSchema(_ context.Context, name string) error {
@@ -88,6 +87,8 @@ func (f *fakeSession) SetSchema(_ context.Context, name string) error {
 	return nil
 }
 func (f *fakeSession) UseDatabase(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.curDB = name
 	return nil
 }
@@ -203,6 +204,9 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 	f.mu.Lock()
 	f.execs = append(f.execs, stmt)
 	f.mu.Unlock()
+	if name, ok := db.UseTarget(stmt); ok {
+		return &db.Result{Message: "Database changed"}, f.UseDatabase(ctx, name)
+	}
 	switch {
 	case strings.HasPrefix(stmt, "EXPLAIN (FORMAT JSON"):
 		plan := `[{"Plan":{"Node Type":"Hash Join","Total Cost":12.5,"Plan Rows":3,"Plans":[{"Node Type":"Seq Scan","Relation Name":"customers","Total Cost":1.5,"Plan Rows":3}]}}]`
@@ -438,10 +442,23 @@ type pinnedFake struct {
 	owner  *fakeSession
 	closed bool
 	execs  []string
+	name   string // the database a USE on this connection went to
+}
+
+func (p *pinnedFake) CurrentDatabase() string {
+	p.owner.mu.Lock()
+	defer p.owner.mu.Unlock()
+	return orStr(p.name, orStr(p.owner.curDB, "shop"))
 }
 
 func (p *pinnedFake) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	p.execs = append(p.execs, stmt)
+	if name, ok := db.UseTarget(stmt); ok {
+		p.owner.mu.Lock()
+		defer p.owner.mu.Unlock()
+		p.name = name
+		return &db.Result{Message: "Database changed"}, nil
+	}
 	return p.fakeSession.Exec(ctx, stmt, limit)
 }
 func (p *pinnedFake) Close() error { p.closed = true; return nil }

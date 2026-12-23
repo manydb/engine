@@ -58,6 +58,8 @@ type OpenTab struct {
 	Text string `json:"text,omitempty"`
 	// SavedAs is the saved query (its path) a "sql" tab edits, so auto-save keeps writing to it after a restore.
 	SavedAs string `json:"saved_as,omitempty"`
+	// Database is where a "table" tab was open: the next connect may land on another one, with a table of the same name.
+	Database string `json:"database,omitempty"`
 }
 
 // State is the JSON file with everything the UI remembers between runs.

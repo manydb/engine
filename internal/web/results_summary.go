@@ -17,6 +17,7 @@ func (ss *session) runSummary(r *http.Request, sess db.Session, stmts []db.Stmt,
 	var firstErrs []string
 	for _, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, false, execRun{pin: pin})
+		stop := it.after(ss, execRun{pin: pin}, ran, len(stmts))
 		ran++
 		ms += it.DurationMs
 		rows += it.Affected
@@ -28,9 +29,9 @@ func (ss *session) runSummary(r *http.Request, sess db.Session, stmts []db.Stmt,
 			if len(firstErrs) < 5 {
 				firstErrs = append(firstErrs, fmt.Sprintf("statement %d: %s", ran, it.Error))
 			}
-			if ss.srv.o.Cfg.Editor.ReturnOnError {
-				break
-			}
+		}
+		if stop {
+			break
 		}
 		if r.Context().Err() != nil {
 			break

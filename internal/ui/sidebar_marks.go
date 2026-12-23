@@ -63,7 +63,7 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 	f := newForm(strings.ToUpper(verb[:1])+verb[1:]+" "+plural(len(refs), "table")+"?", []formField{
 		{Kind: fLabel, Value: strings.Join(names, ", ")},
 		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
-		{Kind: fLabel, Value: s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
+		{Kind: fLabel, Value: s.w.onPlace(refs[0]) + s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
 		{Key: "confirm", Label: "Type " + word, Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
 		var stmts []db.Statement

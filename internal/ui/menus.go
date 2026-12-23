@@ -466,7 +466,7 @@ func (s *sidebar) dropDatabase(name string) tea.Cmd {
 		return s.w.a.say("the open database cannot be dropped; open another one first")
 	}
 	f := newForm("Drop "+name+"?", []formField{
-		{Key: "warn", Label: "", Kind: fLabel, Value: "This deletes the database and everything in it."},
+		{Key: "warn", Label: "", Kind: fLabel, Value: "This deletes the database and everything in it from " + s.w.conn.Name + "."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(map[string]string) tea.Cmd { return s.databaseAdmin(db.OpDropDatabase, name, nil, "dropped") })
 	f.validate = func(v map[string]string) error {

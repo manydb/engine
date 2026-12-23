@@ -215,7 +215,7 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		s.w.tabs, s.w.cur, s.w.focusSB = nil, 0, true
 		s.w.panes.reset()
-		s.sel, s.top = 0, 0
+		s.sel, s.top, s.w.shown = 0, 0, s.w.sess.CurrentDatabase()
 		s.w.forget(nil)
 		return tea.Batch(s.load(), s.w.a.say("now using %s", m.name))
 	}
@@ -913,7 +913,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	f := newForm(verb+" "+ref.Name+"?", []formField{
 		{Key: "cascade", Label: "Cascade", Kind: fBool, Value: "false"},
 		{Key: "restart", Label: "Restart identity", Kind: fBool, Value: "false", Show: func(map[string]string) bool { return op == db.OpTruncate && s.w.caps.Dialect == "postgres" }},
-		{Key: "warn", Label: "", Kind: fLabel, Value: s.w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
+		{Key: "warn", Label: "", Kind: fLabel, Value: s.w.onPlace(ref) + s.w.lostNote(ref) + "This cannot be undone. Type the name to confirm."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
 		opts["cascade"], opts["restart_identity"] = v["cascade"], v["restart"]
@@ -1169,6 +1169,9 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			unknown := ""
 			if r.h.Unknown { // a commit the server did not confirm
 				unknown = th.Warn.Render("? ")
+			}
+			if db := s.w.sess.CurrentDatabase(); r.h.Database != "" && r.h.Database != db { // the list is of the connection
+				unknown += th.Dim.Render(r.h.Database + ": ")
 			}
 			line = fit(" "+th.Dim.Render(fit(when, 6))+" "+unknown+strings.Join(strings.Fields(r.h.SQL), " "), W)
 		}

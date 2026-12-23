@@ -82,16 +82,20 @@ func TestSortAndImport(t *testing.T) {
 }
 
 func TestHistoryExportImport(t *testing.T) {
-	in := []HistoryEntry{{Time: time.Date(2026, 10, 28, 1, 2, 3, 4, time.UTC), Database: "d", SQL: "select 'a,b'\nfrom t", Duration: 12 * time.Millisecond, Source: "editor"}}
+	in := []HistoryEntry{{Time: time.Date(2026, 10, 28, 1, 2, 3, 4, time.UTC), Database: "d", SQL: "select 'a,b'\nfrom t", Duration: 12 * time.Millisecond, Source: "editor", Unknown: true}}
 	for _, f := range []string{"csv", "json"} {
 		var buf bytes.Buffer
 		if err := ExportHistory(&buf, in, f); err != nil {
 			t.Fatal(err)
 		}
 		out, err := ImportHistory(&buf)
-		if err != nil || len(out) != 1 || !out[0].Time.Equal(in[0].Time) || out[0].SQL != in[0].SQL || out[0].Duration != in[0].Duration || out[0].Source != "editor" {
+		if err != nil || len(out) != 1 || !out[0].Time.Equal(in[0].Time) || out[0].SQL != in[0].SQL || out[0].Duration != in[0].Duration || out[0].Source != "editor" || !out[0].Unknown {
 			t.Fatalf("%s: %+v %v", f, out, err)
 		}
+	}
+	old, err := ImportHistory(strings.NewReader("time,database,sql,duration_ms,source\n2026-10-28T01:02:03Z,d,select 1,12,editor\n")) // written before the unknown column
+	if err != nil || len(old) != 1 || old[0].Unknown || old[0].SQL != "select 1" {
+		t.Fatalf("a file of an older version: %+v %v", old, err)
 	}
 	if ExportHistory(&bytes.Buffer{}, in, "xml") == nil {
 		t.Fatal("unknown format accepted")

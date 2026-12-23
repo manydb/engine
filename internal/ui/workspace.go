@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -89,6 +90,9 @@ type Workspace struct {
 	// gen counts session changes (database switch, reconnect, reload). Messages created under an
 	// older generation are dropped: their rows, columns and errors belong to another database.
 	gen   int
+	stale bool         // typed DDL ran: the sidebar is read again when the run is over
+	shown string       // the database the tabs and the sidebar belong to (see follow)
+	held  []Overlay    // dialogs that came while another workspace was on screen (see App.late)
 	panes paneState    // split panes and back/forward history (panes.go)
 	con   consoleState // the console pane: cursor, find, errors only (console.go)
 }
@@ -110,7 +114,7 @@ func newWorkspace(a *App, id int, c config.Connection, o *Opened) *Workspace {
 	if err != nil {
 		lvl = safemode.Safe2
 	}
-	w := &Workspace{a: a, id: id, conn: c, o: o, sess: o.Sess, caps: o.Sess.Caps(), level: lvl, showSB: true, focusSB: true, meta: map[db.ObjRef][]db.Column{}}
+	w := &Workspace{a: a, id: id, conn: c, o: o, sess: o.Sess, caps: o.Sess.Caps(), level: lvl, showSB: true, focusSB: true, meta: map[db.ObjRef][]db.Column{}, shown: o.Sess.CurrentDatabase()}
 	w.sb = newSidebar(w)
 	return w
 }
@@ -269,12 +273,31 @@ func (w *Workspace) asyncCancel(tab int, f func(ctx context.Context, sess db.Ses
 }
 
 func (w *Workspace) handle(m wsMsg) tea.Cmd {
+	cmd := w.route(m)
+	qd, ok := m.msg.(queryDoneMsg)
+	if !ok {
+		return cmd
+	}
+	w.stale = w.stale || qd.err == nil && db.ChangesObjects(w.caps.Dialect, qd.stmt.Text)
+	for _, t := range w.tabs {
+		if q := queryOf(t); q != nil && q.ID() == m.tab && q.running { // once, when the run is over
+			return cmd
+		}
+	}
+	if !w.stale {
+		return cmd
+	}
+	w.stale, w.meta = false, map[db.ObjRef][]db.Column{}
+	return tea.Batch(cmd, w.sb.load())
+}
+
+func (w *Workspace) route(m wsMsg) tea.Cmd {
 	if _, apply := m.msg.(applyDoneMsg); !apply && m.gen != w.gen {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
 			qd.drop()
 			for _, t := range w.tabs {
 				if q := queryOf(t); q != nil && q.ID() == m.tab && q.batch == qd.batch {
-					return q.Cancel()
+					return tea.Batch(q.Cancel(), w.follow())
 				}
 			}
 		}
@@ -299,15 +322,19 @@ func (w *Workspace) handle(m wsMsg) tea.Cmd {
 	if m.tab < 0 {
 		return w.sb.handle(m.msg)
 	}
+	var moved tea.Cmd
+	if _, ok := m.msg.(queryDoneMsg); ok {
+		moved = w.follow() // before the next statement starts: it must not be taken for one of the old database
+	}
 	for _, t := range w.tabs {
 		if t.ID() == m.tab {
-			return t.Handle(m.msg)
+			return tea.Batch(moved, t.Handle(m.msg))
 		}
 	}
 	if d, ok := m.msg.(interface{ drop() }); ok {
 		d.drop()
 	}
-	return nil // tab closed meanwhile
+	return moved // tab closed meanwhile
 }
 
 func (w *Workspace) log(sql string, dur time.Duration, err error) {
@@ -318,15 +345,16 @@ func (w *Workspace) log(sql string, dur time.Duration, err error) {
 // record writes an executed statement to the console and, when it changed something or came from
 // the user, to the per-connection history.
 func (w *Workspace) record(sql, source string, dur time.Duration, err error) {
-	w.recordCommit(sql, source, dur, err, "", "")
+	w.recordCommit("", sql, source, dur, err, "", "")
 }
 
-// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit.
-func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err error, original, commit string) {
+// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit, and for one
+// that ran on another database than the workspace is on (on, else "").
+func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err error, original, commit string) {
 	w.log(sql, dur, err)
 	unknown := db.OutcomeUnknown(err)
 	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
-		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: w.sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
+		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
 		w.sb.hist = nil // reload lazily
 	}
 }
@@ -335,11 +363,16 @@ func (w *Workspace) recordCommit(sql, source string, dur time.Duration, err erro
 
 // gate asks for confirmation / password according to the safe-mode level, then runs run.
 func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
+	return w.gateAt(w.where(w.sess.CurrentSchema()), stmts, run)
+}
+
+// gateAt is gate for statements that go to place (see where).
+func (w *Workspace) gateAt(place string, stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
 	if w.conn.ReadOnly && db.WritesRefused(w.caps.Dialect, stmts) { // every engine, not only the ones whose driver guards itself
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
 	readOnly := true
-	var lines []string
+	lines := []string{"On " + place}
 	for _, s := range stmts {
 		if !s.ReadOnly && !db.IsReadOnly(w.caps.Dialect, s.Text) {
 			readOnly = false
@@ -356,7 +389,7 @@ func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
 		pw := w.o.Password
 		f := newForm(w.level.Label()+": enter the database password", []formField{
 			{Key: "pw", Label: "Password", Kind: fSecret},
-			{Key: "sql", Label: "", Kind: fLabel, Value: visible(truncLines(lines, 3))},
+			{Key: "sql", Label: "", Kind: fLabel, Value: visible(lines[0] + ": " + truncLines(lines[1:], 3))},
 		}, func(map[string]string) tea.Cmd { return run() })
 		f.validate = func(v map[string]string) error {
 			if v["pw"] != pw {
@@ -397,7 +430,10 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 	if w.applying {
 		return w.a.say("a change is still being sent; wait for it to finish")
 	}
-	return w.gate(stmts, func() tea.Cmd {
+	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), stmts, func() tea.Cmd {
+		if now := w.sess.CurrentDatabase(); sess == w.sess && now != w.shown { // a USE ran while a dialog was up
+			return w.a.fail(fmt.Errorf("nothing was sent: this was prepared on %s, and the connection is on %s now", w.shown, now))
+		}
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
 		id, atomic := w.id, w.caps.Transactions && !hasDDL(stmts) && !(sess != w.sess && w.caps.Dialect == "mysql")
@@ -575,7 +611,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			if i == 0 {
 				orig = m.original
 			}
-			w.recordCommit(s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
+			w.recordCommit("", s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
 		}
 		if m.err != nil {
 			title := "Statement failed (nothing was committed)"
@@ -887,17 +923,17 @@ func (w *Workspace) discard() tea.Cmd {
 
 func (w *Workspace) reconnect() tea.Cmd {
 	c := w.conn
-	c.Database = w.sess.CurrentDatabase() // come back to the database that is open now, not the configured one
 	idx := w.a.active
 	w.a.push(&confirmDlg{title: "Reconnect " + c.Name + "?", lines: []string{"The connection is reopened; tabs stay, unsent edits are kept."}, yes: "Reconnect", onYes: func() tea.Cmd {
 		if w.reconnCancel != nil {
 			return w.a.say("already reconnecting (cancel_queries stops it)")
 		}
-		connect := w.a.d.Connect
+		c.Database = w.sess.CurrentDatabase() // come back to the database that is open now, not the configured one
+		connect, schema := w.a.d.Connect, w.sess.CurrentSchema()
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		w.reconnCancel = cancel
 		return tea.Batch(w.a.say("reconnecting to %s…", c.Name), func() tea.Msg {
-			o, err := connect(ctx, c)
+			o, err := reopen(ctx, connect, c, schema)
 			return reconnectedMsg{ws: w.id, idx: idx, o: o, err: err}
 		})
 	}})

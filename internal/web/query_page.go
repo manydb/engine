@@ -82,7 +82,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, bad("%v", err)
 		}
-		ss.record(req.Text, "editor", time.Since(start), "") // what the user ran, not the paging wrapper
+		ss.recordOn(sess, req.Text, "editor", time.Since(start), "", "") // what the user ran, not the paging wrapper
 		more := len(res.Rows) >= req.Limit
 		res.Truncated = more
 		out, err := ss.addPage(req, c, res, false)
@@ -116,7 +116,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	ss.record(req.Text, "editor", time.Since(start), "")
+	ss.recordOn(sess, req.Text, "editor", time.Since(start), "", "")
 	out, err := ss.addPage(req, c, res, true)
 	if err != nil {
 		if cur != nil {

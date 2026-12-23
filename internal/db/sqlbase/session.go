@@ -510,14 +510,25 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
-	if s.Conn.ReadOnly && !db.IsReadOnly(s.E.Dialect.Name, stmt) {
+	name, use := db.UseTarget(stmt)
+	use = use && s.E.Dialect.Name == "mssql"
+	if s.Conn.ReadOnly && !use && !db.IsReadOnly(s.E.Dialect.Name, stmt) {
 		return nil, ErrReadOnly
 	}
 	db.YieldFor(db.CursorServer(s.Conn), s.E.Dialect.Name, stmt)
 	start := time.Now()
+	if b, _ := s.B.(*SQLBackend); use && (b == nil || !b.pinned) { // a pinned connection keeps what USE does to it
+		if err := s.UseDatabase(ctx, name); err != nil {
+			return nil, err
+		}
+		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
+	}
 	res, err := s.B.Query(ctx, stmt, nil, limit)
 	if err != nil {
 		return nil, err
+	}
+	if use {
+		s.SetCurrent(name, s.CurrentSchema())
 	}
 	if !res.HasRows {
 		if res.Message == "" {

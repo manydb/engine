@@ -582,6 +582,22 @@ type execItem struct {
 	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
+	halt bool // the statement that failed decides where the ones after it look for their tables
+}
+
+// after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
+func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
+	if it.Error == "" {
+		if note := db.LostSetting(ss.o.Sess.Caps().Dialect, []db.Stmt{{Text: it.Stmt}}); note != "" && i == n-1 && (run.pin == "" || run.auto) {
+			it.Message = strings.TrimSpace(it.Message + "\n" + note)
+		}
+		return false
+	}
+	if it.halt && i < n-1 {
+		it.Error += "\n" + db.NotRun(n-1-i)
+		return true
+	}
+	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
 }
 
 // execPrep decodes an exec request and does everything before the first statement runs:
@@ -601,6 +617,7 @@ func (x execRun) done(ss *session, ran []string) map[string]any {
 	pinned, inTx := ss.afterRun(x.pin, x.auto, ran)
 	// USE changes the session's database: the page learns it here
 	out := map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
+	out["objects"] = slices.ContainsFunc(ran, func(s string) bool { return db.ChangesObjects(ss.o.Sess.Caps().Dialect, s) }) // the page reads its lists again
 	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
 		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
 	}
@@ -675,6 +692,11 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	if err := ss.check(g, req.Confirmed, req.Password); err != nil {
 		if ae, ok := err.(*apiErr); ok {
 			ae.Extra["statements"] = shown
+			if req.Pin != "" { // a typed USE moves only the tab's own connection: the question names where that one is
+				if sess, perr := ss.pinned(req.Pin); perr == nil {
+					ae.Extra["on"] = map[string]string{"database": sess.CurrentDatabase(), "schema": sess.CurrentSchema()}
+				}
+			}
 		}
 		return nil, 0, nil, run, err
 	}
@@ -717,19 +739,29 @@ const maxEditablePerBatch = 10
 // run says which query tab it is for, and its connection.
 func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit int, editable bool, run execRun) execItem {
 	start := time.Now()
-	on := ss.o.Sess.CurrentDatabase()
-	res, cur, err := ss.query(r, sess, st.Text, limit, run.tab)
+	on, dialect := ss.o.Sess.CurrentDatabase(), ss.o.Sess.Caps().Dialect
+	var res *db.Result
+	var cur db.Cursor
+	var err error
+	send := func() { res, cur, err = ss.query(r, sess, st.Text, limit, run.tab) }
+	if sess == ss.o.Sess && db.SwitchesDatabase(dialect, st.Text) {
+		if werr := ss.typedUse(r, send); werr != nil {
+			err = werr
+		}
+	} else {
+		send()
+	}
 	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
 		ss.resetCaches()
 	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
-		item.Error = err.Error()
+		item.Error, item.halt = err.Error(), db.MovesNames(dialect, st.Text) || db.SwitchesDatabase(dialect, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
 		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
 	}
-	if run.pin != "" && db.MovesNames(ss.o.Sess.Caps().Dialect, st.Text) {
+	if run.pin != "" && db.MovesNames(dialect, st.Text) {
 		ss.moved(run.pin)
 	}
 	item.resultJSON = toJSON(res, nil)
@@ -743,7 +775,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
-	ss.record(st.Text, "editor", time.Since(start), "")
+	ss.recordOn(sess, st.Text, "editor", time.Since(start), "", "")
 	return item
 }
 
@@ -764,9 +796,10 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 	} else {
 		for i, st := range stmts {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
+			stop := item.after(ss, run, i, len(stmts))
 			out, ran = append(out, item), append(ran, st.Text)
-			if item.Error != "" && ss.srv.o.Cfg.Editor.ReturnOnError {
-				break // otherwise later statements still run, each with its own error tab
+			if stop {
+				break
 			}
 		}
 	}
@@ -776,18 +809,18 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 }
 
 func (ss *session) record(sql, source string, dur time.Duration, orig string) {
-	ss.recordCommit(sql, source, dur, orig, "")
+	ss.recordOn(ss.o.Sess, sql, source, dur, orig, "")
 }
 
-// recordCommit is record for a statement of a commit whose rows were logged under the id commit.
-func (ss *session) recordCommit(sql, source string, dur time.Duration, orig, commit string) {
+// recordOn is record for a statement that ran on sess: a tab's own connection may be on another database. commit is the
+// id of a commit whose rows were logged.
+func (ss *session) recordOn(sess db.Session, sql, source string, dur time.Duration, orig, commit string) {
 	ss.srv.con.add(ss.conn.Name, sql)
-	ss.addHistory(store.HistoryEntry{SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+	ss.addHistory(store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
 }
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		e.Database = ss.o.Sess.CurrentDatabase()
 		h.Append(ss.conn.Name, e)
 	}
 }
@@ -994,7 +1027,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
-				e := store.HistoryEntry{SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
+				e := store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
 				if i == 0 {
 					e.Original = rows.String()
 				}
@@ -1025,7 +1058,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if i == 0 { // one record per commit, on its first statement
 			o = orig
 		}
-		ss.recordCommit(st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
+		ss.recordOn(sess, st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
 	}
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
