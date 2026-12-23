@@ -59,9 +59,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			(dialect == "influxql" || !InfluxSQLInsert.MatchString(text[i:])):
 			i = linesEnd(text, i)
 		case dialect == "mongo" && c == '/' && i+1 < n && text[i+1] == '/': // JavaScript line comment; -- is an operator there
-			for i < n && text[i] != '\n' {
-				i++
-			}
+			i = jsLineEnd(text, i)
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
@@ -184,6 +182,20 @@ func atLineStart(s string, i int) bool {
 	return i == 0 || s[i-1] == '\n'
 }
 
+// jsNewline reports whether JavaScript ends a line at s[i]: \n, \r, U+2028 or U+2029. Taking \n alone hid the code
+// after "//x\r" from Split and from the read-only check.
+func jsNewline(s string, i int) bool {
+	return s[i] == '\n' || s[i] == '\r' || strings.HasPrefix(s[i:], "\u2028") || strings.HasPrefix(s[i:], "\u2029")
+}
+
+// jsLineEnd is the index of the first line end at or after i, or len(s).
+func jsLineEnd(s string, i int) int {
+	for i < len(s) && !jsNewline(s, i) {
+		i++
+	}
+	return i
+}
+
 // jsRegexEnd returns the index after a JavaScript regex literal starting at s[i] (flags are left to the
 // caller's word scan), or 0 when the '/' is a division or the literal is not closed on its line.
 // shortcut: decides by the previous byte only, so `) / x /` or `} /re/` read as division; fine for shell one-liners.
@@ -198,7 +210,7 @@ func jsRegexEnd(s string, i int) int {
 	class := false
 	for k := i + 1; k < len(s); k++ {
 		switch {
-		case s[k] == '\n':
+		case jsNewline(s, k):
 			return 0
 		case s[k] == '\\':
 			k++

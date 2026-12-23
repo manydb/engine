@@ -265,7 +265,7 @@ func TestParseDoc(t *testing.T) {
 		if i >= 4 && i < 7 || i == len(bad)-1 { // server-side JS and arrays are refused after parsing
 			continue
 		}
-		if prg, err := goja.Parse("", "("+b+"\n)"); err == nil && len(prg.Body) == 1 && plainValue(prg.Body[0].(*ast.ExpressionStatement).Expression) {
+		if prg, err := goja.Parse("", "("+b+"\n)"); err == nil && len(prg.Body) == 1 && db.MongoPlainValue(prg.Body[0].(*ast.ExpressionStatement).Expression) {
 			t.Errorf("%s: AST check accepted it", b)
 		}
 	}
