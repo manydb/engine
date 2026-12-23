@@ -71,18 +71,36 @@ func (ss *session) lockDatabase() (unlock func(), err error) {
 }
 
 // typedUse runs a USE that came as SQL. It waits like a switch made in the app, so a script or a job of another tab does
-// not go on in the new database. A request that holds the lock for reading lets go for that long.
+// not go on in the new database. A request that holds the lock for reading lets go for that long; when another tab switched in
+// the gap before it is held again, the error stops the rest of the script.
 func (ss *session) typedUse(r *http.Request, use func()) error {
-	held := r.Context().Value(holdsKey{}) != nil
-	if held {
-		ss.dbMu.RUnlock()
-		defer ss.dbMu.RLock()
+	run := func() (database, schema string, err error) {
+		unlock, err := ss.lockDatabase()
+		if err != nil {
+			return "", "", err
+		}
+		defer unlock()
+		use()
+		return ss.o.Sess.CurrentDatabase(), ss.o.Sess.CurrentSchema(), nil
 	}
-	unlock, err := ss.lockDatabase()
-	if err != nil {
+	if r.Context().Value(holdsKey{}) == nil {
+		_, _, err := run()
 		return err
 	}
-	defer unlock()
-	use()
-	return nil
+	var database, schema string
+	var err error
+	func() {
+		ss.dbMu.RUnlock()
+		defer ss.dbMu.RLock() // after a panic too: the request unlocks it once more
+		if database, schema, err = run(); useGap != nil {
+			useGap()
+		}
+	}()
+	if now := ss.o.Sess.CurrentDatabase(); err == nil && (now != database || ss.o.Sess.CurrentSchema() != schema) {
+		return fmt.Errorf("another tab switched the connection to %s right after this statement; the script stops here", now)
+	}
+	return err
 }
+
+// useGap lets a test act between the two locks of typedUse.
+var useGap func()

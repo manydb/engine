@@ -94,9 +94,10 @@ func (m pageDoneMsg) drop() { go m.cursor.Close() }
 func (t *queryTab) nextPage(rv *resultView) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.running, t.queue, t.cancel, t.batch, t.started = true, nil, cancel, t.batch+1, time.Now()
-	ws, tab, gen, m, page := t.ws.id, t.id, t.ws.gen, pageDoneMsg{batch: t.batch, rv: rv, cursor: rv.cursor}, rv.page
+	app, ws, tab, gen, m, page := t.ws.a, t.ws.id, t.id, t.ws.gen, pageDoneMsg{batch: t.batch, rv: rv, cursor: rv.cursor}, rv.page
 	rv.cursor = nil // with the message until the page is in
 	return tea.Batch(func() tea.Msg {
+		defer app.working()()
 		m.res, m.err = m.cursor.Next(ctx, page)
 		return wsMsg{ws: ws, tab: tab, gen: gen, msg: m}
 	}, t.timeoutTick())
