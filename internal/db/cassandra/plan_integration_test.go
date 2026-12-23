@@ -3,6 +3,7 @@ package cassandra
 import (
 	"context"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -302,5 +303,21 @@ func TestIntegrationApplyBatch(t *testing.T) {
 	}
 	if batchable(many) || batchable(many[:1]) || !batchable(many[:2]) {
 		t.Error("batchable thresholds")
+	}
+}
+
+// Statements that cannot share a batch run one by one: the ones before the failure stay.
+func TestIntegrationFailedCommitNamesTheSavedChanges(t *testing.T) {
+	s := open(t)
+	qaTables(t, s, []string{"qa_half"}, "CREATE TABLE qa_half (k text PRIMARY KEY, v int)", "INSERT INTO qa_half (k, v) VALUES ('a', 1)")
+	ins := func(k any) db.Change {
+		return db.Change{Kind: db.Insert, ObjRef: ref("qa_half"), Set: []db.KeyVal{{Col: "k", Val: k}, {Col: "v", Val: "2"}}}
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref("qa_half"), Key: []db.KeyVal{{Col: "k", Val: "a"}}}, ins("new"), ins(db.Empty), ins("last")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved := db.SavedChanges(st, s.Apply(context.Background(), st)); !slices.Equal(saved, []bool{true, true, false, false}) {
+		t.Errorf("saved %v", saved)
 	}
 }

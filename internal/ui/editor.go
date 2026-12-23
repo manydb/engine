@@ -478,18 +478,17 @@ func (e *Editor) scroll() {
 		if e.cur.row < e.top {
 			e.top = e.cur.row
 		}
-		for e.top < e.cur.row {
-			n := e.rowInWrap()
-			for r := e.top; r < e.cur.row; r++ {
-				if !hid[r] {
-					n += e.chunks(r)
+		// Up from the cursor's line to the first line that still leaves the cursor on screen: a jump measures the lines
+		// of one screen, not every line it passes.
+		top := e.cur.row
+		for n := e.rowInWrap(); top > e.top && n < e.H; top-- {
+			if !hid[top-1] {
+				if n += e.chunks(top - 1); n >= e.H {
+					break
 				}
 			}
-			if n < e.H {
-				break
-			}
-			e.top++
 		}
+		e.top = top
 		return
 	}
 	if hid, _ := e.foldInfo(); hid != nil {

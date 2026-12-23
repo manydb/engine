@@ -1,6 +1,7 @@
 package sqlbase
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,6 +18,11 @@ type DDLRules struct {
 	// ModifyColumn answers the statements that turn old into new (type, NULL, default). Nil = the engine
 	// cannot change a column in place.
 	ModifyColumn func(tbl string, old, new db.Column) ([]string, error)
+	// ModifyColumns takes the place of ModifyColumn where other objects stand in the way of a change (SQL Server). name
+	// answers a column's new name; gone holds the constraints and indexes that the plan drops or makes again by itself.
+	ModifyColumns func(s *Session, tbl string, ref db.ObjRef, changes []ColumnChange, name func(string) string, gone map[string]bool) ([]string, error)
+	// FixedExtra is the part of Column.Extra that ModifyColumn cannot change (identity, computed). Nil = all of it.
+	FixedExtra func(extra string) string
 	// RenameTable is the whole statement. Nil = ALTER TABLE t RENAME TO new.
 	RenameTable func(tbl string, ref db.ObjRef, newName string) string
 	// DropIndex is the whole statement. Nil = DROP INDEX name (schema-qualified).
@@ -41,6 +47,9 @@ type DDLRules struct {
 	// KeySuffix follows a PRIMARY KEY or FOREIGN KEY clause: " NOT ENFORCED" on BigQuery, which accepts no other kind.
 	KeySuffix string
 }
+
+// ColumnChange is a change of an existing column: Old under the name the server has, New under its new one.
+type ColumnChange struct{ Old, New db.Column }
 
 var kindKeyword = map[db.Kind]string{db.KindTable: "TABLE", db.KindView: "VIEW", db.KindMatView: "MATERIALIZED VIEW",
 	db.KindFunction: "FUNCTION", db.KindProcedure: "PROCEDURE", db.KindSequence: "SEQUENCE"}
@@ -371,6 +380,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	kept := map[string]bool{}
 	renamed := map[string]string{}
+	gone := map[string]bool{} // constraints and indexes dropped here (see ModifyColumns)
 	for _, c := range new.Columns {
 		if c.OrigName == "" {
 			continue
@@ -395,6 +405,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("a foreign key without a name cannot be dropped")
 			}
 			alter("DROP CONSTRAINT " + s.q(fk.Name))
+			gone[fk.Name] = true
 		}
 	}
 
@@ -427,6 +438,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("the primary key's constraint name is not known: drop it in the SQL editor")
 			}
 			alter("DROP CONSTRAINT " + s.q(name))
+			gone[name] = true
 		}
 	}
 
@@ -442,7 +454,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			} else {
 				add("DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: ix.Name}))
 			}
-			dropped[ix.Name] = true
+			dropped[ix.Name], gone[ix.Name] = true, true
 		}
 	}
 
@@ -462,6 +474,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	if addKW == "" {
 		addKW = "ADD COLUMN"
 	}
+	var changes []ColumnChange
 	for _, c := range new.Columns {
 		if c.OrigName == "" {
 			if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
@@ -471,10 +484,18 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			continue
 		}
 		oc := oldCols[c.OrigName]
-		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
+		fixedExtra := s.E.FixedExtra
+		if fixedExtra == nil {
+			fixedExtra = strings.TrimSpace
+		}
+		if !strings.EqualFold(fixedExtra(oc.Extra), fixedExtra(c.Extra)) {
 			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 		}
-		if !ColumnChanged(oc, c) {
+		if !ColumnChanged(oc, c) && (s.E.FixedExtra == nil || strings.TrimSpace(oc.Extra) == strings.TrimSpace(c.Extra)) {
+			continue
+		}
+		if s.E.ModifyColumns != nil {
+			changes = append(changes, ColumnChange{oc, c})
 			continue
 		}
 		if s.E.ModifyColumn == nil {
@@ -488,6 +509,14 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		for _, t := range texts {
 			add(t)
 		}
+	}
+
+	if len(changes) > 0 {
+		texts, err := s.E.ModifyColumns(s, tbl, ref, changes, func(col string) string { return cmp.Or(renamed[col], col) }, gone)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, stmts(texts...)...)
 	}
 
 	if pkChanged && len(newPK) > 0 {

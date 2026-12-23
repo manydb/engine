@@ -71,7 +71,8 @@ type queryTab struct {
 
 	find     finder // keys for the completion that the sidebar does not list
 	loading  map[string]bool
-	savedAs  string // path of the saved query this tab edits (auto-save)
+	savedAs  string  // path of the saved query this tab edits (auto-save)
+	savedSQL *string // what the file of savedAs held when it was last read or written; the writes to it run one by one and keep it
 	lastAuto string
 	autoBusy bool // a write to savedAs is on its way (updateSaved)
 	firstErr int  // index of the first failed result in this batch, -1 if none
@@ -608,8 +609,8 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 // Close cancels a running statement when the tab goes away.
 func (t *queryTab) Close() {
 	if text := t.ed.Text(); t.ws.a.d.Cfg.Editor.AutoSaveQueries && t.autoBusy && text != t.lastAuto && t.savedAs != "" { // typed while the last auto-save was on its way
-		st, path := t.ws.a.d.Queries, t.savedAs
-		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, nil) // a failure is told when manydb ends
+		st, path, held := t.ws.a.d.Queries, t.savedAs, t.savedSQL
+		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.UpdateFrom(path, *held, text) }, nil) // a failure is told when manydb ends
 	}
 	t.closed = true
 	t.closeCursors()
@@ -865,7 +866,7 @@ func (t *queryTab) autoSave() tea.Cmd {
 	if t.savedAs == "" || !t.ws.a.d.Cfg.Editor.AutoSaveQueries || t.autoBusy || text == t.lastAuto {
 		return nil
 	}
-	return t.updateSaved(text, func(err error) tea.Cmd {
+	return t.updateSaved(text, false, func(err error) tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
@@ -873,12 +874,49 @@ func (t *queryTab) autoSave() tea.Cmd {
 	})
 }
 
-// updateSaved writes text to the saved query of the tab.
-func (t *queryTab) updateSaved(text string, done func(error) tea.Cmd) tea.Cmd {
-	st, path := t.ws.a.d.Queries, t.savedAs
+// edits makes the tab write to the saved query at path, whose file holds sql; text is what the tab has.
+func (t *queryTab) edits(path, sql, text string) {
+	t.savedAs, t.savedSQL, t.lastAuto = path, &sql, text
+}
+
+// updateSaved writes text to the saved query of the tab. When its file no longer holds what was read or written last,
+// it asks first, unless force is set.
+func (t *queryTab) updateSaved(text string, force bool, done func(error) tea.Cmd) tea.Cmd {
+	st, path, held := t.ws.a.d.Queries, t.savedAs, t.savedSQL
 	t.autoBusy, t.lastAuto = true, text
-	return t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, func(err error) tea.Cmd {
+	changed := false
+	return t.ws.a.offWrite("queries", "the saved query "+path, func() error {
+		var err error
+		if force {
+			err = st.Update(path, text)
+		} else {
+			err = st.UpdateFrom(path, *held, text)
+		}
+		if errors.Is(err, store.ErrChanged) {
+			changed = true
+			return nil // asked about below: nothing is lost yet
+		}
+		if err == nil {
+			*held = text
+		}
+		return err
+	}, func(err error) tea.Cmd {
 		t.autoBusy = false
+		if changed {
+			name := strings.TrimSuffix(path, ".sql")
+			t.ws.a.push(&confirmDlg{title: "The saved query " + name + " has another text now. Overwrite it?",
+				lines: []string{"It is not the text this tab opened or saved last: something else changed it.", "Overwriting it replaces that text with the text of this tab."},
+				yes:   "Overwrite", danger: true,
+				onYes: func() tea.Cmd { return t.updateSaved(text, true, done) },
+				onNo: func() tea.Cmd {
+					if !t.ws.a.d.Cfg.Editor.AutoSaveQueries || t.savedAs != path {
+						return nil
+					}
+					t.savedAs = "" // or the next key would ask again
+					return t.ws.a.say("this tab no longer writes to %s: save it under another name to keep its text", name)
+				}})
+			return nil
+		}
 		return done(err)
 	})
 }
@@ -1212,8 +1250,8 @@ func (t *queryTab) addToQueries() tea.Cmd {
 				if !whole {
 					return nil
 				}
-				t.savedAs, t.lastAuto = q.Path, text // the whole buffer was saved: keep auto-saving it
-				return t.autoSave()                  // what was typed meanwhile
+				t.edits(q.Path, text, text) // the whole buffer was saved: keep auto-saving it
+				return t.autoSave()         // what was typed meanwhile
 			})
 		})
 	}).checked(savedQueryName))

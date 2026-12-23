@@ -553,6 +553,17 @@ func (w *Workspace) cancelSend() tea.Cmd {
 	return nil
 }
 
+// savedTitle is the title of the error of a commit that saved a part of its changes: only the others are still pending.
+func savedTitle(saved []bool) string {
+	n := 0
+	for _, s := range saved {
+		if s {
+			n++
+		}
+	}
+	return fmt.Sprintf("%d of %d changes saved, %d still pending", n, len(saved), len(saved)-n)
+}
+
 type applyDoneMsg struct {
 	stmts    []db.Statement
 	err      error
@@ -680,7 +691,7 @@ func (w *Workspace) openSaved(q store.Query) tea.Cmd {
 		}
 		cmd := w.newQueryTab(q.SQL)
 		if t, ok := w.tab().(*queryTab); ok && !q.Shared { // a shared query is read-only: no auto-save back to it
-			t.savedAs, t.lastAuto = q.Path, q.SQL
+			t.edits(q.Path, q.SQL, q.SQL)
 			t.ed.SetFolded(w.a.d.State.Folds(t.foldKey()))
 		}
 		return cmd
@@ -721,6 +732,8 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			title := "Statement failed (nothing was committed)"
 			if db.OutcomeUnknown(m.err) {
 				title = "Commit not confirmed (reload and check before you send it again)"
+			} else if saved := db.SavedChanges(m.stmts, m.err); saved != nil {
+				title = savedTitle(saved)
 			} else if !m.atomic {
 				title = "Statement failed (earlier statements in the batch may have been applied)"
 			}
