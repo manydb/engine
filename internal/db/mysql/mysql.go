@@ -486,7 +486,7 @@ func isDDL(text string) bool {
 		return false
 	}
 	switch strings.ToUpper(f[0]) {
-	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE":
+	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "GRANT", "REVOKE":
 		return true
 	}
 	return false

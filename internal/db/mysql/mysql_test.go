@@ -388,7 +388,7 @@ func TestMariaDBSequencesAndVersionedTables(t *testing.T) {
 }
 
 func TestIsDDL(t *testing.T) {
-	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true,
+	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true, "GRANT SELECT ON *.* TO `a`@`%`": true, "REVOKE ALL PRIVILEGES ON *.* FROM `a`@`%`": true,
 		"SET STATEMENT system_versioning_alter_history=KEEP FOR ALTER TABLE t ADD COLUMN a INT": true, "set statement a=1 for update t set a=2": false,
 		"SET STATEMENT a=1": false, "SET @a = 1": false,
 		"INSERT INTO t VALUES (1)": false, "UPDATE t SET a = 1": false, "": false} {
