@@ -247,16 +247,7 @@ func IsReadOnly(dialect, stmt string) bool {
 	}
 	switch dialect {
 	case "redis":
-		f := strings.Fields(strings.TrimSpace(stmt))
-		if len(f) == 0 {
-			return true
-		}
-		cmd := strings.ToUpper(f[0])
-		if cmd == "CONFIG" || cmd == "CLIENT" || cmd == "MEMORY" || cmd == "OBJECT" { // only the GET/LIST/INFO subcommands
-			return len(f) > 1 && (strings.EqualFold(f[1], "GET") || strings.EqualFold(f[1], "LIST") || strings.EqualFold(f[1], "INFO") ||
-				strings.EqualFold(f[1], "USAGE") || strings.EqualFold(f[1], "ENCODING") || strings.EqualFold(f[1], "FREQ") || strings.EqualFold(f[1], "IDLETIME"))
-		}
-		return redisRead[cmd]
+		return redisReadOnly(stmt)
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
