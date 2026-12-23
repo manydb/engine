@@ -89,7 +89,7 @@ func (t *tableTab) hideColumn() tea.Cmd {
 	return t.guard(func() tea.Cmd {
 		t.hidden[name] = true
 		t.saveState()
-		return tea.Batch(t.load(), t.ws.a.say("hid %s (show all columns brings it back)", name))
+		return tea.Batch(t.load(), t.ws.a.did("hid %s (show all columns brings it back)", name))
 	})
 }
 

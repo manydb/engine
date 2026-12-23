@@ -45,17 +45,21 @@ func (w *Workspace) origin(sess db.Session) origin {
 
 // moved says why the statements no longer belong where they would go now, "" when they do.
 func (o origin) moved() string {
-	was, now := o.db, o.sess.CurrentDatabase()
-	if !o.pinned { // the tabs show o.shown; a USE that ran meanwhile has moved the session, or both
-		was = o.shown
-	}
 	switch {
 	case !o.pinned && o.sess != o.w.sess || o.w.closed:
 		return "the connection was opened again since this was prepared"
-	case now != was || !o.pinned && o.w.shown != was:
-		return fmt.Sprintf("this was prepared on %s, and the connection is on %s now", was, now)
 	case !o.pinned && o.w.reconnCancel != nil:
 		return "the connection is being opened again"
+	}
+	was, now := o.db, o.sess.CurrentDatabase()
+	if !o.pinned { // what the tabs show: a USE that ran meanwhile has moved them, a script may hold the session elsewhere
+		if err := o.w.elsewhere(); err != nil {
+			return err.Error()
+		}
+		was, now = o.shown, o.w.shown
+	}
+	if now != was {
+		return fmt.Sprintf("this was prepared on %s, and the connection is on %s now", was, now)
 	}
 	return ""
 }
@@ -116,6 +120,12 @@ const planSlow = 300 * time.Millisecond
 func (w *Workspace) startPlan(p *planJob) tea.Cmd {
 	if w.plan != nil {
 		return w.a.say("the last statements are still being prepared; wait for them or cancel (%s)", w.cancelKey())
+	}
+	if why := p.moved(); why != "" { // it would be made from what another database holds
+		if p.tab != nil && !p.commit {
+			return w.a.fail(errors.New("no preview: " + why))
+		}
+		return w.a.fail(errors.New("nothing was sent: " + why))
 	}
 	p.began, w.plan = time.Now(), p
 	id, plan := w.id, p.draft.plan
@@ -272,25 +282,13 @@ func (w *Workspace) unsent() string {
 
 const notSentYet = "The commit you asked for has not been sent yet: its statements are still being prepared."
 
-// leavingDB: a statement on its way changes the database of the shared connection, so edits would go to the other one.
-func (w *Workspace) leavingDB() bool {
-	for _, t := range w.tabs {
-		if q := queryOf(t); q != nil && q.running && q.leaving {
-			return true
-		}
-	}
-	return false
-}
-
-// notNow is committer.notNow as far as the workspace goes.
+// notNow is committer.notNow as far as the workspace goes; the database it is on is asked by moved.
 func (w *Workspace) notNow() string {
 	switch {
 	case w.applying:
 		return "a change is still being sent"
 	case w.switching:
 		return "the database is being switched"
-	case w.leavingDB():
-		return "a statement that switches the database is running"
 	}
 	return ""
 }

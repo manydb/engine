@@ -180,7 +180,6 @@ type cursorFake struct {
 	*richFake
 	curs []*fakeCursor
 	rows [][]any // what a run finds now, nil = the 7 rows
-	page [][]any // what a subquery page answers
 }
 
 type fakeCursor struct {
@@ -214,9 +213,6 @@ func (f *cursorFake) Exec(ctx context.Context, stmt string, limit int) (*db.Resu
 		return f.richFake.Exec(ctx, stmt, limit)
 	}
 	f.execs = append(f.execs, stmt)
-	if strings.Contains(stmt, "manydb_page") {
-		return &db.Result{HasRows: true, Columns: bigCols, Rows: f.page}, nil
-	}
 	rows := f.rows
 	if rows == nil {
 		rows = bigRows(7)

@@ -77,6 +77,7 @@ type Workspace struct {
 	jobCancel    context.CancelFunc // the running export / import / search, nil when none
 	jobSeq       int                // bumped per job: a cancelled job's late callback must not clear its successor's jobCancel
 	switching    bool               // a database switch is in flight: tab input is refused, the tabs are about to close
+	away         *trip              // a run is in another database and comes back (roundtrip.go)
 	reconnCancel context.CancelFunc // the running reconnect attempt, nil when none
 	jobs         []*jobEntry        // the jobs centre: running and finished jobs until dismissed (jobs.go)
 	jobFile      string             // the file the next job writes, for "Open folder"
@@ -308,6 +309,7 @@ func (w *Workspace) route(m wsMsg) tea.Cmd {
 					return tea.Batch(q.Cancel(), w.follow())
 				}
 			}
+			return w.follow() // its tab was closed
 		}
 		if pd, ok := m.msg.(pageDoneMsg); ok {
 			pd.drop()
@@ -331,18 +333,18 @@ func (w *Workspace) route(m wsMsg) tea.Cmd {
 		return w.sb.handle(m.msg)
 	}
 	var moved tea.Cmd
-	if _, ok := m.msg.(queryDoneMsg); ok {
-		moved = w.follow() // before the next statement starts: it must not be taken for one of the old database
+	if qd, ok := m.msg.(queryDoneMsg); ok {
+		moved = w.followRun(m.tab, qd) // before the next statement starts: it must not be taken for one of the old database
 	}
 	for _, t := range w.tabs {
 		if t.ID() == m.tab {
-			return tea.Batch(moved, t.Handle(m.msg))
+			return tea.Batch(moved, t.Handle(m.msg), w.endTrip())
 		}
 	}
 	if d, ok := m.msg.(interface{ drop() }); ok {
 		d.drop()
 	}
-	return moved // tab closed meanwhile
+	return tea.Batch(moved, w.endTrip()) // tab closed meanwhile
 }
 
 func (w *Workspace) log(sql string, dur time.Duration, err error) {
@@ -581,6 +583,9 @@ func indexOf(ts []tabber, t tabber) int {
 }
 
 func (w *Workspace) showDDL(ref db.ObjRef) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	return w.async(-2, func(ctx context.Context, sess db.Session) tea.Msg {
 		d, err := sess.DDL(ctx, ref)
 		return ddlShownMsg{ref: ref, ddl: d, err: err}
@@ -667,14 +672,14 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s R to reconnect", w.conn.Name, m.err, keymap.Display(w.a.d.Keys.Prefix))), true
 		case m.err == nil && w.lost:
 			w.lost = false
-			return w.a.say("%s is reachable again", w.conn.Name), true
+			return w.a.did("%s is reachable again", w.conn.Name), true
 		}
 		return nil, true
 	case scriptMsg:
 		if m.err != nil {
 			return w.a.fail(m.err), true
 		}
-		return tea.Batch(setClip(m.text), w.a.say("script copied to the clipboard")), true
+		return tea.Batch(setClip(m.text), w.a.did("script copied to the clipboard")), true
 	case ddlShownMsg:
 		if m.err != nil {
 			return w.a.fail(m.err), true
@@ -874,6 +879,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "close_other_tabs", "close_tabs_right", "close_all_tabs", "rename_tab", "clear_console":
 		return w.tabAction(name)
 	case "reload":
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		w.forget(nil)
 		return tea.Batch(w.sb.load(), w.reloadTab())
 	case "reconnect":
@@ -949,9 +957,9 @@ func (w *Workspace) discard() tea.Cmd {
 	do := func() tea.Cmd {
 		t.Discard()
 		if w.dropPlan(w.tab()) {
-			return w.a.say("changes discarded; the commit was not sent")
+			return w.a.did("changes discarded; the commit was not sent")
 		}
-		return w.a.say("changes discarded")
+		return w.a.did("changes discarded")
 	}
 	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
 	if n := t.Pending(); n > 1 {
@@ -968,8 +976,11 @@ func (w *Workspace) reconnect() tea.Cmd {
 		if w.reconnCancel != nil {
 			return w.a.say("already reconnecting (cancel_queries stops it)")
 		}
-		c.Database = w.sess.CurrentDatabase() // come back to the database that is open now, not the configured one
+		c.Database = w.home() // come back to the database that is open now, not the configured one
 		connect, schema := w.a.d.Connect, w.sess.CurrentSchema()
+		if w.away != nil {
+			schema = w.sb.schema
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		w.reconnCancel = cancel
 		return tea.Batch(w.a.say("reconnecting to %s…", c.Name), func() tea.Msg {
@@ -1039,7 +1050,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				w.a.d.Conns[i].SafeMode = string(l)
 				w.conn.SafeMode = string(l)
 				if w.conn.Source != "" { // [[source]] files are read-only: say so instead of claiming it was saved
-					return w.a.say("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
+					return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
 				}
 				if err := w.a.saveConns(); err != nil {
 					return w.a.fail(err)
@@ -1047,7 +1058,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 				break // the save may have replaced the list
 			}
 		}
-		return w.a.say("safe mode: %s", l.Label())
+		return w.a.did("safe mode: %s", l.Label())
 	}
 	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
 		l := it.Value.(safemode.Level)
@@ -1090,7 +1101,7 @@ type databasesMsg struct {
 }
 
 func (w *Workspace) openDatabase(name string) tea.Cmd {
-	if name != w.sess.CurrentDatabase() && w.busy() {
+	if (w.away != nil || name != w.sess.CurrentDatabase()) && w.busy() {
 		return w.a.say("a query is still running; cancel it before switching database")
 	}
 	if name != w.sess.CurrentDatabase() && w.dirty() {
@@ -1116,6 +1127,9 @@ type dbSwitchedMsg struct {
 // useSchema shows name in the sidebar and makes it the session's current schema (db.SchemaSetter), so the SQL
 // editor, search in database, completion and the schema diff work in the schema on screen.
 func (w *Workspace) useSchema(name string) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	if _, ok := w.sess.(db.SchemaSetter); ok && name != w.sess.CurrentSchema() {
 		return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg { // off the UI loop: a slow server must not freeze the app
 			set, _ := sess.(db.SchemaSetter)
@@ -1297,7 +1311,7 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 	bg := lipgloss.Color(th.pal["status_bg"])
 	dot := th.OK.Background(bg).Render("● ")
 	if w.lost {
-		dot = th.Err.Background(bg).Render("● ")
+		dot = th.Err.Background(bg).Render("✗ ")
 	} else if w.busy() || w.applying {
 		dot = th.Warn.Background(bg).Render(w.a.spinner() + " ")
 	}
@@ -1361,7 +1375,11 @@ func layoutOf(showSB, showDetail, showConsole bool, W, H int) (sbW, detW, conH, 
 
 // layout is the pane layout of this workspace: the default sizes, or the ones dragged with the mouse.
 func (w *Workspace) layout(W, H int) (sbW, detW, conH, mainW, mainH int) {
-	return layoutSized(w.showSB, w.showDetail, w.showConsole, W, H, w.a.panes)
+	sbW, detW, conH, mainW, mainH = layoutSized(w.showSB, w.showDetail, w.showConsole, W, H, w.a.panes)
+	if sbW == 0 && detW == 0 && w.showSB && w.focusSB { // no room for two panes: the one that has the keys is shown
+		sbW, mainW = W, 0
+	}
+	return
 }
 
 const (
@@ -1422,7 +1440,9 @@ func (w *Workspace) view(th Theme, W, H int) string {
 	if sbW > 0 {
 		cols = append(cols, w.frame(th, w.sb.title(th, sbW-6, w.focusSB), w.sb.hint(th), w.sb.view(th, sbW-4, mainH-2, w.focusSB), sbW, mainH, w.focusSB), " ")
 	}
-	if w.panes.split {
+	if mainW == 0 {
+		cols = cols[:1]
+	} else if w.panes.split {
 		cols = append(cols, w.splitFrames(th, mainW, mainH))
 	} else {
 		cols = append(cols, w.paneFrame(th, w.tab(), 0, mainW, mainH, !w.focusSB && !w.focusDetail, !w.focusSB))

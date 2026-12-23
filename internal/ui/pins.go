@@ -46,7 +46,7 @@ func (t *queryTab) togglePin() tea.Cmd {
 			old.Close() // waits on the pool; keep it off the UI loop
 			return func() tea.Cmd {
 				t.pinning = false
-				return t.ws.a.say("connection released")
+				return t.ws.a.did("connection released")
 			}
 		})
 	}
@@ -73,7 +73,7 @@ func (t *queryTab) togglePin() tea.Cmd {
 				return nil
 			}
 			t.pin, t.moved = s, false
-			return t.ws.a.say("this tab now keeps one connection: BEGIN and SET carry over (pin again to release it)")
+			return t.ws.a.did("this tab now keeps one connection: BEGIN and SET carry over (pin again to release it)")
 		}
 	})
 }

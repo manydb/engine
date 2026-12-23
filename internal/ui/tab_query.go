@@ -35,6 +35,7 @@ type resultView struct {
 	raw     *db.Result // the rows as the server sent them: export and chart read these
 	chart   bool       // show the chart instead of the grid
 	cursor  db.Cursor  // the result was cut and is still open on the server: load more reads on in it (nil = it re-runs)
+	grown   db.Grown   // puts the later pages below the rows that are there
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
 	msgView bool       // show the message lines (notices, status) instead of the rows
@@ -75,12 +76,14 @@ type queryTab struct {
 	replace  int  // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
 	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
+	more     bool              // the re-run in place of result replace is a load more
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
 	unbound  map[string]string // unboundKey(bound statement) -> the text as typed: history and the console never see variable values
 	pinning  bool              // a pin or unpin is in flight
 	pin      db.Session        // a dedicated connection (db.Pinner): every statement of this tab runs on it
-	leaving  bool              // the batch switches the database of the shared connection
+	shares   bool              // the run is on the workspace's session, so a USE in it moves the workspace
+	at       db.Stmt           // the statement sent last
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
@@ -490,6 +493,9 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	if t.running || t.closed {
 		return nil
 	}
+	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
+		return t.ws.a.fail(err)
+	}
 	t.closeCursors()
 	var keep []*resultView // pinned results stay; everything else is replaced (result_mode = append keeps all)
 	for _, r := range t.res {
@@ -497,7 +503,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.grow, t.sum = -1, false, nil
+	t.replace, t.more, t.grow, t.sum = -1, false, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
@@ -507,7 +513,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
 	// with SET or a temporary table in it gets one for as long as it runs.
 	t.pinWant = t.pin == nil && pinnable && db.OneConnection(t.ws.caps.Dialect, stmts)
-	t.leaving = t.pin == nil && !t.pinWant && slices.ContainsFunc(stmts, func(s db.Stmt) bool { return db.SwitchesDatabase(t.ws.caps.Dialect, s.Text) })
+	t.shares = t.pin == nil && !t.pinWant
 	t.batch++
 	t.started = time.Now()
 	t.focusResults = false
@@ -516,14 +522,14 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 
 func (t *queryTab) next() tea.Cmd {
 	if len(t.queue) == 0 {
-		t.running, t.leaving = false, false
+		t.running = false
 		if t.cancel != nil {
 			t.cancel()
 		}
 		return tea.Batch(t.releaseAutoPin(), t.closeSlowPrompt())
 	}
 	s := t.queue[0]
-	t.queue = t.queue[1:]
+	t.queue, t.at = t.queue[1:], s
 	ctx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
 	ws, sess, batch, tab, limit, gen := t.ws, t.sess(), t.batch, t.id, t.limit, t.ws.gen
@@ -623,8 +629,8 @@ func (t *queryTab) Cancel() tea.Cmd {
 	}
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
-	t.running, t.leaving = false, false
-	t.override, t.replace, t.grow = 0, -1, false
+	t.running = false
+	t.override, t.replace, t.more, t.grow = 0, -1, false, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
 }
@@ -716,7 +722,17 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
-		old := t.res[t.replace]
+		old, more := t.res[t.replace], t.more
+		t.more = false
+		if more && m.err != nil { // the rows that are there stay
+			t.running, t.queue, t.rc, t.override, t.replace = false, nil, t.replace, 0, -1
+			t.cancel()
+			return tea.Batch(t.closeSlowPrompt(), t.ws.a.fail(m.err))
+		}
+		var note tea.Cmd
+		if more && old.raw != nil && !db.StartsWith(rv.raw.Rows, old.raw.Rows) {
+			note = t.ws.a.say(db.ReorderedNotice)
+		}
 		rv.title, rv.pinned, rv.chart, rv.find, rv.msgView = old.title, old.pinned, old.chart, old.find, old.msgView
 		old.closeCursor()
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
@@ -725,7 +741,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
 		t.focusResults = true
-		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt())
+		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt(), note)
 	}
 	t.res = append(t.res, rv)
 	if m.err != nil && t.firstErr < 0 {
@@ -905,7 +921,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		}
 	case "p":
 		rv.pinned = !rv.pinned
-		return t.ws.a.say("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
+		return t.ws.a.did("%s %s", rv.title, map[bool]string{true: "pinned: it stays when you run again", false: "unpinned"}[rv.pinned])
 	}
 	if key == "enter" && rv.isText() {
 		title := map[bool]string{true: "✗ " + rv.title, false: "Messages of " + rv.title}[rv.isErr]
@@ -1062,7 +1078,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	case "wrap_lines":
 		t.ed.Opts.Wrap = !t.ed.Opts.Wrap
 		t.ed.left = 0
-		return true, t.ws.a.say("line wrap %s", map[bool]string{true: "on", false: "off"}[t.ed.Opts.Wrap])
+		return true, t.ws.a.did("line wrap %s", map[bool]string{true: "on", false: "off"}[t.ed.Opts.Wrap])
 	case "explain":
 		return true, t.explain()
 	case "complete":
@@ -1098,7 +1114,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 			return true, t.ws.a.say("put the cursor on a word or select some text first")
 		}
 		t.edFind = q
-		return true, t.ws.a.say("find text is now %q (the find action jumps to the next match)", q)
+		return true, t.ws.a.did("find text is now %q (the find action jumps to the next match)", q)
 	case "jump_to_selection":
 		t.ed.scroll()
 		t.focusResults = false
@@ -1106,7 +1122,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	case "cleanup_variables":
 		n := len(t.ws.vars)
 		t.ws.vars = nil
-		return true, t.ws.a.say("forgot %s", plural(n, "remembered variable"))
+		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil
 }
@@ -1203,7 +1219,7 @@ func (t *queryTab) saveAs() tea.Cmd {
 				if t.file != "" && path == t.file {
 					t.fileText, t.fileEd = text, ed
 				}
-				return t.ws.a.say("saved %s", path)
+				return t.ws.a.did("saved %s", path)
 			})
 		}, path)
 	}))

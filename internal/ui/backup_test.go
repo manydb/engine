@@ -58,7 +58,7 @@ func TestM3BackupShowsRedactedCommandAndStreams(t *testing.T) {
 	h.want("Backup shop")
 	setField(t, h, "file", filepath.Join(t.TempDir(), "out.sql"))
 	h.press("enter")
-	h.want("pg_dump")
+	h.wantDialog("pg_dump")
 	h.wantNot("PGPASSWORD")
 	h.wait = time.Second // starting the tool takes longer than the harness's idle window
 	h.press("enter")
@@ -113,7 +113,7 @@ func TestM7BackupToolPathAndRememberedOptions(t *testing.T) {
 	setField(t, h, "file", out)
 	setChoice(t, h, "gzip", "true")
 	h.press("enter")
-	h.want("my-pg-dump")
+	h.wantDialog("my-pg-dump")
 	h.press("esc")
 	mem := h.a.d.State.BackupOptions("shop")
 	if mem["backup.file"] != out || mem["backup.gzip"] != "true" {

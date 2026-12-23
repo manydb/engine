@@ -27,7 +27,7 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 			return w.a.fail(fmt.Errorf("a board needs a name"))
 		}
 		nb := board.FromChart(name, rv.stmt, spec)
-		return w.a.boardDo(name, nb.Save, func() tea.Cmd { return w.a.say("saved board %s: open it with the metrics key", name) })
+		return w.a.boardDo(name, nb.Save, func() tea.Cmd { return w.a.did("saved board %s: open it with the metrics key", name) })
 	}))
 	return nil
 }
@@ -59,7 +59,7 @@ func (w *Workspace) duplicateBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 			}
 		}
 	}, func() tea.Cmd {
-		return tea.Batch(done(), w.a.say("duplicated as %s", nb.Name))
+		return tea.Batch(done(), w.a.did("duplicated as %s", nb.Name))
 	})
 }
 
@@ -147,7 +147,7 @@ func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 			p.Format = v["format"]
 		}
 		nb := board.Board{Name: strings.TrimSpace(v["name"]), Panels: []board.Panel{p}}
-		return w.a.boardDo(nb.Name, nb.Save, func() tea.Cmd { return tea.Batch(done(), w.a.say("created board %s", nb.Name)) })
+		return w.a.boardDo(nb.Name, nb.Save, func() tea.Cmd { return tea.Batch(done(), w.a.did("created board %s", nb.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		k, q := v["kind"], strings.TrimSpace(v["query"])
@@ -192,7 +192,7 @@ func (w *Workspace) renameBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 				return err
 			}
 			return removeBoardFile(b.Path)
-		}, func() tea.Cmd { return tea.Batch(done(), w.a.say("renamed to %s", name)) })
+		}, func() tea.Cmd { return tea.Batch(done(), w.a.did("renamed to %s", name)) })
 	}))
 	return nil
 }
@@ -205,7 +205,7 @@ func (w *Workspace) deleteBoard(b board.Board, done func() tea.Cmd) tea.Cmd {
 		{Kind: fLabel, Value: "This removes " + b.Path + "."},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
 	}, func(map[string]string) tea.Cmd {
-		return w.a.boardDo(b.Name, func() error { return removeBoardFile(b.Path) }, func() tea.Cmd { return tea.Batch(done(), w.a.say("deleted board %s", b.Name)) })
+		return w.a.boardDo(b.Name, func() error { return removeBoardFile(b.Path) }, func() tea.Cmd { return tea.Batch(done(), w.a.did("deleted board %s", b.Name)) })
 	})
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != b.Name {
@@ -275,15 +275,24 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 func (v *boardView) session() db.Session {
 	b := v.b
 	if b.Connection == "" || b.Connection == v.w.conn.Name {
-		return v.w.sess
+		return v.sessionOf(v.w)
 	}
 	for _, o := range v.w.a.wss {
 		if o.conn.Name == b.Connection && !o.closed {
-			return o.sess
+			return v.sessionOf(o)
 		}
 	}
 	v.failure = fmt.Sprintf("connection %q is not open: connect to it first (this board runs there)", b.Connection)
 	return nil
+}
+
+// sessionOf is w's session, nil while a script holds it in another database: the panels would show the numbers of that one.
+func (v *boardView) sessionOf(w *Workspace) db.Session {
+	if err := w.elsewhere(); err != nil {
+		v.failure = err.Error()
+		return nil
+	}
+	return w.sess
 }
 
 func (v *boardView) valsCopy() map[string]string {

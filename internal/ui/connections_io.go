@@ -79,7 +79,7 @@ func (w *welcome) importConns() tea.Cmd {
 		if len(lines) > 0 {
 			w.a.push(&textViewDlg{title: "I" + msg[1:], lines: cleanLines(lines)}) // the names are the file's
 		}
-		return w.a.say("%s", msg)
+		return w.a.did("%s", msg)
 	})
 	f.validate = w.a.connsIdle
 	f.verify = func(v map[string]string) (func() error, func()) { // a missing file or a wrong passphrase keeps the form open
@@ -106,6 +106,9 @@ var openAliases = map[string]string{"eq": "=", "equal": "=", "equals": "=", "ne"
 // openTarget opens the table a URL named (schema, table), filtered by column / operation / value;
 // condition "or" joins the filters with OR.
 func (w *Workspace) openTarget(t config.OpenTarget) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	ref := db.ObjRef{Schema: t.Schema, Name: t.Table, Kind: db.KindTable}
 	if ref.Schema == "" && w.caps.Schemas {
 		ref.Schema = w.sess.CurrentSchema()

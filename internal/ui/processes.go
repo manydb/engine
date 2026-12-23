@@ -224,7 +224,7 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 						if len(failed) > 0 {
 							return tea.Batch(w.a.fail(fmt.Errorf("%s", strings.Join(failed, "\n"))), refresh())
 						}
-						return tea.Batch(w.a.say("killed %s", plural(len(victims), "process")), refresh())
+						return tea.Batch(w.a.did("killed %s", plural(len(victims), "process")), refresh())
 					}
 				})
 			})

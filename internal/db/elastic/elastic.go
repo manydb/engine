@@ -192,7 +192,7 @@ func (s *session) do(ctx context.Context, method, path string, body any) ([]byte
 func esc(name string) string { return url.PathEscape(name) }
 
 func (s *session) Caps() db.Capabilities {
-	return db.Capabilities{Document: true, Editor: "sql", Dialect: "elasticsearch", DatabaseNoun: "cluster", NoSubquery: true, Explain: "none",
+	return db.Capabilities{Document: true, Editor: "sql", Dialect: "elasticsearch", DatabaseNoun: "cluster", Explain: "none",
 		NoDesign: true, NoDatabases: true, NoBulkUpdate: true, Types: strings.Fields("keyword text long integer double boolean date object nested")}
 }
 

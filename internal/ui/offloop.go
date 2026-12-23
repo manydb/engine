@@ -196,7 +196,7 @@ func (a *App) saveQuery(folder, name string, kws []string, sql string, then func
 		if err != nil {
 			return a.fail(err)
 		}
-		said := a.say("saved %s", q.Name)
+		said := a.did("saved %s", q.Name)
 		if then != nil {
 			return tea.Batch(said, then(q))
 		}
@@ -262,7 +262,7 @@ func (a *App) saveFile(path string, fill func(io.Writer) error, said string) tea
 		if err != nil {
 			return a.fail(err)
 		}
-		return a.say("%s", said)
+		return a.did("%s", said)
 	})
 }
 

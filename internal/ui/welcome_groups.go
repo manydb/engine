@@ -69,7 +69,7 @@ func (w *welcome) renameGroup(g string) tea.Cmd {
 		if err := w.a.saveConns(); err != nil {
 			return w.a.fail(err)
 		}
-		return w.a.say("moved %s to %s", plural(n, "connection"), to)
+		return w.a.did("moved %s to %s", plural(n, "connection"), to)
 	}).checked(w.a.connsIdle))
 	return nil
 }
@@ -133,7 +133,7 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 			}
 			w.sel = 0
 			w.move(0)
-			return w.a.say("deleted group %s and %s", g, plural(len(gone), "connection"))
+			return w.a.did("deleted group %s and %s", g, plural(len(gone), "connection"))
 		})
 	})
 	f.validate = func(v map[string]string) error {

@@ -82,6 +82,9 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		if known, ok := w.meta[o.Table]; ok {
 			return w.mapColumns(path, o, cols, rows, columnNames(known))
 		}
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		sess, tbl := w.sess, o.Table
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -26,11 +26,12 @@ const (
 // cached is a result the browser may edit: the original driver values stay on the server so
 // bytes, times and decimals round-trip without a JSON type system.
 type cached struct {
-	ref  db.ObjRef // zero Name = not editable
-	cols []db.Column
-	res  *db.Result
-	stmt string // the query it came from, "" = a table page
-	tab  string // the query tab that ran it, "" = a table page: its edits are sent on that tab's connection
+	ref   db.ObjRef // zero Name = not editable
+	cols  []db.Column
+	res   *db.Result
+	stmt  string   // the query it came from, "" = a table page
+	grown db.Grown // for the rows Load more adds
+	tab   string   // the query tab that ran it, "" = a table page: its edits are sent on that tab's connection
 }
 
 // plan is a previewed change waiting for apply.
@@ -376,12 +377,9 @@ func (ss *session) result(id string) (*cached, error) {
 }
 
 // grow puts the next rows below a cached result, so that row numbers mean the same here and in the browser.
-func (ss *session) grow(id string, c *cached, add [][]any, more bool) error {
-	if len(add) == 0 && more == c.res.Truncated {
-		return nil
-	}
+func (ss *session) grow(id string, c *cached, add [][]any, more bool, grown db.Grown) error {
 	res, next := *c.res, *c
-	res.Rows, res.Truncated, next.res = append(slices.Clip(c.res.Rows), add...), more, &res // a plan may be reading c
+	res.Rows, res.Truncated, next.res, next.grown = append(slices.Clip(c.res.Rows), add...), more, &res, grown // a plan may be reading c
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	switch ss.results[id] {

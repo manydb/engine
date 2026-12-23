@@ -255,7 +255,7 @@ func NewTheme(t config.Theme) Theme {
 	}
 	fg := func(k string) lipgloss.Style { return lipgloss.NewStyle().Foreground(lipgloss.Color(pal[k])) }
 	bg := func(k string) lipgloss.Style { return lipgloss.NewStyle().Background(lipgloss.Color(pal[k])) }
-	return Theme{
+	return withoutColours(Theme{
 		pal: pal,
 		Dim: fg("dim"), Accent: fg("accent"), Err: fg("error"), OK: fg("ok"), Warn: fg("warn"),
 		Bold: lipgloss.NewStyle().Bold(true), Title: fg("accent").Bold(true),
@@ -278,7 +278,7 @@ func NewTheme(t config.Theme) Theme {
 		Key:     fg("accent").Bold(true),
 		Hint:    fg("dim"),
 		Section: fg("dim").Bold(true),
-	}
+	})
 }
 
 // LogoStyle colors line i of n of the wordmark: a gradient from the accent to the keyword color.

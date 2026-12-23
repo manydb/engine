@@ -15,7 +15,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -57,6 +56,7 @@ type App struct {
 	toast       string
 	toastErr    bool
 	toastSeq    int
+	toastDone   bool                     // it reports something that was done (did)
 	atWork      atomic.Int64             // statements and jobs on their way (see working)
 	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
 	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
@@ -249,7 +249,7 @@ func (a *App) init() tea.Cmd {
 func (a *App) saveSession() {
 	var last []store.Workspace
 	for _, w := range a.wss {
-		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.sess.CurrentDatabase()})
+		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.home()})
 	}
 	a.d.State.SetLastSession(last)
 }
@@ -291,6 +291,7 @@ func (a *App) push(o Overlay) {
 	a.machine = keymap.Machine{Map: a.d.Keys} // a pending prefix must not outlive a dialog
 }
 
+// say shows a message that claims nothing was done: a refusal, a hint, work that has begun.
 func (a *App) say(format string, args ...any) tea.Cmd {
 	return a.notify(false, fmt.Sprintf(format, args...))
 }
@@ -302,7 +303,7 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 		isErr, text, a.trouble = true, text+"  ·  "+a.trouble, ""
 	}
 	a.toast, a.toastErr = marks(strings.NewReplacer("\n\t", " ", "\n", " ").Replace(text)), isErr
-	a.toastSeq++
+	a.toastSeq, a.toastDone = a.toastSeq+1, false
 	if a.d.NoTimers {
 		return nil
 	}
@@ -493,7 +494,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.errorDialog("Connection test failed: "+m.name, m.err)
 			return a, nil
 		}
-		return a, a.say("%s: connection works (%s)", m.name, m.info)
+		return a, a.did("%s: connection works (%s)", m.name, m.info)
 	case tea.FocusMsg:
 		a.term.blurred = false
 		return a, nil
@@ -506,7 +507,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.err != nil {
 			return a, a.fail(m.err)
 		}
-		return a, a.say("%s saved: restart manydb to apply changes to it", a.cfgPath())
+		return a, a.did("%s saved: restart manydb to apply changes to it", a.cfgPath())
 	case updateMsg:
 		if m == "" {
 			return a, nil
@@ -544,7 +545,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.wss = append(a.wss, w)
 		a.active, a.inWS = len(a.wss)-1, true
 		w.logBootstrap()
-		cmds := []tea.Cmd{a.say("connected to %s", c.Name), w.init(), w.restoreTabs()}
+		cmds := []tea.Cmd{a.did("connected to %s", c.Name), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))
 		}
@@ -569,13 +570,20 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
-		w.lost, w.shown = false, m.o.Sess.CurrentDatabase()
+		w.lost = false
+		trip := w.away != nil
+		if !trip {
+			w.shown = m.o.Sess.CurrentDatabase()
+		}
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
 		a.shut(old)
 		w.logBootstrap()
-		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.sb.load()}
+		cmds := []tea.Cmd{a.did("reconnected to %s", w.conn.Name), w.sb.load()}
 		if unsent {
 			cmds[0] = a.fail(fmt.Errorf("reconnected to %s; what was being prepared was not sent: do it again", w.conn.Name))
+		}
+		if trip { // the run that was elsewhere ended with the old session
+			cmds = append(cmds, w.away.q.CancelWork(), w.follow())
 		}
 		for _, t := range w.tabs {
 			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
@@ -592,6 +600,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if w := a.wsByID(m.ws); w != nil {
 			return a, a.late(w, func() tea.Cmd { return w.handle(m) })
 		}
+		return a, nil
+	case tea.ColorProfileMsg:
+		a.colourProfile(m.Profile)
 		return a, nil
 	case tea.BackgroundColorMsg: // theme.name = "auto" follows the terminal
 		if termDark != m.IsDark() {
@@ -921,7 +932,7 @@ func (a *App) render() string {
 			wk = wk[:len(lines)]
 		}
 		lines = append(lines[:max(0, len(lines)-len(wk))], wk...)
-	} else if ep := a.errorPanel(len(lines) / 2); ep != nil {
+	} else if ep := a.noticePanel(len(lines) / 2); ep != nil {
 		lines = append(lines[:len(lines)-len(ep)], ep...)
 	}
 	out := a.topBar() + "\n" + strings.Join(lines, "\n")
@@ -940,25 +951,6 @@ func (a *App) render() string {
 	}
 	return out
 }
-
-// errorPanel is an error too long for the status line, in full over the last lines of the body (at most maxH of them).
-func (a *App) errorPanel(maxH int) []string {
-	if !a.toastErr || a.toast == "" || a.statusFits(a.toast) || maxH < 2 {
-		return nil
-	}
-	out := []string{a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(strings.Repeat("─", a.w)))}
-	for i, l := range wordWrap("✗ "+a.toast, a.w-2) {
-		if i == maxH-1 {
-			out[i] = a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(fit(" "+strings.TrimSpace(ansi.Strip(out[i])), a.w-1) + "…"))
-			break
-		}
-		out = append(out, a.th.Popup.Render(a.th.Err.Inherit(a.th.Popup).Render(fit(" "+l, a.w))))
-	}
-	return out
-}
-
-// statusFits says whether the status line has room for a notice beside its left part.
-func (a *App) statusFits(notice string) bool { return width(notice)+4 <= a.w-width(a.statusLeft()) }
 
 // whichKey is the panel shown while the prefix is pending: the bindings of the focused pane,
 // then the global ones, laid out in columns that fit the width. tab_1..9 collapse to one entry.
@@ -1033,23 +1025,10 @@ func (a *App) whichKey(w int) []string {
 // topBar is the first line: the wordmark, then where you are (connection ▸ database ▸ tab)
 // with the connection's badges, and the workspace state on the right.
 func (a *App) topBar() string {
-	th := a.th
-	bar := th.StatusBar
-	l := th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
-	var right string
-	if w := a.ws(); w != nil {
-		left, rightParts := w.crumbs(th)
-		l += strings.Join(left, bar.Foreground(lipgloss.Color(th.pal["dim"])).Render(" ▸ "))
-		right = strings.Join(rightParts, bar.Render("  "))
-	} else {
-		l += bar.Render(plural(len(a.d.Conns), "connection"))
-	}
-	if a.zen() && a.toast != "" { // zen has no status line: the toast takes the top bar's right side
-		st := bar.Foreground(lipgloss.Color(th.pal["ok"]))
-		if a.toastErr {
-			st = bar.Foreground(lipgloss.Color(th.pal["error"])).Bold(true)
-		}
-		right = st.Render(" " + a.toast + " ")
+	bar := a.th.StatusBar
+	l, right := a.topParts()
+	if a.zen() && a.toast != "" && !a.inPanel() { // zen has no status line: the toast takes the top bar's right side
+		right = a.toastView(bar)
 	}
 	if right != "" {
 		right += bar.Render(" ")
@@ -1062,10 +1041,26 @@ func (a *App) topBar() string {
 	return l + bar.Render(strings.Repeat(" ", gap)) + right
 }
 
+// topParts are the two sides of the first line.
+func (a *App) topParts() (l, right string) {
+	th := a.th
+	bar := th.StatusBar
+	l = th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
+	w := a.ws()
+	if w == nil {
+		return l + bar.Render(plural(len(a.d.Conns), "connection")), ""
+	}
+	left, rightParts := w.crumbs(th)
+	return l + strings.Join(left, bar.Foreground(lipgloss.Color(th.pal["dim"])).Render(" ▸ ")), strings.Join(rightParts, bar.Render("  "))
+}
+
 // statusLine is the last line: the prefix badge and the table context on the left, the keys
 // for the focused pane (or the latest toast) on the right.
 func (a *App) statusLine() string {
 	l, w := a.statusLeft(), a.ws()
+	if a.toast != "" && !a.statusFits(a.toast) && !a.inPanel() && !a.machine.Pending() { // the message needs the whole line
+		l = ""
+	}
 	if width(l) > a.w {
 		l = fit(l, a.w)
 	}
@@ -1093,15 +1088,8 @@ func (a *App) statusLeft() string {
 func (a *App) statusRight(l string, w *Workspace) string {
 	var right string
 	switch {
-	case a.toast != "" && (!a.toastErr || a.statusFits(a.toast)): // a longer error has its own panel
-		st := a.th.Notice.Foreground(lipgloss.Color(a.th.pal["status_fg"]))
-		icon := "✓ "
-		if a.toastErr {
-			st, icon = st.Foreground(lipgloss.Color(a.th.pal["error"])).Bold(true), "✗ "
-		} else {
-			st = st.Foreground(lipgloss.Color(a.th.pal["ok"]))
-		}
-		right = st.Render(" " + icon + a.toast + " ")
+	case a.toast != "" && !a.inPanel():
+		right = a.toastView(a.th.Notice)
 	default:
 		// hints give way to the context: drop pairs from the end until both fit (help stays)
 		pairs, own := a.contextHintPairs(), len(a.d.Cfg.General.Hints) > 0

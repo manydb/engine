@@ -24,7 +24,7 @@ func (t *queryTab) replaceInEditor() tea.Cmd {
 	}, func(v map[string]string) tea.Cmd {
 		t.edFind = v["q"]
 		n := t.ed.ReplaceAll(v["q"], v["r"])
-		return tea.Batch(t.ws.a.say("replaced %d occurrence(s)", n), t.afterEdit())
+		return tea.Batch(t.ws.a.counted(n, "replaced %d occurrence(s)", n), t.afterEdit())
 	}))
 	return nil
 }

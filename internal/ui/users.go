@@ -31,6 +31,9 @@ func (w *Workspace) usersAction() tea.Cmd {
 	if !ok || !w.caps.Users {
 		return w.a.say("user management is not supported by %s", w.conn.Driver)
 	}
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	return w.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -280,7 +283,7 @@ func (w *Workspace) userPreview(stmts []db.Statement, done string) tea.Cmd {
 			if err != nil {
 				return nil
 			}
-			return tea.Batch(w.a.say("%s", done), w.usersAction())
+			return tea.Batch(w.a.did("%s", done), w.usersAction())
 		})
 	}}}})
 	return nil

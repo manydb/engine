@@ -103,7 +103,7 @@ func TestHoldsMasked(t *testing.T) {
 			t.Errorf("%v: %v", v, got)
 		}
 	}
-	if got := NewRows([][]any{{`{"k":"` + Masked + `"}`, "x"}}, [][]any{{`{"k":"` + Masked + `"}`, "y"}}, []int{0}, false); len(got) != 1 {
+	if got, _ := (Grown{}).NewRows([][]any{{`{"k":"` + Masked + `"}`, "x"}}, [][]any{{`{"k":"` + Masked + `"}`, "y"}}, []int{0}, false); len(got) != 1 {
 		t.Errorf("a masked key tells no rows apart: %v", got)
 	}
 }

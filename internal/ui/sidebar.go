@@ -302,9 +302,10 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		s.w.tabs, s.w.cur, s.w.focusSB = nil, 0, true
 		s.w.panes.reset()
+		s.w.away = nil
 		s.sel, s.top, s.w.shown = 0, 0, s.w.sess.CurrentDatabase()
 		s.w.forget(nil)
-		return tea.Batch(s.load(), s.w.a.say("now using %s", m.name))
+		return tea.Batch(s.load(), s.w.a.did("now using %s", m.name))
 	}
 	if cmd, ok := s.w.handleGlobal(msg); ok {
 		return cmd
@@ -878,9 +879,9 @@ func (s *sidebar) togglePin() tea.Cmd {
 		return s.w.a.fail(err)
 	}
 	if on {
-		return s.w.a.say("pinned %s", r.obj.Name)
+		return s.w.a.did("pinned %s", r.obj.Name)
 	}
-	return s.w.a.say("unpinned %s", r.obj.Name)
+	return s.w.a.did("unpinned %s", r.obj.Name)
 }
 
 func (s *sidebar) pickSchema() tea.Cmd {
@@ -993,7 +994,7 @@ func (s *sidebar) databaseAdmin(op db.AdminOp, name string, opts map[string]stri
 		if err != nil {
 			return nil
 		}
-		return tea.Batch(s.w.a.say("%s %s", name, done), s.w.pickDatabase())
+		return tea.Batch(s.w.a.did("%s %s", name, done), s.w.pickDatabase())
 	})
 }
 
@@ -1020,7 +1021,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 			if err != nil {
 				return nil
 			}
-			return tea.Batch(s.w.closeTabsFor(ref, op == db.OpDropObject), s.load(), s.w.a.say("%s %s done", op, ref.Name))
+			return tea.Batch(s.w.closeTabsFor(ref, op == db.OpDropObject), s.load(), s.w.a.did("%s %s done", op, ref.Name))
 		})
 	}
 	verb := map[db.AdminOp]string{db.OpDropObject: "Delete", db.OpTruncate: "Truncate"}[op]
@@ -1365,7 +1366,7 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 			if err != nil {
 				cmds[0] = s.w.a.fail(err)
 			} else {
-				cmds[0] = s.w.a.say("renamed to %s", nq.Name)
+				cmds[0] = s.w.a.did("renamed to %s", nq.Name)
 			}
 			return tea.Batch(cmds...)
 		})

@@ -422,7 +422,7 @@ func (t *tableTab) docInput(msg tea.Msg) tea.Cmd {
 	case "G", "end":
 		t.jsonTop = 1 << 30
 	case "c":
-		return tea.Batch(setClip(strings.Join(docLines(t.docs), "\n")), t.ws.a.say("copied JSON"))
+		return tea.Batch(setClip(strings.Join(docLines(t.docs), "\n")), t.ws.a.did("copied JSON"))
 	}
 	return nil
 }

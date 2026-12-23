@@ -184,7 +184,7 @@ func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 				return tea.Batch(w.a.fail(err), w.previewMigration(m))
 			}
 			w.a.push(&textViewDlg{title: "Migration saved", lines: []string{"In " + filepath.Dir(up) + ":", "  " + filepath.Base(up), "  " + filepath.Base(down)}})
-			return w.a.say("migration files saved")
+			return w.a.did("migration files saved")
 		})
 	})
 	f.validate = func(v map[string]string) error {
@@ -504,6 +504,9 @@ func (w *Workspace) fakeRows() tea.Cmd {
 		if err != nil || err2 != nil || n < 1 || n > maxFakeRows {
 			return w.a.fail(fmt.Errorf("rows must be 1 to %d and the seed a number", maxFakeRows))
 		}
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		ref, sess := refs[v["table"]], w.sess
 		return w.liveCmd(func() func() tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -526,7 +529,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 						return nil
 					}
 					w.forget(&ref)
-					return tea.Batch(w.a.say("inserted %s into %s", plural(n, "row"), ref.Name), w.reloadTab(), w.sb.load())
+					return tea.Batch(w.a.did("inserted %s into %s", plural(n, "row"), ref.Name), w.reloadTab(), w.sb.load())
 				})
 			}
 		})

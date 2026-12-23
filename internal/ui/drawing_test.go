@@ -222,9 +222,14 @@ func TestClippedDialogSaysSo(t *testing.T) {
 	h.connect()
 	h.size(60, 6)
 	h.a.push(&confirmDlg{title: "Run these statements? " + strings.Repeat("They change data. ", 6), lines: []string{"delete from a;", "delete from b;", "delete from c;", "delete from d;"}, yes: "Run", danger: true})
-	h.want("lines do not fit")
+	h.want("of 8 lines") // a question scrolls: nothing of it is taken out
 	h.want("Cancel")
 	h.fits("confirm")
+	h = newHarness(t, nil)
+	h.size(40, 10)
+	h.press("n")
+	h.want("lines do not fit")
+	h.fits("form")
 }
 
 func TestBackupSaysTheMissingToolOnce(t *testing.T) {

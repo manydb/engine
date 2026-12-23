@@ -430,17 +430,68 @@ func TestStructureAndAdminPlanOffTheLoop(t *testing.T) {
 	h.wantSent(1, "b2")
 }
 
-// A USE that runs in an editor moves the shared connection: a commit does not race with it.
-func TestCommitWhileUseRuns(t *testing.T) {
-	h, s, tab := slowHarness(t, nil)
-	close(s.gate)
-	q := newQueryTab(h.a.ws(), h.a.ws().newID())
-	q.running, q.leaving = true, true
-	h.a.ws().tabs = append(h.a.ws().tabs, q)
-	h.run("commit")
-	h.want("switches the database")
-	h.wantSent(0)
-	h.wantPending(tab, true)
+// A script that switches the shared database, or holds it elsewhere until it comes back, and a commit do not mix: asked
+// before the planning, when the plan comes back, and before what a preview showed is sent.
+func TestPlanWhileAScriptSwitchesTheDatabase(t *testing.T) {
+	use := db.Stmt{Text: "USE other"}
+	for name, switching := range map[string]func(*harness, *slowPlan, *queryTab){
+		"under way": func(_ *harness, _ *slowPlan, q *queryTab) { q.at = use },
+		"to come":   func(_ *harness, _ *slowPlan, q *queryTab) { q.queue = []db.Stmt{use} },
+		"elsewhere": func(h *harness, s *slowPlan, q *queryTab) {
+			s.UseDatabase(context.Background(), "other")
+			h.a.ws().leave(q)
+		},
+		"back, not over": func(h *harness, _ *slowPlan, q *queryTab) { h.a.ws().leave(q) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup := func() (*harness, *slowPlan, *tableTab, func()) {
+				h, s, tab := slowHarness(t, nil)
+				return h, s, tab, func() {
+					q := newQueryTab(h.a.ws(), h.a.ws().newID())
+					q.running, q.shares = true, true
+					h.a.ws().tabs = append(h.a.ws().tabs, q)
+					switching(h, s, q)
+				}
+			}
+			refused := func(h *harness, tab *tableTab) {
+				t.Helper()
+				if !strings.Contains(h.a.toast, "script") || h.a.ws().plan != nil {
+					t.Errorf("toast %q, still preparing %v", h.a.toast, h.a.ws().plan != nil)
+				}
+				h.wantSent(0)
+				h.wantPending(tab, true)
+			}
+
+			h, s, tab, script := setup()
+			close(s.gate)
+			script()
+			for _, action := range []string{"commit", "preview"} {
+				h.a.toast = ""
+				h.run(action)
+				refused(h, tab)
+			}
+			h.a.toast = ""
+			h.pump(h.a.ws().sb.databaseAdmin(db.OpCreateDatabase, "b2", nil, "created"))
+			refused(h, tab)
+
+			for _, action := range []string{"commit", "preview"} {
+				h, s, tab, script = setup()
+				way := h.launch(h.a.run(action))
+				script()
+				close(s.gate)
+				way.land()
+				refused(h, tab)
+			}
+
+			h, s, tab, script = setup()
+			close(s.gate)
+			h.run("preview")
+			h.want("Preview: 1 statement(s)")
+			script()
+			h.press("enter")
+			refused(h, tab)
+		})
+	}
 }
 
 func TestSameEdits(t *testing.T) {

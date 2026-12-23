@@ -25,6 +25,9 @@ func (w *Workspace) searchInDatabase() tea.Cmd {
 		{Key: "all", Label: "All schemas", Kind: fBool, Show: func(map[string]string) bool { return w.caps.Schemas }},
 		{Key: "cut", Kind: fLabel, Value: cutNote, Show: func(map[string]string) bool { return cutNote != "" }},
 	}, func(v map[string]string) tea.Cmd {
+		if err := w.elsewhere(); err != nil {
+			return w.a.fail(err)
+		}
 		if w.jobCancel != nil {
 			return w.a.say("another export, import or search is still running (cancel it first)")
 		}

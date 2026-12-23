@@ -14,6 +14,9 @@ import (
 // undoCommit previews the statements that reverse the commit h belongs to; Enter sends them like any other commit
 // (safe mode, history), so an undo can itself be undone.
 func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
+	if err := w.elsewhere(); err != nil {
+		return w.a.fail(err)
+	}
 	sess, hist, conn := w.sess, w.a.d.Hist, w.conn.Name
 	return w.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -49,7 +52,7 @@ func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
 						if err != nil {
 							return nil
 						}
-						return tea.Batch(w.a.say("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
+						return tea.Batch(w.a.did("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
 					})
 				}},
 			}})

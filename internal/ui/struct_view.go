@@ -380,7 +380,7 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			t.creating = false
 			t.cols, t.structLoaded, t.fkEdits = nil, false, map[string]*db.ForeignKey{}
 			t.ws.forget(&t.ref)
-			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.say("structure of %s saved", name))
+			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
 		})
 	}
 	old := t.oldDef()
@@ -745,7 +745,7 @@ func (t *tableTab) ddlInput(msg tea.Msg) tea.Cmd {
 	case "G", "end":
 		t.ddlTop = 1 << 30
 	case "c":
-		return tea.Batch(setClip(t.ddl), t.ws.a.say("copied DDL"))
+		return tea.Batch(setClip(t.ddl), t.ws.a.did("copied DDL"))
 	case "e":
 		if t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView {
 			return t.ws.editDefinition(t.ref)

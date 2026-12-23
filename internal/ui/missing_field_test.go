@@ -41,7 +41,7 @@ func TestLoadedMoreRowsKeepTheirDocuments(t *testing.T) {
 	g.SetDocs(first.Docs)
 	rv := &resultView{grid: g, raw: first}
 	again := &db.Result{Rows: [][]any{{"1", nil}, {"2", nil}, {"3", nil}}, Docs: []string{`{"id":"1"}`, `{"id":"2","a":null}`, `{"id":"3"}`}}
-	rv.append(db.NewRows(first.Rows, again.Rows, []int{0}, true), again)
+	rv.append(again, true)
 	if len(rv.raw.Docs) != 3 || g.Rows[1].Doc != again.Docs[1] || g.Rows[2].Doc != again.Docs[2] {
 		t.Errorf("%q, grid %q %q", rv.raw.Docs, g.Rows[1].Doc, g.Rows[2].Doc)
 	}

@@ -501,7 +501,8 @@ type resultJSON struct {
 	DurationMs int64       `json:"durationMs"`
 	Truncated  bool        `json:"truncated"`
 	Editable   bool        `json:"editable"`
-	Table      *tableInfo  `json:"table,omitempty"` // exec results: the table an editable SELECT reads (see editableResult)
+	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
+	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 }
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
@@ -573,6 +574,9 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, res: res})
+	}
+	if res.Unordered {
+		out.Unordered = db.UnorderedNote
 	}
 	if cerr != nil { // "no primary key" and "the column details failed" must not look the same
 		out.Message = "column details could not be read (" + cerr.Error() + "), so rows cannot be edited here"

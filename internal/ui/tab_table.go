@@ -55,6 +55,8 @@ type tableTab struct {
 	offset      int
 	count       db.Count
 	counted     bool
+	unordered   bool // the page shown is db.Result.Unordered
+	unorderTold bool // the user was told what that means
 	noCount     bool // the engine could not count or estimate
 	loading     bool
 	err         string
@@ -504,6 +506,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			return t.load()
 		}
 		t.fill(m.res)
+		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
+			t.unorderTold = true
+			return t.ws.a.say(db.UnorderedNote)
+		}
 	case tableCountMsg:
 		if m.seq == t.seq {
 			t.noCount = m.err != nil
@@ -613,7 +619,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows = len(res.Rows)
+	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
@@ -697,7 +703,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 		if !done {
 			return t.ws.a.fail(t.notPasted())
 		}
-		return t.ws.a.say("pasted %d row(s)", len(data))
+		return t.ws.a.did("pasted %d row(s)", len(data))
 	}
 	if g.Editing() {
 		if p, ok := msg.(tea.PasteMsg); ok {
@@ -1125,7 +1131,7 @@ func (t *tableTab) draft() (*draft, error) {
 	if !t.grid.HasPending() {
 		return nil, nil
 	}
-	if now := t.ws.sess.CurrentDatabase(); t.database != "" && now != t.database { // the same name there is another table or key
+	if now := t.ws.sess.CurrentDatabase(); t.ws.away == nil && t.database != "" && now != t.database { // the same name there is another table or key (away: startPlan says to wait)
 		return nil, fmt.Errorf("these rows are from %s, but the connection is now on %s: switch back to send the changes", t.database, now)
 	}
 	if err := t.grid.BadCell(); err != nil {
@@ -1204,7 +1210,7 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			}
 			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
 			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
-			return tea.Batch(t.load(), t.ws.a.say("committed %d statement(s)", len(stmts)))
+			return tea.Batch(t.load(), t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}
 	if t.keylessWrites() {
@@ -1273,7 +1279,7 @@ func (t *tableTab) DetailKey(key string) tea.Cmd {
 		if n == 0 {
 			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.say("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }
@@ -1507,6 +1513,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 			parts = append(parts, th.Dim.Render("No rows")) // the web footer says the same
 		} else {
 			parts = append(parts, th.Dim.Render("rows ")+th.Bold.Render(fmt.Sprintf("%d–%d", t.offset+1, t.offset+t.loadedRows))+th.Dim.Render(" of ")+total)
+		}
+		if t.unordered {
+			parts = append(parts, th.Warn.Render("no fixed order"))
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))

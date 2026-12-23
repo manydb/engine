@@ -36,7 +36,7 @@ func (s *sidebar) saveHistory() tea.Cmd {
 				if err != nil {
 					return s.w.a.fail(err)
 				}
-				return s.w.a.say("saved %s to %s", plural(n, "entry"), path)
+				return s.w.a.did("saved %s to %s", plural(n, "entry"), path)
 			})
 		}, path)
 	}))
@@ -64,7 +64,7 @@ func (s *sidebar) importFile() tea.Cmd {
 						if err != nil {
 							return s.w.a.fail(err)
 						}
-						return s.w.a.say("imported %s", q.Name)
+						return s.w.a.did("imported %s", q.Name)
 					})
 				})
 			})

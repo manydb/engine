@@ -161,41 +161,62 @@ func (d *confirmDlg) View(th Theme, maxW, maxH int) string {
 		}
 		body = append(body, wrapped...)
 	}
-	vis := max(3, maxH-12)
-	d.scroll = clamp(d.scroll, 0, max(0, len(body)-vis))
-	hint := ""
-	if len(body) > vis {
-		hint = fmt.Sprintf("↑↓: scroll   (%d-%d of %d lines)", d.scroll+1, min(len(body), d.scroll+vis), len(body))
-		body = body[d.scroll:min(len(body), d.scroll+vis)]
-	}
 	label := d.yes
 	if label == "" {
 		label = "Yes"
 	}
-	// the choices are buttons: the action filled (red when destructive), cancel quiet, keys on both
+	btns := d.buttons(th, label, w-4)
+	title := oneLine(visible(d.title))
+	vis := max(6, maxH-12)
+	if width(title) > w-8 { // too long for the edge: the question goes in the box, whole
+		var q []string
+		for _, l := range wordWrap(title, w-4) {
+			q = append(q, th.Bold.Render(l))
+		}
+		if q = append(q, ""); len(body) == 0 {
+			q = q[:len(q)-1]
+		}
+		body, title, vis = append(q, body...), label, vis+len(q)
+	}
+	scrolls := func(from, to int) string {
+		if w < 50 {
+			return fmt.Sprintf("↑↓: scroll   (%d-%d/%d)", from, to, len(body))
+		}
+		return fmt.Sprintf("↑↓: scroll   (%d-%d of %d lines)", from, to, len(body))
+	}
+	hintH := 1 + boolInt(width(scrolls(len(body), len(body))) > w-4)
+	vis = max(1, min(vis, maxH-2-hintH-len(btns))) // the edges, the buttons and the line that says how to scroll stay
+	d.scroll = clamp(d.scroll, 0, max(0, len(body)-vis))
+	hint := ""
+	if len(body) > vis {
+		hint = scrolls(d.scroll+1, min(len(body), d.scroll+vis))
+		body = body[d.scroll:min(len(body), d.scroll+vis)]
+	}
+	if len(body) > 0 {
+		body = append(body, "")
+	}
+	body = append(body, btns...)
+	if d.danger {
+		return boxEdge(th, th.Err, "⚠ "+title, body, hint, w)
+	}
+	return box(th, title, body, hint, w)
+}
+
+// buttons are the choices: the action filled (red when destructive), cancel quiet, keys on both. Where they do not
+// fit side by side, cancel goes on a line of its own.
+func (d *confirmDlg) buttons(th Theme, label string, w int) []string {
 	yes, no := th.TabActive, th.TabIdle
 	yk, nk := "↵/y", "Esc/n"
 	if d.danger {
 		yes = yes.Background(th.Err.GetForeground())
 		yk, nk = "y", "↵/Esc/n"
 	}
-	btns := yes.Render(" "+label+"  "+yk+" ") + "  " + no.Render(" Cancel  "+nk+" ")
-	if len(body) > 0 {
-		body = append(body, "")
+	y := yes.Render(" " + cutLabel(label, w-4-width(yk)) + "  " + yk + " ")
+	n := no.Render(" Cancel  " + nk + " ")
+	if width(y)+2+width(n) > w {
+		return []string{padLeft(y, w), padLeft(n, w)}
 	}
-	body = append(body, padLeft(btns, w-4))
-	title := oneLine(visible(d.title))
-	if width(title) > w-8 { // too long for the edge: the question goes in the box, whole
-		var q []string
-		for _, l := range wordWrap(title, w-4) {
-			q = append(q, th.Bold.Render(l))
-		}
-		body, title = append(append(q, ""), body...), label
-	}
-	if d.danger {
-		return boxEdge(th, th.Err, "⚠ "+title, body, hint, w)
-	}
-	return box(th, title, body, hint, w)
+	return []string{padLeft(y+"  "+n, w)}
 }
 
 // sqlish reports whether a confirm line is a statement rather than prose: it starts with a SQL

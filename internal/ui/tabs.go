@@ -22,7 +22,7 @@ func (w *Workspace) tabAction(name string) tea.Cmd {
 	switch name {
 	case "clear_console":
 		w.console.Clear()
-		return w.a.say("console cleared")
+		return w.a.did("console cleared")
 	case "rename_tab":
 		t := w.tab()
 		if t == nil {
@@ -79,7 +79,7 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 		if i := indexOf(w.tabs, cur); i >= 0 {
 			w.cur = i
 		}
-		return w.a.say("closed %s", plural(len(drop), "tab"))
+		return w.a.did("closed %s", plural(len(drop), "tab"))
 	}
 	if dirty > 0 {
 		w.a.push(&confirmDlg{title: "Close " + plural(dirty, "tab") + " with unsaved changes?", lines: []string{"Pending edits in them will be lost."}, yes: "Close", danger: true, onYes: do})
