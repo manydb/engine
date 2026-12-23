@@ -714,6 +714,14 @@ func (s *session) invalidate() {
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
 	db.YieldCursors(s.server)
+	for _, st := range stmts {
+		if st.Convert == nil {
+			continue
+		}
+		if err := s.convertible(ctx, st.Convert); err != nil {
+			return fmt.Errorf("nothing was changed, the values of %s do not fit or could not be tried: %w: %s", st.Convert.Column, err, st.Shown())
+		}
+	}
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
 		if st.Check == nil {
 			continue
@@ -738,6 +746,8 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		_, err := s.run(ctx, st.Text, st.Args...)
 		if err != nil && st.Check != nil {
 			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		} else if err != nil && st.Convert != nil && ctx.Err() == nil {
+			err = s.unconvert(err, st.Convert)
 		} else if err != nil {
 			err = stopped(ctx, err)
 		}

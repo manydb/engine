@@ -334,8 +334,16 @@ type Statement struct {
 	Args     []any
 	Display  string // Text with args inlined, for Preview/history; falls back to Text
 	ReadOnly bool
-	Check    *RowCheck  `json:"-"` // set on a planned change of one row: how to tell that the row is gone
-	Row      *InsertRow `json:"-"` // set on a planned insert: see JoinRows
+	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
+	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
+	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
+}
+
+// Conversion says which values a statement gives another type, and how to take that back.
+type Conversion struct {
+	Ref          ObjRef
+	Column, Type string   // the column as it is called before the plan runs, and its new type
+	Undo         []string // statements that give it the old type again
 }
 
 func (s Statement) Shown() string {
