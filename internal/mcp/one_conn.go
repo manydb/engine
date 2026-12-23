@@ -17,6 +17,9 @@ func needsPin(dialect string, stmts []db.Stmt) bool {
 	return len(stmts) > 1 || db.OneConnection(dialect, stmts)
 }
 
+// poolOnly is a session that lends no connection.
+type poolOnly struct{ db.Session }
+
 // checkTx refuses, before anything is approved or run, a call that opens a transaction on a session that cannot keep
 // one connection: each statement would be committed on its own and ROLLBACK would answer success.
 func checkTx(sess db.Session, dialect string, stmts []db.Stmt) error {
