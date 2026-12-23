@@ -73,3 +73,28 @@ func TestRenameKeepsOtherQueries(t *testing.T) {
 		t.Fatalf("%+v %v", q, err)
 	}
 }
+
+func TestUpdateFromKeepsAChangeMadeElsewhere(t *testing.T) {
+	s := &Queries{Root: t.TempDir()}
+	s.Save("", "daily", []string{"kw"}, "select 1")
+	if err := s.UpdateFrom("daily.sql", "select 1", "select 10"); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(s.Root, "daily.sql")
+	os.WriteFile(p, []byte("-- name: daily\nselect 'theirs'\r\n"), 0o600)
+	if err := s.UpdateFrom("daily.sql", "select 10", "select 100"); !errors.Is(err, ErrChanged) {
+		t.Fatalf("over another text: %v", err)
+	}
+	if q, _ := s.Read("daily.sql"); q.SQL != "select 'theirs'\r\n" {
+		t.Fatalf("%q", q.SQL)
+	}
+	if err := s.UpdateFrom("daily.sql", "select 'theirs'\n", "-- name: mine\nselect 2"); err != nil { // an editor has no \r
+		t.Fatal(err)
+	}
+	if err := s.UpdateFrom("daily.sql", "-- name: mine\nselect 2", "select 3"); err != nil { // a header typed on top is not a change
+		t.Fatal(err)
+	}
+	if err := s.UpdateFrom("daily.sql", "gone", "select 3"); err != nil { // the same text already
+		t.Fatal(err)
+	}
+}
