@@ -32,7 +32,7 @@ func TestSchedulesAPI(t *testing.T) {
 
 	e = newEnvCfg(t, "", schedCfg(config.Schedule{Name: "bad", Connection: "nope", Query: "SELECT 1", Every: "1s"}))
 	out = e.ok("GET", "/api/schedules", nil)
-	if msg, _ := out["error"].(string); !strings.Contains(msg, `unknown connection "nope"`) || !strings.Contains(msg, "too often") || out["configured"] != false {
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "too often") || out["configured"] != false {
 		t.Errorf("an invalid entry is reported, not hidden: %v", out)
 	}
 

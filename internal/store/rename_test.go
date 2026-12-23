@@ -188,3 +188,59 @@ func TestRenamed(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameTakesSchedulesBoardsAndMigrations(t *testing.T) {
+	setup := func(t *testing.T) (Kept, func(string) string) {
+		dir := t.TempDir()
+		for name, text := range map[string]string{
+			"config.toml":               "[[schedule]]\nname = \"s\"\nconnection = \"lite\"\n[[schedule]]\nname = \"o\"\nconnection = \"other\"\n",
+			"boards/a.toml":             "Name = \"a\"\nconnection = \"lite\" # here\n[[panel]]\nTitle = \"p\"\n",
+			"boards/b.toml":             "Name = \"b\"\nconnection = \"other\"\n",
+			"migrations/lite/1.up.sql":  "of lite",
+			"migrations/a_b/1.up.sql":   "of a_b",
+			"migrations/other/1.up.sql": "of other",
+		} {
+			p := filepath.Join(dir, name)
+			os.MkdirAll(filepath.Dir(p), 0o700)
+			if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return Kept{Config: filepath.Join(dir, "config.toml"), Data: dir}, func(name string) string { b, _ := os.ReadFile(filepath.Join(dir, name)); return string(b) }
+	}
+	k, read := setup(t)
+	if err := k.ListChanged(conns("lite", "other"), conns("big one", "other")); err != nil {
+		t.Fatal(err)
+	}
+	if s := read("config.toml"); strings.Contains(s, `"lite"`) || !strings.Contains(s, `"big one"`) || !strings.Contains(s, `"other"`) {
+		t.Errorf("config.toml: %s", s)
+	}
+	if s := read("boards/a.toml"); !strings.Contains(s, `connection = "big one" # here`) || !strings.Contains(read("boards/b.toml"), `"other"`) {
+		t.Errorf("boards: %s", s)
+	}
+	if read("migrations/big_one/1.up.sql") != "of lite" || read("migrations/lite/1.up.sql") != "" || read("migrations/other/1.up.sql") != "of other" {
+		t.Error("the migration files did not move")
+	}
+
+	// a new connection that takes the name of a deleted one starts without its files, which are kept
+	k, read = setup(t)
+	if err := k.ListChanged(conns("other"), conns("other", "lite")); err != nil {
+		t.Fatal(err)
+	}
+	aside, _ := filepath.Glob(filepath.Join(k.Data, "migrations", "lite~*", "1.up.sql"))
+	if read("migrations/lite/1.up.sql") != "" || len(aside) != 1 {
+		t.Errorf("aside: %v", aside)
+	}
+
+	// a folder two connections share is not taken from the other one
+	k, read = setup(t)
+	if err := k.ListChanged(conns("a b", "a.b"), conns("big", "a.b")); err == nil || !strings.Contains(err.Error(), "a.b") || read("migrations/a_b/1.up.sql") != "of a_b" {
+		t.Errorf("shared folder: %v", err)
+	}
+	if err := k.ListChanged(conns("a b"), conns("a b", "a.b")); err != nil || read("migrations/a_b/1.up.sql") != "of a_b" {
+		t.Errorf("a new connection with the same folder: %v", err)
+	}
+	if err := k.ListChanged(conns("lite", "a b"), conns("a.b", "a b")); err == nil || read("migrations/lite/1.up.sql") != "of lite" || read("migrations/a_b/1.up.sql") != "of a_b" {
+		t.Errorf("onto a folder in use: %v", err)
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/board"
 	"manydb/internal/db"
@@ -32,7 +31,6 @@ func TestM13ExporterPanelExportsItsRows(t *testing.T) {
 	}
 	out := filepath.Join(t.TempDir(), "rows.json")
 	setField(t, h, "path", out)
-	h.wait = time.Second
 	h.press("enter")
 	b, err := os.ReadFile(out)
 	if err != nil || !strings.Contains(string(b), "Ann") {

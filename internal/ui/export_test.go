@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -76,7 +75,6 @@ func TestM4ExportAllResultTabs(t *testing.T) {
 	h.fakeFormChoice("all", "true")
 	dir := t.TempDir()
 	setField(t, h, "path", filepath.Join(dir, "out.csv"))
-	h.wait = 300 * time.Millisecond
 	h.press("enter")
 	for _, n := range []string{"out-1.csv", "out-2.csv"} {
 		if b, err := os.ReadFile(filepath.Join(dir, n)); err != nil || len(b) == 0 {

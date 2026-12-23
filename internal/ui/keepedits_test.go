@@ -80,12 +80,12 @@ func TestPasteKeepsPlaces(t *testing.T) {
 	for _, c := range []struct {
 		text  string
 		cells bool
-		want  [][]string
+		want  [][]any
 	}{
-		{"Doe, Jane\n\nx\n", true, [][]string{{"Doe, Jane"}, {""}, {"x"}}},
-		{"a\tb\n\t\nc\t", false, [][]string{{"a", "b"}, {"", ""}, {"c", ""}}},
-		{"\"two\nlines\"\t\"say \"\"hi\"\"\"\n\"a\" b\t\"open", true, [][]string{{"two\nlines", `say "hi"`}, {`"a" b`, `"open`}}},
-		{"7,\"Doe, Jane\"", false, [][]string{{"7", "Doe, Jane"}}},
+		{"Doe, Jane\n\nx\n", true, [][]any{{"Doe, Jane"}, {""}, {"x"}}},
+		{"a\tb\n\t\nc\t", false, [][]any{{"a", "b"}, {"", ""}, {"c", ""}}},
+		{"\"two\nlines\"\t\"say \"\"hi\"\"\"\n\"a\" b\t\"open", true, [][]any{{"two\nlines", `say "hi"`}, {`"a" b`, `"open`}}},
+		{"7,\"Doe, Jane\"", false, [][]any{{"7", "Doe, Jane"}}},
 	} {
 		if got := ParseClip(c.text, c.cells); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%q: %q, want %q", c.text, got, c.want)
@@ -94,6 +94,50 @@ func TestPasteKeepsPlaces(t *testing.T) {
 	g := grid("x", "", "")
 	if got := g.FormatRect(0, 0, 2, 0, FmtPlain, "t"); got != "x\n\n" {
 		t.Errorf("empty rows at the end are part of the copy: %q", got)
+	}
+}
+
+// #568: a NULL copied from a grid is pasted as NULL, and the word NULL as that word: from the app's own copy, and, as tab separated
+// text, from another terminal or the browser too.
+func TestPasteKeepsNull(t *testing.T) {
+	cells := []any{nil, "NULL", "", db.Null, db.Default, "x"}
+	names := []gridCol{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}, {Name: "f"}}
+	want := []any{nil, "NULL", "", nil, db.Default, "x"}
+	for _, f := range []CopyFormat{FmtPlain, FmtCSV, FmtCSVHeader} {
+		g := &Grid{Editable: true}
+		g.SetData(names, [][]any{cells, {"1", "2", "3", "4", "5", "6"}})
+		g.GoRow(1, true)
+		text := g.CopyRows(f, "t")
+		g.GoRow(1, false)
+		g.PasteRows(ParseClip(text, false))
+		if got := g.Rows[2]; !reflect.DeepEqual(got.Cur, want) || got.Dirty[4] || !got.Dirty[0] {
+			t.Errorf("%s: rows %q, changed %v", f, got.Cur, got.Dirty)
+		}
+		g.GoRow(1, false)
+		g.PasteCells(ParseClip(text, true)[map[bool]int{true: 1}[f == FmtCSVHeader]:])
+		if got := g.Rows[1].Cur; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: cells %q", f, got)
+		}
+	}
+	col := &Grid{Editable: true}
+	col.SetData([]gridCol{{Name: "a"}}, [][]any{{nil}, {"NULL"}, {""}, {"z"}})
+	text := col.CopyColumn()
+	for _, own := range []bool{true, false} {
+		if !own {
+			lastClip = clipCopy{}
+		}
+		if got := ParseClip(text, true); !reflect.DeepEqual(got, [][]any{{nil}, {"NULL"}, {""}, {"z"}}) {
+			t.Errorf("column, own copy %v: %q from %q", own, got, text)
+		}
+	}
+	// what the browser copies for a NULL and the word (web/src/utils/copy.ts, plainText)
+	if got := ParseClip("1\tNULL\t\"NULL\"", false); !reflect.DeepEqual(got, [][]any{{"1", nil, "NULL"}}) {
+		t.Errorf("from the browser: %q", got)
+	}
+	one := &Grid{}
+	one.SetData([]gridCol{{Name: "a"}}, [][]any{{"NULL"}})
+	if got := one.CopyCells(FmtPlain, "t"); got != "NULL" || !reflect.DeepEqual(ParseClip(got, true), [][]any{{"NULL"}}) {
+		t.Errorf("one value is copied as it is: %q", got)
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/config"
 )
@@ -60,7 +59,6 @@ func TestM3BackupShowsRedactedCommandAndStreams(t *testing.T) {
 	h.press("enter")
 	h.wantDialog("pg_dump")
 	h.wantNot("PGPASSWORD")
-	h.wait = time.Second // starting the tool takes longer than the harness's idle window
 	h.press("enter")
 	h.want("dumping")
 	h.want("done")
@@ -143,6 +141,33 @@ func TestM7RestoreIntoANewDatabase(t *testing.T) {
 		t.Fatalf("applied %+v", h.fake.applied)
 	}
 	h.want("Restore in.sql") // then the restore runs against it
+}
+
+// MongoDB makes a database with its first document, so no statement goes before the restore.
+func TestRestoreIntoANewMongoDatabase(t *testing.T) {
+	fakeTool(t, "mongorestore")
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.Driver = "mongodb"
+	dump := filepath.Join(t.TempDir(), "in.archive")
+	writeTo(t, dump, "x", 0o644)
+	restore := func(into string) {
+		h.prefix("B")
+		setField(t, h, "file", dump)
+		setField(t, h, "newdb", into)
+		h.press("enter")
+	}
+	restore("Other") // the fake server has other
+	h.want("the database other is already there")
+	h.press("esc")
+	restore("fresh")
+	h.want("Into the new database fresh")
+	h.want("--nsTo=fresh.$coll$")
+	h.press("y")
+	h.want("Restore in.archive")
+	if len(h.fake.applied) != 0 {
+		t.Fatalf("applied %+v", h.fake.applied)
+	}
 }
 
 func TestBackupThroughATunnelIsRefusedAtOnce(t *testing.T) {

@@ -656,6 +656,9 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	// Only a Query on the sort key is ordered by the server; anything else orders the fetched page.
 	if len(q.Sort) > 0 && !(p.query && m.rng != "" && q.Sort[0].Column == m.rng) {
 		sortPage(res, q.Sort, typ)
+		if more || q.Offset > 0 {
+			res.PageSort = pageSortNote(m, p, q.Sort)
+		}
 	}
 	return res, nil
 }
@@ -695,6 +698,19 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 // ---- client-side ordering of a fetched page --------------------------------------------------
+
+// pageSortNote says that the order of sorts ends with the page; "" when every item of the read has the same value there.
+func pageSortNote(m *tableMeta, p *readPlan, sorts []db.Sort) string {
+	const rest = ": only the rows of this page are in order"
+	switch col := sorts[0].Column; {
+	case p.query && col == m.hash && len(sorts) == 1:
+		return ""
+	case !p.query && col == m.rng:
+		return fmt.Sprintf("DynamoDB sorts by %s only with a filter %s = …%s", col, m.hash, rest)
+	default:
+		return fmt.Sprintf("DynamoDB cannot sort by %s%s", col, rest)
+	}
+}
 
 func sortPage(res *db.Result, sorts []db.Sort, typ []string) {
 	col := make([]int, len(sorts)) // sort position -> column index, -1 when the column is not in the page

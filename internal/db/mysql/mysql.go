@@ -1037,7 +1037,21 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
-	rows, err := s.db().QueryContext(ctx, "SHOW FULL PROCESSLIST")
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	defer c.Close()
+	return processes(ctx, c)
+}
+
+// processes is the list as c shows it, without c itself. A connection that waits for its client has Ends.
+func processes(ctx context.Context, c *sql.Conn) ([]db.ProcessInfo, error) {
+	var own int64
+	if err := c.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&own); err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	rows, err := c.QueryContext(ctx, "SHOW FULL PROCESSLIST")
 	if err != nil {
 		return nil, fmt.Errorf("process list: %w", err)
 	}
@@ -1057,17 +1071,58 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("process list: %w", err)
 		}
-		st := state.String
-		if st == "" {
-			st = cmd.String
+		if id == own {
+			continue
 		}
-		out = append(out, db.ProcessInfo{ID: strconv.FormatInt(id, 10), User: user.String, DB: dbn.String, State: st,
-			Elapsed: time.Duration(secs) * time.Second, Query: info.String})
+		p := db.ProcessInfo{ID: strconv.FormatInt(id, 10), User: user.String, DB: dbn.String, State: state.String,
+			Elapsed: time.Duration(secs) * time.Second, Query: info.String, Idle: info.String == ""}
+		if p.State == "" {
+			p.State = cmd.String
+		}
+		// MariaDB says Killed instead of Sleep after a KILL QUERY that found nothing to stop, until the next statement
+		if cmd.String == "Sleep" || cmd.String == "Killed" && p.Query == "" {
+			p.Ends, p.Note = true, "runs nothing: Kill ends the connection, and a transaction it has open is rolled back"
+		} else if p.Query != "" {
+			p.Note = "Kill stops the statement, the connection stays"
+		}
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
+// Kill stops the statement a connection runs. KILL QUERY succeeds for one that is asleep too, and does nothing.
 func (s *session) Kill(ctx context.Context, id string) error {
+	return s.kill(ctx, id, func(c *sql.Conn, p db.ProcessInfo) error {
+		if p.Ends {
+			return errors.New("its statement has ended, and the connection stays with what it has locked: read the list again and kill it there to end the connection")
+		}
+		_, err := c.ExecContext(ctx, "KILL QUERY "+p.ID)
+		return err
+	})
+}
+
+var _ db.SessionEnder = (*session)(nil)
+
+// EndSession ends a connection that is asleep, which rolls its transaction back and frees its locks.
+func (s *session) EndSession(ctx context.Context, id string) error {
+	return s.kill(ctx, id, func(c *sql.Conn, p db.ProcessInfo) error {
+		if !p.Ends {
+			return fmt.Errorf("the connection is not asleep any more (%s), so it was not ended: read the list again", p.State)
+		}
+		if _, err := c.ExecContext(ctx, "KILL CONNECTION "+p.ID); err != nil {
+			return err
+		}
+		for wait := time.Now().Add(3 * time.Second); time.Now().Before(wait); time.Sleep(50 * time.Millisecond) { // it rolls back first
+			if _, ok, err := find(ctx, c, p.ID); err != nil || !ok {
+				return err
+			}
+		}
+		return errors.New("the server was told to end the connection, but it is still there: it may be rolling its transaction back")
+	})
+}
+
+// kill calls f with the process as it is now, and the connection that has looked.
+func (s *session) kill(ctx context.Context, id string, f func(*sql.Conn, db.ProcessInfo) error) error {
 	if s.conn.ReadOnly {
 		return errReadOnly
 	}
@@ -1075,10 +1130,32 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("bad process id %q", id)
 	}
-	if _, err := s.db().ExecContext(ctx, "KILL QUERY "+strconv.FormatUint(n, 10)); err != nil {
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	p, ok, err := find(ctx, c, strconv.FormatUint(n, 10))
+	if err == nil && !ok {
+		err = errors.New("no such process")
+	}
+	if err == nil {
+		err = f(c, p)
+	}
+	if err != nil {
 		return fmt.Errorf("kill %d: %w", n, err)
 	}
 	return nil
+}
+
+func find(ctx context.Context, c *sql.Conn, id string) (db.ProcessInfo, bool, error) {
+	ps, err := processes(ctx, c)
+	for _, p := range ps {
+		if p.ID == id {
+			return p, true, err
+		}
+	}
+	return db.ProcessInfo{}, false, err
 }
 
 var _ db.ProcessLister = (*session)(nil)
