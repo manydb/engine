@@ -69,7 +69,8 @@ type sidebar struct {
 	sel, top    int
 	queries     []store.Query
 	hist        []store.HistoryEntry
-	histLoad    bool
+	histMore    bool               // hist is only the newest histLimit entries
+	past        *pastSearch        // the search of the filter's text in the whole history
 	cols        map[string]bool    // tables whose columns are shown (sidebar.show_columns), by objKey
 	qsort       string             // saved-queries order: name | created | modified
 	marks       map[string]bool    // multi-select (mark): objKey of the ticked tables
@@ -86,11 +87,11 @@ type sidebar struct {
 // are replaced as a whole when they are loaded, never changed in place, so where they start and how long they are
 // tells one list from the next (loads counts the object lists too: a driver may hand out the same slice again).
 type rowsFrom struct {
-	tab, nobjs, nqueries, nhist, loads, found                    int
+	tab, nobjs, nqueries, nhist, npast, loads, found             int
 	total                                                        int64
 	objs                                                         *db.Object
 	queries                                                      *store.Query
-	hist                                                         *store.HistoryEntry
+	hist, past                                                   *store.HistoryEntry
 	q, qsort, pins, recent, groups                               string
 	showRecent, showFn, showSeq, showTypes, fuzzy, redis, sorted bool
 	open, cols                                                   uint64
@@ -135,6 +136,9 @@ func (s *sidebar) rowsFrom() rowsFrom {
 	f := rowsFrom{tab: s.tab, q: s.q.Value(), qsort: s.qsort, showRecent: showRecent, showFn: showFn, showSeq: showSeq, showTypes: showTypes, fuzzy: fz,
 		redis: s.w.caps.Editor == "redis", sorted: s.w.a.d.Cfg.Sidebar.SortColumns, loads: s.loads, found: s.find.rev, total: s.total,
 		objs: first(s.objs), nobjs: len(s.objs), queries: first(s.queries), nqueries: len(s.queries), hist: first(s.hist), nhist: len(s.hist)}
+	if s.past != nil {
+		f.past, f.npast = first(s.past.hits), len(s.past.hits)
+	}
 	if s.tab != 0 {
 		return f
 	}
@@ -438,7 +442,11 @@ func (s *sidebar) buildRows() []sbRow {
 		}
 		return out
 	case 2:
-		for _, h := range s.hist {
+		list := s.hist
+		if s.past != nil && s.past.hits != nil {
+			list = s.past.hits
+		}
+		for _, h := range list {
 			if strings.Contains(strings.ToLower(h.SQL), strings.ToLower(q)) {
 				out = append(out, sbRow{kind: sbHistory, h: h})
 			}
@@ -720,8 +728,7 @@ func (s *sidebar) step(d int) {
 
 func (s *sidebar) switchTab(t int) tea.Cmd {
 	s.tab, s.sel, s.top = t, 0, 0
-	s.q.Set("")
-	s.find.stop()
+	s.clearFilter()
 	s.searching = false
 	var cmd tea.Cmd
 	switch t {
@@ -745,8 +752,7 @@ func (s *sidebar) handleInput(msg tea.Msg) tea.Cmd {
 			case "esc":
 				id := s.selectedID() // sel indexes the filtered list: keep the same item selected
 				s.searching = false
-				s.q.Set("")
-				s.find.stop()
+				s.clearFilter()
 				s.selectID(id)
 				return nil
 			case "enter":
@@ -836,8 +842,7 @@ func (s *sidebar) key(k string) tea.Cmd {
 	case "/":
 		s.searching = true
 	case "esc":
-		s.q.Set("")
-		s.find.stop()
+		s.clearFilter()
 		s.marks = nil
 	case "1":
 		return s.switchTab(0)
@@ -1260,7 +1265,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			body = append(body, "   "+l)
 		}
 		body = append(body, "", " "+th.chips("r", "reload"))
-	case len(rows) == 0 && s.find.busy:
+	case len(rows) == 0 && (s.find.busy || s.past.running()):
 	case len(rows) == 0 && s.q.Value() != "":
 		body = append(body, th.Dim.Render(" Nothing matches"), "", " "+th.chips("Esc", "clear search"))
 	case len(rows) == 0 && s.tab == 1:
