@@ -236,7 +236,7 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 	}
 	var show func(conn, text string) tea.Cmd
 	show = func(conn, text string) tea.Cmd {
-		q := guard.Query{Connection: conn, Filter: text, Limit: guard.PageSize}
+		q := guard.Query{Connection: conn, Filter: text, Limit: guard.PageSize, Text: guard.PageText}
 		var es []guard.Entry
 		var older string
 		return a.offLoop("", func() (err error) { es, older, err = guard.ReadPage(sec.AuditFile, q); return err }, func(err error) tea.Cmd {

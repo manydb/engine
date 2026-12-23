@@ -257,6 +257,25 @@ func TestExtrasAuditLogLoadsOlderEntries(t *testing.T) {
 	h.want("no older entries")
 	h.wantNot("load older")
 	h.press("esc")
+	// long statements: the page is bounded by its size, and "o" goes on from there
+	sb.Reset()
+	for i := 1; i <= 30; i++ {
+		b, _ := json.Marshal(guard.Entry{Time: time.Unix(int64(i), 0), UI: "tui", Connection: "shop", Statement: fmt.Sprintf("long%d; %s", i, strings.Repeat("x", 60_000)), OK: true})
+		sb.Write(append(b, '\n'))
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.run("audit_log")
+	dlg := h.a.overlays[len(h.a.overlays)-1].(*textViewDlg)
+	if len(dlg.lines) != 2*17 || !strings.HasPrefix(dlg.lines[33], "  long14;") {
+		t.Errorf("a page of long statements has %d lines, want 17 entries", len(dlg.lines))
+	}
+	h.press("o")
+	if len(dlg.lines) != 2*30 || !strings.HasPrefix(dlg.lines[35], "  long13;") || !strings.HasPrefix(dlg.lines[59], "  long1;") {
+		t.Errorf("both pages have %d lines, want all 30 entries", len(dlg.lines))
+	}
+	h.press("esc")
 	if len(h.a.overlays) != 0 {
 		t.Errorf("a dialog is left:\n%s", h.screen())
 	}

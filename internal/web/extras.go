@@ -166,7 +166,8 @@ func (s *Server) testSchedule(r *http.Request) (any, error) {
 }
 
 // auditLog answers the newest audit entries, oldest first: ?connection= keeps one connection, ?filter= is a
-// substring of the connection, statement, user or error, ?limit= how many (default 500, at most 5000).
+// substring of the connection, statement, user or error, ?limit= how many (default 500, at most 5000);
+// a page ends sooner when its statements are long (guard.PageText).
 // "older" in the answer, passed as ?before=, gives the entries before these; it is empty at the start of the log.
 func (s *Server) auditLog(r *http.Request) (any, error) {
 	sec := s.o.Cfg.Security
@@ -182,7 +183,7 @@ func (s *Server) auditLog(r *http.Request) (any, error) {
 		}
 		limit = min(n, 5000)
 	}
-	es, older, err := guard.ReadPage(sec.AuditFile, guard.Query{Connection: q.Get("connection"), Filter: q.Get("filter"), Limit: limit, Before: q.Get("before")})
+	es, older, err := guard.ReadPage(sec.AuditFile, guard.Query{Connection: q.Get("connection"), Filter: q.Get("filter"), Limit: limit, Text: guard.PageText, Before: q.Get("before")})
 	if errors.Is(err, guard.ErrMoved) || errors.Is(err, guard.ErrBefore) {
 		return nil, bad("%v", err)
 	}

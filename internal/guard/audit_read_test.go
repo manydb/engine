@@ -127,6 +127,65 @@ func TestReadAuditLogPagesAreTheWholeLog(t *testing.T) {
 	}
 }
 
+// A page is also bounded by the size of its statements. A log of entries of very different sizes is still read whole,
+// and an entry larger than the bound comes alone.
+func TestReadAuditLogPagesByText(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	var sb strings.Builder
+	const budget, n = 20_000, 400
+	for i := 1; i <= n; i++ {
+		size := r.Intn(50)
+		switch r.Intn(8) {
+		case 0:
+			size = budget + r.Intn(budget) // too large for any page
+		case 1:
+			size = r.Intn(budget)
+		}
+		sb.WriteString(line(t, i, "shop", strings.Repeat("x", size)) + "\n")
+	}
+	text := sb.String()
+	path := logFile(t, text)
+	size := func(es []Entry) (n int) {
+		for _, e := range es {
+			n += len(e.Statement) + len(e.Error)
+		}
+		return n
+	}
+	q := Query{Limit: 6, Text: budget}
+	var got []Entry
+	alone, byText, byCount := 0, 0, 0
+	for {
+		es, older, err := ReadPage(path, q)
+		if err != nil || len(es) == 0 || len(es) > q.Limit || size(es) > budget && len(es) > 1 {
+			t.Fatalf("a page of %d entries with %d bytes, %v", len(es), size(es), err)
+		}
+		switch {
+		case size(es) > budget:
+			alone++
+		case len(es) == q.Limit:
+			byCount++
+		case older != "": // it ended early: the entry before it did not fit
+			byText++
+			if before := got; size(es)+len(readAll(text, Query{})[n-len(before)-len(es)-1].Statement) <= budget {
+				t.Errorf("a page of %d bytes ended before an entry that fits", size(es))
+			}
+		}
+		got = append(es, got...)
+		if q.Before = older; older == "" {
+			break
+		}
+	}
+	if !reflect.DeepEqual(got, readAll(text, Query{})) {
+		t.Errorf("the pages hold %d entries, the log %d", len(got), n)
+	}
+	if alone == 0 || byText == 0 || byCount == 0 {
+		t.Errorf("not every kind of page was read: %d alone, %d by text, %d by count", alone, byText, byCount)
+	}
+	if es, err := Read(path, "", 300); err != nil || len(es) != 300 { // the command line prints as many as it was asked for
+		t.Errorf("Read: %d entries, %v", len(es), err)
+	}
+}
+
 // countingFile counts the bytes read, and calls onRead before each read.
 type countingFile struct {
 	io.ReaderAt
