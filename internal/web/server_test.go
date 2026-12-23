@@ -59,12 +59,13 @@ func (f *fakeSess) Kill(_ context.Context, id string) error {
 	f.killed = append(f.killed, id)
 	return nil
 }
-func (f *fakeSess) ServerInfo() string                          { return "fake 1" }
-func (f *fakeSess) Ping(context.Context) error                  { return nil }
-func (f *fakeSess) Close() error                                { return nil }
-func (f *fakeSess) CurrentDatabase() string                     { return "app" }
-func (f *fakeSess) CurrentSchema() string                       { return "public" }
-func (f *fakeSess) Databases(context.Context) ([]string, error) { return []string{"app"}, nil }
+func (f *fakeSess) EndSession(ctx context.Context, id string) error { return f.Kill(ctx, "ended "+id) }
+func (f *fakeSess) ServerInfo() string                              { return "fake 1" }
+func (f *fakeSess) Ping(context.Context) error                      { return nil }
+func (f *fakeSess) Close() error                                    { return nil }
+func (f *fakeSess) CurrentDatabase() string                         { return "app" }
+func (f *fakeSess) CurrentSchema() string                           { return "public" }
+func (f *fakeSess) Databases(context.Context) ([]string, error)     { return []string{"app"}, nil }
 func (f *fakeSess) Columns(_ context.Context, ref db.ObjRef) ([]db.Column, error) {
 	if ref.Name == "bits" {
 		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "flags", Type: "bit(8)"}}, nil

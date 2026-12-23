@@ -621,7 +621,8 @@ type execItem struct {
 	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
-	halt bool // the statement that failed decides where the ones after it look for their tables
+	more []execItem // the results after the first one of a statement that answers with several
+	halt bool       // the statement that failed decides where the ones after it look for their tables
 }
 
 // after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
@@ -633,7 +634,7 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		return false
 	}
 	if it.halt && i < n-1 {
-		it.Error += "\n" + db.NotRun(n-1-i)
+		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
 		return true
 	}
 	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
@@ -813,7 +814,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
-		item.Error, item.halt = err.Error(), db.MovesNames(dialect, st.Text) || db.SwitchesDatabase(dialect, st.Text)
+		item.Error, item.halt = err.Error(), db.HaltsRun(dialect, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
 		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
@@ -832,6 +833,14 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), item.Stmt, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
+	for i, m := range res.More {
+		next := execItem{Stmt: item.Stmt, resultJSON: toJSON(m, "", nil)}
+		next.DurationMs = item.DurationMs
+		if st.Label != "" {
+			next.Label = fmt.Sprintf("%s (%d)", st.Label, i+2)
+		}
+		item.more = append(item.more, next)
+	}
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
@@ -858,7 +867,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		for i, st := range stmts {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 			stop := item.after(ss, run, i, len(stmts))
-			out, ran = append(out, item), append(ran, st.Text)
+			out, ran = append(append(out, item), item.more...), append(ran, st.Text)
 			if stop {
 				break
 			}
@@ -911,14 +920,20 @@ type stmtJSON struct {
 }
 
 func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
+	return ss.storePlanOf(nil, stmts, resultID, changes)
+}
+
+// storePlanOf is storePlan for changes of the cached result from. The caller hands it over because the cache may have dropped it by
+// now, and without its tab the change would be sent on another connection than the one it was made on.
+func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
 	if err := ss.readOnlyViolation(stmts); err != nil {
 		return nil, err
 	}
 	id := randID(6)
 	ss.mu.Lock()
 	p := &plan{stmts: stmts, src: resultID}
-	if c := ss.results[resultID]; c != nil {
-		p.tab, p.ref = c.tab, c.ref
+	if from != nil {
+		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
@@ -960,7 +975,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out, err := ss.storePlan(stmts, req.ResultID, changes)
+	out, err := ss.storePlanOf(c, stmts, req.ResultID, changes)
 	if err != nil {
 		return nil, err
 	}
@@ -1091,7 +1106,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	start = time.Now()
 	if err := sess.Apply(actx, stmts); err != nil {
 		saved := db.SavedChanges(stmts, err)
-		partial, unknown := saved != nil || !ss.atomic(sess) || hasDDL(stmts), db.OutcomeUnknown(err)
+		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
@@ -1147,20 +1162,6 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 }
 
 const applyTimeout = 5 * time.Minute
-
-var ddlWords = []string{"CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"}
-
-func hasDDL(stmts []db.Statement) bool {
-	for _, st := range stmts {
-		t := strings.ToUpper(strings.TrimSpace(st.Text))
-		for _, w := range ddlWords {
-			if strings.HasPrefix(t, w) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 func atoi(s string, def int) int {
 	if n, err := strconv.Atoi(s); err == nil {

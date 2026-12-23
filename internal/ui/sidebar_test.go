@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -65,6 +67,24 @@ func TestM4SortSavedQueries(t *testing.T) {
 	}
 }
 
+// An engine that cannot create a database has no "New …" row in the picker, and says so when asked (engine#463).
+func TestNoNewDatabaseWhereTheEngineRefuses(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	for _, c := range []db.Capabilities{{DatabaseNoun: "region", NoDatabases: true}, {DatabaseNoun: "db index", NoNewDB: true}} {
+		w.caps = c
+		w.sb.databasePicker([]string{"0", "1"})
+		h.want("Open " + c.DatabaseNoun)
+		if s := h.screen(); strings.Contains(s, "＋ New") || strings.Contains(s, "rename or drop") != c.NoNewDB {
+			t.Errorf("%s:\n%s", c.DatabaseNoun, s)
+		}
+		h.press("esc")
+		h.pump(w.sb.newDatabase())
+		h.want("create a " + c.DatabaseNoun)
+	}
+}
+
 func TestM6NewDatabaseSendsEncodingAndCollation(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -99,5 +119,35 @@ func TestM9QueryRenameAndInsert(t *testing.T) {
 	h.pump(w.insertIntoEditor("select 7"))
 	if !strings.Contains(h.queryTab().ed.Text(), "select 7") {
 		t.Fatal("not inserted")
+	}
+}
+
+// The coloured pieces of a line end with a reset; sidebar_bg goes on after each of them, up to the edge.
+func TestSidebarBackgroundCoversEveryCell(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	sb := h.a.ws().sb
+	for _, name := range []string{"dark", "light", "jade-dark"} {
+		th := NewTheme(config.Theme{Name: name})
+		on, _, _ := strings.Cut(th.SidebarBG.Render("x"), "x")
+		if on == "" {
+			t.Fatalf("%s: no sidebar_bg", name)
+		}
+		for _, w := range []int{14, 28, 70} {
+			for tab := range 3 {
+				sb.switchTab(tab)
+				for i, l := range strings.Split(sb.view(th, w, 20, true), "\n") {
+					if width(l) != w {
+						t.Errorf("%s: line %d is %d cells wide, not %d", name, i, width(l), w)
+					}
+					for _, piece := range strings.SplitAfter(strings.TrimSuffix(l, ansi.ResetStyle), ansi.ResetStyle) {
+						if !strings.HasPrefix(piece, on) {
+							t.Fatalf("%s, %d wide, tab %d, line %d: no background under %q", name, w, tab, i, piece)
+						}
+					}
+				}
+			}
+		}
 	}
 }

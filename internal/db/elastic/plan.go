@@ -98,11 +98,14 @@ func (s *session) planOne(m *meta, c db.Change, found map[string]version) (strin
 			case kv.Val == db.Default || db.IsNull(kv.Val) || kv.Val == db.Empty:
 			default:
 				id = db.FormatValue(kv.Val)
+				if j, ok := kv.Val.(db.JSONValue); ok && json.Unmarshal([]byte(j), &id) != nil && !jsonNum.MatchString(id) {
+					return "", fmt.Errorf("_id: %s is not a text", id)
+				}
 			}
 			continue
 		}
 		f, ok := m.by[kv.Col]
-		if !ok {
+		if _, typed := kv.Val.(db.JSONValue); !ok && !typed && !(c.Kind == db.Insert && db.IsNull(kv.Val)) { // a document of a file brings its new fields along
 			return "", fmt.Errorf("%s is not in the mapping of %s: change it with a raw request", kv.Col, c.Name)
 		}
 		if kv.Val == db.Default { // leaves the field out
@@ -157,6 +160,8 @@ var (
 // value is what a cell holds as JSON of the field's type. Any field can hold a list, which is typed as a JSON array.
 func value(f field, v any) (json.RawMessage, error) {
 	switch x := v.(type) {
+	case db.JSONValue:
+		return json.RawMessage(x), nil
 	case db.Expr:
 		return nil, fmt.Errorf("%s: Elasticsearch stores values, not expressions like %s", f.name, string(x))
 	case []byte:

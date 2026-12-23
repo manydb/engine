@@ -243,7 +243,7 @@ func (t *queryTab) Commit() tea.Cmd {
 
 func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 	rv, idx := t.editableResult(), t.rc
-	return t.ws.executeOn(p.sess, p.stale, p.draft.edits.([]db.Change), stmts, func(err error) tea.Cmd {
+	return t.ws.executeOn(p.tab, p.sess, p.stale, p.draft.edits.([]db.Change), stmts, func(err error) tea.Cmd {
 		if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
 			rv.grid.Saved(saved)
 		}

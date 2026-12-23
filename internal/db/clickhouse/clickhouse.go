@@ -714,6 +714,14 @@ func (s *session) invalidate() {
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
 	db.YieldCursors(s.server)
+	for _, st := range stmts {
+		if st.Convert == nil {
+			continue
+		}
+		if err := s.convertible(ctx, st.Convert); err != nil {
+			return db.NothingSaved(fmt.Errorf("nothing was changed, the values of %s do not fit or could not be tried: %w: %s", st.Convert.Column, err, st.Shown()))
+		}
+	}
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
 		if st.Check == nil {
 			continue
@@ -738,6 +746,8 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		_, err := s.run(ctx, st.Text, st.Args...)
 		if err != nil && st.Check != nil {
 			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		} else if err != nil && st.Convert != nil && ctx.Err() == nil {
+			err = s.unconvert(err, st.Convert)
 		} else if err != nil {
 			err = stopped(ctx, err)
 		}
@@ -844,6 +854,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 		typed[i].Set = make([]db.KeyVal, len(c.Set))
 		for j, kv := range c.Set {
+			if why := db.ClickHouseHolds(types[kv.Col], kv.Val, s.serverZone); why != "" {
+				return nil, fmt.Errorf("column %q: %s", kv.Col, why)
+			}
 			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
 		}
 		if c.Kind == db.Insert {
@@ -879,6 +892,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out[i].Check = db.CheckOf(dialect, c)
 	}
 	return out, nil
+}
+
+// serverZone is the time zone of the columns that name none.
+func (s *session) serverZone() *time.Location {
+	if v, err := s.c().ServerVersion(); err == nil && v.Timezone != nil {
+		return v.Timezone
+	}
+	return time.UTC
 }
 
 // matchCols are the columns of ref that a row match must cover.

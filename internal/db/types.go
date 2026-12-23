@@ -5,6 +5,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"time"
@@ -54,6 +55,7 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
+	NoNewDB      bool   // databases are not created; dropping one empties it (Redis: FLUSHDB)
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
@@ -169,6 +171,14 @@ type TableDef struct {
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
+	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
+	// TableSourcer). The other fields say the same, less exactly.
+	Source []string `json:"-"`
+}
+
+// TableSourcer is implemented by sessions that may keep the text of a table's definition; nil = the engine does not.
+type TableSourcer interface {
+	TableSource(ctx context.Context, ref ObjRef) ([]string, error)
 }
 
 type ResultColumn struct {
@@ -191,6 +201,10 @@ type Result struct {
 	// Unordered is set by Rows on one page of several when nothing gives them an order: another page may hold some of
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
+
+	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
+	// cannot be edited.
+	More []*Result
 
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
@@ -294,8 +308,11 @@ const (
 type JSONValue string
 
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
-// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
-func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
+// JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
+// the way.
+func DocumentJSON(dialect string) bool {
+	return dialect == "mongo" || dialect == "partiql" || dialect == "elasticsearch"
+}
 
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string
@@ -335,9 +352,17 @@ type Statement struct {
 	Args     []any
 	Display  string // Text with args inlined, for Preview/history; falls back to Text
 	ReadOnly bool
-	Check    *RowCheck  `json:"-"` // set on a planned change of one row: how to tell that the row is gone
-	Row      *InsertRow `json:"-"` // set on a planned insert: see JoinRows
-	Change   int        `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
+	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
+	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
+	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
+	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
+}
+
+// Conversion says which values a statement gives another type, and how to take that back.
+type Conversion struct {
+	Ref          ObjRef
+	Column, Type string   // the column as it is called before the plan runs, and its new type
+	Undo         []string // statements that give it the old type again
 }
 
 func (s Statement) Shown() string {
@@ -416,11 +441,32 @@ type ProcessInfo struct {
 	State   string
 	Elapsed time.Duration
 	Query   string
+	Ends    bool // it runs nothing that Kill could stop, but holds a transaction open: EndProcess ends the session
 }
 
 type ProcessLister interface {
 	Processes(ctx context.Context) ([]ProcessInfo, error)
 	Kill(ctx context.Context, id string) error
+}
+
+// SessionEnder is implemented by a ProcessLister whose Processes can set Ends.
+type SessionEnder interface {
+	EndSession(ctx context.Context, id string) error
+}
+
+// EndsNote is what the UIs add to the question about a process with Ends.
+const EndsNote = "runs nothing: Kill ends the session and rolls its transaction back"
+
+// EndProcess kills a process as the list showed it. The two are kept apart, because the state may have changed since:
+// nobody who was asked about a statement agreed to lose a transaction.
+func EndProcess(ctx context.Context, pl ProcessLister, id string, ends bool) error {
+	if !ends {
+		return pl.Kill(ctx, id)
+	}
+	if e, ok := pl.(SessionEnder); ok {
+		return e.EndSession(ctx, id)
+	}
+	return errors.New("this engine cannot end a session")
 }
 
 // User is a database role (PostgreSQL) or account (MySQL).

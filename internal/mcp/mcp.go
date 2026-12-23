@@ -151,6 +151,7 @@ func (s *Server) Log() []Entry {
 
 func (s *Server) record(e Entry) {
 	e.Time = time.Now()
+	e.Connection, e.SQL, e.Err = sizedText(e.Connection, maxLogged), sizedText(e.SQL, maxLogged), sizedText(e.Err, maxLogged)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logs = append(s.logs, e); len(s.logs) > logSize {
@@ -166,14 +167,7 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 	}
 	defer s.closeAll()
 	srv := s.build(tok)
-	srv.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler { // the SDK waits for running calls: ctx ends them
-		return func(c context.Context, method string, req sdk.Request) (sdk.Result, error) {
-			c, cancel := context.WithCancel(c)
-			defer cancel()
-			defer context.AfterFunc(ctx, cancel)()
-			return next(c, method, req)
-		}
-	})
+	endCallsWith(ctx, srv)
 	err := srv.Run(ctx, stdioTransport{in: os.Stdin, out: os.Stdout})
 	if ctx.Err() != nil { // told to stop: not a failure
 		return nil
@@ -206,7 +200,7 @@ func (s *Server) closeAll() {
 // name as UserID so the SDK binds each session to the token that created it.
 func (s *Server) Handler() http.Handler {
 	var mu sync.Mutex
-	live := map[string][]*sdk.Server{} // token name -> servers, one per session
+	live := map[string][]*httpSession{} // token name -> sessions
 	h := sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
 		t := s.auth(r)
 		key := ""
@@ -218,10 +212,10 @@ func (s *Server) Handler() http.Handler {
 		keep, n := live[key][:0], 0
 		for _, x := range live[key] {
 			c := 0
-			for range x.Sessions() {
+			for range x.srv.Sessions() {
 				c++
 			}
-			if c > 0 { // a server whose sessions all closed is dropped
+			if c > 0 || x.made.Err() == nil { // one that is closed is dropped
 				keep, n = append(keep, x), n+c
 			}
 		}
@@ -229,22 +223,44 @@ func (s *Server) Handler() http.Handler {
 		if n >= maxSessionsPerToken {
 			return nil
 		}
-		srv := s.build(t)
-		live[key] = append(keep, srv)
-		return srv
+		x := s.newHTTPSession(r)
+		live[key] = append(keep, x)
+		return x.srv
 	}, &sdk.StreamableHTTPOptions{SessionTimeout: sessionTimeout})
 	verify := func(_ context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
 		t := s.auth(r)
 		if t == nil {
 			return nil, auth.ErrInvalidToken
 		}
-		return &auth.TokenInfo{UserID: t.Name, Expiration: time.Now().Add(time.Hour)}, nil
+		return &auth.TokenInfo{UserID: t.Name, Expiration: time.Now().Add(time.Hour), Extra: map[string]any{requestKey: r.Context()}}, nil
 	}
 	guarded := auth.RequireBearerToken(verify, nil)(h)
+	// end stops the calls of the session that r closes: the SDK waits for them before it answers. The result closes the
+	// session if the SDK did not, which can refuse r for another header.
+	end := func(r *http.Request) (closed func()) {
+		t, id := s.auth(r), r.Header.Get("Mcp-Session-Id")
+		if t == nil || id == "" {
+			return func() {}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, x := range live[t.Name] {
+			for ss := range x.srv.Sessions() {
+				if ss.ID() == id {
+					x.end(errSessionEnded)
+					return func() { ss.Close() }
+				}
+			}
+		}
+		return func() {}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(s.cfg.MCP.Tokens) == 0 { // HTTP always needs a token: say why every request fails instead of a bare 401
 			http.Error(w, "this MCP server has no [[mcp.token]] in config.toml; add one and send it as a Bearer token", http.StatusUnauthorized)
 			return
+		}
+		if r.Method == http.MethodDelete {
+			defer end(r)()
 		}
 		guarded.ServeHTTP(w, r)
 	})
@@ -275,35 +291,49 @@ type sqlIn struct {
 	SQL        string `json:"sql" jsonschema:"the statement(s) to run"`
 }
 
+// Version is the program's, as the client sees it; main sets it.
+var Version = "dev"
+
+// tool describes a tool. Without hints a client has to take each of them for one that can destroy data. They bind
+// nobody: what a tool may do is checked when it runs.
+func tool(name, description string, hints *sdk.ToolAnnotations) *sdk.Tool {
+	return &sdk.Tool{Name: name, Description: description, Annotations: hints}
+}
+
+var (
+	yes, no = true, false
+	reads   = &sdk.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &no}
+)
+
 func (s *Server) build(tok *config.MCPToken) *sdk.Server {
-	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: "0.1"}, nil)
+	srv := sdk.NewServer(&sdk.Implementation{Name: "manydb", Version: Version}, nil)
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
 	}
 	// run logs the call and wraps its text/error result. The tools' output type is any and stays nil: a struct type
 	// would publish an output schema and send structuredContent, which a client may read instead of the text.
-	run := func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error) {
+	run := func(ctx context.Context, tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error) {
 		v, err := f()
 		var b []byte
 		if err == nil {
 			b, err = json.Marshal(v)
 		}
+		err = guard.Because(ctx, err)
 		e := Entry{Token: name, Tool: tool, Connection: conn, SQL: redact(sql)}
 		if err != nil {
 			e.Err = redact(err.Error())
 		}
 		s.record(e)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
 	}
-	tool := func(n, d string) *sdk.Tool { return &sdk.Tool{Name: n, Description: d} }
 
-	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver)."),
+	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
-			return run("list_connections", "", "", func() (any, error) {
+			return run(ctx, "list_connections", "", "", func() (any, error) {
 				out := []map[string]string{}
 				for _, c := range s.conns {
 					if allowed(tok, c.Name) {
@@ -313,9 +343,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return out, nil
 			})
 		})
-	sdk.AddTool(srv, tool("list_open_connections", "List the connections currently open."),
+	sdk.AddTool(srv, tool("list_open_connections", "List the connections currently open.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
-			return run("list_open_connections", "", "", func() (any, error) {
+			return run(ctx, "list_open_connections", "", "", func() (any, error) {
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				out := []string{}
@@ -328,9 +358,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return out, nil
 			})
 		})
-	sdk.AddTool(srv, tool("open_connection", "Open a saved connection by name."),
+	sdk.AddTool(srv, tool("open_connection", "Open a saved connection by name.", &sdk.ToolAnnotations{DestructiveHint: &no, IdempotentHint: true}),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
-			return run("open_connection", in.Connection, "", func() (any, error) {
+			return run(ctx, "open_connection", in.Connection, "", func() (any, error) {
 				if !allowed(tok, in.Connection) {
 					return nil, fmt.Errorf("token %q may not open %q", name, in.Connection)
 				}
@@ -359,9 +389,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return "opened " + sess.ServerInfo(), nil
 			})
 		})
-	sdk.AddTool(srv, tool("disconnect", "Close an open connection."),
+	sdk.AddTool(srv, tool("disconnect", "Close an open connection.", &sdk.ToolAnnotations{DestructiveHint: &no}),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
-			return run("disconnect", in.Connection, "", func() (any, error) {
+			return run(ctx, "disconnect", in.Connection, "", func() (any, error) {
 				if scope == "read-only" {
 					return nil, fmt.Errorf("token %q is read-only", name)
 				}
@@ -385,7 +415,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		})
 	exec := func(tool string, write bool) func(context.Context, *sdk.CallToolRequest, sqlIn) (*sdk.CallToolResult, any, error) {
 		return func(ctx context.Context, _ *sdk.CallToolRequest, in sqlIn) (*sdk.CallToolResult, any, error) {
-			return run(tool, in.Connection, in.SQL, func() (any, error) {
+			return run(ctx, tool, in.Connection, in.SQL, func() (any, error) {
 				if write && scope == "read-only" {
 					return nil, fmt.Errorf("token %q is read-only", name)
 				}
@@ -437,6 +467,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return fmt.Errorf("needs approval: %.60q %s and approval_for_unsafe is on", st.Text, why)
 					}
 					ok, err := s.Approver(ctx, Approval{Token: name, Connection: in.Connection, SQL: st.Text})
+					if err == nil {
+						err = ctx.Err() // answered as the client went away
+					}
 					if err != nil {
 						return err
 					}
@@ -472,8 +505,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		}
 	}
-	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large."), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large.", reads), exec("execute_read_query", false))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
@@ -496,15 +529,15 @@ type boardIn struct {
 var errNotConfigured = fmt.Errorf("not configured")
 
 // addStoreTools registers the read-only saved query, history and board tools; history is withheld from read-only tokens.
-func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error)) {
+func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(ctx context.Context, tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error)) {
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
 	}
 	type res = *sdk.CallToolResult
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_saved_queries", Description: "List the saved queries (path, name, keywords)."},
+	sdk.AddTool(srv, tool("list_saved_queries", "List the saved queries (path, name, keywords).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
-			return run("list_saved_queries", "", "", func() (any, error) {
+			return run(ctx, "list_saved_queries", "", "", func() (any, error) {
 				if s.Queries == nil {
 					return nil, errNotConfigured
 				}
@@ -516,9 +549,9 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return out, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "get_saved_query", Description: "Return the SQL of a saved query (by path from list_saved_queries)."},
+	sdk.AddTool(srv, tool("get_saved_query", "Return the SQL of a saved query (by path from list_saved_queries).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in nameIn) (res, any, error) {
-			return run("get_saved_query", "", "", func() (any, error) {
+			return run(ctx, "get_saved_query", "", "", func() (any, error) {
 				if s.Queries == nil {
 					return nil, errNotConfigured
 				}
@@ -533,9 +566,9 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return q.SQL, nil
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_history", Description: "List the newest query history entries of a connection."},
+	sdk.AddTool(srv, tool("list_history", "List the newest query history entries of a connection.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in histIn) (res, any, error) {
-			return run("list_history", in.Connection, "", func() (any, error) {
+			return run(ctx, "list_history", in.Connection, "", func() (any, error) {
 				if s.Hist == nil {
 					return nil, errNotConfigured
 				}
@@ -558,9 +591,9 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return es, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "list_boards", Description: "List the metrics boards (name, connection, panel titles)."},
+	sdk.AddTool(srv, tool("list_boards", "List the metrics boards (name, connection, panel titles).", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
-			return run("list_boards", "", "", func() (any, error) {
+			return run(ctx, "list_boards", "", "", func() (any, error) {
 				if !s.Boards {
 					return nil, errNotConfigured
 				}
@@ -579,9 +612,9 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				return out, err
 			})
 		})
-	sdk.AddTool(srv, &sdk.Tool{Name: "run_board", Description: "Run a metrics board's read-only panels on an open connection. Rows are cut as in execute_read_query."},
+	sdk.AddTool(srv, tool("run_board", "Run a metrics board's read-only panels on an open connection. Rows are cut as in execute_read_query.", reads),
 		func(ctx context.Context, _ *sdk.CallToolRequest, in boardIn) (res, any, error) {
-			return run("run_board", in.Connection, "", func() (any, error) {
+			return run(ctx, "run_board", in.Connection, "", func() (any, error) {
 				if !s.Boards {
 					return nil, errNotConfigured
 				}
@@ -641,9 +674,11 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					m := map[string]any{"title": r.Panel.Title, "kind": r.Panel.Kind}
 					switch {
 					case r.Err != nil:
-						m["error"] = r.Err.Error()
+						m["error"] = sizedText(r.Err.Error(), min(room, maxValue))
 					case r.Panel.Kind == "number":
-						m["number"], _ = sizedValue(r.Number, maxValue)
+						if m["number"] = nil; r.Number != "" { // NULL, or no row
+							m["number"], _ = sizedValue(r.Number, maxValue)
+						}
 					case r.Result != nil:
 						rows, notice := sizedRows(r.Result, room)
 						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""

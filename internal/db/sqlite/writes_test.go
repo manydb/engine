@@ -226,3 +226,25 @@ func TestSortedPagesShowEveryRowOnce(t *testing.T) {
 		}
 	}
 }
+
+// #438: a WITH that writes says how many rows it changed, as the same statement without the WITH does.
+func TestWithWritesCount(t *testing.T) {
+	s, _ := open(t, nil)
+	run(t, s, "CREATE TABLE w (i INTEGER)")
+	for _, c := range []struct {
+		stmt     string
+		affected int64
+		rows     int
+	}{
+		{"WITH c(a) AS (VALUES (1), (2), (3)) INSERT INTO w SELECT a FROM c", 3, 0},
+		{"WITH c AS (SELECT 1 a) UPDATE w SET i = i + 10 WHERE i > (SELECT a FROM c)", 2, 0},
+		{"WITH c AS (SELECT 99 a) DELETE FROM w WHERE i = (SELECT a FROM c)", 0, 0},
+		{"WITH c AS (SELECT 1 a) DELETE FROM w WHERE i = (SELECT a FROM c) RETURNING i", 0, 1},
+		{"WITH c AS (SELECT 1 a) SELECT i copy FROM w, c", 0, 2},
+	} {
+		r, err := s.Exec(ctx, c.stmt, 0)
+		if err != nil || r.Affected != c.affected || len(r.Rows) != c.rows || r.HasRows != (c.rows > 0) {
+			t.Errorf("%s: %+v %v", c.stmt, r, err)
+		}
+	}
+}

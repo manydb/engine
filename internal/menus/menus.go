@@ -162,7 +162,7 @@ var SidebarNew = []Item{
 	{Label: "New materialized view…", Action: "new_matview", When: "cap:MatViews"},
 	{Label: "New function / procedure…", Action: "new_function", When: "cap:Functions"},
 	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas;!cap:NoSchemaDDL"},
-	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases"},
+	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases;!cap:NoNewDB"},
 	{Label: "New item group…", Action: "new_group"},
 }
 
@@ -171,7 +171,7 @@ var Database = []Item{
 	{Label: "Open in current tab", Action: "open"},
 	{Label: "Open in new workspace", Action: "open_workspace"},
 	{Label: "Copy database name", Action: "copy_name"},
-	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases"},
+	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases;!cap:NoNewDB"},
 	{Label: "Rename…", Action: "rename", When: "cap:RenameDB"},
 	{Label: "Drop…", Action: "drop", When: "!cap:NoDatabases"},
 }
