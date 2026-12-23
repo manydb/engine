@@ -9,20 +9,30 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"manydb/internal/db"
 )
 
 // fakeConn answers whoami and fails every other statement as the driver does after a cancel.
 type fakeConn struct {
 	fullConn
-	who  string
-	info string // what the connection does, as the process list says
-	sent *[]string
+	who   string
+	info  string // what the connection does, as the process list says
+	sent  *[]string
+	stop  func() // cancels while the statement runs
+	state string // after the KILL
 }
 
 func (f fakeConn) Close() error { return nil }
 func (f fakeConn) QueryContext(ctx context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
 	if q == "slow" {
+		if f.stop != nil {
+			f.stop()
+		}
 		return nil, context.Cause(ctx)
+	}
+	if strings.HasPrefix(q, "SELECT state") {
+		return &fakeRows{who: f.state}, nil
 	}
 	if strings.Contains(q, "processlist") {
 		return &fakeRows{who: "1 0 " + f.info}, nil
@@ -61,33 +71,64 @@ func TestCancelKillsOnTheServer(t *testing.T) {
 		cause      error
 		cancel     bool
 		want       []string
+		late       bool // it may be saved
 	}{
-		{"cancelled", "9 db1 3306", "slow", nil, true, []string{"KILL 7"}},
-		{"a statement that only failed", "9 db1 3306", "slow", nil, false, nil},
-		{"enough rows", "9 db1 3306", "slow", errEnough, true, nil},
-		{"the second connection is on another server", "9 db2 3306", "slow", nil, true, nil},
-		{"a proxy sent it elsewhere: the connection does something else", "9 db1 3306", "delete from t", nil, true, nil},
-		{"it had just ended", "9 db1 3306", "", nil, true, nil},
+		{"cancelled", "9 db1 3306", "slow", nil, true, []string{"KILL 7"}, false},
+		{"a statement that only failed", "9 db1 3306", "slow", nil, false, nil, false},
+		{"enough rows", "9 db1 3306", "slow", errEnough, true, nil, false},
+		{"the second connection is on another server", "9 db2 3306", "slow", nil, true, nil, true},
+		{"a proxy sent it elsewhere: the connection does something else", "9 db1 3306", "delete from t", nil, true, nil, true},
+		{"it had just ended", "9 db1 3306", "", nil, true, nil, true},
+		{"it was being committed", "9 db1 3306", "slow", nil, true, []string{"KILL 7"}, true},
 	} {
 		var sent []string
-		c, err := killConnector{fakeConnector{fakeConn{who: "7 db1 3306", sent: &sent}}, fakeConnector{fakeConn{who: tc.side, info: tc.info, sent: &sent}}}.Connect(context.Background())
-		if err != nil {
-			t.Fatal(err)
+		state := ""
+		if tc.late {
+			state = "waiting for handler commit"
 		}
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
-		if tc.cancel {
-			cancel(tc.cause)
+		stop := func() {
+			if tc.cancel {
+				cancel(tc.cause)
+			}
+		}
+		c, err := killConnector{fakeConnector{fakeConn{who: "7 db1 3306", sent: &sent, stop: stop}}, fakeConnector{fakeConn{who: tc.side, info: tc.info, sent: &sent, state: state}}}.Connect(context.Background())
+		if err != nil {
+			t.Fatal(err)
 		}
 		k := c.(*killConn)
-		for range 2 { // a second cancel sends nothing more
-			if _, err := k.QueryContext(ctx, "slow", nil); err != nil && tc.cancel && !errors.Is(err, context.Cause(ctx)) {
+		for i := range 2 { // a second cancel sends nothing more
+			_, err := k.QueryContext(ctx, "slow", nil)
+			if err != nil && tc.cancel && !errors.Is(err, context.Cause(ctx)) && !errors.Is(err, ctx.Err()) || i == 0 && db.OutcomeUnknown(err) != tc.late {
 				t.Errorf("%s: %v", tc.name, err)
 			}
 		}
 		if !slices.Equal(sent, tc.want) || k.dead != (tc.cancel && tc.cause == nil) {
 			t.Errorf("%s: sent %v, dead %v", tc.name, sent, k.dead)
 		}
+	}
+}
+
+// Inside a transaction nothing is saved without a COMMIT, and a read has nothing to save.
+func TestALateCancelIsNoDoubtInATransaction(t *testing.T) {
+	c := &killConn{id: "7", side: nil, dead: false}
+	c.side = fakeConnector{fakeConn{who: "9 elsewhere 1"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		inTx bool
+		q    string
+		want bool
+	}{{false, "update t set a = 1", true}, {true, "update t set a = 1", false}, {false, "select 1", false}} {
+		c.dead, c.inTx = false, tc.inTx
+		if err := c.outcome(ctx, tc.q, ctx.Err()); db.OutcomeUnknown(err) != tc.want {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+	c.outcome(context.Background(), "START TRANSACTION", nil)
+	if !c.inTx {
+		t.Error("a typed START TRANSACTION")
 	}
 }
 

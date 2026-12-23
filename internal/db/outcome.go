@@ -70,3 +70,15 @@ func IsCommit(dialect, stmt string) bool {
 	w := upper(scan(dialect, stmt))
 	return len(w) > 0 && (w[0] == "COMMIT" || w[0] == "END") && TxVerb(dialect, stmt) < 0
 }
+
+// CancelNote is what a page has to add to "cancelled" when the answer of the statement arrives after all: that a write is
+// saved, or may be. inTx: an open transaction decides that later. "" = nothing to add.
+func CancelNote(dialect, stmt string, inTx bool, err error) string {
+	switch {
+	case OutcomeUnknown(err):
+		return "The statement may have been saved all the same: " + err.Error()
+	case err == nil && !inTx && !IsReadOnly(dialect, stmt) && TxVerb(dialect, stmt) == 0:
+		return "The statement had finished before the cancel reached the server: what it changed is saved."
+	}
+	return ""
+}

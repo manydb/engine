@@ -762,6 +762,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	} else {
 		send()
 	}
+	ss.noteLate(r, sess, run, st.Text, err)
 	if ss.o.Sess.CurrentDatabase() != on { // USE: rows and plans of the database before must not be sent to this one
 		ss.resetCaches()
 	}
@@ -796,6 +797,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer run.release()
+	defer ss.startRun(r, run.tab)()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {

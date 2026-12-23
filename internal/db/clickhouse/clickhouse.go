@@ -516,7 +516,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	} else {
 		n, err := s.run(ctx, stmt)
 		if err != nil {
-			return nil, fmt.Errorf("exec: %w", err)
+			return nil, fmt.Errorf("exec: %w", stopped(ctx, err))
 		}
 		res = &db.Result{Affected: int64(n), Message: "Statement executed"}
 		if n > 0 {
@@ -545,10 +545,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			s.forgetRowCols()
 		}
 		if _, err := s.run(ctx, st.Text, st.Args...); err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), err)
+			return fmt.Errorf("%s: %w", st.Shown(), stopped(ctx, err))
 		}
 	}
 	return nil
+}
+
+// stopped is the error of a write that was cancelled or ran out of time. ClickHouse takes nothing back: a mutation (ALTER
+// TABLE ... UPDATE or DELETE) goes on without us, and an INSERT keeps the blocks it has written.
+func stopped(ctx context.Context, err error) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	return db.Unconfirmed(fmt.Errorf("%w (a mutation goes on in the background, see system.mutations; KILL MUTATION ends it)", err))
 }
 
 // rowMutation matches the statements Plan generates for row edits: they leave the columns as they were.

@@ -455,6 +455,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/rows", s.api(s.withSession(s.rows)))
 	m.HandleFunc("POST "+sp+"/count", s.api(s.withSession(s.count)))
 	m.HandleFunc("POST "+sp+"/exec", s.api(s.withSession(holdsDatabase(s.exec))))
+	m.HandleFunc("GET "+sp+"/exec/late", s.api(s.withSession(s.execLate)))
 	m.HandleFunc("POST "+sp+"/exec/stream", s.api(s.withSession(holdsDatabase(s.execStream))))
 	m.HandleFunc("GET "+sp+"/notices/{rid}", s.api(s.withSession(s.notices)))
 	m.HandleFunc("POST "+sp+"/exec/page", s.api(s.withSession(s.execPage)))

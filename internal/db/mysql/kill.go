@@ -158,6 +158,7 @@ type killConn struct {
 	id, on string
 	direct bool      // no proxy shares the connection, see greeting
 	since  time.Time // when the statement was sent
+	inTx   bool      // a transaction is open: what is not committed is rolled back with the connection
 	side   driver.Connector
 	dead   bool // killed: never give it back to the pool. database/sql uses a connection from one goroutine at a time.
 }
@@ -168,23 +169,26 @@ func (c *killConn) ResetSession(ctx context.Context) error {
 	if c.dead {
 		return driver.ErrBadConn
 	}
+	c.inTx = false
 	return c.fullConn.ResetSession(ctx)
 }
 
 func (c *killConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil { // nothing is sent
+		return nil, err
+	}
 	c.since = time.Now()
 	r, err := c.fullConn.ExecContext(ctx, q, args)
-	if err != nil {
-		c.stop(ctx, q)
-	}
-	return r, err
+	return r, c.outcome(ctx, q, err)
 }
 
 func (c *killConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.since = time.Now()
 	rows, err := c.fullConn.QueryContext(ctx, q, args)
-	if err != nil {
-		c.stop(ctx, q)
+	if err = c.outcome(ctx, q, err); err != nil {
 		return nil, err
 	}
 	if f, ok := rows.(fullRows); ok {
@@ -193,32 +197,52 @@ func (c *killConn) QueryContext(ctx context.Context, q string, args []driver.Nam
 	return rows, nil
 }
 
-// stop ends the connection on the server when ctx was cancelled under q.
-func (c *killConn) stop(ctx context.Context, q string) {
+func (c *killConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
+	c.inTx = true // until the pool hands the connection out again
+	return c.fullConn.BeginTx(ctx, o)
+}
+
+// outcome ends q on the server when it was cancelled. A write that commits itself and could not be stopped may be saved,
+// and its error says so.
+func (c *killConn) outcome(ctx context.Context, q string, err error) error {
+	if v := db.TxVerb("mysql", q); v != 0 && err == nil {
+		c.inTx = v > 0
+	}
+	if err != nil && c.stop(ctx, q) && !c.inTx && !db.IsReadOnly("mysql", q) {
+		return db.Unconfirmed(err)
+	}
+	return err
+}
+
+// stop ends the connection on the server when ctx was cancelled under q. late says that this was not
+// possible, or that the server was already committing, which it does not break off.
+func (c *killConn) stop(ctx context.Context, q string) (late bool) {
 	if c.dead || c.id == "" || ctx.Err() == nil || errors.Is(context.Cause(ctx), errEnough) {
-		return
+		return false
 	}
 	c.dead = true
 	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
 	defer cancel()
 	side, err := c.side.Connect(kctx)
 	if err != nil {
-		return // no connection left, or no network: the process list shows what still runs
+		return true // no connection left, or no network: the process list shows what still runs
 	}
 	defer side.Close()
 	s, ok := side.(fullConn)
 	if !ok {
-		return
+		return true
 	}
 	if _, on, err := whoami(kctx, s); err != nil || on != c.on {
-		return
+		return true
 	}
 	// a proxy may have sent the statement elsewhere, and the id is then of a connection that does something else
 	row, err := scalar(kctx, s, "SELECT CONCAT(user = SUBSTRING_INDEX(USER(), '@', 1), ' ', time, ' ', info) FROM information_schema.processlist WHERE id = "+c.id)
 	if err != nil || !c.ours(row, q) {
-		return
+		return true // it had just ended, or goes on
 	}
 	s.ExecContext(kctx, "KILL "+c.id, nil)
+	state, err := scalar(kctx, s, "SELECT state FROM information_schema.processlist WHERE id = "+c.id)
+	return err == nil && strings.Contains(strings.ToLower(state), "commit")
 }
 
 // ours reports whether row, "is it our account, seconds, statement" of the connection's id, is the statement q. A shared
