@@ -1037,13 +1037,20 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
-	return processes(ctx, s.db())
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	defer c.Close()
+	return processes(ctx, c)
 }
 
-// processes is the list as the pool, or one connection of it, shows it. A connection that waits for its client has Ends.
-func processes(ctx context.Context, c interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}) ([]db.ProcessInfo, error) {
+// processes is the list as c shows it, without c itself. A connection that waits for its client has Ends.
+func processes(ctx context.Context, c *sql.Conn) ([]db.ProcessInfo, error) {
+	var own int64
+	if err := c.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&own); err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
 	rows, err := c.QueryContext(ctx, "SHOW FULL PROCESSLIST")
 	if err != nil {
 		return nil, fmt.Errorf("process list: %w", err)
@@ -1064,8 +1071,11 @@ func processes(ctx context.Context, c interface {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("process list: %w", err)
 		}
+		if id == own {
+			continue
+		}
 		p := db.ProcessInfo{ID: strconv.FormatInt(id, 10), User: user.String, DB: dbn.String, State: state.String,
-			Elapsed: time.Duration(secs) * time.Second, Query: info.String}
+			Elapsed: time.Duration(secs) * time.Second, Query: info.String, Idle: info.String == ""}
 		if p.State == "" {
 			p.State = cmd.String
 		}
