@@ -179,7 +179,7 @@ func parseDoc(text string) (bson.D, error) {
 	}
 	v, err := vm.RunProgram(p)
 	if err == nil {
-		v, err = ser(goja.Undefined(), v)
+		v, err = ser(goja.Undefined(), v, goja.Undefined(), vm.ToValue(true))
 	}
 	if err != nil {
 		return nil, err

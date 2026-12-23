@@ -56,6 +56,7 @@ func (s *Session) walk(ctx context.Context, q db.RowQuery, addr string, each fun
 		for i, r := range res.Rows {
 			res.Rows[i] = r[1:]
 		}
+		s.keepTypes(ctx, q, res)
 		if err := each(res); err != nil {
 			return err
 		}
