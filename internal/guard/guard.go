@@ -360,6 +360,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	return err
 }
 
+// Atomic forwards db.AtomicSession. Every session claims it, because db.Atomic has an answer for any.
+func (s *session) Atomic(stmts []db.Statement) bool { return db.Atomic(s.Session, stmts) }
+
 // Processes and Kill forward to the driver; Caps().ProcessList says whether it has them.
 func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 	pl, ok := s.Session.(db.ProcessLister)

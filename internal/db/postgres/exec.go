@@ -586,6 +586,19 @@ func wantTx(transactions bool, stmts []db.Statement) bool {
 	return transactions
 }
 
+// Atomic is db.AtomicSession: DDL is rolled back with the rest. Not on CockroachDB, which finishes some schema changes after the
+// COMMIT, and not for CONCURRENTLY, which leaves an invalid index behind when it fails.
+func (s *session) Atomic(stmts []db.Statement) bool {
+	if s.crdb && db.ChangesSchema(stmts) {
+		return false
+	}
+	return wantTx(s.caps.Transactions, stmts) || len(stmts) == 1 && !concurrently(stmts[0].Text)
+}
+
+func concurrently(text string) bool {
+	return noTx(text) && strings.Contains(strings.ToUpper(strings.Join(strings.Fields(text), " ")), " CONCURRENTLY")
+}
+
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if len(stmts) == 0 {
 		return nil
