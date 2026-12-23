@@ -134,6 +134,20 @@ func TestTablePageWithoutAnOrderSaysSo(t *testing.T) {
 	h.want("a row may be on two of them")
 }
 
+func TestTablePageSortedByItselfSaysSo(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.General.RowLimit = 2 })
+	h.fake.pageSort = "DynamoDB cannot sort by name"
+	h.connect()
+	h.openCustomers()
+	h.wantNot("only this page sorted")
+	h.press("s")
+	h.want("only this page sorted")
+	h.want("DynamoDB cannot sort by name") // on the first page already: its rows look like the first of the table
+	h.fake.pageSort = ""
+	h.run("reload")
+	h.wantNot("only this page sorted")
+}
+
 // editFirst changes the name in the first row and marks the second row for deletion.
 func editFirst(h *harness) (rv *resultView) {
 	h.t.Helper()

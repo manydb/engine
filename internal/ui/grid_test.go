@@ -299,7 +299,7 @@ func TestParseClip(t *testing.T) {
 			continue
 		}
 		for i := range want {
-			if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+			if fmt.Sprint(got[i]) != fmt.Sprint(clipFields(want[i])) {
 				t.Errorf("%q row %d: %q want %q", in, i, got[i], want[i])
 			}
 		}
@@ -309,7 +309,7 @@ func TestParseClip(t *testing.T) {
 func TestGridPasteAndFind(t *testing.T) {
 	g := testGrid()
 	g.GoRow(1, false)
-	if !g.PasteRows([][]string{{"9", "Zed", "NULL"}, {"10", "Yan"}}) || len(g.Rows) != 5 || g.Rows[2].State != rowNew {
+	if !g.PasteRows([][]any{{"9", "Zed", "NULL"}, {"10", "Yan"}}) || len(g.Rows) != 5 || g.Rows[2].State != rowNew {
 		t.Fatalf("rows: %d", len(g.Rows))
 	}
 	if g.Rows[2].Cur[2] != "NULL" || g.Rows[3].Cur[2] != db.Default || g.Rows[3].Dirty[2] {
@@ -321,20 +321,20 @@ func TestGridPasteAndFind(t *testing.T) {
 	g2 := testGrid()
 	g2.GoRow(1, false)
 	g2.GoCol(1, false)
-	g2.PasteCells([][]string{{"B1", "b2"}, {"C1", "c2"}, {"over", "the", "edge"}})
+	g2.PasteCells([][]any{{"B1", "b2"}, {"C1", "c2"}, {"over", "the", "edge"}})
 	if g2.Rows[1].Cur[1] != "B1" || g2.Rows[1].Cur[2] != "b2" || g2.Rows[2].Cur[1] != "C1" || !g2.Rows[1].Dirty[1] {
 		t.Errorf("cells: %+v %+v", g2.Rows[1], g2.Rows[2])
 	}
 	if len(g2.Rows) != 3 {
 		t.Error("pasting cells never adds rows (the third line is clipped)")
 	}
-	g2.PasteCells([][]string{{"Bob"}}) // pasting the original value back is not a change
+	g2.PasteCells([][]any{{"Bob"}}) // pasting the original value back is not a change
 	if g2.Rows[1].Dirty[1] {
 		t.Error("original value pasted back must clear dirty")
 	}
 	ro := testGrid()
 	ro.Editable = false
-	if ro.PasteRows([][]string{{"1"}}) || ro.PasteCells([][]string{{"1"}}) {
+	if ro.PasteRows([][]any{{"1"}}) || ro.PasteCells([][]any{{"1"}}) {
 		t.Error("read-only grids refuse paste")
 	}
 
