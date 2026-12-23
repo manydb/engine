@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -61,8 +62,20 @@ func GhosttyPalette(name string) (pal map[string]string, dark, ok bool) {
 		side = Blend(bg, "#000000", 0.18)
 	}
 	head := mix(0.10)
+	// quiet is mix(f), or as much more of the text as it takes to be read on every ground it is drawn on; the text itself
+	// where that has no more contrast.
+	quiet := func(f float64) string {
+		for ; f < 1; f += 0.02 {
+			c := mix(f)
+			if !slices.ContainsFunc([]string{bg, side, head}, func(ground string) bool { return Contrast(c, ground) < minContrast }) {
+				return c
+			}
+		}
+		return fg
+	}
+	dim := quiet(0.6)
 	pal = map[string]string{
-		"fg": fg, "dim": mix(0.6), "comment": mix(0.45), "border": mix(0.22), "grid_line": mix(0.22),
+		"fg": fg, "dim": dim, "comment": quiet(0.45), "border": mix(0.22), "grid_line": mix(0.22),
 		"accent": accent, "error": red, "ok": green, "warn": yellow, "keyword": keyword, "string": green, "number": yellow,
 		"header_bg": head, "status_bg": head, "tabs_bg": head, "notification_bg": head, "status_fg": fg, "popup_bg": mix(0.07),
 		"alt_row": mix(0.04), "selection": Blend(bg, accent, 0.25),
@@ -72,7 +85,7 @@ func GhosttyPalette(name string) (pal map[string]string, dark, ok bool) {
 		"editor_bg": bg, "window_bg": bg, "sidebar_bg": side,
 		"tag.local": green, "tag.testing": cyan, "tag.development": accent, "tag.staging": yellow, "tag.production": red,
 	}
-	for k, v := range presetColors(red, green, yellow, accent, keyword, cyan, far(c[13], c[5]), mix(0.6)) {
+	for k, v := range presetColors(red, green, yellow, accent, keyword, cyan, far(c[13], c[5]), dim) {
 		pal[k] = v
 	}
 	return pal, dark, true
@@ -85,6 +98,26 @@ func rgb(c string) (r, g, b float64) {
 }
 
 func luma(c string) float64 { r, g, b := rgb(c); return (0.2126*r + 0.7152*g + 0.0722*b) / 255 }
+
+// minContrast is the WCAG minimum for text.
+const minContrast = 4.5
+
+// Luminance is the WCAG relative luminance (0 to 1) of a colour given as 0 to 255.
+func Luminance(r, g, b float64) float64 {
+	f := func(v float64) float64 {
+		if v /= 255; v <= 0.04045 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*f(r) + 0.7152*f(g) + 0.0722*f(b)
+}
+
+// Contrast is the WCAG contrast (1 to 21) of two #rrggbb colours.
+func Contrast(a, b string) float64 {
+	x, y := Luminance(rgb(a)), Luminance(rgb(b))
+	return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}
 
 func dist(a, b string) float64 {
 	r1, g1, b1 := rgb(a)
