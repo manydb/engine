@@ -770,7 +770,7 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
 	if err == nil && !db.IsReadOnly(s.Caps().Lexer(), q) {
-		if err := sqlbase.Drain(rows); err != nil {
+		if err := sqlbase.ReadMore(rows, res, limit, normalize); err != nil {
 			return nil, fmt.Errorf("query: %w", err)
 		}
 		return res, nil
@@ -893,6 +893,9 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 	for _, c := range cols {
 		if searchable(c.Type) {
 			names = append(names, c.Name)
+		}
+		if c.JSONText {
+			c.Type = "longtext"
 		}
 		types = append(types, c.Name, c.Type)
 	}

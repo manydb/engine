@@ -14,19 +14,19 @@ type Info struct {
 	FKs     []db.ForeignKey
 }
 
-// TypesOf looks column types up in the infos of the query's tables.
+// TypesOf looks columns up in the infos of the query's tables.
 func TypesOf(q Query, info func(db.ObjRef) Info) Types {
-	return func(alias, column string) string {
+	return func(alias, column string) (db.Column, bool) {
 		for _, t := range q.Tables {
 			if t.Alias == alias {
 				for _, c := range info(t.Ref()).Columns {
 					if c.Name == column {
-						return c.Type
+						return c, true
 					}
 				}
 			}
 		}
-		return ""
+		return db.Column{}, false
 	}
 }
 
