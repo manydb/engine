@@ -2,8 +2,10 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -173,6 +175,48 @@ func TestAuditAPIAndGuardedSessions(t *testing.T) {
 	for _, bad := range []string{"0", "-3", "many"} {
 		if code, _ := e.call("GET", "/api/audit?limit="+bad, nil, "tok"); code != 400 {
 			t.Errorf("limit=%s: %d", bad, code)
+		}
+	}
+}
+
+func TestAuditAPIPages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	e := newEnvCfg(t, "", func(c *config.Config) { c.Security.Audit, c.Security.AuditFile = true, path })
+	log := guard.Open(path)
+	for i := 1; i <= 7; i++ {
+		log.Write(guard.Entry{Time: time.Unix(int64(i), 0), Connection: []string{"c1", "other"}[i%2], Statement: fmt.Sprint(i)})
+	}
+	page := func(query string) (string, string) {
+		t.Helper()
+		out := e.ok("GET", "/api/audit?"+query, nil)
+		got := ""
+		for _, x := range out["entries"].([]any) {
+			got += x.(map[string]any)["statement"].(string)
+		}
+		return got, out["older"].(string)
+	}
+	got, older := page("limit=3")
+	if got != "567" || older == "" {
+		t.Fatalf("the newest page is %q, older %q", got, older)
+	}
+	log.Write(guard.Entry{Statement: "8"}) // logged between the two pages
+	if got, older = page("limit=3&before=" + older); got != "234" || older == "" {
+		t.Errorf("the page before is %q, older %q", got, older)
+	}
+	if got, end := page("limit=3&before=" + older); got != "1" || end != "" {
+		t.Errorf("the first page is %q, older %q", got, end)
+	}
+	if got, _ := page("limit=2&connection=c1"); got != "46" {
+		t.Errorf("one connection's page is %q", got)
+	}
+	for _, before := range []string{"x", older} { // no such place, and a place in a log that was rotated
+		if before == older {
+			if err := os.Rename(path, path+".1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code, _ := e.call("GET", "/api/audit?before="+before, nil, "tok"); code != 400 {
+			t.Errorf("before=%s: %d", before, code)
 		}
 	}
 }

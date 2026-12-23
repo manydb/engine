@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -225,7 +226,8 @@ func auditStyle(th Theme, line string) lipgloss.Style {
 	return th.Dim
 }
 
-// auditLogAction shows the newest audit entries of this connection (all connections with "a", a filter with "/").
+// auditLogAction shows the newest audit entries of this connection (all connections with "a", a filter with "/",
+// older entries with "o").
 func (w *Workspace) auditLogAction() tea.Cmd {
 	a := w.a
 	sec := a.d.Cfg.Security
@@ -234,32 +236,20 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 	}
 	var show func(conn, text string) tea.Cmd
 	show = func(conn, text string) tea.Cmd {
-		es, err := guard.Read(sec.AuditFile, text, 0)
+		q := guard.Query{Connection: conn, Filter: text, Limit: guard.PageSize}
+		es, older, err := guard.ReadPage(sec.AuditFile, q)
 		if err != nil {
 			return a.fail(err)
 		}
-		if conn != "" {
-			kept := es[:0:0]
-			for _, e := range es {
-				if e.Connection == conn {
-					kept = append(kept, e)
-				}
-			}
-			es = kept
-		}
-		if len(es) > 500 {
-			es = es[len(es)-500:]
-		}
-		lines := auditLines(es)
-		if len(lines) == 0 {
-			lines = []string{"no statements logged yet"}
+		dlg := &textViewDlg{title: "Audit log: " + cmp.Or(conn, "all connections"), lines: auditLines(es), style: auditStyle}
+		if len(es) == 0 {
+			dlg.lines = []string{"no statements logged yet"}
 			if text != "" {
-				lines = []string{"nothing matches " + strconv.Quote(text)}
+				dlg.lines = []string{"nothing matches " + strconv.Quote(text)}
 			}
 		}
-		title := "Audit log: " + cmp.Or(conn, "all connections")
 		if text != "" {
-			title += " · " + strconv.Quote(text)
+			dlg.title += " · " + strconv.Quote(text)
 		}
 		acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
 			f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
@@ -271,7 +261,26 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 		if conn != "" {
 			acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
 		}
-		a.push(&textViewDlg{title: title, lines: lines, actions: acts, style: auditStyle})
+		dlg.actions = acts
+		if older != "" {
+			dlg.actions = append(slices.Clip(acts), viewAction{Key: "o", Label: "o: load older", Do: func() tea.Cmd {
+				a.push(dlg) // an action closes its dialog: the log stays, where it was scrolled to
+				q.Before = older
+				es, next, err := guard.ReadPage(sec.AuditFile, q)
+				if err != nil {
+					return a.fail(err)
+				}
+				dlg.lines = append(dlg.lines, auditLines(es)...)
+				if older = next; older == "" {
+					dlg.actions = acts
+				}
+				if len(es) == 0 {
+					return a.say("no older entries")
+				}
+				return nil
+			}})
+		}
+		a.push(dlg)
 		return nil
 	}
 	return show(w.conn.Name, "")

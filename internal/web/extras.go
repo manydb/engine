@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -166,6 +167,7 @@ func (s *Server) testSchedule(r *http.Request) (any, error) {
 
 // auditLog answers the newest audit entries, oldest first: ?connection= keeps one connection, ?filter= is a
 // substring of the connection, statement, user or error, ?limit= how many (default 500, at most 5000).
+// "older" in the answer, passed as ?before=, gives the entries before these; it is empty at the start of the log.
 func (s *Server) auditLog(r *http.Request) (any, error) {
 	sec := s.o.Cfg.Security
 	if !sec.Audit {
@@ -180,26 +182,17 @@ func (s *Server) auditLog(r *http.Request) (any, error) {
 		}
 		limit = min(n, 5000)
 	}
-	es, err := guard.Read(sec.AuditFile, q.Get("filter"), 0)
+	es, older, err := guard.ReadPage(sec.AuditFile, guard.Query{Connection: q.Get("connection"), Filter: q.Get("filter"), Limit: limit, Before: q.Get("before")})
+	if errors.Is(err, guard.ErrMoved) || errors.Is(err, guard.ErrBefore) {
+		return nil, bad("%v", err)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if c := q.Get("connection"); c != "" {
-		kept := es[:0:0]
-		for _, e := range es {
-			if e.Connection == c {
-				kept = append(kept, e)
-			}
-		}
-		es = kept
-	}
-	if len(es) > limit {
-		es = es[len(es)-limit:]
 	}
 	if es == nil {
 		es = []guard.Entry{}
 	}
-	return map[string]any{"enabled": true, "entries": es}, nil
+	return map[string]any{"enabled": true, "entries": es, "older": older}, nil
 }
 
 // notebookReport runs the posted editor text as a notebook on the session and answers the rendered report.
