@@ -34,7 +34,7 @@ type Options struct {
 	Format               string // pg: "plain" | "custom"; others: ""
 	DataOnly, SchemaOnly bool   // where the tool supports it
 	// NewDatabase, when set, is the restore target instead of Database. Plan does not create it: the UIs
-	// run PlanAdmin create_database first. Ignored for backups.
+	// run the statements of PlanNewDatabase first. Ignored for backups.
 	NewDatabase string
 	// Extra are free-form tool arguments, inserted after Plan's own flags (before any "--" / trailing file).
 	// Only AllowedExtra entries are accepted (an entry like "-j 4" is split on spaces).
@@ -567,6 +567,24 @@ func sniff(file string) (archive, gz bool, err error) {
 	return string(head[:n]) == "PGDMP", n > 1 && head[0] == 0x1f && head[1] == 0x8b, nil
 }
 
+// PlanNewDatabase is what has to run before a restore into the new database name. Nothing on MongoDB, where mongorestore
+// makes it; there a name that is taken is refused here, as CREATE DATABASE does on the other engines.
+func PlanNewDatabase(ctx context.Context, sess db.Session, driver, name string, opts map[string]string) ([]db.Statement, error) {
+	if driver != config.Mongo {
+		return sess.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: name}, opts)
+	}
+	have, err := sess.Databases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range have {
+		if strings.EqualFold(d, name) { // MongoDB takes no two names that differ only in case
+			return nil, fmt.Errorf("the database %s is already there: give the name of a new one", d)
+		}
+	}
+	return nil, nil
+}
+
 func plan(o Options, restore bool) (*exec.Cmd, error) {
 	if restore && o.NewDatabase != "" {
 		o.Database = o.NewDatabase
@@ -668,7 +686,15 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if as := c.Options["authSource"]; as != "" {
 			u.RawQuery = url.Values{"authSource": {as}}.Encode()
 		}
-		args := []string{"--uri=" + u.String()}
+		var rename []string
+		if restore && o.NewDatabase != "" {
+			if strings.ContainsAny(d, "/\\. \"$*\x00") {
+				return nil, fmt.Errorf("%q cannot be the name of a MongoDB database", d)
+			}
+			u.Path = "/" // a database there is a filter: only what the archive has under that name would be restored
+			rename = []string{"--nsFrom=$db$.$coll$", "--nsTo=" + d + ".$coll$"}
+		}
+		args := append([]string{"--uri=" + u.String()}, rename...)
 		if restore {
 			args = append(args, "--archive="+o.File)
 		} else {

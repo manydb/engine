@@ -525,6 +525,7 @@ type resultJSON struct {
 	Truncated  bool        `json:"truncated"`
 	Editable   bool        `json:"editable"`
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
+	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 }
 
@@ -601,6 +602,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
 	}
+	out.PageSort = res.PageSort
 	if cerr != nil { // "no primary key" and "the column details failed" must not look the same
 		out.Message = "column details could not be read (" + cerr.Error() + "), so rows cannot be edited here"
 	}
