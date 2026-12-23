@@ -230,10 +230,10 @@ func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {
 }
 
 // BulkUpdate renders UPDATE ref SET ... WHERE <filters> for a SQL dialect name (postgres, mysql, ...).
-func BulkUpdate(ref db.ObjRef, filters db.FilterSet, set []db.KeyVal, dialect string) (db.Statement, error) {
+func BulkUpdate(ref db.ObjRef, filters db.FilterSet, set []db.KeyVal, dialect string, cols []db.Column) (db.Statement, error) {
 	d, ok := db.DialectFor(dialect)
 	if !ok {
 		return db.Statement{}, fmt.Errorf("bulk update: %q is not a SQL dialect", dialect)
 	}
-	return db.BulkUpdate(d, ref, filters, set, nil)
+	return db.BulkUpdate(d.WithColumns(cols), ref, filters, set, nil)
 }

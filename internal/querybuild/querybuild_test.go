@@ -287,3 +287,13 @@ func TestAthenaLiterals(t *testing.T) {
 		t.Errorf("%s %v", got, err)
 	}
 }
+
+// An Oracle CHAR ends in blanks: the suffix is looked for before them, and = needs no help with a literal.
+func TestOracleCharSuffix(t *testing.T) {
+	q := tables("customers")
+	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "c", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "v", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "c", Op: "=", Value: "ab"}}}}
+	got, _, err := SQL("oracle", q, func(_, c string) string { return map[string]string{"c": "CHAR(5)", "v": "VARCHAR2(5)"}[c] })
+	if err != nil || !strings.Contains(got, `RTRIM(TO_CHAR("c")) LIKE '%b'`) || !strings.Contains(got, `  AND TO_CHAR("v") LIKE '%b'`) || !strings.Contains(got, `"c" = 'ab'`) {
+		t.Errorf("%s %v", got, err)
+	}
+}

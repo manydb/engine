@@ -317,7 +317,7 @@ func (s *Server) bulkUpdate(ss *session, r *http.Request) (any, error) {
 	if req.Set, err = db.TypeValues(ss.o.Sess.Caps().Dialect, db.ColumnTypes(cols), req.Set); err != nil {
 		return nil, bad("%v", err)
 	}
-	st, err := tools.BulkUpdate(req.Ref, req.Filters, req.Set, ss.o.Sess.Caps().Dialect)
+	st, err := tools.BulkUpdate(req.Ref, req.Filters, req.Set, ss.o.Sess.Caps().Dialect, cols)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

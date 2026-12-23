@@ -27,7 +27,7 @@ func (s *Server) filtersSQL(ss *session, r *http.Request) (any, error) {
 	for i, c := range cols {
 		names[i] = c.Name
 	}
-	w, err := db.WhereText(d, req.Filters, names)
+	w, err := db.WhereText(d.WithColumns(cols), req.Filters, names)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

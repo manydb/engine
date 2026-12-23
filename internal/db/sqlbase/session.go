@@ -360,6 +360,15 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	return names, nil
 }
 
+// filterDialect is the engine's dialect, told the column types where the filters of q need them.
+func (s *Session) filterDialect(ctx context.Context, q db.RowQuery) db.Dialect {
+	if len(q.Filters.Active()) == 0 {
+		return s.E.Dialect
+	}
+	cols, _ := s.CachedColumns(ctx, q.ObjRef) // filterCols read them already
+	return s.E.Dialect.WithColumns(cols)
+}
+
 // typedFilters renders each filter with literals of its column's type when the engine asks for that (FilterLit).
 func (s *Session) typedFilters(ctx context.Context, q db.RowQuery, names []string) (db.FilterSet, error) {
 	active := q.Filters.Active()
@@ -404,7 +413,7 @@ func (s *Session) selectText(ctx context.Context, q db.RowQuery) (string, []any,
 	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
 		return "", nil, err
 	}
-	text, args, err := db.BuildSelect(s.E.Dialect, q, cols)
+	text, args, err := db.BuildSelect(s.filterDialect(ctx, q), q, cols)
 	if err != nil {
 		return "", nil, err
 	}
@@ -576,7 +585,7 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
 		return db.Count{}, err
 	}
-	text, args, err := db.BuildCount(s.E.Dialect, q, cols)
+	text, args, err := db.BuildCount(s.filterDialect(ctx, q), q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}

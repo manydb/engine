@@ -74,18 +74,18 @@ func TestDataDiffCheckedRefusesDuplicates(t *testing.T) {
 func TestBulkUpdate(t *testing.T) {
 	fs := db.FilterSet{Filters: []db.Filter{{Column: "a", Op: "=", Value: "x", Enabled: true}, {Column: "b", Op: "IS NULL", Enabled: true}}}
 	set := []db.KeyVal{{Col: "c", Val: "it's"}, {Col: "d", Val: db.Expr("NOW()")}}
-	st, err := BulkUpdate(db.ObjRef{Schema: "public", Name: "t"}, fs, set, "postgres")
+	st, err := BulkUpdate(db.ObjRef{Schema: "public", Name: "t"}, fs, set, "postgres", nil)
 	if err != nil || st.Text != `UPDATE "public"."t" SET "c" = $1, "d" = NOW() WHERE "a" = $2 AND "b" IS NULL` ||
 		!reflect.DeepEqual(st.Args, []any{"it's", "x"}) || st.Display != `UPDATE "public"."t" SET "c" = 'it''s', "d" = NOW() WHERE "a" = 'x' AND "b" IS NULL` {
 		t.Errorf("%+v %v", st, err)
 	}
-	if st, _ := BulkUpdate(db.ObjRef{Name: "t"}, fs, set[:1], "clickhouse"); !strings.HasPrefix(st.Text, "ALTER TABLE `t` UPDATE `c` = ? WHERE") {
+	if st, _ := BulkUpdate(db.ObjRef{Name: "t"}, fs, set[:1], "clickhouse", nil); !strings.HasPrefix(st.Text, "ALTER TABLE `t` UPDATE `c` = ? WHERE") {
 		t.Error(st.Text)
 	}
 	for _, bad := range []func() error{
-		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, db.FilterSet{}, set, "mysql"); return e },
-		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, fs, nil, "mysql"); return e },
-		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, fs, set, "redis"); return e },
+		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, db.FilterSet{}, set, "mysql", nil); return e },
+		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, fs, nil, "mysql", nil); return e },
+		func() error { _, e := BulkUpdate(db.ObjRef{Name: "t"}, fs, set, "redis", nil); return e },
 	} {
 		if bad() == nil {
 			t.Error("expected an error")

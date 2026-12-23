@@ -379,6 +379,9 @@ func (g *gen) condition(f Filter) (string, error) {
 	fs := db.FilterSet{Filters: []db.Filter{{Column: "x", Op: f.Op, Value: f.Value, Enabled: true}}}
 	d := g.d
 	d.Quote = func(string) string { return e }
+	if f.Op == "Has suffix" && g.types != nil { // the others compare with a literal, which Oracle pads to the CHAR it is compared with
+		d = d.WithColumns([]db.Column{{Name: "x", Type: g.types(f.Table, f.Name)}})
+	}
 	_, args, err := fs.Where(d, nil, 1)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", f.Name, err)
