@@ -23,7 +23,8 @@ import (
 // statement (settle).
 func (a *App) offLoop(key string, work func() error, done func(error) tea.Cmd) tea.Cmd {
 	res := make(chan error, 1)
-	a.behind(key, func() { res <- work() })
+	a.offWork.Add(1)
+	a.behind(key, func() { defer a.offWork.Add(-1); res <- work() })
 	return liveCmd(func() func() tea.Cmd {
 		err := <-res
 		return func() tea.Cmd { return done(err) }
