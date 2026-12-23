@@ -95,14 +95,12 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 	var b strings.Builder
 	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
-	r := rulesIn(dialect, lex)
+	r := rulesFor(dialect)
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash: // MySQL reads 5--3 as 5 - -3
-			for i < len(sql) && sql[i] != '\n' && !(r.cr && sql[i] == '\r') {
-				i++
-			}
+		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash, r.slashes && strings.HasPrefix(sql[i:], "//"): // MySQL reads 5--3 as 5 - -3
+			i = lineEnd(sql, i, r)
 			b.WriteByte(' ')
 		case my && (strings.HasPrefix(sql[i:], "/*!") || strings.HasPrefix(sql[i:], "/*M!")):
 			// /*!50000 SELECT ... */ runs on MySQL: keep the body, drop only the marker and its version digits (NEW-2)
