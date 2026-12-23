@@ -74,7 +74,8 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 	return s.finish()
 }
 
-// Table streams a whole table page by page through sess.Rows; progress may be nil.
+// Table writes a whole table: in one read where the session can (db.RowStreamer), else page by page through sess.Rows.
+// progress may be nil.
 func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.FilterSet, o Options, w io.Writer, progress func(int64)) error {
 	if o.Table == "" {
 		o.Table = ref.Name
@@ -102,11 +103,30 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	if unique && len(sort) == 1 && db.CanSeek(sess.Caps().Dialect) {
 		seekCol = sort[0].Column
 	}
+	var n int64
+	q := db.RowQuery{ObjRef: ref, Filters: filters, Columns: o.Columns}
+	if unique { // else the order would only be there to page by
+		q.Sort = sort
+	}
+	err = db.StreamRows(ctx, sess, q, func(res *db.Result) error {
+		if err := s.add(res); err != nil {
+			return err
+		}
+		if n += int64(len(res.Rows)); progress != nil {
+			progress(n)
+		}
+		return nil
+	})
+	if err == nil {
+		return s.finish()
+	}
+	if !errors.Is(err, db.ErrNoStream) {
+		return err
+	}
 	pageSize := pageSize
 	if sess.Caps().Dialect == "athena" { // every page is a query of its own that scans, and bills, the whole table
 		pageSize = 100_000
 	}
-	var n int64
 	var seek *db.Seek
 	for {
 		if err := ctx.Err(); err != nil {
