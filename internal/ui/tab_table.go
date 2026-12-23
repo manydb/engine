@@ -87,6 +87,7 @@ type tableTab struct {
 	fkEdits             map[string]*db.ForeignKey
 	creating            bool
 	docs                []string
+	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
 	jsonCache           struct {
 		docs  []string
 		lines []string
@@ -599,6 +600,7 @@ func (t *tableTab) fill(res *db.Result) {
 	t.loadedRows = len(res.Rows)
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
+	t.database = t.ws.sess.CurrentDatabase()
 }
 
 // applyCols puts column metadata that arrived after the rows onto the grid (key icons, types,
@@ -1092,6 +1094,9 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 			return nil, fmt.Errorf("the structure is still loading")
 		}
 		return t.structStatements()
+	}
+	if now := t.ws.sess.CurrentDatabase(); t.database != "" && now != t.database && t.grid.HasPending() { // the same name there is another table or key
+		return nil, fmt.Errorf("these rows are from %s, but the connection is now on %s: switch back to send the changes", t.database, now)
 	}
 	return t.ws.sess.Plan(t.grid.Changes(t.ref))
 }

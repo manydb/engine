@@ -532,10 +532,16 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
 		for i, so := range q.Sort {
-			sort[i] = bson.E{Key: so.Column, Value: 1}
+			sort[i] = bson.E{Key: so.Column, Value: int32(1)}
 			if so.Desc {
-				sort[i].Value = -1
+				sort[i].Value = int32(-1)
 			}
+		}
+		// Rows with equal values have no fixed order, so pages could repeat some and never show others: _id decides.
+		// Not when an index can give the order: it is stable, and with _id added the server would read and sort every
+		// document that matches for each page.
+		if _, has := lookup(sort, "_id"); !has && !sortedByIndex(s.indexSpecs(ctx, q.Name, ci), sort) {
+			sort = append(sort, bson.E{Key: "_id", Value: int32(1)})
 		}
 		opts.SetSort(sort)
 	}
@@ -548,6 +554,62 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
+func (s *session) indexSpecs(ctx context.Context, coll string, ci *colInfo) []bson.D {
+	s.mu.Lock()
+	specs, known := ci.indexes, ci.indexed
+	s.mu.Unlock()
+	if known {
+		return specs
+	}
+	specs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
+	if err != nil { // a view, or not allowed: sort by _id too
+		specs = nil
+	}
+	s.mu.Lock()
+	ci.indexes, ci.indexed = specs, err == nil || ctx.Err() == nil
+	s.mu.Unlock()
+	return specs
+}
+
+// forgetIndexes: a statement of the editor may have created or dropped one.
+func (s *session) forgetIndexes() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ci := range s.cache {
+		ci.indexes, ci.indexed = nil, false
+	}
+}
+
+// sortedByIndex reports whether an index over the whole collection starts with the sort's fields, in its order or the reverse.
+func sortedByIndex(specs []bson.D, sort bson.D) bool {
+	for _, d := range specs {
+		k, _ := lookup(d, "key")
+		key, _ := k.(bson.D)
+		_, partial := lookup(d, "partialFilterExpression")
+		sparse, _ := lookup(d, "sparse")
+		hidden, _ := lookup(d, "hidden")
+		_, collation := lookup(d, "collation")
+		if len(key) < len(sort) || partial || sparse == true || hidden == true || collation {
+			continue
+		}
+		dir := int64(0)
+		ok := true
+		for i, e := range sort {
+			dv := toInt(e.Value) * toInt(key[i].Value) // 0 for "text", "hashed", ...
+			if key[i].Key != e.Key || dv == 0 || i > 0 && dv != dir {
+				ok = false
+				break
+			}
+			dir = dv
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
@@ -580,6 +642,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	start := time.Now()
 	t := strings.TrimSpace(stmt)
+	if !db.IsReadOnly("mongo", stmt) {
+		defer s.forgetIndexes()
+	}
 	var res *db.Result
 	var err error
 	err = s.killable(ctx, t, func(ctx context.Context) (err error) {
@@ -661,14 +726,23 @@ func (s *session) collectionExists(name string) (bool, error) {
 
 // Plan writes shell statements; Apply runs them through the same evaluator.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
+	origs, err := s.originals(changes)
+	if err != nil {
+		return nil, err
+	}
 	var out []db.Statement
-	for _, c := range changes {
+	for i, c := range changes {
 		var types map[string]string
 		if ci := s.cached(c.Name); ci != nil {
 			types = ci.types
 		}
+		orig := origs[i]
 		key := bson.D{}
 		for _, kv := range c.Key {
+			if v, ok := field(orig, kv.Col); ok && kv.Col == "_id" { // the stored _id, not a guess from its text
+				key = append(key, bson.E{Key: kv.Col, Value: v})
+				continue
+			}
 			v, err := coerceSet(kv.Val, types[kv.Col], kv.Col)
 			if err != nil {
 				return nil, err
@@ -681,10 +755,18 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				unset = append(unset, bson.E{Key: kv.Col, Value: ""})
 				continue
 			}
-			v, err := coerceSet(kv.Val, types[kv.Col], kv.Col)
+			typ, old := types[kv.Col], any(nil)
+			if v, ok := field(orig, kv.Col); ok && v != nil { // the type this document has, which may differ from the sample's
+				typ, old = typeName(v), v
+			}
+			v, err := coerceSet(kv.Val, typ, kv.Col)
+			if err != nil && types[kv.Col] == "mixed" { // such a field may change its type
+				v, err = coerceSet(kv.Val, "mixed", kv.Col)
+			}
 			if err != nil {
 				return nil, err
 			}
+			v = keepTypes(v, old)
 			set = append(set, bson.E{Key: kv.Col, Value: v})
 		}
 		coll := collRef(c.Name)
@@ -701,6 +783,10 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			}
 			if len(set) == 0 && len(unset) == 0 {
 				return nil, errors.New("update without changed fields")
+			}
+			if literalNames(set, unset) {
+				text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(setFields(set, unset)) + ")"
+				break
 			}
 			upd := bson.D{}
 			if len(set) > 0 {
@@ -722,6 +808,80 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	}
 	return out, nil
 }
+
+// originals reads the documents that updates and deletes name, so a change is planned against the stored _id and the
+// types the document really has. The grid only knows the text of a value: 1 and "1", or an ObjectId and its hex string,
+// look the same there. The result has one entry per change: nil for an insert and when planning without a server.
+func (s *session) originals(changes []db.Change) ([]bson.D, error) {
+	out := make([]bson.D, len(changes))
+	if s.client == nil { // unit tests
+		return out, nil
+	}
+	byColl := map[string][]int{}
+	for i, c := range changes {
+		if c.Kind != db.Insert && len(c.Key) == 1 && c.Key[0].Col == "_id" {
+			byColl[c.Name] = append(byColl[c.Name], i)
+		}
+	}
+	for coll, idx := range byColl {
+		for ; len(idx) > 0; idx = idx[min(100, len(idx)):] {
+			part := idx[:min(100, len(idx))]
+			var ids bson.A
+			proj, whole := bson.D{{Key: "_id", Value: 1}}, false
+			seen := map[string]bool{"_id": true}
+			for _, i := range part {
+				ids = append(ids, idCandidates(changes[i].Key[0].Val)...)
+				for _, kv := range changes[i].Set {
+					whole = whole || literalName(kv.Col)
+					if !seen[kv.Col] {
+						seen[kv.Col] = true
+						proj = append(proj, bson.E{Key: kv.Col, Value: 1})
+					}
+				}
+			}
+			opts := options.Find()
+			if !whole { // a projection reads "a.b" as a path
+				opts.SetProjection(proj)
+			}
+			docs, err := s.readByID(coll, ids, opts)
+			if err != nil {
+				return nil, fmt.Errorf("read the documents to change in %s: %w", coll, err)
+			}
+			for _, i := range part {
+				want := changes[i].Key[0].Val
+				var same []bson.D
+				for _, d := range docs {
+					if id, _ := field(d, "_id"); sameCell(cell(id), want) {
+						same = append(same, d)
+					}
+				}
+				switch len(same) {
+				case 0:
+					return nil, fmt.Errorf("%s has no document with _id %s any more: reload the table", coll, db.FormatValue(want))
+				case 1:
+					out[i] = same[0]
+				default:
+					return nil, fmt.Errorf("%s has several documents whose _id reads %s (of different types): change them in the query editor", coll, db.FormatValue(want))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// readByID has its own short limit per query: the terminal UI plans on its event loop, so it stands still meanwhile, and a
+// find by _id that takes seconds means the server does not answer.
+func (s *session) readByID(coll string, ids bson.A, opts *options.FindOptionsBuilder) (docs []bson.D, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), planTimeout)
+	defer cancel()
+	cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, opts)
+	if err == nil {
+		err = cur.All(ctx, &docs)
+	}
+	return docs, err
+}
+
+const planTimeout = 5 * time.Second
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	var t string
@@ -763,9 +923,12 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 }
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
-	for _, st := range stmts {
+	for i, st := range stmts {
 		if _, err := s.Exec(ctx, st.Text, 0); err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), err)
+			if len(stmts) == 1 {
+				return fmt.Errorf("%s: %w", st.Shown(), err)
+			}
+			return fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not sent: MongoDB commits are not atomic)", i+1, len(stmts), st.Shown(), err, i)
 		}
 	}
 	return nil

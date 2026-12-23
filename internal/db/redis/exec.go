@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -166,11 +167,16 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "OK, now using db " + args[1]}, nil
 	}
+	switch c := strings.ToUpper(args[0]); c {
+	case "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH":
+		return nil, fmt.Errorf("%s has no effect here: every command runs on its own connection, so the commands around it run one by one and at once. EVAL runs several commands in one step", c)
+	}
 	opt := s.opt
 	s.mu.RLock()
 	opt.DB = s.db
 	s.mu.RUnlock()
-	opt.PoolSize, opt.ReadTimeout = 1, -1
+	// no retries: a command whose reply was lost may have run, and INCR or RPUSH must not run twice
+	opt.PoolSize, opt.ReadTimeout, opt.MaxRetries = 1, -1, -1
 	cl := goredis.NewClient(&opt)
 	defer cl.Close()
 
@@ -294,6 +300,14 @@ func jsonable(v any) any {
 		return out
 	case error:
 		return x.Error()
+	}
+	return finite(v)
+}
+
+// finite spells the infinite scores of a sorted set as text: JSON has no number for them.
+func finite(v any) any {
+	if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+		return db.FormatValue(f)
 	}
 	return v
 }

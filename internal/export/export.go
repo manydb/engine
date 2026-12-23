@@ -158,6 +158,9 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 	var rest []db.Sort
 	left := false
 	dialect := sess.Caps().Dialect
+	if dialect == "cql" { // Cassandra reads a table in token order, always the same, and refuses ORDER BY outside one partition
+		return nil, false
+	}
 	for _, c := range cols {
 		typ, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(c.Type), "[]"), "(")
 		typ, _, _ = strings.Cut(typ, "<") // Athena: map<string,int>
@@ -300,7 +303,15 @@ func (s *stream) add(res *db.Result) error {
 		}
 	}
 	at := positions(res, s.names)
-	for _, r := range res.Rows {
+	je, isJSON := s.e.(*jsonEnc)
+	docs := isJSON && len(s.o.Columns) == 0 && db.DocumentJSON(s.o.Dialect) && len(res.Docs) == len(res.Rows)
+	for k, r := range res.Rows {
+		if docs { // the whole document in its own JSON: types a cell cannot show, and no null for a field it does not have
+			if err := je.doc(res.Docs[k]); err != nil {
+				return err
+			}
+			continue
+		}
 		vals := make([]any, len(s.names))
 		for i, j := range at {
 			if j >= 0 && j < len(r) {
@@ -558,6 +569,16 @@ func (e *jsonEnc) row(vals []any) error {
 	b.WriteString("}")
 	e.n++
 	_, err := io.WriteString(e.w, b.String())
+	return err
+}
+
+func (e *jsonEnc) doc(text string) error {
+	sep := "\n  "
+	if e.n > 0 {
+		sep = ",\n  "
+	}
+	e.n++
+	_, err := io.WriteString(e.w, sep+text)
 	return err
 }
 

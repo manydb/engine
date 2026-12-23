@@ -296,7 +296,7 @@ func rawCond(e *expr, text string) (string, error) {
 	return "(" + b.String() + ")", nil
 }
 
-// anyCond is a filter on every column: an OR over the columns the value makes sense for.
+// anyCond is a filter on every column: an OR over the columns the value makes sense for, an AND for a negated operator.
 func anyCond(m *tableMeta, e *expr, f db.Filter, skipKeys bool) (string, error) {
 	var ors []string
 	var last error
@@ -330,7 +330,11 @@ func anyCond(m *tableMeta, e *expr, f db.Filter, skipKeys bool) (string, error) 
 		}
 		return "", fmt.Errorf("no column can be searched with %s", f.Op)
 	}
-	return "(" + strings.Join(ors, " OR ") + ")", nil
+	join := " OR "
+	if db.NegatedOp(f.Op) {
+		join = " AND "
+	}
+	return "(" + strings.Join(ors, join) + ")", nil
 }
 
 // sortKeyOps are the sort-key conditions a KeyConditionExpression accepts.
@@ -482,10 +486,77 @@ func (s *session) page(ctx context.Context, table string, p *readPlan, start map
 	return &pageOut{items: out.Items, last: out.LastEvaluatedKey, count: int(out.Count)}, nil
 }
 
-// fetch walks the pages: it discards the first skip matching items (DynamoDB has no OFFSET) and keeps want.
-func (s *session) fetch(ctx context.Context, table string, p *readPlan, skip, want int) (items []map[string]types.AttributeValue, more bool, err error) {
-	var start map[string]types.AttributeValue
-	consumed := 0
+// pageMark: the items of a read from offset on follow the item with this key.
+type pageMark struct {
+	offset int
+	key    map[string]types.AttributeValue
+}
+
+// signature tells apart the reads that pageMarks belong to: the same request apart from its start.
+func (p *readPlan) signature(table string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q %t %t %q %q %v", table, p.query, p.forward, p.keyCond, p.filter, p.e.names)
+	for i := range len(p.e.vals) {
+		v := ":v" + strconv.Itoa(i)
+		fmt.Fprintf(&b, " %s=%s", typeName(p.e.vals[v]), literal(p.e.vals[v]))
+	}
+	return b.String()
+}
+
+// markFor is the latest known position at or before offset; a read from the start forgets the ones it had.
+func (s *session) markFor(sig string, offset int) pageMark {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if offset == 0 {
+		delete(s.marks, sig)
+	}
+	var best pageMark
+	for _, m := range s.marks[sig] {
+		if m.offset <= offset && m.offset > best.offset {
+			best = m
+		}
+	}
+	return best
+}
+
+// maxMarks bounds the reads and the positions of one read that are remembered.
+const maxMarks = 1000
+
+func (s *session) mark(sig string, m pageMark) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.marks == nil || s.marks[sig] == nil && len(s.marks) >= 32 {
+		s.marks = map[string][]pageMark{}
+	}
+	l := s.marks[sig]
+	if len(l) > 0 && l[len(l)-1].offset >= m.offset {
+		return
+	}
+	if len(l) >= maxMarks {
+		l = l[len(l)/2:]
+	}
+	s.marks[sig] = append(l, m)
+}
+
+// fetch walks the pages: it discards the first skip matching items (DynamoDB has no OFFSET) and keeps want. The key where
+// a page ended is remembered, so the next page starts there: otherwise walking a table, as an export does, would read (and
+// pay for) all earlier items again on every page.
+func (s *session) fetch(ctx context.Context, m *tableMeta, table string, p *readPlan, skip, want int) (items []map[string]types.AttributeValue, more bool, err error) {
+	sig := p.signature(table)
+	from := s.markFor(sig, skip)
+	start, consumed := from.key, from.offset
+	defer func() {
+		if err != nil || !more || len(items) == 0 {
+			return
+		}
+		key := map[string]types.AttributeValue{}
+		for _, k := range m.keys() {
+			if key[k] = items[len(items)-1][k]; key[k] == nil {
+				return // the read does not include the key attributes
+			}
+		}
+		s.mark(sig, pageMark{skip + len(items), key})
+	}()
 	for {
 		need := skip + want - consumed
 		limit := min(need, 1000)
@@ -530,7 +601,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if want <= 0 {
 		want = maxRows
 	}
-	items, more, err := s.fetch(ctx, q.Name, p, max(q.Offset, 0), want)
+	items, more, err := s.fetch(ctx, m, q.Name, p, max(q.Offset, 0), want)
 	if err != nil {
 		return nil, err
 	}
