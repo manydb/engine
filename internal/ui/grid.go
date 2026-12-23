@@ -50,6 +50,7 @@ type gridRow struct {
 
 type gridSnapshot struct {
 	rows     []*gridRow
+	extra    any
 	row, col int
 }
 
@@ -69,6 +70,7 @@ type Grid struct {
 	edit                 *lineEdit
 	editStart            string // text the cell editor opened with
 	undo, redo           []gridSnapshot
+	extra                any // edits of the owner that belong to no single row, for undo: replaced, never changed in place
 	SortCol              string
 	SortDesc             bool
 	Sorts                []db.Sort // server-side sort keys: with more than one the header numbers them (▲1 ▼2)
@@ -274,7 +276,7 @@ func (g *Grid) inSelection(r, c int) bool {
 // snapshot keeps the old row and an undo step costs one pointer per row, not a copy of every cell.
 func (g *Grid) snapshot() {
 	g.untouched = false
-	s := gridSnapshot{row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
+	s := gridSnapshot{extra: g.extra, row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
 	g.undo = append(g.undo, s)
 	depth := 50
 	if len(g.Rows) > 20000 { // huge results: keep the undo stack small
@@ -301,7 +303,7 @@ func (g *Grid) own(i int) *gridRow {
 }
 
 func (g *Grid) restore(s gridSnapshot) {
-	g.Rows, g.row, g.col = s.rows, s.row, s.col
+	g.Rows, g.extra, g.row, g.col = s.rows, s.extra, s.row, s.col
 	g.row = clamp(g.row, 0, len(g.Rows)-1)
 	g.selecting, g.edit = false, nil // the old anchor may point past the restored rows
 	g.scroll()
@@ -954,6 +956,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
 	var hdr strings.Builder
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
+	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
 	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
@@ -972,12 +975,12 @@ func (g *Grid) View(th Theme, focused bool) string {
 			}
 		}
 		if mark != "" { // the sorted column is the one the eye looks for
-			st = st.Foreground(lipgloss.Color(th.pal["accent"]))
+			st = keyed
 			name += " " + mark
 		}
 		cell := st.Render(fit(name, c.Width))
 		if c.PK {
-			cell = th.HeaderCell.Foreground(lipgloss.Color(th.pal["accent"])).Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -1005,6 +1008,8 @@ func (g *Grid) View(th Theme, focused bool) string {
 		case ri%2 == 1 && !g.NoStripes:
 			base = th.AltRow
 		}
+		// worked out once per row, not once per cell
+		null, num, boolean := th.on(base, th.Null), th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground())), th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
@@ -1028,11 +1033,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = base.Inherit(th.Null)
+				st = null
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = base.Foreground(th.Number.GetForeground())
+				st = num
 			case isBool(v):
-				st = base.Foreground(th.Keyword.GetForeground())
+				st = boolean
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}

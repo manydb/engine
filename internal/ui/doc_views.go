@@ -55,8 +55,11 @@ func parseOrdered(dec *json.Decoder) (*jnode, error) {
 	case json.Number:
 		return &jnode{kind: 'v', val: d.String()}, nil
 	default:
-		b, _ := json.Marshal(d)
-		return &jnode{kind: 'v', val: string(b)}, nil
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // & < > as they are stored
+		enc.Encode(d)
+		return &jnode{kind: 'v', val: strings.TrimSuffix(b.String(), "\n")}, nil
 	}
 }
 
@@ -310,7 +313,7 @@ func (t *docTree) view(th Theme, W, H int) string {
 		// paint keeps each piece's color and lays the cursor-row tint underneath it
 		paint := func(st lipgloss.Style, s string) string {
 			if i == t.sel {
-				st = st.Inherit(th.CurRow)
+				st = th.on(th.CurRow, st)
 			}
 			return st.Render(s)
 		}

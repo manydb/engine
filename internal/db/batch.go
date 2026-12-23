@@ -321,3 +321,17 @@ func fillsVariable(w []string) bool {
 	}
 	return false
 }
+
+var mergeRe = regexp.MustCompile(`(?i)\bMERGE\b`)
+
+// EndMerge puts back the ; that Split takes off a T-SQL statement with a MERGE: SQL Server refuses one without it, and
+// after any other statement it changes nothing. On a line of its own, as the statement may end in a comment.
+func EndMerge(stmt string) string {
+	if !mergeRe.MatchString(stmt) {
+		return stmt
+	}
+	if w := upper(scan("mssql", stmt)); !hasAny(w, "MERGE") || w[len(w)-1] == ";" {
+		return stmt
+	}
+	return stmt + "\n;"
+}

@@ -3,7 +3,11 @@
 
 package db
 
-import "strings"
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
 
 // ResultSources lists, for each of the names of a statement's result columns, the identifiers its value is made of:
 // the name itself, what the select list has at that place, and everything an alias on the way stands for. It works
@@ -50,6 +54,44 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 		}
 	}
 	return out
+}
+
+// Reshape says what a DuckDB statement may show of a masked column where ResultSources cannot follow it.
+type Reshape struct {
+	All   bool // any value of the result
+	Names bool // the names of the result's columns, which PIVOT makes of values
+	Stats bool // the statement is a SUMMARIZE: a row about each column, with its smallest and largest value
+}
+
+var reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
+
+// Reshaped looks at PIVOT, UNPIVOT and SUMMARIZE, which turn values into columns and columns into values. A masked column
+// that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *.
+func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
+	if dialect, _ := cutLexer(lexer); dialect != "duckdb" || !reshapeRe.MatchString(stmt) {
+		return r
+	}
+	toks, ok := lexStatements(stmt, lexer, false, false)
+	for len(toks) > 0 && toks[0].is("(") {
+		toks = toks[1:]
+	}
+	pivot := slices.ContainsFunc(toks, func(t sqlTok) bool { return t.is("pivot", "pivot_wider") })
+	unpivot := slices.ContainsFunc(toks, func(t sqlTok) bool { return t.is("unpivot", "pivot_longer") })
+	for i, t := range toks {
+		switch {
+		case t.is("summarize"):
+			r.Stats = i == 0
+			r.All = r.All || i > 0
+		case !pivot && !unpivot && !r.Stats:
+		case t.is("*"):
+			r.All = r.All || i > 0 && (toks[i-1].is("on", ",", ".") || toks[i-1].is("(") && !(i > 1 && toks[i-2].is("count")))
+		case t.is("columns") || (t.ident() || t.str) && masked(t.s):
+			r.All = true
+		}
+	}
+	r.All = r.All || !ok
+	r.Names = r.All && (pivot || !ok)
+	return r
 }
 
 func (t sqlTok) is(words ...string) bool { return !t.quoted && isOneOf(t.s, words...) }

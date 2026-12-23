@@ -87,6 +87,7 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 			fresh = append(fresh, c)
 		}
 	}
+	remade := "DROP TABLE " + d.q(o.Name) // SQLite: the table is copied without the column
 	alike := func(cs []db.Column, x db.Column) []db.Column {
 		return filter(cs, func(c db.Column) bool { return strings.EqualFold(c.Type, x.Type) && !computed(c) })
 	}
@@ -99,14 +100,14 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 		if d.down {
 			text = fmt.Sprintf("column %q goes with the values written since the up script ran", c.Name)
 		}
-		add(LosesData, text, drop)
+		add(LosesData, text, drop, remade)
 		if a := alike(fresh, c); len(a) == 1 && len(alike(gone, c)) == 1 {
 			from, to := c.Name, a[0].Name
-			add(Note, fmt.Sprintf("a rename looks like a drop and an add: if %q became %q, use RENAME COLUMN in both scripts instead, which keeps the values", from, to), drop)
+			add(Note, fmt.Sprintf("a rename looks like a drop and an add: if %q became %q, use RENAME COLUMN in both scripts instead, which keeps the values", from, to), drop, remade)
 		}
 	}
 	for _, c := range fresh {
-		adds := []string{"ADD COLUMN " + d.q(c.Name), "ADD " + d.q(c.Name), d.q(c.Name)}
+		adds := []string{"ADD COLUMN " + d.q(c.Name), "ADD " + d.q(c.Name), "INSERT INTO " + d.q(db.CopyPrefix+t.Name), d.q(c.Name)}
 		filled := computed(c) || numbered(c)
 		if d.down && !computed(c) {
 			text := fmt.Sprintf("column %q comes back without the values the up script dropped", c.Name)
@@ -174,6 +175,10 @@ func (d *differ) keyMarks(o, t *db.TableDef) []want {
 		if ix.Primary || !ix.Unique || has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Unique && sameList(x.Columns, ix.Columns) }) {
 			continue
 		}
+		if strings.HasPrefix(ix.Name, "sqlite_autoindex_") { // a UNIQUE constraint: the planner gives the index a name
+			add(fmt.Sprintf("UNIQUE (%s) is refused when rows share a value", strings.Join(ix.Columns, ", ")), "CREATE UNIQUE INDEX "+d.q("uq_"+t.Name+"_"+strings.Join(ix.Columns, "_")), "INSERT INTO "+d.q(db.CopyPrefix+t.Name))
+			continue
+		}
 		add(fmt.Sprintf("unique index %q is refused when rows share a value", ix.Name), "UNIQUE INDEX "+d.q(ix.Name), "UNIQUE INDEX "+d.q(t.Schema)+"."+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE")
 	}
 	for _, fk := range t.ForeignKeys {
@@ -205,9 +210,9 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 	return out
 }
 
-// taken: another table that stays holds an index of that name, which PostgreSQL allows once per schema.
+// taken: another table that stays holds an index of that name, which PostgreSQL and SQLite allow once per schema.
 func (d *differ) taken(self *db.TableDef, index string) bool {
-	return d.dialect == "postgres" && has(d.from, func(o db.TableDef) bool {
+	return (d.dialect == "postgres" || d.dialect == "sqlite") && has(d.from, func(o db.TableDef) bool {
 		t := d.new[tableKey(o)]
 		holds := func(x db.Index) bool { return x.Name == index }
 		return t != nil && tableKey(o) != tableKey(*self) && has(o.Indexes, holds) && has(t.Indexes, holds)
