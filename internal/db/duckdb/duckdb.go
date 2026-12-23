@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -39,6 +41,9 @@ var engine = &sqlbase.Engine{
 	Estimate:    estimate,
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
+	ReadAs:      readAs,
+	ReadAsKeeps: true,
+	Plan:        plan,
 	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
 	DDLRules: sqlbase.DDLRules{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
@@ -68,6 +73,47 @@ var engine = &sqlbase.Engine{
 			return out, nil
 		},
 	},
+}
+
+// readAs: in the tool's output a JSON null and no value are the same; as text they are not.
+func readAs(c db.Column) string {
+	if c.Type != "JSON" {
+		return ""
+	}
+	return "CAST(" + dialect.Quote(c.Name) + " AS VARCHAR)"
+}
+
+// plan writes the values of lists, structs, maps and unions as the JSON that cells show (see db.DuckDBNested).
+func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	nested := func(kv db.KeyVal) bool {
+		t, _ := kv.Val.(string)
+		return strings.HasPrefix(strings.TrimSpace(t), "[") || strings.HasPrefix(strings.TrimSpace(t), "{")
+	}
+	out := slices.Clone(changes)
+	for i := range out {
+		c := &out[i]
+		if !slices.ContainsFunc(c.Set, nested) && !slices.ContainsFunc(c.Key, nested) {
+			continue
+		}
+		cols, err := s.CachedColumns(ctx, c.ObjRef)
+		if err != nil {
+			return nil, err
+		}
+		types := db.ColumnTypes(cols)
+		for _, list := range []*[]db.KeyVal{&c.Set, &c.Key} {
+			*list = slices.Clone(*list)
+			for j, kv := range *list {
+				if t, ok := kv.Val.(string); ok {
+					if x, ok := db.DuckDBNested(types[kv.Col], t); ok {
+						(*list)[j].Val = x
+					}
+				}
+			}
+		}
+	}
+	return db.PlanSQL(dialect, out)
 }
 
 // Tool finds the duckdb command-line tool: the connection's tools.duckdb, else the PATH.
