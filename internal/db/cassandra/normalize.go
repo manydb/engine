@@ -1,14 +1,17 @@
 package cassandra
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,8 +28,9 @@ type reader struct {
 	ptrs [][]reflect.Value // per column: its destination pointers (several for a tuple)
 }
 
-func newReader(cols []gocql.ColumnInfo) *reader {
-	r := &reader{cols: cols, ptrs: make([][]reflect.Value, len(cols))}
+func newReader(cols []gocql.ColumnInfo) (r *reader, err error) {
+	defer unreadable(&err)
+	r = &reader{cols: cols, ptrs: make([][]reflect.Value, len(cols))}
 	for i, c := range cols {
 		elems := []gocql.TypeInfo{c.TypeInfo}
 		if t, ok := c.TypeInfo.(gocql.TupleTypeInfo); ok {
@@ -38,23 +42,150 @@ func newReader(cols []gocql.ColumnInfo) *reader {
 			r.dest = append(r.dest, p.Interface())
 		}
 	}
-	return r
+	return r, nil
 }
 
-// destType is the Go type a value of a CQL type is read into: the driver's own, with udtRow for user-defined types.
+// next reads one more row; false = there is none, or the error that the iterator's Close returns ended it.
+func (r *reader) next(it *gocql.Iter) (row []any, ok bool, err error) {
+	defer unreadable(&err)
+	if !it.Scan(r.dest...) {
+		return nil, false, nil
+	}
+	return r.row(), true, nil
+}
+
+// unreadable makes an error of a panic: the driver panics on types and values it has no Go form for, and one such cell must
+// not end the program.
+func unreadable(err *error) {
+	if p := recover(); p != nil {
+		*err = fmt.Errorf("the result has a value that cannot be read: %v", p)
+	}
+}
+
+// destType is the Go type a value of a CQL type is read into: the driver's own for scalars, lists and vectors, and types of
+// this package where the driver's cannot hold every value.
 func destType(ti gocql.TypeInfo) reflect.Type {
 	switch t := ti.(type) {
 	case gocql.UDTTypeInfo:
 		return reflect.TypeFor[udtRow]()
+	case gocql.TupleTypeInfo:
+		return reflect.TypeFor[tupleRow]()
+	case gocql.VectorType:
+		return reflect.SliceOf(destType(t.SubType))
 	case gocql.CollectionType:
-		if t.Type() != gocql.TypeMap {
-			return reflect.SliceOf(destType(t.Elem))
+		if t.Type() == gocql.TypeMap {
+			return reflect.TypeFor[mapRow]()
 		}
-		if k := reflect.TypeOf(t.Key.Zero()); k.Comparable() {
-			return reflect.MapOf(k, destType(t.Elem))
-		}
+		return reflect.SliceOf(destType(t.Elem))
 	}
-	return reflect.TypeOf(ti.Zero())
+	if z := reflect.TypeOf(ti.Zero()); z != nil {
+		return z
+	}
+	return reflect.TypeFor[rawValue]() // a custom type the driver does not know
+}
+
+// readValue reads one element of a map, a tuple or a user-defined type. nil = NULL.
+func readValue(ti gocql.TypeInfo, data []byte) (any, error) {
+	if data == nil {
+		return nil, nil
+	}
+	p := reflect.New(destType(ti))
+	if err := gocql.Unmarshal(ti, data, p.Interface()); err != nil {
+		return nil, err
+	}
+	return p.Elem().Interface(), nil
+}
+
+// takeBytes cuts the next length-prefixed value off data. A negative length is NULL.
+func takeBytes(data []byte) (val, rest []byte, err error) {
+	if len(data) < 4 {
+		return nil, nil, errors.New("unexpected end of the value")
+	}
+	n := int(int32(binary.BigEndian.Uint32(data)))
+	if data = data[4:]; n < 0 {
+		return nil, data, nil
+	}
+	if n > len(data) {
+		return nil, nil, errors.New("unexpected end of the value")
+	}
+	return data[:n:n], data[n:], nil
+}
+
+// mapRow reads a map as pairs: a Go map cannot have an inet, a blob, a collection, a tuple or a user type as its key.
+type mapRow []mapEntry
+
+type mapEntry struct{ key, val any }
+
+func (m *mapRow) UnmarshalCQL(ti gocql.TypeInfo, data []byte) error {
+	*m = nil
+	t, ok := ti.(gocql.CollectionType)
+	if !ok {
+		return fmt.Errorf("cannot read %s as a map", typeName(ti))
+	}
+	if data == nil {
+		return nil
+	}
+	if len(data) < 4 {
+		return errors.New("unexpected end of the value")
+	}
+	n := int(int32(binary.BigEndian.Uint32(data)))
+	data = data[4:]
+	*m = mapRow{}
+	for range n {
+		var e mapEntry
+		for _, part := range []struct {
+			ti  gocql.TypeInfo
+			dst *any
+		}{{t.Key, &e.key}, {t.Elem, &e.val}} {
+			var b []byte
+			var err error
+			if b, data, err = takeBytes(data); err != nil {
+				return err
+			}
+			if *part.dst, err = readValue(part.ti, b); err != nil {
+				return err
+			}
+		}
+		*m = append(*m, e)
+	}
+	return nil
+}
+
+// tupleRow reads a tuple inside another value. The driver's own form panics on a NULL element.
+type tupleRow []any
+
+func (u *tupleRow) UnmarshalCQL(ti gocql.TypeInfo, data []byte) error {
+	*u = nil
+	t, ok := ti.(gocql.TupleTypeInfo)
+	if !ok {
+		return fmt.Errorf("cannot read %s as a tuple", typeName(ti))
+	}
+	if data == nil {
+		return nil
+	}
+	*u = make(tupleRow, len(t.Elems))
+	for i := range t.Elems {
+		if len(data) == 0 { // written before the tuple type got this element
+			return nil
+		}
+		b, rest, err := takeBytes(data)
+		if err != nil {
+			return err
+		}
+		if (*u)[i], err = readValue(t.Elems[i], b); err != nil {
+			return err
+		}
+		data = rest
+	}
+	return nil
+}
+
+// rawValue is a value of a type the driver has no form for, shown as the bytes the server sent.
+type rawValue []byte
+
+func (r *rawValue) UnmarshalCQL(_ gocql.TypeInfo, data []byte) error {
+	*r = slices.Clone(data)
+	return nil
 }
 
 // udtRow reads a user-defined type. The driver's map holds 0 or "" for a NULL field, and an edit of another field would
@@ -65,16 +196,9 @@ func (u *udtRow) UnmarshalUDT(name string, ti gocql.TypeInfo, data []byte) error
 	if *u == nil {
 		*u = udtRow{}
 	}
-	if data == nil {
-		(*u)[name] = nil
-		return nil
-	}
-	p := reflect.New(destType(ti))
-	if err := gocql.Unmarshal(ti, data, p.Interface()); err != nil {
-		return err
-	}
-	(*u)[name] = p.Elem().Interface()
-	return nil
+	v, err := readValue(ti, data)
+	(*u)[name] = v
+	return err
 }
 
 // row converts the last scanned row.
@@ -109,6 +233,8 @@ func normalize(ti gocql.TypeInfo, v any) any {
 		return jsonText(ti, v)
 	}
 	switch x := v.(type) {
+	case rawValue:
+		return []byte(x)
 	case int:
 		return int64(x)
 	case int8:
@@ -183,11 +309,13 @@ func durationText(d gocql.Duration) string {
 	return b.String()
 }
 
-func jsonText(ti gocql.TypeInfo, v any) string {
+func jsonText(ti gocql.TypeInfo, v any) string { return encodeJSON(jsonValue(ti, v)) }
+
+func encodeJSON(v any) string {
 	var b strings.Builder
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false) // a<b, not a\u003cb
-	if err := enc.Encode(jsonValue(ti, v)); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return fmt.Sprint(v)
 	}
 	return strings.TrimSuffix(b.String(), "\n")
@@ -196,13 +324,16 @@ func jsonText(ti gocql.TypeInfo, v any) string {
 // jsonValue builds the JSON-ready form of v following its CQL type, so dates, decimals and uuids inside a collection read
 // the way the server's own toJson() writes them.
 func jsonValue(ti gocql.TypeInfo, v any) any {
+	if v == nil {
+		return nil
+	}
 	rv := reflect.ValueOf(v)
 	switch t := ti.(type) {
 	case gocql.CollectionType:
-		if rv.Kind() == reflect.Map {
-			m := make(map[string]any, rv.Len())
-			for it := rv.MapRange(); it.Next(); {
-				m[fmt.Sprint(jsonValue(t.Key, it.Key().Interface()))] = jsonValue(t.Elem, it.Value().Interface())
+		if pairs, ok := v.(mapRow); ok {
+			m := make(map[string]any, len(pairs))
+			for _, e := range pairs {
+				m[jsonKey(t.Key, e.key)] = jsonValue(t.Elem, e.val)
 			}
 			return m
 		}
@@ -235,9 +366,6 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 		}
 		return m
 	}
-	if v == nil {
-		return nil
-	}
 	switch x := normalize(ti, v).(type) {
 	case []byte:
 		return "0x" + hex.EncodeToString(x)
@@ -250,6 +378,16 @@ func jsonValue(ti gocql.TypeInfo, v any) any {
 		return x
 	default:
 		return x
+	}
+}
+
+// jsonKey is a map's key as the server's JSON has it: the text of a scalar, the JSON of anything else.
+func jsonKey(ti gocql.TypeInfo, v any) string {
+	switch k := jsonValue(ti, v).(type) {
+	case []any, map[string]any:
+		return encodeJSON(k)
+	default:
+		return fmt.Sprint(k)
 	}
 }
 

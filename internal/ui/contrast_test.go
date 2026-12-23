@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 
@@ -90,6 +91,58 @@ func TestThemeColoursOnThePage(t *testing.T) {
 			}
 		}
 	}
+}
+
+// with16 makes the terminal one of 16 colours for the rest of the test.
+func with16(t *testing.T) {
+	t.Setenv("MANYDB_COLORS", "16")
+	drawnColours = colorprofile.ANSI
+	t.Cleanup(func() { drawnColours = colorprofile.TrueColor })
+}
+
+func TestSixteenColours(t *testing.T) {
+	with16(t)
+	for _, name := range builtinThemes() {
+		th := NewTheme(config.Theme{Name: name})
+		for state, st := range states(th) {
+			if c := pairOf(th, st); c < minContrast {
+				t.Errorf("%s: %s has a contrast of %.2f", name, state, c)
+			}
+		}
+		seen := map[string]string{}
+		for state, st := range map[string]lipgloss.Style{"current row": th.CurRow, "selected": th.SelRow, "cursor": th.SelCell, "edited": th.Modified, "new": th.New, "deleted": th.Deleted} {
+			bg := hexOf(drawnAs(st.GetBackground()))
+			if seen[bg] != "" {
+				t.Errorf("%s: %s and %s have one background", name, state, seen[bg])
+			}
+			seen[bg] = state
+			if st.GetForeground() == (lipgloss.NoColor{}) {
+				t.Errorf("%s: %s leaves the text to the terminal's own colour", name, state)
+			}
+		}
+	}
+	th := NewTheme(config.Theme{Name: "dark", Colors: map[string]string{"selection": "2", "new_row": "#ff00ff", "sel_cell": "1"}})
+	if th.pal["selection"] != "2" || th.pal["new_row"] != "13" && th.pal["new_row"] != "5" || th.pal["cell_selection"] != "1" {
+		t.Errorf("the user's own colours must stay: %s %s %s", th.pal["selection"], th.pal["new_row"], th.pal["cell_selection"])
+	}
+}
+
+// What a commit will change is marked with 16 colours as it is without any.
+func TestRowMarksWithSixteenColours(t *testing.T) {
+	with16(t)
+	h := newHarness(t, nil)
+	h.a.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI})
+	h.connect()
+	h.openCustomers()
+	h.press("l", "e")
+	h.typeText("a")
+	h.press("enter", "down", "down")
+	h.prefix("delete")
+	h.want("1*│")
+	h.want("3-│")
+	h.press("up", "up")
+	h.prefix("i")
+	h.want("+│")
 }
 
 // Two states with one background cannot be told apart, also where the terminal has 256 colours.

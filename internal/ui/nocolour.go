@@ -1,5 +1,5 @@
 // nocolour.go: A terminal without colours (NO_COLOR, TERM=dumb): what a colour says elsewhere is said by reverse
-// video, underline and marks.
+// video, underline and marks. With 16 colours the marks and the underline help the few colours there are.
 
 package ui
 
@@ -32,20 +32,28 @@ func (a *App) colourProfile(p colorprofile.Profile) {
 	}
 }
 
-// withoutColours is t for a terminal that draws no colours, t itself for every other one.
+// fewColours: the terminal draws 16 colours or none, so a row's state is not left to its background alone.
+func fewColours() bool {
+	return noColours || drawnColours == colorprofile.ANSI || limitedColors()
+}
+
+// withoutColours is t for a terminal that draws no colours, t itself (but for the underline of an edited cell) for every other one.
 func withoutColours(t Theme) Theme {
 	if noColours {
 		t.SelRow, t.TabActive, t.Prefix = t.SelRow.Reverse(true), t.TabActive.Reverse(true), t.Prefix.Reverse(true)
 		t.SelCell = t.SelCell.Reverse(true) // bold, which tells the cursor from the selection around it
-		t.Modified, t.SelBlur = t.Modified.Underline(true), t.SelRow.Faint(true)
+		t.SelBlur = t.SelRow.Faint(true)
+	}
+	if fewColours() {
+		t.Modified = t.Modified.Underline(true)
 	}
 	return t
 }
 
-// rowMark is the cell between a row's number and its values: without colours it says what happens to the row.
+// rowMark is the cell between a row's number and its values: without colours, or with 16, it says what happens to the row.
 func rowMark(r *gridRow) string {
 	switch {
-	case !noColours:
+	case !fewColours():
 	case r.State == rowNew:
 		return "+"
 	case r.State == rowDeleted:
