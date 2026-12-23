@@ -615,6 +615,10 @@ func jsonValue(v any) any {
 			return nil
 		}
 		return db.FormatValue(x)
+	case time.Time:
+		if y := x.Year(); y < 0 || y > 9999 { // a BC date fails the whole answer
+			return db.FormatValue(x)
+		}
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return db.FormatValue(x)
