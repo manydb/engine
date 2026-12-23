@@ -747,6 +747,9 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 				return err
 			}
 			p.Elapsed, p.Ends = time.Duration(secs*float64(time.Second)), strings.HasPrefix(p.State, idleInTx)
+			if p.Ends {
+				p.Idle, p.Note = true, db.EndsNote
+			}
 			out = append(out, p)
 			return nil
 		})
