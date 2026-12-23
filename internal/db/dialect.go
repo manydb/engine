@@ -40,6 +40,9 @@ type Dialect struct {
 	BareAlias bool
 	// Cond renders a whole filter itself, for engines whose conditions are not SQL's (InfluxQL).
 	Cond func(col string, f Filter) (string, error)
+	// padded are the columns that blanks fill up to their length, where a bound text is compared with those blanks: the
+	// type a value is cast to, by column name (Oracle CHAR and NCHAR, see WithColumns).
+	padded map[string]string
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

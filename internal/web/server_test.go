@@ -69,6 +69,9 @@ func (f *fakeSess) Columns(_ context.Context, ref db.ObjRef) ([]db.Column, error
 	if ref.Name == "bits" {
 		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "flags", Type: "bit(8)"}}, nil
 	}
+	if ref.Name == "chars" {
+		return []db.Column{{Name: "id", Type: "NUMBER", PK: true}, {Name: "c", Type: "CHAR(5)"}, {Name: "v", Type: "VARCHAR2(5)"}}, nil
+	}
 	return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "name", Type: "text", Nullable: true}}, nil
 }
 func (f *fakeSess) Indexes(context.Context, db.ObjRef) ([]db.Index, error) { return nil, nil }

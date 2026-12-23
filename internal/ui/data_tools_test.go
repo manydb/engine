@@ -208,3 +208,28 @@ func TestBulkUpdateTypesValues(t *testing.T) {
 		t.Fatalf("applied %+v", h.fake.applied)
 	}
 }
+
+// A bulk update and the shown WHERE match the rows the grid shows: the blanks of an Oracle CHAR do not count in either.
+func TestBulkUpdateOfOracleChar(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	tab.ws.caps.Dialect = "oracle"
+	tab.cols = []db.Column{{Name: "id", Type: "NUMBER", PK: true}, {Name: "name", Type: "CHAR(5)"}, {Name: "email", Type: "VARCHAR2(5)"}}
+	for col, want := range map[string]string{"name": `"name" <> CAST('ab' AS CHAR(2000))`, "email": `"email" <> 'ab'`} {
+		tab.filters = db.FilterSet{Filters: []db.Filter{{Column: col, Op: "<>", Value: "ab", Enabled: true}}}
+		tab.markApplied()
+		h.pump(tab.showFilterSQL())
+		if d := h.a.overlays[len(h.a.overlays)-1].(*textViewDlg); d.lines[0] != "WHERE "+want {
+			t.Errorf("filter SQL %q, want %s", d.lines, want)
+		}
+		h.press("esc")
+		h.run("bulk_update")
+		setField(t, h, "set", "email=x")
+		h.press("enter", "a")
+		if n := len(h.fake.applied); n == 0 || !strings.HasSuffix(h.fake.applied[n-1][0].Display, "WHERE "+want) {
+			t.Errorf("applied %+v, want %s", h.fake.applied, want)
+		}
+	}
+}

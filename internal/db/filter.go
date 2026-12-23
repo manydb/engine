@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 const (
@@ -86,6 +87,37 @@ func (d Dialect) likeEscape(s string) string {
 		return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`, `[`, `\[`).Replace(s)
 	}
 	return likeEscape(s)
+}
+
+// WithColumns tells the filters about the types of the columns they name. Only Oracle needs it: a CHAR(5) that holds
+// ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two CHARs are compared
+// without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
+func (d Dialect) WithColumns(cols []Column) Dialect {
+	if d.Name != "oracle" {
+		return d
+	}
+	d.padded = map[string]string{}
+	for _, c := range cols {
+		switch typ, _, _ := strings.Cut(strings.ToUpper(c.Type), "("); strings.TrimSpace(typ) {
+		case "CHAR":
+			d.padded[c.Name] = "CHAR(2000)" // the longest there is
+		case "NCHAR":
+			d.padded[c.Name] = "NCHAR(1000)"
+		}
+	}
+	return d
+}
+
+// asPadded makes next cast text to the type of a padded column. A text longer than any CHAR equals none, and the cast
+// would cut it to one that does.
+func asPadded(typ string, next func(any) string) func(any) string {
+	return func(v any) string {
+		s, ok := v.(string)
+		if !ok || typ == "CHAR(2000)" && len(s) > 2000 || typ == "NCHAR(1000)" && len(utf16.Encode([]rune(s))) > 1000 {
+			return next(v)
+		}
+		return "CAST(" + next(v) + " AS " + typ + ")"
+	}
 }
 
 // SplitList splits an IN list on commas outside quotes; a doubled quote inside quotes is one literal quote.
@@ -175,10 +207,17 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			parts = append(parts, "("+strings.Join(ors, anyJoin(f.Op))+")")
 			continue
 		}
-		cond := func(col string) (string, error) { return oneCondition(d, col, f, next) }
-		if isLikeOp(f.Op) && d.LikeCast && f.Column != AnyColumn {
-			quoted := d.Quote(f.Column)
-			cond = func(string) (string, error) { return oneCondition(d, d.CastText(quoted), f, next) }
+		cond := func(name, col string) (string, error) {
+			next := next
+			if typ := d.padded[name]; typ != "" {
+				switch {
+				case ComparesValues(f.Op):
+					next = asPadded(typ, next)
+				case f.Op == "Has suffix" && f.Value != "" && !strings.HasSuffix(f.Value, " "): // the value ends before its blanks; typed blanks are looked for as stored
+					col = "RTRIM(" + col + ")"
+				}
+			}
+			return oneCondition(d, col, f, next)
 		}
 		if f.Column == AnyColumn {
 			if len(cols) == 0 {
@@ -187,10 +226,10 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			var ors []string
 			for _, c := range cols {
 				col := d.Quote(c)
-				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
+				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
 					col = d.CastText(col)
 				}
-				s, err := cond(col)
+				s, err := cond(c, col)
 				if err != nil {
 					return "", nil, err
 				}
@@ -202,7 +241,11 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			parts = append(parts, "("+strings.Join(ors, anyJoin(f.Op))+")")
 			continue
 		}
-		s, err := cond(d.Quote(f.Column))
+		col := d.Quote(f.Column)
+		if isLikeOp(f.Op) && d.LikeCast {
+			col = d.CastText(col)
+		}
+		s, err := cond(f.Column, col)
 		if err != nil {
 			return "", nil, err
 		}
