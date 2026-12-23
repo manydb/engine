@@ -400,6 +400,9 @@ func (g *gen) condition(f Filter) (string, error) {
 			if g.d.Name == "athena" { // it converts no text: a date is only compared with DATE '...'
 				return db.AthenaLiteral(col.Type, s)
 			}
+			if g.d.Name == "sqlite" && boolean.MatchString(col.Type) { // the filter already has true and false as numbers too
+				return g.d.Literal(s)
+			}
 			return g.d.Literal(typed(s, col.Type))
 		}
 		return g.d.Literal(args[n-1])
