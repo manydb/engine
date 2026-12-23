@@ -21,18 +21,6 @@ type colInfo struct {
 	indexed bool
 }
 
-func splitList(v string) []string {
-	var out []string
-	for _, p := range strings.Split(v, ",") {
-		p = strings.TrimSpace(p)
-		if len(p) >= 2 && (p[0] == '\'' || p[0] == '"') && p[len(p)-1] == p[0] {
-			p = p[1 : len(p)-1]
-		}
-		out = append(out, p)
-	}
-	return out
-}
-
 // likeRegex converts an SQL LIKE pattern to an anchored regex.
 func likeRegex(p string) string {
 	var b strings.Builder
@@ -61,6 +49,10 @@ func loose(s, typ string) any {
 		return v
 	}
 	switch typ {
+	case "int32", "int64": // 2.5 or 3000000000 is a number to compare with, though the field cannot hold it
+		if n := number(s); n != nil {
+			return n
+		}
 	case "object", "timestamp", "other": // shown as JSON
 		if v, ok := parseJSONValue(s); ok {
 			return v
@@ -69,19 +61,41 @@ func loose(s, typ string) any {
 	return s
 }
 
-// candidates lists the values a filter string may mean: fields of mixed type match a number or the text.
-func candidates(s, typ string) bson.A {
-	if typ == "mixed" {
-		if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
-			return bson.A{n, s}
-		} else if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
-			return bson.A{f, s}
-		}
+// number is s as an int64 or a float64, nil when it is neither.
+func number(s string) any {
+	s = strings.TrimSpace(s)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
 	}
-	if typ == "array" { // an element ('123' in ["123"], 5 in [5]) or the whole array as JSON
-		if v, ok := parseJSONValue(s); ok {
-			return bson.A{v, s}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f
+	}
+	return nil
+}
+
+// candidates lists the values a filter string may mean. The first is the one that < and > compare with. A field of mixed or
+// unknown type, and an element of an array, match every value the grid shows as that text.
+func candidates(s, typ string) bson.A {
+	switch typ {
+	case "binData": // of any subtype: the grid does not show it
+		if v, ok, err := coerceTyped(s, typ); ok && err == nil {
+			return idCandidates(v.(bson.Binary).Data)
 		}
+	case "mixed", "array", "null", "":
+		var out bson.A
+		if v, ok := parseJSONValue(s); ok && v != nil && typ == "array" { // an element (5 in [5]) or the whole array as JSON
+			if _, isArray := v.(bson.A); isArray || canBeID(v) {
+				out = append(out, v)
+			}
+		} else if n := number(s); n != nil && typ != "array" {
+			out = append(out, n)
+		}
+		for _, t := range []string{"date", "bool", "objectId", "uuid", "decimal"} {
+			if v, _, err := coerceTyped(s, t); err == nil && (t != "bool" || len(s) > 3) && (t != "decimal" || len(out) > 0 && strings.Contains(s, ".")) {
+				out = append(out, v)
+			}
+		}
+		return append(out, s)
 	}
 	return bson.A{loose(s, typ)}
 }
@@ -122,7 +136,7 @@ func oddCondition(col string, f db.Filter, typ string) (_ bson.D, ok bool, _ err
 		return set, true, nil
 	case "IN", "NOT IN":
 		var items bson.A
-		for _, it := range splitList(f.Value) {
+		for _, it := range db.SplitList(f.Value) {
 			items = append(items, candidates(it, typ)...)
 		}
 		if f.Op == "IN" {
@@ -152,7 +166,7 @@ func textCond(col, typ, pattern, options string) bson.D {
 	field := fieldExpr(col)
 	var text bson.D
 	switch typ {
-	case "int32", "int64", "double", "decimal", "bool", "objectId", "mixed":
+	case "int32", "int64", "double", "decimal", "bool", "objectId", "mixed", "null", "":
 		text = bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "string"}, {Key: "onError", Value: ""}, {Key: "onNull", Value: ""}}}}
 	case "date": // as the grid prints it
 		text = bson.D{{Key: "$dateToString", Value: bson.D{{Key: "date", Value: bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "date"}, {Key: "onError", Value: nil}}}}},
@@ -166,7 +180,7 @@ func textCond(col, typ, pattern, options string) bson.D {
 	// an empty text (no value, or one without a text form) matches nothing
 	expr := bson.D{{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$ne", Value: bson.A{text, ""}}},
 		bson.D{{Key: "$regexMatch", Value: bson.D{{Key: "input", Value: text}, {Key: "regex", Value: bson.D{{Key: "$literal", Value: pattern}}}, {Key: "options", Value: options}}}}}}}}}
-	if typ == "mixed" && !oddName(col) { // the regex also looks into arrays
+	if (typ == "mixed" || typ == "null" || typ == "") && !oddName(col) { // the regex also looks into arrays
 		return bson.D{{Key: "$or", Value: bson.A{re, expr}}}
 	}
 	return expr
@@ -200,13 +214,20 @@ func condition(col string, f db.Filter, typ string) (bson.D, error) {
 		return op("$lte", candidates(f.Value, typ)[0]), nil
 	case ">=":
 		return op("$gte", candidates(f.Value, typ)[0]), nil
-	case "IS NULL":
-		return one(nil), nil
-	case "IS NOT NULL":
-		return op("$ne", nil), nil
+	case "IS NULL", "IS NOT NULL":
+		null, set := one(nil), op("$ne", nil)
+		switch typ {
+		case "array", "mixed", "null", "": // null also finds the arrays that hold one
+			array := op("$type", "array")
+			null, set = bson.D{{Key: "$and", Value: bson.A{null, bson.D{{Key: "$nor", Value: bson.A{array}}}}}}, bson.D{{Key: "$or", Value: bson.A{set, array}}}
+		}
+		if f.Op == "IS NULL" {
+			return null, nil
+		}
+		return set, nil
 	case "IN", "NOT IN":
 		var items bson.A
-		for _, it := range splitList(f.Value) {
+		for _, it := range db.SplitList(f.Value) {
 			items = append(items, candidates(it, typ)...)
 		}
 		if f.Op == "IN" {

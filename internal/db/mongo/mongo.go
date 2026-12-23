@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"regexp"
@@ -531,9 +532,56 @@ func serverJS(v any) bool {
 	return false
 }
 
+// learn adds the types of the filtered fields that the sample does not know, because they first have a value in a later
+// document: without its type a filter value is only a guess.
+func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.FilterSet) (*colInfo, error) {
+	for _, f := range fs.Active() {
+		if t := ci.types[f.Column]; f.Column == db.AnyColumn || f.Column == db.RawColumn || t != "" && t != "null" {
+			continue
+		}
+		set, err := condition(f.Column, db.Filter{Op: "IS NOT NULL"}, "")
+		if err != nil {
+			return nil, err
+		}
+		cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, set, options.Find().SetLimit(100))
+		if err != nil {
+			return nil, fmt.Errorf("sample %s: %w", coll, err)
+		}
+		var docs []bson.D
+		if err := cur.All(ctx, &docs); err != nil {
+			return nil, fmt.Errorf("sample %s: %w", coll, err)
+		}
+		typ := ""
+		for _, d := range docs {
+			if v, ok := field(d, f.Column); ok {
+				if t := typeName(v); typ == "" {
+					typ = t
+				} else if t != typ {
+					typ = "mixed"
+				}
+			}
+		}
+		if typ == "" {
+			continue
+		}
+		s.mu.Lock()
+		next := &colInfo{names: ci.names, types: maps.Clone(ci.types), indexes: ci.indexes, indexed: ci.indexed} // a copy: others read the map
+		next.types[f.Column] = typ
+		if key := s.cur + "." + coll; s.cache[key] == ci {
+			s.cache[key] = next
+		}
+		s.mu.Unlock()
+		ci = next
+	}
+	return ci, nil
+}
+
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	ci, err := s.info4(ctx, q.Name)
 	if err != nil {
+		return nil, err
+	}
+	if ci, err = s.learn(ctx, q.Name, ci, q.Filters); err != nil {
 		return nil, err
 	}
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
@@ -543,6 +591,13 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	opts := options.Find().SetSkip(int64(q.Offset))
 	if q.Limit > 0 {
 		opts.SetLimit(int64(q.Limit))
+	}
+	if slices.ContainsFunc(q.Sort, func(so db.Sort) bool { return oddName(so.Column) }) {
+		docs, err := s.sortedByOddName(ctx, q, filter)
+		if err != nil {
+			return nil, fmt.Errorf("find %s: %w", q.Name, err)
+		}
+		return project(render(docs, ci.names, ci.types), q.Columns), nil
 	}
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
@@ -569,6 +624,30 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// sortedByOddName reads a page sorted by a field whose name a plain sort would read as a path (see oddName), through a
+// computed copy of it.
+func (s *session) sortedByOddName(ctx context.Context, q db.RowQuery, filter bson.D) (docs []bson.D, err error) {
+	keys, order := bson.D{}, bson.D{}
+	for i, so := range q.Sort {
+		k, dir := fmt.Sprintf("k%d", i), int32(1)
+		if so.Desc {
+			dir = -1
+		}
+		keys, order = append(keys, bson.E{Key: k, Value: fieldExpr(so.Column)}), append(order, bson.E{Key: k, Value: dir})
+	}
+	pipe := bson.A{bson.D{{Key: "$match", Value: filter}}, bson.D{{Key: "$replaceWith", Value: append(keys, bson.E{Key: "doc", Value: "$$ROOT"})}},
+		bson.D{{Key: "$sort", Value: append(order, bson.E{Key: "doc._id", Value: int32(1)})}}, bson.D{{Key: "$skip", Value: int64(q.Offset)}}}
+	if q.Limit > 0 {
+		pipe = append(pipe, bson.D{{Key: "$limit", Value: int64(q.Limit)}})
+	}
+	pipe = append(pipe, bson.D{{Key: "$replaceWith", Value: "$doc"}})
+	cur, err := s.client.Database(s.CurrentDatabase()).Collection(q.Name).Aggregate(ctx, pipe, options.Aggregate().SetAllowDiskUse(true))
+	if err == nil {
+		err = cur.All(ctx, &docs)
+	}
+	return docs, err
 }
 
 // indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
@@ -640,6 +719,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 	}
 	ci, err := s.info4(ctx, q.Name)
 	if err != nil {
+		return db.Count{}, err
+	}
+	if ci, err = s.learn(ctx, q.Name, ci, q.Filters); err != nil {
 		return db.Count{}, err
 	}
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
