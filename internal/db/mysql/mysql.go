@@ -401,10 +401,17 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	out := slices.Clone(changes)
 	for i := range out {
 		c := &out[i]
+		if slices.ContainsFunc(c.Key, func(kv db.KeyVal) bool { _, ok := kv.Val.(float64); return ok }) {
+			reals, err := s.colsOfType(ctx, c.ObjRef, "float")
+			if err != nil {
+				return nil, err
+			}
+			c.Key = sqlbase.RealKeys(c.Key, func(col string) bool { return reals[col] != "" })
+		}
 		if !slices.ContainsFunc(c.Set, func(kv db.KeyVal) bool { _, ok := kv.Val.(string); return ok }) {
 			continue
 		}
-		bits, err := s.bitCols(ctx, c.ObjRef)
+		bits, err := s.colsOfType(ctx, c.ObjRef, "bit")
 		if err != nil {
 			return nil, err
 		}
@@ -415,15 +422,15 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return db.PlanSQL(db.MySQL, out)
 }
 
-// bitCols maps the BIT columns of a table to their type (cached with the filter columns, so DDL clears it).
-func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string, error) {
-	key := "bit\x00" + ref.Schema + "." + ref.Name
+// colsOfType maps the columns of a table that have the type typ to it (cached with the filter columns, so DDL clears it).
+func (s *session) colsOfType(ctx context.Context, ref db.ObjRef, typ string) (map[string]string, error) {
+	key := typ + "\x00" + ref.Schema + "." + ref.Name
 	s.mu.RLock()
 	names, ok := s.cols[key]
 	pool := s.pool
 	s.mu.RUnlock()
 	if !ok && pool != nil {
-		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'", s.schemaOf(ref), ref.Name)
+		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = ?", s.schemaOf(ref), ref.Name, typ)
 		if err != nil {
 			return nil, fmt.Errorf("column types: %w", err)
 		}
@@ -445,7 +452,7 @@ func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string
 	}
 	out := map[string]string{}
 	for _, n := range names {
-		out[n] = "bit"
+		out[n] = typ
 	}
 	return out, nil
 }
@@ -784,7 +791,7 @@ func normalize(v any, typ string) any {
 	case uint:
 		return uint64(x)
 	case float32:
-		return float64(x)
+		return sqlbase.Short(x)
 	}
 	return v
 }
