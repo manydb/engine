@@ -232,3 +232,19 @@ func TestPinnedUseMovesOnlyItsTab(t *testing.T) {
 		t.Fatalf("the list does not say where it ran:\n%s", row)
 	}
 }
+
+// Rows prepared for a table are not offered once the workspace is on another database: the name is another table's there.
+func TestFakeRowsStayWithTheirDatabase(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	h.pump(w.fakeRows())
+	f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+	h.press("esc")
+	prepared := f.onSubmit(map[string]string{"table": f.fields[0].Value, "n": "2", "seed": "1"}) // the columns are being read
+	h.typeSQL("USE other")
+	h.pump(prepared)
+	if len(h.a.overlays) != 0 {
+		t.Errorf("offered on %s:\n%s", w.shown, h.screen())
+	}
+}

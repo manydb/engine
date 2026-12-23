@@ -63,17 +63,21 @@ type resultColsMsg struct {
 // makeEditable looks up the table behind result idx and, when its key is in the result, unlocks editing.
 func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	rv := t.res[idx]
-	if t.otherNames() {
-		return nil
-	}
 	schema, table, ok := editableTable(rv.stmt, t.ws.caps.NameDialect())
 	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" || t.ws.caps.NoEdit {
 		return nil
+	}
+	if schema == "" && rv.otherNames {
+		return nil // which table it read is not known here
 	}
 	if schema == "" { // an unqualified name resolves against the session's schema, not whatever the sidebar shows
 		schema = t.ws.sess.CurrentSchema()
 	}
 	ref, ok := db.FindTable(t.ws.sb.objs, schema, table, t.ws.caps.Dialect)
+	if !ok && rv.otherNames && rv.raw.From != nil { // the sidebar lists the schema it shows, not every one
+		ref = *rv.raw.From
+		ok = ref.Schema == schema && ref.Name == table
+	}
 	if !ok {
 		return nil
 	}
@@ -178,7 +182,7 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if rv == nil {
 		return nil, nil
 	}
-	if t.otherNames() && rv.grid.HasPending() {
+	if t.otherNames() && rv.grid.HasPending() && !db.SameTable(*rv.ref, t.pin, t.ws.sess) {
 		return nil, db.ErrOtherNames
 	}
 	if err := rv.grid.BadCell(); err != nil {

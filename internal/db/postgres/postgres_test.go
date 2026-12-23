@@ -85,7 +85,9 @@ func TestNormalize(t *testing.T) {
 		{pgtype.ByteaOID, `\x6869`, []byte("hi")},
 		{pgtype.TimestampOID, "2024-01-02 03:04:05", ts},
 		{pgtype.TimestamptzOID, "2024-01-02 03:04:05.5+05:30", "2024-01-02 03:04:05.5+05:30"}, // keeps its offset
-		{pgtype.DateOID, "2024-01-02", time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)},
+		{pgtype.DateOID, "2024-01-02", db.Day(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC))},
+		{pgtype.DateOID, "0044-03-15 BC", "0044-03-15 BC"},
+		{pgtype.TimestampOID, "2024-01-02 00:00:00", time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)},
 		{pgtype.DateOID, "infinity", "infinity"},
 	}
 	for _, c := range cases {

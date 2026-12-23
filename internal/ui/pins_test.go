@@ -96,6 +96,10 @@ func TestResultEditsOnAPinKeepToTheTable(t *testing.T) {
 	q.rc = len(q.res) - 1
 	before.grid.col = 1
 	before.grid.SetCell("x")
+	if st, err := q.Statements(); err != nil || len(st) != 1 {
+		t.Errorf("the edit names its schema, which no temporary table hides: %v %v", st, err)
+	}
+	before.ref.Schema = "" // an engine without schemas
 	if st, err := q.Statements(); err != db.ErrOtherNames {
 		t.Errorf("an edit from before: %v %v", st, err)
 	}

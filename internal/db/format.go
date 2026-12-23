@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+// dayOnly is the zone of a time that is a calendar day.
+var dayOnly = time.FixedZone("date", 0)
+
+// Day marks the value of a DATE column: FormatValue prints it without a clock. It stays a time for whatever has a type for
+// one (a Parquet column, a key, the commit log).
+func Day(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, dayOnly)
+}
+
 // FormatValue is how every grid and export prints a cell. NULL renders as "NULL".
 func FormatValue(v any) string {
 	switch x := v.(type) {
@@ -31,6 +40,9 @@ func FormatValue(v any) string {
 	case []byte:
 		return fmt.Sprintf("\\x%x", x)
 	case time.Time:
+		if x.Location() == dayOnly {
+			return x.Format(time.DateOnly)
+		}
 		if name, off := x.Zone(); off != 0 && name == "" { // the value came with an offset; a named zone is only where the driver put it
 			return x.Format("2006-01-02 15:04:05.999999999-07:00")
 		}
@@ -40,6 +52,11 @@ func FormatValue(v any) string {
 			return "true"
 		}
 		return "false"
+	case float64:
+		if a := math.Abs(x); a >= 1e-6 && a < 1e21 { // 1234567.5, not 1.2345675e+06: an amount in a REAL or DOUBLE column must be readable
+			return strconv.FormatFloat(x, 'f', -1, 64)
+		}
+		return fmt.Sprint(x)
 	default:
 		return fmt.Sprint(x)
 	}

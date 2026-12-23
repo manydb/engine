@@ -21,6 +21,7 @@ import (
 
 // fakeSession is an in-memory db.Session with one table, "customers".
 type fakeSession struct {
+	from             *db.ObjRef // what Exec says it read (db.Result.From)
 	mu               sync.Mutex
 	rows             [][]any
 	applied          [][]db.Statement
@@ -222,7 +223,7 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 		<-ctx.Done()
 		return nil, ctx.Err()
 	case strings.HasPrefix(strings.ToLower(stmt), "select * from customers"):
-		res := &db.Result{HasRows: true}
+		res := &db.Result{HasRows: true, From: f.from}
 		for _, c := range customerCols {
 			res.Columns = append(res.Columns, db.ResultColumn{Name: c.Name, Type: c.Type})
 		}

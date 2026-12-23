@@ -407,7 +407,10 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 		return nil, bad("name is required")
 	}
 	switch what := r.PathValue("what"); what {
-	case "columns":
+	case "columns": // opening or reloading a table: another client may have changed it, so the server is asked again
+		ss.mu.Lock()
+		delete(ss.colCache, ref)
+		ss.mu.Unlock()
 		return ss.columns(ctx, ref)
 	case "indexes":
 		return sess.Indexes(ctx, ref)
@@ -778,12 +781,15 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if run.pin != "" && db.MovesNames(dialect, st.Text) {
 		ss.moved(run.pin)
 	}
+	if run.pin != "" && ss.otherNames(run.pin, sess) {
+		item.Stmt = db.NameWhatWasRead(st.Text, res, ss.o.Sess.Caps())
+	}
 	item.resultJSON = toJSON(res, "", nil)
 	if cur != nil {
-		item.Cursor = ss.keepCursor(run.tab, st.Text, cur, len(res.Rows))
+		item.Cursor = ss.keepCursor(run.tab, item.Stmt, cur, len(res.Rows))
 	}
 	if editable {
-		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), st.Text, res, &item.resultJSON)
+		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), item.Stmt, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
@@ -871,7 +877,7 @@ func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db
 	ss.mu.Lock()
 	p := &plan{stmts: stmts, src: resultID}
 	if c := ss.results[resultID]; c != nil {
-		p.tab = c.tab
+		p.tab, p.ref = c.tab, c.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
@@ -904,7 +910,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
 		return nil, bad("%v", err)
 	}
-	sess, release, err := ss.saveOn(c.tab) // it may read the rows, which only the tab's transaction sees
+	sess, release, err := ss.saveOn(c.tab, c.ref) // it may read the rows, which only the tab's transaction sees
 	if err != nil {
 		return nil, err
 	}
@@ -1010,7 +1016,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
 	stmts := p.stmts
 	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
-	sess, release, err := ss.saveOn(p.tab) // before the gate: with the transaction lost there is nothing to confirm
+	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
 	}

@@ -360,6 +360,7 @@ type conn struct {
 	reused  bool   // taken from the idle list, so the server may have dropped it meanwhile
 	dirty   bool   // ran user SQL (SET, temp tables, ...): reset the session before reuse
 	pinned  bool   // lent out by Pin: holds the user's transaction, so a statement is never cancelled
+	moved   bool   // while pinned: a statement changed what table names mean, so results say which table they read
 	kept    bool   // a cursor reads from it: use does not put it back, the cursor does
 	path    string // the pool's search_path as last applied to this connection
 }

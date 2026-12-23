@@ -606,9 +606,46 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
+	if db.SwitchesDatabase("mysql", stmt) {
+		return s.useUnnamed(ctx, stmt)
+	}
 	res, err := s.query(ctx, stmt, nil, limit)
 	if err != nil {
 		return nil, err
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+// useUnnamed runs a USE that db.UseTarget cannot name, in a comment the server runs (/*!50000 USE db */). Whether it does depends on
+// its version, so it is asked where the connection is, and the session goes there.
+func (s *session) useUnnamed(ctx context.Context, stmt string) (*db.Result, error) {
+	start := time.Now()
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
+	if !s.pinned { // it stays on the other database, and the next statement of anyone would run there
+		defer discard(c)
+	}
+	if _, err := c.ExecContext(ctx, stmt); err != nil {
+		return nil, db.StatementError("mysql", stmt, fmt.Errorf("query: %w", err), answered)
+	}
+	var now sql.NullString
+	if err := c.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&now); err != nil {
+		return nil, fmt.Errorf("read the current database: %w", err)
+	}
+	res := &db.Result{Message: affectedMessage(0)}
+	if now.String != "" && now.String != s.CurrentDatabase() {
+		res.Message = "Database changed"
+		if s.pinned {
+			s.mu.Lock()
+			s.dbname, s.cols, s.versioned = now.String, map[string][]string{}, map[string]bool{}
+			s.mu.Unlock()
+		} else if err := s.UseDatabase(ctx, now.String); err != nil {
+			return nil, err
+		}
 	}
 	res.Duration = time.Since(start)
 	return res, nil
@@ -733,6 +770,9 @@ func fromBytes(b []byte, typ string) any {
 			layout = "2006-01-02"
 		}
 		if t, err := time.Parse(layout, string(b)); err == nil { // 2024-05-00, 0000-00-00 and 2024-02-31 stay text
+			if typ == "DATE" {
+				return db.Day(t)
+			}
 			return t
 		}
 	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "GEOMETRY", "VECTOR":
