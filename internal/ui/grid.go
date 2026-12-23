@@ -1006,6 +1006,8 @@ func (g *Grid) View(th Theme, focused bool) string {
 		case ri%2 == 1 && !g.NoStripes:
 			base = th.AltRow
 		}
+		// worked out once per row, not once per cell
+		null, num, boolean := th.on(base, th.Null), th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground())), th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
@@ -1029,11 +1031,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = th.on(base, th.Null)
+				st = null
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground()))
+				st = num
 			case isBool(v):
-				st = th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
+				st = boolean
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}
