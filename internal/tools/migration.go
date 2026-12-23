@@ -112,7 +112,7 @@ func (m *Migration) Text(down bool) string {
 		line("Left alone, only in the changed schema: %s.", strings.Join(m.Kept, ", "))
 	}
 	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, index details such as DESC or INCLUDE.")
+	line("check constraints, grants, comments on tables, table options, what a primary key carries with INCLUDE.")
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}

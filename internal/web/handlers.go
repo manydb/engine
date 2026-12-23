@@ -646,6 +646,8 @@ type execRun struct {
 	tab  string // the query tab that may keep cursors open, "" = none
 	pin  string
 	auto bool
+	name string     // of this run, from the page: it asks for the run's note under it
+	late *lateRun   // set by startRun
 	once db.Session // the connection of a request that names no tab, given back when the batch is over
 
 	release func() // ends the use of the pinned connection; call it when the batch is over
@@ -686,6 +688,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
 		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
 		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
+		Run         string            // the page's own name for this run: after a cancel it asks for what became of it (execLate)
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
@@ -753,6 +756,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, err
 	}
 	limit = ss.clampLimit(req.Limit)
+	run.name = req.Run
 	if run.tab = req.Tab; run.tab != "" {
 		ss.closeCursors(run.tab)
 	}
@@ -841,11 +845,11 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer run.release()
-	defer ss.startRun(r, run.tab)()
+	defer ss.startRun(r, &run)()
 	var out []execItem
 	var ran []string
 	if len(stmts) > summarizeOver {
-		it, n := ss.runSummary(r, sess, stmts, limit, run.pin)
+		it, n := ss.runSummary(r, sess, stmts, limit, run)
 		out = []execItem{it}
 		for _, st := range stmts[:n] { // only what ran decides the pin and transaction state
 			ran = append(ran, st.Text)
