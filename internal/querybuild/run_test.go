@@ -49,13 +49,13 @@ func runOn(t *testing.T, c config.Connection) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sameAsFilterBar(t, s)
 	drop := func() {
 		for _, n := range []string{"qb_bills", "qb_people", "qb_orgs"} {
 			s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0)
 		}
 	}
 	t.Cleanup(func() { drop(); s.Close() })
+	sameAsFilterBar(t, s) // after the line above: its tables go before the session does
 	drop()
 	for _, stmt := range []string{
 		"CREATE TABLE qb_orgs (region varchar(10) NOT NULL, nr int NOT NULL, title varchar(40), PRIMARY KEY (region, nr))",
