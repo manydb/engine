@@ -60,6 +60,12 @@ func TestNormalize(t *testing.T) {
 	if got := db.FormatValue(normalize(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), "DATE")); got != "2024-01-02" {
 		t.Errorf("date %v", got)
 	}
+	if got := normalize(time.Date(1, 1, 1, 12, 34, 56, 120000000, time.UTC), "TIME"); got != "12:34:56.12" {
+		t.Errorf("time: %v", got)
+	}
+	if got := normalize(float64(float32(0.1)), "REAL"); got != 0.1 {
+		t.Errorf("real: %v", got)
+	}
 	if normalize(int32(5), "INT") != int64(5) || normalize(nil, "INT") != nil {
 		t.Error("numbers widen, NULL stays")
 	}

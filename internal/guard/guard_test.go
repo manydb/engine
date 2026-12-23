@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -662,6 +663,43 @@ func TestMaskRenamedColumns(t *testing.T) {
 			if r, err := s.Exec(context.Background(), q, 0); err != nil || !reflect.DeepEqual(r.Rows[0], want) {
 				t.Errorf("%s: %s %v %v", rule, q, r, err)
 			}
+		}
+	}
+}
+
+// The SELECT of a batch is masked like one that runs alone, also under an alias (#387).
+func TestMaskInABatch(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "mssql", Editor: "sql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "e"}, {Name: "id"}}, Rows: [][]any{{"ann@x.io", int64(1)}}}}
+	s, err := Wrap(st, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Exec(ctx, "DECLARE @n int = 1; SELECT email AS e, id FROM users WHERE id = @n", 0)
+	if err != nil || r.Rows[0][0] != Masked || r.Rows[0][1] != int64(1) {
+		t.Errorf("%+v %v", r, err)
+	}
+}
+
+func TestMaskMongoOtherNames(t *testing.T) {
+	res := func() *db.Result {
+		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "_id"}, {Name: "n"}}, Rows: [][]any{{`{"e":"a@b.c","s":"paid"}`, int64(2)}},
+			Docs: []string{`{"_id":{"e":"a@b.c","s":"paid"},"n":2}`}}
+	}
+	for stmt, want := range map[string]string{
+		`db.c.aggregate([{$group: {_id: {e: "$email", s: "$s"}, n: {$sum: 1}}}])`: `[[{"e":"••••••","s":"paid"} 2]] [{"_id":{"e":"••••••","s":"paid"},"n":2}] Hidden, because made from a masked field or from what may hold one: _id.e.`,
+		`db.c.aggregate([{$group: {_id: "$email", n: {$sum: 1}}}])`:               `[[•••••• 2]] [{"_id":"••••••","n":2}] Hidden, because made from a masked field or from what may hold one: _id.`,
+		`db.c.find().map(d => d)`: `[[•••••• ••••••]] [{"_id":"••••••","n":"••••••"}] The values are not shown: this connection has masked fields, and they cannot be followed through this statement.`,
+		`db.c.find()`:             `[[{"e":"a@b.c","s":"paid"} 2]] [{"_id":{"e":"a@b.c","s":"paid"},"n":2}] `,
+	} {
+		r, err := wrap(t, &stub{caps: db.Capabilities{Dialect: "mongo"}, res: res()}, []string{"c.email"}).Exec(ctx, stmt, 5)
+		if got := fmt.Sprint(r.Rows, r.Docs, " ", r.Message); err != nil || got != want {
+			t.Errorf("%s:\n%s\nwant\n%s %v", stmt, got, want, err)
+		}
+	}
+	for stmt, want := range map[string]string{`db.c.find().forEach(d => print(d.email))`: "The statement ran.", `db.c.insertOne({email: "a@b.c"})`: "a@b.c"} {
+		r, err := wrap(t, &stub{caps: db.Capabilities{Dialect: "mongo"}, res: &db.Result{Message: "a@b.c"}}, []string{"email"}).Exec(ctx, stmt, 5)
+		if err != nil || !strings.HasPrefix(r.Message, want) {
+			t.Errorf("%s: %q %v", stmt, r.Message, err)
 		}
 	}
 }
