@@ -890,6 +890,9 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 		if searchable(c.Type) {
 			names = append(names, c.Name)
 		}
+		if c.JSONText {
+			c.Type = "longtext"
+		}
 		types = append(types, c.Name, c.Type)
 	}
 	s.mu.Lock()
