@@ -41,6 +41,7 @@ var engine = &sqlbase.Engine{
 	Triggers:    triggers,
 	ForeignKeys: foreignKeys,
 	DDL:         ddl,
+	Admin:       admin,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
 	Plan:        plan,
