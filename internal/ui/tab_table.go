@@ -87,7 +87,7 @@ type tableTab struct {
 	loaded              structureLoadedMsg
 	structSeq           int
 	structCancel        []context.CancelFunc
-	fkEdits             map[string]*db.ForeignKey
+	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
