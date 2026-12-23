@@ -719,7 +719,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			continue
 		}
 		if err := s.convertible(ctx, st.Convert); err != nil {
-			return fmt.Errorf("nothing was changed, the values of %s do not fit or could not be tried: %w: %s", st.Convert.Column, err, st.Shown())
+			return db.NothingSaved(fmt.Errorf("nothing was changed, the values of %s do not fit or could not be tried: %w: %s", st.Convert.Column, err, st.Shown()))
 		}
 	}
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent

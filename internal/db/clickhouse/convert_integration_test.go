@@ -64,8 +64,8 @@ func TestTypeChangeThatTheDataCannotFollow(t *testing.T) {
 		"type":                {func(c []db.Column) { c[2].Type = "Int32" }, "Cannot parse string 'abc' as Int32"},
 		"the second of three": {func(c []db.Column) { c[3].Type, c[2].Type = "String", "Date" }, "Date"},
 	} {
-		_, err := change(t, s, n, c.edit)
-		if err == nil || !strings.Contains(err.Error(), "nothing was changed") || !strings.Contains(err.Error(), c.want) {
+		st, err := change(t, s, n, c.edit)
+		if err == nil || db.MayBePartial(s, st, err) || !strings.Contains(err.Error(), "nothing was changed") || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 		if now := shape(t, s, n); now != was {
