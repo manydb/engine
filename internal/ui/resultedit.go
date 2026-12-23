@@ -107,13 +107,15 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 		}
 	}
 	have := map[string]bool{}
+	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
+		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
 		}
 	}
-	if nPK > 0 && len(have) == nPK { // the whole key is in the result
+	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
 		rv.ref, rv.grid.Editable = &ref, true
 	}
@@ -179,7 +181,14 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if t.otherNames() && rv.grid.HasPending() {
 		return nil, db.ErrOtherNames
 	}
-	return t.sess().Plan(rv.grid.Changes(*rv.ref))
+	if err := rv.grid.BadCell(); err != nil {
+		return nil, err
+	}
+	ch := rv.grid.Changes(*rv.ref)
+	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
+		return nil, err
+	}
+	return t.sess().Plan(ch)
 }
 
 func (t *queryTab) Commit() tea.Cmd {
@@ -214,6 +223,13 @@ func (t *queryTab) Commit() tea.Cmd {
 		t.focusResults = true
 		return tea.Batch(t.next(), t.ws.a.say("committed %d statement(s)", len(stmts)))
 	})
+}
+
+func (t *queryTab) Pending() int {
+	if rv := t.editableResult(); rv != nil {
+		return rv.grid.PendingRows()
+	}
+	return 0
 }
 
 func (t *queryTab) Discard() {

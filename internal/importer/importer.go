@@ -119,7 +119,7 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	var cr *csv.Reader
 	back := func(f []string) {}
 	if q != '"' {
-		cr = csv.NewReader(transform.NewReader(br, swapQuote{byte(q)}))
+		cr = csv.NewReader(transform.NewReader(transform.NewReader(br, swapQuote{byte(q)}), &keepCRLF{}))
 		sw := strings.NewReplacer(`"`, string(q), string(q), `"`)
 		back = func(f []string) {
 			for i := range f {
@@ -127,7 +127,7 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 			}
 		}
 	} else {
-		cr = csv.NewReader(br)
+		cr = csv.NewReader(transform.NewReader(br, &keepCRLF{}))
 	}
 	cr.Comma = delim
 	cr.FieldsPerRecord = -1
@@ -1117,6 +1117,38 @@ func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text st
 			return nil
 		}
 	}
+}
+
+// keepCRLF doubles the \r of a \r\n inside quotes. encoding/csv takes one \r away from every line end, also inside a
+// quoted field, which turned the Windows line breaks of a value into Unix ones.
+type keepCRLF struct{ quoted bool }
+
+func (t *keepCRLF) Reset() { t.quoted = false }
+func (t *keepCRLF) Transform(dst, src []byte, atEOF bool) (nDst, nSrc int, err error) {
+	for ; nSrc < len(src); nSrc++ {
+		c := src[nSrc]
+		if c == '\r' && t.quoted {
+			if nSrc+1 == len(src) && !atEOF {
+				return nDst, nSrc, transform.ErrShortSrc
+			}
+			if nSrc+1 < len(src) && src[nSrc+1] == '\n' {
+				if nDst+2 > len(dst) {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				dst[nDst] = c
+				nDst++
+			}
+		}
+		if nDst == len(dst) {
+			return nDst, nSrc, transform.ErrShortDst
+		}
+		dst[nDst] = c
+		nDst++
+		if c == '"' { // a doubled quote inside a field toggles twice
+			t.quoted = !t.quoted
+		}
+	}
+	return nDst, nSrc, nil
 }
 
 // swapQuote exchanges '"' and q so encoding/csv, which only knows '"', can read a file quoted with q.

@@ -201,6 +201,17 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	if err != nil {
 		return nil, err
 	}
+	// INTEGER PRIMARY KEY is the rowid, but not with DESC or WITHOUT ROWID: those have an index for the key
+	keyIndex, err := s.Q(ctx, "SELECT 1 FROM pragma_index_list(?) WHERE origin = 'pk'", ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
+	}
+	keys := 0
+	for _, r := range res.Rows {
+		if sqlbase.Int(r[4]) > 0 {
+			keys++
+		}
+	}
 	auto := autoincRe.MatchString(tableSQL(ctx, s, ref.Name))
 	var out []db.Column
 	for _, r := range res.Rows {
@@ -214,6 +225,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		}
 		if c.PK {
 			c.Nullable = false
+			c.RowID = keys == 1 && len(keyIndex.Rows) == 0 && strings.EqualFold(c.Type, "INTEGER")
 		}
 		switch {
 		case hidden == 2:

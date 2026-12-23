@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -326,6 +328,25 @@ func TestIntegrationExecLimitAndWrite(t *testing.T) {
 	}
 	if _, err := s.Exec(context.Background(), "SELEKT 1", 0); err == nil {
 		t.Error("syntax error expected")
+	}
+}
+
+type driverLog struct{ lines []string }
+
+func (l *driverLog) Print(v ...any) { l.lines = append(l.lines, fmt.Sprint(v...)) }
+
+// The driver logs a connection the server closed to stderr, which lands in the middle of the terminal UI's screen.
+func TestIntegrationLostConnectionLogsNothing(t *testing.T) {
+	l := &driverLog{}
+	gomysql.SetLogger(l)
+	s := open(t)
+	other := open(t)
+	id := exec(t, s, "SELECT CONNECTION_ID()").Rows[0][0]
+	exec(t, other, "KILL "+db.FormatValue(id))
+	time.Sleep(200 * time.Millisecond)
+	exec(t, s, "SELECT 1")
+	if len(l.lines) > 0 {
+		t.Errorf("the driver logged %q", l.lines)
 	}
 }
 

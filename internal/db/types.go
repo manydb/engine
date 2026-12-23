@@ -103,6 +103,7 @@ type Column struct {
 	// be what an UPDATE or DELETE matches on. See RowKey.
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
+	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
 	FK           *ForeignKey
 }
 

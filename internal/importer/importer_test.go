@@ -197,6 +197,17 @@ func TestQuote(t *testing.T) {
 	}
 }
 
+func TestCSVKeepsLineBreaksInsideValues(t *testing.T) {
+	val := strings.Repeat("one\r\ntwo\n\"three\"\rfour\r\n", 700) // longer than the readers' buffers
+	for _, q := range []rune{'"', '\''} {
+		file := "id,s\r\n1," + string(q) + strings.ReplaceAll(val, string(q), string(q)+string(q)) + string(q) + "\r\n2,x\r\n"
+		_, rows, err := Preview(strings.NewReader(file), Options{Source: "csv", Header: true, Quote: q}, 5)
+		if err != nil || len(rows) != 2 || rows[0][1] != val || rows[1][1] != "x" {
+			t.Errorf("quote %c: %d rows, %v; the value changed", q, len(rows), err)
+		}
+	}
+}
+
 func TestOnConflict(t *testing.T) {
 	run := func(dialect, mode string) (*fake, error) {
 		f := &fake{dialect: dialect}

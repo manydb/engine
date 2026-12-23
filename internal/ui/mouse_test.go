@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,28 @@ func TestM15HeaderClickSortsAndDragResizes(t *testing.T) {
 	}
 }
 
+// An earlier version saved the width of every column with the one the user dragged.
+func TestSavedWidthsOfUntouchedColumnsStayAutomatic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	ts := h.a.d.State.Table(tab.stateKey())
+	ts.ColWidths = map[string]int{}
+	for _, c := range tab.grid.Cols {
+		ts.ColWidths[c.Name] = c.Width
+	}
+	ts.ColWidths["name"] = 25
+	h.a.d.State.SetTable(tab.stateKey(), ts)
+	h.prefix("w")
+	h.openCustomers()
+	for _, c := range h.a.ws().tab().(*tableTab).grid.Cols {
+		if c.Sized != (c.Name == "name") {
+			t.Errorf("%s: width %d, chosen by the user: %v", c.Name, c.Width, c.Sized)
+		}
+	}
+}
+
 func TestM5MouseClickSelects(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -106,6 +129,23 @@ func TestM5MouseClickSelects(t *testing.T) {
 	w := h.a.ws()
 	if r, ok := w.sb.current(); !w.focusSB || !ok || r.obj.Name != "orders" {
 		t.Fatalf("sidebar selection %+v focus %v", r, w.focusSB)
+	}
+}
+
+func TestMouseClickSidebarTabs(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	for _, c := range []struct {
+		digit string
+		tab   int
+	}{{"3", 2}, {"2", 1}, {"1", 0}} {
+		l := strings.Split(h.screen(), "\n")[1]
+		x := len([]rune(l[:strings.Index(l, c.digit)]))
+		_, cmd := h.a.Update(tea.MouseClickMsg{X: x, Y: 1, Button: tea.MouseLeft})
+		h.pump(cmd)
+		if w := h.a.ws(); w.sb.tab != c.tab || !w.focusSB {
+			t.Fatalf("a click on %s shows tab %d:\n%s", c.digit, w.sb.tab, h.screen())
+		}
 	}
 }
 

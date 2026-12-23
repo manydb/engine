@@ -46,6 +46,9 @@ func (b *builder) val(v any) {
 			b.arg("")
 		}
 	case Expr:
+		if now := b.d.NowExpr; now != "" && !strings.EqualFold(now, "NOW()") && strings.EqualFold(string(x), "NOW()") { // Set value > NOW() on an engine that spells it differently
+			x = Expr(now)
+		}
 		b.raw(string(x))
 	default:
 		b.arg(v)

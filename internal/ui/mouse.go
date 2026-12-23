@@ -171,6 +171,13 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 		}
 	case "sidebar":
 		w.focusSB, w.focusConsole, w.focusDetail = true, false, false
+		if h.y == 0 { // Objects, Queries and History on the frame's top edge
+			sbW, _, _, _, _ := w.layout(w.a.w, w.a.bodyH())
+			if i := w.sb.tabAt(h.x-3, sbW-6); i >= 0 && i != w.sb.tab {
+				return w.sb.switchTab(i)
+			}
+			return nil
+		}
 		rows := w.sb.rows()
 		i := w.sb.top + (h.y - 1 - 2) // frame border, then the two header lines of the sidebar
 		if i < 0 || i >= len(rows) {
@@ -437,16 +444,19 @@ func (t *tableTab) saveWidths() {
 	ts := t.ws.a.d.State.Table(t.stateKey())
 	ts.ColWidths = map[string]int{}
 	for _, c := range t.grid.Cols {
-		ts.ColWidths[c.Name] = c.Width
+		if c.Sized {
+			ts.ColWidths[c.Name] = c.Width
+		}
 	}
 	t.ws.a.d.State.SetTable(t.stateKey(), ts)
 }
 
-// restoreWidths applies the saved widths to the columns that just arrived.
+// restoreWidths applies the saved widths to the columns that just arrived. An earlier version saved the width of every
+// column with the one that was dragged: one that is just what the column has by itself was not chosen.
 func (t *tableTab) restoreWidths() {
 	for i := range t.grid.Cols {
-		if w := t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name]; w > 0 {
-			t.grid.Cols[i].Width = clamp(w, 4, 120)
+		if w := clamp(t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name], 0, 120); w > 0 && w != t.grid.Cols[i].Width {
+			t.grid.Cols[i].Width, t.grid.Cols[i].Sized = max(w, 4), true
 		}
 	}
 }
