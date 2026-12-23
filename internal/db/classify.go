@@ -30,7 +30,7 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	var out []tok
 	n := len(s)
 	dialect, lex := cutLexer(dialect)
-	r := rulesFor(dialect)
+	r := rulesIn(dialect, lex)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	prev := tok{}    // influxql: the token before this one
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
@@ -102,7 +102,7 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 			i = tripleEnd(s, i)
 			out = append(out, tok{s: string(c)})
 		case pg && c == '\'':
-			i = pgString(s, i, escapes(lex, c, pgEscapes(s, i)))
+			i = pgString(s, i, escapes(lex, c, pgEscapesIn(lex, s, i)))
 			out = append(out, tok{s: "'"})
 		case c == '\'' || c == '"' || c == '`' && !r.tick:
 			backslash := r.backslash
@@ -289,7 +289,21 @@ func IsReadOnly(dialect, stmt string) bool {
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	return sqlReadOnly(lexer, stmt)
+	for _, l := range readings(lexer, stmt) {
+		if !sqlReadOnly(l, stmt) {
+			return false
+		}
+	}
+	return true
+}
+
+// readings are the lexers to judge a statement with when the servers behind one dialect do not read it alike: it is a
+// read only when it is one for each of them.
+func readings(lexer, stmt string) []string {
+	if dialect, _ := cutLexer(lexer); dialect == "postgres" && (strings.Contains(stmt, "b'") || strings.Contains(stmt, "\r")) {
+		return []string{lexer, lexer + "+" + LexCockroach}
+	}
+	return []string{lexer}
 }
 
 func sqlReadOnly(lexer, stmt string) bool {
@@ -310,7 +324,7 @@ func sqlReadOnly(lexer, stmt string) bool {
 		return true
 	}
 	up := upper(ts)
-	if dialect == "postgres" && bracketWrite(ts, up) {
+	if dialect == "postgres" && (bracketWrite(ts, up) || cteWrite(up)) {
 		return false
 	}
 	if dialect == "mssql" {
@@ -329,12 +343,42 @@ func sqlReadOnly(lexer, stmt string) bool {
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
-		if hasAny(up[1:], "ANALYZE", "ANALYSE") {
-			return !hasWrite(ts[1:]) // EXPLAIN ANALYZE runs the statement; EXECUTE/CALL/DO count as writes
-		}
-		return true
+		return explainReads(ts[1:])
 	}
 	return false
+}
+
+// readVerbs start the statements that EXPLAIN ANALYZE, which runs them, and a CockroachDB CTE may hold and still read.
+var readVerbs = map[string]bool{"SELECT": true, "WITH": true, "VALUES": true, "TABLE": true, "SHOW": true, "FROM": true}
+
+// explainReads judges what follows EXPLAIN. Without ANALYZE nothing runs. An option in quotes can be ANALYZE as well:
+// EXPLAIN ("analyze") DELETE FROM t deletes.
+func explainReads(ts []tok) bool {
+	up := upper(ts)
+	runs, i := hasAny(up, "ANALYZE", "ANALYSE"), 0
+options:
+	for i < len(ts) {
+		switch {
+		case up[i] == "ANALYZE" || up[i] == "ANALYSE" || up[i] == "VERBOSE":
+			i++
+		case up[i] == "FORMAT" && i+2 < len(ts) && ts[i+1].s == "=":
+			i += 3
+		case ts[i].s == "(" && i+1 < len(ts) && ts[i+1].s != "(" && !readVerbs[up[i+1]]:
+			for ; i < len(ts) && ts[i].s != ")"; i++ {
+				runs = runs || ts[i].s == "\""
+			}
+			i++
+		default:
+			break options
+		}
+	}
+	if !runs {
+		return true
+	}
+	for i < len(ts) && ts[i].s == "(" {
+		i++
+	}
+	return i < len(ts) && readVerbs[up[i]] && !hasWrite(ts)
 }
 
 var tsqlWriteWords = map[string]bool{}
@@ -384,25 +428,60 @@ func tsqlWrite(up []string) bool {
 	return false
 }
 
-// bracketWrite finds CockroachDB's statement source, FROM [stmt], holding anything but a read:
+// bracketWrite finds CockroachDB's statement source, FROM [stmt] or TABLE [stmt], holding anything but a read:
 // SELECT * FROM [DELETE FROM t RETURNING *] deletes. PostgreSQL has no such syntax, so on it this never matches
-// (a [ after FROM, JOIN or a comma is a syntax error there).
+// (a [ after one of these words, a bracket or a comma is a syntax error there, save in ARRAY[[1], [2]]).
 func bracketWrite(ts []tok, up []string) bool {
 	for i := 1; i+1 < len(ts); i++ {
-		if ts[i].s != "[" || !(up[i-1] == "FROM" || up[i-1] == "JOIN" || ts[i-1].s == ",") {
+		if ts[i].s != "[" {
 			continue
 		}
 		switch up[i+1] {
 		case "SELECT", "SHOW", "VALUES", "TABLE", "WITH":
-			if !hasWrite(ts[i+1:]) {
-				continue
+			if hasWrite(ts[i+1:]) {
+				return true
 			}
+			continue
 		case "EXPLAIN":
-			if !hasAny(up[i+1:], "ANALYZE", "ANALYSE") {
-				continue
+			if hasAny(up[i+2:], "ANALYZE", "ANALYSE") || !explainReads(ts[i+2:]) {
+				return true
+			}
+			continue
+		case "INSERT", "UPDATE", "UPSERT", "DELETE": // never an index, whatever stands before the [
+			return true
+		}
+		switch up[i-1] {
+		case "FROM", "JOIN", "TABLE", "LATERAL", "ONLY", "USING", ",", "(":
+			return true
+		}
+	}
+	return false
+}
+
+// cteWrite finds a CTE that holds anything but a read: CockroachDB takes any statement there that answers with rows,
+// so WITH a AS (RESTORE ...) SELECT 1 restores. hasWrite knows the usual verbs; this refuses the ones it does not.
+func cteWrite(up []string) bool {
+	if up[0] != "WITH" {
+		return false
+	}
+	for depth, i := 0, 1; i < len(up); i++ {
+		switch w := up[i]; {
+		case w == "(":
+			depth++
+		case w == ")":
+			depth--
+		case depth > 0:
+		case readVerbs[w] && up[i-1] == ")": // the statement itself; elsewhere it is a name, WITH show AS (...)
+			return false
+		case w == "AS":
+			j := i + 1
+			for j < len(up) && (up[j] == "NOT" || up[j] == "MATERIALIZED" || up[j] == "(") {
+				j++
+			}
+			if j < len(up) && !readVerbs[up[j]] && up[j] != "EXPLAIN" {
+				return true
 			}
 		}
-		return true
 	}
 	return false
 }
@@ -451,6 +530,15 @@ type lexRules struct {
 	cr        bool // a carriage return ends a -- comment too (PostgreSQL, SQL Server)
 	tick      bool // ` is a character of operators, not a quote (PostgreSQL)
 	triple    bool // '''...''' and """...""" strings (BigQuery)
+}
+
+// rulesIn is rulesFor under the rules of a session.
+func rulesIn(dialect, lex string) lexRules {
+	r := rulesFor(dialect)
+	if strings.Contains(lex, LexCockroach) {
+		r.cr = false
+	}
+	return r
 }
 
 func rulesFor(dialect string) lexRules {

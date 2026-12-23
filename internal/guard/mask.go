@@ -156,9 +156,58 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 	hideCols(res, cols)
 }
 
+// maskMongo masks what a MongoDB statement shows of a masked field under another name (a pipeline, distinct, a script),
+// and says so: unlike a column of a table, such a value has no name that explains it.
+func maskMongo(rules []Rule, res *db.Result, stmt string) {
+	if res == nil {
+		return
+	}
+	src := db.MongoResultSources(stmt, func(path string) bool { return hides(rules, "", "", path, false) })
+	if !src.All && len(src.Paths) == 0 {
+		return
+	}
+	if !res.HasRows {
+		if res.Message != "" && res.Message != "OK" { // what a script printed, or the text it ended with
+			res.Message = "The statement ran. Its output is not shown: this connection has masked fields, and they cannot be followed through a script."
+		}
+		return
+	}
+	at := func(path string) bool { return src.All || slices.Contains(src.Paths, path) }
+	for i, c := range res.Columns {
+		if at(c.Name) || slices.ContainsFunc(src.Paths, func(p string) bool { return strings.HasPrefix(c.Name, p+".") }) {
+			hideCols(res, []int{i})
+			continue
+		}
+		for _, r := range res.Rows {
+			if i >= len(r) {
+				continue
+			}
+			if t, ok := r[i].(string); ok && t != "" && (t[0] == '{' || t[0] == '[') {
+				r[i] = maskJSON(t, c.Name, func(path, _ string) bool { return at(path) })
+			}
+		}
+	}
+	for i, doc := range res.Docs {
+		res.Docs[i] = maskJSON(doc, "", func(path, _ string) bool { return at(path) })
+	}
+	note := "Hidden, because made from a masked field or from what may hold one: " + strings.Join(src.Paths, ", ") + "."
+	switch {
+	case src.Lost:
+		note = "The values are not shown: this connection has masked fields, and they cannot be followed through this statement."
+	case src.All:
+		note = "The values are not shown: they are made from a masked field."
+	}
+	res.Message = strings.TrimSpace(res.Message + "\n" + note)
+}
+
 // maskDoc masks matching keys of a JSON document; text that is not JSON is hidden whole when any rule could apply,
 // because its fields cannot be told apart.
 func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
+	return maskJSON(doc, "", func(_, name string) bool { return hides(rules, schema, table, name, known) })
+}
+
+// maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name.
+func maskJSON(doc, at string, hide func(path, name string) bool) string {
 	dec := json.NewDecoder(strings.NewReader(doc))
 	dec.UseNumber()
 	var v any
@@ -166,25 +215,29 @@ func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
 		return doc
 	}
 	changed := false
-	var walk func(x any) any
-	walk = func(x any) any {
+	var walk func(x any, at string) any
+	walk = func(x any, at string) any {
 		switch t := x.(type) {
 		case map[string]any:
 			for k, val := range t {
-				if val != nil && hides(rules, schema, table, k, known) {
+				path := k
+				if at != "" {
+					path = at + "." + k
+				}
+				if val != nil && hide(path, k) {
 					t[k], changed = Masked, true
 					continue
 				}
-				t[k] = walk(val)
+				t[k] = walk(val, path)
 			}
 		case []any:
 			for i := range t {
-				t[i] = walk(t[i])
+				t[i] = walk(t[i], at)
 			}
 		}
 		return x
 	}
-	v = walk(v)
+	v = walk(v, at)
 	if !changed {
 		return doc
 	}

@@ -5,6 +5,8 @@ import (
 	"flag"
 	"manydb/internal/config"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -48,6 +50,28 @@ func TestCompletionScript(t *testing.T) {
 	}
 	if _, err := completionScript("tcsh", fs); err == nil {
 		t.Fatal("unknown shell accepted")
+	}
+}
+
+// `source <(manydb -completion zsh)` in .zshrc registers the completion. It used to run it on the spot, which fails outside a completion.
+func TestZshCompletionSourced(t *testing.T) {
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("no zsh")
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.Bool("keys", false, "print [keys] and exit")
+	s, err := completionScript("zsh", fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manydb.zsh")
+	if err := os.WriteFile(file, []byte(s), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(zsh, "-f", "-c", `autoload -Uz compinit; compinit -u -D; source "$1"; print -r -- "[$_comps[manydb]]"`, "zsh", file).CombinedOutput()
+	if err != nil || string(out) != "[_manydb]\n" {
+		t.Fatalf("%q %v", out, err)
 	}
 }
 

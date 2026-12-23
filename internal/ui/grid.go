@@ -1144,19 +1144,20 @@ func (g *Grid) PasteRows(data [][]string) bool {
 	return true
 }
 
-// PasteCells writes the parsed block into existing cells starting at the cursor (clipped at the grid edge).
+// PasteCells writes the parsed block into existing cells from the top left of the selection on, or from the cursor (clipped at the grid edge).
 func (g *Grid) PasteCells(data [][]string) bool {
 	if !g.Editable || len(data) == 0 || len(g.Rows) == 0 {
 		return false
 	}
+	r0, c0, _, _ := g.selection()
 	g.snapshot()
 	for i, rec := range data {
-		r := g.row + i
+		r := r0 + i
 		if r >= len(g.Rows) || g.Rows[r].State == rowDeleted {
 			continue
 		}
 		for j, f := range rec {
-			c := g.col + j
+			c := c0 + j
 			if c >= len(g.Cols) {
 				break
 			}

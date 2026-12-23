@@ -323,6 +323,28 @@ func TestReadQueryGuards(t *testing.T) {
 	}
 }
 
+// A block or a T-SQL batch is one statement, whose first word does not tell that it drops a table (#387).
+func TestReadWriteTokenAndBlocks(t *testing.T) {
+	for _, c := range []struct {
+		dialect, sql string
+		refused      bool
+	}{
+		{"mssql", "DECLARE @n int = 1; DROP TABLE t; SELECT @n", true}, {"mssql", "IF 1 = 1 BEGIN EXEC p; END", true}, {"mssql", "SELECT 1 DROP TABLE t", true},
+		{"mysql", "IF 1 THEN DROP TABLE t; END IF", true},
+		{"mssql", "DECLARE @n int = 1; UPDATE t SET a = @n", false}, {"mysql", "IF 1 THEN DELETE FROM t; END IF", false},
+	} {
+		s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
+		s.connect = func(context.Context, config.Connection) (db.Session, func(), error) {
+			return &fakeSess{dialect: c.dialect}, func() {}, nil
+		}
+		rw := &config.MCPToken{Name: "w", Scope: "read-write"}
+		call(t, s, rw, "open_connection", map[string]any{"connection": "c"})
+		if out, bad := call(t, s, rw, "execute_query", map[string]any{"connection": "c", "sql": c.sql}); bad != c.refused {
+			t.Errorf("%s %q: refused %v, want %v (%s)", c.dialect, c.sql, bad, c.refused, out)
+		}
+	}
+}
+
 func TestDisconnectedUnderLock(t *testing.T) {
 	fs := &fakeSess{}
 	s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
