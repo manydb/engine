@@ -82,7 +82,7 @@ Every action is **prefix, then a key**. The default prefix is `Ctrl+d`; press `C
 - **Keys you can rebind.** The prefix and every prefixed action can be changed in `~/.config/manydb/config.toml`, the way tmux bindings are.
 - **Tools beyond the grid.** A SQL editor with charts and EXPLAIN, a structure editor, an ER diagram, schema and data diff, import and export (CSV, JSON, SQL, Excel, Parquet), backup and restore, a process list, metrics boards, scheduled queries with alerts, notebook reports, an AI assistant and plugins.
 - **Every Ghostty theme.** All 1,200+ of Ghostty's themes, in both UIs: set `[theme] name = "Catppuccin Mocha"`, or pick one in settings.
-- **For your agent.** `manydb --mcp` lets Claude Code, Codex, Cursor or VS Code work with your connections, and each connection's safe mode still applies. `manydb -mcp-config claude-code` prints the entry for your client.
+- **For your agent.** `manydb --mcp` lets Claude Code, Codex, Cursor or VS Code work with your connections. Safe mode is for the two UIs and does not cover it: over stdio, statements that may write are refused unless you turn `approval_for_unsafe` off, a token can be limited to reads, and a read-only connection stays read-only. `manydb -mcp-config claude-code` prints the entry for your client.
 
 The full guide is in the [docs repository](https://github.com/manydb/docs/tree/main/content/docs).
 
