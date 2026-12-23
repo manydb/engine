@@ -90,6 +90,32 @@ func TestCoerceSet(t *testing.T) {
 }
 
 // W-P1-03: on a server east of UTC the grid text of a date, edited back, must keep the same instant.
+// The document text of a result reads back as the same document: an int64 of 5 was written as 5, which is an int32.
+func TestDocumentTextKeepsTypes(t *testing.T) {
+	doc := bson.D{{Key: "l", Value: int64(5)}, {Key: "i", Value: int32(5)}, {Key: "d", Value: 5.0}, {Key: "in", Value: bson.D{{Key: "a", Value: bson.A{int64(7), int32(7), "7"}}}}, {Key: "big", Value: int64(1) << 60}}
+	var got bson.D
+	if text := render([]bson.D{doc}, nil, nil).Docs[0]; bson.UnmarshalExtJSON([]byte(text), false, &got) != nil || !reflect.DeepEqual(got, doc) {
+		t.Errorf("%s reads back as %#v", text, got)
+	}
+	if v, err := coerceSet(db.JSONValue(`{"$numberLong":"5"}`), "int32", "f"); err != nil || v != int64(5) {
+		t.Errorf("imported long = %#v, %v", v, err)
+	}
+}
+
+func TestImportedJSONValues(t *testing.T) {
+	oid, _ := bson.ObjectIDFromHex("507f1f77bcf86cd799439011")
+	for _, c := range []struct {
+		in, typ string
+		want    any
+	}{{`"123"`, "", "123"}, {`"true"`, "mixed", "true"}, {`5`, "string", int32(5)}, {`5`, "double", 5.0}, {`5`, "int64", int64(5)}, {`5.5`, "int32", 5.5},
+		{`{"$oid":"507f1f77bcf86cd799439011"}`, "", oid}, {`"507f1f77bcf86cd799439011"`, "objectId", oid}, {`"507f1f77bcf86cd799439011"`, "", "507f1f77bcf86cd799439011"},
+		{`"2020-01-02"`, "date", bson.NewDateTimeFromTime(time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC))}, {`{"b":1,"a":"2"}`, "object", bson.D{{Key: "b", Value: int32(1)}, {Key: "a", Value: "2"}}}} {
+		if got, err := coerceSet(db.JSONValue(c.in), c.typ, "f"); err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s in a %q field = %#v, %v; want %#v", c.in, c.typ, got, err, c.want)
+		}
+	}
+}
+
 func TestDateRoundTripNoShift(t *testing.T) {
 	saved := time.Local
 	time.Local = time.FixedZone("IST", 5*3600+1800)

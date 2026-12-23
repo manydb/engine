@@ -233,6 +233,15 @@ const (
 	Empty                  // empty string
 )
 
+// JSONValue is a new cell value written as one JSON value, for the document engines (see DocumentJSON): unlike the text of
+// an edited cell it says whether 5 is a number or a string, and holds what the engine's own JSON form has a spelling for,
+// such as {"$oid": "..."} or {"$ss": [...]}.
+type JSONValue string
+
+// DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
+// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
+func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
+
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string
 
