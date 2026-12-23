@@ -43,6 +43,13 @@ var identRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	name := db.MySQL.QualifiedName(ref)
 	newName := opts["new_name"]
+	names := []string{newName}
+	if op == db.OpCreateDatabase {
+		names = append(names, ref.Name)
+	}
+	if err := db.CheckNames("mysql", names...); err != nil {
+		return nil, err
+	}
 	switch op {
 	case db.OpDropObject:
 		kw, ok := kindKeyword[ref.Kind]
@@ -247,6 +254,9 @@ func fkSQL(fk db.ForeignKey) (string, error) {
 }
 
 func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	if err := db.CheckNames("mysql", db.NewNames(old, new)...); err != nil {
+		return nil, err
+	}
 	out, err := planTable(old, new)
 	if err == nil && old != nil && s.isVersioned(old.Schema, old.Name) {
 		// MariaDB refuses every ALTER of a system-versioned table unless history is kept (error 4119).

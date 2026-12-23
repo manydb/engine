@@ -534,6 +534,9 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 
 // ddlFailure names the failed statement and says that the ones before it are committed for good.
 func ddlFailure(engine string, i, n int, shown string, err error) error {
+	if i == 0 {
+		return fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err)
+	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
 		i+1, shown, err, i, n, engine)
 }

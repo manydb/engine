@@ -395,10 +395,10 @@ func (s *Server) objects(ss *session, r *http.Request) (any, error) {
 
 func refFrom(r *http.Request) db.ObjRef {
 	q := r.URL.Query()
-	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind"))}
+	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind")), Args: q.Get("args")}
 }
 
-// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|definition|trigger|script}?schema=&name=&kind=
+// object serves per-object metadata: /object/{columns|indexes|triggers|fks|ddl|definition|trigger|script}?schema=&name=&kind=&args=
 func (s *Server) object(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
@@ -966,6 +966,9 @@ func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
 	}
 	var stmts []db.Statement
 	for _, ref := range refs {
+		if a := ref.Args; a != "" && (a[0] != '(' || a[len(a)-1] != ')' || sqlFragment(ss.o.Sess.Caps().Dialect, "the arguments", a) != nil) {
+			return nil, bad("the arguments of %s must be a list in brackets", ref.Name)
+		}
 		one, err := ss.o.Sess.PlanAdmin(req.Op, ref, req.Opts)
 		if err != nil {
 			return nil, bad("%v", err)

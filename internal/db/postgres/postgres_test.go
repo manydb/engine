@@ -132,6 +132,10 @@ func TestParseTrigger(t *testing.T) {
 	if tr.Timing != "AFTER" || tr.Event != "INSERT" || tr.Statement != "FOR EACH ROW EXECUTE FUNCTION log_order()" {
 		t.Errorf("%+v", tr)
 	}
+	tr = parseTrigger("c", `CREATE CONSTRAINT TRIGGER c AFTER UPDATE OF "x ON y" ON "s ch"."t ON b" FROM other DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()`)
+	if !tr.Constraint || tr.Event != `UPDATE OF "x ON y"` || tr.Statement != "FROM other DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()" {
+		t.Errorf("constraint trigger: %+v", tr)
+	}
 	tr = parseTrigger("x", `CREATE TRIGGER "my trg" INSTEAD OF INSERT OR UPDATE OF a ON "my view" FOR EACH ROW EXECUTE FUNCTION f()`)
 	if tr.Timing != "INSTEAD OF" || tr.Event != "INSERT OR UPDATE OF a" {
 		t.Errorf("%+v", tr)

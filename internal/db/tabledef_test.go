@@ -3,6 +3,7 @@ package db
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,19 @@ func TestChangedSince(t *testing.T) {
 		if got := ChangedSince(base(), live); got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
+	}
+}
+
+func TestCheckNames(t *testing.T) {
+	long := strings.Repeat("x", 63)
+	if err := CheckNames("postgres", long, "😀"); err != nil {
+		t.Error(err)
+	}
+	if CheckNames("postgres", long+"y") == nil || CheckNames("mysql", "a 😀") == nil || CheckNames("mysql", "é ü 表") != nil {
+		t.Error("PostgreSQL cuts at 63 bytes, MySQL has no characters above U+FFFF in names")
+	}
+	old := &TableDef{Name: "t", Columns: []Column{{Name: "a"}}}
+	if got := NewNames(old, &TableDef{Name: "t", Columns: []Column{{Name: "a"}, {Name: "b"}}, Indexes: []Index{{Name: "i"}}}); !reflect.DeepEqual(got, []string{"b", "i"}) {
+		t.Errorf("%q", got)
 	}
 }

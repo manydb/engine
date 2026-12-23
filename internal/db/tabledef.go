@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -282,4 +283,40 @@ func keyOf(d *TableDef) []string {
 		}
 	}
 	return out
+}
+
+// CheckNames refuses names a server would take and store as another one without an error: PostgreSQL cuts a name after
+// 63 bytes, MySQL and MariaDB write ? for a character outside the basic plane (an emoji).
+func CheckNames(dialect string, names ...string) error {
+	for _, n := range names {
+		switch {
+		case dialect == "postgres" && len(n) > 63:
+			return fmt.Errorf("the name %q is %d bytes long: PostgreSQL keeps 63 and cuts the rest off", n, len(n))
+		case dialect == "mysql" && strings.ContainsFunc(n, func(r rune) bool { return r > 0xFFFF }):
+			return fmt.Errorf("the name %q has an emoji or another character that MySQL and MariaDB cannot keep in a name", n)
+		}
+	}
+	return nil
+}
+
+// NewNames lists the names in new that old does not have.
+func NewNames(old, new *TableDef) []string {
+	names := func(d *TableDef) []string {
+		if d == nil {
+			return nil
+		}
+		out := []string{d.Name}
+		for _, c := range d.Columns {
+			out = append(out, c.Name)
+		}
+		for _, x := range d.Indexes {
+			out = append(out, x.Name)
+		}
+		for _, f := range d.ForeignKeys {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	had := names(old)
+	return slices.DeleteFunc(names(new), func(n string) bool { return slices.Contains(had, n) })
 }

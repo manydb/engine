@@ -83,6 +83,7 @@ type ObjRef struct {
 	Schema string
 	Name   string
 	Kind   Kind
+	Args   string `json:",omitempty"` // PostgreSQL functions and procedures: "(a integer)", which tells overloads apart; empty: not said
 }
 
 type Object struct {
@@ -134,6 +135,10 @@ type Trigger struct {
 	Timing    string // BEFORE | AFTER | INSTEAD OF
 	Event     string // INSERT | UPDATE | DELETE...
 	Statement string
+
+	OrigName   string `json:",omitempty"` // the name before an edit, when the editor changed it
+	Constraint bool   `json:",omitempty"` // PostgreSQL: CREATE CONSTRAINT TRIGGER
+	State      string `json:",omitempty"` // PostgreSQL: DISABLE | ENABLE REPLICA | ENABLE ALWAYS, empty for a trigger that is on
 }
 
 // TableDef is the editable structure of a table.

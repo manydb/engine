@@ -53,7 +53,11 @@ func (s *session) Objects(ctx context.Context, schema string) ([]db.Object, erro
 			if err := r.Scan(&k, &name, &detail); err != nil {
 				return err
 			}
-			out = append(out, db.Object{ObjRef: db.ObjRef{Schema: schema, Name: name, Kind: kindOf[k]}, Detail: detail})
+			o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: name, Kind: kindOf[k]}, Detail: detail}
+			if o.Kind == db.KindFunction || o.Kind == db.KindProcedure {
+				o.Args = detail
+			}
+			out = append(out, o)
 			return nil
 		})
 	if err != nil {
@@ -204,19 +208,17 @@ func indexDetails(ix *db.Index, isCol []bool, def string) {
 	ix.Options = strings.TrimSpace(rest)
 }
 
-var trigRe = regexp.MustCompile(`^CREATE (?:CONSTRAINT )?TRIGGER (?:"(?:[^"]|"")*"|\S+) (BEFORE|AFTER|INSTEAD OF) (.+?) ON `)
+var trigRe = regexp.MustCompile(`^CREATE (?:CONSTRAINT )?TRIGGER (?:"(?:[^"]|"")*"|\S+) (BEFORE|AFTER|INSTEAD OF) ((?:"(?:[^"]|"")*"|[^"])+?) ON (?:(?:"(?:[^"]|"")*"|[^". ]+)\.)?(?:"(?:[^"]|"")*"|[^". ]+) `)
 
-// parseTrigger splits pg_get_triggerdef output into timing, event and the "FOR EACH ... EXECUTE ..." tail.
+// parseTrigger splits pg_get_triggerdef output into timing, event and what follows the table.
 func parseTrigger(name, def string) db.Trigger {
 	t := db.Trigger{Name: name, Statement: def}
 	if m := trigRe.FindStringSubmatch(def); m != nil {
 		t.Timing, t.Event = m[1], m[2]
 	}
-	for _, marker := range []string{" FOR EACH ", " EXECUTE "} {
-		if i := strings.Index(def, marker); i >= 0 {
-			t.Statement = def[i+1:]
-			break
-		}
+	if loc := trigRe.FindStringIndex(def); loc != nil { // all that follows the table: FROM, DEFERRABLE, REFERENCING, FOR EACH, WHEN, EXECUTE
+		t.Constraint = strings.HasPrefix(def, "CREATE CONSTRAINT ")
+		t.Statement = def[loc[1]:]
 	}
 	return t
 }
@@ -224,15 +226,17 @@ func parseTrigger(name, def string) db.Trigger {
 func (s *session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
 	ref = s.ref(ref)
 	var out []db.Trigger
-	err := s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid)
+	err := s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text
 		FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal ORDER BY t.tgname`,
 		[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
-			var name, def string
-			if err := r.Scan(&name, &def); err != nil {
+			var name, def, on string
+			if err := r.Scan(&name, &def, &on); err != nil {
 				return err
 			}
-			out = append(out, parseTrigger(name, def))
+			t := parseTrigger(name, def)
+			t.State = map[string]string{"D": "DISABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}[on]
+			out = append(out, t)
 			return nil
 		})
 	if err != nil {
@@ -301,7 +305,17 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		}
 		def := strings.TrimSuffix(strings.TrimSpace(defs[0]), ";")
 		if ref.Kind == db.KindView {
-			return "CREATE OR REPLACE VIEW " + qn + " AS\n" + def + ";", nil
+			// CREATE OR REPLACE takes the options away that it does not name, security_invoker and check_option among them
+			opts, err := s.strings(ctx, `SELECT o FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, unnest(c.reloptions) o
+				WHERE n.nspname = $1 AND c.relname = $2`, ref.Schema, ref.Name)
+			if err != nil {
+				return "", fmt.Errorf("options of view %s: %w", ref.Name, err)
+			}
+			with := ""
+			if len(opts) > 0 {
+				with = " WITH (" + strings.Join(opts, ", ") + ")"
+			}
+			return "CREATE OR REPLACE VIEW " + qn + with + " AS\n" + def + ";", nil
 		}
 		idx, err := s.indexDefs(ctx, ref)
 		if err != nil {
@@ -310,7 +324,8 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		return strings.Join(append([]string{"CREATE MATERIALIZED VIEW " + qn + " AS\n" + def + ";"}, idx...), "\n"), nil
 	case db.KindFunction, db.KindProcedure:
 		defs, err := s.strings(ctx, `SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p') ORDER BY p.oid`, ref.Schema, ref.Name)
+			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p')
+			  AND ($3 = '' OR '(' || pg_get_function_identity_arguments(p.oid) || ')' = $3) ORDER BY p.oid`, ref.Schema, ref.Name, ref.Args)
 		if err != nil || len(defs) == 0 {
 			return "", notFound("function definition of "+ref.Name, err)
 		}

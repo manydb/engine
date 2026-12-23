@@ -52,6 +52,15 @@ func kindWord(k db.Kind) (string, error) {
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	newName := strings.TrimSpace(opts["new_name"])
+	if !s.crdb {
+		names := []string{newName}
+		if op == db.OpCreateDatabase || op == db.OpCreateSchema {
+			names = append(names, ref.Name, ref.Schema)
+		}
+		if err := db.CheckNames("postgres", names...); err != nil {
+			return nil, err
+		}
+	}
 	switch op {
 	case db.OpCreateDatabase:
 		if s.crdb {
@@ -97,7 +106,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	if err != nil {
 		return nil, err
 	}
-	qn := db.PG.QualifiedName(ref)
+	qn := db.PG.QualifiedName(ref) + ref.Args
 	switch op {
 	case db.OpDropObject:
 		t := "DROP " + word + " " + qn
@@ -334,6 +343,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	n := *new
 	if n.Schema == "" {
 		n.Schema = s.CurrentSchema()
+	}
+	if !s.crdb { // CockroachDB has no limit
+		if err := db.CheckNames("postgres", db.NewNames(old, new)...); err != nil {
+			return nil, err
+		}
 	}
 	if old == nil {
 		return planCreate(&n)
