@@ -647,7 +647,7 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 			return t.writeBack(cmd == "w!", saved(t.file, t.fileDirty))
 		case t.savedAs != "":
 			text := t.ed.Text()
-			return t.updateSaved(text, saved(t.savedAs, func() bool { return t.ed.Text() != text }))
+			return t.updateSaved(text, cmd == "w!", saved(t.savedAs, func() bool { return t.ed.Text() != text }))
 		}
 		// shortcut: :wq on a never-saved buffer only opens Save As; the tab stays open, run :q after saving
 		return t.saveAs()
