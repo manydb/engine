@@ -4,6 +4,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -199,9 +201,27 @@ func (e *Editor) scrollX(w int) {
 	e.left = first
 }
 
+// foldNote is what the line above n folded lines ends with.
+func foldNote(n int) []rune {
+	if n == 0 {
+		return nil
+	}
+	return []rune(fmt.Sprintf(" … (%d lines)", n))
+}
+
+// wrapped is the screen rows of line r when lines are wrapped; folded is how many lines are folded under each line.
+func (e *Editor) wrapped(r int, folded map[int]int) [][2]int {
+	t, w := append(e.text(r), foldNote(folded[r])...), e.textW()
+	out := rows(t, w)
+	if last := out[len(out)-1]; r == e.cur.row && len(t) > 0 && e.cur.col == len(t) && cellsOf(t[last[0]:]) >= w {
+		out = append(out, [2]int{len(t), len(t)}) // the cursor sits just past a full row: it needs a row of its own
+	}
+	return out
+}
+
 // rowInWrap is the screen row of its line that the cursor is on when lines are wrapped.
-func (e *Editor) rowInWrap() int {
-	rs := rows(e.text(e.cur.row), e.textW())
+func (e *Editor) rowInWrap(folded map[int]int) int {
+	rs := e.wrapped(e.cur.row, folded)
 	for i, s := range rs {
 		if e.cur.col < s[1] {
 			return i

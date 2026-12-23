@@ -473,16 +473,16 @@ func (e *Editor) scroll() {
 	if e.Opts.Wrap {
 		// shortcut: scrolls whole logical lines, so a single line taller than the pane keeps its tail off screen; unwrap (wrap_lines) to reach it.
 		e.left = 0
-		hid, _ := e.foldInfo()
+		hid, folded := e.foldInfo()
 		if e.cur.row < e.top {
 			e.top = e.cur.row
 		}
 		// Up from the cursor's line to the first line that still leaves the cursor on screen: a jump measures the lines
 		// of one screen, not every line it passes.
 		top := e.cur.row
-		for n := e.rowInWrap(); top > e.top && n < e.H; top-- {
+		for n := e.rowInWrap(folded); top > e.top && n < e.H; top-- {
 			if !hid[top-1] {
-				if n += e.chunks(top - 1); n >= e.H {
+				if n += len(e.wrapped(top-1, folded)); n >= e.H {
 					break
 				}
 			}
@@ -515,11 +515,6 @@ func (e *Editor) scroll() {
 }
 
 // gutterW is the line-number column plus " │ " before the text.
-// chunks is how many screen rows line r takes when wrapped.
-func (e *Editor) chunks(r int) int {
-	return len(rows(e.text(r), e.textW()))
-}
-
 func (e *Editor) gutterW() int { return max(3, len(fmt.Sprint(len(e.lines)))) + 3 }
 func (e *Editor) textW() int   { return max(1, e.W-e.gutterW()) }
 
@@ -1111,9 +1106,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 		}
 		kinds = c.kinds
 		r := e.runes(ri)
-		if n := foldN[ri]; n > 0 {
-			r = append(r, []rune(fmt.Sprintf(" … (%d lines)", n))...)
-		}
+		r = append(r, foldNote(foldN[ri])...)
 		dr := drawn(append([]rune(nil), r...))
 		for i := range r {
 			if g := e.shown(r[i]); g != r[i] { // a tab, or a blank with the invisibles on
@@ -1124,10 +1117,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 		from := snap(dr, e.left)
 		segs := [][2]int{{from, max(from, fitEnd(dr, from, tw))}}
 		if e.Opts.Wrap {
-			segs = rows(dr, tw)
-			if last := segs[len(segs)-1]; ri == e.cur.row && len(r) > 0 && e.cur.col == len(r) && cellsOf(dr[last[0]:]) >= tw {
-				segs = append(segs, [2]int{len(r), len(r)}) // the cursor sits just past a full row: it needs a row of its own
-			}
+			segs = e.wrapped(ri, foldN)
 		}
 		for si, seg := range segs {
 			if len(out) >= e.H {
