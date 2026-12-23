@@ -1066,8 +1066,7 @@ func (t *tableTab) setValueMenu() tea.Cmd {
 	if t.ws.caps.Dialect == "clickhouse" {
 		items[3].Value = db.Expr("now()")
 	}
-	items = append(items, setValueExtras()...)
-	t.ws.a.push(&pickerDlg{title: "Set value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return t.ws.a.pickSetValue(t.grid, it.Value) }})
+	t.ws.a.pushSetValue(t.grid, items)
 	return nil
 }
 

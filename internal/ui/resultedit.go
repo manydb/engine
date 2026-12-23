@@ -289,8 +289,7 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 		g.DeleteRows()
 	case "set_value":
 		items := []pickItem{{Label: "NULL", Value: db.Null}, {Label: "DEFAULT", Value: db.Default}, {Label: "EMPTY", Value: db.Empty}}
-		items = append(items, setValueExtras()...)
-		t.ws.a.push(&pickerDlg{title: "Set value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return t.ws.a.pickSetValue(g, it.Value) }})
+		t.ws.a.pushSetValue(g, items)
 	case "paste_rows", "paste_cells":
 		return true, t.ws.a.say("paste into the table tab; results take typed edits")
 	default:
