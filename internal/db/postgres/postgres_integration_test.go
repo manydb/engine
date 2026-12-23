@@ -959,3 +959,74 @@ func TestIntegrationSetNullColumnsAndLostIndexes(t *testing.T) {
 		t.Errorf("%s (%v)", ddl, err)
 	}
 }
+
+// A session that is idle in a transaction runs nothing that could be cancelled: it has to be ended to free its locks,
+// and only when the user was told so.
+func TestIntegrationKillIdleInTransaction(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	tbl := tempName()
+	must(s.Exec(ctx, "CREATE TABLE "+tbl+" AS SELECT 5 AS id, 'a'::text AS v", 0))
+	t.Cleanup(func() { s.Exec(context.Background(), "DROP TABLE "+tbl, 0) })
+	holder := must(s.(db.Pinner).Pin(ctx))
+	defer holder.Close()
+	must(holder.Exec(ctx, "BEGIN", 0))
+	pid := must(holder.Exec(ctx, "UPDATE "+tbl+" SET v = 'locked' WHERE id = 5 RETURNING pg_backend_pid()::text", 0)).Rows[0][0].(string)
+
+	pl := s.(db.ProcessLister)
+	find := func() *db.ProcessInfo {
+		for _, p := range must(pl.Processes(ctx)) {
+			if p.ID == pid {
+				return &p
+			}
+		}
+		return nil
+	}
+	if p := find(); p == nil || !p.Ends || p.State != "idle in transaction" {
+		t.Fatalf("listed as %+v", p)
+	}
+	if err := pl.Kill(ctx, pid); err == nil || !strings.Contains(err.Error(), "holds its transaction open") || find() == nil {
+		t.Errorf("Kill, which was only asked to stop a statement: %v", err)
+	}
+	if err := db.EndProcess(ctx, pl, pid, true); err != nil {
+		t.Fatal(err)
+	}
+	if p := find(); p != nil {
+		t.Errorf("still there: %+v", p)
+	}
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := s.Exec(lctx, "UPDATE "+tbl+" SET v = 'x' WHERE id = 5", 0); err != nil {
+		t.Errorf("the lock is still held: %v", err)
+	}
+	for _, ends := range []bool{false, true} {
+		if err := db.EndProcess(ctx, pl, pid, ends); err == nil || !strings.Contains(err.Error(), "no such process") {
+			t.Errorf("gone, ends %v: %v", ends, err)
+		}
+	}
+
+	// a session that runs a statement again by now is not ended
+	busy := must(s.(db.Pinner).Pin(ctx))
+	defer busy.Close()
+	pid = must(busy.Exec(ctx, "SELECT pg_backend_pid()::text", 0)).Rows[0][0].(string)
+	done := make(chan error, 1)
+	go func() { _, err := busy.Exec(ctx, "SELECT pg_sleep(20)", 0); done <- err }()
+	for i := 0; i < 50 && find() == nil; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := db.EndProcess(ctx, pl, pid, true); err == nil || !strings.Contains(err.Error(), "not idle in a transaction any more (active)") {
+		t.Errorf("%v", err)
+	}
+	if err := pl.Kill(ctx, pid); err != nil {
+		t.Error(err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "canceling statement") {
+		t.Errorf("the statement: %v", err)
+	}
+	if _, err := busy.Exec(ctx, "SELECT 1", 0); err != nil {
+		t.Errorf("its session: %v", err)
+	}
+	if err := pl.Kill(ctx, pid); err == nil || !strings.Contains(err.Error(), "ended already") {
+		t.Errorf("idle: %v", err)
+	}
+}

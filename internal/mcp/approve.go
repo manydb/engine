@@ -17,8 +17,10 @@ func answer(last *db.Result, notice string) any {
 	if last == nil {
 		return "no statements"
 	}
-	out := map[string]any{"columns": colNames(last), "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}
-	if notice != "" {
+	rows, size := sizedRows(last, maxAnswer)
+	message, cut := sizedValue(last.Message, maxValue)
+	out := map[string]any{"columns": colNames(last), "rows": rows, "affected": last.Affected, "message": message, "truncated": last.Truncated || size != "" || cut}
+	if notice = joinNotice(notice, size); notice != "" {
 		out["notice"] = notice
 	}
 	return out

@@ -213,7 +213,8 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 }
 
 var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true,
-	Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
+	ReturnsRows: func(stmt string) bool { return sqlbase.RowStatement("mssql", stmt) || db.BatchRows(stmt) },
+	Savepoint:   &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
 // answered: the server refused the COMMIT, and not by dropping the connection.
 func answered(err error) bool {
@@ -264,15 +265,17 @@ func countsRows(ctx context.Context, q sqlbase.Queryer, ref db.ObjRef) (bool, er
 }
 
 // plan writes the times of datetime and time columns as text, which the server converts to the column's type. The
-// driver would send a datetimeoffset: a datetime of .123 seconds holds .1233333 then and equals no key.
+// driver would send a datetimeoffset: a datetime of .123 seconds holds .1233333 then and equals no key. The key of a real
+// column is sent as the server holds it, not as it is shown.
 func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	isTime := func(kv db.KeyVal) bool { _, ok := kv.Val.(time.Time); return ok }
+	isFloat := func(kv db.KeyVal) bool { _, ok := kv.Val.(float64); return ok }
 	out := slices.Clone(changes)
 	for i := range out {
 		c := &out[i]
-		if !slices.ContainsFunc(c.Key, isTime) && !slices.ContainsFunc(c.Set, isTime) {
+		if !slices.ContainsFunc(c.Key, isTime) && !slices.ContainsFunc(c.Key, isFloat) && !slices.ContainsFunc(c.Set, isTime) {
 			continue
 		}
 		cols, err := s.CachedColumns(ctx, c.ObjRef)
@@ -280,7 +283,8 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 			return nil, err
 		}
 		types := db.ColumnTypes(cols)
-		c.Key, c.Set = slices.Clone(c.Key), slices.Clone(c.Set)
+		c.Key = sqlbase.RealKeys(c.Key, func(col string) bool { return strings.EqualFold(types[col], "real") })
+		c.Set = slices.Clone(c.Set)
 		for _, kvs := range [][]db.KeyVal{c.Key, c.Set} {
 			for j, kv := range kvs {
 				t, ok := kv.Val.(time.Time)
@@ -341,6 +345,12 @@ func normalize(v any, typ string) any {
 	}
 	if t, ok := v.(time.Time); ok && typ == "DATETIMEOFFSET" { // text, as PostgreSQL's timestamptz: a time.Time is shown without its offset
 		return t.Format("2006-01-02 15:04:05.9999999 -07:00")
+	}
+	if t, ok := v.(time.Time); ok && typ == "TIME" { // the driver adds the year 1
+		return t.Format("15:04:05.9999999")
+	}
+	if f, ok := v.(float64); ok && typ == "REAL" { // the driver widens it
+		return sqlbase.Short(float32(f))
 	}
 	return sqlbase.Widen(v)
 }

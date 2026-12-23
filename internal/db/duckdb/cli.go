@@ -111,7 +111,7 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	res := &db.Result{HasRows: true}
 	data := sets[0]
 	if typed && len(sets) > 1 {
-		for _, r := range sets[1].rows {
+		for _, r := range sets[1].cells(nil) {
 			if len(r) >= 2 {
 				res.Columns = append(res.Columns, db.ResultColumn{Name: sqlbase.Str(r[0]), Type: sqlbase.Str(r[1])})
 			}
@@ -123,7 +123,7 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 			res.Columns = append(res.Columns, db.ResultColumn{Name: n})
 		}
 	}
-	res.Rows = data.rows
+	res.Rows = data.cells(res.Columns)
 	for i, r := range res.Rows { // every row has the same keys in the same order, but be safe against a short one
 		for len(r) < len(res.Columns) {
 			r = append(r, nil)
@@ -167,7 +167,7 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	if sets, _ := parseSets(out); sets != nil {
 		for _, s := range sets {
 			if len(s.names) == 1 && s.names[0] == stepCol && len(s.rows) == 1 {
-				ran = int(sqlbase.Int(s.rows[0][0]))
+				ran = int(sqlbase.Int(s.cells(nil)[0][0]))
 			}
 		}
 	}
@@ -189,7 +189,23 @@ func (c *cli) Close() error { return nil }
 
 type set struct {
 	names []string
-	rows  [][]any
+	rows  [][]any // the raw JSON of each value until cells converts it
+}
+
+// cells converts the values, in place, by the types of cols (nil: not known).
+func (s set) cells(cols []db.ResultColumn) [][]any {
+	for _, r := range s.rows {
+		for i, v := range r {
+			typ := ""
+			if i < len(cols) {
+				typ = cols[i].Type
+			}
+			if raw, ok := v.(json.RawMessage); ok {
+				r[i] = value(raw, typ)
+			}
+		}
+	}
+	return s.rows
 }
 
 // parseSets reads the tool's output: one JSON array of objects per row-returning statement. Keys keep their
@@ -232,7 +248,7 @@ func parseSets(out []byte) ([]set, error) {
 				if first {
 					s.names = append(s.names, fmt.Sprint(k))
 				}
-				row = append(row, value(raw))
+				row = append(row, raw)
 			}
 			if _, err := dec.Token(); err != nil { // }
 				return sets, err
@@ -250,11 +266,14 @@ func parseSets(out []byte) ([]set, error) {
 }
 
 // value converts one JSON value: numbers to int64 / float64 (or text when they fit neither), nested lists and
-// structs to their JSON text.
-func value(raw json.RawMessage) any {
+// structs to their JSON text. typ is the column's type: a JSON column keeps its text ("5" is not 5), a BLOB becomes bytes.
+func value(raw json.RawMessage, typ string) any {
 	t := bytes.TrimSpace(raw)
 	if len(t) == 0 {
 		return nil
+	}
+	if typ == "JSON" && t[0] != 'n' { // shortcut: null is both a JSON null and no value here; a table browse tells them apart (readAs)
+		return string(t)
 	}
 	switch t[0] {
 	case 'n':
@@ -266,6 +285,9 @@ func value(raw json.RawMessage) any {
 	case '"':
 		var s string
 		if json.Unmarshal(t, &s) == nil {
+			if typ == "BLOB" {
+				return blob(s)
+			}
 			return s
 		}
 		return string(t)
@@ -288,9 +310,26 @@ func value(raw json.RawMessage) any {
 	return string(t)
 }
 
-// fixNumbers quotes the bare NaN, Infinity and -Infinity the tool prints for such doubles: they are not JSON.
+// blob reads DuckDB's text of a BLOB: \xNN for a byte that is not plain ASCII (or is a backslash or a quote), else the character.
+func blob(s string) []byte {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && s[i+1] == 'x' {
+			if n, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
+				b = append(b, byte(n))
+				i += 3
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return b
+}
+
+// fixNumbers quotes the bare NaN, Infinity and -Infinity the tool prints for such doubles, and writes the NULL
+// of a JSON[] in lower case: they are not JSON.
 func fixNumbers(out []byte) []byte {
-	if !bytes.Contains(out, []byte("NaN")) && !bytes.Contains(out, []byte("Infinity")) {
+	if !bytes.Contains(out, []byte("NaN")) && !bytes.Contains(out, []byte("Infinity")) && !bytes.Contains(out, []byte("NULL")) {
 		return out
 	}
 	var b bytes.Buffer
@@ -310,6 +349,11 @@ func fixNumbers(out []byte) []byte {
 		if c == '"' {
 			in = true
 			b.WriteByte(c)
+			continue
+		}
+		if bytes.HasPrefix(out[i:], []byte("NULL")) {
+			b.WriteString("null")
+			i += len("NULL") - 1
 			continue
 		}
 		done := false
