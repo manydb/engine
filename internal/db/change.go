@@ -135,6 +135,7 @@ type Match struct {
 func planOne(d Dialect, c Change) (st Statement, err error) {
 	b := &builder{d: d}
 	tbl := d.QualifiedName(c.ObjRef)
+	var row *InsertRow
 	switch c.Kind {
 	case Insert:
 		var cols []KeyVal
@@ -171,14 +172,10 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 					}()
 				}
 			}
-			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES (")
-			for i, kv := range cols {
-				if i > 0 {
-					b.raw(", ")
-				}
-				b.val(kv.Val)
-			}
-			b.raw(")")
+			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES ")
+			row = &InsertRow{Vals: cols, start: b.text.Len()}
+			b.row(cols)
+			row.end = b.text.Len()
 		}
 	case Update:
 		if len(c.Set) == 0 {
@@ -216,7 +213,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 	default:
 		return Statement{}, fmt.Errorf("unknown change kind %d", c.Kind)
 	}
-	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String()}
+	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String(), Row: row}
 	if c.Kind != Insert && !d.Mutate {
 		st.Check = CheckOf(d, c)
 	}

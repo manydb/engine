@@ -851,6 +851,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 	}
 
+	if inTx {
+		ap = manyRows(ap, o)
+	}
+
 	var pk, setCols []string
 	for _, c := range target {
 		if c != "" {
