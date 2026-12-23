@@ -73,6 +73,7 @@ type Grid struct {
 	DecodeSpatial        bool      // table.decode_spatial: geometry bytes show as WKT
 	wktCache             map[wktKey]wktEntry
 	unsorted             []*gridRow // loaded order, kept while SortLocal has the rows sorted
+	untouched            bool       // no edit since the rows were loaded or discarded (every edit starts with snapshot): nothing is pending
 }
 
 // SetData replaces the contents with a fresh result (drops pending edits and undo history).
@@ -104,6 +105,7 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 	g.edit, g.selecting = nil, false
 	g.undo, g.redo = nil, nil
 	g.wktCache, g.unsorted, g.SortCol, g.SortDesc, g.Sorts = nil, nil, "", false, nil
+	g.untouched = true
 }
 
 // Append adds the next page of the same result below the loaded rows. Pending edits, marks, the undo history, the
@@ -255,6 +257,7 @@ func (g *Grid) inSelection(r, c int) bool {
 // snapshot records the row pointers only; a row is cloned (own) before it is mutated, so the
 // snapshot keeps the old row and an undo step costs one pointer per row, not a copy of every cell.
 func (g *Grid) snapshot() {
+	g.untouched = false
 	s := gridSnapshot{row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
 	g.undo = append(g.undo, s)
 	depth := 50
@@ -510,13 +513,35 @@ func (g *Grid) DeleteRows() bool {
 	return true
 }
 
-func (g *Grid) HasPending() bool { return g.PendingRows() > 0 }
+// HasPending reports rows with edits that were not sent. The tab bar and the status line ask on every frame, so a
+// grid nobody edited answers without walking its rows.
+func (g *Grid) HasPending() bool {
+	if g.untouched && !checkUntouched {
+		return false
+	}
+	for _, r := range g.Rows {
+		if r.State != rowClean || len(r.Dirty) > 0 {
+			if g.untouched {
+				panic("ui: a grid row changed without snapshot()")
+			}
+			return true
+		}
+	}
+	return false
+}
 
-// PendingRows counts the rows with uncommitted edits, inserts or deletes.
+// PendingRows counts the rows with uncommitted edits, inserts or deletes. A table's footer asks on every frame, so a grid
+// nobody edited answers without walking its rows, as HasPending does.
 func (g *Grid) PendingRows() int {
+	if g.untouched && !checkUntouched {
+		return 0
+	}
 	n := 0
 	for _, r := range g.Rows {
 		if r.State != rowClean || len(r.Dirty) > 0 {
+			if g.untouched {
+				panic("ui: a grid row changed without snapshot()")
+			}
 			n++
 		}
 	}
@@ -613,7 +638,12 @@ func (g *Grid) DiscardPending() {
 	}
 	g.Rows, g.undo, g.redo, g.edit, g.selecting = kept, nil, nil, nil, false
 	g.row = clamp(g.row, 0, len(g.Rows)-1)
+	g.untouched = true
 }
+
+// checkUntouched makes HasPending walk the rows of an untouched grid all the same and panic when one has an edit
+// (tests turn it on).
+var checkUntouched bool
 
 // ---- copy -----------------------------------------------------------------------------
 

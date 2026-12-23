@@ -247,11 +247,14 @@ func clauseLen(t []tok, i int) int {
 		}
 		return 0
 	}
-	for _, p := range phrases {
-		f := strings.Fields(p)
+	first := up(i)
+	for _, f := range phraseWords {
+		if f[0] != first {
+			continue
+		}
 		ok := true
-		for j, w := range f {
-			ok = ok && up(i+j) == w
+		for j := 1; j < len(f) && ok; j++ {
+			ok = up(i+j) == f[j]
 		}
 		if ok {
 			return len(f)
@@ -259,6 +262,16 @@ func clauseLen(t []tok, i int) int {
 	}
 	return 0
 }
+
+// phraseWords is phrases split into words once: clauseLen runs for every word of a statement, and splitting each of
+// the phrases again every time was most of what formatting cost.
+var phraseWords = func() [][]string {
+	out := make([][]string, len(phrases))
+	for i, p := range phrases {
+		out[i] = strings.Fields(p)
+	}
+	return out
+}()
 
 func space(p, t tok) bool {
 	switch {

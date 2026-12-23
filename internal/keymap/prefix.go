@@ -11,6 +11,7 @@ type Map struct {
 	Prefix   string
 	bindings []Binding
 	warnings []string
+	after    map[string][]Binding // Bindings(ctx) of every context that has bindings, worked out once by Build
 }
 
 // Build merges user overrides onto the defaults. prefix and overrides use the
@@ -96,6 +97,12 @@ func Build(prefix string, overrides map[string][]string, extra ...Binding) (*Map
 	m.warnings = lostWarnings(m.bindings, lost, by)
 	if err := m.validate(); err != nil {
 		return nil, err
+	}
+	m.after = map[string][]Binding{Global: m.listAfter(Global)}
+	for _, b := range m.bindings {
+		if _, ok := m.after[b.Context]; !ok {
+			m.after[b.Context] = m.listAfter(b.Context)
+		}
 	}
 	return m, nil
 }
@@ -242,8 +249,16 @@ func (m *Map) Lookup(ctx, key string) (string, bool) {
 }
 
 // Bindings lists what is valid after the prefix in ctx (focused context shadows global), for which-key,
-// in defaults-table order (the web help dialog shows the same order).
+// in defaults-table order (the web help dialog shows the same order). The terminal UI asks for it for every hint
+// of every frame, so the list of each context is made once; it is shared, and callers do not change it.
 func (m *Map) Bindings(ctx string) []Binding {
+	if l, ok := m.after[ctx]; ok {
+		return l
+	}
+	return m.listAfter(ctx)
+}
+
+func (m *Map) listAfter(ctx string) []Binding {
 	taken := map[string]bool{}
 	var out []Binding
 	for _, c := range []string{ctx, Global} {
@@ -258,7 +273,7 @@ func (m *Map) Bindings(ctx string) []Binding {
 			break
 		}
 	}
-	return out
+	return out[:len(out):len(out)] // an append by a caller copies instead of writing into the shared list
 }
 
 // Result of feeding one key press to the state machine.

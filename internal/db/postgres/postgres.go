@@ -60,7 +60,7 @@ func (d driver) Name() string {
 }
 
 func (d driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
-	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, counts: d.Name() == config.Postgres || d.name == config.Cockroach, cursors: d.Name() == config.Postgres}
+	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, counts: d.Name() == config.Postgres || d.name == config.Cockroach, cursors: d.Name() == config.Postgres, stops: d.Name() == config.Postgres}
 	if d.adjust != nil {
 		d.adjust(&s.caps)
 	}
@@ -146,6 +146,7 @@ type session struct {
 	caps    db.Capabilities
 	reset   string // see resetSQL
 	cursors bool   // cut results may stay open (cursor.go)
+	stops   bool   // a cut result is stopped from another connection, which keeps its own (pool.stop)
 	counts  bool   // "UPDATE 0" can be believed and pg_trigger asked (see applyStmt)
 	crdb    bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
 
@@ -190,6 +191,7 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 		return &pgconn.CancelRequestContextWatcherHandler{Conn: pc, DeadlineDelay: time.Second}
 	}
 	p := &pool{cfg: cfg, bootstrap: s.c.Bootstrap, resetSQL: s.reset, sem: make(chan struct{}, maxConns+db.MaxCursors)}
+	p.stops.Store(s.stops)
 	if s.c.IAMAuth { // a fresh token for every new pooled connection: they expire after 15 minutes
 		c := s.c
 		p.token = func(ctx context.Context) (string, error) { return iam.Token(ctx, c) }
@@ -343,8 +345,10 @@ type pool struct {
 	resetSQL              string                                // run before reuse of a dirty connection, "" = nothing
 	token                 func(context.Context) (string, error) // IAM password, nil = the configured one
 	sem                   chan struct{}
-	name, schema, version string   // identity probed by connect, published with the pool swap
-	types                 sync.Map // oid -> type name for types pgx does not know
+	name, schema, version string      // identity probed by connect, published with the pool swap
+	types                 sync.Map    // oid -> type name for types pgx does not know
+	stops                 atomic.Bool // see stop; false for an engine that is not asked, and once a server refused
+	stopMu                sync.Mutex  // one stop at a time: results closed together share the connection they are stopped from
 
 	mu     sync.Mutex
 	idle   []*conn
@@ -358,6 +362,7 @@ type conn struct {
 	nmu     sync.Mutex
 	notices []string
 	bad     bool   // must not be reused
+	on      string // the server it is on (whoamiSQL), "" = not asked or not told: its statements are not stopped by pool.stop
 	reused  bool   // taken from the idle list, so the server may have dropped it meanwhile
 	dirty   bool   // ran user SQL (SET, temp tables, ...): reset the session before reuse
 	pinned  bool   // lent out by Pin: holds the user's transaction, so a statement is never cancelled
@@ -392,28 +397,55 @@ func (p *pool) get(ctx context.Context) (*conn, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
+	c, err := p.idleConn()
+	if err == nil && c == nil {
+		c, err = p.dial(ctx)
+	}
+	if err != nil {
 		<-p.sem
+		return nil, err
+	}
+	return c, nil
+}
+
+// idleConn takes a connection off the idle list, nil when there is none.
+func (p *pool) idleConn() (*conn, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
 		return nil, errors.New("connection closed")
 	}
 	for len(p.idle) > 0 {
 		c := p.idle[len(p.idle)-1]
 		p.idle = p.idle[:len(p.idle)-1]
 		if !c.IsClosed() {
-			p.mu.Unlock()
 			c.reused = true
 			return c, nil
 		}
 	}
-	p.mu.Unlock()
-	c, err := p.dial(ctx)
+	return nil, nil
+}
+
+// spare is get for a caller that holds a connection of this pool already: it does not wait for a free place (every
+// caller doing so would wait for ever), so it may return nil. The first time it opens a connection, which is idle
+// from then on.
+func (p *pool) spare(ctx context.Context) *conn {
+	select {
+	case p.sem <- struct{}{}:
+	default:
+		return nil
+	}
+	c, err := p.idleConn()
+	if err == nil && c == nil {
+		if c, err = p.dial(ctx); err != nil {
+			p.stops.Store(false) // not tried again: the caller's statement would wait for it every time
+		}
+	}
 	if err != nil {
 		<-p.sem
-		return nil, err
+		return nil
 	}
-	return c, nil
+	return c
 }
 
 func (p *pool) dial(ctx context.Context) (*conn, error) {
@@ -431,6 +463,9 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 		return nil, err
 	}
 	c.Conn = pc
+	if p.stops.Load() && pc.QueryRow(ctx, "SELECT "+whoamiSQL).Scan(&c.on) != nil {
+		c.on = "" // a server without these names: its statements are cancelled pgx's way
+	}
 	for _, b := range p.bootstrap {
 		if _, err := pc.Exec(ctx, b); err != nil {
 			closeConn(c)
