@@ -118,10 +118,14 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	before := s.o.Conns
 	names := map[string]bool{}
 	old := map[string]config.Connection{}
-	for _, c := range s.o.Conns {
+	for _, c := range before {
 		old[c.Name] = c
+	}
+	if from, to := store.Renamed(before, *in); to != "" { // the renamed entry is still that connection: what it had is compared with it
+		old[to] = old[from]
 	}
 	for i, c := range conns {
 		if names[c.Name] {
@@ -139,7 +143,11 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 			return nil, bad("%v", err)
 		}
 		// password_cmd and bootstrap run on the server: only the file may introduce them.
-		if o := old[c.Name]; c.PasswordCmd != o.PasswordCmd || !slices.Equal(c.Bootstrap, o.Bootstrap) {
+		// A copy of a stored connection introduces nothing.
+		same := func(o config.Connection) bool {
+			return c.PasswordCmd == o.PasswordCmd && slices.Equal(c.Bootstrap, o.Bootstrap)
+		}
+		if o, known := old[c.Name]; !same(o) && (known || !slices.ContainsFunc(before, same)) {
 			return nil, bad("%q: password_cmd and bootstrap can only be edited in connections.toml", c.Name)
 		}
 		if err := checkTools(c, old[c.Name]); err != nil {
@@ -168,7 +176,22 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	}
 	s.o.Conns = append(conns, fromSource...)
 	s.setStamp(r)
-	return nil, nil
+	return nil, s.listChanged(before, *in)
+}
+
+// listChanged makes what is stored per connection, and the open sessions, follow a saved change of the list.
+func (s *Server) listChanged(before, after []config.Connection) error {
+	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats()}.ListChanged(before, after)
+	if from, to := store.Renamed(before, after); to != "" {
+		s.mu.Lock()
+		for _, ss := range s.sessions {
+			if ss.name() == from {
+				ss.named.Store(&to)
+			}
+		}
+		s.mu.Unlock()
+	}
+	return err
 }
 
 // checkKeychain (connMu held): a connection may ask for a new keychain entry or keep one a saved connection has, not name another.
@@ -264,7 +287,7 @@ func redactURL(msg, raw string) string {
 func (ss *session) info() map[string]any {
 	sess := ss.o.Sess
 	return map[string]any{
-		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
+		"id": ss.id, "name": ss.name(), "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
 		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
 		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
@@ -672,7 +695,7 @@ func (ss *session) trouble(out map[string]any) {
 	if h := ss.srv.o.Hist; h != nil {
 		if m := h.Trouble(); m != "" {
 			out["trouble"] = m
-			ss.srv.con.add(ss.conn.Name, "ERROR: "+m)
+			ss.srv.con.add(ss.name(), "ERROR: "+m)
 		}
 	}
 }
@@ -816,7 +839,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if err != nil {
 		item.Error, item.halt = err.Error(), db.HaltsRun(dialect, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
-		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
+		ss.srv.con.add(ss.name(), "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
 	}
 	if run.pin != "" && db.MovesNames(dialect, st.Text) {
@@ -885,13 +908,13 @@ func (ss *session) record(sql, source string, dur time.Duration, orig string) {
 // recordOn is record for a statement that ran on sess: a tab's own connection may be on another database. commit is the
 // id of a commit whose rows were logged.
 func (ss *session) recordOn(sess db.Session, sql, source string, dur time.Duration, orig, commit string) {
-	ss.srv.con.add(ss.conn.Name, sql)
+	ss.srv.con.add(ss.name(), sql)
 	ss.addHistory(store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
 }
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.conn.Name, e)
+		h.Append(ss.name(), e)
 	}
 }
 
@@ -995,7 +1018,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 	if s.o.Hist == nil || req.HistoryID == "" {
 		return nil, bad("historyId is required")
 	}
-	e, err := s.o.Hist.CommitOf(ss.conn.Name, req.HistoryID)
+	e, err := s.o.Hist.CommitOf(ss.name(), req.HistoryID)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
@@ -1113,7 +1136,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 				if i == 0 {
 					e.Original = rows.String()
 				}
-				ss.srv.con.add(ss.conn.Name, "NOT CONFIRMED, may or may not be saved: "+e.SQL)
+				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+e.SQL)
 				ss.addHistory(e)
 			}
 			ss.clearColCache()

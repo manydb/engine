@@ -76,8 +76,7 @@ func (s *Session) truncate(tbl string) []string {
 }
 
 func (s *Session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
-	if c := s.E.Caps; c.NoDrop && (op == db.OpDropObject || op == db.OpTruncate) || c.NoDesign && (op == db.OpClone || op == db.OpRenameObject) ||
-		c.NoDatabases && (op == db.OpCreateDatabase || op == db.OpDropDatabase || op == db.OpRenameDatabase) {
+	if c := s.E.Caps; c.NoDrop && (op == db.OpDropObject || op == db.OpTruncate) || c.NoDesign && (op == db.OpClone || op == db.OpRenameObject) {
 		return nil, fmt.Errorf("manydb cannot do this on %s (%s): use a statement in the editor", s.E.Label, op)
 	}
 	if s.E.Admin != nil {

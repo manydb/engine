@@ -22,6 +22,13 @@ func TestHolds(t *testing.T) {
 	if got := Labels(Database, Env{Kind: "database", Caps: none}); !reflect.DeepEqual(got, []string{"Open in current tab", "Open in new workspace", "Copy database name"}) {
 		t.Errorf("an engine that can only be read still offers %q", got)
 	}
+	redis := Env{Kind: "database", Caps: map[string]bool{"NoNewDB": true}} // a db index is emptied, not created
+	if got := Labels(Database, redis); !reflect.DeepEqual(got, []string{"Open in current tab", "Open in new workspace", "Copy database name", "Drop…"}) {
+		t.Errorf("Redis is offered %q", got)
+	}
+	if got := Labels(SidebarNew, redis); !reflect.DeepEqual(got, []string{"New table…", "New item group…"}) {
+		t.Errorf("Redis is offered %q", got)
+	}
 	for _, it := range Filter(Grid, Env{Editable: true, Caps: none}) {
 		if it.Action == "add_row" || it.Action == "bulk_update" || it.Action == "import" || it.Action == "delete_rows" {
 			t.Errorf("a read-only grid offers %s", it.Label)

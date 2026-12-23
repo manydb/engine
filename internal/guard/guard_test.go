@@ -476,12 +476,14 @@ func TestAuditRotationTruncationAndConcurrency(t *testing.T) {
 	log := Open(path)
 	log.Limit = 2000
 	big := strings.Repeat("é", maxStatement) // cut on a rune boundary, never mid-character
-	if err := log.Write(Entry{Statement: big}); err != nil {
+	if err := log.Write(Entry{Statement: big, Error: big}); err != nil {
 		t.Fatal(err)
 	}
 	es, _ := Read(path, "", 0)
 	if len(es) != 1 || !strings.HasSuffix(es[0].Statement, "-- (truncated)") || strings.ContainsRune(es[0].Statement, '\uFFFD') {
 		t.Errorf("truncation: %d entries", len(es))
+	} else if e := es[0].Error; len(e) > maxStatement+20 || !strings.HasSuffix(e, " (truncated)") {
+		t.Errorf("error of %d bytes", len(e))
 	}
 	log.Write(Entry{Statement: "after"})
 	if _, err := os.Stat(path + ".1"); err != nil {

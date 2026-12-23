@@ -247,15 +247,15 @@ func ThemeTOML(t config.Theme) string {
 func NewTheme(cfg config.Theme) Theme {
 	pal := palette(cfg)
 	if limitedColors() {
-		pal = ansi16(pal)
+		pal = sixteen(pal, cfg.Colors)
 	}
 	fg := func(k string) lipgloss.Style { return lipgloss.NewStyle().Foreground(lipgloss.Color(pal[k])) }
 	pair := func(bgKey, fgKey string) lipgloss.Style {
 		bg, fg := lipgloss.Color(pal[bgKey]), lipgloss.Color(pal[fgKey])
 		return lipgloss.NewStyle().Background(bg).Foreground(readable(fg, bg, lipgloss.Color(pal["fg"])))
 	}
-	bg := func(k string) lipgloss.Style { // plain text keeps the terminal's text colour where that can be read
-		if st := pair(k, "fg"); st.GetForeground() != lipgloss.Color(pal["fg"]) {
+	bg := func(k string) lipgloss.Style { // plain text keeps the terminal's text colour where that can be read; with 16 colours nobody knows it
+		if st := pair(k, "fg"); limitedColors() || st.GetForeground() != lipgloss.Color(pal["fg"]) {
 			return st
 		}
 		return lipgloss.NewStyle().Background(lipgloss.Color(pal[k]))
@@ -372,6 +372,34 @@ func ansi16(pal map[string]string) map[string]string {
 			}
 		}
 		out[k] = strconv.Itoa(best)
+	}
+	return out
+}
+
+// sixteen is pal for a terminal with 16 colours. The nearest colour makes one grey of the selection and of edited, new
+// and deleted rows, so these get colours of their own, except for the ones the user set.
+func sixteen(pal, set map[string]string) map[string]string {
+	out := ansi16(pal)
+	put := func(k, v string) {
+		if set[k] == "" && strings.HasPrefix(pal[k], "#") {
+			out[k] = v
+		}
+	}
+	put("selection", "4")
+	if luminance(lipgloss.Color(pal["window_bg"])) > 0.5 { // a light theme's accent is often this blue
+		put("selection", "6")
+		put("fg", "0")
+	}
+	put("modified_row", "3")
+	put("new_row", "2")
+	put("deleted_row", "1")
+	for _, k := range []string{"selection", "modified_row", "new_row", "deleted_row"} {
+		if out["cell_selection"] == out[k] { // the cursor must not look like the row it is on
+			if set["sel_cell"] == "" { // cell_selection follows this one
+				put("cell_selection", "5")
+			}
+			break
+		}
 	}
 	return out
 }

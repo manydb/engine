@@ -50,6 +50,7 @@ type plan struct {
 type session struct {
 	id    string
 	conn  config.Connection
+	named atomic.Pointer[string] // the connection's name since it was renamed, else nil (see name)
 	o     *ui.Opened
 	level safemode.Level
 	srv   *Server
@@ -86,6 +87,14 @@ type session struct {
 	curMu    sync.Mutex
 	curs     map[string]*openResult // cursor id -> a cut result still open on the server (cursors.go)
 	pinTx    map[string]pinState    // query tab id -> how it was pinned and whether a transaction is open (guarded by pinMu)
+}
+
+// name is the connection's name now: it may have been renamed while the session is open.
+func (ss *session) name() string {
+	if n := ss.named.Load(); n != nil {
+		return *n
+	}
+	return ss.conn.Name
 }
 
 // putNotice remembers a result's server notices (kept apart from results so they never evict an editable one).
@@ -355,7 +364,7 @@ func (ss *session) rowLimit() int {
 	if st == nil {
 		return ss.srv.cfg().General.RowLimit
 	}
-	return st.RowLimit(ss.conn.Name, ss.srv.cfg().General.RowLimit)
+	return st.RowLimit(ss.name(), ss.srv.cfg().General.RowLimit)
 }
 
 // put stores a result and evicts the oldest ones that are too many or too large together.

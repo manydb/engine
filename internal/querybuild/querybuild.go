@@ -383,25 +383,24 @@ func (g *gen) condition(f Filter) (string, error) {
 	if g.types != nil {
 		col, known = g.types(f.Table, f.Name)
 	}
+	switch f.Agg {
+	case "count", "count distinct", "sum", "avg":
+		col, known = db.Column{Type: "numeric"}, true
+	}
 	padded := g.d.Name == "oracle" && strings.Contains(strings.ToUpper(col.Type), "CHAR") // Oracle pads a literal itself
-	if known && (f.Agg == "" || f.Agg == "min" || f.Agg == "max") && (f.Op == "Has suffix" || !padded) {
+	if known && (f.Op == "Has suffix" || !padded) {
 		d = d.WithColumns([]db.Column{{Name: "x", Type: col.Type, JSONText: col.JSONText}})
 	}
 	_, args, err := fs.Where(d, nil, 1)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", f.Name, err)
 	}
-	typ := col.Type
-	switch f.Agg {
-	case "count", "count distinct", "sum", "avg":
-		typ = "numeric"
-	}
 	d.Param = func(n int) string {
 		if s, ok := args[n-1].(string); ok && ordinary(f.Op) {
 			if g.d.Name == "athena" { // it converts no text: a date is only compared with DATE '...'
-				return db.AthenaLiteral(typ, s)
+				return db.AthenaLiteral(col.Type, s)
 			}
-			return g.d.Literal(typed(s, typ))
+			return g.d.Literal(typed(s, col.Type))
 		}
 		return g.d.Literal(args[n-1])
 	}
