@@ -31,18 +31,19 @@ const mapping = `{"people":{"mappings":{"properties":{"name":{"type":"text","fie
 // fake is one index of n documents behind the paging protocol, with canned answers for the rest.
 type fake struct {
 	*httptest.Server
-	mu       sync.Mutex
-	reqs     []string // "METHOD /path?query body"
-	auth     string   // the header that is accepted; "" = any
-	n        int
-	open     bool
-	noPIT    bool
-	pits     map[string]bool
-	made     int
-	canned   map[string]string // "METHOD /path" -> body, a leading "NNN " is the status
-	block    chan struct{}
-	lastBulk string
-	newer    int // added to every version: someone else changed the documents
+	mu        sync.Mutex
+	reqs      []string // "METHOD /path?query body"
+	auth      string   // the header that is accepted; "" = any
+	n         int
+	open      bool
+	noPIT     bool
+	noRuntime bool
+	pits      map[string]bool
+	made      int
+	canned    map[string]string // "METHOD /path" -> body, a leading "NNN " is the status
+	block     chan struct{}
+	lastBulk  string
+	newer     int // added to every version: someone else changed the documents
 }
 
 func newFake(t *testing.T) *fake {
@@ -113,6 +114,10 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		delete(f.pits, id)
 		io.WriteString(w, `{"succeeded":true}`)
 	case path == "/_search", path == "/people/_search":
+		if f.noRuntime && in["runtime_mappings"] != nil {
+			fail(400, "parsing_exception", "unknown key for a START_OBJECT in [runtime_mappings].")
+			return
+		}
 		var pit struct{ ID string }
 		json.Unmarshal(in["pit"], &pit)
 		if path == "/_search" && !f.pits[pit.ID] {
@@ -320,7 +325,8 @@ func TestObjectsAndDefinition(t *testing.T) {
 
 func TestFilters(t *testing.T) {
 	m := &meta{by: map[string]field{"name": {name: "name", typ: "text", keyword: "name.keyword", above: 5}, "bio": {name: "bio", typ: "text"}, "age": {name: "age", typ: "long"},
-		"email": {name: "email", typ: "keyword"}, "address": {name: "address", typ: "object"}}}
+		"email": {name: "email", typ: "keyword"}, "address": {name: "address", typ: "object"}, "code": {name: "code", typ: "keyword", above: 3}}}
+	off := &longText{off: true, missed: map[string]field{}}
 	for _, c := range []struct{ col, op, v, want string }{
 		{"age", "=", "9007199254740993", `{"term":{"age":{"value":"9007199254740993"}}}`},
 		{"name", "=", "Ann", `{"term":{"name.keyword":{"value":"Ann"}}}`},
@@ -330,23 +336,87 @@ func TestFilters(t *testing.T) {
 		{"email", "LIKE", `a%_\%`, `{"wildcard":{"email":{"value":"a*?%"}}}`},
 		{"age", "BETWEEN", "1 AND 5", `{"range":{"age":{"gte":"1","lte":"5"}}}`},
 		{"age", "IN", "1,2", `{"bool":{"minimum_should_match":1,"should":[{"term":{"age":{"value":"1"}}},{"term":{"age":{"value":"2"}}}]}}`},
+		{"code", "IS NULL", "", `{"bool":{"must_not":[{"bool":{"minimum_should_match":1,"should":[{"exists":{"field":"code"}},{"term":{"_ignored":{"value":"code"}}}]}}]}}`},
 		{"address", "IS NULL", "", `{"bool":{"must_not":[{"exists":{"field":"address"}}]}}`},
 		{"_id", "IN", "a,b", `{"ids":{"values":["a","b"]}}`},
 		{db.RawColumn, "", "age:>3", `{"query_string":{"query":"age:>3"}}`},
 	} {
-		got, err := m.clause(db.Filter{Column: c.col, Op: c.op, Value: c.v})
+		got, err := m.clause(db.Filter{Column: c.col, Op: c.op, Value: c.v}, off)
 		b, _ := json.Marshal(got)
 		if s := strings.NewReplacer(`\u003e`, ">").Replace(string(b)); err != nil || s != c.want {
 			t.Errorf("%s %s %s\n got %s %v\nwant %s", c.col, c.op, c.v, s, err, c.want)
 		}
 	}
-	for _, f := range []db.Filter{{Column: "age", Op: "Contains", Value: "1"}, {Column: "address", Op: "=", Value: "x"}, {Column: "bio", Op: "Has prefix", Value: "x"}, {Column: "_id", Op: ">", Value: "x"}} {
-		if _, err := m.clause(f); err == nil {
+	for _, f := range []db.Filter{{Column: "age", Op: "Contains", Value: "1"}, {Column: "address", Op: "=", Value: "x"}, {Column: "bio", Op: "Has prefix", Value: "x"}, {Column: "bio", Op: "LIKE", Value: "x%"}, {Column: "_id", Op: ">", Value: "x"}} {
+		if _, err := m.clause(f, off); err == nil {
 			t.Errorf("%+v accepted", f)
 		}
 	}
 	if _, err := m.order([]db.Sort{{Column: "bio"}}); err == nil {
 		t.Error("analyzed text cannot be sorted")
+	}
+}
+
+// #408: a text longer than ignore_above is not in the keyword index, so the filter reads it from the document.
+func TestLongTexts(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	q := func(col, op, v string) db.RowQuery {
+		return db.RowQuery{ObjRef: people, Limit: 5, Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: op, Value: v, Enabled: true}}}}
+	}
+	if r, err := s.Rows(ctx, q("name", "Has suffix", "end")); err != nil || r.Message != "" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	last := f.reqs[len(f.reqs)-1]
+	for _, want := range []string{`{"wildcard":{"name.keyword":{"case_insensitive":true,"value":"*end"}}}`, `{"term":{"_ignored":{"value":"name.keyword"}}}`,
+		`{"wildcard":{"manydb_long_name":{"case_insensitive":true,"value":"*end"}}}`, `"runtime_mappings":{"manydb_long_name":`, `"params":{"above":256,"f":"name"}`} {
+		if !strings.Contains(last, want) {
+			t.Errorf("no %s in %s", want, last)
+		}
+	}
+	for _, x := range []db.RowQuery{q("name", "=", "short"), q("email", "Contains", "x"), q("age", ">", "1")} { // nothing longer can match, or there is no limit
+		if _, err := s.Rows(ctx, x); err != nil || strings.Contains(f.reqs[len(f.reqs)-1], "runtime") {
+			t.Errorf("%s %v", f.reqs[len(f.reqs)-1], err)
+		}
+	}
+	f.canned["POST /people/_search"] = `{"_shards":{"failed":0},"hits":{"total":{"value":7},"hits":[]}}`
+	if n, err := s.Count(ctx, q("name", "Contains", "x"), false); err != nil || n.N != 7 || !n.Exact {
+		t.Errorf("%+v %v", n, err)
+	}
+
+	// a server without runtime fields: the index alone, and a word about what it cannot answer
+	old := newFake(t)
+	old.noRuntime = true
+	s = openAt(t, old, nil)
+	for range 2 {
+		r, err := s.Rows(ctx, q("name", "LIKE", "a%"))
+		if err != nil || !strings.HasPrefix(r.Message, "5 documents have a longer text in name than its index keeps (256 characters)") {
+			t.Errorf("%+v %v", r, err)
+		}
+	}
+	refused := 0
+	for _, x := range old.reqs {
+		if strings.Contains(x, "runtime_mappings") {
+			refused++
+		}
+	}
+	if refused != 1 {
+		t.Errorf("asked %d times", refused)
+	}
+	if _, err := s.Rows(ctx, q("name", "Contains", "a b")); err != nil || !strings.Contains(strings.Join(old.reqs, "\n"), `{"match_phrase":{"name":"a b"}}`) {
+		t.Errorf("Contains without runtime fields still looks for the words: %v", err)
+	}
+}
+
+func TestShortestLimitOfAnAlias(t *testing.T) {
+	f := newFake(t)
+	ix := func(above string) string {
+		return `{"mappings":{"properties":{"c":{"type":"keyword"` + above + `},"n":{"type":"text","fields":{"keyword":{"type":"keyword"` + above + `}}}}}}`
+	}
+	f.canned["GET /all/_mapping"] = `{"a":` + ix("") + `,"b":` + ix(`,"ignore_above":9`) + `,"d":` + ix(`,"ignore_above":5`) + `}`
+	m, err := openAt(t, f, nil).(*session).loadMeta(ctx, "all")
+	if err != nil || m.by["c"].above != 5 || m.by["n"].above != 5 || len(m.fields) != 2 {
+		t.Errorf("%+v %v", m, err)
 	}
 }
 
