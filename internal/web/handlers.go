@@ -596,7 +596,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
 	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
-		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, res: res})
+		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
@@ -980,6 +980,9 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	}
 	c, err := ss.result(req.ResultID)
 	if err != nil {
+		return nil, err
+	}
+	if req.whole, err = ss.wholeRows(r, c, req.Inserts); err != nil {
 		return nil, err
 	}
 	changes, err := buildChanges(c, req)

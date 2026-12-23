@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -511,6 +512,8 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
 		}
+	case wholeRowsMsg:
+		return t.duplicateWhole(m)
 	case tableCountMsg:
 		if m.seq == t.seq {
 			t.noCount = m.err != nil
@@ -808,6 +811,89 @@ func (t *tableTab) changed(ok bool) tea.Cmd {
 	return nil // a row marked for deletion
 }
 
+// wholeRowsMsg is the page on screen read again with every column, for a copy of rows.
+type wholeRowsMsg struct {
+	seq  int
+	rows []*gridRow // the rows to copy
+	res  *db.Result
+	err  error
+}
+
+// duplicateRows copies the selected rows. With hidden columns the grid does not have the whole of a loaded row: the page is read
+// again with all columns first, or the copy would lack their values and nobody would see it.
+func (t *tableTab) duplicateRows() tea.Cmd {
+	g := t.grid
+	rows := g.selectedRowPtrs()
+	if t.hiddenCount() == 0 || !g.Editable || !slices.ContainsFunc(rows, func(r *gridRow) bool { return r.Orig != nil }) {
+		return t.changed(g.DuplicateRows())
+	}
+	seq, q := t.seq, t.query()
+	q.AsStored, q.Columns = true, nil
+	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
+		res, err := sess.Rows(ctx, q)
+		return wholeRowsMsg{seq: seq, rows: rows, res: res, err: err}
+	})
+	t.cancels = append(t.cancels, cancel)
+	return tea.Batch(cmd, t.ws.a.say("reading the hidden columns of %d row(s)…", len(rows)))
+}
+
+// duplicateWhole makes the copies that duplicateRows wanted, all of them or none.
+func (t *tableTab) duplicateWhole(m wholeRowsMsg) tea.Cmd {
+	g := t.grid
+	switch {
+	case m.seq != t.seq: // another load has replaced the rows
+		return nil
+	case m.err != nil:
+		return t.ws.a.fail(fmt.Errorf("not duplicated: the hidden columns could not be read: %w", m.err))
+	}
+	shown := make([]string, len(g.Cols))
+	for i, c := range g.Cols {
+		shown[i] = c.Name
+	}
+	var idx, loaded []int
+	var orig [][]any
+	for _, r := range m.rows {
+		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
+		if i < 0 {
+			return t.ws.a.fail(errors.New("not duplicated: the rows were changed in the meantime"))
+		}
+		if idx = append(idx, i); r.Orig != nil {
+			loaded, orig = append(loaded, i), append(orig, r.Orig)
+		}
+	}
+	filled, whole, names := db.ServerFills(t.ws.caps.Dialect, t.cols), map[int]wholeRow{}, []string{}
+	for k, at := range db.WholeRows(shown, orig, m.res) {
+		if at < 0 {
+			return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
+		}
+		var w wholeRow
+		var has map[string]json.RawMessage
+		if at < len(m.res.Docs) {
+			w.doc = m.res.Docs[at]
+			if json.Unmarshal([]byte(w.doc), &has) != nil {
+				has = nil
+			}
+		}
+		for c, col := range m.res.Columns {
+			if _, held := has[col.Name]; slices.Contains(shown, col.Name) || filled[col.Name] || has != nil && !held {
+				continue // in the grid already, the server's own, or a field the document does not have
+			}
+			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: m.res.Rows[at][c]})
+			if !slices.Contains(names, col.Name) {
+				names = append(names, col.Name)
+			}
+		}
+		whole[loaded[k]] = w
+	}
+	if !g.duplicate(idx, whole) {
+		return t.changed(false)
+	}
+	if len(names) == 0 {
+		return t.ws.a.did("duplicated %d row(s)", len(idx))
+	}
+	return t.ws.a.did("duplicated %d row(s), with the hidden %s", len(idx), strings.Join(names, ", "))
+}
+
 // readOnly says why the rows cannot be changed, and what to do where something can be done.
 func (t *tableTab) readOnly() error {
 	var key []string
@@ -947,7 +1033,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "add_row":
 		return true, t.changed(g.AddRow())
 	case "duplicate_rows":
-		return true, t.changed(g.DuplicateRows())
+		return true, t.duplicateRows()
 	case "delete_rows":
 		return true, t.changed(g.DeleteRows())
 	case "copy_rows":

@@ -31,6 +31,7 @@ const (
 type cached struct {
 	ref   db.ObjRef // zero Name = not editable
 	cols  []db.Column
+	page  db.RowQuery // what a table page was read with
 	res   *db.Result
 	stmt  string   // the query it came from, "" = a table page
 	grown db.Grown // for the rows Load more adds
