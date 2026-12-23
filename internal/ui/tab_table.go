@@ -1220,7 +1220,7 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}

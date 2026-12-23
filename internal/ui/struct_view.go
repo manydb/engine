@@ -373,7 +373,7 @@ func (t *tableTab) commitStructure() tea.Cmd {
 func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	name := t.ref.Name
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
