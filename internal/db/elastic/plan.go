@@ -23,7 +23,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range changes {
+	for i, c := range changes {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		m, err := s.metaOf(ctx, c.Name)
 		cancel()
@@ -34,7 +34,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, db.Statement{Text: text})
+		out = append(out, db.Statement{Text: text, Change: i + 1})
 	}
 	return out, nil
 }
