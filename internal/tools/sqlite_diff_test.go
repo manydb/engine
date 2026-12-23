@@ -10,6 +10,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	_ "manydb/internal/db/sqlite"
+	"manydb/internal/guard"
 )
 
 func sqliteWith(t *testing.T, script string) db.Session {
@@ -155,5 +156,25 @@ func TestSQLiteDiffRefuses(t *testing.T) {
 				t.Fatalf("%v, want %s\n%v", err, c.want, sts)
 			}
 		})
+	}
+}
+
+// A connection with masked columns, an audit log or read_only is wrapped, and its diff must be the same one.
+func TestSQLiteDiffGuarded(t *testing.T) {
+	from := sqliteWith(t, "create table e(id integer primary key, email text)")
+	to, err := guard.Wrap(sqliteWith(t, "create table e(id integer primary key, email text collate nocase unique, at text default (datetime('now')))"),
+		config.Connection{Name: "t", Driver: config.SQLite, Mask: []string{"email"}}, guard.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sts, err := SchemaDiff(sqliteTables(t, from), sqliteTables(t, to), from.PlanTable, "sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := from.Apply(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	if sts, err = SchemaDiff(sqliteTables(t, to), sqliteTables(t, from), to.PlanTable, "sqlite"); err != nil || len(sts) > 0 {
+		t.Fatalf("%v %v", sts, err)
 	}
 }
