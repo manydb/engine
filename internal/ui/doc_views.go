@@ -55,8 +55,11 @@ func parseOrdered(dec *json.Decoder) (*jnode, error) {
 	case json.Number:
 		return &jnode{kind: 'v', val: d.String()}, nil
 	default:
-		b, _ := json.Marshal(d)
-		return &jnode{kind: 'v', val: string(b)}, nil
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // & < > as they are stored
+		enc.Encode(d)
+		return &jnode{kind: 'v', val: strings.TrimSuffix(b.String(), "\n")}, nil
 	}
 }
 
@@ -310,7 +313,7 @@ func (t *docTree) view(th Theme, W, H int) string {
 		// paint keeps each piece's color and lays the cursor-row tint underneath it
 		paint := func(st lipgloss.Style, s string) string {
 			if i == t.sel {
-				st = st.Inherit(th.CurRow)
+				st = th.on(th.CurRow, st)
 			}
 			return st.Render(s)
 		}
@@ -322,9 +325,9 @@ func (t *docTree) view(th Theme, W, H int) string {
 			}
 			line += paint(th.Dim, r.guide+conn)
 		}
-		key := paint(th.Bold, r.node.key)
+		key := paint(th.Bold, oneLine(r.node.key))
 		if r.index || r.depth == 0 && r.node.kind == 'v' {
-			key = paint(th.Dim, r.node.key)
+			key = paint(th.Dim, oneLine(r.node.key))
 		}
 		if r.node.kind == 'v' {
 			if r.depth > 0 {
@@ -360,7 +363,8 @@ func (t *tableTab) jsonView(th Theme, W, H int) string {
 		t.jsonCache.lines = docLines(t.docs)
 		t.jsonCache.kinds = make([][]tokKind, len(t.jsonCache.lines)) // once per result, not per frame
 		for i, l := range t.jsonCache.lines {
-			t.jsonCache.kinds[i] = jsonKinds(l)
+			t.jsonCache.lines[i] = marks(l) // JSON may hold U+009B as it is
+			t.jsonCache.kinds[i] = jsonKinds(t.jsonCache.lines[i])
 		}
 	}
 	lines, kinds := t.jsonCache.lines, t.jsonCache.kinds

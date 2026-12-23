@@ -1040,11 +1040,11 @@ func (e *Editor) styleFor(th Theme, key int) lipgloss.Style {
 	}
 	switch {
 	case key&keySel != 0:
-		st = st.Inherit(th.SelRow)
+		st = th.on(th.SelRow, st)
 	case key&keyCurLine != 0:
-		st = st.Inherit(th.CurRow)
+		st = th.on(th.CurRow, st)
 	case key&keyStmt != 0:
-		st = st.Inherit(th.AltRow)
+		st = th.on(th.AltRow, st)
 	}
 	return st.Inherit(th.EditorBG) // editor_bg fills in where no highlight set a background
 }
@@ -1245,7 +1245,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 	}
 	tw, kw := 0, 0
 	for _, c := range e.ac.items[start : start+n] {
-		tw, kw = max(tw, width(c.Text)), max(kw, width(c.Kind))
+		tw, kw = max(tw, width(oneLine(c.Text))), max(kw, width(c.Kind))
 	}
 	tw = min(tw, 40)
 	w := min(2+tw+2+kw+1, e.W-gw) // "› text  kind "
@@ -1261,7 +1261,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 		case start+i == e.ac.sel: // Tab takes it, Enter does not
 			mark = "⇥ "
 		}
-		cell := th.Accent.Inherit(bg).Bold(true).Render(mark) + txt.Render(fit(c.Text, tw)+"  ") + th.Dim.Inherit(bg).Render(padLeft(c.Kind, kw)+" ")
+		cell := th.on(bg, th.Accent).Bold(true).Render(mark) + txt.Render(fit(oneLine(c.Text), tw)+"  ") + th.on(bg, th.Dim).Render(padLeft(c.Kind, kw)+" ")
 		line := out[y+i]
 		out[y+i] = splice(line, fit(cell, w), x, w)
 	}

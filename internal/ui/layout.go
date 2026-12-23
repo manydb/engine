@@ -133,6 +133,10 @@ func (w *Workspace) focusLabel() string {
 		return "STRUCTURE"
 	case keymap.FilterBar:
 		return "FILTER"
+	case keymap.Global:
+		if t, ok := w.tab().(*tableTab); ok { // DDL, JSON, TREE
+			return strings.ToUpper(viewNames[t.view])
+		}
 	}
 	return ""
 }
