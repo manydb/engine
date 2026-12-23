@@ -53,6 +53,12 @@ func TestOpenRecentFileOnlyListedSQL(t *testing.T) {
 	if r := e.ok("POST", "/api/files/open", map[string]any{"path": sql}); r["text"] != "select 1;" || r["name"] != "a.sql" {
 		t.Fatalf("open = %v", r)
 	}
+	bom := filepath.Join(dir, "bom.sql") // #404
+	os.WriteFile(bom, []byte("\xef\xbb\xbfselect 1;"), 0o600)
+	e.s.o.State.AddRecentFile(bom, 10)
+	if r := e.ok("POST", "/api/files/open", map[string]any{"path": bom}); r["text"] != "select 1;" {
+		t.Fatalf("a byte order mark: %q", r["text"])
+	}
 	for _, p := range []string{txt, latin, "rel.sql", "/etc/passwd", filepath.Join(dir, "other.sql")} {
 		if code, _ := e.call("POST", "/api/files/open", map[string]any{"path": p}, "tok"); code != 400 {
 			t.Errorf("%q: %d, want 400", p, code)
