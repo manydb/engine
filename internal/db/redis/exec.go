@@ -2,7 +2,6 @@ package redis
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -257,7 +256,7 @@ func render(res *db.Result, v any, limit int) {
 				res.Truncated = true
 				break
 			}
-			res.Rows = append(res.Rows, []any{e.k, replyCell(e.v)})
+			res.Rows = append(res.Rows, []any{cell(e.k), replyCell(e.v)})
 		}
 		if len(x) == 0 {
 			res.Message = "(empty map)"
@@ -277,11 +276,7 @@ func replyCell(v any) any {
 	case error:
 		return x.Error()
 	}
-	b, err := json.Marshal(jsonable(v))
-	if err != nil {
-		return fmt.Sprint(v)
-	}
-	return string(b)
+	return jsonText(jsonable(v))
 }
 
 func jsonable(v any) any {
@@ -295,11 +290,13 @@ func jsonable(v any) any {
 	case map[any]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
-			out[fmt.Sprint(k)] = jsonable(e)
+			out[db.FormatValue(cell(fmt.Sprint(k)))] = jsonable(e)
 		}
 		return out
 	case error:
 		return x.Error()
+	case string:
+		return db.FormatValue(cell(x)) // bytes that are not text as \x…, not as replacement characters
 	}
 	return finite(v)
 }
@@ -333,11 +330,4 @@ func str(v any) string {
 		return fmt.Sprintf("%g", x)
 	}
 	return fmt.Sprint(v)
-}
-
-func jsonUnmarshal(s string, v any) error {
-	if err := json.Unmarshal([]byte(s), v); err != nil {
-		return fmt.Errorf("decode %q: %w", s, err)
-	}
-	return nil
 }

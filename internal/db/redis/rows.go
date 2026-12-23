@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	goredis "github.com/redis/go-redis/v9"
+
 	"manydb/internal/db"
 )
 
@@ -97,25 +99,24 @@ func (s *session) fetch(ctx context.Context, key, typ string, start, n int) ([][
 		sig := s.streamSig(ctx, key)
 		from, pos := s.streamFrom(key, start, sig)
 		for pos < start { // skip to start in chunks without keeping them
-			ms, err := cl.XRangeN(ctx, key, from, "+", int64(min(start-pos, 1000))).Result()
+			ms, err := xrange(ctx, cl, key, from, min(start-pos, 1000))
 			if err != nil {
-				return nil, fmt.Errorf("xrange %q: %w", key, err)
+				return nil, err
 			}
 			if len(ms) == 0 {
 				return nil, nil
 			}
-			from, pos = "("+ms[len(ms)-1].ID, pos+len(ms)
+			from, pos = "("+ms[len(ms)-1].id, pos+len(ms)
 		}
-		ms, err := cl.XRangeN(ctx, key, from, "+", int64(n)).Result()
+		ms, err := xrange(ctx, cl, key, from, n)
 		if err != nil {
-			return nil, fmt.Errorf("xrange %q: %w", key, err)
+			return nil, err
 		}
 		for _, m := range ms {
-			b, _ := json.Marshal(m.Values)
-			rows = append(rows, []any{m.ID, string(b)})
+			rows = append(rows, []any{m.id, m.json()})
 		}
 		if len(ms) > 0 {
-			s.markStream(key, streamMark{start, from, sig}, streamMark{start + len(ms), "(" + ms[len(ms)-1].ID, sig})
+			s.markStream(key, streamMark{start, from, sig}, streamMark{start + len(ms), "(" + ms[len(ms)-1].id, sig})
 		}
 	default:
 		return nil, fmt.Errorf("unsupported redis type %q", typ)
@@ -124,6 +125,62 @@ func (s *session) fetch(ctx context.Context, key, typ string, start, n int) ([][
 		return window(rows, start, n), nil
 	}
 	return rows, nil
+}
+
+// streamEntry is one entry of a stream: its fields and values in turn, as they were added. The client library's own
+// type is a map, which keeps one value of a field that was given twice.
+type streamEntry struct {
+	id string
+	kv []string
+}
+
+// xrange reads up to n entries from the ID from on.
+func xrange(ctx context.Context, cl *goredis.Client, key, from string, n int) ([]streamEntry, error) {
+	reply, err := cl.Do(ctx, "XRANGE", key, from, "+", "COUNT", n).Slice()
+	if err != nil {
+		return nil, fmt.Errorf("xrange %q: %w", key, err)
+	}
+	out := make([]streamEntry, 0, len(reply))
+	for _, r := range reply {
+		e, _ := r.([]any)
+		if len(e) != 2 {
+			return nil, fmt.Errorf("xrange %q: unexpected reply %v", key, r)
+		}
+		kv, _ := e[1].([]any)
+		m := streamEntry{id: str(e[0]), kv: make([]string, len(kv))}
+		for i, v := range kv {
+			m.kv[i] = str(v)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// json is the entry as an object with the fields in their order. A value is always text, so a list says that the field
+// was given more than once.
+func (e streamEntry) json() string {
+	var names []string
+	vals := map[string][]string{}
+	for i := 0; i+1 < len(e.kv); i += 2 {
+		if _, ok := vals[e.kv[i]]; !ok {
+			names = append(names, e.kv[i])
+		}
+		vals[e.kv[i]] = append(vals[e.kv[i]], db.FormatValue(cell(e.kv[i+1])))
+	}
+	var b strings.Builder
+	for i, n := range names {
+		b.WriteString(map[bool]string{true: "{", false: ","}[i == 0])
+		b.WriteString(jsonText(db.FormatValue(cell(n))) + ":")
+		if v := vals[n]; len(v) == 1 {
+			b.WriteString(jsonText(v[0]))
+		} else {
+			b.WriteString(jsonText(v))
+		}
+	}
+	if len(names) == 0 {
+		return "{}"
+	}
+	return b.String() + "}"
 }
 
 var listSeed = maphash.MakeSeed()
@@ -287,8 +344,16 @@ func rowDoc(typ string, names []string, row []any) string {
 		}
 		m[n] = v
 	}
-	b, _ := json.Marshal(m)
-	return string(b)
+	return jsonText(m)
+}
+
+// jsonText is v as JSON with <, > and & as they are.
+func jsonText(v any) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.Encode(v)
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, _ bool) (db.Count, error) {

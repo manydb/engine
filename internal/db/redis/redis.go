@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -465,21 +464,12 @@ func (s *session) createScript(ctx context.Context, key string) (string, error) 
 	case "zset":
 		cmd("ZADD", func(r []any) []string { return []string{str(r[1]), str(r[0])} })
 	case "stream":
-		for _, r := range rows {
-			m := map[string]string{}
-			if err := jsonUnmarshal(str(r[1]), &m); err != nil {
-				return "", err
-			}
-			args := []string{"XADD", key, str(r[0])}
-			names := make([]string, 0, len(m))
-			for k := range m {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			for _, k := range names {
-				args = append(args, k, m[k])
-			}
-			add(args...)
+		es, err := xrange(ctx, s.c(), key, "-", maxLoad) // from the entries, not the rows: these hold every field as text
+		if err != nil {
+			return "", err
+		}
+		for _, e := range es {
+			add(append([]string{"XADD", key, e.id}, e.kv...)...)
 		}
 	}
 	if d, err := s.c().PTTL(ctx, key).Result(); err == nil && d > 0 {
