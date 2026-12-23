@@ -387,7 +387,9 @@ func batchLine(dialect, text string, i int) int {
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
 //   - postgres: CREATE FUNCTION / PROCEDURE ... BEGIN ATOMIC ...; END, and the (...; ...) actions of CREATE RULE
-//   - mariadb (which is mysql here): IF, CASE, LOOP, WHILE, REPEAT, FOR and BEGIN NOT ATOMIC outside a routine, see mariaBlock
+//   - mariadb (which is mysql here): IF, CASE, LOOP, WHILE, REPEAT, FOR and BEGIN NOT ATOMIC outside a routine, see flowBlock
+//   - bigquery, snowflake: the same blocks, BEGIN … END and routines, see flowBlock. A BigQuery script that starts with
+//     DECLARE, or can end at a RETURN or RAISE, runs to the end of the text
 //   - cql: BEGIN BATCH ...; APPLY BATCH
 //
 // The blocks of a T-SQL batch are put together afterwards, by joinBatches.
@@ -402,7 +404,7 @@ type bodyScan struct {
 	kind    bodyKind
 	depth   int
 	began   bool // the BEGIN of the body was seen
-	maria   mariaBlock
+	flow    flowBlock
 }
 
 type bodyKind int
@@ -413,7 +415,7 @@ const (
 	blockBody          // BEGIN ... END
 	ruleBody           // PostgreSQL's parenthesised rule actions
 	cqlBatch
-	compound // MariaDB's statements that hold others
+	compound // statements that hold others: MariaDB, BigQuery, Snowflake
 )
 
 // open reports whether the statement that starts at start goes on after the ';' at end.
@@ -423,15 +425,23 @@ func (b *bodyScan) open(text string, start, end int) bool {
 		if !mayHaveBody(b.dialect, text[start:end]) {
 			return false
 		}
-		b.kind = bodyOf(b.dialect, upper(scan(b.dialect, text[start:end])))
+		seg := text[start:end]
+		if scripted(b.dialect) {
+			seg, b.flow.dialect = plainSpace(seg), b.dialect
+		}
+		b.kind = bodyOf(b.dialect, upper(scan(b.dialect, seg)))
 	}
 	if b.kind == noBody || b.kind == batchBody {
 		return b.kind == batchBody
 	}
-	up := upper(scan(b.dialect, text[b.next:end])) // a ';' outside strings and comments: no token spans two parts
+	part := text[b.next:end] // a ';' outside strings and comments: no token spans two parts
+	if scripted(b.dialect) {
+		part = plainSpace(part)
+	}
+	up := upper(scan(b.dialect, part))
 	b.next = end
 	if b.kind == compound {
-		return b.maria.read(up)
+		return b.flow.read(up)
 	}
 	if b.kind == cqlBatch {
 		n := len(up)
@@ -484,6 +494,9 @@ func mayHaveBody(dialect, seg string) bool {
 		return myHeadRe.MatchString(seg)
 	case "postgres":
 		return createHeadRe.MatchString(seg)
+	case "bigquery", "snowflake":
+		up := upper(scanN(dialect, plainSpace(seg), 8))
+		return opensScript(dialect, up) || makesRoutine(dialect, up)
 	}
 	return dialect == "sqlite" || dialect == "oracle" || dialect == "mssql" || dialect == "cql"
 }
@@ -494,6 +507,10 @@ func bodyOf(dialect string, up []string) bodyKind {
 		return noBody
 	}
 	switch {
+	case dialect == "bigquery" && (up[0] == "DECLARE" || up[0] == "RETURN" || up[0] == "RAISE"): // a variable lives as long as the script
+		return batchBody
+	case scripted(dialect):
+		return compound // mayHaveBody asked for it
 	case dialect == "oracle" && len(up) == 1 && up[0] == "BEGIN": // BEGIN; opens no block, but a transaction on a pinned connection
 		return noBody
 	case dialect == "cql" && up[0] == "BEGIN":
