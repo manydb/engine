@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	gomysql "github.com/go-sql-driver/mysql"
+
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
 )
@@ -163,7 +165,13 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			if i > 0 && errors.Is(err, db.ErrRowGone) {
 				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
 			}
-			return s.lost(fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err), st.Text)
+			var me *gomysql.MySQLError
+			gone := s.InTx() && errors.As(err, &me) && me.Number == 1213 || !errors.Is(err, db.ErrRowGone) && !answered(err) // a deadlock or a lost connection takes the open transaction with it
+			err = s.lost(fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err), st.Text)
+			if gone {
+				return err
+			}
+			return db.StoppedAt(i, err)
 		}
 	}
 	// An open transaction keeps others from changing the tables it wrote to, so the next batch of an import need not ask

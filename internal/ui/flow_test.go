@@ -871,6 +871,27 @@ func TestFlowRowsBeforeColumnsStayReadOnlyUntilKeyKnown(t *testing.T) {
 	}
 }
 
+// #408: what the driver says about a page (documents a filter could not look into) is told once, not on every page.
+func TestTablePageMessageIsToldOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	tab := newTableTab(h.a.ws(), 99, db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable})
+	h.a.ws().tabs = append(h.a.ws().tabs, tab)
+	tab.seq = 1
+	load := func(note string) string {
+		h.a.toast = ""
+		res, _ := h.fake.Rows(nil, db.RowQuery{})
+		res.Message = note
+		tab.Handle(tableLoadedMsg{seq: 1, res: res})
+		return h.a.toast
+	}
+	for i, x := range [][2]string{{"2 documents, 100%", "2 documents, 100%"}, {"2 documents, 100%", ""}, {"", ""}, {"2 documents, 100%", "2 documents, 100%"}} {
+		if got := load(x[0]); got != x[1] {
+			t.Errorf("load %d: %q, want %q", i, got, x[1])
+		}
+	}
+}
+
 func TestFlowHiddenColumnsWaitForMetadataOnColdOpen(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()

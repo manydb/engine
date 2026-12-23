@@ -45,7 +45,9 @@ func (s *Server) processes(ss *session, r *http.Request) (any, error) {
 	for i, p := range l {
 		out[i] = map[string]any{"id": p.ID, "user": p.User, "db": p.DB, "state": p.State, "elapsedMs": p.Elapsed.Milliseconds(), "query": p.Query}
 		if p.Ends {
-			out[i]["ends"] = db.EndsNote // the page adds it to its question, and sends Ends with the kill
+			out[i]["ends"] = p.Note // the page adds it to its question, and sends Ends with the kill
+		} else if p.Note != "" {
+			out[i]["note"] = p.Note // only added to the question
 		}
 	}
 	return map[string]any{"supported": true, "processes": out}, nil
