@@ -80,7 +80,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			err = guessRefused(m, c, unread[i])
 		}
 		if err == nil {
-			st, err = planOne(withTypes(m, c, stored[i]), c)
+			if m, err = withTypes(m, c, stored[i]); err == nil {
+				st, err = planOne(m, c)
+			}
 		}
 		s.mu.Unlock()
 		if err != nil {
@@ -127,10 +129,11 @@ func copyOf(c db.Change) (_ db.Change, _ map[string]string, _ error) {
 }
 
 // withTypes is the table's structure with the types this item holds in place of the ones sampled from the table. A new value
-// that does not fit its attribute's old type may change it; the other attributes of the change keep theirs.
-func withTypes(m *tableMeta, c db.Change, stored map[string]string) *tableMeta {
+// that does not fit its attribute's old type may change it; the other attributes of the change keep theirs. Edited text of a
+// list, a map or a set that is not JSON any more is refused: it would take the place of the value as a string.
+func withTypes(m *tableMeta, c db.Change, stored map[string]string) (*tableMeta, error) {
 	if len(stored) == 0 {
-		return m
+		return m, nil
 	}
 	own := *m
 	own.attrs = maps.Clone(m.attrs)
@@ -138,10 +141,19 @@ func withTypes(m *tableMeta, c db.Change, stored map[string]string) *tableMeta {
 		if t, ok := stored[kv.Col]; ok {
 			if _, err := coerce(kv.Val, t, kv.Col); err == nil || kv.Val == db.Default {
 				own.attrs[kv.Col] = t
+				continue
+			}
+			if text, ok := kv.Val.(string); ok && nested(t) {
+				if err := checkNestedText(text, t); err != nil {
+					return nil, fmt.Errorf("attribute %s: %w", kv.Col, err)
+				}
+				if own.attrs[kv.Col] != t { // the sample has another type, which would take the JSON for a plain text
+					own.attrs[kv.Col] = "mixed"
+				}
 			}
 		}
 	}
-	return &own
+	return &own, nil
 }
 
 // guessRefused: without the item, '78' typed into an attribute that is a string in some items and a number in others can

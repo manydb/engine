@@ -61,7 +61,7 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 	return out
 }
 
-// Reshape says what a DuckDB statement may show of a masked column where ResultSources cannot follow it.
+// Reshape says what a statement may show of a masked column where ResultSources cannot follow it.
 type Reshape struct {
 	All   bool // any value of the result
 	Names bool // the names of the result's columns, which PIVOT makes of values
@@ -73,8 +73,12 @@ var reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
 // Reshaped looks at PIVOT, UNPIVOT and SUMMARIZE, which turn values into columns and columns into values. A masked column
 // that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *.
 func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
-	if dialect, _ := cutLexer(lexer); dialect != "duckdb" || !reshapeRe.MatchString(stmt) {
+	dialect, _ := cutLexer(lexer)
+	if !reshapeRe.MatchString(stmt) {
 		return r
+	}
+	if dialect != "duckdb" {
+		return pivoted(lexer, dialect, stmt, masked)
 	}
 	toks, ok := lexStatements(stmt, lexer, false, false)
 	for len(toks) > 0 && toks[0].is("(") {
@@ -96,6 +100,33 @@ func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
 	}
 	r.All = r.All || !ok
 	r.Names = r.All && (pivot || !ok)
+	return r
+}
+
+// pivoted is Reshaped for the engines that write FROM t PIVOT (max(v) FOR k IN (...)) and UNPIVOT the same way (SQL Server,
+// Oracle, Snowflake, BigQuery). The columns that change their place are always named there. The names that PIVOT gives
+// are in the statement, except on Snowflake, whose IN (ANY) and IN (SELECT ...) take them from the values.
+func pivoted(lexer, dialect, stmt string, masked func(name string) bool) (r Reshape) {
+	if !isOneOf(dialect, "mssql", "oracle", "snowflake", "bigquery") {
+		return r
+	}
+	toks, ok := lexStatements(stmt, lexer, dialect == "mssql", true)
+	if !ok {
+		return Reshape{All: true, Names: dialect == "snowflake"}
+	}
+	moved, pivot := false, false
+	for i, t := range toks {
+		if !t.is("pivot", "unpivot") {
+			continue
+		}
+		for i++; i < len(toks) && toks[i].is("xml", "include", "exclude", "nulls"); i++ {
+		}
+		if i < len(toks) && toks[i].is("(") {
+			moved, pivot = true, pivot || t.is("pivot")
+		}
+	}
+	r.All = moved && slices.ContainsFunc(toks, func(t sqlTok) bool { return t.ident() && masked(t.s) })
+	r.Names = r.All && pivot && dialect == "snowflake"
 	return r
 }
 

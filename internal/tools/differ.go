@@ -24,6 +24,7 @@ type differ struct {
 	down       bool // the reverse script: what it brings back is empty
 	splitFKs   bool // foreign keys are statements of their own that can move to the front and the end
 	fromTypes  map[string]bool
+	left       map[string]bool // tables that stay as they are because their change cannot be planned
 	alterPlans map[string][]db.Statement
 }
 
@@ -68,8 +69,10 @@ func (d *differ) refKey(owner string, fk db.ForeignKey) string {
 // foreign keys that stand in the way, creates, alters, foreign keys that had to wait.
 func (d *differ) steps() (keep, drops []Step, err error) {
 	var early, creates, alters, late, gone []Step
+	no := refusals{}
 	fail := func(t db.TableDef, err error) ([]Step, []Step, error) {
-		return nil, nil, fmt.Errorf("%s: %w", t.Name, err)
+		no[tableKey(t)] = err
+		return nil, nil, no
 	}
 
 	var added, doomed []db.TableDef
@@ -92,12 +95,17 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		t := &d.to[i]
 		if o := d.old[tableKey(*t)]; o != nil {
 			if d.alterPlans[tableKey(*t)], err = d.plan(o, t); err != nil {
-				return fail(*t, err)
-			}
-			if child := d.remadeUnder(t); child != "" {
-				return fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
+				fail(*t, err)
+			} else if child := d.remadeUnder(t); child != "" {
+				fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
 			}
 		}
+		if ref := d.keyLeftOut(t); ref != "" {
+			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
+		}
+	}
+	if len(no) > 0 {
+		return nil, nil, no
 	}
 
 	// tables on their way out: free the names a new object needs, and the keys that hold on to a changed column
@@ -222,6 +230,25 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		gone = append(gone, Step{Statement: db.Statement{Text: "DROP TABLE " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
 	return append(append(append(early, creates...), alters...), late...), gone, nil
+}
+
+// keyLeftOut is the table that a new foreign key of t references, when the key it needs there is part of a change that is left
+// out; "" for none.
+func (d *differ) keyLeftOut(t *db.TableDef) string {
+	for _, fk := range t.ForeignKeys {
+		ref := d.refKey(tableKey(*t), fk)
+		if !d.left[ref] || d.left[tableKey(*t)] {
+			continue
+		}
+		if o := d.old[tableKey(*t)]; o != nil && findFK(o.ForeignKeys, fk) != nil {
+			continue
+		}
+		r := d.new[ref]
+		if r == nil || !sameSet(keyColumns(r), fk.RefColumns) && !has(r.Indexes, func(ix db.Index) bool { return ix.Unique && sameSet(ix.Columns, fk.RefColumns) }) {
+			return fk.RefTable
+		}
+	}
+	return ""
 }
 
 // remadeUnder is a table with rows that references t while the plan of t drops it and makes it again (SQLite), on either side of
