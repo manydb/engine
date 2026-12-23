@@ -22,6 +22,12 @@ func chartLines(th Theme, rv *resultView, W, H int) []string {
 	if err != nil {
 		return []string{"", "  " + th.Err.Render("✗ "+err.Error())}
 	}
+	for i := range s.Labels {
+		s.Labels[i] = oneLine(s.Labels[i])
+	}
+	for i := range s.Series {
+		s.Series[i].Name = oneLine(s.Series[i].Name)
+	}
 	if len(s.Series) > 1 {
 		return multiChartLines(th, spec.Kind, s, W, H)
 	}

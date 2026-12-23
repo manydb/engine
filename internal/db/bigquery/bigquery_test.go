@@ -478,6 +478,9 @@ func TestCatalogDDLAndAdmin(t *testing.T) {
 	if _, err := s.PlanAdmin(db.OpRenameObject, db.ObjRef{Name: "v", Kind: db.KindView}, map[string]string{"new_name": "w"}); err == nil {
 		t.Error("renamed a view")
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 func TestReadOnly(t *testing.T) {

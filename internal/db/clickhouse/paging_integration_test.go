@@ -12,11 +12,14 @@ import (
 )
 
 // readonlyUser opens a session of an account that may not change settings.
-func readonlyUser(t *testing.T, s db.Session) db.Session {
+func readonlyUser(t *testing.T, s db.Session) db.Session { return userWith(t, s, "readonly = 1") }
+
+// userWith opens a session of an account with the given settings.
+func userWith(t *testing.T, s db.Session, settings string) db.Session {
 	t.Helper()
 	ctx := context.Background()
 	u := tmpName()
-	for _, q := range []string{"CREATE USER " + u + " IDENTIFIED BY 'x' SETTINGS readonly = 1", "GRANT SELECT ON *.* TO " + u} {
+	for _, q := range []string{"CREATE USER " + u + " IDENTIFIED BY 'x' SETTINGS " + settings, "GRANT SELECT ON *.* TO " + u} {
 		if _, err := s.Exec(ctx, q, 0); err != nil {
 			t.Fatal(err)
 		}
