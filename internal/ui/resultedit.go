@@ -182,6 +182,9 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if t.otherNames() && rv.grid.HasPending() {
 		return nil, db.ErrOtherNames
 	}
+	if err := rv.grid.BadCell(); err != nil {
+		return nil, err
+	}
 	return t.sess().Plan(rv.grid.Changes(*rv.ref))
 }
 

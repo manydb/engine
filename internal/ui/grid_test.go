@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -34,6 +35,41 @@ func TestGridNavigationAndClamp(t *testing.T) {
 	empty.Page(1, false)
 	if empty.AddRow() {
 		t.Error("read-only grid must refuse to add rows")
+	}
+}
+
+// A binary cell is edited as \x and hex digits; only PostgreSQL would read that text as bytes.
+func TestEditedBinaryCellIsSentAsBytes(t *testing.T) {
+	g := &Grid{W: 80, H: 10, Editable: true}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "data", Type: "blob"}, {Name: "note", Type: "text"}, {Name: "any"}, {Name: "n"}},
+		[][]any{{int64(1), nil, "a", []byte{1}, int64(5)}})
+	for c := 1; c <= 3; c++ {
+		g.GoCol(c, false)
+		g.SetCell(`\x00FF`)
+	}
+	g.GoCol(4, false)
+	g.SetCell("6")
+	g.AddRow()
+	g.GoCol(1, false)
+	g.SetCell(`\x0a`)
+	ch := g.Changes(db.ObjRef{Name: "t"})
+	want := []any{[]byte{0, 0xff}, `\x00FF`, []byte{0, 0xff}, int64(6)} // a blob column, a text column, a cell that held bytes, a number without a column type
+	for i, w := range want {
+		if got := ch[0].Set[i].Val; !reflect.DeepEqual(got, w) {
+			t.Errorf("%s: sent %#v, want %#v", ch[0].Set[i].Col, got, w)
+		}
+	}
+	if got := ch[1].Set[0].Val; !reflect.DeepEqual(got, []byte{0x0a}) {
+		t.Errorf("new row: sent %#v", got)
+	}
+	if err := g.BadCell(); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{`\x0`, `\x00f`, `\xzz`, "\\x41\n"} { // stored as text it would replace the bytes
+		g.SetCell(bad)
+		if err := g.BadCell(); err == nil || !strings.Contains(err.Error(), "row 2, column data: not whole bytes") {
+			t.Errorf("%q: %v", bad, err)
+		}
 	}
 }
 
