@@ -104,7 +104,11 @@ func New(e *Engine, conn config.Connection, b Backend, info, database, schema st
 
 func (s *Session) Caps() db.Capabilities {
 	c := s.E.Caps
-	if s.E.Clone == nil && !c.NoDesign { // CREATE TABLE ... AS SELECT
+	switch {
+	case s.E.Clone != nil || c.NoDesign || c.CloneNote != "":
+	case c.Dialect == "sqlite":
+		c.CloneNote = "Foreign keys and triggers are not copied."
+	default: // CREATE TABLE ... AS SELECT
 		c.CloneNote = "Only the columns and rows are copied: no keys, indexes, defaults or triggers."
 	}
 	return c
