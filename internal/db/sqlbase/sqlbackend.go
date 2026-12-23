@@ -174,7 +174,7 @@ var rowWords = map[string]bool{"SELECT": true, "WITH": true, "SHOW": true, "EXPL
 func FirstWord(stmt string) string {
 	s := stmt
 	for {
-		s = strings.TrimLeft(s, " \t\r\n(")
+		s = strings.TrimLeft(s, " \t\r\n("+db.BOM)
 		switch {
 		case strings.HasPrefix(s, "--"):
 			if i := strings.IndexByte(s, '\n'); i >= 0 {

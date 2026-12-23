@@ -37,6 +37,8 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
+		case c == BOM[0] && strings.HasPrefix(s[i:], BOM): // at the start of a word a blank, as SQLite reads it
+			i += len(BOM)
 		case dialect == "influxql":
 			end, t := influxToken(s, i, prev)
 			if t.s != "" {
