@@ -5,7 +5,8 @@ package ui
 import (
 	"fmt"
 	"image/color"
-	"math"
+
+	"manydb/internal/config"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -32,14 +33,7 @@ func drawnAs(c color.Color) color.Color {
 
 func luminance(c color.Color) float64 {
 	r, g, b, _ := c.RGBA()
-	f := func(v uint32) float64 {
-		x := float64(v>>8) / 255
-		if x <= 0.04045 {
-			return x / 12.92
-		}
-		return math.Pow((x+0.055)/1.055, 2.4)
-	}
-	return 0.2126*f(r) + 0.7152*f(g) + 0.0722*f(b)
+	return config.Luminance(float64(r>>8), float64(g>>8), float64(b>>8))
 }
 
 // contrast is the WCAG contrast (1 to 21) of two colours as the terminal draws them.
