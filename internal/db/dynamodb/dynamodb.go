@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -221,8 +222,12 @@ func (s *session) Caps() db.Capabilities {
 func (s *session) ServerInfo() string { return s.info }
 func (s *session) Close() error       { return nil }
 
+// Ping tries twice, not the eight times of other calls: those are for throttling, and a refused port would only be
+// reported after half a minute.
 func (s *session) Ping(ctx context.Context) error {
-	_, err := s.client().ListTables(ctx, &dynamodb.ListTablesInput{Limit: aws.Int32(1)})
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := s.client().ListTables(ctx, &dynamodb.ListTablesInput{Limit: aws.Int32(1)}, func(o *dynamodb.Options) { o.RetryMaxAttempts = 2 })
 	return wrap("ping", err)
 }
 

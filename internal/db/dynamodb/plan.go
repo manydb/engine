@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -60,13 +62,20 @@ func (s *session) planMeta(table string) (*tableMeta, error) {
 // NULL stores a DynamoDB NULL attribute; DEFAULT removes the attribute (UPDATE) or leaves it out (INSERT).
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
-	for _, c := range changes {
+	stored, unread := s.storedTypes(changes)
+	for i, c := range changes {
 		m, err := s.planMeta(c.Name)
 		if err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
-		st, err := planOne(m, c)
+		var st db.Statement
+		if unread[i] != nil {
+			err = guessRefused(m, c, unread[i])
+		}
+		if err == nil {
+			st, err = planOne(withTypes(m, c, stored[i]), c)
+		}
 		s.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -74,6 +83,94 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// withTypes is the table's structure with the types this item holds in place of the ones sampled from the table. A new value
+// that does not fit its attribute's old type may change it; the other attributes of the change keep theirs.
+func withTypes(m *tableMeta, c db.Change, stored map[string]string) *tableMeta {
+	if len(stored) == 0 {
+		return m
+	}
+	own := *m
+	own.attrs = maps.Clone(m.attrs)
+	for _, kv := range c.Set {
+		if t, ok := stored[kv.Col]; ok {
+			if _, err := coerce(kv.Val, t, kv.Col); err == nil || kv.Val == db.Default {
+				own.attrs[kv.Col] = t
+			}
+		}
+	}
+	return &own
+}
+
+// guessRefused: without the item, '78' typed into an attribute that is a string in some items and a number in others can
+// only be guessed. cause is why the item could not be read.
+func guessRefused(m *tableMeta, c db.Change, cause error) error {
+	for _, kv := range c.Set {
+		if _, text := kv.Val.(string); text && (m.attrs[kv.Col] == "mixed" || m.attrs[kv.Col] == "") {
+			return fmt.Errorf("attribute %s has different types in %s and this item could not be read to see which one it has: %w", kv.Col, c.Name, cause)
+		}
+	}
+	return nil
+}
+
+// storedTypes reads the types of the attributes that each update replaces, so that '77' stays a string in a table where
+// other items hold a number there. An entry is nil for other changes, and when the item could not be read; unread then says why.
+// The limit is short because the terminal UI plans on its event loop.
+func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unread []error) {
+	out, unread = make([]map[string]string, len(changes)), make([]error, len(changes))
+	cl := s.client()
+	if cl == nil { // planning without a server (unit tests)
+		return out, unread
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, c := range changes {
+		m, err := s.planMeta(c.Name)
+		if c.Kind != db.Update || err != nil {
+			continue
+		}
+		key := map[string]types.AttributeValue{}
+		s.mu.Lock() // guards m.attrs
+		for _, kv := range c.Key {
+			if m.isKey(kv.Col) {
+				if av, err := coerce(kv.Val, m.attrs[kv.Col], kv.Col); err == nil {
+					key[kv.Col] = av
+				}
+			}
+		}
+		s.mu.Unlock()
+		e := newExpr()
+		var ph []string
+		for _, kv := range c.Set {
+			ph = append(ph, e.name(kv.Col))
+		}
+		if len(key) != len(m.keys()) || len(ph) == 0 {
+			continue // planOne says what is wrong
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			got, err := cl.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(c.Name), Key: key, ConsistentRead: aws.Bool(true),
+				ProjectionExpression: aws.String(strings.Join(ph, ", ")), ExpressionAttributeNames: e.names})
+			if err != nil {
+				unread[i] = wrap("read the item", err)
+				return
+			}
+			own := map[string]string{}
+			for n, v := range got.Item {
+				if t := typeName(v); t != "NULL" {
+					own[n] = t
+				}
+			}
+			out[i] = own
+		}()
+	}
+	wg.Wait()
+	return out, unread
 }
 
 func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {
