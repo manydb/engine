@@ -81,7 +81,7 @@ func TestImportNullOptions(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"source":"csv","null_as":"\\N","empty_is_null":true,"keep_formula_quote":true}`), &req); err != nil {
 		t.Fatal(err)
 	}
-	o, err := e.s.importOpts(req)
+	o, err := e.s.importOpts("postgres", req)
 	if err != nil || o.NullAs != `\N` || !o.EmptyIsNull || !o.KeepFormulaQuote {
 		t.Fatalf("opts = %+v %v", o, err)
 	}

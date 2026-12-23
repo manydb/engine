@@ -25,19 +25,6 @@ func TestAlterColumnPlansARename(t *testing.T) {
 	}
 }
 
-func TestValidColumnType(t *testing.T) {
-	for _, ok := range []string{"int", "varchar(255)", "numeric( 10 , 2 )", "double precision", "text[]", "_int4"} {
-		if !validColumnType(ok) {
-			t.Errorf("%q should be valid", ok)
-		}
-	}
-	for _, bad := range []string{"", "int); DROP TABLE x;--", "text default 'a'", "1int", "varchar(", "int(a)", "a;b", "int -- c"} {
-		if validColumnType(bad) {
-			t.Errorf("%q should be rejected", bad)
-		}
-	}
-}
-
 func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	p := "/api/sessions/" + e.open()
@@ -103,7 +90,7 @@ func TestStructurePlanRefusesAnOutdatedDraft(t *testing.T) {
 // P1-044/045/046: client-written defaults, FK actions and index expressions cannot carry a second statement.
 func TestCheckTableDefRefusesInjection(t *testing.T) {
 	ok := &db.TableDef{Name: "t", Columns: []db.Column{{Name: "a", Type: "text", Default: "'x;y'"}}}
-	if err := checkTableDef(ok); err != nil {
+	if err := checkTableDef("postgres", ok); err != nil {
 		t.Fatalf("a ; in a string literal is data: %v", err)
 	}
 	for _, d := range []*db.TableDef{
@@ -112,7 +99,7 @@ func TestCheckTableDefRefusesInjection(t *testing.T) {
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{OnDelete: "CASCADE; DROP TABLE u; --"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a); DROP TABLE u; --"}}}},
 	} {
-		if checkTableDef(d) == nil {
+		if checkTableDef("postgres", d) == nil {
 			t.Errorf("accepted %+v", d)
 		}
 	}

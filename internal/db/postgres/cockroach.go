@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -87,6 +88,11 @@ func (s *session) crdbProcesses(ctx context.Context) ([]db.ProcessInfo, error) {
 			return nil
 		})
 	return out, err
+}
+
+// crdbShard: the hidden column behind a hash-sharded index. The server makes it from USING HASH.
+func crdbShard(col string) bool {
+	return strings.HasPrefix(col, "crdb_internal_") && strings.Contains(col, "_shard_")
 }
 
 var crdbQueryID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -329,19 +335,124 @@ func crdbTouched(body []db.Statement, self string) []string {
 type crdbDeps struct {
 	views     [][2]string // kind keyword, CREATE statement
 	viewNames []string    // qualified, in drop order
+	viewAttrs []string    // what puts back the grants and owners of the views
+	viewLater []string    // after the commit: their comments, and the grants of materialized ones, which are filled then
 	inFKs     [][3]string // referencing table, constraint name, definition
 	triggers  []string
-	grants    [][2]string // grantee, privileges
+	pk        string              // definition of the primary key; "" when it is the hidden rowid
+	checks    [][2]string         // name, definition
+	checkCols map[string][]string // check name -> its columns
+	indexes   map[string]string   // name -> CREATE INDEX
 	comment   string
 	colNotes  map[string]string
+	ixNotes   map[string]string // index name -> comment
+	conNotes  map[string]string // constraint name -> comment
+	pkName    string
+	attrs     []string          // what puts back the grants and, last, the owner
 	ownedSeqs map[string]string // column -> sequence it owns (serial)
 }
 
+var crdbWithRe = regexp.MustCompile(`(\w+) = `)
+
+// crdbNotCarried names what SHOW CREATE TABLE holds and a rebuild cannot put on the new table. A hidden column is one:
+// its values would be gone.
+func crdbNotCarried(create string) []string {
+	var out []string
+	for _, line := range strings.Split(create, "\n") {
+		l := strings.TrimSpace(line)
+		name, _, _ := strings.Cut(l, " ")
+		switch {
+		case strings.HasPrefix(l, ")"):
+			for _, m := range crdbWithRe.FindAllStringSubmatch(l, -1) {
+				if m[1] != "schema_locked" {
+					out = append(out, "the setting "+m[1])
+				}
+			}
+			for _, w := range []string{"PARTITION BY", "LOCALITY"} {
+				if strings.Contains(l, w) {
+					out = append(out, w)
+				}
+			}
+		case strings.HasPrefix(l, "CONSTRAINT ") || strings.HasPrefix(l, "INDEX ") || strings.HasPrefix(l, "UNIQUE INDEX ") || strings.HasPrefix(l, "INVERTED INDEX "):
+			if strings.Contains(l, "WITHOUT INDEX") {
+				out = append(out, "a unique constraint WITHOUT INDEX")
+			}
+		case strings.HasPrefix(l, "FAMILY "):
+			if !slices.Contains(out, "the column families") {
+				out = append(out, "the column families")
+			}
+		case strings.HasPrefix(l, "ALTER TABLE ") && strings.Contains(l, "ROW LEVEL SECURITY"), strings.HasPrefix(l, "CREATE POLICY "):
+			if !slices.Contains(out, "row-level security") {
+				out = append(out, "row-level security")
+			}
+		case strings.HasPrefix(line, "ALTER "): // of the table, an index or a partition
+			what := "what this sets: " + l
+			if strings.Contains(l, " CONFIGURE ZONE ") {
+				what = "the zone configuration"
+			}
+			if !slices.Contains(out, what) {
+				out = append(out, what)
+			}
+		case strings.HasPrefix(line, "\t") && name != "rowid" && !strings.HasPrefix(name, "crdb_internal_"): // a column
+			for _, w := range []string{"NOT VISIBLE", "ON UPDATE", "COLLATE"} {
+				if strings.Contains(l, " "+w+" ") {
+					out = append(out, w+" of the column "+name)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, error) {
-	d := &crdbDeps{colNotes: map[string]string{}, ownedSeqs: map[string]string{}}
+	d := &crdbDeps{colNotes: map[string]string{}, ixNotes: map[string]string{}, conNotes: map[string]string{}, ownedSeqs: map[string]string{}, checkCols: map[string][]string{}, indexes: map[string]string{}}
 	rel := qname(t.Schema, t.Name)
 	q := func(sql string, scan func(pgx.Rows) error) error { return s.query(ctx, sql, []any{rel}, scan) }
-	err := q(`SELECT DISTINCT dn.nspname::text, dc.relname::text, dc.relkind::text FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
+	create, err := s.strings(ctx, "SELECT create_statement FROM [SHOW CREATE TABLE "+rel+"]")
+	if err != nil || len(create) != 1 {
+		return nil, notFound("definition of "+t.Name, err)
+	}
+	if lost := crdbNotCarried(create[0]); len(lost) > 0 {
+		return nil, fmt.Errorf("a new column type or order needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
+	}
+	if err := q(`SELECT k.conname::text, k.contype::text, pg_get_constraintdef(k.oid), obj_description(k.oid, 'pg_constraint'), ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey))::text[]
+		FROM pg_constraint k WHERE k.conrelid = $1::regclass AND k.contype IN ('p', 'c', 'u', 'f') ORDER BY 1`, func(r pgx.Rows) error {
+		var name, kind, def string
+		var note *string
+		var cols []string
+		if err := r.Scan(&name, &kind, &def, &note, &cols); err != nil {
+			return err
+		}
+		if note != nil {
+			d.conNotes[name] = *note
+		}
+		if kind == "p" {
+			d.pkName = name
+		}
+		switch {
+		case kind == "p" && !slices.Equal(cols, []string{"rowid"}) || kind == "p" && slices.ContainsFunc(t.Columns, func(c db.Column) bool { return c.Name == "rowid" }):
+			d.pk = def
+		case kind == "c" && !slices.ContainsFunc(cols, crdbShard):
+			d.checks = append(d.checks, [2]string{name, def})
+			d.checkCols[name] = cols
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("constraints of %s: %w", t.Name, err)
+	}
+	if err := q(`SELECT c.relname::text, pg_get_indexdef(i.indexrelid), obj_description(i.indexrelid, 'pg_class') FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $1::regclass`, func(r pgx.Rows) error {
+		var name, def string
+		var note *string
+		err := r.Scan(&name, &def, &note)
+		d.indexes[name] = def
+		if note != nil {
+			d.ixNotes[name] = *note
+		}
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("indexes of %s: %w", t.Name, err)
+	}
+	err = q(`SELECT DISTINCT dn.nspname::text, dc.relname::text, dc.relkind::text FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
 		JOIN pg_class dc ON dc.oid = r.ev_class JOIN pg_namespace dn ON dn.oid = dc.relnamespace
 		WHERE d.refobjid = $1::regclass AND dc.oid <> d.refobjid ORDER BY 1, 2`, func(r pgx.Rows) error {
 		var sc, name, kind string
@@ -367,6 +478,25 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 			return nil, err
 		}
 		d.views = append(d.views, [2]string{map[string]string{"view": "VIEW", "matview": "MATERIALIZED VIEW"}[kind], ddl})
+		attrs, err := s.crdbOwnerAndGrants(ctx, ref.Schema, ref.Name)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.query(ctx, `SELECT obj_description($1::regclass, 'pg_class')`, []any{qname(ref.Schema, ref.Name)}, func(r pgx.Rows) error {
+			var note *string
+			err := r.Scan(&note)
+			if note != nil {
+				d.viewLater = append(d.viewLater, "COMMENT ON VIEW "+qname(ref.Schema, ref.Name)+" IS "+lit(*note))
+			}
+			return err
+		}); err != nil {
+			return nil, fmt.Errorf("comment on %s: %w", ref.Name, err)
+		}
+		if ref.Kind == db.KindMatView {
+			d.viewLater = append(d.viewLater, attrs...)
+		} else {
+			d.viewAttrs = append(d.viewAttrs, attrs...)
+		}
 	}
 	if err := q(`SELECT conrelid::regclass::text, conname::text, pg_get_constraintdef(oid) FROM pg_constraint
 		WHERE confrelid = $1::regclass AND conrelid <> confrelid AND contype = 'f' ORDER BY 1, 2`, func(r pgx.Rows) error {
@@ -385,16 +515,10 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 	}); err != nil {
 		return nil, fmt.Errorf("triggers of %s: %w", t.Name, err)
 	}
-	if err := s.query(ctx, `SELECT grantee::text, string_agg(privilege_type, ', ' ORDER BY privilege_type) FROM information_schema.role_table_grants
-		WHERE table_schema = $1 AND table_name = $2 AND grantee NOT IN ('admin', 'root') GROUP BY 1 ORDER BY 1`, []any{t.Schema, t.Name}, func(r pgx.Rows) error {
-		var g [2]string
-		err := r.Scan(&g[0], &g[1])
-		d.grants = append(d.grants, g)
-		return err
-	}); err != nil {
-		return nil, fmt.Errorf("grants on %s: %w", t.Name, err)
+	if d.attrs, err = s.crdbOwnerAndGrants(ctx, t.Schema, t.Name); err != nil {
+		return nil, err
 	}
-	if err := q(`SELECT coalesce(obj_description($1::regclass), '')`, func(r pgx.Rows) error { return r.Scan(&d.comment) }); err != nil {
+	if err := q(`SELECT coalesce(obj_description($1::regclass, 'pg_class'), '')`, func(r pgx.Rows) error { return r.Scan(&d.comment) }); err != nil {
 		return nil, err
 	}
 	if err := s.query(ctx, `SELECT a.attname::text, col_description(a.attrelid, a.attnum::int), coalesce(pg_get_serial_sequence($2::text, a.attname), '')
@@ -415,6 +539,34 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		return nil, fmt.Errorf("columns of %s: %w", t.Name, err)
 	}
 	return d, nil
+}
+
+// crdbOwnerAndGrants are the statements that give a new relation of this name the grants and the owner of the old one.
+func (s *session) crdbOwnerAndGrants(ctx context.Context, schema, name string) ([]string, error) {
+	rel := qname(schema, name)
+	var out []string
+	var owner, me string
+	if err := s.query(ctx, `SELECT pg_get_userbyid(relowner)::text, current_user::text FROM pg_class WHERE oid = $1::regclass`, []any{rel}, func(r pgx.Rows) error { return r.Scan(&owner, &me) }); err != nil {
+		return nil, fmt.Errorf("owner of %s: %w", name, err)
+	}
+	if err := s.query(ctx, `SELECT grantee::text, string_agg(privilege_type, ', ' ORDER BY privilege_type), is_grantable = 'YES' FROM information_schema.role_table_grants
+		WHERE table_schema = $1 AND table_name = $2 AND grantee NOT IN ('admin', 'root', $3) GROUP BY 1, 3 ORDER BY 1, 3`, []any{schema, name, owner}, func(r pgx.Rows) error {
+		var who, what string
+		var pass bool
+		err := r.Scan(&who, &what, &pass)
+		g := "GRANT " + what + " ON TABLE " + rel + " TO " + ident(who)
+		if pass {
+			g += " WITH GRANT OPTION"
+		}
+		out = append(out, g)
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("grants on %s: %w", name, err)
+	}
+	if owner != me {
+		out = append(out, "ALTER TABLE "+rel+" OWNER TO "+ident(owner))
+	}
+	return out, nil
 }
 
 // crdbRebuild replaces the table with a new one in the wanted shape, inside the batch's transaction, the way
@@ -464,8 +616,29 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		into = append(into, ident(c.Name))
 		from = append(from, "CAST("+ident(c.OrigName)+" AS "+c.Type+")")
 	}
-	if pk := pkOf(n); len(pk) > 0 {
+	newName := map[string]string{} // of every column that is kept
+	for _, c := range n.Columns {
+		if c.OrigName != "" {
+			newName[c.OrigName] = c.Name
+		}
+	}
+	renamed := func(cols []string) bool {
+		return slices.ContainsFunc(cols, func(c string) bool { return newName[c] != c && newName[c] != "" })
+	}
+	if pk := pkOf(n); d.pk != "" && slices.Equal(pk, pkOf(o)) && !renamed(pk) { // as it was: its order and hash sharding too
+		parts = append(parts, "  CONSTRAINT "+ident(o.Name+"_pkey")+" "+d.pk)
+	} else if d.pk == "" && slices.Equal(pk, []string{"rowid"}) { // hidden, and made again by the server
+	} else if len(pk) > 0 {
 		parts = append(parts, "  CONSTRAINT "+ident(o.Name+"_pkey")+" PRIMARY KEY ("+quoteList(pk)+")")
+	}
+	for _, ck := range d.checks {
+		cols := d.checkCols[ck[0]]
+		if renamed(cols) {
+			return nil, fmt.Errorf("rename a column of the check constraint %s in a change of its own, before or after this one", ck[0])
+		}
+		if !slices.ContainsFunc(cols, func(c string) bool { return newName[c] == "" }) { // it goes with a dropped column
+			parts = append(parts, "  CONSTRAINT "+ident(ck[0])+" "+ck[1])
+		}
 	}
 	for _, fk := range n.ForeignKeys {
 		parts = append(parts, "  "+fkSQL(fk))
@@ -480,26 +653,44 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	add("ALTER TABLE " + tmp + " RENAME TO " + ident(o.Name))
 	at := &db.TableDef{Schema: o.Schema, Name: o.Name, Columns: n.Columns}
 	for _, ix := range n.Indexes {
-		if !ix.Primary {
-			add(indexSQL(at, crdbIndex(ix)))
+		if ix.Primary {
+			continue
 		}
-	}
-	for _, g := range d.grants {
-		add("GRANT " + g[1] + " ON TABLE " + old + " TO " + ident(g[0]))
+		was := slices.ContainsFunc(o.Indexes, func(x db.Index) bool { return reflect.DeepEqual(x, ix) })
+		if def := d.indexes[ix.Name]; was && def != "" && !renamed(ix.Columns) { // as it was: STORING, DESC and USING HASH too
+			add(def)
+			continue
+		}
+		add(indexSQL(at, crdbIndex(ix)))
 	}
 	if d.comment != "" {
 		add("COMMENT ON TABLE " + old + " IS " + lit(d.comment))
-	}
-	newName := map[string]string{}
-	for _, c := range n.Columns {
-		if c.OrigName != "" {
-			newName[c.OrigName] = c.Name
-		}
 	}
 	for col, note := range d.colNotes {
 		if nn, ok := newName[col]; ok {
 			add("COMMENT ON COLUMN " + old + "." + ident(nn) + " IS " + lit(note))
 		}
+	}
+	for _, ix := range n.Indexes {
+		if note, ok := d.ixNotes[ix.Name]; ok && !ix.Primary {
+			add("COMMENT ON INDEX " + old + "@" + ident(ix.Name) + " IS " + lit(note))
+		}
+	}
+	for con, note := range d.conNotes {
+		switch {
+		case con == d.pkName:
+			if len(pkOf(n)) == 0 {
+				continue
+			}
+			con = o.Name + "_pkey"
+		case !slices.ContainsFunc(n.Indexes, func(x db.Index) bool { return x.Name == con }) && !slices.ContainsFunc(n.ForeignKeys, func(f db.ForeignKey) bool { return f.Name == con }) &&
+			!slices.ContainsFunc(parts, func(p string) bool { return strings.HasPrefix(p, "  CONSTRAINT "+ident(con)+" CHECK") }):
+			continue // it goes with the constraint
+		}
+		add("COMMENT ON CONSTRAINT " + ident(con) + " ON " + old + " IS " + lit(note))
+	}
+	if note, ok := d.ixNotes[d.pkName]; ok && len(pkOf(n)) > 0 {
+		add("COMMENT ON INDEX " + old + "@" + ident(o.Name+"_pkey") + " IS " + lit(note))
 	}
 	for col, seq := range d.ownedSeqs {
 		if nn, ok := newName[col]; ok {
@@ -513,6 +704,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	for _, v := range d.views {
 		add(strings.TrimSuffix(strings.TrimSpace(v[1]), ";"))
 	}
+	for _, a := range append(d.viewAttrs, d.attrs...) {
+		add(a)
+	}
 	dropOld := "DROP TABLE " + qname(o.Schema, oldName)
 	if len(d.inFKs) == 0 {
 		add(dropOld)
@@ -522,6 +716,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	if len(d.inFKs) > 0 { // CockroachDB fails to drop a table whose foreign keys were moved in the same transaction
 		out = append(out, db.Statement{Text: dropOld, Display: dropOld + crdbAfterCommit})
+	}
+	for _, a := range d.viewLater {
+		out = append(out, db.Statement{Text: a, Display: a + crdbAfterCommit})
 	}
 	for _, t := range d.triggers { // after the rename: written with the table's final name
 		if n.Name != o.Name {

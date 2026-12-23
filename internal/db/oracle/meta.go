@@ -116,9 +116,12 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 }
 
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
+	// The column of an expression, or of a DESC column, is a hidden one named SYS_NC00006$: show what it stands for.
 	res, err := s.Q(ctx, `SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name,
-			(SELECT COUNT(*) FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type = 'P' AND k.index_name = i.index_name)
+			(SELECT COUNT(*) FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type = 'P' AND k.index_name = i.index_name),
+			ic.descend, ie.column_expression
 		FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+		LEFT JOIN all_ind_expressions ie ON ie.index_owner = ic.index_owner AND ie.index_name = ic.index_name AND ie.column_position = ic.column_position
 		WHERE i.table_owner = :1 AND i.table_name = :2 AND i.index_type <> 'LOB'
 		ORDER BY 5 DESC, i.index_name, ic.column_position`, ref.Schema, ref.Name)
 	if err != nil {
@@ -130,7 +133,13 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		if len(out) == 0 || out[len(out)-1].Name != name {
 			out = append(out, db.Index{Name: name, Unique: sqlbase.Str(r[1]) == "UNIQUE", Algorithm: strings.ToLower(sqlbase.Str(r[2])), Primary: sqlbase.Int(r[4]) > 0})
 		}
-		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[3]))
+		col := sqlbase.Str(r[3])
+		if e := strings.TrimSpace(sqlbase.Str(r[6])); e != "" {
+			if col = e; sqlbase.Str(r[5]) == "DESC" {
+				col += " DESC"
+			}
+		}
+		out[len(out)-1].Columns = append(out[len(out)-1].Columns, col)
 	}
 	return out, nil
 }

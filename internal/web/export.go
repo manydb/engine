@@ -64,7 +64,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	sess := ss.o.Sess
 	o := export.Options{
 		Format: export.Format(req.Format), CSV: s.o.Cfg.CSV, Columns: req.Columns, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
-		Table: req.Ref.Name, Dialect: sess.Caps().Dialect, Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
+		Table: req.Ref.Name, Dialect: sess.Caps().Lexer(), Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
 	}
 	if o.Table == "" {
 		o.Table = "result"
@@ -121,7 +121,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 			write = func(w io.Writer) error { return export.Write(w, &res, o) }
 			break
 		}
-		dialect := sess.Caps().Dialect
+		dialect := sess.Caps().Lexer()
 		st := db.Split(dialect, req.Text)
 		// running it again must not change anything: only read-only statements are exported
 		if len(st) != 1 || !db.IsReadOnly(dialect, st[0].Text) {

@@ -19,6 +19,14 @@ type TxReporter interface {
 	InTx() bool
 }
 
+type ownTx struct{}
+
+// OwnTx marks the statements of a transaction that manydb opened for itself and takes back when one of them fails: a
+// driver may give its connection up to end one. A transaction of the user's is only ended by the user.
+func OwnTx(ctx context.Context) context.Context { return context.WithValue(ctx, ownTx{}, true) }
+
+func IsOwnTx(ctx context.Context) bool { return ctx.Value(ownTx{}) != nil }
+
 // TxVerb tells what a statement does to the transaction: +1 starts one (BEGIN, START TRANSACTION), -1 ends it
 // (COMMIT, ROLLBACK, END, ABORT; not ROLLBACK TO a savepoint), 0 anything else. A PL/SQL or T-SQL BEGIN … END
 // block is not a transaction start: BEGIN must stand alone or be followed by TRANSACTION / WORK / TRAN / ISOLATION.

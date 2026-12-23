@@ -150,7 +150,7 @@ func importInput(r *http.Request, spool bool, charge func(n int64) (release func
 // drain reads what is left of an upload, up to its limit.
 func drain(r *http.Request) { io.Copy(io.Discard, io.LimitReader(r.Body, maxUpload)) }
 
-func (s *Server) importOpts(req importReq) (importer.Options, error) {
+func (s *Server) importOpts(dialect string, req importReq) (importer.Options, error) {
 	switch req.Source {
 	case "csv", "json", "sql", "parquet":
 	default:
@@ -163,8 +163,8 @@ func (s *Server) importOpts(req importReq) (importer.Options, error) {
 	o.Encoding, o.OnConflict, o.ColumnTypes = req.Encoding, req.OnConflict, req.ColumnTypes
 	o.NullAs, o.EmptyIsNull, o.KeepFormulaQuote = req.NullAs, req.EmptyIsNull, req.KeepFormulaQuote
 	for col, typ := range req.ColumnTypes {
-		if !validColumnType(typ) {
-			return importer.Options{}, bad("invalid type %q for column %q", typ, col)
+		if err := db.CheckType(dialect, typ); err != nil {
+			return importer.Options{}, bad("invalid type %q for column %q: %v", typ, col, err)
 		}
 	}
 	switch req.OnConflict {
@@ -187,7 +187,7 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 	}
 	defer cleanup()
 	defer drain(r) // the preview needs only the start of the file
-	o, err := s.importOpts(req)
+	o, err := s.importOpts(ss.o.Sess.Caps().Dialect, req)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +228,7 @@ func (s *Server) importStart(ss *session, r *http.Request) (any, error) {
 		}
 		return func() { ss.release(n) }, nil
 	}, func(req importReq) (err error) {
-		if o, err = s.importOpts(req); err != nil {
+		if o, err = s.importOpts(ss.o.Sess.Caps().Dialect, req); err != nil {
 			return err
 		}
 		o.Driver = ss.conn.Driver

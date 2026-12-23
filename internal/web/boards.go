@@ -95,7 +95,7 @@ func (s *Server) boardRun(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dialect := ss.o.Sess.Caps().Dialect
+	dialect := ss.o.Sess.Caps().Lexer()
 	for _, p := range b.Panels { // a board file must not become a write path around safe mode
 		if !panelRuns(p) {
 			continue

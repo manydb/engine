@@ -238,7 +238,7 @@ func (t *tableTab) exportFiltered() tea.Cmd {
 }
 
 func (t *tableTab) showFilterSQL() tea.Cmd {
-	d, ok := db.DialectFor(t.ws.caps.Dialect)
+	d, ok := db.DialectFor(t.ws.caps.Lexer())
 	if !ok {
 		return t.ws.a.say("filter SQL is only shown for SQL engines")
 	}

@@ -10,7 +10,7 @@ import (
 
 func init() { db.Register(postgres.New(config.Redshift, adjust)) }
 
-// No indexes, no pg_stat_activity, and EXPLAIN is plain text.
+// No indexes, no pg_stat_activity, EXPLAIN is plain text, and a backslash always escapes in a string.
 func adjust(c *db.Capabilities) {
-	c.Triggers, c.MatViews, c.Indexes, c.ProcessList, c.Explain = false, false, false, false, "text"
+	c.Triggers, c.MatViews, c.Indexes, c.ProcessList, c.Explain, c.Strings = false, false, false, false, "text", db.LexRedshift
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"manydb/internal/db"
@@ -18,7 +19,11 @@ type pinned struct {
 	p  *pool
 	mu sync.Mutex
 	c  *conn // nil once closed
+
+	escapes atomic.Bool // backslashEscapes after the last statement
 }
+
+func (s *pinned) Caps() db.Capabilities { return s.capsAs(&s.escapes) }
 
 // Pin lends one connection for as long as the returned session is open (see db.Pinner).
 func (s *session) Pin(ctx context.Context) (db.Session, error) {
@@ -31,7 +36,9 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 	if sc := db.ScriptOf(ctx); sc != nil {
 		return s.script(ctx, sc, p, c)
 	}
-	return &pinned{session: s, p: p, c: c}, nil
+	pin := &pinned{session: s, p: p, c: c}
+	pin.escapes.Store(c.backslashEscapes())
+	return pin, nil
 }
 
 // script is the connection of a dump (see db.ForScript). What the dump sets, such as its search_path, holds for all
@@ -57,13 +64,15 @@ func (s *session) script(ctx context.Context, sc *db.Script, p *pool, c *conn) (
 		p.put(c)
 		return nil, err
 	}
-	return script{&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, pool: p, held: c, dbName: p.name, schema: s.CurrentSchema(), version: s.version, cols: map[string][]string{}}, s, sc}, nil
+	on := &session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, pool: p, held: c, dbName: p.name, schema: s.CurrentSchema(), version: s.version, cols: map[string][]string{}}
+	on.escapes.Store(c.backslashEscapes())
+	return script{on, s, sc}, nil
 }
 
 func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
 	plain := s.crdb && !s.sc.Open
 	for _, st := range stmts {
-		if s.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly("postgres", st.Text) {
+		if s.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 			return errReadOnly
 		}
 		plain = plain && db.TxVerb("postgres", st.Text) == 0
@@ -115,7 +124,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	if s.c == nil {
 		return nil, errors.New("pinned session closed")
 	}
-	if s.session.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
+	if s.session.c.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) {
 		return nil, errReadOnly
 	}
 	if db.CopyFromStdin(stmt) {
@@ -136,6 +145,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 		limit = 0
 	}
 	res, err := s.c.fetch(ctx, s.p, sql, nil, limit)
+	s.escapes.Store(s.c.backslashEscapes())
 	if err != nil {
 		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
 	}
@@ -181,7 +191,7 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		return errors.New("pinned session closed")
 	}
 	for _, st := range stmts {
-		if s.session.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly("postgres", st.Text) {
+		if s.session.c.ReadOnly && !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 			return errReadOnly
 		}
 	}

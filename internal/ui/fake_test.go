@@ -440,7 +440,8 @@ func (f *fakeSession) PlanUser(c db.UserChange) ([]db.Statement, error) {
 type pinnedFake struct {
 	*fakeSession
 	owner  *fakeSession
-	closed bool
+	closed atomic.Bool
+	stuck  chan struct{} // Close waits for it, as it does for a statement that waits for a lock
 	execs  []string
 	name   string // the database a USE on this connection went to
 }
@@ -461,7 +462,13 @@ func (p *pinnedFake) Exec(ctx context.Context, stmt string, limit int) (*db.Resu
 	}
 	return p.fakeSession.Exec(ctx, stmt, limit)
 }
-func (p *pinnedFake) Close() error { p.closed = true; return nil }
+func (p *pinnedFake) Close() error {
+	if p.stuck != nil {
+		<-p.stuck
+	}
+	p.closed.Store(true)
+	return nil
+}
 
 func (f *fakeSession) Pin(context.Context) (db.Session, error) {
 	p := &pinnedFake{fakeSession: f, owner: f}
@@ -525,11 +532,13 @@ func cursorHarness(t *testing.T, n int) (*harness, *cursorFake) {
 	return h, cf
 }
 
-func (h *harness) wantClosed(c *fakeCursor) {
+func (h *harness) wantClosed(c *fakeCursor) { h.t.Helper(); h.waitClosed(&c.closed) }
+
+func (h *harness) waitClosed(closed *atomic.Bool) {
 	h.t.Helper()
-	for i := 0; !c.closed.Load(); i++ { // closed off the UI loop
+	for i := 0; !closed.Load(); i++ { // closed off the UI loop
 		if i > 200 {
-			h.t.Fatal("the cursor is still open")
+			h.t.Fatal("still open")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

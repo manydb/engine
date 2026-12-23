@@ -62,3 +62,16 @@ func TestResultSources(t *testing.T) {
 		}
 	}
 }
+
+// Where a string or a comment ends decides which column a result shows: the masks go by it.
+func TestResultSourcesReadStringsLikeTheServer(t *testing.T) {
+	for _, c := range [][2]string{
+		{"mysql", `SELECT 'a\'', email AS x, ''`}, {"mysql+plain", `SELECT 'a\', email AS x, ''`}, {"mysql+ansi", `SELECT "a\", email AS x, ''`}, {"mysql", "SELECT 1 # it's\n, email AS x, ''"}, {"mysql", "SELECT 1, /*!40000 email AS x */"},
+		{"postgres", `SELECT E'a\'', email AS x, ''`}, {"postgres", "SELECT $$it's$$, email AS x, ''"}, {"postgres", "SELECT 1 /* /* */ ' */, email AS x, ''"}, {"postgres", "SELECT 1 -- '\r, email AS x, ''"}, {"postgres+escapes", `SELECT 'a\'', email AS x, ''`},
+		{"clickhouse", `SELECT 'a\'', email AS x, ''`}, {"oracle", "SELECT q'[it's]', email AS x, ''"}, {"bigquery", "SELECT '''it's''', email AS x, ''"}, {"mssql", "SELECT 1 /* /* */ ' */, email AS x, ''"}, {"sqlite", `SELECT 'a\', email AS x, ''`},
+	} {
+		if got := ResultSources(c[0], c[1], []string{"a", "x", "b"})[1]; !slices.Contains(got, "email") {
+			t.Errorf("%s: %s: x comes from %q", c[0], c[1], got)
+		}
+	}
+}

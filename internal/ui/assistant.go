@@ -283,7 +283,7 @@ func (w *Workspace) runSQL(sql string) tea.Cmd {
 		}
 		return cmd
 	}
-	if db.IsReadOnly(w.caps.Dialect, sql) {
+	if db.IsReadOnly(w.caps.Lexer(), sql) {
 		return run()
 	}
 	w.a.push(&confirmDlg{title: "Run a statement that changes data?", lines: []string{sql}, yes: "Run", danger: true, onYes: run})

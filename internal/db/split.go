@@ -38,6 +38,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		out = splitES(text)
 		return out, slices.Repeat([]string{term}, len(out))
 	}
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
@@ -100,7 +101,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			if pg && c == '\'' && i > 0 && (text[i-1] == 'E' || text[i-1] == 'e') && (i < 2 || !isWord(text[i-2])) {
 				backslash = true // E'...' strings treat backslash as an escape
 			}
-			i = skipQuoted(text, i, backslash)
+			i = skipQuoted(text, i, escapes(lex, c, backslash))
 		case c == '[' && r.bracket: // SQLite and SQL Server [identifier]
 			i = bracketEnd(text, i, r.nested)
 		case pg && (isWord(c) || c > 127):
@@ -331,7 +332,7 @@ func batchLine(dialect, text string, i int) int {
 
 // bodyScan tells whether a ';' is still inside a routine body, where it ends an inner statement:
 //   - sqlite: CREATE TRIGGER ... BEGIN ...; END (CASE ... END inside is counted)
-//   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
+//   - oracle: an anonymous block (BEGIN / DECLARE), WITH FUNCTION ... or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
 //     BODY runs to a line holding only /
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
@@ -431,7 +432,7 @@ func bodyOf(dialect string, up []string) bodyKind {
 	switch {
 	case dialect == "cql" && up[0] == "BEGIN":
 		return cqlBatch
-	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE"):
+	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE" || up[0] == "WITH" && len(up) > 1 && (up[1] == "FUNCTION" || up[1] == "PROCEDURE")):
 		return batchBody
 	case up[0] != "CREATE" && up[0] != "ALTER":
 		return noBody

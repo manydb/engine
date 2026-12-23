@@ -53,11 +53,12 @@ func RerunNotice(why string) string {
 }
 
 // CursorStatement reports a statement a cursor may keep open: one plain SELECT / WITH that writes and locks nothing.
-func CursorStatement(dialect, stmt string) bool {
-	if _, ok := DialectFor(dialect); !ok || !IsReadOnly(dialect, stmt) || len(Split(dialect, stmt)) != 1 {
+func CursorStatement(lexer, stmt string) bool {
+	if _, ok := DialectFor(lexer); !ok || !IsReadOnly(lexer, stmt) || len(Split(lexer, stmt)) != 1 {
 		return false
 	}
-	up := upper(scan(dialect, stmt))
+	dialect, _ := cutLexer(lexer)
+	up := upper(scan(lexer, stmt))
 	if len(up) == 0 || up[0] != "SELECT" && up[0] != "WITH" || hasAny(up, "INTO", "FOR", "LOCK") || ChangesSession(dialect, stmt) {
 		return false
 	}
