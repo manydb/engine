@@ -101,12 +101,17 @@ func DataDiff(from, to *db.Result, pk []string) []db.Change {
 // because they would collapse into one and their changes would be missed. cols are the columns of the table the
 // changes are written to: what its server computes is not written.
 func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) ([]db.Change, error) {
+	if db.DocumentJSON(dialect) && len(from.Docs) == len(from.Rows) && len(to.Docs) == len(to.Rows) {
+		return docDiff(from, to, pk, cols)
+	}
 	out, dup := dataDiff(from, to, pk)
 	if dup {
-		return nil, errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
+		return nil, errDuplicate
 	}
 	return writable(out, dialect, cols), nil
 }
+
+var errDuplicate = errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
 
 // writable drops what the server refuses to be told: generated columns and SQL Server's rowversion everywhere, and
 // always-identity columns in an update; an insert keeps those (Change.KeepIdentity). An update left empty goes.

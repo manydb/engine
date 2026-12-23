@@ -277,25 +277,9 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if err != nil {
 				return err
 			}
-			if len(pk) == 0 {
-				for _, c := range fc {
-					if c.PK {
-						pk = append(pk, c.Name)
-					}
-				}
-			}
-			in := map[string]bool{}
-			for _, c := range tc {
-				in[c.Name] = true
-			}
-			var cols []string
-			for _, c := range fc {
-				if in[c.Name] {
-					cols = append(cols, c.Name)
-				}
-			}
-			if len(cols) == 0 {
-				return fmt.Errorf("the tables have no column in common")
+			pk, cols, err := tools.DiffColumns(sess.Caps().Dialect, fc, tc, pk)
+			if err != nil {
+				return err
 			}
 			limit := w.a.d.State.RowLimit(w.conn.Name, w.a.d.Cfg.General.RowLimit) // same limit as the web
 			var sorts []db.Sort

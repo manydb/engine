@@ -315,6 +315,16 @@ func coerce(v any, typ, col string) (types.AttributeValue, error) {
 			return &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)}, nil
 		}
 		return nil, fmt.Errorf("attribute %s: expression %s is not supported by DynamoDB", col, x)
+	case db.DocValue:
+		j, err := parseJSON(string(x))
+		if err != nil {
+			return bad(err)
+		}
+		a, err := fromJSON(j)
+		if err != nil {
+			return bad(err)
+		}
+		return a, nil
 	case db.JSONValue: // an imported item says itself what each value is; plain JSON has no sets, so the column decides for an array
 		j, err := parseJSON(string(x))
 		if err != nil {

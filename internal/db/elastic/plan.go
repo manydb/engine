@@ -98,14 +98,14 @@ func (s *session) planOne(m *meta, c db.Change, found map[string]version) (strin
 			case kv.Val == db.Default || db.IsNull(kv.Val) || kv.Val == db.Empty:
 			default:
 				id = db.FormatValue(kv.Val)
-				if j, ok := kv.Val.(db.JSONValue); ok && json.Unmarshal([]byte(j), &id) != nil && !jsonNum.MatchString(id) {
+				if isJSON(kv.Val) && json.Unmarshal([]byte(id), &id) != nil && !jsonNum.MatchString(id) {
 					return "", fmt.Errorf("_id: %s is not a text", id)
 				}
 			}
 			continue
 		}
 		f, ok := m.by[kv.Col]
-		if _, typed := kv.Val.(db.JSONValue); !ok && !typed && !(c.Kind == db.Insert && db.IsNull(kv.Val)) { // a document of a file brings its new fields along
+		if !ok && !isJSON(kv.Val) && !(c.Kind == db.Insert && db.IsNull(kv.Val)) { // a document of a file brings its new fields along
 			return "", fmt.Errorf("%s is not in the mapping of %s: change it with a raw request", kv.Col, c.Name)
 		}
 		if kv.Val == db.Default { // leaves the field out
@@ -152,6 +152,15 @@ func (s *session) planOne(m *meta, c db.Change, found map[string]version) (strin
 	return "POST /" + esc(index) + "/_update/" + esc(id) + query + "\n" + pretty(body), nil
 }
 
+// isJSON: the value is JSON text already.
+func isJSON(v any) bool {
+	switch v.(type) {
+	case db.JSONValue, db.DocValue:
+		return true
+	}
+	return false
+}
+
 var (
 	jsonInt = regexp.MustCompile(`^-?(0|[1-9]\d*)$`)
 	jsonNum = regexp.MustCompile(`^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$`)
@@ -161,6 +170,8 @@ var (
 func value(f field, v any) (json.RawMessage, error) {
 	switch x := v.(type) {
 	case db.JSONValue:
+		return json.RawMessage(x), nil
+	case db.DocValue:
 		return json.RawMessage(x), nil
 	case db.Expr:
 		return nil, fmt.Errorf("%s: Elasticsearch stores values, not expressions like %s", f.name, string(x))
