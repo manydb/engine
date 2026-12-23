@@ -221,6 +221,38 @@ func TestAuditAPIPages(t *testing.T) {
 	}
 }
 
+// Entries of an import are long: a page of them is bounded by its size, whatever limit is asked for.
+func TestAuditAPIPagesOfLongStatements(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	e := newEnvCfg(t, "", func(c *config.Config) { c.Security.Audit, c.Security.AuditFile = true, path })
+	log := guard.Open(path)
+	const n = 70
+	for i := 1; i <= n; i++ {
+		log.Write(guard.Entry{Time: time.Unix(int64(i), 0), Connection: "c1", Statement: fmt.Sprintf("%d %s", i, strings.Repeat("x", 40_000))})
+	}
+	next, pages := n, 0
+	for before := ""; ; pages++ {
+		out := e.ok("GET", "/api/audit?limit=5000&before="+before, nil)
+		entries, text := out["entries"].([]any), 0
+		for i := len(entries) - 1; i >= 0; i-- {
+			stmt := entries[i].(map[string]any)["statement"].(string)
+			if text += len(stmt); !strings.HasPrefix(stmt, fmt.Sprintf("%d x", next)) {
+				t.Fatalf("page %d: want entry %d, got %.10q", pages, next, stmt)
+			}
+			next--
+		}
+		if len(entries) == 0 || text > guard.PageText {
+			t.Fatalf("page %d has %d entries with %d bytes", pages, len(entries), text)
+		}
+		if before = out["older"].(string); before == "" {
+			break
+		}
+	}
+	if next != 0 || pages != 2 {
+		t.Errorf("%d entries were not in any page; the last page is number %d", next, pages)
+	}
+}
+
 func TestNotebookAPI(t *testing.T) {
 	e := newEnv(t, "")
 	id := e.open()

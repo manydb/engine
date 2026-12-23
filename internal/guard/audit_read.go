@@ -12,8 +12,11 @@ import (
 	"strings"
 )
 
-// PageSize is how many entries the audit log viewers read at a time (the web app asks for the same number).
-const PageSize = 2000
+// A page of the audit log viewers and of the web API ends at whichever comes first.
+const (
+	PageSize = 2000    // entries (the web app asks for the same number)
+	PageText = 1 << 20 // bytes of statements and errors: an import logs entries of many KB, and drawing them takes the time
+)
 
 var (
 	// ErrMoved says that the log is no longer the file that Query.Before was read from.
@@ -32,6 +35,7 @@ type Query struct {
 	Connection string // only this connection's; "" = all
 	Filter     string // a case-insensitive substring of the connection, statement, user or error; "" = all
 	Limit      int    // the newest that match; <= 0 = all
+	Text       int    // at most this many bytes of statements and errors, but always one entry; <= 0 = any size
 	Before     string // the older value of the page before this one; "" = from the end of the log
 }
 
@@ -69,6 +73,7 @@ func readPage(f io.ReaderAt, end int64, q Query) (es []Entry, older string, err 
 		}
 	}
 	filter := strings.ToLower(q.Filter)
+	text, first := 0, "" // first: the place of the oldest entry in es
 	err = linesBackwards(f, end, func(line []byte, at int64) bool {
 		var e Entry
 		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &e) != nil || e.Time.IsZero() {
@@ -80,14 +85,20 @@ func readPage(f io.ReaderAt, end int64, q Query) (es []Entry, older string, err 
 		if filter != "" && !strings.Contains(strings.ToLower(e.Connection+"\n"+e.Statement+"\n"+e.User+"\n"+e.Error), filter) {
 			return true
 		}
-		es = append(es, e)
-		if q.Limit > 0 && len(es) == q.Limit {
-			if at > 0 {
-				older = mark(line, at)
-			}
+		text += len(e.Statement) + len(e.Error)
+		if q.Text > 0 && text > q.Text && len(es) > 0 { // this one starts the next page
+			older = first
 			return false
 		}
-		return true
+		es = append(es, e)
+		full := q.Limit > 0 && len(es) == q.Limit
+		if at > 0 && (full || q.Text > 0) {
+			first = mark(line, at)
+		}
+		if full {
+			older = first
+		}
+		return !full
 	})
 	if err != nil {
 		return nil, "", err
