@@ -140,6 +140,15 @@ func (s *session) audit(action, stmt string, start time.Time, rows int64, err er
 	return s.o.Audit.Write(e)
 }
 
+// Because adds to the error of a statement that was stopped why it was, when ctx knows more than "context canceled".
+func Because(ctx context.Context, err error) error {
+	why := context.Cause(ctx)
+	if err == nil || why == nil || why == ctx.Err() || errors.Is(err, why) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", why, err)
+}
+
 // before writes the intent of a write before it runs: a statement that changes data must not run when the audit
 // log cannot record it. Reads are logged after they ran only.
 func (s *session) before(action, stmt string) error {
@@ -241,6 +250,7 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	}
 	start := time.Now()
 	res, err := run()
+	err = Because(ctx, err)
 	var n int64
 	if res != nil {
 		n = res.Affected
