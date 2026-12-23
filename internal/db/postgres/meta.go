@@ -144,7 +144,7 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 			(SELECT coalesce(array_agg(CASE WHEN i.indkey[k - 1] <> 0
 				THEN (SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1])
 				ELSE pg_get_indexdef(i.indexrelid, k, true) END ORDER BY k), '{}')::text[] FROM generate_series(1, i.indnkeyatts::int) k),
-			pg_get_indexdef(i.indexrelid),
+			coalesce(pg_get_indexdef(i.indexrelid), ''),
 			ARRAY(SELECT i.indkey[k - 1] <> 0 FROM generate_series(1, i.indnkeyatts::int) k)
 		FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = ic.relam
@@ -156,8 +156,9 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 			if err := r.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Algorithm, &ix.Condition, &ix.Columns, &def, &isCol); err != nil {
 				return err
 			}
-			if s.crdb { // its definition text has parts of its own (ASC, STORING)
+			if s.crdb {
 				ix.Algorithm = crdbAlgo(ix.Algorithm)
+				crdbIndexDetails(&ix, isCol, def)
 			} else {
 				indexDetails(&ix, isCol, def)
 			}
