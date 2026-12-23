@@ -234,7 +234,7 @@ func (a *App) storeConns(next []config.Connection, first func() error, done func
 	}
 	a.connsBusy = true
 	next = slices.Clone(next)
-	path := a.d.ConnPath
+	path, before, after := a.d.ConnPath, slices.Clone(a.d.Conns), slices.Clone(next)
 	return a.offWrite("", "the connections", func() error {
 		if first != nil {
 			if err := first(); err != nil {
@@ -249,11 +249,33 @@ func (a *App) storeConns(next []config.Connection, first func() error, done func
 		return err
 	}, func(err error) tea.Cmd {
 		a.connsBusy = false
-		if err == nil {
-			a.d.Conns = next
+		if err != nil {
+			return done(err)
 		}
-		return done(err)
+		a.d.Conns = next
+		kept := a.listChanged(before, after)
+		return tea.Batch(done(nil), kept)
 	})
+}
+
+// listChanged makes what is stored per connection, and the open workspaces, follow a saved change of the list.
+func (a *App) listChanged(before, after []config.Connection) tea.Cmd {
+	chats := a.d.Chats
+	if chats == nil {
+		chats = store.DefaultChats()
+	}
+	err := store.Kept{State: a.d.State, Hist: a.d.Hist, Chats: chats}.ListChanged(before, after)
+	if from, to := store.Renamed(before, after); to != "" {
+		for _, w := range a.wss {
+			if w.conn.Name == from {
+				w.conn.Name = to
+			}
+		}
+	}
+	if err != nil {
+		return a.fail(err)
+	}
+	return nil
 }
 
 // saveFile fills the file at path off the UI loop and says so with said once it is there.
