@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -225,7 +226,8 @@ func auditStyle(th Theme, line string) lipgloss.Style {
 	return th.Dim
 }
 
-// auditLogAction shows the newest audit entries of this connection (all connections with "a", a filter with "/").
+// auditLogAction shows the newest audit entries of this connection (all connections with "a", a filter with "/",
+// older entries with "o").
 func (w *Workspace) auditLogAction() tea.Cmd {
 	a := w.a
 	sec := a.d.Cfg.Security
@@ -233,52 +235,65 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 		return a.say("the audit log is off: set audit = true under [security]")
 	}
 	var show func(conn, text string) tea.Cmd
-	var list func(es []guard.Entry, conn, text string) tea.Cmd
 	show = func(conn, text string) tea.Cmd {
+		q := guard.Query{Connection: conn, Filter: text, Limit: guard.PageSize}
 		var es []guard.Entry
-		return w.a.offLoop("", func() (err error) { es, err = guard.Read(sec.AuditFile, text, 0); return err }, func(err error) tea.Cmd {
+		var older string
+		return a.offLoop("", func() (err error) { es, older, err = guard.ReadPage(sec.AuditFile, q); return err }, func(err error) tea.Cmd {
 			if err != nil {
 				return a.fail(err)
 			}
-			return list(es, conn, text)
-		})
-	}
-	list = func(es []guard.Entry, conn, text string) tea.Cmd {
-		if conn != "" {
-			kept := es[:0:0]
-			for _, e := range es {
-				if e.Connection == conn {
-					kept = append(kept, e)
+			dlg := &textViewDlg{title: "Audit log: " + cmp.Or(conn, "all connections"), lines: auditLines(es), style: auditStyle}
+			if len(es) == 0 {
+				dlg.lines = []string{"no statements logged yet"}
+				if text != "" {
+					dlg.lines = []string{"nothing matches " + strconv.Quote(text)}
 				}
 			}
-			es = kept
-		}
-		if len(es) > 500 {
-			es = es[len(es)-500:]
-		}
-		lines := auditLines(es)
-		if len(lines) == 0 {
-			lines = []string{"no statements logged yet"}
 			if text != "" {
-				lines = []string{"nothing matches " + strconv.Quote(text)}
+				dlg.title += " · " + strconv.Quote(text)
 			}
-		}
-		title := "Audit log: " + cmp.Or(conn, "all connections")
-		if text != "" {
-			title += " · " + strconv.Quote(text)
-		}
-		acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
-			f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
-				func(v map[string]string) tea.Cmd { return show(conn, strings.TrimSpace(v["text"])) })
-			f.onCancel = func() tea.Cmd { return show(conn, text) }
-			a.push(f)
+			acts := []viewAction{{Key: "/", Label: "/: filter", Do: func() tea.Cmd {
+				f := newForm("Filter the audit log", []formField{{Key: "text", Label: "Text", Kind: fText, Value: text, Hint: "in the statement, user, connection or error; empty shows all"}},
+					func(v map[string]string) tea.Cmd { return show(conn, strings.TrimSpace(v["text"])) })
+				f.onCancel = func() tea.Cmd { return show(conn, text) }
+				a.push(f)
+				return nil
+			}}}
+			if conn != "" {
+				acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
+			}
+			dlg.actions = acts
+			reading := false
+			if older != "" {
+				dlg.actions = append(slices.Clip(acts), viewAction{Key: "o", Label: "o: load older", Do: func() tea.Cmd {
+					a.push(dlg)  // an action closes its dialog: the log stays, where it was scrolled to
+					if reading { // the same page twice otherwise
+						return nil
+					}
+					reading, q.Before = true, older
+					var es []guard.Entry
+					var next string
+					page := q
+					return a.offLoop("", func() (err error) { es, next, err = guard.ReadPage(sec.AuditFile, page); return err }, func(err error) tea.Cmd {
+						reading = false
+						if err != nil {
+							return a.fail(err)
+						}
+						dlg.lines = append(dlg.lines, auditLines(es)...)
+						if older = next; older == "" {
+							dlg.actions = acts
+						}
+						if len(es) == 0 {
+							return a.say("no older entries")
+						}
+						return nil
+					})
+				}})
+			}
+			a.push(dlg)
 			return nil
-		}}}
-		if conn != "" {
-			acts = append(acts, viewAction{Key: "a", Label: "a: all connections", Do: func() tea.Cmd { return show("", text) }})
-		}
-		a.push(&textViewDlg{title: title, lines: lines, actions: acts, style: auditStyle})
-		return nil
+		})
 	}
 	return show(w.conn.Name, "")
 }

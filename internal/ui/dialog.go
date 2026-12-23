@@ -847,14 +847,19 @@ type viewAction struct {
 }
 
 type textViewDlg struct {
-	title   string
-	danger  bool // an error: red frame
+	title  string
+	danger bool // an error: red frame
+	// replace lines or append to it: whoever changes a line in place must reset wrapW, or the old text stays
 	lines   []string
 	actions []viewAction
 	style   func(th Theme, line string) lipgloss.Style // the style of one of lines, nil = plain text
 	top     int
-	wrap    int
 	armed   time.Time // as confirmDlg.armed
+	// lines wrapped to a width, and which line each came from: kept while the dialog scrolls (the audit log is long)
+	wrapped  []string
+	from     []int
+	wrapW, n int
+	first    *string // where lines started when it was wrapped: other lines of the same number are wrapped again
 }
 
 func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
@@ -890,20 +895,27 @@ func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 
 func (t *textViewDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 110)
-	var all []string
-	for _, l := range t.lines {
-		part := wordWrap(l, w-4)
-		if t.style != nil {
-			st := t.style(th, l)
-			for i := range part {
-				part[i] = st.Render(part[i])
+	var first *string
+	if len(t.lines) > 0 {
+		first = &t.lines[0]
+	}
+	if t.wrapW != w || t.n != len(t.lines) || t.first != first {
+		t.wrapped, t.from, t.wrapW, t.n, t.first = nil, nil, w, len(t.lines), first
+		for i, l := range t.lines {
+			for _, part := range wordWrap(l, w-4) {
+				t.wrapped, t.from = append(t.wrapped, part), append(t.from, i)
 			}
 		}
-		all = append(all, part...)
 	}
+	all := t.wrapped
 	vis := max(4, maxH-8)
 	t.top = clamp(t.top, 0, max(0, len(all)-vis))
-	body := all[t.top:min(len(all), t.top+vis)]
+	body := slices.Clone(all[t.top:min(len(all), t.top+vis)])
+	if t.style != nil {
+		for i := range body {
+			body[i] = t.style(th, t.lines[t.from[t.top+i]]).Render(body[i])
+		}
+	}
 	hint := "Esc/q: close   ↑↓ PgUp/PgDn: scroll"
 	for _, a := range t.actions {
 		if a.Label != "" { // an unlabeled action is an alias of a labeled one

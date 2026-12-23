@@ -246,7 +246,7 @@ func (t *tableTab) showFilterSQL() tea.Cmd {
 	for _, c := range t.cols {
 		names = append(names, c.Name)
 	}
-	sql, err := db.WhereText(d, t.applied(), names) // the WHERE the rows on screen came from
+	sql, err := db.WhereText(d.WithColumns(t.cols), t.applied(), names) // the WHERE the rows on screen came from
 	if err != nil {
 		return t.ws.a.fail(err)
 	}

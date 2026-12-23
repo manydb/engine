@@ -163,3 +163,20 @@ func TestBulkUpdateTypesValues(t *testing.T) {
 		t.Errorf("abc for a BIT column: %d %v", code, out)
 	}
 }
+
+// A bulk update and the shown WHERE match the rows the grid shows: the blanks of an Oracle CHAR do not count in either.
+func TestBulkUpdateOfOracleChar(t *testing.T) {
+	e := newEnv(t, "")
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "oracle", Editor: "sql", Transactions: true} }
+	id := e.open()
+	for col, want := range map[string]string{"c": `"c" <> CAST('ab' AS CHAR(2000))`, "v": `"v" <> 'ab'`} {
+		body := map[string]any{"ref": map[string]string{"Name": "chars"}, "set": []map[string]any{{"col": "v", "val": "x"}},
+			"filters": map[string]any{"Filters": []map[string]any{{"Column": col, "Op": "<>", "Value": "ab", "Enabled": true}}}}
+		if out := e.ok("POST", "/api/sessions/"+id+"/tools/bulk-update", body); !strings.Contains(fmt.Sprint(out["statements"]), "WHERE "+want) {
+			t.Errorf("bulk update: %v, want %s", out["statements"], want)
+		}
+		if out := e.ok("POST", "/api/sessions/"+id+"/filters/sql", body); out["where"] != want {
+			t.Errorf("filter SQL: %v, want %s", out["where"], want)
+		}
+	}
+}
