@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -46,7 +45,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	opts := &ch.Options{
 		Addr:         []string{net.JoinHostPort(c.Host, strconv.Itoa(c.EffectivePort()))},
 		Auth:         ch.Auth{Database: c.Database, Username: user, Password: c.Password},
-		MaxOpenConns: 8,
+		MaxOpenConns: 8 + db.MaxCursors,
 		MaxIdleConns: 2,
 		Settings:     ch.Settings{},
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
@@ -57,15 +56,18 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 			} else {
 				conn, err = (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", addr)
 			}
-			if err != nil || tc == nil {
-				return conn, err
+			if err != nil {
+				return nil, err
+			}
+			if tc == nil {
+				return newWire(conn), nil
 			}
 			tconn := tls.Client(conn, tc)
 			if err := tconn.HandshakeContext(ctx); err != nil {
 				conn.Close()
 				return nil, err
 			}
-			return tconn, nil
+			return newWire(tconn), nil
 		},
 	}
 	// shortcut: the native client has no per-connection init hook, so `SET k = v` bootstrap
@@ -81,7 +83,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 			once = append(once, b)
 		}
 	}
-	s := &session{opts: *opts}
+	s := &session{opts: *opts, server: db.CursorServer(c)}
 	if s.conn, err = ch.Open(opts); err != nil {
 		return nil, fmt.Errorf("open clickhouse: %w", err)
 	}
@@ -177,8 +179,9 @@ func tlsConfig(c config.Connection) (*tls.Config, error) {
 }
 
 type session struct {
-	opts ch.Options
-	info string
+	opts   ch.Options
+	info   string
+	server string // see db.CursorServer
 
 	mu       sync.RWMutex
 	conn     chdriver.Conn
@@ -205,7 +208,11 @@ func (s *session) c() chdriver.Conn {
 
 func (s *session) Ping(ctx context.Context) error { return s.c().Ping(ctx) }
 
-func (s *session) Close() error { return s.c().Close() }
+func (s *session) Close() error {
+	c := s.c()
+	db.CloseCursors(c)
+	return c.Close()
+}
 
 func (s *session) CurrentDatabase() string {
 	s.mu.RLock()
@@ -230,6 +237,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	old := s.conn
 	s.conn, s.cur, s.colCache, s.opts = c, name, nil, opts
 	s.mu.Unlock()
+	db.CloseCursors(old)
 	old.Close()
 	return nil
 }
@@ -580,37 +588,17 @@ func (s *session) rows(ctx context.Context, sql string, args ...any) ([][]any, e
 func (s *session) query(ctx context.Context, sql string, limit int, args ...any) (*db.Result, error) {
 	ctx, cancel := context.WithCancel(ctx) // closing rows early would drain the whole result: cancel instead
 	defer cancel()
-	rows, err := s.c().Query(ctx, sql, args...)
+	r, err := s.send(ctx, s.c(), sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	cts := rows.ColumnTypes()
-	res := &db.Result{HasRows: len(cts) > 0}
-	for _, ct := range cts {
-		res.Columns = append(res.Columns, db.ResultColumn{Name: ct.Name(), Type: ct.DatabaseTypeName()})
+	defer r.rows.Close()
+	res, err := r.page(limit)
+	if err != nil {
+		return nil, err
 	}
-	for rows.Next() {
-		if limit > 0 && len(res.Rows) == limit {
-			res.Truncated = true
-			cancel()
-			return res, nil
-		}
-		dest := make([]any, len(cts))
-		for i, ct := range cts {
-			dest[i] = reflect.New(ct.ScanType()).Interface()
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return nil, fmt.Errorf("scan: %w", err)
-		}
-		row := make([]any, len(cts))
-		for i, d := range dest {
-			row[i] = normalize(d, res.Columns[i].Type)
-		}
-		res.Rows = append(res.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("query: %w", err)
+	if res.Truncated {
+		cancel()
 	}
 	return res, nil
 }
@@ -645,6 +633,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
+	db.YieldFor(s.server, "clickhouse", stmt)
 	var res *db.Result
 	read := db.IsReadOnly("clickhouse", stmt)
 	if read || rowsRe.MatchString(stmt) {
@@ -688,6 +677,7 @@ func (s *session) invalidate() {
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
+	db.YieldCursors(s.server)
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
 		if st.Check == nil {
 			continue
