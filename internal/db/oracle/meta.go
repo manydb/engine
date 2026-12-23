@@ -22,14 +22,15 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 }
 
 var kinds = map[string]db.Kind{"TABLE": db.KindTable, "VIEW": db.KindView, "MATERIALIZED VIEW": db.KindMatView,
-	"PROCEDURE": db.KindProcedure, "FUNCTION": db.KindFunction, "SEQUENCE": db.KindSequence}
+	"PROCEDURE": db.KindProcedure, "FUNCTION": db.KindFunction, "SEQUENCE": db.KindSequence, "PACKAGE": db.KindPackage, "TRIGGER": db.KindTrigger, "TYPE": db.KindType}
 
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
 	// A materialized view is listed twice (its container table too): keep the MATERIALIZED VIEW row only.
-	res, err := s.Q(ctx, `SELECT o.object_name, o.object_type, t.num_rows
+	res, err := s.Q(ctx, `SELECT o.object_name, o.object_type, t.num_rows, g.table_name
 		FROM all_objects o LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name AND o.object_type = 'TABLE'
-		WHERE o.owner = :1 AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'SEQUENCE')
-			AND o.generated = 'N' AND o.object_name NOT LIKE 'BIN$%'
+		LEFT JOIN all_triggers g ON g.owner = o.owner AND g.trigger_name = o.object_name AND o.object_type = 'TRIGGER'
+		WHERE o.owner = :1 AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION', 'SEQUENCE', 'PACKAGE', 'TRIGGER', 'TYPE')
+			AND o.generated = 'N' AND o.object_name NOT LIKE 'BIN$%' AND NOT (o.object_type = 'TYPE' AND (o.object_name LIKE 'SYS\_PLSQL\_%' ESCAPE '\' OR o.object_name LIKE 'SYSTP%=='))
 			AND NOT (o.object_type = 'TABLE' AND EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = o.owner AND m.mview_name = o.object_name))
 		ORDER BY CASE o.object_type WHEN 'TABLE' THEN 0 WHEN 'VIEW' THEN 1 WHEN 'MATERIALIZED VIEW' THEN 2 ELSE 3 END, o.object_name`, schema)
 	if err != nil {
@@ -40,6 +41,9 @@ func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Objec
 		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: kinds[sqlbase.Str(r[1])]}}
 		if r[2] != nil {
 			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		if r[3] != nil {
+			o.Detail = "on " + sqlbase.Str(r[3])
 		}
 		out = append(out, o)
 	}
@@ -194,6 +198,10 @@ var metaType = map[db.Kind]string{db.KindTable: "TABLE", "": "TABLE", db.KindVie
 
 // ddl asks DBMS_METADATA; when the account may not use it, a table's CREATE is rebuilt from the catalog.
 func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
+	switch ref.Kind {
+	case db.KindPackage, db.KindTrigger, db.KindType:
+		return source(ctx, s, ref)
+	}
 	typ, ok := metaType[ref.Kind]
 	if !ok {
 		return "", fmt.Errorf("Oracle: the definition of a %s cannot be read", ref.Kind)
@@ -237,6 +245,31 @@ func pageOrder(ctx context.Context, s *sqlbase.Session, q *db.RowQuery) (func(st
 	}
 	q.Tie = []string{"ROWID"}
 	return nil, true
+}
+
+// source is the text a package, trigger or type was created with, its body after it. Unlike DBMS_METADATA it needs no
+// right beyond seeing the object. Each unit ends with the / that runs it.
+func source(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
+	typ := strings.ToUpper(string(ref.Kind))
+	res, err := s.Q(ctx, "SELECT type, text FROM all_source WHERE owner = :1 AND name = :2 AND type IN (:3, :4) ORDER BY type, line", ref.Schema, ref.Name, typ, typ+" BODY")
+	if err != nil {
+		return "", fmt.Errorf("source of %s: %w", ref.Name, err)
+	}
+	var out []string
+	last := ""
+	for _, r := range res.Rows {
+		if t := sqlbase.Str(r[0]); t != last {
+			last, out = t, append(out, "CREATE OR REPLACE ")
+		}
+		out[len(out)-1] += sqlbase.Str(r[1])
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("source of %s: not found, or this account may not see it", ref.Name)
+	}
+	for i := range out {
+		out[i] = strings.TrimRight(out[i], " \t\r\n\x00") + "\n/"
+	}
+	return strings.Join(out, "\n\n"), nil
 }
 
 func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {

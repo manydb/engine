@@ -1,6 +1,7 @@
 package menus
 
 import (
+	"manydb/internal/db"
 	"reflect"
 	"testing"
 )
@@ -60,5 +61,23 @@ func TestDatabaseRenameNeedsTheCapability(t *testing.T) {
 	}
 	if !has(Env{Kind: "database", Caps: map[string]bool{"RenameDB": true}}) {
 		t.Fatal("Rename missing with RenameDB")
+	}
+}
+
+// Oracle's packages, triggers and types are only looked at: what cannot be done to them is not offered.
+func TestMenuOfKindsThatAreNotDropped(t *testing.T) {
+	caps := func(kind string, noDrop ...db.Kind) map[string]bool {
+		return KindCaps(map[string]bool{"Schemas": true, "Triggers": true, "QueryBuilder": true, "NoSchemaDDL": len(noDrop) > 0}, kind, noDrop)
+	}
+	want := []string{"Open", "Open in new tab", "New table…", "Show DDL", "Copy name", "Copy script: CREATE", "Pin / unpin", "Add to group…"}
+	for _, k := range []string{"package", "trigger", "type"} {
+		if got := Labels(SidebarObject, Env{Kind: k, Caps: caps(k, db.KindPackage, db.KindTrigger, db.KindType)}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %q\nwant %q", k, got, want)
+		}
+	}
+	// a type of PostgreSQL can be dropped, but has no rows either
+	want = []string{"Open", "Open in new tab", "New table…", "Show DDL", "Copy name", "Copy script: CREATE", "Copy script: DROP", "Delete…", "Pin / unpin", "Mark / unmark", "Add to group…", "New schema…", "Drop schema…"}
+	if got := Labels(SidebarObject, Env{Kind: "type", Caps: caps("type")}); !reflect.DeepEqual(got, want) {
+		t.Errorf("type:\n got %q\nwant %q", got, want)
 	}
 }
