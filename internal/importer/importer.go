@@ -194,8 +194,12 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		var v any
-		if err := dec.Decode(&v); err != nil {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, nil, err
+		}
+		v, err := value(raw)
+		if err != nil {
 			return nil, nil, err
 		}
 		keys = append(keys, k.(string))
@@ -203,6 +207,21 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 	}
 	_, err = dec.Token()
 	return keys, vals, err
+}
+
+// value decodes a string, number, boolean or null. A nested object or list stays as the file writes it, less the blanks
+// between its parts: decoded and encoded again, its keys would change their order.
+func value(raw json.RawMessage) (v any, err error) {
+	switch raw[0] {
+	case '{', '[':
+		var b bytes.Buffer
+		err = json.Compact(&b, raw)
+		return json.RawMessage(b.Bytes()), err
+	case '"', 't', 'f', 'n':
+		err = json.Unmarshal(raw, &v)
+		return v, err
+	}
+	return json.Number(raw), nil
 }
 
 var errNoColumns = errors.New("no columns to import")
@@ -379,6 +398,8 @@ func text(v any) string {
 		return x.String()
 	case bool, float64:
 		return fmt.Sprint(x)
+	case json.RawMessage:
+		return string(x)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -474,9 +495,10 @@ func defaults(o Options) Options {
 }
 
 // binaryTypes and decimalTypes are parts of the type names whose values a text file spells differently from the
-// way the server reads them.
+// way the server reads them; textTypes those of the types that hold any text.
 var (
 	binaryTypes  = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+	textTypes    = []string{"char", "text", "clob", "string"}
 	decimalTypes = []string{"numeric", "decimal", "number", "money", "float", "double", "real"}
 )
 
@@ -486,9 +508,12 @@ func hasAny(typ string, parts []string) bool {
 }
 
 // fit turns a cell's text into what a column of type typ takes: the \x hex the exports write for binary data becomes
-// bytes, a number written with [csv] decimal gets its point back and MySQL's BIT gets a number. Text that is neither stays as it is, so a file
-// written with another separator still loads.
+// bytes, a number written with [csv] decimal gets its point back, MySQL's BIT gets a number and true in a text column is
+// that word. Text that is neither stays as it is, so a file written with another separator still loads.
 func fit(v any, typ, dialect string, o Options) any {
+	if b, ok := v.(bool); ok && hasAny(typ, textTypes) { // a bound true is written as 1 or t
+		return strconv.FormatBool(b)
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
@@ -505,13 +530,37 @@ func fit(v any, typ, dialect string, o Options) any {
 		}
 		return v
 	}
-	if d := o.CSV.Decimal; o.Source == "csv" && d != "" && d != "." && strings.Count(s, d) == 1 && !strings.Contains(s, ".") && hasAny(typ, decimalTypes) {
+	if d := o.CSV.Decimal; o.Source == "csv" && d != "" && d != "." && strings.Count(s, d) == 1 && !strings.Contains(s, ".") && (hasAny(typ, decimalTypes) || jsonColumn(typ, dialect)) {
 		n := strings.Replace(s, d, ".", 1)
 		if _, err := strconv.ParseFloat(n, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 			return n
 		}
 	}
 	return v
+}
+
+// jsonColumn: a column of this type holds any JSON value (ClickHouse's takes objects only). Not json[], whose text is an array's.
+func jsonColumn(typ, dialect string) bool {
+	return dialect != "clickhouse" && (strings.EqualFold(typ, "json") || strings.EqualFold(typ, "jsonb"))
+}
+
+// asJSON is c, the cell of the JSON file's value v, as the text of that value: the string "123" is not the number 123, and
+// MySQL and SQLite take a bound true for 1. MariaDB's JSON is text to its server, and an export writes that text as a
+// string: with text set, one that is JSON goes in as it is.
+func asJSON(v, c any, text bool) any {
+	switch x := v.(type) {
+	case string:
+		if s, ok := c.(string); ok && !(text && json.Valid([]byte(s))) {
+			var b strings.Builder
+			e := json.NewEncoder(&b)
+			e.SetEscapeHTML(false)
+			e.Encode(s) // a string cannot fail
+			return strings.TrimSuffix(b.String(), "\n")
+		}
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return c
 }
 
 // cell is the value handed to Plan.
@@ -737,6 +786,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 	types := make([]string, len(cols)) // of the target columns
+	jsonText := make([]bool, len(cols))
 	keepIdentity := false
 	var existing []db.Column
 	var existingErr error
@@ -745,7 +795,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		j := 0
 		for i, t := range target {
 			if t != "" {
-				types[i] = def[j].Type
+				types[i], jsonText[i] = def[j].Type, o.Driver == config.MariaDB
 				j++
 			}
 		}
@@ -762,7 +812,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				target[i] = "" // the server computes it: a value would be refused
 				continue
 			case ok:
-				types[i] = c.Type
+				types[i], jsonText[i] = c.Type, c.JSONText
 				if c.AlwaysIdentity() {
 					keepIdentity = true
 					fixed = append(fixed, t)
@@ -914,7 +964,13 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		c := db.Change{Kind: db.Insert, ObjRef: o.Table, KeepIdentity: keepIdentity}
 		for i, v := range rec {
 			if target[i] != "" {
-				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: fit(cell(v, o), types[i], dialect, o)})
+				val := cell(v, o)
+				if o.Source == "json" && jsonColumn(types[i], dialect) {
+					val = asJSON(v, val, jsonText[i])
+				} else {
+					val = fit(val, types[i], dialect, o)
+				}
+				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
 				if s, ok := v.(string); ok && dialect == "partiql" {
 					size += len(target[i]) + len(s)
 				}

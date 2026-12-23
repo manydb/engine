@@ -205,13 +205,16 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 		for _, x := range victims {
 			stmts = append(stmts, db.Statement{Text: "KILL " + x.ID})
 			lines = append(lines, x.ID+"  "+x.User+"@"+x.DB+"  "+oneLine(x.Query))
+			if x.Ends {
+				lines = append(lines, x.ID+"  "+db.EndsNote)
+			}
 		}
 		do := func() tea.Cmd {
 			return w.gate(stmts, func() tea.Cmd {
 				return withLister(func(ctx context.Context, pl db.ProcessLister) func() tea.Cmd {
 					var failed []string
 					for _, x := range victims {
-						err := pl.Kill(ctx, x.ID)
+						err := db.EndProcess(ctx, pl, x.ID, x.Ends)
 						w.log("KILL "+x.ID, 0, err)
 						if err != nil {
 							failed = append(failed, x.ID+": "+err.Error())
