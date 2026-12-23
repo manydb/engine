@@ -813,3 +813,26 @@ func TestAStopSaysWhatStays(t *testing.T) {
 		t.Errorf("%v %+v", err, last)
 	}
 }
+
+// #387: a T-SQL batch longer than a chunk still reaches the server whole.
+func TestStreamSQLBatches(t *testing.T) {
+	old := sqlChunk
+	defer func() { sqlChunk = old }()
+	text := "SELECT 0;\nDECLARE @n int = 1;\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (@n);\nGO\nIF 1 = 0\nBEGIN\n  DELETE FROM a;\n  DELETE FROM b;\nEND\nGO\nSELECT 2; SELECT 3"
+	var want []string
+	for _, s := range db.Split("mssql", text) {
+		want = append(want, s.Text)
+	}
+	if len(want) != 5 {
+		t.Fatalf("%q", want)
+	}
+	for sqlChunk = 1; sqlChunk < len(text)+2; sqlChunk++ {
+		var got []string
+		if err := streamSQL(context.Background(), strings.NewReader(text), "mssql", func(s string) error { got = append(got, s); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunks of %d: %q\nwant %q", sqlChunk, got, want)
+		}
+	}
+}
