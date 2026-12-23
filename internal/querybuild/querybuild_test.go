@@ -302,7 +302,7 @@ func TestOracleCharSuffix(t *testing.T) {
 
 // A filter compares with a column as the filter bar does, for the types that text is not simply compared with.
 func TestFiltersKnowTheColumn(t *testing.T) {
-	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}}
+	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}, "v": {Type: "tinyint(1)"}}
 	types := func(_, c string) (db.Column, bool) { col, ok := cols[c]; return col, ok }
 	for _, c := range []struct{ dialect, col, agg, op, val, want string }{
 		{"mysql", "b", "", "=", `\x0aff`, "`b` = X'0aff'"},
@@ -316,6 +316,9 @@ func TestFiltersKnowTheColumn(t *testing.T) {
 		{"sqlite", "s", "", "=", "1", `"s" = '1'`},
 		{"mysql", "j", "", "=", "5", "`j` = CAST('5' AS JSON)"},
 		{"mysql", "m", "", "=", "5", "`m` = '5'"},
+		{"mysql", "v", "", "=", "true", "`v` = 1"},
+		{"mysql", "v", "max", "<>", "false", "MAX(`v`) <> 0"},
+		{"mysql", "v", "sum", ">", "1", "SUM(`v`) > 1"},
 		{"postgres", "j", "", "<>", "a", `CAST("j" AS jsonb) <> '"a"'`},
 	} {
 		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Columns: []Column{{Table: "t", Name: "s"}}, Groups: []Group{{Filters: []Filter{{Table: "t", Name: c.col, Agg: c.agg, Op: c.op, Value: c.val}}}}}
