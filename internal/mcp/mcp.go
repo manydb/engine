@@ -420,6 +420,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 							w = "an unclassifiable statement"
 						}
 						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, w)
+					} else if buried := db.BuriedDDL(lexer, st.Text); write && scope == "read-write" && buried != "" {
+						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, buried)
 					}
 					if !write && !ro {
 						return nil, fmt.Errorf("not a read-only statement; use execute_query")
