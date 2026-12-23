@@ -1,6 +1,7 @@
 package db
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -459,6 +460,16 @@ func TestSplitSecondRound(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s %q:\n got  %q\n want %q", c.d, c.in, got, c.want)
+		}
+	}
+}
+
+// An amount in a REAL or DOUBLE column reads as a number, not as 1.2345675e+06.
+func TestFormatValueFloats(t *testing.T) {
+	for f, want := range map[float64]string{0: "0", 1: "1", -1234567.5: "-1234567.5", 1e8: "100000000", 99999999.9999: "99999999.9999", 1e15: "1000000000000000",
+		0.00001: "0.00001", 1e21: "1e+21", 1.5e-7: "1.5e-07", 1e300: "1e+300", math.Inf(1): "+Inf"} {
+		if got := FormatValue(f); got != want {
+			t.Errorf("FormatValue(%g) = %q, want %q", f, got, want)
 		}
 	}
 }
