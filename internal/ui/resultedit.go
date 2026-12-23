@@ -272,6 +272,8 @@ func (t *queryTab) Discard() {
 	}
 }
 
+const noResultPaste = "paste into the table tab; results take typed edits"
+
 // resultAction runs grid editing actions on an editable result.
 func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	rv := t.editableResult()
@@ -292,7 +294,7 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 		items = append(items, setValueExtras()...)
 		t.ws.a.push(&pickerDlg{title: "Set value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return t.ws.a.pickSetValue(g, it.Value) }})
 	case "paste_rows", "paste_cells":
-		return true, t.ws.a.say("paste into the table tab; results take typed edits")
+		return true, t.ws.a.say(noResultPaste)
 	default:
 		return false, nil
 	}
