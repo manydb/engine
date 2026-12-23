@@ -62,6 +62,31 @@ func (s *session) lookup() lookup {
 	return lk
 }
 
+// rowGone reports whether the element that an update or a delete is keyed on is there no more: another client removed it, or
+// the key's TTL ran out. Writing it anyway would bring it back, without the rest of its key and without the TTL. name is the
+// field, the member or the index, and is not used for a string.
+func (lk lookup) rowGone(typ, key, name string) (bool, error) {
+	args := []string{"EXISTS", key}
+	switch typ {
+	case "hash":
+		args = []string{"HEXISTS", key, name}
+	case "list":
+		if lk.moved == nil {
+			return false, nil
+		}
+		return lk.moved(key, name)
+	case "set":
+		args = []string{"SISMEMBER", key, name}
+	case "zset":
+		args = []string{"ZSCORE", key, name}
+	}
+	v, err := lk.do(args...)
+	if errors.Is(err, goredis.Nil) {
+		return true, nil
+	}
+	return err == nil && v == "0" && typ != "zset", err
+}
+
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return planChanges(s.lookup(), changes)
 }
@@ -157,6 +182,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			return nil, fmt.Errorf("type of %q: %w", key, err)
 		}
 		exists := typ != "none"
+		if !exists && c.Kind != db.Insert {
+			return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
+		}
 		if !exists {
 			typ = inferType(c)
 		}
@@ -235,6 +263,23 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 				return "", fmt.Errorf("the list changed since it was loaded: element %s is not the one shown; reload it", i)
 			}
 			return i, nil
+		}
+		var check *db.RowCheck
+		if col, ok := map[string]string{"string": "", "hash": "field", "list": "index", "set": "member", "zset": "member"}[typ]; ok && c.Kind != db.Insert {
+			name := ""
+			if col != "" {
+				if name, err = need(c.Key, col); err != nil {
+					return nil, fmt.Errorf("%s: %w", key, err)
+				}
+			}
+			if typ != "list" && typ != "string" { // atIndex looks at a list, and a string has nothing but its key
+				if g, err := lk.rowGone(typ, key, name); err != nil {
+					return nil, fmt.Errorf("%s: check %q: %w", key, name, err)
+				} else if g {
+					return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
+				}
+			}
+			check = &db.RowCheck{Ref: c.ObjRef, Args: []any{typ, key, name}, Delete: c.Kind == db.Delete}
 		}
 		err = func() error {
 			switch typ {
@@ -461,7 +506,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		for _, a := range cmds {
-			out = append(out, db.Statement{Text: formatCommand(a...)})
+			out = append(out, db.Statement{Text: formatCommand(a...), Check: check})
 		}
 	}
 	for _, a := range removals {
@@ -556,6 +601,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 			if typ != "none" && typ != want[k] {
 				return fmt.Errorf("key %q is now a %s, not a %s; nothing was applied", k, typ, want[k])
+			}
+		}
+		// a TTL can run out, and another client can write, between the preview and the commit
+		lk := s.lookup()
+		for i, st := range stmts {
+			if st.Check == nil {
+				continue
+			}
+			typ, key, name := st.Check.Args[0].(string), st.Check.Args[1].(string), st.Check.Args[2].(string)
+			if gone, err := lk.rowGone(typ, key, name); err != nil {
+				return fmt.Errorf("check %q: %w", key, err)
+			} else if gone {
+				return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, st.Shown(), db.ErrRowGone)
 			}
 		}
 		cmds, err := tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
