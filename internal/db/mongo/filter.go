@@ -1,7 +1,6 @@
 package mongo
 
 import (
-	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -144,11 +143,11 @@ func oddCondition(col string, f db.Filter, typ string) (_ bson.D, ok bool, _ err
 		}
 		return not(expr("$in", items)), true, nil
 	case "BETWEEN", "NOT BETWEEN":
-		i := strings.Index(strings.ToUpper(f.Value), " AND ")
-		if i < 0 {
-			return nil, true, errBetween
+		lo, hi, err := db.SplitBetween(f.Value)
+		if err != nil {
+			return nil, true, err
 		}
-		d := between(loose(strings.TrimSpace(f.Value[:i]), typ), loose(strings.TrimSpace(f.Value[i+5:]), typ))
+		d := between(loose(lo, typ), loose(hi, typ))
 		if f.Op == "BETWEEN" {
 			return d, true, nil
 		}
@@ -156,8 +155,6 @@ func oddCondition(col string, f db.Filter, typ string) (_ bson.D, ok bool, _ err
 	}
 	return nil, false, nil
 }
-
-var errBetween = errors.New("BETWEEN needs two values: low AND high")
 
 // textCond matches the text of a value against a pattern. A regex alone only ever matches strings, so numbers, dates,
 // booleans and ObjectIds, which the grid shows as text too, are converted on the server.
@@ -235,11 +232,11 @@ func condition(col string, f db.Filter, typ string) (bson.D, error) {
 		}
 		return op("$nin", items), nil
 	case "BETWEEN", "NOT BETWEEN":
-		i := strings.Index(strings.ToUpper(f.Value), " AND ")
-		if i < 0 {
-			return nil, errBetween
+		lo, hi, err := db.SplitBetween(f.Value)
+		if err != nil {
+			return nil, err
 		}
-		rng := bson.D{{Key: "$gte", Value: loose(strings.TrimSpace(f.Value[:i]), typ)}, {Key: "$lte", Value: loose(strings.TrimSpace(f.Value[i+5:]), typ)}}
+		rng := bson.D{{Key: "$gte", Value: loose(lo, typ)}, {Key: "$lte", Value: loose(hi, typ)}}
 		if f.Op == "BETWEEN" {
 			return one(rng), nil
 		}
