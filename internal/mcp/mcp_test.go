@@ -521,13 +521,13 @@ func (f valuesSess) Exec(context.Context, string, int) (*db.Result, error) {
 }
 
 func TestValuesJSONHasNoFormFor(t *testing.T) {
-	fs := valuesSess{&fakeSess{}, [][]any{{math.NaN()}, {float32(math.Inf(-1))}, {[]byte("ab")}, {[]any{math.Inf(1), 1.5}}, {nil}, {2.5}}}
+	fs := valuesSess{&fakeSess{}, [][]any{{math.NaN()}, {float32(math.Inf(-1))}, {[]byte("ab")}, {[]any{math.Inf(1), 1.5}}, {nil}, {2.5}, {time.Date(-43, 3, 15, 0, 0, 0, 0, time.UTC)}}}
 	s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
 	s.connect = func(context.Context, config.Connection) (db.Session, func(), error) { return fs, func() {}, nil }
 	tok := &config.MCPToken{Name: "f", Scope: "full"}
 	call(t, s, tok, "open_connection", map[string]any{"connection": "c"})
 	out, bad := call(t, s, tok, "execute_read_query", map[string]any{"connection": "c", "sql": "SELECT 1"})
-	if bad || !strings.Contains(out, `"rows":[["NaN"],["-Inf"],["\\x6162"],[["+Inf",1.5]],[null],[2.5]]`) {
+	if bad || !strings.Contains(out, `"rows":[["NaN"],["-Inf"],["\\x6162"],[["+Inf",1.5]],[null],[2.5],["-0043-03-15 00:00:00"]]`) {
 		t.Errorf("%v %s", bad, out)
 	}
 	fs.rows[0][0] = func() {} // whatever still cannot be encoded is an error, not an empty answer

@@ -240,8 +240,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
 	}
-	// run logs the call and wraps its text/error result.
-	run := func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, none, error) {
+	// run logs the call and wraps its text/error result. The tools' output type is any and stays nil: a struct type
+	// would publish an output schema and send structuredContent, which a client may read instead of the text.
+	run := func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error) {
 		v, err := f()
 		var b []byte
 		if err == nil {
@@ -253,14 +254,14 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 		s.record(e)
 		if err != nil {
-			return nil, none{}, err
+			return nil, nil, err
 		}
-		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, none{}, nil
+		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
 	}
 	tool := func(n, d string) *sdk.Tool { return &sdk.Tool{Name: n, Description: d} }
 
 	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver)."),
-		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
 			return run("list_connections", "", "", func() (any, error) {
 				out := []map[string]string{}
 				for _, c := range s.conns {
@@ -272,7 +273,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		})
 	sdk.AddTool(srv, tool("list_open_connections", "List the connections currently open."),
-		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (*sdk.CallToolResult, any, error) {
 			return run("list_open_connections", "", "", func() (any, error) {
 				s.mu.Lock()
 				defer s.mu.Unlock()
@@ -287,7 +288,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		})
 	sdk.AddTool(srv, tool("open_connection", "Open a saved connection by name."),
-		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
 			return run("open_connection", in.Connection, "", func() (any, error) {
 				if !allowed(tok, in.Connection) {
 					return nil, fmt.Errorf("token %q may not open %q", name, in.Connection)
@@ -318,7 +319,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		})
 	sdk.AddTool(srv, tool("disconnect", "Close an open connection."),
-		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, in connIn) (*sdk.CallToolResult, any, error) {
 			return run("disconnect", in.Connection, "", func() (any, error) {
 				if scope == "read-only" {
 					return nil, fmt.Errorf("token %q is read-only", name)
@@ -341,8 +342,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				return "closed", nil
 			})
 		})
-	exec := func(tool string, write bool) func(context.Context, *sdk.CallToolRequest, sqlIn) (*sdk.CallToolResult, none, error) {
-		return func(ctx context.Context, _ *sdk.CallToolRequest, in sqlIn) (*sdk.CallToolResult, none, error) {
+	exec := func(tool string, write bool) func(context.Context, *sdk.CallToolRequest, sqlIn) (*sdk.CallToolResult, any, error) {
+		return func(ctx context.Context, _ *sdk.CallToolRequest, in sqlIn) (*sdk.CallToolResult, any, error) {
 			return run(tool, in.Connection, in.SQL, func() (any, error) {
 				if write && scope == "read-only" {
 					return nil, fmt.Errorf("token %q is read-only", name)
@@ -427,8 +428,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 			})
 		}
 	}
-	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection."), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token). The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit: truncated is then true."), exec("execute_read_query", false))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit: truncated is then true. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back."), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
@@ -451,14 +452,14 @@ type boardIn struct {
 var errNotConfigured = fmt.Errorf("not configured")
 
 // addStoreTools registers the read-only saved query, history and board tools; history is withheld from read-only tokens.
-func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, none, error)) {
+func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error)) {
 	name, scope := "", "full"
 	if tok != nil {
 		name, scope = tok.Name, tok.Scope
 	}
 	type res = *sdk.CallToolResult
 	sdk.AddTool(srv, &sdk.Tool{Name: "list_saved_queries", Description: "List the saved queries (path, name, keywords)."},
-		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
 			return run("list_saved_queries", "", "", func() (any, error) {
 				if s.Queries == nil {
 					return nil, errNotConfigured
@@ -472,7 +473,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 			})
 		})
 	sdk.AddTool(srv, &sdk.Tool{Name: "get_saved_query", Description: "Return the SQL of a saved query (by path from list_saved_queries)."},
-		func(ctx context.Context, _ *sdk.CallToolRequest, in nameIn) (res, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, in nameIn) (res, any, error) {
 			return run("get_saved_query", "", "", func() (any, error) {
 				if s.Queries == nil {
 					return nil, errNotConfigured
@@ -485,7 +486,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 			})
 		})
 	sdk.AddTool(srv, &sdk.Tool{Name: "list_history", Description: "List the newest query history entries of a connection."},
-		func(ctx context.Context, _ *sdk.CallToolRequest, in histIn) (res, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, in histIn) (res, any, error) {
 			return run("list_history", in.Connection, "", func() (any, error) {
 				if s.Hist == nil {
 					return nil, errNotConfigured
@@ -503,11 +504,14 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 				for i := range es {
 					es[i].SQL, es[i].Original = redact(es[i].SQL), ""
 				}
+				if es == nil {
+					es = []store.HistoryEntry{}
+				}
 				return es, err
 			})
 		})
 	sdk.AddTool(srv, &sdk.Tool{Name: "list_boards", Description: "List the metrics boards (name, connection, panel titles)."},
-		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, _ none) (res, any, error) {
 			return run("list_boards", "", "", func() (any, error) {
 				if !s.Boards {
 					return nil, errNotConfigured
@@ -528,7 +532,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 			})
 		})
 	sdk.AddTool(srv, &sdk.Tool{Name: "run_board", Description: "Run a metrics board's read-only panels on an open connection."},
-		func(ctx context.Context, _ *sdk.CallToolRequest, in boardIn) (res, none, error) {
+		func(ctx context.Context, _ *sdk.CallToolRequest, in boardIn) (res, any, error) {
 			return run("run_board", in.Connection, "", func() (any, error) {
 				if !s.Boards {
 					return nil, errNotConfigured
@@ -582,7 +586,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					case r.Panel.Kind == "number":
 						m["number"] = jsonValue(r.Number)
 					case r.Result != nil:
-						m["columns"], m["rows"] = colNames(r.Result), jsonRows(r.Result.Rows)
+						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), jsonRows(r.Result.Rows), r.Result.Truncated
 					}
 					out = append(out, m)
 				}
@@ -611,6 +615,10 @@ func jsonValue(v any) any {
 			return nil
 		}
 		return db.FormatValue(x)
+	case time.Time:
+		if y := x.Year(); y < 0 || y > 9999 { // a BC date fails the whole answer
+			return db.FormatValue(x)
+		}
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return db.FormatValue(x)
