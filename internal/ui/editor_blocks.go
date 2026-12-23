@@ -42,7 +42,7 @@ func (e *Editor) deleteBlock() bool {
 		}
 	}
 	e.cur, e.anchor, e.blk = pos{r0, c0}, nil, nil
-	e.cache.dirty = true
+	e.touch()
 	return true
 }
 
