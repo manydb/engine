@@ -200,8 +200,8 @@ func (s *sidebar) readPast(p *pastSearch) tea.Cmd {
 		return nil
 	}
 	var es []store.HistoryEntry
-	hist, conn := s.w.a.d.Hist, s.w.conn.Name
-	return s.w.a.offLoop("history", func() (err error) { es, err = hist.List(conn, p.text, histLimit+1); return err }, func(err error) tea.Cmd {
+	hist, conn, text := s.w.a.d.Hist, s.w.conn.Name, p.text // read off the UI loop
+	return s.w.a.offLoop("history", func() (err error) { es, err = hist.List(conn, text, histLimit+1); return err }, func(err error) tea.Cmd {
 		if s.past != p {
 			return nil
 		}
@@ -211,7 +211,7 @@ func (s *sidebar) readPast(p *pastSearch) tea.Cmd {
 		}
 		id, moved := s.selectedID(), s.sel > 0
 		p.more = len(es) > histLimit
-		p.hits, p.of = es[:min(len(es), histLimit)], p.text
+		p.hits, p.of = es[:min(len(es), histLimit)], text
 		if moved { // the cursor stays on its entry; one that was not moved stays on the newest match
 			s.selectID(id)
 		}

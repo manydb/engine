@@ -94,15 +94,38 @@ func TestHistorySearchWhileTyping(t *testing.T) {
 	}
 	// the cursor stays on its entry when the rest of the matches comes in
 	h.press("esc")
+	if _, err := h.a.d.Hist.AppendAll(w.conn.Name, []store.HistoryEntry{{ID: "new", Time: time.Now(), SQL: "select 6 -- from the browser"}}); err != nil {
+		t.Fatal(err)
+	}
 	s.q.Set("select 6")
 	late := s.findInList()
 	s.sel = 3
 	on, _ := s.current()
-	if _, err := h.a.d.Hist.AppendAll(w.conn.Name, []store.HistoryEntry{{ID: "new", Time: time.Now(), SQL: "select 6 -- from the browser"}}); err != nil {
-		t.Fatal(err)
-	}
 	h.pump(late)
 	if r, _ := s.current(); r.h.ID != on.h.ID || !strings.Contains(s.rows()[0].h.SQL, "browser") {
 		t.Fatalf("the cursor went from %q to %q", on.h.SQL, r.h.SQL)
+	}
+}
+
+// TestHistorySearchFollowsAReload: a list read again (an import does it) must not leave the filter on the old answer.
+func TestHistorySearchFollowsAReload(t *testing.T) {
+	h := newHarness(t, nil)
+	h.a.d.NoTimers = true
+	h.connect()
+	w := h.a.ws()
+	h.press("ctrl+h", "3", "/")
+	h.typeText("needle")
+	h.want("Nothing matches")
+	if _, err := h.a.d.Hist.AppendAll(w.conn.Name, []store.HistoryEntry{{ID: "x", Time: time.Now(), SQL: "select 'needle'"}}); err != nil {
+		t.Fatal(err)
+	}
+	late := w.sb.findInHistory() // the same text: nothing to do
+	if late != nil {
+		t.Fatal("the same text is searched twice")
+	}
+	h.pump(w.sb.readHistory())
+	h.wantNot("Nothing matches")
+	if n := len(w.sb.rows()); n != 1 || w.sb.past.busy {
+		t.Fatalf("%d rows, busy %v", n, w.sb.past.busy)
 	}
 }
