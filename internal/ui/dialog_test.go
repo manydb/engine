@@ -140,6 +140,24 @@ func TestTextViewAndComposite(t *testing.T) {
 	}
 }
 
+// The wrapped lines are kept between frames, but not past a change of the lines or the width.
+func TestTextViewShowsReplacedLines(t *testing.T) {
+	th := NewTheme(configTheme())
+	tv := &textViewDlg{title: "Preview", lines: []string{"first one", strings.Repeat("wide ", 12)}}
+	shows := func(w int, want string, not string) {
+		t.Helper()
+		if v := stripANSI(tv.View(th, w, 20)); !strings.Contains(v, want) || not != "" && strings.Contains(v, not) {
+			t.Errorf("want %q and not %q in:\n%s", want, not, v)
+		}
+	}
+	shows(90, strings.TrimSpace(strings.Repeat("wide ", 12)), "")
+	tv.lines = []string{"other one", "short"} // the same number of lines
+	shows(90, "other one", "first one")
+	tv.lines = append(tv.lines, "third "+strings.Repeat("x", 40)+" end")
+	shows(90, "third "+strings.Repeat("x", 40)+" end", "")
+	shows(40, "end", strings.Repeat("x", 40)) // narrower: wrapped again
+}
+
 func TestChecklistRemembersTickOrder(t *testing.T) {
 	c := &checklistDlg{items: []checkItem{{Label: "a"}, {Label: "b"}, {Label: "c"}}}
 	c.sel = 2

@@ -236,6 +236,26 @@ func TestExtrasAuditLogLoadsOlderEntries(t *testing.T) {
 	h.press("o")
 	h.want("rotated")
 	shown(guard.PageSize+6, 2*guard.PageSize+5) // what was read is still there
+	// a page that is full with the only matches there are: the log before it is unread, and has none
+	sb.Reset()
+	for i := 1; i <= guard.PageSize+1; i++ {
+		stmt := "twin"
+		if i == 1 {
+			stmt = "single"
+		}
+		b, _ := json.Marshal(guard.Entry{Time: time.Unix(int64(i), 0), UI: "tui", Connection: "shop", Statement: stmt, OK: true})
+		sb.Write(append(b, '\n'))
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.press("/")
+	h.typeText("twin")
+	h.press("enter")
+	h.want("load older")
+	h.press("o")
+	h.want("no older entries")
+	h.wantNot("load older")
 	h.press("esc")
 	if len(h.a.overlays) != 0 {
 		t.Errorf("a dialog is left:\n%s", h.screen())

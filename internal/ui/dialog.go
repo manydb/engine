@@ -749,8 +749,9 @@ type viewAction struct {
 }
 
 type textViewDlg struct {
-	title   string
-	danger  bool // an error: red frame
+	title  string
+	danger bool // an error: red frame
+	// replace lines or append to it: whoever changes a line in place must reset wrapW, or the old text stays
 	lines   []string
 	actions []viewAction
 	style   func(th Theme, line string) lipgloss.Style // the style of one of lines, nil = plain text
@@ -759,6 +760,7 @@ type textViewDlg struct {
 	wrapped  []string
 	from     []int
 	wrapW, n int
+	first    *string // where lines started when it was wrapped: other lines of the same number are wrapped again
 }
 
 func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
@@ -791,8 +793,12 @@ func (t *textViewDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 
 func (t *textViewDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 110)
-	if t.wrapW != w || t.n != len(t.lines) {
-		t.wrapped, t.from, t.wrapW, t.n = nil, nil, w, len(t.lines)
+	var first *string
+	if len(t.lines) > 0 {
+		first = &t.lines[0]
+	}
+	if t.wrapW != w || t.n != len(t.lines) || t.first != first {
+		t.wrapped, t.from, t.wrapW, t.n, t.first = nil, nil, w, len(t.lines), first
 		for i, l := range t.lines {
 			for _, part := range wordWrap(l, w-4) {
 				t.wrapped, t.from = append(t.wrapped, part), append(t.from, i)
