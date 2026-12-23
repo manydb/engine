@@ -920,14 +920,20 @@ type stmtJSON struct {
 }
 
 func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
+	return ss.storePlanOf(nil, stmts, resultID, changes)
+}
+
+// storePlanOf is storePlan for changes of the cached result from. The caller hands it over because the cache may have dropped it by
+// now, and without its tab the change would be sent on another connection than the one it was made on.
+func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
 	if err := ss.readOnlyViolation(stmts); err != nil {
 		return nil, err
 	}
 	id := randID(6)
 	ss.mu.Lock()
 	p := &plan{stmts: stmts, src: resultID}
-	if c := ss.results[resultID]; c != nil {
-		p.tab, p.ref = c.tab, c.ref
+	if from != nil {
+		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
@@ -969,7 +975,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out, err := ss.storePlan(stmts, req.ResultID, changes)
+	out, err := ss.storePlanOf(c, stmts, req.ResultID, changes)
 	if err != nil {
 		return nil, err
 	}
