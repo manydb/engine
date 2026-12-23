@@ -100,12 +100,19 @@ func (c *conn) fetch(ctx context.Context, p *pool, stmt string, args []any, limi
 	r := newReader(c, rows)
 	res := r.page(limit)
 	cut := res.Truncated && !c.pinned && db.IsReadOnly("postgres", stmt)
+	var giveUp *time.Timer
 	if cut { // not for a write, which the server would roll back; and a cancel would abort the transaction the pin holds (25P02 on the next statement): rows.Close drains instead
-		stop() // abandon the rest instead of draining it
+		if giveUp = p.stop(c, stmt); giveUp == nil {
+			stop() // abandon the rest instead of draining it: pgx sends a cancel request, and the connection is not used again
+		}
 	}
 	rows.Close()
 	if cut {
-		c.bad = true // cancelled mid-result: do not reuse
+		// Used again only when the server said that it has stopped the statement (stop), the rest then ended in
+		// time, and no cancel request is on its way: pgx sends one when ctx ends.
+		if giveUp == nil || !giveUp.Stop() || ctx.Err() != nil {
+			c.bad = true
+		}
 	} else if err := rows.Err(); err != nil {
 		return nil, err
 	}
@@ -133,6 +140,58 @@ func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result
 		}
 	}
 	return res
+}
+
+// whoamiSQL names the server a connection is on: behind a load balancer the second connection may reach another server,
+// where the same pid is somebody else's.
+const whoamiSQL = "pg_postmaster_start_time()::text || ' ' || coalesce(host(inet_server_addr()), '') || ' ' || coalesce(inet_server_port()::text, '')"
+
+// stopSQL signals the backend that is running a statement. pg_cancel_backend returns when the signal is sent, and a
+// backend drops a signal that finds it between two statements, so once this has answered, the statement is ending
+// or over and nothing can reach the statement that runs next. Only the statement that is to be stopped may be
+// signalled: the backend is asked for by its pid, on the server the connection is on, and by what it runs (behind a
+// pooler the pid a connection knows is not its backend's).
+const stopSQL = "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND state = 'active' AND left(query, 200) = left($2, 200) AND " + whoamiSQL + " = $3"
+
+// stop ends the statement c is running, whose other rows nobody asked for, from another connection of the pool. It
+// returns a timer that closes c if rows are still coming a second later, or nil when the statement could not be
+// stopped this way: no connection to do it from, a server without these functions, a pooler or a load balancer in
+// between, or no answer in time. Then it has to be stopped as it always was, through its context, and c is not used
+// again.
+//
+// Through its context pgx sends a cancel request. That costs 100 ms and the connection, because a cancel request
+// stops whatever its connection runs when it arrives, and nothing tells when it has arrived: a pooler may take a
+// request and deliver it later, and the server signals the backend twice for one request, so even the error of
+// the stopped statement does not say that the request is used up. A connection that was sent one is never used
+// again; one that was stopped here is.
+func (p *pool) stop(c *conn, stmt string) *time.Timer {
+	if !p.stops.Load() || c.on == "" {
+		return nil
+	}
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.ConnectTimeout)
+	o := p.spare(ctx)
+	cancel()
+	if o == nil {
+		return nil
+	}
+	defer p.put(o)
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var sent bool
+	err := o.QueryRow(ctx, stopSQL, strconv.FormatUint(uint64(c.PgConn().PID()), 10), stmt, c.on).Scan(&sent)
+	var pe *pgconn.PgError
+	switch {
+	case err == nil && sent:
+		nc := c.PgConn().Conn()
+		return time.AfterFunc(time.Second, func() { nc.Close() })
+	case errors.As(err, &pe): // this server cannot do it: not asked again
+		p.stops.Store(false)
+	case err != nil && !errors.Is(err, pgx.ErrNoRows): // no answer: the signal may still be sent, for whatever o's backend finds then
+		o.bad = true
+	}
+	return nil // also when the statement is over already, or is not to be seen from here
 }
 
 func tagMessage(tag pgconn.CommandTag) string {
