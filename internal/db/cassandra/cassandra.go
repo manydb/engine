@@ -404,9 +404,7 @@ func (s *session) run(ctx context.Context, text string, args []any, limit, skip 
 		return res, nil
 	}
 	rd := newReader(cols)
-	for _, c := range cols {
-		res.Columns = append(res.Columns, db.ResultColumn{Name: c.Name, Type: typeName(c.TypeInfo)})
-	}
+	res.Columns = resultColumns(cols)
 	res.HasRows = true
 	for n := 0; it.Scan(rd.dest...); n++ {
 		if n < skip {
@@ -423,6 +421,13 @@ func (s *session) run(ctx context.Context, text string, args []any, limit, skip 
 		return nil, err
 	}
 	return res, nil
+}
+
+func resultColumns(cols []gocql.ColumnInfo) (out []db.ResultColumn) {
+	for _, c := range cols {
+		out = append(out, db.ResultColumn{Name: c.Name, Type: typeName(c.TypeInfo)})
+	}
+	return out
 }
 
 func warnings(it *gocql.Iter) string {
