@@ -255,7 +255,9 @@ func run() error {
 		srv.Queries = &store.Queries{Root: filepath.Join(data, "queries")}
 		srv.Hist = &store.History{Dir: filepath.Join(data, "history")}
 		srv.Boards = true
-		return srv.ServeStdio(context.Background())
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) // how clients stop a server
+		defer stop()
+		return srv.ServeStdio(ctx)
 	}
 	defer crashlog.Recover(nil) // shortcut: the console log lives in each workspace, so no console lines here; wire store.Console when it is reachable
 	state, err := store.LoadState(filepath.Join(data, "state.json"))

@@ -16,7 +16,8 @@ func SideEffect(dialect, stmt string) string { return db.SideEffect(dialect, stm
 // (db.Pinner) and the dialect must have a read-only transaction. Without both it refuses: the keyword filter
 // alone cannot stop a SELECT that calls a side-effecting function.
 func ReadOnlyTx(ctx context.Context, sess db.Session, dialect string, connReadOnly bool) (db.Session, func(), error) {
-	if connReadOnly && serverReadOnly[dialect] {
+	_, pins := sess.(db.Pinner)
+	if connReadOnly && serverReadOnly[dialect] && (pins || dialect != "sqlite") { // libSQL and D1 speak SQLite over HTTP: no file to open read-only
 		return sess, func() {}, nil
 	}
 	begin := readOnlyBegin[dialect]
@@ -33,8 +34,12 @@ func ReadOnlyTx(ctx context.Context, sess db.Session, dialect string, connReadOn
 		p.Close()
 		return nil, nil, err
 	}
+	end := readOnlyEnd[dialect]
+	if end == "" {
+		end = "ROLLBACK"
+	}
 	return p, func() {
-		p.Exec(context.Background(), "ROLLBACK", 0)
+		p.Exec(context.Background(), end, 0)
 		p.Close()
 	}, nil
 }
