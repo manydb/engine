@@ -74,6 +74,7 @@ type Workspace struct {
 	jobCancel    context.CancelFunc // the running export / import / search, nil when none
 	jobSeq       int                // bumped per job: a cancelled job's late callback must not clear its successor's jobCancel
 	switching    bool               // a database switch is in flight: tab input is refused, the tabs are about to close
+	away         *trip              // a run is in another database and comes back (roundtrip.go)
 	reconnCancel context.CancelFunc // the running reconnect attempt, nil when none
 	jobs         []*jobEntry        // the jobs centre: running and finished jobs until dismissed (jobs.go)
 	jobFile      string             // the file the next job writes, for "Open folder"
@@ -324,18 +325,18 @@ func (w *Workspace) route(m wsMsg) tea.Cmd {
 		return w.sb.handle(m.msg)
 	}
 	var moved tea.Cmd
-	if _, ok := m.msg.(queryDoneMsg); ok {
-		moved = w.follow() // before the next statement starts: it must not be taken for one of the old database
+	if qd, ok := m.msg.(queryDoneMsg); ok {
+		moved = w.followRun(m.tab, qd) // before the next statement starts: it must not be taken for one of the old database
 	}
 	for _, t := range w.tabs {
 		if t.ID() == m.tab {
-			return tea.Batch(moved, t.Handle(m.msg))
+			return tea.Batch(moved, t.Handle(m.msg), w.endTrip())
 		}
 	}
 	if d, ok := m.msg.(interface{ drop() }); ok {
 		d.drop()
 	}
-	return moved // tab closed meanwhile
+	return tea.Batch(moved, w.endTrip()) // tab closed meanwhile
 }
 
 func (w *Workspace) log(sql string, dur time.Duration, err error) {
