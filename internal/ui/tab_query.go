@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -94,6 +95,8 @@ type queryTab struct {
 	resBarW  int               // the cells the result tabs had when last drawn, for clicks on them
 	sum      *batchSummary     // a run of more than summaryOver statements keeps one summary instead of a result tab each
 	names    textNames         // the tables and qualifiers the editor text names, kept until the text changes (see named)
+
+	fileRaw atomic.Pointer[string] // the file's bytes as last read or written; for the jobs that write it
 }
 
 // textNames is what completion and prefetch read out of the whole editor text.
@@ -1214,16 +1217,19 @@ func (t *queryTab) saveAs() tea.Cmd {
 		}
 		text := t.ed.Text()
 		return t.ws.a.ifFree(func() tea.Cmd {
-			ed := t.ed
-			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+			saved := func(err error) tea.Cmd {
 				if err != nil {
 					return t.ws.a.fail(err)
 				}
-				if t.file != "" && path == t.file {
-					t.fileText, t.fileEd = text, ed
-				}
 				return t.ws.a.did("saved %s", path)
-			})
+			}
+			if t.file != "" && path == t.file {
+				return t.writeFrom(t.ed, false, saved)
+			}
+			if t.file != "" && t.ed == t.fileEditor() { // a copy of the file: with its line ends
+				text = likeFile(*t.fileRaw.Load(), text)
+			}
+			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, saved)
 		}, path)
 	}))
 	return nil

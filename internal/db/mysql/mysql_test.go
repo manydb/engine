@@ -39,6 +39,7 @@ func TestNormalize(t *testing.T) {
 		{int32(3), "INT", int64(3)},
 		{uint16(3), "UNSIGNED SMALLINT", uint64(3)},
 		{float32(1.5), "FLOAT", 1.5},
+		{float32(1.1), "FLOAT", 1.1},
 		{[]byte("0000-00-00"), "DATE", "0000-00-00"},
 		{[]byte("2024-01-02"), "DATE", db.Day(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC))},
 		{[]byte("0000-00-00 00:00:00"), "DATETIME", "0000-00-00 00:00:00"},
@@ -426,6 +427,22 @@ func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing %q", err, want)
 		}
+	}
+}
+
+func TestDDLFailureOfTheFirstStatement(t *testing.T) {
+	refused := &gomysql.MySQLError{Number: 1146, Message: "no table"}
+	for text, partial := range map[string]bool{"ALTER TABLE t ADD c int": false, "DROP TABLE t": false, "DROP TABLE t, u": true, "DROP DATABASE d": true} {
+		stmts := []db.Statement{{Text: text}, {Text: "ALTER TABLE t ADD d int"}}
+		if got := db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 0, 2, text, refused)); got != partial {
+			t.Errorf("%s: %v", text, got)
+		}
+		if !db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 1, 2, stmts[1].Text, refused)) {
+			t.Error("the first statement stays")
+		}
+	}
+	if data := []db.Statement{{Text: "UPDATE t SET a = 1"}}; !db.Atomic(&session{}, data) || db.Atomic(pinned{&session{}}, data) {
+		t.Error("data changes run in one transaction, except on a pinned connection")
 	}
 }
 
