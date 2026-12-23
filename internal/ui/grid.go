@@ -168,7 +168,7 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(width(c.Name)+2, 40)
+	w := min(width(oneLine(c.Name))+2, 40)
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
 			w = max(w, min(width(cellText(rows[r][i])), 40))
@@ -960,7 +960,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
 		c := g.Cols[i]
 		used += c.Width + 1
-		name, st := c.Name, th.HeaderCell
+		name, st := oneLine(c.Name), th.HeaderCell
 		mark := ""
 		if g.SortCol == c.Name {
 			mark = arrow[g.SortDesc]
@@ -1006,6 +1006,8 @@ func (g *Grid) View(th Theme, focused bool) string {
 		case ri%2 == 1 && !g.NoStripes:
 			base = th.AltRow
 		}
+		// worked out once per row, not once per cell
+		null, num, boolean := th.on(base, th.Null), th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground())), th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
@@ -1029,11 +1031,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = th.on(base, th.Null)
+				st = null
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground()))
+				st = num
 			case isBool(v):
-				st = th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
+				st = boolean
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}

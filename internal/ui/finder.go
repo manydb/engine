@@ -190,6 +190,7 @@ func (s *sidebar) found(m foundMsg) tea.Cmd {
 	s.sel = at
 	cmd := m.f.take(m)
 	if m.f == &s.find && first {
+		s.rows() // the cursor follows its item into the new list, and only then goes to the top
 		s.sel = 0
 		s.step(0)
 	} else {

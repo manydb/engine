@@ -109,12 +109,12 @@ func (c *conn) rollback(ctx context.Context) bool {
 // StreamRows reads a table with one statement, and so as it was at one moment (see db.RowStreamer).
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
 	q.ObjRef = s.ref(q.ObjRef)
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return err
 	}
 	q.Limit, q.Offset, q.Seek, q.Key, q.Tie = 0, 0, nil, nil, nil
-	sql, args, err := db.BuildSelect(db.PG, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return err
 	}

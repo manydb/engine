@@ -69,6 +69,9 @@ type Editor struct {
 	curY    int // visual row of the cursor in the last View, -1 when off screen (anchors the completion popup)
 	curFrom int // first rune shown on that row
 
+	goal     goal
+	goalUsed bool // the key being handled moved to the goal, or set it
+
 	// folds is keyed by stmtKey (a hash of the trimmed statement text), not by index, so an edit above a
 	// fold keeps it. OnFolds still reports []int statement indexes (the state.json format), mapped back
 	// from the hashes with the current statement list.
@@ -278,6 +281,17 @@ func (e *Editor) CurrentStatement() (db.Stmt, bool) {
 func (e *Editor) push(kind string) {
 	if kind == "type" && e.lastKind == "type" {
 		return
+	}
+	if e.vim.on && e.vim.insert { // everything typed in one insert is one undo step
+		switch kind {
+		case "type", "enter", "tab", "delete", "complete":
+			if e.vim.joined {
+				return
+			}
+			e.vim.joined = true
+		default:
+			e.vim.joined = false
+		}
 	}
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	depth := 200
@@ -667,6 +681,7 @@ func (e *Editor) Undo() {
 	e.undo = e.undo[:len(e.undo)-1]
 	e.redo = append(e.redo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
@@ -680,6 +695,7 @@ func (e *Editor) Redo() {
 	e.redo = e.redo[:len(e.redo)-1]
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
@@ -702,6 +718,15 @@ func (e *Editor) Handle(msg tea.Msg) bool {
 }
 
 func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
+	e.goalUsed = false
+	ok := e.doKey(m)
+	if !e.goalUsed && e.vim.count == 0 { // any other key forgets the goal, but not the 3 of 3j
+		e.goal.on = false
+	}
+	return ok
+}
+
+func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 	e.marks = ""
 	if e.vim.on && e.vimKey(m) {
 		return true
@@ -1199,29 +1224,35 @@ func (e *Editor) View(th Theme, focused bool) string {
 }
 
 func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
-	n := min(len(e.ac.items), 8)
+	left, cy := e.left, e.cur.row-e.top
+	if e.curY >= 0 {
+		left, cy = e.curFrom, e.curY
+	}
+	// below the cursor's line, else above it, else shortened to the larger of the two: never over the line itself
+	n, y := min(len(e.ac.items), 8), cy+1
+	if above, below := cy, len(out)-cy-1; n > below {
+		n = min(n, max(above, below))
+		if above > below {
+			y = cy - n
+		}
+	}
+	if n < 1 {
+		return
+	}
 	start := clamp(e.ac.sel-n+1, 0, len(e.ac.items)-n)
 	if e.ac.sel < start {
 		start = e.ac.sel
 	}
 	tw, kw := 0, 0
 	for _, c := range e.ac.items[start : start+n] {
-		tw, kw = max(tw, width(c.Text)), max(kw, width(c.Kind))
+		tw, kw = max(tw, width(oneLine(c.Text))), max(kw, width(c.Kind))
 	}
 	tw = min(tw, 40)
 	w := min(2+tw+2+kw+1, e.W-gw) // "› text  kind "
 	tw = max(1, w-5-kw)
 	_, st := e.prefixAtCursor()
-	left, cy := e.left, e.cur.row-e.top
-	if e.curY >= 0 {
-		left, cy = e.curFrom, e.curY
-	}
 	x := clamp(gw+cellsOf(e.text(e.cur.row)[min(left, st):st])-2, gw, max(gw, e.W-w)) // the text column lines up with the word being completed
-	y := cy + 1
-	if y+n > e.H {
-		y = max(0, cy-n)
-	}
-	for i := 0; i < n && y+i < len(out); i++ {
+	for i := range n {
 		c := e.ac.items[start+i]
 		bg, txt, mark := th.Popup, th.Popup, "  "
 		switch {
@@ -1230,7 +1261,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 		case start+i == e.ac.sel: // Tab takes it, Enter does not
 			mark = "⇥ "
 		}
-		cell := th.on(bg, th.Accent).Bold(true).Render(mark) + txt.Render(fit(c.Text, tw)+"  ") + th.on(bg, th.Dim).Render(padLeft(c.Kind, kw)+" ")
+		cell := th.on(bg, th.Accent).Bold(true).Render(mark) + txt.Render(fit(oneLine(c.Text), tw)+"  ") + th.on(bg, th.Dim).Render(padLeft(c.Kind, kw)+" ")
 		line := out[y+i]
 		out[y+i] = splice(line, fit(cell, w), x, w)
 	}

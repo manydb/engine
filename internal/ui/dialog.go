@@ -55,7 +55,7 @@ func boxEdge(th Theme, edge lipgloss.Style, title string, content []string, hint
 		}
 	}
 	lines = append(lines, "")
-	return frameEdge(th, edge, edge.Bold(true), title, hint, strings.Join(lines, "\n"), w, len(lines)+2)
+	return frameEdge(th, edge, edge.Bold(true), oneLine(title), hint, strings.Join(lines, "\n"), w, len(lines)+2)
 }
 
 // backdrop is the screen under a dialog: the same text in one muted colour, so the dialog is the only
@@ -513,7 +513,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 	w := min(maxW-4, 76)
 	lw := 0
 	for _, fl := range f.fields { // one long label must not take the room of the values beside the others
-		if n := width(fl.Label); n <= w/2-6 || fl.Kind == fText || fl.Kind == fSecret {
+		if n := width(oneLine(fl.Label)); n <= w/2-6 || fl.Kind == fText || fl.Kind == fSecret {
 			lw = max(lw, n)
 		}
 	}
@@ -528,22 +528,23 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			if len(rows) > 0 {
 				rows = append(rows, "")
 			}
-			rows = append(rows, th.Section.Render(fl.Value))
+			rows = append(rows, th.Section.Render(oneLine(fl.Value)))
 			continue
 		}
 		if i == f.idx {
 			focusRow = len(rows)
 		}
 		if fl.Kind == fLabel && fl.Label == "" && !sqlish(fl.Value) { // a note: wrapped over the full width, not cut at the value column
-			for _, l := range wordWrap(fl.Value, w-8) {
+			for _, l := range wordWrap(marks(fl.Value), w-8) {
 				rows = append(rows, "  "+th.Dim.Render(l))
 			}
 			continue
 		}
-		lcol := clamp(width(fl.Label), lw, w-4-4-12)
-		mark, label := "  ", th.Dim.Render(fit(fl.Label, lcol))
+		name := oneLine(fl.Label) // a column's in many forms
+		lcol := clamp(width(name), lw, w-4-4-12)
+		mark, label := "  ", th.Dim.Render(fit(name, lcol))
 		if i == f.idx {
-			mark, label = th.Accent.Render("▸ "), th.Accent.Bold(true).Render(fit(fl.Label, lcol))
+			mark, label = th.Accent.Render("▸ "), th.Accent.Bold(true).Render(fit(name, lcol))
 		}
 		vw := w - 4 - lcol - 4
 		var val string
@@ -564,19 +565,19 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 				val = "[" + th.OK.Bold(true).Render("x") + "]"
 			}
 		case fChoice:
-			shown := th.Bold.Render(fl.Value)
+			shown := th.Bold.Render(oneLine(fl.Value))
 			if fl.Value == "" { // an empty choice reads as a value, not as a gap
 				shown = th.Dim.Italic(true).Render("not set")
 			}
 			val = th.Dim.Render("‹ ") + shown + th.Dim.Render(" ›")
 			if i == f.idx {
 				if fl.Value != "" {
-					shown = th.Accent.Bold(true).Render(fl.Value)
+					shown = th.Accent.Bold(true).Render(oneLine(fl.Value))
 				}
 				val = th.Accent.Render("‹ ") + shown + th.Accent.Render(" ›")
 			}
 		case fLabel:
-			text := fl.Value
+			text := marks(fl.Value)
 			if ls := wordWrap(text, vw); !sqlish(text) && len(ls) > 1 {
 				for _, l := range ls[:len(ls)-1] {
 					rows = append(rows, mark+label+"  "+th.Dim.Render(l))
@@ -586,7 +587,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			}
 			val = th.Dim.Render(text)
 			if sqlish(fl.Value) { // the statement a password prompt guards
-				v := ansi.Truncate(fl.Value, vw, "…")
+				v := ansi.Truncate(oneLine(fl.Value), vw, "…")
 				val = highlight(th, v, lexLines("postgres", []string{v})[0])
 			}
 		}
@@ -781,7 +782,7 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 	if !p.filter { // a fixed menu is sized to its content; a filtered list keeps a steady width as it narrows
 		need := max(width(p.title)+8, width(th.hintChips(hint))+8, 44)
 		for _, it := range items {
-			need = max(need, width(it.Label)+8+min(width(it.Detail), 40)+2)
+			need = max(need, width(oneLine(it.Label))+8+min(width(oneLine(it.Detail)), 40)+2)
 		}
 		w = min(w, need)
 	}
@@ -806,11 +807,11 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 		on := rowStyle(th, sel)
 		lw, det := cw-2, ""
 		if it.Detail != "" {
-			d := ansi.Truncate(it.Detail, max(0, cw-16), "…")
+			d := ansi.Truncate(oneLine(it.Detail), max(0, cw-16), "…")
 			lw -= width(d) + 2
 			det = on(th.Dim).Render(d)
 		}
-		lbl := cutLabel(ansi.Strip(it.Label), lw)
+		lbl := cutLabel(oneLine(it.Label), lw)
 		left := on(lipgloss.NewStyle()).Render(lbl)
 		if it.Dim {
 			left = on(th.Dim).Render(lbl)
@@ -902,7 +903,7 @@ func (t *textViewDlg) View(th Theme, maxW, maxH int) string {
 	if t.wrapW != w || t.n != len(t.lines) || t.first != first {
 		t.wrapped, t.from, t.wrapW, t.n, t.first = nil, nil, w, len(t.lines), first
 		for i, l := range t.lines {
-			for _, part := range wordWrap(l, w-4) {
+			for _, part := range wordWrap(marks(l), w-4) {
 				t.wrapped, t.from = append(t.wrapped, part), append(t.from, i)
 			}
 		}
@@ -1009,7 +1010,7 @@ func (c *checklistDlg) View(th Theme, maxW, maxH int) string {
 		if c.items[i].Checked {
 			chk = plain.Render("[") + on(th.OK.Bold(true)).Render("x") + plain.Render("]")
 		}
-		left := chk + plain.Render(" "+cutLabel(c.items[i].Label, cw-6))
+		left := chk + plain.Render(" "+cutLabel(oneLine(c.items[i].Label), cw-6))
 		body = append(body, listRow(th, i == c.sel, left, "", cw))
 	}
 	if m := moreLine(th, c.top, len(c.items)-end); m != "" {
