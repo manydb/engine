@@ -278,8 +278,8 @@ func (t *tableTab) filterView(th Theme, W int) []string {
 	}
 	for i := start; i < min(len(fs), start+5); i++ {
 		f := fs[i]
-		col := f.Column
-		switch col {
+		col := oneLine(f.Column)
+		switch f.Column {
 		case db.AnyColumn:
 			col = "Any column"
 		case db.RawColumn:
@@ -299,7 +299,7 @@ func (t *tableTab) filterView(th Theme, W int) []string {
 		if f.Column == db.RawColumn { // the operator means nothing for raw SQL
 			op = ""
 		}
-		val := f.Value
+		val := oneLine(f.Value)
 		valW := max(8, W-width(col)-width(op)-11)
 		var valStr string
 		switch {

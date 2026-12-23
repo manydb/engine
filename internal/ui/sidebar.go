@@ -1176,6 +1176,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	if s.w.caps.Schemas {
 		where += "." + s.schema
 	}
+	where = oneLine(where)
 	switch {
 	case s.searching || s.q.Value() != "":
 		head = append(head, " "+th.Accent.Render("/")+" "+s.q.View(W-4, th, s.searching))
@@ -1237,7 +1238,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.count > 0 {
 				count = th.Dim.Render(fmt.Sprintf(" · %d", r.count))
 			}
-			line = fit(" "+th.Section.Render(r.text)+count, W)
+			line = fit(" "+th.Section.Render(oneLine(r.text))+count, W)
 		case sbObject:
 			mark := " "
 			if r.star {
@@ -1248,7 +1249,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			}
 			detail := ""
 			if r.obj.Detail != "" {
-				detail = th.Dim.Render(" " + r.obj.Detail)
+				detail = th.Dim.Render(" " + oneLine(r.obj.Detail))
 			}
 			name := r.obj.Name
 			if r.label != "" {
@@ -1261,7 +1262,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if hex := s.itemColour(r.obj.ObjRef); hex != "" { // "Set colour…" (shared with the diagram)
 				st = st.Foreground(lipgloss.Color(hex))
 			}
-			name = st.Render(name)
+			name = st.Render(oneLine(name))
 			arrow := ""
 			if s.w.a.d.Cfg.Sidebar.ShowColumns && kindOrder(r.obj.Kind) <= kindOrder(db.KindMatView) {
 				arrow = th.Dim.Render("▸ ")
@@ -1270,17 +1271,17 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 				}
 			}
 			if !s.w.a.d.Cfg.Sidebar.LazyLoad && r.obj.Schema != "" && s.w.caps.Schemas {
-				name += th.Dim.Render(" " + r.obj.Schema)
+				name += th.Dim.Render(" " + oneLine(r.obj.Schema))
 			}
 			line = fit(open+strings.Repeat("  ", r.depth)+mark+arrow+objStyle(th, r.obj.Kind).Render(objIcon(r.obj.Kind))+" "+name+detail, W)
 		case sbColumn:
-			line = fit("     "+th.Dim.Render("· ")+r.label+th.Dim.Render("  "+r.text), W)
+			line = fit("     "+th.Dim.Render("· ")+oneLine(r.label)+th.Dim.Render("  "+oneLine(r.text)), W)
 		case sbFolder:
 			arrow := "▸"
 			if r.open {
 				arrow = "▾"
 			}
-			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+r.text+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
+			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+oneLine(r.text)+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
 		case sbQuery:
 			name := th.Bold.Render(r.q.Name)
 			if r.q.Folder != "" {
