@@ -19,7 +19,7 @@ func TestHeldTransaction(t *testing.T) {
 	}
 	pin := func() *sqlbase.SQLBackend {
 		t.Helper()
-		b, err := sqlbase.NewSQL(pool, sqlbase.SQLOptions{HoldTx: true, Dialect: "oracle"}).Pin(ctx)
+		b, err := sqlbase.NewSQL(pool, sqlbase.SQLOptions{HoldTx: true, OwnTx: true, Dialect: "oracle"}).Pin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

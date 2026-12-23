@@ -95,3 +95,21 @@ func NewRows(old, fresh [][]any, key []int, rerun bool) [][]any {
 	}
 	return out
 }
+
+// NewDocs is Result.Docs for the rows NewRows picked out of res.
+func NewDocs(res *Result, picked [][]any) []string {
+	if len(res.Docs) != len(res.Rows) || len(picked) == 0 || len(picked[0]) == 0 {
+		return nil
+	}
+	at := make(map[*any]string, len(res.Rows))
+	for i, r := range res.Rows {
+		if len(r) > 0 {
+			at[&r[0]] = res.Docs[i]
+		}
+	}
+	docs := make([]string, len(picked))
+	for i, r := range picked {
+		docs[i] = at[&r[0]]
+	}
+	return docs
+}

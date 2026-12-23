@@ -41,7 +41,8 @@ type gridRow struct {
 	Cur   []any // values with pending edits applied
 	Dirty map[int]bool
 	State rowState
-	Meta  any // owner-specific data that travels with the row (structure grid keeps the original column name)
+	Doc   string // the row's document (db.Result.Docs): a NULL cell whose field it does not hold is a missing field
+	Meta  any    // owner-specific data that travels with the row (structure grid keeps the original column name)
 }
 
 type gridSnapshot struct {
@@ -108,12 +109,24 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 	g.untouched = true
 }
 
+// SetDocs gives the rows SetData put in their documents.
+func (g *Grid) SetDocs(docs []string) {
+	if len(docs) == len(g.Rows) {
+		for i, d := range docs {
+			g.Rows[i].Doc = d
+		}
+	}
+}
+
 // Append adds the next page of the same result below the loaded rows. Pending edits, marks, the undo history, the
 // cursor and a column sort stay.
-func (g *Grid) Append(rows [][]any) {
+func (g *Grid) Append(rows [][]any, docs ...string) {
 	add := make([]*gridRow, len(rows))
 	for i, r := range rows {
 		add[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
+		if len(docs) == len(rows) {
+			add[i].Doc = docs[i]
+		}
 	}
 	g.Rows = append(g.Rows, add...)
 	for i := range g.Cols {
@@ -468,9 +481,15 @@ func (g *Grid) DuplicateRows() bool {
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc}
+		var has map[string]json.RawMessage
+		if src.Doc != "" && json.Unmarshal([]byte(src.Doc), &has) != nil {
+			has = nil
+		}
 		for c := range d.Cur {
-			if g.Cols[c].Filled {
+			_, held := has[g.Cols[c].Name]
+			missing := has != nil && !held && !src.Dirty[c] && (db.IsNull(src.Cur[c]) || src.Cur[c] == db.Default) // the copy must not get a null for it
+			if g.Cols[c].Filled || missing {
 				d.Cur[c] = db.Default
 				continue
 			}

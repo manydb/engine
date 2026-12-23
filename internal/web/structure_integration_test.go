@@ -73,7 +73,7 @@ func TestIntegrationStructureOfUnusualTables(t *testing.T) {
 		fresh.Name = "odd_types_2" // every type goes into a CREATE TABLE as it is
 		plan := func(a, b *db.TableDef) {
 			t.Helper()
-			if err := checkTableDef(dialect, b); err != nil {
+			if err := checkTableDef(dialect, b, nil); err != nil {
 				t.Errorf("%s: %v", dialect, err)
 				return
 			}

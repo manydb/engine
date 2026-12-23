@@ -47,6 +47,13 @@ func Search(ctx context.Context, sess Session, o SearchOptions, hit func(SearchH
 		if err != nil {
 			return err
 		}
+		if _, ok := Finder(sess); ok { // a table that was named is searched although the list may leave it out
+			for _, name := range o.Tables {
+				if !slices.ContainsFunc(objs, func(ob Object) bool { return ob.Name == name }) {
+					objs = append(objs, Object{ObjRef: ObjRef{Name: name, Kind: KindTable}})
+				}
+			}
+		}
 		if err := searchSchema(ctx, sess, objs, only, op, val, hit); err != nil {
 			return err
 		}

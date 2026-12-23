@@ -73,3 +73,26 @@ func TestScriptCommitUnanswered(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelNote(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		inTx          bool
+		err           error
+		want          string // part of it
+	}{
+		{"postgres", "COMMIT", false, nil, "transaction is saved"},
+		{"postgres", "commit", true, nil, "transaction is saved"},
+		{"postgres", "ROLLBACK", false, nil, ""},
+		{"postgres", "UPDATE t SET a = 1", false, nil, "what it changed is saved"},
+		{"postgres", "UPDATE t SET a = 1", true, nil, ""},
+		{"mysql", "ALTER TABLE t ADD c int", true, nil, "what it changed is saved"},
+		{"mysql", "SELECT 1", false, nil, ""},
+		{"mysql", "COMMIT", true, Unconfirmed(errors.New("x")), "may have been saved"},
+		{"mysql", "UPDATE t SET a = 1", false, errors.New("x"), ""},
+	} {
+		if got := CancelNote(c.dialect, c.stmt, c.inTx, c.err); (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
+			t.Errorf("%+v: %q", c, got)
+		}
+	}
+}

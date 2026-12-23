@@ -135,3 +135,18 @@ func TestCanvasZoomAndDots(t *testing.T) {
 		t.Error("Render is the full, blank canvas")
 	}
 }
+
+// A key into another schema is not drawn as one to the table of that name here; a key without a schema means the own one.
+func TestKeysOfOtherSchemas(t *testing.T) {
+	tbls := []Table{
+		{Ref: db.ObjRef{Schema: "a", Name: "dep"}},
+		{Ref: db.ObjRef{Schema: "a", Name: "x"}, FKs: []db.ForeignKey{{Columns: []string{"d"}, RefSchema: "b", RefTable: "dep"}}},
+		{Ref: db.ObjRef{Schema: "a", Name: "y"}, FKs: []db.ForeignKey{{Columns: []string{"d"}, RefTable: "dep"}}},
+	}
+	if c := Cluster(tbls); c["a.dep"] != c["a.y"] || c["a.dep"] == c["a.x"] {
+		t.Errorf("clusters: %v", c)
+	}
+	if s := Render(tbls, 100, "name", ""); !strings.Contains(s, "-> b.dep (d)") || !strings.Contains(s, "-> dep (d)") {
+		t.Errorf("%s", s)
+	}
+}
