@@ -85,6 +85,9 @@ func (s *session) run(ctx context.Context, stmt string, args []any, limit int, d
 		return nil, err
 	}
 	res.Duration = time.Since(start)
+	if res.Truncated {
+		s.p().nameTypes(ctx, res.Columns) // the connection of a cut result may have been given up before it could be asked
+	}
 	return res, nil
 }
 
@@ -206,11 +209,47 @@ func tagMessage(tag pgconn.CommandTag) string {
 	return tag.String()
 }
 
+// unnamed starts the type of a column whose type pgx does not know and the server was not asked for.
+const unnamed = "oid:"
+
 func knownTypeName(tm *pgtype.Map, oid uint32) string {
 	if t, ok := tm.TypeForOID(oid); ok {
 		return t.Name
 	}
-	return "oid:" + strconv.FormatUint(uint64(oid), 10)
+	return unnamed + strconv.FormatUint(uint64(oid), 10)
+}
+
+// nameTypes gives the columns of a cut result the names of their custom types where the connection of the result
+// could not be asked for them: it was busy with the rest of the result, or given up. Another connection of the pool
+// is asked, once per type, so a column's type reads the same however long its result is. cols are the lists to fill
+// in, all of the same columns.
+func (p *pool) nameTypes(ctx context.Context, cols ...[]db.ResultColumn) {
+	oids := map[int]uint32{}
+	ask := false
+	for i, c := range cols[0] {
+		if v, ok := strings.CutPrefix(c.Type, unnamed); ok {
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				oids[i] = uint32(n)
+				_, known := p.types.Load(uint32(n))
+				ask = ask || !known
+			}
+		}
+	}
+	if ask { // shortcut: on an error the columns keep their number
+		usePool(ctx, p, func(c *conn) error {
+			for _, oid := range oids {
+				c.typeName(ctx, p, oid)
+			}
+			return nil
+		})
+	}
+	for i, oid := range oids {
+		if v, ok := p.types.Load(oid); ok {
+			for _, l := range cols {
+				l[i].Type = v.(string)
+			}
+		}
+	}
 }
 
 // typeName resolves custom types (enums, domains, extensions) through pg_type once per pool.

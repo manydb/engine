@@ -258,3 +258,72 @@ func TestIntegrationStopSignalsOnlyTheStatementItIsFor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A column's type reads the same however long its result is. A custom type has to be asked for, and the connection
+// of a cut result cannot be asked: it is busy with the rest of the result, or given up. Before, such a column read
+// "oid:16761" in a cut result and by its name in a whole one.
+func TestIntegrationCustomTypeNamesInCutResults(t *testing.T) {
+	c := testServer(t)
+	ctx := context.Background()
+	setup := openVia(t, c, nil, nil)
+	table := tempName()
+	mood, code := table+"_mood", table+"_code"
+	for _, q := range []string{
+		"CREATE TYPE " + mood + " AS ENUM ('sad', 'ok', 'happy')",
+		"CREATE DOMAIN " + code + " AS text CHECK (VALUE <> '')",
+		"CREATE TABLE " + table + " (id int PRIMARY KEY, mood " + mood + ", moods " + mood + "[], code " + code + ", pad text)",
+		"INSERT INTO " + table + " SELECT g, 'ok', '{sad,happy}', 'c', repeat('x', 200) FROM generate_series(1, 100000) g",
+	} {
+		if _, err := setup.Exec(ctx, q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, q := range []string{"DROP TABLE " + table, "DROP DOMAIN " + code, "DROP TYPE " + mood} {
+			setup.Exec(context.Background(), q, 0)
+		}
+	})
+	types := func(res *db.Result) string {
+		var out []string
+		for _, col := range res.Columns {
+			out = append(out, col.Type)
+		}
+		return fmt.Sprint(out)
+	}
+	sel := "SELECT id, mood, moods, code FROM " + table
+	want := fmt.Sprint([]string{"int4", mood, mood + "[]", "text"}) // a domain is reported as the type it is made of
+	for _, tc := range []struct {
+		name, sql string
+		cut       bool
+	}{
+		{"whole", sel + " WHERE id <= 3", false},
+		{"cut while the statement runs", sel, true},
+		{"cut when the statement is over", sel + " WHERE id <= 51", true},
+	} {
+		// a new session each time: a type's name is kept per session once it was asked for
+		s := openVia(t, c, nil, nil)
+		res, err := s.Exec(ctx, tc.sql, 50)
+		if err != nil || res.Truncated != tc.cut {
+			t.Fatalf("%s: %v, truncated %v", tc.name, err, res.Truncated)
+		}
+		if got := types(res); got != want {
+			t.Errorf("%s: column types %s, want %s", tc.name, got, want)
+		}
+		s = openVia(t, c, nil, nil)
+		res, cur, err := db.ExecCursor(ctx, s, tc.sql, 50)
+		if err != nil || (cur != nil) != tc.cut {
+			t.Fatalf("%s, kept open: %v, cursor %v", tc.name, err, cur != nil)
+		}
+		if got := types(res); got != want {
+			t.Errorf("%s, kept open: column types %s, want %s", tc.name, got, want)
+		}
+		if cur != nil {
+			if page, err := cur.Next(ctx, 1); err != nil {
+				t.Errorf("%s, the next page: %v", tc.name, err)
+			} else if got := types(page); got != want {
+				t.Errorf("%s, the next page: column types %s, want %s", tc.name, got, want)
+			}
+			cur.Close()
+		}
+	}
+}

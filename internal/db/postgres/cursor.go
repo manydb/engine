@@ -66,6 +66,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 	var res *db.Result
 	var raw db.RawCursor
 	var held *conn
+	var r *rowReader
 	err := usePool(ctx, p, func(c *conn) error {
 		c.dirty = true
 		c.takeNotices()
@@ -75,7 +76,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 			cancel()
 			return err
 		}
-		r := newReader(c, rows)
+		r = newReader(c, rows)
 		res = r.page(limit)
 		if !res.Truncated {
 			rows.Close()
@@ -86,7 +87,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 			res = c.finish(ctx, p, r, res)
 			return nil
 		}
-		for i, oid := range r.oids { // the connection is busy: no catalog lookup, and later pages repeat these
+		for i, oid := range r.oids { // the connection is busy: custom types are named below, and later pages repeat these
 			r.cols[i].Type = knownTypeName(c.TypeMap(), oid)
 			res.Columns[i].Type = r.cols[i].Type
 		}
@@ -152,5 +153,6 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 		return res, nil, nil
 	}
 	held.kept = false // use has seen it; from here the cursor owns the connection
+	p.nameTypes(ctx, res.Columns, r.cols)
 	return res, db.HoldCursor(db.CursorServer(s.c), p, raw), nil
 }
