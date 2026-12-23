@@ -419,7 +419,7 @@ func (a *App) spinner() string { return spinFrames[a.spin%len(spinFrames)] }
 
 func (a *App) anyBusy() bool {
 	for _, w := range a.wss {
-		if w.busy() || w.applying || w.sb.loading {
+		if w.busy() || w.applying || w.sb.loading || w.sb.find.busy {
 			return true
 		}
 	}
@@ -560,7 +560,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, tea.Batch(cmds...)
 	case wsMsg:
-		if len(a.overlays) > 0 && !a.passesSlowPrompt(m) { // results that would open a dialog over the current one wait until it closes
+		_, found := m.msg.(foundMsg)                                 // opens nothing, and Open Anything waits for it
+		if len(a.overlays) > 0 && !found && !a.passesSlowPrompt(m) { // results that would open a dialog over the current one wait until it closes
 			a.deferred = append(a.deferred, m)
 			return a, nil
 		}

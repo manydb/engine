@@ -51,6 +51,8 @@ type sidebar struct {
 	w           *Workspace
 	tab         int // 0 items, 1 queries, 2 history
 	objs        []db.Object
+	total       int64  // how many objects there are when objs does not hold them all (-1: not known), else 0
+	find        finder // searches the server for the filter's text when objs is cut
 	schemas     []string
 	dbs         []string
 	loading     bool
@@ -82,7 +84,8 @@ type sidebar struct {
 // are replaced as a whole when they are loaded, never changed in place, so where they start and how long they are
 // tells one list from the next (loads counts the object lists too: a driver may hand out the same slice again).
 type rowsFrom struct {
-	tab, nobjs, nqueries, nhist, loads                           int
+	tab, nobjs, nqueries, nhist, loads, found                    int
+	total                                                        int64
 	objs                                                         *db.Object
 	queries                                                      *store.Query
 	hist                                                         *store.HistoryEntry
@@ -128,7 +131,7 @@ func setHash(m map[string]bool) (h uint64) {
 func (s *sidebar) rowsFrom() rowsFrom {
 	showRecent, showFn, showSeq, showTypes, fz := s.cfg()
 	f := rowsFrom{tab: s.tab, q: s.q.Value(), qsort: s.qsort, showRecent: showRecent, showFn: showFn, showSeq: showSeq, showTypes: showTypes, fuzzy: fz,
-		redis: s.w.caps.Editor == "redis", sorted: s.w.a.d.Cfg.Sidebar.SortColumns, loads: s.loads,
+		redis: s.w.caps.Editor == "redis", sorted: s.w.a.d.Cfg.Sidebar.SortColumns, loads: s.loads, found: s.find.rev, total: s.total,
 		objs: first(s.objs), nobjs: len(s.objs), queries: first(s.queries), nqueries: len(s.queries), hist: first(s.hist), nhist: len(s.hist)}
 	if s.tab != 0 {
 		return f
@@ -146,12 +149,13 @@ func (s *sidebar) rowsFrom() rowsFrom {
 }
 
 func newSidebar(w *Workspace) *sidebar {
-	return &sidebar{w: w, loading: true, schema: w.sess.CurrentSchema()}
+	return &sidebar{w: w, find: finder{w: w}, loading: true, schema: w.sess.CurrentSchema()}
 }
 
 type sidebarLoadedMsg struct {
 	seq     int
 	objs    []db.Object
+	total   int64
 	schemas []string
 	err     error
 }
@@ -170,6 +174,7 @@ type prefetchMsg struct {
 func (s *sidebar) load() tea.Cmd {
 	s.marks = nil // marks are keyed schema.name: they must not outlive a reload or a database switch
 	s.loading = true
+	s.find.stop()
 	w, schema, hasSchemas := s.w, s.schema, s.w.caps.Schemas
 	lazy, sysOK := w.a.d.Cfg.Sidebar.LazyLoad, w.a.d.Cfg.Sidebar.LoadSystemSchemas
 	s.loadSeq++
@@ -201,6 +206,13 @@ func (s *sidebar) load() tea.Cmd {
 			}
 		} else {
 			m.objs, m.err = sess.Objects(ctx, schema)
+			if f, ok := db.Finder(sess); ok && len(m.objs) >= sess.Caps().ObjectLimit {
+				if n, err := f.ObjectTotal(ctx); err != nil {
+					m.total = -1
+				} else if n > int64(len(m.objs)) {
+					m.total = n
+				}
+			}
 		}
 		wg.Wait()
 		if m.err == nil {
@@ -228,21 +240,18 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		keepID := s.selectedID() // the list is re-sorted: the cursor follows the item, not the position
 		s.colsPending = nil
-		s.err, s.objs, s.schemas = "", m.objs, nil
+		s.err, s.objs, s.total, s.schemas = "", m.objs, m.total, nil
 		s.loads++
 		for _, sc := range m.schemas {
 			if s.keepSchema(sc) {
 				s.schemas = append(s.schemas, sc)
 			}
 		}
-		sort.SliceStable(s.objs, func(i, j int) bool {
-			if s.objs[i].Kind != s.objs[j].Kind {
-				return kindOrder(s.objs[i].Kind) < kindOrder(s.objs[j].Kind)
-			}
-			return strings.ToLower(s.objs[i].Name) < strings.ToLower(s.objs[j].Name)
-		})
+		sortObjects(s.objs)
 		s.selectID(keepID)
-		return s.fetchMissingCols() // expanded tables whose columns a reload dropped
+		return tea.Batch(s.fetchMissingCols(), s.findInList()) // expanded tables whose columns a reload dropped; the filter's text on the new list
+	case foundMsg:
+		return s.found(m)
 	case colsMetaMsg:
 		delete(s.colsPending, m.ref)
 		if m.err != nil && s.cols[objKey(m.ref)] {
@@ -441,7 +450,7 @@ func (s *sidebar) buildRows() []sbRow {
 			if !visible(o) {
 				continue
 			}
-			if score, ok := matchName(q, o.Name, fz); ok {
+			if score, ok := matchName(q, o.Name, fz); ok || s.find.hits[o.Name] {
 				hits = append(hits, sc{o, score})
 			}
 		}
@@ -460,7 +469,7 @@ func (s *sidebar) buildRows() []sbRow {
 	if len(pins) > 0 {
 		out = append(out, sbRow{kind: sbHeader, text: "★ Pinned"})
 		for _, p := range pins {
-			if o, ok := byKey[p]; ok {
+			if o, ok := s.stored(byKey, p); ok {
 				out = append(out, sbRow{kind: sbObject, obj: o, star: true})
 				pinned[p] = true
 			}
@@ -469,7 +478,8 @@ func (s *sidebar) buildRows() []sbRow {
 	if showRecent {
 		var rec []sbRow
 		for _, r := range s.w.a.d.State.Recent(s.w.conn.Name) {
-			if o, ok := byKey[r]; ok && !pinned[r] {
+			r = strings.TrimPrefix(r, ".") // kept as schema.name, and this engine has no schemas
+			if o, ok := s.stored(byKey, r); ok && !pinned[r] {
 				rec = append(rec, sbRow{kind: sbObject, obj: o})
 			}
 		}
@@ -482,7 +492,7 @@ func (s *sidebar) buildRows() []sbRow {
 		if s.open == nil {
 			s.open = map[string]bool{}
 		}
-		out = appendSection(out, sbRow{kind: sbHeader, text: fmt.Sprintf("Keys (%d)", len(s.objs))}) // keytree_test reads this
+		out = appendSection(out, sbRow{kind: sbHeader, text: "Keys (" + s.listed() + ")"}) // keytree_test reads this
 		s.flattenKeys(buildKeyTree(s.objs), 0, &out)
 		return out
 	}
@@ -669,6 +679,7 @@ func (s *sidebar) step(d int) {
 func (s *sidebar) switchTab(t int) tea.Cmd {
 	s.tab, s.sel, s.top = t, 0, 0
 	s.q.Set("")
+	s.find.stop()
 	s.searching = false
 	switch t {
 	case 1:
@@ -692,6 +703,7 @@ func (s *sidebar) handleInput(msg tea.Msg) tea.Cmd {
 				id := s.selectedID() // sel indexes the filtered list: keep the same item selected
 				s.searching = false
 				s.q.Set("")
+				s.find.stop()
 				s.selectID(id)
 				return nil
 			case "enter":
@@ -708,6 +720,7 @@ func (s *sidebar) handleInput(msg tea.Msg) tea.Cmd {
 		if s.q.Handle(msg) {
 			s.sel, s.top = 0, 0
 			s.step(0)
+			return s.findInList()
 		}
 		return nil
 	}
@@ -781,6 +794,7 @@ func (s *sidebar) key(k string) tea.Cmd {
 		s.searching = true
 	case "esc":
 		s.q.Set("")
+		s.find.stop()
 		s.marks = nil
 	case "1":
 		return s.switchTab(0)
@@ -1182,7 +1196,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	default:
 		head = append(head, fit(" "+th.Bold.Render(s.w.conn.Name)+th.Dim.Render("  newest first"), W))
 	}
-	head = append(head, "")
+	head = append(head, fit(s.cutNote(th), W))
 	rows := s.rows()
 	listH := max(1, H-len(head))
 	s.sel = clamp(s.sel, 0, max(0, len(rows)-1))
@@ -1205,6 +1219,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			body = append(body, "   "+l)
 		}
 		body = append(body, "", " "+th.chips("r", "reload"))
+	case len(rows) == 0 && s.find.busy:
 	case len(rows) == 0 && s.q.Value() != "":
 		body = append(body, th.Dim.Render(" Nothing matches"), "", " "+th.chips("Esc", "clear search"))
 	case len(rows) == 0 && s.tab == 1:
@@ -1267,7 +1282,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.open {
 				arrow = "▾"
 			}
-			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+r.text+th.Dim.Render(fmt.Sprintf("  %d", r.count)), W)
+			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+r.text+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
 		case sbQuery:
 			name := th.Bold.Render(r.q.Name)
 			if r.q.Folder != "" {

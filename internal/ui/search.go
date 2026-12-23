@@ -14,11 +14,16 @@ import (
 )
 
 func (w *Workspace) searchInDatabase() tea.Cmd {
+	cutNote := ""
+	if w.sb.cut() {
+		cutNote = w.sb.listed() + " keys are searched. Name other keys to search them, too."
+	}
 	f := newForm("Search in database", []formField{
 		{Key: "value", Label: "Value", Kind: fText},
 		{Key: "op", Label: "Operator", Kind: fChoice, Options: []string{"Contains", "Not contains", "=", "Has prefix", "Has suffix"}, Value: "Contains"},
 		{Key: "tables", Label: "Tables", Kind: fText, Hint: "empty = all tables, or a, b, c"},
 		{Key: "all", Label: "All schemas", Kind: fBool, Show: func(map[string]string) bool { return w.caps.Schemas }},
+		{Key: "cut", Kind: fLabel, Value: cutNote, Show: func(map[string]string) bool { return cutNote != "" }},
 	}, func(v map[string]string) tea.Cmd {
 		if w.jobCancel != nil {
 			return w.a.say("another export, import or search is still running (cancel it first)")

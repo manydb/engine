@@ -393,6 +393,37 @@ func (s *Server) objects(ss *session, r *http.Request) (any, error) {
 	return l, err
 }
 
+// findMax bounds one answer of findObjects; the page asks for fewer.
+const findMax = 1000
+
+// findObjects searches the server's names for ?text=, for an engine whose object list can be cut (Caps.ObjectLimit).
+// The page drops the request when the text changes, which ends the search.
+func (s *Server) findObjects(ss *session, r *http.Request) (any, error) {
+	f, ok := db.Finder(ss.o.Sess)
+	if !ok {
+		return nil, bad("%s lists all its objects", ss.conn.Driver)
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > findMax {
+		limit = findMax
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	return f.FindObjects(ctx, r.URL.Query().Get("text"), limit)
+}
+
+// objectTotal is how many objects there are, for the same engines: the list says how many of them it shows.
+func (s *Server) objectTotal(ss *session, r *http.Request) (any, error) {
+	f, ok := db.Finder(ss.o.Sess)
+	if !ok {
+		return nil, bad("%s lists all its objects", ss.conn.Driver)
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	n, err := f.ObjectTotal(ctx)
+	return map[string]int64{"total": n}, err
+}
+
 func refFrom(r *http.Request) db.ObjRef {
 	q := r.URL.Query()
 	return db.ObjRef{Schema: q.Get("schema"), Name: q.Get("name"), Kind: db.Kind(q.Get("kind"))}
