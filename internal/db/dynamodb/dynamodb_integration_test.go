@@ -1,6 +1,7 @@
 package dynamodb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,21 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
+
+// forward passes requests on to the server at target. Each is read to its end first: when the server answers while the
+// proxy still holds the request's body, the proxy can close the connection in the middle of the answer.
+func forward(target *url.URL) http.Handler {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		proxy.ServeHTTP(w, r)
+	})
+}
 
 func testConn(t *testing.T) config.Connection {
 	t.Helper()
@@ -1016,7 +1032,7 @@ func TestUpdateOfAMixedAttributeNeedsTheItem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy := forward(target)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".GetItem") {
 			w.WriteHeader(http.StatusBadRequest)
