@@ -442,6 +442,7 @@ type ProcessInfo struct {
 	Elapsed time.Duration
 	Query   string
 	Ends    bool   // it runs nothing that Kill could stop, but may hold a transaction open: EndProcess ends the session
+	Idle    bool   // it runs no statement: nothing that a cancel has left running (set by PostgreSQL and MySQL, where the UIs look after one)
 	Note    string // what a kill does to it, which the UIs add to their question; "" when there is nothing to say
 }
 
