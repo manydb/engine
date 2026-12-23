@@ -1,6 +1,7 @@
 package clickhouse
 
 import (
+	"context"
 	"net"
 	"reflect"
 	"strings"
@@ -202,7 +203,7 @@ func TestUseRe(t *testing.T) {
 // ClickHouse's primary key is a sorting key that rows share, so an edit keyed on it could change many
 // rows: Plan only addresses a row by every column value and refuses anything less, saying which.
 func TestPlanMatchesRowOnEveryColumn(t *testing.T) {
-	s := &session{cur: "app", rowCols: map[string][]string{"app.events": {"id", "kind"}}}
+	s := &session{cur: "app", rowCols: map[string][]rowCol{"app.events": {{"id", "Int64"}, {"kind", "String"}}}}
 	ref := db.ObjRef{Name: "events", Kind: db.KindTable}
 	both := []db.KeyVal{{Col: "id", Val: int64(1)}, {Col: "kind", Val: "a"}}
 	set := []db.KeyVal{{Col: "kind", Val: "b"}}
@@ -243,5 +244,28 @@ func TestRowMutationMatcher(t *testing.T) {
 		if rowMutation.MatchString(q) {
 			t.Errorf("%q changes the columns", q)
 		}
+	}
+}
+
+func TestHTTPPortIsNamed(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Read(make([]byte, 512))
+			c.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+			c.Close()
+		}
+	}()
+	_, err = driver{}.Open(context.Background(), config.Connection{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port, SSLMode: "disable"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "HTTP port") {
+		t.Errorf("%v", err)
 	}
 }

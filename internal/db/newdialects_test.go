@@ -211,7 +211,7 @@ func TestPlanSQLNewDialects(t *testing.T) {
 	}
 	// backslashes in the display literal follow the engine's string rules
 	bs := []Change{{Kind: Update, ObjRef: ref, Key: []KeyVal{{Col: "id", Val: int64(1)}}, Set: []KeyVal{{Col: "a", Val: `a\b'c`}}}}
-	for name, want := range map[string]string{"snowflake": `'a\\b''c'`, "bigquery": `'a\\b''c'`, "oracle": `'a\b''c'`, "mssql": `'a\b''c'`} {
+	for name, want := range map[string]string{"snowflake": `'a\\b''c'`, "bigquery": `'a\\b\'c'`, "oracle": `'a\b''c'`, "mssql": `'a\b''c'`} {
 		st, _ := PlanSQL(dialect(t, name), bs)
 		if !strings.Contains(st[0].Display, want) {
 			t.Errorf("%s display: %s", name, st[0].Display)
@@ -273,5 +273,12 @@ func TestExplainNewModes(t *testing.T) {
 func TestLiteralNoBool(t *testing.T) {
 	if dialect(t, "mssql").Literal(true) != "1" || dialect(t, "oracle").Literal(false) != "0" || dialect(t, "sqlite").Literal(true) != "TRUE" {
 		t.Error("boolean literals")
+	}
+}
+
+func TestSplitOracleWithFunction(t *testing.T) {
+	got := Split("oracle", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual\n/\nWITH a AS (SELECT 1 x FROM dual) SELECT * FROM a; SELECT 2 FROM dual;")
+	if len(got) != 3 || !strings.HasSuffix(got[0].Text, "SELECT f FROM dual") {
+		t.Errorf("%+v", got)
 	}
 }

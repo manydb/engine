@@ -10,12 +10,13 @@ import "strings"
 // on names alone, without the schema, so it can name too much but not where a value came from.
 // shortcut: whole rows (row_to_json(u)) and the column lists of WITH t(a, b) are not followed; resolving them needs
 // the columns of every table.
-func ResultSources(dialect, stmt string, names []string) [][]string {
+func ResultSources(lexer, stmt string, names []string) [][]string {
 	out := make([][]string, len(names))
+	dialect, _ := cutLexer(lexer)
 	if dialect == "influxql" {
-		stmt = influxPlain(stmt)
+		stmt, lexer = influxPlain(stmt), "sqlite" // no backslash escapes are left in it
 	}
-	toks, ok := lexQuery(stmt, dialect, dialect == "mssql")
+	toks, ok := lexQuery(stmt, lexer, dialect == "mssql")
 	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
 		toks = fieldPaths(toks)
 	}

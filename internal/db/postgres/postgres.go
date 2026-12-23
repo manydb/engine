@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -147,6 +148,8 @@ type session struct {
 	counts  bool   // "UPDATE 0" can be believed and pg_trigger asked (see applyStmt)
 	crdb    bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
 
+	escapes atomic.Bool // see backslashEscapes
+
 	mu      sync.RWMutex
 	pool    *pool
 	held    *conn // runs every statement when set (see script)
@@ -192,6 +195,7 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 	}
 	var name, schema, version string
 	err = p.use(ctx, func(c *conn) error {
+		s.escapes.Store(c.backslashEscapes())
 		version, _, _ = strings.Cut(c.PgConn().ParameterStatus("server_version"), " ")
 		if s.crdb {
 			var full string
@@ -210,7 +214,20 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 	return p, nil
 }
 
-func (s *session) Caps() db.Capabilities { return s.caps }
+func (s *session) Caps() db.Capabilities { return s.capsAs(&s.escapes) }
+
+func (s *session) capsAs(escapes *atomic.Bool) db.Capabilities {
+	c := s.caps
+	if c.Strings == "" && escapes.Load() {
+		c.Strings = db.LexEscapes
+	}
+	return c
+}
+
+// backslashEscapes: the server reports standard_conforming_strings with every change of it.
+func (c *conn) backslashEscapes() bool {
+	return c.PgConn().ParameterStatus("standard_conforming_strings") == "off"
+}
 
 func (s *session) ServerInfo() string {
 	s.mu.RLock()

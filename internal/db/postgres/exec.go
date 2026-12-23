@@ -19,7 +19,7 @@ import (
 var errReadOnly = errors.New("connection is read_only")
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
-	if s.c.ReadOnly && !db.IsReadOnly("postgres", stmt) {
+	if s.c.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) {
 		return nil, errReadOnly
 	}
 	if db.CopyFromStdin(stmt) {
@@ -447,7 +447,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	if s.c.ReadOnly {
 		for _, st := range stmts {
-			if !st.ReadOnly && !db.IsReadOnly("postgres", st.Text) {
+			if !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 				return errReadOnly
 			}
 		}

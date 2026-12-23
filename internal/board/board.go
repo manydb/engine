@@ -185,7 +185,7 @@ func (b *Board) Save() error {
 // Run executes every panel with vars bound; one panel failing does not stop the others.
 func Run(ctx context.Context, sess db.Session, b Board, vals map[string]string, limit int) []PanelResult {
 	known := bindVars(b, vals)
-	dialect := sess.Caps().Dialect
+	dialect := sess.Caps().Lexer()
 	out := make([]PanelResult, 0, len(b.Panels))
 	for _, p := range b.Panels {
 		if skipKind(p.Kind) { // the UIs handle these
@@ -208,7 +208,7 @@ func skipKind(k string) bool {
 func ExportPanel(ctx context.Context, sess db.Session, b Board, p Panel, vals map[string]string, limit int) (*db.Result, error) {
 	r := PanelResult{Panel: p}
 	r.Panel.Kind = "table"
-	r.run(ctx, sess, bindVars(b, vals), sess.Caps().Dialect, limit)
+	r.run(ctx, sess, bindVars(b, vals), sess.Caps().Lexer(), limit)
 	return r.Result, r.Err
 }
 
@@ -264,7 +264,7 @@ func runPanel(ctx context.Context, sess db.Session, p Panel, known map[string]st
 
 // RunPanel runs one panel of b with vals bound like Run does.
 func RunPanel(ctx context.Context, sess db.Session, b Board, p Panel, vals map[string]string, limit int) PanelResult {
-	return runPanel(ctx, sess, p, bindVars(b, vals), sess.Caps().Dialect, limit)
+	return runPanel(ctx, sess, p, bindVars(b, vals), sess.Caps().Lexer(), limit)
 }
 
 // Dependents returns the panels that refresh when the panel titled title runs.

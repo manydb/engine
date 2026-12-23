@@ -23,6 +23,7 @@ type tok struct {
 func scan(dialect, s string) []tok {
 	var out []tok
 	n := len(s)
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
@@ -94,7 +95,7 @@ func scan(dialect, s string) []tok {
 			if dialect == "clickhouse" {
 				backslash = true
 			}
-			i = skipQuoted(s, i, backslash)
+			i = skipQuoted(s, i, escapes(lex, c, backslash))
 			out = append(out, tok{s: string(c)})
 		case c == '[' && r.bracket: // SQLite [identifier]: no escapes, ends at the first ]; SQL Server doubles ]] inside
 			i = bracketEnd(s, i, r.nested)
@@ -242,6 +243,11 @@ func WritesRefused(dialect string, stmts []Statement) bool {
 // function still counts as read-only. When in doubt it answers false (the user is asked once more).
 // shortcut: no real parser; replace with one if Safe Mode 2 bypasses show up in practice.
 func IsReadOnly(dialect, stmt string) bool {
+	lexer := dialect
+	dialect, lex := cutLexer(lexer)
+	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
+		return false
+	}
 	if f, ok := readOnlyExtra[dialect]; ok {
 		return f(stmt)
 	}
@@ -251,11 +257,12 @@ func IsReadOnly(dialect, stmt string) bool {
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	return sqlReadOnly(dialect, stmt)
+	return sqlReadOnly(lexer, stmt)
 }
 
-func sqlReadOnly(dialect, stmt string) bool {
-	ts := scan(dialect, stmt)
+func sqlReadOnly(lexer, stmt string) bool {
+	dialect, _ := cutLexer(lexer)
+	ts := scan(lexer, stmt)
 	for i, t := range ts {
 		if t.s == ";" && i < len(ts)-1 {
 			return false // several statements: not provably read-only
@@ -282,6 +289,8 @@ func sqlReadOnly(dialect, stmt string) bool {
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
 		return true
+	case "FROM": // ClickHouse: FROM t SELECT a
+		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
@@ -430,8 +439,10 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{dollar: true, backslash: true, slashes: true}
 	case "bigquery":
 		return lexRules{backslash: true, hash: true, triple: true}
+	case "clickhouse":
+		return lexRules{backslash: true, hash: true, dollar: true}
 	}
-	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, clickhouse, redis, mongo, unknown: the cautious superset
+	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, redis, mongo, unknown: the cautious superset
 }
 
 // bracketEnd is the index after the ] closing the [identifier] at i. doubled: ]] is a literal ] (SQL Server).
