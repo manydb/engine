@@ -53,6 +53,11 @@ type fakeSession struct {
 	sharedKey        bool                        // Columns marks the primary key as not unique
 	adminOpts        []map[string]string
 	userChanges      []db.UserChange
+	limit            int             // Caps().ObjectLimit
+	hidden           []db.Object     // what Objects leaves out and FindObjects finds
+	finds            []string        // the texts searched for
+	found            db.FoundObjects // More and Partial of every answer
+	failFind         error
 }
 
 func (f *fakeSession) Processes(context.Context) ([]db.ProcessInfo, error) {
@@ -76,7 +81,7 @@ func newFake() *fakeSession {
 }
 
 func (f *fakeSession) Caps() db.Capabilities {
-	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: true, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder}
+	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: true, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, ObjectLimit: f.limit}
 }
 func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }
@@ -108,6 +113,23 @@ func orStr(s, d string) string {
 		return d
 	}
 	return s
+}
+
+func (f *fakeSession) ObjectTotal(context.Context) (int64, error) {
+	return int64(len(f.objs) + len(f.hidden)), nil
+}
+
+func (f *fakeSession) FindObjects(_ context.Context, text string, limit int) (db.FoundObjects, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finds = append(f.finds, text)
+	out := f.found
+	for _, o := range f.hidden {
+		if t := strings.Trim(strings.ToLower(text), "^*"); strings.Contains(strings.ToLower(o.Name), t) && len(out.Objects) < limit {
+			out.Objects = append(out.Objects, o)
+		}
+	}
+	return out, f.failFind
 }
 
 func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error) {
