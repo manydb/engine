@@ -199,14 +199,17 @@ func (c *v3client) databases(ctx context.Context) ([]string, error) {
 }
 
 func (c *v3client) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
-	text = sqlbase.StripLead(text)
+	text, err := lead("influxsql", text)
+	if err != nil {
+		return nil, err
+	}
 	if insertRe.MatchString(text) && !db.InfluxSQLInsert.MatchString(text) { // the server has no SQL INSERT of its own
 		return c.write(ctx, text)
 	}
 	if c.db == "" {
 		return nil, errors.New("choose a database first")
 	}
-	text, err := sqlbase.Inline(text, args, dialect3.Param, func(v any) string { return sqlbase.Lit(v, false, nil) })
+	text, err = sqlbase.Inline(text, args, dialect3.Param, func(v any) string { return sqlbase.Lit(v, false, nil) })
 	if err != nil {
 		return nil, err
 	}

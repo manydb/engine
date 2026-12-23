@@ -183,8 +183,8 @@ func FirstWord(stmt string) string {
 			}
 			return ""
 		case strings.HasPrefix(s, "/*"):
-			if i := strings.Index(s, "*/"); i >= 0 {
-				s = s[i+2:]
+			if i := strings.Index(s[2:], "*/"); i >= 0 { // from behind the /*: "/*/" does not end itself
+				s = s[i+4:]
 				continue
 			}
 			return ""
@@ -210,11 +210,11 @@ func StripLead(stmt string) string {
 			}
 			s = strings.TrimSpace(s[i:])
 		case strings.HasPrefix(s, "/*"):
-			i := strings.Index(s, "*/")
+			i := strings.Index(s[2:], "*/")
 			if i < 0 {
 				return ""
 			}
-			s = strings.TrimSpace(s[i+2:])
+			s = strings.TrimSpace(s[i+4:])
 		default:
 			return strings.TrimSpace(strings.TrimSuffix(s, ";"))
 		}

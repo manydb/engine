@@ -89,15 +89,22 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// WithColumns tells the filters about the types of the columns they name. Only Oracle needs it: a CHAR(5) that holds
-// ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two CHARs are compared
-// without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
+// WithColumns tells the filters about the types of the columns they name.
+// Oracle: a CHAR(5) that holds ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two
+// CHARs are compared without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
+// Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
 func (d Dialect) WithColumns(cols []Column) Dialect {
-	if d.Name != "oracle" {
+	switch d.Name {
+	case "mysql", "sqlite", "mssql", "oracle":
+	default:
 		return d
 	}
-	d.padded = map[string]string{}
+	d.padded, d.binary = map[string]string{}, map[string]bool{}
 	for _, c := range cols {
+		d.binary[c.Name] = binaryType.MatchString(c.Type)
+		if d.Name != "oracle" {
+			continue
+		}
 		switch typ, _, _ := strings.Cut(strings.ToUpper(c.Type), "("); strings.TrimSpace(typ) {
 		case "CHAR":
 			d.padded[c.Name] = "CHAR(2000)" // the longest there is
@@ -106,6 +113,37 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		}
 	}
 	return d
+}
+
+// shownBytes are the bytes that a binary cell shows as s; ok is false for any other text.
+func shownBytes(s string) (b []byte, ok bool) {
+	v, err := EditedValue(s, []byte(nil), "")
+	b, ok = v.([]byte)
+	return b, ok && err == nil
+}
+
+// asBytes makes next bind what a binary cell shows as its bytes.
+func asBytes(next func(any) string) func(any) string {
+	return func(v any) string {
+		if s, ok := v.(string); ok {
+			if b, ok := shownBytes(s); ok {
+				return next(b)
+			}
+		}
+		return next(v)
+	}
+}
+
+// alsoBytes adds the bytes to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB column,
+// a cell shows both alike, and the two never equal each other.
+func alsoBytes(next func(any) string) func(any) string {
+	return func(v any) string {
+		p := next(v)
+		if b, ok := shownBytes(fmt.Sprint(v)); ok {
+			p += ", " + next(b)
+		}
+		return p
+	}
 }
 
 // asPadded makes next cast text to the type of a padded column. A text longer than any CHAR equals none, and the cast
@@ -216,6 +254,20 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				case f.Op == "Has suffix" && f.Value != "" && !strings.HasSuffix(f.Value, " "): // the value ends before its blanks; typed blanks are looked for as stored
 					col = "RTRIM(" + col + ")"
 				}
+			}
+			f := f
+			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
+			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
+				if _, ok := shownBytes(f.Value); ok && f.Op == "=" {
+					f.Op = "IN"
+				} else if ok && f.Op == "<>" {
+					f.Op = "NOT IN"
+				}
+				if strings.HasSuffix(f.Op, "IN") {
+					next = alsoBytes(next)
+				}
+			case bare && d.binary[name] && ComparesValues(f.Op):
+				next = asBytes(next)
 			}
 			return oneCondition(d, col, f, next)
 		}

@@ -64,6 +64,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
 	body := bodyScan{dialect: dialect}
+	prev := tok{}            // influxql: the token before this one
 	depth, slash := 0, false // mongo: open brackets of the statement, and whether it has a / that was read as a division
 	flush := func(end int) {
 		seg := text[start:end]
@@ -85,6 +86,12 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		case (dialect == "influxql" || dialect == "influxsql") && (c == 'I' || c == 'i') && len(text) > i+6 && strings.EqualFold(text[i:i+6], "INSERT") && !isWord(text[i+6]) && !hasCode(dialect, text[start:i]) &&
 			(dialect == "influxql" || !InfluxSQLInsert.MatchString(text[i:])):
 			i = linesEnd(text, i)
+		case dialect == "influxql" && c != ';':
+			end, t := influxToken(text, i, prev)
+			if t.s != "" {
+				prev = t
+			}
+			i = end
 		case dialect == "mongo" && c == '/' && i+1 < n && text[i+1] == '/': // JavaScript line comment; -- is an operator there
 			i = jsLineEnd(text, i)
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
@@ -110,8 +117,6 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			}
 		case dialect == "mongo" && c == '/' && jsRegexEnd(text, i) > 0: // /re/ may contain // ; or quotes
 			i = jsRegexEnd(text, i)
-		case dialect == "influxql" && c == '/' && influxRegexEnd(text, i) > 0:
-			i = influxRegexEnd(text, i)
 		case r.qquote && c == '\'' && i > 0 && (text[i-1] == 'q' || text[i-1] == 'Q') && qQuoteEnd(text, i) > 0:
 			i = qQuoteEnd(text, i)
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(text[i:], strings.Repeat(string(c), 3)):
@@ -171,7 +176,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			flush(i)
 			i += len(term)
 			start = i
-			depth, slash = 0, false
+			depth, slash, prev = 0, false, tok{}
 		default:
 			i++
 		}
