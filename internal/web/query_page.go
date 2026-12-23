@@ -153,6 +153,7 @@ func (ss *session) addPage(req pageReq, c *cached, res *db.Result, rerun bool) (
 	}
 	add := *res
 	add.Rows = db.NewRows(c.res.Rows, res.Rows, key, rerun)
+	add.Docs = db.NewDocs(res, add.Rows)
 	if err := ss.grow(req.ResultID, c, add.Rows, res.Truncated); err != nil {
 		return resultJSON{}, err
 	}

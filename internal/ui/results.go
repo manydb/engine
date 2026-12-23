@@ -158,7 +158,9 @@ func (t *queryTab) regrown(m queryDoneMsg) tea.Cmd {
 
 // append puts rows, what is new in the later read r, below the result.
 func (rv *resultView) append(rows [][]any, r *db.Result) {
-	rv.grid.Append(rows)
+	docs := db.NewDocs(r, rows)
+	rv.grid.Append(rows, docs...)
+	rv.raw.Docs = append(rv.raw.Docs, docs...)
 	rv.raw.Rows = append(rv.raw.Rows, rows...)
 	rv.rows, rv.took, rv.trunc = len(rv.raw.Rows), rv.took+r.Duration, r.Truncated
 }

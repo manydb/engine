@@ -764,6 +764,7 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 	rv.hasRows, rv.rows, rv.raw, rv.cursor, rv.page = true, len(r.Rows), r, m.cursor, len(r.Rows)
 	rv.grid = &Grid{Dialect: t.lexer(), DecodeSpatial: t.ws.a.d.Cfg.Table.DecodeSpatial, NoStripes: !t.ws.a.d.Cfg.Table.AlternatingRows}
 	rv.grid.SetData(cols, r.Rows)
+	rv.grid.SetDocs(r.Docs)
 	return rv
 }
 
