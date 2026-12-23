@@ -48,7 +48,7 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 	} else if req.Old != nil && req.Old.Name != "" { // an ALTER of a table the server does not have: say so now, not at /apply
 		return nil, bad("no table %q to change", req.Old.Name)
 	}
-	if err := checkTableDef(ss.o.Sess.Caps().Dialect, req.New, old); err != nil {
+	if err := checkTableDef(ss.o.Sess.Caps().Lexer(), req.New, old); err != nil {
 		return nil, err
 	}
 	stmts, err := ss.o.Sess.PlanTable(old, req.New)
@@ -125,40 +125,23 @@ func sqlFragment(dialect, what, s string) error {
 	if err := db.CheckFragment(dialect, s); err != nil {
 		return bad("%s %q: %v", what, s, err)
 	}
-	dl, _ := db.DialectFor(dialect)
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\'' || c == '"' || c == '`': // what is quoted is data or a name; a doubled quote reads as two of them in a row
-			for i++; i < len(s) && s[i] != c; i++ {
-				if s[i] == '\\' && c != '`' && dl.BackslashEscapes {
-					i++
-				}
-			}
-		case strings.HasPrefix(s[i:], "--") || strings.HasPrefix(s[i:], "/*") || c == '#' && dialect == "mysql":
-			return bad("%s %q may not contain a comment", what, s)
-		case c == '(' || c == '[':
-			depth++
-		case c == ')' || c == ']':
-			depth--
-		case c == ',' && depth <= 0:
-			return bad("%s %q may not contain a comma outside brackets", what, s)
-		}
-	}
 	return nil
 }
 
 // checkTableDef validates every client-supplied part of a definition the planners put into DDL unquoted. What live, the
-// table as the server has it (nil: a new table), says itself needs no check.
+// table as the server has it (nil: a new table), says itself needs no check. dialect is Capabilities.Lexer.
 func checkTableDef(dialect string, d, live *db.TableDef) error {
-	was, wasIx := map[string]db.Column{}, map[string]db.Index{}
+	was, wasIx, options := map[string]db.Column{}, map[string]db.Index{}, map[string]bool{"": true}
 	if live != nil {
 		for _, c := range live.Columns {
 			was[c.Name] = c
 		}
 		for _, x := range live.Indexes {
 			wasIx[x.Name] = x
+			options[x.Options] = true
+		}
+		for _, x := range live.ForeignKeys {
+			options[x.Options] = true
 		}
 	}
 	for _, c := range d.Columns {
@@ -181,6 +164,11 @@ func checkTableDef(dialect string, d, live *db.TableDef) error {
 		if !fkActions[strings.ToUpper(strings.TrimSpace(fk.OnUpdate))] || !fkActions[strings.ToUpper(strings.TrimSpace(fk.OnDelete))] {
 			return bad("foreign key actions must be NO ACTION, RESTRICT, CASCADE, SET NULL or SET DEFAULT")
 		}
+		if !options[fk.Options] { // of any key of the table: it may have a new name
+			if err := sqlFragment(dialect, "the options of "+fk.Name, fk.Options); err != nil {
+				return err
+			}
+		}
 	}
 	for _, ix := range d.Indexes {
 		o := wasIx[ix.Name]
@@ -194,6 +182,11 @@ func checkTableDef(dialect string, d, live *db.TableDef) error {
 		}
 		if ix.Condition != o.Condition {
 			if err := sqlFragment(dialect, "index condition", ix.Condition); err != nil {
+				return err
+			}
+		}
+		if !options[ix.Options] {
+			if err := sqlFragment(dialect, "index options", ix.Options); err != nil {
 				return err
 			}
 		}

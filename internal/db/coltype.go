@@ -48,6 +48,8 @@ func init() {
 // long type needs is let through: timestamp(3) with time zone, Enum8('it\'s' = 1), Map(String, Array(UInt8)),
 // STRUCT<a INT64>, int[], app."My Mood", STRING COLLATE 'und:ci'.
 func CheckType(dialect, t string) error {
+	lexer := dialect // may be Capabilities.Lexer
+	dialect, _ = cutLexer(dialect)
 	if strings.TrimSpace(t) == "" || len(t) > 4000 {
 		return errors.New("a type of 1 to 4000 characters is required")
 	}
@@ -166,34 +168,45 @@ func CheckType(dialect, t string) error {
 			return fmt.Errorf("%s does not belong to a type", w)
 		}
 	}
-	if !slices.Equal(upper(scan(dialect, plain.String())), toks) {
+	if !slices.Equal(upper(scan(lexer, plain.String())), toks) {
 		return errors.New("it is not clear where its strings and names end")
 	}
 	return nil
 }
 
 // CheckFragment refuses a piece of SQL (a default, an index expression) that could end the statement it is written into,
-// or hide the rest of it, on the server that will read it.
+// hide the rest of it, or leave its own place in a list (DEFAULT 0, DROP COLUMN b), on the server that will read it.
+// dialect may be Capabilities.Lexer.
 func CheckFragment(dialect, s string) error {
 	const end = "MANYDB_END"
-	up := upper(scan(dialect, s+" "+end))
+	comment := false
+	up := upper(scanC(dialect, s+" "+end, 0, &comment))
+	dialect, _ = cutLexer(dialect)
+	if comment {
+		return errors.New("it may not contain a comment")
+	}
 	if len(up) == 0 || up[len(up)-1] != end {
 		return errors.New("a string, a name or a comment in it does not end")
 	}
-	depth := 0
+	var open []string
 	for _, w := range up {
 		switch w {
 		case ";":
 			return errors.New("it may not contain ;")
-		case "(":
-			depth++
-		case ")":
-			if depth--; depth < 0 {
+		case ",":
+			if len(open) == 0 {
+				return errors.New("it may not contain a comma outside brackets")
+			}
+		case "(", "[":
+			open = append(open, map[string]string{"(": ")", "[": "]"}[w])
+		case ")", "]":
+			if len(open) == 0 || open[len(open)-1] != w {
 				return errors.New("its parentheses do not match")
 			}
+			open = open[:len(open)-1]
 		}
 	}
-	if depth != 0 {
+	if len(open) > 0 {
 		return errors.New("its parentheses do not match")
 	}
 	for i := 1; i+1 < len(up); i++ { // the default that takes a number out of a sequence is an expression

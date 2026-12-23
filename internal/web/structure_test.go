@@ -98,9 +98,17 @@ func TestCheckTableDefRefusesInjection(t *testing.T) {
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{OnDelete: "CASCADE; DROP TABLE u; --"}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a); DROP TABLE u; --"}}}},
 		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: "0, DROP COLUMN b"}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int", Default: `E'\'', DROP COLUMN b`}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, Indexes: []db.Index{{Name: "i", Columns: []string{"a"}, Options: "INCLUDE (a), DROP COLUMN b"}}},
+		{Name: "t", Columns: []db.Column{{Name: "a", Type: "int"}}, ForeignKeys: []db.ForeignKey{{Name: "f", Options: "MATCH FULL, DROP COLUMN b"}}},
 	} {
 		if checkTableDef("postgres", d, nil) == nil {
 			t.Errorf("accepted %+v", d)
 		}
+	}
+	// what the server said itself, also under a new name
+	live := &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "f", Options: "ON DELETE COLUMNS 1,2"}}}
+	if err := checkTableDef("postgres", &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "g", Options: "ON DELETE COLUMNS 1,2"}}}, live); err != nil {
+		t.Error(err)
 	}
 }

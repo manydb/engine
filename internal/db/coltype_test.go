@@ -50,13 +50,15 @@ var typeDialects = []string{"postgres", "mysql", "clickhouse", "sqlite", "duckdb
 
 func TestCheckFragment(t *testing.T) {
 	for _, c := range [][2]string{{"postgres", "'a;b'"}, {"postgres", "nextval('s'::regclass)"}, {"postgres", `E'it\'s; x'`}, {"mssql", "(getdate())"}, {"mssql", "[a;b] + 1"}, {"mysql", "CURRENT_TIMESTAMP"}, {"oracle", "q'[a;b]'"}, {"bigquery", "'''a;b'''"}, {"sqlite", ""},
-		{"mssql", "NEXT VALUE FOR dbo.seq"}, {"mssql", "(next value for [dbo].[a;b])"}, {"mssql", "NEXT VALUE FOR s OVER (ORDER BY a)"}} {
+		{"mssql", "NEXT VALUE FOR dbo.seq"}, {"mssql", "(next value for [dbo].[a;b])"}, {"mssql", "NEXT VALUE FOR s OVER (ORDER BY a)"},
+		{"postgres", "ARRAY[1, 2]"}, {"postgres", "$$a, 'b$$"}, {"postgres", "coalesce(a, '-- /*')"}, {"mysql+plain", `'\'`}, {"mysql", "COMMENT 'a, b'"}, {"postgres", "INCLUDE (a, b) WITH (fillfactor=70)"}} {
 		if err := CheckFragment(c[0], c[1]); err != nil {
 			t.Errorf("%s %s: %v", c[0], c[1], err)
 		}
 	}
 	for _, c := range [][2]string{{"postgres", "0; x"}, {"postgres", "0) x (0"}, {"postgres", "'a"}, {"postgres", "(0"}, {"mysql", "0 -- "}, {"mysql", "0 #"}, {"oracle", "0 /*"}, {"mssql", "0 DROP TABLE x"}, {"mssql", "0 EXEC p"},
-		{"mssql", "NEXT VALUE FOR s DROP TABLE x"}, {"mssql", "NEXT VALUE FOR s EXEC p"}, {"mssql", "NEXT VALUE FOR s; x"}} {
+		{"mssql", "NEXT VALUE FOR s DROP TABLE x"}, {"mssql", "NEXT VALUE FOR s EXEC p"}, {"mssql", "NEXT VALUE FOR s; x"},
+		{"postgres", "0, x"}, {"postgres", `E'\'', x b`}, {"postgres", "$$'$$, x b"}, {"postgres", "ARRAY[1, x"}, {"postgres", "(1]"}, {"postgres", "0 /* x */"}, {"mysql", "0 /*! x */"}, {"mysql", "0 # x\n"}, {"mysql+plain", `'\', x b, y ''`}, {"postgres+escapes", `'\'', x b`}} {
 		if CheckFragment(c[0], c[1]) == nil {
 			t.Errorf("%s %q accepted", c[0], c[1])
 		}

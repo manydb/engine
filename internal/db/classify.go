@@ -23,7 +23,10 @@ type tok struct {
 func scan(dialect, s string) []tok { return scanN(dialect, s, 0) }
 
 // scanN is scan that stops once it has limit tokens (0 = all of them), for callers that only look at the start.
-func scanN(dialect, s string, limit int) []tok {
+func scanN(dialect, s string, limit int) []tok { return scanC(dialect, s, limit, new(bool)) }
+
+// scanC is scanN that also tells whether it passed a comment.
+func scanC(dialect, s string, limit int, comment *bool) []tok {
 	var out []tok
 	n := len(s)
 	dialect, lex := cutLexer(dialect)
@@ -36,20 +39,25 @@ func scanN(dialect, s string, limit int) []tok {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		case js && c == '/' && i+1 < n && s[i+1] == '/': // JavaScript: // comments, and -- is the decrement operator
+			*comment = true
 			i = jsLineEnd(s, i)
 		case r.slashes && c == '/' && i+1 < n && s[i+1] == '/': // CQL
+			*comment = true
 			for i < n && s[i] != '\n' {
 				i++
 			}
 		case !js && c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\n' || s[i+2] == '\r'):
+			*comment = true
 			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
 				i++
 			}
 		case c == '#' && r.hash:
+			*comment = true
 			for i < n && s[i] != '\n' {
 				i++
 			}
 		case c == '/' && i+1 < n && s[i+1] == '*':
+			*comment = true
 			if my && i+2 < n && (s[i+2] == '!' || (s[i+2] == 'M' && i+3 < n && s[i+3] == '!')) {
 				execComment++
 				i += 3
