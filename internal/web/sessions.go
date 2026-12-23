@@ -38,6 +38,7 @@ type plan struct {
 	stmts []db.Statement
 	src   string      // the result it was planned from, "" = none
 	tab   string      // see cached.tab
+	ref   db.ObjRef   // the table of that result
 	rows  []db.Change // the row changes behind it, whose rows are logged before the commit (log_original_values)
 }
 
@@ -328,12 +329,15 @@ func (ss *session) clampLimit(n int) int {
 // readOnlyViolation is the one place that enforces connection.read_only for the web UI: drivers that
 // do not guard themselves (Redis, Mongo, ClickHouse, ...) would otherwise run the write.
 func (ss *session) readOnlyViolation(stmts []db.Statement) error {
+	return ss.readOnlyViolationAs(ss.o.Sess.Caps().Lexer(), stmts)
+}
+
+func (ss *session) readOnlyViolationAs(lexer string, stmts []db.Statement) error {
 	if !ss.conn.ReadOnly {
 		return nil
 	}
-	dialect := ss.o.Sess.Caps().Dialect
 	for _, st := range stmts {
-		if !st.ReadOnly && !db.IsReadOnly(dialect, st.Text) {
+		if !st.ReadOnly && !db.IsReadOnly(lexer, st.Text) {
 			return &apiErr{Code: http.StatusForbidden, Msg: "this connection is read-only; data-changing statements are refused"}
 		}
 	}
@@ -451,10 +455,14 @@ type gateInfo struct {
 
 // gate mirrors ui.Workspace.gate: a batch is read-only only if every statement is.
 func (ss *session) gate(stmts []db.Statement) gateInfo {
+	return ss.gateAs(ss.o.Sess.Caps().Lexer(), stmts)
+}
+
+// gateAs is gate for statements of a connection with string rules of its own (db.Capabilities.Lexer).
+func (ss *session) gateAs(lexer string, stmts []db.Statement) gateInfo {
 	readOnly := true
-	dialect := ss.o.Sess.Caps().Dialect
 	for _, st := range stmts {
-		if !st.ReadOnly && !db.IsReadOnly(dialect, st.Text) {
+		if !st.ReadOnly && !db.IsReadOnly(lexer, st.Text) {
 			readOnly = false
 		}
 	}

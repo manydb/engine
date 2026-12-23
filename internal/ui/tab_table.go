@@ -87,6 +87,7 @@ type tableTab struct {
 	fkEdits             map[string]*db.ForeignKey
 	creating            bool
 	docs                []string
+	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
 	jsonCache           struct {
 		docs  []string
 		lines []string
@@ -97,8 +98,8 @@ type tableTab struct {
 }
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
-	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Dialect}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
-	t.grid.Editable = ref.Kind == db.KindTable && !ws.caps.NoEdit
+	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Lexer()}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
+	t.grid.Editable = !t.noEdits()
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
 	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
@@ -498,6 +499,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
+		if len(m.res.Rows) == 0 && t.offset > 0 { // the last page went away (its rows were deleted): show the one before
+			t.offset = t.pageBefore()
+			return t.load()
+		}
 		t.fill(m.res)
 	case tableCountMsg:
 		if m.seq == t.seq {
@@ -549,6 +554,17 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// pageBefore is where to go from a page without rows: one page back, or the last page when an exact count says it is
+// further back. An estimate can be far behind the table (MySQL keeps one for a day), so it does not decide.
+func (t *tableTab) pageBefore() int {
+	size := max(1, t.limit)
+	prev := max(0, t.offset-size)
+	if t.counted && t.count.Exact && t.count.N > 0 {
+		prev = min(prev, int(t.count.N-1)/size*size)
+	}
+	return prev
+}
+
 func (t *tableTab) describeQuery() string {
 	s := "-- browse " + objKey(t.ref)
 	if n := len(t.filters.Active()); n > 0 {
@@ -564,7 +580,7 @@ func (t *tableTab) describeQuery() string {
 }
 
 func (t *tableTab) fill(res *db.Result) {
-	pk, shared := map[string]bool{}, map[string]bool{}
+	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
 	types := map[string]string{}
 	for _, c := range t.cols {
 		pk[c.Name], shared[c.Name], types[c.Name] = c.PK, c.KeyNotUnique, c.Type
@@ -575,7 +591,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Filled: filled[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -586,7 +602,7 @@ func (t *tableTab) fill(res *db.Result) {
 	// Rows are identified by their primary key: with a key column hidden (or, for a table
 	// without a key, any column hidden) an edit could hit other rows, so the grid turns read-only.
 	// Until the column metadata has arrived the key is unknown, so the grid starts read-only.
-	t.grid.Editable = !t.ws.caps.NoEdit && t.ref.Kind == db.KindTable && t.cols != nil && t.keyVisible(res.Columns)
+	t.grid.Editable = !t.noEdits() && t.cols != nil && t.keyVisible(res.Columns)
 	if t.toTop {
 		t.grid.ToTop()
 		t.toTop = false
@@ -599,6 +615,7 @@ func (t *tableTab) fill(res *db.Result) {
 	t.loadedRows = len(res.Rows)
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
+	t.database = t.ws.sess.CurrentDatabase()
 }
 
 // applyCols puts column metadata that arrived after the rows onto the grid (key icons, types,
@@ -607,19 +624,20 @@ func (t *tableTab) applyCols() {
 	if t.cols == nil || len(t.grid.Cols) == 0 {
 		return
 	}
-	by := map[string]db.Column{}
+	by, filled := map[string]db.Column{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
 	for _, c := range t.cols {
 		by[c.Name] = c
 	}
 	for i := range t.grid.Cols {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
+			t.grid.Cols[i].Filled = filled[c.Name]
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
 			if t.grid.Cols[i].Type == "" {
 				t.grid.Cols[i].Type = c.Type
 			}
 		}
 	}
-	t.grid.Editable = !t.ws.caps.NoEdit && !t.loading && t.ref.Kind == db.KindTable && t.keyVisible(t.resCols)
+	t.grid.Editable = !t.loading && !t.noEdits() && t.keyVisible(t.resCols)
 }
 
 // keyVisible says whether the loaded columns still identify rows safely.
@@ -778,6 +796,9 @@ func (t *tableTab) readOnly() error {
 			}
 		}
 	}
+	if t.ws.conn.ReadOnly {
+		return errors.New(db.ReadOnlyRefusal)
+	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
 		case len(key) > 0:
@@ -805,7 +826,7 @@ func (t *tableTab) findPrompt(g *Grid) tea.Cmd {
 func (t *tableTab) resizeCol(d int) {
 	if t.grid.col < len(t.grid.Cols) {
 		c := &t.grid.Cols[t.grid.col]
-		c.Width = clamp(c.Width+d, 4, 120)
+		c.Width, c.Sized = clamp(c.Width+d, 4, 120), true
 	}
 }
 
@@ -1093,7 +1114,32 @@ func (t *tableTab) Statements() ([]db.Statement, error) {
 		}
 		return t.structStatements()
 	}
-	return t.ws.sess.Plan(t.grid.Changes(t.ref))
+	if now := t.ws.sess.CurrentDatabase(); t.database != "" && now != t.database && t.grid.HasPending() { // the same name there is another table or key
+		return nil, fmt.Errorf("these rows are from %s, but the connection is now on %s: switch back to send the changes", t.database, now)
+	}
+	if err := t.grid.BadCell(); err != nil {
+		return nil, err
+	}
+	ch := t.grid.Changes(t.ref)
+	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
+		return nil, err
+	}
+	return t.ws.sess.Plan(ch)
+}
+
+// Pending counts the marks Discard drops in the view that is open.
+func (t *tableTab) Pending() int {
+	if t.view == viewStructure || t.view == viewIndex {
+		if t.structGrid == nil || t.idxGrid == nil {
+			return 0
+		}
+		n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
+		if t.structReordered() { // a move marks no row, but it changes the place of two
+			n = max(n, 2)
+		}
+		return n
+	}
+	return t.grid.PendingRows()
 }
 
 func (t *tableTab) Discard() {
@@ -1389,17 +1435,6 @@ func (t *tableTab) filterPills(th Theme) string {
 	return s
 }
 
-// pendingRows counts the rows with uncommitted edits, inserts or deletes.
-func (t *tableTab) pendingRows() int {
-	n := 0
-	for _, r := range t.grid.Rows {
-		if r.State != rowClean || len(r.Dirty) > 0 {
-			n++
-		}
-	}
-	return n
-}
-
 func (t *tableTab) footer(th Theme, W int) string {
 	var names, keys []string
 	active := 0
@@ -1412,12 +1447,14 @@ func (t *tableTab) footer(th Theme, W int) string {
 	}
 	left := th.segmented(names, keys, active)
 	right := ""
-	if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
+	if t.ws.applying { // a commit can wait for another session's lock for a long time
+		right = th.Warn.Render(t.ws.a.spinner()) + th.Dim.Render(" sending changes")
+	} else if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
 		var parts []string
 		if t.loading {
 			parts = append(parts, th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading"))
 		}
-		if n := t.pendingRows(); n > 0 {
+		if n := t.grid.PendingRows(); n > 0 {
 			parts = append(parts, th.Warn.Render(fmt.Sprintf("● %d pending", n)))
 		}
 		if len(t.hidden) > 0 {
@@ -1463,10 +1500,12 @@ func (t *tableTab) Hint(th Theme) string {
 	switch {
 	case t.view == viewData && t.showFilters && t.fb.focus:
 		return th.chips("↵", "apply", "Tab", "field", "Space", "pick", "M-n", "add", "Esc", "hide")
-	case t.view == viewData && t.ref.Kind != db.KindTable: // a view is read-only: nothing to edit or commit (T-P3-14)
+	case t.view == viewData && t.noEdits(): // nothing to edit or commit (T-P3-14)
 		return th.chips("↵", "quick look", "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
 	case t.view == viewData:
 		return th.chips("↵", "edit", "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
+	case (t.view == viewStructure || t.view == viewIndex) && t.noDesign():
+		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
 		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
 	case t.view == viewTree:

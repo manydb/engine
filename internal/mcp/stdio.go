@@ -25,7 +25,8 @@ func (t stdioTransport) Connect(ctx context.Context) (sdk.Connection, error) {
 	w := &answerWriter{w: t.out, pending: map[jsonrpc.ID]bool{}}
 	w.done = sync.NewCond(&w.mu)
 	go w.pump(t.in, pw)
-	return (&sdk.IOTransport{Reader: pr, Writer: w}).Connect(ctx)
+	// pump has read the whole line already; the SDK's own limit of 16 MB would end the session, not only the call
+	return (&sdk.IOTransport{Reader: pr, Writer: w, MaxLineLength: -1}).Connect(ctx)
 }
 
 // answerWriter serializes everything written to out and tracks the requests still waiting for an answer.
@@ -34,6 +35,7 @@ type answerWriter struct {
 	mu      sync.Mutex
 	done    *sync.Cond
 	pending map[jsonrpc.ID]bool
+	version string // the negotiated protocol version, from the answer to initialize
 }
 
 func (a *answerWriter) Write(p []byte) (int, error) {
@@ -44,6 +46,12 @@ func (a *answerWriter) Write(p []byte) (int, error) {
 		if r, ok := m.(*jsonrpc.Response); ok {
 			delete(a.pending, r.ID)
 			a.done.Broadcast()
+			var init struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if a.version == "" && json.Unmarshal(r.Result, &init) == nil {
+				a.version = init.ProtocolVersion
+			}
 		}
 	}
 	return n, err
@@ -81,8 +89,8 @@ func (a *answerWriter) check(s []byte) (int, string) {
 	if !json.Valid(s) {
 		return jsonrpc.CodeParseError, "Parse error"
 	}
-	if s[0] == '[' { // a batch: the SDK answers it as a whole
-		return 0, ""
+	if s[0] == '[' {
+		return a.checkBatch(s)
 	}
 	m, err := jsonrpc.DecodeMessage(s)
 	if err != nil {
@@ -103,6 +111,37 @@ func (a *answerWriter) check(s []byte) (int, string) {
 					a.done.Broadcast()
 				}
 			}
+		}
+	}
+	return 0, ""
+}
+
+// noBatches is the first protocol version without JSON-RPC batches.
+const noBatches = "2025-06-18"
+
+// checkBatch refuses the batches the SDK would end the session over; it answers the others as a whole.
+func (a *answerWriter) checkBatch(s []byte) (int, string) {
+	a.mu.Lock()
+	version := a.version
+	a.mu.Unlock()
+	if version >= noBatches {
+		return jsonrpc.CodeInvalidRequest, "Invalid Request: protocol version " + version + " has no batches, send one message per line"
+	}
+	var msgs []json.RawMessage
+	if err := json.Unmarshal(s, &msgs); err != nil || len(msgs) == 0 {
+		return jsonrpc.CodeInvalidRequest, "Invalid Request: empty batch"
+	}
+	seen := map[jsonrpc.ID]bool{}
+	for _, raw := range msgs {
+		m, err := jsonrpc.DecodeMessage(raw)
+		if err != nil {
+			return jsonrpc.CodeInvalidRequest, "Invalid Request: " + err.Error()
+		}
+		if r, ok := m.(*jsonrpc.Request); ok && r.ID.IsValid() {
+			if seen[r.ID] {
+				return jsonrpc.CodeInvalidRequest, "Invalid Request: two requests of the batch have the same id"
+			}
+			seen[r.ID] = true
 		}
 	}
 	return 0, ""

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"testing"
+	"time"
 
 	"manydb/internal/db"
 )
@@ -18,7 +19,7 @@ func TestM5PinnedTabRunsOnItsOwnConnection(t *testing.T) {
 		t.Fatalf("pinned execs: %+v", h.fake.pins)
 	}
 	h.run("pin_connection")
-	if !h.fake.pins[0].closed {
+	if !h.fake.pins[0].closed.Load() {
 		t.Fatal("unpinning must release the connection")
 	}
 	h.wantNot("[pinned]")
@@ -42,7 +43,7 @@ func TestFlowBeginPinsUntilCommitAndCloseAsks(t *testing.T) {
 		t.Fatalf("the update must run on the pinned connection: %v", p.execs)
 	}
 	runSQL(h, "commit")
-	if q.pin != nil || q.inTx || !h.fake.pins[0].closed {
+	if q.pin != nil || q.inTx || !h.fake.pins[0].closed.Load() {
 		t.Fatalf("commit must release the automatic pin: pin=%v tx=%v", q.pin, q.inTx)
 	}
 	h.wantNot("[tx]")
@@ -50,8 +51,9 @@ func TestFlowBeginPinsUntilCommitAndCloseAsks(t *testing.T) {
 	h.prefix("w")
 	h.want("open transaction. Close it and roll back?")
 	h.press("y")
-	if !h.fake.pins[1].closed || len(h.a.ws().tabs) != 0 {
-		t.Fatalf("closing must roll back: closed=%v tabs=%d", h.fake.pins[1].closed, len(h.a.ws().tabs))
+	h.waitClosed(&h.fake.pins[1].closed) // which rolls back
+	if len(h.a.ws().tabs) != 0 {
+		t.Fatalf("tabs=%d", len(h.a.ws().tabs))
 	}
 }
 
@@ -63,7 +65,7 @@ func TestFlowBatchWithSetRunsOnOneConnection(t *testing.T) {
 	q := h.queryTab()
 	h.typeText("set search_path = x; select 1; select 2")
 	h.prefix("alt+enter")
-	if len(h.fake.pins) != 1 || len(h.fake.pins[0].execs) != 3 || !h.fake.pins[0].closed || q.pin != nil {
+	if len(h.fake.pins) != 1 || len(h.fake.pins[0].execs) != 3 || !h.fake.pins[0].closed.Load() || q.pin != nil {
 		t.Fatalf("pins %+v, still pinned %v", h.fake.pins, q.pin != nil)
 	}
 	h.wantNot("until COMMIT or ROLLBACK")
@@ -94,6 +96,10 @@ func TestResultEditsOnAPinKeepToTheTable(t *testing.T) {
 	q.rc = len(q.res) - 1
 	before.grid.col = 1
 	before.grid.SetCell("x")
+	if st, err := q.Statements(); err != nil || len(st) != 1 {
+		t.Errorf("the edit names its schema, which no temporary table hides: %v %v", st, err)
+	}
+	before.ref.Schema = "" // an engine without schemas
 	if st, err := q.Statements(); err != db.ErrOtherNames {
 		t.Errorf("an edit from before: %v %v", st, err)
 	}
@@ -107,4 +113,23 @@ func TestResultEditsOnAPinKeepToTheTable(t *testing.T) {
 	if q.editableResult() == nil {
 		t.Error("without the pin it can be edited again")
 	}
+}
+
+// The connection of a closed tab may take seconds to end, with a statement stuck on a lock: the UI goes on.
+func TestClosingAPinnedTabDoesNotWait(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.run("pin_connection")
+	p := h.fake.pins[0]
+	p.stuck = make(chan struct{})
+	gone := make(chan bool)
+	go func() { h.a.ws().closeTab(0); close(gone) }()
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		t.Error("closing the tab waits for its connection")
+	}
+	close(p.stuck)
+	h.waitClosed(&p.closed)
 }

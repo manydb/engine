@@ -116,7 +116,7 @@ func Lit(v any, backslash bool, bytesLit func([]byte) string) string {
 		}
 		return "FALSE"
 	case time.Time:
-		return "'" + x.Format("2006-01-02 15:04:05.999999") + "'"
+		return "'" + x.Format("2006-01-02 15:04:05.999999999") + "'"
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return fmt.Sprint(x)
 	}

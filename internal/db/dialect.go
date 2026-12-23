@@ -40,6 +40,10 @@ type Dialect struct {
 	BareAlias bool
 	// Cond renders a whole filter itself, for engines whose conditions are not SQL's (InfluxQL).
 	Cond func(col string, f Filter) (string, error)
+	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
+	anyRules bool
+	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.
+	joins bool
 }
 
 // PageTail is the row-limiting clause for limit rows after offset.
@@ -119,6 +123,14 @@ func init() {
 }
 
 func DialectFor(name string) (Dialect, bool) {
+	if base, lex := cutLexer(name); lex != "" {
+		d, ok := DialectFor(base)
+		if d.anyRules = !strings.Contains(lex, LexRedshift); !d.anyRules { // E'' is not in its documentation
+			d.BackslashEscapes = true
+		}
+		d.joins = lex == LexMultibyte
+		return d, ok
+	}
 	if d, ok := extraDialects[name]; ok {
 		return d, true
 	}
@@ -158,8 +170,16 @@ func (d Dialect) BytesLiteral(b []byte) string {
 	return fmt.Sprintf("'\\x%x'", b)
 }
 
+// bigQueryText: a doubled quote is two strings in a row to BigQuery, and a '...' string cannot span lines.
+func bigQueryText(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`, "\r", `\r`).Replace(s) + "'"
+}
+
 // Literal renders v as a SQL literal for Preview/history display (never used for execution).
 func (d Dialect) Literal(v any) string {
+	if t, ok := v.(time.Time); ok && t.Location() == dayOnly {
+		return "'" + FormatValue(t) + "'"
+	}
 	switch x := v.(type) {
 	case nil:
 		return "NULL"
@@ -175,6 +195,18 @@ func (d Dialect) Literal(v any) string {
 	case Expr:
 		return string(x)
 	case string:
+		if d.Name == "bigquery" {
+			return bigQueryText(x)
+		}
+		if strings.Contains(x, `\`) {
+			switch {
+			case !d.anyRules, d.joins && !strings.ContainsFunc(x, func(r rune) bool { return r > 127 }):
+			case d.Name == "mysql":
+				return fmt.Sprintf("_utf8mb4 X'%X'", x)
+			case d.Name == "postgres":
+				return pgText(x)
+			}
+		}
 		if d.BackslashEscapes { // the displayed literal must mean what the server will read
 			x = strings.ReplaceAll(x, `\`, `\\`)
 		}
@@ -195,7 +227,7 @@ func (d Dialect) Literal(v any) string {
 		}
 		return "FALSE"
 	case time.Time:
-		return "'" + x.Format("2006-01-02 15:04:05.999999") + "'"
+		return "'" + x.Format("2006-01-02 15:04:05.999999999") + "'"
 	default:
 		return fmt.Sprint(x)
 	}

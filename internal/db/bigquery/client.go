@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -407,7 +408,7 @@ func scalar(typ, s string) any {
 				}
 				return time.Unix(sec, ns).UTC()
 			}
-			return time.Unix(sec, int64((f-float64(sec))*1e9)).UTC()
+			return time.UnixMicro(int64(math.Round(f * 1e6))).UTC() // 1.714979289123456E9: BigQuery holds microseconds
 		}
 	case "BYTES":
 		if b, err := base64.StdEncoding.DecodeString(s); err == nil {

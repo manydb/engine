@@ -120,3 +120,41 @@ func TestAdminRefusals(t *testing.T) {
 		t.Error("rename without a name")
 	}
 }
+
+func TestZonesAndBoundValues(t *testing.T) {
+	at := time.Date(2024, 5, 6, 7, 8, 9, 500_000_000, time.UTC)
+	n := normalizer(sessionZone("+05:30"))
+	if got := n(at, "TimeStampLTZ_DTY").(time.Time).Format(time.DateTime); got != "2024-05-06 12:38:09" {
+		t.Errorf("local time zone: %s", got)
+	}
+	if got := n(at.In(time.FixedZone("", -3*3600)), "TimeStampTZ_DTY"); got != "2024-05-06 04:08:09.500000 -03:00" {
+		t.Errorf("time zone: %v", got)
+	}
+	if got := n(at, "TimeStampDTY"); got != at {
+		t.Errorf("plain: %v", got)
+	}
+	if n(float32(0.1), "IBFloat") != 0.1 || n([]byte(`{"a":1}`), "OCIBlobLocator") != `{"a":1}` {
+		t.Error("BINARY_FLOAT or JSON")
+	}
+	for _, z := range []string{"Europe/Berlin", " -03:00", "nonsense"} {
+		if sessionZone(z) == nil {
+			t.Error(z)
+		}
+	}
+	for _, c := range []struct {
+		typ     string
+		in, out any
+	}{{"DATE", at, "2024-05-06 07:08:09"}, {"TIMESTAMP(6)", at, stamp(at)}, {"TIMESTAMP(6) WITH LOCAL TIME ZONE", at, stamp(at)}, {"TIMESTAMP(9)", "2024-05-06 07:08:09.5", "2024-05-06 07:08:09.5"},
+		{"TIMESTAMP(9)", "2024-05-06 07:08:09.5000000", stamp(at)}, {"NUMBER", "5", "5"}, {"VARCHAR2(9)", `\x00`, `\x00`}, {"BLOB", "00ff", "00ff"}} {
+		if got := bound(c.typ, c.in); got != c.out {
+			t.Errorf("%s: %#v", c.typ, got)
+		}
+	}
+	st, err := db.PlanSQL(dialect, []db.Change{{Kind: db.Delete, ObjRef: db.ObjRef{Name: "T"}, Key: []db.KeyVal{{Col: "K", Val: stamp(at)}}}})
+	if err != nil || st[0].Text != `DELETE FROM "T" WHERE "K" = TIMESTAMP '2024-05-06 07:08:09.5'` || len(st[0].Args) != 0 {
+		t.Errorf("%+v %v", st, err)
+	}
+	if got, ok := bound("RAW(16)", `\x00ff`).([]byte); !ok || len(got) != 2 {
+		t.Errorf("raw %v", got)
+	}
+}

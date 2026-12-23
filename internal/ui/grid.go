@@ -31,7 +31,9 @@ type gridCol struct {
 	Type   string
 	PK     bool
 	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Filled bool // the server gives a new row its value (db.ServerFills)
 	Width  int
+	Sized  bool // the user chose Width, so new rows do not change it
 }
 
 type gridRow struct {
@@ -75,9 +77,9 @@ type Grid struct {
 
 // SetData replaces the contents with a fresh result (drops pending edits and undo history).
 func (g *Grid) SetData(cols []gridCol, rows [][]any) {
-	old := map[string]int{}
+	old := map[string]gridCol{}
 	for _, c := range g.Cols {
-		old[c.Name] = c.Width
+		old[c.Name] = c
 	}
 	g.Cols = cols
 	g.Rows = make([]*gridRow, len(rows))
@@ -85,10 +87,11 @@ func (g *Grid) SetData(cols []gridCol, rows [][]any) {
 		g.Rows[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
 	}
 	for i := range g.Cols {
-		if w, ok := old[g.Cols[i].Name]; ok && w > 0 {
-			g.Cols[i].Width = w
+		// A column only grows on its own: another page or sort order can hold longer values than the first rows.
+		if o := old[g.Cols[i].Name]; o.Sized {
+			g.Cols[i].Width, g.Cols[i].Sized = o.Width, true
 		} else {
-			g.Cols[i].Width = autoWidth(g.Cols[i], rows, i)
+			g.Cols[i].Width = max(o.Width, autoWidth(g.Cols[i], rows, i))
 		}
 	}
 	// Keep the cursor when the same columns come back (reload after commit/sort); otherwise start over.
@@ -111,6 +114,11 @@ func (g *Grid) Append(rows [][]any) {
 		add[i] = &gridRow{Orig: r, Cur: append([]any(nil), r...), Dirty: map[int]bool{}}
 	}
 	g.Rows = append(g.Rows, add...)
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, autoWidth(*c, rows, i))
+		}
+	}
 	for _, h := range [][]gridSnapshot{g.undo, g.redo} { // an undo step takes back an edit, not the loaded rows
 		for i := range h {
 			h[i].rows = append(h[i].rows, add...)
@@ -126,7 +134,7 @@ func (g *Grid) Append(rows [][]any) {
 	}
 }
 
-func sameNames(old map[string]int, cols []gridCol) bool {
+func sameNames(old map[string]gridCol, cols []gridCol) bool {
 	if len(old) != len(cols) {
 		return false
 	}
@@ -446,6 +454,8 @@ func (g *Grid) selectedRows() []int {
 	return out
 }
 
+// DuplicateRows adds a copy of the selected rows. What the server fills by itself is left to it; any other key is copied,
+// so a commit fails until the user has changed it.
 func (g *Grid) DuplicateRows() bool {
 	if !g.Editable || len(g.Rows) == 0 {
 		return false
@@ -457,6 +467,10 @@ func (g *Grid) DuplicateRows() bool {
 		src := g.Rows[i]
 		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew}
 		for c := range d.Cur {
+			if g.Cols[c].Filled {
+				d.Cur[c] = db.Default
+				continue
+			}
 			d.Dirty[c] = true
 		}
 		dup = append(dup, d)
@@ -496,13 +510,17 @@ func (g *Grid) DeleteRows() bool {
 	return true
 }
 
-func (g *Grid) HasPending() bool {
+func (g *Grid) HasPending() bool { return g.PendingRows() > 0 }
+
+// PendingRows counts the rows with uncommitted edits, inserts or deletes.
+func (g *Grid) PendingRows() int {
+	n := 0
 	for _, r := range g.Rows {
 		if r.State != rowClean || len(r.Dirty) > 0 {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // Changes turns the pending edits into db.Changes for table ref. Rows are identified by their PK
@@ -534,7 +552,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: r.Cur[c]})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
 			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set})
@@ -544,7 +562,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			var set []db.KeyVal
 			for c := range g.Cols {
 				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: r.Cur[c]})
+					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
 			updates = append(updates, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
@@ -552,6 +570,34 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 	}
 	// deletes first, inserts last: a key freed by a delete or update can be reused by an insert
 	return append(append(deletes, updates...), inserts...)
+}
+
+// edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
+func (g *Grid) edited(r *gridRow, c int) any {
+	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type)
+	if err != nil {
+		return r.Cur[c]
+	}
+	return v
+}
+
+// BadCell is why a changed cell cannot be sent as it is typed.
+func (g *Grid) BadCell() error {
+	for i, r := range g.Rows {
+		for c := range r.Dirty {
+			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
+				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *gridRow) orig(c int) any {
+	if c < len(r.Orig) {
+		return r.Orig[c]
+	}
+	return nil // a new row
 }
 
 func (g *Grid) DiscardPending() {

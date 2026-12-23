@@ -57,6 +57,9 @@ type session struct {
 	conn config.Connection
 	dial db.DialFunc
 	caps db.Capabilities
+	// strings is Capabilities.Strings as the newest connection answered, or after the last SET of a pinned one.
+	strings atomic.Value
+	opened  string // what it was when a pinned connection was opened
 
 	mu     sync.RWMutex
 	pool   *sql.DB
@@ -114,6 +117,35 @@ func (s *session) engine() string {
 type bootConnector struct {
 	driver.Connector
 	stmts []string
+	rules func(string) // gets what stringRules answered for the connection
+}
+
+const stringRules = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client"
+
+// readRules asks a new connection for its string rules. A server that does not answer keeps MySQL's default.
+func readRules(ctx context.Context, c driver.Conn) string {
+	q, ok := c.(driver.QueryerContext)
+	if !ok {
+		return ""
+	}
+	rows, err := q.QueryContext(ctx, stringRules, nil)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	v := make([]driver.Value, len(rows.Columns()))
+	if len(v) != 2 || rows.Next(v) != nil {
+		return ""
+	}
+	return db.MySQLStrings(text(v[0]), text(v[1]))
+}
+
+func text(v driver.Value) string {
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	s, _ := v.(string)
+	return s
 }
 
 func (b bootConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -132,6 +164,7 @@ func (b bootConnector) Connect(ctx context.Context) (driver.Conn, error) {
 			return nil, fmt.Errorf("bootstrap (%s): %w", st, err)
 		}
 	}
+	b.rules(readRules(ctx, c))
 	return c, nil
 }
 
@@ -172,6 +205,20 @@ func (i iamConnector) Connect(ctx context.Context) (driver.Conn, error) {
 func (i iamConnector) Driver() driver.Driver { return gomysql.MySQLDriver{} }
 
 func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) {
+	pool, err := s.openPoolAs(ctx, dbname, true)
+	if err == nil && s.multibyte() { // the driver escapes byte by byte: let the server take the values apart from the text
+		pool.Close()
+		pool, err = s.openPoolAs(ctx, dbname, false)
+	}
+	return pool, err
+}
+
+// multibyte: a backslash can be the second byte of a character in the session's character set.
+func (s *session) multibyte() bool { return strings.Contains(s.Caps().Strings, db.LexMultibyte) }
+
+var errMultibyte = errors.New("SET NAMES chose a character set in which values cannot be written safely: SET NAMES utf8mb4 first, or release the pin")
+
+func (s *session) openPoolAs(ctx context.Context, dbname string, interpolate bool) (*sql.DB, error) {
 	cfg := gomysql.NewConfig()
 	cfg.User, cfg.Passwd = s.conn.User, s.conn.Password
 	cfg.Net = "tcp"
@@ -180,11 +227,14 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	cfg.Loc = time.UTC // ParseTime stays off: the driver turns 2024-05-00 into 2024-04-30 (see fromBytes)
 	cfg.Timeout = 10 * time.Second
 	cfg.DialFunc = hearGreeting(s.dial)
+	cfg.Logger = &gomysql.NopLogger{} // it writes to stderr, over the terminal UI; the errors come back from the calls anyway
 	// Client-side placeholder interpolation: one round trip per query instead of prepare + execute.
-	// The driver escapes with the connection's charset and NO_BACKSLASH_ESCAPES mode.
-	cfg.InterpolateParams = true
+	// The driver escapes by the NO_BACKSLASH_ESCAPES mode, but not by the character set (see openPool).
+	cfg.InterpolateParams = interpolate
 	if s.conn.Encoding != "" {
-		cfg.Params = map[string]string{"charset": s.conn.Encoding}
+		if err := cfg.Apply(gomysql.Charset(s.conn.Encoding, "")); err != nil { // in Params it would be sent as SET charset = ...
+			return nil, fmt.Errorf("encoding %q: %w", s.conn.Encoding, err)
+		}
 	}
 	var err error
 	tc := s.conn
@@ -219,7 +269,7 @@ func (s *session) openPool(ctx context.Context, dbname string) (*sql.DB, error) 
 	if s.cursors {
 		base = patientConnector{base}
 	}
-	pool := sql.OpenDB(bootConnector{killConnector{base, side}, boot})
+	pool := sql.OpenDB(bootConnector{killConnector{base, side}, boot, func(r string) { s.strings.Store(r) }})
 	pool.SetMaxOpenConns(8 + db.MaxCursors)
 	pool.SetMaxIdleConns(8) // the default of 2 would close and reopen connections under the UI's parallel loads
 	pool.SetConnMaxIdleTime(5 * time.Minute)
@@ -280,8 +330,13 @@ func tlsConfig(c config.Connection) (*tls.Config, bool, error) {
 	return t, false, nil
 }
 
-func (s *session) Caps() db.Capabilities { return s.caps }
-func (s *session) ServerInfo() string    { return s.info }
+func (s *session) Caps() db.Capabilities {
+	c := s.caps
+	c.Strings, _ = s.strings.Load().(string)
+	return c
+}
+
+func (s *session) ServerInfo() string { return s.info }
 func (s *session) Close() error {
 	db.CloseCursors(s.db())
 	return s.db().Close()
@@ -434,7 +489,7 @@ var errReadOnly = errors.New("connection is read_only")
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.conn.ReadOnly {
 		for _, st := range stmts {
-			if !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
+			if !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 				return errReadOnly
 			}
 		}
@@ -544,7 +599,7 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	name, use := db.UseTarget(stmt)
-	if s.conn.ReadOnly && !db.IsReadOnly("mysql", stmt) && !use {
+	if s.conn.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) && !use {
 		return nil, errReadOnly
 	}
 	db.YieldFor(db.CursorServer(s.conn), "mysql", stmt)
@@ -555,9 +610,46 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
+	if db.SwitchesDatabase("mysql", stmt) {
+		return s.useUnnamed(ctx, stmt)
+	}
 	res, err := s.query(ctx, stmt, nil, limit)
 	if err != nil {
 		return nil, err
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+// useUnnamed runs a USE that db.UseTarget cannot name, in a comment the server runs (/*!50000 USE db */). Whether it does depends on
+// its version, so it is asked where the connection is, and the session goes there.
+func (s *session) useUnnamed(ctx context.Context, stmt string) (*db.Result, error) {
+	start := time.Now()
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get connection: %w", err)
+	}
+	defer c.Close()
+	if !s.pinned { // it stays on the other database, and the next statement of anyone would run there
+		defer discard(c)
+	}
+	if _, err := c.ExecContext(ctx, stmt); err != nil {
+		return nil, db.StatementError("mysql", stmt, fmt.Errorf("query: %w", err), answered)
+	}
+	var now sql.NullString
+	if err := c.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&now); err != nil {
+		return nil, fmt.Errorf("read the current database: %w", err)
+	}
+	res := &db.Result{Message: affectedMessage(0)}
+	if now.String != "" && now.String != s.CurrentDatabase() {
+		res.Message = "Database changed"
+		if s.pinned {
+			s.mu.Lock()
+			s.dbname, s.cols, s.versioned = now.String, map[string][]string{}, map[string]bool{}
+			s.mu.Unlock()
+		} else if err := s.UseDatabase(ctx, now.String); err != nil {
+			return nil, err
+		}
 	}
 	res.Duration = time.Since(start)
 	return res, nil
@@ -572,6 +664,14 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	defer c.Close()
 	if !s.pinned && db.ChangesSession("mysql", q) { // the driver does not reset a connection it gives back
 		defer discard(c)
+	}
+	if s.pinned && db.ChangesSession("mysql", q) {
+		defer func() {
+			var mode, charset string
+			if c.QueryRowContext(context.WithoutCancel(ctx), stringRules).Scan(&mode, &charset) == nil {
+				s.strings.Store(db.MySQLStrings(mode, charset))
+			}
+		}()
 	}
 	qctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errEnough)
@@ -596,7 +696,7 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 		return &db.Result{Affected: n, Message: affectedMessage(n)}, nil
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
-	if err == nil && !db.IsReadOnly("mysql", q) {
+	if err == nil && !db.IsReadOnly(s.Caps().Lexer(), q) {
 		if err := sqlbase.Drain(rows); err != nil {
 			return nil, fmt.Errorf("query: %w", err)
 		}
@@ -674,6 +774,9 @@ func fromBytes(b []byte, typ string) any {
 			layout = "2006-01-02"
 		}
 		if t, err := time.Parse(layout, string(b)); err == nil { // 2024-05-00, 0000-00-00 and 2024-02-31 stay text
+			if typ == "DATE" {
+				return db.Day(t)
+			}
 			return t
 		}
 	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BINARY", "VARBINARY", "GEOMETRY", "VECTOR":

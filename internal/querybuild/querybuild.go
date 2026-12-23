@@ -97,7 +97,7 @@ type Types func(alias, column string) string
 // SQL writes the query. warnings are about statements that run but are rarely meant (a cross join).
 func SQL(dialect string, q Query, types Types) (sql string, warnings []string, err error) {
 	d, ok := db.DialectFor(dialect)
-	if !ok || !Supported(dialect) {
+	if dialect = d.Name; !ok || !Supported(dialect) {
 		return "", nil, fmt.Errorf("the query builder has no SQL for this engine")
 	}
 	if len(q.Tables) == 0 {

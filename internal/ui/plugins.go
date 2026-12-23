@@ -112,11 +112,11 @@ type sessionHost struct {
 }
 
 func (h sessionHost) Query(ctx context.Context, sql string) ([]string, [][]string, error) {
-	if !db.IsReadOnly(h.sess.Caps().Dialect, sql) {
+	if !db.IsReadOnly(h.sess.Caps().Lexer(), sql) {
 		return nil, nil, fmt.Errorf("plugins may only run read-only statements")
 	}
 	dialect := h.sess.Caps().Dialect
-	if fn := mcp.SideEffect(dialect, sql); fn != "" {
+	if fn := mcp.SideEffect(h.sess.Caps().Lexer(), sql); fn != "" {
 		return nil, nil, fmt.Errorf("%s is not allowed in a plugin query", fn)
 	}
 	run, release, err := mcp.ReadOnlyTx(ctx, h.sess, dialect, h.readOnly) // a read-only transaction, so a side effect cannot commit

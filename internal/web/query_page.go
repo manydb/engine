@@ -39,7 +39,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	}
 	if c != nil && len(c.res.Rows) > req.Offset { // an earlier answer got lost: its rows are in the copy
 		rest := &db.Result{HasRows: true, Columns: c.res.Columns, Rows: c.res.Rows[req.Offset:]}
-		return pageAnswer(toJSON(rest, c.cols), c.res.Truncated, ss.openCursor(req.Cursor, len(c.res.Rows)), ""), nil
+		return pageAnswer(toJSON(rest, ss.o.Sess.Caps().Dialect, c.cols), c.res.Truncated, ss.openCursor(req.Cursor, len(c.res.Rows)), ""), nil
 	}
 	ctx, cancel := ss.ctxNoTimeout(r)
 	defer cancel()
@@ -65,7 +65,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if ss.o.Sess.Caps().NoSubquery { // CQL and PartiQL reject "SELECT * FROM (<stmt>)"; say so instead of sending it
 		return map[string]any{"supported": false, "reason": "load more is not available for this engine"}, nil
 	}
-	if !db.IsReadOnly(dialect, req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
+	if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
 		return map[string]any{"supported": false, "reason": "load more only re-runs read-only statements"}, nil
 	}
 	if err := ss.lostTx(req.Pin); err != nil {
@@ -140,7 +140,7 @@ func pageAnswer(out resultJSON, more bool, cursor, notice string) map[string]any
 // browser has keep their numbers, which its pending edits are made of. rerun: res starts at row 1 again.
 func (ss *session) addPage(req pageReq, c *cached, res *db.Result, rerun bool) (resultJSON, error) {
 	if c == nil {
-		return toJSON(res, nil), nil
+		return toJSON(res, "", nil), nil
 	}
 	if !slices.EqualFunc(res.Columns, c.res.Columns, func(a, b db.ResultColumn) bool { return a.Name == b.Name }) {
 		return resultJSON{}, bad("the columns of the table changed; run the statement again")
@@ -156,5 +156,5 @@ func (ss *session) addPage(req pageReq, c *cached, res *db.Result, rerun bool) (
 	if err := ss.grow(req.ResultID, c, add.Rows, res.Truncated); err != nil {
 		return resultJSON{}, err
 	}
-	return toJSON(&add, c.cols), nil
+	return toJSON(&add, ss.o.Sess.Caps().Dialect, c.cols), nil
 }

@@ -65,6 +65,17 @@ func TestJSONForms(t *testing.T) {
 	}
 }
 
+// One batch is one DynamoDB transaction, which takes 100 statements: with 500 every larger import failed.
+func TestDynamoDBBatches(t *testing.T) {
+	f := &fake{dialect: "partiql"}
+	if err := Run(context.Background(), f, strings.NewReader("a\n"+strings.Repeat("1\n", 250)), Options{Source: "csv", Header: true, Table: tbl}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.applied) != 3 || len(f.applied[0]) != 100 || len(f.applied[2]) != 50 {
+		t.Errorf("%d batches", len(f.applied))
+	}
+}
+
 func TestRunBatchesAndMapping(t *testing.T) {
 	f := &fake{}
 	var last Progress
@@ -183,6 +194,17 @@ func TestQuote(t *testing.T) {
 	_, rows, err := Preview(strings.NewReader("a,b\n'x,y',\"z\"\n"), Options{Source: "csv", Header: true, Quote: '\''}, 5)
 	if err != nil || len(rows) != 1 || rows[0][0] != "x,y" || rows[0][1] != `"z"` {
 		t.Errorf("%v %v", rows, err)
+	}
+}
+
+func TestCSVKeepsLineBreaksInsideValues(t *testing.T) {
+	val := strings.Repeat("one\r\ntwo\n\"three\"\rfour\r\n", 700) // longer than the readers' buffers
+	for _, q := range []rune{'"', '\''} {
+		file := "id,s\r\n1," + string(q) + strings.ReplaceAll(val, string(q), string(q)+string(q)) + string(q) + "\r\n2,x\r\n"
+		_, rows, err := Preview(strings.NewReader(file), Options{Source: "csv", Header: true, Quote: q}, 5)
+		if err != nil || len(rows) != 2 || rows[0][1] != val || rows[1][1] != "x" {
+			t.Errorf("quote %c: %d rows, %v; the value changed", q, len(rows), err)
+		}
 	}
 }
 

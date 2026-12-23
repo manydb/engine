@@ -15,6 +15,8 @@ func TestPageStatement(t *testing.T) {
 		{"postgres", "select * from (select * from t limit 5) x", "SELECT * FROM (select * from (select * from t limit 5) x\n) AS \"manydb_page\" LIMIT 10 OFFSET 20"},
 		{"postgres", "select * from t for update", ""},
 		{"postgres", "select 1; select 2", ""},
+		{"postgres", "select * from t as of system time '-1s'", ""},
+		{"clickhouse", "select a from t format JSON", ""},
 		{"postgres", "delete from t", ""},
 		{"postgres", "select * into x from t", ""},
 		{"redis", "GET a", ""},

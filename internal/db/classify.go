@@ -1,7 +1,6 @@
 package db
 
 import (
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,6 +23,7 @@ type tok struct {
 func scan(dialect, s string) []tok {
 	var out []tok
 	n := len(s)
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
@@ -33,9 +33,7 @@ func scan(dialect, s string) []tok {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		case js && c == '/' && i+1 < n && s[i+1] == '/': // JavaScript: // comments, and -- is the decrement operator
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = jsLineEnd(s, i)
 		case r.slashes && c == '/' && i+1 < n && s[i+1] == '/': // CQL
 			for i < n && s[i] != '\n' {
 				i++
@@ -97,7 +95,7 @@ func scan(dialect, s string) []tok {
 			if dialect == "clickhouse" {
 				backslash = true
 			}
-			i = skipQuoted(s, i, backslash)
+			i = skipQuoted(s, i, escapes(lex, c, backslash))
 			out = append(out, tok{s: string(c)})
 		case c == '[' && r.bracket: // SQLite [identifier]: no escapes, ends at the first ]; SQL Server doubles ]] inside
 			i = bracketEnd(s, i, r.nested)
@@ -226,77 +224,6 @@ func init() {
 	}
 }
 
-// mongoSafe lists the shell methods a read-only statement may call. Anything else called with
-// parentheses (runCommand, adminCommand, eval, forEach, deleteMany, ...) makes the statement
-// "not read-only": an allow-list fails safe, a deny-list does not.
-var mongoSafe = map[string]bool{}
-var mongoHelpers = map[string]bool{} // BSON value constructors: the only calls a plain document may contain
-
-func init() {
-	for _, m := range strings.Fields(`ObjectId ISODate NumberLong NumberInt NumberDecimal Date RegExp UUID BinData Timestamp MinKey MaxKey Long Int32 Double Decimal128`) {
-		mongoHelpers[m], mongoSafe[m] = true, true
-	}
-	for _, m := range strings.Fields(`find findOne countDocuments count estimatedDocumentCount distinct aggregate getIndexes
-		getCollectionNames getCollectionInfos getCollection getName stats sort limit skip project projection toArray pretty
-		explain hint collation batchSize min max maxTimeMS size itcount hasNext next tryNext allowDiskUse comment`) {
-		mongoSafe[m] = true
-	}
-}
-
-var (
-	mongoCmd      = regexp.MustCompile(`^\s*\{\s*["']?(\w+)`)
-	mongoReadCmd  = map[string]bool{"find": true, "aggregate": true, "count": true, "distinct": true, "listCollections": true, "listDatabases": true, "ping": true, "buildInfo": true, "serverStatus": true, "dbStats": true, "collStats": true, "listIndexes": true, "hello": true, "isMaster": true}
-	mongoWriteStr = regexp.MustCompile(`(?i)\$(out|merge|function|accumulator|where)\b|\\u|\\x|=>|\bfunction\b|\bwhile\b|\bfor\b|\beval\b`)
-	mongoShow     = regexp.MustCompile(`(?i)^\s*(show\s+(collections|dbs|databases|tables|users|roles)|use\s+\w+)\s*;?\s*$`)
-)
-
-// callsOnly reports whether every call in ts is to a name in allowed, and there is no member
-// access by string (db.coll["deleteMany"](...)).
-func callsOnly(ts []tok, allowed map[string]bool) bool {
-	for i, t := range ts {
-		next := ""
-		if i+1 < len(ts) {
-			next = ts[i+1].s
-		}
-		switch {
-		case t.word && next == "(" && !allowed[t.s]:
-			return false
-		case t.s == "[" && i > 0 && (ts[i-1].word || ts[i-1].s == ")" || ts[i-1].s == "]" || ts[i-1].s == "\""):
-			return false
-		}
-	}
-	return true
-}
-
-// MongoPlainDocument reports whether text is a document literal with nothing executable in it:
-// no calls except BSON helpers like ObjectId(), no functions, no $where. The MongoDB driver uses
-// it before evaluating relaxed (shell-style) filter text.
-func MongoPlainDocument(text string) bool {
-	return !strings.ContainsAny(text, "`") && !mongoWriteStr.MatchString(text) && callsOnly(scan("mongo", text), mongoHelpers)
-}
-
-func mongoReadOnly(stmt string) bool {
-	if mongoShow.MatchString(stmt) {
-		return true
-	}
-	// Template literals run ${...} before any tag is called, so nothing with a backtick is read-only.
-	if strings.ContainsAny(stmt, "`") {
-		return false
-	}
-	if mongoWriteStr.MatchString(stmt) { // checked on the raw text: strings and keys count too
-		return false
-	}
-	ts := scan("mongo", stmt)
-	if m := mongoCmd.FindStringSubmatch(stmt); m != nil {
-		// a command document: its first key names the command, and nothing else may execute
-		return mongoReadCmd[m[1]] && callsOnly(ts, mongoHelpers)
-	}
-	if len(ts) == 0 {
-		return true
-	}
-	return ts[0].s == "db" && callsOnly(ts, mongoSafe)
-}
-
 // ReadOnlyRefusal is the message every front end shows when a read_only connection is asked to change data.
 const ReadOnlyRefusal = "this connection is read-only; data-changing statements are refused"
 
@@ -316,29 +243,26 @@ func WritesRefused(dialect string, stmts []Statement) bool {
 // function still counts as read-only. When in doubt it answers false (the user is asked once more).
 // shortcut: no real parser; replace with one if Safe Mode 2 bypasses show up in practice.
 func IsReadOnly(dialect, stmt string) bool {
+	lexer := dialect
+	dialect, lex := cutLexer(lexer)
+	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
+		return false
+	}
 	if f, ok := readOnlyExtra[dialect]; ok {
 		return f(stmt)
 	}
 	switch dialect {
 	case "redis":
-		f := strings.Fields(strings.TrimSpace(stmt))
-		if len(f) == 0 {
-			return true
-		}
-		cmd := strings.ToUpper(f[0])
-		if cmd == "CONFIG" || cmd == "CLIENT" || cmd == "MEMORY" || cmd == "OBJECT" { // only the GET/LIST/INFO subcommands
-			return len(f) > 1 && (strings.EqualFold(f[1], "GET") || strings.EqualFold(f[1], "LIST") || strings.EqualFold(f[1], "INFO") ||
-				strings.EqualFold(f[1], "USAGE") || strings.EqualFold(f[1], "ENCODING") || strings.EqualFold(f[1], "FREQ") || strings.EqualFold(f[1], "IDLETIME"))
-		}
-		return redisRead[cmd]
+		return redisReadOnly(stmt)
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	return sqlReadOnly(dialect, stmt)
+	return sqlReadOnly(lexer, stmt)
 }
 
-func sqlReadOnly(dialect, stmt string) bool {
-	ts := scan(dialect, stmt)
+func sqlReadOnly(lexer, stmt string) bool {
+	dialect, _ := cutLexer(lexer)
+	ts := scan(lexer, stmt)
 	for i, t := range ts {
 		if t.s == ";" && i < len(ts)-1 {
 			return false // several statements: not provably read-only
@@ -365,6 +289,8 @@ func sqlReadOnly(dialect, stmt string) bool {
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
 		return true
+	case "FROM": // ClickHouse: FROM t SELECT a
+		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
@@ -513,8 +439,10 @@ func rulesFor(dialect string) lexRules {
 		return lexRules{dollar: true, backslash: true, slashes: true}
 	case "bigquery":
 		return lexRules{backslash: true, hash: true, triple: true}
+	case "clickhouse":
+		return lexRules{backslash: true, hash: true, dollar: true}
 	}
-	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, clickhouse, redis, mongo, unknown: the cautious superset
+	return lexRules{backslash: true, hash: dialect != "mongo"} // mysql, redis, mongo, unknown: the cautious superset
 }
 
 // bracketEnd is the index after the ] closing the [identifier] at i. doubled: ]] is a literal ] (SQL Server).

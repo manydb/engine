@@ -55,6 +55,11 @@ type Engine struct {
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
 	Plan func(s *Session, changes []db.Change) ([]db.Statement, error)
+	// ReadAs is the expression a table browse reads a column with, "" for the column as it is: for a type the
+	// driver cannot read (Oracle XMLTYPE).
+	ReadAs func(c db.Column) string
+	// Warnings says what is wrong after a statement that worked, "" for nothing (Oracle compiles a routine with errors).
+	Warnings func(ctx context.Context, s *Session, stmt string) string
 	// Admin answers an operation itself; handled false falls through to the generic statements.
 	Admin func(s *Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) (out []db.Statement, handled bool, err error)
 	// Autocommit reports a statement that cannot run inside a transaction or commits it implicitly (Oracle DDL,
@@ -404,6 +409,11 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.E.ReadAs != nil {
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
+			text = s.readAs(text, q.Columns, all)
+		}
+	}
 	start := time.Now()
 	text, types := s.asStored(ctx, q, text)
 	res, err := s.B.Query(ctx, text, args, 0)
@@ -489,6 +499,42 @@ func (s *Session) asStored(ctx context.Context, q db.RowQuery, text string) (str
 	return "SELECT " + strings.Join(list, ", ") + " FROM (" + text + ")", types
 }
 
+// readAs puts Engine.ReadAs into the select list of a BuildSelect text; names are the columns it asked for, none = *.
+func (s *Session) readAs(text string, names []string, all []db.Column) string {
+	expr := map[string]string{}
+	for _, c := range all {
+		if e := s.E.ReadAs(c); e != "" {
+			expr[c.Name] = e
+		}
+	}
+	if len(expr) == 0 {
+		return text
+	}
+	was := "*"
+	if len(names) == 0 {
+		for _, c := range all {
+			names = append(names, c.Name)
+		}
+	} else {
+		was = strings.Join(quoteAll(s.E.Dialect, names), ", ")
+	}
+	list := quoteAll(s.E.Dialect, names)
+	for i, n := range names {
+		if e := expr[n]; e != "" {
+			list[i] = e + " AS " + list[i]
+		}
+	}
+	return "SELECT " + strings.Join(list, ", ") + strings.TrimPrefix(text, "SELECT "+was)
+}
+
+func quoteAll(d db.Dialect, names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = d.Quote(n)
+	}
+	return out
+}
+
 func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
 	if estimate && len(q.Filters.Active()) == 0 && s.E.Estimate != nil {
 		if n, ok := s.E.Estimate(ctx, s, s.Full(q.ObjRef)); ok && n > 0 {
@@ -546,6 +592,11 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 		if !db.IsReadOnly(s.E.Dialect.Name, stmt) {
 			s.Forget() // it may have been DDL
+			if s.E.Warnings != nil {
+				if w := s.E.Warnings(ctx, s, stmt); w != "" {
+					res.Message = w
+				}
+			}
 		}
 	}
 	res.Duration = time.Since(start)
@@ -647,8 +698,20 @@ func (s pinSession) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}, nil
+	p := &Session{E: s.E, Conn: s.Conn, B: b, Info: s.Info, Dial: s.Dial, dbname: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]db.Column{}}
+	if sb, ok := b.(*SQLBackend); ok && sb.Opts.OpenTx != nil {
+		return pinnedTx{p, sb}, nil
+	}
+	return p, nil
 }
+
+// pinnedTx is a pinned session of an engine that tells whether a transaction is open.
+type pinnedTx struct {
+	*Session
+	b *SQLBackend
+}
+
+func (s pinnedTx) InTx() bool { return s.b.inTx.Load() }
 
 // Base unwraps the *Session of a session this package opened (nil for any other).
 func Base(s db.Session) *Session {
@@ -656,6 +719,8 @@ func Base(s db.Session) *Session {
 	case *Session:
 		return x
 	case pinSession:
+		return x.Session
+	case pinnedTx:
 		return x.Session
 	}
 	return nil
@@ -691,6 +756,7 @@ func (s *Session) Kill(ctx context.Context, id string) error {
 var (
 	_ db.Session       = (*Session)(nil)
 	_ db.Pinner        = pinSession{}
+	_ db.TxReporter    = pinnedTx{}
 	_ db.ProcessLister = (*Session)(nil)
 )
 

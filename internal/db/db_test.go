@@ -1,9 +1,11 @@
 package db
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSplit(t *testing.T) {
@@ -23,6 +25,8 @@ func TestSplit(t *testing.T) {
 		{"redis", "GET a\n\n# note\nSET b 1\n", []string{"GET a", "SET b 1"}},
 		{"mongo", "db.a.find({x:';'});db.b.find()", []string{"db.a.find({x:';'})", "db.b.find()"}},
 		{"mongo", `db.links.find({url: /^https?:\/\//}); db.links.deleteMany({})`, []string{`db.links.find({url: /^https?:\/\//})`, "db.links.deleteMany({})"}},
+		{"mongo", "// x\rdb.a.find()\u2028// y; z\u2029db.b.find(); db.c.find()", []string{"// x\rdb.a.find()\u2028// y; z\u2029db.b.find()", "db.c.find()"}},
+		{"mongo", "//x\rdb.c.drop()", []string{"//x\rdb.c.drop()"}},
 		{"mongo", `db.users.find({name: /a;b/})`, []string{`db.users.find({name: /a;b/})`}},
 		{"mysql", "SELECT `x\\` FROM t; DELETE FROM t;", []string{"SELECT `x\\` FROM t", "DELETE FROM t"}},
 		{"mysql", "  DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;", []string{"CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"}},
@@ -79,12 +83,24 @@ func TestIsReadOnly(t *testing.T) {
 		{"mysql", "select 'delete' as a", true},
 		{"clickhouse", "SELECT 1", true},
 		{"clickhouse", "ALTER TABLE t DELETE WHERE 1", false},
+		{"clickhouse", "FROM t SELECT a", true},
+		{"clickhouse", "FROM t SELECT a INTO OUTFILE 'x'", false},
 		{"postgres", "", true},
 		{"postgres", "DROP TABLE t", false},
 		{"redis", "get foo", true},
 		{"redis", "SET foo 1", false},
 		{"redis", "CONFIG GET maxmemory", true},
 		{"redis", "CONFIG SET maxmemory 1", false},
+		{"redis", "SELECT 3", true},
+		{"redis", "zmscore z a b", true},
+		{"redis", "SORT_RO l", true},
+		{"redis", "SORT l STORE x", false},
+		{"redis", "SLOWLOG GET 5", true},
+		{"redis", "SLOWLOG RESET", false},
+		{"redis", "CLIENT ID", true},
+		{"redis", "CLIENT KILL ID 3", false},
+		{"redis", "ACL", false},
+		{"redis", "MULTI", false},
 		{"redis", "FLUSHALL", false},
 		{"mongo", "db.users.find({a:1}).limit(5)", true},
 		{"mongo", "db.users.insertOne({a:1})", false},
@@ -247,6 +263,32 @@ func TestIsReadOnlyAdversarial(t *testing.T) {
 		{"mongo", `db.getCollection("c").find({_id: ObjectId("507f1f77bcf86cd799439011")})`, true},
 		{"mongo", `db.c.aggregate([{$match:{a:{$in:[1,2]}}},{$group:{_id:"$a"}}])`, true},
 		{"mongo", `db.getCollectionNames()`, true},
+		{"mongo", "//x\rdb.c.drop()", false},
+		{"mongo", "// x\u2028db.c.drop()", false},
+		{"mongo", "// x\u2029db.c.drop()", false},
+		{"mongo", "// x\ndb.c.drop()", false},
+		{"mongo", "/* x */ db.c.drop()", false},
+		{"mongo", "// only a comment", true},
+		{"mongo", "  \n\t", true},
+		{"mongo", `db.c.aggregate([{["$o"+"ut"]:"o"}])`, false},
+		{"mongo", `db.c.aggregate([{"$\out":"o"}])`, false},
+		{"mongo", `db.c.aggregate([{"\44out":"o"}])`, false},
+		{"mongo", "db.c.aggregate([{\"$ou\\\nt\":\"o\"}])", false},
+		{"mongo", `{aggregate:"c",pipeline:[{"$\out":"o"}],cursor:{}}`, false},
+		{"mongo", `db.c.find(),(db.o.drop)()`, false},
+		{"mongo", `db.c.find(),db.o.drop?.()`, false},
+		{"mongo", `db.c.find(new db.o.drop)`, false},
+		{"mongo", `db.c.find(ObjectId = db.o.drop, ObjectId())`, false},
+		{"mongo", `db.c.find({toJSON: db.o.drop})`, false},
+		{"mongo", `db.c.find({a: ""+{toString: db.o.drop}})`, false},
+		{"mongo", `db.c.find().toArray().sort(db.o.drop)`, false},
+		{"mongo", `db.c.find({get a(){return 1}})`, false},
+		{"mongo", `db.runCommand({find:"c"},{drop:"c"})`, false},
+		{"mongo", `db.runCommand({find:"c",filter:{a:1}})`, true},
+		{"mongo", `db.getSiblingDB("x").c.find({t:"wait for a while"})`, true},
+		{"mongo", `db.c.find({at:{$gt:new Date(Date.now())}})`, false},
+		{"mongo", `db.c.find({n:{$gt:60*60, $lt:-1+2.5}}, {_id:0}).toArray().length;`, true},
+		{"mongo", `db.c.find().toArray()[0]`, true},
 		{"mongo", `show collections`, true},
 		{"mongo", `{"find":"c","filter":{"a":1}}`, true},
 		// PostgreSQL: lexical rules that decide what is a comment or string
@@ -302,6 +344,7 @@ func TestSplitFollowsServerLexing(t *testing.T) {
 		// ... but MySQL comments do not nest, so DROP is real code there
 		{"mysql", `/* a /* b */ SELECT 1; SELECT 2 */`, []string{`/* a /* b */ SELECT 1`, `SELECT 2 */`}},
 		{"clickhouse", "SELECT 1 # ; DROP TABLE x\n; SELECT 2", []string{"SELECT 1 # ; DROP TABLE x", "SELECT 2"}},
+		{"clickhouse", "SELECT $x$it's; a$x$; SELECT 2", []string{"SELECT $x$it's; a$x$", "SELECT 2"}},
 	} {
 		var got []string
 		for _, s := range Split(c.d, c.in) {
@@ -421,6 +464,16 @@ func TestSplitSecondRound(t *testing.T) {
 	}
 }
 
+// An amount in a REAL or DOUBLE column reads as a number, not as 1.2345675e+06.
+func TestFormatValueFloats(t *testing.T) {
+	for f, want := range map[float64]string{0: "0", 1: "1", -1234567.5: "-1234567.5", 1e8: "100000000", 99999999.9999: "99999999.9999", 1e15: "1000000000000000",
+		0.00001: "0.00001", 1e21: "1e+21", 1.5e-7: "1.5e-07", 1e300: "1e+300", math.Inf(1): "+Inf"} {
+		if got := FormatValue(f); got != want {
+			t.Errorf("FormatValue(%g) = %q, want %q", f, got, want)
+		}
+	}
+}
+
 func TestFormatValueSentinels(t *testing.T) {
 	if FormatValue(Default) != "DEFAULT" || FormatValue(Empty) != "" || FormatValue(Null) != "NULL" || FormatValue(Expr("now()")) != "now()" {
 		t.Errorf("%q %q %q", FormatValue(Default), FormatValue(Empty), FormatValue(Null))
@@ -435,6 +488,24 @@ func TestAnyColumnCastsOnlyForLike(t *testing.T) {
 	like := FilterSet{Filters: []Filter{{Column: AnyColumn, Op: "Contains", Value: "x", Enabled: true}}}
 	if sql, _, _ := like.Where(PG, []string{"qty"}, 1); sql != `(CAST("qty" AS TEXT) ILIKE $1)` {
 		t.Errorf("LIKE casts: %s", sql)
+	}
+}
+
+func TestAnyColumnEqualityComparesAsText(t *testing.T) {
+	for _, c := range []struct {
+		d               Dialect
+		op, value, want string
+	}{
+		{MySQL, "<>", "Bob", "((CAST(`id` AS CHAR) <> ? OR `id` IS NULL) AND (CAST(`name` AS CHAR) <> ? OR `name` IS NULL))"},
+		{MySQL, "IN", "a,b", "(CAST(`id` AS CHAR) IN (?, ?) OR CAST(`name` AS CHAR) IN (?, ?))"},
+		{PG, "NOT IN", "a,b", `((CAST("id" AS TEXT) NOT IN ($1, $2) OR "id" IS NULL) AND (CAST("name" AS TEXT) NOT IN ($3, $4) OR "name" IS NULL))`},
+		{PG, "<>", "Bob", `((CAST("id" AS TEXT) <> $1 OR "id" IS NULL) AND (CAST("name" AS TEXT) <> $2 OR "name" IS NULL))`},
+		{PG, "NOT BETWEEN", "1 AND 2", `(("id" NOT BETWEEN $1 AND $2 OR "id" IS NULL) AND ("name" NOT BETWEEN $3 AND $4 OR "name" IS NULL))`}, // a range compares in the column's type
+	} {
+		fs := FilterSet{Filters: []Filter{{Column: AnyColumn, Op: c.op, Value: c.value, Enabled: true}}}
+		if got, _, err := fs.Where(c.d, []string{"id", "name"}, 1); err != nil || got != c.want {
+			t.Errorf("%s %s:\n got %s (%v)\nwant %s", c.d.Name, c.op, got, err, c.want)
+		}
 	}
 }
 
@@ -571,5 +642,20 @@ func TestBuildSelectEndsTheOrderWithTheKey(t *testing.T) {
 	q.Sort = []Sort{{Column: "c"}}
 	if text, _, _ := BuildSelect(CQL, q, nil); strings.Contains(text, `, "a"`) {
 		t.Errorf("CQL orders by clustering columns only: %s", text)
+	}
+}
+
+// A calendar day is printed without a clock and stays a time; midnight of a timestamp keeps its clock.
+func TestDay(t *testing.T) {
+	at := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
+	day := Day(at)
+	if got := FormatValue(day); got != "2020-01-02" {
+		t.Errorf("day %s", got)
+	}
+	if got := FormatValue(at); got != "2020-01-02 00:00:00" {
+		t.Errorf("midnight %s", got)
+	}
+	if !day.Equal(at) || (Dialect{}).Literal(day) != "'2020-01-02'" || (Dialect{}).Literal(at) != "'2020-01-02 00:00:00'" {
+		t.Errorf("%v %s %s", day, (Dialect{}).Literal(day), (Dialect{}).Literal(at))
 	}
 }

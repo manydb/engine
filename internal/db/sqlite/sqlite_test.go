@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -275,6 +276,7 @@ func TestRowsFiltersPaging(t *testing.T) {
 		{"name", "Contains", "_", 1},
 		{"name", "Has prefix", "100%", 1}, {"name", "Has suffix", "nn", 1}, {"name", "Not contains", "o", 2},
 		{db.AnyColumn, "Contains", "x.io", 2}, {db.AnyColumn, "=", "Bob", 1}, {db.AnyColumn, "Contains", "zzz", 0},
+		{db.AnyColumn, "Not contains", "x.io", 1}, {db.AnyColumn, "<>", "Bob", 2}, // no column contains it, NULLs included
 		{db.RawColumn, "", "id > 1 AND email IS NOT NULL", 1}, {"name", "=", "x' OR '1'='1", 0},
 	} {
 		if got := f(c.col, c.op, c.val); got != c.want {
@@ -364,6 +366,20 @@ func TestExec(t *testing.T) {
 	s.Exec(ctx, "ALTER TABLE nokey ADD COLUMN c TEXT", 0)
 	if n := len(rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "nokey"}, Filters: db.FilterSet{Filters: []db.Filter{{Column: db.AnyColumn, Op: "=", Value: "dup", Enabled: true}}}})); n != 2 {
 		t.Errorf("any-column filter after ALTER: %d", n)
+	}
+}
+
+// SQLite keeps the last row count after a statement that has none, so DROP TABLE used to say "3 rows affected".
+func TestStatementsWithoutARowCount(t *testing.T) {
+	s, _ := open(t, nil)
+	for _, st := range []struct {
+		sql  string
+		want int64
+	}{{"UPDATE authors SET bio = 'x'", 3}, {"CREATE TABLE fresh (a)", 0}, {"-- note\nDELETE FROM nokey WHERE a = 'dup'", 2}, {"DROP TABLE fresh", 0}, {"ANALYZE", 0}} {
+		r, err := s.Exec(ctx, st.sql, 0)
+		if err != nil || r.Affected != st.want {
+			t.Errorf("%s: %d rows affected, want %d (%v)", st.sql, r.Affected, st.want, err)
+		}
 	}
 }
 
@@ -580,6 +596,92 @@ func TestPlanAdmin(t *testing.T) {
 	}
 }
 
+// A clone is the same table under another name, not only its rows.
+func TestCloneKeepsKeysDefaultsAndIndexes(t *testing.T) {
+	s, _ := open(t, nil)
+	for _, st := range []string{"create table [we ird](id integer primary key, a text default 'x(y' check (a <> ''))", "create index wi /* why */ on [we ird] (lower(a))"} {
+		if _, err := s.Exec(ctx, st, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for src, dst := range map[string]string{"books": "books copy", "pair": `p"2`, `odd "name`: "odd2", "we ird": "weird2", "authors": "authors2"} {
+		ref, cp := db.ObjRef{Name: src, Kind: db.KindTable}, db.ObjRef{Name: dst, Kind: db.KindTable}
+		st, err := s.PlanAdmin(db.OpClone, ref, map[string]string{"new_name": dst, "with_data": "true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(ctx, st); err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		a, _ := s.Columns(ctx, ref)
+		b, _ := s.Columns(ctx, cp)
+		for i := range a {
+			a[i].FK = nil
+		}
+		if !reflect.DeepEqual(a, b) {
+			t.Errorf("%s: columns\n%+v\n%+v", src, a, b)
+		}
+		ia, _ := s.Indexes(ctx, ref)
+		ib, _ := s.Indexes(ctx, cp)
+		if len(ia) != len(ib) {
+			t.Errorf("%s: %d indexes, the copy has %d", src, len(ia), len(ib))
+		}
+		if x, y := rows(t, s, db.RowQuery{ObjRef: ref}), rows(t, s, db.RowQuery{ObjRef: cp}); !reflect.DeepEqual(x, y) {
+			t.Errorf("%s: rows\n%v\n%v", src, x, y)
+		}
+	}
+}
+
+// A copy made to keep rows must keep them when their parents go.
+func TestCloneLeavesForeignKeysOut(t *testing.T) {
+	s, _ := open(t, nil)
+	must := func(sql string) {
+		t.Helper()
+		if _, err := s.Exec(ctx, sql, 0); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	must("CREATE TABLE tree (id INTEGER PRIMARY KEY, up INTEGER REFERENCES tree(id) ON DELETE CASCADE)")
+	must("INSERT INTO tree VALUES (1, NULL), (2, 1)")
+	for _, src := range []string{"books", "tree"} {
+		st, err := s.PlanAdmin(db.OpClone, db.ObjRef{Name: src, Kind: db.KindTable}, map[string]string{"new_name": src + "_backup", "with_data": "true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "books_backup"}})
+	must("DELETE FROM authors WHERE id = 1")
+	must("DELETE FROM tree WHERE id = 1")
+	if now := rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "books_backup"}}); len(before) != 3 || !reflect.DeepEqual(now, before) {
+		t.Errorf("the copy had %d rows, %d are left after its author was deleted", len(before), len(now))
+	}
+	if n := len(rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "tree_backup"}})); n != 2 {
+		t.Errorf("%d rows of the tree's copy are left, want 2", n)
+	}
+}
+
+func TestWithoutForeignKeys(t *testing.T) {
+	for in, want := range map[string]string{
+		"(id integer primary key, a text)": "(id integer primary key, a text)",
+		"(a int references p, b)":          "(a int, b)",
+		"(a int constraint fk REFERENCES p (id, x) ON DELETE SET NULL on update no action MATCH simple NOT DEFERRABLE INITIALLY DEFERRED NOT NULL default 1, b)": "(a int NOT NULL default 1, b)",
+		"(a int NOT NULL REFERENCES \"p,(\"(\"i)d\") on delete cascade CHECK (a > 0), b)":                                                                        "(a int NOT NULL CHECK (a > 0), b)",
+		"(a, b, foreign key (a) references p(id), unique (b))":                                                                                                   "(a, b, unique (b))",
+		"(a, b, CONSTRAINT [f k] FOREIGN KEY (a, b) REFERENCES `p`(x, y) ON DELETE CASCADE) STRICT":                                                              "(a, b) STRICT",
+		"(a, b, unique (a) foreign key (b) references p(id) deferrable, check (b <> 'references p'))":                                                            "(a, b, unique (a), check (b <> 'references p'))",
+		"(a int, -- references p\n b text default 'x, foreign key' /* foreign key (a) references p */)":                                                          "(a int, -- references p\n b text default 'x, foreign key' /* foreign key (a) references p */)",
+		"(\"references\" int, [foreign] int, a int -- the parent\n references p(id) -- gone\n)":                                                                  "(\"references\" int, [foreign] int, a int -- gone\n)",
+		"(a int references p(id), b int references q(id) on delete restrict, primary key (a, b)) without rowid":                                                  "(a int, b int, primary key (a, b)) without rowid",
+	} {
+		if got := withoutForeignKeys(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
+}
+
 func TestReadOnly(t *testing.T) {
 	s, path := open(t, func(c *config.Connection) { c.ReadOnly = true })
 	if _, err := s.Exec(ctx, "SELECT count(*) FROM books", 0); err != nil {
@@ -729,5 +831,34 @@ func TestExplainAndPage(t *testing.T) {
 	}
 	if r, err := s.Exec(ctx, w, 0); err != nil || len(r.Rows) != 2 {
 		t.Errorf("paged %v %v", r, err)
+	}
+}
+
+// Only the key that is the rowid gets a value by itself; SQLite stores NULL in the others that are not NOT NULL.
+func TestWhichKeySQLiteFills(t *testing.T) {
+	s, _ := open(t, nil)
+	for def, want := range map[string]bool{
+		"id INTEGER PRIMARY KEY": true, "id integer primary key AUTOINCREMENT": true, "id INTEGER, PRIMARY KEY (id)": true, "id INTEGER PRIMARY KEY, u TEXT UNIQUE": true,
+		"id INTEGER PRIMARY KEY DESC": false, "id INT PRIMARY KEY": false, "id TEXT PRIMARY KEY": false, "id INTEGER, b INTEGER, PRIMARY KEY (id, b)": false,
+	} {
+		if _, err := s.Exec(ctx, "DROP TABLE IF EXISTS k", 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Exec(ctx, "CREATE TABLE k ("+def+", v)", 0); err != nil {
+			if _, err = s.Exec(ctx, "CREATE TABLE k (v, "+def+")", 0); err != nil {
+				t.Fatal(def, err)
+			}
+		}
+		cols, err := s.Columns(ctx, db.ObjRef{Name: "k", Kind: db.KindTable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Exec(ctx, "INSERT INTO k (v) VALUES (1)", 0); err != nil {
+			t.Fatal(def, err)
+		}
+		filled := rows(t, s, db.RowQuery{ObjRef: db.ObjRef{Name: "k"}, Columns: []string{"id"}})[0][0] != nil
+		if got := db.ServerFills("sqlite", cols)["id"]; got != want || filled != want {
+			t.Errorf("%s: ServerFills %v, SQLite filled it %v, want %v", def, got, filled, want)
+		}
 	}
 }

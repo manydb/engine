@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/token"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mdb "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -132,52 +132,6 @@ func (sh *shell) eval(src string) (_ *finished, err error) {
 	return &f, nil
 }
 
-// valueHelpers are the only functions shell-syntax documents may call (Date and RegExp also with new).
-var valueHelpers = map[string]bool{"ObjectId": true, "ISODate": true, "NumberLong": true, "NumberInt": true, "NumberDecimal": true,
-	"Date": true, "RegExp": true, "UUID": true, "BinData": true, "Timestamp": true, "MinKey": true, "MaxKey": true}
-
-// plainValue reports whether e is literal data: literals, object/array literals and value-helper calls.
-// Anything else (identifiers, member access, templates, functions, assignments...) is rejected.
-func plainValue(e ast.Expression) bool {
-	switch x := e.(type) {
-	case nil: // array hole
-		return true
-	case *ast.StringLiteral, *ast.NumberLiteral, *ast.BooleanLiteral, *ast.NullLiteral, *ast.RegExpLiteral:
-		return true
-	case *ast.UnaryExpression:
-		return !x.Postfix && (x.Operator == token.MINUS || x.Operator == token.PLUS) && plainValue(x.Operand)
-	case *ast.ArrayLiteral:
-		return allPlain(x.Value)
-	case *ast.ObjectLiteral:
-		for _, p := range x.Value {
-			k, ok := p.(*ast.PropertyKeyed)
-			if !ok || k.Computed || k.Kind != ast.PropertyKindValue || !plainValue(k.Value) {
-				return false
-			}
-		}
-		return true
-	case *ast.CallExpression:
-		return helperCall(x.Callee, x.ArgumentList)
-	case *ast.NewExpression:
-		return helperCall(x.Callee, x.ArgumentList)
-	}
-	return false
-}
-
-func allPlain(es []ast.Expression) bool {
-	for _, e := range es {
-		if !plainValue(e) {
-			return false
-		}
-	}
-	return true
-}
-
-func helperCall(callee ast.Expression, args []ast.Expression) bool {
-	id, ok := callee.(*ast.Identifier)
-	return ok && valueHelpers[id.Name.String()] && allPlain(args)
-}
-
 var errNotPlain = errors.New("not a plain document: only values and BSON helpers like ObjectId() are allowed here")
 
 // parseDoc reads a document written as extended JSON or in shell syntax ({status: 'paid', _id: ObjectId('...')}).
@@ -199,7 +153,7 @@ func parseDoc(text string) (bson.D, error) {
 		return nil, errNotPlain
 	}
 	st, ok := prg.Body[0].(*ast.ExpressionStatement)
-	if !ok || !plainValue(st.Expression) {
+	if !ok || !db.MongoPlainValue(st.Expression) {
 		return nil, errNotPlain
 	}
 	if _, ok := st.Expression.(*ast.ObjectLiteral); !ok {
@@ -254,7 +208,7 @@ func (sh *shell) opNative(dbn, coll, op, argsJSON string) (string, error) {
 	if err != nil {
 		return "", sh.fail(fmt.Errorf("%s: %w", op, err))
 	}
-	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: v}, {Key: "m", Value: msg}}, false, false)
+	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: exactLongs(v)}, {Key: "m", Value: msg}}, false, false)
 	return string(b), err
 }
 
@@ -269,10 +223,35 @@ func (sh *shell) runNative(specJSON string) (string, error) {
 	}
 	arr := make(bson.A, len(docs))
 	for i, d := range docs {
-		arr[i] = d
+		arr[i] = exactLongs(d)
 	}
 	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: arr}}, false, false)
 	return string(b), err
+}
+
+// exactLongs wraps the int64 values a JavaScript number cannot hold (beyond 2^53) as {"$numberLong": "..."}, which
+// comes back from the script as the same int64; the others stay plain numbers, so scripts can calculate with them.
+func exactLongs(v any) any {
+	const max = 1 << 53
+	switch x := v.(type) {
+	case int64:
+		if x > max || x < -max {
+			return bson.D{{Key: "$numberLong", Value: strconv.FormatInt(x, 10)}}
+		}
+	case bson.D:
+		out := make(bson.D, len(x))
+		for i, e := range x {
+			out[i] = bson.E{Key: e.Key, Value: exactLongs(e.Value)}
+		}
+		return out
+	case bson.A:
+		out := make(bson.A, len(x))
+		for i, e := range x {
+			out[i] = exactLongs(e)
+		}
+		return out
+	}
+	return v
 }
 
 type argv bson.A
@@ -491,6 +470,17 @@ func (sh *shell) update(dbn, coll, op string, a argv) (any, string, error) {
 	}
 	if a.at(1) == nil {
 		return nil, "", errors.New("argument 2 (update) is required")
+	}
+	// The server tells an update from a replacement by the first key only, and a replacement drops every other field:
+	// like mongosh, refuse the form that does not belong to the method.
+	if d, ok := a.at(1).(bson.D); ok {
+		operators := len(d) > 0 && strings.HasPrefix(d[0].Key, "$")
+		if op == "replaceOne" && operators {
+			return nil, "", errors.New("the replacement document must not contain update operators such as $set: use updateOne")
+		}
+		if op != "replaceOne" && !operators {
+			return nil, "", errors.New("the update document needs update operators such as $set: use replaceOne to replace the whole document")
+		}
 	}
 	o, _ := a.doc(2)
 	u := bson.D{{Key: "q", Value: f}, {Key: "u", Value: a.at(1)}, {Key: "multi", Value: op == "updateMany"}}

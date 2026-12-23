@@ -57,6 +57,7 @@ type Capabilities struct {
 	NoSubquery   bool   // a statement cannot be wrapped as a derived table (CQL, PartiQL): no paging by re-running it as a subquery
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
+	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
@@ -110,6 +111,7 @@ type Column struct {
 	// be what an UPDATE or DELETE matches on. See RowKey.
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
+	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
 	FK           *ForeignKey
 }
 
@@ -177,6 +179,8 @@ type Result struct {
 	Message   string   // server notices, "3 rows affected"
 	Duration  time.Duration
 	Truncated bool // stopped at the row limit
+
+	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 
 type Sort struct {
@@ -246,6 +250,15 @@ const (
 	Default                // column DEFAULT
 	Empty                  // empty string
 )
+
+// JSONValue is a new cell value written as one JSON value, for the document engines (see DocumentJSON): unlike the text of
+// an edited cell it says whether 5 is a number or a string, and holds what the engine's own JSON form has a spelling for,
+// such as {"$oid": "..."} or {"$ss": [...]}.
+type JSONValue string
+
+// DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
+// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
+func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
 
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string

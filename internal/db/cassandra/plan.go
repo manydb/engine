@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,6 +194,16 @@ func (b *stmt) value(ti gocql.TypeInfo, col string, v any, forKey bool) error {
 	if v == db.Empty {
 		v = ""
 	}
+	if ti != nil && forKey {
+		if raw, ok := viaJSON(ti); ok && raw {
+			lit, err := keyLiteral(ti, fmt.Sprint(v))
+			if err != nil {
+				return fmt.Errorf("key column %s (%s): %w", col, typeName(ti), err)
+			}
+			b.raw(lit)
+			return nil
+		}
+	}
 	if ti != nil && !forKey {
 		if raw, ok := viaJSON(ti); ok {
 			s := fmt.Sprint(v)
@@ -212,6 +224,100 @@ func (b *stmt) value(ti gocql.TypeInfo, col string, v any, forKey bool) error {
 	}
 	b.arg("?", g, literal(g))
 	return nil
+}
+
+// keyLiteral writes a frozen collection, tuple or user type of a primary key as a CQL literal: in WHERE fromJson() is not
+// allowed, and the driver would want the Go types. text is the cell's JSON; every scalar goes through goValue and literal.
+func keyLiteral(ti gocql.TypeInfo, text string) (string, error) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return "", fmt.Errorf("%q is not valid JSON", text)
+	}
+	return cqlLiteral(ti, v)
+}
+
+func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
+	if v == nil {
+		return "null", nil
+	}
+	list := func(open, end string, vs []any, elem func(i int) gocql.TypeInfo) (string, error) {
+		parts := make([]string, len(vs))
+		for i, e := range vs {
+			var err error
+			if parts[i], err = cqlLiteral(elem(i), e); err != nil {
+				return "", err
+			}
+		}
+		return open + strings.Join(parts, ", ") + end, nil
+	}
+	arr, isArr := v.([]any)
+	obj, isObj := v.(map[string]any)
+	switch t := ti.(type) {
+	case gocql.CollectionType:
+		if t.Type() == gocql.TypeMap && isObj {
+			var parts []string
+			for _, k := range slices.Sorted(maps.Keys(obj)) {
+				var key any = k
+				if _, nested := viaJSON(t.Key); nested {
+					if err := json.Unmarshal([]byte(k), &key); err != nil {
+						return "", fmt.Errorf("map key %q: %w", k, err)
+					}
+				}
+				ks, err := cqlLiteral(t.Key, key)
+				if err != nil {
+					return "", err
+				}
+				vs, err := cqlLiteral(t.Elem, obj[k])
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, ks+": "+vs)
+			}
+			return "{" + strings.Join(parts, ", ") + "}", nil
+		}
+		if t.Type() != gocql.TypeMap && isArr {
+			open, end := "[", "]"
+			if t.Type() == gocql.TypeSet {
+				open, end = "{", "}"
+			}
+			return list(open, end, arr, func(int) gocql.TypeInfo { return t.Elem })
+		}
+	case gocql.VectorType:
+		if isArr {
+			return list("[", "]", arr, func(int) gocql.TypeInfo { return t.SubType })
+		}
+	case gocql.TupleTypeInfo:
+		if isArr && len(arr) == len(t.Elems) {
+			return list("(", ")", arr, func(i int) gocql.TypeInfo { return t.Elems[i] })
+		}
+	case gocql.UDTTypeInfo:
+		if isObj {
+			var parts []string
+			for _, f := range t.Elements {
+				s, err := cqlLiteral(f.Type, obj[f.Name])
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, q(f.Name)+": "+s)
+			}
+			return "{" + strings.Join(parts, ", ") + "}", nil
+		}
+	default:
+		if isArr || isObj {
+			break
+		}
+		if ti.Type() == gocql.TypeDuration {
+			return "", errors.New("a duration cannot be part of a key")
+		}
+		g, err := goValue(ti, fmt.Sprint(v))
+		if err != nil {
+			return "", err
+		}
+		return literal(g), nil
+	}
+	return "", fmt.Errorf("the value does not have the form of %s", typeName(ti))
 }
 
 // literal renders a value as CQL for Preview and history (never executed).
@@ -252,6 +358,7 @@ func (b *stmt) where(types map[string]gocql.TypeInfo, key []db.KeyVal) error {
 // UPDATE and DELETE need the whole primary key, which is what the grid sends as Key.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
+	roles := map[db.ObjRef]map[string]string{} // table -> column -> Columns' Extra, read for the tables of updates
 	for _, c := range changes {
 		if c.Kind == db.Update { // Key is the primary key, and Cassandra cannot SET a key column
 			for _, kv := range c.Set {
@@ -308,6 +415,20 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if len(c.Key) == 0 {
 				return nil, fmt.Errorf("cannot update %s: Cassandra needs the full primary key", c.Name)
 			}
+			// a static column belongs to the partition: an UPDATE of static columns only must not name clustering columns
+			if len(c.Key) > 1 && roles[c.ObjRef] == nil && s.sess() != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				cols, err := s.Columns(ctx, c.ObjRef)
+				cancel()
+				if err != nil {
+					return nil, fmt.Errorf("read the columns of %s: %w", c.Name, err)
+				}
+				roles[c.ObjRef] = map[string]string{}
+				for _, col := range cols {
+					roles[c.ObjRef][col.Name] = col.Extra
+				}
+			}
+			c.Key = updateKey(roles[c.ObjRef], c)
 			b.raw("UPDATE " + qn + " SET ")
 			for i, kv := range c.Set {
 				if i > 0 {
@@ -348,6 +469,22 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out = append(out, b.statement())
 	}
 	return out, nil
+}
+
+// updateKey is the part of the row's key an update has to name.
+func updateKey(role map[string]string, c db.Change) []db.KeyVal {
+	for _, kv := range c.Set {
+		if role[kv.Col] != "static" {
+			return c.Key
+		}
+	}
+	var out []db.KeyVal
+	for _, kv := range c.Key {
+		if role[kv.Col] == "partition key" {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 var (

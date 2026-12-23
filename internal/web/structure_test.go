@@ -25,24 +25,6 @@ func TestAlterColumnPlansARename(t *testing.T) {
 	}
 }
 
-// Any change to a table was refused when one of its columns had an enum, a collation, a quoted type or a precision in
-// the middle.
-func TestColumnTypes(t *testing.T) {
-	for _, x := range [][2]string{{"postgres", "int"}, {"postgres", "numeric( 10 , 2 )"}, {"postgres", "double precision"}, {"postgres", "text[]"}, {"postgres", "_int4"}, {"postgres", "int[][]"}, {"postgres", "numeric(12,4)[]"},
-		{"postgres", "timestamp(3) with time zone"}, {"postgres", `"Odd Mood"`}, {"postgres", `app."a;b"[]`}, {"postgres", "geometry(Point,4326)"}, {"mysql", "enum('a','b;c','o''k')"}, {"mysql", `enum('a\'; b')`}, {"mysql", "decimal(10,2) unsigned zerofill"},
-		{"mysql", "varchar(80) COLLATE latin1_bin"}, {"mssql", "[dbo].[My Type]"}, {"clickhouse", "Enum8('a' = 1, 'b' = 2)"}} {
-		if err := checkType(x[0], "c", x[1]); err != nil {
-			t.Errorf("%v: %v", x, err)
-		}
-	}
-	for _, x := range [][2]string{{"postgres", ""}, {"postgres", "int); DROP TABLE x;--"}, {"postgres", "1int"}, {"postgres", "varchar("}, {"postgres", "a;b"}, {"postgres", "int -- c"}, {"postgres", "int, DROP COLUMN b"}, {"postgres", "int) (b"},
-		{"postgres", "enum('a"}, {"postgres", `x'a\'; DROP TABLE y'`}, {"mysql", "int # c"}, {"mysql", "int /* c"}} {
-		if checkType(x[0], "c", x[1]) == nil {
-			t.Errorf("%v should be refused", x)
-		}
-	}
-}
-
 func TestStructurePlanUsesLiveDefinition(t *testing.T) {
 	e, rf := richEnv(t, nil)
 	p := "/api/sessions/" + e.open()

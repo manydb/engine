@@ -24,6 +24,9 @@ func TestM5MoveStructureColumn(t *testing.T) {
 	if !tt.Dirty() {
 		t.Fatal("a reorder is a pending structure change")
 	}
+	h.prefix("backspace")
+	h.want("Discard the changes in 2 rows?")
+	h.press("esc")
 	h.press("alt+up")
 	if tt.structPending() {
 		t.Fatal("moving it back leaves nothing pending")

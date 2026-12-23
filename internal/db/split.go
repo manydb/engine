@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/dop251/goja"
 )
 
 // Stmt is one statement of an editor buffer. Start/End are byte offsets into the buffer.
@@ -36,10 +38,12 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		out = splitES(text)
 		return out, slices.Repeat([]string{term}, len(out))
 	}
+	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg := r.pg
 	start, i, n := 0, 0, len(text)
 	body := bodyScan{dialect: dialect}
+	depth, slash := 0, false // mongo: open brackets of the statement, and whether it has a / that was read as a division
 	flush := func(end int) {
 		seg := text[start:end]
 		if hasCode(dialect, seg) {
@@ -59,9 +63,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			(dialect == "influxql" || !InfluxSQLInsert.MatchString(text[i:])):
 			i = linesEnd(text, i)
 		case dialect == "mongo" && c == '/' && i+1 < n && text[i+1] == '/': // JavaScript line comment; -- is an operator there
-			for i < n && text[i] != '\n' {
-				i++
-			}
+			i = jsLineEnd(text, i)
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
@@ -99,7 +101,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			if pg && c == '\'' && i > 0 && (text[i-1] == 'E' || text[i-1] == 'e') && (i < 2 || !isWord(text[i-2])) {
 				backslash = true // E'...' strings treat backslash as an escape
 			}
-			i = skipQuoted(text, i, backslash)
+			i = skipQuoted(text, i, escapes(lex, c, backslash))
 		case c == '[' && r.bracket: // SQLite and SQL Server [identifier]
 			i = bracketEnd(text, i, r.nested)
 		case pg && (isWord(c) || c > 127):
@@ -132,10 +134,22 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			flush(i)
 			i = batchLine(dialect, text, i)
 			start = i
+		case dialect == "mongo" && (c == '(' || c == '[' || c == '{'):
+			depth++
+			i++
+		case dialect == "mongo" && (c == ')' || c == ']' || c == '}'):
+			depth = max(depth-1, 0)
+			i++
+		case dialect == "mongo" && c == '/':
+			slash = true
+			i++
+		case dialect == "mongo" && c == ';' && !mongoStatementEnds(text[start:i], depth, slash):
+			i++
 		case strings.HasPrefix(text[i:], term) && (term != ";" || !body.open(text, start, i)):
 			flush(i)
 			i += len(term)
 			start = i
+			depth, slash = 0, false
 		default:
 			i++
 		}
@@ -162,6 +176,23 @@ func linesEnd(s string, i int) int {
 	return len(s)
 }
 
+// mongoStatementEnds reports whether a MongoDB shell statement ends at the ';' after seg, or whether that is inside a
+// function body or a for (;;). The brackets tell, unless seg has a / that may start a regex jsRegexEnd does not know
+// (after return, say), whose brackets are no brackets. Then, and before a statement is made longer, the parser decides:
+// a text that parses is complete. One that does not is sent as a whole and fails as a whole, so no part of a broken
+// function runs on its own.
+func mongoStatementEnds(seg string, depth int, slash bool) bool {
+	if depth == 0 && !slash {
+		return true
+	}
+	if t := strings.TrimSpace(seg); strings.HasPrefix(t, "{") { // a command document
+		seg = "(" + t + "\n)"
+	}
+	defer func() { recover() }() // a parser panic: not complete
+	_, err := goja.Parse("", seg)
+	return err == nil
+}
+
 func splitLines(text string) []Stmt {
 	var out []Stmt
 	off := 0
@@ -184,6 +215,20 @@ func atLineStart(s string, i int) bool {
 	return i == 0 || s[i-1] == '\n'
 }
 
+// jsNewline reports whether JavaScript ends a line at s[i]: \n, \r, U+2028 or U+2029. Taking \n alone hid the code
+// after "//x\r" from Split and from the read-only check.
+func jsNewline(s string, i int) bool {
+	return s[i] == '\n' || s[i] == '\r' || strings.HasPrefix(s[i:], "\u2028") || strings.HasPrefix(s[i:], "\u2029")
+}
+
+// jsLineEnd is the index of the first line end at or after i, or len(s).
+func jsLineEnd(s string, i int) int {
+	for i < len(s) && !jsNewline(s, i) {
+		i++
+	}
+	return i
+}
+
 // jsRegexEnd returns the index after a JavaScript regex literal starting at s[i] (flags are left to the
 // caller's word scan), or 0 when the '/' is a division or the literal is not closed on its line.
 // shortcut: decides by the previous byte only, so `) / x /` or `} /re/` read as division; fine for shell one-liners.
@@ -198,7 +243,7 @@ func jsRegexEnd(s string, i int) int {
 	class := false
 	for k := i + 1; k < len(s); k++ {
 		switch {
-		case s[k] == '\n':
+		case jsNewline(s, k):
 			return 0
 		case s[k] == '\\':
 			k++
@@ -287,7 +332,7 @@ func batchLine(dialect, text string, i int) int {
 
 // bodyScan tells whether a ';' is still inside a routine body, where it ends an inner statement:
 //   - sqlite: CREATE TRIGGER ... BEGIN ...; END (CASE ... END inside is counted)
-//   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
+//   - oracle: an anonymous block (BEGIN / DECLARE), WITH FUNCTION ... or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
 //     BODY runs to a line holding only /
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
@@ -385,9 +430,11 @@ func bodyOf(dialect string, up []string) bodyKind {
 		return noBody
 	}
 	switch {
+	case dialect == "oracle" && len(up) == 1 && up[0] == "BEGIN": // BEGIN; opens no block, but a transaction on a pinned connection
+		return noBody
 	case dialect == "cql" && up[0] == "BEGIN":
 		return cqlBatch
-	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE"):
+	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE" || up[0] == "WITH" && len(up) > 1 && (up[1] == "FUNCTION" || up[1] == "PROCEDURE")):
 		return batchBody
 	case up[0] != "CREATE" && up[0] != "ALTER":
 		return noBody

@@ -3,8 +3,10 @@ package dynamodb
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
@@ -192,6 +194,7 @@ func TestBuildRead(t *testing.T) {
 		{"disabled", db.FilterSet{Filters: []db.Filter{{Column: "pk", Op: "=", Value: "a"}}}, false, "", ""},
 		{"prefix on sort key is not N", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt("name", "Has prefix", "x")}}, true, "#n0 = :v0", "begins_with(#n1, :v1)"},
 		{"any with query skips keys", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", "(contains(#n1, :v1) OR contains(#n2, :v2) OR contains(#n3, :v3))"},
+		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", "(NOT contains(#n0, :v0) AND NOT contains(#n1, :v1) AND NOT contains(#n2, :v2) AND NOT contains(#n3, :v3))"},
 	} {
 		p, err := buildRead(m, c.fs, nil, nil)
 		if err != nil {
@@ -728,5 +731,35 @@ func TestFilterQuotingAndTypes(t *testing.T) {
 		if isLocalEndpoint(u) != want {
 			t.Errorf("isLocalEndpoint(%q) != %v", u, want)
 		}
+	}
+}
+
+func TestOpenReportsARefusedPortSoon(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	start := time.Now()
+	_, err = drv{}.Open(context.Background(), config.Connection{Driver: config.DynamoDB, Host: "127.0.0.1", Port: port, User: "a", Password: "b"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "refused") || time.Since(start) > 9*time.Second {
+		t.Errorf("after %s: %v", time.Since(start), err)
+	}
+}
+
+func TestStoredTypesPerAttribute(t *testing.T) {
+	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "a": "mixed", "b": "mixed"}, names: []string{"pk", "a", "b"}, indexOf: map[string][]string{}}
+	c := db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "pk", Val: "k"}}, Set: []db.KeyVal{{Col: "a", Val: "abc"}, {Col: "b", Val: "78"}}}
+	st, err := planOne(withTypes(m, c, map[string]string{"a": "N", "b": "S"}), c) // abc does not fit a's number: only a changes its type
+	if err != nil || typeName(st.Args[0].(types.AttributeValue)) != "S" || typeName(st.Args[1].(types.AttributeValue)) != "S" {
+		t.Errorf("%s %v", st.Shown(), err)
+	}
+	if err := guessRefused(m, c, errors.New("denied")); err == nil || !strings.Contains(err.Error(), "denied") {
+		t.Errorf("a mixed attribute of an unread item: %v", err)
+	}
+	m.attrs["a"], m.attrs["b"] = "S", "N"
+	if err := guessRefused(m, c, errors.New("denied")); err != nil {
+		t.Errorf("attributes of one type need no read: %v", err)
 	}
 }

@@ -86,3 +86,16 @@ func TestCrdbAdmin(t *testing.T) {
 		t.Errorf("btree is the default: %+v", ix)
 	}
 }
+
+func TestCrdbNotCarried(t *testing.T) {
+	plain := "CREATE TABLE public.t (\n\tid INT8 NOT NULL,\n\trowid INT8 NOT VISIBLE NOT NULL DEFAULT unique_rowid(),\n\tcrdb_internal_id_shard_16 INT8 NOT VISIBLE NOT NULL AS (1) VIRTUAL,\n" +
+		"\tCONSTRAINT f FOREIGN KEY (id) REFERENCES public.o(id) ON UPDATE CASCADE,\n\tINDEX x (id ASC) NOT VISIBLE\n) WITH (schema_locked = true);"
+	if got := crdbNotCarried(plain); got != nil {
+		t.Errorf("nothing is lost: %q", got)
+	}
+	odd := "CREATE TABLE public.t (\n\th INT8 NOT VISIBLE NULL,\n\tup TIMESTAMPTZ NULL ON UPDATE now(),\n\tco STRING COLLATE en NULL,\n\tFAMILY a (h),\n\tFAMILY b (up)\n) WITH (ttl = 'on', schema_locked = true);\nALTER TABLE public.t ENABLE ROW LEVEL SECURITY;\nALTER TABLE manydb.public.t CONFIGURE ZONE USING\n\tgc.ttlseconds = 600;\nALTER INDEX manydb.public.t@x CONFIGURE ZONE USING\n\tgc.ttlseconds = 700"
+	want := []string{"NOT VISIBLE of the column h", "ON UPDATE of the column up", "COLLATE of the column co", "the column families", "the setting ttl", "row-level security", "the zone configuration"}
+	if got := crdbNotCarried(odd); !slices.Equal(got, want) {
+		t.Errorf("got %q", got)
+	}
+}

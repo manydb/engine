@@ -23,7 +23,7 @@ func (t *queryTab) paramNamesAs(stmts []db.Stmt, format string) []string {
 	var names []string
 	seen := map[string]bool{}
 	for _, s := range stmts {
-		for _, n := range db.Params(s.Text, db.ParamFormat(format), t.ws.caps.Dialect) {
+		for _, n := range db.Params(s.Text, db.ParamFormat(format), t.lexer()) {
 			if !seen[n] {
 				seen[n] = true
 				names = append(names, n)
@@ -34,10 +34,10 @@ func (t *queryTab) paramNamesAs(stmts []db.Stmt, format string) []string {
 }
 
 func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string) []db.Stmt {
-	out := make([]db.Stmt, len(stmts))
+	out, lexer := make([]db.Stmt, len(stmts)), t.sess().Caps().BindLexer(stmts)
 	for i, s := range stmts {
 		typed := s.Text
-		s.Text = db.Bind(s.Text, db.ParamFormat(format), vals, t.ws.caps.Dialect)
+		s.Text = db.Bind(s.Text, db.ParamFormat(format), vals, lexer)
 		if s.Text != typed {
 			if t.unbound == nil {
 				t.unbound = map[string]string{}

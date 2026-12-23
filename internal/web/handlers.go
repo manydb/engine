@@ -407,7 +407,10 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 		return nil, bad("name is required")
 	}
 	switch what := r.PathValue("what"); what {
-	case "columns":
+	case "columns": // opening or reloading a table: another client may have changed it, so the server is asked again
+		ss.mu.Lock()
+		delete(ss.colCache, ref)
+		ss.mu.Unlock()
 		return ss.columns(ctx, ref)
 	case "indexes":
 		return sess.Indexes(ctx, ref)
@@ -453,6 +456,7 @@ type colJSON struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
 	PK   bool   `json:"pk,omitempty"`
+	Auto bool   `json:"auto,omitempty"` // the server gives a new row its value (db.ServerFills)
 }
 
 type resultJSON struct {
@@ -470,8 +474,8 @@ type resultJSON struct {
 }
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
-func toJSON(res *db.Result, meta []db.Column) resultJSON {
-	pk := map[string]bool{}
+func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
+	pk, filled := map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
 		if c.PK {
 			pk[c.Name] = true
@@ -483,7 +487,7 @@ func toJSON(res *db.Result, meta []db.Column) resultJSON {
 		DurationMs: res.Duration.Milliseconds(), Truncated: res.Truncated,
 	}
 	for i, c := range res.Columns {
-		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name]}
+		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name]}
 	}
 	for i, row := range res.Rows {
 		cells := make([]*string, len(row))
@@ -529,7 +533,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out := toJSON(res, cols)
+	out := toJSON(res, ss.o.Sess.Caps().Dialect, cols)
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
@@ -659,7 +663,8 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	if err := checkSyntax(dialect, req.Syntax, req.Text); err != nil {
 		return nil, 0, nil, run, err
 	}
-	stmts = db.Split(dialect, req.Text)
+	caps := ss.capsOf(cmp.Or(req.Pin, req.Tab))
+	stmts = db.Split(caps.Lexer(), req.Text)
 	if req.Current {
 		st, ok := db.StatementAt(stmts, req.Offset)
 		if !ok {
@@ -677,7 +682,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		if req.ParamFormat != "" {
 			pf = db.ParamFormat(req.ParamFormat)
 		}
-		names := paramNames(stmts, pf, dialect)
+		names := paramNames(stmts, pf, caps.Lexer())
 		var missing bool
 		for _, n := range names {
 			if _, ok := req.Vars[n]; !ok { // a nil map (no "vars") and {} both land here
@@ -687,8 +692,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		if missing {
 			return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: map[string]any{"params": names}}
 		}
+		lexer := caps.BindLexer(stmts)
 		for i := range stmts {
-			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, dialect)
+			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, lexer)
 		}
 	}
 	gated := make([]db.Statement, len(stmts))
@@ -696,10 +702,10 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	for i, st := range stmts {
 		gated[i], shown[i] = db.Statement{Text: st.Text}, st.Text
 	}
-	if err := ss.readOnlyViolation(gated); err != nil {
+	if err := ss.readOnlyViolationAs(caps.Lexer(), gated); err != nil {
 		return nil, 0, nil, run, err
 	}
-	g := ss.gate(gated)
+	g := ss.gateAs(caps.Lexer(), gated)
 	if err := ss.check(g, req.Confirmed, req.Password); err != nil {
 		if ae, ok := err.(*apiErr); ok {
 			ae.Extra["statements"] = shown
@@ -776,12 +782,15 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if run.pin != "" && db.MovesNames(dialect, st.Text) {
 		ss.moved(run.pin)
 	}
-	item.resultJSON = toJSON(res, nil)
+	if run.pin != "" && ss.otherNames(run.pin, sess) {
+		item.Stmt = db.NameWhatWasRead(st.Text, res, ss.o.Sess.Caps())
+	}
+	item.resultJSON = toJSON(res, "", nil)
 	if cur != nil {
-		item.Cursor = ss.keepCursor(run.tab, st.Text, cur, len(res.Rows))
+		item.Cursor = ss.keepCursor(run.tab, item.Stmt, cur, len(res.Rows))
 	}
 	if editable {
-		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), st.Text, res, &item.resultJSON)
+		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), item.Stmt, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
@@ -870,7 +879,7 @@ func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db
 	ss.mu.Lock()
 	p := &plan{stmts: stmts, src: resultID}
 	if c := ss.results[resultID]; c != nil {
-		p.tab = c.tab
+		p.tab, p.ref = c.tab, c.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
@@ -900,7 +909,10 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess, release, err := ss.saveOn(c.tab) // it may read the rows, which only the tab's transaction sees
+	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
+		return nil, bad("%v", err)
+	}
+	sess, release, err := ss.saveOn(c.tab, c.ref) // it may read the rows, which only the tab's transaction sees
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1021,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
 	stmts := p.stmts
 	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
-	sess, release, err := ss.saveOn(p.tab) // before the gate: with the transaction lost there is nothing to confirm
+	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
 	}

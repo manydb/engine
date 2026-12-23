@@ -49,16 +49,20 @@ END;
 
 var leftovers = []string{"things", "stuff", "copy1", "copy0", "COPY 2", "BOOKS", "AUTHORS", "NOKEY", `odd name`, "THINGS", "STUFF", "COPY1", "COPY0"}
 
+// testURL is the server under test.
+func testURL() string {
+	if url := os.Getenv("MANYDB_TEST_URL_ORACLE"); url != "" {
+		return url
+	}
+	return "oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1"
+}
+
 func open(t *testing.T, mutate func(*config.Connection)) db.Session {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
 	}
-	url := os.Getenv("MANYDB_TEST_URL_ORACLE")
-	if url == "" {
-		url = "oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1"
-	}
-	c, err := config.ParseURL(url)
+	c, err := config.ParseURL(testURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,15 +425,17 @@ func TestIntegrationReadOnlyAndErrors(t *testing.T) {
 			t.Errorf("read_only ran %q", w)
 		}
 	}
-	c, _ := config.ParseURL("oracle://manydb:wrong-password@127.0.0.1:51521/FREEPDB1")
+	c, _ := config.ParseURL(testURL())
+	c.Password = "wrong-password"
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil || strings.Contains(err.Error(), "wrong-password") {
 		t.Errorf("wrong password: %v", err)
 	}
-	c, _ = config.ParseURL("oracle://manydb:manydb@127.0.0.1:51521/NO_SUCH_SERVICE")
+	c, _ = config.ParseURL(testURL())
+	c.Database = "NO_SUCH_SERVICE"
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil {
 		t.Error("connected to a missing service")
 	}
-	c, _ = config.ParseURL("oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1")
+	c, _ = config.ParseURL(testURL())
 	c.Bootstrap = []string{"THIS IS NOT SQL"}
 	if _, err := (drv{}).Open(ctx, c, nil); err == nil || !strings.Contains(err.Error(), "bootstrap") {
 		t.Errorf("bad bootstrap: %v", err)

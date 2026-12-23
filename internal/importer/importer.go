@@ -53,6 +53,8 @@ type Options struct {
 	// Quote is the CSV quote character, default CSV.Quote, else '"'.
 	// shortcut: ASCII only, done by swapping it with '"' around encoding/csv; add a hand parser for more.
 	Quote rune
+	// Documents: the target is a document engine (db.DocumentJSON), so the objects of a JSON file may have different keys.
+	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
 }
@@ -117,7 +119,7 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	var cr *csv.Reader
 	back := func(f []string) {}
 	if q != '"' {
-		cr = csv.NewReader(transform.NewReader(br, swapQuote{byte(q)}))
+		cr = csv.NewReader(transform.NewReader(transform.NewReader(br, swapQuote{byte(q)}), &keepCRLF{}))
 		sw := strings.NewReplacer(`"`, string(q), string(q), `"`)
 		back = func(f []string) {
 			for i := range f {
@@ -125,7 +127,7 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 			}
 		}
 	} else {
-		cr = csv.NewReader(br)
+		cr = csv.NewReader(transform.NewReader(br, &keepCRLF{}))
 	}
 	cr.Comma = delim
 	cr.FieldsPerRecord = -1
@@ -203,6 +205,10 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 	return keys, vals, err
 }
 
+var errNoColumns = errors.New("no columns to import")
+
+var errCutJSON = errors.New("the JSON file ends before its closing ]: it is not complete")
+
 func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 	br := bufio.NewReader(r)
 	var first byte
@@ -228,6 +234,9 @@ func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 	}
 	nextObj := func() ([]string, []any, error) {
 		if array && !dec.More() {
+			if _, err := dec.Token(); err == io.EOF {
+				return nil, nil, errCutJSON
+			}
 			return nil, nil, io.EOF
 		}
 		return object(dec)
@@ -256,6 +265,108 @@ func openJSON(r io.Reader) ([]string, func() ([]any, error), error) {
 		}
 		return out, nil
 	}, nil
+}
+
+// openDocs reads a JSON file object by object, each with its own keys and its values as they are written (key order in a
+// nested document counts on MongoDB).
+func openDocs(r io.Reader) func() (keys []string, vals []json.RawMessage, err error) {
+	dec := json.NewDecoder(r)
+	started, array := false, false
+	return func() ([]string, []json.RawMessage, error) {
+		t, err := dec.Token()
+		if !started && err == nil && t == json.Delim('[') {
+			array = true
+			if !dec.More() {
+				return nil, nil, io.EOF
+			}
+			t, err = dec.Token()
+		}
+		started = true
+		if array && err == io.EOF {
+			return nil, nil, errCutJSON
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if array && t == json.Delim(']') {
+			return nil, nil, io.EOF
+		}
+		if t != json.Delim('{') {
+			return nil, nil, fmt.Errorf("expected a JSON object, got %v", t)
+		}
+		var keys []string
+		var vals []json.RawMessage
+		for dec.More() {
+			k, err := dec.Token()
+			if err != nil {
+				return nil, nil, err
+			}
+			var v json.RawMessage
+			if err := dec.Decode(&v); err != nil {
+				return nil, nil, err
+			}
+			keys, vals = append(keys, k.(string)), append(vals, v)
+		}
+		_, err = dec.Token()
+		return keys, vals, err
+	}
+}
+
+// docCell is cell for a value of a document file.
+func docCell(raw json.RawMessage, o Options) any {
+	if string(raw) == "null" {
+		return db.Null
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil && (o.NullAs != "" && s == o.NullAs || o.EmptyIsNull && s == "") {
+		return db.Null
+	}
+	return db.JSONValue(raw)
+}
+
+// previewDocs is the preview of a document file: the columns are the keys of the rows shown.
+func previewDocs(r io.Reader, o Options, n int) (cols []string, rows [][]string, err error) {
+	next := openDocs(r)
+	for len(rows) < n {
+		keys, vals, err := next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		row := make([]string, len(cols))
+		for i := range row {
+			row[i] = "NULL"
+		}
+		for i, k := range keys {
+			at := slices.Index(cols, k)
+			if at < 0 {
+				at = len(cols)
+				cols, row = append(cols, k), append(row, "")
+				for j := range rows {
+					rows[j] = append(rows[j], "NULL")
+				}
+			}
+			row[at] = "NULL"
+			if c := docCell(vals[i], o); !db.IsNull(c) {
+				var v any
+				dec := json.NewDecoder(bytes.NewReader(vals[i]))
+				dec.UseNumber()
+				if err := dec.Decode(&v); err != nil {
+					return nil, nil, err
+				}
+				if row[at] = string(vals[i]); !strings.ContainsAny(row[at][:1], "{[") {
+					row[at] = text(v)
+				}
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return nil, nil, errEmpty
+	}
+	return cols, rows, nil
 }
 
 func text(v any) string {
@@ -310,6 +421,9 @@ func PreviewContext(ctx context.Context, r io.Reader, o Options, n int) (cols []
 			return nil, nil, errNoStatements
 		}
 		return []string{"statement"}, rows, nil
+	}
+	if o.Documents && o.Source == "json" {
+		return previewDocs(r, o, n)
 	}
 	cols, next, err := open(r, o)
 	if err != nil {
@@ -455,6 +569,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	batch := o.Batch
 	if batch <= 0 {
 		batch = 500
+		if dialect == "partiql" { // a batch is one transaction, and DynamoDB takes at most 100 statements in it
+			batch = 100
+		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
 	inTx := false
@@ -562,6 +679,33 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
+	if o.CreateTable && dialect == "mongo" { // the first insert creates the collection
+		have, err := sess.Objects(ctx, "")
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(have, func(b db.Object) bool { return b.Name == o.Table.Name }) {
+			return fmt.Errorf("collection %q already exists: import into it, or give another name", o.Table.Name)
+		}
+		o.CreateTable = false
+	}
+	if o.CreateTable && dialect == "partiql" {
+		return errors.New("DynamoDB needs the key attributes and their types to create a table: create it first, then import into it")
+	}
+	if o.Source == "json" && db.DocumentJSON(dialect) {
+		err := importDocs(r, o, batch, func(changes []db.Change) error {
+			stmts, err := sess.Plan(changes)
+			if err != nil {
+				return err
+			}
+			return step(stmts, len(changes))
+		})
+		if err != nil && ctx.Err() != nil && !db.OutcomeUnknown(err) {
+			err = fmt.Errorf("%w (%d rows were processed before that and stay)", stopped{}, p.Rows)
+		}
+		return err
+	}
+
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -577,7 +721,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			target[i] = m
 		}
 		if target[i] != "" {
-			typ := "TEXT"
+			typ := textType(dialect)
 			if t := o.ColumnTypes[target[i]]; t != "" {
 				typ = t
 			} else if t := o.ColumnTypes[c]; t != "" {
@@ -587,7 +731,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 	}
 	if len(def) == 0 {
-		return fmt.Errorf("no columns to import")
+		return errNoColumns
 	}
 	if err := uniqueTargets(cols, target, def, dialect, o.CreateTable); err != nil {
 		return err
@@ -652,11 +796,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 	}
 	// the transaction opens before the CREATE, so a failure in the data takes the new table with it
-	begin := map[string]string{"postgres": "BEGIN", "mysql": "BEGIN", "sqlite": "BEGIN", "mssql": "BEGIN TRANSACTION"}[dialect]
+	begin := map[string]string{"postgres": "BEGIN", "mysql": "BEGIN", "sqlite": "BEGIN", "oracle": "BEGIN", "mssql": "BEGIN TRANSACTION"}[dialect]
 	if mysqlish {
 		begin = "BEGIN"
 	}
-	if begin != "" && sess.Caps().Transactions { // elsewhere (Oracle) Apply does not join an open transaction
+	if begin != "" && sess.Caps().Transactions {
 		if pn, ok := sess.(db.Pinner); ok {
 			pin, perr := pn.Pin(ctx)
 			if perr != nil {
@@ -666,7 +810,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				pin.Close()
 				return fmt.Errorf("begin: %w", berr)
 			}
-			ap, inTx = pin, true
+			ap, inTx, ctx = pin, true, db.OwnTx(ctx)
 			defer func() { // one transaction for the whole file: all rows or none
 				defer pin.Close()
 				if err != nil {
@@ -678,6 +822,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					if created && (o.Driver == config.MySQL || o.Driver == config.MariaDB) {
 						// MySQL commits CREATE TABLE implicitly, so the rollback does not take the table with it
 						err = fmt.Errorf("%w (rolled back; the new table stays, MySQL commits CREATE TABLE)", err)
+					} else if created && dialect == "oracle" {
+						err = fmt.Errorf("%w (rolled back; the new table stays, Oracle commits CREATE TABLE)", err)
 					} else {
 						err = fmt.Errorf("%w (rolled back, no rows were imported)", err)
 					}
@@ -775,6 +921,56 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 }
 
+// importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name
+// unless the mapping gives another or skips it.
+func importDocs(r io.Reader, o Options, batch int, send func([]db.Change) error) error {
+	var changes []db.Change
+	row, kept := 0, 0
+	next := openDocs(r)
+	for {
+		keys, vals, err := next()
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if len(changes) == batch || err == io.EOF && len(changes) > 0 {
+			if serr := send(changes); serr != nil {
+				return serr
+			}
+			changes = nil
+		}
+		if err == io.EOF {
+			switch {
+			case row == 0:
+				return errEmpty
+			case kept == 0:
+				return errNoColumns
+			}
+			return nil
+		}
+		row++
+		c := db.Change{Kind: db.Insert, ObjRef: o.Table}
+		seen := map[string]bool{}
+		for i, k := range keys {
+			if m, ok := o.Mapping[k]; ok {
+				k = m
+			}
+			if k == "" {
+				continue
+			}
+			if seen[k] {
+				return fmt.Errorf("row %d: two values for the column %q", row, k)
+			}
+			seen[k] = true
+			c.Set = append(c.Set, db.KeyVal{Col: k, Val: docCell(vals[i], o)})
+		}
+		if len(keys) > 0 && len(c.Set) == 0 { // every field skipped: not an empty document in its place
+			continue
+		}
+		kept++
+		changes = append(changes, c)
+	}
+}
+
 // column finds name in cols; the case may differ when only one column matches, as on MySQL.
 func column(cols []db.Column, name string) (db.Column, bool) {
 	at := -1
@@ -825,6 +1021,17 @@ func input(r io.Reader, o Options) (io.Reader, error) {
 		return nil, fmt.Errorf("this is not a text file, so not %s", strings.ToUpper(string(o.Source)))
 	}
 	return decode(br, o.Encoding)
+}
+
+// textType is the type of a created column: any text.
+func textType(dialect string) string {
+	switch dialect {
+	case "oracle":
+		return "VARCHAR2(4000)"
+	case "bigquery":
+		return "STRING"
+	}
+	return "TEXT"
 }
 
 // decode wraps r so the rest of the package sees UTF-8. A byte the chosen encoding cannot map would come out as
@@ -923,6 +1130,38 @@ func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text st
 			return nil
 		}
 	}
+}
+
+// keepCRLF doubles the \r of a \r\n inside quotes. encoding/csv takes one \r away from every line end, also inside a
+// quoted field, which turned the Windows line breaks of a value into Unix ones.
+type keepCRLF struct{ quoted bool }
+
+func (t *keepCRLF) Reset() { t.quoted = false }
+func (t *keepCRLF) Transform(dst, src []byte, atEOF bool) (nDst, nSrc int, err error) {
+	for ; nSrc < len(src); nSrc++ {
+		c := src[nSrc]
+		if c == '\r' && t.quoted {
+			if nSrc+1 == len(src) && !atEOF {
+				return nDst, nSrc, transform.ErrShortSrc
+			}
+			if nSrc+1 < len(src) && src[nSrc+1] == '\n' {
+				if nDst+2 > len(dst) {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				dst[nDst] = c
+				nDst++
+			}
+		}
+		if nDst == len(dst) {
+			return nDst, nSrc, transform.ErrShortDst
+		}
+		dst[nDst] = c
+		nDst++
+		if c == '"' { // a doubled quote inside a field toggles twice
+			t.quoted = !t.quoted
+		}
+	}
+	return nDst, nSrc, nil
 }
 
 // swapQuote exchanges '"' and q so encoding/csv, which only knows '"', can read a file quoted with q.

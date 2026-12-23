@@ -7,10 +7,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +87,9 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	}
 	fail := func(err error) (db.Session, error) { s.conn.Close(); return nil, err }
 	if err := s.conn.Ping(ctx); err != nil {
+		if strings.Contains(err.Error(), "unexpected packet [72]") { // the H of an HTTP answer
+			err = fmt.Errorf("port %d is ClickHouse's HTTP port: use the native protocol's, 9000 or 9440 with TLS (%w)", c.EffectivePort(), err)
+		}
 		return fail(fmt.Errorf("connect to clickhouse: %w", err))
 	}
 	for _, b := range once {
@@ -179,7 +184,8 @@ type session struct {
 	conn     chdriver.Conn
 	cur      string
 	colCache map[string][]string
-	rowCols  map[string][]string // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
+	rowCols  map[string][]rowCol          // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
+	states   map[string]map[string]string // per table: its columns that are read with an expression (readAs), filled by Columns
 }
 
 var dialect = db.ClickHouse
@@ -297,17 +303,22 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		}
 		out[i] = c
 	}
-	names := []string{}
+	names, states := []rowCol{}, map[string]string{}
 	for i, c := range out {
+		states[c.Name] = readAs(c.Name, c.Type)
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
-			names = append(names, c.Name)
+			names = append(names, rowCol{c.Name, c.Type})
 		}
 	}
 	cacheKey := s.dbOf(ref) + "." + ref.Name
 	s.mu.Lock()
 	if s.rowCols == nil {
-		s.rowCols = map[string][]string{}
+		s.rowCols = map[string][]rowCol{}
 	}
+	if s.states == nil {
+		s.states = map[string]map[string]string{}
+	}
+	s.states[cacheKey] = states
 	s.rowCols[cacheKey] = names
 	s.mu.Unlock()
 	return out, nil
@@ -334,7 +345,7 @@ func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef)
 	case db.ScriptCreate:
 		return s.DDL(ctx, ref)
 	case db.ScriptDrop:
-		return "DROP " + dropWord(ref) + " " + name + ";", nil
+		return "DROP " + s.kindWord(ref) + " " + name + ";", nil
 	case db.ScriptTruncate:
 		return "TRUNCATE TABLE " + name + ";", nil
 	case db.ScriptSelectTop:
@@ -399,13 +410,134 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	sql = s.finalize(q, sql)
 	start := time.Now()
-	res, err := s.query(ctx, sql, 0, args...)
+	res, err := s.query(ctx, s.pageOrder(ctx, q, sql), 0, args...)
+	var ex *ch.Exception
+	if errors.As(err, &ex) && (ex.Code == codeUnknownIdentifier || ex.Code == codeReadonly) { // an old server, or a user who may not change settings
+		res, err = s.query(ctx, sql, 0, args...)
+	}
 	if err != nil {
 		return nil, err
 	}
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// finalize puts readAs into the select list: one column that the client cannot decode made the whole table unreadable.
+func (s *session) finalize(q db.RowQuery, sql string) string {
+	s.mu.RLock()
+	states, names := s.states[s.dbOf(q.ObjRef)+"."+q.Name], q.Columns
+	if len(names) == 0 {
+		for _, c := range s.rowCols[s.dbOf(q.ObjRef)+"."+q.Name] {
+			names = append(names, c.name)
+		}
+	}
+	s.mu.RUnlock()
+	was, list, found := make([]string, len(names)), make([]string, len(names)), false
+	for i, n := range names {
+		was[i] = dialect.Quote(n)
+		list[i] = was[i]
+		if states[n] != "" {
+			list[i], found = states[n]+" AS "+was[i], true
+		}
+	}
+	if !found {
+		return sql
+	}
+	old := "SELECT *"
+	if len(q.Columns) > 0 {
+		old = "SELECT " + strings.Join(was, ", ")
+	}
+	return "SELECT " + strings.Join(list, ", ") + strings.TrimPrefix(sql, old)
+}
+
+const (
+	codeUnknownIdentifier = 47
+	codeReadonly          = 164
+)
+
+// pageOrder gives the pages of a MergeTree table one order. ClickHouse reads its parts in parallel, so without it the
+// pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted column.
+//
+// The order is that of the sorting key: the server reads the parts in it and stops at the end of the page, and its
+// merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so there the
+// place of the row on disk decides between equal ones. A table without a sorting key is read with one thread, which
+// goes through the parts one after another; an account that may not change settings gets no fixed order there.
+func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) string {
+	if q.Limit <= 0 {
+		return sql
+	}
+	rows, err := s.rows(ctx, "SELECT sorting_key FROM system.tables WHERE database = ? AND name = ? AND engine LIKE '%MergeTree'", s.dbOf(q.ObjRef), q.Name)
+	if err != nil || len(rows) != 1 {
+		return sql
+	}
+	key := str(rows[0][0])
+	tail := dialect.PageTail(q.Limit, q.Offset, true)
+	switch {
+	case len(q.Sort) > 0 || len(q.Key) > 0:
+		order := ", _part, _part_offset"
+		if rest, ok := restOfKey(key, q.Sort); ok && len(q.Key) == 0 {
+			order = rest
+		}
+		return strings.TrimSuffix(sql, tail) + order + tail
+	case key != "":
+		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail
+	}
+	return sql + " SETTINGS max_threads = 1"
+}
+
+// restOfKey is what has to follow a sort by the first columns of the sorting key, all in one direction, to make it a
+// sort by the whole key; ok is false for any other sort.
+func restOfKey(key string, sort []db.Sort) (rest string, ok bool) {
+	parts := splitKey(key)
+	if len(sort) > len(parts) {
+		return "", false
+	}
+	for i, x := range sort {
+		if parts[i] != x.Column && parts[i] != dialect.Quote(x.Column) || x.Desc != sort[0].Desc {
+			return "", false
+		}
+	}
+	for _, p := range parts[len(sort):] {
+		if strings.HasSuffix(p, " DESC") { // servers from 24.10 on: a key of two directions
+			return "", false
+		}
+		if rest += ", " + p; sort[0].Desc {
+			rest += " DESC"
+		}
+	}
+	return rest, true
+}
+
+// splitKey cuts a sorting key at its outer commas: g, toDate(ts), `a,b`.
+func splitKey(key string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case '`', '\'', '"':
+			for q := key[i]; i+1 < len(key) && key[i+1] != q; i++ {
+				if key[i+1] == '\\' {
+					i++
+				}
+			}
+			i++
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(key[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if last := strings.TrimSpace(key[start:]); last != "" {
+		out = append(out, last)
+	}
+	return out
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
@@ -499,6 +631,12 @@ var useRe = regexp.MustCompile("(?is)^" + chWS + "use" + chWS1 + "(?:`([^`]+)`|\
 const chWS = `(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*`
 const chWS1 = `(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)+`
 
+// rowsRe matches the statements that are not reads and still answer rows: what CHECK TABLE found, what KILL stopped.
+var rowsRe = regexp.MustCompile("(?i)^" + chWS + `(check|kill|backup|restore)\b`)
+
+// outfileRe finds SELECT ... INTO OUTFILE 'name'. The server ignores the clause and answers the rows.
+var outfileRe = regexp.MustCompile(`(?is)^` + chWS + `(select|with|from)\b.*\binto` + chWS1 + `outfile` + chWS + `'`)
+
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
@@ -508,11 +646,19 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
 	var res *db.Result
-	if db.IsReadOnly("clickhouse", stmt) {
-		var err error
-		if res, err = s.query(ctx, stmt, limit); err != nil {
+	read := db.IsReadOnly("clickhouse", stmt)
+	if read || rowsRe.MatchString(stmt) {
+		err := s.checkReadable(ctx, stmt)
+		if err != nil {
 			return nil, err
 		}
+		if res, err = s.query(ctx, stmt, limit); !read && errors.Is(err, io.EOF) { // KILL that found nothing ends without a header
+			res = &db.Result{Message: "Nothing to stop"}
+		} else if err != nil {
+			return nil, err
+		}
+	} else if outfileRe.MatchString(stmt) {
+		return nil, errors.New("INTO OUTFILE is a feature of clickhouse-client, nothing was written: run the query without it and export the result")
 	} else {
 		n, err := s.run(ctx, stmt)
 		if err != nil {
@@ -522,6 +668,8 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		if n > 0 {
 			res.Message = fmt.Sprintf("%d rows affected", n)
 		}
+	}
+	if !read {
 		s.invalidate()
 		s.forgetRowCols()
 	}
@@ -540,12 +688,35 @@ func (s *session) invalidate() {
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
+	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
+		if st.Check == nil {
+			continue
+		}
+		rows, err := s.rows(ctx, st.Check.Text, st.Check.Args...)
+		if err != nil {
+			return fmt.Errorf("%s: %w", st.Shown(), err)
+		}
+		if rows[0][0] == uint64(0) {
+			return fmt.Errorf("nothing was sent: %w: %s", db.ErrRowGone, st.Shown())
+		}
+	}
 	for _, st := range stmts {
 		if !rowMutation.MatchString(st.Text) { // DDL may change the columns Plan matches rows on
 			s.forgetRowCols()
 		}
-		if _, err := s.run(ctx, st.Text, st.Args...); err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), stopped(ctx, err))
+		var before []mutation
+		var berr error
+		if st.Check != nil {
+			before, berr = s.mutations(ctx, st.Check.Ref)
+		}
+		_, err := s.run(ctx, st.Text, st.Args...)
+		if err != nil && st.Check != nil {
+			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		} else if err != nil {
+			err = stopped(ctx, err)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", st.Shown(), err)
 		}
 	}
 	return nil
@@ -559,6 +730,64 @@ func stopped(ctx context.Context, err error) error {
 	}
 	return db.Unconfirmed(fmt.Errorf("%w (a mutation goes on in the background, see system.mutations; KILL MUTATION ends it)", err))
 }
+
+type mutation struct {
+	id     string
+	done   bool
+	failed string // the last error, while it is not done
+}
+
+func (s *session) mutations(ctx context.Context, ref db.ObjRef) ([]mutation, error) {
+	rows, err := s.rows(ctx, "SELECT mutation_id, toBool(is_done), latest_fail_reason FROM system.mutations WHERE database = ? AND table = ?", s.dbOf(ref), ref.Name)
+	out := make([]mutation, len(rows))
+	for i, r := range rows {
+		out[i] = mutation{str(r[0]), r[1] == true, str(r[2])}
+	}
+	return out, err
+}
+
+// afterFailedEdit says what became of an edit that came back with err. A mutation is a job of the server's: it goes on
+// when nobody waits for it any more, and one that failed is tried again for ever, fails every later change of the
+// table with it, and would still be applied once the cause is gone. So that one is killed.
+func (s *session) afterFailedEdit(ctx context.Context, err error, ref db.ObjRef, before []mutation, known bool) error {
+	var ex *ch.Exception
+	gaveUp := ctx.Err() != nil
+	if !gaveUp && (!errors.As(err, &ex) || ex.Code != codeUnfinished) {
+		return err // refused: there is no mutation
+	}
+	qctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	now, qerr := s.mutations(qctx, ref)
+	var ours []mutation
+	for _, m := range now {
+		if !slices.ContainsFunc(before, func(b mutation) bool { return b.id == m.id }) && (gaveUp || strings.Contains(ex.Message, m.id)) {
+			ours = append(ours, m)
+		}
+	}
+	if !known || qerr != nil || len(ours) != 1 { // none, or another client's of the same moment
+		if gaveUp {
+			return db.Unconfirmed(fmt.Errorf("%w (nobody waits for the change any more, and it is not known whether the server has it: reload the table before you repeat it)", err))
+		}
+		return fmt.Errorf("%w (the failed change may still be waiting on the server, where it blocks every later one: look in system.mutations and end it with KILL MUTATION)", err)
+	}
+	m := ours[0]
+	switch {
+	case gaveUp && m.done:
+		return nil
+	case gaveUp && m.failed == "":
+		return db.Unconfirmed(fmt.Errorf("%w (manydb stopped waiting, but the server is still working on the change and will apply it: reload the table in a while; KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id))
+	}
+	if gaveUp {
+		err = fmt.Errorf("%w: %s", err, m.failed)
+	}
+	if _, kerr := s.rows(qctx, "KILL MUTATION WHERE database = ? AND table = ? AND mutation_id = ? SYNC", s.dbOf(ref), ref.Name, m.id); kerr != nil {
+		return fmt.Errorf("%w (the failed change is still waiting on the server, where it blocks every later one: KILL MUTATION WHERE mutation_id = '%s' ends it)", err, m.id)
+	}
+	return fmt.Errorf("%w (manydb ended the failed mutation: nothing of it is left on the server)", err)
+}
+
+// codeUnfinished is UNFINISHED: a mutation that was waited for failed.
+const codeUnfinished = 341
 
 // rowMutation matches the statements Plan generates for row edits: they leave the columns as they were.
 var rowMutation = regexp.MustCompile(`(?is)^\s*(insert\s|alter\s+table\s+\S+\s+(update|delete)\b)`)
@@ -576,24 +805,34 @@ const noteMatchAll = "  -- matches the row on every column value: the ClickHouse
 // many rows can share), so an UPDATE or DELETE is only addressed to one row when it matches on every
 // column; an edit keyed on less is refused instead of silently changing every row that shares the key.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
-	out, err := db.PlanSQL(dialect, changes)
-	if err != nil {
-		return nil, err
-	}
+	typed := make([]db.Change, len(changes))
 	for i, c := range changes {
-		if c.Kind == db.Insert {
-			continue
-		}
+		typed[i] = c
 		cols, err := s.matchCols(c.ObjRef)
 		if err != nil {
 			return nil, err
+		}
+		types := map[string]string{}
+		for _, col := range cols {
+			types[col.name] = col.typ
+		}
+		typed[i].Set = make([]db.KeyVal, len(c.Set))
+		for j, kv := range c.Set {
+			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
+		}
+		if c.Kind == db.Insert {
+			continue
+		}
+		typed[i].Key = make([]db.KeyVal, len(c.Key))
+		for j, kv := range c.Key {
+			typed[i].Key[j] = db.KeyVal{Col: kv.Col, Val: keyValue(kv.Col, types[kv.Col], kv.Val)}
 		}
 		have := map[string]bool{}
 		for _, k := range c.Key {
 			have[k.Col] = true
 		}
-		for _, n := range cols {
-			if !have[n] {
+		for _, col := range cols {
+			if n := col.name; !have[n] {
 				verb := "update"
 				if c.Kind == db.Delete {
 					verb = "delete from"
@@ -601,13 +840,23 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, fmt.Errorf("cannot %s %s: the ClickHouse sorting key is not unique, so the row can only be addressed by all of its column values, and %q is not among them (show every column)", verb, c.Name, n)
 			}
 		}
+	}
+	out, err := db.PlanSQL(dialect, typed)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range typed {
+		if c.Kind == db.Insert {
+			continue
+		}
 		out[i].Display = out[i].Shown() + noteMatchAll
+		out[i].Check = db.CheckOf(dialect, c)
 	}
 	return out, nil
 }
 
 // matchCols are the columns of ref that a row match must cover.
-func (s *session) matchCols(ref db.ObjRef) ([]string, error) {
+func (s *session) matchCols(ref db.ObjRef) ([]rowCol, error) {
 	key := s.dbOf(ref) + "." + ref.Name
 	s.mu.RLock()
 	cols, ok := s.rowCols[key]
@@ -644,7 +893,9 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 }
 
 func (s *session) Kill(ctx context.Context, id string) error {
-	if _, err := s.rows(ctx, "KILL QUERY WHERE query_id = ? SYNC", id); err != nil {
+	if _, err := s.rows(ctx, "KILL QUERY WHERE query_id = ? SYNC", id); errors.Is(err, io.EOF) {
+		return errors.New("kill query: it has already ended")
+	} else if err != nil {
 		return fmt.Errorf("kill query: %w", err)
 	}
 	return nil

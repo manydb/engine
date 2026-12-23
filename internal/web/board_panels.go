@@ -28,7 +28,7 @@ func (s *Server) boardOptions(ss *session, r *http.Request) (any, error) {
 	if !ok || p.Kind != "dropdown" {
 		return nil, bad("no dropdown panel %q in %q", r.URL.Query().Get("panel"), b.Name)
 	}
-	if len(p.Options) == 0 && strings.TrimSpace(p.Query) != "" && !db.IsReadOnly(ss.o.Sess.Caps().Dialect, p.Query) {
+	if len(p.Options) == 0 && strings.TrimSpace(p.Query) != "" && !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), p.Query) {
 		return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 	}
 	ctx, cancel := ss.ctx(r)
@@ -70,7 +70,7 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		return nil, bad("unknown export format %q", format)
 	}
 	sess := ss.o.Sess
-	if !db.IsReadOnly(sess.Caps().Dialect, p.Query) {
+	if !db.IsReadOnly(sess.Caps().Lexer(), p.Query) {
 		return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 	}
 	if err := ss.jobSlot(); err != nil {
@@ -79,7 +79,7 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 	if err := ss.reserve(0); err != nil {
 		return nil, err
 	}
-	o := export.Options{Format: export.Format(format), CSV: s.o.Cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Dialect, NoHeader: !s.o.Cfg.Export.Header}
+	o := export.Options{Format: export.Format(format), CSV: s.o.Cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Lexer(), NoHeader: !s.o.Cfg.Export.Header}
 	f, err := os.CreateTemp("", "manydb-export-*")
 	if err != nil {
 		return nil, err
@@ -134,7 +134,7 @@ func toPanelOut(pr board.PanelResult) panelOut {
 		p.Error = pr.Err.Error()
 	}
 	if pr.Result != nil && pr.Panel.Kind == "table" {
-		rj := toJSON(pr.Result, nil)
+		rj := toJSON(pr.Result, "", nil)
 		p.Result = &rj
 	}
 	return p
@@ -169,7 +169,7 @@ func (s *Server) boardPanel(ss *session, r *http.Request) (any, error) {
 		if !panelRuns(p) {
 			return nil, bad("panel %q is a %s panel: the UI acts on it", p.Title, p.Kind)
 		}
-		if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, p.Query) {
+		if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), p.Query) {
 			return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 		}
 		ctx, cancel := ss.ctx(r)

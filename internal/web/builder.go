@@ -86,7 +86,7 @@ func (s *Server) builderSQL(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
-	sql, warnings, err := querybuild.SQL(ss.o.Sess.Caps().Dialect, req.Query, querybuild.TypesOf(req.Query, ss.builderInfo(ctx, false, req.Query.Tables)))
+	sql, warnings, err := querybuild.SQL(ss.o.Sess.Caps().Lexer(), req.Query, querybuild.TypesOf(req.Query, ss.builderInfo(ctx, false, req.Query.Tables)))
 	if err != nil {
 		return map[string]any{"sql": "", "warnings": []string{}, "error": err.Error()}, nil
 	}

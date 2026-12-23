@@ -18,6 +18,12 @@ func StatementRangeAt(dialect, text string, offset int) (start, end int, ok bool
 // function or subquery in the select list or FROM. WHERE, ORDER BY and LIMIT may be anything.
 // The caller still has to check the primary key columns are in the select list.
 func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
+	schema, table, _, _, ok = editableSelect(stmt, dialect)
+	return
+}
+
+// editableSelect also says where the table's name is written: stmt[at:to].
+func editableSelect(stmt, dialect string) (schema, table string, at, to int, ok bool) {
 	toks, good := lexSelect(stmt, dialect)
 	if !good || len(toks) == 0 || !strings.EqualFold(toks[0].s, "select") || toks[0].quoted {
 		return
@@ -80,7 +86,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 		if i >= len(ref) || !ref[i].ident() {
 			return
 		}
-		parts = append(parts, ref[i].s)
+		parts = append(parts, serverName(ref[i], dialect))
 		i++
 		if i+1 < len(ref) && !ref[i].quoted && ref[i].s == "." {
 			i++
@@ -91,6 +97,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 	if len(parts) > 2 {
 		return
 	}
+	first, last := ref[0].at, ref[i-1].end
 	if i < len(ref) && !ref[i].quoted && strings.EqualFold(ref[i].s, "as") {
 		i++
 	}
@@ -104,9 +111,71 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 		return
 	}
 	if len(parts) == 2 {
-		return parts[0], parts[1], true
+		return parts[0], parts[1], first, last, true
 	}
-	return "", parts[0], true
+	return "", parts[0], first, last, true
+}
+
+// NameWhatWasRead writes the schema of the table the server says it read (Result.From) into a SELECT that names the table without one.
+// The statement then means that table on every connection: an edit, a refresh and Load more need no search path.
+func NameWhatWasRead(stmt string, res *Result, caps Capabilities) string {
+	if res == nil || res.From == nil || res.From.Schema == "" {
+		return stmt
+	}
+	schema, table, at, to, ok := editableSelect(stmt, caps.NameDialect())
+	d, known := DialectFor(caps.Dialect)
+	if !ok || !known || schema != "" || table != res.From.Name {
+		return stmt
+	}
+	return stmt[:at] + d.QualifiedName(*res.From) + stmt[to:]
+}
+
+// serverName is the name the server looks up: an unquoted one is folded, so select * from users reads USERS on Oracle,
+// even when a table "users" exists too.
+func serverName(t sqlTok, dialect string) string {
+	switch {
+	case t.quoted:
+	case dialect == "oracle" || dialect == "snowflake": // every letter, as Oracle does with ü, ß and ı too
+		return strings.ToUpper(t.s)
+	case dialect == "cockroach":
+		return strings.ToLower(t.s)
+	case dialect == "postgres": // A to Z only: Ünder stays Ünder
+		return strings.Map(func(r rune) rune {
+			if r >= 'A' && r <= 'Z' {
+				return r + 'a' - 'A'
+			}
+			return r
+		}, t.s)
+	}
+	return t.s
+}
+
+// NameDialect is the dialect EditableSelect needs for a connection: CockroachDB speaks PostgreSQL's, but folds names
+// differently.
+func (c Capabilities) NameDialect() string {
+	if c.Explain == "cockroach" {
+		return c.Explain
+	}
+	return c.Dialect
+}
+
+// FindTable is the table of objs that a name from EditableSelect stands for; schema "" matches any. Where the server
+// does not tell upper from lower case, a name written in another case is found too, as long as only one table fits.
+func FindTable(objs []Object, schema, name, dialect string) (ref ObjRef, ok bool) {
+	fits := 0
+	for _, o := range objs {
+		if o.Kind != KindTable {
+			continue
+		}
+		if o.Name == name && (schema == "" || o.Schema == schema) {
+			return o.ObjRef, true
+		}
+		if strings.EqualFold(o.Name, name) && (schema == "" || strings.EqualFold(o.Schema, schema)) {
+			ref = o.ObjRef
+			fits++
+		}
+	}
+	return ref, fits == 1 && isOneOf(dialect, "mysql", "mariadb", "sqlite", "duckdb", "mssql")
 }
 
 func isOneOf(s string, words ...string) bool {
@@ -122,6 +191,8 @@ type sqlTok struct {
 	s      string
 	quoted bool // a quoted identifier (s is unquoted) or a string literal
 	str    bool
+
+	at, end int // where it is written
 }
 
 func (t sqlTok) ident() bool {
@@ -176,25 +247,53 @@ func lexSelect(s, dialect string) (toks []sqlTok, ok bool) { return lexQuery(s, 
 
 // lexQuery is lexSelect that can also read [name] as a quoted identifier (SQL Server).
 func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
-	dqString := dialect == "mysql" || dialect == "mariadb"
+	dialect, lex := cutLexer(dialect)
+	if dialect == "mariadb" {
+		dialect = "mysql"
+	}
+	r, my := rulesFor(dialect), dialect == "mysql"
+	dqString := my && !strings.Contains(lex, LexAnsi)
+	execComment := 0 // inside /*! ... */, which MySQL runs
 	i, n := 0, len(s)
 	for i < n {
-		c := s[i]
+		c, at, had := s[i], i, len(toks)
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
-		case c == '-' && i+1 < n && s[i+1] == '-':
-			for i < n && s[i] != '\n' {
+		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash:
+			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
 				i++
 			}
-		case c == '/' && i+1 < n && s[i+1] == '*':
-			j := strings.Index(s[i+2:], "*/")
-			if j < 0 {
-				return nil, false
+		case my && (strings.HasPrefix(s[i:], "/*!") || strings.HasPrefix(s[i:], "/*M!")):
+			execComment++
+			for i += 3; i < n && (s[i] == '!' || s[i] >= '0' && s[i] <= '9'); i++ {
 			}
-			i += j + 4
+		case execComment > 0 && strings.HasPrefix(s[i:], "*/"):
+			execComment--
+			i += 2
+		case c == '/' && i+1 < n && s[i+1] == '*':
+			depth := 1
+			for i += 2; depth > 0; i++ {
+				switch {
+				case i+1 >= n:
+					return nil, false
+				case s[i] == '*' && s[i+1] == '/':
+					depth--
+					i++
+				case (r.pg || r.nested) && s[i] == '/' && s[i+1] == '*':
+					depth++
+					i++
+				}
+			}
+		case r.qquote && c == '\'' && i > 0 && (s[i-1] == 'q' || s[i-1] == 'Q') && qQuoteEnd(s, i) > 0:
+			i = qQuoteEnd(s, i)
+			toks = append(toks, sqlTok{quoted: true, str: true})
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(s[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(s, i)
+			toks = append(toks, sqlTok{quoted: true, str: true})
 		case c == '\'' || c == '"' || c == '`':
-			j := skipQuoted(s, i, false)
+			backslash := r.backslash && (c != '`' || !my) || r.pg && c == '\'' && i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') && (i < 2 || !isWord(s[i-2]))
+			j := skipQuoted(s, i, escapes(lex, c, backslash))
 			if j > n || j <= i+1 || s[j-1] != c {
 				return nil, false
 			}
@@ -222,6 +321,14 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 				return nil, false
 			}
 			return toks, true
+		case r.dollar && dollarTag(s, i) != "":
+			tag := dollarTag(s, i)
+			j := strings.Index(s[i+len(tag):], tag)
+			if j < 0 {
+				return nil, false
+			}
+			toks = append(toks, sqlTok{s: s[i+len(tag) : i+len(tag)+j], quoted: true, str: true})
+			i += j + 2*len(tag)
 		case isWord(c) || c > 127 || c == '$':
 			j := i
 			for j < n && (isWord(s[j]) || s[j] > 127 || s[j] == '$') {
@@ -232,6 +339,9 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 		default:
 			toks = append(toks, sqlTok{s: string(c)})
 			i++
+		}
+		if len(toks) > had {
+			toks[had].at, toks[had].end = at, i
 		}
 	}
 	return toks, true

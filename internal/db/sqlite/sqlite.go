@@ -41,6 +41,7 @@ var engine = &sqlbase.Engine{
 	Triggers:    triggers,
 	ForeignKeys: foreignKeys,
 	DDL:         ddl,
+	Admin:       admin,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
 	Plan:        plan,
@@ -147,8 +148,17 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if !memory {
 		name = filepath.Base(path)
 	}
-	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, Arg: arg, CountsRows: countsRows, Dialect: "sqlite",
+	return sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, Arg: arg, Affects: affects, CountsRows: countsRows, Dialect: "sqlite",
 		Savepoint: &sqlbase.Savepoint{Set: "SAVEPOINT manydb_batch", Release: "RELEASE manydb_batch", Rollback: "ROLLBACK TO manydb_batch; RELEASE manydb_batch"}}), "SQLite "+version, name, ""), nil
+}
+
+// affects: after CREATE, DROP, BEGIN and the like SQLite still answers the row count of the last INSERT, UPDATE or DELETE.
+func affects(stmt string) bool {
+	switch sqlbase.FirstWord(stmt) {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return true
+	}
+	return false
 }
 
 // normalize: the driver parses DATE / DATETIME / TIMESTAMP columns into time.Time; a DATE goes back to its text,
@@ -201,6 +211,17 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	if err != nil {
 		return nil, err
 	}
+	// INTEGER PRIMARY KEY is the rowid, but not with DESC or WITHOUT ROWID: those have an index for the key
+	keyIndex, err := s.Q(ctx, "SELECT 1 FROM pragma_index_list(?) WHERE origin = 'pk'", ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
+	}
+	keys := 0
+	for _, r := range res.Rows {
+		if sqlbase.Int(r[4]) > 0 {
+			keys++
+		}
+	}
 	auto := autoincRe.MatchString(tableSQL(ctx, s, ref.Name))
 	var out []db.Column
 	for _, r := range res.Rows {
@@ -214,6 +235,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		}
 		if c.PK {
 			c.Nullable = false
+			c.RowID = keys == 1 && len(keyIndex.Rows) == 0 && strings.EqualFold(c.Type, "INTEGER")
 		}
 		switch {
 		case hidden == 2:

@@ -168,6 +168,9 @@ func (s *session) openSession(ctx context.Context, keyspace string) (*gocql.Sess
 		cl.SslOpts = &gocql.SslOptions{Config: tc}
 	}
 	ses, err := cl.CreateSession()
+	if errors.Is(err, gocql.ErrNoConnectionsStarted) && keyspace != "" { // all the driver says when USE fails on every connection
+		return nil, fmt.Errorf("connect to %s:%d: cannot open keyspace %q: does it exist? (names are case-sensitive): %w", c.Host, cl.Port, keyspace, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s:%d: %w", c.Host, cl.Port, err)
 	}

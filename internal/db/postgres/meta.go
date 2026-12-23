@@ -95,6 +95,8 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			switch {
 			case gen == "s":
 				c.Extra = "GENERATED ALWAYS AS (" + def + ") STORED"
+			case gen == "v": // CockroachDB, PostgreSQL 18
+				c.Extra = "GENERATED ALWAYS AS (" + def + ") VIRTUAL"
 			case ident == "a":
 				c.Extra = "GENERATED ALWAYS AS IDENTITY"
 			case ident == "d":
@@ -417,6 +419,9 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 		return "", fmt.Errorf("constraint definitions: %w", err)
 	}
 	for _, c := range cons {
+		if s.crdb && strings.HasPrefix(c, "CONSTRAINT check_crdb_internal_") { // it comes with its hash-sharded index
+			continue
+		}
 		parts = append(parts, "  "+c)
 	}
 	ddl := "CREATE " + x.kind + " " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)" + x.inherits

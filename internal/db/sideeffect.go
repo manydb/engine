@@ -5,13 +5,17 @@ import (
 	"strings"
 )
 
+// outlivesTx are PostgreSQL's own functions that a read-only transaction runs and its ROLLBACK does not undo: a
+// replication slot made this way keeps the server's WAL until its disk is full, and reading a logical slot consumes it.
+const outlivesTx = `pg_(?:create|copy|drop|sync)_\w*replication_slots?|pg_replication_slot_advance|pg_logical_slot_get_\w+|pg_replication_origin_\w+|pg_stat_reset\w*|pg_import_system_collations`
+
 // sideEffectRe matches functions that change state or reach outside the database even inside a statement the
 // keyword classifier calls read-only. A trailing identifier tail (dblink_exec, lo_put, ...) is part of the match,
 // and a call needs the "(" so a column that happens to be named copy is fine. The query_to_xml and cursor_to_xml
 // families run the SQL text they are given, which string concatenation can hide from this filter, so they are refused outright.
 // CockroachDB's crdb_internal functions include ones that reset statistics, request bundles or force errors; the
 // postgres dialect covers it, and no PostgreSQL function lives in a schema of that name.
-var sideEffectRe = regexp.MustCompile(`(?i)\b(set_config|pg_notify|pg_promote|pg_logical_emit_message|pg_file_\w+|dblink\w*|lo_\w+|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_switch_wal|pg_create_restore_point|pg_reload_conf|pg_rotate_logfile|pg_advisory_\w+|query_to_xml\w*|cursor_to_xml\w*|setval|nextval|copy|crdb_internal\s*\.\s*\w+)\s*\(`)
+var sideEffectRe = regexp.MustCompile(`(?i)\b(set_config|pg_notify|pg_promote|pg_logical_emit_message|pg_file_\w+|dblink\w*|lo_\w+|lowrite|` + outlivesTx + `|pg_backup_\w+|pg_start_backup|pg_stop_backup|pg_wal_replay_(?:pause|resume)|pg_log_backend_memory_contexts|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_stat_file|pg_ls_\w+|pg_switch_wal|pg_create_restore_point|pg_reload_conf|pg_rotate_logfile|pg_(?:try_)?advisory_\w+|query_to_xml\w*|cursor_to_xml\w*|setval|nextval|copy|crdb_internal\s*\.\s*\w+)\s*\(`)
 
 // sideEffectByDialect adds each dialect's own file, network and lock primitives. LOAD_FILE and INTO OUTFILE pass
 // START TRANSACTION READ ONLY; ClickHouse table functions read files and URLs.
@@ -51,7 +55,8 @@ func SideEffect(dialect, stmt string) string {
 	if m := sideEffectRe.FindStringSubmatch(c); m != nil {
 		return strings.ToLower(m[1])
 	}
-	if re := sideEffectByDialect[dialect]; re != nil {
+	base, _ := cutLexer(dialect)
+	if re := sideEffectByDialect[base]; re != nil {
 		if m := re.FindStringSubmatch(c); m != nil {
 			return strings.ToLower(strings.Join(strings.Fields(m[1]), " "))
 		}
@@ -66,26 +71,28 @@ func stripLiterals(dialect, sql string) string {
 
 func strip(dialect, sql string, name func(ident string) string) string {
 	var b strings.Builder
+	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
+	r := rulesFor(dialect)
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '#' && my:
-			for i < len(sql) && sql[i] != '\n' {
+		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash: // MySQL reads 5--3 as 5 - -3
+			for i < len(sql) && sql[i] != '\n' && !(r.cr && sql[i] == '\r') {
 				i++
 			}
 			b.WriteByte(' ')
-		case my && strings.HasPrefix(sql[i:], "/*!"):
+		case my && (strings.HasPrefix(sql[i:], "/*!") || strings.HasPrefix(sql[i:], "/*M!")):
 			// /*!50000 SELECT ... */ runs on MySQL: keep the body, drop only the marker and its version digits (NEW-2)
 			i += 3
-			for i < len(sql) && sql[i] >= '0' && sql[i] <= '9' {
+			for i < len(sql) && (sql[i] == '!' || sql[i] >= '0' && sql[i] <= '9') {
 				i++
 			}
 			b.WriteByte(' ')
 		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
 			depth := 0
 			for i < len(sql) {
-				if strings.HasPrefix(sql[i:], "/*") {
+				if strings.HasPrefix(sql[i:], "/*") && (depth == 0 || r.pg || r.nested) {
 					depth++
 					i += 2
 				} else if strings.HasPrefix(sql[i:], "*/") {
@@ -99,9 +106,16 @@ func strip(dialect, sql string, name func(ident string) string) string {
 				}
 			}
 			b.WriteByte(' ')
+		case r.qquote && c == '\'' && i > 0 && (sql[i-1] == 'q' || sql[i-1] == 'Q') && qQuoteEnd(sql, i) > 0:
+			i = qQuoteEnd(sql, i)
+			b.WriteString("''")
+		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(sql[i:], strings.Repeat(string(c), 3)):
+			i = tripleEnd(sql, i)
+			b.WriteString("''")
 		case c == '\'':
-			// backslash escapes: MySQL always, Postgres only in E'...'
-			esc := my || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
+			// backslash escapes: PostgreSQL only in E'...'
+			esc := r.backslash || (i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i < 2 || !identByte(sql[i-2])))
+			esc = escapes(lex, c, esc)
 			i++
 			for i < len(sql) {
 				if esc && sql[i] == '\\' {
@@ -133,8 +147,13 @@ func strip(dialect, sql string, name func(ident string) string) string {
 			b.WriteByte(c)
 			i++
 		case c == '"' || c == '`':
+			esc := escapes(lex, c, r.backslash && (c != '`' || !my))
 			j := i + 1
 			for j < len(sql) {
+				if esc && sql[j] == '\\' {
+					j += 2
+					continue
+				}
 				if sql[j] == c {
 					if j+1 < len(sql) && sql[j+1] == c {
 						j += 2
@@ -151,6 +170,10 @@ func strip(dialect, sql string, name func(ident string) string) string {
 			b.WriteString(name(strings.ReplaceAll(sql[i+1:min(j, len(sql))], string(c)+string(c), string(c))))
 			b.WriteByte(' ')
 			i = j + 1
+		case c == '[' && r.bracket:
+			j := bracketEnd(sql, i, r.nested)
+			b.WriteString(" " + name(strings.TrimSuffix(sql[i+1:j], "]")) + " ")
+			i = j
 		default:
 			b.WriteByte(c)
 			i++
@@ -164,10 +187,10 @@ func identByte(c byte) bool {
 }
 
 // escapesRe are the functions that still change something inside a read-only transaction: dblink runs its SQL on a
-// connection of its own, the file functions write on the server, sys_exec runs a program, and set_config can turn the
-// read-only setting of the connection off.
+// connection of its own, the file functions write on the server, outlivesTx is not undone, sys_exec runs a program,
+// and set_config can turn the read-only setting of the connection off.
 var escapesRe = map[string]*regexp.Regexp{
-	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config)\s*\(`),
+	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config|` + outlivesTx + `)\s*\(`),
 	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(`),
 	"mssql":    regexp.MustCompile(`(?i)\b(openquery|openrowset)\s*\(`),
 	"athena":   regexp.MustCompile(`(?i)\b(system\s*\.\s*query)\s*\(`), // sends its text to the database behind a federated catalog
@@ -176,7 +199,8 @@ var escapesRe = map[string]*regexp.Regexp{
 // EscapesReadOnly returns the function in stmt that a read_only connection must refuse by name, because the server's
 // read-only mode does not stop it ("" = none).
 func EscapesReadOnly(dialect, stmt string) string {
-	if dialect == "mariadb" {
+	lexer := dialect
+	if dialect, _ = cutLexer(lexer); dialect == "mariadb" {
 		dialect = "mysql"
 	}
 	re := escapesRe[dialect]
@@ -186,7 +210,7 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	if m := re.FindStringSubmatch(stripLiterals(dialect, stmt)); m != nil {
+	if m := re.FindStringSubmatch(stripLiterals(lexer, stmt)); m != nil {
 		return strings.ToLower(m[1])
 	}
 	return ""

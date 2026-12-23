@@ -163,8 +163,8 @@ func (s *Server) importOpts(dialect string, req importReq) (importer.Options, er
 	o.Encoding, o.OnConflict, o.ColumnTypes = req.Encoding, req.OnConflict, req.ColumnTypes
 	o.NullAs, o.EmptyIsNull, o.KeepFormulaQuote = req.NullAs, req.EmptyIsNull, req.KeepFormulaQuote
 	for col, typ := range req.ColumnTypes {
-		if err := checkType(dialect, col, typ); err != nil {
-			return importer.Options{}, err
+		if err := db.CheckType(dialect, typ); err != nil {
+			return importer.Options{}, bad("invalid type %q for column %q: %v", typ, col, err)
 		}
 	}
 	switch req.OnConflict {
@@ -191,6 +191,7 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	o.Documents = db.DocumentJSON(ss.o.Sess.Caps().Dialect)
 	cols, rows, err := importer.PreviewContext(r.Context(), in, o, 100) // IO-7: a closed request stops the read
 	if err != nil {
 		return nil, bad("%v", err)

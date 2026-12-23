@@ -36,6 +36,9 @@ func (w *Workspace) exportAction() tea.Cmd {
 	case isTable: // any view of a table tab: the table is known (the page is the data grid's)
 		r := t.ref
 		ref, name, filters, cols, page = &r, r.Name, t.applied(), t.visibleCols(), gridResult(t.grid)
+		if !t.grid.HasPending() && len(t.docs) == len(page.Rows) { // whole documents, as the other exports write them
+			page.Docs = t.docs
+		}
 	case q != nil && q.curResult() != nil && q.curResult().raw != nil:
 		name, res = "result", q.curResult().raw
 	}
@@ -67,7 +70,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		if v["hidden"] == "true" { // hidden in the grid is not "left out of the file" unless the user says so
 			ecols = nil
 		}
-		return export.Options{Format: f, CSV: csv, Columns: ecols, Gzip: v["gzip"] == "true" && !export.Binary(f), Table: name, Dialect: w.caps.Dialect,
+		return export.Options{Format: f, CSV: csv, Columns: ecols, Gzip: v["gzip"] == "true" && !export.Binary(f), Table: name, Dialect: w.caps.Lexer(),
 			NoHeader: f == "csv" && v["header"] == "false", NullAs: nullAs,
 			Structure: v["structure"] == "true" && f == "sql", Drop: v["drop"] == "true" && f == "sql"}
 	}
@@ -257,7 +260,7 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 	}
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
 		fm := export.Format(v["format"])
-		o := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Table: name, Dialect: w.caps.Dialect,
+		o := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Table: name, Dialect: w.caps.Lexer(),
 			NoHeader: fm == "csv" && v["header"] == "false"}
 		path := w.expandPath(strings.TrimSpace(v["path"]), name)
 		return w.a.ifFree(func() tea.Cmd { return w.runExport(path, o, nil, db.FilterSet{}, res) }, path)

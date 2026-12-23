@@ -2,7 +2,6 @@ package sqlbase
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 )
 
@@ -23,9 +22,12 @@ type batchTx interface {
 }
 
 type savepoint struct {
-	*sql.Conn
+	Queryer
 	sp *Savepoint
 }
+
+// standard are the savepoints of the SQL standard, which a transaction held for the user (HoldTx) takes.
+var standard = &Savepoint{Set: "SAVEPOINT manydb_batch", Rollback: "ROLLBACK TO SAVEPOINT manydb_batch"}
 
 func (s savepoint) Commit() error {
 	if s.sp.Release == "" {
@@ -47,6 +49,12 @@ func (s savepoint) Rollback() error {
 func (b *SQLBackend) begin(ctx context.Context) (batchTx, error) {
 	if !b.pinned {
 		return b.DB.BeginTx(ctx, nil)
+	}
+	if b.tx != nil {
+		if _, err := b.tx.ExecContext(ctx, standard.Set); err != nil {
+			return nil, err
+		}
+		return savepoint{b.tx, standard}, nil
 	}
 	sp := b.Opts.Savepoint
 	if sp == nil {

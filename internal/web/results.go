@@ -19,30 +19,31 @@ type tableInfo struct {
 // table page, so /plan works on it with the same resultId and row numbers.
 func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt string, res *db.Result, out *resultJSON) {
 	sess := ss.o.Sess
-	if !res.HasRows || ss.conn.ReadOnly || sess.Caps().NoEdit || run != sess && ss.otherNames(tab, run) {
+	if !res.HasRows || ss.conn.ReadOnly || sess.Caps().NoEdit {
 		return
 	}
-	schema, name, ok := db.EditableSelect(stmt, sess.Caps().Dialect)
+	schema, name, ok := db.EditableSelect(stmt, sess.Caps().NameDialect())
 	if !ok {
 		return
+	}
+	if schema == "" && run != sess && ss.otherNames(tab, run) {
+		return // which table it read is not known here
 	}
 	if schema == "" {
 		schema = sess.CurrentSchema()
 	}
-	ref := db.ObjRef{Schema: schema, Name: name, Kind: db.KindTable}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	isTable := false
-	if objs, err := sess.Objects(ctx, schema); err == nil {
-		for _, o := range objs {
-			if o.Name == name && o.Kind == db.KindTable {
-				isTable = true
-			}
-		}
-	}
-	if !isTable {
+	objs, err := sess.Objects(ctx, schema)
+	if err != nil {
 		return
 	}
+	found, ok := db.FindTable(objs, "", name, sess.Caps().Dialect) // objs is of that schema
+	if !ok {
+		return
+	}
+	name = found.Name
+	ref := db.ObjRef{Schema: schema, Name: name, Kind: db.KindTable}
 	cols, err := ss.columns(ctx, ref)
 	if err != nil {
 		return
@@ -63,7 +64,7 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt
 	if len(pk) == 0 {
 		return
 	}
-	*out = toJSON(res, cols)
+	*out = toJSON(res, sess.Caps().Dialect, cols)
 	out.Editable = true
 	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt, tab: tab})
 	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk}

@@ -94,6 +94,9 @@ func cellLabel(v any) string {
 	case []byte:
 		return string(x)
 	case time.Time:
+		if x.Location() == dayOnly {
+			return FormatValue(x)
+		}
 		return x.Format(time.RFC3339)
 	}
 	return fmt.Sprint(v)

@@ -46,6 +46,9 @@ func (b *builder) val(v any) {
 			b.arg("")
 		}
 	case Expr:
+		if now := b.d.NowExpr; now != "" && !strings.EqualFold(now, "NOW()") && strings.EqualFold(string(x), "NOW()") { // Set value > NOW() on an engine that spells it differently
+			x = Expr(now)
+		}
 		b.raw(string(x))
 	default:
 		b.arg(v)
@@ -64,12 +67,24 @@ func (b *builder) where(key []KeyVal) {
 		if i > 0 {
 			b.raw(" AND ")
 		}
+		if m, ok := k.Val.(Match); ok {
+			b.raw(m.Pre)
+			if m.Val != nil {
+				b.arg(m.Val)
+			}
+			b.raw(m.Post)
+			continue
+		}
 		b.raw(b.d.Quote(k.Col))
 		if IsNull(k.Val) {
 			b.raw(" IS NULL")
 			continue
 		}
 		b.raw(" = ")
+		if e, ok := k.Val.(Expr); ok { // a literal the driver wrote itself
+			b.raw(string(e))
+			continue
+		}
 		b.arg(k.Val)
 	}
 }
@@ -80,6 +95,14 @@ type RowCheck struct {
 	Text   string
 	Args   []any
 	Delete bool
+}
+
+// CheckOf is the check of the row that a planned update or delete is keyed on.
+func CheckOf(d Dialect, c Change) *RowCheck {
+	k := &builder{d: d}
+	k.raw("SELECT COUNT(*) FROM " + d.QualifiedName(c.ObjRef))
+	k.where(c.Key)
+	return &RowCheck{Ref: c.ObjRef, Text: k.text.String(), Args: k.args, Delete: c.Kind == Delete}
 }
 
 // ErrRowGone answers a save whose row is not there any more.
@@ -99,6 +122,14 @@ func CheckAfter(stmts []Statement, i int, affected int64) *RowCheck {
 		}
 	}
 	return ck
+}
+
+// Match is a key value whose whole condition a driver writes itself, for a type that col = value does not find.
+// Val, when set, is bound between Pre and Post.
+type Match struct {
+	Pre  string
+	Val  any
+	Post string
 }
 
 func planOne(d Dialect, c Change) (st Statement, err error) {
@@ -187,10 +218,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 	}
 	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String()}
 	if c.Kind != Insert && !d.Mutate {
-		k := &builder{d: d}
-		k.raw("SELECT COUNT(*) FROM " + tbl)
-		k.where(c.Key)
-		st.Check = &RowCheck{Ref: c.ObjRef, Text: k.text.String(), Args: k.args, Delete: c.Kind == Delete}
+		st.Check = CheckOf(d, c)
 	}
 	return st, nil
 }

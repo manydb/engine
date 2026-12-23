@@ -19,6 +19,14 @@ type TxReporter interface {
 	InTx() bool
 }
 
+type ownTx struct{}
+
+// OwnTx marks the statements of a transaction that manydb opened for itself and takes back when one of them fails: a
+// driver may give its connection up to end one. A transaction of the user's is only ended by the user.
+func OwnTx(ctx context.Context) context.Context { return context.WithValue(ctx, ownTx{}, true) }
+
+func IsOwnTx(ctx context.Context) bool { return ctx.Value(ownTx{}) != nil }
+
 // TxVerb tells what a statement does to the transaction: +1 starts one (BEGIN, START TRANSACTION), -1 ends it
 // (COMMIT, ROLLBACK, END, ABORT; not ROLLBACK TO a savepoint), 0 anything else. A PL/SQL or T-SQL BEGIN … END
 // block is not a transaction start: BEGIN must stand alone or be followed by TRANSACTION / WORK / TRAN / ISOLATION.
@@ -51,6 +59,9 @@ func TxVerb(dialect, stmt string) int {
 			return 1
 		}
 	case "COMMIT", "END", "ABORT":
+		if w[0] != "COMMIT" && (dialect == "mssql" || dialect == "oracle") { // the end of a block
+			return 0
+		}
 		if next == "" || next == ";" || next == "TRANSACTION" || next == "WORK" || next == "TRAN" || next == "AND" {
 			return -1
 		}
@@ -61,6 +72,19 @@ func TxVerb(dialect, stmt string) int {
 			}
 		}
 		return -1
+	}
+	return 0
+}
+
+// LoneTxVerb is TxVerb for a statement that is the verb and nothing else, 0 for any other: a T-SQL batch or a block may
+// begin with BEGIN TRANSACTION and go on, and COMMIT or ROLLBACK may name what they end.
+func LoneTxVerb(dialect, stmt string) int {
+	w := upper(scan(dialect, stmt))
+	for len(w) > 0 && w[len(w)-1] == ";" {
+		w = w[:len(w)-1]
+	}
+	if len(w) == 1 || len(w) == 2 && (w[1] == "TRANSACTION" || w[1] == "TRAN" || w[1] == "WORK") {
+		return TxVerb(dialect, stmt)
 	}
 	return 0
 }
@@ -155,6 +179,12 @@ var ErrOtherNames = errors.New("this tab's connection changed what table names m
 // SameNames is whether pin, a connection taken from sess, looks names up in the same database and schema.
 func SameNames(pin, sess Session) bool {
 	return pin.CurrentDatabase() == sess.CurrentDatabase() && pin.CurrentSchema() == sess.CurrentSchema()
+}
+
+// SameTable is whether ref means the same table on pin as on sess, whatever names mean there: it carries its schema, and both are on
+// one database. A temporary table never hides a name that has its schema.
+func SameTable(ref ObjRef, pin, sess Session) bool {
+	return ref.Schema != "" && pin.CurrentDatabase() == sess.CurrentDatabase()
 }
 
 // OneConnection reports a batch that has to run on one connection: it opens a transaction, or a later statement may

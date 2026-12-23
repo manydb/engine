@@ -1025,6 +1025,20 @@ func (s *sidebar) title(th Theme, maxW int, focused bool) string {
 	return th.TabActive.Render(" "+items[s.tab]+" ") + th.Dim.Render(digits) // narrowest: the other digits as plain text
 }
 
+// tabAt is the sidebar tab drawn at cell x of the title (-1 for none). Every form of the title shows each tab's digit.
+func (s *sidebar) tabAt(x, maxW int) int {
+	title := stripANSI(s.title(s.w.a.th, maxW, true))
+	if x < 0 || x >= len(title) {
+		return -1
+	}
+	for i := min(x+1, len(title)-1); i >= 0; i-- { // the blank before a digit belongs to it, too
+		if t := strings.IndexByte("123", title[i]); t >= 0 {
+			return t
+		}
+	}
+	return -1
+}
+
 func (s *sidebar) hint(th Theme) string {
 	switch s.tab {
 	case 1:

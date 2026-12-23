@@ -60,7 +60,7 @@ func crdbReferenced(body []db.Statement) []string {
 // crdbIndexDetails is indexDetails for CockroachDB's definition text: it writes ASC, shows the hidden column of a hash-sharded
 // index among the columns, and gives no text at all for an index that is still being made.
 func crdbIndexDetails(ix *db.Index, isCol []bool, def string) {
-	if len(ix.Columns) == len(isCol) && len(isCol) > 1 && crdbShard.MatchString(ix.Columns[0]) {
+	if len(ix.Columns) == len(isCol) && len(isCol) > 1 && crdbShard(ix.Columns[0]) {
 		ix.Columns, isCol = ix.Columns[1:], isCol[1:]
 	}
 	indexDetails(ix, isCol, strings.TrimSuffix(def, " WHERE ("+ix.Condition+")"))
@@ -68,5 +68,3 @@ func crdbIndexDetails(ix *db.Index, isCol []bool, def string) {
 		ix.Columns[i] = strings.TrimSuffix(c, " ASC")
 	}
 }
-
-var crdbShard = regexp.MustCompile(`^crdb_internal_.*_shard_\d+$`)

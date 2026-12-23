@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -169,7 +170,7 @@ func (t *tableTab) buildStructure(m structureLoadedMsg) {
 		}
 		rows = append(rows, []any{int64(i + 1), c.Name, c.Type, yesNo(c.Nullable), def, yesNo(c.PK), c.Extra, fk})
 	}
-	sg := &Grid{Editable: !t.readOnlyKind()}
+	sg := &Grid{Editable: !t.noDesign()}
 	scols := []gridCol{{Name: "#"}, {Name: "column_name"}, {Name: "data_type"}, {Name: "is_nullable"}, {Name: "column_default"}, {Name: "primary_key"}, {Name: "extra"}}
 	if t.ws.caps.ForeignKeys { // scFK is the last column; engines without foreign keys do not show it
 		scols = append(scols, gridCol{Name: "foreign_key"})
@@ -188,7 +189,7 @@ func (t *tableTab) buildStructure(m structureLoadedMsg) {
 	}
 	t.structGrid = sg
 
-	ig := &Grid{Editable: !t.readOnlyKind() && t.ws.caps.Indexes}
+	ig := &Grid{Editable: !t.noDesign() && t.ws.caps.Indexes}
 	var irows [][]any
 	var metas []colMeta
 	for _, ix := range m.idxs {
@@ -215,8 +216,15 @@ func (t *tableTab) hasCol(name string) bool {
 	return slices.ContainsFunc(t.loaded.cols, func(c db.Column) bool { return c.Name == name })
 }
 
-// readOnlyKind: views and materialized views have no editable structure, and some engines have none at all.
-func (t *tableTab) readOnlyKind() bool { return t.ref.Kind != db.KindTable || t.ws.caps.NoDesign }
+// noEdits: the rows of views cannot be edited, nor those of some engines, and nothing can on a read_only connection.
+func (t *tableTab) noEdits() bool {
+	return t.ref.Kind != db.KindTable || t.ws.caps.NoEdit || t.ws.conn.ReadOnly
+}
+
+// noDesign is noEdits for the structure.
+func (t *tableTab) noDesign() bool {
+	return t.ref.Kind != db.KindTable || t.ws.caps.NoDesign || t.ws.conn.ReadOnly
+}
 
 func (t *tableTab) structPending() bool {
 	return (t.structGrid != nil && t.structGrid.HasPending()) || (t.idxGrid != nil && t.idxGrid.HasPending()) || t.structReordered()
@@ -840,6 +848,9 @@ func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 func (ws *Workspace) newTableDialog() tea.Cmd {
 	if ws.caps.NoDesign {
 		return ws.cannot("design tables")
+	}
+	if ws.conn.ReadOnly {
+		return ws.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
 	if ws.caps.Editor != "sql" {
 		return ws.a.say("%s has no table designer; use the editor to create keys/collections", ws.conn.Driver)

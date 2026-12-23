@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"unicode"
 )
 
 func (s *Server) datatypes(ss *session, r *http.Request) (any, error) {
@@ -116,53 +115,36 @@ func (ss *session) liveTableDef(ctx context.Context, old, nw *db.TableDef) *db.T
 	return d
 }
 
-// checkType accepts one SQL type as the engine writes it: enum('a','b'), decimal(10,2) unsigned, "My Type"[],
-// geometry(Point,4326), varchar(80) COLLATE x. The server says whether it exists; see sqlFragment for what is refused.
-func checkType(dialect, column, t string) error {
-	t = strings.TrimSpace(t)
-	if r := []rune(t); len(r) == 0 || len(t) > 1<<16 || !unicode.IsLetter(r[0]) && r[0] != '_' && r[0] != '"' && r[0] != '`' && r[0] != '[' {
-		return bad("invalid data type %q for column %q", t, column)
-	}
-	return sqlFragment(dialect, "the data type of "+column, t)
-}
-
 // fkActions are the referential actions a foreign key may name; the planners write them into the DDL as they are.
 var fkActions = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "CASCADE": true, "SET NULL": true, "SET DEFAULT": true}
 
-// sqlFragment is a client-written piece of SQL the planners embed raw (a type, a default, an index expression or
-// condition): it may be any expression, but not end the statement, hide the rest of it, or leave its own place, which
+// sqlFragment is a client-written piece of SQL the planners embed raw (a default, an index expression or condition): it may be
+// any expression, but not end the statement, hide the rest of it, or leave its own place (DEFAULT 0, DROP COLUMN b), which
 // would slip something past the preview's reader and the safe-mode gate under the ALTER/CREATE it classifies.
 func sqlFragment(dialect, what, s string) error {
+	if err := db.CheckFragment(dialect, s); err != nil {
+		return bad("%s %q: %v", what, s, err)
+	}
 	dl, _ := db.DialectFor(dialect)
 	depth := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '\'' || c == '"' || c == '`': // what is quoted is data or a name; a doubled quote reads as two of them in a row
-			j := i + 1
-			for ; j < len(s) && s[j] != c; j++ {
-				if s[j] == '\\' && c != '`' && (dl.BackslashEscapes || c == '\'' && i > 0 && (s[i-1] == 'E' || s[i-1] == 'e')) {
-					j++
+			for i++; i < len(s) && s[i] != c; i++ {
+				if s[i] == '\\' && c != '`' && dl.BackslashEscapes {
+					i++
 				}
 			}
-			if j >= len(s) {
-				return bad("%s %q has an open quote", what, s)
-			}
-			i = j
-		case c == ';' || strings.HasPrefix(s[i:], "--") || strings.HasPrefix(s[i:], "/*") || c == '#' && dialect == "mysql":
-			return bad("%s %q may not contain ; -- or /*", what, s)
+		case strings.HasPrefix(s[i:], "--") || strings.HasPrefix(s[i:], "/*") || c == '#' && dialect == "mysql":
+			return bad("%s %q may not contain a comment", what, s)
 		case c == '(' || c == '[':
 			depth++
 		case c == ')' || c == ']':
-			if depth--; depth < 0 {
-				return bad("%s %q closes a bracket it did not open", what, s)
-			}
-		case c == ',' && depth == 0:
+			depth--
+		case c == ',' && depth <= 0:
 			return bad("%s %q may not contain a comma outside brackets", what, s)
 		}
-	}
-	if depth > 0 {
-		return bad("%s %q has an open bracket", what, s)
 	}
 	return nil
 }
@@ -182,8 +164,8 @@ func checkTableDef(dialect string, d, live *db.TableDef) error {
 	for _, c := range d.Columns {
 		o, known := was[c.OrigName]
 		if !known || c.Type != o.Type {
-			if err := checkType(dialect, c.Name, c.Type); err != nil {
-				return err
+			if err := db.CheckType(dialect, strings.TrimSpace(c.Type)); err != nil {
+				return bad("invalid data type %q for column %q: %v", c.Type, c.Name, err)
 			}
 		}
 		for _, f := range [][3]string{{"default", c.Default, o.Default}, {"extra", c.Extra, o.Extra}} {

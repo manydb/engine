@@ -30,6 +30,10 @@ func editableTable(stmt, dialect string) (schema, table string, ok bool) {
 	if schema, table, ok = db.EditableSelect(stmt, dialect); ok {
 		return
 	}
+	switch dialect {
+	case "postgres", "cockroach", "oracle", "snowflake": // singleTable does not know which names the server folds
+		return "", "", false
+	}
 	return singleTable(stmt)
 }
 
@@ -59,28 +63,25 @@ type resultColsMsg struct {
 // makeEditable looks up the table behind result idx and, when its key is in the result, unlocks editing.
 func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	rv := t.res[idx]
-	if t.otherNames() {
-		return nil
-	}
-	schema, table, ok := editableTable(rv.stmt, t.ws.caps.Dialect)
+	schema, table, ok := editableTable(rv.stmt, t.ws.caps.NameDialect())
 	if !ok || !rv.hasRows || t.ws.caps.Editor != "sql" || t.ws.caps.NoEdit {
 		return nil
 	}
-	var ref *db.ObjRef
+	if schema == "" && rv.otherNames {
+		return nil // which table it read is not known here
+	}
 	if schema == "" { // an unqualified name resolves against the session's schema, not whatever the sidebar shows
 		schema = t.ws.sess.CurrentSchema()
 	}
-	for _, o := range t.ws.sb.objs {
-		if o.Kind == db.KindTable && strings.EqualFold(o.Name, table) && (schema == "" || strings.EqualFold(o.Schema, schema)) {
-			r := o.ObjRef
-			ref = &r
-			break
-		}
+	ref, ok := db.FindTable(t.ws.sb.objs, schema, table, t.ws.caps.Dialect)
+	if !ok && rv.otherNames && rv.raw.From != nil { // the sidebar lists the schema it shows, not every one
+		ref = *rv.raw.From
+		ok = ref.Schema == schema && ref.Name == table
 	}
-	if ref == nil {
+	if !ok {
 		return nil
 	}
-	batch, r, caps := t.batch, *ref, t.ws.caps
+	batch, r, caps := t.batch, ref, t.ws.caps
 	if cols, ok := t.ws.meta[r]; ok {
 		return func() tea.Msg {
 			return wsMsg{ws: t.ws.id, tab: t.id, gen: t.ws.gen, msg: resultColsMsg{batch: batch, idx: idx, ref: r, cols: cols}}
@@ -110,13 +111,15 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 		}
 	}
 	have := map[string]bool{}
+	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
+		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
 		}
 	}
-	if nPK > 0 && len(have) == nPK { // the whole key is in the result
+	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
 		rv.ref, rv.grid.Editable = &ref, true
 	}
@@ -179,10 +182,17 @@ func (t *queryTab) Statements() ([]db.Statement, error) {
 	if rv == nil {
 		return nil, nil
 	}
-	if t.otherNames() && rv.grid.HasPending() {
+	if t.otherNames() && rv.grid.HasPending() && !db.SameTable(*rv.ref, t.pin, t.ws.sess) {
 		return nil, db.ErrOtherNames
 	}
-	return t.sess().Plan(rv.grid.Changes(*rv.ref))
+	if err := rv.grid.BadCell(); err != nil {
+		return nil, err
+	}
+	ch := rv.grid.Changes(*rv.ref)
+	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
+		return nil, err
+	}
+	return t.sess().Plan(ch)
 }
 
 func (t *queryTab) Commit() tea.Cmd {
@@ -217,6 +227,13 @@ func (t *queryTab) Commit() tea.Cmd {
 		t.focusResults = true
 		return tea.Batch(t.next(), t.ws.a.say("committed %d statement(s)", len(stmts)))
 	})
+}
+
+func (t *queryTab) Pending() int {
+	if rv := t.editableResult(); rv != nil {
+		return rv.grid.PendingRows()
+	}
+	return 0
 }
 
 func (t *queryTab) Discard() {

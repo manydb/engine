@@ -4,9 +4,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,8 +28,12 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	if w.caps.NoEdit {
 		return w.cannot("import rows")
 	}
+	if w.conn.ReadOnly {
+		return w.a.fail(errors.New(db.ReadOnlyRefusal))
+	}
 	csv := func(v map[string]string) bool { return v["source"] == "csv" }
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }
+	docs := db.DocumentJSON(w.caps.Dialect)
 	f := newForm("Import data", []formField{
 		{Key: "path", Label: "File", Kind: fText},
 		{Key: "source", Label: "Format", Kind: fChoice, Options: importer.Sources, Value: "csv"},
@@ -37,7 +43,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		{Key: "nullas", Label: "NULL as", Kind: fText, Hint: "cell text that becomes NULL (empty: the [csv] null_as setting)", Show: notSQL},
 		{Key: "emptynull", Label: "Empty is NULL", Kind: fBool, Value: "false", Show: notSQL},
 		{Key: "keepquote", Label: "Keep formula apostrophe", Kind: fBool, Value: "false", Show: notSQL},
-		{Key: "create", Label: "Create the table", Kind: fBool, Show: notSQL},
+		{Key: "create", Label: "Create the table", Kind: fBool, Show: func(v map[string]string) bool { return notSQL(v) && !docs }}, // MongoDB creates a collection by itself, DynamoDB needs a key first
 		{Key: "table", Label: "Table", Kind: fText, Value: ref.Name, Show: notSQL},
 	}, nil)
 	for _, fl := range f.fields { // the last answers come back (a failed or finished import must not cost the typing)
@@ -49,8 +55,8 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		}
 	}
 	opts := func(v map[string]string) importer.Options {
-		o := importer.Options{Source: importer.Source(v["source"]), CSV: w.a.d.Cfg.CSV, Header: v["header"] == "true", CreateTable: v["create"] == "true", Encoding: v["encoding"], Driver: w.conn.Driver,
-			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true"}
+		o := importer.Options{Source: importer.Source(v["source"]), CSV: w.a.d.Cfg.CSV, Header: v["header"] == "true", CreateTable: v["create"] == "true" && !docs, Encoding: v["encoding"], Driver: w.conn.Driver,
+			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true", Documents: docs}
 		if d := v["delim"]; d != "" {
 			o.CSV.Delimiter = d
 		}
@@ -142,7 +148,8 @@ func columnNames(cols []db.Column) []string {
 	return out
 }
 
-// mapColumns shows the preview and one choice per file column: a table column, or skip.
+// mapColumns shows the preview and one choice per file column: a table column, or skip. On a document engine a field the
+// table does not show is a new field, kept under its own name unless the user says otherwise.
 func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []string, rows [][]string, tableCols []string) tea.Cmd {
 	const skip = "(skip)"
 	fields := []formField{{Kind: fHeading, Value: fmt.Sprintf("Preview (%d rows read)", len(rows))}}
@@ -155,16 +162,21 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 	fields = append(fields, formField{Kind: fHeading, Value: "Column mapping: file column → " + o.Table.Name})
 	var alone []string // file columns without a table column of that name
 	for i, c := range fileCols {
-		def := skip
+		def, options := skip, append([]string{skip}, tableCols...)
 		for _, tc := range tableCols {
-			if strings.EqualFold(tc, c) {
+			if strings.EqualFold(tc, c) && !o.Documents {
 				def = tc
+			}
+		}
+		if o.Documents { // names are case-sensitive there
+			if def = c; !slices.Contains(tableCols, c) {
+				options = append(options, c)
 			}
 		}
 		if def == skip {
 			alone = append(alone, c)
 		}
-		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: append([]string{skip}, tableCols...), Value: def})
+		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: options, Value: def})
 	}
 	if len(alone) > 0 {
 		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(alone, ", "), 76)})
@@ -186,15 +198,19 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 	f.submit = "Enter: import"
 	f.validate = func(v map[string]string) error { // two file columns into one table column would fail mid-import
 		from := map[string]string{}
+		fold := strings.ToLower
+		if o.Documents {
+			fold = strings.Clone
+		}
 		for i, c := range fileCols {
 			t := v[fmt.Sprint(i)]
 			if t == skip || t == "" {
 				continue
 			}
-			if prev, dup := from[strings.ToLower(t)]; dup {
+			if prev, dup := from[fold(t)]; dup {
 				return fmt.Errorf("file columns %q and %q both map to %q", prev, c, t)
 			}
-			from[strings.ToLower(t)] = c
+			from[fold(t)] = c
 		}
 		if len(from) == 0 {
 			return fmt.Errorf("every file column is skipped: pick a table column for at least one")
@@ -223,7 +239,7 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 			})
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
-			if o.CreateTable || o.Source == "sql" {
+			if o.CreateTable || o.Documents || o.Source == "sql" { // on a document engine a new collection, or new fields
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
 			}

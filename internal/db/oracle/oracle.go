@@ -5,9 +5,12 @@ package oracle
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +50,9 @@ var engine = &sqlbase.Engine{
 	DDL:         ddl,
 	Estimate:    estimate,
 	Admin:       admin,
+	Plan:        plan,
+	ReadAs:      readAs,
+	Warnings:    compileErrors,
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
@@ -114,12 +120,6 @@ func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
 	return []string{"ALTER TABLE " + tbl + " MODIFY (" + t + ")"}, nil
 }
 
-type dialer struct{ f db.DialFunc }
-
-func (d dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return d.f(ctx, network, addr)
-}
-
 // nls makes dates and timestamps read and written as ISO text, whatever the server's territory.
 var nls = []string{
 	"ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
@@ -162,19 +162,16 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if err != nil {
 		return nil, err
 	}
-	conn := goora.NewConnector(text)
-	if oc, ok := conn.(*goora.OracleConnector); ok && dial != nil {
-		oc.Dialer(dialer{dial})
-	}
+	conn := connector{Connector: goora.NewConnector(text), text: text, dial: dial}
 	pool := sql.OpenDB(sqlbase.BootConnector{Connector: conn, Stmts: append(append([]string{}, nls...), c.Bootstrap...)})
 	pool.SetMaxOpenConns(8)
 	pool.SetMaxIdleConns(8)
 	pool.SetConnMaxIdleTime(5 * time.Minute)
 	octx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var version, name, schema sql.NullString
-	err = pool.QueryRowContext(octx, `SELECT (SELECT banner FROM v$version WHERE ROWNUM = 1), SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual`).
-		Scan(&version, &name, &schema)
+	var version, name, schema, zone sql.NullString
+	err = pool.QueryRowContext(octx, `SELECT (SELECT banner FROM v$version WHERE ROWNUM = 1), SYS_CONTEXT('USERENV', 'CON_NAME'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SESSIONTIMEZONE FROM dual`).
+		Scan(&version, &name, &schema, &zone)
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("connect to %s: %w", net.JoinHostPort(c.Host, strconv.Itoa(c.EffectivePort())), err)
@@ -186,7 +183,8 @@ func (drv) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.
 	if name.String == "" {
 		name.String = c.Database
 	}
-	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalize, ReturnsRows: returnsRows, Dialect: "oracle", Answered: answered, OwnTx: true}), info, name.String, schema.String)
+	s := sqlbase.Open(engine, c, sqlbase.NewSQL(pool, sqlbase.SQLOptions{Normalize: normalizer(sessionZone(zone.String)), ReturnsRows: returnsRows, TypeName: shownType, HoldTx: true, Locks: forUpdateRe.MatchString, Dialect: "oracle", Answered: answered, OwnTx: true,
+		CountsRows: func(context.Context, sqlbase.Queryer, db.ObjRef) (bool, error) { return true, nil }}), info, name.String, schema.String)
 	sqlbase.Base(s).Dial = dial
 	return s, nil
 }
@@ -207,10 +205,54 @@ func returnsRows(stmt string) bool {
 	return false
 }
 
+var forUpdateRe = regexp.MustCompile(`(?i)\bfor\s+update\b`)
+
+const nameRe = `("[^"]+"|[\w$#]+)`
+
+var routineRe = regexp.MustCompile(`(?is)\b(PROCEDURE|FUNCTION|PACKAGE\s+BODY|PACKAGE|TRIGGER|TYPE\s+BODY|TYPE)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:` + nameRe + `\s*\.\s*)?` + nameRe)
+
+// compileErrors: CREATE PROCEDURE and its kin succeed when the body does not compile, and the object is then invalid.
+func compileErrors(ctx context.Context, s *sqlbase.Session, stmt string) string {
+	if w := sqlbase.FirstWord(stmt); w != "CREATE" && w != "ALTER" {
+		return ""
+	}
+	m := routineRe.FindStringSubmatch(stmt)
+	if m == nil {
+		return ""
+	}
+	name := func(n string) string {
+		if strings.HasPrefix(n, `"`) {
+			return strings.Trim(n, `"`)
+		}
+		return strings.ToUpper(n)
+	}
+	owner := name(m[2])
+	if owner == "" {
+		owner = s.CurrentSchema()
+	}
+	kind := strings.ToUpper(strings.Join(strings.Fields(m[1]), " "))
+	res, err := s.Q(ctx, `SELECT line, position, text FROM all_errors WHERE owner = :1 AND name = :2 AND type = :3 AND attribute = 'ERROR' ORDER BY sequence`, owner, name(m[3]), kind)
+	if err != nil || len(res.Rows) == 0 {
+		return ""
+	}
+	out := []string{strings.ToLower(kind) + " " + name(m[3]) + " was stored with compilation errors and cannot be used:"}
+	for _, r := range res.Rows {
+		out = append(out, fmt.Sprintf("line %d, column %d: %s", sqlbase.Int(r[0]), sqlbase.Int(r[1]), strings.TrimSpace(sqlbase.Str(r[2]))))
+	}
+	return strings.Join(out, "\n")
+}
+
 // normalize: NUMBER arrives as text when it does not fit a float exactly; whole numbers become int64 so the
 // grid sorts and aligns them as numbers.
 func normalize(v any, typ string) any {
 	switch x := v.(type) {
+	case float32: // BINARY_FLOAT: its shortest form, so 0.1 stays 0.1
+		f, _ := strconv.ParseFloat(strconv.FormatFloat(float64(x), 'g', -1, 32), 64)
+		return f
+	case []byte:
+		if typ == "OCIBlobLocator" && json.Valid(x) { // a JSON column
+			return string(x)
+		}
 	case string:
 		if typ == "NUMBER" || typ == "FLOAT" {
 			if n, err := strconv.ParseInt(x, 10, 64); err == nil {
@@ -231,6 +273,121 @@ func normalize(v any, typ string) any {
 		}
 	}
 	return sqlbase.Widen(v)
+}
+
+// normalizer is normalize plus the session's zone: a TIMESTAMP WITH LOCAL TIME ZONE is shown in it, as a typed value is
+// read in it; the driver gives it in UTC, so what was typed came back shifted.
+func normalizer(zone *time.Location) func(v any, typ string) any {
+	return func(v any, typ string) any {
+		if t, ok := v.(time.Time); ok && strings.HasPrefix(typ, "TimeStampLTZ") {
+			return t.In(zone)
+		}
+		return normalize(v, typ)
+	}
+}
+
+// sessionZone reads SESSIONTIMEZONE: an offset (+05:30) or a region name.
+func sessionZone(s string) *time.Location {
+	if t, err := time.Parse("-07:00", strings.TrimSpace(s)); err == nil {
+		_, off := t.Zone()
+		return time.FixedZone(s, off)
+	}
+	if loc, err := time.LoadLocation(strings.TrimSpace(s)); err == nil {
+		return loc
+	}
+	return time.UTC
+}
+
+var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
+	"TimeStampDTY": "TIMESTAMP", "TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE",
+	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE"}
+
+// shownType: go-ora names a column after its wire type.
+func shownType(typ string) string {
+	if t, ok := shownTypes[typ]; ok {
+		return t
+	}
+	return typ
+}
+
+// readAs: go-ora loses its place in the answer behind a NULL XMLTYPE (an error, or a wait that never ends), and gives
+// a BOOLEAN as a number.
+func readAs(c db.Column) string {
+	switch c.Type {
+	case "XMLTYPE":
+		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
+	case "BOOLEAN":
+		return "CASE WHEN " + q(c.Name) + " THEN 'true' WHEN NOT " + q(c.Name) + " THEN 'false' END"
+	}
+	if strings.HasPrefix(c.Type, "TIMESTAMP") && strings.HasSuffix(c.Type, "WITH TIME ZONE") {
+		// with a region for a zone, go-ora works the offset out from the wall clock, which is wrong in the hour that
+		// comes twice in autumn: ask for the same instant with its offset
+		return q(c.Name) + " AT TIME ZONE TO_CHAR(" + q(c.Name) + ", 'TZH:TZM')"
+	}
+	return ""
+}
+
+const stampLayout = "2006-01-02 15:04:05.999999999"
+
+// stamp is a TIMESTAMP literal: text would be read by NLS_TIMESTAMP_FORMAT, which has six digits.
+func stamp(t time.Time) db.Expr { return db.Expr("TIMESTAMP '" + t.Format(stampLayout) + "'") }
+
+// plan spells the values Oracle does not find or read as they are bound: a time is sent with a zone, which never
+// equals a DATE or TIMESTAMP key, and \x00ff, the way binary cells are shown, is no hex to Oracle.
+func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out := make([]db.Change, len(changes))
+	for i, c := range changes {
+		cols, err := s.CachedColumns(ctx, c.ObjRef)
+		if err != nil {
+			return nil, err
+		}
+		types := map[string]string{}
+		for _, col := range cols {
+			types[col.Name] = col.Type
+		}
+		conv := func(in []db.KeyVal) []db.KeyVal {
+			kv := make([]db.KeyVal, len(in))
+			for j, x := range in {
+				kv[j] = db.KeyVal{Col: x.Col, Val: bound(types[x.Col], x.Val)}
+			}
+			return kv
+		}
+		c.Key, c.Set = conv(c.Key), conv(c.Set)
+		out[i] = c
+	}
+	return db.PlanSQL(dialect, out)
+}
+
+// negZoneRe: without a fraction Oracle takes the minus of the offset for a separator and stores 01:02:03 -03:00 as +03:00.
+var negZoneRe = regexp.MustCompile(`^(.*\d:\d\d:\d\d)( -\d.*)$`)
+
+func bound(typ string, v any) any {
+	switch x := v.(type) {
+	case time.Time:
+		if typ == "DATE" {
+			return x.Format(time.DateTime)
+		}
+		if strings.HasPrefix(typ, "TIMESTAMP") && !strings.HasSuffix(typ, "WITH TIME ZONE") {
+			return stamp(x)
+		}
+	case string:
+		if strings.HasSuffix(typ, "WITH TIME ZONE") {
+			return negZoneRe.ReplaceAllString(x, "$1.0$2")
+		}
+		if _, frac, ok := strings.Cut(x, "."); ok && len(frac) > 6 && strings.HasPrefix(typ, "TIMESTAMP") {
+			if t, err := time.Parse(stampLayout, x); err == nil {
+				return stamp(t)
+			}
+		}
+		if h, ok := strings.CutPrefix(x, `\x`); ok && (strings.HasPrefix(typ, "RAW") || typ == "BLOB" || typ == "LONG RAW") {
+			if b, err := hex.DecodeString(h); err == nil {
+				return b
+			}
+		}
+	}
+	return v
 }
 
 func admin(s *sqlbase.Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, bool, error) {

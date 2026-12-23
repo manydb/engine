@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,16 +16,20 @@ import (
 	"manydb/internal/db"
 )
 
+// testURL is the server the integration tests use: the compose one unless MANYDB_TEST_URL_POSTGRES names another.
+func testURL() string {
+	if url := os.Getenv("MANYDB_TEST_URL_POSTGRES"); url != "" {
+		return url
+	}
+	return "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+}
+
 func openTest(t *testing.T, bootstrap ...string) db.Session {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	url := os.Getenv("MANYDB_TEST_URL_POSTGRES")
-	if url == "" {
-		url = "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
-	}
-	c, err := config.ParseURL(url)
+	c, err := config.ParseURL(testURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,8 +265,8 @@ func TestIntegrationExec(t *testing.T) {
 	if r[0] != int64(1) || r[1] != int64(2) || r[2] != "1.50" || r[3] != "x" || r[4] != true || r[5] != nil || string(r[6].([]byte)) != "hi" || r[9] != `{"a":1}` || r[10] != "{1,2}" || r[12] != 1.5 {
 		t.Errorf("values: %#v", r)
 	}
-	if _, ok := r[7].(time.Time); !ok {
-		t.Errorf("date %T", r[7])
+	if r[7] != db.Day(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("date %#v", r[7])
 	}
 	if _, ok := r[8].(string); !ok {
 		t.Errorf("timestamptz %T", r[8])
@@ -346,6 +351,43 @@ func TestIntegrationCancel(t *testing.T) {
 	lcancel()
 }
 
+// A date is shown as the day alone, a timestamp at midnight keeps its time, and both find their row again as a key.
+func TestIntegrationDateKeys(t *testing.T) {
+	s, ctx, name := openTest(t), context.Background(), tempName()
+	run := func(sql string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, sql, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	run("CREATE TABLE " + name + " (d date, ts timestamp, note text, PRIMARY KEY (d, ts))")
+	t.Cleanup(func() { s.Exec(ctx, "DROP TABLE "+name, 0) })
+	run("INSERT INTO " + name + " VALUES ('2020-01-02', '2020-01-02', ''), ('0044-03-15 BC', '2020-01-02 03:04:05', ''), ('infinity', '2020-01-02', '')")
+	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "d"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, row := range r.Rows {
+		got = append(got, db.FormatValue(row[0])+" | "+db.FormatValue(row[1]))
+		st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Key: []db.KeyVal{{Col: "d", Val: row[0]}, {Col: "ts", Val: row[1]}}, Set: []db.KeyVal{{Col: "note", Val: "found"}}}})
+		if err == nil {
+			err = s.Apply(ctx, st)
+		}
+		if err != nil {
+			t.Errorf("%v: %v", row, err)
+		}
+	}
+	if want := []string{"0044-03-15 BC | 2020-01-02 03:04:05", "2020-01-02 | 2020-01-02 00:00:00", "infinity | 2020-01-02 00:00:00"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if n := run("SELECT count(*) FROM " + name + " WHERE note = 'found'").Rows[0][0]; n != int64(3) {
+		t.Errorf("%v of 3 rows were found by their key", n)
+	}
+}
+
 func TestIntegrationApplyAndTable(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
@@ -392,7 +434,7 @@ func TestIntegrationApplyAndTable(t *testing.T) {
 	}))
 	apply(s.Plan([]db.Change{{Kind: db.Update, ObjRef: cref, Key: []db.KeyVal{{Col: "id", Val: "7"}}, Set: []db.KeyVal{{Col: "day", Val: "2025-03-04"}, {Col: "label", Val: "upd"}}}}))
 	res := must(s.Rows(ctx, db.RowQuery{ObjRef: cref, Sort: []db.Sort{{Column: "id"}}}))
-	if len(res.Rows) != 3 || res.Rows[0][1] != "upd" || res.Rows[0][2].(time.Time).Format("2006-01-02") != "2025-03-04" || res.Rows[1][1] != nil || res.Rows[2][1] != "" {
+	if len(res.Rows) != 3 || res.Rows[0][1] != "upd" || db.FormatValue(res.Rows[0][2]) != "2025-03-04" || res.Rows[1][1] != nil || res.Rows[2][1] != "" {
 		t.Errorf("after update: %+v", res.Rows)
 	}
 	apply(s.Plan([]db.Change{{Kind: db.Delete, ObjRef: cref, Key: []db.KeyVal{{Col: "id", Val: "8"}, {Col: "label", Val: nil}}}}))
@@ -504,7 +546,7 @@ func TestIntegrationBootstrap(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
 	}
-	c, _ := config.ParseURL("postgresql://manydb:manydb@127.0.0.1:55432/manydb")
+	c, _ := config.ParseURL(testURL())
 	c.Bootstrap = []string{"SET search_path TO app"}
 	d, _ := db.Lookup("postgres")
 	s, err := d.Open(context.Background(), c, nil)
