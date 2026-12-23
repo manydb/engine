@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // unknownOutcome is the error of a COMMIT, or of a statement that commits itself, that was sent and not answered: the
@@ -46,6 +48,45 @@ func checked(err error, answered func(error) bool) error {
 		return err
 	}
 	return Unconfirmed(err)
+}
+
+// AtomicSession is a session that knows which batches its Apply rolls back as a whole. The engine's own rules decide:
+// a CREATE TABLE is undone with the rest on PostgreSQL and SQLite, and commits by itself on MySQL and Oracle.
+type AtomicSession interface {
+	Atomic(stmts []Statement) bool
+}
+
+// Atomic says whether stmts leave nothing behind on sess when one of them fails.
+func Atomic(sess Session, stmts []Statement) bool {
+	if a, ok := sess.(AtomicSession); ok {
+		return a.Atomic(stmts)
+	}
+	return sess.Caps().Transactions && !ChangesSchema(stmts)
+}
+
+var schemaWords = []string{"CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "VACUUM", "REFRESH", "CLUSTER"}
+
+// ChangesSchema reports a batch with a statement that many engines run outside a transaction.
+func ChangesSchema(stmts []Statement) bool {
+	for _, st := range stmts {
+		f := strings.Fields(strings.ToUpper(st.Text))
+		if len(f) > 0 && slices.Contains(schemaWords, f[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+type nothingSaved struct{ error }
+
+func (e nothingSaved) Unwrap() error { return e.error }
+
+// NothingSaved marks err, the error of a batch that is not atomic, as one that came before anything was changed.
+func NothingSaved(err error) error { return nothingSaved{err} }
+
+// MayBePartial says whether a part of stmts may be saved after sess.Apply answered err. Both UIs tell the user so.
+func MayBePartial(sess Session, stmts []Statement, err error) bool {
+	return !Atomic(sess, stmts) && !errors.As(err, new(nothingSaved))
 }
 
 // StatementError is the error of a statement someone wrote: that of a COMMIT is marked like CommitError does.

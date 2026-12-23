@@ -1099,7 +1099,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
 	start = time.Now()
 	if err := sess.Apply(actx, stmts); err != nil {
-		partial, unknown := !ss.atomic(sess) || hasDDL(stmts), db.OutcomeUnknown(err)
+		partial, unknown := !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
@@ -1146,20 +1146,6 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 }
 
 const applyTimeout = 5 * time.Minute
-
-var ddlWords = []string{"CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"}
-
-func hasDDL(stmts []db.Statement) bool {
-	for _, st := range stmts {
-		t := strings.ToUpper(strings.TrimSpace(st.Text))
-		for _, w := range ddlWords {
-			if strings.HasPrefix(t, w) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 func atoi(s string, def int) int {
 	if n, err := strconv.Atoi(s); err == nil {

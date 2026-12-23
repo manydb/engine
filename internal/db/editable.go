@@ -265,10 +265,8 @@ func lexStatements(s, dialect string, brackets, many bool) (toks []sqlTok, ok bo
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
-		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash:
-			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
-				i++
-			}
+		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash, r.slashes && strings.HasPrefix(s[i:], "//"):
+			i = lineEnd(s, i, r)
 		case my && (strings.HasPrefix(s[i:], "/*!") || strings.HasPrefix(s[i:], "/*M!")):
 			execComment++
 			for i += 3; i < n && (s[i] == '!' || s[i] >= '0' && s[i] <= '9'); i++ {
