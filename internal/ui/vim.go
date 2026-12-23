@@ -43,7 +43,7 @@ func (e *Editor) vimClamp() {
 	if e.vim.vmode == 0 {
 		e.anchor = nil
 	}
-	e.cur.col = clamp(e.cur.col, 0, max(0, runeLen(e.lines[e.cur.row])-1))
+	e.cur.col = min(snap(e.runes(e.cur.row), e.cur.col), pos{row: e.cur.row}.endOf(e).col)
 }
 
 // vimEsc leaves insert mode (the cursor steps back one, like vim).
@@ -51,7 +51,7 @@ func (e *Editor) vimEsc() {
 	if e.vim.on && e.vim.insert {
 		e.vim.insert = false
 		e.ac.open = false
-		e.cur.col = max(0, e.cur.col-1)
+		e.cur.col = prevChar(e.runes(e.cur.row), e.cur.col, 1)
 		e.vimClamp()
 	}
 }
@@ -66,7 +66,7 @@ func (e *Editor) vimSel() (pos, pos, bool) {
 	if e.vim.vmode == 'V' {
 		a.col, b.col = 0, runeLen(e.lines[b.row])
 	} else {
-		b.col = min(b.col+1, runeLen(e.lines[b.row]))
+		b.col = nextChar(e.runes(b.row), b.col, 1)
 	}
 	return a, b, true
 }
@@ -106,12 +106,12 @@ func (e *Editor) takeEx() (cmd, note string) {
 func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, ok bool) {
 	row, col := e.cur.row, e.cur.col
 	r := e.runes(row)
-	last := max(0, len(r)-1)
+	last := prevChar(r, len(r), 1)
 	switch ch {
 	case "h":
-		return pos{row, max(0, col-n)}, 'x', true
+		return pos{row, prevChar(r, col, n)}, 'x', true
 	case "l":
-		return pos{row, min(last, col+n)}, 'x', true
+		return pos{row, min(last, nextChar(r, col, n))}, 'x', true
 	case "j":
 		return pos{min(len(e.lines)-1, row+n), col}, 'l', true
 	case "k":
@@ -153,7 +153,9 @@ func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, o
 }
 
 // endOf is the last character of p's line.
-func (p pos) endOf(e *Editor) pos { return pos{p.row, max(0, runeLen(e.lines[p.row])-1)} }
+func (p pos) endOf(e *Editor) pos {
+	return pos{p.row, prevChar(e.runes(p.row), runeLen(e.lines[p.row]), 1)}
+}
 
 // vimWord moves one word: w to the next word start, b to the previous, e to the end of this/next word.
 func (e *Editor) vimWord(ch string, p pos) pos {
@@ -340,7 +342,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 			e.vimOp(op, a, b, true)
 		default:
 			if kind == 'i' {
-				b.col = min(b.col+1, runeLen(e.lines[b.row]))
+				b.col = nextChar(e.runes(b.row), b.col, 1)
 			}
 			if ch == "w" && b.row > a.row { // dw on the last word of a line stops at the line end
 				b = pos{a.row, runeLen(e.lines[a.row])}
@@ -360,7 +362,8 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 			e.vimClamp()
 		}
 		if ch == "j" || ch == "k" {
-			e.cur.col = min(col, max(0, runeLen(e.lines[e.cur.row])-1))
+			e.cur.col = col
+			e.vimClamp()
 		}
 		return true
 	}
@@ -401,7 +404,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		e.vimVisual(rune(ch[0]))
 	case "x":
 		if len(r) > 0 {
-			e.vimOp("d", e.cur, pos{row, min(len(r), col+n)}, false)
+			e.vimOp("d", e.cur, pos{row, nextChar(r, col, n)}, false)
 			e.vimFinish()
 		}
 	case "D", "C":
@@ -415,9 +418,9 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 				e.lines = append(e.lines[:at], append(strings.Split(v.reg, "\n"), e.lines[at:]...)...)
 				e.cur = pos{at, 0}
 			} else {
-				e.cur.col = min(runeLen(e.lines[e.cur.row]), e.cur.col+1)
+				e.cur.col = nextChar(e.runes(e.cur.row), e.cur.col, 1)
 				e.Insert(v.reg)
-				e.cur.col = max(0, e.cur.col-1)
+				e.cur.col = prevChar(e.runes(e.cur.row), e.cur.col, 1)
 			}
 		}
 		e.markChanged()
@@ -435,7 +438,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		e.move(row, 0, false)
 	case "a":
 		v.insert = true
-		e.move(row, min(len(r), col+1), false)
+		e.move(row, nextChar(r, col, 1), false)
 	case "A":
 		v.insert = true
 		e.move(row, len(r), false)
@@ -556,7 +559,6 @@ func (e *Editor) SelectAll() {
 }
 
 // ClickAt puts the cursor under the screen cell (x, y) relative to the editor's top-left corner.
-// shortcut: with folds or soft wrap on, it maps through the visible lines only for folds; wrapped rows land on their first chunk.
 func (e *Editor) ClickAt(x, y int) {
 	e.anchor, e.blk = nil, nil
 	hid, _ := e.foldInfo()
@@ -575,13 +577,14 @@ func (e *Editor) ClickAt(x, y int) {
 		seen += h
 	}
 	row = min(row, len(e.lines)-1)
-	col := x - e.gutterW()
+	r := e.text(row)
+	from, end := snap(r, e.left), len(r)
 	if e.Opts.Wrap {
-		col += (y - seen) * e.textW()
-	} else {
-		col += e.left
+		rs := rows(r, e.textW())
+		s := rs[clamp(y-seen, 0, len(rs)-1)]
+		from, end = s[0], s[1]
 	}
-	e.cur = pos{row, clamp(col, 0, runeLen(e.lines[row]))}
+	e.cur = pos{row, from + charAt(r[from:end], max(0, x-e.gutterW()))}
 	if e.vim.on && !e.vim.insert {
 		e.vimClamp()
 	}

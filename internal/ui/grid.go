@@ -152,7 +152,7 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(runeLen(c.Name)+2, 40)
+	w := min(width(c.Name)+2, 40)
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
 			w = max(w, min(width(cellText(rows[r][i])), 40))

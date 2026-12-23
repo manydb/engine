@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"slices"
 	"strings"
 	"unicode"
 
@@ -42,17 +41,18 @@ func (l *lineEdit) Handle(msg tea.Msg) bool {
 		switch m.Keystroke() {
 		case "backspace", "ctrl+h":
 			if l.pos > 0 {
-				l.r = append(l.r[:l.pos-1], l.r[l.pos:]...)
-				l.pos--
+				at := charStart(l.r, l.pos)
+				l.r = append(l.r[:at], l.r[l.pos:]...)
+				l.pos = at
 			}
 		case "delete", "ctrl+d":
 			if l.pos < len(l.r) {
-				l.r = append(l.r[:l.pos], l.r[l.pos+1:]...)
+				l.r = append(l.r[:l.pos], l.r[nextChar(l.r, l.pos, 1):]...)
 			}
 		case "left", "ctrl+b":
-			l.pos = max(0, l.pos-1)
+			l.pos = prevChar(l.r, l.pos, 1)
 		case "right", "ctrl+f":
-			l.pos = min(len(l.r), l.pos+1)
+			l.pos = nextChar(l.r, l.pos, 1)
 		case "home", "ctrl+a":
 			l.pos = 0
 		case "end", "ctrl+e":
@@ -99,41 +99,31 @@ func (l *lineEdit) View(w int, th Theme, focused bool) string {
 	if l.Secret {
 		shown = []rune(strings.Repeat("•", len(l.r)))
 	}
-	if slices.ContainsFunc(shown, isControl) { // one mark per character, so the cursor stays in step
-		shown = slices.Clone(shown)
-		for i, r := range shown {
-			switch m := []rune(mark(r)); {
-			case r == '\n' || r == '\r':
-				shown[i] = '⏎'
-			case isControl(r) && len(m) == 1:
-				shown[i] = m[0]
-			case isControl(r):
-				shown[i] = '·'
-			}
-		}
-	}
+	shown = drawn(shown)
 	if w < 2 {
 		return ""
 	}
-	// window by display cells: wide runes (CJK, emoji) take two cells each
-	cur := " "
+	// window by display cells: a character can be several code points and take two cells
+	cur, end := " ", l.pos
 	if l.pos < len(shown) {
-		cur = string(shown[l.pos])
+		end = nextChar(shown, l.pos, 1)
+		cur = string(shown[l.pos:end])
 	}
 	budget := w - 1 - width(cur)
 	start, used := l.pos, 0
-	for start > 0 && used+width(string(shown[start-1])) <= budget {
-		start--
-		used += width(string(shown[start]))
-	}
-	before := string(shown[start:l.pos])
-	after, rest := "", w-1-width(before)-width(cur)
-	for i := l.pos + 1; i < len(shown); i++ {
-		ch := string(shown[i])
-		if width(after)+width(ch) > rest {
+	for start > 0 {
+		p := charStart(shown, start)
+		if used += cellsOf(shown[p:start]); used > budget {
 			break
 		}
-		after += ch
+		start = p
+	}
+	before := string(shown[start:l.pos])
+	after := ""
+	if rest := w - 1 - width(before) - width(cur); rest > 0 && end < len(shown) {
+		if after = string(shown[end:fitEnd(shown, end, rest)]); width(after) > rest {
+			after = "" // the next character alone is wider
+		}
 	}
 	if !focused {
 		return fit(before+cur+after, w)
