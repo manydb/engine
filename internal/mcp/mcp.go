@@ -486,7 +486,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 	}
 	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large.", reads), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }

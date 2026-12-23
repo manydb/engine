@@ -1,6 +1,7 @@
 package elastic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -392,6 +393,33 @@ func TestEditsAreConditional(t *testing.T) {
 	}
 	for _, kv := range []db.KeyVal{{Col: "age", Val: "1.5"}, {Col: "age", Val: "007"}, {Col: "address", Val: "x"}, {Col: "nope", Val: "1"}, {Col: "name", Val: db.Expr("NOW()")}, {Col: "_id", Val: "z"}} {
 		if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: people, Key: key("1"), Set: []db.KeyVal{kv}}}); err == nil {
+			t.Errorf("%v accepted", kv)
+		}
+	}
+}
+
+// The documents of a JSON file say themselves what their values are, and may have fields the mapping does not know yet.
+func TestPlanImportedDocuments(t *testing.T) {
+	s := openAt(t, newFake(t), nil)
+	set := func(kv ...db.KeyVal) (string, error) {
+		st, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: people, Set: kv}})
+		if err != nil {
+			return "", err
+		}
+		return st[0].Text, nil
+	}
+	got, err := set(db.KeyVal{Col: "_id", Val: db.JSONValue(`"0150"`)}, db.KeyVal{Col: "name", Val: db.JSONValue(`"[1,2]"`)}, db.KeyVal{Col: "address", Val: db.JSONValue(`[{"city":"Oslo"}]`)},
+		db.KeyVal{Col: "new", Val: db.JSONValue("9007199254740993")}, db.KeyVal{Col: "none", Val: db.Null})
+	path, body, _ := strings.Cut(got, "\n")
+	var flat bytes.Buffer
+	if json.Compact(&flat, []byte(body)); err != nil || path != "PUT /people/_create/0150" || flat.String() != `{"name":"[1,2]","address":[{"city":"Oslo"}],"new":9007199254740993,"none":null}` {
+		t.Errorf("%s\n%s %v", path, flat.String(), err)
+	}
+	if got, err := set(db.KeyVal{Col: "_id", Val: db.JSONValue("5")}); err != nil || !strings.HasPrefix(got, "PUT /people/_create/5\n") {
+		t.Errorf("%s %v", got, err)
+	}
+	for _, kv := range []db.KeyVal{{Col: "_id", Val: db.JSONValue(`{"$oid":"x"}`)}, {Col: "new", Val: "typed"}} {
+		if _, err := set(kv); err == nil {
 			t.Errorf("%v accepted", kv)
 		}
 	}

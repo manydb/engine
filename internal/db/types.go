@@ -201,6 +201,10 @@ type Result struct {
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
 
+	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
+	// cannot be edited.
+	More []*Result
+
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 
@@ -303,8 +307,11 @@ const (
 type JSONValue string
 
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
-// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
-func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
+// JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
+// the way.
+func DocumentJSON(dialect string) bool {
+	return dialect == "mongo" || dialect == "partiql" || dialect == "elasticsearch"
+}
 
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string

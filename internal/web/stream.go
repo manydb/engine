@@ -167,7 +167,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 	return streamed{}, nil
 }
 
-// execStream is /exec as SSE. Per statement i: `columns` {i, stmt, columns}, `rows` {i, cells}
+// execStream is /exec as SSE. Per result i (a statement can have several): `columns` {i, stmt, columns}, `rows` {i, cells}
 // in batches of 100, then `done` {i, affected, message, noticeId, durationMs, truncated, hasRows, error};
 // `end` closes the stream. The gate, parameters and row limit are exactly /exec's, and fail the
 // same way (a JSON error before the stream starts).
@@ -198,19 +198,27 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		return streamed{}, nil
 	}
 	defer func() { ev.send("end", run.done(ss, ran)) }() // the pin and transaction state, also after a cancel
+	n := 0
+	send := func(it execItem) { // n counts the results, not the statements
+		if it.Error == "" {
+			ev.send("columns", map[string]any{"i": n, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
+			for from := 0; from < len(it.Cells); from += 100 {
+				ev.send("rows", map[string]any{"i": n, "cells": it.Cells[from:min(from+100, len(it.Cells))]})
+			}
+		}
+		ev.send("done", map[string]any{"i": n, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
+			"durationMs": it.DurationMs, "truncated": it.Truncated, "hasRows": it.HasRows, "docs": it.Docs,
+			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID, "cursor": it.Cursor})
+		n++
+	}
 	for i, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 		ran = append(ran, st.Text)
 		stop := it.after(ss, run, i, len(stmts))
-		if it.Error == "" {
-			ev.send("columns", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
-			for from := 0; from < len(it.Cells); from += 100 {
-				ev.send("rows", map[string]any{"i": i, "cells": it.Cells[from:min(from+100, len(it.Cells))]})
-			}
+		send(it)
+		for _, m := range it.more {
+			send(m)
 		}
-		ev.send("done", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
-			"durationMs": it.DurationMs, "truncated": it.Truncated, "hasRows": it.HasRows, "docs": it.Docs,
-			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID, "cursor": it.Cursor})
 		if stop {
 			break
 		}
