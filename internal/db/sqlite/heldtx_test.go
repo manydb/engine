@@ -75,7 +75,7 @@ func TestHeldTransaction(t *testing.T) {
 	if _, err := b.Run(ctx, insert("8", "8"), true); err == nil {
 		t.Error("a duplicate went in")
 	}
-	do(b, "DELETE FROM t WHERE id = 8")
+	do(b, "DELETE FROM t") // all of it: the loop above runs in any order, and COMMIT leaves its rows
 	count(b, 0)
 }
 
