@@ -140,6 +140,26 @@ func TestRealServer(t *testing.T) {
 	}
 	exec("POST /it_people/_delete_by_query?refresh=true\n{\"query\":{\"bool\":{\"must_not\":[{\"ids\":{\"values\":[\"1\",\"2\",\"a/b c\"]}}]}}}")
 
+	// a document of a JSON file: a field the mapping does not have, and a text that looks like a list
+	doc := map[string]string{"name": `"[1,2]"`, "address": `[{"city":"Oslo"},{"city":"Rome"}]`, "extra": `{"n":[1,2.50]}`, "email": "null"}
+	set := []db.KeyVal{{Col: "_id", Val: db.JSONValue(`"0150"`)}}
+	for f, v := range doc {
+		set = append(set, db.KeyVal{Col: f, Val: db.JSONValue(v)})
+	}
+	if err := s.Apply(ctx, plan(db.Change{Kind: db.Insert, Set: set})); err != nil {
+		t.Errorf("imported document: %v", err)
+	}
+	var back map[string]json.RawMessage
+	if r := read(db.RowQuery{Filters: flt("_id", "=", "0150")}); len(r.Docs) != 1 || json.Unmarshal([]byte(r.Docs[0]), &back) != nil || string(back["_id"]) != `"0150"` {
+		t.Errorf("imported document: %+v", r)
+	}
+	for f, v := range doc {
+		if string(back[f]) != v {
+			t.Errorf("imported %s: %s, want %s", f, back[f], v)
+		}
+	}
+	exec("DELETE /it_people/_doc/0150?refresh=true")
+
 	// more documents than one page of the server's (10 000), walked with a point in time
 	var b strings.Builder
 	b.WriteString("POST /_bulk?refresh=true\n")
