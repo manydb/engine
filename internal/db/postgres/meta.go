@@ -354,21 +354,13 @@ func (s *session) indexDefs(ctx context.Context, ref db.ObjRef) ([]string, error
 }
 
 func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (string, error) {
-	// a plain CREATE TABLE would silently describe a different object
-	odd, err := s.strings(ctx, `SELECT CASE WHEN c.relkind = 'f' THEN 'foreign table' ELSE 'partition' END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relname = $2 AND (c.relkind = 'f' OR c.relispartition)`, ref.Schema, ref.Name)
+	x, err := s.tableExtras(ctx, ref, qn)
 	if err != nil {
 		return "", err
-	}
-	if len(odd) > 0 {
-		return "", fmt.Errorf("%s is a %s: a create script is not supported for it", ref.Name, odd[0])
 	}
 	cols, err := s.columns(ctx, ref)
 	if err != nil {
 		return "", err
-	}
-	if len(cols) == 0 {
-		return "", fmt.Errorf("table %s not found", ref.Name)
 	}
 	var parts, pre, post []string
 	coll := map[string]string{}
@@ -378,6 +370,7 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 		}
 	}
 	for _, c := range cols {
+		c.Type += x.colOpts[c.Name]
 		if coll[c.Name] != "" {
 			c.Type += " COLLATE " + coll[c.Name]
 		}
@@ -405,7 +398,7 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 	for _, c := range cons {
 		parts = append(parts, "  "+c)
 	}
-	ddl := "CREATE TABLE " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)"
+	ddl := "CREATE " + x.kind + " " + qn + " (\n" + strings.Join(parts, ",\n") + "\n)" + x.inherits
 	partBy, err := s.strings(ctx, `SELECT pg_get_partkeydef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'p'`, ref.Schema, ref.Name)
 	if err != nil {
@@ -413,6 +406,10 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 	}
 	if len(partBy) > 0 {
 		ddl += " PARTITION BY " + partBy[0]
+	}
+	ddl += x.tail
+	if x.attach != "" { // made as a table of its own and then attached, as pg_dump does: its defaults and checks may differ from the parent's
+		post = append(post, x.attach)
 	}
 	idx, err := s.indexDefs(ctx, ref)
 	if err != nil {
@@ -422,7 +419,88 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 	if err != nil {
 		return "", err
 	}
-	return strings.Join(slices.Concat(pre, []string{ddl + ";"}, idx, post, notes), "\n"), nil
+	return strings.Join(slices.Concat(pre, []string{ddl + ";"}, idx, post, notes, x.left), "\n"), nil
+}
+
+// tableExtras is what sets a table apart from a plain one, for its create script.
+type tableExtras struct {
+	kind     string            // TABLE, UNLOGGED TABLE, FOREIGN TABLE
+	colOpts  map[string]string // the options of a foreign table's columns
+	inherits string
+	tail     string   // WITH (...) or SERVER ... OPTIONS (...)
+	attach   string   // the statement that makes it a partition
+	left     []string // a comment that names what the script does not hold
+}
+
+func (s *session) tableExtras(ctx context.Context, ref db.ObjRef, qn string) (tableExtras, error) {
+	x := tableExtras{kind: "TABLE", colOpts: map[string]string{}}
+	if s.crdb {
+		return x, nil
+	}
+	const opts = `(SELECT string_agg(quote_ident(o.option_name) || ' ' || quote_literal(o.option_value), ', ') FROM pg_options_to_table(%s) o)`
+	found := false
+	err := s.query(ctx, `SELECT c.relkind = 'f', c.relpersistence = 'u', c.relispartition, coalesce(pg_get_expr(c.relpartbound, c.oid), ''),
+			coalesce((SELECT string_agg(i.inhparent::regclass::text, ', ' ORDER BY i.inhseqno) FROM pg_inherits i WHERE i.inhrelid = c.oid), ''),
+			coalesce(array_to_string(c.reloptions, ', '), ''), coalesce(quote_ident(fs.srvname), ''), coalesce(`+fmt.Sprintf(opts, "ft.ftoptions")+`, ''),
+			(SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid), c.relrowsecurity
+		FROM pg_class c LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid LEFT JOIN pg_foreign_server fs ON fs.oid = ft.ftserver
+		WHERE c.oid = to_regclass($1)`, []any{qn}, func(r pgx.Rows) error {
+		var foreign, unlogged, partition, rls bool
+		var bound, parents, with, server, options string
+		var triggers, policies int
+		if err := r.Scan(&foreign, &unlogged, &partition, &bound, &parents, &with, &server, &options, &triggers, &policies, &rls); err != nil {
+			return err
+		}
+		found = true
+		switch {
+		case foreign:
+			x.kind = "FOREIGN TABLE"
+		case unlogged:
+			x.kind = "UNLOGGED TABLE"
+		}
+		if partition {
+			x.attach = "ALTER TABLE " + parents + " ATTACH PARTITION " + qn + " " + bound + ";"
+		} else if parents != "" {
+			x.inherits = " INHERITS (" + parents + ")"
+		}
+		if with != "" {
+			x.tail = " WITH (" + with + ")"
+		}
+		if foreign {
+			if x.tail = " SERVER " + server; options != "" {
+				x.tail += " OPTIONS (" + options + ")"
+			}
+		}
+		var left []string
+		if triggers > 0 {
+			left = append(left, fmt.Sprintf("%d trigger(s)", triggers))
+		}
+		if rls || policies > 0 {
+			left = append(left, fmt.Sprintf("row level security (%d policies)", policies))
+		}
+		if len(left) > 0 {
+			x.left = []string{"-- Not in this script: " + strings.Join(left, ", ") + "."}
+		}
+		return nil
+	})
+	if err != nil {
+		return x, fmt.Errorf("properties of %s: %w", ref.Name, err)
+	}
+	if !found {
+		return x, fmt.Errorf("table %s not found", ref.Name)
+	}
+	if x.kind != "FOREIGN TABLE" {
+		return x, nil
+	}
+	return x, s.query(ctx, `SELECT a.attname::text, `+fmt.Sprintf(opts, "a.attfdwoptions")+` FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attfdwoptions IS NOT NULL AND NOT a.attisdropped`,
+		[]any{qn}, func(r pgx.Rows) error {
+			var col, o string
+			if err := r.Scan(&col, &o); err != nil {
+				return err
+			}
+			x.colOpts[col] = " OPTIONS (" + o + ")"
+			return nil
+		})
 }
 
 // comments are the COMMENT ON statements of a table and its columns.

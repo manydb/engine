@@ -731,6 +731,50 @@ func TestIntegrationCopyFromStdinIsRefused(t *testing.T) {
 
 // A change to one property of a table must leave the others as they are: what CREATE INDEX and the constraints say
 // beyond the columns, a collation, and the names next to it.
+// The create script of a table that is not a plain one makes the same table again.
+func TestIntegrationCreateScriptOfOddTables(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	run := func(q string) {
+		t.Helper()
+		for _, st := range db.Split("postgres", q) {
+			if _, err := s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+	}
+	drop := `DROP SCHEMA IF EXISTS manydb_odd CASCADE; DROP SERVER IF EXISTS manydb_odd_srv CASCADE`
+	run(drop)
+	defer run(drop)
+	run(`CREATE EXTENSION IF NOT EXISTS postgres_fdw; CREATE SERVER manydb_odd_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'nowhere')`)
+	run(`CREATE SCHEMA manydb_odd;
+		CREATE TABLE manydb_odd.none(); CREATE TABLE manydb_odd.p(id int NOT NULL, d date NOT NULL, PRIMARY KEY (id, d)) PARTITION BY RANGE (d);
+		CREATE TABLE manydb_odd.p1 PARTITION OF manydb_odd.p FOR VALUES FROM ('2026-01-01') TO ('2027-01-01'); ALTER TABLE manydb_odd.p1 ALTER COLUMN id SET DEFAULT 7; CREATE TABLE manydb_odd.p2 PARTITION OF manydb_odd.p DEFAULT;
+		CREATE TABLE manydb_odd.base(a int); CREATE TABLE manydb_odd.kid(b int) INHERITS (manydb_odd.base); CREATE UNLOGGED TABLE manydb_odd.unl(a int) WITH (fillfactor=70);
+		CREATE FOREIGN TABLE manydb_odd.far(a int OPTIONS (column_name 'it''s'), b text) SERVER manydb_odd_srv OPTIONS (table_name 'x y')`)
+	for _, name := range []string{"none", "p1", "p2", "kid", "unl", "far"} {
+		ref := db.ObjRef{Schema: "manydb_odd", Name: name, Kind: db.KindTable}
+		script, err := s.DDL(ctx, ref)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if name == "far" {
+			run(`DROP FOREIGN TABLE manydb_odd.far`)
+		} else {
+			run(`DROP TABLE manydb_odd.` + name)
+		}
+		run(script)
+		if again, err := s.DDL(ctx, ref); err != nil || again != script {
+			t.Errorf("%s: %v\n%s\nis now\n%s", name, err, script, again)
+		}
+	}
+	run(`ALTER TABLE manydb_odd.unl ENABLE ROW LEVEL SECURITY`)
+	if script, _ := s.DDL(ctx, db.ObjRef{Schema: "manydb_odd", Name: "unl", Kind: db.KindTable}); !strings.Contains(script, "-- Not in this script: row level security") {
+		t.Errorf("a script without the policies does not say so:\n%s", script)
+	}
+}
+
 func TestIntegrationStructureKeepsTheRest(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
