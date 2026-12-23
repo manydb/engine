@@ -569,6 +569,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, a.late(w, func() tea.Cmd { return w.handle(m) })
 		}
 		return a, nil
+	case tea.ColorProfileMsg:
+		a.colourProfile(m.Profile)
+		return a, nil
 	case tea.BackgroundColorMsg: // theme.name = "auto" follows the terminal
 		if termDark != m.IsDark() {
 			termDark = m.IsDark()

@@ -954,7 +954,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 			base = th.AltRow
 		}
 		var sb strings.Builder
-		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + " "))
+		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
 			c := g.Cols[ci]
 			used += c.Width + 1
