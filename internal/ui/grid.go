@@ -600,7 +600,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
-			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set})
+			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set, Like: r.Doc})
 		case r.State == rowDeleted:
 			deletes = append(deletes, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
 		case len(r.Dirty) > 0:

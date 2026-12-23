@@ -290,7 +290,7 @@ func (sh *shell) dispatch(dbn, coll, op string, a argv) (any, string, error) {
 		names, err := sh.s.databases(ctx)
 		return strs(names), "", err
 	case "listCollectionNames":
-		specs, err := cl.Database(dbn).ListCollectionSpecifications(ctx, bson.D{})
+		specs, err := sh.s.collections(ctx, dbn)
 		var names []string
 		for _, sp := range specs {
 			names = append(names, sp.Name)

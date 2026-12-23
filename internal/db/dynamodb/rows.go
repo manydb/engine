@@ -87,39 +87,20 @@ func scanOutside(v string, at func(i int) bool) int {
 	return -1
 }
 
-func splitList(v string) []string {
-	var out []string
-	start := 0
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if len(p) >= 2 && (p[0] == '\'' || p[0] == '"') && p[len(p)-1] == p[0] {
-			p = p[1 : len(p)-1]
-		}
-		out = append(out, p)
-	}
-	scanOutside(v, func(i int) bool {
-		if v[i] == ',' {
-			add(v[start:i])
-			start = i + 1
-		}
-		return false
-	})
-	add(v[start:])
-	return out
-}
-
 func splitBetween(v string) (string, string, error) {
 	i := scanOutside(v, func(i int) bool { return i+5 <= len(v) && strings.EqualFold(v[i:i+5], " AND ") })
-	if i < 0 {
-		return "", "", fmt.Errorf("BETWEEN needs two values: low AND high")
+	if i < 0 { // an apostrophe in a value (it's) is no quote
+		return db.SplitBetween(v)
 	}
 	return strings.TrimSpace(v[:i]), strings.TrimSpace(v[i+5:]), nil
 }
 
-// filterValue types the text of a filter by the column's attribute type. Contains on a set tests one
-// element, so the value takes the element type.
-func filterValue(typ, text, op string) (types.AttributeValue, error) {
-	if op == "Contains" || op == "Not contains" {
+// filterValues types the text of a filter by the column's attribute type. Contains on a set or a list tests one element, so
+// the value takes the element type. Where the type is not known, or differs from item to item, the text can mean two values:
+// 77 or '77'. The guess comes first; a comparison with < or > takes only that one.
+func filterValues(typ, text, op string) ([]types.AttributeValue, error) {
+	inside := op == "Contains" || op == "Not contains"
+	if inside {
 		switch typ {
 		case "SS":
 			typ = "S"
@@ -127,31 +108,81 @@ func filterValue(typ, text, op string) (types.AttributeValue, error) {
 			typ = "N"
 		case "BS":
 			typ = "B"
+		case "L":
+			typ = ""
+		case "N", "BOOL":
+			return nil, fmt.Errorf("DynamoDB looks for text only in strings, sets and lists, not in %s columns", typ)
 		}
 	}
 	switch typ {
 	case "S", "N", "B", "BOOL":
-	case "SS", "NS", "BS", "L", "M": // a guessed scalar would never match a set, list or map
+	case "M": // no function looks into a map
+		return nil, fmt.Errorf("%s columns only support IS NULL and IS NOT NULL filters", typ)
+	case "SS", "NS", "BS", "L": // a guessed scalar would never match a set or list
 		return nil, fmt.Errorf("%s columns only support Contains, Not contains, IS NULL and IS NOT NULL filters", typ)
 	default:
-		typ = ""
+		asText := &types.AttributeValueMemberS{Value: text}
+		if op == "Has prefix" {
+			return []types.AttributeValue{asText}, nil
+		}
+		guess, err := coerceText(text, "", "filter", func(err error) (types.AttributeValue, error) { return nil, err })
+		if err != nil {
+			return nil, err
+		}
+		if typeName(guess) == "S" {
+			return []types.AttributeValue{asText}, nil
+		}
+		return []types.AttributeValue{guess, asText}, nil
 	}
-	return coerceText(text, typ, "filter", func(err error) (types.AttributeValue, error) { return nil, err })
+	av, err := coerceText(text, typ, "filter", func(err error) (types.AttributeValue, error) { return nil, err })
+	return []types.AttributeValue{av}, err
 }
 
 // colCond renders one filter operator on one attribute.
 func colCond(m *tableMeta, e *expr, col string, f db.Filter) (string, error) {
 	typ := m.attrs[col]
 	n := e.name(col)
-	val := func(text string) (string, error) {
-		av, err := filterValue(typ, text, f.Op)
+	vals := func(text string) ([]string, error) {
+		avs, err := filterValues(typ, text, f.Op)
 		if err != nil {
-			return "", fmt.Errorf("filter on %s (%s): %w", col, typ, err)
+			return nil, fmt.Errorf("filter on %s (%s): %w", col, typ, err)
 		}
-		return e.val(av), nil
+		if f.Op == "<" || f.Op == ">" || f.Op == "<=" || f.Op == ">=" || strings.HasSuffix(f.Op, "BETWEEN") {
+			avs = avs[:1]
+		}
+		ph := make([]string, len(avs))
+		for i, av := range avs {
+			ph[i] = e.val(av)
+		}
+		return ph, nil
+	}
+	val := func(text string) (string, error) {
+		ph, err := vals(text)
+		if err != nil {
+			return "", err
+		}
+		return ph[0], nil
+	}
+	// each joins one condition per value
+	each := func(join, pre, post string) (string, error) {
+		ph, err := vals(f.Value)
+		if err != nil {
+			return "", err
+		}
+		for i := range ph {
+			ph[i] = pre + ph[i] + post
+		}
+		if len(ph) == 1 {
+			return ph[0], nil
+		}
+		return "(" + strings.Join(ph, join) + ")", nil
 	}
 	switch f.Op {
-	case "=", "<>", "<", ">", "<=", ">=":
+	case "=":
+		return each(" OR ", n+" = ", "")
+	case "<>":
+		return each(" AND ", n+" <> ", "")
+	case "<", ">", "<=", ">=":
 		v, err := val(f.Value)
 		return n + " " + f.Op + " " + v, err
 	case "IS NULL", "IS NOT NULL":
@@ -162,12 +193,12 @@ func colCond(m *tableMeta, e *expr, col string, f db.Filter) (string, error) {
 		return "(attribute_exists(" + n + ") AND NOT attribute_type(" + n + ", " + t + "))", nil
 	case "IN", "NOT IN":
 		var ph []string
-		for _, it := range splitList(f.Value) {
-			v, err := val(it)
+		for _, it := range db.SplitList(f.Value) {
+			v, err := vals(it)
 			if err != nil {
 				return "", err
 			}
-			ph = append(ph, v)
+			ph = append(ph, v...)
 		}
 		in := n + " IN (" + strings.Join(ph, ", ") + ")"
 		if f.Op == "NOT IN" {
@@ -192,18 +223,12 @@ func colCond(m *tableMeta, e *expr, col string, f db.Filter) (string, error) {
 			return "NOT (" + c + ")", nil
 		}
 		return c, nil
-	case "Contains", "Not contains", "Has prefix":
-		v, err := val(f.Value)
-		if err != nil {
-			return "", err
-		}
-		switch f.Op {
-		case "Contains":
-			return "contains(" + n + ", " + v + ")", nil
-		case "Not contains":
-			return "NOT contains(" + n + ", " + v + ")", nil
-		}
-		return "begins_with(" + n + ", " + v + ")", nil
+	case "Contains":
+		return each(" OR ", "contains("+n+", ", ")")
+	case "Not contains":
+		return each(" AND ", "NOT contains("+n+", ", ")")
+	case "Has prefix":
+		return each("", "begins_with("+n+", ", ")")
 	case "LIKE", "ILIKE", "Has suffix":
 		return "", fmt.Errorf("%s is not supported by DynamoDB: use Contains or Has prefix", f.Op)
 	}

@@ -8,9 +8,11 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -227,10 +229,25 @@ func (s *session) runCmd(ctx context.Context, dbn string, cmd bson.D) (bson.D, e
 	return out, nil
 }
 
+// collections lists the collections of a database. A user who has rights on single collections only may not list them all,
+// but may ask for the names of those.
+func (s *session) collections(ctx context.Context, dbn string) ([]mdb.CollectionSpecification, error) {
+	d := s.client.Database(dbn)
+	specs, err := d.ListCollectionSpecifications(ctx, bson.D{})
+	var ce mdb.CommandError
+	if errors.As(err, &ce) && ce.Code == 13 { // Unauthorized
+		own, oerr := d.ListCollectionSpecifications(ctx, bson.D{}, options.ListCollections().SetNameOnly(true).SetAuthorizedCollections(true))
+		if oerr == nil {
+			return own, nil
+		}
+	}
+	return specs, err
+}
+
 func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 	dbn := s.CurrentDatabase()
 	d := s.client.Database(dbn)
-	specs, err := d.ListCollectionSpecifications(ctx, bson.D{})
+	specs, err := s.collections(ctx, dbn)
 	if err != nil {
 		return nil, fmt.Errorf("list collections: %w", err)
 	}
@@ -516,9 +533,56 @@ func serverJS(v any) bool {
 	return false
 }
 
+// learn adds the types of the filtered fields that the sample does not know, because they first have a value in a later
+// document: without its type a filter value is only a guess.
+func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.FilterSet) (*colInfo, error) {
+	for _, f := range fs.Active() {
+		if t := ci.types[f.Column]; f.Column == db.AnyColumn || f.Column == db.RawColumn || t != "" && t != "null" {
+			continue
+		}
+		set, err := condition(f.Column, db.Filter{Op: "IS NOT NULL"}, "")
+		if err != nil {
+			return nil, err
+		}
+		cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, set, options.Find().SetLimit(100))
+		if err != nil {
+			return nil, fmt.Errorf("sample %s: %w", coll, err)
+		}
+		var docs []bson.D
+		if err := cur.All(ctx, &docs); err != nil {
+			return nil, fmt.Errorf("sample %s: %w", coll, err)
+		}
+		typ := ""
+		for _, d := range docs {
+			if v, ok := field(d, f.Column); ok {
+				if t := typeName(v); typ == "" {
+					typ = t
+				} else if t != typ {
+					typ = "mixed"
+				}
+			}
+		}
+		if typ == "" {
+			continue
+		}
+		s.mu.Lock()
+		next := &colInfo{names: ci.names, types: maps.Clone(ci.types), indexes: ci.indexes, indexed: ci.indexed} // a copy: others read the map
+		next.types[f.Column] = typ
+		if key := s.cur + "." + coll; s.cache[key] == ci {
+			s.cache[key] = next
+		}
+		s.mu.Unlock()
+		ci = next
+	}
+	return ci, nil
+}
+
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	ci, err := s.info4(ctx, q.Name)
 	if err != nil {
+		return nil, err
+	}
+	if ci, err = s.learn(ctx, q.Name, ci, q.Filters); err != nil {
 		return nil, err
 	}
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
@@ -528,6 +592,13 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	opts := options.Find().SetSkip(int64(q.Offset))
 	if q.Limit > 0 {
 		opts.SetLimit(int64(q.Limit))
+	}
+	if slices.ContainsFunc(q.Sort, func(so db.Sort) bool { return oddName(so.Column) }) {
+		docs, err := s.sortedByOddName(ctx, q, filter)
+		if err != nil {
+			return nil, fmt.Errorf("find %s: %w", q.Name, err)
+		}
+		return project(render(docs, ci.names, ci.types), q.Columns), nil
 	}
 	if len(q.Sort) > 0 {
 		sort := make(bson.D, len(q.Sort))
@@ -554,6 +625,30 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
 	return project(render(docs, ci.names, ci.types), q.Columns), nil
+}
+
+// sortedByOddName reads a page sorted by a field whose name a plain sort would read as a path (see oddName), through a
+// computed copy of it.
+func (s *session) sortedByOddName(ctx context.Context, q db.RowQuery, filter bson.D) (docs []bson.D, err error) {
+	keys, order := bson.D{}, bson.D{}
+	for i, so := range q.Sort {
+		k, dir := fmt.Sprintf("k%d", i), int32(1)
+		if so.Desc {
+			dir = -1
+		}
+		keys, order = append(keys, bson.E{Key: k, Value: fieldExpr(so.Column)}), append(order, bson.E{Key: k, Value: dir})
+	}
+	pipe := bson.A{bson.D{{Key: "$match", Value: filter}}, bson.D{{Key: "$replaceWith", Value: append(keys, bson.E{Key: "doc", Value: "$$ROOT"})}},
+		bson.D{{Key: "$sort", Value: append(order, bson.E{Key: "doc._id", Value: int32(1)})}}, bson.D{{Key: "$skip", Value: int64(q.Offset)}}}
+	if q.Limit > 0 {
+		pipe = append(pipe, bson.D{{Key: "$limit", Value: int64(q.Limit)}})
+	}
+	pipe = append(pipe, bson.D{{Key: "$replaceWith", Value: "$doc"}})
+	cur, err := s.client.Database(s.CurrentDatabase()).Collection(q.Name).Aggregate(ctx, pipe, options.Aggregate().SetAllowDiskUse(true))
+	if err == nil {
+		err = cur.All(ctx, &docs)
+	}
+	return docs, err
 }
 
 // indexSpecs is the collection's index list, read once and kept with the sample until the next one or a write in the editor.
@@ -625,6 +720,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 	}
 	ci, err := s.info4(ctx, q.Name)
 	if err != nil {
+		return db.Count{}, err
+	}
+	if ci, err = s.learn(ctx, q.Name, ci, q.Filters); err != nil {
 		return db.Count{}, err
 	}
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
@@ -756,7 +854,10 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				continue
 			}
 			typ, old := types[kv.Col], any(nil)
-			if v, ok := field(orig, kv.Col); ok && v != nil { // the type this document has, which may differ from the sample's
+			if v, ok := field(orig, kv.Col); ok && sameText(v, kv.Val) {
+				set = append(set, bson.E{Key: kv.Col, Value: v})
+				continue
+			} else if ok && v != nil { // the type this document has, which may differ from the sample's
 				typ, old = typeName(v), v
 			}
 			v, err := coerceSet(kv.Val, typ, kv.Col)
@@ -769,14 +870,13 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			v = keepTypes(v, old)
 			set = append(set, bson.E{Key: kv.Col, Value: v})
 		}
-		coll := collRef(c.Name)
-		var text string
+		var call planned
 		switch c.Kind {
 		case db.Insert:
 			if _, has := lookup(set, "_id"); !has {
 				set = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, set...)
 			}
-			text = coll + ".insertOne(" + jsLit(set) + ")"
+			call = planned{"insertOne", bson.A{set}}
 		case db.Update:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot update %s: no key to identify the document", c.Name)
@@ -785,7 +885,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, errors.New("update without changed fields")
 			}
 			if literalNames(set, unset) {
-				text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(setFields(set, unset)) + ")"
+				call = planned{"updateOne", bson.A{key, setFields(set, unset)}}
 				break
 			}
 			upd := bson.D{}
@@ -795,25 +895,87 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if len(unset) > 0 {
 				upd = append(upd, bson.E{Key: "$unset", Value: unset})
 			}
-			text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(upd) + ")"
+			call = planned{"updateOne", bson.A{key, upd}}
 		case db.Delete:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot delete from %s: no key to identify the document", c.Name)
 			}
-			text = coll + ".deleteOne(" + jsLit(key) + ")"
+			call = planned{"deleteOne", bson.A{key}}
 		default:
 			return nil, fmt.Errorf("unknown change kind %d", c.Kind)
 		}
-		out = append(out, db.Statement{Text: text, Display: text})
+		args := jsLit(call.args)
+		text := collRef(c.Name) + "." + call.op + "(" + args[1:len(args)-1] + ")"
+		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}})
 	}
 	return out, nil
 }
 
+// sameText reports that a cell still reads as the stored value v does, so v is what it stands for.
+func sameText(v, val any) bool {
+	old := cell(v)
+	return old != nil && !db.IsNull(val) && val != db.Default && db.FormatValue(old) == db.FormatValue(val)
+}
+
+// planned is a change as the values to send. Its text is for the preview: evaluated as JavaScript it would lose a field
+// named __proto__ and move fields whose names are numbers to the front of their document, which also makes it another _id.
+type planned struct {
+	op   string
+	args bson.A
+}
+
+// hasScript: an expression typed into a cell is evaluated, so its statement has to be.
+func hasScript(v any) bool {
+	switch x := v.(type) {
+	case rawJS:
+		return true
+	case bson.D:
+		return slices.ContainsFunc(x, func(e bson.E) bool { return hasScript(e.Value) })
+	case bson.A:
+		return slices.ContainsFunc(x, hasScript)
+	}
+	return false
+}
+
+// run sends one statement of a commit.
+func (s *session) run(ctx context.Context, st db.Statement) error {
+	var call planned
+	if len(st.Args) == 2 {
+		call, _ = st.Args[1].(planned)
+	}
+	var msg string
+	if call.op != "" && !hasScript(call.args) {
+		var err error
+		sh := &shell{s: s, ctx: ctx}
+		if _, msg, err = sh.dispatch(s.CurrentDatabase(), st.Args[0].(string), call.op, argv(call.args)); err != nil {
+			return fmt.Errorf("%s: %w", call.op, err)
+		}
+	} else {
+		res, err := s.Exec(ctx, st.Text, 0)
+		if err != nil {
+			return err
+		}
+		msg = res.Message
+	}
+	if call.op != "" && !s.noAck && (strings.HasPrefix(msg, "matched 0,") || msg == "deleted 0") {
+		return db.ErrRowGone
+	}
+	return nil
+}
+
 // originals reads the documents that updates and deletes name, so a change is planned against the stored _id and the
 // types the document really has. The grid only knows the text of a value: 1 and "1", or an ObjectId and its hex string,
-// look the same there. The result has one entry per change: nil for an insert and when planning without a server.
+// look the same there. A copy brings its document along. The result has one entry per change: nil for any other insert and
+// when planning without a server.
 func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 	out := make([]bson.D, len(changes))
+	for i, c := range changes {
+		if c.Kind == db.Insert && c.Like != "" {
+			if err := bson.UnmarshalExtJSON([]byte(c.Like), false, &out[i]); err != nil {
+				return nil, fmt.Errorf("the copied document cannot be read: %w", err)
+			}
+		}
+	}
 	if s.client == nil { // unit tests
 		return out, nil
 	}
@@ -924,7 +1086,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
-		if _, err := s.Exec(ctx, st.Text, 0); err != nil {
+		if err := s.run(ctx, st); err != nil {
 			if len(stmts) == 1 {
 				return fmt.Errorf("%s: %w", st.Shown(), err)
 			}

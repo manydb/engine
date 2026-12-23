@@ -67,6 +67,7 @@ type editReq struct {
 	Deletes    []int               `json:"deletes"`
 	DeleteKeys []map[string]string `json:"deleteKeys,omitempty"` // optional, parallel to Deletes
 	Inserts    []map[string]Val    `json:"inserts"`
+	Like       []string            `json:"like,omitempty"` // optional, parallel to Inserts: the document a new row is a copy of (db.Change.Like)
 }
 
 // buildChanges is the server-side twin of ui.Grid.Changes: keys come from the cached original
@@ -190,12 +191,19 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		}
 		out = append(out, db.Change{Kind: db.Update, ObjRef: c.ref, Key: k, Set: s})
 	}
-	for _, ins := range req.Inserts {
+	if req.Like != nil && len(req.Like) != len(req.Inserts) {
+		return nil, bad("like must match inserts")
+	}
+	for i, ins := range req.Inserts {
 		s, err := set(ins, nil)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, db.Change{Kind: db.Insert, ObjRef: c.ref, Set: s})
+		ch := db.Change{Kind: db.Insert, ObjRef: c.ref, Set: s}
+		if req.Like != nil {
+			ch.Like = req.Like[i]
+		}
+		out = append(out, ch)
 	}
 	if len(out) == 0 {
 		return nil, bad("no changes to apply")
