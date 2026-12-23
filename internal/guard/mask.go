@@ -246,7 +246,8 @@ func maskJSON(doc, at string, hide func(path, name string) bool) string {
 func parseJSON(text string) (v any, ok bool) {
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.UseNumber()
-	return v, dec.Decode(&v) == nil
+	err := dec.Decode(&v)
+	return v, err == nil
 }
 
 // jsonText is v as JSON with <, > and & as they are, or instead when it has no such form.
