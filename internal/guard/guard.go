@@ -243,10 +243,25 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.maskRows(ctx, q, res)
+	return res, nil
+}
+
+func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 	if len(s.rules) > 0 {
 		maskResult(s.rules, res, q.Schema, q.Name, s.certain(ctx, q.Name), s.Session.Caps().Dialect == "elasticsearch")
 	}
-	return res, nil
+}
+
+// StreamRows forwards db.RowStreamer. Every session claims it, because db.ErrNoStream is a valid answer.
+func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
+	if err := s.refuseFilter(ctx, q); err != nil {
+		return err
+	}
+	return db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
+		s.maskRows(ctx, q, res)
+		return each(res)
+	})
 }
 
 // Plan refuses an edit that depends on a masked value: a row identified by one (the WHERE would compare with the
