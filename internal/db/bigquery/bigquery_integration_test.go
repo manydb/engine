@@ -139,3 +139,35 @@ func TestIntegrationEmulator(t *testing.T) {
 		t.Errorf("drop: %v", err)
 	}
 }
+
+// #410: lists, records and JSON go in from their JSON text and a whole table with them can be read.
+func TestIntegrationNested(t *testing.T) {
+	s, name := openEmulator(t)
+	if _, err := s.Exec(ctx, "CREATE TABLE main."+name+" (id INT64, a ARRAY<INT64>, n ARRAY<STRUCT<k STRING, v ARRAY<INT64>, r STRUCT<b BOOL, j JSON>>>, j JSON)", 0); err != nil {
+		t.Fatal(err)
+	}
+	ref := db.ObjRef{Schema: "main", Name: name}
+	want := []any{int64(1), "[1,9007199254740993]", `[{"k":"it's \"x\"","v":[7],"r":{"b":true,"j":{"q":[1.5,null]}}},{"k":null,"v":[],"r":null}]`, `{"a":"b"}`}
+	var set []db.KeyVal
+	for i, c := range []string{"id", "a", "n", "j"} {
+		set = append(set, db.KeyVal{Col: c, Val: want[i]})
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: ref, Set: set}, {Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: int64(1)}, {Col: "a", Val: "[]"}, {Col: "n", Val: db.Null}, {Col: "j", Val: db.Null}}}})
+	if err == nil {
+		err = s.Apply(ctx, st)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]any
+	err = db.StreamRows(ctx, s, db.RowQuery{ObjRef: ref}, func(r *db.Result) error { rows = append(rows, r.Rows...); return nil })
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("%v %v", rows, err)
+	}
+	if rows[0][1] == "[]" {
+		rows[0], rows[1] = rows[1], rows[0]
+	}
+	if fmt.Sprint(rows[0]) != fmt.Sprint(want) || fmt.Sprint(rows[1]) != "[1 [] [] <nil>]" {
+		t.Errorf("got  %v\nwant %v", rows, want)
+	}
+}

@@ -403,10 +403,22 @@ func (s *session) run(ctx context.Context, text string, args []any, limit, skip 
 		res.Message = "OK" + warn
 		return res, nil
 	}
-	rd := newReader(cols)
+	rd, err := newReader(cols)
+	if err != nil {
+		it.Close()
+		return nil, err
+	}
 	res.Columns = resultColumns(cols)
 	res.HasRows = true
-	for n := 0; it.Scan(rd.dest...); n++ {
+	for n := 0; ; n++ {
+		row, ok, err := rd.next(it)
+		if err != nil {
+			it.Close()
+			return nil, err
+		}
+		if !ok {
+			break
+		}
 		if n < skip {
 			continue
 		}
@@ -414,7 +426,7 @@ func (s *session) run(ctx context.Context, text string, args []any, limit, skip 
 			res.Truncated = true
 			break
 		}
-		res.Rows = append(res.Rows, rd.row())
+		res.Rows = append(res.Rows, row)
 	}
 	res.Message = strings.TrimSpace(warnings(it))
 	if err := it.Close(); err != nil {

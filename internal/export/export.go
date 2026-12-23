@@ -283,7 +283,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 		}
 		s.e = &csvEnc{w: w, c: o.CSV, safe: !o.RawFormulas, noHead: o.NoHeader, null: null}
 	case "json":
-		s.e = &jsonEnc{w: w}
+		s.e = &jsonEnc{w: w, bq: o.Dialect == "bigquery"}
 	case "sql":
 		d, ok := db.DialectFor(o.Dialect)
 		if !ok {
@@ -552,6 +552,7 @@ type jsonEnc struct {
 	w    io.Writer
 	keys [][]byte // the column names as JSON strings, encoded once
 	raw  []bool   // json/jsonb columns: their text is written as nested JSON, not as a string
+	bq   bool     // BigQuery: so are its ARRAY and STRUCT columns, which arrive as JSON text
 	n    int
 	b    bytes.Buffer  // the row being written, reused from row to row
 	enc  *json.Encoder // writes into b
@@ -560,7 +561,7 @@ type jsonEnc struct {
 func (e *jsonEnc) head(cols, types []string) error {
 	e.raw = make([]bool, len(types))
 	for i, t := range types {
-		e.raw[i] = strings.Contains(t, "json")
+		e.raw[i] = strings.Contains(t, "json") || e.bq && (strings.HasPrefix(t, "array<") || strings.HasPrefix(t, "struct<"))
 	}
 	names := distinct(cols)
 	e.keys = make([][]byte, len(names))
@@ -735,6 +736,11 @@ func (e *sqlEnc) row(vals []any) error {
 // lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
 // the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
+	if e.d.Name == "bigquery" {
+		if x, ok, _ := db.BigQueryLiteral(typ, v); ok {
+			return x
+		}
+	}
 	zoned := e.d.Name == "oracle" && (strings.Contains(typ, "time zone") || strings.HasPrefix(typ, "timestamptz"))
 	switch x := v.(type) {
 	case string:
@@ -861,6 +867,8 @@ type xlsxEnc struct {
 	name  string
 	sheet string
 	cols  []string
+	num   []bool      // exact numeric columns: they arrive as text, see number
+	style map[int]int // the style that shows so many decimals
 	n     int
 }
 
@@ -879,8 +887,42 @@ func (e *xlsxEnc) put(vals []any) error {
 	return e.sw.SetRow(cell, vals)
 }
 
-func (e *xlsxEnc) head(cols, _ []string) error {
-	e.cols = cols
+var plainDecimal = regexp.MustCompile(`^-?(?:0|[1-9]\d*|(?:0|[1-9]\d*)?\.\d+)$`)
+
+// number is the cell for the text of an exact number, which shows as many decimals as the text has. ok is false when Excel
+// would change the value, as it keeps 15 digits: that one stays text.
+func (e *xlsxEnc) number(s string) (cell excelize.Cell, ok bool, err error) {
+	if !plainDecimal.MatchString(s) {
+		return cell, false, nil
+	}
+	whole, dec, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
+	if digits := strings.TrimLeft(whole+strings.TrimRight(dec, "0"), "0"); len(digits) > 15 || len(dec) > 30 { // 30: the decimals a number format can have
+		return cell, false, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return cell, false, nil
+	}
+	cell.Value = f
+	if len(dec) > 0 {
+		id, known := e.style[len(dec)]
+		if !known {
+			format := "0." + strings.Repeat("0", len(dec))
+			if id, err = e.f.NewStyle(&excelize.Style{CustomNumFmt: &format}); err != nil {
+				return cell, false, err
+			}
+			e.style[len(dec)] = id
+		}
+		cell.StyleID = id
+	}
+	return cell, true, nil
+}
+
+func (e *xlsxEnc) head(cols, types []string) error {
+	e.cols, e.num, e.style = cols, make([]bool, len(cols)), map[int]int{}
+	for i := range min(len(cols), len(types)) {
+		e.num[i] = exactNumber(types[i])
+	}
 	e.sheet = "Sheet1"
 	if e.name != "" { // Excel caps sheet names at 31 chars
 		e.sheet = strings.Map(func(r rune) rune {
@@ -926,6 +968,13 @@ func (e *xlsxEnc) row(vals []any) error {
 		default:
 			if !db.IsNull(v) {
 				out[i] = db.FormatValue(v)
+			}
+		}
+		if s, ok := out[i].(string); ok && i < len(e.num) && e.num[i] {
+			if cell, ok, err := e.number(s); err != nil {
+				return err
+			} else if ok {
+				out[i] = cell
 			}
 		}
 		if s, ok := out[i].(string); ok && len(s) > excelize.TotalCellChars {

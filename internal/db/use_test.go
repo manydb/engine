@@ -70,3 +70,17 @@ func TestChangesObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestHaltsRun(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"-- schema diff: 5 statements\nCREATE TABLE \"manydb_new_e\"(a)": true, `INSERT INTO "manydb_new_e" ("a") SELECT "a" FROM "e"`: true,
+		`DROP TABLE "e"`: false, `ALTER TABLE "manydb_new_e" RENAME TO "e"`: false, `INSERT INTO e VALUES (1)`: false,
+	} {
+		if got := HaltsRun("sqlite", stmt); got != want {
+			t.Errorf("%s: %v", stmt, got)
+		}
+	}
+	if got := NotRun("sqlite", `INSERT INTO "manydb_new_e" SELECT 1`, 2); got != "The 2 statements after it were not run: the table would have been dropped without a copy of its rows." {
+		t.Error(got)
+	}
+}

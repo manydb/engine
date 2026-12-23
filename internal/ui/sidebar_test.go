@@ -132,6 +132,30 @@ func TestM6NewDatabaseSendsEncodingAndCollation(t *testing.T) {
 	}
 }
 
+// MongoDB has no empty database: the form asks for the first collection, and only there (engine#490).
+func TestNewDatabaseAsksForTheFirstCollectionOnMongo(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().sb.newDatabase()
+	h.wantNot("First collection")
+	h.press("esc")
+	h.a.ws().caps.Dialect = "mongo"
+	h.run("open_database")
+	h.pickLabel("New database")
+	h.wantNot("Encoding")
+	setField(t, h, "name", "fresh")
+	h.press("enter")
+	h.want("name one") // the form stays open with what was typed
+	if n := len(h.fake.adminOpts); n != 0 {
+		t.Fatalf("planned without a collection: %v", h.fake.adminOpts)
+	}
+	setField(t, h, "collection", " first ")
+	h.press("enter")
+	if n := len(h.fake.adminOpts); n != 1 || h.fake.adminOpts[0]["collection"] != "first" {
+		t.Fatalf("opts %v", h.fake.adminOpts)
+	}
+}
+
 func TestM9QueryRenameAndInsert(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
