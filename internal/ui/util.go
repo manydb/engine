@@ -271,7 +271,7 @@ func indentJSON(s string) (string, bool) {
 }
 
 func writeFile(path, text string) error {
-	return writeAtomic(path, func(w io.Writer) error { _, err := io.WriteString(w, text); return err })
+	return writeAtomic(path, textOf(text))
 }
 
 // writeAtomic fills a temp file next to path (mode 0600) and renames it over path, so a failed write
@@ -301,14 +301,15 @@ func writeAtomic(path string, fill func(io.Writer) error) error {
 // ifNoQuery runs run, after an overwrite confirm when a saved query of that name exists in folder.
 // shortcut: matches by name via List; use store.SaveIfAbsent once it exists.
 func (a *App) ifNoQuery(folder, name string, run func() tea.Cmd) tea.Cmd {
-	qs, _ := a.d.Queries.List()
-	for _, q := range qs {
-		if q.Name == name && q.Folder == folder && !q.Shared {
-			a.push(&confirmDlg{title: "Overwrite saved query " + name + "?", yes: "Overwrite", danger: true, onYes: run})
-			return nil
+	return a.queriesDo(nil, func(error) tea.Cmd {
+		for _, q := range a.queries {
+			if q.Name == name && q.Folder == folder && !q.Shared {
+				a.push(&confirmDlg{title: "Overwrite saved query " + name + "?", yes: "Overwrite", danger: true, onYes: run})
+				return nil
+			}
 		}
-	}
-	return run()
+		return run()
+	})
 }
 
 // homePath expands a leading ~/ in a typed path. $ stays as it is: it is legal in a file name.
@@ -323,13 +324,25 @@ func homePath(p string) string {
 
 // ifFree runs run, after an overwrite confirm when any of paths already exists.
 func (a *App) ifFree(run func() tea.Cmd, paths ...string) tea.Cmd {
-	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			return a.fail(fmt.Errorf("%s is a folder: give a file name", p))
-		} else if err == nil {
-			a.push(&confirmDlg{title: "Overwrite " + p + "?", yes: "Overwrite", danger: true, onYes: run})
+	taken := ""
+	return a.offLoop("", func() error {
+		for _, p := range paths {
+			if st, err := os.Stat(p); err == nil && st.IsDir() {
+				return fmt.Errorf("%s is a folder: give a file name", p)
+			} else if err == nil {
+				taken = p
+				return nil
+			}
+		}
+		return nil
+	}, func(err error) tea.Cmd {
+		switch {
+		case err != nil:
+			return a.fail(err)
+		case taken != "":
+			a.push(&confirmDlg{title: "Overwrite " + taken + "?", yes: "Overwrite", danger: true, onYes: run})
 			return nil
 		}
-	}
-	return run()
+		return run()
+	})
 }

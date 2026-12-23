@@ -47,16 +47,16 @@ func (w *Workspace) publish(title, name, folder string, askFolder bool, do func(
 		to, name := fs[max(0, slices.Index(labels, v["to"]))], strings.TrimSpace(v["name"])
 		var run func(overwrite bool) tea.Cmd
 		run = func(overwrite bool) tea.Cmd {
-			err := do(to.Path, strings.Trim(v["folder"], "/ "), name, overwrite)
-			if errors.Is(err, share.ErrExists) {
-				w.a.push(&confirmDlg{title: fmt.Sprintf("%s already has %s. Replace it for everyone?", to.Name, name), yes: "Replace", danger: true, onYes: func() tea.Cmd { return run(true) }})
-				return nil
-			}
-			if err != nil {
-				return w.a.fail(err)
-			}
-			w.sb.queries, _ = w.a.d.Queries.List()
-			return w.a.say("published %s in %s; to send a git folder, open Shared folders and push", name, to.Name)
+			return w.a.queriesDo(func() error { return do(to.Path, strings.Trim(v["folder"], "/ "), name, overwrite) }, func(err error) tea.Cmd {
+				if errors.Is(err, share.ErrExists) {
+					w.a.push(&confirmDlg{title: fmt.Sprintf("%s already has %s. Replace it for everyone?", to.Name, name), yes: "Replace", danger: true, onYes: func() tea.Cmd { return run(true) }})
+					return nil
+				}
+				if err != nil {
+					return w.a.fail(err)
+				}
+				return w.a.say("published %s in %s; to send a git folder, open Shared folders and push", name, to.Name)
+			})
 		}
 		return run(false)
 	}))
@@ -191,11 +191,10 @@ func (w *Workspace) pullShared(f share.Folder) tea.Cmd {
 				a.errorDialog("Pull stopped: "+f.Name, cleanErr(err))
 				return nil
 			}
-			w.sb.queries, _ = a.d.Queries.List()
 			if len(changed) == 0 {
 				return a.say("%s is up to date", f.Name)
 			}
-			return a.say("pulled %s: %s changed", f.Name, plural(len(changed), "file"))
+			return tea.Batch(a.readQueries(), a.say("pulled %s: %s changed", f.Name, plural(len(changed), "file")))
 		}
 	}))
 }

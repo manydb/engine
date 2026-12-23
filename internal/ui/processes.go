@@ -52,7 +52,7 @@ func (w *Workspace) exportProcesses(ps []db.ProcessInfo) tea.Cmd {
 	w.a.push(newForm("Export the process list", []formField{{Key: "path", Label: "File (CSV)", Kind: fText, Value: "processes.csv"}}, func(v map[string]string) tea.Cmd {
 		path := strings.TrimSpace(v["path"])
 		return w.a.ifFree(func() tea.Cmd {
-			err := writeAtomic(path, func(f io.Writer) error {
+			return w.a.saveFile(path, func(f io.Writer) error {
 				cw := csv.NewWriter(f)
 				cw.Write([]string{"id", "user", "db", "state", "elapsed", "query"})
 				for _, x := range ps {
@@ -60,11 +60,7 @@ func (w *Workspace) exportProcesses(ps []db.ProcessInfo) tea.Cmd {
 				}
 				cw.Flush()
 				return cw.Error()
-			})
-			if err != nil {
-				return w.a.fail(err)
-			}
-			return w.a.say("saved %s to %s", plural(len(ps), "process"), path)
+			}, fmt.Sprintf("saved %s to %s", plural(len(ps), "process"), path))
 		}, path)
 	}))
 	return nil
@@ -80,7 +76,7 @@ func (w *Workspace) sideConn() config.Connection {
 
 func (w *Workspace) closeSide() {
 	if w.side != nil {
-		w.side.Close()
+		w.a.shut(w.side)
 		w.side = nil
 	}
 }
@@ -159,7 +155,7 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 					if w.side == nil && !w.closed {
 						w.side = side
 					} else {
-						side.Close()
+						w.a.shut(side)
 					}
 				}
 				return done()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -89,5 +90,29 @@ func TestPinnedApplyOwnsTransaction(t *testing.T) {
 	(&session{}).applyOn(context.Background(), r, false, stmts)
 	if got := strings.Join(r.ran, "|"); got != "UPDATE a|UPDATE b|UPDATE c" {
 		t.Errorf("joined: %s", got)
+	}
+}
+
+// The terminal asks InTx on its UI loop: a statement that runs on the pinned connection must not hold the answer.
+func TestPinnedInTxDoesNotWaitForAStatement(t *testing.T) {
+	s := openTest(t)
+	defer s.Close()
+	ctx := context.Background()
+	pin := must(s.(db.Pinner).Pin(ctx))
+	defer pin.Close()
+	must(pin.Exec(ctx, "BEGIN", 0))
+	ran := make(chan error, 1)
+	go func() { _, err := pin.Exec(ctx, "SELECT pg_sleep(2)", 0); ran <- err }()
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	if !db.InTx(pin, false) || time.Since(start) > time.Second {
+		t.Fatalf("in a transaction: %v, after %s", db.InTx(pin, false), time.Since(start))
+	}
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	must(pin.Exec(ctx, "ROLLBACK", 0))
+	if db.InTx(pin, true) {
+		t.Fatal("still in a transaction after ROLLBACK")
 	}
 }

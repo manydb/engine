@@ -19,7 +19,6 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/export"
 	"manydb/internal/keymap"
-	"manydb/internal/store"
 )
 
 // backupTools names the executables a driver's backup and restore use (the keys of Connection.Tools).
@@ -75,17 +74,19 @@ func (w *Workspace) toolPaths() tea.Cmd {
 		}
 		return w.a.say("tool paths saved")
 	})
-	f.validate = func(v map[string]string) error {
-		for _, n := range names {
-			if p := strings.TrimSpace(v[n]); p != "" {
-				if st, err := os.Stat(p); err != nil || st.IsDir() {
-					return fmt.Errorf("%s: no such file", p)
-				} else if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
-					return fmt.Errorf("%s is not executable (chmod +x it)", p)
+	f.verify = func(v map[string]string) (func() error, func()) {
+		return func() error {
+			for _, n := range names {
+				if p := strings.TrimSpace(v[n]); p != "" {
+					if st, err := os.Stat(p); err != nil || st.IsDir() {
+						return fmt.Errorf("%s: no such file", p)
+					} else if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+						return fmt.Errorf("%s is not executable (chmod +x it)", p)
+					}
 				}
 			}
-		}
-		return nil
+			return nil
+		}, func() {}
 	}
 	w.a.push(f)
 	return nil
@@ -205,14 +206,20 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 		})
 	})
 	f.validate = func(v map[string]string) error {
-		p := homePath(strings.TrimSpace(v["file"]))
-		if p == "" {
+		if strings.TrimSpace(v["file"]) == "" {
 			return fmt.Errorf("file name required")
 		}
-		if st, err := os.Stat(p); restore && (err != nil || st.IsDir()) {
-			return fmt.Errorf("cannot read that file")
-		}
 		return nil
+	}
+	if restore {
+		f.verify = func(v map[string]string) (func() error, func()) {
+			return func() error {
+				if st, err := os.Stat(homePath(strings.TrimSpace(v["file"]))); err != nil || st.IsDir() {
+					return fmt.Errorf("cannot read that file")
+				}
+				return nil
+			}, func() {}
+		}
 	}
 	f.submit = "Enter: continue"
 	f.hotHint = "Ctrl+t: tool paths   Ctrl+o: common options"
@@ -346,9 +353,7 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 			}})
 	case "r":
 		if !d.running && d.ok && d.reveal != "" {
-			if err := store.Reveal(d.reveal); err != nil {
-				return d, d.w.a.fail(err)
-			}
+			return d, d.w.reveal(d.reveal)
 		}
 	case "up", "k":
 		d.back++

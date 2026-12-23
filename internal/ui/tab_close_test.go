@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"manydb/internal/db"
 )
 
@@ -69,9 +71,12 @@ func TestFlowSplitFileTabKeepsFile(t *testing.T) {
 		t.Fatal("an empty new pane does not make the file dirty")
 	}
 	h.typeText("select 2;")
-	if err := q.writeBack(); err != nil {
-		t.Fatal(err)
-	}
+	h.pump(q.writeBack(func(err error) tea.Cmd {
+		if err != nil {
+			t.Error(err)
+		}
+		return nil
+	}))
 	if b, _ := os.ReadFile(path); string(b) != "select 1;" {
 		t.Fatalf("file overwritten with %q", b)
 	}

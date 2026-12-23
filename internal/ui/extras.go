@@ -233,11 +233,17 @@ func (w *Workspace) auditLogAction() tea.Cmd {
 		return a.say("the audit log is off: set audit = true under [security]")
 	}
 	var show func(conn, text string) tea.Cmd
+	var list func(es []guard.Entry, conn, text string) tea.Cmd
 	show = func(conn, text string) tea.Cmd {
-		es, err := guard.Read(sec.AuditFile, text, 0)
-		if err != nil {
-			return a.fail(err)
-		}
+		var es []guard.Entry
+		return w.a.offLoop("", func() (err error) { es, err = guard.Read(sec.AuditFile, text, 0); return err }, func(err error) tea.Cmd {
+			if err != nil {
+				return a.fail(err)
+			}
+			return list(es, conn, text)
+		})
+	}
+	list = func(es []guard.Entry, conn, text string) tea.Cmd {
 		if conn != "" {
 			kept := es[:0:0]
 			for _, e := range es {

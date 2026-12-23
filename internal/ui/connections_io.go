@@ -35,14 +35,11 @@ func (w *welcome) exportConns() tea.Cmd {
 		cs, left := config.Exportable(w.a.d.Conns, group)
 		path := strings.TrimSpace(v["path"])
 		return w.a.ifFree(func() tea.Cmd {
-			err := writeAtomic(path, func(f io.Writer) error { return config.ExportConnections(f, cs, v["pass"], v["pw"] == "true") })
-			if err != nil {
-				return w.a.fail(err)
-			}
+			said := fmt.Sprintf("exported %s to %s", plural(len(cs), "connection"), path)
 			if left > 0 {
-				return w.a.say("exported %s, left out %d from a connection source: %s", plural(len(cs), "connection"), left, path)
+				said = fmt.Sprintf("exported %s, left out %d from a connection source: %s", plural(len(cs), "connection"), left, path)
 			}
-			return w.a.say("exported %s to %s", plural(len(cs), "connection"), path)
+			return w.a.saveFile(path, func(f io.Writer) error { return config.ExportConnections(f, cs, v["pass"], v["pw"] == "true") }, said)
 		}, path)
 	}).checked(func(v map[string]string) error {
 		if strings.TrimSpace(v["path"]) == "" {
@@ -58,19 +55,12 @@ func (w *welcome) exportConns() tea.Cmd {
 
 // importConns is I on the welcome screen. Names already taken get " (imported)" appended.
 func (w *welcome) importConns() tea.Cmd {
-	w.a.push(newForm("Import connections", []formField{
+	var cs []config.Connection // what verify read
+	var dropped []string
+	f := newForm("Import connections", []formField{
 		{Key: "path", Label: "File", Kind: fText},
 		{Key: "pass", Label: "Passphrase", Kind: fSecret},
 	}, func(v map[string]string) tea.Cmd {
-		f, err := os.Open(strings.TrimSpace(v["path"]))
-		if err != nil {
-			return w.a.fail(err)
-		}
-		defer f.Close()
-		cs, dropped, err := config.ImportConnectionsOpts(f, v["pass"], false)
-		if err != nil {
-			return w.a.fail(err)
-		}
 		old := slices.Clone(w.a.d.Conns)
 		added, renamed := config.Imported(old, cs)
 		w.a.d.Conns = append(w.a.d.Conns, added...)
@@ -90,15 +80,21 @@ func (w *welcome) importConns() tea.Cmd {
 			w.a.push(&textViewDlg{title: "I" + msg[1:], lines: cleanLines(lines)}) // the names are the file's
 		}
 		return w.a.say("%s", msg)
-	}).checked(func(v map[string]string) error { // a missing file or a wrong passphrase keeps the form open
-		f, err := os.Open(strings.TrimSpace(v["path"]))
-		if err != nil {
+	})
+	f.verify = func(v map[string]string) (func() error, func()) { // a missing file or a wrong passphrase keeps the form open
+		var got []config.Connection
+		var left []string
+		return func() error {
+			f, err := os.Open(strings.TrimSpace(v["path"]))
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			got, left, err = config.ImportConnectionsOpts(f, v["pass"], false)
 			return err
-		}
-		defer f.Close()
-		_, _, err = config.ImportConnectionsOpts(f, v["pass"], false)
-		return err
-	}))
+		}, func() { cs, dropped = got, left }
+	}
+	w.a.push(f)
 	return nil
 }
 

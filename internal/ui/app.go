@@ -44,35 +44,40 @@ type Deps struct {
 }
 
 type App struct {
-	d         *Deps
-	th        Theme
-	w, h      int
-	welcome   *welcome
-	wss       []*Workspace
-	active    int
-	askDB     bool // set by new_session: offer the database list once the connection opens
-	inWS      bool // false: welcome screen
-	overlays  []Overlay
-	machine   keymap.Machine
-	toast     string
-	toastErr  bool
-	toastSeq  int
-	atWork    atomic.Int64 // statements and jobs on their way (see working)
-	trouble   string       // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
-	spin      int          // current spinner frame
-	spinning  bool         // a spinner tick is in flight
-	nextID    int
-	quit      bool
-	deferred  []wsMsg // async results held back while a dialog is open
-	startConn *config.Connection
-	mcp       *mcp.Server                   // when [mcp] enabled
-	mcpErr    error                         // the listener could not start
-	pending   map[string]context.CancelFunc // connections being opened (by name): one attempt each, cancellable
-	sched     *schedule.Runner              // the [[schedule]] runner; nil = none configured
-	schedErr  error                         // why the configured schedules could not be used
-	mcpUI     chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
-	term      termState                     // focus, idle time and mouse state (layout.go)
-	panes     map[string]int                // pane sizes dragged with the mouse (state.json pane_sizes; layoutSized)
+	d           *Deps
+	th          Theme
+	w, h        int
+	welcome     *welcome
+	wss         []*Workspace
+	active      int
+	askDB       bool // set by new_session: offer the database list once the connection opens
+	inWS        bool // false: welcome screen
+	overlays    []Overlay
+	machine     keymap.Machine
+	toast       string
+	toastErr    bool
+	toastSeq    int
+	atWork      atomic.Int64             // statements and jobs on their way (see working)
+	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
+	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
+	queries     []store.Query            // the saved queries as last read (readQueries)
+	queriesAt   time.Time
+	queriesBusy int  // reads of them on their way
+	connsBusy   bool // storeConns is saving
+	spin        int  // current spinner frame
+	spinning    bool // a spinner tick is in flight
+	nextID      int
+	quit        bool
+	deferred    []wsMsg // async results held back while a dialog is open
+	startConn   *config.Connection
+	mcp         *mcp.Server                   // when [mcp] enabled
+	mcpErr      error                         // the listener could not start
+	pending     map[string]context.CancelFunc // connections being opened (by name): one attempt each, cancellable
+	sched       *schedule.Runner              // the [[schedule]] runner; nil = none configured
+	schedErr    error                         // why the configured schedules could not be used
+	mcpUI       chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
+	term        termState                     // focus, idle time and mouse state (layout.go)
+	panes       map[string]int                // pane sizes dragged with the mouse (state.json pane_sizes; layoutSized)
 }
 
 func NewApp(d *Deps) *App {
@@ -325,25 +330,37 @@ func (a *App) wsByID(id int) *Workspace {
 
 // saveConns writes connections.toml; connections from [[source]] folders belong to their own files.
 func (a *App) saveConns() error {
-	own := make([]config.Connection, 0, len(a.d.Conns))
-	for _, c := range a.d.Conns {
+	if a.connsBusy {
+		return errConnsBusy
+	}
+	cs, err := writeConns(a.d.ConnPath, a.d.Conns)
+	if err == nil {
+		a.d.Conns = cs
+	}
+	return err
+}
+
+// writeConns writes conns to path and returns the list as it is from then on.
+func writeConns(path string, conns []config.Connection) ([]config.Connection, error) {
+	own := make([]config.Connection, 0, len(conns))
+	for _, c := range conns {
 		if c.Source == "" {
 			own = append(own, c)
 		}
 	}
-	if err := config.SaveConnections(a.d.ConnPath, own); err != nil {
-		return err
+	if err := config.SaveConnections(path, own); err != nil {
+		return nil, err
 	}
 	// the file may hold what another window changed meanwhile: show that from here on
-	if cs, err := config.LoadConnections(a.d.ConnPath); err == nil {
-		for _, c := range a.d.Conns {
+	if cs, err := config.LoadConnections(path); err == nil {
+		for _, c := range conns {
 			if c.Source != "" && !slices.ContainsFunc(cs, func(o config.Connection) bool { return o.Name == c.Name }) {
 				cs = append(cs, c) // as LoadAllConnections: the main file wins
 			}
 		}
-		a.d.Conns = cs
+		conns = cs
 	}
-	return nil
+	return conns, nil
 }
 
 // tagNames lists the tags a connection can carry: the defaults, then the [[tag]] entries.
@@ -456,6 +473,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case liveMsg:
 		return a, m.f()
+	case checkFormMsg:
+		return a, a.check(m.f, m.vals)
 	case clipMsg:
 		return a, a.clipDone(m)
 	case runActionMsg:
@@ -513,7 +532,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		c, ok := a.connByName(m.name)
 		if !ok {
-			m.o.Close()
+			a.shut(m.o)
 			return a, nil
 		}
 		a.d.State.TouchConnected(c.Name) // "last connected" on the welcome screen
@@ -542,7 +561,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if w == nil {
-			m.o.Close()
+			a.shut(m.o)
 			return a, nil
 		}
 		old, unsent := w.o, w.dropPlan(nil)
@@ -550,7 +569,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
 		w.lost, w.shown = false, m.o.Sess.CurrentDatabase()
 		w.forget(nil) // also bumps the generation: in-flight results from the old session are dropped
-		old.Close()
+		a.shut(old)
 		w.logBootstrap()
 		cmds := []tea.Cmd{a.say("reconnected to %s", w.conn.Name), w.sb.load()}
 		if unsent {

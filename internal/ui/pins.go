@@ -69,7 +69,7 @@ func (t *queryTab) togglePin() tea.Cmd {
 				return t.ws.a.fail(err)
 			}
 			if t.closed {
-				s.Close()
+				go s.Close()
 				return nil
 			}
 			t.pin, t.moved = s, false

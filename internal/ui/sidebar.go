@@ -670,14 +670,15 @@ func (s *sidebar) switchTab(t int) tea.Cmd {
 	s.tab, s.sel, s.top = t, 0, 0
 	s.q.Set("")
 	s.searching = false
+	var cmd tea.Cmd
 	switch t {
 	case 1:
-		s.queries, _ = s.w.a.d.Queries.List()
+		s.queries, cmd = s.w.a.queries, s.w.a.readQueries()
 	case 2:
-		s.hist, _ = s.w.a.d.Hist.List(s.w.conn.Name, "", 500)
+		cmd = s.readHistory()
 	}
 	s.step(0)
-	return nil
+	return cmd
 }
 
 func (s *sidebar) input(msg tea.Msg) tea.Cmd {
@@ -1311,27 +1312,47 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 		if name == "" || name == q.Name {
 			return nil
 		}
-		cur, err := s.w.a.d.Queries.Read(q.Path) // the tab may have auto-saved since the list was read
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		nq, err := s.w.a.d.Queries.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
-		if errors.Is(err, store.ErrExists) {
-			return s.w.a.fail(fmt.Errorf("a saved query named %q already exists", name))
-		}
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		if err := s.w.a.d.Queries.Delete(q.Path); err != nil {
-			return s.w.a.fail(err)
-		}
-		for _, tb := range s.w.tabs { // open editors keep auto-saving into the renamed file
+		var nq store.Query
+		st := s.w.a.d.Queries
+		// open editors keep auto-saving into the renamed file; until it is there they hold their saves back
+		var open []*queryTab
+		for _, tb := range s.w.tabs {
 			if qt, ok := tb.(*queryTab); ok && qt.savedAs == q.Path {
-				qt.savedAs = nq.Path
+				qt.savedAs, open = "", append(open, qt)
 			}
 		}
-		s.queries, _ = s.w.a.d.Queries.List()
-		return s.w.a.say("renamed to %s", nq.Name)
+		return s.w.a.queriesDo(func() error {
+			cur, err := st.Read(q.Path) // the tab may have auto-saved since the list was read
+			if err != nil {
+				return err
+			}
+			nq, err = st.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
+			if errors.Is(err, store.ErrExists) {
+				return fmt.Errorf("a saved query named %q already exists", name)
+			}
+			if err != nil {
+				return err
+			}
+			return st.Delete(q.Path)
+		}, func(err error) tea.Cmd {
+			to := nq.Path
+			if err != nil {
+				to = q.Path
+			}
+			cmds := []tea.Cmd{nil}
+			for _, qt := range open {
+				if qt.savedAs == "" {
+					qt.savedAs = to
+					cmds = append(cmds, qt.autoSave())
+				}
+			}
+			if err != nil {
+				cmds[0] = s.w.a.fail(err)
+			} else {
+				cmds[0] = s.w.a.say("renamed to %s", nq.Name)
+			}
+			return tea.Batch(cmds...)
+		})
 	}))
 	return nil
 }
@@ -1351,12 +1372,7 @@ func (s *sidebar) addHistoryToQueries(sql string) tea.Cmd {
 		}
 		folder := strings.Trim(v["folder"], "/ ")
 		return s.w.a.ifNoQuery(folder, v["name"], func() tea.Cmd {
-			q, err := s.w.a.d.Queries.Save(folder, v["name"], kws, sql)
-			if err != nil {
-				return s.w.a.fail(err)
-			}
-			s.queries, _ = s.w.a.d.Queries.List()
-			return s.w.a.say("saved %s", q.Name)
+			return s.w.a.saveQuery(folder, v["name"], kws, sql, nil)
 		})
 	}).checked(savedQueryName))
 	return nil

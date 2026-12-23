@@ -59,7 +59,7 @@ func (w *Workspace) mcpExportCSV(es []mcp.Entry) tea.Cmd {
 	w.a.push(newForm("Export the MCP log as CSV", []formField{{Key: "path", Label: "File", Kind: fText, Value: "mcp-log.csv"}}, func(v map[string]string) tea.Cmd {
 		path := strings.TrimSpace(v["path"])
 		return w.a.ifFree(func() tea.Cmd {
-			err := writeAtomic(path, func(f io.Writer) error {
+			return w.a.saveFile(path, func(f io.Writer) error {
 				cw := csv.NewWriter(f)
 				cw.Write([]string{"time", "token", "tool", "connection", "sql", "error"})
 				for _, e := range es {
@@ -67,11 +67,7 @@ func (w *Workspace) mcpExportCSV(es []mcp.Entry) tea.Cmd {
 				}
 				cw.Flush()
 				return cw.Error()
-			})
-			if err != nil {
-				return w.a.fail(err)
-			}
-			return w.a.say("saved %s to %s", plural(len(es), "request"), path)
+			}, fmt.Sprintf("saved %s to %s", plural(len(es), "request"), path))
 		}, path)
 	}))
 	return nil

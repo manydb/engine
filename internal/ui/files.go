@@ -23,16 +23,21 @@ func (s *sidebar) saveHistory() tea.Cmd {
 		{Key: "format", Label: "Format", Kind: fChoice, Options: []string{"csv", "json"}, Value: "csv"},
 		{Key: "path", Label: "File", Kind: fText, Value: "history.csv"},
 	}, func(v map[string]string) tea.Cmd {
-		all, err := s.w.a.d.Hist.List(conn, "", 0)
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		path := strings.TrimSpace(v["path"])
+		path, hist, n := strings.TrimSpace(v["path"]), s.w.a.d.Hist, 0
 		return s.w.a.ifFree(func() tea.Cmd {
-			if err := writeAtomic(path, func(f io.Writer) error { return store.ExportHistory(f, all, v["format"]) }); err != nil {
-				return s.w.a.fail(err)
-			}
-			return s.w.a.say("saved %s to %s", plural(len(all), "entry"), path)
+			return s.w.a.offLoop(path, func() error {
+				all, err := hist.List(conn, "", 0)
+				if err != nil {
+					return err
+				}
+				n = len(all)
+				return writeAtomic(path, func(f io.Writer) error { return store.ExportHistory(f, all, v["format"]) })
+			}, func(err error) tea.Cmd {
+				if err != nil {
+					return s.w.a.fail(err)
+				}
+				return s.w.a.say("saved %s to %s", plural(n, "entry"), path)
+			})
 		}, path)
 	}))
 	return nil
@@ -43,16 +48,25 @@ func (s *sidebar) importFile() tea.Cmd {
 	switch s.tab {
 	case 1:
 		s.w.a.push(newForm("Import a .sql file as a saved query", []formField{{Key: "path", Label: "File", Kind: fText}}, func(v map[string]string) tea.Cmd {
-			q, err := store.ImportSQLFile(strings.TrimSpace(v["path"]))
-			if err != nil {
-				return s.w.a.fail(err)
-			}
-			return s.w.a.ifNoQuery("", q.Name, func() tea.Cmd {
-				if _, err := s.w.a.d.Queries.Save("", q.Name, q.Keywords, q.SQL); err != nil {
+			var q store.Query
+			return s.w.a.offLoop("", func() (err error) {
+				q, err = store.ImportSQLFile(strings.TrimSpace(v["path"]))
+				return err
+			}, func(err error) tea.Cmd {
+				if err != nil {
 					return s.w.a.fail(err)
 				}
-				s.queries, _ = s.w.a.d.Queries.List()
-				return s.w.a.say("imported %s", q.Name)
+				return s.w.a.ifNoQuery("", q.Name, func() tea.Cmd {
+					return s.w.a.queriesDo(func() error {
+						_, err := s.w.a.d.Queries.Save("", q.Name, q.Keywords, q.SQL)
+						return err
+					}, func(err error) tea.Cmd {
+						if err != nil {
+							return s.w.a.fail(err)
+						}
+						return s.w.a.say("imported %s", q.Name)
+					})
+				})
 			})
 		}))
 	case 2:
@@ -61,9 +75,8 @@ func (s *sidebar) importFile() tea.Cmd {
 			// the file is opened and parsed in the job, off the UI loop; a failure or a cancel still
 			// refreshes the list and says how far it got
 			w, total, written := s.w, 0, 0
-			refresh := func() { s.hist, _ = w.a.d.Hist.List(w.conn.Name, "", 500) }
 			return w.job("import history", func(ctx context.Context, _ db.Session, report func(func() tea.Cmd)) error {
-				defer func() { report(func() tea.Cmd { refresh(); return nil }) }()
+				defer func() { report(s.readHistory) }()
 				f, err := os.Open(path)
 				if err != nil {
 					return err
@@ -90,7 +103,6 @@ func (s *sidebar) importFile() tea.Cmd {
 				}
 				return nil
 			}, func() (string, tea.Cmd) {
-				refresh()
 				return "imported " + plural(written, "new entry") + fmt.Sprintf(" (%d in the file)", total), nil
 			})
 		}))
@@ -105,14 +117,12 @@ func (s *sidebar) openFile() tea.Cmd {
 	}
 	s.w.a.push(newForm("Open a file in a tab", []formField{{Key: "path", Label: "File", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		path := strings.TrimSpace(v["path"])
-		if st, err := os.Stat(path); err == nil && st.Size() > maxSQLFile { // the same cap as Open file
-			return s.w.a.say("%s is %d MB: files over %d MB are not opened", path, st.Size()>>20, maxSQLFile>>20)
-		}
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return s.w.a.fail(err)
-		}
-		return s.w.newQueryTab(string(b))
+		return s.w.a.readSQL(path, func(text string) tea.Cmd {
+			if s.w.closed {
+				return nil
+			}
+			return s.w.newQueryTab(text)
+		})
 	}))
 	return nil
 }
@@ -155,34 +165,50 @@ func (a *App) openRecent() tea.Cmd {
 	return nil
 }
 
+// readSQL reads the file at path, off the UI loop, and hands its text to use.
+func (a *App) readSQL(path string, use func(text string) tea.Cmd) tea.Cmd {
+	var b []byte
+	return a.offLoop("", func() error {
+		st, err := os.Stat(path)
+		switch {
+		case err != nil:
+			return err
+		case st.IsDir():
+			return fmt.Errorf("%s is a folder", path)
+		case st.Size() > maxSQLFile:
+			return fmt.Errorf("%s is %d MB: files over %d MB are not opened", path, st.Size()>>20, maxSQLFile>>20)
+		}
+		b, err = os.ReadFile(path)
+		return err
+	}, func(err error) tea.Cmd {
+		if err != nil {
+			return a.fail(err)
+		}
+		return use(string(b))
+	})
+}
+
 // openSQLFile reads path: inside a workspace into a new editor tab, on the welcome screen into the read-only viewer.
 func (a *App) openSQLFile(path string) tea.Cmd {
-	st, err := os.Stat(path)
-	switch {
-	case err != nil:
-		return a.fail(err)
-	case st.IsDir():
-		return a.say("%s is a folder", path)
-	case st.Size() > maxSQLFile:
-		return a.say("%s is %d MB: files over %d MB are not opened", path, st.Size()>>20, maxSQLFile>>20)
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return a.fail(err)
-	}
-	var warn tea.Cmd
-	if err := a.d.State.AddRecentFile(path, a.d.Cfg.General.RecentFiles); err != nil {
-		warn = a.fail(fmt.Errorf("could not add %s to recent files: %w", filepath.Base(path), err))
-	}
-	if w := a.ws(); w != nil {
-		cmd := tea.Batch(w.newQueryTab(string(b)), warn)
+	w := a.ws()
+	return a.readSQL(path, func(text string) tea.Cmd {
+		var warn tea.Cmd
+		if err := a.d.State.AddRecentFile(path, a.d.Cfg.General.RecentFiles); err != nil {
+			warn = a.fail(fmt.Errorf("could not add %s to recent files: %w", filepath.Base(path), err))
+		}
+		switch {
+		case w == nil:
+			a.viewSQL(path, text)
+			return warn
+		case w.closed:
+			return a.say("%s was not opened: its connection is closed", path)
+		}
+		cmd := tea.Batch(w.newQueryTab(text), warn)
 		if t, ok := w.tab().(*queryTab); ok {
 			t.name, t.file, t.fileText, t.fileEd = filepath.Base(path), path, t.ed.Text(), t.ed
 		}
 		return cmd
-	}
-	a.viewSQL(path, string(b))
-	return nil
+	})
 }
 
 // viewSQL is the connectionless viewer: the file highlighted, read-only, scrollable.

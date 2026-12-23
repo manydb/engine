@@ -18,6 +18,9 @@ import (
 	"manydb/internal/importer"
 )
 
+// importPreview is how long reading the first rows of a file may take.
+const importPreview = time.Minute
+
 func (w *Workspace) importAction() tea.Cmd {
 	ref, hasRef := w.targetRef()
 	return w.importWizard(ref, hasRef)
@@ -66,7 +69,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		}
 		return o
 	}
-	var cols []string // the preview validate read
+	var cols []string // the preview verify read
 	var rows [][]string
 	f.onSubmit = func(v map[string]string) tea.Cmd {
 		path, o, cols, rows := homePath(strings.TrimSpace(v["path"])), opts(v), cols, rows
@@ -94,28 +97,35 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	}
 	f.validate = func(v map[string]string) error {
 		w.lastImport = v
-		path := homePath(strings.TrimSpace(v["path"]))
-		if st, err := os.Stat(path); err != nil || st.IsDir() {
-			return fmt.Errorf("cannot read that file")
-		}
-		if v["source"] == "sql" {
-			return nil
-		}
-		if strings.TrimSpace(v["table"]) == "" {
+		if v["source"] != "sql" && strings.TrimSpace(v["table"]) == "" {
 			return fmt.Errorf("table name required")
 		}
-		file, err := os.Open(path)
-		if err != nil {
+		return nil
+	}
+	f.verify = func(v map[string]string) (func() error, func()) {
+		path, o := homePath(strings.TrimSpace(v["path"])), opts(v)
+		var gotCols []string
+		var gotRows [][]string
+		return func() error {
+			if st, err := os.Stat(path); err != nil || st.IsDir() {
+				return fmt.Errorf("cannot read that file")
+			}
+			if o.Source == "sql" {
+				return nil
+			}
+			file, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), importPreview)
+			defer cancel()
+			gotCols, gotRows, err = importer.PreviewContext(ctx, file, o, 100) // a file the importer cannot read keeps the form open
+			if err == nil && len(gotRows) == 0 && v["create"] != "true" {
+				err = fmt.Errorf("the file has column names but no rows")
+			}
 			return err
-		}
-		defer file.Close()
-		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second) // IO-7; runs on the UI loop, so kept short (shortcut: move the preview into a job if 5 s is not enough)
-		defer pcancel()
-		cols, rows, err = importer.PreviewContext(pctx, file, opts(v), 100) // a file the importer cannot read keeps the form open
-		if err == nil && len(rows) == 0 && v["create"] != "true" {
-			err = fmt.Errorf("the file has column names but no rows")
-		}
-		return err
+		}, func() { cols, rows = gotCols, gotRows }
 	}
 	f.onChange = func(key string, v map[string]string) { // pick the format from the file extension
 		if key != "path" {

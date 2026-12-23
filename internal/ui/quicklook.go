@@ -222,11 +222,8 @@ func (q *quickLookDlg) saveAs() tea.Cmd {
 			return q.a.fail(fmt.Errorf("file name required"))
 		}
 		return q.a.ifFree(func() tea.Cmd {
-			err := writeAtomic(path, func(w io.Writer) error { _, err := w.Write(q.rawBytes); return err })
-			if err != nil {
-				return q.a.fail(err)
-			}
-			return q.a.say("saved %d bytes to %s", len(q.rawBytes), path)
+			raw := q.rawBytes
+			return q.a.saveFile(path, func(w io.Writer) error { _, err := w.Write(raw); return err }, fmt.Sprintf("saved %d bytes to %s", len(raw), path))
 		}, path)
 	}))
 	return nil

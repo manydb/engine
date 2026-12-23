@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -207,7 +208,7 @@ func (w *Workspace) close() {
 			w.closeTab(i) // cancels running statements
 		}
 		w.closeSide()
-		w.o.Close()
+		w.a.shut(w.o)
 	}
 }
 
@@ -601,12 +602,24 @@ func (w *Workspace) newQueryTab(text string) tea.Cmd {
 
 // openSaved opens a saved query in a new tab that auto-saves back to its file.
 func (w *Workspace) openSaved(q store.Query) tea.Cmd {
-	cmd := w.newQueryTab(q.SQL)
-	if t, ok := w.tab().(*queryTab); ok && !q.Shared { // a shared query is read-only: no auto-save back to it
-		t.savedAs, t.lastAuto = q.Path, q.SQL
-		t.ed.SetFolded(w.a.d.State.Folds(t.foldKey()))
-	}
-	return cmd
+	st := w.a.d.Queries
+	return w.a.offLoop("queries", func() (err error) {
+		q, err = st.Read(q.Path) // the list may be older than the file, and this text is what auto-save goes on from
+		return err
+	}, func(err error) tea.Cmd {
+		if err != nil {
+			return w.a.fail(err)
+		}
+		if w.closed {
+			return nil
+		}
+		cmd := w.newQueryTab(q.SQL)
+		if t, ok := w.tab().(*queryTab); ok && !q.Shared { // a shared query is read-only: no auto-save back to it
+			t.savedAs, t.lastAuto = q.Path, q.SQL
+			t.ed.SetFolded(w.a.d.State.Folds(t.foldKey()))
+		}
+		return cmd
+	})
 }
 
 // ---- messages without a tab -------------------------------------------------------------
@@ -1130,14 +1143,18 @@ func (w *Workspace) openAnything() tea.Cmd {
 		name string
 		q    store.Query
 	}
-	var all []pickItem
+	var all, queries []pickItem
 	for _, o := range w.sb.objs {
 		all = append(all, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: target{kind: "object", ref: o.ObjRef}})
 	}
-	qs, _ := w.a.d.Queries.List()
-	for _, q := range qs {
-		all = append(all, pickItem{Label: q.Name, Detail: "saved query", Value: target{kind: "query", q: q}})
+	readQs := func() {
+		queries = nil
+		for _, q := range w.a.queries {
+			queries = append(queries, pickItem{Label: q.Name, Detail: "saved query", Value: target{kind: "query", q: q}})
+		}
 	}
+	readQs()
+	nobjs := len(all)
 	for _, name := range w.sb.dbs {
 		all = append(all, pickItem{Label: name, Detail: "database", Value: target{kind: "database", name: name}})
 	}
@@ -1169,7 +1186,7 @@ func (w *Workspace) openAnything() tea.Cmd {
 			s  int
 		}
 		var hits []sc
-		for _, it := range all {
+		for _, it := range slices.Concat(all[:nobjs], queries, all[nobjs:]) {
 			if s, ok := matchName(q, it.Label, true); ok {
 				hits = append(hits, sc{it, s})
 			}
@@ -1213,7 +1230,16 @@ func (w *Workspace) openAnything() tea.Cmd {
 	}}
 	p.hint = "Enter: open   Alt+Enter: new tab   Tab: complete   Esc: close"
 	w.a.push(p)
-	return nil
+	return w.a.queriesDo(nil, func(error) tea.Cmd { // the list on hand may be old: the cursor stays on its item when the new one comes
+		was := pickItem{}
+		if p.sel < len(p.items) {
+			was = p.items[p.sel]
+		}
+		readQs()
+		p.items = p.dynamic(p.q.Value())
+		p.sel = max(0, slices.IndexFunc(p.items, func(it pickItem) bool { return it.Label == was.Label && it.Detail == was.Detail }))
+		return nil
+	})
 }
 
 func schemaSuffix(s string) string {

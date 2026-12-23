@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -318,6 +319,35 @@ type formDlg struct {
 	hotkeys  map[string]func(vals map[string]string) tea.Cmd // extra keys while the form is open, e.g. ctrl+t
 	hotHint  string
 	onCancel func() tea.Cmd // Esc
+	// verify is validate for what has to be read from a file: work runs off the UI loop once validate has passed, and done
+	// on it when work found nothing wrong, before onSubmit.
+	verify func(vals map[string]string) (work func() error, done func())
+	verSeq int // the check on its way; a key that changes the form or closes it ends it
+	verNow bool
+}
+
+// check runs f's verify and submits f when it passes. A form that was closed or changed meanwhile is left alone.
+func (a *App) check(f *formDlg, vals map[string]string) tea.Cmd {
+	if !maps.Equal(vals, f.values()) { // a key got in between
+		return nil
+	}
+	f.verSeq++
+	f.verNow, f.err = true, ""
+	seq := f.verSeq
+	work, done := f.verify(vals)
+	return a.offLoop("", work, func(err error) tea.Cmd {
+		if !f.verNow || f.verSeq != seq || !slices.Contains(a.overlays, Overlay(f)) {
+			return nil
+		}
+		f.verNow = false
+		if err != nil {
+			f.err = err.Error()
+			return nil
+		}
+		done()
+		cmd := f.onSubmit(vals) // may open the next dialog above this one
+		return tea.Batch(cmd, a.removeOverlay(f))
+	})
 }
 
 func newForm(title string, fields []formField, onSubmit func(map[string]string) tea.Cmd) *formDlg {
@@ -402,6 +432,12 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 					return f, nil
 				}
 			}
+			if f.verify != nil {
+				if f.verNow {
+					return f, nil
+				}
+				return f, func() tea.Msg { return checkFormMsg{f, vals} }
+			}
 			return nil, f.onSubmit(vals)
 		case "tab", "down":
 			f.step(1)
@@ -434,12 +470,18 @@ func (f *formDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 				}
 			}
 		}
-		f.err = ""
+		f.err, f.verNow = "", false
 		if f.onChange != nil {
 			f.onChange(fl.Key, f.values())
 		}
 	}
 	return f, nil
+}
+
+// checkFormMsg asks the app to run f's verify: a form does not know the app.
+type checkFormMsg struct {
+	f    *formDlg
+	vals map[string]string
 }
 
 func (f *formDlg) View(th Theme, maxW, maxH int) string {
@@ -554,6 +596,9 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 	}
 	// only the keys this form can use: a one-field prompt has no fields to move between
 	hint := f.submit + "   Esc: cancel"
+	if f.verNow {
+		hint = "checking the file…   Esc: cancel"
+	}
 	if inputs > 1 {
 		hint += "   Tab/↑↓: move"
 	}

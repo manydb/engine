@@ -204,3 +204,21 @@ func runSQL(h *harness, sql string) {
 	h.queryTab().ed.SetText(sql)
 	h.prefix("enter")
 }
+
+// verified runs the checks a form makes when it is submitted with v.
+func verified(f *formDlg, v map[string]string) error {
+	if f.validate != nil {
+		if err := f.validate(v); err != nil {
+			return err
+		}
+	}
+	if f.verify == nil {
+		return nil
+	}
+	work, done := f.verify(v)
+	if err := work(); err != nil {
+		return err
+	}
+	done()
+	return nil
+}

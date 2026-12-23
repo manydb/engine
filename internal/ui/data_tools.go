@@ -161,17 +161,31 @@ func (w *Workspace) previewMigration(m *tools.Migration) tea.Cmd {
 
 func (w *Workspace) saveMigration(m *tools.Migration) tea.Cmd {
 	dir := config.MigrationsDirFor(w.a.d.Cfg.General.MigrationsDir, w.conn.Name)
+	style := ""
+	return w.a.offLoop("", func() error { style = tools.MigrationStyle(dir); return nil }, func(error) tea.Cmd {
+		w.askMigration(m, dir, style)
+		return nil
+	})
+}
+
+func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 	f := newForm("Save migration files", []formField{
 		{Key: "dir", Label: "Folder", Kind: fText, Value: dir, Hint: "created when missing; files already there are never replaced"},
 		{Key: "name", Label: "Name", Kind: fText, Value: "schema_diff"},
-		{Key: "style", Label: "Numbering", Kind: fChoice, Options: []string{tools.Numbered, tools.Timestamped}, Value: tools.MigrationStyle(dir), Hint: "continues after the last file in the folder"},
+		{Key: "style", Label: "Numbering", Kind: fChoice, Options: []string{tools.Numbered, tools.Timestamped}, Value: style, Hint: "continues after the last file in the folder"},
 	}, func(v map[string]string) tea.Cmd {
-		up, down, err := tools.SaveMigration(config.ExpandFolder(v["dir"]), v["style"], v["name"], m, time.Now())
-		if err != nil {
-			return tea.Batch(w.a.fail(err), w.previewMigration(m))
-		}
-		w.a.push(&textViewDlg{title: "Migration saved", lines: []string{"In " + filepath.Dir(up) + ":", "  " + filepath.Base(up), "  " + filepath.Base(down)}})
-		return w.a.say("migration files saved")
+		var up, down string
+		dir := config.ExpandFolder(v["dir"])
+		return w.a.offLoop(dir, func() (err error) {
+			up, down, err = tools.SaveMigration(dir, v["style"], v["name"], m, time.Now())
+			return err
+		}, func(err error) tea.Cmd {
+			if err != nil {
+				return tea.Batch(w.a.fail(err), w.previewMigration(m))
+			}
+			w.a.push(&textViewDlg{title: "Migration saved", lines: []string{"In " + filepath.Dir(up) + ":", "  " + filepath.Base(up), "  " + filepath.Base(down)}})
+			return w.a.say("migration files saved")
+		})
 	})
 	f.validate = func(v map[string]string) error {
 		if strings.TrimSpace(v["dir"]) == "" {
@@ -182,7 +196,6 @@ func (w *Workspace) saveMigration(m *tools.Migration) tea.Cmd {
 	f.submit = "Enter: save"
 	f.onCancel = func() tea.Cmd { return w.previewMigration(m) }
 	w.a.push(f)
-	return nil
 }
 
 // schemaDiffText is the editor text of a schema diff: a header with the counts, the changes, then the

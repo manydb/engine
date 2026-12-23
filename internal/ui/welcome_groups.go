@@ -115,27 +115,26 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 				keep = append(keep, c)
 			}
 		}
-		old := w.a.d.Conns
-		w.a.d.Conns = keep
-		if err := w.a.saveConns(); err != nil { // save first: a failed save leaves memory and file alike
-			w.a.d.Conns = old
-			return w.a.fail(err)
-		}
-		var open []*Workspace
-		for _, ws := range w.a.wss { // workspaces of the deleted connections go too
-			if slices.Contains(gone, ws.conn.Name) {
-				ws.close()
-			} else {
-				open = append(open, ws)
+		return w.a.storeConns(keep, nil, func(err error) tea.Cmd { // save first: a failed save leaves memory and file alike
+			if err != nil {
+				return w.a.fail(err)
 			}
-		}
-		if len(open) != len(w.a.wss) {
-			w.a.wss, w.a.active = open, 0
-			w.a.inWS = w.a.inWS && len(open) > 0
-		}
-		w.sel = 0
-		w.move(0)
-		return w.a.say("deleted group %s and %s", g, plural(len(gone), "connection"))
+			var open []*Workspace
+			for _, ws := range w.a.wss { // workspaces of the deleted connections go too
+				if slices.Contains(gone, ws.conn.Name) {
+					ws.close()
+				} else {
+					open = append(open, ws)
+				}
+			}
+			if len(open) != len(w.a.wss) {
+				w.a.wss, w.a.active = open, 0
+				w.a.inWS = w.a.inWS && len(open) > 0
+			}
+			w.sel = 0
+			w.move(0)
+			return w.a.say("deleted group %s and %s", g, plural(len(gone), "connection"))
+		})
 	})
 	f.validate = func(v map[string]string) error {
 		if _, applying := openWarn(); len(applying) > 0 {

@@ -509,26 +509,31 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 	if cmd == "" {
 		return t.ws.a.say("%s", note)
 	}
-	var cmds []tea.Cmd
 	if strings.HasPrefix(cmd, "w") || cmd == "x" {
-		if t.file != "" { // a tab opened from a .sql file writes back to it
-			if err := t.writeBack(); err != nil {
-				return t.ws.a.fail(err)
+		saved := func(what string, dirty func() bool) func(error) tea.Cmd {
+			return func(err error) tea.Cmd {
+				switch {
+				case err != nil:
+					return t.ws.a.fail(err)
+				case cmd == "w" || cmd == "w!":
+					return t.ws.a.say("saved %s", what)
+				case dirty() || t.closed: // typed on while it was being written
+					return t.ws.a.say("saved %s; it changed since, so the tab stays open", what)
+				}
+				return tea.Batch(t.ws.a.say("saved %s", what), t.vimEx("q!", ""))
 			}
-			cmds = append(cmds, t.ws.a.say("saved %s", t.file))
-		} else if t.savedAs != "" {
-			text := t.ed.Text()
-			if err := t.ws.a.d.Queries.Update(t.savedAs, text); err != nil {
-				return t.ws.a.fail(err)
-			}
-			t.lastAuto = text
-			cmds = append(cmds, t.ws.a.say("saved %s", t.savedAs))
-		} else {
-			// shortcut: :wq on a never-saved buffer only opens Save As; the tab stays open, run :q after saving
-			return t.saveAs()
 		}
+		switch {
+		case t.file != "": // a tab opened from a .sql file writes back to it
+			return t.writeBack(saved(t.file, t.fileDirty))
+		case t.savedAs != "":
+			text := t.ed.Text()
+			return t.updateSaved(text, saved(t.savedAs, func() bool { return t.ed.Text() != text }))
+		}
+		// shortcut: :wq on a never-saved buffer only opens Save As; the tab stays open, run :q after saving
+		return t.saveAs()
 	}
-	if cmd == "q" || cmd == "q!" || cmd == "wq" || cmd == "x" {
+	if cmd == "q" || cmd == "q!" {
 		closeIt := func() tea.Cmd {
 			if i := indexOf(t.ws.tabs, tabber(t)); i >= 0 {
 				t.ws.closeTab(i)
@@ -537,14 +542,14 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 		}
 		if cmd == "q" && (t.fileDirty() || t.inTx) { // :q! closes without asking
 			t.ws.askClose(t, closeIt)
-			return tea.Batch(cmds...)
+			return nil
 		}
 		if cmd == "q" && t.Dirty() {
 			return t.ws.a.say("unsaved changes (:q! discards them, :wq saves)")
 		}
 		closeIt()
 	}
-	return tea.Batch(cmds...)
+	return nil
 }
 
 // SelectAll selects the whole buffer.
