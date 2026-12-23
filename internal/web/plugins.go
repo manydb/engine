@@ -28,8 +28,8 @@ func (h pluginHost) Query(ctx context.Context, sql string) ([]string, [][]string
 	if len(st) != 1 || !db.IsReadOnly(sess.Caps().Lexer(), st[0].Text) {
 		return nil, nil, errors.New("query(): only a single read-only statement is allowed")
 	}
-	if fn := mcp.SideEffect(sess.Caps().Lexer(), st[0].Text); fn != "" {
-		return nil, nil, fmt.Errorf("query(): %s is not allowed in a plugin query", fn)
+	if err := mcp.PluginSideEffect(ctx, sess, st[0].Text); err != nil {
+		return nil, nil, fmt.Errorf("query(): %w", err)
 	}
 	run, release, err := mcp.ReadOnlyTx(ctx, sess, dialect, h.ss.conn.ReadOnly) // a read-only transaction, so a side effect cannot commit
 	if err != nil {

@@ -64,8 +64,13 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 		err = errors.New(db.ReadOnlyRefusal)
 	}
 	for _, st := range stmts { // the server's own read-only mode does not stop these
-		if fn := db.EscapesReadOnly(dialect, st.Text); err == nil && !st.ReadOnly && fn != "" {
-			err = fmt.Errorf("this connection is read-only and %s can change data all the same: it is refused", fn)
+		if err != nil || st.ReadOnly {
+			continue
+		}
+		if fn := db.EscapesReadOnly(dialect, st.Text); fn != "" {
+			err = escapes(fn)
+		} else if db.IsReadOnly(dialect, st.Text) { // the driver refuses the others
+			err = s.reaches(ctx, st.Text)
 		}
 	}
 	if err == nil {
@@ -73,6 +78,22 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 	}
 	s.audit(action, shown, time.Now(), 0, err)
 	return err
+}
+
+func escapes(fn string) error {
+	return fmt.Errorf("this connection is read-only and %s can change data all the same: it is refused", fn)
+}
+
+// reaches looks for the same functions inside the views and functions that text uses.
+func (s *session) reaches(ctx context.Context, text string) error {
+	fn, err := db.EscapesReadOnlyReached(ctx, s, text)
+	if err != nil {
+		return fmt.Errorf("this connection is read-only and the statement may change data all the same: %w", err)
+	}
+	if fn != "" {
+		return escapes(fn)
+	}
+	return nil
 }
 
 type wrapped interface{ guarded() }
@@ -98,6 +119,14 @@ func Unwrap(sess db.Session) db.Session {
 }
 
 func (s *session) inner() db.Session { return s.Session }
+
+// Definitions forwards db.DefinitionReader. Every session claims it, because "not covered" is a valid answer.
+func (s *session) Definitions(ctx context.Context, names db.Names) ([]*db.Definition, bool, error) {
+	if r, ok := s.Session.(db.DefinitionReader); ok {
+		return r.Definitions(ctx, names)
+	}
+	return nil, false, nil
+}
 
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
 	if s.o.Audit == nil {
@@ -218,25 +247,42 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	return res, nil
 }
 
-// refuseFilter is refuse for the conditions a user typed as SQL in the filter bar.
-func (s *session) refuseFilter(ctx context.Context, q db.RowQuery) error {
+// refuseRows is refuse for a table or view that is browsed, and for the conditions a user typed as SQL in the filter bar.
+func (s *session) refuseRows(ctx context.Context, q db.RowQuery) error {
+	if !s.conn.ReadOnly {
+		return nil
+	}
+	check := func(action, text string) error { // not refuse: a condition is no statement that could be classified
+		err := s.reaches(ctx, text)
+		if err != nil {
+			s.audit(action, text, time.Now(), 0, err)
+		}
+		return err
+	}
+	if s.Session.Caps().Dialect == "postgres" && q.Name != "" {
+		if err := check("browse", `SELECT * FROM "`+strings.ReplaceAll(q.Name, `"`, `""`)+`"`); err != nil {
+			return err
+		}
+	}
 	for _, f := range q.Filters.Active() {
-		if f.Column == db.RawColumn && db.EscapesReadOnly(s.Session.Caps().Lexer(), f.Value) != "" {
-			return s.refuse(ctx, "filter", f.Value, db.Statement{Text: "SELECT " + f.Value})
+		if f.Column == db.RawColumn {
+			if err := check("filter", f.Value); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {
-	if err := s.refuseFilter(ctx, q); err != nil {
+	if err := s.refuseRows(ctx, q); err != nil {
 		return db.Count{}, err
 	}
 	return s.Session.Count(ctx, q, estimate)
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
-	if err := s.refuseFilter(ctx, q); err != nil {
+	if err := s.refuseRows(ctx, q); err != nil {
 		return nil, err
 	}
 	res, err := s.Session.Rows(ctx, q)
@@ -255,7 +301,7 @@ func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 
 // StreamRows forwards db.RowStreamer. Every session claims it, because db.ErrNoStream is a valid answer.
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
-	if err := s.refuseFilter(ctx, q); err != nil {
+	if err := s.refuseRows(ctx, q); err != nil {
 		return err
 	}
 	return db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
