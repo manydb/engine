@@ -13,6 +13,7 @@ import (
 	goora "github.com/sijms/go-ora/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 // cancelGrace is how long the server gets to answer a cancel before its connection is closed.
@@ -131,7 +132,26 @@ func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue)
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	end := c.watch(ctx)
 	r, err := c.exec(ctx, query, args)
+	if err == nil {
+		err = c.commitCall(ctx, query)
+	}
 	return r, end(err)
+}
+
+// commitCall commits a CALL outside a transaction. go-ora has the server do that for DML and blocks, but not for a CALL:
+// its changes stayed open on the pooled connection, unseen by others and with their rows locked.
+func (c *conn) commitCall(ctx context.Context, query string) error {
+	if c.inTx.Load() || sqlbase.FirstWord(query) != "CALL" {
+		return nil
+	}
+	t, err := c.Connection.BeginTx(context.WithoutCancel(ctx), driver.TxOptions{}) // sends nothing; the CALL has run, so a cancel comes too late for it
+	if err == nil {
+		err = t.Commit()
+	}
+	if err != nil && !answered(err) {
+		c.Abort() // whatever is still open must not go on with the pool's next statement
+	}
+	return db.CommitError(err, answered)
 }
 
 func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue) (r driver.Rows, err error) {
