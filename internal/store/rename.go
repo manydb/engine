@@ -13,11 +13,14 @@ import (
 	"manydb/internal/config"
 )
 
-// Kept is what manydb remembers under a connection's name: its state, history and chats. A nil store is left out.
+// Kept is what manydb remembers under a connection's name: its state, history and chats, the schedules of the config file,
+// and the metrics boards and migration files of the data folder. A nil store and an empty path are left out.
 type Kept struct {
-	State *State
-	Hist  *History
-	Chats *Chats
+	State  *State
+	Hist   *History
+	Chats  *Chats
+	Config string // config.toml
+	Data   string // the data folder
 }
 
 // ListChanged is called after the list of connections before was saved as after. What a renamed connection had goes
@@ -26,12 +29,12 @@ func (k Kept) ListChanged(before, after []config.Connection) error {
 	from, to, added := namesChanged(before, after)
 	var errs []error
 	if to != "" {
-		if err := k.rename(from, to); err != nil {
+		if err := errors.Join(k.rename(from, to), k.renameFiles(from, to, after)); err != nil {
 			errs = append(errs, fmt.Errorf("%s was renamed to %s, but not everything it had came along: %w", from, to, err))
 		}
 	}
 	for _, n := range added {
-		if err := k.putAside(n); err != nil {
+		if err := errors.Join(k.putAside(n), k.migrationsAside(n, after)); err != nil {
 			errs = append(errs, fmt.Errorf("%s was saved, but it has what an earlier connection of that name left: %w", n, err))
 		}
 	}
@@ -95,6 +98,50 @@ func (k Kept) rename(from, to string) error {
 		errs = append(errs, k.Chats.rename(from, to))
 	}
 	return errors.Join(errs...)
+}
+
+// renameFiles changes the name in the schedules and in the user's own boards, and moves the migration files.
+func (k Kept) renameFiles(from, to string, after []config.Connection) error {
+	var errs []error
+	if k.Config != "" {
+		errs = append(errs, config.RenameInSchedules(k.Config, from, to))
+	}
+	if k.Data == "" {
+		return errors.Join(errs...)
+	}
+	boards, _ := filepath.Glob(filepath.Join(k.Data, "boards", "*.toml"))
+	for _, p := range boards {
+		if err := config.RenameInBoard(p, from, to); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	a, b := k.migrations(from), k.migrations(to)
+	if _, err := os.Stat(a); a == b || err != nil {
+		return errors.Join(errs...)
+	}
+	for _, c := range after { // two names can share a folder: a.b and a_b
+		if d := k.migrations(c.Name); c.Name != to && (d == a || d == b) {
+			return errors.Join(append(errs, fmt.Errorf("the migration files stay in %s: the connection %s uses %s too", a, c.Name, d))...)
+		}
+	}
+	return errors.Join(append(errs, k.migrationsAside(to, after), moveFile(a, b))...)
+}
+
+// migrations is the folder of a connection's migration files when [general] migrations_dir does not name one for all.
+func (k Kept) migrations(name string) string {
+	return filepath.Join(k.Data, "migrations", filepath.Base(config.MigrationsDirFor("", name)))
+}
+
+// migrationsAside puts the migration files that a deleted connection called name left out of the way of a new one.
+func (k Kept) migrationsAside(name string, after []config.Connection) error {
+	if k.Data == "" {
+		return nil
+	}
+	p := k.migrations(name)
+	if !exactly(p) || slices.ContainsFunc(after, func(c config.Connection) bool { return c.Name != name && k.migrations(c.Name) == p }) {
+		return nil
+	}
+	return moveFile(p, p+time.Now().Format("~20060102-150405.000"))
 }
 
 // exactly reports whether p is there under exactly this name, also on a disk that ignores case.

@@ -202,6 +202,10 @@ type Result struct {
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
 
+	// PageSort is set by Rows on one page of several that is in the asked order only by itself, because the server cannot
+	// sort by that column: what the UIs tell the user about it.
+	PageSort string
+
 	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
 	// cannot be edited.
 	More []*Result
@@ -442,6 +446,7 @@ type ProcessInfo struct {
 	Elapsed time.Duration
 	Query   string
 	Ends    bool   // it runs nothing that Kill could stop, but may hold a transaction open: EndProcess ends the session
+	Idle    bool   // it runs no statement: nothing that a cancel has left running (set by PostgreSQL and MySQL, where the UIs look after one)
 	Note    string // what a kill does to it, which the UIs add to their question; "" when there is nothing to say
 }
 
