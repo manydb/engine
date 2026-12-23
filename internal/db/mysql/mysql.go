@@ -50,6 +50,7 @@ var caps = db.Capabilities{
 	Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true,
 	ReorderColumns: true, Transactions: true, ProcessList: true, Users: true,
 	Editor: "sql", Dialect: "mysql", DatabaseNoun: "database",
+	CloneNote: "Foreign keys and triggers are not copied.",
 }
 
 type session struct {
@@ -74,7 +75,8 @@ type session struct {
 	cursors bool            // cut results may stay open (cursor.go)
 	locking map[string]bool // database -> it has tables whose readers block writers (guarded by mu, see mvccOnly)
 
-	pinned bool // set by Pin: the one connection holds a transaction, so it is never cancelled or silently replaced
+	tx     db.TxTrack // of a pinned connection (guarded by mu)
+	pinned bool       // set by Pin: the one connection holds a transaction, so it is never cancelled or silently replaced
 }
 
 func (d drv) Open(ctx context.Context, conn config.Connection, dial db.DialFunc) (db.Session, error) {
@@ -225,7 +227,7 @@ func (s *session) openPoolAs(ctx context.Context, dbname string, interpolate boo
 	cfg.DBName = dbname
 	cfg.Loc = time.UTC // ParseTime stays off: the driver turns 2024-05-00 into 2024-04-30 (see fromBytes)
 	cfg.Timeout = 10 * time.Second
-	cfg.DialFunc = s.dial
+	cfg.DialFunc = hearGreeting(s.dial)
 	cfg.Logger = &gomysql.NopLogger{} // it writes to stderr, over the terminal UI; the errors come back from the calls anyway
 	// Client-side placeholder interpolation: one round trip per query instead of prepare + execute.
 	// The driver escapes by the NO_BACKSLASH_ESCAPES mode, but not by the character set (see openPool).
@@ -587,10 +589,22 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
-// ddlFailure names the failed statement and says that the ones before it are committed for good.
+// ddlFailure names the failed statement and says that the ones before it are committed for good. A statement the server
+// gave no answer to may still be finished there.
 func ddlFailure(engine string, i, n int, shown string, err error) error {
-	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
+	known := answered(err) && !db.OutcomeUnknown(err)
+	if i == 0 {
+		if !known {
+			return db.Unconfirmed(fmt.Errorf("statement 1 (%s): %w", shown, err))
+		}
+		return fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err)
+	}
+	err = fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
 		i+1, shown, err, i, n, engine)
+	if !known {
+		return db.Unconfirmed(err)
+	}
+	return err
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
@@ -653,6 +667,23 @@ func (s *session) useUnnamed(ctx context.Context, stmt string) (*db.Result, erro
 
 // query runs one statement on a dedicated connection and reads at most limit rows.
 func (s *session) query(ctx context.Context, q string, args []any, limit int) (*db.Result, error) {
+	res, err := s.run(ctx, q, args, limit)
+	if s.pinned {
+		s.mu.Lock()
+		s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		s.mu.Unlock()
+	}
+	return res, err
+}
+
+// ranDDL: a statement that commits by itself does so before it is looked at, so also when it then fails, but not when
+// the server could not read it.
+func ranDDL(err error) bool {
+	var me *gomysql.MySQLError
+	return err == nil || answered(err) && errors.As(err, &me) && me.Number != 1064
+}
+
+func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db.Result, error) {
 	c, err := s.db().Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get connection: %w", err)

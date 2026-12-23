@@ -95,3 +95,54 @@ func TestPageWithoutKeyForReadonlyUser(t *testing.T) {
 		t.Errorf("%+v %v", res, err)
 	}
 }
+
+// The other engines and views have no row address and no sorting key. The rows of a Distributed table come from several
+// servers, which no setting puts in order: its pages say so.
+func TestPagesOfOtherEngines(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	src := parts(t, s, "MergeTree ORDER BY id")
+	names := map[string]string{}
+	for _, e := range []string{"Log", "StripeLog", "Memory"} {
+		names[e] = parts(t, s, e)
+	}
+	for what, ddl := range map[string]string{
+		"view": "VIEW %s AS SELECT id, g, pad FROM " + src, "grouped view": "VIEW %s AS SELECT id, any(g) AS g, any(pad) AS pad FROM " + src + " GROUP BY id",
+		"Merge": "TABLE %s AS " + src + " ENGINE = Merge(currentDatabase(), '^" + src + "$')", "Distributed": "TABLE %s AS " + src + " ENGINE = Distributed('default', currentDatabase(), '" + src + "')",
+	} {
+		n := tmpName()
+		if _, err := s.Exec(ctx, "CREATE "+fmt.Sprintf(ddl, n), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0) })
+		names[what] = n
+	}
+	ro := readonlyUser(t, s)
+	for what, n := range names {
+		for by, sort := range map[string][]db.Sort{"": nil, "by g": {{Column: "g", Desc: true}}} {
+			for who, x := range map[string]db.Session{"": s, "readonly = 1": ro} {
+				q := db.RowQuery{ObjRef: db.ObjRef{Name: n}, Sort: sort, Limit: 5000}
+				seen, loose := map[any]bool{}, false
+				for ; q.Offset < cursorRows; q.Offset += q.Limit {
+					res, err := x.Rows(ctx, q)
+					if err != nil {
+						t.Fatal(what, by, who, err)
+					}
+					loose = loose || res.Unordered
+					for _, r := range res.Rows {
+						seen[r[0]] = true
+					}
+				}
+				if want := sort == nil && (what == "Distributed" || x == ro && what != "grouped view"); loose != want {
+					t.Errorf("%s %s %s: says that rows may repeat: %v", what, by, who, loose)
+				}
+				if !loose && len(seen) != cursorRows {
+					t.Errorf("%s %s %s: the pages hold %d of %d rows", what, by, who, len(seen), cursorRows)
+				}
+			}
+		}
+	}
+	if res, err := ro.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: names["Log"]}, Limit: 2 * cursorRows}); err != nil || res.Unordered {
+		t.Errorf("a table that fits on one page: %v %v", res.Unordered, err)
+	}
+}

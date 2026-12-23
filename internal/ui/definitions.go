@@ -66,7 +66,15 @@ func (w *Workspace) handleDefinitions(msg tea.Msg) (tea.Cmd, bool) {
 				if i := it.Value.(int); i >= 0 {
 					tr = m.list[i]
 				}
-				w.a.push(w.newTriggerEdit(m.ref, tr))
+				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(tr.Statement)), "CREATE") { // SQLite, SQL Server, Oracle keep the whole statement: nothing for the grid
+					t := newQueryTab(w, w.newID())
+					t.name = tr.Name
+					t.ed.SetText(db.TriggerSQL(w.caps.Dialect, m.ref, tr))
+					return w.addTab(t)
+				}
+				d := w.newTriggerEdit(m.ref, tr)
+				d.isNew = it.Value.(int) < 0
+				w.a.push(d)
 				return nil
 			}})
 		return nil, true
@@ -91,12 +99,14 @@ func newTriggerBody(dialect string) string {
 type triggerEditDlg struct {
 	w      *Workspace
 	ref    db.ObjRef
+	was    db.Trigger // what the grid does not show goes back as it was
 	name   lineEdit
 	timing []string
 	event  []string
 	ti, ei int
 	body   *Editor
 	focus  int // 0 name, 1 timing, 2 event, 3 body
+	isNew  bool
 }
 
 func (w *Workspace) newTriggerEdit(ref db.ObjRef, tr db.Trigger) *triggerEditDlg {
@@ -108,7 +118,7 @@ func (w *Workspace) newTriggerEdit(ref db.ObjRef, tr db.Trigger) *triggerEditDlg
 		}
 		return append(opts, cur), len(opts) // a value the engine reports that the list lacks (e.g. INSERT OR UPDATE)
 	}
-	d := &triggerEditDlg{w: w, ref: ref, name: newLine(tr.Name)}
+	d := &triggerEditDlg{w: w, ref: ref, was: tr, name: newLine(tr.Name)}
 	d.timing, d.ti = pick([]string{"BEFORE", "AFTER", "INSTEAD OF"}, tr.Timing)
 	d.event, d.ei = pick([]string{"INSERT", "UPDATE", "DELETE"}, tr.Event)
 	d.body = NewEditor(w.caps.Dialect, EditorOpts{TabWidth: 2, CloseBraces: true})
@@ -118,7 +128,12 @@ func (w *Workspace) newTriggerEdit(ref db.ObjRef, tr db.Trigger) *triggerEditDlg
 
 // trigger is the dialog's fields as a db.Trigger.
 func (d *triggerEditDlg) trigger() db.Trigger {
-	return db.Trigger{Name: strings.TrimSpace(d.name.Value()), Timing: d.timing[d.ti], Event: d.event[d.ei], Statement: strings.TrimSpace(d.body.Text())}
+	t := d.was
+	t.Name, t.Timing, t.Event, t.Statement = strings.TrimSpace(d.name.Value()), d.timing[d.ti], d.event[d.ei], strings.TrimSpace(d.body.Text())
+	if d.was.Name != "" && d.was.Name != t.Name && !d.isNew {
+		t.OrigName = d.was.Name
+	}
+	return t
 }
 
 func (d *triggerEditDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {

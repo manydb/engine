@@ -340,6 +340,23 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	return err
 }
 
+// ObjectTotal and FindObjects forward to the driver; Caps().ObjectLimit says whether it has them.
+func (s *session) ObjectTotal(ctx context.Context) (int64, error) {
+	f, ok := db.Finder(s.Session)
+	if !ok {
+		return 0, errors.New("this engine lists all its objects")
+	}
+	return f.ObjectTotal(ctx)
+}
+
+func (s *session) FindObjects(ctx context.Context, text string, limit int) (db.FoundObjects, error) {
+	f, ok := db.Finder(s.Session)
+	if !ok {
+		return db.FoundObjects{}, errors.New("this engine lists all its objects")
+	}
+	return f.FindObjects(ctx, text, limit)
+}
+
 // The mixins forward one optional interface each; pick combines them.
 type mixPinner struct{ s *session }
 

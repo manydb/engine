@@ -70,37 +70,80 @@ func (s *session) prepare(ctx context.Context, rq db.RowQuery) (db.RowQuery, map
 }
 
 // Rows has no OFFSET to use: LIMIT offset+limit rows are read and the first offset are dropped, so a deep page costs as
-// much as everything before it. ORDER BY only works on clustering columns inside one partition; the server's error says so.
+// much as everything before it (StreamRows is for reading a whole table). ORDER BY only works on clustering columns inside
+// one partition; the server's error says so.
 func (s *session) Rows(ctx context.Context, rq db.RowQuery) (*db.Result, error) {
-	skip := rq.Offset
-	rq, types, err := s.prepare(ctx, rq)
+	skip, limit := rq.Offset, rq.Limit
+	if limit > 0 {
+		rq.Limit += skip
+	}
+	var res *db.Result
+	start := time.Now()
+	filtering, err := s.selectRows(ctx, rq, func(text string, args []any) (err error) {
+		res, err = s.run(ctx, text, args, limit, skip)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if rq.Limit > 0 {
-		rq.Limit += skip
+	if filtering {
+		res.Message = filteringNote
+	}
+	res.Duration = time.Since(start)
+	return res, nil
+}
+
+// StreamRows implements db.RowStreamer. The driver keeps the server's paging state between two pages, so the time grows
+// with the size of the table, not with its square.
+func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
+	q.Limit, q.Seek, q.Key = 0, nil, nil
+	_, err := s.selectRows(ctx, q, func(text string, args []any) error {
+		it := s.query(text, args...).PageSize(db.StreamBatch).IterContext(ctx)
+		rd := newReader(it.Columns())
+		cols := resultColumns(it.Columns())
+		send := func(rows [][]any) error { return each(&db.Result{HasRows: true, Columns: cols, Rows: rows}) }
+		var rows [][]any
+		sent := false
+		for it.Scan(rd.dest...) {
+			if rows = append(rows, rd.row()); len(rows) == db.StreamBatch {
+				if err := send(rows); err != nil {
+					it.Close()
+					return err
+				}
+				rows, sent = nil, true
+			}
+		}
+		if err := it.Close(); err != nil { // also what broke off the loop: a part of a table must not pass for all of it
+			return err
+		}
+		if len(rows) > 0 || !sent { // an empty table still has columns
+			return send(rows)
+		}
+		return nil
+	})
+	return err
+}
+
+// selectRows builds the SELECT of rq and runs it, a second time with ALLOW FILTERING when the server asks for that. It
+// asks before it answers any row, so run never has to take rows back.
+func (s *session) selectRows(ctx context.Context, rq db.RowQuery, run func(text string, args []any) error) (filtering bool, err error) {
+	rq, types, err := s.prepare(ctx, rq)
+	if err != nil {
+		return false, err
 	}
 	rq.Offset = 0
 	text, args, err := db.BuildSelect(db.CQL, rq, nil)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if err := filterArgs(rq.Filters, types, args); err != nil {
-		return nil, err
+		return false, err
 	}
-	start := time.Now()
-	filtered := len(rq.Filters.Active()) > 0
-	res, err := s.run(ctx, text, args, rq.Limit-skip, skip)
-	if err != nil && filtered && needsFiltering(err) {
-		if res, err = s.run(ctx, text+" ALLOW FILTERING", args, rq.Limit-skip, skip); err == nil {
-			res.Message = filteringNote
-		}
+	err = run(text, args)
+	if err != nil && len(rq.Filters.Active()) > 0 && needsFiltering(err) {
+		return true, run(text+" ALLOW FILTERING", args)
 	}
-	if err != nil {
-		return nil, err
-	}
-	res.Duration = time.Since(start)
-	return res, nil
+	return false, err
 }
 
 func needsFiltering(err error) bool { return strings.Contains(err.Error(), "ALLOW FILTERING") }

@@ -185,3 +185,20 @@ func (*schemasFake) Objects(_ context.Context, s string) ([]Object, error) {
 	return []Object{{ObjRef: ObjRef{Schema: s, Name: "t", Kind: KindTable}}}, nil
 }
 func (*schemasFake) Count(context.Context, RowQuery, bool) (Count, error) { return Count{N: 1}, nil }
+
+type cutFake struct{ searchFake }
+
+func (f *cutFake) Caps() Capabilities                         { return Capabilities{Dialect: "redis", ObjectLimit: 3} }
+func (f *cutFake) ObjectTotal(context.Context) (int64, error) { return 9, nil }
+func (f *cutFake) FindObjects(context.Context, string, int) (FoundObjects, error) {
+	return FoundObjects{}, nil
+}
+
+func TestSearchOfANamedKeyThatIsNotListed(t *testing.T) {
+	f := &cutFake{searchFake{counts: map[string]int64{"far": 1}}}
+	var got []SearchHit
+	err := Search(context.Background(), f, SearchOptions{Value: "x", Op: "=", Tables: []string{"far"}}, func(h SearchHit) { got = append(got, h) })
+	if err != nil || len(got) != 1 || got[0].Ref.Name != "far" || got[0].Count != 1 {
+		t.Errorf("%v %+v", err, got)
+	}
+}

@@ -2,14 +2,12 @@ package redis
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -101,46 +99,7 @@ func unhex(c byte) int {
 	return -1
 }
 
-// quoteArg renders s so parseCommand returns it unchanged.
-func quoteArg(s string) string {
-	bare := s != ""
-	for _, r := range s {
-		if !(r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-.:/@%+=,*", r))) {
-			bare = false
-			break
-		}
-	}
-	if bare {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for i := 0; i < len(s); {
-		r, w := utf8.DecodeRuneInString(s[i:])
-		switch {
-		case r == utf8.RuneError && w == 1:
-			fmt.Fprintf(&b, `\x%02x`, s[i])
-		case r == '"' || r == '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case !unicode.IsPrint(r):
-			for _, c := range []byte(s[i : i+w]) {
-				fmt.Fprintf(&b, `\x%02x`, c)
-			}
-		default:
-			b.WriteRune(r)
-		}
-		i += w
-	}
-	b.WriteByte('"')
-	return b.String()
-}
+func quoteArg(s string) string { return db.RedisArg(s) }
 
 func formatCommand(args ...string) string {
 	q := make([]string, len(args))
@@ -257,7 +216,7 @@ func render(res *db.Result, v any, limit int) {
 				res.Truncated = true
 				break
 			}
-			res.Rows = append(res.Rows, []any{e.k, replyCell(e.v)})
+			res.Rows = append(res.Rows, []any{cell(e.k), replyCell(e.v)})
 		}
 		if len(x) == 0 {
 			res.Message = "(empty map)"
@@ -277,11 +236,7 @@ func replyCell(v any) any {
 	case error:
 		return x.Error()
 	}
-	b, err := json.Marshal(jsonable(v))
-	if err != nil {
-		return fmt.Sprint(v)
-	}
-	return string(b)
+	return jsonText(jsonable(v))
 }
 
 func jsonable(v any) any {
@@ -295,11 +250,13 @@ func jsonable(v any) any {
 	case map[any]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
-			out[fmt.Sprint(k)] = jsonable(e)
+			out[db.FormatValue(cell(fmt.Sprint(k)))] = jsonable(e)
 		}
 		return out
 	case error:
 		return x.Error()
+	case string:
+		return db.FormatValue(cell(x)) // bytes that are not text as \x…, not as replacement characters
 	}
 	return finite(v)
 }
@@ -333,11 +290,4 @@ func str(v any) string {
 		return fmt.Sprintf("%g", x)
 	}
 	return fmt.Sprint(v)
-}
-
-func jsonUnmarshal(s string, v any) error {
-	if err := json.Unmarshal([]byte(s), v); err != nil {
-		return fmt.Errorf("decode %q: %w", s, err)
-	}
-	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/store"
 
+	_ "manydb/internal/db/clickhouse"
 	_ "manydb/internal/db/mysql"
 	_ "manydb/internal/db/postgres"
 )
@@ -180,4 +181,53 @@ func TestE2EPostgres(t *testing.T) {
 
 func TestE2EMySQL(t *testing.T) {
 	e2eSQL(t, "mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb")
+}
+
+// ClickHouse answers a statement without ORDER BY in another order each time: Load more has to read on in the open result.
+func TestE2EClickHouseLoadMore(t *testing.T) {
+	h := newRealHarness(t, "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb")
+	tbl := fmt.Sprintf("manydb_e2e_%d", time.Now().UnixNano()%1_000_000)
+	h.press("enter")
+	if h.a.ws() == nil {
+		t.Fatalf("connect failed:\n%s", h.screen())
+	}
+	t.Cleanup(func() { h.query("DROP TABLE " + tbl) })
+	h.query("CREATE TABLE " + tbl + " (g UInt8, id UInt32) ENGINE = MergeTree ORDER BY g")
+	h.query("SYSTEM STOP MERGES " + tbl) // ten parts, read side by side
+	for i := range 10 {
+		h.query(fmt.Sprintf("INSERT INTO %s SELECT number %% 7, number + %d FROM numbers(10000)", tbl, i*10000))
+	}
+	h.prefix("e")
+	q := h.queryTab()
+	q.limit = 5000
+	once := func() (rows int) {
+		t.Helper()
+		rows = len(q.res[0].raw.Rows)
+		seen := map[any]bool{}
+		for _, r := range q.res[0].raw.Rows {
+			seen[r[0]] = true
+		}
+		if len(seen) != rows {
+			t.Fatalf("%d rows, %d different", rows, len(seen))
+		}
+		return rows
+	}
+	for _, lose := range []bool{false, true} { // true: the open result is gone after three pages, so the statement runs again
+		q.ed.SetText("SELECT id + 0 FROM " + tbl)
+		h.run("run_current")
+		q.focusResults = true
+		for n := 1; q.res[0].trunc; n++ {
+			once()
+			if lose && n == 3 {
+				h.query("ALTER TABLE " + tbl + " MODIFY COMMENT 'x'") // a change closes the open results
+			}
+			h.run("load_more")
+			if lose && n == 3 {
+				h.want("ran again")
+			}
+		}
+		if n := once(); n != 100000 {
+			t.Fatalf("%d rows of 100000, after a lost result: %v", n, lose)
+		}
+	}
 }

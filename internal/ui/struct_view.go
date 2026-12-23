@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -34,7 +37,7 @@ const (
 	icCond
 )
 
-type colMeta struct{ orig string }
+type colMeta struct{ orig, opts string } // opts: what the engine says about an index beyond the grid (db.Index.Options)
 
 // loadStructure fetches everything the Structure and Index views need in parallel, reusing cached
 // columns; the DDL (several catalog queries on some engines) arrives separately so it never
@@ -193,8 +196,8 @@ func (t *tableTab) buildStructure(m structureLoadedMsg) {
 		if ix.Primary {
 			continue // the primary key is edited with the primary_key column
 		}
-		irows = append(irows, []any{ix.Name, yesNo(ix.Unique), strings.Join(ix.Columns, ", "), ix.Algorithm, ix.Condition})
-		metas = append(metas, colMeta{orig: ix.Name})
+		irows = append(irows, []any{ix.Name, yesNo(ix.Unique), db.JoinKeys(ix.Columns, t.hasCol), ix.Algorithm, ix.Condition})
+		metas = append(metas, colMeta{orig: ix.Name, opts: ix.Options})
 	}
 	ig.SetData([]gridCol{{Name: "index_name"}, {Name: "is_unique"}, {Name: "column_name"}, {Name: "algorithm"}, {Name: "condition"}}, irows)
 	for i := range metas {
@@ -207,6 +210,10 @@ func (t *tableTab) buildStructure(m structureLoadedMsg) {
 
 	t.composeDDL()
 	t.ddlTop = 0
+}
+
+func (t *tableTab) hasCol(name string) bool {
+	return slices.ContainsFunc(t.loaded.cols, func(c db.Column) bool { return c.Name == name })
 }
 
 // noEdits: the rows of views cannot be edited, nor those of some engines, and nothing can on a read_only connection.
@@ -230,6 +237,16 @@ func cellStr(v any) string {
 		return ""
 	}
 	return strings.TrimSpace(db.FormatValue(v))
+}
+
+// nameCell is a name as typed; one that was not touched keeps the blanks the server has at its ends.
+func nameCell(r *gridRow, col int) string {
+	if s, ok := r.Cur[col].(string); ok && r.State != rowNew {
+		if m, ok := r.Meta.(colMeta); ok && m.orig == s {
+			return s
+		}
+	}
+	return cellStr(r.Cur[col])
 }
 
 func (t *tableTab) oldDef() *db.TableDef {
@@ -262,14 +279,14 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 		if r.State == rowDeleted {
 			continue
 		}
-		name, typ := cellStr(r.Cur[scName]), cellStr(r.Cur[scType])
+		name, typ := nameCell(r, scName), cellStr(r.Cur[scType])
 		if name == "" || typ == "" {
 			return nil, fmt.Errorf("every column needs a name and a data type")
 		}
-		if seen[strings.ToLower(name)] {
+		if seen[name] { // exact: PostgreSQL has "ID" next to "id", and a server that does not says so itself
 			return nil, fmt.Errorf("duplicate column name %q", name)
 		}
-		seen[strings.ToLower(name)] = true
+		seen[name] = true
 		live[fkKey(r, name)] = true
 		c := db.Column{Name: name, Type: typ, Nullable: cellStr(r.Cur[scNull]) == "YES", Extra: cellStr(r.Cur[scExtra])}
 		if r.State != rowNew {
@@ -293,19 +310,17 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 		if r.State == rowDeleted {
 			continue
 		}
-		name := cellStr(r.Cur[icName])
-		var cols []string
-		for _, c := range strings.Split(cellStr(r.Cur[icCols]), ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				cols = append(cols, c)
-			}
-		}
+		name := nameCell(r, icName)
+		cols := db.SplitKeys(cellStr(r.Cur[icCols]), func(n string) bool { return seen[n] || t.hasCol(n) })
 		if name == "" || len(cols) == 0 {
 			return nil, fmt.Errorf("every index needs a name and at least one column")
 		}
 		ix := db.Index{Name: name, Columns: cols, Unique: cellStr(r.Cur[icUnique]) == "YES"}
 		if r.State != rowNew { // keep the attributes the grid does not edit
 			ix.Algorithm, ix.Condition = cellStr(r.Cur[icAlgo]), cellStr(r.Cur[icCond])
+			if m, ok := r.Meta.(colMeta); ok {
+				ix.Options = m.opts
+			}
 		}
 		d.Indexes = append(d.Indexes, ix)
 	}
@@ -321,8 +336,8 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 			d.ForeignKeys = append(d.ForeignKeys, fk)
 		}
 	}
-	for k, fk := range t.fkEdits {
-		if fk != nil && live[k] {
+	for _, k := range slices.Sorted(maps.Keys(t.fkEdits)) { // in order: the preview and what is sent are planned apart
+		if fk := t.fkEdits[k]; fk != nil && live[k] {
 			d.ForeignKeys = append(d.ForeignKeys, *fk)
 		}
 	}
@@ -341,6 +356,27 @@ func (t *tableTab) commitStructure() tea.Cmd {
 	if !t.structPending() && !t.creating {
 		return t.ws.a.say("no structure changes")
 	}
+	if t.creating {
+		return t.sendStructure()
+	}
+	sess, ref, old := t.ws.sess, t.ref, t.oldDef()
+	return t.ws.liveCmd(func() func() tea.Cmd {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		live, err := loadDef(ctx, sess, ref)
+		return func() tea.Cmd {
+			if err != nil {
+				return t.ws.a.fail(err)
+			}
+			if what := db.ChangedSince(old, &live); what != "" { // the draft does not know it, so the plan would drop it or put it back
+				return t.ws.a.fail(fmt.Errorf("the table was changed since you opened it (%s): reload, then make your change again", what))
+			}
+			return t.sendStructure()
+		}
+	})
+}
+
+func (t *tableTab) sendStructure() tea.Cmd {
 	stmts, err := t.structStatements()
 	if err != nil {
 		return t.ws.a.fail(err)
@@ -719,6 +755,16 @@ func fkKey(r *gridRow, name string) string {
 	return name
 }
 
+func anyName(string) bool { return true }
+
+// fkTable names the table a key refers to, with its schema when that is another one.
+func (t *tableTab) fkTable(fk db.ForeignKey) string {
+	if fk.RefSchema != "" && fk.RefSchema != t.ref.Schema && (t.ref.Schema != "" || t.ws.caps.Schemas) {
+		return fk.RefSchema + "." + fk.RefTable
+	}
+	return fk.RefTable
+}
+
 // fkForm edits the foreign key of the column under the cursor (create, change or delete).
 func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 	if !t.ws.caps.ForeignKeys {
@@ -728,7 +774,7 @@ func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 	if r == nil {
 		return nil
 	}
-	col := cellStr(r.Cur[scName])
+	col := nameCell(r, scName)
 	if col == "" {
 		return nil
 	}
@@ -757,10 +803,10 @@ func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 	acts := []string{"NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"}
 	v := map[string]string{"table": tables[0], "cols": "id", "upd": "NO ACTION", "del": "NO ACTION", "remove": "false"}
 	if cur != nil {
-		v["table"], v["cols"] = cur.RefTable, strings.Join(cur.RefColumns, ", ")
+		v["table"], v["cols"] = t.fkTable(*cur), db.JoinKeys(cur.RefColumns, anyName)
 		v["upd"], v["del"] = orDefault(cur.OnUpdate, "NO ACTION"), orDefault(cur.OnDelete, "NO ACTION")
-		if !contains(tables, cur.RefTable) {
-			tables = append(tables, cur.RefTable)
+		if !contains(tables, v["table"]) {
+			tables = append(tables, v["table"])
 		}
 	}
 	f := newForm("Foreign key on "+col, []formField{
@@ -775,16 +821,13 @@ func (t *tableTab) fkForm(g *Grid) tea.Cmd {
 			g.SetCell(nil)
 			return nil
 		}
-		var refCols []string
-		for _, c := range strings.Split(vals["cols"], ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				refCols = append(refCols, c)
-			}
-		}
+		refCols := db.SplitKeys(vals["cols"], anyName)
 		fk := &db.ForeignKey{Columns: []string{col}, RefSchema: t.ref.Schema, RefTable: vals["table"], RefColumns: refCols, OnUpdate: vals["upd"], OnDelete: vals["del"]}
 		if cur != nil {
-			fk.Name = cur.Name
-			fk.Columns = cur.Columns
+			fk.Name, fk.Columns, fk.Options = cur.Name, cur.Columns, cur.Options
+			if vals["table"] == t.fkTable(*cur) {
+				fk.RefSchema, fk.RefTable = cur.RefSchema, cur.RefTable
+			}
 		}
 		t.fkEdits[key] = fk
 		g.SetCell(fkText(*fk, col))

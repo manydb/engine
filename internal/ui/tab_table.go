@@ -601,6 +601,7 @@ func (t *tableTab) fill(res *db.Result) {
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
+	t.grid.SetDocs(res.Docs)
 	if first {
 		t.restoreWidths() // widths dragged with the mouse in an earlier session
 	}

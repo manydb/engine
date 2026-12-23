@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"manydb/internal/config"
+	"manydb/internal/db"
 )
 
 func TestLoadMoreReadsOnInTheOpenCursor(t *testing.T) {
@@ -237,5 +239,28 @@ func TestCommitRefreshesTheGrownResult(t *testing.T) {
 	h.press("enter")
 	if rv := h.queryTab().curResult(); rv.rows != 4 || rv.grid.HasPending() || rv.page != 2 || len(h.fake.applied) != 1 {
 		t.Fatalf("%d rows, page %d, applied %d", rv.rows, rv.page, len(h.fake.applied))
+	}
+}
+
+// The answer of a cancelled statement is dropped, but not that its write is saved.
+func TestALateAnswerSaysThatItIsSaved(t *testing.T) {
+	for _, c := range []struct {
+		stmt string
+		err  error
+		want string
+	}{{"UPDATE t SET a = 1", nil, "what it changed is saved"}, {"UPDATE t SET a = 1", db.Unconfirmed(context.Canceled), "may have been saved"}, {"SELECT 1", nil, ""}, {"UPDATE t SET a = 1", context.Canceled, ""}} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.prefix("e")
+		q := h.queryTab()
+		q.running = true
+		batch := q.batch
+		q.Cancel()
+		q.Handle(queryDoneMsg{batch: batch, stmt: db.Stmt{Text: c.stmt}, res: &db.Result{}, err: c.err})
+		if c.want == "" {
+			h.wantNot("The cancel came too late")
+		} else {
+			h.want("The cancel came too late")
+		}
 	}
 }

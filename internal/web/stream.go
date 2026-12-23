@@ -178,6 +178,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer run.release()
+	defer ss.startRun(r, run.tab)()
 	ev, err := newSSE(r)
 	if err != nil {
 		return nil, err

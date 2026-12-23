@@ -67,6 +67,7 @@ type session struct {
 	order    []string
 	plans    map[string]*plan
 	colCache map[db.ObjRef][]db.Column
+	late     map[string]*lateRun // query tab -> its running or cancelled batch (guarded by mu)
 	applying bool
 	notices  map[string]string // notice id -> the result's message
 	noticeQ  []string

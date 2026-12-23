@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ CREATE TABLE old_y (id int PRIMARY KEY, x int REFERENCES old_x (id));
 ALTER TABLE old_x ADD CONSTRAINT old_x_y FOREIGN KEY (y) REFERENCES old_y (id);
 CREATE TABLE old_log (id int PRIMARY KEY, at timestamp, code varchar(20) REFERENCES a_customer (code));
 CREATE INDEX log_at ON old_log (at);
+CREATE TABLE pair (id int PRIMARY KEY, a int, b int, CONSTRAINT pair_key UNIQUE (a), CONSTRAINT pair_was UNIQUE (b));
 `
 const pgNew = `
 CREATE TYPE mood AS ENUM ('ok', 'sad');
@@ -41,6 +43,7 @@ CREATE TABLE new_y (id int PRIMARY KEY, x int REFERENCES new_x (id), region int,
 ALTER TABLE new_x ADD CONSTRAINT new_x_y FOREIGN KEY (y) REFERENCES new_y (id);
 CREATE TABLE new_log (id serial PRIMARY KEY, at timestamp);
 CREATE INDEX log_at ON new_log (at);
+CREATE TABLE pair (id int PRIMARY KEY, a int, b int, CONSTRAINT pair_key UNIQUE (a, b)); CREATE INDEX pair_was ON pair (b);
 `
 const myOld = "CREATE TABLE same (id int AUTO_INCREMENT PRIMARY KEY, note varchar(50) DEFAULT 'a.b', KEY n (note(10)));" +
 	"CREATE TABLE a_customer (id int PRIMARY KEY, code varchar(20) NOT NULL, `odd ``name` text, legacy int NOT NULL DEFAULT 7, state enum('new','old','gone') DEFAULT 'new', UNIQUE KEY cust_code (code)) ;" +
@@ -160,6 +163,25 @@ func TestMigrationRoundTripPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Run(cur, func(t *testing.T) { roundTrip(t, s, s, "mig_from", "Mig to") })
+	}
+	to := read(t, s, "Mig to")
+	Rebase(to, "mig_from")
+	m, err := PlanMigration(read(t, s, "mig_from"), to, s.PlanTable, MigrationOptions{Dialect: "postgres", Drops: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	marks := map[string]string{} // of the keys that are replaced and keep their names
+	for _, st := range m.Up {
+		for _, k := range []string{"cust_key", "pair_key"} {
+			if strings.Contains(st.Text, `"`+k+`"`) {
+				for _, mk := range st.Marks {
+					marks[k] += mk.Kind + ";"
+				}
+			}
+		}
+	}
+	if want := map[string]string{"cust_key": MayFail + ";", "pair_key": MayFail + ";"}; !maps.Equal(marks, want) {
+		t.Errorf("marks %v, want %v", marks, want)
 	}
 }
 

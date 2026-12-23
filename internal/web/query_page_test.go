@@ -93,21 +93,14 @@ func TestExecPageOrderByAsksInSafeMode(t *testing.T) {
 	}
 }
 
-// CQL and PartiQL have no derived tables: the page is not sent as a subquery (Cassandra answered
-// "no viable alternative at input '('"); the engine's capability turns it off with a reason.
-func TestExecPageNotAvailableWithoutSubqueries(t *testing.T) {
+// CQL and PartiQL have no derived tables, but the statement itself can run again.
+func TestExecPageWithoutSubqueries(t *testing.T) {
 	e, rf := richEnv(t, nil)
-	e.fake.capsFn = func() db.Capabilities {
-		return db.Capabilities{Dialect: "cql", Editor: "sql", NoSubquery: true}
-	}
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "cql", Editor: "sql"} }
 	id := e.open()
-	n := len(rf.execs)
 	r := e.ok("POST", "/api/sessions/"+id+"/exec/page", map[string]any{"text": "select * from t", "limit": 1, "offset": 5})
-	if r["supported"] != false || r["reason"] != "load more is not available for this engine" {
-		t.Fatalf("page = %v", r)
-	}
-	if len(rf.execs) != n {
-		t.Fatalf("a subquery was sent: %v", rf.execs[n:])
+	if r["supported"] != true || r["replace"] != true || rf.execs[len(rf.execs)-1] != "select * from t" {
+		t.Fatalf("page = %v %v", r, rf.execs)
 	}
 }
 
@@ -397,5 +390,16 @@ func TestStreamedResultCarriesItsCursor(t *testing.T) {
 	p.cursor = field("cursor")
 	if r := p.more(field("resultId"), 2); ids(r) != "3 4" || len(cf.execs) != 1 {
 		t.Fatalf("%v %v", r, cf.execs)
+	}
+}
+
+// DynamoDB and Elasticsearch send a document with each row: the rows Load more adds bring theirs.
+func TestAddPageKeepsDocuments(t *testing.T) {
+	cols := []db.ResultColumn{{Name: "id"}}
+	c := &cached{cols: []db.Column{{Name: "id", PK: true}}, res: &db.Result{HasRows: true, Columns: cols, Rows: [][]any{{"2"}}, Docs: []string{"b"}}}
+	ss := &session{o: &ui.Opened{Sess: &fakeSess{}}, results: map[string]*cached{"r": c}}
+	out, err := ss.addPage(pageReq{ResultID: "r"}, c, &db.Result{HasRows: true, Columns: cols, Rows: [][]any{{"1"}, {"2"}, {"3"}}, Docs: []string{"a", "b", "c"}}, true)
+	if err != nil || strings.Join(out.Docs, "") != "ac" || len(out.Cells) != 2 {
+		t.Fatalf("%v %q %v", err, out.Docs, out.Cells)
 	}
 }
