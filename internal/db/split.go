@@ -287,7 +287,7 @@ func batchLine(dialect, text string, i int) int {
 
 // bodyScan tells whether a ';' is still inside a routine body, where it ends an inner statement:
 //   - sqlite: CREATE TRIGGER ... BEGIN ...; END (CASE ... END inside is counted)
-//   - oracle: an anonymous block (BEGIN / DECLARE) or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
+//   - oracle: an anonymous block (BEGIN / DECLARE), WITH FUNCTION ... or CREATE ... PROCEDURE, FUNCTION, TRIGGER, PACKAGE or TYPE
 //     BODY runs to a line holding only /
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
@@ -387,7 +387,7 @@ func bodyOf(dialect string, up []string) bodyKind {
 	switch {
 	case dialect == "cql" && up[0] == "BEGIN":
 		return cqlBatch
-	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE"):
+	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE" || up[0] == "WITH" && len(up) > 1 && (up[1] == "FUNCTION" || up[1] == "PROCEDURE")):
 		return batchBody
 	case up[0] != "CREATE" && up[0] != "ALTER":
 		return noBody

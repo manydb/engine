@@ -78,6 +78,10 @@ func (b *builder) where(key []KeyVal) {
 			continue
 		}
 		b.raw(" = ")
+		if e, ok := k.Val.(Expr); ok { // a literal the driver wrote itself
+			b.raw(string(e))
+			continue
+		}
 		b.arg(k.Val)
 	}
 }
