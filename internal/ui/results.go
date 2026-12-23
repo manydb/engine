@@ -71,7 +71,7 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 		return t.ws.a.say("a query is already running; cancel it first")
 	case rv.cursor != nil:
 		return t.nextPage(rv)
-	case !db.IsReadOnly(t.ws.caps.Dialect, rv.stmt):
+	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
 	}
 	t.override, t.replace, t.grow = cur*2, t.rc, rv.grid != nil && rv.grid.Editable

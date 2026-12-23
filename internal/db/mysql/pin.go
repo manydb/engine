@@ -29,7 +29,7 @@ func (s *session) Pin(ctx context.Context) (db.Session, error) {
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(1)
 	pool.SetConnMaxIdleTime(0) // never recycle: the connection holds the session state
-	p.pool = pool
+	p.pool, p.opened = pool, p.Caps().Strings
 	if sc := db.ScriptOf(ctx); sc != nil {
 		return script{pinned{p}, s, sc}, nil
 	}
@@ -61,7 +61,7 @@ func verb(stmt string) (int, bool) {
 
 func (s script) Apply(ctx context.Context, stmts []db.Statement) error {
 	for _, st := range stmts {
-		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
+		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 			return errReadOnly
 		}
 	}
@@ -132,8 +132,11 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	db.YieldCursors(db.CursorServer(s.conn))
+	if s.multibyte() && !strings.Contains(s.opened, db.LexMultibyte) {
+		return errMultibyte
+	}
 	for i, st := range stmts {
-		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly("mysql", st.Text) {
+		if s.conn.ReadOnly && !st.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), st.Text) {
 			return errReadOnly
 		}
 		if err := applyOne(ctx, s.db(), stmts, i); err != nil {

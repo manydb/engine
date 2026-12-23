@@ -115,7 +115,7 @@ func Run(ctx context.Context, sess db.Session, cells []Cell, o Options) []Output
 	if o.Timeout <= 0 {
 		o.Timeout = 60 * time.Second
 	}
-	dialect := sess.Caps().Dialect
+	dialect := sess.Caps().Lexer()
 	out := make([]Output, len(cells))
 	for i, c := range cells {
 		switch {

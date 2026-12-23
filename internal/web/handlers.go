@@ -648,7 +648,8 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	if err := checkSyntax(dialect, req.Syntax, req.Text); err != nil {
 		return nil, 0, nil, run, err
 	}
-	stmts = db.Split(dialect, req.Text)
+	caps := ss.capsOf(cmp.Or(req.Pin, req.Tab))
+	stmts = db.Split(caps.Lexer(), req.Text)
 	if req.Current {
 		st, ok := db.StatementAt(stmts, req.Offset)
 		if !ok {
@@ -666,7 +667,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		if req.ParamFormat != "" {
 			pf = db.ParamFormat(req.ParamFormat)
 		}
-		names := paramNames(stmts, pf, dialect)
+		names := paramNames(stmts, pf, caps.Lexer())
 		var missing bool
 		for _, n := range names {
 			if _, ok := req.Vars[n]; !ok { // a nil map (no "vars") and {} both land here
@@ -676,8 +677,9 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		if missing {
 			return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: map[string]any{"params": names}}
 		}
+		lexer := caps.BindLexer(stmts)
 		for i := range stmts {
-			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, dialect)
+			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, lexer)
 		}
 	}
 	gated := make([]db.Statement, len(stmts))
@@ -685,10 +687,10 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 	for i, st := range stmts {
 		gated[i], shown[i] = db.Statement{Text: st.Text}, st.Text
 	}
-	if err := ss.readOnlyViolation(gated); err != nil {
+	if err := ss.readOnlyViolationAs(caps.Lexer(), gated); err != nil {
 		return nil, 0, nil, run, err
 	}
-	g := ss.gate(gated)
+	g := ss.gateAs(caps.Lexer(), gated)
 	if err := ss.check(g, req.Confirmed, req.Password); err != nil {
 		if ae, ok := err.(*apiErr); ok {
 			ae.Extra["statements"] = shown

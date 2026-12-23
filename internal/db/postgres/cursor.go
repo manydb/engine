@@ -55,7 +55,7 @@ func (r *rowReader) page(limit int) *db.Result {
 // as it was sent, instead of a DECLAREd cursor: the first page then costs, plans and fails exactly as Exec does.
 // The server waits with the rest until it is read; meanwhile the statement keeps its snapshot and ACCESS SHARE lock.
 func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
-	if !s.cursors || limit <= 0 || !db.CursorStatement("postgres", stmt) {
+	if !s.cursors || limit <= 0 || !db.CursorStatement(s.Caps().Lexer(), stmt) {
 		res, err := s.Exec(ctx, stmt, limit)
 		return res, nil, err
 	}

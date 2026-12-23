@@ -363,18 +363,19 @@ func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err 
 
 // gate asks for confirmation / password according to the safe-mode level, then runs run.
 func (w *Workspace) gate(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
-	return w.gateAt(w.where(w.sess.CurrentSchema()), stmts, run)
+	return w.gateAt(w.where(w.sess.CurrentSchema()), w.caps.Lexer(), stmts, run)
 }
 
-// gateAt is gate for statements that go to place (see where).
-func (w *Workspace) gateAt(place string, stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
-	if w.conn.ReadOnly && db.WritesRefused(w.caps.Dialect, stmts) { // every engine, not only the ones whose driver guards itself
+// gateAt is gate for statements that go to place (see where), read by the string rules of the connection they run on
+// (db.Capabilities.Lexer).
+func (w *Workspace) gateAt(place, lexer string, stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
+	if w.conn.ReadOnly && db.WritesRefused(lexer, stmts) { // every engine, not only the ones whose driver guards itself
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
 	readOnly := true
 	lines := []string{"On " + place}
 	for _, s := range stmts {
-		if !s.ReadOnly && !db.IsReadOnly(w.caps.Dialect, s.Text) {
+		if !s.ReadOnly && !db.IsReadOnly(lexer, s.Text) {
 			readOnly = false
 		}
 		lines = append(lines, s.Shown())
@@ -430,7 +431,7 @@ func (w *Workspace) executeOn(sess db.Session, changes []db.Change, stmts []db.S
 	if w.applying {
 		return w.a.say("a change is still being sent; wait for it to finish")
 	}
-	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), stmts, func() tea.Cmd {
+	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
 		if now := w.sess.CurrentDatabase(); sess == w.sess && now != w.shown { // a USE ran while a dialog was up
 			return w.a.fail(fmt.Errorf("nothing was sent: this was prepared on %s, and the connection is on %s now", w.shown, now))
 		}

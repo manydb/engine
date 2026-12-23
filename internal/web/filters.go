@@ -13,7 +13,7 @@ func (s *Server) filtersSQL(ss *session, r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	d, ok := db.DialectFor(ss.o.Sess.Caps().Dialect)
+	d, ok := db.DialectFor(ss.o.Sess.Caps().Lexer())
 	if !ok {
 		return nil, bad("no SQL dialect for %s", ss.conn.Driver)
 	}

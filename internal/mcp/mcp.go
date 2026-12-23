@@ -362,7 +362,8 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 					return nil, fmt.Errorf("%q is disconnected", in.Connection)
 				}
 				dialect := o.sess.Caps().Dialect
-				stmts := db.Split(dialect, in.SQL)
+				lexer := o.sess.Caps().Lexer()
+				stmts := db.Split(lexer, in.SQL)
 				if write {
 					if err := checkTx(o.sess, dialect, stmts); err != nil {
 						return nil, err
@@ -371,7 +372,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				for _, st := range stmts {
 					// shortcut: IsReadOnly is a keyword pre-filter; execute_read_query also runs inside a server-enforced
 					// read-only transaction where the dialect and session support one (see below), otherwise only this filter guards it.
-					ro := db.IsReadOnly(dialect, st.Text)
+					ro := db.IsReadOnly(lexer, st.Text)
 					if w := firstWord(dialect, st.Text); write && scope == "read-write" && (ddl[w] || w == "") {
 						if w == "" {
 							w = "an unclassifiable statement"
@@ -382,7 +383,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return nil, fmt.Errorf("not a read-only statement; use execute_query")
 					}
 					if !write {
-						if fn := db.SideEffect(dialect, st.Text); fn != "" {
+						if fn := db.SideEffect(lexer, st.Text); fn != "" {
 							return nil, fmt.Errorf("%s is not allowed in a read-only query; use execute_query", fn)
 						}
 					}
@@ -564,7 +565,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(t
 					if p.Kind == "button" || p.Kind == "import" {
 						continue
 					}
-					if fn := db.SideEffect(dialect, p.Query); fn != "" {
+					if fn := db.SideEffect(o.sess.Caps().Lexer(), p.Query); fn != "" {
 						return nil, fmt.Errorf("panel %q: %s is not allowed in a read-only query", p.Title, fn)
 					}
 				}

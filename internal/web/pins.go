@@ -61,6 +61,17 @@ func (ss *session) lostTx(tab string) error {
 		Extra: map[string]any{"transactionLost": true, "pinned": !l.auto, "inTx": false, "autoPinned": false}}
 }
 
+// capsOf are the capabilities of the connection a tab runs on: a SET on a pinned one may have changed how it reads strings.
+func (ss *session) capsOf(tab string) db.Capabilities {
+	ss.pinMu.Lock()
+	p := ss.pins[tab]
+	ss.pinMu.Unlock()
+	if p != nil {
+		return p.Caps()
+	}
+	return ss.o.Sess.Caps()
+}
+
 func isPinner(s db.Session) bool { _, ok := s.(db.Pinner); return ok }
 
 // pinned is the session a query tab runs on: its dedicated connection (made on first use) when the tab

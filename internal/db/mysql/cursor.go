@@ -18,7 +18,7 @@ var _ db.CursorExecer = (*session)(nil)
 // ExecCursor is Exec that leaves a cut SELECT open (see db.CursorExecer). The driver has no server-side cursors
 // (COM_STMT_FETCH), so the unread rest of the result stays in the socket and the server waits to send it.
 func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.Result, db.Cursor, error) {
-	if !s.cursors || s.pinned || limit <= 0 || !db.CursorStatement("mysql", stmt) {
+	if !s.cursors || s.pinned || limit <= 0 || !db.CursorStatement(s.Caps().Lexer(), stmt) {
 		res, err := s.Exec(ctx, stmt, limit)
 		return res, nil, err
 	}

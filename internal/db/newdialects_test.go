@@ -211,7 +211,7 @@ func TestPlanSQLNewDialects(t *testing.T) {
 	}
 	// backslashes in the display literal follow the engine's string rules
 	bs := []Change{{Kind: Update, ObjRef: ref, Key: []KeyVal{{Col: "id", Val: int64(1)}}, Set: []KeyVal{{Col: "a", Val: `a\b'c`}}}}
-	for name, want := range map[string]string{"snowflake": `'a\\b''c'`, "bigquery": `'a\\b''c'`, "oracle": `'a\b''c'`, "mssql": `'a\b''c'`} {
+	for name, want := range map[string]string{"snowflake": `'a\\b''c'`, "bigquery": `'a\\b\'c'`, "oracle": `'a\b''c'`, "mssql": `'a\b''c'`} {
 		st, _ := PlanSQL(dialect(t, name), bs)
 		if !strings.Contains(st[0].Display, want) {
 			t.Errorf("%s display: %s", name, st[0].Display)

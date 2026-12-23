@@ -97,7 +97,7 @@ type tableTab struct {
 }
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
-	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Dialect}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
+	t := &tableTab{ws: ws, id: id, ref: ref, grid: &Grid{Dialect: ws.caps.Lexer()}, limit: ws.a.d.Cfg.General.RowLimit, hidden: map[string]bool{}}
 	t.grid.Editable = ref.Kind == db.KindTable && !ws.caps.NoEdit
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table

@@ -162,7 +162,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	f := newForm("Export "+plural(len(refs), "table")+": one file each", fields, func(v map[string]string) tea.Cmd {
 		folder := homePath(strings.TrimSpace(v["folder"]))
 		fm := export.Format(v["format"])
-		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Dialect, Structure: v["structure"] == "true" && fm == "sql"}
+		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Lexer(), Structure: v["structure"] == "true" && fm == "sql"}
 		ext := export.Ext(base)
 		paths, taken := make([]string, len(refs)), map[string]bool{}
 		for i, r := range refs {
