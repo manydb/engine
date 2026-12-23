@@ -693,6 +693,7 @@ type pendingRow struct {
 	state rowState
 	key   string
 	set   map[string]any // by column name: a reload can bring other columns
+	src   map[string]any // the same of gridRow.Src
 	doc   string
 }
 
@@ -717,6 +718,12 @@ func (g *Grid) pendingRows() []pendingRow {
 		}
 		for c := range r.Dirty {
 			p.set[g.Cols[c].Name] = r.Cur[c]
+		}
+		for c, v := range r.Src {
+			if p.src == nil {
+				p.src = map[string]any{}
+			}
+			p.src[g.Cols[c].Name] = v
 		}
 		out = append(out, p)
 	}
@@ -754,6 +761,9 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 			r := &gridRow{Cur: make([]any, len(g.Cols)), State: rowNew, Doc: p.doc}
 			for c := range r.Cur {
 				r.Cur[c] = db.Default
+				if p.src != nil {
+					r.Src = append(r.Src, p.src[g.Cols[c].Name])
+				}
 			}
 			i, g.Rows = len(g.Rows), append(g.Rows, r)
 		}

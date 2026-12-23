@@ -81,12 +81,17 @@ func TestPutBackFindsRowsByKey(t *testing.T) {
 	g.SetCell("B")
 	g.row = 2
 	g.SetCell("C")
+	g.row = 0
+	g.DuplicateRows() // the copy keeps the values behind it, which say what its cells hold
 	keep := g.pendingRows()
 	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "extra"}, {Name: "name"}}, [][]any{{int64(2), nil, "b2"}, {int64(9), nil, "z"}})
 	if lost := g.putBack(keep); lost != 1 {
 		t.Errorf("%d lost", lost)
 	}
-	if ch := g.Changes(db.ObjRef{Name: "t"}); len(ch) != 1 || ch[0].Key[0].Val != int64(2) || ch[0].Set[0] != (db.KeyVal{Col: "name", Val: "B"}) {
+	if ch := g.Changes(db.ObjRef{Name: "t"}); len(ch) != 2 || ch[0].Key[0].Val != int64(2) || ch[0].Set[0] != (db.KeyVal{Col: "name", Val: "B"}) {
 		t.Errorf("%+v", ch)
+	}
+	if r := g.Rows[len(g.Rows)-1]; r.State != rowNew || len(r.Src) != 3 || r.Src[0] != int64(1) || r.Src[1] != nil || r.Src[2] != "a" {
+		t.Errorf("the copy: %+v", r)
 	}
 }
