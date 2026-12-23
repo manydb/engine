@@ -90,7 +90,7 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// WithColumns tells the filters about the types of the columns they name.
+// WithColumns tells the filters, and on PostgreSQL the sort, about the types of the columns they name.
 // Oracle: a CHAR(5) that holds ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two
 // CHARs are compared without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
 // Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
@@ -109,6 +109,10 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 			}
 		}
 		if d.Name == "postgres" {
+			d.unsorted = map[string]bool{}
+			for _, c := range cols {
+				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(strings.ToLower(c.Type), "[]"))
+			}
 			return d
 		}
 		d.number = map[string]string{}
@@ -593,6 +597,9 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 		o := make([]string, len(sort), len(sort)+len(q.Tie))
 		for i, s := range sort {
 			o[i] = d.Quote(s.Column)
+			if d.unsorted[s.Column] {
+				o[i] = d.CastText(o[i])
+			}
 			if s.Desc {
 				o[i] += " DESC"
 			}
