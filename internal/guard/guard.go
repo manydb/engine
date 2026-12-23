@@ -128,6 +128,14 @@ func (s *session) Definitions(ctx context.Context, names db.Names) ([]*db.Defini
 	return nil, false, nil
 }
 
+// TableSource forwards db.TableSourcer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
+	if r, ok := s.Session.(db.TableSourcer); ok {
+		return r.TableSource(ctx, ref)
+	}
+	return nil, nil
+}
+
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
 	if s.o.Audit == nil {
 		return nil

@@ -129,8 +129,8 @@ func (w *Workspace) restoreTabs() tea.Cmd {
 					if err != nil || q.Shared || t.closed || t.savedAs != "" {
 						return nil
 					}
-					t.savedAs, t.lastAuto = q.Path, ot.Text
-					return t.autoSave() // typed meanwhile
+					t.edits(q.Path, ot.Text, ot.Text) // not q.SQL: another text in the file is a change made meanwhile
+					return t.autoSave()               // typed meanwhile
 				}))
 			}
 		}

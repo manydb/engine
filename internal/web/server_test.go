@@ -120,8 +120,8 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 func (f *fakeSess) Plan(ch []db.Change) ([]db.Statement, error) {
 	f.changes = ch
 	var out []db.Statement
-	for _, c := range ch {
-		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name)})
+	for i, c := range ch {
+		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name), Change: i + 1})
 	}
 	return out, nil
 }
