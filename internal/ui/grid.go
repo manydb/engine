@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -615,8 +616,8 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			keyCols = append(keyCols, i)
 		}
 	}
-	var deletes, updates, inserts []db.Change
-	for _, r := range g.Rows {
+	var out []db.Change
+	for _, r := range g.changed() {
 		key := func() []db.KeyVal {
 			kv := make([]db.KeyVal, len(keyCols))
 			for i, c := range keyCols {
@@ -632,9 +633,9 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
-			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set, Like: r.Doc})
+			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: set, Like: r.Doc})
 		case r.State == rowDeleted:
-			deletes = append(deletes, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
+			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
 		case len(r.Dirty) > 0:
 			var set []db.KeyVal
 			for c := range g.Cols {
@@ -642,11 +643,139 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
-			updates = append(updates, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
+			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
+		}
+	}
+	return out
+}
+
+// changed lists the rows with pending edits in the order their changes are sent.
+func (g *Grid) changed() []*gridRow {
+	var deletes, updates, inserts []*gridRow
+	for _, r := range g.Rows {
+		switch {
+		case r.State == rowNew:
+			inserts = append(inserts, r)
+		case r.State == rowDeleted:
+			deletes = append(deletes, r)
+		case len(r.Dirty) > 0:
+			updates = append(updates, r)
 		}
 	}
 	// deletes first, inserts last: a key freed by a delete or update can be reused by an insert
 	return append(append(deletes, updates...), inserts...)
+}
+
+// Saved takes the marks off the changes that a commit stored before it failed; saved is in the order of Changes. A new row
+// goes with its mark: its key may be the server's, which only a reload knows.
+func (g *Grid) Saved(saved []bool) {
+	rows := g.changed()
+	if len(rows) != len(saved) {
+		return
+	}
+	gone := map[*gridRow]bool{}
+	for i, r := range rows {
+		if !saved[i] {
+			continue
+		}
+		if gone[r] = r.State != rowClean; !gone[r] {
+			r.Orig, r.Dirty = r.Cur, nil
+		}
+	}
+	g.Rows = slices.DeleteFunc(g.Rows, func(r *gridRow) bool { return gone[r] })
+	g.undo, g.redo, g.edit, g.selecting = nil, nil, nil, false // an undo would bring the marks back
+	g.row = clamp(g.row, 0, len(g.Rows)-1)
+	g.scroll()
+}
+
+// pendingRow is a row with pending edits, apart from the rows it was made on.
+type pendingRow struct {
+	state rowState
+	key   string
+	set   map[string]any // by column name: a reload can bring other columns
+	src   map[string]any // the same of gridRow.Src
+	doc   string
+}
+
+// rowKey is what tells a loaded row from the others, as Changes does.
+func (g *Grid) rowKey(r *gridRow) string {
+	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK && !c.Shared })
+	var parts []string
+	for i, c := range g.Cols {
+		if !pk || c.PK && !c.Shared {
+			parts = append(parts, fmt.Sprintf("%q=%t%q", c.Name, db.IsNull(r.Orig[i]), db.FormatValue(r.Orig[i])))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func (g *Grid) pendingRows() []pendingRow {
+	var out []pendingRow
+	for _, r := range g.changed() {
+		p := pendingRow{state: r.State, set: map[string]any{}, doc: r.Doc}
+		if r.State != rowNew {
+			p.key = g.rowKey(r)
+		}
+		for c := range r.Dirty {
+			p.set[g.Cols[c].Name] = r.Cur[c]
+		}
+		for c, v := range r.Src {
+			if p.src == nil {
+				p.src = map[string]any{}
+			}
+			p.src[g.Cols[c].Name] = v
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// putBack marks the rows of a reloaded grid again and returns how many changes have no place in it any more.
+func (g *Grid) putBack(ps []pendingRow) (lost int) {
+	if len(ps) == 0 {
+		return 0
+	}
+	at := map[string]int{}
+	for i, r := range g.Rows {
+		if k := g.rowKey(r); r.State == rowClean {
+			at[k] = i
+		}
+	}
+	col := map[string]int{}
+	for i, c := range g.Cols {
+		col[c.Name] = i
+	}
+	g.untouched = false
+	for _, p := range ps {
+		i, found := at[p.key]
+		for n := range p.set {
+			if _, ok := col[n]; !ok && p.state != rowNew {
+				found = false
+			}
+		}
+		if !found && p.state != rowNew {
+			lost++
+			continue
+		}
+		if p.state == rowNew {
+			r := &gridRow{Cur: make([]any, len(g.Cols)), State: rowNew, Doc: p.doc}
+			for c := range r.Cur {
+				r.Cur[c] = db.Default
+				if p.src != nil {
+					r.Src = append(r.Src, p.src[g.Cols[c].Name])
+				}
+			}
+			i, g.Rows = len(g.Rows), append(g.Rows, r)
+		}
+		r := g.own(i)
+		r.State = p.state
+		for n, v := range p.set {
+			if c, ok := col[n]; ok {
+				r.Cur[c], r.Dirty[c] = v, true
+			}
+		}
+	}
+	return lost
 }
 
 // edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
