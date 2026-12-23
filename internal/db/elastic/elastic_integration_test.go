@@ -60,6 +60,29 @@ func TestRealServer(t *testing.T) {
 {"create":{"_index":"it_people","_id":"3"}}
 {"name":"Cy","age":null}`)
 
+	// #409: the definition of an alias, run as it stands, leaves the alias as it was
+	exec(`POST /_aliases
+{"actions":[{"add":{"index":"it_people","alias":"it_some","filter":{"term":{"email":"ann@example.com"}},"index_routing":"r1","search_routing":"r1,r2","is_write_index":true,"is_hidden":true}}]}`)
+	aliasOf := func() string {
+		raw, err := s.(*session).do(ctx, "GET", "/_alias/it_some", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	was := aliasOf()
+	def, err := s.DDL(ctx, db.ObjRef{Name: "it_some", Kind: db.KindView})
+	if err != nil || !strings.Contains(was, "ann@example.com") {
+		t.Fatalf("%s %v", was, err)
+	}
+	if exec(def); aliasOf() != was {
+		t.Errorf("after the definition ran: %s\nbefore: %s", aliasOf(), was)
+	}
+	exec("DELETE /it_people/_alias/it_some")
+	if exec(def); aliasOf() != was {
+		t.Errorf("made again from the definition: %s\nbefore: %s", aliasOf(), was)
+	}
+
 	ref := db.ObjRef{Name: "it_people", Kind: db.KindTable}
 	kinds := map[string]db.Kind{}
 	objs, err := s.Objects(ctx, "")
