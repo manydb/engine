@@ -1214,7 +1214,7 @@ func TestFlowQueryResultStaysReadOnlyWithoutItsKey(t *testing.T) {
 	h.want("Quick look")
 	h.press("esc")
 	h.prefix("i")
-	h.want("is not available here") // add_row does nothing on a read-only result
+	h.want("add row (editable result): nothing to do here") // add_row does nothing on a read-only result
 }
 
 func TestFlowDefaultSafeModeAppliesToConnectionsWithoutOne(t *testing.T) {
