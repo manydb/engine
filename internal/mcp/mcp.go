@@ -675,7 +675,9 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 					case r.Err != nil:
 						m["error"] = r.Err.Error()
 					case r.Panel.Kind == "number":
-						m["number"], _ = sizedValue(r.Number, maxValue)
+						if m["number"] = nil; r.Number != "" { // NULL, or no row
+							m["number"], _ = sizedValue(r.Number, maxValue)
+						}
 					case r.Result != nil:
 						rows, notice := sizedRows(r.Result, room)
 						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""
