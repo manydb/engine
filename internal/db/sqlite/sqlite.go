@@ -32,7 +32,7 @@ var engine = &sqlbase.Engine{
 	Label: "SQLite",
 	Caps: db.Capabilities{
 		Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Transactions: true,
-		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", Explain: "sqlite",
+		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", NoDatabases: true, Explain: "sqlite",
 		Types: strings.Fields("INTEGER REAL TEXT BLOB NUMERIC BOOLEAN DATE DATETIME VARCHAR(255) DECIMAL(10,2) JSON"),
 	},
 	Dialect:     dialect,
@@ -48,6 +48,8 @@ var engine = &sqlbase.Engine{
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
 	Plan:        plan,
+	Source:      source,
+	PlanTable:   planTable,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
@@ -59,7 +61,7 @@ var engine = &sqlbase.Engine{
 // Engine is the SQLite dialect and catalog for a server that holds a SQLite database behind an API (libSQL, Cloudflare D1).
 func Engine(label string) *sqlbase.Engine {
 	e := *engine
-	e.Label, e.Cursor, e.Caps.NoDatabases = label, nil, true
+	e.Label, e.Cursor = label, nil
 	return &e
 }
 

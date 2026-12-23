@@ -708,8 +708,8 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	left := ""
-	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && (db.MovesNames(d, m.stmt.Text) || db.SwitchesDatabase(d, m.stmt.Text)) {
-		left, t.queue = db.NotRun(len(t.queue)), nil
+	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && db.HaltsRun(d, m.stmt.Text) {
+		left, t.queue = db.NotRun(d, m.stmt.Text, len(t.queue)), nil
 	}
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m, left)

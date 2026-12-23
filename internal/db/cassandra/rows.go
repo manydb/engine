@@ -142,13 +142,25 @@ func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 	q.Limit, q.Seek, q.Key = 0, nil, nil
 	_, err := s.selectRows(ctx, q, func(text string, args []any) error {
 		it := s.query(text, args...).PageSize(db.StreamBatch).IterContext(ctx)
-		rd := newReader(it.Columns())
+		rd, err := newReader(it.Columns())
+		if err != nil {
+			it.Close()
+			return err
+		}
 		cols := resultColumns(it.Columns())
 		send := func(rows [][]any) error { return each(&db.Result{HasRows: true, Columns: cols, Rows: rows}) }
 		var rows [][]any
 		sent := false
-		for it.Scan(rd.dest...) {
-			if rows = append(rows, rd.row()); len(rows) == db.StreamBatch {
+		for {
+			row, ok, err := rd.next(it)
+			if err != nil {
+				it.Close()
+				return err
+			}
+			if !ok {
+				break
+			}
+			if rows = append(rows, row); len(rows) == db.StreamBatch {
 				if err := send(rows); err != nil {
 					it.Close()
 					return err

@@ -408,8 +408,10 @@ func sqlReadOnly(lexer, stmt string) bool {
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
 		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
-	case "FROM": // ClickHouse: FROM t SELECT a
-		return dialect == "clickhouse" && !hasWrite(ts)
+	case "FROM": // ClickHouse and DuckDB: FROM t SELECT a
+		return (dialect == "clickhouse" || dialect == "duckdb") && !hasWrite(ts)
+	case "PIVOT", "PIVOT_WIDER", "PIVOT_LONGER", "UNPIVOT", "SUMMARIZE":
+		return dialect == "duckdb" && !hasWrite(ts)
 	case "WITH":
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":

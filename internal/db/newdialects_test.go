@@ -292,3 +292,24 @@ func TestSplitOracleWithFunction(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 }
+
+// #440: DuckDB's statements that only read, besides SELECT.
+func TestDuckDBReads(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"PIVOT pv ON y USING sum(n)": true, "pivot_wider pv on y": true, "(PIVOT pv ON y)": true, "PIVOT (FROM pv WHERE c = 'delete') ON y": true,
+		"UNPIVOT (SELECT 1 a, 2 b) ON a, b": true, "PIVOT_LONGER pv ON y": true, "FROM pv": true, "FROM pv SELECT c": true, "SUMMARIZE pv": true,
+		"WITH q AS (FROM pv) PIVOT q ON y": true,
+		"FROM pv; DELETE FROM pv":          false, "PIVOT pv ON y; DROP TABLE pv": false, "PIVOT (DELETE FROM pv RETURNING *) ON y": false,
+		"FROM (INSERT INTO pv VALUES (1) RETURNING *)": false, "SUMMARIZE DELETE FROM pv RETURNING *": false,
+		"CREATE TABLE x AS PIVOT pv ON y": false, "CREATE TABLE x AS FROM pv": false, "COPY (FROM pv) TO 'x.csv'": false,
+	} {
+		if got := IsReadOnly("duckdb", stmt); got != want {
+			t.Errorf("IsReadOnly(duckdb, %q) = %v", stmt, got)
+		}
+	}
+	for _, d := range []string{"postgres", "sqlite", "mysql", "mssql", "snowflake"} {
+		if IsReadOnly(d, "PIVOT pv ON y") || IsReadOnly(d, "FROM pv") || IsReadOnly(d, "SUMMARIZE pv") {
+			t.Errorf("%s has no such statement", d)
+		}
+	}
+}

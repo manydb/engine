@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -160,5 +161,38 @@ func TestM7ColumnLevelGrants(t *testing.T) {
 	h.press("enter")
 	if f := h.a.overlays[len(h.a.overlays)-1].(*formDlg); f.values()["cols"] != "id, name" {
 		t.Fatalf("revoke form %v", f.values())
+	}
+}
+
+// The account ends with what is ticked: REVOKE ALL also takes what a GRANT before it gave.
+func TestMySQLAttributesRevokeBeforeGrant(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.dialect = "mysql"
+	h.connect()
+	for _, c := range []struct{ have, ticked, want string }{
+		{"ALL", "SELECT", "revoke ALL; attrs SELECT"},
+		{"ALL", "", "revoke ALL"},
+		{"ALL", "ALL,SELECT", "attrs SELECT"},
+		{"SELECT,INSERT", "ALL", "revoke SELECT,INSERT; attrs ALL"},
+		{"SELECT", "SELECT,INSERT", "attrs INSERT"},
+		{"SELECT", "INSERT", "revoke SELECT; attrs INSERT"},
+		{"SELECT", "SELECT", ""},
+	} {
+		w := h.a.ws()
+		items := w.attrItems(nil)
+		for i := range items {
+			items[i].Checked = slices.Contains(strings.Split(c.ticked, ","), items[i].Label)
+		}
+		var got []string
+		for _, ch := range w.attrChanges(db.User{Name: "a", Host: "%", Attrs: strings.Split(c.have, ",")}, items) {
+			privs := ch.User.Attrs
+			if ch.Kind == "revoke" {
+				privs = ch.Grant.Privs
+			}
+			got = append(got, ch.Kind+" "+strings.Join(privs, ","))
+		}
+		if s := strings.Join(got, "; "); s != c.want {
+			t.Errorf("%s -> %s: %q, want %q", c.have, c.ticked, s, c.want)
+		}
 	}
 }

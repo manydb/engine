@@ -74,7 +74,7 @@ func (s *sidebar) importFile() tea.Cmd {
 			path := strings.TrimSpace(v["path"])
 			// the file is opened and parsed in the job, off the UI loop; a failure or a cancel still
 			// refreshes the list and says how far it got
-			w, total, written := s.w, 0, 0
+			w, conn, total, written := s.w, s.w.conn.Name, 0, 0
 			return w.job("import history", func(ctx context.Context, _ db.Session, report func(func() tea.Cmd)) error {
 				defer func() { report(s.readHistory) }()
 				f, err := os.Open(path)
@@ -91,7 +91,7 @@ func (s *sidebar) importFile() tea.Cmd {
 					if err := ctx.Err(); err != nil {
 						return fmt.Errorf("stopped after %d of %d entries: %w", written, total, err)
 					}
-					n, err := w.a.d.Hist.AppendAll(w.conn.Name, es[lo:min(lo+500, len(es))])
+					n, err := w.a.d.Hist.AppendAll(conn, es[lo:min(lo+500, len(es))])
 					written += n
 					if err != nil {
 						return fmt.Errorf("imported %d of %d entries, then: %w", written, total, err)

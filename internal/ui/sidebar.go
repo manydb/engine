@@ -985,7 +985,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	var items []pickItem
 	hint := "Enter: open   Esc: cancel"
 	if !s.w.caps.NoDatabases {
-		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		if !s.w.caps.NoNewDB {
+			items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		}
 		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
 	}
 	for _, d := range dbs {
@@ -1010,12 +1012,14 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases {
+	if s.w.caps.NoDatabases || s.w.caps.NoNewDB {
 		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
 	}
 	noun := s.w.caps.DatabaseNoun
+	mongo := s.w.caps.Dialect == "mongo"
 	s.w.a.push(newForm("New "+noun, []formField{
 		{Key: "name", Label: "Name", Kind: fText},
+		{Key: "collection", Label: "First collection", Kind: fText, Show: func(map[string]string) bool { return mongo }},
 		{Key: "encoding", Label: "Encoding", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "collation", Label: "Collation", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "strategy", Label: "Replication strategy", Kind: fText, Value: "SimpleStrategy", Show: func(map[string]string) bool { return s.w.caps.Dialect == "cql" }},
@@ -1025,7 +1029,12 @@ func (s *sidebar) newDatabase() tea.Cmd {
 		if name == "" {
 			return s.w.a.fail(fmt.Errorf("a %s needs a name", noun))
 		}
-		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"]}, "created")
+		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"], "collection": strings.TrimSpace(v["collection"])}, "created")
+	}).checked(func(v map[string]string) error {
+		if mongo && strings.TrimSpace(v["collection"]) == "" {
+			return errors.New("MongoDB makes a database with its first collection: name one")
+		}
+		return nil
 	}))
 	return nil
 }

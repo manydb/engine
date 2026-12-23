@@ -15,7 +15,8 @@ import (
 //   - A row that is there all the time comes once. What others add, change or remove meanwhile may or may not be seen.
 //   - each is called one batch after another, never at the same time, and at least once: a table without rows gives one
 //     Result with the columns and no rows. A Result is not used again by the driver, so each may keep or change it (the
-//     guard masks it in place). Columns are the same in every batch.
+//     guard masks it in place). Columns are the same in every batch; documents that bring new
+//     fields add theirs at the end.
 //   - An error of each ends the read and is returned as it is.
 //   - An error in the middle is returned after the batches before it were handed out, also when the server ended the
 //     statement or the connection: nil means that every row was read. What was written until then is incomplete.

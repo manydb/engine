@@ -87,7 +87,7 @@ type tableTab struct {
 	loaded              structureLoadedMsg
 	structSeq           int
 	structCancel        []context.CancelFunc
-	fkEdits             map[string]*db.ForeignKey
+	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
@@ -1220,7 +1220,7 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}

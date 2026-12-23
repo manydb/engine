@@ -37,6 +37,11 @@ type PinBackend interface {
 	Pin(ctx context.Context) (Backend, error)
 }
 
+// StreamBackend is a Backend that is no database/sql pool and can still read a whole result bit by bit (see db.RowStreamer).
+type StreamBackend interface {
+	Stream(ctx context.Context, text string, args []any, each func(*db.Result) error) error
+}
+
 // Engine describes one SQL engine. Catalog functions that an engine does not have stay nil.
 type Engine struct {
 	Label   string // "SQLite", used in messages
@@ -52,6 +57,10 @@ type Engine struct {
 	Triggers    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Trigger, error)
 	ForeignKeys func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.ForeignKey, error)
 	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
+	// Source is db.TableDef.Source; PlanTable plans a change between two tables that have one, handled false falls through to
+	// the generic planner.
+	Source    func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
@@ -257,6 +266,13 @@ func (s *Session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 		return nil, nil
 	}
 	return s.E.Indexes(ctx, s, s.Full(ref))
+}
+
+func (s *Session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
+	if s.E.Source == nil {
+		return nil, nil
+	}
+	return s.E.Source(ctx, s, s.Full(ref))
 }
 
 func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {

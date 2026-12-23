@@ -283,7 +283,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 		}
 		s.e = &csvEnc{w: w, c: o.CSV, safe: !o.RawFormulas, noHead: o.NoHeader, null: null}
 	case "json":
-		s.e = &jsonEnc{w: w}
+		s.e = &jsonEnc{w: w, bq: o.Dialect == "bigquery"}
 	case "sql":
 		d, ok := db.DialectFor(o.Dialect)
 		if !ok {
@@ -552,6 +552,7 @@ type jsonEnc struct {
 	w    io.Writer
 	keys [][]byte // the column names as JSON strings, encoded once
 	raw  []bool   // json/jsonb columns: their text is written as nested JSON, not as a string
+	bq   bool     // BigQuery: so are its ARRAY and STRUCT columns, which arrive as JSON text
 	n    int
 	b    bytes.Buffer  // the row being written, reused from row to row
 	enc  *json.Encoder // writes into b
@@ -560,7 +561,7 @@ type jsonEnc struct {
 func (e *jsonEnc) head(cols, types []string) error {
 	e.raw = make([]bool, len(types))
 	for i, t := range types {
-		e.raw[i] = strings.Contains(t, "json")
+		e.raw[i] = strings.Contains(t, "json") || e.bq && (strings.HasPrefix(t, "array<") || strings.HasPrefix(t, "struct<"))
 	}
 	names := distinct(cols)
 	e.keys = make([][]byte, len(names))
@@ -735,6 +736,11 @@ func (e *sqlEnc) row(vals []any) error {
 // lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
 // the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
+	if e.d.Name == "bigquery" {
+		if x, ok, _ := db.BigQueryLiteral(typ, v); ok {
+			return x
+		}
+	}
 	zoned := e.d.Name == "oracle" && (strings.Contains(typ, "time zone") || strings.HasPrefix(typ, "timestamptz"))
 	switch x := v.(type) {
 	case string:
