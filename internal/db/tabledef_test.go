@@ -16,6 +16,9 @@ func TestKeysAsText(t *testing.T) {
 			t.Errorf("%q -> %q -> %q", keys, JoinKeys(keys, isCol), got)
 		}
 	}
+	if got := SplitKeys("`a, b` DESC, `x``y`, `no column`", func(n string) bool { return n == "a, b" || n == "x`y" }); !slices.Equal(got, []string{"a, b DESC", "x`y", "`no column`"}) {
+		t.Errorf("backticks: %q", got)
+	}
 	if got := SplitKeys(` "UPPER" DESC , id,, "no column"`, isCol); !slices.Equal(got, []string{"UPPER DESC", "id", `"no column"`}) {
 		t.Errorf("typed: %q", got)
 	}

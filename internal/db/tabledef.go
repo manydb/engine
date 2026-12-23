@@ -35,23 +35,24 @@ func JoinKeys(keys []string, isColumn func(string) bool) string {
 	return strings.Join(out, ", ")
 }
 
-// SplitKeys reads that line: commas inside brackets and quotes belong to an expression or a name.
+// SplitKeys reads that line: commas inside brackets and quotes belong to an expression or a name. MySQL's backticks quote a
+// name as well.
 func SplitKeys(text string, isColumn func(string) bool) []string {
 	var out []string
 	add := func(s string) {
 		if s = strings.TrimSpace(s); s == "" {
 			return
 		}
-		if s[0] == '"' {
+		if q := s[0]; q == '"' || q == '`' {
 			for i := 1; i < len(s); i++ {
-				if s[i] != '"' {
+				if s[i] != q {
 					continue
 				}
-				if i+1 < len(s) && s[i+1] == '"' {
+				if i+1 < len(s) && s[i+1] == q {
 					i++
 					continue
 				}
-				if name := strings.ReplaceAll(s[1:i], `""`, `"`); isColumn(name) {
+				if name := strings.ReplaceAll(s[1:i], string([]byte{q, q}), string(q)); isColumn(name) {
 					s = name + s[i+1:]
 				}
 				break
