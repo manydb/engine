@@ -32,7 +32,7 @@ func TestExtrasSchedulesDialog(t *testing.T) {
 	})
 	bad.connect()
 	bad.run("schedules")
-	bad.want("not valid")
+	bad.want("✗ error") // listed with the reason; the others run
 	bad.want(`unknown connection "missing"`)
 
 	h = newHarness(t, func(_ *config.Connection, c *config.Config) {

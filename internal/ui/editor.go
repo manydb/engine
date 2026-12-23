@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -103,7 +104,7 @@ type Editor struct {
 }
 
 func NewEditor(dialect string, opts EditorOpts) *Editor {
-	if opts.TabWidth == 0 {
+	if opts.TabWidth < 1 || opts.TabWidth > config.MaxIndentWidth { // a negative count ends the program at the next Tab
 		opts.TabWidth = 4
 	}
 	return &Editor{lines: []string{""}, Dialect: dialect, Opts: opts}
