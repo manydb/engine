@@ -20,14 +20,17 @@ type tok struct {
 //   - clickhouse: backslash escapes (also inside backticks), # and -- comments
 //
 // Whatever the tokenizer cannot decide errs towards "code", never towards "comment".
-func scan(dialect, s string) []tok {
+func scan(dialect, s string) []tok { return scanN(dialect, s, 0) }
+
+// scanN is scan that stops once it has limit tokens (0 = all of them), for callers that only look at the start.
+func scanN(dialect, s string, limit int) []tok {
 	var out []tok
 	n := len(s)
 	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
-	for i := 0; i < n; {
+	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
@@ -394,7 +397,7 @@ func hasAny(toks []string, words ...string) bool {
 }
 
 // hasCode reports whether text has anything besides whitespace and comments (used by Split).
-func hasCode(dialect, text string) bool { return len(scan(dialect, text)) > 0 }
+func hasCode(dialect, text string) bool { return len(scanN(dialect, text, 1)) > 0 }
 
 // readOnlyExtra holds classifiers registered with RegisterReadOnly; they replace the generic one for that dialect.
 var readOnlyExtra = map[string]func(stmt string) bool{}

@@ -272,7 +272,7 @@ func (f *fakeSession) Apply(_ context.Context, st []db.Statement) error {
 
 type harness struct {
 	connected []config.Connection // every connection Connect was called with
-	t         *testing.T
+	t         testing.TB
 	a         *App
 	fake      *fakeSession
 	wait      time.Duration // how long pump waits for a command before treating it as a timer
@@ -280,7 +280,7 @@ type harness struct {
 
 func init() { cancelSettles = 0 } // the fake server ends a query at once
 
-func newHarness(t *testing.T, mutate func(*config.Connection, *config.Config)) *harness {
+func newHarness(t testing.TB, mutate func(*config.Connection, *config.Config)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := config.Defaults()

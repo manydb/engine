@@ -2,6 +2,7 @@
 package export
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -248,11 +249,15 @@ type stream struct {
 	names   []string // output columns, fixed by the first page; later pages are matched by name
 	started bool
 	done    bool // finish ran, so abort has nothing to release
+	out     *bufio.Writer
 	gz      *gzip.Writer
 }
 
 func open(w io.Writer, o Options) (*stream, error) {
-	s := &stream{o: o}
+	// The encoders write a row at a time, and w is a file or a network connection: without the buffer a million
+	// rows were a million write calls.
+	s := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}
+	w = s.out
 	if o.Gzip && !Binary(o.Format) {
 		s.gz = gzip.NewWriter(w)
 		w = s.gz
@@ -366,9 +371,13 @@ func (s *stream) abort() {
 	if d, ok := s.e.(interface{ discard() }); ok { // an export that failed or was cancelled part way
 		d.discard()
 	}
-	if s.gz != nil && !s.done {
+	if s.done {
+		return
+	}
+	if s.gz != nil {
 		s.gz.Close()
 	}
+	s.out.Flush() // what was encoded so far reaches w, as it did when every row was written at once
 }
 
 func (s *stream) finish() error {
@@ -382,9 +391,11 @@ func (s *stream) finish() error {
 		return err
 	}
 	if s.gz != nil {
-		return s.gz.Close()
+		if err := s.gz.Close(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return s.out.Flush()
 }
 
 // ---- csv ----
@@ -526,22 +537,32 @@ func orDef(s, d string) string {
 
 type jsonEnc struct {
 	w    io.Writer
-	cols []string
-	raw  []bool // json/jsonb columns: their text is written as nested JSON, not as a string
+	keys [][]byte // the column names as JSON strings, encoded once
+	raw  []bool   // json/jsonb columns: their text is written as nested JSON, not as a string
 	n    int
+	b    bytes.Buffer  // the row being written, reused from row to row
+	enc  *json.Encoder // writes into b
 }
 
 func (e *jsonEnc) head(cols, types []string) error {
-	e.cols, e.raw = distinct(cols), make([]bool, len(types))
+	e.raw = make([]bool, len(types))
 	for i, t := range types {
 		e.raw[i] = strings.Contains(t, "json")
 	}
+	names := distinct(cols)
+	e.keys = make([][]byte, len(names))
+	for i, c := range names {
+		e.keys[i], _ = json.Marshal(c)
+	}
+	e.enc = json.NewEncoder(&e.b)
+	e.enc.SetEscapeHTML(false)
 	_, err := io.WriteString(e.w, "[")
 	return err
 }
 
 func (e *jsonEnc) row(vals []any) error {
-	var b strings.Builder
+	b := &e.b
+	b.Reset()
 	if e.n > 0 {
 		b.WriteString(",")
 	}
@@ -550,25 +571,34 @@ func (e *jsonEnc) row(vals []any) error {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		k, _ := json.Marshal(e.cols[i])
-		b.Write(k)
+		b.Write(e.keys[i])
 		b.WriteString(": ")
 		if s, ok := v.(string); ok && i < len(e.raw) && e.raw[i] {
-			var c bytes.Buffer
-			if json.Compact(&c, []byte(s)) == nil {
-				b.Write(c.Bytes())
+			at := b.Len()
+			if json.Compact(b, []byte(s)) == nil {
 				continue
 			}
+			b.Truncate(at) // not JSON after all: written as a string below
 		}
-		j, err := jsonMarshal(jsonValue(v))
-		if err != nil {
-			return err
+		switch x := jsonValue(v).(type) { // the encoder's own spelling of these, without going through it
+		case nil:
+			b.WriteString("null")
+		case bool:
+			b.WriteString(strconv.FormatBool(x))
+		case int64:
+			b.Write(strconv.AppendInt(b.AvailableBuffer(), x, 10))
+		case uint64:
+			b.Write(strconv.AppendUint(b.AvailableBuffer(), x, 10))
+		default:
+			if err := e.enc.Encode(x); err != nil {
+				return err
+			}
+			b.Truncate(b.Len() - 1) // the line break Encode ends with
 		}
-		b.Write(j)
 	}
 	b.WriteString("}")
 	e.n++
-	_, err := io.WriteString(e.w, b.String())
+	_, err := e.w.Write(b.Bytes())
 	return err
 }
 
@@ -585,16 +615,6 @@ func (e *jsonEnc) doc(text string) error {
 func (e *jsonEnc) close() error {
 	_, err := io.WriteString(e.w, "\n]\n")
 	return err
-}
-
-func jsonMarshal(v any) ([]byte, error) {
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return []byte(strings.TrimRight(b.String(), "\n")), nil
 }
 
 func jsonValue(v any) any {

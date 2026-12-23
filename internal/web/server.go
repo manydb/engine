@@ -3,8 +3,11 @@
 package web
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
@@ -21,7 +24,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +83,8 @@ type Server struct {
 	sched     scheduler
 	chatOnce  sync.Once
 	chatStore *store.Chats // the default under the data dir, made on first use (chats())
+	dist      fs.FS        // the built web app (the embedded dist folder; tests put their own files here)
+	files     sync.Map     // name -> *webFile: the files of dist as they are served, read and compressed once
 }
 
 func New(o Options) *Server {
@@ -89,6 +96,7 @@ func New(o Options) *Server {
 		o.Token = randID(16)
 	}
 	s := &Server{o: o, sessions: map[string]*session{}}
+	s.dist, _ = fs.Sub(distFS, "dist")
 	for _, d := range o.Cfg.Queries.SharedDirs { // [queries] shared_dirs: listed beside the main folder, read-only
 		if o.Queries != nil {
 			o.Queries.AddDir(expandDir(d))
@@ -400,8 +408,42 @@ func (s *Server) api(h handler) http.HandlerFunc {
 		if v == nil {
 			v = map[string]any{"ok": true}
 		}
+		if acceptsGzip(r) && !sameMachine(r) {
+			writeJSONGzip(w, v)
+			return
+		}
 		writeJSON(w, http.StatusOK, v)
 	}
+}
+
+// sameMachine reports a browser on this computer talking to the server directly: there bytes cost nothing and
+// compressing them only costs time. Through a proxy, a tunnel that says so, or from another address they do.
+func sameMachine(r *http.Request) bool {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	ip := net.ParseIP(h)
+	return err == nil && ip != nil && ip.IsLoopback() && r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("Forwarded") == "" && r.Header.Get("Via") == ""
+}
+
+var gzipWriters = sync.Pool{New: func() any { zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed); return zw }}
+
+// writeJSONGzip is writeJSON for a result that travels: a page of rows is a few times smaller compressed (a
+// 10,000-row result 1.4 MB against 0.3 MB). An answer that fits one packet is sent as it is.
+func writeJSONGzip(w http.ResponseWriter, v any) {
+	var b bytes.Buffer
+	json.NewEncoder(&b).Encode(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if b.Len() < 1024 {
+		w.Write(b.Bytes())
+		return
+	}
+	w.Header().Set("Content-Encoding", "gzip")
+	zw := gzipWriters.Get().(*gzip.Writer)
+	zw.Reset(w)
+	zw.Write(b.Bytes())
+	zw.Close()
+	gzipWriters.Put(zw)
 }
 
 func decode(r *http.Request, v any) error {
@@ -603,26 +645,138 @@ func noFrames(h http.Handler) http.Handler {
 
 // static serves the embedded Vite build; unknown paths fall back to index.html (SPA routing).
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
-	sub, _ := fs.Sub(distFS, "dist")
 	name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if name == "" {
 		name = "index.html"
 	}
-	if f, err := sub.Open(name); err == nil {
-		st, _ := f.Stat()
-		f.Close()
-		if !st.IsDir() {
-			http.ServeFileFS(w, r, sub, name)
-			return
+	if name == "index.html" && strings.HasSuffix(r.URL.Path, "/index.html") { // one address for the page, as http.ServeFile has it
+		to := "./"
+		if r.URL.RawQuery != "" {
+			to += "?" + r.URL.RawQuery
 		}
+		w.Header().Set("Location", to)
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	if f := s.webFile(name); f != nil {
+		s.serveWebFile(w, r, name, f)
+		return
 	}
 	if strings.HasPrefix(name, "assets/") || path.Ext(name) != "" { // a stale hashed bundle must 404, not get HTML
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := fs.Stat(sub, "index.html"); err != nil {
+	f := s.webFile("index.html")
+	if f == nil {
 		http.Error(w, "web app not built: run `make web` and rebuild", http.StatusServiceUnavailable)
 		return
 	}
-	http.ServeFileFS(w, r, sub, "index.html")
+	s.serveWebFile(w, r, "index.html", f)
+}
+
+// webFile is one file of the built web app the way it is sent. The files are part of the binary and never change
+// while it runs, so each is hashed and compressed once.
+type webFile struct {
+	gz    []byte // the gzip form, nil for a file that is compressed already or does not get smaller
+	etag  string // of the file; the gzip form adds -gz
+	ctype string
+}
+
+// compressible are the text formats of a web build; fonts and images are compressed formats already.
+var compressible = map[string]bool{".js": true, ".mjs": true, ".css": true, ".html": true, ".svg": true, ".json": true, ".map": true, ".txt": true, ".xml": true, ".webmanifest": true}
+
+// webFile returns the file called name in the web build, nil when there is none (or it is a folder).
+func (s *Server) webFile(name string) *webFile {
+	if f, ok := s.files.Load(name); ok {
+		return f.(*webFile)
+	}
+	if st, err := fs.Stat(s.dist, name); err != nil || st.IsDir() {
+		return nil
+	}
+	body, err := fs.ReadFile(s.dist, name)
+	if err != nil {
+		return nil
+	}
+	sum := sha256.Sum256(body)
+	f := &webFile{etag: hex.EncodeToString(sum[:12]), ctype: mime.TypeByExtension(path.Ext(name))}
+	if f.ctype == "" {
+		f.ctype = http.DetectContentType(body)
+	}
+	if compressible[path.Ext(name)] {
+		var b bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&b, gzip.BestCompression) // once per file and process: the smallest form is worth its time
+		zw.Write(body)
+		zw.Close()
+		if b.Len() < len(body) {
+			f.gz = b.Bytes()
+		}
+	}
+	got, _ := s.files.LoadOrStore(name, f)
+	return got.(*webFile)
+}
+
+// hashedName is how the build ends the name of a file it names after its content: -HASH.ext, eight characters.
+var hashedName = regexp.MustCompile(`-([A-Za-z0-9_-]{8})\.[a-z0-9]+$`)
+
+// hashed reports whether name is a file of the build that never changes under that name: under assets/, and named
+// after its content. The folder alone does not say so (the web app may ship a file with a fixed name there one day,
+// and a browser told to keep it for a year cannot be told otherwise), and neither do eight letters (-download.svg):
+// a capital has to be among them, which a hash lacks once in seventy times and a file name has by accident only.
+func hashed(name string) bool {
+	m := hashedName.FindStringSubmatch(name)
+	return strings.HasPrefix(name, "assets/") && m != nil && strings.ContainsAny(m[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+}
+
+// serve answers with the file, compressed when the browser takes gzip, and says how long it may be kept: a file
+// named after its content never changes and is kept for a year, everything else (the page itself, and any file
+// with a fixed name) is checked on every load and answered 304 when it is still the same. Without these headers a
+// browser fetched and compiled the whole app again on every load.
+func (s *Server) serveWebFile(w http.ResponseWriter, r *http.Request, name string, f *webFile) {
+	h := w.Header()
+	h.Set("Content-Type", f.ctype)
+	if hashed(name) {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "no-cache")
+	}
+	if f.gz != nil {
+		h.Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r) {
+			h.Set("Content-Encoding", "gzip")
+			h.Set("ETag", `"`+f.etag+`-gz"`)
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(f.gz)) // If-None-Match and Range are answered there
+			return
+		}
+	}
+	h.Set("ETag", `"`+f.etag+`"`)
+	file, err := s.dist.Open(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	body, ok := file.(io.ReadSeeker)
+	if !ok { // a file system whose files cannot seek: read it
+		b, _ := io.ReadAll(file)
+		body = bytes.NewReader(b)
+	}
+	http.ServeContent(w, r, "", time.Time{}, body)
+}
+
+// acceptsGzip reports whether the request lists gzip among the encodings it takes (and not with q=0).
+func acceptsGzip(r *http.Request) bool {
+	for _, e := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		name, params, _ := strings.Cut(e, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		for _, p := range strings.Split(params, ";") {
+			if k, v, ok := strings.Cut(p, "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				return err != nil || q > 0
+			}
+		}
+		return true
+	}
+	return false
 }

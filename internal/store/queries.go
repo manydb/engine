@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"manydb/internal/config"
@@ -33,6 +34,30 @@ type Query struct {
 type Queries struct {
 	Root   string
 	shared []string
+
+	mu    sync.Mutex
+	files map[string]queryFile // what List last read, by folder and path: a file is read again only after it changed
+	reads int                  // files List has read (tests)
+}
+
+// queryFile is a parsed query file with the file state it was read at.
+type queryFile struct {
+	info fs.FileInfo
+	q    Query
+}
+
+// forget makes the next List read the file at p again; with "" every file. The writes of this process call it, so
+// a change that keeps the size and lands in the same clock tick as the last one is never missed.
+func (s *Queries) forget(p string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p == "" {
+		s.files = nil
+		return
+	}
+	for _, root := range append([]string{s.Root}, s.shared...) {
+		delete(s.files, root+"\x00"+p)
+	}
 }
 
 // AddDir lists the .sql files under path beside the main folder, read-only but for Publish ([queries] shared_dirs).
@@ -183,6 +208,7 @@ func (s *Queries) Publish(dir, folder, name string, keywords []string, sql strin
 		head += "\n"
 	}
 	rel := path.Join(strings.Trim(filepath.ToSlash(folder), "/ "), fileName(name))
+	defer s.forget(filepath.Join(dir, filepath.FromSlash(rel)))
 	if err := share.Write(dir, rel, []byte(head+sql), overwrite); err != nil {
 		return Query{}, err
 	}
@@ -246,6 +272,7 @@ func (s *Queries) save(folder, name string, keywords []string, sql string, overw
 			return Query{}, fmt.Errorf("a different saved query %q already uses the file name %s", old.Name, filepath.Base(p))
 		}
 	}
+	defer s.forget(p)
 	if err := config.WriteFileAtomic(p, []byte(header(name, keywords)+sql)); err != nil {
 		if !overwrite {
 			os.Remove(p) // the empty placeholder
@@ -297,6 +324,7 @@ func (s *Queries) Update(path, sql string) error {
 	if err != nil {
 		return err
 	}
+	defer s.forget(p)
 	return config.WriteFileAtomic(p, []byte(header(q.Name, q.Keywords)+sql))
 }
 
@@ -305,6 +333,7 @@ func (s *Queries) Delete(path string) error {
 	if err != nil {
 		return err
 	}
+	defer s.forget("")
 	return os.RemoveAll(p) // also removes a folder
 }
 
@@ -332,6 +361,7 @@ func (s *Queries) Move(path, folder string) error {
 	if _, err := os.Lstat(to); err == nil {
 		return fmt.Errorf("a query with the file name %s already %w in that folder", filepath.Base(to), ErrExists)
 	}
+	defer s.forget("")
 	return os.Rename(from, to)
 }
 
@@ -345,8 +375,14 @@ func (s *Queries) MkFolder(folder string) error {
 
 // List returns every saved query, folders first-class via Folder, sorted by folder then name. A file or folder that
 // cannot be read (a dangling link, no permission, just deleted) is left out: it must not hide the others.
+// It is called on every key of the SQL editor (completion offers the keywords), so a file is opened only when its
+// size, modification time or identity changed since the last List; the folders themselves are walked every time.
 func (s *Queries) List() ([]Query, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []Query
+	seen := make(map[string]queryFile, len(s.files))
+	defer func() { s.files = seen }() // files that are gone leave the cache with it
 	walk := func(root string, shared bool) error {
 		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -364,17 +400,35 @@ func (s *Queries) List() ([]Query, error) {
 			if shared && d.Type()&fs.ModeSymlink != 0 && !share.Inside(root, p) { // what a teammate pushed must not show a file of yours
 				return nil
 			}
-			b, err := os.ReadFile(p)
-			if err != nil {
-				return nil
+			info, ierr := d.Info()
+			state := info // what tells a changed file: of the file a link points to, not of the link
+			if ierr == nil && !info.Mode().IsRegular() {
+				if state, err = os.Stat(p); err != nil {
+					state = nil
+				}
 			}
-			rel, _ := filepath.Rel(root, p)
-			q := parse(rel, string(b))
-			if shared { // read-only: addressed by absolute path, grouped under the folder's own name
-				q.Path, q.Shared = filepath.ToSlash(p), true
-				q.Folder = strings.Trim(filepath.ToSlash(filepath.Join(filepath.Base(root), filepath.Dir(rel))), "./")
+			key := root + "\x00" + p
+			was, ok := s.files[key]
+			if !ok || state == nil || was.info.Size() != state.Size() || !was.info.ModTime().Equal(state.ModTime()) || !os.SameFile(was.info, state) {
+				b, err := os.ReadFile(p)
+				if err != nil {
+					return nil
+				}
+				s.reads++
+				rel, _ := filepath.Rel(root, p)
+				q := parse(rel, string(b))
+				if shared { // read-only: addressed by absolute path, grouped under the folder's own name
+					q.Path, q.Shared = filepath.ToSlash(p), true
+					q.Folder = strings.Trim(filepath.ToSlash(filepath.Join(filepath.Base(root), filepath.Dir(rel))), "./")
+				}
+				was = queryFile{info: state, q: q}
 			}
-			if info, err := d.Info(); err == nil {
+			if state != nil {
+				seen[key] = was
+			}
+			q := was.q
+			q.Keywords = slices.Clone(q.Keywords) // the caller's own: the kept copy stays as it was read
+			if ierr == nil {
 				q.Modified = info.ModTime()
 			}
 			out = append(out, q)

@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -64,6 +66,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 	var res *db.Result
 	var raw db.RawCursor
 	var held *conn
+	var r *rowReader
 	err := usePool(ctx, p, func(c *conn) error {
 		c.dirty = true
 		c.takeNotices()
@@ -73,7 +76,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 			cancel()
 			return err
 		}
-		r := newReader(c, rows)
+		r = newReader(c, rows)
 		res = r.page(limit)
 		if !res.Truncated {
 			rows.Close()
@@ -84,7 +87,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 			res = c.finish(ctx, p, r, res)
 			return nil
 		}
-		for i, oid := range r.oids { // the connection is busy: no catalog lookup, and later pages repeat these
+		for i, oid := range r.oids { // the connection is busy: custom types are named below, and later pages repeat these
 			r.cols[i].Type = knownTypeName(c.TypeMap(), oid)
 			res.Columns[i].Type = r.cols[i].Type
 		}
@@ -97,10 +100,15 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 		}
 		c.kept, held = true, c
 		whole := false
+		var over atomic.Bool  // the rows ended, by themselves or with the server's error: nothing is left to stop
+		var tried atomic.Bool // the statement was stopped, one way or the other
+		var stopping sync.Once
+		var giveUp *time.Timer
 		raw = db.RawCursor{
 			Next: func(limit int) (*db.Result, error) {
 				res := r.page(limit)
 				if !res.Truncated {
+					over.Store(true)
 					rows.Close()
 					if err := rows.Err(); err != nil {
 						return nil, err
@@ -110,11 +118,28 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 				res.Message = c.takeNotices()
 				return res, nil
 			},
-			Cancel: cancel,
+			// The statement is stopped as fetch stops a cut result (pool.stop): closing an open result then costs
+			// neither pgx's 100 ms nor the connection. Where that cannot be done it is stopped through its context,
+			// as it always was. A statement that is over is not stopped at all: there is nothing to stop, and a
+			// cancel request would stop whatever runs next.
+			Cancel: func() {
+				stopping.Do(func() {
+					if over.Load() {
+						return
+					}
+					tried.Store(true)
+					if giveUp = p.stop(c, stmt); giveUp == nil {
+						cancel()
+					}
+				})
+			},
 			Close: func() {
 				rows.Close()
 				cancel()
-				c.bad = c.bad || !whole // cancelled mid-result: do not reuse
+				// As in fetch: used again when the server said that it has stopped the statement and the rest then
+				// ended in time. Else only when every row was read and nothing was sent to stop it.
+				stopped := giveUp != nil && giveUp.Stop()
+				c.bad = c.bad || !stopped && (!whole || tried.Load())
 				p.put(c)
 			},
 		}
@@ -128,5 +153,6 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 		return res, nil, nil
 	}
 	held.kept = false // use has seen it; from here the cursor owns the connection
+	p.nameTypes(ctx, res.Columns, r.cols)
 	return res, db.HoldCursor(db.CursorServer(s.c), p, raw), nil
 }
