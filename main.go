@@ -409,7 +409,9 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 			_, usage := flag.UnquoteUsage(f) // without the backquotes that name the value in -help
 			fmt.Fprintf(&b, "    '--%s[%s]%s' \\\n", f.Name, esc.Replace(usage), val)
 		})
-		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n_manydb \"$@\"\n")
+		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n")
+		// a file in $fpath runs as the body of _manydb and has to complete right away; sourced or evaluated, it only registers the function
+		b.WriteString("if [[ $funcstack[1] == _manydb ]]; then _manydb \"$@\"; else compdef _manydb manydb; fi\n")
 	case "fish":
 		esc := strings.NewReplacer("'", `\'`)
 		b.WriteString("complete -c manydb -f\n")

@@ -63,6 +63,7 @@ type tableTab struct {
 	seq         int
 	loadedRows  int
 	paste       string // "rows" or "cells" while the clipboard read is pending
+	pasteAt     time.Time
 	find        FindSpec
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
@@ -690,20 +691,10 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	if cm, ok := msg.(tea.ClipboardMsg); ok {
 		mode := t.paste
 		t.paste = ""
-		data := ParseClip(cm.Content, mode == "cells")
-		var done bool
-		switch mode {
-		case "rows":
-			done = g.PasteRows(data)
-		case "cells":
-			done = g.PasteCells(data)
-		default:
+		if mode == "" {
 			return nil
 		}
-		if !done {
-			return t.ws.a.fail(t.notPasted())
-		}
-		return t.ws.a.did("pasted %d row(s)", len(data))
+		return t.pasteText(cm.Content, mode)
 	}
 	if g.Editing() {
 		if p, ok := msg.(tea.PasteMsg); ok {
@@ -716,6 +707,19 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 		}
 		g.EditKey(k)
 		return nil
+	}
+	if p, ok := msg.(tea.PasteMsg); ok { // the terminal's own paste key does what the paste keys do
+		mode := "rows"
+		if t.paste != "" && time.Since(t.pasteAt) < time.Minute { // asked for just now, and the terminal did not answer
+			mode = t.paste
+		} else if g.selecting {
+			mode = "cells"
+		}
+		t.paste = ""
+		if !g.Editable {
+			return t.changed(false)
+		}
+		return t.pasteText(strings.ReplaceAll(strings.ReplaceAll(p.Content, "\r\n", "\n"), "\r", "\n"), mode) // many terminals send a line break as \r
 	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
@@ -776,6 +780,19 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// pasteText puts clipboard text into the grid: as new "rows", or into the "cells" from the selection on.
+func (t *tableTab) pasteText(text, mode string) tea.Cmd {
+	data := ParseClip(text, mode == "cells")
+	paste := t.grid.PasteRows
+	if mode == "cells" {
+		paste = t.grid.PasteCells
+	}
+	if !paste(data) {
+		return t.ws.a.fail(t.notPasted())
+	}
+	return t.ws.a.did("pasted %d row(s)", len(data))
+}
+
 // changed answers an editing key: when the grid refused it, it says why.
 func (t *tableTab) changed(ok bool) tea.Cmd {
 	switch {
@@ -821,7 +838,7 @@ func (t *tableTab) notPasted() error {
 	if !t.grid.Editable {
 		return t.readOnly()
 	}
-	return errors.New("nothing pasted: the clipboard is empty")
+	return errClipEmpty
 }
 
 // findPrompt opens the find / replace form; n / N repeat the search.
@@ -951,8 +968,8 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 		if !g.Editable {
 			return true, t.ws.a.fail(t.readOnly())
 		}
-		t.paste = strings.TrimPrefix(name, "paste_")
-		return true, tea.ReadClipboard
+		t.paste, t.pasteAt = strings.TrimPrefix(name, "paste_"), time.Now()
+		return true, t.ws.a.readClip()
 	case "quick_look":
 		return true, t.quickLook()
 	case "filters":
