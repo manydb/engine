@@ -69,6 +69,9 @@ type Editor struct {
 	curY    int // visual row of the cursor in the last View, -1 when off screen (anchors the completion popup)
 	curFrom int // first rune shown on that row
 
+	goal     goal
+	goalUsed bool // the key being handled moved to the goal, or set it
+
 	// folds is keyed by stmtKey (a hash of the trimmed statement text), not by index, so an edit above a
 	// fold keeps it. OnFolds still reports []int statement indexes (the state.json format), mapped back
 	// from the hashes with the current statement list.
@@ -715,6 +718,15 @@ func (e *Editor) Handle(msg tea.Msg) bool {
 }
 
 func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
+	e.goalUsed = false
+	ok := e.doKey(m)
+	if !e.goalUsed && e.vim.count == 0 { // any other key forgets the goal, but not the 3 of 3j
+		e.goal.on = false
+	}
+	return ok
+}
+
+func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 	e.marks = ""
 	if e.vim.on && e.vimKey(m) {
 		return true
