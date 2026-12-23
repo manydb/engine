@@ -78,3 +78,28 @@ func TestHeldTransaction(t *testing.T) {
 	do(b, "DELETE FROM t WHERE id = 8")
 	count(b, 0)
 }
+
+// The state of a pinned tab's transaction is what the driver says after each statement and each save.
+func TestPinnedSessionReportsTheDriversState(t *testing.T) {
+	ctx := context.Background()
+	s, _ := open(t, nil)
+	b := sqlbase.Base(s)
+	state := false
+	on := sqlbase.Open(b.E, b.Conn, sqlbase.NewSQL(b.B.(*sqlbase.SQLBackend).DB, sqlbase.SQLOptions{Dialect: "sqlite", OpenTx: func(any) bool { return state }}), "", "", "")
+	p, err := on.(db.Pinner).Pin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if db.InTx(p, true) {
+		t.Error("a new connection has no transaction")
+	}
+	state = true
+	if _, err := p.Exec(ctx, "SELECT 1", 0); err != nil || !db.InTx(p, false) {
+		t.Errorf("after a statement: %v", err)
+	}
+	state = false
+	if err := p.Apply(ctx, []db.Statement{{Text: "DELETE FROM nokey"}}); err != nil || db.InTx(p, true) {
+		t.Errorf("after a save: %v", err)
+	}
+}

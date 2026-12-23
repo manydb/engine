@@ -63,7 +63,9 @@ func (b *SQLBackend) runScript(ctx context.Context, stmts []db.Statement, atomic
 	if atomic {
 		c.Begin = "BEGIN TRANSACTION"
 	}
-	if sp := b.Opts.Savepoint; sp != nil && sp.Open != "" {
+	if b.Opts.OpenTx != nil { // no query: the file's next statement may read @@ROWCOUNT
+		c.InTx = func() (bool, error) { return b.askTx(), nil }
+	} else if sp := b.Opts.Savepoint; sp != nil && sp.Open != "" {
 		c.InTx = func() (open bool, err error) {
 			err = b.conn.QueryRowContext(ctx, sp.Open).Scan(&open)
 			return open, err
