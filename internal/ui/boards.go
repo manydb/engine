@@ -545,7 +545,7 @@ func tile(th Theme, r *board.PanelResult, tw int, sel bool) []string {
 		cw := max(4, iw/max(1, len(r.Result.Columns))-1)
 		var hd []string
 		for _, c := range r.Result.Columns {
-			hd = append(hd, fit(c.Name, cw))
+			hd = append(hd, fit(oneLine(c.Name), cw))
 		}
 		body = []string{th.Dim.Render(strings.Join(hd, " "))}
 		for _, row := range r.Result.Rows {

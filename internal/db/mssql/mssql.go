@@ -212,7 +212,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true,
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true, Send: db.EndMerge,
 	ReturnsRows: func(stmt string) bool { return sqlbase.RowStatement("mssql", stmt) || db.BatchRows(stmt) },
 	Savepoint:   &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
