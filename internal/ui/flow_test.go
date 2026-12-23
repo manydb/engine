@@ -673,6 +673,7 @@ func TestFlowNoSecondCommitOrEditWhileApplying(t *testing.T) {
 	h.typeText("Q")
 	h.press("enter")
 	h.a.ws().applying = true // a commit is in flight
+	h.want("sending changes")
 	h.prefix("s")
 	h.want("still being sent")
 	h.prefix("i")
@@ -681,6 +682,7 @@ func TestFlowNoSecondCommitOrEditWhileApplying(t *testing.T) {
 		t.Fatal("nothing may change while statements are in flight")
 	}
 	h.a.ws().applying = false
+	h.wantNot("sending changes")
 	h.prefix("s")
 	if len(h.fake.applied) != 1 {
 		t.Fatalf("once idle the commit goes through exactly once: %+v", h.fake.applied)

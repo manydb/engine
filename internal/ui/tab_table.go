@@ -1427,7 +1427,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 	}
 	left := th.segmented(names, keys, active)
 	right := ""
-	if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
+	if t.ws.applying { // a commit can wait for another session's lock for a long time
+		right = th.Warn.Render(t.ws.a.spinner()) + th.Dim.Render(" sending changes")
+	} else if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
 		var parts []string
 		if t.loading {
 			parts = append(parts, th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading"))
