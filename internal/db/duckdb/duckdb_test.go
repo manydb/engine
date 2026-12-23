@@ -431,6 +431,9 @@ func TestPlanTableAndAdmin(t *testing.T) {
 	if !reflect.DeepEqual(sc, []string{"fresh", "main"}) {
 		t.Errorf("schemas after admin: %v", sc)
 	}
+	if _, err := s.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: "d"}, nil); err == nil || !s.Caps().NoDatabases {
+		t.Errorf("create database: %v, offered: %v", err, !s.Caps().NoDatabases)
+	}
 }
 
 func TestReadOnly(t *testing.T) {

@@ -65,6 +65,24 @@ func TestM4SortSavedQueries(t *testing.T) {
 	}
 }
 
+// An engine that cannot create a database has no "New …" row in the picker, and says so when asked (engine#463).
+func TestNoNewDatabaseWhereTheEngineRefuses(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	w := h.a.ws()
+	for _, c := range []db.Capabilities{{DatabaseNoun: "region", NoDatabases: true}, {DatabaseNoun: "db index", NoNewDB: true}} {
+		w.caps = c
+		w.sb.databasePicker([]string{"0", "1"})
+		h.want("Open " + c.DatabaseNoun)
+		if s := h.screen(); strings.Contains(s, "＋ New") || strings.Contains(s, "rename or drop") != c.NoNewDB {
+			t.Errorf("%s:\n%s", c.DatabaseNoun, s)
+		}
+		h.press("esc")
+		h.pump(w.sb.newDatabase())
+		h.want("create a " + c.DatabaseNoun)
+	}
+}
+
 func TestM6NewDatabaseSendsEncodingAndCollation(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()

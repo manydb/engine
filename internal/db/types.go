@@ -54,6 +54,7 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
+	NoNewDB      bool   // databases are not created; dropping one empties it (Redis: FLUSHDB)
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
