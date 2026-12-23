@@ -345,6 +345,9 @@ func (s Statement) Shown() string {
 	return s.Text
 }
 
+// SchemaIsUser is the answer to creating or dropping a schema with Capabilities.NoSchemaDDL; the web says the same.
+const SchemaIsUser = "an Oracle schema is a user: use CREATE USER / DROP USER in the SQL editor"
+
 type AdminOp string
 
 const (

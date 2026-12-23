@@ -397,7 +397,7 @@ func admin(s *sqlbase.Session, op db.AdminOp, ref db.ObjRef, opts map[string]str
 	name := dialect.QualifiedName(ref)
 	switch op {
 	case db.OpCreateSchema, db.OpDropSchema:
-		return nil, true, errors.New("an Oracle schema is a user: use CREATE USER / DROP USER in the SQL editor")
+		return nil, true, errors.New(db.SchemaIsUser)
 	case db.OpDropObject:
 		if ref.Kind == db.KindTable && opts["cascade"] == "true" {
 			return sqlbase.Stmts("DROP TABLE " + name + " CASCADE CONSTRAINTS"), true, nil

@@ -17,6 +17,9 @@ func (s *sidebar) newSchema() tea.Cmd {
 	if !s.w.caps.Schemas {
 		return s.w.a.say("%s has no schemas (a MySQL or ClickHouse schema is a database)", s.w.conn.Driver)
 	}
+	if s.w.caps.NoSchemaDDL { // the menu does not offer it, a key still comes here
+		return s.w.a.say(db.SchemaIsUser)
+	}
 	f := newForm("New schema", []formField{{Key: "name", Label: "Name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
 		return s.schemaAdmin(db.OpCreateSchema, name, nil, "created")
@@ -57,6 +60,9 @@ func (s *sidebar) schemaAdmin(op db.AdminOp, name string, opts map[string]string
 func (s *sidebar) dropSchema() tea.Cmd {
 	if !s.w.caps.Schemas {
 		return s.w.a.say("%s has no schemas", s.w.conn.Driver)
+	}
+	if s.w.caps.NoSchemaDDL { // the menu does not offer it, a key still comes here
+		return s.w.a.say(db.SchemaIsUser)
 	}
 	var items []pickItem
 	for _, sc := range s.schemas {
