@@ -87,6 +87,9 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	}
 	fail := func(err error) (db.Session, error) { s.conn.Close(); return nil, err }
 	if err := s.conn.Ping(ctx); err != nil {
+		if strings.Contains(err.Error(), "unexpected packet [72]") { // the H of an HTTP answer
+			err = fmt.Errorf("port %d is ClickHouse's HTTP port: use the native protocol's, 9000 or 9440 with TLS (%w)", c.EffectivePort(), err)
+		}
 		return fail(fmt.Errorf("connect to clickhouse: %w", err))
 	}
 	for _, b := range once {
