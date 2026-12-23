@@ -42,3 +42,16 @@ func TestRenameAndMoveQuery(t *testing.T) {
 		t.Fatalf("the other query: %+v %v", q, err)
 	}
 }
+
+func TestUpdateQueryKeepsAChangeMadeElsewhere(t *testing.T) {
+	e := newEnv(t, "")
+	e.ok("POST", "/api/queries", map[string]any{"name": "daily", "sql": "select 1"})
+	e.ok("PUT", "/api/queries/daily.sql", map[string]any{"was": "select 1", "sql": "select 2"})
+	if code, out := e.call("PUT", "/api/queries/daily.sql", map[string]any{"was": "select 1", "sql": "select 3"}, "tok"); code != 409 || out["changed"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	if q, _ := e.s.o.Queries.Read("daily.sql"); q.SQL != "select 2" {
+		t.Fatalf("%q", q.SQL)
+	}
+	e.ok("PUT", "/api/queries/daily.sql", map[string]any{"sql": "select 3"}) // overwrite, and a page of an earlier version
+}

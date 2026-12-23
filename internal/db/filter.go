@@ -90,12 +90,12 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// WithColumns tells the filters about the types of the columns they name.
+// WithColumns tells the filters, and on PostgreSQL the sort, about the types of the columns they name.
 // Oracle: a CHAR(5) that holds ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two
 // CHARs are compared without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
 // Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
 // SQLite: text becomes a number only next to a column with a numeric type. A computed column of a view has none, and there
-// every number is less than any text.
+// every number is less than any text. true and false are stored as 1 and 0 there, and stay text next to a BOOLEAN column.
 // MySQL reads text next to a number as a number, and text that is none as 0: 'true' found the rows that are false.
 // MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
 // comparison for json at all: there the value is sent as JSON.
@@ -109,6 +109,10 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 			}
 		}
 		if d.Name == "postgres" {
+			d.unsorted = map[string]bool{}
+			for _, c := range cols {
+				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(strings.ToLower(c.Type), "[]"))
+			}
 			return d
 		}
 		d.number = map[string]string{}
@@ -121,11 +125,13 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 	default:
 		return d
 	}
-	d.padded, d.binary, d.loose = map[string]string{}, map[string]bool{}, map[string]bool{}
+	d.padded, d.binary, d.loose, d.flag = map[string]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, c := range cols {
 		d.binary[c.Name] = binaryType.MatchString(c.Type)
 		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
 			d.loose[c.Name] = true
+		} else if d.Name == "sqlite" {
+			d.flag[c.Name] = boolType.MatchString(typ)
 		}
 		if d.Name != "oracle" {
 			continue
@@ -159,12 +165,23 @@ func asBytes(next func(any) string) func(any) string {
 	}
 }
 
-// stored are the other values that a SQLite cell shows as s: its bytes, or in a loose column the number.
-func stored(s string, loose bool) (v any, ok bool) {
+// flagNumber is the number that true or false is stored as in a SQLite column.
+func flagNumber(s string) (any, bool) {
+	v, _ := sqliteBool("boolean", strings.TrimSpace(s))
+	_, text := v.(string)
+	return v, !text
+}
+
+// stored are the other values that a cell of a SQLite column shows as s: its bytes, 1 or 0 for true or false in a BOOLEAN
+// column, or in a loose column the number.
+func (d Dialect) stored(name, s string) (v any, ok bool) {
 	if b, ok := shownBytes(s); ok {
 		return b, true
 	}
-	if loose {
+	if d.flag[name] {
+		return flagNumber(s)
+	}
+	if d.loose[name] {
 		return shownNumber(s)
 	}
 	return nil, false
@@ -179,10 +196,10 @@ func shownNumber(s string) (any, bool) {
 
 // alsoStored adds those values to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB
 // column, a cell shows both alike, and the two never equal each other.
-func alsoStored(loose bool, next func(any) string) func(any) string {
+func (d Dialect) alsoStored(name string, next func(any) string) func(any) string {
 	return func(v any) string {
 		p := next(v)
-		if o, ok := stored(fmt.Sprint(v), loose); ok {
+		if o, ok := d.stored(name, fmt.Sprint(v)); ok {
 			p += ", " + next(o)
 		}
 		return p
@@ -191,7 +208,16 @@ func alsoStored(loose bool, next func(any) string) func(any) string {
 
 // looseCondition compares the numbers in a loose column with the value as a number, and everything else with it as text.
 // ok is false when the value is not a number.
+// In a BOOLEAN column true and false are numbers as well, and a value without them is compared as it is.
 func looseCondition(d Dialect, col string, f Filter, next func(any) string) (cond string, ok bool, err error) {
+	flag, words := d.flag[f.Column], false
+	number := func(s string) (any, bool) {
+		if n, ok := flagNumber(s); flag && ok {
+			words = true
+			return n, true
+		}
+		return shownNumber(s)
+	}
 	vals := []string{f.Value}
 	if strings.HasSuffix(f.Op, "BETWEEN") {
 		lo, hi, err := SplitBetween(f.Value)
@@ -201,12 +227,15 @@ func looseCondition(d Dialect, col string, f Filter, next func(any) string) (con
 		vals = []string{lo, hi}
 	}
 	for _, v := range vals {
-		if _, ok := shownNumber(v); !ok {
+		if _, ok := number(v); !ok {
 			return "", false, nil
 		}
 	}
+	if flag && !words {
+		return "", false, nil
+	}
 	num, err := oneCondition(d, col, f, func(v any) string {
-		n, _ := shownNumber(fmt.Sprint(v))
+		n, _ := number(fmt.Sprint(v))
 		return next(n)
 	})
 	if err != nil {
@@ -218,6 +247,7 @@ func looseCondition(d Dialect, col string, f Filter, next func(any) string) (con
 
 var (
 	mysqlNumeric = regexp.MustCompile(`^((tiny|small|medium|big)?int|integer|bool|boolean|bit|dec|decimal|numeric|fixed|float|double|real)\b`)
+	boolType     = regexp.MustCompile(`(?i)^bool(ean)?\b`)
 	numberText   = regexp.MustCompile(`^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$`)
 )
 
@@ -415,16 +445,16 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
 				return numberCondition(d, col, d.number[name], f, next)
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
-				if _, ok := stored(f.Value, d.loose[name]); ok && f.Op == "=" {
+				if _, ok := d.stored(name, f.Value); ok && f.Op == "=" {
 					f.Op = "IN"
 				} else if ok && f.Op == "<>" {
 					f.Op = "NOT IN"
 				}
 				if strings.HasSuffix(f.Op, "IN") {
-					next = alsoStored(d.loose[name], next)
+					next = d.alsoStored(name, next)
 				}
-			case bare && ComparesValues(f.Op) && (d.loose[name] || d.binary[name]):
-				if d.loose[name] {
+			case bare && ComparesValues(f.Op) && (d.loose[name] || d.binary[name] || d.flag[name] && f.Column == name):
+				if d.loose[name] || d.flag[name] {
 					if s, ok, err := looseCondition(d, col, f, next); ok || err != nil {
 						return s, err
 					}
@@ -593,6 +623,9 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 		o := make([]string, len(sort), len(sort)+len(q.Tie))
 		for i, s := range sort {
 			o[i] = d.Quote(s.Column)
+			if d.unsorted[s.Column] {
+				o[i] = d.CastText(o[i])
+			}
 			if s.Desc {
 				o[i] += " DESC"
 			}

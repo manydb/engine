@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,5 +172,22 @@ func TestKeysThatLookAlike(t *testing.T) {
 	}
 	if s.c().Exists(ctx, bin).Val() != 1 || s.c().Exists(ctx, text).Val() != 0 {
 		t.Errorf("%s removed the other key", st[0].Text)
+	}
+}
+
+// EXEC goes on after a command that fails, so the changes after it are saved as well.
+func TestFailedCommitNamesTheSavedChanges(t *testing.T) {
+	s := open(t)
+	k := tmpKey(t, s, "half")
+	run(t, s, "ZADD "+k+" 1 a")
+	ins := func(m, score string) db.Change {
+		return db.Change{Kind: db.Insert, ObjRef: ref(k), Set: []db.KeyVal{{Col: "member", Val: m}, {Col: "score", Val: score}}}
+	}
+	st, err := s.Plan([]db.Change{ins("b", "2"), ins("c", "oops"), ins("d", "4")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved := db.SavedChanges(st, s.Apply(context.Background(), st)); !slices.Equal(saved, []bool{true, false, true}) {
+		t.Errorf("saved %v", saved)
 	}
 }

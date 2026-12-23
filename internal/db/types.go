@@ -354,6 +354,7 @@ type Statement struct {
 	ReadOnly bool
 	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
 	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
+	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
 	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
 }
 
