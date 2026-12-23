@@ -149,6 +149,9 @@ func (c code) denied(check func(dialect, text string) string) string {
 	return check(c.dialect, c.text)
 }
 
+// uescTextRe is a U&'...' string, whose escapes can spell any name in SQL that is given as text.
+var uescTextRe = regexp.MustCompile(`(?i)\bu&'`)
+
 var otherQuotes = strings.NewReplacer("'", " ; ", `"`, " ", "`", " ", `\`, " ", "\x01", " ")
 
 func readCode(lexer, text string, lang Language) code {
@@ -156,6 +159,9 @@ func readCode(lexer, text string, lang Language) code {
 	c := code{dialect: dialect}
 	if uescRe.MatchString(text) {
 		c.bad = "a unicode-escaped identifier"
+	}
+	if lang == LangSQL && strings.Contains(strings.ToLower(text), "standard_conforming_strings") {
+		lang = LangOther // the function may read its strings by rules of its own
 	}
 	if lang == LangOther {
 		c.text = otherQuotes.Replace(text)
@@ -167,11 +173,15 @@ func readCode(lexer, text string, lang Language) code {
 	if lang == LangQuery {
 		for _, f := range c.names.Functions {
 			if runsText.MatchString(f) {
+				lang = LangSQL
 				c.text = inline(lexer, text, true, func(ident string) string { return ident })
 				c.names = namesIn(lexer, text, true)
 				break
 			}
 		}
+	}
+	if lang == LangSQL && c.bad == "" && uescTextRe.MatchString(text) {
+		c.bad = "a unicode-escaped string"
 	}
 	return c
 }
@@ -179,11 +189,11 @@ func readCode(lexer, text string, lang Language) code {
 // inline is strip that, with literals set, puts the contents of strings into the text, each as a statement of its own.
 func inline(lexer, text string, literals bool, name func(string) string) string {
 	if !literals {
-		return strip(lexer, text, name, nil)
+		return strip(lexer, strings.ReplaceAll(text, "\x01", " "), name, nil)
 	}
 	var level func(text string, depth int) string
 	level = func(text string, depth int) string {
-		return strip(lexer, text, name, func(s string) string {
+		return strip(lexer, strings.ReplaceAll(text, "\x01", " "), name, func(s string) string { // an escape can spell the mark of namesIn
 			if depth < 6 { // SQL in a string in a string
 				s = level(s, depth+1)
 			}
@@ -195,7 +205,7 @@ func inline(lexer, text string, literals bool, name func(string) string) string 
 
 func namesIn(lexer, text string, literals bool) Names {
 	var quoted []string
-	return scanNames(inline(lexer, strings.ReplaceAll(text, "\x01", " "), literals, func(ident string) string {
+	return scanNames(inline(lexer, text, literals, func(ident string) string {
 		quoted = append(quoted, ident)
 		return "\x01"
 	}), &quoted)
@@ -234,6 +244,9 @@ func scanNames(c string, quoted *[]string) Names {
 			}
 			for run := c[i:j]; run != ""; run = run[:len(run)-1] { // a + or - at the end may belong to what follows
 				add(&n.Operators, op, run)
+				if run == "!=" { // stored and looked up as the other spelling
+					add(&n.Operators, op, "<>")
+				}
 				if last := run[len(run)-1]; last != '+' && last != '-' {
 					break
 				}
@@ -251,16 +264,6 @@ func scanNames(c string, quoted *[]string) Names {
 				q := (*quoted)[0]
 				*quoted = (*quoted)[1:]
 				names = []string{q}
-				if strings.IndexFunc(q, func(r rune) bool { return r < 0x80 && !identByte(byte(r)) && r != '$' }) >= 0 {
-					// a backtick is an operator on PostgreSQL: what stands between two is not a name but part of the text
-					in := scanNames(otherQuotes.Replace(q), nil)
-					for _, r := range in.Relations {
-						add(&n.Relations, rel, r)
-					}
-					for _, f := range in.Functions {
-						add(&n.Functions, fn, f)
-					}
-				}
 			}
 		} else {
 			j := i
@@ -269,6 +272,11 @@ func scanNames(c string, quoted *[]string) Names {
 			}
 			word := strings.TrimLeft(c[i:j], "0123456789") // 1FROM is two words
 			i = j
+			if !dotted {
+				for _, o := range impliedOps[asciiLower(word)] {
+					add(&n.Operators, op, o)
+				}
+			}
 			if word == "" || !dotted && reserved[asciiLower(word)] {
 				dotted = false
 				continue
@@ -300,6 +308,12 @@ var reserved = func() map[string]bool {
 	}
 	return m
 }()
+
+// impliedOps are the operators that a word stands for: PostgreSQL looks them up by name like written ones.
+var impliedOps = map[string][]string{
+	"like": {"~~", "!~~"}, "ilike": {"~~*", "!~~*"}, "similar": {"~", "!~"}, "between": {">=", "<=", "<", ">"},
+	"in": {"=", "<>"}, "distinct": {"=", "<>"}, "nullif": {"="}, "case": {"="}, "using": {"="}, "natural": {"="},
+}
 
 const opChars = "+-*/<>=~!@#%^&|`?"
 

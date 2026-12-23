@@ -10,7 +10,7 @@ func TestEditableSelect(t *testing.T) {
 	for in, want := range map[string]r{
 		`select * from users`: {"", "users", true},
 		`SELECT id, name AS name, u.email email FROM public.users u WHERE name = 'a (join)' ORDER BY id LIMIT 5;`: {"public", "users", true},
-		"select `id` from `db`.`t` where id in (select 1)":                                                        {"db", "t", true},
+		"select `id` from `db`.`t` where id in (select 1)":                                                        {}, // a name on MySQL only
 		`select u.* from users as u`:                    {"", "users", true},
 		`select * from a join b on a.id=b.id`:           {},
 		`select * from a, b`:                            {},
@@ -31,6 +31,9 @@ func TestEditableSelect(t *testing.T) {
 		if s != want.schema || tb != want.table || ok != want.ok {
 			t.Errorf("%q = %q %q %v, want %+v", in, s, tb, ok, want)
 		}
+	}
+	if s, tb, ok := EditableSelect("select `id` from `db`.`t` where id in (select 1)", "mysql"); s != "db" || tb != "t" || !ok {
+		t.Errorf("mysql: %q %q %v", s, tb, ok)
 	}
 }
 

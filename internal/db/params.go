@@ -43,7 +43,7 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(start, end in
 			} else {
 				i = n
 			}
-		case c == '\'' || c == '"' || c == '`':
+		case c == '\'' || c == '"' || c == '`' && !rulesFor(dialect).tick:
 			esc := escapes(lex, c, bs && c != '`')
 			for i++; i < n; i++ {
 				if esc && sql[i] == '\\' {

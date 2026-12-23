@@ -46,6 +46,12 @@ func TestReadsThatWriteInsideOnPostgres(t *testing.T) {
 	do("CREATE FUNCTION " + sc + ".step(a text, b int) RETURNS text LANGUAGE sql STABLE AS $$ SELECT " + sc + ".f() $$")
 	do("CREATE AGGREGATE " + sc + ".agg(int) (SFUNC = " + sc + ".step, STYPE = text)")
 	do("CREATE OPERATOR " + sc + ".@#@ (FUNCTION = " + sc + ".step, LEFTARG = text, RIGHTARG = int)")
+	for _, op := range []string{sc + ".`", sc + ".`@", sc + ".@`", sc + ".``", sc + ".|`", sc + ".<>", "public.~~"} { // the last two are written != and LIKE below
+		do("CREATE OPERATOR " + op + " (FUNCTION = " + sc + ".step, LEFTARG = text, RIGHTARG = int)")
+	}
+	do("CREATE VIEW " + sc + ".ticks AS SELECT 'a'::text OPERATOR(" + sc + ".`) 1 AS r")
+	do("CREATE DOMAIN " + sc + ".a$E AS text")
+	do("CREATE TABLE " + sc + ".one AS SELECT 'a'::text AS t")
 	do("CREATE VIEW " + sc + ".good AS SELECT 7 AS n, 'dblink_exec(1)' AS note")
 	do("CREATE FUNCTION " + sc + ".fine() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 7 $$")
 
@@ -80,6 +86,21 @@ func TestReadsThatWriteInsideOnPostgres(t *testing.T) {
 		"SELECT " + sc + ".agg(1)",
 		"SELECT 'a'::text OPERATOR(" + sc + ".@#@) 1",
 		"SELECT table_to_xml('" + sc + ".v', true, true, '')",
+		"SELECT * FROM " + sc + ".ticks",
+		"SELECT 'a'::text OPERATOR(" + sc + ".`) 1",
+		"SELECT 'a'::text OPERATOR(" + sc + ".`) 1, 'b'::text OPERATOR(" + sc + ".`) 2",
+		"SELECT 'a'::text OPERATOR(" + sc + ".`@) 1",
+		"SELECT 'a'::text OPERATOR(" + sc + ".@`) 1",
+		"SELECT 'a'::text OPERATOR(" + sc + ".``) 1",
+		"SELECT 'a'::text OPERATOR(" + sc + ".|`) 1",
+		"SELECT 'a'::text OPERATOR(" + sc + ".!=) 1",
+		"SELECT 'a'::text LIKE 1",
+		// the call is in the text, beside something that could be taken for a string
+		"SELECT 1 AS a$$b$, " + write,
+		"SELECT E'a'\n'\\' ' || " + write + " || ' '",
+		"SELECT " + sc + ".a$E'x\\', " + write + " -- '",
+		"SELECT $é$ ' $é$, " + write + " -- '",
+		"SELECT query_to_xml('SELECT dblink_'\n'" + strings.ReplaceAll(strings.TrimPrefix(write, "dblink_"), "'", "''") + "', true, true, '')",
 	} {
 		for _, tool := range []string{"execute_read_query", "execute_query"} {
 			for _, conn := range []string{"c", "ro"} {
@@ -113,6 +134,19 @@ func TestReadsThatWriteInsideOnPostgres(t *testing.T) {
 	if _, err := sess.Count(ctx, view, false); err == nil {
 		t.Error("a count of the view ran")
 	}
+	view.Name = "ticks"
+	if _, err := sess.Rows(ctx, view); err == nil {
+		t.Error("a browse of a view with an operator ran")
+	}
+	view.Name = "one"
+	view.Filters = db.FilterSet{Filters: []db.Filter{{Column: db.RawColumn, Value: "t OPERATOR(" + sc + ".`) 1 = ''", Enabled: true}}}
+	if _, err := sess.Rows(ctx, view); err == nil {
+		t.Error("a filter with an operator ran")
+	}
+	if _, err := sess.Count(ctx, view, false); err == nil {
+		t.Error("a count with an operator in the filter ran")
+	}
+	view.Filters = db.FilterSet{}
 	written("browsing on read_only")
 	view.Name = "good"
 	if res, err := sess.Rows(ctx, view); err != nil || len(res.Rows) != 1 {
