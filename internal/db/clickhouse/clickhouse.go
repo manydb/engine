@@ -420,14 +420,17 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	sql = s.finalize(q, sql)
 	start := time.Now()
-	res, err := s.query(ctx, s.pageOrder(ctx, q, sql), 0, args...)
+	paged, fixed := s.pageOrder(ctx, q, sql)
+	res, err := s.query(ctx, paged, 0, args...)
 	var ex *ch.Exception
 	if errors.As(err, &ex) && (ex.Code == codeUnknownIdentifier || ex.Code == codeReadonly) { // an old server, or a user who may not change settings
+		fixed = false
 		res, err = s.query(ctx, sql, 0, args...)
 	}
 	if err != nil {
 		return nil, err
 	}
+	res.Unordered = !fixed && q.Cut(len(res.Rows))
 	res.Duration = time.Since(start)
 	return res, nil
 }
@@ -465,35 +468,68 @@ const (
 	codeReadonly          = 164
 )
 
-// pageOrder gives the pages of a MergeTree table one order. ClickHouse reads its parts in parallel, so without it the
-// pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted column.
+// pageOrder gives the pages of a table one order; fixed is false where it cannot. ClickHouse reads in parallel, so without
+// an order the pages of an idle table repeat some rows and leave others out, and so do rows with equal values in a sorted
+// column.
 //
-// The order is that of the sorting key: the server reads the parts in it and stops at the end of the page, and its
-// merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so there the
-// place of the row on disk decides between equal ones. A table without a sorting key is read with one thread, which
-// goes through the parts one after another; an account that may not change settings gets no fixed order there.
-func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) string {
+// The order of a MergeTree table is that of the sorting key: the server reads the parts in it and stops at the end of the
+// page, and its merge puts rows with the same key in the same order each time. Any other sort looks at every row anyway, so
+// there the place of the row on disk decides between equal ones, or, where rows have none (the other engines, a view), the
+// other columns. Without a sort those are read with one thread, which goes through them one after another; an account that
+// may not change settings gets no fixed order there, and neither do the rows that several servers send.
+func (s *session) pageOrder(ctx context.Context, q db.RowQuery, sql string) (paged string, fixed bool) {
 	if q.Limit <= 0 {
-		return sql
+		return sql, true
 	}
-	rows, err := s.rows(ctx, "SELECT sorting_key FROM system.tables WHERE database = ? AND name = ? AND engine LIKE '%MergeTree'", s.dbOf(q.ObjRef), q.Name)
+	rows, err := s.rows(ctx, "SELECT sorting_key, engine, as_select FROM system.tables WHERE database = ? AND name = ?", s.dbOf(q.ObjRef), q.Name)
 	if err != nil || len(rows) != 1 {
-		return sql
+		return sql, false
 	}
-	key := str(rows[0][0])
+	key, engine, view := str(rows[0][0]), str(rows[0][1]), strings.ToUpper(str(rows[0][2]))
+	merge := strings.HasSuffix(engine, "MergeTree")
 	tail := dialect.PageTail(q.Limit, q.Offset, true)
 	switch {
-	case len(q.Sort) > 0 || len(q.Key) > 0:
+	case merge && (len(q.Sort) > 0 || len(q.Key) > 0):
 		order := ", _part, _part_offset"
 		if rest, ok := restOfKey(key, q.Sort); ok && len(q.Key) == 0 {
 			order = rest
 		}
-		return strings.TrimSuffix(sql, tail) + order + tail
-	case key != "":
-		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail
+		return strings.TrimSuffix(sql, tail) + order + tail, true
+	case merge && key != "":
+		return strings.TrimSuffix(sql, tail) + " ORDER BY " + key + tail, true
+	case !merge && (len(q.Sort) > 0 || len(q.Key) > 0):
+		cols, all := s.otherCols(q)
+		if len(cols) > 0 {
+			sql = strings.TrimSuffix(sql, tail) + ", " + strings.Join(cols, ", ") + tail
+		}
+		return sql, all
+	case engine == "View" && strings.Contains(view, "GROUP BY") && !strings.Contains(view, "ORDER BY"):
+		// it reads everything for each page: sorting what comes out costs less than doing all of it with one thread
+		if cols, all := s.otherCols(q); all && len(cols) > 0 {
+			return strings.TrimSuffix(sql, tail) + " ORDER BY " + strings.Join(cols, ", ") + tail, true
+		}
 	}
-	return sql + " SETTINGS max_threads = 1"
+	return sql + " SETTINGS max_threads = 1", engine != "Distributed"
 }
+
+// otherCols are the columns, quoted, that can follow the sort of q; all is false when some cannot.
+func (s *session) otherCols(q db.RowQuery) (out []string, all bool) {
+	cols, err := s.matchCols(q.ObjRef)
+	all = err == nil
+	for _, c := range cols {
+		switch {
+		case slices.ContainsFunc(q.Sort, func(x db.Sort) bool { return x.Column == c.name }) || slices.Contains(q.Key, c.name):
+		case notSortable.MatchString(c.typ):
+			all = false
+		default:
+			out = append(out, dialect.Quote(c.name))
+		}
+	}
+	return out, all
+}
+
+// notSortable: types the server does not sort by, or only when a setting allows it.
+var notSortable = regexp.MustCompile(`\b(AggregateFunction|JSON|Object|Dynamic|Variant)\b`)
 
 // restOfKey is what has to follow a sort by the first columns of the sorting key, all in one direction, to make it a
 // sort by the whole key; ok is false for any other sort.
