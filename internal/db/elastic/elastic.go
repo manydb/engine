@@ -44,6 +44,7 @@ type session struct {
 	walks   map[string]*walk
 	streams map[string]bool // which views are data streams
 	noPIT   bool            // the server or the login has no point in time
+	noLong  bool            // it has no runtime fields or runs no scripts: see longText
 }
 
 // version is what a conditional write needs to know about the document it changes.
@@ -278,7 +279,15 @@ func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 type field struct {
 	name, typ string
 	keyword   string // the keyword sub-field a text field can be compared and sorted by
-	above     int    // values longer than this are not in it (ignore_above); 0 = no limit
+	above     int    // values longer than this are not in it, or in the keyword field itself (ignore_above); 0 = no limit
+}
+
+// exact is the field whose index holds the value as it is.
+func (f field) exact() string {
+	if f.keyword != "" {
+		return f.keyword
+	}
+	return f.name
 }
 
 // meta is what filters, sorting and edits need to know about an index.
@@ -290,6 +299,7 @@ type meta struct {
 
 type property struct {
 	Type   string `json:"type"`
+	Above  int    `json:"ignore_above"`
 	Fields map[string]struct {
 		Type  string `json:"type"`
 		Above int    `json:"ignore_above"`
@@ -324,19 +334,17 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 			return nil, fmt.Errorf("mapping of %s: %w", index, err)
 		}
 		for _, p := range props {
-			if _, dup := m.by[p.key]; dup {
-				continue
-			}
 			var pr property
 			if err := json.Unmarshal(p.val, &pr); err != nil || pr.Type == "alias" { // an alias has no value of its own in the document
 				continue
 			}
-			f := field{name: p.key, typ: pr.Type}
+			f := field{name: p.key, typ: pr.Type, above: pr.Above}
 			if f.typ == "" {
 				f.typ = "object"
 			}
 			if f.typ == "text" {
 				best := ""
+				f.above = 0
 				for n, sub := range pr.Fields {
 					if sub.Type == "keyword" && (best == "" || n < best) {
 						best, f.above = n, sub.Above
@@ -345,6 +353,13 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 				if best != "" {
 					f.keyword = p.key + "." + best
 				}
+			}
+			if have, dup := m.by[p.key]; dup { // the first index says what the field is; the shortest limit holds
+				if f.above > 0 && f.exact() == have.exact() && (have.above == 0 || f.above < have.above) {
+					have.above = f.above
+					m.by[p.key] = have
+				}
+				continue
 			}
 			m.fields, m.by[p.key] = append(m.fields, f), f
 		}
