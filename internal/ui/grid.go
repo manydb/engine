@@ -40,6 +40,7 @@ type gridCol struct {
 // own. Write only to a row that own returned.
 type gridRow struct {
 	Orig  []any // values as loaded; nil for new rows
+	Src   []any // a new row that is a copy: the values of the loaded row behind it, which say what an edited cell held
 	Cur   []any // values with pending edits applied
 	Dirty map[int]bool
 	State rowState
@@ -508,7 +509,10 @@ func (g *Grid) DuplicateRows() bool {
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig}
+		if src.State == rowNew {
+			d.Src = src.Src
+		}
 		var has map[string]json.RawMessage
 		if src.Doc != "" && json.Unmarshal([]byte(src.Doc), &has) != nil {
 			has = nil
@@ -667,6 +671,9 @@ func (g *Grid) BadCell() error {
 func (r *gridRow) orig(c int) any {
 	if c < len(r.Orig) {
 		return r.Orig[c]
+	}
+	if c < len(r.Src) {
+		return r.Src[c]
 	}
 	return nil // a new row
 }

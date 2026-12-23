@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -704,6 +705,11 @@ func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
 	return db.PlanSQL(s.E.Dialect, changes)
 }
 
+// Atomic is db.AtomicSession: one transaction, unless the engine has none or one of the statements commits by itself.
+func (s *Session) Atomic(stmts []db.Statement) bool {
+	return s.E.Caps.Transactions && (s.E.Autocommit == nil || !slices.ContainsFunc(stmts, func(st db.Statement) bool { return s.E.Autocommit(st.Text) }))
+}
+
 func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.Conn.ReadOnly {
 		for _, st := range stmts {
@@ -714,14 +720,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	defer s.Forget()
 	db.YieldCursors(db.CursorServer(s.Conn))
-	atomic := s.E.Caps.Transactions
-	if atomic && s.E.Autocommit != nil {
-		for _, st := range stmts {
-			if s.E.Autocommit(st.Text) {
-				atomic = false
-			}
-		}
-	}
+	atomic := s.Atomic(stmts)
 	clean := make([]db.Statement, len(stmts))
 	for i, st := range stmts {
 		clean[i] = st
@@ -741,7 +740,11 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 		shown = stmts[ran].Shown()
 	}
 	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
-		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		if !atomic && s.E.Caps.Transactions && ok && sb.script == nil && sb.Opts.Answered != nil && sb.Opts.Answered(err) { // the server refused the first one
+			return db.NothingSaved(failed)
+		}
+		return failed
 	}
 	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
 		ran+1, shown, err, ran, len(stmts), s.E.Label)
