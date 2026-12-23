@@ -95,7 +95,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 		return fail(fmt.Errorf("connect to clickhouse: %w", err))
 	}
 	for _, b := range once {
-		if err := s.conn.Exec(ctx, b); err != nil {
+		if err := s.conn.Exec(untimed{ctx}, b); err != nil {
 			return fail(fmt.Errorf("bootstrap (%s): %w", b, err))
 		}
 	}
@@ -643,7 +643,7 @@ func (s *session) query(ctx context.Context, sql string, limit int, args ...any)
 // sees their effect at once; the setting is skipped for reads because readonly users may not set it.
 func (s *session) run(ctx context.Context, sql string, args ...any) (uint64, error) {
 	var wrote atomic.Uint64
-	ctx = ch.Context(ctx, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
+	ctx = ch.Context(untimed{ctx}, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
 	err := s.c().Exec(ctx, sql, args...)
 	return wrote.Load(), err
 }

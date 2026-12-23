@@ -32,6 +32,12 @@ const (
 	codeMemoryLimit    = 241
 )
 
+// untimed hides the deadline of a context, which still ends with it. The client turns a deadline into the setting
+// max_execution_time, and the server refuses every statement with a setting from an account with readonly = 1.
+type untimed struct{ context.Context }
+
+func (untimed) Deadline() (time.Time, bool) { return time.Time{}, false }
+
 func noRoom(err error) bool {
 	var ex *ch.Exception
 	return errors.As(err, &ex) && (ex.Code == codeTooManyQueries || ex.Code == codeMemoryLimit)
@@ -40,6 +46,7 @@ func noRoom(err error) bool {
 // send starts a query on conn. Open results are running queries to the server: they count against the account's
 // max_concurrent_queries_for_user and hold memory, so they go when a query is refused for want of either.
 func (s *session) send(ctx context.Context, conn chdriver.Conn, sql string, args ...any) (*rowReader, error) {
+	ctx = untimed{ctx}
 	rows, err := conn.Query(ctx, sql, args...)
 	if noRoom(err) && db.SpareCursors(s.server) {
 		for wait := 50 * time.Millisecond; noRoom(err) && wait < 2*time.Second && ctx.Err() == nil; wait *= 2 { // the server takes a moment to end them

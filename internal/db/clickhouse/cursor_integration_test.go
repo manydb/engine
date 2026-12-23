@@ -300,3 +300,35 @@ func openAs(t *testing.T, s db.Session, user string, dial db.DialFunc) db.Sessio
 	t.Cleanup(func() { x.Close() })
 	return x
 }
+
+// Both UIs connect and read under a deadline.
+func TestReadonlyAccountUnderADeadline(t *testing.T) {
+	s := open(t)
+	u := tmpName()
+	for _, q := range []string{"CREATE USER " + u + " IDENTIFIED BY 'x' SETTINGS readonly = 1", "GRANT SELECT ON *.* TO " + u} {
+		if _, err := s.Exec(context.Background(), q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { s.Exec(context.Background(), "DROP USER "+u, 0) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	o := s.(*session).opts
+	host, port, _ := net.SplitHostPort(o.Addr[0])
+	c := config.Connection{Driver: config.ClickHouse, Host: host, User: u, Password: "x", Database: "manydb"}
+	fmt.Sscan(port, &c.Port)
+	x, err := driver{}.Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	if _, err := x.Exec(ctx, "SELECT 1", 10); err != nil {
+		t.Error(err)
+	}
+	short, stop := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer stop()
+	start := time.Now()
+	if _, err := s.Exec(short, "SELECT count() FROM numbers(1000000000000) WHERE NOT ignore(sipHash64(number))", 10); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
+		t.Errorf("%v after %v", err, time.Since(start))
+	}
+}
