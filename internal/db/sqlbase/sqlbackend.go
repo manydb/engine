@@ -31,6 +31,8 @@ type SQLOptions struct {
 	// ReturnsRows says whether a statement answers a row set; the others run through Exec so the affected row
 	// count is known. Nil = the first keyword decides (SELECT, WITH, SHOW, EXPLAIN, PRAGMA, ...).
 	ReturnsRows func(stmt string) bool
+	// Affects says whether a statement's affected row count means anything. Nil = always.
+	Affects func(stmt string) bool
 	// Arg converts one bound value for the driver (after ConvertArg). Nil = as is.
 	Arg func(v any) any
 	// Savepoint joins a batch to the transaction open on a pinned connection. Nil = the engine has none to join.
@@ -261,7 +263,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 		}
 		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
-		if n < 0 {
+		if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
 			n = 0
 		}
 		if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
