@@ -48,6 +48,8 @@ var engine = &sqlbase.Engine{
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
 	Plan:        plan,
+	Source:      source,
+	PlanTable:   planTable,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,

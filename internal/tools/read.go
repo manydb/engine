@@ -66,6 +66,11 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s foreign keys: %w", o.Name, err)
 			}
 		}
+		if ts, ok := sess.(db.TableSourcer); ok {
+			if d.Source, err = ts.TableSource(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+		}
 		out = append(out, d)
 	}
 	return out, nil
