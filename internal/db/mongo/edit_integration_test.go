@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,4 +119,44 @@ func (c *mutableConn) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 	return c.Conn.Write(b)
+}
+
+// One document with a string in the field makes it mixed, which let a typing mistake in the others through as a string.
+func TestIntegrationTypoInNestedDocumentOfMixedField(t *testing.T) {
+	s, ctx := open(t)
+	name := tempColl(t, s, ctx)
+	c := s.client.Database("manydb").Collection(name)
+	doc := bson.D{{Key: "x", Value: int64(1)}, {Key: "y", Value: "q"}}
+	if _, err := c.InsertMany(ctx, []any{bson.D{{Key: "_id", Value: int32(1)}, {Key: "n", Value: doc}}, bson.D{{Key: "_id", Value: int32(2)}, {Key: "n", Value: "a string"}}}); err != nil {
+		t.Fatal(err)
+	}
+	ref := db.ObjRef{Name: name, Kind: db.KindTable}
+	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: ref}); err != nil {
+		t.Fatal(err)
+	}
+	set := func(id int64, text string) error {
+		st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: id}}, Set: []db.KeyVal{{Col: "n", Val: text}}}})
+		if err != nil {
+			return err
+		}
+		return s.Apply(ctx, st)
+	}
+	for _, text := range []string{`{"x": 1, "y": "q",}`, `"x": 1, "y": "q"}`, `{"x": 1}}, "y": "q"}`} {
+		if err := set(1, text); err == nil || !strings.Contains(err.Error(), "field n: not valid JSON: ") {
+			t.Errorf("%s: %v", text, err)
+		}
+	}
+	for _, e := range []struct {
+		id   int64
+		text string
+		want any
+	}{{1, `{"x": 2, "y": "q"}`, bson.D{{Key: "x", Value: int64(2)}, {Key: "y", Value: "q"}}}, {1, `"now a text"`, "now a text"}, {2, "[draft] text", "[draft] text"}} {
+		if err := set(e.id, e.text); err != nil {
+			t.Errorf("%s: %v", e.text, err)
+		}
+		var d bson.D
+		if err := c.FindOne(ctx, bson.D{{Key: "_id", Value: e.id}}).Decode(&d); err != nil || !reflect.DeepEqual(d[1].Value, e.want) {
+			t.Errorf("%s stored as %#v, %v", e.text, d, err)
+		}
+	}
 }
