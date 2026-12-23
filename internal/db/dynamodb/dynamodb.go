@@ -78,6 +78,7 @@ type session struct {
 	region string
 	cl     *dynamodb.Client
 	metas  map[string]*tableMeta // table -> key schema and sampled attributes, per region
+	marks  map[string][]pageMark // where the pages of a read ended, see fetch
 }
 
 var regionRe, regions = awsconf.RegionRe, awsconf.Regions
@@ -256,7 +257,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 		return wrap("region "+name, err)
 	}
 	s.mu.Lock()
-	s.region, s.cl, s.metas = name, cl, map[string]*tableMeta{}
+	s.region, s.cl, s.metas, s.marks = name, cl, map[string]*tableMeta{}, nil
 	s.mu.Unlock()
 	return nil
 }
@@ -436,7 +437,7 @@ func (s *session) meta(ctx context.Context, table string) (*tableMeta, error) {
 
 func (s *session) forget() {
 	s.mu.Lock()
-	s.metas = map[string]*tableMeta{}
+	s.metas, s.marks = map[string]*tableMeta{}, nil
 	s.mu.Unlock()
 }
 
