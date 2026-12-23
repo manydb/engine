@@ -39,12 +39,12 @@ func TestOnlyEditedRowsAreCopied(t *testing.T) {
 		{"set a cell", func(g *Grid) { g.SetCell("x") }, 1, []db.ChangeKind{db.Update}},
 		{"set the key", func(g *Grid) { g.GoCol(0, false); g.SetCell("x") }, 1, []db.ChangeKind{db.Update}},
 		{"set a selection", func(g *Grid) { g.GoRow(2, true); g.SetColumn("x") }, 3, []db.ChangeKind{db.Update, db.Update, db.Update}},
-		{"paste cells", func(g *Grid) { g.PasteCells([][]string{{"x", "y"}, {"z"}}) }, 2, []db.ChangeKind{db.Update, db.Update}},
+		{"paste cells", func(g *Grid) { g.PasteCells([][]any{{"x", "y"}, {"z"}}) }, 2, []db.ChangeKind{db.Update, db.Update}},
 		{"replace", func(g *Grid) { g.Replace(FindSpec{Text: "r4 c1", Op: FindContains}, "x", true) }, 1, []db.ChangeKind{db.Update}},
 		{"delete", func(g *Grid) { g.DeleteRows() }, 1, []db.ChangeKind{db.Delete}},
 		{"duplicate, then edit the copy", func(g *Grid) { g.DuplicateRows(); g.SetCell("x") }, 0, []db.ChangeKind{db.Insert}},
 		{"add a row", func(g *Grid) { g.AddRow(); g.SetCell("x") }, 0, []db.ChangeKind{db.Insert}},
-		{"paste rows", func(g *Grid) { g.PasteRows([][]string{{"9", "x"}}) }, 0, []db.ChangeKind{db.Insert}},
+		{"paste rows", func(g *Grid) { g.PasteRows([][]any{{"9", "x"}}) }, 0, []db.ChangeKind{db.Insert}},
 		{"sort, then set a cell", func(g *Grid) { g.SortLocal("c1", -1); g.SetCell("x") }, 1, []db.ChangeKind{db.Update}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

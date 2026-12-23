@@ -363,6 +363,43 @@ func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
 	}
 }
 
+// A server that refuses a sort leaves the rows in the order they were in, and a saved sort it refuses does not lock the table.
+func TestRefusedSortKeepsTheRows(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.fake.noSort = "id"
+	tab := h.a.ws().tab().(*tableTab)
+	saved := func() []db.Sort { return h.a.d.State.Table(tab.stateKey()).Sort }
+	h.pump(tab.sortBy("name"))
+	h.pump(tab.sortBy("id"))
+	h.want("Not sorted by id: cannot sort by id")
+	if len(tab.sort) != 1 || tab.sort[0].Column != "name" || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 1 || saved()[0].Column != "name" {
+		t.Fatalf("sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	tab.sort = []db.Sort{{Column: "id"}}
+	tab.saveState()
+	h.run("close_tab")
+	h.openCustomers()
+	tab = h.a.ws().tab().(*tableTab)
+	h.want("Not sorted by id")
+	if len(tab.sort) != 0 || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 0 {
+		t.Fatalf("opened: sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	// a load that fails without the sort too keeps the sort: it was not the reason
+	tab.sort = []db.Sort{{Column: "name"}}
+	tab.saveState()
+	tab.filters = db.FilterSet{Filters: []db.Filter{{Column: "name", Op: "=", Value: "x", Enabled: true}}}
+	tab.markApplied()
+	h.fake.failRows = errors.New("the server is down")
+	h.pump(tab.load())
+	if tab.err != "the server is down" || len(tab.sort) != 1 || len(saved()) != 1 {
+		t.Fatalf("sort %v, saved %v, error %q", tab.sort, saved(), tab.err)
+	}
+}
+
 func TestFlowFilterEscHidesButKeepsFilter(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -868,6 +905,27 @@ func TestFlowRowsBeforeColumnsStayReadOnlyUntilKeyKnown(t *testing.T) {
 	}
 	if len(tab.grid.Rows) != 3 {
 		t.Error("applying metadata must not drop the loaded rows")
+	}
+}
+
+// #408: what the driver says about a page (documents a filter could not look into) is told once, not on every page.
+func TestTablePageMessageIsToldOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	tab := newTableTab(h.a.ws(), 99, db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable})
+	h.a.ws().tabs = append(h.a.ws().tabs, tab)
+	tab.seq = 1
+	load := func(note string) string {
+		h.a.toast = ""
+		res, _ := h.fake.Rows(nil, db.RowQuery{})
+		res.Message = note
+		tab.Handle(tableLoadedMsg{seq: 1, res: res})
+		return h.a.toast
+	}
+	for i, x := range [][2]string{{"2 documents, 100%", "2 documents, 100%"}, {"2 documents, 100%", ""}, {"", ""}, {"2 documents, 100%", "2 documents, 100%"}} {
+		if got := load(x[0]); got != x[1] {
+			t.Errorf("load %d: %q, want %q", i, got, x[1])
+		}
 	}
 }
 

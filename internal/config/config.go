@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -186,6 +187,9 @@ type Theme struct {
 	Colors map[string]string `toml:"colors"`
 }
 
+// MaxIndentWidth is the widest [editor] indent_width: each Tab writes that many blanks.
+const MaxIndentWidth = 16
+
 // ThemeNames are the built-in palettes; "auto" follows the terminal / prefers-color-scheme.
 var ThemeNames = []string{"dark", "light", "auto", "silver-dark", "jade-dark", "polaris-dark", "sunset-dark", "sunset-light"}
 
@@ -286,6 +290,9 @@ func Load(path string) (Config, error) {
 	c.useInstalledTheme()
 	if strings.TrimSpace(c.Export.Filename) == "" { // an empty pattern means "the default", as it always did
 		c.Export.Filename = Defaults().Export.Filename
+	}
+	if c.Editor.IndentWidth == 0 {
+		c.Editor.IndentWidth = Defaults().Editor.IndentWidth
 	}
 	if err := secureConfigFile(path, c); err != nil {
 		return c, err
@@ -399,12 +406,42 @@ func (c CSV) validate() error {
 	return nil
 }
 
+// validateNumbers refuses the numbers that would crash a UI, end every statement at once or lock the page for good. The
+// upper bounds are generous: a browser timer takes 2^31-1 ms (a longer one fires at once), and drivers send limit+1 as 32 bits.
+func (c Config) validateNumbers() error {
+	switch n := c.General.RowLimit; {
+	case n <= 0:
+		return errors.New("general.row_limit must be > 0")
+	case n > 1_000_000_000:
+		return errors.New("general.row_limit must be at most 1000000000")
+	}
+	switch n := c.General.QueryTimeoutSecs; {
+	case n < 0: // -5 used to save and silently turn the slow-query prompt off (T-P3-16)
+		return errors.New("general.query_timeout_secs must be >= 0 (0 = no limit)")
+	case n > math.MaxInt32/1000:
+		return fmt.Errorf("general.query_timeout_secs must be at most %d (0 = no limit)", math.MaxInt32/1000)
+	}
+	switch n := c.Security.LockAfterMins; {
+	case n < 0:
+		return errors.New("security.lock_after_mins must be >= 0 (0 = never)")
+	case n > math.MaxInt32/60_000:
+		return fmt.Errorf("security.lock_after_mins must be at most %d (0 = never)", math.MaxInt32/60_000)
+	}
+	if n := c.Editor.IndentWidth; n < 0 || n > MaxIndentWidth {
+		return fmt.Errorf("editor.indent_width must be 1 to %d (0 = the default)", MaxIndentWidth)
+	}
+	if n := c.Web.FontSize; n != 0 && (n < 6 || n > 72) {
+		return errors.New("web.font_size must be 6 to 72 (0 = the default)")
+	}
+	return nil
+}
+
 func (c Config) validate() error {
 	if _, err := safemode.Parse(c.General.DefaultSafeMode); err != nil {
 		return fmt.Errorf("general.default_safe_mode: %w", err)
 	}
-	if c.General.RowLimit <= 0 {
-		return errors.New("general.row_limit must be > 0")
+	if err := c.validateNumbers(); err != nil {
+		return err
 	}
 	if err := c.CSV.validate(); err != nil {
 		return err
@@ -457,12 +494,6 @@ func (c Config) validate() error {
 			}
 			seen[a] = true
 		}
-	}
-	if c.General.QueryTimeoutSecs < 0 { // -5 used to save and silently turn the slow-query prompt off (T-P3-16)
-		return errors.New("general.query_timeout_secs must be >= 0 (0 = no limit)")
-	}
-	if c.Security.LockAfterMins < 0 {
-		return errors.New("security.lock_after_mins must be >= 0 (0 = never)")
 	}
 	if p := c.Security.Passcode; p != "" && !strings.HasPrefix(p, "$2") {
 		return errors.New("security.passcode must be a bcrypt hash; make one with `manydb -set-passcode`")

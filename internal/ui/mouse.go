@@ -11,6 +11,7 @@ import (
 type mouseState struct {
 	lastAt       time.Time
 	lastX, lastY int
+	opened       bool // the last click opened a sidebar item
 	drag         *colDrag
 	pane         *paneDrag
 }
@@ -42,6 +43,10 @@ func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 		case tea.MouseLeft:
 			double := time.Since(ms.lastAt) < doubleClick && ms.lastX == mm.X && ms.lastY == mm.Y
 			ms.lastAt, ms.lastX, ms.lastY = time.Now(), mm.X, mm.Y
+			if double && ms.opened { // the first click did it; by now another row, or another pane, can be under the pointer
+				return nil
+			}
+			ms.opened = false
 			if k, size := w.paneEdge(mm.X, mm.Y); k != "" { // a pane border: drag it to resize, double-click for the default size
 				if double {
 					delete(a.panes, k)
@@ -184,6 +189,7 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 			return nil
 		}
 		if i == w.sb.sel { // a second click on the selected item opens it
+			w.a.term.mouse.opened = !w.sb.searching // while a search is typed, Enter only ends the typing
 			return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		w.sb.sel = i
@@ -217,7 +223,7 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 	h := w.hitTest(x, y)
 	switch h.pane {
 	case "sidebar":
-		w.focusSB = true
+		w.focusSB, w.focusConsole, w.focusDetail = true, false, false
 		if i := w.sb.top + (h.y - 1 - 2); i >= 0 && i < len(w.sb.rows()) {
 			w.sb.sel = i
 			return w.sb.menu()
