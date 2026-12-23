@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -93,6 +94,28 @@ func TestCancelNote(t *testing.T) {
 	} {
 		if got := CancelNote(c.dialect, c.stmt, c.inTx, c.err); (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%+v: %q", c, got)
+		}
+	}
+}
+
+type plainSession struct {
+	Session
+	tx bool
+}
+
+func (s plainSession) Caps() Capabilities { return Capabilities{Transactions: s.tx} }
+
+func TestMayBePartialWithoutTheDriversWord(t *testing.T) {
+	data, ddl := []Statement{{Text: `UPDATE "t" SET a = 1`}}, []Statement{{Text: "update t set a=1"}, {Text: " alter TABLE t ADD b int"}}
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		tx    bool
+		stmts []Statement
+		err   error
+		want  bool
+	}{{true, data, boom, false}, {true, ddl, boom, true}, {false, data, boom, true}, {true, ddl, fmt.Errorf("x: %w", NothingSaved(boom)), false}} {
+		if got := MayBePartial(plainSession{tx: c.tx}, c.stmts, c.err); got != c.want {
+			t.Errorf("%+v: %v", c, got)
 		}
 	}
 }

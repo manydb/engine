@@ -529,7 +529,7 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 		}
 		switch {
 		case t.file != "": // a tab opened from a .sql file writes back to it
-			return t.writeBack(saved(t.file, t.fileDirty))
+			return t.writeBack(cmd == "w!", saved(t.file, t.fileDirty))
 		case t.savedAs != "":
 			text := t.ed.Text()
 			return t.updateSaved(text, saved(t.savedAs, func() bool { return t.ed.Text() != text }))

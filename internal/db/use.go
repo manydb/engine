@@ -64,6 +64,9 @@ func ChangesObjects(dialect, stmt string) bool {
 	if dialect == "mongo" {
 		return hasAny(w, "CREATECOLLECTION", "CREATEVIEW", "RENAMECOLLECTION", "DROP", "DROPDATABASE")
 	}
+	if Compound(dialect, stmt) {
+		return hasAny(w, "CREATE", "ALTER", "DROP", "RENAME", "EXEC", "EXECUTE", "CALL", "INTO", "COMMIT", "ROLLBACK")
+	}
 	return TxVerb(dialect, stmt) == -1
 }
 
