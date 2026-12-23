@@ -28,8 +28,8 @@ func TestM2ThemeTOML(t *testing.T) {
 }
 
 func TestM4ThemeNamesAndFile(t *testing.T) {
-	for _, n := range []string{"Silver Dark", "jade-dark", "polaris_dark", "sunset-dark", "sunset-light"} {
-		if namedPalettes[themeName(n)] == nil {
+	for _, n := range []string{"silver-dark", "jade-dark", "polaris-dark", "sunset-dark", "sunset-light"} {
+		if namedPalettes[n] == nil {
 			t.Errorf("no palette for %q", n)
 		}
 	}

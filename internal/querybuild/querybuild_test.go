@@ -280,8 +280,8 @@ func TestRemoveAndRename(t *testing.T) {
 func TestAthenaLiterals(t *testing.T) {
 	q := tables("customers")
 	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "born", Op: ">", Value: "2024-01-01"}, {Table: "customers", Name: "id", Op: "IN", Value: "1,2"}, {Table: "customers", Name: "name", Op: "=", Value: "5"}}}}
-	got, _, err := SQL("athena", q, func(_, c string) string {
-		return map[string]string{"born": "date", "id": "bigint", "name": "varchar(9)"}[c]
+	got, _, err := SQL("athena", q, func(_, c string) (db.Column, bool) {
+		return db.Column{Type: map[string]string{"born": "date", "id": "bigint", "name": "varchar(9)"}[c]}, true
 	})
 	if err != nil || !strings.Contains(got, `"born" > DATE '2024-01-01'`) || !strings.Contains(got, `"id" IN (1, 2)`) || !strings.Contains(got, `"name" = '5'`) {
 		t.Errorf("%s %v", got, err)
@@ -292,8 +292,36 @@ func TestAthenaLiterals(t *testing.T) {
 func TestOracleCharSuffix(t *testing.T) {
 	q := tables("customers")
 	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "c", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "v", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "c", Op: "=", Value: "ab"}}}}
-	got, _, err := SQL("oracle", q, func(_, c string) string { return map[string]string{"c": "CHAR(5)", "v": "VARCHAR2(5)"}[c] })
+	got, _, err := SQL("oracle", q, func(_, c string) (db.Column, bool) {
+		return db.Column{Type: map[string]string{"c": "CHAR(5)", "v": "VARCHAR2(5)"}[c]}, true
+	})
 	if err != nil || !strings.Contains(got, `RTRIM(TO_CHAR("c")) LIKE '%b'`) || !strings.Contains(got, `  AND TO_CHAR("v") LIKE '%b'`) || !strings.Contains(got, `"c" = 'ab'`) {
 		t.Errorf("%s %v", got, err)
+	}
+}
+
+// A filter compares with a column as the filter bar does, for the types that text is not simply compared with.
+func TestFiltersKnowTheColumn(t *testing.T) {
+	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}}
+	types := func(_, c string) (db.Column, bool) { col, ok := cols[c]; return col, ok }
+	for _, c := range []struct{ dialect, col, agg, op, val, want string }{
+		{"mysql", "b", "", "=", `\x0aff`, "`b` = X'0aff'"},
+		{"mssql", "b", "", "IN", `\x0aff, x`, "[b] IN (0x0aff, 'x')"},
+		{"oracle", "r", "", "=", `\x0aff`, `"r" = HEXTORAW('0aff')`},
+		{"sqlite", "none", "", ">", "1", `CASE WHEN typeof("none") IN ('integer', 'real') THEN "none" > 1 ELSE "none" > '1' END`},
+		{"sqlite", "none", "", "=", "1", `"none" IN ('1', 1)`},
+		{"sqlite", "none", "max", "=", "1", `MAX("none") IN ('1', 1)`},
+		{"sqlite", "none", "count", "=", "1", `COUNT("none") = 1`},
+		{"sqlite", "unknown", "", ">", "1", `"unknown" > '1'`},
+		{"sqlite", "s", "", "=", "1", `"s" = '1'`},
+		{"mysql", "j", "", "=", "5", "`j` = CAST('5' AS JSON)"},
+		{"mysql", "m", "", "=", "5", "`m` = '5'"},
+		{"postgres", "j", "", "<>", "a", `CAST("j" AS jsonb) <> '"a"'`},
+	} {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Columns: []Column{{Table: "t", Name: "s"}}, Groups: []Group{{Filters: []Filter{{Table: "t", Name: c.col, Agg: c.agg, Op: c.op, Value: c.val}}}}}
+		got, _, err := SQL(c.dialect, q, types)
+		if err != nil || !strings.HasSuffix(got, " "+c.want) {
+			t.Errorf("%s %s %s %s: %s, %v, want %s", c.dialect, c.col, c.op, c.val, got, err, c.want)
+		}
 	}
 }

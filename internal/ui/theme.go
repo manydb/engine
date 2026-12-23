@@ -140,11 +140,6 @@ func init() {
 // termDark is what theme.name = "auto" resolves to: dark until the terminal reports a light background.
 var termDark = true
 
-// themeName normalises "Silver Dark" / "silver_dark" to "silver-dark".
-func themeName(n string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(n)), " ", "-"), "_", "-")
-}
-
 // themeFileColors reads the [theme.colors] table of an exported theme file.
 func themeFileColors(path string) (map[string]string, error) {
 	var f struct {
@@ -160,7 +155,7 @@ func themeFileColors(path string) (map[string]string, error) {
 
 // palette is the named palette, then the colors of theme.file, then the [theme.colors] overrides.
 func palette(t config.Theme) map[string]string {
-	name := themeName(t.Name)
+	name := t.Name
 	if name == "auto" {
 		name = map[bool]string{true: "dark", false: "light"}[termDark]
 	}
