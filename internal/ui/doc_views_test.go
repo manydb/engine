@@ -33,6 +33,17 @@ func TestParseDocKeepsOrderAndNesting(t *testing.T) {
 	}
 }
 
+// TestTreeShowsStringsAsTheyAreStored (#487): & < > are not escaped, only what JSON itself has to.
+func TestTreeShowsStringsAsTheyAreStored(t *testing.T) {
+	tr := newDocTree([]string{`{"url":"https://a.example/?x=1&y=<2>","q":"a \"b\" \n\\","u":"\u0026"}`})
+	v := stripANSI(tr.view(NewTheme(configTheme()), 70, 4))
+	for _, want := range []string{`url: "https://a.example/?x=1&y=<2>"`, `q: "a \"b\" \n\\"`, `u: "&"`} {
+		if !strings.Contains(v, want) {
+			t.Errorf("no %s in\n%s", want, v)
+		}
+	}
+}
+
 func TestJSONKinds(t *testing.T) {
 	line := `  "k\"x": "v:", -1.5e3, true, null`
 	k := jsonKinds(line)
