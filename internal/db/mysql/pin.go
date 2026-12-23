@@ -149,7 +149,7 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			if i > 0 && errors.Is(err, db.ErrRowGone) {
 				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
 			}
-			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			return s.lost(fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err), st.Text)
 		}
 	}
 	s.mu.Lock()

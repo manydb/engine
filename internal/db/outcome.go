@@ -48,6 +48,21 @@ func checked(err error, answered func(error) bool) error {
 	return Unconfirmed(err)
 }
 
+// ErrPinGone is the answer to a statement on a pinned connection that was lost before: nothing was sent.
+var ErrPinGone = errors.New("this was not run: the pinned connection was lost, and an open transaction on it was rolled back; if the tab is still pinned, unpin it to get a new connection")
+
+// PinLost adds to err, on which a pinned connection broke, what went with the connection. inTx: a transaction was open.
+// A COMMIT without an answer says that itself.
+func PinLost(err error, inTx bool) error {
+	switch {
+	case err == nil || errors.Is(err, ErrPinGone) || OutcomeUnknown(err):
+		return err
+	case inTx:
+		return fmt.Errorf("%w (the connection is lost, and the open transaction with it: it is rolled back)", err)
+	}
+	return fmt.Errorf("%w (the pinned connection is lost, and its settings and temporary tables with it)", err)
+}
+
 // StatementError is the error of a statement someone wrote: that of a COMMIT is marked like CommitError does.
 func StatementError(dialect, stmt string, err error, answered func(error) bool) error {
 	if err == nil || !IsCommit(dialect, stmt) {
