@@ -317,8 +317,8 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 		b.WriteString(" WHERE " + where)
 	}
 	sort := slices.Clip(q.Sort)
-	// LIMIT/OFFSET over an unordered scan, or among rows that sort alike, shows a row twice or not at all: the key
-	// settles the order. It follows the last column's direction, so that an index on that column still serves both.
+	// LIMIT/OFFSET over an unordered scan, or among rows that sort alike, shows a row twice or not at all: the key, or
+	// the row's address, settles the order. It follows the last column's direction, so that an index on that column still serves both.
 	if len(sort) == 0 || d.Name != "cql" {
 		desc := len(sort) > 0 && sort[len(sort)-1].Desc
 		for _, k := range q.Key {
@@ -327,17 +327,26 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 			}
 		}
 	}
-	if len(sort) > 0 {
-		o := make([]string, len(sort))
+	if len(q.Key) > 0 {
+		q.Tie = nil
+	}
+	if len(sort)+len(q.Tie) > 0 {
+		o := make([]string, len(sort), len(sort)+len(q.Tie))
 		for i, s := range sort {
 			o[i] = d.Quote(s.Column)
 			if s.Desc {
 				o[i] += " DESC"
 			}
 		}
+		for _, e := range q.Tie {
+			if len(sort) > 0 && sort[len(sort)-1].Desc {
+				e += " DESC"
+			}
+			o = append(o, e)
+		}
 		b.WriteString(" ORDER BY " + strings.Join(o, ", "))
 	}
-	b.WriteString(d.PageTail(q.Limit, q.Offset, len(sort) > 0))
+	b.WriteString(d.PageTail(q.Limit, q.Offset, len(sort)+len(q.Tie) > 0))
 	return b.String(), args, nil
 }
 

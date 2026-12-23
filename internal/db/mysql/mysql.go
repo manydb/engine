@@ -854,7 +854,8 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 	return names, nil
 }
 
-// pkey returns the primary key columns in key order (cached with the filter columns, so DDL clears it).
+// pkey returns the primary key columns in key order, or those of a unique index without NULLs (cached with the filter
+// columns, so DDL clears it).
 func (s *session) pkey(ctx context.Context, ref db.ObjRef) []string {
 	key := "pk\x00" + ref.Schema + "." + ref.Name
 	s.mu.RLock()
@@ -864,10 +865,13 @@ func (s *session) pkey(ctx context.Context, ref db.ObjRef) []string {
 		return pk
 	}
 	pk = []string{}
-	rows, err := s.db().QueryContext(ctx, `SELECT COLUMN_NAME FROM information_schema.STATISTICS
-		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY' ORDER BY SEQ_IN_INDEX`, s.schemaOf(ref), ref.Name)
+	rows, err := s.db().QueryContext(ctx, `SELECT s.COLUMN_NAME FROM information_schema.STATISTICS s JOIN (
+			SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+			GROUP BY INDEX_NAME HAVING SUM(NON_UNIQUE <> 0 OR NULLABLE = 'YES' OR COLUMN_NAME IS NULL) = 0
+			ORDER BY INDEX_NAME = 'PRIMARY' DESC, COUNT(*), INDEX_NAME LIMIT 1) k ON k.INDEX_NAME = s.INDEX_NAME
+		WHERE s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? ORDER BY s.SEQ_IN_INDEX`, s.schemaOf(ref), ref.Name, s.schemaOf(ref), ref.Name)
 	if err != nil {
-		return nil // no key known: the browse stays unordered
+		return nil // no key known: see order
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -897,15 +901,20 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	edit, fixed := s.order(ctx, &q)
 	text, args, err := db.BuildSelect(db.MySQL, q, cols)
 	if err != nil {
 		return nil, err
+	}
+	if edit != nil {
+		text = edit(text)
 	}
 	start := time.Now()
 	res, err := s.query(ctx, text, args, 0)
 	if err != nil {
 		return nil, err
 	}
+	res.Unordered = !fixed && db.Loose(q, res)
 	res.Duration = time.Since(start)
 	return res, nil
 }

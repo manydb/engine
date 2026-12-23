@@ -52,6 +52,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Plan:        plan,
 	ReadAs:      readAs,
+	PageOrder:   pageOrder,
 	Warnings:    compileErrors,
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {

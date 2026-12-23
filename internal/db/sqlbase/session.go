@@ -81,6 +81,13 @@ type Engine struct {
 	// Cursor says whether a cut result may stay open while others use the database (see db.CursorExecer): its reads
 	// must not block writers. Nil = never.
 	Cursor func(ctx context.Context, pool *sql.DB) bool
+	// PageOrder gives the pages of a table without a key an order: it sets q.Tie to the address of a row, or answers how
+	// to change the SELECT where the server then reads the rows in one order without sorting them. ok false (as with a
+	// nil PageOrder): there is none, and the UIs say so.
+	PageOrder func(ctx context.Context, s *Session, q *db.RowQuery) (edit func(text string) string, ok bool)
+	// WalkBy names an integer that addresses the rows of a table and costs nothing to sort by, "" where there is none:
+	// a whole table is then read by it in short statements. For an engine whose readers block its writers.
+	WalkBy func(ctx context.Context, s *Session, ref db.ObjRef) string
 	// Processes / Kill make the session a db.ProcessLister (set both or neither).
 	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
 	Kill      func(ctx context.Context, s *Session, id string) error
@@ -388,13 +395,30 @@ func (s *Session) typedFilters(ctx context.Context, q db.RowQuery, names []strin
 	return out, nil
 }
 
-func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+// selectText is the SELECT for q.
+func (s *Session) selectText(ctx context.Context, q db.RowQuery) (string, []any, error) {
 	cols, err := s.filterCols(ctx, q)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
+	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
+		return "", nil, err
+	}
+	text, args, err := db.BuildSelect(s.E.Dialect, q, cols)
+	if err != nil {
+		return "", nil, err
+	}
+	if s.E.ReadAs != nil {
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
+			text = s.readAs(text, q.Columns, all)
+		}
+	}
+	return text, args, nil
+}
+
+func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
-		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: the browse stays unordered
+		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: see PageOrder
 			for _, c := range all {
 				if c.RowKey() {
 					q.Key = append(q.Key, c.Name)
@@ -402,17 +426,17 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			}
 		}
 	}
-	if q.Filters, err = s.typedFilters(ctx, q, cols); err != nil {
-		return nil, err
+	var edit func(string) string
+	fixed := len(q.Key) > 0 || q.Limit <= 0
+	if !fixed && s.E.PageOrder != nil {
+		edit, fixed = s.E.PageOrder(ctx, s, &q)
 	}
-	text, args, err := db.BuildSelect(s.E.Dialect, q, cols)
+	text, args, err := s.selectText(ctx, q)
 	if err != nil {
 		return nil, err
 	}
-	if s.E.ReadAs != nil {
-		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil {
-			text = s.readAs(text, q.Columns, all)
-		}
+	if edit != nil {
+		text = edit(text)
 	}
 	start := time.Now()
 	text, types := s.asStored(ctx, q, text)
@@ -430,6 +454,7 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			res.Columns[i].Type = t
 		}
 	}
+	res.Unordered = !fixed && db.Loose(q, res)
 	res.Duration = time.Since(start)
 	return res, nil
 }

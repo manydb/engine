@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,8 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
+	PageOrder:   pageOrder,
+	WalkBy:      rowid,
 	Plan:        plan,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
@@ -67,6 +70,34 @@ func TxControl(stmt string) bool {
 		return true
 	}
 	return false
+}
+
+// rowid is a name of the rowid of a table that has one and does not use that name for a column of its own, else "".
+func rowid(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) string {
+	res, err := s.Q(ctx, "SELECT 1 FROM pragma_table_list(?) WHERE type = 'table' AND wr = 0", ref.Name) // SQLite 3.37 or newer
+	if err != nil || len(res.Rows) != 1 {
+		return ""
+	}
+	cols, err := s.CachedColumns(ctx, ref)
+	if err != nil {
+		return ""
+	}
+	for _, n := range []string{"rowid", "_rowid_", "oid"} {
+		if !slices.ContainsFunc(cols, func(c db.Column) bool { return strings.EqualFold(c.Name, n) && !c.RowID }) {
+			return n
+		}
+	}
+	return ""
+}
+
+// pageOrder: the rowid is what a table is stored by and what every index entry ends in, so sorting by it is free.
+func pageOrder(ctx context.Context, s *sqlbase.Session, q *db.RowQuery) (func(string) string, bool) {
+	addr := rowid(ctx, s, q.ObjRef)
+	if addr == "" {
+		return nil, false
+	}
+	q.Tie = []string{addr}
+	return nil, true
 }
 
 // walMode: only with a write-ahead log can others write while a read is open; the other journal modes would answer
