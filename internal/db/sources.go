@@ -16,13 +16,19 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 	if dialect == "influxql" {
 		stmt, lexer = influxPlain(stmt), "sqlite" // no backslash escapes are left in it
 	}
-	toks, ok := lexQuery(stmt, lexer, dialect == "mssql")
+	batch := dialect == "mssql" || Compound(lexer, stmt)
+	toks, ok := lexStatements(stmt, lexer, dialect == "mssql", batch)
 	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
 		toks = fieldPaths(toks)
 	}
 	aliases := map[string][]string{}
 	if dialect == "influxql" {
 		influxSources(toks, ok, names, out, aliases)
+	} else if ok && batch {
+		for _, st := range selects(toks) { // which of them a result belongs to is not known, so it can come from each
+			collectAliases(st, aliases)
+			positions(st, out)
+		}
 	} else if ok {
 		collectAliases(toks, aliases)
 		positions(toks, out)
@@ -95,7 +101,7 @@ func listItems(toks []sqlTok, i int) (items [][]sqlTok, end int) {
 			i = closing(toks, i)
 		case i > start && toks[i-1].is(".", "as"), t.is("limit", "offset", "fetch", "minus") && i+1 < len(toks) && toks[i+1].is(",", "as", "from"):
 			// a column or an alias that is called like a keyword
-		case t.is(")", "from", "into", "where", "group", "having", "order", "limit", "offset", "fetch", "union", "intersect", "except", "minus"):
+		case t.is(")", "from", "into", "where", "group", "having", "order", "limit", "offset", "fetch", "union", "intersect", "except", "minus", ";"):
 			return append(items, toks[start:i]), i
 		case t.is(","):
 			items = append(items, toks[start:i])
@@ -118,6 +124,52 @@ func mentions(item []sqlTok) []string {
 		}
 		out = append(out, t.s)
 	}
+	return out
+}
+
+// selects cuts a batch into its statements, for the select lists in them. T-SQL needs no ; between two, so its reserved
+// words that start or end one count too.
+func selects(toks []sqlTok) (out [][]sqlTok) {
+	start, cases, with := 0, 0, false
+	cut := func(i int) {
+		if i > start {
+			out = append(out, toks[start:i])
+		}
+		start, with = i, false
+	}
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if i > 0 && toks[i-1].is(".", "as") { // a name
+			continue
+		}
+		switch {
+		case t.is("("):
+			i = closing(toks, i)
+		case t.is(";"):
+			cut(i)
+			start = i + 1
+		case t.is("case"):
+			cases++
+		case t.is("end") && cases > 0:
+			cases--
+		case t.is("with"):
+			if i+2 < len(toks) && !toks[i+1].is("(") && toks[i+2].is("as", "(") { // not a table hint
+				cut(i)
+				with = true
+			}
+		case t.is("select"):
+			if !with && !(i > 0 && toks[i-1].is("union", "all", "except", "intersect")) {
+				cut(i)
+			}
+			with = false
+		case cases == 0 && t.is("begin", "end", "else", "if", "while", "declare", "set", "return", "print", "exec", "execute", "insert", "update", "delete", "merge", "throw", "then", "do", "loop", "repeat", "until"):
+			if !(i+1 < len(toks) && toks[i+1].is("(") && t.is("if", "repeat", "insert")) { // functions of MariaDB
+				cut(i)
+				start = i + 1
+			}
+		}
+	}
+	cut(len(toks))
 	return out
 }
 
