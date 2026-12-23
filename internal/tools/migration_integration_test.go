@@ -30,6 +30,7 @@ CREATE TABLE old_y (id int PRIMARY KEY, x int REFERENCES old_x (id));
 ALTER TABLE old_x ADD CONSTRAINT old_x_y FOREIGN KEY (y) REFERENCES old_y (id);
 CREATE TABLE old_log (id int PRIMARY KEY, at timestamp, code varchar(20) REFERENCES a_customer (code));
 CREATE INDEX log_at ON old_log (at);
+CREATE TABLE carry (a int, b int, CONSTRAINT carry_nulls UNIQUE (a), CONSTRAINT carry_more UNIQUE (b) INCLUDE (a)); CREATE INDEX carry_ix ON carry (a) INCLUDE (b);
 CREATE TABLE pair (id int PRIMARY KEY, a int, b int, CONSTRAINT pair_key UNIQUE (a), CONSTRAINT pair_was UNIQUE (b));
 `
 const pgNew = `
@@ -43,6 +44,7 @@ CREATE TABLE new_y (id int PRIMARY KEY, x int REFERENCES new_x (id), region int,
 ALTER TABLE new_x ADD CONSTRAINT new_x_y FOREIGN KEY (y) REFERENCES new_y (id);
 CREATE TABLE new_log (id serial PRIMARY KEY, at timestamp);
 CREATE INDEX log_at ON new_log (at);
+CREATE TABLE carry (a int, b int, CONSTRAINT carry_nulls UNIQUE NULLS NOT DISTINCT (a), CONSTRAINT carry_more UNIQUE (b)); CREATE INDEX carry_ix ON carry (a);
 CREATE TABLE pair (id int PRIMARY KEY, a int, b int, CONSTRAINT pair_key UNIQUE (a, b)); CREATE INDEX pair_was ON pair (b);
 `
 const myOld = "CREATE TABLE same (id int AUTO_INCREMENT PRIMARY KEY, note varchar(50) DEFAULT 'a.b', KEY n (note(10)));" +

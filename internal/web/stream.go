@@ -178,14 +178,14 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer run.release()
-	defer ss.startRun(r, run.tab)()
+	defer ss.startRun(r, &run)()
 	ev, err := newSSE(r)
 	if err != nil {
 		return nil, err
 	}
 	var ran []string
 	if len(stmts) > summarizeOver {
-		it, n := ss.runSummary(r, sess, stmts, limit, run.pin)
+		it, n := ss.runSummary(r, sess, stmts, limit, run)
 		// the same shape as the per-statement done below (and a columns event first), so the client state does not depend on the batch size
 		ev.send("columns", map[string]any{"i": 0, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
 		ev.send("done", map[string]any{"i": 0, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,

@@ -458,6 +458,23 @@ func (c constraint) sql(cols []string) string {
 	return strings.TrimSpace("CONSTRAINT " + ident(c.name) + " " + c.head + " (" + quoteList(cols) + ") " + c.tail)
 }
 
+// with is the UNIQUE constraint whose index has these Options. The two write them in another order, and DEFERRABLE is only
+// the constraint's.
+func (c constraint) with(options string) constraint {
+	const nulls = "NULLS NOT DISTINCT"
+	deferrable := ""
+	if i := strings.Index(c.tail, "DEFERRABLE"); i >= 0 {
+		deferrable = c.tail[i:]
+	}
+	c.head = "UNIQUE"
+	if i := strings.Index(options, nulls); i >= 0 {
+		c.head += " " + nulls
+		options = strings.TrimSpace(options[:i]) + " " + strings.TrimSpace(options[i+len(nulls):])
+	}
+	c.tail = strings.TrimSpace(strings.TrimSpace(options) + " " + deferrable)
+	return c
+}
+
 // keepCollations writes the collation of a column behind its new type: ALTER COLUMN TYPE without one resets it.
 func (s *session) keepCollations(old, new *db.TableDef) ([]db.Column, error) {
 	was := map[string]string{}
@@ -672,7 +689,7 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			continue
 		} else if !ok {
 			i := slices.IndexFunc(new.ForeignKeys, func(n db.ForeignKey) bool {
-				if n.Options == "" {
+				if n.Options == "" && !new.Exact {
 					n.Options = fk.Options
 				}
 				return n.Name != "" && !fkNow[n.Name] && !slices.ContainsFunc(old.ForeignKeys, func(o db.ForeignKey) bool { return o.Name == n.Name }) && fkEqual(fk, n)
@@ -686,6 +703,9 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		alter("DROP CONSTRAINT " + ident(fk.Name))
 	}
 
+	if i := slices.IndexFunc(old.Indexes, func(x db.Index) bool { return x.Primary && x.Options != "" }); i >= 0 && pkCon.head != "" {
+		pkCon.tail = pkCon.with(old.Indexes[i].Options).tail // INCLUDE under the new names
+	}
 	oldPK := append([]string(nil), pkOf(old)...)
 	for i, c := range oldPK {
 		if nn, ok := renamed[c]; ok {
@@ -803,7 +823,7 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			continue
 		}
 		if con, ok := cons[ix.Name]; ok && con.fits(new, ix) {
-			alter("ADD " + con.sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
+			alter("ADD " + con.with(ix.Options).sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
 		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))
 		}
