@@ -494,6 +494,11 @@ func isDDL(text string) bool {
 
 var errReadOnly = errors.New("connection is read_only")
 
+// Atomic is db.AtomicSession: a batch with DDL runs without a transaction (applyDDL).
+func (s *session) Atomic(stmts []db.Statement) bool {
+	return !slices.ContainsFunc(stmts, func(st db.Statement) bool { return isDDL(st.Text) })
+}
+
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.conn.ReadOnly {
 		for _, st := range stmts {
@@ -596,6 +601,12 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
+// dropsSeveral: such a statement can fail after a part of it is done (MariaDB, MySQL before 8.0).
+func dropsSeveral(text string) bool {
+	f := strings.Fields(strings.ToUpper(text))
+	return len(f) > 1 && f[0] == "DROP" && (f[1] == "DATABASE" || f[1] == "SCHEMA" || strings.Contains(text, ","))
+}
+
 // ddlFailure names the failed statement and says that the ones before it are committed for good. A statement the server
 // gave no answer to may still be finished there.
 func ddlFailure(engine string, i, n int, shown string, err error) error {
@@ -604,7 +615,10 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 		if !known {
 			return db.Unconfirmed(fmt.Errorf("statement 1 (%s): %w", shown, err))
 		}
-		return fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err)
+		if dropsSeveral(shown) {
+			return fmt.Errorf("statement 1 (%s): %w", shown, err)
+		}
+		return db.NothingSaved(fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err))
 	}
 	err = fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
 		i+1, shown, err, i, n, engine)

@@ -222,3 +222,60 @@ func TestResultEditsInTransactionAreGated(t *testing.T) {
 		t.Fatalf("a lost transaction: %d %v, sent %v", code, r, rf.fakeSess.applied)
 	}
 }
+
+// What a failed structure change left behind depends on the engine: with one transaction around it nothing, and the same plan can
+// be sent again; on MySQL what ran before it stays.
+func TestFailedStructureChangeSaysWhatIsSaved(t *testing.T) {
+	conns := map[string]config.Connection{"sqlite": {Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")}}
+	for _, name := range []string{"postgres", "mysql", "mariadb", "mssql"} {
+		if u := os.Getenv("MANYDB_TEST_URL_" + strings.ToUpper(name)); os.Getenv("MANYDB_INTEGRATION") != "" && u != "" {
+			c, err := config.ParseURL(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns[name] = c
+		}
+	}
+	for name, conn := range conns {
+		t.Run(name, func(t *testing.T) {
+			e, _ := realEnv(t, conn)
+			q := &queryTab{e: e, id: e.open()}
+			drop := func() { q.run("DROP TABLE IF EXISTS webddl"); q.run("DROP TABLE IF EXISTS webddl_two") }
+			drop()
+			defer drop()
+			q.run("CREATE TABLE webddl (id int NOT NULL PRIMARY KEY)")
+			create, bad := db.Statement{Text: "CREATE TABLE webddl_two (id int)"}, db.Statement{Text: "CREATE TABLE webddl (id int)"}
+			send := func(id any) map[string]any {
+				t.Helper()
+				code, r := e.call("POST", "/api/sessions/"+q.id+"/apply", map[string]any{"planId": id, "confirmed": true}, "tok")
+				if code != 400 {
+					t.Fatalf("%d %v", code, r)
+				}
+				return r
+			}
+			plan := func(stmts ...db.Statement) any {
+				t.Helper()
+				p, err := e.s.sessions[q.id].storePlan(stmts, "", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p.(map[string]any)["planId"]
+			}
+			keeps := name == "mysql" || name == "mariadb"
+			id := plan(create, bad)
+			if r := send(id); r["partial"] != keeps || r["unknown"] != false {
+				t.Errorf("the second statement failed: %v", r)
+			}
+			if again, _ := send(id)["error"].(string); strings.Contains(again, "unknown or already applied plan") != keeps {
+				t.Errorf("sent again: %s", again)
+			}
+			if r := send(plan(bad, create)); r["partial"] != false {
+				t.Errorf("the first statement failed: %v", r)
+			}
+			if keeps {
+				q.run("DROP TABLE webddl_two")
+			}
+			q.run("CREATE TABLE webddl_two (id int)") // fails if one was left behind
+		})
+	}
+}
