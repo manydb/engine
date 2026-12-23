@@ -73,7 +73,8 @@ func one(stmt string) string {
 	return strings.TrimRight(strings.TrimSpace(stmt), "; \t\r\n") + "\n;\n"
 }
 
-var describable = map[string]bool{"SELECT": true, "WITH": true, "FROM": true, "VALUES": true, "TABLE": true}
+var describable = map[string]bool{"SELECT": true, "WITH": true, "FROM": true, "VALUES": true, "TABLE": true,
+	"PIVOT": true, "PIVOT_WIDER": true, "PIVOT_LONGER": true, "UNPIVOT": true}
 
 func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
 	text, err := sqlbase.Inline(text, args, dialect.Param, lit)

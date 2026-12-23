@@ -70,11 +70,32 @@ func ChangesObjects(dialect, stmt string) bool {
 	return TxVerb(dialect, stmt) == -1
 }
 
-// NotRun is what a run says when a statement failed that decides where the ones after it look for their tables. They
-// are not sent then, whatever return_on_error says: they would run in the database or schema before.
-func NotRun(n int) string {
-	if n == 1 {
-		return "The statement after it was not run: it would have run in the wrong place."
+// CopyPrefix starts the name of the table SQLite's rows are copied into when a schema diff has to make a table again.
+const CopyPrefix = "manydb_new_"
+
+// fillsCopy reports a statement that makes or fills that copy. The DROP TABLE of the original comes after it.
+func fillsCopy(dialect, stmt string) bool {
+	if dialect != "sqlite" || !strings.Contains(stmt, `"`+CopyPrefix) {
+		return false
 	}
-	return fmt.Sprintf("The %d statements after it were not run: they would have run in the wrong place.", n)
+	w := upper(scanN(dialect, stmt, 1))
+	return len(w) > 0 && (w[0] == "CREATE" || w[0] == "INSERT")
+}
+
+// HaltsRun reports a statement whose failure ends the run, whatever return_on_error says: the ones after it would run in
+// the database or schema before, or drop a table whose rows were not copied.
+func HaltsRun(dialect, stmt string) bool {
+	return MovesNames(dialect, stmt) || SwitchesDatabase(dialect, stmt) || fillsCopy(dialect, stmt)
+}
+
+// NotRun is what a run says about the n statements it did not send after stmt failed (HaltsRun).
+func NotRun(dialect, stmt string, n int) string {
+	what, why := fmt.Sprintf("The %d statements after it were", n), "they would have run in the wrong place."
+	if n == 1 {
+		what, why = "The statement after it was", "it would have run in the wrong place."
+	}
+	if fillsCopy(dialect, stmt) {
+		why = "the table would have been dropped without a copy of its rows."
+	}
+	return what + " not run: " + why
 }

@@ -1348,11 +1348,11 @@ func TestReviewRunBlockedWhileApplyingAndCancelFromSidebar(t *testing.T) {
 	h.connect()
 	h.prefix("e")
 	h.typeText("select 1")
-	h.a.ws().applying = true
+	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = true, &applyRun{tab: tab} // its own result edits are being sent
 	h.prefix("alt+enter")
 	h.want("still being sent")
-	h.a.ws().applying = false
-	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = false, nil
 	tab.running = true
 	tab.cancel = func() {}
 	h.prefix("alt+h") // sidebar focused
@@ -1723,5 +1723,14 @@ func TestCommitNotConfirmed(t *testing.T) {
 	h.want("nothing was committed")
 	if hist, _ = h.a.d.Hist.List(w.conn.Name, "", 0); len(hist) != n {
 		t.Errorf("a refused commit is not history: %+v", hist)
+	}
+}
+
+func TestUntypedColumn(t *testing.T) {
+	row := func(state rowState, orig any) *gridRow {
+		return &gridRow{State: state, Orig: []any{int64(1), "a", orig, "YES", nil, "NO", ""}}
+	}
+	if !untyped(row(rowClean, "")) || untyped(row(rowClean, "TEXT")) || untyped(&gridRow{State: rowNew}) {
+		t.Error("only a loaded column that has no type may stay without one")
 	}
 }

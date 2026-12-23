@@ -188,7 +188,7 @@ func (c *killConn) QueryContext(ctx context.Context, q string, args []driver.Nam
 		return nil, err
 	}
 	c.since = time.Now()
-	rows, err := c.fullConn.QueryContext(ctx, q, args)
+	rows, err := c.query(ctx, q, args)
 	if err = c.outcome(ctx, q, err); err != nil {
 		return nil, err
 	}
@@ -196,6 +196,38 @@ func (c *killConn) QueryContext(ctx context.Context, q string, args []driver.Nam
 		return &killRows{fullRows: f, c: c, ctx: ctx, q: q}, nil
 	}
 	return rows, nil
+}
+
+func (c *killConn) query(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if ctx.Value(exactKey{}) == nil {
+		return c.fullConn.QueryContext(ctx, q, args)
+	}
+	st, err := c.fullConn.PrepareContext(ctx, q)
+	var refused *gomysql.MySQLError
+	if errors.As(err, &refused) { // a proxy, or too many prepared statements: six digits are better than nothing
+		return c.fullConn.QueryContext(ctx, q, args)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := st.(driver.StmtQueryContext).QueryContext(ctx, args)
+	if f, ok := rows.(fullRows); ok && err == nil {
+		return &stmtRows{fullRows: f, st: st}, nil
+	}
+	st.Close()
+	return rows, err
+}
+
+// stmtRows closes the prepared statement with its rows.
+type stmtRows struct {
+	fullRows
+	st driver.Stmt
+}
+
+func (r *stmtRows) Close() error {
+	err := r.fullRows.Close()
+	r.st.Close()
+	return err
 }
 
 func (c *killConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
