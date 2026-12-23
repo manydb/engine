@@ -665,3 +665,16 @@ func TestMaskRenamedColumns(t *testing.T) {
 		}
 	}
 }
+
+// The SELECT of a batch is masked like one that runs alone, also under an alias (#387).
+func TestMaskInABatch(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "mssql", Editor: "sql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "e"}, {Name: "id"}}, Rows: [][]any{{"ann@x.io", int64(1)}}}}
+	s, err := Wrap(st, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Exec(ctx, "DECLARE @n int = 1; SELECT email AS e, id FROM users WHERE id = @n", 0)
+	if err != nil || r.Rows[0][0] != Masked || r.Rows[0][1] != int64(1) {
+		t.Errorf("%+v %v", r, err)
+	}
+}
