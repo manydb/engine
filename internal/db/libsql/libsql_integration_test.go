@@ -82,6 +82,15 @@ func TestRealServer(t *testing.T) {
 	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: bytes}); err != nil || len(r.Rows) != 1 || r.Rows[0][0] != int64(1) {
 		t.Errorf("a blob by the text its cell shows: %+v %v", r, err)
 	}
+	exec("DROP VIEW IF EXISTS it_n")
+	exec("CREATE VIEW it_n AS SELECT id * 2 AS n FROM it_t")
+	defer exec("DROP VIEW it_n")
+	for _, f := range []db.Filter{{Column: "n", Op: "=", Value: "4"}, {Column: "n", Op: ">", Value: "4"}, {Column: "n", Op: "<", Value: "2.5"}} {
+		f.Enabled = true
+		if r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "it_n"}, Filters: db.FilterSet{Filters: []db.Filter{f}}}); err != nil || len(r.Rows) != 1 {
+			t.Errorf("computed column %s %s: %+v %v", f.Op, f.Value, r, err)
+		}
+	}
 	key := []db.KeyVal{{Col: "id", Val: int64(1)}}
 	err = apply(db.Change{Kind: db.Update, ObjRef: ref, Key: key, Set: []db.KeyVal{{Col: "s", Val: "lost"}}}, db.Change{Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: "2"}}})
 	if err == nil || !strings.Contains(err.Error(), "UNIQUE") {

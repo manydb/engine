@@ -645,3 +645,23 @@ func TestMaskWhenANameIsSeveralTables(t *testing.T) {
 		t.Error("a session that cannot tell hides")
 	}
 }
+
+// InfluxQL calls the second column of one name city_1: a tag and a field called alike, or a column selected twice.
+func TestMaskRenamedColumns(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "influxql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "city"}, {Name: "city_1"}, {Name: "n_1"}}, Rows: [][]any{{"Oslo", "Rome", int64(1)}}}}
+	for _, rule := range []string{"city", "air.city"} {
+		s, err := Wrap(st, config.Connection{Name: "i", Mask: []string{rule}}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []any{Masked, Masked, int64(1)}
+		if r, err := s.Rows(context.Background(), db.RowQuery{ObjRef: db.ObjRef{Name: "air"}}); err != nil || !reflect.DeepEqual(r.Rows[0], want) {
+			t.Errorf("%s: rows %v %v", rule, r, err)
+		}
+		for _, q := range []string{"SELECT city, city, n_1 FROM air", "SELECT * FROM air, sea"} {
+			if r, err := s.Exec(context.Background(), q, 0); err != nil || !reflect.DeepEqual(r.Rows[0], want) {
+				t.Errorf("%s: %s %v %v", rule, q, r, err)
+			}
+		}
+	}
+}
