@@ -60,7 +60,6 @@ type App struct {
 	atWork      atomic.Int64             // statements and jobs on their way (see working)
 	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
 	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
-	offWork     atomic.Int64             // offLoop work on its way; the tests wait for it
 	writes      writes                   // what is being saved off the loop (offWrite)
 	queries     []store.Query            // the saved queries as last read (readQueries)
 	queriesAt   time.Time

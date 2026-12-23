@@ -61,8 +61,10 @@ func blockedCommit(t *testing.T) (h *harness, sql *queryTab, table *tableTab) {
 	}
 	w := h.a.ws()
 	w.selectTab(indexOf(w.tabs, table))
+	h.stuck = 1 // the Apply waits for the lock
 	h.prefix("s")
-	if !w.applying { // the plan landed in pump, and pump gave up on the Apply
+	h.stuck = 0
+	if !w.applying {
 		t.Fatalf("nothing is being sent\n%s", h.screen())
 	}
 	return h, sql, table

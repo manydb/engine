@@ -27,8 +27,7 @@ import (
 // statement (settle).
 func (a *App) offLoop(key string, work func() error, done func(error) tea.Cmd) tea.Cmd {
 	res, began := make(chan error, 1), time.Now()
-	a.offWork.Add(1)
-	a.behind(key, func() { defer a.offWork.Add(-1); res <- safely(work) })
+	a.behind(key, func() { res <- safely(work) })
 	return liveCmd(func() func() tea.Cmd {
 		err := <-res
 		return func() tea.Cmd { return a.lateDialog(began, func() tea.Cmd { return done(err) }) }
