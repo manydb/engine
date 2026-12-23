@@ -279,6 +279,17 @@ func (e *Editor) push(kind string) {
 	if kind == "type" && e.lastKind == "type" {
 		return
 	}
+	if e.vim.on && e.vim.insert { // everything typed in one insert is one undo step
+		switch kind {
+		case "type", "enter", "tab", "delete", "complete":
+			if e.vim.joined {
+				return
+			}
+			e.vim.joined = true
+		default:
+			e.vim.joined = false
+		}
+	}
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	depth := 200
 	if len(e.lines) > 20000 { // a pasted dump: each snapshot is a line-slice copy, keep few
@@ -667,6 +678,7 @@ func (e *Editor) Undo() {
 	e.undo = e.undo[:len(e.undo)-1]
 	e.redo = append(e.redo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
@@ -680,6 +692,7 @@ func (e *Editor) Redo() {
 	e.redo = e.redo[:len(e.redo)-1]
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
