@@ -131,7 +131,7 @@ func (t Theme) hintChips(hint string) string {
 // chip renders a key as a small badge, used in bars and hints: [C-d s]. The key is written in one
 // notation everywhere (keyGlyph), whichever way the caller spelled it.
 func (t Theme) chip(key string) string {
-	return lipgloss.NewStyle().Background(lipgloss.Color(t.pal["header_bg"])).Foreground(lipgloss.Color(t.pal["accent"])).Bold(true).Render(" " + keyGlyph(key) + " ")
+	return t.on(t.CurRow, t.Accent).Bold(true).Render(" " + keyGlyph(key) + " ")
 }
 
 // keyGlyph spells a key the way every hint in the terminal UI does: tmux-style modifiers (C-, M-, S-)
