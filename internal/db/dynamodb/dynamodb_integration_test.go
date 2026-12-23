@@ -541,6 +541,25 @@ func TestBigTablePaging(t *testing.T) {
 	if len(r.Rows) != 50 {
 		t.Errorf("filtered window: %d rows", len(r.Rows))
 	}
+	// a sort the server cannot do says so where the table has more pages, and only there
+	for _, c := range []struct {
+		q    db.RowQuery
+		want string
+	}{
+		{db.RowQuery{Limit: 100, Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Offset: 550, Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Sort: []db.Sort{{Column: "sk"}}}, "only with a filter id = …: only the rows of this page"},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "pad"}}}, "cannot sort by pad"},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "sk"}}}, ""},
+		{db.RowQuery{Limit: 100, Filters: flt("id", "=", "p1"), Sort: []db.Sort{{Column: "id"}}}, ""},
+		{db.RowQuery{Limit: 1000, Sort: []db.Sort{{Column: "pad"}}}, ""},
+		{db.RowQuery{Limit: 100}, ""},
+	} {
+		c.q.ObjRef = ref(name)
+		if got := rows(t, s, c.q).PageSort; c.want == "" && got != "" || !strings.Contains(got, c.want) {
+			t.Errorf("sort %v, offset %d, filters %v: note %q, want %q", c.q.Sort, c.q.Offset, c.q.Filters.Filters, got, c.want)
+		}
+	}
 	// exec without a limit follows NextToken to the end
 	if res := exec(t, s, `SELECT id, sk FROM `+quote(name)); len(res.Rows) != 600 {
 		t.Errorf("select all: %d rows", len(res.Rows))

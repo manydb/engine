@@ -53,7 +53,7 @@ func (f *fakeSess) DDL(context.Context, db.ObjRef) (string, error) {
 	return "CREATE TABLE t (id int);", nil
 }
 func (f *fakeSess) Processes(context.Context) ([]db.ProcessInfo, error) {
-	return []db.ProcessInfo{{ID: "7", User: "u", DB: "app", State: "active", Query: "select 1"}}, nil
+	return []db.ProcessInfo{{ID: "7", User: "u", DB: "app", State: "active", Query: "select 1", Note: "stops"}, {ID: "8", State: "Sleep", Ends: true, Note: "ends it"}}, nil
 }
 func (f *fakeSess) Kill(_ context.Context, id string) error {
 	f.killed = append(f.killed, id)
@@ -120,8 +120,8 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 func (f *fakeSess) Plan(ch []db.Change) ([]db.Statement, error) {
 	f.changes = ch
 	var out []db.Statement
-	for _, c := range ch {
-		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name)})
+	for i, c := range ch {
+		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name), Change: i + 1})
 	}
 	return out, nil
 }

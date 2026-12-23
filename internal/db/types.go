@@ -202,6 +202,10 @@ type Result struct {
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
 
+	// PageSort is set by Rows on one page of several that is in the asked order only by itself, because the server cannot
+	// sort by that column: what the UIs tell the user about it.
+	PageSort string
+
 	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
 	// cannot be edited.
 	More []*Result
@@ -354,6 +358,7 @@ type Statement struct {
 	ReadOnly bool
 	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
 	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
+	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
 	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
 }
 
@@ -440,7 +445,8 @@ type ProcessInfo struct {
 	State   string
 	Elapsed time.Duration
 	Query   string
-	Ends    bool // it runs nothing that Kill could stop, but holds a transaction open: EndProcess ends the session
+	Ends    bool   // it runs nothing that Kill could stop, but may hold a transaction open: EndProcess ends the session
+	Note    string // what a kill does to it, which the UIs add to their question; "" when there is nothing to say
 }
 
 type ProcessLister interface {
@@ -453,7 +459,7 @@ type SessionEnder interface {
 	EndSession(ctx context.Context, id string) error
 }
 
-// EndsNote is what the UIs add to the question about a process with Ends.
+// EndsNote is the Note of a process with Ends that has a transaction open for certain.
 const EndsNote = "runs nothing: Kill ends the session and rolls its transaction back"
 
 // EndProcess kills a process as the list showed it. The two are kept apart, because the state may have changed since:

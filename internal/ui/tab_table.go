@@ -68,6 +68,7 @@ type tableTab struct {
 	find        FindSpec
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
+	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
 	pkDesc      bool
@@ -77,6 +78,9 @@ type tableTab struct {
 	shown       *shownRows
 	toTop       bool // next load is a different query: put the cursor back on row 1
 	took        time.Duration
+
+	pageSort     string // db.Result.PageSort of the page shown
+	pageSortTold string // the last one the user was told
 
 	// structure / index / ddl views (read-only until stage B)
 	structGrid, idxGrid *Grid
@@ -507,10 +511,21 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.offset = t.pageBefore()
 			return t.load()
 		}
+		var keep []pendingRow
+		if t.carry {
+			keep = t.grid.pendingRows()
+		}
 		t.fill(m.res)
+		if t.carry = false; t.grid.putBack(keep) > 0 {
+			return t.ws.a.say("The table was reloaded: pending changes to rows that moved or are gone were dropped")
+		}
 		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
+		}
+		if t.pageSort != t.pageSortTold && t.pageSort != "" { // once for each column
+			t.pageSortTold = t.pageSort
+			return t.ws.a.say("%s", t.pageSort)
 		}
 		if note := m.res.Message; note != t.noteTold { // what the driver has to say about the filter, once and not on every page
 			if t.noteTold = note; note != "" {
@@ -626,7 +641,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
+	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
@@ -679,7 +694,10 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	if !t.grid.HasPending() {
 		return then()
 	}
-	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: then})
+	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		t.carry = false
+		return then()
+	}})
 	return nil
 }
 
@@ -1227,6 +1245,11 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 	}
 	send := func() tea.Cmd {
 		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+			if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
+				t.grid.Saved(saved)
+				t.committing, t.carry = true, true
+				return t.load()
+			}
 			if err != nil || t.closed {
 				return nil
 			}
@@ -1539,6 +1562,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 		if t.unordered {
 			parts = append(parts, th.Warn.Render("no fixed order"))
+		}
+		if t.pageSort != "" {
+			parts = append(parts, th.Warn.Render("only this page sorted"))
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))

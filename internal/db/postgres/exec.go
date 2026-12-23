@@ -377,14 +377,14 @@ func (s *session) ref(r db.ObjRef) db.ObjRef {
 }
 
 // filterCols returns the column names Any-column filters expand to, and the dialect that knows the types of the JSON
-// columns (both cached per table).
+// columns and of those that are sorted by their text (both cached per table).
 func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.Dialect, error) {
 	hasAny, named := false, false
 	for _, f := range q.Filters.Active() {
 		hasAny = hasAny || f.Column == db.AnyColumn
 		named = named || f.Column != db.AnyColumn && f.Column != db.RawColumn && db.ComparesValues(f.Op)
 	}
-	if !hasAny && !named {
+	if !hasAny && !named && len(q.Sort) == 0 {
 		return nil, db.PG, nil
 	}
 	key := q.Schema + "." + q.Name
@@ -398,7 +398,7 @@ func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.D
 			if hasAny || ctx.Err() != nil {
 				return nil, db.PG, err
 			}
-			return nil, db.PG, nil // a relative without that catalog: the filter names its column itself
+			return nil, db.PG, nil // a relative without that catalog: the filter or the sort names its column itself
 		}
 		for _, c := range cs {
 			if searchable(c.Type) {
@@ -747,6 +747,9 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 				return err
 			}
 			p.Elapsed, p.Ends = time.Duration(secs*float64(time.Second)), strings.HasPrefix(p.State, idleInTx)
+			if p.Ends {
+				p.Note = db.EndsNote
+			}
 			out = append(out, p)
 			return nil
 		})

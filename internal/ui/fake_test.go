@@ -24,6 +24,7 @@ import (
 // fakeSession is an in-memory db.Session with one table, "customers".
 type fakeSession struct {
 	unordered  bool        // its table pages are db.Result.Unordered
+	pageSort   string      // db.Result.PageSort of its sorted table pages
 	failSelect error       // what "select * from customers" fails with
 	moreCols   []db.Column // beside customerCols
 	idxs       []db.Index
@@ -202,6 +203,9 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 		return false
 	}
 	res := &db.Result{HasRows: true, Unordered: f.unordered}
+	if len(q.Sort) > 0 {
+		res.PageSort = f.pageSort
+	}
 	var idx []int
 	for i, c := range customerCols {
 		if keep(c.Name) {

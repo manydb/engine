@@ -458,28 +458,35 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	defer s.forget()
 	const batch = 500
-	done := 0
+	var done []int
 	fail := func(err error) error {
 		if len(stmts) > 1 {
-			return fmt.Errorf("%w (%d of %d statements were already applied; %s has no transactions)", err, done, len(stmts), s.api.Label)
+			return db.PartlyApplied(fmt.Errorf("%w (%d of %d statements were already applied; %s has no transactions)", err, len(done), len(stmts), s.api.Label), done)
 		}
 		return err
 	}
 	var ops []docOp
+	first := 0 // the statement of ops[0]
 	flush := func() error {
 		if len(ops) == 0 {
 			return nil
 		}
-		n, err := s.bulk(ctx, ops)
-		done, ops = done+n, nil
+		applied, err := s.bulk(ctx, ops)
+		for _, i := range applied {
+			done = append(done, first+i)
+		}
+		ops = nil
 		return err
 	}
-	for _, st := range stmts {
+	for i, st := range stmts {
 		r, ok := db.ParseESRequest(st.Text)
 		if !ok {
 			return fail(fmt.Errorf("not a request: %s", st.Shown()))
 		}
 		if op, ok := docOpOf(r); ok {
+			if len(ops) == 0 {
+				first = i
+			}
 			if ops = append(ops, op); len(ops) < batch {
 				continue
 			}
@@ -494,7 +501,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		if _, err := s.request(ctx, r, 1); err != nil {
 			return fail(err)
 		}
-		done++
+		done = append(done, i)
 	}
 	if err := flush(); err != nil {
 		return fail(err)
@@ -559,7 +566,7 @@ func docOpOf(r db.ESRequest) (docOp, bool) {
 	return op, true
 }
 
-func (s *session) bulk(ctx context.Context, ops []docOp) (applied int, err error) {
+func (s *session) bulk(ctx context.Context, ops []docOp) (applied []int, err error) {
 	var b bytes.Buffer
 	for _, op := range ops {
 		b.WriteString(httpapi.JSON(obj{op.action: op.meta}) + "\n")
@@ -569,32 +576,32 @@ func (s *session) bulk(ctx context.Context, ops []docOp) (applied int, err error
 	}
 	status, _, raw, err := s.api.Do(ctx, http.MethodPost, "/_bulk?refresh=true", map[string]string{"Content-Type": "application/x-ndjson"}, b.Bytes())
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if status >= 300 {
-		return 0, s.refusal(status, raw)
+		return nil, s.refusal(status, raw)
 	}
 	var a struct{ Items []map[string]bulkItem }
 	if err := json.Unmarshal(raw, &a); err != nil || len(a.Items) != len(ops) {
-		return 0, fmt.Errorf("%s: unexpected answer to a bulk request", s.api.Label)
+		return nil, fmt.Errorf("%s: unexpected answer to a bulk request", s.api.Label)
 	}
 	gone := ""
-	n := 0
-	for _, it := range a.Items { // deleting what is not there is no error to _bulk
+	for i, it := range a.Items { // deleting what is not there is no error to _bulk
 		for action, r := range it {
 			if action == "delete" && r.Status == http.StatusNotFound && r.Error == nil || r.Error != nil && r.Error.Type == "document_missing_exception" {
 				gone, r.Error = r.ID, nil
 				it[action] = r
-				n++
+			} else if r.Error == nil {
+				applied = append(applied, i)
 			}
 		}
 	}
 	failed, first := bulkFailures(a.Items)
 	if failed > 0 {
-		return len(ops) - failed - n, errors.New(s.api.Text(first))
+		return applied, errors.New(s.api.Text(first))
 	}
-	if n > 0 {
-		return len(ops) - n, fmt.Errorf("document %s: %w", gone, db.ErrRowGone)
+	if len(applied) < len(ops) {
+		return applied, fmt.Errorf("document %s: %w", gone, db.ErrRowGone)
 	}
-	return len(ops), nil
+	return applied, nil
 }
