@@ -181,8 +181,11 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 
 // listChanged makes what is stored per connection, and the open sessions, follow a saved change of the list.
 func (s *Server) listChanged(before, after []config.Connection) error {
-	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats()}.ListChanged(before, after)
+	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats(), Config: s.configPath(), Data: config.DataDir()}.ListChanged(before, after)
 	if from, to := store.Renamed(before, after); to != "" {
+		if r, _ := s.schedules(); r != nil {
+			r.Renamed(from, to)
+		}
 		s.mu.Lock()
 		for _, ss := range s.sessions {
 			if ss.name() == from {
