@@ -336,11 +336,18 @@ func kindOrder(k db.Kind) int {
 		return 4
 	case db.KindSequence:
 		return 5
+	case db.KindPackage:
+		return 6
+	case db.KindTrigger:
+		return 7
 	}
-	return 6
+	return 8
 }
 
 func objKey(o db.ObjRef) string {
+	if o.Kind == db.KindPackage || o.Kind == db.KindTrigger { // Oracle: a trigger can have the name of a table (web: keyOf)
+		o.Name += " (" + string(o.Kind) + ")"
+	}
 	if o.Schema == "" {
 		return o.Name
 	}
@@ -358,7 +365,7 @@ func objStyle(th Theme, k db.Kind) lipgloss.Style {
 	switch k {
 	case db.KindView, db.KindMatView:
 		return th.Keyword
-	case db.KindFunction, db.KindProcedure:
+	case db.KindFunction, db.KindProcedure, db.KindPackage, db.KindTrigger:
 		return th.Number
 	case db.KindSequence, db.KindType:
 		return th.Dim
@@ -372,7 +379,7 @@ func objIcon(k db.Kind) string {
 		return "◫"
 	case db.KindMatView:
 		return "◩"
-	case db.KindFunction, db.KindProcedure:
+	case db.KindFunction, db.KindProcedure, db.KindPackage, db.KindTrigger:
 		return "ƒ"
 	case db.KindSequence:
 		return "#"
@@ -532,7 +539,7 @@ func (s *sidebar) buildRows() []sbRow {
 }
 
 var sectionTitle = map[db.Kind]string{db.KindTable: "Tables", db.KindView: "Views", db.KindMatView: "Materialized views", db.KindFunction: "Functions",
-	db.KindProcedure: "Procedures", db.KindSequence: "Sequences", db.KindType: "Types"}
+	db.KindProcedure: "Procedures", db.KindSequence: "Sequences", db.KindPackage: "Packages", db.KindTrigger: "Triggers", db.KindType: "Types"}
 
 // columnRows lists the columns of an expanded table (sidebar.show_columns): fetched when first expanded.
 func (s *sidebar) columnRows(out []sbRow, o db.Object) []sbRow {
@@ -1018,6 +1025,9 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 		return nil
 	}
 	ref := r.obj.ObjRef
+	if slices.Contains(s.w.caps.NoDropKinds, ref.Kind) { // the menu does not offer it, a key still comes here
+		return s.w.cannot(string(op) + " a " + string(ref.Kind))
+	}
 	opts := map[string]string{}
 	run := func() tea.Cmd {
 		stmts, err := s.w.sess.PlanAdmin(op, ref, opts)
@@ -1267,7 +1277,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			}
 			name = st.Render(name)
 			arrow := ""
-			if s.w.a.d.Cfg.Sidebar.ShowColumns && r.obj.Kind != db.KindFunction && r.obj.Kind != db.KindProcedure && r.obj.Kind != db.KindSequence && r.obj.Kind != db.KindType {
+			if s.w.a.d.Cfg.Sidebar.ShowColumns && kindOrder(r.obj.Kind) <= kindOrder(db.KindMatView) {
 				arrow = th.Dim.Render("▸ ")
 				if s.cols[objKey(r.obj.ObjRef)] {
 					arrow = th.Dim.Render("▾ ")

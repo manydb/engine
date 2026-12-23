@@ -4,14 +4,19 @@
 // matches the list for the same object kind and capabilities.
 package menus
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	"manydb/internal/db"
+)
 
 // Item is one menu entry. Action is the keymap action when one exists (so the help screen can show the
 // key), else a menu-only id both UIs dispatch on. When is a ';'-separated list of predicates that must
-// all hold: an object kind (table, view, matview, function, procedure, sequence, type, collection, key,
+// all hold: an object kind (table, view, matview, function, procedure, sequence, package, trigger, type, collection, key,
 // schema, database, query, history), "tableish" (table | view | matview), "definition" (view | matview |
-// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field, or QueryBuilder: the dialect has a SELECT with joins;
-// "!cap:<Name>" when it is off),
+// function | procedure), "editable" (an editable result), "cap:<Name>" (a db.Capabilities bool field, or QueryBuilder: the dialect has a SELECT with joins,
+// or one that KindCaps adds; "!cap:<Name>" when it is off),
 // "marked" (the item is in the sidebar multi-select) or "group" (the item is in a custom group).
 // UI is "" for both, "web" or "tui" when a UI cannot do it (the other UI greys it out and says why in Why).
 type Item struct {
@@ -77,6 +82,14 @@ func (it Item) Holds(env Env) bool {
 	return true
 }
 
+// KindCaps adds to caps what follows from the kind of the object a menu is for: NoDropKind (the engine cannot drop one,
+// noDrop is db.Capabilities.NoDropKinds) and NoRows (there is nothing in it to export).
+func KindCaps(caps map[string]bool, kind string, noDrop []db.Kind) map[string]bool {
+	caps["NoDropKind"] = slices.Contains(noDrop, db.Kind(kind))
+	caps["NoRows"] = kind == "package" || kind == "trigger" || kind == "type"
+	return caps
+}
+
 // Filter returns the items of list that hold in env, in order.
 func Filter(list []Item, env Env) []Item {
 	var out []Item
@@ -99,25 +112,25 @@ var SidebarObject = []Item{
 	{Label: "Show DDL", Action: "show_ddl"},
 	{Label: "Copy name", Action: "copy_name"},
 	{Label: "Copy script: CREATE", Action: "script_create"},
-	{Label: "Copy script: DROP", Action: "script_drop", When: "!cap:NoDrop"},
+	{Label: "Copy script: DROP", Action: "script_drop", When: "!cap:NoDrop;!cap:NoDropKind"},
 	{Label: "Copy script: TRUNCATE", Action: "script_truncate", When: "table;!cap:NoDrop"},
 	{Label: "Copy script: SELECT top 100", Action: "script_select100", When: "table"},
-	{Label: "Export…", Action: "export"},
+	{Label: "Export…", Action: "export", When: "!cap:NoRows"},
 	{Label: "Export several tables…", Action: "export_many", When: "tableish"},
 	{Label: "Import into this table…", Action: "import", When: "table;!cap:NoEdit"},
 	{Label: "Clone…", Action: "clone", When: "table;!cap:NoDesign"},
 	{Label: "Rename…", Action: "rename", When: "table;!cap:NoDesign"},
 	{Label: "Truncate…", Action: "truncate", When: "table;!cap:NoDrop"},
-	{Label: "Delete…", Action: "delete_item", When: "!cap:NoDrop"},
+	{Label: "Delete…", Action: "delete_item", When: "!cap:NoDrop;!cap:NoDropKind"},
 	{Label: "Pin / unpin", Action: "pin"},
-	{Label: "Mark / unmark", Action: "mark"},
+	{Label: "Mark / unmark", Action: "mark", When: "!cap:NoDropKind"},
 	{Label: "Add to group…", Action: "group_add"},
 	{Label: "Remove from group", Action: "group_remove", When: "group"},
 	{Label: "Build a query…", Action: "query_builder", When: "tableish;cap:QueryBuilder"},
 	{Label: "Diagram", Action: "diagram", When: "tableish"},
 	{Label: "Set colour…", Action: "set_color", When: "tableish"},
-	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas"},
-	{Label: "Drop schema…", Action: "drop_schema", When: "cap:Schemas"},
+	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas;!cap:NoSchemaDDL"},
+	{Label: "Drop schema…", Action: "drop_schema", When: "cap:Schemas;!cap:NoSchemaDDL"},
 }
 
 // SidebarQuery is the menu on a saved query.
@@ -148,7 +161,7 @@ var SidebarNew = []Item{
 	{Label: "New view…", Action: "new_view", When: "cap:Views"},
 	{Label: "New materialized view…", Action: "new_matview", When: "cap:MatViews"},
 	{Label: "New function / procedure…", Action: "new_function", When: "cap:Functions"},
-	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas"},
+	{Label: "New schema…", Action: "new_schema", When: "cap:Schemas;!cap:NoSchemaDDL"},
 	{Label: "New database…", Action: "new_database", When: "!cap:NoDatabases"},
 	{Label: "New item group…", Action: "new_group"},
 }

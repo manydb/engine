@@ -111,7 +111,7 @@ func (a *App) pushMenu(title string, list []menus.Item, env menus.Env, do func(i
 
 func (s *sidebar) objectEnv(r sbRow) menus.Env {
 	ref := r.obj.ObjRef
-	return menus.Env{Kind: string(ref.Kind), Caps: capsMap(s.w.caps), Marked: s.marks[objKey(ref)],
+	return menus.Env{Kind: string(ref.Kind), Caps: menus.KindCaps(capsMap(s.w.caps), string(ref.Kind), s.w.caps.NoDropKinds), Marked: s.marks[objKey(ref)],
 		InGroup: r.group != "" || len(s.groupsOf(objKey(ref))) > 0}
 }
 

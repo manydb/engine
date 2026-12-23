@@ -117,7 +117,7 @@ func TestIntegrationCatalog(t *testing.T) {
 		}
 	}
 	want := map[string]db.Kind{"AUTHORS": db.KindTable, "BOOKS": db.KindTable, "NOKEY": db.KindTable, `odd name`: db.KindTable,
-		"CHEAP_BOOKS": db.KindView, "BUMP_BOOKS": db.KindProcedure, "BOOK_SEQ": db.KindSequence}
+		"CHEAP_BOOKS": db.KindView, "BUMP_BOOKS": db.KindProcedure, "BOOK_SEQ": db.KindSequence, "BOOKS_TOUCH": db.KindTrigger}
 	if !reflect.DeepEqual(kinds, want) {
 		t.Errorf("objects %v", kinds)
 	}

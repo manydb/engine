@@ -57,6 +57,8 @@ type Capabilities struct {
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
+	NoSchemaDDL  bool   // schemas are listed, but not created or dropped
+	NoDropKinds  []Kind // objects of these kinds are not dropped from the sidebar
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
@@ -84,6 +86,8 @@ const (
 	KindProcedure Kind = "procedure"
 	KindSequence  Kind = "sequence"
 	KindType      Kind = "type"
+	KindPackage   Kind = "package" // Oracle
+	KindTrigger   Kind = "trigger" // Oracle, whose triggers can also belong to a schema or a view; elsewhere they are listed with their table
 )
 
 // ObjRef names an object. Schema is "" for engines without schemas.
