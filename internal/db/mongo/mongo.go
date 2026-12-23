@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -866,14 +867,13 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			v = keepTypes(v, old)
 			set = append(set, bson.E{Key: kv.Col, Value: v})
 		}
-		coll := collRef(c.Name)
-		var text string
+		var call planned
 		switch c.Kind {
 		case db.Insert:
 			if _, has := lookup(set, "_id"); !has {
 				set = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, set...)
 			}
-			text = coll + ".insertOne(" + jsLit(set) + ")"
+			call = planned{"insertOne", bson.A{set}}
 		case db.Update:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot update %s: no key to identify the document", c.Name)
@@ -882,7 +882,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, errors.New("update without changed fields")
 			}
 			if literalNames(set, unset) {
-				text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(setFields(set, unset)) + ")"
+				call = planned{"updateOne", bson.A{key, setFields(set, unset)}}
 				break
 			}
 			upd := bson.D{}
@@ -892,18 +892,66 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if len(unset) > 0 {
 				upd = append(upd, bson.E{Key: "$unset", Value: unset})
 			}
-			text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(upd) + ")"
+			call = planned{"updateOne", bson.A{key, upd}}
 		case db.Delete:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot delete from %s: no key to identify the document", c.Name)
 			}
-			text = coll + ".deleteOne(" + jsLit(key) + ")"
+			call = planned{"deleteOne", bson.A{key}}
 		default:
 			return nil, fmt.Errorf("unknown change kind %d", c.Kind)
 		}
-		out = append(out, db.Statement{Text: text, Display: text})
+		args := jsLit(call.args)
+		text := collRef(c.Name) + "." + call.op + "(" + args[1:len(args)-1] + ")"
+		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}})
 	}
 	return out, nil
+}
+
+// planned is a change as the values to send. Its text is for the preview: evaluated as JavaScript it would lose a field
+// named __proto__ and move fields whose names are numbers to the front of their document, which also makes it another _id.
+type planned struct {
+	op   string
+	args bson.A
+}
+
+// hasScript: an expression typed into a cell is evaluated, so its statement has to be.
+func hasScript(v any) bool {
+	switch x := v.(type) {
+	case rawJS:
+		return true
+	case bson.D:
+		return slices.ContainsFunc(x, func(e bson.E) bool { return hasScript(e.Value) })
+	case bson.A:
+		return slices.ContainsFunc(x, hasScript)
+	}
+	return false
+}
+
+// run sends one statement of a commit.
+func (s *session) run(ctx context.Context, st db.Statement) error {
+	var call planned
+	if len(st.Args) == 2 {
+		call, _ = st.Args[1].(planned)
+	}
+	var msg string
+	if call.op != "" && !hasScript(call.args) {
+		var err error
+		sh := &shell{s: s, ctx: ctx}
+		if _, msg, err = sh.dispatch(s.CurrentDatabase(), st.Args[0].(string), call.op, argv(call.args)); err != nil {
+			return fmt.Errorf("%s: %w", call.op, err)
+		}
+	} else {
+		res, err := s.Exec(ctx, st.Text, 0)
+		if err != nil {
+			return err
+		}
+		msg = res.Message
+	}
+	if call.op != "" && !s.noAck && (strings.HasPrefix(msg, "matched 0,") || msg == "deleted 0") {
+		return db.ErrRowGone
+	}
+	return nil
 }
 
 // originals reads the documents that updates and deletes name, so a change is planned against the stored _id and the
@@ -1021,7 +1069,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
-		if _, err := s.Exec(ctx, st.Text, 0); err != nil {
+		if err := s.run(ctx, st); err != nil {
 			if len(stmts) == 1 {
 				return fmt.Errorf("%s: %w", st.Shown(), err)
 			}

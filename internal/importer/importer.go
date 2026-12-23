@@ -952,10 +952,10 @@ func importDocs(r io.Reader, o Options, batch int, send func([]db.Change) error)
 		seen := map[string]bool{}
 		for i, k := range keys {
 			if m, ok := o.Mapping[k]; ok {
+				if m == "" && k != "" { // skipped; a field whose own name is empty is a field
+					continue
+				}
 				k = m
-			}
-			if k == "" {
-				continue
 			}
 			if seen[k] {
 				return fmt.Errorf("row %d: two values for the column %q", row, k)
