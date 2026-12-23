@@ -391,7 +391,7 @@ func (t *builderTab) Input(msg tea.Msg) tea.Cmd {
 	default:
 		if c.set != nil {
 			if ks == "ctrl+v" {
-				return tea.ReadClipboard
+				return t.ws.a.readClip()
 			}
 			typed(k)
 			return nil
