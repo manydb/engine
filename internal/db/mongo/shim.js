@@ -6,7 +6,7 @@
   function hasOwn(o, p) { return Object.prototype.hasOwnProperty.call(o, p); }
 
   function call(dbn, coll, op, args) {
-    var r = JSON.parse(opN(dbn, coll, op, ser({ a: args })));
+    var r = JSON.parse(opN(dbn, coll, op, ser({ a: args }, 0, true)));
     var v = r.v;
     if (r.m && v !== null && typeof v === "object") Object.defineProperty(v, "__msg", { value: r.m });
     return v;
@@ -29,7 +29,7 @@
   function Cursor(s) {
     var buf = null, i = 0, self = this;
     Object.defineProperty(this, "_s", { value: s });
-    function all() { if (!buf) buf = JSON.parse(runN(ser(s))).v; return buf; }
+    function all() { if (!buf) buf = JSON.parse(runN(ser(s, 0, true))).v; return buf; }
     var m = {
       sort: function (x) { s.sort = x; return self; },
       limit: function (n) { s.limit = whole(n, "limit"); return self; },
@@ -129,14 +129,14 @@
   g.db = mkDB(__db);
 
   g.print = function () {
-    printN(Array.prototype.map.call(arguments, function (x) { return typeof x === "string" ? x : ser(x); }).join(" "));
+    printN(Array.prototype.map.call(arguments, function (x) { return typeof x === "string" || typeof x === "number" ? String(x) : ser(x); }).join(" "));
   };
   g.printjson = function (x) { printN(ser(x, 2)); };
   g.__named = function (arr, col) { return arr.map(function (x) { var o = {}; o[col] = x; return o; }); };
 
   g.__finish = function (v) {
     if (v === undefined) return '{"k":"u"}';
-    if (v instanceof Cursor) return ser({ k: "c", s: v._s });
+    if (v instanceof Cursor) return ser({ k: "c", s: v._s }, 0, true);
     return ser({ k: "v", v: v, m: v !== null && typeof v === "object" ? v.__msg : undefined });
   };
 })(this);
