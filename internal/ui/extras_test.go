@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -190,6 +192,89 @@ func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
 	h.want("DROP")
 	if strings.Contains(h.screen(), "\x1b[2J") {
 		t.Error("an escape sequence from a logged statement reached the terminal")
+	}
+}
+
+// The viewer reads the newest page of the log, and "o" adds the page before it under what is shown.
+func TestExtrasAuditLogLoadsOlderEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	h := newHarness(t, func(_ *config.Connection, cfg *config.Config) {
+		cfg.Security.Audit, cfg.Security.AuditFile = true, path
+	})
+	h.connect()
+	var sb strings.Builder
+	for i := 1; i <= 2*guard.PageSize+5; i++ {
+		b, _ := json.Marshal(guard.Entry{Time: time.Unix(int64(i), 0), UI: "tui", Connection: "shop", Statement: fmt.Sprintf("select %d;", i), OK: true})
+		sb.Write(append(b, '\n'))
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shown := func(first, last int) {
+		t.Helper()
+		dlg, ok := h.a.overlays[len(h.a.overlays)-1].(*textViewDlg)
+		if !ok || len(dlg.lines) != 2*(last-first+1) || dlg.lines[1] != fmt.Sprintf("  select %d;", last) || dlg.lines[len(dlg.lines)-1] != fmt.Sprintf("  select %d;", first) {
+			t.Fatalf("the entries %d to %d are not what is shown:\n%s", first, last, h.screen())
+		}
+	}
+	h.run("audit_log")
+	shown(guard.PageSize+6, 2*guard.PageSize+5)
+	h.want("load older")
+	h.press("end")
+	h.want(fmt.Sprintf("select %d;", guard.PageSize+6))
+	h.press("o")
+	shown(6, 2*guard.PageSize+5)
+	h.want(fmt.Sprintf("select %d;", guard.PageSize+6)) // the view stays where it was
+	h.press("o")
+	shown(1, 2*guard.PageSize+5)
+	h.wantNot("load older") // the start of the log
+	h.press("esc")
+	h.run("audit_log")
+	if err := os.Rename(path, path+".1"); err != nil { // rotated while it is open
+		t.Fatal(err)
+	}
+	h.press("o")
+	h.want("rotated")
+	shown(guard.PageSize+6, 2*guard.PageSize+5) // what was read is still there
+	// a page that is full with the only matches there are: the log before it is unread, and has none
+	sb.Reset()
+	for i := 1; i <= guard.PageSize+1; i++ {
+		stmt := "twin"
+		if i == 1 {
+			stmt = "single"
+		}
+		b, _ := json.Marshal(guard.Entry{Time: time.Unix(int64(i), 0), UI: "tui", Connection: "shop", Statement: stmt, OK: true})
+		sb.Write(append(b, '\n'))
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.press("/")
+	h.typeText("twin")
+	h.press("enter")
+	h.want("load older")
+	h.press("o")
+	h.want("no older entries")
+	h.wantNot("load older")
+	h.press("esc")
+	if len(h.a.overlays) != 0 {
+		t.Errorf("a dialog is left:\n%s", h.screen())
+	}
+}
+
+func BenchmarkAuditLogView(b *testing.B) {
+	for _, n := range []int{500, guard.PageSize, 4 * guard.PageSize} {
+		es := make([]guard.Entry, n)
+		for i := range es {
+			es[i] = guard.Entry{Time: time.Unix(int64(i), 0), UI: "tui", User: "ann", Connection: "shop", Statement: strings.Repeat("select a from t; ", 12), OK: true}
+		}
+		dlg := &textViewDlg{title: "Audit log", lines: auditLines(es), style: auditStyle}
+		th := NewTheme(configTheme())
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				dlg.View(th, 120, 40)
+			}
+		})
 	}
 }
 

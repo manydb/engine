@@ -139,33 +139,6 @@ func (l *Log) probe() (bool, error) {
 // (a case-insensitive substring of the connection, statement, user or error; "" = all). Lines that are not
 // entries are skipped.
 func Read(path, filter string, limit int) ([]Entry, error) {
-	if path == "" {
-		path = DefaultPath()
-	}
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	filter = strings.ToLower(filter)
-	var out []Entry
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var e Entry
-		if json.Unmarshal([]byte(line), &e) != nil || e.Time.IsZero() {
-			continue
-		}
-		if filter != "" && !strings.Contains(strings.ToLower(e.Connection+"\n"+e.Statement+"\n"+e.User+"\n"+e.Error), filter) {
-			continue
-		}
-		out = append(out, e)
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, nil
+	es, _, err := ReadPage(path, Query{Filter: filter, Limit: limit})
+	return es, err
 }
