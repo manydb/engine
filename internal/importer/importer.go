@@ -53,10 +53,17 @@ type Options struct {
 	// Quote is the CSV quote character, default CSV.Quote, else '"'.
 	// shortcut: ASCII only, done by swapping it with '"' around encoding/csv; add a hand parser for more.
 	Quote rune
-	// Documents: the target is a document engine (db.DocumentJSON), so the objects of a JSON file may have different keys.
+	// Documents: the target is a document engine (see KeepsFields), so the objects of a JSON file may have different keys.
 	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
+}
+
+// KeepsFields says whether every field of the file goes in under its own name, also one the table does not show yet: on the
+// document engines (db.DocumentJSON). Elasticsearch needs a JSON file for that: the text of a CSV cell does not say what
+// type a field gets that its mapping does not have.
+func KeepsFields(dialect string, source Source) bool {
+	return db.DocumentJSON(dialect) && (source == "json" || dialect != "elasticsearch")
 }
 
 type Progress struct {
@@ -740,6 +747,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 	if o.CreateTable && dialect == "partiql" {
 		return errors.New("DynamoDB needs the key attributes and their types to create a table: create it first, then import into it")
+	}
+	if o.CreateTable && dialect == "elasticsearch" {
+		return errors.New("Elasticsearch needs the mapping to create an index: create it first (PUT /name in the editor), then import into it")
 	}
 	if o.Source == "json" && db.DocumentJSON(dialect) {
 		err := importDocs(r, o, batch, func(changes []db.Change) error {

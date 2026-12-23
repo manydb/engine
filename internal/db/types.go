@@ -5,6 +5,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"time"
@@ -192,6 +193,10 @@ type Result struct {
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
 
+	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
+	// cannot be edited.
+	More []*Result
+
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
 
@@ -294,8 +299,11 @@ const (
 type JSONValue string
 
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
-// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
-func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
+// JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
+// the way.
+func DocumentJSON(dialect string) bool {
+	return dialect == "mongo" || dialect == "partiql" || dialect == "elasticsearch"
+}
 
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string
@@ -415,11 +423,32 @@ type ProcessInfo struct {
 	State   string
 	Elapsed time.Duration
 	Query   string
+	Ends    bool // it runs nothing that Kill could stop, but holds a transaction open: EndProcess ends the session
 }
 
 type ProcessLister interface {
 	Processes(ctx context.Context) ([]ProcessInfo, error)
 	Kill(ctx context.Context, id string) error
+}
+
+// SessionEnder is implemented by a ProcessLister whose Processes can set Ends.
+type SessionEnder interface {
+	EndSession(ctx context.Context, id string) error
+}
+
+// EndsNote is what the UIs add to the question about a process with Ends.
+const EndsNote = "runs nothing: Kill ends the session and rolls its transaction back"
+
+// EndProcess kills a process as the list showed it. The two are kept apart, because the state may have changed since:
+// nobody who was asked about a statement agreed to lose a transaction.
+func EndProcess(ctx context.Context, pl ProcessLister, id string, ends bool) error {
+	if !ends {
+		return pl.Kill(ctx, id)
+	}
+	if e, ok := pl.(SessionEnder); ok {
+		return e.EndSession(ctx, id)
+	}
+	return errors.New("this engine cannot end a session")
 }
 
 // User is a database role (PostgreSQL) or account (MySQL).

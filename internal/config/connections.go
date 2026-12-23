@@ -528,7 +528,7 @@ func WriteFileAtomic(path string, data []byte) error {
 	if path == "" {
 		return errors.New("WriteFileAtomic: empty path")
 	}
-	path = realPath(path)
+	path = RealPath(path)
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
@@ -558,8 +558,8 @@ func WriteFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// realPath follows links to the file itself; a path that does not exist yet is returned as it is.
-func realPath(path string) string {
+// RealPath follows links to the file itself; a path that does not exist yet is returned as it is.
+func RealPath(path string) string {
 	if p, err := filepath.EvalSymlinks(path); err == nil {
 		return p
 	}

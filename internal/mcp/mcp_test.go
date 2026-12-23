@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -559,5 +560,21 @@ func TestValuesJSONHasNoFormFor(t *testing.T) {
 	fs.rows[0][0] = func() {} // whatever still cannot be encoded is an error, not an empty answer
 	if out, bad = call(t, s, tok, "execute_read_query", map[string]any{"connection": "c", "sql": "SELECT 1"}); !bad || out == "" {
 		t.Errorf("%v %q", bad, out)
+	}
+}
+
+// #393: an agent gets the results after the first one too, within the size of one answer.
+func TestAnswerWithSeveralResults(t *testing.T) {
+	set := func(name, v string) *db.Result {
+		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: name}}, Rows: [][]any{{v}, {v}}}
+	}
+	r := set("a", "one")
+	r.More = []*db.Result{set("b", "two"), set("c", "three")}
+	b, err := json.Marshal(answer(r, ""))
+	if err != nil || !strings.Contains(string(b), `"more_results":[{"columns":["b"],"rows":[["two"],["two"]],"truncated":false},{"columns":["c"]`) {
+		t.Errorf("%s %v", b, err)
+	}
+	if b, _ := json.Marshal(answer(set("a", "one"), "")); strings.Contains(string(b), "more_results") {
+		t.Errorf("%s", b)
 	}
 }

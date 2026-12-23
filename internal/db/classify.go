@@ -30,13 +30,15 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 	var out []tok
 	n := len(s)
 	dialect, lex := cutLexer(dialect)
-	r := rulesIn(dialect, lex)
+	r := rulesFor(dialect)
 	pg, my, js := r.pg, dialect == "mysql", dialect == "mongo"
 	prev := tok{}    // influxql: the token before this one
 	execComment := 0 // inside /*! ... */: the text is code, only the delimiters are skipped
 	for i := 0; i < n && (limit <= 0 || len(out) < limit); {
 		c := s[i]
 		switch {
+		case c == BOM[0] && strings.HasPrefix(s[i:], BOM): // at the start of a word a blank, as SQLite reads it
+			i += len(BOM)
 		case dialect == "influxql":
 			end, t := influxToken(s, i, prev)
 			if t.s != "" {
@@ -52,19 +54,13 @@ func scanC(dialect, s string, limit int, comment *bool) []tok {
 			i = jsLineEnd(s, i)
 		case r.slashes && c == '/' && i+1 < n && s[i+1] == '/': // CQL
 			*comment = true
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case !js && c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\n' || s[i+2] == '\r'):
 			*comment = true
-			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case c == '#' && r.hash:
 			*comment = true
-			for i < n && s[i] != '\n' {
-				i++
-			}
+			i = lineEnd(s, i, r)
 		case c == '/' && i+1 < n && s[i+1] == '*':
 			*comment = true
 			if my && i+2 < n && (s[i+2] == '!' || (s[i+2] == 'M' && i+3 < n && s[i+3] == '!')) {
@@ -280,30 +276,72 @@ func IsReadOnly(dialect, stmt string) bool {
 	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
 		return false
 	}
-	if f, ok := readOnlyExtra[dialect]; ok {
-		return f(stmt)
-	}
 	switch dialect {
 	case "redis":
 		return redisReadOnly(stmt)
 	case "mongo":
 		return mongoReadOnly(stmt)
 	}
-	for _, l := range readings(lexer, stmt) {
-		if !sqlReadOnly(l, stmt) {
+	extra := readOnlyExtra[dialect]
+	all := readings(lexer, stmt)
+	for _, r := range all {
+		if extra != nil && !extra(r.stmt) || extra == nil && !sqlReadOnly(r.lexer, r.stmt) {
 			return false
 		}
 	}
-	return true
+	return len(all) > 0
 }
 
-// readings are the lexers to judge a statement with when the servers behind one dialect do not read it alike: it is a
-// read only when it is one for each of them.
-func readings(lexer, stmt string) []string {
-	if dialect, _ := cutLexer(lexer); dialect == "postgres" && (strings.Contains(stmt, "b'") || strings.Contains(stmt, "\r")) {
-		return []string{lexer, lexer + "+" + LexCockroach}
+type reading struct{ lexer, stmt string }
+
+// readings are the ways in which the servers behind one dialect read a statement: it is a read only when it is one in
+// each of them. None = that cannot be said.
+func readings(lexer, stmt string) []reading {
+	var out []reading
+	dialect, _ := cutLexer(lexer)
+	for _, text := range lineReadings(stmt) {
+		switch {
+		case dialect == "postgres" && strings.Contains(text, "b'"):
+			out = append(out, reading{lexer, text}, reading{lexer + "+" + LexCockroach, text})
+		case (dialect == "mysql" || dialect == "mariadb") && oddDashRe.MatchString(text):
+			return nil
+		case (dialect == "mysql" || dialect == "mariadb") && (strings.Contains(text, "/*!") || strings.Contains(text, "/*M!")):
+			versions := versionedReadings(lexer, text)
+			if versions == nil {
+				return nil
+			}
+			out = append(out, versions...)
+		default:
+			out = append(out, reading{lexer, text})
+		}
 	}
-	return []string{lexer}
+	return out
+}
+
+// oddLineEnds are the characters besides a line feed that end a line for some programs, and so perhaps a comment for
+// some server. A \r\n is no question: its \n ends the line for all of them.
+var oddLineEnds = strings.NewReplacer("\v", "\n", "\f", "\n", "\u0085", "\n", "\u2028", "\n", "\u2029", "\n")
+
+// lineReadings are the texts that stmt can be when it is not known which characters end a -- comment. Cassandra,
+// BigQuery, PostgreSQL and SQL Server take a \r alone for one, MySQL, CockroachDB, SQLite and ClickHouse do not, and
+// some servers cannot be asked. So each kind is tried as a line feed and as a blank; for the text around the comments
+// and in strings the two are the same.
+func lineReadings(stmt string) []string {
+	out := []string{stmt}
+	crlf := strings.Count(stmt, "\r\n")
+	if strings.Count(stmt, "\r") > crlf {
+		const kept = "\x00\n" // stands for \r\n meanwhile
+		s := strings.ReplaceAll(stmt, "\r\n", kept)
+		for _, as := range []string{"\n", " "} {
+			out = append(out, strings.ReplaceAll(strings.ReplaceAll(s, "\r", as), kept, "\r\n"))
+		}
+	}
+	if oddLineEnds.Replace(stmt) != stmt {
+		for _, s := range out[max(0, len(out)-2):] {
+			out = append(out, oddLineEnds.Replace(s))
+		}
+	}
+	return out
 }
 
 func sqlReadOnly(lexer, stmt string) bool {
@@ -337,7 +375,7 @@ func sqlReadOnly(lexer, stmt string) bool {
 		}
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
-		return true
+		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
 	case "FROM": // ClickHouse: FROM t SELECT a
 		return dialect == "clickhouse" && !hasWrite(ts)
 	case "WITH":
@@ -527,18 +565,17 @@ type lexRules struct {
 	bracket   bool // [ident] quoting (SQLite, SQL Server)
 	nested    bool // /* /* */ */ nests (SQL Server; PostgreSQL has it through pg)
 	qquote    bool // q'[...]' alternative quoting (Oracle)
-	cr        bool // a carriage return ends a -- comment too (PostgreSQL, SQL Server)
+	cr        bool // a carriage return ends a line comment too (PostgreSQL, SQL Server, Cassandra, BigQuery). Where that is not known, readings tries both
 	tick      bool // ` is a character of operators, not a quote (PostgreSQL)
 	triple    bool // '''...''' and """...""" strings (BigQuery)
 }
 
-// rulesIn is rulesFor under the rules of a session.
-func rulesIn(dialect, lex string) lexRules {
-	r := rulesFor(dialect)
-	if strings.Contains(lex, LexCockroach) {
-		r.cr = false
+// lineEnd is the index of the end of the line comment at i.
+func lineEnd(s string, i int, r lexRules) int {
+	for i < len(s) && s[i] != '\n' && !(r.cr && s[i] == '\r') {
+		i++
 	}
-	return r
+	return i
 }
 
 func rulesFor(dialect string) lexRules {
@@ -548,7 +585,7 @@ func rulesFor(dialect string) lexRules {
 	case "sqlite":
 		return lexRules{bracket: true}
 	case "cql":
-		return lexRules{dollar: true, slashes: true}
+		return lexRules{dollar: true, slashes: true, cr: true}
 	case "partiql", "elasticsearch":
 		return lexRules{}
 	case "athena", "influxsql": // Trino does not nest comments, DataFusion does
@@ -562,7 +599,7 @@ func rulesFor(dialect string) lexRules {
 	case "snowflake":
 		return lexRules{dollar: true, backslash: true, slashes: true}
 	case "bigquery":
-		return lexRules{backslash: true, hash: true, triple: true}
+		return lexRules{backslash: true, hash: true, triple: true, cr: true}
 	case "clickhouse":
 		return lexRules{backslash: true, hash: true, dollar: true}
 	}
