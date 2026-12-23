@@ -152,6 +152,8 @@ func MongoPlainValue(e ast.Expression) bool {
 		return true
 	case *ast.StringLiteral, *ast.NumberLiteral, *ast.BooleanLiteral, *ast.NullLiteral, *ast.RegExpLiteral:
 		return true
+	case *ast.Identifier: // neither can be assigned to
+		return x.Name == "NaN" || x.Name == "Infinity"
 	case *ast.UnaryExpression:
 		return !x.Postfix && (x.Operator == token.MINUS || x.Operator == token.PLUS) && MongoPlainValue(x.Operand)
 	case *ast.BinaryExpression:
