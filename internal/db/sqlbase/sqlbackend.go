@@ -58,7 +58,9 @@ type SQLOptions struct {
 	// LateCancel: the server commits a write by itself and may have done so when a cancel arrives, but answers the same
 	// either way, so the error of a cancelled write says that it may be saved.
 	LateCancel bool
-	Dialect    string // the db.Dialect name, to tell reads from writes
+	// Send is the text the server gets for a statement of the user (SQL Server's MERGE needs its ;). Nil = as it is.
+	Send    func(stmt string) string
+	Dialect string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -170,6 +172,9 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 var rowWords = map[string]bool{"SELECT": true, "WITH": true, "SHOW": true, "EXPLAIN": true, "DESCRIBE": true, "DESC": true, "VALUES": true,
 	"PRAGMA": true, "TABLE": true, "FROM": true, "SUMMARIZE": true, "EXEC": true, "EXECUTE": true, "CALL": true}
 
+// duckWords answer with rows on DuckDB, besides rowWords.
+var duckWords = map[string]bool{"PIVOT": true, "PIVOT_WIDER": true, "PIVOT_LONGER": true, "UNPIVOT": true}
+
 // FirstWord is the first keyword of a statement, upper-cased, after comments and opening parentheses.
 func FirstWord(stmt string) string {
 	s := stmt
@@ -221,9 +226,10 @@ func StripLead(stmt string) string {
 	}
 }
 
-// RowStatement is the default ReturnsRows: the first keyword, or a RETURNING / OUTPUT clause.
+// RowStatement is the default ReturnsRows: the first keyword (of a WITH the one behind its CTEs), or a RETURNING / OUTPUT clause.
 func RowStatement(dialect, stmt string) bool {
-	return rowWords[FirstWord(stmt)] || db.ReturnsRows(dialect, stmt)
+	w := FirstWord(stmt)
+	return dialect == "duckdb" && duckWords[w] || rowWords[w] && !(w == "WITH" && db.WithWrites(dialect, stmt)) || db.ReturnsRows(dialect, stmt)
 }
 
 // Drain reads what is left of a statement that writes. Closing the rows early cancels it on some servers, and they
@@ -241,6 +247,44 @@ func Drain(rows *sql.Rows) error {
 	}
 }
 
+// maxMore is how many results of one statement are kept after the first: a loop can send any number.
+const maxMore = 50
+
+// ReadMore is Drain that keeps the results after the first one in res.More, each with up to limit rows (0 = all).
+func ReadMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) error {
+	left := 0
+	for {
+		for rows.Next() { // what the limit cut
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if !rows.NextResultSet() {
+			break
+		}
+		types, err := rows.ColumnTypes()
+		if err != nil {
+			return fmt.Errorf("read columns: %w", err)
+		}
+		if len(types) == 0 {
+			continue
+		}
+		if len(res.More) == maxMore {
+			left++
+			continue
+		}
+		m, err := ReadRows(rows, types, limit, norm)
+		if err != nil {
+			return err
+		}
+		res.More = append(res.More, m)
+	}
+	if left > 0 {
+		res.Message = strings.TrimSpace(fmt.Sprintf("%s\nThe statement answered with %d results; the last %d are not shown.", res.Message, left+maxMore+1, left))
+	}
+	return rows.Err()
+}
+
 func (b *SQLBackend) args(in []any) []any {
 	if b.Opts.Arg == nil || len(in) == 0 {
 		return in
@@ -252,7 +296,15 @@ func (b *SQLBackend) args(in []any) []any {
 	return out
 }
 
+func (b *SQLBackend) sent(text string) string {
+	if b.Opts.Send == nil {
+		return text
+	}
+	return b.Opts.Send(text)
+}
+
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
+	text = b.sent(text)
 	var q Queryer = b.DB
 	if b.pinned {
 		if err := b.lock(ctx); err != nil {
@@ -344,8 +396,15 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 	}
 	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
-		if err := Drain(rows); err != nil {
+		if err := ReadMore(rows, res, limit, b.Opts.Normalize); err != nil {
 			return nil, err
+		}
+		if b.Opts.TypeName != nil {
+			for _, m := range res.More {
+				for i := range m.Columns {
+					m.Columns[i].Type = b.Opts.TypeName(m.Columns[i].Type)
+				}
+			}
 		}
 		return res, nil
 	}
@@ -384,7 +443,7 @@ func (b *SQLBackend) inOwnTx(ctx context.Context, text string, args ...any) (sql
 
 // runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
 func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement, i int) error {
-	r, err := q.ExecContext(ctx, stmts[i].Text, b.args(stmts[i].Args)...)
+	r, err := q.ExecContext(ctx, b.sent(stmts[i].Text), b.args(stmts[i].Args)...)
 	if err != nil || b.Opts.CountsRows == nil {
 		return err
 	}

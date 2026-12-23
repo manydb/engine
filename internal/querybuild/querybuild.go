@@ -90,9 +90,8 @@ func JoinKinds(dialect string) []string {
 	return []string{"inner", "left", "right", "full"}
 }
 
-// Types answers the type of a column of a table (by alias), "" when it is not known. It decides which values are
-// written as numbers.
-type Types func(alias, column string) string
+// Types answers a column of a table (by alias), false when it is not known. Its type decides how values are written.
+type Types func(alias, column string) (db.Column, bool)
 
 // SQL writes the query. warnings are about statements that run but are rarely meant (a cross join).
 func SQL(dialect string, q Query, types Types) (sql string, warnings []string, err error) {
@@ -379,21 +378,23 @@ func (g *gen) condition(f Filter) (string, error) {
 	fs := db.FilterSet{Filters: []db.Filter{{Column: "x", Op: f.Op, Value: f.Value, Enabled: true}}}
 	d := g.d
 	d.Quote = func(string) string { return e }
-	if f.Op == "Has suffix" && g.types != nil { // the others compare with a literal, which Oracle pads to the CHAR it is compared with
-		d = d.WithColumns([]db.Column{{Name: "x", Type: g.types(f.Table, f.Name)}})
+	var col db.Column
+	known := false
+	if g.types != nil {
+		col, known = g.types(f.Table, f.Name)
+	}
+	padded := g.d.Name == "oracle" && strings.Contains(strings.ToUpper(col.Type), "CHAR") // Oracle pads a literal itself
+	if known && (f.Agg == "" || f.Agg == "min" || f.Agg == "max") && (f.Op == "Has suffix" || !padded) {
+		d = d.WithColumns([]db.Column{{Name: "x", Type: col.Type, JSONText: col.JSONText}})
 	}
 	_, args, err := fs.Where(d, nil, 1)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", f.Name, err)
 	}
-	typ := ""
+	typ := col.Type
 	switch f.Agg {
 	case "count", "count distinct", "sum", "avg":
 		typ = "numeric"
-	default:
-		if g.types != nil {
-			typ = g.types(f.Table, f.Name)
-		}
 	}
 	d.Param = func(n int) string {
 		if s, ok := args[n-1].(string); ok && ordinary(f.Op) {

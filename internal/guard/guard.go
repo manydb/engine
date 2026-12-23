@@ -140,6 +140,15 @@ func (s *session) audit(action, stmt string, start time.Time, rows int64, err er
 	return s.o.Audit.Write(e)
 }
 
+// Because adds to the error of a statement that was stopped why it was, when ctx knows more than "context canceled".
+func Because(ctx context.Context, err error) error {
+	why := context.Cause(ctx)
+	if err == nil || why == nil || why == ctx.Err() || errors.Is(err, why) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", why, err)
+}
+
 // before writes the intent of a write before it runs: a statement that changes data must not run when the audit
 // log cannot record it. Reads are logged after they ran only.
 func (s *session) before(action, stmt string) error {
@@ -217,8 +226,16 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 		}
 		if dialect == "mongo" {
 			maskMongo(s.rules, res, stmt)
-		} else if !known && dialect != "redis" {
+		} else if dialect == "redis" {
+			maskRedis(s.rules, res, stmt)
+		} else if !known {
 			maskSources(s.rules, res, lexer, stmt)
+		}
+		if res != nil {
+			for _, m := range res.More { // of any table
+				maskResult(s.rules, m, "", "", false, false)
+				maskSources(s.rules, m, lexer, stmt)
+			}
 		}
 	}
 }
@@ -235,11 +252,15 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	}
 	start := time.Now()
 	res, err := run()
+	err = Because(ctx, err)
 	var n int64
 	if res != nil {
 		n = res.Affected
 		if res.HasRows {
 			n = int64(len(res.Rows))
+		}
+		for _, m := range res.More {
+			n += int64(len(m.Rows))
 		}
 	}
 	if aerr := s.audit("exec", stmt, start, n, err); aerr != nil && err == nil && !write {
@@ -304,6 +325,9 @@ func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 		if s.Session.Caps().Dialect == "influxql" {
 			maskRenamed(s.rules, res, q.Schema, q.Name, true)
 		}
+		if s.Session.Caps().Dialect == "redis" {
+			maskRedisRows(s.rules, res, q.Name)
+		}
 	}
 }
 
@@ -327,6 +351,11 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, fmt.Errorf("column %s of %s is masked on this connection and the row has no other key: it cannot be edited here", kv.Col, c.Name)
 			}
 		}
+		if len(s.rules) > 0 && s.Session.Caps().Dialect == "redis" {
+			if err := refuseRedisRename(s.rules, c); err != nil {
+				return nil, err
+			}
+		}
 		for _, kv := range c.Set {
 			if kv.Val == Masked {
 				return nil, fmt.Errorf("column %s of %s is masked: type the new value, the placeholder cannot be saved", kv.Col, c.Name)
@@ -337,6 +366,15 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 	}
 	return s.Session.Plan(changes)
+}
+
+// Script refuses the commands that make a Redis key again when they hold a masked value: there is no column to mask.
+func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
+	text, err := s.Session.Script(ctx, kind, ref)
+	if err == nil && kind == db.ScriptCreate && len(s.rules) > 0 && s.Session.Caps().Dialect == "redis" && redisScriptShows(s.rules, ref.Name, text) {
+		return "", fmt.Errorf("the commands that make %s again hold values that are masked on this connection: they are not shown", ref.Name)
+	}
+	return text, err
 }
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {

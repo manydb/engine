@@ -23,7 +23,7 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 		return res, nil, err
 	}
 	start := time.Now()
-	res, cur, err := sqlbase.QueryCursor(ctx, s.db(), db.CursorServer(s.conn), stmt, limit, normalize, s.mvccOnly)
+	res, cur, err := sqlbase.QueryCursor(s.exactSelect(ctx, stmt), s.db(), db.CursorServer(s.conn), stmt, limit, normalize, s.mvccOnly)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query: %w", err)
 	}

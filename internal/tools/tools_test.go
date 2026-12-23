@@ -104,7 +104,7 @@ func TestFakeRows(t *testing.T) {
 		t.Fatalf("%+v", rows)
 	}
 	set := rows[1].Set
-	if len(set) != 7 || set[0].Col != "k" || set[0].Val != pkBase(intMax("int"), 3, 7)+2 {
+	if len(set) != 7 || set[0].Col != "k" || set[0].Val != pkBase(intMax("postgres", "int"), 3, 7)+2 {
 		t.Errorf("pk with default must be skipped, others counted: %+v", set)
 	}
 	if _, ok := set[2].Val.(bool); !ok {

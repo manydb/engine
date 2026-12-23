@@ -17,9 +17,18 @@ func answer(last *db.Result, notice string) any {
 	if last == nil {
 		return "no statements"
 	}
-	rows, size := sizedRows(last, maxAnswer)
+	room := maxAnswer / (1 + len(last.More))
+	rows, size := sizedRows(last, room)
 	message, cut := sizedValue(last.Message, maxValue)
 	out := map[string]any{"columns": colNames(last), "rows": rows, "affected": last.Affected, "message": message, "truncated": last.Truncated || size != "" || cut}
+	if len(last.More) > 0 { // a procedure or a batch that answers with several
+		more := make([]map[string]any, len(last.More))
+		for i, m := range last.More {
+			rows, cut := sizedRows(m, room)
+			more[i] = map[string]any{"columns": colNames(m), "rows": rows, "truncated": m.Truncated || cut != ""}
+		}
+		out["more_results"] = more
+	}
 	if notice = joinNotice(notice, size); notice != "" {
 		out["notice"] = notice
 	}
