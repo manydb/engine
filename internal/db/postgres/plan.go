@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"manydb/internal/db"
 )
@@ -375,7 +376,12 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	var cons map[string]constraint
 	pk := constraint{name: defaultKeyName(o.Name)}
-	if !o.Offline { // an offline structure was built by our own statements: plain unique indexes and a key PostgreSQL named
+	if o.Offline && !s.crdb {
+		var err error
+		if cons, pk, err = s.constraintsAfter(&o); err != nil {
+			return nil, err
+		}
+	} else if !o.Offline {
 		var err error
 		if cons, pk, err = s.constraints(&o); err != nil {
 			return nil, err
@@ -530,6 +536,35 @@ func (s *session) constraints(t *db.TableDef) (map[string]constraint, constraint
 		return nil, pk, fmt.Errorf("list constraints of %s: %w", t.Name, err)
 	}
 	return cons, pk, nil
+}
+
+// constraintsAfter are the constraints of a table that our own plan from the live table to t has changed: a primary key
+// keeps its name and a changed UNIQUE stays a constraint (see planAlter); all else is a plain index, or a key that
+// PostgreSQL named.
+func (s *session) constraintsAfter(t *db.TableDef) (map[string]constraint, constraint, error) {
+	unnamed := constraint{name: defaultKeyName(t.Name)}
+	cons, pk, err := s.constraints(t)
+	if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) && (pe.Code == "42P01" || pe.Code == "3F000") { // the plan creates it
+		return nil, unnamed, nil
+	}
+	if err != nil {
+		return nil, pk, err
+	}
+	if pk.name == "" {
+		pk = unnamed
+	}
+	stays := map[string]constraint{}
+	for _, ix := range t.Indexes {
+		if con, ok := cons[ix.Name]; ok && !ix.Primary && con.fits(t, ix) {
+			stays[ix.Name] = con
+		}
+	}
+	return stays, pk, nil
+}
+
+// fits tells whether the index can still be the one behind a UNIQUE constraint.
+func (c constraint) fits(t *db.TableDef, ix db.Index) bool {
+	return c.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(t, c) })
 }
 
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
@@ -767,7 +802,7 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		if ix.Primary || moved[ix.Name] || ix.Name != "" && oldIx[ix.Name] {
 			continue
 		}
-		if con, ok := cons[ix.Name]; ok && con.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(new, c) }) {
+		if con, ok := cons[ix.Name]; ok && con.fits(new, ix) {
 			alter("ADD " + con.sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
 		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))

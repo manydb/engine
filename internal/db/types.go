@@ -159,7 +159,7 @@ type TableDef struct {
 	Indexes     []Index
 	ForeignKeys []ForeignKey
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
-	// leaves behind), so the planner must not look its constraints up there.
+	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
 }
 

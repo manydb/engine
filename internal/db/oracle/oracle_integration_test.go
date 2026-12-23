@@ -112,7 +112,9 @@ func TestIntegrationCatalog(t *testing.T) {
 	}
 	kinds := map[string]db.Kind{}
 	for _, o := range objs {
-		kinds[o.Name] = o.Kind
+		if !strings.HasPrefix(o.Name, "TRIP_") { // the importer's tests run beside this one in the same schema
+			kinds[o.Name] = o.Kind
+		}
 	}
 	want := map[string]db.Kind{"AUTHORS": db.KindTable, "BOOKS": db.KindTable, "NOKEY": db.KindTable, `odd name`: db.KindTable,
 		"CHEAP_BOOKS": db.KindView, "BUMP_BOOKS": db.KindProcedure, "BOOK_SEQ": db.KindSequence}
