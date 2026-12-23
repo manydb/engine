@@ -657,14 +657,23 @@ func (s *session) collectionExists(name string) (bool, error) {
 
 // Plan writes shell statements; Apply runs them through the same evaluator.
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
+	origs, err := s.originals(changes)
+	if err != nil {
+		return nil, err
+	}
 	var out []db.Statement
-	for _, c := range changes {
+	for i, c := range changes {
 		var types map[string]string
 		if ci := s.cached(c.Name); ci != nil {
 			types = ci.types
 		}
+		orig := origs[i]
 		key := bson.D{}
 		for _, kv := range c.Key {
+			if v, ok := field(orig, kv.Col); ok && kv.Col == "_id" { // the stored _id, not a guess from its text
+				key = append(key, bson.E{Key: kv.Col, Value: v})
+				continue
+			}
 			v, err := coerceSet(kv.Val, types[kv.Col], kv.Col)
 			if err != nil {
 				return nil, err
@@ -677,10 +686,18 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				unset = append(unset, bson.E{Key: kv.Col, Value: ""})
 				continue
 			}
-			v, err := coerceSet(kv.Val, types[kv.Col], kv.Col)
+			typ, old := types[kv.Col], any(nil)
+			if v, ok := field(orig, kv.Col); ok && v != nil { // the type this document has, which may differ from the sample's
+				typ, old = typeName(v), v
+			}
+			v, err := coerceSet(kv.Val, typ, kv.Col)
+			if err != nil && types[kv.Col] == "mixed" { // such a field may change its type
+				v, err = coerceSet(kv.Val, "mixed", kv.Col)
+			}
 			if err != nil {
 				return nil, err
 			}
+			v = keepTypes(v, old)
 			set = append(set, bson.E{Key: kv.Col, Value: v})
 		}
 		coll := collRef(c.Name)
@@ -697,6 +714,10 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			}
 			if len(set) == 0 && len(unset) == 0 {
 				return nil, errors.New("update without changed fields")
+			}
+			if literalNames(set, unset) {
+				text = coll + ".updateOne(" + jsLit(key) + ", " + jsLit(setFields(set, unset)) + ")"
+				break
 			}
 			upd := bson.D{}
 			if len(set) > 0 {
@@ -718,6 +739,80 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	}
 	return out, nil
 }
+
+// originals reads the documents that updates and deletes name, so a change is planned against the stored _id and the
+// types the document really has. The grid only knows the text of a value: 1 and "1", or an ObjectId and its hex string,
+// look the same there. The result has one entry per change: nil for an insert and when planning without a server.
+func (s *session) originals(changes []db.Change) ([]bson.D, error) {
+	out := make([]bson.D, len(changes))
+	if s.client == nil { // unit tests
+		return out, nil
+	}
+	byColl := map[string][]int{}
+	for i, c := range changes {
+		if c.Kind != db.Insert && len(c.Key) == 1 && c.Key[0].Col == "_id" {
+			byColl[c.Name] = append(byColl[c.Name], i)
+		}
+	}
+	for coll, idx := range byColl {
+		for ; len(idx) > 0; idx = idx[min(100, len(idx)):] {
+			part := idx[:min(100, len(idx))]
+			var ids bson.A
+			proj, whole := bson.D{{Key: "_id", Value: 1}}, false
+			seen := map[string]bool{"_id": true}
+			for _, i := range part {
+				ids = append(ids, idCandidates(changes[i].Key[0].Val)...)
+				for _, kv := range changes[i].Set {
+					whole = whole || literalName(kv.Col)
+					if !seen[kv.Col] {
+						seen[kv.Col] = true
+						proj = append(proj, bson.E{Key: kv.Col, Value: 1})
+					}
+				}
+			}
+			opts := options.Find()
+			if !whole { // a projection reads "a.b" as a path
+				opts.SetProjection(proj)
+			}
+			docs, err := s.readByID(coll, ids, opts)
+			if err != nil {
+				return nil, fmt.Errorf("read the documents to change in %s: %w", coll, err)
+			}
+			for _, i := range part {
+				want := changes[i].Key[0].Val
+				var same []bson.D
+				for _, d := range docs {
+					if id, _ := field(d, "_id"); sameCell(cell(id), want) {
+						same = append(same, d)
+					}
+				}
+				switch len(same) {
+				case 0:
+					return nil, fmt.Errorf("%s has no document with _id %s any more: reload the table", coll, db.FormatValue(want))
+				case 1:
+					out[i] = same[0]
+				default:
+					return nil, fmt.Errorf("%s has several documents whose _id reads %s (of different types): change them in the query editor", coll, db.FormatValue(want))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// readByID has its own short limit per query: the terminal UI plans on its event loop, so it stands still meanwhile, and a
+// find by _id that takes seconds means the server does not answer.
+func (s *session) readByID(coll string, ids bson.A, opts *options.FindOptionsBuilder) (docs []bson.D, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), planTimeout)
+	defer cancel()
+	cur, err := s.client.Database(s.CurrentDatabase()).Collection(coll).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}, opts)
+	if err == nil {
+		err = cur.All(ctx, &docs)
+	}
+	return docs, err
+}
+
+const planTimeout = 5 * time.Second
 
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	var t string
