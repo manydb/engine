@@ -33,6 +33,23 @@ func TestPinKeepsTransactionAndTempTable(t *testing.T) {
 	}
 }
 
+// A SELECT on a pinned connection is wrapped to stop at limit+1 rows; the count must be of the rows given back,
+// not of the wrapped statement (300 rows used to report 301).
+func TestPinnedCutResultCountsItsRows(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	pin := must(s.(db.Pinner).Pin(ctx))
+	defer pin.Close()
+	res := must(pin.Exec(ctx, "SELECT g FROM generate_series(1, 1000) g", 300))
+	if len(res.Rows) != 300 || !res.Truncated || res.Affected != 300 {
+		t.Errorf("cut: %d rows, truncated %v, affected %d", len(res.Rows), res.Truncated, res.Affected)
+	}
+	res = must(pin.Exec(ctx, "SELECT g FROM generate_series(1, 7) g", 300))
+	if len(res.Rows) != 7 || res.Truncated || res.Affected != 7 {
+		t.Errorf("whole: %d rows, truncated %v, affected %d", len(res.Rows), res.Truncated, res.Affected)
+	}
+}
+
 type recExec struct {
 	ran    []string
 	failOn string

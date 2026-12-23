@@ -71,6 +71,9 @@ func (s *Server) runApproved(ctx context.Context, sess db.Session, dialect strin
 	}
 	c, cancel := timed()
 	defer cancel()
+	if connReadOnly && serverReadOnly[dialect] {
+		sess = poolOnly{sess} // the read-only mode is a setting of the connection: a function that turned it off must not reach the next statement
+	}
 	return runStatements(c, sess, dialect, stmts, limit)
 }
 

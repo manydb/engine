@@ -5,13 +5,17 @@ import (
 	"strings"
 )
 
+// outlivesTx are PostgreSQL's own functions that a read-only transaction runs and its ROLLBACK does not undo: a
+// replication slot made this way keeps the server's WAL until its disk is full, and reading a logical slot consumes it.
+const outlivesTx = `pg_(?:create|copy|drop|sync)_\w*replication_slots?|pg_replication_slot_advance|pg_logical_slot_get_\w+|pg_replication_origin_\w+|pg_stat_reset\w*|pg_import_system_collations`
+
 // sideEffectRe matches functions that change state or reach outside the database even inside a statement the
 // keyword classifier calls read-only. A trailing identifier tail (dblink_exec, lo_put, ...) is part of the match,
 // and a call needs the "(" so a column that happens to be named copy is fine. The query_to_xml and cursor_to_xml
 // families run the SQL text they are given, which string concatenation can hide from this filter, so they are refused outright.
 // CockroachDB's crdb_internal functions include ones that reset statistics, request bundles or force errors; the
 // postgres dialect covers it, and no PostgreSQL function lives in a schema of that name.
-var sideEffectRe = regexp.MustCompile(`(?i)\b(set_config|pg_notify|pg_promote|pg_logical_emit_message|pg_file_\w+|dblink\w*|lo_\w+|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_switch_wal|pg_create_restore_point|pg_reload_conf|pg_rotate_logfile|pg_advisory_\w+|query_to_xml\w*|cursor_to_xml\w*|setval|nextval|copy|crdb_internal\s*\.\s*\w+)\s*\(`)
+var sideEffectRe = regexp.MustCompile(`(?i)\b(set_config|pg_notify|pg_promote|pg_logical_emit_message|pg_file_\w+|dblink\w*|lo_\w+|lowrite|` + outlivesTx + `|pg_backup_\w+|pg_start_backup|pg_stop_backup|pg_wal_replay_(?:pause|resume)|pg_log_backend_memory_contexts|pg_terminate_backend|pg_cancel_backend|pg_read_file|pg_read_binary_file|pg_stat_file|pg_ls_\w+|pg_switch_wal|pg_create_restore_point|pg_reload_conf|pg_rotate_logfile|pg_(?:try_)?advisory_\w+|query_to_xml\w*|cursor_to_xml\w*|setval|nextval|copy|crdb_internal\s*\.\s*\w+)\s*\(`)
 
 // sideEffectByDialect adds each dialect's own file, network and lock primitives. LOAD_FILE and INTO OUTFILE pass
 // START TRANSACTION READ ONLY; ClickHouse table functions read files and URLs.
@@ -183,10 +187,10 @@ func identByte(c byte) bool {
 }
 
 // escapesRe are the functions that still change something inside a read-only transaction: dblink runs its SQL on a
-// connection of its own, the file functions write on the server, sys_exec runs a program, and set_config can turn the
-// read-only setting of the connection off.
+// connection of its own, the file functions write on the server, outlivesTx is not undone, sys_exec runs a program,
+// and set_config can turn the read-only setting of the connection off.
 var escapesRe = map[string]*regexp.Regexp{
-	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config)\s*\(`),
+	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config|` + outlivesTx + `)\s*\(`),
 	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(`),
 	"mssql":    regexp.MustCompile(`(?i)\b(openquery|openrowset)\s*\(`),
 	"athena":   regexp.MustCompile(`(?i)\b(system\s*\.\s*query)\s*\(`), // sends its text to the database behind a federated catalog
