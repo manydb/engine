@@ -603,7 +603,7 @@ func (w *Workspace) openSaved(q store.Query) tea.Cmd {
 		}
 		cmd := w.newQueryTab(q.SQL)
 		if t, ok := w.tab().(*queryTab); ok && !q.Shared { // a shared query is read-only: no auto-save back to it
-			t.savedAs, t.lastAuto = q.Path, q.SQL
+			t.edits(q.Path, q.SQL, q.SQL)
 			t.ed.SetFolded(w.a.d.State.Folds(t.foldKey()))
 		}
 		return cmd
