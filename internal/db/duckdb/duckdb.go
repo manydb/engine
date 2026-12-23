@@ -37,6 +37,8 @@ var engine = &sqlbase.Engine{
 	ForeignKeys: foreignKeys,
 	DDL:         ddl,
 	Estimate:    estimate,
+	PageOrder:   pageOrder,
+	WalkBy:      rowid,
 	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
 	DDLRules: sqlbase.DDLRules{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
@@ -286,6 +288,28 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 		return "", fmt.Errorf("%s not found", ref.Name)
 	}
 	return strings.Join(parts, "\n"), nil
+}
+
+func rowid(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) string {
+	res, err := s.Q(ctx, `SELECT 1 FROM duckdb_tables() t WHERE t.schema_name = $1 AND t.table_name = $2 AND t.database_name = current_database()
+		AND NOT EXISTS (SELECT 1 FROM duckdb_columns() c WHERE c.table_oid = t.table_oid AND c.database_name = t.database_name AND lower(c.column_name) = 'rowid')`, ref.Schema, ref.Name)
+	if err != nil || len(res.Rows) != 1 {
+		return ""
+	}
+	return "rowid"
+}
+
+// pageOrder: DuckDB answers in the order the rows are stored in (preserve_insertion_order); among rows that sort alike the
+// rowid decides.
+func pageOrder(ctx context.Context, s *sqlbase.Session, q *db.RowQuery) (func(string) string, bool) {
+	addr := rowid(ctx, s, s.Full(q.ObjRef))
+	if addr == "" {
+		return nil, false
+	}
+	if len(q.Sort) > 0 {
+		q.Tie = []string{addr}
+	}
+	return nil, true
 }
 
 func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {

@@ -457,11 +457,27 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	scan, fixed := s.diskOrder(ctx, &q)
 	sql, args, err := db.BuildSelect(db.PG, q, cols)
 	if err != nil {
 		return nil, err
 	}
-	return s.run(ctx, sql, args, 0, false)
+	start := time.Now()
+	var res *db.Result
+	if err = s.use(ctx, func(c *conn) error {
+		read := func() (err error) {
+			res, err = c.fetch(ctx, s.p(), sql, args, 0)
+			return err
+		}
+		if scan {
+			return s.inTx(ctx, c, scanOrder, read)
+		}
+		return read()
+	}); err != nil {
+		return nil, err
+	}
+	res.Duration, res.Unordered = time.Since(start), !fixed && db.Loose(q, res)
+	return res, nil
 }
 
 func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.Count, error) {

@@ -223,6 +223,22 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	return strings.Join(parts, "\n"), nil
 }
 
+// pageOrder: one process reads a table in the order its rows are stored in, so that costs nothing. Another sort, or a
+// filter, for which an index may be used for one page and not for the next, is settled by the ROWID.
+func pageOrder(ctx context.Context, s *sqlbase.Session, q *db.RowQuery) (func(string) string, bool) {
+	ref := s.Full(q.ObjRef)
+	res, err := s.Q(ctx, `SELECT 1 FROM all_tables t WHERE t.owner = :1 AND t.table_name = :2
+		AND NOT EXISTS (SELECT 1 FROM all_external_tables x WHERE x.owner = t.owner AND x.table_name = t.table_name)`, ref.Schema, ref.Name)
+	if err != nil || len(res.Rows) != 1 {
+		return nil, false
+	}
+	if len(q.Sort) == 0 && len(q.Filters.Active()) == 0 {
+		return func(text string) string { return "SELECT /*+ NO_PARALLEL */ " + strings.TrimPrefix(text, "SELECT ") }, true
+	}
+	q.Tie = []string{"ROWID"}
+	return nil, true
+}
+
 func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {
 	res, err := s.Q(ctx, "SELECT num_rows FROM all_tables WHERE owner = :1 AND table_name = :2", ref.Schema, ref.Name)
 	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] == nil {

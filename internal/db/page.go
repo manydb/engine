@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // Pinner is implemented by sessions that can lend one dedicated connection. Every Exec on the returned
@@ -85,4 +87,28 @@ func LimitStatement(dialect, stmt string, n int) (string, bool) {
 		return stmt, false
 	}
 	return parts[0].Text + "\nLIMIT " + strconv.Itoa(n), true // on its own line: the statement may end in a comment
+}
+
+// Loose says that res, a page of rows that only q.Sort puts in order, may share rows with another page: it is one of
+// several, and nothing sorts it or rows on it have the same values there.
+func Loose(q RowQuery, res *Result) bool {
+	if !q.Cut(len(res.Rows)) {
+		return false
+	}
+	var at []int
+	for i, c := range res.Columns {
+		if slices.ContainsFunc(q.Sort, func(s Sort) bool { return s.Column == c.Name }) {
+			at = append(at, i)
+		}
+	}
+	if len(q.Sort) == 0 || len(at) < len(q.Sort) { // or a sorted column is not shown
+		return true
+	}
+	for i := 1; i < len(res.Rows); i++ {
+		a, b := res.Rows[i-1], res.Rows[i]
+		if !slices.ContainsFunc(at, func(c int) bool { return !strings.EqualFold(FormatValue(a[c]), FormatValue(b[c])) }) {
+			return true
+		}
+	}
+	return false
 }

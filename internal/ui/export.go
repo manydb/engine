@@ -23,6 +23,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		cols    []string
 		res     *db.Result // a query result, or the current page of a table
 		page    *db.Result
+		cut     bool // the query returns more rows than res has
 	)
 	q := queryOf(w.tab())
 	switch t, isTable := w.tab().(*tableTab); {
@@ -40,16 +41,20 @@ func (w *Workspace) exportAction() tea.Cmd {
 			page.Docs = t.docs
 		}
 	case q != nil && q.curResult() != nil && q.curResult().raw != nil:
-		name, res = "result", q.curResult().raw
+		name, res, cut = "result", q.curResult().raw, q.curResult().trunc
 	}
 	if ref == nil && res == nil {
 		return w.a.say("open a table or run a query first")
 	}
 	var all []*db.Result // every result tab with rows
+	cuts := 0            // how many of them stopped at the row limit
 	if q != nil && res != nil {
 		for _, r := range q.res {
 			if r.raw != nil {
 				all = append(all, r.raw)
+				if r.trunc {
+					cuts++
+				}
 			}
 		}
 	}
@@ -103,6 +108,13 @@ func (w *Workspace) exportAction() tea.Cmd {
 	if len(all) > 1 {
 		fields = append(fields, formField{Key: "all", Label: "All result tabs (one file each: name-1, name-2...)", Kind: fBool})
 	}
+	every := func(v map[string]string) bool { return v["all"] == "true" }
+	if cut {
+		fields = append(fields, formField{Kind: fLabel, Value: onlyLoaded(len(res.Rows)), Show: func(v map[string]string) bool { return !every(v) }})
+	}
+	if cuts > 0 {
+		fields = append(fields, formField{Kind: fLabel, Value: fmt.Sprintf("Only the loaded rows are exported: %d of %d queries return more.", cuts, len(all)), Show: every})
+	}
 	auto := w.exportName(name, "csv")
 	fields = append(fields, formField{Key: "path", Label: "File", Kind: fText, Value: auto})
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
@@ -151,6 +163,11 @@ func (w *Workspace) exportAction() tea.Cmd {
 	}
 	w.a.push(f)
 	return nil
+}
+
+// onlyLoaded is what an export of a cut result says.
+func onlyLoaded(n int) string {
+	return fmt.Sprintf("Only the first %d rows are exported: the query returns more.", n)
 }
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
@@ -256,7 +273,7 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 		{Key: "path", Label: "File", Kind: fText, Value: auto},
 	}
 	if res.Truncated || len(res.Rows) >= boardExportLimit { // the panel's rows are read in memory: the file would be partial
-		fields = append(fields, formField{Kind: fLabel, Value: fmt.Sprintf("Only the first %d rows are exported: the query returns more.", len(res.Rows))})
+		fields = append(fields, formField{Kind: fLabel, Value: onlyLoaded(len(res.Rows))})
 	}
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
 		fm := export.Format(v["format"])

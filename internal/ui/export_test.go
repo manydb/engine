@@ -158,3 +158,16 @@ func TestExportToAPlaceThatCannotBeWritten(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A result that stopped at the row limit goes into the file as far as it is loaded: the form says so.
+func TestExportOfACutResultSaysSo(t *testing.T) {
+	h, _ := cursorHarness(t, 5)
+	h.run("export")
+	h.want("Only the first 2 rows are exported: the query returns more.")
+	h.press("esc")
+	h.run("load_more")
+	h.run("load_more")
+	h.run("export")
+	h.want("Export result")
+	h.wantNot("Only the first")
+}

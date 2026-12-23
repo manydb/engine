@@ -27,3 +27,49 @@ func TestPageStatement(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSelectSettlesTiesByRowAddress(t *testing.T) {
+	q := RowQuery{ObjRef: ObjRef{Name: "t"}, Limit: 10, Tie: []string{"tableoid", "ctid"}}
+	for _, c := range []struct {
+		sort []Sort
+		key  []string
+		want string
+	}{
+		{nil, nil, `SELECT * FROM "t" ORDER BY tableoid, ctid LIMIT 10`},
+		{[]Sort{{Column: "a"}}, nil, `SELECT * FROM "t" ORDER BY "a", tableoid, ctid LIMIT 10`},
+		{[]Sort{{Column: "a"}, {Column: "b", Desc: true}}, nil, `SELECT * FROM "t" ORDER BY "a", "b" DESC, tableoid DESC, ctid DESC LIMIT 10`},
+		{nil, []string{"id"}, `SELECT * FROM "t" ORDER BY "id" LIMIT 10`},
+	} {
+		q.Sort, q.Key = c.sort, c.key
+		if got, _, err := BuildSelect(PG, q, nil); got != c.want || err != nil {
+			t.Errorf("got  %s\nwant %s (%v)", got, c.want, err)
+		}
+	}
+	ms, _ := DialectFor("mssql")
+	q = RowQuery{ObjRef: ObjRef{Name: "t"}, Limit: 10, Tie: []string{"%%physloc%%"}}
+	if got, _, _ := BuildSelect(ms, q, nil); got != "SELECT * FROM [t] ORDER BY %%physloc%% OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY" {
+		t.Error(got)
+	}
+}
+
+func TestLoose(t *testing.T) {
+	res := &Result{Columns: []ResultColumn{{Name: "id"}, {Name: "g"}}, Rows: [][]any{{int64(1), "a"}, {int64(2), "A"}, {int64(3), "b"}}}
+	by := func(c ...string) (s []Sort) {
+		for _, n := range c {
+			s = append(s, Sort{Column: n})
+		}
+		return s
+	}
+	for _, c := range []struct {
+		q    RowQuery
+		want bool
+	}{
+		{RowQuery{}, false}, {RowQuery{Limit: 4}, false}, {RowQuery{Limit: 3}, true}, {RowQuery{Limit: 4, Offset: 3}, true},
+		{RowQuery{Limit: 3, Sort: by("id")}, false}, {RowQuery{Limit: 3, Sort: by("g")}, true}, {RowQuery{Limit: 3, Sort: by("g", "id")}, false},
+		{RowQuery{Limit: 3, Sort: by("hidden")}, true},
+	} {
+		if got := Loose(c.q, res); got != c.want {
+			t.Errorf("%+v: %v", c.q, got)
+		}
+	}
+}
