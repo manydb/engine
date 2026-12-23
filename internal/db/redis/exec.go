@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -294,6 +295,14 @@ func jsonable(v any) any {
 		return out
 	case error:
 		return x.Error()
+	}
+	return finite(v)
+}
+
+// finite spells the infinite scores of a sorted set as text: JSON has no number for them.
+func finite(v any) any {
+	if f, ok := v.(float64); ok && (math.IsInf(f, 0) || math.IsNaN(f)) {
+		return db.FormatValue(f)
 	}
 	return v
 }

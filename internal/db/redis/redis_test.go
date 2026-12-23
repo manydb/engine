@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
 
@@ -171,15 +172,18 @@ func TestFilterAndSort(t *testing.T) {
 
 func TestPlanChanges(t *testing.T) {
 	types := map[string]string{"s": "string", "h": "hash", "l": "list", "st": "set", "z": "zset", "x": "stream", "new": "none"}
-	reads := map[string]string{"HGET h old": "val", "HEXISTS h new": "0", "HEXISTS h taken": "1", "ZSCORE z a": "7", "ZSCORE z taken": "1", "LINDEX l 1": "second"}
+	reads := map[string]string{"HGET h old": "val", "HEXISTS h new": "0", "HEXISTS h taken": "1", "ZSCORE z a": "7", "ZSCORE z taken": "1", "LINDEX l 1": "second", "SISMEMBER st taken": "1", "HGET h bin": "\xff\x00", "HGET h txt": `\x41`}
 	lk := lookup{
 		typ: func(k string) (string, error) { return types[k], nil },
 		do: func(a ...string) (string, error) {
 			if v, ok := reads[strings.Join(a, " ")]; ok {
 				return v, nil
 			}
-			if a[0] == "ZSCORE" {
+			switch a[0] {
+			case "ZSCORE":
 				return "", goredis.Nil
+			case "HEXISTS", "SISMEMBER":
+				return "0", nil
 			}
 			return "", errors.New("nil")
 		},
@@ -195,19 +199,24 @@ func TestPlanChanges(t *testing.T) {
 		{db.Change{Kind: db.Update, ObjRef: ref("s"), Set: kv("value", db.Empty)}, []string{`SET s "" KEEPTTL`}},
 		{db.Change{Kind: db.Delete, ObjRef: ref("s")}, []string{`DEL s`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "f"), Set: kv("value", "v")}, []string{`HSET h f v`}},
-		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "old"), Set: kv("field", "new")}, []string{`HDEL h old`, `HSET h new val`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "old"), Set: kv("field", "new")}, []string{`HSET h new val`, `HDEL h old`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("h"), Set: both(kv("field", "f"), kv("value", db.Empty))}, []string{`HSET h f ""`}},
 		{db.Change{Kind: db.Delete, ObjRef: ref("h"), Key: kv("field", "f")}, []string{`HDEL h f`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("l"), Key: both(kv("index", int64(1)), kv("value", "x")), Set: kv("value", "y")}, []string{`LSET l 1 y`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("l"), Set: kv("value", "y")}, []string{`RPUSH l y`}},
 		// list deletes go by index through a unique marker (checked separately below): LREM by value hits duplicates
-		{db.Change{Kind: db.Update, ObjRef: ref("st"), Key: kv("member", "a"), Set: kv("member", "b")}, []string{`SREM st a`, `SADD st b`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("st"), Key: kv("member", "a"), Set: kv("member", "b")}, []string{`SADD st b`, `SREM st a`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("st"), Set: kv("member", "a")}, []string{`SADD st a`}},
 		{db.Change{Kind: db.Update, ObjRef: ref("z"), Key: kv("member", "a"), Set: kv("score", 5.5)}, []string{`ZADD z 5.5 a`}},
-		{db.Change{Kind: db.Update, ObjRef: ref("z"), Key: kv("member", "a"), Set: kv("member", "b")}, []string{`ZREM z a`, `ZADD z 7 b`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("z"), Key: kv("member", "a"), Set: kv("member", "b")}, []string{`ZADD z 7 b`, `ZREM z a`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("z"), Set: both(kv("member", "m"), kv("score", "3"))}, []string{`ZADD z 3 m`}},
 		{db.Change{Kind: db.Delete, ObjRef: ref("z"), Key: kv("member", "a")}, []string{`ZREM z a`}},
 		{db.Change{Kind: db.Insert, ObjRef: ref("new"), Set: both(kv("field", "f"), kv("value", "v"))}, []string{`HSET new f v`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "bin"), Set: kv("value", `\xfe01`)}, []string{`HSET h bin "\xfe\x01"`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "txt"), Set: kv("value", `\x4142`)}, []string{`HSET h txt "\\x4142"`}},
+		{db.Change{Kind: db.Update, ObjRef: ref("s"), Key: kv("value", []byte{0xff}), Set: kv("value", `\x41`)}, []string{`SET s A KEEPTTL`}},
+		{db.Change{Kind: db.Insert, ObjRef: ref("st"), Set: kv("member", `\xff00`)}, []string{`SADD st "\xff\x00"`}},
+		{db.Change{Kind: db.Insert, ObjRef: ref("st"), Set: kv("member", `\x41`)}, []string{`SADD st "\\x41"`}},
 	}
 	for _, c := range ok {
 		got, err := planChanges(lk, []db.Change{c.c})
@@ -240,9 +249,51 @@ func TestPlanChanges(t *testing.T) {
 		{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "f")},
 		{Kind: db.Update, ObjRef: ref("h"), Key: kv("field", "old"), Set: kv("field", "taken")},
 		{Kind: db.Update, ObjRef: ref("z"), Key: kv("member", "a"), Set: kv("member", "taken")},
+		{Kind: db.Update, ObjRef: ref("st"), Key: kv("member", "a"), Set: kv("member", "taken")},
+		{Kind: db.Insert, ObjRef: ref("h"), Set: both(kv("field", "taken"), kv("value", "x"))},
+		{Kind: db.Insert, ObjRef: ref("z"), Set: both(kv("member", "taken"), kv("score", "2"))},
+		{Kind: db.Insert, ObjRef: ref("s"), Set: kv("value", "x")},
 	} {
 		if _, err := planChanges(lk, []db.Change{c}); err == nil {
 			t.Errorf("%+v should fail", c)
+		}
+	}
+}
+
+// Each delete moved the later elements, so the second one of a commit hit the wrong element.
+func TestListRemovalsComeLast(t *testing.T) {
+	lk := lookup{typ: func(string) (string, error) { return "list", nil }}
+	ref := db.ObjRef{Name: "l", Kind: db.KindTable}
+	at := func(i int64) []db.KeyVal { return []db.KeyVal{{Col: "index", Val: i}} }
+	got, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(1)}, {Kind: db.Delete, ObjRef: ref, Key: at(3)},
+		{Kind: db.Update, ObjRef: ref, Key: at(4), Set: []db.KeyVal{{Col: "value", Val: "E"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shape []string
+	for _, s := range got {
+		f := strings.Fields(s.Text)
+		shape = append(shape, f[0]+" "+f[2])
+	}
+	if want := []string{"LSET 1", "LSET 3", "LSET 4", "LREM 1", "LREM 1"}; !reflect.DeepEqual(shape, want) {
+		t.Errorf("plan = %q, want %q", shape, want)
+	}
+	lk.moved = func(_, i string) (bool, error) { return i == "3", nil }
+	if _, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(3)}}); err == nil {
+		t.Error("a delete of an element that moved was planned")
+	}
+}
+
+func TestKeyNames(t *testing.T) {
+	seen := map[string]string{}
+	for _, k := range []string{"a", `"quoted"`, "k\xff\x00 \"x", "", "\xff", `"\xff"`, `"\"\\xff\""`, "\xfe:a", `"`, "a \"b\"", `\xff`} {
+		n := keyName(k)
+		if other, dup := seen[n]; dup {
+			t.Errorf("keys %q and %q are both shown as %s", k, other, n)
+		}
+		seen[n] = k
+		if !utf8.ValidString(n) || realKey(n) != k {
+			t.Errorf("key %q shows as %s, which reads as %q", k, n, realKey(n))
 		}
 	}
 }

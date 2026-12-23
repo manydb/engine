@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
@@ -202,6 +203,26 @@ type session struct {
 	// marks remembers, per stream key, where the last pages started and ended so the next page
 	// continues from an entry ID instead of re-reading the stream from its head.
 	marks map[string][2]streamMark
+	lists map[string]map[int]uint64 // see rememberList
+}
+
+// keyName is a key as the sidebar shows it: a name that is not valid UTF-8 is written as in a command ("k\xff"),
+// since the web app could not send the bytes back, and so is a name that starts with a quote, which could be taken for
+// one of those. realKey is the inverse; a name without a leading quote is always literal.
+func keyName(k string) string {
+	if utf8.ValidString(k) && !strings.HasPrefix(k, `"`) {
+		return k
+	}
+	return quoteArg(k)
+}
+
+func realKey(name string) string {
+	if strings.HasPrefix(name, `"`) {
+		if a, err := parseCommand(name); err == nil && len(a) == 1 && quoteArg(a[0]) == name {
+			return a[0]
+		}
+	}
+	return name
 }
 
 func (s *session) c() *goredis.Client {
@@ -255,7 +276,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	}
 	s.mu.Lock()
 	old := s.cl
-	s.cl, s.db, s.marks = cl, n, nil
+	s.cl, s.db, s.marks, s.lists = cl, n, nil, nil
 	s.mu.Unlock()
 	return old.Close()
 }
@@ -312,9 +333,10 @@ func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 			if t := ttls[i].Val(); t > 0 {
 				d += fmt.Sprintf(" ttl %ds", ceilSecs(t))
 			}
-			out = append(out, db.Object{ObjRef: db.ObjRef{Name: k, Kind: db.KindTable}, Detail: d})
+			out = append(out, db.Object{ObjRef: db.ObjRef{Name: keyName(k), Kind: db.KindTable}, Detail: d})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name }) // a quoted name (see keyName) moves
 	return out, nil
 }
 
@@ -353,6 +375,7 @@ func colNames(typ string) ([]string, error) {
 var colTypes = map[string]string{"index": "int", "score": "double"}
 
 func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	ref.Name = realKey(ref.Name)
 	typ, err := s.typeOf(ctx, ref.Name)
 	if err != nil {
 		return nil, err
@@ -373,6 +396,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 }
 
 func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
+	ref.Name = realKey(ref.Name)
 	cl := s.c()
 	typ, err := s.typeOf(ctx, ref.Name)
 	if err != nil {
@@ -394,7 +418,7 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 }
 
 func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
-	key := ref.Name
+	key := realKey(ref.Name)
 	switch kind {
 	case db.ScriptDrop, db.ScriptTruncate:
 		return formatCommand("DEL", key), nil
