@@ -212,6 +212,9 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 		schema, table, known := db.EditableSelect(stmt, lexer)
 		known = known && s.certain(ctx, table)
 		maskResult(s.rules, res, schema, table, known, dialect == "elasticsearch")
+		if dialect == "influxql" {
+			maskRenamed(s.rules, res, schema, table, known)
+		}
 		if !known && dialect != "redis" && dialect != "mongo" {
 			maskSources(s.rules, res, lexer, stmt)
 		}
@@ -296,6 +299,9 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 	if len(s.rules) > 0 {
 		maskResult(s.rules, res, q.Schema, q.Name, s.certain(ctx, q.Name), s.Session.Caps().Dialect == "elasticsearch")
+		if s.Session.Caps().Dialect == "influxql" {
+			maskRenamed(s.rules, res, q.Schema, q.Name, true)
+		}
 	}
 }
 

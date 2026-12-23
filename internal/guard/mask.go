@@ -111,6 +111,22 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known, docum
 	return names
 }
 
+// maskRenamed masks what InfluxQL calls city_1 because the result has a city already: a tag and a field of one name, or a
+// column that is selected twice. A column whose own name is city_1 is hidden too then, which is the safe side.
+func maskRenamed(rules []Rule, res *db.Result, schema, table string, known bool) {
+	if res == nil {
+		return
+	}
+	var cols []int
+	for i, c := range res.Columns {
+		base, ok := strings.CutSuffix(strings.TrimRight(c.Name, "0123456789"), "_")
+		if ok && base+"_" != c.Name && hides(rules, schema, table, base, known) && slices.ContainsFunc(res.Columns, func(o db.ResultColumn) bool { return o.Name == base }) {
+			cols = append(cols, i)
+		}
+	}
+	hideCols(res, cols)
+}
+
 func hideCols(res *db.Result, cols []int) {
 	for _, r := range res.Rows {
 		for _, i := range cols {
