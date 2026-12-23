@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -31,6 +32,22 @@ func TestDuplicateLeavesMissingFieldsOut(t *testing.T) {
 	g.DuplicateRows()
 	if ch := g.Changes(db.ObjRef{Name: "t"}); len(ch) != 1 || len(ch[0].Set) != 3 {
 		t.Errorf("%+v", ch)
+	}
+}
+
+// A cell that is edited in a copy is read like the same edit in the row it came from.
+func TestEditedCopyKeepsTheKindOfItsValues(t *testing.T) {
+	g := &Grid{Editable: true}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "b"}, {Name: "n"}, {Name: "s"}}, [][]any{{"1", []byte{1, 0xff}, int64(42), "42"}})
+	g.DuplicateRows()
+	g.DuplicateRows() // a copy of the copy
+	for c, v := range []string{"2", `\x02`, "43", "43"} {
+		g.col = c
+		g.SetCell(v)
+	}
+	set := g.Changes(db.ObjRef{Name: "t"})[1].Set
+	if !reflect.DeepEqual(set, []db.KeyVal{{Col: "id", Val: "2"}, {Col: "b", Val: []byte{2}}, {Col: "n", Val: int64(43)}, {Col: "s", Val: "43"}}) {
+		t.Errorf("%#v", set)
 	}
 }
 

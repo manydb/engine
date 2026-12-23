@@ -736,12 +736,15 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 			if err := r.Scan(&p.ID, &p.User, &p.DB, &p.State, &secs, &p.Query); err != nil {
 				return err
 			}
-			p.Elapsed = time.Duration(secs * float64(time.Second))
+			p.Elapsed, p.Ends = time.Duration(secs*float64(time.Second)), strings.HasPrefix(p.State, idleInTx)
 			out = append(out, p)
 			return nil
 		})
 	return out, err
 }
+
+// idleInTx starts the two states of a session that waits for its client with a transaction open.
+const idleInTx = "idle in transaction"
 
 func (s *session) Kill(ctx context.Context, id string) error {
 	if s.c.ReadOnly {
@@ -750,20 +753,63 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	if s.crdb {
 		return s.crdbKill(ctx, id)
 	}
-	pid, err := strconv.Atoi(id)
-	if err != nil {
-		return fmt.Errorf("bad process id %q", id)
-	}
-	var ok bool
-	if err := s.use(ctx, func(c *conn) error {
-		return c.QueryRow(ctx, "SELECT pg_cancel_backend($1)", pid).Scan(&ok)
-	}); err != nil {
+	state, sent, err := s.signal(ctx, id, "pg_cancel_backend", "(state LIKE 'idle%') IS NOT TRUE")
+	switch {
+	case err != nil:
 		return fmt.Errorf("cancel backend: %w", err)
-	}
-	if !ok {
+	case !sent && strings.HasPrefix(state, idleInTx): // the server says true for it and does nothing
+		return errors.New("its statement has ended, but the session holds its transaction open: read the list again and kill it there to end the session")
+	case !sent && state == "idle":
+		return errors.New("its statement has ended already")
+	case !sent:
 		return errors.New("cancel backend: no such process")
 	}
 	return nil
+}
+
+// signal calls fn, one of PostgreSQL's two functions that stop a backend, on process id if when holds for it. state is
+// the one the process was in, "" when there is none.
+func (s *session) signal(ctx context.Context, id, fn, when string) (state string, sent bool, err error) {
+	pid, err := strconv.Atoi(id)
+	if err != nil {
+		return "", false, fmt.Errorf("bad process id %q", id)
+	}
+	err = s.use(ctx, func(c *conn) error {
+		err := c.QueryRow(ctx, "SELECT coalesce(state, '')::text, CASE WHEN "+when+" THEN "+fn+"(pid) ELSE false END FROM pg_stat_activity WHERE pid = $1", pid).Scan(&state, &sent)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return state, sent, err
+}
+
+var _ db.SessionEnder = (*session)(nil)
+
+// EndSession ends a session that is idle in a transaction, which rolls the transaction back and frees its locks.
+func (s *session) EndSession(ctx context.Context, id string) error {
+	if s.c.ReadOnly {
+		return errReadOnly
+	}
+	if s.crdb {
+		return errors.New("the process list of CockroachDB has running statements only")
+	}
+	state, sent, err := s.signal(ctx, id, "pg_terminate_backend", "state LIKE '"+idleInTx+"%'")
+	switch {
+	case err != nil:
+		return fmt.Errorf("terminate backend: %w", err)
+	case !sent && state == "":
+		return errors.New("terminate backend: no such process")
+	case !sent:
+		return fmt.Errorf("the session is not idle in a transaction any more (%s), so it was not ended: read the list again", state)
+	}
+	for wait := time.Now().Add(3 * time.Second); time.Now().Before(wait); time.Sleep(50 * time.Millisecond) { // the signal is only on its way
+		state, _, err := s.signal(ctx, id, "pg_terminate_backend", "false")
+		if err != nil || state == "" {
+			return err
+		}
+	}
+	return errors.New("the server was told to end the session, but it is still there")
 }
 
 var _ db.ProcessLister = (*session)(nil)
