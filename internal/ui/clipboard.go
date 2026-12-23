@@ -5,6 +5,7 @@ package ui
 import (
 	"errors"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -38,6 +39,43 @@ func setClip(text string) tea.Cmd {
 		}
 		return tea.BatchMsg{tea.SetClipboard(text), func() tea.Msg { return clipMsg{via: "osc52"} }}
 	}
+}
+
+var (
+	readSystemClip = clip.Read   // tests put a clipboard of their own here
+	clipWait       = time.Second // how long the terminal gets before the user is told that it did not answer
+)
+
+// clipLateMsg comes when the terminal had its time to answer the n-th read of the clipboard.
+type clipLateMsg struct{ n int }
+
+var errClipEmpty = errors.New("nothing pasted: the clipboard is empty")
+
+// readClip asks for the clipboard; its text comes as a tea.ClipboardMsg. As in setClip the system tool comes first, but
+// not over SSH, where it would read the server's clipboard. Many terminals never answer the OSC 52 query, or ask the user
+// first: an answer after clipLateMsg still counts.
+func (a *App) readClip() tea.Cmd {
+	a.clipAsked++
+	n, read, wait := a.clipAsked, readSystemClip, clipWait
+	return func() tea.Msg {
+		if !clip.Available() {
+			if text, err := read(); err == nil {
+				return tea.ClipboardMsg{Content: text}
+			}
+		}
+		if !clip.TerminalMayCopy() {
+			return clipLateMsg{n}
+		}
+		return tea.BatchMsg{tea.ReadClipboard, tea.Tick(wait, func(time.Time) tea.Msg { return clipLateMsg{n} })}
+	}
+}
+
+// clipLate says that nothing came, and what works in every terminal.
+func (a *App) clipLate(m clipLateMsg) tea.Cmd {
+	if m.n != a.clipAsked || a.clipAnswered == m.n {
+		return nil
+	}
+	return a.fail(errors.New("the terminal did not hand over the clipboard: paste with its own key (Cmd+V or Ctrl+Shift+V)"))
 }
 
 // clipDone turns a failed copy into ✗ and marks a copy that only went to the terminal as such.
