@@ -762,8 +762,8 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 		return failed
 	}
-	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
-		ran+1, shown, err, ran, len(stmts), s.E.Label)
+	return db.StoppedAt(ran, fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
+		ran+1, shown, err, ran, len(stmts), s.E.Label))
 }
 
 // RowStillThere looks for the row stmts[i] should have changed, for a backend that runs the statements one by one.

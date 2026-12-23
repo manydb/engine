@@ -81,8 +81,8 @@ var engine = &sqlbase.Engine{
 		RenameTable: func(_ string, ref db.ObjRef, newName string) string {
 			return "EXEC sp_rename " + n(dotted(ref)) + ", " + n(newName)
 		},
-		DropIndex:    func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
-		ModifyColumn: modifyColumn,
+		DropIndex:     func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
+		ModifyColumns: modifyColumns,
 		Clone: func(src, dst string, withData bool) []string {
 			t := "SELECT * INTO " + dst + " FROM " + src
 			if !withData {
@@ -95,34 +95,57 @@ var engine = &sqlbase.Engine{
 			if strings.HasPrefix(c.Extra, "AS ") { // a computed column has no type, default or NULL clause of its own
 				return q(c.Name) + " " + c.Extra
 			}
+			props, rest := columnProps(c)
+			c.Type, c.Extra = c.Type+props, rest
 			return sqlbase.ColumnDef(q, c)
+		},
+		FixedExtra: func(extra string) string {
+			_, rest := columnProps(db.Column{Extra: extra})
+			return rest
 		},
 	},
 }
 
 func dotted(ref db.ObjRef) string { return dialect.QualifiedName(ref) }
 
-// modifyColumn: type and NULL change together in ALTER COLUMN; a default is a named constraint, dropped by a
-// lookup (its name is generated) and added again.
-func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
-	var out []string
-	od, nd := strings.TrimSpace(old.Default), strings.TrimSpace(new.Default)
-	col := q(new.Name)
-	if od != nd && od != "" {
-		out = append(out, "DECLARE @c sysname = (SELECT dc.name FROM sys.default_constraints dc JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id"+
-			" WHERE dc.parent_object_id = OBJECT_ID("+n(tbl)+") AND c.name = "+n(new.Name)+"); IF @c IS NOT NULL BEGIN DECLARE @s nvarchar(max) = N'ALTER TABLE "+strings.ReplaceAll(tbl, "'", "''")+" DROP CONSTRAINT ' + QUOTENAME(@c); EXEC(@s); END")
+var (
+	collateRe = regexp.MustCompile(`(?i)\bCOLLATE\s+\w+`)
+	sparseRe  = regexp.MustCompile(`(?i)\bSPARSE\b`)
+	maskedRe  = regexp.MustCompile(`(?i)\bMASKED\s+WITH\s*\(\s*FUNCTION\s*=\s*N?'(?:[^']|'')*'\s*\)`)
+	textType  = regexp.MustCompile(`(?i)^\s*n?(var)?(char|text)\b`)
+)
+
+// columnProps takes the properties that stand right behind a column's type (COLLATE, SPARSE, MASKED) out of Extra, in the
+// only order the server reads, and returns what else Extra holds (IDENTITY, a computed column's expression).
+func columnProps(c db.Column) (props, rest string) {
+	rest = c.Extra
+	if strings.HasPrefix(rest, "AS ") {
+		return "", rest
 	}
-	if !strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) || old.Nullable != new.Nullable {
-		null := " NOT NULL"
-		if new.Nullable {
-			null = " NULL"
+	for _, re := range []*regexp.Regexp{maskedRe, sparseRe, collateRe} { // the mask first: its text may hold the other words
+		p := re.FindString(rest)
+		rest = strings.Replace(rest, p, "", 1)
+		if p == "" || re.MatchString(c.Type) || re == collateRe && !textType.MatchString(c.Type) { // a column that stops being text has no collation to keep
+			continue
 		}
-		out = append(out, "ALTER TABLE "+tbl+" ALTER COLUMN "+col+" "+new.Type+null)
+		props = " " + p + props
 	}
-	if od != nd && nd != "" {
-		out = append(out, "ALTER TABLE "+tbl+" ADD DEFAULT "+nd+" FOR "+col)
+	return props, strings.Join(strings.Fields(rest), " ")
+}
+
+// alterColumn sets type and NULL together, "" when neither changes. ALTER COLUMN drops every property of the column that it
+// does not repeat (columnProps).
+func alterColumn(tbl string, old, new db.Column) string {
+	was, _ := columnProps(old)
+	props, _ := columnProps(new)
+	if strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) && old.Nullable == new.Nullable && was == props {
+		return ""
 	}
-	return out, nil
+	null := " NOT NULL"
+	if new.Nullable {
+		null = " NULL"
+	}
+	return "ALTER TABLE " + tbl + " ALTER COLUMN " + q(new.Name) + " " + new.Type + props + null
 }
 
 type dialer struct{ f db.DialFunc }

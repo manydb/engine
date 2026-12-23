@@ -163,15 +163,6 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	}
 }
 
-// unsortable are the column types an engine cannot put in ORDER BY.
-var unsortable = map[string][]string{
-	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
-	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
-	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry"},
-	"athena":   {"map", "array", "struct", "uniontype"},
-	"influxql": {"tag", "float", "integer", "unsigned", "boolean", "string"}, // only time
-}
-
 // order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
 // (or when rows can share the key) every column that can be sorted. Rows that then still tie are equal, unless
 // a column was left out.
@@ -190,7 +181,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 			fallthrough
 		case c.PK:
 			sort = append(sort, db.Sort{Column: c.Name})
-		case slices.Contains(unsortable[dialect], typ):
+		case slices.Contains(db.Unsortable[dialect], typ):
 			continue // shortcut: rows that differ only here come in any order
 		default:
 			rest = append(rest, db.Sort{Column: c.Name})
