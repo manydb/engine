@@ -885,6 +885,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 
 	var changes []db.Change
+	size := 0
 	flush := func() error {
 		if len(changes) == 0 {
 			return nil
@@ -895,7 +896,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 		stmts = upsert(stmts, o.OnConflict, dialect, pk, setCols)
 		n := len(changes)
-		changes = nil
+		changes, size = nil, 0
 		return step(stmts, n)
 	}
 	for {
@@ -910,10 +911,13 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		for i, v := range rec {
 			if target[i] != "" {
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: fit(cell(v, o), types[i], dialect, o)})
+				if s, ok := v.(string); ok && dialect == "partiql" {
+					size += len(target[i]) + len(s)
+				}
 			}
 		}
 		changes = append(changes, c)
-		if len(changes) == batch {
+		if len(changes) == batch || size >= maxBatchBytes {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -921,22 +925,25 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 }
 
+// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB.
+const maxBatchBytes = 3 << 20
+
 // importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name
 // unless the mapping gives another or skips it.
 func importDocs(r io.Reader, o Options, batch int, send func([]db.Change) error) error {
 	var changes []db.Change
-	row, kept := 0, 0
+	row, kept, size := 0, 0, 0
 	next := openDocs(r)
 	for {
 		keys, vals, err := next()
 		if err != nil && err != io.EOF {
 			return err
 		}
-		if len(changes) == batch || err == io.EOF && len(changes) > 0 {
+		if len(changes) == batch || size >= maxBatchBytes || err == io.EOF && len(changes) > 0 {
 			if serr := send(changes); serr != nil {
 				return serr
 			}
-			changes = nil
+			changes, size = nil, 0
 		}
 		if err == io.EOF {
 			switch {
@@ -962,6 +969,7 @@ func importDocs(r io.Reader, o Options, batch int, send func([]db.Change) error)
 			}
 			seen[k] = true
 			c.Set = append(c.Set, db.KeyVal{Col: k, Val: docCell(vals[i], o)})
+			size += len(k) + len(vals[i])
 		}
 		if len(keys) > 0 && len(c.Set) == 0 { // every field skipped: not an empty document in its place
 			continue
