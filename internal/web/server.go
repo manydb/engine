@@ -520,6 +520,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/plan/admin", s.api(s.withSession(holdsDatabase(s.planAdmin))))
 	m.HandleFunc("POST "+sp+"/plan/undo", s.api(s.withSession(holdsDatabase(s.planUndo))))
 	m.HandleFunc("POST "+sp+"/apply", s.api(s.withSession(holdsDatabase(s.apply))))
+	m.HandleFunc("POST "+sp+"/apply/cancel", s.api(s.withSession(s.applyCancel))) // without holdsDatabase: it must not wait for what it stops
 	m.HandleFunc("POST "+sp+"/export", s.api(s.withSession(holdsDatabase(s.export))))
 	m.HandleFunc("POST "+sp+"/import/preview", s.api(s.withSession(s.importPreview)))
 	m.HandleFunc("POST "+sp+"/import", s.api(s.withSession(holdsDatabase(s.importStart))))
