@@ -225,7 +225,7 @@ func (ss *session) exportName(pattern, table, ext string) string {
 	if pattern == "" {
 		pattern = "{table}-{date}"
 	}
-	name := export.Filename(pattern, map[string]string{"connection": ss.conn.Name, "database": ss.o.Sess.CurrentDatabase(), "table": table, "tag": ss.conn.Tag})
+	name := export.Filename(pattern, map[string]string{"connection": ss.name(), "database": ss.o.Sess.CurrentDatabase(), "table": table, "tag": ss.conn.Tag})
 	if strings.HasSuffix(strings.ToLower(name), "."+strings.ToLower(ext)) {
 		return name
 	}

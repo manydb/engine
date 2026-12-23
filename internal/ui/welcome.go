@@ -453,7 +453,7 @@ func (w *welcome) duplicate() tea.Cmd {
 		w.a.d.Conns = old
 		return w.a.fail(err)
 	}
-	return w.a.did("duplicated %s", r.conn.Name)
+	return tea.Batch(w.a.did("duplicated %s", r.conn.Name), w.a.listChanged(old, append(slices.Clone(old), c)))
 }
 
 func (w *welcome) remove() tea.Cmd {

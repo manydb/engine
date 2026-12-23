@@ -94,7 +94,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if dbn == "" {
 			dbn = ss.o.Sess.CurrentDatabase()
 		}
-		req.File = export.Filename(req.Filename, map[string]string{"connection": ss.conn.Name, "database": dbn, "table": dbn, "tag": ss.conn.Tag})
+		req.File = export.Filename(req.Filename, map[string]string{"connection": ss.name(), "database": dbn, "table": dbn, "tag": ss.conn.Tag})
 		if !strings.Contains(req.File, ".") { // shortcut: a pattern without an extension gets .sql(.gz), whatever the format
 			req.File += ".sql"
 			if req.Gzip {
@@ -192,7 +192,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		} else {
 			mem[pre+"file"] = filepath.Base(req.File)
 		}
-		st.SetBackupOptions(ss.conn.Name, mem)
+		st.SetBackupOptions(ss.name(), mem)
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err
@@ -270,7 +270,7 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 	}
 	if st := s.o.State; st != nil {
 		pre := map[bool]string{false: "backup.", true: "restore."}[restore]
-		st.SetBackupOptions(ss.conn.Name, map[string]string{pre + "location": strings.TrimSpace(req.File)})
+		st.SetBackupOptions(ss.name(), map[string]string{pre + "location": strings.TrimSpace(req.File)})
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err
