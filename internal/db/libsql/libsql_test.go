@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -452,7 +453,11 @@ func TestBootstrap(t *testing.T) {
 // The batch and its COMMIT are one request: without a whole answer nobody knows what became of it.
 func TestCommitUnanswered(t *testing.T) {
 	s := newServer(t, token, "CREATE TABLE t (id INTEGER PRIMARY KEY, p INTEGER REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)", "PRAGMA foreign_keys = ON")
-	sess := open(t, s, nil)
+	var now atomic.Value // what answers: a running server's own handler must not be changed
+	now.Store(http.HandlerFunc(s.Config.Handler.ServeHTTP))
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { now.Load().(http.HandlerFunc)(w, r) }))
+	defer front.Close()
+	sess := open(t, &server{Server: front, token: token}, nil)
 	stmts := []db.Statement{{Text: "INSERT INTO t VALUES (1, NULL)"}, {Text: "INSERT INTO t VALUES (2, 99)"}}
 	if err := sess.Apply(ctx, stmts); err == nil || db.OutcomeUnknown(err) {
 		t.Errorf("a deferred constraint is an answer: %v", err)
@@ -464,12 +469,12 @@ func TestCommitUnanswered(t *testing.T) {
 			w.Write([]byte(`{"results":[{"type":"ok","response":{"result":{}}}]}`))
 		},
 	} {
-		s.Config.Handler = h
+		now.Store(h)
 		if err := sess.Apply(ctx, stmts[:1]); !db.OutcomeUnknown(err) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	s.Close()
+	front.Close()
 	sess.Apply(ctx, stmts[:1]) // finds out that the open connection is closed
 	if err := sess.Apply(ctx, stmts[:1]); err == nil || db.OutcomeUnknown(err) {
 		t.Errorf("nothing was sent: %v", err)
