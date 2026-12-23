@@ -407,7 +407,10 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 		return nil, bad("name is required")
 	}
 	switch what := r.PathValue("what"); what {
-	case "columns":
+	case "columns": // opening or reloading a table: another client may have changed it, so the server is asked again
+		ss.mu.Lock()
+		delete(ss.colCache, ref)
+		ss.mu.Unlock()
 		return ss.columns(ctx, ref)
 	case "indexes":
 		return sess.Indexes(ctx, ref)
