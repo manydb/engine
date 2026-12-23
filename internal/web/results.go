@@ -63,7 +63,7 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt
 	if len(pk) == 0 {
 		return
 	}
-	*out = toJSON(res, cols)
+	*out = toJSON(res, sess.Caps().Dialect, cols)
 	out.Editable = true
 	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt, tab: tab})
 	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk}

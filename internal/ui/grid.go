@@ -31,6 +31,7 @@ type gridCol struct {
 	Type   string
 	PK     bool
 	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Filled bool // the server gives a new row its value (db.ServerFills)
 	Width  int
 }
 
@@ -446,6 +447,8 @@ func (g *Grid) selectedRows() []int {
 	return out
 }
 
+// DuplicateRows adds a copy of the selected rows. What the server fills by itself is left to it; any other key is copied,
+// so a commit fails until the user has changed it.
 func (g *Grid) DuplicateRows() bool {
 	if !g.Editable || len(g.Rows) == 0 {
 		return false
@@ -457,6 +460,10 @@ func (g *Grid) DuplicateRows() bool {
 		src := g.Rows[i]
 		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew}
 		for c := range d.Cur {
+			if g.Cols[c].Filled {
+				d.Cur[c] = db.Default
+				continue
+			}
 			d.Dirty[c] = true
 		}
 		dup = append(dup, d)
