@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -52,9 +53,12 @@ func holdsDatabase(h sessHandler) sessHandler {
 		if err := ss.onDatabase(r); err != nil { // again: a switch may have ended while this waited
 			return nil, err
 		}
-		return h(ss, r)
+		return h(ss, r.WithContext(context.WithValue(r.Context(), holdsKey{}, true)))
 	}
 }
+
+// holdsKey marks a request that holds dbMu for reading, for typedUse: not every route that runs SQL does.
+type holdsKey struct{}
 
 // lockDatabase waits for the writes in flight and keeps new ones out until unlock.
 func (ss *session) lockDatabase() (unlock func(), err error) {
@@ -67,9 +71,9 @@ func (ss *session) lockDatabase() (unlock func(), err error) {
 }
 
 // typedUse runs a USE that came as SQL. It waits like a switch made in the app, so a script or a job of another tab does
-// not go on in the new database. The request that carries it holds the lock for reading: it lets go for that long.
+// not go on in the new database. A request that holds the lock for reading lets go for that long.
 func (ss *session) typedUse(r *http.Request, use func()) error {
-	held := len(r.Header.Values(onDatabaseHeader)) > 0
+	held := r.Context().Value(holdsKey{}) != nil
 	if held {
 		ss.dbMu.RUnlock()
 		defer ss.dbMu.RLock()

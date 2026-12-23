@@ -202,3 +202,30 @@ func TestPinnedTabNamesItsOwnDatabase(t *testing.T) {
 		t.Fatalf("an unpinned tab: %d %v", code, r)
 	}
 }
+
+type movingMongo struct{ *moving }
+
+func (m movingMongo) Caps() db.Capabilities {
+	return db.Capabilities{Dialect: "mongo", Editor: "mongo"}
+}
+
+// POST .../exec/page does not hold the database lock, and to MongoDB a "use" is a read: letting go of a lock that is not held
+// would end the whole server.
+func TestTypedUseFromARouteWithoutTheLock(t *testing.T) {
+	e := newEnv(t, "silent")
+	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) {
+		return &ui.Opened{Sess: movingMongo{&moving{fakeSess: e.fake, name: "app"}}}, nil
+	}
+	id := e.ok("POST", "/api/sessions", map[string]any{"Name": "c1"})["id"].(string)
+	if got := e.on("/api/sessions/"+id+"/exec/page", `{"Text":"USE other","Limit":10}`, "app", ""); got != 200 {
+		t.Fatalf("exec/page: %d", got)
+	}
+	if on := e.s.sessions[id].o.Sess.CurrentDatabase(); on != "other" {
+		t.Fatalf("on %s", on)
+	}
+	if unlock, err := e.s.sessions[id].lockDatabase(); err != nil { // left as it was found
+		t.Fatal(err)
+	} else {
+		unlock()
+	}
+}
