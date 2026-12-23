@@ -116,6 +116,7 @@ func (s script) Close() error {
 	s.parent.colMu.Lock()
 	s.parent.cols = map[string][]string{} // the dump may have changed the tables
 	s.parent.colMu.Unlock()
+	s.parent.forgetAllDefinitions()
 	return nil
 }
 
@@ -148,6 +149,7 @@ func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, 
 	res, err := s.c.fetch(ctx, s.p, sql, nil, limit)
 	s.escapes.Store(s.c.backslashEscapes())
 	s.inTx.Store(s.c.PgConn().TxStatus() != 'I')
+	s.forgetDefinitions(stmt)
 	if err != nil {
 		return nil, db.StatementError("postgres", stmt, withPosition(err, sql, stmt), answered)
 	}
@@ -200,6 +202,7 @@ func (s *pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 		return err
 	}
 	db.YieldCursors(db.CursorServer(s.session.c))
+	defer s.forgetAllDefinitions()
 	s.session.colMu.Lock()
 	s.session.cols = map[string][]string{} // structure may change
 	s.session.colMu.Unlock()

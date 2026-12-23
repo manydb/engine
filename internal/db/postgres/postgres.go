@@ -60,7 +60,7 @@ func (d driver) Name() string {
 }
 
 func (d driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (db.Session, error) {
-	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, counts: d.Name() == config.Postgres || d.name == config.Cockroach, cursors: d.Name() == config.Postgres, stops: d.Name() == config.Postgres}
+	s := &session{c: c, dial: dial, cols: map[string][]string{}, caps: caps, reset: resetSQL(d.name), crdb: d.name == config.Cockroach, counts: d.Name() == config.Postgres || d.name == config.Cockroach, cursors: d.Name() == config.Postgres, stops: d.Name() == config.Postgres, reads: readsDefinitions(d.Name())}
 	if d.adjust != nil {
 		d.adjust(&s.caps)
 	}
@@ -148,6 +148,7 @@ type session struct {
 	cursors bool   // cut results may stay open (cursor.go)
 	stops   bool   // a cut result is stopped from another connection, which keeps its own (pool.stop)
 	counts  bool   // "UPDATE 0" can be believed and pg_trigger asked (see applyStmt)
+	reads   bool   // see Definitions
 	crdb    bool   // CockroachDB: its own version string, catalog gaps and query list (cockroach.go)
 
 	escapes atomic.Bool // see backslashEscapes
@@ -161,6 +162,9 @@ type session struct {
 
 	colMu sync.Mutex
 	cols  map[string][]string // "schema.table" -> column names, for Any-column filters
+
+	defs   map[string]definitions // see Definitions; under colMu
+	defGen int
 }
 
 // connect builds a pool for database and proves it works.
@@ -312,6 +316,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	s.colMu.Lock()
 	s.cols = map[string][]string{}
 	s.colMu.Unlock()
+	s.forgetAllDefinitions()
 	db.CloseCursors(old)
 	old.close()
 	return nil

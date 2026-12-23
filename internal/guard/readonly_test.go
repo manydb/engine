@@ -1,8 +1,10 @@
 package guard
 
 import (
+	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"manydb/internal/config"
@@ -152,6 +154,72 @@ func TestReadOnlyRefusesWhatTheServerDoesNotStop(t *testing.T) {
 		t.Fatalf("sent %v %v", st.execs, st.applied)
 	}
 	if _, err := open(false).Exec(ctx, write, 0); err != nil {
+		t.Errorf("a connection that is not read_only: %v", err)
+	}
+}
+
+// catalogStub is a server whose view "v" and function "fn" call dblink, and whose object "broken" cannot be read.
+type catalogStub struct{ pinStub }
+
+func (c catalogStub) Definitions(_ context.Context, n db.Names) (defs []*db.Definition, ok bool, err error) {
+	bad := db.NewDefinition("postgres", "1", "view public.v", "SELECT dblink_exec('x', 'DELETE FROM t')", db.LangQuery)
+	if slices.Contains(n.Relations, "v") || slices.Contains(n.Functions, "fn") {
+		defs = append(defs, bad)
+	}
+	if slices.Contains(n.Relations, "broken") {
+		defs = append(defs, &db.Definition{ID: "2", Object: "view public.broken", Unreadable: "permission denied"})
+	}
+	return defs, true, nil
+}
+
+// The same one step away: inside a view or a function, however the view is read.
+func TestReadOnlyRefusesWhatAViewDoes(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "postgres"}}
+	path := filepath.Join(t.TempDir(), "audit.log")
+	open := func(ro bool) db.Session {
+		s, err := Wrap(catalogStub{pinStub{st}}, config.Connection{Name: "c", Driver: config.Postgres, ReadOnly: ro}, Options{Audit: Open(path), UI: "tui"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open(true)
+	raw := func(cond string) db.RowQuery {
+		return db.RowQuery{ObjRef: db.ObjRef{Name: "t"}, Filters: db.FilterSet{Filters: []db.Filter{{Column: db.RawColumn, Value: cond, Enabled: true}}}}
+	}
+	refused := func(what string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	for _, q := range []string{"SELECT * FROM v", "SELECT fn()", "SELECT * FROM broken"} {
+		_, err := s.Exec(ctx, q, 0)
+		refused(q, err)
+		_, _, err = db.ExecCursor(ctx, s, q, 0)
+		refused("cursor "+q, err)
+		refused("apply "+q, s.Apply(ctx, []db.Statement{{Text: q}}))
+	}
+	for _, q := range []db.RowQuery{{ObjRef: db.ObjRef{Schema: "public", Name: "v"}}, raw("fn() = 'x'"), raw("a = 1 OR id IN (SELECT id FROM v)")} {
+		_, err := s.Rows(ctx, q)
+		refused("rows", err)
+		_, err = s.Count(ctx, q, false)
+		refused("count", err)
+		refused("stream", db.StreamRows(ctx, s, q, func(*db.Result) error { return nil })) // the rows of a table tab can come this way too
+	}
+	if len(st.execs) != 0 || len(st.applied) != 0 {
+		t.Fatalf("sent %v %v", st.execs, st.applied)
+	}
+	if es, err := Read(path, "", 0); err != nil || len(es) != 18 || es[0].OK {
+		t.Errorf("refusals are logged as failed: %d %v", len(es), err)
+	}
+	if _, err := s.Exec(ctx, "SELECT * FROM t", 0); err != nil {
+		t.Errorf("a harmless read: %v", err)
+	}
+	if _, err := s.Rows(ctx, raw("a = 1")); err != nil {
+		t.Errorf("a harmless browse: %v", err)
+	}
+	if _, err := open(false).Exec(ctx, "SELECT * FROM v", 0); err != nil {
 		t.Errorf("a connection that is not read_only: %v", err)
 	}
 }
