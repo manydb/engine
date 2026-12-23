@@ -48,7 +48,12 @@ func SideEffect(dialect, stmt string) string {
 	if uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	return sideEffectIn(dialect, stripLiterals(dialect, stmt))
+	for _, l := range readings(dialect, stmt) {
+		if fn := sideEffectIn(dialect, stripLiterals(l, stmt)); fn != "" {
+			return fn
+		}
+	}
+	return ""
 }
 
 // sideEffectIn is SideEffect on a text that has no comments and literals any more.
@@ -81,7 +86,7 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 	var b strings.Builder
 	dialect, lex := cutLexer(dialect)
 	my := dialect == "mysql" || dialect == "mariadb"
-	r := rulesFor(dialect)
+	r := rulesIn(dialect, lex)
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
@@ -121,7 +126,7 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 			i = tripleEnd(sql, i)
 			b.WriteString("''")
 		case r.pg && c == '\'':
-			esc := escapes(lex, c, pgEscapes(sql, i))
+			esc := escapes(lex, c, pgEscapesIn(lex, sql, i))
 			end := pgString(sql, i, esc)
 			b.WriteString(lit(pgStringValue(sql, i, end, esc)))
 			i = end
@@ -231,7 +236,12 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	return escapesIn(dialect, stripLiterals(lexer, stmt))
+	for _, l := range readings(lexer, stmt) {
+		if fn := escapesIn(dialect, stripLiterals(l, stmt)); fn != "" {
+			return fn
+		}
+	}
+	return ""
 }
 
 func escapesIn(dialect, c string) string {

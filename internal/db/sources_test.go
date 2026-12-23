@@ -77,3 +77,31 @@ func TestResultSourcesReadStringsLikeTheServer(t *testing.T) {
 		}
 	}
 }
+
+// A block or a T-SQL batch has several select lists, and a result may come from each of them (#387).
+func TestResultSourcesInBatches(t *testing.T) {
+	for _, c := range []struct {
+		dialect, stmt string
+		names         []string
+	}{
+		{"mssql", "DECLARE @n int = 1; SELECT email AS e FROM users WHERE id = @n", []string{"e"}},
+		{"mssql", "DECLARE @n int = 1 SELECT UPPER(email) FROM users WHERE id = @n SELECT 1, 2", []string{""}},
+		{"mssql", "IF 1 = 1 SELECT email AS e FROM users ELSE SELECT 1 AS e", []string{"e"}},
+		{"mssql", "BEGIN SELECT 1 AS a; SELECT CASE WHEN 1 = 1 THEN email END AS e, id AS x FROM users END", []string{"e", "x"}},
+		{"mssql", "SELECT 1 AS a, 2 AS b SELECT email AS e FROM users", []string{"e"}},
+		{"mssql", "SELECT 1 AS a WITH c AS (SELECT email AS m FROM users) SELECT m AS e FROM c", []string{"e"}},
+		{"mssql", "DECLARE @n int; SELECT 1 AS e UNION ALL SELECT email FROM users WITH (NOLOCK)", []string{"e"}},
+		{"mssql", "BEGIN TRY SELECT [email] AS [e] FROM users END TRY BEGIN CATCH SELECT 1 END CATCH", []string{"e"}},
+		{"mssql", "DECLARE @n int; SELECT e FROM (SELECT email AS e FROM users) x", []string{"e"}},
+		{"mysql", "IF 1 THEN SELECT email AS e FROM users; END IF", []string{"e"}},
+		{"mysql", "BEGIN NOT ATOMIC SELECT 1; SELECT IF(1, email, 2) AS e FROM users; END", []string{"e"}},
+	} {
+		got := ResultSources(c.dialect, c.stmt, c.names)
+		if !slices.Contains(got[0], "email") {
+			t.Errorf("%s: the first column does not lead to email: %q", c.stmt, got)
+		}
+		if len(got) > 1 && slices.Contains(got[1], "email") {
+			t.Errorf("%s: %q", c.stmt, got)
+		}
+	}
+}
