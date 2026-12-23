@@ -569,7 +569,7 @@ func TestInlineAndFirstWord(t *testing.T) {
 	if got, err := Inline("a = @p1 AND b = @p2 AND c = '@p1' AND mail = 'x@p.io'", []any{"v", int64(3)}, at, lit); err != nil || got != "a = 'v' AND b = 3 AND c = '@p1' AND mail = 'x@p.io'" {
 		t.Errorf("numbered placeholders: %q %v", got, err)
 	}
-	for in, want := range map[string]string{"select 1": "SELECT", "  (((SELECT 1)))": "SELECT", "-- c\n/* d */ with x as": "WITH", "-- only a comment": "", "/* open": "", "": "", "123": "", "pragma_x": "PRAGMA_X", "\n\tExplain analyze": "EXPLAIN"} {
+	for in, want := range map[string]string{"select 1": "SELECT", "  (((SELECT 1)))": "SELECT", "-- c\n/* d */ with x as": "WITH", "-- only a comment": "", "/* open": "", "/*/ DROP */ SELECT 1": "SELECT", "": "", "123": "", "pragma_x": "PRAGMA_X", "\n\tExplain analyze": "EXPLAIN"} {
 		if got := FirstWord(in); got != want {
 			t.Errorf("FirstWord(%q) = %q, want %q", in, got, want)
 		}
