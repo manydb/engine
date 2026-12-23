@@ -105,9 +105,7 @@ func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
-			for i < n && text[i] != '\n' && !(r.cr && text[i] == '\r') {
-				i++
-			}
+			i = lineEnd(text, i, r)
 		case c == '/' && i+1 < n && text[i+1] == '*':
 			depth := 1 // PostgreSQL nests block comments; MySQL and ClickHouse do not
 			i += 2

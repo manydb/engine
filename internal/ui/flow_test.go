@@ -1572,9 +1572,6 @@ func TestReviewCloseCancelsEveryLoadAndDDLBatchesAreNotCalledAtomic(t *testing.T
 	if called != 3 {
 		t.Fatalf("Close cancelled %d of 3 loads", called)
 	}
-	if hasDDL([]db.Statement{{Text: `UPDATE "t" SET a = 1`}}) || !hasDDL([]db.Statement{{Text: "update t set a=1"}, {Text: "ALTER TABLE t ADD b int"}}) || !hasDDL([]db.Statement{{Text: "CREATE INDEX CONCURRENTLY i ON t(a)"}}) {
-		t.Error("hasDDL")
-	}
 }
 
 func TestWheelScrollsThreeRows(t *testing.T) {

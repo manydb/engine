@@ -99,6 +99,23 @@ func candidates(s, typ string) bson.A {
 	return bson.A{loose(s, typ)}
 }
 
+// bounds are the values that BETWEEN compares with: what >= and <= compare with, or both texts when only one of them reads
+// as a number or a date.
+func bounds(lo, hi, typ string) (any, any) {
+	kind := func(v any) string {
+		switch v.(type) {
+		case int32, int64, float64, bson.Decimal128:
+			return "number"
+		}
+		return fmt.Sprintf("%T", v)
+	}
+	a, b := candidates(lo, typ)[0], candidates(hi, typ)[0]
+	if kind(a) != kind(b) {
+		return lo, hi
+	}
+	return a, b
+}
+
 // oddName: a query reads "a.b" as a path and "$d" as an operator, so a field with such a name needs an expression.
 func oddName(col string) bool { return strings.Contains(col, ".") || strings.HasPrefix(col, "$") }
 
@@ -147,7 +164,7 @@ func oddCondition(col string, f db.Filter, typ string) (_ bson.D, ok bool, _ err
 		if err != nil {
 			return nil, true, err
 		}
-		d := between(loose(lo, typ), loose(hi, typ))
+		d := between(bounds(lo, hi, typ))
 		if f.Op == "BETWEEN" {
 			return d, true, nil
 		}
@@ -236,7 +253,8 @@ func condition(col string, f db.Filter, typ string) (bson.D, error) {
 		if err != nil {
 			return nil, err
 		}
-		rng := bson.D{{Key: "$gte", Value: loose(lo, typ)}, {Key: "$lte", Value: loose(hi, typ)}}
+		from, to := bounds(lo, hi, typ)
+		rng := bson.D{{Key: "$gte", Value: from}, {Key: "$lte", Value: to}}
 		if f.Op == "BETWEEN" {
 			return one(rng), nil
 		}

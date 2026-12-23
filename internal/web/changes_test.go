@@ -71,3 +71,43 @@ func TestInsertsBringTheDocumentTheyCopy(t *testing.T) {
 		t.Error("a document too few was accepted")
 	}
 }
+
+// SQLite stores what it is given whatever the column says, and the text of a cell does not show it.
+func TestACopiedRowKeepsTheStoredValues(t *testing.T) {
+	c := &cached{ref: db.ObjRef{Name: "t"}, res: &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "v"}, {Name: "t", Type: "TEXT"}},
+		Rows: [][]any{{int64(1), []byte{1, 0xff}, []byte{2, 0xff}}, {int64(5), int64(42), 1.5}, {int64(6), "42", nil}}}}
+	plan := func(body string) []db.KeyVal {
+		t.Helper()
+		var req editReq
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		ch, err := buildChanges(c, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch[0].Set
+	}
+	for _, x := range []struct {
+		body string
+		v, t any
+	}{
+		{`{"inserts":[{"v":"\\x01ff","t":"\\x02ff"}],"from":[0]}`, []byte{1, 0xff}, []byte{2, 0xff}},
+		{`{"inserts":[{"v":"42","t":"1.5"}],"from":[1]}`, int64(42), 1.5},
+		{`{"inserts":[{"v":"43","t":"\\x02"}],"from":[1]}`, int64(43), `\x02`}, // edited after it was copied
+		{`{"inserts":[{"v":"\\x02","t":"\\x03"}],"from":[0]}`, []byte{2}, []byte{3}},
+		{`{"inserts":[{"v":"42","t":"NULL"}],"from":[2]}`, "42", "NULL"}, // a text that looks like a number, and a typed NULL
+		{`{"inserts":[{"v":"42","t":{"$":"null"}}],"from":[1]}`, int64(42), db.Null},
+		{`{"inserts":[{"v":"42","t":"1.5"}],"from":[-1]}`, "42", "1.5"},
+		{`{"inserts":[{"v":"42","t":"1.5"}]}`, "42", "1.5"}, // a browser that does not say it
+	} {
+		if s := plan(x.body); !reflect.DeepEqual(s[0].Val, x.v) || !reflect.DeepEqual(s[1].Val, x.t) {
+			t.Errorf("%s: %#v", x.body, s)
+		}
+	}
+	for _, bad := range []editReq{{Inserts: []map[string]Val{{"v": {"1"}}}, From: []int{3}}, {Inserts: []map[string]Val{{"v": {"1"}}}, From: []int{0, 1}}} {
+		if _, err := buildChanges(c, bad); err == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+}

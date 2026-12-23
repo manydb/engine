@@ -457,7 +457,7 @@ func (w *Workspace) executeOn(sess db.Session, stale func() string, changes []db
 		}
 		w.applying = true
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
-		id, atomic := w.id, w.caps.Transactions && !hasDDL(stmts) && !(sess != w.sess && w.caps.Dialect == "mysql")
+		id, atomic := w.id, w.caps.Transactions && !(sess != w.sess && w.caps.Dialect == "mysql")
 		if !w.a.d.Cfg.General.LogOriginalValues {
 			changes = nil
 		}
@@ -471,28 +471,9 @@ func (w *Workspace) executeOn(sess db.Session, stale func() string, changes []db
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic, original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		}
 	})
-}
-
-// hasDDL: schema statements commit implicitly on MySQL and some run outside a transaction on
-// PostgreSQL (CREATE DATABASE, CONCURRENTLY), so a failed batch with them may be partly applied.
-func hasDDL(stmts []db.Statement) bool {
-	for _, s := range stmts {
-		f := strings.Fields(strings.ToUpper(s.Text))
-		if len(f) == 0 {
-			continue
-		}
-		switch f[0] {
-		case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "VACUUM", "REFRESH", "CLUSTER":
-			return true
-		}
-		if strings.Contains(strings.ToUpper(s.Text), "CONCURRENTLY") {
-			return true
-		}
-	}
-	return false
 }
 
 type applyDoneMsg struct {
@@ -500,7 +481,7 @@ type applyDoneMsg struct {
 	err      error
 	dur      time.Duration
 	then     func(err error) tea.Cmd
-	atomic   bool   // the driver ran the batch in one transaction
+	atomic   bool   // when it failed, nothing of the batch is saved
 	original string // the changed rows as they were (commitlog)
 }
 
@@ -702,7 +683,8 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 	if w.applying || w.switching {
 		return nil
 	}
-	if d, ok := w.tab().(detailer); ok && w.focusDetail && w.showDetail {
+	_, isClip := msg.(tea.ClipboardMsg) // the paste keys work from the row detail pane too
+	if d, ok := w.tab().(detailer); ok && w.focusDetail && w.showDetail && !isClip {
 		if k, ok := msg.(tea.KeyPressMsg); ok {
 			if k.Keystroke() == "esc" {
 				w.focusDetail = false
