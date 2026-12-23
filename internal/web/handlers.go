@@ -621,7 +621,8 @@ type execItem struct {
 	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
-	halt bool // the statement that failed decides where the ones after it look for their tables
+	more []execItem // the results after the first one of a statement that answers with several
+	halt bool       // the statement that failed decides where the ones after it look for their tables
 }
 
 // after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
@@ -832,6 +833,14 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), item.Stmt, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
+	for i, m := range res.More {
+		next := execItem{Stmt: item.Stmt, resultJSON: toJSON(m, "", nil)}
+		next.DurationMs = item.DurationMs
+		if st.Label != "" {
+			next.Label = fmt.Sprintf("%s (%d)", st.Label, i+2)
+		}
+		item.more = append(item.more, next)
+	}
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
@@ -858,7 +867,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		for i, st := range stmts {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 			stop := item.after(ss, run, i, len(stmts))
-			out, ran = append(out, item), append(ran, st.Text)
+			out, ran = append(append(out, item), item.more...), append(ran, st.Text)
 			if stop {
 				break
 			}
