@@ -68,6 +68,7 @@ type editReq struct {
 	DeleteKeys []map[string]string `json:"deleteKeys,omitempty"` // optional, parallel to Deletes
 	Inserts    []map[string]Val    `json:"inserts"`
 	Like       []string            `json:"like,omitempty"` // optional, parallel to Inserts: the document a new row is a copy of (db.Change.Like)
+	From       []int               `json:"from,omitempty"` // optional, parallel to Inserts: the row of the result a new row is a copy of, below 0 = none
 }
 
 // buildChanges is the server-side twin of ui.Grid.Changes: keys come from the cached original
@@ -127,7 +128,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 	for _, col := range c.cols {
 		types[col.Name] = col.Type
 	}
-	set := func(m map[string]Val, orig []any) ([]db.KeyVal, error) { // orig: the row as loaded, nil for a new one
+	set := func(m map[string]Val, orig []any, copied bool) ([]db.KeyVal, error) { // orig: the row as loaded, for a new one the row it is a copy of, or nil
 		for n := range m {
 			if _, ok := idx[n]; !ok {
 				return nil, bad("unknown column %q", n)
@@ -139,6 +140,10 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 				var old any
 				if orig != nil {
 					old = orig[i]
+				}
+				if s, isText := v.V.(string); copied && isText && !db.IsNull(old) && s == db.FormatValue(old) { // as it was copied: the text does not say what is stored
+					out = append(out, db.KeyVal{Col: col.Name, Val: old})
+					continue
 				}
 				val, err := db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]))
 				if err != nil {
@@ -182,7 +187,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		s, err := set(u.Set, c.res.Rows[*u.Row])
+		s, err := set(u.Set, c.res.Rows[*u.Row], false)
 		if err != nil {
 			return nil, err
 		}
@@ -194,8 +199,18 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 	if req.Like != nil && len(req.Like) != len(req.Inserts) {
 		return nil, bad("like must match inserts")
 	}
+	if req.From != nil && len(req.From) != len(req.Inserts) {
+		return nil, bad("from must match inserts")
+	}
 	for i, ins := range req.Inserts {
-		s, err := set(ins, nil)
+		var src []any
+		if req.From != nil && req.From[i] >= 0 {
+			if req.From[i] >= len(c.res.Rows) {
+				return nil, bad("row %d out of range", req.From[i])
+			}
+			src = c.res.Rows[req.From[i]]
+		}
+		s, err := set(ins, src, src != nil)
 		if err != nil {
 			return nil, err
 		}
