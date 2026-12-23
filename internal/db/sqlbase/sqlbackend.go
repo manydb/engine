@@ -58,7 +58,9 @@ type SQLOptions struct {
 	// LateCancel: the server commits a write by itself and may have done so when a cancel arrives, but answers the same
 	// either way, so the error of a cancelled write says that it may be saved.
 	LateCancel bool
-	Dialect    string // the db.Dialect name, to tell reads from writes
+	// Send is the text the server gets for a statement of the user (SQL Server's MERGE needs its ;). Nil = as it is.
+	Send    func(stmt string) string
+	Dialect string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -290,7 +292,15 @@ func (b *SQLBackend) args(in []any) []any {
 	return out
 }
 
+func (b *SQLBackend) sent(text string) string {
+	if b.Opts.Send == nil {
+		return text
+	}
+	return b.Opts.Send(text)
+}
+
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
+	text = b.sent(text)
 	var q Queryer = b.DB
 	if b.pinned {
 		if err := b.lock(ctx); err != nil {
@@ -429,7 +439,7 @@ func (b *SQLBackend) inOwnTx(ctx context.Context, text string, args ...any) (sql
 
 // runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
 func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement, i int) error {
-	r, err := q.ExecContext(ctx, stmts[i].Text, b.args(stmts[i].Args)...)
+	r, err := q.ExecContext(ctx, b.sent(stmts[i].Text), b.args(stmts[i].Args)...)
 	if err != nil || b.Opts.CountsRows == nil {
 		return err
 	}
