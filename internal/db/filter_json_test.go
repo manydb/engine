@@ -88,3 +88,12 @@ func TestMySQLNumberFilters(t *testing.T) {
 		}
 	}
 }
+
+// PostgreSQL has no order for json: BuildSelect sorts such a column by its text, and every other one as it is.
+func TestSortByText(t *testing.T) {
+	d := PG.WithColumns([]Column{{Name: "j", Type: "json"}, {Name: "a", Type: "json[]"}, {Name: "b", Type: "jsonb"}, {Name: "n", Type: "integer"}})
+	got, _, err := BuildSelect(d, RowQuery{ObjRef: ObjRef{Name: "t"}, Sort: []Sort{{Column: "j", Desc: true}, {Column: "a"}, {Column: "b"}, {Column: "n", Desc: true}}, Key: []string{"id"}, Limit: 5}, nil)
+	if want := `SELECT * FROM "t" ORDER BY CAST("j" AS TEXT) DESC, CAST("a" AS TEXT), "b", "n" DESC, "id" DESC LIMIT 5`; err != nil || got != want {
+		t.Errorf("%s %v, want %s", got, err, want)
+	}
+}

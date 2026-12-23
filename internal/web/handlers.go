@@ -1131,7 +1131,8 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
 	start = time.Now()
 	if err := sess.Apply(actx, stmts); err != nil {
-		partial, unknown := !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
+		saved := db.SavedChanges(stmts, err)
+		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
@@ -1150,6 +1151,15 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 			restore()
 		}
 		extra := map[string]any{"partial": partial, "unknown": unknown}
+		if saved != nil { // the browser takes their marks off: sent again they would be stored twice
+			var at []int
+			for i, ok := range saved {
+				if ok {
+					at = append(at, i)
+				}
+			}
+			extra["saved"], extra["changes"] = at, len(saved) // places in the order of the request: deletes, updates, inserts
+		}
 		if sess != ss.o.Sess { // the error may have ended the tab's transaction: the browser has to know
 			extra["pinned"], extra["inTx"] = ss.afterRun(p.tab, false, nil)
 		}

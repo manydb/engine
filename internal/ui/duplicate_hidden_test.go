@@ -41,7 +41,15 @@ func TestDuplicateKeepsHiddenColumns(t *testing.T) {
 	if got := inserts(); len(got) != 3 || !reflect.DeepEqual(got[1], want[0]) {
 		t.Errorf("a copy of a copy: %+v", got)
 	}
-	h.prefix("z")
+	kept := tt.grid.pendingRows() // over a reload, as after a commit that saved a part
+	h.pump(tt.load())
+	tt.grid.putBack(kept)
+	if got := inserts(); len(got) != 3 || !reflect.DeepEqual(got[0], want[0]) || !reflect.DeepEqual(got[2], want[1]) {
+		t.Errorf("after a reload: %+v", got)
+	}
+	tt.grid.DiscardPending()
+	h.press("g", "shift+down")
+	h.prefix("D")
 	h.prefix("z")
 	if len(inserts()) != 0 {
 		t.Errorf("undo leaves %+v", inserts())

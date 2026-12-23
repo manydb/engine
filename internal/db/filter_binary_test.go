@@ -49,7 +49,7 @@ func TestBinaryFilters(t *testing.T) {
 // SQLite: a number in a column without a type is compared as a number, and text there as before.
 func TestLooseFilters(t *testing.T) {
 	d, _ := DialectFor("sqlite")
-	d = d.WithColumns([]Column{{Name: "x"}, {Name: "n", Type: "INTEGER"}, {Name: "s", Type: "TEXT"}})
+	d = d.WithColumns([]Column{{Name: "x"}, {Name: "n", Type: "INTEGER"}, {Name: "s", Type: "TEXT"}, {Name: "f", Type: "BOOLEAN"}})
 	for _, c := range []struct {
 		col, op, val, want string
 		args               []any
@@ -66,6 +66,12 @@ func TestLooseFilters(t *testing.T) {
 		{"n", "=", "5", `"n" = ?`, []any{"5"}},
 		{"n", ">", "5", `"n" > ?`, []any{"5"}},
 		{"s", "IN", "5, 6", `"s" IN (?, ?)`, []any{"5", "6"}},
+		{"f", "=", "true", `"f" IN (?, ?)`, []any{"true", int64(1)}},
+		{"f", "<>", "False", `"f" NOT IN (?, ?)`, []any{"False", int64(0)}},
+		{"f", "=", "1", `"f" = ?`, []any{"1"}},
+		{"f", ">", "false", `CASE WHEN typeof("f") IN ('integer', 'real') THEN "f" > ? ELSE "f" > ? END`, []any{int64(0), "false"}},
+		{"f", ">", "0", `"f" > ?`, []any{"0"}},
+		{"n", "=", "true", `"n" = ?`, []any{"true"}},
 		{AnyColumn, "=", "5", `(CAST("x" AS TEXT) = ? OR CAST("n" AS TEXT) = ?)`, []any{"5", "5"}},
 		{AnyColumn, "<", "5", `(CASE WHEN typeof("x") IN ('integer', 'real') THEN "x" < ? ELSE "x" < ? END OR "n" < ?)`, []any{int64(5), "5", "5"}},
 	} {
