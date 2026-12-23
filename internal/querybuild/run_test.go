@@ -207,6 +207,18 @@ func sameAsFilterBar(t *testing.T, s db.Session) {
 		}
 		more = append(more, filter{flags, "n", "=", "x", "refused"}, filter{flags, "n", "=", "1.50", "[1]"}, filter{flags, "n", "BETWEEN", "0 AND 1", "[2]"})
 	}
+	if dialect == "sqlite" { // no boolean: true is stored as 1, and stays text next to the column
+		for _, stmt := range []string{"CREATE TABLE qb_types_f (id int PRIMARY KEY, v BOOLEAN)", "INSERT INTO qb_types_f VALUES (1, true), (2, false), (3, NULL), (4, 'true'), (5, 'false')"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, f := range [][3]string{{"=", "true", "[1 4]"}, {"=", "FALSE", "[2]"}, {"=", "false", "[2 5]"}, {"=", "1", "[1]"}, {"=", "0", "[2]"}, {"<>", "true", "[2 5]"}, {"<>", "false", "[1 4]"}, {"<>", "1", "[2 4 5]"},
+			{"IN", "true, false", "[1 2 4 5]"}, {"IN", "true, 0", "[1 2 4]"}, {"NOT IN", "true", "[2 5]"}, {">", "false", "[1 4]"}, {"<", "true", "[2 5]"}, {"BETWEEN", "false AND true", "[1 2 4 5]"}, {"BETWEEN", "true AND true", "[1 4]"},
+			{"IS NULL", "", "[3]"}, {"IS NOT NULL", "", "[1 2 4 5]"}, {"=", "x", "[]"}, {"<>", "x", "[1 2 4 5]"}} {
+			more = append(more, filter{"qb_types_f", "v", f[0], f[1], f[2]})
+		}
+	}
 	for _, c := range append(more, []filter{
 		{name, "b", "=", `\x0102ff`, "[1]"}, {name, "b", "IN", `\x0102ff, x`, "[1]"},
 		{name, "j", "=", `{"a": 1}`, "[1]"}, {name, "j", "<>", `{"a": 1}`, "[2 3]"}, {name, "j", "IN", `'{"a": 1}', 5`, "[1 2]"}, {name, "j", "=", `"abc"`, "[3]"},

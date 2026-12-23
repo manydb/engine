@@ -914,7 +914,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 		args := jsLit(call.args)
 		text := collRef(c.Name) + "." + call.op + "(" + args[1:len(args)-1] + ")"
-		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}})
+		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}, Change: i + 1})
 	}
 	return out, nil
 }
@@ -1098,7 +1098,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			if len(stmts) == 1 {
 				return fmt.Errorf("%s: %w", st.Shown(), err)
 			}
-			return fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not sent: MongoDB commits are not atomic)", i+1, len(stmts), st.Shown(), err, i)
+			return db.StoppedAt(i, fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not sent: MongoDB commits are not atomic)", i+1, len(stmts), st.Shown(), err, i))
 		}
 	}
 	return nil

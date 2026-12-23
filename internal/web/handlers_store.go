@@ -104,7 +104,8 @@ func (s *Server) saveNew(folder, name string, kw []string, sql string, overwrite
 }
 
 func (s *Server) updateQuery(r *http.Request) (any, error) {
-	var req struct{ SQL *string } // a pointer: a missing field is not the empty query
+	// pointers: a missing field is not the empty query. Was is the text the page read or saved last.
+	var req struct{ SQL, Was *string }
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
@@ -126,7 +127,15 @@ func (s *Server) updateQuery(r *http.Request) (any, error) {
 			return nil, &apiErr{Code: http.StatusConflict, Msg: "this saved query changed elsewhere; reload it before saving"}
 		}
 	}
-	if err := s.o.Queries.Update(p, *req.SQL); err != nil {
+	if req.Was != nil {
+		err = s.o.Queries.UpdateFrom(p, *req.Was, *req.SQL)
+	} else {
+		err = s.o.Queries.Update(p, *req.SQL)
+	}
+	if errors.Is(err, store.ErrChanged) {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: err.Error(), Extra: map[string]any{"changed": true}}
+	}
+	if err != nil {
 		return nil, err
 	}
 	if w := rw(r); w != nil {
