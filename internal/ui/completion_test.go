@@ -4,6 +4,8 @@ import (
 	"maps"
 	"strings"
 	"testing"
+
+	"manydb/internal/config"
 )
 
 func TestM5AliasAwareComplete(t *testing.T) {
@@ -100,5 +102,26 @@ func TestM6MongoMethodSuggestions(t *testing.T) {
 	}
 	if len(mongoMethodCandidates("db.users")) != len(mongoMethods) || mongoMethodCandidates("users") != nil {
 		t.Fatal("methods follow db.<collection>. only")
+	}
+}
+
+// add_space puts a space after tables and views only: a comma, a bracket or a dot often follows anything else.
+func TestAddSpaceAfterTables(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Editor.AddSpace = on })
+		h.connect()
+		h.prefix("e")
+		q := h.queryTab()
+		for _, c := range []struct {
+			kind  string
+			space bool
+		}{{"table", true}, {"view", true}, {"matview", true}, {"column", false}, {"function", false}, {"keyword", false}, {"method", false}, {"sequence", false}, {"saved", false}, {"snippet", false}} {
+			q.ed.SetText("")
+			q.ed.ac.items, q.ed.ac.sel = []Candidate{{Text: "X", Kind: c.kind}}, 0
+			q.ed.acceptComplete()
+			if got := strings.HasSuffix(q.ed.Text(), " "); got != (c.space && on) {
+				t.Errorf("add_space %v, %s: %q", on, c.kind, q.ed.Text())
+			}
+		}
 	}
 }

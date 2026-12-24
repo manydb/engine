@@ -83,7 +83,7 @@ type Editor struct {
 	AutoSaveTabs      string `toml:"auto_save_tabs"` // none | first | all: editor tabs restored on reconnect (M4)
 	Wrap              bool   `toml:"wrap"`           // wrap long lines (M4)
 	IndentType        string `toml:"indent_type"`    // standard | tabular_left | tabular_right (M4)
-	AddSpace          bool   `toml:"add_space"`      // autocomplete appends a space (M4)
+	AddSpace          bool   `toml:"add_space"`      // a completed table or view gets a space (M4)
 	PrefixSchema      bool   `toml:"prefix_schema"`  // autocomplete inserts schema.table (M4)
 	ParamsInStrings   bool   `toml:"params_in_strings"`
 	CompleteTables    bool   `toml:"complete_tables"` // autocomplete sources (M4)
