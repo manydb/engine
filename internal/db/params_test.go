@@ -85,3 +85,53 @@ func mustBind(sql string, f ParamFormat, vals map[string]string, dialect string)
 	}
 	return out
 }
+
+// The colons a dialect has itself are no parameters, and those beside them still are.
+func TestColonsThatAreNoParameters(t *testing.T) {
+	casts := []string{`'2024-01-01'::date`, `'{"a":1}'::jsonb -> 'a'`, `"Col"::text`, `'x' ::text`, `'x':: text`, `a::text`, `a ::text`, `(1)::int`, `f(x) ::int`, `a[1]::int`, `'1'::text::int`, `a::numeric(10, 2)::text`, `(a::int)::text`, `/* c */ 'x'/* c */::text`, `t."Col"::text`, `ARRAY['a','b']::text[]`}
+	none := map[string][]string{
+		"postgres":   {`a[1:2]`, `a[i:j]`, `a[(i):j]`, `a[b[1]:j]`, `x'00'::bytea`, `e'a\'b'::text`, `$$x$$::text`, `'12:30:45'::time`, `':a'::text`, `"a:b"::text`, `'$.a ? (@ == ":x")'::jsonpath`, `a->'b'::text`},
+		"duckdb":     {`a[1:2]`, `a[(i):j]`, `{'a':b, 'c' :d}`, `{a:b}`},
+		"clickhouse": {`x ? a :b`, `x ? 1 :b`, `x ? f(a) :b`, `x ? 'a' :b`, `x ? y ? 1 :b :c`, `x?a:b`, `map('a':b)`, `{'a':b}`},
+		"snowflake":  {`src:a.b`, `src:a::int`, `src[0]:name`, `src['k']:name::text`, `"Src":name`, `parse_json(x):name`},
+		"mssql":      {`geography::Parse('x')`, `(1)::x`},
+		"mysql":      {`@a:=1`, `@a := b`, `@a:=b`, `'12:30'`, `lbl:LOOP`},
+		"oracle":     {`x:=y`, `x := y`, `:new.id`, `:OLD.id`, `:new . id`, `<<lbl>> y`, `TIME '12:30:45'`},
+		"partiql":    {`{'a':b}`, `{'a' :b}`},
+		"cql":        {`{'a':b}`, `'12:30'`},
+		"influxql":   {`"f"::field`, `f::tag`},
+		"bigquery":   {`'a:b'`, `r'a:b'`},
+		"sqlite":     {`':a'`, `"a:b"`, `[a :b]`},
+	}
+	for _, d := range []string{"postgres", "postgres+escapes", "postgres+redshift", "postgres+cockroach", "duckdb", "clickhouse", "snowflake", "elasticsearch", ""} {
+		none[d] = append(none[d], casts...)
+	}
+	for d, list := range none {
+		for _, s := range list {
+			if got := Params("select "+s+", 1", "colon", d); len(got) > 0 {
+				t.Errorf("%s: %s: takes %q for parameters", d, s, got)
+			}
+			if got := Params("select "+s+", :v, "+s, "colon", d); !reflect.DeepEqual(got, []string{"v"}) {
+				t.Errorf("%s: %s with :v beside it: %q", d, s, got)
+			}
+		}
+	}
+	for _, c := range []struct {
+		dialect, sql string
+		want         []string
+	}{
+		{"postgres", `select :v::int, (:a)::text, a[:i], a[:i::int], a[1: :j], 'x'::text || :b, f(x) = :c, '1'::int+:d`, []string{"v", "a", "i", "j", "b", "c", "d"}},
+		{"postgres", `select distinct on (a) :v from t`, []string{"v"}},
+		{"clickhouse", `select x ? :a : :b, x ? f(:c) :d, x ? y AND :e : 1, 'a'::String = :g`, []string{"a", "b", "c", "e", "g"}},
+		{"clickhouse", `select * from t where a = 1 and b in (:v) limit :n`, []string{"v", "n"}},
+		{"mysql", `select @a:=:v, @b := :w`, []string{"v", "w"}},
+		{"oracle", `begin x := :v; y:=:w; z(:new, :old.id); end;`, []string{"v", "w", "new"}},
+		{"partiql", `{'a'::v, 'b': :w}`, []string{"v", "w"}},
+		{"cql", `{'a'::v, 'b': :w}`, []string{"v", "w"}},
+		{"snowflake", `select src:a = :v, src[0]:b::int = :w`, []string{"v", "w"}},
+	} {
+		if got := Params(c.sql, "colon", c.dialect); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %s: %q, want %q", c.dialect, c.sql, got, c.want)
+		}
+	}
+}

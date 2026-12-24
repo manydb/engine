@@ -10,6 +10,7 @@ SELECT * REPLACE (a + 1 AS a) FROM t
 SELECT * ILIKE '%id%' FROM t
 WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a
 WITH a AS (SELECT 1 AS x) SELECT * REPLACE (x + 1 AS x) FROM a
+WITH a AS (SELECT 1 AS x) SELECT TRUNCATE(x, 1) AS y, INSERT('abc', 1, 1, 'z') FROM a
 SELECT * FROM t PIVOT (SUM(total) FOR status IN ('a', 'b'))
 SELECT * FROM t PIVOT (SUM(total) FOR status IN (ANY ORDER BY status))
 SELECT * FROM t UNPIVOT (v FOR n IN (a, b))
@@ -47,6 +48,7 @@ SELECT TOP 5 * FROM t
 SELECT 1;
 SELECT SPLIT_PART('a.b', '.', 1), a RLIKE 'x', a ILIKE ANY ('x', 'y') FROM t
 SELECT SEQ4(), UNIFORM(1, 10, RANDOM()), UUID_STRING()
+WITH a AS (SELECT 1.25 AS x) SELECT TRUNCATE(x, 1), INSERT('abc', 1, 1, 'z') FROM a WHERE x > TRUNCATE(x, 0)
 
 == writes
 INSERT INTO t VALUES (1)
