@@ -375,7 +375,7 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	}
 	var names []string
 	for _, c := range cols {
-		if c.Shown == "" && (s.E.Searchable == nil || s.E.Searchable(c.Type)) {
+		if c.Shown == "" && !c.Invisible && (s.E.Searchable == nil || s.E.Searchable(c.Type)) { // a match in a column that is not shown looks like none
 			names = append(names, c.Name)
 		}
 	}
@@ -591,7 +591,9 @@ func (s *Session) readAs(text string, names []string, all []db.Column) string {
 	was := "*"
 	if len(names) == 0 {
 		for _, c := range all {
-			names = append(names, c.Name)
+			if !c.Invisible {
+				names = append(names, c.Name)
+			}
 		}
 	} else {
 		was = strings.Join(quoteAll(s.E.Dialect, names), ", ")

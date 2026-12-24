@@ -33,6 +33,7 @@ type exportReq struct {
 	Structure bool
 	Drop      bool
 	Columns   []string
+	Invisible bool    // table mode: with the INVISIBLE columns (Oracle)
 	Job       bool    // table mode: run in the background, see exportJob
 	NullAs    *string // CSV: text written for NULL (default [csv] null_as)
 	LineBreak *string // CSV: line break in the file (default [csv] line_break)
@@ -63,7 +64,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	}
 	sess, cfg := ss.o.Sess, s.cfg() // the settings as they are now: the export dialog shows the same ones
 	o := export.Options{
-		Format: export.Format(req.Format), CSV: cfg.CSV, Columns: req.Columns, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
+		Format: export.Format(req.Format), CSV: cfg.CSV, Columns: req.Columns, Invisible: req.Invisible, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
 		Table: req.Ref.Name, Dialect: sess.Caps().Lexer(), Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
 	}
 	if o.Table == "" {

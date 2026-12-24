@@ -275,12 +275,17 @@ func (t *tableTab) visibleCols() []string {
 		return nil
 	}
 	var out []string
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		if !t.hidden[c.Name] {
 			out = append(out, c.Name)
 		}
 	}
 	return out
+}
+
+// gridCols are the table's columns that the grid can show: SELECT * leaves an INVISIBLE one out.
+func (t *tableTab) gridCols() []db.Column {
+	return slices.DeleteFunc(slices.Clone(t.cols), func(c db.Column) bool { return c.Invisible })
 }
 
 // applied is the filter set the grid shows (typed-but-unapplied edits excluded); exports and
@@ -748,7 +753,7 @@ func (t *tableTab) keyVisible(shown []db.ResultColumn) bool {
 			}
 		}
 	}
-	return hasPK || t.hiddenCount() == 0 // no unique key: rows are matched on every value, so none may be hidden
+	return hasPK || t.hiddenCount() == 0 && len(t.gridCols()) == len(t.cols) // no unique key: rows are matched on every value, so none may be hidden
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -759,10 +764,16 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 		return then()
 	}
 	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
-		t.carry = false
+		t.dropRowEdits()
 		return then()
 	}})
 	return nil
+}
+
+// dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
+func (t *tableTab) dropRowEdits() {
+	t.carry = false
+	t.grid.DiscardPending()
 }
 
 func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
@@ -998,6 +1009,8 @@ func (t *tableTab) readOnly() error {
 		switch {
 		case len(key) > 0:
 			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
+		case !hasKey && len(t.gridCols()) < len(t.cols):
+			return fmt.Errorf("%s has no key, so its rows are matched on every column, and it has an INVISIBLE one: change them with a statement", t.ref.Name)
 		case !hasKey && t.hiddenCount() > 0:
 			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))
 		}
@@ -1276,7 +1289,12 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		}
 		if name == "reload_tab" { // the structure views reload the structure, not the rows
 			if t.structPending() {
-				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { t.structLoaded, t.cols = false, nil; t.ws.forget(&t.ref); return t.loadStructure() }})
+				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+					t.discardStructure()
+					t.structLoaded, t.cols = false, nil
+					t.ws.forget(&t.ref)
+					return t.loadStructure()
+				}})
 				return nil
 			}
 			t.structLoaded, t.cols = false, nil
@@ -1291,7 +1309,13 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		t.grid.Redo()
 	case "reload_tab":
 		if t.Dirty() {
-			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { return t.load() }})
+			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+				t.dropRowEdits()
+				if t.structPending() {
+					t.discardStructure()
+				}
+				return t.load()
+			}})
 			return nil
 		}
 		t.cols, t.structLoaded = nil, false
