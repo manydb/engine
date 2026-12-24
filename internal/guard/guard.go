@@ -162,6 +162,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 	return nil, nil
 }
 
+// TableSpec forwards db.TableSpecer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, error) {
+	if r, ok := s.Session.(db.TableSpecer); ok {
+		return r.TableSpec(ctx, ref)
+	}
+	return nil, nil
+}
+
 // ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
 func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
 	if r, ok := s.Session.(db.ColumnDetailer); ok {
