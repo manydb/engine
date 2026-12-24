@@ -1145,12 +1145,19 @@ func (a *App) topBar() string {
 		right += bar.Render(" ")
 	}
 	gap := a.w - width(l) - width(right)
+	if room := a.w - width(right) - 1; gap < 1 && right != "" && room >= topBarMinLeft {
+		l, gap = fit(l, room), 1 // the path gives way first: the state on the right stays
+	}
 	if gap < 1 {
 		right, gap = "", 0
 		l = bar.Render(fit(l, a.w))
 	}
 	return l + bar.Render(strings.Repeat(" ", gap)) + right
 }
+
+// topBarMinLeft is the least the path keeps on the top bar when the state on the right must fit:
+// the wordmark and the start of the connection name.
+const topBarMinLeft = 30
 
 // topParts are the two sides of the first line.
 func (a *App) topParts() (l, right string) {

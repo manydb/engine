@@ -153,3 +153,27 @@ func TestSidebarTitleFits(t *testing.T) {
 	h.wantNot("3 Hi…")
 	h.wantNot("2 Que…")
 }
+
+// The top bar cuts the path before it drops the state on the right: safe mode and "● unsaved" stay visible
+// at 80 and 90 columns when a change is pending, and the bar keeps the full terminal width.
+func TestTopBarKeepsSafeModeAndUnsavedWhenNarrow(t *testing.T) {
+	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "alert1" })
+	h.connect()
+	h.openCustomers()
+	h.press("l", "e")
+	h.typeText("x")
+	h.press("enter")
+	for _, cols := range []int{90, 80} {
+		h.size(cols, 36)
+		top := strings.SplitN(h.screen(), "\n", 2)[0]
+		if !strings.Contains(top, "● unsaved") || !strings.Contains(top, "⚠ Alert Mode 1") {
+			t.Errorf("%d columns: top bar lost the state on the right: %q", cols, top)
+		}
+		if !strings.Contains(top, "manydb") {
+			t.Errorf("%d columns: top bar lost the wordmark: %q", cols, top)
+		}
+		if width(top) != cols {
+			t.Errorf("%d columns: top bar is %d cells wide: %q", cols, width(top), top)
+		}
+	}
+}
