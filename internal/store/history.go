@@ -30,7 +30,9 @@ type HistoryEntry struct {
 	// Commit is shared by the statements of one commit whose rows were logged; the first of them holds Original.
 	Commit string `json:"commit,omitempty"`
 	// Unknown: the server did not confirm the commit, so the statement may or may not have been saved.
-	Unknown  bool   `json:"unknown,omitempty"`
+	Unknown bool `json:"unknown,omitempty"`
+	// Partial: the statement is saved, and the rest of its commit failed.
+	Partial  bool   `json:"partial,omitempty"`
 	Original string `json:"orig,omitempty"` // the rows before a commit when log_original_values is on: commitlog.Record as JSON (a CSV in entries of older versions)
 }
 

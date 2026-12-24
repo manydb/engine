@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-var historyCSVHeader = []string{"time", "database", "sql", "duration_ms", "source", "unknown"}
+var historyCSVHeader = []string{"time", "database", "sql", "duration_ms", "source", "unknown", "partial"}
 
-// ExportHistory writes entries as "csv" (time, database, sql, duration_ms, source, unknown) or "json" (an array).
+// ExportHistory writes entries as "csv" (time, database, sql, duration_ms, source, unknown, partial) or "json" (an array).
 func ExportHistory(w io.Writer, entries []HistoryEntry, format string) error {
 	switch format {
 	case "json":
@@ -23,7 +23,7 @@ func ExportHistory(w io.Writer, entries []HistoryEntry, format string) error {
 		cw := csv.NewWriter(w)
 		cw.Write(historyCSVHeader)
 		for _, e := range entries {
-			cw.Write([]string{e.Time.Format(time.RFC3339Nano), e.Database, e.SQL, strconv.FormatInt(e.Duration.Milliseconds(), 10), e.Source, strconv.FormatBool(e.Unknown)})
+			cw.Write([]string{e.Time.Format(time.RFC3339Nano), e.Database, e.SQL, strconv.FormatInt(e.Duration.Milliseconds(), 10), e.Source, strconv.FormatBool(e.Unknown), strconv.FormatBool(e.Partial)})
 		}
 		cw.Flush()
 		return cw.Error()
@@ -47,7 +47,7 @@ func ImportHistory(r io.Reader) ([]HistoryEntry, error) {
 	}
 	var out []HistoryEntry
 	for i, row := range rows[1:] {
-		if len(row) < len(historyCSVHeader)-1 { // files of older versions have no unknown column
+		if len(row) < len(historyCSVHeader)-2 { // files of older versions have no unknown and no partial column
 			return nil, fmt.Errorf("line %d: %d fields, want %d", i+2, len(row), len(historyCSVHeader))
 		}
 		t, err := time.Parse(time.RFC3339Nano, row[0])
@@ -55,7 +55,7 @@ func ImportHistory(r io.Reader) ([]HistoryEntry, error) {
 			return nil, fmt.Errorf("line %d: %w", i+2, err)
 		}
 		ms, _ := strconv.ParseInt(row[3], 10, 64)
-		out = append(out, HistoryEntry{Time: t, Database: row[1], SQL: row[2], Duration: time.Duration(ms) * time.Millisecond, Source: row[4], Unknown: len(row) > 5 && row[5] == "true"})
+		out = append(out, HistoryEntry{Time: t, Database: row[1], SQL: row[2], Duration: time.Duration(ms) * time.Millisecond, Source: row[4], Unknown: len(row) > 5 && row[5] == "true", Partial: len(row) > 6 && row[6] == "true"})
 	}
 	return out, nil
 }

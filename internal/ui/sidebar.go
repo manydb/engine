@@ -1371,6 +1371,8 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			unknown := ""
 			if r.h.Unknown { // a commit the server did not confirm
 				unknown = th.Warn.Render("? ")
+			} else if r.h.Partial { // the rest of its commit failed
+				unknown = th.Warn.Render("½ ")
 			}
 			if db := s.w.sess.CurrentDatabase(); r.h.Database != "" && r.h.Database != db { // the list is of the connection
 				unknown += th.Dim.Render(r.h.Database + ": ")

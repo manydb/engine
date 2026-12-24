@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf16"
 
 	"github.com/xuri/excelize/v2"
@@ -76,13 +75,38 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 	return s.finish()
 }
 
+// ForTable completes the options of an export of ref, all of it or a page: every statement of an SQL file names the same
+// table, as the CREATE TABLE text does. A DROP that finds another table than the CREATE destroys that one.
+func ForTable(ctx context.Context, sess db.Session, ref db.ObjRef, o Options) (Options, error) {
+	o.Table, o.Schema = ref.Name, schemaIn(sess, ref, o)
+	if !o.Structure {
+		return o, nil
+	}
+	var err error
+	o.DDL, err = sess.DDL(ctx, ref)
+	return o, err
+}
+
+// schemaIn is the schema or database that the file names. Tables of the open database come without one; the files of
+// MySQL and SQLite then name none at all, but these engines put it into their CREATE TABLE text.
+func schemaIn(sess db.Session, ref db.ObjRef, o Options) string {
+	switch {
+	case ref.Schema != "" || o.Format != "sql":
+	case sess.Caps().Schemas:
+		return sess.CurrentSchema()
+	case o.Structure && (sess.Caps().Dialect == "clickhouse" || sess.Caps().Dialect == "cql"):
+		return sess.CurrentDatabase()
+	}
+	return ref.Schema
+}
+
 // Table writes a whole table: in one read where the session can (db.RowStreamer), else page by page through sess.Rows.
 // progress may be nil.
 func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.FilterSet, o Options, w io.Writer, progress func(int64)) error {
 	if o.Table == "" {
 		o.Table = ref.Name
 	}
-	o.Schema = ref.Schema
+	o.Schema = schemaIn(sess, ref, o)
 	s, err := open(w, o)
 	if err != nil {
 		return err
@@ -826,8 +850,7 @@ func (e *sqlEnc) row(vals []any) error {
 	return err
 }
 
-// lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
-// the column's type.
+// lit is Dialect.Literal (display-only) fixed up for special floats and times. typ is the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
 	if e.d.Name == "bigquery" {
 		if x, ok, _ := db.BigQueryLiteral(typ, v); ok {
@@ -847,9 +870,6 @@ func (e *sqlEnc) lit(v any, typ string) string {
 			if n, ok := db.OracleDecimal(strings.ToUpper(typ), x); ok {
 				return n
 			}
-		}
-		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
-			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
 		if e.d.Name == "athena" { // Trino converts no text by itself
 			switch t, _, _ := strings.Cut(typ, "("); t {

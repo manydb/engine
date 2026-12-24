@@ -205,9 +205,45 @@ func (c *Chats) rename(from, to string) error {
 	return moveFile(c.dir(from), c.dir(to))
 }
 
+// renamed is one entry of stateFile.Renames. A deleted connection whose name was taken by a new one is in it too, with the
+// name its things were put aside under.
+type renamed struct {
+	N        int64 // counts up over all entries
+	From, To string
+}
+
+// keptRenames is how many renames are remembered.
+const keptRenames = 200
+
+// NameNow is what the connection is called now that was called name when the renames up to seen were known, and how many
+// are known now. The name alone does not say it: a new connection may have taken it.
+func (s *State) NameNow(name string, seen int64) (now string, known int64) {
+	if s == nil {
+		return name, seen
+	}
+	defer s.read()()
+	known = seen
+	for _, r := range s.d.Renames {
+		if r.N <= seen {
+			continue
+		}
+		if r.From == name {
+			name = r.To
+		}
+		known = r.N
+	}
+	return name, known
+}
+
 // rename moves everything stored under the connection from to the name to, in one write.
 func (s *State) rename(from, to string) error {
 	return s.do(func(d *stateFile) {
+		n := int64(1)
+		if l := len(d.Renames); l > 0 {
+			n = d.Renames[l-1].N + 1
+		}
+		d.Renames = append(d.Renames, renamed{N: n, From: from, To: to})
+		d.Renames = d.Renames[max(0, len(d.Renames)-keptRenames):]
 		moveKey(d.Pinned, from, to)
 		moveKey(d.Recent, from, to)
 		moveKey(d.RowLimit, from, to)

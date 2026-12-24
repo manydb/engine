@@ -397,52 +397,35 @@ func BuriedDDL(dialect, stmt string) string {
 	return ""
 }
 
-// BatchRows says whether a compound T-SQL statement can answer with rows: it has an EXEC or a SELECT that is not part of
-// another statement, gives no variable a value and writes no table.
-func BatchRows(stmt string) bool {
-	if !Compound("mssql", stmt) {
+// SeveralReads says whether a T-SQL statement that only reads holds more than one SELECT, which needs no ; before it: each
+// answers with rows of its own, so the statement cannot be paged and is not one result to load more of.
+func SeveralReads(dialect, stmt string) bool {
+	if base, _ := cutLexer(dialect); base != "mssql" {
 		return false
 	}
-	w := upper(scan("mssql", stmt))
-	depth, feeds := 0, false // feeds: the next SELECT or EXEC gives an INSERT, a cursor or a UNION its rows
+	w := upper(scan(dialect, stmt))
+	depth, n := 0, 0
 	for i, x := range w {
-		prev := ""
-		if i > 0 {
-			prev = w[i-1]
-		}
 		switch x {
 		case "(":
 			depth++
 		case ")":
 			depth--
-		case "INSERT", "CURSOR":
-			feeds = true
-		case "VALUES", ";":
-			feeds = false
-		case "SELECT", "EXEC", "EXECUTE":
-			if depth > 0 || prev == "UNION" || prev == "ALL" || prev == "EXCEPT" || prev == "INTERSECT" {
-				continue
+		case "SELECT":
+			if depth == 0 && !(i > 0 && isOneOf(w[i-1], "UNION", "ALL", "EXCEPT", "INTERSECT")) {
+				n++
 			}
-			if !feeds && (x != "SELECT" || !fillsVariable(w[i+1:])) {
-				return true
-			}
-			feeds = false
 		}
 	}
-	return false
+	return n > 1
 }
 
-// fillsVariable reports the SELECT before w as one that only assigns: SELECT TOP 1 @a = x.
-func fillsVariable(w []string) bool {
-	for i := 0; i+1 < len(w) && i < 8; i++ {
-		switch {
-		case strings.HasPrefix(w[i], "@") && (w[i+1] == "=" || i+2 < len(w) && w[i+2] == "=" && strings.Contains("+-*/%&|^", w[i+1])):
-			return true
-		case w[i] == "," || w[i] == "FROM" || w[i] == ";":
-			return false
-		}
-	}
-	return false
+// CountsBesideRows says whether the rows that a T-SQL statement changed can be told from those it answered with: the server
+// counts both, one for each value that a variable is given, and the rows behind a FOR JSON.
+func CountsBesideRows(stmt string) bool {
+	w := upper(scan("mssql", stmt))
+	return hasAny(w, "INSERT", "UPDATE", "DELETE", "MERGE") && !hasAny(w, "FOR", "OUTPUT") &&
+		!slices.ContainsFunc(w, func(x string) bool { return strings.HasPrefix(x, "@") && !strings.HasPrefix(x, "@@") })
 }
 
 var mergeRe = regexp.MustCompile(`(?i)\bMERGE\b`)

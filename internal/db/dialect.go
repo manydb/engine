@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Dialect carries the per-engine SQL spelling the shared planner/filter code needs.
@@ -242,7 +243,11 @@ func (d Dialect) Literal(v any) string {
 		if d.Name == "clickhouse" { // it fills a short FixedString up with NULs, and a file with those is taken for no text
 			x = strings.ReplaceAll(x, "\x00", `\0`)
 		}
-		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+		text := "'" + strings.ReplaceAll(x, "'", "''") + "'"
+		if d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) { // without the N the text goes through the database's code page
+			text = "N" + text
+		}
+		return text
 	case []byte:
 		return d.BytesLiteral(x)
 	case RowID:

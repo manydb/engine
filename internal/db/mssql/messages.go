@@ -3,6 +3,7 @@ package mssql
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -14,14 +15,26 @@ import (
 
 // What a statement says besides its rows (PRINT, RAISERROR up to severity 10, SET STATISTICS) comes in between the answers of
 // the server. The driver hands such a message to its logger, with the context of the statement: that one says who collects it.
+// The number of rows of every part of the statement comes the same way.
 
 func init() { gomssql.SetContextLogger(messageLog{}) }
 
 type messageLog struct{}
 
 func (messageLog) Log(ctx context.Context, category msdsn.Log, msg string) {
-	if m, ok := ctx.Value(messagesKey{}).(*messages); ok && category == msdsn.LogMessages {
+	m, ok := ctx.Value(messagesKey{}).(*messages)
+	if !ok {
+		return
+	}
+	switch category {
+	case msdsn.LogMessages:
 		m.add(msg)
+	case msdsn.LogRows: // "(Rows affected: 2)", inside a procedure "(2 rows affected)"
+		if n, err := strconv.ParseInt(strings.Trim(msg, "(Rows affected: )"), 10, 64); err == nil {
+			m.mu.Lock()
+			m.rows += n
+			m.mu.Unlock()
+		}
 	}
 }
 
@@ -35,6 +48,7 @@ type messages struct {
 	text strings.Builder
 	n    int
 	left int // messages that found no room
+	rows int64
 }
 
 func (m *messages) add(msg string) {
@@ -69,6 +83,19 @@ func (m *messages) String() string {
 func collectMessages(ctx context.Context) (context.Context, func() string) {
 	m := &messages{}
 	return context.WithValue(ctx, messagesKey{}, m), m.String
+}
+
+// counted is sqlbase's Counted for a statement that runs with the context of collectMessages.
+func counted(ctx context.Context) func() int64 {
+	m, ok := ctx.Value(messagesKey{}).(*messages)
+	if !ok {
+		return nil
+	}
+	return func() int64 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.rows
+	}
 }
 
 func refuse(stmt string) error {
