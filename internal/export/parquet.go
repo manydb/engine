@@ -22,7 +22,8 @@ import (
 
 // parquetEnc writes Apache Parquet. The file states each column's type before its first row, and one value can decide it
 // (a NaN in a DECIMAL column, a MySQL date 0000-00-00), so all rows are read first: the first parquetHeld of them stay in
-// memory, the others go through a temporary file. A column gets the type that its database type stands for when every
+// memory, the others go through a temporary file. The library keeps a row group in memory until it ends, so one ends
+// after parquetGroup bytes of values: the memory of an export does not grow with the table. A column gets the type that its database type stands for when every
 // value fits it, else the one that its values have in common, else text; every column is nullable.
 type parquetEnc struct {
 	w       io.Writer
@@ -32,13 +33,26 @@ type parquetEnc struct {
 	stop    func() error      // set by Table: the error of an export that was cancelled
 	cols    []pqCol
 	held    [][]any
+	heldLen int // bytes of the values in held
 	sp      *spool
 	pw      *parquet.Writer
 	buf     []parquet.Row
+	bufLen  int // bytes of the values in buf
+	group   int // bytes of the values in the row group that is being written
 	closed  bool
 }
 
-const parquetHeld = 10000
+// pqLong: the library writes the least and the greatest value of a page and of a row group whole, and keeps the latter
+// in memory until the file ends. Of long values that doubles the file and helps no reader, so their column has none.
+const pqLong = 4 << 10
+
+const (
+	parquetHeld      = 10000
+	parquetHeldBytes = 16 << 20 // fewer rows than parquetHeld when they are wide
+	parquetBufBytes  = 4 << 20
+)
+
+var parquetGroup = 32 << 20 // a variable for the tests
 
 type pqKind int
 
@@ -71,6 +85,7 @@ type pqCol struct {
 	nano bool
 	old  bool // a time that a count of nanoseconds cannot hold
 	odd  bool // a time of a year that other readers do not take
+	long bool // a value of more than pqLong bytes
 }
 
 // spooledTime is a time in the temporary file, which does not keep the zone that says how it is shown.
@@ -232,6 +247,12 @@ func (c *pqCol) note(v any, dialect string) {
 		return
 	}
 	c.seen = merge(c.seen, k)
+	switch x := v.(type) {
+	case string:
+		c.long = c.long || len(x) > pqLong
+	case []byte:
+		c.long = c.long || len(x) > pqLong
+	}
 	if t, ok := v.(time.Time); ok {
 		c.time(t)
 		c.odd = c.odd || !pqYear(t)
@@ -410,8 +431,17 @@ func (e *parquetEnc) row(vals []any) error {
 			e.cols[i].note(vals[i], e.dialect)
 		}
 	}
-	if len(e.held) < parquetHeld {
+	if e.sp == nil && len(e.held) < parquetHeld && e.heldLen < parquetHeldBytes {
 		e.held = append(e.held, vals)
+		for _, v := range vals {
+			switch x := v.(type) {
+			case string:
+				e.heldLen += len(x)
+			case []byte:
+				e.heldLen += len(x)
+			}
+			e.heldLen += 16 // the value itself
+		}
 		return nil
 	}
 	if e.sp == nil {
@@ -552,8 +582,12 @@ func (f pqField) Value(base reflect.Value) reflect.Value {
 
 func (e *parquetEnc) start() {
 	g := orderedGroup{Group: parquet.Group{}}
+	var opts []parquet.WriterOption
 	for i := range e.cols {
 		c := &e.cols[i]
+		if c.long {
+			opts = append(opts, parquet.SkipPageBounds(c.name), parquet.SkipPageStatistics(c.name))
+		}
 		unit := parquet.TimeUnit(parquet.Microsecond)
 		if c.nano {
 			unit = parquet.Nanosecond
@@ -600,7 +634,7 @@ func (e *parquetEnc) start() {
 		g.Group[c.name] = n
 		g.fields = append(g.fields, pqField{n, c.name})
 	}
-	e.pw = parquet.NewWriter(e.w, parquet.NewSchema("manydb", g))
+	e.pw = parquet.NewWriter(e.w, append(opts, parquet.NewSchema("manydb", g))...)
 }
 
 // value is v as the column's type has it; every value was noted before the type was chosen.
@@ -675,6 +709,7 @@ func (e *parquetEnc) put(vals []any) error {
 	for i := range e.cols {
 		if i >= len(vals) || vals[i] == nil || db.IsNull(vals[i]) {
 			row[i] = parquet.NullValue().Level(0, 0, i)
+			e.bufLen++
 			continue
 		}
 		v, ok := e.cols[i].value(vals[i], e.dialect)
@@ -682,9 +717,13 @@ func (e *parquetEnc) put(vals []any) error {
 			return fmt.Errorf("parquet: column %q cannot hold %T (%v)", e.cols[i].name, vals[i], vals[i])
 		}
 		row[i] = v.Level(0, 1, i)
+		e.bufLen += 8
+		if k := v.Kind(); k == parquet.ByteArray || k == parquet.FixedLenByteArray {
+			e.bufLen += len(v.ByteArray())
+		}
 	}
 	e.buf = append(e.buf, row)
-	if len(e.buf) >= 1000 {
+	if len(e.buf) >= 1000 || e.bufLen >= parquetBufBytes {
 		return e.flush()
 	}
 	return nil
@@ -699,9 +738,17 @@ func (e *parquetEnc) flush() error {
 			return err
 		}
 	}
-	_, err := e.pw.WriteRows(e.buf)
-	e.buf = e.buf[:0]
-	return err
+	if _, err := e.pw.WriteRows(e.buf); err != nil {
+		return err
+	}
+	e.group += e.bufLen
+	clear(e.buf) // the values of a short batch must not stay behind it
+	e.buf, e.bufLen = e.buf[:0], 0
+	if e.group < parquetGroup {
+		return nil
+	}
+	e.group = 0
+	return e.pw.Flush() // ends the row group
 }
 
 func (e *parquetEnc) close() error {
