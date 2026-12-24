@@ -645,6 +645,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			batch = 100
 		case dialect == "clickhouse" && o.Source != "sql": // a batch is one INSERT, which writes a data part however few rows it has
 			batch = 10_000
+		case dialect == "duckdb" && o.Source != "sql": // a batch is a run of the tool, which opens the file
+			batch = 10_000
 		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
@@ -1017,7 +1019,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					val = fit(val, types[i], dialect, o)
 				}
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
-				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse") {
+				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse" || dialect == "duckdb") {
 					size += len(target[i]) + len(s)
 				}
 			}
