@@ -283,6 +283,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if old == nil && !s.maria && new.Settings != nil && new.Settings.Is["ENGINE"] == "Aria" {
 		return nil, errors.New("its storage engine is Aria, which only MariaDB has: create it by hand")
 	}
+	if old == nil && new.Settings != nil { // read on the other kind of server, maybe: createdWith asks which options this one has
+		n, is := *new, *new.Settings
+		is.Engine = map[bool]string{true: "mariadb", false: "mysql"}[s.maria]
+		n.Settings, new = &is, &n
+	}
 	out, err := planTable(old, new, renamesIndexes(s.info))
 	if left := s.checked(old, new); err == nil && len(left) > 0 {
 		return nil, left
@@ -307,7 +312,10 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			}
 		}
 	}
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return s.keepNumbers(old, new, out)
 }
 
 // lostWithColumns says what the server does to the indexes that name a dropped column: it takes the column out of them, so

@@ -43,10 +43,22 @@ func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSe
 	return out, nil
 }
 
-// tableOptions are the options that both servers change in place, with what takes each back. The others are named: an encryption or
-// a compression of pages is set up on the server, too.
+// tableOptions are the options that both servers change in place, with what takes each back. The others are named: an encryption is
+// set up on the server, too.
 var tableOptions = map[string]string{"ROW_FORMAT": "DEFAULT", "KEY_BLOCK_SIZE": "0", "MAX_ROWS": "0", "MIN_ROWS": "0", "AVG_ROW_LENGTH": "0", "PACK_KEYS": "DEFAULT", "CHECKSUM": "0", "DELAY_KEY_WRITE": "0",
 	"STATS_PERSISTENT": "DEFAULT", "STATS_AUTO_RECALC": "DEFAULT", "STATS_SAMPLE_PAGES": "DEFAULT"}
+
+// pageOptions compress the pages of an InnoDB table, with the server that has each. The file system has to know holes in files; where it does
+// not, the server says so in a warning and writes the pages as they are.
+var pageOptions = map[string]string{"COMPRESSION": "mysql", "PAGE_COMPRESSED": "mariadb", "PAGE_COMPRESSION_LEVEL": "mariadb"}
+
+// pageOption is the option as a statement has it; "" takes it back.
+func pageOption(key, v string) string {
+	if key == "COMPRESSION" {
+		return key + " " + quote(v)
+	}
+	return key + "=" + cmp.Or(v, "DEFAULT") // MariaDB takes no space here
+}
 
 // keepsRows are the engines between which the rows are safe: MEMORY loses them with a restart, BLACKHOLE at once, and CSV and ARCHIVE
 // take no keys.
@@ -83,6 +95,10 @@ func changeSettings(o, n *db.TableDef) (out []string, left db.LeftOut) {
 			out = append(out, "ENGINE "+b+db.Remark(said))
 		case key == "ENGINE":
 			left = append(left, db.LeftPart{Part: key, Why: "its storage " + strings.ToLower(key) + strings.TrimPrefix(sides, key) + ": rows or keys could be lost on the way; make a new table and copy the rows"})
+		case key == "COMPRESSION" && pageOptions[key] == o.Settings.Engine:
+			out = append(out, pageOption(key, b)+db.Remark("only pages written from now on: OPTIMIZE TABLE writes the others"))
+		case pageOptions[key] == o.Settings.Engine:
+			out = append(out, pageOption(key, b)+db.Remark("this writes the whole table anew"))
 		case known && (key == "ROW_FORMAT" || key == "KEY_BLOCK_SIZE"):
 			out = append(out, key+" "+cmp.Or(b, back)+db.Remark("this writes the whole table anew"))
 		case known:
@@ -129,6 +145,8 @@ func createdWith(t *db.TableDef) (string, error) {
 			out += " COMMENT " + quote(v)
 		case key == "ENGINE" || key == "COLLATE" || known:
 			out += " " + key + " " + v
+		case pageOptions[key] == t.Settings.Engine:
+			out += " " + pageOption(key, v)
 		default:
 			left = append(left, db.LeftPart{Part: key, Why: fmt.Sprintf("its option %s is %s in the other schema, and the new table is made without it: do it by hand", key, v)})
 		}
