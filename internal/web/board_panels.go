@@ -82,7 +82,8 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 	if err := ss.reserve(0); err != nil {
 		return nil, err
 	}
-	o := export.Options{Format: export.Format(format), CSV: s.o.Cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Lexer(), NoHeader: !s.o.Cfg.Export.Header}
+	cfg := s.cfg()
+	o := export.Options{Format: export.Format(format), CSV: cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Lexer(), NoHeader: !cfg.Export.Header}
 	f, err := os.CreateTemp("", "manydb-export-*")
 	if err != nil {
 		return nil, err

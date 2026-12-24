@@ -156,3 +156,33 @@ func TestMayBePartialWithoutTheDriversWord(t *testing.T) {
 		}
 	}
 }
+
+func TestTakeBack(t *testing.T) {
+	boom := errors.New("boom")
+	st := []Statement{{Text: "a", Undo: "-a"}, {Text: "b"}, {Text: "c", Undo: "-c"}, {Text: "d"}}
+	var ran []string
+	run := func(s string) error {
+		ran = append(ran, s)
+		if s == "-a" {
+			return errors.New("no\nway")
+		}
+		return nil
+	}
+	for _, c := range []struct {
+		i    int
+		run  func(string) error
+		want string
+		ran  string
+	}{
+		{3, run, "boom (2 of 4 statements were already applied and stay applied; 1 more taken back; to undo them, run:\n-a;  -- no way)", "-c -a"},
+		{3, nil, "boom (3 of 4 statements were already applied and stay applied; to undo them, run:\n-c;\n-a;)", ""},
+		{1, func(string) error { return nil }, "boom (what was done before it is taken back: nothing was changed)", ""},
+		{0, run, "boom (nothing was changed)", ""},
+	} {
+		ran = nil
+		err := TakeBack(st, c.i, boom, c.run)
+		if err.Error() != c.want || strings.Join(ran, " ") != c.ran || !errors.Is(err, boom) || MayBePartial(plainSession{}, st, err) != (c.i > 1) {
+			t.Errorf("%d: %v\nran %v", c.i, err, ran)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"io"
 	"manydb/internal/config"
 	"net/http"
 	"os"
@@ -161,6 +162,44 @@ func TestPutKeysMergesIntoExistingKeys(t *testing.T) {
 	b, _ = os.ReadFile(path)
 	if !strings.Contains(string(b), "ctrl+alt+j") || strings.Contains(string(b), "ctrl+alt+k") {
 		t.Fatalf("an empty list must reset only that action: %s", b)
+	}
+}
+
+// #651: the export dialog shows the CSV settings as saved; the export, a board's export and the import follow the same ones, without a restart.
+func TestSavedCSVSettingsApplyAtOnce(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	id := e.open()
+	sess := "/api/sessions/" + id
+	body := func(r *http.Response) string { b, _ := io.ReadAll(r.Body); r.Body.Close(); return string(b) }
+	export := func() (string, string) {
+		r := e.post(sess+"/export", map[string]any{"mode": "query", "format": "csv", "text": "select 1 as a, null as b"})
+		return body(r), r.Header.Get("Content-Disposition")
+	}
+	if got, _ := export(); got != "a,b\n1,\n" {
+		t.Fatalf("before: %q", got)
+	}
+	out := e.ok("PUT", "/api/settings", map[string]any{"values": map[string]string{"csv.delimiter": ";", "csv.null_as": "NIL", "export.header": "false", "export.filename": "mine"}})
+	if out["restart"] != false || len(out["restartKeys"].([]any)) != 0 {
+		t.Errorf("no restart is needed: %v %v", out["restart"], out["restartKeys"])
+	}
+	if got, name := export(); got != "1;NIL\n" || !strings.Contains(name, "mine.csv") {
+		t.Errorf("export = %q as %q", got, name)
+	}
+	e.ok("PUT", "/api/boards/new", map[string]any{"Name": "b1", "Panels": []map[string]any{{"Title": "dl", "Kind": "exporter", "Query": "select 1 as a, null as b", "Format": "csv"}}})
+	jid := e.ok("POST", sess+"/boards/b1/export", map[string]any{"panel": "dl", "format": "csv"})["job"].(string)
+	waitJob(t, e, id, jid)
+	if got := body(e.raw("GET", sess+"/jobs/"+jid+"/file", nil, nil)); got != "1;NIL\n" {
+		t.Errorf("board export = %q", got)
+	}
+	if o, err := e.s.importOpts("sqlite", importReq{Source: "csv"}); err != nil || o.CSV.Delimiter != ";" || o.CSV.NullAs != "NIL" {
+		t.Errorf("import options = %+v %v", o.CSV, err)
+	}
+	// what the server goes on reading from the start is named
+	out = e.ok("PUT", "/api/settings", map[string]any{"values": map[string]string{"general.keep_alive": "false", "csv.delimiter": ","}})
+	if keys := out["restartKeys"].([]any); out["restart"] != true || len(keys) != 1 || keys[0] != "general.keep_alive" {
+		t.Errorf("restart for %v", out["restartKeys"])
 	}
 }
 

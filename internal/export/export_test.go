@@ -442,3 +442,18 @@ func TestTableSQLGeneratedColumns(t *testing.T) {
 		}
 	}
 }
+
+// ClickHouse fills a short FixedString up with NULs. The import takes a file with a NUL for no text (#694).
+func TestClickHouseFixedStringWritesNoNul(t *testing.T) {
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "f", Type: "FixedString(5)"}, {Name: "n", Type: "LowCardinality(Nullable(FixedString(3)))"}, {Name: "s", Type: "String"}},
+		Rows: [][]any{{"abc\x00\x00", "\x00\x00\x00", "x"}, {"a\\b\x00\x00", nil, "y"}}}
+	for f, want := range map[Format]string{
+		"csv": "f,n,s\nabc,,x\na\\b,,y\n",
+		"sql": "INSERT INTO `t` (`f`, `n`, `s`) VALUES ('abc\\0\\0', '\\0\\0\\0', 'x');\nINSERT INTO `t` (`f`, `n`, `s`) VALUES ('a\\\\b\\0\\0', NULL, 'y');\n",
+	} {
+		var b bytes.Buffer
+		if err := Write(&b, res, Options{Format: f, Dialect: "clickhouse", Table: "t"}); err != nil || b.String() != want {
+			t.Errorf("%s: %v\n%q\nwant\n%q", f, err, b.String(), want)
+		}
+	}
+}

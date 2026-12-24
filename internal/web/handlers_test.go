@@ -147,6 +147,26 @@ func TestApplySaysWhatWasSaved(t *testing.T) {
 	}
 }
 
+// Without transactions a failed plan may be applied in part and is used up, unless the driver says that nothing was changed: that one can be sent again.
+func TestApplyRefusedWithoutTransactions(t *testing.T) {
+	e := newEnv(t, "")
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "clickhouse", Editor: "sql"} }
+	id := e.open()
+	ss := e.s.sessions[id]
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{1}})["planId"]
+	real, refused := ss.o.Sess, errors.New("nothing was changed, the values do not fit")
+	for _, c := range []struct {
+		err     error
+		partial bool
+	}{{db.NothingSaved(refused), false}, {refused, true}} {
+		ss.o.Sess = &unconfirmed{real, c.err}
+		if code, out := e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p, "confirmed": true}, "tok"); code != 400 || out["partial"] != c.partial {
+			t.Errorf("%v: %d %v", c.err, code, out)
+		}
+	}
+}
+
 // unconfirmed is a session whose commit breaks before the server answers.
 type unconfirmed struct {
 	db.Session

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -275,6 +276,7 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			}
 		}
 		var stmts []db.Statement
+		var notes []string // what masks kept from being compared or copied
 		return w.job("data diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -315,10 +317,11 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if err != nil {
 				return err
 			}
-			changes, err := tools.DataDiffChecked(a, b, pk, sess.Caps().Dialect, fc)
+			changes, left, err := tools.DataDiffChecked(a, b, pk, sess.Caps().Dialect, fc)
 			if err != nil {
 				return err
 			}
+			notes = left.Notes(from.Name, to.Name)
 			for i := range changes {
 				changes[i].ObjRef = from
 			}
@@ -327,21 +330,29 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			}
 			return err
 		}, func() (string, tea.Cmd) {
+			title := "Data diff: " + from.Name + " -> " + to.Name
+			if len(stmts) == 0 && len(notes) > 0 {
+				w.a.push(&textViewDlg{title: title, lines: append([]string{"No difference that can be applied."}, notes...)})
+				return "data diff: nothing to apply, but not everything could be compared", nil
+			}
 			if len(stmts) == 0 {
 				return "nothing to change: the two sides are the same", nil
 			}
-			return "data diff: " + plural(len(stmts), "statement"), w.previewStatements("Data diff: "+from.Name+" -> "+to.Name, stmts, nil)
+			return "data diff: " + plural(len(stmts), "statement"), w.previewStatements(title, stmts, nil, notes...)
 		})
 	}))
 	return nil
 }
 
-// previewStatements lists stmts in a text view with Enter (or `a`) to send them through the safe-mode gate.
-func (w *Workspace) previewStatements(title string, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+// previewStatements lists stmts in a text view, below the notes, with Enter (or `a`) to send them through the safe-mode gate.
+func (w *Workspace) previewStatements(title string, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
 	if len(stmts) == 0 {
 		return w.a.say("nothing to change: the two sides are the same")
 	}
 	var lines []string
+	if len(notes) > 0 {
+		lines = append(slices.Clone(notes), "")
+	}
 	for _, s := range stmts {
 		lines = append(lines, sqlLines(s.Shown())...)
 	}

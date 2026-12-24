@@ -29,7 +29,7 @@ func TestDocDiff(t *testing.T) {
 	cols := []db.Column{{Name: "_id", PK: true}, {Name: "a"}}
 	from := docs(`{"_id":1,"a":1,"gone":2}`, `{"_id":2,"b":{"x":1},"a":1}`, `{"_id":3}`, `{"_id":4,"a":1}`)
 	to := docs(`{"_id":1,"a":"1","role":null}`, `{"_id":2,"a":1,"b":{"x":1}}`, `{"_id":"3","late":{"$numberLong":"5"}}`, `{"_id":4,"a":1,"n":[1]}`)
-	got, err := DataDiffChecked(from, to, []string{"_id"}, "mongo", cols)
+	got, _, err := DataDiffChecked(from, to, []string{"_id"}, "mongo", cols)
 	want := []db.Change{
 		{Kind: db.Delete, Key: []db.KeyVal{{Col: "_id", Val: "cell2"}}},
 		{Kind: db.Update, Key: []db.KeyVal{{Col: "_id", Val: "cell0"}}, Set: []db.KeyVal{{Col: "a", Val: db.DocValue(`"1"`)}, {Col: "role", Val: db.DocValue("null")}, {Col: "gone", Val: db.Default}}},
@@ -39,13 +39,13 @@ func TestDocDiff(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("%v\ngot  %+v\nwant %+v", err, got, want)
 	}
-	if got, err = DataDiffChecked(from, to, []string{"a"}, "mongo", cols); err == nil {
+	if got, _, err = DataDiffChecked(from, to, []string{"a"}, "mongo", cols); err == nil {
 		t.Errorf("a document without the key: %+v", got)
 	}
-	if _, err = DataDiffChecked(docs(`{"_id":1,"a":1}`, `{"_id":2,"a":1}`), docs(), []string{"a"}, "mongo", cols); err != errDuplicate {
+	if _, _, err = DataDiffChecked(docs(`{"_id":1,"a":1}`, `{"_id":2,"a":1}`), docs(), []string{"a"}, "mongo", cols); err != errDuplicate {
 		t.Error(err)
 	}
-	if got, err = DataDiffChecked(docs(), docs(`{"_id":1,"a":{"b":2}}`), []string{"_id"}, "mongo", nil); err != nil || len(got) != 1 || len(got[0].Set) != 2 {
+	if got, _, err = DataDiffChecked(docs(), docs(`{"_id":1,"a":{"b":2}}`), []string{"_id"}, "mongo", nil); err != nil || len(got) != 1 || len(got[0].Set) != 2 {
 		t.Errorf("into an empty collection: %+v %v", got, err)
 	}
 }
@@ -134,7 +134,7 @@ func TestDocDiffOnServers(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				changes, err := DataDiffChecked(a, b, key, dialect, fc)
+				changes, _, err := DataDiffChecked(a, b, key, dialect, fc)
 				if err != nil {
 					t.Fatal(err)
 				}

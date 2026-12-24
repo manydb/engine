@@ -3,7 +3,9 @@ package oracle
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"manydb/internal/db"
@@ -90,7 +92,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			(SELECT COUNT(*) FROM all_constraints k JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
 				WHERE k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'P' AND kc.column_name = c.column_name),
 			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name),
-			c.default_on_null, c.hidden_column
+			c.default_on_null, c.data_type_owner, c.data_type_mod, c.hidden_column
 		FROM all_tab_cols c WHERE c.owner = :1 AND c.table_name = :2 AND (c.hidden_column = 'NO' OR c.user_generated = 'YES') ORDER BY c.column_id, c.internal_column_id`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
@@ -110,7 +112,10 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	out := make([]db.Column, len(res.Rows))
 	for i, r := range res.Rows {
 		c := db.Column{Name: sqlbase.Str(r[0]), Type: typeName(sqlbase.Str(r[1]), sqlbase.Int(r[2]), sqlbase.Int(r[3]), sqlbase.Str(r[4]), r[5], r[6]),
-			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0, Invisible: sqlbase.Str(r[14]) == "YES"}
+			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0, Invisible: sqlbase.Str(r[16]) == "YES"}
+		if typ := sqlbase.Str(r[1]); r[14] != nil && typ != "XMLTYPE" && typ != "ANYDATA" {
+			c.Shown = shown(ctx, s, c.Name, sqlbase.Str(r[14]), typ, sqlbase.Str(r[15]))
+		}
 		def, onNull := strings.TrimSpace(sqlbase.Str(r[8])), ""
 		if sqlbase.Str(r[13]) == "YES" {
 			if onNull = "ON NULL "; onUpdate[c.Name] {
@@ -140,6 +145,29 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		out[i] = c
 	}
 	return out, nil
+}
+
+var releaseRe = regexp.MustCompile(`Release (\d+)`)
+
+// shown is the expression that a column of a user's type is read with: go-ora decodes no object, VARRAY or nested table.
+// A list of plain values, or a record of them, is read as JSON, which Oracle writes since 19c; for any other type the
+// expression only names it.
+func shown(ctx context.Context, s *sqlbase.Session, col, owner, typ, mod string) string {
+	name := owner + "." + typ
+	if mod != "" { // REF
+		name = mod + " " + name
+	}
+	text := dialect.Literal(name + " (not shown)")
+	if m := releaseRe.FindStringSubmatch(s.Info); mod == "" && m != nil {
+		const plain = "('NUMBER', 'INTEGER', 'SMALLINT', 'DECIMAL', 'FLOAT', 'REAL', 'DOUBLE PRECISION', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR', 'VARCHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2', 'CLOB', 'DATE', 'TIMESTAMP')"
+		res, err := s.Q(ctx, `SELECT 1 FROM all_types t WHERE t.owner = :1 AND t.type_name = :2 AND t.final = 'YES' AND (
+			t.typecode = 'COLLECTION' AND EXISTS (SELECT 1 FROM all_coll_types c WHERE c.owner = t.owner AND c.type_name = t.type_name AND c.elem_type_owner IS NULL AND c.elem_type_name IN `+plain+`)
+			OR t.typecode = 'OBJECT' AND NOT EXISTS (SELECT 1 FROM all_type_attrs a WHERE a.owner = t.owner AND a.type_name = t.type_name AND (a.attr_type_owner IS NOT NULL OR a.attr_type_name NOT IN `+plain+`)))`, owner, typ)
+		if release, _ := strconv.Atoi(m[1]); release >= 19 && err == nil && len(res.Rows) == 1 {
+			text = "JSON_QUERY(JSON_OBJECT('v' VALUE " + q(col) + " NULL ON NULL RETURNING CLOB), '$.v' RETURNING CLOB)"
+		}
+	}
+	return "CASE WHEN " + q(col) + " IS NOT NULL THEN " + text + " END"
 }
 
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {

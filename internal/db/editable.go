@@ -24,6 +24,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 
 // editableSelect also says where the table's name is written: stmt[at:to].
 func editableSelect(stmt, dialect string) (schema, table string, at, to int, ok bool) {
+	defer stopPanic(func() { ok = false })
 	toks, good := lexSelect(stmt, dialect)
 	if !good || len(toks) == 0 || !strings.EqualFold(toks[0].s, "select") || toks[0].quoted {
 		return

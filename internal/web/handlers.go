@@ -254,7 +254,7 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	}
 	o, err := s.o.Connect(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	defer o.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -263,6 +263,15 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return map[string]any{"ok": true, "serverInfo": o.Sess.ServerInfo()}, nil
+}
+
+// notOpened is the answer for a connection that did not open; advice is the sentence about what to check, when there is one.
+func notOpened(err error) error {
+	e := &apiErr{Code: http.StatusBadRequest, Msg: err.Error()}
+	if s := db.AdviceOf(err); s != "" {
+		e.Extra = map[string]any{"advice": s}
+	}
+	return e
 }
 
 // askPassword fills in the typed password of a password = "ask" connection, or asks the client for it.
@@ -340,7 +349,7 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	}
 	ss, err := s.newSession(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	if s.o.State != nil { // sort "recent" in both UIs
 		_ = s.o.State.TouchConnected(c.Name)
@@ -976,6 +985,14 @@ func (ss *session) dropResult(rid string) {
 
 // ---- plan and apply -----------------------------------------------------------------
 
+// dropPlan gives a preview back whose dialog was closed. One that is being sent is not touched.
+func (s *Server) dropPlan(ss *session, r *http.Request) (any, error) {
+	ss.mu.Lock()
+	ss.forgetPlan(r.PathValue("pid"))
+	ss.mu.Unlock()
+	return nil, nil
+}
+
 type stmtJSON struct {
 	Display  string `json:"display"`
 	ReadOnly bool   `json:"readOnly"`
@@ -993,14 +1010,19 @@ func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID stri
 	}
 	id := randID(6)
 	ss.mu.Lock()
-	p := &plan{stmts: stmts, src: resultID}
+	p := &plan{stmts: stmts, src: resultID, size: planBytes(stmts)}
+	for old, q := range ss.plans { // the page plans the changes of a result again when the earlier preview is closed
+		if resultID != "" && q.src == resultID {
+			ss.forgetPlan(old)
+		}
+	}
 	if from != nil {
 		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
 	}
-	ss.plans[id] = p
+	ss.keepPlan(id, p)
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
 	for i, st := range stmts {
@@ -1128,7 +1150,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	p, ok := ss.plans[req.PlanID]
 	if !ok {
 		ss.mu.Unlock()
-		return nil, bad("unknown or already applied plan; preview again")
+		return nil, bad("this preview is no longer kept: it was sent already, or newer previews took its place; nothing was sent now, preview the change again")
 	}
 	if ss.applying {
 		ss.mu.Unlock()
@@ -1140,11 +1162,11 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	defer acancel()
 	run := &applyRun{plan: req.PlanID, cancel: acancel}
 	ss.applying, ss.apply = true, run
-	delete(ss.plans, req.PlanID)
+	ss.forgetPlan(req.PlanID)
 	ss.mu.Unlock()
 	defer func() { ss.mu.Lock(); ss.applying, ss.apply = false, nil; ss.mu.Unlock() }()
 	stmts := p.stmts
-	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
+	restore := func() { ss.mu.Lock(); ss.keepPlan(req.PlanID, p); ss.mu.Unlock() }
 	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
@@ -1179,7 +1201,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	ss.mu.Unlock()
 	if err != nil {
 		saved := db.SavedChanges(stmts, err)
-		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
+		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			for _, st := range stmts {
 				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())

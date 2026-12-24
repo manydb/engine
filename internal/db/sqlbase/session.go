@@ -375,7 +375,7 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	}
 	var names []string
 	for _, c := range cols {
-		if !c.Invisible && (s.E.Searchable == nil || s.E.Searchable(c.Type)) { // a match in a column that is not shown looks like none
+		if c.Shown == "" && !c.Invisible && (s.E.Searchable == nil || s.E.Searchable(c.Type)) { // a match in a column that is not shown looks like none
 			names = append(names, c.Name)
 		}
 	}
@@ -757,12 +757,25 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if ran < len(stmts) {
 		shown = stmts[ran].Shown()
 	}
-	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
+	sb, ok := s.B.(*SQLBackend)
+	if atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
 		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
 		if !atomic && s.E.Caps.Transactions && ok && sb.script == nil && sb.Opts.Answered != nil && sb.Opts.Answered(err) { // the server refused the first one
 			return db.NothingSaved(failed)
 		}
 		return failed
+	}
+	if db.CanTakeBack(stmts[:ran]) {
+		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		if !ok || sb.Opts.Answered == nil || !sb.Opts.Answered(err) {
+			return db.TakeBack(stmts, ran, failed, nil)
+		}
+		return db.TakeBack(stmts, ran, failed, func(undo string) error {
+			uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+			defer cancel()
+			_, err := s.B.Run(uctx, []db.Statement{{Text: undo}}, false)
+			return err
+		})
 	}
 	return db.StoppedAt(ran, fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
 		ran+1, shown, err, ran, len(stmts), s.E.Label))

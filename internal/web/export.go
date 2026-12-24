@@ -62,9 +62,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if req.Offset < 0 {
 		return nil, bad("offset must not be negative")
 	}
-	sess := ss.o.Sess
+	sess, cfg := ss.o.Sess, s.cfg() // the settings as they are now: the export dialog shows the same ones
 	o := export.Options{
-		Format: export.Format(req.Format), CSV: s.o.Cfg.CSV, Columns: req.Columns, Invisible: req.Invisible, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
+		Format: export.Format(req.Format), CSV: cfg.CSV, Columns: req.Columns, Invisible: req.Invisible, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
 		Table: req.Ref.Name, Dialect: sess.Caps().Lexer(), Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
 	}
 	if o.Table == "" {
@@ -79,7 +79,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if req.NullAs != nil {
 		o.CSV.NullAs = *req.NullAs
 	}
-	o.NoHeader = !s.o.Cfg.Export.Header
+	o.NoHeader = !cfg.Export.Header
 	if req.Header != nil {
 		o.NoHeader = !*req.Header
 	}
@@ -224,7 +224,7 @@ func mimeAttachment(name string) string {
 // {date} {time}) with export.Filename and adds the extension unless the pattern already ends with it.
 func (ss *session) exportName(pattern, table, ext string) string {
 	if pattern == "" {
-		pattern = ss.srv.o.Cfg.Export.Filename
+		pattern = ss.srv.cfg().Export.Filename
 	}
 	if pattern == "" {
 		pattern = "{table}-{date}"
