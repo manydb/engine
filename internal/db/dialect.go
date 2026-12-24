@@ -46,6 +46,8 @@ type Dialect struct {
 	// binary are the columns that hold bytes: a filter value spelled \x and hex digits, as cells show them, is bound as
 	// bytes (see WithColumns).
 	binary map[string]bool
+	// oracle are the types of Oracle's columns: a CLOB, say, is compared with a function (see OracleCompare).
+	oracle map[string]string
 	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
 	loose map[string]bool
 	// flag are SQLite's BOOLEAN columns: true and false are stored as 1 and 0 there, and by some programs as text.

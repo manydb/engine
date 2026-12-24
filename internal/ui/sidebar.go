@@ -1062,14 +1062,16 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	if s.w.caps.NoDrop {
 		return s.w.cannot("drop or truncate tables")
 	}
-	if refs := s.markedRefs(); len(refs) > 0 { // marked tables win over the one under the cursor
+	var ref db.ObjRef
+	if refs := s.markedRefs(); len(refs) > 1 { // marked tables win over the one under the cursor
 		return s.adminMany(op, refs)
-	}
-	r, ok := s.current()
-	if !ok || r.kind != sbObject {
+	} else if len(refs) == 1 { // asked by its name, not as "1 table": a search may hide it
+		ref = refs[0]
+	} else if r, ok := s.current(); ok && r.kind == sbObject {
+		ref = r.obj.ObjRef
+	} else {
 		return nil
 	}
-	ref := r.obj.ObjRef
 	if slices.Contains(s.w.caps.NoDropKinds, ref.Kind) { // the menu does not offer it, a key still comes here
 		return s.w.cannot(string(op) + " a " + string(ref.Kind))
 	}
@@ -1079,6 +1081,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 			if err != nil {
 				return nil
 			}
+			s.marks = nil
 			return tea.Batch(s.w.closeTabsFor(ref, op == db.OpDropObject), s.load(), s.w.a.did("%s %s done", op, ref.Name))
 		})
 	}

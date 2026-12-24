@@ -212,8 +212,8 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 				j.lines = append(j.lines, line)
 			}
 		}))
+		ss.clearColCache() // also after an error: a part may be there
 		if err == nil {
-			ss.clearColCache()
 			ss.record(display, "backup", 0, "")
 		}
 		if err != nil && req.NewDatabase != "" && len(create) == 0 {

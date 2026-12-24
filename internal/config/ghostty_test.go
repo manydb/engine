@@ -79,3 +79,42 @@ func TestGhosttyQuietTextIsReadable(t *testing.T) {
 	}
 	t.Logf("%d colours kept, %d are the text colour, of %d", kept, stopped, 3*len(GhosttyThemes()))
 }
+
+// Errors, warnings and successes can be read in every theme: a colour that could be read before is kept, another one keeps its hue.
+func TestGhosttyMessagesAreReadable(t *testing.T) {
+	_, themes := ghosttyThemes()
+	kept, stopped := 0, 0
+	for _, name := range GhosttyThemes() {
+		p, _, _ := GhosttyPalette(name)
+		on := func(c string) float64 { // on the page and the sidebar, plain and under a tint of 8 % of the colour itself
+			worst := 21.0
+			for _, g := range []string{p["window_bg"], p["sidebar_bg"]} {
+				worst = min(worst, Contrast(c, g), Contrast(c, Blend(g, c, 0.08)))
+			}
+			return worst
+		}
+		for key, ansi := range map[string]int{"error": 1, "ok": 2, "warn": 3} {
+			c, first := p[key], themes[name].c[ansi]
+			if b := themes[name].c[ansi+8]; dist(b, p["window_bg"]) > dist(first, p["window_bg"]) {
+				first = b
+			}
+			switch {
+			case on(first) >= 4.5:
+				if kept++; c != first {
+					t.Errorf("%s: %s is %s, want the theme's %s", name, key, c, first)
+				}
+			case on(c) >= 4.5:
+			case max(on("#ffffff"), on("#000000")) < 4.5: // no colour can be read on both
+				if stopped++; on(c) < on(first) {
+					t.Errorf("%s: %s went from %.2f:1 to %.2f:1", name, key, on(first), on(c))
+				}
+			default:
+				t.Errorf("%s: %s %s has %.2f:1, the theme's %s %.2f:1", name, key, c, on(c), first, on(first))
+			}
+		}
+	}
+	if stopped > 6 {
+		t.Errorf("%d colours stay below 4.5:1, want no more than the 6 of the two themes with a background of middle lightness", stopped)
+	}
+	t.Logf("%d of %d colours kept, %d stay below 4.5:1", kept, 3*len(GhosttyThemes()), stopped)
+}

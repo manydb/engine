@@ -746,7 +746,16 @@ func (e *sqlEnc) head(cols, types []string) error {
 func (e *sqlEnc) row(vals []any) error {
 	lits := make([]string, len(vals))
 	for i, v := range vals {
+		if e.d.Name == "oracle" && e.types[i] == "anydata" && !db.IsNull(v) {
+			return fmt.Errorf("column %d is an ANYDATA, whose values cannot be written as SQL: leave the column out", i+1)
+		}
 		lits[i] = e.lit(v, e.types[i])
+	}
+	if e.d.Name == "oracle" {
+		if b := e.oracleBlock(vals, lits); b != "" {
+			_, err := io.WriteString(e.w, b)
+			return err
+		}
 	}
 	_, err := io.WriteString(e.w, e.ins+strings.Join(lits, ", ")+e.end)
 	return err
@@ -763,6 +772,9 @@ func (e *sqlEnc) lit(v any, typ string) string {
 	zoned := e.d.Name == "oracle" && (strings.Contains(typ, "time zone") || strings.HasPrefix(typ, "timestamptz"))
 	switch x := v.(type) {
 	case string:
+		if e.d.Name == "oracle" && typ == "bfile" && strings.HasPrefix(x, "BFILENAME('") { // as the driver spells one
+			return x
+		}
 		if zoned {
 			return "TIMESTAMP " + e.d.Literal(x)
 		}

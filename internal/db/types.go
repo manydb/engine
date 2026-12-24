@@ -329,6 +329,10 @@ const (
 // such as {"$oid": "..."} or {"$ss": [...]}.
 type JSONValue string
 
+// DocValue is a value cut out of a Result.Docs document, in the engine's own JSON form: it is stored exactly as it was
+// there. A JSONValue may come from a program that knows no dates or 64-bit numbers, so the field's type helps to read it.
+type DocValue string
+
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
 // JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
 // the way.
@@ -385,6 +389,7 @@ type Conversion struct {
 	Ref          ObjRef
 	Column, Type string   // the column as it is called before the plan runs, and its new type
 	Undo         []string // statements that give it the old type again
+	Hide         bool     // the column is masked: an error must not show its values
 }
 
 func (s Statement) Shown() string {

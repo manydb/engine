@@ -17,9 +17,10 @@ func HoldsMasked(v any) bool {
 		return false
 	}
 	s := FormatValue(v)
-	if j, ok := v.(JSONValue); ok { // a text in quotes
+	switch v.(type) {
+	case JSONValue, DocValue: // a text in quotes
 		var t string
-		if json.Unmarshal([]byte(j), &t) == nil {
+		if json.Unmarshal([]byte(s), &t) == nil {
 			s = t
 		}
 	}

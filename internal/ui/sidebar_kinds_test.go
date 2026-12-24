@@ -112,7 +112,7 @@ func TestTriggerNamedLikeATable(t *testing.T) {
 		t.Fatalf("marked %+v", refs)
 	}
 	h.pump(sb.adminOp(db.OpDropObject))
-	setField(t, h, "confirm", "1")
+	setField(t, h, "confirm", "customers")
 	h.press("enter")
 	if len(h.fake.applied) != 1 || len(h.fake.applied[0]) != 1 {
 		t.Errorf("applied %+v", h.fake.applied)

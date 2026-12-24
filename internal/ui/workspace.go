@@ -356,23 +356,26 @@ func (w *Workspace) log(sql string, dur time.Duration, err error) {
 // record writes an executed statement to the console and, when it changed something or came from
 // the user, to the per-connection history.
 func (w *Workspace) record(sql, source string, dur time.Duration, err error) {
-	w.recordCommit("", sql, source, dur, err, "", "")
+	w.recordOn("", sql, source, dur, err)
 }
 
-// recordCommit is record for a statement of a commit whose rows were logged (original) under the id commit, and for one
-// that ran on another database than the workspace is on (on, else "").
-func (w *Workspace) recordCommit(on, sql, source string, dur time.Duration, err error, original, commit string) {
+// recordOn is record for a statement that ran on another database than the workspace is on (on, else "").
+func (w *Workspace) recordOn(on, sql, source string, dur time.Duration, err error) {
 	w.log(sql, dur, err)
 	unknown := db.OutcomeUnknown(err)
 	if (err == nil || unknown) && strings.TrimSpace(sql) != "" {
-		w.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Original: original, Commit: commit, Unknown: unknown})
-		w.sb.hist = nil // reload lazily
-		if m := w.a.d.Hist.Trouble(); m != "" {
-			m = "it ran, but was " + m
-			w.console.AddLine(store.ConsoleLine{SQL: "-- " + m, Failed: true})
-			w.a.toast, w.a.toastErr, w.a.trouble = marks(m), true, m
-			w.a.toastSeq++ // it stays until the next toast, which repeats it
-		}
+		w.addHistory(store.HistoryEntry{Database: cmp.Or(on, w.sess.CurrentDatabase()), SQL: sql, Duration: dur, Source: source, Unknown: unknown})
+	}
+}
+
+func (w *Workspace) addHistory(e store.HistoryEntry) {
+	w.a.d.Hist.Append(w.conn.Name, e)
+	w.sb.hist = nil // reload lazily
+	if m := w.a.d.Hist.Trouble(); m != "" {
+		m = "it ran, but was " + m
+		w.console.AddLine(store.ConsoleLine{SQL: "-- " + m, Failed: true})
+		w.a.toast, w.a.toastErr, w.a.trouble = marks(m), true, m
+		w.a.toastSeq++ // it stays until the next toast, which repeats it
 	}
 }
 
@@ -718,12 +721,13 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 		if m.original != "" {
 			commit = fmt.Sprintf("%012x", rand.Uint64()&(1<<48-1))
 		}
-		for i, s := range m.stmts {
-			orig := ""
-			if i == 0 {
-				orig = m.original
+		for _, s := range m.stmts {
+			w.log(s.Shown(), m.dur/time.Duration(len(m.stmts)), m.err)
+		}
+		if unknown := db.OutcomeUnknown(m.err); m.err == nil || unknown {
+			for _, e := range commitlog.Entries(w.caps.Lexer(), m.stmts, m.dur, store.HistoryEntry{Database: w.sess.CurrentDatabase(), Original: m.original, Commit: commit, Unknown: unknown}) {
+				w.addHistory(e)
 			}
-			w.recordCommit("", s.Shown(), "gui", m.dur/time.Duration(max(1, len(m.stmts))), m.err, orig, commit)
 		}
 		var note tea.Cmd
 		if m.err != nil && stopped && m.atomic && !db.OutcomeUnknown(m.err) {
