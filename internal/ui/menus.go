@@ -243,7 +243,7 @@ func (s *sidebar) pickItemColour(ref db.ObjRef) tea.Cmd {
 	for _, c := range diagramPalette[1:] { // the same palette the diagram's `c` offers; the value stored is its ANSI code
 		items = append(items, pickItem{Label: c.Name, Detail: c.Code, Value: c.Code})
 	}
-	s.w.a.push(&pickerDlg{title: "Colour of " + ref.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	s.w.a.push(&pickerDlg{title: "Colour of " + ref.Name, items: items, sel: itemAt(items, s.w.diagramColors()[key]), onPick: func(it pickItem, _ bool) tea.Cmd {
 		st, conn := s.w.a.d.State, s.w.conn.Name
 		cols := s.w.diagramColors() // migrated to codes
 		if code := it.Value.(string); code == "" {

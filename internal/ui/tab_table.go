@@ -27,6 +27,9 @@ const (
 	viewTree
 )
 
+// viewActions are the actions that show each view.
+var viewActions = map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}
+
 var viewNames = map[int]string{viewData: "Data", viewStructure: "Structure", viewIndex: "Index", viewDDL: "DDL", viewJSON: "Json", viewTree: "Tree"}
 
 // viewList is the footer order; Index exists only where the engine has indexes, Json and Tree only for document engines.
@@ -109,6 +112,7 @@ type tableTab struct {
 	}
 	tree    *docTree
 	jsonTop int
+	viewAt  func(x int) string // the action of the view whose name the footer shows at cell x; "" for none
 }
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
@@ -1795,12 +1799,21 @@ func (t *tableTab) footer(th Theme, W int) string {
 	active := 0
 	for i, id := range t.viewList() {
 		names = append(names, viewNames[id])
-		keys = append(keys, t.keyFor(map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}[id]))
+		keys = append(keys, t.keyFor(viewActions[id]))
 		if id == t.view {
 			active = i
 		}
 	}
-	left := th.segmented(names, keys, active)
+	draw := func(keys []string, from, to int) string { // the views [from, to), for the pointer too
+		t.viewAt = func(x int) string {
+			if i := segmentAt(names[from:to], keys, active-from, x); i >= 0 {
+				return viewActions[t.viewList()[from+i]]
+			}
+			return ""
+		}
+		return th.segmented(names[from:to], keys, active-from)
+	}
+	left := draw(keys, 0, len(names))
 	// short is right without what can be left out, when it has a warning that has to stay
 	right, short := "", ""
 	if t.ws.applying { // a commit can wait for another session's lock for a long time
@@ -1854,12 +1867,12 @@ func (t *tableTab) footer(th Theme, W int) string {
 	}
 	gap := W - width(left) - width(right) - 1
 	if gap < 1 { // not enough room for the keys: names only, the frame hint still lists the keys
-		left = th.segmented(names, nil, active)
+		left = draw(nil, 0, len(names))
 		gap = W - width(left) - width(right) - 1
 	}
 	if gap < 1 && short != "" {
 		if right, gap = short, W-width(left)-width(short)-1; gap < 1 {
-			left = th.segmented(names[active:active+1], nil, 0)
+			left = draw(nil, active, active+1)
 			gap = W - width(left) - width(right) - 1
 		}
 	}

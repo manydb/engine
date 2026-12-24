@@ -3,12 +3,14 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 
+	"manydb/internal/backup"
 	"manydb/internal/db"
 )
 
@@ -88,4 +90,56 @@ func TestAStoppedJobSaysWhatStays(t *testing.T) {
 	if s := w.jobs[0].status(""); s != "■ stopped (rolled back, no rows were imported)" {
 		t.Error(s)
 	}
+}
+
+// #994: the list cuts the reason of a failed job; Enter opens all of it with what the tool printed, and c copies it.
+func TestAFailedJobShowsItsWholeMessage(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.size(80, 24)
+	w := h.a.ws()
+	why := "row 7: the value of \"price\" is not a number, " + strings.Repeat("and more of the reason ", 8) + "END-OF-REASON\nDETAIL: a second\tline"
+	h.pump(w.job("import a.csv", func(context.Context, db.Session, func(func() tea.Cmd)) error { return errors.New(why) }, nil))
+	h.a.run("jobs")
+	_, y := h.at("✗ row 7")
+	if row := strings.Split(h.screen(), "\n")[y]; !strings.Contains(row, "…") || strings.Contains(row, "END-OF-REASON") {
+		t.Errorf("the cut row does not show that it is cut: %q", row)
+	}
+	h.want("↵  message")
+	h.fits("jobs")
+	h.press("enter")
+	h.want("END-OF-REASON")
+	h.want("DETAIL: a second  line")
+	h.fits("message")
+	h.press("esc")
+	h.want("Background jobs") // back in the list
+
+	out := &backup.Output{}
+	for i := 1; i <= 6000; i++ {
+		out.Add(fmt.Sprintf("line %d", i))
+	}
+	out.Add("✗ exit status 1")
+	w.jobs = []*jobEntry{{kind: "restore", title: "restore a.sql", done: true, err: errors.New("exit status 1"), out: out}}
+	h.press("enter")
+	h.want("exit status 1")
+	h.want("Output:")
+	h.want("line 1")
+	h.press("G")
+	h.want("line 6000")
+	h.wantNot("✗ exit status 1") // it stands on top
+	got := w.jobs[0].message()
+	if len(got) != 3+backup.KeepFirst+1+backup.KeepLast-1 {
+		t.Errorf("%d lines", len(got))
+	}
+	h.press("c")
+	h.want("copied the message")
+
+	w.jobs = []*jobEntry{{kind: "export", title: "export a.csv", done: true}} // nothing to read: Enter is the menu, which says so
+	if _, y := h.at("✓ done in"); strings.Contains(strings.Split(h.screen(), "\n")[y], "…") {
+		t.Errorf("a row that fits is marked as cut:\n%s", h.screen())
+	}
+	h.press("enter")
+	h.want("Show message")
+	h.press("down", "enter")
+	h.want("export a.csv has no message")
 }

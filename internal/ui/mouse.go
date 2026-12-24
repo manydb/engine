@@ -197,6 +197,7 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 	case "detail":
 		if w.canDetail() {
 			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
+			return w.clickDetail(h.y-1, double)
 		}
 	case "main":
 		w.focusConsole = false
@@ -260,6 +261,13 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 				}
 			}
 		}
+		if t, ok := w.tab().(*tableTab); ok && (t.view == viewStructure || t.view == viewIndex) && h.y-1 < h.mainH-3 {
+			if _, _, _, ok := t.structAt(h.x-2, h.y-1); ok {
+				t.clickView(h.x-2, h.y-1, false) // the menu acts on the row under the pointer
+				w.focusSB, w.focusDetail, w.focusConsole = false, false, false
+				return t.structMenu()
+			}
+		}
 		if t, ok := w.tab().(*builderTab); ok && t.resY > 0 && h.y-1 > t.resY {
 			t.click(h.x-2, h.y-1, false)
 			return t.resultMenu()
@@ -316,15 +324,24 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 	bx, by := h.x-2, h.y-1 // frame border and padding
 	switch t := w.tab().(type) {
 	case *tableTab:
-		if t.view != viewData {
-			w.focusSB = false
+		w.focusSB, w.focusDetail = false, false
+		if by == h.mainH-3 { // the footer, the last line inside the frame: the names of the views
+			if act := t.viewAt; act != nil && act(bx) != "" {
+				return w.a.run(act(bx))
+			}
 			return nil
+		}
+		if t.view != viewData {
+			return t.clickView(bx, by, double)
 		}
 		gy := by - t.barLines()
-		if gy < 0 || bx < 0 {
+		if bx < 0 {
 			return nil
 		}
-		w.focusSB, w.focusDetail = false, false
+		if gy < 0 {
+			return t.clickFilter(bx, by, double)
+		}
+		t.fb.focus = false // the bar stays open, the keys go to the rows
 		g := t.grid
 		head, edge := g.HeaderAt(bx) // before the editor closes: its column is wider until then
 		row, col, ok := g.CellAt(bx, gy)
@@ -364,8 +381,95 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			t.focusResults = len(t.res) > 0
 			return t.clickResults(bx, by-edH-1, double)
 		}
+	default: // the assistant has one place to type
+		w.focusSB, w.focusDetail = false, false
 	}
 	return nil
+}
+
+// clickDetail puts the cursor of the row details on the field drawn at line y; a double click is Enter.
+func (w *Workspace) clickDetail(y int, double bool) tea.Cmd {
+	g := w.detailGrid()
+	if g == nil {
+		return nil
+	}
+	g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
+	if y < 0 || y >= len(w.detailField) || w.detailField[y] < 0 {
+		return nil
+	}
+	g.MoveField(w.detailField[y] - g.col)
+	if double {
+		return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return nil
+}
+
+// detailGrid is the grid whose row the details show, nil for none.
+func (w *Workspace) detailGrid() *Grid {
+	if t, ok := w.tab().(*tableTab); ok {
+		return t.grid
+	}
+	if q := queryOf(w.tab()); q != nil {
+		return q.detailGrid()
+	}
+	return nil
+}
+
+// wheelTo lends the keyboard to the pane under the pointer for one turn of the wheel; back returns it to where it was.
+// ok is false where the wheel does nothing: the console shows its last lines until it has the keys, sideways in the
+// sidebar would open what is highlighted, and the row details stay on a field that is being edited in the grid.
+func (a *App) wheelTo(x, y int, sideways bool) (back func(), ok bool) {
+	w := a.ws()
+	if w == nil || !a.inWS || len(a.overlays) > 0 {
+		return func() {}, true
+	}
+	h := w.hitTest(x, y)
+	sb, detail, console, group := w.focusSB, w.focusDetail, w.focusConsole, w.panes.pane
+	undo := func() {}
+	back = func() {
+		undo()
+		w.focusGroup(group)
+		w.focusSB, w.focusDetail, w.focusConsole = sb, detail, console
+	}
+	switch h.pane {
+	case "console":
+		return back, w.consoleFocused()
+	case "sidebar":
+		w.focusSB, w.focusDetail, w.focusConsole = true, false, false
+		return back, !sideways
+	case "detail":
+		if g := w.detailGrid(); g != nil && g.Editing() { // what is being typed belongs to the field it was typed in
+			return back, false
+		}
+		if q := queryOf(w.tab()); q != nil { // canDetail moves it
+			was := q.focusResults
+			undo = func() { q.focusResults = was }
+		}
+		if w.canDetail() {
+			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
+		}
+	case "main":
+		w.focusGroup(h.group)
+		if w.tab() == nil || w.panes.split && w.panes.pane != h.group {
+			break
+		}
+		w.focusSB, w.focusDetail, w.focusConsole = false, false, false
+		by := h.y - 1
+		if t, ok := w.tab().(*tableTab); ok && t.view == viewData && t.fb.focus && by >= t.barLines() {
+			t.fb.focus = false
+			undo = func() { t.fb.focus = true }
+		}
+		if q := queryOf(w.tab()); q != nil && len(q.res) > 0 {
+			was := q.focusResults
+			undo = func() { q.focusResults = was }
+			if t, ok := w.tab().(*builderTab); ok {
+				q.focusResults = t.resY > 0 && by >= t.resY
+			} else if edH, resH := q.layout(h.mainH - 2); resH > 0 {
+				q.focusResults = by > edH
+			}
+		}
+	}
+	return back, true
 }
 
 // clickResults handles a click at (x, y) of the results pane, whose first line is the result tabs: a tab is shown,

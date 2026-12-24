@@ -553,6 +553,45 @@ func railView(th Theme, g *Grid, W, H int, pk func(r *gridRow) bool) string {
 	return strings.Join(lines, "\n")
 }
 
+// structAt maps a cell of the Structure or Index view to its grid and the row and column there.
+func (t *tableTab) structAt(x, y int) (g *Grid, row, col int, ok bool) {
+	if g = t.editGrid(); g == nil || t.structErr != "" || !t.structLoaded && !t.creating {
+		return nil, 0, 0, false
+	}
+	if t.creating && t.view == viewStructure { // the line that names the new table
+		y--
+	}
+	row, col, ok = g.CellAt(x-2, y) // 2: railView's rail
+	return g, row, col, ok
+}
+
+// clickView handles a click in a view other than the data: the cursor goes there, a double click is Enter.
+func (t *tableTab) clickView(x, y int, double bool) tea.Cmd {
+	switch t.view {
+	case viewStructure, viewIndex:
+		g, row, col, ok := t.structAt(x, y)
+		if g != nil {
+			g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
+		}
+		if !ok {
+			return nil
+		}
+		g.row, g.col, g.selecting = row, col, false
+		g.scroll()
+	case viewTree:
+		if t.tree == nil || t.tree.top+y >= len(t.tree.rows()) {
+			return nil
+		}
+		t.tree.sel = t.tree.top + y
+	default: // DDL and Json are text without a cursor
+		return nil
+	}
+	if double {
+		return t.ws.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return nil
+}
+
 // ---- input ------------------------------------------------------------------------------
 
 func (t *tableTab) editGrid() *Grid {
@@ -630,8 +669,13 @@ func (t *tableTab) structInput(msg tea.Msg) tea.Cmd {
 }
 
 func (t *tableTab) structAdd(g *Grid) tea.Cmd {
-	if g == nil || !g.AddRow() {
+	if g == nil || !g.Editable {
 		return t.ws.a.say("%s cannot be edited", t.ref.Name)
+	}
+	if t.view == viewStructure && !t.creating && !t.ws.caps.ReorderColumns {
+		g.addRowAt(len(g.Rows)) // the server puts it there, wherever the cursor is
+	} else {
+		g.AddRow()
 	}
 	g.GoCol(1-boolInt(t.view == viewIndex), false)
 	return nil
@@ -694,7 +738,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				items = append(items, pickItem{Label: strings.ReplaceAll(ty, `\ `, " "), Value: strings.ReplaceAll(ty, `\ `, " ")})
 			}
 			items = append(items, pickItem{Label: "Other…", Value: setValueExpr{}}) // free text stays possible
-			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scType))
+			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Data type", []formField{{Key: "t", Label: "Type", Kind: fText, Hint: "e.g. varchar(64), numeric(12,4)"}}, func(m map[string]string) tea.Cmd {
 						if ty := strings.TrimSpace(m["t"]); ty != "" {
@@ -726,7 +771,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				}
 			}
 			items = append(items, pickItem{Label: "Advanced…", Value: setValueExpr{}})
-			t.ws.a.push(&pickerDlg{title: "Default value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scDefault))
+			t.ws.a.push(&pickerDlg{title: "Default value", items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Advanced: default expression", []formField{{Key: "expr", Label: "Expression", Kind: fText}}, func(m map[string]string) tea.Cmd {
 						if e := strings.TrimSpace(m["expr"]); e != "" {
