@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -638,6 +640,9 @@ func (s *session) Atomic(stmts []db.Statement) bool {
 	if s.crdb && db.ChangesSchema(stmts) {
 		return false
 	}
+	if newValuesFirst(stmts) > 0 {
+		return false
+	}
 	return wantTx(s.caps.Transactions, stmts) || len(stmts) == 1 && !concurrently(stmts[0].Text)
 }
 
@@ -659,6 +664,15 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if err := noCopy(stmts); err != nil {
 		return err
 	}
+	if n := newValuesFirst(stmts); n > 0 {
+		if err := s.Apply(ctx, stmts[:n]); err != nil {
+			return err
+		}
+		if err := s.Apply(ctx, stmts[n:]); err != nil {
+			return db.StoppedAt(n, fmt.Errorf("%w\nThe new values of the enum types are saved: the first %d of the %d statements", err, n, len(stmts)))
+		}
+		return nil
+	}
 	db.YieldCursors(db.CursorServer(s.c))
 	defer s.forgetAllDefinitions()
 	s.colMu.Lock()
@@ -673,6 +687,26 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	return s.applyBody(ctx, stmts)
+}
+
+var addValueRe = regexp.MustCompile(`^ALTER TYPE .+ ADD VALUE ('(?:[^']|'')*')(?: (?:BEFORE|AFTER) '(?:[^']|'')*')?$`)
+
+// newValuesFirst is how many statements a schema diff has up to its last ALTER TYPE ... ADD VALUE, when a later one uses such a
+// value: the server refuses that until the value is committed. 0 = the batch stays whole.
+func newValuesFirst(stmts []db.Statement) int {
+	n, used := 0, false
+	var values []string
+	for i, st := range stmts {
+		if m := addValueRe.FindStringSubmatch(st.Text); m != nil {
+			n, values = i+1, append(values, m[1])
+			continue
+		}
+		used = used || slices.ContainsFunc(values, func(v string) bool { return strings.Contains(st.Text, strings.Trim(v, "'")) })
+	}
+	if !used || n == len(stmts) {
+		return 0
+	}
+	return n
 }
 
 func noCopy(stmts []db.Statement) error {

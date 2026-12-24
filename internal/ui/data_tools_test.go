@@ -272,3 +272,22 @@ func TestSQLiteDiffRunsAgain(t *testing.T) {
 		t.Fatal("a table that the run did not make was dropped")
 	}
 }
+
+// A diff that finds nothing says what it did not compare, and an object that has no statements is not "the same".
+func TestSchemaDiffSaysWhatItLeftOut(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{"public": {}, "app": {}}
+	diff := func() {
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		h.press("enter")
+	}
+	diff()
+	h.want("No differences: the two schemas have the same structure.")
+	h.want("owners and grants")
+	h.press("esc")
+	h.fake.tables["app"] = []db.Object{{ObjRef: db.ObjRef{Schema: "app", Name: "v", Kind: db.KindView}}}
+	diff()
+	h.want("views: only in the other schema: v")
+}

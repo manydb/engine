@@ -925,6 +925,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	for _, ck := range d.checks {
 		cols := d.checkCols[ck[0]]
+		if n.Exact && !slices.ContainsFunc(n.Checks, func(c db.Check) bool { return c.Name == ck[0] }) { // a schema diff drops it before, or adds it anew after
+			continue
+		}
 		if renamed(cols) {
 			return nil, fmt.Errorf("rename a column of the check constraint %s in a change of its own, before or after this one", ck[0])
 		}

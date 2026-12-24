@@ -68,6 +68,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		var nstmts, ndrops int
 		var mig *tools.Migration
 		var left tools.NotPlanned
+		var same string
 		return w.job("schema diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -98,20 +99,20 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				}
 				return err
 			}
-			a, err := tools.ReadTables(ctx, sess, from, prog("FROM"))
+			a, err := tools.ReadSchema(ctx, sess, from, prog("FROM"))
 			if err != nil {
 				return slow(err)
 			}
-			b, err := tools.ReadTables(ctx, other, to, prog("TO"))
+			b, err := tools.ReadSchema(ctx, other, to, prog("TO"))
 			if err != nil {
 				return slow(err)
 			}
-			tools.Rebase(b, from) // the statements run against FROM, so a table is the same table in both
+			same = tools.SameText(a, b)
 			if v["as"] == asMigration {
-				mig, err = tools.PlanMigration(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
+				mig, err = tools.Migrate(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
 				return err
 			}
-			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, sess.Caps().Dialect)
+			keep, drops, err := tools.Compare(a, b, sess.PlanTable, sess.Caps().Dialect)
 			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
@@ -125,9 +126,10 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				return "schema diff: check both scripts, then save them", w.previewMigration(mig)
 			}
 			if mig != nil && len(mig.Kept) > 0 {
-				return fmt.Sprintf("nothing to migrate: %s only in FROM stay", plural(len(mig.Kept), "table")), nil
+				return "nothing to migrate: only " + strings.Join(mig.Kept, ", ") + " would go, and dropping tables is off", nil
 			}
 			if nstmts == 0 && ndrops == 0 {
+				w.a.push(&textViewDlg{title: "Schema diff", lines: []string{same}})
 				return "the schemas are the same", nil
 			}
 			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement"))
@@ -212,11 +214,15 @@ func schemaDiffText(keep, drops []db.Statement, withDrops bool, left []string) s
 		}
 	}
 	fmt.Fprintf(&sb, "-- schema diff: %s", plural(len(keep), "statement"))
+	noun := "DROP TABLE"
+	if slices.ContainsFunc(drops, func(s db.Statement) bool { return !strings.HasPrefix(s.Text, "DROP TABLE") }) {
+		noun = "DROP TABLE or DROP TYPE statement"
+	}
 	if len(drops) > 0 {
 		if withDrops {
-			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), "DROP TABLE"))
+			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), noun))
 		} else {
-			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), "DROP TABLE"))
+			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), noun))
 		}
 	}
 	sb.WriteString("\n")

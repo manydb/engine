@@ -59,7 +59,10 @@ type Engine struct {
 	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
 	// Source is db.TableDef.Source; PlanTable plans a change between two tables that have one, handled false falls through to
 	// the generic planner.
-	Source    func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	Source func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	// Checks and Rest are what a schema diff reads besides, see db.CheckReader and db.SchemaRester.
+	Checks    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Check, error)
+	Rest      func(ctx context.Context, s *Session, schema string) (*db.SchemaRest, error)
 	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
@@ -273,6 +276,20 @@ func (s *Session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 		return nil, nil
 	}
 	return s.E.Source(ctx, s, s.Full(ref))
+}
+
+func (s *Session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if s.E.Checks == nil {
+		return nil, nil
+	}
+	return s.E.Checks(ctx, s, s.Full(ref))
+}
+
+func (s *Session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if s.E.Rest == nil {
+		return nil, nil
+	}
+	return s.E.Rest(ctx, s, schema)
 }
 
 func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {

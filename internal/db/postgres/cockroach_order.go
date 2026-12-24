@@ -183,7 +183,7 @@ func crdbMiddle(old, new *db.TableDef) (mid, was *db.TableDef) {
 	}
 	o, _ := db.FollowRenames(old, &m)
 	w := m
-	w.Indexes, w.ForeignKeys = o.Indexes, o.ForeignKeys
+	w.Indexes, w.ForeignKeys, w.Checks = o.Indexes, o.ForeignKeys, o.Checks
 	w.Columns = slices.Clone(m.Columns)
 	for i, c := range w.Columns {
 		w.Columns[i].OrigName = c.Name
@@ -233,6 +233,9 @@ func crdbSteps(keys []db.Statement, was *db.TableDef, cons map[string]constraint
 		taken[ident(x.Name)] = true
 	}
 	for _, x := range was.ForeignKeys {
+		taken[ident(x.Name)] = true
+	}
+	for _, x := range was.Checks {
 		taken[ident(x.Name)] = true
 	}
 	for _, st := range keys {
@@ -303,6 +306,11 @@ func crdbPutBack(drop string, was *db.TableDef, cons map[string]constraint) (str
 	}
 	for i := range was.ForeignKeys {
 		tries = append(tries, without(-1, i))
+	}
+	for i := range was.Checks {
+		t := *was
+		t.Checks = slices.Delete(slices.Clone(was.Checks), i, i+1)
+		tries = append(tries, &t)
 	}
 	for _, t := range tries {
 		if st, err := planAlter(was, t, cons, constraint{}); err != nil || len(st) != 1 || st[0].Text != drop {

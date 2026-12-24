@@ -211,6 +211,8 @@ func (s *Session) fkSQL(fk db.ForeignKey) string {
 	return t
 }
 
+func (s *Session) checkSQL(c db.Check) string { return "CONSTRAINT " + s.q(c.Name) + " " + c.Def }
+
 // indexSQL renders CREATE INDEX; entries that are not table columns are expressions and stay raw.
 func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	if s.E.NoIndexes {
@@ -303,6 +305,9 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 	}
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+s.fkSQL(fk)+s.E.KeySuffix)
+	}
+	for _, c := range t.Checks {
+		parts = append(parts, "  "+s.checkSQL(c))
 	}
 	out := stmts("CREATE TABLE " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (\n" + strings.Join(parts, ",\n") + "\n)")
 	for _, ix := range t.Indexes {
@@ -462,6 +467,14 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 
+	for _, c := range old.Checks {
+		if new.Exact && !slices.Contains(new.Checks, c) {
+			alter("DROP CONSTRAINT " + s.q(c.Name))
+			undo("ALTER TABLE " + tbl + " ADD " + s.checkSQL(c))
+			gone[c.Name] = true
+		}
+	}
+
 	newIx := map[string]db.Index{}
 	for _, ix := range new.Indexes {
 		newIx[ix.Name] = ix
@@ -562,6 +575,12 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			}
 			add(text)
 			undo(dropIndex(ix.Name))
+		}
+	}
+	for _, c := range new.Checks {
+		if new.Exact && !slices.Contains(old.Checks, c) {
+			alter("ADD " + s.checkSQL(c))
+			undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(c.Name))
 		}
 	}
 	oldFK := map[string]db.ForeignKey{}
