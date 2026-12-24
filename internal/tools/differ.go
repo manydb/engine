@@ -511,8 +511,9 @@ func alignUnique(o, t *db.TableDef) []db.Index {
 		return has(in, func(y db.Index) bool { y.Algorithm = x.Algorithm; return x.Name == y.Name && sameIndex(x, y) })
 	}
 	pk := keyColumns(t)
-	full := len(pk) > 0 && !sameList(keyColumns(o), pk) || has(o.Indexes, func(x db.Index) bool {
-		return x.Algorithm == "clustered" && (x.Primary && len(pk) > 0 || !x.Primary && stays(x, out))
+	moves := !sameList(keyColumns(o), pk)
+	full := len(pk) > 0 && moves && !has(t.Indexes, func(x db.Index) bool { return x.Primary && x.Algorithm == "nonclustered" }) || has(o.Indexes, func(x db.Index) bool {
+		return x.Algorithm == "clustered" && (x.Primary && len(pk) > 0 && !moves || !x.Primary && stays(x, out))
 	})
 	for i, ix := range out {
 		if full && kindOf(ix) == "CLUSTERED" && !stays(ix, o.Indexes) {

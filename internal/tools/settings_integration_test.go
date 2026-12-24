@@ -323,7 +323,8 @@ func TestPageCompressionMySQL(t *testing.T) {
 	const cols = " (id int PRIMARY KEY, v text)"
 	forms := map[string][]string{"mysql": {"", " COMPRESSION='zlib'", " COMPRESSION='lz4' COMMENT='c'", " ROW_FORMAT=COMPRESSED"}, "mariadb": {"", " PAGE_COMPRESSED=1", " PAGE_COMPRESSED=1 PAGE_COMPRESSION_LEVEL=3 COMMENT='c'", " ROW_FORMAT=COMPRESSED"}}
 	urls := map[string][2]string{"mysql": {"MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:53306/"}, "mariadb": {"MANYDB_TEST_ROOT_URL_MARIADB", "mariadb://root:root@127.0.0.1:53307/"}}
-	open := func(server, ddl string) db.Session {
+	open := func(t *testing.T, server, ddl string) db.Session {
+		t.Helper()
 		s, n := openURL(t, urls[server][0], urls[server][1]), fmt.Sprintf("qa8_settings_%d", rand.IntN(1e9))
 		exec(t, s, "CREATE DATABASE "+n+" COLLATE utf8mb4_general_ci")
 		t.Cleanup(func() { s.Exec(context.Background(), "DROP DATABASE "+n, 0) })
@@ -346,7 +347,7 @@ func TestPageCompressionMySQL(t *testing.T) {
 				from += "CREATE TABLE " + fmt.Sprint("gone", i) + cols + a + "; "
 				to += "CREATE TABLE " + fmt.Sprint("new", i) + cols + a + "; "
 			}
-			s, other := open(server, from), open(server, to)
+			s, other := open(t, server, from), open(t, server, to)
 			was := fmt.Sprint(exec(t, s, rows).Rows)
 			m := thereAndBack(t, s, other, "", "")
 			if err := s.Apply(context.Background(), statements(m.Up)); err != nil {
@@ -355,8 +356,8 @@ func TestPageCompressionMySQL(t *testing.T) {
 			if now := fmt.Sprint(exec(t, s, rows).Rows); now != was {
 				t.Errorf("the rows were %s and are %s", was, now)
 			}
-			foreign := open(map[string]string{"mysql": "mariadb", "mariadb": "mysql"}[server], "CREATE TABLE f"+cols+forms[map[string]string{"mysql": "mariadb", "mariadb": "mysql"}[server]][1])
-			if sts, left := compared(t, open(server, ""), schemaOf(t, open(server, ""), ""), schemaOf(t, foreign, "")); len(sts) != 1 || !strings.Contains(left.Error(), "the new table is made without it") {
+			foreign := open(t, map[string]string{"mysql": "mariadb", "mariadb": "mysql"}[server], "CREATE TABLE f"+cols+forms[map[string]string{"mysql": "mariadb", "mariadb": "mysql"}[server]][1])
+			if sts, left := compared(t, open(t, server, ""), schemaOf(t, open(t, server, ""), ""), schemaOf(t, foreign, "")); len(sts) != 1 || !strings.Contains(left.Error(), "the new table is made without it") {
 				t.Errorf("%q %s", texts(sts), left)
 			}
 		})

@@ -50,6 +50,8 @@ type DDLRules struct {
 	IndexKey func(entry string) error
 	// NoIndexes: there is no CREATE INDEX at all (Snowflake, BigQuery).
 	NoIndexes bool
+	// KeySQL is the PRIMARY KEY clause of t with what a schema diff read about it, "" = the columns alone. Nil = never more.
+	KeySQL func(t *db.TableDef) string
 	// KeySuffix follows a PRIMARY KEY or FOREIGN KEY clause: " NOT ENFORCED" on BigQuery, which accepts no other kind.
 	KeySuffix string
 }
@@ -271,6 +273,9 @@ func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	if ix.Unique {
 		out += "UNIQUE "
 	}
+	if clustered(ix) {
+		out += "CLUSTERED "
+	}
 	carried, with := s.indexOptions(ix)
 	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")" + carried
 	if strings.TrimSpace(ix.Condition) != "" {
@@ -317,6 +322,7 @@ func pkOf(t *db.TableDef) []string {
 }
 
 func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	old, new = plainKind(old), plainKind(new)
 	out, err := s.planTable(old, new)
 	if err != nil || s.E.PlanSettings == nil || new.Settings == nil || old != nil && (old.Settings == nil || !new.Exact) {
 		return out, err
@@ -324,6 +330,32 @@ func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	n := *new
 	n.Schema = cmp.Or(n.Schema, s.CurrentSchema())
 	return s.E.PlanSettings(s, old, &n, out)
+}
+
+// plainKind is t with those indexes NONCLUSTERED whose kind a schema diff leaves as it is, on both of its sides.
+func plainKind(t *db.TableDef) *db.TableDef {
+	if t == nil || len(t.Keep) == 0 {
+		return t
+	}
+	n := *t
+	n.Indexes = slices.Clone(t.Indexes)
+	for i, x := range n.Indexes {
+		if t.Keep["CLUSTERED "+x.Name] {
+			n.Indexes[i].Algorithm = "nonclustered"
+		}
+	}
+	return &n
+}
+
+func clustered(x db.Index) bool { return strings.EqualFold(x.Algorithm, "clustered") }
+
+func (s *Session) primaryKey(t *db.TableDef, cols []string) string {
+	if s.E.KeySQL != nil {
+		if text := s.E.KeySQL(t); text != "" {
+			return text
+		}
+	}
+	return "PRIMARY KEY (" + s.quoteList(cols) + ")"
 }
 
 func (s *Session) planTable(old, new *db.TableDef) ([]db.Statement, error) {
@@ -375,7 +407,7 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 		parts = append(parts, "  "+s.columnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
-		parts = append(parts, "  PRIMARY KEY ("+s.quoteList(pk)+")"+s.E.KeySuffix)
+		parts = append(parts, "  "+s.primaryKey(t, pk)+s.E.KeySuffix)
 	}
 	for _, ix := range t.Indexes {
 		if ix.Constraint != "" && !ix.Primary {
@@ -566,7 +598,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	dropped := map[string]bool{}
 	stays := map[string]string{} // a UNIQUE constraint with other columns is made as one again
 	for i, ix := range old.Indexes {
-		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
+		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx) || new.Exact && ix.Constraint == "" && clustered(ix) != clustered(nx)) {
 			if ix.Constraint != "" { // its index goes with it, and only so
 				if s.E.FixedConstraints {
 					return nil, fixed("the unique constraints")
@@ -651,7 +683,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 
 	if pkChanged && len(newPK) > 0 {
-		alter("ADD PRIMARY KEY (" + s.quoteList(newPK) + ")")
+		named := "" // so that a down script knows it
+		if i := slices.IndexFunc(new.Indexes, func(x db.Index) bool { return x.Primary && x.Name != "" }); i >= 0 && new.Exact && s.E.KeySQL != nil {
+			named = "CONSTRAINT " + s.q(new.Indexes[i].Name) + " "
+		}
+		alter("ADD " + named + s.primaryKey(new, newPK))
 		if s.E.DropPK != nil {
 			if clause, err := s.E.DropPK(old); err == nil {
 				undo("ALTER TABLE " + tbl + " " + clause)

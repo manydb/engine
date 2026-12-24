@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -31,13 +33,13 @@ func TestDiffSQLServer(t *testing.T) {
 		t.Cleanup(func() { drop(schema) })
 		runScript(t, s, strings.ReplaceAll(text, "{s}", schema))
 	}
-	m := thereAndBack(t, s, s, "qa_differ_from", "qa_differ_to", "index settings: cl.kind (nothing here, CLUSTERED in the other schema)")
+	m := thereAndBack(t, s, s, "qa_differ_from", "qa_differ_to")
 	for _, st := range append(append([]Step{}, m.Up...), m.Down...) {
-		if strings.Contains(st.Text, "same") || strings.HasPrefix(st.Text, "DROP INDEX") && !strings.Contains(st.Text, "[ix]") {
+		if strings.Contains(st.Text, "same") || strings.HasPrefix(st.Text, "DROP INDEX") && !strings.Contains(st.Text, "[ix]") && !strings.Contains(st.Text, "[cl]") {
 			t.Error(st.Text)
 		}
 	}
-	if left := m.Left.Error(); strings.Contains(left, "same") {
+	if left := m.Left.Error(); len(m.Left) > 0 && strings.Contains(left, "same") {
 		t.Error(left)
 	}
 	// the structure editor: delete the constraint in the index list
@@ -100,9 +102,109 @@ func TestDiffKeysSQLServer(t *testing.T) {
 	left := m.Left.Error()
 	for _, want := range []string{"pk.PK__pk__", " (nothing here, NONCLUSTERED in the other schema)", "npk.npk_k (NONCLUSTERED here, nothing in the other schema)", "uq.UQ__uq__", " (CLUSTERED here, NONCLUSTERED in the other schema)",
 		"uq.UQ__uq__", " (nothing here, CLUSTERED in the other schema)",
-		"nuq.nuq_k (CLUSTERED here, NONCLUSTERED in the other schema)", "fill.UQ__fill__", " (nothing here, FILLFACTOR 50 in the other schema)"} {
+		"nuq.nuq_k (CLUSTERED here, NONCLUSTERED in the other schema)"} {
 		if !strings.Contains(left, want) {
 			t.Errorf("%q is not in %q", want, left)
 		}
+	}
+}
+
+// #971: what a table has besides, into each other and into nothing, with rows; and what is made with a new table.
+func TestDiffSettingsSQLServer(t *testing.T) {
+	s, ctx := openURL(t, "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"), context.Background()
+	describe := func(level, text string) string {
+		return "EXEC sys.sp_addextendedproperty N'MS_Description', N'" + text + "', N'SCHEMA', N'{s}', N'TABLE', N'%[1]s'" + level + "; "
+	}
+	groups := [][]string{
+		{"", "ALTER TABLE {s}.%[1]s REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = PAGE)", "ALTER TABLE {s}.%[1]s REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = ROW)"},
+		{"", describe("", "it''s one") + describe(", N'COLUMN', N'a b'", "col"), describe("", "two")},
+		{"", "ALTER INDEX %[1]s_n ON {s}.%[1]s DISABLE", "ALTER INDEX %[1]s_n ON {s}.%[1]s DISABLE; ALTER TABLE {s}.%[1]s REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = PAGE)"},
+		{"", "ALTER INDEX %[1]s_pk ON {s}.%[1]s REBUILD WITH (FILLFACTOR = 70, PAD_INDEX = ON); ALTER INDEX %[1]s_u ON {s}.%[1]s REBUILD WITH (FILLFACTOR = 60, DATA_COMPRESSION = PAGE)", "ALTER INDEX %[1]s_u ON {s}.%[1]s REBUILD WITH (FILLFACTOR = 50)"},
+		{"", "DROP INDEX %[1]s_n ON {s}.%[1]s; CREATE INDEX %[1]s_n ON {s}.%[1]s (n) WITH (DATA_COMPRESSION = PAGE)", "DROP INDEX %[1]s_n ON {s}.%[1]s; CREATE INDEX %[1]s_n ON {s}.%[1]s (n) WITH (DATA_COMPRESSION = ROW, FILLFACTOR = 80)"},
+	}
+	const table = `CREATE TABLE {s}.%[1]s (id int NOT NULL CONSTRAINT %[1]s_pk PRIMARY KEY, n int NOT NULL, [a b] varchar(9), CONSTRAINT %[1]s_u UNIQUE (id, n)); CREATE INDEX %[1]s_n ON {s}.%[1]s (n); `
+	const heap = `CREATE TABLE {s}.%[1]s (id int NOT NULL, n int NOT NULL, CONSTRAINT %[1]s_pk PRIMARY KEY NONCLUSTERED (id DESC)); `
+	var from, to string
+	var names []string
+	add := func(side *string, name, def, form string) {
+		names = append(names, name)
+		*side += fmt.Sprintf(def+form+"; ", name)
+	}
+	for g, forms := range groups {
+		for i, a := range forms {
+			for k, b := range forms {
+				if g == 2 && i > 0 && k > 0 && i != k {
+					continue // the server does not change the table of a disabled index and keep it so: the plan does, below
+				}
+				n := fmt.Sprintf("s%d%d%d", g, i, k)
+				add(&from, n, table, a)
+				from += "INSERT INTO {s}." + n + " VALUES (1, 2, 'x'); "
+				add(&to, n, table, b)
+			}
+			add(&from, fmt.Sprintf("gone%d%d", g, i), table, a)
+			add(&to, fmt.Sprintf("new%d%d", g, i), table, a)
+		}
+	}
+	kinds := []string{"CREATE INDEX %[1]s_c ON {s}.%[1]s (n)", "CREATE CLUSTERED INDEX %[1]s_c ON {s}.%[1]s (n DESC)", "CREATE UNIQUE CLUSTERED INDEX %[1]s_c ON {s}.%[1]s (n) WITH (FILLFACTOR = 70); ALTER TABLE {s}.%[1]s REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = PAGE)"}
+	for i, a := range kinds {
+		for k, b := range kinds {
+			n := fmt.Sprintf("k%d%d", i, k)
+			add(&from, n, heap, a)
+			from += "INSERT INTO {s}." + n + " VALUES (1, 2), (2, 3); "
+			add(&to, n, heap, b)
+		}
+		add(&to, fmt.Sprint("newk", i), heap, a)
+	}
+	// a disabled index next to other changes, a primary key made anew, and no room for a clustered index
+	add(&from, "offs", table, "ALTER INDEX %[1]s_n ON {s}.%[1]s DISABLE")
+	add(&to, "offs", table, "ALTER INDEX %[1]s_n ON {s}.%[1]s DISABLE; ALTER TABLE {s}.%[1]s ADD more int; ALTER TABLE {s}.%[1]s REBUILD PARTITION = ALL WITH (DATA_COMPRESSION = PAGE); ALTER INDEX %[1]s_n ON {s}.%[1]s DISABLE")
+	add(&from, "rekey", heap, "INSERT INTO {s}.%[1]s VALUES (1, 2)")
+	add(&to, "rekey", "CREATE TABLE {s}.%[1]s (id int NOT NULL, n int NOT NULL, PRIMARY KEY NONCLUSTERED (n DESC, id) WITH (FILLFACTOR = 55, IGNORE_DUP_KEY = ON)); CREATE CLUSTERED INDEX %[1]s_c ON {s}.%[1]s (id); ", "")
+	add(&to, "newkey", "CREATE TABLE {s}.%[1]s (id int NOT NULL, n int NOT NULL, PRIMARY KEY NONCLUSTERED (n DESC, id) WITH (FILLFACTOR = 55, IGNORE_DUP_KEY = ON, DATA_COMPRESSION = ROW)); ", "")
+	add(&from, "room", "CREATE TABLE {s}.%[1]s (id int PRIMARY KEY, n int); CREATE INDEX room_c ON {s}.%[1]s (n); ", "INSERT INTO {s}.%[1]s VALUES (1, 2)")
+	add(&to, "room", "CREATE TABLE {s}.%[1]s (id int PRIMARY KEY NONCLUSTERED, n int); CREATE CLUSTERED INDEX room_c ON {s}.%[1]s (n); ", "")
+	drop := func(schema string) {
+		text := ""
+		for _, n := range names {
+			text += "DROP TABLE IF EXISTS " + schema + "." + n + "; "
+		}
+		s.Exec(ctx, text, 0)
+		s.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema, 0)
+	}
+	for schema, text := range map[string]string{"qa_set_from": from, "qa_set_to": to} {
+		drop(schema)
+		exec(t, s, "CREATE SCHEMA "+schema)
+		t.Cleanup(func() { drop(schema) })
+		runScript(t, s, strings.ReplaceAll(text, "{s}", schema))
+	}
+	rows := func() (out string) {
+		for _, n := range []string{"s001", "s010", "s020", "s230", "s301", "k01", "k12", "k20", "rekey", "room"} {
+			if slices.Contains(names, n) {
+				out += fmt.Sprint(n, exec(t, s, "SELECT * FROM qa_set_from."+n+" ORDER BY 1").Rows)
+			}
+		}
+		return out
+	}
+	was := rows()
+	m := thereAndBack(t, s, s, "qa_set_from", "qa_set_to", `room: its index "room_c"`, "index settings: room.PK__room")
+	if now := rows(); now != was {
+		t.Errorf("the rows were %s and are %s", was, now)
+	}
+	if err := s.Apply(ctx, statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	if now := rows(); now != was {
+		t.Errorf("after up the rows are %s", now)
+	}
+	const state = `SELECT t.name, CASE WHEN i.is_primary_key = 1 THEN 'pk' ELSE i.name END, i.type, i.is_disabled, i.is_padded, i.ignore_dup_key, i.fill_factor % 100, (SELECT MAX(p.data_compression) FROM sys.partitions p WHERE p.object_id = i.object_id AND p.index_id = i.index_id)
+		FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE t.schema_id = SCHEMA_ID('$') AND t.name NOT IN ('room') ORDER BY 1, 2, 3`
+	a, b := exec(t, s, strings.ReplaceAll(state, "$", "qa_set_from")).Rows, exec(t, s, strings.ReplaceAll(state, "$", "qa_set_to")).Rows
+	for i := range min(len(a), len(b)) {
+		if fmt.Sprint(a[i]) != fmt.Sprint(b[i]) {
+			t.Errorf("%v, want %v", a[i], b[i])
+		}
+	}
+	if len(a) != len(b) {
+		t.Errorf("%d indexes, want %d", len(a), len(b))
 	}
 }
