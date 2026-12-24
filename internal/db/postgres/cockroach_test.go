@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -44,25 +45,25 @@ func TestCrdbSplitLock(t *testing.T) {
 		st("CREATE TABLE x (a int)"), st("DROP TABLE y"),
 		st(`ALTER TABLE "public"."t2" SET (schema_locked = true)`), st(`ALTER TABLE c SET (schema_locked = true)`),
 		{Text: "CREATE TRIGGER z", Display: "CREATE TRIGGER z" + crdbAfterCommit}}
-	un, lk, body, post := crdbSplitLock(in)
+	un, lk, _, body, post := crdbSplitLock(in)
 	if !slices.Equal(un, []string{`"public"."t"`, "c"}) || len(lk) != 2 || lk[0] != in[4].Text || len(body) != 2 || len(post) != 1 {
 		t.Errorf("%v %v %v %v", un, lk, body, post)
 	}
-	step := db.Statement{Text: "x", Display: "x" + crdbAfterCommit, Undo: "y"}
-	if un, lk, body, post := crdbSplitLock([]db.Statement{crdbLock("s", "t", false), step, step, crdbLock("s", "t", true)}); len(un) != 1 || len(lk) != 1 || len(body) != 0 || len(post) != 2 {
-		t.Errorf("steps before the lock: %q %q %v %v", un, lk, body, post)
+	step := db.Statement{Text: "x", Display: "x" + crdbBefore, Undo: "y"}
+	if un, lk, steps, body, post := crdbSplitLock([]db.Statement{crdbLock("s", "t", false), step, step, st("z"), crdbLock("s", "t", true)}); len(un) != 1 || len(lk) != 1 || len(steps) != 2 || len(body) != 1 || len(post) != 0 {
+		t.Errorf("steps before the transaction: %q %q %v %v %v", un, lk, steps, body, post)
 	}
-	if un, lk, body, _ := crdbSplitLock(in[2:4]); un != nil || lk != nil || len(body) != 2 {
+	if un, lk, _, body, _ := crdbSplitLock(in[2:4]); un != nil || lk != nil || len(body) != 2 {
 		t.Error("a batch without locks is left alone")
 	}
-	if un, lk, _, _ := crdbSplitLock([]db.Statement{st("CREATE TABLE n (LIKE o)"), in[4]}); un != nil || len(lk) != 1 {
+	if un, lk, _, _, _ := crdbSplitLock([]db.Statement{st("CREATE TABLE n (LIKE o)"), in[4]}); un != nil || len(lk) != 1 {
 		t.Error("a trailing lock alone is a new table")
 	}
 }
 
 func TestCrdbParts(t *testing.T) {
 	st := func(s string) db.Statement { return db.Statement{Text: s} }
-	after := db.Statement{Text: "p", Display: "p" + crdbAfterCommit, Undo: "u"}
+	after, step := db.Statement{Text: "p", Display: "p" + crdbAfterCommit}, db.Statement{Text: "p", Display: "p" + crdbBefore, Undo: "u"}
 	off, on := func(n string) db.Statement { return crdbLock("s", n, false) }, func(n string) db.Statement { return crdbLock("s", n, true) }
 	for _, c := range []struct {
 		in   []db.Statement
@@ -70,9 +71,9 @@ func TestCrdbParts(t *testing.T) {
 	}{
 		{[]db.Statement{st("a"), st("b")}, []int{2}},
 		{[]db.Statement{st("CREATE TABLE n (LIKE o)"), on("n")}, []int{2}},
-		{[]db.Statement{off("a"), off("b"), st("x"), after, on("a"), on("b"), after}, []int{7}},
+		{[]db.Statement{off("a"), off("b"), step, st("x"), on("a"), on("b"), after}, []int{7}},
 		{[]db.Statement{off("a"), st("x"), on("a"), off("b"), st("x"), on("b")}, []int{3, 3}},
-		{[]db.Statement{st("c"), st("d"), off("a"), off("b"), after, on("a"), on("b"), after, off("b"), st("x"), on("b"), st("e")}, []int{2, 6, 3, 1}},
+		{[]db.Statement{st("c"), st("d"), off("a"), off("b"), step, on("a"), on("b"), after, off("b"), st("x"), on("b"), st("e")}, []int{2, 6, 3, 1}},
 	} {
 		var got []int
 		for _, p := range crdbParts(c.in) {
@@ -80,6 +81,20 @@ func TestCrdbParts(t *testing.T) {
 		}
 		if !slices.Equal(got, c.want) {
 			t.Errorf("%v: %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+func TestCrdbTookBack(t *testing.T) {
+	add := []db.Statement{stmt(`ALTER TABLE "s"."t t" ADD COLUMN "a" int DEFAULT 1`), stmt(`ALTER TABLE "s"."t t" ALTER COLUMN "b" SET NOT NULL`), stmt(`CREATE UNIQUE INDEX "i" ON "s"."t t" ("a")`), stmt(`ALTER TABLE "s"."t t" ADD CONSTRAINT "f" FOREIGN KEY ("a") REFERENCES "s"."p" ("id")`)}
+	s := &session{crdb: true}
+	for _, c := range []struct {
+		more    []db.Statement
+		partial bool
+	}{{nil, false}, {[]db.Statement{stmt(`ALTER TABLE "s"."t t" DROP COLUMN "c"`)}, true}, {[]db.Statement{stmt(`ALTER TABLE "s"."t t" RENAME TO "x"`)}, true}} {
+		stmts := append(add[:len(add):len(add)], c.more...)
+		if got := db.MayBePartial(s, stmts, crdbTookBack(stmts, errors.New("x"))); got != c.partial {
+			t.Errorf("%v: %v", c.more, got)
 		}
 	}
 }

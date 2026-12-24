@@ -13,17 +13,18 @@ type ParamFormat string
 
 // scanParams calls fn for every parameter occurrence outside strings, quoted names and comments. What is one is said by
 // the rules that Split and the read-only check use: a parameter found inside a string would have its value read as code.
-func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
+// A positional one gets its number, counted on from the first of them in front of sql.
+func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p param)) {
 	dialect, lex := cutLexer(dialect)
 	if dialect == "redis" {
-		redisParams(sql, f, func(a redisArg) {
+		redisParams(sql, f, first, func(a redisArg) {
 			for _, p := range a.params {
 				fn(p)
 			}
 		})
 		return
 	}
-	i, n, q := 0, len(sql), 0
+	i, n, q := 0, len(sql), first
 	if dialect == "elasticsearch" {
 		if IsESRequest(sql) { // {"a":true} is JSON, not a parameter
 			return
@@ -32,7 +33,8 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 	}
 	r := rulesFor(dialect)
 	before := byte(0) // the last character that is no blank and no comment
-	prev := tok{}     // influxql: the token before this one
+	prev := tok{}     // the token before this one
+	choices := 0      // ClickHouse: the x ? a of x ? a : b that wait for their colon
 	for i < n {
 		c := sql[i]
 		if end, comment := opaqueEnd(dialect, lex, r, sql, i, prev); end > i {
@@ -42,7 +44,15 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 			i = end
 			continue
 		}
-		if c == ':' && colonAfter(dialect, before) { // {"ok":true}, col:'a':b, x ? "a" :b
+		if strings.HasPrefix(sql[i:], "::") && !(isQuote(before) && noCast[dialect]) && dialect != "mongo" { // a cast, whatever stands before it
+			before, prev = ':', tok{s: ":"}
+			i += 2
+			continue
+		}
+		if c == ':' && (colonAfter(dialect, before) || f == "colon" && ownColon(dialect, sql, i, before, prev, choices)) { // {"ok":true}, col:'a':b, x ? "a" :b
+			if choices > 0 {
+				choices--
+			}
 			before = c
 			i++
 			continue
@@ -71,6 +81,9 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 		case strings.IndexByte(" \t\r\n", c) >= 0:
 			i++
 		default:
+			if c == '?' && dialect == "clickhouse" {
+				choices++
+			}
 			before, prev = c, tok{s: string(rune(c))}
 			i++
 		}
@@ -86,6 +99,27 @@ func isQuote(b byte) bool { return b == '\'' || b == '"' || b == '`' }
 func colonAfter(dialect string, before byte) bool {
 	return isQuote(before) || dialect == "mongo" && (before == 'a' || before == ')' || before == ']' || before == '}')
 }
+
+// noCast are the engines without x::type whose maps have quoted keys: {'a'::v} is the key a with the parameter v.
+var noCast = map[string]bool{"partiql": true, "cql": true}
+
+// ownColon reports a ':' of the SQL dialect itself with a name right behind it. A value cannot follow another one.
+func ownColon(dialect, s string, i int, before byte, prev tok, choices int) bool {
+	if i > 0 && (s[i-1] == ')' || s[i-1] == ']') { // a slice a[(i):j], a path into a document src[0]:name
+		return true
+	}
+	switch dialect {
+	case "clickhouse": // x ? a :b, but not x ? :a or x ? a AND :b
+		return choices > 0 && (before == ')' || before == ']' || before == 'a' && !operandNext[strings.ToUpper(prev.s)])
+	case "oracle": // the rows of a trigger
+		return triggerRowRe.MatchString(s[i:])
+	}
+	return false
+}
+
+var triggerRowRe = regexp.MustCompile(`(?i)^:(new|old|parent)\s*\.`)
+
+var operandNext = map[string]bool{"AND": true, "OR": true, "NOT": true, "CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "IN": true, "LIKE": true, "ILIKE": true, "BETWEEN": true, "DIV": true, "MOD": true, "SELECT": true, "DISTINCT": true, "INTERVAL": true}
 
 // opaqueEnd is the index after the comment, string, quoted name or regular expression at i, 0 when there is none: as
 // Split and scan read them.
@@ -200,9 +234,13 @@ func alpha(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 
 // Params returns the distinct parameter names in order of appearance ("1", "2", ... for question).
 func Params(sql string, f ParamFormat, dialect string) []string {
+	return paramsFrom(sql, f, dialect, 0)
+}
+
+func paramsFrom(sql string, f ParamFormat, dialect string, first int) []string {
 	var out []string
 	seen := map[string]bool{}
-	scanParams(sql, f, dialect, func(p param) {
+	scanParams(sql, f, dialect, first, func(p param) {
 		if !seen[p.name] {
 			seen[p.name] = true
 			out = append(out, p.name)
@@ -343,12 +381,16 @@ func equated(sql string, p param) bool {
 // value is never read as code: where a parameter stands in a place that can take no value, Bind says so and the statement
 // must not run. A parameter with no entry in vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (string, error) {
+	return bindFrom(sql, f, vals, dialect, 0)
+}
+
+func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int) (string, error) {
 	if dialect == "mariadb" {
 		dialect = "mysql"
 	}
 	base, _ := cutLexer(dialect)
 	var ps []param
-	scanParams(sql, f, dialect, func(p param) {
+	scanParams(sql, f, dialect, first, func(p param) {
 		if _, ok := vals[p.name]; ok {
 			ps = append(ps, p)
 		}
@@ -357,7 +399,7 @@ func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (st
 		return sql, nil
 	}
 	if base == "redis" {
-		return bindRedis(sql, f, vals)
+		return bindRedis(sql, f, vals, first)
 	}
 	lits := make([]string, len(ps))
 	switch {

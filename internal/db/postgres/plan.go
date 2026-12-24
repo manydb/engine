@@ -548,9 +548,20 @@ func defaultKeyName(table string) string {
 	return table + "_pkey"
 }
 
+// pkName is the name of old's primary key constraint.
+func pkName(old *db.TableDef, pk constraint) string {
+	name := old.Name + "_pkey"
+	for _, ix := range old.Indexes {
+		if ix.Primary {
+			name = ix.Name
+		}
+	}
+	return cmp.Or(pk.name, name)
+}
+
 // constraint is what the server knows about a key beyond its columns: UNIQUE NULLS NOT DISTINCT (a) DEFERRABLE is
-// head, columns and tail.
-type constraint struct{ name, typ, head, tail string }
+// head, columns and tail; def is all of it.
+type constraint struct{ name, typ, head, tail, def string }
 
 func (c constraint) sql(cols []string) string {
 	return strings.TrimSpace("CONSTRAINT " + ident(c.name) + " " + c.head + " (" + quoteList(cols) + ") " + c.tail)
@@ -636,6 +647,7 @@ func (s *session) constraints(t *db.TableDef) (map[string]constraint, constraint
 		if err := r.Scan(&ix, &con.name, &con.typ, &def); err != nil {
 			return err
 		}
+		con.def = def
 		if head, rest, ok := strings.Cut(def, "("); ok && con.typ != "x" {
 			con.head = strings.TrimSpace(head)
 			_, con.tail = cutBracket(rest)
@@ -1017,16 +1029,7 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		}
 	}
 	if pkChanged && len(oldPK) > 0 {
-		name := old.Name + "_pkey"
-		for _, ix := range old.Indexes {
-			if ix.Primary {
-				name = ix.Name
-			}
-		}
-		if pkCon.name != "" {
-			name = pkCon.name
-		}
-		alter("DROP CONSTRAINT " + ident(name))
+		alter("DROP CONSTRAINT " + ident(pkName(old, pkCon)))
 	}
 
 	newIx := map[string]db.Index{}

@@ -17,8 +17,8 @@ type redisArg struct {
 
 // redisParams calls fn for every argument with parameters. :name and ? have to be the whole argument, because a colon
 // also joins the parts of a key and ? is a wildcard: user:name, KEYS *:session, KEYS h?llo.
-func redisParams(text string, f ParamFormat, fn func(a redisArg)) {
-	q, n := 0, len(text)
+func redisParams(text string, f ParamFormat, first int, fn func(a redisArg)) {
+	q, n := first, len(text)
 	var before []string
 	blank := func(i int) bool { return strings.IndexByte(" \t\r", text[i]) >= 0 }
 	for i := 0; i < n; {
@@ -78,11 +78,11 @@ func redisParams(text string, f ParamFormat, fn func(a redisArg)) {
 	}
 }
 
-func bindRedis(text string, f ParamFormat, vals map[string]string) (string, error) {
+func bindRedis(text string, f ParamFormat, vals map[string]string, first int) (string, error) {
 	var args []param
 	var with []string
 	var err error
-	redisParams(text, f, func(a redisArg) {
+	redisParams(text, f, first, func(a redisArg) {
 		var known []param
 		var vs []string
 		for _, p := range a.params {

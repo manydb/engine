@@ -29,9 +29,12 @@ const (
 
 var viewNames = map[int]string{viewData: "Data", viewStructure: "Structure", viewIndex: "Index", viewDDL: "DDL", viewJSON: "Json", viewTree: "Tree"}
 
-// viewList is the footer order; Json and Tree exist only for document engines.
+// viewList is the footer order; Index exists only where the engine has indexes, Json and Tree only for document engines.
 func (t *tableTab) viewList() []int {
 	v := []int{viewData, viewStructure, viewIndex, viewDDL}
+	if !t.ws.caps.Indexes {
+		v = []int{viewData, viewStructure, viewDDL}
+	}
 	if t.ws.caps.Document {
 		v = append(v, viewJSON, viewTree)
 	}
@@ -1529,8 +1532,10 @@ func (t *tableTab) Detail() []string {
 // ---- view -------------------------------------------------------------------------------
 
 func (t *tableTab) setView(v int) tea.Cmd {
-	if (v == viewJSON || v == viewTree) && !t.ws.caps.Document {
-		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB, Elasticsearch)"))
+	if act := map[int]string{viewIndex: "show_index", viewJSON: "show_json", viewTree: "show_tree"}[v]; act != "" {
+		if no, ok := t.ws.refused(act); ok {
+			return no
+		}
 	}
 	t.view = v
 	if v >= viewJSON {

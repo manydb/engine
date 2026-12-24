@@ -17,7 +17,11 @@ import (
 const cursorRows = 100000
 
 // parts makes a table of cursorRows ids in ten parts, which ClickHouse reads in parallel.
-func parts(t *testing.T, s db.Session, engine string) string {
+func parts(t *testing.T, s db.Session, engine string) string { return padded(t, s, engine, 300) }
+
+// padded is parts with a pad of that many characters: a short one for a test that sorts the whole table again and again,
+// which takes 60 to 115 MB a query with 300, more than a small server that others use too may have left.
+func padded(t *testing.T, s db.Session, engine string, pad int) string {
 	t.Helper()
 	ctx, n := context.Background(), tmpName()
 	if _, err := s.Exec(ctx, "CREATE TABLE "+n+" (id UInt32, g UInt8, pad String) ENGINE = "+engine, 0); err != nil {
@@ -26,11 +30,21 @@ func parts(t *testing.T, s db.Session, engine string) string {
 	t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+n, 0) })
 	s.Exec(ctx, "SYSTEM STOP MERGES "+n, 0)
 	for i := range 10 {
-		if _, err := s.Exec(ctx, fmt.Sprintf("INSERT INTO %s SELECT number + %d, number %% 7, repeat('x', 300) FROM numbers(%d)", n, i*cursorRows/10, cursorRows/10), 0); err != nil {
+		if _, err := s.Exec(ctx, fmt.Sprintf("INSERT INTO %s SELECT number + %d, number %% 7, repeat('x', %d) FROM numbers(%d)", n, i*cursorRows/10, pad, cursorRows/10), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return n
+}
+
+// inRoom runs f again for a while when the server, which others use too, has no memory left.
+func inRoom(f func() error) error {
+	err := f()
+	for i := 0; i < 10 && noRoom(err); i++ {
+		time.Sleep(time.Second)
+		err = f()
+	}
+	return err
 }
 
 func openResult(t *testing.T, s db.Session, stmt string, limit int) (*db.Result, db.Cursor) {

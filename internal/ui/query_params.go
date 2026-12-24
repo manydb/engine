@@ -20,17 +20,7 @@ func (t *queryTab) paramNames(stmts []db.Stmt) []string {
 }
 
 func (t *queryTab) paramNamesAs(stmts []db.Stmt, format string) []string {
-	var names []string
-	seen := map[string]bool{}
-	for _, s := range stmts {
-		for _, n := range db.Params(s.Text, db.ParamFormat(format), t.lexer()) {
-			if !seen[n] {
-				seen[n] = true
-				names = append(names, n)
-			}
-		}
-	}
-	return names
+	return db.ParamNames(db.RunParams(stmts, db.ParamFormat(format), t.lexer()))
 }
 
 // runWith runs stmts with the values of the Variables dialog in them.
@@ -43,21 +33,17 @@ func (t *queryTab) runWith(stmts []db.Stmt, vals map[string]string, format strin
 }
 
 func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string) ([]db.Stmt, error) {
-	out, lexer := make([]db.Stmt, len(stmts)), t.sess().Caps().BindLexer(stmts)
-	for i, s := range stmts {
-		typed := s.Text
-		text, err := db.Bind(typed, db.ParamFormat(format), vals, lexer)
-		if err != nil {
-			return nil, err
-		}
-		s.Text = text
-		if s.Text != typed {
+	out, err := db.BindRun(stmts, db.ParamFormat(format), vals, t.sess().Caps().BindLexer(stmts))
+	if err != nil {
+		return nil, err
+	}
+	for i, s := range out {
+		if typed := stmts[i].Text; s.Text != typed {
 			if t.unbound == nil {
 				t.unbound = map[string]string{}
 			}
 			t.unbound[unboundKey(s)] = typed
 		}
-		out[i] = s
 	}
 	return out, nil
 }
@@ -77,39 +63,59 @@ func unboundKey(s db.Stmt) string { return strconv.Itoa(s.Start) + "\x00" + s.Te
 // formatKey names the Variables dialog's format picker among the variable fields.
 const formatKey = "\x00format"
 
-// askVars shows one field per parameter, pre-filled with what was typed earlier this session, and a format picker
+// askVars shows one field per parameter, under its statement when that has its own, pre-filled with what was typed earlier this session, and a format picker
 // that overrides [editor] param_format for this run: picking a format with other variables asks again.
 func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
-	names := t.paramNamesAs(stmts, format)
+	return t.askVarsTo("run", stmts, format, nil, then)
+}
+
+// askVarsTo is askVars for what Enter does; cancel (nil = nothing) is what Esc does.
+func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, cancel func() tea.Cmd, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
+	groups := db.RunParams(stmts, db.ParamFormat(format), t.lexer())
+	names := db.ParamNames(groups)
 	fields := []formField{{Key: formatKey, Label: "Format", Kind: fChoice, Options: paramFormats, Value: format}}
-	for _, n := range names {
-		fields = append(fields, formField{Key: n, Label: n, Kind: fText, Value: t.ws.vars[n]})
+	for _, g := range groups {
+		if g.Statement != "" {
+			fields = append(fields, formField{Key: formatKey + g.Names[0], Kind: fHeading, Value: g.Statement})
+		}
+		for _, n := range g.Names {
+			fields = append(fields, formField{Key: n, Label: n, Kind: fText, Value: t.ws.vars[n]})
+		}
 	}
 	f := newForm("Variables", fields, func(v map[string]string) tea.Cmd {
 		if t.ws.vars == nil {
 			t.ws.vars = map[string]string{}
 		}
 		for k, x := range v {
-			if k != formatKey {
+			if !strings.HasPrefix(k, formatKey) {
 				t.ws.vars[k] = x
 			}
 		}
 		if chosen := v[formatKey]; chosen != format && strings.Join(t.paramNamesAs(stmts, chosen), ",") != strings.Join(names, ",") {
-			return t.askVars(stmts, chosen, then) // the other format sees other variables
+			return t.askVarsTo(verb, stmts, chosen, cancel, then) // the other format sees other variables
 		}
 		return then(v, v[formatKey])
 	})
-	f.submit = "Enter: run"
+	f.submit, f.onCancel = "Enter: "+verb, cancel
 	if len(names) > 0 {
-		f.idx = 1 // the first variable, not the format picker
+		f.idx = f.firstEditable(1, 1) // the first variable, not the format picker
 	}
 	t.ws.a.push(f)
 	return nil
 }
 
-// editVars is the `variables` action: set the values without running anything.
+// editVars is the `variables` action: it asks for the values of what the run button would run (the selection, else the
+// statement at the cursor or, with [editor] run_default = "all", every statement) and runs exactly that.
 func (t *queryTab) editVars() tea.Cmd {
-	stmts := db.Split(t.ws.caps.Dialect, t.ed.Text())
+	where, stmts := "the statement at the cursor", t.currentStmts()
+	if strings.TrimSpace(t.ed.Selection()) != "" {
+		where = "the selection"
+	} else if t.ws.a.d.Cfg.Editor.RunDefault == "all" {
+		where, stmts = "the editor", db.Split(t.lexer(), t.ed.Text())
+	}
+	if len(stmts) == 0 {
+		return t.ws.a.say("nothing to run")
+	}
 	format := t.paramFormat()
 	for _, f := range append([]string{format}, paramFormats...) { // the configured format first, else whichever finds variables
 		if len(t.paramNamesAs(stmts, f)) > 0 {
@@ -118,21 +124,14 @@ func (t *queryTab) editVars() tea.Cmd {
 		}
 	}
 	if len(t.paramNamesAs(stmts, format)) == 0 {
-		return t.ws.a.say("no parameters in the editor (format: %s)", t.paramFormat())
+		return t.ws.a.say("no parameters in %s (format: %s)", where, t.paramFormat())
 	}
 	// Enter saves the values and runs with them bound, also with [editor] query_params off: the user filled the dialog
 	return t.askVars(stmts, format, func(vals map[string]string, f string) tea.Cmd {
-		run := stmts
-		if t.ws.a.d.Cfg.Editor.RunDefault != "all" {
-			run = t.currentStmts()
-		}
-		if len(run) == 0 {
-			return t.ws.a.did("variables saved (nothing to run at the cursor)")
-		}
 		if t.running {
 			return t.ws.a.did("variables saved; a query is already running")
 		}
-		return t.runWith(run, vals, f)
+		return t.runWith(stmts, vals, f)
 	})
 }
 
