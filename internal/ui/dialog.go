@@ -343,7 +343,8 @@ type formDlg struct {
 	// verify is validate for what has to be read from a file: work runs off the UI loop once validate has passed, and done
 	// on it when work found nothing wrong, before onSubmit.
 	verify func(vals map[string]string) (work func() error, done func())
-	verSeq int // the check on its way; a key that changes the form or closes it ends it
+	onFail func(error) // the check found something wrong; err is shown already
+	verSeq int         // the check on its way; a key that changes the form or closes it ends it
 	verNow bool
 	armed  time.Time // as confirmDlg.armed
 }
@@ -363,7 +364,9 @@ func (a *App) check(f *formDlg, vals map[string]string) tea.Cmd {
 		}
 		f.verNow = false
 		if err != nil {
-			f.err = err.Error()
+			if f.err = err.Error(); f.onFail != nil {
+				f.onFail(err)
+			}
 			return nil
 		}
 		done()

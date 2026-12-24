@@ -142,6 +142,20 @@ type plainSession struct {
 
 func (s plainSession) Caps() Capabilities { return Capabilities{Transactions: s.tx} }
 
+func TestFailedAt(t *testing.T) {
+	boom, st := errors.New("boom"), []Statement{{Change: 1}, {Change: 2}}
+	for _, c := range []struct {
+		i                         int
+		answered                  bool
+		partial, unknown, savedIt bool
+	}{{0, true, false, false, false}, {1, true, true, false, true}, {0, false, true, true, false}, {1, false, true, true, true}} {
+		err := FailedAt(c.i, boom, c.answered)
+		if MayBePartial(plainSession{}, st, err) != c.partial || OutcomeUnknown(err) != c.unknown || (SavedChanges(st, err) != nil) != c.savedIt || !errors.Is(err, boom) {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
 func TestMayBePartialWithoutTheDriversWord(t *testing.T) {
 	data, ddl := []Statement{{Text: `UPDATE "t" SET a = 1`}}, []Statement{{Text: "update t set a=1"}, {Text: " alter TABLE t ADD b int"}}
 	boom := errors.New("boom")

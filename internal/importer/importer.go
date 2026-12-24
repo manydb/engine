@@ -58,6 +58,9 @@ type Options struct {
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
 
+	// Delimiters: PreviewContext writes here what it finds out about the delimiter of a csv file, also when it fails.
+	Delimiters *Delimiters
+
 	line *int // csv, set by Run: the line on which the last row read starts
 }
 
@@ -99,7 +102,7 @@ func open(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 }
 
 func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
-	br := bufio.NewReader(r)
+	br := bufio.NewReaderSize(r, sniffed)
 	if b, _ := br.Peek(3); string(b) == "\ufeff" {
 		br.Discard(3)
 	}
@@ -124,6 +127,13 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	}
 	if q >= 0x7f || q == delim || q == '\n' || q == '\r' {
 		return nil, nil, fmt.Errorf("csv quote %q must be a printable ASCII character that is not the delimiter or a line break", q)
+	}
+	if o.Delimiters != nil {
+		head, err := br.Peek(sniffed)
+		o.Delimiters.Used = string(delim)
+		if d := likelyDelimiter(string(head), delim, q, err == nil); d != 0 {
+			o.Delimiters.Likely = string(d)
+		}
 	}
 	var cr *csv.Reader
 	back := func(f []string) {}
