@@ -265,7 +265,7 @@ func normal(dialect, text string) string {
 		}
 	case text[0] == '"':
 		var v string
-		if json.Unmarshal([]byte(text), &v) == nil {
+		if json.Unmarshal([]byte(db.HoldJSON(text)), &v) == nil {
 			out, _ := json.Marshal(v)
 			return string(out)
 		}

@@ -435,7 +435,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 				n.Columns[i].Props = db.ColumnProps{Collation: c.Props.Collation}
 			}
 		}
-		_, after, err := planSettings(nil, &n, s.crdb)
+		_, after, err := planSettings(nil, &n, s.crdb, s.major())
 		if err != nil {
 			return nil, err
 		}
@@ -452,7 +452,8 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		return slices.Concat(pre, out, own, after), nil
+		_, identity, err := replicaByIndex(nil, &n, nil, constraint{})
+		return slices.Concat(pre, out, own, after, identity), err
 	}
 	o := *old
 	o.Columns = crdbVisible(o.Columns, s.crdb)
@@ -462,7 +463,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err := partitionStays(&o, &n); err != nil {
 		return nil, err
 	}
-	before, after, err := planSettings(&o, &n, s.crdb)
+	before, after, err := planSettings(&o, &n, s.crdb, s.major())
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +507,8 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.Concat(before, out, after), nil
+	first, last, err := replicaByIndex(&o, &n, out, pk)
+	return slices.Concat(before, first, out, after, last), err
 }
 
 // sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column

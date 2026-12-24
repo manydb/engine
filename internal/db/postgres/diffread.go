@@ -48,14 +48,14 @@ func (s *session) Qualified(ctx context.Context, f func(db.Session) error) error
 
 const notExtension = ` AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = %[1]s.tableoid AND x.objid = %[1]s.oid AND x.deptype = 'e')`
 
-// restQueries answer table, name and definition of each object, see db.SchemaObject.
+// restQueries answer table, name and definition of each object, see db.SchemaObject. A function that came with a range type is none.
 var restQueries = []struct{ kind, sql, crdb string }{
 	{"views", `SELECT '', c.relname::text, pg_get_viewdef(c.oid) || coalesce(' WITH ' || array_to_string(c.reloptions, ', '), '') FROM pg_class c WHERE c.relkind = 'v' AND c.relnamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "c"),
 		`SELECT '', c.relname::text, pg_get_viewdef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND n.nspname = $1`},
 	{"materialized views", `SELECT '', c.relname::text, pg_get_viewdef(c.oid) || coalesce((SELECT string_agg(pg_get_indexdef(i.indexrelid), '; ' ORDER BY i.indexrelid::regclass::text) FROM pg_index i WHERE i.indrelid = c.oid), '') FROM pg_class c WHERE c.relkind = 'm' AND c.relnamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "c"),
 		`SELECT '', c.relname::text, pg_get_viewdef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND n.nspname = $1`},
 	{"functions and procedures", `SELECT '', p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', CASE WHEN p.prokind = 'a' THEN 'aggregate ' || (SELECT a.aggtransfn::regproc::text || ' ' || a.aggfinalfn::regproc::text || ' ' || coalesce(a.agginitval, '') FROM pg_aggregate a WHERE a.aggfnoid = p.oid) ELSE pg_get_functiondef(p.oid) END
-			FROM pg_proc p WHERE p.pronamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "p"),
+			FROM pg_proc p WHERE p.pronamespace = $1::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_proc'::regclass AND x.objid = p.oid AND x.refclassid = 'pg_type'::regclass AND x.deptype = 'i')` + fmt.Sprintf(notExtension, "p"),
 		`SELECT '', p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1`},
 	{"triggers", `SELECT c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid) || CASE t.tgenabled WHEN 'O' THEN '' ELSE ' ' || t.tgenabled::text END FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
 			WHERE NOT t.tgisinternal AND c.relnamespace = $1::regnamespace AND coalesce(to_jsonb(t)->>'tgparentid', '0') = '0'`,
@@ -160,17 +160,49 @@ func (s *session) readTypes(ctx context.Context, schema string, out *db.SchemaRe
 		def := ""
 		if t.kind == "r" {
 			var d []string
-			if d, err = s.strings(ctx, `SELECT 'AS RANGE (SUBTYPE = ' || format_type(r.rngsubtype, NULL) || ')' FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, schema, t.name); len(d) > 0 {
+			if d, err = s.strings(ctx, `SELECT 'AS RANGE (SUBTYPE = ' || format_type(r.rngsubtype, NULL) || CASE WHEN o.opcdefault THEN '' ELSE ', SUBTYPE_OPCLASS = ' || (SELECT quote_ident(x.nspname) FROM pg_namespace x WHERE x.oid = o.opcnamespace) || '.' || quote_ident(o.opcname) END
+				|| CASE WHEN r.rngcollation = b.typcollation THEN '' ELSE ', COLLATION = ' || r.rngcollation::regcollation END || CASE WHEN r.rngcanonical = 0 THEN '' ELSE ', CANONICAL = ' || r.rngcanonical::regproc END || CASE WHEN r.rngsubdiff = 0 THEN '' ELSE ', SUBTYPE_DIFF = ' || r.rngsubdiff::regproc END
+				|| coalesce(', MULTIRANGE_TYPE_NAME = ' || (SELECT quote_ident(n.nspname) || '.' || quote_ident(m.typname) FROM pg_type m WHERE m.oid = (to_jsonb(r)->>'rngmultitypid')::oid), '') || ')'
+				FROM pg_range r JOIN pg_type t ON t.oid = r.rngtypid JOIN pg_type b ON b.oid = r.rngsubtype JOIN pg_opclass o ON o.oid = r.rngsubopc JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, schema, t.name); len(d) > 0 {
 				def = "CREATE TYPE " + qname(schema, t.name) + " " + d[0]
 			}
 		} else {
 			def, err = s.typeDDL(ctx, db.ObjRef{Schema: schema, Name: t.name}, qname(schema, t.name))
 			def = strings.TrimSuffix(def, ";")
+			if err == nil && t.kind == "d" {
+				err = s.readDomain(ctx, schema, t.name, out)
+			}
 		}
 		if err != nil {
 			return err
 		}
 		out.Objects = append(out.Objects, db.SchemaObject{Kind: "types and domains", Name: t.name, Def: def})
 	}
+	return nil
+}
+
+func (s *session) readDomain(ctx context.Context, schema, name string, out *db.SchemaRest) error {
+	var d db.Domain
+	const from = ` FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace`
+	err := s.query(ctx, `SELECT format_type(t.typbasetype, t.typtypmod)`+s.ownCollation("t.typcollation", "t.typbasetype")+`, coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault, ''), t.typnotnull,
+			EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE NOT a.attisdropped AND (a.atttypid = t.typarray OR a.atttypid = t.oid AND c.relkind = 'c')) OR EXISTS (SELECT 1 FROM pg_range r WHERE r.rngsubtype = t.oid)`+from+`
+			WHERE n.nspname = $1 AND t.typname = $2`, []any{schema, name}, func(r pgx.Rows) error {
+		return r.Scan(&d.Base, &d.Default, &d.NotNull, &d.Inside)
+	})
+	if err == nil {
+		err = s.query(ctx, `SELECT k.conname::text, pg_get_constraintdef(k.oid)`+from+` JOIN pg_constraint k ON k.contypid = t.oid AND k.contype = 'c' WHERE n.nspname = $1 AND t.typname = $2 ORDER BY 1`, []any{schema, name}, func(r pgx.Rows) error {
+			var c db.Check
+			err := r.Scan(&c.Name, &c.Def)
+			d.Checks = append(d.Checks, c)
+			return err
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("domain %s: %w", name, err)
+	}
+	if out.Domains == nil {
+		out.Domains = map[string]db.Domain{}
+	}
+	out.Domains[name] = d
 	return nil
 }

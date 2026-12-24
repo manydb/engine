@@ -252,6 +252,16 @@ type SchemaRest struct {
 	Enums       []Enum
 	Objects     []SchemaObject
 	NotCompared []string
+	Domains     map[string]Domain // by name; each is one of Objects, too
+}
+
+// Domain is a PostgreSQL domain in the parts that ALTER DOMAIN changes. Inside: an array, a composite type or a range is made of it, and
+// the server then checks no values of it.
+type Domain struct {
+	Base, Default string // Base with its collation
+	NotNull       bool
+	Checks        []Check
+	Inside        bool
 }
 
 // Enum is a PostgreSQL enum type. UsedBy names what else than a table of its schema uses it: the server does not drop it then.
@@ -507,6 +517,7 @@ type Statement struct {
 	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
 	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
 	Undo     string      `json:"-"` // on an engine that keeps what is done when a later statement fails: takes this one back (see TakeBack)
+	Empties  []string    `json:"-"` // set on a truncate that cascades: the other tables it empties, as text with their row counts
 	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
 }
 

@@ -157,7 +157,7 @@ func TestRestIsNamedPostgres(t *testing.T) {
 	t.Log(all)
 	for _, want := range []string{"needs_r: it needs the value 'x' of the enum type r", "RENAME VALUE 'b' TO 'x'", "needs_h: it needs the function h",
 		"enum type ord: the order", "enum type less: only here it has 'b'", "enum type used: it is only here, and not dropped because it is used by function", "views: different: w", "triggers: only in the other schema: trg on t", "rules: only in the other schema: ru on t",
-		"functions and procedures: only in the other schema: h()", "only here: g(used)", "types and domains: only in the other schema: hd, rng", "needs_rng: it needs the type rng", "needs_hd: it needs the type hd", "sequences: only here: old_seq"} {
+		"functions and procedures: only in the other schema: h()", "only here: g(used)", "types and domains: only in the other schema: hd", "needs_hd: it needs the type hd", "sequences: only here: old_seq"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not named: %s", want)
 		}
@@ -276,6 +276,9 @@ func TestCommentsDuckDB(t *testing.T) {
 	from, to := "", ""
 	for i, a := range forms {
 		for k, b := range forms {
+			if k != (i+1)%3 { // each statement starts the duckdb tool
+				continue
+			}
 			for _, typ := range []string{"INT", "BIGINT"} { // another type for an indexed column moves the rows
 				n := fmt.Sprintf("t%d%d%s", i, k, typ)
 				from += fmt.Sprintf(table+a+"; INSERT INTO %[1]s VALUES (1, 2, 3); ", n, "INT", "")

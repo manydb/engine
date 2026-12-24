@@ -98,8 +98,8 @@ func jsonText(s string) string {
 	var b strings.Builder
 	e := json.NewEncoder(&b)
 	e.SetEscapeHTML(false)
-	e.Encode(s) // a string cannot fail
-	return strings.TrimSuffix(b.String(), "\n")
+	e.Encode(db.HoldText(s)) // a string cannot fail
+	return db.HeldJSON(strings.TrimSuffix(b.String(), "\n"))
 }
 
 // docFields are the fields of a document as its JSON text has them.
