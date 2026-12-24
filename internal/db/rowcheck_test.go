@@ -24,7 +24,7 @@ func TestCheckAfter(t *testing.T) {
 			t.Errorf("statement %d changed a row and was checked", i)
 		}
 	}
-	if ck := st[0].Check; ck.Text != `SELECT COUNT(*) AS n FROM "t" WHERE "id" = $1` || len(ck.Args) != 1 {
+	if ck := st[0].Check; ck.Text != `SELECT COUNT(*) AS manydb_n FROM "t" WHERE "id" = $1` || len(ck.Args) != 1 {
 		t.Errorf("%+v", ck)
 	}
 	if ch, _ := PlanSQL(ClickHouse, []Change{upd(1, "x")}); ch[0].Check != nil {

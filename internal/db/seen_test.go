@@ -45,7 +45,7 @@ func TestCheckChanged(t *testing.T) {
 		t.Error("the change itself was changed")
 	}
 	ck := seenPlan(t, PG, CheckEdited, cols, upd).Check
-	if want := `SELECT COUNT(*) AS n, COUNT(CASE WHEN "total" = $1 THEN 1 END) AS n1, COUNT(CASE WHEN "note" IS NULL THEN 1 END) AS n2 FROM "orders" WHERE "id" = $2`; ck.Text != want || len(ck.Args) != 2 || ck.Bad() != "n = 0 OR n1 < n OR n2 < n" {
+	if want := `SELECT COUNT(*) AS manydb_n, COUNT(CASE WHEN "total" = $1 THEN 1 END) AS manydb_n1, COUNT(CASE WHEN "note" IS NULL THEN 1 END) AS manydb_n2 FROM "orders" WHERE "id" = $2`; ck.Text != want || len(ck.Args) != 2 || ck.Bad() != "manydb_n = 0 OR manydb_n1 < manydb_n OR manydb_n2 < manydb_n" {
 		t.Errorf("%s %v %s", ck.Text, ck.Args, ck.Bad())
 	}
 	if err := ck.Judge([]int64{0, 0, 0}); err != ErrRowGone {
@@ -76,7 +76,7 @@ func TestCheckAfterEarlierDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	ck := CheckAfter(st, 1, 0)
-	if ck == nil || ck.Judge([]int64{0, 0}) != nil || ck.Bad() != "n1 < n" {
+	if ck == nil || ck.Judge([]int64{0, 0}) != nil || ck.Bad() != "manydb_n1 < manydb_n" {
 		t.Errorf("%+v", ck)
 	}
 	if s := Stale(ck.Judge([]int64{1, 0})); s == nil || s.Change != 2 {
