@@ -84,6 +84,12 @@ func TestIntegrationMetadata(t *testing.T) {
 	if !has(schemas, "public") || !has(schemas, "app") || has(schemas, "pg_catalog") || has(schemas, "information_schema") {
 		t.Errorf("schemas %v", schemas)
 	}
+	if own := must(db.SystemSchemas(ctx, s)); !slices.Equal(own, []string{"information_schema", "pg_catalog"}) {
+		t.Errorf("system schemas %v", own)
+	}
+	if !slices.ContainsFunc(must(s.Objects(ctx, "pg_catalog")), func(o db.Object) bool { return o.Name == "pg_class" && o.Kind == db.KindTable }) {
+		t.Error("pg_catalog lists no pg_class")
+	}
 
 	objs := must(s.Objects(ctx, "public"))
 	byName := map[string]db.Object{}

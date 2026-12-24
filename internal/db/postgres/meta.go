@@ -20,12 +20,16 @@ import (
 )
 
 func (s *session) Schemas(ctx context.Context) ([]string, error) {
-	extra := ""
-	if s.crdb {
-		extra = crdbSchemaFilter
-	}
-	return s.strings(ctx, `SELECT nspname::text FROM pg_namespace
-		WHERE nspname !~ '^pg_(toast|temp)' AND nspname NOT IN ('information_schema', 'pg_catalog')`+extra+` ORDER BY 1`)
+	return s.strings(ctx, `SELECT nspname::text FROM pg_namespace WHERE NOT `+systemSchema+` ORDER BY 1`)
+}
+
+// systemSchema: PostgreSQL keeps every name with pg_ for itself. crdb_internal is asked for on any connection, because
+// CockroachDB is also opened with the postgres driver.
+const systemSchema = `(nspname ~ '^pg_' OR nspname IN ('information_schema', 'crdb_internal'))`
+
+// SystemSchemas implements db.SystemSchemaLister.
+func (s *session) SystemSchemas(ctx context.Context) ([]string, error) {
+	return s.strings(ctx, `SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_(toast|temp)' AND `+systemSchema+` ORDER BY 1`)
 }
 
 var kindOf = map[string]db.Kind{"table": db.KindTable, "view": db.KindView, "matview": db.KindMatView,

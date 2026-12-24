@@ -50,6 +50,7 @@ var engine = &sqlbase.Engine{
 	Databases:   databases,
 	Use:         use,
 	Schemas:     schemas,
+	System:      systemSchemas,
 	Objects:     objects,
 	Columns:     columns,
 	Indexes:     indexes,

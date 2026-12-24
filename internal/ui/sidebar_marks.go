@@ -55,6 +55,11 @@ func (s *sidebar) markedRefs() []db.ObjRef {
 
 // adminMany drops or truncates every marked table in one batch (one gate, one confirmation).
 func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
+	for _, r := range refs {
+		if no, ok := s.w.systemTable(r); ok {
+			return no
+		}
+	}
 	verb := map[db.AdminOp]string{db.OpDropObject: "delete", db.OpTruncate: "truncate"}[op]
 	var names []string
 	for _, r := range refs {
@@ -108,16 +113,23 @@ func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)
 	}
-	sess, sysOK := w.sess, w.a.d.Cfg.Sidebar.LoadSystemSchemas
-	cur := w.sess.CurrentSchema()
+	sess, cur := w.sess, w.sess.CurrentSchema()
 	return liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		var refs []db.ObjRef
 		schemas, err := sess.Schemas(ctx)
+		// the server's own only when the export starts from it: ticking all must not take the catalog along
+		from := cur
+		if first != nil {
+			from = first.Schema
+		}
+		if own, oerr := db.SystemSchemas(ctx, sess); oerr == nil && slices.Contains(own, from) {
+			schemas = append(slices.Clone(schemas), from)
+		}
 		for _, sc := range schemas {
-			if err != nil || !sysOK && sc != cur && isSystemSchema(sc) {
-				continue
+			if err != nil {
+				break
 			}
 			var objs []db.Object
 			if objs, err = sess.Objects(ctx, sc); err != nil {

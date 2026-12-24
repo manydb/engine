@@ -491,7 +491,11 @@ func (s *Server) schemas(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	l, err := ss.o.Sess.Schemas(ctx)
-	return map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}, err
+	out := map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}
+	if err == nil && s.cfg().Sidebar.LoadSystemSchemas { // apart from the others: only the sidebar shows the server's own
+		out["system"], err = db.SystemSchemas(ctx, ss.o.Sess)
+	}
+	return out, err
 }
 
 func (s *Server) objects(ss *session, r *http.Request) (any, error) {
@@ -701,7 +705,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && !db.SystemTables(ss.o.Sess.Caps().Dialect, req.Ref.Schema) && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}
