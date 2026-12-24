@@ -26,10 +26,13 @@ type refusals map[string]error
 func (r refusals) Error() string { return fmt.Sprintf("%d tables cannot be planned", len(r)) }
 
 // leaveOut runs plan until it refuses nothing more: a table it refuses stays as it is in from, and is named in the answer.
-// both says that plan needs the way back as well.
-func leaveOut(from, to []db.TableDef, dialect string, both bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
+// both says that plan needs the way back as well. stay are the tables of to that are there only because they are kept.
+func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string]bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
 	to, out := keepComputed(from, to, dialect, both)
-	left := map[string]bool{}
+	left := map[string]bool{} // with those of stay, as false
+	for key := range stay {
+		left[key] = false
+	}
 	for {
 		err := plan(to, left)
 		var no refusals

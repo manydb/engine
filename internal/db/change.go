@@ -187,7 +187,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 				}
 			}
 			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES ")
-			row = &InsertRow{Vals: cols, start: b.text.Len()}
+			row = &InsertRow{Ref: c.ObjRef, Vals: cols, start: b.text.Len()}
 			b.row(cols)
 			row.end = b.text.Len()
 		}

@@ -62,6 +62,7 @@ func TestTypeChangeThatTheDataCannotFollow(t *testing.T) {
 		"not null":            {func(c []db.Column) { c[1].Nullable = false }, "Cannot convert NULL"},
 		"not null, renamed":   {func(c []db.Column) { c[1].Name, c[1].Nullable = "b", false }, "Cannot convert NULL"},
 		"type":                {func(c []db.Column) { c[2].Type = "Int32" }, "Cannot parse string 'abc' as Int32"},
+		"text to NULL":        {func(c []db.Column) { c[2].Type, c[2].Nullable = "Int32", true }, "abc, which would become NULL"},
 		"the second of three": {func(c []db.Column) { c[3].Type, c[2].Type = "String", "Date" }, "Date"},
 	} {
 		st, err := change(t, s, n, c.edit)
@@ -74,7 +75,7 @@ func TestTypeChangeThatTheDataCannotFollow(t *testing.T) {
 		readAll(t, s, n, 2)
 	}
 	if _, err := change(t, s, n, func(c []db.Column) {
-		c[1].Type, c[3].Type, c[2].Type, c[2].Nullable = "Nullable(String)", "String", "Int32", true
+		c[1].Type, c[3].Type, c[2].Nullable = "Nullable(String)", "String", true
 	}); err != nil {
 		t.Errorf("a change that fits: %v", err)
 	}

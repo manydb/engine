@@ -73,10 +73,26 @@ func GhosttyPalette(name string) (pal map[string]string, dark, ok bool) {
 		}
 		return fg
 	}
+	// message is c, the colour of an error, a warning or a success, or a lighter (on a dark theme) or darker shade of it that can
+	// be read on the page and the sidebar, also under the faint tint of the colour itself that the web draws behind an error. Not a
+	// step towards the text: the hue says what the message is. The terminal moves it once more where it draws it on a bar or a marked row.
+	message := func(c string) string {
+		onBoth := func(c string) float64 { return min(Contrast(c, Blend(bg, c, 0.08)), Contrast(c, Blend(side, c, 0.08))) }
+		pole := "#000000"
+		if onBoth("#ffffff") > onBoth(pole) {
+			pole = "#ffffff"
+		}
+		for f := 0.0; f < 1; f += 0.02 {
+			if c := Blend(c, pole, f); onBoth(c) >= minContrast {
+				return c
+			}
+		}
+		return pole
+	}
 	dim := quiet(0.6)
 	pal = map[string]string{
 		"fg": fg, "dim": dim, "comment": quiet(0.45), "border": mix(0.22), "grid_line": mix(0.22),
-		"accent": accent, "error": red, "ok": green, "warn": yellow, "keyword": keyword, "string": green, "number": yellow,
+		"accent": accent, "error": message(red), "ok": message(green), "warn": message(yellow), "keyword": keyword, "string": green, "number": yellow,
 		"header_bg": head, "status_bg": head, "tabs_bg": head, "notification_bg": head, "status_fg": fg, "popup_bg": mix(0.07),
 		"alt_row": mix(0.04), "selection": Blend(bg, accent, 0.25),
 		"sel_cell": accent, "cell_selection": accent, "tab_active_bg": accent, "sel_cell_fg": bg,

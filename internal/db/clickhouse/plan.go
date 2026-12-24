@@ -217,7 +217,7 @@ func (s *session) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 
 // convertible tries a change of a column's type on the values of the column. ClickHouse changes the definition first and
 // converts the data afterwards: when one value does not fit, nobody can read the column any more. _CAST is the function
-// that the server converts with, so its error is the one the change would end in.
+// that the server converts with, so its error is the one the change would end in; what it changes without one, misfit finds.
 func (s *session) convertible(ctx context.Context, c *db.Conversion) error {
 	engine, err := s.rows(ctx, "SELECT engine FROM system.tables WHERE database = ? AND name = ?", s.dbOf(c.Ref), c.Ref.Name)
 	if err != nil || len(engine) != 1 || !strings.HasSuffix(str(engine[0][0]), "MergeTree") { // the others convert nothing, and reading a Kafka table takes its messages
@@ -229,6 +229,9 @@ func (s *session) convertible(ctx context.Context, c *db.Conversion) error {
 	}
 	col := dialect.Quote(c.Column)
 	err = read("_CAST(" + col + ", " + dialect.Literal(c.Type) + ")")
+	if err == nil {
+		err = s.misfit(ctx, c)
+	}
 	var ex *ch.Exception
 	if err == nil || !errors.As(err, &ex) {
 		return err
@@ -238,6 +241,14 @@ func (s *session) convertible(ctx context.Context, c *db.Conversion) error {
 	}
 	if ctx.Err() == nil && read(col) != nil { // already unreadable: this may be the change that repairs it
 		return nil
+	}
+	return reason(err, c)
+}
+
+// reason leaves out what the server said about a value of a masked column: it quotes the value.
+func reason(err error, c *db.Conversion) error {
+	if c.Hide {
+		return fmt.Errorf("a value of the column does not fit %s (the column is masked, so the server's message is not shown)", c.Type)
 	}
 	return err
 }
@@ -254,6 +265,7 @@ func (s *session) unconvert(err error, c *db.Conversion) error {
 	if !errors.As(err, &ex) || ex.Code != codeUnfinished {
 		return err // refused: the table was not touched
 	}
+	err = reason(err, c)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for _, text := range c.Undo {
