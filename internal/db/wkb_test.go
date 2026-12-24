@@ -48,9 +48,9 @@ func TestWKT(t *testing.T) {
 			{wkb(o, uint32(4), uint32(2), pt, pt), "MULTIPOINT((1.5 -2),(1.5 -2))"},
 			{wkb(o, uint32(6), uint32(1), poly), "MULTIPOLYGON(((0 0,4 0,4 4,0 0)))"},
 			{wkb(o, uint32(7), uint32(2), pt, ls), "GEOMETRYCOLLECTION(POINT(1.5 -2),LINESTRING(0 0,1 1))"},
-			{wkb(o, uint32(0x20000001), uint32(4326), 3.0, 4.0), "POINT(3 4)"}, // EWKB SRID
-			{wkb(o, uint32(0x80000001), 1.0, 2.0, 3.0), "POINT Z(1 2 3)"},      // EWKB Z
-			{wkb(o, uint32(1001), 1.0, 2.0, 3.0), "POINT Z(1 2 3)"},            // ISO Z
+			{wkb(o, uint32(0x20000001), uint32(4326), 3.0, 4.0), "SRID=4326;POINT(3 4)"}, // EWKB SRID
+			{wkb(o, uint32(0x80000001), 1.0, 2.0, 3.0), "POINT Z (1 2 3)"},               // EWKB Z
+			{wkb(o, uint32(1001), 1.0, 2.0, 3.0), "POINT Z (1 2 3)"},                     // ISO Z
 			{wkb(o, uint32(1), math.NaN(), math.NaN()), "POINT EMPTY"},
 			{wkb(o, uint32(2), uint32(0)), "LINESTRING EMPTY"},
 		}
@@ -62,7 +62,7 @@ func TestWKT(t *testing.T) {
 	}
 	// MySQL: 4-byte SRID in front of the WKB
 	my := append([]byte{0xE6, 0x10, 0, 0}, wkb(binary.LittleEndian, uint32(1), 1.0, 2.0)...)
-	if got, ok := WKT(my); !ok || got != "POINT(1 2)" {
+	if got, ok := WKT(my); !ok || got != "SRID=4326;POINT(1 2)" {
 		t.Errorf("mysql: %q %v", got, ok)
 	}
 	for _, bad := range [][]byte{nil, {1}, {1, 9, 0, 0, 0}, wkb(binary.LittleEndian, uint32(2), uint32(999999)), wkb(binary.LittleEndian, uint32(1), 1.0), []byte("hello world")} {

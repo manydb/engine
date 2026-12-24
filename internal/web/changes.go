@@ -71,6 +71,7 @@ type editReq struct {
 	Inserts    []map[string]Val    `json:"inserts"`
 	Like       []string            `json:"like,omitempty"` // optional, parallel to Inserts: the document a new row is a copy of (db.Change.Like)
 	From       []int               `json:"from,omitempty"` // optional, parallel to Inserts: the row of the result a new row is a copy of, below 0 = none
+	dialect    string              // of the connection, for db.EditedValue
 	whole      *db.Result          // the rows with every column, when a new row has a value for one that is not shown (wholeRows)
 	wholeAt    []int               // which row of whole each row in From is, -1 = none (one entry for every From from 0 on)
 }
@@ -278,7 +279,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 					out = append(out, db.KeyVal{Col: col.Name, Val: old})
 					continue
 				}
-				val, err := db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]))
+				val, err := db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]), req.dialect)
 				if err != nil {
 					return nil, bad("column %q: %v", col.Name, err)
 				}
