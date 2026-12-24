@@ -842,6 +842,11 @@ func (w *Workspace) rowsChanged(except *tableTab, match func(db.ObjRef) bool) te
 		case t.Dirty() || t.grid.Editing() || w.sends(t):
 			t.behind = true
 		default:
+			if _, known := w.meta[t.ref]; !known { // the structure may be another one too
+				if t.cols, t.structLoaded = nil, false; t.view != viewData {
+					cmds = append(cmds, t.loadStructure())
+				}
+			}
 			cmds = append(cmds, t.load())
 		}
 	}
@@ -1507,17 +1512,21 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 	}
 	send := func() tea.Cmd {
 		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+			var others tea.Cmd
+			if mayBeSaved(p.sess, stmts, err) {
+				others = t.ws.rowsChanged(t, oneTable(t.ref))
+			}
 			if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
 				t.grid.Saved(saved)
 				t.committing, t.carry = true, true
-				return t.load()
+				return tea.Batch(t.load(), others)
 			}
 			if err != nil || t.closed {
-				return nil
+				return others
 			}
 			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
 			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
-			return tea.Batch(t.load(), t.ws.a.did("committed %d statement(s)", len(stmts)))
+			return tea.Batch(t.load(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}
 	if t.keylessWrites() {
