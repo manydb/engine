@@ -343,3 +343,41 @@ func TestSchemaDiffWithANewReference(t *testing.T) {
 		t.Errorf("%+v %v", keep, err)
 	}
 }
+
+// #1136: the sidebar's rename. DuckDB renames a table with a foreign key and then refuses every DELETE from the table it references.
+func TestRenameFromTheSidebar(t *testing.T) {
+	const ddl = `CREATE TABLE p (x INT PRIMARY KEY, y INT); INSERT INTO p VALUES (1, 1), (2, 2);
+		CREATE TABLE c (id INT PRIMARY KEY, f INT REFERENCES p (x)); INSERT INTO c VALUES (1, 1); CREATE INDEX ci ON c (id);
+		CREATE TABLE me (id INT PRIMARY KEY, up INT REFERENCES me (id)); CREATE TABLE plain (a INT);
+		CREATE SCHEMA s; CREATE TABLE s.t (a INT, b INT); INSERT INTO s.t VALUES (1, 2); CREATE INDEX i ON s.t (b); CREATE UNIQUE INDEX j ON s.t ((a + b)); COMMENT ON INDEX s.i IS 'why'`
+	s, one := fileWith(t, ddl)
+	rename := func(schema, name, to string) ([]db.Statement, error) {
+		return s.PlanAdmin(db.OpRenameObject, db.ObjRef{Schema: schema, Name: name, Kind: db.KindTable}, map[string]string{"new_name": to})
+	}
+	before := one(state)
+	for name, says := range map[string]string{"c": "foreign keys reference", "me": "foreign keys reference", "p": `foreign key of another one ("c")`, "gone": "not found"} {
+		if sts, err := rename("main", name, "other"); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("%s: %+v %v", name, sts, err)
+		}
+	}
+	if sts, err := rename("main", "plain", "plain 2"); err != nil || len(sts) != 1 || sts[0].Text != `ALTER TABLE "main"."plain" RENAME TO "plain 2"` {
+		t.Errorf("%+v %v", sts, err)
+	}
+	sts, err := rename("s", "t", "t 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, append(slices.Clone(sts), db.Statement{Text: "SELECT error('refused')"})); err == nil || one(state) != before {
+		t.Fatalf("half way: %v\n%s", err, one(state))
+	}
+	if err := s.Apply(ctx, sts); err != nil {
+		t.Fatalf("%v\n%+v", err, sts)
+	}
+	if got := one(`SELECT sql, comment FROM duckdb_indexes() WHERE schema_name = 's' ORDER BY index_name`); got != `CREATE INDEX i ON s."t 2"(b);|why|CREATE UNIQUE INDEX j ON s."t 2"(((a + b)));|NULL` {
+		t.Error(got)
+	}
+	if got := one(`FROM s."t 2"`); got != "1|2" {
+		t.Error(got)
+	}
+	one("DELETE FROM p WHERE x = 2")
+}
