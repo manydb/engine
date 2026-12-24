@@ -355,11 +355,7 @@ func (s *session) fullNames(ctx context.Context, f func(*session) error) error {
 		}()
 		return f(&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, held: c, dbName: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]string{}})
 	}
-	err := s.use(ctx, read)
-	for i := 0; s.crdb && i < 3 && isRetry(err) && ctx.Err() == nil; i++ { // CockroachDB repeats a statement by itself, not a transaction
-		err = s.use(ctx, read)
-	}
-	return err
+	return s.readAgain(ctx, new(bool), read)
 }
 
 // DDL writes every name with its schema: the text is copied, exported and run where another schema may be the shown one.

@@ -400,7 +400,7 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	}
 	if len(unlocks) == 0 {
 		var on string
-		if err := s.use(ctx, func(c *conn) error { return c.QueryRow(ctx, "SHOW create_table_with_schema_locked").Scan(&on) }); err != nil {
+		if err := s.readAgain(ctx, new(bool), func(c *conn) error { return c.QueryRow(ctx, "SHOW create_table_with_schema_locked").Scan(&on) }); err != nil {
 			on = "off" // versions without the setting have no schema_locked default
 		}
 		if err := s.applyBody(ctx, body); err != nil || on != "on" {
@@ -419,7 +419,7 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	var was []int // indexes of the tables that were locked
 	for i, table := range unlocks {
 		var create string
-		if err := s.use(ctx, func(c *conn) error {
+		if err := s.readAgain(ctx, new(bool), func(c *conn) error {
 			return c.QueryRow(ctx, "SELECT create_statement FROM [SHOW CREATE TABLE "+table+"]").Scan(&create)
 		}); err != nil {
 			return true, fmt.Errorf("read schema_locked of %s: %w", table, err)
