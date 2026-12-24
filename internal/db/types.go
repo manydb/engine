@@ -231,6 +231,8 @@ type TableDef struct {
 	// Spec: read for a schema diff only, see TableSpecer. Keep: the parts that the diff leaves as they are, see LeftOut.
 	Spec *TableSpec      `json:"-"`
 	Keep map[string]bool `json:"-"`
+	// Settings: read for a schema diff only, see TableSettler. nil on one side: not compared.
+	Settings *TableSettings `json:"-"`
 }
 
 // Check is a CHECK constraint: Def is what follows its name, "CHECK (qty > 0) NOT VALID".
