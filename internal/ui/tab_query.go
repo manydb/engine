@@ -1225,7 +1225,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "cleanup_variables":
 		n := len(t.ws.vars)
-		t.ws.vars = nil
+		t.ws.vars, t.ws.varRuns = nil, nil
 		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil
