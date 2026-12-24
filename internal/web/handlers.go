@@ -17,6 +17,7 @@ import (
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
+	"manydb/internal/tools"
 )
 
 var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql", "athena", "elasticsearch", "influxql", "influxsql"}
@@ -1141,7 +1142,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["warnings"] = warnings
+	out["warnings"], out["ask"] = warnings, tools.Confirm(changes, len(stmts), true)
 	return out, nil
 }
 
