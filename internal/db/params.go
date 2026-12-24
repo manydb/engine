@@ -216,17 +216,137 @@ func paramsFrom(sql string, f ParamFormat, dialect string, first int) []string {
 	return out
 }
 
-var numRe = regexp.MustCompile(`^[+-]?\d+(\.\d+)?$`)
+var numRe = regexp.MustCompile(`^[+-]?(0|[1-9]\d*)(\.\d+)?$`)
 
-// bareNumber reports a value that is written as a number: a long id and 007 would lose digits as one.
-func bareNumber(v string) bool {
-	return numRe.MatchString(v) && len(v) <= 15 && !(len(v) > 1 && v[0] == '0' && v[1] != '.')
+// looseNumbers are the engines where a number does not keep the digits it is written with: 1.10 becomes 1.1 in a text
+// column, or everywhere. The others keep them, or refuse a number where a text belongs.
+var looseNumbers = map[string]bool{"sqlite": true, "clickhouse": true, "oracle": true, "mongo": true, "partiql": true}
+
+// bareNumber reports a value that is sent as a number: one that reads back with every character it was typed with. A
+// phone number (+49...), 007, -0 and a long id do not, and 1.10 does not on a loose engine.
+func bareNumber(dialect, v string) bool {
+	if !numRe.MatchString(v) || len(v) > 15 || v[0] == '+' {
+		return false
+	}
+	digits := strings.TrimPrefix(v, "-")
+	if strings.Trim(digits, "0.") == "" && digits != v { // -0
+		return false
+	}
+	if !looseNumbers[dialect] || !strings.Contains(v, ".") {
+		return true
+	}
+	// a small fraction comes back as 1.0e-05, and one with 14 digits not always as itself; Oracle writes 0.5 as .5
+	return v[len(v)-1] != '0' && len(digits) < 15 && !strings.HasPrefix(digits, "0.000") && !(dialect == "oracle" && digits[0] == '0')
 }
 
-// Bind replaces each parameter with a literal built from vals, in the language of the engine: numbers and NULL stay bare,
-// anything else is a string (for Redis every value is one argument). A value is never read as code: where a parameter
-// stands in a place that can take no value, Bind says so and the statement must not run. A parameter with no entry in
-// vals is left as written.
+// numberPlace reports a parameter that stands where only a number can: beside an arithmetic operator, and on SQLite, which
+// does not take '1.50' for a number there, compared with the result of a calculation.
+func numberPlace(base, sql string, p param) bool {
+	switch p.before {
+	case '-', '*', '/', '%':
+		return true
+	case '+': // SQL Server joins texts with it
+		return base != "mssql"
+	}
+	if rest := strings.TrimLeft(sql[p.end:], " \t\r\n"); len(rest) > 1 {
+		switch two := rest[:2]; {
+		case two == "--", two == "->", two == "/*", two == "//":
+		case rest[0] == '+':
+			return base != "mssql"
+		case strings.IndexByte("-*/%", rest[0]) >= 0:
+			return true
+		}
+	}
+	return base == "sqlite" && p.start < maxLookBack && (p.before == '=' || p.before == '<' || p.before == '>' || p.before == 'a') && calculated(scan("sqlite", sql[:p.start]))
+}
+
+var sqliteNumbers = map[string]bool{"SUM": true, "AVG": true, "TOTAL": true, "COUNT": true, "ROUND": true, "ABS": true, "CEIL": true, "CEILING": true, "FLOOR": true, "SQRT": true, "POWER": true, "MOD": true, "LENGTH": true, "JULIANDAY": true, "UNIXEPOCH": true}
+
+// calculated reports whether ts ends in a comparison (or BETWEEN) whose left side is a number that SQLite calculates.
+func calculated(ts []tok) bool {
+	is := func(i int, words string) bool {
+		return i >= 0 && strings.Contains(words, " "+strings.ToUpper(ts[i].s)+" ")
+	}
+	i := len(ts) - 1
+	if is(i, " AND ") { // BETWEEN :a AND :b
+		for i--; i >= 0 && !is(i, " BETWEEN AND OR WHERE "); i-- {
+		}
+	}
+	if is(i, " BETWEEN ") {
+		if i--; is(i, " NOT ") {
+			i--
+		}
+	} else {
+		from := i
+		for is(i, " = < > ! ") {
+			i--
+		}
+		if i == from {
+			return false
+		}
+	}
+	const arithmetic = " + - * / % "
+	if is(i, " ) ") {
+		depth, sum := 0, false
+		for ; i >= 0; i-- {
+			if is(i, " ) ") {
+				depth++
+			} else if is(i, " ( ") {
+				if depth--; depth == 0 {
+					break
+				}
+			}
+			sum = sum || depth == 1 && is(i, arithmetic)
+		}
+		if i > 0 && ts[i-1].word && !is(i-1, " AND OR NOT WHERE HAVING ON WHEN SELECT ") {
+			return sqliteNumbers[strings.ToUpper(ts[i-1].s)]
+		}
+		return sum || is(i-1, arithmetic)
+	}
+	for is(i-1, " . ") { // t.price
+		i -= 2
+	}
+	return is(i-1, arithmetic)
+}
+
+// maxLookBack: calculated and equated read the statement up to the parameter, for each one again.
+// shortcut: behind this many bytes they are not asked; keep the tokens from one parameter to the next if that matters.
+const maxLookBack = 100_000
+
+// equated reports a parameter that PostgreSQL compares with = or <> or in an IN list. A quoted number has no type of its
+// own there and takes that of the other side, where a bare one fits no text column. Not for < and >: two parameters
+// would compare as texts, and an integer column does not take '1.5'.
+func equated(sql string, p param) bool {
+	rest := strings.TrimLeft(sql[p.end:], " \t\r\n")
+	if strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "=>") || strings.HasPrefix(rest, "<>") || strings.HasPrefix(rest, "!=") {
+		return true
+	}
+	if p.start >= maxLookBack || strings.IndexByte("=>(,", p.before) < 0 {
+		return false
+	}
+	ts := scan("postgres", sql[:p.start])
+	i := len(ts) - 1
+	if i < 1 {
+		return false
+	}
+	switch p.before {
+	case '=':
+		return ts[i].s == "=" && (ts[i-1].s == "!" || !strings.Contains("<>=:~@#%^&|?*/+-", ts[i-1].s))
+	case '>':
+		return ts[i].s == ">" && ts[i-1].s == "<"
+	}
+	for ; i > 0 && ts[i].s != "("; i-- {
+		if ts[i].s == ")" || strings.EqualFold(ts[i].s, "SELECT") {
+			return false
+		}
+	}
+	return i > 0 && strings.EqualFold(ts[i-1].s, "IN")
+}
+
+// Bind replaces each parameter with a literal built from vals, in the language of the engine: NULL and a number that keeps
+// its digits (see bareNumber, equated) stay bare, anything else is a string (for Redis every value is one argument). A
+// value is never read as code: where a parameter stands in a place that can take no value, Bind says so and the statement
+// must not run. A parameter with no entry in vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (string, error) {
 	return bindFrom(sql, f, vals, dialect, 0)
 }
@@ -305,17 +425,23 @@ func lineProtocol(dialect, sql string) bool {
 }
 
 func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string) (string, error) {
+	number := bareNumber(base, v)
+	if numRe.MatchString(v) && len(v) <= 15 && numberPlace(base, sql, p) {
+		number, v = true, strings.TrimPrefix(v, "+")
+	} else if number && base == "postgres" && equated(sql, p) && !(p.start > 0 && wordByte(sql[p.start-1])) {
+		number = false
+	}
 	switch {
 	case strings.EqualFold(v, "null"):
 		return v, nil
-	case bareNumber(v) && v[0] != '-':
+	case number && v[0] != '-':
 		return v, nil
-	case bareNumber(v) && base == "cql": // no brackets, which are a tuple in some places there; the blank keeps "a -:n" from becoming a comment
+	case number && base == "cql": // no brackets, which are a tuple in some places there; the blank keeps "a -:n" from becoming a comment
 		if p.start > 0 && sql[p.start-1] == '-' {
 			return " " + v, nil
 		}
 		return v, nil
-	case bareNumber(v):
+	case number:
 		return "(" + v + ")", nil // "a -$n" must not become the comment "a --5"
 	}
 	// E, N, r or q in front of a string changes how it is read, and a string right behind another one goes on with it

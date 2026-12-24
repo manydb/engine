@@ -74,6 +74,9 @@ func Load(path string) (Board, error) {
 	if _, err := toml.DecodeFile(path, &b); err != nil {
 		return Board{}, err
 	}
+	if strings.TrimSpace(b.Name) == "" { // left out in a file written by hand
+		b.Name = strings.TrimSuffix(filepath.Base(path), ".toml")
+	}
 	return b, nil
 }
 
