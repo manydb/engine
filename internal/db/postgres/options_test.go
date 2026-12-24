@@ -32,7 +32,12 @@ func TestPlanUniqueOptions(t *testing.T) {
 		if got := run(table(""), table(c.options), plain); !strings.HasSuffix(got, `ADD CONSTRAINT "u" `+c.add) {
 			t.Errorf("gains %s:\n%s", c.options, got)
 		}
-		if got := run(table(c.options), table(""), with); !strings.HasSuffix(got, `ADD CONSTRAINT "u" UNIQUE ("a") DEFERRABLE`) {
+		if got := run(table(c.options), table(""), with); !strings.HasSuffix(got, `ADD CONSTRAINT "u" UNIQUE ("a")`) { // the other schema has one that does not wait
+			t.Errorf("loses %s and DEFERRABLE:\n%s", c.options, got)
+		}
+		waits := table("")
+		waits.Indexes[0].Constraint = "UNIQUE (a) DEFERRABLE"
+		if got := run(table(c.options), waits, with); !strings.HasSuffix(got, `ADD CONSTRAINT "u" UNIQUE (a) DEFERRABLE`) {
 			t.Errorf("loses %s:\n%s", c.options, got)
 		}
 		form := table("")
@@ -61,5 +66,21 @@ func TestPlanRenamedIncludedColumn(t *testing.T) {
 	st, err := planAlter(old, nw, nil, constraint{name: "p", typ: "p", head: "PRIMARY KEY", tail: "INCLUDE (x)"})
 	if got := strings.Join(texts(st), "\n"); err != nil || !strings.Contains(got, `PRIMARY KEY ("b") INCLUDE ("y z")`) {
 		t.Errorf("primary key: %v\n%s", err, got)
+	}
+}
+
+// CockroachDB has neither: the table is named instead of getting an index that does something else.
+func TestCockroachRefusesConstraintRules(t *testing.T) {
+	s := &session{crdb: true}
+	def := func(con string) *db.TableDef {
+		return &db.TableDef{Schema: "s", Name: "t", Columns: []db.Column{{Name: "a", Type: "bigint"}}, Indexes: []db.Index{{Name: "k", Columns: []string{"a"}, Unique: true, Constraint: con}}}
+	}
+	for _, con := range []string{"EXCLUDE USING gist (a WITH =)", "UNIQUE (a) DEFERRABLE INITIALLY DEFERRED"} {
+		if _, err := s.PlanTable(nil, def(con)); err == nil || !strings.Contains(err.Error(), con) {
+			t.Errorf("%s: %v", con, err)
+		}
+	}
+	if st, err := s.PlanTable(nil, def("UNIQUE (a)")); err != nil || len(st) != 2 || !strings.HasPrefix(st[1].Text, "CREATE UNIQUE INDEX") {
+		t.Errorf("%v %v", st, err)
 	}
 }
