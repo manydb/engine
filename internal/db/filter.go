@@ -105,7 +105,7 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 	switch d.Name {
 	case "clickhouse":
 		for _, c := range cols {
-			if c.ServerText && isNestedCH(c.Type) {
+			if c.ServerText && !strings.HasPrefix(c.Type, "AggregateFunction(") {
 				d.nested[c.Name], d.shown[c.Name] = serverText, d.CastText(d.Quote(c.Name))
 			} else if isNestedCH(c.Type) {
 				d.nested[c.Name] = c.Type
