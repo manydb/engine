@@ -1,5 +1,6 @@
 # Serves the web UI on plain HTTP. It refuses to start without MANYDB_PASSWORD or MANYDB_TOKEN (or an explicit MANYDB_INSECURE=1):
-# docker run -p 127.0.0.1:7788:7788 -e MANYDB_PASSWORD=... --user $(id -u) -v ~/.config/manydb:/home/nonroot/.config/manydb manydb
+# docker run -p 127.0.0.1:7788:7788 -e MANYDB_PASSWORD=... --user $(id -u):$(id -g) \
+#   -v ~/.config/manydb:/home/nonroot/.config/manydb -v ~/.local/share/manydb:/home/nonroot/.local/share/manydb manydb
 FROM golang:1.27-alpine AS build
 RUN apk add --no-cache curl
 WORKDIR /src
