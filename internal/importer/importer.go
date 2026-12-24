@@ -418,6 +418,8 @@ func text(v any) string {
 		return x
 	case json.Number:
 		return x.String()
+	case instant:
+		return x.String()
 	case bool, float64:
 		return fmt.Sprint(x)
 	case json.RawMessage:
@@ -536,6 +538,9 @@ func fit(v any, typ, dialect string, o Options) any {
 	if b, ok := v.(bool); ok && hasAny(typ, textTypes) { // a bound true is written as 1 or t
 		return strconv.FormatBool(b)
 	}
+	if t, ok := v.(instant); ok {
+		return t.forColumn(typ, dialect)
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
@@ -603,7 +608,7 @@ func cell(v any, o Options) any {
 		return x
 	case bool:
 		return x
-	case []byte: // a Parquet binary column: bound as bytes, not as text
+	case []byte, instant: // a Parquet binary column: bound as bytes, not as text; a time waits for fit
 		return x
 	}
 	return text(v)
