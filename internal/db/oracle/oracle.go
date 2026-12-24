@@ -39,7 +39,7 @@ var engine = &sqlbase.Engine{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true, Functions: true, Sequences: true,
 		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none", Cascade: true,
 		NoSchemaDDL: true, NoDatabases: true, NoDropKinds: []db.Kind{db.KindPackage, db.KindTrigger, db.KindType}, // a schema is a user
-		Types: strings.Fields("NUMBER NUMBER(10) NUMBER(10,2) FLOAT BINARY_DOUBLE VARCHAR2(255) NVARCHAR2(255) CHAR(1) CLOB NCLOB BLOB RAW(16) DATE TIMESTAMP TIMESTAMP(6)_WITH_TIME_ZONE INTERVAL_DAY_TO_SECOND JSON BOOLEAN"),
+		Types: []string{"NUMBER", "NUMBER(10)", "NUMBER(10,2)", "FLOAT", "BINARY_DOUBLE", "VARCHAR2(255)", "NVARCHAR2(255)", "CHAR(1)", "CLOB", "NCLOB", "BLOB", "RAW(16)", "DATE", "TIMESTAMP", "TIMESTAMP(6) WITH TIME ZONE", "INTERVAL DAY TO SECOND", "JSON", "BOOLEAN"},
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
@@ -77,12 +77,6 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-func init() {
-	for i, t := range engine.Caps.Types {
-		engine.Caps.Types[i] = strings.ReplaceAll(t, "_", " ")
-	}
-}
-
 // columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
 func columnSQL(c db.Column) string {
 	t := q(c.Name) + " " + c.Type
@@ -98,6 +92,8 @@ func columnSQL(c db.Column) string {
 	return t
 }
 
+var onNullRe = regexp.MustCompile(`(?i)^ON\s+NULL\b`)
+
 // modifyColumn: one MODIFY carries what changed. NULL / NOT NULL is named only when it changes (Oracle refuses
 // to set what already holds), and a default is removed by setting it to NULL.
 func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
@@ -110,6 +106,13 @@ func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
 			nd = "NULL"
 		}
 		t += " DEFAULT " + nd
+		if onNullRe.MatchString(od) && !onNullRe.MatchString(nd) { // the column's NOT NULL goes with its ON NULL
+			out := []string{"ALTER TABLE " + tbl + " MODIFY (" + t + ")"}
+			if !new.Nullable {
+				out = append(out, "ALTER TABLE "+tbl+" MODIFY ("+q(new.Name)+" NOT NULL)")
+			}
+			return out, nil
+		}
 	}
 	if old.Nullable != new.Nullable {
 		if new.Nullable {
@@ -319,6 +322,8 @@ func shownType(typ string) string {
 	return typ
 }
 
+var fineInterval = regexp.MustCompile(`^INTERVAL DAY.* TO SECOND\([789]\)$`)
+
 // readAs: go-ora loses its place in the answer behind a NULL XMLTYPE (an error, or a wait that never ends), and gives
 // a BOOLEAN as a number and an ANYDATA as NULL.
 func readAs(c db.Column) string {
@@ -327,8 +332,13 @@ func readAs(c db.Column) string {
 		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
 	case "ANYDATA":
 		return "CASE WHEN " + q(c.Name) + " IS NOT NULL THEN 'ANYDATA ' || SYS.ANYDATA.GETTYPENAME(" + q(c.Name) + ") END"
+	case "JSON": // go-ora stops after 32 KB
+		return "JSON_SERIALIZE(" + q(c.Name) + " RETURNING CLOB)"
 	case "BOOLEAN":
 		return "CASE WHEN " + q(c.Name) + " THEN 'true' WHEN NOT " + q(c.Name) + " THEN 'false' END"
+	}
+	if fineInterval.MatchString(c.Type) { // go-ora drops the digits after the sixth
+		return "TO_CHAR(" + q(c.Name) + ")"
 	}
 	if strings.HasPrefix(c.Type, "TIMESTAMP") && strings.HasSuffix(c.Type, "WITH TIME ZONE") {
 		// with a region for a zone, go-ora works the offset out from the wall clock, which is wrong in the hour that
@@ -361,14 +371,58 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		conv := func(in []db.KeyVal) []db.KeyVal {
 			kv := make([]db.KeyVal, len(in))
 			for j, x := range in {
-				kv[j] = db.KeyVal{Col: x.Col, Val: bound(types[x.Col], x.Val)}
+				kv[j] = db.KeyVal{Col: x.Col, Val: long(types[x.Col], bound(types[x.Col], x.Val))}
 			}
 			return kv
 		}
 		c.Key, c.Set = conv(c.Key), conv(c.Set)
+		for j, k := range c.Key {
+			c.Key[j].Val = keyed(types[k.Col], q(k.Col), k.Val)
+		}
+		for j, k := range c.Set {
+			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
+				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
+			}
+		}
 		out[i] = c
 	}
 	return db.PlanSQL(dialect, out)
+}
+
+// long sends a value that does not fit into a bound text as a LOB. go-ora makes a LONG of it, which stands in no WHERE and
+// only once in an INSERT.
+func long(typ string, v any) any {
+	switch typ {
+	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE":
+	default:
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Clob{String: x, Valid: true}}
+		}
+	case []byte:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Blob{Data: x, Valid: true}}
+		}
+	}
+	return v
+}
+
+// keyed is a value of a row without a key, all of whose values say which row it is: = compares no CLOB and its like.
+func keyed(typ, col string, v any) any {
+	if strings.HasSuffix(typ, "LOB") && db.IsNull(v) { // an empty one is read as NULL
+		return db.Match{Pre: "(" + col + " IS NULL OR DBMS_LOB.GETLENGTH(" + col + ") = 0)"}
+	}
+	switch v.(type) {
+	case string, []byte, db.BoundAs:
+		if cond, ok := db.OracleCompare(typ, col, "=", "\x00"); ok {
+			pre, post, _ := strings.Cut(cond, "\x00")
+			return db.Match{Pre: pre, Val: v, Post: post}
+		}
+	}
+	return v
 }
 
 // negZoneRe: without a fraction Oracle takes the minus of the offset for a separator and stores 01:02:03 -03:00 as +03:00.
@@ -385,6 +439,9 @@ func bound(typ string, v any) any {
 		}
 	case string:
 		if strings.HasSuffix(typ, "WITH TIME ZONE") {
+			if t, err := time.Parse(stampLayout+" -07:00", x); err == nil && t.Nanosecond()%1000 != 0 {
+				return db.Expr("TIMESTAMP '" + t.Format(stampLayout+" -07:00") + "'")
+			}
 			return negZoneRe.ReplaceAllString(x, "$1.0$2")
 		}
 		if _, frac, ok := strings.Cut(x, "."); ok && len(frac) > 6 && strings.HasPrefix(typ, "TIMESTAMP") {

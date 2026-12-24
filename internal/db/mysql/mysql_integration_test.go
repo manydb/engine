@@ -461,7 +461,10 @@ func TestIntegrationAllWithGrantOption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Apply(ctx, stmts); err != nil {
+		err = s.Apply(ctx, stmts)
+		if denied := new(gomysql.MySQLError); s.maria && kind == "grant" && errors.As(err, &denied) && denied.Number == 1044 {
+			t.Skip("the test user has no GRANT OPTION on MariaDB: run it as root there")
+		} else if err != nil {
 			t.Fatalf("%s: %v", kind, err)
 		}
 		us, err := s.Users(ctx)
