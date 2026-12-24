@@ -307,6 +307,17 @@ func (b *SQLBackend) sent(text string) string {
 	return b.Opts.Send(text)
 }
 
+// affected is r.RowsAffected. SQLite's driver has no result for a text it finds no statement in (a NUL byte ends the text for
+// it), and database/sql reads that one all the same.
+func affected(r sql.Result) (n int64, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the driver gave no result")
+		}
+	}()
+	return r.RowsAffected()
+}
+
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
 	if b.Opts.Refuse != nil {
 		if err := b.Opts.Refuse(text); err != nil {
@@ -361,7 +372,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		if err != nil {
 			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 		}
-		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
+		n, _ := affected(r) // some drivers cannot tell: 0 then
 		if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
 			if b.Opts.NoCount && n >= 0 {
 				return &db.Result{Message: "Statement executed"}, nil
@@ -464,7 +475,7 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 	if err != nil || b.Opts.CountsRows == nil {
 		return err
 	}
-	n, err := r.RowsAffected()
+	n, err := affected(r)
 	ck := db.CheckAfter(stmts, i, n)
 	if err != nil || ck == nil {
 		return nil
