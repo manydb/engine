@@ -108,6 +108,8 @@ func TestPublishAndPushFromTheTerminal(t *testing.T) {
 	if got := sharedGit(t, "-C", bare, "show", "--format=%s", "--name-only", "main"); got != "our first queries\n\nboards/Sales.toml\nreports/daily.sql" {
 		t.Errorf("the server got %q", got)
 	}
+	h.want("nothing to push") // in the list, which is still open (#861)
+	h.wantNot("files to push")
 
 	// a stop is a dialog that says what to do
 	os.WriteFile(filepath.Join(team, "reports", "daily.sql"), []byte("edited by hand"), 0o644)
