@@ -698,12 +698,15 @@ func (t *tableTab) structInput(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// newColumnLast: the server adds a column at the end, and at most a rebuild of the table could put it elsewhere.
+func (t *tableTab) newColumnLast() bool { return !t.ws.caps.ReorderColumns || t.ws.caps.MoveRebuilds }
+
 func (t *tableTab) structAdd(g *Grid) tea.Cmd {
 	if g == nil || !g.Editable {
 		return t.ws.a.say("%s cannot be edited", t.ref.Name)
 	}
-	if t.view == viewStructure && !t.creating && !t.ws.caps.ReorderColumns {
-		g.addRowAt(len(g.Rows)) // the server puts it there, wherever the cursor is
+	if t.view == viewStructure && !t.creating && t.newColumnLast() {
+		g.addRowAt(len(g.Rows))
 	} else {
 		g.AddRow()
 	}
