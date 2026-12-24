@@ -162,6 +162,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 	return nil, nil
 }
 
+// TableSpec forwards db.TableSpecer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, error) {
+	if r, ok := s.Session.(db.TableSpecer); ok {
+		return r.TableSpec(ctx, ref)
+	}
+	return nil, nil
+}
+
 // ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
 func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
 	if r, ok := s.Session.(db.ColumnDetailer); ok {
@@ -482,6 +490,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	err := s.Session.Apply(ctx, stmts)
 	s.audit("apply", text, start, 0, err)
 	return err
+}
+
+// ValueTypes forwards db.ValueTyper.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	if t, ok := s.Session.(db.ValueTyper); ok {
+		return t.ValueTypes(ctx, ref)
+	}
+	return nil, nil
 }
 
 // Atomic forwards db.AtomicSession. Every session claims it, because db.Atomic has an answer for any.

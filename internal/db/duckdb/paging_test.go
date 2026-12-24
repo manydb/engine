@@ -2,12 +2,15 @@ package duckdb
 
 import (
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 // Every row of a table without a key is on one page and once in the stream of an export.
@@ -55,5 +58,16 @@ func TestPagesAndStreamWithoutKey(t *testing.T) {
 		return nil
 	}); err != nil || len(streamed) != n {
 		t.Errorf("%d rows in the stream of %d, %v", len(streamed), n, err)
+	}
+}
+
+// An answer that would be too long to hold ends the tool, and the export goes on with small steps.
+func TestLongAnswerEnds(t *testing.T) {
+	a := answer{most: 10}
+	if n, err := io.Copy(&a, strings.NewReader("0123456789")); n != 10 || err != nil || a.over {
+		t.Errorf("%d, %v", n, err)
+	}
+	if _, err := a.Write([]byte("x")); err != sqlbase.ErrLongAnswer || !a.over || a.buf.Len() != 10 {
+		t.Errorf("one byte more: %v", err)
 	}
 }

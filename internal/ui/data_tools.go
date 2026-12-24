@@ -477,7 +477,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 			var stmts []db.Statement
 			var changes []db.Change
 			if err == nil {
-				if changes, err = tools.FakeFor(ref, sess.Caps().Dialect, cols, n, seed); err == nil {
+				if changes, err = tools.FakeFor(ctx, sess, ref, cols, n, seed); err == nil {
 					stmts, err = sess.Plan(changes)
 				}
 			}

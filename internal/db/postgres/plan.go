@@ -263,7 +263,7 @@ func newProps(c db.Column) db.ColumnProps {
 	return db.ColumnProps{Collation: c.Props.Collation, Storage: c.Props.TypeStorage, TypeStorage: c.Props.TypeStorage}
 }
 
-var serialTypes = map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial"}
+var serialTypes = map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial", "INT4": "serial4", "INT8": "serial8", "INT2": "serial2"}
 
 // serialOnly refuses a new column that owns its sequence and has a type for which there is no serial: its default would call a
 // sequence that is not there.
@@ -447,6 +447,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
+	n.Columns = s.fromOther(n.Columns)
 	if s.crdb {
 		n.Indexes = slices.Clone(n.Indexes)
 		for i, ix := range n.Indexes {

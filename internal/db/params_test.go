@@ -112,7 +112,7 @@ func TestRunParams(t *testing.T) {
 		if got := strings.Join(groups, "|"); got != c.groups {
 			t.Errorf("%s: groups %q, want %q", c.text, got, c.groups)
 		}
-		out, err := BindRun(in, c.f, c.vals, c.dialect)
+		out, err := BindRun(in, c.f, c.vals, c.dialect, ParamTypes{})
 		if err != nil {
 			t.Errorf("%s: %v", c.text, err)
 		}
@@ -124,7 +124,7 @@ func TestRunParams(t *testing.T) {
 		}
 	}
 	// the message names the parameter as the dialog does
-	if _, err := BindRun(Split("redis", "GET ?\n? a"), "question", map[string]string{"1": "a", "2": "b"}, "redis"); err == nil || !strings.Contains(err.Error(), "parameter 2") {
+	if _, err := BindRun(Split("redis", "GET ?\n? a"), "question", map[string]string{"1": "a", "2": "b"}, "redis", ParamTypes{}); err == nil || !strings.Contains(err.Error(), "parameter 2") {
 		t.Errorf("err = %v", err)
 	}
 }

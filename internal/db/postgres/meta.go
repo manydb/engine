@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -482,6 +483,16 @@ func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]
 	if err != nil {
 		return nil, fmt.Errorf("column details of %s: %w", ref.Name, err)
 	}
+	if s.crdb {
+		types, _, err := s.crdbTypes(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		for name, p := range out {
+			p.Type, _, _ = strings.Cut(types[name], " COLLATE ")
+			out[name] = p
+		}
+	}
 	return out, nil
 }
 
@@ -513,7 +524,17 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 			return "", err
 		}
 	}
+	var types, options map[string]string
+	if s.crdb {
+		if types, options, err = s.crdbTypes(ctx, ref); err != nil {
+			return "", err
+		}
+	}
 	for _, c := range cols {
+		c.Type = cmp.Or(types[c.Name], c.Type)
+		if identityOf(&c) != "" {
+			c.Extra += options[c.Name]
+		}
 		c.Type += x.colOpts[c.Name]
 		if coll[c.Name] != "" {
 			c.Type += " COLLATE " + coll[c.Name]

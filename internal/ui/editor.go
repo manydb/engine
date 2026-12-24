@@ -169,9 +169,9 @@ func (e *Editor) SetText(s string) {
 	e.lines = strings.Split(s, "\n")
 	e.touch()
 	e.folds, e.lastFold = nil, nil
-	e.cur, e.anchor, e.top, e.left = pos{}, nil, 0, 0
+	e.cur, e.top, e.left = pos{}, 0, 0
 	e.undo, e.redo, e.lastKind = nil, nil, ""
-	e.blk = nil
+	e.dropSel()
 	e.ac.open = false
 }
 
@@ -191,7 +191,9 @@ func (e *Editor) fixAnchor() {
 		e.anchor = nil
 		return
 	}
-	e.anchor.col = clamp(e.anchor.col, 0, runeLen(e.lines[e.anchor.row]))
+	if e.anchor.col = clamp(e.anchor.col, 0, runeLen(e.lines[e.anchor.row])); *e.anchor == e.cur && e.vim.vmode == 0 {
+		e.anchor = nil
+	}
 }
 
 // Offset is the byte offset of the cursor in Text(), measured on the stored bytes so it matches
@@ -221,8 +223,19 @@ func (e *Editor) SelectBytes(a, b int) {
 		last := len(e.lines) - 1
 		return pos{row: last, col: runeLen(e.lines[last])}
 	}
-	from := at(a)
-	e.anchor, e.cur = &from, at(b)
+	e.selectRange(at(a), at(b))
+}
+
+// dropSel ends every kind of selection. A start that is left behind where nothing is selected yet would select whatever
+// is typed or pasted next, and the run key would run it: every edit that keeps no selection on purpose ends here.
+func (e *Editor) dropSel() { e.anchor, e.blk, e.vim.vmode = nil, nil, 0 }
+
+// selectRange selects from a to b, with the cursor at b, in place of any other selection.
+func (e *Editor) selectRange(a, b pos) {
+	e.dropSel()
+	if e.cur = b; a != b {
+		e.anchor = &a
+	}
 }
 
 // Selection returns the selected text ("" when none).
@@ -315,15 +328,17 @@ func (e *Editor) deleteSelection() bool {
 	}
 	ra, rb := e.runes(a.row), e.runes(b.row)
 	e.lines = append(append(e.lines[:a.row:a.row], string(ra[:a.col])+string(rb[b.col:])), e.lines[b.row+1:]...)
-	e.cur, e.anchor = a, nil
+	e.cur = a
+	e.dropSel()
 	e.touch()
 	return true
 }
 
-// Insert types s at the cursor, replacing any selection.
+// Insert types s at the cursor, replacing any selection. Nothing is selected afterwards.
 func (e *Editor) Insert(s string) {
 	s = strings.ToValidUTF8(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\uFFFD")
 	e.deleteSelection()
+	e.dropSel()
 	r := e.runes(e.cur.row)
 	head, tail := string(r[:e.cur.col]), string(r[e.cur.col:])
 	parts := strings.Split(s, "\n")
@@ -457,11 +472,11 @@ func (e *Editor) move(row, col int, extend bool) {
 		}
 	}
 	next.col = snap(e.runes(next.row), col)
-	if extend && next == e.cur && e.anchor != nil && *e.anchor == e.cur {
-		e.anchor = nil // a shift-move that goes nowhere must not leave an empty, stale selection
-	}
 	if extend || e.anchor != nil {
 		e.lastKind = "" // a selection is an undo boundary; a plain cursor move is not
+	}
+	if extend && *e.anchor == next {
+		e.anchor = nil // a shift-move that goes nowhere, or back to its start, must not leave an empty, stale selection
 	}
 	e.cur = next
 	e.scroll()
@@ -679,7 +694,7 @@ func (e *Editor) Undo() {
 	s := e.undo[len(e.undo)-1]
 	e.undo = e.undo[:len(e.undo)-1]
 	e.redo = append(e.redo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
-	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil // Vim's visual mode goes on (vimSel keeps it inside the text)
 	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
@@ -818,9 +833,7 @@ func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 		}
 	case "home", "ctrl+a":
 		if ks == "ctrl+a" && !extend { // ctrl+a = select all, like cmd+a
-			e.anchor = &pos{0, 0}
-			e.cur = pos{len(e.lines) - 1, runeLen(e.lines[len(e.lines)-1])}
-			e.scroll()
+			e.SelectAll()
 			return true
 		}
 		ind := runeLen(e.indentOf(row))
@@ -907,6 +920,7 @@ func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 			e.lines = append(e.lines[:row], e.lines[row+1:]...)
 			e.cur = pos{row - 1, prev}
 		}
+		e.dropSel()
 		e.markChanged()
 		e.scroll()
 		e.refreshComplete()
@@ -921,11 +935,12 @@ func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 			e.lines[row] += e.lines[row+1]
 			e.lines = append(e.lines[:row+1], e.lines[row+2:]...)
 		}
+		e.dropSel()
 		e.markChanged()
 	case "ctrl+k": // kill to end of line
 		e.push("delete")
 		e.lines[row] = string(e.runes(row)[:col])
-		e.anchor = nil
+		e.dropSel()
 		e.markChanged()
 	case "ctrl+z":
 		e.Undo()
@@ -941,7 +956,7 @@ func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 		c = wordStart(r, c)
 		e.lines[row] = string(r[:c]) + string(r[col:])
 		e.cur.col = c
-		e.anchor = nil
+		e.dropSel()
 		e.markChanged()
 	default:
 		return false
@@ -981,7 +996,8 @@ func (e *Editor) typeRune(c rune) {
 	closer, isOpener := closers[c]
 	isCloser := c == ')' || c == ']' || c == '}' || c == '\'' || c == '"' || c == '`'
 	switch {
-	case isCloser && next == c:
+	case isCloser && next == c && !e.HasSelection():
+		e.dropSel()
 		e.cur.col++
 	case isOpener && (c == '(' || c == '[' || c == '{'):
 		e.Insert(string(c) + string(closer))
@@ -1291,7 +1307,7 @@ func RankCandidates(prefix string, all []Candidate, limit int) []Candidate {
 func (e *Editor) Replace(s string) {
 	e.push("replace")
 	if !e.deleteSelection() {
-		e.lines, e.cur, e.anchor = []string{""}, pos{}, nil
+		e.lines, e.cur = []string{""}, pos{}
 	}
 	e.Insert(s)
 	e.markChanged()
@@ -1324,7 +1340,7 @@ func (e *Editor) Find(q string) bool {
 		}
 		for c := from; c+len(qr) <= len(rs); c++ {
 			if matchAt(rs, c, qr) {
-				e.anchor, e.cur = &pos{row, c}, pos{row, c + len(qr)}
+				e.selectRange(pos{row, c}, pos{row, c + len(qr)})
 				e.scroll()
 				return true
 			}
@@ -1355,7 +1371,8 @@ func (e *Editor) ReplaceAll(q, r string) int {
 	}
 	if n > 0 {
 		e.push("replace")
-		e.lines, e.anchor = out, nil
+		e.lines = out
+		e.dropSel()
 		e.fixAnchor()
 		e.markChanged()
 	}

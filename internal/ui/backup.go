@@ -63,16 +63,15 @@ func (w *Workspace) toolPaths() tea.Cmd {
 			tools = nil
 		}
 		w.conn.Tools = tools
-		for i := range w.a.d.Conns {
-			if w.a.d.Conns[i].Name == w.conn.Name {
-				w.a.d.Conns[i].Tools = tools
-			}
+		kept, err := w.setSaved(func(c *config.Connection) { c.Tools = tools })
+		if err != nil {
+			return w.a.fail(err)
+		}
+		if !kept {
+			return w.a.say("tool paths set%s", notSaved)
 		}
 		if w.conn.Source != "" { // from a [[source]] folder: kept for this session only
 			return w.a.did("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
-		}
-		if err := w.a.saveConns(); err != nil {
-			return w.a.fail(err)
 		}
 		return w.a.did("tool paths saved")
 	})

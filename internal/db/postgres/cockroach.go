@@ -596,6 +596,54 @@ func crdbColumnLines(create string) map[string]string {
 	return out
 }
 
+// crdbTypes maps the columns of a table to their types and, for an identity, its options, as SHOW CREATE TABLE has them. A type of
+// the user's own is not among them: format_type writes that one right, with its schema.
+func (s *session) crdbTypes(ctx context.Context, ref db.ObjRef) (types, options map[string]string, err error) {
+	create, err := s.strings(ctx, "SELECT create_statement FROM [SHOW CREATE TABLE "+db.PG.QualifiedName(ref)+"]")
+	if err != nil || len(create) != 1 {
+		return nil, nil, notFound("definition of "+ref.Name, err)
+	}
+	types, options = map[string]string{}, map[string]string{}
+	for name, line := range crdbColumnLines(create[0]) {
+		if m := crdbTypeRe.FindStringSubmatch(line); m != nil && !crdbOwnType.MatchString(m[1]) {
+			types[name] = m[1]
+		}
+		if m := crdbIdentityRe.FindStringSubmatch(line); m != nil {
+			options[name] = m[1]
+		}
+	}
+	return types, options, nil
+}
+
+var crdbOwnType = regexp.MustCompile(`^(?:"(?:[^"]|"")*"|\w+)\.`)
+
+// fromOther writes the types that a schema diff brings from the other of PostgreSQL and CockroachDB, where the two differ.
+func (s *session) fromOther(cols []db.Column) []db.Column {
+	cols = slices.Clone(cols)
+	for i := range cols {
+		c := &cols[i]
+		switch base, rest := crdbBase(c.Type); {
+		case !s.crdb && base == "STRING" && strings.HasPrefix(rest, "("):
+			c.Type = "varchar" + rest
+		case !s.crdb && base == "STRING":
+			c.Type = "text" + rest
+		case !s.crdb && base == "BYTES":
+			c.Type = "bytea" + rest
+		case s.crdb && base == "integer" && c.Props.TypeStorage != "": // read from PostgreSQL; INT8 here
+			c.Type = "INT4" + rest
+		}
+	}
+	return cols
+}
+
+func crdbBase(typ string) (base, rest string) {
+	n := strings.IndexAny(typ, "([ ")
+	if n < 0 {
+		return typ, ""
+	}
+	return typ[:n], typ[n:]
+}
+
 // crdbInFK is a foreign key of another table to the one that is rebuilt.
 type crdbInFK struct {
 	table, name, def string

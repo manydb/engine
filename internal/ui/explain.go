@@ -59,11 +59,13 @@ func (t *queryTab) lastRun(st db.Stmt) varRun {
 func (t *queryTab) askExplain(st []db.Stmt, cancel func() tea.Cmd) tea.Cmd {
 	last := t.lastRun(st[0])
 	return t.askVarsTo("explain", st, last.format, last.vals, cancel, func(vals map[string]string, format string) tea.Cmd {
-		bound, err := db.BindRun(st, db.ParamFormat(format), vals, t.lexer())
-		if err != nil {
-			return t.ws.a.fail(err)
-		}
-		return t.explainAs(st[0], bound[0].Text, false)
+		return t.withTypes(st, vals, format, func(types db.ParamTypes) tea.Cmd {
+			bound, err := db.BindRun(st, db.ParamFormat(format), vals, t.lexer(), types)
+			if err != nil {
+				return t.ws.a.fail(err)
+			}
+			return t.explainAs(st[0], bound[0].Text, false)
+		})
 	})
 }
 
