@@ -344,9 +344,8 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 		if name == "" || len(cols) == 0 {
 			return nil, fmt.Errorf("every index needs a name and at least one column")
 		}
-		ix := db.Index{Name: name, Columns: cols, Unique: cellStr(r.Cur[icUnique]) == "YES"}
+		ix := db.Index{Name: name, Columns: cols, Unique: cellStr(r.Cur[icUnique]) == "YES", Algorithm: strings.TrimSpace(cellStr(r.Cur[icAlgo])), Condition: strings.TrimSpace(cellStr(r.Cur[icCond]))}
 		if r.State != rowNew { // keep the attributes the grid does not edit
-			ix.Algorithm, ix.Condition = cellStr(r.Cur[icAlgo]), cellStr(r.Cur[icCond])
 			if m, ok := r.Meta.(colMeta); ok {
 				ix.Options = m.opts
 			}
@@ -564,7 +563,7 @@ func (t *tableTab) editGrid() *Grid {
 // cellEditable says whether the column under the cursor takes free text (toggles and FKs are special).
 func (t *tableTab) textCol(g *Grid) bool {
 	if t.view == viewIndex {
-		return g.col == icName || g.col == icCols
+		return g.col != icUnique
 	}
 	return g.col == scName || g.col == scType || g.col == scDefault
 }
@@ -652,7 +651,7 @@ func (t *tableTab) structActivate(g *Grid) tea.Cmd {
 		switch g.col {
 		case icUnique:
 			t.toggleYesNo(g)
-		case icName, icCols:
+		case icName, icCols, icAlgo, icCond:
 			g.StartEdit()
 		}
 		return nil
