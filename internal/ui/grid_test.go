@@ -176,8 +176,8 @@ func TestGridCopyFormats(t *testing.T) {
 	g := testGrid()
 	g.Move(2, 0, true)
 	for f, want := range map[CopyFormat]string{
-		FmtCSV:       "1,Ann,NULL\n2,Bob,x\n3,Cy,\"y,z\"",
-		FmtCSVHeader: "id,name,note\n1,Ann,NULL",
+		FmtCSV:       "1,Ann,\n2,Bob,x\n3,Cy,\"y,z\"",
+		FmtCSVHeader: "id,name,note\n1,Ann,\n2",
 		FmtPlain:     "1\tAnn\tNULL\n2\tBob\tx\n3\tCy\ty,z",
 	} {
 		got := g.CopyRows(f, "t")

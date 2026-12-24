@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -918,6 +919,35 @@ func (g *Grid) pendingRows() []pendingRow {
 	return out
 }
 
+// editsSince is what now has that was does not have.
+func editsSince(now, was []pendingRow) (out []pendingRow) {
+	was = slices.Clone(was)
+	for _, p := range now {
+		i := slices.IndexFunc(was, func(o pendingRow) bool {
+			return o.state == p.state && (p.state == rowNew && reflect.DeepEqual(o, p) || p.state != rowNew && o.key == p.key)
+		})
+		if i < 0 {
+			out = append(out, p)
+			continue
+		}
+		o := was[i]
+		was = slices.Delete(was, i, i+1)
+		if p.state != rowClean {
+			continue
+		}
+		set := map[string]any{}
+		for c, v := range p.set {
+			if old, ok := o.set[c]; !ok || !reflect.DeepEqual(old, v) {
+				set[c] = v
+			}
+		}
+		if p.set = set; len(set) > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // putBack marks the rows of a reloaded grid again. It returns how many changes have no row in it any more, and the columns
 // of values that have no column.
 func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
@@ -1087,7 +1117,19 @@ func csvJoin(cells []string) string {
 	for i, c := range cells {
 		out[i] = export.CSVField(copyCSV, c)
 	}
+	if len(out) == 1 && out[0] == "" { // an empty line is no row when it is read again
+		q := orDefault(copyCSV.Quote, `"`)
+		out[0] = q + q
+	}
 	return strings.Join(out, d) + lb
+}
+
+// csvCell is v of a column of type typ as the CSV export writes it: NULL is [csv] null_as, a number has [csv] decimal.
+func csvCell(v any, typ string) string {
+	if v == nil || db.IsNull(v) {
+		return copyCSV.NullAs
+	}
+	return export.CSVDecimal(copyCSV, typ, v, clipCell(v))
 }
 
 // clipCell is the clipboard text of v with spreadsheet formulas defused. It decides on the value: numbers
@@ -1163,7 +1205,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec, held = append(rec, clipCell(cell(r, c))), append(held, clipHeld(cell(r, c)))
+				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(csvJoin(rec))
 			recs = append(recs, held)

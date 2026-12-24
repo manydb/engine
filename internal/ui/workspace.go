@@ -92,6 +92,7 @@ type Workspace struct {
 	zen          bool // toggle_panels: sidebar, console, row detail and status line hidden
 	zenSaved     [3]bool
 	vars         map[string]string // query parameter values, remembered for the session
+	varRuns      map[string]varRun // by db.StmtKey: how the parameters of a statement were last filled
 	// meta caches column metadata per object, so reopening a table or its structure skips that
 	// round trip. Only touched on the UI loop; cleared by reload, reconnect and schema changes.
 	meta map[db.ObjRef][]db.Column
@@ -468,11 +469,27 @@ func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then 
 // sent (nil: none). stale says why stmts must not be sent (any more); it is asked now, and again when the safe-mode
 // question is answered.
 func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+	return w.executeLosing(nil, tab, sess, stale, changes, stmts, then)
+}
+
+// executeLosing is executeOn for statements after which then loads the rows of tabs again: their unsent edits are asked about
+// before anything else, and go when the statements have succeeded.
+func (w *Workspace) executeLosing(tabs []*tableTab, tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
 		return w.a.say("%s", w.sending())
 	}
 	if why := stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
+	}
+	if len(tabs) > 0 && !(w.conn.ReadOnly && db.WritesRefused(sess.Caps().Lexer(), stmts)) {
+		return w.askLosing(tabs, func(drop func()) tea.Cmd {
+			return w.executeOn(tab, sess, stale, changes, stmts, func(err error) tea.Cmd {
+				if err == nil {
+					drop()
+				}
+				return then(err)
+			})
+		})
 	}
 	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
 		if why := stale(); why != "" { // a USE ran while a dialog was up
@@ -820,7 +837,7 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 		return nil
 	}
 	_, isClip := msg.(tea.ClipboardMsg) // the paste keys work from the row detail pane too
-	if d, ok := w.tab().(detailer); ok && w.focusDetail && w.showDetail && !isClip {
+	if d, ok := w.tab().(detailer); ok && w.detailOn() && !isClip {
 		if k, ok := msg.(tea.KeyPressMsg); ok {
 			if k.Keystroke() == "esc" {
 				w.focusDetail = false
@@ -1017,7 +1034,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "jobs":
 		return w.jobsAction()
 	case "focus_left":
-		if w.focusDetail {
+		if w.detailOn() {
 			w.focusDetail = false
 		} else if w.panes.split && w.panes.pane == 1 && !w.focusSB { // the left of two panes comes before the sidebar
 			return w.cyclePane()
@@ -1034,7 +1051,7 @@ func (w *Workspace) action(name string) tea.Cmd {
 		if w.panes.split && !w.focusDetail && w.focusSB == (w.panes.pane == 1) { // from the sidebar to the left of two panes, from there to the right one
 			return w.cyclePane()
 		}
-		if _, ok := w.tab().(detailer); ok && !w.focusSB && w.showDetail {
+		if !w.focusSB && w.showDetail && w.canDetail() {
 			w.focusDetail = true
 		}
 		w.focusSB = false
@@ -1605,7 +1622,7 @@ func schemaSuffix(s string) string {
 
 // statusContext is the middle zone of the status bar: where you are in the data.
 func (w *Workspace) statusContext() string {
-	if q, ok := w.tab().(*queryTab); ok && !w.focusSB && !w.focusDetail && !w.consoleFocused() && !q.focusResults && q.ed != nil {
+	if q, ok := w.tab().(*queryTab); ok && !w.focusSB && !w.detailOn() && !w.consoleFocused() && !q.focusResults && q.ed != nil {
 		return fmt.Sprintf("Ln %d, Col %d", q.ed.cur.row+1, q.ed.cur.col+1)
 	}
 	t, ok := w.tab().(*tableTab)
@@ -1670,6 +1687,28 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 		right = append(right, th.StatusBar.Render(fmt.Sprintf("workspace %d/%d", w.a.active+1, len(w.a.wss))))
 	}
 	return left, right
+}
+
+// canDetail says whether the row-detail pane can have the keyboard: the tab on screen has rows. Those of a query take the
+// keys from its editor.
+func (w *Workspace) canDetail() bool {
+	if q := queryOf(w.tab()); q != nil {
+		q.focusResults = q.focusResults || q.detailGrid() != nil
+		return q.detailGrid() != nil
+	}
+	_, ok := w.tab().(detailer)
+	return ok
+}
+
+// detailOn: the row-detail pane has the keyboard. It loses it to an editor that is gone to, or that a statement was run from.
+func (w *Workspace) detailOn() bool {
+	if !w.focusDetail || !w.showDetail {
+		return false
+	}
+	if q := queryOf(w.tab()); q != nil {
+		return q.focusResults && q.detailGrid() != nil
+	}
+	return true
 }
 
 // toggleDetail shows or hides the row details; a terminal with no room for them says so.
@@ -1764,18 +1803,20 @@ func (w *Workspace) view(th Theme, W, H int) string {
 	} else if w.panes.split {
 		cols = append(cols, w.splitFrames(th, mainW, mainH))
 	} else {
-		cols = append(cols, w.paneFrame(th, w.tab(), 0, mainW, mainH, !w.focusSB && !w.focusDetail, !w.focusSB))
+		cols = append(cols, w.paneFrame(th, w.tab(), 0, mainW, mainH, !w.focusSB && !w.detailOn(), !w.focusSB))
 	}
 	if detW > 0 {
 		var hint string
-		if w.focusDetail {
+		if w.detailOn() {
 			enter := "edit"
 			if t, ok := w.tab().(*tableTab); ok {
 				enter = t.enterDoes()
+			} else if q := queryOf(w.tab()); q != nil {
+				enter = q.detailGrid().enterDoes(q.detailGrid().Editable)
 			}
 			hint = th.chips(keyIf("↵", enter), enter, "jk", "field", "Esc", "back")
 		}
-		cols = append(cols, " ", w.frame(th, "Row details", hint, w.detailView(th, detW-4, mainH-2), detW, mainH, w.focusDetail))
+		cols = append(cols, " ", w.frame(th, "Row details", hint, w.detailView(th, detW-4, mainH-2), detW, mainH, w.detailOn()))
 	}
 	out := lipgloss.JoinHorizontal(lipgloss.Top, cols...)
 	if conH > 0 {
@@ -1940,7 +1981,16 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 	var head, body []string
 	d, ok := w.tab().(detailer)
 	if !ok || len(d.Detail()) == 0 {
-		body = append(body, "", th.Dim.Render("  select a row"))
+		none := "select a row"
+		if q := queryOf(w.tab()); q != nil {
+			if none = orDefault(q.rowsAway(), "no row: run a query that returns some"); q.running {
+				none = "running…"
+			}
+		}
+		body = append(body, "")
+		for _, l := range wordWrap(none, max(1, W-3)) {
+			body = append(body, th.Dim.Render("  "+l))
+		}
 	}
 	if i, has := w.tab().(interface{ DetailInfo() string }); has && ok {
 		if info := i.DetailInfo(); info != "" { // the current column's type · nullable · default · key; stays pinned above the fields
@@ -1960,7 +2010,7 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 				mark, name = th.Warn.Render("*"), name[1:]
 			}
 			cur := field == d.DetailCol()
-			if w.focusDetail && cur { // the pane's cursor is the grid's column
+			if w.detailOn() && cur { // the pane's cursor is the grid's column
 				mark = th.Accent.Render("▸")
 			}
 			start := len(body)
