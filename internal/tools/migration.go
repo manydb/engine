@@ -36,6 +36,7 @@ type MigrationOptions struct {
 // A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
 	m, stay := &Migration{dialect: o.Dialect}, map[string]bool{}
+	from, to, copied := copies(from, to, o.Dialect)
 	if !o.Drops {
 		in := map[string]bool{}
 		for _, t := range to {
@@ -70,6 +71,7 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 		}
 		return err
 	})
+	m.Left = m.Left.withCopies(copied, statements(m.Up))
 	if err == nil && m.Empty() && len(m.Left) > 0 {
 		err = m.Left.Alone()
 	}

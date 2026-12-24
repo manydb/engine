@@ -102,8 +102,8 @@ func cellLabel(v any) string {
 	return fmt.Sprint(v)
 }
 
-// Chart extracts the labelled numeric series. Empty spec columns are inferred: Y is the first numeric
-// column, X the first other column that is not numeric (else the first other column).
+// Chart extracts the labelled numeric series. Empty spec columns are inferred: X is the first column that is not numeric and Y
+// the first other one that is. With numbers in every column X is the first column and Y the second, as in "year, total".
 func Chart(res *Result, spec ChartSpec) (ChartSeries, error) {
 	col := func(name string) (int, error) {
 		for i, c := range res.Columns {
@@ -152,6 +152,9 @@ func Chart(res *Result, spec ChartSpec) (ChartSeries, error) {
 			return ChartSeries{}, err
 		}
 		ys = append(ys, y)
+	}
+	if x < 0 && len(ys) == 0 && len(res.Columns) > 1 && first(-1, func(i int) bool { return !numeric(i) }) < 0 {
+		x = 0
 	}
 	if len(ys) == 0 {
 		if y := first(x, numeric); y >= 0 {

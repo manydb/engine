@@ -26,8 +26,8 @@ func mongoLiteral(v string) (string, error) {
 	if strings.EqualFold(v, "null") {
 		return "null", nil
 	}
-	if bareNumber(v) {
-		if v[0] == '-' || v[0] == '+' { // a -:n must not become a --5
+	if bareNumber("mongo", v) {
+		if v[0] == '-' { // a -:n must not become a --5
 			return "(" + v + ")", nil
 		}
 		return v, nil

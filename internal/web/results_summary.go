@@ -19,7 +19,7 @@ func (ss *session) runSummary(r *http.Request, sess db.Session, stmts []db.Stmt,
 	for _, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, false, run)
 		stop := it.after(ss, run, ran, len(stmts))
-		ran++
+		ran, run.before = ran+1, st.Text
 		ms += it.DurationMs
 		rows += it.Affected
 		if it.HasRows {
