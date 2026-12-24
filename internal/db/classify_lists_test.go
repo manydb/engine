@@ -69,3 +69,29 @@ func TestReadAndWriteLists(t *testing.T) {
 		}
 	}
 }
+
+// A name that is also a verb is passed over, the verb itself never: every write below, with every such name in every place
+// in front of it (§), stays a write.
+func TestNamesHideNoWrite(t *testing.T) {
+	names := []string{"a", "t", "from", "or", "by", "order", "partition", "select", "with", "into", "distinct", "recursive", "materialized", "set", "using"}
+	for w := range writeWords {
+		names = append(names, w, strings.ToLower(w))
+	}
+	before := []string{"WITH § AS (SELECT 1) ", "WITH a AS (SELECT 1 AS §) ", "WITH a AS (SELECT 1), § (§) AS (SELECT § FROM § ORDER BY §) ", "WITH a AS (SELECT 1), ", "WITH a AS (SELECT a.§) ",
+		"WITH RECURSIVE § AS (SELECT 1 §) SEARCH DEPTH FIRST BY § SET § ", "WITH § AS NOT MATERIALIZED (SELECT 1) CYCLE §, § SET § USING § ", "WITH 1 AS § ", "WITH 1 AS §, (SELECT §) AS § ",
+		"EXPLAIN ANALYZE WITH § AS (SELECT §, 1 AS §) ", "WITH § AS (SELECT 1) (", "WITH a AS (SELECT 1 AS §) SELECT § FROM (", "WITH a AS (SELECT §), § AS (", "WITH § AS (SELECT * FROM § WHERE § = 1), a AS MATERIALIZED (("}
+	writes := []string{"INSERT INTO § VALUES (1)", "INSERT § VALUES (1)", "INSERT OR IGNORE INTO § VALUES (1)", "REPLACE § VALUES (1)", "UPDATE § SET § = 1", "UPDATE OR IGNORE t SET § = §", "UPDATE .t SET § = 1",
+		"DELETE FROM §", "DELETE § WHERE § = 1", "MERGE INTO § USING § ON true WHEN MATCHED THEN DELETE", "MERGE § USING a ON 1 = 1 WHEN MATCHED THEN DELETE", "TRUNCATE §", "TRUNCATE TABLE §", "DROP TABLE §",
+		"CREATE TABLE § AS SELECT 1 AS §", "ALTER TABLE § DROP COLUMN §", "COPY § FROM 'x'", "COPY (SELECT §) TO 'x'", "CALL §()", "GRANT § TO §", "EXECUTE §", "SELECT § INTO x FROM §", "SELECT §, § INTO x"}
+	for _, d := range []string{"postgres", "mysql", "sqlite", "duckdb", "clickhouse", "oracle", "snowflake", "bigquery", "athena", "influxsql", "elasticsearch"} {
+		for _, name := range names {
+			for _, b := range before {
+				for _, w := range writes {
+					if s := strings.ReplaceAll(b+w, "§", name); IsReadOnly(d, s) {
+						t.Errorf("%s: a write passes: %s", d, s)
+					}
+				}
+			}
+		}
+	}
+}
