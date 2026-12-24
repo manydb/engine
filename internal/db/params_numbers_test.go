@@ -48,9 +48,6 @@ func TestParameterKeepsItsCharacters(t *testing.T) {
 			default:
 				want = d.Literal(v)
 			}
-			if dialect == "mssql" && v == "٣" {
-				want = "N" + want
-			}
 			if lit != want {
 				t.Errorf("%s: %s becomes %s, want %s", dialect, v, lit, want)
 			}
