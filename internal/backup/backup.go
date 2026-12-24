@@ -812,7 +812,7 @@ func byFile(o Options) (Options, error) {
 	if o.Conn.Driver == config.ClickHouse { // a name on the server's disk
 		return o, nil
 	}
-	archive, gz, err := sniff(o.File)
+	archive, text, gz, err := sniff(o.File)
 	if err != nil {
 		return o, err
 	}
@@ -821,6 +821,9 @@ func byFile(o Options) (Options, error) {
 	}
 	if o.Conn.Driver == config.Postgres && o.Format != "custom" && (archive || pgRestoreTool(o.File, "") == "pg_restore") {
 		o.Format = "custom" // a .dump / .tar archive or a directory: psql cannot read it
+	}
+	if text && pgRestoreTool(o.File, "") != "pg_restore" {
+		o.Format = "" // the format is remembered from another file, and pg_restore cannot read a script
 	}
 	return o, nil
 }
@@ -861,24 +864,26 @@ func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
 	return fmt.Errorf("%w (%s)", err, left)
 }
 
-// sniff looks at the first bytes of a file to restore: a pg_dump archive, or gzip. An empty file is refused, because
+// sniff looks at the first bytes of a file to restore: a pg_dump archive (custom or tar), a text, or gzip. An empty file is refused, because
 // the tools report success for it. A folder, or a file that cannot be read here, is left to the tool.
-func sniff(file string) (archive, gz bool, err error) {
+func sniff(file string) (archive, text, gz bool, err error) {
 	st, err := os.Stat(file)
 	if err != nil || !st.Mode().IsRegular() {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if st.Size() == 0 {
-		return false, false, fmt.Errorf("%s is empty: there is nothing to restore", filepath.Base(file))
+		return false, false, false, fmt.Errorf("%s is empty: there is nothing to restore", filepath.Base(file))
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	defer f.Close()
-	head := make([]byte, 5)
+	head := make([]byte, 262)
 	n, _ := io.ReadFull(f, head)
-	return string(head[:n]) == "PGDMP", n > 1 && head[0] == 0x1f && head[1] == 0x8b, nil
+	head = head[:n]
+	archive, gz = bytes.HasPrefix(head, []byte("PGDMP")) || bytes.HasSuffix(head, []byte("ustar")) && n == 262, bytes.HasPrefix(head, []byte{0x1f, 0x8b})
+	return archive, !archive && !bytes.Contains(head, []byte{0}) || gz, gz, nil // pg_restore reads no gzip file, so what is in one is a script
 }
 
 // archiveDatabases names the databases in a mongodump archive, from the list of collections at its start. ok is false
