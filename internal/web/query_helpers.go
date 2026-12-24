@@ -55,9 +55,16 @@ func (s *Server) params(r *http.Request) (any, error) {
 		Text, Dialect, ParamFormat string
 		Current                    bool // only the statement at Offset (a byte offset), like /exec
 		Offset                     int
+		Session, Tab               string // read strings as that session, or the connection of its query tab, does
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
+	}
+	s.mu.Lock()
+	ss := s.sessions[req.Session]
+	s.mu.Unlock()
+	if ss != nil {
+		req.Dialect = ss.capsOf(req.Tab).Lexer()
 	}
 	pf := db.ParamFormat(s.o.Cfg.Editor.ParamFormat)
 	if req.ParamFormat != "" {
