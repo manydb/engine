@@ -450,11 +450,20 @@ func pick(d *ui.Deps, arg string) (config.Connection, error) {
 			return c, nil
 		}
 	}
-	c, err := config.ParseTarget(arg)
+	c, short, err := config.ParseArg(arg)
 	if err == nil {
+		used := false
 		for _, o := range d.Conns { // same name as a saved one: its settings, with every part the URL gave on top
-			if c.Name != "" && o.Name == c.Name {
+			if o.Name == c.Name || o.Name == short && o.PlaceName() == c.Name {
 				return overlayURL(o, c), nil // not written back: the saved entry stays as it is
+			}
+			used = used || o.Name == short
+		}
+		// Older versions stored under the short name whatever the port was: with another port than the engine's own nobody can
+		// say whose that is (?name= opens it), and a saved connection of that name keeps what is its own.
+		if short != "" && !used && (config.FileBased(c.Driver) || c.OnOwnPort()) {
+			if err := (store.Kept{State: d.State, Hist: d.Hist, Chats: store.DefaultChats()}).Adopt(short, c.Name); err != nil {
+				fmt.Fprintf(os.Stderr, "manydb: warning: what was stored for %s could not be taken over: %v\n", short, err)
 			}
 		}
 		d.Conns, d.Typed = append(d.Conns, c), c.Name
