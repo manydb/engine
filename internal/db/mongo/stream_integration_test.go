@@ -124,5 +124,8 @@ func TestIntegrationExportOneReadLikePages(t *testing.T) {
 		if files[0] != files[1] || len(files[0]) < 1000 {
 			t.Errorf("%v: one read writes another file than pages (%d and %d bytes)", c.o, len(files[0]), len(files[1]))
 		}
+		if n := strings.Count(files[0], "secret"); len(c.o.Columns) == 0 && n != size-1701 {
+			t.Errorf("%s: the late field is in the file %d times, want %d", c.o.Format, n, size-1701)
+		}
 	}
 }

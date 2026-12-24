@@ -101,7 +101,7 @@ func TestNoticeUnderRows(t *testing.T) {
 
 // #141: after a cancel the process list opens only when the server still runs something.
 func TestCancelOpensProcessesOnlyWhenBusy(t *testing.T) {
-	for _, procs := range [][]db.ProcessInfo{nil, {{ID: "7", Query: "select pg_sleep(9)"}}} {
+	for _, procs := range [][]db.ProcessInfo{nil, {{ID: "5", State: "Sleep", Idle: true}}, {{ID: "5", Idle: true}, {ID: "7", Query: "select pg_sleep(9)"}}} {
 		h := newHarness(t, nil)
 		h.connect()
 		h.openCustomers()
@@ -110,7 +110,7 @@ func TestCancelOpensProcessesOnlyWhenBusy(t *testing.T) {
 		h.a.ws().tab().(*tableTab).load()
 		h.a.term.lastKey = time.Now()
 		h.run("cancel_queries")
-		if got := len(h.a.overlays) == 1; got != (len(procs) > 0) {
+		if got := len(h.a.overlays) == 1; got != (len(procs) == 2) {
 			t.Errorf("%d processes left: list open %v", len(procs), got)
 		}
 	}
