@@ -63,6 +63,8 @@ func TestSQLiteDiffIsApplied(t *testing.T) {
 		"new expression":    {"", "create table e(a text, b text); create index ei on e(lower(a), b desc) where a like '%) where (%'; create index ec on e(a collate nocase desc)", "", ""},
 		"new autoincrement": {"", "create table e(id integer primary key autoincrement, a int)", "", ""},
 		"new without type":  {"", "create table n(id integer primary key, x)", "", ""},
+		"options on":        {"create table w(k text primary key, v int); insert into w values ('a', 1), ('b', 2); create index wv on w(v);", "create table w(k text primary key, v int) strict, without rowid; create index wv on w(v)", "select * from w order by k", "[[a 1] [b 2]]"},
+		"options off":       {"create table w(k text primary key, v int) strict, without rowid; insert into w values ('a', 1), ('b', 2);", "create table w(k text primary key, v int)", "select * from w order by k", "[[a 1] [b 2]]"},
 		"new options":       {"", "create table w(k text primary key collate nocase, v int check (v > 0), unique (v, k)) strict, without rowid", "", ""},
 		"add unique":        {e, "create table e(id integer primary key, a int, b text unique)", rows("*"), "[[1 10 x] [2 20 y]]"},
 		"drop unique":       {"create table e(id integer primary key, a int, b text unique); insert into e values (1, 10, 'x')", "create table e(id integer primary key, a int, b text)", rows("*"), "[[1 10 x]]"},

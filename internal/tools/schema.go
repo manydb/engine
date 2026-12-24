@@ -572,10 +572,20 @@ func keySettings(from, to Schema) (a, b []db.SchemaObject) {
 	a, b = slices.Clone(from.Objects), slices.Clone(to.Objects)
 	for _, t := range to.Tables {
 		at := slices.IndexFunc(from.Tables, func(o db.TableDef) bool { return o.Name == t.Name })
+		made := at < 0 || len(keyColumns(&t)) > 0 && !sameList(keyColumns(&from.Tables[at]), keyColumns(&t)) // the plan makes the primary key as it is in to
+		pkOf := func(x db.SchemaObject, t *db.TableDef) bool {
+			return x.Kind == "index settings" && x.Table == t.Name && !strings.Contains(x.Def, "DISABLED") && has(t.Indexes, func(ix db.Index) bool { return ix.Primary && ix.Name == x.Name })
+		}
+		if made {
+			b = slices.DeleteFunc(b, func(x db.SchemaObject) bool { return pkOf(x, &t) })
+		}
 		if at < 0 {
 			continue
 		}
 		o := &from.Tables[at]
+		if made {
+			a = slices.DeleteFunc(a, func(x db.SchemaObject) bool { return pkOf(x, o) })
+		}
 		say := func(objs []db.SchemaObject, name, as, kind string) {
 			for i := range objs {
 				if x := &objs[i]; x.Kind == "index settings" && x.Table == t.Name && x.Name == name {

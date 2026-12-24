@@ -267,7 +267,8 @@ func versioning(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (clause,
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
 	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name, i.is_unique_constraint,
 			(SELECT kc.is_system_named FROM sys.key_constraints kc WHERE kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id),
-			ic.is_descending_key, ic.is_included_column, i.fill_factor, i.is_padded, i.ignore_dup_key
+			ic.is_descending_key, ic.is_included_column, i.fill_factor, i.is_padded, i.ignore_dup_key,
+			(SELECT MAX(p.data_compression_desc) FROM sys.partitions p WHERE p.object_id = i.object_id AND p.index_id = i.index_id AND p.data_compression IN (1, 2))
 		FROM sys.indexes i
 		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
@@ -280,7 +281,7 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 }
 
 func readIndexes(rows [][]any) (out []db.Index) {
-	var carried, with []string
+	var carried, options []string
 	done := func() {
 		if len(out) == 0 {
 			return
@@ -289,10 +290,10 @@ func readIndexes(rows [][]any) (out []db.Index) {
 		if len(carried) > 0 {
 			o = append(o, "INCLUDE ("+strings.Join(carried, ", ")+")")
 		}
-		if len(with) > 0 {
-			o = append(o, "WITH ("+strings.Join(with, ", ")+")")
+		if len(options) > 0 {
+			o = append(o, "WITH ("+strings.Join(options, ", ")+")")
 		}
-		out[len(out)-1].Options, carried, with = strings.Join(o, " "), nil, nil
+		out[len(out)-1].Options, carried, options = strings.Join(o, " "), nil, nil
 	}
 	for _, r := range rows {
 		name, col, included := sqlbase.Str(r[0]), sqlbase.Str(r[5]), sqlbase.Bool(r[9])
@@ -306,15 +307,9 @@ func readIndexes(rows [][]any) (out []db.Index) {
 				ix.Constraint = "UNIQUE " + sqlbase.Str(r[3])
 			}
 			out = append(out, ix)
-			if !ix.Primary && ix.Constraint == "" { // the options of a constraint are only named by a schema diff
-				if n := sqlbase.Int(r[10]); n > 0 {
-					with = append(with, fmt.Sprintf("FILLFACTOR = %d", n))
-				}
-				if sqlbase.Bool(r[11]) {
-					with = append(with, "PAD_INDEX = ON")
-				}
-				if sqlbase.Bool(r[12]) {
-					with = append(with, "IGNORE_DUP_KEY = ON")
+			if !ix.Primary && ix.Constraint == "" { // those of a constraint are in the settings of the table
+				if options = with(sqlbase.Int(r[10]), sqlbase.Bool(r[11]), ix.Algorithm == "clustered", sqlbase.Str(r[13])); sqlbase.Bool(r[12]) {
+					options = append(options, "IGNORE_DUP_KEY = ON")
 				}
 			}
 		}

@@ -16,7 +16,7 @@ func TestIndexOptionsAndPersisted(t *testing.T) {
 			Indexes: []db.Index{{Name: "ix", Columns: []string{key}, Condition: "[a]>(0)", Options: options}}}
 	}
 	row := func(name string, primary, unique bool, col string, desc, included bool, fill int64) []any {
-		return []any{name, unique || primary, primary, "NONCLUSTERED", "([a]>(0))", col, unique, nil, desc, included, fill, false, false}
+		return []any{name, unique || primary, primary, "NONCLUSTERED", "([a]>(0))", col, unique, nil, desc, included, fill, false, false, nil}
 	}
 	read := readIndexes([][]any{row("pk", true, false, "a", true, false, 90), row("columns", false, false, "a", false, true, 0), row("ix", false, false, "a", true, false, 80), row("ix", false, false, "c]d", false, true, 80), row("ix", false, false, "x", false, true, 80),
 		row("plain", false, false, "x", false, false, 0), row("uq", false, true, "a", true, false, 70)})
