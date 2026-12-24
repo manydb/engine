@@ -79,7 +79,7 @@ func TestIntegrationSchemaDiffCockroach(t *testing.T) {
 	for name, c := range map[string]struct{ from, to, said string }{
 		"the first": {two + dup, "CREATE TABLE a (id int PRIMARY KEY, n int, UNIQUE INDEX u (n)); CREATE TABLE b (id int PRIMARY KEY, n int, x int)", ""},
 		"the second": {two + dup, "CREATE TABLE a (id int PRIMARY KEY, n int, x int); CREATE TABLE b (id int PRIMARY KEY, n int, UNIQUE INDEX u (n))",
-			`is saved: the first 3 of the 6 statements, up to ALTER TABLE "qa_diff_from"."a" ADD COLUMN "x" bigint`},
+			`is saved: the first 3 of the 6 statements, up to ALTER TABLE "qa_diff_from"."a" ADD COLUMN "x" INT8`},
 	} {
 		t.Run("refused/"+name, func(t *testing.T) {
 			from, to := setup(t, c.from, c.to)

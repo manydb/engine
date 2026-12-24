@@ -51,7 +51,9 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 			for i := range cols {
-				cols[i].Props = props[cols[i].Name]
+				if cols[i].Props = props[cols[i].Name]; cols[i].Props.Type != "" {
+					cols[i].Type = cols[i].Props.Type
+				}
 			}
 		}
 		d := db.TableDef{Schema: schema, Name: o.Name, Columns: cols}
@@ -73,6 +75,11 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 		if sess.Caps().ForeignKeys {
 			if d.ForeignKeys, err = sess.ForeignKeys(ctx, o.ObjRef); err != nil {
 				return nil, fmt.Errorf("%s foreign keys: %w", o.Name, err)
+			}
+		}
+		if cr, ok := sess.(db.CheckReader); ok {
+			if d.Checks, err = cr.Checks(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 		}
 		if ts, ok := sess.(db.TableSourcer); ok {

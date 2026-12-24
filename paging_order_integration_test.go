@@ -307,7 +307,7 @@ func TestTableExportThatIsHeldUp(t *testing.T) {
 		}
 
 		pl, ok := other.(db.ProcessLister)
-		if !ok || e.name == "sqlite" {
+		if !ok || !other.Caps().ProcessList { // SQLite, Oracle
 			return
 		}
 		killed := false

@@ -47,6 +47,9 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 		if strings.HasPrefix(sql[i:], "::") && !(isQuote(before) && noCast[dialect]) && dialect != "mongo" { // a cast, whatever stands before it
 			before, prev = ':', tok{s: ":"}
 			i += 2
+			if i < n && sql[i] == ':' { // CockroachDB's type annotation 0:::INT8; a type is never a parameter elsewhere either
+				i++
+			}
 			continue
 		}
 		if c == ':' && (colonAfter(dialect, before) || f == "colon" && ownColon(dialect, sql, i, before, prev, choices)) { // {"ok":true}, col:'a':b, x ? "a" :b
@@ -56,6 +59,13 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 			before = c
 			i++
 			continue
+		}
+		if f == "question" && dialect == "postgres" {
+			if w := jsonbOperator(sql, i, before); w > 0 {
+				before, prev = '?', tok{s: "?"}
+				i += w
+				continue
+			}
 		}
 		if end, name := paramAt(sql, i, f); end > i {
 			if f == "question" {
@@ -88,6 +98,23 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 			i++
 		}
 	}
+}
+
+// jsonbOperator is the length of PostgreSQL's ?, ?| or ?& at i (does a document have a key), 0 when a ? there is a
+// parameter: only in front of an operator can a value be followed by another one.
+func jsonbOperator(s string, i int, before byte) int {
+	if s[i] != '?' || !wordByte(before) && strings.IndexByte(`'")]?@`, before) < 0 {
+		return 0
+	}
+	w := 1
+	if i+1 < len(s) && (s[i+1] == '&' || s[i+1] == '|' && !strings.HasPrefix(s[i+1:], "||")) {
+		w = 2
+	}
+	rest := strings.TrimLeft(s[i+w:], " \t\r\n")
+	if rest != "" && strings.IndexByte("'$?(", rest[0]) >= 0 || w == 2 && len(rest) > 5 && strings.EqualFold(rest[:5], "array") || len(rest) > 1 && rest[1] == '\'' && (rest[0] == 'e' || rest[0] == 'E') {
+		return w
+	}
+	return 0
 }
 
 func wordByte(b byte) bool { return isWord(b) || b > 127 }
@@ -381,10 +408,10 @@ func equated(sql string, p param) bool {
 // value is never read as code: where a parameter stands in a place that can take no value, Bind says so and the statement
 // must not run. A parameter with no entry in vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (string, error) {
-	return bindFrom(sql, f, vals, dialect, 0)
+	return bindFrom(sql, f, vals, dialect, 0, ParamTypes{})
 }
 
-func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int) (string, error) {
+func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int, types ParamTypes) (string, error) {
 	if dialect == "mariadb" {
 		dialect = "mysql"
 	}
@@ -421,8 +448,9 @@ func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string,
 		fallthrough
 	default:
 		d, _ := DialectFor(dialect)
+		as := types.of(dialect, sql, ps)
 		for i, p := range ps {
-			l, err := sqlValue(d, base, sql, f, p, vals[p.name])
+			l, err := sqlValue(d, base, sql, f, p, vals[p.name], as[i], types.Chosen[p.name] != "")
 			if err != nil {
 				return "", err
 			}
@@ -457,15 +485,23 @@ func lineProtocol(dialect, sql string) bool {
 	return dialect == "influxql" || !InfluxSQLInsert.MatchString(sql[strings.Index(strings.ToUpper(sql), "INSERT"):])
 }
 
-func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string) (string, error) {
+func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string, as ValueType, chosen bool) (string, error) {
 	number := bareNumber(base, v)
-	if numRe.MatchString(v) && len(v) <= 15 && numberPlace(base, sql, p) {
+	if n, ok := as.number(v); ok {
+		number, v = true, n
+	} else if as == TextValue {
+		number = false
+	} else if as == NumberValue && chosen && !strings.EqualFold(v, "null") {
+		return "", fmt.Errorf("parameter %s: %q is not a number", p.name, v)
+	} else if as == BareValue && bareRe.MatchString(v) {
+		return v, nil
+	} else if numRe.MatchString(v) && len(v) <= 15 && numberPlace(base, sql, p) {
 		number, v = true, strings.TrimPrefix(v, "+")
 	} else if number && base == "postgres" && equated(sql, p) && !(p.start > 0 && wordByte(sql[p.start-1])) {
 		number = false
 	}
 	switch {
-	case strings.EqualFold(v, "null"):
+	case strings.EqualFold(v, "null") && !(chosen && as == TextValue):
 		return v, nil
 	case number && v[0] != '-':
 		return v, nil

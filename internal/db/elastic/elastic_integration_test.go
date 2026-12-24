@@ -191,7 +191,11 @@ func TestRealServer(t *testing.T) {
 		t.Errorf("%+v", r.Rows)
 	}
 
-	if err := s.Apply(ctx, plan(tools.FakeRows("elasticsearch", cols, 20, 1)...)); err != nil {
+	fake, err := tools.FakeFor(ctx, s, ref, cols, 20, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, plan(fake...)); err != nil {
 		t.Errorf("fake rows: %v", err)
 	} else if n, err := s.Count(ctx, db.RowQuery{ObjRef: ref, Filters: flt("born", "IS NOT NULL", "")}, false); err != nil || n.N < 20 {
 		t.Errorf("fake rows: %v %v", n, err)
