@@ -313,3 +313,14 @@ func TestPickerCutsTheDetailBeforeTheName(t *testing.T) {
 		}
 	}
 }
+
+// A read-only line of a form is a note in the dim style, also when it starts with a word that SQL knows: a help text, a table called "index", a row of a file.
+func TestFormNotesAreNotSQL(t *testing.T) {
+	th := NewTheme(config.Theme{})
+	for _, note := range []string{"or the path of a SQLite or DuckDB file", "index, orders", "as | 1"} {
+		f := newForm("t", []formField{{Key: "a", Label: "A", Kind: fText}, {Kind: fLabel, Value: note}}, nil)
+		if out := f.View(th, 90, 30); !strings.Contains(out, th.Dim.Render(note)) {
+			t.Errorf("%q is not a plain note:\n%q", note, out)
+		}
+	}
+}

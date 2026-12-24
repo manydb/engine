@@ -41,15 +41,24 @@ func (t *queryTab) explain() tea.Cmd {
 	if !db.Explainable(st[0].Text) {
 		return t.ws.a.fail(db.ErrNotExplainable)
 	}
-	if t.ws.a.d.Cfg.Editor.QueryParams && len(t.paramNames(st)) > 0 {
+	if t.ws.a.d.Cfg.Editor.QueryParams && len(t.paramNamesAs(st, t.lastRun(st[0]).format)) > 0 {
 		return t.askExplain(st, nil)
 	}
 	return t.explainAs(st[0], st[0].Text, true)
 }
 
+// lastRun is how st was last run, else the format of the settings.
+func (t *queryTab) lastRun(st db.Stmt) varRun {
+	if r, ok := t.ws.varRuns[db.StmtKey(st.Text)]; ok {
+		return r
+	}
+	return varRun{format: t.paramFormat()}
+}
+
 // askExplain asks for the values of the parameters of st, one statement, as a run does, and explains it with them.
 func (t *queryTab) askExplain(st []db.Stmt, cancel func() tea.Cmd) tea.Cmd {
-	return t.askVarsTo("explain", st, t.paramFormat(), cancel, func(vals map[string]string, format string) tea.Cmd {
+	last := t.lastRun(st[0])
+	return t.askVarsTo("explain", st, last.format, last.vals, cancel, func(vals map[string]string, format string) tea.Cmd {
 		bound, err := db.BindRun(st, db.ParamFormat(format), vals, t.lexer())
 		if err != nil {
 			return t.ws.a.fail(err)
@@ -86,7 +95,7 @@ func (t *queryTab) showExplain(m explainMsg) tea.Cmd {
 	}
 	if m.err != nil {
 		// with [editor] query_params off a :name may be the engine's own, so the server is asked first
-		if st := []db.Stmt{m.of}; m.ask && !t.closed && len(t.paramNames(st)) > 0 {
+		if st := []db.Stmt{m.of}; m.ask && !t.closed && len(t.paramNamesAs(st, t.lastRun(m.of).format)) > 0 {
 			return t.askExplain(st, func() tea.Cmd { return t.ws.a.fail(m.err) })
 		}
 		return t.ws.a.fail(m.err)

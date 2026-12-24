@@ -12,6 +12,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
@@ -33,11 +34,11 @@ func TestConfirmBulkAsksForDeletes(t *testing.T) {
 	w := h.a.ws()
 	ran := 0
 	apply := func() tea.Cmd { ran++; return nil }
-	w.confirmBulk("t", []db.Statement{{Text: "INSERT INTO t VALUES (1)"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Insert}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a small insert batch must run at once")
 	}
-	w.confirmBulk("t", []db.Statement{{Text: "DELETE FROM t WHERE id = 1"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Delete}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a delete batch must wait for the typed confirmation")
 	}
@@ -122,7 +123,7 @@ func TestCheckExpr(t *testing.T) {
 func TestFlowBulkUpdatePreviewEnterAndCount(t *testing.T) {
 	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "alert2" })
 	h.connect()
-	h.pump(h.a.ws().previewStatements("Fix", []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
+	h.pump(h.a.ws().previewStatements("Fix", nil, []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
 	h.want("line→note")
 	h.press("esc")
 	h.openCustomers()

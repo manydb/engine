@@ -23,6 +23,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/guard"
+	"manydb/internal/proc"
 	"manydb/internal/ui"
 )
 
@@ -60,6 +61,7 @@ func runGit(args ...string) ([]byte, error) {
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
+	err = proc.Exited(err)
 	if ctx.Err() != nil {
 		err = fmt.Errorf("timed out after %s", gitTimeout)
 	}
