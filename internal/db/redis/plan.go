@@ -171,10 +171,10 @@ func inferType(c db.Change) string {
 
 func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
-	// Removing a list element moves the ones after it, so every removal waits until the other changes, which name their
-	// element by its index, are done.
+	// Every removal waits until the other changes are done: a key goes with its last element, and its TTL with it, and
+	// removing a list element moves the ones after it, which the other changes name by their index.
 	var removals []db.Statement
-	gone := map[[2]string]bool{} // key and field or member removed by an earlier change of this plan
+	gone := map[[2]string]int{} // key and field or member removed by an earlier change of this plan: its place in removals
 	for n, c := range changes {
 		key := realKey(c.Name)
 		typ, err := lk.typ(key)
@@ -239,7 +239,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 		add := func(args ...string) { cmds = append(cmds, args) }
 		// taken: writing name would overwrite another field or member (cmd answers nil when there is none)
 		taken := func(cmd, name string) (bool, error) {
-			if gone[[2]string{key, name}] {
+			if _, ok := gone[[2]string{key, name}]; ok {
 				return false, nil
 			}
 			v, err := lk.do(cmd, key, name)
@@ -247,6 +247,24 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 				return false, nil
 			}
 			return err == nil && (v != "0" || cmd == "ZSCORE"), err
+		}
+		var check *db.RowCheck
+		remove := func(name string, args ...string) {
+			gone[[2]string{key, name}] = len(removals)
+			removals = append(removals, db.Statement{Text: formatCommand(args...), Check: check, Change: n + 1})
+		}
+		// replaces: this change writes name, which an earlier one removes. The write replaces it, so the removal, which would
+		// now come after it, is left out; its check stays.
+		replaces := func(name string) bool {
+			i, ok := gone[[2]string{key, name}]
+			if ok {
+				if check == nil {
+					check = removals[i].Check
+				}
+				removals[i].Text = ""
+				delete(gone, [2]string{key, name})
+			}
+			return ok
 		}
 		atIndex := func() (string, error) {
 			idx, ok := find(c.Key, "index")
@@ -264,7 +282,6 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			}
 			return i, nil
 		}
-		var check *db.RowCheck
 		if col, ok := map[string]string{"string": "", "hash": "field", "list": "index", "set": "member", "zset": "member"}[typ]; ok && c.Kind != db.Insert {
 			name := ""
 			if col != "" {
@@ -286,17 +303,17 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			case "string":
 				switch c.Kind {
 				case db.Delete:
-					gone[[2]string{key, ""}] = true
-					add("DEL", key)
+					remove("", "DEL", key)
 				default:
-					if c.Kind == db.Insert && exists && !gone[[2]string{key, ""}] {
+					replaced := replaces("")
+					if c.Kind == db.Insert && exists && !replaced {
 						return errors.New("the key exists and holds one value: edit it instead of adding a row")
 					}
 					v, err := need(c.Set, "value")
 					if err != nil {
 						return err
 					}
-					if c.Kind == db.Update {
+					if c.Kind == db.Update || replaced {
 						add("SET", key, v, "KEEPTTL")
 					} else {
 						add("SET", key, v)
@@ -318,14 +335,14 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					} else if t {
 						return fmt.Errorf("field %q already exists", f)
 					}
+					replaces(f)
 					add("HSET", key, f, v)
 				case db.Delete:
 					f, err := need(c.Key, "field")
 					if err != nil {
 						return err
 					}
-					gone[[2]string{key, f}] = true
-					add("HDEL", key, f)
+					remove(f, "HDEL", key, f)
 				default:
 					old, err := need(c.Key, "field")
 					if err != nil {
@@ -360,6 +377,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						}
 					}
 					// the new one first: a key that loses its last element is deleted, and its TTL with it
+					replaces(nf)
 					add("HSET", key, nf, v)
 					add("HDEL", key, old)
 				}
@@ -406,14 +424,14 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if err != nil {
 						return err
 					}
+					replaces(m)
 					add("SADD", key, m)
 				case db.Delete:
 					m, err := need(c.Key, "member")
 					if err != nil {
 						return err
 					}
-					gone[[2]string{key, m}] = true
-					add("SREM", key, m)
+					remove(m, "SREM", key, m)
 				default:
 					old, err := need(c.Key, "member")
 					if err != nil {
@@ -431,6 +449,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					} else if t {
 						return fmt.Errorf("member %q already exists", m)
 					}
+					replaces(m)
 					add("SADD", key, m)
 					add("SREM", key, old)
 				}
@@ -453,14 +472,14 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					} else if t {
 						return fmt.Errorf("member %q already exists", m)
 					}
+					replaces(m)
 					add("ZADD", key, score, m)
 				case db.Delete:
 					m, err := need(c.Key, "member")
 					if err != nil {
 						return err
 					}
-					gone[[2]string{key, m}] = true
-					add("ZREM", key, m)
+					remove(m, "ZREM", key, m)
 				default:
 					old, err := need(c.Key, "member")
 					if err != nil {
@@ -494,6 +513,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 							return fmt.Errorf("read score of %q: %w", old, err)
 						}
 					}
+					replaces(m)
 					add("ZADD", key, score, m)
 					add("ZREM", key, old)
 				}
@@ -509,7 +529,12 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			out = append(out, db.Statement{Text: formatCommand(a...), Check: check, Change: n + 1})
 		}
 	}
-	return append(out, removals...), nil
+	for _, st := range removals {
+		if st.Text != "" {
+			out = append(out, st)
+		}
+	}
+	return out, nil
 }
 
 func truthy(s string) bool {

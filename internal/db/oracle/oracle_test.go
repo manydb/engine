@@ -20,7 +20,7 @@ func TestTypeName(t *testing.T) {
 		{"VARCHAR2", 40, 10, "C", nil, nil, "VARCHAR2(10 CHAR)"}, {"VARCHAR2", 40, 40, "B", nil, nil, "VARCHAR2(40)"},
 		{"NVARCHAR2", 80, 40, "C", nil, nil, "NVARCHAR2(40)"}, {"RAW", 16, 0, "", nil, nil, "RAW(16)"},
 		{"NUMBER", 22, 0, "", nil, nil, "NUMBER"}, {"NUMBER", 22, 0, "", int64(10), int64(0), "NUMBER(10)"}, {"NUMBER", 22, 0, "", int64(10), int64(2), "NUMBER(10,2)"},
-		{"NUMBER", 22, 0, "", "8", nil, "NUMBER(8)"}, {"FLOAT", 22, 0, "", int64(126), nil, "FLOAT"}, {"FLOAT", 22, 0, "", int64(53), nil, "FLOAT(53)"},
+		{"NUMBER", 22, 0, "", nil, int64(0), "NUMBER(*,0)"}, {"NUMBER", 22, 0, "", nil, int64(2), "NUMBER(*,2)"}, {"NUMBER", 22, 0, "", "8", nil, "NUMBER(8)"}, {"FLOAT", 22, 0, "", int64(126), nil, "FLOAT"}, {"FLOAT", 22, 0, "", int64(53), nil, "FLOAT(53)"},
 		{"TIMESTAMP(6)", 11, 0, "", nil, int64(6), "TIMESTAMP(6)"}, {"DATE", 7, 0, "", nil, nil, "DATE"}, {"CLOB", 4000, 0, "", nil, nil, "CLOB"},
 	} {
 		if got := typeName(c.typ, c.length, c.char, c.used, c.p, c.s); got != c.want {
@@ -159,5 +159,20 @@ func TestZonesAndBoundValues(t *testing.T) {
 	}
 	if got, ok := bound("RAW(16)", `\x00ff`).([]byte); !ok || len(got) != 2 {
 		t.Errorf("raw %v", got)
+	}
+}
+
+// Oracle takes the NOT NULL of a DEFAULT ON NULL away with it.
+func TestModifyDefaultOnNull(t *testing.T) {
+	old := db.Column{Name: "A", Type: "NUMBER", Default: "ON NULL 7", HasDef: true}
+	for def, want := range map[string]string{"ON NULL 8": `ALTER TABLE T MODIFY ("A" DEFAULT ON NULL 8)`, "8": `ALTER TABLE T MODIFY ("A" DEFAULT 8); ALTER TABLE T MODIFY ("A" NOT NULL)`,
+		"": `ALTER TABLE T MODIFY ("A" DEFAULT NULL); ALTER TABLE T MODIFY ("A" NOT NULL)`} {
+		got, err := modifyColumn("T", old, db.Column{Name: "A", Type: "NUMBER", Default: def})
+		if err != nil || strings.Join(got, "; ") != want {
+			t.Errorf("%q: %q %v, want %s", def, got, err, want)
+		}
+	}
+	if got, _ := modifyColumn("T", old, db.Column{Name: "A", Type: "NUMBER", Default: "8", Nullable: true}); len(got) != 1 || got[0] != `ALTER TABLE T MODIFY ("A" DEFAULT 8)` {
+		t.Errorf("made nullable as well: %q", got)
 	}
 }
