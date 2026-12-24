@@ -24,6 +24,7 @@ func TestNestedFilters(t *testing.T) {
 		{ClickHouse, cols("Map(String, Int32)"), "<", `{}`, "c: values of type Map(String, Int32) have no order"},
 		{ClickHouse, cols("Array(Variant(Int8, String))"), "Contains", "a", "c: the text of a column of type Array(Variant(Int8, String)) cannot be searched"},
 		{ClickHouse, []Column{{Name: "c", Type: "Tuple(`a b` Int8)", ServerText: true}}, "=", "(1)", "toString(`c`) = ? [(1)]"},
+		{ClickHouse, []Column{{Name: "c", Type: "Nested(a Tuple(Int8))", ServerText: true}}, "Contains", "(1)", "toString(`c`) LIKE ? [%(1)%]"},
 		{ClickHouse, cols("Nullable(Decimal(9, 2))"), "Contains", "1.50", "toDecimalString(`c`, 2) LIKE ? [%1.50%]"},
 		{ClickHouse, cols("String"), "=", `["a"]`, "`c` = ? [[\"a\"]]"},
 		{duck, cols("MAP(VARCHAR, INTEGER)"), "=", `{"a":1}`, `"c" = CAST(CAST($1 AS JSON) AS MAP(VARCHAR, INTEGER)) [{"a":1}]`},

@@ -76,7 +76,7 @@ func (r *rowReader) page(limit int) (*db.Result, error) {
 		for i, ct := range r.types {
 			dest[i] = reflect.New(ct.ScanType()).Interface()
 		}
-		if err := r.rows.Scan(dest...); err != nil {
+		if err := r.scan(dest); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
 		row := make([]any, len(dest))
@@ -96,6 +96,17 @@ func (r *rowReader) page(limit int) (*db.Result, error) {
 		return nil, err
 	}
 	return res, nil
+}
+
+// scan has an error for a value that makes the client panic. readable keeps the types that do so away from it, but the type
+// of what a Dynamic or a JSON holds is only known here.
+func (r *rowReader) scan(dest []any) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = errors.New("the client fails on a value in a Dynamic or JSON column: select it with toString()")
+		}
+	}()
+	return r.rows.Scan(dest...)
 }
 
 // ExecCursor is Exec that leaves a cut SELECT open (see db.CursorExecer). Here it is more than a saving: the server

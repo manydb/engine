@@ -675,3 +675,38 @@ func TestColumnsGrowWithLaterPages(t *testing.T) {
 		t.Errorf("the width the user chose became %d", w)
 	}
 }
+
+// #754: the header of a sorted column shows its arrow, whatever else there is to show in it.
+func TestSortArrowIsNeverCut(t *testing.T) {
+	head := func(g *Grid) string {
+		g.W, g.H = 60, 4
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[0], " ")
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.press("s")
+	h.want("⚷id ▲")
+	h.press("s")
+	h.want("⚷id ▼")
+	tt := h.a.ws().tab().(*tableTab)
+	tt.sort = []db.Sort{{Column: "id"}, {Column: "name", Desc: true}}
+	h.pump(tt.load())
+	h.want("⚷id ▲1│name ▼2")
+
+	g := &Grid{}
+	g.SetData([]gridCol{{Name: "event_id", PK: true}, {Name: "a_rather_long_name_of_a_column_that_is_cut"}}, [][]any{{"1", "2"}})
+	g.SortLocal("event_id", 1)
+	if got := head(g); !strings.Contains(got, "⚷event_id ▲│") {
+		t.Error(got)
+	}
+	g.SortLocal("a_rather_long_name_of_a_column_that_is_cut", -1)
+	if got := head(g); !strings.HasSuffix(got, "of_a_column_that_i… ▼") {
+		t.Error(got)
+	}
+	g.Resize(0, -20) // the user made it narrow
+	g.SortLocal("event_id", -1)
+	if got := head(g); !strings.Contains(got, "│⚷… ▼│") {
+		t.Error(got)
+	}
+}
