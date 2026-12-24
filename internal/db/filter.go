@@ -99,8 +99,22 @@ func (d Dialect) likeEscape(s string) string {
 // MySQL reads text next to a number as a number, and text that is none as 0: 'true' found the rows that are false.
 // MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
 // comparison for json at all: there the value is sent as JSON.
+// Cells show an array, a map or a struct as JSON, which ClickHouse and DuckDB spell otherwise, and a BIT of MySQL as its number.
 func (d Dialect) WithColumns(cols []Column) Dialect {
+	d.nested, d.shown = map[string]string{}, map[string]string{}
 	switch d.Name {
+	case "clickhouse":
+		for _, c := range cols {
+			if c.ServerText && isNestedCH(c.Type) {
+				d.nested[c.Name], d.shown[c.Name] = serverText, d.CastText(d.Quote(c.Name))
+			} else if isNestedCH(c.Type) {
+				d.nested[c.Name] = c.Type
+				d.shown[c.Name], _ = clickHouseShown(c.Type, d.Quote(c.Name))
+			} else if e := decimalText(c.Type, d.Quote(c.Name)); e != "" {
+				d.shown[c.Name] = e
+			}
+		}
+		return d
 	case "mysql", "postgres":
 		d.json = map[string]string{}
 		for _, c := range cols {
@@ -111,7 +125,11 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		if d.Name == "postgres" {
 			d.unsorted = map[string]bool{}
 			for _, c := range cols {
-				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(strings.ToLower(c.Type), "[]"))
+				typ := strings.ToLower(c.Type)
+				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(typ, "[]"))
+				if c.Composite || d.unsorted[c.Name] && typ != "json" && !slices.Contains([]string{"cid", "xid", "aclitem"}, strings.TrimSuffix(typ, "[]")) {
+					d.nested[c.Name] = c.Type
+				}
 			}
 			return d
 		}
@@ -119,6 +137,9 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		for _, c := range cols {
 			if typ := strings.ToLower(c.Type); mysqlNumeric.MatchString(typ) {
 				d.number[c.Name] = typ
+				if strings.HasPrefix(typ, "bit") {
+					d.shown[c.Name] = "CAST(" + d.Quote(c.Name) + " + 0 AS CHAR)"
+				}
 			}
 		}
 	case "sqlite", "mssql", "oracle", "duckdb":
@@ -130,6 +151,10 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		d.oracle = map[string]string{}
 	}
 	for _, c := range cols {
+		if d.Name == "duckdb" && isNestedDuck(c.Type) {
+			d.nested[c.Name], d.shown[c.Name] = c.Type, "CAST(to_json("+d.Quote(c.Name)+") AS VARCHAR)"
+			continue
+		}
 		d.binary[c.Name] = binaryType.MatchString(c.Type)
 		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
 			d.loose[c.Name] = true
@@ -148,6 +173,14 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		}
 	}
 	return d
+}
+
+// asShown is a column as the text that its cells show.
+func (d Dialect) asShown(name, col string) string {
+	if e := d.shown[name]; e != "" && col == d.Quote(name) {
+		return e
+	}
+	return d.CastText(col)
 }
 
 // shownBytes are the bytes that a binary cell shows as s; ok is false for any other text.
@@ -468,6 +501,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				return oracleCondition(d, col, d.oracle[name], f, next)
 			case bare && strings.HasPrefix(d.oracle[name], "TIMESTAMP"):
 				next = asStamp(next)
+			case bare && ComparesValues(f.Op) && d.nested[name] != "":
+				return nestedCondition(d, col, d.nested[name], f, next)
 			case bare && ComparesValues(f.Op) && d.json[name] != "":
 				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
@@ -501,7 +536,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			for _, c := range cols {
 				col := d.Quote(c)
 				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
-					col = d.CastText(col)
+					col = d.asShown(c, col)
 				}
 				s, err := cond(c, col)
 				if err != nil {
@@ -516,8 +551,11 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			continue
 		}
 		col := d.Quote(f.Column)
-		if isLikeOp(f.Op) && d.LikeCast {
-			col = d.CastText(col)
+		if isLikeOp(f.Op) && (d.LikeCast || d.shown[f.Column] != "") {
+			if d.Name == "clickhouse" && d.nested[f.Column] != "" && d.shown[f.Column] == "" {
+				return "", nil, fmt.Errorf("%s: the text of a column of type %s cannot be searched. Use a raw SQL condition", f.Column, d.nested[f.Column])
+			}
+			col = d.asShown(f.Column, col)
 		}
 		s, err := cond(f.Column, col)
 		if err != nil {

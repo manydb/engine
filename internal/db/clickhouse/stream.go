@@ -17,12 +17,12 @@ const codeSettingConstraint = 452
 // StreamRows reads a table with one statement (see db.RowStreamer). Pages read everything before them again: the sorting
 // key is not unique, so there is nothing to walk by.
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
-	cols, err := s.tableCols(ctx, q.ObjRef)
+	cols, d, err := s.tableCols(ctx, q.ObjRef)
 	if err != nil {
 		return err
 	}
 	q.Limit, q.Offset, q.Seek, q.Key, q.Tie = 0, 0, nil, nil, nil
-	sql, args, err := db.BuildSelect(dialect, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return err
 	}

@@ -119,6 +119,8 @@ type Column struct {
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
+	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
+	ServerText   bool   `json:"-"`          // ClickHouse: a type that the client cannot read, so its cells show the server's own text
 	FK           *ForeignKey
 }
 

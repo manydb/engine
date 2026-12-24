@@ -389,7 +389,7 @@ func (g *gen) condition(f Filter) (string, error) {
 	}
 	padded := g.d.Name == "oracle" && strings.Contains(strings.ToUpper(col.Type), "CHAR") // Oracle pads a literal itself
 	if known && (f.Op == "Has suffix" || !padded) {
-		d = d.WithColumns([]db.Column{{Name: "x", Type: col.Type, JSONText: col.JSONText}})
+		d = d.WithColumns([]db.Column{{Name: "x", Type: col.Type, JSONText: col.JSONText, Composite: col.Composite}})
 	}
 	_, args, err := fs.Where(d, nil, 1)
 	if err != nil {
