@@ -37,6 +37,11 @@ func (s *sidebar) schemaAdmin(op db.AdminOp, name string, opts map[string]string
 		if err != nil {
 			return nil
 		}
+		if op == db.OpDropSchema { // as after the drop of a table
+			for _, ref := range s.w.refsIn(name) {
+				s.w.closeTabsFor(ref, true)
+			}
+		}
 		if op == db.OpDropSchema && name == s.schema { // the open schema is gone: fall back to public, else the first other one
 			next := "public"
 			if !slices.Contains(s.schemas, next) || next == name {
@@ -67,7 +72,7 @@ func (s *sidebar) dropSchema() tea.Cmd {
 		name := it.Value.(string)
 		f := newForm("Drop schema "+name+"?", []formField{
 			{Key: "cascade", Label: "Cascade (drops what is in it)", Kind: fBool, Value: "false", Show: func(map[string]string) bool { return s.w.caps.Dialect != "mssql" }},
-			{Kind: fLabel, Value: s.w.onPlace(db.ObjRef{}) + "This cannot be undone. Type the name to confirm."},
+			{Kind: fLabel, Value: s.w.onPlace(db.ObjRef{}) + s.w.lostNote(s.w.refsIn(name)...) + "This cannot be undone. Type the name to confirm."},
 			{Key: "confirm", Label: "Type its name", Kind: fText},
 		}, func(v map[string]string) tea.Cmd {
 			return s.schemaAdmin(db.OpDropSchema, name, map[string]string{"cascade": v["cascade"]}, "dropped")

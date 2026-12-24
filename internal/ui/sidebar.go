@@ -1156,6 +1156,9 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 					return tea.Batch(s.w.closeTabsFor(ref, true), s.load())
 				})
 			}
+			if s.w.applying { // it is refused: no reason to ask about edits
+				return s.w.a.say("%s", s.w.sending())
+			}
 			if s.w.dirtyTables(ref) > 0 { // the tab closes with the old name
 				s.w.a.push(&confirmDlg{title: "Discard pending changes in the tab(s) being closed?", lines: []string{"Renaming " + ref.Name + " closes its tab; its pending edits will be lost."}, yes: "Discard", danger: true, onYes: run})
 				return nil
@@ -1176,6 +1179,7 @@ func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) tea.Cmd {
 				continue
 			}
 			t.offset = 0
+			t.dropRowEdits()
 			cmds = append(cmds, t.load())
 		}
 	}

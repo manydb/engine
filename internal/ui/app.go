@@ -138,7 +138,10 @@ func (a *App) mcpServed(err error) {
 }
 
 // StartWith makes the program connect to c as soon as it starts.
-func (a *App) StartWith(c config.Connection) { a.startConn = &c }
+func (a *App) StartWith(c config.Connection) {
+	a.startConn = &c
+	a.welcome.selectConn(c.Name) // where the list is left when it fails: Enter tries this one again, and e edits it
+}
 
 // keepAliveEvery: idle connections are pinged so servers, firewalls and SSH tunnels do not drop them.
 const keepAliveEvery = 30 * time.Second
