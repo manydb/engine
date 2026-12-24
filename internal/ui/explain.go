@@ -14,7 +14,9 @@ import (
 )
 
 type explainMsg struct {
-	stmt string
+	of   db.Stmt // the statement, its parameters as typed
+	sql  string  // the EXPLAIN that was sent, with the parameters as typed: history and the console never see their values
+	ask  bool    // when it failed and has parameters, ask for their values
 	res  *db.Result
 	err  error
 	took time.Duration
@@ -25,24 +27,40 @@ type explainMsg struct {
 
 // explain runs the plan-only EXPLAIN of the selection or current statement and shows it as a tree.
 func (t *queryTab) explain() tea.Cmd {
-	text := strings.TrimSpace(t.ed.Selection())
-	if text == "" {
-		s, ok := t.ed.CurrentStatement()
-		if !ok {
-			return t.ws.a.say("nothing to explain")
-		}
-		text = strings.TrimSpace(s.Text)
+	st := t.currentStmts()
+	if len(st) == 0 {
+		return t.ws.a.say("nothing to explain")
 	}
-	if st := db.Split(t.ws.caps.Dialect, text); len(st) != 1 { // a second selected statement would run, not be explained
+	if len(st) != 1 { // a second selected statement would run, not be explained
 		return t.ws.a.say("explain needs exactly one statement")
 	}
-	if !db.Explainable(text) {
+	st[0].Text = strings.TrimRight(strings.TrimSpace(st[0].Text), "; \n")
+	if !db.Explainable(st[0].Text) {
 		return t.ws.a.fail(db.ErrNotExplainable)
 	}
-	q := db.ExplainStatement(t.ws.caps.ExplainMode(), strings.TrimRight(text, "; \n"))
-	if q == "" {
+	if db.ExplainStatement(t.ws.caps.ExplainMode(), st[0].Text) == "" {
 		return t.ws.a.say("explain is not available for %s", t.ws.conn.Driver)
 	}
+	if t.ws.a.d.Cfg.Editor.QueryParams && len(t.paramNames(st)) > 0 {
+		return t.askExplain(st, nil)
+	}
+	return t.explainAs(st[0], st[0].Text, true)
+}
+
+// askExplain asks for the values of the parameters of st, one statement, as a run does, and explains it with them.
+func (t *queryTab) askExplain(st []db.Stmt, cancel func() tea.Cmd) tea.Cmd {
+	return t.askVarsTo("explain", st, t.paramFormat(), cancel, func(vals map[string]string, format string) tea.Cmd {
+		bound, err := db.BindRun(st, db.ParamFormat(format), vals, t.lexer())
+		if err != nil {
+			return t.ws.a.fail(err)
+		}
+		return t.explainAs(st[0], bound[0].Text, false)
+	})
+}
+
+// explainAs explains text, which is the statement of with values in it.
+func (t *queryTab) explainAs(of db.Stmt, text string, ask bool) tea.Cmd {
+	q, typed := db.ExplainStatement(t.ws.caps.ExplainMode(), text), db.ExplainStatement(t.ws.caps.ExplainMode(), of.Text)
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
 	}
@@ -50,7 +68,7 @@ func (t *queryTab) explain() tea.Cmd {
 	return t.ws.async(t.id, func(ctx context.Context, pool db.Session) tea.Msg {
 		start := time.Now()
 		res, err := sess.Exec(ctx, q, 0)
-		m := explainMsg{stmt: q, res: res, err: err, took: time.Since(start)}
+		m := explainMsg{of: of, sql: typed, ask: ask, res: res, err: err, took: time.Since(start)}
 		if err == nil { // on the pool, not on a pinned connection: a statement that fails there would break an open transaction
 			ctx, cancel := context.WithTimeout(ctx, tools.SuggestTimeout)
 			defer cancel()
@@ -62,11 +80,15 @@ func (t *queryTab) explain() tea.Cmd {
 
 func (t *queryTab) showExplain(m explainMsg) tea.Cmd {
 	if t.sensitive() {
-		t.ws.log(m.stmt, m.took, m.err)
+		t.ws.log(m.sql, m.took, m.err)
 	} else {
-		t.ws.record(m.stmt, "editor", m.took, m.err)
+		t.ws.record(m.sql, "editor", m.took, m.err)
 	}
 	if m.err != nil {
+		// with [editor] query_params off a :name may be the engine's own, so the server is asked first
+		if st := []db.Stmt{m.of}; m.ask && !t.closed && len(t.paramNames(st)) > 0 {
+			return t.askExplain(st, func() tea.Cmd { return t.ws.a.fail(m.err) })
+		}
 		return t.ws.a.fail(m.err)
 	}
 	nodes, err := db.ExplainTree(t.ws.caps.ExplainMode(), m.res)

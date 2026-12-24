@@ -110,6 +110,9 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 	if strings.Contains(stmt, "boom") {
 		return nil, fmt.Errorf("boom")
 	}
+	if strings.HasPrefix(stmt, "EXPLAIN") && f.plan != nil && f.plan(stmt) == "" {
+		return nil, fmt.Errorf("the plan was refused")
+	}
 	if strings.HasPrefix(stmt, "EXPLAIN") && f.plan != nil {
 		return &db.Result{Rows: [][]any{{f.plan(stmt)}}, HasRows: true}, nil
 	}
