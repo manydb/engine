@@ -67,6 +67,9 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
 		return map[string]any{"supported": false, "reason": "load more only re-runs read-only statements"}, nil
 	}
+	if db.SeveralReads(ss.o.Sess.Caps().Lexer(), req.Text) {
+		return map[string]any{"supported": false, "reason": "load more only re-runs a statement with one result"}, nil
+	}
 	if err := ss.lostTx(req.Pin); err != nil {
 		return nil, err
 	}

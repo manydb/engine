@@ -59,7 +59,10 @@ type Engine struct {
 	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
 	// Source is db.TableDef.Source; PlanTable plans a change between two tables that have one, handled false falls through to
 	// the generic planner.
-	Source    func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	Source func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	// Checks and Rest are what a schema diff reads besides, see db.CheckReader and db.SchemaRester.
+	Checks    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Check, error)
+	Rest      func(ctx context.Context, s *Session, schema string) (*db.SchemaRest, error)
 	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
@@ -103,6 +106,9 @@ type Engine struct {
 	// WalkBy names an integer that addresses the rows of a table and costs nothing to sort by, "" where there is none:
 	// a whole table is then read by it in short statements. For an engine whose readers block its writers.
 	WalkBy func(ctx context.Context, s *Session, ref db.ObjRef) string
+	// WalkRows is up to how many rows one of those statements reads where each costs more than its rows (DuckDB: a process).
+	// 0 = db.StreamBatch.
+	WalkRows int
 	// Processes / Kill make the session a db.ProcessLister (set both or neither).
 	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
 	Kill      func(ctx context.Context, s *Session, id string) error
@@ -273,6 +279,20 @@ func (s *Session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 		return nil, nil
 	}
 	return s.E.Source(ctx, s, s.Full(ref))
+}
+
+func (s *Session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if s.E.Checks == nil {
+		return nil, nil
+	}
+	return s.E.Checks(ctx, s, s.Full(ref))
+}
+
+func (s *Session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if s.E.Rest == nil {
+		return nil, nil
+	}
+	return s.E.Rest(ctx, s, schema)
 }
 
 func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
@@ -646,6 +666,9 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	name, use := db.UseTarget(stmt)
 	use = use && s.E.Dialect.Name == "mssql"
 	if s.Conn.ReadOnly && !use && !db.IsReadOnly(s.E.Dialect.Name, stmt) {

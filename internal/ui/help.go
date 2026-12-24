@@ -261,7 +261,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		left := th.chip(k) + plain.Render(strings.Repeat(" ", keyW-width(k)+2)) + desc
 		lines = append(lines, listRow(th, sel, left, on(th.Dim).Render(r.ctx), cw))
 	}
-	foot := append([]string{""}, dim("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings")...)
+	foot := append([]string{""}, dim("Rebind any key in "+shownPath(h.a.cfgPath(), cw-47)+" under [keys], or in Settings")...)
 	foot = append(foot, dim("Open docs: Open Anything ("+h.a.d.Keys.ShownAnywhere("open_anything")+")")...)
 	foot = append(foot, dim("manydb -changelog  ·  manydb -bugreport")...)
 	if maxH < 20 { // the commands need the room

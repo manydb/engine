@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,9 +27,7 @@ func shortFloats(raw json.RawMessage, typ string) json.RawMessage {
 			return raw
 		}
 		if s := sqlbase.Short(float32(f)); s != f {
-			if short, err := json.Marshal(s); err == nil {
-				return short
-			}
+			return jsonNumber(s)
 		}
 		return raw
 	}
@@ -79,6 +78,19 @@ func shortFloats(raw json.RawMessage, typ string) json.RawMessage {
 	return raw
 }
 
+// jsonNumber writes f as DuckDB's to_json does, which a filter compares with (db's duckShown): 3.4e38, 10000000000000000.0.
+func jsonNumber(f float64) json.RawMessage {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil // no NaN and no Infinity gets here
+	}
+	b = bytes.Replace(b, []byte("e+"), []byte("e"), 1)
+	if !bytes.ContainsAny(b, ".e") {
+		b = append(b, ".0"...)
+	}
+	return b
+}
+
 // closed puts brackets around parts that each start with a comma.
 func closed(parts []byte, open, end byte) json.RawMessage {
 	return append(append([]byte{open}, bytes.TrimPrefix(parts, []byte{','})...), end)
@@ -87,35 +99,17 @@ func closed(parts []byte, open, end byte) json.RawMessage {
 // fieldTypes answers the type of a field of STRUCT(a FLOAT, "b c" INTEGER) or UNION(...), and of the values of MAP(VARCHAR, FLOAT);
 // nil for any other type.
 func fieldTypes(typ string) func(name string) string {
-	word, in, ok := strings.Cut(typ, "(")
-	if !ok || !strings.HasSuffix(in, ")") {
+	word, names, types := db.DuckDBFields(typ)
+	switch word {
+	case "":
 		return nil
+	case "MAP":
+		return func(string) string { return types[1] }
 	}
-	parts := db.SplitKeys(in[:len(in)-1], func(string) bool { return false })
-	switch {
-	case word == "MAP" && len(parts) == 2:
-		return func(string) string { return strings.TrimSpace(parts[1]) }
-	case word == "STRUCT" || word == "UNION":
-		types := map[string]string{}
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			name, t, _ := strings.Cut(p, " ")
-			if strings.HasPrefix(p, `"`) {
-				end := 1
-				for end < len(p) && (p[end] != '"' || end+1 < len(p) && p[end+1] == '"') {
-					if p[end] == '"' {
-						end++
-					}
-					end++
-				}
-				if end >= len(p) {
-					return nil
-				}
-				name, t = strings.ReplaceAll(p[1:end], `""`, `"`), p[end+1:]
-			}
-			types[name] = strings.TrimSpace(t)
+	return func(name string) string {
+		if i := slices.Index(names, name); i >= 0 {
+			return types[i]
 		}
-		return func(name string) string { return types[name] }
+		return ""
 	}
-	return nil
 }
