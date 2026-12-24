@@ -153,7 +153,7 @@ func TestEnterDoesWhatItsHintSays(t *testing.T) {
 		{"structure, nullable", false, structure("show_structure", scNull), "toggle", "customers ●"},
 		{"structure, extra", false, structure("show_structure", scExtra), "column form", "Column id"},
 		{"index, unique", false, structure("show_index", icUnique), "toggle", "customers ●"},
-		{"index, method", false, structure("show_index", icAlgo), "", ""},
+		{"index, method", false, structure("show_index", icAlgo), "edit", ""},
 		{"searching the sidebar", false, func(h *harness) { h.a.ws().focusSB = true; h.press("/"); h.typeText("cust") }, "to the list", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
