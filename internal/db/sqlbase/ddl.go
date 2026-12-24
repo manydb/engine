@@ -43,6 +43,8 @@ type DDLRules struct {
 	// NoIndexWhere: partial indexes do not exist; NoFKActions: ON UPDATE is not accepted (Oracle).
 	NoIndexWhere bool
 	NoFKUpdate   bool
+	// IndexKey refuses an entry of an index that is no column and that the engine would take for something else.
+	IndexKey func(entry string) error
 	// NoIndexes: there is no CREATE INDEX at all (Snowflake, BigQuery).
 	NoIndexes bool
 	// KeySuffix follows a PRIMARY KEY or FOREIGN KEY clause: " NOT ENFORCED" on BigQuery, which accepts no other kind.
@@ -228,8 +230,16 @@ func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	}
 	cols := make([]string, len(ix.Columns))
 	for i, c := range ix.Columns {
-		if cols[i] = c; isCol[c] {
-			cols[i] = s.q(c)
+		base, rest := db.KeyPart(c)
+		if isCol[c] {
+			base, rest = c, ""
+		}
+		if cols[i] = c; isCol[base] {
+			cols[i] = s.q(base) + rest
+		} else if s.E.IndexKey != nil {
+			if err := s.E.IndexKey(c); err != nil {
+				return "", fmt.Errorf("index %q: %w", ix.Name, err)
+			}
 		}
 	}
 	out := "CREATE "
