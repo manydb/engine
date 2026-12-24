@@ -71,7 +71,13 @@ const (
 	pqDecimal
 	pqUUID
 	pqJSON
+	pqInt32    // these two only for the values of documents
+	pqObjectID // a text; the file says in TypesKey that it was an ObjectId
 )
+
+// TypesKey is the entry of the file's metadata with what the types of Parquet cannot say, by column: "objectId" for a text
+// column of MongoDB ObjectIds, "int" for one of whole numbers of 32 and of 64 bits.
+const TypesKey = "manydb.types"
 
 // pqCol is what is known of a column.
 type pqCol struct {
@@ -84,6 +90,9 @@ type pqCol struct {
 	ints int // the most digits seen before the point
 	nano bool
 	old  bool // a time that a count of nanoseconds cannot hold
+	doc  bool // the values are docCells
+	i32  bool // one of them is a whole number of 32 bits
+	big  bool // a whole number that a double cannot hold
 	odd  bool // a time of a year that other readers do not take
 	long bool // a value of more than pqLong bytes
 }
@@ -243,10 +252,27 @@ func merge(a, b pqKind) pqKind {
 // note takes one more value into account.
 func (c *pqCol) note(v any, dialect string) {
 	k := kindOf(v)
+	if d, ok := v.(docCell); ok {
+		c.long = c.long || len(d.J) > pqLong
+		if v, k = d.V, d.K; !c.doc { // what the collection's sample says does not matter
+			c.doc, c.want, c.prec, c.frac = true, pqUnknown, 0, 0
+		}
+	}
 	if k == pqUnknown {
 		return
 	}
-	c.seen = merge(c.seen, k)
+	if c.doc {
+		c.seen, c.i32 = mergeDoc(dialect, c.seen, k), c.i32 || k == pqInt32
+		if n, ok := v.(int64); ok {
+			c.big = c.big || n > 1<<53 || n < -1<<53
+			c.ints = max(c.ints, len(strings.TrimPrefix(strconv.FormatInt(n, 10), "-")))
+		}
+		if k == pqJSON {
+			return
+		}
+	} else {
+		c.seen = merge(c.seen, k)
+	}
 	switch x := v.(type) {
 	case string:
 		c.long = c.long || len(x) > pqLong
@@ -301,6 +327,16 @@ func (c *pqCol) time(t time.Time) {
 
 // kind is the column's type once every value is known.
 func (c *pqCol) kind() pqKind {
+	if c.doc {
+		switch k := c.seen; {
+		case k == pqUnknown:
+			return pqText
+		case k == pqDouble && c.big, k == pqDecimal && c.ints+c.frac > pqMaxDigits, k == pqInstant && c.odd, c.bad:
+			return pqJSON
+		default:
+			return k
+		}
+	}
 	k := c.want
 	if c.bad || k == pqUnknown || k == pqDecimal && c.seen == pqInt && c.frac == 0 {
 		k = c.seen
@@ -434,6 +470,9 @@ func (e *parquetEnc) row(vals []any) error {
 	if e.sp == nil && len(e.held) < parquetHeld && e.heldLen < parquetHeldBytes {
 		e.held = append(e.held, vals)
 		for _, v := range vals {
+			if d, ok := v.(docCell); ok {
+				v, e.heldLen = d.V, e.heldLen+len(d.J)
+			}
 			switch x := v.(type) {
 			case string:
 				e.heldLen += len(x)
@@ -492,6 +531,13 @@ func (s *spool) put(v any) error {
 		return text('n', x.String())
 	case []byte:
 		return text('b', string(x))
+	case docCell:
+		s.buf.WriteByte('d')
+		s.buf.WriteByte(byte(x.K))
+		if err := text('s', x.J); err != nil {
+			return err
+		}
+		return s.put(x.V)
 	case time.Time:
 		_, off := x.Zone()
 		if err := bits('z', uint64(x.Unix())); err != nil {
@@ -550,6 +596,17 @@ func get(r *bufio.Reader) (any, error) {
 		return json.Number(x), err
 	case 'b':
 		return text()
+	case 'd':
+		k, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		j, err := get(r)
+		if err != nil {
+			return nil, err
+		}
+		v, err := get(r)
+		return docCell{V: v, J: j.(string), K: pqKind(k)}, err
 	case 'z':
 		sec, _ := bits()
 		r.ReadByte()
@@ -581,7 +638,7 @@ func (f pqField) Value(base reflect.Value) reflect.Value {
 }
 
 func (e *parquetEnc) start() {
-	g := orderedGroup{Group: parquet.Group{}}
+	g, types := orderedGroup{Group: parquet.Group{}}, map[string]string{}
 	var opts []parquet.WriterOption
 	for i := range e.cols {
 		c := &e.cols[i]
@@ -596,7 +653,13 @@ func (e *parquetEnc) start() {
 		var n parquet.Node
 		switch c.want {
 		case pqInt:
-			n = parquet.Int(64)
+			if n = parquet.Int(64); c.i32 {
+				types[c.name] = "int"
+			}
+		case pqInt32:
+			n = parquet.Int(32)
+		case pqObjectID:
+			n, types[c.name] = parquet.String(), "objectId"
 		case pqUint:
 			n = parquet.Uint(64)
 		case pqDouble:
@@ -635,16 +698,32 @@ func (e *parquetEnc) start() {
 		g.fields = append(g.fields, pqField{n, c.name})
 	}
 	e.pw = parquet.NewWriter(e.w, append(opts, parquet.NewSchema("manydb", g))...)
+	if len(types) > 0 {
+		b, _ := json.Marshal(types)
+		e.pw.SetKeyValueMetadata(TypesKey, string(b))
+	}
 }
 
 // value is v as the column's type has it; every value was noted before the type was chosen.
 func (c *pqCol) value(v any, dialect string) (parquet.Value, bool) {
+	if c.doc {
+		d, ok := v.(docCell)
+		if !ok { // a masked value
+			d.V = v
+		}
+		if v = d.V; c.want == pqJSON {
+			return parquet.ByteArrayValue([]byte(d.json())), true
+		}
+	}
 	if x, ok := v.(spooledTime); ok {
 		if v = x.At; c.want == pqText {
 			v = x.Text
 		}
 	}
 	switch c.want {
+	case pqInt32:
+		x, ok := v.(int64)
+		return parquet.Int32Value(int32(x)), ok
 	case pqInt:
 		x, ok := v.(int64)
 		return parquet.Int64Value(x), ok

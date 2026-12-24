@@ -61,7 +61,8 @@ type Options struct {
 	// Delimiters: PreviewContext writes here what it finds out about the delimiter of a csv file, also when it fails.
 	Delimiters *Delimiters
 
-	line *int // csv, set by Run: the line on which the last row read starts
+	pq   *[]pqCol // parquet, set by Run: the columns of the file
+	line *int     // csv, set by Run: the line on which the last row read starts
 }
 
 // KeepsFields says whether every field of the file goes in under its own name, also one the table does not show yet: on the
@@ -96,7 +97,8 @@ func open(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	case "json":
 		return openJSON(r)
 	case "parquet":
-		return openParquet(r)
+		cols, next, err := openParquet(r, o.pq)
+		return cols, next, err
 	}
 	return nil, nil, fmt.Errorf("unknown import source %q", o.Source)
 }
@@ -798,6 +800,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	docs := (o.Source == "csv" || o.Source == "parquet") && db.DocumentJSON(dialect)
 	line, lines := 0, []int(nil) // of the rows in changes
 	o.line = &line
+	var pq []pqCol
+	o.pq = &pq
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -1021,6 +1025,13 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				val := cell(v, o)
 				// nothing between the commas, or a NULL in a Parquet file: the export writes that for a field the document does not have
 				if docs && (o.Source == "csv" && val == "" || v == nil && !o.EmptyIsNull) {
+					continue
+				}
+				if docs && o.Source == "parquet" && !db.IsNull(val) && (dialect == "mongo" || dialect == "partiql") { // the file says what each value is
+					c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: pq[i].inDocument(v, dialect, target[i] == "_id")})
+					if s, ok := v.(string); ok {
+						size += len(target[i]) + len(s)
+					}
 					continue
 				}
 				if s, ok := val.(string); ok && docs && dialect == "mongo" && target[i] == "_id" {

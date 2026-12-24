@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -367,6 +368,9 @@ func coerce(v any, typ, col string) (types.AttributeValue, error) {
 	case uint64:
 		return &types.AttributeValueMemberN{Value: strconv.FormatUint(x, 10)}, nil
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, fmt.Errorf("attribute %s: a DynamoDB number cannot be %v", col, x)
+		}
 		return &types.AttributeValueMemberN{Value: strconv.FormatFloat(x, 'g', -1, 64)}, nil
 	case bool:
 		return &types.AttributeValueMemberBOOL{Value: x}, nil
