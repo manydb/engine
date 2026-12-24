@@ -46,6 +46,8 @@ func (b *builder) val(v any) {
 		default:
 			b.arg("")
 		}
+	case Match:
+		b.match(x)
 	case Expr:
 		if now := b.d.NowExpr; now != "" && !strings.EqualFold(now, "NOW()") && strings.EqualFold(string(x), "NOW()") { // Set value > NOW() on an engine that spells it differently
 			x = Expr(now)
@@ -57,9 +59,21 @@ func (b *builder) val(v any) {
 }
 
 func (b *builder) arg(v any) {
-	b.args = append(b.args, v)
+	sent := v
+	if x, ok := v.(BoundAs); ok {
+		v, sent = x.Val, x.Arg
+	}
+	b.args = append(b.args, sent)
 	b.text.WriteString(b.d.Param(len(b.args)))
 	b.disp.WriteString(b.d.Literal(v))
+}
+
+func (b *builder) match(m Match) {
+	b.raw(m.Pre)
+	if m.Val != nil {
+		b.arg(m.Val)
+	}
+	b.raw(m.Post)
 }
 
 func (b *builder) where(key []KeyVal) {
@@ -69,11 +83,7 @@ func (b *builder) where(key []KeyVal) {
 			b.raw(" AND ")
 		}
 		if m, ok := k.Val.(Match); ok {
-			b.raw(m.Pre)
-			if m.Val != nil {
-				b.arg(m.Val)
-			}
-			b.raw(m.Post)
+			b.match(m)
 			continue
 		}
 		b.raw(b.d.Quote(k.Col))
@@ -125,8 +135,11 @@ func CheckAfter(stmts []Statement, i int, affected int64) *RowCheck {
 	return ck
 }
 
-// Match is a key value whose whole condition a driver writes itself, for a type that col = value does not find.
-// Val, when set, is bound between Pre and Post.
+// BoundAs is a value that a driver sends in a form of its own, Arg. A preview shows Val.
+type BoundAs struct{ Val, Arg any }
+
+// Match is a key value whose whole condition a driver writes itself, for a type that col = value does not find, or a new
+// value that it converts with a function. Val, when set, is bound between Pre and Post.
 type Match struct {
 	Pre  string
 	Val  any
@@ -174,7 +187,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 				}
 			}
 			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES ")
-			row = &InsertRow{Vals: cols, start: b.text.Len()}
+			row = &InsertRow{Ref: c.ObjRef, Vals: cols, start: b.text.Len()}
 			b.row(cols)
 			row.end = b.text.Len()
 		}

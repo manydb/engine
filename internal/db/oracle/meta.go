@@ -79,8 +79,10 @@ func typeName(typ string, length, charLen int64, charUsed string, precision, sca
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
+	// virtual_column is YES for an XMLTYPE and a nested table too, which Oracle keeps in a hidden column. Those types have
+	// an owner, and no column of such a type can be computed.
 	res, err := s.Q(ctx, `SELECT c.column_name, c.data_type, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable,
-			c.data_default, c.identity_column, c.virtual_column,
+			c.data_default, c.identity_column, CASE WHEN c.virtual_column = 'YES' AND c.data_type_owner IS NULL THEN 'YES' END,
 			(SELECT COUNT(*) FROM all_constraints k JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
 				WHERE k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'P' AND kc.column_name = c.column_name),
 			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name)
