@@ -302,7 +302,8 @@ func WritesRefused(dialect string, stmts []Statement) bool {
 // It is a keyword heuristic on a dialect-aware token stream: a SELECT that calls a side-effecting
 // function still counts as read-only. When in doubt it answers false (the user is asked once more).
 // shortcut: no real parser; replace with one if Safe Mode 2 bypasses show up in practice.
-func IsReadOnly(dialect, stmt string) bool {
+func IsReadOnly(dialect, stmt string) (read bool) {
+	defer stopPanic(func() { read = false })
 	lexer := dialect
 	dialect, lex := cutLexer(lexer)
 	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
