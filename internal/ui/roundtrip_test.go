@@ -183,7 +183,9 @@ func TestNothingElseRunsDuringTheTrip(t *testing.T) {
 	o := importer.Options{Source: "csv", Table: ref, Header: true}
 	acts := map[string]func() tea.Cmd{
 		"import": func() tea.Cmd { return w.startImport(in, o) },
-		"export": func() tea.Cmd { return w.runExport(out, export.Options{Format: "csv"}, &ref, db.FilterSet{}, nil) },
+		"export": func() tea.Cmd {
+			return w.runExport(out, export.Options{Format: "csv"}, &ref, db.FilterSet{}, nil, false)
+		},
 		"job": func() tea.Cmd {
 			return w.job("x", func(context.Context, db.Session, func(func() tea.Cmd)) error { t.Error("the job ran"); return nil }, func() (string, tea.Cmd) { return "", nil })
 		},
@@ -240,7 +242,7 @@ func TestNothingElseRunsDuringTheTrip(t *testing.T) {
 	if err := w.elsewhere(); err != nil || w.away != nil || tableTabs(w) != 1 {
 		t.Fatalf("after the run: %v, away %v, %d table tabs", err, w.away != nil, tableTabs(w))
 	}
-	h.pump(w.runExport(out, export.Options{Format: "csv"}, &ref, db.FilterSet{}, nil))
+	h.pump(w.runExport(out, export.Options{Format: "csv"}, &ref, db.FilterSet{}, nil, false))
 	if _, err := os.Stat(out); err != nil {
 		t.Errorf("the export after the run: %v, %s", err, h.a.toast)
 	}

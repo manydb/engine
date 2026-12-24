@@ -608,6 +608,7 @@ type colMenu struct {
 	showAll func() tea.Cmd
 	def     func(name string) string // the column definition; "" = name and type from the grid
 	copy    func(text, what string) tea.Cmd
+	column  func() tea.Cmd // copy the column's values
 }
 
 func (m colMenu) open() tea.Cmd {
@@ -650,7 +651,7 @@ func (m colMenu) run(act, name string) tea.Cmd {
 	case "copy_name":
 		return m.copy(name, "column name")
 	case "copy_column":
-		return m.copy(m.g.CopyColumn(), "column values")
+		return m.column()
 	case "copy_definition":
 		def := ""
 		if m.def != nil {
@@ -704,14 +705,14 @@ func columnInfo(c db.Column) string {
 // tableColumnMenu is column_menu on the data tab: sort / filter / hide act through the tab's own state.
 func (t *tableTab) columnMenu() tea.Cmd {
 	g := t.grid
-	m := colMenu{a: t.ws.a, g: g, copy: t.copy,
+	m := colMenu{a: t.ws.a, g: g, copy: t.copy, column: t.copyColumn,
 		sort: func(name string, dir int) tea.Cmd {
 			return t.guard(func() tea.Cmd {
 				t.sort = nil
 				if dir != 0 {
 					t.sort = []db.Sort{{Column: name, Desc: dir < 0}}
 				}
-				t.offset, t.toTop = 0, true
+				t.offset, t.toTop, t.sortChosen = 0, true, true
 				t.saveState()
 				return t.load()
 			})
@@ -753,7 +754,7 @@ func (t *queryTab) resultColumnMenu(rv *resultView) tea.Cmd {
 	if g == nil {
 		return t.ws.a.say("nothing here: this result has no rows")
 	}
-	m := colMenu{a: t.ws.a, g: g, copy: t.copyOut,
+	m := colMenu{a: t.ws.a, g: g, copy: t.copyOut, column: func() tea.Cmd { return t.copyColumn(rv) },
 		sort:   func(name string, dir int) tea.Cmd { g.SortLocal(name, dir); return nil },
 		filter: func(name string) tea.Cmd { rv.find.Col = name; return t.findPrompt(rv) },
 	}

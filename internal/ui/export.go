@@ -49,10 +49,11 @@ func (w *Workspace) exportAction() tea.Cmd {
 	}
 	var all []*db.Result // every result tab with rows
 	cuts := 0            // how many of them stopped at the row limit
+	var trunc []bool     // which
 	if q != nil && res != nil {
 		for _, r := range q.res {
 			if r.raw != nil {
-				all = append(all, r.raw)
+				all, trunc = append(all, r.raw), append(trunc, r.trunc)
 				if r.trunc {
 					cuts++
 				}
@@ -128,12 +129,19 @@ func (w *Workspace) exportAction() tea.Cmd {
 	}
 	every := func(v map[string]string) bool { return v["all"] == "true" }
 	if cut {
-		fields = append(fields, formField{Kind: fLabel, Value: onlyLoaded(len(res.Rows)), Show: func(v map[string]string) bool { return !every(v) }})
+		fields = append(fields, formField{Kind: fLabel, Value: export.CutNote(len(res.Rows)), Show: func(v map[string]string) bool { return !every(v) }})
 	}
 	if cuts > 0 {
 		fields = append(fields, formField{Kind: fLabel, Value: fmt.Sprintf("Only the loaded rows are exported: %d of %d queries return more.", cuts, len(all)), Show: every})
 	}
-	auto := w.exportName(name, "csv")
+	nameFor := func(ext string, all bool) string { // the name of one cut file says so; with all of them each gets its own (allPaths)
+		n := w.exportName(name, ext)
+		if cut && !all {
+			n = export.CutName(n, len(res.Rows))
+		}
+		return n
+	}
+	auto := nameFor("csv", false)
 	fields = append(fields, formField{Key: "path", Label: "File", Kind: fText, Value: auto})
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
 		if v["many"] == "true" {
@@ -142,22 +150,18 @@ func (w *Workspace) exportAction() tea.Cmd {
 		path, o := w.expandPath(strings.TrimSpace(v["path"]), name), optsOf(v)
 		run := func() tea.Cmd {
 			if v["all"] == "true" {
-				return w.runExportAll(path, o, all)
+				return w.runExportAll(path, o, all, trunc)
 			}
 			if ref != nil && v["page"] != "true" {
-				return w.runExport(path, o, ref, filters, nil)
+				return w.runExport(path, o, ref, filters, nil, false)
 			}
 			if res == nil {
 				res = page
 			}
-			return w.runExport(path, o, nil, filters, res)
+			return w.runExport(path, o, nil, filters, res, cut)
 		}
 		if v["all"] == "true" {
-			paths := make([]string, len(all))
-			for i := range all {
-				paths[i] = numberedPath(path, i+1)
-			}
-			return w.a.ifFree(run, paths...)
+			return w.a.ifFree(run, allPaths(path, all, trunc)...)
 		}
 		return w.a.ifFree(run, path)
 	})
@@ -171,7 +175,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		if key == "path" {
 			return
 		}
-		next := w.exportName(name, export.Ext(optsOf(v)))
+		next := nameFor(export.Ext(optsOf(v)), every(v))
 		for _, fl := range f.fields {
 			if fl.Key == "path" && fl.edit.Value() == auto {
 				fl.edit = newLine(next)
@@ -181,11 +185,6 @@ func (w *Workspace) exportAction() tea.Cmd {
 	}
 	w.a.push(f)
 	return nil
-}
-
-// onlyLoaded is what an export of a cut result says.
-func onlyLoaded(n int) string {
-	return fmt.Sprintf("Only the first %d rows are exported: the query returns more.", n)
 }
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
@@ -200,8 +199,8 @@ func (w *Workspace) expandPath(path, table string) string {
 	return dir + export.Filename(strings.TrimSuffix(base, ext), w.exportVars(table)) + ext
 }
 
-// runExport writes a whole table (ref set, streamed with the filters) or a result to path.
-func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, filters db.FilterSet, res *db.Result) tea.Cmd {
+// runExport writes a whole table (ref set, streamed with the filters) or a result to path; cut is whether the query returns more.
+func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, filters db.FilterSet, res *db.Result, cut bool) tea.Cmd {
 	var rows int64
 	w.jobFile = path
 	return w.job("export "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
@@ -222,39 +221,56 @@ func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, fil
 			rows = int64(len(res.Rows))
 			return export.Write(f, res, o)
 		})
-	}, func() (string, tea.Cmd) { return fmt.Sprintf("exported %d rows to %s", rows, path), nil })
+	}, func() (string, tea.Cmd) {
+		if cut {
+			return fmt.Sprintf("exported only the first %d rows to %s: the query returns more", rows, path), nil
+		}
+		return fmt.Sprintf("exported %d rows to %s", rows, path), nil
+	})
 }
 
 // numberedPath puts -n before the extension: out.csv.gz, 2 -> out-2.csv.gz.
 func numberedPath(path string, n int) string {
-	base, ext := path, ""
-	for _, e := range []string{".csv.gz", ".json.gz", ".sql.gz"} {
-		if strings.HasSuffix(path, e) {
-			base, ext = strings.TrimSuffix(path, e), e
-		}
-	}
-	if ext == "" {
-		ext = filepath.Ext(path)
-		base = strings.TrimSuffix(path, ext)
-	}
+	base, ext := export.SplitExt(path)
 	return fmt.Sprintf("%s-%d%s", base, n, ext)
 }
 
-// runExportAll writes every result tab to its own file, path-1, path-2...
-func (w *Workspace) runExportAll(path string, o export.Options, results []*db.Result) tea.Cmd {
-	w.jobFile = numberedPath(path, 1)
+// allPaths are the files of every result tab, path-1, path-2..., where a cut one has its rows in the name.
+func allPaths(path string, results []*db.Result, trunc []bool) []string {
+	paths := make([]string, len(results))
+	for i, res := range results {
+		if paths[i] = numberedPath(path, i+1); trunc[i] {
+			paths[i] = export.CutName(paths[i], len(res.Rows))
+		}
+	}
+	return paths
+}
+
+// runExportAll writes every result tab to its own file; trunc says which queries return more than their result holds.
+func (w *Workspace) runExportAll(path string, o export.Options, results []*db.Result, trunc []bool) tea.Cmd {
+	paths, cuts := allPaths(path, results, trunc), 0
+	for _, t := range trunc {
+		if t {
+			cuts++
+		}
+	}
+	w.jobFile = paths[0]
 	return w.job("export "+plural(len(results), "result"), func(ctx context.Context, _ db.Session, _ func(func() tea.Cmd)) error {
 		for i, res := range results {
 			if ctx.Err() != nil {
 				return someWritten(ctx, nil, i, len(results))
 			}
-			if err := writeAtomic(numberedPath(path, i+1), func(f io.Writer) error { return export.Write(f, res, o) }); err != nil {
+			if err := writeAtomic(paths[i], func(f io.Writer) error { return export.Write(f, res, o) }); err != nil {
 				return someWritten(ctx, err, i, len(results))
 			}
 		}
 		return nil
 	}, func() (string, tea.Cmd) {
-		return fmt.Sprintf("exported %s next to %s", plural(len(results), "file"), path), nil
+		msg := fmt.Sprintf("exported %s next to %s", plural(len(results), "file"), path)
+		if cuts > 0 {
+			msg += fmt.Sprintf(". Only the loaded rows: %d of %d queries return more", cuts, len(results))
+		}
+		return msg, nil
 	})
 }
 
@@ -286,22 +302,29 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 	if !slices.Contains(export.FormatsFor(w.caps.Lexer()), format) { // a board's panel names its format for any connection
 		format = "csv"
 	}
-	auto := w.exportName(name, format)
+	nameFor := func(ext string) string {
+		n := w.exportName(name, ext)
+		if res.Truncated {
+			n = export.CutName(n, len(res.Rows))
+		}
+		return n
+	}
+	auto := nameFor(format)
 	fields := []formField{
 		{Key: "format", Label: "Format", Kind: fChoice, Options: export.FormatsFor(w.caps.Lexer()), Value: format},
 		{Key: "header", Label: "Header row", Kind: fBool, Value: fmt.Sprint(cfg.Export.Header), Show: func(v map[string]string) bool { return v["format"] == "csv" }},
 		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
 		{Key: "path", Label: "File", Kind: fText, Value: auto},
 	}
-	if res.Truncated || len(res.Rows) >= boardExportLimit { // the panel's rows are read in memory: the file would be partial
-		fields = append(fields, formField{Kind: fLabel, Value: onlyLoaded(len(res.Rows))})
+	if res.Truncated { // the panel's rows are read in memory: the file would be partial
+		fields = append(fields, formField{Kind: fLabel, Value: export.CutNote(len(res.Rows))})
 	}
 	f := newForm("Export "+name, fields, func(v map[string]string) tea.Cmd {
 		fm := export.Format(v["format"])
 		o := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Table: name, Dialect: w.caps.Lexer(),
 			NoHeader: fm == "csv" && v["header"] == "false"}
 		path := w.expandPath(strings.TrimSpace(v["path"]), name)
-		return w.a.ifFree(func() tea.Cmd { return w.runExport(path, o, nil, db.FilterSet{}, res) }, path)
+		return w.a.ifFree(func() tea.Cmd { return w.runExport(path, o, nil, db.FilterSet{}, res, res.Truncated) }, path)
 	})
 	f.validate = func(v map[string]string) error {
 		if strings.TrimSpace(v["path"]) == "" {
@@ -313,7 +336,7 @@ func (w *Workspace) exportResultForm(name string, res *db.Result, format string)
 		if key == "path" {
 			return
 		}
-		next := w.exportName(name, v["format"])
+		next := nameFor(v["format"])
 		for _, fl := range f.fields {
 			if fl.Key == "path" && fl.edit.Value() == auto {
 				fl.edit = newLine(next)
