@@ -41,7 +41,7 @@ type Theme struct {
 }
 
 var darkPalette = map[string]string{
-	"fg": "#c0caf5", "dim": "#7f8796", "accent": "#7aa2f7", "error": "#f7768e", "ok": "#9ece6a", "warn": "#e0af68",
+	"fg": "#c0caf5", "dim": "#7f8796", "accent": "#7aa2f7", "accent_text": "#7aa2f7", "error": "#f7768e", "ok": "#9ece6a", "warn": "#e0af68",
 	"border": "#3b4261", "header_bg": "#292e42", "selection": "#364a82", "sel_cell": "#7aa2f7", "sel_cell_fg": "#1a1b26",
 	"modified_row": "#3d3a1f", "new_row": "#1f3d2a", "deleted_row": "#4a2430", "alt_row": "#1f232f",
 	"keyword": "#bb9af7", "string": "#9ece6a", "comment": "#7d86ac", "number": "#ff9e64",
@@ -57,7 +57,7 @@ var darkPalette = map[string]string{
 }
 
 var lightPalette = map[string]string{
-	"fg": "#2c3250", "dim": "#6c7086", "accent": "#2e5cb8", "error": "#c4264a", "ok": "#3a7d0a", "warn": "#a8680a",
+	"fg": "#2c3250", "dim": "#6c7086", "accent": "#2e5cb8", "accent_text": "#2e5cb8", "error": "#c4264a", "ok": "#3a7d0a", "warn": "#a8680a",
 	"border": "#b8bdd1", "header_bg": "#dfe3f0", "selection": "#c2d3f5", "sel_cell": "#2e5cb8", "sel_cell_fg": "#ffffff",
 	"modified_row": "#fff3c4", "new_row": "#d8f2e0", "deleted_row": "#f9d6dd", "alt_row": "#f1f3fa",
 	"keyword": "#7b3fc4", "string": "#3a7d0a", "comment": "#5f647b", "number": "#b25000",
@@ -111,7 +111,7 @@ var namedPalettes = map[string]map[string]string{
 // derivedKeys are the palette keys that follow another one unless set themselves: a theme that only
 // changes accent (or sel_cell, border...) still recolors the tab bar, cell selection, grid lines...
 var derivedKeys = map[string]string{
-	"tabs_bg": "header_bg", "tab_active_bg": "accent", "notification_bg": "status_bg", "grid_line": "border", "cell_selection": "sel_cell",
+	"accent_text": "accent", "tabs_bg": "header_bg", "tab_active_bg": "accent", "notification_bg": "status_bg", "grid_line": "border", "cell_selection": "sel_cell",
 }
 
 func init() {
@@ -262,8 +262,8 @@ func NewTheme(cfg config.Theme) Theme {
 	}
 	t := Theme{
 		pal: pal,
-		Dim: fg("dim"), Accent: fg("accent"), Err: fg("error"), OK: fg("ok"), Warn: fg("warn"),
-		Bold: lipgloss.NewStyle().Bold(true), Title: fg("accent").Bold(true),
+		Dim: fg("dim"), Accent: fg("accent_text"), Err: fg("error"), OK: fg("ok"), Warn: fg("warn"),
+		Bold: lipgloss.NewStyle().Bold(true), Title: fg("accent_text").Bold(true),
 		Border:     fg("border"),
 		HeaderCell: bg("header_bg").Bold(true), Cell: lipgloss.NewStyle(),
 		SelRow:   bg("selection"),
@@ -280,7 +280,7 @@ func NewTheme(cfg config.Theme) Theme {
 		Notice: bg("notification_bg"), GridLine: fg("grid_line"),
 		Popup:   bg("popup_bg"),
 		CurRow:  bg("header_bg"),
-		Key:     fg("accent").Bold(true),
+		Key:     fg("accent_text").Bold(true),
 		Hint:    fg("dim"),
 		Section: fg("dim").Bold(true),
 	}
@@ -390,6 +390,7 @@ func sixteen(pal, set map[string]string) map[string]string {
 		put("selection", "6")
 		put("fg", "0")
 	}
+	put("accent_text", out["accent"]) // a shade of it can be nearest to black
 	put("modified_row", "3")
 	put("new_row", "2")
 	put("deleted_row", "1")
