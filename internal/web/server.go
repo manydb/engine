@@ -516,6 +516,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/tools/bulk-update", s.api(s.withSession(holdsDatabase(s.bulkUpdate))))
 	m.HandleFunc("POST "+sp+"/tools/fake-rows", s.api(s.withSession(holdsDatabase(s.fakeRows))))
 	m.HandleFunc("DELETE "+sp+"/results/{rid}", s.api(s.withSession(s.dropResult)))
+	m.HandleFunc("DELETE "+sp+"/plans/{pid}", s.api(s.withSession(s.dropPlan)))
 	m.HandleFunc("POST "+sp+"/plan", s.api(s.withSession(holdsDatabase(s.plan))))
 	m.HandleFunc("POST "+sp+"/plan/admin", s.api(s.withSession(holdsDatabase(s.planAdmin))))
 	m.HandleFunc("POST "+sp+"/plan/undo", s.api(s.withSession(holdsDatabase(s.planUndo))))

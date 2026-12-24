@@ -963,6 +963,14 @@ func (ss *session) dropResult(rid string) {
 
 // ---- plan and apply -----------------------------------------------------------------
 
+// dropPlan gives a preview back whose dialog was closed. One that is being sent is not touched.
+func (s *Server) dropPlan(ss *session, r *http.Request) (any, error) {
+	ss.mu.Lock()
+	ss.forgetPlan(r.PathValue("pid"))
+	ss.mu.Unlock()
+	return nil, nil
+}
+
 type stmtJSON struct {
 	Display  string `json:"display"`
 	ReadOnly bool   `json:"readOnly"`
@@ -980,14 +988,19 @@ func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID stri
 	}
 	id := randID(6)
 	ss.mu.Lock()
-	p := &plan{stmts: stmts, src: resultID}
+	p := &plan{stmts: stmts, src: resultID, size: planBytes(stmts)}
+	for old, q := range ss.plans { // the page plans the changes of a result again when the earlier preview is closed
+		if resultID != "" && q.src == resultID {
+			ss.forgetPlan(old)
+		}
+	}
 	if from != nil {
 		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
 	}
-	ss.plans[id] = p
+	ss.keepPlan(id, p)
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
 	for i, st := range stmts {
@@ -1115,7 +1128,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	p, ok := ss.plans[req.PlanID]
 	if !ok {
 		ss.mu.Unlock()
-		return nil, bad("unknown or already applied plan; preview again")
+		return nil, bad("this preview is no longer kept: it was sent already, or newer previews took its place; nothing was sent now, preview the change again")
 	}
 	if ss.applying {
 		ss.mu.Unlock()
@@ -1127,11 +1140,11 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	defer acancel()
 	run := &applyRun{plan: req.PlanID, cancel: acancel}
 	ss.applying, ss.apply = true, run
-	delete(ss.plans, req.PlanID)
+	ss.forgetPlan(req.PlanID)
 	ss.mu.Unlock()
 	defer func() { ss.mu.Lock(); ss.applying, ss.apply = false, nil; ss.mu.Unlock() }()
 	stmts := p.stmts
-	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
+	restore := func() { ss.mu.Lock(); ss.keepPlan(req.PlanID, p); ss.mu.Unlock() }
 	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
