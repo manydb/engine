@@ -68,8 +68,9 @@ type Workspace struct {
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
-	console      store.Console  // the last 1000 statements; clear_console empties it
-	names        map[int]string // tab id -> name set by rename_tab
+	console      store.Console   // the last 1000 statements; clear_console empties it
+	names        map[int]string  // tab id -> name set by rename_tab
+	kept         []store.OpenTab // the stored editors this workspace began with (restoreTabs)
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
