@@ -3,6 +3,7 @@ package oracle
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"manydb/internal/db"
@@ -64,8 +65,10 @@ func typeName(typ string, length, charLen int64, charUsed string, precision, sca
 		return fmt.Sprintf("RAW(%d)", length)
 	case "NUMBER":
 		switch {
-		case precision == nil:
+		case precision == nil && scale == nil:
 			return "NUMBER"
+		case precision == nil: // INTEGER is NUMBER(*,0)
+			return fmt.Sprintf("NUMBER(*,%d)", sqlbase.Int(scale))
 		case scale == nil || sqlbase.Int(scale) == 0:
 			return fmt.Sprintf("NUMBER(%d)", sqlbase.Int(precision))
 		}
@@ -85,7 +88,8 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			c.data_default, c.identity_column, CASE WHEN c.virtual_column = 'YES' AND c.data_type_owner IS NULL THEN 'YES' END,
 			(SELECT COUNT(*) FROM all_constraints k JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
 				WHERE k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'P' AND kc.column_name = c.column_name),
-			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name)
+			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name),
+			c.default_on_null
 		FROM all_tab_cols c WHERE c.owner = :1 AND c.table_name = :2 AND c.hidden_column = 'NO' ORDER BY c.column_id`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
@@ -94,22 +98,35 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	if err != nil {
 		return nil, err
 	}
+	onUpdate := map[string]bool{} // 23ai; earlier versions do not have the catalog column
+	if slices.ContainsFunc(res.Rows, func(r []any) bool { return sqlbase.Str(r[13]) == "YES" }) {
+		if upd, err := s.Q(ctx, "SELECT column_name FROM all_tab_cols WHERE owner = :1 AND table_name = :2 AND default_on_null_upd = 'YES'", ref.Schema, ref.Name); err == nil {
+			for _, r := range upd.Rows {
+				onUpdate[sqlbase.Str(r[0])] = true
+			}
+		}
+	}
 	out := make([]db.Column, len(res.Rows))
 	for i, r := range res.Rows {
 		c := db.Column{Name: sqlbase.Str(r[0]), Type: typeName(sqlbase.Str(r[1]), sqlbase.Int(r[2]), sqlbase.Int(r[3]), sqlbase.Str(r[4]), r[5], r[6]),
 			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0}
-		def := strings.TrimSpace(sqlbase.Str(r[8]))
+		def, onNull := strings.TrimSpace(sqlbase.Str(r[8])), ""
+		if sqlbase.Str(r[13]) == "YES" {
+			if onNull = "ON NULL "; onUpdate[c.Name] {
+				onNull = "ON NULL FOR INSERT AND UPDATE "
+			}
+		}
 		switch {
 		case sqlbase.Str(r[9]) == "YES":
 			gen := sqlbase.Str(r[12])
 			if gen == "" {
 				gen = "ALWAYS"
 			}
-			c.Extra = "GENERATED " + gen + " AS IDENTITY"
+			c.Extra = "GENERATED " + gen + " " + onNull + "AS IDENTITY"
 		case sqlbase.Str(r[10]) == "YES":
 			c.Extra = "GENERATED ALWAYS AS (" + def + ") VIRTUAL"
 		case def != "" && !strings.EqualFold(def, "NULL"):
-			c.Default, c.HasDef = def, true
+			c.Default, c.HasDef = onNull+def, true
 		}
 		for j := range fks {
 			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {

@@ -48,6 +48,14 @@ func TestExplainTree(t *testing.T) {
 		t.Errorf("mysql: %v %+v", err, got)
 	}
 
+	// MariaDB 11.4; before 11 there is no cost
+	maria := `{"query_block":{"select_id":1,"cost":0.006593507,"nested_loop":[{"table":{"table_name":"o","access_type":"index","key":"PRIMARY","loops":1,"rows":1,"cost":12.3456,"filtered":100}},{"block-nl-join":{"table":{"table_name":"c","access_type":"ALL","rows":3},"buffer_type":"flat"}}]}}`
+	got, err = ExplainTree("mysql", rows1(maria))
+	want = []ExplainNode{{0, "query_block", "0.00659", ""}, {1, "table o (index)", "12.35", "1"}, {1, "block-nl-join", "", ""}, {2, "table c (ALL)", "", "3"}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("mariadb: %v %+v", err, got)
+	}
+
 	got, err = ExplainTree("clickhouse", &Result{Rows: [][]any{{"Expression (Projection)"}, {"  ReadFromMergeTree (t)"}}})
 	want = []ExplainNode{{0, "Expression (Projection)", "", ""}, {1, "ReadFromMergeTree (t)", "", ""}}
 	if err != nil || !reflect.DeepEqual(got, want) {
