@@ -363,6 +363,105 @@ func TestPageCompressionMySQL(t *testing.T) {
 	}
 }
 
+// #1139: a sequence that a column owns without being a serial one, or that other tables draw from too, is made before all tables and
+// belongs to its column after them, on both servers.
+func TestOwnedSequences(t *testing.T) {
+	const script = `CREATE SEQUENCE own START %[1]s 5 INCREMENT %[2]s 3 MAXVALUE 900 CACHE 4; CREATE TABLE expr (v int PRIMARY KEY, id %[3]s DEFAULT nextval('own') * 10); ALTER SEQUENCE own OWNED BY expr.id;
+		CREATE SEQUENCE "Te""xt's"; CREATE TABLE words (v int PRIMARY KEY, id text DEFAULT 'A' || nextval('"Te""xt''s"')::text); ALTER SEQUENCE "Te""xt's" OWNED BY words.id;
+		CREATE SEQUENCE c1; CREATE SEQUENCE c2; CREATE TABLE a1 (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('c1'), x %[3]s DEFAULT nextval('c2')); CREATE TABLE b1 (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('c2'), x %[3]s DEFAULT nextval('c1')); ALTER SEQUENCE c1 OWNED BY a1.id; ALTER SEQUENCE c2 OWNED BY b1.id;
+		CREATE SEQUENCE both1; CREATE TABLE z_owner (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('both1')); ALTER SEQUENCE both1 OWNED BY z_owner.id; CREATE TABLE a_user (v int PRIMARY KEY, id %[3]s DEFAULT nextval('both1'));
+		CREATE SEQUENCE idle START %[1]s 7; CREATE TABLE odd (v int PRIMARY KEY, id %[3]s); ALTER SEQUENCE idle OWNED BY odd.id;
+		CREATE SEQUENCE two1; CREATE SEQUENCE two2 START %[1]s 100; CREATE TABLE sum (v int PRIMARY KEY, id %[3]s DEFAULT nextval('two1') + nextval('two2')); ALTER SEQUENCE two1 OWNED BY sum.id; ALTER SEQUENCE two2 OWNED BY sum.v;
+		CREATE TABLE abroad (v int PRIMARY KEY, id %[3]s DEFAULT nextval('%[4]s.far'));
+		CREATE SEQUENCE num; CREATE TABLE wide (v int PRIMARY KEY, id numeric NOT NULL DEFAULT nextval('num')); ALTER SEQUENCE num OWNED BY wide.id;
+		CREATE SEQUENCE g1; CREATE SEQUENCE g2; CREATE TABLE grows (v int PRIMARY KEY, id %[3]s DEFAULT nextval('g1'), n %[3]s DEFAULT nextval('g2') * 2); ALTER SEQUENCE g1 OWNED BY grows.id; ALTER SEQUENCE g2 OWNED BY grows.n; CREATE TABLE a_grow (v int PRIMARY KEY, x %[3]s DEFAULT nextval('g1'));
+		CREATE SEQUENCE moves INCREMENT %[2]s 2; CREATE TABLE m1 (v int PRIMARY KEY, id %[3]s); CREATE TABLE m2 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('moves') * 2); ALTER SEQUENCE moves OWNED BY m2.id;
+		CREATE SEQUENCE gets; CREATE TABLE m3 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('gets') * 2); ALTER SEQUENCE gets OWNED BY m3.id;
+		CREATE SEQUENCE loses; CREATE TABLE m4 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('loses') * 2)`
+	const before = `CREATE TABLE grows (v int PRIMARY KEY, id %[3]s); INSERT INTO grows VALUES (1, 10), (2, 20);
+		CREATE SEQUENCE moves; CREATE TABLE m1 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('moves') * 2); ALTER SEQUENCE moves OWNED BY m1.id; CREATE TABLE m2 (v int PRIMARY KEY, id %[3]s);
+		CREATE SEQUENCE gets; CREATE TABLE m3 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('gets') * 2);
+		CREATE SEQUENCE loses; CREATE TABLE m4 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('loses') * 2); ALTER SEQUENCE loses OWNED BY m4.id;
+		CREATE SEQUENCE o1; CREATE SEQUENCE o2; CREATE TABLE old1 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('o1') * 2, x %[3]s DEFAULT nextval('o2')); CREATE TABLE old2 (v int PRIMARY KEY, id %[3]s DEFAULT nextval('o2'), x %[3]s DEFAULT nextval('o1')); ALTER SEQUENCE o1 OWNED BY old1.id; ALTER SEQUENCE o2 OWNED BY old2.id`
+	for _, e := range [][]any{{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "WITH", "BY", "bigint"},
+		{"cockroach", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable", "", "", "int8"}} {
+		t.Run(e[0].(string), func(t *testing.T) {
+			ctx := context.Background()
+			env, url := e[1].(string), e[2].(string)
+			_, far, _ := ownPair(t, env, url, "CREATE SEQUENCE far; CREATE TABLE f (id int8 DEFAULT nextval('far') * 2); ALTER SEQUENCE far OWNED BY f.id", "")
+			from, to := before, script
+			if e[0] == "postgres" { // CockroachDB does not change an identity
+				from += `; CREATE SEQUENCE i_own; CREATE TABLE ident (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('i_own') * 2); ALTER SEQUENCE i_own OWNED BY ident.id; CREATE TABLE ident2 (v int PRIMARY KEY, id %[3]s GENERATED ALWAYS AS IDENTITY)`
+				to += `; CREATE TABLE ident (v int PRIMARY KEY, id %[3]s GENERATED ALWAYS AS IDENTITY); CREATE SEQUENCE ident2_id_seq; CREATE TABLE ident2 (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('ident2_id_seq')); ALTER SEQUENCE ident2_id_seq OWNED BY ident2.id`
+			}
+			args := append(slices.Clone(e[3:]), far)
+			s, a, b := ownPair(t, env, url, strings.ReplaceAll(from, "%[3]s", e[5].(string)), fmt.Sprintf(to, args...))
+			m := thereAndBack(t, s, s, a, b)
+			if err := s.Apply(ctx, statements(m.Up)); err != nil {
+				t.Fatal(err)
+			}
+			owners := func(schema string) string {
+				return fmt.Sprint(exec(t, s, `SELECT c.relname::text, t.relname::text, a.attname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_depend d ON d.objid = c.oid AND d.classid = 'pg_class'::regclass AND d.deptype = 'a' AND d.refobjsubid > 0
+					LEFT JOIN pg_class t ON t.oid = d.refobjid LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid WHERE c.relkind = 'S' AND n.nspname = '`+schema+`' AND t.relname IS DISTINCT FROM 'a1' AND t.relname IS DISTINCT FROM 'b1' AND t.relname IS DISTINCT FROM 'z_owner' AND t.relname IS DISTINCT FROM 'wide' AND coalesce(t.relname, '') NOT LIKE 'ident%' AND (t.relname IS DISTINCT FROM 'grows' OR a.attname <> 'id') ORDER BY 1`).Rows)
+			}
+			if got, want := owners(a), owners(b); got != want { // the others are those of serial columns, whose names are not compared
+				t.Errorf("the owners are\n%s, want\n%s", got, want)
+			}
+			count := "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = '%s'"
+			if got, want := fmt.Sprint(exec(t, s, fmt.Sprintf(count, a)).Rows), fmt.Sprint(exec(t, s, fmt.Sprintf(count, b)).Rows); got != want {
+				t.Errorf("%s sequences, want %s", got, want)
+			}
+			for _, n := range []string{"expr", "words", "a1", "b1", "a1", "b1", "z_owner", "a_user", "z_owner", "odd", "sum", "abroad", "wide", "grows", "a_grow", "m1", "m2", "m3", "m4"} {
+				runScript(t, s, fmt.Sprintf("INSERT INTO %s (v) SELECT coalesce(max(v), 0) + 1 FROM %[1]s", n))
+			}
+			for q, want := range map[string]string{
+				"SELECT id FROM expr":  "[[50]]",
+				"SELECT id FROM words": "[[A1]]",
+				"SELECT count(DISTINCT id), count(*) FROM (SELECT id FROM a1 UNION ALL SELECT x FROM b1) x":           "[[4 4]]",
+				"SELECT count(DISTINCT id), count(*) FROM (SELECT id FROM b1 UNION ALL SELECT x FROM a1) x":           "[[4 4]]",
+				"SELECT count(DISTINCT id), count(*) FROM (SELECT id FROM z_owner UNION ALL SELECT id FROM a_user) x": "[[3 3]]",
+				"SELECT id FROM sum": "[[101]]",
+				"SELECT count(DISTINCT id), min(id), count(*) FROM (SELECT id FROM grows UNION ALL SELECT x FROM a_grow) x": "[[4 10 4]]",
+			} {
+				if got := fmt.Sprint(exec(t, s, q).Rows); got != want {
+					t.Errorf("%s: %s, want %s", q, got, want)
+				}
+			}
+			runScript(t, s, "DROP TABLE expr; DROP TABLE odd; DROP TABLE sum")
+			if got := fmt.Sprint(exec(t, s, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '"+a+"' AND c.relname IN ('own', 'idle', 'two1', 'two2')").Rows); got != "[[0]]" {
+				t.Errorf("%s sequences outlive their tables", got)
+			}
+		})
+	}
+}
+
+// What stands in the way of an owned sequence leaves out the tables that need it, by name, and the rest is applied.
+func TestOwnedSequencesLeftOut(t *testing.T) {
+	const env, url = "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+	const owned = "CREATE SEQUENCE %[1]s; CREATE TABLE %[2]s (id int DEFAULT nextval('%[1]s') * 2); ALTER SEQUENCE %[1]s OWNED BY %[2]s.id; "
+	s, a, b := ownPair(t, env, url, "CREATE VIEW held AS SELECT 1 AS x; "+fmt.Sprintf(owned, "s_kept", "kept")+"CREATE TABLE uses (id int DEFAULT nextval('s_kept'))",
+		fmt.Sprintf(owned, "held", "t1")+"CREATE TABLE t2 (id int DEFAULT nextval('held')); "+fmt.Sprintf(owned, "fine", "t3")+
+			"CREATE TABLE i1 (id int GENERATED ALWAYS AS IDENTITY); CREATE TABLE i2 (id int GENERATED ALWAYS AS IDENTITY, x int DEFAULT nextval('i1_id_seq')); ALTER TABLE i1 ADD x int DEFAULT nextval('i2_id_seq'); CREATE TABLE kept (id int)")
+	m, err := Migrate(schemaOf(t, s, a), schemaOf(t, s, b), s.PlanTable, MigrationOptions{Dialect: "postgres"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`t1: its column "id" owns the sequence "held", and here something else has that name`, `t2: the default of its column "id" needs the sequence "held", which is not planned`,
+		`kept: its sequence "s_kept" would go, and table "uses", which stays as it is, takes numbers from it`, `of an identity column of table "i`} {
+		if !strings.Contains(m.Left.Error(), want) {
+			t.Errorf("%s\nis not in\n%s", want, m.Left)
+		}
+	}
+	for _, sts := range [][]Step{m.Up, m.Down} {
+		if err := s.Apply(context.Background(), statements(sts)); err != nil {
+			t.Fatalf("%v\n%s", err, m.Text(false))
+		}
+	}
+	if !strings.Contains(m.Text(false), `"fine" OWNED BY`) {
+		t.Error("the rest is not planned")
+	}
+}
+
 // What a table has for itself on MySQL and MariaDB; a new default collation changes the columns that follow it, and no other.
 func TestTableSettingsMySQL(t *testing.T) {
 	for _, e := range [][3]string{{"mysql", "MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:53306/"}, {"mariadb", "MANYDB_TEST_ROOT_URL_MARIADB", "mariadb://root:root@127.0.0.1:53307/"}} {

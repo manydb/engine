@@ -93,7 +93,6 @@ func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.S
 	fromT, tables, left := collations(from, to, tables, dialect)
 	fromT, toT, copied := copies(fromT, tables, dialect)
 	types := planEnums(from, to, dialect, true, false)
-	left = append(left, restDiff(types.others(from), types.others(to))...)
 	out, err := leaveOut(fromT, toT, dialect, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(fromT, to, plan, dialect, false, left)
 		d.types = types
@@ -102,6 +101,7 @@ func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.S
 		keep, drops = statements(k), statements(g)
 		return err
 	})
+	left = append(left, restDiff(types.others(from), types.others(to))...)
 	if out = append(append(out.withCopies(copied, keep), types.left...), left...); err == nil && len(out) > 0 {
 		if err = out; len(keep)+len(drops) == 0 {
 			err = out.Alone()
@@ -122,6 +122,10 @@ type enumPlan struct {
 	isMade            map[string]bool // by kind and name, as in SchemaObject
 	unmake            []Step          // what drops them again
 	change, back      []Step          // of sequences and domains that both have, and what turns them back
+
+	looseHere, looseThere map[string]string // sequences without an owner on each side: name -> options
+	names                 map[string]bool   // of everything but tables, their indexes and their sequences that from has
+	moved                 map[string]bool   // of the loose ones, those that the plan gives to a column or takes from one
 }
 
 type missing struct {
@@ -133,6 +137,12 @@ func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
 	p := &enumPlan{}
 	if dialect != "postgres" {
 		return p
+	}
+	p.looseHere, p.looseThere, p.names = looseSequences(from), looseSequences(to), map[string]bool{}
+	for _, o := range from.Objects {
+		if o.Table == "" && !strings.Contains(o.Name, "(") {
+			p.names[o.Name] = true
+		}
 	}
 	q := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 	list := func(vs []string) string {
@@ -216,7 +226,11 @@ func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
 	}
 	base := func(name string) string { name, _, _ = strings.Cut(name, "("); return name }
 	p.makeOthers(from, to)
+	owned, _ := sequencesOf(from.Tables)
 	for _, t := range to.Objects {
+		if _, here := owned.own[from.Name+"\x00"+t.Name]; here && t.Kind == "sequences" {
+			continue
+		}
 		what := map[string]string{"types and domains": "type", "sequences": "sequence", "functions and procedures": "function", "collations": "collation"}[t.Kind]
 		if what == "" || p.isMade[t.Kind+"\x00"+t.Name] || slices.ContainsFunc(from.Objects, func(o db.SchemaObject) bool { return o.Kind == t.Kind && base(o.Name) == base(t.Name) }) {
 			continue
@@ -245,6 +259,9 @@ func (p *enumPlan) makeOthers(from, to Schema) {
 		}
 		for _, c := range t.Columns {
 			taken[sequenceOf(c)] = true
+		}
+		for _, q := range t.Sequences {
+			taken[q.Name] = true
 		}
 	}
 	for _, e := range from.Enums {
@@ -398,9 +415,11 @@ func domainChange(name string, a, b db.Domain) (out []Step) {
 	return out
 }
 
-// others is s without the objects that the plan makes or changes.
+// others is s without the objects that the plan makes or changes, and the sequences that get or lose an owner.
 func (p *enumPlan) others(s Schema) Schema {
-	s.Objects = filter(s.Objects, func(o db.SchemaObject) bool { return !p.isMade[o.Kind+"\x00"+o.Name] })
+	s.Objects = filter(s.Objects, func(o db.SchemaObject) bool {
+		return !p.isMade[o.Kind+"\x00"+o.Name] && !(o.Kind == "sequences" && p.moved[o.Name])
+	})
 	return s
 }
 
@@ -437,7 +456,7 @@ func (p *enumPlan) needs(sts []db.Statement) error {
 // around puts the types before the tables that need them, and drops them after those are gone. A type that a table left out still
 // uses stays without a word: the table is named.
 func (p *enumPlan) around(d *differ, keep, drops []Step) (k, g []Step) {
-	first := slices.Concat(p.create, p.add, p.made, p.change)
+	first := slices.Concat(p.create, p.add, d.newSeqs, p.made, p.change)
 	for i, s := range p.add {
 		value, _, _ := strings.Cut(s.Text[strings.Index(s.Text, " ADD VALUE ")+len(" ADD VALUE "):], "' ")
 		value = strings.TrimSuffix(value, "'") + "'::"

@@ -235,6 +235,20 @@ type TableDef struct {
 	Keep map[string]bool `json:"-"`
 	// Settings: read for a schema diff only, see TableSettler. nil on one side: not compared.
 	Settings *TableSettings `json:"-"`
+	// Sequences: read for a schema diff only, see SequenceOwner.
+	Sequences []OwnSequence `json:"-"`
+}
+
+// OwnSequence is a sequence that belongs to a column of a table and goes with it, whether the column's default calls it or not. It is
+// in the table's schema. Options is all that follows the name in its CREATE SEQUENCE. Identity: the server makes it with the column.
+type OwnSequence struct {
+	Column, Name, Options string
+	Identity              bool
+}
+
+// SequenceOwner is implemented by sessions whose columns can own sequences.
+type SequenceOwner interface {
+	OwnSequences(ctx context.Context, ref ObjRef) ([]OwnSequence, error)
 }
 
 // Check is a CHECK constraint: Def is what follows its name, "CHECK (qty > 0) NOT VALID".
