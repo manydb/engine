@@ -208,6 +208,17 @@ func (m mixed) forColumn(typ, dialect string) any {
 	return string(m.b)
 }
 
+// inJSON is m as the import of a JSON file goes on with it: as it is for a column that takes bytes, else as the text the file has.
+func (m mixed) inJSON(typ, dialect string) any {
+	if dialect == "sqlite" || dialect == "clickhouse" || hasAny(typ, binaryTypes) {
+		return m
+	}
+	if m.was == export.MixedBinary {
+		return db.FormatValue(m.b)
+	}
+	return db.FormatValue(db.Unicode(string(m.b)))
+}
+
 func (c pqCol) value(v parquet.Value) any {
 	l := c.logical
 	switch c.kind {

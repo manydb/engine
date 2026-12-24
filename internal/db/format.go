@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // dayOnly is the zone of a time that is a calendar day.
@@ -63,6 +64,15 @@ func FormatValue(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+// Unicode is v for a place that holds nothing but Unicode text, as JSON does: a text that is not UTF-8 becomes its bytes, which
+// FormatValue writes as \x and hex digits. An encoder would put U+FFFD in the place of each wrong byte.
+func Unicode(v any) any {
+	if s, ok := v.(string); ok && !utf8.ValidString(s) {
+		return []byte(s)
+	}
+	return v
 }
 
 var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
