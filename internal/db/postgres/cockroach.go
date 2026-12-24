@@ -152,6 +152,9 @@ func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, body, post []
 		}
 		locks, j = append([]string{stmts[j-1].Text}, locks...), j-1
 	}
+	for j > i && strings.HasSuffix(stmts[j-1].Display, crdbAfterCommit) { // the steps of crdbAlter
+		post, j = append([]db.Statement{stmts[j-1]}, post...), j-1
+	}
 	return unlocks, locks, stmts[i:j], post
 }
 
@@ -159,10 +162,36 @@ func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, body, post []
 // creates triggers only in the declarative schema changer, which an explicit transaction never uses, and cannot
 // drop a table whose incoming foreign keys moved in the same transaction (the old copy, already emptied of
 // everything that pointed at it).
-const crdbAfterCommit = " -- runs after the commit (CockroachDB cannot do it inside the transaction)"
+const crdbAfterCommit = " /* runs after the commit (CockroachDB cannot do it inside the transaction) */"
 
-// crdbPost runs the after-commit statements; one that fails is reported with its text so it can be run by hand.
-func (s *session) crdbPost(ctx context.Context, post []db.Statement) error {
+// crdbPost runs the after-commit statements; one that fails is reported with its text so it can be run by hand, but for the
+// steps of crdbAlter, which are taken back. body is what was committed before.
+func (s *session) crdbPost(ctx context.Context, body, post []db.Statement) error {
+	if db.CanTakeBack(post) {
+		for i := range post {
+			err := s.applyBody(ctx, []db.Statement{{Text: post[i].Text}})
+			if err == nil {
+				continue
+			}
+			all, at := append(slices.Clone(body), post...), len(body)+i
+			if !answered(err) {
+				return db.Unconfirmed(db.TakeBack(all, at, err, nil))
+			}
+			back := post[i].Undo != "" // else it is a statement of a rebuild
+			err = db.TakeBack(all, at, err, func(undo string) error {
+				uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+				defer cancel()
+				err := s.crdbExec(uctx, undo)
+				back = back && err == nil
+				return err
+			})
+			if back && len(body) > 0 {
+				err = fmt.Errorf("%w\nThe indexes and foreign keys are as they were.", err)
+			}
+			return err
+		}
+		return nil
+	}
 	for _, st := range post {
 		if err := s.crdbExec(ctx, st.Text); err != nil {
 			return fmt.Errorf("the change was committed, but this statement failed (run it again once the cause is fixed): %w\n%s", err, st.Text)
@@ -228,9 +257,9 @@ func (s *session) crdbApply(ctx context.Context, stmts []db.Statement) (bool, er
 			was = append(was, i)
 		}
 	}
-	lctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // a cancelled request must not leave tables unlocked
-	defer cancel()
 	relock := func(stmts []string) error {
+		lctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // a cancelled request must not leave tables unlocked
+		defer cancel()
 		var first error
 		for _, i := range was {
 			if err := s.crdbExec(lctx, stmts[i]); err != nil && first == nil {
@@ -254,8 +283,10 @@ func (s *session) crdbApply(ctx context.Context, stmts []db.Statement) (bool, er
 		relock(before) // rolled back: the tables still have their old names
 		return true, err
 	}
-	perr := s.crdbPost(ctx, post)
-	if err := relock(locks); err != nil {
+	perr := s.crdbPost(ctx, body, post)
+	if err := relock(locks); err != nil && perr != nil {
+		return true, fmt.Errorf("%w\nA table could not be locked again: %v", perr, err)
+	} else if err != nil {
 		return true, fmt.Errorf("the change was committed, but a table could not be locked again: %w", err)
 	}
 	return true, perr
@@ -297,14 +328,11 @@ func crdbNeedsRebuild(o, n *db.TableDef) bool {
 }
 
 func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
-	var body []db.Statement
-	var err error
+	var rebuild func(o, n *db.TableDef) ([]db.Statement, error)
 	if crdbNeedsRebuild(o, n) {
-		body, err = s.crdbRebuild(o, n)
-	} else {
-		body, err = planAlter(o, n, cons, pk)
-		body = crdbReplace(body)
+		rebuild = s.crdbRebuild
 	}
+	body, err := crdbAlter(o, n, cons, pk, rebuild)
 	if err != nil || len(body) == 0 {
 		return body, err
 	}
@@ -314,13 +342,16 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 	}
 	pre, post := []db.Statement{crdbLock(o.Schema, o.Name, false)}, []db.Statement{crdbLock(n.Schema, n.Name, true)}
 	touched := crdbTouched(body, qname(o.Schema, o.Name)) // tables whose foreign keys the rebuild re-creates
-	for _, t := range crdbReferenced(body) {
+	for _, t := range crdbReferenced(append(slices.Clone(body), after...)) {
 		if t != qname(o.Schema, o.Name) && t != qname(n.Schema, n.Name) && !slices.Contains(touched, t) {
 			touched = append(touched, t)
 		}
 	}
 	for _, t := range touched {
 		pre, post = append(pre, stmt("ALTER TABLE "+t+" SET (schema_locked = false)")), append(post, stmt("ALTER TABLE "+t+" SET (schema_locked = true)"))
+	}
+	if db.CanTakeBack(after) { // in the order crdbApply runs them, which a script needs as well
+		return slices.Concat(pre, body, after, post), nil
 	}
 	return append(append(append(pre, body...), post...), after...), nil
 }

@@ -48,6 +48,10 @@ func TestCrdbSplitLock(t *testing.T) {
 	if !slices.Equal(un, []string{`"public"."t"`, "c"}) || len(lk) != 2 || lk[0] != in[4].Text || len(body) != 2 || len(post) != 1 {
 		t.Errorf("%v %v %v %v", un, lk, body, post)
 	}
+	step := db.Statement{Text: "x", Display: "x" + crdbAfterCommit, Undo: "y"}
+	if un, lk, body, post := crdbSplitLock([]db.Statement{crdbLock("s", "t", false), step, step, crdbLock("s", "t", true)}); len(un) != 1 || len(lk) != 1 || len(body) != 0 || len(post) != 2 {
+		t.Errorf("steps before the lock: %q %q %v %v", un, lk, body, post)
+	}
 	if un, lk, body, _ := crdbSplitLock(in[2:4]); un != nil || lk != nil || len(body) != 2 {
 		t.Error("a batch without locks is left alone")
 	}
