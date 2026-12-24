@@ -174,6 +174,24 @@ type TableDef struct {
 	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
 	// TableSourcer). The other fields say the same, less exactly.
 	Source []string `json:"-"`
+	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
+	Partition Partition `json:"-"`
+}
+
+// Partition says how the engine spreads the rows of a table; the zero value is an ordinary one.
+type Partition struct {
+	By string // what follows PARTITION BY: with the partitions on MySQL, without them on PostgreSQL, where each is a table
+	// PostgreSQL: the table is a partition of Parent, for the rows of Bound (FOR VALUES ... or DEFAULT). Its columns are Parent's, but
+	// for defaults and NOT NULL.
+	ParentSchema, Parent, Bound string
+	Foreign                     bool     // the partition is a foreign table
+	Indexes, ForeignKeys        []string // names of those that are part of Parent's (a foreign key also: of a key into a partitioned table)
+	Outside                     int      // how many partitions it has in other schemas
+}
+
+// TablePartitioner is implemented by sessions whose tables can be partitioned.
+type TablePartitioner interface {
+	TablePartition(ctx context.Context, ref ObjRef) (Partition, error)
 }
 
 // TableSourcer is implemented by sessions that may keep the text of a table's definition; nil = the engine does not.
