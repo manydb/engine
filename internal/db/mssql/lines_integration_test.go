@@ -22,7 +22,7 @@ func TestIntegrationStatementsWithoutSemicolons(t *testing.T) {
 			{"SELECT 1 AS a\nSELECT 2 AS b", " [[1]] [[2]]"},
 			{"UPDATE books SET price = price\nSELECT COUNT(*) FROM books", "3 rows affected [[3]]"},
 			{"CREATE TABLE #t (a int)\nINSERT INTO #t VALUES (1), (2)\nSELECT a FROM #t ORDER BY a\nDROP TABLE #t", "2 rows affected [[1] [2]]"},
-			{"DECLARE c CURSOR FOR SELECT id FROM books ORDER BY id\nOPEN c\nFETCH NEXT FROM c\nCLOSE c\nDEALLOCATE c", " [[1]]"},
+			{"DECLARE c CURSOR FOR SELECT id FROM books ORDER BY id\nOPEN c\nFETCH NEXT FROM c\nCLOSE c\nDEALLOCATE c", " [[1 1]]"}, // the second is the server's ROWSTAT
 			{"UPDATE books SET price = price", "3 rows affected"},
 			{"INSERT INTO nokey SELECT 'n', 1 WHERE 1 = 0", "0 rows affected"},
 			{"PRINT 'a'\nIF 1 = 0 SELECT 1", "0 rows affected\na"},
