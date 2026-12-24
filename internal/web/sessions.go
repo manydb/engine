@@ -56,6 +56,7 @@ type session struct {
 	id    string
 	conn  config.Connection
 	named atomic.Pointer[string] // the connection's name since it was renamed, else nil (see name)
+	left  atomic.Pointer[string] // "deleted" or "edited": the connection is not what the session was opened with any more (followConns)
 	o     *ui.Opened
 	level safemode.Level
 	srv   *Server

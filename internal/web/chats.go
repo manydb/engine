@@ -31,8 +31,9 @@ func (s *Server) chatList(ss *session, r *http.Request) (any, error) {
 }
 
 func (s *Server) chatNew(ss *session, r *http.Request) (any, error) {
-	ch := s.chats().New(ss.name())
-	if err := s.chats().Save(ss.name(), ch); err != nil {
+	name := ss.storesAs()
+	ch := s.chats().New(name)
+	if err := s.chats().Save(name, ch); err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -90,7 +91,7 @@ func (s *Server) chatPut(ss *session, r *http.Request) (any, error) {
 			return nil, bad("a chat holds at most %d MB of text", maxChatBytes>>20)
 		}
 	}
-	if err := s.chats().Save(ss.name(), &ch); err != nil {
+	if err := s.chats().Save(ss.storesAs(), &ch); err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -101,5 +102,5 @@ func (s *Server) chatDelete(ss *session, r *http.Request) (any, error) {
 	if !chatIDRe.MatchString(id) {
 		return nil, bad("bad chat id")
 	}
-	return nil, s.chats().Delete(ss.name(), id)
+	return nil, s.chats().Delete(ss.storesAs(), id)
 }
