@@ -820,23 +820,18 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		if req.ParamFormat != "" {
 			pf = db.ParamFormat(req.ParamFormat)
 		}
-		names := paramNames(stmts, pf, caps.Lexer())
-		var missing bool
+		groups := db.RunParams(stmts, pf, caps.Lexer())
+		names := db.ParamNames(groups)
 		for _, n := range names {
 			if _, ok := req.Vars[n]; !ok { // a nil map (no "vars") and {} both land here
-				missing = true
+				return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: paramsJSON(groups)}
 			}
 		}
-		if missing {
-			return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: map[string]any{"params": names}}
+		if pf == "question" && len(req.Vars) > len(names) { // every name has a value, so one is left over
+			return nil, 0, nil, run, bad("%d values were given for %d positional parameters, so nothing ran", len(req.Vars), len(names))
 		}
-		lexer := caps.BindLexer(stmts)
-		for i := range stmts {
-			text, err := db.Bind(stmts[i].Text, pf, req.Vars, lexer)
-			if err != nil {
-				return nil, 0, nil, run, bad("%v", err)
-			}
-			stmts[i].Text = text
+		if stmts, err = db.BindRun(stmts, pf, req.Vars, caps.BindLexer(stmts)); err != nil {
+			return nil, 0, nil, run, bad("%v", err)
 		}
 	}
 	gated := make([]db.Statement, len(stmts))

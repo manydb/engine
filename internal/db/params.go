@@ -13,17 +13,18 @@ type ParamFormat string
 
 // scanParams calls fn for every parameter occurrence outside strings, quoted names and comments. What is one is said by
 // the rules that Split and the read-only check use: a parameter found inside a string would have its value read as code.
-func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
+// A positional one gets its number, counted on from the first of them in front of sql.
+func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p param)) {
 	dialect, lex := cutLexer(dialect)
 	if dialect == "redis" {
-		redisParams(sql, f, func(a redisArg) {
+		redisParams(sql, f, first, func(a redisArg) {
 			for _, p := range a.params {
 				fn(p)
 			}
 		})
 		return
 	}
-	i, n, q := 0, len(sql), 0
+	i, n, q := 0, len(sql), first
 	if dialect == "elasticsearch" {
 		if IsESRequest(sql) { // {"a":true} is JSON, not a parameter
 			return
@@ -200,9 +201,13 @@ func alpha(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 
 // Params returns the distinct parameter names in order of appearance ("1", "2", ... for question).
 func Params(sql string, f ParamFormat, dialect string) []string {
+	return paramsFrom(sql, f, dialect, 0)
+}
+
+func paramsFrom(sql string, f ParamFormat, dialect string, first int) []string {
 	var out []string
 	seen := map[string]bool{}
-	scanParams(sql, f, dialect, func(p param) {
+	scanParams(sql, f, dialect, first, func(p param) {
 		if !seen[p.name] {
 			seen[p.name] = true
 			out = append(out, p.name)
@@ -223,12 +228,16 @@ func bareNumber(v string) bool {
 // stands in a place that can take no value, Bind says so and the statement must not run. A parameter with no entry in
 // vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (string, error) {
+	return bindFrom(sql, f, vals, dialect, 0)
+}
+
+func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int) (string, error) {
 	if dialect == "mariadb" {
 		dialect = "mysql"
 	}
 	base, _ := cutLexer(dialect)
 	var ps []param
-	scanParams(sql, f, dialect, func(p param) {
+	scanParams(sql, f, dialect, first, func(p param) {
 		if _, ok := vals[p.name]; ok {
 			ps = append(ps, p)
 		}
@@ -237,7 +246,7 @@ func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (st
 		return sql, nil
 	}
 	if base == "redis" {
-		return bindRedis(sql, f, vals)
+		return bindRedis(sql, f, vals, first)
 	}
 	lits := make([]string, len(ps))
 	switch {

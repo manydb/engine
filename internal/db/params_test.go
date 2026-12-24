@@ -2,6 +2,7 @@ package db
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -84,4 +85,46 @@ func mustBind(sql string, f ParamFormat, vals map[string]string, dialect string)
 		return "error: " + err.Error()
 	}
 	return out
+}
+
+// Positional parameters are counted through the statements of a run, names are shared.
+func TestRunParams(t *testing.T) {
+	stmts := func(d, text string) []Stmt { return Split(d, text) }
+	for _, c := range []struct {
+		dialect, text string
+		f             ParamFormat
+		groups        string
+		vals          map[string]string
+		want          string
+	}{
+		{"postgres", "-- one\ninsert into t values (1, ?);\nselect '?';\ninsert into t\n values (?, ?)", "question", "insert into t values (1, ?): 1|insert into t values (?, ?): 2 3", map[string]string{"1": "a", "2": "b", "3": "c"}, "insert into t values (1, 'a')|select '?'|insert into t\n values ('b', 'c')"},
+		{"postgres", "select ?, ?", "question", ": 1 2", map[string]string{"1": "a", "2": "b"}, "select 'a', 'b'"},
+		{"postgres", "select :a, :b; select :b, :c", "colon", ": a b c", map[string]string{"a": "x", "b": "y", "c": "z"}, "select 'x', 'y'|select 'y', 'z'"},
+		{"redis", "SET a ?\nSET b ?", "question", "SET a ?: 1|SET b ?: 2", map[string]string{"1": "x", "2": "y"}, `SET a x|SET b y`},
+		{"mongo", "db.a.find({x: ?}); db.b.find({x: ?})", "question", "db.a.find({x: ?}): 1|db.b.find({x: ?}): 2", map[string]string{"1": "x", "2": "y"}, `db.a.find({x: "x"})|db.b.find({x: "y"})`},
+		{"postgres", "select 1; select 2", "question", "", nil, "select 1|select 2"},
+	} {
+		var groups, bound []string
+		in := stmts(c.dialect, c.text)
+		for _, g := range RunParams(in, c.f, c.dialect) {
+			groups = append(groups, g.Statement+": "+strings.Join(g.Names, " "))
+		}
+		if got := strings.Join(groups, "|"); got != c.groups {
+			t.Errorf("%s: groups %q, want %q", c.text, got, c.groups)
+		}
+		out, err := BindRun(in, c.f, c.vals, c.dialect)
+		if err != nil {
+			t.Errorf("%s: %v", c.text, err)
+		}
+		for _, s := range out {
+			bound = append(bound, strings.TrimSpace(strings.TrimPrefix(s.Text, "-- one\n")))
+		}
+		if got := strings.Join(bound, "|"); got != c.want {
+			t.Errorf("%s: bound %q, want %q", c.text, got, c.want)
+		}
+	}
+	// the message names the parameter as the dialog does
+	if _, err := BindRun(Split("redis", "GET ?\n? a"), "question", map[string]string{"1": "a", "2": "b"}, "redis"); err == nil || !strings.Contains(err.Error(), "parameter 2") {
+		t.Errorf("err = %v", err)
+	}
 }

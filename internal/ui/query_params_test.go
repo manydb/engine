@@ -157,3 +157,35 @@ func TestVariablesRunsWhatItAsksFor(t *testing.T) {
 		}
 	}
 }
+
+// Every ? of a run has its own field, under the statement it is in, and its own value.
+func TestPositionalVariablesOfSeveralStatements(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) {
+		c.Editor.QueryParams, c.Editor.ParamFormat = true, "question"
+	})
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	q.ed.SetText("insert into t values (21, ?);\ninsert into t values (22, ?)")
+	h.run("run_all")
+	h.want("insert into t values (21, ?)")
+	h.typeText("first")
+	h.press("tab")
+	h.typeText("second")
+	h.press("enter")
+	for len(h.a.overlays) > 0 { // safe mode's question
+		h.press("y")
+	}
+	if got := strings.Join(h.fake.execs, "|"); got != "insert into t values (21, 'first')|insert into t values (22, 'second')" {
+		t.Fatalf("ran %q", got)
+	}
+	if v := h.a.ws().vars; len(v) != 2 {
+		t.Fatalf("remembered %q", v)
+	}
+	q.ed.cur = pos{1, 0}
+	h.run("run_current") // alone it starts at 1 again
+	f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+	if v := f.values(); len(v) != 2 || v["1"] != "first" {
+		t.Fatalf("fields %q", v)
+	}
+}

@@ -35,19 +35,22 @@ func (s *Server) format(r *http.Request) (any, error) {
 	return nil, bad("mode must be beautify or uglify")
 }
 
-// paramNames lists the distinct parameter names across statements, in order of appearance.
-func paramNames(stmts []db.Stmt, pf db.ParamFormat, dialect string) []string {
-	seen := map[string]bool{}
-	names := []string{}
-	for _, st := range stmts {
-		for _, n := range db.Params(st.Text, pf, dialect) {
-			if !seen[n] {
-				seen[n] = true
-				names = append(names, n)
-			}
-		}
+// paramsJSON is what a page needs to ask for the parameters of statements that run together: every name, and which
+// statement it belongs to when that matters (positional ones of several statements).
+func paramsJSON(groups []db.ParamsOf) map[string]any {
+	type group struct {
+		Statement string   `json:"statement"`
+		Params    []string `json:"params"`
 	}
-	return names
+	out := map[string]any{"params": db.ParamNames(groups)}
+	if len(groups) > 0 && groups[0].Statement != "" {
+		by := make([]group, len(groups))
+		for i, g := range groups {
+			by[i] = group{g.Statement, g.Names}
+		}
+		out["byStatement"] = by
+	}
+	return out
 }
 
 func (s *Server) params(r *http.Request) (any, error) {
@@ -70,15 +73,15 @@ func (s *Server) params(r *http.Request) (any, error) {
 	if req.ParamFormat != "" {
 		pf = db.ParamFormat(req.ParamFormat)
 	}
-	stmts := []db.Stmt{{Text: req.Text}}
+	stmts := db.Split(req.Dialect, req.Text)
 	if req.Current {
-		st, ok := db.StatementAt(db.Split(req.Dialect, req.Text), req.Offset)
+		st, ok := db.StatementAt(stmts, req.Offset)
 		if !ok {
 			return nil, bad("no statement at the cursor")
 		}
 		stmts = []db.Stmt{st}
 	}
-	return map[string]any{"params": paramNames(stmts, pf, req.Dialect)}, nil
+	return paramsJSON(db.RunParams(stmts, pf, req.Dialect)), nil
 }
 
 // chart draws a result the browser already holds: cells arrive as the strings the grid shows.
