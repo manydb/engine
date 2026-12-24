@@ -126,6 +126,9 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		return d
 	}
 	d.padded, d.binary, d.loose, d.flag = map[string]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	if d.Name == "oracle" {
+		d.oracle = map[string]string{}
+	}
 	for _, c := range cols {
 		d.binary[c.Name] = binaryType.MatchString(c.Type)
 		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
@@ -136,6 +139,7 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		if d.Name != "oracle" {
 			continue
 		}
+		d.oracle[c.Name] = strings.ToUpper(c.Type)
 		switch typ, _, _ := strings.Cut(strings.ToUpper(c.Type), "("); strings.TrimSpace(typ) {
 		case "CHAR":
 			d.padded[c.Name] = "CHAR(2000)" // the longest there is
@@ -440,6 +444,10 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			}
 			f := f
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
+			case bare && ComparesValues(f.Op) && oracleCompared[d.oracle[name]] && (d.oracle[name] != "JSON" || equalityOp(f.Op)):
+				return oracleCondition(d, col, d.oracle[name], f, next)
+			case bare && strings.HasPrefix(d.oracle[name], "TIMESTAMP"):
+				next = asStamp(next)
 			case bare && ComparesValues(f.Op) && d.json[name] != "":
 				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
