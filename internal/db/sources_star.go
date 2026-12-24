@@ -517,7 +517,11 @@ func (t *tracer) columnList(toks []sqlTok, open, end int, from bool) {
 	if start < 0 {
 		return
 	}
-	if start > 0 && toks[start-1].ident() && !toks[start-1].is("from", "join", "lateral", "using", "apply") { // a function: what it is given
+	if start > 0 && toks[start-1].is("pivot", "unpivot") { // Snowflake: the columns of the table that are left come first
+		for i := range out {
+			out[i] = append(out[i], UnknownSource)
+		}
+	} else if start > 0 && toks[start-1].ident() && !toks[start-1].is("from", "join", "lateral", "using", "apply") { // a function: what it is given
 		for i := range out {
 			out[i] = append(out[i], t.from(toks[start+1:k])...)
 		}
