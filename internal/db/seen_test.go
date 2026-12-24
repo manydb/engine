@@ -99,7 +99,7 @@ func TestExactConditions(t *testing.T) {
 		{MySQL, "decimal(20,4) unsigned", "1.0000", "`c` = CAST('1.0000' AS DECIMAL(20,4))", ""},
 		{MySQL, "json", "[1]", "`c` = CAST('[1]' AS JSON)", ""},
 		{MySQL, "point", "\\x00", "", "c"},
-		{mssql, "varchar(20)", "Bob", "CAST([c] AS NVARCHAR(MAX)) + N'.' COLLATE Latin1_General_100_BIN2 = 'Bob' + N'.'", ""},
+		{mssql, "varchar(20)", "Bob", "CAST([c] AS NVARCHAR(MAX)) + N'.' COLLATE Latin1_General_100_BIN2 = CAST('Bob' AS NVARCHAR(MAX)) + N'.'", ""},
 		{mssql, "decimal(20,4)", "1.0000", "[c] = CAST('1.0000' AS decimal(20,4))", ""},
 		{mssql, "money", "1.5000", "[c] = CAST('1.5000' AS money)", ""},
 		{mssql, "int", int64(1), "[c] = 1", ""},
