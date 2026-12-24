@@ -431,7 +431,7 @@ func TestIndexSQLKeyParts(t *testing.T) {
 }
 
 func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
-	err := ddlFailure("MySQL", 2, 4, "ALTER TABLE t ADD c int", errors.New("boom"))
+	err := ddlFailure("MySQL", 3, 2, 4, "ALTER TABLE t ADD c int", errors.New("boom"))
 	for _, want := range []string{"statement 3 (ALTER TABLE t ADD c int)", "boom", "2 of 4 statements were already applied", "MySQL cannot roll back DDL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing %q", err, want)
@@ -443,10 +443,10 @@ func TestDDLFailureOfTheFirstStatement(t *testing.T) {
 	refused := &gomysql.MySQLError{Number: 1146, Message: "no table"}
 	for text, partial := range map[string]bool{"ALTER TABLE t ADD c int": false, "DROP TABLE t": false, "DROP TABLE t, u": true, "DROP DATABASE d": true} {
 		stmts := []db.Statement{{Text: text}, {Text: "ALTER TABLE t ADD d int"}}
-		if got := db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 0, 2, text, refused)); got != partial {
+		if got := db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 1, 0, 2, text, refused)); got != partial {
 			t.Errorf("%s: %v", text, got)
 		}
-		if !db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 1, 2, stmts[1].Text, refused)) {
+		if !db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 2, 1, 2, stmts[1].Text, refused)) {
 			t.Error("the first statement stays")
 		}
 	}
@@ -461,7 +461,7 @@ func TestDDLFailureWithoutAnAnswer(t *testing.T) {
 		unknown bool
 	}{{&gomysql.MySQLError{Number: 1146, Message: "no table"}, false}, {gomysql.ErrInvalidConn, true}, {context.DeadlineExceeded, true}, {&gomysql.MySQLError{Number: 1053, Message: "shutdown"}, true}} {
 		for _, i := range []int{0, 1} {
-			err := ddlFailure("MySQL", i, 2, "ALTER TABLE t ADD c int", c.err)
+			err := ddlFailure("MySQL", i+1, i, 2, "ALTER TABLE t ADD c int", c.err)
 			if db.OutcomeUnknown(err) != c.unknown || strings.Contains(err.Error(), "nothing was changed") != (i == 0 && !c.unknown) || !errors.Is(err, c.err) {
 				t.Errorf("statement %d: %v", i+1, err)
 			}

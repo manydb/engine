@@ -1257,24 +1257,27 @@ func crdbIndex(ix db.Index) db.Index {
 	return ix
 }
 
-// crdbShared says which sequences the defaults of a table call although no column of it owns them, and which other tables draw from
-// each: a truncate leaves those alone.
-func (s *session) crdbShared(ctx context.Context, rel string, own []ownedSeq) ([]string, error) {
+// crdbShared says which sequences the defaults of the tables rels call although no column of them owns those, and which other tables
+// draw from each: a truncate leaves those alone.
+func (s *session) crdbShared(ctx context.Context, rels []string, own []ownedSeq) ([]string, error) {
 	type call struct{ table, expr string }
-	var here, there []call
-	if err := s.query(ctx, `SELECT d.adrelid::regclass::text, pg_get_expr(d.adbin, d.adrelid), d.adrelid = $1::regclass FROM pg_attrdef d
-		WHERE pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' ORDER BY 1, d.adnum`, []any{rel}, func(r pgx.Rows) error {
+	var here, all []call
+	if err := s.query(ctx, `SELECT d.adrelid::regclass::text, pg_get_expr(d.adbin, d.adrelid), d.adrelid IN (SELECT r::regclass FROM unnest($1::text[]) AS u (r)) FROM pg_attrdef d
+		WHERE pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' ORDER BY 1, d.adnum`, []any{rels}, func(r pgx.Rows) error {
 		var c call
 		var mine bool
 		err := r.Scan(&c.table, &c.expr, &mine)
 		if mine {
 			here = append(here, c)
-		} else {
-			there = append(there, c)
 		}
+		all = append(all, c)
 		return err
 	}); err != nil {
-		return nil, fmt.Errorf("sequences that %s shares: %w", rel, err)
+		return nil, fmt.Errorf("sequences that %s shares: %w", strings.Join(rels, ", "), err)
+	}
+	of := "this table"
+	if len(rels) > 1 {
+		of = "these tables"
 	}
 	var out, seen []string
 	for _, c := range here {
@@ -1288,14 +1291,14 @@ func (s *session) crdbShared(ctx context.Context, rel string, own []ownedSeq) ([
 			}
 			seen = append(seen, name)
 			var with []string
-			for _, o := range there {
-				if strings.Contains(o.expr, m[0]) && !slices.Contains(with, o.table) {
+			for _, o := range all {
+				if o.table != c.table && strings.Contains(o.expr, m[0]) && !slices.Contains(with, o.table) {
 					with = append(with, o.table)
 				}
 			}
 			switch n := len(with); {
 			case n == 0:
-				out = append(out, "sequence "+name+" belongs to no column of this table: not restarted")
+				out = append(out, "sequence "+name+" belongs to no column of "+of+": not restarted")
 			case n == 1:
 				out = append(out, "sequence "+name+" is shared with table "+with[0]+": not restarted")
 			case n > 3:
@@ -1309,39 +1312,108 @@ func (s *session) crdbShared(ctx context.Context, rel string, own []ownedSeq) ([
 	return out, nil
 }
 
-// crdbTruncate: CockroachDB's TRUNCATE has no RESTART IDENTITY, so the sequences that belong to the table, and only those as on
-// PostgreSQL, are restarted in the same transaction.
+// crdbReferring lists the tables that TRUNCATE ... CASCADE of rel empties besides it: those with a foreign key to it, those with one
+// to these, and so on.
+func (s *session) crdbReferring(ctx context.Context, rel string) ([]db.ObjRef, error) {
+	var out []db.ObjRef
+	if err := s.query(ctx, `WITH RECURSIVE t (oid) AS (SELECT $1::regclass::oid UNION SELECT k.conrelid FROM pg_constraint k JOIN t ON k.confrelid = t.oid WHERE k.contype = 'f')
+		SELECT n.nspname::text, c.relname::text FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE t.oid <> $1::regclass::oid ORDER BY 1, 2`, []any{rel}, func(r pgx.Rows) error {
+		o := db.ObjRef{Kind: db.KindTable}
+		err := r.Scan(&o.Schema, &o.Name)
+		out = append(out, o)
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("tables that refer to %s: %w", rel, err)
+	}
+	return out, nil
+}
+
+// withRows names each table with how many rows it has, for a preview: counted, as the statistics can be old, unless they say that it
+// is large. A count that fails or takes long does not stop the plan.
+func (s *session) withRows(refs []db.ObjRef) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var out []string
+	for _, ref := range refs {
+		text := "rows not counted"
+		n, err := s.Count(ctx, db.RowQuery{ObjRef: ref}, true)
+		if err == nil && !n.Exact && n.N <= 100_000 {
+			n, err = s.Count(ctx, db.RowQuery{ObjRef: ref}, false)
+		}
+		if err == nil {
+			if text = fmt.Sprintf("%d rows", n.N); n.N == 1 {
+				text = "1 row"
+			}
+			if !n.Exact {
+				text = "about " + text
+			}
+		}
+		out = append(out, qname(ref.Schema, ref.Name)+" ("+text+")")
+	}
+	return out
+}
+
+// crdbTruncate: CockroachDB's TRUNCATE has no RESTART IDENTITY, so the sequences that belong to the tables it empties, and only
+// those as on PostgreSQL, are restarted in the same transaction.
 func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string) ([]db.Statement, error) {
 	t := "TRUNCATE TABLE " + qn
-	if opt(opts, "cascade") {
-		t += " CASCADE"
-	}
-	if !opt(opts, "restart_identity") {
+	cascade, restart := opt(opts, "cascade"), opt(opts, "restart_identity")
+	if !cascade && !restart {
 		return []db.Statement{stmt(t)}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	rel := qname(ref.Schema, ref.Name)
-	own, err := s.ownedSeqs(ctx, rel)
-	if err != nil {
-		return nil, err
+	refs := []db.ObjRef{ref}
+	var remarks, also []string
+	if cascade {
+		t += " CASCADE"
 	}
-	shared, err := s.crdbShared(ctx, rel, own)
-	if err != nil {
-		return nil, err
+	if cascade && s.p() != nil { // no connection: a unit test
+		more, err := s.crdbReferring(ctx, qname(ref.Schema, ref.Name))
+		if err != nil {
+			return nil, err
+		}
+		if len(more) > 0 {
+			refs, also = append(refs, more...), s.withRows(more)
+			remarks = append(remarks, "also empties "+strings.Join(also, ", "))
+		}
 	}
-	if len(shared) > 0 {
-		t += db.Remark(strings.Join(shared, "; "))
+	var own []ownedSeq
+	if restart {
+		var rels []string
+		for _, r := range refs {
+			rels = append(rels, qname(r.Schema, r.Name))
+			seqs, err := s.ownedSeqs(ctx, rels[len(rels)-1])
+			if err != nil {
+				return nil, err
+			}
+			own = append(own, seqs...)
+		}
+		shared, err := s.crdbShared(ctx, rels, own)
+		if err != nil {
+			return nil, err
+		}
+		remarks = append(remarks, shared...)
 	}
-	out := []db.Statement{stmt(t)}
+	if len(remarks) > 0 {
+		t += db.Remark(strings.Join(remarks, "; "))
+	}
+	st := stmt(t)
+	st.Empties = also
+	out := []db.Statement{st}
 	for _, q := range own {
 		out = append(out, stmt("ALTER SEQUENCE "+q.name+" RESTART"))
 	}
 	if len(own) == 0 {
 		return out, nil
 	}
-	// TRUNCATE is a schema change: inside the batch's transaction it needs the table unlocked (see crdbApply)
-	return append(append([]db.Statement{crdbLock(ref.Schema, ref.Name, false)}, out...), crdbLock(ref.Schema, ref.Name, true)), nil
+	// TRUNCATE is a schema change: inside the batch's transaction it needs each table that it empties unlocked (see crdbApply)
+	var unlocks, locks []db.Statement
+	for _, r := range refs {
+		unlocks, locks = append(unlocks, crdbLock(r.Schema, r.Name, false)), append(locks, crdbLock(r.Schema, r.Name, true))
+	}
+	return slices.Concat(unlocks, out, locks), nil
 }
 
 // crdbCreateDatabase: CockroachDB stores everything as UTF-8 and takes no TEMPLATE; ENCODING and the collation
