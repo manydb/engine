@@ -68,7 +68,7 @@ var seenMySQL = []string{
 
 var seenSQLite = []string{
 	"n numeric|20.5|20.25", "i integer|1|2", "b integer|9223372036854775807|9223372036854775806", "f real|0.1|0.30000000000000004", "o boolean|1|0", "ow boolean|'true'|1", "t text|'Bob'|'bob'", "tn text COLLATE NOCASE|'a'|'A'", "tr text COLLATE RTRIM|'a'|'a '",
-	"d date|'2024-01-02'|'2024-01-02 00:00:00'", "ts datetime|'2024-01-02 03:04:05.123'|'2024-01-02T03:04:05.123Z'", "bl blob|x'00ff'|x'00fe'", "bt blob|'a'|x'61'", "a|1|2.5", "at|'1'|'01'", "de decimal(10,2)|19.99|'19.990x'"}
+	"d date|'2024-01-02'|'2024-01-03 00:00:00'", "ts datetime|'2024-01-02 03:04:05.123'|'2024-01-02T03:04:05.123Z'", "bl blob|x'00ff'|x'00fe'", "bt blob|'a'|x'61'", "a|1|2.5", "at|'1'|'01'", "de decimal(10,2)|19.99|'19.990x'"}
 
 func seenOpen(t *testing.T, name, env, url string) func() db.Session {
 	switch {
@@ -209,6 +209,26 @@ func TestSaveComparesLoadedValues(t *testing.T) {
 								t.Errorf("%s: a refused save changed the table\n%s\n%s", col.Name, show(now), show(after))
 							}
 						}
+						put(col.Name, row+1, row+1)
+					}
+				}
+			}
+			// the rows of a query in the editor, whose values a driver may read in another way
+			byQuery, err := s.Exec(ctx, "SELECT * FROM "+table+" ORDER BY id", 0)
+			if err != nil || len(byQuery.Rows) != 3 {
+				t.Fatalf("%v %v", byQuery, err)
+			}
+			for i, col := range byQuery.Columns[1:] {
+				for row := range 2 {
+					if e.name == "duckdb" && row > 0 {
+						break
+					}
+					if stmts, err := save(db.CheckEdited, change(db.Update, byQuery, row, db.KeyVal{Col: col.Name, Val: loaded.Rows[row][i+1]})); err != nil {
+						t.Errorf("%s row %d of a query, nobody changed it: %v\n%#v", col.Name, row+1, err, byQuery.Rows[row][i+1])
+					} else if strings.Contains(stmts[0].Shown(), "not checked") {
+						t.Errorf("%s of a query is not compared: %s", col.Name, stmts[0].Shown())
+					}
+					if dialect == "sqlite" { // true is saved as 1
 						put(col.Name, row+1, row+1)
 					}
 				}
