@@ -47,11 +47,17 @@ func withPosition(err error, sent, stmt string) error {
 }
 
 // withHint adds the server's hint on a line of its own. Its DETAIL is left out on purpose: it quotes values of the row, and
-// a masked column must not show in an error.
+// a masked column must not show in an error. Only what stands in the way of a DROP (2BP01) is told: the names of objects.
 func withHint(err error) error {
 	var pe *pgconn.PgError
-	if errors.As(err, &pe) && pe.Hint != "" {
-		return fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
+	if !errors.As(err, &pe) {
+		return err
+	}
+	if pe.Detail != "" && pe.Code == "2BP01" {
+		err = fmt.Errorf("%w\nDETAIL: %s", err, pe.Detail)
+	}
+	if pe.Hint != "" {
+		err = fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
 	}
 	return err
 }
