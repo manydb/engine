@@ -60,7 +60,7 @@ func threeConns(t *testing.T) *harness {
 func (h *harness) selectConn(name string) {
 	h.t.Helper()
 	w := h.a.welcome
-	if w.sel = slices.IndexFunc(w.rows(), func(r connRow) bool { return r.conn.Name == name }); w.sel < 0 {
+	if w.selectConn(name); w.on != name {
 		h.t.Fatal("no " + name)
 	}
 }
