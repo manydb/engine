@@ -861,7 +861,12 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	var first func() error
 	if idx >= 0 {
 		old := next[idx]
-		first = func() error { return config.LeavesKeychain(old, c) }
+		first = func() error {
+			if config.Gone(w.a.d.ConnPath, old.Name) { // the form would make it again, with its password
+				return errGone(old.Name)
+			}
+			return config.LeavesKeychain(old, c)
+		}
 		next[idx] = c
 	} else {
 		next = append(next, c)
