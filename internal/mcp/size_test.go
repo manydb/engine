@@ -21,7 +21,7 @@ func sized(t *testing.T, res *db.Result) (out struct {
 	Notice    string
 }, size int) {
 	t.Helper()
-	b, err := json.Marshal(answer(res, ""))
+	b, err := json.Marshal(answer(res, "", "postgres"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,13 +74,13 @@ func TestAnswersHaveALimitedSize(t *testing.T) {
 
 	// what fits is as it was
 	small := [][]any{{int64(1), strings.Repeat("x", maxValue), []byte("ab"), math.NaN(), []any{math.Inf(1)}, nil}}
-	a := answer(&db.Result{HasRows: true, Columns: cols(6), Rows: small}, "").(map[string]any)
+	a := answer(&db.Result{HasRows: true, Columns: cols(6), Rows: small}, "", "postgres").(map[string]any)
 	b1, _ := json.Marshal(a["rows"])
 	b2, _ := json.Marshal(jsonRows(small))
 	if string(b1) != string(b2) || a["truncated"] != false || a["notice"] != nil {
 		t.Errorf("%.200s\n%.200s\n%v %v", b1, b2, a["truncated"], a["notice"])
 	}
-	if a := answer(&db.Result{Message: mb}, "rolled back").(map[string]any); len(a["message"].(string)) > maxValue+100 || a["truncated"] != true || a["notice"] != "rolled back" {
+	if a := answer(&db.Result{Message: mb}, "rolled back", "postgres").(map[string]any); len(a["message"].(string)) > maxValue+100 || a["truncated"] != true || a["notice"] != "rolled back; the message is cut and says its full length" {
 		t.Errorf("message of %d bytes, %v %v", len(a["message"].(string)), a["truncated"], a["notice"])
 	}
 }

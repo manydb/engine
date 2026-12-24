@@ -96,3 +96,13 @@ func TestTabularKeepsMultilineStrings(t *testing.T) {
 		t.Errorf("string rewritten: %q", got)
 	}
 }
+
+// The blanks of deep nesting would grow with its square and fill the memory (#627).
+func TestDeepNesting(t *testing.T) {
+	const n = 20_000
+	sql := strings.Repeat("(select a from ", n) + "t" + strings.Repeat(") x", n)
+	out := Beautify(sql, Options{Width: 2})
+	if len(out) > 100*len(sql) || strings.Join(strings.Fields(Uglify(out, "")), "") != strings.Join(strings.Fields(Uglify(sql, "")), "") {
+		t.Errorf("%d bytes became %d", len(sql), len(out))
+	}
+}

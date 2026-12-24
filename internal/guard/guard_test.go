@@ -701,6 +701,55 @@ func TestMaskInABatch(t *testing.T) {
 	}
 }
 
+// #627: a statement in parentheses with something behind it ended the program.
+func TestMaskParenthesesAndDepth(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "postgres"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id"}, {Name: "e"}}, Rows: [][]any{{1, "a@b.c"}}}}
+	s, err := Wrap(st, config.Connection{Name: "p", Driver: config.Postgres, Mask: []string{"email"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stmt, want := range map[string]string{
+		"(SELECT id, email AS e FROM users LIMIT 2) ORDER BY 1": "[1 " + Masked + "]",
+		"(SELECT id, name AS e FROM users) LIMIT 2":             "[1 a@b.c]",
+		"SELECT id, name AS e FROM users WHERE a = 'open":       "[" + Masked + " " + Masked + "]",
+	} {
+		res, err := s.Exec(ctx, stmt, 10)
+		if err != nil || fmt.Sprint(res.Rows[0]) != want {
+			t.Errorf("%s: %v %v, want %s", stmt, res.Rows, err, want)
+		}
+	}
+	ran := len(st.execs)
+	if _, err := s.Exec(ctx, strings.Repeat("(", 2000)+"SELECT 1"+strings.Repeat(")", 2000), 10); err == nil || !strings.Contains(err.Error(), "too deep") || len(st.execs) != ran {
+		t.Errorf("too deep: %v, sent %d", err, len(st.execs)-ran)
+	}
+}
+
+// FuzzMaskSources feeds statements to the walk that finds masked columns. Parentheses around a query, with a LIMIT behind
+// them, change nothing about where its columns come from.
+func FuzzMaskSources(f *testing.F) {
+	for _, s := range []string{"(SELECT id, email FROM customers LIMIT 2) ORDER BY 1", "SELECT a, (SELECT max(email) FROM t) x FROM (SELECT * FROM u) v", "WITH a AS (SELECT email AS e FROM t) (SELECT e, 1 FROM a) UNION ALL (SELECT 1, 2)",
+		"IF 1 = 1 BEGIN SELECT email FROM t END ELSE SELECT 1", "UPDATE t SET a = 1 RETURNING id, email AS e", "PIVOT t ON email USING sum(a)", "SELECT mean(email) FROM a GROUP BY *", "SELECT `a`, \"b\", [c], 'd' /* e */ -- f\nFROM t"} {
+		f.Add(s)
+	}
+	rules := []Rule{{"*", "*", "email"}}
+	f.Fuzz(func(t *testing.T, stmt string) {
+		for _, d := range []string{"postgres", "mysql", "mysql+ansi", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "clickhouse", "cql", "elasticsearch", "athena", "influxql", "influxsql"} {
+			hidden := func(stmt string) string {
+				res := &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}}, Rows: [][]any{{1, 2}}}
+				maskSources(rules, res, d, stmt)
+				return fmt.Sprint(res.Rows[0])
+			}
+			got := hidden(stmt)
+			if up := strings.ToUpper(stmt); d != "postgres" || !strings.HasPrefix(up, "SELECT ") || strings.ContainsAny(stmt, "();'\"$/-\\") {
+				continue
+			}
+			if in := hidden("(" + stmt + ") LIMIT 1"); in != got {
+				t.Fatalf("%q hides %s, in parentheses %s", stmt, got, in)
+			}
+		}
+	})
+}
+
 func TestMaskMongoOtherNames(t *testing.T) {
 	res := func() *db.Result {
 		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "_id"}, {Name: "n"}}, Rows: [][]any{{`{"e":"a@b.c","s":"paid"}`, int64(2)}},
@@ -721,6 +770,26 @@ func TestMaskMongoOtherNames(t *testing.T) {
 		r, err := wrap(t, &stub{caps: db.Capabilities{Dialect: "mongo"}, res: &db.Result{Message: "a@b.c"}}, []string{"email"}).Exec(ctx, stmt, 5)
 		if err != nil || !strings.HasPrefix(r.Message, want) {
 			t.Errorf("%s: %q %v", stmt, r.Message, err)
+		}
+	}
+}
+
+// The order of the fields is part of a MongoDB document, so masking one must leave the others where they are.
+func TestMaskedDocumentKeepsItsText(t *testing.T) {
+	rules, err := ParseRules([]string{"email", "p.k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const m = `"` + Masked + `"`
+	for doc, want := range map[string]string{
+		`{"z":1, "email" : {"b":[1,2]} ,"a":{"y":1.50,"b":"<é>"}}`:     `{"z":1, "email" : ` + m + ` ,"a":{"y":1.50,"b":"<é>"}}`,
+		`{"z":[{"email":"x"},{"b":2,"email":null,"a":1}],"email":1e3}`: `{"z":[{"email":` + m + `},{"b":2,"email":null,"a":1}],"email":` + m + `}`,
+		`{"b":{"email":-12.5,"a":true},"\u0065mail":false}`:            `{"b":{"email":` + m + `,"a":true},"\u0065mail":` + m + `}`,
+		`[{"email":[ ]},"email"]`:                                      `[{"email":` + m + `},"email"]`,
+		`{"z":1,"a":2}`:                                                `{"z":1,"a":2}`, `"email"`: `"email"`, `not json`: `not json`,
+	} {
+		if got := maskDoc(rules, doc, "", "t", true); got != want {
+			t.Errorf("%s\n got %s\nwant %s", doc, got, want)
 		}
 	}
 }

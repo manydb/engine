@@ -644,3 +644,72 @@ func TestRestoreThatIsNotComplete(t *testing.T) {
 		t.Errorf("mysql: %v", err)
 	}
 }
+
+// #690: the program goes where the file says, whatever database it is started with.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	for _, n := range []string{"mysql", "psql", "pg_restore"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("#!/bin/sh\n[ \"$1\" = --version ] || touch "+started+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const useA, useAB, connA = "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `a`;\nUSE `a`;\nDROP TABLE IF EXISTS `t`;\n", "USE a;\nUSE b;\n", "CREATE DATABASE a;\n\\connect a\n"
+	for _, c := range []struct{ driver, into, text, refused string }{
+		{"mysql", "", useA, "x.sql chooses its own database: it would write to a, not to d. To restore it there, open a, or give that name as the new database."},
+		{"mariadb", "", useA, "it would write to a, not to d"},
+		{"mysql", "fresh", useA, "it would write to a, not to fresh"},
+		{"mysql", "a", useA, ""},
+		{"mysql", "a", useAB, "it would write to b, not only to a. To restore it as it is, run it with the mysql program yourself."},
+		{"mysql", "", "CREATE TABLE t (id int);", ""},
+		{"postgres", "", connA, "it would write to a, not to d. To restore it as it is, run it with the psql program yourself."},
+		{"postgres", "", "CREATE TABLE t (id int);", ""},
+		{"postgres", "", "PGDMP\\connect a\n", ""}, // pg_restore stays in its database
+	} {
+		for _, gz := range []bool{false, true} {
+			if gz && strings.HasPrefix(c.text, "PGDMP") {
+				continue
+			}
+			file := filepath.Join(t.TempDir(), "x.sql")
+			b := []byte(c.text)
+			if gz {
+				var z bytes.Buffer
+				w := gzip.NewWriter(&z)
+				w.Write(b)
+				w.Close()
+				b = z.Bytes()
+			}
+			if err := os.WriteFile(file, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			os.Remove(started)
+			o := Options{Conn: mkConn(c.driver), File: file, NewDatabase: c.into}
+			err := CheckFile(context.Background(), o)
+			if (err != nil) != (c.refused != "") || err != nil && !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%+v gzip=%v: %v", c, gz, err)
+			}
+			// a caller that does not ask is stopped before the tool starts
+			cmd, err := Plan(o, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = Ended(context.Background(), cmd, true, Run(context.Background(), cmd, func(string) {}))
+			_, ran := os.Stat(started)
+			if (err != nil) != (c.refused != "") || (ran == nil) != (c.refused == "") || err != nil && (!strings.HasPrefix(err.Error(), "nothing was restored: x.sql chooses") || strings.Contains(err.Error(), "stays in")) {
+				t.Errorf("%+v gzip=%v: run: %v, started: %v", c, gz, err, ran == nil)
+			}
+		}
+	}
+	// the answer is remembered for a file that did not change only
+	file := filepath.Join(dir, "y.sql")
+	o := Options{Conn: mkConn("mysql"), File: file}
+	os.WriteFile(file, []byte("SELECT 1;"), 0o600)
+	if err := CheckFile(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(file, []byte("SELECT 1; USE a;"), 0o600)
+	if err := CheckFile(context.Background(), o); err == nil {
+		t.Error("the changed file was not read again")
+	}
+}

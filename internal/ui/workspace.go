@@ -481,7 +481,7 @@ func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, 
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		})
 	})
 }
@@ -824,6 +824,40 @@ func (w *Workspace) busy() bool {
 	return w.jobCancel != nil || w.reconnCancel != nil || w.plan != nil
 }
 
+// onRows are the actions that read or change the rows of a grid.
+var onRows = map[string]bool{"add_row": true, "duplicate_rows": true, "delete_rows": true, "set_value": true, "paste_rows": true, "paste_cells": true,
+	"copy_rows": true, "copy_cells": true, "copy_rows_as": true, "copy_cells_as": true, "copy_column": true, "column_menu": true, "quick_look": true, "find": true,
+	"undo": true, "redo": true, "commit": true, "discard": true}
+
+// rowsAway refuses an action on rows that something else is shown in place of (a chart, the messages, a DDL): it says
+// how to get back to them, "" = go on. The rows themselves would change where nobody sees which one. preview shows the SQL, so it stays.
+func (w *Workspace) rowsAway(name string) string {
+	if !onRows[name] {
+		return ""
+	}
+	why, pending, focused := "", 0, true
+	if q := queryOf(w.tab()); q != nil {
+		why, pending, focused = q.rowsAway(), q.Pending(), q.Context() == keymap.Results
+	} else if t, ok := w.tab().(*tableTab); ok {
+		why, pending = t.rowsAway(), t.Pending()
+	}
+	switch name {
+	case "commit", "discard": // these work from every pane
+		if pending == 0 {
+			return ""
+		}
+	case "undo", "redo":
+		if !focused { // of the editor
+			return ""
+		}
+	default:
+		if !focused || w.focusSB {
+			return ""
+		}
+	}
+	return why
+}
+
 func (w *Workspace) action(name string) tea.Cmd {
 	if w.applying && mutating[name] && (moving[name] || w.focusSB || w.tab() == nil || w.frozen(w.tab())) {
 		return w.a.say("%s", w.sending())
@@ -894,6 +928,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	}
 	if strings.HasPrefix(name, "console_") { // P2-72: the console keys resolve through the keymap (bare, or after the prefix)
 		return w.consoleKeyAction(name)
+	}
+	if why := w.rowsAway(name); why != "" {
+		return w.a.say("%s", why)
 	}
 	// tab-level first: it knows its own focus (grid vs editor vs structure)
 	if t := w.tab(); t != nil && !w.focusSB {

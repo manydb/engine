@@ -13,7 +13,7 @@ import (
 	"manydb/internal/config"
 )
 
-// Kept is what manydb remembers under a connection's name: its state, history and chats, the schedules of the config file,
+// Kept is what manydb remembers under a connection's name: its state, history and chats, the schedules and MCP tokens of the config file,
 // and the metrics boards and migration files of the data folder. A nil store and an empty path are left out.
 type Kept struct {
 	State  *State
@@ -34,7 +34,7 @@ func (k Kept) ListChanged(before, after []config.Connection) error {
 		}
 	}
 	for _, n := range added {
-		if err := errors.Join(k.putAside(n), k.migrationsAside(n, after)); err != nil {
+		if err := errors.Join(k.putAside(n), k.migrationsAside(n, after), k.renameInTokens([2]string{n, Aside(n)})); err != nil {
 			errs = append(errs, fmt.Errorf("%s was saved, but it has what an earlier connection of that name left: %w", n, err))
 		}
 	}
@@ -65,6 +65,15 @@ func namesChanged(before, after []config.Connection) (from, to string, added []s
 
 // Aside is a name no connection has, for what belongs to a deleted connection called name.
 func Aside(name string) string { return name + time.Now().Format("~20060102-150405.000") }
+
+// renameInTokens makes the MCP tokens that are limited to a connection follow it. One that was limited to a deleted
+// connection may not use a new one of its name: nobody allowed that.
+func (k Kept) renameInTokens(names ...[2]string) error {
+	if k.Config == "" {
+		return nil
+	}
+	return config.RenameInTokens(k.Config, names...)
+}
 
 // putAside keeps what is stored under name under a name no connection has.
 func (k Kept) putAside(name string) error {
@@ -100,11 +109,11 @@ func (k Kept) rename(from, to string) error {
 	return errors.Join(errs...)
 }
 
-// renameFiles changes the name in the schedules and in the user's own boards, and moves the migration files.
+// renameFiles changes the name in the schedules, the MCP tokens and in the user's own boards, and moves the migration files.
 func (k Kept) renameFiles(from, to string, after []config.Connection) error {
 	var errs []error
 	if k.Config != "" {
-		errs = append(errs, config.RenameInSchedules(k.Config, from, to))
+		errs = append(errs, config.RenameInSchedules(k.Config, from, to), k.renameInTokens([2]string{to, Aside(to)}, [2]string{from, to}))
 	}
 	if k.Data == "" {
 		return errors.Join(errs...)

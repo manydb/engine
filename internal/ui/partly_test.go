@@ -72,6 +72,26 @@ func TestFailedCommitOfATransactionKeepsAll(t *testing.T) {
 	}
 }
 
+// Without transactions a failed batch may have been applied in part, unless the driver says that nothing was changed yet.
+func TestRefusedCommitWithoutTransactions(t *testing.T) {
+	refused := errors.New("nothing was changed, the values do not fit")
+	for _, c := range []struct {
+		err   error
+		title string
+	}{{db.NothingSaved(refused), "nothing was committed"}, {refused, "earlier statements in the batch may have been applied"}} {
+		h := newHarness(t, nil)
+		h.fake.noTx = true
+		h.connect()
+		h.openCustomers()
+		tab := h.a.ws().tab().(*tableTab)
+		tab.grid.row, tab.grid.col = 0, 1
+		tab.grid.SetCell("a")
+		h.fake.failApply = c.err
+		h.run("commit")
+		h.want(c.title)
+	}
+}
+
 // Pending edits that a reload has no row for are counted, not put on another row.
 func TestPutBackFindsRowsByKey(t *testing.T) {
 	g := &Grid{Editable: true}

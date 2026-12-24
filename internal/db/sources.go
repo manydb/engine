@@ -11,17 +11,27 @@ import (
 
 // ResultSources lists, for each of the names of a statement's result columns, the identifiers its value is made of:
 // the name itself, what the select list has at that place, and everything an alias on the way stands for. It works
-// on names alone, without the schema, so it can name too much but not where a value came from.
+// on names alone, without the schema, so it can name too much but not where a value came from. ok is false for a statement
+// it cannot read or that is nested too deep: any column may then hold anything.
 // shortcut: whole rows (row_to_json(u)) and the column lists of WITH t(a, b) are not followed; resolving them needs
 // the columns of every table.
-func ResultSources(lexer, stmt string, names []string) [][]string {
-	out := make([][]string, len(names))
+func ResultSources(lexer, stmt string, names []string) (out [][]string, ok bool) {
+	defer stopPanic(func() { ok = false })
+	out = make([][]string, len(names))
 	dialect, _ := cutLexer(lexer)
 	if dialect == "influxql" {
 		stmt, lexer = influxPlain(stmt), "sqlite" // no backslash escapes are left in it
 	}
 	batch := dialect == "mssql" || Compound(lexer, stmt)
 	toks, ok := lexStatements(stmt, lexer, dialect == "mssql", batch)
+	if !ok && !batch { // more than one statement, or a comment behind the last ;
+		if toks, ok = lexStatements(stmt, lexer, dialect == "mssql", true); ok {
+			batch = true
+		}
+	}
+	if nesting(toks) > maxNesting { // positions calls itself for what is in parentheses
+		return out, false
+	}
 	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
 		toks = fieldPaths(toks)
 	}
@@ -36,11 +46,14 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 	} else if ok && batch {
 		for _, st := range selects(toks) { // which of them a result belongs to is not known, so it can come from each
 			collectAliases(st, aliases)
-			positions(st, out)
+			ok = positions(st, out) && ok
+		}
+		if dialect == "mssql" {
+			outputs(toks, out, aliases)
 		}
 	} else if ok {
 		collectAliases(toks, aliases)
-		positions(toks, out)
+		ok = positions(toks, out)
 	}
 	for i, n := range names {
 		seen := map[string]bool{}
@@ -58,7 +71,7 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 			todo = append(todo, aliases[key]...)
 		}
 	}
-	return out
+	return out, ok || dialect == "elasticsearch" && IsESRequest(stmt) // JSON, not SQL: maskResult goes through its documents
 }
 
 // Reshape says what a statement may show of a masked column where ResultSources cannot follow it.
@@ -68,12 +81,20 @@ type Reshape struct {
 	Stats bool // the statement is a SUMMARIZE: a row about each column, with its smallest and largest value
 }
 
-var reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
+var (
+	reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
+	foldRe    = regexp.MustCompile(`(?is)FOR.*(?:JSON|XML)`)
+)
 
 // Reshaped looks at PIVOT, UNPIVOT and SUMMARIZE, which turn values into columns and columns into values. A masked column
-// that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *.
+// that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *. FOR JSON and
+// FOR XML of SQL Server fold whole rows into one value, in the result or in a subquery.
 func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
+	defer stopPanic(func() { r = Reshape{All: true, Names: true} })
 	dialect, _ := cutLexer(lexer)
+	if dialect == "mssql" && foldRe.MatchString(stmt) && folded(lexer, stmt, masked) {
+		return Reshape{All: true}
+	}
 	if !reshapeRe.MatchString(stmt) {
 		return r
 	}
@@ -128,6 +149,24 @@ func pivoted(lexer, dialect, stmt string, masked func(name string) bool) (r Resh
 	r.All = moved && slices.ContainsFunc(toks, func(t sqlTok) bool { return t.ident() && masked(t.s) })
 	r.Names = r.All && pivot && dialect == "snowflake"
 	return r
+}
+
+// folded says whether a T-SQL statement with FOR JSON or FOR XML names a masked column, or a * that may hold one.
+func folded(lexer, stmt string, masked func(name string) bool) bool {
+	toks, ok := lexStatements(stmt, lexer, true, true)
+	folds, shows := false, false
+	for i, t := range toks {
+		next := func(n int, words ...string) bool { return i+n < len(toks) && toks[i+n].is(words...) }
+		switch {
+		case t.is("for"):
+			folds = folds || next(1, "json", "xml") && next(2, "path", "auto", "raw", "explicit")
+		case t.is("*"): // the others multiply, or count rows
+			shows = shows || next(1, ",", ")", ";", "from", "into", "where", "for") && !(i > 1 && toks[i-1].is("(") && toks[i-2].is("count", "count_big"))
+		case t.ident():
+			shows = shows || masked(t.s)
+		}
+	}
+	return folds && shows || !ok
 }
 
 func (t sqlTok) is(words ...string) bool { return !t.quoted && isOneOf(t.s, words...) }
@@ -285,37 +324,58 @@ func collectAliases(toks []sqlTok, into map[string][]string) {
 }
 
 // positions adds to out[i] what the statement's select list has at place i, for every branch of a UNION. A * stands
-// for an unknown number of columns, so the items after it are counted from the end.
-func positions(toks []sqlTok, out [][]string) {
+// for an unknown number of columns, so the items after it are counted from the end. False: a parenthesis is not closed.
+func positions(toks []sqlTok, out [][]string) bool {
 	for len(toks) > 0 && toks[0].is("(") && closing(toks, 0) == len(toks)-1 {
 		toks = toks[1 : len(toks)-1]
 	}
 	if len(toks) == 0 {
-		return
+		return true
 	}
 	if r := find(toks, 0, "returning"); r < len(toks) {
 		items, _ := listItems(toks, r+1)
 		place(items, out)
-		return
+		return true
 	}
 	if !toks[0].is("select", "with", "(") { // the rows of EXPLAIN SELECT ... are not the select list
-		return
+		return true
 	}
+	sure := true
 	for start := 0; start < len(toks); {
 		end := find(toks, start, "union", "intersect", "except", "minus")
 		branch := toks[start:end]
-		if len(branch) > 0 && branch[0].is("(") {
-			positions(branch, out)
+		if len(branch) > 0 && branch[0].is("(") { // only what is inside: an ORDER BY or a LIMIT may stand behind the )
+			inner := closing(branch, 0)
+			sure = inner < len(branch) && positions(branch[1:inner], out) && sure
+		} else if q := query(branch); q > 0 {
+			sure = positions(branch[q:], out) && sure
 		} else if s := find(branch, 0, "select"); s < len(branch) {
 			items, from := listItems(branch, s+1)
 			place(items, out)
 			if sub := onlySubquery(branch, from); len(items) == 1 && len(items[0]) > 0 && items[0][len(items[0])-1].is("*") && sub != nil {
-				positions(sub, out) // SELECT * FROM (...) has the columns of the subquery
+				sure = positions(sub, out) && sure // SELECT * FROM (...) has the columns of the subquery
 			}
 		}
 		for start = end + 1; start < len(toks) && toks[start].is("all", "distinct"); start++ {
 		}
 	}
+	return sure
+}
+
+// query is where the statement itself starts behind the CTEs of WITH a AS (...) (SELECT ...), 0 when it is not in parentheses.
+func query(toks []sqlTok) int {
+	if len(toks) == 0 || !toks[0].is("with") {
+		return 0
+	}
+	for i := 1; i < len(toks); i++ {
+		if toks[i].is("(") {
+			if toks[i-1].is(")") {
+				return i
+			}
+			i = closing(toks, i)
+		}
+	}
+	return 0
 }
 
 func place(items [][]sqlTok, out [][]string) {
@@ -365,6 +425,51 @@ func fieldPaths(toks []sqlTok) []sqlTok {
 		out = append(out, t)
 	}
 	return out
+}
+
+// outputs is collectAliases and positions for the OUTPUT clauses of T-SQL, the RETURNING of its INSERT, UPDATE, DELETE and MERGE.
+func outputs(toks []sqlTok, out [][]string, into map[string][]string) {
+	for i, t := range toks {
+		if !t.is("output") || i > 0 && toks[i-1].is(".", "as") {
+			continue
+		}
+		items, star := outputItems(toks, i+1), false
+		for _, it := range items {
+			star = star || len(it) > 0 && it[len(it)-1].is("*")
+		}
+		place(items, out)
+		for _, it := range items {
+			for _, name := range append(resultName(it), "") {
+				if name != "" || star { // after a * the place of a column without a name is not known
+					key := strings.ToLower(name)
+					into[key] = append(into[key], mentions(it)...)
+				}
+			}
+		}
+	}
+}
+
+// outputItems splits the list of an OUTPUT clause, which any reserved word that starts something else ends.
+func outputItems(toks []sqlTok, start int) (items [][]sqlTok) {
+	cases, i := 0, start
+	for ; i < len(toks); i++ {
+		t := toks[i]
+		if t.is("(") {
+			i = closing(toks, i)
+			continue
+		}
+		if t.is("case") {
+			cases++
+		} else if t.is("end") && cases > 0 {
+			cases--
+		} else if t.is(",") {
+			items, start = append(items, toks[start:i]), i+1
+		} else if cases == 0 && !t.quoted && (tsqlWriteWords[strings.ToUpper(t.s)] ||
+			t.is(";", ")", "from", "where", "values", "default", "select", "with", "using", "option", "output", "declare", "if", "else", "end", "while", "return", "print", "raiserror", "goto", "break", "continue")) {
+			break
+		}
+	}
+	return append(items, toks[min(start, len(toks)):min(i, len(toks))])
 }
 
 // influxPlain rewrites what lexQuery cannot read of InfluxQL: a backslash escapes a quote there, and a regular

@@ -9,6 +9,30 @@ import (
 
 var oracleCompared = map[string]bool{"CLOB": true, "NCLOB": true, "BLOB": true, "XMLTYPE": true, "JSON": true}
 
+// oracleWhole are those that an Any-column filter compares by their whole value too: TO_CHAR fails on more than 4,000 bytes.
+var oracleWhole = map[string]bool{"CLOB": true, "NCLOB": true, "JSON": true}
+
+// textOf is a column as text, for LIKE. Oracle's TO_CHAR holds 4,000 bytes and fails on a longer value, and it takes no ROWID.
+func (d Dialect) textOf(name string) string {
+	col := d.Quote(name)
+	typ, _, _ := strings.Cut(d.oracle[name], "(")
+	switch typ {
+	case "CLOB", "NCLOB": // LIKE takes them as they are
+		return col
+	case "BLOB":
+		return "TO_CLOB(" + col + ")"
+	case "JSON":
+		return "JSON_SERIALIZE(" + col + " RETURNING CLOB)"
+	case "XMLTYPE":
+		return "XMLSERIALIZE(CONTENT " + col + " AS CLOB)"
+	case "VECTOR":
+		return "FROM_VECTOR(" + col + " RETURNING CLOB)"
+	case "ROWID", "UROWID":
+		return "CAST(" + col + " AS VARCHAR2(4000))"
+	}
+	return d.CastText(col)
+}
+
 // OracleCompare writes col op param for a column of a type that Oracle does not compare with an operator. ok is false for
 // every other type.
 func OracleCompare(typ, col, op, param string) (cond string, ok bool) {

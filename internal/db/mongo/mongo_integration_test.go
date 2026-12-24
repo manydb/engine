@@ -493,6 +493,48 @@ func TestIntegrationWritesAndPlan(t *testing.T) {
 	}
 }
 
+// A clone had neither the indexes nor the options, and nothing said so.
+func TestIntegrationCloneCopiesIndexesAndOptions(t *testing.T) {
+	s, ctx := open(t)
+	for _, c := range []struct{ what, create, after string }{
+		{"plain", ``, ``},
+		{"validated", `{validator: {$jsonSchema: {required: ["email"]}}, validationAction: "warn"}`, `db.X.createIndex({email: 1}, {unique: true, sparse: true}); db.X.createIndex({at: 1}, {expireAfterSeconds: 99999999, name: "old ones"}); db.runCommand({collMod: "X", validationAction: "error"})`},
+		{"capped", `{capped: true, size: 100000, max: 2}`, `db.X.createIndex({n: -1})`},
+		{"collated", `{collation: {locale: "fr"}}`, `db.X.createIndex({n: 1}); db.X.createIndex({email: 1}, {collation: {locale: "simple"}}); db.X.createIndex({a: "text", b: "text"}, {weights: {a: 3}, collation: {locale: "simple"}})`},
+		{"clustered", `{clusteredIndex: {key: {_id: 1}, unique: true, name: "mine"}}`, `db.X.createIndex({n: 1}, {partialFilterExpression: {n: {$gt: 1}}})`},
+		{"time series", `{timeseries: {timeField: "at", metaField: "m", granularity: "minutes"}, expireAfterSeconds: 999999999}`, `db.X.createIndex({n: 1})`},
+	} {
+		name := tempColl(t, s, ctx)
+		exec(t, s, ctx, strings.TrimSuffix(`db.createCollection("`+name+`", `+c.create, ", ")+`)`, 0)
+		exec(t, s, ctx, `db.`+name+`.insertMany([{n: 1, m: 1, at: new Date()}, {n: 2, m: 1, at: new Date()}, {n: 3, email: "x", m: 2, at: new Date()}])`, 0)
+		if c.after != "" {
+			exec(t, s, ctx, strings.ReplaceAll(c.after, "X", name), 0)
+		}
+		want, err := s.DDL(ctx, db.ObjRef{Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs := func(coll string) int64 {
+			n, err := s.Count(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: coll}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n.N
+		}
+		for _, withData := range []string{"true", "false"} {
+			clone := tempColl(t, s, ctx)
+			runAdmin(t, s, ctx, db.OpClone, db.ObjRef{Name: name}, map[string]string{"new_name": clone, "with_data": withData})
+			got, err := s.DDL(ctx, db.ObjRef{Name: clone})
+			if err != nil || strings.ReplaceAll(got, clone, name) != want {
+				t.Errorf("%s, with_data %s: %v\n got %s\nwant %s", c.what, withData, err, got, want)
+			}
+			if n, all := docs(clone), docs(name); withData == "true" && n != all || withData == "false" && n != 0 {
+				t.Errorf("%s, with_data %s: %d of %d documents", c.what, withData, n, all)
+			}
+		}
+	}
+}
+
 // TestIntegrationRawFilterIsInert proves that filter-bar text cannot run shell code (P1-44).
 func TestIntegrationRawFilterIsInert(t *testing.T) {
 	s, ctx := open(t)

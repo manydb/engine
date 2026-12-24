@@ -1160,6 +1160,17 @@ func (a *App) contextHintPairs() []string {
 		pairs = []string{k("find"), "find", k("toggle_comment"), "comment", k("complete"), "complete", k("cancel_query"), "cancel"}
 	case keymap.Results: // the frame names Enter (edit or quick look) and the result tabs
 		pairs = []string{k("copy_rows"), "copy", k("find"), "search", k("chart"), "chart", "Esc", "editor"}
+		if q := queryOf(a.ws().tab()); q != nil {
+			switch rv := q.curResult(); {
+			case rv == nil:
+			case rv.msgView && rv.hasRows:
+				pairs = []string{"m", "rows", "s", "save as text", "Esc", "editor"}
+			case rv.isText():
+				pairs = []string{"Esc", "editor"}
+			case rv.chart:
+				pairs = []string{k("chart"), "rows", "Esc", "editor"}
+			}
+		}
 	case keymap.Sidebar:
 		pairs = []string{"↵", "open", "/", "find", "m", "menu", k("new_query_tab"), "sql"}
 	case keymap.FilterBar:

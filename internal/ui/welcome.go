@@ -23,6 +23,7 @@ import (
 type welcome struct {
 	a         *App
 	sel, top  int
+	on        string // the connection sel was put on: it keeps the cursor when the list changes (see follow)
 	search    lineEdit
 	searching bool
 	engine    int // 0 = all engines, otherwise 1+index into config.Drivers; filters the list and pre-fills n
@@ -252,8 +253,28 @@ func (w *welcome) rows() []connRow {
 	return out
 }
 
-func (w *welcome) current() (connRow, bool) {
+// follow keeps the cursor on its connection after a change of the list (a save, a rename, another order, another window's
+// changes): a row number would leave it on whatever is there now. When it is gone the cursor goes to the one
+// that took its place.
+func (w *welcome) follow() []connRow {
 	rows := w.rows()
+	if w.sel >= 0 && w.sel < len(rows) && rows[w.sel].header == "" && rows[w.sel].conn.Name == w.on {
+		return rows
+	}
+	if i := slices.IndexFunc(rows, func(r connRow) bool { return r.header == "" && r.conn.Name == w.on }); i >= 0 {
+		w.sel = i
+		return rows
+	}
+	w.sel = clamp(w.sel, 0, max(0, len(rows)-1))
+	w.move(0)
+	return rows
+}
+
+// put moves the cursor to row i, a connection.
+func (w *welcome) put(rows []connRow, i int) { w.sel, w.on = i, rows[i].conn.Name }
+
+func (w *welcome) current() (connRow, bool) {
+	rows := w.follow()
 	for i := w.sel; i >= 0 && i < len(rows); {
 		if rows[i].header == "" {
 			return rows[i], true
@@ -263,32 +284,30 @@ func (w *welcome) current() (connRow, bool) {
 	return connRow{}, false
 }
 
-// selectConn puts the cursor on the row of a.d.Conns[idx] (or the nearest connection when it is hidden).
-func (w *welcome) selectConn(idx int) {
-	for i, r := range w.rows() {
-		if r.header == "" && r.idx == idx {
-			w.sel = i
-			return
-		}
+// selectConn puts the cursor on the connection of that name; it stays where it was when the filter hides that one.
+func (w *welcome) selectConn(name string) {
+	rows := w.follow()
+	if i := slices.IndexFunc(rows, func(r connRow) bool { return r.header == "" && r.conn.Name == name }); i >= 0 {
+		w.put(rows, i)
 	}
-	w.move(0)
 }
 
 // move steps over group headers; d==0 snaps onto the nearest connection at or after sel.
 func (w *welcome) move(d int) {
-	rows := w.rows()
 	if d == 0 {
+		rows := w.rows()
 		for i := max(0, w.sel); i < len(rows); i++ {
 			if rows[i].header == "" {
-				w.sel = i
+				w.put(rows, i)
 				return
 			}
 		}
 		return
 	}
+	rows := w.follow()
 	for i := w.sel + d; i >= 0 && i < len(rows); i += d {
 		if rows[i].header == "" {
-			w.sel = i
+			w.put(rows, i)
 			return
 		}
 	}
@@ -303,7 +322,7 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 				w.searching = false
 				w.search.Set("")
 				if ok {
-					w.selectConn(cur.idx)
+					w.selectConn(cur.conn.Name)
 				}
 				return nil
 			case "enter":
@@ -453,7 +472,8 @@ func (w *welcome) duplicate() tea.Cmd {
 		w.a.d.Conns = old
 		return w.a.fail(err)
 	}
-	return tea.Batch(w.a.did("duplicated %s", r.conn.Name), w.a.listChanged(old, append(slices.Clone(old), c)))
+	w.selectConn(c.Name)
+	return tea.Batch(w.a.did("duplicated %s as %s", r.conn.Name, c.Name), w.a.listChanged(old, append(slices.Clone(old), c)))
 }
 
 func (w *welcome) remove() tea.Cmd {
@@ -474,8 +494,6 @@ func (w *welcome) remove() tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
-				w.sel = 0
-				w.move(0)
 				return w.a.did("deleted %s", r.conn.Name)
 			})
 		}})
@@ -826,9 +844,13 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	} else {
 		next = append(next, c)
 	}
+	on := w.on
 	return w.a.storeConns(next, first, func(err error) tea.Cmd {
 		if err != nil {
 			return w.a.fail(err)
+		}
+		if w.on == on { // else the user moved on while it was saved
+			w.selectConn(c.Name)
 		}
 		return w.a.did("saved %s", c.Name)
 	})
@@ -836,7 +858,7 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 
 func (w *welcome) view(th Theme, W, H int) string {
 	n := len(w.a.d.Conns)
-	rows := w.rows()
+	rows := w.follow()
 	byDriver := map[string]int{}
 	for _, c := range w.a.d.Conns {
 		byDriver[c.Driver]++

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"manydb/internal/board"
 	"manydb/internal/config"
+	"manydb/internal/crashlog"
 	"manydb/internal/db"
 	"manydb/internal/guard"
 	"manydb/internal/store"
@@ -275,6 +277,12 @@ func tool(name, description string, hints *sdk.ToolAnnotations) *sdk.Tool {
 	return &sdk.Tool{Name: name, Description: description, Annotations: hints}
 }
 
+// noted is an answer that has no field for a notice, such as a list: the notice follows it as a text of its own.
+type noted struct {
+	v      any
+	notice string
+}
+
 var (
 	yes, no = true, false
 	reads   = &sdk.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &no}
@@ -289,7 +297,11 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 	// run logs the call and wraps its text/error result. The tools' output type is any and stays nil: a struct type
 	// would publish an output schema and send structuredContent, which a client may read instead of the text.
 	run := func(ctx context.Context, tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error) {
-		v, err := f()
+		v, err := caught(f)
+		n, _ := v.(noted)
+		if n.v != nil {
+			v = n.v
+		}
 		var b []byte
 		if err == nil {
 			b, err = json.Marshal(v)
@@ -303,7 +315,11 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		if err != nil {
 			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
-		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
+		out := &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}
+		if n.notice != "" {
+			out.Content = append(out.Content, &sdk.TextContent{Text: n.notice})
+		}
+		return out, nil, nil
 	}
 
 	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver).", reads),
@@ -458,7 +474,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 					if err != nil {
 						return nil, err
 					}
-					return answer(last, notice), nil
+					return answer(last, notice, dialect), nil
 				}
 				if t := s.cfg.General.QueryTimeoutSecs; t > 0 {
 					var cancel context.CancelFunc
@@ -476,7 +492,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return nil, err
 					}
 				}
-				return answer(last, ""), nil
+				return answer(last, "", dialect), nil
 			})
 		}
 	}
@@ -484,6 +500,19 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
+}
+
+// caught is f with a panic as its error: on the goroutine of a tool call it would end the program and every session in it.
+func caught(f func() (any, error)) (v any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			v, err = nil, fmt.Errorf("internal error: %v", r)
+			if crashlog.Save(r, debug.Stack()) == nil {
+				err = fmt.Errorf("%w (see %s)", err, crashlog.Path())
+			}
+		}
+	}()
+	return f()
 }
 
 type nameIn struct {
@@ -538,7 +567,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 					}
 					return nil, err
 				}
-				return q.SQL, nil
+				return sizedText(q.SQL, maxAnswer), nil
 			})
 		})
 	sdk.AddTool(srv, tool("list_history", "List the newest query history entries of a connection.", reads),
@@ -563,7 +592,8 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 				if es == nil {
 					es = []store.HistoryEntry{}
 				}
-				return es, err
+				es, notice := sizedHistory(es)
+				return noted{es, notice}, err
 			})
 		})
 	sdk.AddTool(srv, tool("list_boards", "List the metrics boards (name, connection, panel titles).", reads),
@@ -655,7 +685,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 							m["number"], _ = sizedValue(r.Number, maxValue)
 						}
 					case r.Result != nil:
-						rows, notice := sizedRows(r.Result, room)
+						rows, notice := sizedRows(r.Result, room, dialect)
 						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""
 						if notice != "" {
 							m["notice"] = notice
