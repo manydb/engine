@@ -60,17 +60,40 @@ func (t *queryTab) typed(bound db.Stmt) string {
 // text (select :x with x=1, and a literal select 1) must not share one "as typed" entry.
 func unboundKey(s db.Stmt) string { return strconv.Itoa(s.Start) + "\x00" + s.Text }
 
+// varRun is the parameter format and the values, by the names it has alone, a statement last ran with.
+type varRun struct {
+	format string
+	vals   map[string]string
+}
+
+func (t *queryTab) rememberRun(stmts []db.Stmt, vals map[string]string, format string) {
+	if t.ws.varRuns == nil {
+		t.ws.varRuns = map[string]varRun{}
+	}
+	f := db.ParamFormat(format)
+	for _, s := range db.StmtParams(stmts, f, t.lexer()) {
+		if len(s.Names) == 0 {
+			continue
+		}
+		own := map[string]string{}
+		for i, n := range s.Names {
+			own[db.OwnName(f, i, n)] = vals[n]
+		}
+		t.ws.varRuns[s.Statement] = varRun{format, own}
+	}
+}
+
 // formatKey names the Variables dialog's format picker among the variable fields.
 const formatKey = "\x00format"
 
 // askVars shows one field per parameter, under its statement when that has its own, pre-filled with what was typed earlier this session, and a format picker
 // that overrides [editor] param_format for this run: picking a format with other variables asks again.
 func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
-	return t.askVarsTo("run", stmts, format, nil, then)
+	return t.askVarsTo("run", stmts, format, nil, nil, then)
 }
 
-// askVarsTo is askVars for what Enter does; cancel (nil = nothing) is what Esc does.
-func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, cancel func() tea.Cmd, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
+// askVarsTo is askVars for what Enter does; last has values that go before those of the session, cancel (nil = nothing) is what Esc does.
+func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, last map[string]string, cancel func() tea.Cmd, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
 	groups := db.RunParams(stmts, db.ParamFormat(format), t.lexer())
 	names := db.ParamNames(groups)
 	fields := []formField{{Key: formatKey, Label: "Format", Kind: fChoice, Options: paramFormats, Value: format}}
@@ -79,7 +102,11 @@ func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, cancel
 			fields = append(fields, formField{Key: formatKey + g.Names[0], Kind: fHeading, Value: g.Statement})
 		}
 		for _, n := range g.Names {
-			fields = append(fields, formField{Key: n, Label: n, Kind: fText, Value: t.ws.vars[n]})
+			val, ok := last[n]
+			if !ok {
+				val = t.ws.vars[n]
+			}
+			fields = append(fields, formField{Key: n, Label: n, Kind: fText, Value: val})
 		}
 	}
 	f := newForm("Variables", fields, func(v map[string]string) tea.Cmd {
@@ -92,8 +119,9 @@ func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, cancel
 			}
 		}
 		if chosen := v[formatKey]; chosen != format && strings.Join(t.paramNamesAs(stmts, chosen), ",") != strings.Join(names, ",") {
-			return t.askVarsTo(verb, stmts, chosen, cancel, then) // the other format sees other variables
+			return t.askVarsTo(verb, stmts, chosen, last, cancel, then) // the other format sees other variables
 		}
+		t.rememberRun(stmts, v, v[formatKey])
 		return then(v, v[formatKey])
 	})
 	f.submit, f.onCancel = "Enter: "+verb, cancel
