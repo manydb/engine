@@ -88,13 +88,18 @@ func stmts(texts ...string) []db.Statement {
 	return out
 }
 
+// neverNull are the types that the server refuses inside Nullable( ): they have an empty value of their own.
+var neverNull = map[string]bool{"array": true, "map": true, "tuple": true, "nested": true, "lowcardinality": true, "aggregatefunction": true,
+	"json": true, "object": true, "dynamic": true, "variant": true,
+	"point": true, "ring": true, "linestring": true, "multilinestring": true, "polygon": true, "multipolygon": true}
+
 // effType applies the Nullable flag to the type text.
 func effType(c db.Column) string {
 	t := c.Type
 	isNull := strings.HasPrefix(t, "Nullable(") && strings.HasSuffix(t, ")")
+	name, _, _ := strings.Cut(t, "(")
 	switch {
-	case c.Nullable && !isNull && !strings.HasPrefix(t, "Array(") && !strings.HasPrefix(t, "Map(") &&
-		!strings.HasPrefix(t, "Tuple(") && !strings.HasPrefix(t, "LowCardinality("):
+	case c.Nullable && !isNull && !neverNull[strings.ToLower(strings.TrimSpace(name))]:
 		return "Nullable(" + t + ")"
 	case !c.Nullable && isNull:
 		return t[len("Nullable(") : len(t)-1]
