@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -78,5 +79,61 @@ func TestVimUndoInVisualMode(t *testing.T) {
 	e.Handle(keyMsg("y"))
 	if e.Text() != "a" || e.cur.row != 0 {
 		t.Errorf("text %q, cursor %v", e.Text(), e.cur)
+	}
+}
+
+// Esc ends whatever was started in normal mode: the tab kept the key for itself, so d, Esc, w deleted a word and the ":"
+// line stayed open (engine#1021). f, t, z, r, / and " start nothing in this editor; they must not take the key after Esc either.
+func TestVimEscEndsWhatWasStarted(t *testing.T) {
+	for _, started := range []string{"", "d", "c", "y", ">", "<", "g", "3", "10", "2d", "d2", "2d3", "y3", "dg", "v", "V", "v3", "vg", "vl",
+		":", ":w", ":3", "z", "f", "t", "df", "dt", "\"", "\"a", "r", "/", "/th", "i", "a", "3i"} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.prefix("e")
+		q := h.queryTab()
+		q.ed.SetText("one two three four five\nsix")
+		q.ed.extra("vim_mode")
+		q.ed.vim.reg = "kept"
+		h.typeText(started)
+		if strings.HasPrefix(started, ":") && !q.ed.vim.cmdOn {
+			t.Fatalf("%s: the command line is not open", started)
+		}
+		h.press("esc")
+		if v := q.ed.vim; v.pend != "" || v.count != 0 || v.opN != 0 || v.vmode != 0 || v.cmdOn || v.insert || v.reg != "kept" || q.ed.HasSelection() {
+			t.Errorf("%s, Esc: %+v, selected %q", started, v, q.ed.Selection())
+		}
+		q.ed.cur = pos{}
+		h.press("w")
+		if q.ed.Text() != "one two three four five\nsix" || q.ed.cur != (pos{0, 4}) {
+			t.Errorf("%s, Esc, w: text %q, cursor %v", started, q.ed.Text(), q.ed.cur)
+		}
+		if len(h.a.ws().tabs) != 1 {
+			t.Errorf("%s: a tab was opened or closed", started)
+		}
+		h.press("esc", "i") // and the keys go on as usual
+		h.typeText("x")
+		if q.ed.Text() != "one xtwo three four five\nsix" {
+			t.Errorf("%s: typed after it: %q", started, q.ed.Text())
+		}
+	}
+}
+
+// Without the Vim keys Esc closes the completion list and ends the selection.
+func TestEscInTheEditor(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.typeText("select * from cus")
+	q := h.queryTab()
+	if !q.ed.ac.open {
+		t.Fatal("no completion list")
+	}
+	h.press("esc")
+	if q.ed.ac.open || q.ed.Text() != "select * from cus" {
+		t.Errorf("list open %v, text %q", q.ed.ac.open, q.ed.Text())
+	}
+	h.press("ctrl+a", "esc")
+	if q.ed.HasSelection() {
+		t.Errorf("still selected: %q", q.ed.Selection())
 	}
 }
