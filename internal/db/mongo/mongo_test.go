@@ -175,11 +175,11 @@ func TestBuildFilter(t *testing.T) {
 		{"any", db.FilterSet{Filters: []db.Filter{f(db.AnyColumn, "=", "1")}}, bson.D{{Key: "$or", Value: bson.A{
 			bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: int32(1)}}}},
 			bson.D{{Key: "name", Value: bson.D{{Key: "$eq", Value: "1"}}}},
-			bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(1)}}}}}}}},
+			bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(1)}}}}, anywhere(f(db.AnyColumn, "=", "1"))}}}},
 		{"any negated", db.FilterSet{Filters: []db.Filter{f(db.AnyColumn, "<>", "1")}}, bson.D{{Key: "$and", Value: bson.A{
 			bson.D{{Key: "_id", Value: bson.D{{Key: "$ne", Value: int32(1)}}}},
 			bson.D{{Key: "name", Value: bson.D{{Key: "$ne", Value: "1"}}}},
-			bson.D{{Key: "age", Value: bson.D{{Key: "$ne", Value: int32(1)}}}}}}}},
+			bson.D{{Key: "age", Value: bson.D{{Key: "$ne", Value: int32(1)}}}}, bson.D{{Key: "$nor", Value: bson.A{anywhere(f(db.AnyColumn, "<>", "1"))}}}}}}},
 	}
 	for _, c := range cases {
 		got, err := buildFilter(c.fs, ci, raw)
