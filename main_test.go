@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"manydb/internal/config"
+	"manydb/internal/store"
 	"manydb/internal/ui"
 	"os"
 	"os/exec"
@@ -210,7 +211,7 @@ func TestPickFile(t *testing.T) {
 	os.WriteFile("notes", []byte("not a database"), 0o600)
 	d := &ui.Deps{Conns: []config.Connection{{Name: "prod", Driver: config.Postgres, Host: "h"}}}
 	c, err := pick(d, "./shop.db")
-	if err != nil || c.Driver != config.SQLite || !filepath.IsAbs(c.Database) || c.Name != "shop.db" || len(d.Conns) != 2 {
+	if err != nil || c.Driver != config.SQLite || !filepath.IsAbs(c.Database) || c.Name != "shop.db ("+filepath.Dir(c.Database)+")" || len(d.Conns) != 2 {
 		t.Fatalf("%+v, %v", c, err)
 	}
 	d.Conns = []config.Connection{{Name: "shop.db", Driver: config.Postgres, Host: "h"}}
@@ -229,5 +230,41 @@ func TestPickFile(t *testing.T) {
 	}
 	if _, err := os.Stat("nope.db"); err == nil {
 		t.Error("a file was made")
+	}
+}
+
+// #924: two servers, users or databases that a URL leads to are two connections, each with what is stored for it.
+func TestPickURLHasANameOfItsOwn(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	st, _ := store.LoadState(filepath.Join(t.TempDir(), "state.json"))
+	hist := &store.History{Dir: t.TempDir()}
+	const old = "127.0.0.1/shop"
+	st.TouchConnected(old)
+	st.SetOpenTabs(old, []store.OpenTab{{Kind: "sql", Text: "DELETE FROM ck"}})
+	hist.Append(old, store.HistoryEntry{SQL: "select 1"})
+	open := func(arg string, saved ...config.Connection) config.Connection {
+		t.Helper()
+		c, err := pick(&ui.Deps{State: st, Hist: hist, Conns: saved}, arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if c := open("mariadb://root:secret@127.0.0.1:3307/shop"); c.Name != "mariadb://root@127.0.0.1:3307/shop" || len(st.OpenTabs(c.Name)) != 0 {
+		t.Errorf("another port: %q has %v", c.Name, st.OpenTabs(c.Name))
+	}
+	mine := config.Connection{Name: old, Driver: config.MySQL, Host: "127.0.0.1", User: "root", Database: "shop", SafeMode: "alert"}
+	if c := open("mysql://root:secret@127.0.0.1:3306/shop", mine); c.Name != old || c.SafeMode != "alert" {
+		t.Errorf("the saved connection to that place: %+v", c)
+	}
+	if c := open("mysql://other@127.0.0.1/shop", mine); c.Name != "mysql://other@127.0.0.1/shop" || c.SafeMode != "" || len(st.OpenTabs(old)) != 1 {
+		t.Errorf("a saved connection to another place: %+v", c)
+	}
+	c := open("mysql://root:secret@127.0.0.1:3306/shop")
+	if h, _ := hist.List(c.Name, "", 0); c.Name != "mysql://root@127.0.0.1/shop" || len(st.OpenTabs(c.Name)) != 1 || len(h) != 1 {
+		t.Errorf("%q has not what an older version stored: %v, %v", c.Name, st.OpenTabs(c.Name), h)
+	}
+	if c := open("mysql://root@127.0.0.1:3307/shop?name=127.0.0.1/shop"); c.Name != old {
+		t.Errorf("a name in the URL is kept: %q", c.Name)
 	}
 }
