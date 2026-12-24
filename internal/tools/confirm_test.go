@@ -25,6 +25,9 @@ func TestConfirmGoesByTheKindOfTheChanges(t *testing.T) {
 			t.Errorf("%d changes, %d statements: %q, want %q", len(c.changes), c.n, got, c.want)
 		}
 	}
+	if n := TablesDropped([]db.Statement{{Text: `DROP TABLE "a"`}, {Text: `DROP TYPE "b"`}}); n != 1 {
+		t.Errorf("a type is no table: %d", n)
+	}
 	if got := ConfirmDrops(1, 3); got != "This drops 1 table. This cannot be undone." || ConfirmDrops(0, 3) != "" {
 		t.Errorf("drops: %q", got)
 	}

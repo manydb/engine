@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -27,17 +26,6 @@ func chPair(t *testing.T) (a, b db.Session) {
 		exec(t, out[i], "USE "+n)
 	}
 	return out[0], out[1]
-}
-
-// diffLeft is the diff and what it leaves out.
-func diffLeft(t *testing.T, s db.Session, from, to []db.TableDef) ([]db.Statement, NotPlanned) {
-	t.Helper()
-	got, err := SchemaDiff(from, to, s.PlanTable, s.Caps().Dialect)
-	var left NotPlanned
-	if err != nil && !errors.As(err, &left) {
-		t.Fatal(err)
-	}
-	return got, left
 }
 
 // TestClickHouseDiff: every pair is planned, sent, compared by the server's own text, diffed again, and taken back (#922).
@@ -87,7 +75,7 @@ func TestClickHouseDiff(t *testing.T) {
 		{"password", "", "CREATE DICTIONARY d (id UInt64, v String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 's' USER 'manydb' PASSWORD 'manydb')) LAYOUT(FLAT()) LIFETIME(0)", "", "d: its definition has a password that ClickHouse does not show"},
 		{"materialized view", "CREATE TABLE s (id UInt64) ENGINE = MergeTree ORDER BY id; CREATE MATERIALIZED VIEW same ENGINE = MergeTree ORDER BY id AS SELECT id FROM s; CREATE MATERIALIZED VIEW other ENGINE = MergeTree ORDER BY id AS SELECT id FROM s; CREATE MATERIALIZED VIEW old ENGINE = Log AS SELECT id FROM s",
 			"CREATE TABLE s (id UInt64) ENGINE = MergeTree ORDER BY id; CREATE MATERIALIZED VIEW same ENGINE = MergeTree ORDER BY id AS SELECT id FROM s; CREATE MATERIALIZED VIEW other ENGINE = MergeTree ORDER BY id AS SELECT id + 1 AS id FROM s; CREATE MATERIALIZED VIEW new ENGINE = Log AS SELECT id FROM s",
-			"", "new: it is only in the other schema, and a schema diff does not plan materialized views: create it by hand\nother: it is not the same in both, and a schema diff does not plan materialized views: compare the two by hand\nold: it is only here"},
+			"", "materialized views: only in the other schema: new; only here: old; different: other"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -101,16 +89,16 @@ func TestClickHouseDiff(t *testing.T) {
 			text := func(s db.Session) string { // of every table, as the server writes it
 				var out []string
 				for _, d := range read(t, s, "") {
-					if !d.Spec.View {
+					if d.Spec != nil {
 						out = append(out, strings.NewReplacer(s.CurrentDatabase(), "DB", " defaultValueOfTypeName('String')", "").Replace(d.Spec.Line))
 					}
 				}
 				slices.Sort(out)
 				return strings.Join(out, "\n")
 			}
-			before, goal := read(t, a, ""), read(t, b, "")
+			before, goal := schemaOf(t, a, ""), schemaOf(t, b, "")
 			was := text(a)
-			up, left := diffLeft(t, a, before, goal)
+			up, left := compared(t, a, before, goal)
 			t.Logf("left: %s", left)
 			for _, st := range up {
 				t.Log(st.Text)
@@ -118,15 +106,15 @@ func TestClickHouseDiff(t *testing.T) {
 			if c.left == "" && len(left) > 0 || !strings.Contains(left.Error(), c.left) || c.left == "" && len(up) == 0 {
 				t.Fatalf("%d statements, left out: %q", len(up), left)
 			}
-			m, merr := PlanMigration(before, goal, a.PlanTable, MigrationOptions{Dialect: "clickhouse", Drops: true})
+			m, merr := Migrate(before, goal, a.PlanTable, MigrationOptions{Dialect: "clickhouse", Drops: true})
 			if err := a.Apply(context.Background(), up); err != nil {
 				t.Fatal(err)
 			}
 			if c.left == "" && text(a) != text(b) {
 				t.Errorf("after the plan:\n%s\nwant:\n%s", text(a), text(b))
 			}
-			after := read(t, a, "")
-			again, stays := diffLeft(t, a, after, goal)
+			after := schemaOf(t, a, "")
+			again, stays := compared(t, a, after, goal)
 			if len(again) > 0 || c.left == "" && len(stays) > 0 || c.left != "" && len(stays) == 0 {
 				t.Errorf("the second diff: %v, left out: %s", again, stays)
 			}
@@ -137,7 +125,7 @@ func TestClickHouseDiff(t *testing.T) {
 				return
 			}
 			runScript(t, a, m.Text(true))
-			if back, l := diffLeft(t, a, read(t, a, ""), before); len(back) > 0 || len(l) > 0 {
+			if back, l := compared(t, a, schemaOf(t, a, ""), before); len(back) > 0 || len(l) > 0 {
 				t.Errorf("after the down script: %v %s\n%s", back, l, m.Text(true))
 			}
 			if got := text(a); got != was && c.name != "longer sorting key" { // which now names its primary key

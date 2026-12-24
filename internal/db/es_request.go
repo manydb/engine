@@ -135,7 +135,7 @@ func splitES(text string) []Stmt {
 		seg := text[i:body]
 		t := strings.TrimRight(strings.TrimSpace(seg), ";")
 		t = strings.TrimSpace(t)
-		if t != "" && esSkip(t, 0) < len(t) {
+		if b := blanked("elasticsearch", t); strings.TrimLeftFunc(t, blank) != "" && esSkip(b, 0) < len(b) {
 			lead := strings.Index(seg, t) // TrimSpace takes more than " \t\r\n": a no-break space from a web page
 			s := Stmt{Text: t, Start: i + lead, End: i + lead + len(t)}
 			if m := labelRe.FindStringSubmatch(t); m != nil {

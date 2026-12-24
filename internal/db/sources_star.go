@@ -412,8 +412,38 @@ func (t *tracer) walk(toks []sqlTok) {
 	}
 }
 
+// unpivot reads the parentheses of UNPIVOT (v FOR n IN (a, b)): v holds the values of the listed columns, n their names. With
+// several value columns, UNPIVOT ((v, w) FOR n IN ((a, b), (c, d))), each may hold any of them.
+func (t *tracer) unpivot(toks []sqlTok, open, end int) bool {
+	k := open - 1
+	for k > 0 && toks[k].is("include", "exclude", "nulls") {
+		k--
+	}
+	name := find(toks, open+1, "for")
+	in := find(toks, name, "in")
+	if !toks[k].is("unpivot") || in+1 >= end || !toks[in+1].is("(") {
+		return false
+	}
+	list := toks[in+2 : closing(toks, in+1)]
+	of := t.from(list)
+	if slices.ContainsFunc(list, func(x sqlTok) bool { return x.is("*") }) {
+		of = append(of, UnknownSource)
+	}
+	for _, v := range mentions(toks[open+1 : name]) {
+		t.alias(v, of...)
+		t.given[strings.ToLower(v)] = true
+	}
+	for _, n := range mentions(toks[name+1 : in]) {
+		t.given[strings.ToLower(n)] = true
+	}
+	return true
+}
+
 // columnList reads the names between the parentheses at open and end as new ones for the columns of what stands before them.
 func (t *tracer) columnList(toks []sqlTok, open, end int, from bool) {
+	if t.unpivot(toks, open, end) {
+		return
+	}
 	var names []string
 	for _, part := range commas(toks[open+1 : end]) {
 		if len(part) == 0 || !part[0].ident() && !part[0].str || len(part) > 1 && !part[1].ident() { // a, or a and its type

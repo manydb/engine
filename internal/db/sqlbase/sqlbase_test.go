@@ -288,6 +288,36 @@ func TestApplyAtomicityAndWording(t *testing.T) {
 	}
 }
 
+// #927: the index of a UNIQUE constraint goes and comes with the constraint.
+func TestPlanTableUniqueConstraint(t *testing.T) {
+	s := session(engine(), &backend{failAt: -1}, nil)
+	cols := []db.Column{{Name: "a", OrigName: "a", Type: "int"}, {Name: "b", OrigName: "b", Type: "int"}}
+	uq := db.Index{Name: "uq", Columns: []string{"a"}, Unique: true, Constraint: "UNIQUE NONCLUSTERED"}
+	with := func(ix ...db.Index) *db.TableDef { return &db.TableDef{Name: "t", Columns: cols, Indexes: ix} }
+	const tb, drop = `ALTER TABLE "public"."t" `, `ALTER TABLE "public"."t" DROP CONSTRAINT "uq"`
+	for _, c := range []struct {
+		old, new *db.TableDef
+		want     []string
+	}{
+		{with(uq), with(), []string{drop}},
+		{with(), with(uq), []string{tb + `ADD CONSTRAINT "uq" UNIQUE NONCLUSTERED ("a")`}},
+		{with(uq), with(db.Index{Name: "uq", Columns: []string{"a", "b"}, Unique: true}), []string{drop, tb + `ADD CONSTRAINT "uq" UNIQUE NONCLUSTERED ("a", "b")`}}, // from a form, which does not know it
+		{with(uq), with(db.Index{Name: "uq", Columns: []string{"a"}}), []string{drop, `CREATE INDEX "uq" ON "public"."t" ("a")`}},
+		{nil, with(uq), []string{"CREATE TABLE \"public\".\"t\" (\n  \"a\" int NOT NULL,\n  \"b\" int NOT NULL,\n  CONSTRAINT \"uq\" UNIQUE NONCLUSTERED (\"a\")\n)"}},
+	} {
+		st, err := s.PlanTable(c.old, c.new)
+		var got []string
+		for i, x := range st {
+			if got = append(got, x.Text); c.old != nil && x.Undo == "" {
+				t.Errorf("statement %d has no way back: %s", i, x.Text)
+			}
+		}
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("got %q %v, want %q", got, err, c.want)
+		}
+	}
+}
+
 func TestGenericPlanTable(t *testing.T) {
 	e := engine()
 	s := session(e, &backend{failAt: -1}, nil)

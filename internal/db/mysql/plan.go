@@ -495,6 +495,11 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 			}
 		}
 	}
+	for _, c := range old.Checks {
+		if new.Exact && !slices.Contains(new.Checks, c) {
+			clauses = append(clauses, "DROP CONSTRAINT "+q(c.Name))
+		}
+	}
 	for _, c := range old.Columns {
 		if !kept[c.Name] {
 			clauses = append(clauses, "DROP COLUMN "+q(c.Name))
@@ -577,6 +582,11 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 			return nil, err
 		}
 		clauses = append(clauses, "ADD "+t)
+	}
+	for _, c := range new.Checks {
+		if new.Exact && !slices.Contains(old.Checks, c) {
+			clauses = append(clauses, "ADD "+checkSQL(c))
+		}
 	}
 	spread := "" // it comes last, without a comma, and has to be done before a foreign key: a partitioned table has none
 	if a, b := partitionText(old.Partition.By), partitionText(new.Partition.By); a != b && b == "" {
@@ -878,6 +888,9 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		}
 		parts = append(parts, s)
 	}
+	for _, c := range t.Checks {
+		parts = append(parts, checkSQL(c))
+	}
 	for _, fk := range t.ForeignKeys {
 		s, err := fkSQL(fk)
 		if err != nil {
@@ -891,6 +904,8 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	}
 	return stmts(text), nil
 }
+
+func checkSQL(c db.Check) string { return "CONSTRAINT " + q(c.Name) + " " + c.Def }
 
 func sameIndex(a, b db.Index) bool {
 	special := func(x db.Index) string {

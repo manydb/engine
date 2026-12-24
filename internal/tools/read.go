@@ -31,17 +31,7 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 			total++
 		}
 	}
-	specer, _ := sess.(db.TableSpecer)
 	for _, o := range objs {
-		if o.Kind == db.KindMatView && specer != nil {
-			spec, err := specer.TableSpec(ctx, o.ObjRef)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", o.Name, err)
-			}
-			if spec != nil && spec.View {
-				out = append(out, db.TableDef{Schema: schema, Name: o.Name, Spec: spec})
-			}
-		}
 		if o.Kind != db.KindTable {
 			continue
 		}
@@ -91,12 +81,17 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s foreign keys: %w", o.Name, err)
 			}
 		}
+		if cr, ok := sess.(db.CheckReader); ok {
+			if d.Checks, err = cr.Checks(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+		}
 		if ts, ok := sess.(db.TableSourcer); ok {
 			if d.Source, err = ts.TableSource(ctx, o.ObjRef); err != nil {
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 		}
-		if specer != nil {
+		if specer, ok := sess.(db.TableSpecer); ok {
 			if d.Spec, err = specer.TableSpec(ctx, o.ObjRef); err != nil {
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
