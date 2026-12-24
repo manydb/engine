@@ -1,9 +1,11 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const useGap = `(?:\s|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*(?:[^*]|\*+[^*/])*\*+/)`
@@ -80,6 +82,27 @@ func fillsCopy(dialect, stmt string) bool {
 	}
 	w := upper(scanN(dialect, stmt, 1))
 	return len(w) > 0 && (w[0] == "CREATE" || w[0] == "INSERT")
+}
+
+var makesCopyRe = regexp.MustCompile("(?i)^" + useGap + `*(create\s+table|insert\s+into)\s+("` + CopyPrefix + `(?:[^"]|"")*")`)
+
+// DropFailedCopy drops the empty copy that a run leaves behind when filling it fails, so that the same statements can be run
+// again. before is the statement that ran just ahead of failed in the same run: only a copy that it made is dropped. The answer
+// is for the reader, "" when there was nothing to do.
+func DropFailedCopy(sess Session, before, failed string) string {
+	if d := sess.Caps().Dialect; !fillsCopy(d, before) || !fillsCopy(d, failed) {
+		return ""
+	}
+	made, filled := makesCopyRe.FindStringSubmatch(before), makesCopyRe.FindStringSubmatch(failed)
+	if made == nil || filled == nil || made[2] != filled[2] || !strings.EqualFold(made[1][:6], "create") || !strings.EqualFold(filled[1][:6], "insert") {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // of its own: the run may have been cancelled
+	defer cancel()
+	if _, err := sess.Exec(ctx, "DROP TABLE "+made[2], 0); err != nil {
+		return fmt.Sprintf("The copy %s is still there (%v): drop it before you run this again.", made[2], err)
+	}
+	return fmt.Sprintf("The copy %s was dropped again.", made[2])
 }
 
 // HaltsRun reports a statement whose failure ends the run, whatever return_on_error says: the ones after it would run in
