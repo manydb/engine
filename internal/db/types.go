@@ -168,9 +168,11 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
-	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
-	// server and never taken from a client.
+	// Constraint is the definition of the constraint that the index stands behind, as SQL: all of it on PostgreSQL, what comes
+	// before the columns ("UNIQUE CLUSTERED") on SQL Server, Oracle and DuckDB. It is read from the server and never taken from a
+	// client.
 	Constraint string `json:"-"`
+	AutoName   bool   `json:"-"` // the server made up the name, which is another one in every schema
 }
 
 // Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits

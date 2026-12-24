@@ -55,6 +55,8 @@ var engine = &sqlbase.Engine{
 	Indexes:     indexes,
 	Triggers:    triggers,
 	ForeignKeys: foreignKeys,
+	Checks:      checks,
+	Rest:        rest,
 	DDL:         ddl,
 	Estimate:    estimate,
 	Admin:       admin,

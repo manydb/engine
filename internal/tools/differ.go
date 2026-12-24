@@ -478,6 +478,17 @@ func align(o, t db.TableDef) db.TableDef {
 	}
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
 	t.Indexes = append([]db.Index(nil), t.Indexes...)
+	for i := range t.Indexes { // a constraint without a name of its own has another one in every schema
+		ix := &t.Indexes[i]
+		named := func(d *db.TableDef, name string) bool {
+			return has(d.Indexes, func(x db.Index) bool { return x.Name == name })
+		}
+		for _, ox := range o.Indexes {
+			if ix.Constraint != "" && ox.Constraint != "" && !ix.Primary && !ox.Primary && (ix.AutoName || ox.AutoName) && !named(&o, ix.Name) && !named(&t, ox.Name) && sameIndex(ox, *ix) {
+				ix.Name = ox.Name
+			}
+		}
+	}
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
 		for _, ox := range o.Indexes {
