@@ -61,6 +61,9 @@ type Dialect struct {
 	nested map[string]string
 	// shown are the expressions for the text that cells show, of the columns where CastText gives another.
 	shown map[string]string
+	// bind, bindKey and noList are those columns of CockroachDB, see Column.
+	bind, bindKey map[string][]string
+	noList        map[string]bool
 	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.
 	number map[string]string
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.

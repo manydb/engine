@@ -156,8 +156,8 @@ func TestIntegrationMetadata(t *testing.T) {
 			}
 		}
 	}
-	ddl("orders", db.KindTable, `CREATE TABLE "public"."orders"`, `"id" integer DEFAULT nextval('orders_id_seq'::regclass) NOT NULL`, `"total" numeric(10,2) NOT NULL`, "PRIMARY KEY (id)",
-		"FOREIGN KEY (customer_id) REFERENCES customers(id) ON UPDATE CASCADE ON DELETE CASCADE", "CREATE INDEX orders_status_idx ON public.orders USING btree (status);")
+	ddl("orders", db.KindTable, `CREATE TABLE "public"."orders"`, `"id" integer DEFAULT nextval('public.orders_id_seq'::regclass) NOT NULL`, `"total" numeric(10,2) NOT NULL`, "PRIMARY KEY (id)",
+		"FOREIGN KEY (customer_id) REFERENCES public.customers(id) ON UPDATE CASCADE ON DELETE CASCADE", "CREATE INDEX orders_status_idx ON public.orders USING btree (status);")
 	ddl("customers", db.KindTable, "UNIQUE (email)")
 	ddl("paid_orders", db.KindView, `CREATE OR REPLACE VIEW "public"."paid_orders" AS`, "status = 'paid'")
 	ddl("order_totals", db.KindMatView, "CREATE MATERIALIZED VIEW", "sum(total)")
@@ -582,8 +582,8 @@ func TestIntegrationSerialDDL(t *testing.T) {
 	must(s.Exec(ctx, "CREATE SEQUENCE "+name+"_s", 0))
 	must(s.Exec(ctx, "CREATE TABLE "+name+" (id serial PRIMARY KEY, n integer NOT NULL DEFAULT nextval('"+name+"_s'))", 0))
 	ddl := must(s.Script(ctx, db.ScriptCreate, db.ObjRef{Name: name, Kind: db.KindTable}))
-	if !strings.Contains(ddl, `"id" integer DEFAULT nextval('`+name+`_id_seq'::regclass) NOT NULL`) || !strings.Contains(ddl, "CREATE SEQUENCE IF NOT EXISTS ") ||
-		!strings.Contains(ddl, " OWNED BY ") || !strings.Contains(ddl, "DEFAULT nextval('"+name+"_s'::regclass)") {
+	if !strings.Contains(ddl, `"id" integer DEFAULT nextval('public.`+name+`_id_seq'::regclass) NOT NULL`) || !strings.Contains(ddl, "CREATE SEQUENCE IF NOT EXISTS ") ||
+		!strings.Contains(ddl, " OWNED BY ") || !strings.Contains(ddl, "DEFAULT nextval('public."+name+"_s'::regclass)") {
 		t.Fatalf("ddl:\n%s", ddl)
 	}
 	// the copy must run where the serial's sequence does not exist (dropping the table drops it)

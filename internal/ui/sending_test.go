@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"manydb/internal/config"
 	"manydb/internal/db"
 )
@@ -131,4 +133,40 @@ func TestCancelOfABatchThatIsNotAtomic(t *testing.T) {
 	}
 	h.pump(w.handle(wsMsg{ws: w.id, tab: -2, gen: w.gen, msg: applyDoneMsg{err: errors.New("context canceled")}}))
 	h.want("may have been applied")
+}
+
+// #842: a tab whose edits are on their way to the server is not closed, and nothing says that they are lost.
+func TestNothingClosesTheTabThatIsSent(t *testing.T) {
+	h, sql, table := blockedCommit(t)
+	w := h.a.ws()
+	n, pending := len(w.tabs), table.grid.PendingRows()
+	for name, act := range map[string]func(){
+		"close":      func() { h.run("close_tab") },
+		"close all":  func() { h.run("close_all_tabs") },
+		"reload":     func() { h.run("reload") },
+		"reload tab": func() { h.run("reload_tab") },
+		"sort":       func() { h.press("s") },
+		"filter":     func() { h.pump(table.applyFilters()) },
+		"import":     func() { h.pump(w.guardRows(table.ref, func() tea.Cmd { t.Error("the import ran"); return nil })) },
+		"database":   func() { h.pump(w.openDatabase("other")) },
+		"disconnect": func() { h.run("disconnect") },
+		"truncate":   func() { h.run("truncate") },
+		"discard":    func() { h.run("discard") },
+		"bulk update": func() {
+			h.pump(w.previewStatements("x", []db.Statement{{Text: "UPDATE t SET a = 1"}}, nil))
+			h.press("enter")
+		},
+	} {
+		h.a.toast = ""
+		act()
+		if !strings.Contains(h.a.toast, "a change is still being sent") || len(h.a.overlays) > 0 || len(w.tabs) != n || table.grid.PendingRows() != pending {
+			t.Errorf("%s: says %q, %d dialogs, %d tabs, %d pending", name, h.a.toast, len(h.a.overlays), len(w.tabs), table.grid.PendingRows())
+		}
+	}
+	if w.unsaved() != 0 {
+		t.Error("the edits count as lost")
+	}
+	w.selectTab(indexOf(w.tabs, sql)) // another tab can be closed
+	h.run("close_tab")
+	h.want("Close it and roll back?")
 }
