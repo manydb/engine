@@ -23,7 +23,7 @@ func capsFor(c db.Capabilities) clientCaps {
 // refused is what this connection has no use for, action by action (menus.Refused): the browser says the sentence, as the terminal does.
 func (ss *session) refused() map[string]string {
 	_, server := ss.o.Sess.(db.SQLBackup)
-	return menus.Refused(ss.conn, ss.o.Sess.Caps(), server)
+	return menus.Refused(ss.connection(), ss.o.Sess.Caps(), server)
 }
 
 // refuse is refused for the routes behind those actions.
