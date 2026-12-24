@@ -804,6 +804,9 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 
 // Exec runs a raw `{...}` command or Mongo-shell JavaScript.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("mongo", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	t := strings.TrimSpace(stmt)
 	if !db.IsReadOnly("mongo", stmt) {

@@ -1036,14 +1036,6 @@ func (ss *session) addHistory(e store.HistoryEntry) {
 	}
 }
 
-// addCommit writes a save of stmts, which ran on sess, to the history. e has its other fields.
-func (ss *session) addCommit(sess db.Session, stmts []db.Statement, dur time.Duration, e store.HistoryEntry) {
-	e.Database = sess.CurrentDatabase()
-	for _, e := range commitlog.Entries(sess.Caps().Lexer(), stmts, dur, e) {
-		ss.addHistory(e)
-	}
-}
-
 func (s *Server) dropResult(ss *session, r *http.Request) (any, error) {
 	ss.dropResult(r.PathValue("rid"))
 	return nil, nil
@@ -1277,14 +1269,25 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	ss.apply = nil // nothing is left to stop
 	stopped := run.stopped
 	ss.mu.Unlock()
+	dur := time.Since(start)
+	for _, e := range commitlog.History(context.WithoutCancel(actx), sess, stmts, dur, rows, err) { // a cancel that came too late must not cost the record
+		ss.addHistory(e)
+	}
 	if err != nil {
 		saved := db.SavedChanges(stmts, err)
+		done := db.Done(err)
+		for i, st := range stmts {
+			if done[i] {
+				ss.srv.con.add(ss.name(), st.Shown())
+			}
+		}
 		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
-			for _, st := range stmts {
-				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
+			for i, st := range stmts {
+				if !done[i] {
+					ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
+				}
 			}
-			ss.addCommit(sess, stmts, time.Since(start), store.HistoryEntry{Original: rows.String(), Commit: randID(6), Unknown: true})
 			ss.clearColCache()
 			if p.src != "" {
 				ss.dropResult(p.src)
@@ -1307,16 +1310,9 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		}
 		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
 	}
-	dur := time.Since(start)
-	rows.After(context.WithoutCancel(actx), sess) // a cancel that came too late must not cost the record
-	orig, commit := rows.String(), ""
-	if orig != "" {
-		commit = randID(6)
-	}
 	for _, st := range stmts {
 		ss.srv.con.add(ss.name(), st.Shown())
 	}
-	ss.addCommit(sess, stmts, dur, store.HistoryEntry{Original: orig, Commit: commit})
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
 		ss.dropResult(p.src)
