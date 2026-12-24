@@ -400,6 +400,36 @@ func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partiti
 	return p, nil
 }
 
+// ColumnDetails reads the collation, storage, compression and comment of every column. to_jsonb: no compression before PostgreSQL 14.
+func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
+	ref, out := s.ref(ref), map[string]db.ColumnProps{}
+	word := func(col string) string {
+		return `CASE ` + col + ` WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'x' THEN 'EXTENDED' WHEN 'm' THEN 'MAIN' ELSE '' END`
+	}
+	props := word("a.attstorage") + ", " + word("t.typstorage") + `, CASE to_jsonb(a)->>'attcompression' WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' ELSE '' END, coalesce(col_description(c.oid, a.attnum), '')`
+	coll := `quote_ident(ln.nspname) || '.' || quote_ident(l.collname)`
+	if s.crdb { // no schemas for collations, and no statement for the rest in crdbAlter
+		props, coll = `'', '', '', ''`, `quote_ident(l.collname)`
+	}
+	err := s.query(ctx, `SELECT a.attname::text, CASE WHEN a.attcollation <> t.typcollation THEN coalesce(`+coll+`, '') ELSE '' END, `+props+`
+		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_type t ON t.oid = a.atttypid
+		LEFT JOIN pg_collation l ON l.oid = a.attcollation LEFT JOIN pg_namespace ln ON ln.oid = l.collnamespace
+		WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		var name string
+		var p db.ColumnProps
+		err := r.Scan(&name, &p.Collation, &p.Storage, &p.TypeStorage, &p.Compression, &p.Comment)
+		out[name] = p
+		return err
+	})
+	if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42883" || pe.Code == "42P01") { // a relative without that catalog
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("column details of %s: %w", ref.Name, err)
+	}
+	return out, nil
+}
+
 func (s *session) indexDefs(ctx context.Context, ref db.ObjRef) ([]string, error) {
 	defs, err := s.strings(ctx, `SELECT pg_get_indexdef(i.indexrelid) || ';' FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace

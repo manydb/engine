@@ -1668,7 +1668,8 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 	}
 	left := th.segmented(names, keys, active)
-	right := ""
+	// short is right without what can be left out, when it has a warning that has to stay
+	right, short := "", ""
 	if t.ws.applying { // a commit can wait for another session's lock for a long time
 		right = th.Warn.Render(t.ws.a.spinner()) + th.Dim.Render(" sending changes")
 	} else if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
@@ -1703,18 +1704,28 @@ func (t *tableTab) footer(th Theme, W int) string {
 		if t.pageSort != "" {
 			parts = append(parts, th.Warn.Render("only this page sorted"))
 		}
+		sep := th.Dim.Render(" · ")
+		if t.unordered || t.pageSort != "" {
+			short = strings.Join(parts, sep)
+		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))
 		}
 		if t.offset > 0 || t.hasNextPage() {
 			parts = append(parts, th.chips(t.keyFor("page_settings"), "pages"))
 		}
-		right = strings.Join(parts, th.Dim.Render(" · "))
+		right = strings.Join(parts, sep)
 	}
 	gap := W - width(left) - width(right) - 1
 	if gap < 1 { // not enough room for the keys: names only, the frame hint still lists the keys
 		left = th.segmented(names, nil, active)
 		gap = W - width(left) - width(right) - 1
+	}
+	if gap < 1 && short != "" {
+		if right, gap = short, W-width(left)-width(short)-1; gap < 1 {
+			left = th.segmented(names[active:active+1], nil, 0)
+			gap = W - width(left) - width(right) - 1
+		}
 	}
 	if gap < 1 {
 		return fit(left+" "+right, W)
