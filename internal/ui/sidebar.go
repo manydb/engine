@@ -154,6 +154,14 @@ func (s *sidebar) rowsFrom() rowsFrom {
 	return f
 }
 
+// reset empties the list for the database the session is on now: what it shows, and what it is searched for, belong to the
+// one before. The schema is the session's, so that a bare name in the editor means the table that is listed.
+func (s *sidebar) reset() {
+	s.objs, s.total, s.schemas, s.schema, s.sel, s.top = nil, 0, nil, s.w.sess.CurrentSchema(), 0, 0
+	s.q.Set("")
+	s.searching = false
+}
+
 func newSidebar(w *Workspace) *sidebar {
 	return &sidebar{w: w, find: finder{w: w}, loading: true, schema: w.sess.CurrentSchema()}
 }
@@ -294,7 +302,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		if m.err != nil {
 			return s.w.a.fail(m.err)
 		}
-		s.schema, s.sel, s.top = m.name, 0, 0
+		s.schema, s.sel, s.top = s.w.sess.CurrentSchema(), 0, 0 // not m.name: a reconnect may have ended meanwhile
+		s.w.forgetNames()
 		return s.load()
 	case dbSwitchedMsg:
 		s.w.switching = false
@@ -309,8 +318,9 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		s.w.tabs, s.w.cur, s.w.focusSB = nil, 0, true
 		s.w.panes.reset()
 		s.w.away = nil
-		s.sel, s.top, s.w.shown = 0, 0, s.w.sess.CurrentDatabase()
+		s.w.shown = s.w.sess.CurrentDatabase()
 		s.w.forget(nil)
+		s.reset()
 		return tea.Batch(s.load(), s.w.a.did("now using %s", m.name))
 	}
 	if cmd, ok := s.w.handleGlobal(msg); ok {

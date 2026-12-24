@@ -280,7 +280,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	// importing writes to the table, so it goes through safe mode like any other write
 	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
-	return w.gate(gate, func() tea.Cmd {
+	run := func() tea.Cmd {
 		var rows int64
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			f, err := os.Open(path)
@@ -295,19 +295,32 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 			})
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
+			later := ""
 			if o.CreateTable || o.Documents || o.Source == "sql" { // on a document engine a new collection, or new fields
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
 			}
 			for _, t := range w.tabs {
-				if tt, ok := t.(*tableTab); ok && tt.ref == o.Table {
+				tt, ok := t.(*tableTab)
+				switch {
+				case !ok || tt.ref != o.Table:
+				case tt.grid.Editing() || w.sends(tt): // a load would close the cell editor, or mix up the edits that are being sent
+					later = "; reload " + o.Table.Name + " to see them"
+				default:
+					tt.carry = true // what was edited while the import ran
 					cmds = append(cmds, tt.load())
 				}
 			}
 			if o.Source == "sql" { // the file names its own tables
-				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path), tea.Batch(cmds...)
+				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path) + later, tea.Batch(cmds...)
 			}
-			return fmt.Sprintf("processed %d rows into %s", rows, o.Table.Name), tea.Batch(cmds...)
+			return fmt.Sprintf("processed %d rows into %s%s", rows, o.Table.Name, later), tea.Batch(cmds...)
 		})
+	}
+	return w.gate(gate, func() tea.Cmd {
+		if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask about edits
+			return run()
+		}
+		return w.guardRows(o.Table, run)
 	})
 }

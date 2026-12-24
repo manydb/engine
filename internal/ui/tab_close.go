@@ -209,9 +209,13 @@ func (w *Workspace) openTx() (names []string) {
 	return names
 }
 
-// unsaved counts the tabs with pending edits; an open transaction alone is openTx's.
+// unsaved counts the tabs with pending edits; an open transaction alone is openTx's, and nobody can say yet whether edits
+// that are being sent are lost.
 func (w *Workspace) unsaved() (n int) {
 	for _, t := range w.tabs {
+		if w.sends(t) {
+			continue
+		}
 		if q, ok := t.(*queryTab); ok && !q.unsaved() && !q.fileDirty() || !t.Dirty() {
 			continue
 		}
@@ -250,6 +254,16 @@ func (w *Workspace) dirtyTables(refs ...db.ObjRef) (n int) {
 		}
 	}
 	return n
+}
+
+// tableRefs are the tables that are open in a tab.
+func (w *Workspace) tableRefs() (refs []db.ObjRef) {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok {
+			refs = append(refs, tt.ref)
+		}
+	}
+	return refs
 }
 
 // lostNote is the warning a drop or truncate form shows when it takes unsaved edits with it.
