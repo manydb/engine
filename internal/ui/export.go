@@ -78,7 +78,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		}
 		return export.Options{Format: f, CSV: csv, Columns: ecols, Gzip: v["gzip"] == "true" && !export.Binary(f), Table: name, Dialect: w.caps.Lexer(),
 			NoHeader: f == "csv" && v["header"] == "false", NullAs: nullAs,
-			Structure: v["structure"] == "true" && f == "sql", Drop: v["drop"] == "true" && f == "sql"}
+			Invisible: v["invisible"] == "true", Structure: v["structure"] == "true" && f == "sql", Drop: v["drop"] == "true" && f == "sql"}
 	}
 	sql := func(v map[string]string) bool { return v["format"] == "sql" && export.SQLStructure(w.caps.Lexer()) }
 	isCSV := func(v map[string]string) bool { return v["format"] == "csv" }
@@ -105,6 +105,23 @@ func (w *Workspace) exportAction() tea.Cmd {
 	}
 	if len(cols) > 0 && ref != nil {
 		fields = append(fields, formField{Key: "hidden", Label: "Include hidden columns", Kind: fBool, Value: "true"})
+	}
+	if ref != nil {
+		var names []string
+		for _, c := range w.meta[*ref] {
+			if c.Invisible {
+				names = append(names, c.Name)
+			}
+		}
+		label := "Include INVISIBLE columns"
+		if len(names) > 0 {
+			label += " (" + strings.Join(names, ", ") + ")"
+		} else if w.meta[*ref] == nil {
+			label += ", if any"
+		}
+		if len(names) > 0 || w.meta[*ref] == nil && w.caps.Dialect == "oracle" {
+			fields = append(fields, formField{Key: "invisible", Label: label, Kind: fBool, Show: func(v map[string]string) bool { return v["page"] != "true" }})
+		}
 	}
 	if len(all) > 1 {
 		fields = append(fields, formField{Key: "all", Label: "All result tabs (one file each: name-1, name-2...)", Kind: fBool})

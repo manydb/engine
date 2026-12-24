@@ -61,7 +61,11 @@ func (t *queryTab) explain() tea.Cmd {
 }
 
 func (t *queryTab) showExplain(m explainMsg) tea.Cmd {
-	t.ws.record(m.stmt, "editor", m.took, m.err)
+	if t.sensitive() {
+		t.ws.log(m.stmt, m.took, m.err)
+	} else {
+		t.ws.record(m.stmt, "editor", m.took, m.err)
+	}
 	if m.err != nil {
 		return t.ws.a.fail(m.err)
 	}

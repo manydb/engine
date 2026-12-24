@@ -14,6 +14,7 @@ import (
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mdb "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -83,7 +84,7 @@ func (s *session) newShell(ctx context.Context) (*shell, error) {
 	sh.vm.SetMaxCallStackSize(maxCalls)
 	sh.vm.Set("__op", sh.opNative)
 	sh.vm.Set("__run", sh.runNative)
-	sh.vm.Set("__oid", func() string { return bson.NewObjectID().Hex() })
+	newIDs(sh.vm)
 	sh.vm.Set("__print", func(t string) { sh.out = append(sh.out, t) })
 	sh.vm.Set("__db", s.CurrentDatabase())
 	for _, p := range []*goja.Program{vals, prog} {
@@ -104,6 +105,12 @@ func (s *session) newShell(ctx context.Context) (*shell, error) {
 		}
 	}()
 	return sh, nil
+}
+
+// newIDs gives values.js what ObjectId() and UUID() without an argument make.
+func newIDs(vm *goja.Runtime) {
+	vm.Set("__oid", func() string { return bson.NewObjectID().Hex() })
+	vm.Set("__uuid", uuid.NewString)
 }
 
 func (sh *shell) Close() { close(sh.done) }
@@ -182,6 +189,7 @@ func parseDoc(text string) (bson.D, error) {
 		return nil, err
 	}
 	vm := goja.New()
+	newIDs(vm)
 	if _, err := vm.RunProgram(vals); err != nil {
 		return nil, err
 	}

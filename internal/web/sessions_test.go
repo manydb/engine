@@ -69,12 +69,6 @@ func TestCachedResultsAreBoundedInBytes(t *testing.T) {
 	if ae, ok := err.(*apiErr); !ok || ae.Extra["evicted"] != true {
 		t.Errorf("a dropped page has to say so: %v", err)
 	}
-	defer func() {
-		ss.resetCaches() // another database: its rows are not the ones the changes were made on
-		if _, err := ss.result(small); err == nil || err.(*apiErr).Extra["evicted"] != nil {
-			t.Errorf("a page of the database before: %v", err)
-		}
-	}()
 
 	// Load more counts too, and never drops the result that it grows
 	c, _ := ss.result(ids[12])

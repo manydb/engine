@@ -476,9 +476,17 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.start(stmts) })
 		})
 	}
+	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
-		if !r.pinned && r.grid != nil && r.grid.HasPending() {
-			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: go_})
+		if edited(r) {
+			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+				for _, r := range t.res { // now: result_mode = append keeps the results, and the run may still be refused
+					if edited(r) {
+						r.grid.DiscardPending()
+					}
+				}
+				return go_()
+			}})
 			return nil
 		}
 	}
@@ -703,7 +711,11 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 
 // statementDone shows one statement's result and starts the next statement of the batch.
 func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
-	t.ws.recordOn(m.on, t.typed(m.stmt), "editor", m.took, m.err)
+	if sql := t.typed(m.stmt); t.sensitive() {
+		t.ws.log(sql, m.took, m.err)
+	} else {
+		t.ws.recordOn(m.on, sql, "editor", m.took, m.err)
+	}
 	if m.res != nil {
 		for _, l := range strings.Split(m.res.Message, "\n") {
 			if noticeRe.MatchString(l) {

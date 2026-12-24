@@ -410,15 +410,19 @@ func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.D
 			if searchable(c.Type) {
 				cols = append(cols, c.Name)
 			}
-			types = append(types, c.Name, c.Type)
+			composite := ""
+			if c.Composite {
+				composite = "yes"
+			}
+			types = append(types, c.Name, c.Type, composite)
 		}
 		s.colMu.Lock()
 		s.cols[key], s.cols["types\x00"+key] = cols, types
 		s.colMu.Unlock()
 	}
-	cs := make([]db.Column, len(types)/2)
+	cs := make([]db.Column, len(types)/3)
 	for i := range cs {
-		cs[i] = db.Column{Name: types[2*i], Type: types[2*i+1]}
+		cs[i] = db.Column{Name: types[3*i], Type: types[3*i+1], Composite: types[3*i+2] != ""}
 	}
 	return cols, db.PG.WithColumns(cs), nil
 }

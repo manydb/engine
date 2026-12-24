@@ -354,8 +354,9 @@ func (t *tableTab) columnsPicker() tea.Cmd {
 	if len(t.cols) == 0 {
 		return nil
 	}
-	items := make([]checkItem, len(t.cols))
-	for i, c := range t.cols {
+	cols := t.gridCols()
+	items := make([]checkItem, len(cols))
+	for i, c := range cols {
 		items[i] = checkItem{Label: c.Name, Checked: !t.hidden[c.Name]}
 	}
 	t.ws.a.push(&checklistDlg{title: "Visible columns", items: items, onOK: func(items []checkItem) tea.Cmd {

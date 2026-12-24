@@ -28,6 +28,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/db/postgres"
 	"manydb/internal/export"
 )
 
@@ -293,6 +294,9 @@ func ToolForConn(cn config.Connection, restore bool) Tool {
 	return Tool{Name: c[0]}
 }
 
+// host is where the session of a connection without a host goes; for PostgreSQL see postgres.Target.
+func (o Options) host() string { return cmp.Or(o.Conn.Host, "localhost") }
+
 func (o Options) port() string {
 	if p := o.Conn.Port; p != 0 {
 		return strconv.Itoa(p)
@@ -443,9 +447,23 @@ func load(cmd *exec.Cmd, file string, gz bool) *exec.Cmd {
 	}})
 }
 
+// redirects are the variables with which a tool finds a server, a user or a database by itself. They are kept from it: what
+// the connection says goes into the arguments, but PGHOSTADDR wins over -h, and the database of a PGSERVICE over PGDATABASE.
+// PGOPTIONS and the PGSSL ones stay: the session reads them as well.
+var redirects = map[string][]string{
+	config.Postgres:   {"PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE"},
+	config.MySQL:      {"MYSQL_HOST", "MYSQL_TCP_PORT", "MYSQL_UNIX_PORT", "MYSQL_PWD"},
+	config.MariaDB:    {"MYSQL_HOST", "MYSQL_TCP_PORT", "MYSQL_UNIX_PORT", "MYSQL_PWD"},
+	config.Redis:      {"REDISCLI_AUTH"},
+	config.ClickHouse: {"CLICKHOUSE_HOST", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD", "CLICKHOUSE_DATABASE"},
+}
+
 func plain(o Options, env []string, name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.ContainsFunc(redirects[o.Conn.Driver], func(r string) bool { return strings.EqualFold(k, r) })
+	}), env...)
 	return cmd
 }
 
@@ -864,7 +882,14 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 				env = append(env, f[0]+f[1])
 			}
 		}
-		conn := []string{"-h", c.Host, "-p", o.port(), "-U", c.User}
+		if a := c.Options["target_session_attrs"]; a != "" { // which of several hosts
+			env = append(env, "PGTARGETSESSIONATTRS="+a)
+		}
+		host, port, user, err := postgres.Target(c)
+		if err != nil {
+			return nil, err
+		}
+		conn := []string{"-h", host, "-p", port, "-U", user}
 		scope := map[bool][]string{true: {"-a"}, false: nil}[o.DataOnly]
 		if o.SchemaOnly {
 			scope = []string{"-s"}
@@ -884,14 +909,16 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			conn = append(conn, "-d", "dbname='"+strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(d)+"'") // pg_restore without -d prints the script instead of restoring
 			return plain(o, env, tool.Path, append(append(conn, scope...), o.File)...), nil
 		}
-		args := []string{"-h", c.Host, "-p", o.port(), "-U", c.User, "-v", "ON_ERROR_STOP=1"}
+		// -X: the user's psqlrc can move to another database, or turn AUTOCOMMIT off
+		args := append(append([]string{"-X"}, conn...), "-v", "ON_ERROR_STOP=1")
 		if o.Gzip {
 			return load(plain(o, env, tool.Path, args...), o.File, true), nil
 		}
 		return plain(o, env, tool.Path, append(args, "-f", o.File)...), nil
 	case config.MySQL, config.MariaDB:
 		env := []string{"MYSQL_PWD=" + c.Password}
-		args := []string{"-h", c.Host, "-P", o.port(), "-u", c.User}
+		// without --protocol MySQL's tools take localhost for the socket of this machine and ignore the port
+		args := []string{"--protocol=TCP", "-h", o.host(), "-P", o.port(), "-u", c.User}
 		if m := c.SSLMode; m != "" {
 			modes, sep := sslModes, "--ssl-mode="
 			if mariaTool(tool) {
@@ -927,7 +954,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		jobsMu.Unlock()
 		return cmd, nil
 	case config.Mongo:
-		u := url.URL{Scheme: "mongodb", Host: net.JoinHostPort(c.Host, o.port()), Path: "/" + d}
+		u := url.URL{Scheme: "mongodb", Host: net.JoinHostPort(o.host(), o.port()), Path: "/" + d}
 		as := c.Options["authSource"]
 		if c.User != "" {
 			u.User = url.User(c.User)
@@ -1037,14 +1064,18 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if restore {
 			return nil, errors.New("redis restore: stop the server and copy the RDB file into its data directory")
 		}
-		args := []string{"-h", c.Host, "-p", o.port()}
+		args := []string{"-h", o.host(), "-p", o.port()}
 		if c.User != "" {
 			args = append(args, "--user", c.User)
 		}
 		if c.SSLMode != "" && c.SSLMode != "disable" {
 			args = append(args, "--tls")
 		}
-		return dump(plain(o, []string{"REDISCLI_AUTH=" + c.Password}, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false), nil
+		var env []string
+		if c.Password != "" { // an empty one is sent, too, and refused
+			env = []string{"REDISCLI_AUTH=" + c.Password}
+		}
+		return dump(plain(o, env, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false), nil
 	case config.ClickHouse:
 		// shortcut: server-side BACKUP/RESTORE to a disk named "backups" in the server config; File is the
 		// name on that disk, not a local path. Upgrade to a client-side dump if servers lack the disk.
@@ -1053,10 +1084,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			verb, prep = "RESTORE", "FROM"
 		}
 		q := fmt.Sprintf("%s DATABASE %s %s Disk('backups', %s)", verb, db.ClickHouse.Quote(d), prep, db.ClickHouse.Literal(o.File))
-		args := []string{"--host", c.Host, "--port", o.port(), "--query", q}
-		if c.User != "" {
-			args = append(args, "--user", c.User)
-		}
+		args := []string{"--host", o.host(), "--port", o.port(), "--query", q, "--user", cmp.Or(c.User, "default")}
 		return plain(o, []string{"CLICKHOUSE_PASSWORD=" + c.Password}, tool.Path, args...), nil
 	}
 	return nil, fmt.Errorf("backup is not supported for %s", c.Driver)

@@ -267,6 +267,21 @@ func TestShellValues(t *testing.T) {
 	if r, ok := arr[4].(bson.Regex); !ok || r.Pattern != "ab" || r.Options != "i" {
 		t.Errorf("regex: %#v", arr[4])
 	}
+	if f, err := sh.eval(`[UUID(), new UUID(), UUID("01234567-89ab-4cde-8f01-23456789abcd")]`); err != nil {
+		t.Errorf("uuid: %v", err)
+	} else {
+		var got []string
+		for _, v := range f.V.(bson.A) {
+			if b, ok := v.(bson.Binary); !ok || !isUUID(b) || b.Data[6]>>4 != 4 || b.Data[8]>>6 != 2 {
+				t.Errorf("uuid: %#v", v)
+			} else {
+				got = append(got, uuidText(b.Data))
+			}
+		}
+		if len(got) != 3 || got[0] == got[1] || got[2] != "01234567-89ab-4cde-8f01-23456789abcd" {
+			t.Errorf("uuids: %q", got)
+		}
+	}
 	// replacing the shim's globals must not redirect it or crash the process (P1-45)
 	if f, err := sh.eval(`__finish = null; __print = null; delete __op; print("hi"); 7`); err != nil || f.V != int32(7) || len(sh.out) != 1 || sh.out[0] != "hi" {
 		t.Errorf("replaced globals: %+v %v %v", f, err, sh.out)
@@ -329,6 +344,9 @@ func TestParseDoc(t *testing.T) {
 	}
 	if n, ok := d[2].Value.(float64); !ok || !math.Signbit(n) || d[3].Value != int32(0) {
 		t.Errorf("-0 and 0 became %#v and %#v", d[2].Value, d[3].Value)
+	}
+	if d, err = rawFilter(`{a: UUID(), b: ObjectId()}`); err != nil || typeName(d[0].Value) != "uuid" || typeName(d[1].Value) != "objectId" {
+		t.Errorf("new ids: %v %v", d, err)
 	}
 	if _, err := rawFilter(`{a: ISODate('x')}`); err == nil {
 		t.Error("an invalid date became null")

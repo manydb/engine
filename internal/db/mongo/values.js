@@ -1,5 +1,5 @@
 // BSON value helpers, shared by the shell (shim.js) and the restricted raw-filter runtime, which
-// gets nothing else: no db, no natives. __ser renders a value as extended JSON. JSON itself writes NaN and Infinity as null
+// gets nothing else: no db, no natives but the makers of new ids. __ser renders a value as extended JSON. JSON itself writes NaN and Infinity as null
 // and leaves out undefined and functions, and a filter without its field matches every document. So for the server (send)
 // undefined is null, as in mongosh, and a value that has no form is an error.
 (function (g) {
@@ -31,7 +31,7 @@
   g.Int32 = g.NumberInt;
   g.Double = function (n) { n = Number(n); return { "$numberDouble": n === 0 && 1 / n < 0 ? "-0.0" : String(n) }; };
   g.Decimal128 = g.NumberDecimal;
-  g.UUID = function (s) { return { "$uuid": String(s) }; };
+  g.UUID = function (s) { return { "$uuid": s === undefined ? __uuid() : String(s) }; };
   g.BinData = function (t, b) { return { "$binary": { base64: String(b), subType: ("0" + Number(t).toString(16)).slice(-2) } }; };
   g.Timestamp = function (t, i) { return { "$timestamp": { t: Number(t), i: Number(i) } }; };
   g.MinKey = function () { return { "$minKey": 1 }; };
