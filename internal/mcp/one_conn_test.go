@@ -31,6 +31,11 @@ func (l *lender) Pin(context.Context) (db.Session, error) {
 }
 
 func (p *lent) Close() error { p.closed = true; return nil }
+
+// sent is what ran on it, but for the question whether MySQL took all of a transaction back.
+func (p *lent) sent() []string {
+	return slices.DeleteFunc(p.log(), func(s string) bool { return s == "SHOW WARNINGS" })
+}
 func (p *lent) Exec(ctx context.Context, stmt string, n int) (*db.Result, error) {
 	if stmt == "SLEEP" {
 		p.pool.cancel()
@@ -76,7 +81,7 @@ func TestStatementsOfACallShareOneConnection(t *testing.T) {
 			}
 			var pin []string
 			for _, p := range l.lent {
-				pin = append(pin, p.log()...)
+				pin = append(pin, p.sent()...)
 				if !p.closed {
 					t.Error("the connection was not given back")
 				}
@@ -100,7 +105,7 @@ func TestOpenTransactionEndsWithAFailedOrCancelledCall(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "rolled back") {
 			t.Errorf("%s: %v", bad, err)
 		}
-		if got := l.lent[0].log(); got[len(got)-1] != "ROLLBACK" || !l.lent[0].closed {
+		if got := l.lent[0].sent(); got[len(got)-1] != "ROLLBACK" || !l.lent[0].closed {
 			t.Errorf("%s: %q, closed %v", bad, got, l.lent[0].closed)
 		}
 	}

@@ -100,9 +100,9 @@ func runReadOnly(ctx context.Context, sess db.Session, dialect string, stmts []d
 		return nil, err
 	}
 	defer done()
-	for _, st := range stmts {
+	for i, st := range stmts {
 		if last, err = runner.Exec(ctx, st.Text, limit); err != nil {
-			return nil, err
+			return nil, failedRead(stmts, i, err)
 		}
 	}
 	return last, nil
