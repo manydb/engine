@@ -58,10 +58,13 @@ func TestParityStructureEdits(t *testing.T) {
 			h.press("enter")
 		}
 	}
-	add := func(def string) func(*harness, *tableTab) {
+	add := func(row int, def string) func(*harness, *tableTab) {
 		return func(h *harness, tab *tableTab) {
-			tab.structGrid.GoRow(len(tab.structGrid.Rows)-1, false) // a new row goes behind the cursor, in the browser to the end
-			tab.structGrid.AddRow()
+			if row < 0 {
+				row = len(tab.structGrid.Rows) - 1
+			}
+			tab.structGrid.GoRow(row, false)
+			tab.structAdd(tab.structGrid)
 			at := tab.structGrid.row
 			for col, v := range map[int]string{scName: "nn", scType: "integer", scNull: "NO", scDefault: def} {
 				if v != "" {
@@ -71,6 +74,7 @@ func TestParityStructureEdits(t *testing.T) {
 		}
 	}
 	const newCol = `d.cols.push({ orig: '', name: 'nn', type: 'integer', nullable: false, def: '%s', pk: false, extra: '' })`
+	const toSecond = `; if (place) d.cols.splice(1, 0, d.cols.pop())` // dragged there, where the browser offers it
 	cases := []struct {
 		name, table string
 		terminal    func(*harness, *tableTab)
@@ -88,8 +92,9 @@ func TestParityStructureEdits(t *testing.T) {
 		{"drop a column of the primary key", ck, del(1), `d.cols[1].gone = true`},
 		{"drop an indexed column", e, del(1), `d.cols[1].gone = true`},
 		{"drop a column with a foreign key", c, del(1), `d.cols[1].gone = true`},
-		{"new column with a default", e, add("7"), fmt.Sprintf(newCol, "7")},
-		{"new column without a default", e, add(""), fmt.Sprintf(newCol, "")},
+		{"new column with a default", e, add(-1, "7"), fmt.Sprintf(newCol, "7")},
+		{"new column without a default", e, add(-1, ""), fmt.Sprintf(newCol, "")},
+		{"new column with the cursor on the first", e, add(0, "7"), fmt.Sprintf(newCol, "7") + toSecond},
 	}
 
 	for _, eng := range []struct{ driver, env, url string }{
@@ -169,9 +174,9 @@ func TestParityStructureEdits(t *testing.T) {
 					t.Fatalf("%s: %v", x.name, err)
 				}
 				theirs := new(db.TableDef)
-				in, _ := json.Marshal(map[string]any{"name": ref.Name, "schema": ref.Schema, "cols": m.cols, "idx": m.idxs, "fks": m.fks})
+				in, _ := json.Marshal(map[string]any{"name": ref.Name, "schema": ref.Schema, "cols": m.cols, "idx": m.idxs, "fks": m.fks, "place": w.caps.ReorderColumns})
 				cmd := exec.Command(node, "--input-type=module", "-e", `const { draftOf, newDef } = await import(process.argv[1])
-					const { name, schema, cols, idx, fks } = JSON.parse(process.argv[2])
+					const { name, schema, cols, idx, fks, place } = JSON.parse(process.argv[2])
 					const base = draftOf(name, cols, idx ?? [], fks ?? [], schema), d = structuredClone(base)
 					`+x.browser+`
 					console.log(JSON.stringify(newDef(schema, d, base)))`, "file://"+filepath.ToSlash(src), string(in))
@@ -184,6 +189,8 @@ func TestParityStructureEdits(t *testing.T) {
 					t.Fatal(err)
 				} else if a, b := planText(w.sess, tab.oldDef(), mine), planText(w.sess, tab.oldDef(), theirs); a != b {
 					t.Errorf("%s:\nterminal %s\nbrowser  %s", x.name, a, b)
+				} else if strings.Contains(a, "_manydb_rebuild") && x.name != "type" {
+					t.Errorf("%s copies the whole table: %s", x.name, a)
 				} else {
 					t.Logf("%s: %s", x.name, a)
 				}
