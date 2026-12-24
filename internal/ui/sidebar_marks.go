@@ -203,6 +203,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 			taken[strings.ToLower(paths[i])] = true
 		}
 		run := func() tea.Cmd {
+			var said []string
 			w.jobFile = paths[0]
 			return w.job("export "+plural(len(refs), "table"), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 				if err := os.MkdirAll(folder, 0o755); err != nil {
@@ -213,6 +214,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 					if err != nil {
 						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 					}
+					o.Note = func(n string) { said = append(said, ". "+r.Name+": "+n) }
 					err = writeAtomic(paths[i], func(out io.Writer) error { return export.Table(ctx, sess, r, db.FilterSet{}, o, out, nil) })
 					if err != nil {
 						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
@@ -222,7 +224,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 				}
 				return nil
 			}, func() (string, tea.Cmd) {
-				return fmt.Sprintf("exported %s to %s", plural(len(refs), "table"), folder), nil
+				return fmt.Sprintf("exported %s to %s", plural(len(refs), "table"), folder) + strings.Join(said, ""), nil
 			})
 		}
 		return w.a.ifFree(run, paths...)

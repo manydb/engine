@@ -2,8 +2,12 @@ package web
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"manydb/internal/config"
 	"mime"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,5 +98,38 @@ func TestExportOfACutResultSaysSo(t *testing.T) {
 		if got := resp.Header.Get("X-Manydb-Cut"); got != tc.cut || !strings.HasSuffix(p["filename"], tc.want) || tc.cut == "" && strings.Contains(p["filename"], "first") {
 			t.Errorf("%+v: cut %q, name %q", tc, got, p["filename"])
 		}
+	}
+}
+
+// A Parquet column that is binary because its values are of several kinds is named, with the file and in the jobs centre.
+func TestExportNamesMixedColumns(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	id := e.open()
+	const q = "select 1 as id, x'00ff' as \"é\" union all select 2, 'text'"
+	if _, err := e.s.sessions[id].o.Sess.Exec(context.Background(), "create table m as "+q, 0); err != nil {
+		t.Fatal(err)
+	}
+	note := func(resp *http.Response) string {
+		t.Helper()
+		resp.Body.Close()
+		n, err := url.PathUnescape(resp.Header.Get("X-Manydb-Note"))
+		if err != nil || resp.StatusCode != 200 {
+			t.Errorf("%d %v", resp.StatusCode, err)
+		}
+		return n
+	}
+	path := "/api/sessions/" + id
+	if n := note(e.post(path+"/export", map[string]any{"mode": "query", "format": "parquet", "text": q})); !strings.HasSuffix(n, "not UTF-8: é") {
+		t.Errorf("query: %q", n)
+	}
+	if n := note(e.post(path+"/export", map[string]any{"mode": "query", "format": "json", "text": q})); n != "" {
+		t.Errorf("json: %q", n)
+	}
+	jid := e.ok("POST", path+"/export", map[string]any{"mode": "table", "format": "parquet", "ref": map[string]string{"Name": "m"}, "job": true})["job"].(string)
+	if j := e.poll(id, jid); !strings.HasSuffix(fmt.Sprint(j["lines"]), "not UTF-8: é]") {
+		t.Errorf("job: %v", j)
+	}
+	if n := note(e.raw("GET", path+"/jobs/"+jid+"/file", nil, nil)); !strings.HasSuffix(n, "not UTF-8: é") {
+		t.Errorf("job's file: %q", n)
 	}
 }
