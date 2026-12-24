@@ -120,6 +120,12 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				fail(*t, fmt.Errorf("it inherits from %q, which is not here", p.Name))
 			}
 		}
+		for _, n := range needs(*t) {
+			if at := d.old[tableKey(*t)]; at == nil && d.left[n] && d.old[n] == nil {
+				_, name, _ := strings.Cut(n, "\x00")
+				fail(*t, fmt.Errorf("it needs %q, which is not planned", name))
+			}
+		}
 		if ref := d.keyLeftOut(t); ref != "" {
 			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
 		}
@@ -303,7 +309,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		if doomed[i].Schema != "" {
 			name = d.q(doomed[i].Schema) + "." + name
 		}
-		gone = append(gone, Step{Statement: db.Statement{Text: "DROP TABLE " + name}, Marks: d.dropMarks(&doomed[i], added)})
+		word := "TABLE"
+		if sp := doomed[i].Spec; sp != nil && sp.Word != "" {
+			word = sp.Word
+		}
+		gone = append(gone, Step{Statement: db.Statement{Text: "DROP " + word + " " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
 	return append(append(append(early, creates...), alters...), late...), gone, nil
 }

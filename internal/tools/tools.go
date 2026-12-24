@@ -59,6 +59,7 @@ func Rebase(to []db.TableDef, from string) {
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
 	name := strings.Join(dialect, "")
+	from, to, views := viewsAside(from, to)
 	from, to, copied := copies(from, to, name)
 	out, err := leaveOut(from, to, name, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(from, to, plan, name, false, left)
@@ -66,12 +67,22 @@ func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (
 		keep, drops = statements(k), statements(g)
 		return err
 	})
-	if out = out.withCopies(copied, keep); err == nil && len(out) > 0 {
+	if out = append(out.withCopies(copied, keep), views...); err == nil && len(out) > 0 {
 		if err = out; len(keep)+len(drops) == 0 {
 			err = out.Alone()
 		}
 	}
 	return keep, drops, err
+}
+
+// needs are the tables that a definition of ClickHouse names: a dictionary's source, the dictionary of a default.
+func needs(t db.TableDef) (out []string) {
+	if t.Spec != nil {
+		for _, n := range t.Spec.Needs {
+			out = append(out, t.Schema+"\x00"+n)
+		}
+	}
+	return out
 }
 
 // depOrder sorts tables so that each comes after the tables it references (within the set). Tables
@@ -87,6 +98,11 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	for i, t := range sorted {
 		for _, p := range parentKeys(t) {
 			if j, ok := byKey[p]; ok {
+				deps[i] = append(deps[i], j)
+			}
+		}
+		for _, n := range needs(t) {
+			if j, ok := byKey[n]; ok && j != i {
 				deps[i] = append(deps[i], j)
 			}
 		}

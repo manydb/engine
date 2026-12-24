@@ -219,6 +219,9 @@ type TableDef struct {
 	Source []string `json:"-"`
 	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
 	Partition Partition `json:"-"`
+	// Spec: read for a schema diff only, see TableSpecer. Keep: the parts that the diff leaves as they are, see LeftOut.
+	Spec *TableSpec      `json:"-"`
+	Keep map[string]bool `json:"-"`
 }
 
 // Partition says how the engine spreads the rows of a table; the zero value is an ordinary one.

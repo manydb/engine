@@ -36,6 +36,7 @@ type MigrationOptions struct {
 // A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
 	m, stay := &Migration{dialect: o.Dialect}, map[string]bool{}
+	from, to, views := viewsAside(from, to)
 	from, to, copied := copies(from, to, o.Dialect)
 	if !o.Drops {
 		in := map[string]bool{}
@@ -71,7 +72,7 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 		}
 		return err
 	})
-	m.Left = m.Left.withCopies(copied, statements(m.Up))
+	m.Left = append(m.Left.withCopies(copied, statements(m.Up)), views...)
 	if err == nil && m.Empty() && len(m.Left) > 0 {
 		err = m.Left.Alone()
 	}
@@ -123,7 +124,7 @@ func (m *Migration) Text(down bool) string {
 			line("A column that is added back goes to the end of its table.")
 		} else if m.dialect == "postgres" { // CockroachDB, where a constraint comes back as an index, has a mark for it
 			line("A column that is added back goes to the end of its table, a primary key may get its default name.")
-		} else {
+		} else if m.dialect != "clickhouse" {
 			line("A column that is added back goes to the end of its table, a unique constraint comes back as a unique index, a primary key may get its default name.")
 		}
 	}
@@ -133,8 +134,12 @@ func (m *Migration) Text(down bool) string {
 	for _, l := range m.Left {
 		line("NOT PLANNED, still to do by hand: %s", l)
 	}
-	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, statistics targets.")
+	if m.dialect == "clickhouse" {
+		line("Not in here, because a schema diff does not compare them: views, functions, grants, and passwords, which ClickHouse does not show.")
+	} else {
+		line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
+		line("check constraints, grants, comments on tables, table options, statistics targets.")
+	}
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}
