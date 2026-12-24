@@ -105,3 +105,55 @@ func TestVariableWithoutAPlace(t *testing.T) {
 		t.Fatalf("execs %v", h.fake.execs)
 	}
 }
+
+// The variables action asks for the parameters of what it runs and runs only that: the statement at the cursor, the
+// selection, or everything with run_default = "all".
+func TestVariablesRunsWhatItAsksFor(t *testing.T) {
+	const text = "delete from a where id = :gone;\nselect :n;\ndelete from b"
+	for _, c := range []struct {
+		name, def, sel string
+		row            int
+		want           string // execs, "" = nothing to ask
+		fields         int
+	}{
+		{"cursor", "current", "", 1, "select 7", 1},
+		{"no parameter at the cursor", "current", "", 2, "", 0},
+		{"selection", "current", "select :n", 0, "select 7", 1},
+		{"selection with run_default all", "all", "select :n", 0, "select 7", 1},
+		{"all", "all", "", 1, "delete from a where id = 7|select 7|delete from b", 2},
+	} {
+		h := newHarness(t, func(_ *config.Connection, cfg *config.Config) { cfg.Editor.RunDefault = c.def })
+		h.connect()
+		h.prefix("e")
+		q := h.queryTab()
+		q.ed.SetText(text)
+		q.ed.cur = pos{c.row, 3}
+		if c.sel != "" {
+			q.ed.cur = pos{1, 0}
+			for range len(c.sel) {
+				h.press("shift+right")
+			}
+		}
+		h.run("variables")
+		if c.want == "" {
+			h.want("no parameters in the statement at the cursor")
+			continue
+		}
+		f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+		if n := len(f.values()) - 1; n != c.fields {
+			t.Errorf("%s: asks for %d values: %v", c.name, n, f.values())
+		}
+		for k := range f.values() {
+			if k != formatKey {
+				setField(t, h, k, "7")
+			}
+		}
+		h.press("enter")
+		for len(h.a.overlays) > 0 { // safe mode's question
+			h.press("y")
+		}
+		if got := strings.Join(h.fake.execs, "|"); got != c.want {
+			t.Errorf("%s: ran %q, want %q", c.name, got, c.want)
+		}
+	}
+}

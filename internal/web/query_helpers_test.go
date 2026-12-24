@@ -55,6 +55,13 @@ func TestParamFormatOverrideAndCurrentStatement(t *testing.T) {
 	if p := r["params"].([]any); len(p) != 1 || p[0] != "a" {
 		t.Fatalf("params of the first statement = %v", p)
 	}
+	// strings are read as the session reads them: without backslash escapes the first one ends at the \'
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "mysql", Editor: "sql", Strings: db.LexPlain} }
+	r = e.ok("POST", "/api/params", map[string]any{"text": `select 'a\', :x, 'b'`, "dialect": "mysql", "session": id})
+	if p := r["params"].([]any); len(p) != 1 || p[0] != "x" {
+		t.Fatalf("params of a session without backslash escapes = %v", p)
+	}
+	e.fake.capsFn = nil
 	code, out := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "select ${b}", "paramFormat": "brace"}, "tok")
 	if code != 422 || out["params"].([]any)[0] != "b" {
 		t.Fatalf("exec with an overriding format: %d %v", code, out)
