@@ -85,6 +85,14 @@ func mustDialect(t *testing.T, name string) db.Dialect {
 	return d
 }
 
+func TestOracleDecimalsAreNumbers(t *testing.T) {
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "N", Type: "NUMBER(10,2)"}, {Name: "V", Type: "VARCHAR2(9)"}}, Rows: [][]any{{"1.5", "1.5"}}}
+	var b bytes.Buffer
+	if err := Write(&b, res, Options{Format: "sql", Table: "T", Dialect: "oracle"}); err != nil || !strings.Contains(b.String(), "VALUES (1.5, '1.5')") {
+		t.Errorf("%s %v", b.String(), err)
+	}
+}
+
 // An INVISIBLE column is in the file only when it was asked for, and a SQL file says that it is not there.
 func TestInvisibleColumns(t *testing.T) {
 	cols := []db.Column{{Name: "ID"}, {Name: "V", Extra: "GENERATED ALWAYS AS (1) VIRTUAL"}, {Name: "S", Invisible: true}}

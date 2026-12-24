@@ -822,6 +822,11 @@ func (e *sqlEnc) lit(v any, typ string) string {
 		if zoned {
 			return "TIMESTAMP " + e.d.Literal(x)
 		}
+		if e.d.Name == "oracle" { // text is read with the session's decimal character
+			if n, ok := db.OracleDecimal(strings.ToUpper(typ), x); ok {
+				return n
+			}
+		}
 		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
 			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}

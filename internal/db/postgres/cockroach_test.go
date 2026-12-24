@@ -60,6 +60,30 @@ func TestCrdbSplitLock(t *testing.T) {
 	}
 }
 
+func TestCrdbParts(t *testing.T) {
+	st := func(s string) db.Statement { return db.Statement{Text: s} }
+	after := db.Statement{Text: "p", Display: "p" + crdbAfterCommit, Undo: "u"}
+	off, on := func(n string) db.Statement { return crdbLock("s", n, false) }, func(n string) db.Statement { return crdbLock("s", n, true) }
+	for _, c := range []struct {
+		in   []db.Statement
+		want []int
+	}{
+		{[]db.Statement{st("a"), st("b")}, []int{2}},
+		{[]db.Statement{st("CREATE TABLE n (LIKE o)"), on("n")}, []int{2}},
+		{[]db.Statement{off("a"), off("b"), st("x"), after, on("a"), on("b"), after}, []int{7}},
+		{[]db.Statement{off("a"), st("x"), on("a"), off("b"), st("x"), on("b")}, []int{3, 3}},
+		{[]db.Statement{st("c"), st("d"), off("a"), off("b"), after, on("a"), on("b"), after, off("b"), st("x"), on("b"), st("e")}, []int{2, 6, 3, 1}},
+	} {
+		var got []int
+		for _, p := range crdbParts(c.in) {
+			got = append(got, len(p))
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%v: %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
 func TestCrdbTouchedAndTriggerRename(t *testing.T) {
 	body := []db.Statement{{Text: "ALTER TABLE child RENAME CONSTRAINT f TO g"}, {Text: "ALTER TABLE child ADD CONSTRAINT f FOREIGN KEY (p) REFERENCES t(id)"},
 		{Text: "ALTER TABLE child DROP CONSTRAINT g"}, {Text: `ALTER TABLE "public"."t" DROP CONSTRAINT x`}}
