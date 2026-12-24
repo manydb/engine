@@ -57,6 +57,8 @@ type Options struct {
 	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
+
+	line *int // csv, set by Run: the line on which the last row read starts
 }
 
 // KeepsFields says whether every field of the file goes in under its own name, also one the table does not show yet: on the
@@ -180,6 +182,9 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 		if len(rec) != len(cols) {
 			line, _ := cr.FieldPos(0)
 			return nil, fmt.Errorf("line %d has %d fields, expected %d", line, len(rec), len(cols))
+		}
+		if o.line != nil {
+			*o.line, _ = cr.FieldPos(0)
 		}
 		out := make([]any, len(cols))
 		for i := range out {
@@ -625,8 +630,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	batch := o.Batch
 	if batch <= 0 {
 		batch = 500
-		if dialect == "partiql" { // a batch is one transaction, and DynamoDB takes at most 100 statements in it
+		switch {
+		case dialect == "partiql": // a batch is one transaction, and DynamoDB takes at most 100 statements in it
 			batch = 100
+		case dialect == "clickhouse" && o.Source != "sql": // a batch is one INSERT, which writes a data part however few rows it has
+			batch = 10_000
 		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
@@ -753,7 +761,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 	if o.Source == "json" && db.DocumentJSON(dialect) {
 		err := importDocs(r, o, batch, func(changes []db.Change) error {
-			stmts, err := sess.Plan(changes)
+			stmts, err := planDocs(sess, changes, p.Rows, func(i int) string { return fmt.Sprintf("row %d", p.Rows+int64(i)+1) })
 			if err != nil {
 				return err
 			}
@@ -765,6 +773,9 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
+	docs := (o.Source == "csv" || o.Source == "parquet") && db.DocumentJSON(dialect)
+	line, lines := 0, []int(nil) // of the rows in changes
+	o.line = &line
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -954,13 +965,24 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		if len(changes) == 0 {
 			return nil
 		}
-		stmts, err := ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		var stmts []db.Statement
+		var err error
+		if docs {
+			stmts, err = planDocs(sess, changes, p.Rows, func(i int) string {
+				if o.Source == "parquet" { // it has no lines
+					return fmt.Sprintf("row %d", p.Rows+int64(i)+1)
+				}
+				return fmt.Sprintf("line %d", lines[i])
+			})
+		} else {
+			stmts, err = ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		}
 		if err != nil {
 			return err
 		}
 		stmts = upsert(stmts, o.OnConflict, dialect, pk, setCols)
 		n := len(changes)
-		changes, size = nil, 0
+		changes, lines, size = nil, nil, 0
 		return step(stmts, n)
 	}
 	for {
@@ -975,18 +997,22 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		for i, v := range rec {
 			if target[i] != "" {
 				val := cell(v, o)
+				// nothing between the commas, or a NULL in a Parquet file: the export writes that for a field the document does not have
+				if docs && (o.Source == "csv" && val == "" || v == nil && !o.EmptyIsNull) {
+					continue
+				}
 				if o.Source == "json" && jsonColumn(types[i], dialect) {
 					val = asJSON(v, val, jsonText[i])
 				} else {
 					val = fit(val, types[i], dialect, o)
 				}
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
-				if s, ok := v.(string); ok && dialect == "partiql" {
+				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse") {
 					size += len(target[i]) + len(s)
 				}
 			}
 		}
-		changes = append(changes, c)
+		changes, lines = append(changes, c), append(lines, line)
 		if len(changes) == batch || size >= maxBatchBytes {
 			if err := flush(); err != nil {
 				return err
@@ -995,7 +1021,27 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 }
 
-// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB.
+// planDocs plans a batch for a document engine. A row that cannot be stored stops the import; the error names it with at,
+// because the engine refuses the whole request without saying which of its rows was wrong. done rows are stored already.
+func planDocs(sess db.Session, changes []db.Change, done int64, at func(i int) string) ([]db.Statement, error) {
+	stmts, err := sess.Plan(changes)
+	if err == nil {
+		return stmts, nil
+	}
+	for i := range changes {
+		if _, bad := sess.Plan(changes[i : i+1]); bad != nil {
+			err = fmt.Errorf("%s: %w", at(i), bad)
+			break
+		}
+	}
+	if done > 0 {
+		err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, done)
+	}
+	return nil, err
+}
+
+// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB. Elsewhere it
+// bounds the memory a batch takes.
 const maxBatchBytes = 3 << 20
 
 // importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name

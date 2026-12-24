@@ -680,10 +680,14 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		return load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip), nil
 	case config.Mongo:
 		u := url.URL{Scheme: "mongodb", Host: c.Host + ":" + o.port(), Path: "/" + d}
+		as := c.Options["authSource"]
 		if c.User != "" {
 			u.User = url.User(c.User)
+			if as == "" { // where the session logs in; without it the tools take the database of the path
+				as = "admin"
+			}
 		}
-		if as := c.Options["authSource"]; as != "" {
+		if as != "" {
 			u.RawQuery = url.Values{"authSource": {as}}.Encode()
 		}
 		var rename []string

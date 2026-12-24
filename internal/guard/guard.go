@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,6 +135,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 		return r.TableSource(ctx, ref)
 	}
 	return nil, nil
+}
+
+// TablePartition forwards db.TablePartitioner. Every session claims it, because an ordinary table is a valid answer.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	if r, ok := s.Session.(db.TablePartitioner); ok {
+		return r.TablePartition(ctx, ref)
+	}
+	return db.Partition{}, nil
 }
 
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
@@ -399,6 +408,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	if err := s.before("apply", text); err != nil {
 		return err
+	}
+	stmts = slices.Clone(stmts)
+	for i, st := range stmts {
+		if c := st.Convert; c != nil && hides(s.rules, c.Ref.Schema, c.Ref.Name, c.Column, true) {
+			hidden := *c
+			hidden.Hide = true
+			stmts[i].Convert = &hidden
+		}
 	}
 	start := time.Now()
 	err := s.Session.Apply(ctx, stmts)

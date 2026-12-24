@@ -171,3 +171,24 @@ func TestIntegrationNested(t *testing.T) {
 		t.Errorf("got  %v\nwant %v", rows, want)
 	}
 }
+
+// A block goes to the server whole, so that nothing in it runs when its condition is false (#583).
+func TestIntegrationBlocks(t *testing.T) {
+	s, name := openEmulator(t)
+	run := func(text string) (last *db.Result) {
+		t.Helper()
+		for _, st := range db.Split("bigquery", text) {
+			var err error
+			if last, err = s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+		return last
+	}
+	run("CREATE TABLE main." + name + " (id INT64); INSERT INTO main." + name + " VALUES (1), (2)")
+	run("IF FALSE THEN SELECT 1; DELETE FROM main." + name + " WHERE TRUE; END IF; WHILE FALSE DO SELECT 1; DELETE FROM main." + name + " WHERE TRUE; END WHILE")
+	run("BEGIN SELECT 1; DELETE FROM main." + name + " WHERE id = 1; END;")
+	if res := run("SELECT id FROM main." + name); len(res.Rows) != 1 || res.Rows[0][0] != int64(2) {
+		t.Errorf("rows left: %v", res.Rows)
+	}
+}

@@ -273,3 +273,25 @@ func TestBoardHighlightStaysOnTheScreen(t *testing.T) {
 	}
 	is("one line down", "P05")
 }
+
+func TestBoardRefusesAPanelThatWrites(t *testing.T) {
+	boardsDir(t)
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("m")
+	h.press("n")
+	setField(t, h, "name", "ops")
+	setField(t, h, "title", "Bad")
+	setField(t, h, "query", "delete from customers")
+	h.press("enter")
+	h.want("not read-only; boards only run")
+	if _, ok := h.a.overlays[len(h.a.overlays)-1].(*formDlg); !ok {
+		t.Fatal("the form stays open")
+	}
+	if l, err := board.List(); len(l) > 0 || err != nil {
+		t.Fatalf("saved: %v %v", l, err)
+	}
+	setField(t, h, "query", "select 1")
+	h.press("enter")
+	h.want("created board ops")
+}

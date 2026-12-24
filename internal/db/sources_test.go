@@ -95,6 +95,12 @@ func TestResultSourcesInBatches(t *testing.T) {
 		{"mssql", "DECLARE @n int; SELECT e FROM (SELECT email AS e FROM users) x", []string{"e"}},
 		{"mysql", "IF 1 THEN SELECT email AS e FROM users; END IF", []string{"e"}},
 		{"mysql", "BEGIN NOT ATOMIC SELECT 1; SELECT IF(1, email, 2) AS e FROM users; END", []string{"e"}},
+		{"bigquery", "BEGIN SELECT 1; SELECT email AS e FROM users; END", []string{"e"}},
+		{"bigquery", "DECLARE x STRING DEFAULT (SELECT email FROM users LIMIT 1); SELECT x AS e", []string{"e"}},
+		{"bigquery", "DECLARE x STRING; SET x = (SELECT UPPER(`email`) FROM users LIMIT 1); SELECT 1, x", []string{"f0_"}},
+		{"snowflake", "BEGIN LET x := (SELECT email FROM users LIMIT 1); RETURN x; END", []string{"anonymous block"}},
+		{"snowflake", `DECLARE r RESULTSET DEFAULT (SELECT "email" AS e FROM users); BEGIN RETURN TABLE(r); END`, []string{"E"}},
+		{"snowflake", "WITH p AS PROCEDURE() RETURNS STRING AS BEGIN SELECT email INTO :x FROM users; RETURN x; END CALL p()", []string{"P"}},
 	} {
 		got := ResultSources(c.dialect, c.stmt, c.names)
 		if !slices.Contains(got[0], "email") {

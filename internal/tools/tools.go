@@ -19,6 +19,7 @@ func tableKey(t db.TableDef) string { return t.Schema + "\x00" + t.Name }
 // first), drops run the other way (a referencing table first); ties and cycles fall back to name order.
 // dialect (db.Capabilities.Dialect) spells the identifiers of the DROP TABLE text (default: ANSI double quotes);
 // on PostgreSQL and MySQL foreign keys that would stand in the way of a change are dropped first and added last.
+// With a NotPlanned error the statements are right, but not all there is to do.
 func SchemaDiff(from, to []db.TableDef, plan PlanFunc, dialect ...string) ([]db.Statement, error) {
 	keep, drops, err := SchemaDiffParts(from, to, plan, dialect...)
 	return append(keep, drops...), err
@@ -35,7 +36,11 @@ func Rebase(to []db.TableDef, from string) {
 				fks[k].RefSchema = from
 			}
 		}
+		if p := &to[i].Partition; p.Parent != "" && p.ParentSchema == to[i].Schema {
+			p.ParentSchema = from
+		}
 		if to[i].Schema != "" && to[i].Schema != from {
+			to[i].Partition.By, to[i].Partition.Bound = respell(to[i].Partition.By, to[i].Schema, from), respell(to[i].Partition.Bound, to[i].Schema, from)
 			to[i].Columns, to[i].Indexes = respellDef(to[i], from)
 		}
 		to[i].Schema, to[i].ForeignKeys = from, fks
@@ -44,8 +49,19 @@ func Rebase(to []db.TableDef, from string) {
 
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
-	k, d, err := newDiffer(from, to, plan, strings.Join(dialect, ""), false).steps()
-	return statements(k), statements(d), err
+	name := strings.Join(dialect, "")
+	out, err := leaveOut(from, to, name, false, nil, func(to []db.TableDef, left map[string]bool) error {
+		d := newDiffer(from, to, plan, name, false, left)
+		k, g, err := d.steps()
+		keep, drops = statements(k), statements(g)
+		return err
+	})
+	if err == nil && len(out) > 0 {
+		if err = out; len(keep)+len(drops) == 0 {
+			err = out.Alone()
+		}
+	}
+	return keep, drops, err
 }
 
 // depOrder sorts tables so that each comes after the tables it references (within the set). Tables
@@ -59,6 +75,9 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	}
 	deps := make([][]int, len(sorted))
 	for i, t := range sorted {
+		if j, ok := byKey[parentKey(t)]; ok && t.Partition.Parent != "" {
+			deps[i] = append(deps[i], j)
+		}
 		for _, fk := range t.ForeignKeys {
 			schema := fk.RefSchema
 			if schema == "" {
@@ -101,12 +120,17 @@ func DataDiff(from, to *db.Result, pk []string) []db.Change {
 // because they would collapse into one and their changes would be missed. cols are the columns of the table the
 // changes are written to: what its server computes is not written.
 func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) ([]db.Change, error) {
+	if db.DocumentJSON(dialect) && len(from.Docs) == len(from.Rows) && len(to.Docs) == len(to.Rows) {
+		return docDiff(from, to, pk, cols)
+	}
 	out, dup := dataDiff(from, to, pk)
 	if dup {
-		return nil, errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
+		return nil, errDuplicate
 	}
 	return writable(out, dialect, cols), nil
 }
+
+var errDuplicate = errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
 
 // writable drops what the server refuses to be told: generated columns and SQL Server's rowversion everywhere, and
 // always-identity columns in an update; an insert keeps those (Change.KeepIdentity). An update left empty goes.

@@ -126,6 +126,9 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		return d
 	}
 	d.padded, d.binary, d.loose, d.flag = map[string]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	if d.Name == "oracle" {
+		d.oracle = map[string]string{}
+	}
 	for _, c := range cols {
 		d.binary[c.Name] = binaryType.MatchString(c.Type)
 		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
@@ -136,6 +139,7 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		if d.Name != "oracle" {
 			continue
 		}
+		d.oracle[c.Name] = strings.ToUpper(c.Type)
 		switch typ, _, _ := strings.Cut(strings.ToUpper(c.Type), "("); strings.TrimSpace(typ) {
 		case "CHAR":
 			d.padded[c.Name] = "CHAR(2000)" // the longest there is
@@ -252,11 +256,17 @@ var (
 )
 
 // numberCondition compares a numeric MySQL column of type typ: true and false are 1 and 0 where the type is used for them,
-// and other text that is no number is refused.
+// and other text that is no number is refused. A FLOAT holds the nearest 32-bit number and is compared as a 64-bit one: 1.1 as
+// 1.100000023841858, which is then the value to send.
 func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
 	var bad error
 	s, err := oneCondition(d, col, f, func(v any) string {
 		text, ok := v.(string)
+		if ok && strings.HasPrefix(typ, "float") {
+			if n, ok := single(text); ok {
+				return next(n)
+			}
+		}
 		if !ok || numberText.MatchString(text) {
 			return next(v)
 		}
@@ -274,6 +284,20 @@ func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string
 		err = bad
 	}
 	return s, err
+}
+
+// single is the exact value of the 32-bit number that is shown as text. ok is false for text with more digits than such a
+// number has: no cell shows it, and the nearest number is not it.
+func single(text string) (string, bool) {
+	n, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil {
+		return "", false
+	}
+	f := float32(n)
+	if shown, _ := strconv.ParseFloat(strconv.FormatFloat(float64(f), 'g', -1, 32), 64); shown != n {
+		return "", false
+	}
+	return strconv.FormatFloat(float64(f), 'g', -1, 64), true
 }
 
 // jsonCondition compares the values of a JSON column of type typ as JSON. Text that is no JSON stands for the JSON string of
@@ -440,6 +464,10 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			}
 			f := f
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
+			case bare && ComparesValues(f.Op) && oracleCompared[d.oracle[name]] && (d.oracle[name] != "JSON" || equalityOp(f.Op)):
+				return oracleCondition(d, col, d.oracle[name], f, next)
+			case bare && strings.HasPrefix(d.oracle[name], "TIMESTAMP"):
+				next = asStamp(next)
 			case bare && ComparesValues(f.Op) && d.json[name] != "":
 				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others

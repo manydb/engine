@@ -53,6 +53,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Plan:        plan,
 	ReadAs:      readAs,
+	ReadAsKeeps: true,
 	PageOrder:   pageOrder,
 	Warnings:    compileErrors,
 	Printed:     collectOutput,
@@ -243,6 +244,11 @@ func compileErrors(ctx context.Context, s *sqlbase.Session, stmt string) string 
 // grid sorts and aligns them as numbers.
 func normalize(v any, typ string) any {
 	switch x := v.(type) {
+	case goora.BFile: // as it is written in SQL
+		if !x.Valid {
+			return nil
+		}
+		return "BFILENAME(" + dialect.Literal(x.GetDirName()) + ", " + dialect.Literal(x.GetFileName()) + ")"
 	case float32: // BINARY_FLOAT: its shortest form, so 0.1 stays 0.1
 		f, _ := strconv.ParseFloat(strconv.FormatFloat(float64(x), 'g', -1, 32), 64)
 		return f
@@ -297,7 +303,7 @@ func sessionZone(s string) *time.Location {
 
 var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
 	"TimeStampDTY": "TIMESTAMP", "TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE",
-	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE"}
+	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE", "OCIFileLocator": "BFILE"}
 
 // shownType: go-ora names a column after its wire type.
 func shownType(typ string) string {
@@ -307,14 +313,23 @@ func shownType(typ string) string {
 	return typ
 }
 
+var fineInterval = regexp.MustCompile(`^INTERVAL DAY.* TO SECOND\([789]\)$`)
+
 // readAs: go-ora loses its place in the answer behind a NULL XMLTYPE (an error, or a wait that never ends), and gives
-// a BOOLEAN as a number.
+// a BOOLEAN as a number and an ANYDATA as NULL.
 func readAs(c db.Column) string {
 	switch c.Type {
 	case "XMLTYPE":
 		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
+	case "ANYDATA":
+		return "CASE WHEN " + q(c.Name) + " IS NOT NULL THEN 'ANYDATA ' || SYS.ANYDATA.GETTYPENAME(" + q(c.Name) + ") END"
+	case "JSON": // go-ora stops after 32 KB
+		return "JSON_SERIALIZE(" + q(c.Name) + " RETURNING CLOB)"
 	case "BOOLEAN":
 		return "CASE WHEN " + q(c.Name) + " THEN 'true' WHEN NOT " + q(c.Name) + " THEN 'false' END"
+	}
+	if fineInterval.MatchString(c.Type) { // go-ora drops the digits after the sixth
+		return "TO_CHAR(" + q(c.Name) + ")"
 	}
 	if strings.HasPrefix(c.Type, "TIMESTAMP") && strings.HasSuffix(c.Type, "WITH TIME ZONE") {
 		// with a region for a zone, go-ora works the offset out from the wall clock, which is wrong in the hour that
@@ -347,14 +362,58 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		conv := func(in []db.KeyVal) []db.KeyVal {
 			kv := make([]db.KeyVal, len(in))
 			for j, x := range in {
-				kv[j] = db.KeyVal{Col: x.Col, Val: bound(types[x.Col], x.Val)}
+				kv[j] = db.KeyVal{Col: x.Col, Val: long(types[x.Col], bound(types[x.Col], x.Val))}
 			}
 			return kv
 		}
 		c.Key, c.Set = conv(c.Key), conv(c.Set)
+		for j, k := range c.Key {
+			c.Key[j].Val = keyed(types[k.Col], q(k.Col), k.Val)
+		}
+		for j, k := range c.Set {
+			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
+				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
+			}
+		}
 		out[i] = c
 	}
 	return db.PlanSQL(dialect, out)
+}
+
+// long sends a value that does not fit into a bound text as a LOB. go-ora makes a LONG of it, which stands in no WHERE and
+// only once in an INSERT.
+func long(typ string, v any) any {
+	switch typ {
+	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE":
+	default:
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Clob{String: x, Valid: true}}
+		}
+	case []byte:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Blob{Data: x, Valid: true}}
+		}
+	}
+	return v
+}
+
+// keyed is a value of a row without a key, all of whose values say which row it is: = compares no CLOB and its like.
+func keyed(typ, col string, v any) any {
+	if strings.HasSuffix(typ, "LOB") && db.IsNull(v) { // an empty one is read as NULL
+		return db.Match{Pre: "(" + col + " IS NULL OR DBMS_LOB.GETLENGTH(" + col + ") = 0)"}
+	}
+	switch v.(type) {
+	case string, []byte, db.BoundAs:
+		if cond, ok := db.OracleCompare(typ, col, "=", "\x00"); ok {
+			pre, post, _ := strings.Cut(cond, "\x00")
+			return db.Match{Pre: pre, Val: v, Post: post}
+		}
+	}
+	return v
 }
 
 // negZoneRe: without a fraction Oracle takes the minus of the offset for a separator and stores 01:02:03 -03:00 as +03:00.
@@ -371,6 +430,9 @@ func bound(typ string, v any) any {
 		}
 	case string:
 		if strings.HasSuffix(typ, "WITH TIME ZONE") {
+			if t, err := time.Parse(stampLayout+" -07:00", x); err == nil && t.Nanosecond()%1000 != 0 {
+				return db.Expr("TIMESTAMP '" + t.Format(stampLayout+" -07:00") + "'")
+			}
 			return negZoneRe.ReplaceAllString(x, "$1.0$2")
 		}
 		if _, frac, ok := strings.Cut(x, "."); ok && len(frac) > 6 && strings.HasPrefix(typ, "TIMESTAMP") {

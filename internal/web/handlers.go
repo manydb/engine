@@ -186,15 +186,36 @@ func (s *Server) listChanged(before, after []config.Connection) error {
 		if r, _ := s.schedules(); r != nil {
 			r.Renamed(from, to)
 		}
-		s.mu.Lock()
-		for _, ss := range s.sessions {
-			if ss.name() == from {
-				ss.named.Store(&to)
-			}
+	}
+	s.followRename(before, after)
+	// what the session of a deleted connection still stores is not for the next connection of that name
+	named := func(l []config.Connection, name string) bool {
+		return slices.ContainsFunc(l, func(c config.Connection) bool { return c.Name == name })
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ss := range s.sessions {
+		if n := ss.name(); named(before, n) && !named(after, n) {
+			aside := store.Aside(n)
+			ss.named.Store(&aside)
 		}
-		s.mu.Unlock()
 	}
 	return err
+}
+
+// followRename gives the open sessions of a renamed connection its new name.
+func (s *Server) followRename(before, after []config.Connection) {
+	from, to := store.Renamed(before, after)
+	if to == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ss := range s.sessions {
+		if ss.name() == from {
+			ss.named.Store(&to)
+		}
+	}
 }
 
 // checkKeychain (connMu held): a connection may ask for a new keychain entry or keep one a saved connection has, not name another.
@@ -600,7 +621,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
 	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
-		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, res: res})
+		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
@@ -985,6 +1006,9 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	}
 	c, err := ss.result(req.ResultID)
 	if err != nil {
+		return nil, err
+	}
+	if req.whole, err = ss.wholeRows(r, c, req.Inserts); err != nil {
 		return nil, err
 	}
 	changes, err := buildChanges(c, req)
