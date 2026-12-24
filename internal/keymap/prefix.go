@@ -258,6 +258,64 @@ func (m *Map) Bindings(ctx string) []Binding {
 	return m.listAfter(ctx)
 }
 
+// Shown is the key of action while ctx is focused, as every hint writes it: "C-d s", or "C-s" for a binding without the
+// prefix. "" when no key there does it, also because the focused pane has another use for that key.
+func (m *Map) Shown(ctx, action string) string {
+	if b, ok := m.For(ctx, action); ok {
+		return m.Text(b)
+	}
+	return ""
+}
+
+// For is the binding that does action while ctx is focused; one with the prefix goes before one without.
+func (m *Map) For(ctx, action string) (Binding, bool) {
+	for _, b := range m.Bindings(ctx) {
+		if b.Action == action {
+			return b, true
+		}
+	}
+	for _, c := range []string{ctx, Global} {
+		for _, b := range m.bindings {
+			if a, _ := m.bare(ctx, b.Key); b.NoPrefix && b.Context == c && b.Action == action && a == action {
+				return b, true
+			}
+		}
+	}
+	return Binding{}, false
+}
+
+// ShownAnywhere is Shown for the first pane that has a key for action, for a hint about another pane.
+func (m *Map) ShownAnywhere(action string) string {
+	for _, noPrefix := range []bool{false, true} {
+		for _, b := range m.bindings {
+			if b.Action == action && b.NoPrefix == noPrefix {
+				return m.Text(b)
+			}
+		}
+	}
+	return ""
+}
+
+// Text is what is typed for b: the prefix and the key, or the key alone.
+func (m *Map) Text(b Binding) string {
+	if b.NoPrefix {
+		return Display(b.Key)
+	}
+	return Display(m.Prefix) + " " + Display(b.Key)
+}
+
+// bare resolves a key typed without the prefix.
+func (m *Map) bare(ctx, key string) (string, bool) {
+	for _, c := range []string{ctx, Global} {
+		for _, b := range m.bindings {
+			if b.NoPrefix && b.Context == c && b.Key == key {
+				return b.Action, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (m *Map) listAfter(ctx string) []Binding {
 	taken := map[string]bool{}
 	var out []Binding
@@ -311,12 +369,8 @@ func (s *Machine) Feed(ctx, key string) Result {
 		s.pending = true
 		return Result{Pending: true}
 	}
-	for _, c := range []string{ctx, Global} {
-		for _, b := range s.Map.bindings {
-			if b.NoPrefix && b.Context == c && b.Key == key {
-				return Result{Action: b.Action}
-			}
-		}
+	if a, ok := s.Map.bare(ctx, key); ok {
+		return Result{Action: a}
 	}
 	return Result{Passthrough: true}
 }
