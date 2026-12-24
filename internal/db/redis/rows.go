@@ -291,13 +291,20 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	} else if rows, err = s.fetch(ctx, q.Name, typ, offset, max(q.Limit, 0)); err != nil {
 		return nil, err
 	}
-	res := &db.Result{Rows: rows, HasRows: true, Truncated: capped}
+	res := rowResult(typ, names, rows, q.Columns)
+	res.Truncated = capped
+	return res, nil
+}
+
+// rowResult makes the answer of Rows and StreamRows: columns are the ones asked for, none for all.
+func rowResult(typ string, names []string, rows [][]any, columns []string) *db.Result {
+	res := &db.Result{Rows: rows, HasRows: true}
 	for _, r := range rows {
 		res.Docs = append(res.Docs, rowDoc(typ, names, r))
 	}
-	if len(q.Columns) > 0 { // project after the fact: Docs stay whole for identity
+	if len(columns) > 0 { // project after the fact: Docs stay whole for identity
 		var keep []int
-		for _, w := range q.Columns {
+		for _, w := range columns {
 			for i, n := range names {
 				if n == w {
 					keep = append(keep, i)
@@ -327,7 +334,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		}
 		res.Columns = append(res.Columns, db.ResultColumn{Name: n, Type: t})
 	}
-	return res, nil
+	return res
 }
 
 // rowDoc is the Json/Tree view of one row. Stream fields are already JSON text.
