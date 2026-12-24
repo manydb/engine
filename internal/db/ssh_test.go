@@ -139,6 +139,12 @@ func TestTunnelAsksForTheKnownHostKey(t *testing.T) {
 			t.Errorf("only %s is known: %v", k.PublicKey().Type(), err)
 		}
 	}
+	// an unknown host is named with the port that known_hosts is searched for, and so is the command that adds it
+	os.WriteFile(known, nil, 0o600)
+	_, err = OpenTunnel(context.Background(), &config.SSH{Host: host, Port: p, User: "u", Password: "x"})
+	if want := "ssh: [127.0.0.1]:" + port + " is not in ~/.ssh/known_hosts; run `ssh -p " + port + " u@127.0.0.1` once to trust it"; err == nil || err.Error() != want {
+		t.Errorf("an unknown host: %v, want %s", err, want)
+	}
 	// a key that really changed still fails
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	s, _ := ssh.NewSignerFromKey(other)
@@ -153,5 +159,23 @@ func TestTunnelAsksForTheKnownHostKey(t *testing.T) {
 	}
 	if a := knownHostAlgos(check, "h:22"); len(a) == 0 || !strings.Contains(a[0], "-cert-") {
 		t.Errorf("%v", a)
+	}
+}
+
+func TestTrustCommand(t *testing.T) {
+	for want, c := range map[string]config.SSH{
+		"ssh u@h":                        {Host: "h", User: "u"},
+		"ssh -p 2222 u@h":                {Host: "h", User: "u", Port: 2222},
+		"ssh -J me@b:2200,c u@h":         {Host: "h", User: "u", Port: 22, ProxyJump: "me@b:2200,c"},
+		"ssh -p 2222 -J b h":             {Host: "h", Port: 2222, ProxyJump: "b"},
+		"ssh -p 2222 u@bastion.internal": {Host: "bastion.internal", User: "u", Port: 2222, ProxyJump: "none"},
+	} {
+		port := c.Port
+		if port == 0 {
+			port = 22
+		}
+		if got := trustCommand(&c, port); got != want {
+			t.Errorf("%s, want %s", got, want)
+		}
 	}
 }

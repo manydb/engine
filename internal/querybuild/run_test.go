@@ -234,6 +234,25 @@ func sameAsFilterBar(t *testing.T, s db.Session) {
 		}
 		more = append(more, filter{flags, "n", "=", "x", "refused"}, filter{flags, "n", "=", "1.50", "[1]"}, filter{flags, "n", "BETWEEN", "0 AND 1", "[2]"})
 	}
+	if typ := map[string]string{"mysql": "float", "postgres": "real"}[dialect]; typ != "" { // a 32-bit number is not the 64-bit one it is shown as
+		const floats = "qb_types_n"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+floats, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+floats, 0) })
+		// 5 and 6 are the numbers next to 1.1, 7 needs all its digits
+		for _, stmt := range []string{"CREATE TABLE " + floats + " (id int PRIMARY KEY, f " + typ + ", g double precision)", "INSERT INTO " + floats + " VALUES (1, 1.1, 1.1), (2, 2.5, 2.5), (3, -19.99, -19.99), (4, NULL, NULL), (5, 1.1000001, 1.1000001), (6, 1.0999999, 1.0999999), (7, 16777216, 16777216), (8, 1.7e38, 1)"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, f := range [][3]string{{"=", "1.1", "[1]"}, {"=", " 1.10 ", "[1]"}, {"<>", "1.1", "[2 3 5 6 7 8]"}, {"IN", "1.1, -19.99", "[1 3]"}, {"NOT IN", "1.1, 2.5", "[3 5 6 7 8]"}, {"BETWEEN", "1.1 AND 2.5", "[1 2 5]"},
+			{"NOT BETWEEN", "1.1 AND 2.5", "[3 6 7 8]"}, {">", "1.1", "[2 5 7 8]"}, {">=", "1.1", "[1 2 5 7 8]"}, {"<", "1.1", "[3 6]"}, {"<=", "1.1", "[1 3 6]"}, {"=", "1.1000001", "[5]"}, {"=", "16777216", "[7]"}, {"=", "1.7e+38", "[8]"}, {"IS NULL", "", "[4]"}} {
+			more = append(more, filter{floats, "f", f[0], f[1], f[2]})
+		}
+		more = append(more, filter{floats, "g", "=", "1.1", "[1]"}, filter{floats, "g", "<>", "2.5", "[1 3 5 6 7 8]"})
+		if dialect == "mysql" { // not the nearest one; PostgreSQL reads the value as a real, which is
+			more = append(more, filter{floats, "f", "=", "1.09999999999", "[]"}, filter{floats, "f", "=", "16777217", "[]"})
+		}
+	}
 	if dialect == "sqlite" { // no boolean: true is stored as 1, and stays text next to the column
 		for _, stmt := range []string{"CREATE TABLE qb_types_f (id int PRIMARY KEY, v BOOLEAN)", "INSERT INTO qb_types_f VALUES (1, true), (2, false), (3, NULL), (4, 'true'), (5, 'false')"} {
 			if _, err := s.Exec(ctx, stmt, 0); err != nil {
