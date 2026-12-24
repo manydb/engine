@@ -152,7 +152,7 @@ func TestCrdbOwn(t *testing.T) {
 		name, def string
 		want      bool
 	}{{"rowid", "unique_rowid()", true}, {"rowid_1", "unique_rowid()", true}, {"rowid", "", false}, {"rowid", "7", false}, {"rowids", "unique_rowid()", false}, {"secret", "unique_rowid()", false},
-		{"crdb_internal_a_shard_16", "", true}, {"crdb_internal_expiration", "now()", true}, {"crdb_region", "x", true}} {
+		{"crdb_internal_a_shard_16", "", true}, {"crdb_internal_expiration", "now()", true}, {"crdb_region", "default_to_database_primary_region(gateway_region())", true}, {"crdb_region", "", false}} {
 		if crdbOwn(c.name, c.def) != c.want {
 			t.Errorf("%+v", c)
 		}

@@ -49,16 +49,15 @@ func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]boo
 	return m, err
 }
 
-// crdbRowid: the server takes rowid_1 where the table has a rowid of the user's.
 var (
-	crdbRowid    = regexp.MustCompile(`^rowid(_\d+)?$`)
+	crdbRowid    = regexp.MustCompile(`^rowid(_\d+)?$`) // rowid_1 where the table has a rowid of the user's
 	crdbRowidKey = regexp.MustCompile(` PRIMARY KEY \((rowid(?:_\d+)?) ASC\)$`)
 )
 
 // crdbOwn: the server made this hidden column: the key of a table without one, the shard of an index, the expiration of
 // row-level TTL, the region of a REGIONAL BY ROW table.
 func crdbOwn(name, def string) bool {
-	return crdbRowid.MatchString(name) && def == "unique_rowid()" || strings.HasPrefix(name, "crdb_internal_") || name == "crdb_region"
+	return crdbRowid.MatchString(name) && def == "unique_rowid()" || strings.HasPrefix(name, "crdb_internal_") || name == "crdb_region" && strings.Contains(def, "gateway_region()")
 }
 
 // crdbVisible takes NOT VISIBLE, as Columns and the structure editor write it, out of Extra: the planner goes by Invisible.
