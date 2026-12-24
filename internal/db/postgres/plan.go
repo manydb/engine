@@ -374,6 +374,9 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if o.Schema == "" {
 		o.Schema = n.Schema
 	}
+	if err := partitionStays(&o, &n); err != nil {
+		return nil, err
+	}
 	var cons map[string]constraint
 	pk := constraint{name: defaultKeyName(o.Name)}
 	if o.Offline && !s.crdb {
@@ -589,9 +592,49 @@ func (c constraint) fits(t *db.TableDef, ix db.Index) bool {
 	return c.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(t, c) })
 }
 
+// partitionStays refuses what PostgreSQL cannot change in a partitioned table or a partition that is there, or only with a
+// decision about its rows.
+func partitionStays(o, n *db.TableDef) error {
+	a, b := o.Partition, n.Partition
+	name := qname(o.Schema, o.Name)
+	switch {
+	case a.By != b.By && a.By == "":
+		return fmt.Errorf("it is partitioned by %s in the other schema and an ordinary table here, which PostgreSQL cannot change in place: make a new table and copy the rows", b.By)
+	case a.By != b.By && b.By == "":
+		return fmt.Errorf("it is partitioned by %s here and an ordinary table in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By)
+	case a.By != b.By:
+		return fmt.Errorf("it is partitioned by %s here and by %s in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By, b.By)
+	case a.Parent == "" && b.Parent != "":
+		return fmt.Errorf("it is a partition of %q in the other schema and a table of its own here: ALTER TABLE %s ATTACH PARTITION %s %s", b.Parent, qname(b.ParentSchema, b.Parent), name, b.Bound)
+	case a.Parent != "" && b.Parent == "":
+		return fmt.Errorf("it is a partition of %q here and a table of its own in the other schema: ALTER TABLE %s DETACH PARTITION %s", a.Parent, qname(a.ParentSchema, a.Parent), name)
+	case a.Parent != b.Parent || a.ParentSchema != b.ParentSchema || a.Bound != b.Bound:
+		return fmt.Errorf("it is the partition %s of %q here and %s of %q in the other schema: detach it, move the rows that no longer belong, and attach it again", a.Bound, a.Parent, b.Bound, b.Parent)
+	}
+	for _, c := range n.Columns {
+		i := slices.IndexFunc(o.Columns, func(x db.Column) bool { return x.Name == c.OrigName })
+		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(o.Columns[i].Type, c.Type)) {
+			return fmt.Errorf("its columns are those of %q, whose change is not in this plan", a.Parent)
+		}
+		if a.By != "" && i >= 0 && !strings.EqualFold(o.Columns[i].Type, c.Type) && regexp.MustCompile(`(?:^|\W)`+regexp.QuoteMeta(c.OrigName)+`(?:\W|$)`).MatchString(a.By) {
+			return fmt.Errorf("column %q is part of the partition key, and PostgreSQL cannot change its type", c.Name)
+		}
+	}
+	return nil
+}
+
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if strings.TrimSpace(t.Name) == "" || len(t.Columns) == 0 {
 		return nil, errors.New("a table needs a name and at least one column")
+	}
+	by := ""
+	if t.Partition.By != "" {
+		by = " PARTITION BY " + t.Partition.By
+	}
+	if p := t.Partition; p.Foreign {
+		return nil, errors.New("it is a partition on a foreign server: create it by hand")
+	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
+		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
 	}
 	var parts []string
 	for _, c := range t.Columns {
@@ -606,7 +649,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+fkSQL(fk))
 	}
-	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)")}
+	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
 	for _, ix := range t.Indexes {
 		if !ix.Primary {
 			out = append(out, stmt(indexSQL(t, ix)))

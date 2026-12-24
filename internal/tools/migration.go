@@ -35,7 +35,7 @@ type MigrationOptions struct {
 // names what up created (Offline), and it is marked for what it cannot bring back.
 // A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
-	m := &Migration{dialect: o.Dialect}
+	m, stay := &Migration{dialect: o.Dialect}, map[string]bool{}
 	if !o.Drops {
 		in := map[string]bool{}
 		for _, t := range to {
@@ -43,19 +43,18 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 		}
 		for _, t := range from {
 			if !in[tableKey(t)] {
-				m.Kept = append(m.Kept, t.Name)
+				m.Kept, stay[tableKey(t)] = append(m.Kept, t.Name), true
 				to = append(to[:len(to):len(to)], t) // on both sides: no change of its own, but its keys can still be in the way
 			}
 		}
 	}
 	dir := func(a, b []db.TableDef, down bool, left map[string]bool) ([]Step, error) {
-		d := newDiffer(a, b, plan, o.Dialect, down)
-		d.left = left
+		d := newDiffer(a, b, plan, o.Dialect, down, left)
 		keep, drops, err := d.steps()
 		return append(keep, drops...), err
 	}
 	var err error
-	m.Left, err = leaveOut(from, to, o.Dialect, true, func(to []db.TableDef, left map[string]bool) (err error) {
+	m.Left, err = leaveOut(from, to, o.Dialect, true, stay, func(to []db.TableDef, left map[string]bool) (err error) {
 		if m.Up, err = dir(from, to, false, left); err != nil {
 			return err
 		}
