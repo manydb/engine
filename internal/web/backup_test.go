@@ -251,3 +251,28 @@ func TestColorWhileABackupIsPlanned(t *testing.T) {
 	}
 	<-done
 }
+
+// #896: a restore that prints more than is kept, in the browser as in the terminal: done, with its first and its last lines.
+func TestRestoreWithALotOfOutput(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "psql"), []byte("#!/bin/sh\nseq 1 20000\n"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	e := newEnv(t, "")
+	id := e.open()
+	touchBackup(t, "x.sql")
+	run := e.ok("POST", "/api/sessions/"+id+"/restore", map[string]any{"File": "x.sql", "Run": true, "Confirmed": true})
+	var lines []string
+	es := events(t, e.raw("GET", "/api/sessions/"+id+"/jobs/"+run["job"].(string)+"/events", nil, nil).Body)
+	for _, ev := range es {
+		if ev.Name == "line" {
+			lines = append(lines, ev.Data["line"].(string))
+		}
+	}
+	if last := es[len(es)-1]; last.Name != "done" || last.Data["error"] != "" {
+		t.Fatalf("ended with %+v", last)
+	}
+	if len(lines) != 5001 || lines[3999] != "4000" || lines[4000] != "… 15000 lines left out …" || lines[4001] != "19001" || lines[5000] != "20000" {
+		t.Fatalf("%d lines", len(lines))
+	}
+}
