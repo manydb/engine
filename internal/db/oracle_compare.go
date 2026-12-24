@@ -16,6 +16,9 @@ var oracleWhole = map[string]bool{"CLOB": true, "NCLOB": true, "JSON": true}
 
 // textOf is a column as text, for LIKE. Oracle's TO_CHAR holds 4,000 bytes and fails on a longer value, and it takes no ROWID.
 func (d Dialect) textOf(name string) string {
+	if e := d.shown[name]; e != "" {
+		return e
+	}
 	col := d.Quote(name)
 	typ := d.oracle[name]
 	if i := strings.IndexAny(typ, "( "); i > 0 {

@@ -83,7 +83,8 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	err := s.query(ctx, `SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
 			coalesce(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity::text, a.attgenerated::text,
 			CASE WHEN c.relkind IN ('r','p','f') THEN pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) IS NOT NULL ELSE false END,
-			EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey))
+			EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)),
+			EXISTS (SELECT 1 FROM pg_type t WHERE t.oid = a.atttypid AND t.typtype = 'c')
 		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 		WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
@@ -91,7 +92,7 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			var c db.Column
 			var def, ident, gen string
 			var owned bool // the default's sequence belongs to the column (serial), not one the user created
-			if err := r.Scan(&c.Name, &c.Type, &c.Nullable, &def, &ident, &gen, &owned, &c.PK); err != nil {
+			if err := r.Scan(&c.Name, &c.Type, &c.Nullable, &def, &ident, &gen, &owned, &c.PK, &c.Composite); err != nil {
 				return err
 			}
 			switch {
