@@ -39,7 +39,8 @@ const (
 
 // manyRows is sess, the session of an open transaction, as a rowsSession where several rows in one INSERT can mean the same
 // as one INSERT each. The other engines keep one row to a statement: SQL Server gives the values of one column in all rows
-// a common type first, and Oracle before 23ai has no such INSERT.
+// a common type first, and Oracle before 23ai has no such INSERT. ClickHouse and MongoDB
+// send the rows of a batch together on their own, in Apply.
 func manyRows(sess db.Session, o Options) db.Session {
 	d, _ := db.DialectFor(sess.Caps().Dialect)
 	m := &rowsSession{Session: sess, dialect: d, params: 65535, bytes: bytesPerInsert, upsert: o.OnConflict == "update" || o.OnConflict == "replace", ref: o.Table}
@@ -160,30 +161,15 @@ func (m *rowsSession) numbering(row *db.InsertRow) string {
 	return "unsure"
 }
 
-// size is about how many bytes the values of a statement take.
-func size(st db.Statement) int {
-	n := 0
-	for _, a := range st.Args {
-		switch x := a.(type) {
-		case string:
-			n += len(x)
-		case []byte:
-			n += len(x)
-		}
-		n += 8
-	}
-	return n
-}
-
 func (m *rowsSession) join(stmts []db.Statement) []db.Statement {
 	var out []db.Statement
 	for len(stmts) > 0 {
-		n, params, bytes := 1, len(stmts[0].Args), size(stmts[0])
+		n, params, bytes := 1, len(stmts[0].Args), db.ArgBytes(stmts[0])
 		if stmts[0].Row != nil {
 			numbering := m.numbering(stmts[0].Row)
 			for n < min(len(stmts), rowsPerInsert) && numbering != "unsure" {
 				st := stmts[n]
-				params, bytes = params+len(st.Args), bytes+size(st)
+				params, bytes = params+len(st.Args), bytes+db.ArgBytes(st)
 				if params > m.params || bytes > m.bytes || !db.JoinsRow(stmts[0], st) || m.numbering(st.Row) != numbering {
 					break
 				}
