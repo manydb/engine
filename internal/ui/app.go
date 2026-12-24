@@ -361,7 +361,7 @@ func (a *App) saveConns() error {
 	if err == nil {
 		was := a.d.Conns
 		a.d.Conns = cs
-		a.followConns(was, false)
+		a.followConns(was, true) // it deletes nothing itself: what is gone now, another program deleted
 	}
 	return err
 }

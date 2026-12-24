@@ -121,8 +121,14 @@ func (s *session) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 	if len(nw.ForeignKeys) > 0 {
 		return nil, errors.New("ClickHouse has no foreign keys")
 	}
+	if old == nil && nw.Spec != nil {
+		return s.createSpec(nw)
+	}
 	if old == nil {
 		return createTable(nw)
+	}
+	if nw.Exact && old.Spec != nil && nw.Spec != nil {
+		return s.planSpec(old, nw)
 	}
 	if len(nw.Indexes) > 0 || len(old.Indexes) > 0 {
 		return nil, errors.New("ClickHouse indexes cannot be edited here")

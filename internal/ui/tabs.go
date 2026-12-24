@@ -5,6 +5,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -150,6 +151,35 @@ func (w *Workspace) saveTabs() {
 		return
 	}
 	w.kept = append([]store.OpenTab{}, out...)
+}
+
+// tabsRest is how long the typing has to stop before the editors are stored, and tabsWait how long they go unstored while it does
+// not: what a kill or a power cut takes away.
+const (
+	tabsRest = time.Second
+	tabsWait = 10 * time.Second
+)
+
+// keepTabs stores the editor tabs soon: text was typed, or a tab with text was closed.
+func (w *Workspace) keepTabs() tea.Cmd {
+	if w.closed || w.saved == nil || w.a.d.NoTimers { // without its connection nobody would find them
+		return nil
+	}
+	w.tabsSeq++
+	if w.tabsSince.IsZero() {
+		w.tabsSince = time.Now()
+	}
+	seq := w.tabsSeq
+	return tea.Tick(tabsRest, func(time.Time) tea.Msg {
+		return liveMsg{func() tea.Cmd {
+			if w.closed || w.saved == nil || w.tabsSince.IsZero() || seq != w.tabsSeq && time.Since(w.tabsSince) < tabsWait {
+				return nil
+			}
+			w.tabsSince = time.Time{}
+			w.saveTabs()
+			return nil
+		}}
+	})
 }
 
 // restoreTabs reopens what saveTabs stored.

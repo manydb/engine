@@ -73,6 +73,7 @@ type tableTab struct {
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
 	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
+	behind      bool                 // something else wrote to the table, and the rows were not read again because of unsent edits
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
 	sortChosen  bool // the user picked or removed the sort: only then is it remembered, a default sort is nobody's choice (as on the web)
@@ -593,7 +594,7 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			keep = t.grid.pendingRows()
 		}
 		t.fill(m.res)
-		t.carry = false
+		t.carry, t.behind = false, false
 		if why := droppedEdits(t.grid.putBack(keep)); why != "" {
 			return t.ws.a.say("%s", why)
 		}
@@ -828,6 +829,23 @@ func (w *Workspace) tablesOf(ref db.ObjRef) (tabs []*tableTab) {
 		}
 	}
 	return tabs
+}
+
+// rowsChanged is for a write to tables whose tabs did not make it (except: the one that did): their open tabs read the rows
+// again. One with unsent edits stays as it is, because they were made on the rows it shows, and its footer says that it is behind.
+func (w *Workspace) rowsChanged(except *tableTab, match func(db.ObjRef) bool) tea.Cmd {
+	var cmds []tea.Cmd
+	for _, x := range w.tabs {
+		t, ok := x.(*tableTab)
+		switch {
+		case !ok || t == except || !match(t.ref):
+		case t.Dirty() || t.grid.Editing() || w.sends(t):
+			t.behind = true
+		default:
+			cmds = append(cmds, t.load())
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 // dropAgreed throws those of the pending row edits away that are in edits; what was typed since stays.
@@ -1782,6 +1800,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 		if n := t.grid.PendingRows(); n > 0 {
 			parts = append(parts, th.Warn.Render(fmt.Sprintf("● %d pending", n)))
 		}
+		if t.behind {
+			parts = append(parts, th.Warn.Render("rows changed meanwhile")+"  "+th.chips(t.keyFor("reload_tab"), "reload"))
+		}
 		if len(t.hidden) > 0 {
 			parts = append(parts, th.Dim.Render(fmt.Sprintf("%d hidden col(s)", len(t.hidden))))
 		}
@@ -1807,7 +1828,7 @@ func (t *tableTab) footer(th Theme, W int) string {
 			parts = append(parts, th.Warn.Render("only this page sorted"))
 		}
 		sep := th.Dim.Render(" · ")
-		if t.unordered || t.pageSort != "" {
+		if t.unordered || t.pageSort != "" || t.behind {
 			short = strings.Join(parts, sep)
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {

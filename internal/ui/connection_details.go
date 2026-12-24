@@ -4,6 +4,7 @@ package ui
 
 import (
 	"fmt"
+	"manydb/internal/config"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -62,16 +63,15 @@ func (w *Workspace) pickColour() tea.Cmd {
 	items = append(items, pickItem{Label: "custom…", Value: "\x00custom"})
 	set := func(hex string) tea.Cmd {
 		w.conn.Color = hex
-		for i := range w.a.d.Conns {
-			if w.a.d.Conns[i].Name == w.conn.Name {
-				w.a.d.Conns[i].Color = hex
-			}
+		kept, err := w.setSaved(func(c *config.Connection) { c.Color = hex })
+		if err != nil {
+			return w.a.fail(err)
+		}
+		if !kept {
+			return w.a.say("colour set%s", notSaved)
 		}
 		if w.conn.Source != "" {
 			return w.a.did("colour set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
-		}
-		if err := w.a.saveConns(); err != nil {
-			return w.a.fail(err)
 		}
 		return w.a.did("colour saved")
 	}

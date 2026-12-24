@@ -12,8 +12,8 @@ import (
 // rows of a table are copied into (db.CopyPrefix). Such a copy is never dropped, and when its table is gone it may hold the only
 // rows, so that one is not made anew either. The answers of why are for those that the plan does not clear away itself.
 func copies(from, to []db.TableDef, dialect string) (f, t []db.TableDef, why map[string]string) {
-	if dialect != "sqlite" {
-		return from, to, nil
+	if dialect != "sqlite" { // copies: leaveOut writes into them
+		return slices.Clone(from), slices.Clone(to), nil
 	}
 	in := func(ts []db.TableDef, name string) bool {
 		return slices.ContainsFunc(ts, func(t db.TableDef) bool { return strings.EqualFold(t.Name, name) })

@@ -364,19 +364,43 @@ func (s *session) strings(ctx context.Context, sql string, args ...any) ([]strin
 
 // query runs a catalog query and calls scan for each row.
 func (s *session) query(ctx context.Context, sql string, args []any, scan func(pgx.Rows) error) error {
-	return s.use(ctx, func(c *conn) error {
+	begun := false
+	return s.readAgain(ctx, &begun, func(c *conn) error {
 		rows, err := c.Query(ctx, sql, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
+			begun = true
 			if err := scan(rows); err != nil {
 				return err
 			}
 		}
 		return rows.Err()
 	})
+}
+
+// readAgain is use for a read of the catalog. CockroachDB refuses one with 40001 when another session changes the schema
+// at that moment, and expects it to be sent again: a few times, with a pause. Not when begun says that rows were handed
+// on, and not inside a transaction, where only the whole of it can be repeated.
+func (s *session) readAgain(ctx context.Context, begun *bool, read func(*conn) error) error {
+	err := s.use(ctx, read)
+	if !s.crdb || s.held != nil {
+		return err
+	}
+	for i := 0; i < 4 && isRetry(err) && !*begun; i++ {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(50<<i) * time.Millisecond):
+		}
+		err = s.use(ctx, read)
+	}
+	if isRetry(err) {
+		return fmt.Errorf("another session is changing the schema and the server refused this read; try again: %w", err)
+	}
+	return err
 }
 
 // ref fills in the default schema.

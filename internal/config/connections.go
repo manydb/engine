@@ -441,6 +441,30 @@ func (c Connection) opened() Connection {
 	return c
 }
 
+// StoredNames are the connections that path has now. Unlike LoadConnections it is only a look: the next save still knows what this
+// process loaded, and so what another one deleted since.
+func StoredNames(path string) ([]string, error) {
+	var disk connectionsFile
+	if _, err := toml.DecodeFile(path, &disk); err != nil {
+		return nil, err
+	}
+	names := make([]string, len(disk.Connection))
+	for i, c := range disk.Connection {
+		names[i] = c.Name
+	}
+	return names, nil
+}
+
+// Gone reports whether path had the connection called name when this process read or wrote it last, and has it no more:
+// another process deleted or renamed it.
+func Gone(path, name string) bool {
+	loadedMu.Lock()
+	_, known := loaded[path][name]
+	loadedMu.Unlock()
+	names, err := StoredNames(path)
+	return known && err == nil && !slices.Contains(names, name) // SaveConnections says what is wrong with a file it cannot read
+}
+
 func snapshot(conns []Connection) map[string]string {
 	m := make(map[string]string, len(conns))
 	for _, c := range conns {
@@ -493,7 +517,7 @@ func SaveConnections(path string, conns []Connection) error {
 	}
 	defer unlock()
 	// Another process may have changed the file since this one loaded/saved it. Its additions (names we never saw) stay,
-	// and so do its edits and deletions of the connections we did not change; names we knew and no longer have are
+	// and so do its edits of the connections we did not change and all its deletions; names we knew and no longer have are
 	// deliberate deletions.
 	held := snapshot(conns) // what the caller goes on working with, so its next save compares with that
 	loadedMu.Lock()
@@ -522,8 +546,8 @@ func SaveConnections(path string, conns []Connection) error {
 				switch {
 				case !seen && there && connTOML(d) != mine:
 					return fmt.Errorf("another manydb window added a connection named %q: use another name", c.Name)
-				case seen && mine == base && !there:
-					continue // deleted elsewhere
+				case seen && !there:
+					continue // deleted elsewhere: a change made here must not bring it back, with its password
 				case seen && mine == base && there && !slices.Contains(Drivers, d.Driver):
 					c = d // not ours to change, and mergeConn takes only a connection this version can use
 				case seen && there && connTOML(d) != base:
