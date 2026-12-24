@@ -250,6 +250,8 @@ func coerceSet(v any, typ, field string) (any, error) {
 		return nil, nil
 	case db.JSONValue:
 		return fromJSONValue(string(x), typ, field)
+	case db.DocValue:
+		return fromJSONValue(string(x), "", field)
 	case db.Expr:
 		if e := strings.ToUpper(string(x)); e == "NOW()" || e == "CURRENT_TIMESTAMP" {
 			return rawJS("new Date()"), nil
