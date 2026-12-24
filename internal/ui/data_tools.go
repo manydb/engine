@@ -115,7 +115,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
-			text, nstmts, ndrops = schemaDiffText(keep, drops, withDrops, left), len(keep), len(drops)
+			text, nstmts, ndrops = tools.EditorText(keep, drops, withDrops, left), len(keep), len(drops)
 			if withDrops {
 				nstmts += ndrops
 			}
@@ -200,41 +200,6 @@ func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 	f.submit = "Enter: save"
 	f.onCancel = func() tea.Cmd { return w.previewMigration(m) }
 	w.a.push(f)
-}
-
-// schemaDiffText is the editor text of a schema diff: a header with the counts, the changes, then the
-// DROP TABLE statements (live when withDrops, otherwise commented out so running the tab cannot lose a table).
-// left is what could not be planned.
-func schemaDiffText(keep, drops []db.Statement, withDrops bool, left []string) string {
-	var sb strings.Builder
-	write := func(prefix string, sts []db.Statement) {
-		for _, s := range sts {
-			sb.WriteString(prefix + strings.TrimRight(s.Shown(), "; \n") + ";\n\n")
-		}
-	}
-	fmt.Fprintf(&sb, "-- schema diff: %s", plural(len(keep), "statement"))
-	noun := "DROP TABLE"
-	if slices.ContainsFunc(drops, func(s db.Statement) bool { return !strings.HasPrefix(s.Text, "DROP TABLE") }) {
-		noun = "DROP TABLE or DROP TYPE statement"
-	}
-	if len(drops) > 0 {
-		if withDrops {
-			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), noun))
-		} else {
-			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), noun))
-		}
-	}
-	sb.WriteString("\n")
-	for _, l := range left {
-		sb.WriteString("-- NOT PLANNED, still to do by hand: " + strings.Join(strings.Fields(l), " ") + "\n")
-	}
-	write("", keep)
-	if withDrops {
-		write("", drops)
-	} else {
-		write("-- ", drops)
-	}
-	return sb.String()
 }
 
 // tableChoices lists the sidebar's tables as "schema.name" labels.

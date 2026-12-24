@@ -18,11 +18,11 @@ import (
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
 	keep := []db.Statement{{Text: "CREATE TABLE a (id int)"}}
 	drops := []db.Statement{{Text: `DROP TABLE "b"`}}
-	off := schemaDiffText(keep, drops, false, []string{"n: why\nnot"})
+	off := tools.EditorText(keep, drops, false, []string{"n: why\nnot"})
 	if !strings.Contains(off, "-- DROP TABLE \"b\";") || strings.Contains(off, "\nDROP TABLE") || !strings.Contains(off, "commented out below") || !strings.Contains(off, "\n-- NOT PLANNED, still to do by hand: n: why not\n") {
 		t.Fatalf("drops must be commented out:\n%s", off)
 	}
-	on := schemaDiffText(keep, drops, true, nil)
+	on := tools.EditorText(keep, drops, true, nil)
 	if !strings.Contains(on, "\nDROP TABLE \"b\";") {
 		t.Fatalf("drops requested:\n%s", on)
 	}
