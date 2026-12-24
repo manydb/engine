@@ -183,7 +183,8 @@ type session struct {
 	version string
 
 	colMu sync.Mutex
-	cols  map[string][]string // "schema.table" -> column names, for Any-column filters
+	cols  map[string][]string    // "schema.table" -> column names, for Any-column filters
+	types map[string][]db.Column // "schema.table" -> columns
 
 	defs   map[string]definitions // see Definitions; under colMu
 	defGen int
@@ -371,7 +372,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	s.pool, s.dbName, s.schema, s.version = np, np.name, np.schema, np.version
 	s.mu.Unlock()
 	s.colMu.Lock()
-	s.cols = map[string][]string{}
+	s.cols, s.types = map[string][]string{}, nil
 	s.colMu.Unlock()
 	s.forgetAllDefinitions()
 	db.CloseCursors(old)

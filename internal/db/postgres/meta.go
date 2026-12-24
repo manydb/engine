@@ -75,8 +75,12 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	ref = s.ref(ref)
 	var out []db.Column
 	hidden := map[string]bool{}
+	var values map[string]crdbValue
 	if s.crdb {
 		var err error
+		if values, err = s.crdbValues(ctx, ref); err != nil {
+			return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
+		}
 		if hidden, err = s.crdbHidden(ctx, ref); err != nil {
 			return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
 		}
@@ -95,6 +99,9 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			var owned bool // the default's sequence belongs to the column (serial), not one the user created
 			if err := r.Scan(&c.Name, &c.Type, &c.Nullable, &def, &ident, &gen, &owned, &c.PK, &c.Composite); err != nil {
 				return err
+			}
+			if v, ok := values[c.Name]; ok {
+				c.Bind, c.BindKey, c.NoList, c.Composite = v.bind, v.key, v.noList, c.Composite || v.composite
 			}
 			switch {
 			case gen == "s":
