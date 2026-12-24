@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,8 +45,8 @@ func TestPlan(t *testing.T) {
 		{"pg plain", Options{Conn: conn("postgres"), File: "f.sql", SchemaOnly: true}, false, "-h h -p 1 -U u -s -F p -f f.sql.part"},
 		{"pg custom gz", Options{Conn: conn("postgres"), File: "f", Format: "custom", Gzip: true}, false, "-h h -p 1 -U u -F c -f f.part"},
 		{"pg restore custom", Options{Conn: conn("postgres"), File: "f", Format: "custom", DataOnly: true}, true, "-h h -p 1 -U u -d dbname='d' -a f"},
-		{"pg restore plain", Options{Conn: conn("postgres"), File: "f.sql"}, true, "-h h -p 1 -U u -v ON_ERROR_STOP=1 -f f.sql"},
-		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "-h h -P 1 -u u --single-transaction --routines --events -- d"},
+		{"pg restore plain", Options{Conn: conn("postgres"), File: "f.sql"}, true, "-X -h h -p 1 -U u -v ON_ERROR_STOP=1 -f f.sql"},
+		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "--protocol=TCP -h h -P 1 -u u --single-transaction --routines --events -- d"},
 		{"mysql gz", Options{Conn: conn("mysql"), File: "f.gz", Gzip: true}, false, "--routines --events -- d"},
 		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f.part --gzip"},
 		{"mongo restore", Options{Conn: conn("mongodb"), File: "f"}, true, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f"},
@@ -789,5 +790,74 @@ func TestPlanPostgresTLSFromOptions(t *testing.T) {
 	c.SSLMode = "require" // the field wins, as in the session
 	if cmd, _ = Plan(Options{Conn: c, File: "f"}, false); !strings.Contains(strings.Join(cmd.Env, " "), "PGSSLMODE=require ") {
 		t.Error("the option hides ssl_mode")
+	}
+}
+
+// #738: a tool goes to the server, the user and the database of the session, whatever it finds in the environment.
+func TestToolsGoWhereTheSessionIs(t *testing.T) {
+	fakeTools(t, "pg_dump", "pg_restore", "psql", "mysqldump", "mysql", "mariadb-dump", "mariadb", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")
+	hostile := []string{"PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "MYSQL_HOST", "MYSQL_TCP_PORT", "MYSQL_UNIX_PORT",
+		"MYSQL_PWD", "REDISCLI_AUTH", "CLICKHOUSE_HOST", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD", "CLICKHOUSE_DATABASE"}
+	own := map[string]string{"postgres": "PG", "mysql": "MYSQL", "mariadb": "MYSQL", "mongodb": "none", "redis": "REDIS", "clickhouse": "CLICKHOUSE"}
+	const my, ch, uri = "--protocol=TCP -h %s -P %s -u u ", "--host %s --port %s --query Q --user %s", "--uri=mongodb://%s --archive"
+	t.Setenv("PGPORT", "5439")
+	if cmd, err := Plan(Options{Conn: config.Connection{Driver: "postgres", Host: "h", User: "u"}, File: "f"}, false); err != nil || !strings.Contains(strings.Join(cmd.Args, " "), "-h h -p 5439 -U u ") {
+		t.Errorf("a connection without a port, as the session: %v %v", cmd, err)
+	}
+	for _, c := range []struct {
+		driver, host string
+		port         int
+		user, pass   string
+		args, env    string // env: what the tool sees of the variables above
+	}{
+		{"postgres", "localhost", 5433, "u", "x", "-h localhost -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"postgres", "/run/pg", 0, "u", "", "-h /run/pg -p 5432 -U u ", "PGPASSWORD= PGDATABASE=d"},
+		{"postgres", "a,b", 5433, "u", "x", "-h a,b -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"postgres", "::1", 5433, "u", "x", "-h ::1 -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"mysql", "localhost", 3307, "u", "x", fmt.Sprintf(my, "localhost", "3307"), "MYSQL_PWD=x"},
+		{"mysql", "", 0, "u", "", fmt.Sprintf(my, "localhost", "3306"), "MYSQL_PWD="},
+		{"mariadb", "localhost", 3307, "u", "x", fmt.Sprintf(my, "localhost", "3307"), "MYSQL_PWD=x"},
+		{"mongodb", "localhost", 0, "u", "", fmt.Sprintf(uri, "u@localhost:27017/d?authSource=admin"), ""},
+		{"mongodb", "", 27018, "", "", fmt.Sprintf(uri, "localhost:27018/d"), ""},
+		{"redis", "localhost", 6380, "u", "x", "-h localhost -p 6380 --user u ", "REDISCLI_AUTH=x"},
+		{"redis", "", 0, "", "", "-h localhost -p 6379 --rdb", ""},
+		{"clickhouse", "localhost", 9001, "u", "x", fmt.Sprintf(ch, "localhost", "9001", "u"), "CLICKHOUSE_PASSWORD=x"},
+		{"clickhouse", "", 0, "", "", fmt.Sprintf(ch, "localhost", "9000", "default"), "CLICKHOUSE_PASSWORD="},
+	} {
+		for _, set := range []bool{false, true} {
+			for _, k := range hostile {
+				t.Setenv(k, "") // put back at the end
+				os.Unsetenv(k)
+				if set && !(c.port == 0 && (k == "PGPORT" || k == "PGSERVICE")) { // there the session asks them, too
+					t.Setenv(k, "9")
+				}
+			}
+			for _, restore := range []bool{false, true} {
+				if restore && c.driver == "redis" {
+					continue
+				}
+				cn := config.Connection{Driver: c.driver, Host: c.host, Port: c.port, User: c.user, Password: c.pass, Database: "d"}
+				for _, format := range []string{"", "custom"} {
+					cmd, err := Plan(Options{Conn: cn, File: "f", Format: format}, restore)
+					if err != nil {
+						t.Fatal(err)
+					}
+					args := strings.Join(cmd.Args[1:], " ")
+					if i, j := strings.Index(args, "BACKUP"), strings.Index(args, "RESTORE"); max(i, j) >= 0 {
+						_, end, _ := strings.Cut(args, "')")
+						args = args[:max(i, j)] + "Q" + end
+					}
+					var env []string
+					for _, kv := range cmd.Env {
+						if k, _, _ := strings.Cut(kv, "="); slices.Contains(hostile, k) && strings.HasPrefix(k, own[c.driver]) {
+							env = append(env, kv)
+						}
+					}
+					if !strings.HasPrefix(strings.TrimPrefix(args, "-X "), c.args) || strings.Join(env, " ") != c.env {
+						t.Errorf("%+v environment %v restore %v: %s, %s", c, set, restore, args, env)
+					}
+				}
+			}
+		}
 	}
 }
