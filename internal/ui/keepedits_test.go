@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/safemode"
 )
 
 // editName opens customers and leaves the unsent edit "XX" on row 1's name.
@@ -249,5 +250,53 @@ func TestTruncateReloadsTheTab(t *testing.T) {
 	h.press("enter")
 	if len(tt.grid.Rows) != 0 {
 		t.Fatalf("%d rows still shown", len(tt.grid.Rows))
+	}
+}
+
+// #1123: what a truncate with Cascade empties besides the table is named before it is sent, once.
+func TestTruncateNamesWhatCascadeEmpties(t *testing.T) {
+	for _, c := range []struct {
+		level   safemode.Level
+		empties []string
+		asks    string
+	}{
+		{safemode.Silent, []string{"orders (12 rows)", "items (1 row)"}, "Also empty 2 tables?"},
+		{safemode.Silent, nil, ""},
+		{safemode.Alert1, []string{"orders (12 rows)"}, "Alert Mode 1: send to the server?"},
+		{safemode.Safe1, []string{"orders (12 rows)"}, "Also empty 1 table?"}, // the password form cuts the statements off
+	} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.openCustomers()
+		h.press("ctrl+h")
+		h.fake.empties, h.a.ws().level = c.empties, c.level
+		h.pump(h.a.ws().sb.adminOp(db.OpTruncate))
+		h.typeText("customers")
+		h.press("enter")
+		if c.asks == "" {
+			if len(h.fake.applied) != 1 {
+				t.Errorf("%s: a truncate of one table was not sent", c.level)
+			}
+			continue
+		}
+		h.want(c.asks)
+		if len(h.fake.applied) != 0 {
+			t.Errorf("%s: sent before it was asked", c.level)
+		}
+		if c.level != safemode.Alert1 {
+			h.want(c.empties[0])
+		}
+		if c.level == safemode.Silent {
+			h.press("enter")
+			if len(h.fake.applied) != 0 {
+				t.Error("Enter sent it")
+			}
+			h.pump(h.a.ws().sb.adminOp(db.OpTruncate))
+			h.typeText("customers")
+			h.press("enter", "y")
+			if len(h.fake.applied) != 1 {
+				t.Error("y did not send it")
+			}
+		}
 	}
 }
