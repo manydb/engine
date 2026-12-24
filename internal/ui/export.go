@@ -206,6 +206,8 @@ func (w *Workspace) expandPath(path, table string) string {
 // the query returns more.
 func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, filters db.FilterSet, res *db.Result, cut bool) tea.Cmd {
 	var rows int64
+	said := ""
+	o.Note = func(n string) { said = ". " + n }
 	w.jobFile = path
 	return w.job("export "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 		if ref != nil {
@@ -226,9 +228,9 @@ func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, fil
 		})
 	}, func() (string, tea.Cmd) {
 		if cut {
-			return fmt.Sprintf("exported only the first %d rows to %s: the query returns more", rows, path), nil
+			return fmt.Sprintf("exported only the first %d rows to %s: the query returns more%s", rows, path, said), nil
 		}
-		return fmt.Sprintf("exported %d rows to %s", rows, path), nil
+		return fmt.Sprintf("exported %d rows to %s%s", rows, path, said), nil
 	})
 }
 
@@ -257,12 +259,14 @@ func (w *Workspace) runExportAll(path string, o export.Options, results []*db.Re
 			cuts++
 		}
 	}
+	var said []string
 	w.jobFile = paths[0]
 	return w.job("export "+plural(len(results), "result"), func(ctx context.Context, _ db.Session, _ func(func() tea.Cmd)) error {
 		for i, res := range results {
 			if ctx.Err() != nil {
 				return someWritten(ctx, nil, i, len(results))
 			}
+			o.Note = func(n string) { said = append(said, ". "+filepath.Base(paths[i])+": "+n) }
 			if err := writeAtomic(paths[i], func(f io.Writer) error { return export.Write(f, res, o) }); err != nil {
 				return someWritten(ctx, err, i, len(results))
 			}
@@ -273,7 +277,7 @@ func (w *Workspace) runExportAll(path string, o export.Options, results []*db.Re
 		if cuts > 0 {
 			msg += fmt.Sprintf(". Only the loaded rows: %d of %d queries return more", cuts, len(results))
 		}
-		return msg, nil
+		return msg + strings.Join(said, ""), nil
 	})
 }
 

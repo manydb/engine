@@ -24,6 +24,7 @@ type resultView struct {
 	title   string
 	grid    *Grid
 	msg     string
+	hint    string // the line of msg about its parameters (paramsHint), shown also when msg does not fit
 	isErr   bool
 	hasRows bool
 	took    time.Duration
@@ -848,6 +849,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		return t.regrown(m)
 	}
 	rv := t.toResult(m)
+	if rv.hint = t.paramsHint(m); rv.hint != "" {
+		rv.msg += "\n" + rv.hint
+	}
 	if left != "" {
 		rv.msg += "\n" + left
 	}
@@ -1353,7 +1357,7 @@ func (t *queryTab) pickLimit() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: label, Value: n})
 	}
-	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, sel: itemAt(items, t.limit), onPick: func(it pickItem, _ bool) tea.Cmd {
 		t.limit = it.Value.(int)
 		t.ws.a.d.State.SetRowLimit(t.ws.conn.Name, t.limit)
 		return nil
@@ -1683,7 +1687,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if !t.focusResults {
 			key = boundKey(t.ws.a.d.Keys, keymap.Global, "focus_down") + " ↵"
 		}
-		out[H] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
+		at := H
+		if hint := wordWrap(rv.hint, W-6); rv.hint != "" && len(hint)+3 < H { // the servers with the longest messages would hide it
+			at -= len(hint)
+			for i, l := range hint {
+				out[at+1+i] = "    " + th.Dim.Render(l)
+			}
+		}
+		out[at] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
 	}
 	for len(out) < H+1 {
 		out = append(out, strings.Repeat(" ", W))

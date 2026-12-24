@@ -1,6 +1,9 @@
 package importer
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/parquet-go/parquet-go"
 
@@ -49,9 +53,10 @@ var (
 type pqCol struct {
 	name    string
 	kind    parquet.Kind
-	logical string // the logical type as the file spells it: STRING, DATE, TIMESTAMP(...), DECIMAL(p,s), JSON, UUID, ...
-	scale   int    // decimals
-	was     string // what the export says of the column (see export.TypesKey), "" for nothing
+	logical string        // the logical type as the file spells it: STRING, DATE, TIMESTAMP(...), DECIMAL(p,s), JSON, UUID, ...
+	scale   int           // decimals
+	was     string        // what the export says of the column (see export.TypesKey), "" for nothing
+	mixed   *bufio.Reader // what it says of each value (see export.MixedKey), nil for nothing
 }
 
 // openParquet reads a flat Parquet file: one value per column per row. Text is text, numbers are numbers, dates,
@@ -78,6 +83,10 @@ func openParquet(r io.Reader, info *[]pqCol) ([]string, func() ([]any, error), e
 	if t, ok := f.Lookup(export.TypesKey); ok {
 		json.Unmarshal([]byte(t), &was) // without it the values are what the file shows
 	}
+	letters := map[string][]byte{}
+	if t, ok := f.Lookup(export.MixedKey); ok {
+		json.Unmarshal([]byte(t), &letters)
+	}
 	for _, fld := range f.Schema().Fields() {
 		if !fld.Leaf() || fld.Repeated() {
 			done()
@@ -89,6 +98,9 @@ func openParquet(r io.Reader, info *[]pqCol) ([]string, func() ([]any, error), e
 		}
 		if m := decimalRe.FindStringSubmatch(c.logical); m != nil {
 			c.scale, _ = strconv.Atoi(m[2])
+		}
+		if c.kind == parquet.ByteArray && c.logical == "" {
+			c.mixed = lettersOf(letters[c.name], f.NumRows())
 		}
 		cols, names = append(cols, c), append(names, c.name)
 	}
@@ -123,17 +135,77 @@ func openParquet(r io.Reader, info *[]pqCol) ([]string, func() ([]any, error), e
 		}
 		row := have[0]
 		have = have[1:]
-		out := make([]any, len(cols))
+		out, was := make([]any, len(cols)), make([]byte, len(cols))
+		for i, c := range cols {
+			if c.mixed != nil {
+				was[i], _ = c.mixed.ReadByte() // lettersOf has read them all
+			}
+		}
 		for _, v := range row {
 			i := v.Column()
 			if i < 0 || i >= len(cols) || v.IsNull() {
 				continue
 			}
-			out[i] = cols[i].value(v)
+			if out[i] = cols[i].value(v); was[i] != 0 {
+				out[i] = mixed{out[i].([]byte), was[i]}
+			}
 		}
 		return out, nil
 	}
 	return names, next, nil
+}
+
+// lettersOf reads what the export noted of the values of a column. A note that does not have one letter for each row is not
+// used: another program changed the file.
+// shortcut: one that kept the note and only changed the order of the rows is not noticed; the bytes are right even so.
+func lettersOf(packed []byte, rows int64) *bufio.Reader {
+	open := func() io.Reader {
+		r, err := gzip.NewReader(bytes.NewReader(packed))
+		if err != nil {
+			return bytes.NewReader(nil)
+		}
+		return r
+	}
+	if n, err := io.Copy(io.Discard, io.LimitReader(open(), rows+1)); err != nil || n != rows || rows == 0 {
+		return nil
+	}
+	return bufio.NewReader(open())
+}
+
+// mixed is a value of a binary column that did not only hold binary data, with its letter (see export.MixedKey).
+type mixed struct {
+	b   []byte
+	was byte
+}
+
+// value is what it was in the table.
+func (m mixed) value() any {
+	switch s := string(m.b); m.was {
+	case export.MixedText:
+		return s
+	case export.MixedInt:
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n
+		}
+	case export.MixedDouble:
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return f
+		}
+	case export.MixedBool:
+		return s == "true"
+	}
+	return m.b
+}
+
+// forColumn is what a column of type typ takes: only SQLite's hold values of any kind.
+func (m mixed) forColumn(typ, dialect string) any {
+	if dialect == "sqlite" {
+		return m.value()
+	}
+	if m.was == export.MixedBinary || hasAny(typ, binaryTypes) {
+		return m.b
+	}
+	return string(m.b)
 }
 
 func (c pqCol) value(v parquet.Value) any {
@@ -200,6 +272,11 @@ func (c pqCol) inDocument(v any, dialect string, id bool) any {
 		b, _ := json.Marshal(s) // a string cannot fail
 		return db.JSONValue(b)
 	}
+	if m, ok := v.(mixed); ok {
+		if v = m.value(); m.was == export.MixedText && !utf8.Valid(m.b) { // a document has no such text
+			v = m.b
+		}
+	}
 	switch x := v.(type) {
 	case int64:
 		if mongo && (c.kind == parquet.Int32 || c.was == "int") && int64(int32(x)) == x {
@@ -261,25 +338,40 @@ var chZoneRe = regexp.MustCompile(`DateTime(?:64)?\([^)]*'([^']+)'\)`)
 
 // forColumn is t as text that a column of type typ reads as the same point in time; one without a zone gets the clock
 // in UTC.
-func (t instant) forColumn(typ, dialect string) string {
+func (t instant) forColumn(typ, dialect string) any {
 	l := strings.ToLower(typ)
 	zoned := strings.Contains(l, "with time zone") || strings.Contains(l, "with local time zone") || strings.HasPrefix(l, "timestamptz") || strings.HasPrefix(l, "timestamp_tz") || strings.HasPrefix(l, "timestamp_ltz") || strings.HasPrefix(l, "datetimeoffset")
 	switch {
 	case dialect == "oracle" && zoned: // the session's format has a space in between
 		return time.Time(t).Format("2006-01-02 15:04:05.000000000 -07:00")
-	case dialect == "clickhouse" && strings.Contains(typ, "DateTime"): // it reads a clock in the zone of the column, or of the server
-		if m := chZoneRe.FindStringSubmatch(typ); m != nil {
-			if loc, err := time.LoadLocation(m[1]); err == nil {
-				return trimTime(time.Time(t).In(loc).Format("2006-01-02 15:04:05.000000000"))
-			}
-		}
-		if n := time.Time(t).Unix(); n > 0 { // seconds since 1970 are the same in every zone
-			return trimTime(fmt.Sprintf("%d.%09d", n, time.Time(t).Nanosecond()))
-		}
+	case dialect == "clickhouse" && strings.Contains(typ, "DateTime"):
+		return t.forClickHouse(typ)
 	case zoned, dialect == "bigquery" && l == "timestamp", hasAny(typ, textTypes):
 		return t.String()
 	}
 	return t.plain()
+}
+
+// forClickHouse is t for a DateTime or DateTime64. The server reads a clock in the zone of the column or in its own, where an
+// hour can come twice; seconds since 1970 are the same in every zone.
+func (t instant) forClickHouse(typ string) any {
+	at, n := time.Time(t), time.Time(t).Unix()
+	if n < 0 && strings.Contains(typ, "DateTime64") {
+		if m := chZoneRe.FindStringSubmatch(typ); m != nil {
+			if loc, err := time.LoadLocation(m[1]); err == nil {
+				at = at.In(loc)
+			}
+		}
+		if at.Year() < 1900 { // before the type begins: Plan refuses the clock
+			return trimTime(at.Format("2006-01-02 15:04:05.000000000"))
+		}
+		return db.Expr(fmt.Sprintf("fromUnixTimestamp64Nano(toInt64(%d))", at.UnixNano())) // as text, '-0.5' is read as 0.5
+	}
+	s := trimTime(fmt.Sprintf("%010d.%09d", n, at.Nanosecond())) // up to four digits are read as a year
+	if len(s) > 10 && !strings.Contains(s, ".") {                // Plan takes more digits for a count of the column's fractions
+		s += ".0"
+	}
+	return s
 }
 
 // trimTime drops trailing zeros of the fraction (and the point when nothing is left of it).

@@ -430,7 +430,7 @@ func (w *Workspace) diagramSetColor(tbls []diagram.Table, schema string, colors 
 		for _, p := range diagramPalette {
 			cs = append(cs, pickItem{Label: p.Name, Value: p.Code})
 		}
-		w.a.push(&pickerDlg{title: "Colour for " + ref.Name, items: cs, onPick: func(c pickItem, _ bool) tea.Cmd {
+		w.a.push(&pickerDlg{title: "Colour for " + ref.Name, items: cs, sel: itemAt(cs, colors[ref.Schema+"."+ref.Name]), onPick: func(c pickItem, _ bool) tea.Cmd {
 			key, code := ref.Schema+"."+ref.Name, c.Value.(string)
 			if code == "" { // "default"
 				delete(colors, key)
@@ -456,7 +456,7 @@ func (w *Workspace) diagramSchemaPicker(schemas []string, cur string, open func(
 	for _, s := range schemas {
 		items = append(items, pickItem{Label: s, Value: s})
 	}
-	w.a.push(&pickerDlg{title: "Diagram of which schema?", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Diagram of which schema?", filter: true, items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		return open(it.Value.(string))
 	}})
 	return nil

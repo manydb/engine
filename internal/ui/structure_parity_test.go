@@ -95,6 +95,10 @@ func TestParityStructureEdits(t *testing.T) {
 		{"new column with a default", e, add(-1, "7"), fmt.Sprintf(newCol, "7")},
 		{"new column without a default", e, add(-1, ""), fmt.Sprintf(newCol, "")},
 		{"new column with the cursor on the first", e, add(0, "7"), fmt.Sprintf(newCol, "7") + toSecond},
+		{"move a column", e, func(h *harness, tab *tableTab) {
+			tab.structGrid.GoRow(1, false)
+			h.pump(tab.moveColumn(tab.structGrid, 1))
+		}, `if (reorder) d.cols.splice(2, 0, ...d.cols.splice(1, 1))`},
 	}
 
 	for _, eng := range []struct{ driver, env, url string }{
@@ -174,9 +178,9 @@ func TestParityStructureEdits(t *testing.T) {
 					t.Fatalf("%s: %v", x.name, err)
 				}
 				theirs := new(db.TableDef)
-				in, _ := json.Marshal(map[string]any{"name": ref.Name, "schema": ref.Schema, "cols": m.cols, "idx": m.idxs, "fks": m.fks, "place": w.caps.ReorderColumns})
+				in, _ := json.Marshal(map[string]any{"name": ref.Name, "schema": ref.Schema, "cols": m.cols, "idx": m.idxs, "fks": m.fks, "place": w.caps.ReorderColumns && !w.caps.MoveRebuilds, "reorder": w.caps.ReorderColumns})
 				cmd := exec.Command(node, "--input-type=module", "-e", `const { draftOf, newDef } = await import(process.argv[1])
-					const { name, schema, cols, idx, fks, place } = JSON.parse(process.argv[2])
+					const { name, schema, cols, idx, fks, place, reorder } = JSON.parse(process.argv[2])
 					const base = draftOf(name, cols, idx ?? [], fks ?? [], schema), d = structuredClone(base)
 					`+x.browser+`
 					console.log(JSON.stringify(newDef(schema, d, base)))`, "file://"+filepath.ToSlash(src), string(in))
@@ -189,8 +193,8 @@ func TestParityStructureEdits(t *testing.T) {
 					t.Fatal(err)
 				} else if a, b := planText(w.sess, tab.oldDef(), mine), planText(w.sess, tab.oldDef(), theirs); a != b {
 					t.Errorf("%s:\nterminal %s\nbrowser  %s", x.name, a, b)
-				} else if strings.Contains(a, "_manydb_rebuild") && x.name != "type" {
-					t.Errorf("%s copies the whole table: %s", x.name, a)
+				} else if want := eng.driver == config.Cockroach && (x.name == "type" || x.name == "move a column"); strings.Contains(a, "_manydb_rebuild") != want {
+					t.Errorf("%s: copies the whole table: %v: %s", x.name, !want, a)
 				} else {
 					t.Logf("%s: %s", x.name, a)
 				}

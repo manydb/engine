@@ -89,6 +89,7 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	j := &job{kind: "export", title: "Export " + p.Title, file: f.Name(), fileName: ss.exportName("", b.Name+"-"+p.Title, export.Ext(o))}
+	o.Note = j.noted
 	id := ss.startJob(j, func(ctx context.Context) error {
 		res, err := board.ExportRows(ctx, sess, b, p, req.Vals)
 		if err == nil {
