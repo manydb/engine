@@ -185,3 +185,18 @@ func TestIntegrationTemporalTables(t *testing.T) {
 		}
 	}
 }
+
+// The server's own objects are read from sys.all_columns, which has to know the columns that this file is about too.
+func TestIntegrationSystemObjects(t *testing.T) {
+	s := open(t, nil)
+	for schema, view := range map[string]string{"sys": "objects", "INFORMATION_SCHEMA": "TABLES"} {
+		objs, err := s.Objects(ctx, schema)
+		if err != nil || !slices.ContainsFunc(objs, func(o db.Object) bool { return o.Name == view }) {
+			t.Errorf("%s: %d objects, %v", schema, len(objs), err)
+		}
+		cols, err := s.Columns(ctx, db.ObjRef{Schema: schema, Name: view, Kind: db.KindView})
+		if err != nil || len(cols) == 0 || cols[0].Invisible || cols[0].Extra != "" {
+			t.Errorf("%s.%s: %+v %v", schema, view, cols, err)
+		}
+	}
+}
