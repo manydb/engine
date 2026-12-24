@@ -221,7 +221,7 @@ func crdbLock(schema, name string, on bool) db.Statement {
 
 // crdbSplitLock cuts the unlock statements off the front of a batch and the lock statements off its end.
 // crdbPlanAlter writes them in pairs (unlock[i] and lock[i] name the same table, the lock under its final name);
-// crdbClone ends with a lock and has no unlock.
+// cloneTable ends with a lock and has no unlock.
 // steps are those of crdbAlter, post what a rebuild runs after its transaction.
 func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, steps, body, post []db.Statement) {
 	i, j := 0, len(stmts)
@@ -1186,39 +1186,6 @@ func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string)
 	}
 	// TRUNCATE is a schema change: inside the batch's transaction it needs the table unlocked (see crdbApply)
 	return append(append([]db.Statement{crdbLock(ref.Schema, ref.Name, false)}, out...), crdbLock(ref.Schema, ref.Name, true)), nil
-}
-
-// crdbClone is LIKE ... INCLUDING ALL plus, for every column fed by a sequence, a sequence of the clone's own
-// (LIKE keeps the source's nextval default) moved past the copied rows. The DO block PostgreSQL uses for this
-// loops over a query, which CockroachDB's PL/pgSQL does not run.
-func (s *session) crdbClone(ref db.ObjRef, qn, newName string, withData bool) ([]db.Statement, error) {
-	nq := qname(ref.Schema, newName)
-	// created unlocked, so the defaults can be changed in the same transaction; locked after, like any new table
-	out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL) WITH (schema_locked = false)")}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	seqs, err := s.crdbSeqCols(ctx, qname(ref.Schema, ref.Name))
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range seqs {
-		sq := qname(ref.Schema, newName+"_"+c[0]+"_seq")
-		out = append(out, stmt("CREATE SEQUENCE "+sq),
-			stmt("ALTER TABLE "+nq+" ALTER COLUMN "+ident(c[0])+" SET DEFAULT nextval("+lit(sq)+")"),
-			stmt("ALTER SEQUENCE "+sq+" OWNED BY "+nq+"."+ident(c[0])))
-	}
-	if withData {
-		ins, err := s.copyRows(ref, qn, nq)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, stmt(ins))
-		for _, c := range seqs {
-			sq := qname(ref.Schema, newName+"_"+c[0]+"_seq")
-			out = append(out, stmt(fmt.Sprintf("SELECT setval(%s, coalesce(max(%s), 1), max(%s) IS NOT NULL) FROM %s", lit(sq), ident(c[0]), ident(c[0]), nq)))
-		}
-	}
-	return append(out, crdbLock(ref.Schema, newName, true)), nil
 }
 
 // crdbCreateDatabase: CockroachDB stores everything as UTF-8 and takes no TEMPLATE; ENCODING and the collation
