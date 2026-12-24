@@ -307,7 +307,10 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			}
 		}
 	}
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return s.keepNumbers(old, new, out)
 }
 
 // lostWithColumns says what the server does to the indexes that name a dropped column: it takes the column out of them, so
