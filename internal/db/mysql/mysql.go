@@ -545,13 +545,53 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
 			discard(c) // it may hold settings that the rest of the batch would have put back (a dump's SET foreign_key_checks = 0)
-			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			return s.kept(ctx, stmts, i, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
 		}
 	}
 	s.mu.Lock()
 	s.cols = map[string][]string{} // DDL may have changed column lists
 	s.mu.Unlock()
 	return db.CommitTx(ctx, tx, answered)
+}
+
+// kept adds to err, with which stmts[i] ended a transaction, what the ROLLBACK did not take back: a table of an engine without
+// transactions (MyISAM, MEMORY, Aria) keeps every row that was written.
+func (s *session) kept(ctx context.Context, stmts []db.Statement, i int, err error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second) // err may be a cancel
+	defer cancel()
+	seen := map[db.ObjRef]bool{}
+	keeps := func(st db.Statement) bool {
+		var ref db.ObjRef
+		switch {
+		case st.Row != nil:
+			ref = st.Row.Ref
+		case st.Check != nil:
+			ref = st.Check.Ref
+		default:
+			return false
+		}
+		k, ok := seen[ref]
+		if !ok {
+			var n int
+			e := s.db().QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.TABLES t JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE WHERE e.TRANSACTIONS = 'NO' AND t.TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND t.TABLE_NAME = ?", ref.Schema, ref.Name).Scan(&n)
+			k = e == nil && n > 0
+			seen[ref] = k
+		}
+		return k
+	}
+	var done []int
+	for j := range stmts[:i] {
+		if keeps(stmts[j]) {
+			done = append(done, j)
+		}
+	}
+	if len(done) > 0 {
+		err = fmt.Errorf("%w (%d of %d statements were already applied and stay applied: the engine of their table has no transactions)", err, len(done), len(stmts))
+	}
+	if !errors.Is(err, db.ErrRowGone) && !answered(err) && keeps(stmts[i]) {
+		err = db.Unconfirmed(err)
+	}
+	return db.PartlyApplied(err, done)
 }
 
 // answered: the server refused the COMMIT itself, and was not going away or killing the connection meanwhile.
