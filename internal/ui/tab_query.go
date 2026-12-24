@@ -49,6 +49,7 @@ type queryTab struct {
 	ws           *Workspace
 	id           int
 	name         string
+	restored     bool // it came back from the last time: saved again also with auto_save_tabs = first
 	ed           *Editor
 	other        *Editor // split_down: the second editor of the stack; ed is always the focused one
 	fileEd       *Editor // the editor that holds file's text (split_down/swap move the focus, not the file)
@@ -458,7 +459,7 @@ func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 	}
 	if t.ws.a.d.Cfg.Editor.QueryParams {
 		if names := t.paramNames(stmts); len(names) > 0 {
-			return t.askVars(stmts, t.paramFormat(), func(vals map[string]string, format string) tea.Cmd { return t.runBound(t.bindAs(stmts, vals, format)) })
+			return t.askVars(stmts, t.paramFormat(), func(vals map[string]string, format string) tea.Cmd { return t.runWith(stmts, vals, format) })
 		}
 	}
 	return tea.Batch(t.runBound(stmts), t.paramsOffHint(stmts))

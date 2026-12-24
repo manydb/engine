@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -305,7 +306,7 @@ func (s *State) OpenTabs(conn string) []OpenTab {
 	return append([]OpenTab(nil), s.d.Tabs[conn]...)
 }
 
-// SetOpenTabs saves the tabs to restore for a connection; an empty list forgets them.
+// SetOpenTabs replaces the tabs to restore for a connection, whoever saved them; an empty list forgets them.
 func (s *State) SetOpenTabs(conn string, tabs []OpenTab) error {
 	return s.do(func(d *stateFile) {
 		if len(tabs) == 0 {
@@ -317,6 +318,89 @@ func (s *State) SetOpenTabs(conn string, tabs []OpenTab) error {
 		}
 		d.Tabs[conn] = append([]OpenTab(nil), tabs...)
 	})
+}
+
+// MergeOpenTabs saves mine, the tabs a program has open now, over was, the ones it read or saved last. What another program
+// saved meanwhile stays: a tab it added is kept, a tab only it changed keeps its text, and one that both changed is there
+// twice. A nil was means the program does not know: a tab that is stored already is not added again.
+func (s *State) MergeOpenTabs(conn string, was, mine []OpenTab) error {
+	if was != nil && slices.Equal(was, mine) { // nothing to say: leave what is there
+		return nil
+	}
+	return s.do(func(d *stateFile) {
+		l := mergeTabs(d.Tabs[conn], was, mine)
+		if len(l) == 0 {
+			delete(d.Tabs, conn)
+			return
+		}
+		if d.Tabs == nil {
+			d.Tabs = map[string][]OpenTab{}
+		}
+		d.Tabs[conn] = l
+	})
+}
+
+func mergeTabs(cur, was, mine []OpenTab) []OpenTab {
+	take := func(m map[OpenTab][]OpenTab, k OpenTab) (OpenTab, bool) {
+		l := m[k]
+		if len(l) == 0 {
+			return OpenTab{}, false
+		}
+		m[k] = l[1:]
+		return l[0], true
+	}
+	stored := tabsByKey(cur)
+	known := tabsByKey(was)
+	if was == nil {
+		known = tabsByKey(cur)
+	}
+	var own []OpenTab
+	for _, t := range mine {
+		w, old := take(known, t.key())
+		if !old { // new, or edited since
+			own = append(own, t)
+			continue
+		}
+		if c, ok := take(stored, t.key()); ok { // else another program edited or closed it, and this one did not touch it
+			if t == w {
+				t = c // with the name the other one gave it
+			}
+			own = append(own, t)
+		}
+	}
+	known = tabsByKey(was)
+	if was == nil {
+		known = tabsByKey(mine)
+	}
+	var out []OpenTab
+	at := -1
+	for _, c := range cur {
+		if _, ok := take(known, c.key()); !ok {
+			out = append(out, c) // of another program
+		} else if at < 0 {
+			at = len(out)
+		}
+	}
+	if at < 0 {
+		at = len(out)
+	}
+	return slices.Insert(out, at, own...)
+}
+
+// key is what makes two stored tabs the same one: the text of an editor, the place of a table.
+func (t OpenTab) key() OpenTab {
+	if t.Kind == "sql" { // the terminal's editor turns every line end into \n
+		return OpenTab{Kind: t.Kind, Text: strings.ReplaceAll(strings.ReplaceAll(t.Text, "\r\n", "\n"), "\r", "\n")}
+	}
+	return OpenTab{Kind: t.Kind, Name: t.Name, Database: t.Database}
+}
+
+func tabsByKey(l []OpenTab) map[OpenTab][]OpenTab {
+	m := map[OpenTab][]OpenTab{}
+	for _, t := range l {
+		m[t.key()] = append(m[t.key()], t)
+	}
+	return m
 }
 
 // ItemGroup is a user-made sidebar group; Items are "schema.name".

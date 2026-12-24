@@ -1,8 +1,11 @@
 package web
 
 import (
-	"manydb/internal/db"
+	"fmt"
+	"strings"
 	"testing"
+
+	"manydb/internal/db"
 )
 
 func TestNegativeLimitIsClamped(t *testing.T) {
@@ -112,5 +115,56 @@ func TestPlanKeepsTheTabOfADroppedResult(t *testing.T) {
 	}
 	if p := ss.plans[out.(map[string]any)["planId"].(string)]; p.tab != "q1" || p.ref.Name != "t1" {
 		t.Errorf("the plan is for tab %q, table %q", p.tab, p.ref.Name)
+	}
+}
+
+// TestPreviewsAreGivenBack: every preview that was not sent stayed with all its values until the connection was closed (#626).
+func TestPreviewsAreGivenBack(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	ss := e.s.sessions[id]
+	keep := func(src string, size int) string {
+		t.Helper()
+		out, err := ss.storePlan([]db.Statement{{Text: "UPDATE t SET a = $1", Args: []any{string(make([]byte, size))}}}, src, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(map[string]any)["planId"].(string)
+	}
+	held := func() (n int64) {
+		for _, p := range ss.plans {
+			n += p.size
+		}
+		return n
+	}
+	small := keep("", 10)
+	first := keep("r1", 5<<20)
+	if keep("r2", 10); ss.plans[first] == nil {
+		t.Error("the preview of another result took its place")
+	}
+	second := keep("r1", 5<<20)
+	if ss.plans[first] != nil || ss.plans[second] == nil {
+		t.Error("a newer preview of the same result does not take the place of the older one")
+	}
+	applied := len(e.fake.applied)
+	if code, out := e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": first, "confirmed": true}, "tok"); code != 400 || !strings.Contains(fmt.Sprint(out["error"]), "preview the change again") || len(e.fake.applied) != applied {
+		t.Errorf("sending a replaced preview: %d %v", code, out)
+	}
+	for range 60 {
+		first = keep("", 5<<20)
+	}
+	if n := held(); n > maxPlanBytes || ss.plans[small] == nil || ss.plans[first] == nil || len(ss.planIDs) != len(ss.plans) {
+		t.Errorf("%d previews of %d bytes are kept", len(ss.plans), n)
+	}
+	if huge := keep("", maxPlanBytes+1); ss.plans[huge] == nil {
+		t.Error("the newest preview is dropped")
+	} else if e.ok("DELETE", "/api/sessions/"+id+"/plans/"+huge, nil); ss.plans[huge] != nil {
+		t.Error("a preview that was given back is kept")
+	}
+	for range 60 {
+		keep("", 10)
+	}
+	if len(ss.plans) != maxPlans || len(ss.planIDs) != maxPlans {
+		t.Errorf("%d previews are kept", len(ss.plans))
 	}
 }
