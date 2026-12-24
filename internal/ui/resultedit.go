@@ -347,6 +347,9 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	}
 	g := rv.grid
 	g.FinishEdit(true) // an open inline editor would otherwise land in the row the action moves to
+	if len(g.Rows) == 0 && slices.Contains([]string{"duplicate_rows", "delete_rows", "set_value"}, name) {
+		return true, t.ws.a.say("there are no rows")
+	}
 	switch name {
 	case "add_row":
 		g.AddRow()
