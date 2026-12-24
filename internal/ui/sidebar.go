@@ -67,6 +67,7 @@ type sidebar struct {
 	searching   bool
 	schema      string
 	sel, top    int
+	renamed     [2]db.ObjRef // a table that was just renamed, old and new: the next list puts the cursor from the one on the other
 	queries     []store.Query
 	hist        []store.HistoryEntry
 	histMore    bool               // hist is only the newest histLimit entries
@@ -253,6 +254,7 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 			return s.w.a.fail(m.err)
 		}
 		s.colsPending = nil
+		at, onRow := s.current()
 		s.err, s.objs, s.total, s.schemas = "", m.objs, m.total, nil
 		s.loads++
 		for _, sc := range m.schemas {
@@ -262,7 +264,10 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		sortObjects(s.objs)
 		s.step(0) // rows keeps the cursor on its item, this puts the first load on one
-
+		if was := s.renamed; onRow && was[0] != (db.ObjRef{}) && at.obj.ObjRef == was[0] {
+			s.selectRef(was[1])
+		}
+		s.renamed = [2]db.ObjRef{}
 		return tea.Batch(s.fetchMissingCols(), s.findInList()) // expanded tables whose columns a reload dropped; the filter's text on the new list
 	case foundMsg:
 		return s.found(m)
@@ -693,6 +698,23 @@ func (s *sidebar) selectID(id rowKey) {
 		}
 	}
 	s.step(0)
+}
+
+// selectRef moves the cursor onto ref, if the list has it: in the list of its kind, else in a section above. A server
+// that folds names may have stored it in another case.
+func (s *sidebar) selectRef(ref db.ObjRef) {
+	for _, same := range []func(a, b string) bool{func(a, b string) bool { return a == b }, strings.EqualFold} {
+		at := -1
+		for i, r := range s.rows() {
+			if r.kind == sbObject && r.obj.Kind == ref.Kind && r.obj.Schema == ref.Schema && same(r.obj.Name, ref.Name) {
+				at = i
+			}
+		}
+		if at >= 0 {
+			s.sel = at
+			return
+		}
+	}
 }
 
 // appendSection adds a section header, after a blank spacer row when a section came before it.
@@ -1151,6 +1173,9 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 					if err != nil {
 						return nil
 					}
+					to := ref
+					to.Name = v["new_name"]
+					s.renamed = [2]db.ObjRef{ref, to}
 					return tea.Batch(s.w.closeTabsFor(ref, true), s.load())
 				})
 			}
