@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -30,12 +31,12 @@ func TestSettingsLeftOut(t *testing.T) {
 		}
 		return &db.TableDef{Schema: "s", Name: "t", Exact: true, Keep: k, Columns: []db.Column{{Name: "id", OrigName: "id", Type: "integer", Nullable: true}}, Settings: &db.TableSettings{Engine: engine, Is: is}}
 	}
-	is := map[string]string{"COMMENT": "it's", "ACCESS METHOD": "columnar", "WITH fillfactor": "70", "STATISTICS gone": "3"}
+	is := map[string]string{"COMMENT": "it's", "SERVER": "far", "WITH fillfactor": "70", "STATISTICS gone": "3"}
 	for _, crdb := range []bool{false, true} {
-		s, want, sts := &session{crdb: crdb}, []string{"ACCESS METHOD"}, []string{`COMMENT ON TABLE "s"."t" IS 'it''s'`, `ALTER TABLE "s"."t" SET (fillfactor = '70')`}
+		s, want, sts := &session{crdb: crdb}, []string{"SERVER"}, []string{`COMMENT ON TABLE "s"."t" IS 'it''s'`, `ALTER TABLE "s"."t" SET (fillfactor = '70')`}
 		if crdb {
 			engine = "cockroach"
-			want, sts = []string{"ACCESS METHOD", "STATISTICS gone", "WITH fillfactor"}, sts[:1]
+			want = []string{"SERVER", "STATISTICS gone"}
 		}
 		_, err := s.PlanTable(table(nil), table(is))
 		var left db.LeftOut
@@ -62,6 +63,17 @@ func TestSettingsLeftOut(t *testing.T) {
 		if out, err := (&session{crdb: crdb}).PlanTable(nil, o); err != nil || len(out) != 2 || out[0].Text != "CREATE TABLE \"s\".\"t\" (\n  \"id\" integer\n)" {
 			t.Errorf("crdb %v: %v %v", crdb, out, err)
 		}
+	}
+	engine = "postgres"
+	for version, want := range map[string]string{"14.9": "from version 15 on", "15.2": `SET ACCESS METHOD "columnar" /*`} {
+		sts, err := (&session{version: version}).PlanTable(table(nil), table(map[string]string{"ACCESS METHOD": "columnar"}))
+		if got := fmt.Sprint(sts, err); !strings.Contains(got, want) {
+			t.Errorf("%s: %s", version, got)
+		}
+	}
+	engine = "cockroach"
+	if _, err := (&session{crdb: true}).PlanTable(table(nil), table(map[string]string{"WITH ttl_expire_after": "1 day"})); err == nil {
+		t.Error("a TTL is planned")
 	}
 	// a form does not know the settings: they stay
 	form := table(nil)

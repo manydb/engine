@@ -252,6 +252,16 @@ type SchemaRest struct {
 	Enums       []Enum
 	Objects     []SchemaObject
 	NotCompared []string
+	Domains     map[string]Domain // by name; each is one of Objects, too
+}
+
+// Domain is a PostgreSQL domain in the parts that ALTER DOMAIN changes. Inside: an array, a composite type or a range is made of it, and
+// the server then checks no values of it.
+type Domain struct {
+	Base, Default string // Base with its collation
+	NotNull       bool
+	Checks        []Check
+	Inside        bool
 }
 
 // Enum is a PostgreSQL enum type. UsedBy names what else than a table of its schema uses it: the server does not drop it then.

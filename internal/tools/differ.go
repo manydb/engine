@@ -444,7 +444,7 @@ func (d *differ) touched(owner string, fk db.ForeignKey) bool {
 		return false
 	}
 	ref := d.refKey(owner, fk)
-	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns) || d.logChanges(ref) && !d.keyStays(owner, fk)
+	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns) || d.logChanges(ref) && !d.keyStays(owner, fk) || d.logCircle(owner, fk)
 }
 
 func (d *differ) columnsChange(key string, cols []string) bool {

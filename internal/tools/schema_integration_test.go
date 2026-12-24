@@ -157,7 +157,7 @@ func TestRestIsNamedPostgres(t *testing.T) {
 	t.Log(all)
 	for _, want := range []string{"needs_r: it needs the value 'x' of the enum type r", "RENAME VALUE 'b' TO 'x'", "needs_h: it needs the function h",
 		"enum type ord: the order", "enum type less: only here it has 'b'", "enum type used: it is only here, and not dropped because it is used by function", "views: different: w", "triggers: only in the other schema: trg on t", "rules: only in the other schema: ru on t",
-		"functions and procedures: only in the other schema: h()", "only here: g(used)", "types and domains: only in the other schema: hd, rng", "needs_rng: it needs the type rng", "needs_hd: it needs the type hd", "sequences: only here: old_seq"} {
+		"functions and procedures: only in the other schema: h()", "only here: g(used)", "types and domains: only in the other schema: hd", "needs_hd: it needs the type hd", "sequences: only here: old_seq"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not named: %s", want)
 		}
