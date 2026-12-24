@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -189,5 +190,52 @@ func TestFailedCommitNamesTheSavedChanges(t *testing.T) {
 	}
 	if saved := db.SavedChanges(st, s.Apply(context.Background(), st)); !slices.Equal(saved, []bool{true, false, true}) {
 		t.Errorf("saved %v", saved)
+	}
+}
+
+// Replacing every element in one commit emptied the key on the way, which took its TTL.
+func TestReplacingEveryElementKeepsTheTTL(t *testing.T) {
+	s := open(t)
+	row := func(p ...any) (out []db.KeyVal) {
+		for i := 0; i < len(p); i += 2 {
+			out = append(out, db.KeyVal{Col: p[i].(string), Val: p[i+1]})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		typ, fill string
+		key, set  []db.KeyVal
+		read      string
+	}{
+		{"string", "SET %s a", row("value", "a"), row("value", "b"), "GET %s"},
+		{"hash", "HSET %s a 1", row("field", "a"), row("field", "b", "value", "2"), "HGET %s b"},
+		{"set", "SADD %s a", row("member", "a"), row("member", "b"), "SRANDMEMBER %s"},
+		{"zset", "ZADD %s 1 a", row("member", "a"), row("member", "b", "score", "2"), "ZSCORE %s b"},
+		{"list", "RPUSH %s a", row("index", int64(0)), row("value", "b"), "LINDEX %s 0"},
+		{"same member", "SADD %s b", row("member", "b"), row("member", "b"), "SRANDMEMBER %s"},
+	} {
+		k := tmpKey(t, s, "ttl")
+		run(t, s, fmt.Sprintf(c.fill, k))
+		run(t, s, "EXPIRE "+k+" 5000")
+		plan := []db.Change{{Kind: db.Delete, ObjRef: ref(k), Key: c.key}, {Kind: db.Insert, ObjRef: ref(k), Set: c.set}}
+		sent := apply(t, s, plan...)
+		if ttl := s.c().TTL(context.Background(), k).Val(); ttl <= 0 {
+			t.Errorf("%s: the TTL is %v after %q", c.typ, ttl, sent)
+		}
+		if got := fmt.Sprint(run(t, s, fmt.Sprintf(c.read, k)).Rows); got != "[[b]]" && got != "[[2]]" {
+			t.Errorf("%s: holds %s after %q", c.typ, got, sent)
+		}
+
+		s.c().Del(context.Background(), k)
+		run(t, s, fmt.Sprintf(c.fill, k))
+		rowsOf(t, s, db.RowQuery{ObjRef: ref(k)}) // a list is checked against what the grid loaded
+		st, err := s.Plan(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.c().Del(context.Background(), k) // it expires between the preview and the commit
+		if err := s.Apply(context.Background(), st); err == nil || s.c().Exists(context.Background(), k).Val() != 0 {
+			t.Errorf("%s: a key that is gone came back: %v", c.typ, err)
+		}
 	}
 }
