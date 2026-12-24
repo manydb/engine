@@ -68,6 +68,7 @@ type fakeSession struct {
 	finds            []string        // the texts searched for
 	found            db.FoundObjects // More and Partial of every answer
 	failFind         error
+	noSchemas        bool // an engine without schemas: Schemas is nil, the objects name none
 }
 
 func (f *fakeSession) Processes(context.Context) ([]db.ProcessInfo, error) {
@@ -91,7 +92,7 @@ func newFake() *fakeSession {
 }
 
 func (f *fakeSession) Caps() db.Capabilities {
-	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: !f.noTx, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, MoveRebuilds: f.moveRebuilds, ObjectLimit: f.limit}
+	return db.Capabilities{Schemas: !f.noSchemas, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: !f.noTx, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, MoveRebuilds: f.moveRebuilds, ObjectLimit: f.limit}
 }
 func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }
@@ -101,7 +102,12 @@ func (f *fakeSession) CurrentDatabase() string {
 	defer f.mu.Unlock()
 	return orStr(f.curDB, "shop")
 }
-func (f *fakeSession) CurrentSchema() string { return orStr(f.schema, "public") }
+func (f *fakeSession) CurrentSchema() string {
+	if f.noSchemas {
+		return ""
+	}
+	return orStr(f.schema, "public")
+}
 func (f *fakeSession) SetSchema(_ context.Context, name string) error {
 	f.schema = name
 	return nil
@@ -118,9 +124,15 @@ func (f *fakeSession) Databases(context.Context) ([]string, error) {
 	return []string{"shop", "other"}, nil
 }
 func (f *fakeSession) Schemas(context.Context) ([]string, error) {
+	if f.noSchemas {
+		return nil, nil
+	}
 	return []string{"public", "app"}, nil
 }
 func (f *fakeSession) SystemSchemas(context.Context) ([]string, error) {
+	if f.noSchemas {
+		return nil, nil
+	}
 	return []string{"information_schema", "pg_catalog"}, nil
 }
 func orStr(s, d string) string {
@@ -154,7 +166,9 @@ func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error)
 	if f.tables != nil {
 		return f.tables[sc], nil
 	}
-	sc = orStr(sc, "public")
+	if !f.noSchemas {
+		sc = orStr(sc, "public")
+	}
 	return []db.Object{
 		{ObjRef: db.ObjRef{Schema: sc, Name: "customers", Kind: db.KindTable}, Detail: "3 rows"},
 		{ObjRef: db.ObjRef{Schema: sc, Name: "orders", Kind: db.KindTable}},
