@@ -151,6 +151,15 @@ func TestConvertArg(t *testing.T) {
 	if convertArg(db.Null) != nil || convertArg(db.Empty) != "" || convertArg(db.Expr("NOW()")) != "NOW()" || convertArg("x") != "x" {
 		t.Error("convertArg")
 	}
+	one := time.Time{}
+	for v, want := range map[time.Time]string{ // #1034
+		one: "0001-01-01 00:00:00", db.Day(one): "0001-01-01", one.Add(time.Microsecond): "0001-01-01 00:00:00.000001",
+		time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 19800)): "2024-01-01 21:34:05",
+	} {
+		if got := convertArg(v); got != want {
+			t.Errorf("%v is sent as %v, want %s", v, got, want)
+		}
+	}
 	if got := convertArg([]byte("b")); !reflect.DeepEqual(got, []byte("b")) {
 		t.Errorf("bytes: %v", got)
 	}

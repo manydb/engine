@@ -540,7 +540,8 @@ func (s *session) planClone(name, newName string, withData bool) ([]string, erro
 	if withData {
 		into, how := `{"$out": `+jsonString(newName)+`}`, ""
 		if capped, _ := lookup(opts, "capped"); capped == true { // $out refuses one
-			into = `{"$merge": {"into": ` + jsonString(newName) + `}}`
+			// the default of whenMatched writes every document as a $set of its fields: sorted, and a name with a dot as a document
+			into = `{"$merge": {"into": ` + jsonString(newName) + `, "whenMatched": "fail"}}`
 		}
 		if _, checked := lookup(opts, "validator"); checked { // documents from before the validator may break it
 			how = `, {"bypassDocumentValidation": true}`
