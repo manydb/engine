@@ -53,14 +53,27 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 	return list(res), nil
 }
 
+func systemSchemas(context.Context, *sqlbase.Session) ([]string, error) {
+	return []string{"INFORMATION_SCHEMA", "sys"}, nil
+}
+
+// withSystem has a catalog query about something in schema read the server's own objects too, when schema is one of its own:
+// sys.objects and sys.columns are about the user's only.
+func withSystem(schema, query string) string {
+	if !strings.EqualFold(schema, "sys") && !strings.EqualFold(schema, "INFORMATION_SCHEMA") {
+		return query
+	}
+	return strings.NewReplacer("sys.objects o", "sys.all_objects o", "sys.columns c", "sys.all_columns c", "AND o.is_ms_shipped = 0 ", "").Replace(query)
+}
+
 var kinds = map[string]db.Kind{"U": db.KindTable, "V": db.KindView, "P": db.KindProcedure, "FN": db.KindFunction, "IF": db.KindFunction, "TF": db.KindFunction, "SO": db.KindSequence}
 
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
-	res, err := s.Q(ctx, `SELECT o.name, RTRIM(o.type),
+	res, err := s.Q(ctx, withSystem(schema, `SELECT o.name, RTRIM(o.type),
 			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
 		FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id
 		WHERE sc.name = @p1 AND o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'SO')
-		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`, schema)
+		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`), schema)
 	if err != nil {
 		return nil, fmt.Errorf("list objects: %w", err)
 	}
@@ -141,7 +154,7 @@ func unwrap(def string) string {
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
-	res, err := s.Q(ctx, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
+	res, err := s.Q(ctx, withSystem(ref.Schema, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
 			CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
 			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint),
@@ -152,7 +165,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 		LEFT JOIN sys.identity_columns ic2 ON ic2.object_id = c.object_id AND ic2.column_id = c.column_id
 		LEFT JOIN sys.masked_columns mc ON mc.object_id = c.object_id AND mc.column_id = c.column_id AND mc.is_masked = 1
-		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`, oid(ref))
+		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`), oid(ref))
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
 	}

@@ -547,7 +547,7 @@ type Session interface {
 	CurrentDatabase() string
 	UseDatabase(ctx context.Context, name string) error
 
-	Schemas(ctx context.Context) ([]string, error) // nil when !Caps.Schemas
+	Schemas(ctx context.Context) ([]string, error) // without the server's own (SystemSchemas); nil when !Caps.Schemas
 	CurrentSchema() string
 	Objects(ctx context.Context, schema string) ([]Object, error)
 	Columns(ctx context.Context, ref ObjRef) ([]Column, error)
