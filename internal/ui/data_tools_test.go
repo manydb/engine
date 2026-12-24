@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,5 +233,42 @@ func TestBulkUpdateOfOracleChar(t *testing.T) {
 		if n := len(h.fake.applied); n == 0 || !strings.HasSuffix(h.fake.applied[n-1][0].Display, "WHERE "+want) {
 			t.Errorf("applied %+v, want %s", h.fake.applied, want)
 		}
+	}
+}
+
+// The rows do not fit the new table: the copy goes again, so the same tab runs once the rows are in order. A copy that this run
+// did not make stays.
+func TestSQLiteDiffRunsAgain(t *testing.T) {
+	const plan = `CREATE TABLE "manydb_new_notes" (body text NOT NULL); INSERT INTO "manydb_new_notes" ("body") SELECT "body" FROM "notes"; DROP TABLE "notes"; ALTER TABLE "manydb_new_notes" RENAME TO "notes"`
+	h := builderHarness(t, nil)
+	one := func(sql string) string {
+		t.Helper()
+		res, err := h.a.ws().sess.Exec(context.Background(), sql, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(res.Rows)
+	}
+	const copies = `SELECT count(*) FROM sqlite_schema WHERE name LIKE 'manydb_new_%'`
+	one("INSERT INTO notes VALUES ('a'), (NULL)")
+	for range 2 {
+		q := h.runScript(plan)
+		if len(q.res) != 2 || !strings.Contains(q.res[1].msg, "The 2 statements after it were not run") || !strings.Contains(q.res[1].msg, `The copy "manydb_new_notes" was dropped again.`) {
+			t.Fatalf("%+v", q.res[len(q.res)-1])
+		}
+		if one(copies) != "[[0]]" || one("SELECT count(*) FROM notes") != "[[2]]" {
+			t.Fatal("the copy is still there, or rows are gone")
+		}
+	}
+	one("UPDATE notes SET body = 'b' WHERE body IS NULL")
+	if q := h.runScript(plan); len(q.res) != 4 || q.firstErr >= 0 || one("SELECT body FROM notes ORDER BY body") != "[[a] [b]]" {
+		t.Fatalf("%+v", q.res)
+	}
+
+	one(`CREATE TABLE "manydb_new_notes" (body text NOT NULL)`)
+	h.runScript(`INSERT INTO "manydb_new_notes" ("body") VALUES (NULL)`)
+	h.runScript(plan) // its CREATE is refused
+	if one(copies) != "[[1]]" {
+		t.Fatal("a table that the run did not make was dropped")
 	}
 }

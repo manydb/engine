@@ -27,7 +27,7 @@ func TestParams(t *testing.T) {
 
 func TestBind(t *testing.T) {
 	v := map[string]string{"a": "5", "b": "it's", "c": "null", "d": `x\y`, "1": "z"}
-	if got, want := mustBind("x=:a and y=:b and z=:c and ':a' and w=:d and q=:zz::int", "colon", v, "postgres"), `x=5 and y='it''s' and z=null and ':a' and w='x\y' and q=:zz::int`; got != want {
+	if got, want := mustBind("x=:a and y=:b and z=:c and ':a' and w=:d and q=:zz::int", "colon", v, "postgres"), `x='5' and y='it''s' and z=null and ':a' and w='x\y' and q=:zz::int`; got != want {
 		t.Error(got)
 	}
 	if got, want := mustBind("w=:d", "colon", v, "mysql"), `w='x\\y'`; got != want {
@@ -36,7 +36,7 @@ func TestBind(t *testing.T) {
 	if got, want := mustBind("a=? and {{a}}", "question", v, "postgres"), "a='z' and {{a}}"; got != want {
 		t.Error(got)
 	}
-	if got, want := mustBind("a={{ a }} b=${b}", "mustache", v, "postgres"), "a=5 b=${b}"; got != want {
+	if got, want := mustBind("a={{ a }} b=${b}", "mustache", v, "postgres"), "a='5' b=${b}"; got != want {
 		t.Error(got)
 	}
 }
