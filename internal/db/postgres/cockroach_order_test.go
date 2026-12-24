@@ -120,6 +120,17 @@ func TestCrdbAlter(t *testing.T) {
 	}
 }
 
+func TestCrdbOwnIndexes(t *testing.T) {
+	plan := []db.Statement{{Text: `DROP INDEX "s"."i ""x"`, Display: `DROP INDEX "s"."i ""x"` + crdbBefore, Undo: `CREATE INDEX "i ""x" ON "s"."t" ("a")`}, {Text: `ALTER INDEX "s"."a" RENAME TO "b"`, Undo: `ALTER INDEX "s"."b" RENAME TO "a"`}, stmt(`ALTER TABLE "s"."t" RENAME TO "u"`)}
+	crdbOwnIndexes(plan, &db.TableDef{Schema: "s", Name: "t"})
+	want := []db.Statement{{Text: `DROP INDEX "s"."t"@"i ""x"`, Display: `DROP INDEX "s"."t"@"i ""x"` + crdbBefore, Undo: `CREATE INDEX "i ""x" ON "s"."t" ("a")`}, {Text: `ALTER INDEX "s"."t"@"a" RENAME TO "b"`, Undo: `ALTER INDEX "s"."t"@"b" RENAME TO "a"`}, stmt(`ALTER TABLE "s"."t" RENAME TO "u"`)}
+	for i := range want {
+		if plan[i].Text != want[i].Text || plan[i].Display != want[i].Display || plan[i].Undo != want[i].Undo {
+			t.Errorf("%+v", plan[i])
+		}
+	}
+}
+
 // A generated column goes before the column it is made from.
 func TestDropGeneratedFirst(t *testing.T) {
 	old := &db.TableDef{Schema: "s", Name: "t", Columns: []db.Column{{Name: "a", OrigName: "a", Type: "int"}, {Name: "id", OrigName: "id", Type: "int"}, {Name: "g", OrigName: "g", Type: "int", Extra: "GENERATED ALWAYS AS (a) STORED"}}}
