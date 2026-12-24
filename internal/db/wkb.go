@@ -2,35 +2,119 @@ package db
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"math"
+	"regexp"
+	"slices"
 	"strconv"
-	"strings"
 )
 
-// WKT decodes (E)WKB (PostGIS) or MySQL's internal geometry value (4-byte SRID + WKB) to WKT.
-// Point, LineString, Polygon, their Multi* forms and GeometryCollection are supported, in little or big endian,
-// with the EWKB SRID flag and Z/M ordinates (ISO or EWKB style). The SRID is dropped. ok is false for anything else.
+// WKT is how both programs show a geometry: the bytes of a cell, (E)WKB (PostGIS) or MySQL's internal value (4-byte SRID and WKB),
+// as SRID=4326;POINT(1 2). That is what PostGIS and MySQL print: no blank before the bracket or after a comma, a blank around Z, M
+// and ZM, as in POINT Z (1 2 3), and the SRID in front when there is one. The numbers come in the order they are stored in, x
+// (longitude) first; MySQL 8 itself prints SRID 4326 latitude first.
+// Point, LineString, Polygon, their Multi* forms and GeometryCollection are supported, in little or big endian, with Z/M ordinates
+// (ISO or EWKB style). ok is false for anything else, and for what the text could not hold. geomBytes reads the text back.
 func WKT(b []byte) (string, bool) {
-	if s, ok := wktFrom(b); ok {
-		return s, true
-	}
-	if len(b) > 4 {
-		return wktFrom(b[4:]) // MySQL prefixes the SRID
+	s, _, ok := readGeom(b)
+	return s, ok
+}
+
+var geoType = regexp.MustCompile(`(?i)^(\w+\.)?(geometry|geography)\b`)
+
+// GeomText is WKT for a cell of a column of type typ: PostGIS and CockroachDB send a geometry as the hex digits of its bytes.
+func GeomText(v any, typ string) (string, bool) {
+	switch x := v.(type) {
+	case []byte:
+		return WKT(x)
+	case string:
+		if len(x) >= 18 && geoType.MatchString(typ) {
+			if b, err := hex.DecodeString(x); err == nil {
+				return WKT(b)
+			}
+		}
 	}
 	return "", false
 }
 
-func wktFrom(b []byte) (string, bool) {
-	d := &wkbReader{b: b}
-	var sb strings.Builder
-	if d.geom(&sb, 0) != nil || len(d.b) != 0 {
-		return "", false
-	}
-	return sb.String(), true
+// geomLayout is how the bytes of a geometry are laid out.
+type geomLayout struct {
+	mysql bool // the SRID in 4 bytes, then WKB
+	big   bool // big endian
+	ewkb  bool // the type code has PostGIS's flags for the SRID, Z and M, not ISO's 1000, 2000 and 3000
 }
 
-type wkbReader struct{ b []byte }
+func readGeom(b []byte) (string, geomLayout, bool) {
+	if d, ok := readWKB(b); ok {
+		return withSRID(d.srid, d.out), d.top, true
+	}
+	if len(b) > 4 {
+		if d, ok := readWKB(b[4:]); ok && d.srid == 0 {
+			d.top.mysql = true
+			return withSRID(binary.LittleEndian.Uint32(b), d.out), d.top, true
+		}
+	}
+	return "", geomLayout{}, false
+}
+
+func withSRID(srid uint32, wkt []byte) string {
+	if srid == 0 {
+		return string(wkt)
+	}
+	return "SRID=" + strconv.FormatUint(uint64(srid), 10) + ";" + string(wkt)
+}
+
+func readWKB(b []byte) (*wkbReader, bool) {
+	d := &wkbReader{b: b}
+	return d, d.geom(0, 0) == nil && len(d.b) == 0
+}
+
+type wkbReader struct {
+	b, out []byte
+	// of the outermost geometry
+	top  geomLayout
+	srid uint32
+	dims geomDims
+}
+
+var geomNames = []string{1: "POINT", 2: "LINESTRING", 3: "POLYGON", 4: "MULTIPOINT", 5: "MULTILINESTRING", 6: "MULTIPOLYGON", 7: "GEOMETRYCOLLECTION"}
+
+const (
+	geomPoint      = 1
+	geomMulti      = 3 // what a Multi* has over the kind of its members
+	geomCollection = 7
+
+	ewkbZ, ewkbM, ewkbSRID = 0x80000000, 0x40000000, 0x20000000
+)
+
+type geomDims struct{ z, m bool }
+
+func (d geomDims) n() int {
+	n := 2
+	if d.z {
+		n++
+	}
+	if d.m {
+		n++
+	}
+	return n
+}
+
+func (d geomDims) String() string {
+	return [...]string{"", "Z", "M", "ZM"}[d.iso()/1000]
+}
+
+// iso is what ISO WKB adds to the type code.
+func (d geomDims) iso() (n uint32) {
+	if d.z {
+		n += 1000
+	}
+	if d.m {
+		n += 2000
+	}
+	return n
+}
 
 var errWKB = errors.New("bad wkb")
 
@@ -43,154 +127,128 @@ func (d *wkbReader) u32(o binary.ByteOrder) (uint32, error) {
 	return v, nil
 }
 
-func (d *wkbReader) geom(sb *strings.Builder, depth int) error {
+// geom reads a geometry; in is the kind of the one it is part of, 0 for the outermost.
+func (d *wkbReader) geom(depth int, in uint32) error {
 	if depth > 64 || len(d.b) < 5 { // each level costs >= 9 bytes, so this only bounds the recursion
 		return errWKB
 	}
-	var o binary.ByteOrder
+	var o binary.ByteOrder = binary.LittleEndian
 	switch d.b[0] {
 	case 0:
 		o = binary.BigEndian
 	case 1:
-		o = binary.LittleEndian
 	default:
 		return errWKB
 	}
+	big := d.b[0] == 0
 	d.b = d.b[1:]
 	t, err := d.u32(o)
 	if err != nil {
 		return err
 	}
-	hasZ, hasM := t&0x80000000 != 0, t&0x40000000 != 0
-	if t&0x20000000 != 0 { // EWKB SRID
-		if _, err := d.u32(o); err != nil {
+	dims, ewkb, srid := geomDims{t&ewkbZ != 0, t&ewkbM != 0}, t&(ewkbZ|ewkbM|ewkbSRID) != 0, uint32(0)
+	if t&ewkbSRID != 0 {
+		if srid, err = d.u32(o); err != nil {
 			return err
 		}
 	}
 	t &= 0x0fffffff
 	switch t / 1000 { // ISO codes: 1000 Z, 2000 M, 3000 ZM
+	case 0:
 	case 1:
-		hasZ = true
+		dims.z = true
 	case 2:
-		hasM = true
+		dims.m = true
 	case 3:
-		hasZ, hasM = true, true
-	}
-	t %= 1000
-	dim := 2
-	tag := ""
-	if hasZ {
-		dim++
-		tag = "Z"
-	}
-	if hasM {
-		dim++
-		tag += "M"
-	}
-	if tag != "" {
-		tag = " " + tag
-	}
-	names := map[uint32]string{1: "POINT", 2: "LINESTRING", 3: "POLYGON", 4: "MULTIPOINT", 5: "MULTILINESTRING", 6: "MULTIPOLYGON", 7: "GEOMETRYCOLLECTION"}
-	name, ok := names[t]
-	if !ok {
+		dims = geomDims{true, true}
+	default:
 		return errWKB
 	}
-	sb.WriteString(name + tag)
+	t %= 1000
+	if t == 0 || int(t) >= len(geomNames) {
+		return errWKB
+	}
+	if depth == 0 {
+		d.top, d.srid, d.dims = geomLayout{big: big, ewkb: ewkb}, srid, dims
+	} else if dims != d.dims || srid != 0 && srid != d.srid || in != geomCollection && t != in-geomMulti { // the text has one SRID and one Z or M for all
+		return errWKB
+	}
+	named := depth == 0 || in == geomCollection // members of Multi* omit their type name: MULTIPOINT((1 2),(3 4))
+	if named {
+		d.out = append(d.out, geomNames[t]...)
+		if tag := dims.String(); tag != "" {
+			d.out = append(append(d.out, ' '), tag...)
+		}
+	}
+	at := len(d.out)
 	switch t {
-	case 1:
-		p, empty, err := d.point(o, dim)
-		if err != nil {
-			return err
-		}
-		if empty {
-			sb.WriteString(" EMPTY")
-		} else {
-			sb.WriteString("(" + p + ")")
-		}
+	case geomPoint:
+		err = d.point(o)
 	case 2:
-		return d.list(sb, o, dim, d.coords)
+		err = d.list(o, func() error { return d.coords(o) })
 	case 3:
-		return d.list(sb, o, dim, d.ring)
-	case 4, 5, 6, 7:
-		n, err := d.u32(o)
-		if err != nil || int(n) > len(d.b) {
-			return errWKB
+		err = d.list(o, func() error { return d.list(o, func() error { return d.coords(o) }) })
+	default:
+		err = d.list(o, func() error { return d.geom(depth+1, t) })
+	}
+	if err == nil && named && (dims.iso() != 0 || d.out[at] == 'E') { // POINT(1 2), but POINT EMPTY and POINT Z (1 2 3)
+		d.out = slices.Insert(d.out, at, ' ')
+	}
+	return err
+}
+
+// point is a coordinate in brackets; one of nothing but NaN is the empty point.
+func (d *wkbReader) point(o binary.ByteOrder) error {
+	at, n := len(d.out), 8*d.dims.n()
+	empty := len(d.b) >= n
+	for i := 0; empty && i < n; i += 8 {
+		empty = math.IsNaN(math.Float64frombits(o.Uint64(d.b[i:])))
+	}
+	d.out = append(d.out, '(')
+	err := d.coords(o)
+	d.out = append(d.out, ')')
+	if empty {
+		d.out = append(d.out[:at], "EMPTY"...)
+	}
+	return err
+}
+
+func (d *wkbReader) coords(o binary.ByteOrder) error {
+	n := d.dims.n()
+	if len(d.b) < 8*n {
+		return errWKB
+	}
+	for i := range n {
+		if i > 0 {
+			d.out = append(d.out, ' ')
 		}
-		if n == 0 {
-			sb.WriteString(" EMPTY")
-			return nil
-		}
-		sb.WriteString("(")
-		for i := uint32(0); i < n; i++ {
-			if i > 0 {
-				sb.WriteString(",")
-			}
-			var part strings.Builder
-			if err := d.geom(&part, depth+1); err != nil {
-				return err
-			}
-			s := part.String()
-			if t != 7 { // members of Multi* omit their type name: MULTIPOINT((1 2),(3 4))
-				if i := strings.IndexByte(s, '('); i >= 0 {
-					s = s[i:]
-				} else {
-					s = "EMPTY"
-				}
-			}
-			sb.WriteString(s)
-		}
-		sb.WriteString(")")
+		f := math.Float64frombits(o.Uint64(d.b))
+		d.b = d.b[8:]
+		d.out = append(d.out, FormatValue(f)...)
 	}
 	return nil
 }
 
-func (d *wkbReader) point(o binary.ByteOrder, dim int) (string, bool, error) {
-	if len(d.b) < 8*dim {
-		return "", false, errWKB
-	}
-	parts := make([]string, dim)
-	empty := false
-	for i := range parts {
-		f := math.Float64frombits(o.Uint64(d.b))
-		d.b = d.b[8:]
-		if math.IsNaN(f) {
-			empty = true
-		}
-		parts[i] = strconv.FormatFloat(f, 'g', -1, 64)
-	}
-	return strings.Join(parts, " "), empty, nil
-}
-
 // list writes "(" item,item ")" where the count precedes the items.
-func (d *wkbReader) list(sb *strings.Builder, o binary.ByteOrder, dim int, item func(*strings.Builder, binary.ByteOrder, int) error) error {
+func (d *wkbReader) list(o binary.ByteOrder, item func() error) error {
 	n, err := d.u32(o)
 	if err != nil || int(n) > len(d.b) {
 		return errWKB
 	}
 	if n == 0 {
-		sb.WriteString(" EMPTY")
+		d.out = append(d.out, "EMPTY"...)
 		return nil
 	}
-	sb.WriteString("(")
-	for i := uint32(0); i < n; i++ {
-		if i > 0 {
-			sb.WriteString(",")
+	for i := range n {
+		if i == 0 {
+			d.out = append(d.out, '(')
+		} else {
+			d.out = append(d.out, ',')
 		}
-		if err := item(sb, o, dim); err != nil {
+		if err := item(); err != nil {
 			return err
 		}
 	}
-	sb.WriteString(")")
+	d.out = append(d.out, ')')
 	return nil
-}
-
-func (d *wkbReader) coords(sb *strings.Builder, o binary.ByteOrder, dim int) error {
-	p, _, err := d.point(o, dim)
-	sb.WriteString(p)
-	return err
-}
-
-// ring is a polygon ring: "(x y,x y,...)".
-func (d *wkbReader) ring(sb *strings.Builder, o binary.ByteOrder, dim int) error {
-	return d.list(sb, o, dim, d.coords)
 }

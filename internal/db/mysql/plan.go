@@ -268,6 +268,9 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err := db.CheckNames("mysql", db.NewNames(old, new)...); err != nil {
 		return nil, err
 	}
+	if old == nil && !s.maria && new.Settings != nil && new.Settings.Is["ENGINE"] == "Aria" {
+		return nil, errors.New("its storage engine is Aria, which only MariaDB has: create it by hand")
+	}
 	out, err := planTable(old, new, renamesIndexes(s.info))
 	if left := s.checked(old, new); err == nil && len(left) > 0 {
 		return nil, left
@@ -589,6 +592,14 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 	}
 	spread := "" // it comes last, without a comma, and has to be done before a foreign key: a partitioned table has none
+	blocks, unblock, bare := blocksFirst(old, new)
+	if new.Exact && old.Settings != nil && new.Settings != nil {
+		set, why := changeSettings(bare, new)
+		if len(why) > 0 {
+			return nil, why
+		}
+		clauses = append(clauses, set...)
+	}
 	if a, b := partitionText(old.Partition.By), partitionText(new.Partition.By); a != b && b == "" {
 		spread = "REMOVE PARTITIONING"
 	} else if a != b {
@@ -615,10 +626,13 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 			fkDrops, gone[strings.ToLower(fk.Name)] = append(fkDrops, drop), true
 		}
 	}
+	if blocks != "" {
+		out = append(out, db.Statement{Text: alterTable(tbl, []string{blocks}), Undo: alterTable(tbl, []string{unblock})})
+	}
 	if len(first) > 0 {
 		out = append(out, db.Statement{Text: alterTable(tbl, first)})
 		if len(back) == len(first) {
-			out[0].Undo = alterTable(tbl, back)
+			out[len(out)-1].Undo = alterTable(tbl, back)
 		}
 	}
 	for _, fk := range slices.Concat(old.ForeignKeys, new.ForeignKeys) {
@@ -898,7 +912,11 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		}
 		parts = append(parts, s)
 	}
-	text := "CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)"
+	tail, err := createdWith(t)
+	if err != nil {
+		return nil, err
+	}
+	text := "CREATE TABLE " + qualified(t.Schema, t.Name) + " (\n  " + strings.Join(parts, ",\n  ") + "\n)" + tail
 	if t.Partition.By != "" {
 		text += "\nPARTITION BY " + t.Partition.By
 	}

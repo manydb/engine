@@ -197,6 +197,14 @@ func TestGridCopyFormats(t *testing.T) {
 	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
 		t.Errorf("insert, SQL Server: %q", got)
 	}
+	u.Cols[0].Computed = true // an INSERT cannot set it
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([name]) VALUES (N'日本 €');` {
+		t.Errorf("insert without a computed column: %q", got)
+	}
+	u.Cols[1].Computed = true
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
+		t.Errorf("insert with nothing else: %q", got)
+	}
 	if got := g.CopyRows(FmtMarkdown, "t"); !strings.HasPrefix(got, "| id | name | note |\n| --- | --- | --- |\n| 1 | Ann | NULL |") {
 		t.Errorf("markdown: %q", got)
 	}
@@ -504,6 +512,40 @@ func TestGridRendersWKT(t *testing.T) {
 	g.DecodeSpatial = false
 	if got := g.cellString(g.Rows[0], 0, 20); strings.Contains(got, "POINT") {
 		t.Fatalf("decode_spatial off must not decode: %q", got)
+	}
+}
+
+// engine#949: a geometry reads, opens and is edited as one text, with its SRID, whether the driver gives bytes or hex digits.
+func TestGridEditsGeometryAsText(t *testing.T) {
+	pt := []byte{0xe6, 0x10, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0x40} // as MySQL stores it
+	const crdb = "0101000020E6100000000000000000F03F0000000000000040"
+	g := &Grid{W: 60, H: 4, DecodeSpatial: true, Editable: true, Dialect: "mysql"}
+	g.SetData([]gridCol{{Name: "p", Type: "point"}, {Name: "g", Type: "geometry"}, {Name: "t", Type: "text"}}, [][]any{{pt, crdb, crdb}})
+	for c, want := range []string{"SRID=4326;POINT(1 2)", "SRID=4326;POINT(1 2)", crdb} {
+		if got := g.cellString(g.Rows[0], c, 60); got != want {
+			t.Errorf("column %d: %q", c, got)
+		}
+		g.col = c
+		if !g.StartEdit() || g.edit.Value() != want {
+			t.Errorf("column %d opens as %q", c, g.edit.Value())
+		}
+		g.FinishEdit(true)
+	}
+	if g.HasPending() {
+		t.Error("closing the editor on the same text is an edit")
+	}
+	if d := strings.Join(rowDetail(g), "\n"); !strings.Contains(d, "p: SRID=4326;POINT(1 2)") {
+		t.Errorf("row detail: %s", d)
+	}
+	g.col = 0
+	g.SetCell("SRID=4326;POINT(1 4)")
+	want := append(append([]byte{}, pt[:23]...), 0x10, 0x40)
+	if got, _ := g.edited(g.Rows[0], 0).([]byte); string(got) != string(want) || g.BadCell() != nil {
+		t.Errorf("sent as %x %v", got, g.BadCell())
+	}
+	g.SetCell("SRID=4326;POINT(1")
+	if g.BadCell() == nil {
+		t.Error("half a point was taken")
 	}
 }
 

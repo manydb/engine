@@ -71,7 +71,9 @@ var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
 // A SQLite column declared without a type stores what it is given, so there a number stays a number.
 // \x with anything else behind it is refused: it is a slip, and stored as text it would replace the bytes.
-func EditedValue(v, orig any, colType string) (any, error) {
+// A geometry is shown and edited as text (see WKT), which becomes bytes too: those of MySQL for a spatial column of its own,
+// and in the layout they had for a cell that held a geometry.
+func EditedValue(v, orig any, colType, dialect string) (any, error) {
 	s, ok := v.(string)
 	if !ok {
 		return v, nil
@@ -88,12 +90,38 @@ func EditedValue(v, orig any, colType string) (any, error) {
 			return v, nil
 		}
 	}
-	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) || len(s) < 2 || !strings.EqualFold(s[:2], `\x`) {
+	old, bin := orig.([]byte)
+	spatial := holdsGeom(dialect, colType)
+	if len(s) < 2 || !strings.EqualFold(s[:2], `\x`) {
+		l := geomLayout{mysql: true}
+		if !spatial {
+			if !geomStart.MatchString(s) {
+				return v, nil
+			}
+			was := false
+			if _, l, was = readGeom(old); !was {
+				return v, nil
+			}
+		}
+		return geomValue(s, l)
+	}
+	if !bin && !spatial && !binaryType.MatchString(colType) {
 		return v, nil
 	}
 	b, err := hex.DecodeString(s[2:])
 	if err != nil {
 		return nil, errors.New("not whole bytes: \\x is followed by two hex digits for each byte")
+	}
+	return b, nil
+}
+
+// SameShown: a and b are the same in a cell, where NULL is not the text of it.
+func SameShown(a, b any) bool { return IsNull(a) == IsNull(b) && FormatValue(a) == FormatValue(b) }
+
+func geomValue(s string, l geomLayout) (any, error) {
+	b, err := geomBytes(s, l)
+	if err != nil {
+		return nil, err // not a nil []byte
 	}
 	return b, nil
 }

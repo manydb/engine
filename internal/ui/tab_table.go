@@ -695,10 +695,11 @@ func (t *tableTab) describeQuery() string {
 }
 
 func (t *tableTab) fill(res *db.Result) {
-	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
-	types, computed := map[string]string{}, map[string]bool{}
+	pk, shared, computed, filled := map[string]bool{}, map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
+	types := map[string]string{}
 	for _, c := range t.cols {
-		pk[c.Name], shared[c.Name], types[c.Name], computed[c.Name] = c.PK, c.KeyNotUnique, c.Type, c.Generated()
+		pk[c.Name], shared[c.Name], types[c.Name] = c.PK, c.KeyNotUnique, c.Type
+		computed[c.Name] = c.Generated()
 	}
 	cols := make([]gridCol, len(res.Columns))
 	for i, c := range res.Columns {
@@ -1160,6 +1161,9 @@ func (t *tableTab) quickLook() tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if _, text := v.(string); text { // the hex digits of a geometry; bytes keep their other views
+		v = t.grid.shown(t.grid.cur(), t.grid.col)
+	}
 	var save func([]byte) tea.Cmd
 	if t.grid.Editable && t.grid.fixed() == nil {
 		save = func(b []byte) tea.Cmd { t.grid.SetCell(b); return nil }
@@ -1455,6 +1459,7 @@ func (t *tableTab) draft() (*draft, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
 		return nil, err
 	}
+	ch = db.CheckChanged(t.ws.caps.Dialect, t.ws.a.d.Cfg.Table.CheckChanged, ch, t.cols)
 	sess := t.ws.sess
 	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
 }
@@ -1670,7 +1675,7 @@ func rowDetail(g *Grid) []string {
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(g.shown(r, i))), "")
 	}
 	return out
 }

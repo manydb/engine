@@ -345,7 +345,7 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		Stmt      stmt       `json:"stmt"`
 	}
 	steps := []step{{Stmt: stmt{SQL: "BEGIN IMMEDIATE"}}}
-	of, looks := []int{0}, map[int]bool{} // the statement behind each step, and the steps that look for its row
+	of, looks := []int{0}, map[int]*db.RowCheck{} // the statement behind each step, and the steps that look for its row
 	for i, st := range stmts {
 		if err := c.noTx(st.Text); err != nil {
 			return i, err
@@ -356,10 +356,10 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		}
 		steps, of = append(steps, step{ok(len(steps) - 1), s}), append(of, i)
 		if ck := db.CheckAfter(stmts, i, 0); ck != nil {
-			if s, err = newStmt("SELECT CASE WHEN changes() = 0 AND ("+ck.Text+") = 0 THEN json('gone' || changes()) END", ck.Args, false); err != nil {
+			if s, err = newStmt("SELECT CASE WHEN changes() = 0 AND (SELECT "+ck.Bad()+" FROM ("+ck.Text+")) THEN json('gone' || changes()) END", ck.Args, false); err != nil {
 				return i, err
 			}
-			looks[len(steps)] = true
+			looks[len(steps)] = ck
 			steps, of = append(steps, step{ok(len(steps) - 1), s}), append(of, i)
 		}
 	}
@@ -383,7 +383,14 @@ func (c *client) Run(ctx context.Context, stmts []db.Statement, atomic bool) (in
 		if i < commit {
 			at = of[i]
 		}
-		if looks[i] && strings.Contains(e.Message, "malformed JSON") {
+		if ck := looks[i]; ck != nil && strings.Contains(e.Message, "malformed JSON") {
+			if len(ck.Seen) > 0 { // which of the values it was: the batch is rolled back, and the row is as the others left it
+				if res, err := c.Query(ctx, ck.Text, ck.Args, 0); err == nil && len(res.Rows) == 1 {
+					if err := sqlbase.Judge(ck, res.Rows[0]); err != nil {
+						return at, err
+					}
+				}
+			}
 			return at, db.ErrRowGone
 		}
 		e.Message = c.api.Text(e.Message)

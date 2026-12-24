@@ -140,11 +140,10 @@ func (d *cellEditDlg) View(th Theme, maxW, maxH int) string {
 
 // editCellInPopover opens the popover for the grid's cursor cell.
 func editCellInPopover(ws *Workspace, g *Grid) tea.Cmd {
-	v, ok := g.CursorValue()
-	if !ok || g.col >= len(g.Cols) {
+	if _, ok := g.CursorValue(); !ok || g.col >= len(g.Cols) {
 		return nil
 	}
-	dlg := newCellEdit(g.Cols[g.col].Name, v, func(text string) tea.Cmd {
+	dlg := newCellEdit(g.Cols[g.col].Name, g.shown(g.cur(), g.col), func(text string) tea.Cmd {
 		g.SetCell(text)
 		return nil
 	})
@@ -165,8 +164,7 @@ func editCellInPopover(ws *Workspace, g *Grid) tea.Cmd {
 // editFieldInPopover is the row detail pane's edit: the text lands in the field of every selected row,
 // one pending change per row.
 func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
-	v, ok := g.CursorValue()
-	if !ok || g.col >= len(g.Cols) {
+	if _, ok := g.CursorValue(); !ok || g.col >= len(g.Cols) {
 		return nil
 	}
 	col, rows := g.Cols[g.col].Name, len(g.selectedRows())
@@ -174,7 +172,7 @@ func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
 	if rows > 1 {
 		title += fmt.Sprintf(" in %d rows", rows)
 	}
-	ws.a.push(newCellEdit(title, v, func(text string) tea.Cmd {
+	ws.a.push(newCellEdit(title, g.shown(g.cur(), g.col), func(text string) tea.Cmd {
 		n := g.SetColumn(text) // rows that really changed (not deleted ones, not ones already holding the text)
 		if n == 0 {
 			return nil

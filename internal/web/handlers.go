@@ -619,6 +619,7 @@ type resultJSON struct {
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
 	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
+	Shown      shownCells  `json:"shown,omitempty"`
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
@@ -626,10 +627,10 @@ type resultJSON struct {
 func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 	pk, computed, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
-		computed[c.Name] = c.Generated()
 		if c.PK {
 			pk[c.Name] = true
 		}
+		computed[c.Name] = c.Generated()
 	}
 	out := resultJSON{
 		Columns: make([]colJSON, len(res.Columns)), Cells: make([][]*string, len(res.Rows)), Docs: res.Docs,
@@ -648,6 +649,51 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 			}
 		}
 		out.Cells[i] = cells
+	}
+	out.Shown = shownOf(res)
+	return out
+}
+
+// shownCells are the texts of the cells that do not read as they are sent: geometries (db.GeomText), by row and column.
+type shownCells map[int]map[int]string
+
+// largeShown: only the start of a longer text is sent, with … behind it. The grid shows no more, and it cannot be taken for the value.
+const largeShown = 64 << 10
+
+func shownOf(res *db.Result) shownCells {
+	var out shownCells
+	for i, row := range res.Rows {
+		for j, v := range row {
+			typ := ""
+			if j < len(res.Columns) {
+				typ = res.Columns[j].Type
+			}
+			s, ok := db.GeomText(v, typ)
+			if !ok {
+				continue
+			}
+			if len(s) > largeShown {
+				s = s[:2000] + "…" // digits and brackets: no character is cut in two
+			}
+			if out == nil {
+				out = shownCells{}
+			}
+			if out[i] == nil {
+				out[i] = map[int]string{}
+			}
+			out[i][j] = s
+		}
+	}
+	return out
+}
+
+// part is the cells of n rows from row from on, which is row 0 of it.
+func (c shownCells) part(from, n int) shownCells {
+	out := shownCells{}
+	for i := range n {
+		if row, ok := c[from+i]; ok {
+			out[i] = row
+		}
 	}
 	return out
 }
@@ -699,7 +745,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	head := *res
 	head.Rows = nil
 	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
-	out.rows, out.DocsLeft = nonNil(res.Rows), left
+	out.rows, out.Shown, out.DocsLeft = nonNil(res.Rows), shownOf(res), left
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
@@ -1149,6 +1195,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := ss.wholeRows(r, c, &req); err != nil {
 		return nil, err
 	}
+	req.dialect = ss.o.Sess.Caps().Dialect
 	changes, err := buildChanges(c, req)
 	if err != nil {
 		return nil, err
@@ -1156,6 +1203,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
 		return nil, bad("%v", err)
 	}
+	changes = db.CheckChanged(ss.o.Sess.Caps().Dialect, s.o.Cfg.Table.CheckChanged, changes, c.cols)
 	sess, release, err := ss.saveOn(c.tab, c.ref) // it may read the rows, which only the tab's transaction sees
 	if err != nil {
 		return nil, err

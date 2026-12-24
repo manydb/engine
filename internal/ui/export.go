@@ -188,7 +188,9 @@ func (w *Workspace) exportAction() tea.Cmd {
 }
 
 // mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
-func mayHideColumns(dialect string) bool { return dialect == "oracle" || dialect == "mysql" }
+func mayHideColumns(dialect string) bool {
+	return dialect == "oracle" || dialect == "mysql" || dialect == "mssql"
+}
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
 // file name part are expanded (the folder is kept as typed).

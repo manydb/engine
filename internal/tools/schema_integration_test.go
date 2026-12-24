@@ -210,7 +210,7 @@ func TestChecksMySQL(t *testing.T) {
 			}
 			runScript(t, b, "CREATE TRIGGER trg BEFORE INSERT ON unnamed FOR EACH ROW SET NEW.a = 1; ALTER TABLE unnamed COMMENT 'hi'; CREATE FUNCTION ff(x int) RETURNS int DETERMINISTIC RETURN x + 1")
 			_, left := compared(t, a, schemaOf(t, a, name(a)), schemaOf(t, b, name(b)))
-			if s := strings.Join(left, "\n"); !strings.Contains(s, "triggers: only in the other schema: trg on unnamed") || !strings.Contains(s, "table settings: unnamed (nothing here, COMMENT 'hi' in the other schema)") || !strings.Contains(s, "routines: only in the other schema: ff") || len(left) != 3 {
+			if s := strings.Join(left, "\n"); !strings.Contains(s, "triggers: only in the other schema: trg on unnamed") || !strings.Contains(s, "routines: only in the other schema: ff") || len(left) != 2 {
 				t.Error(s)
 			}
 		})

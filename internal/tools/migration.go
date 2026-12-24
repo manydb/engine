@@ -50,7 +50,8 @@ func Migrate(from, to Schema, plan PlanFunc, o MigrationOptions) (*Migration, er
 	for _, name := range up.kept {
 		after.Enums = append(after.Enums[:len(after.Enums):len(after.Enums)], from.Enums[slices.IndexFunc(from.Enums, func(e db.Enum) bool { return e.Name == name })])
 	}
-	return migrate(from.Tables, ownSequences(from.Tables, inSchema(from, to), freeSequences(from), o.Dialect), []*enumPlan{up, planEnums(after, from, o.Dialect, true, true)}, restDiff(from, to), m, plan, o)
+	fromT, toT, left := collations(from, to, ownSequences(from.Tables, inSchema(from, to), freeSequences(from), o.Dialect), o.Dialect)
+	return migrate(fromT, toT, []*enumPlan{up, planEnums(after, from, o.Dialect, true, true)}, append(left, restDiff(from, to)...), m, plan, o)
 }
 
 // migrate: types are those of the up and the down script, rest is what is left out besides.

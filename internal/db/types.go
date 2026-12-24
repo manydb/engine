@@ -120,7 +120,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB: SELECT * leaves it out, and so do the grid and, unless asked, an export
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB, SQL Server (HIDDEN): SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
@@ -478,6 +478,11 @@ type Change struct {
 	// its place, which another client can give to another element, and a key can have become one of another type.
 	Was  []KeyVal
 	Cols []string
+	// Seen are the values of Was that the statement compares, so that it does not write over what someone else has stored since, and
+	// Unseen the columns where that cannot be done. CheckChanged sets both; nil = the key alone finds the row.
+	Seen   []Seen
+	Unseen []string
+	held   int // how many entries at the end of Key are those of Seen (see WithSeen)
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.

@@ -88,7 +88,7 @@ func TestSaveOddTypes(t *testing.T) {
 			if i == 0 || row[i] == nil {
 				continue
 			}
-			val, err := db.EditedValue(db.FormatValue(row[i]), row[i], c.Type)
+			val, err := db.EditedValue(db.FormatValue(row[i]), row[i], c.Type, "duckdb")
 			if err == nil {
 				err = save(row[0], c.Name, val)
 			}

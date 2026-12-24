@@ -104,6 +104,7 @@ type Table struct {
 	AutoPrettyJSON        bool   `toml:"auto_pretty_json"`        // pretty-print JSON cells in the grid and row detail (M8)
 	DecodeSpatial         bool   `toml:"decode_spatial"`          // show geometry cells as WKT instead of hex (M13)
 	ImagePreview          bool   `toml:"image_preview"`           // sniff image bytes and preview them in quick look (M13)
+	CheckChanged          string `toml:"check_changed"`           // off | edited | row: what a save compares with the loaded row
 }
 
 type CSV struct {
@@ -263,7 +264,7 @@ func Defaults() Config {
 		Web: Web{AutoHideScrollbars: true},
 		Editor: Editor{Autocomplete: true, UppercaseKeywords: true, CloseBraces: true, CompleteKey: "enter_or_tab", Indent: "spaces", IndentWidth: 4, ResultMode: "tabs", ParamFormat: "colon", AutoSaveTabs: "first", Wrap: true, IndentType: "standard", AddSpace: true, CompleteTables: true, CompleteFunctions: true, CompleteKeywords: true, RunDefault: "current",
 			AutoSaveQueries: true, HighlightCurrent: true},
-		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true},
+		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true, CheckChanged: "off"},
 		CSV:     CSV{Delimiter: ",", Quote: `"`, LineBreak: "\n", Decimal: ".", QuoteMode: "needed"},
 		Sidebar: Sidebar{ShowRecent: true, ShowFunctions: true, ShowSequences: true, ShowTypes: true, Matching: "fuzzy", LazyLoad: true},
 		Export:  Export{Filename: "{table}-{date}", Header: true},
@@ -523,6 +524,7 @@ func (c Config) validate() error {
 		{"table.filter_default_operator", c.Table.FilterDefaultOperator},
 		{"table.filter_state", c.Table.FilterState},
 		{"table.default_sort", c.Table.DefaultSort},
+		{"table.check_changed", c.Table.CheckChanged},
 		{"sidebar.matching", c.Sidebar.Matching},
 		{"ai.provider", c.AI.Provider},
 	} {
@@ -603,6 +605,7 @@ var enums = map[string][]string{
 	"table.filter_default_operator": {"=", "contains"},
 	"table.filter_state":            {"remember", "show", "hide"},
 	"table.default_sort":            {"none", "pk_asc", "pk_desc"},
+	"table.check_changed":           {"edited", "row", "off"},
 	"sidebar.matching":              {"fuzzy", "contains"},
 	"ai.provider":                   {"anthropic", "openai"},
 }
