@@ -106,7 +106,7 @@ func run() error {
 	notebookConn := flag.String("notebook-connection", "", "with -notebook: the saved connection to run on")
 	notebookOut := flag.String("notebook-out", "", "with -notebook: the report `file` (.md for Markdown, anything else HTML; default: the notebook's name with .html)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb:// libsql:// turso:// d1:// athena:// elasticsearch:// opensearch:// influxdb://\n\nflags:\n")
+		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL | file]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb:// libsql:// turso:// d1:// athena:// elasticsearch:// opensearch:// influxdb://\n  file: the path of a SQLite or DuckDB file that exists (a sqlite:// URL also creates one)\n\nflags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -443,18 +443,15 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 
 func printKeys(prefix string, km *keymap.Map) { fmt.Print(keymap.Listing(prefix, km)) }
 
-// pick resolves the CLI argument: a saved connection name, or a URL (kept in memory, not saved).
+// pick resolves the CLI argument: a saved connection name, or a URL or database file (kept in memory, not saved).
 func pick(d *ui.Deps, arg string) (config.Connection, error) {
 	for _, c := range d.Conns {
 		if c.Name == arg {
 			return c, nil
 		}
 	}
-	if strings.Contains(arg, "://") {
-		c, err := config.ParseURL(arg)
-		if err != nil {
-			return c, err
-		}
+	c, err := config.ParseTarget(arg)
+	if err == nil {
 		for _, o := range d.Conns { // same name as a saved one: its settings, with every part the URL gave on top
 			if c.Name != "" && o.Name == c.Name {
 				return overlayURL(o, c), nil // not written back: the saved entry stays as it is
@@ -463,7 +460,13 @@ func pick(d *ui.Deps, arg string) (config.Connection, error) {
 		d.Conns = append(d.Conns, c)
 		return c, nil
 	}
-	return config.Connection{}, fmt.Errorf("no saved connection named %q (and it is not a URL)", arg)
+	if strings.Contains(arg, "://") {
+		return c, err
+	}
+	if fe := (config.FileError{}); errors.As(err, &fe) {
+		return c, fmt.Errorf("no saved connection named %q, and %w", arg, err)
+	}
+	return c, fmt.Errorf("no saved connection named %q (and it is not a URL or the path of a SQLite or DuckDB file)", arg)
 }
 
 // configGiven reports whether --config was passed explicitly.

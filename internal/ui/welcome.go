@@ -526,16 +526,17 @@ func errGone(name string) error {
 }
 
 func (w *welcome) importURL() tea.Cmd {
-	w.a.push(newForm("Import connection from URL", []formField{
-		{Key: "url", Label: "URL", Kind: fText},
+	var c config.Connection
+	f := newForm("Import connection from URL", []formField{
+		{Key: "url", Label: "URL or file", Kind: fText},
 		{Key: "hint", Label: "", Kind: fLabel, Value: "postgresql:// mysql:// clickhouse:// redis:// mongodb://  (?name=..&env=..)"},
-	}, func(v map[string]string) tea.Cmd {
-		c, err := config.ParseURL(strings.TrimSpace(v["url"]))
-		if err != nil {
-			return w.a.fail(err)
-		}
-		return w.form(c, -1)
-	}))
+		{Key: "file_hint", Label: "", Kind: fLabel, Value: "or the path of a SQLite or DuckDB file"},
+	}, func(map[string]string) tea.Cmd { return w.form(c, -1) })
+	f.verify = func(v map[string]string) (func() error, func()) { // the form stays open with what cannot be read, and the file may be on a slow disk
+		var got config.Connection
+		return func() (err error) { got, err = config.ParseTarget(strings.TrimSpace(v["url"])); return err }, func() { c = got }
+	}
+	w.a.push(f)
 	return nil
 }
 
@@ -557,6 +558,17 @@ var engineNote = map[string]string{
 	config.Athena:   "user/password: AWS access key (temporary keys: secret:session-token); options: region=… ;; workgroup=… ;; output_location=s3://…",
 	config.Elastic:  "password without a user: an API key",
 	config.InfluxDB: "password without a user: a token; options: version=3 for InfluxDB 3",
+}
+
+// databaseField is the label and the hint of the form's database field, as in the web's form.
+func databaseField(driver string) (label, hint string) {
+	switch driver {
+	case config.SQLite:
+		return "File path", "~/data/app.db"
+	case config.DuckDB:
+		return "File path", "~/data/analytics.duckdb"
+	}
+	return "Database", "empty: the server default"
 }
 
 var sslModes = append([]string{""}, config.SSLModes...)
@@ -600,6 +612,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		}
 		return w.find(was, idx)
 	}
+	dbLabel, dbHint := databaseField(c.Driver)
 	title := "New connection"
 	if idx >= 0 {
 		title = "Edit connection"
@@ -614,7 +627,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "password", Label: "Password", Kind: fSecret, Value: c.Password, Hint: pwHint, Show: server},
 		{Key: "keychain", Label: "Keychain", Kind: fBool, Value: strconv.FormatBool(c.Keychain != ""), Show: server},
 		{Key: "password_cmd", Label: "Password cmd", Kind: fText, Value: c.PasswordCmd, Hint: "optional: a command that prints the password", Show: server},
-		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default", Show: func(v map[string]string) bool { return !noDatabaseField[v["driver"]] }},
+		{Key: "database", Label: dbLabel, Kind: fText, Value: c.Database, Hint: dbHint, Show: func(v map[string]string) bool { return !noDatabaseField[v["driver"]] }},
 		{Key: "engine_note", Label: "", Kind: fLabel, Value: engineNote[c.Driver], Show: func(v map[string]string) bool { return engineNote[v["driver"]] != "" }},
 		{Kind: fHeading, Value: "Workspace"},
 		{Key: "tag", Label: "Tag", Kind: fChoice, Value: c.Tag, Options: tags},
@@ -675,6 +688,9 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 				if old == "" || v["driver"] != c.Driver && (old == strconv.Itoa(config.DefaultPort(c.Driver)) || isDefaultPort(old)) { // only when the driver really changed
 					fl.edit.Set(portText(config.DefaultPort(v["driver"])))
 				}
+			}
+			if fl.Key == "database" {
+				fl.Label, fl.Hint = databaseField(v["driver"])
 			}
 			if fl.Key == "engine_note" {
 				fl.Value = engineNote[v["driver"]]
@@ -969,7 +985,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  "+th.Bold.Render("No "+what+" yet."),
 			"",
 			"  "+th.chips("n", "create one"),
-			"  "+th.chips("i", "import a URL such as postgresql://user:pw@host/db"),
+			"  "+th.chips("i", "import a URL such as postgresql://user:pw@host/db, or a SQLite file"),
 			"",
 			"  "+th.Dim.Render("or start with one:  manydb postgresql://user:pw@host:5432/db"))
 	} else {

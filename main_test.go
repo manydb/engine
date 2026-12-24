@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"manydb/internal/config"
+	"manydb/internal/ui"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,5 +199,35 @@ func TestOverlayURL(t *testing.T) {
 	}
 	if saved.Host != "prod.db" {
 		t.Fatal("saved mutated")
+	}
+}
+
+// The argument is a saved name first, then a URL or a database file that is there; nothing it says makes a file.
+func TestPickFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	os.WriteFile("shop.db", []byte("SQLite format 3\x00rest of the header"), 0o600)
+	os.WriteFile("notes", []byte("not a database"), 0o600)
+	d := &ui.Deps{Conns: []config.Connection{{Name: "prod", Driver: config.Postgres, Host: "h"}}}
+	c, err := pick(d, "./shop.db")
+	if err != nil || c.Driver != config.SQLite || !filepath.IsAbs(c.Database) || c.Name != "shop.db" || len(d.Conns) != 2 {
+		t.Fatalf("%+v, %v", c, err)
+	}
+	d.Conns = []config.Connection{{Name: "shop.db", Driver: config.Postgres, Host: "h"}}
+	if c, err := pick(d, "shop.db"); err != nil || c.Driver != config.Postgres {
+		t.Errorf("a saved connection of that name wins: %+v, %v", c, err)
+	}
+	for arg, want := range map[string]string{
+		"nope.db": `no saved connection named "nope.db", and there is no file `,
+		"notes":   `no saved connection named "notes", and `,
+		"prdo":    `no saved connection named "prdo" (and it is not a URL or the path of`,
+		"pg://x":  "unsupported URL scheme",
+	} {
+		if _, err := pick(d, arg); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", arg, err)
+		}
+	}
+	if _, err := os.Stat("nope.db"); err == nil {
+		t.Error("a file was made")
 	}
 }
