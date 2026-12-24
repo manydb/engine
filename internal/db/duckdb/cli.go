@@ -16,7 +16,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
@@ -26,8 +26,8 @@ import (
 type cli struct {
 	bin, path string
 	readOnly  bool
-	quiet     bool       // the tool logs warnings, to stdout and so in front of the JSON: every script turns that off (an older tool has no such setting)
-	mu        sync.Mutex // DuckDB lets one process write a file: calls run one at a time
+	quiet     bool      // the tool logs warnings, to stdout and so in front of the JSON: every script turns that off (an older tool has no such setting)
+	file      *fileLock // shared by every session on the file
 }
 
 const stepCol = "manydb_step"
@@ -37,10 +37,28 @@ func lit(v any) string {
 }
 
 // run feeds script to the tool on stdin and returns what it printed. A non-zero exit is an error carrying the
-// tool's message; out still holds what was printed before it.
+// tool's message; out still holds what was printed before it. It waits for the other calls on the file, and a moment for
+// another program that has it open.
 func (c *cli) run(ctx context.Context, script string) (out []byte, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.file.lock(ctx, c.readOnly); err != nil {
+		return nil, err
+	}
+	defer c.file.unlock()
+	for end, wait := time.Now().Add(lockWait), 20*time.Millisecond; ; wait = min(2*wait, 200*time.Millisecond) {
+		out, err = c.tool(ctx, script)
+		var used errInUse
+		if !errors.As(err, &used) || time.Now().After(end) {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w (%w)", used, ctx.Err())
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (c *cli) tool(ctx context.Context, script string) (out []byte, err error) {
 	if c.quiet {
 		script = "SET enable_logging = false;\n" + script
 	}
@@ -61,6 +79,9 @@ func (c *cli) run(ctx context.Context, script string) (out []byte, err error) {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = runErr.Error()
+		}
+		if used, ok := c.inUse(msg); ok {
+			return nil, used
 		}
 		return stdout.Bytes(), errors.New(msg)
 	}
@@ -187,9 +208,14 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	return ran, err
 }
 
-func (c *cli) Ping(ctx context.Context) error {
-	_, err := c.run(ctx, "SELECT 1;\n")
-	return err
+// Ping only looks whether the file and the tool are still there: no connection is kept, and opening the file would hold up others.
+func (c *cli) Ping(context.Context) error {
+	for _, p := range []string{c.path, c.bin} {
+		if _, err := os.Stat(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *cli) Close() error { return nil }
