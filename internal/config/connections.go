@@ -415,6 +415,12 @@ func SameSaved(a, b Connection) bool { return connTOML(a) == connTOML(b) }
 // passwords of the same login do not count.
 func OpensLike(a, b Connection) bool { return SameSaved(a.opened(), b.opened()) }
 
+// SamePlace is OpensLike without the rules that guard what is done there (read_only, mask).
+func SamePlace(a, b Connection) bool {
+	a.ReadOnly, a.Mask, b.ReadOnly, b.Mask = false, nil, false, nil
+	return OpensLike(a, b)
+}
+
 func (c Connection) opened() Connection {
 	c.Port = c.EffectivePort()
 	c.Name, c.Group, c.Color, c.Tag, c.SafeMode, c.Tools = "", "", "", "", "", nil

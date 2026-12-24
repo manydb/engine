@@ -44,6 +44,28 @@ func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error
 	return pick(s), nil
 }
 
+// Again is sess, which was opened before conn got the read_only and mask it has now, with them applied. The driver was not told
+// that the connection is read-only, so writes are refused here for every one.
+func Again(sess db.Session, conn config.Connection) (db.Session, error) {
+	rules, err := ParseRules(conn.Mask)
+	if err != nil {
+		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
+	}
+	s := &session{Session: sess}
+	if g, ok := sess.(interface{ self() *session }); ok {
+		c := *g.self()
+		s = &c
+	}
+	s.conn, s.rules, s.late = conn, rules, conn.ReadOnly
+	switch sess.(type) {
+	case pinnedTx:
+		return pinnedTx{s}, nil
+	case *session:
+		return s, nil
+	}
+	return pick(s), nil
+}
+
 // driverReadOnly are the drivers that refuse writes on a read_only connection themselves (most also on the server).
 // Every other driver, a new one included, is guarded here, so no front end can forget the check.
 var driverReadOnly = map[string]bool{
@@ -61,7 +83,7 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 	}
 	dialect := s.Session.Caps().Lexer()
 	var err error
-	if refusesWrites(s.conn) && db.WritesRefused(dialect, stmts) {
+	if (s.late || refusesWrites(s.conn)) && db.WritesRefused(dialect, stmts) {
 		err = errors.New(db.ReadOnlyRefusal)
 	}
 	for _, st := range stmts { // the server's own read-only mode does not stop these
@@ -104,7 +126,10 @@ type session struct {
 	conn  config.Connection
 	rules []Rule
 	o     Options
+	late  bool // read_only came after the driver opened the connection (Again)
 }
+
+func (s *session) self() *session { return s }
 
 func (s *session) guarded() {}
 
@@ -502,7 +527,7 @@ func (m mixPinner) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o}
+	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o, late: m.s.late}
 	if _, ok := p.(db.TxReporter); ok {
 		return pinnedTx{w}, nil
 	}
