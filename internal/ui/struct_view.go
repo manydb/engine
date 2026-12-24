@@ -630,8 +630,8 @@ func (t *tableTab) structAdd(g *Grid) tea.Cmd {
 	if g == nil || !g.Editable {
 		return t.ws.a.say("%s cannot be edited", t.ref.Name)
 	}
-	if t.view == viewStructure && !t.creating && !t.ws.caps.ReorderColumns {
-		g.addRowAt(len(g.Rows)) // the server puts it there, wherever the cursor is
+	if t.view == viewStructure && !t.creating && (!t.ws.caps.ReorderColumns || t.ws.caps.MoveRebuilds) {
+		g.addRowAt(len(g.Rows)) // the server puts it there, and only a rebuild of the table could put it elsewhere
 	} else {
 		g.AddRow()
 	}

@@ -34,11 +34,12 @@ func TestM5MoveStructureColumn(t *testing.T) {
 	h.fake.reorder = false
 }
 
-// A new column goes behind the cursor where the server can put it there or the table is still to be made, else to the end.
+// A new column goes behind the cursor where the server can put it there or the table is still to be made, else to the end:
+// also where a column can be moved, but only by making the table again.
 func TestStructureNewColumnPlace(t *testing.T) {
-	for _, place := range []bool{false, true} {
-		h := newHarness(t, nil)
-		h.fake.reorder = place
+	for _, c := range []struct{ reorder, rebuilds, place bool }{{false, false, false}, {true, false, true}, {true, true, false}} {
+		h, place := newHarness(t, nil), c.place
+		h.fake.reorder, h.fake.moveRebuilds = c.reorder, c.rebuilds
 		h.connect()
 		h.openCustomers()
 		h.prefix(")")
@@ -68,6 +69,12 @@ func TestStructureNewColumnPlace(t *testing.T) {
 		h.press("i")
 		if g.row != 1 || g.Rows[1].State != rowNew {
 			t.Errorf("new table: the row is at %d", g.row)
+		}
+		g.Undo()
+		tt.creating = false
+		h.press("alt+down")
+		if tt.structReordered() != c.reorder {
+			t.Errorf("%+v: moved %v", c, tt.structReordered())
 		}
 	}
 }

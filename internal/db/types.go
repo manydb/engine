@@ -40,7 +40,8 @@ type Capabilities struct {
 	MatViews       bool
 	Functions      bool // functions + procedures
 	Sequences      bool
-	ReorderColumns bool // MySQL, ClickHouse
+	ReorderColumns bool // MySQL, ClickHouse, CockroachDB
+	MoveRebuilds   bool // ReorderColumns by making the table again (CockroachDB): not worth it for a new column, which goes to the end
 	RenameDB       bool
 	Transactions   bool // Apply() is atomic
 	ProcessList    bool

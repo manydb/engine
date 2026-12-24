@@ -3,6 +3,7 @@ package postgres
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"manydb/internal/db"
@@ -28,13 +29,49 @@ func TestCrdbNeedsRebuild(t *testing.T) {
 		want bool
 	}{
 		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "text"), col("c", "c", "text")}, false},
-		{[]db.Column{col("a", "a", "bigint"), col("bb", "b", "TEXT"), col("d", "", "int")}, false},  // rename, drop, add at the end
-		{[]db.Column{col("a", "a", "bigint"), col("c", "c", "text"), col("b", "b", "text")}, false}, // another order
-		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "varchar(4)")}, true},                   // type change
-		{[]db.Column{col("a", "a", "bigint"), col("d", "", "int"), col("b", "b", "text")}, false},   // added in the middle
+		{[]db.Column{col("a", "a", "bigint"), col("bb", "b", "TEXT"), col("d", "", "int")}, false}, // rename, drop, add at the end
+		{[]db.Column{col("a", "a", "bigint"), col("c", "c", "text"), col("b", "b", "text")}, true}, // moved
+		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "varchar(4)")}, true},                  // type change
+		{[]db.Column{col("a", "a", "bigint"), col("d", "", "int"), col("b", "b", "text")}, false},  // added in the middle
 	} {
 		if got := crdbNeedsRebuild(old, &db.TableDef{Columns: c.cols}); got != c.want {
 			t.Errorf("%+v: %v", c.cols, got)
+		}
+	}
+	if crdbNeedsRebuild(old, &db.TableDef{Exact: true, Columns: []db.Column{col("c", "c", "text"), col("a", "a", "bigint")}}) {
+		t.Error("a schema diff does not compare the order")
+	}
+}
+
+// A new column that stands before another one in the draft goes to the end, and the preview says so.
+func TestCrdbNewColumnPlace(t *testing.T) {
+	a, b := db.Column{Name: "a", OrigName: "a", Type: "INT8"}, db.Column{Name: "b", OrigName: "b", Type: "INT8", Nullable: true}
+	for _, notNull := range []bool{true, false} { // with a drop and NOT NULL the change is made in steps
+		d := db.Column{Name: "d", Type: "INT8", Nullable: !notNull, Default: "1", HasDef: true}
+		for _, middle := range []bool{true, false} {
+			old, nw := &db.TableDef{Schema: "s", Name: "t", Columns: []db.Column{a, b, {Name: "c", OrigName: "c", Type: "INT8"}}}, &db.TableDef{Schema: "s", Name: "t", Columns: []db.Column{a, b, d}}
+			if middle {
+				nw.Columns = []db.Column{a, d, b}
+			}
+			plan, err := (&session{crdb: true}).crdbPlanAlter(old, nw, nil, constraint{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			said := false
+			for _, st := range plan {
+				if strings.Contains(st.Text, "CREATE TABLE") {
+					t.Errorf("rebuilt: %s", st.Text)
+				}
+				if strings.Contains(st.Text, "ADD COLUMN") {
+					said = strings.Contains(st.Shown(), "at the end of the table")
+					if (st.Undo != "") != strings.HasSuffix(st.Display, crdbBefore) {
+						t.Errorf("the mark of a step is lost: %+v", st)
+					}
+				}
+			}
+			if said != middle {
+				t.Errorf("middle %v: %+v", middle, plan)
+			}
 		}
 	}
 }

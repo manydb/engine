@@ -465,17 +465,51 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	return true, perr
 }
 
-// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, so the table is rebuilt.
-// Never for the order of the columns alone: the server adds a column at the end and cannot move one, and all rows are not
-// copied for that.
+// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, and
+// has no way to move a column. Both are done by rebuilding the table.
 func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	oldType := map[string]string{}
 	for _, c := range o.Columns {
 		oldType[c.Name] = c.Type
 	}
-	return slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+	return crdbMoved(o, n) || slices.ContainsFunc(n.Columns, func(c db.Column) bool {
 		return c.OrigName != "" && !strings.EqualFold(strings.TrimSpace(c.Type), strings.TrimSpace(oldType[c.OrigName]))
 	})
+}
+
+// crdbMoved: the columns that stay are in another order. A schema diff does not compare it, and a new column among them is no
+// move: all rows are not copied for its place.
+func crdbMoved(o, n *db.TableDef) bool {
+	var was, now []string
+	for _, c := range n.Columns {
+		if c.OrigName != "" {
+			now = append(now, c.OrigName)
+		}
+	}
+	for _, c := range o.Columns {
+		if slices.Contains(now, c.Name) {
+			was = append(was, c.Name)
+		}
+	}
+	return !n.Exact && !slices.Equal(was, now)
+}
+
+// crdbSayPlace says in the preview that a new column goes to the end, where the draft has it before another one.
+func crdbSayPlace(plan []db.Statement, n *db.TableDef) {
+	for i, c := range n.Columns {
+		if n.Exact || c.OrigName != "" || !slices.ContainsFunc(n.Columns[i:], func(x db.Column) bool { return x.OrigName != "" }) {
+			continue
+		}
+		for j := range plan {
+			if st := &plan[j]; strings.HasSuffix(st.Text, " ADD COLUMN "+newColumnSQL(c)) {
+				text := st.Text + db.Remark("at the end of the table: CockroachDB cannot place a new column")
+				if st.Display != "" {
+					st.Display = text + strings.TrimPrefix(st.Display, st.Text)
+				}
+				st.Text = text
+			}
+		}
+	}
 }
 
 func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
@@ -486,6 +520,7 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 	} else {
 		body, err = crdbAlter(o, n, cons, pk)
 		crdbOwnIndexes(body, o)
+		crdbSayPlace(body, n)
 	}
 	if err != nil || len(body) == 0 {
 		return body, err
@@ -689,7 +724,7 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		return nil, notFound("definition of "+t.Name, err)
 	}
 	if lost := crdbNotCarried(create[0]); len(lost) > 0 {
-		return nil, fmt.Errorf("a new column type needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
+		return nil, fmt.Errorf("a new column type or order needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
 	}
 	if err := q(`SELECT k.conname::text, k.contype::text, pg_get_constraintdef(k.oid), obj_description(k.oid, 'pg_constraint'), ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey))::text[]
 		FROM pg_constraint k WHERE k.conrelid = $1::regclass AND k.contype IN ('p', 'c', 'u', 'f') ORDER BY 1`, func(r pgx.Rows) error {
@@ -962,7 +997,11 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 			parts = append(parts, "  CONSTRAINT "+ident(ck[0])+" "+ck[1])
 		}
 	}
-	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)")
+	why := ""
+	if crdbMoved(o, n) {
+		why = db.Remark("the table is rebuilt and all its rows are copied: CockroachDB cannot move a column")
+	}
+	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)" + why)
 	if len(into) > 0 {
 		add("INSERT INTO " + tmp + " (" + strings.Join(into, ", ") + ") OVERRIDING SYSTEM VALUE SELECT " + strings.Join(from, ", ") + " FROM " + old)
 	}

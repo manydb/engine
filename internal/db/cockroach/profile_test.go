@@ -10,7 +10,7 @@ import (
 func TestAdjust(t *testing.T) {
 	c := db.Capabilities{Triggers: true, MatViews: true, Indexes: true, ProcessList: true, Users: true, Dialect: "postgres"}
 	adjust(&c)
-	if !c.Triggers || !c.MatViews || !c.Indexes || !c.ProcessList || !c.Users || c.ReorderColumns || c.Dialect != "postgres" || c.ExplainMode() != "cockroach" {
+	if !c.Triggers || !c.MatViews || !c.Indexes || !c.ProcessList || !c.Users || !c.ReorderColumns || !c.MoveRebuilds || c.Dialect != "postgres" || c.ExplainMode() != "cockroach" {
 		t.Errorf("%+v", c)
 	}
 	if d, err := db.Lookup(config.Cockroach); err != nil || d.Name() != config.Cockroach {
