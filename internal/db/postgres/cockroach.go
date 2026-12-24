@@ -418,6 +418,7 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 		body, err = s.crdbRebuild(o, n)
 	} else {
 		body, err = crdbAlter(o, n, cons, pk)
+		crdbOwnIndexes(body, o)
 	}
 	if err != nil || len(body) == 0 {
 		return body, err
