@@ -66,6 +66,11 @@ const formatKey = "\x00format"
 // askVars shows one field per parameter, under its statement when that has its own, pre-filled with what was typed earlier this session, and a format picker
 // that overrides [editor] param_format for this run: picking a format with other variables asks again.
 func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
+	return t.askVarsTo("run", stmts, format, nil, then)
+}
+
+// askVarsTo is askVars for what Enter does; cancel (nil = nothing) is what Esc does.
+func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, cancel func() tea.Cmd, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
 	groups := db.RunParams(stmts, db.ParamFormat(format), t.lexer())
 	names := db.ParamNames(groups)
 	fields := []formField{{Key: formatKey, Label: "Format", Kind: fChoice, Options: paramFormats, Value: format}}
@@ -87,11 +92,11 @@ func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[st
 			}
 		}
 		if chosen := v[formatKey]; chosen != format && strings.Join(t.paramNamesAs(stmts, chosen), ",") != strings.Join(names, ",") {
-			return t.askVars(stmts, chosen, then) // the other format sees other variables
+			return t.askVarsTo(verb, stmts, chosen, cancel, then) // the other format sees other variables
 		}
 		return then(v, v[formatKey])
 	})
-	f.submit = "Enter: run"
+	f.submit, f.onCancel = "Enter: "+verb, cancel
 	if len(names) > 0 {
 		f.idx = f.firstEditable(1, 1) // the first variable, not the format picker
 	}

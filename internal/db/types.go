@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"manydb/internal/config"
@@ -167,6 +168,22 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
+	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
+	// server and never taken from a client.
+	Constraint string `json:"-"`
+}
+
+// Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits
+// for the end of the transaction. A plain index cannot stand in for it.
+func (ix Index) Rule() string {
+	c := ix.Constraint
+	if strings.HasPrefix(c, "EXCLUDE ") || strings.Contains(c, " WITHOUT OVERLAPS)") {
+		return c
+	}
+	if i := strings.LastIndex(c, ") DEFERRABLE"); i >= 0 {
+		return c[i+2:]
+	}
+	return ""
 }
 
 type Trigger struct {

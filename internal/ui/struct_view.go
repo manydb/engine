@@ -386,7 +386,7 @@ func (t *tableTab) commitStructure() tea.Cmd {
 
 func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	name := t.ref.Name
-	send := func() tea.Cmd {
+	apply := func() tea.Cmd {
 		return t.ws.executeOn(p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
@@ -398,6 +398,7 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
 		})
 	}
+	send := func() tea.Cmd { return t.guard(apply) } // the rows are loaded again afterwards
 	old := t.oldDef()
 	if old == nil {
 		return send()
@@ -447,9 +448,6 @@ func (t *tableTab) structView(th Theme, W, H int) string {
 		}
 		return railView(th, t.structGrid, W, H, pk)
 	case viewIndex:
-		if !t.ws.caps.Indexes {
-			return pad(th.Dim.Render("  "+t.ws.conn.Driver+" has no Index tab"), W, H)
-		}
 		if len(t.idxGrid.Rows) == 0 {
 			t.idxGrid.W, t.idxGrid.H = W, H
 			return pad(th.Dim.Render("  no indexes  ·  add one with the add-row key"), W, H)
@@ -934,14 +932,11 @@ func (t *tableTab) fkColumn(g *Grid) string {
 // ---- new table --------------------------------------------------------------------------
 
 func (ws *Workspace) newTableDialog() tea.Cmd {
-	if ws.caps.NoDesign {
-		return ws.cannot("design tables")
+	if no, ok := ws.refused("new_table"); ok {
+		return no
 	}
 	if ws.conn.ReadOnly {
 		return ws.a.fail(errors.New(db.ReadOnlyRefusal))
-	}
-	if ws.caps.Editor != "sql" {
-		return ws.a.say("%s has no table designer; use the editor to create keys/collections", ws.conn.Driver)
 	}
 	ws.a.push(newForm("New table", []formField{{Key: "name", Label: "Table name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])

@@ -325,6 +325,9 @@ func value(raw json.RawMessage, typ string) any {
 		}
 		return string(t)
 	case '[', '{':
+		if floatRe.MatchString(typ) {
+			t = shortFloats(t, typ)
+		}
 		var buf bytes.Buffer
 		if json.Compact(&buf, t) == nil {
 			return buf.String()
@@ -338,6 +341,9 @@ func value(raw json.RawMessage, typ string) any {
 		return string(t)
 	}
 	if f, err := strconv.ParseFloat(string(t), 64); err == nil {
+		if typ == "FLOAT" {
+			return sqlbase.Short(float32(f))
+		}
 		return f
 	}
 	return string(t)

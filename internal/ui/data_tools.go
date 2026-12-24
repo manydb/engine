@@ -41,11 +41,8 @@ func checkExpr(e string) error { return db.CheckExpr(e) }
 // schemaDiff compares a schema of this connection with a schema of this or another connection and writes
 // the statements that turn the first into the second into a new editor tab (nothing is sent).
 func (w *Workspace) schemaDiff() tea.Cmd {
-	if w.caps.Editor != "sql" {
-		return w.a.say("schema diff is for SQL engines")
-	}
-	if w.caps.NoDesign {
-		return w.cannot("change tables")
+	if no, ok := w.refused("schema_diff"); ok {
+		return no
 	}
 	others := []string{"this connection"}
 	for _, c := range w.a.d.Conns {
@@ -256,6 +253,9 @@ func (w *Workspace) tableChoices() ([]string, map[string]db.ObjRef) {
 // dataDiff compares two tables with the same key and previews the changes that turn FROM into TO.
 // shortcut: each side is read whole up to the connection's row limit; a bigger table is refused, not cut.
 func (w *Workspace) dataDiff() tea.Cmd {
+	if no, ok := w.refused("data_diff"); ok {
+		return no
+	}
 	names, refs := w.tableChoices()
 	if len(names) < 2 {
 		return w.a.say("data diff needs two tables in the sidebar")
@@ -343,6 +343,11 @@ func (w *Workspace) dataDiff() tea.Cmd {
 
 // previewStatements lists stmts in a text view, below the notes, with Enter (or `a`) to send them through the safe-mode gate.
 func (w *Workspace) previewStatements(title string, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
+	return w.previewGuarded(title, stmts, func(send func() tea.Cmd) tea.Cmd { return send() }, then, notes...)
+}
+
+// previewGuarded is previewStatements with a last question before they are sent (see tableTab.guard).
+func (w *Workspace) previewGuarded(title string, stmts []db.Statement, guard func(func() tea.Cmd) tea.Cmd, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
 	if len(stmts) == 0 {
 		return w.a.say("nothing to change: the two sides are the same")
 	}
@@ -354,7 +359,9 @@ func (w *Workspace) previewStatements(title string, stmts []db.Statement, then f
 		lines = append(lines, sqlLines(s.Shown())...)
 	}
 	send := w.sender()
-	apply := func() tea.Cmd { return w.confirmBulk(title, stmts, func() tea.Cmd { return send(nil, stmts, then) }) }
+	apply := func() tea.Cmd {
+		return w.confirmBulk(title, stmts, func() tea.Cmd { return guard(func() tea.Cmd { return send(nil, stmts, then) }) })
+	}
 	w.a.push(&textViewDlg{title: fmt.Sprintf("%s (%s)", title, plural(len(stmts), "statement")), lines: lines, actions: []viewAction{
 		{Key: "enter", Label: "Enter: apply", Do: apply}, {Key: "a", Do: apply}, // Enter like every other preview; a kept for old habits
 	}})
@@ -401,8 +408,8 @@ func (w *Workspace) confirmBulk(title string, stmts []db.Statement, apply func()
 
 // bulkUpdate is the bulk_update action on a filtered grid: one UPDATE for every row the filter matches.
 func (t *tableTab) bulkUpdate() tea.Cmd {
-	if t.ws.caps.NoEdit || t.ws.caps.NoBulkUpdate {
-		return t.ws.cannot("update rows in bulk")
+	if no, ok := t.ws.refused("bulk_update"); ok {
+		return no
 	}
 	applied := t.applied()
 	if len(applied.Active()) == 0 {
@@ -441,7 +448,7 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
-		return t.ws.previewStatements("Bulk update "+t.ref.Name+": "+match, []db.Statement{st}, func(err error) tea.Cmd {
+		return t.ws.previewGuarded("Bulk update "+t.ref.Name+": "+match, []db.Statement{st}, t.guard, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}
@@ -480,8 +487,8 @@ func parseAssignments(s string) ([]db.KeyVal, error) {
 
 // fakeRows inserts n generated rows into a table (the same seed gives the same rows).
 func (w *Workspace) fakeRows() tea.Cmd {
-	if w.caps.NoEdit {
-		return w.cannot("add rows")
+	if no, ok := w.refused("fake_rows"); ok {
+		return no
 	}
 	names, refs := w.tableChoices()
 	if len(names) == 0 {

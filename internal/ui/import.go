@@ -28,8 +28,8 @@ func (w *Workspace) importAction() tea.Cmd {
 
 // importWizard is the import dialog aimed at ref (hasRef: it is a real target, not just a default).
 func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
-	if w.caps.NoEdit {
-		return w.cannot("import rows")
+	if no, ok := w.refused("import"); ok {
+		return no
 	}
 	if w.conn.ReadOnly {
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
@@ -203,7 +203,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		fields = append(fields, formField{Kind: fLabel, Value: fit(strings.Join(r, " | "), 60)})
 	}
 	fields = append(fields, formField{Kind: fHeading, Value: "Column mapping: file column → " + o.Table.Name})
-	var alone []string // file columns without a table column of that name
+	alone := map[string]string{} // file columns without a table column of that name, by the key of their choice
 	for i, c := range fileCols {
 		def, options := skip, append([]string{skip}, tableCols...)
 		for _, tc := range tableCols {
@@ -217,13 +217,23 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 			}
 		}
 		if def == skip {
-			alone = append(alone, c)
+			alone[fmt.Sprint(i)] = c
 		}
 		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: options, Value: def})
 	}
-	if len(alone) > 0 {
-		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(alone, ", "), 76)})
+	skipped := func(v map[string]string) string { // those that were not mapped by hand
+		var left []string
+		for i := range fileCols {
+			if c, ok := alone[fmt.Sprint(i)]; ok && v[fmt.Sprint(i)] == skip {
+				left = append(left, c)
+			}
+		}
+		if len(left) == 0 {
+			return ""
+		}
+		return "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(left, ", "), 76)
 	}
+	fields = append(fields, formField{Kind: fLabel, Show: func(v map[string]string) bool { return skipped(v) != "" }})
 	f := newForm("Import "+filepath.Base(path), fields, func(v map[string]string) tea.Cmd {
 		o.Mapping = map[string]string{}
 		for i, c := range fileCols {
@@ -239,6 +249,9 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		return w.startImport(path, o)
 	})
 	f.submit = "Enter: import"
+	warning := f.fields[len(f.fields)-1]
+	warning.Value = skipped(f.values())
+	f.onChange = func(_ string, v map[string]string) { warning.Value = skipped(v) }
 	f.validate = func(v map[string]string) error { // two file columns into one table column would fail mid-import
 		from := map[string]string{}
 		fold := strings.ToLower
@@ -267,7 +280,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	// importing writes to the table, so it goes through safe mode like any other write
 	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
-	return w.gate(gate, func() tea.Cmd {
+	run := func() tea.Cmd {
 		var rows int64
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			f, err := os.Open(path)
@@ -282,19 +295,32 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 			})
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
+			later := ""
 			if o.CreateTable || o.Documents || o.Source == "sql" { // on a document engine a new collection, or new fields
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
 			}
 			for _, t := range w.tabs {
-				if tt, ok := t.(*tableTab); ok && tt.ref == o.Table {
+				tt, ok := t.(*tableTab)
+				switch {
+				case !ok || tt.ref != o.Table:
+				case tt.grid.Editing() || w.frozen(tt): // a load would close the cell editor, or mix up the edits that are being sent
+					later = "; reload " + o.Table.Name + " to see them"
+				default:
+					tt.carry = true // what was edited while the import ran
 					cmds = append(cmds, tt.load())
 				}
 			}
 			if o.Source == "sql" { // the file names its own tables
-				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path), tea.Batch(cmds...)
+				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path) + later, tea.Batch(cmds...)
 			}
-			return fmt.Sprintf("processed %d rows into %s", rows, o.Table.Name), tea.Batch(cmds...)
+			return fmt.Sprintf("processed %d rows into %s%s", rows, o.Table.Name, later), tea.Batch(cmds...)
 		})
+	}
+	return w.gate(gate, func() tea.Cmd {
+		if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask about edits
+			return run()
+		}
+		return w.guardRows(o.Table, run)
 	})
 }
