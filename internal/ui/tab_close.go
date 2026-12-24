@@ -173,13 +173,16 @@ func likeFile(raw, text string) string {
 	return b.String()
 }
 
+// secondLost is said of a tab that is split down: only the text of the focused editor is saved with it.
+const secondLost = "The text of its second editor will be lost."
+
 // askClose asks before a tab with something to lose closes: a modified file offers to save, an open transaction
 // warns that it is rolled back, anything else is the generic unsaved-changes question. done closes the tab.
 func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 	q, _ := t.(*queryTab)
 	if q != nil && q.fileDirty() {
 		q.askSave(func() tea.Cmd {
-			if q.inTx {
+			if q.inTx || q.unsaved() {
 				w.askClose(t, done)
 				return nil
 			}
@@ -188,11 +191,21 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 		return
 	}
 	if q != nil && q.inTx {
-		w.a.push(&confirmDlg{title: "This tab has an open transaction. Close it and roll back?", lines: []string{"Everything since BEGIN is rolled back. COMMIT first to keep it."},
+		lines := []string{"Everything since BEGIN is rolled back. COMMIT first to keep it."}
+		if q.otherText() {
+			lines = append(lines, secondLost)
+		}
+		w.a.push(&confirmDlg{title: "This tab has an open transaction. Close it and roll back?", lines: lines,
 			yes: "Roll back and close", danger: true, onYes: done})
 		return
 	}
-	lines := []string{"Pending edits in this tab will be lost."}
+	var lines []string
+	if q == nil || q.pendingEdits() {
+		lines = append(lines, "Pending edits in this tab will be lost.")
+	}
+	if q != nil && q.otherText() {
+		lines = append(lines, secondLost)
+	}
 	if w.commitWaits(t) {
 		lines = append(lines, notSentYet)
 	}
