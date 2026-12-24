@@ -167,7 +167,7 @@ func (c trips) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-// Reading the output costs a statement one round trip and a catalog query none.
+// Reading the output costs a statement one round trip, asking for the types of a query's columns another, and a catalog query has neither.
 func TestIntegrationOutputRoundTrips(t *testing.T) {
 	open(t, nil).Close()
 	c, err := config.ParseURL(testURL())
@@ -201,7 +201,11 @@ func TestIntegrationOutputRoundTrips(t *testing.T) {
 		count(func() error { _, err := s.Exec(ctx, text, 0); return err }) // clears what the plain run left
 		with := count(func() error { _, err := s.Exec(ctx, text, 0); return err })
 		t.Logf("%s: %d round trips, %d with the output", text, plain, with)
-		if with > plain+1 {
+		more := int64(1)
+		if strings.HasPrefix(text, "SELECT") {
+			more = 2
+		}
+		if with > plain+more {
 			t.Errorf("%s: %d round trips, %d without the output", text, with, plain)
 		}
 	}
