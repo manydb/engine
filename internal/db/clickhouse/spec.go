@@ -28,10 +28,6 @@ func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, 
 		return nil, errors.New("the server does not say how the table is made")
 	}
 	t := &db.TableSpec{Database: home, Line: str(rows[0][0])}
-	if ref.Kind == db.KindMatView {
-		t.View, t.Line = true, unhome(t.Line, home)
-		return t, nil
-	}
 	if needs := str(rows[0][1]); needs != "" {
 		t.Needs = strings.Split(needs, "\n")
 	}
@@ -41,6 +37,24 @@ func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, 
 	ddl, err := s.DDL(ctx, ref)
 	t.Create = strings.TrimSuffix(ddl, ";")
 	return t, err
+}
+
+// SchemaRest implements db.SchemaRester: a schema diff names the views that differ. The tables have everything else in their TableSpec.
+func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	home := s.dbOf(db.ObjRef{Schema: schema})
+	rows, err := s.rows(ctx, "SELECT engine, name, create_table_query FROM system.tables WHERE database = ? AND engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView') ORDER BY name", home)
+	if err != nil {
+		return nil, err
+	}
+	out := &db.SchemaRest{NotCompared: []string{"passwords in a definition, which ClickHouse does not show", "functions", "users and grants"}}
+	for _, r := range rows {
+		kind := "views"
+		if str(r[0]) != "View" {
+			kind = "materialized views"
+		}
+		out.Objects = append(out.Objects, db.SchemaObject{Kind: kind, Name: str(r[1]), Def: unhome(str(r[2]), home)})
+	}
+	return out, nil
 }
 
 // unhome takes the name of the view's own database out of its text.

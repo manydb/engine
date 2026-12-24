@@ -133,36 +133,35 @@ func TestSplitPartKeepsWhatMayGoOn(t *testing.T) {
 func TestCompound(t *testing.T) {
 	for _, c := range []struct {
 		dialect, stmt string
-		block, rows   bool
+		block         bool
 		ddl           string
 	}{
-		{"mssql", "IF 1 = 1 SELECT 'yes' AS y", true, true, ""},
-		{"mssql", "DECLARE @n int = 1; SELECT @n", true, true, ""},
-		{"mssql", "DECLARE @n int; SELECT TOP (1) @n = a FROM t; UPDATE t SET a = @n", true, false, ""},
-		{"mssql", "IF EXISTS (SELECT 1 FROM t) INSERT INTO u SELECT a FROM t UNION ALL SELECT 2", true, false, ""},
-		{"mssql", "DECLARE @n int; DROP TABLE t; SELECT @n", true, true, "DROP"},
-		{"mssql", "SELECT 1 DROP TABLE t", false, false, "DROP"},
-		{"mssql", "SELECT [drop], 'DROP' FROM t", false, false, ""},
-		{"mssql", "DROP TABLE IF EXISTS t", false, false, "DROP"},
-		{"mssql", "BEGIN TRAN", false, false, ""},
-		{"mssql", "CREATE PROC p AS BEGIN SELECT 1; END", false, false, "CREATE"},
-		{"mysql", "IF 1 THEN DROP TABLE t; END IF", true, false, "DROP"},
-		{"mysql", "l: LOOP LEAVE l; END LOOP", true, false, ""},
-		{"mysql", "BEGIN", false, false, ""},
-		{"postgres", "BEGIN; DROP TABLE t", false, false, ""},
-		{"bigquery", "BEGIN SELECT 1; EXECUTE IMMEDIATE 'x'; END", true, false, "EXECUTE"},
-		{"bigquery", "l: LOOP DROP TABLE t; END LOOP", true, false, "DROP"},
-		{"bigquery", "DECLARE x INT64; DELETE FROM t WHERE a = x", true, false, ""},
-		{"bigquery", "RETURN; TRUNCATE TABLE t", true, false, "TRUNCATE"},
-		{"bigquery", "BEGIN TRANSACTION", false, false, ""},
-		{"snowflake", "IF (TRUE) THEN GRANT ROLE a TO USER b; END IF", true, false, "GRANT"},
-		{"snowflake", "WITH p AS PROCEDURE() RETURNS INT AS BEGIN DROP TABLE t; END CALL p()", true, false, "DROP"},
-		{"snowflake", "BEGIN NAME x", false, false, ""},
-		{"snowflake", "SELECT 1", false, false, ""},
+		{"mssql", "IF 1 = 1 SELECT 'yes' AS y", true, ""},
+		{"mssql", "DECLARE @n int = 1; SELECT @n", true, ""},
+		{"mssql", "DECLARE @n int; SELECT TOP (1) @n = a FROM t; UPDATE t SET a = @n", true, ""},
+		{"mssql", "IF EXISTS (SELECT 1 FROM t) INSERT INTO u SELECT a FROM t UNION ALL SELECT 2", true, ""},
+		{"mssql", "DECLARE @n int; DROP TABLE t; SELECT @n", true, "DROP"},
+		{"mssql", "SELECT 1 DROP TABLE t", false, "DROP"},
+		{"mssql", "SELECT [drop], 'DROP' FROM t", false, ""},
+		{"mssql", "DROP TABLE IF EXISTS t", false, "DROP"},
+		{"mssql", "BEGIN TRAN", false, ""},
+		{"mssql", "CREATE PROC p AS BEGIN SELECT 1; END", false, "CREATE"},
+		{"mysql", "IF 1 THEN DROP TABLE t; END IF", true, "DROP"},
+		{"mysql", "l: LOOP LEAVE l; END LOOP", true, ""},
+		{"mysql", "BEGIN", false, ""},
+		{"postgres", "BEGIN; DROP TABLE t", false, ""},
+		{"bigquery", "BEGIN SELECT 1; EXECUTE IMMEDIATE 'x'; END", true, "EXECUTE"},
+		{"bigquery", "l: LOOP DROP TABLE t; END LOOP", true, "DROP"},
+		{"bigquery", "DECLARE x INT64; DELETE FROM t WHERE a = x", true, ""},
+		{"bigquery", "RETURN; TRUNCATE TABLE t", true, "TRUNCATE"},
+		{"bigquery", "BEGIN TRANSACTION", false, ""},
+		{"snowflake", "IF (TRUE) THEN GRANT ROLE a TO USER b; END IF", true, "GRANT"},
+		{"snowflake", "WITH p AS PROCEDURE() RETURNS INT AS BEGIN DROP TABLE t; END CALL p()", true, "DROP"},
+		{"snowflake", "BEGIN NAME x", false, ""},
+		{"snowflake", "SELECT 1", false, ""},
 	} {
-		rows := c.dialect == "mssql" && BatchRows(c.stmt)
-		if got := Compound(c.dialect, c.stmt); got != c.block || rows != c.rows || BuriedDDL(c.dialect, c.stmt) != c.ddl {
-			t.Errorf("%s %q: compound %v, rows %v, ddl %q", c.dialect, c.stmt, got, rows, BuriedDDL(c.dialect, c.stmt))
+		if got := Compound(c.dialect, c.stmt); got != c.block || BuriedDDL(c.dialect, c.stmt) != c.ddl {
+			t.Errorf("%s %q: compound %v, ddl %q", c.dialect, c.stmt, got, BuriedDDL(c.dialect, c.stmt))
 		}
 		if c.block && IsReadOnly(c.dialect, c.stmt) {
 			t.Errorf("%s %q is taken for a read", c.dialect, c.stmt)
@@ -176,5 +175,30 @@ func TestCompound(t *testing.T) {
 	}
 	if !MovesNames("mssql", "DECLARE @n int; USE other; SELECT @n") || MovesNames("mssql", "SELECT 1 OPTION (USE HINT ('x'))") {
 		t.Error("USE inside a batch")
+	}
+}
+
+// #925: T-SQL needs no ; between statements, so one text can answer with several results.
+func TestSeveralReads(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"SELECT 1 AS a\nSELECT 2 AS b": true, "WITH q AS (SELECT 1 a) SELECT a FROM q SELECT 2": true,
+		"SELECT 1": false, "SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT 3": false, "WITH q AS (SELECT 1 a) SELECT a FROM q": false, "SELECT (SELECT 1), [select], 'SELECT'": false,
+	} {
+		if got := SeveralReads("mssql", stmt); got != want {
+			t.Errorf("%q: %v", stmt, got)
+		}
+		if _, paged := PageStatement("mssql", stmt, 10, 0); paged == want || CursorStatement("mssql", stmt) == want {
+			t.Errorf("%q: paged %v, cursor %v", stmt, paged, !want)
+		}
+	}
+	if SeveralReads("postgres", "SELECT 1 SELECT 2") {
+		t.Error("only T-SQL")
+	}
+	for stmt, want := range map[string]bool{
+		"UPDATE t SET a = 1 SELECT 2": true, "SELECT 1": false, "SET @i = 1 UPDATE t SET a = 1 SELECT 2": false, "UPDATE t SET a = 1 SELECT * FROM t FOR JSON AUTO": false, "UPDATE t SET a = 1 OUTPUT inserted.a": false,
+	} {
+		if got := CountsBesideRows(stmt); got != want {
+			t.Errorf("%q: %v", stmt, got)
+		}
 	}
 }

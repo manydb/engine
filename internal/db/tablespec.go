@@ -13,7 +13,6 @@ type TableSpec struct {
 	Line     string   // the same on one line, to compare
 	Word     string   // what DROP calls it, when that is not TABLE
 	Needs    []string // tables of the same database that have to be there first
-	View     bool     // a materialized view: compared by its text, never planned
 }
 
 // TableSpecer is implemented by sessions whose tables have a TableSpec; nil = none.

@@ -51,6 +51,10 @@ func Rebase(to []db.TableDef, from string) {
 		if to[i].Schema != "" && to[i].Schema != from {
 			to[i].Partition.By, to[i].Partition.Bound = respell(to[i].Partition.By, to[i].Schema, from), respell(to[i].Partition.Bound, to[i].Schema, from)
 			to[i].Columns, to[i].Indexes = respellDef(to[i], from)
+			to[i].Checks = slices.Clone(to[i].Checks)
+			for k, c := range to[i].Checks {
+				to[i].Checks[k].Def = respell(c.Def, to[i].Schema, from)
+			}
 		}
 		to[i].Schema, to[i].ForeignKeys = from, fks
 	}
@@ -59,7 +63,7 @@ func Rebase(to []db.TableDef, from string) {
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
 	name := strings.Join(dialect, "")
-	from, to, views := viewsAside(from, to)
+	to = ownSequences(from, to, nil, name)
 	from, to, copied := copies(from, to, name)
 	out, err := leaveOut(from, to, name, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(from, to, plan, name, false, left)
@@ -67,7 +71,7 @@ func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (
 		keep, drops = statements(k), statements(g)
 		return err
 	})
-	if out = append(out.withCopies(copied, keep), views...); err == nil && len(out) > 0 {
+	if out = out.withCopies(copied, keep); err == nil && len(out) > 0 {
 		if err = out; len(keep)+len(drops) == 0 {
 			err = out.Alone()
 		}
