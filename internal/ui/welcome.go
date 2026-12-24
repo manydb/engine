@@ -1055,6 +1055,9 @@ func (w *welcome) view(th Theme, W, H int) string {
 	if n == 0 {
 		keys = th.chips("↵", "new", "i", "import a URL")
 	}
+	if w.searching {
+		keys = th.chips(searchKeys...)
+	}
 	listFrame := frame(th, title, keys, strings.Join(list, "\n"), listW, bodyH, true)
 	body := listFrame
 	if sideW > 0 {

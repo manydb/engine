@@ -55,7 +55,11 @@ END;`)
 			cols[i] = c.Name
 		}
 		check(text, cols, res.Rows)
-		t.Logf("%s: %+v", text, res.Columns)
+		for i, c := range res.Columns[1:] {
+			if want := map[string]string{"J": "JSON", "C": "CLOB", "B": "JSON"}[cols[i+1]]; c.Type != want {
+				t.Errorf("%s: %s is shown as %s", text, c.Name, c.Type)
+			}
+		}
 		if strings.Contains(text, "DESC") && res.Rows[0][0] != int64(3) {
 			t.Errorf("the order: %v", res.Rows[0][0])
 		}

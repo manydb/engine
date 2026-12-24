@@ -1,6 +1,7 @@
 package mongo
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -90,5 +91,45 @@ func TestIntegrationNewDocumentsGoTogether(t *testing.T) {
 	}
 	if r := exec(t, s, ctx, collRef(name)+`.find()`, 0); len(r.Rows) != 3700 {
 		t.Errorf("%d documents", len(r.Rows))
+	}
+}
+
+// #802: nothing is saved when the first statement is refused, and the user is not told otherwise. A cancel says nothing.
+func TestIntegrationRefusedCommitSavesNothing(t *testing.T) {
+	s, ctx := open(t)
+	name := tempColl(t, s, ctx)
+	c := collRef(name)
+	exec(t, s, ctx, c+`.insertMany([{_id: 1, a: 1}, {_id: 2, a: 2}, {_id: 3, a: 3}])`, 0)
+	exec(t, s, ctx, c+`.createIndex({a: 1}, {unique: true})`, 0)
+	ref := db.ObjRef{Name: name, Kind: db.KindTable}
+	id := func(v int64) []db.KeyVal { return []db.KeyVal{{Col: "_id", Val: v}} }
+	taken := db.Change{Kind: db.Update, ObjRef: ref, Key: id(1), Set: []db.KeyVal{{Col: "a", Val: "2"}}}
+	double := db.Change{Kind: db.Insert, ObjRef: ref, Set: append(id(1), db.KeyVal{Col: "a", Val: "9"})}
+	gone := db.Change{Kind: db.Delete, ObjRef: ref, Key: id(3)}
+	for what, c := range map[string]struct {
+		changes []db.Change
+		partial bool
+	}{"one": {[]db.Change{taken}, false}, "first": {[]db.Change{taken, gone}, false}, "new documents": {[]db.Change{double, double, gone}, false}, "second": {[]db.Change{gone, taken}, true}} {
+		exec(t, s, ctx, collRef(name)+`.updateOne({_id: 3}, {$set: {a: 3}}, {upsert: true})`, 0) // the case before may have deleted it
+		st, err := s.Plan(c.changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.Apply(ctx, st)
+		if err == nil || db.MayBePartial(s, st, err) != c.partial || db.OutcomeUnknown(err) || c.partial == strings.Contains(err.Error(), "nothing was saved") && len(st) > 1 {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	many := []db.Statement{{Text: c + `.updateMany({}, {$set: {a: 7}})`}}
+	if err := s.Apply(ctx, many); err == nil || !db.MayBePartial(s, many, err) {
+		t.Errorf("a refused updateMany changed one document: %v", err)
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.Apply(stopped, many); err == nil || db.MayBePartial(s, many, err) || db.OutcomeUnknown(err) {
+		t.Errorf("cancelled before it was sent: %v", err)
+	}
+	if refused, unknown := answer(stopped, context.Canceled); refused || !unknown {
+		t.Error("cancelled after it was sent")
 	}
 }

@@ -13,11 +13,15 @@ SELECT id, LAG(total) OVER (ORDER BY id), LEAD(total, 1, 0) OVER (ORDER BY id) F
 WITH paid AS (SELECT * FROM orders WHERE status = 'paid') SELECT COUNT(*) AS n FROM paid
 WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT SUM(n) FROM t
 WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS x) SELECT a.x AS one, b.x AS two FROM a, b
+WITH a AS (SELECT 12.345 AS x) SELECT TRUNCATE(x, 1) AS y FROM a
+WITH a AS (SELECT total FROM orders) SELECT TRUNCATE(AVG(total), 2) AS avg_total FROM a
+WITH a AS (SELECT 'abc' AS x) SELECT INSERT(x, 2, 1, 'z') AS y FROM a
 WITH a AS (SELECT 'abc' AS x) SELECT REPLACE(x, 'a', 'z') AS y FROM a
 WITH a AS (SELECT 'abc' AS x) SELECT REPLACE (x, 'a', 'z') AS y FROM a
 WITH a AS (SELECT 'DELETE' AS x) SELECT x FROM a -- UPDATE
 WITH a AS (SELECT id AS `update` FROM orders) SELECT `update` FROM a
 WITH a AS (SELECT 1 AS x) SELECT x FROM a UNION ALL SELECT 2
+WITH a AS (SELECT total, status FROM orders) SELECT status, TRUNCATE(SUM(total), 0) FROM a GROUP BY status
 SELECT TRUNCATE(1.234, 2)
 SELECT INSERT('abc', 2, 1, 'z')
 SELECT REPLACE('abc', 'a', 'z')
@@ -124,6 +128,11 @@ SELECT NULL, \N
 SELECT id FROM orders ORDER BY FIELD(status, 'new', 'paid'), id DESC
 SELECT id update_id, status AS deleted, total AS call_total FROM orders
 SELECT status AS truncate_status, total AS do_total FROM orders
+SELECT id AS sleep FROM orders
+SELECT sleep FROM (SELECT 8 AS sleep) health
+SELECT benchmark FROM (SELECT 'tpch' AS benchmark) runs
+SELECT h.sleep, h.steps FROM (SELECT 8 AS sleep, 100 AS steps) h WHERE h.sleep > 6
+SELECT id AS nextval FROM orders
 SELECT 'sleep(1)' AS t
 SELECT id AS value, status AS next FROM orders
 SELECT id AS `into` FROM orders
@@ -165,10 +174,13 @@ EXPLAIN FORMAT=TREE SELECT * FROM orders
 EXPLAIN FORMAT = TRADITIONAL SELECT * FROM orders
 EXPLAIN ANALYZE SELECT * FROM orders
 EXPLAIN ANALYZE FORMAT=TREE SELECT * FROM orders
+EXPLAIN ANALYZE WITH a AS (SELECT TRUNCATE(total, 0) t FROM orders) SELECT * FROM a
 EXPLAIN UPDATE orders SET total = 1
 EXPLAIN DELETE FROM orders WHERE id = 1
 EXPLAIN FOR CONNECTION 1
 EXPLAIN EXTENDED SELECT 1
+CHECKSUM TABLE orders
+HELP 'SELECT'
 SELECT 1;
 SELECT 1; SELECT 2
 SELECT 1; -- the end
@@ -186,6 +198,13 @@ SELECT IS_FREE_LOCK('x'), IS_USED_LOCK('x')
 SELECT CHAR(65), ASCII('A'), ORD('A'), CHAR_LENGTH('é'), LENGTH('é'), REVERSE('abc'), LEFT('abc', 1), RIGHT('abc', 1), SPACE(2), REPEAT('a', 3)
 SELECT id FROM orders WHERE id IN (1,2,3) LIMIT 2 OFFSET 1
 SELECT COUNT(*) c FROM orders o JOIN customers k ON k.id = o.customer_id WHERE k.meta->>'$.vip' = 'true'
+WITH a AS (SELECT TRUNCATE(1.567, 2) AS x) SELECT x, TRUNCATE(x, 1), INSERT('abc', 2, 1, 'z') FROM a WHERE x > TRUNCATE(1.2, 0)
+WITH a AS (SELECT 1 AS truncate, 2 AS copy) SELECT truncate, copy FROM a ORDER BY truncate
+WITH a AS (SELECT 1 AS execute) SELECT a.execute FROM a WHERE execute = 1
+WITH a AS (SELECT total FROM orders) SELECT TRUNCATE (AVG(total), 2) FROM a
+SELECT benchmark, sleep FROM (SELECT 1 AS benchmark, 2 AS sleep) x WHERE sleep IN (1, 2) ORDER BY sleep
+SELECT get_lock FROM (SELECT 1 AS get_lock) x
+SELECT nextval, setval FROM (SELECT 1 AS nextval, 2 AS setval) x WHERE nextval > 0
 
 == writes
 INSERT INTO t VALUES (1)
@@ -253,6 +272,11 @@ SHOW TABLES; DELETE FROM t
 TABLE t INTO OUTFILE '/x'
 VALUES ROW(1) INTO OUTFILE '/x'
 SHOW BINLOG EVENTS; RESET MASTER
+WITH a AS (SELECT 1 AS x) UPDATE t SET a = TRUNCATE(1.5, 1)
+WITH a AS (SELECT 1 AS truncate) DELETE FROM t
+WITH a AS (SELECT 1 AS x) SELECT x FROM a WHERE x IN (SELECT 1) INTO DUMPFILE '/x'
+WITH a AS (SELECT 1 AS nextval) SELECT nextval(s) FROM a
+SELECT nextval, NEXTVAL (s) FROM t
 
 == side effects
 SELECT SLEEP(1)

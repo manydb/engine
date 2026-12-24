@@ -246,6 +246,45 @@ func TestDeletesWaitForWhatStandsBeforeThem(t *testing.T) {
 	}
 }
 
+// What a failed commit says of what is saved (#835). The answers are written by hand; the reason in the first is what Elasticsearch 8.15 said in the issue.
+func TestFailedCommitSaysWhatIsSaved(t *testing.T) {
+	const refused = `{"errors":true,"took":4,"items":[{"create":{"_index":"people","_id":"5","status":400,"error":{"type":"document_parsing_exception","reason":"[1:12] object mapping for [address] tried to parse field [address] as object, but found a concrete value"}}}]}`
+	create, del := db.Statement{Text: "PUT /people/_create/5\n{\"address\":\"a text\"}", Change: 1}, db.Statement{Text: "DELETE /people/_doc/1?if_seq_no=1&if_primary_term=1", Change: 2}
+	alias, byQuery := db.Statement{Text: "PUT /people/_alias/x", Change: 1}, db.Statement{Text: "POST /people/_delete_by_query\n{}", Change: 1}
+	for _, c := range []struct {
+		what, path, answer string
+		stmts              []db.Statement
+		partial, unknown   bool
+	}{
+		{"one", "POST /_bulk", refused, []db.Statement{create}, false, false},
+		{"first of several", "POST /_bulk", refused, []db.Statement{create, del}, false, false},
+		{"whole request refused", "POST /_bulk", `429 {"error":{"type":"es_rejected_execution_exception","reason":"busy"}}`, []db.Statement{create, del}, false, false},
+		{"error of the server", "POST /_bulk", `503 {}`, []db.Statement{create, del}, true, true},
+		{"document not confirmed", "POST /_bulk", strings.Replace(refused, "400", "503", 1), []db.Statement{create, del}, true, true},
+		{"no bulk answer", "POST /_bulk", `{}`, []db.Statement{create}, true, true},
+		{"request", "PUT /people/_alias/x", `403 {"error":{"type":"security_exception","reason":"no"}}`, []db.Statement{alias, del}, false, false},
+		{"by query", "POST /people/_delete_by_query", `409 {"deleted":3,"failures":[{}]}`, []db.Statement{byQuery}, true, false},
+		{"second", "PUT /people/_alias/x", `400 {"error":{"type":"x","reason":"no"}}`, []db.Statement{del, alias}, true, false},
+	} {
+		f := newFake(t)
+		s := openAt(t, f, nil)
+		f.canned[c.path] = c.answer
+		err := s.Apply(ctx, c.stmts)
+		if err == nil || db.MayBePartial(s, c.stmts, err) != c.partial || db.OutcomeUnknown(err) != c.unknown || (len(c.stmts) > 1 && !c.partial) != strings.Contains(fmt.Sprint(err), "nothing was saved") {
+			t.Errorf("%s: %v", c.what, err)
+		}
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	s := openAt(t, newFake(t), nil)
+	if err := s.Apply(stopped, []db.Statement{create, del}); !errors.Is(err, context.Canceled) || db.MayBePartial(s, nil, err) || db.OutcomeUnknown(err) {
+		t.Errorf("cancelled before it was sent: %v", err)
+	}
+	if refused, unknown := answer(context.Canceled); refused || !unknown {
+		t.Error("cancelled after it was sent")
+	}
+}
+
 func TestPagesThroughAPointInTime(t *testing.T) {
 	f := newFake(t)
 	s := openAt(t, f, nil)
@@ -369,6 +408,72 @@ func TestFilters(t *testing.T) {
 	}
 	if _, err := m.order([]db.Sort{{Column: "bio"}}); err == nil {
 		t.Error("analyzed text cannot be sorted")
+	}
+}
+
+// The objects of a nested field are documents of their own: only a nested query finds what the grid shows of them.
+func TestNestedFields(t *testing.T) {
+	f := newFake(t)
+	f.canned["GET /people/_mapping"] = `{"people":{"mappings":{"properties":{"name":{"type":"keyword"},"pic":{"type":"binary"},"kept":{"type":"binary","doc_values":true},
+		"ls":{"type":"nested","properties":{"v":{"type":"integer"},"deep":{"type":"nested","properties":{"w":{"type":"keyword"}}}}},"o":{"properties":{"in":{"type":"nested"}}}}}}}`
+	s := openAt(t, f, nil)
+	rows := func(col, op, v string) (string, string, error) {
+		from := len(f.grep("/_search?"))
+		r, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 5, Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: op, Value: v, Enabled: true}}}})
+		if err != nil {
+			return "", "", err
+		}
+		return strings.Join(f.grep("/_search?")[from:], "\n"), r.Message, nil
+	}
+	in := func(path, q string) string {
+		return `{"nested":{"ignore_unmapped":true,"path":"` + path + `","query":` + q + `}}`
+	}
+	like := func(fields string) string {
+		return `{"query_string":{"analyze_wildcard":true,"fields":["` + fields + `"],"lenient":true,"query":"*x*"}}`
+	}
+	both := `{"bool":{"minimum_should_match":1,"should":[` + in("ls", like("ls.*")) + "," + in("ls.deep", like("ls.deep.*"))
+	any := `{"bool":{"minimum_should_match":1,"should":[` + like("*") + "," + both + "," + in("o.in", like("o.in.*")) + `]}}]}}`
+	raw := func(path, q string) string { return in(path, `{"query_string":{"query":"`+q+`"}}`) }
+	for _, c := range []struct{ col, op, v, want string }{
+		{db.AnyColumn, "Contains", "x", any},
+		{db.AnyColumn, "Not contains", "x", `{"bool":{"must_not":[` + any + `]}}`},
+		{"ls", "Contains", "x", both + "]}}"},
+		{"ls", "Not contains", "x", `{"bool":{"must":[{"nested":{"path":"ls","query":{"match_all":{}}}}],"must_not":[` + both + "]}}]}}"},
+		{db.RawColumn, "", "ls.v:7", raw("ls", "ls.v:7")},
+		{db.RawColumn, "", "ls.v:[1 TO 7] AND ls.v:(3 OR 4)", raw("ls", "ls.v:[1 TO 7] AND ls.v:(3 OR 4)")},
+		{db.RawColumn, "", "_exists_:ls.v", raw("ls", "_exists_:ls.v")},
+		{db.RawColumn, "", "ls.deep.w:a-b^2", raw("ls.deep", "ls.deep.w:a-b^2")},
+		{db.RawColumn, "", "NOT name:ls", `"query":{"bool":{"filter":[{"query_string":{"query":"NOT name:ls"}}]}}`},
+		{"kept", "IS NULL", "", `{"exists":{"field":"kept"}}`},
+	} {
+		if got, note, err := rows(c.col, c.op, c.v); err != nil || note != "" || !strings.Contains(got, c.want) {
+			t.Errorf("%s %s %s: %v %q\n got %s\nwant %s", c.col, c.op, c.v, err, note, got, c.want)
+		}
+	}
+	if _, note, err := rows(db.RawColumn, "", "x"); err != nil || !strings.Contains(note, "did not look into the nested field ls, ls.deep, o.in") {
+		t.Errorf("%q %v", note, err)
+	}
+	for _, c := range [][3]string{{db.RawColumn, "", "ls.v:7 AND name:a"}, {db.RawColumn, "", "ls.v:7 word"}, {db.RawColumn, "", "NOT ls.v:7"}, {db.RawColumn, "", "-ls.v:7"},
+		{db.RawColumn, "", "ls.v:7 ls.deep.w:a"}, {"ls", "<", "x"}, {"pic", "IS NULL", ""}, {"pic", "IS NOT NULL", ""}} {
+		if got, _, err := rows(c[0], c[1], c[2]); err == nil {
+			t.Errorf("%q answered with %s", c, got)
+		}
+	}
+}
+
+func TestRawFields(t *testing.T) {
+	for _, c := range []struct {
+		q         string
+		fields    string
+		bare, not bool
+	}{
+		{`a.b:x`, "a.b", false, false}, {`word`, "", true, false}, {`"two words"~3`, "", true, false}, {`a:"x y" AND b:/r:e/`, "a b", false, false},
+		{`a:(x OR y) z`, "a", true, false}, {`(a:x OR a:y)^2`, "a a", false, false}, {`a:>3 && !b:{1 TO *]`, "a b", false, true}, {`a\:b`, "", true, false},
+		{`a:x-y`, "a", false, false}, {`a:-3`, "a", false, true}, {`_exists_:a.b)`, "a.b", false, false}, {`]:( `, "", false, false}, {`a:"open`, "a", false, false}, {``, "", false, false},
+	} {
+		if f, bare, not := rawFields(c.q); strings.Join(f, " ") != c.fields || bare != c.bare || not != c.not {
+			t.Errorf("%s: %q %v %v", c.q, f, bare, not)
+		}
 	}
 }
 

@@ -17,6 +17,8 @@ WITH a AS (SELECT * FROM orders) SELECT * REPLACE (total + 1 AS total) FROM a
 WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t
 WITH RECURSIVE t(n) USING KEY (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t
 WITH a AS MATERIALIZED (SELECT 1 AS x) SELECT x AS y FROM a
+WITH a AS (SELECT 1 AS update) SELECT update FROM a
+WITH a AS (SELECT 1 AS copy) SELECT copy FROM a
 SELECT * FROM customers QUALIFY row_number() OVER (PARTITION BY id ORDER BY id) = 1
 SELECT status, sum(total) FROM orders GROUP BY ALL ORDER BY ALL
 SELECT [1, 2, 3][1], [x * 2 FOR x IN [1, 2]], {'a': 1}.a, MAP {'a': 1}['a']
@@ -97,6 +99,11 @@ SHOW TABLES FROM main
 SELECT setseed(0.1), random(), uuid()
 SELECT * FROM test_all_types()
 SELECT * FROM glob('x*')
+WITH copy AS (SELECT 1 AS x) FROM copy
+WITH a AS (SELECT 1 AS insert) FROM a SELECT insert
+FROM orders SELECT total AS update, status AS copy
+SUMMARIZE SELECT 1 AS copy
+EXPLAIN ANALYZE WITH a AS (SELECT 1 AS call) SELECT call FROM a
 
 == writes
 INSERT INTO t VALUES (1)
@@ -154,3 +161,7 @@ EXECUTE x
 PREPARE x AS DELETE FROM t
 COMMENT ON TABLE t IS 'x'
 USE x
+WITH copy AS (SELECT 1 AS x) DELETE FROM t
+WITH a AS (SELECT 1 AS insert) INSERT INTO t SELECT insert FROM a
+WITH a AS (SELECT 1 AS x) UPDATE t SET a = x FROM a
+EXPLAIN ANALYZE WITH a AS (SELECT 1 AS call) DELETE FROM t
