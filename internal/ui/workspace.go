@@ -391,7 +391,10 @@ func (w *Workspace) recordOn(on, sql, source string, dur time.Duration, err erro
 
 func (w *Workspace) addHistory(e store.HistoryEntry) {
 	w.a.d.Hist.Append(w.conn.Name, e)
-	w.sb.hist = nil // reload lazily
+	w.sb.histOld = true
+	for _, o := range w.a.wss { // the same connection open once more
+		o.sb.histOld = o.sb.histOld || o.conn.Name == w.conn.Name
+	}
 	if m := w.a.d.Hist.Trouble(); m != "" {
 		m = "it ran, but was " + m
 		w.console.AddLine(store.ConsoleLine{SQL: "-- " + m, Failed: true})
