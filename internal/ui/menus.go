@@ -481,7 +481,7 @@ func (s *sidebar) dropDatabase(name string) tea.Cmd {
 	case s.w.caps.NoNewDB && !open: // it is emptied, and the server empties only the one that is open
 		return s.w.a.say("only the open %s can be emptied; open %s first", noun, name)
 	case s.w.caps.NoNewDB:
-		title, warn, submit = "Empty "+noun+" "+name+"?", "This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
+		title, warn, submit = "Empty "+noun+" "+name+"?", s.w.lostNote(s.w.tableRefs()...)+"This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
 		run = func(map[string]string) tea.Cmd { return s.emptyDatabase(name) }
 	case open:
 		return s.w.a.say("the open database cannot be dropped; open another one first")
