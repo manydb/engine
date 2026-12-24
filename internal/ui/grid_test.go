@@ -191,6 +191,12 @@ func TestGridCopyFormats(t *testing.T) {
 			t.Errorf("insert: %q", got)
 		}
 	}
+	u := &Grid{Dialect: "mssql", W: 60, H: 8}
+	u.SetData([]gridCol{{Name: "id"}, {Name: "name"}}, [][]any{{int64(1), "日本 €"}})
+	u.Move(0, 1, true)
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
+		t.Errorf("insert, SQL Server: %q", got)
+	}
 	if got := g.CopyRows(FmtMarkdown, "t"); !strings.HasPrefix(got, "| id | name | note |\n| --- | --- | --- |\n| 1 | Ann | NULL |") {
 		t.Errorf("markdown: %q", got)
 	}

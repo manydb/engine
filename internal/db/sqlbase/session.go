@@ -663,6 +663,9 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	name, use := db.UseTarget(stmt)
 	use = use && s.E.Dialect.Name == "mssql"
 	if s.Conn.ReadOnly && !use && !db.IsReadOnly(s.E.Dialect.Name, stmt) {

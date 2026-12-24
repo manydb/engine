@@ -150,3 +150,62 @@ func TestResumeOnlyAsSaved(t *testing.T) {
 		refused(t, e, id, "edited")
 	})
 }
+
+// The terminal writes connections.toml and the log of renames: an open session follows both before it runs the next statement.
+func TestSessionFollowsAnotherProgram(t *testing.T) {
+	e := newEnv(t, "")
+	c := config.Connection{Name: "c1", Driver: config.Postgres, Host: "h"}
+	n := 0
+	save := func(before []config.Connection, log bool, after ...config.Connection) []config.Connection {
+		t.Helper()
+		var b strings.Builder
+		n++
+		b.WriteString("# " + strings.Repeat("x", n) + "\n")
+		for _, c := range after {
+			b.WriteString("[[connection]]\nname = \"" + c.Name + "\"\ndriver = \"postgres\"\nhost = \"h\"\nsafe_mode = \"" + c.SafeMode + "\"\n")
+			if c.ReadOnly {
+				b.WriteString("read_only = true\n")
+			}
+		}
+		if err := os.WriteFile(e.s.o.ConnPath, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if log {
+			st, _ := store.LoadState(e.s.o.State.Path)
+			if err := (store.Kept{State: st, Hist: &store.History{Dir: e.hist.Dir}, Data: t.TempDir()}).ListChanged(before, after); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return after
+	}
+	l := save(nil, false, c)
+	e.raw("GET", "/api/connections", nil, nil)
+	id := e.open()
+	sp := "/api/sessions/" + id
+	c2 := c
+	c2.Name = "c2"
+	l = save(l, true, c2)
+	l = save(l, true, c2, c) // a new one takes the name
+	e.ok("POST", sp+"/exec", map[string]any{"text": "select 'mine'"})
+	if a, _ := e.hist.List("c2", "mine", 0); len(a) != 1 {
+		t.Fatalf("history of c2: %v", a)
+	}
+	if a, _ := e.hist.List("c1", "", 0); len(a) != 0 {
+		t.Fatalf("history of the new c1: %v", a)
+	}
+	c2.SafeMode = "alert2"
+	l = save(l, true, c2, c)
+	if code, out := e.call("POST", sp+"/exec", map[string]any{"text": "delete from t"}, "tok"); code != 409 || out["level"] != "Alert Mode 2" && out["level"] != "alert2" {
+		t.Fatalf("the stricter safe mode: %d %v", code, out)
+	}
+	c2.ReadOnly = true
+	save(l, true, c2, c)
+	if code, out := e.call("POST", sp+"/exec", map[string]any{"text": "delete from t", "confirmed": true}, "tok"); code != 403 {
+		t.Fatalf("read-only: %d %v", code, out)
+	}
+	for _, x := range e.fake.execs {
+		if strings.HasPrefix(x, "delete") {
+			t.Fatal("a write was sent")
+		}
+	}
+}
