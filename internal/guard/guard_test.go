@@ -194,6 +194,19 @@ func TestPlanRefusesMaskedValues(t *testing.T) {
 	}
 }
 
+// The driver names a value that does not fit a column's new type, but not one of a masked column.
+func TestApplyHidesMaskedConversions(t *testing.T) {
+	in := pgStub()
+	s, _ := Wrap(in, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	st := []db.Statement{{Text: "a", Convert: &db.Conversion{Ref: db.ObjRef{Name: "users"}, Column: "Email"}}, {Text: "b", Convert: &db.Conversion{Ref: db.ObjRef{Name: "users"}, Column: "name"}}}
+	if err := s.Apply(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if got := in.applied[0]; !got[0].Convert.Hide || got[1].Convert.Hide || st[0].Convert.Hide {
+		t.Errorf("masked %v, not masked %v, the caller's %v", got[0].Convert.Hide, got[1].Convert.Hide, st[0].Convert.Hide)
+	}
+}
+
 func TestWrapKeepsExactlyTheOptionalInterfaces(t *testing.T) {
 	conn := config.Connection{Name: "c", Mask: []string{"email"}}
 	plain, _ := Wrap(pgStub(), conn, Options{})
