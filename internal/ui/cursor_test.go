@@ -278,3 +278,15 @@ func TestALateAnswerSaysThatItIsSaved(t *testing.T) {
 		}
 	}
 }
+
+func TestPlural(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		word string
+		want string
+	}{{1, "process", "1 process"}, {2, "process", "2 processes"}, {0, "row", "0 rows"}, {3, "new entry", "3 new entries"}, {2, "query", "2 queries"}, {2, "key", "2 keys"}, {2, "index", "2 indexes"}, {2, "DROP TABLE", "2 DROP TABLEs"}} {
+		if got := plural(c.n, c.word); got != c.want {
+			t.Errorf("%q, want %q", got, c.want)
+		}
+	}
+}
