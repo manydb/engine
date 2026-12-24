@@ -1106,15 +1106,16 @@ func csvLine(cells []string) string {
 	for i, c := range cells {
 		out[i] = export.Neutralize(c)
 	}
-	return csvJoin(out)
+	return csvJoin(out, func(int) bool { return false })
 }
 
-// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV.
-func csvJoin(cells []string) string {
+// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV. Two cells
+// more are quoted, for a paste: one with a tab, or the text would read as tab separated, and a text that is the word for NULL (null_as).
+func csvJoin(cells []string, null func(i int) bool) string {
 	d, lb := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.LineBreak, "\n")
 	out := make([]string, len(cells))
 	for i, c := range cells {
-		if out[i] = export.CSVField(copyCSV, c); out[i] == c && strings.Contains(c, "\t") { // or the text would read as tab separated
+		if out[i] = export.CSVField(copyCSV, c); out[i] == c && (strings.Contains(c, "\t") || c != "" && c == copyCSV.NullAs && !null(i)) {
 			q := orDefault(copyCSV.Quote, `"`)
 			out[i] = q + c + q
 		}
@@ -1209,7 +1210,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 			for c := c0; c <= c1; c++ {
 				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
-			b.WriteString(csvJoin(rec))
+			b.WriteString(csvJoin(rec, func(i int) bool { return held[i] == nil }))
 			recs = append(recs, held)
 		}
 	case FmtJSON: // written object by object so the keys keep the column order (a map is sorted: T-P3-19)
@@ -1494,12 +1495,12 @@ func ParseClip(text string, cells bool) [][]any {
 		return nil
 	}
 	if d, q := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.Quote, `"`); !cells && !tabbed(text, d, q) {
-		recs := slices.DeleteFunc(clipSplit(text, d, q), blankLine)
+		recs := slices.DeleteFunc(clipSplit(text, d, q, copyCSV.NullAs), blankLine)
 		if len(recs) > 0 && len(recs[0]) > 1 && !slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) != len(recs[0]) }) {
 			return recs
 		}
 	}
-	recs := clipSplit(text, "\t", `"`)
+	recs := clipSplit(text, "\t", `"`, "NULL")
 	if slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) > 1 }) {
 		for blankLine(recs[len(recs)-1]) { // of one column they are empty values, after several columns they are no rows
 			recs = recs[:len(recs)-1]
@@ -1549,9 +1550,9 @@ func tabbed(text, delim, quote string) bool {
 }
 
 // clipSplit reads fields that stand between separators and rows that stand between line breaks. A field that is quoted as a whole, as
-// spreadsheets write one with a tab or line break in it, is unquoted; a quote inside a field is text. In tab separated text NULL without
-// quotes is NULL: both programs copy it like that, and the text "NULL" with quotes.
-func clipSplit(text, sep, quote string) [][]any {
+// spreadsheets write one with a tab or line break in it, is unquoted; a quote inside a field is text. null without quotes
+// is NULL, if there is such a word: both programs copy it like that, and a text that is the same word with quotes.
+func clipSplit(text, sep, quote, null string) [][]any {
 	recs, rec := [][]any{}, []any{}
 	for {
 		var f any
@@ -1565,7 +1566,7 @@ func clipSplit(text, sep, quote string) [][]any {
 			if n > 0 && n < len(text) && text[n] == '\n' && text[n-1] == '\r' {
 				n--
 			}
-			if f = text[:n]; f == "NULL" && sep == "\t" {
+			if f = text[:n]; null != "" && f == null {
 				f = nil
 			}
 			text = text[n:]

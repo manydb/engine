@@ -22,6 +22,7 @@
     {"name": "lines with a comma here and there are one value each", "text": "Smith, John\nBob\n\"Ann, B\"", "rows": [["Smith, John"], ["Bob"], ["Ann, B"]], "cells": [["Smith, John"], ["Bob"], ["Ann, B"]]},
     {"name": "one value per line, empty ones too", "text": "a\n\nNULL\n\n", "rows": [["a"], [""], [null], [""]], "cells": [["a"], [""], [null], [""]]},
     {"name": "CSV with semicolons", "csv": {"Delimiter": ";", "Quote": "'"}, "text": "1;'a;b';\"x\n2;c;d", "rows": [["1", "a;b", "\"x"], ["2", "c", "d"]]},
+    {"name": "CSV with the word of null_as", "csv": {"NullAs": "-"}, "text": "1,-,\n2,\"-\",x", "rows": [["1", null, ""], ["2", "-", "x"]]},
     {"name": "nothing", "text": "\n", "rows": []}
   ]
 }

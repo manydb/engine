@@ -24,7 +24,7 @@ func TestClipboardFormat(t *testing.T) {
 		}
 		Pastes []struct {
 			Name, Text  string
-			Csv         struct{ Delimiter, Quote string }
+			Csv         struct{ Delimiter, Quote, NullAs string }
 			Rows, Cells [][]any
 		}
 	}
@@ -56,8 +56,11 @@ func TestClipboardFormat(t *testing.T) {
 		}
 		read(c.Name, c.Text, false, c.Rows)
 		read(c.Name, c.Text, true, c.Rows)
-		lastClip = clipCopy{}
-		for _, r := range c.Rows { // CSV has no NULL of its own
+		for _, copyCSV.NullAs = range []string{"NULL", `\N`} {
+			read(c.Name+", as CSV with "+copyCSV.NullAs, g.CopyRows(FmtCSV, "t"), false, c.Rows)
+		}
+		copyCSV.NullAs = ""
+		for _, r := range c.Rows { // without null_as CSV has no NULL
 			for i := range r {
 				if r[i] == nil {
 					r[i] = ""
@@ -71,6 +74,7 @@ func TestClipboardFormat(t *testing.T) {
 	}
 	for _, c := range cases.Pastes {
 		copyCSV.Delimiter, copyCSV.Quote = orDefault(c.Csv.Delimiter, ","), orDefault(c.Csv.Quote, `"`)
+		copyCSV.NullAs = c.Csv.NullAs
 		read(c.Name, c.Text, false, c.Rows)
 		if c.Cells != nil {
 			read(c.Name+", cells", c.Text, true, c.Cells)
