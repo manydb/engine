@@ -231,6 +231,21 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+// _bulk goes on after a refused document, so the deletes that follow it are sent when it is answered (#778).
+func TestDeletesWaitForWhatStandsBeforeThem(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	apply := func(id string) error {
+		return s.Apply(ctx, []db.Statement{{Text: "PUT /people/_create/" + id + "\n{\"a\":1}", Change: 1}, {Text: "DELETE /people/_doc/1?if_seq_no=1&if_primary_term=1", Change: 2}})
+	}
+	if err := apply("4"); err == nil || len(f.grep("/_bulk")) != 1 || strings.Contains(f.lastBulk, "delete") { // 4 is refused
+		t.Errorf("%v: %v", err, f.grep("/_bulk"))
+	}
+	if err := apply("9"); err != nil || !strings.Contains(f.lastBulk, "delete") {
+		t.Errorf("%v: %s", err, f.lastBulk)
+	}
+}
+
 func TestPagesThroughAPointInTime(t *testing.T) {
 	f := newFake(t)
 	s := openAt(t, f, nil)
@@ -357,6 +372,72 @@ func TestFilters(t *testing.T) {
 	}
 }
 
+// The objects of a nested field are documents of their own: only a nested query finds what the grid shows of them.
+func TestNestedFields(t *testing.T) {
+	f := newFake(t)
+	f.canned["GET /people/_mapping"] = `{"people":{"mappings":{"properties":{"name":{"type":"keyword"},"pic":{"type":"binary"},"kept":{"type":"binary","doc_values":true},
+		"ls":{"type":"nested","properties":{"v":{"type":"integer"},"deep":{"type":"nested","properties":{"w":{"type":"keyword"}}}}},"o":{"properties":{"in":{"type":"nested"}}}}}}}`
+	s := openAt(t, f, nil)
+	rows := func(col, op, v string) (string, string, error) {
+		from := len(f.grep("/_search?"))
+		r, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 5, Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: op, Value: v, Enabled: true}}}})
+		if err != nil {
+			return "", "", err
+		}
+		return strings.Join(f.grep("/_search?")[from:], "\n"), r.Message, nil
+	}
+	in := func(path, q string) string {
+		return `{"nested":{"ignore_unmapped":true,"path":"` + path + `","query":` + q + `}}`
+	}
+	like := func(fields string) string {
+		return `{"query_string":{"analyze_wildcard":true,"fields":["` + fields + `"],"lenient":true,"query":"*x*"}}`
+	}
+	both := `{"bool":{"minimum_should_match":1,"should":[` + in("ls", like("ls.*")) + "," + in("ls.deep", like("ls.deep.*"))
+	any := `{"bool":{"minimum_should_match":1,"should":[` + like("*") + "," + both + "," + in("o.in", like("o.in.*")) + `]}}]}}`
+	raw := func(path, q string) string { return in(path, `{"query_string":{"query":"`+q+`"}}`) }
+	for _, c := range []struct{ col, op, v, want string }{
+		{db.AnyColumn, "Contains", "x", any},
+		{db.AnyColumn, "Not contains", "x", `{"bool":{"must_not":[` + any + `]}}`},
+		{"ls", "Contains", "x", both + "]}}"},
+		{"ls", "Not contains", "x", `{"bool":{"must":[{"nested":{"path":"ls","query":{"match_all":{}}}}],"must_not":[` + both + "]}}]}}"},
+		{db.RawColumn, "", "ls.v:7", raw("ls", "ls.v:7")},
+		{db.RawColumn, "", "ls.v:[1 TO 7] AND ls.v:(3 OR 4)", raw("ls", "ls.v:[1 TO 7] AND ls.v:(3 OR 4)")},
+		{db.RawColumn, "", "_exists_:ls.v", raw("ls", "_exists_:ls.v")},
+		{db.RawColumn, "", "ls.deep.w:a-b^2", raw("ls.deep", "ls.deep.w:a-b^2")},
+		{db.RawColumn, "", "NOT name:ls", `"query":{"bool":{"filter":[{"query_string":{"query":"NOT name:ls"}}]}}`},
+		{"kept", "IS NULL", "", `{"exists":{"field":"kept"}}`},
+	} {
+		if got, note, err := rows(c.col, c.op, c.v); err != nil || note != "" || !strings.Contains(got, c.want) {
+			t.Errorf("%s %s %s: %v %q\n got %s\nwant %s", c.col, c.op, c.v, err, note, got, c.want)
+		}
+	}
+	if _, note, err := rows(db.RawColumn, "", "x"); err != nil || !strings.Contains(note, "did not look into the nested field ls, ls.deep, o.in") {
+		t.Errorf("%q %v", note, err)
+	}
+	for _, c := range [][3]string{{db.RawColumn, "", "ls.v:7 AND name:a"}, {db.RawColumn, "", "ls.v:7 word"}, {db.RawColumn, "", "NOT ls.v:7"}, {db.RawColumn, "", "-ls.v:7"},
+		{db.RawColumn, "", "ls.v:7 ls.deep.w:a"}, {"ls", "<", "x"}, {"pic", "IS NULL", ""}, {"pic", "IS NOT NULL", ""}} {
+		if got, _, err := rows(c[0], c[1], c[2]); err == nil {
+			t.Errorf("%q answered with %s", c, got)
+		}
+	}
+}
+
+func TestRawFields(t *testing.T) {
+	for _, c := range []struct {
+		q         string
+		fields    string
+		bare, not bool
+	}{
+		{`a.b:x`, "a.b", false, false}, {`word`, "", true, false}, {`"two words"~3`, "", true, false}, {`a:"x y" AND b:/r:e/`, "a b", false, false},
+		{`a:(x OR y) z`, "a", true, false}, {`(a:x OR a:y)^2`, "a a", false, false}, {`a:>3 && !b:{1 TO *]`, "a b", false, true}, {`a\:b`, "", true, false},
+		{`a:x-y`, "a", false, false}, {`a:-3`, "a", false, true}, {`_exists_:a.b)`, "a.b", false, false}, {`]:( `, "", false, false}, {`a:"open`, "a", false, false}, {``, "", false, false},
+	} {
+		if f, bare, not := rawFields(c.q); strings.Join(f, " ") != c.fields || bare != c.bare || not != c.not {
+			t.Errorf("%s: %q %v %v", c.q, f, bare, not)
+		}
+	}
+}
+
 // #408: a text longer than ignore_above is not in the keyword index, so the filter reads it from the document.
 func TestLongTexts(t *testing.T) {
 	f := newFake(t)
@@ -464,8 +545,12 @@ func TestEditsAreConditional(t *testing.T) {
 {"create":{"_index":"people"}}
 {"name":""}
 `
-	if f.lastBulk != want {
-		t.Errorf("\n got %s\nwant %s", f.lastBulk, want)
+	got := ""
+	for _, r := range f.grep("POST /_bulk") { // two: the delete waits for the answer to the updates
+		got += strings.TrimPrefix(r, "POST /_bulk?refresh=true ")
+	}
+	if got != want || len(f.grep("POST /_bulk")) != 2 {
+		t.Errorf("\n got %s\nwant %s", got, want)
 	}
 	st = plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")})
 	err := s.Apply(ctx, st)

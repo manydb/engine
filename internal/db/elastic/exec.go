@@ -484,6 +484,11 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return fail(fmt.Errorf("not a request: %s", st.Shown()))
 		}
 		if op, ok := docOpOf(r); ok {
+			if op.action == "delete" && len(ops) > 0 && ops[len(ops)-1].action != "delete" { // _bulk goes on after a refused document: what is deleted last waits for its answer
+				if err := flush(); err != nil {
+					return fail(err)
+				}
+			}
 			if len(ops) == 0 {
 				first = i
 			}

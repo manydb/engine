@@ -221,6 +221,9 @@ func (d Dialect) Literal(v any) string {
 		if d.Name == "bigquery" {
 			return bigQueryText(x)
 		}
+		if d.Name == "duckdb" && strings.Contains(x, "\r") {
+			return duckText(x)
+		}
 		if strings.Contains(x, `\`) {
 			switch {
 			case !d.anyRules, d.joins && !strings.ContainsFunc(x, func(r rune) bool { return r > 127 }):

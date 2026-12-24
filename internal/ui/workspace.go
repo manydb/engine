@@ -559,15 +559,20 @@ func (w *Workspace) cancelSend() tea.Cmd {
 	return nil
 }
 
-// savedTitle is the title of the error of a commit that saved a part of its changes: only the others are still pending.
-func savedTitle(saved []bool) string {
+// savedTitle is the title of the error of a commit that saved a part of its changes: only the others are still pending, when
+// they are edits of a tab.
+func savedTitle(saved []bool, edits bool) string {
 	n := 0
 	for _, s := range saved {
 		if s {
 			n++
 		}
 	}
-	return fmt.Sprintf("%d of %d changes saved, %d still pending", n, len(saved), len(saved)-n)
+	rest := "still pending"
+	if !edits {
+		rest = "not saved"
+	}
+	return fmt.Sprintf("%d of %d changes saved, %d %s", n, len(saved), len(saved)-n, rest)
 }
 
 type applyDoneMsg struct {
@@ -715,7 +720,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 	}
 	switch m := msg.(type) {
 	case applyDoneMsg:
-		stopped := w.apply != nil && w.apply.stopped
+		stopped, edits := w.apply != nil && w.apply.stopped, w.apply != nil && w.apply.tab != nil
 		w.applying, w.apply = false, nil
 		if strings.HasPrefix(w.a.toast, stillSending) || strings.HasPrefix(w.a.toast, "a change is still being sent") {
 			w.a.toast = "" // it no longer is
@@ -740,7 +745,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 			if db.OutcomeUnknown(m.err) {
 				title = "Commit not confirmed (reload and check before you send it again)"
 			} else if saved := db.SavedChanges(m.stmts, m.err); saved != nil {
-				title = savedTitle(saved)
+				title = savedTitle(saved, edits)
 			} else if !m.atomic {
 				title = "Statement failed (earlier statements in the batch may have been applied)"
 			}
@@ -990,6 +995,8 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "focus_left":
 		if w.focusDetail {
 			w.focusDetail = false
+		} else if w.panes.split && w.panes.pane == 1 && !w.focusSB { // the left of two panes comes before the sidebar
+			return w.cyclePane()
 		} else if w.showSB {
 			w.focusSB = true
 			if sbW, detW, _, _, _ := w.layout(w.a.w, w.a.bodyH()); sbW == 0 && detW > 0 { // the details took the sidebar's room
@@ -999,6 +1006,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "focus_right":
 		if w.tab() == nil {
 			break
+		}
+		if w.panes.split && !w.focusDetail && w.focusSB == (w.panes.pane == 1) { // from the sidebar to the left of two panes, from there to the right one
+			return w.cyclePane()
 		}
 		if _, ok := w.tab().(detailer); ok && !w.focusSB && w.showDetail {
 			w.focusDetail = true
@@ -1125,7 +1135,11 @@ func (w *Workspace) elsewhereKey(key string) string {
 			return by
 		}
 		if !inTab {
-			places = append(places, place{t.Context(), "focus_right"})
+			by := "focus_right"
+			if w.panes.split && w.panes.pane == 1 {
+				by = "" // to the left pane first
+			}
+			places = append(places, place{t.Context(), by})
 		}
 		if q := queryOf(t); q != nil {
 			places = append(places, place{keymap.Editor, step("focus_up")})
@@ -1140,7 +1154,11 @@ func (w *Workspace) elsewhereKey(key string) string {
 			places = append(places, place{keymap.Structure, "show_structure"})
 		}
 	}
-	places = append(places, place{keymap.Sidebar, "focus_left"})
+	toSB := "focus_left"
+	if w.panes.split && w.panes.pane == 1 {
+		toSB = ""
+	}
+	places = append(places, place{keymap.Sidebar, toSB})
 	for _, ctx := range []string{keymap.Grid, keymap.Editor, keymap.Results, keymap.Structure, keymap.FilterBar} { // not open now
 		places = append(places, place{ctx, ""})
 	}
