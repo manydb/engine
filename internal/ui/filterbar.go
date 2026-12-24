@@ -97,7 +97,8 @@ func (t *tableTab) applyFilters() tea.Cmd { return t.guard(t.applyFiltersNow) }
 // applyFiltersNow is applyFilters once the unsaved-changes prompt is out of the way.
 func (t *tableTab) applyFiltersNow() tea.Cmd {
 	t.markApplied()
-	t.offset, t.toTop = 0, true
+	t.toPage(0, nil)
+	t.toTop = true
 	t.saveState()
 	return t.load()
 }

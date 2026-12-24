@@ -49,7 +49,8 @@ func (t *tableTab) sortColumns() tea.Cmd {
 		}
 		apply := func(sort []db.Sort) tea.Cmd {
 			return t.guard(func() tea.Cmd {
-				t.sort, t.offset, t.toTop, t.sortChosen = sort, 0, true, true
+				t.toPage(0, nil)
+				t.sort, t.toTop, t.sortChosen = sort, true, true
 				t.saveState()
 				return t.load()
 			})
