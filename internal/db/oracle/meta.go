@@ -84,6 +84,7 @@ func typeName(typ string, length, charLen int64, charUsed string, precision, sca
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
+	// An INVISIBLE column is a hidden one that the server did not make itself, and has no column_id.
 	// virtual_column is YES for an XMLTYPE and a nested table too, which Oracle keeps in a hidden column. Those types have
 	// an owner, and no column of such a type can be computed.
 	res, err := s.Q(ctx, `SELECT c.column_name, c.data_type, c.data_length, c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable,
@@ -91,8 +92,8 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			(SELECT COUNT(*) FROM all_constraints k JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
 				WHERE k.owner = c.owner AND k.table_name = c.table_name AND k.constraint_type = 'P' AND kc.column_name = c.column_name),
 			(SELECT MAX(i.generation_type) FROM all_tab_identity_cols i WHERE i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name),
-			c.default_on_null, c.data_type_owner, c.data_type_mod
-		FROM all_tab_cols c WHERE c.owner = :1 AND c.table_name = :2 AND c.hidden_column = 'NO' ORDER BY c.column_id`, ref.Schema, ref.Name)
+			c.default_on_null, c.data_type_owner, c.data_type_mod, c.hidden_column
+		FROM all_tab_cols c WHERE c.owner = :1 AND c.table_name = :2 AND (c.hidden_column = 'NO' OR c.user_generated = 'YES') ORDER BY c.column_id, c.internal_column_id`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
 	}
@@ -111,7 +112,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	out := make([]db.Column, len(res.Rows))
 	for i, r := range res.Rows {
 		c := db.Column{Name: sqlbase.Str(r[0]), Type: typeName(sqlbase.Str(r[1]), sqlbase.Int(r[2]), sqlbase.Int(r[3]), sqlbase.Str(r[4]), r[5], r[6]),
-			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0}
+			Nullable: sqlbase.Str(r[7]) == "Y", PK: sqlbase.Int(r[11]) > 0, Invisible: sqlbase.Str(r[16]) == "YES"}
 		if typ := sqlbase.Str(r[1]); r[14] != nil && typ != "XMLTYPE" && typ != "ANYDATA" {
 			c.Shown = shown(ctx, s, c.Name, sqlbase.Str(r[14]), typ, sqlbase.Str(r[15]))
 		}
@@ -132,6 +133,9 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			c.Extra = "GENERATED ALWAYS AS (" + def + ") VIRTUAL"
 		case def != "" && !strings.EqualFold(def, "NULL"):
 			c.Default, c.HasDef = onNull+def, true
+		}
+		if c.Invisible {
+			c.Extra = strings.TrimSpace(c.Extra + " INVISIBLE")
 		}
 		for j := range fks {
 			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {

@@ -275,12 +275,17 @@ func (t *tableTab) visibleCols() []string {
 		return nil
 	}
 	var out []string
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		if !t.hidden[c.Name] {
 			out = append(out, c.Name)
 		}
 	}
 	return out
+}
+
+// gridCols are the table's columns that the grid can show: SELECT * leaves an INVISIBLE one out.
+func (t *tableTab) gridCols() []db.Column {
+	return slices.DeleteFunc(slices.Clone(t.cols), func(c db.Column) bool { return c.Invisible })
 }
 
 // applied is the filter set the grid shows (typed-but-unapplied edits excluded); exports and
@@ -748,7 +753,7 @@ func (t *tableTab) keyVisible(shown []db.ResultColumn) bool {
 			}
 		}
 	}
-	return hasPK || t.hiddenCount() == 0 // no unique key: rows are matched on every value, so none may be hidden
+	return hasPK || t.hiddenCount() == 0 && len(t.gridCols()) == len(t.cols) // no unique key: rows are matched on every value, so none may be hidden
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -1004,6 +1009,8 @@ func (t *tableTab) readOnly() error {
 		switch {
 		case len(key) > 0:
 			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
+		case !hasKey && len(t.gridCols()) < len(t.cols):
+			return fmt.Errorf("%s has no key, so its rows are matched on every column, and it has an INVISIBLE one: change them with a statement", t.ref.Name)
 		case !hasKey && t.hiddenCount() > 0:
 			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))
 		}
