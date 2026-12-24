@@ -858,6 +858,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				unset = append(unset, bson.E{Key: kv.Col, Value: ""})
 				continue
 			}
+			if d, ok := kv.Val.(db.DocValue); ok { // the types of the old value do not matter
+				v, err := coerceSet(d, "", kv.Col)
+				if err != nil {
+					return nil, err
+				}
+				set = append(set, bson.E{Key: kv.Col, Value: v})
+				continue
+			}
 			typ, old := types[kv.Col], any(nil)
 			if v, ok := field(orig, kv.Col); ok && sameText(v, kv.Val) {
 				set = append(set, bson.E{Key: kv.Col, Value: v})
@@ -1092,16 +1100,77 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	return []db.Statement{{Text: t, Display: t}}, nil
 }
 
+// rowsPerInsert and bytesPerInsert (of shell text) bound an insertMany far below the 48 MB a message may have: the driver
+// would send more in several commands, and the index of a refused document counts from the start of its command.
+const (
+	rowsPerInsert  = 1000
+	bytesPerInsert = 8 << 20
+)
+
+// sameInsert is the documents of the planned inserts into one collection that stmts begins with, to go together.
+func sameInsert(stmts []db.Statement) (coll string, docs bson.A) {
+	size := 0
+	for _, st := range stmts {
+		if len(st.Args) != 2 || len(docs) == rowsPerInsert {
+			break
+		}
+		call, _ := st.Args[1].(planned)
+		name, _ := st.Args[0].(string)
+		if size += len(st.Text); call.op != "insertOne" || len(docs) > 0 && (name != coll || size > bytesPerInsert) || hasScript(call.args) {
+			break
+		}
+		coll, docs = name, append(docs, call.args[0])
+	}
+	return coll, docs
+}
+
+// insertDocs sends the documents of planned inserts, stmts[from:from+len(docs)], as one insertMany. It stops at the first one
+// that the server refuses and keeps those before it, like one insertOne after the other.
+func (s *session) insertDocs(ctx context.Context, stmts []db.Statement, from int, coll string, docs bson.A) error {
+	sh := &shell{s: s, ctx: ctx}
+	_, _, err := sh.dispatch(s.CurrentDatabase(), coll, "insertMany", argv{docs})
+	if err == nil {
+		return nil
+	}
+	var bulk mdb.BulkWriteException
+	if errors.As(err, &bulk) && len(bulk.WriteErrors) > 0 {
+		if we := bulk.WriteErrors[0].WriteError; we.Index >= 0 && we.Index < len(docs) {
+			at := we.Index
+			we.Index = 0 // of a statement of its own
+			return stoppedAt(stmts, from+at, fmt.Errorf("insertOne: %w", mdb.WriteException{WriteErrors: mdb.WriteErrors{we}}))
+		}
+	}
+	to := from + len(docs)
+	var refused mdb.CommandError
+	interrupted := []int32{91, 189, 11600, 11601, 11602} // killed, or the server stopped or stepped down in the middle of it
+	if ctx.Err() == nil && errors.As(err, &refused) && !slices.Contains(interrupted, refused.Code) && !mdb.IsNetworkError(err) && !mdb.IsTimeout(err) {
+		return db.StoppedAt(from, fmt.Errorf("statements %d-%d of %d, sent as one insertMany into %s: %w (%d applied before them and stay applied)", from+1, to, len(stmts), coll, err, from))
+	}
+	return db.StoppedAt(from, db.Unconfirmed(fmt.Errorf("statements %d-%d of %d, sent as one insertMany into %s: %w (%d applied before them and stay applied)", from+1, to, len(stmts), coll, err, from)))
+}
+
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
-	for i, st := range stmts {
+	for i := 0; i < len(stmts); i++ {
+		if coll, docs := sameInsert(stmts[i:]); len(docs) > 1 {
+			if err := s.insertDocs(ctx, stmts, i, coll, docs); err != nil {
+				return err
+			}
+			i += len(docs) - 1
+			continue
+		}
+		st := stmts[i]
 		if err := s.run(ctx, st); err != nil {
 			if len(stmts) == 1 {
 				return fmt.Errorf("%s: %w", st.Shown(), err)
 			}
-			return db.StoppedAt(i, fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not sent: MongoDB commits are not atomic)", i+1, len(stmts), st.Shown(), err, i))
+			return stoppedAt(stmts, i, err)
 		}
 	}
 	return nil
+}
+
+func stoppedAt(stmts []db.Statement, i int, err error) error {
+	return db.StoppedAt(i, fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not saved: MongoDB commits are not atomic)", i+1, len(stmts), stmts[i].Shown(), err, i))
 }
 
 // Processes implements db.ProcessLister via currentOp.

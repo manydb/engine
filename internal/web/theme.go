@@ -17,7 +17,7 @@ var webPalettes = map[string]map[string]string{
 	"jade-dark":    {"accent": "#4fc4a0", "error": "#ec7b84", "ok": "#7fd38a", "warn": "#d9b25a", "dim": "#7d9189", "border": "#2f4a43", "selection": "#26403a"},
 	"polaris-dark": {"accent": "#6fa8ff", "error": "#ff7b8f", "ok": "#8fd694", "warn": "#f0c36a", "dim": "#8793ad", "border": "#344061", "selection": "#2a3556"},
 	"sunset-dark":  {"accent": "#ff9a5c", "error": "#ff6b81", "ok": "#a8d672", "warn": "#ffc857", "dim": "#a0908a", "border": "#523a35", "selection": "#45302b"},
-	"sunset-light": {"accent": "#d9622b", "error": "#c4264a", "ok": "#3a7d0a", "warn": "#a8680a", "dim": "#8a7a72", "border": "#e0cfc5", "selection": "#f6e3d8"},
+	"sunset-light": {"accent": "#d9622b", "error": "#be2447", "ok": "#38780a", "warn": "#985e09", "dim": "#76685f", "border": "#e0cfc5", "selection": "#f6e3d8"},
 }
 
 // webTheme resolves config.Theme for the browser: Name is dark | light | auto (what data-theme and

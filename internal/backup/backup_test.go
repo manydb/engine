@@ -43,9 +43,9 @@ func TestPlan(t *testing.T) {
 		{"pg restore plain", Options{Conn: conn("postgres"), File: "f.sql"}, true, "-h h -p 1 -U u -v ON_ERROR_STOP=1 -f f.sql"},
 		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "-h h -P 1 -u u --single-transaction --routines --events -- d"},
 		{"mysql gz", Options{Conn: conn("mysql"), File: "f.gz", Gzip: true}, false, "--routines --events -- d"},
-		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d --archive=f.part --gzip"},
-		{"mongo restore", Options{Conn: conn("mongodb"), File: "f"}, true, "--uri=mongodb://u@h:1/d --archive=f"},
-		{"mongo restore into a new database", Options{Conn: conn("mongodb"), File: "f", NewDatabase: "fresh"}, true, "--uri=mongodb://u@h:1/ --nsFrom=$db$.$coll$ --nsTo=fresh.$coll$ --archive=f"},
+		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f.part --gzip"},
+		{"mongo restore", Options{Conn: conn("mongodb"), File: "f"}, true, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f"},
+		{"mongo restore into a new database", Options{Conn: conn("mongodb"), File: "f", NewDatabase: "fresh"}, true, "--uri=mongodb://u@h:1/?authSource=admin --nsFrom=$db$.$coll$ --nsTo=fresh.$coll$ --archive=f"},
 		{"redis", Options{Conn: conn("redis"), File: "f.rdb"}, false, "-h h -p 1 --user u --rdb f.rdb.part"},
 		{"clickhouse", Options{Conn: conn("clickhouse"), File: "n"}, true, "--host h --port 1 --query RESTORE DATABASE `d` FROM Disk('backups', 'n') --user u"},
 	}
@@ -71,6 +71,23 @@ func TestPlan(t *testing.T) {
 	cmd, _ := Plan(Options{Conn: conn("postgres"), File: "f"}, false)
 	if !strings.Contains(strings.Join(cmd.Env, "\n"), "PGPASSWORD=s3cr&t") {
 		t.Error("password not in env")
+	}
+}
+
+// #601: the tools log in to the database the session logs in to, not to the one that is dumped.
+func TestMongoAuthSource(t *testing.T) {
+	fakeTools(t, "mongodump", "mongorestore")
+	for _, c := range []struct{ user, option, want string }{
+		{"u", "", "mongodb://u@h:1/d?authSource=admin"},
+		{"u", "d", "mongodb://u@h:1/d?authSource=d"},
+		{"", "", "mongodb://h:1/d"},
+	} {
+		cn := config.Connection{Driver: "mongodb", Host: "h", Port: 1, User: c.user, Database: "d", Options: map[string]string{"authSource": c.option}}
+		for _, restore := range []bool{false, true} {
+			if cmd, err := Plan(Options{Conn: cn, File: "f"}, restore); err != nil || cmd.Args[1] != "--uri="+c.want {
+				t.Errorf("%+v restore=%v: %v %v", c, restore, cmd, err)
+			}
+		}
 	}
 }
 
