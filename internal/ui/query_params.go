@@ -107,9 +107,18 @@ func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[st
 	return nil
 }
 
-// editVars is the `variables` action: set the values without running anything.
+// editVars is the `variables` action: it asks for the values of what the run button would run (the selection, else the
+// statement at the cursor or, with [editor] run_default = "all", every statement) and runs exactly that.
 func (t *queryTab) editVars() tea.Cmd {
-	stmts := db.Split(t.ws.caps.Dialect, t.ed.Text())
+	where, stmts := "the statement at the cursor", t.currentStmts()
+	if strings.TrimSpace(t.ed.Selection()) != "" {
+		where = "the selection"
+	} else if t.ws.a.d.Cfg.Editor.RunDefault == "all" {
+		where, stmts = "the editor", db.Split(t.lexer(), t.ed.Text())
+	}
+	if len(stmts) == 0 {
+		return t.ws.a.say("nothing to run")
+	}
 	format := t.paramFormat()
 	for _, f := range append([]string{format}, paramFormats...) { // the configured format first, else whichever finds variables
 		if len(t.paramNamesAs(stmts, f)) > 0 {
@@ -118,21 +127,14 @@ func (t *queryTab) editVars() tea.Cmd {
 		}
 	}
 	if len(t.paramNamesAs(stmts, format)) == 0 {
-		return t.ws.a.say("no parameters in the editor (format: %s)", t.paramFormat())
+		return t.ws.a.say("no parameters in %s (format: %s)", where, t.paramFormat())
 	}
 	// Enter saves the values and runs with them bound, also with [editor] query_params off: the user filled the dialog
 	return t.askVars(stmts, format, func(vals map[string]string, f string) tea.Cmd {
-		run := stmts
-		if t.ws.a.d.Cfg.Editor.RunDefault != "all" {
-			run = t.currentStmts()
-		}
-		if len(run) == 0 {
-			return t.ws.a.did("variables saved (nothing to run at the cursor)")
-		}
 		if t.running {
 			return t.ws.a.did("variables saved; a query is already running")
 		}
-		return t.runWith(run, vals, f)
+		return t.runWith(stmts, vals, f)
 	})
 }
 

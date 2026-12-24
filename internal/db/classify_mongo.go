@@ -130,6 +130,24 @@ func mongoReadCommand(e ast.Expression) bool {
 	return ok && len(o.Value) > 0 && MongoPlainValue(o) && mongoReadCmd[mongoKey(o.Value[0])]
 }
 
+// MongoCommand is the command that a statement like {"insert": "c", ...} names, "" when it is no command document or not
+// plain data. The driver takes the same text for a command.
+func MongoCommand(stmt string) (name string) {
+	defer stopPanic(func() { name = "" })
+	t := strings.TrimSpace(stmt)
+	if !strings.HasPrefix(t, "{") {
+		return ""
+	}
+	prg, err := MongoPlainDocument(strings.TrimSuffix(t, ";"))
+	if err != nil {
+		return ""
+	}
+	if o := prg.Body[0].(*ast.ExpressionStatement).Expression.(*ast.ObjectLiteral); len(o.Value) > 0 {
+		return mongoKey(o.Value[0])
+	}
+	return ""
+}
+
 func mongoKey(p ast.Property) string {
 	if k, ok := p.(*ast.PropertyKeyed); ok {
 		if s, ok := k.Key.(*ast.StringLiteral); ok {
