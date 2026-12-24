@@ -361,7 +361,7 @@ func (a *App) saveConns() error {
 	if err == nil {
 		was := a.d.Conns
 		a.d.Conns = cs
-		a.followConns(was, false)
+		a.followConns(was, true) // it deletes nothing itself: what is gone now, another program deleted
 	}
 	return err
 }
@@ -1140,8 +1140,9 @@ func (a *App) whichKey(w int) []string {
 // with the connection's badges, and the workspace state on the right.
 func (a *App) topBar() string {
 	bar := a.th.StatusBar
-	l, right := a.topParts()
+	l, right := a.topParts(a.w)
 	if a.zen() && a.toast != "" && !a.inPanel() { // zen has no status line: the toast takes the top bar's right side
+		l, _ = a.topParts(0)
 		right = a.toastView(bar)
 	}
 	if right != "" {
@@ -1149,23 +1150,17 @@ func (a *App) topBar() string {
 	}
 	gap := a.w - width(l) - width(right)
 	if gap < 1 {
-		right, gap = "", 0
-		l = bar.Render(fit(l, a.w))
+		return bar.Render(fit(l+bar.Render(" ")+right, a.w))
 	}
 	return l + bar.Render(strings.Repeat(" ", gap)) + right
 }
 
-// topParts are the two sides of the first line.
-func (a *App) topParts() (l, right string) {
-	th := a.th
-	bar := th.StatusBar
-	l = th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
-	w := a.ws()
-	if w == nil {
-		return l + bar.Render(plural(len(a.d.Conns), "connection")), ""
+// topParts are the two sides of the first line, shortened to W cells together (0 = any width).
+func (a *App) topParts(W int) (l, right string) {
+	if w := a.ws(); w != nil {
+		return w.crumbs(a.th, W)
 	}
-	left, rightParts := w.crumbs(th)
-	return l + strings.Join(left, th.on(bar, th.Dim).Render(" ▸ ")), strings.Join(rightParts, bar.Render("  "))
+	return a.th.TabActive.Render(" ▣ manydb ") + a.th.StatusBar.Render(" "+plural(len(a.d.Conns), "connection")), ""
 }
 
 // statusLine is the last line: the prefix badge and the table context on the left, the keys

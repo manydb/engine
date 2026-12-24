@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -163,5 +164,35 @@ func TestFlowFilterBarEnterAppliesAndRawHidesOp(t *testing.T) {
 	h.press("shift+tab")
 	if tab.fb.field != ffColumn {
 		t.Fatalf("shift+tab from the value lands on %d, want the column", tab.fb.field)
+	}
+}
+
+// TestShownBarGetsAFilterToTypeIn: a bar that is shown on open without a filter (filter_state = "show", or left open
+// without one) took the first letter to close and gave the next ones to the grid (engine#955).
+func TestShownBarGetsAFilterToTypeIn(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Table.FilterState = "show" })
+	h.connect()
+	h.openCustomers()
+	tab := h.a.ws().tab().(*tableTab)
+	h.want("Filters (AND)")
+	h.prefix("f")
+	h.typeText("ze")
+	if f := tab.filters.Filters; len(f) != 1 || f[0].Value != "ze" || !tab.showFilters || !tab.fb.focus {
+		t.Fatalf("filters %+v, bar %v, focus %v", f, tab.showFilters, tab.fb.focus)
+	}
+	h.press("alt+n")
+	h.typeText("b")
+	if f := tab.filters.Filters; len(f) != 2 || f[1].Value != "b" {
+		t.Fatalf("M-n: %+v", f)
+	}
+	// back to a bar that has filters: the row and the field stay
+	tab.fb.focus, tab.fb.sel, tab.fb.field = false, 1, ffOp
+	h.prefix("f")
+	if !tab.fb.focus || tab.fb.sel != 1 || tab.fb.field != ffOp || len(tab.filters.Filters) != 2 {
+		t.Errorf("focus again: %+v", tab.fb)
+	}
+	h.run("filters")
+	if tab.showFilters {
+		t.Error("the action hides a bar that has the focus")
 	}
 }

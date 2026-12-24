@@ -51,6 +51,7 @@ func (e *Editor) vimClamp() {
 
 // vimInsert begins insert mode. changed: the command already changed the text, and what is typed now is undone with it.
 func (e *Editor) vimInsert(changed bool) {
+	e.dropSel()
 	e.vim.insert, e.vim.joined, e.lastKind = true, changed, ""
 }
 
@@ -676,15 +677,14 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 
 // SelectAll selects the whole buffer.
 func (e *Editor) SelectAll() {
-	e.blk = nil
 	last := len(e.lines) - 1
-	e.anchor, e.cur = &pos{}, pos{last, runeLen(e.lines[last])}
+	e.selectRange(pos{}, pos{last, runeLen(e.lines[last])})
 	e.scroll()
 }
 
 // ClickAt puts the cursor under the screen cell (x, y) relative to the editor's top-left corner.
 func (e *Editor) ClickAt(x, y int) {
-	e.anchor, e.blk = nil, nil
+	e.dropSel()
 	hid, folded := e.foldInfo()
 	row, seen := e.top, 0
 	for ; row < len(e.lines); row++ {

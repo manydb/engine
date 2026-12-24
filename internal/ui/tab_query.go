@@ -69,6 +69,10 @@ type queryTab struct {
 	started time.Time
 	limit   int
 	status  string
+	said    int // App.toastSeq of the last message about what this tab ran (own)
+
+	selKey   selKey // the selection that selCount counts the statements of (runs)
+	selCount int
 
 	cols       map[string][]string    // refKey (schema.table as written) -> column names (autocomplete)
 	schemaObjs map[string][]db.Object // lower-case schema -> its objects, for shop.<table> outside the sidebar's schema
@@ -449,7 +453,7 @@ func (t *queryTab) lexer() string { return t.sess().Caps().Lexer() }
 func (t *queryTab) runCurrent() tea.Cmd {
 	stmts := t.currentStmts()
 	if stmts == nil {
-		return t.ws.a.say("nothing to run")
+		return t.run(nil) // it says so
 	}
 	return t.run(stmts)
 }
@@ -465,16 +469,49 @@ func (t *queryTab) currentStmts() []db.Stmt {
 	return nil
 }
 
+// selKey is what the text of a selection depends on.
+type selKey struct {
+	ed        *Editor
+	rev       uint64
+	from, cur pos
+	block     bool
+	vmode     rune
+	lexer     string
+}
+
+// runs names what run_current would run, for the hint next to its key, with a shorter form for a narrow window. A
+// selection is always named: it may reach beyond the screen.
+func (t *queryTab) runs() (what, short string) {
+	what, short = "run statement at cursor", "run statement"
+	if !t.ed.HasSelection() {
+		return what, short
+	}
+	now := selKey{ed: t.ed, rev: t.ed.rev, cur: t.ed.cur, lexer: t.lexer(), vmode: t.ed.vim.vmode}
+	if from := cmp.Or(t.ed.blk, t.ed.anchor); from != nil {
+		now.from, now.block = *from, t.ed.blk != nil
+	}
+	if now != t.selKey { // counted once per selection: the bar is drawn with every frame
+		t.selKey, t.selCount = now, -1
+		if sel := t.ed.Selection(); strings.TrimSpace(sel) != "" {
+			t.selCount = len(db.Split(now.lexer, sel))
+		}
+	}
+	if t.selCount < 0 { // only blanks: not taken for a selection
+		return what, short
+	}
+	return "run selection (" + plural(t.selCount, "statement") + ")", "run selection"
+}
+
 func (t *queryTab) runAll() tea.Cmd {
 	return t.run(db.Split(t.lexer(), t.ed.Text()))
 }
 
 func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 	if len(stmts) == 0 {
-		return t.ws.a.say("nothing to run")
+		return t.own(func() tea.Cmd { return t.ws.a.say("nothing to run") })
 	}
 	if t.running {
-		return t.ws.a.say("a query is already running; cancel it first")
+		return t.own(func() tea.Cmd { return t.ws.a.say("a query is already running; cancel it first") })
 	}
 	if t.ws.a.d.Cfg.Editor.QueryParams {
 		if names := t.paramNames(stmts); len(names) > 0 {
@@ -496,7 +533,9 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 	var lost []*resultView // edited results that the user agreed to lose
 	go_ := func() tea.Cmd {
 		return t.leaves(stmts, func() tea.Cmd {
-			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
+			return t.own(func() tea.Cmd { // it may refuse them
+				return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
+			})
 		})
 	}
 	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
@@ -535,6 +574,9 @@ func (t *queryTab) startOver(stmts []db.Stmt, lost []*resultView) tea.Cmd {
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
+	}
+	if t.said > 0 && t.said == t.ws.a.toastSeq {
+		t.ws.a.toast = ""
 	}
 	for _, r := range lost {
 		r.grid.DiscardPending()
@@ -682,10 +724,25 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.running = false
 	t.override, t.replace, t.more, t.grow = 0, -1, false, false
 	t.status = "cancelled"
-	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
+	return tea.Batch(t.closeSlowPrompt(), t.own(func() tea.Cmd { return t.ws.a.say("query cancelled") }))
 }
 
 func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
+	return t.own(func() tea.Cmd { return t.handleMsg(msg) })
+}
+
+// own notes that the message on the status line, if do leaves one, is about what this tab ran: the next run takes it away
+// (startOver), or the error of a statement would stand beside the success of the corrected one.
+func (t *queryTab) own(do func() tea.Cmd) tea.Cmd {
+	seq := t.ws.a.toastSeq
+	cmd := do()
+	if t.ws.a.toastSeq != seq {
+		t.said = t.ws.a.toastSeq
+	}
+	return cmd
+}
+
+func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 	switch m := msg.(type) {
 	case queryTimeoutMsg:
 		if m.batch != t.batch || !t.running {
@@ -892,7 +949,7 @@ func (t *queryTab) Input(msg tea.Msg) tea.Cmd {
 		case "ctrl+v":
 			return t.ws.a.readClip()
 		case "esc":
-			t.ed.anchor, t.ed.blk = nil, nil
+			t.ed.dropSel()
 			t.ed.vimEsc()
 			return nil
 		}
@@ -912,7 +969,7 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave(), t.ws.keepTabs())
 }
 
 // autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.
@@ -1379,10 +1436,14 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	if t.limit > 0 {
 		limit = fmt.Sprintf("limit %d", t.limit)
 	}
-	left := th.chips(key("run_current"), "run", key("run_all"), "run all", key("set_limit"), limit)
-	if t.ws.a.d.Cfg.Editor.RunDefault == "all" { // [editor] run_default: the first chip is what the run button does
-		left = th.chips(key("run_all"), "run", key("run_current"), "run current", key("set_limit"), limit)
+	bar := func(what string, more ...string) string { // what: what run_current would run now
+		if t.ws.a.d.Cfg.Editor.RunDefault == "all" { // [editor] run_default: the first chip is what the run button does
+			return th.chips(append([]string{key("run_all"), "run all", key("run_current"), what}, more...)...)
+		}
+		return th.chips(append([]string{key("run_current"), what, key("run_all"), "run all"}, more...)...)
 	}
+	what, short := t.runs()
+	left := bar(what, key("set_limit"), limit)
 	status := ""
 	switch {
 	case t.running:
@@ -1416,6 +1477,16 @@ func (t *queryTab) runBar(th Theme, W int) string {
 		status = " " + status
 	}
 	gap := W - width(left) - width(status) - 2
+	less := []string{bar(short, key("set_limit"), limit), bar(short)} // for a narrow window
+	if short == "run selection" {                                     // how many statements it has says more than the limit
+		less[0] = bar(what)
+	}
+	for _, less := range less {
+		if gap < 1 {
+			left = less
+			gap = W - width(left) - width(status) - 2
+		}
+	}
 	if gap < 1 {
 		return fit(left, W)
 	}

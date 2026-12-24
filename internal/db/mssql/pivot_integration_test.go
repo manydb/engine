@@ -29,6 +29,9 @@ func TestIntegrationPivotKeepsMask(t *testing.T) {
 		"WITH q AS (SELECT id, email FROM u) SELECT v FROM q UNPIVOT (v FOR n IN ([email])) p":                 false,
 		"SELECT 1 AS one; SELECT * FROM (SELECT id, email FROM u) t PIVOT (MAX(email) FOR id IN ([1], [2])) p": false,
 		"SELECT * FROM (SELECT id, name FROM u) t PIVOT (MAX(name) FOR id IN ([1], [2])) p":                    true,
+		"WITH q(a, n, b) AS (SELECT * FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p":               false, // #962
+		"SELECT * FROM (SELECT * FROM u) t(a, n, b) PIVOT (MAX(b) FOR a IN ([1])) p":                           false,
+		"SELECT * FROM (SELECT id, name FROM u) t(a, n) PIVOT (MAX(n) FOR a IN ([1])) p":                       true,
 		"SELECT * FROM (SELECT * FROM u) t PIVOT (MAX(name) FOR id IN ([1], [2])) p":                           true, // keeps email as a column, masked by its name
 		"SELECT v FROM (SELECT name FROM u) t UNPIVOT (v FOR n IN (name)) p":                                   true,
 	} {

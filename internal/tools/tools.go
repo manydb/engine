@@ -79,6 +79,16 @@ func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (
 	return keep, drops, err
 }
 
+// needs are the tables that a definition of ClickHouse names: a dictionary's source, the dictionary of a default.
+func needs(t db.TableDef) (out []string) {
+	if t.Spec != nil {
+		for _, n := range t.Spec.Needs {
+			out = append(out, t.Schema+"\x00"+n)
+		}
+	}
+	return out
+}
+
 // depOrder sorts tables so that each comes after the tables it references (within the set). Tables
 // that do not depend on each other, and members of a cycle, stay in name order.
 func depOrder(ts []db.TableDef) []db.TableDef {
@@ -92,6 +102,11 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	for i, t := range sorted {
 		for _, p := range parentKeys(t) {
 			if j, ok := byKey[p]; ok {
+				deps[i] = append(deps[i], j)
+			}
+		}
+		for _, n := range needs(t) {
+			if j, ok := byKey[n]; ok && j != i {
 				deps[i] = append(deps[i], j)
 			}
 		}

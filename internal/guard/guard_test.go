@@ -701,6 +701,23 @@ func TestMaskInABatch(t *testing.T) {
 	}
 }
 
+// #962: PIVOT makes columns of a value that a CTE or a subquery gave a new name.
+func TestMaskPivotOfNewNames(t *testing.T) {
+	for stmt, shown := range map[string]bool{
+		"WITH q(a, b) AS (SELECT * FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p":        false,
+		"SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (MAX(b) FOR a IN ([1])) p":                    false,
+		"SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (COUNT(a) FOR b IN ([1])) p":                  false,
+		"SELECT * FROM (SELECT id, name FROM u) t(a, b) PIVOT (MAX(b) FOR a IN ([1])) p":             true,
+		"WITH q(a, b) AS (SELECT id, name FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p": true,
+	} {
+		st := &stub{caps: db.Capabilities{Dialect: "mssql", Editor: "sql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "1"}}, Rows: [][]any{{"ann@x.io"}}}}
+		r, err := wrap(t, st, []string{"email"}).Exec(ctx, stmt, 0)
+		if err != nil || (r.Rows[0][0] != Masked) != shown {
+			t.Errorf("%s: %v %v, want shown %v", stmt, r, err, shown)
+		}
+	}
+}
+
 // #627: a statement in parentheses with something behind it ended the program.
 func TestMaskParenthesesAndDepth(t *testing.T) {
 	st := &stub{caps: db.Capabilities{Dialect: "postgres"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id"}, {Name: "e"}}, Rows: [][]any{{1, "a@b.c"}}}}
