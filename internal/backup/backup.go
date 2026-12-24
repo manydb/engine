@@ -5,10 +5,12 @@ package backup
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -378,11 +380,13 @@ func attach(cmd *exec.Cmd, j *job) *exec.Cmd {
 }
 
 // dump makes cmd write File+".part" (itself, or via stdout through gzip) and renames it on success.
-func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
+// filter, when set, changes what it writes to stdout.
+func dump(cmd *exec.Cmd, file string, viaStdout, gz bool, filter func(io.Reader) io.Reader) *exec.Cmd {
 	part := file + ".part"
 	return attach(cmd, &job{show: "> " + file, prep: func(c *exec.Cmd) (func(error) error, error) {
 		var f *os.File
 		var zw *gzip.Writer
+		filtered := func() error { return nil } // waits for the filter
 		if viaStdout {
 			var err error
 			if f, err = os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err != nil {
@@ -392,6 +396,17 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 			if gz {
 				zw = gzip.NewWriter(f)
 				c.Stdout = zw
+			}
+			if filter != nil {
+				pr, pw := io.Pipe()
+				to, end := c.Stdout, make(chan error, 1)
+				go func() {
+					_, err := io.Copy(to, filter(pr))
+					pr.CloseWithError(err) // a full disk stops the tool
+					end <- err
+				}()
+				c.Stdout = pw
+				filtered = func() error { pw.Close(); return <-end }
 			}
 		} else {
 			// The tool writes the .part itself (pg_dump -f, mongodump --archive, redis-cli --rdb) and would create
@@ -403,6 +418,9 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 			pf.Close()
 		}
 		return func(err error) error {
+			if e := filtered(); e != nil { // says more than the tool that could not write
+				err = e
+			}
 			if zw != nil {
 				if e := zw.Close(); err == nil {
 					err = e
@@ -427,8 +445,8 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 	}})
 }
 
-// load feeds cmd's stdin from file, gunzipped when gz.
-func load(cmd *exec.Cmd, file string, gz bool) *exec.Cmd {
+// load feeds cmd's stdin from file, gunzipped when gz and through filter when it is set.
+func load(cmd *exec.Cmd, file string, gz bool, filter func(io.Reader) io.Reader) *exec.Cmd {
 	return attach(cmd, &job{show: "< " + file, prep: func(c *exec.Cmd) (func(error) error, error) {
 		f, err := os.Open(file)
 		if err != nil {
@@ -443,8 +461,72 @@ func load(cmd *exec.Cmd, file string, gz bool) *exec.Cmd {
 			}
 			c.Stdin = zr
 		}
+		if filter != nil {
+			c.Stdin = filter(c.Stdin)
+		}
 		return func(err error) error { f.Close(); return err }, nil
 	}})
+}
+
+var (
+	mysqlDumpRe = regexp.MustCompile(`(?m)^-- (?:MySQL|MariaDB) dump `)
+	alterOwnRe  = regexp.MustCompile("^ALTER DATABASE (?:`(?:[^`]|``)+`|\\w+) (CHARACTER SET \\w+ COLLATE \\w+ )(\\S+)$")
+)
+
+// ownDatabase leaves the name out of the ALTER DATABASE statements that mysqldump and mariadb-dump write, with the name of
+// the dumped database, around a trigger, a routine or an event made under another collation. Without a name they are about
+// the database that is open, so the file can go into any other one and touches no second one.
+// It goes by lines, which is sure in the output of these programs only: they write a line end in a value as \n, and the text of
+// a routine between two DELIMITER lines, with a delimiter of its own.
+func ownDatabase(r io.Reader) io.Reader {
+	return &ownReader{r: bufio.NewReaderSize(r, 64<<10), delim: ";", start: true}
+}
+
+// ownFile is ownDatabase for a file to restore: backups made before it was used, and those of the programs themselves.
+func ownFile(r io.Reader) io.Reader {
+	b := bufio.NewReaderSize(r, 64<<10)
+	if head, _ := b.Peek(1 << 10); !mysqlDumpRe.Match(head) {
+		return b
+	}
+	return ownDatabase(b)
+}
+
+type ownReader struct {
+	r     *bufio.Reader
+	delim string
+	start bool   // the next part is the start of a line
+	rest  []byte // read and not given out yet
+	err   error
+}
+
+func (o *ownReader) Read(p []byte) (int, error) {
+	for len(o.rest) == 0 {
+		if o.err != nil {
+			return 0, o.err
+		}
+		var part []byte
+		part, o.err = o.r.ReadSlice('\n')
+		if errors.Is(o.err, bufio.ErrBufferFull) { // a long line: no statement of ours
+			o.err = nil
+		}
+		if o.start && len(part) > 0 && (part[0] == 'A' || part[0] == 'D') {
+			part = o.line(part)
+		}
+		o.rest, o.start = part, len(part) > 0 && part[len(part)-1] == '\n'
+	}
+	n := copy(p, o.rest)
+	o.rest = o.rest[n:]
+	return n, nil
+}
+
+func (o *ownReader) line(l []byte) []byte {
+	text := strings.TrimRight(string(l[:min(len(l), 1<<10)]), "\r\n")
+	if d, ok := strings.CutPrefix(text, "DELIMITER "); ok {
+		o.delim = strings.TrimSpace(d)
+	} else if m := alterOwnRe.FindStringSubmatch(text); m != nil && m[2] == o.delim {
+		return []byte("ALTER DATABASE " + m[1] + m[2] + string(l[len(text):]))
+	}
+	return l
 }
 
 // redirects are the variables with which a tool finds a server, a user or a database by itself. They are kept from it: what
@@ -476,6 +558,125 @@ var sslModes = map[string]string{"disable": "DISABLED", "prefer": "PREFERRED", "
 // that the server has it.
 var mariaSSL = map[string]string{"disable": "--skip-ssl", "prefer": "--skip-ssl-verify-server-cert", "require": "--ssl --skip-ssl-verify-server-cert",
 	"verify-ca": "--ssl --ssl-verify-server-cert", "verify-full": "--ssl --ssl-verify-server-cert", "verify-identity": "--ssl --ssl-verify-server-cert"}
+
+// addFile writes text to a temporary file and hands its name to the tool, after flag.
+type addFile func(flag, pattern string, text []byte) error
+
+// withFiles is inner for a tool that reads files made for this run only: files adds them, and they are gone when it ended.
+func withFiles(inner *job, files func(addFile) error) *job {
+	j := *inner
+	j.prep = func(cm *exec.Cmd) (func(error) error, error) {
+		fin := func(err error) error { return err }
+		if inner.prep != nil {
+			var err error
+			if fin, err = inner.prep(cm); err != nil {
+				return nil, err
+			}
+		}
+		var temp []string
+		done := func(err error) error {
+			for _, f := range temp {
+				os.Remove(f)
+			}
+			return fin(err)
+		}
+		if err := files(func(flag, pattern string, text []byte) error {
+			f, err := os.CreateTemp("", pattern) // CreateTemp is 0600
+			if err != nil {
+				return err
+			}
+			temp = append(temp, f.Name())
+			_, err = f.Write(text)
+			if e := f.Close(); err == nil {
+				err = e
+			}
+			cm.Args = append(cm.Args, flag+f.Name())
+			return err
+		}); err != nil {
+			return nil, done(err)
+		}
+		return done, nil
+	}
+	return &j
+}
+
+// secure: ssl_mode asks for TLS, on an engine where prefer means none. The session of ClickHouse and Redis reads it so.
+func secure(c config.Connection) (bool, error) {
+	switch c.SSLMode {
+	case "", "disable", "prefer":
+		return false, nil
+	case "require", "verify-ca", "verify-full", "verify-identity":
+	default:
+		return false, fmt.Errorf("unsupported ssl_mode %q", c.SSLMode)
+	}
+	if (c.SSLCert == "") != (c.SSLKey == "") {
+		return false, errors.New("ssl_cert and ssl_key must be set together")
+	}
+	return true, nil
+}
+
+// redisTLS are the arguments with which redis-cli connects as the session does.
+func redisTLS(c config.Connection, t Tool) ([]string, error) {
+	on, err := secure(c)
+	if err != nil || !on {
+		return nil, err
+	}
+	args := []string{"--tls"}
+	if c.Host != "" && net.ParseIP(c.Host) == nil {
+		args = append(args, "--sni", c.Host)
+	}
+	switch c.SSLMode {
+	case "require":
+		args = append(args, "--insecure")
+	default: // an old redis-cli never checks the name in the certificate, a new one does unless it is told not to
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, t.Path, "--help")
+		cmd.WaitDelay = time.Second
+		help, _ := cmd.CombinedOutput()
+		named := bytes.Contains(help, []byte("--no-verify-hostname"))
+		if c.SSLMode == "verify-ca" && named {
+			args = append(args, "--no-verify-hostname")
+		} else if c.SSLMode != "verify-ca" && !named {
+			return nil, fmt.Errorf("this redis-cli does not check the name in the server's certificate, as ssl_mode %s asks for: use a newer one, or verify-ca, which checks everything else", c.SSLMode)
+		}
+	}
+	for _, f := range [][2]string{{"--cacert", c.SSLCA}, {"--cert", c.SSLCert}, {"--key", c.SSLKey}} {
+		if f[1] != "" {
+			args = append(args, f[0], f[1])
+		}
+	}
+	return args, nil
+}
+
+// clickhouseTLS is a configuration with which clickhouse-client checks the server as the session does. Only a file can name
+// the CA and the client certificate.
+func clickhouseTLS(c config.Connection) []byte {
+	var b bytes.Buffer
+	tag := func(name, value string) {
+		b.WriteString("<" + name + ">")
+		xml.EscapeText(&b, []byte(value))
+		b.WriteString("</" + name + ">")
+	}
+	b.WriteString("<config><openSSL><client>")
+	mode, handler := "strict", "RejectCertificateHandler"
+	if c.SSLMode == "require" {
+		mode, handler = "none", "AcceptCertificateHandler"
+	}
+	tag("verificationMode", mode)
+	tag("extendedVerification", strconv.FormatBool(c.SSLMode == "verify-full" || c.SSLMode == "verify-identity")) // the host name
+	tag("loadDefaultCAFile", strconv.FormatBool(c.SSLCA == ""))
+	for _, f := range [][2]string{{"caConfig", c.SSLCA}, {"certificateFile", c.SSLCert}, {"privateKeyFile", c.SSLKey}} {
+		if f[1] != "" {
+			tag(f[0], f[1])
+		}
+	}
+	tag("disableProtocols", "sslv2,sslv3,tlsv1,tlsv1_1")
+	b.WriteString("<invalidCertificateHandler>")
+	tag("name", handler)
+	b.WriteString("</invalidCertificateHandler></client></openSSL></config>\n")
+	return b.Bytes()
+}
 
 // mongoTLS are the arguments with which mongodump and mongorestore connect as the session does: without TLS unless ssl_mode
 // asks for it. A certificate and a key in two files are joined when the tool runs.
@@ -819,6 +1020,9 @@ func namedDatabases(ctx context.Context, file, dialect string, gz bool) ([]strin
 			return nil, err
 		}
 	}
+	if dialect == "mysql" {
+		r = ownFile(r) // as the program gets it
+	}
 	if names, err = db.NamedDatabases(ctx, r, dialect); err != nil {
 		return nil, err
 	}
@@ -903,7 +1107,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			if o.Gzip && f == "p" {
 				args = append(args, "-Z", "6") // plain-format compression needs pg_dump 16+
 			}
-			return dump(plain(o, env, tool.Path, args...), o.File, false, false), nil
+			return dump(plain(o, env, tool.Path, args...), o.File, false, false, nil), nil
 		}
 		if o.Format == "custom" {
 			conn = append(conn, "-d", "dbname='"+strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(d)+"'") // pg_restore without -d prints the script instead of restoring
@@ -912,7 +1116,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		// -X: the user's psqlrc can move to another database, or turn AUTOCOMMIT off
 		args := append(append([]string{"-X"}, conn...), "-v", "ON_ERROR_STOP=1")
 		if o.Gzip {
-			return load(plain(o, env, tool.Path, args...), o.File, true), nil
+			return load(plain(o, env, tool.Path, args...), o.File, true, nil), nil
 		}
 		return plain(o, env, tool.Path, append(args, "-f", o.File)...), nil
 	case config.MySQL, config.MariaDB:
@@ -945,10 +1149,10 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 				args = append(args, "--no-data")
 			}
 			args = append(args, "--single-transaction", "--routines", "--events", "--", d)
-			return dump(plain(o, env, tool.Path, args...), o.File, true, o.Gzip), nil
+			return dump(plain(o, env, tool.Path, args...), o.File, true, o.Gzip, ownDatabase), nil
 		}
 		// shortcut: data-only/schema-only cannot filter a restore; they are ignored here.
-		cmd := load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip)
+		cmd := load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip, ownFile)
 		jobsMu.Lock()
 		jobs[cmd].read = mysqlErrors
 		jobsMu.Unlock()
@@ -1002,62 +1206,31 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			args = append(args, "--gzip")
 		}
 		cmd := plain(o, nil, tool.Path, args...)
-		cfgJob := func(inner *job) *job { // password via a 0600 --config file, not argv
-			return &job{show: inner.show, note: inner.note, read: inner.read, prep: func(cm *exec.Cmd) (func(error) error, error) {
-				fin := func(err error) error { return err }
-				if inner.prep != nil {
-					var err error
-					if fin, err = inner.prep(cm); err != nil {
-						return nil, err
-					}
-				}
-				var temp []string
-				done := func(err error) error {
-					for _, f := range temp {
-						os.Remove(f)
-					}
-					return fin(err)
-				}
-				add := func(flag, pattern string, text []byte) error {
-					f, err := os.CreateTemp("", pattern) // CreateTemp is 0600
-					if err != nil {
-						return err
-					}
-					temp = append(temp, f.Name())
-					_, err = f.Write(text)
-					if e := f.Close(); err == nil {
-						err = e
-					}
-					cm.Args = append(cm.Args, flag+f.Name())
+		files := func(add addFile) error { // password via a 0600 --config file, not argv
+			if c.Password != "" {
+				if err := add("--config=", "manydb-mongo-*.yaml", []byte("password: "+strconv.Quote(c.Password)+"\n")); err != nil {
 					return err
 				}
-				if c.Password != "" {
-					if err := add("--config=", "manydb-mongo-*.yaml", []byte("password: "+strconv.Quote(c.Password)+"\n")); err != nil {
-						return nil, done(err)
-					}
-				}
-				if len(secure) > 0 && c.SSLCert != "" && c.SSLCert != c.SSLKey { // the tools want both in one file
-					cert, err := os.ReadFile(c.SSLCert)
-					if err != nil {
-						return nil, done(fmt.Errorf("ssl_cert: %w", err))
-					}
-					key, err := os.ReadFile(c.SSLKey)
-					if err != nil {
-						return nil, done(fmt.Errorf("ssl_key: %w", err))
-					}
-					if err := add("--sslPEMKeyFile=", "manydb-mongo-*.pem", slices.Concat(cert, []byte("\n"), key)); err != nil {
-						return nil, done(err)
-					}
-				}
-				return done, nil
-			}}
+			}
+			if len(secure) == 0 || c.SSLCert == "" || c.SSLCert == c.SSLKey {
+				return nil
+			}
+			cert, err := os.ReadFile(c.SSLCert) // the tools want both in one file
+			if err != nil {
+				return fmt.Errorf("ssl_cert: %w", err)
+			}
+			key, err := os.ReadFile(c.SSLKey)
+			if err != nil {
+				return fmt.Errorf("ssl_key: %w", err)
+			}
+			return add("--sslPEMKeyFile=", "manydb-mongo-*.pem", slices.Concat(cert, []byte("\n"), key))
 		}
 		if restore {
-			return attach(cmd, cfgJob(&job{note: note, read: mongoCounts})), nil
+			return attach(cmd, withFiles(&job{note: note, read: mongoCounts}, files)), nil
 		}
-		dump(cmd, o.File, false, false)
+		dump(cmd, o.File, false, false, nil)
 		jobsMu.Lock()
-		jobs[cmd] = cfgJob(jobs[cmd])
+		jobs[cmd] = withFiles(jobs[cmd], files)
 		jobsMu.Unlock()
 		return cmd, nil
 	case config.Redis:
@@ -1068,14 +1241,16 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if c.User != "" {
 			args = append(args, "--user", c.User)
 		}
-		if c.SSLMode != "" && c.SSLMode != "disable" {
-			args = append(args, "--tls")
+		tls, err := redisTLS(c, tool)
+		if err != nil {
+			return nil, err
 		}
+		args = append(args, tls...)
 		var env []string
 		if c.Password != "" { // an empty one is sent, too, and refused
 			env = []string{"REDISCLI_AUTH=" + c.Password}
 		}
-		return dump(plain(o, env, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false), nil
+		return dump(plain(o, env, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false, nil), nil
 	case config.ClickHouse:
 		// shortcut: server-side BACKUP/RESTORE to a disk named "backups" in the server config; File is the
 		// name on that disk, not a local path. Upgrade to a client-side dump if servers lack the disk.
@@ -1085,7 +1260,18 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		}
 		q := fmt.Sprintf("%s DATABASE %s %s Disk('backups', %s)", verb, db.ClickHouse.Quote(d), prep, db.ClickHouse.Literal(o.File))
 		args := []string{"--host", o.host(), "--port", o.port(), "--query", q, "--user", cmp.Or(c.User, "default")}
-		return plain(o, []string{"CLICKHOUSE_PASSWORD=" + c.Password}, tool.Path, args...), nil
+		tls, err := secure(c)
+		if err != nil {
+			return nil, err
+		}
+		if tls {
+			args = append(args, "--secure")
+		}
+		cmd := plain(o, []string{"CLICKHOUSE_PASSWORD=" + c.Password}, tool.Path, args...)
+		if tls {
+			attach(cmd, withFiles(&job{}, func(add addFile) error { return add("--config-file=", "manydb-clickhouse-*.xml", clickhouseTLS(c)) }))
+		}
+		return cmd, nil
 	}
 	return nil, fmt.Errorf("backup is not supported for %s", c.Driver)
 }

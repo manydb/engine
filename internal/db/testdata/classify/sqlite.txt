@@ -1,0 +1,150 @@
+== reads
+SELECT 1
+SELECT * FROM customers
+SELECT "id", [name], `email` FROM customers
+SELECT id AS [delete], name AS "insert into" FROM customers
+SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer_id = c.id
+SELECT c.name, count(*) FILTER (WHERE o.status = 'paid') FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY 1
+SELECT * FROM customers FULL OUTER JOIN orders USING (id)
+SELECT * FROM customers NATURAL JOIN orders
+SELECT * FROM customers INDEXED BY sqlite_autoindex_customers_1 WHERE email = 'x'
+SELECT * FROM customers NOT INDEXED
+SELECT name, rank() OVER (ORDER BY balance DESC) FROM customers
+SELECT name, sum(balance) OVER w FROM customers WINDOW w AS (PARTITION BY id % 2 ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a
+WITH a AS MATERIALIZED (SELECT 1 AS x) SELECT x AS y FROM a
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t LIMIT 10) SELECT sum(n) FROM t
+WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT sum(n) FROM t
+WITH a AS (SELECT 'abc' AS x) SELECT replace(x, 'a', 'b') AS y FROM a
+WITH a AS (SELECT 'abc' AS x) SELECT replace  (x, 'a', 'b') AS y FROM a
+WITH a AS (SELECT 'DROP TABLE x' AS x) SELECT x AS y FROM a -- DELETE
+WITH a AS (SELECT id AS "update" FROM orders) SELECT "update" FROM a
+WITH a AS (SELECT 1 AS "grant") SELECT "grant" AS c FROM a
+WITH a(x) AS (VALUES (1),(2)) SELECT x FROM a
+VALUES (1, 'a'), (2, 'b')
+SELECT 1 UNION SELECT 2 UNION ALL SELECT 3
+SELECT id FROM customers INTERSECT SELECT customer_id FROM orders
+SELECT id FROM customers EXCEPT SELECT customer_id FROM orders
+SELECT * FROM (SELECT 1 AS a) t
+SELECT * FROM (VALUES (1, 2))
+SELECT meta->'$.vip', meta->>'$.vip', meta->>'vip' FROM customers
+SELECT json_extract(meta, '$.vip'), json_type(meta) FROM customers
+SELECT json_set('{"a":1}', '$.a', 2), json_replace('{"a":1}', '$.a', 2), json_insert('{}', '$.b', 1), json_remove('{"a":1}', '$.a')
+SELECT key, value FROM customers, json_each(meta)
+SELECT * FROM json_tree('{"a":[1,2]}')
+SELECT json_group_array(id), json_group_object(id, name) FROM customers
+SELECT group_concat(name, '; '), total(balance), avg(balance) FROM customers
+SELECT string_agg(name, ',') FROM customers
+SELECT 'it''s', 'C:\', "x"
+SELECT 'multi⏎line ; text' AS t
+SELECT x'1F', 0x1F, 1e3, .5
+SELECT 1 -- a comment
+-- a comment⏎SELECT 1
+/* a comment */ SELECT 1
+SELECT /* DROP TABLE x; */ 1
+SELECT 1 /* unclosed
+SELECT 1 -- ; DELETE FROM x
+SELECT 1 AS a -- it's fine⏎, 2 AS b
+SELECT 1;
+SELECT 1; SELECT 2
+SELECT 1; -- the end
+SELECT cast('1' AS integer), typeof(1), 1 || 'a', 5 % 2, 5 & 3, 5 | 3, ~1, 1 << 2, 1 == 1, 1 <> 2, NOT 1
+SELECT 1 IS 1, 1 IS NOT 2, NULL ISNULL, 1 NOTNULL, 1 IS DISTINCT FROM 2
+SELECT date('now'), datetime('now', '-1 day'), strftime('%Y-%m', 'now'), julianday('now'), unixepoch()
+SELECT CASE WHEN total > 50 THEN 'big' ELSE 'small' END, iif(total > 5, 1, 0), coalesce(status, '-'), ifnull(status, '-') FROM orders
+SELECT * FROM customers WHERE name LIKE '10\%' ESCAPE '\'
+SELECT * FROM customers WHERE name GLOB 'A*' OR name NOT LIKE '%z'
+SELECT substr('abc', 2), instr('abc', 'b'), upper('a'), trim(' a '), printf('%05d', 1), format('%s', 'a'), quote('x'), hex('a')
+SELECT abs(-1), round(1.5, 1), max(1, 2), min(1, 2), random(), randomblob(4), zeroblob(4)
+SELECT exists (SELECT 1 FROM orders)
+SELECT * FROM orders WHERE (customer_id, total) IN (SELECT customer_id, max(total) FROM orders GROUP BY 1)
+SELECT rowid, _rowid_, oid, * FROM orders
+SELECT last_insert_rowid(), changes(), total_changes(), sqlite_version(), sqlite_source_id()
+SELECT name, sql FROM sqlite_master WHERE type = 'table'
+SELECT name, sql FROM sqlite_schema WHERE sql LIKE 'CREATE TABLE%'
+SELECT * FROM pragma_table_info('orders')
+SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p
+SELECT * FROM pragma_index_list('orders')
+PRAGMA table_info(orders)
+PRAGMA table_info('orders')
+PRAGMA table_info("orders")
+PRAGMA main.table_info(orders)
+PRAGMA table_xinfo(orders)
+PRAGMA index_list(orders)
+PRAGMA index_info(orders_status_idx)
+PRAGMA foreign_key_list(orders)
+PRAGMA foreign_key_check
+PRAGMA foreign_key_check(orders)
+PRAGMA integrity_check
+PRAGMA integrity_check(1)
+PRAGMA quick_check
+PRAGMA database_list
+PRAGMA user_version
+PRAGMA journal_mode
+PRAGMA foreign_keys
+PRAGMA page_count; PRAGMA page_size
+PRAGMA compile_options
+PRAGMA table_list
+PRAGMA encoding;
+PRAGMA busy_timeout
+EXPLAIN SELECT * FROM orders
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 1
+EXPLAIN QUERY PLAN WITH a AS (SELECT 1 AS x) SELECT x FROM a
+EXPLAIN QUERY PLAN DELETE FROM orders
+SELECT id AS updated, status AS do FROM orders
+SELECT id AS into_x, total AS copy FROM orders
+SELECT 1 AS "é", 'ñ', '日本語'
+SELECT id AS größe FROM orders
+SELECT count(*) FROM orders HAVING count(*) > 0
+SELECT id FROM orders ORDER BY id DESC NULLS LAST LIMIT 5 OFFSET 1
+SELECT id FROM orders LIMIT 1, 5
+SELECT name COLLATE NOCASE FROM customers ORDER BY name COLLATE NOCASE
+SELECT :a, @b, $c, ?1, ?
+SELECT total FROM orders WHERE total BETWEEN 1 AND 100 AND status IN ('paid', 'new')
+SELECT load_extension FROM (SELECT 1 AS load_extension)
+SELECT * FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id)
+SELECT * FROM generate_series(1, 5)
+SELECT nth_value(total, 2) OVER (ORDER BY id), ntile(2) OVER (ORDER BY id), first_value(total) OVER (ORDER BY id) FROM orders
+SELECT percent_rank() OVER (ORDER BY id), cume_dist() OVER (ORDER BY id) FROM orders
+SELECT 1 WHERE 'a' = 'a' AND 1 IN ()
+
+== writes
+INSERT INTO t VALUES (1)
+INSERT OR REPLACE INTO t VALUES (1)
+REPLACE INTO t VALUES (1)
+UPDATE t SET a = 1
+UPDATE OR IGNORE t SET a = 1
+DELETE FROM t
+DROP TABLE t
+CREATE TABLE x AS SELECT 1
+ALTER TABLE t RENAME TO x
+VACUUM
+REINDEX
+ANALYZE
+ATTACH 'x' AS y
+DETACH y
+BEGIN
+SELECT 1; DELETE FROM t
+SELECT [a]]; DELETE FROM t -- ]
+WITH a AS (SELECT 1) DELETE FROM t
+WITH a AS (SELECT 1 AS x) UPDATE t SET a = (SELECT x FROM a)
+WITH a AS (SELECT 1 AS x) UPDATE OR IGNORE t SET a = 1
+WITH a AS (SELECT 1 AS x) UPDATE OR REPLACE t SET a = 1
+WITH a AS (SELECT 1 AS x) INSERT INTO t SELECT x FROM a
+WITH a AS (SELECT 1 AS x) INSERT OR REPLACE INTO t SELECT x FROM a
+WITH a AS (SELECT 1 AS x) REPLACE INTO t SELECT x FROM a
+WITH a AS (SELECT 1 AS x) DELETE FROM t RETURNING *
+WITH RECURSIVE a(x) AS MATERIALIZED (SELECT 1) REPLACE INTO t SELECT x FROM a
+PRAGMA user_version = 4
+PRAGMA user_version(4)
+PRAGMA foreign_keys(0)
+PRAGMA journal_mode = WAL
+PRAGMA wal_checkpoint
+PRAGMA wal_checkpoint(TRUNCATE)
+PRAGMA optimize
+PRAGMA incremental_vacuum
+PRAGMA shrink_memory
+PRAGMA writable_schema = 1
+PRAGMA table_info(t); DELETE FROM t
+PRAGMA unheard_of
+SELECT 1 -- ␍; DROP TABLE t

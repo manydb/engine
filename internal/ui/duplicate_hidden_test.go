@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -82,5 +83,53 @@ func TestDuplicateKeepsHiddenFields(t *testing.T) { // of documents: a field tha
 	tt.duplicateWhole(wholeRowsMsg{seq: tt.seq - 1, rows: tt.grid.Rows[:1], res: res}) // the table was loaded again
 	if len(tt.grid.Changes(tt.ref)) != 1 {
 		t.Error("an answer for rows that are gone made a copy")
+	}
+}
+
+// #766: the same for a query result, whose statement did not select every column.
+func TestDuplicateInAResultKeepsTheOtherColumns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.typeText("select id, name from customers")
+	h.run("run_current")
+	q := h.queryTab()
+	q.focusResults = true
+	g := q.curResult().grid
+	h.press("right", "e") // an edit that is still to be sent
+	h.typeText("ie")
+	h.press("enter", "shift+down")
+	h.prefix("D")
+	h.want("duplicated 2 row(s), with the unselected email")
+	inserts := func() (out [][]db.KeyVal) {
+		for _, c := range g.Changes(*q.curResult().ref) {
+			if c.Kind == db.Insert {
+				out = append(out, c.Set)
+			}
+		}
+		return out
+	}
+	want := [][]db.KeyVal{{{Col: "id", Val: int64(1)}, {Col: "name", Val: "Annie"}, {Col: "email", Val: "ann@x.io"}}, {{Col: "id", Val: int64(2)}, {Col: "name", Val: "Bob"}, {Col: "email", Val: nil}}}
+	if got := inserts(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v", got)
+	}
+	h.prefix("z")
+	if len(inserts()) != 0 {
+		t.Errorf("undo leaves %+v", inserts())
+	}
+
+	h.fake.mu.Lock()
+	h.fake.rows[0][1] = "Eve" // someone else changes the row
+	h.fake.mu.Unlock()
+	h.press("g", "shift+down")
+	h.prefix("D")
+	h.want("not duplicated: row 1 is not the same on the server any more")
+	h.fake.mu.Lock()
+	h.fake.down = errors.New("connection reset")
+	h.fake.mu.Unlock()
+	h.prefix("D")
+	h.want("not duplicated: the columns that are not in the result could not be read")
+	if len(inserts()) != 0 {
+		t.Errorf("%+v", inserts())
 	}
 }

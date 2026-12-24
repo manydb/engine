@@ -3,18 +3,23 @@ package web
 import (
 	"manydb/internal/db"
 	"net/http"
+	"strings"
 )
 
-func foldKey(r *http.Request) (string, error) {
+// foldKey: the connection's name, a slash and the tab
+func (s *Server) foldKey(r *http.Request) (string, error) {
 	k := r.URL.Query().Get("key")
 	if k == "" {
 		return "", bad("key is required")
+	}
+	if i := strings.LastIndexByte(k, '/'); i > 0 {
+		k = s.connName(r, k[:i]) + k[i:]
 	}
 	return k, nil
 }
 
 func (s *Server) getFolds(r *http.Request) (any, error) {
-	k, err := foldKey(r)
+	k, err := s.foldKey(r)
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +31,7 @@ func (s *Server) getFolds(r *http.Request) (any, error) {
 }
 
 func (s *Server) putFolds(r *http.Request) (any, error) {
-	k, err := foldKey(r)
+	k, err := s.foldKey(r)
 	if err != nil {
 		return nil, err
 	}

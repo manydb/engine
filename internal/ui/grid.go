@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"slices"
@@ -171,11 +172,48 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 // ToTop moves the cursor and scroll to the first row (a new query, not a reload).
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
+// maxAutoWidth is how wide a column gets by itself.
+const maxAutoWidth = 40
+
+// headWidth is the room the header of c takes: its name, the ⚷ of a key and the sort mark, or the place for one.
+func headWidth(c gridCol, mark string) int {
+	w := width(oneLine(c.Name)) + max(2, 1+width(mark))
+	if c.PK {
+		w++
+	}
+	return min(w, maxAutoWidth)
+}
+
+// sortMark is the arrow in the header of a sorted column, with its place when several are sorted: ▲1 ▼2.
+func (g *Grid) sortMark(name string) string {
+	arrow := map[bool]string{false: "▲", true: "▼"}
+	if len(g.Sorts) > 1 {
+		for k, s := range g.Sorts {
+			if s.Column == name {
+				return arrow[s.Desc] + strconv.Itoa(k+1)
+			}
+		}
+	}
+	if g.SortCol == name {
+		return arrow[g.SortDesc]
+	}
+	return ""
+}
+
+// fitHeaders widens the columns whose header needs more room since the rows were set: the key or the sort was not known then.
+func (g *Grid) fitHeaders() {
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, headWidth(*c, g.sortMark(c.Name)))
+		}
+	}
+}
+
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(width(oneLine(c.Name))+2, 40)
+	w := headWidth(c, "")
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
-			w = max(w, min(width(cellText(rows[r][i])), 40))
+			w = max(w, min(width(cellText(rows[r][i])), maxAutoWidth))
 		}
 	}
 	return max(w, 4)
@@ -236,6 +274,11 @@ func (g *Grid) scroll() {
 	if g.row >= g.top+b {
 		g.top = g.row - b + 1
 	}
+	g.scrollCol()
+}
+
+// scrollCol brings the cursor column into view.
+func (g *Grid) scrollCol() {
 	if g.col < g.left {
 		g.left = g.col
 	}
@@ -244,11 +287,44 @@ func (g *Grid) scroll() {
 	}
 }
 
+// grow widens the columns for the pending values of rows, as a page with longer values does; a width the user chose stays.
+func (g *Grid) grow(rows ...*gridRow) {
+	for _, r := range rows {
+		for i := range r.Dirty {
+			g.growTo(i, r.Cur[i])
+		}
+		if r.State == rowNew { // the DEFAULTs are not marked, and are to be read too
+			for i, v := range r.Cur {
+				g.growTo(i, v)
+			}
+		}
+	}
+}
+
+func (g *Grid) growTo(i int, v any) {
+	if c := &g.Cols[i]; !c.Sized && c.Width < maxAutoWidth {
+		c.Width = max(c.Width, min(width(cellText(v)), maxAutoWidth))
+	}
+}
+
+// colW is the width column i is drawn with. The one under the cell editor has room for what is typed.
+func (g *Grid) colW(i int) int {
+	w := g.Cols[i].Width
+	if g.edit == nil || i != g.col {
+		return w
+	}
+	text := g.edit.r
+	if len(text) > maxAutoWidth {
+		text = text[:maxAutoWidth]
+	}
+	return max(w, 16, min(width(string(drawn(text)))+2, maxAutoWidth)) // 2: lineEdit.View keeps a cell free beside the cursor
+}
+
 // colFits reports whether column c is fully visible when scrolled to g.left.
 func (g *Grid) colFits(c int) bool {
 	used := g.gutterW()
 	for i := g.left; i < len(g.Cols); i++ {
-		used += g.Cols[i].Width + 1
+		used += g.colW(i) + 1
 		if i == c {
 			return used <= g.W
 		}
@@ -363,6 +439,7 @@ func (g *Grid) SetCell(v any) bool {
 	} else {
 		delete(r.Dirty, g.col)
 	}
+	g.grow(r)
 	return true
 }
 
@@ -397,6 +474,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 		} else {
 			delete(r.Dirty, g.col)
 		}
+		g.grow(r)
 	}
 	return len(hits)
 }
@@ -480,6 +558,7 @@ func (g *Grid) AddRow() bool {
 		at = 0
 	}
 	g.Rows = append(g.Rows[:at], append([]*gridRow{{Cur: cur, Dirty: dirty, State: rowNew}}, g.Rows[at:]...)...)
+	g.grow(g.Rows[at])
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -545,9 +624,58 @@ func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
 	}
 	at := idx[len(idx)-1] + 1
 	g.Rows = append(g.Rows[:at], append(dup, g.Rows[at:]...)...)
+	g.grow(dup...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
+}
+
+// toCopy finds the rows again that a copy was asked for, after a read of what the grid does not show of them: their places, and
+// of the loaded ones among them the places and the values they were loaded with, in the order of the columns shown.
+func (g *Grid) toCopy(rows []*gridRow) (shown []string, loaded []int, orig [][]any, idx []int, err error) {
+	for _, c := range g.Cols {
+		shown = append(shown, c.Name)
+	}
+	for _, r := range rows {
+		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
+		if i < 0 {
+			return nil, nil, nil, nil, errors.New("not duplicated: the rows were changed in the meantime")
+		}
+		if idx = append(idx, i); r.Orig != nil {
+			loaded, orig = append(loaded, i), append(orig, r.Orig)
+		}
+	}
+	return shown, loaded, orig, idx, nil
+}
+
+// duplicateFrom copies the rows idx; full.Rows[at[k]] is the whole of the row loaded[k]. names are the columns the copies got
+// that the grid does not show.
+func (g *Grid) duplicateFrom(idx, loaded []int, full *db.Result, at []int, filled map[string]bool) (names []string, ok bool) {
+	shown, whole := map[string]bool{}, map[int]wholeRow{}
+	for _, c := range g.Cols {
+		shown[c.Name] = true
+	}
+	for k, at := range at {
+		var w wholeRow
+		var has map[string]json.RawMessage
+		if at < len(full.Docs) {
+			w.doc = full.Docs[at]
+			if json.Unmarshal([]byte(w.doc), &has) != nil {
+				has = nil
+			}
+		}
+		for c, col := range full.Columns {
+			if _, held := has[col.Name]; shown[col.Name] || filled[col.Name] || has != nil && !held {
+				continue // in the grid already, the server's own, or a field the document does not have
+			}
+			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: full.Rows[at][c]})
+			if !slices.Contains(names, col.Name) {
+				names = append(names, col.Name)
+			}
+		}
+		whole[loaded[k]] = w
+	}
+	return names, g.duplicate(idx, whole)
 }
 
 func (g *Grid) DeleteRows() bool {
@@ -629,6 +757,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 		}
 	}
 	var out []db.Change
+	firsts := g.firsts()
 	for _, r := range g.changed() {
 		key := func() []db.KeyVal {
 			kv := make([]db.KeyVal, len(keyCols))
@@ -640,25 +769,71 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 		switch {
 		case r.State == rowNew:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
 			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: append(set, r.Rest...), Like: r.Doc})
 		case r.State == rowDeleted:
 			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
 		case len(r.Dirty) > 0:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
 			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
 		}
 	}
 	return out
+}
+
+// firsts has for each column the first one of its name, or is nil when no name is there twice (SELECT name, * FROM ...).
+func (g *Grid) firsts() []int {
+	at, out := map[string]int{}, make([]int, len(g.Cols))
+	for i, c := range g.Cols {
+		if _, ok := at[c.Name]; !ok {
+			at[c.Name] = i
+		}
+		out[i] = at[c.Name]
+	}
+	if len(at) == len(g.Cols) {
+		return nil
+	}
+	return out
+}
+
+// sent lists the changed columns of r in their order, each name once. Of a new row that is a copy, the value that was typed counts,
+// not the copied one beside it. clash is a column that was given two different values, or -1.
+func (g *Grid) sent(r *gridRow, firsts []int) (cols []int, clash int) {
+	clash = -1
+	var at map[int]int // the first column of a name: its place in cols
+	if firsts != nil {
+		at = map[int]int{}
+	}
+	copied := func(c int) bool { // nobody typed it: a DEFAULT in a new row, or what the row behind a copy has
+		return r.State == rowNew && r.Cur[c] == db.Default || c < len(r.Src) && sameValue(r.Cur[c], r.Src[c])
+	}
+	for c := range g.Cols {
+		if !r.Dirty[c] {
+			continue
+		}
+		if firsts != nil {
+			if i, twice := at[firsts[c]]; twice {
+				switch o := cols[i]; {
+				case sameValue(r.Cur[c], r.Cur[o]) || copied(c):
+				case copied(o):
+					cols[i] = c
+				default:
+					clash = c
+				}
+				continue
+			}
+			at[firsts[c]] = len(cols)
+		}
+		cols = append(cols, c)
+	}
+	return cols, clash
 }
 
 // changed lists the rows with pending edits in the order their changes are sent.
@@ -794,6 +969,7 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 				r.Cur[c], r.Dirty[c] = v, true
 			}
 		}
+		g.grow(r)
 	}
 	return lost
 }
@@ -809,7 +985,13 @@ func (g *Grid) edited(r *gridRow, c int) any {
 
 // BadCell is why a changed cell cannot be sent as it is typed.
 func (g *Grid) BadCell() error {
+	firsts := g.firsts()
 	for i, r := range g.Rows {
+		if firsts != nil && len(r.Dirty) > 1 && r.State != rowDeleted {
+			if _, c := g.sent(r, firsts); c >= 0 {
+				return fmt.Errorf("row %d: column %s is in the result twice and was given two different values; make them the same", g.RowOffset+i+1, g.Cols[c].Name)
+			}
+		}
 		for c := range r.Dirty {
 			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
 				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
@@ -927,12 +1109,13 @@ func clipCell(v any) string {
 	return export.Neutralize(s)
 }
 
-// clipWord is clipCell for tab separated text, where a bare NULL is read as a real one (parseTabs, and the web): the text "NULL"
-// goes in quotes. One value alone is copied as it is.
+// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and parseTabs reads it. A bare
+// NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
+// starts with a quote go in quotes. One value alone is copied as it is.
 func clipWord(v any, alone bool) string {
 	s := clipCell(v)
-	if s == "NULL" && !db.IsNull(v) && !alone {
-		return `"NULL"`
+	if !alone && (s == "NULL" && !db.IsNull(v) || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n")) {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	return s
 }
@@ -1129,11 +1312,14 @@ func isNumber(v any) bool {
 
 // shownWidth is the width column c is drawn with when used cells of the line are taken: at the right edge what is left there, so that
 // a value that does not fit ends in … like in any other narrow column, and a number never looks like another one.
-func (g *Grid) shownWidth(c, used int) int { return min(g.Cols[c].Width, g.W-used-1) }
+func (g *Grid) shownWidth(c, used int) int { return min(g.colW(c), g.W-used-1) }
 
 func (g *Grid) View(th Theme, focused bool) string {
 	if g.W < 8 || g.H < 2 {
 		return ""
+	}
+	if g.edit != nil { // its column is wider than before, and grows with the text
+		g.scrollCol()
 	}
 	gw := g.gutterW()
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
@@ -1141,29 +1327,25 @@ func (g *Grid) View(th Theme, focused bool) string {
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
 	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
-	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
 		c, w := g.Cols[i], g.shownWidth(i, used)
-		used += c.Width + 1
+		used += g.colW(i) + 1
 		name, st := oneLine(c.Name), th.HeaderCell
-		mark := ""
-		if g.SortCol == c.Name {
-			mark = arrow[g.SortDesc]
+		room := w
+		if c.PK {
+			room--
 		}
-		if len(g.Sorts) > 1 { // several sort keys: every one is marked with its order
-			for k, s := range g.Sorts {
-				if s.Column == c.Name {
-					mark = arrow[s.Desc] + strconv.Itoa(k+1)
-				}
+		if mark := g.sortMark(c.Name); mark != "" { // the sorted column is the one the eye looks for
+			st = keyed
+			if left := room - 1 - width(mark); left < 1 {
+				name = mark
+			} else { // a name that does not fit is cut, never the arrow
+				name = strings.TrimRight(fit(name, min(left, max(1, width(name)))), " ") + " " + mark
 			}
 		}
-		if mark != "" { // the sorted column is the one the eye looks for
-			st = keyed
-			name += " " + mark
-		}
-		cell := st.Render(fit(name, w))
+		cell := st.Render(fit(name, room))
 		if c.PK && w > 0 {
-			cell = keyed.Render("⚷") + st.Render(fit(name, w-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + cell // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -1197,7 +1379,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
 			w := g.shownWidth(ci, used)
-			used += g.Cols[ci].Width + 1
+			used += g.colW(ci) + 1
 			v := r.Cur[ci]
 			if g.edit != nil && ri == g.row && ci == g.col {
 				sb.WriteString(sep + g.edit.View(w, th, true))
@@ -1369,6 +1551,7 @@ func (g *Grid) PasteRows(data [][]any) bool {
 	}
 	at := min(g.row+1, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append(add, g.Rows[at:]...)...)
+	g.grow(add...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -1400,6 +1583,7 @@ func (g *Grid) PasteCells(data [][]any) bool {
 				delete(row.Dirty, c)
 			}
 		}
+		g.grow(g.Rows[r])
 	}
 	return true
 }
@@ -1608,6 +1792,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		} else {
 			delete(row.Dirty, h.c)
 		}
+		g.grow(row)
 	}
 	return len(hits), skipped
 }

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -710,6 +709,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
+	t.grid.fitHeaders()
 	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
@@ -735,6 +735,7 @@ func (t *tableTab) applyCols() {
 			}
 		}
 	}
+	t.grid.fitHeaders()
 	t.grid.Editable = !t.loading && !t.noEdits() && t.keyVisible(t.resCols)
 }
 
@@ -942,49 +943,19 @@ func (t *tableTab) duplicateWhole(m wholeRowsMsg) tea.Cmd {
 	case m.err != nil:
 		return t.ws.a.fail(fmt.Errorf("not duplicated: the hidden columns could not be read: %w", m.err))
 	}
-	shown := make([]string, len(g.Cols))
-	for i, c := range g.Cols {
-		shown[i] = c.Name
+	shown, loaded, orig, idx, err := g.toCopy(m.rows)
+	if err != nil {
+		return t.ws.a.fail(err)
 	}
-	var idx, loaded []int
-	var orig [][]any
-	for _, r := range m.rows {
-		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
-		if i < 0 {
-			return t.ws.a.fail(errors.New("not duplicated: the rows were changed in the meantime"))
-		}
-		if idx = append(idx, i); r.Orig != nil {
-			loaded, orig = append(loaded, i), append(orig, r.Orig)
-		}
+	at := db.WholeRows(shown, orig, m.res)
+	if k := slices.Index(at, -1); k >= 0 {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
 	}
-	filled, whole, names := db.ServerFills(t.ws.caps.Dialect, t.cols), map[int]wholeRow{}, []string{}
-	for k, at := range db.WholeRows(shown, orig, m.res) {
-		if at < 0 {
-			return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
-		}
-		var w wholeRow
-		var has map[string]json.RawMessage
-		if at < len(m.res.Docs) {
-			w.doc = m.res.Docs[at]
-			if json.Unmarshal([]byte(w.doc), &has) != nil {
-				has = nil
-			}
-		}
-		for c, col := range m.res.Columns {
-			if _, held := has[col.Name]; slices.Contains(shown, col.Name) || filled[col.Name] || has != nil && !held {
-				continue // in the grid already, the server's own, or a field the document does not have
-			}
-			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: m.res.Rows[at][c]})
-			if !slices.Contains(names, col.Name) {
-				names = append(names, col.Name)
-			}
-		}
-		whole[loaded[k]] = w
-	}
-	if !g.duplicate(idx, whole) {
+	names, ok := g.duplicateFrom(idx, loaded, m.res, at, db.ServerFills(t.ws.caps.Dialect, t.cols))
+	switch {
+	case !ok:
 		return t.changed(false)
-	}
-	if len(names) == 0 {
+	case len(names) == 0:
 		return t.ws.a.did("duplicated %d row(s)", len(idx))
 	}
 	return t.ws.a.did("duplicated %d row(s), with the hidden %s", len(idx), strings.Join(names, ", "))

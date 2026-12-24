@@ -141,6 +141,45 @@ func TestPasteKeepsNull(t *testing.T) {
 	}
 }
 
+// #751: tab separated text holds every value in its place for another terminal and the browser too, which do not have the copied cells.
+func TestCopiedTextKeepsPlaces(t *testing.T) {
+	cells := [][]any{{"x", "y", int64(3)}, {"tab\tin", "line\nbreak", int64(5)}, {`"q" x`, `say "hi"`, nil}, {"=1\n2", "\tt", "NULL"}, {"", "a\n", ""}}
+	g := &Grid{Editable: true}
+	g.SetData([]gridCol{{Name: "a"}, {Name: "b"}, {Name: "n"}}, cells)
+	g.GoRow(4, true)
+	text := g.CopyRows(FmtPlain, "t")
+	// the text the browser copies for the same cells (web/tests/copy.test.mjs)
+	if want := "x\ty\t3\n\"tab\tin\"\t\"line\nbreak\"\t5\n\"\"\"q\"\" x\"\tsay \"hi\"\tNULL\n\"'=1\n2\"\t\"'\tt\"\t\"NULL\"\n\t\"a\n\"\t"; text != want {
+		t.Errorf("copied\n%q, want\n%q", text, want)
+	}
+	want := func(c int) (out []any) {
+		for _, r := range cells {
+			out = append(out, r[c])
+		}
+		return out
+	}
+	lastClip = clipCopy{} // another terminal
+	to := &Grid{Editable: true}
+	to.SetData(g.Cols, [][]any{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}})
+	to.PasteCells(ParseClip(text, true))
+	for c := range g.Cols {
+		for r, w := range want(c) {
+			if got := to.Rows[r].Cur[c]; !sameValue(got, w) {
+				t.Errorf("row %d, column %d: %q, want %q", r, c, got, w)
+			}
+		}
+	}
+	if to.Rows[5].Cur[0] != 1 {
+		t.Errorf("the row below was written: %q", to.Rows[5].Cur)
+	}
+	g.GoCol(1, false)
+	text = g.CopyColumn()
+	lastClip = clipCopy{}
+	if got := ParseClip(text, true); !reflect.DeepEqual(got, [][]any{{"y"}, {"line\nbreak"}, {`say "hi"`}, {"'\tt"}, {"a\n"}}) {
+		t.Errorf("the column: %q from %q", got, text)
+	}
+}
+
 // #120: a reconnect keeps unsent edits and loads the other tabs again.
 func TestReconnectKeepsEdits(t *testing.T) {
 	h := newHarness(t, nil)

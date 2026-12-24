@@ -209,7 +209,7 @@ var writeWords = map[string]bool{"INSERT": true, "UPDATE": true, "DELETE": true,
 	"ALTER": true, "TRUNCATE": true, "REPLACE": true, "UPSERT": true, "INTO": true, "GRANT": true, "REVOKE": true, "COPY": true,
 	"EXECUTE": true, "CALL": true, "DO": true} // standalone VACUUM/SET/... are already non-SELECT first tokens
 
-// hasWrite reports a write keyword; REPLACE( is the string function, not the statement.
+// hasWrite reports a write keyword; REPLACE( is the string function, not the statement, and [SHOW CREATE TABLE t] reads.
 func hasWrite(ts []tok) bool {
 	for i, t := range ts {
 		w := strings.ToUpper(t.s)
@@ -217,6 +217,9 @@ func hasWrite(ts []tok) bool {
 			continue
 		}
 		if w == "REPLACE" && i+1 < len(ts) && ts[i+1].s == "(" {
+			continue
+		}
+		if w == "CREATE" && i > 0 && strings.EqualFold(ts[i-1].s, "SHOW") && (i == 1 || ts[i-2].s == "(" || ts[i-2].s == "[") {
 			continue
 		}
 		return true
@@ -562,11 +565,25 @@ func tsqlWrite(up []string) bool {
 }
 
 // bracketWrite finds CockroachDB's statement source, FROM [stmt] or TABLE [stmt], holding anything but a read:
-// SELECT * FROM [DELETE FROM t RETURNING *] deletes. PostgreSQL has no such syntax, so on it this never matches
-// (a [ after one of these words, a bracket or a comma is a syntax error there, save in ARRAY[[1], [2]]).
+// SELECT * FROM [DELETE FROM t RETURNING *] deletes. PostgreSQL has no such syntax, so on it this never matches: a [
+// after one of these words, a bracket or a comma is a syntax error there, save for the inner lists of ARRAY[[1], [2]].
 func bracketWrite(ts []tok, up []string) bool {
-	for i := 1; i+1 < len(ts); i++ {
-		if ts[i].s != "[" {
+	var array []bool // for each open bracket: the [ of an ARRAY, or of a list in one
+	for i := 0; i+1 < len(ts); i++ {
+		switch ts[i].s {
+		case "(":
+			array = append(array, false)
+			continue
+		case ")", "]":
+			array = array[:max(0, len(array)-1)]
+			continue
+		case "[":
+		default:
+			continue
+		}
+		list := i > 0 && (ts[i-1].s == "[" || ts[i-1].s == ",") && len(array) > 0 && array[len(array)-1]
+		array = append(array, list || i > 0 && ts[i-1].word && up[i-1] == "ARRAY")
+		if list || i == 0 {
 			continue
 		}
 		switch up[i+1] {
@@ -592,31 +609,82 @@ func bracketWrite(ts []tok, up []string) bool {
 }
 
 // cteWrite finds a CTE that holds anything but a read: CockroachDB takes any statement there that answers with rows,
-// so WITH a AS (RESTORE ...) SELECT 1 restores. hasWrite knows the usual verbs; this refuses the ones it does not.
+// so WITH a AS (RESTORE ...) SELECT 1 restores. hasWrite knows the usual verbs; this refuses the ones it does not. It
+// follows the grammar of PostgreSQL up to the statement itself, and what it cannot follow counts as a write.
 func cteWrite(up []string) bool {
 	if up[0] != "WITH" {
 		return false
 	}
-	for depth, i := 0, 1; i < len(up); i++ {
-		switch w := up[i]; {
-		case w == "(":
-			depth++
-		case w == ")":
-			depth--
-		case depth > 0:
-		case readVerbs[w] && up[i-1] == ")": // the statement itself; elsewhere it is a name, WITH show AS (...)
-			return false
-		case w == "AS":
-			j := i + 1
-			for j < len(up) && (up[j] == "NOT" || up[j] == "MATERIALIZED" || up[j] == "(") {
-				j++
+	i := 1
+	is := func(words ...string) bool { // steps over words when they come next
+		for j, w := range words {
+			if i+j >= len(up) || up[i+j] != w {
+				return false
 			}
-			if j < len(up) && !readVerbs[up[j]] && up[j] != "EXPLAIN" {
+		}
+		i += len(words)
+		return true
+	}
+	group := func() bool { // steps over ( ... )
+		depth := 0
+		for ; i < len(up); i++ {
+			if up[i] == "(" {
+				depth++
+			} else if up[i] == ")" {
+				depth--
+			}
+			if depth == 0 {
+				i++
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	names := func() bool { // a, b SET c
+		for i += 1; is(","); i++ {
+		}
+		if !is("SET") {
+			return false
+		}
+		i++
+		return true
+	}
+	reads := func(j int) bool { // the statement at j, in brackets or not, starts like a read
+		for j < len(up) && up[j] == "(" {
+			j++
+		}
+		return j < len(up) && (readVerbs[up[j]] || up[j] == "EXPLAIN")
+	}
+	is("RECURSIVE")
+	for {
+		i++ // the name
+		if i < len(up) && up[i] == "(" && !group() {
+			return true
+		}
+		if !is("AS") {
+			return true
+		}
+		is("NOT")
+		is("MATERIALIZED")
+		if i >= len(up) || up[i] != "(" || !reads(i) || !group() {
+			return true
+		}
+		if (is("SEARCH", "DEPTH", "FIRST", "BY") || is("SEARCH", "BREADTH", "FIRST", "BY")) && !names() {
+			return true
+		}
+		if is("CYCLE") {
+			if !names() {
+				return true
+			}
+			for i < len(up) && up[i] != "USING" { // TO value DEFAULT value
+				i++
+			}
+			i += 2
+		}
+		if !is(",") {
+			return !reads(i)
+		}
+	}
 }
 
 // advancesSequence spots NEXTVAL(..), SETVAL(..) and NEXT VALUE FOR, which change a MariaDB sequence.

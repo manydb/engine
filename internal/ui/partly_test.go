@@ -54,6 +54,14 @@ func TestPartlySavedCommitKeepsOnlyTheRest(t *testing.T) {
 	}
 }
 
+// The changes of a tool (a data diff) are pending nowhere.
+func TestSavedTitle(t *testing.T) {
+	saved := []bool{true, false, false}
+	if a, b := savedTitle(saved, true), savedTitle(saved, false); a != "1 of 3 changes saved, 2 still pending" || b != "1 of 3 changes saved, 2 not saved" {
+		t.Errorf("%q %q", a, b)
+	}
+}
+
 // Rolled back as a whole, nothing is saved and everything stays.
 func TestFailedCommitOfATransactionKeepsAll(t *testing.T) {
 	h := newHarness(t, nil)

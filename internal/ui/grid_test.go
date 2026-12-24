@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -673,5 +674,144 @@ func TestColumnsGrowWithLaterPages(t *testing.T) {
 	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
 	if w := g.Cols[1].Width; w != 6 {
 		t.Errorf("the width the user chose became %d", w)
+	}
+}
+
+// SELECT name, * FROM people has the column name twice: a statement names it once, and two different values for it are refused.
+func TestAColumnThatIsThereTwiceIsSentOnce(t *testing.T) {
+	ref := db.ObjRef{Name: "people"}
+	fresh := func() *Grid {
+		g := &Grid{Editable: true, W: 80, H: 10}
+		g.SetData([]gridCol{{Name: "name"}, {Name: "id", PK: true, Filled: true}, {Name: "name"}, {Name: "email"}}, [][]any{{"a", int64(1), "a", "a@x"}})
+		return g
+	}
+	set := func(g *Grid, row, col int, v any) {
+		t.Helper()
+		if g.row, g.col = row, col; !g.SetCell(v) {
+			t.Fatal("not editable")
+		}
+	}
+	for _, c := range []struct {
+		name string
+		do   func(g *Grid)
+		want string // "" = refused
+	}{
+		{"one copy", func(g *Grid) { set(g, 0, 2, "b") }, "[{name b}]"},
+		{"both the same", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "b"); set(g, 0, 3, "b@x") }, "[{name b} {email b@x}]"},
+		{"two values", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "c") }, ""},
+		{"a value and NULL", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, db.Null) }, ""},
+		{"a new row", func(g *Grid) { g.AddRow(); set(g, 1, 2, "b") }, "[{name b}]"},
+		{"a new row with two values", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a row", func(g *Grid) { g.DuplicateRows() }, "[{name a} {email a@x}]"},
+		{"a copy, one changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 2, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, the first changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, two values", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a new row", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); g.DuplicateRows(); g.row = 1; g.DeleteRows() }, "[{name b} " + fmt.Sprintf("{email %v}]", db.Default)},
+	} {
+		g := fresh()
+		c.do(g)
+		err := g.BadCell()
+		if c.want == "" {
+			if err == nil || !strings.Contains(err.Error(), "column name is in the result twice") {
+				t.Errorf("%s: not refused: %v", c.name, err)
+			}
+			continue
+		}
+		ch := g.Changes(ref)
+		if err != nil || len(ch) != 1 {
+			t.Errorf("%s: %v %v", c.name, err, ch)
+			continue
+		}
+		if got := fmt.Sprint(ch[0].Set); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// #754: the header of a sorted column shows its arrow, whatever else there is to show in it.
+func TestSortArrowIsNeverCut(t *testing.T) {
+	head := func(g *Grid) string {
+		g.W, g.H = 60, 4
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[0], " ")
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.press("s")
+	h.want("⚷id ▲")
+	h.press("s")
+	h.want("⚷id ▼")
+	tt := h.a.ws().tab().(*tableTab)
+	tt.sort = []db.Sort{{Column: "id"}, {Column: "name", Desc: true}}
+	h.pump(tt.load())
+	h.want("⚷id ▲1│name ▼2")
+
+	g := &Grid{}
+	g.SetData([]gridCol{{Name: "event_id", PK: true}, {Name: "a_rather_long_name_of_a_column_that_is_cut"}}, [][]any{{"1", "2"}})
+	g.SortLocal("event_id", 1)
+	if got := head(g); !strings.Contains(got, "⚷event_id ▲│") {
+		t.Error(got)
+	}
+	g.SortLocal("a_rather_long_name_of_a_column_that_is_cut", -1)
+	if got := head(g); !strings.HasSuffix(got, "of_a_column_that_i… ▼") {
+		t.Error(got)
+	}
+	g.Resize(0, -20) // the user made it narrow
+	g.SortLocal("event_id", -1)
+	if got := head(g); !strings.Contains(got, "│⚷… ▼│") {
+		t.Error(got)
+	}
+}
+
+// #763: what is typed is in view, and a column grows with the values staged in it, up to the automatic width.
+func TestColumnsGrowWithTheEdits(t *testing.T) {
+	g := &Grid{Editable: true, W: 60, H: 6}
+	line := func(i int) string {
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[i], " ")
+	}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "a"}, {Name: "no"}}, nil)
+	g.AddRow()
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("a new row: %q", got)
+	}
+	g.GoCol(1, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "Hello world"})
+	if got := line(1); !strings.HasSuffix(got, "│Hello world     │DEFAULT") {
+		t.Errorf("typing: %q", got)
+	}
+	g.edit.Handle(tea.PasteMsg{Content: ", and more than sixteen"})
+	if got := line(1); !strings.Contains(got, "│Hello world, and more than sixteen") {
+		t.Errorf("typing on: %q", got)
+	}
+	if c, edge := g.HeaderAt(strings.Index(strings.ReplaceAll(strings.ReplaceAll(line(0), "│", "|"), "⚷", "k"), "|no") + 1); c != 2 || edge {
+		t.Errorf("a click on the header behind the editor finds column %d, edge %v", c, edge)
+	}
+	g.FinishEdit(false)
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("not saved: %q", got)
+	}
+	g.SetCell("prod 2WPP")
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│prod 2WPP│DEFAULT") {
+		t.Errorf("saved: %q", got)
+	}
+	g.PasteCells([][]any{{strings.Repeat("x", 50), "12345678"}})
+	if got := []int{g.Cols[0].Width, g.Cols[1].Width, g.Cols[2].Width}; !slices.Equal(got, []int{7, maxAutoWidth, 8}) {
+		t.Errorf("pasted: %v", got)
+	}
+
+	// at the right edge the column moves into view while it is edited; a width the user chose is kept
+	g = &Grid{Editable: true, W: 30, H: 6}
+	g.SetData([]gridCol{{Name: "one"}, {Name: "two"}, {Name: "six"}}, [][]any{{"123456789", "123456789", "abc"}})
+	g.Resize(2, -1)
+	g.GoCol(2, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "def"})
+	if got := line(1); !strings.Contains(got, "│abcdef") {
+		t.Errorf("at the edge: %q", got)
+	}
+	g.FinishEdit(true)
+	if g.Cols[2].Width != 4 {
+		t.Errorf("the chosen width became %d", g.Cols[2].Width)
 	}
 }
