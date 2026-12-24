@@ -1212,7 +1212,7 @@ func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) tea.Cmd {
 				w.closeTab(i)
 				continue
 			}
-			t.offset = 0
+			t.toPage(0, nil)
 			t.dropRowEdits()
 			cmds = append(cmds, t.load())
 		}

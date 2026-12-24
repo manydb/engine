@@ -60,6 +60,9 @@ type tableTab struct {
 	sort        []db.Sort
 	limit       int
 	offset      int
+	at          *db.PageKey // how the page is found, nil = by its offset
+	next, prev  *db.PageKey // how the pages beside the one shown are found
+	walked      *db.Walked  // of the page shown
 	count       db.Count
 	counted     bool
 	unordered   bool   // the page shown is db.Result.Unordered
@@ -214,6 +217,7 @@ type tableLoadedMsg struct {
 type sortBack struct {
 	sort   []db.Sort
 	offset int
+	at     *db.PageKey
 	why    error
 }
 
@@ -325,8 +329,12 @@ func (t *tableTab) markApplied() {
 }
 
 func (t *tableTab) query() db.RowQuery {
-	return db.RowQuery{ObjRef: t.ref, Filters: t.applied(), Sort: t.sort, Limit: t.limit, Offset: t.offset, Columns: t.visibleCols()}
+	return db.RowQuery{ObjRef: t.ref, Filters: t.applied(), Sort: t.sort, Limit: t.limit, Offset: t.offset, At: t.at, Columns: t.visibleCols()}
 }
+
+// toPage sets the page that the next load reads: the one at offset or, with at, the one beside that key. The offset then only
+// numbers the rows.
+func (t *tableTab) toPage(offset int, at *db.PageKey) { t.offset, t.at = offset, at }
 
 // load fetches rows, count and (unless cached) column metadata in parallel: a remote server costs
 // one round trip of wall time instead of four in a row. Rows only wait for the columns when the
@@ -334,6 +342,7 @@ func (t *tableTab) query() db.RowQuery {
 func (t *tableTab) load() tea.Cmd {
 	t.cancelLoads() // one load at a time: holding the sort or page key must not pile up queries
 	t.loading, t.err, t.counted, t.noCount = true, "", false, false
+	t.next, t.prev, t.walked = nil, nil, nil
 	t.grid.Editable = false // the rows are about to be replaced; typing into them would be lost
 	t.seq++
 	if t.cols == nil {
@@ -393,7 +402,7 @@ func (t *tableTab) readRows(q db.RowQuery, back *sortBack) tea.Cmd {
 	q.AsStored = true
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		start := time.Now()
-		res, err := sess.Rows(ctx, q)
+		res, err := db.ReadPage(ctx, sess, q)
 		return tableLoadedMsg{seq: seq, res: res, err: err, took: time.Since(start), back: back}
 	})
 	t.cancels = append(t.cancels, cancel)
@@ -414,11 +423,11 @@ func (t *tableTab) withoutSort(why error) tea.Cmd {
 		}
 		back.sort = s.sort
 		if s.limit == t.limit {
-			back.offset = s.offset
+			back.offset, back.at = s.offset, s.at
 		}
 	}
 	q := t.query()
-	q.Sort, q.Offset = back.sort, back.offset
+	q.Sort, q.Offset, q.At = back.sort, back.offset, back.at
 	t.loading, t.err = true, ""
 	return t.readRows(q, back)
 }
@@ -457,6 +466,9 @@ func (t *tableTab) Busy() bool { return t.loading }
 // shownRows is what the rows on screen were loaded with; a cancelled load goes back to it.
 type shownRows struct {
 	offset, limit int
+	at            *db.PageKey
+	next, prev    *db.PageKey
+	walked        *db.Walked
 	sort          []db.Sort
 	applied       db.FilterSet
 	count         db.Count
@@ -471,7 +483,9 @@ func (t *tableTab) CancelWork() tea.Cmd {
 	t.cancelLoads()
 	t.loading, t.waitCols, t.committing, t.seq = false, false, false, t.seq+1
 	if s := t.shown; s != nil { // the rows on screen stay: so do the page, order and filters they were loaded with
-		t.offset, t.limit, t.sort, t.appliedSet, t.hasApplied = s.offset, s.limit, s.sort, s.applied, true
+		t.toPage(s.offset, s.at)
+		t.next, t.prev, t.walked = s.next, s.prev, s.walked
+		t.limit, t.sort, t.appliedSet, t.hasApplied = s.limit, s.sort, s.applied, true
 		t.count, t.counted, t.toTop = s.count, s.counted, false
 		t.applyCols() // editable again
 		t.saveState()
@@ -493,7 +507,7 @@ func (t *tableTab) loadCountExact() tea.Cmd {
 
 func (t *tableTab) countCmd(estimate bool) tea.Cmd {
 	seq, q := t.seq, t.query()
-	q.Limit, q.Offset, q.Sort = 0, 0, nil
+	q.Limit, q.Offset, q.At, q.Sort = 0, 0, nil, nil
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		n, err := sess.Count(ctx, q, estimate)
 		return tableCountMsg{seq: seq, n: n, err: err}
@@ -586,14 +600,20 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		var said tea.Cmd
 		if m.back != nil {
 			said = t.ws.a.fail(fmt.Errorf("Not sorted by %s: %s", sortNames(t.sort), errText(m.back.why)))
-			t.sort, t.offset = m.back.sort, m.back.offset
+			t.toPage(m.back.offset, m.back.at)
+			t.sort = m.back.sort
 			t.toTop = t.toTop && t.shown == nil // the rows on screen stay where they are
 			t.saveSort()
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
+		if w := m.res.Walked; w != nil {
+			if t.offset = w.Offset; w.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
+				t.at = nil
+			}
+		}
 		if len(m.res.Rows) == 0 && t.offset > 0 { // the last page went away (its rows were deleted): show the one before
-			t.offset = t.pageBefore()
+			t.toPage(t.pageBefore(), nil)
 			return t.load()
 		}
 		var keep []pendingRow
@@ -738,7 +758,8 @@ func (t *tableTab) fill(res *db.Result) {
 	t.grid.fitHeaders()
 	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
-	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
+	t.next, t.prev, t.walked = res.Beside(false), res.Beside(true), res.Walked
+	t.shown = &shownRows{offset: t.offset, at: t.at, next: t.next, prev: t.prev, walked: t.walked, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
 }
 
@@ -1051,7 +1072,7 @@ func (t *tableTab) duplicateRows() tea.Cmd {
 	seq, q := t.seq, t.query()
 	q.AsStored, q.Columns = true, whole
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
-		res, err := sess.Rows(ctx, q)
+		res, err := db.ReadPage(ctx, sess, q)
 		return wholeRowsMsg{seq: seq, rows: rows, res: res, err: err}
 	})
 	t.cancels = append(t.cancels, cancel)
@@ -1157,7 +1178,8 @@ func (t *tableTab) sortBy(name string) tea.Cmd {
 	default:
 		t.sort = nil
 	}
-	t.offset, t.toTop, t.sortChosen = 0, true, true
+	t.toPage(0, nil)
+	t.toTop, t.sortChosen = true, true
 	t.saveState()
 	return t.load()
 }
@@ -1314,7 +1336,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "next_page":
 		if t.hasNextPage() {
 			return true, t.guard(func() tea.Cmd {
-				t.offset += t.limit
+				t.toPage(t.offset+t.limit, t.next)
 				t.toTop = true
 				return t.load()
 			})
@@ -1322,7 +1344,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "prev_page":
 		if t.offset > 0 {
 			return true, t.guard(func() tea.Cmd {
-				t.offset = max(0, t.offset-t.limit)
+				t.toPage(max(0, t.offset-t.limit), t.prev)
 				t.toTop = true
 				return t.load()
 			})
@@ -1342,7 +1364,8 @@ func (t *tableTab) pageSettings() tea.Cmd {
 		lim, _ := strconv.Atoi(strings.TrimSpace(v["limit"]))
 		off, _ := strconv.Atoi(strings.TrimSpace(v["offset"]))
 		return t.guard(func() tea.Cmd {
-			t.limit, t.offset, t.toTop = lim, off, true
+			t.toPage(off, nil)
+			t.limit, t.toTop = lim, true
 			return t.load()
 		})
 	}).checked(func(v map[string]string) error {
@@ -2044,6 +2067,9 @@ func prettyValue(s string) string {
 // hasNextPage: the page filled the limit and, when the exact count is known, rows remain after it
 // (a table of exactly limit rows has no empty second page).
 func (t *tableTab) hasNextPage() bool {
+	if t.walked != nil { // the offset of such a page is not counted again when rows before it come or go
+		return t.walked.More
+	}
 	if t.loadedRows < t.limit {
 		return false
 	}
