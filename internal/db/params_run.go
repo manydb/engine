@@ -1,6 +1,9 @@
 package db
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Parameters of statements that run together. A name is one parameter wherever it stands, also in several statements. The
 // positional ones belong to their statement and are counted through the run: with one ? in each of two statements the
@@ -49,6 +52,30 @@ func RunParams(stmts []Stmt, f ParamFormat, dialect string) []ParamsOf {
 	}
 	return out
 }
+
+// StmtParams lists every statement of a run, trimmed, with the names its own parameters have in the run. Alone its
+// positional ones are counted from 1 (OwnName).
+func StmtParams(stmts []Stmt, f ParamFormat, dialect string) []ParamsOf {
+	out, first := make([]ParamsOf, len(stmts)), 0
+	for i, s := range stmts {
+		out[i] = ParamsOf{Statement: StmtKey(s.Text), Names: paramsFrom(s.Text, f, dialect, first)}
+		if f == "question" {
+			first += len(out[i].Names)
+		}
+	}
+	return out
+}
+
+// OwnName is the name the i-th parameter of a statement has when it runs alone; name is the one in the run.
+func OwnName(f ParamFormat, i int, name string) string {
+	if f == "question" {
+		return strconv.Itoa(i + 1)
+	}
+	return name
+}
+
+// StmtKey is the text a statement is remembered by: how it ended does not matter.
+func StmtKey(text string) string { return strings.TrimRight(strings.TrimSpace(text), "; \n") }
 
 // ParamNames is the names of all groups.
 func ParamNames(groups []ParamsOf) []string {

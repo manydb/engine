@@ -38,12 +38,19 @@ func (s *Server) format(r *http.Request) (any, error) {
 
 // paramsJSON is what a page needs to ask for the parameters of statements that run together: every name, and which
 // statement it belongs to when that matters (positional ones of several statements).
-func paramsJSON(groups []db.ParamsOf) map[string]any {
+// statements has the text of each statement with parameters, and of a single one without: the page remembers by it what each was run with.
+func paramsJSON(stmts []db.Stmt, f db.ParamFormat, dialect string) map[string]any {
 	type group struct {
 		Statement string   `json:"statement"`
 		Params    []string `json:"params"`
 	}
-	out := map[string]any{"params": db.ParamNames(groups)}
+	groups, all := db.RunParams(stmts, f, dialect), []group{}
+	for _, s := range db.StmtParams(stmts, f, dialect) {
+		if len(s.Names) > 0 || len(stmts) == 1 {
+			all = append(all, group{s.Statement, append([]string{}, s.Names...)})
+		}
+	}
+	out := map[string]any{"params": db.ParamNames(groups), "statements": all}
 	if len(groups) > 0 && groups[0].Statement != "" {
 		by := make([]group, len(groups))
 		for i, g := range groups {
@@ -66,11 +73,10 @@ func (s *Server) bindParams(caps db.Capabilities, stmts []db.Stmt, vars map[stri
 		return stmts, nil
 	}
 	pf := s.paramFormat(format)
-	groups := db.RunParams(stmts, pf, caps.Lexer())
-	names := db.ParamNames(groups)
+	names := db.ParamNames(db.RunParams(stmts, pf, caps.Lexer()))
 	for _, n := range names {
 		if _, ok := vars[n]; !ok { // a nil map (no "vars") and {} both land here
-			return nil, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: paramsJSON(groups)}
+			return nil, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: paramsJSON(stmts, pf, caps.Lexer())}
 		}
 	}
 	if pf == "question" && len(vars) > len(names) { // every name has a value, so one is left over
@@ -107,7 +113,7 @@ func (s *Server) params(r *http.Request) (any, error) {
 		}
 		stmts = []db.Stmt{st}
 	}
-	return paramsJSON(db.RunParams(stmts, s.paramFormat(req.ParamFormat), req.Dialect)), nil
+	return paramsJSON(stmts, s.paramFormat(req.ParamFormat), req.Dialect), nil
 }
 
 // chart draws a result the browser already holds: cells arrive as the strings the grid shows.

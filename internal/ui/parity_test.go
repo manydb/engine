@@ -4,12 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"manydb/internal/db"
 	"manydb/internal/keymap"
 	"manydb/internal/menus"
+	"manydb/internal/websrc"
 )
 
 // Parity checks for the terminal side (see also internal/web/parity_test.go and internal/menus/parity_test.go).
@@ -387,5 +389,21 @@ func TestReadOnlyEngineRefusesActions(t *testing.T) {
 		if tt.Dirty() || len(h.a.overlays) > 0 {
 			t.Errorf("%s did something", action)
 		}
+	}
+}
+
+// TestParityParamFormats: both pickers offer the same formats in the same order, which is also the order C-d M-v tries them in.
+func TestParityParamFormats(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "VariablesDialog.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`PARAM_FORMATS: .*`).Find(src)
+	var web []string
+	for _, m := range regexp.MustCompile(`\['([a-z]+)',`).FindAllSubmatch(line, -1) {
+		web = append(web, string(m[1]))
+	}
+	if !slices.Equal(web, paramFormats) {
+		t.Errorf("the browser offers %q, the terminal %q", web, paramFormats)
 	}
 }
