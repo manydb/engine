@@ -84,6 +84,28 @@ func refersTo(k db.ForeignKey, t *db.TableDef) bool {
 	return strings.EqualFold(k.RefTable, t.Name) && (k.RefSchema == "" || t.Schema == "" || strings.EqualFold(k.RefSchema, t.Schema))
 }
 
+// admin plans the rename of a table as the structure editor does: with its indexes out of the way, and not at all where DuckDB would leave
+// the old name in another table.
+func admin(s *sqlbase.Session, op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, bool, error) {
+	to := opts["new_name"]
+	if op != db.OpRenameObject || ref.Kind != db.KindTable || to == "" || to == ref.Name {
+		return nil, false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	old, err := s.TableDef(ctx, ref)
+	if err != nil {
+		return nil, true, err
+	}
+	for i := range old.Columns {
+		old.Columns[i].OrigName = old.Columns[i].Name
+	}
+	n := *old
+	n.Name = to
+	out, err := s.PlanTable(old, &n)
+	return out, true, err
+}
+
 // movesRows: the change of column c of t to what it becomes (nil: it goes) needs a new table, because of a plain index.
 func movesRows(t *db.TableDef, c db.Column, becomes *db.Column) bool {
 	if c.Generated() || becomes != nil && !typeChanged(c, *becomes) {

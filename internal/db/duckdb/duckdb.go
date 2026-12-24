@@ -52,6 +52,7 @@ var engine = &sqlbase.Engine{
 	ReadAsKeeps: true,
 	Plan:        plan,
 	PlanTable:   planTable,
+	Admin:       admin,
 	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
 	DDLRules: sqlbase.DDLRules{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
