@@ -73,6 +73,21 @@ func TestParamFormatOverrideAndCurrentStatement(t *testing.T) {
 	}
 }
 
+// A page remembers by the text of a statement what it was run with, so the answer has it.
+func TestParamsNameTheStatements(t *testing.T) {
+	e := newEnv(t, "")
+	for _, c := range []struct{ text, format, want string }{
+		{"select ?; select 1;\n select ?, ? ;", "question", "[map[params:[1] statement:select ?] map[params:[2 3] statement:select ?, ?]]"},
+		{"select :a, :b; select :b", "colon", "[map[params:[a b] statement:select :a, :b] map[params:[b] statement:select :b]]"},
+		{"select ? ;\n", "colon", "[map[params:[] statement:select ?]]"},
+	} {
+		r := e.ok("POST", "/api/params", map[string]any{"text": c.text, "dialect": "postgres", "paramFormat": c.format})
+		if got := fmt.Sprint(r["statements"]); got != c.want {
+			t.Errorf("%q: %s, want %s", c.text, got, c.want)
+		}
+	}
+}
+
 // A parameter in a place that takes no value stops the whole run, before its first statement.
 func TestParamWithoutAPlace(t *testing.T) {
 	e := newEnv(t, "")

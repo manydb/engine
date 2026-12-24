@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -392,6 +393,22 @@ func TestReadOnlyEngineRefusesActions(t *testing.T) {
 	}
 }
 
+// TestParityParamFormats: both pickers offer the same formats in the same order, which is also the order C-d M-v tries them in.
+func TestParityParamFormats(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "VariablesDialog.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`PARAM_FORMATS: .*`).Find(src)
+	var web []string
+	for _, m := range regexp.MustCompile(`\['([a-z]+)',`).FindAllSubmatch(line, -1) {
+		web = append(web, string(m[1]))
+	}
+	if !slices.Equal(web, paramFormats) {
+		t.Errorf("the browser offers %q, the terminal %q", web, paramFormats)
+	}
+}
+
 // TestParityCompletionSpace: [editor] add_space puts a space after the same kinds of entries in both UIs.
 func TestParityCompletionSpace(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "Completion.ts"))
@@ -404,5 +421,29 @@ func TestParityCompletionSpace(t *testing.T) {
 	}
 	if web := strings.Split(strings.ReplaceAll(string(m[1]), "'", ""), ", "); !slices.Equal(web, spaceKinds) {
 		t.Errorf("a space follows %q in the browser and %q in the terminal", web, spaceKinds)
+	}
+}
+
+// TestParityCompletionWords: the browser offers the keywords the terminal does. On PostgreSQL and MySQL it has more.
+func TestParityCompletionWords(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "Completion.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, words := range map[string]map[string]bool{"SQL_KEYWORDS": sqlKeywords, "MONGO_WORDS": mongoWords, "REDIS_COMMANDS": redisCommands} {
+		m := regexp.MustCompile(`(?s)const ` + name + ` = \((.*?)\)\.split`).FindSubmatch(src)
+		if m == nil {
+			t.Errorf("Completion.ts has no %s", name)
+			continue
+		}
+		web := map[string]bool{}
+		for _, line := range regexp.MustCompile(`'([^']*)'`).FindAllSubmatch(m[1], -1) {
+			for _, w := range strings.Fields(string(line[1])) {
+				web[w] = true
+			}
+		}
+		if !maps.Equal(web, words) {
+			t.Errorf("%s: the browser has %d words, the terminal %d, or others", name, len(web), len(words))
+		}
 	}
 }
