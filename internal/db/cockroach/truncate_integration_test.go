@@ -1,0 +1,117 @@
+package cockroach
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"manydb/internal/db"
+)
+
+// #1087: only the sequences that belong to a table are restarted, dropped or moved with it. One that other tables draw from too stays as it is.
+func TestIntegrationSharedSequence(t *testing.T) {
+	s, ctx := openTest(t), context.Background()
+	for _, c := range []struct {
+		name, table string
+		opts        map[string]string // of the truncate; nil: the table is rebuilt instead
+		plan        string            // what it has besides the locks, $t is the prefix
+		next        string            // the numbers of the next row in a, b, own and two
+	}{
+		{"shared", "a", map[string]string{"restart_identity": "true"}, `TRUNCATE TABLE "public"."$t_a" /* sequence public.$t_free is shared with tables $t_b, $t_two: not restarted */`, "56 58 4 135 16 60"},
+		{"cascade", "a", map[string]string{"restart_identity": "true", "cascade": "true"}, `TRUNCATE TABLE "public"."$t_a" CASCADE /* sequence public.$t_free is shared with tables $t_b, $t_two: not restarted */`, "56 58 4 135 16 60"},
+		{"owned", "own", map[string]string{"restart_identity": "true"}, `TRUNCATE TABLE "public"."$t_own"|ALTER SEQUENCE public.$t_own_id_seq RESTART|ALTER SEQUENCE public.$t_ser RESTART`, "56 58 1 120 16 60"},
+		{"both", "two", map[string]string{"restart_identity": "true"}, `TRUNCATE TABLE "public"."$t_two" /* sequence public.$t_free is shared with tables $t_a, $t_b: not restarted */|ALTER SEQUENCE public.$t_mine RESTART`, "56 58 4 135 7 60"},
+		{"rows only", "own", map[string]string{}, `TRUNCATE TABLE "public"."$t_own"`, "56 58 4 135 16 60"},
+		{"rebuilt", "a", nil, "", "56 58 4 135 16 60"},
+		{"rebuilt own", "two", nil, "", "56 58 4 135 16 60"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n := tempName()
+			run := func(q string) *db.Result {
+				t.Helper()
+				r, err := s.Exec(ctx, strings.ReplaceAll(q, "$t", n), 0)
+				if err != nil {
+					t.Fatalf("%v\n%s", err, q)
+				}
+				return r
+			}
+			t.Cleanup(func() {
+				for _, q := range []string{"DROP TABLE IF EXISTS $t_a, $t_b, $t_own, $t_two CASCADE", "DROP SEQUENCE IF EXISTS $t_free, $t_ser, $t_mine"} {
+					s.Exec(ctx, strings.ReplaceAll(q, "$t", n), 0)
+				}
+			})
+			run("CREATE SEQUENCE $t_free START 50 INCREMENT 2")
+			run("CREATE SEQUENCE $t_ser START 120 INCREMENT 5")
+			run("CREATE SEQUENCE $t_mine START 7 INCREMENT 3")
+			run("CREATE TABLE $t_a (id int DEFAULT nextval('$t_free') PRIMARY KEY, n int4)")
+			run("CREATE TABLE $t_b (id int DEFAULT nextval('$t_free') PRIMARY KEY, n int4)")
+			run("CREATE TABLE $t_own (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, no int DEFAULT nextval('$t_ser') UNIQUE, n int4)")
+			run("CREATE TABLE $t_two (id int DEFAULT nextval('$t_mine') PRIMARY KEY, no int DEFAULT nextval('$t_free') UNIQUE, n int4)")
+			run("ALTER SEQUENCE $t_ser OWNED BY $t_own.no")
+			run("ALTER SEQUENCE $t_mine OWNED BY $t_two.id")
+			run("INSERT INTO $t_a (n) VALUES (1)")                  // 50
+			run("INSERT INTO $t_b (n) VALUES (1)")                  // 52
+			run("INSERT INTO $t_two (n) VALUES (1)")                // 7 54
+			run("INSERT INTO $t_two (no, n) VALUES (1, 1), (2, 1)") // 10, 13
+			run("INSERT INTO $t_own (n) VALUES (1), (2), (3)")      // 1 to 3, 120 to 130
+
+			ref := db.ObjRef{Schema: "public", Name: n + "_" + c.table, Kind: db.KindTable}
+			var plan []db.Statement
+			var err error
+			if c.opts != nil {
+				plan, err = s.PlanAdmin(db.OpTruncate, ref, c.opts)
+			} else {
+				old := &db.TableDef{Schema: "public", Name: ref.Name, PrimaryKey: []string{"id"}, Columns: must(s.Columns(ctx, ref)), Indexes: must(s.Indexes(ctx, ref))}
+				for i := range old.Columns {
+					old.Columns[i].OrigName = old.Columns[i].Name
+				}
+				nw := *old
+				nw.Columns = slices.Clone(old.Columns)
+				nw.Columns[len(nw.Columns)-1].Type = "bigint"
+				plan, err = s.PlanTable(old, &nw)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var texts []string
+			for _, st := range plan {
+				if !strings.Contains(st.Text, "schema_locked") {
+					texts = append(texts, st.Text)
+				}
+			}
+			if got, want := strings.Join(texts, "|"), strings.ReplaceAll(c.plan, "$t", n); got != want && want != "" {
+				t.Errorf("plan\n%s\nwant\n%s", got, want)
+			}
+			if c.name == "owned" { // a failure behind the restarts leaves the rows and the numbers
+				if err := s.Apply(ctx, slices.Insert(slices.Clone(plan), len(plan)-1, db.Statement{Text: "SELECT 1/0"})); err == nil {
+					t.Fatal("no error")
+				}
+				if got := fmt.Sprint(run("SELECT (SELECT count(*) FROM $t_own), (SELECT last_value FROM $t_own_id_seq), (SELECT last_value FROM $t_ser)").Rows[0]); got != "[3 3 130]" {
+					t.Errorf("after a failure %s", got)
+				}
+			}
+			if err := s.Apply(ctx, plan); err != nil {
+				t.Fatalf("%v\n%v", err, plan)
+			}
+			if got := run("SELECT count(*) FROM pg_depend WHERE objid = '$t_free'::regclass AND deptype IN ('a', 'i')").Rows[0][0]; fmt.Sprint(got) != "0" {
+				t.Error("a table owns the shared sequence now")
+			}
+			var next []string
+			for _, q := range []string{"a (n) VALUES (9) RETURNING id", "b (n) VALUES (9) RETURNING id", "own (n) VALUES (9) RETURNING id, no", "two (n) VALUES (9) RETURNING id, no"} {
+				for _, v := range run("INSERT INTO $t_" + q).Rows[0] {
+					next = append(next, fmt.Sprint(v))
+				}
+			}
+			if got := strings.Join(next, " "); got != c.next {
+				t.Errorf("next numbers %s, want %s", got, c.next)
+			}
+			for table, want := range map[string]string{"a": "", "two": "serial"} { // an export sets the sequence of a serial column, and the structure editor drops it with the default
+				if x := must(s.Columns(ctx, db.ObjRef{Schema: "public", Name: n + "_" + table, Kind: db.KindTable}))[0].Extra; x != want {
+					t.Errorf("%s.id is %q, want %q", table, x, want)
+				}
+			}
+		})
+	}
+}

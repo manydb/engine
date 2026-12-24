@@ -138,6 +138,20 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	if err != nil {
 		return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
 	}
+	isSerial := func(c db.Column) bool { return c.Extra == "serial" }
+	if s.crdb && slices.ContainsFunc(out, isSerial) { // pg_get_serial_sequence also answers for a sequence that the default calls and the column does not own
+		own, err := s.strings(ctx, `SELECT a.attname::text FROM pg_depend d JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+			WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::regclass AND d.deptype = 'a'
+			AND d.objid = pg_get_serial_sequence($2::text, a.attname)::regclass`, qname(ref.Schema, ref.Name), qname(ref.Schema, ref.Name))
+		if err != nil {
+			return nil, fmt.Errorf("sequences of %s: %w", ref.Name, err)
+		}
+		for i := range out {
+			if isSerial(out[i]) && !slices.Contains(own, out[i].Name) {
+				out[i].Extra = ""
+			}
+		}
+	}
 	return out, nil
 }
 
