@@ -89,18 +89,16 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
-	if o.Structure {
-		if req.Ref.Name == "" {
-			return nil, bad("the structure needs a table")
-		}
-		ddl, err := sess.DDL(ctx, req.Ref)
-		if err != nil {
-			return nil, bad("%v", err)
-		}
-		o.DDL = ddl
-	}
 	var write func(io.Writer) error
 	var err error
+	if o.Structure && req.Ref.Name == "" {
+		return nil, bad("the structure needs a table")
+	}
+	if req.Ref.Name != "" {
+		if o, err = export.ForTable(ctx, sess, req.Ref, o); err != nil {
+			return nil, bad("%v", err)
+		}
+	}
 	cut := 0 // query: the file holds this many rows and the query returns more
 	switch req.Mode {
 	case "table":
