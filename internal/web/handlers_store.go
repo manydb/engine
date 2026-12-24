@@ -18,7 +18,7 @@ func (s *Server) history(r *http.Request) (any, error) {
 	if s.o.Hist == nil || q.Get("conn") == "" {
 		return nil, bad("conn is required")
 	}
-	l, err := s.o.Hist.List(q.Get("conn"), q.Get("q"), atoi(q.Get("limit"), 200))
+	l, err := s.o.Hist.List(s.connName(r, q.Get("conn")), q.Get("q"), atoi(q.Get("limit"), 200))
 	if l == nil {
 		l = []store.HistoryEntry{}
 	}
@@ -36,12 +36,12 @@ func (s *Server) deleteHistory(r *http.Request) (any, error) {
 		return nil, bad("conn is required")
 	}
 	if id := q.Get("id"); id != "" {
-		return nil, s.o.Hist.Delete(q.Get("conn"), id)
+		return nil, s.o.Hist.Delete(s.connName(r, q.Get("conn")), id)
 	}
 	if q.Get("all") != "1" {
 		return nil, bad("id is required (pass all=1 to clear the whole history)")
 	}
-	return nil, s.o.Hist.Clear(q.Get("conn"))
+	return nil, s.o.Hist.Clear(s.connName(r, q.Get("conn")))
 }
 
 // queryItem is a list entry: the query plus the ETag a PUT's If-Match expects.
@@ -173,19 +173,19 @@ func queryPath(r *http.Request) (string, error) {
 	return p, nil
 }
 
-func tableKey(r *http.Request) (string, error) {
+func (s *Server) tableKey(r *http.Request) (string, error) {
 	q := r.URL.Query()
 	if q.Get("conn") == "" || q.Get("table") == "" {
 		return "", bad("conn and table are required")
 	}
-	return store.TableKey(q.Get("conn"), q.Get("db"), q.Get("table")), nil
+	return store.TableKey(s.connName(r, q.Get("conn")), q.Get("db"), q.Get("table")), nil
 }
 
 func (s *Server) getTableState(r *http.Request) (any, error) {
 	if err := s.needState(); err != nil { // no state store: an error, not a nil-pointer panic
 		return nil, err
 	}
-	k, err := tableKey(r)
+	k, err := s.tableKey(r)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,7 @@ func (s *Server) putTableState(r *http.Request) (any, error) {
 	if err := s.needState(); err != nil { // no state store: an error, not a nil-pointer panic
 		return nil, err
 	}
-	k, err := tableKey(r)
+	k, err := s.tableKey(r)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +237,7 @@ func (s *Server) shortcuts(r *http.Request) (any, error) {
 	if err := s.needState(); err != nil { // no state store: an error, not a nil-pointer panic
 		return nil, err
 	}
-	c := r.URL.Query().Get("conn")
+	c := s.connName(r, r.URL.Query().Get("conn"))
 	pinned, recent := s.o.State.Pinned(c), s.o.State.Recent(c)
 	if pinned == nil {
 		pinned = []string{}
@@ -256,7 +256,7 @@ func (s *Server) pin(r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	p, err := s.o.State.TogglePin(req.Conn, req.Item)
+	p, err := s.o.State.TogglePin(s.connName(r, req.Conn), req.Item)
 	return map[string]any{"pinned": p}, err
 }
 
@@ -268,7 +268,7 @@ func (s *Server) touch(r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	return nil, s.o.State.Touch(req.Conn, req.Item)
+	return nil, s.o.State.Touch(s.connName(r, req.Conn), req.Item)
 }
 
 // renameQuery renames a saved query ({from, name}: the folder stays, as in the terminal) or moves its file ({from, to}: with
