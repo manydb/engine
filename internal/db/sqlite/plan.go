@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -81,7 +82,7 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 			}
 		}
 		c.Key = slices.Clone(c.Key)
-		for j, kv := range c.Key {
+		for j, kv := range c.Key[:c.Held()] {
 			if t, ok := kv.Val.(time.Time); ok {
 				if c.Key[j].Val, err = stored(ctx, s, c.ObjRef, kv.Col, types[kv.Col], t); err != nil {
 					return nil, err
@@ -89,8 +90,43 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 			}
 		}
 	}
+	for i := range out {
+		if err := heldText(ctx, s, &out[i]); err != nil {
+			return nil, err
+		}
+	}
 	return db.PlanSQL(dialect, out)
 }
+
+// heldText gives the loaded times that c compares (db.Change.Seen) the text that the row holds for them: a query of the editor shows
+// 2024-01-02T03:04:05Z and 2024-01-02 03:04:05 alike. A row that shows another time by now keeps the loaded one, and is not found.
+func heldText(ctx context.Context, s *sqlbase.Session, c *db.Change) error {
+	at := c.Held()
+	for j, kv := range c.Key[at:] {
+		t, parsed := kv.Val.(time.Time)
+		text, _ := kv.Val.(string)
+		if day := len(text) == len(time.DateOnly) && dateType.MatchString(c.Seen[j].Type); !parsed && !day {
+			continue
+		}
+		where, args := db.KeyWhere(dialect, c.Key[:at])
+		col := dialect.Quote(kv.Col)
+		res, err := s.Q(ctx, "SELECT "+col+", +"+col+" FROM "+dialect.QualifiedName(c.ObjRef)+where, args...) // as a query shows it, and as it is stored
+		if err != nil {
+			return fmt.Errorf("look for the row: %w", err)
+		}
+		c.Key = slices.Clone(c.Key)
+		if parsed {
+			c.Key[at+j].Val = timeText(t, c.Seen[j].Type)
+		}
+		if len(res.Rows) == 1 && db.SameShown(res.Rows[0][0], kv.Val) {
+			c.Key[at+j].Val = res.Rows[0][1]
+		}
+	}
+	return nil
+}
+
+// dateType: the declared types whose text the driver parses.
+var dateType = regexp.MustCompile(`(?i)^(date|datetime|timestamp)$`)
 
 // stored finds the text a column holds for a time the driver parsed. SQLite compares dates as text, and one moment has
 // many spellings: 2024-01-02, 2024-01-02 00:00, 2024-01-02T00:00:00Z.

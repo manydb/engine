@@ -107,6 +107,7 @@ func TestExactConditions(t *testing.T) {
 		{mssql, "xml", nil, "[c] IS NULL", ""},
 		{sqlite, "TEXT", "a", `"c" = 'a' COLLATE BINARY`, ""},
 		{duck, "GEOMETRY", "x", "", "c"},
+		{duck, "VARCHAR COLLATE NOCASE", "a", `"c" COLLATE POSIX = 'a'`, ""},
 		{duck, "VARCHAR", "a", `"c" COLLATE POSIX = 'a'`, ""},
 		{PG, "citext", "a", `CAST("c" AS TEXT) = 'a'`, ""},
 		{PG, "integer[]", "{1}", `CAST("c" AS TEXT) = '{1}'`, ""},
