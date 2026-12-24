@@ -173,7 +173,7 @@ func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
 		title += fmt.Sprintf(" in %d rows", rows)
 	}
 	ws.a.push(newCellEdit(title, g.shown(g.cur(), g.col), func(text string) tea.Cmd {
-		n := g.SetColumn(text) // rows that really changed (not deleted ones, not ones already holding the text)
+		n := g.SetColumn(typedOver(g.cur().Cur[g.col], text)) // rows that really changed (not deleted ones, not ones already holding the text)
 		if n == 0 {
 			return nil
 		}

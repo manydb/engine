@@ -149,14 +149,15 @@ func (g *Grid) cellString(r *gridRow, c int, w int) string {
 	return cellDisplay(r.Cur[c], w)
 }
 
-// shown is the value of the cell (r, c) as it is read and typed: the text of a geometry, and any other value itself.
+// shown is the value of the cell (r, c) as it is read and typed: the text of a geometry, the bytes of a text that
+// is not UTF-8, and any other value itself.
 func (g *Grid) shown(r *gridRow, c int) any {
 	if g.DecodeSpatial {
 		if s, ok := g.wktCell(r, c); ok {
 			return s
 		}
 	}
-	return r.Cur[c]
+	return db.Unicode(r.Cur[c])
 }
 
 // HeaderAt maps a screen column x (0 = the grid's left edge) to the column header under it. edge is true

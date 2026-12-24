@@ -36,7 +36,7 @@ func encodeJSON(w io.Writer, v any) error {
 			if j > 0 {
 				b.WriteByte(',')
 			}
-			if _, err := writeCell(b, v); err != nil {
+			if err := writeCell(b, v); err != nil {
 				return err
 			}
 		}
@@ -49,7 +49,7 @@ func encodeJSON(w io.Writer, v any) error {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			if _, err := writeCell(b, d); err != nil {
+			if err := writeText(b, d); err != nil {
 				return err
 			}
 		}
@@ -59,19 +59,26 @@ func encodeJSON(w io.Writer, v any) error {
 	return b.Flush()
 }
 
-// writeCell writes a cell as toJSON gives it: null, or the text of db.FormatValue.
-func writeCell(b *bufio.Writer, v any) (int, error) {
+// writeCell writes a cell as toJSON gives it: null, or its sentText.
+func writeCell(b *bufio.Writer, v any) error {
 	if db.IsNull(v) {
-		return b.WriteString("null")
+		_, err := b.WriteString("null")
+		return err
 	}
-	if raw, ok := v.([]byte); ok {
+	if raw, ok := db.Unicode(v).([]byte); ok {
 		b.WriteString(`"\\x`)
 		hex.NewEncoder(b).Write(raw)
-		return b.WriteString(`"`)
+		_, err := b.WriteString(`"`)
+		return err
 	}
-	t, err := json.Marshal(db.FormatValue(v))
+	return writeText(b, db.FormatValue(v))
+}
+
+func writeText(b *bufio.Writer, s string) error {
+	t, err := json.Marshal(s)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return b.Write(t)
+	_, err = b.Write(t)
+	return err
 }

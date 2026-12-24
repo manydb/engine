@@ -429,6 +429,23 @@ func sameValue(a, b any) bool {
 	return db.FormatValue(a) == db.FormatValue(b)
 }
 
+// notText: v is a text that is not UTF-8. It is shown and edited as \x and hex digits, as binary data is (db.Unicode).
+func notText(v any) bool {
+	s, ok := v.(string)
+	return ok && !utf8.ValidString(s)
+}
+
+// typedOver is v as it is stored in the place of old: where that is a text that is not UTF-8, \x and hex digits are the bytes of a text. Digits
+// that are none stay for BadCell.
+func typedOver(old, v any) any {
+	if notText(old) {
+		if b, err := db.EditedValue(v, old, "", ""); err == nil {
+			return b
+		}
+	}
+	return v
+}
+
 // fixed says why the cursor cell takes no value although the rows can be edited, nil when it takes one.
 func (g *Grid) fixed() error {
 	if g.col < len(g.Cols) && g.Cols[g.col].Computed {
@@ -463,6 +480,7 @@ func (g *Grid) SetCell(v any) bool {
 	}
 	g.snapshot()
 	r = g.own(g.row)
+	v = typedOver(r.Cur[g.col], v)
 	r.Cur[g.col] = v
 	if r.State == rowNew || !sameValue(v, r.Orig[g.col]) {
 		r.Dirty[g.col] = true
@@ -488,7 +506,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 	for _, i := range g.selectedRows() {
 		if r := g.Rows[i]; r.State != rowDeleted {
 			if v, ok := fn(r.Cur[g.col]); ok {
-				hits = append(hits, hit{i, v})
+				hits = append(hits, hit{i, typedOver(r.Cur[g.col], v)})
 			}
 		}
 	}
@@ -1450,12 +1468,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			vals := make([]string, 0, len(list))
 			for _, c := range list {
-				v := cell(r, c)
-				lit := d.Literal(db.Unicode(v))
-				if s, ok := v.(string); ok && d.Name == "sqlite" && !utf8.ValidString(s) { // X'…' alone is a BLOB
-					lit = "CAST(" + lit + " AS TEXT)"
-				}
-				vals = append(vals, lit)
+				vals = append(vals, d.UnicodeLiteral(cell(r, c)))
 			}
 			fmt.Fprintf(&b, "INSERT INTO %s (%s) VALUES (%s);\n", d.Quote(table), strings.Join(qn, ", "), strings.Join(vals, ", "))
 		}
@@ -2038,9 +2051,9 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		if !in[c] || row.State == rowDeleted || isSpecial(row.Cur[c]) {
 			return
 		}
-		raw := db.FormatValue(row.Cur[c]) // not cellText: that folds line breaks
+		raw := db.FormatValue(db.Unicode(row.Cur[c])) // not cellText: that folds line breaks
 		if v, ok := s.replaceIn(raw, with); ok && v != raw {
-			if g.Cols[c].Computed || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
+			if g.Cols[c].Computed || notText(row.Cur[c]) || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
 				skipped++
 				return
 			}

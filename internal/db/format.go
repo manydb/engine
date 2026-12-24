@@ -81,11 +81,20 @@ var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
 // A SQLite column declared without a type stores what it is given, so there a number stays a number.
 // \x with anything else behind it is refused: it is a slip, and stored as text it would replace the bytes.
+// A text that is not UTF-8 is shown and edited the same way (see Unicode), and stays a text.
 // A geometry is shown and edited as text (see WKT), which becomes bytes too: those of MySQL for a spatial column of its own,
 // and in the layout they had for a cell that held a geometry.
 func EditedValue(v, orig any, colType, dialect string) (any, error) {
 	s, ok := v.(string)
+	was, _ := orig.(string)
+	notText := !utf8.ValidString(was)
 	if !ok {
+		if b, bin := v.([]byte); bin && notText { // edited in a hex view
+			return string(b), nil
+		}
+		return v, nil
+	}
+	if !utf8.ValidString(s) { // the value itself, not typed
 		return v, nil
 	}
 	if colType == "" {
@@ -115,12 +124,15 @@ func EditedValue(v, orig any, colType, dialect string) (any, error) {
 		}
 		return geomValue(s, l)
 	}
-	if !bin && !spatial && !binaryType.MatchString(colType) {
+	if !bin && !notText && !spatial && !binaryType.MatchString(colType) {
 		return v, nil
 	}
 	b, err := hex.DecodeString(s[2:])
 	if err != nil {
 		return nil, errors.New("not whole bytes: \\x is followed by two hex digits for each byte")
+	}
+	if notText {
+		return string(b), nil
 	}
 	return b, nil
 }

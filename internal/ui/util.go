@@ -156,7 +156,7 @@ func cellText(v any) string {
 	if v == nil {
 		return "NULL"
 	}
-	switch x := v.(type) {
+	switch x := db.Unicode(v).(type) {
 	case string:
 		return oneLine(x)
 	default:
@@ -172,7 +172,7 @@ func cellText(v any) string {
 		if e, ok := x.(db.Expr); ok {
 			return string(e)
 		}
-		return oneLine(db.FormatValue(v))
+		return oneLine(db.FormatValue(x))
 	}
 }
 

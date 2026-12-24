@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
@@ -623,10 +624,11 @@ type resultJSON struct {
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
 	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
 	Shown      shownCells  `json:"shown,omitempty"`
+	NotText    cellMarks   `json:"notText,omitempty"` // the cells whose text is not UTF-8
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
-// toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
+// toJSON renders cells with sentText; SQL NULL stays JSON null.
 func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 	pk, computed, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
@@ -647,13 +649,13 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 		cells := make([]*string, len(row))
 		for j, v := range row {
 			if !db.IsNull(v) {
-				t := db.FormatValue(v)
+				t := sentText(v)
 				cells[j] = &t
 			}
 		}
 		out.Cells[i] = cells
 	}
-	out.Shown = shownOf(res)
+	out.Shown, out.NotText = shownOf(res), notTextOf(res.Rows)
 	return out
 }
 
@@ -696,6 +698,39 @@ func (c shownCells) part(from, n int) shownCells {
 	for i := range n {
 		if row, ok := c[from+i]; ok {
 			out[i] = row
+		}
+	}
+	return out
+}
+
+// sentText is a cell as the browser gets it. JSON holds only Unicode: a text that is not UTF-8 goes as \x and hex digits, as binary data does.
+func sentText(v any) string { return db.FormatValue(db.Unicode(v)) }
+
+// cellMarks are the columns of some cells, by row.
+type cellMarks map[int][]int
+
+// notTextOf marks the texts that are not UTF-8: what the page has for them reads like binary data, or like a text that itself reads \x…
+func notTextOf(rows [][]any) cellMarks {
+	var out cellMarks
+	for i, row := range rows {
+		for j, v := range row {
+			if s, ok := v.(string); ok && !utf8.ValidString(s) {
+				if out == nil {
+					out = cellMarks{}
+				}
+				out[i] = append(out[i], j)
+			}
+		}
+	}
+	return out
+}
+
+// part is the marks of n rows from row from on, which is row 0 of it.
+func (c cellMarks) part(from, n int) cellMarks {
+	out := cellMarks{}
+	for i := range n {
+		if cols, ok := c[from+i]; ok {
+			out[i] = cols
 		}
 	}
 	return out
@@ -751,7 +786,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	head := *res
 	head.Rows = nil
 	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
-	out.rows, out.Shown, out.DocsLeft = nonNil(res.Rows), shownOf(res), left
+	out.rows, out.Shown, out.NotText, out.DocsLeft = nonNil(res.Rows), shownOf(res), notTextOf(res.Rows), left
 	if out.Next, out.Prev = next, prev; res.Walked != nil {
 		if out.Walked = res.Walked; res.Walked.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
 			q.Offset, q.At = 0, nil

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Dialect carries the per-engine SQL spelling the shared planner/filter code needs.
@@ -197,6 +198,18 @@ func (d Dialect) BytesLiteral(b []byte) string {
 		return fmt.Sprintf("FROM_HEX('%x')", b)
 	}
 	return fmt.Sprintf("'\\x%x'", b)
+}
+
+// UnicodeLiteral is Literal for a place that holds nothing but Unicode text: a text that is not UTF-8 is written by its bytes.
+func (d Dialect) UnicodeLiteral(v any) string {
+	s, ok := v.(string)
+	if !ok || utf8.ValidString(s) {
+		return d.Literal(v)
+	}
+	if d.Name == "sqlite" { // X'…' alone is a BLOB
+		return "CAST(" + d.BytesLiteral([]byte(s)) + " AS TEXT)"
+	}
+	return d.BytesLiteral([]byte(s))
 }
 
 // bigQueryText: a doubled quote is two strings in a row to BigQuery, and a '...' string cannot span lines.

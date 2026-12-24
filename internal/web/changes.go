@@ -2,17 +2,24 @@ package web
 
 import (
 	"cmp"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"manydb/internal/db"
 )
 
-// Val is an edited cell: a JSON string, null, {"$":"null"|"default"|"empty"} or {"$expr":"NOW()"}.
+// Val is an edited cell: a JSON string, null, {"$":"null"|"default"|"empty"}, {"$expr":"NOW()"} or
+// {"$text":"61ff62"}: a text that is not UTF-8, by its bytes.
 type Val struct{ V any }
+
+// rawText is a text that came by its bytes: it is stored as it is, whatever it reads like.
+type rawText string
 
 func (v *Val) UnmarshalJSON(b []byte) error {
 	if len(b) == 0 {
@@ -43,6 +50,14 @@ func (v *Val) UnmarshalJSON(b []byte) error {
 			v.V = db.Expr(strings.TrimSpace(e))
 			return nil
 		}
+		if digits, ok := m["$text"]; ok {
+			b, err := hex.DecodeString(digits)
+			if err != nil {
+				return fmt.Errorf("$text must be two hex digits for each byte")
+			}
+			v.V = rawText(b)
+			return nil
+		}
 		switch m["$"] {
 		case "null":
 			v.V = db.Null
@@ -51,7 +66,7 @@ func (v *Val) UnmarshalJSON(b []byte) error {
 		case "empty":
 			v.V = db.Empty
 		default:
-			return fmt.Errorf(`special value must be {"$":"null|default|empty"} or {"$expr":"..."}`)
+			return fmt.Errorf(`special value must be {"$":"null|default|empty"}, {"$expr":"..."} or {"$text":"<hex>"}`)
 		}
 	default: // numbers and booleans travel as their text, like the TUI's edit buffer
 		v.V = string(b)
@@ -185,6 +200,42 @@ func (s *Server) wholeResult(ss *session, r *http.Request) (any, error) {
 	return toJSON(&out, ss.o.Sess.Caps().Dialect, c.cols), nil
 }
 
+// shownText is the text that is not UTF-8 which one of vals, the loaded cells of a column, shows as s (sentText). A page that knows of
+// these texts sends their bytes (rawText); an older one sends what it shows, for a copied row too. It is refused where that can mean two values.
+func shownText(vals func() []any, s string) (text string, ok bool, err error) {
+	digits, marked := strings.CutPrefix(s, `\x`)
+	b, notHex := hex.DecodeString(digits)
+	if bytesOf := marked && notHex == nil && !utf8.Valid(b); !bytesOf && !strings.ContainsRune(s, utf8.RuneError) {
+		return "", false, nil
+	}
+	same := false
+	for _, v := range vals() {
+		t, isText := v.(string)
+		switch {
+		case !isText:
+		case replacedBytes(t, s):
+			return "", false, errReplaced
+		case t == s:
+			same = true
+		case marked && t == string(b):
+			ok = true
+		}
+	}
+	if ok && same {
+		return "", false, errors.New("the page has both a text that is not UTF-8 and a text that reads like its bytes; change one of them first")
+	}
+	return string(b), ok, nil
+}
+
+var errReplaced = errors.New("the stored text is not UTF-8, and this is that text with \uFFFD in the place of its bytes, so it was not taken; reload the table")
+
+// replacedBytes: s is old as JSON makes it, with U+FFFD in the place of each byte that is not UTF-8. A page that was loaded from an
+// earlier version can still hold such a text.
+func replacedBytes(old any, s string) bool {
+	t, ok := old.(string)
+	return ok && !utf8.ValidString(t) && s == string([]rune(t))
+}
+
 // buildChanges is the server-side twin of ui.Grid.Changes: keys come from the cached original
 // values, deletes run first and inserts last so a freed key can be reused.
 func buildChanges(c *cached, req editReq) ([]db.Change, error) {
@@ -229,7 +280,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		kv := make([]db.KeyVal, len(keyCols))
 		for j, ci := range keyCols {
 			kv[j] = db.KeyVal{Col: c.res.Columns[ci].Name, Val: c.res.Rows[row][ci]}
-			if w, seen := want[kv[j].Col]; want != nil && (seen || !shared) && w != db.FormatValue(kv[j].Val) {
+			if w, seen := want[kv[j].Col]; want != nil && (seen || !shared) && w != sentText(kv[j].Val) {
 				return nil, bad("row %d no longer matches what was edited (%s changed); reload the table", row, kv[j].Col)
 			}
 		}
@@ -250,6 +301,17 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		types[col.Name] = col.Type
 	}
 	cols := c.res.Columns
+	loaded := func(i int) []any { // the values of cols[i] on the page
+		rows := c.res.Rows
+		if i >= len(c.res.Columns) {
+			i, rows = slices.IndexFunc(req.whole.Columns, func(h db.ResultColumn) bool { return h.Name == cols[i].Name }), req.whole.Rows
+		}
+		out := make([]any, len(rows))
+		for r, row := range rows {
+			out[r] = row[i]
+		}
+		return out
+	}
 	set := func(m map[string]Val, orig []any, copied bool) ([]db.KeyVal, error) { // orig: the row as loaded, for a new one the row it is a copy of, or nil
 		for n := range m {
 			if _, ok := idx[n]; !ok {
@@ -266,8 +328,12 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 				if orig != nil {
 					old = orig[i]
 				}
+				if t, ok := v.V.(rawText); ok {
+					out = append(out, db.KeyVal{Col: col.Name, Val: string(t)})
+					continue
+				}
 				s, isText := v.V.(string)
-				if copied && isText && !db.IsNull(old) && s == db.FormatValue(old) { // as it was copied: the text does not say what is stored
+				if copied && isText && !db.IsNull(old) && (s == sentText(old) || replacedBytes(old, s)) { // as it was copied: the text does not say what is stored
 					out = append(out, db.KeyVal{Col: col.Name, Val: old})
 					continue
 				}
@@ -278,6 +344,16 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 					}
 					out = append(out, db.KeyVal{Col: col.Name, Val: old})
 					continue
+				}
+				if isText {
+					t, ok, err := shownText(func() []any { return loaded(i) }, s)
+					if err != nil {
+						return nil, bad("column %q: %v", col.Name, err)
+					}
+					if ok {
+						out = append(out, db.KeyVal{Col: col.Name, Val: t})
+						continue
+					}
 				}
 				val, err := db.EditedValue(v.V, old, cmp.Or(col.Type, types[col.Name]), req.dialect)
 				if err != nil {
