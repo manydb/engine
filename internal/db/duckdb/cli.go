@@ -27,6 +27,7 @@ type cli struct {
 	bin, path string
 	readOnly  bool
 	quiet     bool      // the tool logs warnings, to stdout and so in front of the JSON: every script turns that off (an older tool has no such setting)
+	triggers  bool      // the engine has them
 	file      *fileLock // shared by every session on the file
 }
 
@@ -169,6 +170,11 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	if len(stmts) == 0 {
 		return 0, nil
 	}
+	if atomic {
+		if ran, done, err := c.runBulk(ctx, stmts); done {
+			return ran, err
+		}
+	}
 	var b strings.Builder
 	if atomic {
 		b.WriteString("BEGIN TRANSACTION;\n")
@@ -191,14 +197,7 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	if err == nil {
 		return len(stmts), nil
 	}
-	ran := 0
-	if sets, _ := parseSets(out); sets != nil {
-		for _, s := range sets {
-			if len(s.names) == 1 && s.names[0] == stepCol && len(s.rows) == 1 {
-				ran = int(sqlbase.Int(s.cells(nil)[0][0]))
-			}
-		}
-	}
+	ran := c.finished(out)
 	if ran >= len(stmts) { // every statement ran and the COMMIT failed
 		ran = len(stmts) - 1
 		if atomic && ctx.Err() != nil { // the tool was stopped somewhere in the COMMIT
@@ -206,6 +205,17 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 		}
 	}
 	return ran, err
+}
+
+// finished is the last marker in what a script printed.
+func (c *cli) finished(out []byte) (ran int) {
+	sets, _ := parseSets(out)
+	for _, s := range sets {
+		if len(s.names) == 1 && s.names[0] == stepCol && len(s.rows) == 1 {
+			ran = int(sqlbase.Int(s.cells(nil)[0][0]))
+		}
+	}
+	return ran
 }
 
 // Ping only looks whether the file and the tool are still there: no connection is kept, and opening the file would hold up others.

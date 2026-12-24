@@ -362,7 +362,7 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if req.Seed == 0 {
 		req.Seed = time.Now().UnixNano()
 	}
-	changes, err := tools.FakeFor(req.Ref, ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
+	changes, err := tools.FakeFor(ctx, ss.o.Sess, req.Ref, cols, req.N, req.Seed)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

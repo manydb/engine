@@ -70,6 +70,8 @@ type sidebar struct {
 	queries     []store.Query
 	hist        []store.HistoryEntry
 	histMore    bool               // hist is only the newest histLimit entries
+	histOld     bool               // something was added since hist was read; an open History tab reads it again (followHistory)
+	histBusy    bool               // hist is being read
 	past        *pastSearch        // the search of the filter's text in the whole history
 	cols        map[string]bool    // tables whose columns are shown (sidebar.show_columns), by objKey
 	qsort       string             // saved-queries order: name | created | modified
