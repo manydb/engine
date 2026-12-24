@@ -116,6 +116,27 @@ func TestInvisibleColumns(t *testing.T) {
 	}
 }
 
+// #1095: ClickHouse computes m and al, so a SQL file never has them; e is only there to be named in an INSERT, and is in no file.
+func TestClickHouseComputedColumns(t *testing.T) {
+	cols := []db.Column{{Name: "id"}, {Name: "m", Extra: "MATERIALIZED id * 2", Invisible: true}, {Name: "e", Extra: "EPHEMERAL ''", Invisible: true}, {Name: "al", Extra: "ALIAS id * 3", Invisible: true}}
+	d, _ := db.DialectFor("clickhouse")
+	for _, asked := range []bool{false, true} {
+		want := withInvisible(cols, Options{Invisible: asked})
+		if left := strings.Join(leftOut(cols, want), ","); strings.Join(want, ",") != map[bool]string{true: "id,m,al"}[asked] || left != map[bool]string{false: "m,al"}[asked] {
+			t.Errorf("%v: %v, left out %s", asked, want, left)
+		}
+		var b bytes.Buffer
+		e := &sqlEnc{w: &b, d: d, o: Options{Table: "t"}}
+		list, err := e.columns(cols, want)
+		if err != nil || strings.Join(list, ",") != "id" {
+			t.Errorf("%v %v", list, err)
+		}
+		if err := e.head(list, []string{"uint32"}); err != nil || b.String() != "-- MATERIALIZED and ALIAS columns, not in this file: m, al\n" {
+			t.Errorf("%q %v", b.String(), err)
+		}
+	}
+}
+
 // #980: a value for a period column is refused, so a SQL file never has one, and says so of the HIDDEN ones, asked for or not. The
 // server drops the table only when it no longer keeps its history.
 func TestPeriodColumns(t *testing.T) {

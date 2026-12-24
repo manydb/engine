@@ -90,17 +90,24 @@ func RestColumns(caps Capabilities, cols []Column, shown []ResultColumn) bool {
 	})
 }
 
-// WholeColumns is the RowQuery.Columns that reads all of cols: their names when one is INVISIBLE, because SELECT * leaves it
-// out, else none.
+// WholeColumns is the RowQuery.Columns that reads all of cols but the Derived ones: their names when one is INVISIBLE, because
+// SELECT * leaves it out, else none.
 func WholeColumns(cols []Column) []string {
-	if !slices.ContainsFunc(cols, func(c Column) bool { return c.Invisible }) {
+	if !LeavesOut(cols) {
 		return nil
 	}
-	names := make([]string, len(cols))
-	for i, c := range cols {
-		names[i] = c.Name
+	var names []string
+	for _, c := range cols {
+		if !c.Derived() {
+			names = append(names, c.Name)
+		}
 	}
 	return names
+}
+
+// LeavesOut says whether SELECT * leaves out a column that a whole row needs.
+func LeavesOut(cols []Column) bool {
+	return slices.ContainsFunc(cols, func(c Column) bool { return c.Invisible && !c.Derived() })
 }
 
 // ReadWhole reads rows of a query on one table again, by the table's key and with all of its columns; shown are the names of

@@ -11,6 +11,7 @@ import (
 type lineEdit struct {
 	r      []rune
 	pos    int
+	start  int  // the first character of the last View
 	Secret bool // render as bullets (passwords)
 	Lines  bool // a cell: pasted line breaks and tabs stay (drawn ⏎ and →), a field turns them into blanks
 }
@@ -99,6 +100,17 @@ func (l *lineEdit) Handle(msg tea.Msg) bool {
 	return false
 }
 
+// clickAt puts the cursor on the character drawn at column x of the last View, or at the end behind the text.
+func (l *lineEdit) clickAt(x int) {
+	shown := l.r
+	if l.Secret {
+		shown = []rune(strings.Repeat("•", len(l.r)))
+	}
+	shown = drawn(shown)
+	at := min(l.start, len(shown))
+	l.pos = at + charAt(shown[at:], max(0, x))
+}
+
 // View renders the text with a reverse-video cursor, scrolled to fit w cells.
 func (l *lineEdit) View(w int, th Theme, focused bool) string {
 	shown := l.r
@@ -124,6 +136,7 @@ func (l *lineEdit) View(w int, th Theme, focused bool) string {
 		}
 		start = p
 	}
+	l.start = start
 	before := string(shown[start:l.pos])
 	after := ""
 	if rest := w - 1 - width(before) - width(cur); rest > 0 && end < len(shown) {

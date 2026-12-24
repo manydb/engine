@@ -56,6 +56,8 @@ type settingsDlg struct {
 	find    bool
 	msg     string // the last save / validation message
 	msgErr  bool
+	listY   int // the first line of the list in the last View, and how many rows it drew
+	listN   int
 }
 
 func (a *App) settingsDialog() tea.Cmd { // replaces the $EDITOR hand-off of App.settings (kept for "e")
@@ -383,6 +385,7 @@ func (s *settingsDlg) View(th Theme, maxW, maxH int) string {
 		body = append(body, "")
 	}
 	end := min(len(rows), s.top+vis)
+	s.listY, s.listN = len(body), end-s.top
 	for i := s.top; i < end; i++ {
 		r := rows[i]
 		switch {

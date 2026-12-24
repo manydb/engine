@@ -51,10 +51,10 @@ func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 	h.want("one file each")
 	h.wantNot("INVISIBLE")
 	h.press("esc")
-	for _, dialect := range []string{"mysql", "mssql"} {
+	for dialect, word := range map[string]string{"mysql": "INVISIBLE", "mssql": "INVISIBLE", "clickhouse": "MATERIALIZED and ALIAS"} {
 		h.a.ws().caps.Dialect = dialect
 		h.pump(h.a.ws().exportTables(refs))
-		h.want("Include INVISIBLE columns, if any")
+		h.want("Include " + word + " columns, if any")
 		h.press("esc")
 	}
 	h.a.ws().caps.Dialect, h.a.ws().conn.Driver = "postgres", config.Cockroach
@@ -73,4 +73,32 @@ func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 			t.Errorf("%s: %+v", on, h.fake.lastQuery)
 		}
 	}
+}
+
+// #1095: the columns that ClickHouse computes are offered like INVISIBLE ones, an EPHEMERAL one is not. They do not stop an edit of a
+// row without a unique key, which is matched on every other column, and the export says that the file does not have them.
+func TestComputedColumnsOfClickHouse(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.moreCols = []db.Column{{Name: "m", Type: "UInt32", Extra: "MATERIALIZED id * 2", Invisible: true}, {Name: "e", Type: "String", Extra: "EPHEMERAL ''", Invisible: true}}
+	h.openCustomers()
+	w := h.a.ws()
+	w.caps.Dialect = "clickhouse"
+	tt := w.tab().(*tableTab)
+	tt.cols = slices.Clone(tt.cols)
+	for i := range tt.cols {
+		tt.cols[i].KeyNotUnique = tt.cols[i].PK
+	}
+	if !tt.keyVisible([]db.ResultColumn{{Name: "id"}, {Name: "name"}, {Name: "email"}}) {
+		t.Error("the rows cannot be edited")
+	}
+	tt.hidden = map[string]bool{"m": true} // from a version whose grid had it
+	if tt.pruneHidden(); len(tt.hidden) != 0 {
+		t.Errorf("%v", tt.hidden)
+	}
+	h.prefix("E")
+	h.want("Include MATERIALIZED and ALIAS columns (m)")
+	setField(t, h, "path", filepath.Join(t.TempDir(), "out.csv"))
+	h.press("enter")
+	h.want("columns, not in the file: m") // the word goes by the session, which is not a ClickHouse one here
 }

@@ -295,6 +295,15 @@ func (t *docTree) input(key string) {
 	}
 }
 
+// clickAt puts the cursor on the row drawn at line y; false where there is none.
+func (t *docTree) clickAt(y int) bool {
+	if y < 0 || t.top+y >= len(t.rows()) {
+		return false
+	}
+	t.sel = t.top + y
+	return true
+}
+
 func (t *docTree) view(th Theme, W, H int) string {
 	rows := t.rows()
 	t.sel = clamp(t.sel, 0, max(0, len(rows)-1))
@@ -451,6 +460,7 @@ type quickLookDlg struct {
 	onSave   func([]byte) tea.Cmd // set when the cell can be written back
 	info     string               // header line of a binary cell: size, "image/png 640×480", "PDF, 12 bytes"
 	note     string               // footer line under it
+	treeN    int                  // how many rows of the tree the last View drew
 	full     string               // the whole value when text was truncated for display: c copies this
 }
 
@@ -553,7 +563,9 @@ func (q *quickLookDlg) View(th Theme, maxW, maxH int) string {
 	vis := max(4, maxH-8)
 	var body []string
 	hint := "c: copy   Esc: close"
+	q.treeN = 0
 	if !q.raw {
+		q.treeN = min(vis, len(q.tree.rows()))
 		body = strings.Split(q.tree.view(th, w-4, min(vis, len(q.tree.rows()))), "\n") // the box hugs the tree
 		hint = "↑↓: move   ↵: fold   E/C: expand/collapse all   r: raw text   m: minify   " + hint
 	} else {
