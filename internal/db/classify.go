@@ -209,22 +209,101 @@ var writeWords = map[string]bool{"INSERT": true, "UPDATE": true, "DELETE": true,
 	"ALTER": true, "TRUNCATE": true, "REPLACE": true, "UPSERT": true, "INTO": true, "GRANT": true, "REVOKE": true, "COPY": true,
 	"EXECUTE": true, "CALL": true, "DO": true} // standalone VACUUM/SET/... are already non-SELECT first tokens
 
-// hasWrite reports a write keyword; REPLACE( is the string function, not the statement, and [SHOW CREATE TABLE t] reads.
-func hasWrite(ts []tok) bool {
+// hasWrite reports a word that starts a statement that writes. The same words are functions, and names where the dialect
+// does not reserve them: they are passed over only where no statement can start. What cannot be told stays a write.
+func hasWrite(dialect string, ts []tok) bool {
+	at := func(i int) string {
+		if i < 0 || i >= len(ts) {
+			return ""
+		}
+		return strings.ToUpper(ts[i].s)
+	}
+	inQuery := []bool{false} // for each open bracket: a query has begun in it, so what follows a comma there is an expression or a table
 	for i, t := range ts {
-		w := strings.ToUpper(t.s)
-		if !t.word || !writeWords[w] {
+		top := len(inQuery) - 1
+		switch t.s {
+		case "(", "[":
+			inQuery = append(inQuery, false)
+		case ")", "]":
+			if inQuery = inQuery[:top]; top == 0 { // ts starts inside a bracket
+				inQuery = []bool{false}
+			}
+		}
+		if !t.word {
 			continue
 		}
-		if w == "REPLACE" && i+1 < len(ts) && ts[i+1].s == "(" {
+		w, prev := strings.ToUpper(t.s), at(i-1)
+		if (w == "SELECT" || w == "FROM") && !beforeCTEName[prev] {
+			inQuery[top] = true
+		}
+		if !writeWords[w] || w == "CREATE" && prev == "SHOW" && (i == 1 || at(i-2) == "(" || at(i-2) == "[") {
 			continue
 		}
-		if w == "CREATE" && i > 0 && strings.EqualFold(ts[i-1].s, "SHOW") && (i == 1 || ts[i-2].s == "(" || ts[i-2].s == "[") {
+		if w != "INTO" && (writeFunction(dialect, w, at(i+1)) || nameThere(dialect, ts, i, at, inQuery[top])) {
 			continue
 		}
 		return true
 	}
 	return false
+}
+
+// writeFunction tells the functions TRUNCATE(x, 1), REPLACE(..), MySQL's INSERT(..) and ClickHouse's merge(..) from the
+// statements: none of those has a bracket right behind its first word.
+func writeFunction(dialect, w, next string) bool {
+	if next != "(" {
+		return false
+	}
+	switch w {
+	case "REPLACE", "TRUNCATE":
+		return true
+	case "INSERT":
+		return dialect == "mysql" || dialect == "snowflake"
+	case "MERGE":
+		return dialect == "clickhouse"
+	}
+	return false
+}
+
+// beforeCTEName are the words and characters in a WITH that a name follows, even one called select.
+var beforeCTEName = map[string]bool{"WITH": true, "RECURSIVE": true, ",": true, "AS": true, ".": true, "BY": true, "SET": true, "CYCLE": true, "USING": true}
+
+// beforeName are the words and characters that an expression or a table follows in a query.
+var beforeName = map[string]bool{"SELECT": true, "FROM": true, "JOIN": true, "DISTINCT": true, "WHERE": true, "AND": true, "OR": true, "NOT": true, "ON": true, "HAVING": true,
+	"WHEN": true, "THEN": true, "ELSE": true, "CASE": true, ",": true, "=": true, "<": true, "+": true, "-": true, "/": true, "|": true}
+
+// cteBefore are the words and brackets in front of a WITH that begins the CTEs of a query.
+var cteBefore = map[string]bool{"(": true, "[": true, ")": true, "ANALYZE": true, "ANALYSE": true, "VERBOSE": true}
+
+// nameThere says whether the write word at i can only be the name of a column, an alias or a CTE. Of what
+// follows it only AS and the characters listed count: a table can stand there (UPDATE t), OR (SQLite's UPDATE OR IGNORE t)
+// and even a dot (MySQL's UPDATE .t).
+func nameThere(dialect string, ts []tok, i int, at func(int) string, inQuery bool) bool {
+	switch prev := at(i - 1); {
+	case prev == ">" && (at(i-2) == "|" || at(i-2) == ">"): // an operator that chains statements, as BigQuery's |>
+		return false
+	case prev == "FOR" || prev == "KEY": // FOR UPDATE, FOR NO KEY UPDATE
+		return false
+	case prev == "WITH" && i > 1 && !cteBefore[at(i-2)]: // a WITH in the middle of a statement begins no CTE
+		return false
+	}
+	switch at(i + 1) {
+	case "AS", ",", ")", "=", "<", ">", "+", "-", "/", "|":
+		return true
+	case ":":
+		return at(i+2) == ":"
+	}
+	switch prev := at(i - 1); prev {
+	case "AS":
+		return true
+	case ".": // of t.update, not of the number in 1.
+		return i > 1 && (ts[i-2].word && !(ts[i-2].s[0] >= '0' && ts[i-2].s[0] <= '9') || ts[i-2].s == "\"" || ts[i-2].s == "`")
+	case "*":
+		return inQuery && dialect == "clickhouse" && at(i) == "REPLACE" // SELECT * REPLACE x + 1 AS x
+	case "BY":
+		return at(i-2) == "ORDER" || at(i-2) == "GROUP" || at(i-2) == "PARTITION"
+	default:
+		return inQuery && beforeName[prev]
+	}
 }
 
 // ReturnsRows reports a write that answers with rows: a RETURNING clause, or T-SQL's OUTPUT. The word counts as a
@@ -414,17 +493,19 @@ func sqlReadOnly(lexer, stmt string) bool {
 		}
 		return !hasAny(up, "INTO")
 	case "SHOW", "DESCRIBE", "DESC", "EXISTS":
-		return dialect != "mysql" || up[0][0] != 'D' || explainReads(ts[1:]) // MySQL's DESC is EXPLAIN
+		return dialect != "mysql" || up[0][0] != 'D' || explainReads(dialect, ts[1:]) // MySQL's DESC is EXPLAIN
 	case "FROM": // ClickHouse and DuckDB: FROM t SELECT a
-		return (dialect == "clickhouse" || dialect == "duckdb") && !hasWrite(ts)
+		return (dialect == "clickhouse" || dialect == "duckdb") && !hasWrite(dialect, ts)
 	case "PIVOT", "PIVOT_WIDER", "PIVOT_LONGER", "UNPIVOT", "SUMMARIZE":
-		return dialect == "duckdb" && !hasWrite(ts)
+		return dialect == "duckdb" && !hasWrite(dialect, ts)
 	case "WITH":
-		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
+		return !hasWrite(dialect, ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
-		return explainReads(ts[1:])
+		return explainReads(dialect, ts[1:])
 	case "PRAGMA":
 		return pragmaReads(dialect, up[1:])
+	case "CHECKSUM", "HELP": // CHECKSUM TABLE t, HELP 'topic'
+		return dialect == "mysql" && (up[0] == "HELP" || len(up) > 1 && up[1] == "TABLE")
 	}
 	return false
 }
@@ -489,7 +570,7 @@ var readVerbs = map[string]bool{"SELECT": true, "WITH": true, "VALUES": true, "T
 
 // explainReads judges what follows EXPLAIN. Without ANALYZE nothing runs. An option in quotes can be ANALYZE as well:
 // EXPLAIN ("analyze") DELETE FROM t deletes.
-func explainReads(ts []tok) bool {
+func explainReads(dialect string, ts []tok) bool {
 	up := upper(ts)
 	runs, i := hasAny(up, "ANALYZE", "ANALYSE"), 0
 options:
@@ -514,7 +595,7 @@ options:
 	for i < len(ts) && ts[i].s == "(" {
 		i++
 	}
-	return i < len(ts) && readVerbs[up[i]] && !hasWrite(ts)
+	return i < len(ts) && readVerbs[up[i]] && !hasWrite(dialect, ts)
 }
 
 var tsqlWriteWords = map[string]bool{}
@@ -588,12 +669,12 @@ func bracketWrite(ts []tok, up []string) bool {
 		}
 		switch up[i+1] {
 		case "SELECT", "SHOW", "VALUES", "TABLE", "WITH":
-			if hasWrite(ts[i+1:]) {
+			if hasWrite("postgres", ts[i+1:]) {
 				return true
 			}
 			continue
 		case "EXPLAIN":
-			if hasAny(up[i+2:], "ANALYZE", "ANALYSE") || !explainReads(ts[i+2:]) {
+			if hasAny(up[i+2:], "ANALYZE", "ANALYSE") || !explainReads("postgres", ts[i+2:]) {
 				return true
 			}
 			continue
@@ -687,10 +768,14 @@ func cteWrite(up []string) bool {
 	}
 }
 
-// advancesSequence spots NEXTVAL(..), SETVAL(..) and NEXT VALUE FOR, which change a MariaDB sequence.
+// afterName follows a column called nextval. A call has a bracket there, perhaps with a blank before it that scan does not know (\v).
+var afterName = map[string]bool{",": true, ")": true, "=": true, "<": true, ">": true, ";": true, "AS": true, "FROM": true, "IN": true, "IS": true, "ASC": true, "DESC": true, "LIMIT": true}
+
+// advancesSequence spots NEXTVAL(..), SETVAL(..), Oracle mode's s.NEXTVAL and NEXT VALUE FOR, which change a MariaDB sequence.
 func advancesSequence(up []string) bool {
 	for i, t := range up {
-		if t == "NEXTVAL" || t == "SETVAL" || t == "NEXT" && i+2 < len(up) && up[i+1] == "VALUE" && up[i+2] == "FOR" {
+		call := i+1 < len(up) && !afterName[up[i+1]] || i > 0 && up[i-1] == "."
+		if (t == "NEXTVAL" || t == "SETVAL") && call || t == "NEXT" && i+2 < len(up) && up[i+1] == "VALUE" && up[i+2] == "FOR" {
 			return true
 		}
 	}

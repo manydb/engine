@@ -136,6 +136,8 @@ func TestReadOnlyMySQLComments(t *testing.T) {
 			{"SELECT 1 --\x01 a", false},
 			{"SELECT 5--/*!50000 3, */ 1 INTO @x", false},
 			{"SELECT 1 /*!99999 a", false},
+			{"SELECT NEXTVAL\v(s)", false},
+			{"SELECT NEXTVAL\f/* x */(s)", false},
 			// other literals
 			{"SELECT x'00', b'01', 0x27, N'a', _utf8mb4'b' FROM t", true},
 		})
@@ -159,8 +161,13 @@ func TestSideEffectMySQLComments(t *testing.T) {
 			t.Errorf("EscapesReadOnly(%q) = %q", s, fn)
 		}
 	}
+	for _, s := range []string{"SELECT SLEEP\v(1)", "SELECT SLEEP\u00a0(1)", "SELECT `sleep` (1)", "SELECT SLEEP/*!50000 (*/1)"} {
+		if got := SideEffect("mysql", s); got != "sleep" {
+			t.Errorf("SideEffect(%q) = %q", s, got)
+		}
+	}
 	for _, s := range []string{"SELECT /*!40001 SQL_NO_CACHE */ 'into outfile' FROM t", "SELECT sys_exec FROM t", "SELECT 1 /* INTO OUTFILE */"} {
-		if a, b := SideEffect("mysql", s), EscapesReadOnly("mysql", s); b != "" || a != "" && a != "sys_exec" {
+		if a, b := SideEffect("mysql", s), EscapesReadOnly("mysql", s); b != "" || a != "" {
 			t.Errorf("%q: %q %q", s, a, b)
 		}
 	}
