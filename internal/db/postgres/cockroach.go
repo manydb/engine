@@ -223,6 +223,65 @@ func (s *session) crdbExec(ctx context.Context, sql string) error {
 // the body worked or not, so a failed edit leaves them as it found them. Tables that were not locked are left
 // alone. A batch with only trailing locks (a new table) locks it when the server locks new tables by default.
 func (s *session) crdbApply(ctx context.Context, stmts []db.Statement) (bool, error) {
+	parts := crdbParts(stmts)
+	if len(parts) < 2 {
+		return s.crdbApplyPart(ctx, stmts)
+	}
+	n := 0
+	for _, part := range parts {
+		done, err := s.crdbApplyPart(ctx, part)
+		if !done {
+			err = s.applyBody(ctx, part)
+		}
+		if err != nil {
+			return true, crdbStopped(stmts, n, err)
+		}
+		n += len(part)
+	}
+	return true, nil
+}
+
+// crdbStopped is err, that of the part of stmts that begins at n, with what the parts before it did.
+func crdbStopped(stmts []db.Statement, n int, err error) error {
+	if n == 0 {
+		return err
+	}
+	last := n - 1
+	for last > 0 && crdbLockRe.MatchString(stmts[last].Text) {
+		last--
+	}
+	return db.StoppedAt(n, fmt.Errorf("%w\nWhat came before the change of this table is saved: the first %d of the %d statements, up to %s", err, n, len(stmts), firstLine(stmts[last].Text)))
+}
+
+// crdbParts cuts the plans of several tables (a schema diff) apart: a table can only be unlocked and locked between two
+// transactions. A part is one plan, from its first unlock to its last lock and what runs after that, or the statements between
+// two of those.
+func crdbParts(stmts []db.Statement) [][]db.Statement {
+	var out [][]db.Statement
+	start, locked := 0, false // locked: the part has come to its locks
+	for i, st := range stmts {
+		m := crdbLockRe.FindStringSubmatch(st.Text)
+		unlock, lock := m != nil && m[2] == "false", m != nil && m[2] == "true"
+		var cut bool
+		if unlock {
+			cut = i > start && !crdbUnlocks(stmts[i-1])
+		} else {
+			cut = locked && !lock && !strings.HasSuffix(st.Display, crdbAfterCommit)
+		}
+		if cut {
+			out, start, locked = append(out, stmts[start:i]), i, false
+		}
+		locked = locked || lock
+	}
+	return append(out, stmts[start:])
+}
+
+func crdbUnlocks(st db.Statement) bool {
+	m := crdbLockRe.FindStringSubmatch(st.Text)
+	return m != nil && m[2] == "false"
+}
+
+func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool, error) {
 	unlocks, locks, body, post := crdbSplitLock(stmts)
 	if len(locks) == 0 {
 		return false, nil
@@ -536,11 +595,15 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 			d.viewAttrs = append(d.viewAttrs, attrs...)
 		}
 	}
-	if err := q(`SELECT conrelid::regclass::text, conname::text, pg_get_constraintdef(oid) FROM pg_constraint
-		WHERE confrelid = $1::regclass AND conrelid <> confrelid AND contype = 'f' ORDER BY 1, 2`, func(r pgx.Rows) error {
+	if err := q(`SELECT k.conrelid::regclass::text, k.conname::text, pg_get_constraintdef(k.oid), n.nspname::text, c.relname::text FROM pg_constraint k
+		JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE k.confrelid = $1::regclass AND k.conrelid <> k.confrelid AND k.contype = 'f' ORDER BY 1, 2`, func(r pgx.Rows) error {
 		var f [3]string
-		err := r.Scan(&f[0], &f[1], &f[2])
-		d.inFKs = append(d.inFKs, f)
+		var key db.ObjRef
+		err := r.Scan(&f[0], &f[1], &f[2], &key.Schema, &key.Name)
+		if key.Args = f[1]; !slices.Contains(t.KeysGone, key) {
+			d.inFKs = append(d.inFKs, f)
+		}
 		return err
 	}); err != nil {
 		return nil, fmt.Errorf("foreign keys to %s: %w", t.Name, err)

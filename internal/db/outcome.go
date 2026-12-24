@@ -164,7 +164,7 @@ func NothingSaved(err error) error { return nothingSaved{err} }
 
 // MayBePartial says whether a part of stmts may be saved after sess.Apply answered err. Both UIs tell the user so.
 func MayBePartial(sess Session, stmts []Statement, err error) bool {
-	return !Atomic(sess, stmts) && !errors.As(err, new(nothingSaved))
+	return !Atomic(sess, stmts) && (errors.As(err, new(*partlyApplied)) || !errors.As(err, new(nothingSaved)))
 }
 
 // TakeBack ends a batch on an engine that commits each statement by itself: stmts[i] failed with err, and the ones before it are
