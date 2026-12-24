@@ -136,7 +136,13 @@ func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db
 		out, err := docDiff(from, to, pk, cols, &left)
 		return out, left, err
 	}
-	out, dup, err := dataDiff(from, to, pk, &left)
+	diff := dataDiff
+	if dialect == "cql" {
+		diff = func(from, to *db.Result, pk []string, left *Unseen) ([]db.Change, bool, error) {
+			return cqlDiff(from, to, pk, cols, left)
+		}
+	}
+	out, dup, err := diff(from, to, pk, &left)
 	if err == nil && dup {
 		err = errDuplicate
 	}
@@ -173,6 +179,17 @@ func writable(changes []db.Change, dialect string, cols []db.Column) []db.Change
 	return out
 }
 
+// cellText is what a data diff compares of a cell.
+func cellText(v any) string {
+	if v == nil {
+		return "\x00nil"
+	}
+	if b, ok := v.([]byte); ok {
+		return string(b)
+	}
+	return fmt.Sprint(v)
+}
+
 func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, dup bool, err error) {
 	idx := func(r *db.Result) map[string]int {
 		m := map[string]int{}
@@ -197,15 +214,7 @@ func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, du
 			keyCols = append(keyCols, c.Name)
 		}
 	}
-	str := func(v any) string {
-		if v == nil {
-			return "\x00nil"
-		}
-		if b, ok := v.([]byte); ok {
-			return string(b)
-		}
-		return fmt.Sprint(v)
-	}
+	str := cellText
 	keyOf := func(row []any, ix map[string]int) string {
 		var parts []string
 		for _, c := range keyCols {
