@@ -782,7 +782,7 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 	if !p.filter { // a fixed menu is sized to its content; a filtered list keeps a steady width as it narrows
 		need := max(width(p.title)+8, width(th.hintChips(hint))+8, 44)
 		for _, it := range items {
-			need = max(need, width(oneLine(it.Label))+8+min(width(oneLine(it.Detail)), 40)+2)
+			need = max(need, width(oneLine(it.Label))+8+width(oneLine(it.Detail))+2)
 		}
 		w = min(w, need)
 	}
@@ -805,13 +805,17 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 	for i := p.top; i < end; i++ {
 		it, sel := items[i], i == p.sel
 		on := rowStyle(th, sel)
-		lw, det := cw-2, ""
-		if it.Detail != "" {
-			d := ansi.Truncate(oneLine(it.Detail), max(0, cw-16), "…")
+		lbl, lw, det := oneLine(it.Label), cw-2, ""
+		if it.Detail != "" { // it gets what the label leaves: rows are told apart by their names. A label that is a text, a statement say, leaves it a third
+			least := 8
+			if strings.Contains(lbl, " ") {
+				least = lw / 3
+			}
+			d := ansi.Truncate(oneLine(it.Detail), max(least, lw-2-width(lbl)), "…")
 			lw -= width(d) + 2
 			det = on(th.Dim).Render(d)
 		}
-		lbl := cutLabel(oneLine(it.Label), lw)
+		lbl = cutLabel(lbl, lw)
 		left := on(lipgloss.NewStyle()).Render(lbl)
 		if it.Dim {
 			left = on(th.Dim).Render(lbl)

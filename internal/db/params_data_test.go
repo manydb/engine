@@ -204,3 +204,12 @@ func TestNoParameterInsideAString(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// The parser goes as deep as the statement, and a stack that is full ends the program.
+func TestMongoParametersInADeepStatement(t *testing.T) {
+	for _, stmt := range []string{strings.Repeat("[", 3_000_000) + ":v" + strings.Repeat("]", 3_000_000), "x(:v)" + strings.Repeat(".a()", 3_000_000)} {
+		if _, err := Bind(stmt, "colon", map[string]string{"v": "x"}, "mongo"); err == nil {
+			t.Error("bound")
+		}
+	}
+}

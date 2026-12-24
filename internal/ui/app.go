@@ -345,7 +345,9 @@ func (a *App) saveConns() error {
 	}
 	cs, err := writeConns(a.d.ConnPath, a.d.Conns)
 	if err == nil {
+		was := a.d.Conns
 		a.d.Conns = cs
+		a.followConns(was)
 	}
 	return err
 }
@@ -579,6 +581,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.d.State.TouchConnected(c.Name) // "last connected" on the welcome screen
 		a.nextID++
 		w := newWorkspace(a, a.nextID, c, m.o)
+		w.saved = &c
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
 		news := "connected to " + c.Name

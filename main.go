@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -60,9 +61,18 @@ var manPage string
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "manydb:", err)
+		var u usageError
+		if errors.As(err, &u) {
+			os.Exit(2) // as the flag package does for an unknown flag
+		}
 		os.Exit(1)
 	}
 }
+
+// usageError is a command line that cannot be meant: nothing was started.
+type usageError struct{ error }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Errorf(format, args...)} }
 
 func run() error {
 	config.AdoptLegacyEnv() // WEBTUIDB_* from before the rename still count
@@ -111,6 +121,9 @@ func run() error {
 	}, flag.NArg()); err != nil {
 		return err
 	}
+	if err := checkArgs(flag.CommandLine); err != nil {
+		return err
+	}
 	switch { // these never touch the config, so they work even when it is broken
 	case *version:
 		fmt.Println("manydb", versionString())
@@ -154,7 +167,7 @@ func run() error {
 		}
 		snippet, file, err := mcpSnippet(*mcpConfig, exe, extra...)
 		if err != nil {
-			return err
+			return usageError{err}
 		}
 		fmt.Fprintln(os.Stderr, "# put this in", file) // stderr: stdout stays a valid file body
 		fmt.Print(snippet)
@@ -162,7 +175,7 @@ func run() error {
 	case completionSet:
 		s, err := completionScript(*completion, flag.CommandLine)
 		if err != nil {
-			return err
+			return usageError{err}
 		}
 		fmt.Print(s)
 		return nil
@@ -175,19 +188,6 @@ func run() error {
 		defer f.Close()
 		db.SSHLog = f
 	}
-	if !*frontend {
-		var stray []string
-		flag.Visit(func(f *flag.Flag) {
-			switch f.Name {
-			case "listen", "open", "secure", "token", "insecure-listen":
-				stray = append(stray, "--"+f.Name)
-			}
-		})
-		if len(stray) > 0 {
-			return fmt.Errorf("%s only works together with --frontend", strings.Join(stray, ", "))
-		}
-	}
-
 	if !filepath.IsAbs(config.ConfigDir()) || !filepath.IsAbs(config.DataDir()) {
 		return fmt.Errorf("cannot find your home directory (HOME is unset); set HOME or XDG_CONFIG_HOME/XDG_DATA_HOME to absolute paths")
 	}
@@ -486,12 +486,57 @@ func checkModes(modes map[string]bool, nargs int) error {
 	}
 	slices.Sort(set)
 	if len(set) > 1 {
-		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --set-alert-secret, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
+		return usagef("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --set-alert-secret, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
 	}
 	if len(set) == 1 && nargs > 0 {
-		return fmt.Errorf("%s takes no connection or URL argument", set[0])
+		return usagef("%s takes no connection or URL argument", set[0])
 	}
 	return nil
+}
+
+// flagNeeds names the mode flag without which a flag would have no effect.
+var flagNeeds = map[string]string{
+	"listen": "frontend", "open": "frontend", "secure": "frontend", "token": "frontend", "insecure-listen": "frontend",
+	"audit-filter": "audit", "audit-last": "audit", "notebook-connection": "notebook", "notebook-out": "notebook",
+}
+
+// configUnread are the modes that do not need the file of --config. -bugreport says itself when it cannot read it.
+var configUnread = []string{"version", "man", "changelog", "check-update", "bugreport", "set-passcode", "theme-install", "theme-update", "completion"}
+
+// checkArgs refuses what the program would leave out without a word: a flag behind the connection name (the flag package
+// stops there), a second name, a flag without its mode, a --config file that is not there.
+func checkArgs(fs *flag.FlagSet) error {
+	if args := fs.Args(); len(args) > 1 {
+		for _, a := range args[1:] {
+			if len(a) > 1 && a[0] == '-' {
+				return usagef("%s stands behind the connection: flags go before it", strings.SplitN(a, "=", 2)[0])
+			}
+		}
+		return usagef("one connection name or URL at a time, not %d (a name with spaces needs quotes)", len(args)) // a URL may hold a password: not repeated here
+	}
+	stray := map[string][]string{}
+	fs.Visit(func(f *flag.Flag) {
+		if mode := flagNeeds[f.Name]; mode != "" && !flagOn(fs, mode) {
+			stray[mode] = append(stray[mode], "--"+f.Name)
+		}
+	})
+	for _, mode := range []string{"frontend", "audit", "notebook"} {
+		if len(stray[mode]) > 0 {
+			return usagef("%s only works together with --%s", strings.Join(stray[mode], ", "), mode)
+		}
+	}
+	if configGiven(fs) && !slices.ContainsFunc(configUnread, func(mode string) bool { return flagOn(fs, mode) }) {
+		path := fs.Lookup("config").Value.String()
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return usagef("--config: there is no file %q", path)
+		}
+	}
+	return nil
+}
+
+// flagOn reports whether a flag was given, and not as --name=false.
+func flagOn(fs *flag.FlagSet, name string) bool {
+	return flagGiven(fs, name) && fs.Lookup(name).Value.String() != "false"
 }
 
 // overlayURL returns the saved connection with every component the URL supplied laid over it.

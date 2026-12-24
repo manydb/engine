@@ -155,7 +155,8 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 }
 
 func (s *session) Caps() db.Capabilities {
-	return db.Capabilities{Indexes: true, Views: true, Document: true, ProcessList: true, Editor: "mongo", Dialect: "mongo", DatabaseNoun: "database"}
+	return db.Capabilities{Indexes: true, Views: true, Document: true, ProcessList: true, Editor: "mongo", Dialect: "mongo", DatabaseNoun: "database",
+		CloneNote: "The indexes and the options (validation, collation, capped, time series) are copied too. A shard key and Atlas Search indexes are not."}
 }
 
 func (s *session) ServerInfo() string                        { return s.info }
@@ -441,21 +442,11 @@ func collRef(name string) string {
 }
 
 func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
-	dbn := s.CurrentDatabase()
-	specs, err := s.client.Database(dbn).ListCollectionSpecifications(ctx, bson.D{{Key: "name", Value: ref.Name}})
+	opts, view, err := s.collectionOptions(ctx, ref.Name)
 	if err != nil {
-		return "", fmt.Errorf("collection options: %w", err)
+		return "", err
 	}
-	if len(specs) == 0 {
-		return "", fmt.Errorf("collection %q not found in %s", ref.Name, dbn)
-	}
-	var opts bson.D
-	if len(specs[0].Options) > 0 {
-		if err := bson.Unmarshal(specs[0].Options, &opts); err != nil {
-			return "", err
-		}
-	}
-	if specs[0].Type == "view" {
+	if view {
 		on, _ := lookup(opts, "viewOn")
 		pipe, ok := lookup(opts, "pipeline")
 		if !ok {
@@ -463,18 +454,50 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		}
 		return fmt.Sprintf("db.createView(%s, %s, %s)", jsonString(ref.Name), jsLit(on), jsLit(pipe)), nil
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "// collection %s, options: %s\n", ref.Name, jsLit(opts))
+	lines := []string{fmt.Sprintf("// collection %s, options: %s", ref.Name, jsLit(opts))}
 	if len(opts) > 0 {
-		fmt.Fprintf(&b, "db.createCollection(%s, %s)\n", jsonString(ref.Name), jsLit(opts))
+		lines = append(lines, createCollection(ref.Name, opts))
 	}
-	docs, err := s.listIndexes(ctx, dbn, ref.Name)
+	indexes, err := s.createIndexes(ctx, ref.Name, ref.Name, opts)
 	if err != nil {
-		return "", fmt.Errorf("list indexes: %w", err)
+		return "", err
 	}
+	return strings.Join(append(lines, indexes...), "\n"), nil
+}
+
+func (s *session) collectionOptions(ctx context.Context, name string) (opts bson.D, view bool, err error) {
+	dbn := s.CurrentDatabase()
+	specs, err := s.client.Database(dbn).ListCollectionSpecifications(ctx, bson.D{{Key: "name", Value: name}})
+	if err != nil {
+		return nil, false, fmt.Errorf("collection options: %w", err)
+	}
+	if len(specs) == 0 {
+		return nil, false, fmt.Errorf("collection %q not found in %s", name, dbn)
+	}
+	if len(specs[0].Options) > 0 {
+		err = bson.Unmarshal(specs[0].Options, &opts)
+	}
+	return opts, specs[0].Type == "view", err
+}
+
+func createCollection(name string, opts bson.D) string {
+	if len(opts) == 0 {
+		return "db.createCollection(" + jsonString(name) + ")"
+	}
+	return fmt.Sprintf("db.createCollection(%s, %s)", jsonString(name), jsLit(opts))
+}
+
+// createIndexes writes the calls that make the indexes of coll on the collection on, which has the options opts.
+func (s *session) createIndexes(ctx context.Context, coll, on string, opts bson.D) ([]string, error) {
+	docs, err := s.listIndexes(ctx, s.CurrentDatabase(), coll)
+	if err != nil {
+		return nil, fmt.Errorf("list indexes: %w", err)
+	}
+	_, collates := lookup(opts, "collation")
+	var out []string
 	for _, d := range docs {
 		name, _ := lookup(d, "name")
-		if name == "_id_" {
+		if clustered, _ := lookup(d, "clustered"); name == "_id_" || clustered == true { // made with the collection
 			continue
 		}
 		key, _ := lookup(d, "key")
@@ -484,9 +507,47 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 				o = append(o, e)
 			}
 		}
-		fmt.Fprintf(&b, "%s.createIndex(%s, %s)\n", collRef(ref.Name), jsLit(key), jsLit(o))
+		if _, own := lookup(d, "collation"); collates && !own { // it compares by bytes; without this it would take the collection's
+			o = append(o, bson.E{Key: "collation", Value: bson.D{{Key: "locale", Value: "simple"}}})
+		}
+		out = append(out, fmt.Sprintf("%s.createIndex(%s, %s)", collRef(on), jsLit(key), jsLit(o)))
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	return out, nil
+}
+
+// planClone makes the collection with its options, copies the documents and then makes the indexes.
+func (s *session) planClone(name, newName string, withData bool) ([]string, error) {
+	var opts bson.D
+	var indexes []string
+	if s.client != nil { // planning without a server (unit tests): nothing to read
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var view bool
+		var err error
+		if opts, view, err = s.collectionOptions(ctx, name); err != nil {
+			return nil, err
+		}
+		if view { // its documents, as an ordinary collection
+			opts = nil
+		} else if indexes, err = s.createIndexes(ctx, name, newName, opts); err != nil {
+			return nil, err
+		}
+	}
+	var out []string
+	if len(opts) > 0 || !withData {
+		out = append(out, createCollection(newName, opts))
+	}
+	if withData {
+		into, how := `{"$out": `+jsonString(newName)+`}`, ""
+		if capped, _ := lookup(opts, "capped"); capped == true { // $out refuses one
+			into = `{"$merge": {"into": ` + jsonString(newName) + `}}`
+		}
+		if _, checked := lookup(opts, "validator"); checked { // documents from before the validator may break it
+			how = `, {"bypassDocumentValidation": true}`
+		}
+		out = append(out, collRef(name)+`.aggregate([{"$match": {}}, `+into+`]`+how+`)`)
+	}
+	return append(out, indexes...), nil
 }
 
 func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
@@ -1082,10 +1143,16 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		switch {
 		case op == db.OpRenameObject:
 			t = collRef(ref.Name) + ".renameCollection(" + jsonString(newName) + ")"
-		case opts["with_data"] == "true":
-			t = collRef(ref.Name) + `.aggregate([{"$match": {}}, {"$out": ` + jsonString(newName) + `}])`
 		default:
-			t = "db.createCollection(" + jsonString(newName) + ")"
+			calls, err := s.planClone(ref.Name, newName, opts["with_data"] == "true")
+			if err != nil {
+				return nil, err
+			}
+			out := make([]db.Statement, len(calls))
+			for i, c := range calls {
+				out[i] = db.Statement{Text: c, Display: c}
+			}
+			return out, nil
 		}
 	case db.OpCreateDatabase:
 		if opts["collection"] == "" {

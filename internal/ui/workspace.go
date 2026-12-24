@@ -68,9 +68,11 @@ type Workspace struct {
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
-	console      store.Console   // the last 1000 statements; clear_console empties it
-	names        map[int]string  // tab id -> name set by rename_tab
-	kept         []store.OpenTab // the stored editors this workspace began with (restoreTabs)
+	console      store.Console      // the last 1000 statements; clear_console empties it
+	names        map[int]string     // tab id -> name set by rename_tab
+	kept         []store.OpenTab    // the stored editors as this workspace read or saved them last
+	saved        *config.Connection // its entry in the list when it was opened; nil once that is gone or leads elsewhere (followConns)
+	left         string             // the name of its connection, which was deleted
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
@@ -481,7 +483,7 @@ func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, 
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		})
 	})
 }
@@ -1239,8 +1241,8 @@ type reconnectedMsg struct {
 	err     error
 }
 
-func (w *Workspace) disconnect() tea.Cmd {
-	lines := []string{"All of its tabs are closed."}
+// losses says what closing the workspace now cuts off or discards.
+func (w *Workspace) losses() (lines []string) {
 	if names := w.openTx(); len(names) > 0 {
 		lines = append(lines, txLost(names))
 	}
@@ -1256,6 +1258,11 @@ func (w *Workspace) disconnect() tea.Cmd {
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
+	return lines
+}
+
+func (w *Workspace) disconnect() tea.Cmd {
+	lines := append([]string{"All of its tabs are closed."}, w.losses()...)
 	w.a.push(&confirmDlg{title: "Disconnect " + w.conn.Name + "?", lines: lines, yes: "Disconnect", danger: w.dirty() || w.jobCancel != nil || w.unsent() != "", onYes: func() tea.Cmd {
 		w.close()
 		for i, x := range w.a.wss {

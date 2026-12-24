@@ -500,8 +500,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			var ors []string
 			for _, c := range cols {
 				col := d.Quote(c)
-				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
-					col = d.CastText(col)
+				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" && !oracleWhole[d.oracle[c]] { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
+					col = d.textOf(c)
 				}
 				s, err := cond(c, col)
 				if err != nil {
@@ -517,7 +517,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 		}
 		col := d.Quote(f.Column)
 		if isLikeOp(f.Op) && d.LikeCast {
-			col = d.CastText(col)
+			col = d.textOf(f.Column)
 		}
 		s, err := cond(f.Column, col)
 		if err != nil {

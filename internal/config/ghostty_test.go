@@ -80,20 +80,22 @@ func TestGhosttyQuietTextIsReadable(t *testing.T) {
 	t.Logf("%d colours kept, %d are the text colour, of %d", kept, stopped, 3*len(GhosttyThemes()))
 }
 
-// Errors, warnings and successes can be read in every theme: a colour that could be read before is kept, another one keeps its hue.
-func TestGhosttyMessagesAreReadable(t *testing.T) {
+// Errors, warnings, successes and text in the accent can be read in every theme: a colour that could be read before is kept, another one keeps its hue.
+func TestGhosttyColoursAreReadable(t *testing.T) {
 	_, themes := ghosttyThemes()
 	kept, stopped := 0, 0
 	for _, name := range GhosttyThemes() {
 		p, _, _ := GhosttyPalette(name)
-		on := func(c string) float64 { // on the page and the sidebar, plain and under a tint of 8 % of the colour itself
-			worst := 21.0
-			for _, g := range []string{p["window_bg"], p["sidebar_bg"]} {
-				worst = min(worst, Contrast(c, g), Contrast(c, Blend(g, c, 0.08)))
+		for key, ansi := range map[string]int{"error": 1, "ok": 2, "warn": 3, "accent_text": 4} {
+			on := func(c string) float64 { // on the page and the sidebar, a message also under a tint of 8 % of the colour itself
+				worst := 21.0
+				for _, g := range []string{p["window_bg"], p["sidebar_bg"]} {
+					if worst = min(worst, Contrast(c, g)); key != "accent_text" {
+						worst = min(worst, Contrast(c, Blend(g, c, 0.08)))
+					}
+				}
+				return worst
 			}
-			return worst
-		}
-		for key, ansi := range map[string]int{"error": 1, "ok": 2, "warn": 3} {
 			c, first := p[key], themes[name].c[ansi]
 			if b := themes[name].c[ansi+8]; dist(b, p["window_bg"]) > dist(first, p["window_bg"]) {
 				first = b
@@ -113,8 +115,8 @@ func TestGhosttyMessagesAreReadable(t *testing.T) {
 			}
 		}
 	}
-	if stopped > 6 {
-		t.Errorf("%d colours stay below 4.5:1, want no more than the 6 of the two themes with a background of middle lightness", stopped)
+	if stopped > 8 {
+		t.Errorf("%d colours stay below 4.5:1, want no more than the 8 of the two themes with a background of middle lightness", stopped)
 	}
-	t.Logf("%d of %d colours kept, %d stay below 4.5:1", kept, 3*len(GhosttyThemes()), stopped)
+	t.Logf("%d of %d colours kept, %d stay below 4.5:1", kept, 4*len(GhosttyThemes()), stopped)
 }
