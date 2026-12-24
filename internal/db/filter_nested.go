@@ -31,6 +31,14 @@ const chOpen, chColon, chClose = "char(123)", "char(58)", "char(125)"
 
 func chJSON(e string) string { return `replaceAll(toJSONString(` + e + `), '\\/', '/')` } // the server escapes a slash
 
+// chText is chJSON for a text, which need not be UTF-8 (see NotUTF8).
+func chText(typ, e string) string {
+	if name, _ := chType(chBase(typ)); name != "String" && name != "FixedString" {
+		return chJSON(e)
+	}
+	return "if(isValidUTF8(" + e + "), " + chJSON(e) + ", concat(" + ClickHouse.Literal(NotUTF8) + ", lower(hex(" + e + `)), '"'))`
+}
+
 func (w *shownCH) value(typ, e string) (string, bool) {
 	name, args := chType(typ)
 	switch name {
@@ -43,10 +51,10 @@ func (w *shownCH) value(typ, e string) (string, bool) {
 		s, ok := w.each(e, func(x string) (string, bool) { return w.value(args[0], x) })
 		return "concat('[', " + s + ", ']')", ok
 	case "Map":
-		pairs := "arraySort(p -> p.1, arrayMap((k, v) -> tuple(" + w.leaf(args[0], "k") + ", v), mapKeys(" + e + "), mapValues(" + e + ")))"
+		pairs := "arraySort(p -> (NOT isValidUTF8(p.1), p.1), arrayMap((k, v) -> tuple(" + w.leaf(args[0], "k") + ", v), mapKeys(" + e + "), mapValues(" + e + ")))"
 		s, ok := w.each(pairs, func(x string) (string, bool) {
 			v, ok := w.value(args[1], x+".2")
-			return "concat(" + chJSON(x+".1") + ", " + chColon + ", " + v + ")", ok
+			return "concat(" + chText(args[0], x+".1") + ", " + chColon + ", " + v + ")", ok
 		})
 		return "concat(" + chOpen + ", " + s + ", " + chClose + ")", ok && w.leaf(args[0], "k") != ""
 	case "Tuple":
@@ -72,7 +80,7 @@ func (w *shownCH) value(typ, e string) (string, bool) {
 		return "multiIf(isNaN(" + e + `), '"NaN"', isInfinite(` + e + "), if(" + e + ` > 0, '"+Inf"', '"-Inf"'), replaceOne(toString(` + e + "), 'e', if(position(toString(" + e + "), 'e-') > 0, 'e', 'e+')))", true
 	}
 	s := w.leaf(typ, e)
-	return chJSON(s), s != ""
+	return chText(typ, s), s != ""
 }
 
 // each joins what f makes of every element of the array e.
@@ -214,13 +222,13 @@ func canonicalJSON(s string) (string, bool) {
 	if s = strings.TrimSpace(s); s == "" || s[0] != '[' && s[0] != '{' || !json.Valid([]byte(s)) {
 		return "", false
 	}
-	dec := json.NewDecoder(strings.NewReader(s))
+	dec := json.NewDecoder(strings.NewReader(HoldJSON(s)))
 	dec.UseNumber()
 	var v any
 	if dec.Decode(&v) != nil {
 		return "", false
 	}
-	return jsonText(v), true
+	return HeldJSON(jsonText(v)), true
 }
 
 // serverText stands for the type of a ClickHouse column whose cells show the server's text of the value (Column.ServerText).

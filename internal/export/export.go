@@ -431,9 +431,10 @@ type stream struct {
 	done    bool // finish ran, so abort has nothing to release
 	out     *bufio.Writer
 	gz      *gzip.Writer
-	whole   bool  // the first page is all there is
-	hexed   []int // json and xlsx, by column: the texts that are not UTF-8, see countOdd
-	lost    []int // xlsx: the texts with a character that XML cannot hold
+	whole   bool   // the first page is all there is
+	inside  []bool // by column: its cells can be JSON with a text in it that is not UTF-8, see db.NotUTF8
+	hexed   []int  // by column: the values written with hex digits, because a text is not UTF-8, see countOdd
+	lost    []int  // xlsx: the texts with a character that XML cannot hold
 }
 
 func open(w io.Writer, o Options) (*stream, error) {
@@ -497,17 +498,33 @@ func (s *stream) add(res *db.Result) error {
 			}
 			types[i] = strings.ToLower(res.Columns[j].Type)
 		}
+		if q, ok := s.e.(*sqlEnc); ok {
+			q.exact = make([]string, len(s.names))
+			for i, j := range positions(res, s.names) {
+				q.exact[i] = res.Columns[j].Type
+			}
+		}
 		if err := s.e.head(s.names, types); err != nil {
 			return err
+		}
+		s.inside = make([]bool, len(s.names))
+		for i, t := range types {
+			s.inside[i] = s.o.Dialect == "mongo" || s.o.Dialect == "clickhouse" && nestedCH(t)
 		}
 		s.hexed, s.lost = make([]int, len(s.names)), make([]int, len(s.names))
 	}
 	at := positions(res, s.names)
 	de, docs := s.e.(docEnc)
 	docs = docs && db.DocumentJSON(s.o.Dialect) && len(res.Docs) == len(res.Rows) && (len(s.o.Columns) == 0 || s.o.Format == "sql") // PartiQL picks the columns itself
-	if !docs {
-		s.countOdd(res, at)
+	if docs {
+		for i, c := range res.Columns { // a field that no document of the first page has
+			if !slices.Contains(at, i) {
+				s.names, at = append(s.names, c.Name), append(at, i)
+				s.inside, s.hexed, s.lost = append(s.inside, s.o.Dialect == "mongo"), append(s.hexed, 0), append(s.lost, 0)
+			}
+		}
 	}
+	s.countOdd(res, at)
 	if s.whole { // before the first byte, when it can still go into the header of a download
 		s.sayOdd()
 	}
@@ -531,9 +548,16 @@ func (s *stream) add(res *db.Result) error {
 	return nil
 }
 
-// countOdd counts the values that JSON or an Excel cell cannot hold as they are.
+// nestedCH: a ClickHouse type, in lower case, whose cells are JSON.
+func nestedCH(typ string) bool {
+	return slices.ContainsFunc([]string{"array(", "map(", "tuple(", "nested("}, func(p string) bool { return strings.HasPrefix(typ, p) })
+}
+
+// countOdd counts the values that JSON or an Excel cell cannot hold as they are, and in every format the ones that the driver wrote as
+// JSON with hex digits in it. An SQL file has the bytes of those.
 func (s *stream) countOdd(res *db.Result, at []int) {
-	if s.o.Note == nil || s.o.Format != "json" && s.o.Format != "xlsx" {
+	uni := s.o.Format == "json" || s.o.Format == "xlsx"
+	if s.o.Note == nil || !uni && !slices.Contains(s.inside, true) {
 		return
 	}
 	for _, r := range res.Rows {
@@ -541,9 +565,18 @@ func (s *stream) countOdd(res *db.Result, at []int) {
 			if j < 0 || j >= len(r) {
 				continue
 			}
-			x, ok := r[j].(string)
+			v := r[j]
+			if d, ok := v.(docCell); ok {
+				v = d.V
+			}
+			x, ok := v.(string)
 			switch {
 			case !ok:
+			case s.inside[i] && db.HasNotUTF8(x):
+				if _, ok := db.ClickHouseNested(res.Columns[j].Type, x); !ok || s.o.Format != "sql" {
+					s.hexed[i]++
+				}
+			case !uni:
 			case !utf8.ValidString(x):
 				s.hexed[i]++
 			case s.o.Format == "xlsx" && strings.ContainsFunc(x, notXML):
@@ -889,9 +922,9 @@ var BinaryTypes = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
 // was; to any other reader of JSON all of them are the same string. A binary value in a binary column has no such mark ("\\x00ff"):
 // there it is what one expects.
 const (
-	jsonBinary  = `"\u005cx`      // binary data in a column of another type (SQLite)
-	jsonNotUTF8 = `"\u005c\u0078` // the bytes of a text that is not UTF-8
-	jsonLooksSo = `"\\\u0078`     // no bytes: the text itself reads \x…
+	jsonBinary  = `"\u005cx`  // binary data in a column of another type (SQLite)
+	jsonNotUTF8 = db.NotUTF8  // the bytes of a text that is not UTF-8
+	jsonLooksSo = `"\\\u0078` // no bytes: the text itself reads \x…
 )
 
 // bytes writes v if it needs one of these marks. was is the value before db.Unicode.
@@ -990,7 +1023,8 @@ type sqlEnc struct {
 	o     Options
 	ins   string
 	end   string
-	types []string
+	types []string          // in lower case
+	exact []string          // as the server spells them
 	seq   []string          // postgres, set by Table: serial/identity columns whose sequence is moved past the data
 	left  []string          // set by Table: INVISIBLE columns that the file does not hold
 	hist  bool              // set by Table: a temporal table of SQL Server, which is not dropped while the server keeps its history
@@ -1098,6 +1132,12 @@ func (e *sqlEnc) row(vals []any) error {
 		}
 		if t := e.shown[e.names[i]]; t != "" && !db.IsNull(v) {
 			return fmt.Errorf("column %s is of type %s, whose values cannot be written as SQL: leave the column out", e.names[i], t)
+		}
+		if s, ok := v.(string); ok && e.d.Name == "clickhouse" && i < len(e.exact) {
+			if x, ok := db.ClickHouseNested(e.exact[i], s); ok {
+				lits[i] = string(x)
+				continue
+			}
 		}
 		lits[i] = e.lit(v, e.types[i])
 	}
