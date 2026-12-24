@@ -98,6 +98,7 @@ func sizedRow(r []any, limit int) (_ json.RawMessage, cut int, err error) {
 // sizedValue is jsonValue, with a value of more than limit bytes cut to a text that ends in its full length.
 func sizedValue(v any, limit int) (_ any, cut bool) {
 	full, unit := 0, "bytes"
+	v = db.Unicode(v)
 	switch x := v.(type) {
 	case string:
 		if len(x) <= limit {

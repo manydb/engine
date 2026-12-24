@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/xuri/excelize/v2"
 
@@ -51,7 +53,8 @@ type Options struct {
 	RawFormulas bool
 	NoHeader    bool   // csv only: skip the header row
 	NullAs      string // csv only: text written for NULL; "" falls back to CSV.NullAs, then an empty cell
-	// Note, when set, is told what a reader of the file should know of it, before the first byte is written.
+	// Note, when set, is told what a reader of the file should know of it: before the first byte is written, but for a
+	// whole table as JSON, whose rows are written as they are read.
 	Note  func(string)
 	zero  bool // sql only: a row may have a 0 in an AUTO_INCREMENT column (see db.KeepZero)
 	table bool // the rows are those of a table (see ForTable), not of a query: the file can go back into one
@@ -74,6 +77,7 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 		return err
 	}
 	defer s.abort()
+	s.whole = true
 	if err := s.add(quoteIDs(res, o)); err != nil {
 		return err
 	}
@@ -405,6 +409,9 @@ type stream struct {
 	done    bool // finish ran, so abort has nothing to release
 	out     *bufio.Writer
 	gz      *gzip.Writer
+	whole   bool  // the first page is all there is
+	hexed   []int // json and xlsx, by column: the texts that are not UTF-8, see countOdd
+	lost    []int // xlsx: the texts with a character that XML cannot hold
 }
 
 func open(w io.Writer, o Options) (*stream, error) {
@@ -471,10 +478,17 @@ func (s *stream) add(res *db.Result) error {
 		if err := s.e.head(s.names, types); err != nil {
 			return err
 		}
+		s.hexed, s.lost = make([]int, len(s.names)), make([]int, len(s.names))
 	}
 	at := positions(res, s.names)
 	de, docs := s.e.(docEnc)
 	docs = docs && db.DocumentJSON(s.o.Dialect) && len(res.Docs) == len(res.Rows) && (len(s.o.Columns) == 0 || s.o.Format == "sql") // PartiQL picks the columns itself
+	if !docs {
+		s.countOdd(res, at)
+	}
+	if s.whole { // before the first byte, when it can still go into the header of a download
+		s.sayOdd()
+	}
 	for k, r := range res.Rows {
 		if docs { // the whole document in its own JSON: types a cell cannot show, and no null for a field it does not have
 			if err := de.doc(res.Docs[k]); err != nil {
@@ -493,6 +507,62 @@ func (s *stream) add(res *db.Result) error {
 		}
 	}
 	return nil
+}
+
+// countOdd counts the values that JSON or an Excel cell cannot hold as they are.
+func (s *stream) countOdd(res *db.Result, at []int) {
+	if s.o.Note == nil || s.o.Format != "json" && s.o.Format != "xlsx" {
+		return
+	}
+	for _, r := range res.Rows {
+		for i, j := range at {
+			if j < 0 || j >= len(r) {
+				continue
+			}
+			x, ok := r[j].(string)
+			switch {
+			case !ok:
+			case !utf8.ValidString(x):
+				s.hexed[i]++
+			case s.o.Format == "xlsx" && strings.ContainsFunc(x, notXML):
+				s.lost[i]++
+			}
+		}
+	}
+}
+
+// notXML: a character that no XML file can hold.
+func notXML(r rune) bool {
+	return r < 0x20 && r != '\t' && r != '\n' && r != '\r' || r == 0xfffe || r == 0xffff
+}
+
+// sayOdd names the columns that countOdd found something in.
+func (s *stream) sayOdd() {
+	if s.o.Note == nil {
+		return
+	}
+	list := func(n []int) string {
+		var out []string
+		for i, k := range n {
+			if k == 1 {
+				out = append(out, s.names[i]+" (1 value)")
+			} else if k > 1 {
+				out = append(out, fmt.Sprintf("%s (%d values)", s.names[i], k))
+			}
+		}
+		return strings.Join(out, ", ")
+	}
+	var said []string
+	if l := list(s.hexed); l != "" {
+		said = append(said, `Written as \x and hex digits, because the text is not UTF-8: `+l)
+	}
+	if l := list(s.lost); l != "" {
+		said = append(said, "Control characters that an Excel cell cannot hold are replaced by \uFFFD: "+l)
+	}
+	if len(said) > 0 {
+		s.o.Note(strings.Join(said, ". "))
+	}
+	s.o.Note = nil // once
 }
 
 // positions finds each name's column in res, -1 when it is not there. A join can return two columns of one name:
@@ -552,6 +622,7 @@ func (s *stream) finish() error {
 			return err
 		}
 	}
+	s.sayOdd()
 	if err := s.e.close(); err != nil {
 		return err
 	}
@@ -718,6 +789,7 @@ func orDef(s, d string) string {
 type jsonEnc struct {
 	w    io.Writer
 	keys [][]byte // the column names as JSON strings, encoded once
+	bin  []bool   // binary columns
 	raw  []bool   // json/jsonb columns: their text is written as nested JSON, not as a string
 	bq   bool     // BigQuery: so are its ARRAY and STRUCT columns, which arrive as JSON text
 	n    int
@@ -726,8 +798,9 @@ type jsonEnc struct {
 }
 
 func (e *jsonEnc) head(cols, types []string) error {
-	e.raw = make([]bool, len(types))
+	e.raw, e.bin = make([]bool, len(types)), make([]bool, len(types))
 	for i, t := range types {
+		e.bin[i] = slices.ContainsFunc(BinaryTypes, func(p string) bool { return strings.Contains(t, p) })
 		e.raw[i] = strings.Contains(t, "json") || e.bq && (strings.HasPrefix(t, "array<") || strings.HasPrefix(t, "struct<"))
 	}
 	names := distinct(cols)
@@ -754,12 +827,16 @@ func (e *jsonEnc) row(vals []any) error {
 		}
 		b.Write(e.keys[i])
 		b.WriteString(": ")
+		v = db.Unicode(v)
 		if s, ok := v.(string); ok && i < len(e.raw) && e.raw[i] {
 			at := b.Len()
 			if json.Compact(b, []byte(s)) == nil {
 				continue
 			}
 			b.Truncate(at) // not JSON after all: written as a string below
+		}
+		if e.bytes(v, i < len(e.bin) && e.bin[i], vals[i]) {
+			continue
 		}
 		switch x := jsonValue(v).(type) { // the encoder's own spelling of these, without going through it
 		case nil:
@@ -781,6 +858,73 @@ func (e *jsonEnc) row(vals []any) error {
 	e.n++
 	_, err := e.w.Write(b.Bytes())
 	return err
+}
+
+// BinaryTypes are parts of the names of the types that hold bytes.
+var BinaryTypes = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+
+// Bytes are written as \x and hex digits, and a text can read the same. How the first two characters are escaped says which it
+// was; to any other reader of JSON all of them are the same string. A binary value in a binary column has no such mark ("\\x00ff"):
+// there it is what one expects.
+const (
+	jsonBinary  = `"\u005cx`      // binary data in a column of another type (SQLite)
+	jsonNotUTF8 = `"\u005c\u0078` // the bytes of a text that is not UTF-8
+	jsonLooksSo = `"\\\u0078`     // no bytes: the text itself reads \x…
+)
+
+// bytes writes v if it needs one of these marks. was is the value before db.Unicode.
+func (e *jsonEnc) bytes(v any, bin bool, was any) bool {
+	switch x := v.(type) {
+	case []byte:
+		_, text := was.(string)
+		if !text && (bin || db.IsNull(v)) {
+			return false
+		}
+		if text {
+			e.b.WriteString(jsonNotUTF8)
+		} else {
+			e.b.WriteString(jsonBinary)
+		}
+		e.b.Write(hex.AppendEncode(e.b.AvailableBuffer(), x))
+	case string:
+		digits, ok := strings.CutPrefix(x, `\x`)
+		if !ok {
+			return false
+		}
+		if _, err := hex.DecodeString(digits); err != nil {
+			return false
+		}
+		e.b.WriteString(jsonLooksSo)
+		e.b.WriteString(digits)
+	default:
+		return false
+	}
+	e.b.WriteByte('"')
+	return true
+}
+
+// JSONBytes reads a string of a JSON file, as it stands there, that has one of the marks: its bytes and what they were, MixedText
+// or MixedBinary.
+func JSONBytes(raw []byte) (b []byte, was byte, ok bool) {
+	if !bytes.HasPrefix(raw, []byte(`"\`)) { // nearly every value
+		return nil, 0, false
+	}
+	s := strings.TrimSuffix(string(raw), `"`)
+	for _, mark := range []string{jsonBinary, jsonNotUTF8, jsonLooksSo} {
+		digits, found := strings.CutPrefix(s, mark)
+		if !found {
+			continue
+		}
+		b, err := hex.DecodeString(digits)
+		switch mark {
+		case jsonBinary:
+			return b, MixedBinary, err == nil
+		case jsonLooksSo:
+			b = []byte(`\x` + digits)
+		}
+		return b, MixedText, err == nil
+	}
+	return nil, 0, false
 }
 
 func (e *jsonEnc) doc(text string) error {
@@ -1174,7 +1318,7 @@ func (e *xlsxEnc) head(cols, types []string) error {
 func (e *xlsxEnc) row(vals []any) error {
 	out := make([]any, len(vals))
 	for i, v := range vals {
-		switch x := v.(type) {
+		switch x := db.Unicode(v).(type) {
 		case nil:
 		case int64:
 			if out[i] = x; x > xlsxMaxInt || x < -xlsxMaxInt {
@@ -1188,7 +1332,7 @@ func (e *xlsxEnc) row(vals []any) error {
 			out[i] = x
 		default:
 			if !db.IsNull(v) {
-				out[i] = db.FormatValue(v)
+				out[i] = db.FormatValue(x)
 			}
 		}
 		if s, ok := out[i].(string); ok && i < len(e.num) && e.num[i] {

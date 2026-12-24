@@ -717,6 +717,10 @@ func jsonRows(rows [][]any) [][]any {
 
 func jsonValue(v any) any {
 	switch x := v.(type) {
+	case string:
+		if b, ok := db.Unicode(x).([]byte); ok { // the encoder would replace the wrong bytes
+			return db.FormatValue(b)
+		}
 	case []byte:
 		if x == nil {
 			return nil

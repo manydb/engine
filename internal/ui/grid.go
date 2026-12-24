@@ -1230,7 +1230,7 @@ const (
 var CopyFormats = []CopyFormat{FmtPlain, FmtJSON, FmtHTML, FmtMarkdown, FmtCSV, FmtCSVHeader, FmtInsert}
 
 func jsonValue(v any) any {
-	switch x := v.(type) {
+	switch x := db.Unicode(v).(type) {
 	case nil:
 		return nil
 	case []byte:
@@ -1290,10 +1290,13 @@ func csvCell(v any, typ string) string {
 	return export.CSVDecimal(copyCSV, typ, v, clipCell(v))
 }
 
-// clipCell is the clipboard text of v with spreadsheet formulas defused. It decides on the value: numbers
+// clipCell is the clipboard text of v (see clipRaw), which holds Unicode only.
+func clipCell(v any) string { return clipRaw(db.Unicode(v)) }
+
+// clipRaw is the text of v with spreadsheet formulas defused. It decides on the value: numbers
 // (and text that parses as one) stay as they are, so -42 is not copied as '-42. The in-app paste
 // (clipValue) strips the one added quote again.
-func clipCell(v any) string {
+func clipRaw(v any) string {
 	s := plain(v)
 	switch v.(type) {
 	case nil, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
@@ -1327,7 +1330,7 @@ func clipHeld(v any) any {
 	case isSpecial(v) && v != db.Empty:
 		return v
 	}
-	return clipCell(v)
+	return clipRaw(v)
 }
 
 // clipFields is a record of texts as a paste takes it.
@@ -1403,7 +1406,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 			for c := c0; c <= c1; c++ {
 				v := ""
 				if x := cell(r, c); x != nil { // NULL is an empty cell, as on the web
-					v = html.EscapeString(plain(x))
+					v = html.EscapeString(plain(db.Unicode(x)))
 				}
 				b.WriteString("<td>" + v + "</td>")
 			}
@@ -1420,7 +1423,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			b.WriteString("|")
 			for c := c0; c <= c1; c++ {
-				b.WriteString(" " + esc(plain(cell(r, c))) + " |")
+				b.WriteString(" " + esc(plain(db.Unicode(cell(r, c)))) + " |")
 			}
 			b.WriteString("\n")
 		}
@@ -1447,7 +1450,12 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			vals := make([]string, 0, len(list))
 			for _, c := range list {
-				vals = append(vals, d.Literal(cell(r, c)))
+				v := cell(r, c)
+				lit := d.Literal(db.Unicode(v))
+				if s, ok := v.(string); ok && d.Name == "sqlite" && !utf8.ValidString(s) { // X'…' alone is a BLOB
+					lit = "CAST(" + lit + " AS TEXT)"
+				}
+				vals = append(vals, lit)
 			}
 			fmt.Fprintf(&b, "INSERT INTO %s (%s) VALUES (%s);\n", d.Quote(table), strings.Join(qn, ", "), strings.Join(vals, ", "))
 		}
