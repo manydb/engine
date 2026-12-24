@@ -751,6 +751,12 @@ func (e *sqlEnc) row(vals []any) error {
 		}
 		lits[i] = e.lit(v, e.types[i])
 	}
+	if e.d.Name == "oracle" {
+		if b := e.oracleBlock(vals, lits); b != "" {
+			_, err := io.WriteString(e.w, b)
+			return err
+		}
+	}
 	_, err := io.WriteString(e.w, e.ins+strings.Join(lits, ", ")+e.end)
 	return err
 }
