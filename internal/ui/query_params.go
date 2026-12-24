@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
@@ -25,15 +26,41 @@ func (t *queryTab) paramNamesAs(stmts []db.Stmt, format string) []string {
 
 // runWith runs stmts with the values of the Variables dialog in them.
 func (t *queryTab) runWith(stmts []db.Stmt, vals map[string]string, format string) tea.Cmd {
-	bound, err := t.bindAs(stmts, vals, format)
-	if err != nil { // a place that takes no value: nothing runs
-		return t.ws.a.fail(err)
-	}
-	return t.runBound(bound)
+	return t.withTypes(stmts, vals, format, func(types db.ParamTypes) tea.Cmd {
+		bound, err := t.bindAs(stmts, vals, format, types)
+		if err != nil { // a place that takes no value: nothing runs
+			return t.ws.a.fail(err)
+		}
+		return t.runBound(bound)
+	})
 }
 
-func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string) ([]db.Stmt, error) {
-	out, err := db.BindRun(stmts, db.ParamFormat(format), vals, t.sess().Caps().BindLexer(stmts))
+// withTypes calls then with the types of the parameters of stmts: what the dialog was told, and on an engine that needs it
+// what the tables say, which is read off the UI loop.
+func (t *queryTab) withTypes(stmts []db.Stmt, vals map[string]string, format string, then func(db.ParamTypes) tea.Cmd) tea.Cmd {
+	if !db.AsksValueType(t.lexer()) {
+		return then(db.ParamTypes{})
+	}
+	chosen := map[string]db.ValueType{}
+	for k, v := range vals {
+		if n, ok := strings.CutPrefix(k, typeKey); ok && v != byLook {
+			chosen[n] = db.ValueType(v)
+		}
+	}
+	sess := t.sess()
+	return t.ws.liveCmd(func() func() tea.Cmd {
+		types := db.ParamTypesFor(context.Background(), sess, stmts, db.ParamFormat(format), chosen)
+		return func() tea.Cmd {
+			if t.closed {
+				return nil
+			}
+			return then(types)
+		}
+	})
+}
+
+func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string, types db.ParamTypes) ([]db.Stmt, error) {
+	out, err := db.BindRun(stmts, db.ParamFormat(format), vals, t.sess().Caps().BindLexer(stmts), types)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +113,13 @@ func (t *queryTab) rememberRun(stmts []db.Stmt, vals map[string]string, format s
 // formatKey names the Variables dialog's format picker among the variable fields.
 const formatKey = "\x00format"
 
+// typeKey, with the name of a variable, is the field for the type that its value is sent as.
+const typeKey = "\x00type"
+
+const byLook = "automatic"
+
+var valueTypes = []string{byLook, string(db.TextValue), string(db.NumberValue)}
+
 // askVars shows one field per parameter, under its statement when that has its own, pre-filled with what was typed earlier this session, and a format picker
 // that overrides [editor] param_format for this run: picking a format with other variables asks again.
 func (t *queryTab) askVars(stmts []db.Stmt, format string, then func(vals map[string]string, format string) tea.Cmd) tea.Cmd {
@@ -107,6 +141,9 @@ func (t *queryTab) askVarsTo(verb string, stmts []db.Stmt, format string, last m
 				val = t.ws.vars[n]
 			}
 			fields = append(fields, formField{Key: n, Label: n, Kind: fText, Value: val})
+			if db.AsksValueType(t.lexer()) {
+				fields = append(fields, formField{Key: typeKey + n, Label: "  sent as", Kind: fChoice, Options: valueTypes, Value: orDefault(t.ws.vars[typeKey+n], byLook)})
+			}
 		}
 	}
 	f := newForm("Variables", fields, func(v map[string]string) tea.Cmd {

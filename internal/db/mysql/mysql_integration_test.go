@@ -213,6 +213,22 @@ func TestIntegrationCatalog(t *testing.T) {
 	}
 }
 
+// #902: SELECT * leaves such a column out: the exports and Duplicate go by the flag.
+func TestIntegrationInvisibleColumn(t *testing.T) {
+	s := open(t)
+	name := tempTable(t, s)
+	exec(t, s, "CREATE TABLE "+q(name)+" (id int PRIMARY KEY, a varchar(20) COMMENT 'not INVISIBLE', secret int INVISIBLE)")
+	cols, err := s.Columns(context.Background(), ref(name))
+	if err != nil || len(cols) != 3 || cols[0].Invisible || cols[1].Invisible || !cols[2].Invisible {
+		t.Fatalf("%+v %v", cols, err)
+	}
+	exec(t, s, "INSERT INTO "+q(name)+" (id, a, secret) VALUES (1, 'x', 7)")
+	full, at, err := db.ReadWhole(context.Background(), s, ref(name), cols, []string{"id", "a"}, [][]any{{int64(1), "x"}})
+	if err != nil || at[0] != 0 || len(full.Rows[0]) != 3 || db.FormatValue(full.Rows[0][2]) != "7" {
+		t.Fatalf("a copy of the row needs all of it: %+v %v %v", full, at, err)
+	}
+}
+
 func TestIntegrationRowsAndCount(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()

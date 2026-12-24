@@ -17,6 +17,7 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 		Offset  int
 
 		Vars        map[string]string // query parameter values, as for /exec
+		VarTypes    map[string]db.ValueType
 		ParamFormat string
 	}
 	if err := decode(r, &req); err != nil {
@@ -40,7 +41,7 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	typed := st
 	if req.Vars != nil || s.o.Cfg.Editor.QueryParams { // a format alone does not ask: it is the one of the last run
 		var err error
-		if st, err = s.bindParams(caps, typed, req.Vars, req.ParamFormat); err != nil {
+		if st, err = s.bindParams(r.Context(), caps, ss.o.Sess, typed, req.Vars, req.VarTypes, req.ParamFormat); err != nil {
 			return nil, err
 		}
 	}

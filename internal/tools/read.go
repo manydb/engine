@@ -51,7 +51,9 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 			for i := range cols {
-				cols[i].Props = props[cols[i].Name]
+				if cols[i].Props = props[cols[i].Name]; cols[i].Props.Type != "" {
+					cols[i].Type = cols[i].Props.Type
+				}
 			}
 		}
 		d := db.TableDef{Schema: schema, Name: o.Name, Columns: cols}

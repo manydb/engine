@@ -832,13 +832,14 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Offset      int // cursor, with Current
 		Confirmed   bool
 		Password    string
-		Vars        map[string]string // query parameter values; nil = ask when the statements have any
-		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
-		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
-		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
-		Sensitive   bool              // the tab begins with "-- sensitive": its statements are not written to the history
-		Run         string            // the page's own name for this run: after a cancel it asks for what became of it (execLate)
-		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
+		Vars        map[string]string       // query parameter values; nil = ask when the statements have any
+		VarTypes    map[string]db.ValueType // "text" or "number" for the values that the dialog was told the type of
+		ParamFormat string                  // overrides [editor] param_format for this run (the Variables dialog's picker)
+		Pin         string                  // a query tab's id: its statements run on one dedicated connection (see session.pinned)
+		Tab         string                  // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
+		Sensitive   bool                    // the tab begins with "-- sensitive": its statements are not written to the history
+		Run         string                  // the page's own name for this run: after a cancel it asks for what became of it (execLate)
+		Syntax      string                  // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, 0, nil, run, err
@@ -863,7 +864,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, bad("nothing to run")
 	}
 	stmts = db.FinishRoutineSwap(dialect, stmts) // as the terminal: the edit script of a MySQL routine ends under its own name
-	if stmts, err = ss.srv.bindParams(caps, stmts, req.Vars, req.ParamFormat); err != nil {
+	if stmts, err = ss.srv.bindParams(r.Context(), caps, ss.o.Sess, stmts, req.Vars, req.VarTypes, req.ParamFormat); err != nil {
 		return nil, 0, nil, run, err
 	}
 	gated := make([]db.Statement, len(stmts))
