@@ -70,3 +70,16 @@ func TestBootstrapOnSQLite(t *testing.T) {
 		t.Fatal("a failing bootstrap statement must refuse the connection")
 	}
 }
+
+// What config.toml had out of range is on the start page, and still there once the first connection has said "connected".
+func TestConfigWarningsAreSeen(t *testing.T) {
+	const w = "config.toml: line 2: web.font_size = 5 is out of range (6 to 72, 0 = the default): using 6"
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Warnings = []string{w} })
+	h.pump(h.a.init())
+	h.want("web.font_size = 5 is out of range")
+	h.press("enter")
+	h.want("connected to shop")
+	h.want("web.font_size = 5 is out of range")
+	h.pump(h.a.say("next"))
+	h.wantNot("font_size")
+}

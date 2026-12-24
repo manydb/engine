@@ -47,6 +47,7 @@ func (s *Server) meta(r *http.Request) (any, error) {
 		"version":            s.o.Version,
 		"keymap":             map[string]any{"prefix": km.Prefix, "bindings": km.All()},
 		"pluginConflicts":    nonNil(conflicts),          // plugin shortcuts that were skipped (a clash); never an error
+		"configWarnings":     nonNil(c.Warnings),         // numbers of config.toml that were out of range and what is used instead
 		"login":              s.o.Cfg.Web.Password != "", // the startup value: login and cookie auth use it too (a password change needs a restart)
 		"secure":             s.o.Secure,                 // a token is required; with neither this nor login there is nothing to log out of
 		"query_timeout_secs": c.General.QueryTimeoutSecs, // the client prompts keep waiting / cancel after this; /exec has no hard timeout
