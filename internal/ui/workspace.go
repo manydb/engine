@@ -995,6 +995,8 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "focus_left":
 		if w.focusDetail {
 			w.focusDetail = false
+		} else if w.panes.split && w.panes.pane == 1 && !w.focusSB { // the left of two panes comes before the sidebar
+			return w.cyclePane()
 		} else if w.showSB {
 			w.focusSB = true
 			if sbW, detW, _, _, _ := w.layout(w.a.w, w.a.bodyH()); sbW == 0 && detW > 0 { // the details took the sidebar's room
@@ -1004,6 +1006,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "focus_right":
 		if w.tab() == nil {
 			break
+		}
+		if w.panes.split && !w.focusDetail && w.focusSB == (w.panes.pane == 1) { // from the sidebar to the left of two panes, from there to the right one
+			return w.cyclePane()
 		}
 		if _, ok := w.tab().(detailer); ok && !w.focusSB && w.showDetail {
 			w.focusDetail = true
@@ -1130,7 +1135,11 @@ func (w *Workspace) elsewhereKey(key string) string {
 			return by
 		}
 		if !inTab {
-			places = append(places, place{t.Context(), "focus_right"})
+			by := "focus_right"
+			if w.panes.split && w.panes.pane == 1 {
+				by = "" // to the left pane first
+			}
+			places = append(places, place{t.Context(), by})
 		}
 		if q := queryOf(t); q != nil {
 			places = append(places, place{keymap.Editor, step("focus_up")})
@@ -1145,7 +1154,11 @@ func (w *Workspace) elsewhereKey(key string) string {
 			places = append(places, place{keymap.Structure, "show_structure"})
 		}
 	}
-	places = append(places, place{keymap.Sidebar, "focus_left"})
+	toSB := "focus_left"
+	if w.panes.split && w.panes.pane == 1 {
+		toSB = ""
+	}
+	places = append(places, place{keymap.Sidebar, toSB})
 	for _, ctx := range []string{keymap.Grid, keymap.Editor, keymap.Results, keymap.Structure, keymap.FilterBar} { // not open now
 		places = append(places, place{ctx, ""})
 	}
