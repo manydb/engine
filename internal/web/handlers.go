@@ -720,12 +720,13 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 // split, bind parameters, safe-mode gate, row limit. Shared by /exec and /exec/stream.
 // execRun is how a prepared batch runs: on a pinned tab's connection (pin, "" = the pool), auto when BEGIN pinned it.
 type execRun struct {
-	tab  string // the query tab that may keep cursors open, "" = none
-	pin  string
-	auto bool
-	name string     // of this run, from the page: it asks for the run's note under it
-	late *lateRun   // set by startRun
-	once db.Session // the connection of a request that names no tab, given back when the batch is over
+	tab    string // the query tab that may keep cursors open, "" = none
+	pin    string
+	auto   bool
+	secret bool       // the tab begins with "-- sensitive": the history does not keep its statements
+	name   string     // of this run, from the page: it asks for the run's note under it
+	late   *lateRun   // set by startRun
+	once   db.Session // the connection of a request that names no tab, given back when the batch is over
 
 	release func() // ends the use of the pinned connection; call it when the batch is over
 }
@@ -765,6 +766,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
 		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
 		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
+		Sensitive   bool              // the tab begins with "-- sensitive": its statements are not written to the history
 		Run         string            // the page's own name for this run: after a cancel it asks for what became of it (execLate)
 		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
@@ -837,7 +839,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, err
 	}
 	limit = ss.clampLimit(req.Limit)
-	run.name = req.Run
+	run.name, run.secret = req.Run, req.Sensitive
 	if run.tab = req.Tab; run.tab != "" {
 		ss.closeCursors(run.tab)
 	}
@@ -924,7 +926,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
-	ss.recordOn(sess, st.Text, "editor", time.Since(start), "", "")
+	ss.recordRun(sess, st.Text, time.Since(start), run.secret)
 	return item
 }
 
@@ -967,6 +969,15 @@ func (ss *session) record(sql, source string, dur time.Duration, orig string) {
 func (ss *session) recordOn(sess db.Session, sql, source string, dur time.Duration, orig, commit string) {
 	ss.srv.con.add(ss.name(), sql)
 	ss.addHistory(store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+}
+
+// recordRun records a statement of an editor; one of a sensitive tab is only shown in the console.
+func (ss *session) recordRun(sess db.Session, sql string, dur time.Duration, secret bool) {
+	if secret {
+		ss.srv.con.add(ss.name(), sql)
+		return
+	}
+	ss.recordOn(sess, sql, "editor", dur, "", "")
 }
 
 func (ss *session) addHistory(e store.HistoryEntry) {
