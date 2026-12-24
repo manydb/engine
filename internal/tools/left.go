@@ -118,7 +118,11 @@ func keepComputed(from, to []db.TableDef, dialect string, both bool) ([]db.Table
 		t := align(from[at], to[i])
 		for k, c := range t.Columns {
 			oc := column(&from[at], c.Name)
-			if oc == nil || oc.Extra == c.Extra || !computed(c) && !(computed(*oc) && both) {
+			if oc == nil || !computed(c) && !(computed(*oc) && both) {
+				continue
+			}
+			is, _ := c.Own()
+			if was, _ := oc.Own(); was == is { // whether it is NOT VISIBLE can change
 				continue
 			}
 			why := "a column with values cannot become a generated one"

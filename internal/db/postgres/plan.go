@@ -159,7 +159,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 }
 
 // copyRows is the INSERT that copies every row of ref (qn) into its clone nq. Generated columns are left out: the
-// clone computes them again, and an INSERT cannot set them.
+// clone computes them again, and an INSERT cannot set them. A NOT VISIBLE column of CockroachDB has to be named.
 func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 	into, from := "", "*"
 	if s.p() != nil { // no connection (unit tests): copy everything
@@ -178,7 +178,7 @@ func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 		if len(names) == 0 && len(cols) > 0 {
 			return "", errors.New("clone: the table has no copyable columns")
 		}
-		if len(names) < len(cols) {
+		if len(names) < len(cols) || slices.ContainsFunc(cols, func(c db.Column) bool { return c.Invisible }) {
 			from = quoteList(names)
 			into = " (" + from + ")"
 		}
@@ -219,6 +219,9 @@ func quoteList(cols []string) string {
 // columnSQL is a column definition as the table has it (DDL view): a serial column keeps its nextval default.
 func columnSQL(c db.Column) string {
 	t := ident(c.Name) + " " + collated(c)
+	if c.Invisible {
+		t += " " + db.NotVisible
+	}
 	switch {
 	case strings.HasPrefix(c.Extra, "GENERATED"): // identity and stored generated columns carry their own clause
 		t += " " + c.Extra
@@ -447,7 +450,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
-	n.Columns = s.fromOther(n.Columns)
+	n.Columns = crdbVisible(s.fromOther(n.Columns), s.crdb)
 	if s.crdb {
 		n.Indexes = slices.Clone(n.Indexes)
 		for i, ix := range n.Indexes {
@@ -467,6 +470,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		return planCreate(&n)
 	}
 	o := *old
+	o.Columns = crdbVisible(o.Columns, s.crdb)
 	if o.Schema == "" {
 		o.Schema = n.Schema
 	}
@@ -1159,6 +1163,13 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 				alter("ALTER COLUMN " + col + " DROP NOT NULL")
 			} else {
 				alter("ALTER COLUMN " + col + " SET NOT NULL")
+			}
+		}
+		if oc.Invisible != c.Invisible {
+			if c.Invisible {
+				alter("ALTER COLUMN " + col + " SET " + db.NotVisible)
+			} else {
+				alter("ALTER COLUMN " + col + " SET VISIBLE")
 			}
 		}
 		if extra {

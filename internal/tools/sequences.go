@@ -13,7 +13,10 @@ var nextvalRe = regexp.MustCompile(`nextval\('((?:[^']|'')+)'::regclass\)`)
 
 // sequenceOf is the name of the sequence, without its schema, that fills a serial column; "" for any other column.
 func sequenceOf(c db.Column) string {
-	if m := nextvalRe.FindStringSubmatch(c.Default); m != nil && c.Extra == "serial" {
+	if x, _ := c.Own(); x != "serial" {
+		return ""
+	}
+	if m := nextvalRe.FindStringSubmatch(c.Default); m != nil {
 		_, name := db.ParseObject("postgres", strings.ReplaceAll(m[1], "''", "'"))
 		return name
 	}

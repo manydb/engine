@@ -119,7 +119,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB: SELECT * leaves it out, and so do the grid and, unless asked, an export
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB, CockroachDB (NOT VISIBLE): SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is

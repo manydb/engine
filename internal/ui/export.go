@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/export"
 )
@@ -120,7 +121,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		} else if w.meta[*ref] == nil {
 			label += ", if any"
 		}
-		if len(names) > 0 || w.meta[*ref] == nil && mayHideColumns(w.caps.Dialect) {
+		if len(names) > 0 || w.meta[*ref] == nil && w.mayHideColumns() {
 			fields = append(fields, formField{Key: "invisible", Label: label, Kind: fBool, Show: func(v map[string]string) bool { return v["page"] != "true" }})
 		}
 	}
@@ -188,7 +189,10 @@ func (w *Workspace) exportAction() tea.Cmd {
 }
 
 // mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
-func mayHideColumns(dialect string) bool { return dialect == "oracle" || dialect == "mysql" }
+// CockroachDB says NOT VISIBLE, and its dialect is that of PostgreSQL, which has none.
+func (w *Workspace) mayHideColumns() bool {
+	return w.caps.Dialect == "oracle" || w.caps.Dialect == "mysql" || w.conn.Driver == config.Cockroach
+}
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
 // file name part are expanded (the folder is kept as typed).

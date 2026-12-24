@@ -18,7 +18,7 @@ func TestIntegrationRebuildLosesNothing(t *testing.T) {
 		{"hash key", "id INT8 PRIMARY KEY USING HASH, n INT4", "", ""},
 		{"no key", "id INT8, n INT4", "", ""},
 		{"virtual column", "id INT8 PRIMARY KEY, n INT4, v INT8 AS (id * 2) VIRTUAL", "", ""},
-		{"hidden column", "id INT8 PRIMARY KEY, n INT4, h INT8 NOT VISIBLE DEFAULT 7", "NOT VISIBLE of the column h", ""},
+		{"hidden column", "id INT8 PRIMARY KEY, n INT4, h INT8 NOT VISIBLE DEFAULT 7", "", ""},
 		{"collation", "id INT8 PRIMARY KEY, n INT4, co STRING COLLATE en", "COLLATE of the column co", ""},
 		{"zone", "id INT8 PRIMARY KEY, n INT4", "the zone configuration", "ALTER TABLE $t CONFIGURE ZONE USING gc.ttlseconds = 600"},
 		{"index zone", "id INT8 PRIMARY KEY, n INT4, INDEX i (n)", "the zone configuration", "ALTER INDEX $t@i CONFIGURE ZONE USING gc.ttlseconds = 600"},

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -51,6 +52,10 @@ func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 	h.wantNot("INVISIBLE")
 	h.press("esc")
 	h.a.ws().caps.Dialect = "mysql"
+	h.pump(h.a.ws().exportTables(refs))
+	h.want("Include INVISIBLE columns, if any")
+	h.press("esc")
+	h.a.ws().caps.Dialect, h.a.ws().conn.Driver = "postgres", config.Cockroach
 	h.pump(h.a.ws().exportTables(refs))
 	h.want("Include INVISIBLE columns, if any")
 	h.press("esc")
