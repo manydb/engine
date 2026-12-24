@@ -789,14 +789,55 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	return nil
 }
 
-// guardRows is guard for what loads every open tab of ref again.
-func (w *Workspace) guardRows(ref db.ObjRef, then func() tea.Cmd) tea.Cmd {
+// askLosing is guard for an action that writes and then loads tabs again: one question for all of them. Its yes only agrees to
+// lose what is unsent now. run calls drop when the action has happened; when it is declined or refused later on, nothing is lost.
+func (w *Workspace) askLosing(tabs []*tableTab, run func(drop func()) tea.Cmd) tea.Cmd {
+	agreed, nums := map[*tableTab][]pendingRow{}, []string{}
+	for i, t := range w.tabs {
+		tt, ok := t.(*tableTab)
+		if !ok || !slices.Contains(tabs, tt) || !tt.grid.HasPending() {
+			continue
+		}
+		if w.sends(tt) { // the edits are on their way to the server: there is nothing to discard
+			return w.a.say("%s", w.sending())
+		}
+		agreed[tt], nums = tt.grid.pendingRows(), append(nums, w.tabPlace(i))
+	}
+	if len(agreed) == 0 {
+		return run(func() {})
+	}
+	lines := []string{"This changes what is loaded; uncommitted edits in " + tabs[0].ref.Name + " will be lost."}
+	if len(nums) > 1 {
+		lines = append(lines, "They are in "+strings.Join(nums[:len(nums)-1], ", ")+" and "+nums[len(nums)-1]+".")
+	}
+	w.a.push(&confirmDlg{title: "Discard pending changes?", lines: lines, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		return run(func() {
+			for t, edits := range agreed {
+				t.dropAgreed(edits)
+			}
+		})
+	}})
+	return nil
+}
+
+// tablesOf are the open tabs of ref.
+func (w *Workspace) tablesOf(ref db.ObjRef) (tabs []*tableTab) {
 	for _, t := range w.tabs {
-		if tt, ok := t.(*tableTab); ok && tt.ref == ref && tt.grid.HasPending() {
-			return tt.guard(func() tea.Cmd { return w.guardRows(ref, then) })
+		if tt, ok := t.(*tableTab); ok && tt.ref == ref {
+			tabs = append(tabs, tt)
 		}
 	}
-	return then()
+	return tabs
+}
+
+// dropAgreed throws those of the pending row edits away that are in edits; what was typed since stays.
+func (t *tableTab) dropAgreed(edits []pendingRow) {
+	if t.grid.Editing() || t.ws.sends(t) { // the caller does not load it now (see startImport)
+		return
+	}
+	keep := editsSince(t.grid.pendingRows(), edits)
+	t.dropRowEdits()
+	t.grid.putBack(keep)
 }
 
 // droppedEdits says which edits have no place in the rows that were loaded again (see Grid.putBack), "" when all have one.
