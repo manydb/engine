@@ -12,6 +12,7 @@ type tableInfo struct {
 	Schema string   `json:"schema"`
 	Name   string   `json:"name"`
 	PK     []string `json:"pk"`
+	Rest   bool     `json:"rest,omitempty"` // the table has columns that are not in the result: a copy of a row reads them first (wholeResult)
 }
 
 // editableResult marks out editable when stmt is a plain single-table SELECT on a table with a primary key
@@ -67,7 +68,7 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt
 	*out = toJSON(res, sess.Caps().Dialect, cols)
 	out.Editable = true
 	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt, tab: tab})
-	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk}
+	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk, Rest: db.RestColumns(sess.Caps(), cols, res.Columns)}
 }
 
 // checkSyntax enforces a Mongo query tab's syntax choice: "command" is a raw {...} document, "shell" is

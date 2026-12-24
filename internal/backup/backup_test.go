@@ -114,7 +114,7 @@ func TestRun(t *testing.T) {
 func TestDumpGzipAtomic(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "b.sql.gz")
 	os.WriteFile(file, []byte("old"), 0o644)
-	if err := Run(context.Background(), dump(commandSh("echo hi; exit 3"), file, true, true), func(string) {}); err == nil {
+	if err := Run(context.Background(), dump(commandSh("echo hi; exit 3"), file, true, true, nil), func(string) {}); err == nil {
 		t.Fatal("failure not reported")
 	}
 	if b, _ := os.ReadFile(file); string(b) != "old" {
@@ -123,7 +123,7 @@ func TestDumpGzipAtomic(t *testing.T) {
 	if _, err := os.Stat(file + ".part"); err == nil {
 		t.Error(".part left behind")
 	}
-	cmd := dump(commandSh("echo hi"), file, true, true)
+	cmd := dump(commandSh("echo hi"), file, true, true, nil)
 	if d := Display(cmd); !strings.HasSuffix(d, "> "+file) {
 		t.Errorf("display %q", d)
 	}
@@ -858,6 +858,144 @@ func TestToolsGoWhereTheSessionIs(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// #737: mysqldump names the dumped database around a trigger made under another collation.
+func TestOwnBackupGoesIntoAnyDatabase(t *testing.T) {
+	const alter, row = "ALTER DATABASE `b``x` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ", "INSERT INTO `t` VALUES ('x\\nALTER DATABASE `b` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;');\n"
+	text := func(a string) string {
+		return row + a + ";\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN\n/*\n" + alter + ";\n*/\nEND;;\n" + a + ";;\nDELIMITER ;\n" + a + ";\r\n" +
+			strings.Repeat("INSERT INTO `t` VALUES ("+strings.Repeat("1,", 50000)+"1);\n"+a+";\n", 2) + a + ";"
+	}
+	in, want := text(alter), text("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ")
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in"), []byte(in), 0o600)
+	os.WriteFile(filepath.Join(dir, "mysqldump"), []byte("#!/bin/sh\ncat "+filepath.Join(dir, "in")+"\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "mysql"), []byte("#!/bin/sh\ncat > "+filepath.Join(dir, "got")+"\n"), 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	run := func(file string, gz, restore bool) error {
+		cmd, err := Plan(Options{Conn: mkConn("mysql"), File: file, Gzip: gz}, restore)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Run(context.Background(), cmd, func(string) {})
+	}
+	read := func(name string) string { b, _ := os.ReadFile(filepath.Join(dir, name)); return string(b) }
+	for _, gz := range []bool{false, true} { // the backup, and back
+		file := filepath.Join(dir, fmt.Sprint("own.sql", gz))
+		if err := run(file, gz, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(filepath.Base(file)); !gz && got != want {
+			t.Errorf("the backup has %.300q", got)
+		}
+		if err := run(file, gz, true); err != nil || read("got") != want {
+			t.Errorf("gzip=%v: %v %.300q", gz, err, read("got"))
+		}
+	}
+	// a file of mysqldump itself, or of an older manydb
+	old := filepath.Join(dir, "old.sql")
+	for _, head := range []string{"-- MySQL dump 10.13  Distrib 8.4.13\n", "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.4.14-MariaDB\n"} {
+		os.WriteFile(old, []byte(head+in), 0o600)
+		if err := run(old, false, true); err != nil || read("got") != head+want {
+			t.Errorf("%q: %v %.300q", head, err, read("got"))
+		}
+	}
+	// elsewhere a line can be a part of a value: nothing is changed, and a statement is refused
+	os.WriteFile(old, []byte("INSERT INTO t VALUES ('\n"+alter+";\n');"), 0o600)
+	if err := run(old, false, true); err != nil || !strings.Contains(read("got"), alter) {
+		t.Errorf("a value: %v %q", err, read("got"))
+	}
+	os.WriteFile(old, []byte(alter+";\n"), 0o600)
+	if err := run(old, false, true); err == nil || !strings.Contains(err.Error(), "it would write to b`x, not to d") {
+		t.Errorf("a statement: %v", err)
+	}
+}
+
+// #739: ClickHouse's and Redis's tools connect with the TLS of the connection, or not at all.
+func TestClickHouseAndRedisToolsUseTLS(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "redis-cli"), []byte("#!/bin/sh\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "new-cli"), []byte("#!/bin/sh\necho '  --no-verify-hostname'\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "clickhouse-client"), []byte("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --config-file=*) f=${a#*=}; ls -l \"$f\" | cut -c1-10; echo \"$f\"; cat \"$f\";; esac; done\n"), 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const files = "<caConfig>c&amp;a.pem</caConfig><certificateFile>c.pem</certificateFile><privateKeyFile>k.pem</privateKeyFile>"
+	xml := func(mode, name, own, files, handler string) string {
+		return "<config><openSSL><client><verificationMode>" + mode + "</verificationMode><extendedVerification>" + name + "</extendedVerification><loadDefaultCAFile>" + own + "</loadDefaultCAFile>" + files +
+			"<disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols><invalidCertificateHandler><name>" + handler + "CertificateHandler</name></invalidCertificateHandler></client></openSSL></config>"
+	}
+	const redisFiles = " --cacert c&a.pem --cert c.pem --key k.pem"
+	for _, c := range []struct {
+		mode                 string
+		files                bool
+		redis, click, refuse string // redis, refuse: of a redis-cli that does not check names
+	}{
+		{"", true, "", "", ""},
+		{"disable", true, "", "", ""},
+		{"prefer", true, "", "", ""}, // the session has no TLS then either
+		{"require", false, " --tls --sni h --insecure", xml("none", "false", "true", "", "Accept"), ""},
+		{"require", true, " --tls --sni h --insecure" + redisFiles, xml("none", "false", "false", files, "Accept"), ""},
+		{"verify-ca", true, " --tls --sni h" + redisFiles, xml("strict", "false", "false", files, "Reject"), ""},
+		{"verify-full", true, "", xml("strict", "true", "false", files, "Reject"), "this redis-cli does not check the name"},
+		{"verify-identity", false, "", xml("strict", "true", "true", "", "Reject"), "this redis-cli does not check the name"},
+	} {
+		cn := mkConn("redis")
+		cn.SSLMode = c.mode
+		if c.files {
+			cn.SSLCA, cn.SSLCert, cn.SSLKey = "c&a.pem", "c.pem", "k.pem"
+		}
+		cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, "f")}, false)
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("redis %+v: %v", c, err)
+			}
+		} else if err != nil || !strings.HasPrefix(strings.Join(cmd.Args[1:], " "), "-h h -p 1 --user u"+c.redis+" --rdb ") {
+			t.Errorf("redis %+v: %v %v", c, cmd, err)
+		}
+		if c.mode == "verify-ca" || c.refuse != "" {
+			cn.Tools = map[string]string{"redis-cli": filepath.Join(dir, "new-cli")}
+			want := map[bool]string{true: " --no-verify-hostname"}[c.mode == "verify-ca"] + map[bool]string{true: redisFiles}[c.files]
+			if cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, "f")}, false); err != nil || !strings.Contains(strings.Join(cmd.Args, " "), " --tls --sni h"+want+" --rdb ") {
+				t.Errorf("a new redis-cli %+v: %v %v", c, cmd, err)
+			}
+		}
+		cn.Driver = "clickhouse"
+		for _, restore := range []bool{false, true} {
+			cmd, err := Plan(Options{Conn: cn, File: "f"}, restore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(cmd.Args, "--secure") != (c.click != "") {
+				t.Errorf("clickhouse %+v: %v", c, cmd.Args)
+			}
+			var out []string
+			if err := Run(context.Background(), cmd, func(l string) { out = append(out, l) }); err != nil {
+				t.Fatal(err)
+			}
+			if c.click == "" {
+				if len(out) != 0 {
+					t.Errorf("clickhouse %+v: %q", c, out)
+				}
+				continue
+			}
+			if len(out) != 3 || out[0] != "-rw-------" || out[2] != c.click {
+				t.Errorf("clickhouse %+v: %q", c, out)
+			} else if _, err := os.Stat(out[1]); !os.IsNotExist(err) {
+				t.Errorf("%s stays: %v", out[1], err)
+			}
+		}
+	}
+	for _, d := range []string{"redis", "clickhouse"} {
+		cn := mkConn(d)
+		cn.SSLMode, cn.SSLCert = "require", "c.pem"
+		if _, err := Plan(Options{Conn: cn, File: "f"}, false); err == nil || !strings.Contains(err.Error(), "must be set together") {
+			t.Errorf("%s, a certificate without its key: %v", d, err)
+		}
+		cn.SSLMode = "odd"
+		if _, err := Plan(Options{Conn: cn, File: "f"}, false); err == nil || !strings.Contains(err.Error(), "unsupported ssl_mode") {
+			t.Errorf("%s, an unknown mode: %v", d, err)
 		}
 	}
 }
