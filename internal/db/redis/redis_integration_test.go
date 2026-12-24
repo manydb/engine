@@ -287,8 +287,8 @@ func TestExec(t *testing.T) {
 	if _, err := s.Exec(ctx, `SET "x`, 0); err == nil {
 		t.Error("parse error expected")
 	}
-	if _, err := s.Exec(ctx, `  `, 0); err == nil {
-		t.Error("empty expected error")
+	if r := run(t, s, `  `); r.HasRows || r.Message != "Nothing to run" {
+		t.Errorf("blank %+v", r)
 	}
 	if r := run(t, s, `CLIENT LIST`); !r.HasRows {
 		t.Errorf("client list %+v", r)
