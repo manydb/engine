@@ -172,7 +172,7 @@ func TestIntegrationPanicInsideATransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := p.Exec(ctx, "SELECT manydb_ty(1, 'x') FROM dual", 0); err == nil || !strings.Contains(err.Error(), "rolled the open transaction back") {
+		if _, err := p.Exec(ctx, "SELECT CURSOR(SELECT manydb_ty(1, 'x') FROM dual) FROM dual", 0); err == nil || !strings.Contains(err.Error(), "rolled the open transaction back") {
 			t.Errorf("%v", err)
 		}
 		end := make(chan error, 1)
