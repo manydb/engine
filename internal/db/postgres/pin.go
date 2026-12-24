@@ -121,6 +121,9 @@ func (s script) Close() error {
 }
 
 func (s *pinned) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.c == nil {
