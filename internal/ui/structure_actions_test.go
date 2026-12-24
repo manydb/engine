@@ -34,6 +34,44 @@ func TestM5MoveStructureColumn(t *testing.T) {
 	h.fake.reorder = false
 }
 
+// A new column goes behind the cursor where the server can put it there or the table is still to be made, else to the end.
+func TestStructureNewColumnPlace(t *testing.T) {
+	for _, place := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.fake.reorder = place
+		h.connect()
+		h.openCustomers()
+		h.prefix(")")
+		h.want("column_name")
+		tt := h.a.ws().tab().(*tableTab)
+		g := tt.structGrid
+		last := len(g.Rows)
+		if last < 2 {
+			t.Fatal("the table needs two columns")
+		}
+		want := last
+		if place {
+			want = 1
+		}
+		h.press("i")
+		if g.row != want || g.Rows[want].State != rowNew || g.col != scName {
+			t.Errorf("place %v: the cursor is at %d,%d, want the new row at %d", place, g.row, g.col, want)
+		}
+		if tt.structReordered() {
+			t.Error("a new column moves none")
+		}
+		g.Undo()
+		if len(g.Rows) != last || g.row != 0 {
+			t.Errorf("undo: %d rows, cursor at %d", len(g.Rows), g.row)
+		}
+		tt.creating = true
+		h.press("i")
+		if g.row != 1 || g.Rows[1].State != rowNew {
+			t.Errorf("new table: the row is at %d", g.row)
+		}
+	}
+}
+
 func TestM8StructureRowFormEditsEveryAttribute(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
