@@ -664,6 +664,9 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	name, use := db.UseTarget(stmt)
 	if s.conn.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) && !use {
 		return nil, errReadOnly
