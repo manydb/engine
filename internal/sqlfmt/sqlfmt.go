@@ -4,9 +4,11 @@
 package sqlfmt
 
 import (
+	"runtime/debug"
 	"strings"
 	"unicode"
 
+	"manydb/internal/crashlog"
 	"manydb/internal/db"
 )
 
@@ -14,23 +16,19 @@ type Options struct {
 	Indent    string // "spaces" | "tabs"
 	Width     int    // spaces per level
 	Uppercase bool
-	Dialect   string // "mysql", "mariadb" and "clickhouse" get # comments and backslash escapes
+	Dialect   string // may name the string rules of the session, as db.Capabilities.Lexer does
 	// IndentType: "standard" (default), "tabular_left" or "tabular_right": clause keywords share one column,
 	// left- or right-aligned to the longest one, and the clause bodies line up after it.
 	IndentType string
 }
 
 type tok struct {
-	k byte // w word, q quoted, c line comment, b block comment, p punct/operator, ; semicolon
+	k byte // w word, n word that is a name (markNames), q quoted, c line comment, b block comment, p punct/operator, ; semicolon
 	s string
+	g bool // no blank in front of it
 }
 
 const opChars = "<>=!|+-*/%&^~"
-
-// dashComment: MySQL and MariaDB start a comment at -- only before a blank; 5--3 is 5 - -3 there.
-func dashComment(s, dialect string) bool {
-	return strings.HasPrefix(s, "--") && (dialect != "mysql" && dialect != "mariadb" || len(s) == 2 || unicode.IsSpace(rune(s[2])))
-}
 
 func digit(s string, i int) bool { return i < len(s) && s[i] >= '0' && s[i] <= '9' }
 
@@ -110,44 +108,61 @@ func dollarLen(s string) int {
 
 var multiOps = []string{"#>>", "#>", "#-", "<@", "@>", "?|", "?&", ":="}
 
-func lex(s, dialect string) []tok {
+func lex(s, lexer string) []tok {
 	var out []tok
+	dialect, _, _ := strings.Cut(lexer, "+")
 	my := dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse"
+	at := dialect == "mssql" // a<@b compares with a variable there
+	hash := dialect == "mssql" || dialect == "oracle"
+	w := func(c byte) bool { return isW(c) || hash && c == '#' }
+	// comments, strings, quoted names and regular expressions are what the engine takes for them
+	var whole []db.TextToken
+	for _, t := range db.TextTokens(lexer, s) {
+		if t.Kind == 'c' || t.Kind == 'q' {
+			whole = append(whole, t)
+		}
+	}
+	comment := func(i int) bool {
+		for _, t := range whole {
+			if t.Start >= i {
+				return t.Start == i && t.Kind == 'c'
+			}
+		}
+		return false
+	}
+	end := 0 // of the last token
+	add := func(k byte, from, to int) {
+		text := s[from:to]
+		if k == 'c' {
+			text = strings.TrimRight(text, " \t\r\n")
+		}
+		out = append(out, tok{k: k, s: text, g: from == end && from > 0})
+		end = to
+	}
 	for i := 0; i < len(s); {
+		for len(whole) > 0 && whole[0].Start < i {
+			whole = whole[1:]
+		}
 		c, st := s[i], i
 		switch {
+		case len(whole) > 0 && whole[0].Start == i && whole[0].Kind == 'c':
+			i = whole[0].End
+			if strings.HasPrefix(s[st:i], "/*") && strings.HasSuffix(s[st:i], "*/") {
+				add('b', st, i)
+			} else {
+				add('c', st, i)
+			}
+			continue
 		case unicode.IsSpace(rune(c)):
 			i++
 			continue
-		case dashComment(s[i:], dialect), c == '#' && my:
-			for i < len(s) && s[i] != '\n' {
-				i++
-			}
-			out = append(out, tok{'c', strings.TrimRight(s[st:i], " \t\r")})
-			continue
-		case c == '/' && strings.HasPrefix(s[i:], "/*"):
-			if j := strings.Index(s[i+2:], "*/"); j >= 0 {
-				i += j + 4
-			} else {
-				i = len(s)
-			}
-			out = append(out, tok{'b', s[st:i]})
-			continue
-		case dialect == "oracle" && (i == 0 || !isW(s[i-1])) && qQuoteLen(s[i:]) > 0:
+		case dialect == "oracle" && (i == 0 || !w(s[i-1])) && qQuoteLen(s[i:]) > 0:
 			i += qQuoteLen(s[i:])
-			out = append(out, tok{'q', s[st:i]})
+			add('q', st, i)
 			continue
-		case (i == 0 || !isW(s[i-1])) && numberLen(s[i:]) > 0:
-			i += numberLen(s[i:])
-			out = append(out, tok{'w', s[st:i]})
-			continue
-		case c == '\'' || c == '"' || c == '`' || c == '[':
-			end := c
-			if c == '[' {
-				end = ']'
-			}
-			bs := (my || dialect == "influxql") && end != ']' && end != '`'
-			if c == '\'' { // E'', X'', N'', B'', U&'' and _utf8'' stay one token
+		case len(whole) > 0 && whole[0].Start == i:
+			i = whole[0].End
+			if c == '\'' || c == '"' && dialect == "bigquery" { // E'', X'', N'', B'', r"", U&'' and _utf8'' stay one token
 				j := st
 				for j > 0 && isW(s[j-1]) {
 					j--
@@ -157,72 +172,69 @@ func lex(s, dialect string) []tok {
 					if n := len(out); n >= 2 && out[n-1].s == "&" && out[n-2].k == 'w' {
 						out, st = out[:n-2], st-2
 					}
-				} else if j < st && len(out) > 0 && out[len(out)-1].s == s[j:st] && (len(pre) == 1 && strings.Contains("enxb", pre) || len(pre) > 1 && pre[0] == '_') {
+				} else if j < st && len(out) > 0 && out[len(out)-1].s == s[j:st] && (len(pre) == 1 && strings.Contains("enxb", pre) || len(pre) > 1 && pre[0] == '_' || dialect == "bigquery" && (pre == "r" || pre == "rb" || pre == "br")) {
 					out, st = out[:len(out)-1], j
-					bs = bs || pre == "e"
 				}
 			}
+			add('q', st, i)
+			continue
+		case (i == 0 || !w(s[i-1])) && numberLen(s[i:]) > 0:
+			i += numberLen(s[i:])
+			add('w', st, i)
+			continue
+		case c == '[':
 			for i++; i < len(s); i++ {
-				if bs && s[i] == '\\' {
-					i++
-					continue
-				}
-				if s[i] == end {
-					if end != ']' && i+1 < len(s) && s[i+1] == end { // doubled quote
-						i++
-						continue
-					}
+				if s[i] == ']' {
 					i++
 					break
 				}
 			}
-			i = min(i, len(s)) // a trailing backslash skipped past the end
-			out = append(out, tok{'q', s[st:i]})
+			add('q', st, i)
 			continue
 		case c == '$' && (i == 0 || !isW(s[i-1])) && dollarLen(s[i:]) > 0 && strings.Contains(s[i+dollarLen(s[i:]):], s[i:i+dollarLen(s[i:])]):
 			tag := s[i : i+dollarLen(s[i:])]
 			i += len(tag) + strings.Index(s[i+len(tag):], tag) + len(tag)
-			out = append(out, tok{'q', s[st:i]})
+			add('q', st, i)
 			continue
 		case c == '@' && strings.HasPrefix(s[i:], "@@"):
 			for i += 2; i < len(s) && (isW(s[i]) || s[i] == '.'); i++ {
 			}
-			out = append(out, tok{'w', s[st:i]})
+			add('w', st, i)
 			continue
-		case multiOp(s[i:], my) > 0:
-			i += multiOp(s[i:], my)
+		case multiOp(s[i:], my || at) > 0:
+			i += multiOp(s[i:], my || at)
 		case c == ';':
 			i++
-			out = append(out, tok{';', ";"})
+			add(';', st, i)
 			continue
 		case strings.HasPrefix(s[i:], "::"):
 			i += 2
 		case strings.IndexByte(opChars, c) >= 0:
-			for i < len(s) && strings.IndexByte(opChars, s[i]) >= 0 && !dashComment(s[i:], dialect) && !(i > st && s[i] == '-' && s[i-1] == '-') { // two minus signs written as one operator could become a comment
+			for i < len(s) && strings.IndexByte(opChars, s[i]) >= 0 && !(i > st && comment(i)) && !(i > st && s[i] == '-' && s[i-1] == '-') { // two minus signs written as one operator could become a comment
 				i++
 			}
-		case isW(c) || (c == ':' || c == '@' || c == '?') && i+1 < len(s) && isW(s[i+1]) || c == '?':
+		case w(c) || (c == ':' || c == '@' || c == '?') && i+1 < len(s) && isW(s[i+1]) || c == '?':
 			i++
-			for i < len(s) && isW(s[i]) {
+			for i < len(s) && w(s[i]) {
 				i++
 			}
-			out = append(out, tok{'w', s[st:i]})
+			add('w', st, i)
 			continue
 		default:
 			i++
 		}
-		out = append(out, tok{'p', s[st:i]})
+		add('p', st, i)
 	}
 	return out
 }
 
-var kw = map[string]bool{}
+var kwText = map[string]string{} // the keywords, each by itself
 
 func init() {
 	for _, w := range strings.Fields(`SELECT FROM WHERE GROUP BY HAVING ORDER LIMIT OFFSET INSERT INTO VALUES UPDATE SET DELETE
 		JOIN LEFT RIGHT INNER OUTER FULL CROSS NATURAL ON UNION ALL INTERSECT EXCEPT AND OR NOT IN IS NULL AS BETWEEN LIKE
 		ILIKE DISTINCT ASC DESC CASE WHEN THEN ELSE END EXISTS USING WITH RETURNING OVER PARTITION CONFLICT DO NOTHING FOR`) {
-		kw[w] = true
+		kwText[w] = w
 	}
 }
 
@@ -275,12 +287,14 @@ var phraseWords = func() [][]string {
 
 func space(p, t tok) bool {
 	switch {
+	case t.g && (t.s[0] == ':' || t.s[0] == '@' || p.s == "@") && (p.k != 'p' || p.s == "@"): // 'user'@'host', src:name, {id:Int32}
+		return false
 	case t.k == ';' || t.k == 'p' && strings.Contains(",.)}", t.s) && len(t.s) == 1 || t.s == "::":
 		return false
 	case p.k == 'p' && (p.s == "(" || p.s == "." || p.s == "{" || p.s == "::"):
 		return false
 	case t.s == "(":
-		return !(p.k == 'w' && !kw[strings.ToUpper(p.s)] || p.k == 'p' && p.s == "}")
+		return !(p.k == 'n' || p.k == 'w' && keyword(p.s) == "" || p.k == 'p' && p.s == "}")
 	case t.s == "{":
 		return !(p.k == 'w' && strings.HasSuffix(p.s, "$"))
 	case t.k == 'q' && t.s[0] == '[':
@@ -301,6 +315,9 @@ type frame struct {
 	inline, lst, kase bool // kase: inside CASE ... END, laid out as a block
 }
 
+// maxIndent is where lines stop moving to the right: 1 MB of brackets in brackets would be many GB of blanks.
+const maxIndent = 100
+
 // render lays out one statement. o == nil means minified.
 func render(t []tok, o *Options) string {
 	ind := ""
@@ -317,10 +334,10 @@ func render(t []tok, o *Options) string {
 	emit := func(x tok, s string) {
 		switch {
 		case pend >= 0 && b.Len() > 0:
-			b.WriteString("\n" + strings.Repeat(ind, pend))
+			b.WriteString("\n" + strings.Repeat(ind, min(pend, maxIndent)))
 			cur = pend
 		case pend >= 0:
-			b.WriteString(strings.Repeat(ind, pend))
+			b.WriteString(strings.Repeat(ind, min(pend, maxIndent)))
 			cur = pend
 		case b.Len() > 0 && (space(prev, x) || x.s == "(" && strings.EqualFold(prev2.s, "INTO")): // INSERT INTO t (cols)
 			b.WriteByte(' ')
@@ -331,9 +348,8 @@ func render(t []tok, o *Options) string {
 	}
 	for i := 0; i < len(t); i++ {
 		x, top := t[i], &st[len(st)-1]
-		up := strings.ToUpper(x.s)
-		s := x.s
-		if o != nil && o.Uppercase && x.k == 'w' && kw[up] {
+		up, s := keyword(x.s), x.s
+		if o != nil && o.Uppercase && x.k == 'w' && up != "" {
 			s = up
 		}
 		switch {
@@ -411,6 +427,7 @@ func format(sql string, o *Options, dialect string) string {
 	var out []string
 	var cur []tok
 	flush := func(semi bool) {
+		markNames(cur)
 		s := render(cur, o)
 		if s != "" && o != nil && strings.HasPrefix(o.IndentType, "tabular_") && !multiline(cur) {
 			s = tabular(s, o)
@@ -452,17 +469,44 @@ func multiline(t []tok) bool {
 	return false
 }
 
+// Beautify lays the statements out over several lines. Text that is no SQL, and a statement that would not mean the same
+// afterwards, stays as it is.
 func Beautify(sql string, o Options) string {
-	if verbatim(sql, o.Dialect) {
-		return sql
-	}
-	return format(sql, &o, o.Dialect)
+	return checked(sql, &o, o.Dialect)
 }
 
-// verbatim: text that is not SQL, where a moved blank changes the meaning: raw Elasticsearch requests and InfluxDB
-// line protocol.
+// Uglify minifies sql; dialect is as in Options.Dialect, and what Beautify leaves alone it leaves alone too.
+func Uglify(sql, dialect string) string {
+	return checked(sql, nil, dialect)
+}
+
+func checked(sql string, o *Options, lexer string) (out string) {
+	defer unchanged(sql, &out)
+	if verbatim(sql, lexer) {
+		return sql
+	}
+	if out := format(sql, o, lexer); sameMeaning(lexer, sql, out) {
+		return out
+	}
+	return sql
+}
+
+// unchanged answers a panic with the text as it was: an editor is formatted on the goroutine of the whole program.
+func unchanged(sql string, out *string) {
+	if r := recover(); r != nil {
+		_ = crashlog.Save(r, debug.Stack())
+		*out = sql
+	}
+}
+
+// verbatim: text that is not SQL, where a moved blank changes the meaning: JavaScript, Redis commands, raw Elasticsearch
+// requests and InfluxDB line protocol.
 func verbatim(text, dialect string) bool {
-	if dialect != "elasticsearch" && dialect != "influxql" && dialect != "influxsql" {
+	switch dialect {
+	case "mongo", "redis":
+		return true
+	case "elasticsearch", "influxql", "influxsql":
+	default:
 		return false
 	}
 	for _, st := range db.Split(dialect, text) {
@@ -471,12 +515,4 @@ func verbatim(text, dialect string) bool {
 		}
 	}
 	return false
-}
-
-// Uglify minifies sql; dialect is as in Options.Dialect.
-func Uglify(sql, dialect string) string {
-	if verbatim(sql, dialect) {
-		return sql
-	}
-	return format(sql, nil, dialect)
 }

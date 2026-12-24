@@ -228,6 +228,9 @@ func (d Dialect) Literal(v any) string {
 		if d.BackslashEscapes { // the displayed literal must mean what the server will read
 			x = strings.ReplaceAll(x, `\`, `\\`)
 		}
+		if d.Name == "clickhouse" { // it fills a short FixedString up with NULs, and a file with those is taken for no text
+			x = strings.ReplaceAll(x, "\x00", `\0`)
+		}
 		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
 	case []byte:
 		return d.BytesLiteral(x)

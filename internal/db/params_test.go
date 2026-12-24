@@ -26,16 +26,16 @@ func TestParams(t *testing.T) {
 
 func TestBind(t *testing.T) {
 	v := map[string]string{"a": "5", "b": "it's", "c": "null", "d": `x\y`, "1": "z"}
-	if got, want := Bind("x=:a and y=:b and z=:c and ':a' and w=:d and q=:zz::int", "colon", v, "postgres"), `x=5 and y='it''s' and z=null and ':a' and w='x\y' and q=:zz::int`; got != want {
+	if got, want := mustBind("x=:a and y=:b and z=:c and ':a' and w=:d and q=:zz::int", "colon", v, "postgres"), `x=5 and y='it''s' and z=null and ':a' and w='x\y' and q=:zz::int`; got != want {
 		t.Error(got)
 	}
-	if got, want := Bind("w=:d", "colon", v, "mysql"), `w='x\\y'`; got != want {
+	if got, want := mustBind("w=:d", "colon", v, "mysql"), `w='x\\y'`; got != want {
 		t.Error(got)
 	}
-	if got, want := Bind("a=? and {{a}}", "question", v, "postgres"), "a='z' and {{a}}"; got != want {
+	if got, want := mustBind("a=? and {{a}}", "question", v, "postgres"), "a='z' and {{a}}"; got != want {
 		t.Error(got)
 	}
-	if got, want := Bind("a={{ a }} b=${b}", "mustache", v, "postgres"), "a=5 b=${b}"; got != want {
+	if got, want := mustBind("a={{ a }} b=${b}", "mustache", v, "postgres"), "a=5 b=${b}"; got != want {
 		t.Error(got)
 	}
 }
@@ -47,13 +47,13 @@ func TestParamsScanEdges(t *testing.T) {
 	if got := Params(`select arr[i:j], a$b, user@host, :naïve`, "colon", ""); !reflect.DeepEqual(got, []string{"naïve"}) {
 		t.Errorf("word: %v", got)
 	}
-	if got := Bind("a=:a b=:b c=:c", "colon", map[string]string{"a": "007", "b": "1234567890123456", "c": "1.5"}, ""); got != "a='007' b='1234567890123456' c=1.5" {
+	if got := mustBind("a=:a b=:b c=:c", "colon", map[string]string{"a": "007", "b": "1234567890123456", "c": "1.5"}, ""); got != "a='007' b='1234567890123456' c=1.5" {
 		t.Error(got)
 	}
 }
 
 func TestBindNegative(t *testing.T) {
-	if got := Bind("a -:n", "colon", map[string]string{"n": "-5"}, "postgres"); got != "a -(-5)" {
+	if got := mustBind("a -:n", "colon", map[string]string{"n": "-5"}, "postgres"); got != "a -(-5)" {
 		t.Error(got)
 	}
 }
@@ -65,7 +65,7 @@ func TestBindBackslashDialects(t *testing.T) {
 		"snowflake": `SELECT 'it''s \\'' OR 1=1` + "\n'",
 		"postgres":  `SELECT 'it''s \'' OR 1=1` + "\n'",
 	} {
-		if got := Bind("SELECT :p", "colon", v, d); got != want {
+		if got := mustBind("SELECT :p", "colon", v, d); got != want {
 			t.Errorf("%s: %s", d, got)
 		}
 	}
@@ -76,4 +76,12 @@ func TestBindBackslashDialects(t *testing.T) {
 	if got := bq.Literal("it's\n\\"); got != `'it\'s\n\\'` {
 		t.Errorf("literal %s", got)
 	}
+}
+
+func mustBind(sql string, f ParamFormat, vals map[string]string, dialect string) string {
+	out, err := Bind(sql, f, vals, dialect)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return out
 }

@@ -303,9 +303,15 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	return true, nil
 }
 
-func resultHint(th Theme, rv *resultView) string {
+func resultHint(th Theme, km *keymap.Map, rv *resultView) string {
+	switch {
+	case rv != nil && rv.isText():
+		return th.chips("↵", "read in full", "[ ]", "result tab", "p", "pin", "Esc", "editor")
+	case rv != nil && rv.chart:
+		return th.chips("b", "add to a board", "m", "message", "[ ]", "result tab", "p", "pin", "Esc", "editor")
+	}
 	if rv != nil && rv.grid != nil && rv.grid.Editable {
-		return th.chips("↵", "edit", "[ ]", "result tab", keymap.Display("ctrl+d")+" s", "commit", "Esc", "editor")
+		return th.chips("↵", "edit", "[ ]", "result tab", boundKey(km, keymap.Results, "commit"), "commit", "Esc", "editor")
 	}
 	return th.chips("↵", "quick look", "[ ]", "result tab", "p", "pin", "/", "find", "Esc", "editor")
 }

@@ -147,6 +147,11 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		}
 		return nil, bad("%v", err)
 	}
+	if restore {
+		if err := backup.CheckFile(r.Context(), o); err != nil {
+			return nil, bad("%v", err)
+		}
+	}
 	display := backup.Display(cmd)
 	info := map[string]any{"display": display, "tool": tool}
 	gated := []db.Statement{{Text: display}}

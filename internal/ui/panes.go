@@ -157,7 +157,7 @@ func (w *Workspace) cyclePane() tea.Cmd {
 	m := &w.panes
 	o := w.indexByID(m.otherID)
 	if !m.split || o < 0 || w.tab() == nil {
-		return w.a.say("there is one pane: %s \" splits it", keymap.Display(w.a.d.Keys.Prefix))
+		return w.a.say("there is one pane: %s splits it", orDefault(w.a.d.Keys.ShownAnywhere("split_right"), "the split key"))
 	}
 	m.otherID, w.cur, m.pane = w.tab().ID(), o, 1-m.pane
 	w.focusSB = false

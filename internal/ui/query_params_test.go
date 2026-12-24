@@ -83,3 +83,25 @@ func TestFlowVariablesDialogRuns(t *testing.T) {
 	h.prefix("enter")
 	h.want("Parameters are off")
 }
+
+// A parameter in a place that takes no value stops the run with the reason.
+func TestVariableWithoutAPlace(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Editor.QueryParams = true })
+	h.connect()
+	h.prefix("e")
+	h.queryTab().ed.SetText("select * from t_${v}")
+	for _, v := range []string{"x", "5"} {
+		h.run("variables")
+		setField(t, h, "v", v)
+		h.press("enter")
+		if v == "x" {
+			h.want("cannot be a part of a name")
+			if len(h.fake.execs) != 0 {
+				t.Fatalf("execs %v", h.fake.execs)
+			}
+		}
+	}
+	if len(h.fake.execs) != 1 || h.fake.execs[0] != "select * from t_5" {
+		t.Fatalf("execs %v", h.fake.execs)
+	}
+}

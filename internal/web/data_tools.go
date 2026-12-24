@@ -271,15 +271,16 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if len(req.Columns) > 0 { // only these are compared, so not the whole documents
 		a.Docs, b.Docs = nil, nil
 	}
-	changes, err := tools.DataDiffChecked(a, b, key, ss.o.Sess.Caps().Dialect, fc)
+	changes, left, err := tools.DataDiffChecked(a, b, key, ss.o.Sess.Caps().Dialect, fc)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	for i := range changes {
 		changes[i].ObjRef = req.From
 	}
+	notes := left.Notes(req.From.Name, req.To.Name)
 	if len(changes) == 0 {
-		return map[string]any{"changes": 0, "statements": []stmtJSON{}}, nil
+		return map[string]any{"changes": 0, "statements": []stmtJSON{}, "warnings": notes}, nil
 	}
 	stmts, err := ss.o.Sess.Plan(changes)
 	if err != nil {
@@ -291,6 +292,9 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	}
 	out := plan.(map[string]any)
 	out["changes"] = len(changes)
+	if len(notes) > 0 {
+		out["warnings"] = notes
+	}
 	return out, nil
 }
 

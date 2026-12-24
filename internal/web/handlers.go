@@ -47,6 +47,7 @@ func (s *Server) meta(r *http.Request) (any, error) {
 		"version":            s.o.Version,
 		"keymap":             map[string]any{"prefix": km.Prefix, "bindings": km.All()},
 		"pluginConflicts":    nonNil(conflicts),          // plugin shortcuts that were skipped (a clash); never an error
+		"configWarnings":     nonNil(c.Warnings),         // numbers of config.toml that were out of range and what is used instead
 		"login":              s.o.Cfg.Web.Password != "", // the startup value: login and cookie auth use it too (a password change needs a restart)
 		"secure":             s.o.Secure,                 // a token is required; with neither this nor login there is nothing to log out of
 		"query_timeout_secs": c.General.QueryTimeoutSecs, // the client prompts keep waiting / cancel after this; /exec has no hard timeout
@@ -253,7 +254,7 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	}
 	o, err := s.o.Connect(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	defer o.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -262,6 +263,15 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return map[string]any{"ok": true, "serverInfo": o.Sess.ServerInfo()}, nil
+}
+
+// notOpened is the answer for a connection that did not open; advice is the sentence about what to check, when there is one.
+func notOpened(err error) error {
+	e := &apiErr{Code: http.StatusBadRequest, Msg: err.Error()}
+	if s := db.AdviceOf(err); s != "" {
+		e.Extra = map[string]any{"advice": s}
+	}
+	return e
 }
 
 // askPassword fills in the typed password of a password = "ask" connection, or asks the client for it.
@@ -339,7 +349,7 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	}
 	ss, err := s.newSession(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	if s.o.State != nil { // sort "recent" in both UIs
 		_ = s.o.State.TouchConnected(c.Name)
@@ -551,6 +561,8 @@ type resultJSON struct {
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
 	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
+	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
+	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
@@ -589,7 +601,12 @@ type rowsReq struct {
 	Columns []string
 	Limit   int
 	Offset  int
+	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
+	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
+	LeaveLargeDocs, OnlyDocs bool
 }
+
+const largeDocs = 1 << 20
 
 func (q rowsReq) query() db.RowQuery {
 	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
@@ -613,7 +630,17 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out := toJSON(res, ss.o.Sess.Caps().Dialect, cols)
+	if req.OnlyDocs {
+		return resultJSON{Columns: []colJSON{}, Docs: res.Docs, HasRows: res.HasRows, rows: [][]any{}}, nil
+	}
+	left := req.LeaveLargeDocs && valueBytes(nil, res.Docs) > largeDocs
+	if left {
+		res.Docs = nil
+	}
+	head := *res
+	head.Rows = nil
+	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
+	out.rows, out.DocsLeft = nonNil(res.Rows), left
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
@@ -782,7 +809,11 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		}
 		lexer := caps.BindLexer(stmts)
 		for i := range stmts {
-			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, lexer)
+			text, err := db.Bind(stmts[i].Text, pf, req.Vars, lexer)
+			if err != nil {
+				return nil, 0, nil, run, bad("%v", err)
+			}
+			stmts[i].Text = text
 		}
 	}
 	gated := make([]db.Statement, len(stmts))
@@ -971,6 +1002,14 @@ func (ss *session) dropResult(rid string) {
 
 // ---- plan and apply -----------------------------------------------------------------
 
+// dropPlan gives a preview back whose dialog was closed. One that is being sent is not touched.
+func (s *Server) dropPlan(ss *session, r *http.Request) (any, error) {
+	ss.mu.Lock()
+	ss.forgetPlan(r.PathValue("pid"))
+	ss.mu.Unlock()
+	return nil, nil
+}
+
 type stmtJSON struct {
 	Display  string `json:"display"`
 	ReadOnly bool   `json:"readOnly"`
@@ -988,14 +1027,19 @@ func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID stri
 	}
 	id := randID(6)
 	ss.mu.Lock()
-	p := &plan{stmts: stmts, src: resultID}
+	p := &plan{stmts: stmts, src: resultID, size: planBytes(stmts)}
+	for old, q := range ss.plans { // the page plans the changes of a result again when the earlier preview is closed
+		if resultID != "" && q.src == resultID {
+			ss.forgetPlan(old)
+		}
+	}
 	if from != nil {
 		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
 	}
-	ss.plans[id] = p
+	ss.keepPlan(id, p)
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
 	for i, st := range stmts {
@@ -1123,7 +1167,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	p, ok := ss.plans[req.PlanID]
 	if !ok {
 		ss.mu.Unlock()
-		return nil, bad("unknown or already applied plan; preview again")
+		return nil, bad("this preview is no longer kept: it was sent already, or newer previews took its place; nothing was sent now, preview the change again")
 	}
 	if ss.applying {
 		ss.mu.Unlock()
@@ -1135,11 +1179,11 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	defer acancel()
 	run := &applyRun{plan: req.PlanID, cancel: acancel}
 	ss.applying, ss.apply = true, run
-	delete(ss.plans, req.PlanID)
+	ss.forgetPlan(req.PlanID)
 	ss.mu.Unlock()
 	defer func() { ss.mu.Lock(); ss.applying, ss.apply = false, nil; ss.mu.Unlock() }()
 	stmts := p.stmts
-	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
+	restore := func() { ss.mu.Lock(); ss.keepPlan(req.PlanID, p); ss.mu.Unlock() }
 	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
@@ -1174,7 +1218,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	ss.mu.Unlock()
 	if err != nil {
 		saved := db.SavedChanges(stmts, err)
-		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
+		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			for _, st := range stmts {
 				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())

@@ -88,27 +88,31 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 	return do()
 }
 
-// saveTabs stores the editor tabs for the next connect ([editor] auto_save_tabs = none | first | all).
+// saveTabs stores the editor tabs for the next connect ([editor] auto_save_tabs = none | first | all), beside what another
+// terminal or the browser stored since this workspace opened.
 func (w *Workspace) saveTabs() {
 	mode := w.a.d.Cfg.Editor.AutoSaveTabs
 	if mode != "first" && mode != "all" {
 		return
 	}
 	var out []store.OpenTab
+	first := true
 	for _, t := range w.tabs {
 		q, ok := t.(*queryTab)
 		if !ok || strings.TrimSpace(q.ed.Text()) == "" {
 			continue
 		}
-		out = append(out, store.OpenTab{Kind: "sql", Name: w.names[q.id], Text: q.ed.Text(), SavedAs: q.savedAs})
-		if mode == "first" {
-			break
+		if mode == "all" || first || q.restored {
+			out = append(out, store.OpenTab{Kind: "sql", Name: w.names[q.id], Text: q.ed.Text(), SavedAs: q.savedAs})
 		}
+		first = false
 	}
-	if err := w.a.d.State.SetOpenTabs(w.conn.Name, out); err != nil {
+	if err := w.a.d.State.MergeOpenTabs(w.conn.Name, w.kept, out); err != nil {
 		w.a.toast, w.a.toastErr = "could not remember the open tabs: "+err.Error(), true
 		w.a.toastSeq++ // an older clear timer must not wipe this; it stays until the next toast (no cmd to return from close)
+		return
 	}
+	w.kept = append([]store.OpenTab{}, out...)
 }
 
 // restoreTabs reopens what saveTabs stored.
@@ -117,11 +121,16 @@ func (w *Workspace) restoreTabs() tea.Cmd {
 		return nil
 	}
 	var cmds []tea.Cmd
+	w.kept = []store.OpenTab{}
 	for _, ot := range w.a.d.State.OpenTabs(w.conn.Name) {
 		if ot.Kind != "sql" {
 			continue
 		}
+		w.kept = append(w.kept, ot)
 		cmds = append(cmds, w.newQueryTab(ot.Text))
+		if t, ok := w.tab().(*queryTab); ok {
+			t.restored = true
+		}
 		if ot.SavedAs != "" { // keep auto-saving into the saved query, unless it is gone or shared (read-only)
 			if t, ok := w.tab().(*queryTab); ok {
 				var q store.Query

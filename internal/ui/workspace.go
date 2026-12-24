@@ -68,8 +68,11 @@ type Workspace struct {
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
-	console      store.Console  // the last 1000 statements; clear_console empties it
-	names        map[int]string // tab id -> name set by rename_tab
+	console      store.Console      // the last 1000 statements; clear_console empties it
+	names        map[int]string     // tab id -> name set by rename_tab
+	kept         []store.OpenTab    // the stored editors as this workspace read or saved them last
+	saved        *config.Connection // its entry in the list when it was opened; nil once that is gone or leads elsewhere (followConns)
+	left         string             // the name of its connection, which was deleted
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
@@ -480,7 +483,7 @@ func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, 
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		})
 	})
 }
@@ -751,7 +754,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 		switch {
 		case m.err != nil && !w.lost:
 			w.lost = true
-			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s R to reconnect", w.conn.Name, m.err, keymap.Display(w.a.d.Keys.Prefix))), true
+			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s to reconnect", w.conn.Name, m.err, orDefault(w.a.d.Keys.ShownAnywhere("reconnect"), "the reconnect key"))), true
 		case m.err == nil && w.lost:
 			w.lost = false
 			return w.a.did("%s is reachable again", w.conn.Name), true
@@ -821,6 +824,40 @@ func (w *Workspace) busy() bool {
 		}
 	}
 	return w.jobCancel != nil || w.reconnCancel != nil || w.plan != nil
+}
+
+// onRows are the actions that read or change the rows of a grid.
+var onRows = map[string]bool{"add_row": true, "duplicate_rows": true, "delete_rows": true, "set_value": true, "paste_rows": true, "paste_cells": true,
+	"copy_rows": true, "copy_cells": true, "copy_rows_as": true, "copy_cells_as": true, "copy_column": true, "column_menu": true, "quick_look": true, "find": true,
+	"undo": true, "redo": true, "commit": true, "discard": true}
+
+// rowsAway refuses an action on rows that something else is shown in place of (a chart, the messages, a DDL): it says
+// how to get back to them, "" = go on. The rows themselves would change where nobody sees which one. preview shows the SQL, so it stays.
+func (w *Workspace) rowsAway(name string) string {
+	if !onRows[name] {
+		return ""
+	}
+	why, pending, focused := "", 0, true
+	if q := queryOf(w.tab()); q != nil {
+		why, pending, focused = q.rowsAway(), q.Pending(), q.Context() == keymap.Results
+	} else if t, ok := w.tab().(*tableTab); ok {
+		why, pending = t.rowsAway(), t.Pending()
+	}
+	switch name {
+	case "commit", "discard": // these work from every pane
+		if pending == 0 {
+			return ""
+		}
+	case "undo", "redo":
+		if !focused { // of the editor
+			return ""
+		}
+	default:
+		if !focused || w.focusSB {
+			return ""
+		}
+	}
+	return why
 }
 
 func (w *Workspace) action(name string) tea.Cmd {
@@ -893,6 +930,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	}
 	if strings.HasPrefix(name, "console_") { // P2-72: the console keys resolve through the keymap (bare, or after the prefix)
 		return w.consoleKeyAction(name)
+	}
+	if why := w.rowsAway(name); why != "" {
+		return w.a.say("%s", why)
 	}
 	// tab-level first: it knows its own focus (grid vs editor vs structure)
 	if t := w.tab(); t != nil && !w.focusSB {
@@ -1201,8 +1241,8 @@ type reconnectedMsg struct {
 	err     error
 }
 
-func (w *Workspace) disconnect() tea.Cmd {
-	lines := []string{"All of its tabs are closed."}
+// losses says what closing the workspace now cuts off or discards.
+func (w *Workspace) losses() (lines []string) {
 	if names := w.openTx(); len(names) > 0 {
 		lines = append(lines, txLost(names))
 	}
@@ -1218,6 +1258,11 @@ func (w *Workspace) disconnect() tea.Cmd {
 	if w.jobCancel != nil {
 		lines = append(lines, "A background job (export, import, search or backup) is still running: it is stopped.")
 	}
+	return lines
+}
+
+func (w *Workspace) disconnect() tea.Cmd {
+	lines := append([]string{"All of its tabs are closed."}, w.losses()...)
 	w.a.push(&confirmDlg{title: "Disconnect " + w.conn.Name + "?", lines: lines, yes: "Disconnect", danger: w.dirty() || w.jobCancel != nil || w.unsent() != "", onYes: func() tea.Cmd {
 		w.close()
 		for i, x := range w.a.wss {
@@ -1785,7 +1830,7 @@ func (w *Workspace) paneFrame(th Theme, t tabber, g, W, H int, focused, barLit b
 // emptyView is shown in a workspace with no tabs: where you are and what to do next.
 func (w *Workspace) emptyView(th Theme, W, H int) string {
 	pre := keymap.Display(w.a.d.Keys.Prefix)
-	k := func(action string) string { return pre + " " + keymap.Display(firstKey(w.a.d.Keys, action)) }
+	k := w.a.d.Keys.ShownAnywhere
 	var lines []string
 	objs := th.Dim.Render(w.sb.listed() + " objects")
 	if w.sb.err != "" { // the list failed: "0 objects" would read as an empty database (T-P3-20)
@@ -1807,7 +1852,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 		"   "+th.chips(k("preview"), "preview the SQL", k("commit"), "commit", k("discard"), "discard"),
 		"   "+th.chips(k("filters"), "filter rows", k("show_structure"), "structure", k("safe_mode"), "safe mode"),
 		"",
-		"   "+th.chips(pre+" ?", "every key for the pane you are in"),
+		"   "+th.chips(k("help"), "every key for the pane you are in"),
 		"   "+th.chips("Esc", "cancels the prefix", pre+" "+pre, "sends "+pre+" itself"))
 	for len(lines) < H {
 		lines = append(lines, "")
@@ -1816,16 +1861,6 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 }
 
 func ansiTrunc(s string, w int) string { return fit(s, w) }
-
-// firstKey is the key bound to action in any context (grid keys are shown in the empty-state hints too).
-func firstKey(m *keymap.Map, action string) string {
-	for _, b := range m.All() {
-		if b.Action == action && !b.NoPrefix {
-			return b.Key
-		}
-	}
-	return "?"
-}
 
 func (w *Workspace) detailView(th Theme, W, H int) string {
 	var head, body []string

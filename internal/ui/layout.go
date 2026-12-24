@@ -12,7 +12,7 @@ import (
 	"manydb/internal/keymap"
 )
 
-// termState is the App state for terminal focus (finish signals), the last key (passcode idle lock) and
+// termState is the App state for terminal focus (finish signals), the last input of any kind (passcode idle lock) and
 // the mouse (drag in progress, double click detection).
 type termState struct {
 	blurred bool
@@ -40,20 +40,10 @@ func (a *App) configuredHints() []string {
 	if len(a.d.Cfg.General.Hints) == 0 {
 		return nil
 	}
-	pre := keymap.Display(a.d.Keys.Prefix)
-	all := a.d.Keys.Bindings(a.context())
 	var pairs []string
 	for _, name := range a.d.Cfg.General.Hints {
-		for _, b := range all {
-			if b.Action != name {
-				continue
-			}
-			key := keymap.Display(b.Key)
-			if !b.NoPrefix {
-				key = pre + " " + key
-			}
-			pairs = append(pairs, key, hintLabel(b.Desc))
-			break
+		if b, ok := a.d.Keys.For(a.context(), name); ok {
+			pairs = append(pairs, a.d.Keys.Text(b), hintLabel(b.Desc))
 		}
 	}
 	return pairs

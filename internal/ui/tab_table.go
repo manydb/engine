@@ -1368,6 +1368,14 @@ func (t *tableTab) Discard() {
 	t.grid.DiscardPending()
 }
 
+// rowsAway is as queryTab.rowsAway. The structure has rows of its own, with the same actions.
+func (t *tableTab) rowsAway() string {
+	if t.view == viewDDL || t.view >= viewJSON {
+		return "the " + viewNames[t.view] + " is shown, not the rows: " + orDefault(t.keyFor("show_data"), "the Data view") + " goes back to them"
+	}
+	return ""
+}
+
 func (t *tableTab) Commit() tea.Cmd {
 	if t.view == viewStructure || t.view == viewIndex {
 		return t.commitStructure()
@@ -1610,25 +1618,12 @@ func pad(s string, W, H int) string {
 	return strings.Join(lines, "\n")
 }
 
-// keyFor is the prefixed key bound to action, as shown in chips ("C-d f"); "" when unbound.
-func (t *tableTab) keyFor(action string) string {
-	k := firstKey(t.ws.a.d.Keys, action)
-	if k == "?" {
-		return ""
-	}
-	return keymap.Display(t.ws.a.d.Keys.Prefix) + " " + keymap.Display(k)
-}
+// keyFor is the key bound to action, as shown in chips ("C-d f"); "" when unbound.
+func (t *tableTab) keyFor(action string) string { return t.ws.a.d.Keys.ShownAnywhere(action) }
 
-// boundKey is the prefixed key bound to action in ctx (else global), as shown in hints ("C-d s"); "" when unbound,
+// boundKey is the key bound to action in ctx (else global), as shown in hints ("C-d s"); "" when unbound,
 // so hints follow a [keys] rebinding and drop an action that lost its key (T-P2-06; chips skips "").
-func boundKey(km *keymap.Map, ctx, action string) string {
-	for _, b := range km.Bindings(ctx) {
-		if b.Action == action {
-			return keymap.Display(km.Prefix) + " " + keymap.Display(b.Key)
-		}
-	}
-	return ""
-}
+func boundKey(km *keymap.Map, ctx, action string) string { return km.Shown(ctx, action) }
 
 // filterPills renders the filters as pills (column bold, operator dim, value plain) joined by
 // the dim and/or; disabled filters are struck through. They are the applied filters (the ones the

@@ -151,13 +151,10 @@ func typeChoices(caps db.Capabilities) []string {
 	if len(caps.Types) > 0 {
 		return caps.Types
 	}
-	switch caps.Dialect {
-	case "mysql":
-		return strings.Fields("int bigint smallint tinyint varchar(255) char(36) text longtext decimal(10,2) double float date datetime timestamp time boolean json blob")
-	case "clickhouse":
-		return strings.Fields("UInt8 UInt16 UInt32 UInt64 Int8 Int16 Int32 Int64 Float32 Float64 String Date DateTime Bool UUID Nullable(String) Array(String)")
+	if ty := db.DefaultTypes(caps.Dialect); len(ty) > 0 {
+		return ty
 	}
-	return []string{"integer", "bigint", "smallint", "serial", "bigserial", "text", "varchar(255)", "boolean", "numeric(10,2)", "real", "double precision", "date", "time", "timestamp", "timestamptz", "uuid", "json", "jsonb", "bytea"}
+	return db.DefaultTypes("postgres")
 }
 
 // dataTypes is the engine's own type list (db.DataTypesOf) with the static per-dialect list as fallback.

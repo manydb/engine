@@ -570,11 +570,11 @@ func TestAnswerWithSeveralResults(t *testing.T) {
 	}
 	r := set("a", "one")
 	r.More = []*db.Result{set("b", "two"), set("c", "three")}
-	b, err := json.Marshal(answer(r, ""))
+	b, err := json.Marshal(answer(r, "", "postgres"))
 	if err != nil || !strings.Contains(string(b), `"more_results":[{"columns":["b"],"rows":[["two"],["two"]],"truncated":false},{"columns":["c"]`) {
 		t.Errorf("%s %v", b, err)
 	}
-	if b, _ := json.Marshal(answer(set("a", "one"), "")); strings.Contains(string(b), "more_results") {
+	if b, _ := json.Marshal(answer(set("a", "one"), "", "postgres")); strings.Contains(string(b), "more_results") {
 		t.Errorf("%s", b)
 	}
 }

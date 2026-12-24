@@ -77,7 +77,7 @@ func TestDataDiffLeavesOutComputedColumns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			changes, err := DataDiffChecked(run("SELECT * FROM "+a), run("SELECT * FROM "+b), []string{"id"}, s.Caps().Dialect, cols)
+			changes, _, err := DataDiffChecked(run("SELECT * FROM "+a), run("SELECT * FROM "+b), []string{"id"}, s.Caps().Dialect, cols)
 			if err != nil {
 				t.Fatal(err)
 			}

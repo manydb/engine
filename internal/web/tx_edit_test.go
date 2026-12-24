@@ -266,7 +266,7 @@ func TestFailedStructureChangeSaysWhatIsSaved(t *testing.T) {
 			if r := send(id); r["partial"] != keeps || r["unknown"] != false {
 				t.Errorf("the second statement failed: %v", r)
 			}
-			if again, _ := send(id)["error"].(string); strings.Contains(again, "unknown or already applied plan") != keeps {
+			if again, _ := send(id)["error"].(string); strings.Contains(again, "this preview is no longer kept") != keeps {
 				t.Errorf("sent again: %s", again)
 			}
 			if r := send(plan(bad, create)); r["partial"] != false {

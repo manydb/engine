@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"manydb/internal/config"
 )
 
@@ -149,5 +151,27 @@ func TestM4PasswordAskPrompts(t *testing.T) {
 	h.press("esc")
 	if e := <-got; e != "cancelled" {
 		t.Fatalf("got %q", e)
+	}
+}
+
+// The idle lock counts from the last input of any kind, not from the last key: somebody who reads with the wheel is there.
+func TestEveryInputCountsForTheIdleLock(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Security.LockAfterMins = 5 })
+	h.a.d.Cfg.Security.Passcode = "x" // set after the start: the app is not locked
+	h.connect()
+	for _, m := range []tea.Msg{tea.KeyPressMsg{Code: tea.KeyDown}, tea.MouseClickMsg{X: 1, Y: 1}, tea.MouseReleaseMsg{X: 1, Y: 1}, tea.MouseMotionMsg{X: 1, Y: 1},
+		tea.MouseWheelMsg{Button: tea.MouseWheelDown}, tea.PasteMsg{Content: "x"}, tea.FocusMsg{}} {
+		h.a.term.lastKey = time.Now().Add(-6 * time.Minute)
+		h.a.Update(m)
+		if h.a.idleCheck(time.Now()); h.a.locked() {
+			t.Fatalf("%T: locked right after it", m)
+		}
+	}
+	h.a.term.lastKey = time.Now().Add(-6 * time.Minute)
+	for _, m := range []tea.Msg{tea.BlurMsg{}, tea.WindowSizeMsg{Width: 120, Height: 40}, toastClearMsg{}} { // nobody has to be there for these
+		h.a.Update(m)
+	}
+	if h.a.idleCheck(time.Now()); !h.a.locked() {
+		t.Fatal("six minutes without input: expected the lock")
 	}
 }

@@ -196,7 +196,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 			fallthrough
 		case c.PK:
 			sort = append(sort, db.Sort{Column: c.Name})
-		case slices.Contains(db.Unsortable[dialect], typ):
+		case slices.Contains(db.Unsortable[dialect], typ), c.Shown != "":
 			continue // shortcut: rows that differ only here come in any order
 		default:
 			rest = append(rest, db.Sort{Column: c.Name})
@@ -440,6 +440,7 @@ type csvEnc struct {
 	noHead bool
 	null   string
 	num    []bool // exact numeric columns: they arrive as text and still take the decimal separator
+	padded []bool // ClickHouse's FixedString: the NULs that the server fills a short value up with are left out, it adds them again
 }
 
 // Neutralize defuses a spreadsheet formula for callers outside this package (the clipboard CSV).
@@ -497,9 +498,10 @@ func (e *csvEnc) write(cells []string) error {
 }
 
 func (e *csvEnc) head(cols, types []string) error {
-	e.num = make([]bool, len(types))
+	e.num, e.padded = make([]bool, len(types)), make([]bool, len(types))
 	for i, t := range types {
 		e.num[i] = exactNumber(t)
+		e.padded[i] = strings.Contains(t, "fixedstring(")
 	}
 	if e.noHead {
 		return nil
@@ -519,6 +521,9 @@ func (e *csvEnc) row(vals []any) error {
 		if v == nil || db.IsNull(v) { // an empty cell is NULL (the importer's EmptyIsNull reads it back) unless null_as is set
 			cells[i] = e.null
 			continue
+		}
+		if s, ok := v.(string); ok && e.padded[i] {
+			v = strings.TrimRight(s, "\x00")
 		}
 		if e.safe {
 			cells[i] = NeutralizeValue(v)
@@ -677,8 +682,10 @@ type sqlEnc struct {
 	ins   string
 	end   string
 	types []string
-	seq   []string // postgres, set by Table: serial/identity columns whose sequence is moved past the data
-	keep  bool     // set by Table: the rows carry values of a column the server numbers itself
+	seq   []string          // postgres, set by Table: serial/identity columns whose sequence is moved past the data
+	keep  bool              // set by Table: the rows carry values of a column the server numbers itself
+	shown map[string]string // set by Table: the types of the columns that are only shown (db.Column.Shown), by name
+	names []string
 }
 
 // columns is the list to export: want (empty = all) without the columns the server computes, which an INSERT
@@ -693,6 +700,12 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 		}
 		if len(want) == 0 || slices.Contains(want, c.Name) {
 			e.keep = e.keep || c.AlwaysIdentity()
+		}
+		if c.Shown != "" {
+			if e.shown == nil {
+				e.shown = map[string]string{}
+			}
+			e.shown[c.Name] = c.Type
 		}
 		if e.d.Name == "postgres" && (c.Extra == "serial" || strings.HasSuffix(c.Extra, "AS IDENTITY")) {
 			e.seq = append(e.seq, c.Name)
@@ -712,7 +725,7 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 }
 
 func (e *sqlEnc) head(cols, types []string) error {
-	e.types = types
+	e.types, e.names = types, cols
 	q := make([]string, len(cols))
 	for i, c := range distinct(cols) {
 		q[i] = e.d.Quote(c)
@@ -748,6 +761,9 @@ func (e *sqlEnc) row(vals []any) error {
 	for i, v := range vals {
 		if e.d.Name == "oracle" && e.types[i] == "anydata" && !db.IsNull(v) {
 			return fmt.Errorf("column %d is an ANYDATA, whose values cannot be written as SQL: leave the column out", i+1)
+		}
+		if t := e.shown[e.names[i]]; t != "" && !db.IsNull(v) {
+			return fmt.Errorf("column %s is of type %s, whose values cannot be written as SQL: leave the column out", e.names[i], t)
 		}
 		lits[i] = e.lit(v, e.types[i])
 	}

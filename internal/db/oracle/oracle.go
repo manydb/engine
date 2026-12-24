@@ -39,7 +39,7 @@ var engine = &sqlbase.Engine{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true, Functions: true, Sequences: true,
 		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none", Cascade: true,
 		NoSchemaDDL: true, NoDatabases: true, NoDropKinds: []db.Kind{db.KindPackage, db.KindTrigger, db.KindType}, // a schema is a user
-		Types: strings.Fields("NUMBER NUMBER(10) NUMBER(10,2) FLOAT BINARY_DOUBLE VARCHAR2(255) NVARCHAR2(255) CHAR(1) CLOB NCLOB BLOB RAW(16) DATE TIMESTAMP TIMESTAMP(6)_WITH_TIME_ZONE INTERVAL_DAY_TO_SECOND JSON BOOLEAN"),
+		Types: []string{"NUMBER", "NUMBER(10)", "NUMBER(10,2)", "FLOAT", "BINARY_DOUBLE", "VARCHAR2(255)", "NVARCHAR2(255)", "CHAR(1)", "CLOB", "NCLOB", "BLOB", "RAW(16)", "DATE", "TIMESTAMP", "TIMESTAMP(6) WITH TIME ZONE", "INTERVAL DAY TO SECOND", "JSON", "BOOLEAN"},
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
@@ -60,7 +60,7 @@ var engine = &sqlbase.Engine{
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
-		for _, p := range []string{"BLOB", "RAW", "LONG", "BFILE", "XMLTYPE", "SDO_"} {
+		for _, p := range []string{"BLOB", "RAW", "LONG", "BFILE", "XMLTYPE", "SDO_", "VECTOR", "ANYDATA"} {
 			if strings.HasPrefix(t, p) {
 				return false
 			}
@@ -75,12 +75,6 @@ var engine = &sqlbase.Engine{
 		ColumnSQL:    columnSQL,
 		ModifyColumn: modifyColumn,
 	},
-}
-
-func init() {
-	for i, t := range engine.Caps.Types {
-		engine.Caps.Types[i] = strings.ReplaceAll(t, "_", " ")
-	}
 }
 
 // columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
@@ -333,7 +327,12 @@ var fineInterval = regexp.MustCompile(`^INTERVAL DAY.* TO SECOND\([789]\)$`)
 // readAs: go-ora loses its place in the answer behind a NULL XMLTYPE (an error, or a wait that never ends), and gives
 // a BOOLEAN as a number and an ANYDATA as NULL.
 func readAs(c db.Column) string {
+	if c.Shown != "" {
+		return c.Shown
+	}
 	switch c.Type {
+	case "VECTOR": // go-ora reads 32 KB of the plain FROM_VECTOR
+		return "JSON_SERIALIZE(FROM_VECTOR(" + q(c.Name) + " RETURNING CLOB) RETURNING CLOB)"
 	case "XMLTYPE":
 		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
 	case "ANYDATA":
@@ -373,6 +372,19 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		types := map[string]string{}
 		for _, col := range cols {
 			types[col.Name] = col.Type
+			if col.Shown == "" && col.Type != "ANYDATA" {
+				continue
+			}
+			for _, k := range c.Set {
+				if _, own := k.Val.(db.Expr); k.Col == col.Name && !own && !db.IsNull(k.Val) && k.Val != db.Default {
+					return nil, fmt.Errorf("column %s is of type %s, whose values cannot be written here: leave it out or set it to NULL, and write it with a statement in the SQL editor", col.Name, col.Type)
+				}
+			}
+			for _, k := range c.Key {
+				if k.Col == col.Name && !db.IsNull(k.Val) {
+					return nil, fmt.Errorf("the table has no primary key, and column %s of type %s cannot be compared to find the row: change it with a statement in the SQL editor", col.Name, col.Type)
+				}
+			}
 		}
 		conv := func(in []db.KeyVal) []db.KeyVal {
 			kv := make([]db.KeyVal, len(in))
@@ -388,6 +400,8 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		for j, k := range c.Set {
 			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
 				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
+			} else if ok && types[k.Col] == "VECTOR" {
+				c.Set[j].Val = db.Match{Pre: "TO_VECTOR(", Val: k.Val, Post: ")"}
 			}
 		}
 		out[i] = c
@@ -399,7 +413,7 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 // only once in an INSERT.
 func long(typ string, v any) any {
 	switch typ {
-	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE":
+	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE", "VECTOR":
 	default:
 		return v
 	}

@@ -5,6 +5,7 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,6 +39,14 @@ func Rebase(to []db.TableDef, from string) {
 		}
 		if p := &to[i].Partition; p.Parent != "" && p.ParentSchema == to[i].Schema {
 			p.ParentSchema = from
+		}
+		if p := &to[i].Partition; len(p.Inherits) > 0 {
+			p.Inherits = slices.Clone(p.Inherits)
+			for k := range p.Inherits {
+				if p.Inherits[k].Schema == to[i].Schema {
+					p.Inherits[k].Schema = from
+				}
+			}
 		}
 		if to[i].Schema != "" && to[i].Schema != from {
 			to[i].Partition.By, to[i].Partition.Bound = respell(to[i].Partition.By, to[i].Schema, from), respell(to[i].Partition.Bound, to[i].Schema, from)
@@ -75,8 +84,10 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	}
 	deps := make([][]int, len(sorted))
 	for i, t := range sorted {
-		if j, ok := byKey[parentKey(t)]; ok && t.Partition.Parent != "" {
-			deps[i] = append(deps[i], j)
+		for _, p := range parentKeys(t) {
+			if j, ok := byKey[p]; ok {
+				deps[i] = append(deps[i], j)
+			}
 		}
 		for _, fk := range t.ForeignKeys {
 			schema := fk.RefSchema
@@ -112,22 +123,27 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 // deletes, then inserts and updates (Set holds only the changed columns), keyed by the pk columns (every column
 // when pk is empty or names an unknown column). The ObjRef is left for the caller.
 func DataDiff(from, to *db.Result, pk []string) []db.Change {
-	out, _ := dataDiff(from, to, pk)
+	out, _, _ := dataDiff(from, to, pk, &Unseen{})
 	return out
 }
 
 // DataDiffChecked is DataDiff that fails when two rows of a side share a key (identical rows when keyless),
 // because they would collapse into one and their changes would be missed. cols are the columns of the table the
-// changes are written to: what its server computes is not written.
-func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) ([]db.Change, error) {
+// changes are written to: what its server computes is not written. No changes means that the tables are the same only when
+// left has nothing to say.
+func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) (_ []db.Change, left Unseen, err error) {
 	if db.DocumentJSON(dialect) && len(from.Docs) == len(from.Rows) && len(to.Docs) == len(to.Rows) {
-		return docDiff(from, to, pk, cols)
+		out, err := docDiff(from, to, pk, cols, &left)
+		return out, left, err
 	}
-	out, dup := dataDiff(from, to, pk)
-	if dup {
-		return nil, errDuplicate
+	out, dup, err := dataDiff(from, to, pk, &left)
+	if err == nil && dup {
+		err = errDuplicate
 	}
-	return writable(out, dialect, cols), nil
+	if err != nil {
+		return nil, left, err
+	}
+	return writable(out, dialect, cols), left, nil
 }
 
 var errDuplicate = errors.New("duplicate rows share a key, so they cannot be compared; choose a unique key")
@@ -157,7 +173,7 @@ func writable(changes []db.Change, dialect string, cols []db.Column) []db.Change
 	return out
 }
 
-func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {
+func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, dup bool, err error) {
 	idx := func(r *db.Result) map[string]int {
 		m := map[string]int{}
 		for i, c := range r.Columns {
@@ -208,6 +224,26 @@ func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {
 		}
 		return kv
 	}
+	for _, side := range []*db.Result{from, to} {
+		for i, c := range side.Columns {
+			if !slices.Contains(keyCols, c.Name) {
+				continue
+			}
+			for _, r := range side.Rows {
+				if i < len(r) && maskedIn(c.Name, r[i]) != nil {
+					return nil, false, errMaskedKey(c.Name)
+				}
+			}
+		}
+	}
+	// what is masked in cell i of a row of to; a Redis hash has the name of the value in the cell before it
+	masked := func(r []any, i int) []string {
+		m := maskedIn(to.Columns[i].Name, r[i])
+		if f, ok := ti["field"]; ok && m != nil && len(to.Columns) == 2 && to.Columns[i].Name == "value" {
+			return maskedIn(str(r[f]), r[i])
+		}
+		return m
+	}
 	old := map[string][]any{}
 	for _, r := range from.Rows {
 		k := keyOf(r, fi)
@@ -233,16 +269,32 @@ func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {
 		seen[k] = true
 		o, ok := old[k]
 		if !ok {
-			c := db.Change{Kind: db.Insert}
+			c, hidden := db.Change{Kind: db.Insert}, false
 			for i, col := range to.Columns {
+				if m := masked(r, i); m != nil {
+					hidden = true
+					left.add(&left.Columns, m...)
+				}
 				c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: r[i]})
 			}
-			out = append(out, c)
+			if hidden {
+				left.Rows++
+			} else {
+				out = append(out, c)
+			}
 			continue
 		}
 		var set []db.KeyVal
 		for i, col := range to.Columns {
-			if j, ok := fi[col.Name]; ok && str(o[j]) != str(r[i]) {
+			j, ok := fi[col.Name]
+			if m := masked(r, i); m != nil && ok {
+				left.add(&left.Columns, m...)
+				if str(o[j]) != str(r[i]) {
+					left.add(&left.Differ, m...)
+				}
+				continue
+			}
+			if ok && str(o[j]) != str(r[i]) {
 				set = append(set, db.KeyVal{Col: col.Name, Val: r[i]})
 			}
 		}
@@ -250,7 +302,7 @@ func dataDiff(from, to *db.Result, pk []string) (_ []db.Change, dup bool) {
 			out = append(out, db.Change{Kind: db.Update, Key: keyVals(o, fi), Set: set})
 		}
 	}
-	return out, dup
+	return left.settle(out), dup, nil
 }
 
 // BulkUpdate renders UPDATE ref SET ... WHERE <filters> for a SQL dialect name (postgres, mysql, ...).
