@@ -253,11 +253,33 @@ func keyValue(col, typ string, v any) any {
 	return v
 }
 
+var zoneRe = regexp.MustCompile(`^DateTime.*'([^']+)'\)$`)
+
+// timeText is d as the server reads it for a column of the type t: the client would send toDateTime('...'), which has no
+// fraction and ends in 2106.
+func timeText(t string, d time.Time, serverZone func() *time.Location) string {
+	switch {
+	case isDate(t):
+		return d.Format(time.DateOnly)
+	case !strings.HasPrefix(t, "DateTime") || db.IsDay(d):
+		return db.FormatValue(d)
+	}
+	if m := zoneRe.FindStringSubmatch(t); m == nil {
+		d = d.In(serverZone())
+	} else if zone, err := time.LoadLocation(m[1]); err == nil {
+		d = d.In(zone)
+	}
+	if !strings.HasPrefix(t, "DateTime64") {
+		return d.Format(time.DateTime)
+	}
+	return d.Format("2006-01-02 15:04:05.999999999")
+}
+
 // cellValue turns JSON typed into an array, map or unnamed tuple cell, which is how the grid shows it, into ClickHouse's
 // spelling; the server reads '...' strings only. Anything else is left for the server to judge.
-func cellValue(typ string, v any) any {
-	if d, ok := v.(time.Time); ok && isDate(baseType(typ)) { // the client would send a time of the zone that db.Day names
-		return d.Format(time.DateOnly)
+func cellValue(typ string, v any, serverZone func() *time.Location) any {
+	if d, ok := v.(time.Time); ok {
+		return timeText(baseType(typ), d, serverZone)
 	}
 	s, ok := v.(string)
 	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {
