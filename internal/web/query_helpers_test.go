@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"strings"
@@ -102,5 +103,34 @@ func TestFormatIsForSQL(t *testing.T) {
 	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "mysql", Editor: "sql", Strings: db.LexPlain} }
 	if u := e.ok("POST", "/api/format", map[string]any{"text": `select 'a\',  'b  c'`, "mode": "uglify", "dialect": "mysql", "session": id}); u["text"] != `select 'a\', 'b  c'` {
 		t.Errorf("a session without backslash escapes: %v", u)
+	}
+}
+
+// Every ? of a run has its own value. The answer says which statement each belongs to.
+func TestPositionalParamsOfSeveralStatements(t *testing.T) {
+	e := newEnvCfg(t, "", func(c *config.Config) { c.Editor.ParamFormat = "question" })
+	id := e.open()
+	const text = "select 21, ?; select 22, ?"
+	for _, path := range []string{"/api/params", "/api/sessions/" + id + "/exec"} {
+		_, r := e.call("POST", path, map[string]any{"text": text, "dialect": "postgres", "session": id, "paramFormat": "question"}, "tok")
+		by, _ := r["byStatement"].([]any)
+		if fmt.Sprint(r["params"]) != "[1 2]" || len(by) != 2 || fmt.Sprint(by[1]) != "map[params:[2] statement:select 22, ?]" {
+			t.Fatalf("%s: %v", path, r)
+		}
+	}
+	exec := func(more map[string]any) (int, map[string]any) {
+		more["text"], more["paramFormat"] = text, "question"
+		return e.call("POST", "/api/sessions/"+id+"/exec", more, "tok")
+	}
+	before := len(e.fake.execs)
+	if code, out := exec(map[string]any{"vars": map[string]string{"1": "a", "2": "b"}}); code != 200 || strings.Join(e.fake.execs[before:], "|") != "select 21, 'a'|select 22, 'b'" {
+		t.Fatalf("%d %v ran %q", code, out, e.fake.execs[before:])
+	}
+	before = len(e.fake.execs)
+	if code, out := exec(map[string]any{"current": true, "offset": 20, "vars": map[string]string{"1": "a", "2": "b"}}); code != 400 || len(e.fake.execs) != before {
+		t.Fatalf("a value with no parameter must not be dropped: %d %v", code, out)
+	}
+	if code, out := exec(map[string]any{"current": true, "offset": 20, "vars": map[string]string{"1": "b"}}); code != 200 || e.fake.execs[len(e.fake.execs)-1] != "select 22, 'b'" {
+		t.Fatalf("%d %v", code, out)
 	}
 }
