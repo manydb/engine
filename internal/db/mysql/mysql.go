@@ -666,11 +666,12 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			discard(c) // see Apply
-			if i == 1 && stmts[0].Undo != "" {
+			tables, at := withoutModes(stmts, i)
+			if at == 1 && tables[0].Undo != "" {
 				// the ALTER after it is refused as a whole; once it is done there is no way back
-				return s.takeBack(ctx, stmts, i, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+				return s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
 			}
-			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
+			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
 	}
 	return nil
@@ -695,20 +696,20 @@ func dropsSeveral(text string) bool {
 }
 
 // ddlFailure names the failed statement and says that the ones before it are committed for good. A statement the server
-// gave no answer to may still be finished there.
-func ddlFailure(engine string, i, n int, shown string, err error) error {
+// gave no answer to may still be finished there. no is its number in the preview; i of n statements that change something came before.
+func ddlFailure(engine string, no, i, n int, shown string, err error) error {
 	known := answered(err) && !db.OutcomeUnknown(err)
 	if i == 0 {
 		if !known {
-			return db.Unconfirmed(fmt.Errorf("statement 1 (%s): %w", shown, err))
+			return db.Unconfirmed(fmt.Errorf("statement %d (%s): %w", no, shown, err))
 		}
 		if dropsSeveral(shown) {
-			return fmt.Errorf("statement 1 (%s): %w", shown, err)
+			return fmt.Errorf("statement %d (%s): %w", no, shown, err)
 		}
-		return db.NothingSaved(fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err))
+		return db.NothingSaved(fmt.Errorf("statement %d (%s): %w (nothing was changed)", no, shown, err))
 	}
 	err = fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
-		i+1, shown, err, i, n, engine)
+		no, shown, err, i, n, engine)
 	if !known {
 		return db.Unconfirmed(err)
 	}
