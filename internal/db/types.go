@@ -187,6 +187,9 @@ type Partition struct {
 	Foreign                     bool     // the partition is a foreign table
 	Indexes, ForeignKeys        []string // names of those that are part of Parent's (a foreign key also: of a key into a partitioned table)
 	Outside                     int      // how many partitions it has in other schemas
+
+	Inherits  []ObjRef // PostgreSQL: the tables this ordinary one inherits from, in their order
+	Inherited []string // the columns it has only from them: a change there reaches them, and no statement for this table can
 }
 
 // TablePartitioner is implemented by sessions whose tables can be partitioned.

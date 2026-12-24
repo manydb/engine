@@ -342,7 +342,9 @@ func (a *App) saveConns() error {
 	}
 	cs, err := writeConns(a.d.ConnPath, a.d.Conns)
 	if err == nil {
+		was := a.d.Conns
 		a.d.Conns = cs
+		a.followConns(was)
 	}
 	return err
 }
@@ -551,6 +553,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.d.State.TouchConnected(c.Name) // "last connected" on the welcome screen
 		a.nextID++
 		w := newWorkspace(a, a.nextID, c, m.o)
+		w.saved = &c
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
 		a.active, a.inWS = len(a.wss)-1, true
@@ -1160,6 +1163,17 @@ func (a *App) contextHintPairs() []string {
 		pairs = []string{k("find"), "find", k("toggle_comment"), "comment", k("complete"), "complete", k("cancel_query"), "cancel"}
 	case keymap.Results: // the frame names Enter (edit or quick look) and the result tabs
 		pairs = []string{k("copy_rows"), "copy", k("find"), "search", k("chart"), "chart", "Esc", "editor"}
+		if q := queryOf(a.ws().tab()); q != nil {
+			switch rv := q.curResult(); {
+			case rv == nil:
+			case rv.msgView && rv.hasRows:
+				pairs = []string{"m", "rows", "s", "save as text", "Esc", "editor"}
+			case rv.isText():
+				pairs = []string{"Esc", "editor"}
+			case rv.chart:
+				pairs = []string{k("chart"), "rows", "Esc", "editor"}
+			}
+		}
 	case keymap.Sidebar:
 		pairs = []string{"↵", "open", "/", "find", "m", "menu", k("new_query_tab"), "sql"}
 	case keymap.FilterBar:

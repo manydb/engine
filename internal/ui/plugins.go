@@ -154,7 +154,7 @@ func (w *Workspace) runPlugin(p plugin.Plugin, ctxName string) tea.Cmd {
 	case *queryTab:
 		if !w.focusSB {
 			in.Selection = t.ed.Selection()
-			if rv := t.curResult(); t.focusResults && rv != nil {
+			if rv := t.curResult(); t.focusResults && rv != nil && t.rowsAway() == "" {
 				g = rv.grid
 			}
 		}

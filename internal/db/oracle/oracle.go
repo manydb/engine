@@ -60,7 +60,7 @@ var engine = &sqlbase.Engine{
 	Autocommit:  sqlbase.IsDDL, // DDL commits whatever came before it
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
-		for _, p := range []string{"BLOB", "RAW", "LONG", "BFILE", "XMLTYPE", "SDO_"} {
+		for _, p := range []string{"BLOB", "RAW", "LONG", "BFILE", "XMLTYPE", "SDO_", "VECTOR", "ANYDATA"} {
 			if strings.HasPrefix(t, p) {
 				return false
 			}
