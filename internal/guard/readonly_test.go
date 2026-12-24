@@ -223,3 +223,41 @@ func TestReadOnlyRefusesWhatAViewDoes(t *testing.T) {
 		t.Errorf("a connection that is not read_only: %v", err)
 	}
 }
+
+// A connection that is made read-only or gets a mask while a session is open: also where the driver is the one that refuses
+// writes, for it was opened without knowing.
+func TestAgainAppliesLaterRules(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "postgres"}}
+	conn := config.Connection{Name: "c", Driver: config.Postgres}
+	for name, o := range map[string]Options{"not wrapped": {}, "wrapped": {Audit: Open(filepath.Join(t.TempDir(), "audit.log")), UI: "tui"}} {
+		s, err := Wrap(pinStub{st}, conn, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, err := s.(db.Pinner).Pin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		later := conn
+		later.ReadOnly = true
+		for what, sess := range map[string]db.Session{"session": s, "pin": pin} {
+			again, err := Again(sess, later)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, was := sess.(db.Pinner)
+			if _, is := again.(db.Pinner); is != was {
+				t.Errorf("%s, %s: Pinner %v, was %v", name, what, is, was)
+			}
+			if _, err := again.Exec(ctx, "DELETE FROM t", 0); err == nil || err.Error() != db.ReadOnlyRefusal {
+				t.Errorf("%s, %s: exec: %v", name, what, err)
+			}
+			if err := again.Apply(ctx, []db.Statement{{Text: "DELETE FROM t"}}); err == nil || err.Error() != db.ReadOnlyRefusal {
+				t.Errorf("%s, %s: apply: %v", name, what, err)
+			}
+		}
+	}
+	if len(st.execs) != 0 || len(st.applied) != 0 {
+		t.Fatalf("a write reached the server: %v %v", st.execs, st.applied)
+	}
+}
