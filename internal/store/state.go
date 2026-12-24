@@ -51,6 +51,9 @@ type stateFile struct {
 	DiagramColors map[string]map[string]string `json:"diagram_colors,omitempty"`
 	// PaneSizes are the terminal panes the user dragged to a size: sidebar and detail in columns, console in rows.
 	PaneSizes map[string]int `json:"pane_sizes,omitempty"`
+	// Renames are the last changes of the name that a connection's things are stored under, oldest first: another program
+	// that has the connection open follows them.
+	Renames []renamed `json:"renames,omitempty"`
 }
 
 // OpenTab is one tab to restore: Kind "sql" (Text is the editor content) or "table" (Name is the object).

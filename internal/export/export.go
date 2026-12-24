@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf16"
 
 	"github.com/xuri/excelize/v2"
@@ -100,6 +99,12 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			return err
 		}
 		s.o.Columns = o.Columns
+	}
+	if e, ok := s.e.(*parquetEnc); ok {
+		e.stop, e.decl = ctx.Err, map[string]string{}
+		for _, c := range cols {
+			e.decl[c.Name] = c.Type
+		}
 	}
 	sort, unique := order(sess, ref, cols)
 	// A table with one integer key is walked by key (each page starts after the last key read) instead of by
@@ -303,7 +308,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 	}
 	// The encoders write a row at a time, and w is a file or a network connection: without the buffer a million
 	// rows were a million write calls.
-	s := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}
+	s, file := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}, w
 	w = s.out
 	if o.Gzip && !Binary(o.Format) {
 		s.gz = gzip.NewWriter(w)
@@ -331,7 +336,11 @@ func open(w io.Writer, o Options) (*stream, error) {
 	case "xlsx":
 		s.e = &xlsxEnc{w: w, f: excelize.NewFile(), name: o.Table}
 	case "parquet":
-		s.e = &parquetEnc{w: w}
+		d := o.Dialect
+		if x, ok := db.DialectFor(d); ok {
+			d = x.Name
+		}
+		s.e = &parquetEnc{w: w, at: file, dialect: d}
 	default:
 		return nil, fmt.Errorf("unknown export format %q", o.Format)
 	}
@@ -816,8 +825,7 @@ func (e *sqlEnc) row(vals []any) error {
 	return err
 }
 
-// lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
-// the column's type.
+// lit is Dialect.Literal (display-only) fixed up for special floats and times. typ is the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
 	if e.d.Name == "bigquery" {
 		if x, ok, _ := db.BigQueryLiteral(typ, v); ok {
@@ -837,9 +845,6 @@ func (e *sqlEnc) lit(v any, typ string) string {
 			if n, ok := db.OracleDecimal(strings.ToUpper(typ), x); ok {
 				return n
 			}
-		}
-		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
-			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
 		if e.d.Name == "athena" { // Trino converts no text by itself
 			switch t, _, _ := strings.Cut(typ, "("); t {

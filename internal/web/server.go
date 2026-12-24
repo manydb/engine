@@ -677,7 +677,9 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		s.serveWebFile(w, r, name, f)
 		return
 	}
-	if strings.HasPrefix(name, "assets/") || path.Ext(name) != "" { // a stale hashed bundle must 404, not get HTML
+	// below s/ is a page of the app: the name of a table or a saved query at its end may hold a dot
+	link := strings.HasPrefix(name, "s/")
+	if !link && (strings.HasPrefix(name, "assets/") || path.Ext(name) != "") { // a stale hashed bundle must 404, not get HTML
 		http.NotFound(w, r)
 		return
 	}
