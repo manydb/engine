@@ -346,6 +346,7 @@ func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {
 					return w.a.fail(err)
 				}
 				s.hist, s.past, s.sel, s.top = nil, nil, 0, 0
+				s.histOld = true // one that is being read has the old entries
 				return w.a.did("history cleared")
 			}})
 		}

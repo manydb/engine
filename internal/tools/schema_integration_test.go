@@ -251,15 +251,15 @@ func TestChecksDuckDB(t *testing.T) {
 		t.Skip("no duckdb tool")
 	}
 	s := openFile(t, config.DuckDB, `CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.t (id INT, q INT CHECK (q > 0)); CREATE TABLE b.t (id INT, q INT CHECK (q > 1), z INT); CREATE TABLE b.n (id INT PRIMARY KEY, q INT, CHECK (q < id)); CREATE VIEW b.v AS SELECT 1 AS x;
-		CREATE TABLE a.same (id INT CHECK (id > 0)); CREATE TABLE b.same (id INT CHECK (id > 0))`)
+		CREATE TABLE a.same (id INT CHECK (id > 0)); CREATE TABLE b.same (id INT CHECK (id > 0)); CREATE TABLE a.g (x INT, y INT); CREATE TABLE b.g (x INT, y INT); CREATE TABLE a.c (x VARCHAR); CREATE TABLE b.c (x VARCHAR COLLATE nocase)`)
 	sts, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b"))
-	if len(left) != 2 || !strings.Contains(left[0], "t: its CHECK constraints are left as they are") || !strings.Contains(left[1], "views: only in the other schema: v") || len(sts) != 2 {
+	if len(left) != 3 || !strings.Contains(left[1], "column settings: c (nothing here") || !strings.Contains(left[0], "t: its CHECK constraints are left as they are") || !strings.Contains(left[2], "views: only in the other schema: v") || len(sts) != 2 {
 		t.Fatalf("%q %q", texts(sts), left)
 	}
 	if err := s.Apply(context.Background(), sts); err != nil {
 		t.Fatal(err)
 	}
-	if again, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b")); len(again) > 0 || len(left) != 2 {
+	if again, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b")); len(again) > 0 || len(left) != 3 {
 		t.Errorf("%q %q", texts(again), left)
 	}
 	if _, err := s.Exec(context.Background(), "INSERT INTO a.n VALUES (1, 5)", 0); err == nil {

@@ -236,7 +236,9 @@ type boardView struct {
 	res     map[string]board.PanelResult // by panel title
 	sel     int                          // the highlighted panel (tab / shift+tab move it)
 	running bool
-	queued  func() tea.Cmd // a run asked for while one was running: it starts when that one ends
+	since   time.Time          // when the run on its way began
+	stop    context.CancelFunc // cancels it, on the server too
+	queued  func() tea.Cmd     // a run asked for while one was running: it starts when that one ends
 	closed  bool
 	at      time.Time
 	failure string // why the board could not run at all
@@ -252,7 +254,7 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 			v.vals[p.Var] = p.Default
 		}
 	}
-	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: func() { v.closed = true }}
+	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: v.close}
 	d.lines, d.focus, d.scrolled = v.lines, v.focus, v.scrolled
 	step := func(d int) func() tea.Cmd {
 		return func() tea.Cmd {
@@ -272,6 +274,21 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 	}
 	w.a.push(d)
 	return tea.Batch(v.run(), v.tick())
+}
+
+// close: nobody waits for what still runs any more, so the server need not go on with it.
+func (v *boardView) close() {
+	v.closed = true
+	if v.stop != nil {
+		v.stop()
+	}
+}
+
+// begin marks a run as on its way and gives it a context that ends with the board, or after a minute.
+func (v *boardView) begin() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	v.running, v.since, v.stop = true, time.Now(), cancel
+	return ctx, cancel
 }
 
 // session is where the board runs: the workspace's, or the open connection the board names.
@@ -320,10 +337,9 @@ func (v *boardView) run() tea.Cmd {
 	if sess == nil {
 		return nil
 	}
-	v.running = true
 	b, vals := v.b, v.valsCopy()
+	ctx, cancel := v.begin()
 	return liveCmd(func() func() tea.Cmd {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		res := board.Run(ctx, sess, b, vals, 100)
 		return func() tea.Cmd {
@@ -439,10 +455,9 @@ func (v *boardView) runPanels(ps []board.Panel) tea.Cmd {
 	if sess == nil {
 		return nil
 	}
-	v.running = true
 	b, vals := v.b, v.valsCopy()
+	ctx, cancel := v.begin()
 	return liveCmd(func() func() tea.Cmd {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		seen := map[string]bool{}
 		var out []board.PanelResult
@@ -509,8 +524,15 @@ func (v *boardView) scrolled(W, top, vis int) {
 
 func (v *boardView) lines(th Theme, W int) []string {
 	state := "running…"
-	if !v.running && !v.at.IsZero() {
-		state = "updated " + v.at.Format("15:04:05")
+	if s := int(time.Since(v.since).Seconds()); v.running && s >= 2 {
+		state = fmt.Sprintf("running for %d s…", s)
+	}
+	if !v.at.IsZero() { // the numbers on screen are from then
+		if at := "updated " + v.at.Format("15:04:05"); v.running {
+			state = at + " · " + state
+		} else {
+			state = at
+		}
 	}
 	if v.b.RefreshSecs > 0 {
 		state += fmt.Sprintf(" · refresh every %ds", v.b.RefreshSecs)

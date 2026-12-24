@@ -139,6 +139,9 @@ type ColumnProps struct {
 	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
 	Compression          string // pglz or lz4; "" = the server's setting
 	Comment              string
+	// Type is CockroachDB's own spelling of the type, "INT4" or "GEOMETRY(POINT,4326)", where format_type gives PostgreSQL's names,
+	// which mean something else there. "" on every other engine, and for a type of the user's own.
+	Type string
 }
 
 // ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.
@@ -168,9 +171,11 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
-	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
-	// server and never taken from a client.
+	// Constraint is the definition of the constraint that the index stands behind, as SQL: all of it on PostgreSQL, what comes
+	// before the columns ("UNIQUE CLUSTERED") on SQL Server, Oracle and DuckDB. It is read from the server and never taken from a
+	// client.
 	Constraint string `json:"-"`
+	AutoName   bool   `json:"-"` // the server made up the name, which is another one in every schema
 }
 
 // Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits

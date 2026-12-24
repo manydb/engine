@@ -44,6 +44,7 @@ var engine = &sqlbase.Engine{
 	Estimate:    estimate,
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
+	WalkRows:    50_000,
 	ReadAs:      readAs,
 	ReadAsKeeps: true,
 	Plan:        plan,
@@ -163,7 +164,8 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 		return nil, err
 	}
 	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly, file: lockOf(path)}
-	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging')", nil, 0)
+	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging'), "+
+		"(SELECT count(*) FROM duckdb_functions() WHERE function_name = 'duckdb_triggers')", nil, 0)
 	if err != nil {
 		err = fmt.Errorf("open %s: %w", path, err)
 		if strings.Contains(err.Error(), "not a valid DuckDB database file") {
@@ -175,10 +177,10 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 		}
 		return nil, err
 	}
-	if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 5 {
 		return nil, fmt.Errorf("open %s: %s did not answer like the duckdb tool", path, bin)
 	}
-	b.quiet = sqlbase.Int(res.Rows[0][3]) > 0
+	b.quiet, b.triggers = sqlbase.Int(res.Rows[0][3]) > 0, sqlbase.Int(res.Rows[0][4]) > 0
 	if len(c.Bootstrap) > 0 { // each call is its own process: only statements that change the file have an effect
 		if _, err := b.Run(ctx, sqlbase.Stmts(c.Bootstrap...), false); err != nil {
 			return nil, fmt.Errorf("bootstrap: %w", err)
@@ -265,6 +267,7 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 		UNION ALL SELECT 'types', '', type_name, logical_type || ' ' || coalesce(labels::VARCHAR, '') FROM duckdb_types() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
 		UNION ALL SELECT 'table settings', table_name, '', 'COMMENT ' || comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND comment IS NOT NULL
 		UNION ALL SELECT 'table settings', table_name, column_name, 'COMMENT ' || comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal AND comment IS NOT NULL
+		UNION ALL SELECT 'column settings', table_name, '', array_to_string(regexp_extract_all(sql, '"?\w+"? \w+(?:\([^)]*\))? (?:GENERATED ALWAYS AS|COLLATE \w+|USING COMPRESSION \w+)'), ', ') FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1
 		ORDER BY 1, 2, 3`, schema)
 	if err != nil {
 		return nil, fmt.Errorf("objects of schema %s: %w", schema, err)
@@ -272,7 +275,7 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 	out := &db.SchemaRest{NotCompared: []string{"comments on views and indexes"}}
 	for _, r := range res.Rows {
 		o := db.SchemaObject{Kind: sqlbase.Str(r[0]), Table: sqlbase.Str(r[1]), Name: sqlbase.Str(r[2]), Def: sqlbase.Str(r[3])}
-		o.Setting = o.Kind == "table settings"
+		o.Setting = strings.HasSuffix(o.Kind, " settings")
 		out.Objects = append(out.Objects, o)
 	}
 	return out, nil
@@ -341,7 +344,7 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		case "PRIMARY KEY":
 			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Primary: true, Algorithm: "art"})
 		case "UNIQUE":
-			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art"})
+			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art", Constraint: "UNIQUE", AutoName: true})
 		}
 	}
 	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[] FROM duckdb_indexes()
@@ -384,7 +387,7 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	var parts []string
 	for _, r := range res.Rows {
 		if t := strings.TrimSpace(sqlbase.Str(r[0])); t != "" {
-			parts = append(parts, t)
+			parts = append(parts, db.QualifyCreate("duckdb", t, ref.Schema)) // it leaves out main, whichever schema is the open one
 		}
 	}
 	if len(parts) == 0 {

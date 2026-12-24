@@ -355,7 +355,35 @@ func (s *session) colTypes(ctx context.Context, ref db.ObjRef) (map[string]gocql
 	return m, nil
 }
 
+// ValueTypes is db.ValueTyper.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	types, err := s.colTypes(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]db.ValueType{}
+	for c, t := range types {
+		out[c] = valueType(t.Type())
+	}
+	return out, nil
+}
+
+func valueType(t gocql.Type) db.ValueType {
+	switch t {
+	case gocql.TypeText, gocql.TypeVarchar, gocql.TypeAscii, gocql.TypeInet, gocql.TypeDate, gocql.TypeTime, gocql.TypeTimestamp:
+		return db.TextValue
+	case gocql.TypeInt, gocql.TypeBigInt, gocql.TypeSmallInt, gocql.TypeTinyInt, gocql.TypeVarint, gocql.TypeDecimal, gocql.TypeFloat, gocql.TypeDouble, gocql.TypeCounter:
+		return db.NumberValue
+	case gocql.TypeUUID, gocql.TypeTimeUUID, gocql.TypeBoolean:
+		return db.BareValue
+	}
+	return ""
+}
+
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("cql", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
 		if err := s.UseDatabase(ctx, keyspaceName(m)); err != nil {

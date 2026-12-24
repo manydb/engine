@@ -2,6 +2,7 @@ package web
 
 import (
 	"cmp"
+	"context"
 	"manydb/internal/db"
 	"manydb/internal/sqlfmt"
 	"net/http"
@@ -50,7 +51,7 @@ func paramsJSON(stmts []db.Stmt, f db.ParamFormat, dialect string) map[string]an
 			all = append(all, group{s.Statement, append([]string{}, s.Names...)})
 		}
 	}
-	out := map[string]any{"params": db.ParamNames(groups), "statements": all}
+	out := map[string]any{"params": db.ParamNames(groups), "statements": all, "types": db.AsksValueType(dialect)}
 	if len(groups) > 0 && groups[0].Statement != "" {
 		by := make([]group, len(groups))
 		for i, g := range groups {
@@ -67,8 +68,8 @@ func (s *Server) paramFormat(asked string) db.ParamFormat {
 }
 
 // bindParams puts vars into the parameters of stmts, which run together. A 422 lists the parameters when one has no value.
-// Without values and a format nothing is looked for when [editor] query_params is off.
-func (s *Server) bindParams(caps db.Capabilities, stmts []db.Stmt, vars map[string]string, format string) ([]db.Stmt, error) {
+// types are the types that were picked in the dialog. Without values and a format nothing is looked for when [editor] query_params is off.
+func (s *Server) bindParams(ctx context.Context, caps db.Capabilities, sess db.Session, stmts []db.Stmt, vars map[string]string, types map[string]db.ValueType, format string) ([]db.Stmt, error) {
 	if vars == nil && !s.o.Cfg.Editor.QueryParams && format == "" {
 		return stmts, nil
 	}
@@ -82,7 +83,7 @@ func (s *Server) bindParams(caps db.Capabilities, stmts []db.Stmt, vars map[stri
 	if pf == "question" && len(vars) > len(names) { // every name has a value, so one is left over
 		return nil, bad("%d values were given for %d positional parameters, so nothing ran", len(vars), len(names))
 	}
-	out, err := db.BindRun(stmts, pf, vars, caps.BindLexer(stmts))
+	out, err := db.BindRun(stmts, pf, vars, caps.BindLexer(stmts), db.ParamTypesFor(ctx, sess, stmts, pf, types))
 	if err != nil {
 		return nil, bad("%v", err)
 	}

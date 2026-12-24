@@ -18,11 +18,11 @@ import (
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
 	keep := []db.Statement{{Text: "CREATE TABLE a (id int)"}}
 	drops := []db.Statement{{Text: `DROP TABLE "b"`}}
-	off := schemaDiffText(keep, drops, false, []string{"n: why\nnot"})
+	off := tools.EditorText(keep, drops, false, []string{"n: why\nnot"})
 	if !strings.Contains(off, "-- DROP TABLE \"b\";") || strings.Contains(off, "\nDROP TABLE") || !strings.Contains(off, "commented out below") || !strings.Contains(off, "\n-- NOT PLANNED, still to do by hand: n: why not\n") {
 		t.Fatalf("drops must be commented out:\n%s", off)
 	}
-	on := schemaDiffText(keep, drops, true, nil)
+	on := tools.EditorText(keep, drops, true, nil)
 	if !strings.Contains(on, "\nDROP TABLE \"b\";") {
 		t.Fatalf("drops requested:\n%s", on)
 	}
@@ -95,6 +95,22 @@ func TestM5Diffs(t *testing.T) {
 	h.run("data_diff")
 	h.press("enter") // customers -> orders: the fake serves the same rows for both
 	h.want("nothing to change")
+}
+
+func TestSchemaDiffCountsEveryDropOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{
+		"public": {{ObjRef: db.ObjRef{Schema: "public", Name: "old_log", Kind: db.KindTable}}},
+		"app":    {{ObjRef: db.ObjRef{Schema: "app", Name: "invoices", Kind: db.KindTable}}},
+	}
+	for _, drops := range []string{"true", "false"} { // without them it stands in the tab as a comment
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		setField(t, h, "drops", drops)
+		h.press("enter")
+		h.want("schema diff: 2 statements written")
+	}
 }
 
 func TestSchemaDiffRefusesAnUnknownSchema(t *testing.T) { // it lists no tables: the diff would drop every one
