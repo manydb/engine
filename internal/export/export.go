@@ -440,6 +440,7 @@ type csvEnc struct {
 	noHead bool
 	null   string
 	num    []bool // exact numeric columns: they arrive as text and still take the decimal separator
+	padded []bool // ClickHouse's FixedString: the NULs that the server fills a short value up with are left out, it adds them again
 }
 
 // Neutralize defuses a spreadsheet formula for callers outside this package (the clipboard CSV).
@@ -497,9 +498,10 @@ func (e *csvEnc) write(cells []string) error {
 }
 
 func (e *csvEnc) head(cols, types []string) error {
-	e.num = make([]bool, len(types))
+	e.num, e.padded = make([]bool, len(types)), make([]bool, len(types))
 	for i, t := range types {
 		e.num[i] = exactNumber(t)
+		e.padded[i] = strings.Contains(t, "fixedstring(")
 	}
 	if e.noHead {
 		return nil
@@ -519,6 +521,9 @@ func (e *csvEnc) row(vals []any) error {
 		if v == nil || db.IsNull(v) { // an empty cell is NULL (the importer's EmptyIsNull reads it back) unless null_as is set
 			cells[i] = e.null
 			continue
+		}
+		if s, ok := v.(string); ok && e.padded[i] {
+			v = strings.TrimRight(s, "\x00")
 		}
 		if e.safe {
 			cells[i] = NeutralizeValue(v)
