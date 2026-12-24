@@ -84,18 +84,43 @@ func specialCell(v any) bool {
 }
 
 type wktEntry struct {
-	src []byte
+	src any
 	txt string
 	ok  bool
 }
 
-// wktCell decodes geometry bytes once per cell: the entry is reused while the cell still holds the same slice.
-func (g *Grid) wktCell(r *gridRow, c int, b []byte) (string, bool) {
-	if len(b) < 5 {
+// sameCell: the same slice, or an equal string.
+func sameCell(a, b any) bool {
+	x, ok := a.([]byte)
+	if !ok {
+		s, _ := a.(string)
+		t, ok := b.(string)
+		return ok && s == t
+	}
+	y, ok := b.([]byte)
+	return ok && len(x) == len(y) && &x[0] == &y[0]
+}
+
+// wktCell decodes a geometry once per cell: the entry is reused while the cell still holds the same value.
+func (g *Grid) wktCell(r *gridRow, c int) (string, bool) {
+	v, typ := r.Cur[c], ""
+	if c < len(g.Cols) {
+		typ = g.Cols[c].Type
+	}
+	switch x := v.(type) {
+	case []byte:
+		if len(x) < 5 {
+			return "", false
+		}
+	case string:
+		if len(x) < 18 {
+			return "", false
+		}
+	default:
 		return "", false
 	}
 	k := wktKey{r, c}
-	if e, ok := g.wktCache[k]; ok && len(e.src) == len(b) && &e.src[0] == &b[0] {
+	if e, ok := g.wktCache[k]; ok && sameCell(e.src, v) {
 		return e.txt, e.ok
 	}
 	if g.wktCache == nil {
@@ -104,8 +129,8 @@ func (g *Grid) wktCell(r *gridRow, c int, b []byte) (string, bool) {
 	if len(g.wktCache) > 5000 {
 		g.wktCache = map[wktKey]wktEntry{}
 	}
-	txt, ok := db.WKT(b)
-	g.wktCache[k] = wktEntry{b, txt, ok}
+	txt, ok := db.GeomText(v, typ)
+	g.wktCache[k] = wktEntry{v, txt, ok}
 	return txt, ok
 }
 
@@ -116,13 +141,22 @@ type wktKey struct {
 
 // cellString is the grid's text for the cell (r, c).
 func (g *Grid) cellString(r *gridRow, c int, w int) string {
-	v := r.Cur[c]
-	if b, ok := v.([]byte); ok && g.DecodeSpatial {
-		if s, ok := g.wktCell(r, c, b); ok {
+	if g.DecodeSpatial {
+		if s, ok := g.wktCell(r, c); ok {
 			return s
 		}
 	}
-	return cellDisplay(v, w)
+	return cellDisplay(r.Cur[c], w)
+}
+
+// shown is the value of the cell (r, c) as it is read and typed: the text of a geometry, and any other value itself.
+func (g *Grid) shown(r *gridRow, c int) any {
+	if g.DecodeSpatial {
+		if s, ok := g.wktCell(r, c); ok {
+			return s
+		}
+	}
+	return r.Cur[c]
 }
 
 // HeaderAt maps a screen column x (0 = the grid's left edge) to the column header under it. edge is true
@@ -196,20 +230,28 @@ func (g *Grid) SortLocal(name string, dir int) {
 	}
 	if dir == 0 {
 		if g.unsorted != nil {
-			have := map[*gridRow]bool{}
-			for _, r := range g.Rows {
-				have[r] = true
+			same := func(r *gridRow) any { // an edit since the sort made a new gridRow
+				if len(r.Orig) > 0 {
+					return &r.Orig[0]
+				}
+				return r
 			}
-			var out []*gridRow
+			known, have, added := map[any]bool{}, map[any]*gridRow{}, map[any][]*gridRow{}
 			for _, r := range g.unsorted {
-				if have[r] {
-					out = append(out, r)
-					delete(have, r)
+				known[same(r)] = true
+			}
+			var above any
+			for _, r := range g.Rows { // rows added since the sort stay under the row they stand under
+				if k := same(r); known[k] {
+					have[k], above = r, k
+				} else {
+					added[above] = append(added[above], r)
 				}
 			}
-			for _, r := range g.Rows { // rows added since the sort go last
-				if have[r] {
-					out = append(out, r)
+			out := added[nil]
+			for _, r := range g.unsorted {
+				if k := same(r); have[k] != nil {
+					out = append(append(out, have[k]), added[k]...)
 				}
 			}
 			g.Rows = out

@@ -491,7 +491,11 @@ func (s *Server) schemas(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	l, err := ss.o.Sess.Schemas(ctx)
-	return map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}, err
+	out := map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}
+	if err == nil && s.cfg().Sidebar.LoadSystemSchemas { // apart from the others: only the sidebar shows the server's own
+		out["system"], err = db.SystemSchemas(ctx, ss.o.Sess)
+	}
+	return out, err
 }
 
 func (s *Server) objects(ss *session, r *http.Request) (any, error) {
@@ -614,6 +618,7 @@ type resultJSON struct {
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
 	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
+	Shown      shownCells  `json:"shown,omitempty"`
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
@@ -642,6 +647,51 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 			}
 		}
 		out.Cells[i] = cells
+	}
+	out.Shown = shownOf(res)
+	return out
+}
+
+// shownCells are the texts of the cells that do not read as they are sent: geometries (db.GeomText), by row and column.
+type shownCells map[int]map[int]string
+
+// largeShown: only the start of a longer text is sent, with … behind it. The grid shows no more, and it cannot be taken for the value.
+const largeShown = 64 << 10
+
+func shownOf(res *db.Result) shownCells {
+	var out shownCells
+	for i, row := range res.Rows {
+		for j, v := range row {
+			typ := ""
+			if j < len(res.Columns) {
+				typ = res.Columns[j].Type
+			}
+			s, ok := db.GeomText(v, typ)
+			if !ok {
+				continue
+			}
+			if len(s) > largeShown {
+				s = s[:2000] + "…" // digits and brackets: no character is cut in two
+			}
+			if out == nil {
+				out = shownCells{}
+			}
+			if out[i] == nil {
+				out[i] = map[int]string{}
+			}
+			out[i][j] = s
+		}
+	}
+	return out
+}
+
+// part is the cells of n rows from row from on, which is row 0 of it.
+func (c shownCells) part(from, n int) shownCells {
+	out := shownCells{}
+	for i := range n {
+		if row, ok := c[from+i]; ok {
+			out[i] = row
+		}
 	}
 	return out
 }
@@ -693,13 +743,13 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	head := *res
 	head.Rows = nil
 	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
-	out.rows, out.DocsLeft = nonNil(res.Rows), left
+	out.rows, out.Shown, out.DocsLeft = nonNil(res.Rows), shownOf(res), left
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && !db.SystemTables(ss.o.Sess.Caps().Dialect, req.Ref.Schema) && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}
@@ -776,6 +826,9 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		return false
 	}
 	stop = it.halt && i < n-1
+	if hint := ss.srv.paramsHint(ss.capsOf(cmp.Or(run.pin, run.tab)).Lexer(), it.Stmt, it.Error); hint != "" {
+		it.Error += "\n" + hint
+	}
 	if stop {
 		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
 	}
@@ -1140,6 +1193,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := ss.wholeRows(r, c, &req); err != nil {
 		return nil, err
 	}
+	req.dialect = ss.o.Sess.Caps().Dialect
 	changes, err := buildChanges(c, req)
 	if err != nil {
 		return nil, err

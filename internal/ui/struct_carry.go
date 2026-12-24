@@ -191,7 +191,7 @@ func (t *tableTab) carryOver(now structureLoadedMsg) (left, both []string, cmd t
 
 	l, b, moved := carryRows(cols, t.structGrid, colNames(was.cols), "column")
 	left, both = append(left, l...), append(both, b...)
-	if g := t.structGrid; !t.ws.caps.ReorderColumns && len(g.Rows) > 0 { // the server adds a column at the end (structAdd)
+	if g := t.structGrid; t.newColumnLast() && len(g.Rows) > 0 { // the server adds a column at the end (structAdd)
 		at := g.Rows[g.row]
 		slices.SortStableFunc(g.Rows, func(a, b *gridRow) int { return boolInt(a.State == rowNew) - boolInt(b.State == rowNew) })
 		g.row = slices.Index(g.Rows, at)

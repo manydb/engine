@@ -55,6 +55,11 @@ func (s *sidebar) markedRefs() []db.ObjRef {
 
 // adminMany drops or truncates every marked table in one batch (one gate, one confirmation).
 func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
+	for _, r := range refs {
+		if no, ok := s.w.systemTable(r); ok {
+			return no
+		}
+	}
 	verb := map[db.AdminOp]string{db.OpDropObject: "delete", db.OpTruncate: "truncate"}[op]
 	var names []string
 	for _, r := range refs {
@@ -108,16 +113,23 @@ func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)
 	}
-	sess, sysOK := w.sess, w.a.d.Cfg.Sidebar.LoadSystemSchemas
-	cur := w.sess.CurrentSchema()
+	sess, cur := w.sess, w.sess.CurrentSchema()
 	return liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		var refs []db.ObjRef
 		schemas, err := sess.Schemas(ctx)
+		// the server's own only when the export starts from it: ticking all must not take the catalog along
+		from := cur
+		if first != nil {
+			from = first.Schema
+		}
+		if own, oerr := db.SystemSchemas(ctx, sess); oerr == nil && slices.Contains(own, from) {
+			schemas = append(slices.Clone(schemas), from)
+		}
 		for _, sc := range schemas {
-			if err != nil || !sysOK && sc != cur && isSystemSchema(sc) {
-				continue
+			if err != nil {
+				break
 			}
 			var objs []db.Object
 			if objs, err = sess.Objects(ctx, sc); err != nil {
@@ -191,6 +203,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 			taken[strings.ToLower(paths[i])] = true
 		}
 		run := func() tea.Cmd {
+			var said []string
 			w.jobFile = paths[0]
 			return w.job("export "+plural(len(refs), "table"), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 				if err := os.MkdirAll(folder, 0o755); err != nil {
@@ -201,6 +214,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 					if err != nil {
 						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 					}
+					o.Note = func(n string) { said = append(said, ". "+r.Name+": "+n) }
 					err = writeAtomic(paths[i], func(out io.Writer) error { return export.Table(ctx, sess, r, db.FilterSet{}, o, out, nil) })
 					if err != nil {
 						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
@@ -210,7 +224,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 				}
 				return nil
 			}, func() (string, tea.Cmd) {
-				return fmt.Sprintf("exported %s to %s", plural(len(refs), "table"), folder), nil
+				return fmt.Sprintf("exported %s to %s", plural(len(refs), "table"), folder) + strings.Join(said, ""), nil
 			})
 		}
 		return w.a.ifFree(run, paths...)

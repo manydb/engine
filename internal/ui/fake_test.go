@@ -57,6 +57,7 @@ type fakeSession struct {
 	ulist            []db.User
 	pins             []*pinnedFake
 	reorder          bool                        // Caps().ReorderColumns
+	moveRebuilds     bool                        // Caps().MoveRebuilds
 	noTx             bool                        // an engine without transactions
 	plan             func(explain string) string // the answer to an EXPLAIN
 	sharedKey        bool                        // Columns marks the primary key as not unique
@@ -90,7 +91,7 @@ func newFake() *fakeSession {
 }
 
 func (f *fakeSession) Caps() db.Capabilities {
-	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: !f.noTx, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, ObjectLimit: f.limit}
+	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: !f.noTx, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, MoveRebuilds: f.moveRebuilds, ObjectLimit: f.limit}
 }
 func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }
@@ -118,6 +119,9 @@ func (f *fakeSession) Databases(context.Context) ([]string, error) {
 }
 func (f *fakeSession) Schemas(context.Context) ([]string, error) {
 	return []string{"public", "app"}, nil
+}
+func (f *fakeSession) SystemSchemas(context.Context) ([]string, error) {
+	return []string{"information_schema", "pg_catalog"}, nil
 }
 func orStr(s, d string) string {
 	if s == "" {

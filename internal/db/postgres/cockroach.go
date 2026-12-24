@@ -32,9 +32,6 @@ func crdbVersion(full string) string {
 	return full
 }
 
-// crdbSchemaFilter leaves CockroachDB's virtual schemas out of the sidebar.
-const crdbSchemaFilter = ` AND nspname NOT IN ('crdb_internal', 'pg_extension')`
-
 // crdbHidden names the columns that SELECT * does not return, true for those that the server made itself: listing the implicit
 // rowid of a table without a primary key would offer a key the grid never has. The others the user made NOT VISIBLE.
 func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]bool, error) {
@@ -245,7 +242,7 @@ func crdbLock(schema, name string, on bool) db.Statement {
 
 // crdbSplitLock cuts the unlock statements off the front of a batch and the lock statements off its end.
 // crdbPlanAlter writes them in pairs (unlock[i] and lock[i] name the same table, the lock under its final name);
-// crdbClone ends with a lock and has no unlock.
+// cloneTable ends with a lock and has no unlock.
 // steps are those of crdbAlter, post what a rebuild runs after its transaction.
 func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, steps, body, post []db.Statement) {
 	i, j := 0, len(stmts)
@@ -489,20 +486,54 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	return true, perr
 }
 
-// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, so the table is rebuilt.
-// Never for the order of the columns alone: the server adds a column at the end and cannot move one, and all rows are not
-// copied for that.
+// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, and
+// has no way to move a column. Both are done by rebuilding the table.
 func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	oldType := map[string]string{}
 	for _, c := range o.Columns {
 		oldType[c.Name] = c.Type
 	}
-	return slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+	return crdbMoved(o, n) || slices.ContainsFunc(n.Columns, func(c db.Column) bool {
 		return c.OrigName != "" && !strings.EqualFold(strings.TrimSpace(c.Type), strings.TrimSpace(oldType[c.OrigName]))
 	})
 }
 
-func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
+// crdbMoved: the columns that stay are in another order. A schema diff does not compare it, and a new column among them is no
+// move: all rows are not copied for its place.
+func crdbMoved(o, n *db.TableDef) bool {
+	var was, now []string
+	for _, c := range n.Columns {
+		if c.OrigName != "" {
+			now = append(now, c.OrigName)
+		}
+	}
+	for _, c := range o.Columns {
+		if slices.Contains(now, c.Name) {
+			was = append(was, c.Name)
+		}
+	}
+	return !n.Exact && !slices.Equal(was, now)
+}
+
+// crdbSayPlace says in the preview that a new column goes to the end, where the draft has it before another one.
+func crdbSayPlace(plan []db.Statement, n *db.TableDef) {
+	for i, c := range n.Columns {
+		if n.Exact || c.OrigName != "" || !slices.ContainsFunc(n.Columns[i:], func(x db.Column) bool { return x.OrigName != "" }) {
+			continue
+		}
+		for j := range plan {
+			if st := &plan[j]; strings.HasSuffix(st.Text, " ADD COLUMN "+newColumnSQL(c)) {
+				text := st.Text + db.Remark("at the end of the table: CockroachDB cannot place a new column")
+				if st.Display != "" {
+					st.Display = text + strings.TrimPrefix(st.Display, st.Text)
+				}
+				st.Text = text
+			}
+		}
+	}
+}
+
+func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint, settings ...db.Statement) ([]db.Statement, error) {
 	var body []db.Statement
 	var err error
 	if crdbNeedsRebuild(o, n) {
@@ -510,14 +541,16 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 	} else {
 		body, err = crdbAlter(o, n, cons, pk)
 		crdbOwnIndexes(body, o)
+		crdbSayPlace(body, n)
 	}
-	if err != nil || len(body) == 0 {
+	if err != nil || len(body)+len(settings) == 0 {
 		return body, err
 	}
 	var after []db.Statement // triggers: they run after the transaction and its locks
 	for len(body) > 0 && strings.HasSuffix(body[len(body)-1].Display, crdbAfterCommit) {
 		after, body = append([]db.Statement{body[len(body)-1]}, after...), body[:len(body)-1]
 	}
+	body = append(body, settings...)
 	pre, post := []db.Statement{crdbLock(o.Schema, o.Name, false)}, []db.Statement{crdbLock(n.Schema, n.Name, true)}
 	touched := crdbTouched(body, qname(o.Schema, o.Name)) // tables whose foreign keys the rebuild re-creates
 	for _, t := range crdbReferenced(append(slices.Clone(body), after...)) {
@@ -717,7 +750,7 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		return nil, notFound("definition of "+t.Name, err)
 	}
 	if lost := crdbNotCarried(create[0]); len(lost) > 0 {
-		return nil, fmt.Errorf("a new column type needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
+		return nil, fmt.Errorf("a new column type or order needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
 	}
 	if err := q(`SELECT k.conname::text, k.contype::text, pg_get_constraintdef(k.oid), obj_description(k.oid, 'pg_constraint'), ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey))::text[]
 		FROM pg_constraint k WHERE k.conrelid = $1::regclass AND k.contype IN ('p', 'c', 'u', 'f') ORDER BY 1`, func(r pgx.Rows) error {
@@ -990,7 +1023,11 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 			parts = append(parts, "  CONSTRAINT "+ident(ck[0])+" "+ck[1])
 		}
 	}
-	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)")
+	why := ""
+	if crdbMoved(o, n) {
+		why = db.Remark("the table is rebuilt and all its rows are copied: CockroachDB cannot move a column")
+	}
+	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)" + why)
 	if len(into) > 0 {
 		add("INSERT INTO " + tmp + " (" + strings.Join(into, ", ") + ") OVERRIDING SYSTEM VALUE SELECT " + strings.Join(from, ", ") + " FROM " + old)
 	}
@@ -1192,39 +1229,6 @@ func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string)
 	}
 	// TRUNCATE is a schema change: inside the batch's transaction it needs the table unlocked (see crdbApply)
 	return append(append([]db.Statement{crdbLock(ref.Schema, ref.Name, false)}, out...), crdbLock(ref.Schema, ref.Name, true)), nil
-}
-
-// crdbClone is LIKE ... INCLUDING ALL plus, for every column fed by a sequence, a sequence of the clone's own
-// (LIKE keeps the source's nextval default) moved past the copied rows. The DO block PostgreSQL uses for this
-// loops over a query, which CockroachDB's PL/pgSQL does not run.
-func (s *session) crdbClone(ref db.ObjRef, qn, newName string, withData bool) ([]db.Statement, error) {
-	nq := qname(ref.Schema, newName)
-	// created unlocked, so the defaults can be changed in the same transaction; locked after, like any new table
-	out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL) WITH (schema_locked = false)")}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	seqs, err := s.crdbSeqCols(ctx, qname(ref.Schema, ref.Name))
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range seqs {
-		sq := qname(ref.Schema, newName+"_"+c[0]+"_seq")
-		out = append(out, stmt("CREATE SEQUENCE "+sq),
-			stmt("ALTER TABLE "+nq+" ALTER COLUMN "+ident(c[0])+" SET DEFAULT nextval("+lit(sq)+")"),
-			stmt("ALTER SEQUENCE "+sq+" OWNED BY "+nq+"."+ident(c[0])))
-	}
-	if withData {
-		ins, err := s.copyRows(ref, qn, nq)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, stmt(ins))
-		for _, c := range seqs {
-			sq := qname(ref.Schema, newName+"_"+c[0]+"_seq")
-			out = append(out, stmt(fmt.Sprintf("SELECT setval(%s, coalesce(max(%s), 1), max(%s) IS NOT NULL) FROM %s", lit(sq), ident(c[0]), ident(c[0]), nq)))
-		}
-	}
-	return append(out, crdbLock(ref.Schema, newName, true)), nil
 }
 
 // crdbCreateDatabase: CockroachDB stores everything as UTF-8 and takes no TEMPLATE; ENCODING and the collation

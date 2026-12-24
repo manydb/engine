@@ -24,6 +24,7 @@ type resultView struct {
 	title   string
 	grid    *Grid
 	msg     string
+	hint    string // the line of msg about its parameters (paramsHint), shown also when msg does not fit
 	isErr   bool
 	hasRows bool
 	took    time.Duration
@@ -332,7 +333,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 	names := t.named()
 	for _, sc := range names.quals {
 		if _, ok := t.schemaObjs[sc]; ok || t.loading["schema:"+sc] || strings.EqualFold(sc, t.ws.sb.schema) || len(cmds) >= 3 ||
-			!slices.ContainsFunc(t.ws.sb.schemas, func(s string) bool { return strings.EqualFold(s, sc) }) {
+			!slices.ContainsFunc(t.ws.sb.openable(), func(s string) bool { return strings.EqualFold(s, sc) }) {
 			continue
 		}
 		t.loading["schema:"+sc] = true
@@ -848,6 +849,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		return t.regrown(m)
 	}
 	rv := t.toResult(m)
+	if rv.hint = t.paramsHint(m); rv.hint != "" {
+		rv.msg += "\n" + rv.hint
+	}
 	if left != "" {
 		rv.msg += "\n" + left
 	}
@@ -872,6 +876,12 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		old.closeCursor()
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
 			rv.page = old.page
+		}
+		if old.grid != nil && rv.grid != nil {
+			if spots := old.grid.landing(); spots != nil && len(old.grid.Cols) == len(rv.grid.Cols) {
+				rv.grid.W, rv.grid.H, rv.grid.col = old.grid.W, old.grid.H, old.grid.col
+				rv.grid.goToSpot(spots)
+			}
 		}
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
@@ -1683,7 +1693,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if !t.focusResults {
 			key = boundKey(t.ws.a.d.Keys, keymap.Global, "focus_down") + " ↵"
 		}
-		out[H] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
+		at := H
+		if hint := wordWrap(rv.hint, W-6); rv.hint != "" && len(hint)+3 < H { // the servers with the longest messages would hide it
+			at -= len(hint)
+			for i, l := range hint {
+				out[at+1+i] = "    " + th.Dim.Render(l)
+			}
+		}
+		out[at] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
 	}
 	for len(out) < H+1 {
 		out = append(out, strings.Repeat(" ", W))

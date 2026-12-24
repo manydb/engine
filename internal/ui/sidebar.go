@@ -53,9 +53,10 @@ type sidebar struct {
 	w           *Workspace
 	tab         int // 0 items, 1 queries, 2 history
 	objs        []db.Object
-	total       int64  // how many objects there are when objs does not hold them all (-1: not known), else 0
-	find        finder // searches the server for the filter's text when objs is cut
-	schemas     []string
+	total       int64    // how many objects there are when objs does not hold them all (-1: not known), else 0
+	find        finder   // searches the server for the filter's text when objs is cut
+	schemas     []string // the user's
+	system      []string // the server's own, with [sidebar] load_system_schemas
 	dbs         []string
 	loading     bool
 	open        map[string]bool // expanded Redis key folders
@@ -160,7 +161,7 @@ func (s *sidebar) rowsFrom() rowsFrom {
 // reset empties the list for the database the session is on now: what it shows, and what it is searched for, belong to the
 // one before. The schema is the session's, so that a bare name in the editor means the table that is listed.
 func (s *sidebar) reset() {
-	s.objs, s.total, s.schemas, s.schema, s.sel, s.top = nil, 0, nil, s.w.sess.CurrentSchema(), 0, 0
+	s.objs, s.total, s.schemas, s.system, s.schema, s.sel, s.top = nil, 0, nil, nil, s.w.sess.CurrentSchema(), 0, 0
 	s.q.Set("")
 	s.searching = false
 }
@@ -174,6 +175,7 @@ type sidebarLoadedMsg struct {
 	objs    []db.Object
 	total   int64
 	schemas []string
+	system  []string
 	err     error
 }
 
@@ -204,15 +206,21 @@ func (s *sidebar) load() tea.Cmd {
 		var wg sync.WaitGroup
 		if hasSchemas {
 			wg.Add(1)
-			go func() { defer wg.Done(); m.schemas, schemaErr = sess.Schemas(ctx) }()
+			go func() {
+				defer wg.Done()
+				if m.schemas, schemaErr = sess.Schemas(ctx); schemaErr == nil && sysOK {
+					m.system, schemaErr = db.SystemSchemas(ctx, sess)
+				}
+			}()
 		}
 		if !lazy && hasSchemas { // lazy_load = false: every schema's objects up front
 			wg.Wait()
 			if schemaErr == nil {
-				for _, sc := range m.schemas {
-					if !sysOK && sc != schema && isSystemSchema(sc) {
-						continue
-					}
+				list := m.schemas
+				if slices.Contains(m.system, schema) { // of the server's own only the one that is open: they hold thousands of functions
+					list = append(slices.Clone(list), schema)
+				}
+				for _, sc := range list {
 					os, err := sess.Objects(ctx, sc)
 					if err != nil {
 						m.err = err
@@ -257,13 +265,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		}
 		s.colsPending = nil
 		at, onRow := s.current()
-		s.err, s.objs, s.total, s.schemas = "", m.objs, m.total, nil
+		s.err, s.objs, s.total, s.schemas, s.system = "", m.objs, m.total, m.schemas, m.system
 		s.loads++
-		for _, sc := range m.schemas {
-			if s.keepSchema(sc) {
-				s.schemas = append(s.schemas, sc)
-			}
-		}
 		sortObjects(s.objs)
 		s.step(0) // rows keeps the cursor on its item, this puts the first load on one
 		if was := s.renamed; onRow && was[0] != (db.ObjRef{}) && at.obj.ObjRef == was[0] {
@@ -336,14 +339,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-// keepSchema hides the server's own schemas unless [sidebar] load_system_schemas is set.
-func (s *sidebar) keepSchema(name string) bool {
-	return s.w.a.d.Cfg.Sidebar.LoadSystemSchemas || name == s.schema || !isSystemSchema(name)
-}
-
-func isSystemSchema(name string) bool {
-	return name == "information_schema" || name == "crdb_internal" || strings.HasPrefix(name, "pg_")
-}
+// openable is every schema that can be opened from here: the server's own come last.
+func (s *sidebar) openable() []string { return slices.Concat(s.schemas, s.system) }
 
 func kindOrder(k db.Kind) int {
 	switch k {
@@ -969,8 +966,11 @@ func (s *sidebar) pickSchema() tea.Cmd {
 		return nil
 	}
 	var items []pickItem
-	for _, sc := range s.schemas {
+	for _, sc := range s.openable() {
 		d := ""
+		if slices.Contains(s.system, sc) {
+			d = "system"
+		}
 		if sc == s.schema {
 			d = "current"
 		}
@@ -1106,6 +1106,9 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	} else {
 		return nil
 	}
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
+	}
 	if slices.Contains(s.w.caps.NoDropKinds, ref.Kind) { // the menu does not offer it, a key still comes here
 		return s.w.cannot(string(op) + " a " + string(ref.Kind))
 	}
@@ -1145,6 +1148,9 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 	if s.w.caps.NoDesign {
 		return s.w.cannot("clone tables")
 	}
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
+	}
 	withData := "true"
 	if s.w.caps.Dialect == "cql" { // Cassandra cannot copy rows: default to structure only
 		withData = "false"
@@ -1167,6 +1173,9 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 	if s.w.caps.NoDesign {
 		return s.w.cannot("rename tables")
+	}
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
 	}
 	s.w.a.push(newForm("Rename "+ref.Name, []formField{{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name}},
 		func(v map[string]string) tea.Cmd {

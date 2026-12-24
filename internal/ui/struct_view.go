@@ -267,15 +267,18 @@ func (t *tableTab) hasCol(name string) bool {
 	return slices.ContainsFunc(t.loaded.cols, func(c db.Column) bool { return c.Name == name })
 }
 
-// noEdits: the rows of views cannot be edited, nor those of some engines, and nothing can on a read_only connection.
+// noEdits: the rows of views cannot be edited, nor those of some engines or of the server's own tables, and nothing can on a read_only connection.
 func (t *tableTab) noEdits() bool {
-	return t.ref.Kind != db.KindTable || t.ws.caps.NoEdit || t.ws.conn.ReadOnly
+	return t.ref.Kind != db.KindTable || t.ws.caps.NoEdit || t.ws.conn.ReadOnly || t.system()
 }
 
 // noDesign is noEdits for the structure.
 func (t *tableTab) noDesign() bool {
-	return t.ref.Kind != db.KindTable || t.ws.caps.NoDesign || t.ws.conn.ReadOnly
+	return t.ref.Kind != db.KindTable || t.ws.caps.NoDesign || t.ws.conn.ReadOnly || t.system()
 }
+
+// system: the table is the server's own.
+func (t *tableTab) system() bool { return db.SystemTables(t.ws.caps.Dialect, t.ref.Schema) }
 
 func (t *tableTab) structPending() bool {
 	return (t.structGrid != nil && t.structGrid.HasPending()) || (t.idxGrid != nil && t.idxGrid.HasPending()) || t.structReordered()
@@ -698,12 +701,15 @@ func (t *tableTab) structInput(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// newColumnLast: the server adds a column at the end, and at most a rebuild of the table could put it elsewhere.
+func (t *tableTab) newColumnLast() bool { return !t.ws.caps.ReorderColumns || t.ws.caps.MoveRebuilds }
+
 func (t *tableTab) structAdd(g *Grid) tea.Cmd {
 	if g == nil || !g.Editable {
 		return t.ws.a.say("%s cannot be edited", t.ref.Name)
 	}
-	if t.view == viewStructure && !t.creating && !t.ws.caps.ReorderColumns {
-		g.addRowAt(len(g.Rows)) // the server puts it there, wherever the cursor is
+	if t.view == viewStructure && !t.creating && t.newColumnLast() {
+		g.addRowAt(len(g.Rows))
 	} else {
 		g.AddRow()
 	}
@@ -1022,6 +1028,9 @@ func (ws *Workspace) newTableDialog() tea.Cmd {
 	}
 	if ws.conn.ReadOnly {
 		return ws.a.fail(errors.New(db.ReadOnlyRefusal))
+	}
+	if no, ok := ws.systemTable(db.ObjRef{Schema: ws.sb.schema}); ok {
+		return no
 	}
 	ws.a.push(newForm("New table", []formField{{Key: "name", Label: "Table name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])

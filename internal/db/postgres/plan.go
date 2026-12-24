@@ -136,19 +136,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if word != "TABLE" || newName == "" {
 			return nil, errors.New("clone: needs a table and new_name")
 		}
-		if s.crdb {
-			return s.crdbClone(ref, qn, newName, opt(opts, "with_data"))
-		}
-		nq := qname(ref.Schema, newName)
-		out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL)")}
-		if opt(opts, "with_data") {
-			ins, err := s.copyRows(ref, qn, nq)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, stmt(ins), stmt(resyncSequences(ref.Schema, newName, nq)))
-		}
-		return out, nil
+		return s.cloneTable(ref, qn, newName, opt(opts, "with_data"))
 	case db.OpRenameObject:
 		if newName == "" {
 			return nil, errors.New("rename: new_name is required")
@@ -184,26 +172,6 @@ func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 		}
 	}
 	return "INSERT INTO " + nq + into + " OVERRIDING SYSTEM VALUE SELECT " + from + " FROM " + qn, nil
-}
-
-// resyncSequences gives a clone its own sequence for every serial column (LIKE copies the source's
-// nextval default) and moves each identity/serial sequence past the copied rows.
-func resyncSequences(schema, name, nq string) string {
-	return `DO $$ DECLARE r record; sq text; BEGIN
-FOR r IN SELECT a.attname AS n, a.attidentity AS i, pg_get_expr(d.adbin, d.adrelid) AS e
-  FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-  WHERE a.attrelid = ` + lit(nq) + `::regclass AND a.attnum > 0 AND NOT a.attisdropped LOOP
-  sq := NULL;
-  IF r.i <> '' THEN sq := pg_get_serial_sequence(` + lit(nq) + `, r.n);
-  ELSIF r.e LIKE 'nextval(%' THEN
-    sq := format('%I.%I', ` + lit(schema) + `, ` + lit(name) + ` || '_' || r.n || '_seq');
-    EXECUTE format('CREATE SEQUENCE %s OWNED BY %s.%I', sq, ` + lit(nq) + `::regclass, r.n);
-    EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT nextval(%L)', ` + lit(nq) + `::regclass, r.n, sq);
-  END IF;
-  IF sq IS NOT NULL THEN
-    EXECUTE format('SELECT setval(%L, coalesce(max(%I), 1), max(%I) IS NOT NULL) FROM %s', sq, r.n, r.n, ` + lit(nq) + `::regclass);
-  END IF;
-END LOOP; END $$`
 }
 
 func lit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
@@ -450,7 +418,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
-	n.Columns = crdbVisible(s.fromOther(n.Columns), s.crdb)
+	n.Columns, n.Settings = crdbVisible(s.fromOther(n.Columns), s.crdb), s.ownSettings(n.Settings)
 	if s.crdb {
 		n.Indexes = slices.Clone(n.Indexes)
 		for i, ix := range n.Indexes {
@@ -467,7 +435,16 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 				n.Columns[i].Props = db.ColumnProps{Collation: c.Props.Collation}
 			}
 		}
-		return planCreate(&n)
+		_, after, err := planSettings(nil, &n, s.crdb)
+		if err != nil {
+			return nil, err
+		}
+		n.Columns = withOptions(&n, true)
+		out, err := planCreate(&n)
+		if err != nil {
+			return nil, err
+		}
+		return append(out, after...), nil
 	}
 	o := *old
 	o.Columns = crdbVisible(o.Columns, s.crdb)
@@ -477,6 +454,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err := partitionStays(&o, &n); err != nil {
 		return nil, err
 	}
+	before, after, err := planSettings(&o, &n, s.crdb)
+	if err != nil {
+		return nil, err
+	}
+	n.Columns = withOptions(&n, false)
 	if s.crdb && n.Exact {
 		for _, c := range n.Columns {
 			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && o.Columns[i].Props.Collation != c.Props.Collation {
@@ -507,13 +489,16 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 			}
 		}
-		return s.crdbPlanAlter(&o, &n, cons, pk)
+		return s.crdbPlanAlter(&o, &n, cons, pk, after...)
 	}
 	out, err := planAlter(&o, &n, cons, pk)
-	if err != nil || o.Offline {
-		return out, err
+	if err == nil && !o.Offline {
+		out, err = s.sayLost(&o, out)
 	}
-	return s.sayLost(&o, out)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(before, out, after), nil
 }
 
 // sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column
@@ -798,10 +783,11 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if t.Partition.By != "" {
 		by = " PARTITION BY " + t.Partition.By
 	}
+	word, with := createdWith(t)
 	if p := t.Partition; p.Foreign {
 		return nil, errors.New("it is on a foreign server: create it by hand")
 	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
-		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
+		return []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by + with)}, nil
 	}
 	if err := serialOnly(t.Columns); err != nil {
 		return nil, err
@@ -841,7 +827,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if ps := t.Partition.Inherits; len(ps) > 0 {
 		by = " INHERITS (" + strings.Join(parentNames(ps), ", ") + ")" + by
 	}
-	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
+	out := []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by + with)}
 	for _, c := range t.Columns {
 		if !slices.Contains(t.Partition.Inherited, c.Name) {
 			out = append(out, propsSQL(qname(t.Schema, t.Name), newProps(c), c.Props, c.Name)...)

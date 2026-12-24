@@ -41,6 +41,9 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 			return t.ws.a.say("nothing to look at: this result has no rows")
 		}
 		if v, ok := rv.grid.CursorValue(); ok {
+			if _, text := v.(string); text { // as in quickLook of a table
+				v = rv.grid.shown(rv.grid.cur(), rv.grid.col)
+			}
 			t.ws.a.push(t.ws.a.newQuickLookValue(rv.grid.Cols[rv.grid.col].Name, v, nil))
 		}
 	case "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column":
@@ -256,7 +259,7 @@ func (t *queryTab) summaryStep(m queryDoneMsg, left string) tea.Cmd {
 	case m.err != nil:
 		s.fail++
 		if s.firstErr == "" {
-			s.firstErr = fmt.Sprintf("statement %d: %v", s.done, m.err)
+			s.firstErr = strings.TrimSpace(fmt.Sprintf("statement %d: %v\n%s", s.done, m.err, t.paramsHint(m)))
 		}
 	case m.res != nil:
 		s.rows += int64(len(m.res.Rows))

@@ -235,7 +235,7 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 	var out []want
 	add := func(kind, text string, clauses ...string) { out = append(out, want{Mark{kind, text}, clauses}) }
 	if d.down {
-		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not make (triggers, policies, grants)", t.Name), "CREATE TABLE")
+		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not make (triggers, grants)", t.Name), "CREATE TABLE")
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && d.taken(t, ix.Name) {

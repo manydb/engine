@@ -157,7 +157,6 @@ func TestRestIsNamedPostgres(t *testing.T) {
 	t.Log(all)
 	for _, want := range []string{"needs_r: it needs the value 'x' of the enum type r", "RENAME VALUE 'b' TO 'x'", `needs_seq: it needs the sequence free_seq, which is not here: create it first: CREATE SEQUENCE diff_from.free_seq`, "needs_dom: it needs the type dom", "needs_h: it needs the function h",
 		"enum type ord: the order", "enum type less: only here it has 'b'", "enum type used: it is only here, and not dropped because it is used by function", "views: different: w", "triggers: only in the other schema: trg on t", "rules: only in the other schema: ru on t",
-		"extended statistics: only in the other schema: st on t", "table settings: t (nothing here, row security in the other schema), un (nothing here, UNLOGGED in the other schema)", "sequence settings: num.id (nothing here, INCREMENT BY 7 in the other schema)",
 		"functions and procedures: only in the other schema: h(); only here: g(used)", "sequences: only in the other schema: free_seq", "types and domains: only in the other schema: dom"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not named: %s", want)
@@ -211,7 +210,7 @@ func TestChecksMySQL(t *testing.T) {
 			}
 			runScript(t, b, "CREATE TRIGGER trg BEFORE INSERT ON unnamed FOR EACH ROW SET NEW.a = 1; ALTER TABLE unnamed COMMENT 'hi'; CREATE FUNCTION ff(x int) RETURNS int DETERMINISTIC RETURN x + 1")
 			_, left := compared(t, a, schemaOf(t, a, name(a)), schemaOf(t, b, name(b)))
-			if s := strings.Join(left, "\n"); !strings.Contains(s, "triggers: only in the other schema: trg on unnamed") || !strings.Contains(s, "table settings: unnamed (nothing here, COMMENT 'hi' in the other schema)") || !strings.Contains(s, "routines: only in the other schema: ff") || len(left) != 3 {
+			if s := strings.Join(left, "\n"); !strings.Contains(s, "triggers: only in the other schema: trg on unnamed") || !strings.Contains(s, "routines: only in the other schema: ff") || len(left) != 2 {
 				t.Error(s)
 			}
 		})

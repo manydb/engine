@@ -599,9 +599,12 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if t.carry {
 			keep = t.grid.pendingRows()
 		}
+		spots := t.grid.landing()
 		t.fill(m.res)
 		t.carry, t.behind = false, false
-		if why := droppedEdits(t.grid.putBack(keep)); why != "" {
+		lost, gone := t.grid.putBack(keep)
+		t.grid.goToSpot(spots)
+		if why := droppedEdits(lost, gone); why != "" {
 			return t.ws.a.say("%s", why)
 		}
 		if said != nil {
@@ -1088,6 +1091,9 @@ func (t *tableTab) readOnly() error {
 	if t.ws.conn.ReadOnly {
 		return errors.New(db.ReadOnlyRefusal)
 	}
+	if t.system() {
+		return errors.New(db.SystemNote(t.ref.Schema))
+	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
 		case len(key) > 0:
@@ -1148,6 +1154,9 @@ func (t *tableTab) quickLook() tea.Cmd {
 	v, ok := t.grid.CursorValue()
 	if !ok {
 		return nil
+	}
+	if _, text := v.(string); text { // the hex digits of a geometry; bytes keep their other views
+		v = t.grid.shown(t.grid.cur(), t.grid.col)
 	}
 	var save func([]byte) tea.Cmd
 	if t.grid.Editable {
@@ -1532,8 +1541,8 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			if err != nil || t.closed {
 				return others
 			}
-			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
-			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
+			t.committing = true // until the reload lands (the apply itself is covered by w.applying)
+			t.grid.AllSaved()   // the server has them now; a second commit must not resend the INSERTs
 			return tea.Batch(t.load(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}
@@ -1656,7 +1665,7 @@ func rowDetail(g *Grid) []string {
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(g.shown(r, i))), "")
 	}
 	return out
 }

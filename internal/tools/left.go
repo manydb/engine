@@ -47,9 +47,15 @@ func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string
 			is := func(t db.TableDef) bool { return tableKey(t) == key }
 			if part := (db.LeftOut)(nil); errors.As(why, &part) {
 				i, k := slices.IndexFunc(from, is), slices.IndexFunc(to, is)
-				if i >= 0 && k >= 0 && !slices.ContainsFunc(part, func(p db.LeftPart) bool { return from[i].Keep[p.Part] }) {
+				var was map[string]bool
+				if k >= 0 {
+					was = to[k].Keep
+				} else if i >= 0 { // a table that only the down script makes
+					was = from[i].Keep
+				}
+				if (i >= 0 || k >= 0) && !slices.ContainsFunc(part, func(p db.LeftPart) bool { return was[p.Part] }) {
 					said := strings.TrimSuffix(why.Error(), part.Error()) // which script
-					keep := maps.Clone(from[i].Keep)
+					keep := maps.Clone(was)
 					if keep == nil {
 						keep = map[string]bool{}
 					}
@@ -57,7 +63,12 @@ func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string
 						keep[p.Part] = true
 						out = append(out, name+": "+said+p.Why)
 					}
-					from[i].Keep, to[k].Keep = keep, keep
+					if i >= 0 {
+						from[i].Keep = keep
+					}
+					if k >= 0 {
+						to[k].Keep = keep
+					}
 					continue
 				}
 			}
