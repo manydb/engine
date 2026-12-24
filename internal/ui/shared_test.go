@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/board"
 	"manydb/internal/config"
@@ -95,7 +94,6 @@ func TestPublishAndPushFromTheTerminal(t *testing.T) {
 	}
 	h.press("esc")
 
-	h.wait = 3 * time.Second // git takes a while on a busy machine
 	h.run("shared_folders")
 	h.want("2 published files to push")
 	h.press("u")
