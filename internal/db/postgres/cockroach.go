@@ -648,7 +648,7 @@ type crdbDeps struct {
 	conNotes  map[string]string // constraint name -> comment
 	pkName    string
 	attrs     []string            // what puts back the grants and, last, the owner
-	ownedSeqs map[string][]string // column -> the sequences it owns (serial), quoted
+	ownedSeqs map[string][]string // column -> sequences it owns (serial)
 	identity  map[string]crdbIdentity
 	types     map[string]string // column -> its type as SHOW CREATE TABLE has it: format_type leaves out the shape of a geometry and calls INT4 integer, which here is INT8
 	taken     []string          // names of relations in the schema that look like those a rebuild makes
@@ -915,8 +915,7 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 	if err := q(`SELECT coalesce(obj_description($1::regclass, 'pg_class'), '')`, func(r pgx.Rows) error { return r.Scan(&d.comment) }); err != nil {
 		return nil, err
 	}
-	if err := q(`SELECT a.attname::text, col_description(a.attrelid, a.attnum::int)
-		FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`, func(r pgx.Rows) error {
+	if err := q(`SELECT a.attname::text, col_description(a.attrelid, a.attnum::int) FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`, func(r pgx.Rows) error {
 		var name string
 		var note *string
 		if err := r.Scan(&name, &note); err != nil {
@@ -929,16 +928,16 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 	}); err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", t.Name, err)
 	}
-	seqs, err := s.ownedSeqs(ctx, rel)
+	seqs, err := s.ownedSeqs(ctx, rel) // a shared one stays nobody's: dropping the old table would take it along
 	if err != nil {
 		return nil, err
 	}
-	numbers := map[string]string{} // identity column -> its sequence
-	for _, sq := range seqs {
-		if sq.identity != "" {
-			numbers[sq.col] = sq.name
+	idSeq := map[string]string{}
+	for _, q := range seqs {
+		if q.identity != "" {
+			idSeq[q.col] = q.name
 		} else {
-			d.ownedSeqs[sq.col] = append(d.ownedSeqs[sq.col], sq.name)
+			d.ownedSeqs[q.col] = append(d.ownedSeqs[q.col], q.name)
 		}
 	}
 	lines := crdbColumnLines(create[0])
@@ -946,10 +945,10 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		if m := crdbTypeRe.FindStringSubmatch(lines[c.Name]); m != nil {
 			d.types[c.Name] = m[1]
 		}
-		if identityOf(&c) == "" || numbers[c.Name] == "" {
+		if identityOf(&c) == "" || idSeq[c.Name] == "" {
 			continue
 		}
-		_, name := db.ParseObject("postgres", numbers[c.Name])
+		_, name := db.ParseObject("postgres", idSeq[c.Name])
 		id := crdbIdentity{name: name}
 		if m := crdbIdentityRe.FindStringSubmatch(lines[c.Name]); m != nil {
 			id.options = m[1]
@@ -1258,46 +1257,87 @@ func crdbIndex(ix db.Index) db.Index {
 	return ix
 }
 
-// crdbSeqCols lists the columns of a table whose default draws from a sequence, with that sequence (identity
-// columns included). CockroachDB's pg_get_serial_sequence also answers for a sequence the column does not own,
-// such as the source's after CREATE TABLE ... LIKE.
-func (s *session) crdbSeqCols(ctx context.Context, qn string) ([][2]string, error) {
-	var out [][2]string
-	err := s.query(ctx, `SELECT a.attname::text, pg_get_serial_sequence($2::text, a.attname)
-		FROM pg_attribute a WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped
-		AND pg_get_serial_sequence($2::text, a.attname) IS NOT NULL ORDER BY a.attnum`, []any{qn, qn}, func(r pgx.Rows) error {
-		var c [2]string
-		err := r.Scan(&c[0], &c[1])
-		out = append(out, c)
+// crdbShared says which sequences the defaults of a table call although no column of it owns them, and which other tables draw from
+// each: a truncate leaves those alone.
+func (s *session) crdbShared(ctx context.Context, rel string, own []ownedSeq) ([]string, error) {
+	type call struct{ table, expr string }
+	var here, there []call
+	if err := s.query(ctx, `SELECT d.adrelid::regclass::text, pg_get_expr(d.adbin, d.adrelid), d.adrelid = $1::regclass FROM pg_attrdef d
+		WHERE pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' ORDER BY 1, d.adnum`, []any{rel}, func(r pgx.Rows) error {
+		var c call
+		var mine bool
+		err := r.Scan(&c.table, &c.expr, &mine)
+		if mine {
+			here = append(here, c)
+		} else {
+			there = append(there, c)
+		}
 		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("sequences of %s: %w", qn, err)
+	}); err != nil {
+		return nil, fmt.Errorf("sequences that %s shares: %w", rel, err)
+	}
+	var out, seen []string
+	for _, c := range here {
+		for _, m := range nextvalCall.FindAllStringSubmatch(c.expr, -1) {
+			name, err := s.calledSeq(ctx, m)
+			if err != nil {
+				return nil, err
+			}
+			if name == "" || slices.Contains(seen, name) || slices.ContainsFunc(own, func(q ownedSeq) bool { return q.name == name }) {
+				continue
+			}
+			seen = append(seen, name)
+			var with []string
+			for _, o := range there {
+				if strings.Contains(o.expr, m[0]) && !slices.Contains(with, o.table) {
+					with = append(with, o.table)
+				}
+			}
+			switch n := len(with); {
+			case n == 0:
+				out = append(out, "sequence "+name+" belongs to no column of this table: not restarted")
+			case n == 1:
+				out = append(out, "sequence "+name+" is shared with table "+with[0]+": not restarted")
+			case n > 3:
+				with = append(with[:3], fmt.Sprintf("%d more", n-3))
+				fallthrough
+			default:
+				out = append(out, "sequence "+name+" is shared with tables "+strings.Join(with, ", ")+": not restarted")
+			}
+		}
 	}
 	return out, nil
 }
 
-// crdbTruncate: CockroachDB's TRUNCATE has no RESTART IDENTITY, so each sequence behind a column is restarted
-// in the same batch.
+// crdbTruncate: CockroachDB's TRUNCATE has no RESTART IDENTITY, so the sequences that belong to the table, and only those as on
+// PostgreSQL, are restarted in the same transaction.
 func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string) ([]db.Statement, error) {
 	t := "TRUNCATE TABLE " + qn
 	if opt(opts, "cascade") {
 		t += " CASCADE"
 	}
-	out := []db.Statement{stmt(t)}
 	if !opt(opts, "restart_identity") {
-		return out, nil
+		return []db.Statement{stmt(t)}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	seqs, err := s.crdbSeqCols(ctx, qname(ref.Schema, ref.Name))
+	rel := qname(ref.Schema, ref.Name)
+	own, err := s.ownedSeqs(ctx, rel)
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range seqs {
-		out = append(out, stmt("ALTER SEQUENCE "+c[1]+" RESTART"))
+	shared, err := s.crdbShared(ctx, rel, own)
+	if err != nil {
+		return nil, err
 	}
-	if len(out) == 1 {
+	if len(shared) > 0 {
+		t += db.Remark(strings.Join(shared, "; "))
+	}
+	out := []db.Statement{stmt(t)}
+	for _, q := range own {
+		out = append(out, stmt("ALTER SEQUENCE "+q.name+" RESTART"))
+	}
+	if len(own) == 0 {
 		return out, nil
 	}
 	// TRUNCATE is a schema change: inside the batch's transaction it needs the table unlocked (see crdbApply)

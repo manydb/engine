@@ -39,7 +39,7 @@ func TestIntegrationDDLNamesSchemas(t *testing.T) {
 		{db.KindType, "mood", `CREATE TYPE mood AS ENUM ('good', 'bad')`},
 		{db.KindFunction, "twice", `CREATE FUNCTION twice(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a * 2'`},
 		{db.KindFunction, "stamp", `CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'`},
-		{db.KindSequence, "codes", `CREATE SEQUENCE codes`},
+		{db.KindSequence, "codes", `CREATE SEQUENCE codes START 5`}, // of nobody: not in the DDL of the table
 		{db.KindTable, "customers", `CREATE TABLE customers (id int PRIMARY KEY DEFAULT nextval('codes'), m mood DEFAULT 'good'::mood, CONSTRAINT ck CHECK (twice(id) > 0))`},
 		{db.KindTable, "orders", `CREATE TABLE orders (id int PRIMARY KEY, customer_id int REFERENCES customers(id), m mood, INDEX om (m) WHERE m = 'good'::mood)`},
 		{db.KindView, "totals", `CREATE VIEW totals("who is", n) AS SELECT customer_id, count(*) FROM orders WHERE m = 'good'::mood GROUP BY 1`},

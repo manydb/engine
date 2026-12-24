@@ -118,11 +118,11 @@ func (s *session) cloneSequences(ctx context.Context, ref db.ObjRef, newName str
 	for _, c := range defs {
 		expr := c.expr
 		for _, m := range nextvalCall.FindAllStringSubmatch(c.expr, -1) {
-			name, err := s.strings(ctx, `SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)`, strings.ReplaceAll(m[1]+m[2], "''", "'"))
+			name, err := s.calledSeq(ctx, m)
 			if err != nil {
-				return nil, nil, fmt.Errorf("default of %s: %w", c.col, err)
+				return nil, nil, err
 			}
-			i := slices.IndexFunc(seqs, func(q ownedSeq) bool { return len(name) == 1 && q.name == name[0] && q.identity == "" })
+			i := slices.IndexFunc(seqs, func(q ownedSeq) bool { return q.name == name && q.identity == "" })
 			if i < 0 {
 				continue
 			}
@@ -160,6 +160,15 @@ func (s *session) cloneSequences(ctx context.Context, ref db.ObjRef, newName str
 		}
 	}
 	return own, set, nil
+}
+
+// calledSeq is the name, as in ownedSeq, of the sequence that m calls, a match of nextvalCall; "" when there is none.
+func (s *session) calledSeq(ctx context.Context, m []string) (string, error) {
+	name, err := s.strings(ctx, `SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)`, strings.ReplaceAll(m[1]+m[2], "''", "'"))
+	if err != nil {
+		return "", fmt.Errorf("sequence of %s: %w", m[0], err)
+	}
+	return strings.Join(name, ""), nil
 }
 
 // pastRows moves the sequence seq, an expression, to the last of its numbers among the rows of a clone. Rows that it can never reach
