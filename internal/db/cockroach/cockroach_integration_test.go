@@ -407,7 +407,7 @@ func TestIntegrationUsers(t *testing.T) {
 	}
 }
 
-// A column reorder and a type change rebuild the table; everything attached to it must survive.
+// A type change rebuilds the table (in the wanted order, as it is made anew anyway); everything attached to it must survive.
 func TestIntegrationRebuildKeepsDependents(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()
