@@ -57,7 +57,7 @@ var seenTables = []struct {
 		"ti time|'03:04:05.1234567'|'03:04:05'", "bi varbinary(20)|0x00ff|0x00fe"}},
 	{"oracle", "MANYDB_TEST_URL_ORACLE", "", []string{
 		"n number(30,10)|12345678901234567890.0000000001|12345678901234567890.0000000002", "f8 binary_double|0.1|0.30000000000000004", "f4 binary_float|0.1|16777216", "v varchar2(20)|'Bob'|'bob'", "nv nvarchar2(20)|N'a'|N'a '", "c char(5)|'ab'|'AB'",
-		"d date|DATE '2024-01-02'|DATE '2024-01-03'", "ts timestamp(9)|TIMESTAMP '2024-01-02 03:04:05.123456789'|TIMESTAMP '2024-01-02 03:04:05.123456788'", "tz timestamp with time zone|TIMESTAMP '2024-01-02 03:04:05.123456 +05:30'|TIMESTAMP '2024-01-02 03:04:05.123457 +05:30'", "r raw(20)|HEXTORAW('00ff')|HEXTORAW('00fe')", "cl clob|'a'|'A'"}},
+		"d date|DATE '2024-01-02'|DATE '2024-01-03'", "ts timestamp(9)|TIMESTAMP '2024-01-02 03:04:05.123456789'|TIMESTAMP '2024-01-02 03:04:05.123456788'", "tz timestamp with time zone|TIMESTAMP '2024-01-02 03:04:05.123456 +05:30'|TIMESTAMP '2024-01-02 03:04:05.123457 +05:30'", "r raw(20)|HEXTORAW('00ff')|HEXTORAW('00fe')", "cl clob|'a'|'A'", "v4 varchar2(4000)|RPAD('a', 4000, 'a')|RPAD('a', 3999, 'a')", "c4 clob|CONCAT(TO_CLOB(RPAD('b', 4000, 'b')), 'b')|TO_CLOB(RPAD('b', 4000, 'b'))"}},
 }
 
 var seenMySQL = []string{
@@ -139,6 +139,9 @@ func TestSaveComparesLoadedValues(t *testing.T) {
 				run(s, "INSERT INTO "+n+" (id) VALUES (3)")
 			}
 			ref := db.ObjRef{Schema: s.CurrentSchema(), Name: table, Kind: db.KindTable}
+			if dialect == "oracle" { // made without quotes
+				ref.Name = strings.ToUpper(table)
+			}
 			cols, err := s.Columns(ctx, ref)
 			if err != nil {
 				t.Fatal(err)
