@@ -735,7 +735,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				items = append(items, pickItem{Label: strings.ReplaceAll(ty, `\ `, " "), Value: strings.ReplaceAll(ty, `\ `, " ")})
 			}
 			items = append(items, pickItem{Label: "Other…", Value: setValueExpr{}}) // free text stays possible
-			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scType))
+			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Data type", []formField{{Key: "t", Label: "Type", Kind: fText, Hint: "e.g. varchar(64), numeric(12,4)"}}, func(m map[string]string) tea.Cmd {
 						if ty := strings.TrimSpace(m["t"]); ty != "" {
@@ -767,7 +768,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				}
 			}
 			items = append(items, pickItem{Label: "Advanced…", Value: setValueExpr{}})
-			t.ws.a.push(&pickerDlg{title: "Default value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scDefault))
+			t.ws.a.push(&pickerDlg{title: "Default value", items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Advanced: default expression", []formField{{Key: "expr", Label: "Expression", Kind: fText}}, func(m map[string]string) tea.Cmd {
 						if e := strings.TrimSpace(m["expr"]); e != "" {

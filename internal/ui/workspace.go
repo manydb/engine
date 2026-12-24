@@ -1369,7 +1369,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 		}
 		return w.a.did("safe mode: %s", l.Label())
 	}
-	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, sel: itemAt(items, w.level), onPick: func(it pickItem, _ bool) tea.Cmd {
 		l := it.Value.(safemode.Level)
 		if l == w.level {
 			return nil
