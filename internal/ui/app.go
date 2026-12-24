@@ -319,7 +319,11 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 }
 
 func (a *App) errorDialog(title string, err error) {
-	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(marks(err.Error()), "\n")})
+	lines := strings.Split(marks(err.Error()), "\n")
+	if s := db.AdviceOf(err); s != "" { // what to check first, then the driver's words
+		lines = append([]string{marks(s), ""}, lines...)
+	}
+	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: lines})
 }
 
 func (a *App) ws() *Workspace {

@@ -254,7 +254,7 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	}
 	o, err := s.o.Connect(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	defer o.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -263,6 +263,15 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return map[string]any{"ok": true, "serverInfo": o.Sess.ServerInfo()}, nil
+}
+
+// notOpened is the answer for a connection that did not open; advice is the sentence about what to check, when there is one.
+func notOpened(err error) error {
+	e := &apiErr{Code: http.StatusBadRequest, Msg: err.Error()}
+	if s := db.AdviceOf(err); s != "" {
+		e.Extra = map[string]any{"advice": s}
+	}
+	return e
 }
 
 // askPassword fills in the typed password of a password = "ask" connection, or asks the client for it.
@@ -340,7 +349,7 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	}
 	ss, err := s.newSession(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	if s.o.State != nil { // sort "recent" in both UIs
 		_ = s.o.State.TouchConnected(c.Name)
