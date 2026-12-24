@@ -21,6 +21,9 @@ import (
 var errReadOnly = errors.New("connection is read_only")
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	if s.c.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) {
 		return nil, errReadOnly
 	}

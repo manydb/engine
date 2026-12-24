@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"manydb/internal/commitlog"
 	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 func TestBigSaveIsOneHistoryEntry(t *testing.T) {
@@ -17,7 +19,7 @@ func TestBigSaveIsOneHistoryEntry(t *testing.T) {
 	for i := range stmts {
 		stmts[i].Text = fmt.Sprintf("INSERT INTO t VALUES (%d)", i)
 	}
-	h.pump(w.handle(wsMsg{ws: w.id, tab: -2, gen: w.gen, msg: applyDoneMsg{stmts: stmts, original: "{}"}}))
+	h.pump(w.handle(wsMsg{ws: w.id, tab: -2, gen: w.gen, msg: applyDoneMsg{stmts: stmts, history: commitlog.Entries("postgres", stmts, 0, store.HistoryEntry{Original: "{}"})}}))
 	hist, err := h.a.d.Hist.List("shop", "", 0)
 	if err != nil || len(hist) != 2 || hist[0].Original != "{}" || !strings.HasPrefix(hist[0].SQL, "-- 3000 statements saved together") {
 		t.Errorf("%v, %d entries", err, len(hist))
