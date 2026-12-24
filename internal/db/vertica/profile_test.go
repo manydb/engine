@@ -3,6 +3,7 @@ package vertica
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,5 +63,29 @@ func TestCreateTableNeedsNoCatalog(t *testing.T) {
 	st, err := session{planStub{}}.PlanTable(nil, &db.TableDef{})
 	if err != nil || len(st) != 1 {
 		t.Errorf("CREATE TABLE must reach the wrapped planner: %v %v", st, err)
+	}
+}
+
+// The offered types are the ones in Vertica's documentation, not PostgreSQL's (no server was at hand: read, not run).
+func TestTypes(t *testing.T) {
+	c := db.Capabilities{Dialect: "postgres"}
+	adjust(&c)
+	for _, ty := range []string{"serial", "bigserial", "text", "json", "jsonb", "inet", "cidr", "macaddr", "xml"} {
+		if slices.Contains(c.Types, ty) {
+			t.Errorf("%s is offered", ty)
+		}
+	}
+	for _, ty := range []string{"long varchar", "varbinary(255)", "uuid", "timestamptz"} {
+		if !slices.Contains(c.Types, ty) {
+			t.Errorf("%s is missing", ty)
+		}
+	}
+	if c.Types[0] != "bigint" { // the type of a new table's id
+		t.Errorf("first is %s", c.Types[0])
+	}
+	for _, ty := range c.Types {
+		if err := db.CheckType("postgres", ty); err != nil {
+			t.Error(err)
+		}
 	}
 }

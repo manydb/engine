@@ -17,11 +17,13 @@ import (
 	_ "manydb/internal/db/mysql"
 	_ "manydb/internal/db/oracle"
 	_ "manydb/internal/db/postgres"
+	_ "manydb/internal/db/redshift"
 	_ "manydb/internal/db/sqlite"
+	_ "manydb/internal/db/vertica"
 )
 
 // The structure editor offers a type only when the engine has it, and a new table starts with a key that holds more
-// than a few thousand rows. SQL Server and Oracle are tried when MANYDB_TEST_URL_MSSQL / _ORACLE name a server.
+// than a few thousand rows. SQL Server, Oracle, Redshift and Vertica are tried when MANYDB_TEST_URL_MSSQL / _ORACLE / _REDSHIFT / _VERTICA name a server.
 func TestOfferedTypesExist(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
@@ -30,7 +32,7 @@ func TestOfferedTypesExist(t *testing.T) {
 		"POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "COCKROACH": "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable",
 		"MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb", "MARIADB": "mariadb://manydb:manydb@127.0.0.1:53307/manydb",
 		"CLICKHOUSE": "clickhouse://manydb:manydb@127.0.0.1:59000/manydb", "SQLITE": "sqlite://" + t.TempDir() + "/t.db", "DUCKDB": "duckdb://" + t.TempDir() + "/t.duckdb",
-		"MSSQL": "", "ORACLE": "",
+		"MSSQL": "", "ORACLE": "", "REDSHIFT": "", "VERTICA": "",
 	} {
 		if v := os.Getenv("MANYDB_TEST_URL_" + env); v != "" {
 			url = v

@@ -40,6 +40,14 @@ func Rebase(to []db.TableDef, from string) {
 		if p := &to[i].Partition; p.Parent != "" && p.ParentSchema == to[i].Schema {
 			p.ParentSchema = from
 		}
+		if p := &to[i].Partition; len(p.Inherits) > 0 {
+			p.Inherits = slices.Clone(p.Inherits)
+			for k := range p.Inherits {
+				if p.Inherits[k].Schema == to[i].Schema {
+					p.Inherits[k].Schema = from
+				}
+			}
+		}
 		if to[i].Schema != "" && to[i].Schema != from {
 			to[i].Partition.By, to[i].Partition.Bound = respell(to[i].Partition.By, to[i].Schema, from), respell(to[i].Partition.Bound, to[i].Schema, from)
 			to[i].Columns, to[i].Indexes = respellDef(to[i], from)
@@ -76,8 +84,10 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	}
 	deps := make([][]int, len(sorted))
 	for i, t := range sorted {
-		if j, ok := byKey[parentKey(t)]; ok && t.Partition.Parent != "" {
-			deps[i] = append(deps[i], j)
+		for _, p := range parentKeys(t) {
+			if j, ok := byKey[p]; ok {
+				deps[i] = append(deps[i], j)
+			}
 		}
 		for _, fk := range t.ForeignKeys {
 			schema := fk.RefSchema

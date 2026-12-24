@@ -175,14 +175,6 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 	return d
 }
 
-// asShown is a column as the text that its cells show.
-func (d Dialect) asShown(name, col string) string {
-	if e := d.shown[name]; e != "" && col == d.Quote(name) {
-		return e
-	}
-	return d.CastText(col)
-}
-
 // shownBytes are the bytes that a binary cell shows as s; ok is false for any other text.
 func shownBytes(s string) (b []byte, ok bool) {
 	v, err := EditedValue(s, []byte(nil), "")
@@ -535,8 +527,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			var ors []string
 			for _, c := range cols {
 				col := d.Quote(c)
-				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
-					col = d.asShown(c, col)
+				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" && !oracleWhole[d.oracle[c]] { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
+					col = d.textOf(c)
 				}
 				s, err := cond(c, col)
 				if err != nil {
@@ -555,7 +547,7 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			if d.Name == "clickhouse" && d.nested[f.Column] != "" && d.shown[f.Column] == "" {
 				return "", nil, fmt.Errorf("%s: the text of a column of type %s cannot be searched. Use a raw SQL condition", f.Column, d.nested[f.Column])
 			}
-			col = d.asShown(f.Column, col)
+			col = d.textOf(f.Column)
 		}
 		s, err := cond(f.Column, col)
 		if err != nil {

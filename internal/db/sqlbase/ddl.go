@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"manydb/internal/db"
@@ -363,13 +364,25 @@ func ColumnChanged(a, b db.Column) bool {
 
 // planAlter orders statements so dependents go first: foreign keys, key and indexes drop, columns drop, rename,
 // change and add, then key, indexes and foreign keys are added and the table is renamed last.
+//
+// A constraint or an index that is dropped, renamed columns and what is added after them have an Undo, for an engine where each
+// statement commits: a refused new key must not cost the table the old one. An Undo runs when those after it are undone, so it
+// writes the columns as they were called at that point.
 func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	was := old // with the names the columns have now
 	old, new = db.FollowRenames(old, new)
 	var out []db.Statement
 	ref := db.ObjRef{Schema: old.Schema, Name: old.Name, Kind: db.KindTable}
 	tbl := s.E.Dialect.QualifiedName(ref)
 	add := func(text string) { out = append(out, db.Statement{Text: text}) }
 	alter := func(clause string) { add("ALTER TABLE " + tbl + " " + clause) }
+	undo := func(text string) { out[len(out)-1].Undo = text }
+	dropIndex := func(name string) string {
+		if s.E.DropIndex != nil {
+			return s.E.DropIndex(tbl, ref, name)
+		}
+		return "DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: name})
+	}
 	fixed := func(what string) error {
 		return fmt.Errorf("%s cannot change %s of an existing table: create a new table and copy the rows", s.E.Label, what)
 	}
@@ -396,7 +409,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	for _, fk := range new.ForeignKeys {
 		newFK[fk.Name] = fk
 	}
-	for _, fk := range old.ForeignKeys {
+	for i, fk := range old.ForeignKeys {
 		if nf, ok := newFK[fk.Name]; !ok || !fkEqual(fk, nf) {
 			if s.E.FixedConstraints {
 				return nil, fixed("the foreign keys")
@@ -405,6 +418,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("a foreign key without a name cannot be dropped")
 			}
 			alter("DROP CONSTRAINT " + s.q(fk.Name))
+			undo("ALTER TABLE " + tbl + " ADD " + s.fkSQL(was.ForeignKeys[i]) + s.E.KeySuffix)
 			gone[fk.Name] = true
 		}
 	}
@@ -427,6 +441,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, err
 			}
 			alter(clause)
+			named := ""
+			if i := slices.IndexFunc(old.Indexes, func(x db.Index) bool { return x.Primary }); i >= 0 && old.Indexes[i].Name != "" && !strings.HasPrefix(old.Indexes[i].Name, "SYS_") {
+				named = "CONSTRAINT " + s.q(old.Indexes[i].Name) + " "
+			}
+			undo("ALTER TABLE " + tbl + " ADD " + named + "PRIMARY KEY (" + s.quoteList(pkOf(was)) + ")" + s.E.KeySuffix)
 		} else {
 			name := ""
 			for _, ix := range old.Indexes {
@@ -438,6 +457,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("the primary key's constraint name is not known: drop it in the SQL editor")
 			}
 			alter("DROP CONSTRAINT " + s.q(name))
+			undo("ALTER TABLE " + tbl + " ADD CONSTRAINT " + s.q(name) + " PRIMARY KEY (" + s.quoteList(pkOf(was)) + ")" + s.E.KeySuffix)
 			gone[name] = true
 		}
 	}
@@ -447,12 +467,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
-	for _, ix := range old.Indexes {
+	for i, ix := range old.Indexes {
 		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
-			if s.E.DropIndex != nil {
-				add(s.E.DropIndex(tbl, ref, ix.Name))
-			} else {
-				add("DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: ix.Name}))
+			add(dropIndex(ix.Name))
+			if text, err := s.indexSQL(was, was.Indexes[i]); err == nil {
+				undo(text)
 			}
 			dropped[ix.Name], gone[ix.Name] = true, true
 		}
@@ -463,12 +482,15 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			alter("DROP COLUMN " + s.q(c.Name))
 		}
 	}
-	for _, r := range db.RenameOrder(new) {
+	renameColumn := func(from, to string) string {
 		if s.E.RenameColumn != nil {
-			add(s.E.RenameColumn(tbl, ref, r[0], r[1]))
-		} else {
-			alter("RENAME COLUMN " + s.q(r[0]) + " TO " + s.q(r[1]))
+			return s.E.RenameColumn(tbl, ref, from, to)
 		}
+		return "ALTER TABLE " + tbl + " RENAME COLUMN " + s.q(from) + " TO " + s.q(to)
+	}
+	for _, r := range db.RenameOrder(new) {
+		add(renameColumn(r[0], r[1]))
+		undo(renameColumn(r[1], r[0]))
 	}
 	addKW := s.E.AddColumn
 	if addKW == "" {
@@ -521,6 +543,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 
 	if pkChanged && len(newPK) > 0 {
 		alter("ADD PRIMARY KEY (" + s.quoteList(newPK) + ")")
+		if s.E.DropPK != nil {
+			if clause, err := s.E.DropPK(old); err == nil {
+				undo("ALTER TABLE " + tbl + " " + clause)
+			}
+		}
 	}
 	oldIx := map[string]bool{}
 	for _, ix := range old.Indexes {
@@ -534,6 +561,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, err
 			}
 			add(text)
+			undo(dropIndex(ix.Name))
 		}
 	}
 	oldFK := map[string]db.ForeignKey{}
@@ -546,6 +574,9 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, fixed("the foreign keys")
 			}
 			alter("ADD " + s.fkSQL(fk))
+			if fk.Name != "" {
+				undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(fk.Name))
+			}
 		}
 	}
 	if new.Name != old.Name {

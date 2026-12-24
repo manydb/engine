@@ -484,16 +484,28 @@ func (w *welcome) remove() tea.Cmd {
 	if cmd, ro := w.readOnlySource(r.conn); ro {
 		return cmd
 	}
-	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: []string{"This removes it from connections.toml. The database itself is untouched."}, yes: "Delete", danger: true,
+	lines := []string{"This removes it from connections.toml. The database itself is untouched."}
+	for _, ws := range w.a.wss {
+		if ws.conn.Name == r.conn.Name {
+			lines = append(append(lines, "Its open workspace is closed, with the SQL in its tabs."), ws.losses()...)
+		}
+	}
+	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: lines, yes: "Delete", danger: true,
 		onYes: func() tea.Cmd {
 			old, i := w.a.d.Conns, w.find(r.conn.Name, r.idx)
 			if i < 0 {
 				return w.a.fail(errGone(r.conn.Name))
 			}
+			for _, ws := range w.a.wss { // as for a group
+				if ws.conn.Name == r.conn.Name && (ws.applying || ws.jobCancel != nil || ws.unsent() != "") {
+					return w.a.fail(fmt.Errorf("%s is still sending a change or running a background job: wait for it to finish", r.conn.Name))
+				}
+			}
 			return w.a.storeConns(append(old[:i:i], old[i+1:]...), nil, func(err error) tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
+				w.a.closeLeft([]string{r.conn.Name})
 				return w.a.did("deleted %s", r.conn.Name)
 			})
 		}})

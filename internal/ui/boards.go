@@ -582,7 +582,7 @@ func tile(th Theme, r *board.PanelResult, tw int, sel bool) []string {
 		body = centered(orDefault(r.Number, "–"))
 	case r.Panel.Kind == "bar" || r.Panel.Kind == "line":
 		rv := &resultView{raw: r.Result, stmt: "-- " + r.Panel.Kind + "chart " + r.Panel.Chart}
-		body = chartLines(th, rv, iw, tileH+1)[1:] // drop the "g: back to the grid" header meant for the results pane
+		body = chartLines(th, rv, "", iw, tileH+1)[1:] // drop the header meant for the results pane
 	default:
 		cw := max(4, iw/max(1, len(r.Result.Columns))-1)
 		var hd []string

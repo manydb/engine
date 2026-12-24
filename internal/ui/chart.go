@@ -12,8 +12,9 @@ import (
 )
 
 // chartLines draws the result as text bars scaled to the pane width.
+// back is the key that shows the grid again, for the header.
 // shortcut: a line chart is drawn as bars too (the web draws a real line); the rows are the series either way.
-func chartLines(th Theme, rv *resultView, W, H int) []string {
+func chartLines(th Theme, rv *resultView, back string, W, H int) []string {
 	spec, _ := db.ParseChart(rv.stmt)
 	if spec.Kind == "" {
 		spec.Kind = "bar"
@@ -29,7 +30,7 @@ func chartLines(th Theme, rv *resultView, W, H int) []string {
 		s.Series[i].Name = oneLine(s.Series[i].Name)
 	}
 	if len(s.Series) > 1 {
-		return multiChartLines(th, spec.Kind, s, W, H)
+		return multiChartLines(th, spec.Kind, s, back, W, H)
 	}
 	idx := make([]int, len(s.Values))
 	total := 0.0
@@ -50,7 +51,7 @@ func chartLines(th Theme, rv *resultView, W, H int) []string {
 	}
 	lw = min(lw, max(8, W/3))
 	ax := newBarAxis(spec.Kind, W-lw-vw-6, s.Values)
-	lines := []string{th.Dim.Render(fmt.Sprintf(" %s chart · %d points · g: back to the grid · b: add to a metrics board", spec.Kind, len(idx)))}
+	lines := []string{th.Dim.Render(fmt.Sprintf(" %s chart · %d points · %s: back to the grid · b: add to a metrics board", spec.Kind, len(idx), back))}
 	for k, i := range idx {
 		if len(lines) >= H-1 && k < len(idx)-1 {
 			lines = append(lines, th.Dim.Render(fmt.Sprintf("  … %d more", len(idx)-k)))
@@ -110,14 +111,14 @@ func (a barAxis) bar(th Theme, fill string, v float64) string {
 var seriesFill = []string{"█", "▓", "▒", "░"}
 
 // multiChartLines draws grouped bars: one row per series under each label, with a legend line first.
-func multiChartLines(th Theme, kind string, s db.ChartSeries, W, H int) []string {
+func multiChartLines(th Theme, kind string, s db.ChartSeries, back string, W, H int) []string {
 	var legend []string
 	var all [][]float64
 	for i, ser := range s.Series {
 		all = append(all, ser.Values)
 		legend = append(legend, th.Accent.Render(seriesFill[i%len(seriesFill)])+" "+ser.Name)
 	}
-	lines := []string{th.Dim.Render(fmt.Sprintf(" %s chart · %d points · ", kind, len(s.Labels))) + strings.Join(legend, "  ") + th.Dim.Render("  · g: grid")}
+	lines := []string{th.Dim.Render(fmt.Sprintf(" %s chart · %d points · ", kind, len(s.Labels))) + strings.Join(legend, "  ") + th.Dim.Render("  · "+back+": grid")}
 	lw := 0
 	for _, l := range s.Labels {
 		lw = max(lw, width(l))

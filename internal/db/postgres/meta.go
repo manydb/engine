@@ -367,28 +367,35 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 	return s.tableDDL(ctx, ref, qn)
 }
 
-// TablePartition reads how a table is partitioned and which table it is a partition of.
+// TablePartition reads how a table is partitioned, which table it is a partition of, and which ones it inherits from.
 func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
 	var p db.Partition
 	if s.crdb {
 		return p, nil
 	}
+	var schemas, parents []string
 	ref = s.ref(ref)
 	err := s.query(ctx, `SELECT coalesce(pg_get_partkeydef(c.oid), ''), coalesce(pn.nspname::text, ''), coalesce(pc.relname::text, ''),
 			CASE WHEN c.relispartition THEN coalesce(pg_get_expr(c.relpartbound, c.oid), '') ELSE '' END, c.relkind = 'f',
 			ARRAY(SELECT ic.relname::text FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = c.oid AND ic.relispartition),
 			ARRAY(SELECT k.conname::text FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.conparentid <> 0),
-			(SELECT count(*) FROM pg_inherits i JOIN pg_class ch ON ch.oid = i.inhrelid WHERE i.inhparent = c.oid AND ch.relispartition AND ch.relnamespace <> c.relnamespace)
+			(SELECT count(*) FROM pg_inherits i JOIN pg_class ch ON ch.oid = i.inhrelid WHERE i.inhparent = c.oid AND ch.relispartition AND ch.relnamespace <> c.relnamespace),
+			ARRAY(SELECT hn.nspname::text FROM pg_inherits i JOIN pg_class hc ON hc.oid = i.inhparent JOIN pg_namespace hn ON hn.oid = hc.relnamespace WHERE i.inhrelid = c.oid AND NOT c.relispartition ORDER BY i.inhseqno),
+			ARRAY(SELECT hc.relname::text FROM pg_inherits i JOIN pg_class hc ON hc.oid = i.inhparent WHERE i.inhrelid = c.oid AND NOT c.relispartition ORDER BY i.inhseqno),
+			ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attinhcount > 0 AND NOT a.attislocal AND NOT c.relispartition ORDER BY a.attnum)
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		LEFT JOIN pg_inherits h ON h.inhrelid = c.oid AND c.relispartition LEFT JOIN pg_class pc ON pc.oid = h.inhparent LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
-		return r.Scan(&p.By, &p.ParentSchema, &p.Parent, &p.Bound, &p.Foreign, &p.Indexes, &p.ForeignKeys, &p.Outside)
+		return r.Scan(&p.By, &p.ParentSchema, &p.Parent, &p.Bound, &p.Foreign, &p.Indexes, &p.ForeignKeys, &p.Outside, &schemas, &parents, &p.Inherited)
 	})
 	if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42883" || pe.Code == "42P01") { // a relative without that catalog
 		return db.Partition{}, nil
 	}
 	if err != nil {
 		return p, fmt.Errorf("partitions of %s: %w", ref.Name, err)
+	}
+	for i, name := range parents {
+		p.Inherits = append(p.Inherits, db.ObjRef{Schema: schemas[i], Name: name, Kind: db.KindTable})
 	}
 	return p, nil
 }
