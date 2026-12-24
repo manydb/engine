@@ -37,12 +37,12 @@ func TestWrappedJumpDoesNotMeasureEveryLine(t *testing.T) {
 // scroll finds the top that moving down one line at a time and adding up all lines to the cursor finds.
 func TestWrappedScrollTop(t *testing.T) {
 	want := func(e *Editor) int {
-		hid, _ := e.foldInfo()
+		hid, folded := e.foldInfo()
 		for top := min(e.top, e.cur.row); ; top++ {
-			n := e.rowInWrap()
+			n := e.rowInWrap(folded)
 			for r := top; r < e.cur.row; r++ {
 				if !hid[r] {
-					n += e.chunks(r)
+					n += len(e.wrapped(r, folded))
 				}
 			}
 			if n < e.H || top == e.cur.row {
@@ -68,6 +68,56 @@ func TestWrappedScrollTop(t *testing.T) {
 			from, top := e.top, want(e)
 			if e.scroll(); e.top != top {
 				t.Fatalf("run %d: cursor %v, top %d, %dx%d: scroll moved the top to %d, want %d\n%q", run, e.cur, from, e.W, e.H, e.top, top, e.lines)
+			}
+		}
+	}
+}
+
+// The row that scroll counts for the cursor is the row that View draws it on, also after a line that fills its row
+// exactly, where the cursor has a row of its own, and below a folded block, whose line is longer on screen.
+func TestWrappedCursorAfterAFullRow(t *testing.T) {
+	th := Theme{}
+	e := NewEditor("postgres", EditorOpts{Wrap: true})
+	e.W, e.H = 40, 5
+	for _, text := range []string{strings.Repeat("a", e.textW()), strings.Repeat("a", 2*e.textW()), strings.Repeat("漢", e.textW()/2)} {
+		e.SetText(strings.Repeat("select 1;\n", 10) + text)
+		e.top = 0
+		e.move(10, runeLen(text), false)
+		if out := e.View(th, true); e.curY != e.H-1 || strings.Count(out, "\n") != e.H-1 {
+			t.Errorf("after %d characters the cursor is on row %d of %d (-1: on none)\n%s", runeLen(text), e.curY, e.H, stripANSI(out))
+		}
+		e.H = 8
+		e.SetText(text + "\nselect 2;")
+		e.top = 0
+		e.move(0, runeLen(text), false)
+		below := len(e.wrapped(0, nil))
+		if e.ClickAt(e.gutterW()+3, below); e.cur != (pos{1, 3}) {
+			t.Errorf("a click on the line below a full one put the cursor at %v", e.cur)
+		}
+		e.H = 5
+	}
+
+	rng := rand.New(rand.NewSource(1))
+	for run := range 5000 {
+		e := NewEditor("postgres", EditorOpts{Wrap: true})
+		e.W, e.H = 10+rng.Intn(40), 5+rng.Intn(5)
+		var b strings.Builder
+		for range 1 + rng.Intn(12) {
+			b.WriteString("select 1" + strings.Repeat(",\n"+strings.Repeat("a", rng.Intn(2*e.textW()+1)), rng.Intn(4)) + ";\n")
+		}
+		e.SetText(b.String())
+		if run%2 == 0 {
+			e.SetFolded([]int{rng.Intn(6), rng.Intn(6)})
+		}
+		for range 5 {
+			row := rng.Intn(len(e.lines))
+			e.move(row, []int{runeLen(e.lines[row]), rng.Intn(runeLen(e.lines[row]) + 1)}[rng.Intn(2)], false)
+			_, folded := e.foldInfo()
+			if e.rowInWrap(folded) >= e.H { // a line taller than the pane keeps its end off screen
+				continue
+			}
+			if e.View(th, true); e.curY < 0 {
+				t.Fatalf("run %d: cursor %v, top %d, %dx%d, folded %v: not on screen\n%q", run, e.cur, e.top, e.W, e.H, folded, e.lines)
 			}
 		}
 	}
