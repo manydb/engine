@@ -136,6 +136,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 	return nil, nil
 }
 
+// TablePartition forwards db.TablePartitioner. Every session claims it, because an ordinary table is a valid answer.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	if r, ok := s.Session.(db.TablePartitioner); ok {
+		return r.TablePartition(ctx, ref)
+	}
+	return db.Partition{}, nil
+}
+
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
 	if s.o.Audit == nil {
 		return nil

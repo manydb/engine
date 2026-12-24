@@ -409,6 +409,31 @@ func connTOML(c Connection) string {
 // count, and an empty list is the same as none, so an entry that went through JSON still equals the stored one.
 func SameSaved(a, b Connection) bool { return connTOML(a) == connTOML(b) }
 
+// OpensLike reports whether opening a and opening b give the same session: the same server, login, database and rules
+// (read_only, mask, bootstrap). What only the lists show, the safe mode, which a session has of its own, and the
+// passwords of the same login do not count.
+func OpensLike(a, b Connection) bool { return SameSaved(a.opened(), b.opened()) }
+
+func (c Connection) opened() Connection {
+	c.Port = c.EffectivePort()
+	c.Name, c.Group, c.Color, c.Tag, c.SafeMode, c.Tools = "", "", "", "", "", nil
+	c.Password, c.PasswordCmd, c.Keychain = "", "", ""
+	if FileBased(c.Driver) { // the browser's form gives a file a host too
+		c.Host, c.Port = "", 0
+	}
+	if c.SSH != nil {
+		s := *c.SSH
+		s.Password = ""
+		if s.Port == 0 {
+			s.Port = 22
+		}
+		if c.SSH = &s; s.Host == "" {
+			c.SSH = nil
+		}
+	}
+	return c
+}
+
 func snapshot(conns []Connection) map[string]string {
 	m := make(map[string]string, len(conns))
 	for _, c := range conns {

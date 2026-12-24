@@ -393,6 +393,12 @@ func hasIndexExpr(info string) bool {
 	return a > 8 || a == 8 && (b > 0 || c >= 13)
 }
 
+// TablePartition reads how a table is partitioned.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	ddl, err := s.DDL(ctx, db.ObjRef{Schema: ref.Schema, Name: ref.Name, Kind: db.KindTable})
+	return db.Partition{By: partitionClause(ddl)}, err
+}
+
 func (s *session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
 	rows, err := s.db().QueryContext(ctx, `SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT FROM information_schema.triggers
 		WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME`, s.schemaOf(ref), ref.Name)

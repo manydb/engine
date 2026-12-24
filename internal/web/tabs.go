@@ -32,5 +32,10 @@ func (s *Server) putTabs(r *http.Request) (any, error) {
 	if err := decode(r, &tabs); err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if ss := s.sessions[r.URL.Query().Get("session")]; ss != nil { // its connection may have been renamed or deleted since the page read the name
+		c = ss.name()
+	}
+	s.mu.Unlock()
 	return nil, s.o.State.SetOpenTabs(c, tabs)
 }
