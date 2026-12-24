@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -99,7 +100,7 @@ func needs(t db.TableDef) (out []string) {
 	return out
 }
 
-// depOrder sorts tables so that each comes after the tables it references (within the set). Tables
+// depOrder sorts tables so that each comes after the tables it references, or whose sequences it calls (within the set). Tables
 // that do not depend on each other, and members of a cycle, stay in name order.
 func depOrder(ts []db.TableDef) []db.TableDef {
 	sorted := append([]db.TableDef(nil), ts...)
@@ -107,6 +108,14 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 	byKey := map[string]int{}
 	for i, t := range sorted {
 		byKey[tableKey(t)] = i
+	}
+	owner := map[string]int{} // a sequence that belongs to a column -> its table
+	for i, t := range sorted {
+		for _, c := range t.Columns {
+			if name := sequenceOf(c); name != "" {
+				owner[t.Schema+"\x00"+name] = i
+			}
+		}
 	}
 	deps := make([][]int, len(sorted))
 	for i, t := range sorted {
@@ -118,6 +127,14 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 		for _, n := range needs(t) {
 			if j, ok := byKey[n]; ok && j != i {
 				deps[i] = append(deps[i], j)
+			}
+		}
+		for _, c := range t.Columns {
+			for _, m := range nextvalRe.FindAllStringSubmatch(c.Default, -1) { // of another table's sequence
+				schema, name := db.ParseObject("postgres", strings.ReplaceAll(m[1], "''", "'"))
+				if j, ok := owner[cmp.Or(schema, t.Schema)+"\x00"+name]; ok && j != i {
+					deps[i] = append(deps[i], j)
+				}
 			}
 		}
 		for _, fk := range t.ForeignKeys {

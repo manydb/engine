@@ -486,6 +486,52 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	return true, perr
 }
 
+var crdbNextvalRe = regexp.MustCompile(`(?i)\bnextval\(e'((?:[^'\\]|\\['\\])+)'::regclass\)`)
+
+// crdbNextval writes the name of a sequence as PostgreSQL does: the server has e'it\'s' for one with a quote.
+func crdbNextval(def string) string {
+	return crdbNextvalRe.ReplaceAllStringFunc(def, func(call string) string {
+		name := crdbNextvalRe.FindStringSubmatch(call)[1]
+		return "nextval('" + strings.NewReplacer(`\'`, "''", `\\`, `\`).Replace(name) + "'::regclass)"
+	})
+}
+
+// crdbSerials marks the columns that draw from a sequence of their own. The server's pg_get_serial_sequence also answers for one
+// that the default only calls.
+func (s *session) crdbSerials(ctx context.Context, ref db.ObjRef, cols []db.Column) error {
+	calls := func(c db.Column) string {
+		if m := nextvalRe.FindStringSubmatch(c.Default); m != nil {
+			return seqRef(m[1])
+		}
+		return ""
+	}
+	if !slices.ContainsFunc(cols, func(c db.Column) bool { return calls(c) != "" }) {
+		return nil
+	}
+	seqs, err := s.ownedSeqs(ctx, qname(ref.Schema, ref.Name))
+	if err != nil {
+		return err
+	}
+	for i, c := range cols {
+		if own := calls(c); own != "" && slices.ContainsFunc(seqs, func(q ownedSeq) bool { return q.col == c.Name && seqRef(q.name) == own }) {
+			cols[i].Extra = "serial"
+		}
+	}
+	return nil
+}
+
+// crdbOwnSeq turns a new serial column c of n into one with a default and gives the sequence to make for it, "" for any other
+// column. The server's own serial draws from no sequence, unless serial_normalization says so. o is the table before; a copy of one
+// of its columns names that one's sequence and stays a serial.
+func crdbOwnSeq(o, n *db.TableDef, c *db.Column) string {
+	seq := serialSeq(n, c)
+	if seq == "" || o != nil && slices.ContainsFunc(o.Columns, func(x db.Column) bool { return x.Default == c.Default }) {
+		return ""
+	}
+	c.Extra = ""
+	return seq
+}
+
 // crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, and
 // has no way to move a column. Both are done by rebuilding the table.
 func crdbNeedsRebuild(o, n *db.TableDef) bool {
@@ -493,8 +539,15 @@ func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	for _, c := range o.Columns {
 		oldType[c.Name] = c.Type
 	}
-	return crdbMoved(o, n) || slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+	return crdbMoved(o, n) || crdbDraws(o, n) || slices.ContainsFunc(n.Columns, func(c db.Column) bool {
 		return c.OrigName != "" && !strings.EqualFold(strings.TrimSpace(c.Type), strings.TrimSpace(oldType[c.OrigName]))
+	})
+}
+
+// crdbDraws: a new column takes its numbers from a sequence, which the server refuses in ADD COLUMN.
+func crdbDraws(o, n *db.TableDef) bool {
+	return slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+		return c.OrigName == "" && (crdbOwnSeq(o, n, &c) != "" || c.Extra != "serial" && nextvalCall.MatchString(c.Default))
 	})
 }
 
@@ -977,11 +1030,16 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	var parts, into, from []string
+	fresh := map[string]string{} // new column -> the sequence made for it
 	for _, c := range n.Columns {
 		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
 			return nil, fmt.Errorf("column %q needs a name and a type", c.Name)
 		}
 		if c.OrigName == "" {
+			if seq := crdbOwnSeq(o, n, &c); seq != "" {
+				add("CREATE SEQUENCE " + seq)
+				fresh[c.Name] = seq
+			}
 			parts = append(parts, "  "+newColumnSQL(c))
 			continue
 		}
@@ -1033,6 +1091,8 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	why := ""
 	if crdbMoved(o, n) {
 		why = db.Remark("the table is rebuilt and all its rows are copied: CockroachDB cannot move a column")
+	} else if crdbDraws(o, n) {
+		why = db.Remark("the table is rebuilt and all its rows are copied: CockroachDB cannot add a column that a sequence fills")
 	}
 	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)" + why)
 	if len(into) > 0 {
@@ -1116,6 +1176,11 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	for _, c := range n.Columns {
 		for _, seq := range d.ownedSeqs[c.OrigName] {
+			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(c.Name))
+		}
+	}
+	for _, c := range n.Columns {
+		if seq := fresh[c.Name]; seq != "" {
 			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(c.Name))
 		}
 	}
