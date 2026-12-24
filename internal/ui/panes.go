@@ -181,7 +181,7 @@ func (w *Workspace) splitFrames(th Theme, W, H int) string {
 			t = w.tabs[i]
 		}
 		mine := w.panes.pane == g
-		frames = append(frames, w.paneFrame(th, t, g, fw, H, mine && !w.focusSB && !w.focusDetail, mine && !w.focusSB))
+		frames = append(frames, w.paneFrame(th, t, g, fw, H, mine && !w.focusSB && !w.detailOn(), mine && !w.focusSB))
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, frames[0], " ", frames[1])
 }

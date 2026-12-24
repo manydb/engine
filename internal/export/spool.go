@@ -76,12 +76,18 @@ func (s *spool) add(res *db.Result) error {
 	return s.enc.Encode(rows)
 }
 
-// replay hands out the rows with the columns of all of them.
-func (s *spool) replay(ctx context.Context, each func(*db.Result) error) error {
+// rewind goes back to the start of the file, once all is written.
+func (s *spool) rewind() error {
 	if err := s.buf.Flush(); err != nil {
 		return err
 	}
-	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+	_, err := s.f.Seek(0, io.SeekStart)
+	return err
+}
+
+// replay hands out the rows with the columns of all of them.
+func (s *spool) replay(ctx context.Context, each func(*db.Result) error) error {
+	if err := s.rewind(); err != nil {
 		return err
 	}
 	dec := gob.NewDecoder(bufio.NewReaderSize(s.f, 64<<10))

@@ -9,6 +9,7 @@ import (
 	"manydb/internal/commitlog"
 	"manydb/internal/db"
 	"manydb/internal/store"
+	"manydb/internal/tools"
 )
 
 // undoCommit previews the statements that reverse the commit h belongs to; Enter sends them like any other commit
@@ -48,11 +49,13 @@ func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
 			send := w.sender()
 			w.a.push(&textViewDlg{title: "Undo commit (" + plural(len(stmts), "statement") + ") on " + w.where(""), lines: lines, actions: []viewAction{
 				{Key: "enter", Label: "Enter: undo", Do: func() tea.Cmd {
-					return send(changes, stmts, func(err error) tea.Cmd {
-						if err != nil {
-							return nil
-						}
-						return tea.Batch(w.a.did("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
+					return w.confirmBulk("Undo commit", len(stmts), tools.Confirm(changes, len(stmts), true), func() tea.Cmd {
+						return send(changes, stmts, func(err error) tea.Cmd {
+							if err != nil {
+								return nil
+							}
+							return tea.Batch(w.a.did("commit undone: %s sent", plural(len(stmts), "statement")), w.reloadTab())
+						})
 					})
 				}},
 			}})

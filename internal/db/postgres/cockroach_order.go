@@ -224,6 +224,26 @@ func crdbOldKey(old, mid *db.TableDef, pk constraint) string {
 	return constraint{name: name, head: "PRIMARY KEY", tail: pk.tail}.sql(cols)
 }
 
+var crdbIndexRe = regexp.MustCompile(`^((?:DROP|ALTER) INDEX ` + crdbIdent + `\.)(` + crdbIdent + `(?: RENAME TO .*)?)$`)
+
+// crdbOwnIndexes writes the indexes that plan drops and renames with their table: here two tables can each have one of the same
+// name, and the server refuses the name alone then. plan has the table under its old name, which it changes last.
+func crdbOwnIndexes(plan []db.Statement, t *db.TableDef) {
+	own := func(text string) string {
+		m := crdbIndexRe.FindStringSubmatch(text)
+		if m == nil {
+			return text
+		}
+		return m[1] + ident(t.Name) + "@" + m[2]
+	}
+	for i, st := range plan {
+		plan[i].Text, plan[i].Undo = own(st.Text), own(st.Undo)
+		if mark, ok := strings.CutPrefix(st.Display, st.Text); ok {
+			plan[i].Display = plan[i].Text + mark
+		}
+	}
+}
+
 // crdbSteps orders the changes of indexes and foreign keys: the new ones under a name of their own where theirs is taken, then
 // the drops, then the names. was is the table before them.
 func crdbSteps(keys []db.Statement, was *db.TableDef, cons map[string]constraint) ([]db.Statement, error) {
