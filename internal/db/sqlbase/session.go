@@ -51,6 +51,7 @@ type Engine struct {
 	Databases   func(ctx context.Context, s *Session) ([]string, error)
 	Use         func(ctx context.Context, s *Session, name string) error // nil: the connection has one database
 	Schemas     func(ctx context.Context, s *Session) ([]string, error)
+	System      func(ctx context.Context, s *Session) ([]string, error) // the server's own schemas, see db.SystemSchemaLister
 	Objects     func(ctx context.Context, s *Session, schema string) ([]db.Object, error)
 	Columns     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Column, error)
 	Indexes     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Index, error)
@@ -212,6 +213,14 @@ func (s *Session) Schemas(ctx context.Context) ([]string, error) {
 		return nil, nil
 	}
 	return s.E.Schemas(ctx, s)
+}
+
+// SystemSchemas implements db.SystemSchemaLister.
+func (s *Session) SystemSchemas(ctx context.Context) ([]string, error) {
+	if s.E.System == nil {
+		return nil, nil
+	}
+	return s.E.System(ctx, s)
 }
 
 // SchemaOf is the schema a reference means: its own, else the current one.

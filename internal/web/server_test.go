@@ -45,6 +45,9 @@ func (f *fakeSess) Objects(_ context.Context, schema string) ([]db.Object, error
 func (f *fakeSess) Schemas(context.Context) ([]string, error) {
 	return []string{"public", "other", "pg_catalog"}, nil
 }
+func (f *fakeSess) SystemSchemas(context.Context) ([]string, error) {
+	return []string{"pg_catalog"}, nil
+}
 func (f *fakeSess) Count(_ context.Context, q db.RowQuery, _ bool) (db.Count, error) {
 	if q.ObjRef.Name == "t2" {
 		return db.Count{N: 2, Exact: true}, nil

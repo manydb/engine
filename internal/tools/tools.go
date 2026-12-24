@@ -5,6 +5,7 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -54,6 +55,15 @@ func Rebase(to []db.TableDef, from string) {
 			to[i].Checks = slices.Clone(to[i].Checks)
 			for k, c := range to[i].Checks {
 				to[i].Checks[k].Def = respell(c.Def, to[i].Schema, from)
+			}
+			if set := to[i].Settings; set != nil {
+				is := maps.Clone(set.Is)
+				for k, v := range is {
+					if strings.HasPrefix(k, "POLICY ") || strings.HasPrefix(k, statistics) {
+						is[k] = respell(v, to[i].Schema, from)
+					}
+				}
+				to[i].Settings = &db.TableSettings{Engine: set.Engine, Is: is}
 			}
 		}
 		to[i].Schema, to[i].ForeignKeys = from, fks

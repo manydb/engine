@@ -415,7 +415,7 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
-	n.Columns = s.fromOther(n.Columns)
+	n.Columns, n.Settings = s.fromOther(n.Columns), s.ownSettings(n.Settings)
 	if s.crdb {
 		n.Indexes = slices.Clone(n.Indexes)
 		for i, ix := range n.Indexes {
@@ -432,7 +432,16 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 				n.Columns[i].Props = db.ColumnProps{Collation: c.Props.Collation}
 			}
 		}
-		return planCreate(&n)
+		_, after, err := planSettings(nil, &n, s.crdb)
+		if err != nil {
+			return nil, err
+		}
+		n.Columns = withOptions(&n, true)
+		out, err := planCreate(&n)
+		if err != nil {
+			return nil, err
+		}
+		return append(out, after...), nil
 	}
 	o := *old
 	if o.Schema == "" {
@@ -441,6 +450,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err := partitionStays(&o, &n); err != nil {
 		return nil, err
 	}
+	before, after, err := planSettings(&o, &n, s.crdb)
+	if err != nil {
+		return nil, err
+	}
+	n.Columns = withOptions(&n, false)
 	if s.crdb && n.Exact {
 		for _, c := range n.Columns {
 			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && o.Columns[i].Props.Collation != c.Props.Collation {
@@ -471,13 +485,16 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 			}
 		}
-		return s.crdbPlanAlter(&o, &n, cons, pk)
+		return s.crdbPlanAlter(&o, &n, cons, pk, after...)
 	}
 	out, err := planAlter(&o, &n, cons, pk)
-	if err != nil || o.Offline {
-		return out, err
+	if err == nil && !o.Offline {
+		out, err = s.sayLost(&o, out)
 	}
-	return s.sayLost(&o, out)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(before, out, after), nil
 }
 
 // sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column
@@ -762,10 +779,11 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if t.Partition.By != "" {
 		by = " PARTITION BY " + t.Partition.By
 	}
+	word, with := createdWith(t)
 	if p := t.Partition; p.Foreign {
 		return nil, errors.New("it is on a foreign server: create it by hand")
 	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
-		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
+		return []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by + with)}, nil
 	}
 	if err := serialOnly(t.Columns); err != nil {
 		return nil, err
@@ -805,7 +823,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if ps := t.Partition.Inherits; len(ps) > 0 {
 		by = " INHERITS (" + strings.Join(parentNames(ps), ", ") + ")" + by
 	}
-	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
+	out := []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by + with)}
 	for _, c := range t.Columns {
 		if !slices.Contains(t.Partition.Inherited, c.Name) {
 			out = append(out, propsSQL(qname(t.Schema, t.Name), newProps(c), c.Props, c.Name)...)

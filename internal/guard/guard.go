@@ -154,6 +154,11 @@ func (s *session) Definitions(ctx context.Context, names db.Names) ([]*db.Defini
 	return nil, false, nil
 }
 
+// SystemSchemas forwards db.SystemSchemaLister. Every session claims it, because nil is a valid answer.
+func (s *session) SystemSchemas(ctx context.Context) ([]string, error) {
+	return db.SystemSchemas(ctx, s.Session)
+}
+
 // TableSource forwards db.TableSourcer. Every session claims it, because nil is a valid answer.
 func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
 	if r, ok := s.Session.(db.TableSourcer); ok {
@@ -166,6 +171,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, error) {
 	if r, ok := s.Session.(db.TableSpecer); ok {
 		return r.TableSpec(ctx, ref)
+	}
+	return nil, nil
+}
+
+// TableSettings forwards db.TableSettler. Every session claims it, because nil is a valid answer.
+func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSettings, error) {
+	if r, ok := s.Session.(db.TableSettler); ok {
+		return r.TableSettings(ctx, ref)
 	}
 	return nil, nil
 }
