@@ -300,7 +300,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["changes"], out["ask"] = len(changes), tools.Confirm(changes, len(stmts), false)
+	out["changes"], out["ask"], out["done"], out["tables"] = len(changes), tools.Confirm(changes, len(stmts), false), "data diff: "+tools.Did(changes), tools.Tables(changes)
 	if len(notes) > 0 {
 		out["warnings"] = notes
 	}
@@ -375,6 +375,6 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["seed"], out["ask"] = req.Seed, tools.Confirm(changes, len(stmts), false)
+	out["seed"], out["ask"], out["done"], out["tables"] = req.Seed, tools.Confirm(changes, len(stmts), false), tools.Inserted(req.N, req.Ref.Name), tools.Tables(changes)
 	return out, nil
 }

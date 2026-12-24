@@ -42,6 +42,9 @@ func TestDataTools(t *testing.T) {
 	if dd["ask"] != "This deletes 1 row. This cannot be undone." { // whatever its statement looks like
 		t.Errorf("data diff asks %q for %v", dd["ask"], stmts(dd))
 	}
+	if dd["done"] != "data diff: 1 updated, 1 deleted" && dd["done"] != "data diff: 1 inserted, 1 deleted" {
+		t.Errorf("data diff is announced as %q", dd["done"])
+	}
 	same := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "d2"}, "to": map[string]string{"Name": "d2"}})
 	if same["changes"] != float64(0) {
 		t.Fatalf("identical tables: %v", same)
