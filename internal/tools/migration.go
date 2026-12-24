@@ -132,7 +132,7 @@ func (m *Migration) Text(down bool) string {
 		line("NOT PLANNED, still to do by hand: %s", l)
 	}
 	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, what a primary key carries with INCLUDE.")
+	line("check constraints, grants, comments on tables, table options, statistics targets, what a primary key carries with INCLUDE.")
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}
