@@ -95,3 +95,24 @@ func TestM9ReformatStatementUnderCursor(t *testing.T) {
 		t.Fatalf("second statement not formatted: %q", got)
 	}
 }
+
+// JavaScript and Redis commands are not reformatted, and the frame does not offer it.
+func TestBeautifyIsForSQL(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	q := h.queryTab()
+	if !strings.Contains(q.Hint(h.a.th), "beautify") {
+		t.Error("the frame of an SQL editor offers beautify")
+	}
+	q.ws.caps.Editor, q.ws.caps.Dialect = "mongo", "mongo"
+	in := "db.bf.deleteMany({order: {$ne: 8}})"
+	q.ed.SetText(in)
+	for _, key := range []string{"i", "I"} {
+		h.prefix(key)
+		h.want("beautify works on SQL editors only")
+	}
+	if q.ed.Text() != in || strings.Contains(q.Hint(h.a.th), "beautify") {
+		t.Errorf("%q, %q", q.ed.Text(), q.Hint(h.a.th))
+	}
+}

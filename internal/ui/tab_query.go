@@ -1397,7 +1397,11 @@ func (t *queryTab) Hint(th Theme) string {
 	}
 	// run, run all and the limit are on the run bar under the editor; the border carries the next steps
 	km := t.ws.a.d.Keys
-	return th.chips(boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query", boundKey(km, keymap.Editor, "beautify"), "beautify", boundKey(km, keymap.Editor, "explain"), "explain")
+	next := []string{boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query"}
+	if t.ws.caps.Editor == "sql" {
+		next = append(next, boundKey(km, keymap.Editor, "beautify"), "beautify")
+	}
+	return th.chips(append(next, boundKey(km, keymap.Editor, "explain"), "explain")...)
 }
 
 // resWidths are the widths of the result tabs, as resultsView draws them.
