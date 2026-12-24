@@ -378,11 +378,13 @@ func attach(cmd *exec.Cmd, j *job) *exec.Cmd {
 }
 
 // dump makes cmd write File+".part" (itself, or via stdout through gzip) and renames it on success.
-func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
+// filter, when set, changes what it writes to stdout.
+func dump(cmd *exec.Cmd, file string, viaStdout, gz bool, filter func(io.Reader) io.Reader) *exec.Cmd {
 	part := file + ".part"
 	return attach(cmd, &job{show: "> " + file, prep: func(c *exec.Cmd) (func(error) error, error) {
 		var f *os.File
 		var zw *gzip.Writer
+		filtered := func() error { return nil } // waits for the filter
 		if viaStdout {
 			var err error
 			if f, err = os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err != nil {
@@ -392,6 +394,17 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 			if gz {
 				zw = gzip.NewWriter(f)
 				c.Stdout = zw
+			}
+			if filter != nil {
+				pr, pw := io.Pipe()
+				to, end := c.Stdout, make(chan error, 1)
+				go func() {
+					_, err := io.Copy(to, filter(pr))
+					pr.CloseWithError(err) // a full disk stops the tool
+					end <- err
+				}()
+				c.Stdout = pw
+				filtered = func() error { pw.Close(); return <-end }
 			}
 		} else {
 			// The tool writes the .part itself (pg_dump -f, mongodump --archive, redis-cli --rdb) and would create
@@ -403,6 +416,9 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 			pf.Close()
 		}
 		return func(err error) error {
+			if e := filtered(); e != nil { // says more than the tool that could not write
+				err = e
+			}
 			if zw != nil {
 				if e := zw.Close(); err == nil {
 					err = e
@@ -427,8 +443,8 @@ func dump(cmd *exec.Cmd, file string, viaStdout, gz bool) *exec.Cmd {
 	}})
 }
 
-// load feeds cmd's stdin from file, gunzipped when gz.
-func load(cmd *exec.Cmd, file string, gz bool) *exec.Cmd {
+// load feeds cmd's stdin from file, gunzipped when gz and through filter when it is set.
+func load(cmd *exec.Cmd, file string, gz bool, filter func(io.Reader) io.Reader) *exec.Cmd {
 	return attach(cmd, &job{show: "< " + file, prep: func(c *exec.Cmd) (func(error) error, error) {
 		f, err := os.Open(file)
 		if err != nil {
@@ -443,8 +459,72 @@ func load(cmd *exec.Cmd, file string, gz bool) *exec.Cmd {
 			}
 			c.Stdin = zr
 		}
+		if filter != nil {
+			c.Stdin = filter(c.Stdin)
+		}
 		return func(err error) error { f.Close(); return err }, nil
 	}})
+}
+
+var (
+	mysqlDumpRe = regexp.MustCompile(`(?m)^-- (?:MySQL|MariaDB) dump `)
+	alterOwnRe  = regexp.MustCompile("^ALTER DATABASE (?:`(?:[^`]|``)+`|\\w+) (CHARACTER SET \\w+ COLLATE \\w+ )(\\S+)$")
+)
+
+// ownDatabase leaves the name out of the ALTER DATABASE statements that mysqldump and mariadb-dump write, with the name of
+// the dumped database, around a trigger, a routine or an event made under another collation. Without a name they are about
+// the database that is open, so the file can go into any other one and touches no second one.
+// It goes by lines, which is sure in the output of these programs only: they write a line end in a value as \n, and the text of
+// a routine between two DELIMITER lines, with a delimiter of its own.
+func ownDatabase(r io.Reader) io.Reader {
+	return &ownReader{r: bufio.NewReaderSize(r, 64<<10), delim: ";", start: true}
+}
+
+// ownFile is ownDatabase for a file to restore: backups made before it was used, and those of the programs themselves.
+func ownFile(r io.Reader) io.Reader {
+	b := bufio.NewReaderSize(r, 64<<10)
+	if head, _ := b.Peek(1 << 10); !mysqlDumpRe.Match(head) {
+		return b
+	}
+	return ownDatabase(b)
+}
+
+type ownReader struct {
+	r     *bufio.Reader
+	delim string
+	start bool   // the next part is the start of a line
+	rest  []byte // read and not given out yet
+	err   error
+}
+
+func (o *ownReader) Read(p []byte) (int, error) {
+	for len(o.rest) == 0 {
+		if o.err != nil {
+			return 0, o.err
+		}
+		var part []byte
+		part, o.err = o.r.ReadSlice('\n')
+		if errors.Is(o.err, bufio.ErrBufferFull) { // a long line: no statement of ours
+			o.err = nil
+		}
+		if o.start && len(part) > 0 && (part[0] == 'A' || part[0] == 'D') {
+			part = o.line(part)
+		}
+		o.rest, o.start = part, len(part) > 0 && part[len(part)-1] == '\n'
+	}
+	n := copy(p, o.rest)
+	o.rest = o.rest[n:]
+	return n, nil
+}
+
+func (o *ownReader) line(l []byte) []byte {
+	text := strings.TrimRight(string(l[:min(len(l), 1<<10)]), "\r\n")
+	if d, ok := strings.CutPrefix(text, "DELIMITER "); ok {
+		o.delim = strings.TrimSpace(d)
+	} else if m := alterOwnRe.FindStringSubmatch(text); m != nil && m[2] == o.delim {
+		return []byte("ALTER DATABASE " + m[1] + m[2] + string(l[len(text):]))
+	}
+	return l
 }
 
 // redirects are the variables with which a tool finds a server, a user or a database by itself. They are kept from it: what
@@ -819,6 +899,9 @@ func namedDatabases(ctx context.Context, file, dialect string, gz bool) ([]strin
 			return nil, err
 		}
 	}
+	if dialect == "mysql" {
+		r = ownFile(r) // as the program gets it
+	}
 	if names, err = db.NamedDatabases(ctx, r, dialect); err != nil {
 		return nil, err
 	}
@@ -903,7 +986,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			if o.Gzip && f == "p" {
 				args = append(args, "-Z", "6") // plain-format compression needs pg_dump 16+
 			}
-			return dump(plain(o, env, tool.Path, args...), o.File, false, false), nil
+			return dump(plain(o, env, tool.Path, args...), o.File, false, false, nil), nil
 		}
 		if o.Format == "custom" {
 			conn = append(conn, "-d", "dbname='"+strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(d)+"'") // pg_restore without -d prints the script instead of restoring
@@ -912,7 +995,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		// -X: the user's psqlrc can move to another database, or turn AUTOCOMMIT off
 		args := append(append([]string{"-X"}, conn...), "-v", "ON_ERROR_STOP=1")
 		if o.Gzip {
-			return load(plain(o, env, tool.Path, args...), o.File, true), nil
+			return load(plain(o, env, tool.Path, args...), o.File, true, nil), nil
 		}
 		return plain(o, env, tool.Path, append(args, "-f", o.File)...), nil
 	case config.MySQL, config.MariaDB:
@@ -945,10 +1028,10 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 				args = append(args, "--no-data")
 			}
 			args = append(args, "--single-transaction", "--routines", "--events", "--", d)
-			return dump(plain(o, env, tool.Path, args...), o.File, true, o.Gzip), nil
+			return dump(plain(o, env, tool.Path, args...), o.File, true, o.Gzip, ownDatabase), nil
 		}
 		// shortcut: data-only/schema-only cannot filter a restore; they are ignored here.
-		cmd := load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip)
+		cmd := load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip, ownFile)
 		jobsMu.Lock()
 		jobs[cmd].read = mysqlErrors
 		jobsMu.Unlock()
@@ -1055,7 +1138,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if restore {
 			return attach(cmd, cfgJob(&job{note: note, read: mongoCounts})), nil
 		}
-		dump(cmd, o.File, false, false)
+		dump(cmd, o.File, false, false, nil)
 		jobsMu.Lock()
 		jobs[cmd] = cfgJob(jobs[cmd])
 		jobsMu.Unlock()
@@ -1075,7 +1158,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if c.Password != "" { // an empty one is sent, too, and refused
 			env = []string{"REDISCLI_AUTH=" + c.Password}
 		}
-		return dump(plain(o, env, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false), nil
+		return dump(plain(o, env, tool.Path, append(args, "--rdb", o.File+".part")...), o.File, false, false, nil), nil
 	case config.ClickHouse:
 		// shortcut: server-side BACKUP/RESTORE to a disk named "backups" in the server config; File is the
 		// name on that disk, not a local path. Upgrade to a client-side dump if servers lack the disk.
