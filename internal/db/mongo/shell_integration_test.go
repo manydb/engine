@@ -46,6 +46,10 @@ func TestIntegrationShellKeepsLongsAndFields(t *testing.T) {
 	if err := c.FindOne(ctx, bson.D{{Key: "_id", Value: 1}}).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
+	exec(t, s, ctx, `db.`+name+`.insertMany([{_id: 8, u: UUID()}, {_id: 9, u: UUID()}])`, 0) // #730
+	if r := exec(t, s, ctx, `db.`+name+`.find({_id: {$gt: 7}})`, 0); len(r.Rows) != 2 || len(db.FormatValue(r.Rows[0][col(r, "u")])) != 36 || r.Rows[0][col(r, "u")] == r.Rows[1][col(r, "u")] {
+		t.Errorf("new UUIDs: %v", r.Rows)
+	}
 	dec, _ := bson.ParseDecimal128("5.0")
 	if len(got) != 8 || !reflect.DeepEqual(got[3:], bson.D{{Key: "m", Value: int32(3)}, {Key: "d", Value: 5.0}, {Key: "i", Value: int32(5)}, {Key: "l", Value: int64(5)}, {Key: "x", Value: dec}}) {
 		t.Errorf("after the updates: %v", got)

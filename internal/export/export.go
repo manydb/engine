@@ -37,6 +37,7 @@ type Options struct {
 	Format    Format
 	CSV       config.CSV
 	Columns   []string // subset to write; empty = all
+	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle)
 	Gzip      bool     // wrap the writer in gzip (csv/json/sql only)
 	Table     string   // for sql INSERTs / xlsx sheet name
 	Schema    string   // sql only: qualifies Table
@@ -89,6 +90,9 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 	cols, err := sess.Columns(ctx, ref) // OFFSET paging needs a stable order
 	if err != nil {
 		return err
+	}
+	if o.Columns = withInvisible(cols, o); len(o.Columns) > 0 {
+		s.o.Columns = o.Columns
 	}
 	if e, ok := s.e.(*sqlEnc); ok {
 		if o.Columns, err = e.columns(cols, o.Columns); err != nil {
@@ -176,6 +180,20 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			seek = &db.Seek{Column: seekCol, After: last}
 		}
 	}
+}
+
+// withInvisible is the list of columns to export when the INVISIBLE ones are asked for, else the list as it is.
+func withInvisible(cols []db.Column, o Options) []string {
+	if !o.Invisible || !slices.ContainsFunc(cols, func(c db.Column) bool { return c.Invisible }) {
+		return o.Columns
+	}
+	out := slices.Clone(o.Columns)
+	for _, c := range cols {
+		if (len(o.Columns) == 0 || c.Invisible) && !slices.Contains(out, c.Name) {
+			out = append(out, c.Name)
+		}
+	}
+	return out
 }
 
 // order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
@@ -683,6 +701,7 @@ type sqlEnc struct {
 	end   string
 	types []string
 	seq   []string          // postgres, set by Table: serial/identity columns whose sequence is moved past the data
+	left  []string          // set by Table: INVISIBLE columns that the file does not hold
 	keep  bool              // set by Table: the rows carry values of a column the server numbers itself
 	shown map[string]string // set by Table: the types of the columns that are only shown (db.Column.Shown), by name
 	names []string
@@ -694,6 +713,10 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 	computed := map[string]bool{}
 	var out []string
 	for _, c := range cols {
+		if c.Invisible && !slices.Contains(want, c.Name) {
+			e.left = append(e.left, c.Name)
+			continue
+		}
 		if c.Generated() || e.d.Name == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion") {
 			computed[c.Name] = true
 			continue
@@ -742,6 +765,11 @@ func (e *sqlEnc) head(cols, types []string) error {
 		}
 	}
 	e.ins += fmt.Sprintf("INSERT INTO %s (%s)%s VALUES (", t, strings.Join(q, ", "), override)
+	if len(e.left) > 0 {
+		if _, err := fmt.Fprintf(e.w, "-- INVISIBLE columns, not in this file: %s\n", strings.NewReplacer("\n", " ", "\r", " ").Replace(strings.Join(e.left, ", "))); err != nil {
+			return err
+		}
+	}
 	if e.o.Drop {
 		if _, err := fmt.Fprintf(e.w, "DROP TABLE IF EXISTS %s;\n", t); err != nil {
 			return err
@@ -793,6 +821,11 @@ func (e *sqlEnc) lit(v any, typ string) string {
 		}
 		if zoned {
 			return "TIMESTAMP " + e.d.Literal(x)
+		}
+		if e.d.Name == "oracle" { // text is read with the session's decimal character
+			if n, ok := db.OracleDecimal(strings.ToUpper(typ), x); ok {
+				return n
+			}
 		}
 		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
 			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page

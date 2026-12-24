@@ -3,7 +3,9 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -18,8 +20,20 @@ func (d Dialect) textOf(name string) string {
 		return e
 	}
 	col := d.Quote(name)
-	typ, _, _ := strings.Cut(d.oracle[name], "(")
+	typ := d.oracle[name]
+	if i := strings.IndexAny(typ, "( "); i > 0 {
+		typ = typ[:i]
+	}
 	switch typ {
+	case "DATE":
+		return "TO_CHAR(" + col + ", " + oraDay + ")"
+	case "TIMESTAMP": // as the session is told to write them, whatever it was told since
+		if strings.HasSuffix(d.oracle[name], "WITH TIME ZONE") {
+			return "TO_CHAR(" + col + ", 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM')"
+		}
+		return "TO_CHAR(" + col + ", 'YYYY-MM-DD HH24:MI:SS.FF6')"
+	case "NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE":
+		return "TO_CHAR(" + col + ", 'TM9'" + oraDigits
 	case "CLOB", "NCLOB": // LIKE takes them as they are
 		return col
 	case "BLOB":
@@ -103,14 +117,97 @@ func oracleCondition(d Dialect, col, typ string, f Filter, next func(any) string
 	return each(f.Op, "", f.Value), nil
 }
 
-// fineStamp: more digits of a second than the session's date formats read.
-var fineStamp = regexp.MustCompile(`^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{7,9}( [+-]\d\d:\d\d)?$`)
+const (
+	oraDay    = "'YYYY-MM-DD HH24:MI:SS'"
+	oraDigits = ", 'NLS_NUMERIC_CHARACTERS=''.,''')"
+)
 
-// asStamp makes next write such a time as a literal.
-func asStamp(next func(any) string) func(any) string {
+var (
+	// oraNegZone: without a fraction Oracle takes the minus of the offset for a separator and reads 01:02:03 -03:00 as +03:00.
+	oraNegZone = regexp.MustCompile(`^(.*\d:\d\d:\d\d)( -\d.*)$`)
+	oraNumber  = regexp.MustCompile(`^(NUMBER|FLOAT|BINARY_FLOAT|BINARY_DOUBLE)\b`)
+)
+
+// oracleTime is the function that reads the text of a time for a column of type typ. Without one the server reads it by
+// the session's NLS settings, which an ALTER SESSION of the user's changes: a day became a month, or nothing fitted.
+func oracleTime(typ string) (pre, post string, ok bool) {
+	switch {
+	case typ == "DATE":
+		return "TO_DATE(", ", " + oraDay + ")", true
+	case strings.HasPrefix(typ, "TIMESTAMP") && strings.HasSuffix(typ, "WITH TIME ZONE"):
+		return "TO_TIMESTAMP_TZ(", ", 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')", true
+	case strings.HasPrefix(typ, "TIMESTAMP"):
+		return "TO_TIMESTAMP(", ", 'YYYY-MM-DD HH24:MI:SS.FF9')", true
+	}
+	return "", "", false
+}
+
+// OracleDecimal is text with a fraction or an exponent as a literal of a number column of type typ: the server would read
+// the text with the session's decimal character.
+func OracleDecimal(typ, text string) (string, bool) {
+	kind := oraNumber.FindString(typ)
+	if kind == "" || !numberText.MatchString(text) || !strings.ContainsAny(text, ".eE") {
+		return "", false
+	}
+	return strings.TrimSpace(text) + map[string]string{"BINARY_FLOAT": "f", "BINARY_DOUBLE": "d"}[kind], true
+}
+
+// oracleNLS: the server reads text for such a column by the session's settings.
+func oracleNLS(typ string) bool {
+	_, _, ok := oracleTime(typ)
+	return ok || oraNumber.MatchString(typ)
+}
+
+// OracleValue is a new value for a column of type typ in a form that does not depend on the session's NLS settings.
+func OracleValue(typ string, v any) any {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return v
+	}
+	if n, ok := OracleDecimal(typ, s); ok {
+		// a float64 is sent digit by digit, exact up to 15 of them, and all rows of an import then share one statement
+		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && digits(s) <= 15 && (f == 0 || math.Abs(f) > 1e-90 && math.Abs(f) < 1e90) {
+			return BoundAs{Val: Expr(n), Arg: f}
+		}
+		return Expr(n)
+	}
+	if pre, post, ok := oracleTime(typ); ok {
+		return Match{Pre: pre, Val: oraNegZone.ReplaceAllString(s, "$1.0$2"), Post: post}
+	}
+	return v
+}
+
+// digits counts the digits of a number before its exponent.
+func digits(s string) (n int) {
+	s, _, _ = strings.Cut(strings.ToLower(s), "e")
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			n++
+		}
+	}
+	return n
+}
+
+// OracleKey is OracleValue for a value of the key: the whole condition where the value needs a function.
+func OracleKey(typ, col string, v any) any {
+	v = OracleValue(typ, v)
+	if m, ok := v.(Match); ok {
+		m.Pre = col + " = " + m.Pre
+		return m
+	}
+	return v
+}
+
+// oracleNext makes next write the values of a filter that way.
+func oracleNext(typ string, next func(any) string) func(any) string {
 	return func(v any) string {
-		if s, ok := v.(string); ok && fineStamp.MatchString(s) {
-			return "TIMESTAMP '" + s + "'"
+		if s, ok := v.(string); ok {
+			if n, ok := OracleDecimal(typ, s); ok {
+				return n
+			}
+		}
+		if m, ok := OracleValue(typ, v).(Match); ok {
+			return m.Pre + next(m.Val) + m.Post
 		}
 		return next(v)
 	}

@@ -283,6 +283,12 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 			res.Rows = append(res.Rows, append([]any(nil), r...))
 		}
 		return res, nil
+	case strings.HasPrefix(strings.ToLower(stmt), "select id, name from customers"):
+		res := &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id", Type: "int"}, {Name: "name", Type: "text"}}}
+		for _, r := range f.rows {
+			res.Rows = append(res.Rows, append([]any(nil), r[:2]...))
+		}
+		return res, nil
 	case strings.HasPrefix(strings.ToLower(stmt), "select"):
 		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "n", Type: "int"}}, Rows: [][]any{{int64(1)}, {int64(2)}}}, nil
 	}

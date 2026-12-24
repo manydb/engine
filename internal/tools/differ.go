@@ -93,6 +93,14 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		doomed[i], doomed[j] = doomed[j], doomed[i]
 	}
 
+	for i := range d.from { // the keys that are dropped first
+		key := tableKey(d.from[i])
+		for _, fk := range d.from[i].ForeignKeys {
+			if ref := d.refKey(key, fk); ref != key && d.touched(key, fk) && d.old[ref] != nil {
+				d.old[ref].KeysGone = append(d.old[ref].KeysGone, db.ObjRef{Schema: d.from[i].Schema, Name: d.from[i].Name, Args: fk.Name})
+			}
+		}
+	}
 	for i := range d.to { // which tables change at all: a new key into one of them has to wait
 		t := &d.to[i]
 		if o := d.old[tableKey(*t)]; o != nil {

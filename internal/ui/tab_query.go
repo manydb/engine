@@ -42,7 +42,8 @@ type resultView struct {
 	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
-	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
+	cols       []db.Column // of ref
+	otherNames bool        // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
 type queryTab struct {
@@ -678,6 +679,8 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 		return t.showExplain(m)
 	case resultColsMsg:
 		t.applyResultCols(m)
+	case wholeResultMsg:
+		return t.duplicateWhole(m)
 	case colsLoadedMsg:
 		t.cols[m.name] = m.cols
 		delete(t.loading, m.name)
