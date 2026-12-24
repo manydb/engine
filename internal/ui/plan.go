@@ -220,11 +220,15 @@ func (w *Workspace) planned(m plannedMsg) tea.Cmd {
 	} else if why := p.stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
 	}
-	if m.err != nil {
+	var moved *tableMoved
+	if m.err != nil && !errors.As(m.err, &moved) {
 		return w.a.fail(m.err)
 	}
 	if strings.HasPrefix(w.a.toast, "preparing the statements…") {
 		w.a.toast = ""
+	}
+	if t, ok := p.tab.(*tableTab); ok && moved != nil {
+		return w.a.lateDialog(p.began, func() tea.Cmd { return t.askCarry(moved.now) })
 	}
 	return w.a.lateDialog(p.began, func() tea.Cmd { return p.use(m.stmts) })
 }
