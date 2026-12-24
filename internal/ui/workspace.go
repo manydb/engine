@@ -71,6 +71,8 @@ type Workspace struct {
 	names        map[int]string     // tab id -> name set by rename_tab
 	kept         []store.OpenTab    // the stored editors as this workspace read or saved them last
 	saved        *config.Connection // its entry in the list when it was opened; nil once that is gone or leads elsewhere (followConns)
+	tabsSeq      int                // counts the changes of the editors, for keepTabs
+	tabsSince    time.Time          // the first of them that is not stored yet
 	left         string             // the name of its connection, which was deleted
 	renames      int64              // the renames of connections that conn.Name goes by (nameNow)
 	reread       bool               // its tables were read before the connection got a mask or read_only (tighten)

@@ -205,6 +205,9 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			progress(n)
 		}
 		if len(res.Rows) < pageSize {
+			if res.Truncated { // the last page, and the driver says that it is not all
+				return fmt.Errorf("%s has more rows than can be read this way: the file would end after %d", ref.Name, n)
+			}
 			return finish()
 		}
 		if seek = nil; ok { // a key that is not an integer (masked, text, NULL) falls back to OFFSET for the next page

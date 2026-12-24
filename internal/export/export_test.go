@@ -132,6 +132,7 @@ func TestXLSX(t *testing.T) {
 type pager struct {
 	db.Session
 	n, calls int
+	cut      bool // there are more than n
 }
 
 func (p *pager) Caps() db.Capabilities { return db.Capabilities{} } // no dialect: the export pages by OFFSET
@@ -142,7 +143,7 @@ func (p *pager) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 
 func (p *pager) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	p.calls++
-	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}}}
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}}, Truncated: p.cut}
 	for i := q.Offset; i < p.n && i < q.Offset+q.Limit; i++ {
 		r.Rows = append(r.Rows, []any{int64(i)})
 	}
@@ -158,6 +159,10 @@ func TestTablePages(t *testing.T) {
 	}
 	if p.calls != 3 || last != 2500 || strings.Count(b.String(), "\n") != 2501 {
 		t.Errorf("calls=%d last=%d lines=%d", p.calls, last, strings.Count(b.String(), "\n"))
+	}
+	p.cut = true // #985: the driver does not go further, and says so
+	if err := Table(context.Background(), p, db.ObjRef{Name: "t"}, db.FilterSet{}, Options{Format: "csv"}, &b, nil); err == nil || !strings.Contains(err.Error(), "more rows") {
+		t.Errorf("a file that lacks rows is not done: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

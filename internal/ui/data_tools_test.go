@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -287,6 +289,57 @@ func TestSQLiteDiffRunsAgain(t *testing.T) {
 	h.runScript(plan) // its CREATE is refused
 	if one(copies) != "[[1]]" {
 		t.Fatal("a table that the run did not make was dropped")
+	}
+}
+
+// Once a tool has written, the open table shows it, also when the plan broke off half way, and a message says what was done (#917).
+func TestToolReloadsTheOpenTable(t *testing.T) {
+	ref := db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable}
+	changes := []db.Change{{Kind: db.Insert, ObjRef: ref}, {Kind: db.Insert, ObjRef: ref}, {Kind: db.Update, ObjRef: ref}}
+	stmts := []db.Statement{{Text: "INSERT 1", Change: 1}, {Text: "INSERT 2", Change: 2}, {Text: "UPDATE 3", Change: 3}}
+	for _, c := range []struct {
+		name  string
+		err   error
+		shown bool
+		says  string
+	}{
+		{"all", nil, true, "data diff: 2 inserted, 1 updated"},
+		{"half", db.PartlyApplied(errors.New("E11000 duplicate key"), []int{0, 1}), true, "2 of 3 changes saved, 1 not saved"},
+		{"none", db.NothingSaved(errors.New("refused")), false, "refused"},
+	} {
+		h := newHarness(t, nil)
+		edited := editName(h)
+		w := h.a.ws()
+		h.pump(w.openObject(edited.ref, true)) // the same table again, without edits
+		clean := w.tab().(*tableTab)
+		h.prefix("e") // another tab is in front
+		h.fake.failApply = c.err
+		h.pump(w.previewStatements("x", changes, stmts, w.wrote(changes, stmts, "data diff: "+tools.Did(changes))))
+		h.fake.rows = append(slices.Clone(h.fake.rows), append([]any{int64(500), "FROM THE TOOL"}, make([]any, len(h.fake.rows[0])-2)...))
+		h.press("enter")
+		h.want(c.says)
+		if c.err != nil {
+			h.press("esc")
+		}
+		shows := func(tab *tableTab) bool {
+			return slices.ContainsFunc(tab.grid.Rows, func(r *gridRow) bool { return db.FormatValue(r.Orig[1]) == "FROM THE TOOL" })
+		}
+		if shows(clean) != c.shown || clean.behind {
+			t.Errorf("%s: the open table shows the new row: %v", c.name, shows(clean))
+		}
+		if shows(edited) || edited.grid.PendingRows() != 1 || edited.behind != c.shown {
+			t.Errorf("%s: with an unsent edit: new row %v, %d edited rows, behind %v", c.name, shows(edited), edited.grid.PendingRows(), edited.behind)
+		}
+		w.selectTab(slices.Index(w.tabs, tabber(edited)))
+		if !c.shown {
+			h.wantNot("rows changed meanwhile")
+			continue
+		}
+		h.want("rows changed meanwhile")
+		h.run("reload_tab")
+		h.press("y")
+		h.wantNot("rows changed meanwhile")
+		h.want("FROM THE TOOL")
 	}
 }
 

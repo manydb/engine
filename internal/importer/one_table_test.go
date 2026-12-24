@@ -49,10 +49,6 @@ func TestStructureFileKeepsToOneTable(t *testing.T) {
 				}
 				defer s.Close()
 			}
-			batch := 0
-			if c.name == "cockroachdb" { // a table with a foreign key takes no rows before the transaction that made it ends
-				batch = 1
-			}
 			name := fmt.Sprintf("qa_one_%d", rand.IntN(1e9))
 			run := func(q string) *db.Result {
 				t.Helper()
@@ -126,7 +122,7 @@ func TestStructureFileKeepsToOneTable(t *testing.T) {
 					if empty {
 						run(q(there, "DROP TABLE T"))
 					}
-					if err := Run(ctx, s, strings.NewReader(files[kind]), Options{Source: "sql", Driver: c.name, Batch: batch}, nil); err != nil {
+					if err := Run(ctx, s, strings.NewReader(files[kind]), Options{Source: "sql", Driver: c.name}, nil); err != nil {
 						t.Fatalf("%s: %v\n%s", kind, err, files[kind])
 					}
 					if got := rows(there); got != want {
@@ -165,7 +161,7 @@ func TestStructureFileKeepsToOneTable(t *testing.T) {
 				}
 				defer set.SetSchema(ctx, here)
 			}
-			if err := Run(ctx, s, strings.NewReader(mine), Options{Source: "sql", Driver: c.name, Batch: batch}, nil); err != nil {
+			if err := Run(ctx, s, strings.NewReader(mine), Options{Source: "sql", Driver: c.name}, nil); err != nil {
 				t.Fatalf("%v\n%s", err, mine)
 			}
 			if a, b := rows(there), rows(here); a != want || b != other {
