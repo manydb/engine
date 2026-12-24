@@ -62,3 +62,26 @@ func TestOracleTypesWithoutLiterals(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// An INVISIBLE column is in the file only when it was asked for, and a SQL file says that it is not there.
+func TestInvisibleColumns(t *testing.T) {
+	cols := []db.Column{{Name: "ID"}, {Name: "V", Extra: "GENERATED ALWAYS AS (1) VIRTUAL"}, {Name: "S", Invisible: true}}
+	for _, c := range []struct {
+		o    Options
+		want string
+	}{{Options{}, ""}, {Options{Columns: []string{"ID"}}, "ID"}, {Options{Invisible: true}, "ID,V,S"}, {Options{Invisible: true, Columns: []string{"ID"}}, "ID,S"}} {
+		if got := strings.Join(withInvisible(cols, c.o), ","); got != c.want {
+			t.Errorf("%+v: %s", c.o, got)
+		}
+	}
+	var b bytes.Buffer
+	d, _ := db.DialectFor("oracle")
+	e := &sqlEnc{w: &b, d: d, o: Options{Table: "T"}}
+	list, err := e.columns(cols, nil)
+	if err != nil || strings.Join(list, ",") != "ID" {
+		t.Errorf("%v %v", list, err)
+	}
+	if err := e.head(list, []string{"number"}); err != nil || b.String() != "-- INVISIBLE columns, not in this file: S\n" {
+		t.Errorf("%q %v", b.String(), err)
+	}
+}

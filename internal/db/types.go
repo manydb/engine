@@ -118,6 +118,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
+	Invisible    bool   `json:",omitempty"` // Oracle: SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	FK           *ForeignKey
 }

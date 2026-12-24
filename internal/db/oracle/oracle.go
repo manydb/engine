@@ -77,12 +77,15 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-// columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
+// columnSQL: an identity clause takes the place of the default and comes before NOT NULL; INVISIBLE follows the type.
 func columnSQL(c db.Column) string {
-	t := q(c.Name) + " " + c.Type
+	t, extra := q(c.Name)+" "+c.Type, strings.TrimSpace(c.Extra)
+	if n := len(extra) - len("INVISIBLE"); n >= 0 && strings.EqualFold(extra[n:], "INVISIBLE") {
+		t, extra = t+" INVISIBLE", strings.TrimSpace(extra[:n])
+	}
 	switch {
-	case strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED"):
-		t += " " + c.Extra
+	case strings.HasPrefix(strings.ToUpper(extra), "GENERATED"):
+		t += " " + extra
 	case c.HasDef || c.Default != "":
 		t += " DEFAULT " + c.Default
 	}
