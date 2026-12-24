@@ -215,7 +215,7 @@ func (s *Server) saveMigration(ss *session, r *http.Request) (any, error) {
 type dataDiffReq struct {
 	From, To db.ObjRef
 	PK       []string // default: the primary key of From
-	Columns  []string // default: the columns both tables have
+	Columns  []string // default: the columns both tables have; for documents, every field
 }
 
 // dataDiff compares two tables of this connection and plans the changes that turn From into To.
@@ -238,37 +238,23 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	if len(req.PK) == 0 {
-		for _, c := range fc {
-			if c.PK {
-				req.PK = append(req.PK, c.Name)
-			}
-		}
+	key, cols, err := tools.DiffColumns(ss.o.Sess.Caps().Dialect, fc, tc, req.PK)
+	if err != nil && len(req.Columns) == 0 {
+		return nil, bad("%v", err)
 	}
-	if len(req.Columns) == 0 {
-		in := map[string]bool{}
-		for _, c := range tc {
-			in[c.Name] = true
-		}
-		for _, c := range fc {
-			if in[c.Name] {
-				req.Columns = append(req.Columns, c.Name)
-			}
-		}
-	}
-	if len(req.Columns) == 0 {
-		return nil, bad("the tables have no column in common")
+	if len(req.Columns) > 0 {
+		cols = req.Columns
 	}
 	limit := ss.rowLimit()
 	if limit <= 0 {
 		limit = 100000
 	}
 	var sort []db.Sort
-	for _, k := range req.PK {
+	for _, k := range key {
 		sort = append(sort, db.Sort{Column: k})
 	}
 	read := func(ref db.ObjRef) (*db.Result, error) { // limit+1, as the TUI: a table of exactly limit rows is whole
-		return ss.o.Sess.Rows(ctx, db.RowQuery{ObjRef: ref, Sort: sort, Columns: req.Columns, Limit: limit + 1})
+		return ss.o.Sess.Rows(ctx, db.RowQuery{ObjRef: ref, Sort: sort, Columns: cols, Limit: limit + 1})
 	}
 	a, err := read(req.From)
 	if err != nil {
@@ -282,7 +268,10 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if len(a.Rows) > limit || len(b.Rows) > limit {
 		return nil, bad("a table has more than %d rows, the row limit: raise the limit or diff a smaller table", limit)
 	}
-	changes, err := tools.DataDiffChecked(a, b, req.PK, ss.o.Sess.Caps().Dialect, fc)
+	if len(req.Columns) > 0 { // only these are compared, so not the whole documents
+		a.Docs, b.Docs = nil, nil
+	}
+	changes, err := tools.DataDiffChecked(a, b, key, ss.o.Sess.Caps().Dialect, fc)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
