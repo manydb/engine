@@ -13,6 +13,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	_ "manydb/internal/db/dynamodb"
+	_ "manydb/internal/db/elastic"
 	_ "manydb/internal/db/mongo"
 )
 
@@ -87,6 +88,50 @@ func TestDocDiffKeepsTheID(t *testing.T) {
 	}
 }
 
+// #779: the text of a value was compared, so a diff did not end after its plan was sent.
+func TestDocDiffComparesValues(t *testing.T) {
+	cols := []db.Column{{Name: "_id", PK: true}}
+	for _, c := range []struct {
+		dialect, a, b string
+		same          bool
+	}{
+		{"elasticsearch", `{"city":"Oslo","zip":1}`, `{"zip": 1, "city": "Oslo"}`, true},
+		{"elasticsearch", `[1,{"a":[2]}]`, `[ 1, {"a" : [2]} ]`, true},
+		{"elasticsearch", `"é"`, `"\u00e9"`, true},
+		{"elasticsearch", `1e3`, `1000.0`, true},
+		{"elasticsearch", `1`, `1.0`, false},
+		{"elasticsearch", `9007199254740993`, `9007199254740992`, false},
+		{"elasticsearch", `[1,2]`, `[2,1]`, false},
+		{"elasticsearch", `1`, `"1"`, false},
+		{"elasticsearch", `{"a":null}`, `{}`, false},
+		{"elasticsearch", `{"$ns":[1,2]}`, `{"$ns":[2,1]}`, false},
+		{"partiql", `{"$ss":["p","q"]}`, `{"$ss":["q","p"]}`, true},
+		{"partiql", `{"l":[{"$ns":[1,2.50]}]}`, `{"l":[{"$ns":[2.5,1]}]}`, true},
+		{"partiql", `["p","q"]`, `["q","p"]`, false},
+		{"partiql", `{"$ss":["1"]}`, `{"$ns":[1]}`, false},
+		{"partiql", `{"$ss":["a,b"]}`, `{"$ss":["a","b"]}`, false},
+		{"partiql", `12345678901234567890123456789012345678`, `12345678901234567890123456789012345679`, false},
+		{"mongo", `{"a":1,"b":2}`, `{"b":2,"a":1}`, false},
+		{"mongo", `1`, `1.0`, false},
+		{"mongo", `1`, `{"$numberLong":"1"}`, false},
+	} {
+		got, _, err := DataDiffChecked(docs(`{"_id":"x","v":`+c.a+`}`), docs(`{"_id":"x","v":`+c.b+`}`), []string{"_id"}, c.dialect, cols)
+		if err != nil || (len(got) == 0) != c.same {
+			t.Errorf("%s: %s and %s: %+v %v", c.dialect, c.a, c.b, got, err)
+		}
+	}
+	// one _id for the server, whatever the type: neither a new document nor a change of it
+	got, _, err := DataDiffChecked(docs(`{"_id":1,"a":1}`, `{"_id":{"n":2.0}}`), docs(`{"_id":{"$numberLong":"1"},"a":2}`, `{"_id":{"n":2}}`), []string{"_id"}, "mongo", cols)
+	if err != nil || len(got) != 1 || got[0].Kind != db.Update || len(got[0].Set) != 1 {
+		t.Errorf("%+v %v", got, err)
+	}
+	for in, want := range map[string]string{"0": "0", "-0.00": "0", "100": "1e2", "1E2": "1e2", "-1.50": "-15e-1", "+0.05": "5e-2", "10e-1": "1e0", "NaN": "NaN"} {
+		if got := decimal(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+}
+
 func TestDiffColumns(t *testing.T) {
 	a, b := []db.Column{{Name: "id", PK: true}, {Name: "x"}, {Name: "y"}}, []db.Column{{Name: "y"}, {Name: "id"}}
 	if key, cols, err := DiffColumns("postgres", a, b, nil); err != nil || !slices.Equal(key, []string{"id"}) || !slices.Equal(cols, []string{"id", "y"}) {
@@ -120,7 +165,7 @@ func TestDocDiffOnServers(t *testing.T) {
 		{"MANYDB_TEST_URL_DYNAMODB", "dynamodb://manydb:manydb@127.0.0.1:58000/us-east-1", nil, func(from, to string) string {
 			create := `CREATE TABLE "%s" {"keys":[{"name":"id","type":"S"}]}; `
 			return fmt.Sprintf(create, from) + fmt.Sprintf(create, to) + `INSERT INTO "` + from + `" VALUE {'id':'1','a':1,'gone':1}; INSERT INTO "` + from + `" VALUE {'id':'2','big':5}; INSERT INTO "` + from + `" VALUE {'id':'3'};
-				INSERT INTO "` + to + `" VALUE {'id':'1','a':'1','role':'x'}; INSERT INTO "` + to + `" VALUE {'id':'2','big':'q'}; INSERT INTO "` + to + `" VALUE {'id':'4','a':3,'m':{'city':'Oslo','l':[1,'1',NULL]},'s':<<'a','b'>>,'n':<<1,2>>}`
+				INSERT INTO "` + to + `" VALUE {'id':'1','a':'1','role':'x'}; INSERT INTO "` + to + `" VALUE {'id':'2','big':'q'}; INSERT INTO "` + to + `" VALUE {'id':'4','a':3,'m':{'city':'Oslo','l':[1,'1',NULL]},'s':<<'a','b'>>,'n':<<1,2>>}; INSERT INTO "` + from + `" VALUE {'id':'5','s':<<'p','q'>>,'l':[<<1,2>>]}; INSERT INTO "` + to + `" VALUE {'id':'5','s':<<'q','p'>>,'l':[<<2,1>>]}`
 		}, `DROP TABLE "%s"`},
 		{"MANYDB_TEST_URL_MONGODB", "mongodb://manydb:manydb@127.0.0.1:57017/manydb_it_docdiff?authSource=admin", []string{"email"}, func(from, to string) string {
 			return `db.` + from + `.insertMany([{_id:1,email:"ann",plan:"free"},{_id:2,email:"bob"},{_id:3,email:"old",x:1},{_id:4,email:"older"}]);
@@ -131,6 +176,44 @@ func TestDocDiffOnServers(t *testing.T) {
 			return fmt.Sprintf(create, from) + fmt.Sprintf(create, to) + `INSERT INTO "` + from + `" VALUE {'id':'1','email':'ann','plan':'free'}; INSERT INTO "` + from + `" VALUE {'id':'2','email':'bob'}; INSERT INTO "` + from + `" VALUE {'id':'3','email':'old','x':1}; INSERT INTO "` + from + `" VALUE {'id':'4','email':'older'};
 				INSERT INTO "` + to + `" VALUE {'id':'11','email':'ann','plan':'pro'}; INSERT INTO "` + to + `" VALUE {'id':'12','email':'bob'}; INSERT INTO "` + to + `" VALUE {'id':'13','email':'new'}; INSERT INTO "` + to + `" VALUE {'id':'3','email':'third'}`
 		}, `DROP TABLE "%s"`},
+		{"MANYDB_TEST_URL_ELASTICSEARCH", "elasticsearch://elastic:manydb@127.0.0.1:59200", nil, func(from, to string) string {
+			return `POST /` + from + `/_bulk?refresh=true
+{"index":{"_id":"same"}}
+{"name":"x é","address":{"city":"Oslo","zip":1},"n":[1,2],"f":{"d":1000.0}}
+{"index":{"_id":"1"}}
+{"name":"a","gone":1,"address":{"city":"Rome"}}
+{"index":{"_id":"2"}}
+{"name":"b"}
+
+POST /` + to + `/_bulk?refresh=true
+{"index":{"_id":"same"}}
+{"f": {"d": 1e3}, "n": [ 1, 2 ], "address": {"zip": 1, "city": "Oslo"}, "name": "x \u00e9"}
+{"index":{"_id":"1"}}
+{"name": "a", "late": 1e2, "address": {"zip": 2.50, "in": {"d": 1.0}}, "nil": null}
+{"index":{"_id":"3"}}
+{"name": "c",  "address": {"zip": 7}}`
+		}, "DELETE /%s"},
+		{"MANYDB_TEST_URL_ELASTICSEARCH", "elasticsearch://elastic:manydb@127.0.0.1:59200", []string{"email"}, func(from, to string) string {
+			return `POST /` + from + `/_bulk?refresh=true
+{"index":{"_id":"1"}}
+{"email":"ann","plan":"free"}
+{"index":{"_id":"2"}}
+{"email":"bob"}
+{"index":{"_id":"3"}}
+{"email":"old","x":1}
+{"index":{"_id":"4"}}
+{"email":"older"}
+
+POST /` + to + `/_bulk?refresh=true
+{"index":{"_id":"11"}}
+{"email": "ann", "plan": "pro"}
+{"index":{"_id":"12"}}
+{"email": "bob"}
+{"index":{"_id":"13"}}
+{"email": "new"}
+{"index":{"_id":"3"}}
+{"email": "third"}`
+		}, "DELETE /%s"},
 	} {
 		t.Run(e.env, func(t *testing.T) {
 			url := os.Getenv(e.env)
@@ -201,14 +284,23 @@ func TestDocDiffOnServers(t *testing.T) {
 			if err := s.Apply(ctx, stmts); err != nil {
 				t.Fatal(err)
 			}
-			if again := diff(); len(changes) < 4 || len(again) != 0 {
+			if slices.ContainsFunc(stmts, func(st db.Statement) bool {
+				return strings.Contains(st.Shown(), "WHERE \"id\" = '5'") || strings.Contains(st.Shown(), "/same")
+			}) {
+				t.Error("equal documents are changed")
+			}
+			if again := diff(); len(changes) < 3 || len(again) != 0 {
 				t.Errorf("%d changes, then still %+v", len(changes), again)
 			}
 			a, _ := read(from)
 			b, _ := read(to)
-			slices.Sort(a.Docs)
-			slices.Sort(b.Docs)
-			if x, y := strings.Join(a.Docs, "\n"), strings.Join(b.Docs, "\n"); dialect == "partiql" && e.key == nil && x != y {
+			for _, r := range []*db.Result{a, b} {
+				for i := range r.Docs {
+					r.Docs[i] = normal(dialect, r.Docs[i])
+				}
+				slices.Sort(r.Docs)
+			}
+			if x, y := strings.Join(a.Docs, "\n"), strings.Join(b.Docs, "\n"); dialect != "mongo" && e.key == nil && x != y {
 				t.Errorf("got\n%s\nwant\n%s", x, y)
 			}
 		})

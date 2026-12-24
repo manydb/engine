@@ -159,6 +159,60 @@ func TestSQLiteDiffRefuses(t *testing.T) {
 	}
 }
 
+// A copy that a run left behind does not stand in the way of the next one, and is dropped only when it is certain whose it is.
+func TestSQLiteDiffLeftCopy(t *testing.T) {
+	ctx := context.Background()
+	const a, to = "create table a(id integer primary key, v text); insert into a values (1, 'x'), (2, null);", "create table a(id integer primary key, v text not null check (v <> 'zz'))"
+	copied := strings.Replace(to, " a(", ` "manydb_new_a"(`, 1) + ";"
+	diff := func(from db.Session, to string) ([]db.Statement, error) {
+		return SchemaDiff(sqliteTables(t, from), sqliteTables(t, sqliteWith(t, to)), from.PlanTable, "sqlite")
+	}
+
+	s := sqliteWith(t, a)
+	sts, err := diff(s, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(ctx, sts[0].Text, 0); err != nil { // the run ends after the CREATE
+		t.Fatal(err)
+	}
+	if sts, err = diff(s, to); err != nil || sts[0].Text != `DROP TABLE IF EXISTS "manydb_new_a"` || strings.Contains(fmt.Sprint(sts[1:]), `DROP TABLE "manydb_new_a"`) {
+		t.Fatal(sts, err)
+	}
+	if mig, err := PlanMigration(sqliteTables(t, s), sqliteTables(t, sqliteWith(t, to)), s.PlanTable, MigrationOptions{Dialect: "sqlite", Drops: true}); err != nil || strings.Contains(mig.Text(true), `"manydb_new_a" (id`) || len(mig.Left) > 0 {
+		t.Fatal(err, mig)
+	}
+	if err := s.Apply(ctx, sts); err == nil || sqliteRows(t, s, "select * from a order by id") != "[[1 x] [2 <nil>]]" { // the row is still wrong
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(ctx, "update a set v = 'y' where v is null", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, sts); err != nil || sqliteRows(t, s, "select * from a order by id") != "[[1 x] [2 y]]" {
+		t.Fatal(err)
+	}
+	if sts, err = diff(s, to); err != nil || len(sts) > 0 {
+		t.Fatal(sts, err)
+	}
+
+	for name, c := range map[string]struct{ from, to, want string }{
+		"with rows":        {a + copied + "insert into manydb_new_a values (7, 'mine')", to, `a: SQLite can change NOT NULL of column "v" only by making the table again, and the name it needs for that, "manydb_new_a", is taken`},
+		"another table":    {a + "create table manydb_new_a(z int)", to, `"manydb_new_a", is taken`},
+		"nothing to do":    {a + "create table manydb_new_a(z int)", "create table a(id integer primary key, v text)", "manydb_new_a: it is not dropped"},
+		"the rows' only":   {copied + "insert into manydb_new_a values (7, 'x')", to, `a: it is not here, but table "manydb_new_a" is`},
+		"in other letters": {a + strings.Replace(copied, "manydb_new_a", "MANYDB_new_A", 1) + "insert into manydb_new_a values (7, 'mine')", to, `"manydb_new_a", is taken`},
+	} {
+		s := sqliteWith(t, c.from)
+		sts, err := diff(s, c.to)
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(strings.ToLower(fmt.Sprint(sts)), `drop table "manydb_new_a"`) {
+			t.Errorf("%s: %v, want %s\n%v", name, err, c.want, sts)
+		}
+	}
+	if sts, err := diff(sqliteWith(t, "create table manydb_new_z(z int)"), "create table b(z int)"); err != nil || len(sts) != 2 { // no table z: an ordinary table
+		t.Error(sts, err)
+	}
+}
+
 // A connection with masked columns, an audit log or read_only is wrapped, and its diff must be the same one.
 func TestSQLiteDiffGuarded(t *testing.T) {
 	from := sqliteWith(t, "create table e(id integer primary key, email text)")
