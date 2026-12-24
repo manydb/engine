@@ -166,11 +166,15 @@ func TestNullInAParquetFileIsLeftOutOfADocument(t *testing.T) {
 	}
 	kv := func(col string, v any) db.KeyVal { return db.KeyVal{Col: col, Val: v} }
 	for _, d := range []string{"partiql", "mongo", "elasticsearch"} {
+		text, zero := func(s string) any { return db.JSONValue(`"` + s + `"`) }, any(int64(0)) // the file has types
+		if d == "elasticsearch" {                                                              // where the mapping decides
+			text, zero = func(s string) any { return s }, "0"
+		}
 		p := run(d, Options{NullAs: "NIL"})
-		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2")}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", "u3"), kv("g", ""), kv("age", "0")}) || !reflect.DeepEqual(p[3].Set, []db.KeyVal{kv("id", "u4"), kv("g", db.Null)}) {
+		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", text("u2"))}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", text("u3")), kv("g", text("")), kv("age", zero)}) || !reflect.DeepEqual(p[3].Set, []db.KeyVal{kv("id", text("u4")), kv("g", db.Null)}) {
 			t.Errorf("%s: %+v", d, p)
 		}
-		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("age", db.Null)}) || !reflect.DeepEqual(p[2].Set[1], kv("g", db.Null)) {
+		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", text("u2")), kv("g", db.Null), kv("age", db.Null)}) || !reflect.DeepEqual(p[2].Set[1], kv("g", db.Null)) {
 			t.Errorf("%s, empty is NULL: %+v", d, p)
 		}
 	}

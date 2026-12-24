@@ -880,7 +880,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if why := db.ClickHouseHolds(types[kv.Col], kv.Val, s.serverZone); why != "" {
 				return nil, fmt.Errorf("column %q: %s", kv.Col, why)
 			}
-			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
+			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val, s.serverZone)}
 		}
 		if c.Kind == db.Insert {
 			continue

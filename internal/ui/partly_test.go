@@ -131,3 +131,22 @@ func TestPutBackFindsRowsByKey(t *testing.T) {
 		t.Errorf("the copy: %+v", r)
 	}
 }
+
+// The index of a Redis list names a place: an edit goes back only on the element it was made on.
+func TestPutBackOnAListLooksAtTheElement(t *testing.T) {
+	g := &Grid{Editable: true}
+	cols := []gridCol{{Name: "index", PK: true, Place: true}, {Name: "value"}}
+	g.SetData(cols, [][]any{{int64(0), "a"}, {int64(1), "b"}, {int64(2), "c"}})
+	g.row, g.col = 0, 1
+	g.SetCell("A")
+	g.row = 2
+	g.DeleteRows()
+	if ch := g.Changes(db.ObjRef{Name: "l"}); len(ch) != 2 || len(ch[0].Key) != 1 || ch[0].Was[1] != (db.KeyVal{Col: "value", Val: "c"}) || ch[1].Was[1] != (db.KeyVal{Col: "value", Val: "a"}) {
+		t.Errorf("%+v", ch)
+	}
+	keep := g.pendingRows()
+	g.SetData(cols, [][]any{{int64(0), "a"}, {int64(1), "NEW"}, {int64(2), "b"}, {int64(3), "c"}})
+	if lost, _ := g.putBack(keep); lost != 1 || g.PendingRows() != 1 || g.Rows[0].Cur[1] != "A" || g.Rows[2].State != rowClean {
+		t.Errorf("%d lost, %d pending", lost, g.PendingRows())
+	}
+}

@@ -75,7 +75,7 @@ func TestUndoRestoresEveryKindOfChange(t *testing.T) {
 	if got := dump(t, s, "p"); got != before {
 		t.Errorf("undo left\n%s\nwant\n%s", got, before)
 	}
-	if strings.Contains(warn, "changed since") || !strings.Contains(warn, "Only the rows deleted") {
+	if strings.Contains(warn, "changed since") || !strings.HasPrefix(warn, "Only the rows deleted") || Done("x", []string{warn}) != "commit undone: x" {
 		t.Errorf("warnings %q", warn)
 	}
 	if undoOK(t, s, back); dump(t, s, "p") != after {
@@ -97,13 +97,16 @@ func TestUndoWarnsAboutNewerChanges(t *testing.T) {
 	exec(t, s, "INSERT INTO p(id,name) VALUES (3,'again')")
 	cs, w, err := Undo(bg, s, e)
 	warn := strings.Join(w, "\n")
-	for _, want := range []string{"p row id=1 has changed since the commit (name). Undo overwrites", "p row id=9 has changed since the commit (name, len). Undo deletes", "p row id=2 no longer exists", "p row id=3 exists again"} {
+	for _, want := range []string{"Only a part of this commit can be undone: 2 of 4 changed rows cannot be put back", "p row id=1 has changed since the commit (name). Undo overwrites", "p row id=9 has changed since the commit (name, len). Undo deletes", "p row id=2 no longer exists", "p row id=3 exists again"} {
 		if !strings.Contains(warn, want) {
 			t.Errorf("missing %q in %q", want, warn)
 		}
 	}
 	if err != nil || len(cs) != 2 {
 		t.Errorf("%v %v", cs, err)
+	}
+	if got := Done("1 updated, 1 deleted", w); got != "commit undone in part: 1 updated, 1 deleted; 2 of 4 changed rows cannot be put back and stay as they are now" {
+		t.Errorf("said %q", got)
 	}
 	s = open(t, nil, setup...)
 	e = commit(t, s, change(db.Update, "p", key("id", int64(1)), key("name", "X")))

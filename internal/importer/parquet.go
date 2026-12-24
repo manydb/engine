@@ -2,6 +2,7 @@ package importer
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,9 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+
+	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 // spool gives random access to r: a Parquet file is read from its footer, which a stream cannot offer. A file on
@@ -47,12 +51,14 @@ type pqCol struct {
 	kind    parquet.Kind
 	logical string // the logical type as the file spells it: STRING, DATE, TIMESTAMP(...), DECIMAL(p,s), JSON, UUID, ...
 	scale   int    // decimals
+	was     string // what the export says of the column (see export.TypesKey), "" for nothing
 }
 
 // openParquet reads a flat Parquet file: one value per column per row. Text is text, numbers are numbers, dates,
 // times and timestamps become ISO text, decimals exact decimal text, and bytes without a text type stay bytes.
 // shortcut: files with nested columns (lists, structs, maps) are refused; flatten them first.
-func openParquet(r io.Reader) ([]string, func() ([]any, error), error) {
+// info, when it is not nil, gets what is known of the columns.
+func openParquet(r io.Reader, info *[]pqCol) ([]string, func() ([]any, error), error) {
 	ra, size, done, err := spool(r)
 	if err != nil {
 		return nil, nil, err
@@ -68,12 +74,16 @@ func openParquet(r io.Reader) ([]string, func() ([]any, error), error) {
 	}
 	var cols []pqCol
 	var names []string
+	was := map[string]string{}
+	if t, ok := f.Lookup(export.TypesKey); ok {
+		json.Unmarshal([]byte(t), &was) // without it the values are what the file shows
+	}
 	for _, fld := range f.Schema().Fields() {
 		if !fld.Leaf() || fld.Repeated() {
 			done()
 			return nil, nil, fmt.Errorf("column %q is nested (a list, struct or map): only flat Parquet files can be imported", fld.Name())
 		}
-		c := pqCol{name: fld.Name(), kind: fld.Type().Kind()}
+		c := pqCol{name: fld.Name(), kind: fld.Type().Kind(), was: was[fld.Name()]}
 		if lt := fld.Type().LogicalType(); lt != nil {
 			c.logical = strings.ToUpper(lt.String())
 		}
@@ -81,6 +91,9 @@ func openParquet(r io.Reader) ([]string, func() ([]any, error), error) {
 			c.scale, _ = strconv.Atoi(m[2])
 		}
 		cols, names = append(cols, c), append(names, c.name)
+	}
+	if info != nil {
+		*info = cols
 	}
 	rd := parquet.NewReader(f)
 	buf := make([]parquet.Row, 256)
@@ -177,6 +190,51 @@ func (c pqCol) value(v parquet.Value) any {
 		return string(b)
 	}
 	return b
+}
+
+// inDocument is v, a value of the column that is not NULL, for a field of a MongoDB document or a DynamoDB item: with the
+// type that the file gives it, whatever a text looks like. id: the field is a MongoDB _id, whose text can be an ObjectId.
+func (c pqCol) inDocument(v any, dialect string, id bool) any {
+	mongo := dialect == "mongo"
+	quoted := func(s string) any {
+		b, _ := json.Marshal(s) // a string cannot fail
+		return db.JSONValue(b)
+	}
+	switch x := v.(type) {
+	case int64:
+		if mongo && (c.kind == parquet.Int32 || c.was == "int") && int64(int32(x)) == x {
+			return int32(x)
+		}
+	case instant:
+		if mongo { // it keeps milliseconds
+			return db.JSONValue(fmt.Sprintf(`{"$date":{"$numberLong":"%d"}}`, time.Time(x).UnixMilli()))
+		}
+		return quoted(x.plain())
+	case string:
+		l := c.logical
+		switch {
+		case strings.HasPrefix(l, "DECIMAL"), c.kind == parquet.Int64 && strings.HasPrefix(l, "INT("): // that one is past int64
+			if mongo {
+				return db.JSONValue(`{"$numberDecimal":"` + x + `"}`)
+			}
+			return db.JSONValue(x)
+		case l == "UUID" && mongo:
+			return db.JSONValue(`{"$uuid":"` + x + `"}`)
+		case l == "JSON" && json.Valid([]byte(x)):
+			return db.JSONValue(x)
+		case mongo && (c.was == "objectId" || id) && db.IsObjectID(x):
+			if id && c.was == "" { // it is one where the collection has no text ids
+				return x
+			}
+			return db.DocValue(`{"$oid":"` + x + `"}`)
+		case mongo && id:
+			if q, ok := db.QuotedID(x); ok {
+				return q
+			}
+		}
+		return quoted(x)
+	}
+	return v
 }
 
 func stamp(n int64, unit []string) time.Time {

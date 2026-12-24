@@ -49,7 +49,7 @@ func normalize(v any, typ string) any {
 		if isDate(baseType(typ)) {
 			return db.Day(x)
 		}
-		return x
+		return unwrap(x, typ)
 	case fmt.Stringer: // UUID, IPv4/IPv6
 		return x.String()
 	}
@@ -76,6 +76,15 @@ func normalize(v any, typ string) any {
 		}
 	}
 	return fmt.Sprint(rv.Interface())
+}
+
+// unwrap gives a DateTime64 after 11 April 2262 its own time back: the client counts it in 64-bit nanoseconds, which start
+// again in 1677 then. The type begins in 1900, so no other value is that early.
+func unwrap(t time.Time, typ string) time.Time {
+	if strings.Contains(typ, "DateTime64") && t.Year() < 1800 {
+		return t.Add(math.MaxInt64).Add(math.MaxInt64).Add(2) // 2^64 ns
+	}
+	return t
 }
 
 // jsonValue is a container's value as encoding/json should write it: Array(UInt8) as numbers (Go sees bytes and would
@@ -110,7 +119,7 @@ func jsonValue(rv reflect.Value, typ string) any {
 		return jsonValue(reflect.ValueOf(x.Any()), x.Type())
 	case time.Time:
 		if strings.Contains(typ, "DateTime") {
-			return x.Format("2006-01-02 15:04:05.999999999")
+			return unwrap(x, typ).Format("2006-01-02 15:04:05.999999999")
 		}
 		return x.Format(time.DateOnly)
 	case json.Marshaler:
@@ -244,11 +253,33 @@ func keyValue(col, typ string, v any) any {
 	return v
 }
 
+var zoneRe = regexp.MustCompile(`^DateTime.*'([^']+)'\)$`)
+
+// timeText is d as the server reads it for a column of the type t: the client would send toDateTime('...'), which has no
+// fraction and ends in 2106.
+func timeText(t string, d time.Time, serverZone func() *time.Location) string {
+	switch {
+	case isDate(t):
+		return d.Format(time.DateOnly)
+	case !strings.HasPrefix(t, "DateTime") || db.IsDay(d):
+		return db.FormatValue(d)
+	}
+	if m := zoneRe.FindStringSubmatch(t); m == nil {
+		d = d.In(serverZone())
+	} else if zone, err := time.LoadLocation(m[1]); err == nil {
+		d = d.In(zone)
+	}
+	if !strings.HasPrefix(t, "DateTime64") {
+		return d.Format(time.DateTime)
+	}
+	return d.Format("2006-01-02 15:04:05.999999999")
+}
+
 // cellValue turns JSON typed into an array, map or unnamed tuple cell, which is how the grid shows it, into ClickHouse's
 // spelling; the server reads '...' strings only. Anything else is left for the server to judge.
-func cellValue(typ string, v any) any {
-	if d, ok := v.(time.Time); ok && isDate(baseType(typ)) { // the client would send a time of the zone that db.Day names
-		return d.Format(time.DateOnly)
+func cellValue(typ string, v any, serverZone func() *time.Location) any {
+	if d, ok := v.(time.Time); ok {
+		return timeText(baseType(typ), d, serverZone)
 	}
 	s, ok := v.(string)
 	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {

@@ -41,6 +41,13 @@ func TestTextIDsAreQuoted(t *testing.T) {
 			t.Errorf("%v: %q %v, want %q", table, b.String(), err, want)
 		}
 	}
+	// the document under a masked cell does not get into a file in its place
+	hidden := &db.Result{Columns: []db.ResultColumn{{Name: "card"}}, Rows: [][]any{{db.Masked}, {int64(7)}}, Docs: []string{`{"card":"4111-secret"}`, `{"card":7}`}}
+	for _, r := range docCells(hidden, "mongo").Rows[:1] {
+		if r[0] != db.Masked {
+			t.Errorf("a masked cell became %v", r[0])
+		}
+	}
 	if res.Rows[4][0] != "5" {
 		t.Error("the result was changed")
 	}
