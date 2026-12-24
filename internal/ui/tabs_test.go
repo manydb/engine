@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -164,5 +166,35 @@ func TestSavedTabsOfTwoTerminals(t *testing.T) {
 				t.Errorf("after the next start: %q", got)
 			}
 		}
+	}
+}
+
+// Neither the text of a tab that begins with "-- sensitive" nor what it runs is written (#665); the tab beside it is.
+func TestSensitiveTabIsNotStored(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.queryTab().ed.SetText("-- sensitive\nselect 'pw'")
+	h.press("ctrl+end")
+	h.prefix("enter")
+	h.want("select 'pw'")
+	h.run("explain")
+	h.press("esc")
+	h.prefix("e")
+	h.queryTab().ed.SetText("select 1")
+	h.prefix("enter")
+	h.a.ws().close()
+	dir := filepath.Dir(h.a.d.State.Path)
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+		if b, _ := os.ReadFile(p); strings.Contains(string(b), "'pw'") {
+			t.Errorf("%s has it: %s", p, b)
+		}
+		return nil
+	})
+	if l := h.a.d.State.OpenTabs("shop"); len(l) != 1 || l[0].Text != "select 1" {
+		t.Errorf("tabs: %v", l)
+	}
+	if l, _ := h.a.d.Hist.List("shop", "", 0); len(l) != 1 || l[0].SQL != "select 1" {
+		t.Errorf("history: %v", l)
 	}
 }

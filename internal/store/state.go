@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -306,8 +307,23 @@ func (s *State) OpenTabs(conn string) []OpenTab {
 	return append([]OpenTab(nil), s.d.Tabs[conn]...)
 }
 
+var sensitiveRe = regexp.MustCompile(`(?i)^[\s\pZ\x{feff}]*--[\s\pZ]*sensitive\b`)
+
+// Sensitive reports whether the text of an editor asks not to be kept: its first line is the comment "-- sensitive". The
+// web app has the same rule (sensitive in utils/workspaces.ts).
+func Sensitive(text string) bool {
+	line, _, _ := strings.Cut(text, "\n")
+	return sensitiveRe.MatchString(line)
+}
+
+// storable leaves out the editors whose text must not be written.
+func storable(tabs []OpenTab) []OpenTab {
+	return slices.DeleteFunc(slices.Clone(tabs), func(t OpenTab) bool { return t.Kind == "sql" && Sensitive(t.Text) })
+}
+
 // SetOpenTabs replaces the tabs to restore for a connection, whoever saved them; an empty list forgets them.
 func (s *State) SetOpenTabs(conn string, tabs []OpenTab) error {
+	tabs = storable(tabs)
 	return s.do(func(d *stateFile) {
 		if len(tabs) == 0 {
 			delete(d.Tabs, conn)
@@ -316,7 +332,7 @@ func (s *State) SetOpenTabs(conn string, tabs []OpenTab) error {
 		if d.Tabs == nil {
 			d.Tabs = map[string][]OpenTab{}
 		}
-		d.Tabs[conn] = append([]OpenTab(nil), tabs...)
+		d.Tabs[conn] = tabs
 	})
 }
 
@@ -324,11 +340,12 @@ func (s *State) SetOpenTabs(conn string, tabs []OpenTab) error {
 // saved meanwhile stays: a tab it added is kept, a tab only it changed keeps its text, and one that both changed is there
 // twice. A nil was means the program does not know: a tab that is stored already is not added again.
 func (s *State) MergeOpenTabs(conn string, was, mine []OpenTab) error {
+	mine = storable(mine)
 	if was != nil && slices.Equal(was, mine) { // nothing to say: leave what is there
 		return nil
 	}
 	return s.do(func(d *stateFile) {
-		l := mergeTabs(d.Tabs[conn], was, mine)
+		l := storable(mergeTabs(d.Tabs[conn], was, mine)) // an older version may have stored one
 		if len(l) == 0 {
 			delete(d.Tabs, conn)
 			return

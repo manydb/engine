@@ -1,8 +1,10 @@
 package store
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +47,34 @@ func TestMergeOpenTabs(t *testing.T) {
 		}
 		if got := s.OpenTabs("c"); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A tab that begins with "-- sensitive" is in no file (#665), and one that an older version wrote goes with the next save.
+func TestSensitiveTabsAreNotStored(t *testing.T) {
+	for text, want := range map[string]bool{
+		"-- sensitive\nselect 'pw'": true, "  --SENSITIVE: keys\r\nselect 1": true, "\ufeff-- sensitive": true, "--\tsensitive": true,
+		"select 1\n-- sensitive": false, "-- insensitive": false, "-- sensitivexyz": false, "-- not sensitive": false, "": false,
+	} {
+		if got := Sensitive(text); got != want {
+			t.Errorf("%q: %v", text, got)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "state.json")
+	secret, plain := OpenTab{Kind: "sql", Text: "-- sensitive\nselect 'pw'"}, OpenTab{Kind: "sql", Text: "select 1"}
+	os.WriteFile(p, []byte(`{"open_tabs":{"c":[{"kind":"sql","text":"-- sensitive\\nselect 'pw'"}]}}`), 0o600)
+	s, _ := LoadState(p)
+	for i, save := range []func() error{
+		func() error { return s.MergeOpenTabs("c", []OpenTab{}, []OpenTab{secret, plain}) },
+		func() error { return s.MergeOpenTabs("c", []OpenTab{plain}, []OpenTab{secret}) },
+		func() error { return s.SetOpenTabs("c", []OpenTab{secret, plain}) },
+	} {
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(p); strings.Contains(string(b), "pw") {
+			t.Errorf("save %d wrote it: %s", i, b)
 		}
 	}
 }
