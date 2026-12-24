@@ -504,7 +504,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg.(type) {
 	case tea.KeyMsg, tea.MouseMsg, tea.PasteMsg, tea.FocusMsg: // all that says somebody is there; MouseMsg is the wheel too
+		was := a.locked()
+		cmd := a.idleCheck(time.Now()) // it can come before the tick, after a sleep of the computer
 		a.term.lastKey = time.Now()
+		if !was && a.locked() { // it was meant for the screen that is covered now, not for the passcode
+			if _, ok := msg.(tea.FocusMsg); ok {
+				a.term.blurred = false
+			}
+			return a, cmd
+		}
 	}
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
