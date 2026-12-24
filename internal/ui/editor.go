@@ -595,7 +595,7 @@ func (e *Editor) acceptComplete() {
 	if c.Insert != "" {
 		text = strings.TrimRight(c.Insert, "\n")
 	}
-	if c.Kind == "keyword" {
+	if c.Kind == "keyword" && e.Dialect != "mongo" { // ISODate and findOne are not SQL: their case matters
 		if e.Opts.Uppercase {
 			text = strings.ToUpper(text)
 		} else {
