@@ -420,6 +420,24 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+// #1042: a collection without documents says nothing about its _ids, and one that was never looked at neither.
+func TestFirstID(t *testing.T) {
+	ids := map[any]string{"SKU-1": `"SKU-1"`, "5": "5", `"5"`: `"5"`, "65f0c0ffee65f0c0ffee65f0": `{"$oid":"65f0c0ffee65f0c0ffee65f0"}`, `"65f0c0ffee65f0c0ffee65f0"`: `"65f0c0ffee65f0c0ffee65f0"`,
+		db.JSONValue(`"65f0c0ffee65f0c0ffee65f0"`): `"65f0c0ffee65f0c0ffee65f0"`}
+	for v, want := range ids {
+		for _, cache := range []map[string]*colInfo{{}, {"d.c": {types: map[string]string{"_id": "objectId"}, empty: true}}} {
+			st, err := (&session{cur: "d", cache: cache}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: v}}}})
+			if err != nil || st[0].Text != `db.c.insertOne({"_id": `+want+`})` {
+				t.Errorf("%v: %v %v, want %s", v, st, err, want)
+			}
+		}
+	}
+	s := &session{cur: "d", cache: map[string]*colInfo{"d.c": {types: map[string]string{"_id": "objectId"}}}}
+	if _, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: "SKU-1"}}}}); err == nil {
+		t.Error("a text among ObjectIds is not refused")
+	}
+}
+
 func TestPlanAdmin(t *testing.T) {
 	s := &session{}
 	ref := db.ObjRef{Name: "my coll"}
