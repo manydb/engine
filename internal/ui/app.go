@@ -468,6 +468,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case tea.KeyMsg, tea.MouseMsg, tea.PasteMsg, tea.FocusMsg: // all that says somebody is there; MouseMsg is the wheel too
+		a.term.lastKey = time.Now()
+	}
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
@@ -614,10 +618,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case tea.KeyPressMsg:
-		a.term.lastKey = time.Now()
 		return a, a.key(m)
 	case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseMotionMsg:
-		a.term.lastKey = time.Now()
 		return a, a.mouse(msg.(tea.MouseMsg))
 	case tea.MouseWheelMsg:
 		// the wheel is three arrow keys (the terminal convention), so every pane and dialog
