@@ -150,11 +150,28 @@ func TestTableSettingsCockroach(t *testing.T) {
 			to += strings.Replace(fmt.Sprintf(table, n, b[0], b[1], b[2]), "q int", "q int, more int DEFAULT 4", 1)
 		}
 	}
-	s, a, b := ownPair(t, env, url, from+"CREATE TABLE ttl (id int PRIMARY KEY)", to+fmt.Sprintf(table, "fresh", " (START 100 INCREMENT 7)", " (MINVALUE -5)", "'n'")+"CREATE TABLE ttl (id int PRIMARY KEY) WITH (ttl_expire_after = '3 days'); ALTER TABLE ttl ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON ttl USING (id > 1); COMMENT ON TABLE ttl IS 'x'")
+	s, a, b := ownPair(t, env, url, from+"CREATE TABLE ttl (id int PRIMARY KEY)", to+fmt.Sprintf(table, "fresh", " (START 100 INCREMENT 7)", " (MINVALUE -5)", "'n'")+"CREATE TABLE ttl (id int PRIMARY KEY) WITH (ttl_expire_after = '3 days'); ALTER TABLE ttl ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON ttl USING (id > 1); COMMENT ON TABLE ttl IS 'x'; CREATE SEQUENCE free START 5 INCREMENT 3;")
 	thereAndBack(t, s, s, a, b, "its policy", "its row security", "its storage parameter ttl ", "its storage parameter ttl_expire_after")
 	runScript(t, s, "INSERT INTO t01 (q) VALUES (2)")
 	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t01 ORDER BY q").Rows); got != "[[1 1 1] [2 2 2]]" {
 		t.Errorf("the rows are %s", got)
+	}
+}
+
+// #971: a new sequence without an owner, a domain and a composite type are made before the tables that need them, in the order they
+// need each other, and dropped again after them.
+func TestSequencesAndDomainsPostgres(t *testing.T) {
+	const env, url = "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+	s, a, b := ownPair(t, env, url, `CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (id int); INSERT INTO t VALUES (4); CREATE TABLE has (counter_seq int)`,
+		`CREATE TYPE mood AS ENUM ('ok', 'new'); CREATE SEQUENCE "z Seq" INCREMENT BY 3 START WITH 30 CYCLE MAXVALUE 99; CREATE DOMAIN a_last AS int DEFAULT nextval('"z Seq"') CHECK (VALUE > 0) NOT NULL;
+		CREATE DOMAIN name_c AS text COLLATE "C" DEFAULT 'it''s'; CREATE DOMAIN b_mood AS mood DEFAULT 'new'; CREATE TYPE comp AS (x a_last, y name_c, z text COLLATE "POSIX");
+		CREATE TABLE t (id int, d a_last, m b_mood, c comp); CREATE TABLE n (id int DEFAULT nextval('"z Seq"'), c comp[]); CREATE TABLE has (counter_seq int)`)
+	m := thereAndBack(t, s, s, a, b)
+	if !strings.Contains(m.Text(false), "NOTE: a statement below uses the value") {
+		t.Error("the new value has no note")
+	}
+	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t").Rows); got != "[[4]]" {
+		t.Error(got)
 	}
 }
 
