@@ -317,7 +317,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	names, states := []rowCol{}, map[string]string{}
 	for i, c := range out {
 		states[c.Name] = readAs(c.Name, c.Type)
-		out[i].ServerText = strings.HasPrefix(states[c.Name], "toString(")
+		out[i].ServerText = strings.Contains(states[c.Name], "toString(")
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
 			names = append(names, rowCol{c.Name, c.Type})
 		}

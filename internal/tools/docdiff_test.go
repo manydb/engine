@@ -31,10 +31,10 @@ func TestDocDiff(t *testing.T) {
 	to := docs(`{"_id":1,"a":"1","role":null}`, `{"_id":2,"a":1,"b":{"x":1}}`, `{"_id":"3","late":{"$numberLong":"5"}}`, `{"_id":4,"a":1,"n":[1]}`)
 	got, _, err := DataDiffChecked(from, to, []string{"_id"}, "mongo", cols)
 	want := []db.Change{
-		{Kind: db.Delete, Key: []db.KeyVal{{Col: "_id", Val: "cell2"}}},
 		{Kind: db.Update, Key: []db.KeyVal{{Col: "_id", Val: "cell0"}}, Set: []db.KeyVal{{Col: "a", Val: db.DocValue(`"1"`)}, {Col: "role", Val: db.DocValue("null")}, {Col: "gone", Val: db.Default}}},
 		{Kind: db.Insert, Set: []db.KeyVal{{Col: "_id", Val: db.DocValue(`"3"`)}, {Col: "late", Val: db.DocValue(`{"$numberLong":"5"}`)}}},
 		{Kind: db.Update, Key: []db.KeyVal{{Col: "_id", Val: "cell3"}}, Set: []db.KeyVal{{Col: "n", Val: db.DocValue("[1]")}}},
+		{Kind: db.Delete, Key: []db.KeyVal{{Col: "_id", Val: "cell2"}}},
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("%v\ngot  %+v\nwant %+v", err, got, want)
@@ -47,6 +47,43 @@ func TestDocDiff(t *testing.T) {
 	}
 	if got, _, err = DataDiffChecked(docs(), docs(`{"_id":1,"a":{"b":2}}`), []string{"_id"}, "mongo", nil); err != nil || len(got) != 1 || len(got[0].Set) != 2 {
 		t.Errorf("into an empty collection: %+v %v", got, err)
+	}
+}
+
+// #778: matched by another field, a document was to get the _id of the other one, which no server does, after the deletes.
+func TestDocDiffKeepsTheID(t *testing.T) {
+	cols := []db.Column{{Name: "_id", PK: true}, {Name: "email"}}
+	id := func(cell string) []db.KeyVal { return []db.KeyVal{{Col: "_id", Val: cell}} }
+	set := func(col, val string) db.KeyVal { return db.KeyVal{Col: col, Val: db.DocValue(val)} }
+	from := docs(`{"_id":1,"email":"ann","plan":"free"}`, `{"_id":2,"email":"bob"}`, `{"_id":3,"email":"old","x":1}`)
+	for _, c := range []struct {
+		name string
+		to   *db.Result
+		want []db.Change
+		err  string
+	}{
+		{"nothing but the _id differs", docs(`{"_id":11,"email":"ann","plan":"free"}`, `{"_id":12,"email":"bob"}`, `{"_id":13,"email":"old","x":1}`), nil, ""},
+		{"the deletes go last", docs(`{"_id":11,"email":"ann","plan":"pro"}`, `{"_id":12,"email":"bob"}`, `{"_id":13,"email":"new"}`), []db.Change{
+			{Kind: db.Update, Key: id("cell0"), Set: []db.KeyVal{set("plan", `"pro"`)}},
+			{Kind: db.Insert, Set: []db.KeyVal{set("_id", "13"), set("email", `"new"`)}},
+			{Kind: db.Delete, Key: id("cell2")}}, ""},
+		{"a new document with the _id of one that goes", docs(`{"_id":11,"email":"ann","plan":"free"}`, `{"_id":3,"email":"new"}`), []db.Change{
+			{Kind: db.Update, Key: id("cell2"), Set: []db.KeyVal{set("email", `"new"`), {Col: "x", Val: db.Default}}},
+			{Kind: db.Delete, Key: id("cell1")}}, ""},
+		{"a new document with the _id of one that stays", docs(`{"_id":11,"email":"ann","plan":"free"}`, `{"_id":1,"email":"new"}`), nil, `its _id 1 belongs to the document with email "ann"`},
+	} {
+		got, _, err := DataDiffChecked(from, c.to, []string{"email"}, "mongo", cols)
+		if !reflect.DeepEqual(got, c.want) || (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
+			t.Errorf("%s: %v\ngot  %+v\nwant %+v", c.name, err, got, c.want)
+		}
+	}
+	m := `"` + db.Masked + `"`
+	got, left, err := DataDiffChecked(from, docs(`{"_id":11,"email":"ann","plan":"free"}`, `{"_id":12,"email":"bob"}`, `{"_id":3,"email":"new","x":`+m+`}`), []string{"email"}, "mongo", cols)
+	if err != nil || len(got) != 0 || left.Rows != 1 || left.Kept != 1 {
+		t.Errorf("a masked value left in another document: %+v %+v %v", got, left, err)
+	}
+	if _, _, err = DataDiffChecked(docs(`{"_id":`+m+`,"email":"a"}`), docs(`{"_id":`+m+`,"email":"b"}`), []string{"email"}, "mongo", cols); err == nil {
+		t.Error("a masked _id names no document")
 	}
 }
 
@@ -71,18 +108,28 @@ func TestDocDiffOnServers(t *testing.T) {
 	ctx := context.Background()
 	for _, e := range []struct {
 		env, url string
+		key      []string
 		fill     func(from, to string) string
 		drop     string
 	}{
-		{"MANYDB_TEST_URL_MONGODB", "mongodb://manydb:manydb@127.0.0.1:57017/manydb_it_docdiff?authSource=admin", func(from, to string) string {
+		{"MANYDB_TEST_URL_MONGODB", "mongodb://manydb:manydb@127.0.0.1:57017/manydb_it_docdiff?authSource=admin", nil, func(from, to string) string {
 			return `db.` + from + `.insertMany([{_id:1,a:1,gone:1},{_id:2,a:"5",d:1.5},{_id:3,x:1}]);
 				db.` + to + `.insertMany([{_id:1,a:"1",role:"admin"},{_id:2,a:5,d:NumberLong(7)},{_id:"3",when:ISODate("2024-01-01"),t:"2024-01-01T00:00:00Z",n:null,o:{"b":[1,2.0,{"c":ObjectId()}]},"p.q":1,raw:BinData(4,"AAAAAAAAAAAAAAAAAAAAAA==")}]);
 				for (let i = 10; i < 160; i++) { db.` + from + `.insertOne({_id:i,a:1}); db.` + to + `.insertOne(i < 150 ? {_id:i,a:1} : {_id:i,a:1,late:i}) }`
 		}, "db.%s.drop()"},
-		{"MANYDB_TEST_URL_DYNAMODB", "dynamodb://manydb:manydb@127.0.0.1:58000/us-east-1", func(from, to string) string {
+		{"MANYDB_TEST_URL_DYNAMODB", "dynamodb://manydb:manydb@127.0.0.1:58000/us-east-1", nil, func(from, to string) string {
 			create := `CREATE TABLE "%s" {"keys":[{"name":"id","type":"S"}]}; `
 			return fmt.Sprintf(create, from) + fmt.Sprintf(create, to) + `INSERT INTO "` + from + `" VALUE {'id':'1','a':1,'gone':1}; INSERT INTO "` + from + `" VALUE {'id':'2','big':5}; INSERT INTO "` + from + `" VALUE {'id':'3'};
 				INSERT INTO "` + to + `" VALUE {'id':'1','a':'1','role':'x'}; INSERT INTO "` + to + `" VALUE {'id':'2','big':'q'}; INSERT INTO "` + to + `" VALUE {'id':'4','a':3,'m':{'city':'Oslo','l':[1,'1',NULL]},'s':<<'a','b'>>,'n':<<1,2>>}`
+		}, `DROP TABLE "%s"`},
+		{"MANYDB_TEST_URL_MONGODB", "mongodb://manydb:manydb@127.0.0.1:57017/manydb_it_docdiff?authSource=admin", []string{"email"}, func(from, to string) string {
+			return `db.` + from + `.insertMany([{_id:1,email:"ann",plan:"free"},{_id:2,email:"bob"},{_id:3,email:"old",x:1},{_id:4,email:"older"}]);
+				db.` + to + `.insertMany([{_id:11,email:"ann",plan:"pro"},{_id:12,email:"bob"},{_id:13,email:"new"},{_id:3,email:"third"}])`
+		}, "db.%s.drop()"},
+		{"MANYDB_TEST_URL_DYNAMODB", "dynamodb://manydb:manydb@127.0.0.1:58000/us-east-1", []string{"email"}, func(from, to string) string {
+			create := `CREATE TABLE "%s" {"keys":[{"name":"id","type":"S"}]}; `
+			return fmt.Sprintf(create, from) + fmt.Sprintf(create, to) + `INSERT INTO "` + from + `" VALUE {'id':'1','email':'ann','plan':'free'}; INSERT INTO "` + from + `" VALUE {'id':'2','email':'bob'}; INSERT INTO "` + from + `" VALUE {'id':'3','email':'old','x':1}; INSERT INTO "` + from + `" VALUE {'id':'4','email':'older'};
+				INSERT INTO "` + to + `" VALUE {'id':'11','email':'ann','plan':'pro'}; INSERT INTO "` + to + `" VALUE {'id':'12','email':'bob'}; INSERT INTO "` + to + `" VALUE {'id':'13','email':'new'}; INSERT INTO "` + to + `" VALUE {'id':'3','email':'third'}`
 		}, `DROP TABLE "%s"`},
 	} {
 		t.Run(e.env, func(t *testing.T) {
@@ -130,7 +177,7 @@ func TestDocDiffOnServers(t *testing.T) {
 			diff := func() []db.Change {
 				a, fc := read(from)
 				b, tc := read(to)
-				key, _, err := DiffColumns(dialect, fc, tc, nil)
+				key, _, err := DiffColumns(dialect, fc, tc, e.key)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -161,7 +208,7 @@ func TestDocDiffOnServers(t *testing.T) {
 			b, _ := read(to)
 			slices.Sort(a.Docs)
 			slices.Sort(b.Docs)
-			if x, y := strings.Join(a.Docs, "\n"), strings.Join(b.Docs, "\n"); dialect == "partiql" && x != y {
+			if x, y := strings.Join(a.Docs, "\n"), strings.Join(b.Docs, "\n"); dialect == "partiql" && e.key == nil && x != y {
 				t.Errorf("got\n%s\nwant\n%s", x, y)
 			}
 		})
