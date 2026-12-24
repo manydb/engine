@@ -62,6 +62,9 @@ type Options struct {
 	// Delimiters: PreviewContext writes here what it finds out about the delimiter of a csv file, also when it fails.
 	Delimiters *Delimiters
 
+	// Note, when set, is told once what the import did with the file that the user should know, for the summary.
+	Note func(string)
+
 	pq   *[]pqCol // parquet, set by Run: the columns of the file
 	line *int     // csv, set by Run: the line on which the last row read starts
 }
@@ -682,13 +685,18 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
 	inTx := false
+	keptZero := "" // what Note says of a 0 in the AUTO_INCREMENT column
 	step := func(stmts []db.Statement, rows int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := ap.Apply(ctx, stmts); err != nil {
 			if rows > 0 {
-				err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
+				if at := failedRow(stmts, err); at > 0 {
+					err = fmt.Errorf("row %d: %w (%s)", p.Rows+at, err, keptZero)
+				} else {
+					err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
+				}
 				if p.Rows > 0 && !inTx {
 					err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, p.Rows)
 				}
@@ -888,6 +896,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					keepIdentity = true
 					fixed = append(fixed, t)
 				}
+				if c.AutoIncrement() { // a 0 of the file is a 0 (see db.KeepZero); NULL asks for the next number
+					keepIdentity = true
+					keptZero = "0 in column " + c.Name + " is kept as 0"
+				}
 			}
 			left++
 		}
@@ -1010,7 +1022,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 
 	var changes []db.Change
-	size := 0
+	size, noted := 0, false
 	flush := func() error {
 		if len(changes) == 0 {
 			return nil
@@ -1029,6 +1041,10 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		}
 		if err != nil {
 			return err
+		}
+		if !noted && o.Note != nil && slices.ContainsFunc(stmts, isKeepZero) {
+			noted = true
+			o.Note(keptZero)
 		}
 		stmts = upsert(stmts, o.OnConflict, dialect, pk, setCols)
 		n := len(changes)
@@ -1089,6 +1105,23 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 			}
 		}
 	}
+}
+
+func isKeepZero(st db.Statement) bool { return st.Text == db.KeepZero }
+
+// failedRow is which row of the batch stmts ended with err, counted from 1, when lines around a 0 (db.KeepZero) make the number of
+// the statement another one. 0 = there are none, or the driver does not say where it stopped.
+func failedRow(stmts []db.Statement, err error) (n int64) {
+	done := len(db.Done(err))
+	if done == 0 || done >= len(stmts) || !slices.ContainsFunc(stmts[:done], isKeepZero) {
+		return 0
+	}
+	for _, st := range stmts[:done+1] {
+		if st.Row != nil {
+			n++
+		}
+	}
+	return n
 }
 
 // planDocs plans a batch for a document engine. A row that cannot be stored stops the import; the error names it with at,
