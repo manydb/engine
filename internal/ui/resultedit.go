@@ -375,8 +375,15 @@ func resultHint(th Theme, km *keymap.Map, rv *resultView) string {
 	case rv != nil && rv.chart:
 		return th.chips("b", "add to a board", "m", "message", "[ ]", "result tab", "p", "pin", "Esc", "editor")
 	}
-	if rv != nil && rv.grid != nil && rv.grid.Editable {
-		return th.chips("↵", "edit", "[ ]", "result tab", boundKey(km, keymap.Results, "commit"), "commit", "Esc", "editor")
+	if rv == nil || rv.grid == nil {
+		return th.chips("[ ]", "result tab", "Esc", "editor")
 	}
-	return th.chips("↵", "quick look", "[ ]", "result tab", "p", "pin", "/", "find", "Esc", "editor")
+	if rv.grid.Editing() {
+		return th.chips(cellEditKeys...)
+	}
+	enter := rv.grid.enterDoes(rv.grid.Editable)
+	if rv.grid.Editable {
+		return th.chips(keyIf("↵", enter), enter, "[ ]", "result tab", boundKey(km, keymap.Results, "commit"), "commit", "Esc", "editor")
+	}
+	return th.chips(keyIf("↵", enter), enter, "[ ]", "result tab", "p", "pin", "/", "find", "Esc", "editor")
 }

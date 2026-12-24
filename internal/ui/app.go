@@ -1198,6 +1198,9 @@ func (a *App) contextHintPairs() []string {
 		return p
 	}
 	k := func(action string) string { return boundKey(a.d.Keys, a.context(), action) } // "" = no key: renderHints leaves it out
+	if w := a.ws(); w != nil && w.consoleFocused() && w.con.searching {
+		return append(slices.Clone(consoleFindKeys), k("help"), "help")
+	}
 	var pairs []string
 	switch a.context() {
 	case keymap.Grid:
@@ -1215,10 +1218,15 @@ func (a *App) contextHintPairs() []string {
 				pairs = []string{"Esc", "editor"}
 			case rv.chart:
 				pairs = []string{k("chart"), "rows", "Esc", "editor"}
+			case rv.grid != nil && rv.grid.Editing():
+				pairs = slices.Clone(cellEditKeys)
 			}
 		}
 	case keymap.Sidebar:
 		pairs = []string{"↵", "open", "/", "find", "m", "menu", k("new_query_tab"), "sql"}
+		if a.ws().sb.searching {
+			pairs = slices.Clone(searchKeys)
+		}
 	case keymap.FilterBar:
 		pairs = []string{"↵", "apply", "Tab", "field", "Esc", "hide"}
 	case keymap.Structure:
@@ -1229,16 +1237,27 @@ func (a *App) contextHintPairs() []string {
 			if len(a.d.Conns) == 0 {
 				pairs = []string{"↵", "new"}
 			}
+			if a.welcome.searching {
+				pairs = slices.Clone(searchKeys)
+			}
 		}
 	}
 	if w := a.ws(); w != nil { // T-P3-14: a read-only view edits nothing; the assistant runs nothing
 		switch t := w.tab().(type) {
 		case *tableTab:
-			if a.context() == keymap.Grid && t.noEdits() {
-				pairs = []string{"↵", "quick look", k("filters"), "filter", k("new_query_tab"), "sql"}
-			}
-			if a.context() == keymap.Structure && t.noDesign() {
+			g, enter := t.hintGrid(), t.enterDoes()
+			switch ctx := a.context(); {
+			case ctx != keymap.Grid && ctx != keymap.Structure:
+			case g != nil && g.Editing():
+				pairs = slices.Clone(cellEditKeys)
+			case ctx == keymap.Grid && !t.editable():
+				pairs = []string{keyIf("↵", enter), enter, k("filters"), "filter", k("new_query_tab"), "sql"}
+			case ctx == keymap.Structure && t.noDesign():
 				pairs = []string{k("new_query_tab"), "sql"}
+			case enter == "":
+				pairs = pairs[2:]
+			default:
+				pairs[1] = enter
 			}
 			if a.context() == keymap.Global {
 				pairs = t.viewKeys()

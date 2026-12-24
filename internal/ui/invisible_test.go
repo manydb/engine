@@ -39,3 +39,27 @@ func TestInvisibleColumnStaysOutOfTheGrid(t *testing.T) {
 		t.Error("rows without a key are matched on every value, and one is not there")
 	}
 }
+
+// Several tables at once: which of them have such a column is not known, so Oracle is asked about all of them.
+func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.moreCols = []db.Column{{Name: "secret", Type: "NUMBER", Invisible: true}}
+	refs := []db.ObjRef{{Schema: "public", Name: "customers", Kind: db.KindTable}}
+	h.pump(h.a.ws().exportTables(refs))
+	h.want("one file each")
+	h.wantNot("INVISIBLE")
+	h.press("esc")
+	h.a.ws().caps.Dialect = "oracle"
+	for _, on := range []string{"false", "true"} {
+		h.pump(h.a.ws().exportTables(refs))
+		h.want("Include INVISIBLE columns, if any")
+		setField(t, h, "folder", t.TempDir())
+		setField(t, h, "invisible", on)
+		h.press("enter")
+		h.want(map[string]string{"false": "exported 1 table", "true": `no column "secret"`}[on]) // the fake's rows have none
+		if got := slices.Contains(h.fake.lastQuery.Columns, "secret"); got != (on == "true") {
+			t.Errorf("%s: %+v", on, h.fake.lastQuery)
+		}
+	}
+}
