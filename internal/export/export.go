@@ -455,7 +455,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 		if null == "" {
 			null = o.CSV.NullAs
 		}
-		s.e = &csvEnc{w: w, c: o.CSV, safe: !o.RawFormulas, noHead: o.NoHeader, null: null}
+		s.e = &csvEnc{w: w, c: o.CSV, safe: !o.RawFormulas, noHead: o.NoHeader, null: null, mixed: o.Dialect == "sqlite"}
 	case "json":
 		s.e = &jsonEnc{w: w, bq: o.Dialect == "bigquery"}
 	case "sql":
@@ -700,6 +700,35 @@ type csvEnc struct {
 	null   string
 	num    []bool // exact numeric columns: they arrive as text and still take the decimal separator
 	padded []bool // ClickHouse's FixedString: the NULs that the server fills a short value up with are left out, it adds them again
+	mixed  bool   // SQLite: a binary column can hold a text
+	bin    []bool // with mixed: the binary columns
+}
+
+// readsBinary: s is one backslash or more, then x and hex digits for whole bytes.
+func readsBinary(s string) bool {
+	digits, ok := strings.CutPrefix(strings.TrimLeft(s, `\`), "x")
+	if !ok || s[0] != '\\' {
+		return false
+	}
+	_, err := hex.DecodeString(digits)
+	return err == nil
+}
+
+// markText is s, a text in a binary column, for a CSV file. Binary data is \x and hex digits there, so a text that reads the same gets
+// one more backslash, and so does one that has several, or the import would take one away.
+func markText(s string) string {
+	if readsBinary(s) {
+		return `\` + s
+	}
+	return s
+}
+
+// MarkedText undoes it for a cell that goes into a binary column. ok is false for a cell without the mark.
+func MarkedText(s string) (text string, ok bool) {
+	if strings.HasPrefix(s, `\\`) && readsBinary(s) {
+		return s[1:], true
+	}
+	return s, false
 }
 
 // Neutralize defuses a spreadsheet formula for callers outside this package (the clipboard CSV).
@@ -757,8 +786,9 @@ func (e *csvEnc) write(cells []string) error {
 }
 
 func (e *csvEnc) head(cols, types []string) error {
-	e.num, e.padded = make([]bool, len(types)), make([]bool, len(types))
+	e.num, e.padded, e.bin = make([]bool, len(types)), make([]bool, len(types)), make([]bool, len(types))
 	for i, t := range types {
+		e.bin[i] = e.mixed && holdsBytes(t)
 		e.num[i] = exactNumber(t)
 		e.padded[i] = strings.Contains(t, "fixedstring(")
 	}
@@ -783,6 +813,8 @@ func (e *csvEnc) row(vals []any) error {
 		}
 		if s, ok := v.(string); ok && e.padded[i] {
 			v = strings.TrimRight(s, "\x00")
+		} else if ok && e.bin[i] {
+			v = markText(s)
 		}
 		if e.safe {
 			cells[i] = NeutralizeValue(v)
@@ -855,7 +887,7 @@ type jsonEnc struct {
 func (e *jsonEnc) head(cols, types []string) error {
 	e.raw, e.bin = make([]bool, len(types)), make([]bool, len(types))
 	for i, t := range types {
-		e.bin[i] = slices.ContainsFunc(BinaryTypes, func(p string) bool { return strings.Contains(t, p) })
+		e.bin[i] = holdsBytes(t)
 		e.raw[i] = strings.Contains(t, "json") || e.bq && (strings.HasPrefix(t, "array<") || strings.HasPrefix(t, "struct<"))
 	}
 	names := distinct(cols)
@@ -917,6 +949,11 @@ func (e *jsonEnc) row(vals []any) error {
 
 // BinaryTypes are parts of the names of the types that hold bytes.
 var BinaryTypes = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+
+// holdsBytes: typ, in lower case, is one of them.
+func holdsBytes(typ string) bool {
+	return slices.ContainsFunc(BinaryTypes, func(p string) bool { return strings.Contains(typ, p) })
+}
 
 // Bytes are written as \x and hex digits, and a text can read the same. How the first two characters are escaped says which it
 // was; to any other reader of JSON all of them are the same string. A binary value in a binary column has no such mark ("\\x00ff"):
