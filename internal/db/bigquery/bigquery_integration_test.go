@@ -1,11 +1,13 @@
 package bigquery
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -190,5 +192,91 @@ func TestIntegrationBlocks(t *testing.T) {
 	run("BEGIN SELECT 1; DELETE FROM main." + name + " WHERE id = 1; END;")
 	if res := run("SELECT id FROM main." + name); len(res.Rows) != 1 || res.Rows[0][0] != int64(2) {
 		t.Errorf("rows left: %v", res.Rows)
+	}
+}
+
+// #860: a row without a key is found by all of its values, also the lists, records and JSON, and only when it is the only one.
+func TestIntegrationKeylessEdits(t *testing.T) {
+	s, name := openEmulator(t)
+	run := func(text string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, text, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		return r
+	}
+	run("CREATE TABLE main." + name + " (id INT64, name STRING, tags ARRAY<STRING>, s STRUCT<a INT64, b STRING>, j JSON, ts TIMESTAMP, f FLOAT64)")
+	run("INSERT INTO main." + name + ` VALUES (1, 'a', ['x','it\'s'], STRUCT(1,'q'), JSON '{"a":1,"b":[1.5]}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(1, 'a', ['x','y'], STRUCT(1,'q'), JSON '{"a":1,"b":[1.5]}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(1, 'a', ['x','it\'s'], STRUCT(1,'q'), JSON '{"a":2}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(2, 'twice', [], NULL, NULL, NULL, NULL), (2, 'twice', [], NULL, NULL, NULL, NULL), (3, 'empty', [], NULL, NULL, NULL, NULL)`)
+	ref := db.ObjRef{Schema: "main", Name: name}
+	find := func(match func(r []any) bool) (key []db.KeyVal) {
+		t.Helper()
+		res, err := s.Rows(ctx, db.RowQuery{ObjRef: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range res.Rows {
+			if match(r) {
+				key = nil
+				for i, c := range res.Columns {
+					v := r[i]
+					if at, ok := v.(time.Time); ok { // the browser sends the text of the cell
+						v = db.FormatValue(at)
+					}
+					if v == nil {
+						v = db.Null
+					}
+					key = append(key, db.KeyVal{Col: c.Name, Val: v})
+				}
+			}
+		}
+		if key == nil {
+			t.Fatalf("no such row in %v", res.Rows)
+		}
+		return key
+	}
+	apply := func(c db.Change) error {
+		t.Helper()
+		c.ObjRef = ref
+		st, err := s.Plan([]db.Change{c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Apply(ctx, st)
+	}
+	first := func(r []any) bool {
+		return r[0] == int64(1) && r[2] == `["x","it's"]` && r[4] == `{"a":1,"b":[1.5]}`
+	}
+	if err := apply(db.Change{Kind: db.Update, Key: find(first), Set: []db.KeyVal{{Col: "name", Val: "zz"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := run("SELECT COUNT(*) FROM main." + name + " WHERE name = 'zz'").Rows[0][0]; n != int64(1) {
+		t.Errorf("%v rows were changed", n)
+	}
+	// the lists, records and JSON themselves
+	if err := apply(db.Change{Kind: db.Update, Key: find(first), Set: []db.KeyVal{{Col: "tags", Val: `["p","q","r"]`}, {Col: "s", Val: `{"a":5,"b":null}`}, {Col: "j", Val: `{"n":[1]}`}}}); err != nil {
+		t.Fatal(err)
+	}
+	find(func(r []any) bool {
+		return r[1] == "zz" && r[2] == `["p","q","r"]` && r[3] == `{"a":5,"b":null}` && r[4] == `{"n":[1]}`
+	})
+	for _, kind := range []db.ChangeKind{db.Update, db.Delete} {
+		err := apply(db.Change{Kind: kind, Key: find(func(r []any) bool { return r[1] == "twice" }), Set: []db.KeyVal{{Col: "name", Val: "no"}}})
+		if err == nil || !strings.Contains(err.Error(), "2 rows have these values") {
+			t.Errorf("two equal rows: %v", err)
+		}
+	}
+	gone := find(func(r []any) bool { return r[1] == "empty" })
+	if err := apply(db.Change{Kind: db.Delete, Key: gone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(db.Change{Kind: db.Delete, Key: gone}); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("a row that is gone: %v", err)
+	}
+	if n := run("SELECT COUNT(*) FROM main." + name).Rows[0][0]; n != int64(5) {
+		t.Errorf("%v rows are left", n)
 	}
 }
