@@ -177,29 +177,45 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			yes = func() tea.Cmd { return w.gate([]db.Statement{{Text: shown}}, run) }
 		}
 		ask := func(lines []string, yes func() tea.Cmd) {
-			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: lines, yes: verb, danger: restore, onYes: yes})
+			title := fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name)
+			if restore {
+				var note string
+				if title, note = restoreQuestion(w.conn.Name, dbName, newDB, false); note != "" {
+					lines = append([]string{note, ""}, lines...)
+				}
+			}
+			w.a.push(&confirmDlg{title: title, lines: lines, yes: verb, danger: restore, onYes: yes})
 		}
-		if !restore || newDB == "" {
+		if !restore {
 			ask([]string{shown}, yes)
 			return nil
 		}
-		onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
-			return w.planThen(func(sess db.Session) ([]db.Statement, error) {
-				return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
-			}, func(drop []db.Statement) tea.Cmd {
-				send := w.sender()
-				w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
-					onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
-				return nil
-			})
+		if newDB != "" {
+			onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
+				return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+					return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
+				}, func(drop []db.Statement) tea.Cmd {
+					send := w.sender()
+					w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
+						onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
+					return nil
+				})
+			}
 		}
 		return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+			if err := backup.CheckFile(context.Background(), o); err != nil || newDB == "" { // reads the whole file
+				return nil, err
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			return backup.PlanNewDatabase(ctx, sess, conn.Driver, newDB, map[string]string{})
 		}, func(create []db.Statement) tea.Cmd {
+			if newDB == "" {
+				ask([]string{shown}, yes)
+				return nil
+			}
 			if len(create) == 0 {
-				ask([]string{"Into the new database " + newDB + ":", shown}, yes)
+				ask([]string{shown}, yes)
 				return nil
 			}
 			send := w.sender()
@@ -241,6 +257,20 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	}
 	w.a.push(f)
 	return nil
+}
+
+// restoreQuestion names the database a restore writes into, and says what becomes of the open one when that is it (as in
+// the web's utils/backup.ts). keeps: the server restores next to it and keeps the current copy.
+func restoreQuestion(conn, open, newDB string, keeps bool) (title, note string) {
+	switch {
+	case newDB != "" && newDB != open:
+		return fmt.Sprintf("Restore into the new database %s on %s?", newDB, conn), ""
+	case keeps:
+		note = "The current " + open + " is kept under another name."
+	default:
+		note = "This is the open database. What the backup replaces in it cannot be brought back."
+	}
+	return fmt.Sprintf("Restore into %s on %s?", open, conn), note
 }
 
 // backupDefaultFile is the File field's default: the [export] filename pattern for a backup, <db>.sql for a restore.
@@ -454,10 +484,10 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 		{Key: "location", Label: "Location (on the server)", Kind: fText, Value: mem[pre+"location"], Hint: sb.BackupLocationHint()},
 		{Key: "newdb", Label: "Restore into a new database", Kind: fText, Hint: "empty: replace " + dbName + " (the current copy is kept under another name)", Show: func(map[string]string) bool { return restore }},
 	}, func(v map[string]string) tea.Cmd {
-		loc := strings.TrimSpace(v["location"])
+		loc, newDB := strings.TrimSpace(v["location"]), strings.TrimSpace(v["newdb"])
 		return w.planThen(func(db.Session) ([]db.Statement, error) {
 			if restore {
-				return sb.PlanRestore(dbName, loc, strings.TrimSpace(v["newdb"]))
+				return sb.PlanRestore(dbName, loc, newDB)
 			}
 			return sb.PlanBackup(dbName, loc)
 		}, func(stmts []db.Statement) tea.Cmd {
@@ -467,8 +497,16 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 			}
 			cur[pre+"location"] = loc
 			w.a.d.State.SetBackupOptions(w.conn.Name, cur)
-			run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+dbName) }
-			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
+			title, lines, target := fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), append([]string{"The server runs:"}, stmtTexts(stmts)...), dbName
+			if restore {
+				var note string
+				if title, note = restoreQuestion(w.conn.Name, dbName, newDB, true); note != "" {
+					lines = append([]string{note, ""}, lines...)
+				}
+				target = orDefault(newDB, dbName)
+			}
+			run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+target) }
+			w.a.push(&confirmDlg{title: title, lines: lines, yes: verb, danger: restore,
 				onYes: func() tea.Cmd { return w.gate(stmts, run) }})
 			return nil
 		})

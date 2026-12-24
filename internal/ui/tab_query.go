@@ -560,11 +560,14 @@ func (t *queryTab) next() tea.Cmd {
 			sess, done.pinned = p, p
 		}
 		start := time.Now()
-		if summary {
-			done.res, done.err = sess.Exec(ctx, s.Text, limit)
-		} else {
-			done.res, done.cursor, done.err = db.ExecCursor(ctx, sess, s.Text, limit)
-		}
+		done.err = safely(func() (err error) {
+			if summary {
+				done.res, err = sess.Exec(ctx, s.Text, limit)
+			} else {
+				done.res, done.cursor, err = db.ExecCursor(ctx, sess, s.Text, limit)
+			}
+			return err
+		})
 		done.took, done.on = time.Since(start), sess.CurrentDatabase()
 		return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 	}

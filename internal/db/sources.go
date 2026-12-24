@@ -11,17 +11,27 @@ import (
 
 // ResultSources lists, for each of the names of a statement's result columns, the identifiers its value is made of:
 // the name itself, what the select list has at that place, and everything an alias on the way stands for. It works
-// on names alone, without the schema, so it can name too much but not where a value came from.
+// on names alone, without the schema, so it can name too much but not where a value came from. ok is false for a statement
+// it cannot read or that is nested too deep: any column may then hold anything.
 // shortcut: whole rows (row_to_json(u)) and the column lists of WITH t(a, b) are not followed; resolving them needs
 // the columns of every table.
-func ResultSources(lexer, stmt string, names []string) [][]string {
-	out := make([][]string, len(names))
+func ResultSources(lexer, stmt string, names []string) (out [][]string, ok bool) {
+	defer stopPanic(func() { ok = false })
+	out = make([][]string, len(names))
 	dialect, _ := cutLexer(lexer)
 	if dialect == "influxql" {
 		stmt, lexer = influxPlain(stmt), "sqlite" // no backslash escapes are left in it
 	}
 	batch := dialect == "mssql" || Compound(lexer, stmt)
 	toks, ok := lexStatements(stmt, lexer, dialect == "mssql", batch)
+	if !ok && !batch { // more than one statement, or a comment behind the last ;
+		if toks, ok = lexStatements(stmt, lexer, dialect == "mssql", true); ok {
+			batch = true
+		}
+	}
+	if nesting(toks) > maxNesting { // positions calls itself for what is in parentheses
+		return out, false
+	}
 	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
 		toks = fieldPaths(toks)
 	}
@@ -36,14 +46,14 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 	} else if ok && batch {
 		for _, st := range selects(toks) { // which of them a result belongs to is not known, so it can come from each
 			collectAliases(st, aliases)
-			positions(st, out)
+			ok = positions(st, out) && ok
 		}
 		if dialect == "mssql" {
 			outputs(toks, out, aliases)
 		}
 	} else if ok {
 		collectAliases(toks, aliases)
-		positions(toks, out)
+		ok = positions(toks, out)
 	}
 	for i, n := range names {
 		seen := map[string]bool{}
@@ -61,7 +71,7 @@ func ResultSources(lexer, stmt string, names []string) [][]string {
 			todo = append(todo, aliases[key]...)
 		}
 	}
-	return out
+	return out, ok || dialect == "elasticsearch" && IsESRequest(stmt) // JSON, not SQL: maskResult goes through its documents
 }
 
 // Reshape says what a statement may show of a masked column where ResultSources cannot follow it.
@@ -80,6 +90,7 @@ var (
 // that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *. FOR JSON and
 // FOR XML of SQL Server fold whole rows into one value, in the result or in a subquery.
 func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
+	defer stopPanic(func() { r = Reshape{All: true, Names: true} })
 	dialect, _ := cutLexer(lexer)
 	if dialect == "mssql" && foldRe.MatchString(stmt) && folded(lexer, stmt, masked) {
 		return Reshape{All: true}
@@ -313,37 +324,58 @@ func collectAliases(toks []sqlTok, into map[string][]string) {
 }
 
 // positions adds to out[i] what the statement's select list has at place i, for every branch of a UNION. A * stands
-// for an unknown number of columns, so the items after it are counted from the end.
-func positions(toks []sqlTok, out [][]string) {
+// for an unknown number of columns, so the items after it are counted from the end. False: a parenthesis is not closed.
+func positions(toks []sqlTok, out [][]string) bool {
 	for len(toks) > 0 && toks[0].is("(") && closing(toks, 0) == len(toks)-1 {
 		toks = toks[1 : len(toks)-1]
 	}
 	if len(toks) == 0 {
-		return
+		return true
 	}
 	if r := find(toks, 0, "returning"); r < len(toks) {
 		items, _ := listItems(toks, r+1)
 		place(items, out)
-		return
+		return true
 	}
 	if !toks[0].is("select", "with", "(") { // the rows of EXPLAIN SELECT ... are not the select list
-		return
+		return true
 	}
+	sure := true
 	for start := 0; start < len(toks); {
 		end := find(toks, start, "union", "intersect", "except", "minus")
 		branch := toks[start:end]
-		if len(branch) > 0 && branch[0].is("(") {
-			positions(branch, out)
+		if len(branch) > 0 && branch[0].is("(") { // only what is inside: an ORDER BY or a LIMIT may stand behind the )
+			inner := closing(branch, 0)
+			sure = inner < len(branch) && positions(branch[1:inner], out) && sure
+		} else if q := query(branch); q > 0 {
+			sure = positions(branch[q:], out) && sure
 		} else if s := find(branch, 0, "select"); s < len(branch) {
 			items, from := listItems(branch, s+1)
 			place(items, out)
 			if sub := onlySubquery(branch, from); len(items) == 1 && len(items[0]) > 0 && items[0][len(items[0])-1].is("*") && sub != nil {
-				positions(sub, out) // SELECT * FROM (...) has the columns of the subquery
+				sure = positions(sub, out) && sure // SELECT * FROM (...) has the columns of the subquery
 			}
 		}
 		for start = end + 1; start < len(toks) && toks[start].is("all", "distinct"); start++ {
 		}
 	}
+	return sure
+}
+
+// query is where the statement itself starts behind the CTEs of WITH a AS (...) (SELECT ...), 0 when it is not in parentheses.
+func query(toks []sqlTok) int {
+	if len(toks) == 0 || !toks[0].is("with") {
+		return 0
+	}
+	for i := 1; i < len(toks); i++ {
+		if toks[i].is("(") {
+			if toks[i-1].is(")") {
+				return i
+			}
+			i = closing(toks, i)
+		}
+	}
+	return 0
 }
 
 func place(items [][]sqlTok, out [][]string) {

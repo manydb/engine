@@ -4,9 +4,11 @@
 package sqlfmt
 
 import (
+	"runtime/debug"
 	"strings"
 	"unicode"
 
+	"manydb/internal/crashlog"
 	"manydb/internal/db"
 )
 
@@ -313,6 +315,9 @@ type frame struct {
 	inline, lst, kase bool // kase: inside CASE ... END, laid out as a block
 }
 
+// maxIndent is where lines stop moving to the right: 1 MB of brackets in brackets would be many GB of blanks.
+const maxIndent = 100
+
 // render lays out one statement. o == nil means minified.
 func render(t []tok, o *Options) string {
 	ind := ""
@@ -329,10 +334,10 @@ func render(t []tok, o *Options) string {
 	emit := func(x tok, s string) {
 		switch {
 		case pend >= 0 && b.Len() > 0:
-			b.WriteString("\n" + strings.Repeat(ind, pend))
+			b.WriteString("\n" + strings.Repeat(ind, min(pend, maxIndent)))
 			cur = pend
 		case pend >= 0:
-			b.WriteString(strings.Repeat(ind, pend))
+			b.WriteString(strings.Repeat(ind, min(pend, maxIndent)))
 			cur = pend
 		case b.Len() > 0 && (space(prev, x) || x.s == "(" && strings.EqualFold(prev2.s, "INTO")): // INSERT INTO t (cols)
 			b.WriteByte(' ')
@@ -475,7 +480,8 @@ func Uglify(sql, dialect string) string {
 	return checked(sql, nil, dialect)
 }
 
-func checked(sql string, o *Options, lexer string) string {
+func checked(sql string, o *Options, lexer string) (out string) {
+	defer unchanged(sql, &out)
 	if verbatim(sql, lexer) {
 		return sql
 	}
@@ -483,6 +489,14 @@ func checked(sql string, o *Options, lexer string) string {
 		return out
 	}
 	return sql
+}
+
+// unchanged answers a panic with the text as it was: an editor is formatted on the goroutine of the whole program.
+func unchanged(sql string, out *string) {
+	if r := recover(); r != nil {
+		_ = crashlog.Save(r, debug.Stack())
+		*out = sql
+	}
 }
 
 // verbatim: text that is not SQL, where a moved blank changes the meaning: JavaScript, Redis commands, raw Elasticsearch
