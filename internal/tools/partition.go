@@ -199,7 +199,7 @@ func (d *differ) handed(t *db.TableDef) []db.Column {
 
 // handedDown is a column of a table as one that is made to inherit from it gets it.
 func handedDown(c db.Column) db.Column {
-	c.PK, c.FK, c.OrigName = false, nil, ""
+	c.PK, c.FK, c.OrigName, c.Props.Comment = false, nil, "", ""
 	if filled(c) {
 		c.Extra = ""
 	}
@@ -208,8 +208,11 @@ func handedDown(c db.Column) db.Column {
 
 // changed is the column c of a partition or an heir after its table changed that column from w to n.
 func changed(c, w, n db.Column) db.Column {
-	if w.Type != n.Type {
-		c.Type = n.Type
+	if w.Type != n.Type || w.Props.Collation != n.Props.Collation { // the server starts again with the storage of the type
+		c.Type, c.Props.Collation = n.Type, n.Props.Collation
+		c.Props.Storage, c.Props.TypeStorage, c.Props.Compression = n.Props.Storage, n.Props.TypeStorage, ""
+	} else if w.Props.Storage != n.Props.Storage { // the compression is set for one table at a time
+		c.Props.Storage = n.Props.Storage
 	}
 	if w.Nullable != n.Nullable {
 		c.Nullable = n.Nullable
@@ -233,7 +236,7 @@ func (d *differ) inherited(was, now, o *db.TableDef) []db.Column {
 	out := make([]db.Column, 0, len(now.Columns))
 	for _, n := range now.Columns {
 		c := n
-		c.PK, c.FK, c.OrigName = false, nil, ""
+		c.PK, c.FK, c.OrigName, c.Props.Comment = false, nil, "", ""
 		if o != nil {
 			w, oc := column(was, n.Name), column(o, n.Name)
 			if w != nil && oc != nil {
@@ -262,6 +265,7 @@ func ownColumns(start []db.Column, p, t *db.TableDef) []db.Column {
 		}
 		c.PK, c.Default, c.HasDef = tc.PK, tc.Default, tc.HasDef
 		c.Nullable = tc.Nullable && (pc == nil || pc.Nullable)
+		c.Props.Storage, c.Props.Compression, c.Props.Comment = tc.Props.Storage, tc.Props.Compression, tc.Props.Comment
 		if !filled(*tc) {
 			c.Extra = tc.Extra
 		}

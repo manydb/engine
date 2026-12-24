@@ -45,6 +45,15 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", o.Name, err)
 		}
+		if cd, ok := sess.(db.ColumnDetailer); ok {
+			props, err := cd.ColumnDetails(ctx, o.ObjRef)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+			for i := range cols {
+				cols[i].Props = props[cols[i].Name]
+			}
+		}
 		d := db.TableDef{Schema: schema, Name: o.Name, Columns: cols}
 		for _, c := range cols {
 			if c.PK {
