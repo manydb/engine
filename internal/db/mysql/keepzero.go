@@ -24,7 +24,7 @@ func (s *session) keepZeros(ctx context.Context, changes []db.Change, stmts []db
 	for i, st := range stmts {
 		c := changes[i]
 		zero := false
-		if c.Kind == db.Insert && c.KeepIdentity && slices.ContainsFunc(c.Set, isZero) {
+		if c.Kind == db.Insert && c.KeepIdentity {
 			auto, err := s.autoColumn(ctx, c.ObjRef)
 			if err != nil {
 				return nil, err
