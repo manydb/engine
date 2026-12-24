@@ -637,7 +637,7 @@ func boolInt(b bool) int {
 	return 0
 }
 
-// structActivate is Enter on a structure/index cell: toggle YES/NO, open the FK form, or edit text.
+// structActivate is Enter on a structure/index cell: toggle YES/NO, open the FK form or that of the whole column, or edit text.
 func (t *tableTab) structActivate(g *Grid) tea.Cmd {
 	if !g.Editable {
 		return t.ws.a.say("%s cannot be edited", t.ref.Name)
@@ -658,6 +658,8 @@ func (t *tableTab) structActivate(g *Grid) tea.Cmd {
 		return t.fkForm(g)
 	case scName, scType, scDefault:
 		g.StartEdit()
+	default: // extra and the number of the row
+		return t.structRowForm(g)
 	}
 	return nil
 }
