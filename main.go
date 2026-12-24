@@ -198,6 +198,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintln(os.Stderr, "manydb:", w)
+	}
 	km, pluginConflicts, err := cfg.KeymapChecked(plugin.Bindings()) // the same map as the help screens (plugin shortcuts included)
 	if err != nil {
 		return fmt.Errorf("%s: %w", *cfgPath, err)
