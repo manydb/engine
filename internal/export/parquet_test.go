@@ -310,3 +310,60 @@ func TestSpoolKeepsValues(t *testing.T) {
 		t.Errorf("behind the last value: %v", err)
 	}
 }
+
+// The library holds a row group in memory until it ends, and the encoder holds rows before that: both end by their
+// size, not only by a number of rows, and the file holds the same rows as one that is a single group.
+func TestParquetMemoryIsBounded(t *testing.T) {
+	const wide = 1 << 20
+	rows := make([][]any, 100)
+	text := strings.Repeat("é", wide/2)
+	for i := range rows {
+		rows[i] = []any{int64(i), text, nil, "1.5", time.Date(2024, 1, 2, 3, 4, i%60, 0, time.UTC)}
+	}
+	rows[99][3] = nil
+	cols := []string{"id", "body", "none", "n", "at"}
+	write := func() []byte {
+		var b bytes.Buffer
+		e := &parquetEnc{w: &b, dialect: "postgres"}
+		if err := e.head(cols, []string{"int8", "text", "text", "numeric(10,2)", "timestamp"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			if err := e.row(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if e.heldLen > parquetHeldBytes+2*wide || e.sp == nil {
+			t.Errorf("%d bytes of rows are kept in memory", e.heldLen)
+		}
+		if err := e.close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	raw := write()
+	f, err := parquet.OpenFile(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := f.Metadata().RowGroups
+	for i, g := range groups {
+		if g.TotalByteSize > int64(parquetGroup+parquetBufBytes+2*wide) || g.NumRows == 0 {
+			t.Errorf("row group %d has %d rows, %d bytes", i, g.NumRows, g.TotalByteSize)
+		}
+	}
+	if len(groups) != 4 {
+		t.Errorf("%d row groups, want 4", len(groups))
+	}
+	if len(raw) > 101*wide {
+		t.Errorf("%d bytes for %d rows of %d", len(raw), len(rows), wide)
+	}
+	defer func(n int) { parquetGroup = n }(parquetGroup)
+	parquetGroup = math.MaxInt
+	one := write()
+	names, got := readBack(t, raw)
+	oneNames, want := readBack(t, one)
+	if len(got) != len(rows) || !reflect.DeepEqual(names, oneNames) || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(kindsOf(t, raw), kindsOf(t, one)) {
+		t.Errorf("%d rows in groups differ from %d in one group", len(got), len(want))
+	}
+}
