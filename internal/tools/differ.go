@@ -28,6 +28,7 @@ type differ struct {
 	left       map[string]bool // tables that stay as they are because their change cannot be planned (true) or is not wanted (false)
 	alterPlans map[string][]db.Statement
 	types      *enumPlan // nil when only tables are compared
+	newSeqs    []Step    // sequences to make before everything that calls them, see planSequences
 }
 
 func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool, left map[string]bool) *differ {
@@ -45,6 +46,7 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool,
 	d.from, d.to = byKey(from), byKey(to)
 	parentsFirst(d.to)
 	for i := range d.from {
+		d.from[i].Columns = slices.Clone(d.from[i].Columns) // planSequences writes into them
 		d.old[tableKey(d.from[i])] = &d.from[i]
 		for _, c := range d.from[i].Columns {
 			d.fromTypes[parseType(respell(c.Type, d.from[i].Schema, "")).base] = true
@@ -55,6 +57,7 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool,
 			d.to[i] = align(*o, d.to[i])
 			d.to[i].Exact = true
 		}
+		d.to[i].Columns = slices.Clone(d.to[i].Columns)
 		d.new[tableKey(d.to[i])] = &d.to[i]
 	}
 	d.followParents()
@@ -79,6 +82,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		return nil, nil, no
 	}
 
+	seqs := d.planSequences(no)
+	early, d.newSeqs = append(early, seqs.free...), seqs.make
 	var added, doomed []db.TableDef
 	for _, t := range d.to {
 		if d.old[tableKey(t)] == nil {
@@ -310,18 +315,20 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 	}
 
+	late = append(append(late, seqs.own...), seqs.drop...)
 	left := map[string]bool{}
 	for _, t := range doomed {
 		left[tableKey(t)] = true
 	}
-	for i := range doomed { // a table still referenced by one that is dropped after it (a cycle): cut that key first
+	for i := range doomed { // a table still referenced by one that is dropped after it (a cycle), or whose sequence that one's default calls: cut that first
 		delete(left, tableKey(doomed[i]))
 		for j := i + 1; d.splitFKs && j < len(doomed); j++ {
 			rest := withOrig(doomed[j])
+			cut := cutDefaults(&rest, &doomed[i])
 			rest.ForeignKeys = filter(doomed[j].ForeignKeys, func(fk db.ForeignKey) bool {
 				return d.refKey(tableKey(doomed[j]), fk) != tableKey(doomed[i])
 			})
-			if len(rest.ForeignKeys) == len(doomed[j].ForeignKeys) {
+			if !cut && len(rest.ForeignKeys) == len(doomed[j].ForeignKeys) {
 				continue
 			}
 			sts, err := d.plan(offline(doomed[j]), &rest)
@@ -341,7 +348,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 		gone = append(gone, Step{Statement: db.Statement{Text: "DROP " + word + " " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
-	return d.phases(early, creates, alters, late), gone, nil
+	gone, keep = append(gone, seqs.gone...), d.phases(early, creates, alters, late)
+	if d.types == nil {
+		keep = append(d.newSeqs, keep...)
+	}
+	return keep, gone, nil
 }
 
 // keyLeftOut is the table that a new foreign key of t references, when the key it needs there is part of a change that is left

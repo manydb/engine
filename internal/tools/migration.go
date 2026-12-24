@@ -38,7 +38,7 @@ type MigrationOptions struct {
 // A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
 	to = ownSequences(from, to, nil, o.Dialect)
-	return migrate(from, to, nil, nil, &Migration{dialect: o.Dialect, unread: []string{"everything but tables"}}, plan, o)
+	return migrate(from, to, nil, func() NotPlanned { return nil }, &Migration{dialect: o.Dialect, unread: []string{"everything but tables"}}, plan, o)
 }
 
 // Migrate is PlanMigration for two whole schemas; to is as it was read.
@@ -53,11 +53,12 @@ func Migrate(from, to Schema, plan PlanFunc, o MigrationOptions) (*Migration, er
 	down := planEnums(after, from, o.Dialect, true, true)
 	down.unmake, down.back = up.unmake, up.back
 	fromT, toT, left := collations(from, to, ownSequences(from.Tables, inSchema(from, to), append(freeSequences(from), freeSequences(to)...), o.Dialect), o.Dialect)
-	return migrate(fromT, toT, []*enumPlan{up, down}, append(left, restDiff(up.others(from), up.others(to))...), m, plan, o)
+	rest := func() NotPlanned { return append(left, restDiff(up.others(from), up.others(to))...) }
+	return migrate(fromT, toT, []*enumPlan{up, down}, rest, m, plan, o)
 }
 
-// migrate: types are those of the up and the down script, rest is what is left out besides.
-func migrate(from, to []db.TableDef, types []*enumPlan, rest NotPlanned, m *Migration, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+// migrate: types are those of the up and the down script, rest gives what is left out besides, once they are planned.
+func migrate(from, to []db.TableDef, types []*enumPlan, rest func() NotPlanned, m *Migration, plan PlanFunc, o MigrationOptions) (*Migration, error) {
 	stay := map[string]bool{}
 	from, to, copied := copies(from, to, o.Dialect)
 	if !o.Drops {
@@ -110,7 +111,7 @@ func migrate(from, to []db.TableDef, types []*enumPlan, rest NotPlanned, m *Migr
 			m.Kept = append(m.Kept, "type "+name)
 		}
 	}
-	m.Left = append(m.Left, rest...)
+	m.Left = append(m.Left, rest()...)
 	if err == nil && m.Empty() && len(m.Left) > 0 {
 		if err = m.Left.Alone(); len(m.Kept) > 0 {
 			err = fmt.Errorf("%w\nBesides, only %s would go, and dropping tables is off.", m.Left, strings.Join(m.Kept, ", "))

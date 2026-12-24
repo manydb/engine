@@ -68,6 +68,31 @@ var restQueries = []struct{ kind, sql, crdb string }{
 			AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`},
 }
 
+// OwnSequences implements db.SequenceOwner.
+func (s *session) OwnSequences(ctx context.Context, ref db.ObjRef) (out []db.OwnSequence, err error) {
+	if !s.counts {
+		return nil, nil
+	}
+	ref = s.ref(ref)
+	as := `'AS ' || format_type(q.seqtypid, NULL) || ' ' || `
+	if s.crdb { // as in restQueries
+		as = ""
+	}
+	err = s.query(ctx, `SELECT a.attname::text, c.relname::text, `+as+`'INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END, d.deptype = 'i' OR a.attidentity <> ''
+		FROM pg_depend d JOIN pg_class c ON c.oid = d.objid JOIN pg_sequence q ON q.seqrelid = c.oid JOIN pg_class t ON t.oid = d.refobjid AND t.relnamespace = c.relnamespace JOIN pg_namespace n ON n.oid = t.relnamespace
+		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+		WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i') AND n.nspname = $1 AND t.relname = $2 ORDER BY a.attnum, c.relname`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		var q db.OwnSequence
+		err := r.Scan(&q.Column, &q.Name, &q.Options, &q.Identity)
+		out = append(out, q)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sequences of %s: %w", ref.Name, err)
+	}
+	return out, nil
+}
+
 // neverRead are the objects that no query above asks for.
 var neverRead = []string{"owners and grants", "comments on anything but tables and columns", "operators, casts and text search objects", "publications and tablespaces"}
 

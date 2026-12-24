@@ -3,7 +3,6 @@
 package tools
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -116,6 +115,9 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 				owner[t.Schema+"\x00"+name] = i
 			}
 		}
+		for _, q := range t.Sequences {
+			owner[seqKey(&t, q.Name)] = i
+		}
 	}
 	deps := make([][]int, len(sorted))
 	for i, t := range sorted {
@@ -130,9 +132,8 @@ func depOrder(ts []db.TableDef) []db.TableDef {
 			}
 		}
 		for _, c := range t.Columns {
-			for _, m := range nextvalRe.FindAllStringSubmatch(c.Default, -1) { // of another table's sequence
-				schema, name := db.ParseObject("postgres", strings.ReplaceAll(m[1], "''", "'"))
-				if j, ok := owner[cmp.Or(schema, t.Schema)+"\x00"+name]; ok && j != i {
+			for _, key := range calledBy(&t, c) { // of another table's sequence
+				if j, ok := owner[key]; ok && j != i {
 					deps[i] = append(deps[i], j)
 				}
 			}
