@@ -33,6 +33,26 @@ func (l Level) Label() string {
 	return map[Level]string{Silent: "Silent Mode", Alert1: "Alert Mode 1", Alert2: "Alert Mode 2", Safe1: "Safe Mode 1", Safe2: "Safe Mode 2"}[l]
 }
 
+// Stricter is the level that asks for everything that a or b asks for.
+func Stricter(a, b Level) Level {
+	asks := func(l Level, readOnly bool) int {
+		switch confirm, password := l.Gate(readOnly); {
+		case password:
+			return 2
+		case confirm:
+			return 1
+		}
+		return 0
+	}
+	switch reads, writes := asks(a, true)-asks(b, true), asks(a, false)-asks(b, false); {
+	case reads >= 0 && writes >= 0:
+		return a
+	case reads <= 0 && writes <= 0:
+		return b
+	}
+	return Safe1 // Alert Mode 1 confirms reads, Safe Mode 2 wants the password for writes
+}
+
 // Gate says what the user must do before the batch is sent.
 // readOnly means every statement is SELECT/EXPLAIN/SHOW-like (see db.IsReadOnly).
 func (l Level) Gate(readOnly bool) (confirm, password bool) {

@@ -90,7 +90,7 @@ func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int
 	depth, slash := 0, false // mongo: open brackets of the statement, and whether it has a / that was read as a division
 	flush := func(end int) {
 		seg := text[start:end]
-		if hasCode(dialect, seg) {
+		if !onlyBlank(dialect, seg) {
 			t := strings.TrimLeftFunc(seg, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' }) // the mark also stands between files put one after another
 			lead := len(seg) - len(t)
 			t = strings.TrimSpace(t)
@@ -254,7 +254,7 @@ func splitLines(text string) []Stmt {
 	off := 0
 	for _, line := range strings.SplitAfter(text, "\n") {
 		t := strings.TrimSpace(line)
-		if t != "" && !strings.HasPrefix(t, "#") {
+		if strings.TrimLeftFunc(t, blank) != "" && !strings.HasPrefix(t, "#") {
 			lead := len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace))
 			out = append(out, Stmt{Text: t, Start: off + lead, End: off + lead + len(t)})
 		}

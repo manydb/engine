@@ -280,7 +280,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	// importing writes to the table, so it goes through safe mode like any other write
 	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
-	run := func() tea.Cmd {
+	run := func(drop func()) tea.Cmd {
 		var rows int64
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			f, err := os.Open(path)
@@ -296,6 +296,8 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
 			later := ""
+			// the rows are there: what the user agreed to lose goes, what was edited meanwhile stays
+			drop()
 			if o.CreateTable || o.Documents || o.Source == "sql" { // on a document engine a new collection, or new fields
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
@@ -317,10 +319,14 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 			return fmt.Sprintf("processed %d rows into %s%s", rows, o.Table.Name, later), tea.Batch(cmds...)
 		})
 	}
-	return w.gate(gate, func() tea.Cmd {
-		if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask about edits
-			return run()
-		}
-		return w.guardRows(o.Table, run)
+	if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask anything
+		return run(func() {})
+	}
+	tabs := w.tablesOf(o.Table)
+	if w.conn.ReadOnly && db.WritesRefused(w.caps.Lexer(), gate) { // refused by gate
+		tabs = nil
+	}
+	return w.askLosing(tabs, func(drop func()) tea.Cmd {
+		return w.gate(gate, func() tea.Cmd { return run(drop) })
 	})
 }

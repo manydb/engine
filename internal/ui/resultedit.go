@@ -205,9 +205,13 @@ func (t *queryTab) Dirty() bool {
 
 // unsaved: text or result edits that closing the tab throws away.
 func (t *queryTab) unsaved() bool {
-	if t.other != nil && strings.TrimSpace(t.other.Text()) != "" { // the unfocused pane's text is not saved with the tab: ask before closing
-		return true
-	}
+	return t.otherText() || t.pendingEdits()
+}
+
+// otherText: the unfocused pane has text, which is not saved with the tab: ask before closing.
+func (t *queryTab) otherText() bool { return t.other != nil && strings.TrimSpace(t.other.Text()) != "" }
+
+func (t *queryTab) pendingEdits() bool {
 	for _, r := range t.res {
 		if r.grid != nil && r.grid.HasPending() {
 			return true

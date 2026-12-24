@@ -26,6 +26,7 @@ type differ struct {
 	fromTypes  map[string]bool
 	left       map[string]bool // tables that stay as they are because their change cannot be planned (true) or is not wanted (false)
 	alterPlans map[string][]db.Statement
+	types      *enumPlan // nil when only tables are compared
 }
 
 func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool, left map[string]bool) *differ {
@@ -108,6 +109,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				fail(*t, err)
 			} else if child := d.remadeUnder(t); child != "" {
 				fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
+			} else if err = d.types.needs(d.alterPlans[tableKey(*t)]); err != nil {
+				fail(*t, err)
 			}
 		}
 		if d.old[tableKey(*t)] == nil && t.Partition.Parent != "" && t.Partition.ParentSchema == t.Schema {
@@ -143,6 +146,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 
 	// tables on their way out: free the names a new object needs, and the keys that hold on to a changed column
 	names := d.newNames(added)
+	freed := func(c db.Check) bool { return !names["ck\x00"+c.Name] }
 	for i := range doomed {
 		t := doomed[i]
 		rest := withOrig(t)
@@ -152,7 +156,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool {
 			return ix.Primary || d.dialect != "postgres" && d.dialect != "sqlite" || !names["ix\x00"+ix.Name]
 		})
-		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) {
+		rest.Checks, rest.Exact = filter(t.Checks, freed), true
+		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) && len(rest.Checks) == len(t.Checks) {
 			continue
 		}
 		sts, err := d.plan(&t, &rest)
@@ -171,7 +176,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			continue
 		}
 		sts := d.alterPlans[key]
-		start, mid := *o, *t // the state before and after the ALTERs proper
+		start, mid := *o, *t         // the state before and after the ALTERs proper
+		if d.dialect == "postgres" { // the old ones hold on to columns, and a partition's own one stands in the way of its table's
+			start.Checks = filter(o.Checks, func(c db.Check) bool { return slices.Contains(t.Checks, c) })
+			mid.Checks = start.Checks
+		}
 		if d.splitFKs {
 			first := func(fk db.ForeignKey) bool { return d.touched(key, fk) }
 			start.ForeignKeys = filter(o.ForeignKeys, func(fk db.ForeignKey) bool { return !first(fk) })
@@ -184,8 +193,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				return ref == key || len(d.alterPlans[ref]) == 0
 			})
 		}
-		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) {
+		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) || len(start.Checks) != len(o.Checks) || len(mid.Checks) != len(t.Checks) {
 			bare := withOrig(start)
+			bare.Exact = true
 			a, err := d.plan(offline(*o), &bare)
 			if err != nil {
 				return fail(*t, err)
@@ -194,6 +204,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				return fail(*t, err)
 			}
 			full := withOrig(*t)
+			full.Exact = true
 			z, err := d.plan(offline(mid), &full)
 			if err != nil {
 				return fail(*t, err)
@@ -219,9 +230,12 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				start.Columns = d.inherited(nil, p, nil)
 				own.Columns = ownColumns(start.Columns, p, &t)
 			}
-			start.PrimaryKey, start.Indexes, start.ForeignKeys = nil, nil, nil
+			start.PrimaryKey, start.Indexes, start.ForeignKeys, start.Checks = nil, nil, nil, nil
 			dropKey(&start)
-			if sts, err = d.plan(offline(start), &own); err != nil {
+			if sts, err = d.plan(offline(start), &own); err == nil {
+				err = d.types.needs(sts)
+			}
+			if err != nil {
 				return fail(t, err)
 			}
 			if wait[key] = d.old[parentKey(t)] != nil || wait[parentKey(t)]; wait[key] {
@@ -251,6 +265,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 		done[key] = !wait[key]
 		sts, err := d.plan(nil, &now)
+		if err == nil {
+			err = d.types.needs(sts)
+		}
 		if err != nil {
 			return fail(t, err)
 		}
@@ -347,13 +364,18 @@ func (d *differ) remadeUnder(t *db.TableDef) string {
 }
 
 // newNames are the index and foreign key names the to side brings in, which a doomed table may still hold:
-// PostgreSQL and SQLite index names are unique per schema, MySQL foreign key names per database.
+// PostgreSQL and SQLite index names are unique per schema, MySQL foreign key and CHECK names per database.
 func (d *differ) newNames(added []db.TableDef) map[string]bool {
 	out := map[string]bool{}
 	note := func(t, o *db.TableDef) {
 		for _, ix := range t.Indexes {
 			if o == nil || !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) {
 				out["ix\x00"+ix.Name] = true
+			}
+		}
+		for _, c := range t.Checks {
+			if d.dialect == "mysql" && (o == nil || !has(o.Checks, func(x db.Check) bool { return x.Name == c.Name })) {
+				out["ck\x00"+c.Name] = true
 			}
 		}
 		for _, fk := range t.ForeignKeys {
@@ -454,7 +476,19 @@ func align(o, t db.TableDef) db.TableDef {
 	if same(o.Partition.Bound, t.Partition.Bound) {
 		t.Partition.Bound = o.Partition.Bound
 	}
+	t.Checks = alignChecks(o.Checks, t.Checks, same)
 	t.Indexes = append([]db.Index(nil), t.Indexes...)
+	for i := range t.Indexes { // a constraint without a name of its own has another one in every schema
+		ix := &t.Indexes[i]
+		named := func(d *db.TableDef, name string) bool {
+			return has(d.Indexes, func(x db.Index) bool { return x.Name == name })
+		}
+		for _, ox := range o.Indexes {
+			if ix.Constraint != "" && ox.Constraint != "" && !ix.Primary && !ox.Primary && (ix.AutoName || ox.AutoName) && !named(&o, ix.Name) && !named(&t, ox.Name) && sameIndex(ox, *ix) {
+				ix.Name = ox.Name
+			}
+		}
+	}
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
 		for _, ox := range o.Indexes {
@@ -481,6 +515,44 @@ func align(o, t db.TableDef) db.TableDef {
 		}
 	}
 	return t
+}
+
+// alignChecks gives a CHECK that says what one of o says that one's spelling, and its name too: names that the server made up are
+// others in every schema. A name that t has for another rule stays with it.
+func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
+	out, used := slices.Clone(t), map[string]bool{}
+	eq := func(a, b string) bool { return a == b || same(a, b) || checkText(a) == checkText(b) }
+	done := make([]bool, len(out))
+	for _, byName := range []bool{true, false} {
+		for i, c := range out {
+			for _, x := range o {
+				if done[i] || used[x.Name] || !eq(x.Def, c.Def) || byName != (x.Name == c.Name) || !byName && has(t, func(y db.Check) bool { return y.Name == x.Name }) {
+					continue
+				}
+				out[i], done[i], used[x.Name] = x, true, true
+			}
+		}
+	}
+	return out
+}
+
+var charsetRe = regexp.MustCompile(`(^|[^\w'])_(?:utf8mb4|utf8mb3|latin1|ascii|binary)'`)
+
+// checkText is a CHECK in one spelling for MySQL and MariaDB, which differ in the outer brackets and in what they write before a text.
+func checkText(def string) string {
+	s, ok := strings.CutPrefix(strings.TrimSpace(def), "CHECK ")
+	if !ok || !strings.Contains(s, "`") {
+		return def
+	}
+	s = charsetRe.ReplaceAllString(s, "${1}'")
+	for ts, ok := lexSQL(s, true); ok; ts, ok = lexSQL(s, true) {
+		in := unparen(ts)
+		if len(in) == len(ts) || len(in) == 0 {
+			break
+		}
+		s = s[in[0].from:in[len(in)-1].to]
+	}
+	return s
 }
 
 // respellDef is respell on every type, default and expression of a table.

@@ -463,7 +463,7 @@ func TestCatalog(t *testing.T) {
 	if c, err := s.Columns(ctx, db.ObjRef{Name: "GHOST"}); err != nil || len(c) != 0 {
 		t.Errorf("missing table: %v %v", c, err)
 	}
-	if d, err := s.DDL(ctx, db.ObjRef{Name: "T", Kind: db.KindTable}); err != nil || d != "create or replace TABLE T (ID NUMBER);" {
+	if d, err := s.DDL(ctx, db.ObjRef{Name: "T", Kind: db.KindTable}); err != nil || d != `create or replace TABLE "PUBLIC".T (ID NUMBER);` {
 		t.Errorf("ddl %q %v", d, err)
 	}
 	if stmt, _, _ := f.last(); stmt != `SELECT GET_DDL('TABLE', '"DB1"."PUBLIC"."T"')` {

@@ -185,7 +185,8 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 	// The column of an expression, or of a DESC column, is a hidden one named SYS_NC00006$: show what it stands for.
 	res, err := s.Q(ctx, `SELECT i.index_name, i.uniqueness, i.index_type, ic.column_name,
 			(SELECT COUNT(*) FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type = 'P' AND k.index_name = i.index_name),
-			ic.descend, ie.column_expression
+			ic.descend, ie.column_expression,
+			(SELECT MAX(k.generated) FROM all_constraints k WHERE k.owner = i.table_owner AND k.table_name = i.table_name AND k.constraint_type = 'U' AND k.constraint_name = i.index_name AND k.index_name = i.index_name)
 		FROM all_indexes i JOIN all_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
 		LEFT JOIN all_ind_expressions ie ON ie.index_owner = ic.index_owner AND ie.index_name = ic.index_name AND ie.column_position = ic.column_position
 		WHERE i.table_owner = :1 AND i.table_name = :2 AND i.index_type <> 'LOB'
@@ -198,6 +199,9 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		name := sqlbase.Str(r[0])
 		if len(out) == 0 || out[len(out)-1].Name != name {
 			out = append(out, db.Index{Name: name, Unique: sqlbase.Str(r[1]) == "UNIQUE", Algorithm: strings.ToLower(sqlbase.Str(r[2])), Primary: sqlbase.Int(r[4]) > 0})
+			if g := sqlbase.Str(r[7]); g != "" { // of the same name: an index that was there before stays when the constraint goes
+				out[len(out)-1].Constraint, out[len(out)-1].AutoName = "UNIQUE", g == "GENERATED NAME"
+			}
 		}
 		col := sqlbase.Str(r[3])
 		if e := strings.TrimSpace(sqlbase.Str(r[6])); e != "" {

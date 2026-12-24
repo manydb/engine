@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -294,4 +295,26 @@ func TestBoardRefusesAPanelThatWrites(t *testing.T) {
 	setField(t, h, "query", "select 1")
 	h.press("enter")
 	h.want("created board ops")
+}
+
+// Closing a board stops its queries on the server, and a board that is still reading says for how long, beside the time of its numbers.
+func TestClosingABoardStopsItsQueries(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	v := &boardView{w: h.a.ws(), b: board.Board{Name: "slow", Panels: []board.Panel{{Title: "a", Kind: "number", Query: "select sleep"}}}, vals: map[string]string{}}
+	ended, cmd := make(chan struct{}), v.run()
+	go func() { cmd(); close(ended) }() // the fake's sleep only ends when it is cancelled
+	if head := v.lines(h.a.th, 120)[0]; !strings.Contains(head, "running…") {
+		t.Errorf("head: %q", head)
+	}
+	v.since, v.at = time.Now().Add(-12*time.Second), time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local)
+	if head := v.lines(h.a.th, 120)[0]; !strings.Contains(head, "updated 03:04:05 · running for 12 s…") {
+		t.Errorf("head: %q", head)
+	}
+	v.close()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the query goes on")
+	}
 }
