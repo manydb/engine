@@ -2,8 +2,10 @@ package web
 
 import (
 	"fmt"
+	"io"
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -147,5 +149,29 @@ func TestPositionalParamsOfSeveralStatements(t *testing.T) {
 	}
 	if code, out := exec(map[string]any{"current": true, "offset": 20, "vars": map[string]string{"1": "b"}}); code != 200 || e.fake.execs[len(e.fake.execs)-1] != "select 22, 'b'" {
 		t.Fatalf("%d %v", code, out)
+	}
+}
+
+// With query_params off, a statement refused because of a parameter says how to run it with values, on every way a run is answered.
+func TestRefusedParameterSaysHowToRun(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	path := "/api/sessions/" + e.open() + "/exec"
+	run := func(sql string) string {
+		res := e.ok("POST", path, map[string]any{"text": sql})["results"].([]any)
+		r := res[len(res)-1].(map[string]any)
+		return fmt.Sprint(r["error"], r["message"])
+	}
+	const hint = "\n:a was sent as it is written. C-d M-v asks for its value and runs the statement with it; [editor] query_params = true asks on every run."
+	if got := run("select 1; select :a"); !strings.HasPrefix(got, `missing named argument "a"`+hint) {
+		t.Errorf("%q", got)
+	}
+	if got := run(strings.Repeat("select 1; ", summarizeOver) + "select :a"); !strings.Contains(got, hint) {
+		t.Errorf("summary: %q", got)
+	}
+	if resp, _ := io.ReadAll(e.post(path+"/stream", map[string]any{"text": "select :a"}).Body); !strings.Contains(string(resp), "C-d M-v asks for its value") {
+		t.Errorf("stream: %s", resp)
+	}
+	if got := run("select * from nosuch where a = :a"); strings.Contains(got, "sent as it is written") {
+		t.Errorf("a missing table: %q", got)
 	}
 }
