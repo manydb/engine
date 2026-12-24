@@ -249,10 +249,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 	if limit <= 0 {
 		limit = 100000
 	}
-	var sort []db.Sort
-	for _, k := range key {
-		sort = append(sort, db.Sort{Column: k})
-	}
+	sort := tools.DiffSort(ss.o.Sess.Caps().Dialect, key)
 	read := func(ref db.ObjRef) (*db.Result, error) { // limit+1, as the TUI: a table of exactly limit rows is whole
 		return ss.o.Sess.Rows(ctx, db.RowQuery{ObjRef: ref, Sort: sort, Columns: cols, Limit: limit + 1})
 	}
