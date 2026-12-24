@@ -62,15 +62,15 @@ func TestMySQLIndexKindsAndGeneratedColumns(t *testing.T) {
 					}
 					return strings.Join(out, "\n")
 				}
-				before, goal, was := read(t, a, ""), read(t, b, ""), text(a)
-				up, left := diffLeft(t, a, before, goal)
+				before, goal, was := schemaOf(t, a, ""), schemaOf(t, b, ""), text(a)
+				up, left := compared(t, a, before, goal)
 				for _, st := range up {
 					t.Log(st.Text)
 				}
 				if c.left == "" && len(left) > 0 || !strings.Contains(left.Error(), c.left) || len(up) == 0 {
 					t.Fatalf("%d statements, left out: %s", len(up), left)
 				}
-				m, err := PlanMigration(before, goal, a.PlanTable, MigrationOptions{Dialect: "mysql", Drops: true})
+				m, err := Migrate(before, goal, a.PlanTable, MigrationOptions{Dialect: "mysql", Drops: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -85,11 +85,11 @@ func TestMySQLIndexKindsAndGeneratedColumns(t *testing.T) {
 						t.Errorf("the row is %s, want %s", got, c.want)
 					}
 				}
-				if again, stays := diffLeft(t, a, read(t, a, ""), goal); len(again) > 0 || (len(stays) > 0) != (c.left != "") {
+				if again, stays := compared(t, a, schemaOf(t, a, ""), goal); len(again) > 0 || (len(stays) > 0) != (c.left != "") {
 					t.Errorf("the second diff: %v, left out: %s", again, stays)
 				}
 				runScript(t, a, m.Text(true))
-				if back, l := diffLeft(t, a, read(t, a, ""), before); len(back) > 0 || len(l) > 0 {
+				if back, l := compared(t, a, schemaOf(t, a, ""), before); len(back) > 0 || len(l) > 0 {
 					t.Errorf("after the down script: %v %s\n%s", back, l, m.Text(true))
 				}
 				if got := text(a); got != was {
