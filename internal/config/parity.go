@@ -50,6 +50,7 @@ var Parity = []ParityKey{
 	{"table.auto_pretty_json", true, true, ""},
 	{"table.decode_spatial", true, true, ""},
 	{"table.image_preview", true, true, ""},
+	{"table.check_changed", true, true, ""},
 	{"csv.delimiter", true, true, ""},
 	{"csv.quote", true, true, ""},
 	{"csv.line_break", true, true, ""},

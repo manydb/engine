@@ -51,10 +51,12 @@ func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 	h.want("one file each")
 	h.wantNot("INVISIBLE")
 	h.press("esc")
-	h.a.ws().caps.Dialect = "mysql"
-	h.pump(h.a.ws().exportTables(refs))
-	h.want("Include INVISIBLE columns, if any")
-	h.press("esc")
+	for _, dialect := range []string{"mysql", "mssql"} {
+		h.a.ws().caps.Dialect = dialect
+		h.pump(h.a.ws().exportTables(refs))
+		h.want("Include INVISIBLE columns, if any")
+		h.press("esc")
+	}
 	h.a.ws().caps.Dialect, h.a.ws().conn.Driver = "postgres", config.Cockroach
 	h.pump(h.a.ws().exportTables(refs))
 	h.want("Include INVISIBLE columns, if any")

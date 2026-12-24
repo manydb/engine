@@ -120,7 +120,8 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB, CockroachDB (NOT VISIBLE): SELECT * leaves it out, and so do the grid and, unless asked, an export
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB, SQL Server (HIDDEN), CockroachDB (NOT VISIBLE): SELECT * leaves it out, and so do the grid and, unless asked, an export
+	NullKey      bool   `json:"-"`          // SQLite: a key column without NOT NULL, which holds any number of NULLs there
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
@@ -328,6 +329,11 @@ type Result struct {
 	// sort by that column: what the UIs tell the user about it.
 	PageSort string
 
+	// Order is set by Rows on a page whose rows are in the order of a unique key without NULL: the page next to it can be
+	// found by that key (see Beside). Walked is set when the page itself was.
+	Order  []Sort
+	Walked *Walked
+
 	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
 	// cannot be edited.
 	More []*Result
@@ -353,6 +359,9 @@ type RowQuery struct {
 	// linear: OFFSET n re-reads the n rows before it on every page. Only the engines CanSeek names honour it, and
 	// only with rows sorted by that one column ascending.
 	Seek *Seek
+	// At finds the page by the key of the row next to it. Set it for ReadPage only: that asks for one row more, turns the
+	// rows of a page before a key round, and goes back to Offset where the driver does not honour it (it says so in Result.Walked).
+	At *PageKey
 	// AsStored asks for the text a table holds where the driver would parse it (SQLite dates): for rows that are
 	// edited or restored. An export wants the parsed value.
 	AsStored bool
@@ -478,6 +487,11 @@ type Change struct {
 	// its place, which another client can give to another element, and a key can have become one of another type.
 	Was  []KeyVal
 	Cols []string
+	// Seen are the values of Was that the statement compares, so that it does not write over what someone else has stored since, and
+	// Unseen the columns where that cannot be done. CheckChanged sets both; nil = the key alone finds the row.
+	Seen   []Seen
+	Unseen []string
+	held   int // how many entries at the end of Key are those of Seen (see WithSeen)
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.

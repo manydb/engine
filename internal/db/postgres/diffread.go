@@ -64,7 +64,7 @@ var restQueries = []struct{ kind, sql, crdb string }{
 	{"collations", `SELECT '', l.collname::text, concat_ws(' ', to_jsonb(l)->>'collprovider', to_jsonb(l)->>'collcollate', to_jsonb(l)->>'collctype', coalesce(to_jsonb(l)->>'colliculocale', to_jsonb(l)->>'colllocale'), to_jsonb(l)->>'collisdeterministic') FROM pg_collation l WHERE l.collnamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "l"), ""},
 	{"sequences", `SELECT '', c.relname::text, 'CREATE SEQUENCE ' || c.oid::regclass || ' AS ' || format_type(q.seqtypid, NULL) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END
 			FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid WHERE c.relnamespace = $1::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))`,
-		`SELECT '', c.relname::text, 'CREATE SEQUENCE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = $1
+		`SELECT '', c.relname::text, 'CREATE SEQUENCE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
 			AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`},
 }
 

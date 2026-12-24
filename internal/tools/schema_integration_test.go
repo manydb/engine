@@ -146,18 +146,18 @@ func TestRestIsNamedPostgres(t *testing.T) {
 		CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM f(1); RETURN NEW; END$$; CREATE TABLE same (id int, d dd DEFAULT f(3)); CREATE TRIGGER same_t BEFORE INSERT ON same FOR EACH ROW EXECUTE FUNCTION tf();
 		CREATE SEQUENCE sq INCREMENT BY 3; ALTER TABLE same ENABLE ROW LEVEL SECURITY; CREATE POLICY pol ON same USING (d > f(1)); COMMENT ON TABLE same IS 'x'; CREATE TABLE num (id serial, i int GENERATED ALWAYS AS IDENTITY);`
 	s := pgPair(t, same+`CREATE TABLE t (id int); CREATE VIEW w AS SELECT 1 AS a; CREATE TYPE r AS ENUM ('a', 'b', 'c'); CREATE TYPE ord AS ENUM ('a', 'b'); CREATE TYPE less AS ENUM ('a', 'b'); CREATE TYPE used AS ENUM ('a');
-			CREATE FUNCTION g(used) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE needs_r (r r);`,
+			CREATE SEQUENCE old_seq; CREATE FUNCTION g(used) RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE needs_r (r r);`,
 		same+`CREATE TABLE t (id int, n int); CREATE VIEW w AS SELECT 2 AS a; CREATE TYPE r AS ENUM ('a', 'x', 'c'); CREATE TYPE ord AS ENUM ('b', 'a'); CREATE TYPE less AS ENUM ('a');
 			CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf(); ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE RULE ru AS ON DELETE TO t DO INSTEAD NOTHING; CREATE STATISTICS st ON id, n FROM t;
-			CREATE SEQUENCE free_seq; CREATE DOMAIN dom AS int; CREATE FUNCTION h() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE UNLOGGED TABLE un (id int);
-			CREATE TABLE needs_r (r r DEFAULT 'x'); CREATE TABLE needs_seq (id int DEFAULT nextval('free_seq')); CREATE TABLE needs_dom (d dom); CREATE TABLE needs_h (d int DEFAULT h()); ALTER SEQUENCE num_id_seq INCREMENT BY 7;`)
+			CREATE SEQUENCE free_seq; CREATE DOMAIN dom AS int; CREATE TYPE rng AS RANGE (subtype = int); CREATE TABLE needs_rng (x rng); CREATE FUNCTION h() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE UNLOGGED TABLE un (id int);
+			CREATE TABLE needs_r (r r DEFAULT 'x'); CREATE TABLE needs_seq (id int DEFAULT nextval('free_seq')); CREATE TABLE needs_dom (d dom); CREATE TABLE needs_h (d int DEFAULT h()); CREATE DOMAIN hd AS int CHECK (VALUE > h()); CREATE TABLE needs_hd (d hd); ALTER SEQUENCE num_id_seq INCREMENT BY 7;`)
 	a, b := schemaOf(t, s, "diff_from"), schemaOf(t, s, "diff_to")
 	sts, left := compared(t, s, a, b)
 	all := strings.Join(left, "\n")
 	t.Log(all)
-	for _, want := range []string{"needs_r: it needs the value 'x' of the enum type r", "RENAME VALUE 'b' TO 'x'", `needs_seq: it needs the sequence free_seq, which is not here: create it first: CREATE SEQUENCE diff_from.free_seq`, "needs_dom: it needs the type dom", "needs_h: it needs the function h",
+	for _, want := range []string{"needs_r: it needs the value 'x' of the enum type r", "RENAME VALUE 'b' TO 'x'", "needs_h: it needs the function h",
 		"enum type ord: the order", "enum type less: only here it has 'b'", "enum type used: it is only here, and not dropped because it is used by function", "views: different: w", "triggers: only in the other schema: trg on t", "rules: only in the other schema: ru on t",
-		"functions and procedures: only in the other schema: h(); only here: g(used)", "sequences: only in the other schema: free_seq", "types and domains: only in the other schema: dom"} {
+		"functions and procedures: only in the other schema: h()", "only here: g(used)", "types and domains: only in the other schema: hd, rng", "needs_rng: it needs the type rng", "needs_hd: it needs the type hd", "sequences: only here: old_seq"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not named: %s", want)
 		}

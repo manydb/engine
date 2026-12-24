@@ -640,6 +640,8 @@ func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.Fil
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	q.Key = []string{"_id"} // every document has one, and none twice; without a sort there is no order to go by
+	order := q.KeyOrder(db.Dialect{Name: "mongo"}, len(q.Sort) > 0)
 	cur, ci, err := s.find(ctx, q)
 	if err != nil {
 		return nil, err
@@ -648,7 +650,30 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err := cur.All(ctx, &docs); err != nil {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
-	return project(render(docs, ci.names, ci.types), q.Columns), nil
+	res := project(render(docs, ci.names, ci.types), q.Columns)
+	if res.Order = order; q.At != nil {
+		res.Walked = &db.Walked{}
+	}
+	return res, nil
+}
+
+// beside is the condition for the documents on the asked side of k. An _id can be of any type, and only an expression
+// compares values of two types, in the order they are sorted in; it uses the index of _id like a plain condition.
+func beside(filter bson.D, k *db.PageKey) (bson.D, error) {
+	text, _ := k.Key[0].(string)
+	var id bson.D
+	if err := bson.UnmarshalExtJSON([]byte(`{"_id": `+text+`}`), false, &id); err != nil || len(id) != 1 {
+		return nil, fmt.Errorf("this is no _id: %s", text)
+	}
+	op := "$gt"
+	if k.Order[0].Desc != k.Back {
+		op = "$lt"
+	}
+	cond := bson.D{{Key: "$expr", Value: bson.D{{Key: op, Value: bson.A{"$_id", bson.D{{Key: "$literal", Value: id[0].Value}}}}}}}
+	if len(filter) == 0 {
+		return cond, nil
+	}
+	return bson.D{{Key: "$and", Value: bson.A{filter, cond}}}, nil
 }
 
 // find sends the query of a table's rows.
@@ -663,6 +688,12 @@ func (s *session) find(ctx context.Context, q db.RowQuery) (*mdb.Cursor, *colInf
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
 	if err != nil {
 		return nil, nil, err
+	}
+	if q.At != nil {
+		if filter, err = beside(filter, q.At); err != nil {
+			return nil, nil, err
+		}
+		q.Offset, q.Sort = 0, []db.Sort{{Column: "_id", Desc: q.At.Order[0].Desc != q.At.Back}}
 	}
 	opts := options.Find().SetSkip(int64(q.Offset))
 	if q.Limit > 0 {
@@ -918,6 +949,11 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			}
 			key = append(key, bson.E{Key: kv.Col, Value: v})
 		}
+		seen, unseen, err := loadedValues(c, orig)
+		if err != nil {
+			err.Change = i + 1
+			return nil, db.NothingSaved(err)
+		}
 		set, unset := bson.D{}, bson.D{}
 		for _, kv := range c.Set {
 			if kv.Col == "_id" && c.Kind == db.Update { // the server refuses it, but only when what stands before it is done
@@ -969,7 +1005,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if _, has := lookup(set, "_id"); !has {
 				set = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, set...)
 			}
-			call = planned{"insertOne", bson.A{set}}
+			call = planned{op: "insertOne", args: bson.A{set}}
 		case db.Update:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot update %s: no key to identify the document", c.Name)
@@ -978,7 +1014,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				return nil, errors.New("update without changed fields")
 			}
 			if literalNames(set, unset) {
-				call = planned{"updateOne", bson.A{key, setFields(set, unset)}}
+				call = planned{op: "updateOne", args: bson.A{append(key, seen...), setFields(set, unset)}}
 				break
 			}
 			upd := bson.D{}
@@ -988,18 +1024,19 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			if len(unset) > 0 {
 				upd = append(upd, bson.E{Key: "$unset", Value: unset})
 			}
-			call = planned{"updateOne", bson.A{key, upd}}
+			call = planned{op: "updateOne", args: bson.A{append(key, seen...), upd}}
 		case db.Delete:
 			if len(key) == 0 {
 				return nil, fmt.Errorf("cannot delete from %s: no key to identify the document", c.Name)
 			}
-			call = planned{"deleteOne", bson.A{key}}
+			call = planned{op: "deleteOne", args: bson.A{append(key, seen...)}}
 		default:
 			return nil, fmt.Errorf("unknown change kind %d", c.Kind)
 		}
 		args := jsLit(call.args)
 		text := collRef(c.Name) + "." + call.op + "(" + args[1:len(args)-1] + ")"
-		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}, Change: i + 1})
+		call.seen, call.stale = seen, db.StaleError{Ref: c.ObjRef, Key: c.Key, Change: i + 1}
+		out = append(out, db.Statement{Text: text, Display: text + db.UnseenNote(unseen, "//"), Args: []any{c.Name, call}, Change: i + 1})
 	}
 	return out, nil
 }
@@ -1022,8 +1059,10 @@ func sameText(v, val any) bool {
 // planned is a change as the values to send. Its text is for the preview: evaluated as JavaScript it would lose a field
 // named __proto__ and move fields whose names are numbers to the front of their document, which also makes it another _id.
 type planned struct {
-	op   string
-	args bson.A
+	op    string
+	args  bson.A
+	seen  bson.D        // the part of the filter that compares what the edit was made on
+	stale db.StaleError // what to answer when it does not match any more
 }
 
 // hasScript: an expression typed into a cell is evaluated, so its statement has to be.
@@ -1060,7 +1099,7 @@ func (s *session) run(ctx context.Context, st db.Statement) error {
 		msg = res.Message
 	}
 	if call.op != "" && !s.noAck && (strings.HasPrefix(msg, "matched 0,") || msg == "deleted 0") {
-		return db.ErrRowGone
+		return s.missed(ctx, st.Args[0].(string), call)
 	}
 	return nil
 }
@@ -1095,7 +1134,11 @@ func (s *session) originals(changes []db.Change) ([]bson.D, error) {
 			seen := map[string]bool{"_id": true}
 			for _, i := range part {
 				ids = append(ids, idCandidates(changes[i].Key[0].Val)...)
-				for _, kv := range changes[i].Set {
+				fields := slices.Clone(changes[i].Set)
+				for _, s := range changes[i].Seen {
+					fields = append(fields, s.KeyVal)
+				}
+				for _, kv := range fields {
 					whole = whole || literalName(kv.Col)
 					if !seen[kv.Col] {
 						seen[kv.Col] = true

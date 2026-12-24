@@ -520,9 +520,9 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 		return fmt.Errorf("look for the row: %w", err)
 	}
 	defer rows.Close()
-	var found int64
+	found, into := ck.Numbers()
 	for rows.Next() {
-		if err := rows.Scan(&found); err != nil {
+		if err := rows.Scan(into...); err != nil {
 			return fmt.Errorf("look for the row: %w", err)
 		}
 	}
@@ -530,13 +530,14 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 		return fmt.Errorf("look for the row: %w", err)
 	}
 	rows.Close()
-	if found > 0 {
-		return nil
+	bad := ck.Judge(found)
+	if bad == nil || db.Stale(bad) != nil && b.Opts.Dialect != "mssql" { // there the count can be hidden, and what is compared is our own new value then
+		return bad
 	}
 	if sure, err := b.Opts.CountsRows(ctx, q, ck.Ref); err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	} else if sure {
-		return db.ErrRowGone
+		return bad
 	}
 	return nil
 }

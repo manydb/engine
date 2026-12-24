@@ -795,6 +795,14 @@ func (s *session) sequenceDDL(ctx context.Context, ref db.ObjRef, qn string) (st
 	return fmt.Sprintf("CREATE SEQUENCE %s AS %s INCREMENT BY %d MINVALUE %d MAXVALUE %d START WITH %d CACHE %d %s;", qn, typ, inc, lo, hi, start, cache, cy), nil
 }
 
+// ownCollation is the end of a type in a query: its collation, where that is not the one of the type typ.
+func (s *session) ownCollation(coll, typ string) string {
+	if s.crdb {
+		return ""
+	}
+	return ` || coalesce((SELECT ' COLLATE ' || quote_ident(ln.nspname) || '.' || quote_ident(l.collname) FROM pg_collation l JOIN pg_namespace ln ON ln.oid = l.collnamespace JOIN pg_type b ON b.oid = ` + typ + ` WHERE l.oid = ` + coll + ` AND ` + coll + ` <> b.typcollation), '')`
+}
+
 func (s *session) typeDDL(ctx context.Context, ref db.ObjRef, qn string) (string, error) {
 	kind, err := s.strings(ctx, `SELECT t.typtype::text FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, ref.Schema, ref.Name)
 	if err != nil || len(kind) == 0 {
@@ -806,11 +814,11 @@ func (s *session) typeDDL(ctx context.Context, ref db.ObjRef, qn string) (string
 			WHERE n.nspname = $1 AND t.typname = $2 ORDER BY e.enumsortorder`, ref.Schema, ref.Name)
 		return "CREATE TYPE " + qn + " AS ENUM (" + strings.Join(labels, ", ") + ");", err
 	case "c":
-		attrs, err := s.strings(ctx, `SELECT quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_type t ON t.typrelid = a.attrelid
+		attrs, err := s.strings(ctx, `SELECT quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)`+s.ownCollation("a.attcollation", "a.atttypid")+` FROM pg_attribute a JOIN pg_type t ON t.typrelid = a.attrelid
 			JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, ref.Schema, ref.Name)
 		return "CREATE TYPE " + qn + " AS (" + strings.Join(attrs, ", ") + ");", err
 	case "d":
-		d, err := s.strings(ctx, `SELECT format_type(t.typbasetype, t.typtypmod) || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
+		d, err := s.strings(ctx, `SELECT format_type(t.typbasetype, t.typtypmod)`+s.ownCollation("t.typcollation", "t.typbasetype")+` || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
 				|| coalesce(' DEFAULT ' || coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault), '') || coalesce((SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY c.conname) FROM pg_constraint c WHERE c.contypid = t.oid), '')
 			FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, ref.Schema, ref.Name)
 		if err != nil || len(d) == 0 {

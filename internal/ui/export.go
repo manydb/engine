@@ -191,7 +191,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 // mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
 // CockroachDB says NOT VISIBLE, and its dialect is that of PostgreSQL, which has none.
 func (w *Workspace) mayHideColumns() bool {
-	return w.caps.Dialect == "oracle" || w.caps.Dialect == "mysql" || w.conn.Driver == config.Cockroach
+	return slices.Contains([]string{"oracle", "mysql", "mssql"}, w.caps.Dialect) || w.conn.Driver == config.Cockroach
 }
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
