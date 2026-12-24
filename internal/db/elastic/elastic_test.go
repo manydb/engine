@@ -246,6 +246,45 @@ func TestDeletesWaitForWhatStandsBeforeThem(t *testing.T) {
 	}
 }
 
+// What a failed commit says of what is saved (#835). The answers are written by hand; the reason in the first is what Elasticsearch 8.15 said in the issue.
+func TestFailedCommitSaysWhatIsSaved(t *testing.T) {
+	const refused = `{"errors":true,"took":4,"items":[{"create":{"_index":"people","_id":"5","status":400,"error":{"type":"document_parsing_exception","reason":"[1:12] object mapping for [address] tried to parse field [address] as object, but found a concrete value"}}}]}`
+	create, del := db.Statement{Text: "PUT /people/_create/5\n{\"address\":\"a text\"}", Change: 1}, db.Statement{Text: "DELETE /people/_doc/1?if_seq_no=1&if_primary_term=1", Change: 2}
+	alias, byQuery := db.Statement{Text: "PUT /people/_alias/x", Change: 1}, db.Statement{Text: "POST /people/_delete_by_query\n{}", Change: 1}
+	for _, c := range []struct {
+		what, path, answer string
+		stmts              []db.Statement
+		partial, unknown   bool
+	}{
+		{"one", "POST /_bulk", refused, []db.Statement{create}, false, false},
+		{"first of several", "POST /_bulk", refused, []db.Statement{create, del}, false, false},
+		{"whole request refused", "POST /_bulk", `429 {"error":{"type":"es_rejected_execution_exception","reason":"busy"}}`, []db.Statement{create, del}, false, false},
+		{"error of the server", "POST /_bulk", `503 {}`, []db.Statement{create, del}, true, true},
+		{"document not confirmed", "POST /_bulk", strings.Replace(refused, "400", "503", 1), []db.Statement{create, del}, true, true},
+		{"no bulk answer", "POST /_bulk", `{}`, []db.Statement{create}, true, true},
+		{"request", "PUT /people/_alias/x", `403 {"error":{"type":"security_exception","reason":"no"}}`, []db.Statement{alias, del}, false, false},
+		{"by query", "POST /people/_delete_by_query", `409 {"deleted":3,"failures":[{}]}`, []db.Statement{byQuery}, true, false},
+		{"second", "PUT /people/_alias/x", `400 {"error":{"type":"x","reason":"no"}}`, []db.Statement{del, alias}, true, false},
+	} {
+		f := newFake(t)
+		s := openAt(t, f, nil)
+		f.canned[c.path] = c.answer
+		err := s.Apply(ctx, c.stmts)
+		if err == nil || db.MayBePartial(s, c.stmts, err) != c.partial || db.OutcomeUnknown(err) != c.unknown || (len(c.stmts) > 1 && !c.partial) != strings.Contains(fmt.Sprint(err), "nothing was saved") {
+			t.Errorf("%s: %v", c.what, err)
+		}
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	s := openAt(t, newFake(t), nil)
+	if err := s.Apply(stopped, []db.Statement{create, del}); !errors.Is(err, context.Canceled) || db.MayBePartial(s, nil, err) || db.OutcomeUnknown(err) {
+		t.Errorf("cancelled before it was sent: %v", err)
+	}
+	if refused, unknown := answer(context.Canceled); refused || !unknown {
+		t.Error("cancelled after it was sent")
+	}
+}
+
 func TestPagesThroughAPointInTime(t *testing.T) {
 	f := newFake(t)
 	s := openAt(t, f, nil)
