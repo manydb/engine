@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"slices"
 	"strings"
@@ -68,7 +69,6 @@ type session struct {
 	lost     atomic.Value // string: why the last keep-alive ping failed, "" = it answered
 	busy     int          // handlers currently running; the reaper leaves such a session alone
 	gen      int          // bumped whenever colCache is cleared, so a stale fetch is not stored
-	switches int          // bumped by resetCaches; a result's id ends with it, so one of another database is not read again on this one
 	migs     map[string]*tools.Migration
 	jobs     map[string]*job // background imports and searches
 	spooled  int64           // bytes reserved by import spools in flight (guarded by mu)
@@ -373,12 +373,20 @@ func (ss *session) rowLimit() int {
 	return st.RowLimit(ss.name(), ss.srv.cfg().General.RowLimit)
 }
 
+// databaseMark ends the id of every result: one of another database must not be read again on this one, but one from before the
+// session went to another database and came back may be.
+func (ss *session) databaseMark() string {
+	h := fnv.New64a()
+	h.Write([]byte(ss.o.Sess.CurrentDatabase()))
+	return fmt.Sprintf("%016x", h.Sum64())
+}
+
 // put stores a result and evicts the oldest ones that are too many or too large together.
 func (ss *session) put(c *cached) string {
 	c.size = valueBytes(c.res.Rows, c.res.Docs)
+	id := randID(6) + ss.databaseMark()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	id := fmt.Sprintf("%s%04x", randID(6), ss.switches)
 	ss.results[id] = c
 	ss.order = append(ss.order, id)
 	ss.evict(id)
@@ -452,12 +460,13 @@ func valueBytes(rows [][]any, docs []string) int64 {
 
 func (ss *session) result(id string) (*cached, error) {
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if c := ss.results[id]; c != nil {
+	c := ss.results[id]
+	ss.mu.Unlock()
+	if c != nil {
 		return c, nil
 	}
 	e := &apiErr{Code: http.StatusBadRequest, Msg: fmt.Sprintf("unknown or evicted result %q; reload the table", id)}
-	if strings.HasSuffix(id, fmt.Sprintf("%04x", ss.switches)) { // the web reads the rows again and keeps the changes made on them
+	if strings.HasSuffix(id, ss.databaseMark()) { // the web reads the rows again and keeps the changes made on them
 		e.Extra = map[string]any{"evicted": true}
 	}
 	return nil, e
@@ -523,7 +532,6 @@ func (ss *session) resetCaches() {
 	ss.plans, ss.planIDs = map[string]*plan{}, nil
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
-	ss.switches++
 	ss.mu.Unlock()
 }
 
