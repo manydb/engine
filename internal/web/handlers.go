@@ -819,30 +819,8 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, bad("nothing to run")
 	}
 	stmts = db.FinishRoutineSwap(dialect, stmts) // as the terminal: the edit script of a MySQL routine ends under its own name
-	ed := ss.srv.o.Cfg.Editor
-	if req.Vars != nil || ed.QueryParams || req.ParamFormat != "" {
-		pf := db.ParamFormat(ed.ParamFormat)
-		if req.ParamFormat != "" {
-			pf = db.ParamFormat(req.ParamFormat)
-		}
-		names := paramNames(stmts, pf, caps.Lexer())
-		var missing bool
-		for _, n := range names {
-			if _, ok := req.Vars[n]; !ok { // a nil map (no "vars") and {} both land here
-				missing = true
-			}
-		}
-		if missing {
-			return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: map[string]any{"params": names}}
-		}
-		lexer := caps.BindLexer(stmts)
-		for i := range stmts {
-			text, err := db.Bind(stmts[i].Text, pf, req.Vars, lexer)
-			if err != nil {
-				return nil, 0, nil, run, bad("%v", err)
-			}
-			stmts[i].Text = text
-		}
+	if stmts, err = ss.srv.bindParams(caps, stmts, req.Vars, req.ParamFormat); err != nil {
+		return nil, 0, nil, run, err
 	}
 	gated := make([]db.Statement, len(stmts))
 	shown := make([]string, len(stmts))

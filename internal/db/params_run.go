@@ -1,0 +1,77 @@
+package db
+
+import "strings"
+
+// Parameters of statements that run together. A name is one parameter wherever it stands, also in several statements. The
+// positional ones belong to their statement and are counted through the run: with one ? in each of two statements the
+// first has 1 and the second 2.
+
+// ParamsOf is the parameters of one statement of a run.
+type ParamsOf struct {
+	Statement string // on one line, without the comments in front, cut when it is long; "" when the names are shared by all statements of the run
+	Names     []string
+}
+
+// RunParams lists the parameters of stmts in order of appearance: in one group, or by statement when they are positional
+// and there are several statements.
+func RunParams(stmts []Stmt, f ParamFormat, dialect string) []ParamsOf {
+	var out []ParamsOf
+	first := 0
+	seen := map[string]bool{}
+	for _, s := range stmts {
+		names := paramsFrom(s.Text, f, dialect, first)
+		if f == "question" {
+			first += len(names)
+			if len(names) > 0 {
+				g := ParamsOf{Names: names}
+				if len(stmts) > 1 {
+					base, _ := cutLexer(dialect)
+					line := []rune(strings.Join(strings.Fields(s.Text[leadingComments(base, s.Text):]), " "))
+					if len(line) > 200 {
+						line = append(line[:199], '…')
+					}
+					g.Statement = string(line)
+				}
+				out = append(out, g)
+			}
+			continue
+		}
+		for _, n := range names {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			if out == nil {
+				out = []ParamsOf{{}}
+			}
+			out[0].Names = append(out[0].Names, n)
+		}
+	}
+	return out
+}
+
+// ParamNames is the names of all groups.
+func ParamNames(groups []ParamsOf) []string {
+	names := []string{}
+	for _, g := range groups {
+		names = append(names, g.Names...)
+	}
+	return names
+}
+
+// BindRun is Bind for statements that run together, with the names of RunParams. When a value has no place none is bound.
+func BindRun(stmts []Stmt, f ParamFormat, vals map[string]string, dialect string) ([]Stmt, error) {
+	out, first := make([]Stmt, len(stmts)), 0
+	for i, s := range stmts {
+		text, err := bindFrom(s.Text, f, vals, dialect, first)
+		if err != nil {
+			return nil, err
+		}
+		if f == "question" {
+			first += len(Params(s.Text, f, dialect))
+		}
+		s.Text = text
+		out[i] = s
+	}
+	return out, nil
+}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"manydb/internal/db"
 	"manydb/internal/sqlfmt"
 	"net/http"
@@ -35,19 +36,51 @@ func (s *Server) format(r *http.Request) (any, error) {
 	return nil, bad("mode must be beautify or uglify")
 }
 
-// paramNames lists the distinct parameter names across statements, in order of appearance.
-func paramNames(stmts []db.Stmt, pf db.ParamFormat, dialect string) []string {
-	seen := map[string]bool{}
-	names := []string{}
-	for _, st := range stmts {
-		for _, n := range db.Params(st.Text, pf, dialect) {
-			if !seen[n] {
-				seen[n] = true
-				names = append(names, n)
-			}
+// paramsJSON is what a page needs to ask for the parameters of statements that run together: every name, and which
+// statement it belongs to when that matters (positional ones of several statements).
+func paramsJSON(groups []db.ParamsOf) map[string]any {
+	type group struct {
+		Statement string   `json:"statement"`
+		Params    []string `json:"params"`
+	}
+	out := map[string]any{"params": db.ParamNames(groups)}
+	if len(groups) > 0 && groups[0].Statement != "" {
+		by := make([]group, len(groups))
+		for i, g := range groups {
+			by[i] = group{g.Statement, g.Names}
+		}
+		out["byStatement"] = by
+	}
+	return out
+}
+
+// paramFormat is the format a request names, else that of the settings.
+func (s *Server) paramFormat(asked string) db.ParamFormat {
+	return db.ParamFormat(cmp.Or(asked, s.o.Cfg.Editor.ParamFormat))
+}
+
+// bindParams puts vars into the parameters of stmts, which run together. A 422 lists the parameters when one has no value.
+// Without values and a format nothing is looked for when [editor] query_params is off.
+func (s *Server) bindParams(caps db.Capabilities, stmts []db.Stmt, vars map[string]string, format string) ([]db.Stmt, error) {
+	if vars == nil && !s.o.Cfg.Editor.QueryParams && format == "" {
+		return stmts, nil
+	}
+	pf := s.paramFormat(format)
+	groups := db.RunParams(stmts, pf, caps.Lexer())
+	names := db.ParamNames(groups)
+	for _, n := range names {
+		if _, ok := vars[n]; !ok { // a nil map (no "vars") and {} both land here
+			return nil, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: paramsJSON(groups)}
 		}
 	}
-	return names
+	if pf == "question" && len(vars) > len(names) { // every name has a value, so one is left over
+		return nil, bad("%d values were given for %d positional parameters, so nothing ran", len(vars), len(names))
+	}
+	out, err := db.BindRun(stmts, pf, vars, caps.BindLexer(stmts))
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	return out, nil
 }
 
 func (s *Server) params(r *http.Request) (any, error) {
@@ -55,23 +88,26 @@ func (s *Server) params(r *http.Request) (any, error) {
 		Text, Dialect, ParamFormat string
 		Current                    bool // only the statement at Offset (a byte offset), like /exec
 		Offset                     int
+		Session, Tab               string // read strings as that session, or the connection of its query tab, does
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	pf := db.ParamFormat(s.o.Cfg.Editor.ParamFormat)
-	if req.ParamFormat != "" {
-		pf = db.ParamFormat(req.ParamFormat)
+	s.mu.Lock()
+	ss := s.sessions[req.Session]
+	s.mu.Unlock()
+	if ss != nil {
+		req.Dialect = ss.capsOf(req.Tab).Lexer()
 	}
-	stmts := []db.Stmt{{Text: req.Text}}
+	stmts := db.Split(req.Dialect, req.Text)
 	if req.Current {
-		st, ok := db.StatementAt(db.Split(req.Dialect, req.Text), req.Offset)
+		st, ok := db.StatementAt(stmts, req.Offset)
 		if !ok {
 			return nil, bad("no statement at the cursor")
 		}
 		stmts = []db.Stmt{st}
 	}
-	return map[string]any{"params": paramNames(stmts, pf, req.Dialect)}, nil
+	return paramsJSON(db.RunParams(stmts, s.paramFormat(req.ParamFormat), req.Dialect)), nil
 }
 
 // chart draws a result the browser already holds: cells arrive as the strings the grid shows.

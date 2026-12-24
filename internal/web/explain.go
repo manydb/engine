@@ -15,12 +15,15 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 		Text    string
 		Current bool // explain the statement at Offset (a byte offset, like /exec) instead of requiring one statement
 		Offset  int
+
+		Vars        map[string]string // query parameter values, as for /exec
+		ParamFormat string
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	dialect := ss.o.Sess.Caps().Dialect
-	st := db.Split(dialect, req.Text)
+	caps := ss.o.Sess.Caps()
+	st := db.Split(caps.Lexer(), req.Text)
 	if req.Current {
 		cur, ok := db.StatementAt(st, req.Offset)
 		if !ok {
@@ -34,7 +37,12 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	if !db.Explainable(st[0].Text) {
 		return nil, bad("%v", db.ErrNotExplainable)
 	}
-	mode := ss.o.Sess.Caps().ExplainMode()
+	typed := st
+	st, err := s.bindParams(caps, typed, req.Vars, req.ParamFormat)
+	if err != nil {
+		return nil, err
+	}
+	mode := caps.ExplainMode()
 	stmt := db.ExplainStatement(mode, st[0].Text)
 	if stmt == "" {
 		return nil, bad("EXPLAIN is not supported by %s", ss.conn.Driver)
@@ -43,6 +51,13 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	defer cancel()
 	res, err := ss.o.Sess.Exec(ctx, stmt, 0)
 	if err != nil {
+		if req.Vars == nil && ctx.Err() == nil { // query_params is off: a :name may be the engine's own, so the server was asked first
+			if groups := db.RunParams(typed, s.paramFormat(req.ParamFormat), caps.Lexer()); len(groups) > 0 {
+				out := paramsJSON(groups)
+				out["refused"] = true // the message is the server's
+				return nil, &apiErr{Code: http.StatusUnprocessableEntity, Msg: err.Error(), Extra: out}
+			}
+		}
 		return nil, bad("%v", err)
 	}
 	nodes, err := db.ExplainTree(mode, res)

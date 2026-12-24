@@ -436,10 +436,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 					// shortcut: IsReadOnly is a keyword pre-filter; execute_read_query also runs inside a server-enforced
 					// read-only transaction where the dialect and session support one (see below), otherwise only this filter guards it.
 					ro := db.IsReadOnly(lexer, st.Text)
-					if w := firstWord(dialect, st.Text); write && scope == "read-write" && (ddl[w] || w == "") {
-						if w == "" {
-							w = "an unclassifiable statement"
-						}
+					if w := beyondReadWrite(dialect, st.Text, ro); write && scope == "read-write" && w != "" {
 						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, w)
 					} else if buried := db.BuriedDDL(lexer, st.Text); write && scope == "read-write" && buried != "" {
 						return nil, fmt.Errorf("token %q is read-write: %s is not allowed", name, buried)
@@ -774,11 +771,38 @@ func (s *Server) connReadOnly(name string) bool {
 var ddl = map[string]bool{"DROP": true, "ALTER": true, "CREATE": true, "TRUNCATE": true, "GRANT": true, "REVOKE": true, "RENAME": true,
 	"DO": true, "CALL": true, "EXECUTE": true, "EXEC": true, "PREPARE": true}
 
+// mongoData are the MongoDB commands besides the reads that a read-write token may send as a document: they change documents,
+// not collections, indexes or users.
+var mongoData = map[string]bool{"insert": true, "update": true, "delete": true, "findAndModify": true, "findandmodify": true}
+
+// beyondReadWrite names what a read-write token may not run in stmt, "" when it may. ro: the statement is a read, which
+// needs no first word: (SELECT 1) UNION (SELECT 2) has none.
+func beyondReadWrite(dialect, stmt string, ro bool) string {
+	w := firstWord(dialect, stmt)
+	if ddl[w] {
+		return w
+	}
+	if w != "" || ro {
+		return ""
+	}
+	if dialect == "mongo" {
+		if cmd := db.MongoCommand(stmt); mongoData[cmd] {
+			return ""
+		} else if cmd != "" {
+			return cmd
+		}
+	}
+	return "an unclassifiable statement"
+}
+
 // skipLead is whitespace and comments; "/*!" and "/*+" are not skipped because MySQL runs their content.
 var skipLead = regexp.MustCompile(`^(?:\s+|--[^\n]*|/\*(?:[^!+](?s:.*?))?\*/)`)
 
 // hashLead also skips "# ..." comments, which MySQL and ClickHouse allow.
 var hashLead = regexp.MustCompile(`^#[^\n]*`)
+
+// jsLead skips a "// ..." comment, which ends where JavaScript ends a line.
+var jsLead = regexp.MustCompile(`^//[^\n\r\x{2028}\x{2029}]*`)
 
 var execLead = regexp.MustCompile(`^/\*!\d*`)
 
@@ -792,6 +816,9 @@ func firstWord(dialect, sql string) string {
 		}
 		if m == "" && (dialect == "mysql" || dialect == "mariadb") {
 			m = execLead.FindString(sql) // the executable comment's marker, the body is the statement (NEW-2)
+		}
+		if m == "" && dialect == "mongo" {
+			m = jsLead.FindString(sql)
 		}
 		if m == "" {
 			break
