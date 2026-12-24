@@ -68,6 +68,9 @@ func mongoPlaces(stmt string, ps []param) error {
 	if t := strings.TrimSpace(src); strings.HasPrefix(t, "{") { // a command document
 		src = "(" + strings.TrimSuffix(t, ";") + "\n)"
 	}
+	if err := TooDeep("mongo", stmt, false); err != nil { // the parser and the walk go as deep as the statement
+		return err
+	}
 	prg, err := parseJS(src)
 	if err != nil {
 		return fmt.Errorf("parameter %s stands where no value can, or the statement is not complete JavaScript", ps[0].name)
