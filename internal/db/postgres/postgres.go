@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"slices"
@@ -134,6 +135,26 @@ func connString(c config.Connection, database string) (string, error) {
 		u.User = url.UserPassword(c.User, c.Password)
 	}
 	return u.String(), nil
+}
+
+// Target is the server and the user of a session on c, for the programs that connect by themselves: what c leaves out comes
+// from the environment, a service file or the usual places, as for the session.
+func Target(c config.Connection) (host, port, user string, err error) {
+	if c.Host != "" && c.Port != 0 && c.User != "" {
+		return c.Host, strconv.Itoa(c.Port), c.User, nil
+	}
+	c.IAMAuth, c.SSLMode, c.SSLCA, c.SSLCert, c.SSLKey = false, "disable", "", "", "" // no certificate has to be read for an address
+	c.Options = maps.Clone(c.Options)
+	maps.DeleteFunc(c.Options, func(k, _ string) bool { return strings.HasPrefix(k, "ssl") })
+	cs, err := connString(c, c.Database)
+	if err != nil {
+		return "", "", "", err
+	}
+	cfg, err := pgx.ParseConfig(cs)
+	if err != nil {
+		return "", "", "", fmt.Errorf("postgres config: %w", err)
+	}
+	return cmp.Or(c.Host, cfg.Host), strconv.Itoa(int(cfg.Port)), cfg.User, nil // c.Host can be several
 }
 
 var caps = db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true,

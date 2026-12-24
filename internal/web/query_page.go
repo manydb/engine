@@ -14,6 +14,7 @@ type pageReq struct {
 	Limit, Offset int
 	Pin, Tab      string
 	Cursor        string // the result's open cursor, "" = it has none
+	Sensitive     bool   // as in /exec
 	ResultID      string // the cached copy an editable result is committed from: it grows by the same rows
 }
 
@@ -79,7 +80,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
 	if c == nil {
-		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin})
+		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin, secret: req.Sensitive})
 		if item.Error != "" {
 			return nil, bad("%s", item.Error)
 		}
@@ -91,7 +92,7 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	ss.recordOn(sess, req.Text, "editor", time.Since(start), "", "")
+	ss.recordRun(sess, req.Text, time.Since(start), req.Sensitive)
 	out, err := ss.addPage(req, c, res, true)
 	if err != nil {
 		if cur != nil {
