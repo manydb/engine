@@ -111,11 +111,11 @@ func (w *Workspace) exportAction() tea.Cmd {
 	if ref != nil {
 		var names []string
 		for _, c := range w.meta[*ref] {
-			if c.Invisible {
+			if c.Invisible && !c.Unreadable() {
 				names = append(names, c.Name)
 			}
 		}
-		label := "Include INVISIBLE columns"
+		label := "Include " + export.HiddenWord(w.caps.Dialect) + " columns"
 		if len(names) > 0 {
 			label += " (" + strings.Join(names, ", ") + ")"
 		} else if w.meta[*ref] == nil {
@@ -191,7 +191,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 // mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
 // CockroachDB says NOT VISIBLE, and its dialect is that of PostgreSQL, which has none.
 func (w *Workspace) mayHideColumns() bool {
-	return slices.Contains([]string{"oracle", "mysql", "mssql"}, w.caps.Dialect) || w.conn.Driver == config.Cockroach
+	return slices.Contains([]string{"oracle", "mysql", "mssql", "clickhouse"}, w.caps.Dialect) || w.conn.Driver == config.Cockroach
 }
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
@@ -211,7 +211,7 @@ func (w *Workspace) expandPath(path, table string) string {
 func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, filters db.FilterSet, res *db.Result, cut bool) tea.Cmd {
 	var rows int64
 	said := ""
-	o.Note = func(n string) { said = ". " + n }
+	o.Note = func(n string) { said += ". " + n }
 	w.jobFile = path
 	return w.job("export "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 		if ref != nil {
