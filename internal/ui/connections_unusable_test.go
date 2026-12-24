@@ -26,18 +26,7 @@ func TestUnusableConnectionInTheList(t *testing.T) {
 	if _, err := DefaultConnect(t.Context(), future); err == nil || !strings.Contains(err.Error(), `"future" is unusable: driver "newdb" is not supported`) {
 		t.Fatalf("open: %v", err)
 	}
-	w := h.a.welcome
-	at := func(name string) {
-		t.Helper()
-		for i := range 20 {
-			w.sel = i
-			if r, ok := w.current(); ok && r.conn.Name == name {
-				return
-			}
-		}
-		t.Fatalf("no row for %s", name)
-	}
-	at("shop")
+	h.selectConn("shop")
 	h.press("e")
 	setField(t, h, "host", "h2")
 	h.press("enter")
@@ -45,7 +34,7 @@ func TestUnusableConnectionInTheList(t *testing.T) {
 	if err != nil || len(saved) != 2 || saved[0].Host != "h2" || !config.SameSaved(saved[1], future) || h.a.d.Conns[1].Unusable == "" {
 		t.Fatalf("saving another: %v %+v", err, saved)
 	}
-	at("future")
+	h.selectConn("future")
 	h.press("c") // a copy is a new entry: refused, as in the browser
 	if len(h.a.d.Conns) != 2 {
 		t.Fatalf("copied: %+v", h.a.d.Conns)
@@ -61,7 +50,7 @@ func TestUnusableConnectionInTheList(t *testing.T) {
 	}
 	os.WriteFile(h.a.d.ConnPath, b, 0o600)
 	h.a.overlays = nil
-	at("future")
+	h.selectConn("future")
 	h.press("d")
 	h.press("y")
 	if saved, err := config.LoadConnections(h.a.d.ConnPath); err != nil || len(saved) != 1 || saved[0].Name != "shop" {

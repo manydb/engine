@@ -22,6 +22,8 @@ const (
 	maxCachedResults = 50
 	maxCachedBytes   = 256 << 20 // of all cached results together
 	smallResult      = 1 << 20   // one below this is never dropped for its bytes: 50 of them are nothing, and somebody may be editing it
+	maxPlans         = 20        // previewed changes that were not sent; every open dialog needs one
+	maxPlanBytes     = 64 << 20  // of all of them together
 	maxSessions      = 32
 	idleSessionTTL   = time.Hour
 )
@@ -46,6 +48,7 @@ type plan struct {
 	tab   string      // see cached.tab
 	ref   db.ObjRef   // the table of that result
 	rows  []db.Change // the row changes behind it, whose rows are logged before the commit (log_original_values)
+	size  int64       // about how many bytes stmts take
 }
 
 type session struct {
@@ -73,6 +76,7 @@ type session struct {
 	results  map[string]*cached
 	order    []string
 	plans    map[string]*plan
+	planIDs  []string // of plans, the oldest first
 	colCache map[db.ObjRef][]db.Column
 	late     map[string]*lateRun // query tab -> its running or cancelled batch (guarded by mu)
 	applying bool
@@ -383,19 +387,47 @@ func (ss *session) put(c *cached) string {
 
 // evict drops the oldest results beyond maxCachedResults and maxCachedBytes, never the one named keep (caller holds ss.mu).
 func (ss *session) evict(keep string) {
-	n, total := len(ss.order), int64(0)
-	for _, id := range ss.order {
-		total += ss.results[id].size
+	ss.order = dropOldest(ss.order, keep, maxCachedResults, maxCachedBytes, func(id string) int64 { return ss.results[id].size }, func(id string) { delete(ss.results, id) })
+}
+
+// dropOldest drops the first of ids, of things that size and drop know, beyond a number and a sum of bytes, and returns the
+// others. It never drops keep, nor a small one for its bytes.
+func dropOldest(ids []string, keep string, number int, bytes int64, size func(string) int64, drop func(string)) []string {
+	n, total := len(ids), int64(0)
+	for _, id := range ids {
+		total += size(id)
 	}
-	ss.order = slices.DeleteFunc(ss.order, func(id string) bool {
-		size := ss.results[id].size
-		if id == keep || n <= maxCachedResults && (total <= maxCachedBytes || size < smallResult) {
+	return slices.DeleteFunc(ids, func(id string) bool {
+		s := size(id)
+		if id == keep || n <= number && (total <= bytes || s < smallResult) {
 			return false
 		}
-		delete(ss.results, id)
-		n, total = n-1, total-size
+		drop(id)
+		n, total = n-1, total-s
 		return true
 	})
+}
+
+// keepPlan holds p under id until it is sent, given back or replaced (caller holds ss.mu). A preview belongs to a dialog,
+// and one that was cancelled is known only by the newer one of the same result, or by the limits.
+func (ss *session) keepPlan(id string, p *plan) {
+	ss.plans[id] = p
+	ss.planIDs = dropOldest(append(ss.planIDs, id), id, maxPlans, maxPlanBytes, func(id string) int64 { return ss.plans[id].size }, func(id string) { delete(ss.plans, id) })
+}
+
+// forgetPlan is for a plan that is being sent or was given back (caller holds ss.mu).
+func (ss *session) forgetPlan(id string) {
+	delete(ss.plans, id)
+	ss.planIDs = slices.DeleteFunc(ss.planIDs, func(x string) bool { return x == id })
+}
+
+// planBytes is about what planned statements take in memory.
+func planBytes(stmts []db.Statement) int64 {
+	n := 0
+	for _, st := range stmts {
+		n += 200 + len(st.Text) + len(st.Display) + db.ArgBytes(st)
+	}
+	return int64(n)
 }
 
 // valueBytes is about what rows and their documents take in memory: the text and bytes of the values, and a fixed part for each.
@@ -488,7 +520,7 @@ func (ss *session) resetCaches() {
 	ss.closeCursors("")
 	ss.mu.Lock()
 	ss.results, ss.order = map[string]*cached{}, nil
-	ss.plans = map[string]*plan{}
+	ss.plans, ss.planIDs = map[string]*plan{}, nil
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
 	ss.switches++

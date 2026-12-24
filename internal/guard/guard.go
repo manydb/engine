@@ -258,6 +258,10 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 }
 
 func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result, error)) (*db.Result, error) {
+	if err := db.TooDeep(s.Session.Caps().Lexer(), stmt, len(s.rules) > 0); err != nil {
+		s.audit("exec", stmt, time.Now(), 0, err)
+		return nil, err
+	}
 	if err := s.refuse(ctx, "exec", stmt, db.Statement{Text: stmt}); err != nil {
 		return nil, err
 	}
