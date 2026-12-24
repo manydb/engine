@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -45,6 +46,24 @@ func schemaFields(c config.Config) []schemaField {
 // audit log, would let a session end its own record.
 var pathSettings = []string{"general.migrations_dir", "queries.shared_dirs", "theme.file", "web.tls_cert", "web.tls_key", "mcp.tls_cert", "mcp.tls_key", "security.audit", "security.audit_file"}
 
+// startupSettings are the settings the server goes on reading from the config it started with (s.o.Cfg), by key or whole section ("mcp.").
+// The answer to a save names the ones among the saved, and the page asks for a restart for those only.
+var startupSettings = []string{"mcp.", "ai.", "queries.", "web.password", "web.tls_cert", "web.tls_key", "security.audit", "security.audit_file",
+	"general.auto_update", "general.keep_alive", "general.default_safe_mode", "general.log_original_values", "general.recent_files", "general.connection_sort",
+	"editor.return_on_error", "editor.query_params", "editor.param_format", "editor.indent", "editor.indent_width", "editor.indent_type", "editor.uppercase_keywords"}
+
+// needRestart lists the saved settings that wait for a restart, sorted.
+func needRestart(values map[string]string) []string {
+	out := []string{}
+	for k := range values {
+		if slices.ContainsFunc(startupSettings, func(s string) bool { return k == s || strings.HasSuffix(s, ".") && strings.HasPrefix(k, s) }) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 const commentsWarning = "comments in config.toml were not kept"
 
 // putSettings writes {values: {"section.key": "text"}} to config.toml after validating it, comments are not kept.
@@ -68,7 +87,8 @@ func (s *Server) putSettings(r *http.Request) (any, error) {
 	if err := s.reloadCfg(); err != nil {
 		return nil, bad("saved, but the config does not load: %v", err)
 	}
-	out := map[string]any{"fields": schemaFields(s.cfg()), "restart": true}
+	keys := needRestart(in.Values)
+	out := map[string]any{"fields": schemaFields(s.cfg()), "restart": len(keys) > 0, "restartKeys": keys}
 	if had {
 		out["warning"] = commentsWarning
 	}
