@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	gomssql "github.com/microsoft/go-mssqldb"
+	"github.com/sijms/go-ora/v2/network"
 
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
@@ -81,6 +83,9 @@ func TestMaskErrors(t *testing.T) {
 		{"sqlite", "SELECT emial, email FROM u", errors.New("SQL logic error: no such column: emial (1)"), true},
 		{"mssql", "SELECT email FROM u", fmt.Errorf("get connection: %w", errors.New("broken pipe")), true},
 		{"duckdb", "SELECT email FROM u", context.Canceled, true},
+		{"clickhouse", "SELECT toInt32(email) FROM u", &ch.Exception{Code: 6, Message: "Cannot parse string 'ann@x.io' as Int32"}, false},
+		{"clickhouse", "ALTER TABLE u MODIFY COLUMN email Int32", errors.New("a value of the column does not fit Int32"), true}, // manydb's own words
+		{"oracle", "SELECT to_dsinterval(email) FROM u", &network.OracleError{ErrCode: 20001, ErrMsg: "ORA-20001: ann@x.io"}, false},
 		{"mongo", "db.u.find({email: 1})", errors.New("some text"), true},
 	} {
 		st := dialectStub(c.dialect)

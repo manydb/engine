@@ -10,9 +10,11 @@ import (
 	"slices"
 	"strings"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	gomssql "github.com/microsoft/go-mssqldb"
+	"github.com/sijms/go-ora/v2/network"
 
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
@@ -117,8 +119,9 @@ func (s *session) plainError(err error, stmt string) (code string, plain bool) {
 		}
 		return code, plain
 	}
-	switch s.Session.Caps().Dialect {
-	case "postgres", "mysql", "mssql": // the server did not answer: manydb's own words, or the network's
+	switch dialect := s.Session.Caps().Dialect; {
+	case dialect == "clickhouse" && errors.As(err, new(*ch.Exception)), dialect == "oracle" && errors.As(err, new(*network.OracleError)):
+	case slices.Contains([]string{"postgres", "mysql", "mssql", "clickhouse", "oracle"}, dialect): // the server did not answer: manydb's own words, or the network's
 		return "", true
 	}
 	var ne net.Error
