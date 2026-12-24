@@ -130,7 +130,8 @@ func mentions(expr, col string) bool {
 
 // planTable takes out of a change what DuckDB has no statement for: it adds no generated column to a table that is there and
 // changes none, it does not change the type or the collation of a column that a generated one, a key or a CHECK needs, and it does
-// not drop one that a key or a CHECK holds. Indexes are taken out of the way (planIndexed). These are a db.LeftOut; when the caller answers with Keep, they stay as they are and the rest is planned.
+// not drop one that a key or a CHECK holds. Indexes are taken out of the way (planIndexed). These are a db.LeftOut; when the caller
+// answers with Keep, they stay as they are and the rest is planned.
 func planTable(s *sqlbase.Session, old, new *db.TableDef) ([]db.Statement, bool, error) {
 	if old == nil {
 		return nil, false, nil
@@ -304,7 +305,6 @@ func planTable(s *sqlbase.Session, old, new *db.TableDef) ([]db.Statement, bool,
 	if renamed && d.blocked != "" {
 		return nil, true, fmt.Errorf("table %q keeps its name: DuckDB cannot rename a table that %s", o.Name, d.blocked)
 	}
-
 	if renamed && len(o.ForeignKeys) > 0 { // seen in 2.0.1
 		return nil, true, fmt.Errorf("table %q keeps its name: DuckDB would leave the old one in the tables that its foreign keys reference, and refuse every DELETE there"+byHand, o.Name)
 	}
