@@ -3,7 +3,7 @@
 manydb \- a terminal TablePlus with an optional web front end
 .SH SYNOPSIS
 .B manydb
-[\fIflags\fR] [\fIconnection-name\fR | \fIURL\fR]
+[\fIflags\fR] [\fIconnection-name\fR | \fIURL\fR | \fIfile\fR]
 .br
 .B manydb \-\-frontend
 [\-\-listen \fIaddr\fR] [\-\-open] [\-\-secure] [\-\-token \fItoken\fR]
@@ -15,7 +15,7 @@ runs queries, and is driven by tmux-style key bindings: the prefix key, then a k
 The same engine also serves a browser app with \fB\-\-frontend\fR.
 .PP
 With a \fIconnection-name\fR from connections.toml, or a URL such as
-\fBpostgresql://user:pw@host/db?name=Prod\fR, manydb opens that connection directly.
+\fBpostgresql://user:pw@host/db?name=Prod\fR, or the path of a SQLite or DuckDB file, manydb opens that connection directly.
 Otherwise it shows the connection list.
 .SH OPTIONS
 .TP
