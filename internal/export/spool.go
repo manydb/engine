@@ -76,23 +76,21 @@ func (s *spool) add(res *db.Result) error {
 	return s.enc.Encode(rows)
 }
 
-// reader reads the file from its start, once all is written.
-func (s *spool) reader() (*gob.Decoder, error) {
+// rewind goes back to the start of the file, once all is written.
+func (s *spool) rewind() error {
 	if err := s.buf.Flush(); err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	return gob.NewDecoder(bufio.NewReaderSize(s.f, 64<<10)), nil
+	_, err := s.f.Seek(0, io.SeekStart)
+	return err
 }
 
 // replay hands out the rows with the columns of all of them.
 func (s *spool) replay(ctx context.Context, each func(*db.Result) error) error {
-	dec, err := s.reader()
-	if err != nil {
+	if err := s.rewind(); err != nil {
 		return err
 	}
+	dec := gob.NewDecoder(bufio.NewReaderSize(s.f, 64<<10))
 	for first := true; ; first = false {
 		if err := ctx.Err(); err != nil {
 			return err

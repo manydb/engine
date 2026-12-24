@@ -1,11 +1,13 @@
 package export
 
 import (
-	"encoding/gob"
+	"bufio"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -70,8 +72,6 @@ type pqCol struct {
 	old  bool // a time that a count of nanoseconds cannot hold
 	odd  bool // a time of a year that other readers do not take
 }
-
-func init() { gob.Register(spooledTime{}) }
 
 // spooledTime is a time in the temporary file, which does not keep the zone that says how it is shown.
 type spooledTime struct {
@@ -400,11 +400,8 @@ func pqUUIDOf(s, dialect string) ([]byte, bool) {
 	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' || s != strings.ToLower(s) {
 		return nil, false
 	}
-	n, ok := new(big.Int).SetString(strings.ReplaceAll(s, "-", ""), 16)
-	if !ok || n.Sign() < 0 || strings.Count(s, "-") != 4 {
-		return nil, false
-	}
-	return n.FillBytes(make([]byte, 16)), true
+	b, err := hex.DecodeString(s[:8] + s[9:13] + s[14:18] + s[19:23] + s[24:])
+	return b, err == nil
 }
 
 func (e *parquetEnc) row(vals []any) error {
@@ -423,23 +420,116 @@ func (e *parquetEnc) row(vals []any) error {
 			return err
 		}
 	}
-	var r spooled
-	for i, v := range vals {
-		switch x := v.(type) {
-		case nil:
-			continue
-		case time.Time:
-			v = spooledTime{x, db.FormatValue(x)}
-		case int64, uint64, float64, bool, []byte, string, json.Number:
-		default:
-			if db.IsNull(v) {
-				continue
-			}
-			v = db.FormatValue(v)
+	for i := range e.cols {
+		var v any
+		if i < len(vals) {
+			v = vals[i]
 		}
-		r.At, r.Vals = append(r.At, i), append(r.Vals, v)
+		if err := e.sp.put(v); err != nil {
+			return err
+		}
 	}
-	return e.sp.enc.Encode(r)
+	return nil
+}
+
+// put adds one value to the file: a letter for its kind, and then its bits, or its length and its bytes. An export has
+// millions of them, and gob, which add uses, takes several times as long.
+func (s *spool) put(v any) error {
+	text := func(kind byte, x string) error {
+		s.buf.Write(binary.AppendUvarint(append(s.buf.AvailableBuffer(), kind), uint64(len(x))))
+		_, err := s.buf.WriteString(x)
+		return err
+	}
+	bits := func(kind byte, x uint64) error {
+		_, err := s.buf.Write(binary.LittleEndian.AppendUint64(append(s.buf.AvailableBuffer(), kind), x))
+		return err
+	}
+	switch x := v.(type) {
+	case int64:
+		return bits('i', uint64(x))
+	case uint64:
+		return bits('u', x)
+	case float64:
+		return bits('f', math.Float64bits(x))
+	case bool:
+		if x {
+			return bits('t', 1)
+		}
+		return bits('t', 0)
+	case string:
+		return text('s', x)
+	case json.Number:
+		return text('n', x.String())
+	case []byte:
+		return text('b', string(x))
+	case time.Time:
+		_, off := x.Zone()
+		if err := bits('z', uint64(x.Unix())); err != nil {
+			return err
+		}
+		if err := bits('z', uint64(uint32(off))<<32|uint64(x.Nanosecond())); err != nil {
+			return err
+		}
+		return text('z', db.FormatValue(x))
+	}
+	if db.IsNull(v) {
+		return s.buf.WriteByte('0')
+	}
+	return text('s', db.FormatValue(v))
+}
+
+// get reads the next value that put wrote.
+func get(r *bufio.Reader) (any, error) {
+	kind, err := r.ReadByte()
+	if err != nil {
+		return nil, err
+	}
+	bits := func() (uint64, error) {
+		var b [8]byte
+		_, err := io.ReadFull(r, b[:])
+		return binary.LittleEndian.Uint64(b[:]), err
+	}
+	text := func() ([]byte, error) {
+		n, err := binary.ReadUvarint(r)
+		if err != nil {
+			return nil, err
+		}
+		b := make([]byte, n)
+		_, err = io.ReadFull(r, b)
+		return b, err
+	}
+	switch kind {
+	case '0':
+		return nil, nil
+	case 'i':
+		x, err := bits()
+		return int64(x), err
+	case 'u':
+		return bits()
+	case 'f':
+		x, err := bits()
+		return math.Float64frombits(x), err
+	case 't':
+		x, err := bits()
+		return x == 1, err
+	case 's':
+		x, err := text()
+		return string(x), err
+	case 'n':
+		x, err := text()
+		return json.Number(x), err
+	case 'b':
+		return text()
+	case 'z':
+		sec, _ := bits()
+		r.ReadByte()
+		rest, _ := bits()
+		r.ReadByte()
+		x, err := text()
+		at := time.Unix(int64(sec), int64(uint32(rest))).In(time.FixedZone("", int(int32(rest>>32))))
+		return spooledTime{at, string(x)}, err
+	}
+	return nil, fmt.Errorf("the temporary file is damaged")
 }
 
 // orderedGroup is a schema group that keeps its fields in the order given (parquet.Group sorts them by name).
@@ -628,20 +718,21 @@ func (e *parquetEnc) close() error {
 		e.held[i] = nil
 	}
 	if e.sp != nil {
-		dec, err := e.sp.reader()
-		if err != nil {
+		if err := e.sp.rewind(); err != nil {
 			return err
 		}
+		rd := bufio.NewReaderSize(e.sp.f, 64<<10)
 		for {
-			var r spooled
-			if err := dec.Decode(&r); errors.Is(err, io.EOF) {
+			if _, err := rd.Peek(1); err == io.EOF { // behind the last row
 				break
-			} else if err != nil {
-				return err
 			}
 			vals := make([]any, len(e.cols))
-			for i, at := range r.At {
-				vals[at] = r.Vals[i]
+			for i := range vals {
+				v, err := get(rd)
+				if err != nil {
+					return fmt.Errorf("read the temporary file: %w", err)
+				}
+				vals[i] = v
 			}
 			if err := e.put(vals); err != nil {
 				return err

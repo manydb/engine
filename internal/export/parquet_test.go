@@ -1,9 +1,14 @@
 package export
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -263,5 +268,45 @@ func TestParquetOddValues(t *testing.T) {
 				t.Errorf("%s: %#v, want %#v", c.typ, rows[i][0], c.want[i])
 			}
 		}
+	}
+}
+
+func TestSpoolKeepsValues(t *testing.T) {
+	s, err := newSpool(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	at := time.Date(1700, 1, 2, 3, 4, 5, 123456789, time.FixedZone("", -(3*3600+30*60)))
+	vals := []any{nil, int64(math.MinInt64), uint64(math.MaxUint64), math.Inf(-1), true, false, "", "é\x00", []byte{}, []byte{0, 255}, json.Number("1e400"), at, db.Day(at), db.Null, strings.Repeat("x", 200_000), int64(7)}
+	for _, v := range vals {
+		if err := s.put(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.rewind(); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(s.f)
+	for _, want := range vals {
+		got, err := get(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x, ok := want.(time.Time); ok {
+			if g, ok := got.(spooledTime); !ok || !g.At.Equal(x) || g.At.Format(time.RFC3339Nano) != x.Format(time.RFC3339Nano) || g.Text != db.FormatValue(x) {
+				t.Errorf("%v came back as %+v", x, got)
+			}
+			continue
+		}
+		if db.IsNull(want) {
+			want = nil
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%#v came back as %#v", want, got)
+		}
+	}
+	if _, err := get(r); err != io.EOF {
+		t.Errorf("behind the last value: %v", err)
 	}
 }
