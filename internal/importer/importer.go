@@ -630,8 +630,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	batch := o.Batch
 	if batch <= 0 {
 		batch = 500
-		if dialect == "partiql" { // a batch is one transaction, and DynamoDB takes at most 100 statements in it
+		switch {
+		case dialect == "partiql": // a batch is one transaction, and DynamoDB takes at most 100 statements in it
 			batch = 100
+		case dialect == "clickhouse" && o.Source != "sql": // a batch is one INSERT, which writes a data part however few rows it has
+			batch = 10_000
 		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
@@ -998,7 +1001,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					val = fit(val, types[i], dialect, o)
 				}
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
-				if s, ok := v.(string); ok && dialect == "partiql" {
+				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse") {
 					size += len(target[i]) + len(s)
 				}
 			}
@@ -1031,7 +1034,8 @@ func planDocs(sess db.Session, changes []db.Change, done int64, at func(i int) s
 	return nil, err
 }
 
-// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB.
+// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB. Elsewhere it
+// bounds the memory a batch takes.
 const maxBatchBytes = 3 << 20
 
 // importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name
