@@ -52,6 +52,7 @@ var engine = &sqlbase.Engine{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
 		FixedConstraints: true,
 		NoIndexWhere:     true,
+		IndexKey:         notConstant,
 		ModifyColumn: func(tbl string, old, new db.Column) ([]string, error) {
 			var out []string
 			col := "ALTER TABLE " + tbl + " ALTER COLUMN " + dialect.Quote(new.Name)
@@ -343,21 +344,32 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art"})
 		}
 	}
-	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[] FROM duckdb_indexes()
 		WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY index_name`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
 	}
 	for _, r := range res.Rows {
 		ix := db.Index{Name: sqlbase.Str(r[0]), Unique: sqlbase.Bool(r[1]), Algorithm: "art"}
-		for _, e := range strings.Split(strings.Trim(sqlbase.Str(r[2]), "[]"), ",") { // "[n, t_id]"
-			if e = strings.TrimSpace(e); e != "" {
-				ix.Columns = append(ix.Columns, strings.Trim(e, `"`))
+		for _, e := range names(r[2]) { // id, "my col", (lower("name")): a column, in quotes where it needs them, or an expression
+			if len(e) > 1 && e[0] == '"' {
+				e = strings.ReplaceAll(e[1:len(e)-1], `""`, `"`)
 			}
+			ix.Columns = append(ix.Columns, e)
 		}
 		out = append(out, ix)
 	}
 	return out, nil
+}
+
+// notConstant: DuckDB takes 'name' as a column of an index and indexes that text, the same for every row.
+func notConstant(entry string) error {
+	toks := db.TextTokens("duckdb", entry)
+	toks = slices.DeleteFunc(toks, func(t db.TextToken) bool { return strings.Contains("()", entry[t.Start:t.End]) })
+	if len(toks) == 1 && entry[toks[0].Start] == '\'' {
+		return fmt.Errorf("%s is a text and not a column: write a column's name without quotes or in double quotes", entry)
+	}
+	return nil
 }
 
 func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {

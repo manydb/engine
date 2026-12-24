@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -100,6 +101,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	}
 	var write func(io.Writer) error
 	var err error
+	cut := 0 // query: the file holds this many rows and the query returns more
 	switch req.Mode {
 	case "table":
 		if req.Ref.Name == "" {
@@ -122,6 +124,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		if c, _ := ss.result(req.ResultID); req.ResultID != "" && c != nil && c.stmt == req.Text && req.Loaded > 0 && len(c.res.Rows) >= req.Loaded {
 			res := *c.res
 			res.Rows = res.Rows[:req.Loaded]
+			if c.res.Truncated || len(c.res.Rows) > req.Loaded {
+				cut = req.Loaded
+			}
 			write = func(w io.Writer) error { return export.Write(w, &res, o) }
 			break
 		}
@@ -140,6 +145,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 			if !res.HasRows {
 				return nil, bad("the statement returned no rows")
 			}
+			if res.Truncated {
+				cut = len(res.Rows)
+			}
 			write = func(w io.Writer) error { return export.Write(w, res, o) }
 		}
 	default:
@@ -149,6 +157,12 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	name := req.fileName(ss, o)
+	if cut > 0 {
+		rw(r).Header().Set("X-Manydb-Cut", strconv.Itoa(cut)) // the page says so
+		if strings.TrimSpace(req.FileName) == "" {
+			name = export.CutName(name, cut)
+		}
+	}
 	if err := sendFile(rw(r), name, "application/octet-stream", write); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -192,6 +206,14 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 	return map[string]any{"job": id}, nil
 }
 
+// wasCut notes that the file holds only the first n rows of its query: in its name, for the page and in the jobs centre.
+func (j *job) wasCut(n int) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.cut, j.fileName = n, export.CutName(j.fileName, n)
+	j.out.Add(export.CutNote(n))
+}
+
 func (j *job) removeFile() {
 	if j.file != "" {
 		os.Remove(j.file)
@@ -213,7 +235,7 @@ func (j *job) snapshot() map[string]any {
 	if hits == nil {
 		hits = []hitJSON{}
 	}
-	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "checked": j.checked, "hits": hits, "lines": append([]string{}, j.lines...), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
+	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "cut": j.cut, "checked": j.checked, "hits": hits, "lines": j.out.Lines(), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
 }
 
 func mimeAttachment(name string) string {

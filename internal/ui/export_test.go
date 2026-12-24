@@ -163,12 +163,21 @@ func TestExportOfACutResultSaysSo(t *testing.T) {
 	h, _ := cursorHarness(t, 5)
 	h.run("export")
 	h.want("Only the first 2 rows are exported: the query returns more.")
-	h.press("esc")
+	h.want("-first-2-rows.csv")
+	setField(t, h, "path", filepath.Join(t.TempDir(), "part.csv"))
+	h.press("enter")
+	h.want("exported only the first 2 rows to ")
+	h.run("copy_column")
+	h.want("copied only the loaded 2 values of id: the query returns more")
 	h.run("load_more")
 	h.run("load_more")
 	h.run("export")
 	h.want("Export result")
 	h.wantNot("Only the first")
+	h.wantNot("-first-")
+	h.press("esc")
+	h.run("copy_column")
+	h.want("copied 5 values of id")
 }
 
 // An SQL file is only offered where the engine can read it back.
