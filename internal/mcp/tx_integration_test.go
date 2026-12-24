@@ -91,7 +91,7 @@ func TestCallIsOneTransactionOnRealServers(t *testing.T) {
 				if out := run("SELECT database()"); !strings.Contains(out, `"mysql"`) {
 					t.Errorf("USE did not hold for the next call: %s", out)
 				}
-				run("USE app")
+				run("USE " + c.Database)
 			}
 		})
 	}
