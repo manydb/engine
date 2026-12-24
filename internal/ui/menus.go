@@ -723,7 +723,8 @@ func (t *tableTab) columnMenu() tea.Cmd {
 				if dir != 0 {
 					t.sort = []db.Sort{{Column: name, Desc: dir < 0}}
 				}
-				t.offset, t.toTop, t.sortChosen = 0, true, true
+				t.toPage(0, nil)
+				t.toTop, t.sortChosen = true, true
 				t.saveState()
 				return t.load()
 			})

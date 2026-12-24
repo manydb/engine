@@ -324,9 +324,9 @@ func (f *fakeSession) Apply(_ context.Context, st []db.Statement) error {
 	}
 	f.applied, f.down = append(f.applied, st), f.downAfter
 	for _, s := range st { // mimic the one UPDATE the tests make
-		if strings.HasPrefix(s.Text, "UPDATE") && len(s.Args) >= 2 {
+		if strings.HasPrefix(s.Text, "UPDATE") && s.Check != nil {
 			for _, r := range f.rows {
-				if fmt.Sprint(r[0]) == fmt.Sprint(s.Args[len(s.Args)-1]) {
+				if fmt.Sprint(r[0]) == fmt.Sprint(s.Check.Args[len(s.Check.Args)-1]) { // the key comes last there
 					r[1] = s.Args[0]
 				}
 			}

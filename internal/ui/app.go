@@ -795,6 +795,7 @@ func (a *App) context() string {
 }
 
 func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
+	a.term.mouse.item = nil // the cursor can be elsewhere now: the next click is not the second half of a double click
 	if len(a.overlays) > 0 {
 		return a.updateTop(k)
 	}
@@ -1026,6 +1027,7 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) render() string {
+	a.term.drawn, a.term.covered = drawnDlg{}, 0
 	if a.w < 20 || a.h < 6 {
 		msg := fmt.Sprintf("manydb needs at least 20×6 cells (this terminal is %d×%d)", a.w, a.h)
 		if a.locked() { // keys still reach the lock: say it is there
@@ -1049,8 +1051,10 @@ func (a *App) render() string {
 			wk = wk[:len(lines)]
 		}
 		lines = append(lines[:max(0, len(lines)-len(wk))], wk...)
+		a.term.covered = len(wk)
 	} else if ep := a.noticePanel(len(lines) / 2); ep != nil {
 		lines = append(lines[:len(lines)-len(ep)], ep...)
+		a.term.covered = len(ep)
 	}
 	out := a.topBar() + "\n" + strings.Join(lines, "\n")
 	if !a.zen() {
@@ -1058,13 +1062,15 @@ func (a *App) render() string {
 	}
 	for i, o := range a.overlays {
 		if l, ok := o.(*lockDlg); ok { // the lock covers everything
+			a.term.drawn = drawnDlg{}
 			out = l.cover(a.th, a.w, a.h)
 			continue
 		}
 		if i == len(a.overlays)-1 { // only the top dialog is bright: everything under it recedes
 			out = a.th.backdrop(out)
 		}
-		out = composite(out, o.View(a.th, a.w, a.h), a.w, a.h)
+		a.term.drawn.o = o
+		out, a.term.drawn.placed = place(out, o.View(a.th, a.w, a.h), a.w, a.h)
 	}
 	return out
 }

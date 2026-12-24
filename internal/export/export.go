@@ -53,6 +53,7 @@ type Options struct {
 	NullAs      string // csv only: text written for NULL; "" falls back to CSV.NullAs, then an empty cell
 	// Note, when set, is told what a reader of the file should know of it, before the first byte is written.
 	Note  func(string)
+	zero  bool // sql only: a row may have a 0 in an AUTO_INCREMENT column (see db.KeepZero)
 	table bool // the rows are those of a table (see ForTable), not of a query: the file can go back into one
 }
 
@@ -83,12 +84,26 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 // table, as the CREATE TABLE text does. A DROP that finds another table than the CREATE destroys that one.
 func ForTable(ctx context.Context, sess db.Session, ref db.ObjRef, o Options) (Options, error) {
 	o.Table, o.Schema, o.table = ref.Name, schemaIn(sess, ref, o), true
+	if o.Format == "sql" && sess.Caps().KeepZero {
+		cols, err := sess.Columns(ctx, ref)
+		if err != nil {
+			return o, err
+		}
+		o.zero = numbered(cols, o.Columns)
+	}
 	if !o.Structure {
 		return o, nil
 	}
 	var err error
 	o.DDL, err = sess.DDL(ctx, ref)
 	return o, err
+}
+
+// numbered: an AUTO_INCREMENT column is among the ones to write (want, empty = all).
+func numbered(cols []db.Column, want []string) bool {
+	return slices.ContainsFunc(cols, func(c db.Column) bool {
+		return c.AutoIncrement() && (len(want) == 0 || slices.Contains(want, c.Name))
+	})
 }
 
 // schemaIn is the schema or database that the file names. Tables of the open database come without one; the files of
@@ -128,6 +143,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			return err
 		}
 		s.o.Columns = o.Columns
+		e.o.zero = sess.Caps().KeepZero && numbered(cols, o.Columns)
 	}
 	if e, ok := s.e.(*parquetEnc); ok {
 		e.stop, e.decl = ctx.Err, map[string]string{}
@@ -884,6 +900,11 @@ func (e *sqlEnc) head(cols, types []string) error {
 			return err
 		}
 	}
+	if e.o.zero {
+		if _, err := io.WriteString(e.w, db.KeepZero+";\n"); err != nil {
+			return err
+		}
+	}
 	if e.o.Drop {
 		if e.hist {
 			if _, err := fmt.Fprintf(e.w, "IF OBJECTPROPERTY(OBJECT_ID(%s), 'TableTemporalType') = 2 ALTER TABLE %s SET (SYSTEM_VERSIONING = OFF);\n", e.d.Literal(t), t); err != nil {
@@ -1037,7 +1058,7 @@ func (e *sqlEnc) timeLayout(t time.Time, typ string) string {
 	return "2006-01-02 15:04:05" + digits
 }
 
-// close moves each serial/identity sequence past the inserted ids (like pg_dump), so the next insert works.
+// close moves each serial/identity sequence past the inserted ids (like pg_dump), so the next insert works, and ends what head began.
 func (e *sqlEnc) close() error {
 	t := e.d.QualifiedName(db.ObjRef{Schema: e.o.Schema, Name: e.o.Table})
 	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
@@ -1045,6 +1066,11 @@ func (e *sqlEnc) close() error {
 		q := e.d.Quote(c)
 		if _, err := fmt.Fprintf(e.w, "SELECT setval(pg_get_serial_sequence(%s, %s), coalesce(max(%s), 1), max(%s) IS NOT NULL) FROM %s;\n",
 			lit(t), lit(c), q, q, t); err != nil {
+			return err
+		}
+	}
+	if e.o.zero {
+		if _, err := io.WriteString(e.w, db.KeepZeroEnd+";\n"); err != nil {
 			return err
 		}
 	}

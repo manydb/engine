@@ -162,6 +162,7 @@ func (s pinned) Apply(ctx context.Context, stmts []db.Statement) error {
 			return errReadOnly
 		}
 		if err := applyOne(ctx, s.db(), stmts, i); err != nil {
+			s.putBackMode(ctx, stmts[:i+1])
 			if i > 0 && errors.Is(err, db.ErrRowGone) {
 				err = fmt.Errorf("%w (the %d before it were sent: roll back your transaction to undo them)", err, i)
 			}

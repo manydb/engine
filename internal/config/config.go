@@ -264,7 +264,7 @@ func Defaults() Config {
 		Web: Web{AutoHideScrollbars: true},
 		Editor: Editor{Autocomplete: true, UppercaseKeywords: true, CloseBraces: true, CompleteKey: "enter_or_tab", Indent: "spaces", IndentWidth: 4, ResultMode: "tabs", ParamFormat: "colon", AutoSaveTabs: "first", Wrap: true, IndentType: "standard", AddSpace: true, CompleteTables: true, CompleteFunctions: true, CompleteKeywords: true, RunDefault: "current",
 			AutoSaveQueries: true, HighlightCurrent: true},
-		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true, CheckChanged: "off"},
+		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true, CheckChanged: "edited"},
 		CSV:     CSV{Delimiter: ",", Quote: `"`, LineBreak: "\n", Decimal: ".", QuoteMode: "needed"},
 		Sidebar: Sidebar{ShowRecent: true, ShowFunctions: true, ShowSequences: true, ShowTypes: true, Matching: "fuzzy", LazyLoad: true},
 		Export:  Export{Filename: "{table}-{date}", Header: true},

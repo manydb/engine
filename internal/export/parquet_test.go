@@ -367,3 +367,71 @@ func TestParquetMemoryIsBounded(t *testing.T) {
 		t.Errorf("%d rows in groups differ from %d in one group", len(got), len(want))
 	}
 }
+
+// #1085: nanoseconds since 1970 end on 11 April 2262. Digits below microseconds next to a later time make the column text: a
+// point in time with its offset, a wall clock as it is, and the export says so.
+func TestParquetNanosecondsEnd(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := time.Unix(0, math.MaxInt64-1) // DuckDB shows the number after it as infinity
+	first, second := time.Unix(0, 1730611800000000001).In(ny), time.Unix(0, 1730615400000000001).In(ny)
+	wall := func(s string) time.Time {
+		at, err := time.Parse("2006-01-02 15:04:05", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	const far = "Written as text, because timestamps in nanoseconds only reach from 1677 to 11 April 2262: v"
+	for name, c := range map[string]struct {
+		typ        string
+		vals       []any
+		kind, note string
+		want       []any
+	}{
+		"last":           {"timestamptz", []any{first, last.In(ny)}, "TIMESTAMP(isAdjustedToUTC=true,unit=NANOS)", "", []any{first.UnixNano(), int64(math.MaxInt64 - 1)}},
+		"last, Kolkata":  {"timestamptz", []any{last.In(time.FixedZone("IST", 19800))}, "TIMESTAMP(isAdjustedToUTC=true,unit=NANOS)", "", []any{int64(math.MaxInt64 - 1)}},
+		"hour twice":     {"timestamptz", []any{first, second, last.Add(1).In(ny)}, "STRING", far, []any{"2024-11-03 05:30:00.000000001+00:00", "2024-11-03 06:30:00.000000001+00:00", "2262-04-11 23:47:16.854775807+00:00"}},
+		"own offset":     {"timestamptz", []any{first, time.Date(9999, 1, 1, 0, 0, 0, 100, time.FixedZone("", 19800))}, "STRING", far, []any{"2024-11-03 05:30:00.000000001+00:00", "9999-01-01 00:00:00.0000001+05:30"}},
+		"text":           {"timestamptz", []any{"2024-01-02 03:04:05.1234567 +05:30", "9999-01-01 00:00:00.0000000 +00:00"}, "STRING", far, []any{"2024-01-02 03:04:05.1234567 +05:30", "9999-01-01 00:00:00.0000000 +00:00"}},
+		"before":         {"timestamptz", []any{time.Unix(0, -math.MaxInt64)}, "STRING", far, []any{"1677-09-21 00:12:43.145224193+00:00"}},
+		"microseconds":   {"timestamptz", []any{first.Truncate(time.Microsecond), time.Date(9999, 12, 31, 18, 0, 0, 999999000, ny)}, "TIMESTAMP(isAdjustedToUTC=true,unit=MICROS)", "", nil},
+		"clock":          {"timestamp", []any{wall("2262-04-11 23:47:16.854775806")}, "TIMESTAMP(isAdjustedToUTC=false,unit=NANOS)", "", []any{int64(math.MaxInt64 - 1)}},
+		"later clock":    {"timestamp", []any{wall("2024-01-02 03:04:05"), wall("9999-12-31 23:59:59.9999999")}, "STRING", far, []any{"2024-01-02 03:04:05", "9999-12-31 23:59:59.9999999"}},
+		"clock in Tokyo": {"timestamp", []any{time.Date(2262, 4, 12, 1, 0, 0, 1, time.FixedZone("JST", 32400))}, "STRING", far, []any{"2262-04-12 01:00:00.000000001"}}, // the point in time would fit
+	} {
+		for _, rows := range []int{0, parquetHeld} { // the second time all of it goes through the temporary file
+			res := &db.Result{Columns: []db.ResultColumn{{Name: "v", Type: c.typ}}}
+			for range rows {
+				res.Rows = append(res.Rows, []any{nil})
+			}
+			for _, v := range c.vals {
+				res.Rows = append(res.Rows, []any{v})
+			}
+			var b bytes.Buffer
+			note := ""
+			if err := Write(&b, res, Options{Format: "parquet", Dialect: "postgres", Note: func(s string) { note += s }}); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if got := kindsOf(t, b.Bytes())[0]; got != c.kind || note != c.note {
+				t.Errorf("%s, %d rows before: %s, note %q; want %s, %q", name, rows, got, note, c.kind, c.note)
+			}
+			_, got := readBack(t, b.Bytes())
+			for i := range c.want {
+				if got[rows+i][0] != c.want[i] {
+					t.Errorf("%s, %d rows before: %#v, want %#v", name, rows, got[rows+i][0], c.want[i])
+				}
+			}
+		}
+	}
+	note := ""
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "b"}, {Name: "v", Type: "timestamp"}}, Rows: [][]any{{"a", wall("2300-01-01 00:00:00.000000001")}, {[]byte{1}, nil}}}
+	if err := Write(io.Discard, res, Options{Format: "parquet", Note: func(s string) { note = s }}); err != nil { // the callers keep the last note
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(note, "Written as binary") || !strings.HasSuffix(note, ": b. "+far) {
+		t.Errorf("note %q", note)
+	}
+}
