@@ -191,6 +191,7 @@ func (a *App) finishSignal(msg string) tea.Cmd {
 type jobsDlg struct {
 	w        *Workspace
 	sel, top int
+	at       []int // the job that each line of the last View shows
 }
 
 func (w *Workspace) jobsAction() tea.Cmd {
@@ -289,6 +290,7 @@ func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 	d.top = clamp(d.top, 0, max(0, len(d.w.jobs)-vis))
 	end := min(len(d.w.jobs), d.top+vis)
 	var body []string
+	d.at = nil
 	for i := d.top; i < end; i++ {
 		e := d.w.jobs[i]
 		on := rowStyle(th, i == d.sel)
@@ -302,7 +304,9 @@ func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 			st = th.OK
 		}
 		body = append(body, listRow(th, i == d.sel, left+" ", on(st).Render(fit(stat, max(8, cw-width(left)-3))), cw))
+		d.at = append(d.at, i)
 		if e.file != "" && i == d.sel {
+			d.at = append(d.at, i)
 			body = append(body, th.Dim.Render("   "+e.file))
 		}
 	}

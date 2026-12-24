@@ -612,10 +612,9 @@ func (t *tableTab) clickView(x, y int, double bool) tea.Cmd {
 		g.row, g.col, g.selecting = row, col, false
 		g.scroll()
 	case viewTree:
-		if t.tree == nil || t.tree.top+y >= len(t.tree.rows()) {
+		if t.tree == nil || !t.tree.clickAt(y) {
 			return nil
 		}
-		t.tree.sel = t.tree.top + y
 	default: // DDL and Json are text without a cursor
 		return nil
 	}

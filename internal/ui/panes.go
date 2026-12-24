@@ -256,6 +256,7 @@ type paneDlg struct {
 	// a window whose text holds things to choose from (the panels of a board) sets both: what is chosen stays in sight
 	focus    func(W int) (from, to int) // the lines of what is chosen, at text width W
 	scrolled func(W, top, vis int)      // the user scrolled to these lines: choose something that is on them
+	pick     func(W, x, y int) bool     // the user clicked there: choose what is drawn at column x of line y, false for nothing
 	shown    paneSize                   // what the last View drew
 }
 

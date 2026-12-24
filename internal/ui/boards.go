@@ -255,7 +255,7 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 		}
 	}
 	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: v.close}
-	d.lines, d.focus, d.scrolled = v.lines, v.focus, v.scrolled
+	d.lines, d.focus, d.scrolled, d.pick = v.lines, v.focus, v.scrolled, v.pick
 	step := func(d int) func() tea.Cmd {
 		return func() tea.Cmd {
 			if n := len(b.Panels); n > 0 {
@@ -499,6 +499,22 @@ func rowLines(row int) (from, to int) {
 
 // focus is where the highlighted panel is drawn.
 func (v *boardView) focus(W int) (from, to int) { return rowLines(v.sel / boardCols(W)) }
+
+// pick moves the highlight to the panel drawn there.
+func (v *boardView) pick(W, x, y int) bool {
+	if v.failure != "" { // no panels on screen
+		return false
+	}
+	cols := boardCols(W)
+	for i := range v.b.Panels {
+		from, to := rowLines(i / cols)
+		if tw := W / cols; y >= from && y < to && x >= i%cols*tw && x < (i%cols+1)*tw-1 {
+			v.sel = i
+			return true
+		}
+	}
+	return false
+}
 
 // scrolled moves the highlight, which Enter acts on, to the nearest panel that is wholly on the screen, or, in a low
 // window, to the one that shows most below its title.
