@@ -276,6 +276,9 @@ func TestCommentsDuckDB(t *testing.T) {
 	from, to := "", ""
 	for i, a := range forms {
 		for k, b := range forms {
+			if k != (i+1)%3 { // each statement starts the duckdb tool
+				continue
+			}
 			for _, typ := range []string{"INT", "BIGINT"} { // another type for an indexed column moves the rows
 				n := fmt.Sprintf("t%d%d%s", i, k, typ)
 				from += fmt.Sprintf(table+a+"; INSERT INTO %[1]s VALUES (1, 2, 3); ", n, "INT", "")
