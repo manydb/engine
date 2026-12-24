@@ -407,3 +407,18 @@ func TestParityParamFormats(t *testing.T) {
 		t.Errorf("the browser offers %q, the terminal %q", web, paramFormats)
 	}
 }
+
+// TestParityCompletionSpace: [editor] add_space puts a space after the same kinds of entries in both UIs.
+func TestParityCompletionSpace(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "Completion.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`TABLE_KINDS = \[(.*?)\]`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("Completion.ts has no TABLE_KINDS")
+	}
+	if web := strings.Split(strings.ReplaceAll(string(m[1]), "'", ""), ", "); !slices.Equal(web, spaceKinds) {
+		t.Errorf("a space follows %q in the browser and %q in the terminal", web, spaceKinds)
+	}
+}

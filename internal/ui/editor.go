@@ -35,7 +35,7 @@ type EditorOpts struct {
 	Highlight    bool   // tint the statement under the cursor
 	Autocomplete bool
 	Wrap         bool // soft-wrap long lines instead of scrolling sideways (wrap_lines toggles it)
-	AddSpace     bool // accepting a completion appends a space
+	AddSpace     bool // accepting a table or view appends a space
 }
 
 type editSnap struct {
@@ -581,6 +581,10 @@ func (e *Editor) refreshComplete() {
 	e.ac.chosen = e.Opts.CompleteKey == "enter" || e.Opts.CompleteKey == "tab" // one key that does nothing else: the first entry is it
 }
 
+// spaceKinds are the entries [editor] add_space puts a space after, TABLE_KINDS in the web's Completion.ts. After a column
+// or a function it would be in the way of the comma or bracket that follows.
+var spaceKinds = []string{"table", "view", "matview"}
+
 func (e *Editor) acceptComplete() {
 	c := e.ac.items[e.ac.sel]
 	p, st := e.prefixAtCursor()
@@ -598,7 +602,7 @@ func (e *Editor) acceptComplete() {
 			text = strings.ToLower(text)
 		}
 	}
-	if e.Opts.AddSpace && c.Kind != "saved" && c.Kind != "snippet" {
+	if e.Opts.AddSpace && slices.Contains(spaceKinds, c.Kind) {
 		text += " "
 	}
 	e.push("complete")
