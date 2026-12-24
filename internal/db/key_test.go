@@ -19,6 +19,8 @@ func TestServerFills(t *testing.T) {
 		{"postgres", Column{Type: "integer", Extra: "GENERATED ALWAYS AS (a + 1) STORED"}, true},
 		{"postgres", Column{Type: "timestamptz", Default: "now()", HasDef: true}, false}, // not a key: copied
 		{"mssql", Column{PK: true, Type: "int", Extra: "IDENTITY(1,1)"}, true},
+		{"mssql", Column{Type: "datetime2", Extra: "GENERATED ALWAYS AS ROW START HIDDEN"}, true},
+		{"mssql", Column{Type: "bigint", Extra: "GENERATED ALWAYS AS TRANSACTION_ID START"}, true},
 		{"mssql", Column{PK: true, Type: "uniqueidentifier", Default: "newid()", HasDef: true}, true},
 		{"oracle", Column{PK: true, Type: "NUMBER", Default: `"S"."SEQ"."NEXTVAL"`, HasDef: true}, true},
 		{"sqlite", Column{PK: true, Type: "INTEGER", RowID: true}, true},

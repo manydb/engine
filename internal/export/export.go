@@ -811,6 +811,7 @@ type sqlEnc struct {
 	types []string
 	seq   []string          // postgres, set by Table: serial/identity columns whose sequence is moved past the data
 	left  []string          // set by Table: INVISIBLE columns that the file does not hold
+	hist  bool              // set by Table: a temporal table of SQL Server, which is not dropped while the server keeps its history
 	keep  bool              // set by Table: the rows carry values of a column the server numbers itself
 	shown map[string]string // set by Table: the types of the columns that are only shown (db.Column.Shown), by name
 	names []string
@@ -822,12 +823,16 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 	computed := map[string]bool{}
 	var out []string
 	for _, c := range cols {
-		if c.Invisible && !slices.Contains(want, c.Name) {
+		computes := c.Generated() || e.d.Name == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion")
+		if c.Invisible && (computes || !slices.Contains(want, c.Name)) {
 			e.left = append(e.left, c.Name)
+		}
+		if computes {
+			computed[c.Name] = true
+			e.hist = e.hist || e.d.Name == "mssql" && strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS ROW ")
 			continue
 		}
-		if c.Generated() || e.d.Name == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion") {
-			computed[c.Name] = true
+		if c.Invisible && !slices.Contains(want, c.Name) {
 			continue
 		}
 		if len(want) == 0 || slices.Contains(want, c.Name) {
@@ -880,6 +885,11 @@ func (e *sqlEnc) head(cols, types []string) error {
 		}
 	}
 	if e.o.Drop {
+		if e.hist {
+			if _, err := fmt.Fprintf(e.w, "IF OBJECTPROPERTY(OBJECT_ID(%s), 'TableTemporalType') = 2 ALTER TABLE %s SET (SYSTEM_VERSIONING = OFF);\n", e.d.Literal(t), t); err != nil {
+				return err
+			}
+		}
 		if _, err := fmt.Fprintf(e.w, "DROP TABLE IF EXISTS %s;\n", t); err != nil {
 			return err
 		}
