@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,4 +279,40 @@ func TestFailedStructureChangeSaysWhatIsSaved(t *testing.T) {
 			q.run("CREATE TABLE webddl_two (id int)") // fails if one was left behind
 		})
 	}
+}
+
+// engine#766: a copy of a row in a query result has the columns that were not selected too, also of a row that only the tab's
+// open transaction holds.
+func TestACopyInAResultIsWhole(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	q := &queryTab{e: e, id: e.open()}
+	q.run("create table c(id integer primary key, name text, age int, raw)")
+	q.run("insert into c values (1, 'ann', 30, x'01ff')")
+	if tab := q.run("select * from c")["table"].(map[string]any); tab["rest"] != nil {
+		t.Errorf("every column is there: %v", tab)
+	}
+	q.run("begin")
+	q.run("insert into c values (2, 'bob', 31, 42)")
+	r := q.run("select name, id from c order by id")
+	if tab := r["table"].(map[string]any); tab["rest"] != true {
+		t.Fatalf("%v", tab)
+	}
+	path := "/api/sessions/" + q.id
+	whole := e.ok("POST", path+"/results/"+r["resultId"].(string)+"/whole", map[string]any{"rows": []int{1, 0}})
+	if got := fmt.Sprint(whole["cells"]); got != `[[2 bob 31 42] [1 ann 30 \x01ff]]` {
+		t.Fatal(got)
+	}
+	p := e.ok("POST", path+"/plan", map[string]any{"resultId": r["resultId"], "from": []int{1, 0, -1}, "inserts": []any{
+		map[string]any{"name": "bob", "age": "31", "raw": "42"}, map[string]any{"name": "ann", "age": "30", "raw": `\x01ff`}, map[string]any{"name": "text", "age": "1"}}})
+	e.ok("POST", path+"/apply", map[string]any{"planId": p["planId"], "confirmed": true})
+	made := q.run("select group_concat(name || ':' || age || ':' || coalesce(quote(raw), '-'), ' ') from (select * from c where id > 2 order by id)")
+	if got := fmt.Sprint(made["cells"]); got != "[[bob:31:42 ann:30:X'01FF' text:1:NULL]]" {
+		t.Error(got)
+	}
+	r = q.run("select name, id from c order by id")
+	q.run("update c set age = 99, name = 'other' where id = 1")
+	if code, out := e.call("POST", path+"/results/"+r["resultId"].(string)+"/whole", map[string]any{"rows": []int{0}}, "tok"); code != 400 || !strings.Contains(fmt.Sprint(out["error"]), "row 1 is not the same") {
+		t.Errorf("%d %v", code, out)
+	}
+	q.run("rollback")
 }
