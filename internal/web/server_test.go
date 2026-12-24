@@ -122,7 +122,7 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 	if strings.Contains(stmt, "raise") {
 		return &db.Result{Message: "DO\nNOTICE: hello\nWARNING: careful"}, nil
 	}
-	if stmt == "select * from t1" {
+	if stmt == "select * from t1" || stmt == `select * from "public"."t1"` {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}}, Rows: [][]any{{int64(1), "ann"}}, HasRows: true}, nil
 	}
 	if strings.HasPrefix(strings.ToLower(stmt), "select") {

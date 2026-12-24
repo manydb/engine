@@ -629,6 +629,10 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.shut(m.o)
 			return a, nil
 		}
+		if on := [2]string{w.home(), w.homeSchema()}; on != m.on { // a USE or the schema picker moved the workspace while it was being opened
+			a.shut(m.o)
+			return a, a.fail(fmt.Errorf("not reconnected: the workspace moved from %s to %s meanwhile; reconnect again", dotted(m.on), dotted(on)))
+		}
 		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
@@ -870,7 +874,7 @@ func (a *App) confirmQuit() tea.Cmd {
 	for _, w := range a.wss {
 		if w.applying {
 			title = "A commit is still running. Quit anyway?"
-			lines = append(lines, "Quitting now cuts the running statements off.")
+			lines = append(lines, "Quitting now cuts the running statements off: the change may be saved or not.")
 		}
 	}
 	for _, w := range a.wss { // a modified .sql file asks to be saved

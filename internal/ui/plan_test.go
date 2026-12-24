@@ -293,7 +293,9 @@ func TestReconnectWhilePlanning(t *testing.T) {
 	close(fresh.gate)
 	w := h.a.ws()
 	way := h.launch(h.a.run("commit"))
-	h.pump(func() tea.Msg { return reconnectedMsg{ws: w.id, o: &Opened{Sess: fresh}} })
+	h.pump(func() tea.Msg {
+		return reconnectedMsg{ws: w.id, o: &Opened{Sess: fresh}, on: [2]string{"shop", "public"}}
+	})
 	h.want("was not sent")
 	close(s.gate)
 	way.land()

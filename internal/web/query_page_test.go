@@ -403,3 +403,33 @@ func TestAddPageKeepsDocuments(t *testing.T) {
 		t.Fatalf("%v %q %v", err, out.Docs, out.Cells)
 	}
 }
+
+// Read again on another schema, a bare name would be another table: its rows would land below those of the first one.
+func TestExecPageAfterASchemaSwitch(t *testing.T) {
+	e, rf := richEnv(t, nil)
+	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) {
+		return &ui.Opened{Sess: &schemaFake{richFake: rf, cur: "public"}}, nil
+	}
+	id := e.open()
+	sp := "/api/sessions/" + id
+	it := e.ok("POST", sp+"/exec", map[string]any{"text": "select * from t1", "tab": "q1"})["results"].([]any)[0].(map[string]any)
+	if it["editable"] != true || it["table"].(map[string]any)["named"] != `select * from "public"."t1"` {
+		t.Fatalf("the result: %v", it)
+	}
+	page := func(resultID any) (map[string]any, string) {
+		n := len(rf.execs)
+		r := e.ok("POST", sp+"/exec/page", map[string]any{"text": "select * from t1", "limit": 5, "offset": len(it["cells"].([]any)), "tab": "q1", "resultId": resultID, "schema": "public"})
+		return r, strings.Join(rf.execs[n:], ";")
+	}
+	e.ok("POST", sp+"/schema", map[string]any{"name": "other"})
+	if r, sent := page(it["resultId"]); r["supported"] != true || sent != `select * from "public"."t1"` {
+		t.Fatalf("an editable result: %v, sent %q", r, sent)
+	}
+	if r, sent := page(nil); r["supported"] != false || sent != "" || !strings.Contains(r["reason"].(string), "read on the schema public") {
+		t.Fatalf("another result: %v, sent %q", r, sent)
+	}
+	e.ok("POST", sp+"/schema", map[string]any{"name": "public"})
+	if r, sent := page(nil); r["supported"] != true || sent != "select * from t1" {
+		t.Fatalf("back on the schema: %v, sent %q", r, sent)
+	}
+}

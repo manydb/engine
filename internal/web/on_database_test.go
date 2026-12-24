@@ -113,6 +113,28 @@ func TestSwitchWaitsForAnImport(t *testing.T) {
 	e.ok("POST", "/api/sessions/"+id+"/database", map[string]any{"Name": "other"})
 }
 
+// The rest of a script or of an import would go to the tables of the new schema.
+func TestSchemaWaitsForOtherWork(t *testing.T) {
+	defer func(d time.Duration) { switchWait = d }(switchWait)
+	switchWait = 50 * time.Millisecond
+	e, rf := richEnv(t, nil)
+	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) {
+		return &ui.Opened{Sess: &schemaFake{richFake: rf, cur: "public"}}, nil
+	}
+	id := e.open()
+	ss := e.s.sessions[id]
+	was := ss.o.Sess.CurrentSchema()
+	stop := make(chan struct{})
+	jid := ss.startJob(&job{kind: "import"}, func(context.Context) error { <-stop; return nil })
+	code, body := e.call("POST", "/api/sessions/"+id+"/schema", map[string]any{"Name": "other"}, "tok")
+	if code != http.StatusConflict || ss.o.Sess.CurrentSchema() != was {
+		t.Fatalf("switched under an import: %d %v, on %s", code, body, ss.o.Sess.CurrentSchema())
+	}
+	close(stop)
+	waitJob(t, e, id, jid)
+	e.ok("POST", "/api/sessions/"+id+"/schema", map[string]any{"Name": "other"})
+}
+
 // A typed USE waits like a switch made in the app: a job or a script of another tab would go on in the new database.
 func TestTypedUseWaitsForOtherWork(t *testing.T) {
 	defer func(d time.Duration) { switchWait = d }(switchWait)
