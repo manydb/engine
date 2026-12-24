@@ -71,9 +71,38 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 		}
+		if tp, ok := sess.(db.TablePartitioner); ok {
+			if d.Partition, err = tp.TablePartition(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+			ownOnly(&d)
+		}
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+// ownOnly takes out of a partition the indexes, the primary key and the foreign keys that come from its table: they are
+// compared there, and follow it.
+func ownOnly(d *db.TableDef) {
+	p := d.Partition
+	d.ForeignKeys = filter(d.ForeignKeys, func(fk db.ForeignKey) bool { return !slices.Contains(p.ForeignKeys, fk.Name) })
+	d.Indexes = filter(d.Indexes, func(ix db.Index) bool {
+		if !slices.Contains(p.Indexes, ix.Name) {
+			return true
+		}
+		if ix.Primary {
+			dropKey(d)
+		}
+		return false
+	})
+}
+
+func dropKey(d *db.TableDef) {
+	d.PrimaryKey, d.Columns = nil, slices.Clone(d.Columns)
+	for i := range d.Columns {
+		d.Columns[i].PK = false
+	}
 }
 
 // SQLFamily groups the drivers that speak one SQL dialect, so a diff never crosses engines.
