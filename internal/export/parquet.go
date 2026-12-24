@@ -76,13 +76,16 @@ const (
 	pqDecimal
 	pqUUID
 	pqJSON
-	pqInt32    // these two only for the values of documents
-	pqObjectID // a text; the file says in TypesKey that it was an ObjectId
-	pqMixed    // binary data next to other values, or text that is not UTF-8: the bytes of each, and MixedKey says what it was
+	pqInt32       // these two only for the values of documents
+	pqObjectID    // a text; the file says in TypesKey that it was an ObjectId
+	pqMixed       // binary data next to other values, or text that is not UTF-8: the bytes of each, and MixedKey says what it was
+	pqStampText   // these two are times as text: nanoseconds do not reach one of them, and microseconds would cut another one
+	pqInstantText // with the offset, without which it is no point in time
 )
 
 // TypesKey is the entry of the file's metadata with what the types of Parquet cannot say, by column: "objectId" for a text
-// column of MongoDB ObjectIds, "int" for one of whole numbers of 32 and of 64 bits.
+// column of MongoDB ObjectIds, "int" for one of whole numbers of 32 and of 64 bits, "instant" for a text column of points in
+// time, each in UTC with +00:00.
 const TypesKey = "manydb.types"
 
 // MixedKey is the entry with what the values of the binary columns were that did not only hold binary data (SQLite takes any
@@ -109,7 +112,8 @@ type pqCol struct {
 	frac int
 	ints int // the most digits seen before the point
 	nano bool
-	old  bool // a time that a count of nanoseconds cannot hold
+	far  bool // a point in time that a count of nanoseconds cannot hold
+	farW bool // the same for a wall clock
 	doc  bool // the values are docCells
 	i32  bool // one of them is a whole number of 32 bits
 	big  bool // a whole number that a double cannot hold
@@ -247,7 +251,7 @@ func kindOf(v any) pqKind {
 		switch t := db.FormatValue(v); {
 		case len(t) == len(time.DateOnly):
 			return pqDate
-		case len(t) > 6 && (t[len(t)-6] == '+' || t[len(t)-6] == '-') && t[len(t)-3] == ':': // shown with its offset
+		case pqOffset(t):
 			return pqInstant
 		}
 		return pqStamp
@@ -256,6 +260,11 @@ func kindOf(v any) pqKind {
 		return pqUnknown
 	}
 	return pqText
+}
+
+// pqOffset: the text of a time ends with its offset.
+func pqOffset(t string) bool {
+	return len(t) > 6 && (t[len(t)-6] == '+' || t[len(t)-6] == '-') && t[len(t)-3] == ':'
 }
 
 // merge widens a column's kind by one more value: integers and doubles meet as doubles, a day and a time without a zone
@@ -347,7 +356,15 @@ func (c *pqCol) note(v any, dialect string) {
 
 func (c *pqCol) time(t time.Time) {
 	c.nano = c.nano || t.Nanosecond()%1000 != 0
-	c.old = c.old || t.Year() < 1678 || t.Year() > 2261
+	if y := t.Year(); y < 1678 || y > 2261 {
+		wall, _ := pqAt(t, pqStamp)
+		c.far, c.farW = c.far || !pqNano(t), c.farW || !pqNano(wall)
+	}
+}
+
+// pqNano: 64 bits of nanoseconds since 1970 hold t. Not the first and the last number: DuckDB reads them as infinity.
+func pqNano(t time.Time) bool {
+	return t.After(time.Unix(0, -math.MaxInt64)) && t.Before(time.Unix(0, math.MaxInt64))
 }
 
 // kind is the column's type once every value is known.
@@ -374,8 +391,13 @@ func (c *pqCol) kind() pqKind {
 	case pqUnknown:
 		return pqText
 	case pqDate, pqStamp, pqInstant:
-		if c.odd || c.nano && c.old {
+		switch {
+		case c.odd:
 			return pqText
+		case c.nano && c.farW && k == pqStamp:
+			return pqStampText
+		case c.nano && c.far && k == pqInstant:
+			return pqInstantText
 		}
 	}
 	return k
@@ -668,7 +690,7 @@ func (f pqField) Value(base reflect.Value) reflect.Value {
 
 func (e *parquetEnc) start() {
 	g, types := orderedGroup{Group: parquet.Group{}}, map[string]string{}
-	var mixed []string
+	var mixed, far, notes []string
 	var opts []parquet.WriterOption
 	for i := range e.cols {
 		c := &e.cols[i]
@@ -702,6 +724,11 @@ func (e *parquetEnc) start() {
 			n, mixed = parquet.Leaf(parquet.ByteArrayType), append(mixed, c.name)
 			c.packed = &bytes.Buffer{}
 			c.was = gzip.NewWriter(c.packed)
+		case pqStampText, pqInstantText:
+			n, far = parquet.String(), append(far, c.name)
+			if c.want == pqInstantText && c.seen == pqStamp { // else a value has an offset of its own, which its text keeps
+				types[c.name] = "instant"
+			}
 		case pqDate:
 			n = parquet.Date()
 		case pqTime:
@@ -736,8 +763,14 @@ func (e *parquetEnc) start() {
 		b, _ := json.Marshal(types)
 		e.pw.SetKeyValueMetadata(TypesKey, string(b))
 	}
-	if len(mixed) > 0 && e.say != nil {
-		e.say("Written as binary, because of binary data next to other values or text that is not UTF-8: " + strings.Join(mixed, ", "))
+	if len(mixed) > 0 {
+		notes = append(notes, "Written as binary, because of binary data next to other values or text that is not UTF-8: "+strings.Join(mixed, ", "))
+	}
+	if len(far) > 0 {
+		notes = append(notes, "Written as text, because timestamps in nanoseconds only reach from 1677 to 11 April 2262: "+strings.Join(far, ", "))
+	}
+	if len(notes) > 0 && e.say != nil {
+		e.say(strings.Join(notes, ". ")) // the callers keep one note
 	}
 }
 
@@ -758,6 +791,23 @@ func mixed(v any) ([]byte, byte) {
 		return []byte(x.Text), MixedText
 	}
 	return []byte(db.FormatValue(v)), MixedText
+}
+
+// instantText is a point in time with an offset: the one it is shown with, else in UTC.
+func instantText(v any) string {
+	s, at := db.FormatValue(v), time.Time{}
+	switch x := v.(type) {
+	case spooledTime:
+		s, at = x.Text, x.At
+	case time.Time:
+		at = x
+	default: // text of the driver, which has its offset
+		return s
+	}
+	if pqOffset(s) {
+		return s
+	}
+	return at.UTC().Format("2006-01-02 15:04:05.999999999-07:00")
 }
 
 // noteMixed writes what the values of the pqMixed columns were, once the last row is in the file.
@@ -794,8 +844,11 @@ func (c *pqCol) value(v any, dialect string) (parquet.Value, bool) {
 		c.was.Write([]byte{letter}) // into memory
 		return parquet.ByteArrayValue(b), true
 	}
+	if c.want == pqInstantText {
+		return parquet.ByteArrayValue([]byte(instantText(v))), true
+	}
 	if x, ok := v.(spooledTime); ok {
-		if v = x.At; c.want == pqText {
+		if v = x.At; c.want == pqText || c.want == pqStampText {
 			v = x.Text
 		}
 	}

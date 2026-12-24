@@ -27,6 +27,7 @@ type exportReq struct {
 	Sort      []db.Sort
 	Limit     int // page and query: like exec, 0 = the connection's row limit, <0 = none
 	Offset    int
+	At        string // page: as for /rows, the page that was asked for with it
 	Text      string
 	ResultID  string // query: the server's copy of an editable result, exported as it is instead of running the statement again
 	Loaded    int    // query: the rows the client shows, Load more included; the file holds as many, whatever the row limit
@@ -117,7 +118,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		}
 		limit := ss.clampLimit(req.Limit)
 		var res *db.Result
-		if res, err = sess.Rows(ctx, db.RowQuery{ObjRef: req.Ref, Filters: req.Filters, Sort: req.Sort, Limit: limit, Offset: req.Offset}); err == nil {
+		if res, err = db.ReadPage(ctx, sess, db.RowQuery{ObjRef: req.Ref, Filters: req.Filters, Sort: req.Sort, Limit: limit, Offset: req.Offset, At: db.ParsePageKey(req.At)}); err == nil {
 			write = func(w io.Writer) error { return export.Write(w, res, o) }
 		}
 	case "query":
