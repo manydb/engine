@@ -48,6 +48,9 @@ func (w *Workspace) followRun(tab int, m queryDoneMsg) tea.Cmd {
 // about to switch it. Everything that takes w.sess for more than reading a table into its tab asks here first (such a tab is
 // read again, see back); an import would else go to the table of the same name in the other database.
 func (w *Workspace) elsewhere() error {
+	if w.switching {
+		return errors.New("the database is being switched; wait for it to finish")
+	}
 	now := w.sess.CurrentDatabase()
 	if w.away != nil && now != w.shown {
 		return fmt.Errorf("a script is using the database %s: wait until it is back on %s, or cancel it", now, w.shown)
@@ -67,6 +70,14 @@ func (w *Workspace) home() string {
 		return w.shown
 	}
 	return w.sess.CurrentDatabase()
+}
+
+// homeSchema is home for the schema.
+func (w *Workspace) homeSchema() string {
+	if w.away != nil {
+		return w.sb.schema
+	}
+	return w.sess.CurrentSchema()
 }
 
 // switches reports a run on the shared session whose statement under way, or a later one, switches the database.
@@ -113,6 +124,9 @@ func (w *Workspace) back() tea.Cmd {
 	}
 	w.away = nil
 	w.forget(nil)
+	if _, ok := w.sess.(db.SchemaSetter); ok { // the way back ended on the database's own schema, not on the one that was picked
+		w.sb.schema = w.sess.CurrentSchema()
+	}
 	cmds := []tea.Cmd{w.sb.load()}
 	for _, t := range w.tabs {
 		if q := queryOf(t); q != nil {

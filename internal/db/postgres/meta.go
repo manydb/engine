@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -245,19 +246,22 @@ func parseTrigger(name, def string) db.Trigger {
 func (s *session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
 	ref = s.ref(ref)
 	var out []db.Trigger
-	err := s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text
+	err := s.fullNames(ctx, func(s *session) error {
+		out = nil
+		return s.query(ctx, `SELECT t.tgname::text, pg_get_triggerdef(t.oid), t.tgenabled::text
 		FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND NOT t.tgisinternal ORDER BY t.tgname`,
-		[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
-			var name, def, on string
-			if err := r.Scan(&name, &def, &on); err != nil {
-				return err
-			}
-			t := parseTrigger(name, def)
-			t.State = map[string]string{"D": "DISABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}[on]
-			out = append(out, t)
-			return nil
-		})
+			[]any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+				var name, def, on string
+				if err := r.Scan(&name, &def, &on); err != nil {
+					return err
+				}
+				t := parseTrigger(name, def)
+				t.State = map[string]string{"D": "DISABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}[on]
+				out = append(out, t)
+				return nil
+			})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list triggers of %s: %w", ref.Name, err)
 	}
@@ -330,13 +334,51 @@ func notFound(what string, err error) error {
 	return fmt.Errorf("%s: not found", what)
 }
 
-func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
+// fullNames runs f, on CockroachDB perhaps more than once, on a session that sees no schema but pg_catalog, as pg_dump
+// does: the server leaves the schema out of every name its search_path finds (pg_get_expr, pg_get_viewdef, format_type,
+// regclass, ...), and such a text would mean something else wherever another schema is shown.
+func (s *session) fullNames(ctx context.Context, f func(*session) error) error {
+	if s.held != nil { // f runs in fullNames already, or in a dump, whose transaction and path are its own
+		return f(s)
+	}
+	read := func(c *conn) error {
+		if _, err := c.Exec(ctx, "BEGIN READ ONLY; SET LOCAL search_path TO pg_catalog"); err != nil {
+			c.bad = true
+			return notSent{err}
+		}
+		defer func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := c.Exec(rctx, "ROLLBACK"); err != nil {
+				c.bad = true
+			}
+		}()
+		return f(&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, held: c, dbName: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]string{}})
+	}
+	err := s.use(ctx, read)
+	for i := 0; s.crdb && i < 3 && isRetry(err) && ctx.Err() == nil; i++ { // CockroachDB repeats a statement by itself, not a transaction
+		err = s.use(ctx, read)
+	}
+	return err
+}
+
+// DDL writes every name with its schema: the text is copied, exported and run where another schema may be the shown one.
+func (s *session) DDL(ctx context.Context, ref db.ObjRef) (ddl string, err error) {
 	ref = s.ref(ref)
+	err = s.fullNames(ctx, func(s *session) error { ddl, err = s.ddl(ctx, ref); return err })
+	return ddl, err
+}
+
+func (s *session) ddl(ctx context.Context, ref db.ObjRef) (string, error) {
 	qn := db.PG.QualifiedName(ref)
 	switch ref.Kind {
 	case db.KindView, db.KindMatView:
+		cols := ""
 		defs, err := s.strings(ctx, `SELECT pg_get_viewdef(c.oid, true) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 			WHERE n.nspname = $1 AND c.relname = $2`, ref.Schema, ref.Name)
+		if s.crdb && err == nil && len(defs) > 0 {
+			cols, defs[0], err = s.crdbViewDef(ctx, ref, qn)
+		}
 		if err != nil || len(defs) == 0 {
 			return "", notFound("view definition of "+ref.Name, err)
 		}
@@ -352,13 +394,13 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 			if len(opts) > 0 {
 				with = " WITH (" + strings.Join(opts, ", ") + ")"
 			}
-			return "CREATE OR REPLACE VIEW " + qn + with + " AS\n" + def + ";", nil
+			return "CREATE OR REPLACE VIEW " + qn + cols + with + " AS\n" + def + ";", nil
 		}
 		idx, err := s.indexDefs(ctx, ref)
 		if err != nil {
 			return "", err
 		}
-		return strings.Join(append([]string{"CREATE MATERIALIZED VIEW " + qn + " AS\n" + def + ";"}, idx...), "\n"), nil
+		return strings.Join(append([]string{"CREATE MATERIALIZED VIEW " + qn + cols + " AS\n" + def + ";"}, idx...), "\n"), nil
 	case db.KindFunction, db.KindProcedure:
 		defs, err := s.strings(ctx, `SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 			WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p')
@@ -663,7 +705,7 @@ func (s *session) typeDDL(ctx context.Context, ref db.ObjRef, qn string) (string
 		return "CREATE TYPE " + qn + " AS (" + strings.Join(attrs, ", ") + ");", err
 	case "d":
 		d, err := s.strings(ctx, `SELECT format_type(t.typbasetype, t.typtypmod) || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
-				|| coalesce(' DEFAULT ' || t.typdefault, '') || coalesce((SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY c.conname) FROM pg_constraint c WHERE c.contypid = t.oid), '')
+				|| coalesce(' DEFAULT ' || coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault), '') || coalesce((SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY c.conname) FROM pg_constraint c WHERE c.contypid = t.oid), '')
 			FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, ref.Schema, ref.Name)
 		if err != nil || len(d) == 0 {
 			return "", notFound("domain definition of "+ref.Name, err)

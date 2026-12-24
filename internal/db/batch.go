@@ -2,6 +2,7 @@ package db
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -456,4 +457,24 @@ func EndMerge(stmt string) string {
 		return stmt
 	}
 	return stmt + "\n;"
+}
+
+var goCountRe = regexp.MustCompile(`(?im)^[ \t]*GO[ \t]+(\d+)[ \t]*\r?$`)
+
+// GoCount finds a line GO 3 in a T-SQL statement, which sqlcmd and Management Studio read as "run this batch three times". Split
+// leaves it in the text: the server does not know it, and running the batch once would not be what was asked for.
+func GoCount(stmt string) (line string, ok bool) {
+	for _, m := range goCountRe.FindAllStringSubmatchIndex(stmt, -1) {
+		before, all := scan("mssql", stmt[:m[0]]), scan("mssql", stmt)
+		n := len(before) // in a string or a comment, the words that follow are others
+		if len(all) > n+1 && strings.EqualFold(all[n].s, "GO") && all[n+1].s == stmt[m[2]:m[3]] && slices.Equal(all[:n], before) {
+			return strings.TrimSpace(stmt[m[0]:m[1]]), true
+		}
+	}
+	return "", false
+}
+
+// CountsRows says whether the number of rows of a T-SQL statement means anything: the server counts one for every SET @i = ... too.
+func CountsRows(stmt string) bool {
+	return hasAny(upper(scan("mssql", stmt)), "INSERT", "UPDATE", "DELETE", "MERGE", "SELECT", "EXEC", "EXECUTE")
 }

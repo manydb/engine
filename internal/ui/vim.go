@@ -653,6 +653,9 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 		return t.saveAs()
 	}
 	if cmd == "q" || cmd == "q!" {
+		if t.ws.sends(t) {
+			return t.ws.a.say("%s", t.ws.sending())
+		}
 		closeIt := func() tea.Cmd {
 			if i := indexOf(t.ws.tabs, tabber(t)); i >= 0 {
 				t.ws.closeTab(i)
