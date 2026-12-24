@@ -72,6 +72,11 @@ func TestCoerceSet(t *testing.T) {
 		{"x", "decimal", nil, true},
 		{`\x0102ff`, "binData", bson.Binary{Data: []byte{1, 2, 0xff}}, false},
 		{[]byte{7}, "binData", bson.Binary{Data: []byte{7}}, false},
+		{[]byte{0xff}, "", bson.Binary{Data: []byte{0xff}}, false},
+		{[]byte{}, "null", bson.Binary{Data: []byte{}}, false},
+		{[]byte("ab"), "string", "ab", false},
+		{[]byte{0xff}, "string", bson.Binary{Data: []byte{0xff}}, false},
+		{[]byte("0123456789abcdef"), "uuid", bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}, false},
 		{"zz", "binData", nil, true},
 	}
 	for _, c := range cases {
@@ -417,6 +422,43 @@ func TestPlan(t *testing.T) {
 	}
 	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "n", Val: "zz"}}}}); err == nil {
 		t.Error("bad double must fail")
+	}
+}
+
+// #1042: a collection without documents says nothing about its _ids, and one that was never looked at neither.
+func TestFirstID(t *testing.T) {
+	ids := map[any]string{"SKU-1": `"SKU-1"`, "5": "5", `"5"`: `"5"`, "65f0c0ffee65f0c0ffee65f0": `{"$oid":"65f0c0ffee65f0c0ffee65f0"}`, `"65f0c0ffee65f0c0ffee65f0"`: `"65f0c0ffee65f0c0ffee65f0"`,
+		db.JSONValue(`"65f0c0ffee65f0c0ffee65f0"`): `"65f0c0ffee65f0c0ffee65f0"`}
+	for v, want := range ids {
+		for _, cache := range []map[string]*colInfo{{}, {"d.c": {types: map[string]string{"_id": "objectId"}, empty: true}}} {
+			st, err := (&session{cur: "d", cache: cache}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: v}}}})
+			if err != nil || st[0].Text != `db.c.insertOne({"_id": `+want+`})` {
+				t.Errorf("%v: %v %v, want %s", v, st, err, want)
+			}
+		}
+	}
+	s := &session{cur: "d", cache: map[string]*colInfo{"d.c": {types: map[string]string{"_id": "objectId"}}}}
+	if _, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: "SKU-1"}}}}); err == nil {
+		t.Error("a text among ObjectIds is not refused")
+	}
+}
+
+// #1038: a text that is not UTF-8 makes the collection unreadable for other programs.
+func TestTextThatIsNotUTF8IsRefused(t *testing.T) {
+	for _, set := range []db.KeyVal{{Col: "a", Val: "x\xff"}, {Col: "a\xff", Val: "x"}, {Col: "a", Val: db.JSONValue("{\"b\":[\"\xff\"]}")}, {Col: "a", Val: db.DocValue("\"\xff\"")}} {
+		st, err := (&session{}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{set}}})
+		if err == nil {
+			for _, e := range st[0].Args[1].(planned).args[0].(bson.D) {
+				if s, bad := notText(bson.D{e}); bad {
+					t.Errorf("%q: sent %q", set, s)
+				}
+			}
+		} else if !strings.Contains(err.Error(), "UTF-8") {
+			t.Errorf("%q: %v", set, err)
+		}
+	}
+	if _, err := (&session{}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "a", Val: "x\xff"}}}}); err == nil {
+		t.Error("not refused")
 	}
 }
 

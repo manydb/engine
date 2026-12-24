@@ -703,7 +703,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Filled: filled[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -746,6 +746,7 @@ func (t *tableTab) applyCols() {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
 			t.grid.Cols[i].Filled = filled[c.Name]
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
+			t.grid.Cols[i].Place = c.PK && db.PlaceKey(t.ws.caps.Dialect, c.Name)
 			if t.grid.Cols[i].Type == "" {
 				t.grid.Cols[i].Type = c.Type
 			}
@@ -1436,7 +1437,7 @@ func (t *tableTab) draft() (*draft, error) {
 	if err := t.grid.BadCell(); err != nil {
 		return nil, err
 	}
-	ch := t.grid.Changes(t.ref)
+	ch := db.WithColumns(t.grid.Changes(t.ref), t.cols)
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
 		return nil, err
 	}

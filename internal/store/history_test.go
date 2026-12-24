@@ -1,7 +1,10 @@
 package store
 
 import (
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -112,5 +115,90 @@ func TestCommitOfAndLoggedRows(t *testing.T) {
 	}
 	if _, err := h.CommitOf("c", "nope"); err == nil {
 		t.Error("unknown id accepted")
+	}
+}
+
+// A history that is full of long statements is not written again for every short one that is added.
+func TestFullHistoryIsNotRewrittenForEachEntry(t *testing.T) {
+	h := &History{Dir: t.TempDir()}
+	long := make([]HistoryEntry, maxEntries)
+	for i := range long {
+		long[i] = HistoryEntry{Time: time.Unix(int64(i), 0), SQL: fmt.Sprintf("select %d -- %s", i, strings.Repeat("x", 1600))}
+	}
+	if _, err := h.AppendAll("c", long); err != nil {
+		t.Fatal(err)
+	}
+	file := func() os.FileInfo {
+		st, err := os.Stat(h.path("c"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	rewrites, was := 0, file()
+	for i := range 2*trimSlack + 10 {
+		if err := h.Append("c", HistoryEntry{SQL: fmt.Sprintf("select %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+		now := file()
+		if !os.SameFile(was, now) {
+			rewrites++
+		}
+		was = now
+	}
+	if rewrites != 1 && rewrites != 2 {
+		t.Errorf("the file was written again %d times for %d entries, want a trim every %d", rewrites, 2*trimSlack+10, trimSlack)
+	}
+	if all, _ := h.List("c", "", 0); len(all) < maxEntries || len(all) > maxEntries+trimSlack || all[0].SQL != fmt.Sprintf("select %d", 2*trimSlack+9) {
+		t.Errorf("%d entries, the newest %q", len(all), all[0].SQL)
+	}
+}
+
+// Two programs that fill the same history past its limit both trim it, and neither loses what the other wrote.
+func TestTwoProgramsTrimOneHistory(t *testing.T) {
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	const each = maxEntries // together well past the limit
+	for p := range 2 {
+		wg.Go(func() {
+			h := &History{Dir: dir}
+			for i := range each {
+				if err := h.Append("c", HistoryEntry{SQL: fmt.Sprintf("p%d %d", p, i), Partial: true}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	all, err := (&History{Dir: dir}).List("c", "", 0)
+	if err != nil || len(all) < maxEntries || len(all) > maxEntries+trimSlack {
+		t.Fatalf("%d entries, %v", len(all), err)
+	}
+	next := map[string]int{"p0": each - 1, "p1": each - 1}
+	for _, e := range all { // newest first: each program's entries are there without a gap
+		p, n, _ := strings.Cut(e.SQL, " ")
+		if n != fmt.Sprint(next[p]) || !e.Partial {
+			t.Fatalf("%q (partial %v), want number %d of %s", e.SQL, e.Partial, next[p], p)
+		}
+		next[p]--
+	}
+}
+
+// Entries with many logged rows pass the size of the file before their number does.
+func TestHistoryIsCutToHalfItsSize(t *testing.T) {
+	h := &History{Dir: t.TempDir()}
+	rows := strings.Repeat("<", 60<<10) // six bytes each in the file
+	for i := range 100 {
+		if err := h.Append("c", HistoryEntry{SQL: fmt.Sprint(i), Original: rows}); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := os.Stat(h.path("c")); err != nil || st.Size() > maxFileSize {
+			t.Fatalf("after %d entries: %v, %v", i+1, st.Size(), err)
+		}
+	}
+	all, _ := h.List("c", "", 0)
+	if len(all) < 20 || all[0].SQL != "99" || all[len(all)-1].SQL != fmt.Sprint(100-len(all)) {
+		t.Errorf("%d entries", len(all))
 	}
 }

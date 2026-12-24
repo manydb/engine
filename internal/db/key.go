@@ -29,6 +29,10 @@ func ServerFills(dialect string, cols []Column) map[string]bool {
 	return out
 }
 
+// PlaceKey says that a key column is the place of a row and not its name: the index of a list on Redis. Another client that adds an
+// element gives it to another row.
+func PlaceKey(dialect, col string) bool { return dialect == "redis" && col == "index" }
+
 // CheckKeys refuses a new row without its key, or a key set to NULL, on SQLite, which stores a NULL key without a word
 // and any number of them. Other servers refuse it themselves.
 func CheckKeys(dialect string, cols []Column, changes []Change) error {

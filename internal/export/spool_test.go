@@ -46,7 +46,7 @@ func TestLateFields(t *testing.T) {
 			{Columns: []db.ResultColumn{{Name: "phone", Type: "string"}, {Name: "_id", Type: "int64"}}, Rows: [][]any{{"555", int64(1)}}, Docs: []string{`{"_id":1,"phone":"555"}`}},
 		}}
 	}
-	whole := &db.Result{Columns: append(append([]db.ResultColumn{}, cols...), db.ResultColumn{Name: "phone", Type: "string"}), Rows: [][]any{append(append([]any{}, first...), nil), {int64(1), nil, nil, nil, nil, nil, nil, nil, nil, "555"}}}
+	whole := &db.Result{Columns: append(append([]db.ResultColumn{}, cols...), db.ResultColumn{Name: "phone", Type: "string"}), Rows: [][]any{append(append([]any{}, first...), nil), {int64(1), nil, nil, nil, nil, nil, nil, nil, nil, "555"}}, Docs: []string{`{"_id":0}`, `{"_id":1,"phone":"555"}`}}
 	for _, format := range []Format{"csv", "json", "xlsx", "parquet"} {
 		dir := t.TempDir()
 		f, err := os.Create(filepath.Join(dir, "out"))

@@ -4,6 +4,7 @@ package export
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -50,6 +51,7 @@ type Options struct {
 	RawFormulas bool
 	NoHeader    bool   // csv only: skip the header row
 	NullAs      string // csv only: text written for NULL; "" falls back to CSV.NullAs, then an empty cell
+	table       bool   // the rows are those of a table (see ForTable), not of a query: the file can go back into one
 }
 
 const pageSize = 1000
@@ -69,7 +71,7 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 		return err
 	}
 	defer s.abort()
-	if err := s.add(res); err != nil {
+	if err := s.add(quoteIDs(res, o)); err != nil {
 		return err
 	}
 	return s.finish()
@@ -78,7 +80,7 @@ func Write(w io.Writer, res *db.Result, o Options) error {
 // ForTable completes the options of an export of ref, all of it or a page: every statement of an SQL file names the same
 // table, as the CREATE TABLE text does. A DROP that finds another table than the CREATE destroys that one.
 func ForTable(ctx context.Context, sess db.Session, ref db.ObjRef, o Options) (Options, error) {
-	o.Table, o.Schema = ref.Name, schemaIn(sess, ref, o)
+	o.Table, o.Schema, o.table = ref.Name, schemaIn(sess, ref, o), true
 	if !o.Structure {
 		return o, nil
 	}
@@ -103,7 +105,7 @@ func schemaIn(sess db.Session, ref db.ObjRef, o Options) string {
 // Table writes a whole table: in one read where the session can (db.RowStreamer), else page by page through sess.Rows.
 // progress may be nil.
 func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.FilterSet, o Options, w io.Writer, progress func(int64)) error {
-	if o.Table == "" {
+	if o.table = true; o.Table == "" {
 		o.Table = ref.Name
 	}
 	o.Schema = schemaIn(sess, ref, o)
@@ -139,6 +141,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		seekCol = sort[0].Column
 	}
 	add, finish := s.add, s.finish
+	quoted := func(res *db.Result) error { return add(quoteIDs(res, o)) }
 	_, hasDocs := s.e.(docEnc)
 	if db.DocumentJSON(sess.Caps().Dialect) && len(o.Columns) == 0 && !hasDocs { // a file of whole documents has no columns
 		sp, err := newSpool(w)
@@ -159,7 +162,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		q.Sort = sort
 	}
 	err = db.StreamRows(ctx, sess, q, func(res *db.Result) error {
-		if err := add(res); err != nil {
+		if err := quoted(res); err != nil {
 			return err
 		}
 		if n += int64(len(res.Rows)); progress != nil {
@@ -197,7 +200,7 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 				continue
 			}
 		}
-		if err := add(res); err != nil {
+		if err := quoted(res); err != nil {
 			return err
 		}
 		n += int64(len(res.Rows))
@@ -214,6 +217,62 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			seek = &db.Seek{Column: seekCol, After: last}
 		}
 	}
+}
+
+// quoteIDs is res as a CSV or Parquet file of a MongoDB collection has it: a text _id that would come back as an ObjectId,
+// a number or the like stands in quotes (see db.IDText).
+func quoteIDs(res *db.Result, o Options) *db.Result {
+	at := slices.IndexFunc(res.Columns, func(c db.ResultColumn) bool { return c.Name == "_id" })
+	if o.Format == "parquet" {
+		res = docCells(res, o.Dialect)
+	}
+	if !o.table || at < 0 || o.Dialect != "mongo" || o.Format != "csv" && o.Format != "parquet" {
+		return res
+	}
+	null := cmp.Or(o.NullAs, o.CSV.NullAs)
+	out := *res
+	out.Rows = slices.Clone(res.Rows)
+	for k, r := range res.Rows {
+		d, wrapped := r[at].(docCell)
+		if !wrapped {
+			d.V = r[at]
+		}
+		s, ok := d.V.(string)
+		if !ok {
+			continue
+		}
+		text := res.Columns[at].Type == "string" // the cell of an ObjectId is a string too
+		if len(res.Docs) == len(res.Rows) {
+			text = strings.HasPrefix(string(docField(res.Docs[k], "_id")), `"`)
+		}
+		if q := db.IDText(s, null); text && q != s {
+			r = slices.Clone(r)
+			if r[at], out.Rows[k] = q, r; wrapped {
+				r[at] = docCell{V: q, J: jsonText(s), K: d.K}
+			}
+		}
+	}
+	return &out
+}
+
+// docField is a field of a document as its JSON text has it, nil when it is not there.
+func docField(doc, name string) json.RawMessage {
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.Token() // the {
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return nil
+		}
+		if k == name {
+			return v
+		}
+	}
+	return nil
 }
 
 // withInvisible is the list of columns to export when the INVISIBLE ones are asked for, else the list as it is.
