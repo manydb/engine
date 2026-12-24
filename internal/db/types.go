@@ -367,6 +367,7 @@ type Conversion struct {
 	Ref          ObjRef
 	Column, Type string   // the column as it is called before the plan runs, and its new type
 	Undo         []string // statements that give it the old type again
+	Hide         bool     // the column is masked: an error must not show its values
 }
 
 func (s Statement) Shown() string {

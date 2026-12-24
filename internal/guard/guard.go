@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -399,6 +400,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	if err := s.before("apply", text); err != nil {
 		return err
+	}
+	stmts = slices.Clone(stmts)
+	for i, st := range stmts {
+		if c := st.Convert; c != nil && hides(s.rules, c.Ref.Schema, c.Ref.Name, c.Column, true) {
+			hidden := *c
+			hidden.Hide = true
+			stmts[i].Convert = &hidden
+		}
 	}
 	start := time.Now()
 	err := s.Session.Apply(ctx, stmts)
