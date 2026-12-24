@@ -1052,6 +1052,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	order := q.KeyOrder(db.MySQL, s.conn.Driver != config.SingleStore)
 	edit, fixed := s.order(ctx, &q)
 	text, args, err := db.BuildSelect(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
@@ -1066,6 +1067,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, err
 	}
 	res.Unordered = !fixed && db.Loose(q, res)
+	res.Ordered(db.MySQL, q, order)
 	res.Duration = time.Since(start)
 	return res, nil
 }

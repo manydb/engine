@@ -640,6 +640,8 @@ func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.Fil
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	q.Key = []string{"_id"} // every document has one, and none twice; without a sort there is no order to go by
+	order := q.KeyOrder(db.Dialect{Name: "mongo"}, len(q.Sort) > 0)
 	cur, ci, err := s.find(ctx, q)
 	if err != nil {
 		return nil, err
@@ -648,7 +650,30 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err := cur.All(ctx, &docs); err != nil {
 		return nil, fmt.Errorf("find %s: %w", q.Name, err)
 	}
-	return project(render(docs, ci.names, ci.types), q.Columns), nil
+	res := project(render(docs, ci.names, ci.types), q.Columns)
+	if res.Order = order; q.At != nil {
+		res.Walked = &db.Walked{}
+	}
+	return res, nil
+}
+
+// beside is the condition for the documents on the asked side of k. An _id can be of any type, and only an expression
+// compares values of two types, in the order they are sorted in; it uses the index of _id like a plain condition.
+func beside(filter bson.D, k *db.PageKey) (bson.D, error) {
+	text, _ := k.Key[0].(string)
+	var id bson.D
+	if err := bson.UnmarshalExtJSON([]byte(`{"_id": `+text+`}`), false, &id); err != nil || len(id) != 1 {
+		return nil, fmt.Errorf("this is no _id: %s", text)
+	}
+	op := "$gt"
+	if k.Order[0].Desc != k.Back {
+		op = "$lt"
+	}
+	cond := bson.D{{Key: "$expr", Value: bson.D{{Key: op, Value: bson.A{"$_id", bson.D{{Key: "$literal", Value: id[0].Value}}}}}}}
+	if len(filter) == 0 {
+		return cond, nil
+	}
+	return bson.D{{Key: "$and", Value: bson.A{filter, cond}}}, nil
 }
 
 // find sends the query of a table's rows.
@@ -663,6 +688,12 @@ func (s *session) find(ctx context.Context, q db.RowQuery) (*mdb.Cursor, *colInf
 	filter, err := buildFilter(q.Filters, ci, rawFilter)
 	if err != nil {
 		return nil, nil, err
+	}
+	if q.At != nil {
+		if filter, err = beside(filter, q.At); err != nil {
+			return nil, nil, err
+		}
+		q.Offset, q.Sort = 0, []db.Sort{{Column: "_id", Desc: q.At.Order[0].Desc != q.At.Back}}
 	}
 	opts := options.Find().SetSkip(int64(q.Offset))
 	if q.Limit > 0 {
