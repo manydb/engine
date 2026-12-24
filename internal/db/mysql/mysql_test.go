@@ -39,6 +39,7 @@ func TestNormalize(t *testing.T) {
 		{int32(3), "INT", int64(3)},
 		{uint16(3), "UNSIGNED SMALLINT", uint64(3)},
 		{float32(1.5), "FLOAT", 1.5},
+		{float32(1.1), "FLOAT", 1.1},
 		{[]byte("0000-00-00"), "DATE", "0000-00-00"},
 		{[]byte("2024-01-02"), "DATE", db.Day(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC))},
 		{[]byte("0000-00-00 00:00:00"), "DATETIME", "0000-00-00 00:00:00"},
@@ -150,6 +151,15 @@ func TestConvertArg(t *testing.T) {
 	if convertArg(db.Null) != nil || convertArg(db.Empty) != "" || convertArg(db.Expr("NOW()")) != "NOW()" || convertArg("x") != "x" {
 		t.Error("convertArg")
 	}
+	one := time.Time{}
+	for v, want := range map[time.Time]string{ // #1034
+		one: "0001-01-01 00:00:00", db.Day(one): "0001-01-01", one.Add(time.Microsecond): "0001-01-01 00:00:00.000001",
+		time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 19800)): "2024-01-01 21:34:05",
+	} {
+		if got := convertArg(v); got != want {
+			t.Errorf("%v is sent as %v, want %s", v, got, want)
+		}
+	}
 	if got := convertArg([]byte("b")); !reflect.DeepEqual(got, []byte("b")) {
 		t.Errorf("bytes: %v", got)
 	}
@@ -259,8 +269,8 @@ func TestPlanTableAlter(t *testing.T) {
 	n.ForeignKeys = nil
 	n.Indexes = []db.Index{{Name: "ib", Columns: []string{"bb"}}, old.Indexes[1]}
 	got := plan(t, old, n)
-	want := "ALTER TABLE `t`\n  DROP FOREIGN KEY `fk1`;\n" +
-		"ALTER TABLE `t`\n  DROP COLUMN `c`,\n  ADD COLUMN `d` text NULL FIRST,\n  CHANGE COLUMN `b` `bb` bigint NOT NULL"
+	want := "ALTER TABLE `t`\n  DROP FOREIGN KEY `fk1`,\n" +
+		"  DROP COLUMN `c`,\n  ADD COLUMN `d` text NULL FIRST,\n  CHANGE COLUMN `b` `bb` bigint NOT NULL"
 	if got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
@@ -271,7 +281,7 @@ func TestPlanTableAlter(t *testing.T) {
 	n.Indexes = []db.Index{old.Indexes[1], {Name: "ib", Columns: []string{"b", "a"}, Unique: true}}
 	n.ForeignKeys = []db.ForeignKey{{Name: "fk1", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}, OnDelete: "SET NULL"}}
 	got = plan(t, old, n)
-	for _, w := range []string{"DROP INDEX `ib`", "MODIFY COLUMN `c` int NOT NULL FIRST", "ADD UNIQUE INDEX `ib` (`b`, `a`)", "ADD CONSTRAINT `fk1` FOREIGN KEY (`c`) REFERENCES `o` (`id`) ON DELETE SET NULL", "RENAME TO `t2`", "DROP FOREIGN KEY `fk1`;"} {
+	for _, w := range []string{"DROP INDEX `ib`", "MODIFY COLUMN `c` int NOT NULL FIRST", "ADD UNIQUE INDEX `ib` (`b`, `a`)", "ADD CONSTRAINT `fk1` FOREIGN KEY (`c`) REFERENCES `o` (`id`) ON DELETE SET NULL", "RENAME TO `t2`;", "DROP FOREIGN KEY `fk1`,\n  DROP INDEX"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("missing %q in\n%s", w, got)
 		}
@@ -387,7 +397,7 @@ func TestMariaDBSequencesAndVersionedTables(t *testing.T) {
 }
 
 func TestIsDDL(t *testing.T) {
-	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true,
+	for text, want := range map[string]bool{"ALTER TABLE `t` DROP FOREIGN KEY `f`": true, "\n  create table x (a int)": true, "rename table a to b": true, "TRUNCATE TABLE t": true, "GRANT SELECT ON *.* TO `a`@`%`": true, "REVOKE ALL PRIVILEGES ON *.* FROM `a`@`%`": true,
 		"SET STATEMENT system_versioning_alter_history=KEEP FOR ALTER TABLE t ADD COLUMN a INT": true, "set statement a=1 for update t set a=2": false,
 		"SET STATEMENT a=1": false, "SET @a = 1": false,
 		"INSERT INTO t VALUES (1)": false, "UPDATE t SET a = 1": false, "": false} {
@@ -421,11 +431,27 @@ func TestIndexSQLKeyParts(t *testing.T) {
 }
 
 func TestDDLFailureSaysWhatWasApplied(t *testing.T) {
-	err := ddlFailure("MySQL", 2, 4, "ALTER TABLE t ADD c int", errors.New("boom"))
+	err := ddlFailure("MySQL", 3, 2, 4, "ALTER TABLE t ADD c int", errors.New("boom"))
 	for _, want := range []string{"statement 3 (ALTER TABLE t ADD c int)", "boom", "2 of 4 statements were already applied", "MySQL cannot roll back DDL"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing %q", err, want)
 		}
+	}
+}
+
+func TestDDLFailureOfTheFirstStatement(t *testing.T) {
+	refused := &gomysql.MySQLError{Number: 1146, Message: "no table"}
+	for text, partial := range map[string]bool{"ALTER TABLE t ADD c int": false, "DROP TABLE t": false, "DROP TABLE t, u": true, "DROP DATABASE d": true} {
+		stmts := []db.Statement{{Text: text}, {Text: "ALTER TABLE t ADD d int"}}
+		if got := db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 1, 0, 2, text, refused)); got != partial {
+			t.Errorf("%s: %v", text, got)
+		}
+		if !db.MayBePartial(&session{}, stmts, ddlFailure("MySQL", 2, 1, 2, stmts[1].Text, refused)) {
+			t.Error("the first statement stays")
+		}
+	}
+	if data := []db.Statement{{Text: "UPDATE t SET a = 1"}}; !db.Atomic(&session{}, data) || db.Atomic(pinned{&session{}}, data) {
+		t.Error("data changes run in one transaction, except on a pinned connection")
 	}
 }
 
@@ -435,7 +461,7 @@ func TestDDLFailureWithoutAnAnswer(t *testing.T) {
 		unknown bool
 	}{{&gomysql.MySQLError{Number: 1146, Message: "no table"}, false}, {gomysql.ErrInvalidConn, true}, {context.DeadlineExceeded, true}, {&gomysql.MySQLError{Number: 1053, Message: "shutdown"}, true}} {
 		for _, i := range []int{0, 1} {
-			err := ddlFailure("MySQL", i, 2, "ALTER TABLE t ADD c int", c.err)
+			err := ddlFailure("MySQL", i+1, i, 2, "ALTER TABLE t ADD c int", c.err)
 			if db.OutcomeUnknown(err) != c.unknown || strings.Contains(err.Error(), "nothing was changed") != (i == 0 && !c.unknown) || !errors.Is(err, c.err) {
 				t.Errorf("statement %d: %v", i+1, err)
 			}
@@ -515,5 +541,67 @@ func TestRenameIndexNeedsMariaDB1052(t *testing.T) {
 		if got := st[0].Text; strings.Contains(got, "RENAME INDEX") != rename || strings.Contains(got, "DROP INDEX `i`") == rename || !strings.Contains(got, "`j`") {
 			t.Errorf("%s: %s", info, got)
 		}
+	}
+}
+
+// The partitions of SHOW CREATE TABLE, as MySQL and as MariaDB write them, are one clause.
+func TestPartitionClause(t *testing.T) {
+	my := "CREATE TABLE `t` (\n  `y` int NOT NULL COMMENT 'PARTITION BY x'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4\n/*!50100 PARTITION BY RANGE (`y`)\n(PARTITION p0 VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q' ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */;"
+	maria := "CREATE TABLE `t` (\n  `y` int(11) NOT NULL\n) ENGINE=InnoDB\n PARTITION BY RANGE (`y`)\n(PARTITION `p0` VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q' ENGINE = InnoDB,\n PARTITION `p1` VALUES LESS THAN MAXVALUE ENGINE = InnoDB);"
+	want := "RANGE (`y`)\n(PARTITION p0 VALUES LESS THAN (2026) COMMENT = 'z ENGINE = q',\n PARTITION p1 VALUES LESS THAN MAXVALUE)"
+	if got := partitionClause(my); got != want {
+		t.Errorf("%q", got)
+	}
+	if a, b := partitionText(partitionClause(my)), partitionText(partitionClause(maria)); a != b {
+		t.Errorf("%q\n%q", a, b)
+	}
+	if got := partitionClause("CREATE TABLE `t` (\n  `y` int\n) ENGINE=InnoDB COMMENT='\\n PARTITION BY x';"); got != "" {
+		t.Errorf("an ordinary table: %q", got)
+	}
+	cols := []db.Column{{Name: "y", OrigName: "y", Type: "int"}}
+	st, err := planTable(&db.TableDef{Name: "t", Columns: cols, Partition: db.Partition{By: partitionClause(my)}}, &db.TableDef{Name: "t", Columns: cols}, true)
+	if err != nil || len(st) != 1 || st[0].Text != "ALTER TABLE `t`\n  REMOVE PARTITIONING" {
+		t.Errorf("%v %v", st, err)
+	}
+}
+
+// #701: no plan drops a foreign key in a statement of its own before the server has taken what replaces it, unless it says how to put it back.
+func TestPlanKeepsAForeignKey(t *testing.T) {
+	long := strings.Repeat("é", 60)
+	old := func() *db.TableDef {
+		return &db.TableDef{Name: "t", Columns: cols("a int", "b int", "c int"), PrimaryKey: []string{"a"},
+			Indexes: []db.Index{{Name: "k", Columns: []string{"b"}}, {Name: "u", Columns: []string{"c"}, Unique: true}},
+			ForeignKeys: []db.ForeignKey{{Name: "k", Columns: []string{"b"}, RefTable: "o", RefColumns: []string{"id"}}, {Name: long + "1", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}},
+				{Name: long + "2", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}}, {Name: "s", Columns: []string{"b"}, RefTable: "t", RefColumns: []string{"c"}}}}
+	}
+	const on = "FOREIGN KEY (`b`) REFERENCES `o` (`id`)"
+	for name, c := range map[string]struct {
+		change func(n *db.TableDef)
+		want   string
+	}{
+		"rule": {func(n *db.TableDef) { n.ForeignKeys[0].OnDelete = "CASCADE" },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  ADD CONSTRAINT `k_manydb_new` " + on + " ON DELETE CASCADE;\nALTER TABLE `t`\n  DROP FOREIGN KEY `k_manydb_new`,\n  ADD CONSTRAINT `k` " + on + " ON DELETE CASCADE"},
+		"rule and name": {func(n *db.TableDef) { n.ForeignKeys[0].OnDelete, n.ForeignKeys[0].Name = "CASCADE", "k2" },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  ADD CONSTRAINT `k2` " + on + " ON DELETE CASCADE"},
+		"its index goes along": {func(n *db.TableDef) { n.ForeignKeys[0].Columns = []string{"c"}; n.Indexes = n.Indexes[:1] },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  DROP INDEX `u`,\n  DROP INDEX `k`,\n  ADD CONSTRAINT `k_manydb_new` " + strings.Replace(on, "`b`", "`c`", 1) + ";\nALTER TABLE `t`\n  DROP FOREIGN KEY `k_manydb_new`,\n  ADD CONSTRAINT `k` " + strings.Replace(on, "`b`", "`c`", 1)},
+		"to itself, with an index": {func(n *db.TableDef) { n.ForeignKeys[3].RefColumns = []string{"a"}; n.Indexes = n.Indexes[:1] },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `s`;\nALTER TABLE `t`\n  DROP INDEX `u`,\n  ADD CONSTRAINT `s` FOREIGN KEY (`b`) REFERENCES `t` (`a`)"},
+	} {
+		n := old()
+		c.change(n)
+		if got := plan(t, old(), n); got != c.want {
+			t.Errorf("%s: got\n%s\nwant\n%s", name, got, c.want)
+		}
+	}
+	n := old()
+	n.ForeignKeys[3].OnDelete, n.Indexes = "CASCADE", n.Indexes[:1]
+	if st, _ := planTable(old(), n, true); st[0].Undo != "ALTER TABLE `t`\n  ADD CONSTRAINT `s` FOREIGN KEY (`b`) REFERENCES `t` (`c`)" {
+		t.Errorf("undo %q", st[0].Undo)
+	}
+	n = old() // two names that are cut to the same length
+	n.ForeignKeys[1].OnDelete, n.ForeignKeys[2].OnDelete = "CASCADE", "CASCADE"
+	if got := plan(t, old(), n); strings.Count(got, "`"+long[:2*53]+"_manydb_new`") != 2 || strings.Count(got, "`"+long[:2*52]+"_manydb_new2`") != 2 {
+		t.Errorf("%s", got)
 	}
 }

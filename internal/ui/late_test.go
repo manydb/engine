@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -60,7 +61,7 @@ func threeConns(t *testing.T) *harness {
 func (h *harness) selectConn(name string) {
 	h.t.Helper()
 	w := h.a.welcome
-	if w.sel = slices.IndexFunc(w.rows(), func(r connRow) bool { return r.conn.Name == name }); w.sel < 0 {
+	if w.selectConn(name); w.on != name {
 		h.t.Fatal("no " + name)
 	}
 }
@@ -263,23 +264,26 @@ func TestLeavingWhileAChangeIsPrepared(t *testing.T) {
 
 // Quitting asks while something is being saved, and what was not saved is told at the end.
 func TestQuitWhileSaving(t *testing.T) {
-	h := newHarness(t, nil)
-	h.connect()
-	gate := make(chan struct{})
-	defer close(gate)
-	h.later(h.a.offWrite("", "a.sql", func() error { <-gate; return nil }, func(error) tea.Cmd { return nil }))
-	h.run("quit")
-	if h.a.quit {
-		t.Fatal("quit without a word")
-	}
-	h.want("a.sql")
-	h.a.overlays = nil
-	h.later(h.a.offWrite("", "b.sql", func() error { return errors.New("disk full") }, nil)) // its answer comes after the end
-	h.pump(h.a.offWrite("", "c.sql", func() error { return errors.New("shown") }, func(error) tea.Cmd { return nil }))
-	lost := h.a.End()
-	if !slices.Equal(lost, []string{"not saved: a.sql: it took too long", "not saved: b.sql: disk full"}) {
-		t.Fatalf("told at the end: %q", lost)
-	}
+	synctest.Test(t, func(t *testing.T) { // the end waits seconds for a.sql
+		defer time.Sleep(time.Minute) // a bubble ends when the timers the pump left have
+		h := newHarness(t, nil)
+		h.connect()
+		gate := make(chan struct{})
+		defer close(gate)
+		h.later(h.a.offWrite("", "a.sql", func() error { <-gate; return nil }, func(error) tea.Cmd { return nil }))
+		h.run("quit")
+		if h.a.quit {
+			t.Fatal("quit without a word")
+		}
+		h.want("a.sql")
+		h.a.overlays = nil
+		h.later(h.a.offWrite("", "b.sql", func() error { return errors.New("disk full") }, nil)) // its answer comes after the end
+		h.pump(h.a.offWrite("", "c.sql", func() error { return errors.New("shown") }, func(error) tea.Cmd { return nil }))
+		lost := h.a.End()
+		if !slices.Equal(lost, []string{"not saved: a.sql: it took too long", "not saved: b.sql: disk full"}) {
+			t.Fatalf("told at the end: %q", lost)
+		}
+	})
 }
 
 // A panic beside the loop is an error on it, not the end of the program.

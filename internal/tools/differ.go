@@ -2,7 +2,9 @@ package tools
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -23,11 +25,14 @@ type differ struct {
 	down       bool // the reverse script: what it brings back is empty
 	splitFKs   bool // foreign keys are statements of their own that can move to the front and the end
 	fromTypes  map[string]bool
+	left       map[string]bool // tables that stay as they are because their change cannot be planned (true) or is not wanted (false)
 	alterPlans map[string][]db.Statement
+	types      *enumPlan // nil when only tables are compared
+	newSeqs    []Step    // sequences to make before everything that calls them, see planSequences
 }
 
-func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool) *differ {
-	d := &differ{plan: plan, dialect: dialect, down: down, splitFKs: dialect == "postgres" || dialect == "mysql",
+func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool, left map[string]bool) *differ {
+	d := &differ{plan: plan, dialect: dialect, down: down, left: left, splitFKs: dialect == "postgres" || dialect == "mysql",
 		old: map[string]*db.TableDef{}, new: map[string]*db.TableDef{}, fromTypes: map[string]bool{}, alterPlans: map[string][]db.Statement{},
 		q: func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }}
 	if dl, ok := db.DialectFor(dialect); ok {
@@ -39,7 +44,9 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool)
 		return out
 	}
 	d.from, d.to = byKey(from), byKey(to)
+	parentsFirst(d.to)
 	for i := range d.from {
+		d.from[i].Columns = slices.Clone(d.from[i].Columns) // planSequences writes into them
 		d.old[tableKey(d.from[i])] = &d.from[i]
 		for _, c := range d.from[i].Columns {
 			d.fromTypes[parseType(respell(c.Type, d.from[i].Schema, "")).base] = true
@@ -50,8 +57,10 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool)
 			d.to[i] = align(*o, d.to[i])
 			d.to[i].Exact = true
 		}
+		d.to[i].Columns = slices.Clone(d.to[i].Columns)
 		d.new[tableKey(d.to[i])] = &d.to[i]
 	}
+	d.followParents()
 	return d
 }
 
@@ -67,10 +76,14 @@ func (d *differ) refKey(owner string, fk db.ForeignKey) string {
 // foreign keys that stand in the way, creates, alters, foreign keys that had to wait.
 func (d *differ) steps() (keep, drops []Step, err error) {
 	var early, creates, alters, late, gone []Step
+	no := refusals{}
 	fail := func(t db.TableDef, err error) ([]Step, []Step, error) {
-		return nil, nil, fmt.Errorf("%s: %w", t.Name, err)
+		no[tableKey(t)] = err
+		return nil, nil, no
 	}
 
+	seqs := d.planSequences(no)
+	early, d.newSeqs = append(early, seqs.free...), seqs.make
 	var added, doomed []db.TableDef
 	for _, t := range d.to {
 		if d.old[tableKey(t)] == nil {
@@ -87,25 +100,82 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		doomed[i], doomed[j] = doomed[j], doomed[i]
 	}
 
+	for i := range d.from { // the keys that are dropped first
+		key := tableKey(d.from[i])
+		for _, fk := range d.from[i].ForeignKeys {
+			if ref := d.refKey(key, fk); ref != key && d.touched(key, fk) && d.old[ref] != nil {
+				d.old[ref].KeysGone = append(d.old[ref].KeysGone, db.ObjRef{Schema: d.from[i].Schema, Name: d.from[i].Name, Args: fk.Name})
+			}
+		}
+	}
 	for i := range d.to { // which tables change at all: a new key into one of them has to wait
 		t := &d.to[i]
 		if o := d.old[tableKey(*t)]; o != nil {
 			if d.alterPlans[tableKey(*t)], err = d.plan(o, t); err != nil {
-				return fail(*t, err)
+				fail(*t, err)
+			} else if child := d.remadeUnder(t); child != "" {
+				fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
+			} else if child := d.heldBy(t); child != "" {
+				fail(*t, fmt.Errorf("DuckDB drops, renames and changes no column of a table that a foreign key of another one (%q) references; make a new table and copy the rows", child))
+			} else if err = d.types.needs(d.alterPlans[tableKey(*t)]); err != nil {
+				fail(*t, err)
 			}
 		}
+		if d.old[tableKey(*t)] == nil && t.Partition.Parent != "" && t.Partition.ParentSchema == t.Schema {
+			if p := d.new[parentKey(*t)]; p == nil || p.Partition.By == "" {
+				fail(*t, fmt.Errorf("it is a partition of %q, which is not partitioned here", t.Partition.Parent))
+			}
+		}
+		for _, p := range t.Partition.Inherits {
+			if d.old[tableKey(*t)] == nil && p.Schema == t.Schema && d.new[p.Schema+"\x00"+p.Name] == nil {
+				fail(*t, fmt.Errorf("it inherits from %q, which is not here", p.Name))
+			}
+		}
+		for _, n := range needs(*t) {
+			if at := d.old[tableKey(*t)]; at == nil && d.left[n] && d.old[n] == nil {
+				_, name, _ := strings.Cut(n, "\x00")
+				fail(*t, fmt.Errorf("it needs %q, which is not planned", name))
+			}
+		}
+		if ref := d.keyLeftOut(t); ref != "" {
+			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
+		}
+	}
+	if len(no) == 0 {
+		d.logRefusals(no)
+	}
+	for _, t := range doomed { // DROP TABLE takes the partitions along without a word
+		if t.Partition.Outside > 0 {
+			fail(t, fmt.Errorf("it is only here, and dropping it would drop its %d partitions in other schemas too", t.Partition.Outside))
+		}
+		for _, p := range d.from {
+			if p.Partition.Parent != "" && parentKey(p) == tableKey(t) && d.new[tableKey(p)] != nil {
+				fail(t, fmt.Errorf("it is only here, and dropping it would drop its partition %q too, which stays", p.Name))
+			}
+			if len(p.Partition.Inherits) > 0 && slices.Contains(parentKeys(p), tableKey(t)) && d.new[tableKey(p)] != nil {
+				fail(t, fmt.Errorf("it is only here, and table %q, which stays, inherits from it", p.Name))
+			}
+		}
+	}
+	if len(no) > 0 {
+		return nil, nil, no
 	}
 
 	// tables on their way out: free the names a new object needs, and the keys that hold on to a changed column
 	names := d.newNames(added)
+	freed := func(c db.Check) bool { return !names["ck\x00"+c.Name] }
 	for i := range doomed {
 		t := doomed[i]
 		rest := withOrig(t)
 		rest.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
 			return !d.splitFKs || !(names["fk\x00"+fk.Name] || d.touched(tableKey(t), fk))
 		})
-		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool { return ix.Primary || d.dialect != "postgres" || !names["ix\x00"+ix.Name] })
-		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) {
+		rest.Indexes = filter(t.Indexes, func(ix db.Index) bool {
+			return ix.Primary || d.dialect != "postgres" && d.dialect != "sqlite" || !names["ix\x00"+ix.Name]
+		})
+		rest.Checks, rest.Exact = filter(t.Checks, freed), true
+		rest.Settings = without(t.Settings, names)
+		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) && len(rest.Checks) == len(t.Checks) && rest.Settings == t.Settings {
 			continue
 		}
 		sts, err := d.plan(&t, &rest)
@@ -124,7 +194,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			continue
 		}
 		sts := d.alterPlans[key]
-		start, mid := *o, *t // the state before and after the ALTERs proper
+		start, mid := *o, *t         // the state before and after the ALTERs proper
+		if d.dialect == "postgres" { // the old ones hold on to columns, and a partition's own one stands in the way of its table's
+			start.Checks = filter(o.Checks, func(c db.Check) bool { return slices.Contains(t.Checks, c) })
+			mid.Checks = start.Checks
+		}
 		if d.splitFKs {
 			first := func(fk db.ForeignKey) bool { return d.touched(key, fk) }
 			start.ForeignKeys = filter(o.ForeignKeys, func(fk db.ForeignKey) bool { return !first(fk) })
@@ -134,11 +208,12 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 					return !first(*was)
 				}
 				ref := d.refKey(key, fk)
-				return ref == key || len(d.alterPlans[ref]) == 0
+				return ref == key || len(d.alterPlans[ref]) == 0 && !d.logChanges(key)
 			})
 		}
-		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) {
+		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) || len(start.Checks) != len(o.Checks) || len(mid.Checks) != len(t.Checks) {
 			bare := withOrig(start)
+			bare.Exact = true
 			a, err := d.plan(offline(*o), &bare)
 			if err != nil {
 				return fail(*t, err)
@@ -147,6 +222,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				return fail(*t, err)
 			}
 			full := withOrig(*t)
+			full.Exact = true
 			z, err := d.plan(offline(mid), &full)
 			if err != nil {
 				return fail(*t, err)
@@ -156,10 +232,38 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		alters = append(alters, d.mark(plain(sts), append(d.alterMarks(o, t, sts), d.keyMarks(o, t)...))...)
 	}
 
-	done := map[string]bool{}
+	done, wait := map[string]bool{}, map[string]bool{}
 	for i := range added {
 		t := added[i]
 		key := tableKey(t)
+		if t.Partition.Parent != "" { // made from its table, once that is as it should be; then what is its own
+			sts, err := d.plan(nil, &t)
+			if err != nil {
+				return fail(t, err)
+			}
+			made := d.mark(plain(sts), d.createMarks(&t))
+			start, own := t, withOrig(t)
+			own.Exact = true
+			if p := d.new[parentKey(t)]; p != nil {
+				start.Columns = d.inherited(nil, p, nil)
+				own.Columns = ownColumns(start.Columns, p, &t)
+			}
+			start.PrimaryKey, start.Indexes, start.ForeignKeys, start.Checks = nil, nil, nil, nil
+			dropKey(&start)
+			if sts, err = d.plan(offline(start), &own); err == nil {
+				err = d.types.needs(sts)
+			}
+			if err != nil {
+				return fail(t, err)
+			}
+			if wait[key] = d.old[parentKey(t)] != nil || wait[parentKey(t)]; wait[key] {
+				late = append(late, made...)
+			} else {
+				creates = append(creates, made...)
+			}
+			late = append(late, plain(sts)...)
+			continue
+		}
 		now := t
 		if d.splitFKs {
 			now.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
@@ -173,12 +277,35 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				return d.new[ref] == nil // outside the diff: nothing to wait for
 			})
 		}
-		done[key] = true
+		heir := len(t.Partition.Inherits) > 0
+		if heir { // made when the tables it inherits from are as they should be
+			wait[key] = slices.ContainsFunc(parentKeys(t), func(p string) bool { return len(d.alterPlans[p]) > 0 || wait[p] })
+		} else if d.dialect == "duckdb" { // which changes no column of a table that another one references
+			wait[key] = has(t.ForeignKeys, func(fk db.ForeignKey) bool { ref := d.refKey(key, fk); return len(d.alterPlans[ref]) > 0 || wait[ref] })
+		}
+		done[key] = !wait[key]
 		sts, err := d.plan(nil, &now)
+		if err == nil {
+			err = d.types.needs(sts)
+		}
 		if err != nil {
 			return fail(t, err)
 		}
-		creates = append(creates, d.mark(plain(sts), d.createMarks(&t))...)
+		made := d.mark(plain(sts), d.createMarks(&t))
+		if wait[key] {
+			late = append(late, made...)
+		} else {
+			creates = append(creates, made...)
+		}
+		if heir { // a default or NOT NULL of its own in a column that comes from them
+			start, own := now, withOrig(now)
+			own.Exact = true
+			start.Columns = d.handed(&t)
+			if sts, err = d.plan(offline(start), &own); err != nil {
+				return fail(t, err)
+			}
+			late = append(late, plain(sts)...)
+		}
 		if len(now.ForeignKeys) != len(t.ForeignKeys) {
 			full := withOrig(t)
 			if sts, err = d.plan(offline(now), &full); err != nil {
@@ -188,18 +315,20 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 	}
 
+	late = append(append(late, seqs.own...), seqs.drop...)
 	left := map[string]bool{}
 	for _, t := range doomed {
 		left[tableKey(t)] = true
 	}
-	for i := range doomed { // a table still referenced by one that is dropped after it (a cycle): cut that key first
+	for i := range doomed { // a table still referenced by one that is dropped after it (a cycle), or whose sequence that one's default calls: cut that first
 		delete(left, tableKey(doomed[i]))
 		for j := i + 1; d.splitFKs && j < len(doomed); j++ {
 			rest := withOrig(doomed[j])
+			cut := cutDefaults(&rest, &doomed[i])
 			rest.ForeignKeys = filter(doomed[j].ForeignKeys, func(fk db.ForeignKey) bool {
 				return d.refKey(tableKey(doomed[j]), fk) != tableKey(doomed[i])
 			})
-			if len(rest.ForeignKeys) == len(doomed[j].ForeignKeys) {
+			if !cut && len(rest.ForeignKeys) == len(doomed[j].ForeignKeys) {
 				continue
 			}
 			sts, err := d.plan(offline(doomed[j]), &rest)
@@ -213,19 +342,93 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		if doomed[i].Schema != "" {
 			name = d.q(doomed[i].Schema) + "." + name
 		}
-		gone = append(gone, Step{Statement: db.Statement{Text: "DROP TABLE " + name}, Marks: d.dropMarks(&doomed[i], added)})
+		word := "TABLE"
+		if sp := doomed[i].Spec; sp != nil && sp.Word != "" {
+			word = sp.Word
+		}
+		gone = append(gone, Step{Statement: db.Statement{Text: "DROP " + word + " " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
-	return append(append(append(early, creates...), alters...), late...), gone, nil
+	gone, keep = append(gone, seqs.gone...), d.phases(early, creates, alters, late)
+	if d.types == nil {
+		keep = append(d.newSeqs, keep...)
+	}
+	return keep, gone, nil
+}
+
+// keyLeftOut is the table that a new foreign key of t references, when the key it needs there is part of a change that is left
+// out; "" for none.
+func (d *differ) keyLeftOut(t *db.TableDef) string {
+	for _, fk := range t.ForeignKeys {
+		ref := d.refKey(tableKey(*t), fk)
+		if !d.left[ref] || d.left[tableKey(*t)] {
+			continue
+		}
+		if o := d.old[tableKey(*t)]; o != nil && findFK(o.ForeignKeys, fk) != nil {
+			continue
+		}
+		r := d.new[ref]
+		if r == nil || !sameSet(keyColumns(r), fk.RefColumns) && !has(r.Indexes, func(ix db.Index) bool { return ix.Unique && sameSet(ix.Columns, fk.RefColumns) }) {
+			return fk.RefTable
+		}
+	}
+	return ""
+}
+
+// remadeUnder is a table with rows that references t while the plan of t drops it and makes it again (SQLite), on either side of
+// the diff; "" for none. The planner only sees the keys the server has now.
+func (d *differ) remadeUnder(t *db.TableDef) string {
+	if d.dialect != "sqlite" || !slices.ContainsFunc(d.alterPlans[tableKey(*t)], func(s db.Statement) bool { return strings.HasPrefix(s.Text, "DROP TABLE ") }) {
+		return ""
+	}
+	for i, side := range [][]db.TableDef{d.from, d.to} {
+		for _, c := range side {
+			if i == 1 && d.old[tableKey(c)] == nil || strings.EqualFold(c.Name, t.Name) { // a new table is empty
+				continue
+			}
+			if has(c.ForeignKeys, func(fk db.ForeignKey) bool { return strings.EqualFold(fk.RefTable, t.Name) }) {
+				return c.Name
+			}
+		}
+	}
+	return ""
+}
+
+var duckHeld = regexp.MustCompile(`^ALTER TABLE .* (?:DROP COLUMN|RENAME COLUMN|ALTER COLUMN .* (?:TYPE .*|SET NOT NULL|DROP NOT NULL)$)`)
+
+// heldBy is the table whose foreign key keeps DuckDB from the change of t; "" for none. The planner has looked at those that are on
+// the server: this finds the ones that the up script makes, for the down script.
+func (d *differ) heldBy(t *db.TableDef) string {
+	if d.dialect != "duckdb" || !has(d.alterPlans[tableKey(*t)], func(s db.Statement) bool { return duckHeld.MatchString(s.Text) }) {
+		return ""
+	}
+	for _, c := range d.from {
+		if c.Name != t.Name && has(c.ForeignKeys, func(fk db.ForeignKey) bool { return d.refKey(tableKey(c), fk) == tableKey(*t) }) {
+			return c.Name
+		}
+	}
+	return ""
 }
 
 // newNames are the index and foreign key names the to side brings in, which a doomed table may still hold:
-// PostgreSQL index names are unique per schema, MySQL foreign key names per database.
+// PostgreSQL and SQLite index names are unique per schema, MySQL foreign key and CHECK names per database.
 func (d *differ) newNames(added []db.TableDef) map[string]bool {
 	out := map[string]bool{}
 	note := func(t, o *db.TableDef) {
 		for _, ix := range t.Indexes {
 			if o == nil || !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) {
 				out["ix\x00"+ix.Name] = true
+			}
+		}
+		if t.Settings != nil {
+			for key := range t.Settings.Is {
+				if strings.HasPrefix(key, statistics) && (o == nil || o.Settings == nil || o.Settings.Is[key] == "") {
+					out[key] = true
+				}
+			}
+		}
+		for _, c := range t.Checks {
+			if d.dialect == "mysql" && (o == nil || !has(o.Checks, func(x db.Check) bool { return x.Name == c.Name })) {
+				out["ck\x00"+c.Name] = true
 			}
 		}
 		for _, fk := range t.ForeignKeys {
@@ -252,7 +455,7 @@ func (d *differ) touched(owner string, fk db.ForeignKey) bool {
 		return false
 	}
 	ref := d.refKey(owner, fk)
-	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns)
+	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns) || d.logChanges(ref) && !d.keyStays(owner, fk) || d.logCircle(owner, fk)
 }
 
 func (d *differ) columnsChange(key string, cols []string) bool {
@@ -262,7 +465,7 @@ func (d *differ) columnsChange(key string, cols []string) bool {
 	}
 	for _, name := range cols {
 		a, b := column(o, name), column(t, name)
-		if a != nil && (b == nil || !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type))) {
+		if a != nil && (b == nil || !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type)) || a.Props.Collation != b.Props.Collation) {
 			return true
 		}
 	}
@@ -274,15 +477,69 @@ func (d *differ) keyGoes(key string, cols []string) bool {
 	if o == nil || t == nil {
 		return false
 	}
-	if sameSet(keyColumns(o), cols) && !sameList(keyColumns(o), keyColumns(t)) {
+	if sameSet(keyColumns(o), cols) && (!sameList(keyColumns(o), keyColumns(t)) || has(o.Indexes, func(ix db.Index) bool {
+		return ix.Primary && has(t.Indexes, func(n db.Index) bool {
+			return n.Primary && ix.Constraint != "" && n.Constraint != "" && (n.Options != ix.Options || n.Rule() != ix.Rule())
+		})
+	})) {
 		return true
 	}
 	return has(o.Indexes, func(ix db.Index) bool {
 		return !ix.Primary && len(ix.Columns) >= len(cols) && sameSet(ix.Columns[:len(cols)], cols) &&
 			!has(t.Indexes, func(n db.Index) bool {
-				return n.Name == ix.Name && n.Unique == ix.Unique && sameList(n.Columns, ix.Columns)
+				return n.Name == ix.Name && n.Unique == ix.Unique && sameList(n.Columns, ix.Columns) && n.Rule() == ix.Rule()
 			})
 	})
+}
+
+// alignUnique are the indexes of t, where a UNIQUE constraint whose name the server made up on one side, which is another one in every
+// schema, has the name of the one of o with the same columns. One of the same kind goes first: CLUSTERED against NONCLUSTERED is
+// named (keySettings), as the foreign keys to it and the table's other clustered index stand in the way of making it again. A new one
+// is made NONCLUSTERED when the table keeps its clustered index: SQL Server has room for one, and a primary key made anew takes it.
+func alignUnique(o, t *db.TableDef) []db.Index {
+	out := slices.Clone(t.Indexes)
+	named := func(ixs []db.Index, name string) bool {
+		return has(ixs, func(x db.Index) bool { return x.Name == name })
+	}
+	for _, anyKind := range []bool{false, true} {
+		for i := range out {
+			ix := &out[i]
+			for _, ox := range o.Indexes {
+				if ix.Constraint == "" || ox.Constraint == "" || ix.Primary || ox.Primary || !ix.AutoName && !ox.AutoName || named(o.Indexes, ix.Name) || named(out, ox.Name) {
+					continue
+				}
+				is := *ix
+				if anyKind && kindOf(ox) != "" && kindOf(is) != "" {
+					is.Algorithm = ox.Algorithm
+				}
+				if sameIndex(ox, is) {
+					ix.Name = ox.Name
+				}
+			}
+		}
+	}
+	stays := func(x db.Index, in []db.Index) bool {
+		return has(in, func(y db.Index) bool { y.Algorithm = x.Algorithm; return x.Name == y.Name && sameIndex(x, y) })
+	}
+	pk := keyColumns(t)
+	moves := !sameList(keyColumns(o), pk)
+	full := len(pk) > 0 && moves && !has(t.Indexes, func(x db.Index) bool { return x.Primary && x.Algorithm == "nonclustered" }) || has(o.Indexes, func(x db.Index) bool {
+		return x.Algorithm == "clustered" && (x.Primary && len(pk) > 0 && !moves || !x.Primary && stays(x, out))
+	})
+	for i, ix := range out {
+		if full && kindOf(ix) == "CLUSTERED" && !stays(ix, o.Indexes) {
+			out[i].Constraint = "UNIQUE NONCLUSTERED"
+		}
+	}
+	return out
+}
+
+// kindOf is CLUSTERED or NONCLUSTERED for a UNIQUE constraint of SQL Server, "" for everything else.
+func kindOf(ix db.Index) string {
+	if kind, ok := strings.CutPrefix(ix.Constraint, "UNIQUE "); ok && (kind == "CLUSTERED" || kind == "NONCLUSTERED") {
+		return kind
+	}
+	return ""
 }
 
 // align prepares the to side of a table that exists on both: columns are matched by name (the planners keep a column
@@ -298,17 +555,40 @@ func align(o, t db.TableDef) db.TableDef {
 			continue
 		}
 		c.OrigName = c.Name
-		if same(oc.Type, c.Type) {
+		if same(oc.Type, c.Type) || (oc.Props.Type == "") != (c.Props.Type == "") && sameType(oc.Type, c.Type) { // the second: PostgreSQL against CockroachDB
 			c.Type = oc.Type
 		}
 		if same(oc.Default, c.Default) {
 			c.Default = oc.Default
 		}
+		if (oc.Props.Type == "") != (c.Props.Type == "") { // PostgreSQL has no NOT VISIBLE to compare with that of CockroachDB
+			extra, _ := c.Own()
+			if _, hidden := oc.Own(); hidden {
+				extra = strings.TrimSpace(extra + " " + db.NotVisible)
+			}
+			c.Extra = extra
+		}
 		if same(oc.Extra, c.Extra) {
 			c.Extra = oc.Extra
 		}
+		if same(oc.Props.Collation, c.Props.Collation) {
+			c.Props.Collation = oc.Props.Collation
+		}
+		if oc.Props.TypeStorage == "" || c.Props.TypeStorage == "" { // not read on one side: CockroachDB and PostgreSQL
+			coll := c.Props.Collation
+			c.Props = oc.Props
+			c.Props.Collation = coll
+		}
 	}
-	t.Indexes = append([]db.Index(nil), t.Indexes...)
+	if same(o.Partition.By, t.Partition.By) {
+		t.Partition.By = o.Partition.By
+	}
+	if same(o.Partition.Bound, t.Partition.Bound) {
+		t.Partition.Bound = o.Partition.Bound
+	}
+	t.Settings = alignSettings(o.Settings, t.Settings)
+	t.Checks = alignChecks(o.Checks, t.Checks, same)
+	t.Indexes = alignUnique(&o, &t)
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
 		for _, ox := range o.Indexes {
@@ -318,6 +598,9 @@ func align(o, t db.TableDef) db.TableDef {
 			if same(ox.Condition, ix.Condition) {
 				ix.Condition = ox.Condition
 			}
+			if same(ox.Constraint, ix.Constraint) {
+				ix.Constraint = ox.Constraint
+			}
 			if len(ox.Columns) == len(ix.Columns) {
 				ix.Columns = append([]string(nil), ix.Columns...)
 				for k := range ix.Columns {
@@ -326,9 +609,70 @@ func align(o, t db.TableDef) db.TableDef {
 					}
 				}
 			}
+			if ix.Rule() == "" && sameIndex(ox, *ix) { // whether a constraint stands before a unique index is not compared: it stays as it is
+				ix.Constraint = ox.Constraint
+			}
 		}
 	}
 	return t
+}
+
+var crdbAlias = map[string]string{"string": "text", "bytes": "bytea", "varbit": "bit varying", "timestamp": "timestamp without time zone", "time": "time without time zone", "timetz": "time with time zone"}
+
+// sameType: a and b are one type under a PostgreSQL and a CockroachDB name.
+func sameType(a, b string) bool {
+	canon := func(s string) colType {
+		t := parseType(s)
+		if n, ok := crdbAlias[t.base]; ok {
+			t.base = n
+		}
+		if t.base == "text" && len(t.args) > 0 {
+			t.base = "character varying"
+		}
+		if (t.base == "bit" || t.base == "character") && len(t.args) == 0 {
+			t.args = []int{1}
+		}
+		return t
+	}
+	return reflect.DeepEqual(canon(a), canon(b))
+}
+
+// alignChecks gives a CHECK that says what one of o says that one's spelling, and its name too: names that the server made up are
+// others in every schema. A name that t has for another rule stays with it.
+func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
+	out, used := slices.Clone(t), map[string]bool{}
+	eq := func(a, b string) bool { return a == b || same(a, b) || checkText(a) == checkText(b) }
+	done := make([]bool, len(out))
+	for _, byName := range []bool{true, false} {
+		for i, c := range out {
+			for _, x := range o {
+				if done[i] || used[x.Name] || !eq(x.Def, c.Def) || byName != (x.Name == c.Name) || !byName && has(t, func(y db.Check) bool { return y.Name == x.Name }) {
+					continue
+				}
+				out[i], done[i], used[x.Name] = x, true, true
+			}
+		}
+	}
+	return out
+}
+
+var charsetRe = regexp.MustCompile(`(^|[^\w'])_(?:utf8mb4|utf8mb3|latin1|ascii|binary)'`)
+
+// checkText is a CHECK in one spelling for MySQL and MariaDB, which differ in the outer brackets and in what they write before a text.
+func checkText(def string) string {
+	s, ok := strings.CutPrefix(strings.TrimSpace(def), "CHECK ")
+	if !ok || !strings.Contains(s, "`") {
+		return def
+	}
+	s = charsetRe.ReplaceAllString(s, "${1}'")
+	for ts, ok := lexSQL(s, true); ok; ts, ok = lexSQL(s, true) {
+		in := unparen(ts)
+		if len(in) == len(ts) || len(in) == 0 {
+			break
+		}
+		s = s[in[0].from:in[len(in)-1].to]
+	}
+	return s
 }
 
 // respellDef is respell on every type, default and expression of a table.
@@ -337,9 +681,10 @@ func respellDef(t db.TableDef, to string) ([]db.Column, []db.Index) {
 	for i := range cols {
 		c := &cols[i]
 		c.Type, c.Default, c.Extra = respell(c.Type, t.Schema, to), respell(c.Default, t.Schema, to), respell(c.Extra, t.Schema, to)
+		c.Props.Collation = respell(c.Props.Collation, t.Schema, to)
 	}
 	for i := range ixs {
-		ixs[i].Condition = respell(ixs[i].Condition, t.Schema, to)
+		ixs[i].Condition, ixs[i].Constraint = respell(ixs[i].Condition, t.Schema, to), respell(ixs[i].Constraint, t.Schema, to)
 		ixs[i].Columns = append([]string(nil), ixs[i].Columns...)
 		for k, c := range ixs[i].Columns {
 			ixs[i].Columns[k] = respell(c, t.Schema, to)

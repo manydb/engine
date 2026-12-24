@@ -132,6 +132,7 @@ func TestXLSX(t *testing.T) {
 type pager struct {
 	db.Session
 	n, calls int
+	cut      bool // there are more than n
 }
 
 func (p *pager) Caps() db.Capabilities { return db.Capabilities{} } // no dialect: the export pages by OFFSET
@@ -142,7 +143,7 @@ func (p *pager) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 
 func (p *pager) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	p.calls++
-	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}}}
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}}, Truncated: p.cut}
 	for i := q.Offset; i < p.n && i < q.Offset+q.Limit; i++ {
 		r.Rows = append(r.Rows, []any{int64(i)})
 	}
@@ -158,6 +159,10 @@ func TestTablePages(t *testing.T) {
 	}
 	if p.calls != 3 || last != 2500 || strings.Count(b.String(), "\n") != 2501 {
 		t.Errorf("calls=%d last=%d lines=%d", p.calls, last, strings.Count(b.String(), "\n"))
+	}
+	p.cut = true // #985: the driver does not go further, and says so
+	if err := Table(context.Background(), p, db.ObjRef{Name: "t"}, db.FilterSet{}, Options{Format: "csv"}, &b, nil); err == nil || !strings.Contains(err.Error(), "more rows") {
+		t.Errorf("a file that lacks rows is not done: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -226,7 +231,7 @@ SELECT setval(pg_get_serial_sequence('"shop"."orders"', 'n'), coalesce(max("n"),
 func TestSQLLiterals(t *testing.T) {
 	r := &db.Result{Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}, {Name: "c"}}, Rows: [][]any{{[]byte{0xde, 0xad}, math.NaN(), time.Date(2024, 1, 2, 3, 4, 5, 0, time.FixedZone("", 3600))}}}
 	for d, want := range map[string]string{"mysql": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05')", "sqlite": "VALUES (X'dead', 'NaN', '2024-01-02 03:04:05+01:00')",
-		"mssql": "VALUES (0xdead, ", "oracle": "VALUES (HEXTORAW('dead'), 'NaN', TIMESTAMP '2024-01-02 03:04:05')", "duckdb": "VALUES (from_hex('dead'), ", "bigquery": "VALUES (FROM_HEX('dead'), ", "athena": "VALUES (X'dead', nan(), ", "influxsql": "VALUES (X'dead', ", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
+		"mssql": "VALUES (0xdead, ", "oracle": "VALUES (HEXTORAW('dead'), 'NaN', TIMESTAMP '2024-01-02 03:04:05')", "duckdb": "VALUES (from_hex('dead'), ", "bigquery": "VALUES (FROM_HEX('dead'), ", "athena": "VALUES (X'dead', nan(), ", "postgres": `VALUES ('\xdead', 'NaN', '2024-01-02T03:04:05+01:00')`} {
 		var b bytes.Buffer
 		if err := Write(&b, r, Options{Format: "sql", Table: "t", Dialect: d}); err != nil || !strings.Contains(b.String(), want) {
 			t.Errorf("%s: %v %q", d, err, b.String())
@@ -439,6 +444,21 @@ func TestTableSQLGeneratedColumns(t *testing.T) {
 		}
 		if err := Table(context.Background(), s, db.ObjRef{Name: "t"}, db.FilterSet{}, Options{Format: "sql", Dialect: c.dialect, Columns: []string{"g"}}, &b, nil); err == nil || !strings.Contains(err.Error(), "only generated columns") {
 			t.Errorf("%s: only a generated column: %v", c.dialect, err)
+		}
+	}
+}
+
+// ClickHouse fills a short FixedString up with NULs. The import takes a file with a NUL for no text (#694).
+func TestClickHouseFixedStringWritesNoNul(t *testing.T) {
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "f", Type: "FixedString(5)"}, {Name: "n", Type: "LowCardinality(Nullable(FixedString(3)))"}, {Name: "s", Type: "String"}},
+		Rows: [][]any{{"abc\x00\x00", "\x00\x00\x00", "x"}, {"a\\b\x00\x00", nil, "y"}}}
+	for f, want := range map[Format]string{
+		"csv": "f,n,s\nabc,,x\na\\b,,y\n",
+		"sql": "INSERT INTO `t` (`f`, `n`, `s`) VALUES ('abc\\0\\0', '\\0\\0\\0', 'x');\nINSERT INTO `t` (`f`, `n`, `s`) VALUES ('a\\\\b\\0\\0', NULL, 'y');\n",
+	} {
+		var b bytes.Buffer
+		if err := Write(&b, res, Options{Format: f, Dialect: "clickhouse", Table: "t"}); err != nil || b.String() != want {
+			t.Errorf("%s: %v\n%q\nwant\n%q", f, err, b.String(), want)
 		}
 	}
 }

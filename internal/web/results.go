@@ -12,6 +12,8 @@ type tableInfo struct {
 	Schema string   `json:"schema"`
 	Name   string   `json:"name"`
 	PK     []string `json:"pk"`
+	Named  string   `json:"named,omitempty"` // the statement with the schema of the table written out: it reads this table also after the schema was switched
+	Rest   bool     `json:"rest,omitempty"`  // the table has columns that are not in the result: a copy of a row reads them first (wholeResult)
 }
 
 // editableResult marks out editable when stmt is a plain single-table SELECT on a table with a primary key
@@ -19,7 +21,7 @@ type tableInfo struct {
 // table page, so /plan works on it with the same resultId and row numbers.
 func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt string, res *db.Result, out *resultJSON) {
 	sess := ss.o.Sess
-	if !res.HasRows || ss.conn.ReadOnly || sess.Caps().NoEdit {
+	if !res.HasRows || ss.readOnly() || sess.Caps().NoEdit {
 		return
 	}
 	schema, name, ok := db.EditableSelect(stmt, sess.Caps().NameDialect())
@@ -67,7 +69,7 @@ func (ss *session) editableResult(ctx context.Context, run db.Session, tab, stmt
 	*out = toJSON(res, sess.Caps().Dialect, cols)
 	out.Editable = true
 	out.ResultID = ss.put(&cached{ref: ref, cols: cols, res: res, stmt: stmt, tab: tab})
-	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk}
+	out.Table = &tableInfo{Schema: schema, Name: name, PK: pk, Named: db.NameWhatWasRead(stmt, &db.Result{From: &ref}, sess.Caps()), Rest: db.RestColumns(sess.Caps(), cols, res.Columns)}
 }
 
 // checkSyntax enforces a Mongo query tab's syntax choice: "command" is a raw {...} document, "shell" is

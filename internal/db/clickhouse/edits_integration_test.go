@@ -146,3 +146,40 @@ func TestEditThatOutlivesItsDeadline(t *testing.T) {
 	}
 	t.Error("the message promised a change that did not come")
 }
+
+// #392: a Date is shown without a time, and what is shown finds the row, is edited, copied into a new row and exported.
+func TestDateAsShown(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	n := tmpTable(t, s, "id UInt32, d Date, e Nullable(Date32), l LowCardinality(String), a Array(Date)")
+	if _, err := s.Exec(ctx, "INSERT INTO "+n+" SELECT 1, '2024-02-29', '1925-01-01', 'x', ['2024-02-29']", 0); err != nil {
+		t.Fatal(err)
+	}
+	ref := db.ObjRef{Name: n, Kind: db.KindTable}
+	res, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := res.Rows[0]
+	if d, e := db.FormatValue(row[1]), db.FormatValue(row[2]); d != "2024-02-29" || e != "1925-01-01" {
+		t.Errorf("shown as %s and %s", d, e)
+	}
+	for i, col := range []string{"d", "e"} {
+		for _, op := range []string{"=", "IN", "Contains"} {
+			r, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, Limit: 5, Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: op, Value: db.FormatValue(row[i+1]), Enabled: true}}}})
+			if err != nil || len(r.Rows) != 1 {
+				t.Errorf("%s %s: %+v %v", col, op, r, err)
+			}
+		}
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: 2}, {Col: "d", Val: row[1]}, {Col: "e", Val: row[2]}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatalf("a copy of the row: %v", err)
+	}
+	if r, err := s.Exec(ctx, "SELECT count() FROM "+n+" WHERE d = '2024-02-29' AND e = '1925-01-01'", 0); err != nil || r.Rows[0][0] != uint64(2) {
+		t.Errorf("%+v %v", r, err)
+	}
+}

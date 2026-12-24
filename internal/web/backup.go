@@ -86,6 +86,9 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
+	if err := ss.refuse(map[bool]string{false: "backup", true: "restore"}[restore]); err != nil { // before the check for the tool
+		return nil, err
+	}
 	if sb, ok := ss.o.Sess.(db.SQLBackup); ok {
 		return s.sqlBackup(ss, sb, req, restore)
 	}
@@ -94,7 +97,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if dbn == "" {
 			dbn = ss.o.Sess.CurrentDatabase()
 		}
-		req.File = export.Filename(req.Filename, map[string]string{"connection": ss.conn.Name, "database": dbn, "table": dbn, "tag": ss.conn.Tag})
+		req.File = export.Filename(req.Filename, map[string]string{"connection": ss.name(), "database": dbn, "table": dbn, "tag": ss.conn.Tag})
 		if !strings.Contains(req.File, ".") { // shortcut: a pattern without an extension gets .sql(.gz), whatever the format
 			req.File += ".sql"
 			if req.Gzip {
@@ -119,12 +122,6 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	}
 	req.File = file
 	conn := ss.connection()
-	if conn.ReadOnly { // the dump tools log in on their own, so the session's read-only guard does not cover them
-		return nil, bad("this connection is read only; backup and restore are refused")
-	}
-	if err := backup.CheckRoute(conn); err != nil {
-		return nil, bad("%v", err)
-	}
 	if restore && !exists && ss.conn.Driver != config.ClickHouse {
 		return nil, bad("%q does not exist in the backups folder", filepath.Base(file))
 	}
@@ -147,12 +144,17 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		}
 		return nil, bad("%v", err)
 	}
+	if restore {
+		if err := backup.CheckFile(r.Context(), o); err != nil {
+			return nil, bad("%v", err)
+		}
+	}
 	display := backup.Display(cmd)
 	info := map[string]any{"display": display, "tool": tool}
 	gated := []db.Statement{{Text: display}}
 	var create []db.Statement
 	if req.NewDatabase != "" { // the new database is created first, through the same gate
-		if create, err = ss.o.Sess.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: req.NewDatabase}, req.CreateOpts); err != nil {
+		if create, err = backup.PlanNewDatabase(r.Context(), ss.o.Sess, ss.conn.Driver, req.NewDatabase, req.CreateOpts); err != nil {
 			return nil, bad("%v", err)
 		}
 		gated = append(create, gated...)
@@ -192,7 +194,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		} else {
 			mem[pre+"file"] = filepath.Base(req.File)
 		}
-		st.SetBackupOptions(ss.conn.Name, mem)
+		st.SetBackupOptions(ss.storesAs(), mem)
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err
@@ -205,16 +207,13 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(ss.connection()))
 		}
-		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) {
-			j.mu.Lock()
-			defer j.mu.Unlock()
-			if len(j.lines) < 5000 { // shortcut: output past 5000 lines is dropped
-				j.lines = append(j.lines, line)
-			}
-		}))
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, j.out.Add))
+		ss.clearColCache() // also after an error: a part may be there
 		if err == nil {
-			ss.clearColCache()
 			ss.record(display, "backup", 0, "")
+		}
+		if err != nil && req.NewDatabase != "" && len(create) == 0 {
+			err = fmt.Errorf("%w (the new database %s may be there with a part of the data; drop it if you do not want it)", err, req.NewDatabase)
 		}
 		if err != nil && len(create) > 0 { // shortcut: not dropped automatically (that would need its own gate); say so
 			err = fmt.Errorf("%w (database %s was created before the restore and is still there; drop it if you do not want it)", err, req.NewDatabase)
@@ -238,7 +237,7 @@ func checkTools(c, old config.Connection) error {
 // sqlBackup is backupRestore for an engine whose server runs the backup (db.SQLBackup): File is a location on
 // the server's side, the statements are gated like a destructive statement and run one by one as a job.
 func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore bool) (any, error) {
-	if ss.conn.ReadOnly {
+	if ss.readOnly() {
 		return nil, bad("this connection is read only; backup and restore are refused")
 	}
 	dbn := req.Database
@@ -270,7 +269,7 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 	}
 	if st := s.o.State; st != nil {
 		pre := map[bool]string{false: "backup.", true: "restore."}[restore]
-		st.SetBackupOptions(ss.conn.Name, map[string]string{pre + "location": strings.TrimSpace(req.File)})
+		st.SetBackupOptions(ss.storesAs(), map[string]string{pre + "location": strings.TrimSpace(req.File)})
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err
@@ -278,15 +277,8 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 	verb := map[bool]string{false: "Backup ", true: "Restore "}[restore]
 	j := &job{kind: strings.ToLower(strings.TrimSpace(verb)), title: verb + dbn}
 	info["job"] = ss.startJob(j, func(ctx context.Context) error {
-		add := func(line string) {
-			j.mu.Lock()
-			defer j.mu.Unlock()
-			if len(j.lines) < 5000 {
-				j.lines = append(j.lines, line)
-			}
-		}
 		for _, st := range stmts {
-			add("> " + st.Shown())
+			j.out.Add("> " + st.Shown())
 			start := time.Now()
 			res, err := ss.o.Sess.Exec(ctx, st.Text, 0)
 			if err != nil {
@@ -297,7 +289,7 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 			}
 			ss.record(st.Shown(), "backup", time.Since(start), "")
 			for _, l := range resultText(res) {
-				add(l)
+				j.out.Add(l)
 			}
 		}
 		ss.clearColCache()

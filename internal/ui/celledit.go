@@ -44,14 +44,8 @@ func (g *Grid) EditKey(k tea.KeyPressMsg) {
 // to the neighbouring row at the ends. It reports whether an editor is open afterwards.
 func (g *Grid) TabEdit(dir int) bool {
 	g.FinishEdit(true)
-	c, r := g.col+dir, g.row
-	switch {
-	case c >= len(g.Cols):
-		c, r = 0, r+1
-	case c < 0:
-		c, r = len(g.Cols)-1, r-1
-	}
-	if r < 0 || r >= len(g.Rows) {
+	r, c, ok := g.beside(dir)
+	if !ok {
 		return false
 	}
 	g.setSelecting(false)
@@ -146,23 +140,16 @@ func (d *cellEditDlg) View(th Theme, maxW, maxH int) string {
 
 // editCellInPopover opens the popover for the grid's cursor cell.
 func editCellInPopover(ws *Workspace, g *Grid) tea.Cmd {
-	v, ok := g.CursorValue()
-	if !ok || g.col >= len(g.Cols) {
+	if _, ok := g.CursorValue(); !ok || g.col >= len(g.Cols) {
 		return nil
 	}
-	dlg := newCellEdit(g.Cols[g.col].Name, v, func(text string) tea.Cmd {
+	dlg := newCellEdit(g.Cols[g.col].Name, g.shown(g.cur(), g.col), func(text string) tea.Cmd {
 		g.SetCell(text)
 		return nil
 	})
 	dlg.next = func(dir int) tea.Cmd { // Tab: the neighbouring cell's popover, wrapping to the next row like the inline editor
-		c, r := g.col+dir, g.row
-		switch {
-		case c >= len(g.Cols):
-			c, r = 0, r+1
-		case c < 0:
-			c, r = len(g.Cols)-1, r-1
-		}
-		if !g.Editable || r < 0 || r >= len(g.Rows) || g.Rows[r].State == rowDeleted {
+		r, c, ok := g.beside(dir)
+		if !g.Editable || !ok || g.Rows[r].State == rowDeleted {
 			return nil // the cursor stays where the edit was
 		}
 		g.setSelecting(false)
@@ -177,8 +164,7 @@ func editCellInPopover(ws *Workspace, g *Grid) tea.Cmd {
 // editFieldInPopover is the row detail pane's edit: the text lands in the field of every selected row,
 // one pending change per row.
 func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
-	v, ok := g.CursorValue()
-	if !ok || g.col >= len(g.Cols) {
+	if _, ok := g.CursorValue(); !ok || g.col >= len(g.Cols) {
 		return nil
 	}
 	col, rows := g.Cols[g.col].Name, len(g.selectedRows())
@@ -186,8 +172,8 @@ func editFieldInPopover(ws *Workspace, g *Grid) tea.Cmd {
 	if rows > 1 {
 		title += fmt.Sprintf(" in %d rows", rows)
 	}
-	ws.a.push(newCellEdit(title, v, func(text string) tea.Cmd {
-		n := g.SetColumn(text) // rows that really changed (not deleted ones, not ones already holding the text)
+	ws.a.push(newCellEdit(title, g.shown(g.cur(), g.col), func(text string) tea.Cmd {
+		n := g.SetColumn(typedOver(g.cur().Cur[g.col], text)) // rows that really changed (not deleted ones, not ones already holding the text)
 		if n == 0 {
 			return nil
 		}

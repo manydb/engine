@@ -5,8 +5,10 @@ package db
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"manydb/internal/config"
@@ -38,7 +40,8 @@ type Capabilities struct {
 	MatViews       bool
 	Functions      bool // functions + procedures
 	Sequences      bool
-	ReorderColumns bool // MySQL, ClickHouse
+	ReorderColumns bool // MySQL, ClickHouse, CockroachDB
+	MoveRebuilds   bool // ReorderColumns by making the table again (CockroachDB): not worth it for a new column, which goes to the end
 	RenameDB       bool
 	Transactions   bool // Apply() is atomic
 	ProcessList    bool
@@ -54,12 +57,14 @@ type Capabilities struct {
 	NoBulkUpdate bool   // no "update every row the filter matches" (it is planned as an SQL UPDATE)
 	NoDrop       bool   // tables are not truncated or dropped from the sidebar
 	NoDatabases  bool   // databases are not created or dropped
+	NoNewDB      bool   // databases are not created; dropping one empties it (Redis: FLUSHDB)
 	Cascade      bool   // DROP and TRUNCATE can take what depends on the object along (see CanCascade)
 	CloneNote    string // what a clone leaves out, said in its dialog; "" = nothing
 	ObjectLimit  int    // Objects stops at this many (0 = it lists all): the session is a db.ObjectFinder then
 	NoSchemaDDL  bool   // schemas are listed, but not created or dropped
 	NoDropKinds  []Kind // objects of these kinds are not dropped from the sidebar
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
+	KeepZero     bool   `json:"-"` // the server can be told to store a 0 in an AUTO_INCREMENT column (see the constant KeepZero)
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
@@ -116,7 +121,35 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	FK           *ForeignKey
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB, SQL Server (HIDDEN), CockroachDB (NOT VISIBLE), ClickHouse (MATERIALIZED, ALIAS, EPHEMERAL): SELECT * leaves it out, and so do the grid and, unless asked, an export
+	NullKey      bool   `json:"-"`          // SQLite: a key column without NOT NULL, which holds any number of NULLs there
+	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
+	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
+	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
+	// compared with it. NoList: it has no IN there.
+	Bind, BindKey []string `json:"-"`
+	NoList        bool     `json:"-"`
+	ServerText    bool     `json:"-"` // ClickHouse: a type that the client cannot read, so its cells show the server's own text
+	Shown         string   `json:"-"` // Oracle: the expression that shows a value of a user's type, which is read-only here and has no SQL literal
+	FK            *ForeignKey
+	Props         ColumnProps `json:"-"` // read for a schema diff only, see ColumnDetailer
+}
+
+// ColumnProps is what PostgreSQL keeps for a column besides its type. PlanTable compares it when the new side is Exact; a form does
+// not know it.
+type ColumnProps struct {
+	Collation            string // as SQL, with its schema; "" = the one of the type
+	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
+	Compression          string // pglz or lz4; "" = the server's setting
+	Comment              string
+	// Type is CockroachDB's own spelling of the type, "INT4" or "GEOMETRY(POINT,4326)", where format_type gives PostgreSQL's names,
+	// which mean something else there. "" on every other engine, and for a type of the user's own.
+	Type string
+}
+
+// ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.
+type ColumnDetailer interface {
+	ColumnDetails(ctx context.Context, ref ObjRef) (map[string]ColumnProps, error)
 }
 
 // RowKey says whether the column is part of a key that identifies exactly one row.
@@ -141,6 +174,24 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
+	// Constraint is the definition of the constraint that the index stands behind, as SQL: all of it on PostgreSQL, what comes
+	// before the columns ("UNIQUE CLUSTERED") on SQL Server, Oracle and DuckDB. It is read from the server and never taken from a
+	// client.
+	Constraint string `json:"-"`
+	AutoName   bool   `json:"-"` // the server made up the name, which is another one in every schema
+}
+
+// Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits
+// for the end of the transaction. A plain index cannot stand in for it.
+func (ix Index) Rule() string {
+	c := ix.Constraint
+	if strings.HasPrefix(c, "EXCLUDE ") || strings.Contains(c, " WITHOUT OVERLAPS)") {
+		return c
+	}
+	if i := strings.LastIndex(c, ") DEFERRABLE"); i >= 0 {
+		return c[i+2:]
+	}
+	return ""
 }
 
 type Trigger struct {
@@ -168,6 +219,113 @@ type TableDef struct {
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
+	// KeysGone: as the old side of PlanTable, the foreign keys of other tables to this one that the plan drops before this change
+	// (Schema and Name of the table, Args the key). The server still has them while it is planned.
+	KeysGone []ObjRef `json:"-"`
+	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
+	// TableSourcer). The other fields say the same, less exactly.
+	Source []string `json:"-"`
+	// Checks: the CHECK constraints, read for a schema diff only (see CheckReader). Elsewhere it is empty on both sides of
+	// PlanTable, which leaves them alone.
+	Checks []Check `json:"-"`
+	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
+	Partition Partition `json:"-"`
+	// Spec: read for a schema diff only, see TableSpecer. Keep: the parts that the diff leaves as they are, see LeftOut.
+	Spec *TableSpec      `json:"-"`
+	Keep map[string]bool `json:"-"`
+	// Settings: read for a schema diff only, see TableSettler. nil on one side: not compared.
+	Settings *TableSettings `json:"-"`
+	// Sequences: read for a schema diff only, see SequenceOwner.
+	Sequences []OwnSequence `json:"-"`
+}
+
+// OwnSequence is a sequence that belongs to a column of a table and goes with it, whether the column's default calls it or not. It is
+// in the table's schema. Options is all that follows the name in its CREATE SEQUENCE. Identity: the server makes it with the column.
+type OwnSequence struct {
+	Column, Name, Options string
+	Identity              bool
+}
+
+// SequenceOwner is implemented by sessions whose columns can own sequences.
+type SequenceOwner interface {
+	OwnSequences(ctx context.Context, ref ObjRef) ([]OwnSequence, error)
+}
+
+// Check is a CHECK constraint: Def is what follows its name, "CHECK (qty > 0) NOT VALID".
+type Check struct{ Name, Def string }
+
+// CheckReader is implemented by sessions that read a table's own CHECK constraints for a schema diff; those that belong to a
+// column's definition (Extra) or come from another table are not among them.
+type CheckReader interface {
+	Checks(ctx context.Context, ref ObjRef) ([]Check, error)
+}
+
+// SchemaRest is what a schema holds besides its tables, for a schema diff. Enums are compared and planned, Objects compared and
+// named. NotCompared are the kinds of objects that could not be read, in words.
+type SchemaRest struct {
+	Enums       []Enum
+	Objects     []SchemaObject
+	NotCompared []string
+	Domains     map[string]Domain // by name; each is one of Objects, too
+}
+
+// Domain is a PostgreSQL domain in the parts that ALTER DOMAIN changes. Inside: an array, a composite type or a range is made of it, and
+// the server then checks no values of it.
+type Domain struct {
+	Base, Default string // Base with its collation
+	NotNull       bool
+	Checks        []Check
+	Inside        bool
+}
+
+// Enum is a PostgreSQL enum type. UsedBy names what else than a table of its schema uses it: the server does not drop it then.
+type Enum struct {
+	Name   string
+	Values []string
+	UsedBy string
+}
+
+// SchemaObject is one object that a schema diff does not plan. Table is the one it belongs to, Kind its kind in the plural
+// ("triggers"). Two of the same Kind, Table and Name are the same when their Def is, and one without a Def is as none. Setting:
+// it is not an object but a property of the table, or of its column Name, and Def says which.
+type SchemaObject struct {
+	Kind, Table, Name, Def string
+	Setting                bool
+}
+
+// SchemaRester is implemented by sessions that read a SchemaRest; nil = the engine does not.
+type SchemaRester interface {
+	SchemaRest(ctx context.Context, schema string) (*SchemaRest, error)
+}
+
+// Qualifier is implemented by sessions that leave the schema out of a name inside an expression when their search path finds it.
+// Qualified runs f on a session that writes every one.
+type Qualifier interface {
+	Qualified(ctx context.Context, f func(Session) error) error
+}
+
+// Partition says how the engine spreads the rows of a table; the zero value is an ordinary one.
+type Partition struct {
+	By string // what follows PARTITION BY: with the partitions on MySQL, without them on PostgreSQL, where each is a table
+	// PostgreSQL: the table is a partition of Parent, for the rows of Bound (FOR VALUES ... or DEFAULT). Its columns are Parent's, but
+	// for defaults and NOT NULL.
+	ParentSchema, Parent, Bound string
+	Foreign                     bool     // the partition is a foreign table
+	Indexes, ForeignKeys        []string // names of those that are part of Parent's (a foreign key also: of a key into a partitioned table)
+	Outside                     int      // how many partitions it has in other schemas
+
+	Inherits  []ObjRef // PostgreSQL: the tables this ordinary one inherits from, in their order
+	Inherited []string // the columns it has only from them: a change there reaches them, and no statement for this table can
+}
+
+// TablePartitioner is implemented by sessions whose tables can be partitioned.
+type TablePartitioner interface {
+	TablePartition(ctx context.Context, ref ObjRef) (Partition, error)
+}
+
+// TableSourcer is implemented by sessions that may keep the text of a table's definition; nil = the engine does not.
+type TableSourcer interface {
+	TableSource(ctx context.Context, ref ObjRef) ([]string, error)
 }
 
 type ResultColumn struct {
@@ -184,12 +342,26 @@ type Result struct {
 	Affected  int64    // for statements without a row set
 	HasRows   bool     // false for INSERT/UPDATE/DDL: show Message view
 	Message   string   // server notices, "3 rows affected"
+	Printed   string   // the end of Message that is the server's own text (PRINT, RAISE NOTICE, DBMS_OUTPUT), which may hold any value
 	Duration  time.Duration
 	Truncated bool // stopped at the row limit
 
 	// Unordered is set by Rows on one page of several when nothing gives them an order: another page may hold some of
 	// its rows again, and a row may be on none. The UIs say so.
 	Unordered bool
+
+	// PageSort is set by Rows on one page of several that is in the asked order only by itself, because the server cannot
+	// sort by that column: what the UIs tell the user about it.
+	PageSort string
+
+	// Order is set by Rows on a page whose rows are in the order of a unique key without NULL: the page next to it can be
+	// found by that key (see Beside). Walked is set when the page itself was.
+	Order  []Sort
+	Walked *Walked
+
+	// More are the results after this one, of a procedure or a batch that answers with several. They have no cursor and
+	// cannot be edited.
+	More []*Result
 
 	From *ObjRef // the table the rows were read from, where the driver asked the server for it (NameWhatWasRead)
 }
@@ -212,6 +384,9 @@ type RowQuery struct {
 	// linear: OFFSET n re-reads the n rows before it on every page. Only the engines CanSeek names honour it, and
 	// only with rows sorted by that one column ascending.
 	Seek *Seek
+	// At finds the page by the key of the row next to it. Set it for ReadPage only: that asks for one row more, turns the
+	// rows of a page before a key round, and goes back to Offset where the driver does not honour it (it says so in Result.Walked).
+	At *PageKey
 	// AsStored asks for the text a table holds where the driver would parse it (SQLite dates): for rows that are
 	// edited or restored. An export wants the parsed value.
 	AsStored bool
@@ -292,9 +467,16 @@ const (
 // such as {"$oid": "..."} or {"$ss": [...]}.
 type JSONValue string
 
+// DocValue is a value cut out of a Result.Docs document, in the engine's own JSON form: it is stored exactly as it was
+// there. A JSONValue may come from a program that knows no dates or 64-bit numbers, so the field's type helps to read it.
+type DocValue string
+
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
-// JSONValue cells: MongoDB and DynamoDB. Their JSON exports and imports use that form, so nothing is lost on the way.
-func DocumentJSON(dialect string) bool { return dialect == "mongo" || dialect == "partiql" }
+// JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
+// the way.
+func DocumentJSON(dialect string) bool {
+	return dialect == "mongo" || dialect == "partiql" || dialect == "elasticsearch"
+}
 
 // Expr is a raw SQL expression such as NOW(); engines translate where needed.
 type Expr string
@@ -323,8 +505,19 @@ type Change struct {
 	// engines (see DocumentJSON) take the types of the copied values from it, which their text does not show: 5 or "5".
 	Like string
 	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
-	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
+	// column of PostgreSQL or SQL Server) or generates for a 0 (AUTO_INCREMENT of MySQL): undoing a delete puts the row back
+	// under its old key. A row that is new, a duplicate too, does not say it.
 	KeepIdentity bool
+	// Was is the row that an update or a delete was made on, as it was loaded (masked values as the placeholder); nil when it is not
+	// known. Cols has the names of all columns of the table, when they are known. Redis needs both: a list element is only named by
+	// its place, which another client can give to another element, and a key can have become one of another type.
+	Was  []KeyVal
+	Cols []string
+	// Seen are the values of Was that the statement compares, so that it does not write over what someone else has stored since, and
+	// Unseen the columns where that cannot be done. CheckChanged sets both; nil = the key alone finds the row.
+	Seen   []Seen
+	Unseen []string
+	held   int // how many entries at the end of Key are those of Seen (see WithSeen)
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.
@@ -334,8 +527,20 @@ type Statement struct {
 	Args     []any
 	Display  string // Text with args inlined, for Preview/history; falls back to Text
 	ReadOnly bool
-	Check    *RowCheck  `json:"-"` // set on a planned change of one row: how to tell that the row is gone
-	Row      *InsertRow `json:"-"` // set on a planned insert: see JoinRows
+	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
+	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
+	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
+	Undo     string      `json:"-"` // on an engine that keeps what is done when a later statement fails: takes this one back (see TakeBack)
+	Empties  []string    `json:"-"` // set on a truncate that cascades: the other tables it empties, as text with their row counts
+	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
+}
+
+// Conversion says which values a statement gives another type, and how to take that back.
+type Conversion struct {
+	Ref          ObjRef
+	Column, Type string   // the column as it is called before the plan runs, and its new type
+	Undo         []string // statements that give it the old type again
+	Hide         bool     // the column is masked: an error must not show its values
 }
 
 func (s Statement) Shown() string {
@@ -383,7 +588,7 @@ type Session interface {
 	CurrentDatabase() string
 	UseDatabase(ctx context.Context, name string) error
 
-	Schemas(ctx context.Context) ([]string, error) // nil when !Caps.Schemas
+	Schemas(ctx context.Context) ([]string, error) // without the server's own (SystemSchemas); nil when !Caps.Schemas
 	CurrentSchema() string
 	Objects(ctx context.Context, schema string) ([]Object, error)
 	Columns(ctx context.Context, ref ObjRef) ([]Column, error)
@@ -414,11 +619,34 @@ type ProcessInfo struct {
 	State   string
 	Elapsed time.Duration
 	Query   string
+	Ends    bool   // it runs nothing that Kill could stop, but may hold a transaction open: EndProcess ends the session
+	Idle    bool   // it runs no statement: nothing that a cancel has left running (set by PostgreSQL and MySQL, where the UIs look after one)
+	Note    string // what a kill does to it, which the UIs add to their question; "" when there is nothing to say
 }
 
 type ProcessLister interface {
 	Processes(ctx context.Context) ([]ProcessInfo, error)
 	Kill(ctx context.Context, id string) error
+}
+
+// SessionEnder is implemented by a ProcessLister whose Processes can set Ends.
+type SessionEnder interface {
+	EndSession(ctx context.Context, id string) error
+}
+
+// EndsNote is the Note of a process with Ends that has a transaction open for certain.
+const EndsNote = "runs nothing: Kill ends the session and rolls its transaction back"
+
+// EndProcess kills a process as the list showed it. The two are kept apart, because the state may have changed since:
+// nobody who was asked about a statement agreed to lose a transaction.
+func EndProcess(ctx context.Context, pl ProcessLister, id string, ends bool) error {
+	if !ends {
+		return pl.Kill(ctx, id)
+	}
+	if e, ok := pl.(SessionEnder); ok {
+		return e.EndSession(ctx, id)
+	}
+	return errors.New("this engine cannot end a session")
 }
 
 // User is a database role (PostgreSQL) or account (MySQL).

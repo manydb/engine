@@ -208,12 +208,25 @@ type answer struct {
 
 var insertRe = regexp.MustCompile(`(?is)^INSERT\s+(?:INTO\s+("(?:[^"\\]|\\.)*"|[\w.]+)\s+)?(\S.*)$`)
 
+// lead drops the comments before a statement. What is left is what runs, so it may not be a write when the whole text
+// passed for a read: that is a comment the two read differently.
+func lead(dialect, text string) (string, error) {
+	out := sqlbase.StripLead(text)
+	if !db.IsReadOnly(dialect, out) && db.IsReadOnly(dialect, text) {
+		return "", errors.New("the comment before the statement cannot be read: take it out")
+	}
+	return out, nil
+}
+
 func (c *client) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
-	text = sqlbase.StripLead(text)
+	text, err := lead("influxql", text)
+	if err != nil {
+		return nil, err
+	}
 	if strings.EqualFold(sqlbase.FirstWord(text), "INSERT") {
 		return c.write(ctx, text)
 	}
-	if up := strings.ToUpper(text); c.masked && strings.HasPrefix(up, "SHOW") && (strings.Contains(up, "VALUES") || strings.Contains(up, "SERIES")) {
+	if c.masked && db.InfluxListsValues(text) {
 		return nil, errors.New("tag values and series cannot be listed on a connection with masked columns: they show the values without the column's name")
 	}
 	if limit > 0 {
@@ -386,10 +399,14 @@ func use(ctx context.Context, s *sqlbase.Session, name string) error {
 }
 
 func swapped(b sqlbase.Backend, name string) sqlbase.Backend {
-	if c, ok := b.(*v3client); ok {
-		return &v3client{client{api: c.api, db: name}}
+	if c, ok := b.(*v3client); ok { // copies: a field of the client that is not carried over (masked) is lost with the switch
+		next := *c
+		next.db = name
+		return &next
 	}
-	return &client{api: b.(*client).api, db: name}
+	next := *b.(*client)
+	next.db = name
+	return &next
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
@@ -473,6 +490,9 @@ func (s *session) where(ctx context.Context, q db.RowQuery) (text string, timed 
 		switch f.Column {
 		case db.RawColumn:
 			if strings.TrimSpace(f.Value) != "" {
+				if !db.IsReadOnly("influxql", "SELECT * FROM a WHERE ("+f.Value+")") { // the server runs what follows a ;
+					return "", false, errors.New("the condition cannot be read, or holds another statement: write only what belongs after WHERE")
+				}
 				parts = append(parts, "("+f.Value+")")
 				timed = timed || timeRe.MatchString(f.Value)
 			}

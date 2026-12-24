@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -38,7 +39,11 @@ func cutMiddle(s string, w int) string {
 		return ansi.Truncate(s, max(0, w), "…")
 	}
 	end := (w - 1) * 3 / 5
-	return ansi.Truncate(s, w-1-end, "") + "…" + ansi.TruncateLeft(s, n-end, "")
+	right := ansi.TruncateLeft(s, n-end, "")
+	if width(right) > end { // it kept the whole of a wide character that the cut falls into
+		right = ansi.TruncateLeft(s, n-end+1, "")
+	}
+	return ansi.Truncate(s, w-1-end, "") + "…" + right
 }
 
 // cutLabel is for lists: a name is cut in its middle, a text (it has spaces) at its end.
@@ -151,7 +156,7 @@ func cellText(v any) string {
 	if v == nil {
 		return "NULL"
 	}
-	switch x := v.(type) {
+	switch x := db.Unicode(v).(type) {
 	case string:
 		return oneLine(x)
 	default:
@@ -167,7 +172,7 @@ func cellText(v any) string {
 		if e, ok := x.(db.Expr); ok {
 			return string(e)
 		}
-		return oneLine(db.FormatValue(v))
+		return oneLine(db.FormatValue(x))
 	}
 }
 
@@ -275,8 +280,10 @@ func writeFile(path, text string) error {
 }
 
 // writeAtomic fills a temp file next to path (mode 0600) and renames it over path, so a failed write
-// never destroys the previous file.
+// never destroys the previous file. A link stays one: the file it points to is written. A file that is replaced
+// keeps its mode.
 func writeAtomic(path string, fill func(io.Writer) error) error {
+	path = config.RealPath(path)
 	f, err := os.CreateTemp(filepath.Dir(path), ".manydb-*")
 	if err != nil {
 		var pe *os.PathError
@@ -286,6 +293,9 @@ func writeAtomic(path string, fill func(io.Writer) error) error {
 		return fmt.Errorf("cannot write to the folder %s: %w", filepath.Dir(path), err)
 	}
 	err = fill(f)
+	if st, serr := os.Stat(path); err == nil && serr == nil && st.Mode().IsRegular() {
+		err = f.Chmod(st.Mode().Perm())
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -318,6 +328,19 @@ func homePath(p string) string {
 		if h, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(h, rest)
 		}
+	}
+	return p
+}
+
+// shownPath is p for a line of w cells: ~ for the home folder, and the end of one that is too long.
+func shownPath(p string, w int) string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if rest, ok := strings.CutPrefix(p, h+string(filepath.Separator)); ok {
+			p = "~" + string(filepath.Separator) + rest
+		}
+	}
+	if over := width(p) - w; over > 0 {
+		p = ansi.TruncateLeft(p, over+1, "…")
 	}
 	return p
 }

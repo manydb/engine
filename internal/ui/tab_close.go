@@ -3,6 +3,9 @@
 package ui
 
 import (
+	"cmp"
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -78,15 +81,100 @@ func (t *queryTab) fileEditor() *Editor {
 }
 
 // writeBack saves the file's editor (not the focused scratch pane) to the file the tab came from.
-func (t *queryTab) writeBack(done func(error) tea.Cmd) tea.Cmd {
-	path, text := t.file, t.fileEditor().Text()
-	return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+func (t *queryTab) writeBack(force bool, done func(error) tea.Cmd) tea.Cmd {
+	return t.writeFrom(t.fileEditor(), force, done)
+}
+
+var errFileChanged = errors.New("it changed on disk since it was opened")
+
+// writeFrom saves ed to the file the tab came from. When the file no longer holds what was read or written last, it
+// asks first, unless force is set; done runs once it is written or could not be.
+func (t *queryTab) writeFrom(ed *Editor, force bool, done func(error) tea.Cmd) tea.Cmd {
+	path, text := t.file, ed.Text()
+	return t.ws.a.offWrite(path, path, func() error {
+		was := *t.fileRaw.Load() // here, not before: a save of the same file may just have ended
+		out := likeFile(was, text)
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && !force {
+			now, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if string(now) != was && string(now) != out {
+				return errFileChanged
+			}
+		}
+		err := writeFile(path, out)
 		if err == nil {
-			t.fileText = text
+			t.fileRaw.Store(&out)
+		}
+		return err
+	}, func(err error) tea.Cmd {
+		if errors.Is(err, errFileChanged) {
+			t.ws.a.push(&confirmDlg{title: filepath.Base(path) + " changed on disk since it was opened. Overwrite it?",
+				lines: []string{"Another program wrote " + path + ". Overwriting it replaces that text with the text of this tab."},
+				yes:   "Overwrite", danger: true, onYes: func() tea.Cmd { return t.writeFrom(ed, true, done) }})
+			return nil
+		}
+		if err == nil {
+			t.fileText, t.fileEd = text, ed
 		}
 		return done(err)
 	})
 }
+
+// likeFile is text, which has \n line ends, with the byte order mark and the line ends of raw, the file it was read from. The unchanged lines
+// at the start and at the end keep the ones they have, the lines between get the one raw uses most.
+func likeFile(raw, text string) string {
+	if rest, ok := strings.CutPrefix(raw, db.BOM); ok {
+		return db.BOM + likeFile(rest, text)
+	}
+	if !strings.Contains(raw, "\r") {
+		return text
+	}
+	var lines, ends []string
+	seen, usual := map[string]int{}, ""
+	for rest := raw; ; {
+		i := strings.IndexAny(rest, "\r\n")
+		if i < 0 {
+			lines, ends = append(lines, rest), append(ends, "")
+			break
+		}
+		end := rest[i : i+1]
+		if strings.HasPrefix(rest[i:], "\r\n") {
+			end = "\r\n"
+		}
+		lines, ends, rest = append(lines, rest[:i]), append(ends, end), rest[i+len(end):]
+		if seen[end]++; seen[end] > seen[usual] {
+			usual = end
+		}
+	}
+	now := strings.Split(text, "\n")
+	short, head, tail := min(len(lines), len(now)), 0, 0
+	for head < short && lines[head] == now[head] {
+		head++
+	}
+	for tail < short-head && lines[len(lines)-1-tail] == now[len(now)-1-tail] {
+		tail++
+	}
+	var b strings.Builder
+	for i, l := range now {
+		b.WriteString(l)
+		if i == len(now)-1 {
+			break
+		}
+		end := ""
+		if i < head {
+			end = ends[i]
+		} else if i >= len(now)-tail {
+			end = ends[len(lines)-len(now)+i]
+		}
+		b.WriteString(cmp.Or(end, usual))
+	}
+	return b.String()
+}
+
+// secondLost is said of a tab that is split down: only the text of the focused editor is saved with it.
+const secondLost = "The text of its second editor will be lost."
 
 // askClose asks before a tab with something to lose closes: a modified file offers to save, an open transaction
 // warns that it is rolled back, anything else is the generic unsaved-changes question. done closes the tab.
@@ -94,7 +182,7 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 	q, _ := t.(*queryTab)
 	if q != nil && q.fileDirty() {
 		q.askSave(func() tea.Cmd {
-			if q.inTx {
+			if q.inTx || q.unsaved() {
 				w.askClose(t, done)
 				return nil
 			}
@@ -103,11 +191,21 @@ func (w *Workspace) askClose(t tabber, done func() tea.Cmd) {
 		return
 	}
 	if q != nil && q.inTx {
-		w.a.push(&confirmDlg{title: "This tab has an open transaction. Close it and roll back?", lines: []string{"Everything since BEGIN is rolled back. COMMIT first to keep it."},
+		lines := []string{"Everything since BEGIN is rolled back. COMMIT first to keep it."}
+		if q.otherText() {
+			lines = append(lines, secondLost)
+		}
+		w.a.push(&confirmDlg{title: "This tab has an open transaction. Close it and roll back?", lines: lines,
 			yes: "Roll back and close", danger: true, onYes: done})
 		return
 	}
-	lines := []string{"Pending edits in this tab will be lost."}
+	var lines []string
+	if q == nil || q.pendingEdits() {
+		lines = append(lines, "Pending edits in this tab will be lost.")
+	}
+	if q != nil && q.otherText() {
+		lines = append(lines, secondLost)
+	}
 	if w.commitWaits(t) {
 		lines = append(lines, notSentYet)
 	}
@@ -124,9 +222,13 @@ func (w *Workspace) openTx() (names []string) {
 	return names
 }
 
-// unsaved counts the tabs with pending edits; an open transaction alone is openTx's.
+// unsaved counts the tabs with pending edits; an open transaction alone is openTx's, and nobody can say yet whether edits
+// that are being sent are lost.
 func (w *Workspace) unsaved() (n int) {
 	for _, t := range w.tabs {
+		if w.sends(t) {
+			continue
+		}
 		if q, ok := t.(*queryTab); ok && !q.unsaved() && !q.fileDirty() || !t.Dirty() {
 			continue
 		}
@@ -167,6 +269,21 @@ func (w *Workspace) dirtyTables(refs ...db.ObjRef) (n int) {
 	return n
 }
 
+// tableRefs are the tables that are open in a tab.
+func (w *Workspace) tableRefs() (refs []db.ObjRef) {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok {
+			refs = append(refs, tt.ref)
+		}
+	}
+	return refs
+}
+
+// refsIn are the tables of schema that are open in a tab.
+func (w *Workspace) refsIn(schema string) []db.ObjRef {
+	return slices.DeleteFunc(w.tableRefs(), func(r db.ObjRef) bool { return r.Schema != schema })
+}
+
 // lostNote is the warning a drop or truncate form shows when it takes unsaved edits with it.
 func (w *Workspace) lostNote(refs ...db.ObjRef) string {
 	if n := w.dirtyTables(refs...); n > 0 {
@@ -183,7 +300,7 @@ func (t *queryTab) askSave(then func() tea.Cmd) {
 		onPick: func(it pickItem, _ bool) tea.Cmd {
 			switch it.Value.(string) {
 			case "save":
-				return t.writeBack(func(err error) tea.Cmd {
+				return t.writeBack(false, func(err error) tea.Cmd {
 					switch {
 					case err != nil:
 						return t.ws.a.fail(err)

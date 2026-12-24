@@ -1,6 +1,8 @@
 package web
 
 import (
+	"fmt"
+	"manydb/internal/config"
 	"strings"
 	"testing"
 )
@@ -60,5 +62,41 @@ func TestExplainNeverSendsAnalyze(t *testing.T) {
 	}
 	if len(e.fake.execs) != 0 {
 		t.Fatalf("sent: %v", e.fake.execs)
+	}
+}
+
+// The answer to a statement with parameters is the question for their values; with query_params off only when the server refuses it.
+func TestExplainAsksForParameters(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		e := newEnvCfg(t, "", func(c *config.Config) { c.Editor.QueryParams = on })
+		id := e.open()
+		e.fake.plan = func(q string) string {
+			if strings.Contains(q, ":n") {
+				return ""
+			}
+			return `[{"Plan":{"Node Type":"Seq Scan"}}]`
+		}
+		body := map[string]any{"text": "delete from a where b = :b; select :n", "current": true, "offset": 35}
+		before := len(e.fake.execs)
+		code, out := e.call("POST", "/api/sessions/"+id+"/explain", body, "tok")
+		if refused, _ := out["refused"].(bool); code != 422 || fmt.Sprint(out["params"]) != "[n]" || refused == on || len(e.fake.execs)-before != map[bool]int{true: 0, false: 1}[on] {
+			t.Fatalf("query_params %v: %d %v, sent %q", on, code, out, e.fake.execs[before:])
+		}
+		// the format of the last run alone does not ask before the server refuses
+		body["paramFormat"] = "at"
+		if code, out := e.call("POST", "/api/sessions/"+id+"/explain", body, "tok"); code != 400 || out["params"] != nil {
+			t.Fatalf("query_params %v, a format without parameters: %d %v", on, code, out)
+		}
+		delete(body, "paramFormat")
+		body["vars"] = map[string]string{"n": "it's"}
+		if x := e.ok("POST", "/api/sessions/"+id+"/explain", body); !strings.HasSuffix(x["statement"].(string), "select 'it''s'") {
+			t.Fatalf("explained %v", x)
+		}
+	}
+	e := newEnv(t, "")
+	id := e.open()
+	e.fake.plan = func(string) string { return "" }
+	if code, out := e.call("POST", "/api/sessions/"+id+"/explain", map[string]any{"text": "select 1"}, "tok"); code != 400 || out["error"] != "the plan was refused" {
+		t.Fatalf("no parameters: %d %v", code, out)
 	}
 }

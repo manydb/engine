@@ -31,9 +31,9 @@ func (a *App) toastLook(base lipgloss.Style) (mark string, st lipgloss.Style) {
 	mark, st = "•", base.Foreground(lipgloss.Color(a.th.pal["status_fg"]))
 	switch {
 	case a.toastErr:
-		mark, st = "✗", base.Foreground(lipgloss.Color(a.th.pal["error"])).Bold(true)
+		mark, st = "✗", a.th.on(base, a.th.Err).Bold(true)
 	case a.toastDone:
-		mark, st = "✓", base.Foreground(lipgloss.Color(a.th.pal["ok"]))
+		mark, st = "✓", a.th.on(base, a.th.OK)
 	}
 	return mark, st
 }
@@ -54,7 +54,7 @@ func (a *App) inPanel() bool {
 	case a.toast == "":
 		return false
 	case a.zen(): // it shares the top bar with the place
-		l, _ := a.topParts()
+		l, _ := a.topParts(0)
 		return width(a.toast)+5 > a.w-width(l)
 	}
 	return !a.statusFits(a.toast) && (a.toastErr || width(a.toast)+4 > a.w)

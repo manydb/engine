@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -50,7 +51,11 @@ func (t *queryTab) resultMenu() tea.Cmd {
 	}
 	t.focusResults = true
 	editable := t.editableResult() != nil
-	t.ws.a.pushMenu("Result menu", menus.Result, menus.Env{Editable: editable}, func(it menus.Item) tea.Cmd {
+	list := menus.Result
+	if t.rowsAway() != "" { // only what works on the chart or the message
+		list = slices.DeleteFunc(slices.Clone(list), func(it menus.Item) bool { return onRows[it.Action] })
+	}
+	t.ws.a.pushMenu("Result menu", list, menus.Env{Editable: editable}, func(it menus.Item) tea.Cmd {
 		switch it.Action {
 		case "pin":
 			rv.pinned = !rv.pinned
@@ -81,7 +86,25 @@ func capsMap(c db.Capabilities) map[string]bool {
 
 // cannot answers an action the engine has no way to do; the menus do not offer it, a key still reaches it.
 func (w *Workspace) cannot(what string) tea.Cmd {
-	return w.a.say("manydb cannot %s on %s", what, engineName[w.conn.Driver])
+	return w.a.say("%s", menus.Cannot(w.conn.Driver, what))
+}
+
+// systemTable answers a change of ref when it is the server's own: the menus do not offer one, a key still reaches it.
+func (w *Workspace) systemTable(ref db.ObjRef) (tea.Cmd, bool) {
+	if !db.SystemTables(w.caps.Dialect, ref.Schema) {
+		return nil, false
+	}
+	return w.a.say("%s", db.SystemNote(ref.Schema)), true
+}
+
+// refused answers an action that this connection has no use for, in the words both UIs share (menus.Refused).
+func (w *Workspace) refused(action string) (tea.Cmd, bool) {
+	_, server := w.sess.(db.SQLBackup)
+	why, no := menus.Refused(w.conn, w.caps, server)[action]
+	if !no {
+		return nil, false
+	}
+	return w.a.say("%s", why), true
 }
 
 // menuRows renders the items that hold in env; an item the terminal cannot do stays in the list, dimmed, with
@@ -110,8 +133,11 @@ func (a *App) pushMenu(title string, list []menus.Item, env menus.Env, do func(i
 }
 
 func (s *sidebar) objectEnv(r sbRow) menus.Env {
-	ref := r.obj.ObjRef
-	return menus.Env{Kind: string(ref.Kind), Caps: menus.KindCaps(capsMap(s.w.caps), string(ref.Kind), s.w.caps.NoDropKinds), Marked: s.marks[objKey(ref)],
+	ref, caps := r.obj.ObjRef, capsMap(s.w.caps)
+	if db.SystemTables(s.w.caps.Dialect, ref.Schema) {
+		caps["NoEdit"], caps["NoDesign"], caps["NoDrop"] = true, true, true
+	}
+	return menus.Env{Kind: string(ref.Kind), Caps: menus.KindCaps(caps, string(ref.Kind), s.w.caps.NoDropKinds), Marked: s.marks[objKey(ref)],
 		InGroup: r.group != "" || len(s.groupsOf(objKey(ref))) > 0}
 }
 
@@ -183,7 +209,7 @@ func (s *sidebar) objectAction(act string, r sbRow) tea.Cmd {
 	case "drop_schema":
 		return s.dropSchema()
 	}
-	return w.a.say("%q is not available here", act)
+	return w.nothing(act)
 }
 
 // leaveGroup removes ref from the group it is shown under, or asks which when it is in several.
@@ -217,7 +243,7 @@ func (s *sidebar) pickItemColour(ref db.ObjRef) tea.Cmd {
 	for _, c := range diagramPalette[1:] { // the same palette the diagram's `c` offers; the value stored is its ANSI code
 		items = append(items, pickItem{Label: c.Name, Detail: c.Code, Value: c.Code})
 	}
-	s.w.a.push(&pickerDlg{title: "Colour of " + ref.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	s.w.a.push(&pickerDlg{title: "Colour of " + ref.Name, items: items, sel: itemAt(items, s.w.diagramColors()[key]), onPick: func(it pickItem, _ bool) tea.Cmd {
 		st, conn := s.w.a.d.State, s.w.conn.Name
 		cols := s.w.diagramColors() // migrated to codes
 		if code := it.Value.(string); code == "" {
@@ -330,7 +356,8 @@ func (s *sidebar) historyMenu(h store.HistoryEntry) tea.Cmd {
 				if err := w.a.d.Hist.Clear(conn); err != nil {
 					return w.a.fail(err)
 				}
-				s.hist, s.sel, s.top = nil, 0, 0
+				s.hist, s.past, s.sel, s.top = nil, nil, 0, 0
+				s.histOld = true // one that is being read has the old entries
 				return w.a.did("history cleared")
 			}})
 		}
@@ -469,22 +496,47 @@ func (s *sidebar) dropDatabase(name string) tea.Cmd {
 	if s.w.caps.NoDatabases {
 		return s.w.cannot("drop a " + s.w.caps.DatabaseNoun)
 	}
-	if name == s.w.sess.CurrentDatabase() {
+	open, noun := name == s.w.sess.CurrentDatabase(), s.w.caps.DatabaseNoun
+	title, warn, submit := "Drop "+name+"?", "This deletes the database and everything in it from "+s.w.conn.Name+".", "Enter: drop"
+	run := func(map[string]string) tea.Cmd { return s.databaseAdmin(db.OpDropDatabase, name, nil, "dropped") }
+	switch {
+	case s.w.caps.NoNewDB && !open: // it is emptied, and the server empties only the one that is open
+		return s.w.a.say("only the open %s can be emptied; open %s first", noun, name)
+	case s.w.caps.NoNewDB:
+		title, warn, submit = "Empty "+noun+" "+name+"?", s.w.lostNote(s.w.tableRefs()...)+"This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
+		run = func(map[string]string) tea.Cmd { return s.emptyDatabase(name) }
+	case open:
 		return s.w.a.say("the open database cannot be dropped; open another one first")
 	}
-	f := newForm("Drop "+name+"?", []formField{
-		{Key: "warn", Label: "", Kind: fLabel, Value: "This deletes the database and everything in it from " + s.w.conn.Name + "."},
+	f := newForm(title, []formField{
+		{Key: "warn", Label: "", Kind: fLabel, Value: warn},
 		{Key: "confirm", Label: "Type its name", Kind: fText},
-	}, func(map[string]string) tea.Cmd { return s.databaseAdmin(db.OpDropDatabase, name, nil, "dropped") })
+	}, run)
 	f.validate = func(v map[string]string) error {
 		if v["confirm"] != name {
 			return fmt.Errorf("type “%s” to confirm", name)
 		}
 		return nil
 	}
-	f.submit = "Enter: drop"
+	f.submit = submit
 	s.w.a.push(f)
 	return nil
+}
+
+// emptyDatabase deletes what is in the open database, which stays: the sidebar and the open tables are read again.
+func (s *sidebar) emptyDatabase(name string) tea.Cmd {
+	return s.w.planAdmin(db.OpDropDatabase, db.ObjRef{Name: name}, nil, func(err error) tea.Cmd {
+		if err != nil {
+			return nil
+		}
+		cmds := []tea.Cmd{s.load(), s.w.a.did("%s %s emptied", s.w.caps.DatabaseNoun, name)}
+		for _, t := range s.w.tabs {
+			if t, ok := t.(*tableTab); ok {
+				cmds = append(cmds, s.w.closeTabsFor(t.ref, false))
+			}
+		}
+		return tea.Batch(cmds...)
+	})
 }
 
 // tabMenu is the menu of tab i (right click on the tab bar, or the Open Anything entry "Tab menu").
@@ -567,6 +619,7 @@ type colMenu struct {
 	showAll func() tea.Cmd
 	def     func(name string) string // the column definition; "" = name and type from the grid
 	copy    func(text, what string) tea.Cmd
+	column  func() tea.Cmd // copy the column's values
 }
 
 func (m colMenu) open() tea.Cmd {
@@ -609,7 +662,7 @@ func (m colMenu) run(act, name string) tea.Cmd {
 	case "copy_name":
 		return m.copy(name, "column name")
 	case "copy_column":
-		return m.copy(m.g.CopyColumn(), "column values")
+		return m.column()
 	case "copy_definition":
 		def := ""
 		if m.def != nil {
@@ -663,14 +716,15 @@ func columnInfo(c db.Column) string {
 // tableColumnMenu is column_menu on the data tab: sort / filter / hide act through the tab's own state.
 func (t *tableTab) columnMenu() tea.Cmd {
 	g := t.grid
-	m := colMenu{a: t.ws.a, g: g, copy: t.copy,
+	m := colMenu{a: t.ws.a, g: g, copy: t.copy, column: t.copyColumn,
 		sort: func(name string, dir int) tea.Cmd {
 			return t.guard(func() tea.Cmd {
 				t.sort = nil
 				if dir != 0 {
 					t.sort = []db.Sort{{Column: name, Desc: dir < 0}}
 				}
-				t.offset, t.toTop = 0, true
+				t.toPage(0, nil)
+				t.toTop, t.sortChosen = true, true
 				t.saveState()
 				return t.load()
 			})
@@ -712,7 +766,7 @@ func (t *queryTab) resultColumnMenu(rv *resultView) tea.Cmd {
 	if g == nil {
 		return t.ws.a.say("nothing here: this result has no rows")
 	}
-	m := colMenu{a: t.ws.a, g: g, copy: t.copyOut,
+	m := colMenu{a: t.ws.a, g: g, copy: t.copyOut, column: func() tea.Cmd { return t.copyColumn(rv) },
 		sort:   func(name string, dir int) tea.Cmd { g.SortLocal(name, dir); return nil },
 		filter: func(name string) tea.Cmd { rv.find.Col = name; return t.findPrompt(rv) },
 	}

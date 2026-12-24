@@ -3,8 +3,10 @@
 package ui
 
 import (
+	"math"
 	"strconv"
 	"strings"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -20,6 +22,7 @@ type vimState struct {
 	cmd        string
 	reg        string // last yank / delete
 	regLine    bool
+	joined     bool // the command that began insert mode, or the first change in it, made the undo step the rest belongs to
 }
 
 func (e *Editor) vimBadge() string {
@@ -44,6 +47,12 @@ func (e *Editor) vimClamp() {
 		e.anchor = nil
 	}
 	e.cur.col = min(snap(e.runes(e.cur.row), e.cur.col), pos{row: e.cur.row}.endOf(e).col)
+}
+
+// vimInsert begins insert mode. changed: the command already changed the text, and what is typed now is undone with it.
+func (e *Editor) vimInsert(changed bool) {
+	e.dropSel()
+	e.vim.insert, e.vim.joined, e.lastKind = true, changed, ""
 }
 
 // vimEsc leaves insert mode (the cursor steps back one, like vim).
@@ -103,8 +112,9 @@ func (e *Editor) takeEx() (cmd, note string) {
 	return
 }
 
-// vimMotion resolves a motion key n times from the cursor. kind: 'x' exclusive, 'i' inclusive, 'l' line-wise.
-func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, ok bool) {
+// vimMotion resolves a motion key n times from the cursor, for the operator op ("" = only the cursor moves).
+// kind: 'x' exclusive, 'i' inclusive, 'l' line-wise.
+func (e *Editor) vimMotion(op, ch string, n int, counted bool) (to pos, kind byte, ok bool) {
 	row, col := e.cur.row, e.cur.col
 	r := e.runes(row)
 	last := prevChar(r, len(r), 1)
@@ -112,11 +122,18 @@ func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, o
 	case "h":
 		return pos{row, prevChar(r, col, n)}, 'x', true
 	case "l":
+		if op != "" { // the last character is part of dl
+			return pos{row, nextChar(r, col, n)}, 'x', true
+		}
 		return pos{row, min(last, nextChar(r, col, n))}, 'x', true
-	case "j":
+	case "j", "k":
+		if op != "" && (ch == "j" && row == len(e.lines)-1 || ch == "k" && row == 0) { // nowhere to go: dj does nothing
+			return pos{}, 0, false
+		}
+		if ch == "k" {
+			return pos{max(0, row-n), col}, 'l', true
+		}
 		return pos{min(len(e.lines)-1, row+n), col}, 'l', true
-	case "k":
-		return pos{max(0, row-n), col}, 'l', true
 	case "0":
 		return pos{row, 0}, 'x', true
 	case "^":
@@ -126,6 +143,9 @@ func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, o
 		}
 		return pos{row, c}, 'x', true
 	case "$":
+		if n > 1 && row == len(e.lines)-1 {
+			return pos{}, 0, false
+		}
 		return pos{min(len(e.lines)-1, row+n-1), 0}.endOf(e), 'i', true
 	case "G":
 		t := len(e.lines) - 1
@@ -140,15 +160,18 @@ func (e *Editor) vimMotion(ch string, n int, counted bool) (to pos, kind byte, o
 		}
 		return pos{t, 0}, 'l', true
 	case "w", "b", "e":
-		p := e.cur
-		for i := 0; i < n; i++ {
-			p = e.vimWord(ch, p)
+		k, stay := byte('x'), false
+		if op == "c" && ch == "w" && col < len(r) && r[col] != ' ' && r[col] != '\t' { // cw on a word is ce
+			ch, stay = "e", true
 		}
-		k := byte('x')
 		if ch == "e" {
 			k = 'i'
 		}
-		return p, k, true
+		p, ok := e.vimWord(ch, e.cur, n, op != "", stay)
+		if op == "" {
+			p.col, ok = min(p.col, p.endOf(e).col), true
+		}
+		return p, k, ok
 	}
 	return pos{}, 0, false
 }
@@ -158,47 +181,120 @@ func (p pos) endOf(e *Editor) pos {
 	return pos{p.row, prevChar(e.runes(p.row), runeLen(e.lines[p.row]), 1)}
 }
 
-// vimWord moves one word: w to the next word start, b to the previous, e to the end of this/next word.
-func (e *Editor) vimWord(ch string, p pos) pos {
-	r := e.runes(p.row)
-	last := max(0, len(r)-1)
-	switch ch {
-	case "w":
-		c := p.col
-		for c < len(r) && isIdentRune(r[c]) {
-			c++
-		}
-		for c < len(r) && !isIdentRune(r[c]) {
-			c++
-		}
-		if c >= len(r) && p.row < len(e.lines)-1 {
-			return pos{p.row + 1, 0}
-		}
-		return pos{p.row, min(c, last)}
-	case "b":
-		c := p.col
-		for c > 0 && !isIdentRune(r[c-1]) {
-			c--
-		}
-		if c == 0 && p.col == 0 && p.row > 0 {
-			return pos{p.row - 1, max(0, runeLen(e.lines[p.row-1])-1)}
-		}
-		return pos{p.row, wordStart(r, c)}
+// vimWalk steps through the text a character at a time, as Vim's own word motions do: the end of a line is a place of
+// its own.
+type vimWalk struct {
+	pos
+	e *Editor
+	r []rune // the line of pos
+}
+
+// class is what Vim takes for one word: letters, digits and _ (2) or a run of other characters (1); 0 is a blank or a
+// line end.
+func (w *vimWalk) class() int {
+	if w.col >= len(w.r) || w.r[w.col] == ' ' || w.r[w.col] == '\t' {
+		return 0
 	}
-	c := p.col + 1 // e
-	for c < len(r) && !isIdentRune(r[c]) {
-		c++
+	if c := w.r[w.col]; c == '_' || unicode.IsLetter(c) || unicode.IsDigit(c) {
+		return 2
 	}
-	for c+1 < len(r) && isIdentRune(r[c+1]) {
-		c++
+	return 1
+}
+
+func (w *vimWalk) emptyLine() bool { return len(w.r) == 0 }
+
+// next goes one character on. line says that it went to the next line, ok that there was somewhere to go.
+func (w *vimWalk) next() (line, ok bool) {
+	if w.col < len(w.r) {
+		w.col = nextChar(w.r, w.col, 1)
+		return false, true
 	}
-	if c >= len(r) {
-		if p.row < len(e.lines)-1 {
-			return pos{p.row + 1, 0}
+	if w.row == len(w.e.lines)-1 {
+		return false, false
+	}
+	w.pos, w.r = pos{w.row + 1, 0}, w.e.runes(w.row+1)
+	return true, true
+}
+
+func (w *vimWalk) prev() bool {
+	switch {
+	case w.col > 0:
+		w.col = prevChar(w.r, w.col, 1)
+	case w.row > 0:
+		w.r = w.e.runes(w.row - 1)
+		w.pos = pos{w.row - 1, len(w.r)}
+	default:
+		return false
+	}
+	return true
+}
+
+// vimWord moves n words from p: w to the start of the next word, b back to the start of one, e to the end of one.
+// With op, w stops behind the last word of a line instead of going to the next line. stay (cw) lets e stop at once
+// when p is on the last character of a word. The result can be the end of a line, behind its last character. ok is
+// false when there are no n words before p: db then does nothing.
+func (e *Editor) vimWord(ch string, p pos, n int, op, stay bool) (to pos, ok bool) {
+	w := &vimWalk{pos: p, e: e, r: e.runes(p.row)}
+	for ; n > 0; n-- {
+		c := w.class()
+		switch ch {
+		case "w":
+			last := op && n == 1
+			line, ok := w.next()
+			if !ok || line && last {
+				return w.pos, true
+			}
+			for c != 0 && w.class() == c {
+				w.next()
+			}
+			for w.class() == 0 && !w.emptyLine() {
+				if last && w.col >= len(w.r) {
+					return w.pos, true
+				}
+				if _, ok := w.next(); !ok {
+					return w.pos, true
+				}
+			}
+		case "b":
+			if !w.prev() {
+				return w.pos, false
+			}
+			for w.class() == 0 && !w.emptyLine() {
+				if !w.prev() {
+					return w.pos, true
+				}
+			}
+			for c := w.class(); c != 0 && w.col > 0; {
+				back := prevChar(w.r, w.col, 1)
+				if (&vimWalk{pos: pos{w.row, back}, r: w.r}).class() != c {
+					break
+				}
+				w.col = back
+			}
+			if w.pos == (pos{}) && !w.emptyLine() { // the first word: more of them are not asked for
+				return w.pos, true
+			}
+		case "e":
+			if _, ok := w.next(); !ok {
+				return w.pos, true
+			}
+			if stay && c != 0 && w.class() != c {
+				w.prev()
+				break
+			}
+			for w.class() == 0 {
+				if _, ok := w.next(); !ok {
+					return w.pos, true
+				}
+			}
+			for c := w.class(); w.class() == c; {
+				w.next()
+			}
+			w.prev()
 		}
-		return pos{p.row, last}
+		stay = false
 	}
-	return pos{p.row, c}
+	return w.pos, true
 }
 
 // vimOp applies an operator to [a, b) (or to whole rows a.row..b.row when linewise).
@@ -248,7 +344,7 @@ func (e *Editor) vimOp(op string, a, b pos, linewise bool) {
 	}
 	e.markChanged()
 	if op == "c" {
-		v.insert = true
+		e.vimInsert(true)
 	}
 }
 
@@ -273,6 +369,15 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		if m.Keystroke() == "esc" {
 			e.vimEsc()
 			return true
+		}
+		switch strings.TrimPrefix(m.Keystroke(), "shift+") {
+		case "up", "down":
+			if e.ac.open { // they move in the list
+				break
+			}
+			fallthrough
+		case "left", "right", "home", "end", "pgup", "pgdown": // as in Vim: what is typed from here on is an undo step of its own
+			v.joined, e.lastKind = false, ""
 		}
 		return false
 	}
@@ -315,7 +420,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 	if v.pend == "g" {
 		v.pend, v.count = "", 0
 		if ch == "g" {
-			if to, _, ok := e.vimMotion("gg", n, counted); ok {
+			if to, _, ok := e.vimMotion("", "gg", n, counted); ok {
 				e.vmove(to.row, e.cur.col)
 			}
 		}
@@ -330,7 +435,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 			e.vimFinish()
 			return true
 		}
-		to, kind, ok := e.vimMotion(ch, n, counted)
+		to, kind, ok := e.vimMotion(op, ch, n, counted)
 		if !ok {
 			return true
 		}
@@ -342,13 +447,17 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		case 'l':
 			e.vimOp(op, a, b, true)
 		default:
+			lines := false
 			if kind == 'i' {
 				b.col = nextChar(e.runes(b.row), b.col, 1)
+			} else if b.col == 0 && b.row > a.row { // up to the start of a line is up to the end of the line before it,
+				b = pos{b.row - 1, runeLen(e.lines[b.row-1])}
+				lines = a.col <= runeLen(e.indentOf(a.row)) // and whole lines when nothing stands before the start (:help exclusive-linewise)
 			}
-			if ch == "w" && b.row > a.row { // dw on the last word of a line stops at the line end
-				b = pos{a.row, runeLen(e.lines[a.row])}
+			if op == "d" && b.row > a.row && a.col <= runeLen(e.indentOf(a.row)) && strings.TrimSpace(string(e.runes(b.row)[b.col:])) == "" {
+				lines = true // only blanks are left of the lines (:help d-special)
 			}
-			e.vimOp(op, a, b, false)
+			e.vimOp(op, a, b, lines)
 		}
 		e.vimFinish()
 		return true
@@ -357,14 +466,21 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 	row, col := e.cur.row, e.cur.col
 	r := e.runes(row)
 	// motions (extend the selection in visual mode)
-	if to, kind, ok := e.vimMotion(ch, n, counted); ok {
-		e.vmove(to.row, to.col)
-		if kind == 'l' && ch != "G" && ch != "gg" || ch == "$" {
+	if to, _, ok := e.vimMotion("", ch, n, counted); ok {
+		switch ch {
+		case "j", "k":
+			e.moveRow(to.row, false)
+			if v.vmode != 0 {
+				e.anchor = &v.va
+			}
 			e.vimClamp()
-		}
-		if ch == "j" || ch == "k" {
-			e.cur.col = col
+			e.setGoal(e.goal.x)
+		case "$": // j and k go on along the line ends
+			e.vmove(to.row, to.col)
 			e.vimClamp()
+			e.setGoal(math.MaxInt)
+		default:
+			e.vmove(to.row, to.col)
 		}
 		return true
 	}
@@ -433,15 +549,15 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		}
 		e.vimClamp()
 	case "i":
-		v.insert = true
+		e.vimInsert(false)
 	case "I":
-		v.insert = true
+		e.vimInsert(false)
 		e.move(row, 0, false)
 	case "a":
-		v.insert = true
+		e.vimInsert(false)
 		e.move(row, nextChar(r, col, 1), false)
 	case "A":
-		v.insert = true
+		e.vimInsert(false)
 		e.move(row, len(r), false)
 	case "o", "O":
 		e.push("enter")
@@ -453,7 +569,7 @@ func (e *Editor) vimKey(m tea.KeyPressMsg) bool {
 		e.lines = append(e.lines[:at], append([]string{ind}, e.lines[at:]...)...)
 		e.cur = pos{at, runeLen(ind)}
 		e.markChanged()
-		v.insert = true
+		e.vimInsert(true)
 		e.scroll()
 	case ":":
 		v.cmdOn, v.cmd = true, ""
@@ -529,15 +645,18 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 		}
 		switch {
 		case t.file != "": // a tab opened from a .sql file writes back to it
-			return t.writeBack(saved(t.file, t.fileDirty))
+			return t.writeBack(cmd == "w!", saved(t.file, t.fileDirty))
 		case t.savedAs != "":
 			text := t.ed.Text()
-			return t.updateSaved(text, saved(t.savedAs, func() bool { return t.ed.Text() != text }))
+			return t.updateSaved(text, cmd == "w!", saved(t.savedAs, func() bool { return t.ed.Text() != text }))
 		}
 		// shortcut: :wq on a never-saved buffer only opens Save As; the tab stays open, run :q after saving
 		return t.saveAs()
 	}
 	if cmd == "q" || cmd == "q!" {
+		if t.ws.sends(t) {
+			return t.ws.a.say("%s", t.ws.sending())
+		}
 		closeIt := func() tea.Cmd {
 			if i := indexOf(t.ws.tabs, tabber(t)); i >= 0 {
 				t.ws.closeTab(i)
@@ -558,16 +677,15 @@ func (t *queryTab) vimEx(cmd, note string) tea.Cmd {
 
 // SelectAll selects the whole buffer.
 func (e *Editor) SelectAll() {
-	e.blk = nil
 	last := len(e.lines) - 1
-	e.anchor, e.cur = &pos{}, pos{last, runeLen(e.lines[last])}
+	e.selectRange(pos{}, pos{last, runeLen(e.lines[last])})
 	e.scroll()
 }
 
 // ClickAt puts the cursor under the screen cell (x, y) relative to the editor's top-left corner.
 func (e *Editor) ClickAt(x, y int) {
-	e.anchor, e.blk = nil, nil
-	hid, _ := e.foldInfo()
+	e.dropSel()
+	hid, folded := e.foldInfo()
 	row, seen := e.top, 0
 	for ; row < len(e.lines); row++ {
 		if hid[row] {
@@ -575,7 +693,7 @@ func (e *Editor) ClickAt(x, y int) {
 		}
 		h := 1
 		if e.Opts.Wrap {
-			h = e.chunks(row)
+			h = len(e.wrapped(row, folded))
 		}
 		if y < seen+h {
 			break
@@ -586,14 +704,14 @@ func (e *Editor) ClickAt(x, y int) {
 	r := e.text(row)
 	from, end := snap(r, e.left), len(r)
 	if e.Opts.Wrap {
-		rs := rows(r, e.textW())
+		rs := e.wrapped(row, folded)
 		s := rs[clamp(y-seen, 0, len(rs)-1)]
-		from, end = s[0], s[1]
+		from, end = min(s[0], len(r)), min(s[1], len(r)) // without the note about folded lines
 	}
 	e.cur = pos{row, from + charAt(r[from:end], max(0, x-e.gutterW()))}
 	if e.vim.on && !e.vim.insert {
 		e.vimClamp()
 	}
-	e.lastKind = ""
+	e.lastKind, e.vim.joined, e.goal.on = "", false, false
 	e.scroll()
 }

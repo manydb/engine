@@ -12,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"manydb/internal/share"
 )
 
@@ -118,13 +120,26 @@ func SortQueries(qs []Query, by string) {
 	})
 }
 
+// SQLText is the text of the .sql file at path, whose bytes are b, without a byte order mark. A file that is not UTF-8 is an error: every other
+// letter in it would be replaced, on the screen, in what is run and in what is saved.
+func SQLText(path string, b []byte) (string, error) {
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("%s is not UTF-8 text: convert it to UTF-8 to open it", filepath.Base(path))
+	}
+	return strings.TrimPrefix(string(b), db.BOM), nil
+}
+
 // ImportSQLFile reads a .sql file as a query: its `-- name:` header, else the file name. Save it to keep it.
 func ImportSQLFile(path string) (Query, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return Query{}, err
 	}
-	q := parse(filepath.Base(path), string(b))
+	text, err := SQLText(path, b)
+	if err != nil {
+		return Query{}, err
+	}
+	q := parse(filepath.Base(path), text)
 	q.Path = "" // not in a store yet
 	return q, nil
 }
@@ -143,7 +158,7 @@ func parse(path, raw string) Query {
 		q.Folder = ""
 	}
 	q.Name = strings.TrimSuffix(filepath.Base(path), ".sql")
-	rest := raw
+	rest := strings.TrimPrefix(raw, db.BOM)
 	for {
 		line, after, found := strings.Cut(rest, "\n")
 		l := strings.TrimSpace(line)
@@ -306,8 +321,16 @@ func (s *Queries) Read(path string) (Query, error) {
 	return q, nil
 }
 
-// Update rewrites the SQL of an existing query in place, keeping name and keywords (editor auto-save).
-func (s *Queries) Update(path, sql string) error {
+// ErrChanged is what UpdateFrom returns when the query's file no longer holds the text the caller goes on from.
+var ErrChanged = errors.New("it was changed somewhere else since it was opened")
+
+// Update rewrites the SQL of an existing query in place, keeping name and keywords.
+func (s *Queries) Update(path, sql string) error { return s.update(path, sql, nil) }
+
+// UpdateFrom is Update for a caller that read or wrote was last (editor auto-save): another text in the file is not replaced.
+func (s *Queries) UpdateFrom(path, was, sql string) error { return s.update(path, sql, &was) }
+
+func (s *Queries) update(path, sql string, was *string) error {
 	p, err := s.abs(path)
 	if err != nil {
 		if s.sharedAbs(filepath.FromSlash(path)) {
@@ -324,6 +347,14 @@ func (s *Queries) Update(path, sql string) error {
 	if err != nil {
 		return err
 	}
+	if was != nil {
+		read := func(sql string) string { // as it is read back: a "-- name:" on top becomes part of the header
+			return strings.ReplaceAll(parse(path, header(q.Name, q.Keywords)+sql).SQL, "\r\n", "\n") // an editor has only \n
+		}
+		if now := strings.ReplaceAll(q.SQL, "\r\n", "\n"); now != read(*was) && now != read(sql) {
+			return ErrChanged
+		}
+	}
 	defer s.forget(p)
 	return config.WriteFileAtomic(p, []byte(header(q.Name, q.Keywords)+sql))
 }
@@ -335,6 +366,70 @@ func (s *Queries) Delete(path string) error {
 	}
 	defer s.forget("")
 	return os.RemoveAll(p) // also removes a folder
+}
+
+// Rename gives the query at p another name, in folder; its keywords and SQL stay. ErrExists when another query has the
+// file of that name.
+func (s *Queries) Rename(p, folder, name string) (Query, error) {
+	q, err := s.Read(p)
+	if err != nil {
+		return Query{}, err
+	}
+	if q.Shared {
+		return Query{}, errors.New("shared queries are read-only")
+	}
+	folder, name, err = splitName(folder, name, nil)
+	if err != nil {
+		return Query{}, err
+	}
+	from, err := s.abs(p)
+	if err != nil {
+		return Query{}, err
+	}
+	rel := filepath.Join(filepath.FromSlash(folder), fileName(name))
+	to, err := s.abs(rel)
+	if err != nil {
+		return Query{}, err
+	}
+	if sameFile(from, to) { // its own file: "top: customers" to "top customers", or another case on a disk that ignores it
+		unlock, err := config.LockFile(from)
+		if err != nil {
+			return Query{}, err
+		}
+		defer unlock()
+		if q, err = s.Read(p); err != nil { // the other UI may have saved it meanwhile
+			return Query{}, err
+		}
+		defer s.forget("")
+		text := header(name, q.Keywords) + q.SQL
+		if err := config.WriteFileAtomic(from, []byte(text)); err != nil {
+			return Query{}, err
+		}
+		if err := os.Rename(from, to); err != nil {
+			return Query{}, err
+		}
+		return parse(rel, text), nil
+	}
+	nq, err := s.SaveIfAbsent(folder, name, q.Keywords, q.SQL) // shortcut: not atomic, a crash before the delete leaves both files
+	if err != nil {
+		return Query{}, err
+	}
+	if err := s.Delete(p); err != nil { // the old file stays: take the new one back, so a retry does not hit ErrExists
+		s.Delete(nq.Path)
+		return Query{}, err
+	}
+	return nq, nil
+}
+
+// sameFile reports whether a and b are one file under one name but for its case. Two names of one file through a link
+// are not: renaming the one onto the other would lose it.
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sa, errA := os.Lstat(a)
+	sb, errB := os.Lstat(b)
+	return errA == nil && errB == nil && strings.EqualFold(a, b) && os.SameFile(sa, sb)
 }
 
 // Move puts a query into folder. A query of the same file name there is not replaced: the error is ErrExists.

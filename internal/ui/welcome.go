@@ -16,6 +16,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/keymap"
+	"manydb/internal/menus"
 	"manydb/internal/safemode"
 )
 
@@ -23,21 +24,16 @@ import (
 type welcome struct {
 	a         *App
 	sel, top  int
+	on        string // the connection sel was put on: it keeps the cursor when the list changes (see follow)
 	search    lineEdit
 	searching bool
 	engine    int // 0 = all engines, otherwise 1+index into config.Drivers; filters the list and pre-fills n
 	tileTop   int // first visible tile in the engine strip
+	spots     welcomeSpots
 }
 
 // engineName is the display name on an engine tile; engineArt its four-line, eight-cell logo.
-var engineName = map[string]string{
-	config.Postgres: "Postgres", config.MySQL: "MySQL", config.MariaDB: "MariaDB", config.ClickHouse: "ClickHouse", config.Cassandra: "Cassandra",
-	config.DynamoDB: "DynamoDB", config.Redis: "Redis", config.Mongo: "MongoDB",
-	config.Redshift: "Redshift", config.Greenplum: "Greenplum", config.Vertica: "Vertica", config.SingleStore: "SingleStore",
-	config.Cockroach: "CockroachDB",
-	config.SQLite:    "SQLite", config.DuckDB: "DuckDB", config.MSSQL: "SQL Server", config.Oracle: "Oracle", config.Snowflake: "Snowflake", config.BigQuery: "BigQuery",
-	config.LibSQL: "libSQL", config.Turso: "Turso", config.D1: "Cloudflare D1", config.Athena: "Athena", config.Elastic: "Elasticsearch", config.InfluxDB: "InfluxDB",
-}
+var engineName = menus.EngineName
 
 var engineArt = map[string][]string{
 	"": { // all engines: a database cylinder
@@ -252,8 +248,28 @@ func (w *welcome) rows() []connRow {
 	return out
 }
 
-func (w *welcome) current() (connRow, bool) {
+// follow keeps the cursor on its connection after a change of the list (a save, a rename, another order, another window's
+// changes): a row number would leave it on whatever is there now. When it is gone the cursor goes to the one
+// that took its place.
+func (w *welcome) follow() []connRow {
 	rows := w.rows()
+	if w.sel >= 0 && w.sel < len(rows) && rows[w.sel].header == "" && rows[w.sel].conn.Name == w.on {
+		return rows
+	}
+	if i := slices.IndexFunc(rows, func(r connRow) bool { return r.header == "" && r.conn.Name == w.on }); i >= 0 {
+		w.sel = i
+		return rows
+	}
+	w.sel = clamp(w.sel, 0, max(0, len(rows)-1))
+	w.move(0)
+	return rows
+}
+
+// put moves the cursor to row i, a connection.
+func (w *welcome) put(rows []connRow, i int) { w.sel, w.on = i, rows[i].conn.Name }
+
+func (w *welcome) current() (connRow, bool) {
+	rows := w.follow()
 	for i := w.sel; i >= 0 && i < len(rows); {
 		if rows[i].header == "" {
 			return rows[i], true
@@ -263,32 +279,30 @@ func (w *welcome) current() (connRow, bool) {
 	return connRow{}, false
 }
 
-// selectConn puts the cursor on the row of a.d.Conns[idx] (or the nearest connection when it is hidden).
-func (w *welcome) selectConn(idx int) {
-	for i, r := range w.rows() {
-		if r.header == "" && r.idx == idx {
-			w.sel = i
-			return
-		}
+// selectConn puts the cursor on the connection of that name; it stays where it was when the filter hides that one.
+func (w *welcome) selectConn(name string) {
+	rows := w.follow()
+	if i := slices.IndexFunc(rows, func(r connRow) bool { return r.header == "" && r.conn.Name == name }); i >= 0 {
+		w.put(rows, i)
 	}
-	w.move(0)
 }
 
 // move steps over group headers; d==0 snaps onto the nearest connection at or after sel.
 func (w *welcome) move(d int) {
-	rows := w.rows()
 	if d == 0 {
+		rows := w.rows()
 		for i := max(0, w.sel); i < len(rows); i++ {
 			if rows[i].header == "" {
-				w.sel = i
+				w.put(rows, i)
 				return
 			}
 		}
 		return
 	}
+	rows := w.follow()
 	for i := w.sel + d; i >= 0 && i < len(rows); i += d {
 		if rows[i].header == "" {
-			w.sel = i
+			w.put(rows, i)
 			return
 		}
 	}
@@ -303,7 +317,7 @@ func (w *welcome) input(msg tea.Msg) tea.Cmd {
 				w.searching = false
 				w.search.Set("")
 				if ok {
-					w.selectConn(cur.idx)
+					w.selectConn(cur.conn.Name)
 				}
 				return nil
 			case "enter":
@@ -453,7 +467,8 @@ func (w *welcome) duplicate() tea.Cmd {
 		w.a.d.Conns = old
 		return w.a.fail(err)
 	}
-	return w.a.did("duplicated %s", r.conn.Name)
+	w.selectConn(c.Name)
+	return tea.Batch(w.a.did("duplicated %s as %s", r.conn.Name, c.Name), w.a.listChanged(old, append(slices.Clone(old), c)))
 }
 
 func (w *welcome) remove() tea.Cmd {
@@ -464,18 +479,28 @@ func (w *welcome) remove() tea.Cmd {
 	if cmd, ro := w.readOnlySource(r.conn); ro {
 		return cmd
 	}
-	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: []string{"This removes it from connections.toml. The database itself is untouched."}, yes: "Delete", danger: true,
+	lines := []string{"This removes it from connections.toml. The database itself is untouched."}
+	for _, ws := range w.a.wss {
+		if ws.conn.Name == r.conn.Name {
+			lines = append(append(lines, "Its open workspace is closed, with the SQL in its tabs."), ws.losses()...)
+		}
+	}
+	w.a.push(&confirmDlg{title: "Delete connection " + r.conn.Name + "?", lines: lines, yes: "Delete", danger: true,
 		onYes: func() tea.Cmd {
 			old, i := w.a.d.Conns, w.find(r.conn.Name, r.idx)
 			if i < 0 {
 				return w.a.fail(errGone(r.conn.Name))
 			}
+			for _, ws := range w.a.wss { // as for a group
+				if ws.conn.Name == r.conn.Name && (ws.applying || ws.jobCancel != nil || ws.unsent() != "") {
+					return w.a.fail(fmt.Errorf("%s is still sending a change or running a background job: wait for it to finish", r.conn.Name))
+				}
+			}
 			return w.a.storeConns(append(old[:i:i], old[i+1:]...), nil, func(err error) tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
-				w.sel = 0
-				w.move(0)
+				w.a.closeLeft([]string{r.conn.Name})
 				return w.a.did("deleted %s", r.conn.Name)
 			})
 		}})
@@ -496,16 +521,17 @@ func errGone(name string) error {
 }
 
 func (w *welcome) importURL() tea.Cmd {
-	w.a.push(newForm("Import connection from URL", []formField{
-		{Key: "url", Label: "URL", Kind: fText},
+	var c config.Connection
+	f := newForm("Import connection from URL", []formField{
+		{Key: "url", Label: "URL or file", Kind: fText},
 		{Key: "hint", Label: "", Kind: fLabel, Value: "postgresql:// mysql:// clickhouse:// redis:// mongodb://  (?name=..&env=..)"},
-	}, func(v map[string]string) tea.Cmd {
-		c, err := config.ParseURL(strings.TrimSpace(v["url"]))
-		if err != nil {
-			return w.a.fail(err)
-		}
-		return w.form(c, -1)
-	}))
+		{Key: "file_hint", Label: "", Kind: fLabel, Value: "or the path of a SQLite or DuckDB file"},
+	}, func(map[string]string) tea.Cmd { return w.form(c, -1) })
+	f.verify = func(v map[string]string) (func() error, func()) { // the form stays open with what cannot be read, and the file may be on a slow disk
+		var got config.Connection
+		return func() (err error) { got, err = config.ParseTarget(strings.TrimSpace(v["url"])); return err }, func() { c = got }
+	}
+	w.a.push(f)
 	return nil
 }
 
@@ -527,6 +553,17 @@ var engineNote = map[string]string{
 	config.Athena:   "user/password: AWS access key (temporary keys: secret:session-token); options: region=… ;; workgroup=… ;; output_location=s3://…",
 	config.Elastic:  "password without a user: an API key",
 	config.InfluxDB: "password without a user: a token; options: version=3 for InfluxDB 3",
+}
+
+// databaseField is the label and the hint of the form's database field, as in the web's form.
+func databaseField(driver string) (label, hint string) {
+	switch driver {
+	case config.SQLite:
+		return "File path", "~/data/app.db"
+	case config.DuckDB:
+		return "File path", "~/data/analytics.duckdb"
+	}
+	return "Database", "empty: the server default"
 }
 
 var sslModes = append([]string{""}, config.SSLModes...)
@@ -570,6 +607,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		}
 		return w.find(was, idx)
 	}
+	dbLabel, dbHint := databaseField(c.Driver)
 	title := "New connection"
 	if idx >= 0 {
 		title = "Edit connection"
@@ -584,7 +622,7 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 		{Key: "password", Label: "Password", Kind: fSecret, Value: c.Password, Hint: pwHint, Show: server},
 		{Key: "keychain", Label: "Keychain", Kind: fBool, Value: strconv.FormatBool(c.Keychain != ""), Show: server},
 		{Key: "password_cmd", Label: "Password cmd", Kind: fText, Value: c.PasswordCmd, Hint: "optional: a command that prints the password", Show: server},
-		{Key: "database", Label: "Database", Kind: fText, Value: c.Database, Hint: "empty: the server default", Show: func(v map[string]string) bool { return !noDatabaseField[v["driver"]] }},
+		{Key: "database", Label: dbLabel, Kind: fText, Value: c.Database, Hint: dbHint, Show: func(v map[string]string) bool { return !noDatabaseField[v["driver"]] }},
 		{Key: "engine_note", Label: "", Kind: fLabel, Value: engineNote[c.Driver], Show: func(v map[string]string) bool { return engineNote[v["driver"]] != "" }},
 		{Kind: fHeading, Value: "Workspace"},
 		{Key: "tag", Label: "Tag", Kind: fChoice, Value: c.Tag, Options: tags},
@@ -645,6 +683,9 @@ func (w *welcome) form(c config.Connection, idx int) tea.Cmd {
 				if old == "" || v["driver"] != c.Driver && (old == strconv.Itoa(config.DefaultPort(c.Driver)) || isDefaultPort(old)) { // only when the driver really changed
 					fl.edit.Set(portText(config.DefaultPort(v["driver"])))
 				}
+			}
+			if fl.Key == "database" {
+				fl.Label, fl.Hint = databaseField(v["driver"])
 			}
 			if fl.Key == "engine_note" {
 				fl.Value = engineNote[v["driver"]]
@@ -821,14 +862,23 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	var first func() error
 	if idx >= 0 {
 		old := next[idx]
-		first = func() error { return config.LeavesKeychain(old, c) }
+		first = func() error {
+			if config.Gone(w.a.d.ConnPath, old.Name) { // the form would make it again, with its password
+				return errGone(old.Name)
+			}
+			return config.LeavesKeychain(old, c)
+		}
 		next[idx] = c
 	} else {
 		next = append(next, c)
 	}
+	on := w.on
 	return w.a.storeConns(next, first, func(err error) tea.Cmd {
 		if err != nil {
 			return w.a.fail(err)
+		}
+		if w.on == on { // else the user moved on while it was saved
+			w.selectConn(c.Name)
 		}
 		return w.a.did("saved %s", c.Name)
 	})
@@ -836,7 +886,7 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 
 func (w *welcome) view(th Theme, W, H int) string {
 	n := len(w.a.d.Conns)
-	rows := w.rows()
+	rows := w.follow()
 	byDriver := map[string]int{}
 	for _, c := range w.a.d.Conns {
 		byDriver[c.Driver]++
@@ -848,7 +898,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 		th.Dim.Render(fmt.Sprintf("%d engines · %d saved", len(config.Drivers), n)),
 		"",
 		th.Hint.Render("browse and edit tables, run queries, review the SQL before it is sent."),
-		th.Hint.Render("every action is ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)) + th.Hint.Render(" then a key; ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)+" ?") + th.Hint.Render(" lists them."),
+		th.Hint.Render("every action is ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)) + th.Hint.Render(" then a key; ") + th.chip(orDefault(boundKey(w.a.d.Keys, keymap.Global, "help"), "help")) + th.Hint.Render(" lists them."),
 	}
 	if H >= 26 {
 		for i, l := range Logo {
@@ -866,9 +916,9 @@ func (w *welcome) view(th Theme, W, H int) string {
 		head = append(head, "  "+th.LogoStyle(0, 1).Render("manydb")+"  "+tag[0])
 	}
 	head = append(head, "")
+	w.spots = welcomeSpots{}
 	// ---- engine strip: one logo tile per driver; the cursor filters the list and pre-fills n
 	if H-len(head) >= 17 { // strip (9 rows) + frame borders + the 6-row body floor; a short terminal drops it so the list stays visible
-		const tileW = 13
 		tiles := append([]string{""}, config.Drivers...)
 		fitTiles := max(1, (W-6)/(tileW+1))
 		w.tileTop = clamp(w.tileTop, max(0, w.engine-fitTiles+1), min(w.engine, max(0, len(tiles)-fitTiles)))
@@ -905,6 +955,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			more += th.Dim.Render(fmt.Sprintf("  › %d more", len(tiles)-w.tileTop-fitTiles))
 		}
 		head = append(head, " "+th.Section.Render("Engines")+"  "+th.chips("←/→", "pick")+th.Hint.Render("  filters the list; ")+th.chip("n")+th.Hint.Render(" creates one")+more)
+		w.spots.tileY, w.spots.tileN = len(head), min(len(tiles)-w.tileTop, fitTiles)
 		head = append(head, tile...)
 		head = append(head, "")
 	}
@@ -935,7 +986,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  "+th.Bold.Render("No "+what+" yet."),
 			"",
 			"  "+th.chips("n", "create one"),
-			"  "+th.chips("i", "import a URL such as postgresql://user:pw@host/db"),
+			"  "+th.chips("i", "import a URL such as postgresql://user:pw@host/db, or a SQLite file"),
 			"",
 			"  "+th.Dim.Render("or start with one:  manydb postgresql://user:pw@host:5432/db"))
 	} else {
@@ -949,8 +1000,10 @@ func (w *welcome) view(th Theme, W, H int) string {
 	if w.sel >= w.top+listH {
 		w.top = w.sel - listH + 1
 	}
+	w.spots.listY, w.spots.listW = len(head)+1+len(list), listW
 	for i := w.top; i < min(len(rows), w.top+listH); i++ {
 		r := rows[i]
+		w.spots.names = append(w.spots.names, r.conn.Name)
 		if r.header != "" {
 			list = append(list, " "+th.Section.Render("▾ "+r.header))
 			continue
@@ -1005,6 +1058,9 @@ func (w *welcome) view(th Theme, W, H int) string {
 	if n == 0 {
 		keys = th.chips("↵", "new", "i", "import a URL")
 	}
+	if w.searching {
+		keys = th.chips(searchKeys...)
+	}
 	listFrame := frame(th, title, keys, strings.Join(list, "\n"), listW, bodyH, true)
 	body := listFrame
 	if sideW > 0 {
@@ -1024,8 +1080,8 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  " + th.chips(k(keymap.Grid, "filters"), "filter rows", k(g, "safe_mode"), "safe mode"),
 			"",
 			" " + th.Section.Render("Files"),
-			"  " + th.Dim.Render("~/.config/manydb/connections.toml"),
-			"  " + th.Dim.Render("~/.config/manydb/config.toml   keys and prefix"),
+			"  " + th.Dim.Render(shownPath(w.a.d.ConnPath, sideW-6)),
+			"  " + th.Dim.Render(shownPath(w.a.cfgPath(), sideW-24)+"   keys and prefix"),
 			"  " + th.Dim.Render("manydb -keys prints your bindings"),
 		}
 		side := frame(th, "Quick start", "", strings.Join(qs, "\n"), sideW, bodyH, false)
@@ -1064,10 +1120,14 @@ func ago(t time.Time) string {
 func (w *welcome) pickPasswordCmd(f *formDlg, name string) tea.Cmd {
 	name = orDefault(strings.TrimSpace(name), "connection")
 	var items []pickItem
-	for _, p := range config.PasswordCmdPresets() {
+	sel, was := 0, f.values()["password_cmd"]
+	for i, p := range config.PasswordCmdPresets() {
+		if strings.ReplaceAll(p.Command, "<name>", name) == was {
+			sel = i
+		}
 		items = append(items, pickItem{Label: p.Name, Detail: p.Note, Value: p})
 	}
-	w.a.push(&pickerDlg{title: "Password command", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Password command", items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 		p := it.Value.(config.Preset)
 		for _, fl := range f.fields {
 			if fl.Key == "password_cmd" {

@@ -1,16 +1,21 @@
 package backup
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"manydb/internal/config"
 )
@@ -40,10 +45,12 @@ func TestPlan(t *testing.T) {
 		{"pg plain", Options{Conn: conn("postgres"), File: "f.sql", SchemaOnly: true}, false, "-h h -p 1 -U u -s -F p -f f.sql.part"},
 		{"pg custom gz", Options{Conn: conn("postgres"), File: "f", Format: "custom", Gzip: true}, false, "-h h -p 1 -U u -F c -f f.part"},
 		{"pg restore custom", Options{Conn: conn("postgres"), File: "f", Format: "custom", DataOnly: true}, true, "-h h -p 1 -U u -d dbname='d' -a f"},
-		{"pg restore plain", Options{Conn: conn("postgres"), File: "f.sql"}, true, "-h h -p 1 -U u -v ON_ERROR_STOP=1 -f f.sql"},
-		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "-h h -P 1 -u u --single-transaction --routines --events -- d"},
+		{"pg restore plain", Options{Conn: conn("postgres"), File: "f.sql"}, true, "-X -h h -p 1 -U u -v ON_ERROR_STOP=1 -f f.sql"},
+		{"mysql", Options{Conn: conn("mysql"), File: "f.sql"}, false, "--protocol=TCP -h h -P 1 -u u --single-transaction --routines --events -- d"},
 		{"mysql gz", Options{Conn: conn("mysql"), File: "f.gz", Gzip: true}, false, "--routines --events -- d"},
-		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d --archive=f.part --gzip"},
+		{"mongo", Options{Conn: conn("mongodb"), File: "f", Gzip: true}, false, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f.part --gzip"},
+		{"mongo restore", Options{Conn: conn("mongodb"), File: "f"}, true, "--uri=mongodb://u@h:1/d?authSource=admin --archive=f"},
+		{"mongo restore into a new database", Options{Conn: conn("mongodb"), File: "f", NewDatabase: "fresh"}, true, "--uri=mongodb://u@h:1/?authSource=admin --nsFrom=$db$.$coll$ --nsTo=fresh.$coll$ --archive=f"},
 		{"redis", Options{Conn: conn("redis"), File: "f.rdb"}, false, "-h h -p 1 --user u --rdb f.rdb.part"},
 		{"clickhouse", Options{Conn: conn("clickhouse"), File: "n"}, true, "--host h --port 1 --query RESTORE DATABASE `d` FROM Disk('backups', 'n') --user u"},
 	}
@@ -72,6 +79,23 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+// #601: the tools log in to the database the session logs in to, not to the one that is dumped.
+func TestMongoAuthSource(t *testing.T) {
+	fakeTools(t, "mongodump", "mongorestore")
+	for _, c := range []struct{ user, option, want string }{
+		{"u", "", "mongodb://u@h:1/d?authSource=admin"},
+		{"u", "d", "mongodb://u@h:1/d?authSource=d"},
+		{"", "", "mongodb://h:1/d"},
+	} {
+		cn := config.Connection{Driver: "mongodb", Host: "h", Port: 1, User: c.user, Database: "d", Options: map[string]string{"authSource": c.option}}
+		for _, restore := range []bool{false, true} {
+			if cmd, err := Plan(Options{Conn: cn, File: "f"}, restore); err != nil || cmd.Args[1] != "--uri="+c.want {
+				t.Errorf("%+v restore=%v: %v %v", c, restore, cmd, err)
+			}
+		}
+	}
+}
+
 func TestRun(t *testing.T) {
 	var lines []string
 	cmd := commandSh("echo one; echo two >&2")
@@ -90,7 +114,7 @@ func TestRun(t *testing.T) {
 func TestDumpGzipAtomic(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "b.sql.gz")
 	os.WriteFile(file, []byte("old"), 0o644)
-	if err := Run(context.Background(), dump(commandSh("echo hi; exit 3"), file, true, true), func(string) {}); err == nil {
+	if err := Run(context.Background(), dump(commandSh("echo hi; exit 3"), file, true, true, nil), func(string) {}); err == nil {
 		t.Fatal("failure not reported")
 	}
 	if b, _ := os.ReadFile(file); string(b) != "old" {
@@ -99,7 +123,7 @@ func TestDumpGzipAtomic(t *testing.T) {
 	if _, err := os.Stat(file + ".part"); err == nil {
 		t.Error(".part left behind")
 	}
-	cmd := dump(commandSh("echo hi"), file, true, true)
+	cmd := dump(commandSh("echo hi"), file, true, true, nil)
 	if d := Display(cmd); !strings.HasSuffix(d, "> "+file) {
 		t.Errorf("display %q", d)
 	}
@@ -525,5 +549,500 @@ func TestEndedSaysWhatIsLeft(t *testing.T) {
 	}
 	if Ended(bg, exec.Command("x"), true, nil) != nil {
 		t.Error("a finished run has no error")
+	}
+}
+
+// archive writes the start of a mongodump archive with one collection in each database.
+func archive(t *testing.T, gz bool, dbs ...string) string {
+	t.Helper()
+	b := []byte{0x6d, 0xe2, 0x99, 0x81}
+	add := func(d bson.D) {
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = append(b, raw...)
+	}
+	add(bson.D{{Key: "version", Value: "0.1"}, {Key: "db", Value: "not a database"}})
+	for _, d := range dbs {
+		add(bson.D{{Key: "db", Value: d}, {Key: "collection", Value: "t"}})
+	}
+	b = append(b, 0xff, 0xff, 0xff, 0xff)
+	if gz {
+		var z bytes.Buffer
+		w := gzip.NewWriter(&z)
+		w.Write(b)
+		w.Close()
+		b = z.Bytes()
+	}
+	p := filepath.Join(t.TempDir(), "x.archive")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// #602: a database in the URI only filters the archive, so one of another name has to be mapped, or nothing is restored.
+func TestMongoRestoreOfAnotherDatabase(t *testing.T) {
+	fakeTools(t, "mongorestore")
+	damaged := archive(t, false, "a")
+	os.Truncate(damaged, 60)
+	for _, c := range []struct{ name, file, want, refused string }{
+		{"the same database", archive(t, false, "a", "d"), "mongodb://u@h:1/d?authSource=admin --archive=", ""},
+		{"another one", archive(t, false, "a", "a", ""), "mongodb://u@h:1/?authSource=admin --nsFrom=a.$coll$ --nsTo=d.$coll$ --archive=", ""},
+		{"another one, gzip", archive(t, true, "a"), " --nsFrom=a.$coll$ --nsTo=d.$coll$ ", ""},
+		{"a name with a wildcard", archive(t, false, "a*"), " --nsFrom=$db$.$coll$ --nsTo=d.$coll$ ", ""},
+		{"several", archive(t, false, "b", "a"), "", "holds the databases a, b, and none called d"},
+		{"none", archive(t, false), "", "holds no collection"},
+		{"damaged", damaged, "mongodb://u@h:1/d?authSource=admin --archive=", ""}, // mongorestore says so
+	} {
+		cn := mkConn("mongodb")
+		cmd, err := Plan(Options{Conn: cn, Database: "d", File: c.file}, true)
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(strings.Join(cmd.Args, " "), c.want) {
+			t.Errorf("%s: %v %v", c.name, cmd, err)
+		}
+	}
+}
+
+// #1054: the collections of several databases do not become one new database.
+func TestMongoRestoreIntoANewDatabase(t *testing.T) {
+	fakeTools(t, "mongorestore")
+	damaged := archive(t, false, "a")
+	os.Truncate(damaged, 60)
+	const all = "/?authSource=admin --nsFrom=$db$.$coll$ --nsTo=new.$coll$ --archive="
+	for _, c := range []struct{ name, open, file, want, refused string }{
+		{"one", "d", archive(t, false, "a", "a", ""), all, ""},
+		{"several, one is open", "d", archive(t, true, "a", "d"), "/?authSource=admin --nsInclude=d.* --nsFrom=d.$coll$ --nsTo=new.$coll$ --archive=", ""},
+		{"several", "d", archive(t, false, "b", "a"), "", "holds the databases a, b, and only one of them can go into a new database"},
+		{"several, a wildcard", "a*", archive(t, false, "b", "a*"), "", "holds the databases a*, b,"},
+		{"none", "d", archive(t, false), "", "holds no collection"},
+		{"damaged", "d", damaged, all, ""}, // mongorestore says so
+	} {
+		cmd, err := Plan(Options{Conn: mkConn("mongodb"), Database: c.open, NewDatabase: "new", File: c.file}, true)
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%s: %v", c.name, err)
+			}
+		} else if err != nil || !strings.Contains(strings.Join(cmd.Args, " "), c.want) {
+			t.Errorf("%s: %v %v", c.name, cmd, err)
+		}
+	}
+}
+
+// A tool that ends with exit code 0 although a part, or everything, was not restored.
+func TestRestoreThatIsNotComplete(t *testing.T) {
+	dir := t.TempDir()
+	run := func(driver, says string) (string, error) {
+		tool := map[string]string{"mongodb": "mongorestore", "mysql": "mysql"}[driver]
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\ncat <<'E' >&2\n"+says+"\nE\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cn := mkConn(driver)
+		cn.Tools = map[string]string{tool: filepath.Join(dir, tool)}
+		cmd, err := Plan(Options{Conn: cn, File: archive(t, false, "a")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		err = Ended(context.Background(), cmd, true, Run(context.Background(), cmd, func(l string) { lines = append(lines, l) }))
+		return strings.Join(lines, "\n"), err
+	}
+	const at = "2026-12-24T00:26:24.883+0000\t"
+	out, err := run("mongodb", at+"4 document(s) restored successfully. 0 document(s) failed to restore.")
+	if err != nil || !strings.HasPrefix(out, "The file holds the database a: its collections go into d.\n") || strings.Contains(out, "0 documents were restored") {
+		t.Errorf("complete: %v %q", err, out)
+	}
+	if out, err = run("mongodb", at+"0 document(s) restored successfully. 0 document(s) failed to restore."); err != nil || !strings.HasSuffix(out, "0 documents were restored: the file has none for this database") {
+		t.Errorf("nothing restored: %v %q", err, out)
+	}
+	if _, err = run("mongodb", at+"10 document(s) restored successfully. 4 document(s) failed to restore."); !errors.Is(err, ErrPartly) || !strings.Contains(err.Error(), "10 documents went in, 4 failed") || strings.Contains(err.Error(), "before that") {
+		t.Errorf("some failed: %v", err)
+	}
+	if _, err = run("mysql", "ERROR 1054 (42S22) at line 2: Unknown column 'nope'\nERROR 1146 (42S02) at line 5: no table"); !errors.Is(err, ErrPartly) || !strings.Contains(err.Error(), "2 statement(s)") {
+		t.Errorf("mysql --force: %v", err)
+	}
+	if _, err = run("mysql", "fine"); err != nil {
+		t.Errorf("mysql: %v", err)
+	}
+}
+
+// #690: the program goes where the file says, whatever database it is started with.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	for _, n := range []string{"mysql", "psql", "pg_restore"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("#!/bin/sh\n[ \"$1\" = --version ] || touch "+started+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const useA, useAB, connA = "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `a`;\nUSE `a`;\nDROP TABLE IF EXISTS `t`;\n", "USE a;\nUSE b;\n", "CREATE DATABASE a;\n\\connect a\n"
+	for _, c := range []struct{ driver, into, text, refused string }{
+		{"mysql", "", useA, "x.sql chooses its own database: it would write to a, not to d. To restore it there, open a, or give that name as the new database."},
+		{"mariadb", "", useA, "it would write to a, not to d"},
+		{"mysql", "fresh", useA, "it would write to a, not to fresh"},
+		{"mysql", "a", useA, ""},
+		{"mysql", "a", useAB, "it would write to b, not only to a. To restore it as it is, run it with the mysql program yourself."},
+		{"mysql", "", "CREATE TABLE t (id int);", ""},
+		{"postgres", "", connA, "it would write to a, not to d. To restore it as it is, run it with the psql program yourself."},
+		{"postgres", "", "CREATE TABLE t (id int);", ""},
+		{"postgres", "", "PGDMP\\connect a\n", ""}, // pg_restore stays in its database
+	} {
+		for _, gz := range []bool{false, true} {
+			if gz && strings.HasPrefix(c.text, "PGDMP") {
+				continue
+			}
+			file := filepath.Join(t.TempDir(), "x.sql")
+			b := []byte(c.text)
+			if gz {
+				var z bytes.Buffer
+				w := gzip.NewWriter(&z)
+				w.Write(b)
+				w.Close()
+				b = z.Bytes()
+			}
+			if err := os.WriteFile(file, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			os.Remove(started)
+			o := Options{Conn: mkConn(c.driver), File: file, NewDatabase: c.into}
+			err := CheckFile(context.Background(), o)
+			if (err != nil) != (c.refused != "") || err != nil && !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%+v gzip=%v: %v", c, gz, err)
+			}
+			// a caller that does not ask is stopped before the tool starts
+			cmd, err := Plan(o, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = Ended(context.Background(), cmd, true, Run(context.Background(), cmd, func(string) {}))
+			_, ran := os.Stat(started)
+			if (err != nil) != (c.refused != "") || (ran == nil) != (c.refused == "") || err != nil && (!strings.HasPrefix(err.Error(), "nothing was restored: x.sql chooses") || strings.Contains(err.Error(), "stays in")) {
+				t.Errorf("%+v gzip=%v: run: %v, started: %v", c, gz, err, ran == nil)
+			}
+		}
+	}
+	// the answer is remembered for a file that did not change only
+	file := filepath.Join(dir, "y.sql")
+	o := Options{Conn: mkConn("mysql"), File: file}
+	os.WriteFile(file, []byte("SELECT 1;"), 0o600)
+	if err := CheckFile(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(file, []byte("SELECT 1; USE a;"), 0o600)
+	if err := CheckFile(context.Background(), o); err == nil {
+		t.Error("the changed file was not read again")
+	}
+}
+
+// #689: the tools connect as the session does, or with a stricter check, never without the TLS the connection asks for.
+func TestMongoToolsUseTLS(t *testing.T) {
+	dir := t.TempDir()
+	seen := filepath.Join(dir, "seen")
+	script := "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --sslPEMKeyFile=*) f=${a#*=}; ls -l \"$f\" | cut -c1-10; cat \"$f\"; echo \"$f\" > " + seen + ";; esac; done\n"
+	for _, n := range []string{"mongodump", "mongorestore"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cert, key := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem")
+	os.WriteFile(cert, []byte("CERT"), 0o600)
+	os.WriteFile(key, []byte("KEY"), 0o600)
+	for _, c := range []struct{ mode, ca, cert, key, want string }{
+		{"", "ca.pem", "", "", ""},
+		{"disable", "ca.pem", cert, key, ""},
+		{"prefer", "ca.pem", "", "", ""}, // the session has no TLS then either
+		{"require", "", "", "", " --ssl --tlsInsecure"},
+		{"require", "ca.pem", cert, key, " --ssl --tlsInsecure --sslCAFile=ca.pem"},
+		{"verify-ca", "ca.pem", "", "", " --ssl --sslCAFile=ca.pem"}, // --sslAllowInvalidHostnames would check nothing
+		{"verify-full", "ca.pem", cert, key, " --ssl --sslCAFile=ca.pem"},
+		{"verify-identity", "", "both.pem", "both.pem", " --ssl --sslPEMKeyFile=both.pem"},
+		{"verify-full", "", cert, "", "ssl_cert and ssl_key must be set together"},
+		{"odd", "", "", "", "unsupported ssl_mode"},
+	} {
+		cn := mkConn("mongodb")
+		cn.Password, cn.SSLMode, cn.SSLCA, cn.SSLCert, cn.SSLKey = "", c.mode, c.ca, c.cert, c.key
+		for _, restore := range []bool{false, true} {
+			cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, fmt.Sprint("restore ", restore))}, restore)
+			if err != nil {
+				if !strings.Contains(err.Error(), c.want) || c.want == "" {
+					t.Errorf("%+v: %v", c, err)
+				}
+				continue
+			}
+			got, _, _ := strings.Cut(strings.Join(cmd.Args[1:], " "), " --archive=")
+			if want := "--uri=mongodb://u@h:1/d?authSource=admin" + c.want; got != want {
+				t.Errorf("%+v restore=%v: %q, want %q", c, restore, got, want)
+			}
+			if c.want == "" || c.cert != cert {
+				continue
+			}
+			var out []string
+			if err := Run(context.Background(), cmd, func(l string) { out = append(out, l) }); err != nil || strings.Join(out, " ") != "-rw------- CERT KEY" {
+				t.Errorf("%+v restore=%v: the joined file: %q %v", c, restore, out, err)
+			}
+			name, _ := os.ReadFile(seen)
+			if _, err := os.Stat(strings.TrimSpace(string(name))); len(name) == 0 || !os.IsNotExist(err) {
+				t.Errorf("the joined file %s stays: %v", name, err)
+			}
+		}
+	}
+	cn := mkConn("mongodb")
+	cn.Host = "::1"
+	if cmd, err := Plan(Options{Conn: cn, File: "f"}, false); err != nil || cmd.Args[1] != "--uri=mongodb://u@[::1]:1/d?authSource=admin" {
+		t.Errorf("IPv6: %v %v", cmd, err)
+	}
+}
+
+// The session reads these from the options of the connection as well.
+func TestPlanPostgresTLSFromOptions(t *testing.T) {
+	fakeTools(t, "pg_dump")
+	c := config.Connection{Driver: "postgres", Host: "h", User: "u", Database: "d", Options: map[string]string{"sslmode": "verify-full", "sslrootcert": "ca.pem", "sslcert": "c.pem", "sslkey": "k.pem"}}
+	cmd, err := Plan(Options{Conn: c, File: "f"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := strings.Join(cmd.Env, " "); !strings.Contains(env, "PGSSLMODE=verify-full PGSSLROOTCERT=ca.pem PGSSLCERT=c.pem PGSSLKEY=k.pem") {
+		t.Error("the TLS options are missing")
+	}
+	c.SSLMode = "require" // the field wins, as in the session
+	if cmd, _ = Plan(Options{Conn: c, File: "f"}, false); !strings.Contains(strings.Join(cmd.Env, " "), "PGSSLMODE=require ") {
+		t.Error("the option hides ssl_mode")
+	}
+}
+
+// #738: a tool goes to the server, the user and the database of the session, whatever it finds in the environment.
+func TestToolsGoWhereTheSessionIs(t *testing.T) {
+	fakeTools(t, "pg_dump", "pg_restore", "psql", "mysqldump", "mysql", "mariadb-dump", "mariadb", "mongodump", "mongorestore", "redis-cli", "clickhouse-client")
+	hostile := []string{"PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "MYSQL_HOST", "MYSQL_TCP_PORT", "MYSQL_UNIX_PORT",
+		"MYSQL_PWD", "REDISCLI_AUTH", "CLICKHOUSE_HOST", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD", "CLICKHOUSE_DATABASE"}
+	own := map[string]string{"postgres": "PG", "mysql": "MYSQL", "mariadb": "MYSQL", "mongodb": "none", "redis": "REDIS", "clickhouse": "CLICKHOUSE"}
+	const my, ch, uri = "--protocol=TCP -h %s -P %s -u u ", "--host %s --port %s --query Q --user %s", "--uri=mongodb://%s --archive"
+	t.Setenv("PGPORT", "5439")
+	if cmd, err := Plan(Options{Conn: config.Connection{Driver: "postgres", Host: "h", User: "u"}, File: "f"}, false); err != nil || !strings.Contains(strings.Join(cmd.Args, " "), "-h h -p 5439 -U u ") {
+		t.Errorf("a connection without a port, as the session: %v %v", cmd, err)
+	}
+	for _, c := range []struct {
+		driver, host string
+		port         int
+		user, pass   string
+		args, env    string // env: what the tool sees of the variables above
+	}{
+		{"postgres", "localhost", 5433, "u", "x", "-h localhost -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"postgres", "/run/pg", 0, "u", "", "-h /run/pg -p 5432 -U u ", "PGPASSWORD= PGDATABASE=d"},
+		{"postgres", "a,b", 5433, "u", "x", "-h a,b -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"postgres", "::1", 5433, "u", "x", "-h ::1 -p 5433 -U u ", "PGPASSWORD=x PGDATABASE=d"},
+		{"mysql", "localhost", 3307, "u", "x", fmt.Sprintf(my, "localhost", "3307"), "MYSQL_PWD=x"},
+		{"mysql", "", 0, "u", "", fmt.Sprintf(my, "localhost", "3306"), "MYSQL_PWD="},
+		{"mariadb", "localhost", 3307, "u", "x", fmt.Sprintf(my, "localhost", "3307"), "MYSQL_PWD=x"},
+		{"mongodb", "localhost", 0, "u", "", fmt.Sprintf(uri, "u@localhost:27017/d?authSource=admin"), ""},
+		{"mongodb", "", 27018, "", "", fmt.Sprintf(uri, "localhost:27018/d"), ""},
+		{"redis", "localhost", 6380, "u", "x", "-h localhost -p 6380 --user u ", "REDISCLI_AUTH=x"},
+		{"redis", "", 0, "", "", "-h localhost -p 6379 --rdb", ""},
+		{"clickhouse", "localhost", 9001, "u", "x", fmt.Sprintf(ch, "localhost", "9001", "u"), "CLICKHOUSE_PASSWORD=x"},
+		{"clickhouse", "", 0, "", "", fmt.Sprintf(ch, "localhost", "9000", "default"), "CLICKHOUSE_PASSWORD="},
+	} {
+		for _, set := range []bool{false, true} {
+			for _, k := range hostile {
+				t.Setenv(k, "") // put back at the end
+				os.Unsetenv(k)
+				if set && !(c.port == 0 && (k == "PGPORT" || k == "PGSERVICE")) { // there the session asks them, too
+					t.Setenv(k, "9")
+				}
+			}
+			for _, restore := range []bool{false, true} {
+				if restore && c.driver == "redis" {
+					continue
+				}
+				cn := config.Connection{Driver: c.driver, Host: c.host, Port: c.port, User: c.user, Password: c.pass, Database: "d"}
+				for _, format := range []string{"", "custom"} {
+					cmd, err := Plan(Options{Conn: cn, File: "f", Format: format}, restore)
+					if err != nil {
+						t.Fatal(err)
+					}
+					args := strings.Join(cmd.Args[1:], " ")
+					if i, j := strings.Index(args, "BACKUP"), strings.Index(args, "RESTORE"); max(i, j) >= 0 {
+						_, end, _ := strings.Cut(args, "')")
+						args = args[:max(i, j)] + "Q" + end
+					}
+					var env []string
+					for _, kv := range cmd.Env {
+						if k, _, _ := strings.Cut(kv, "="); slices.Contains(hostile, k) && strings.HasPrefix(k, own[c.driver]) {
+							env = append(env, kv)
+						}
+					}
+					if !strings.HasPrefix(strings.TrimPrefix(args, "-X "), c.args) || strings.Join(env, " ") != c.env {
+						t.Errorf("%+v environment %v restore %v: %s, %s", c, set, restore, args, env)
+					}
+				}
+			}
+		}
+	}
+}
+
+// #737: mysqldump names the dumped database around a trigger made under another collation.
+func TestOwnBackupGoesIntoAnyDatabase(t *testing.T) {
+	const alter, row = "ALTER DATABASE `b``x` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ", "INSERT INTO `t` VALUES ('x\\nALTER DATABASE `b` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;');\n"
+	text := func(a string) string {
+		return row + a + ";\nDELIMITER ;;\nCREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN\n/*\n" + alter + ";\n*/\nEND;;\n" + a + ";;\nDELIMITER ;\n" + a + ";\r\n" +
+			strings.Repeat("INSERT INTO `t` VALUES ("+strings.Repeat("1,", 50000)+"1);\n"+a+";\n", 2) + a + ";"
+	}
+	in, want := text(alter), text("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ")
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "in"), []byte(in), 0o600)
+	os.WriteFile(filepath.Join(dir, "mysqldump"), []byte("#!/bin/sh\ncat "+filepath.Join(dir, "in")+"\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "mysql"), []byte("#!/bin/sh\ncat > "+filepath.Join(dir, "got")+"\n"), 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	run := func(file string, gz, restore bool) error {
+		cmd, err := Plan(Options{Conn: mkConn("mysql"), File: file, Gzip: gz}, restore)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Run(context.Background(), cmd, func(string) {})
+	}
+	read := func(name string) string { b, _ := os.ReadFile(filepath.Join(dir, name)); return string(b) }
+	for _, gz := range []bool{false, true} { // the backup, and back
+		file := filepath.Join(dir, fmt.Sprint("own.sql", gz))
+		if err := run(file, gz, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(filepath.Base(file)); !gz && got != want {
+			t.Errorf("the backup has %.300q", got)
+		}
+		if err := run(file, gz, true); err != nil || read("got") != want {
+			t.Errorf("gzip=%v: %v %.300q", gz, err, read("got"))
+		}
+	}
+	// a file of mysqldump itself, or of an older manydb
+	old := filepath.Join(dir, "old.sql")
+	for _, head := range []string{"-- MySQL dump 10.13  Distrib 8.4.13\n", "/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.4.14-MariaDB\n"} {
+		os.WriteFile(old, []byte(head+in), 0o600)
+		if err := run(old, false, true); err != nil || read("got") != head+want {
+			t.Errorf("%q: %v %.300q", head, err, read("got"))
+		}
+	}
+	// elsewhere a line can be a part of a value: nothing is changed, and a statement is refused
+	os.WriteFile(old, []byte("INSERT INTO t VALUES ('\n"+alter+";\n');"), 0o600)
+	if err := run(old, false, true); err != nil || !strings.Contains(read("got"), alter) {
+		t.Errorf("a value: %v %q", err, read("got"))
+	}
+	os.WriteFile(old, []byte(alter+";\n"), 0o600)
+	if err := run(old, false, true); err == nil || !strings.Contains(err.Error(), "it would write to b`x, not to d") {
+		t.Errorf("a statement: %v", err)
+	}
+}
+
+// #739: ClickHouse's and Redis's tools connect with the TLS of the connection, or not at all.
+func TestClickHouseAndRedisToolsUseTLS(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "redis-cli"), []byte("#!/bin/sh\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "new-cli"), []byte("#!/bin/sh\necho '  --no-verify-hostname'\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "clickhouse-client"), []byte("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --config-file=*) f=${a#*=}; ls -l \"$f\" | cut -c1-10; echo \"$f\"; cat \"$f\";; esac; done\n"), 0o755)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const files = "<caConfig>c&amp;a.pem</caConfig><certificateFile>c.pem</certificateFile><privateKeyFile>k.pem</privateKeyFile>"
+	xml := func(mode, name, own, files, handler string) string {
+		return "<config><openSSL><client><verificationMode>" + mode + "</verificationMode><extendedVerification>" + name + "</extendedVerification><loadDefaultCAFile>" + own + "</loadDefaultCAFile>" + files +
+			"<disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols><invalidCertificateHandler><name>" + handler + "CertificateHandler</name></invalidCertificateHandler></client></openSSL></config>"
+	}
+	const redisFiles = " --cacert c&a.pem --cert c.pem --key k.pem"
+	for _, c := range []struct {
+		mode                 string
+		files                bool
+		redis, click, refuse string // redis, refuse: of a redis-cli that does not check names
+	}{
+		{"", true, "", "", ""},
+		{"disable", true, "", "", ""},
+		{"prefer", true, "", "", ""}, // the session has no TLS then either
+		{"require", false, " --tls --sni h --insecure", xml("none", "false", "true", "", "Accept"), ""},
+		{"require", true, " --tls --sni h --insecure" + redisFiles, xml("none", "false", "false", files, "Accept"), ""},
+		{"verify-ca", true, " --tls --sni h" + redisFiles, xml("strict", "false", "false", files, "Reject"), ""},
+		{"verify-full", true, "", xml("strict", "true", "false", files, "Reject"), "this redis-cli does not check the name"},
+		{"verify-identity", false, "", xml("strict", "true", "true", "", "Reject"), "this redis-cli does not check the name"},
+	} {
+		cn := mkConn("redis")
+		cn.SSLMode = c.mode
+		if c.files {
+			cn.SSLCA, cn.SSLCert, cn.SSLKey = "c&a.pem", "c.pem", "k.pem"
+		}
+		cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, "f")}, false)
+		if c.refuse != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refuse) {
+				t.Errorf("redis %+v: %v", c, err)
+			}
+		} else if err != nil || !strings.HasPrefix(strings.Join(cmd.Args[1:], " "), "-h h -p 1 --user u"+c.redis+" --rdb ") {
+			t.Errorf("redis %+v: %v %v", c, cmd, err)
+		}
+		if c.mode == "verify-ca" || c.refuse != "" {
+			cn.Tools = map[string]string{"redis-cli": filepath.Join(dir, "new-cli")}
+			want := map[bool]string{true: " --no-verify-hostname"}[c.mode == "verify-ca"] + map[bool]string{true: redisFiles}[c.files]
+			if cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, "f")}, false); err != nil || !strings.Contains(strings.Join(cmd.Args, " "), " --tls --sni h"+want+" --rdb ") {
+				t.Errorf("a new redis-cli %+v: %v %v", c, cmd, err)
+			}
+		}
+		cn.Driver = "clickhouse"
+		for _, restore := range []bool{false, true} {
+			cmd, err := Plan(Options{Conn: cn, File: "f"}, restore)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(cmd.Args, "--secure") != (c.click != "") {
+				t.Errorf("clickhouse %+v: %v", c, cmd.Args)
+			}
+			var out []string
+			if err := Run(context.Background(), cmd, func(l string) { out = append(out, l) }); err != nil {
+				t.Fatal(err)
+			}
+			if c.click == "" {
+				if len(out) != 0 {
+					t.Errorf("clickhouse %+v: %q", c, out)
+				}
+				continue
+			}
+			if len(out) != 3 || out[0] != "-rw-------" || out[2] != c.click {
+				t.Errorf("clickhouse %+v: %q", c, out)
+			} else if _, err := os.Stat(out[1]); !os.IsNotExist(err) {
+				t.Errorf("%s stays: %v", out[1], err)
+			}
+		}
+	}
+	for _, d := range []string{"redis", "clickhouse"} {
+		cn := mkConn(d)
+		cn.SSLMode, cn.SSLCert = "require", "c.pem"
+		if _, err := Plan(Options{Conn: cn, File: "f"}, false); err == nil || !strings.Contains(err.Error(), "must be set together") {
+			t.Errorf("%s, a certificate without its key: %v", d, err)
+		}
+		cn.SSLMode = "odd"
+		if _, err := Plan(Options{Conn: cn, File: "f"}, false); err == nil || !strings.Contains(err.Error(), "unsupported ssl_mode") {
+			t.Errorf("%s, an unknown mode: %v", d, err)
+		}
+	}
+}
+
+// The Format of the form is remembered from the file before: a script goes to psql all the same.
+func TestPlanScriptWithTheFormatOfAnArchive(t *testing.T) {
+	fakeTools(t, "pg_restore", "psql")
+	tar := make([]byte, 512)
+	copy(tar[257:], "ustar")
+	for name, c := range map[string]struct{ text, tool string }{
+		"a.sql":    {"--\n-- PostgreSQL database dump\n--\nselect 1;\n", "psql"},
+		"b.bak":    {"select 1;", "psql"},
+		"c.sql.gz": {"\x1f\x8b\x08\x00", "psql"},
+		"d.bak":    {"PGDMP\x01\x10", "pg_restore"},
+		"e.bak":    {string(tar), "pg_restore"},
+		"f.dump":   {"PGDMP\x01\x10", "pg_restore"},
+	} {
+		file := filepath.Join(t.TempDir(), name)
+		os.WriteFile(file, []byte(c.text), 0o600)
+		cmd, err := Plan(Options{Conn: mkConn("postgres"), File: file, Format: "custom"}, true)
+		if err != nil || filepath.Base(cmd.Args[0]) != c.tool {
+			t.Errorf("%s: %v %v, want %s", name, cmd, err, c.tool)
+		}
 	}
 }

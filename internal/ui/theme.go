@@ -21,6 +21,7 @@ type Theme struct {
 	Border                           lipgloss.Style
 	HeaderCell, Cell                 lipgloss.Style
 	SelRow, SelCell                  lipgloss.Style
+	SelBlur                          lipgloss.Style // the selected row of a pane without the focus
 	Null                             lipgloss.Style
 	Modified, New, Deleted           lipgloss.Style
 	Keyword, String, Comment, Number lipgloss.Style
@@ -40,10 +41,10 @@ type Theme struct {
 }
 
 var darkPalette = map[string]string{
-	"fg": "#c0caf5", "dim": "#7f8796", "accent": "#7aa2f7", "error": "#f7768e", "ok": "#9ece6a", "warn": "#e0af68",
+	"fg": "#c0caf5", "dim": "#7f8796", "accent": "#7aa2f7", "accent_text": "#7aa2f7", "error": "#f7768e", "ok": "#9ece6a", "warn": "#e0af68",
 	"border": "#3b4261", "header_bg": "#292e42", "selection": "#364a82", "sel_cell": "#7aa2f7", "sel_cell_fg": "#1a1b26",
-	"modified_row": "#3d3a1f", "new_row": "#1f3d2a", "deleted_row": "#4a2430", "alt_row": "#1f2335",
-	"keyword": "#bb9af7", "string": "#9ece6a", "comment": "#565f89", "number": "#ff9e64",
+	"modified_row": "#3d3a1f", "new_row": "#1f3d2a", "deleted_row": "#4a2430", "alt_row": "#1f232f",
+	"keyword": "#bb9af7", "string": "#9ece6a", "comment": "#7d86ac", "number": "#ff9e64",
 	"status_bg": "#292e42", "status_fg": "#c0caf5", "prefix_bg": "#e0af68", "prefix_fg": "#1a1b26", "popup_bg": "#24283b",
 	"editor_bg": "#1a1b26", "window_bg": "#1a1b26", "sidebar_bg": "#16161e", "tabs_bg": "#292e42", "tab_active_bg": "#7aa2f7",
 	"notification_bg": "#292e42", "grid_line": "#3b4261", "cell_selection": "#7aa2f7",
@@ -56,10 +57,10 @@ var darkPalette = map[string]string{
 }
 
 var lightPalette = map[string]string{
-	"fg": "#2c3250", "dim": "#6c7086", "accent": "#2e5cb8", "error": "#c4264a", "ok": "#3a7d0a", "warn": "#a8680a",
-	"border": "#b8bdd1", "header_bg": "#dfe3f0", "selection": "#c8d3f5", "sel_cell": "#2e5cb8", "sel_cell_fg": "#ffffff",
+	"fg": "#2c3250", "dim": "#6c7086", "accent": "#2e5cb8", "accent_text": "#2e5cb8", "error": "#c4264a", "ok": "#3a7d0a", "warn": "#a8680a",
+	"border": "#b8bdd1", "header_bg": "#dfe3f0", "selection": "#c2d3f5", "sel_cell": "#2e5cb8", "sel_cell_fg": "#ffffff",
 	"modified_row": "#fff3c4", "new_row": "#d8f2e0", "deleted_row": "#f9d6dd", "alt_row": "#f1f3fa",
-	"keyword": "#7b3fc4", "string": "#3a7d0a", "comment": "#8a8fa8", "number": "#b25000",
+	"keyword": "#7b3fc4", "string": "#3a7d0a", "comment": "#5f647b", "number": "#b25000",
 	"status_bg": "#dfe3f0", "status_fg": "#2c3250", "prefix_bg": "#a8680a", "prefix_fg": "#ffffff", "popup_bg": "#eceff8",
 	"editor_bg": "#fafbff", "window_bg": "#fafbff", "sidebar_bg": "#f1f3fa", "tabs_bg": "#dfe3f0", "tab_active_bg": "#2e5cb8",
 	"notification_bg": "#dfe3f0", "grid_line": "#b8bdd1", "cell_selection": "#2e5cb8",
@@ -87,30 +88,30 @@ func variant(base, over map[string]string) map[string]string {
 var namedPalettes = map[string]map[string]string{
 	"silver-dark": variant(darkPalette, map[string]string{
 		"dim": "#8b9099", "accent": "#c0c6d4", "border": "#3d4048", "header_bg": "#2b2e35", "selection": "#3c4150", "sel_cell": "#c0c6d4", "sel_cell_fg": "#1b1d22",
-		"alt_row": "#202328", "keyword": "#a9b4d0", "string": "#b5c7a5", "comment": "#5b6070", "number": "#d4b483", "status_bg": "#2b2e35", "status_fg": "#d6d9e0",
+		"alt_row": "#202328", "keyword": "#a9b4d0", "string": "#b5c7a5", "comment": "#858b9c", "number": "#d4b483", "status_bg": "#2b2e35", "status_fg": "#d6d9e0",
 		"prefix_bg": "#d4b483", "prefix_fg": "#1b1d22", "popup_bg": "#25282e", "modified_row": "#3a3a28", "new_row": "#26382c", "deleted_row": "#43282e"}),
 	"jade-dark": variant(darkPalette, map[string]string{
-		"dim": "#6f8f84", "accent": "#3fd9a0", "border": "#2a4a40", "header_bg": "#1d332c", "selection": "#1f4d3f", "sel_cell": "#3fd9a0", "sel_cell_fg": "#0b1b16",
-		"alt_row": "#14241f", "keyword": "#7ce3c3", "string": "#b9e07a", "comment": "#46695c", "number": "#ffbe6b", "status_bg": "#1d332c", "status_fg": "#cfeee3",
-		"prefix_bg": "#ffbe6b", "prefix_fg": "#0b1b16", "popup_bg": "#172b25", "modified_row": "#3b3a1c", "new_row": "#1c4030", "deleted_row": "#4a2530"}),
+		"dim": "#6f8f84", "accent": "#3fd9a0", "border": "#2a4a40", "header_bg": "#1e2d2d", "selection": "#1f4d3f", "sel_cell": "#3fd9a0", "sel_cell_fg": "#0b1b16",
+		"alt_row": "#14241f", "keyword": "#7ce3c3", "string": "#b9e07a", "comment": "#6a9182", "number": "#ffbe6b", "status_bg": "#1e2d2d", "status_fg": "#cfeee3",
+		"prefix_bg": "#ffbe6b", "prefix_fg": "#0b1b16", "popup_bg": "#172b25", "modified_row": "#3b3a1c", "new_row": "#23451f", "deleted_row": "#4a2530"}),
 	"polaris-dark": variant(darkPalette, map[string]string{
 		"dim": "#7d8fa3", "accent": "#7fd1ff", "border": "#2e4057", "header_bg": "#1f2d3f", "selection": "#2a4b6d", "sel_cell": "#7fd1ff", "sel_cell_fg": "#0d1824",
-		"alt_row": "#162231", "keyword": "#b4a7ff", "string": "#8fe3c8", "comment": "#53657a", "number": "#ffb48a", "status_bg": "#1f2d3f", "status_fg": "#d3e4f5",
+		"alt_row": "#16222f", "keyword": "#b4a7ff", "string": "#8fe3c8", "comment": "#7a8ba1", "number": "#ffb48a", "status_bg": "#1f2d3f", "status_fg": "#d3e4f5",
 		"prefix_bg": "#ffd479", "prefix_fg": "#0d1824", "popup_bg": "#1a283a"}),
 	"sunset-dark": variant(darkPalette, map[string]string{
 		"dim": "#9c8a86", "accent": "#ff8c5a", "border": "#4a3436", "header_bg": "#33232a", "selection": "#5a3340", "sel_cell": "#ff8c5a", "sel_cell_fg": "#1f1216",
-		"alt_row": "#261a1f", "keyword": "#ff6f91", "string": "#f9c74f", "comment": "#6e5558", "number": "#ffa86b", "status_bg": "#33232a", "status_fg": "#f2dcd6",
+		"alt_row": "#261a1f", "keyword": "#ff6f91", "string": "#f9c74f", "comment": "#957f82", "number": "#ffa86b", "status_bg": "#33232a", "status_fg": "#f2dcd6",
 		"prefix_bg": "#f9c74f", "prefix_fg": "#1f1216", "popup_bg": "#2c1d23"}),
 	"sunset-light": variant(lightPalette, map[string]string{
-		"dim": "#8a7570", "accent": "#d9531e", "border": "#e0c9c0", "header_bg": "#f6e3da", "selection": "#fbd3c0", "sel_cell": "#d9531e", "sel_cell_fg": "#ffffff",
-		"alt_row": "#fcf1ec", "keyword": "#b3224f", "string": "#5e7d12", "comment": "#a78e86", "number": "#c2620a", "status_bg": "#f6e3da", "status_fg": "#4a2a22",
-		"prefix_bg": "#c2620a", "prefix_fg": "#ffffff", "popup_bg": "#faece5"}),
+		"dim": "#7b6862", "accent": "#c0481a", "border": "#e0c9c0", "header_bg": "#f6e3da", "selection": "#fbd3c0", "sel_cell": "#c0481a", "sel_cell_fg": "#ffffff",
+		"alt_row": "#fcf1ec", "keyword": "#b3224f", "string": "#5e7d12", "comment": "#7d6a63", "number": "#b25000", "status_bg": "#f6e3da", "status_fg": "#4a2a22",
+		"prefix_bg": "#b55a08", "prefix_fg": "#ffffff", "popup_bg": "#faece5"}),
 }
 
 // derivedKeys are the palette keys that follow another one unless set themselves: a theme that only
 // changes accent (or sel_cell, border...) still recolors the tab bar, cell selection, grid lines...
 var derivedKeys = map[string]string{
-	"tabs_bg": "header_bg", "tab_active_bg": "accent", "notification_bg": "status_bg", "grid_line": "border", "cell_selection": "sel_cell",
+	"accent_text": "accent", "tabs_bg": "header_bg", "tab_active_bg": "accent", "notification_bg": "status_bg", "grid_line": "border", "cell_selection": "sel_cell",
 }
 
 func init() {
@@ -139,11 +140,6 @@ func init() {
 // termDark is what theme.name = "auto" resolves to: dark until the terminal reports a light background.
 var termDark = true
 
-// themeName normalises "Silver Dark" / "silver_dark" to "silver-dark".
-func themeName(n string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(n)), " ", "-"), "_", "-")
-}
-
 // themeFileColors reads the [theme.colors] table of an exported theme file.
 func themeFileColors(path string) (map[string]string, error) {
 	var f struct {
@@ -159,7 +155,7 @@ func themeFileColors(path string) (map[string]string, error) {
 
 // palette is the named palette, then the colors of theme.file, then the [theme.colors] overrides.
 func palette(t config.Theme) map[string]string {
-	name := themeName(t.Name)
+	name := t.Name
 	if name == "auto" {
 		name = map[bool]string{true: "dark", false: "light"}[termDark]
 	}
@@ -248,37 +244,48 @@ func ThemeTOML(t config.Theme) string {
 	return b.String()
 }
 
-func NewTheme(t config.Theme) Theme {
-	pal := palette(t)
+func NewTheme(cfg config.Theme) Theme {
+	pal := palette(cfg)
 	if limitedColors() {
-		pal = ansi16(pal)
+		pal = sixteen(pal, cfg.Colors)
 	}
 	fg := func(k string) lipgloss.Style { return lipgloss.NewStyle().Foreground(lipgloss.Color(pal[k])) }
-	bg := func(k string) lipgloss.Style { return lipgloss.NewStyle().Background(lipgloss.Color(pal[k])) }
-	return withoutColours(Theme{
+	pair := func(bgKey, fgKey string) lipgloss.Style {
+		bg, fg := lipgloss.Color(pal[bgKey]), lipgloss.Color(pal[fgKey])
+		return lipgloss.NewStyle().Background(bg).Foreground(readable(fg, bg, lipgloss.Color(pal["fg"])))
+	}
+	bg := func(k string) lipgloss.Style { // plain text keeps the terminal's text colour where that can be read; with 16 colours nobody knows it
+		if st := pair(k, "fg"); limitedColors() || st.GetForeground() != lipgloss.Color(pal["fg"]) {
+			return st
+		}
+		return lipgloss.NewStyle().Background(lipgloss.Color(pal[k]))
+	}
+	t := Theme{
 		pal: pal,
-		Dim: fg("dim"), Accent: fg("accent"), Err: fg("error"), OK: fg("ok"), Warn: fg("warn"),
-		Bold: lipgloss.NewStyle().Bold(true), Title: fg("accent").Bold(true),
+		Dim: fg("dim"), Accent: fg("accent_text"), Err: fg("error"), OK: fg("ok"), Warn: fg("warn"),
+		Bold: lipgloss.NewStyle().Bold(true), Title: fg("accent_text").Bold(true),
 		Border:     fg("border"),
 		HeaderCell: bg("header_bg").Bold(true), Cell: lipgloss.NewStyle(),
 		SelRow:   bg("selection"),
-		SelCell:  lipgloss.NewStyle().Background(lipgloss.Color(pal["cell_selection"])).Foreground(lipgloss.Color(pal["sel_cell_fg"])).Bold(true),
+		SelCell:  pair("cell_selection", "sel_cell_fg").Bold(true),
 		Null:     fg("dim").Italic(true),
 		Modified: bg("modified_row"), New: bg("new_row"), Deleted: bg("deleted_row").Strikethrough(true), AltRow: bg("alt_row"),
 		Keyword: fg("keyword").Bold(true), String: fg("string"), Comment: fg("comment").Italic(true), Number: fg("number"),
-		StatusBar: bg("status_bg").Foreground(lipgloss.Color(pal["status_fg"])),
-		StatusKey: lipgloss.NewStyle().Background(lipgloss.Color(pal["status_bg"])).Foreground(lipgloss.Color(pal["accent"])).Bold(true),
-		Prefix:    lipgloss.NewStyle().Background(lipgloss.Color(pal["prefix_bg"])).Foreground(lipgloss.Color(pal["prefix_fg"])).Bold(true),
-		TabActive: lipgloss.NewStyle().Foreground(lipgloss.Color(pal["sel_cell_fg"])).Background(lipgloss.Color(pal["tab_active_bg"])).Bold(true),
-		TabIdle:   bg("tabs_bg").Foreground(lipgloss.Color(pal["dim"])),
+		StatusBar: pair("status_bg", "status_fg"),
+		StatusKey: pair("status_bg", "accent").Bold(true),
+		Prefix:    pair("prefix_bg", "prefix_fg").Bold(true),
+		TabActive: pair("tab_active_bg", "sel_cell_fg").Bold(true),
+		TabIdle:   pair("tabs_bg", "dim"),
 		EditorBG:  bg("editor_bg"), SidebarBG: bg("sidebar_bg"),
 		Notice: bg("notification_bg"), GridLine: fg("grid_line"),
 		Popup:   bg("popup_bg"),
 		CurRow:  bg("header_bg"),
-		Key:     fg("accent").Bold(true),
+		Key:     fg("accent_text").Bold(true),
 		Hint:    fg("dim"),
 		Section: fg("dim").Bold(true),
-	})
+	}
+	t.SelBlur = t.on(t.SelRow, t.Dim)
+	return withoutColours(t)
 }
 
 // LogoStyle colors line i of n of the wordmark: a gradient from the accent to the keyword color.
@@ -320,11 +327,11 @@ func (t Theme) TagStyle(tag, color string) lipgloss.Style {
 		c = t.pal["dim"]
 	}
 	c = config.ThemedColor(t.pal, c)
-	fg := "#1a1b26" // dark text on a light tag colour, light text on a dark one (a light theme's colours are darker)
-	if r, g, b, ok := hexRGB(c); ok && 0.2126*r+0.7152*g+0.0722*b < 0.5*255 {
-		fg = "#ffffff"
+	bg, fg := lipgloss.Color(c), lipgloss.Color("#1a1b26") // dark or light text, whichever reads better (a light theme's colours are darker)
+	if light := lipgloss.Color("#ffffff"); contrast(light, bg) > contrast(fg, bg) {
+		fg = light
 	}
-	return lipgloss.NewStyle().Background(lipgloss.Color(c)).Foreground(lipgloss.Color(fg)).Bold(true)
+	return lipgloss.NewStyle().Background(bg).Foreground(readable(fg, bg, fg)).Bold(true)
 }
 
 // limitedColors: the terminal has no truecolor or 256-color support, so #rrggbb would be guessed badly.
@@ -365,6 +372,35 @@ func ansi16(pal map[string]string) map[string]string {
 			}
 		}
 		out[k] = strconv.Itoa(best)
+	}
+	return out
+}
+
+// sixteen is pal for a terminal with 16 colours. The nearest colour makes one grey of the selection and of edited, new
+// and deleted rows, so these get colours of their own, except for the ones the user set.
+func sixteen(pal, set map[string]string) map[string]string {
+	out := ansi16(pal)
+	put := func(k, v string) {
+		if set[k] == "" && strings.HasPrefix(pal[k], "#") {
+			out[k] = v
+		}
+	}
+	put("selection", "4")
+	if luminance(lipgloss.Color(pal["window_bg"])) > 0.5 { // a light theme's accent is often this blue
+		put("selection", "6")
+		put("fg", "0")
+	}
+	put("accent_text", out["accent"]) // a shade of it can be nearest to black
+	put("modified_row", "3")
+	put("new_row", "2")
+	put("deleted_row", "1")
+	for _, k := range []string{"selection", "modified_row", "new_row", "deleted_row"} {
+		if out["cell_selection"] == out[k] { // the cursor must not look like the row it is on
+			if set["sel_cell"] == "" { // cell_selection follows this one
+				put("cell_selection", "5")
+			}
+			break
+		}
 	}
 	return out
 }

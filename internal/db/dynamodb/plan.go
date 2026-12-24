@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,7 +63,7 @@ func (s *session) planMeta(table string) (*tableMeta, error) {
 // NULL stores a DynamoDB NULL attribute; DEFAULT removes the attribute (UPDATE) or leaves it out (INSERT).
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
-	stored, unread := s.storedTypes(changes)
+	stored, items, unread := s.storedTypes(changes)
 	for i, c := range changes {
 		if c.Kind == db.Insert && c.Like != "" {
 			var err error
@@ -80,9 +81,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			err = guessRefused(m, c, unread[i])
 		}
 		if err == nil {
-			st, err = planOne(withTypes(m, c, stored[i]), c)
+			if m, err = withTypes(m, c, stored[i]); err == nil {
+				st, err = planOne(m, c)
+			}
 		}
 		s.mu.Unlock()
+		if err == nil && len(c.Seen)+len(c.Unseen) > 0 {
+			err = compareLoaded(&st, c, items[i], i+1)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -127,10 +133,11 @@ func copyOf(c db.Change) (_ db.Change, _ map[string]string, _ error) {
 }
 
 // withTypes is the table's structure with the types this item holds in place of the ones sampled from the table. A new value
-// that does not fit its attribute's old type may change it; the other attributes of the change keep theirs.
-func withTypes(m *tableMeta, c db.Change, stored map[string]string) *tableMeta {
+// that does not fit its attribute's old type may change it; the other attributes of the change keep theirs. Edited text of a
+// list, a map or a set that is not JSON any more is refused: it would take the place of the value as a string.
+func withTypes(m *tableMeta, c db.Change, stored map[string]string) (*tableMeta, error) {
 	if len(stored) == 0 {
-		return m
+		return m, nil
 	}
 	own := *m
 	own.attrs = maps.Clone(m.attrs)
@@ -138,10 +145,19 @@ func withTypes(m *tableMeta, c db.Change, stored map[string]string) *tableMeta {
 		if t, ok := stored[kv.Col]; ok {
 			if _, err := coerce(kv.Val, t, kv.Col); err == nil || kv.Val == db.Default {
 				own.attrs[kv.Col] = t
+				continue
+			}
+			if text, ok := kv.Val.(string); ok && nested(t) {
+				if err := checkNestedText(text, t); err != nil {
+					return nil, fmt.Errorf("attribute %s: %w", kv.Col, err)
+				}
+				if own.attrs[kv.Col] != t { // the sample has another type, which would take the JSON for a plain text
+					own.attrs[kv.Col] = "mixed"
+				}
 			}
 		}
 	}
-	return &own
+	return &own, nil
 }
 
 // guessRefused: without the item, '78' typed into an attribute that is a string in some items and a number in others can
@@ -158,11 +174,12 @@ func guessRefused(m *tableMeta, c db.Change, cause error) error {
 // storedTypes reads the types of the attributes that each update replaces, so that '77' stays a string in a table where
 // other items hold a number there. An entry is nil for other changes, and when the item could not be read; unread then says why.
 // The limit is short because the terminal UI plans on its event loop.
-func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unread []error) {
-	out, unread = make([]map[string]string, len(changes)), make([]error, len(changes))
+// items are the attributes themselves, with those that the change compares (db.Change.Seen).
+func (s *session) storedTypes(changes []db.Change) (out []map[string]string, items []map[string]types.AttributeValue, unread []error) {
+	out, items, unread = make([]map[string]string, len(changes)), make([]map[string]types.AttributeValue, len(changes)), make([]error, len(changes))
 	cl := s.client()
 	if cl == nil { // planning without a server (unit tests)
-		return out, unread
+		return out, items, unread
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -170,7 +187,7 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 	sem := make(chan struct{}, 8)
 	for i, c := range changes {
 		m, err := s.planMeta(c.Name)
-		if c.Kind != db.Update || err != nil {
+		if c.Kind == db.Insert || c.Kind == db.Delete && len(c.Seen) == 0 || err != nil {
 			continue
 		}
 		key := map[string]types.AttributeValue{}
@@ -188,6 +205,16 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 		for _, kv := range c.Set {
 			ph = append(ph, e.name(kv.Col))
 		}
+		for _, kv := range c.Seen {
+			if !slices.ContainsFunc(c.Set, func(x db.KeyVal) bool { return x.Col == kv.Col }) {
+				ph = append(ph, e.name(kv.Col))
+			}
+		}
+		for _, k := range m.keys() { // so that an item without any of the others is not taken for none
+			if len(c.Seen) > 0 && !slices.ContainsFunc(c.Set, func(x db.KeyVal) bool { return x.Col == k }) {
+				ph = append(ph, e.name(k))
+			}
+		}
 		if len(key) != len(m.keys()) || len(ph) == 0 {
 			continue // planOne says what is wrong
 		}
@@ -201,6 +228,9 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 				unread[i] = wrap("read the item", err)
 				return
 			}
+			if items[i] = got.Item; items[i] == nil {
+				items[i] = map[string]types.AttributeValue{}
+			}
 			own := map[string]string{}
 			for n, v := range got.Item {
 				if t := typeName(v); t != "NULL" {
@@ -211,7 +241,7 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 		}()
 	}
 	wg.Wait()
-	return out, unread
+	return out, items, unread
 }
 
 func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {
@@ -241,6 +271,19 @@ func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {
 	return nil
 }
 
+// noKeyValue: a key attribute of a table or an index cannot hold an empty text, empty binary data or NULL.
+func noKeyValue(av types.AttributeValue) bool {
+	switch v := av.(type) {
+	case *types.AttributeValueMemberS:
+		return v.Value == ""
+	case *types.AttributeValueMemberB:
+		return len(v.Value) == 0
+	case *types.AttributeValueMemberNULL:
+		return true
+	}
+	return false
+}
+
 func planOne(m *tableMeta, c db.Change) (db.Statement, error) {
 	b := &pb{}
 	tbl := quote(c.Name)
@@ -256,11 +299,14 @@ func planOne(m *tableMeta, c db.Change) (db.Statement, error) {
 			if err != nil {
 				return db.Statement{}, err
 			}
+			if ix := m.indexOf[kv.Col]; len(ix) > 0 && noKeyValue(av) {
+				return db.Statement{}, fmt.Errorf("attribute %s is a key of index %s, which takes no empty value and no NULL: leave the attribute out", kv.Col, strings.Join(ix, ", "))
+			}
 			cols = append(cols, kv.Col)
 			vals[kv.Col] = av
 		}
 		for _, k := range m.keys() {
-			if v, ok := vals[k]; !ok || typeName(v) == "NULL" {
+			if v, ok := vals[k]; !ok || noKeyValue(v) {
 				return db.Statement{}, fmt.Errorf("insert into %s needs a value for key attribute %q", c.Name, k)
 			}
 		}

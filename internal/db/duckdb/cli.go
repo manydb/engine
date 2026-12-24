@@ -16,7 +16,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	"manydb/internal/db"
 	"manydb/internal/db/sqlbase"
@@ -26,7 +26,9 @@ import (
 type cli struct {
 	bin, path string
 	readOnly  bool
-	mu        sync.Mutex // DuckDB lets one process write a file: calls run one at a time
+	quiet     bool      // the tool logs warnings, to stdout and so in front of the JSON: every script turns that off (an older tool has no such setting)
+	triggers  bool      // the engine has them
+	file      *fileLock // shared by every session on the file
 }
 
 const stepCol = "manydb_step"
@@ -36,10 +38,31 @@ func lit(v any) string {
 }
 
 // run feeds script to the tool on stdin and returns what it printed. A non-zero exit is an error carrying the
-// tool's message; out still holds what was printed before it.
+// tool's message; out still holds what was printed before it. It waits for the other calls on the file, and a moment for
+// another program that has it open.
 func (c *cli) run(ctx context.Context, script string) (out []byte, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.file.lock(ctx, c.readOnly); err != nil {
+		return nil, err
+	}
+	defer c.file.unlock()
+	for end, wait := time.Now().Add(lockWait), 20*time.Millisecond; ; wait = min(2*wait, 200*time.Millisecond) {
+		out, err = c.tool(ctx, script)
+		var used errInUse
+		if !errors.As(err, &used) || time.Now().After(end) {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w (%w)", used, ctx.Err())
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (c *cli) tool(ctx context.Context, script string) (out []byte, err error) {
+	if c.quiet {
+		script = "SET enable_logging = false;\n" + script
+	}
 	args := []string{"-json", "-bail", "-no-init", "-batch"}
 	if c.readOnly {
 		args = append(args, "-readonly")
@@ -47,20 +70,40 @@ func (c *cli) run(ctx context.Context, script string) (out []byte, err error) {
 	cmd := exec.CommandContext(ctx, c.bin, append(args, c.path)...)
 	cmd.Env = append(os.Environ(), "TZ=UTC", "DUCKDB_AGENT_MODE=0") // timestamps with time zone print in UTC, whatever the machine's zone
 	cmd.Stdin = strings.NewReader(script)
-	var stdout, stderr bytes.Buffer
+	stdout, stderr := answer{most: sqlbase.AnswerLimit(ctx)}, bytes.Buffer{}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
-		return stdout.Bytes(), ctx.Err()
+		return stdout.buf.Bytes(), ctx.Err()
+	}
+	if stdout.over {
+		return nil, sqlbase.ErrLongAnswer
 	}
 	if runErr != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = runErr.Error()
 		}
-		return stdout.Bytes(), errors.New(msg)
+		if used, ok := c.inUse(msg); ok {
+			return nil, used
+		}
+		return stdout.buf.Bytes(), errors.New(msg)
 	}
-	return stdout.Bytes(), nil
+	return stdout.buf.Bytes(), nil
+}
+
+// answer keeps what the tool prints, up to most bytes (0 = all). More than that ends the tool.
+type answer struct {
+	buf  bytes.Buffer // not embedded: its ReadFrom would pass Write by
+	most int
+	over bool
+}
+
+func (a *answer) Write(p []byte) (int, error) {
+	if a.over = a.over || a.most > 0 && a.buf.Len()+len(p) > a.most; a.over {
+		return 0, sqlbase.ErrLongAnswer
+	}
+	return a.buf.Write(p)
 }
 
 // one terminates a statement for the script: a trailing ; is dropped and the new one goes on its own line, so a
@@ -69,11 +112,15 @@ func one(stmt string) string {
 	return strings.TrimRight(strings.TrimSpace(stmt), "; \t\r\n") + "\n;\n"
 }
 
-var describable = map[string]bool{"SELECT": true, "WITH": true, "FROM": true, "VALUES": true, "TABLE": true}
+var describable = map[string]bool{"SELECT": true, "WITH": true, "FROM": true, "VALUES": true, "TABLE": true,
+	"PIVOT": true, "PIVOT_WIDER": true, "PIVOT_LONGER": true, "UNPIVOT": true}
 
 func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
 	text, err := sqlbase.Inline(text, args, dialect.Param, lit)
 	if err != nil {
+		return nil, err
+	}
+	if text, err = db.DuckDBScript(text); err != nil {
 		return nil, err
 	}
 	if !sqlbase.RowStatement("duckdb", text) {
@@ -107,7 +154,7 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	res := &db.Result{HasRows: true}
 	data := sets[0]
 	if typed && len(sets) > 1 {
-		for _, r := range sets[1].rows {
+		for _, r := range sets[1].cells(nil) {
 			if len(r) >= 2 {
 				res.Columns = append(res.Columns, db.ResultColumn{Name: sqlbase.Str(r[0]), Type: sqlbase.Str(r[1])})
 			}
@@ -119,7 +166,7 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 			res.Columns = append(res.Columns, db.ResultColumn{Name: n})
 		}
 	}
-	res.Rows = data.rows
+	res.Rows = data.cells(res.Columns)
 	for i, r := range res.Rows { // every row has the same keys in the same order, but be safe against a short one
 		for len(r) < len(res.Columns) {
 			r = append(r, nil)
@@ -136,9 +183,17 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	return res, nil
 }
 
+// rowMissed is what a script stops with when the row of an edit is gone or has other values.
+const rowMissed = "manydb: the row is not as it was"
+
 func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
 	if len(stmts) == 0 {
 		return 0, nil
+	}
+	if atomic {
+		if ran, done, err := c.runBulk(ctx, stmts); done {
+			return ran, err
+		}
 	}
 	var b strings.Builder
 	if atomic {
@@ -146,8 +201,21 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	}
 	for i, st := range stmts {
 		text, err := sqlbase.Inline(st.Text, st.Args, dialect.Param, lit)
+		if err == nil {
+			text, err = db.DuckDBScript(text)
+		}
 		if err != nil {
 			return i, err
+		}
+		if ck := db.CheckAfter(stmts, i, 0); ck != nil && atomic { // before the statement: the tool prints no count after it
+			look, err := sqlbase.Inline("SELECT CASE WHEN "+ck.Bad()+" THEN error('"+rowMissed+"') END FROM ("+ck.Text+")", ck.Args, dialect.Param, lit)
+			if err == nil {
+				look, err = db.DuckDBScript(look)
+			}
+			if err != nil {
+				return i, err
+			}
+			b.WriteString(one(look))
 		}
 		b.WriteString(one(text))
 		fmt.Fprintf(&b, "SELECT %d AS %s;\n", i+1, stepCol) // a marker per finished statement: how far the script got
@@ -159,13 +227,15 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	if err == nil {
 		return len(stmts), nil
 	}
-	ran := 0
-	if sets, _ := parseSets(out); sets != nil {
-		for _, s := range sets {
-			if len(s.names) == 1 && s.names[0] == stepCol && len(s.rows) == 1 {
-				ran = int(sqlbase.Int(s.rows[0][0]))
+	ran := c.finished(out)
+	if ran < len(stmts) && strings.Contains(err.Error(), rowMissed) { // rolled back: the row is as the others left it
+		ck := db.CheckAfter(stmts, ran, 0)
+		if res, qerr := c.Query(ctx, ck.Text, ck.Args, 0); qerr == nil && len(res.Rows) == 1 {
+			if err := sqlbase.Judge(ck, res.Rows[0]); err != nil {
+				return ran, err
 			}
 		}
+		return ran, db.ErrRowGone
 	}
 	if ran >= len(stmts) { // every statement ran and the COMMIT failed
 		ran = len(stmts) - 1
@@ -176,16 +246,48 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	return ran, err
 }
 
-func (c *cli) Ping(ctx context.Context) error {
-	_, err := c.run(ctx, "SELECT 1;\n")
-	return err
+// finished is the last marker in what a script printed.
+func (c *cli) finished(out []byte) (ran int) {
+	sets, _ := parseSets(out)
+	for _, s := range sets {
+		if len(s.names) == 1 && s.names[0] == stepCol && len(s.rows) == 1 {
+			ran = int(sqlbase.Int(s.cells(nil)[0][0]))
+		}
+	}
+	return ran
+}
+
+// Ping only looks whether the file and the tool are still there: no connection is kept, and opening the file would hold up others.
+func (c *cli) Ping(context.Context) error {
+	for _, p := range []string{c.path, c.bin} {
+		if _, err := os.Stat(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *cli) Close() error { return nil }
 
 type set struct {
 	names []string
-	rows  [][]any
+	rows  [][]any // the raw JSON of each value until cells converts it
+}
+
+// cells converts the values, in place, by the types of cols (nil: not known).
+func (s set) cells(cols []db.ResultColumn) [][]any {
+	for _, r := range s.rows {
+		for i, v := range r {
+			typ := ""
+			if i < len(cols) {
+				typ = cols[i].Type
+			}
+			if raw, ok := v.(json.RawMessage); ok {
+				r[i] = value(raw, typ)
+			}
+		}
+	}
+	return s.rows
 }
 
 // parseSets reads the tool's output: one JSON array of objects per row-returning statement. Keys keep their
@@ -228,7 +330,7 @@ func parseSets(out []byte) ([]set, error) {
 				if first {
 					s.names = append(s.names, fmt.Sprint(k))
 				}
-				row = append(row, value(raw))
+				row = append(row, raw)
 			}
 			if _, err := dec.Token(); err != nil { // }
 				return sets, err
@@ -246,11 +348,14 @@ func parseSets(out []byte) ([]set, error) {
 }
 
 // value converts one JSON value: numbers to int64 / float64 (or text when they fit neither), nested lists and
-// structs to their JSON text.
-func value(raw json.RawMessage) any {
+// structs to their JSON text. typ is the column's type: a JSON column keeps its text ("5" is not 5), a BLOB becomes bytes.
+func value(raw json.RawMessage, typ string) any {
 	t := bytes.TrimSpace(raw)
 	if len(t) == 0 {
 		return nil
+	}
+	if typ == "JSON" && t[0] != 'n' { // shortcut: null is both a JSON null and no value here; a table browse tells them apart (readAs)
+		return string(t)
 	}
 	switch t[0] {
 	case 'n':
@@ -262,10 +367,16 @@ func value(raw json.RawMessage) any {
 	case '"':
 		var s string
 		if json.Unmarshal(t, &s) == nil {
+			if typ == "BLOB" {
+				return blob(s)
+			}
 			return s
 		}
 		return string(t)
 	case '[', '{':
+		if floatRe.MatchString(typ) {
+			t = shortFloats(t, typ)
+		}
 		var buf bytes.Buffer
 		if json.Compact(&buf, t) == nil {
 			return buf.String()
@@ -279,14 +390,34 @@ func value(raw json.RawMessage) any {
 		return string(t)
 	}
 	if f, err := strconv.ParseFloat(string(t), 64); err == nil {
+		if typ == "FLOAT" {
+			return sqlbase.Short(float32(f))
+		}
 		return f
 	}
 	return string(t)
 }
 
-// fixNumbers quotes the bare NaN, Infinity and -Infinity the tool prints for such doubles: they are not JSON.
+// blob reads DuckDB's text of a BLOB: \xNN for a byte that is not plain ASCII (or is a backslash or a quote), else the character.
+func blob(s string) []byte {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && s[i+1] == 'x' {
+			if n, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
+				b = append(b, byte(n))
+				i += 3
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return b
+}
+
+// fixNumbers quotes the bare NaN, Infinity and -Infinity the tool prints for such doubles, and writes the NULL
+// of a JSON[] in lower case: they are not JSON.
 func fixNumbers(out []byte) []byte {
-	if !bytes.Contains(out, []byte("NaN")) && !bytes.Contains(out, []byte("Infinity")) {
+	if !bytes.Contains(out, []byte("NaN")) && !bytes.Contains(out, []byte("Infinity")) && !bytes.Contains(out, []byte("NULL")) {
 		return out
 	}
 	var b bytes.Buffer
@@ -306,6 +437,11 @@ func fixNumbers(out []byte) []byte {
 		if c == '"' {
 			in = true
 			b.WriteByte(c)
+			continue
+		}
+		if bytes.HasPrefix(out[i:], []byte("NULL")) {
+			b.WriteString("null")
+			i += len("NULL") - 1
 			continue
 		}
 		done := false

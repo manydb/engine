@@ -32,7 +32,7 @@ var engine = &sqlbase.Engine{
 	Label: "SQLite",
 	Caps: db.Capabilities{
 		Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Transactions: true,
-		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", Explain: "sqlite",
+		Editor: "sql", Dialect: "sqlite", DatabaseNoun: "database", NoDatabases: true, Explain: "sqlite",
 		Types: strings.Fields("INTEGER REAL TEXT BLOB NUMERIC BOOLEAN DATE DATETIME VARCHAR(255) DECIMAL(10,2) JSON"),
 	},
 	Dialect:     dialect,
@@ -46,8 +46,12 @@ var engine = &sqlbase.Engine{
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
 	PageOrder:   pageOrder,
+	KeyPages:    true,
 	WalkBy:      rowid,
 	Plan:        plan,
+	Source:      source,
+	Rest:        rest,
+	PlanTable:   planTable,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{
 		FixedConstraints: true,
@@ -59,7 +63,7 @@ var engine = &sqlbase.Engine{
 // Engine is the SQLite dialect and catalog for a server that holds a SQLite database behind an API (libSQL, Cloudflare D1).
 func Engine(label string) *sqlbase.Engine {
 	e := *engine
-	e.Label, e.Cursor, e.Caps.NoDatabases = label, nil, true
+	e.Label, e.Cursor = label, nil
 	return &e
 }
 
@@ -134,12 +138,12 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	memory := path == ":memory:"
 	if !memory {
 		if st, err := os.Stat(path); err == nil && st.IsDir() {
-			return nil, fmt.Errorf("%s is a folder, not a SQLite file", path)
+			return nil, db.Advise(fmt.Errorf("%s is a folder, not a SQLite file", path), "That path is a folder. Give the path of the SQLite file.")
 		} else if err != nil && c.ReadOnly {
 			return nil, fmt.Errorf("open %s: %w", path, err)
 		} else if err != nil {
 			if _, derr := os.Stat(filepath.Dir(path)); derr != nil { // a new file is fine, a missing folder is a typo
-				return nil, fmt.Errorf("open %s: the folder does not exist", path)
+				return nil, db.Advise(fmt.Errorf("open %s: the folder does not exist", path), "The folder of that path does not exist. Check the path of the file.")
 			}
 		}
 	}
@@ -167,7 +171,11 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	// Reading the schema is what proves the file is a database: opening alone succeeds on any file.
 	if err := pool.QueryRowContext(ctx, "SELECT sqlite_version() FROM (SELECT count(*) FROM sqlite_schema)").Scan(&version); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		err = fmt.Errorf("open %s: %w", path, err)
+		if strings.Contains(err.Error(), "file is not a database") {
+			err = db.Advise(err, "That file is not a SQLite database, or it is encrypted.")
+		}
+		return nil, err
 	}
 	for _, st := range c.Bootstrap {
 		if _, err := pool.ExecContext(ctx, st); err != nil {
@@ -186,7 +194,7 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 // affects: after CREATE, DROP, BEGIN and the like SQLite still answers the row count of the last INSERT, UPDATE or DELETE.
 func affects(stmt string) bool {
 	switch sqlbase.FirstWord(stmt) {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH": // a WITH that is asked about writes
 		return true
 	}
 	return false
@@ -267,6 +275,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		if c.PK {
 			c.Nullable = false
 			c.RowID = keys == 1 && len(keyIndex.Rows) == 0 && strings.EqualFold(c.Type, "INTEGER")
+			c.NullKey = sqlbase.Int(r[2]) == 0 && !c.RowID
 		}
 		switch {
 		case hidden == 2:

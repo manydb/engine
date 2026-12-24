@@ -36,6 +36,7 @@ var engine = &sqlbase.Engine{
 	Databases:   databases,
 	Use:         use,
 	Schemas:     schemas,
+	System:      systemSchemas,
 	Objects:     objects,
 	Columns:     columns,
 	ForeignKeys: foreignKeys,
@@ -225,6 +226,10 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 	return out, nil
 }
 
+func systemSchemas(context.Context, *sqlbase.Session) ([]string, error) {
+	return []string{"INFORMATION_SCHEMA"}, nil
+}
+
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
 	res, err := s.Q(ctx, "SELECT TABLE_NAME, TABLE_TYPE, ROW_COUNT FROM "+info(s)+".TABLES WHERE TABLE_SCHEMA = ?"+
 		" UNION ALL SELECT SEQUENCE_NAME, 'SEQUENCE', NULL FROM "+info(s)+".SEQUENCES WHERE SEQUENCE_SCHEMA = ? ORDER BY 2, 1", schema, schema)
@@ -352,7 +357,7 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	if len(res.Rows) == 0 || res.Rows[0][0] == nil {
 		return "", fmt.Errorf("definition of %s: not found", ref.Name)
 	}
-	return strings.TrimSpace(sqlbase.Str(res.Rows[0][0])), nil
+	return db.QualifyCreate("snowflake", strings.TrimSpace(sqlbase.Str(res.Rows[0][0])), ref.Schema), nil // GET_DDL names no schema
 }
 
 func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {

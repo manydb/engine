@@ -20,6 +20,8 @@ import (
 type fakeSess struct {
 	plan func(explain string) string // the answer to an EXPLAIN
 	db.Session
+	docs    string // each row's document
+	photo   []byte // the value of the third row, when it is not nil
 	applied [][]db.Statement
 	changes []db.Change
 	execs   []string
@@ -43,6 +45,9 @@ func (f *fakeSess) Objects(_ context.Context, schema string) ([]db.Object, error
 func (f *fakeSess) Schemas(context.Context) ([]string, error) {
 	return []string{"public", "other", "pg_catalog"}, nil
 }
+func (f *fakeSess) SystemSchemas(context.Context) ([]string, error) {
+	return []string{"pg_catalog"}, nil
+}
 func (f *fakeSess) Count(_ context.Context, q db.RowQuery, _ bool) (db.Count, error) {
 	if q.ObjRef.Name == "t2" {
 		return db.Count{N: 2, Exact: true}, nil
@@ -53,24 +58,28 @@ func (f *fakeSess) DDL(context.Context, db.ObjRef) (string, error) {
 	return "CREATE TABLE t (id int);", nil
 }
 func (f *fakeSess) Processes(context.Context) ([]db.ProcessInfo, error) {
-	return []db.ProcessInfo{{ID: "7", User: "u", DB: "app", State: "active", Query: "select 1"}}, nil
+	return []db.ProcessInfo{{ID: "7", User: "u", DB: "app", State: "active", Query: "select 1", Note: "stops"}, {ID: "8", State: "Sleep", Ends: true, Idle: true, Note: "ends it"}}, nil
 }
 func (f *fakeSess) Kill(_ context.Context, id string) error {
 	f.killed = append(f.killed, id)
 	return nil
 }
-func (f *fakeSess) ServerInfo() string                          { return "fake 1" }
-func (f *fakeSess) Ping(context.Context) error                  { return nil }
-func (f *fakeSess) Close() error                                { return nil }
-func (f *fakeSess) CurrentDatabase() string                     { return "app" }
-func (f *fakeSess) CurrentSchema() string                       { return "public" }
-func (f *fakeSess) Databases(context.Context) ([]string, error) { return []string{"app"}, nil }
+func (f *fakeSess) EndSession(ctx context.Context, id string) error { return f.Kill(ctx, "ended "+id) }
+func (f *fakeSess) ServerInfo() string                              { return "fake 1" }
+func (f *fakeSess) Ping(context.Context) error                      { return nil }
+func (f *fakeSess) Close() error                                    { return nil }
+func (f *fakeSess) CurrentDatabase() string                         { return "app" }
+func (f *fakeSess) CurrentSchema() string                           { return "public" }
+func (f *fakeSess) Databases(context.Context) ([]string, error)     { return []string{"app"}, nil }
 func (f *fakeSess) Columns(_ context.Context, ref db.ObjRef) ([]db.Column, error) {
 	if ref.Name == "bits" {
 		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "flags", Type: "bit(8)"}}, nil
 	}
 	if ref.Name == "chars" {
 		return []db.Column{{Name: "id", Type: "NUMBER", PK: true}, {Name: "c", Type: "CHAR(5)"}, {Name: "v", Type: "VARCHAR2(5)"}}, nil
+	}
+	if ref.Name == "inv" {
+		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "secret", Type: "int", Invisible: true}}, nil
 	}
 	return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "name", Type: "text", Nullable: true}}, nil
 }
@@ -85,10 +94,24 @@ func (f *fakeSess) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.ObjRef.Name == "d2" {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}}, Rows: [][]any{{int64(1), "ann2"}, {int64(2), nil}}, HasRows: true}, nil
 	}
+	if q.ObjRef.Name == "inv" { // SELECT * leaves the INVISIBLE column out
+		if len(q.Columns) == 0 {
+			return &db.Result{Columns: []db.ResultColumn{{Name: "id"}}, Rows: [][]any{{int64(1)}}, HasRows: true}, nil
+		}
+		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "secret"}}, Rows: [][]any{{int64(1), int64(9)}}, HasRows: true}, nil
+	}
+	var docs []string
+	if f.docs != "" {
+		docs = []string{f.docs, f.docs, f.docs}
+	}
+	photo := []byte{0xde, 0xad}
+	if f.photo != nil {
+		photo = f.photo
+	}
 	return &db.Result{
 		Columns: []db.ResultColumn{{Name: "id", Type: "int"}, {Name: "name", Type: "text"}},
-		Rows:    [][]any{{int64(1), "ann"}, {int64(2), nil}, {int64(3), []byte{0xde, 0xad}}},
-		HasRows: true,
+		Rows:    [][]any{{int64(1), "ann"}, {int64(2), nil}, {int64(3), photo}},
+		HasRows: true, Docs: docs,
 	}, nil
 }
 func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
@@ -99,6 +122,9 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 	if strings.Contains(stmt, "boom") {
 		return nil, fmt.Errorf("boom")
 	}
+	if strings.HasPrefix(stmt, "EXPLAIN") && f.plan != nil && f.plan(stmt) == "" {
+		return nil, fmt.Errorf("the plan was refused")
+	}
 	if strings.HasPrefix(stmt, "EXPLAIN") && f.plan != nil {
 		return &db.Result{Rows: [][]any{{f.plan(stmt)}}, HasRows: true}, nil
 	}
@@ -108,7 +134,7 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 	if strings.Contains(stmt, "raise") {
 		return &db.Result{Message: "DO\nNOTICE: hello\nWARNING: careful"}, nil
 	}
-	if stmt == "select * from t1" {
+	if stmt == "select * from t1" || stmt == `select * from "public"."t1"` {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}}, Rows: [][]any{{int64(1), "ann"}}, HasRows: true}, nil
 	}
 	if strings.HasPrefix(strings.ToLower(stmt), "select") {
@@ -119,8 +145,8 @@ func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result
 func (f *fakeSess) Plan(ch []db.Change) ([]db.Statement, error) {
 	f.changes = ch
 	var out []db.Statement
-	for _, c := range ch {
-		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name)})
+	for i, c := range ch {
+		out = append(out, db.Statement{Text: fmt.Sprintf("kind%d %s", c.Kind, c.Name), Change: i + 1})
 	}
 	return out, nil
 }

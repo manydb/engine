@@ -75,8 +75,8 @@ func queryOf(t tabber) *queryTab {
 
 // openBuilder opens a query builder, with a first table when one is given.
 func (w *Workspace) openBuilder(ref *db.ObjRef) tea.Cmd {
-	if !querybuild.Supported(w.caps.Dialect) {
-		return w.a.say("the query builder needs an engine with SQL joins")
+	if no, ok := w.refused("query_builder"); ok {
+		return no
 	}
 	t := &builderTab{queryTab: newQueryTab(w, w.newID()), info: map[db.ObjRef]querybuild.Info{}}
 	t.hideResults = true // until there is something to show
@@ -208,7 +208,9 @@ func (t *builderTab) rows() []bRow {
 	for i, c := range q.Columns {
 		c0 := &q.Columns[i]
 		put(bRow{id: "c" + strconv.Itoa(i), add: t.pickColumns, del: func() { q.Columns = without(q.Columns, i) }, move: swapper(&q.Columns, i), cells: []bCell{
-			{text: t.colName(c.Table, c.Name, c.Agg), menu: true, act: func() tea.Cmd { return t.pickFunction(c.Name, func(a string) { c0.Agg = a }) }},
+			{text: t.colName(c.Table, c.Name, c.Agg), menu: true, act: func() tea.Cmd {
+				return t.pickFunction(querybuild.Column{Table: c.Table, Name: c.Name, Agg: c.Agg}, func(c querybuild.Column) { c0.Table, c0.Name, c0.Agg = c.Table, c.Name, c.Agg })
+			}},
 			{text: c.As, hint: "alias…", set: func(s string) { c0.As = s }},
 		}})
 	}
@@ -226,7 +228,9 @@ func (t *builderTab) rows() []bRow {
 				r.lead = ""
 				r.cells = append(r.cells, bCell{text: map[bool]string{true: "or", false: "and"}[g.Or], act: t.toggle(&g0.Or)})
 			}
-			r.cells = append(r.cells, bCell{text: t.colName(f.Table, f.Name, f.Agg), menu: true, act: func() tea.Cmd { return t.pickFunction(f.Name, func(a string) { f0.Agg = a }) }},
+			r.cells = append(r.cells, bCell{text: t.colName(f.Table, f.Name, f.Agg), menu: true, act: func() tea.Cmd {
+				return t.pickFunction(querybuild.Column{Table: f.Table, Name: f.Name, Agg: f.Agg}, func(c querybuild.Column) { f0.Table, f0.Name, f0.Agg = c.Table, c.Name, c.Agg })
+			}},
 				bCell{text: f.Op, menu: true, act: func() tea.Cmd { return t.pickOperator(f0) }})
 			if f.Op != "IS NULL" && f.Op != "IS NOT NULL" {
 				hint := "value…"
@@ -252,7 +256,9 @@ func (t *builderTab) rows() []bRow {
 	for i, s := range q.Sort {
 		s0 := &q.Sort[i]
 		put(bRow{id: "s" + strconv.Itoa(i), add: t.addSort, del: func() { q.Sort = without(q.Sort, i) }, move: swapper(&q.Sort, i), cells: []bCell{
-			{text: t.colName(s.Table, s.Name, s.Agg), menu: true, act: func() tea.Cmd { return t.pickFunction(s.Name, func(a string) { s0.Agg = a }) }},
+			{text: t.colName(s.Table, s.Name, s.Agg), menu: true, act: func() tea.Cmd {
+				return t.pickFunction(querybuild.Column{Table: s.Table, Name: s.Name, Agg: s.Agg}, func(c querybuild.Column) { s0.Table, s0.Name, s0.Agg = c.Table, c.Name, c.Agg })
+			}},
 			{text: map[bool]string{true: "descending", false: "ascending"}[s.Desc], act: t.toggle(&s0.Desc)},
 		}})
 	}
@@ -391,7 +397,7 @@ func (t *builderTab) Input(msg tea.Msg) tea.Cmd {
 	default:
 		if c.set != nil {
 			if ks == "ctrl+v" {
-				return tea.ReadClipboard
+				return t.ws.a.readClip()
 			}
 			typed(k)
 			return nil
@@ -406,6 +412,14 @@ func (t *builderTab) Input(msg tea.Msg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+// builderKeys are the actions of the editor's keys that the builder has too: it has no text to search, comment or format.
+var builderKeys = map[string]bool{"run_current": true, "run_all": true, "cancel_query": true, "set_limit": true}
+
+// offers is whether the help lists a key of the pane the tab says it is (App.offered).
+func (t *builderTab) offers(b keymap.Binding) bool {
+	return b.Context != keymap.Editor || builderKeys[b.Action]
 }
 
 func (t *builderTab) Action(name string) (bool, tea.Cmd) {
@@ -472,8 +486,9 @@ func (t *builderTab) removeFilter(gi, fi int) {
 
 // ---- pickers ----
 
-func (t *builderTab) pick(title string, filter bool, items []pickItem, onPick func(v any) tea.Cmd) tea.Cmd {
-	t.ws.a.push(&pickerDlg{title: title, filter: filter, items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return onPick(it.Value) }})
+// pick opens a list on the item sel: the one that is set, for a list that changes something.
+func (t *builderTab) pick(title string, filter bool, items []pickItem, sel int, onPick func(v any) tea.Cmd) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: title, filter: filter, items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd { return onPick(it.Value) }})
 	return nil
 }
 
@@ -489,7 +504,7 @@ func (t *builderTab) pickTable() tea.Cmd {
 			items = append(items, pickItem{Label: o.Name, Detail: string(o.Kind) + schemaSuffix(o.Schema), Value: o.ObjRef})
 		}
 	}
-	return t.pick("Add a table", true, items, func(v any) tea.Cmd { return t.addTable(v.(db.ObjRef)) })
+	return t.pick("Add a table", true, items, 0, func(v any) tea.Cmd { return t.addTable(v.(db.ObjRef)) })
 }
 
 func (t *builderTab) renameTable(i int) tea.Cmd {
@@ -508,16 +523,24 @@ func (t *builderTab) pickJoinKind(i int) tea.Cmd {
 	for _, k := range querybuild.JoinKinds(t.ws.caps.Dialect) {
 		items = append(items, pickItem{Label: k, Detail: details[k], Value: k})
 	}
-	return t.pick("Join "+t.q.Tables[i].Alias, false, items, t.set(func(v string) { t.q.Tables[i].Join = v }))
+	return t.pick("Join "+t.q.Tables[i].Alias, false, items, itemAt(items, orDefault(t.q.Tables[i].Join, "inner")), t.set(func(v string) { t.q.Tables[i].Join = v }))
 }
 
 // pickJoin offers the joins foreign keys suggest, and choosing the columns by hand.
 func (t *builderTab) pickJoin(i int) tea.Cmd {
-	alias := t.q.Tables[i].Alias
+	alias, now := t.q.Tables[i].Alias, t.q.Tables[i].On
 	setOn := func(on []querybuild.On) { t.q.Tables[i].On = on; t.changed() }
 	var items []pickItem
-	for _, on := range querybuild.Suggest(t.q, i, t.infoOf) {
+	sel := -1
+	for k, on := range querybuild.Suggest(t.q, i, t.infoOf) {
+		if slices.Equal(on, now) {
+			sel = k
+		}
 		items = append(items, pickItem{Label: onText(on), Detail: "foreign key", Value: func() tea.Cmd { setOn(on); return nil }})
+	}
+	if sel < 0 && len(now) > 0 {
+		sel = len(items)
+		items = append(items, pickItem{Label: onText(now), Detail: "columns you chose", Value: func() tea.Cmd { return nil }})
 	}
 	pair := func(add bool) func() tea.Cmd {
 		return func() tea.Cmd {
@@ -529,9 +552,13 @@ func (t *builderTab) pickJoin(i int) tea.Cmd {
 					above = append(above, it)
 				}
 			}
-			return t.pick("Join on which column of "+alias+"?", true, mine, func(v any) tea.Cmd {
+			var was querybuild.On // the pair this one takes the place of
+			if !add && len(now) > 0 {
+				was = now[0]
+			}
+			return t.pick("Join on which column of "+alias+"?", true, mine, itemAt(mine, querybuild.Column{Table: alias, Name: was.Column}), func(v any) tea.Cmd {
 				a := v.(querybuild.Column)
-				return t.pick(alias+"."+a.Name+" equals", true, above, func(v any) tea.Cmd {
+				return t.pick(alias+"."+a.Name+" equals", true, above, itemAt(above, querybuild.Column{Table: was.Ref, Name: was.RefColumn}), func(v any) tea.Cmd {
 					b := v.(querybuild.Column)
 					on := querybuild.On{Column: a.Name, Ref: b.Table, RefColumn: b.Name}
 					if add {
@@ -545,10 +572,14 @@ func (t *builderTab) pickJoin(i int) tea.Cmd {
 		}
 	}
 	items = append(items, pickItem{Label: "Choose columns…", Value: pair(false)})
-	if len(t.q.Tables[i].On) > 0 {
-		items = append(items, pickItem{Label: "Add another pair of columns…", Value: pair(true)}, pickItem{Label: "Not joined (cross join)", Value: func() tea.Cmd { setOn(nil); return nil }})
+	if len(now) > 0 {
+		items = append(items, pickItem{Label: "Add another pair of columns…", Value: pair(true)})
 	}
-	return t.pick("Join "+alias+" on", false, items, func(v any) tea.Cmd { return v.(func() tea.Cmd)() })
+	items = append(items, pickItem{Label: "Not joined (cross join)", Value: func() tea.Cmd { setOn(nil); return nil }})
+	if sel < 0 {
+		sel = len(items) - 1
+	}
+	return t.pick("Join "+alias+" on", false, items, sel, func(v any) tea.Cmd { return v.(func() tea.Cmd)() })
 }
 
 func (t *builderTab) columnItems() []pickItem {
@@ -589,7 +620,7 @@ func (t *builderTab) pickColumns() tea.Cmd {
 
 // addFunction adds a count of rows or a function of a column to the select list.
 func (t *builderTab) addFunction() tea.Cmd {
-	return t.pickColumn("Function of which column?", func(c querybuild.Column) tea.Cmd {
+	return t.pickColumn("Function of which column?", querybuild.Column{}, func(c querybuild.Column) tea.Cmd {
 		put := func(agg string) {
 			c.Agg = agg
 			t.q.Columns = append(slices.Clone(t.q.Columns), c)
@@ -600,7 +631,7 @@ func (t *builderTab) addFunction() tea.Cmd {
 			put("count")
 			return nil
 		}
-		return t.pick("Function", false, functionItems()[1:], func(v any) tea.Cmd { put(v.(string)); return nil })
+		return t.pick("Function", false, functionItems()[1:], 0, func(v any) tea.Cmd { put(v.(string)); return nil })
 	})
 }
 
@@ -612,21 +643,48 @@ func functionItems() []pickItem {
 	return items
 }
 
-func (t *builderTab) pickFunction(name string, set func(agg string)) tea.Cmd {
-	if name == "*" {
-		return t.ws.a.say("rows can only be counted")
+// pickFunction changes the function of a column, a filter or a sorting, or its column. A function stays on another column;
+// rows can only be counted.
+func (t *builderTab) pickFunction(c querybuild.Column, set func(c querybuild.Column)) tea.Cmd {
+	items := functionItems()
+	if c.Name == "*" {
+		items = []pickItem{{Label: "count", Value: "count"}}
 	}
-	return t.pick("Function", false, functionItems(), t.set(set))
+	sel := itemAt(items, c.Agg)
+	items = append(items, pickItem{Label: "Another column…", Value: "\x00column"})
+	return t.pick("Function", false, items, sel, func(v any) tea.Cmd {
+		if v != "\x00column" {
+			c.Agg = v.(string)
+			set(c)
+			t.changed()
+			return nil
+		}
+		return t.pickColumn("Another column", c, func(to querybuild.Column) tea.Cmd {
+			switch {
+			case to.Name == "*" && c.Name == "*":
+				to = c
+			case to.Name != "*" && c.Name != "*":
+				to.Agg = c.Agg
+			}
+			set(to)
+			t.changed()
+			return nil
+		})
+	})
 }
 
-// pickColumn picks one column of any table, or the count of rows.
-func (t *builderTab) pickColumn(title string, onPick func(c querybuild.Column) tea.Cmd) tea.Cmd {
+// pickColumn picks one column of any table, or the count of rows; cur is the one that is set.
+func (t *builderTab) pickColumn(title string, cur querybuild.Column, onPick func(c querybuild.Column) tea.Cmd) tea.Cmd {
 	items := append(t.columnItems(), pickItem{Label: "count of rows", Value: querybuild.Column{Table: t.q.Tables[0].Alias, Name: "*", Agg: "count"}})
-	return t.pick(title, true, items, func(v any) tea.Cmd { return onPick(v.(querybuild.Column)) })
+	sel := slices.IndexFunc(items, func(it pickItem) bool {
+		c := it.Value.(querybuild.Column)
+		return c.Name == cur.Name && (c.Table == cur.Table || c.Name == "*")
+	})
+	return t.pick(title, true, items, max(0, sel), func(v any) tea.Cmd { return onPick(v.(querybuild.Column)) })
 }
 
 func (t *builderTab) addFilter(gi int) tea.Cmd {
-	return t.pickColumn("Filter column", func(c querybuild.Column) tea.Cmd {
+	return t.pickColumn("Filter column", querybuild.Column{}, func(c querybuild.Column) tea.Cmd {
 		t.q.Groups = slices.Clone(t.q.Groups)
 		if gi >= len(t.q.Groups) {
 			t.q.Groups = append(t.q.Groups, querybuild.Group{})
@@ -646,11 +704,11 @@ func (t *builderTab) pickOperator(f *querybuild.Filter) tea.Cmd {
 	for _, op := range db.Operators(t.ws.caps.Dialect) {
 		items = append(items, pickItem{Label: op, Value: op})
 	}
-	return t.pick("Filter operator", true, items, t.set(func(op string) { f.Op = op }))
+	return t.pick("Filter operator", true, items, itemAt(items, f.Op), t.set(func(op string) { f.Op = op }))
 }
 
 func (t *builderTab) addSort() tea.Cmd {
-	return t.pickColumn("Sort by", func(c querybuild.Column) tea.Cmd {
+	return t.pickColumn("Sort by", querybuild.Column{}, func(c querybuild.Column) tea.Cmd {
 		t.q.Sort = append(slices.Clone(t.q.Sort), querybuild.Sort{Table: c.Table, Name: c.Name, Agg: c.Agg})
 		t.changed()
 		t.focusOn("s"+strconv.Itoa(len(t.q.Sort)-1), 1)
@@ -732,6 +790,8 @@ func (t *builderTab) sqlView(th Theme, W int) []string {
 func fitCells(cells []bCell, W int) []bCell {
 	cells, ws, room := slices.Clone(cells), make([]int, len(cells)), W
 	for i, c := range cells {
+		c.text = oneLine(c.text)
+		cells[i].text = c.text
 		if c.set != nil {
 			room -= 13
 			continue
@@ -830,7 +890,7 @@ func (t *builderTab) click(x, y int, double bool) tea.Cmd {
 
 func (t *builderTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
-		return strings.Replace(resultHint(th, t.curResult()), "editor", "builder", 1)
+		return strings.Replace(resultHint(th, t.ws.a.d.Keys, t.curResult()), "editor", "builder", 1)
 	}
 	if t.ws.a.w < 120 { // the whole line would not fit the frame and be left out
 		return th.chips("↵", "choose", "M-d", "remove", "M-s", "sql")

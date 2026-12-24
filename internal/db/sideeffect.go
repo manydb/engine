@@ -29,7 +29,8 @@ var sideEffectByDialect = map[string]*regexp.Regexp{
 	"clickhouse": regexp.MustCompile(`(?i)\b(file|url|urlcluster|s3|s3cluster|remote|remotesecure|hdfs|hdfscluster|executable|azureblobstorage|gcs|mysql|postgresql|mongodb|odbc|jdbc|sqlite|input|cluster|clusterallreplicas|deltalake|iceberg|hudi)\s*\(`),
 }
 
-var mysqlSideEffect = regexp.MustCompile(`(?i)\b(load_file|get_lock|release_lock|release_all_locks|sleep|benchmark|sys_exec|sys_eval|into\s+(?:outfile|dumpfile)|load\s+data)\b`)
+// mysqlSideEffect: a function needs its "(" as above, so that a column called sleep is fine. MySQL takes more than \s for a blank there.
+var mysqlSideEffect = regexp.MustCompile(`(?i)\b(load_file|get_lock|release_lock|release_all_locks|sleep|benchmark|sys_exec|sys_eval)[\x00-\x20\x7f-\x{10ffff}]*\(|\b(into\s+(?:outfile|dumpfile)|load\s+data)\b`)
 
 // copyStmtRe is COPY used as a statement keyword (COPY t TO PROGRAM ...), which has no "(" after it.
 var copyStmtRe = regexp.MustCompile(`(?i)^\s*copy\b`)
@@ -48,7 +49,21 @@ func SideEffect(dialect, stmt string) string {
 	if uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	return sideEffectIn(dialect, stripLiterals(dialect, stmt))
+	return anyReading(dialect, stmt, func(text string) string { return sideEffectIn(dialect, text) })
+}
+
+// anyReading is the first thing that check finds in one of the readings of stmt, without its comments and literals.
+func anyReading(lexer, stmt string, check func(text string) string) string {
+	all := readings(lexer, stmt)
+	if len(all) == 0 {
+		return "a comment that not every server reads alike"
+	}
+	for _, r := range all {
+		if fn := check(stripLiterals(r.lexer, r.stmt)); fn != "" {
+			return fn
+		}
+	}
+	return ""
 }
 
 // sideEffectIn is SideEffect on a text that has no comments and literals any more.
@@ -62,7 +77,7 @@ func sideEffectIn(dialect, c string) string {
 	base, _ := cutLexer(dialect)
 	if re := sideEffectByDialect[base]; re != nil {
 		if m := re.FindStringSubmatch(c); m != nil {
-			return strings.ToLower(strings.Join(strings.Fields(m[1]), " "))
+			return strings.ToLower(strings.Join(strings.Fields(strings.Join(m[1:], "")), " "))
 		}
 	}
 	return ""
@@ -85,10 +100,8 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		switch {
-		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash: // MySQL reads 5--3 as 5 - -3
-			for i < len(sql) && sql[i] != '\n' && !(r.cr && sql[i] == '\r') {
-				i++
-			}
+		case c == '-' && strings.HasPrefix(sql[i:], "--") && (!my || i+2 >= len(sql) || sql[i+2] <= ' '), c == '#' && r.hash, r.slashes && strings.HasPrefix(sql[i:], "//"): // MySQL reads 5--3 as 5 - -3
+			i = lineEnd(sql, i, r)
 			b.WriteByte(' ')
 		case my && (strings.HasPrefix(sql[i:], "/*!") || strings.HasPrefix(sql[i:], "/*M!")):
 			// /*!50000 SELECT ... */ runs on MySQL: keep the body, drop only the marker and its version digits (NEW-2)
@@ -121,7 +134,7 @@ func strip(dialect, sql string, name, lit func(text string) string) string {
 			i = tripleEnd(sql, i)
 			b.WriteString("''")
 		case r.pg && c == '\'':
-			esc := escapes(lex, c, pgEscapes(sql, i))
+			esc := escapes(lex, c, pgEscapesIn(lex, sql, i))
 			end := pgString(sql, i, esc)
 			b.WriteString(lit(pgStringValue(sql, i, end, esc)))
 			i = end
@@ -209,10 +222,10 @@ func identByte(c byte) bool {
 
 // escapesRe are the functions that still change something inside a read-only transaction: dblink runs its SQL on a
 // connection of its own, the file functions write on the server, outlivesTx is not undone, sys_exec runs a program,
-// and set_config can turn the read-only setting of the connection off.
+// INTO OUTFILE writes a file on the server, and set_config can turn the read-only setting of the connection off.
 var escapesRe = map[string]*regexp.Regexp{
 	"postgres": regexp.MustCompile(`(?i)\b(dblink\w*|lo_(?:export|import|unlink|create|creat|put|from_bytea|open|truncate\w*)|lowrite|pg_file_\w+|set_config|` + outlivesTx + `)\s*\(`),
-	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(`),
+	"mysql":    regexp.MustCompile(`(?i)\b(sys_exec|sys_eval)\s*\(|\b(into\s+(?:outfile|dumpfile))\b`),
 	"mssql":    regexp.MustCompile(`(?i)\b(openquery|openrowset)\s*\(`),
 	"athena":   regexp.MustCompile(`(?i)\b(system\s*\.\s*query)\s*\(`), // sends its text to the database behind a federated catalog
 }
@@ -231,12 +244,12 @@ func EscapesReadOnly(dialect, stmt string) string {
 	if dialect == "postgres" && uescRe.MatchString(stmt) {
 		return "a unicode-escaped identifier"
 	}
-	return escapesIn(dialect, stripLiterals(lexer, stmt))
+	return anyReading(lexer, stmt, func(text string) string { return escapesIn(dialect, text) })
 }
 
 func escapesIn(dialect, c string) string {
 	if m := escapesRe[dialect].FindStringSubmatch(c); m != nil {
-		return strings.ToLower(m[1])
+		return strings.ToLower(strings.Join(strings.Fields(strings.Join(m[1:], "")), " "))
 	}
 	return ""
 }

@@ -15,6 +15,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	_ "manydb/internal/db/clickhouse"
+	_ "manydb/internal/db/cockroach"
 	_ "manydb/internal/db/duckdb"
 	_ "manydb/internal/db/mariadb"
 	_ "manydb/internal/db/mssql"
@@ -54,14 +55,28 @@ var trips = []trip{
 		`CREATE TABLE T (id int AUTO_INCREMENT PRIMARY KEY, txt text, bin varbinary(9), dt datetime(6), d date, n decimal(10,2), f double, u uuid, g varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED)`,
 		[]string{`INSERT INTO T (txt,bin,dt,d,n,f,u) VALUES ('it''s \\ é', X'00ff27', '2024-01-02 03:04:05.123456', '2024-01-02', -1.50, -0.25, '6f9619ff-8b86-d011-b42d-00c04fc964ff')`, `INSERT INTO T (txt) VALUES (NULL)`},
 		`SELECT id, HEX(bin), CAST(dt AS CHAR), CAST(d AS CHAR), g FROM T ORDER BY id`},
+	{"mysql geometry", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb",
+		`CREATE TABLE T (id int PRIMARY KEY, p point SRID 4326, g geometry, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, ST_GeomFromText('POINT(52.5 13.4)', 4326), ST_GeomFromText('POINT(1234567.5 -2)'), NULL)`, `INSERT INTO T VALUES (2, NULL, ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))', 3857), NULL)`, `INSERT INTO T VALUES (3, NULL, ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),MULTIPOINT(1 2,3 4))'), NULL)`},
+		`SELECT id, HEX(p), HEX(g) FROM T ORDER BY id`},
+	{"mariadb geometry", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb",
+		`CREATE TABLE T (id int PRIMARY KEY, p point, g geometry, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, ST_GeomFromText('POINT(52.5 13.4)', 4326), ST_GeomFromText('POINT(1234567.5 -2)'), NULL)`, `INSERT INTO T VALUES (2, NULL, ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))', 3857), NULL)`, `INSERT INTO T VALUES (3, NULL, ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),MULTIPOINT(1 2,3 4))'), NULL)`},
+		`SELECT id, HEX(p), HEX(g) FROM T ORDER BY id`},
+	{"cockroach geometry", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable",
+		`CREATE TABLE T (id int PRIMARY KEY, p geometry(point,4326), g geometry, gg geography, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, 'SRID=4326;POINT(1.5 2.5)', 'POINT ZM (1 2 3 4)', 'POINT(10 20)', NULL), (2, NULL, 'SRID=3857;POINT M (1 2 3)', 'SRID=4326;LINESTRING(0 0,1 1)', NULL), (3, NULL, 'GEOMETRYCOLLECTION(POINT EMPTY,MULTIPOINT((1 2),(3 4)))', NULL, NULL)`},
+		`SELECT id, encode(ST_AsEWKB(p), 'hex'), encode(ST_AsEWKB(g), 'hex'), encode(ST_AsEWKB(gg), 'hex') FROM T ORDER BY id`},
 	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
 		`CREATE TABLE T (id int IDENTITY(1,1) PRIMARY KEY, txt nvarchar(max), bin varbinary(9), dt datetime, dt2 datetime2, d date, dto datetimeoffset, n decimal(10,2), f float, b bit, g AS (upper(txt)), rv rowversion)`,
 		[]string{`INSERT INTO T (txt,bin,dt,dt2,d,dto,n,f,b) VALUES (N'it''s \ é 日本', 0x00ff27, '2024-01-02T03:04:05.123', '2024-01-02 03:04:05.1234567', '2024-01-02', '2024-01-02 03:04:05.1234567 +05:30', -1.50, -0.25, 1)`, `INSERT INTO T (txt) VALUES (NULL)`},
 		`SELECT id, CONVERT(varchar(40), bin, 1), CONVERT(varchar(40), dt, 126), CONVERT(varchar(40), dt2, 126), CONVERT(varchar(40), d, 126), CONVERT(varchar(40), dto, 126), g FROM T ORDER BY id`},
 	{"clickhouse", "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb",
-		`CREATE TABLE T (id Int64, txt String, dt DateTime, d64 DateTime64(3), d Date, n Decimal(10,2), f Float64, a Array(String), mp Map(String, UInt8), tp Tuple(UInt8, String), m UInt64 MATERIALIZED id * 2) ENGINE = MergeTree ORDER BY id`,
-		[]string{`INSERT INTO T (id,txt,dt,d64,d,n,f,a,mp,tp) VALUES (1, 'it''s \\ é', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123', '2024-01-02', -1.50, -0.25, ['a', 'b''c'], {'k':1}, (1, 'x'))`},
-		`SELECT id, txt, toString(dt), toString(d64), toString(d), toString(a), toString(mp), toString(tp), m FROM T ORDER BY id`},
+		`CREATE TABLE T (id Int64, txt String, dt DateTime, d64 DateTime64(3), d Date, n Decimal(10,2), f Float64, a Array(String), mp Map(String, UInt8), tp Tuple(UInt8, String), fs FixedString(5), nf Nullable(FixedString(5)), fa Array(FixedString(3)), m UInt64 MATERIALIZED id * 2) ENGINE = MergeTree ORDER BY id`,
+		[]string{`INSERT INTO T (id,txt,dt,d64,d,n,f,a,mp,tp) VALUES (1, 'it''s \\ é', '2024-01-02 03:04:05', '2024-01-02 03:04:05.123', '2024-01-02', -1.50, -0.25, ['a', 'b''c'], {'k':1}, (1, 'x'))`,
+			// the server fills a shorter FixedString up with NULs
+			`INSERT INTO T (id,fs,nf,fa) VALUES (2, 'abc', 'é', ['x', 'abc']), (3, 'abcde', NULL, []), (4, '', ' a ', ['']), (5, '=1', '0', ['1']), (6, 'a\\0b', '''\\', [])`},
+		`SELECT id, txt, toString(dt), toString(d64), toString(d), toString(a), toString(mp), toString(tp), hex(fs), hex(nf), arrayMap(x -> hex(x), fa), m FROM T ORDER BY id`},
 	{"oracle", "MANYDB_TEST_URL_ORACLE", "oracle://manydb:manydb@127.0.0.1:51521/FREEPDB1",
 		`CREATE TABLE T (id number GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, txt varchar2(99), bin raw(9), d date, ts timestamp(6), tz timestamp(6) with time zone, n number(10,2), f binary_double)`,
 		[]string{`INSERT INTO T (txt,bin,d,ts,tz,n,f) VALUES ('it''s \ é', HEXTORAW('00ff27'), TIMESTAMP '2024-01-02 03:04:05', TIMESTAMP '2024-01-02 03:04:05.123456', TIMESTAMP '2024-01-02 03:04:05.123456 +05:30', -1.50, -0.25)`, `INSERT INTO T (txt) VALUES (NULL)`},
@@ -97,6 +112,9 @@ func each(t *testing.T, run func(t *testing.T, s db.Session, driver string, ref 
 			defer cancel()
 			s, err := d.Open(ctx, conn, nil)
 			if err != nil {
+				if c.url == "" { // no server that could be down
+					t.Fatal(err)
+				}
 				t.Skipf("%s: %v", c.name, err)
 			}
 			defer s.Close()
@@ -189,6 +207,64 @@ func TestTextRoundTrip(t *testing.T) {
 			}
 			if after := content(t, s, ref, on(c.check)); after != before {
 				t.Errorf("%s: before\n%s\nafter\n%s\nfile\n%s", f, before, after, b.String())
+			}
+		}
+	})
+}
+
+// emptyTrips are tables with NULL, empty and one byte in text and binary columns, with and without NOT NULL.
+var emptyTrips = []trip{
+	{"sqlite", "", "", `CREATE TABLE T (id INTEGER PRIMARY KEY, t TEXT, tn TEXT NOT NULL, b BLOB, bn BLOB NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, quote(t), quote(tn), quote(b), quote(bn) FROM T ORDER BY id`},
+	{"duckdb", "", "", `CREATE TABLE T (id INTEGER PRIMARY KEY, t VARCHAR, tn VARCHAR NOT NULL, b BLOB, bn BLOB NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''::BLOB), (2, '', 'x', ''::BLOB, from_hex('00')), (3, 'x', '', from_hex('41'), ''::BLOB)`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, hex(b), hex(bn) FROM T ORDER BY id`},
+	{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b bytea, bn bytea NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''), (2, '', 'x', '', '\x00'), (3, 'x', '', '\x41', '')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, encode(b, 'hex'), encode(bn, 'hex') FROM T ORDER BY id`},
+	{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b varbinary(9), bn blob NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, HEX(b), HEX(bn) FROM T ORDER BY id`},
+	{"mariadb", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b varbinary(9), bn blob NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, HEX(b), HEX(bn) FROM T ORDER BY id`},
+	{"clickhouse", "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb", `CREATE TABLE T (id Int64, t Nullable(String), tn String, b Nullable(String), bn String) ENGINE = MergeTree ORDER BY id`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''), (2, '', 'x', '', unhex('01')), (3, 'x', '', 'A', '')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, hex(b), hex(bn) FROM T ORDER BY id`},
+	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master", `CREATE TABLE T (id int PRIMARY KEY, t varchar(9), tn varchar(9) NOT NULL, b varbinary(9), bn varbinary(9) NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, 0x), (2, '', 'x', 0x, 0x00), (3, 'x', '', 0x41, 0x)`},
+		`SELECT id, datalength(t), datalength(tn), datalength(b), CONVERT(varchar(40), b, 1), CONVERT(varchar(40), bn, 1) FROM T ORDER BY id`},
+}
+
+// TestEmptyIsNotNull: an empty text and an empty binary value are not NULL after an export and an import, and a NOT NULL
+// column takes its own.
+func TestEmptyIsNotNull(t *testing.T) {
+	was := trips
+	trips = emptyTrips
+	defer func() { trips = was }()
+	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
+		ctx := context.Background()
+		before := content(t, s, ref, on(c.check))
+		o := config.CSV{NullAs: `\N`}
+		for _, f := range []string{"parquet", "json", "csv"} {
+			var b bytes.Buffer
+			if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: export.Format(f), CSV: o, Dialect: s.Caps().Dialect}, &b, nil); err != nil {
+				t.Fatal(err)
+			}
+			query(t, s, on("DROP TABLE T "))
+			query(t, s, on(c.ddl))
+			if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: Source(f), CSV: o, Header: true, Table: ref, Driver: driver}, nil); err != nil {
+				t.Errorf("%s: %v", f, err)
+				query(t, s, on("DROP TABLE T "))
+				query(t, s, on(c.ddl))
+				for _, q := range c.fill {
+					query(t, s, on(q))
+				}
+				continue
+			}
+			if after := content(t, s, ref, on(c.check)); after != before {
+				t.Errorf("%s: before\n%s\nafter\n%s", f, before, after)
 			}
 		}
 	})

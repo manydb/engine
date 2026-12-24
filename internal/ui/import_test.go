@@ -101,6 +101,12 @@ func TestImportOfFilesThatDoNotFit(t *testing.T) {
 	h.press("esc")
 	try("other.csv", "foo,bar\n1,2\n")
 	h.want("Skipped, customers has no column of that name: foo, bar")
+	h.press("right") // foo gets the first column of the table: the line is about bar now (#862)
+	h.want("has no column of that name: bar")
+	h.press("down", "right", "right")
+	h.wantNot("Skipped")
+	h.press("left", "left", "up", "left")
+	h.want("has no column of that name: foo, bar")
 	h.press("enter")
 	h.want("every file column is skipped")
 	if len(h.fake.applied) != 0 {
@@ -109,4 +115,45 @@ func TestImportOfFilesThatDoNotFit(t *testing.T) {
 	h.press("esc")
 	try("some.sql", "INSERT INTO a VALUES (1);\nINSERT INTO b VALUES (2);\n")
 	h.want("statements of some.sql") // the fake does not count them
+}
+
+// #807: a file with semicolons puts its delimiter in the field and says so; the second Enter goes on with what is there.
+func TestImportOffersTheDelimiter(t *testing.T) {
+	for name, file := range map[string]string{"cannot be read": "name;email\n1;\"a, b\"\n", "one column": "name;email\n1;a\n"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "f.csv")
+			if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, back := range []bool{false, true} {
+				h := newHarness(t, nil)
+				h.connect()
+				h.openCustomers()
+				h.run("import")
+				f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+				h.typeText(path)
+				h.press("enter")
+				if !strings.Contains(f.err, `Read with the delimiter ","`) || f.values()["delim"] != ";" || len(h.a.overlays) != 1 {
+					t.Fatalf("%q, delimiter %q", f.err, f.values()["delim"])
+				}
+				if back {
+					for _, fl := range f.fields {
+						if fl.Key == "delim" {
+							fl.Value, fl.edit = ",", newLine(",")
+						}
+					}
+				}
+				h.press("enter")
+				top := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+				switch {
+				case !back && (top == f || top.fields[0].Kind != fHeading):
+					t.Fatalf("the file is not read with the new delimiter: %s", f.err)
+				case back && f.values()["delim"] != ",":
+					t.Fatal("the user's own delimiter was changed again")
+				case back && name == "cannot be read" && (top != f || !strings.Contains(f.err, "bare") || !strings.Contains(f.err, "separated by")):
+					t.Fatalf("the error does not name the delimiter: %s", f.err)
+				}
+			}
+		})
+	}
 }

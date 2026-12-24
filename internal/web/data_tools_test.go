@@ -28,6 +28,9 @@ func TestDataTools(t *testing.T) {
 	if len(e.fake.applied) != 0 || sd["gate"].(map[string]any)["confirm"] != true {
 		t.Fatalf("a diff only plans, and the plan is gated: %v", sd)
 	}
+	if sd["ask"] != "This drops 1 table. This cannot be undone." {
+		t.Errorf("schema diff asks %q", sd["ask"])
+	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/tools/schema-diff", map[string]any{}, "tok"); code != 400 {
 		t.Fatalf("same schema: %d", code)
 	}
@@ -35,6 +38,12 @@ func TestDataTools(t *testing.T) {
 	dd := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "t1"}, "to": map[string]string{"Name": "d2"}})
 	if dd["changes"] != float64(2) || len(stmts(dd)) != 2 {
 		t.Fatalf("data diff: %v", dd)
+	}
+	if dd["ask"] != "This deletes 1 row. This cannot be undone." { // whatever its statement looks like
+		t.Errorf("data diff asks %q for %v", dd["ask"], stmts(dd))
+	}
+	if dd["done"] != "data diff: 1 updated, 1 deleted" && dd["done"] != "data diff: 1 inserted, 1 deleted" {
+		t.Errorf("data diff is announced as %q", dd["done"])
 	}
 	same := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "d2"}, "to": map[string]string{"Name": "d2"}})
 	if same["changes"] != float64(0) {
@@ -55,6 +64,10 @@ func TestDataTools(t *testing.T) {
 	fr := e.ok("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 3, "seed": 7})
 	if len(stmts(fr)) != 3 || fr["seed"] != float64(7) {
 		t.Fatalf("fake rows: %v", fr)
+	}
+	many := e.ok("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 101, "seed": 7})
+	if fr["ask"] != "" || many["ask"] != "A large batch: check the preview before applying." {
+		t.Errorf("fake rows ask %q, 101 of them %q", fr["ask"], many["ask"])
 	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 0}, "tok"); code != 400 {
 		t.Fatalf("n=0: %d", code)
@@ -137,8 +150,11 @@ func TestSchemaDiffWithConnection(t *testing.T) {
 	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2", "to": "other"}); len(p["statements"].([]any)) != 2 {
 		t.Errorf("diff %v", p)
 	}
-	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 { // the same schema name elsewhere is a fair comparison
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 || !strings.Contains(fmt.Sprint(p["same"]), "No differences: the two schemas have the same structure. Not compared: CHECK constraints, triggers") { // the same schema name elsewhere is a fair comparison
 		t.Errorf("same %v", p)
+	}
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2", "to": "other", "text": true}); !strings.HasPrefix(fmt.Sprint(p["text"]), "-- schema diff: ") || p["planId"] != nil { // as in the terminal
+		t.Errorf("text %v", p)
 	}
 	for _, with := range []string{"my", "asks", "nope"} {
 		if code, _ := e.call("POST", path, map[string]any{"from": "public", "with": with, "to": "other"}, "tok"); code < 400 || code >= 500 {
@@ -178,5 +194,26 @@ func TestBulkUpdateOfOracleChar(t *testing.T) {
 		if out := e.ok("POST", "/api/sessions/"+id+"/filters/sql", body); out["where"] != want {
 			t.Errorf("filter SQL: %v, want %s", out["where"], want)
 		}
+	}
+}
+
+// The page reads the open tables again that these statements name (#947).
+func TestWritesOf(t *testing.T) {
+	caps := db.Capabilities{Dialect: "postgres"}
+	for _, c := range []struct {
+		ran    []string
+		want   string
+		undone bool
+	}{
+		{[]string{"SELECT * FROM t"}, "", false}, {[]string{"SELECT 1", "UPDATE t SET a = 1", "DELETE FROM u"}, "UPDATE t SET a = 1|DELETE FROM u", false},
+		{[]string{"BEGIN", "UPDATE t SET a = 1", "ROLLBACK", "UPDATE u SET a = 1"}, "UPDATE u SET a = 1", true}, {[]string{"UPDATE t SET a = 1", "UPDATE t SET a = 1"}, "UPDATE t SET a = 1", false},
+	} {
+		got, undone := writesOf(caps, c.ran)
+		if strings.Join(got, "|") != c.want || undone != c.undone {
+			t.Errorf("%q: %q %v", c.ran, got, undone)
+		}
+	}
+	if got, _ := writesOf(caps, []string{"INSERT INTO t VALUES ('" + strings.Repeat("é", 5000) + "')"}); len(got) != 1 || len(got[0]) > 2000 || !strings.HasPrefix(got[0], "INSERT INTO t ") {
+		t.Errorf("a long statement: %d, %.40q", len(got), got)
 	}
 }

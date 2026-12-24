@@ -36,7 +36,7 @@ func TestBootstrapRunsOnce(t *testing.T) {
 	if n := len(h.a.ws().console.Lines()); n != 1 {
 		t.Fatalf("%d console lines, want the bootstrap statement", n)
 	}
-	h.a.Update(reconnectedMsg{ws: h.a.ws().id, o: &Opened{Sess: h.fake}})
+	h.a.Update(reconnectedMsg{ws: h.a.ws().id, o: &Opened{Sess: h.fake}, on: [2]string{"shop", "public"}})
 	if len(h.fake.execs) != 0 || len(h.a.ws().console.Lines()) != 2 {
 		t.Fatalf("after a reconnect: ran %v, %d console lines", h.fake.execs, len(h.a.ws().console.Lines()))
 	}
@@ -69,4 +69,33 @@ func TestBootstrapOnSQLite(t *testing.T) {
 	if h.a.ws() != nil {
 		t.Fatal("a failing bootstrap statement must refuse the connection")
 	}
+}
+
+// The first thing to read is what to check; the driver's text is below it. A test from the form says the same.
+func TestFailedConnectionStartsWithAdvice(t *testing.T) {
+	h := newHarness(t, nil)
+	c := config.Connection{Name: "lite", Driver: config.SQLite, Database: t.TempDir()}
+	_, err := DefaultConnect(context.Background(), c)
+	h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return nil, err }
+	h.press("enter")
+	h.want("Connection failed")
+	h.want("That path is a folder. Give the path of the SQLite file.")
+	h.want("connect lite: ") // the driver's text, wrapped wherever the path ends
+	h.press("esc")
+	h.pump(h.a.welcome.testConn(c))
+	h.want("Connection test failed: lite")
+	h.want("That path is a folder.")
+}
+
+// What config.toml had out of range is on the start page, and still there once the first connection has said "connected".
+func TestConfigWarningsAreSeen(t *testing.T) {
+	const w = "config.toml: line 2: web.font_size = 5 is out of range (6 to 72, 0 = the default): using 6"
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Warnings = []string{w} })
+	h.pump(h.a.init())
+	h.want("web.font_size = 5 is out of range")
+	h.press("enter")
+	h.want("connected to shop")
+	h.want("web.font_size = 5 is out of range")
+	h.pump(h.a.say("next"))
+	h.wantNot("font_size")
 }

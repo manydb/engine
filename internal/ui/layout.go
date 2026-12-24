@@ -12,12 +12,14 @@ import (
 	"manydb/internal/keymap"
 )
 
-// termState is the App state for terminal focus (finish signals), the last key (passcode idle lock) and
+// termState is the App state for terminal focus (finish signals), the last input of any kind (passcode idle lock) and
 // the mouse (drag in progress, double click detection).
 type termState struct {
 	blurred bool
 	lastKey time.Time
 	mouse   mouseState
+	drawn   drawnDlg // the dialog on top as it was drawn last
+	covered int      // how many lines at the bottom of the body are under a panel (the keys after the prefix, a long notice)
 }
 
 // zen reports whether the active workspace hides its panels and the status line (toggle_panels).
@@ -40,20 +42,10 @@ func (a *App) configuredHints() []string {
 	if len(a.d.Cfg.General.Hints) == 0 {
 		return nil
 	}
-	pre := keymap.Display(a.d.Keys.Prefix)
-	all := a.d.Keys.Bindings(a.context())
 	var pairs []string
 	for _, name := range a.d.Cfg.General.Hints {
-		for _, b := range all {
-			if b.Action != name {
-				continue
-			}
-			key := keymap.Display(b.Key)
-			if !b.NoPrefix {
-				key = pre + " " + key
-			}
-			pairs = append(pairs, key, hintLabel(b.Desc))
-			break
+		if b, ok := a.d.Keys.For(a.context(), name); ok {
+			pairs = append(pairs, a.d.Keys.Text(b), hintLabel(b.Desc))
 		}
 	}
 	return pairs
@@ -111,7 +103,7 @@ func squash(s string) string {
 // focusLabel names the focused pane for the status line's pill ("" on the start page).
 func (w *Workspace) focusLabel() string {
 	switch {
-	case w.focusDetail:
+	case w.detailOn():
 		return "ROW DETAILS"
 	case w.focusSB && w.sb.tab == 1:
 		return "SAVED QUERIES"
@@ -133,6 +125,10 @@ func (w *Workspace) focusLabel() string {
 		return "STRUCTURE"
 	case keymap.FilterBar:
 		return "FILTER"
+	case keymap.Global:
+		if t, ok := w.tab().(*tableTab); ok { // DDL, JSON, TREE
+			return strings.ToUpper(viewNames[t.view])
+		}
 	}
 	return ""
 }

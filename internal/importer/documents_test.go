@@ -2,11 +2,13 @@ package importer
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 func TestDocumentsKeepTheirKeysAndValues(t *testing.T) {
@@ -71,6 +73,18 @@ func TestDocumentMappingEdges(t *testing.T) {
 	if f, _, err := run("partiql", `[{"a":1}]`, Options{CreateTable: true}); err == nil || !strings.Contains(err.Error(), "create it first") || len(f.applied) != 0 {
 		t.Errorf("create on DynamoDB: %v", err)
 	}
+	for _, src := range []Source{"json", "csv"} {
+		f := &fake{dialect: "elasticsearch"}
+		if err := Run(context.Background(), f, strings.NewReader(`{"a":1}`), Options{Source: src, Table: tbl, CreateTable: true}, nil); err == nil || !strings.Contains(err.Error(), "create it first") || len(f.applied) != 0 {
+			t.Errorf("create on Elasticsearch from %s: %v", src, err)
+		}
+	}
+	if f, n, err := run("elasticsearch", `[{"a":[1]},{"b":{"c":"0150"}}]`, Options{}); err != nil || n != 2 || !reflect.DeepEqual(f.plans[0][1].Set, []db.KeyVal{{Col: "b", Val: db.JSONValue(`{"c":"0150"}`)}}) {
+		t.Errorf("documents of Elasticsearch: %d rows, %v, %+v", n, err, f.plans)
+	}
+	if !KeepsFields("elasticsearch", "json") || KeepsFields("elasticsearch", "csv") || !KeepsFields("mongo", "csv") || KeepsFields("postgres", "json") {
+		t.Error("KeepsFields")
+	}
 }
 
 func (f *fake) Objects(context.Context, string) ([]db.Object, error) {
@@ -94,6 +108,108 @@ func TestDynamoBatchesStayBelow4MB(t *testing.T) {
 		}
 		if rows != n {
 			t.Errorf("%s: %d of %d items", source, rows, n)
+		}
+	}
+}
+
+// Nothing between the commas is a field the document does not have, which is what the CSV export writes for one.
+func TestEmptyCSVFieldIsLeftOutOfADocument(t *testing.T) {
+	const in = "id,g,name\nu1,G,Ann\nu2,,Bob\nu3,NIL,\n"
+	run := func(dialect string, o Options) []db.Change {
+		t.Helper()
+		f := &fake{dialect: dialect}
+		o.Source, o.Header, o.Table = "csv", true, tbl
+		if err := Run(context.Background(), f, strings.NewReader(in), o, nil); err != nil {
+			t.Fatal(dialect, err)
+		}
+		return f.plans[0]
+	}
+	kv := func(col string, v any) db.KeyVal { return db.KeyVal{Col: col, Val: v} }
+	for _, d := range []string{"partiql", "mongo", "elasticsearch"} {
+		p := run(d, Options{NullAs: "NIL"})
+		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("name", "Bob")}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", "u3"), kv("g", db.Null)}) {
+			t.Errorf("%s: %+v", d, p)
+		}
+		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("name", "Bob")}) {
+			t.Errorf("%s, empty is NULL: %+v", d, p[1].Set)
+		}
+	}
+	if p := run("postgres", Options{}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", ""), kv("name", "Bob")}) {
+		t.Errorf("postgres: %+v", p[1].Set)
+	}
+}
+
+func parquetFile(t *testing.T, cols []string, rows ...[]any) string {
+	t.Helper()
+	res := &db.Result{Rows: rows}
+	for _, c := range cols {
+		res.Columns = append(res.Columns, db.ResultColumn{Name: c})
+	}
+	var b strings.Builder
+	if err := export.Write(&b, res, export.Options{Format: "parquet"}); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// The Parquet export writes NULL for a field the document does not have. An empty text is one there, not a missing field.
+func TestNullInAParquetFileIsLeftOutOfADocument(t *testing.T) {
+	in := parquetFile(t, []string{"id", "g", "age"}, []any{"u1", "G", int64(5)}, []any{"u2", nil, nil}, []any{"u3", "", int64(0)}, []any{"u4", "NIL", nil})
+	run := func(dialect string, o Options) []db.Change {
+		t.Helper()
+		f := &fake{dialect: dialect}
+		o.Source, o.Table = "parquet", tbl
+		if err := Run(context.Background(), f, strings.NewReader(in), o, nil); err != nil {
+			t.Fatal(dialect, err)
+		}
+		return f.plans[0]
+	}
+	kv := func(col string, v any) db.KeyVal { return db.KeyVal{Col: col, Val: v} }
+	for _, d := range []string{"partiql", "mongo", "elasticsearch"} {
+		text, zero := func(s string) any { return db.JSONValue(`"` + s + `"`) }, any(int64(0)) // the file has types
+		if d == "elasticsearch" {                                                              // where the mapping decides
+			text, zero = func(s string) any { return s }, "0"
+		}
+		p := run(d, Options{NullAs: "NIL"})
+		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", text("u2"))}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", text("u3")), kv("g", text("")), kv("age", zero)}) || !reflect.DeepEqual(p[3].Set, []db.KeyVal{kv("id", text("u4")), kv("g", db.Null)}) {
+			t.Errorf("%s: %+v", d, p)
+		}
+		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", text("u2")), kv("g", db.Null), kv("age", db.Null)}) || !reflect.DeepEqual(p[2].Set[1], kv("g", db.Null)) {
+			t.Errorf("%s, empty is NULL: %+v", d, p)
+		}
+	}
+	if p := run("postgres", Options{}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("age", db.Null)}) {
+		t.Errorf("postgres: %+v", p[1].Set)
+	}
+}
+
+// picky refuses a row whose id is bad, as DynamoDB's planner does with one that has no key.
+type picky struct{ *fake }
+
+func (p picky) Plan(ch []db.Change) ([]db.Statement, error) {
+	for _, c := range ch {
+		if len(c.Set) == 0 || c.Set[0].Col != "id" {
+			return nil, errors.New("needs an id")
+		}
+	}
+	return p.fake.Plan(ch)
+}
+
+func TestRefusedDocumentIsNamed(t *testing.T) {
+	for _, e := range []struct {
+		source Source
+		in     string
+		want   string
+	}{
+		{"csv", "id,v\n1,\"two\nlines\"\n2,b\n3,c\n,d\n5,e\n", "line 6: needs an id (processed 2 rows; rows before the failure were committed)"},
+		{"csv", "id,v\n1,a\n,d\n", "line 3: needs an id"},
+		{"json", `[{"id":1},{"id":2},{"id":3},{"v":4}]`, "row 4: needs an id (processed 2 rows; rows before the failure were committed)"},
+		{"parquet", parquetFile(t, []string{"id", "v"}, []any{"1", "a"}, []any{"2", "b"}, []any{"3", "c"}, []any{nil, "d"}), "row 4: needs an id (processed 2 rows; rows before the failure were committed)"},
+	} {
+		f := &fake{dialect: "partiql"}
+		err := Run(context.Background(), picky{f}, strings.NewReader(e.in), Options{Source: e.source, Header: true, Table: tbl, Batch: 2}, nil)
+		if err == nil || err.Error() != e.want {
+			t.Errorf("%s: %v, want %s", e.source, err, e.want)
 		}
 	}
 }

@@ -85,3 +85,20 @@ func TestACancelledWriteIsNotSaved(t *testing.T) {
 		}
 	}
 }
+
+func TestAtomicFollowsTheEngine(t *testing.T) {
+	e := engine()
+	ddl := []db.Statement{{Text: "UPDATE t SET a = 1"}, {Text: "CREATE TABLE x (a int)"}}
+	s := session(e, NewSQL(sql.OpenDB(breaking{}), SQLOptions{Dialect: "postgres"}), nil)
+	if !db.Atomic(s, ddl) {
+		t.Error("DDL is rolled back with the rest")
+	}
+	e.Autocommit = IsDDL
+	if db.Atomic(s, ddl) || !db.Atomic(s, ddl[:1]) {
+		t.Error("DDL commits by itself")
+	}
+	e.Caps.Transactions = false
+	if db.Atomic(s, ddl[:1]) {
+		t.Error("the engine has no transactions")
+	}
+}

@@ -28,7 +28,10 @@ func userLabel(u db.User) string {
 
 func (w *Workspace) usersAction() tea.Cmd {
 	ua, ok := w.sess.(db.UserAdmin)
-	if !ok || !w.caps.Users {
+	if no, ok := w.refused("users"); ok {
+		return no
+	}
+	if !ok {
 		return w.a.say("user management is not supported by %s", w.conn.Driver)
 	}
 	if err := w.elsewhere(); err != nil {
@@ -219,7 +222,7 @@ func (w *Workspace) grantForm(ua db.UserAdmin, u db.User, kind, obj, privs, cols
 }
 
 // attrChanges turns the ticked boxes into changes: PostgreSQL flips flags (NOLOGIN to clear one),
-// MySQL grants the new global privileges and revokes the cleared ones.
+// MySQL revokes the cleared global privileges and then grants the new ones: REVOKE ALL also takes what was just granted.
 func (w *Workspace) attrChanges(u db.User, items []checkItem) []db.UserChange {
 	have := map[string]bool{}
 	for _, a := range u.Attrs {
@@ -245,11 +248,11 @@ func (w *Workspace) attrChanges(u db.User, items []checkItem) []db.UserChange {
 		return []db.UserChange{{Kind: "attrs", User: db.User{Name: u.Name, Attrs: attrs}}}
 	}
 	var out []db.UserChange
-	if len(add) > 0 {
-		out = append(out, db.UserChange{Kind: "attrs", User: db.User{Name: u.Name, Host: u.Host, Attrs: add}})
-	}
 	if len(del) > 0 {
 		out = append(out, db.UserChange{Kind: "revoke", User: u, Grant: db.Grant{Object: "*.*", Privs: del}})
+	}
+	if len(add) > 0 {
+		out = append(out, db.UserChange{Kind: "attrs", User: db.User{Name: u.Name, Host: u.Host, Attrs: add}})
 	}
 	return out
 }

@@ -265,6 +265,23 @@ func TestDMLStatsAndMessages(t *testing.T) {
 	}
 }
 
+// A block is one statement for the server, and what it returns is a result and not a message (#583).
+func TestBlockResult(t *testing.T) {
+	f, srv := newFake(t)
+	f.reply = func(_ string, w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"code":"090001","statementHandle":"h","resultSetMetaData":{"rowType":[{"name":"anonymous block","type":"text"}],"partitionInfo":[{"rowCount":1}]},"data":[["ann@example.com"]]}`))
+	}
+	s := open(t, srv, nil)
+	const block = "BEGIN LET x := (SELECT email FROM c LIMIT 1); RETURN x; END"
+	res, err := s.Exec(ctx, block, 10)
+	if err != nil || !res.HasRows || len(res.Rows) != 1 || res.Rows[0][0] != "ann@example.com" || res.Message != "" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if got, body, _ := f.last(); got != block || body["parameters"] != nil {
+		t.Errorf("sent %q %v", got, body)
+	}
+}
+
 func TestWaitThrottleErrorsAndCancel(t *testing.T) {
 	f, srv := newFake(t)
 	s := open(t, srv, nil)
@@ -446,7 +463,7 @@ func TestCatalog(t *testing.T) {
 	if c, err := s.Columns(ctx, db.ObjRef{Name: "GHOST"}); err != nil || len(c) != 0 {
 		t.Errorf("missing table: %v %v", c, err)
 	}
-	if d, err := s.DDL(ctx, db.ObjRef{Name: "T", Kind: db.KindTable}); err != nil || d != "create or replace TABLE T (ID NUMBER);" {
+	if d, err := s.DDL(ctx, db.ObjRef{Name: "T", Kind: db.KindTable}); err != nil || d != `create or replace TABLE "PUBLIC".T (ID NUMBER);` {
 		t.Errorf("ddl %q %v", d, err)
 	}
 	if stmt, _, _ := f.last(); stmt != `SELECT GET_DDL('TABLE', '"DB1"."PUBLIC"."T"')` {

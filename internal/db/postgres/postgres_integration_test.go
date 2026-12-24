@@ -84,6 +84,12 @@ func TestIntegrationMetadata(t *testing.T) {
 	if !has(schemas, "public") || !has(schemas, "app") || has(schemas, "pg_catalog") || has(schemas, "information_schema") {
 		t.Errorf("schemas %v", schemas)
 	}
+	if own := must(db.SystemSchemas(ctx, s)); !slices.Equal(own, []string{"information_schema", "pg_catalog"}) {
+		t.Errorf("system schemas %v", own)
+	}
+	if !slices.ContainsFunc(must(s.Objects(ctx, "pg_catalog")), func(o db.Object) bool { return o.Name == "pg_class" && o.Kind == db.KindTable }) {
+		t.Error("pg_catalog lists no pg_class")
+	}
 
 	objs := must(s.Objects(ctx, "public"))
 	byName := map[string]db.Object{}
@@ -156,8 +162,8 @@ func TestIntegrationMetadata(t *testing.T) {
 			}
 		}
 	}
-	ddl("orders", db.KindTable, `CREATE TABLE "public"."orders"`, `"id" integer DEFAULT nextval('orders_id_seq'::regclass) NOT NULL`, `"total" numeric(10,2) NOT NULL`, "PRIMARY KEY (id)",
-		"FOREIGN KEY (customer_id) REFERENCES customers(id) ON UPDATE CASCADE ON DELETE CASCADE", "CREATE INDEX orders_status_idx ON public.orders USING btree (status);")
+	ddl("orders", db.KindTable, `CREATE TABLE "public"."orders"`, `"id" integer DEFAULT nextval('public.orders_id_seq'::regclass) NOT NULL`, `"total" numeric(10,2) NOT NULL`, "PRIMARY KEY (id)",
+		"FOREIGN KEY (customer_id) REFERENCES public.customers(id) ON UPDATE CASCADE ON DELETE CASCADE", "CREATE INDEX orders_status_idx ON public.orders USING btree (status);")
 	ddl("customers", db.KindTable, "UNIQUE (email)")
 	ddl("paid_orders", db.KindView, `CREATE OR REPLACE VIEW "public"."paid_orders" AS`, "status = 'paid'")
 	ddl("order_totals", db.KindMatView, "CREATE MATERIALIZED VIEW", "sum(total)")
@@ -364,8 +370,8 @@ func TestIntegrationDateKeys(t *testing.T) {
 	}
 	run("CREATE TABLE " + name + " (d date, ts timestamp, note text, PRIMARY KEY (d, ts))")
 	t.Cleanup(func() { s.Exec(ctx, "DROP TABLE "+name, 0) })
-	run("INSERT INTO " + name + " VALUES ('2020-01-02', '2020-01-02', ''), ('0044-03-15 BC', '2020-01-02 03:04:05', ''), ('infinity', '2020-01-02', '')")
-	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "d"}}})
+	run("INSERT INTO " + name + " VALUES ('2020-01-02', '2020-01-02', ''), ('0044-03-15 BC', '2020-01-02 03:04:05', ''), ('infinity', '2020-01-02', ''), ('infinity', '0044-03-15 01:02:03 BC', '')")
+	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "d"}, {Column: "ts", Desc: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,11 +386,11 @@ func TestIntegrationDateKeys(t *testing.T) {
 			t.Errorf("%v: %v", row, err)
 		}
 	}
-	if want := []string{"0044-03-15 BC | 2020-01-02 03:04:05", "2020-01-02 | 2020-01-02 00:00:00", "infinity | 2020-01-02 00:00:00"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"0044-03-15 BC | 2020-01-02 03:04:05", "2020-01-02 | 2020-01-02 00:00:00", "infinity | 2020-01-02 00:00:00", "infinity | 0044-03-15 01:02:03 BC"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if n := run("SELECT count(*) FROM " + name + " WHERE note = 'found'").Rows[0][0]; n != int64(3) {
-		t.Errorf("%v of 3 rows were found by their key", n)
+	if n := run("SELECT count(*) FROM " + name + " WHERE note = 'found'").Rows[0][0]; n != int64(4) {
+		t.Errorf("%v of 4 rows were found by their key", n)
 	}
 }
 
@@ -582,8 +588,8 @@ func TestIntegrationSerialDDL(t *testing.T) {
 	must(s.Exec(ctx, "CREATE SEQUENCE "+name+"_s", 0))
 	must(s.Exec(ctx, "CREATE TABLE "+name+" (id serial PRIMARY KEY, n integer NOT NULL DEFAULT nextval('"+name+"_s'))", 0))
 	ddl := must(s.Script(ctx, db.ScriptCreate, db.ObjRef{Name: name, Kind: db.KindTable}))
-	if !strings.Contains(ddl, `"id" integer DEFAULT nextval('`+name+`_id_seq'::regclass) NOT NULL`) || !strings.Contains(ddl, "CREATE SEQUENCE IF NOT EXISTS ") ||
-		!strings.Contains(ddl, " OWNED BY ") || !strings.Contains(ddl, "DEFAULT nextval('"+name+"_s'::regclass)") {
+	if !strings.Contains(ddl, `"id" integer DEFAULT nextval('public.`+name+`_id_seq'::regclass) NOT NULL`) || !strings.Contains(ddl, "CREATE SEQUENCE IF NOT EXISTS ") ||
+		!strings.Contains(ddl, " OWNED BY ") || !strings.Contains(ddl, "DEFAULT nextval('public."+name+"_s'::regclass)") {
 		t.Fatalf("ddl:\n%s", ddl)
 	}
 	// the copy must run where the serial's sequence does not exist (dropping the table drops it)
@@ -957,5 +963,76 @@ func TestIntegrationSetNullColumnsAndLostIndexes(t *testing.T) {
 	}
 	if ddl, err := s.DDL(ctx, ref); err != nil || !strings.Contains(ddl, "ON UPDATE CASCADE ON DELETE SET NULL (b2) DEFERRABLE") || !strings.Contains(ddl, "k_stay") {
 		t.Errorf("%s (%v)", ddl, err)
+	}
+}
+
+// A session that is idle in a transaction runs nothing that could be cancelled: it has to be ended to free its locks,
+// and only when the user was told so.
+func TestIntegrationKillIdleInTransaction(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	tbl := tempName()
+	must(s.Exec(ctx, "CREATE TABLE "+tbl+" AS SELECT 5 AS id, 'a'::text AS v", 0))
+	t.Cleanup(func() { s.Exec(context.Background(), "DROP TABLE "+tbl, 0) })
+	holder := must(s.(db.Pinner).Pin(ctx))
+	defer holder.Close()
+	must(holder.Exec(ctx, "BEGIN", 0))
+	pid := must(holder.Exec(ctx, "UPDATE "+tbl+" SET v = 'locked' WHERE id = 5 RETURNING pg_backend_pid()::text", 0)).Rows[0][0].(string)
+
+	pl := s.(db.ProcessLister)
+	find := func() *db.ProcessInfo {
+		for _, p := range must(pl.Processes(ctx)) {
+			if p.ID == pid {
+				return &p
+			}
+		}
+		return nil
+	}
+	if p := find(); p == nil || !p.Ends || !p.Idle || p.State != "idle in transaction" {
+		t.Fatalf("listed as %+v", p)
+	}
+	if err := pl.Kill(ctx, pid); err == nil || !strings.Contains(err.Error(), "holds its transaction open") || find() == nil {
+		t.Errorf("Kill, which was only asked to stop a statement: %v", err)
+	}
+	if err := db.EndProcess(ctx, pl, pid, true); err != nil {
+		t.Fatal(err)
+	}
+	if p := find(); p != nil {
+		t.Errorf("still there: %+v", p)
+	}
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := s.Exec(lctx, "UPDATE "+tbl+" SET v = 'x' WHERE id = 5", 0); err != nil {
+		t.Errorf("the lock is still held: %v", err)
+	}
+	for _, ends := range []bool{false, true} {
+		if err := db.EndProcess(ctx, pl, pid, ends); err == nil || !strings.Contains(err.Error(), "no such process") {
+			t.Errorf("gone, ends %v: %v", ends, err)
+		}
+	}
+
+	// a session that runs a statement again by now is not ended
+	busy := must(s.(db.Pinner).Pin(ctx))
+	defer busy.Close()
+	pid = must(busy.Exec(ctx, "SELECT pg_backend_pid()::text", 0)).Rows[0][0].(string)
+	done := make(chan error, 1)
+	go func() { _, err := busy.Exec(ctx, "SELECT pg_sleep(20)", 0); done <- err }()
+	for i := 0; i < 50 && find() == nil; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := db.EndProcess(ctx, pl, pid, true); err == nil || !strings.Contains(err.Error(), "not idle in a transaction any more (active)") {
+		t.Errorf("%v", err)
+	}
+	if err := pl.Kill(ctx, pid); err != nil {
+		t.Error(err)
+	}
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "canceling statement") {
+		t.Errorf("the statement: %v", err)
+	}
+	if _, err := busy.Exec(ctx, "SELECT 1", 0); err != nil {
+		t.Errorf("its session: %v", err)
+	}
+	if err := pl.Kill(ctx, pid); err == nil || !strings.Contains(err.Error(), "ended already") {
+		t.Errorf("idle: %v", err)
 	}
 }

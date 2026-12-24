@@ -21,6 +21,9 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 	if spec.Kind == "" {
 		spec.Kind = "bar"
 	}
+	if err := board.CheckReads(w.caps.Lexer(), board.FromChart("chart", rv.stmt, spec).Panels...); err != nil {
+		return w.a.fail(err)
+	}
 	w.a.push(newForm("Add to Metrics Board", []formField{{Key: "name", Label: "Board name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
 		if name == "" {
@@ -166,7 +169,7 @@ func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 		case q == "":
 			return fmt.Errorf("a read-only query is required")
 		}
-		return nil
+		return board.CheckReads(w.caps.Lexer(), board.Panel{Title: strings.TrimSpace(v["title"]), Kind: k, Query: q, Options: splitList(v["options"])})
 	}
 	w.a.push(f)
 	return nil
@@ -233,7 +236,9 @@ type boardView struct {
 	res     map[string]board.PanelResult // by panel title
 	sel     int                          // the highlighted panel (tab / shift+tab move it)
 	running bool
-	queued  func() tea.Cmd // a run asked for while one was running: it starts when that one ends
+	since   time.Time          // when the run on its way began
+	stop    context.CancelFunc // cancels it, on the server too
+	queued  func() tea.Cmd     // a run asked for while one was running: it starts when that one ends
 	closed  bool
 	at      time.Time
 	failure string // why the board could not run at all
@@ -249,8 +254,8 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 			v.vals[p.Var] = p.Default
 		}
 	}
-	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: func() { v.closed = true }}
-	d.lines = v.lines
+	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: v.close}
+	d.lines, d.focus, d.scrolled, d.pick = v.lines, v.focus, v.scrolled, v.pick
 	step := func(d int) func() tea.Cmd {
 		return func() tea.Cmd {
 			if n := len(b.Panels); n > 0 {
@@ -269,6 +274,21 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 	}
 	w.a.push(d)
 	return tea.Batch(v.run(), v.tick())
+}
+
+// close: nobody waits for what still runs any more, so the server need not go on with it.
+func (v *boardView) close() {
+	v.closed = true
+	if v.stop != nil {
+		v.stop()
+	}
+}
+
+// begin marks a run as on its way and gives it a context that ends with the board, or after a minute.
+func (v *boardView) begin() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	v.running, v.since, v.stop = true, time.Now(), cancel
+	return ctx, cancel
 }
 
 // session is where the board runs: the workspace's, or the open connection the board names.
@@ -317,10 +337,9 @@ func (v *boardView) run() tea.Cmd {
 	if sess == nil {
 		return nil
 	}
-	v.running = true
 	b, vals := v.b, v.valsCopy()
+	ctx, cancel := v.begin()
 	return liveCmd(func() func() tea.Cmd {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		res := board.Run(ctx, sess, b, vals, 100)
 		return func() tea.Cmd {
@@ -436,10 +455,9 @@ func (v *boardView) runPanels(ps []board.Panel) tea.Cmd {
 	if sess == nil {
 		return nil
 	}
-	v.running = true
 	b, vals := v.b, v.valsCopy()
+	ctx, cancel := v.begin()
 	return liveCmd(func() func() tea.Cmd {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		seen := map[string]bool{}
 		var out []board.PanelResult
@@ -462,10 +480,75 @@ func (v *boardView) runPanels(ps []board.Panel) tea.Cmd {
 
 const tileH = 8
 
+// boardCols is how many panels stand side by side at text width W.
+func boardCols(W int) int {
+	if W >= 100 {
+		return 2
+	}
+	return 1
+}
+
+// rowLines are the lines of a row of panels in what lines draws; the first row takes the head with it.
+func rowLines(row int) (from, to int) {
+	from = 2 + row*(tileH+2)
+	if to = from + tileH + 2; row == 0 {
+		from = 0
+	}
+	return from, to
+}
+
+// focus is where the highlighted panel is drawn.
+func (v *boardView) focus(W int) (from, to int) { return rowLines(v.sel / boardCols(W)) }
+
+// pick moves the highlight to the panel drawn there.
+func (v *boardView) pick(W, x, y int) bool {
+	if v.failure != "" { // no panels on screen
+		return false
+	}
+	cols := boardCols(W)
+	for i := range v.b.Panels {
+		from, to := rowLines(i / cols)
+		if tw := W / cols; y >= from && y < to && x >= i%cols*tw && x < (i%cols+1)*tw-1 {
+			v.sel = i
+			return true
+		}
+	}
+	return false
+}
+
+// scrolled moves the highlight, which Enter acts on, to the nearest panel that is wholly on the screen, or, in a low
+// window, to the one that shows most below its title.
+func (v *boardView) scrolled(W, top, vis int) {
+	cols, n := boardCols(W), len(v.b.Panels)
+	if n == 0 {
+		return
+	}
+	at, best, seen := v.sel/cols, 0, -1
+	for row := 0; row*cols < n; row++ {
+		_, to := rowLines(row)
+		title := to - tileH - 2
+		s := min(to, top+vis) - max(title, top)
+		if title >= top && s > 0 {
+			s += tileH + 2 // it carries the mark
+		}
+		if s > seen || s == seen && max(row-at, at-row) < max(best-at, at-best) {
+			best, seen = row, s
+		}
+	}
+	v.sel = min(best*cols+v.sel%cols, n-1)
+}
+
 func (v *boardView) lines(th Theme, W int) []string {
 	state := "running…"
-	if !v.running && !v.at.IsZero() {
-		state = "updated " + v.at.Format("15:04:05")
+	if s := int(time.Since(v.since).Seconds()); v.running && s >= 2 {
+		state = fmt.Sprintf("running for %d s…", s)
+	}
+	if !v.at.IsZero() { // the numbers on screen are from then
+		if at := "updated " + v.at.Format("15:04:05"); v.running {
+			state = at + " · " + state
+		} else {
+			state = at
+		}
 	}
 	if v.b.RefreshSecs > 0 {
 		state += fmt.Sprintf(" · refresh every %ds", v.b.RefreshSecs)
@@ -481,10 +564,7 @@ func (v *boardView) lines(th Theme, W int) []string {
 	if v.failure != "" {
 		return append(out, th.Err.Render("  "+v.failure))
 	}
-	cols := 1
-	if W >= 100 {
-		cols = 2
-	}
+	cols := boardCols(W)
 	tw := W / cols
 	ps := v.b.Panels
 	for i := 0; i < len(ps); i += cols {
@@ -540,12 +620,12 @@ func tile(th Theme, r *board.PanelResult, tw int, sel bool) []string {
 		body = centered(orDefault(r.Number, "–"))
 	case r.Panel.Kind == "bar" || r.Panel.Kind == "line":
 		rv := &resultView{raw: r.Result, stmt: "-- " + r.Panel.Kind + "chart " + r.Panel.Chart}
-		body = chartLines(th, rv, iw, tileH+1)[1:] // drop the "g: back to the grid" header meant for the results pane
+		body = chartLines(th, rv, "", iw, tileH+1)[1:] // drop the header meant for the results pane
 	default:
 		cw := max(4, iw/max(1, len(r.Result.Columns))-1)
 		var hd []string
 		for _, c := range r.Result.Columns {
-			hd = append(hd, fit(c.Name, cw))
+			hd = append(hd, fit(oneLine(c.Name), cw))
 		}
 		body = []string{th.Dim.Render(strings.Join(hd, " "))}
 		for _, row := range r.Result.Rows {

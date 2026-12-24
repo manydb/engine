@@ -22,7 +22,7 @@ type Pinner interface {
 // shortcut: the subquery re-runs the statement per page; it serves results without an open Cursor.
 func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 	d, ok := DialectFor(dialect)
-	if !ok || limit <= 0 || offset < 0 || !IsReadOnly(dialect, stmt) {
+	if !ok || limit <= 0 || offset < 0 || !IsReadOnly(dialect, stmt) || SeveralReads(dialect, stmt) {
 		return "", false
 	}
 	ts := scan(dialect, stmt)
@@ -87,6 +87,15 @@ func LimitStatement(dialect, stmt string, n int) (string, bool) {
 		return stmt, false
 	}
 	return parts[0].Text + "\nLIMIT " + strconv.Itoa(n), true // on its own line: the statement may end in a comment
+}
+
+// Unsortable are the column types an engine cannot put in ORDER BY.
+var Unsortable = map[string][]string{
+	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
+	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
+	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry", "vector", "anydata"},
+	"athena":   {"map", "array", "struct", "uniontype"},
+	"influxql": {"tag", "float", "integer", "unsigned", "boolean", "string"}, // only time
 }
 
 // Loose says that res, a page of rows that only q.Sort puts in order, may share rows with another page: it is one of

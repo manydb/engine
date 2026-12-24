@@ -199,3 +199,64 @@ func TestApplyValuesRefusesWhatLoadRejects(t *testing.T) {
 		t.Fatalf("file changed: %q", b)
 	}
 }
+
+// Every number of the settings editor, at the values that ended the program (a negative indent), ended every statement
+// or locked the page at once (a timer that overflows), or left a page nobody can read.
+func TestNumbersOutOfRange(t *testing.T) {
+	const huge = "9223372036854775807"
+	for _, c := range []struct {
+		key, val string
+		want     string // part of the refusal; "" = accepted
+	}{
+		{"editor.indent_width", "-1", "editor.indent_width must be 1 to 16"},
+		{"editor.indent_width", "17", "editor.indent_width must be 1 to 16"},
+		{"editor.indent_width", huge, "editor.indent_width must be 1 to 16"},
+		{"editor.indent_width", "0", ""},
+		{"editor.indent_width", "1", ""},
+		{"editor.indent_width", "16", ""},
+		{"general.row_limit", "-1", "general.row_limit must be > 0"},
+		{"general.row_limit", "0", "general.row_limit must be > 0"},
+		{"general.row_limit", huge, "general.row_limit must be at most 1000000000"},
+		{"general.row_limit", "1000000", ""},
+		{"general.query_timeout_secs", "-1", "general.query_timeout_secs must be >= 0"},
+		{"general.query_timeout_secs", "2147484", "general.query_timeout_secs must be at most 2147483"},
+		{"general.query_timeout_secs", huge, "general.query_timeout_secs must be at most 2147483"},
+		{"general.query_timeout_secs", "0", ""},
+		{"general.query_timeout_secs", "2147483", ""},
+		{"security.lock_after_mins", "-1", "security.lock_after_mins must be >= 0"},
+		{"security.lock_after_mins", "35792", "security.lock_after_mins must be at most 35791"},
+		{"security.lock_after_mins", huge, "security.lock_after_mins must be at most 35791"},
+		{"security.lock_after_mins", "0", ""},
+		{"security.lock_after_mins", "35791", ""},
+		{"web.font_size", "-1", "web.font_size must be 6 to 72"},
+		{"web.font_size", "1", "web.font_size must be 6 to 72"},
+		{"web.font_size", huge, "web.font_size must be 6 to 72"},
+		{"web.font_size", "0", ""},
+		{"web.font_size", "13", ""},
+		// no harm in these: 0 or less means none, and nothing is made at that size
+		{"general.recent_files", "-1", ""},
+		{"general.recent_files", "0", ""},
+		{"general.recent_files", huge, ""},
+		{"general.estimate_count_over", "-1", ""},
+		{"general.estimate_count_over", "0", ""},
+		{"general.estimate_count_over", huge, ""},
+	} {
+		p := filepath.Join(t.TempDir(), "config.toml")
+		err := ApplyValues(p, map[string]string{c.key: c.val})
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s = %s: got %v, want %q", c.key, c.val, err, c.want)
+		}
+	}
+	tested := map[string]bool{"editor.indent_width": true, "general.row_limit": true, "general.query_timeout_secs": true, "security.lock_after_mins": true,
+		"web.font_size": true, "general.recent_files": true, "general.estimate_count_over": true}
+	for _, f := range Schema(Defaults()) {
+		if f.Type == "int" && !tested[f.Key] {
+			t.Errorf("%s is a number without a range here: what do a negative, a zero and a huge value do?", f.Key)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "config.toml")
+	os.WriteFile(p, []byte("[editor]\nindent_width = 0\n"), 0o600)
+	if c, err := Load(p); err != nil || c.Editor.IndentWidth != 4 {
+		t.Errorf("indent_width = 0 is the default: got %d, %v", c.Editor.IndentWidth, err)
+	}
+}

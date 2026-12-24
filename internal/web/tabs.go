@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"manydb/internal/store"
 	"net/http"
 )
@@ -28,9 +29,18 @@ func (s *Server) putTabs(r *http.Request) (any, error) {
 	if c == "" {
 		return nil, bad("conn is required")
 	}
-	var tabs []store.OpenTab
-	if err := decode(r, &tabs); err != nil {
+	var body json.RawMessage
+	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	return nil, s.o.State.SetOpenTabs(c, tabs)
+	c = s.connName(r, c)
+	var tabs []store.OpenTab
+	if len(body) == 0 || json.Unmarshal(body, &tabs) == nil { // a page that does not say what it read replaces the list
+		return nil, s.o.State.SetOpenTabs(c, tabs)
+	}
+	var req struct{ Was, Tabs []store.OpenTab } // Was: the list this page read or saved last
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, bad("invalid JSON: %v", err)
+	}
+	return nil, s.o.State.MergeOpenTabs(c, req.Was, req.Tabs)
 }

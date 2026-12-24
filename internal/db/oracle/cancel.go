@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -67,13 +66,15 @@ func (d *lastDial) DialContext(ctx context.Context, network, addr string) (net.C
 
 type conn struct {
 	*goora.Connection
-	raw    net.Conn
-	closed atomic.Bool
-	inTx   atomic.Bool
-	prints bool        // DBMS_OUTPUT is on
-	reader *goora.Stmt // readOutput
-	open   bool        // a statement outside inTx may have left a transaction open
-	stale  bool        // its buffer may hold lines of a statement whose output nobody took
+	raw       net.Conn
+	closed    atomic.Bool
+	inTx      atomic.Bool
+	prints    bool        // DBMS_OUTPUT is on
+	reader    *goora.Stmt // readOutput
+	describer *goora.Stmt // describeQuery
+	blind     bool        // describeQuery does not work for this account
+	open      bool        // a statement outside inTx may have left a transaction open
+	stale     bool        // its buffer may hold lines of a statement whose output nobody took
 }
 
 // IsValid keeps a closed connection out of the pool.
@@ -171,7 +172,11 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	end, p := c.watch(ctx), printedOf(ctx)
 	c.before(p)
-	r, err := c.query(ctx, query, args)
+	send, err := c.sent(ctx, p, query)
+	var r driver.Rows
+	if err == nil {
+		r, err = c.query(ctx, send.text, args)
+	}
 	if err != nil {
 		c.after(p, query, err)
 	} else if p == nil {
@@ -179,14 +184,11 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	} else { // its output is read when its rows were
 		c.track(query, nil)
 	}
-	if err != nil && (strings.HasPrefix(err.Error(), "TTC error") || strings.Contains(err.Error(), "invalid size for GetInt64")) {
-		err = fmt.Errorf("%w (the driver cannot read this result: a NULL in an XMLTYPE column does that, select the column as XMLSERIALIZE(CONTENT col AS CLOB))", err)
-	}
-	if err = end(err); err != nil { // go-ora hands out an empty result beside its error
+	if err = end(send.unread(err)); err != nil { // go-ora hands out an empty result beside its error
 		return nil, err
 	}
 	if d, ok := r.(*goora.DataSet); ok {
-		return &rows{DataSet: d, c: c, p: p}, nil
+		return send.rows(c, p, d), nil
 	}
 	return r, nil
 }
@@ -196,6 +198,9 @@ type rows struct {
 	*goora.DataSet
 	c *conn
 	p *printed
+	// What the user's own query calls its columns and their types, and which of them go-ora may cut (see sending).
+	names, types []string
+	cut          []bool
 }
 
 // Close reads the output of a query too: a function it calls may print.
@@ -207,11 +212,6 @@ func (r *rows) Close() error {
 		end(nil)
 	}
 	return err
-}
-
-func (r *rows) Next(dest []driver.Value) (err error) {
-	defer r.c.panicked(&err)
-	return r.DataSet.Next(dest)
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {

@@ -54,6 +54,7 @@ func (t *assistantTab) Title() string {
 }
 func (t *assistantTab) Dirty() bool                   { return false }
 func (t *assistantTab) Context() string               { return keymap.Editor }
+func (t *assistantTab) offers(b keymap.Binding) bool  { return b.Context != keymap.Editor } // it is typed into, but has no SQL
 func (t *assistantTab) Init() tea.Cmd                 { return nil }
 func (t *assistantTab) Handle(tea.Msg) tea.Cmd        { return nil }
 func (t *assistantTab) Busy() bool                    { return t.running }
@@ -369,7 +370,7 @@ func (t *assistantTab) pickModel() tea.Cmd {
 			}
 			items = append(items, pickItem{Label: id, Detail: d, Value: id})
 		}
-		w.a.push(&pickerDlg{title: "Assistant model (this session)", filter: true, items: items, empty: "the provider returned no models",
+		w.a.push(&pickerDlg{title: "Assistant model (this session)", filter: true, items: items, sel: itemAt(items, orDefault(w.panes.model, cfg.Model)), empty: "the provider returned no models",
 			onPick: func(it pickItem, _ bool) tea.Cmd {
 				w.panes.model = it.Value.(string)
 				return w.a.did("assistant model: %s", w.panes.model)
@@ -512,7 +513,7 @@ func (t *assistantTab) pickProvider() tea.Cmd {
 			items[i].Label = "• " + items[i].Label
 		}
 	}
-	w.a.push(&pickerDlg{title: "Assistant provider (this chat)", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Assistant provider (this chat)", items: items, sel: itemAt(items, w.panes.provider), onPick: func(it pickItem, _ bool) tea.Cmd {
 		w.panes.provider, w.panes.model = it.Value.(string), "" // the model of the old provider does not carry over
 		return w.a.did("assistant provider: %s", orDefault(w.panes.provider, "default"))
 	}})

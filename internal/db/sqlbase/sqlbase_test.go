@@ -288,6 +288,36 @@ func TestApplyAtomicityAndWording(t *testing.T) {
 	}
 }
 
+// #927: the index of a UNIQUE constraint goes and comes with the constraint.
+func TestPlanTableUniqueConstraint(t *testing.T) {
+	s := session(engine(), &backend{failAt: -1}, nil)
+	cols := []db.Column{{Name: "a", OrigName: "a", Type: "int"}, {Name: "b", OrigName: "b", Type: "int"}}
+	uq := db.Index{Name: "uq", Columns: []string{"a"}, Unique: true, Constraint: "UNIQUE NONCLUSTERED"}
+	with := func(ix ...db.Index) *db.TableDef { return &db.TableDef{Name: "t", Columns: cols, Indexes: ix} }
+	const tb, drop = `ALTER TABLE "public"."t" `, `ALTER TABLE "public"."t" DROP CONSTRAINT "uq"`
+	for _, c := range []struct {
+		old, new *db.TableDef
+		want     []string
+	}{
+		{with(uq), with(), []string{drop}},
+		{with(), with(uq), []string{tb + `ADD CONSTRAINT "uq" UNIQUE NONCLUSTERED ("a")`}},
+		{with(uq), with(db.Index{Name: "uq", Columns: []string{"a", "b"}, Unique: true}), []string{drop, tb + `ADD CONSTRAINT "uq" UNIQUE NONCLUSTERED ("a", "b")`}}, // from a form, which does not know it
+		{with(uq), with(db.Index{Name: "uq", Columns: []string{"a"}}), []string{drop, `CREATE INDEX "uq" ON "public"."t" ("a")`}},
+		{nil, with(uq), []string{"CREATE TABLE \"public\".\"t\" (\n  \"a\" int NOT NULL,\n  \"b\" int NOT NULL,\n  CONSTRAINT \"uq\" UNIQUE NONCLUSTERED (\"a\")\n)"}},
+	} {
+		st, err := s.PlanTable(c.old, c.new)
+		var got []string
+		for i, x := range st {
+			if got = append(got, x.Text); c.old != nil && x.Undo == "" {
+				t.Errorf("statement %d has no way back: %s", i, x.Text)
+			}
+		}
+		if err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("got %q %v, want %q", got, err, c.want)
+		}
+	}
+}
+
 func TestGenericPlanTable(t *testing.T) {
 	e := engine()
 	s := session(e, &backend{failAt: -1}, nil)
@@ -569,7 +599,7 @@ func TestInlineAndFirstWord(t *testing.T) {
 	if got, err := Inline("a = @p1 AND b = @p2 AND c = '@p1' AND mail = 'x@p.io'", []any{"v", int64(3)}, at, lit); err != nil || got != "a = 'v' AND b = 3 AND c = '@p1' AND mail = 'x@p.io'" {
 		t.Errorf("numbered placeholders: %q %v", got, err)
 	}
-	for in, want := range map[string]string{"select 1": "SELECT", "  (((SELECT 1)))": "SELECT", "-- c\n/* d */ with x as": "WITH", "-- only a comment": "", "/* open": "", "": "", "123": "", "pragma_x": "PRAGMA_X", "\n\tExplain analyze": "EXPLAIN"} {
+	for in, want := range map[string]string{"select 1": "SELECT", "  (((SELECT 1)))": "SELECT", "-- c\n/* d */ with x as": "WITH", "-- only a comment": "", "/* open": "", "/*/ DROP */ SELECT 1": "SELECT", "": "", "123": "", "pragma_x": "PRAGMA_X", "\n\tExplain analyze": "EXPLAIN"} {
 		if got := FirstWord(in); got != want {
 			t.Errorf("FirstWord(%q) = %q, want %q", in, got, want)
 		}

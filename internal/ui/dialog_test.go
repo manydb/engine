@@ -2,12 +2,14 @@ package ui
 
 import (
 	"errors"
+	"manydb/internal/config"
 	"manydb/internal/db"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func feed(o Overlay, msgs ...tea.Msg) (Overlay, []tea.Cmd) {
@@ -271,5 +273,54 @@ func TestBackdropMutesTheScreen(t *testing.T) {
 	h.prefix("?")
 	if !strings.Contains(h.screen(), "Key bindings") {
 		t.Fatal("help did not open")
+	}
+}
+
+// The detail of a picker's row is cut before its name: accounts with many privileges all read "repor…20.0.%".
+func TestPickerCutsTheDetailBeforeTheName(t *testing.T) {
+	const privs = "SELECT INSERT UPDATE DELETE CREATE DROP INDEX ALTER SHUTDOWN SUPER PROCESS · 0 grant(s)"
+	row := func(maxW int, it pickItem, mark string) string {
+		t.Helper()
+		v := ansi.Strip((&pickerDlg{title: "Users", filter: true, items: []pickItem{it}}).View(NewTheme(config.Theme{}), maxW, 30))
+		for _, l := range strings.Split(v, "\n") {
+			if strings.Contains(l, mark) {
+				return l
+			}
+		}
+		t.Fatalf("no row with %q in\n%s", mark, v)
+		return ""
+	}
+	if l := row(120, pickItem{Label: "reporting_service@10.20.0.%", Detail: privs}, "reporting_service@10.20.0.%"); !strings.Contains(l, "SELECT INSERT UPDATE") || !strings.Contains(l, "…") {
+		t.Errorf("the privileges get the rest: %q", l)
+	}
+	long := strings.Repeat("a_long_name_", 5) // 60 cells: whole, the detail short
+	if l := row(120, pickItem{Label: long, Detail: privs}, long); !strings.Contains(l, "SELECT") {
+		t.Errorf("%q", l)
+	}
+	sql := "select " + strings.Repeat("customer_id, ", 10)
+	if l := row(120, pickItem{Label: sql, Detail: "shop · 3 minutes ago"}, "select customer_id"); !strings.Contains(l, "shop · 3 minutes ago") {
+		t.Errorf("a text leaves room for the detail: %q", l)
+	}
+	menu := ansi.Strip((&pickerDlg{title: "Shared folders", items: []pickItem{{Label: "team", Detail: "1 published file to push · branch main"}}}).View(NewTheme(config.Theme{}), 120, 30))
+	if !strings.Contains(menu, "to push · branch main") {
+		t.Errorf("a menu is as wide as its rows:\n%s", menu)
+	}
+	for _, w := range []int{30, 44, 60} { // never wider than the box
+		for _, l := range strings.Split((&pickerDlg{title: "U", filter: true, items: []pickItem{{Label: long, Detail: privs}, {Label: sql, Detail: privs}, {Label: "x", Detail: privs}}}).View(NewTheme(config.Theme{}), w, 30), "\n") {
+			if width(l) > w {
+				t.Errorf("%d cells in %d: %q", width(l), w, ansi.Strip(l))
+			}
+		}
+	}
+}
+
+// A read-only line of a form is a note in the dim style, also when it starts with a word that SQL knows: a help text, a table called "index", a row of a file.
+func TestFormNotesAreNotSQL(t *testing.T) {
+	th := NewTheme(config.Theme{})
+	for _, note := range []string{"or the path of a SQLite or DuckDB file", "index, orders", "as | 1"} {
+		f := newForm("t", []formField{{Key: "a", Label: "A", Kind: fText}, {Kind: fLabel, Value: note}}, nil)
+		if out := f.View(th, 90, 30); !strings.Contains(out, th.Dim.Render(note)) {
+			t.Errorf("%q is not a plain note:\n%q", note, out)
+		}
 	}
 }

@@ -1,12 +1,17 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
+
+	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/board"
 	"manydb/internal/config"
@@ -170,5 +175,146 @@ func TestM7BoardsNewRenameDelete(t *testing.T) {
 	h.press("enter")
 	if bs, _ := board.List(); len(bs) != 0 {
 		t.Fatalf("boards left: %+v", bs)
+	}
+}
+
+// TestBoardHighlightStaysOnTheScreen: Tab went to panels below the window without scrolling, and the scroll keys left the
+// highlight behind; Enter then ran a panel nobody saw.
+func TestBoardHighlightStaysOnTheScreen(t *testing.T) {
+	boardsDir(t)
+	b := board.Board{Name: "big"}
+	for i := range 15 { // an odd number: the last row of two columns has one panel
+		b.Panels = append(b.Panels, board.Panel{Title: fmt.Sprintf("P%02d", i), Kind: "number", Query: fmt.Sprintf("select %d", i)})
+	}
+	if err := board.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("metrics")
+	h.press("enter")
+	h.want("Board big")
+	mark := regexp.MustCompile(`▸(P\d\d)`)
+	check := func(when string) string {
+		t.Helper()
+		m := mark.FindAllStringSubmatch(h.screen(), -1)
+		if len(m) != 1 {
+			t.Fatalf("%s: %d highlighted panels on the screen:\n%s", when, len(m), h.screen())
+		}
+		before := len(h.fake.execs)
+		h.press("enter")
+		if ran, want := h.fake.execs[before:], strings.Replace(m[0][1], "P0", "P", 1); len(ran) != 1 || ran[0] != "select "+want[1:] {
+			t.Fatalf("%s: %s is highlighted, Enter ran %v", when, m[0][1], ran)
+		}
+		return m[0][1]
+	}
+	is := func(when, want string) {
+		t.Helper()
+		if got := check(when); got != want {
+			t.Fatalf("%s: %s is highlighted, want %s", when, got, want)
+		}
+	}
+	wheel := func(b tea.MouseButton) {
+		_, cmd := h.a.Update(tea.MouseWheelMsg{Button: b})
+		h.pump(cmd)
+	}
+	for _, s := range [][2]int{{120, 36}, {80, 24}, {60, 16}, {200, 20}} {
+		size := fmt.Sprintf("%dx%d ", s[0], s[1])
+		h.size(s[0], s[1])
+		h.press("home")
+		for h.screen(); check(size+"start") != "P00"; {
+			h.press("shift+tab")
+		}
+		for i := range 15 {
+			is(size+"tab", fmt.Sprintf("P%02d", i))
+			h.press("tab")
+		}
+		is(size+"tab past the last", "P00")
+		if !strings.Contains(h.screen(), "updated") {
+			t.Fatalf("%sthe first panel shows the head too:\n%s", size, h.screen())
+		}
+		h.press("shift+tab")
+		is(size+"shift+tab from the first", "P14")
+		h.press("tab")
+		for _, k := range []string{"pgdown", "pgdown", "down", "down", "down", "pgdown", "up", "pgup", "end", "up", "home"} {
+			h.press(k)
+			check(size + k)
+		}
+		for range 60 {
+			wheel(tea.MouseWheelDown)
+			check(size + "wheel down")
+		}
+		if !strings.Contains(h.screen(), "P14") {
+			t.Fatalf("%sthe wheel does not reach the last panel:\n%s", size, h.screen())
+		}
+		for range 60 {
+			wheel(tea.MouseWheelUp)
+			check(size + "wheel up")
+		}
+	}
+	h.size(200, 50)
+	for range 5 {
+		h.press("tab")
+	}
+	at := check("before the resize")
+	for _, s := range [][2]int{{80, 24}, {120, 16}, {60, 24}, {200, 50}} {
+		h.size(s[0], s[1])
+		is(fmt.Sprintf("resized to %dx%d", s[0], s[1]), at)
+	}
+	// scrolling a little keeps the highlight where it is, and the window where the user put it
+	h.size(120, 40)
+	for h.screen(); check("back") != "P05"; {
+		h.press("tab")
+	}
+	h.press("home", "down")
+	d := h.a.overlays[len(h.a.overlays)-1].(*paneDlg)
+	h.screen()
+	if d.top != 1 {
+		t.Fatalf("one line down shows line %d", d.top)
+	}
+	is("one line down", "P05")
+}
+
+func TestBoardRefusesAPanelThatWrites(t *testing.T) {
+	boardsDir(t)
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("m")
+	h.press("n")
+	setField(t, h, "name", "ops")
+	setField(t, h, "title", "Bad")
+	setField(t, h, "query", "delete from customers")
+	h.press("enter")
+	h.want("not read-only; boards only run")
+	if _, ok := h.a.overlays[len(h.a.overlays)-1].(*formDlg); !ok {
+		t.Fatal("the form stays open")
+	}
+	if l, err := board.List(); len(l) > 0 || err != nil {
+		t.Fatalf("saved: %v %v", l, err)
+	}
+	setField(t, h, "query", "select 1")
+	h.press("enter")
+	h.want("created board ops")
+}
+
+// Closing a board stops its queries on the server, and a board that is still reading says for how long, beside the time of its numbers.
+func TestClosingABoardStopsItsQueries(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	v := &boardView{w: h.a.ws(), b: board.Board{Name: "slow", Panels: []board.Panel{{Title: "a", Kind: "number", Query: "select sleep"}}}, vals: map[string]string{}}
+	ended, cmd := make(chan struct{}), v.run()
+	go func() { cmd(); close(ended) }() // the fake's sleep only ends when it is cancelled
+	if head := v.lines(h.a.th, 120)[0]; !strings.Contains(head, "running…") {
+		t.Errorf("head: %q", head)
+	}
+	v.since, v.at = time.Now().Add(-12*time.Second), time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local)
+	if head := v.lines(h.a.th, 120)[0]; !strings.Contains(head, "updated 03:04:05 · running for 12 s…") {
+		t.Errorf("head: %q", head)
+	}
+	v.close()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the query goes on")
 	}
 }

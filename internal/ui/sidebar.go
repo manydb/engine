@@ -14,6 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"manydb/internal/db"
 	"manydb/internal/keymap"
@@ -41,6 +42,7 @@ type sbRow struct {
 	star   bool
 	depth  int
 	group  string // the custom group whose section this row is in
+	stored string // the section of a stored list this row is in: "pinned" or "recent"
 	label  string // object name relative to its folder
 	path   string // folder path, the key into sidebar.open
 	open   bool
@@ -51,9 +53,10 @@ type sidebar struct {
 	w           *Workspace
 	tab         int // 0 items, 1 queries, 2 history
 	objs        []db.Object
-	total       int64  // how many objects there are when objs does not hold them all (-1: not known), else 0
-	find        finder // searches the server for the filter's text when objs is cut
-	schemas     []string
+	total       int64    // how many objects there are when objs does not hold them all (-1: not known), else 0
+	find        finder   // searches the server for the filter's text when objs is cut
+	schemas     []string // the user's
+	system      []string // the server's own, with [sidebar] load_system_schemas
 	dbs         []string
 	loading     bool
 	open        map[string]bool // expanded Redis key folders
@@ -65,9 +68,13 @@ type sidebar struct {
 	searching   bool
 	schema      string
 	sel, top    int
+	renamed     [2]db.ObjRef // a table that was just renamed, old and new: the next list puts the cursor from the one on the other
 	queries     []store.Query
 	hist        []store.HistoryEntry
-	histLoad    bool
+	histMore    bool               // hist is only the newest histLimit entries
+	histOld     bool               // something was added since hist was read; an open History tab reads it again (followHistory)
+	histBusy    bool               // hist is being read
+	past        *pastSearch        // the search of the filter's text in the whole history
 	cols        map[string]bool    // tables whose columns are shown (sidebar.show_columns), by objKey
 	qsort       string             // saved-queries order: name | created | modified
 	marks       map[string]bool    // multi-select (mark): objKey of the ticked tables
@@ -84,11 +91,11 @@ type sidebar struct {
 // are replaced as a whole when they are loaded, never changed in place, so where they start and how long they are
 // tells one list from the next (loads counts the object lists too: a driver may hand out the same slice again).
 type rowsFrom struct {
-	tab, nobjs, nqueries, nhist, loads, found                    int
+	tab, nobjs, nqueries, nhist, npast, loads, found             int
 	total                                                        int64
 	objs                                                         *db.Object
 	queries                                                      *store.Query
-	hist                                                         *store.HistoryEntry
+	hist, past                                                   *store.HistoryEntry
 	q, qsort, pins, recent, groups                               string
 	showRecent, showFn, showSeq, showTypes, fuzzy, redis, sorted bool
 	open, cols                                                   uint64
@@ -133,6 +140,9 @@ func (s *sidebar) rowsFrom() rowsFrom {
 	f := rowsFrom{tab: s.tab, q: s.q.Value(), qsort: s.qsort, showRecent: showRecent, showFn: showFn, showSeq: showSeq, showTypes: showTypes, fuzzy: fz,
 		redis: s.w.caps.Editor == "redis", sorted: s.w.a.d.Cfg.Sidebar.SortColumns, loads: s.loads, found: s.find.rev, total: s.total,
 		objs: first(s.objs), nobjs: len(s.objs), queries: first(s.queries), nqueries: len(s.queries), hist: first(s.hist), nhist: len(s.hist)}
+	if s.past != nil {
+		f.past, f.npast = first(s.past.hits), len(s.past.hits)
+	}
 	if s.tab != 0 {
 		return f
 	}
@@ -148,6 +158,14 @@ func (s *sidebar) rowsFrom() rowsFrom {
 	return f
 }
 
+// reset empties the list for the database the session is on now: what it shows, and what it is searched for, belong to the
+// one before. The schema is the session's, so that a bare name in the editor means the table that is listed.
+func (s *sidebar) reset() {
+	s.objs, s.total, s.schemas, s.system, s.schema, s.sel, s.top = nil, 0, nil, nil, s.w.sess.CurrentSchema(), 0, 0
+	s.q.Set("")
+	s.searching = false
+}
+
 func newSidebar(w *Workspace) *sidebar {
 	return &sidebar{w: w, find: finder{w: w}, loading: true, schema: w.sess.CurrentSchema()}
 }
@@ -157,6 +175,7 @@ type sidebarLoadedMsg struct {
 	objs    []db.Object
 	total   int64
 	schemas []string
+	system  []string
 	err     error
 }
 
@@ -187,15 +206,21 @@ func (s *sidebar) load() tea.Cmd {
 		var wg sync.WaitGroup
 		if hasSchemas {
 			wg.Add(1)
-			go func() { defer wg.Done(); m.schemas, schemaErr = sess.Schemas(ctx) }()
+			go func() {
+				defer wg.Done()
+				if m.schemas, schemaErr = sess.Schemas(ctx); schemaErr == nil && sysOK {
+					m.system, schemaErr = db.SystemSchemas(ctx, sess)
+				}
+			}()
 		}
 		if !lazy && hasSchemas { // lazy_load = false: every schema's objects up front
 			wg.Wait()
 			if schemaErr == nil {
-				for _, sc := range m.schemas {
-					if !sysOK && sc != schema && isSystemSchema(sc) {
-						continue
-					}
+				list := m.schemas
+				if slices.Contains(m.system, schema) { // of the server's own only the one that is open: they hold thousands of functions
+					list = append(slices.Clone(list), schema)
+				}
+				for _, sc := range list {
 					os, err := sess.Objects(ctx, sc)
 					if err != nil {
 						m.err = err
@@ -238,17 +263,16 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 			s.err = errText(m.err)
 			return s.w.a.fail(m.err)
 		}
-		keepID := s.selectedID() // the list is re-sorted: the cursor follows the item, not the position
 		s.colsPending = nil
-		s.err, s.objs, s.total, s.schemas = "", m.objs, m.total, nil
+		at, onRow := s.current()
+		s.err, s.objs, s.total, s.schemas, s.system = "", m.objs, m.total, m.schemas, m.system
 		s.loads++
-		for _, sc := range m.schemas {
-			if s.keepSchema(sc) {
-				s.schemas = append(s.schemas, sc)
-			}
-		}
 		sortObjects(s.objs)
-		s.selectID(keepID)
+		s.step(0) // rows keeps the cursor on its item, this puts the first load on one
+		if was := s.renamed; onRow && was[0] != (db.ObjRef{}) && at.obj.ObjRef == was[0] {
+			s.selectRef(was[1])
+		}
+		s.renamed = [2]db.ObjRef{}
 		return tea.Batch(s.fetchMissingCols(), s.findInList()) // expanded tables whose columns a reload dropped; the filter's text on the new list
 	case foundMsg:
 		return s.found(m)
@@ -288,7 +312,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		if m.err != nil {
 			return s.w.a.fail(m.err)
 		}
-		s.schema, s.sel, s.top = m.name, 0, 0
+		s.schema, s.sel, s.top = s.w.sess.CurrentSchema(), 0, 0 // not m.name: a reconnect may have ended meanwhile
+		s.w.forgetNames()
 		return s.load()
 	case dbSwitchedMsg:
 		s.w.switching = false
@@ -303,8 +328,9 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 		s.w.tabs, s.w.cur, s.w.focusSB = nil, 0, true
 		s.w.panes.reset()
 		s.w.away = nil
-		s.sel, s.top, s.w.shown = 0, 0, s.w.sess.CurrentDatabase()
+		s.w.shown = s.w.sess.CurrentDatabase()
 		s.w.forget(nil)
+		s.reset()
 		return tea.Batch(s.load(), s.w.a.did("now using %s", m.name))
 	}
 	if cmd, ok := s.w.handleGlobal(msg); ok {
@@ -313,14 +339,8 @@ func (s *sidebar) handle(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-// keepSchema hides the server's own schemas unless [sidebar] load_system_schemas is set.
-func (s *sidebar) keepSchema(name string) bool {
-	return s.w.a.d.Cfg.Sidebar.LoadSystemSchemas || name == s.schema || !isSystemSchema(name)
-}
-
-func isSystemSchema(name string) bool {
-	return name == "information_schema" || name == "crdb_internal" || strings.HasPrefix(name, "pg_")
-}
+// openable is every schema that can be opened from here: the server's own come last.
+func (s *sidebar) openable() []string { return slices.Concat(s.schemas, s.system) }
 
 func kindOrder(k db.Kind) int {
 	switch k {
@@ -404,8 +424,15 @@ func (s *sidebar) rows() []sbRow {
 		}
 		return b.rows
 	}
+	at, follow := rowKey{}, s.built.ok && from.tab == s.built.from.tab && from.q == s.built.from.q && from.tab != 2 // the history starts at the newest entry
+	if follow && s.sel >= 0 && s.sel < len(s.built.rows) && s.built.rows[s.sel].kind != sbHeader {
+		at = rowID(s.built.rows[s.sel])
+	}
 	s.built.meta = s.built.meta[:0]
 	s.built.ok, s.built.from, s.built.rows = true, from, s.buildRows()
+	if at != (rowKey{}) { // the list changed around the cursor (an opened table goes to "Recent", above it): it stays on its item
+		s.selectID(at)
+	}
 	return s.built.rows
 }
 
@@ -429,7 +456,11 @@ func (s *sidebar) buildRows() []sbRow {
 		}
 		return out
 	case 2:
-		for _, h := range s.hist {
+		list := s.hist
+		if s.past != nil && s.past.hits != nil {
+			list = s.past.hits
+		}
+		for _, h := range list {
 			if strings.Contains(strings.ToLower(h.SQL), strings.ToLower(q)) {
 				out = append(out, sbRow{kind: sbHistory, h: h})
 			}
@@ -478,7 +509,7 @@ func (s *sidebar) buildRows() []sbRow {
 		out = append(out, sbRow{kind: sbHeader, text: "★ Pinned"})
 		for _, p := range pins {
 			if o, ok := s.stored(byKey, p); ok {
-				out = append(out, sbRow{kind: sbObject, obj: o, star: true})
+				out = append(out, sbRow{kind: sbObject, obj: o, star: true, stored: "pinned"})
 				pinned[p] = true
 			}
 		}
@@ -488,7 +519,7 @@ func (s *sidebar) buildRows() []sbRow {
 		for _, r := range s.w.a.d.State.Recent(s.w.conn.Name) {
 			r = strings.TrimPrefix(r, ".") // kept as schema.name, and this engine has no schemas
 			if o, ok := s.stored(byKey, r); ok && !pinned[r] {
-				rec = append(rec, sbRow{kind: sbObject, obj: o})
+				rec = append(rec, sbRow{kind: sbObject, obj: o, stored: "recent"})
 			}
 		}
 		if len(rec) > 0 {
@@ -617,30 +648,72 @@ func (s *sidebar) fetchMissingCols() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// rowID names the row under the cursor independent of its position.
-func rowID(r sbRow) string {
-	return fmt.Sprintf("%d|%s|%s|%s|%s|%s", r.kind, objKey(r.obj.ObjRef), r.label, r.path, r.q.Path, r.h.ID)
+// rowKey names a row independent of its position: the item, and the section it is listed in (a table can be in several).
+type rowKey struct {
+	item struct {
+		kind              sbKind
+		ref               db.ObjRef
+		col, path, q, his string
+	}
+	stored, group string
 }
 
-// selectedID is the identity of the selected row ("" when none).
-func (s *sidebar) selectedID() string {
+func rowID(r sbRow) (k rowKey) {
+	k.item.kind, k.item.ref, k.item.path, k.item.q, k.item.his = r.kind, r.obj.ObjRef, r.path, r.q.Path, r.h.ID
+	if r.kind == sbColumn { // of a key in the tree it is only how much of the name is drawn
+		k.item.col = r.label
+	}
+	k.stored, k.group = r.stored, r.group
+	return k
+}
+
+// selectedID is the identity of the selected row (the zero value when none).
+func (s *sidebar) selectedID() rowKey {
 	if r, ok := s.current(); ok {
 		return rowID(r)
 	}
-	return ""
+	return rowKey{}
 }
 
-// selectID moves the cursor onto the row with that identity, else onto the nearest selectable row.
-func (s *sidebar) selectID(id string) {
-	if id != "" {
+// selectID moves the cursor onto the row with that identity, else onto the same item in another section (the last one:
+// the full lists are at the end), else onto the nearest selectable row.
+func (s *sidebar) selectID(id rowKey) {
+	if id != (rowKey{}) {
+		other := -1
 		for i, r := range s.rows() {
-			if r.kind != sbHeader && rowID(r) == id {
+			if r.kind == sbHeader {
+				continue
+			}
+			if k := rowID(r); k == id {
 				s.sel = i
 				return
+			} else if k.item == id.item {
+				other = i
 			}
+		}
+		if other >= 0 {
+			s.sel = other
+			return
 		}
 	}
 	s.step(0)
+}
+
+// selectRef moves the cursor onto ref, if the list has it: in the list of its kind, else in a section above. A server
+// that folds names may have stored it in another case.
+func (s *sidebar) selectRef(ref db.ObjRef) {
+	for _, same := range []func(a, b string) bool{func(a, b string) bool { return a == b }, strings.EqualFold} {
+		at := -1
+		for i, r := range s.rows() {
+			if r.kind == sbObject && r.obj.Kind == ref.Kind && r.obj.Schema == ref.Schema && same(r.obj.Name, ref.Name) {
+				at = i
+			}
+		}
+		if at >= 0 {
+			s.sel = at
+			return
+		}
+	}
 }
 
 // appendSection adds a section header, after a blank spacer row when a section came before it.
@@ -686,8 +759,7 @@ func (s *sidebar) step(d int) {
 
 func (s *sidebar) switchTab(t int) tea.Cmd {
 	s.tab, s.sel, s.top = t, 0, 0
-	s.q.Set("")
-	s.find.stop()
+	s.clearFilter()
 	s.searching = false
 	var cmd tea.Cmd
 	switch t {
@@ -711,8 +783,7 @@ func (s *sidebar) handleInput(msg tea.Msg) tea.Cmd {
 			case "esc":
 				id := s.selectedID() // sel indexes the filtered list: keep the same item selected
 				s.searching = false
-				s.q.Set("")
-				s.find.stop()
+				s.clearFilter()
 				s.selectID(id)
 				return nil
 			case "enter":
@@ -802,8 +873,7 @@ func (s *sidebar) key(k string) tea.Cmd {
 	case "/":
 		s.searching = true
 	case "esc":
-		s.q.Set("")
-		s.find.stop()
+		s.clearFilter()
 		s.marks = nil
 	case "1":
 		return s.switchTab(0)
@@ -896,14 +966,17 @@ func (s *sidebar) pickSchema() tea.Cmd {
 		return nil
 	}
 	var items []pickItem
-	for _, sc := range s.schemas {
+	for _, sc := range s.openable() {
 		d := ""
+		if slices.Contains(s.system, sc) {
+			d = "system"
+		}
 		if sc == s.schema {
 			d = "current"
 		}
 		items = append(items, pickItem{Label: sc, Detail: d, Value: sc})
 	}
-	s.w.a.push(&pickerDlg{title: "Schema", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	s.w.a.push(&pickerDlg{title: "Schema", filter: true, items: items, sel: itemAt(items, s.schema), onPick: func(it pickItem, _ bool) tea.Cmd {
 		return s.w.useSchema(it.Value.(string))
 	}})
 	return nil
@@ -951,7 +1024,9 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 	var items []pickItem
 	hint := "Enter: open   Esc: cancel"
 	if !s.w.caps.NoDatabases {
-		items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		if !s.w.caps.NoNewDB {
+			items = append(items, pickItem{Label: "＋ New " + noun + "…", Value: "\x00new"})
+		}
 		hint = "Enter: open   Ctrl/Alt+Enter: rename or drop   Esc: cancel"
 	}
 	for _, d := range dbs {
@@ -961,7 +1036,7 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 		}
 		items = append(items, pickItem{Label: d, Detail: mark, Value: d})
 	}
-	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, hint: hint,
+	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, sel: itemAt(items, cur), hint: hint,
 		onPick: func(it pickItem, ctrl bool) tea.Cmd {
 			name := it.Value.(string)
 			switch {
@@ -976,12 +1051,14 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases {
-		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
+	if no, ok := s.w.refused("new_database"); ok {
+		return no
 	}
 	noun := s.w.caps.DatabaseNoun
+	mongo := s.w.caps.Dialect == "mongo"
 	s.w.a.push(newForm("New "+noun, []formField{
 		{Key: "name", Label: "Name", Kind: fText},
+		{Key: "collection", Label: "First collection", Kind: fText, Show: func(map[string]string) bool { return mongo }},
 		{Key: "encoding", Label: "Encoding", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "collation", Label: "Collation", Kind: fText, Show: func(map[string]string) bool { return s.w.caps.Dialect == "postgres" || s.w.caps.Dialect == "mysql" }},
 		{Key: "strategy", Label: "Replication strategy", Kind: fText, Value: "SimpleStrategy", Show: func(map[string]string) bool { return s.w.caps.Dialect == "cql" }},
@@ -991,7 +1068,12 @@ func (s *sidebar) newDatabase() tea.Cmd {
 		if name == "" {
 			return s.w.a.fail(fmt.Errorf("a %s needs a name", noun))
 		}
-		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"]}, "created")
+		return s.databaseAdmin(db.OpCreateDatabase, name, map[string]string{"encoding": v["encoding"], "collation": v["collation"], "strategy": v["strategy"], "replication": v["replication"], "collection": strings.TrimSpace(v["collection"])}, "created")
+	}).checked(func(v map[string]string) error {
+		if mongo && strings.TrimSpace(v["collection"]) == "" {
+			return errors.New("MongoDB makes a database with its first collection: name one")
+		}
+		return nil
 	}))
 	return nil
 }
@@ -1014,14 +1096,19 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 	if s.w.caps.NoDrop {
 		return s.w.cannot("drop or truncate tables")
 	}
-	if refs := s.markedRefs(); len(refs) > 0 { // marked tables win over the one under the cursor
+	var ref db.ObjRef
+	if refs := s.markedRefs(); len(refs) > 1 { // marked tables win over the one under the cursor
 		return s.adminMany(op, refs)
-	}
-	r, ok := s.current()
-	if !ok || r.kind != sbObject {
+	} else if len(refs) == 1 { // asked by its name, not as "1 table": a search may hide it
+		ref = refs[0]
+	} else if r, ok := s.current(); ok && r.kind == sbObject {
+		ref = r.obj.ObjRef
+	} else {
 		return nil
 	}
-	ref := r.obj.ObjRef
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
+	}
 	if slices.Contains(s.w.caps.NoDropKinds, ref.Kind) { // the menu does not offer it, a key still comes here
 		return s.w.cannot(string(op) + " a " + string(ref.Kind))
 	}
@@ -1031,6 +1118,7 @@ func (s *sidebar) adminOp(op db.AdminOp) tea.Cmd {
 			if err != nil {
 				return nil
 			}
+			s.marks = nil
 			return tea.Batch(s.w.closeTabsFor(ref, op == db.OpDropObject), s.load(), s.w.a.did("%s %s done", op, ref.Name))
 		})
 	}
@@ -1060,6 +1148,9 @@ func (s *sidebar) cloneDialog(ref db.ObjRef) tea.Cmd {
 	if s.w.caps.NoDesign {
 		return s.w.cannot("clone tables")
 	}
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
+	}
 	withData := "true"
 	if s.w.caps.Dialect == "cql" { // Cassandra cannot copy rows: default to structure only
 		withData = "false"
@@ -1083,6 +1174,9 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 	if s.w.caps.NoDesign {
 		return s.w.cannot("rename tables")
 	}
+	if no, ok := s.w.systemTable(ref); ok {
+		return no
+	}
 	s.w.a.push(newForm("Rename "+ref.Name, []formField{{Key: "new_name", Label: "New name", Kind: fText, Value: ref.Name}},
 		func(v map[string]string) tea.Cmd {
 			run := func() tea.Cmd {
@@ -1090,8 +1184,14 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 					if err != nil {
 						return nil
 					}
+					to := ref
+					to.Name = v["new_name"]
+					s.renamed = [2]db.ObjRef{ref, to}
 					return tea.Batch(s.w.closeTabsFor(ref, true), s.load())
 				})
+			}
+			if s.w.applying { // it is refused: no reason to ask about edits
+				return s.w.a.say("%s", s.w.sending())
 			}
 			if s.w.dirtyTables(ref) > 0 { // the tab closes with the old name
 				s.w.a.push(&confirmDlg{title: "Discard pending changes in the tab(s) being closed?", lines: []string{"Renaming " + ref.Name + " closes its tab; its pending edits will be lost."}, yes: "Discard", danger: true, onYes: run})
@@ -1112,7 +1212,8 @@ func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) tea.Cmd {
 				w.closeTab(i)
 				continue
 			}
-			t.offset = 0
+			t.toPage(0, nil)
+			t.dropRowEdits()
 			cmds = append(cmds, t.load())
 		}
 	}
@@ -1157,6 +1258,9 @@ func (s *sidebar) tabAt(x, maxW int) int {
 }
 
 func (s *sidebar) hint(th Theme) string {
+	if s.searching {
+		return th.chips(searchKeys...)
+	}
 	switch s.tab {
 	case 1:
 		return th.chips("↵", "open", "S", "sort", "i", "import .sql", "f", "open file")
@@ -1175,6 +1279,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	if s.w.caps.Schemas {
 		where += "." + s.schema
 	}
+	where = oneLine(where)
 	switch {
 	case s.searching || s.q.Value() != "":
 		head = append(head, " "+th.Accent.Render("/")+" "+s.q.View(W-4, th, s.searching))
@@ -1203,9 +1308,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	if s.sel >= s.top+listH {
 		s.top = s.sel - listH + 1
 	}
-	pk := func(action string) string { // a prefixed key for the empty-state chips
-		return keymap.Display(s.w.a.d.Keys.Prefix) + " " + keymap.Display(firstKey(s.w.a.d.Keys, action))
-	}
+	pk := s.w.a.d.Keys.ShownAnywhere // for the empty-state chips
 	var body []string
 	switch {
 	case s.loading:
@@ -1216,7 +1319,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			body = append(body, "   "+l)
 		}
 		body = append(body, "", " "+th.chips("r", "reload"))
-	case len(rows) == 0 && s.find.busy:
+	case len(rows) == 0 && (s.find.busy || s.past.running()):
 	case len(rows) == 0 && s.q.Value() != "":
 		body = append(body, th.Dim.Render(" Nothing matches"), "", " "+th.chips("Esc", "clear search"))
 	case len(rows) == 0 && s.tab == 1:
@@ -1236,7 +1339,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if r.count > 0 {
 				count = th.Dim.Render(fmt.Sprintf(" · %d", r.count))
 			}
-			line = fit(" "+th.Section.Render(r.text)+count, W)
+			line = fit(" "+th.Section.Render(oneLine(r.text))+count, W)
 		case sbObject:
 			mark := " "
 			if r.star {
@@ -1247,7 +1350,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			}
 			detail := ""
 			if r.obj.Detail != "" {
-				detail = th.Dim.Render(" " + r.obj.Detail)
+				detail = th.Dim.Render(" " + oneLine(r.obj.Detail))
 			}
 			name := r.obj.Name
 			if r.label != "" {
@@ -1260,7 +1363,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			if hex := s.itemColour(r.obj.ObjRef); hex != "" { // "Set colour…" (shared with the diagram)
 				st = st.Foreground(lipgloss.Color(hex))
 			}
-			name = st.Render(name)
+			name = st.Render(oneLine(name))
 			arrow := ""
 			if s.w.a.d.Cfg.Sidebar.ShowColumns && kindOrder(r.obj.Kind) <= kindOrder(db.KindMatView) {
 				arrow = th.Dim.Render("▸ ")
@@ -1269,17 +1372,17 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 				}
 			}
 			if !s.w.a.d.Cfg.Sidebar.LazyLoad && r.obj.Schema != "" && s.w.caps.Schemas {
-				name += th.Dim.Render(" " + r.obj.Schema)
+				name += th.Dim.Render(" " + oneLine(r.obj.Schema))
 			}
 			line = fit(open+strings.Repeat("  ", r.depth)+mark+arrow+objStyle(th, r.obj.Kind).Render(objIcon(r.obj.Kind))+" "+name+detail, W)
 		case sbColumn:
-			line = fit("     "+th.Dim.Render("· ")+r.label+th.Dim.Render("  "+r.text), W)
+			line = fit("     "+th.Dim.Render("· ")+oneLine(r.label)+th.Dim.Render("  "+oneLine(r.text)), W)
 		case sbFolder:
 			arrow := "▸"
 			if r.open {
 				arrow = "▾"
 			}
-			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+r.text+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
+			line = fit(" "+strings.Repeat("  ", r.depth)+th.Accent.Render(arrow)+" "+oneLine(r.text)+th.Dim.Render(fmt.Sprintf("  %d", r.count)+map[bool]string{true: "+"}[s.cut()]), W)
 		case sbQuery:
 			name := th.Bold.Render(r.q.Name)
 			if r.q.Folder != "" {
@@ -1302,6 +1405,8 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			unknown := ""
 			if r.h.Unknown { // a commit the server did not confirm
 				unknown = th.Warn.Render("? ")
+			} else if r.h.Partial { // the rest of its commit failed
+				unknown = th.Warn.Render("½ ")
 			}
 			if db := s.w.sess.CurrentDatabase(); r.h.Database != "" && r.h.Database != db { // the list is of the connection
 				unknown += th.Dim.Render(r.h.Database + ": ")
@@ -1311,13 +1416,26 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 		if i == s.sel && r.kind != sbHeader {
 			st := th.SelRow
 			if !focused {
-				st = th.SelRow.Faint(true)
+				st = th.SelBlur
 			}
 			line = st.Render(stripANSI(line))
 		}
 		body = append(body, line)
 	}
-	return th.SidebarBG.Render(strings.Join(padLines(append(head, body...), W, H), "\n")) // sidebar_bg theme key
+	return onBackground(th.SidebarBG, padLines(append(head, body...), W, H)) // sidebar_bg theme key
+}
+
+// onBackground joins lines that hold styled pieces on the background of st. Each piece ends with a reset, which ends the background too: it is set again there.
+func onBackground(st lipgloss.Style, lines []string) string {
+	on, _, _ := strings.Cut(st.Render("x"), "x")
+	if on == "" {
+		return strings.Join(lines, "\n")
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = on + strings.ReplaceAll(l, ansi.ResetStyle, ansi.ResetStyle+on) + ansi.ResetStyle
+	}
+	return strings.Join(out, "\n")
 }
 
 // insertIntoEditor types sql at the cursor of the current SQL editor; with none open it opens one holding sql.
@@ -1331,8 +1449,7 @@ func (w *Workspace) insertIntoEditor(sql string) tea.Cmd {
 	return t.afterEdit()
 }
 
-// renameQuery renames a saved query: written under the new name, then the old file goes
-// (shortcut: store.Queries has no Rename, so this is not atomic; a crash between the two leaves both files).
+// renameQuery asks for a saved query's new name; the folder stays.
 func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 	s.w.a.push(newForm("Rename "+q.Name, []formField{{Key: "name", Label: "New name", Kind: fText, Value: q.Name}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
@@ -1349,18 +1466,12 @@ func (s *sidebar) renameQuery(q store.Query) tea.Cmd {
 			}
 		}
 		return s.w.a.queriesDo("the saved query "+name, func() error {
-			cur, err := st.Read(q.Path) // the tab may have auto-saved since the list was read
-			if err != nil {
-				return err
-			}
-			nq, err = st.SaveIfAbsent(cur.Folder, name, cur.Keywords, cur.SQL)
+			var err error
+			nq, err = st.Rename(q.Path, q.Folder, name)
 			if errors.Is(err, store.ErrExists) {
 				return fmt.Errorf("a saved query named %q already exists", name)
 			}
-			if err != nil {
-				return err
-			}
-			return st.Delete(q.Path)
+			return err
 		}, func(err error) tea.Cmd {
 			to := nq.Path
 			if err != nil {

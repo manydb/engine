@@ -3,7 +3,9 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -117,6 +119,71 @@ func (s *session) Users(ctx context.Context) ([]db.User, error) {
 	return out, err
 }
 
+// revokeOn is how REVOKE spells the object types of pg_identify_object.
+var revokeOn = map[string]string{"table": "TABLE", "view": "TABLE", "materialized view": "TABLE", "foreign table": "TABLE", "sequence": "SEQUENCE", "schema": "SCHEMA",
+	"function": "FUNCTION", "aggregate": "FUNCTION", "procedure": "PROCEDURE", "type": "TYPE", "domain": "TYPE", "database": "DATABASE", "tablespace": "TABLESPACE",
+	"language": "LANGUAGE", "foreign-data wrapper": "FOREIGN DATA WRAPPER", "server": "FOREIGN SERVER"}
+
+// freeRole plans what has to go before a role can be dropped: its rights in this database. What cannot be taken back without
+// a decision (objects it owns, default privileges, policies, anything in another database) is an error that names it.
+func (s *session) freeRole(name string) ([]db.Statement, error) {
+	if s.crdb || s.p() == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var out []db.Statement
+	var owned, other, elsewhere []string
+	err := s.query(ctx, `SELECT DISTINCT d.deptype::text, coalesce(i.type, ''), coalesce(i.identity, ''), coalesce(e.datname::text, ''), CASE WHEN e.datname IS NOT NULL THEN count(*) OVER (PARTITION BY e.datname) ELSE 0 END
+		FROM (SELECT * FROM pg_shdepend WHERE refclassid = 'pg_authid'::regclass AND refobjid = (SELECT oid FROM pg_roles WHERE rolname = $1)) d
+		LEFT JOIN pg_database e ON e.oid = d.dbid AND e.datname <> current_database()
+		LEFT JOIN LATERAL pg_identify_object(d.classid, d.objid, 0) i ON e.oid IS NULL
+		ORDER BY 4, 2, 3, 1`, []any{name}, func(r pgx.Rows) error {
+		var dep, typ, id, in string
+		var n int64
+		if err := r.Scan(&dep, &typ, &id, &in, &n); err != nil {
+			return err
+		}
+		what := strings.TrimSpace(typ + " " + id)
+		switch {
+		case in != "":
+			if e := fmt.Sprintf("%s (%d)", in, n); !slices.Contains(elsewhere, e) {
+				elsewhere = append(elsewhere, e)
+			}
+		case dep == "o":
+			owned = append(owned, what)
+		case dep == "a" && revokeOn[typ] != "":
+			out = append(out, stmt("REVOKE ALL PRIVILEGES ON "+revokeOn[typ]+" "+id+" FROM "+ident(name)))
+		default:
+			other = append(other, what)
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("what %s has: %w", name, err)
+		}
+		return nil, nil // a relative without that catalog: its server says what is in the way
+	}
+	var why []string
+	add := func(text string, names []string) {
+		if n := len(names); n > 10 {
+			names = append(slices.Clone(names[:10]), fmt.Sprintf("%d more", n-10))
+		}
+		if len(names) > 0 {
+			why = append(why, text+": "+strings.Join(names, ", "))
+		}
+	}
+	role := ident(name)
+	add("it owns (REASSIGN OWNED BY "+role+" TO another role hands them over)", owned)
+	add("it is named in (DROP OWNED BY "+role+" takes it out, and drops everything the role owns)", other)
+	add("it has rights or objects in other databases (use Revoke, REASSIGN OWNED or DROP OWNED there)", elsewhere)
+	if len(why) > 0 {
+		return nil, fmt.Errorf("role %s cannot be dropped yet: %s", role, strings.Join(why, "; "))
+	}
+	return out, nil
+}
+
 func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 	q := db.PG.Quote
 	if c.User.Name == "" {
@@ -154,7 +221,11 @@ func (s *session) PlanUser(c db.UserChange) ([]db.Statement, error) {
 		}
 		return []db.Statement{{Text: fmt.Sprintf("ALTER ROLE %s CONNECTION LIMIT %d", role, n)}}, nil
 	case "drop":
-		return []db.Statement{{Text: "DROP ROLE " + role}}, nil
+		out, err := s.freeRole(c.User.Name)
+		if err != nil {
+			return nil, err
+		}
+		return append(out, db.Statement{Text: "DROP ROLE " + role}), nil
 	case "password":
 		if c.Password == "" {
 			return nil, fmt.Errorf("password required")

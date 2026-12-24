@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -88,9 +89,12 @@ var cancelSettles = time.Second
 // were meant for the pane, so the list does not open under them.
 func (w *Workspace) processesLeft() tea.Cmd { return w.processList(true) }
 
-// processList opens the list; with left it stays closed until the first answer has a row (see processesLeft).
+// processList opens the list; with left it stays closed until the first answer has a running statement (see processesLeft).
 func (w *Workspace) processList(left bool) tea.Cmd {
-	if _, ok := w.sess.(db.ProcessLister); !w.caps.ProcessList || !ok {
+	if no, ok := w.refused("process_list"); ok {
+		return no
+	}
+	if _, ok := w.sess.(db.ProcessLister); !ok {
 		return w.a.say("the process list is not supported by %s", w.conn.Driver)
 	}
 	p := &pickerDlg{title: "Processes", empty: "loading…", hint: "Enter: show query   Space: mark   k: kill   s: sort   c: copy as   e: export   m: menu   r: refresh   Esc: dismiss"}
@@ -178,7 +182,7 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 				show()
 				if left {
 					left = false
-					if len(ps) > 0 && !w.a.term.lastKey.After(asked) && len(w.a.overlays) == 0 && w.a.ws() == w {
+					if slices.ContainsFunc(ps, func(x db.ProcessInfo) bool { return !x.Idle }) && !w.a.term.lastKey.After(asked) && len(w.a.overlays) == 0 && w.a.ws() == w {
 						w.a.push(dismissOnQ{p})
 					}
 				}
@@ -205,13 +209,16 @@ func (w *Workspace) processList(left bool) tea.Cmd {
 		for _, x := range victims {
 			stmts = append(stmts, db.Statement{Text: "KILL " + x.ID})
 			lines = append(lines, x.ID+"  "+x.User+"@"+x.DB+"  "+oneLine(x.Query))
+			if x.Note != "" {
+				lines = append(lines, x.ID+"  "+x.Note)
+			}
 		}
 		do := func() tea.Cmd {
 			return w.gate(stmts, func() tea.Cmd {
 				return withLister(func(ctx context.Context, pl db.ProcessLister) func() tea.Cmd {
 					var failed []string
 					for _, x := range victims {
-						err := pl.Kill(ctx, x.ID)
+						err := db.EndProcess(ctx, pl, x.ID, x.Ends)
 						w.log("KILL "+x.ID, 0, err)
 						if err != nil {
 							failed = append(failed, x.ID+": "+err.Error())

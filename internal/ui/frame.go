@@ -131,7 +131,7 @@ func (t Theme) hintChips(hint string) string {
 // chip renders a key as a small badge, used in bars and hints: [C-d s]. The key is written in one
 // notation everywhere (keyGlyph), whichever way the caller spelled it.
 func (t Theme) chip(key string) string {
-	return lipgloss.NewStyle().Background(lipgloss.Color(t.pal["header_bg"])).Foreground(lipgloss.Color(t.pal["accent"])).Bold(true).Render(" " + keyGlyph(key) + " ")
+	return t.on(t.CurRow, t.Accent).Bold(true).Render(" " + keyGlyph(key) + " ")
 }
 
 // keyGlyph spells a key the way every hint in the terminal UI does: tmux-style modifiers (C-, M-, S-)
@@ -181,4 +181,19 @@ func (t Theme) segmented(items []string, keys []string, active int) string {
 		sb.WriteString(" ")
 	}
 	return strings.TrimRight(sb.String(), " ")
+}
+
+// segmentAt is the item that segmented, given the same arguments, draws at cell x; -1 for none.
+func segmentAt(items []string, keys []string, active, x int) int {
+	for i, it := range items {
+		w := width(it) + 2
+		if i != active && i < len(keys) && keys[i] != "" {
+			w += 1 + width(keys[i])
+		}
+		if x >= 0 && x < w {
+			return i
+		}
+		x -= w + 1
+	}
+	return -1
 }

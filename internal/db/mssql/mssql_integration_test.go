@@ -758,3 +758,29 @@ func TestIntegrationSaveFindsItsRow(t *testing.T) {
 		t.Errorf("a connection with SET NOCOUNT ON: %v", err)
 	}
 }
+
+// #438: a WITH that writes says how many rows it changed.
+func TestIntegrationWithWritesCount(t *testing.T) {
+	s := open(t, nil)
+	if _, err := s.Exec(ctx, "CREATE TABLE w (i int, v int)", 0); err != nil {
+		t.Fatal(err)
+	}
+	const c = "WITH c AS (SELECT 1 AS i UNION SELECT 2) "
+	for _, x := range []struct {
+		stmt     string
+		affected int64
+		rows     int
+	}{
+		{c + "INSERT INTO w SELECT i, 0 FROM c", 2, 0},
+		{"WITH d AS (SELECT * FROM w) UPDATE d SET v = 1 WHERE i >= 1", 2, 0},
+		{c + "MERGE w USING c ON w.i = c.i WHEN MATCHED THEN UPDATE SET v = 2;", 2, 0},
+		{c + "UPDATE w SET v = 3 OUTPUT inserted.i FROM w JOIN c ON c.i = w.i", 0, 2},
+		{c + "SELECT * FROM c", 0, 2},
+		{"WITH d AS (SELECT * FROM w WHERE i = 1) DELETE FROM d", 1, 0},
+	} {
+		r, err := s.Exec(ctx, x.stmt, 0)
+		if err != nil || r.Affected != x.affected || len(r.Rows) != x.rows {
+			t.Errorf("%s: %+v %v", x.stmt, r, err)
+		}
+	}
+}

@@ -20,9 +20,9 @@ func (s *Server) chatList(ss *session, r *http.Request) (any, error) {
 	var l []store.ChatSummary
 	var err error
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
-		l = s.chats().Search(ss.conn.Name, q)
+		l = s.chats().Search(ss.name(), q)
 	} else {
-		l, err = s.chats().List(ss.conn.Name)
+		l, err = s.chats().List(ss.name())
 	}
 	if err != nil {
 		return nil, err
@@ -31,8 +31,9 @@ func (s *Server) chatList(ss *session, r *http.Request) (any, error) {
 }
 
 func (s *Server) chatNew(ss *session, r *http.Request) (any, error) {
-	ch := s.chats().New(ss.conn.Name)
-	if err := s.chats().Save(ss.conn.Name, ch); err != nil {
+	name := ss.storesAs()
+	ch := s.chats().New(name)
+	if err := s.chats().Save(name, ch); err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -43,7 +44,7 @@ func (s *Server) chatGet(ss *session, r *http.Request) (any, error) {
 	if !chatIDRe.MatchString(id) {
 		return nil, bad("bad chat id")
 	}
-	ch, err := s.chats().Load(ss.conn.Name, id)
+	ch, err := s.chats().Load(ss.name(), id)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, &apiErr{Code: http.StatusNotFound, Msg: "no such chat"}
@@ -90,7 +91,7 @@ func (s *Server) chatPut(ss *session, r *http.Request) (any, error) {
 			return nil, bad("a chat holds at most %d MB of text", maxChatBytes>>20)
 		}
 	}
-	if err := s.chats().Save(ss.conn.Name, &ch); err != nil {
+	if err := s.chats().Save(ss.storesAs(), &ch); err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -101,5 +102,5 @@ func (s *Server) chatDelete(ss *session, r *http.Request) (any, error) {
 	if !chatIDRe.MatchString(id) {
 		return nil, bad("bad chat id")
 	}
-	return nil, s.chats().Delete(ss.conn.Name, id)
+	return nil, s.chats().Delete(ss.storesAs(), id)
 }

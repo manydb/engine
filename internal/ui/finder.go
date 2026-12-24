@@ -14,11 +14,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 const (
 	findDelay = 200 * time.Millisecond // a search starts when the text has rested this long
 	findLimit = 1000                   // matches one search brings
+	histLimit = 500                    // entries the History tab shows, of the whole history or of the matches
 )
 
 // finder runs the searches of one text box. What it finds joins the sidebar's list (sidebar.add), so opening, marking,
@@ -110,7 +112,11 @@ func (s *sidebar) cut() bool { return s.total < 0 || s.total > int64(len(s.objs)
 
 // findInList searches for the text of the sidebar's filter.
 func (s *sidebar) findInList() tea.Cmd {
-	if s.tab != 0 {
+	switch s.tab {
+	case 0:
+	case 2:
+		return s.findInHistory()
+	default:
 		return nil
 	}
 	return s.find.search(s.q.Value(), findLimit, nil)
@@ -130,6 +136,12 @@ func (s *sidebar) listed() string {
 // cutNote is the line under the sidebar's head: what the list or the search leaves out.
 func (s *sidebar) cutNote(th Theme) string {
 	switch {
+	case s.tab == 2 && s.past.running():
+		return " " + th.Warn.Render(s.w.a.spinner()) + th.Dim.Render(" searching…")
+	case s.tab == 2 && s.past != nil && s.past.more:
+		return " " + th.Warn.Render(fmt.Sprintf("newest %d matches", histLimit))
+	case s.tab == 2 && s.past == nil && s.histMore && len(s.hist) > 0:
+		return " " + th.Dim.Render(fmt.Sprintf("newest %d listed", histLimit))
 	case s.tab != 0:
 		return ""
 	case s.find.busy:
@@ -140,6 +152,71 @@ func (s *sidebar) cutNote(th Theme) string {
 		return " " + th.Warn.Render(s.listed()+" keys listed")
 	}
 	return ""
+}
+
+// clearFilter empties the filter and forgets what was found for it.
+func (s *sidebar) clearFilter() {
+	s.q.Set("")
+	s.find.stop()
+	s.past = nil
+}
+
+// pastSearch is one search of the whole history, of which the sidebar lists only the newest entries.
+type pastSearch struct {
+	text string
+	busy bool
+	hits []store.HistoryEntry // while busy those of the search before, when they hold every match of this one
+	of   string               // the text hits were found for
+	more bool                 // there are older matches than hits
+}
+
+func (p *pastSearch) running() bool { return p != nil && p.busy }
+
+// findInHistory searches the history file for the filter's text, once the text has rested for a moment. Until the answer
+// is there the list shows the matches among the entries it has.
+func (s *sidebar) findInHistory() tea.Cmd {
+	text, was := s.q.Value(), s.past
+	if text == "" {
+		s.past = nil
+		return nil
+	}
+	if was != nil && was.text == text {
+		return nil
+	}
+	p := &pastSearch{text: text, busy: true}
+	if was != nil && strings.Contains(strings.ToLower(text), strings.ToLower(was.of)) {
+		p.hits, p.of = was.hits, was.of
+	}
+	s.past = p
+	if s.w.a.d.NoTimers {
+		return s.readPast(p)
+	}
+	return tea.Tick(findDelay, func(time.Time) tea.Msg { return liveMsg{func() tea.Cmd { return s.readPast(p) }} })
+}
+
+// readPast runs the search p, unless the text changed meanwhile.
+func (s *sidebar) readPast(p *pastSearch) tea.Cmd {
+	if s.past != p || s.w.closed {
+		return nil
+	}
+	var es []store.HistoryEntry
+	hist, conn, text := s.w.a.d.Hist, s.w.conn.Name, p.text // read off the UI loop
+	return s.w.a.offLoop("history", func() (err error) { es, err = hist.List(conn, text, histLimit+1); return err }, func(err error) tea.Cmd {
+		if s.past != p {
+			return nil
+		}
+		p.busy = false
+		if err != nil {
+			return s.w.a.fail(err)
+		}
+		id, moved := s.selectedID(), s.sel > 0
+		p.more = len(es) > histLimit
+		p.hits, p.of = es[:min(len(es), histLimit)], text
+		if moved { // the cursor stays on its entry; one that was not moved stays on the newest match
+			s.selectID(id)
+		}
+		return nil
+	})
 }
 
 // add puts found objects into the list, which stays sorted.
@@ -190,6 +267,7 @@ func (s *sidebar) found(m foundMsg) tea.Cmd {
 	s.sel = at
 	cmd := m.f.take(m)
 	if m.f == &s.find && first {
+		s.rows() // the cursor follows its item into the new list, and only then goes to the top
 		s.sel = 0
 		s.step(0)
 	} else {

@@ -50,7 +50,7 @@ var caps = db.Capabilities{
 	Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true,
 	ReorderColumns: true, Transactions: true, ProcessList: true, Users: true,
 	Editor: "sql", Dialect: "mysql", DatabaseNoun: "database",
-	CloneNote: "Foreign keys and triggers are not copied.",
+	CloneNote: "Foreign keys and triggers are not copied.", KeepZero: true,
 }
 
 type session struct {
@@ -178,7 +178,7 @@ type onceConnector struct {
 
 func (o *onceConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if o.n.Add(1) > 1 {
-		return nil, errors.New("the pinned connection was lost (its transaction is gone); close and pin again")
+		return nil, db.ErrPinGone
 	}
 	return o.Connector.Connect(ctx)
 }
@@ -398,13 +398,20 @@ func (s *session) isVersioned(schema, name string) bool {
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out := slices.Clone(changes)
+	out := slices.Clone(db.WithSeen(changes))
 	for i := range out {
 		c := &out[i]
+		if slices.ContainsFunc(c.Key, func(kv db.KeyVal) bool { _, ok := kv.Val.(float64); return ok }) {
+			reals, err := s.colsOfType(ctx, c.ObjRef, "float")
+			if err != nil {
+				return nil, err
+			}
+			c.Key = sqlbase.RealKeys(c.Key, func(col string) bool { return reals[col] != "" })
+		}
 		if !slices.ContainsFunc(c.Set, func(kv db.KeyVal) bool { _, ok := kv.Val.(string); return ok }) {
 			continue
 		}
-		bits, err := s.bitCols(ctx, c.ObjRef)
+		bits, err := s.colsOfType(ctx, c.ObjRef, "bit")
 		if err != nil {
 			return nil, err
 		}
@@ -412,18 +419,22 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
-	return db.PlanSQL(db.MySQL, out)
+	stmts, err := db.PlanSQL(db.MySQL, out)
+	if err != nil {
+		return nil, err
+	}
+	return s.keepZeros(ctx, out, stmts)
 }
 
-// bitCols maps the BIT columns of a table to their type (cached with the filter columns, so DDL clears it).
-func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string, error) {
-	key := "bit\x00" + ref.Schema + "." + ref.Name
+// colsOfType maps the columns of a table that have the type typ to it (cached with the filter columns, so DDL clears it).
+func (s *session) colsOfType(ctx context.Context, ref db.ObjRef, typ string) (map[string]string, error) {
+	key := typ + "\x00" + ref.Schema + "." + ref.Name
 	s.mu.RLock()
 	names, ok := s.cols[key]
 	pool := s.pool
 	s.mu.RUnlock()
 	if !ok && pool != nil {
-		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'", s.schemaOf(ref), ref.Name)
+		rows, err := pool.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = ?", s.schemaOf(ref), ref.Name, typ)
 		if err != nil {
 			return nil, fmt.Errorf("column types: %w", err)
 		}
@@ -445,9 +456,28 @@ func (s *session) bitCols(ctx context.Context, ref db.ObjRef) (map[string]string
 	}
 	out := map[string]string{}
 	for _, n := range names {
-		out[n] = "bit"
+		out[n] = typ
 	}
 	return out, nil
+}
+
+type exactKey struct{}
+
+// exact makes the queries of ctx prepared ones when the table has a FLOAT column: in the text that the server sends
+// otherwise, such a value has six digits, and a row whose key was cut is not found again.
+func (s *session) exact(ctx context.Context, ref db.ObjRef) context.Context {
+	if cols, err := s.colsOfType(ctx, ref, "float"); err != nil || len(cols) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, exactKey{}, true)
+}
+
+// exactSelect is exact for a statement of the editor whose rows can be edited.
+func (s *session) exactSelect(ctx context.Context, stmt string) context.Context {
+	if schema, table, ok := db.EditableSelect(stmt, s.Caps().Lexer()); ok {
+		return s.exact(ctx, db.ObjRef{Schema: schema, Name: table})
+	}
+	return ctx
 }
 
 // convertArg turns the UI's special cell values into driver values.
@@ -458,8 +488,14 @@ func convertArg(a any) any {
 	case db.Empty:
 		return ""
 	}
-	if e, ok := a.(db.Expr); ok {
-		return string(e)
+	switch x := a.(type) {
+	case db.Expr:
+		return string(x)
+	case time.Time: // as text: the driver takes 0001-01-01 for Go's "no time" and sends 0000-00-00, which is another date
+		if _, off := x.Zone(); off != 0 {
+			x = x.UTC()
+		}
+		return db.FormatValue(x)
 	}
 	return a
 }
@@ -479,13 +515,18 @@ func isDDL(text string) bool {
 		return false
 	}
 	switch strings.ToUpper(f[0]) {
-	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE":
+	case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "GRANT", "REVOKE":
 		return true
 	}
 	return false
 }
 
 var errReadOnly = errors.New("connection is read_only")
+
+// Atomic is db.AtomicSession: a batch with DDL runs without a transaction (applyDDL).
+func (s *session) Atomic(stmts []db.Statement) bool {
+	return !slices.ContainsFunc(stmts, func(st db.Statement) bool { return isDDL(st.Text) })
+}
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if s.conn.ReadOnly {
@@ -514,13 +555,58 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		if err := applyOne(ctx, tx, stmts, i); err != nil {
 			tx.Rollback()
 			discard(c) // it may hold settings that the rest of the batch would have put back (a dump's SET foreign_key_checks = 0)
-			return fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)
+			return s.kept(ctx, stmts, i, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
 		}
 	}
 	s.mu.Lock()
 	s.cols = map[string][]string{} // DDL may have changed column lists
 	s.mu.Unlock()
 	return db.CommitTx(ctx, tx, answered)
+}
+
+// kept adds to err, with which stmts[i] ended a transaction, what the ROLLBACK did not take back: a table of an engine without
+// transactions (MyISAM, MEMORY, Aria) keeps every row that was written.
+func (s *session) kept(ctx context.Context, stmts []db.Statement, i int, err error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second) // err may be a cancel
+	defer cancel()
+	seen := map[db.ObjRef]bool{}
+	keeps := func(st db.Statement) bool {
+		var ref db.ObjRef
+		switch {
+		case st.Row != nil:
+			ref = st.Row.Ref
+		case st.Check != nil:
+			ref = st.Check.Ref
+		default:
+			return false
+		}
+		k, ok := seen[ref]
+		if !ok {
+			var n int
+			e := s.db().QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.TABLES t JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE WHERE e.TRANSACTIONS = 'NO' AND t.TABLE_SCHEMA = COALESCE(NULLIF(?, ''), DATABASE()) AND t.TABLE_NAME = ?", ref.Schema, ref.Name).Scan(&n)
+			k = e == nil && n > 0
+			seen[ref] = k
+		}
+		return k
+	}
+	var done []int
+	for j := range stmts[:i] {
+		if keeps(stmts[j]) {
+			done = append(done, j)
+		}
+	}
+	if len(done) > 0 {
+		err = fmt.Errorf("%w (%d of %d statements were already applied and stay applied: the engine of their table has no transactions)", err, len(done), len(stmts))
+		for j, st := range stmts[:i] {
+			if st.Text == db.KeepZero || st.Text == db.KeepZeroEnd { // else the row between them would not count as saved
+				done = append(done, j)
+			}
+		}
+	}
+	if !errors.Is(err, db.ErrRowGone) && !answered(err) && keeps(stmts[i]) {
+		err = db.Unconfirmed(err)
+	}
+	return db.PartlyApplied(err, done)
 }
 
 // answered: the server refused the COMMIT itself, and was not going away or killing the connection meanwhile.
@@ -543,9 +629,9 @@ func applyOne(ctx context.Context, q interface {
 	if err != nil || ck == nil {
 		return nil
 	}
-	var found int64
+	found, into := ck.Numbers()
 	// FOR UPDATE reads what is there now, as the UPDATE did; a plain SELECT would still see the transaction's snapshot
-	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(&found)
+	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(into...)
 	var me *gomysql.MySQLError
 	if errors.As(err, &me) && slices.Contains([]uint16{1064, 1142, 1143, 1235}, me.Number) {
 		return nil // no locking reads on this server, or not for this user: we cannot know
@@ -553,10 +639,7 @@ func applyOne(ctx context.Context, q interface {
 	if err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if found == 0 {
-		return db.ErrRowGone
-	}
-	return nil
+	return ck.Judge(found)
 }
 
 func convertArgs(in []any) []any {
@@ -583,24 +666,50 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			discard(c) // see Apply
-			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
+			tables, at := withoutModes(stmts, i)
+			if at == 1 && tables[0].Undo != "" {
+				// the ALTER after it is refused as a whole; once it is done there is no way back
+				return s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+			}
+			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
 	}
 	return nil
 }
 
+func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
+	if !answered(err) {
+		return db.Unconfirmed(db.TakeBack(stmts, i, err, nil))
+	}
+	return db.TakeBack(stmts, i, err, func(undo string) error {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+		defer cancel()
+		_, err := s.db().ExecContext(uctx, undo)
+		return err
+	})
+}
+
+// dropsSeveral: such a statement can fail after a part of it is done (MariaDB, MySQL before 8.0).
+func dropsSeveral(text string) bool {
+	f := strings.Fields(strings.ToUpper(text))
+	return len(f) > 1 && f[0] == "DROP" && (f[1] == "DATABASE" || f[1] == "SCHEMA" || strings.Contains(text, ","))
+}
+
 // ddlFailure names the failed statement and says that the ones before it are committed for good. A statement the server
-// gave no answer to may still be finished there.
-func ddlFailure(engine string, i, n int, shown string, err error) error {
+// gave no answer to may still be finished there. no is its number in the preview; i of n statements that change something came before.
+func ddlFailure(engine string, no, i, n int, shown string, err error) error {
 	known := answered(err) && !db.OutcomeUnknown(err)
 	if i == 0 {
 		if !known {
-			return db.Unconfirmed(fmt.Errorf("statement 1 (%s): %w", shown, err))
+			return db.Unconfirmed(fmt.Errorf("statement %d (%s): %w", no, shown, err))
 		}
-		return fmt.Errorf("statement 1 (%s): %w (nothing was changed)", shown, err)
+		if dropsSeveral(shown) {
+			return fmt.Errorf("statement %d (%s): %w", no, shown, err)
+		}
+		return db.NothingSaved(fmt.Errorf("statement %d (%s): %w (nothing was changed)", no, shown, err))
 	}
 	err = fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll back DDL)",
-		i+1, shown, err, i, n, engine)
+		no, shown, err, i, n, engine)
 	if !known {
 		return db.Unconfirmed(err)
 	}
@@ -608,6 +717,9 @@ func ddlFailure(engine string, i, n int, shown string, err error) error {
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	name, use := db.UseTarget(stmt)
 	if s.conn.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) && !use {
 		return nil, errReadOnly
@@ -623,7 +735,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	if db.SwitchesDatabase("mysql", stmt) {
 		return s.useUnnamed(ctx, stmt)
 	}
-	res, err := s.query(ctx, stmt, nil, limit)
+	res, err := s.query(s.exactSelect(ctx, stmt), stmt, nil, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -670,10 +782,28 @@ func (s *session) query(ctx context.Context, q string, args []any, limit int) (*
 	res, err := s.run(ctx, q, args, limit)
 	if s.pinned {
 		s.mu.Lock()
-		s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		if !s.gone() {
+			s.tx.Ran("mysql", q, err == nil, ranDDL(err))
+		}
 		s.mu.Unlock()
+		err = s.lost(err, q)
 	}
 	return res, err
+}
+
+// gone: the pool of a pinned session has no connection any more, and opens no second one (onceConnector).
+func (s *session) gone() bool { return s.pool.Stats().OpenConnections == 0 }
+
+// lost ends the transaction of a pinned session whose connection broke, and completes err with that. stmt is what it broke on.
+func (s *session) lost(err error, stmt string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.gone() {
+		return err
+	}
+	open := s.tx.Open && !db.CommitsItself("mysql", stmt) // such a one may have saved the transaction first
+	s.tx = db.TxTrack{}
+	return db.PinLost(err, open)
 }
 
 // ranDDL: a statement that commits by itself does so before it is looked at, so also when it then fails, but not when
@@ -703,6 +833,9 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	qctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errEnough)
 	rows, err := c.QueryContext(qctx, q, args...)
+	if errors.Is(err, driver.ErrBadConn) { // found broken before anything was sent: also a COMMIT did not happen
+		return nil, fmt.Errorf("query: %w", err)
+	}
 	if err != nil {
 		return nil, db.StatementError("mysql", q, fmt.Errorf("query: %w", err), answered)
 	}
@@ -713,6 +846,10 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	if len(types) == 0 { // no row set: ask the same connection how many rows changed
 		rows.Close()
+		switch sqlbase.FirstWord(q) {
+		case "SAVEPOINT", "RELEASE", "ROLLBACK": // they never change rows, and an import sends two for each batch
+			return &db.Result{Message: affectedMessage(0)}, nil
+		}
 		var n int64
 		if err := c.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&n); err != nil {
 			return nil, fmt.Errorf("row count: %w", err)
@@ -724,7 +861,7 @@ func (s *session) run(ctx context.Context, q string, args []any, limit int) (*db
 	}
 	res, err := sqlbase.ReadRows(rows, types, limit, normalize)
 	if err == nil && !db.IsReadOnly(s.Caps().Lexer(), q) {
-		if err := sqlbase.Drain(rows); err != nil {
+		if err := sqlbase.ReadMore(rows, res, limit, normalize); err != nil {
 			return nil, fmt.Errorf("query: %w", err)
 		}
 		return res, nil
@@ -753,6 +890,10 @@ func normalize(v any, typ string) any {
 	switch x := v.(type) {
 	case []byte:
 		return fromBytes(x, typ)
+	case int64:
+		if typ == "UNSIGNED BIGINT" { // a prepared statement answers the small ones so
+			return uint64(x)
+		}
 	case int8:
 		return int64(x)
 	case int16:
@@ -770,7 +911,7 @@ func normalize(v any, typ string) any {
 	case uint:
 		return uint64(x)
 	case float32:
-		return float64(x)
+		return sqlbase.Short(x)
 	}
 	return v
 }
@@ -843,15 +984,32 @@ func (s *session) colNames(ctx context.Context, ref db.ObjRef) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
+	var types []string
 	for _, c := range cols {
 		if searchable(c.Type) {
 			names = append(names, c.Name)
 		}
+		if c.JSONText {
+			c.Type = "longtext"
+		}
+		types = append(types, c.Name, c.Type)
 	}
 	s.mu.Lock()
-	s.cols[key] = names
+	s.cols[key], s.cols["types\x00"+key] = names, types
 	s.mu.Unlock()
 	return names, nil
+}
+
+// filterDialect is the dialect that knows the column types of ref, once colNames has read them for the filters.
+func (s *session) filterDialect(ref db.ObjRef) db.Dialect {
+	s.mu.RLock()
+	types := s.cols["types\x00"+ref.Schema+"."+ref.Name]
+	s.mu.RUnlock()
+	cols := make([]db.Column, len(types)/2)
+	for i := range cols {
+		cols[i] = db.Column{Name: types[2*i], Type: types[2*i+1]}
+	}
+	return db.MySQL.WithColumns(cols)
 }
 
 // pkey returns the primary key columns in key order, or those of a unique index without NULLs (cached with the filter
@@ -901,8 +1059,9 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	order := q.KeyOrder(db.MySQL, s.conn.Driver != config.SingleStore)
 	edit, fixed := s.order(ctx, &q)
-	text, args, err := db.BuildSelect(db.MySQL, q, cols)
+	text, args, err := db.BuildSelect(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -910,11 +1069,12 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		text = edit(text)
 	}
 	start := time.Now()
-	res, err := s.query(ctx, text, args, 0)
+	res, err := s.query(s.exact(ctx, q.ObjRef), text, args, 0)
 	if err != nil {
 		return nil, err
 	}
 	res.Unordered = !fixed && db.Loose(q, res)
+	res.Ordered(db.MySQL, q, order)
 	res.Duration = time.Since(start)
 	return res, nil
 }
@@ -939,7 +1099,7 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{}, err
 		}
 	}
-	text, args, err := db.BuildCount(db.MySQL, q, cols)
+	text, args, err := db.BuildCount(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
@@ -951,7 +1111,21 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
-	rows, err := s.db().QueryContext(ctx, "SHOW FULL PROCESSLIST")
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	defer c.Close()
+	return processes(ctx, c)
+}
+
+// processes is the list as c shows it, without c itself. A connection that waits for its client has Ends.
+func processes(ctx context.Context, c *sql.Conn) ([]db.ProcessInfo, error) {
+	var own int64
+	if err := c.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&own); err != nil {
+		return nil, fmt.Errorf("process list: %w", err)
+	}
+	rows, err := c.QueryContext(ctx, "SHOW FULL PROCESSLIST")
 	if err != nil {
 		return nil, fmt.Errorf("process list: %w", err)
 	}
@@ -971,17 +1145,58 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("process list: %w", err)
 		}
-		st := state.String
-		if st == "" {
-			st = cmd.String
+		if id == own {
+			continue
 		}
-		out = append(out, db.ProcessInfo{ID: strconv.FormatInt(id, 10), User: user.String, DB: dbn.String, State: st,
-			Elapsed: time.Duration(secs) * time.Second, Query: info.String})
+		p := db.ProcessInfo{ID: strconv.FormatInt(id, 10), User: user.String, DB: dbn.String, State: state.String,
+			Elapsed: time.Duration(secs) * time.Second, Query: info.String, Idle: info.String == ""}
+		if p.State == "" {
+			p.State = cmd.String
+		}
+		// MariaDB says Killed instead of Sleep after a KILL QUERY that found nothing to stop, until the next statement
+		if cmd.String == "Sleep" || cmd.String == "Killed" && p.Query == "" {
+			p.Ends, p.Note = true, "runs nothing: Kill ends the connection, and a transaction it has open is rolled back"
+		} else if p.Query != "" {
+			p.Note = "Kill stops the statement, the connection stays"
+		}
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
+// Kill stops the statement a connection runs. KILL QUERY succeeds for one that is asleep too, and does nothing.
 func (s *session) Kill(ctx context.Context, id string) error {
+	return s.kill(ctx, id, func(c *sql.Conn, p db.ProcessInfo) error {
+		if p.Ends {
+			return errors.New("its statement has ended, and the connection stays with what it has locked: read the list again and kill it there to end the connection")
+		}
+		_, err := c.ExecContext(ctx, "KILL QUERY "+p.ID)
+		return err
+	})
+}
+
+var _ db.SessionEnder = (*session)(nil)
+
+// EndSession ends a connection that is asleep, which rolls its transaction back and frees its locks.
+func (s *session) EndSession(ctx context.Context, id string) error {
+	return s.kill(ctx, id, func(c *sql.Conn, p db.ProcessInfo) error {
+		if !p.Ends {
+			return fmt.Errorf("the connection is not asleep any more (%s), so it was not ended: read the list again", p.State)
+		}
+		if _, err := c.ExecContext(ctx, "KILL CONNECTION "+p.ID); err != nil {
+			return err
+		}
+		for wait := time.Now().Add(3 * time.Second); time.Now().Before(wait); time.Sleep(50 * time.Millisecond) { // it rolls back first
+			if _, ok, err := find(ctx, c, p.ID); err != nil || !ok {
+				return err
+			}
+		}
+		return errors.New("the server was told to end the connection, but it is still there: it may be rolling its transaction back")
+	})
+}
+
+// kill calls f with the process as it is now, and the connection that has looked.
+func (s *session) kill(ctx context.Context, id string, f func(*sql.Conn, db.ProcessInfo) error) error {
 	if s.conn.ReadOnly {
 		return errReadOnly
 	}
@@ -989,10 +1204,32 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("bad process id %q", id)
 	}
-	if _, err := s.db().ExecContext(ctx, "KILL QUERY "+strconv.FormatUint(n, 10)); err != nil {
+	c, err := s.db().Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	p, ok, err := find(ctx, c, strconv.FormatUint(n, 10))
+	if err == nil && !ok {
+		err = errors.New("no such process")
+	}
+	if err == nil {
+		err = f(c, p)
+	}
+	if err != nil {
 		return fmt.Errorf("kill %d: %w", n, err)
 	}
 	return nil
+}
+
+func find(ctx context.Context, c *sql.Conn, id string) (db.ProcessInfo, bool, error) {
+	ps, err := processes(ctx, c)
+	for _, p := range ps {
+		if p.ID == id {
+			return p, true, err
+		}
+	}
+	return db.ProcessInfo{}, false, err
 }
 
 var _ db.ProcessLister = (*session)(nil)

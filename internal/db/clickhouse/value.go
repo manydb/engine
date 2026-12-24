@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/shopspring/decimal"
 
 	"manydb/internal/db"
@@ -45,7 +46,10 @@ func normalize(v any, typ string) any {
 		}
 		return x.String()
 	case time.Time:
-		return x
+		if isDate(baseType(typ)) {
+			return db.Day(x)
+		}
+		return unwrap(x, typ)
 	case fmt.Stringer: // UUID, IPv4/IPv6
 		return x.String()
 	}
@@ -68,20 +72,30 @@ func normalize(v any, typ string) any {
 		enc := json.NewEncoder(&b)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(jsonValue(rv, typ)); err == nil {
-			return strings.TrimSuffix(b.String(), "\n")
+			return db.HeldJSON(strings.TrimSuffix(b.String(), "\n"))
 		}
 	}
 	return fmt.Sprint(rv.Interface())
 }
 
+// unwrap gives a DateTime64 after 11 April 2262 its own time back: the client counts it in 64-bit nanoseconds, which start
+// again in 1677 then. The type begins in 1900, so no other value is that early.
+func unwrap(t time.Time, typ string) time.Time {
+	if strings.Contains(typ, "DateTime64") && t.Year() < 1800 {
+		return t.Add(math.MaxInt64).Add(math.MaxInt64).Add(2) // 2^64 ns
+	}
+	return t
+}
+
 // jsonValue is a container's value as encoding/json should write it: Array(UInt8) as numbers (Go sees bytes and would
-// write base64), dates the way the grid shows them, and whole numbers too big for JSON readers as text.
+// write base64), dates the way the grid shows them, whole numbers too big for JSON readers as text, and a text that is not
+// UTF-8 held for db.HeldJSON.
 func jsonValue(rv reflect.Value, typ string) any {
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
 			return nil
 		}
-		if _, ok := rv.Interface().(json.Marshaler); ok && rv.Elem().Kind() == reflect.Struct { // JSON, big.Int
+		if _, ok := rv.Interface().(*big.Int); ok && rv.Kind() == reflect.Pointer {
 			break
 		}
 		rv = rv.Elem()
@@ -95,9 +109,18 @@ func jsonValue(rv reflect.Value, typ string) any {
 			return x
 		}
 		return x.String()
+	case big.Int: // a field of a tuple
+		return jsonValue(reflect.ValueOf(&x), typ)
+	case ch.JSON:
+		return jsonValue(reflect.ValueOf(jsonPaths(x)), typ)
+	case ch.Variant: // and Dynamic: the type is that of this one value
+		if unread(x) != "" {
+			return unread(x)
+		}
+		return jsonValue(reflect.ValueOf(x.Any()), x.Type())
 	case time.Time:
 		if strings.Contains(typ, "DateTime") {
-			return x.Format("2006-01-02 15:04:05.999999999")
+			return unwrap(x, typ).Format("2006-01-02 15:04:05.999999999")
 		}
 		return x.Format(time.DateOnly)
 	case json.Marshaler:
@@ -122,12 +145,30 @@ func jsonValue(rv reflect.Value, typ string) any {
 		if f := rv.Float(); math.IsNaN(f) || math.IsInf(f, 0) { // not JSON numbers
 			return fmt.Sprint(f)
 		}
-	case reflect.Struct:
-		if rv.CanAddr() { // the JSON type marshals itself through its pointer only
-			return rv.Addr().Interface()
-		}
+	case reflect.String:
+		return db.HoldText(rv.String())
 	}
 	return rv.Interface()
+}
+
+// unread stands for a value whose type only the value names (a Dynamic), and is one the client cannot decode; else "".
+func unread(v ch.Variant) string {
+	if t := v.Type(); !strings.Contains(t, "Tuple(") && !strings.Contains(t, "Map(") || readable(t) == nil {
+		return ""
+	}
+	return "(" + v.Type() + ": not shown)"
+}
+
+// jsonPaths is the object of a JSON value. The client leaves out what it could not decode.
+func jsonPaths(j ch.JSON) map[string]any {
+	out := ch.NewJSON()
+	for path, v := range j.ValuesByPath() {
+		if x, ok := v.(ch.Variant); ok && unread(x) != "" {
+			v = unread(x)
+		}
+		out.SetValueAtPath(path, v)
+	}
+	return out.NestedMap()
 }
 
 // rowCol is a column that SELECT * returns.
@@ -149,6 +190,8 @@ func baseType(typ string) string {
 	}
 }
 
+func isDate(t string) bool { return t == "Date" || t == "Date32" }
+
 func isContainer(t string) bool {
 	for _, p := range []string{"Array(", "Map(", "Tuple(", "Nested(", "Point", "Ring", "LineString", "MultiLineString", "Polygon", "MultiPolygon"} {
 		if strings.HasPrefix(t, p) {
@@ -163,12 +206,22 @@ func isContainer(t string) bool {
 // ClickHouse's spelling of one.
 func keyValue(col, typ string, v any) any {
 	t, q := baseType(typ), dialect.Quote(col)
+	if as := readAs(col, typ); v == nil {
+		return nil
+	} else if strings.HasPrefix(as, "toString(") {
+		return db.Match{Pre: as + " = ", Val: v}
+	} else if strings.HasPrefix(as, "if(") {
+		return db.Match{Pre: "toString(" + q + ") = ", Val: v}
+	}
+	if s, ok := v.(string); ok && strings.HasPrefix(t, "JSON") { // = takes every JSON for the same; the server's text has \/ and some numbers in quotes
+		return db.Match{Pre: "replaceAll(replaceAll(toString(" + q + `), '\\/', '/'), '"', '') = `, Val: strings.ReplaceAll(s, `"`, "")}
+	}
 	switch x := v.(type) {
 	case time.Time:
 		switch {
 		case strings.HasPrefix(t, "DateTime64"):
 			return x.Format("2006-01-02 15:04:05.999999999") // the wall clock of the column's zone, as the server reads it
-		case strings.HasPrefix(t, "Date32"):
+		case isDate(t):
 			return x.Format(time.DateOnly)
 		}
 	case float64:
@@ -182,27 +235,67 @@ func keyValue(col, typ string, v any) any {
 		if !isContainer(t) {
 			break
 		}
-		get := ", " + dialect.Literal(t) + ")"
+		as, end := "", ""                                                                                          // of both sides
+		if strings.Contains(t, "Nullable(") && (strings.Contains(t, "Tuple(") || strings.Contains(t, "Nested(")) { // a tuple with a NULL equals nothing
+			as, end = "toString(", ")"
+		}
+		if db.HasNotUTF8(x) { // JSONExtract would read the hex digits
+			if e, ok := db.ClickHouseNested(t, x); ok {
+				if strings.HasPrefix(t, "Map(") {
+					return db.Match{Pre: as + "mapSort(" + q + ")" + end + " = " + as + "mapSort(" + string(e) + ")" + end}
+				}
+				return db.Match{Pre: as + q + end + " = " + as + string(e) + end}
+			}
+		}
+		get := ", " + dialect.Literal(t) + ")" + end
 		if strings.HasPrefix(t, "Map(") { // the client reads a map without its order
 			if m, ok := mapExpr(t, x); ok {
 				return db.Match{Pre: "mapSort(" + q + ") = mapSort(" + m + ")"}
 			}
-			return db.Match{Pre: "mapSort(" + q + ") = mapSort(JSONExtract(", Val: x, Post: get + ")"}
+			return db.Match{Pre: as + "mapSort(" + q + ")" + end + " = " + as + "mapSort(JSONExtract(", Val: x, Post: get + ")"}
 		}
 		var list []json.RawMessage
 		if strings.HasPrefix(t, "Array(") && json.Unmarshal([]byte(x), &list) == nil {
 			// JSONExtract answers [] for what it cannot read: the length keeps that from matching another row
 			get += fmt.Sprintf(" AND length(%s) = %d", q, len(list))
 		}
-		return db.Match{Pre: q + " = JSONExtract(", Val: x, Post: get}
+		return db.Match{Pre: as + q + end + " = " + as + "JSONExtract(", Val: x, Post: get}
 	}
 	return v
 }
 
+var zoneRe = regexp.MustCompile(`^DateTime.*'([^']+)'\)$`)
+
+// timeText is d as the server reads it for a column of the type t: the client would send toDateTime('...'), which has no
+// fraction and ends in 2106.
+func timeText(t string, d time.Time, serverZone func() *time.Location) string {
+	switch {
+	case isDate(t):
+		return d.Format(time.DateOnly)
+	case !strings.HasPrefix(t, "DateTime") || db.IsDay(d):
+		return db.FormatValue(d)
+	}
+	if m := zoneRe.FindStringSubmatch(t); m == nil {
+		d = d.In(serverZone())
+	} else if zone, err := time.LoadLocation(m[1]); err == nil {
+		d = d.In(zone)
+	}
+	if !strings.HasPrefix(t, "DateTime64") {
+		return d.Format(time.DateTime)
+	}
+	return d.Format("2006-01-02 15:04:05.999999999")
+}
+
 // cellValue turns JSON typed into an array, map or unnamed tuple cell, which is how the grid shows it, into ClickHouse's
 // spelling; the server reads '...' strings only. Anything else is left for the server to judge.
-func cellValue(typ string, v any) any {
+func cellValue(typ string, v any, serverZone func() *time.Location) any {
+	if d, ok := v.(time.Time); ok {
+		return timeText(baseType(typ), d, serverZone)
+	}
 	s, ok := v.(string)
+	if e, typed := db.ClickHouseNested(baseType(typ), s); typed {
+		return e
+	}
 	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {
 		return v
 	} else if m, ok := mapExpr(t, s); ok {

@@ -175,7 +175,7 @@ func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 		}
 	}
 	q.Limit, q.Offset, q.Seek, q.Key, q.Tie = 0, 0, nil, nil, nil
-	text, args, err := db.BuildSelect(db.MySQL, q, cols)
+	text, args, err := db.BuildSelect(s.filterDialect(q.ObjRef), q, cols)
 	if err != nil {
 		return err
 	}
@@ -184,5 +184,5 @@ func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 	} else {
 		text = "SELECT /*+ MAX_EXECUTION_TIME(4294967295) */ " + strings.TrimPrefix(text, "SELECT ")
 	}
-	return sqlbase.Stream(ctx, s.db(), text, args, normalize, nil, each)
+	return sqlbase.Stream(s.exact(ctx, q.ObjRef), s.db(), text, args, normalize, nil, each)
 }

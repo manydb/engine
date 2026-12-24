@@ -25,6 +25,9 @@ var fromRe = regexp.MustCompile(`(?is)\bFROM\s+("(?:[^"]|"")+"|[\w.\-]+)`)
 // Exec runs ONE PartiQL statement (or one of the table-level statements, see the package comment).
 // limit > 0 stops the read once more than limit items arrived, which sets Truncated.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	text := stripLead(stmt)
 	if text == "" {
@@ -152,6 +155,7 @@ type step struct {
 	shown string
 	ps    []types.ParameterizedStatement
 	texts []string
+	of    []db.Statement // behind each of ps
 }
 
 func paramsOf(args []any) ([]types.AttributeValue, error) {
@@ -190,7 +194,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 		g := &steps[len(steps)-1]
 		g.ps = append(g.ps, types.ParameterizedStatement{Statement: aws.String(text), Parameters: params})
-		g.texts = append(g.texts, st.Shown())
+		g.texts, g.of = append(g.texts, st.Shown()), append(g.of, st)
 	}
 	for _, g := range steps {
 		if len(g.ps) > maxTransaction {
@@ -210,6 +214,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			if errors.As(err, &tc) {
 				for j, r := range tc.CancellationReasons {
 					if c := aws.ToString(r.Code); c != "None" && j < len(g.texts) {
+						if c == "ConditionalCheckFailed" && g.of[j].Check != nil {
+							return fmt.Errorf("%s: %w (transaction cancelled, nothing was applied)", g.texts[j], s.refusedChange(ctx, g.of[j]))
+						}
 						return fmt.Errorf("%s: %s: %s (transaction cancelled, nothing was applied)", g.texts[j], c, aws.ToString(r.Message))
 					}
 				}

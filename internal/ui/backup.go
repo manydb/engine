@@ -4,11 +4,13 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,16 +63,15 @@ func (w *Workspace) toolPaths() tea.Cmd {
 			tools = nil
 		}
 		w.conn.Tools = tools
-		for i := range w.a.d.Conns {
-			if w.a.d.Conns[i].Name == w.conn.Name {
-				w.a.d.Conns[i].Tools = tools
-			}
+		kept, err := w.setSaved(func(c *config.Connection) { c.Tools = tools })
+		if err != nil {
+			return w.a.fail(err)
+		}
+		if !kept {
+			return w.a.say("tool paths set%s", notSaved)
 		}
 		if w.conn.Source != "" { // from a [[source]] folder: kept for this session only
 			return w.a.did("tool paths set for this session (%s comes from %s)", w.conn.Name, w.conn.Source)
-		}
-		if err := w.a.saveConns(); err != nil {
-			return w.a.fail(err)
 		}
 		return w.a.did("tool paths saved")
 	})
@@ -95,8 +96,8 @@ func (w *Workspace) toolPaths() tea.Cmd {
 
 func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	verb, dbName := map[bool]string{false: "Backup", true: "Restore"}[restore], w.sess.CurrentDatabase()
-	if w.conn.ReadOnly { // the dump tools log in on their own, so the driver-level read-only guard does not apply
-		return w.a.fail(fmt.Errorf("%s is read-only: backup and restore are refused", w.conn.Name))
+	if no, ok := w.refused(strings.ToLower(verb)); ok {
+		return no
 	}
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)
@@ -107,16 +108,10 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	if sb, ok := w.sess.(db.SQLBackup); ok { // the server backs up itself, to a location it reaches
 		return w.sqlBackup(sb, verb, dbName, restore)
 	}
-	if err := backup.CheckRoute(w.conn); err != nil {
-		return w.a.fail(err)
-	}
 	// T-P3-17: say a missing tool before the form is filled in (a pg restore picks psql or pg_restore by the file).
 	// The form still opens, because Ctrl+t inside it is where the path gets set.
 	missing := ""
 	if tool := backup.ToolForConn(w.conn, restore); !(restore && w.conn.Driver == config.Postgres) {
-		if tool.Name == "" {
-			return w.a.fail(fmt.Errorf("backup is not supported for %s", w.conn.Driver))
-		}
 		if !tool.Found {
 			missing = tool.Name + " not found (on PATH or at its configured path): press Ctrl+t to set its path"
 		}
@@ -165,7 +160,7 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			return w.a.fail(err)
 		}
 		shown := backup.Display(cmd)
-		var onFail func() tea.Cmd
+		var onFail func(why string) tea.Cmd
 		run := func() tea.Cmd {
 			out := backup.OutputPath(o) // the file actually written, after the name pattern is expanded
 			w.jobFile = out
@@ -177,26 +172,47 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			yes = func() tea.Cmd { return w.gate([]db.Statement{{Text: shown}}, run) }
 		}
 		ask := func(lines []string, yes func() tea.Cmd) {
-			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: lines, yes: verb, danger: restore, onYes: yes})
+			title := fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name)
+			if restore {
+				var note string
+				if title, note = restoreQuestion(w.conn.Name, dbName, newDB, false); note != "" {
+					lines = append([]string{note, ""}, lines...)
+				}
+			}
+			w.a.push(&confirmDlg{title: title, lines: lines, yes: verb, danger: restore, onYes: yes})
 		}
-		if !restore || newDB == "" {
+		if !restore {
 			ask([]string{shown}, yes)
 			return nil
 		}
-		admin := func(op db.AdminOp) func(sess db.Session) ([]db.Statement, error) {
-			return func(sess db.Session) ([]db.Statement, error) {
-				return sess.PlanAdmin(op, db.ObjRef{Name: newDB}, map[string]string{})
+		if newDB != "" {
+			onFail = func(why string) tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
+				return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+					return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
+				}, func(drop []db.Statement) tea.Cmd {
+					send := w.sender()
+					w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{why + " This drops the database with everything in it:"}, stmtTexts(drop)...), yes: "Drop", danger: true,
+						onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
+					return nil
+				})
 			}
 		}
-		onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
-			return w.planThen(admin(db.OpDropDatabase), func(drop []db.Statement) tea.Cmd {
-				send := w.sender()
-				w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
-					onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
+		return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+			if err := backup.CheckFile(context.Background(), o); err != nil || newDB == "" { // reads the whole file
+				return nil, err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return backup.PlanNewDatabase(ctx, sess, conn.Driver, newDB, map[string]string{})
+		}, func(create []db.Statement) tea.Cmd {
+			if newDB == "" {
+				ask([]string{shown}, yes)
 				return nil
-			})
-		}
-		return w.planThen(admin(db.OpCreateDatabase), func(create []db.Statement) tea.Cmd {
+			}
+			if len(create) == 0 {
+				ask([]string{shown}, yes)
+				return nil
+			}
 			send := w.sender()
 			ask(append([]string{"First creates database " + newDB + ":"}, append(stmtTexts(create), "", shown)...), func() tea.Cmd { // create the database through the gate, then restore into it
 				return send(nil, create, func(err error) tea.Cmd {
@@ -236,6 +252,20 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	}
 	w.a.push(f)
 	return nil
+}
+
+// restoreQuestion names the database a restore writes into, and says what becomes of the open one when that is it (as in
+// the web's utils/backup.ts). keeps: the server restores next to it and keeps the current copy.
+func restoreQuestion(conn, open, newDB string, keeps bool) (title, note string) {
+	switch {
+	case newDB != "" && newDB != open:
+		return fmt.Sprintf("Restore into the new database %s on %s?", newDB, conn), ""
+	case keeps:
+		note = "The current " + open + " is kept under another name."
+	default:
+		note = "This is the open database. What the backup replaces in it cannot be brought back."
+	}
+	return fmt.Sprintf("Restore into %s on %s?", open, conn), note
 }
 
 // backupDefaultFile is the File field's default: the [export] filename pattern for a backup, <db>.sql for a restore.
@@ -318,7 +348,7 @@ func (w *Workspace) commonOptions(f *formDlg, restore bool, v map[string]string)
 type backupRunDlg struct {
 	w       *Workspace
 	title   string
-	lines   []string
+	out     backup.Output
 	back    int // lines scrolled up from the newest
 	running bool
 	ok      bool
@@ -326,13 +356,31 @@ type backupRunDlg struct {
 	reveal  string // the file to show in the file manager when the backup succeeded
 }
 
-const backupKeep = 2000
-
+// add keeps a line; it may be called off the UI loop, and never waits for it.
 func (d *backupRunDlg) add(s string) {
-	d.lines = append(d.lines, cleanReply(s)) // tool output and errors can echo object names carrying ANSI / OSC sequences
-	if len(d.lines) > backupKeep {
-		d.lines = d.lines[len(d.lines)-backupKeep:]
-	}
+	d.out.Add(cleanReply(s)) // tool output and errors can echo object names carrying ANSI / OSC sequences
+}
+
+// follow draws the dialog again while lines come in, ten times a second at most, until stop is called.
+func (d *backupRunDlg) follow(report func(func() tea.Cmd)) (stop func()) {
+	over, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		t := time.NewTicker(100 * time.Millisecond)
+		defer t.Stop()
+		for shown := 0; ; {
+			select {
+			case <-over:
+				return
+			case <-t.C:
+			}
+			if n := d.out.Count(); n != shown {
+				shown = n
+				report(func() tea.Cmd { return nil })
+			}
+		}
+	}()
+	return func() { close(over); <-gone }
 }
 
 func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
@@ -377,13 +425,16 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 
 func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 	w, vis := min(maxW-4, 110), max(4, maxH-8)
-	var all []string
-	for _, l := range d.lines {
-		all = append(all, wrapText(l, w-4)...)
+	lines := d.out.Lines()
+	var up []string // from the newest line up, only as far as it is shown
+	for i := len(lines) - 1; i >= 0 && len(up)-vis < d.back; i-- {
+		parts := wrapText(lines[i], w-4)
+		slices.Reverse(parts)
+		up = append(up, parts...)
 	}
-	d.back = clamp(d.back, 0, max(0, len(all)-vis))
-	end := len(all) - d.back
-	body := all[max(0, end-vis):end]
+	d.back = clamp(d.back, 0, max(0, len(up)-vis))
+	body := up[d.back:min(len(up), d.back+vis)]
+	slices.Reverse(body)
 	hint := "↑↓ PgUp/PgDn: scroll"
 	switch {
 	case d.running:
@@ -397,20 +448,20 @@ func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 }
 
 // runBackup runs cmd as the workspace job and streams its output into a backupRunDlg.
-func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func() tea.Cmd) tea.Cmd {
+func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func(why string) tea.Cmd) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		w.jobFile = ""
 		return w.a.fail(err)
 	}
-	d := &backupRunDlg{w: w, title: verb + " " + name, running: true, lines: []string{cleanReply("$ " + backup.Display(cmd)), ""}}
+	d := &backupRunDlg{w: w, title: verb + " " + name, running: true}
+	w.jobOut = &d.out
+	d.add("$ " + backup.Display(cmd))
+	d.add("")
 	d.stops = "The tool is stopped. What it restored so far stays in the database."
 	if !restore {
 		d.reveal, d.stops = out, "The tool is stopped and no file is written."
 	}
 	w.a.push(d)
-	add := func(s string) func() tea.Cmd {
-		return func() tea.Cmd { d.add(s); return nil }
-	}
 	finish := func(ok bool, line string) func() tea.Cmd {
 		return func() tea.Cmd { d.add(line); d.running, d.ok = false, ok; return nil }
 	}
@@ -418,23 +469,29 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(w.conn))
 		}
-		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) { report(add(line)) }))
+		stop := d.follow(report)
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, d.add))
+		stop()
 		if restore { // also after an error: a part may be there
-			report(func() tea.Cmd { w.forget(nil); return w.sb.load() })
+			report(func() tea.Cmd { w.forget(nil); return tea.Batch(w.sb.load(), w.rowsChanged(nil, anyTable)) })
 		}
 		switch {
+		case err == nil:
+			report(finish(true, "✓ done"))
 		case ctx.Err() != nil:
 			report(finish(false, "-- "+err.Error()))
 			if onFail != nil { // a cancelled restore into a new database leaves it behind too: offer the same cleanup
-				report(onFail)
-			}
-		case err != nil:
-			report(finish(false, "✗ "+err.Error()))
-			if onFail != nil {
-				report(onFail)
+				report(func() tea.Cmd { return onFail("The restore was stopped.") })
 			}
 		default:
-			report(finish(true, "✓ done"))
+			report(finish(false, "✗ "+err.Error()))
+			if onFail != nil {
+				why := "The restore failed."
+				if errors.Is(err, backup.ErrPartly) {
+					why = "Not everything was restored."
+				}
+				report(func() tea.Cmd { return onFail(why) })
+			}
 		}
 		return err
 	}, func() (string, tea.Cmd) { return verb + " finished: " + name, nil })
@@ -449,10 +506,10 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 		{Key: "location", Label: "Location (on the server)", Kind: fText, Value: mem[pre+"location"], Hint: sb.BackupLocationHint()},
 		{Key: "newdb", Label: "Restore into a new database", Kind: fText, Hint: "empty: replace " + dbName + " (the current copy is kept under another name)", Show: func(map[string]string) bool { return restore }},
 	}, func(v map[string]string) tea.Cmd {
-		loc := strings.TrimSpace(v["location"])
+		loc, newDB := strings.TrimSpace(v["location"]), strings.TrimSpace(v["newdb"])
 		return w.planThen(func(db.Session) ([]db.Statement, error) {
 			if restore {
-				return sb.PlanRestore(dbName, loc, strings.TrimSpace(v["newdb"]))
+				return sb.PlanRestore(dbName, loc, newDB)
 			}
 			return sb.PlanBackup(dbName, loc)
 		}, func(stmts []db.Statement) tea.Cmd {
@@ -462,8 +519,16 @@ func (w *Workspace) sqlBackup(sb db.SQLBackup, verb, dbName string, restore bool
 			}
 			cur[pre+"location"] = loc
 			w.a.d.State.SetBackupOptions(w.conn.Name, cur)
-			run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+dbName) }
-			w.a.push(&confirmDlg{title: fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), lines: append([]string{"The server runs:"}, stmtTexts(stmts)...), yes: verb, danger: restore,
+			title, lines, target := fmt.Sprintf("%s %s on %s?", verb, dbName, w.conn.Name), append([]string{"The server runs:"}, stmtTexts(stmts)...), dbName
+			if restore {
+				var note string
+				if title, note = restoreQuestion(w.conn.Name, dbName, newDB, true); note != "" {
+					lines = append([]string{note, ""}, lines...)
+				}
+				target = orDefault(newDB, dbName)
+			}
+			run := func() tea.Cmd { return w.runSQLBackup(stmts, verb+" "+target) }
+			w.a.push(&confirmDlg{title: title, lines: lines, yes: verb, danger: restore,
 				onYes: func() tea.Cmd { return w.gate(stmts, run) }})
 			return nil
 		})
@@ -486,6 +551,7 @@ func (w *Workspace) runSQLBackup(stmts []db.Statement, title string) tea.Cmd {
 		return w.a.fail(err)
 	}
 	d := &backupRunDlg{w: w, title: title, running: true, stops: "No more statements are sent. The server may go on with the one it has."}
+	w.jobOut = &d.out
 	w.a.push(d)
 	return w.job(strings.ToLower(title), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 		for _, st := range stmts {

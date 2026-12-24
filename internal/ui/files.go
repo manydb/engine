@@ -74,7 +74,7 @@ func (s *sidebar) importFile() tea.Cmd {
 			path := strings.TrimSpace(v["path"])
 			// the file is opened and parsed in the job, off the UI loop; a failure or a cancel still
 			// refreshes the list and says how far it got
-			w, total, written := s.w, 0, 0
+			w, conn, total, written := s.w, s.w.conn.Name, 0, 0
 			return w.job("import history", func(ctx context.Context, _ db.Session, report func(func() tea.Cmd)) error {
 				defer func() { report(s.readHistory) }()
 				f, err := os.Open(path)
@@ -91,7 +91,7 @@ func (s *sidebar) importFile() tea.Cmd {
 					if err := ctx.Err(); err != nil {
 						return fmt.Errorf("stopped after %d of %d entries: %w", written, total, err)
 					}
-					n, err := w.a.d.Hist.AppendAll(w.conn.Name, es[lo:min(lo+500, len(es))])
+					n, err := w.a.d.Hist.AppendAll(conn, es[lo:min(lo+500, len(es))])
 					written += n
 					if err != nil {
 						return fmt.Errorf("imported %d of %d entries, then: %w", written, total, err)
@@ -117,7 +117,7 @@ func (s *sidebar) openFile() tea.Cmd {
 	}
 	s.w.a.push(newForm("Open a file in a tab", []formField{{Key: "path", Label: "File", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		path := strings.TrimSpace(v["path"])
-		return s.w.a.readSQL(path, func(text string) tea.Cmd {
+		return s.w.a.readSQL(path, func(text, _ string) tea.Cmd {
 			if s.w.closed {
 				return nil
 			}
@@ -165,9 +165,10 @@ func (a *App) openRecent() tea.Cmd {
 	return nil
 }
 
-// readSQL reads the file at path, off the UI loop, and hands its text to use.
-func (a *App) readSQL(path string, use func(text string) tea.Cmd) tea.Cmd {
+// readSQL reads the file at path, off the UI loop, and hands its text and its bytes to use.
+func (a *App) readSQL(path string, use func(text, raw string) tea.Cmd) tea.Cmd {
 	var b []byte
+	var text string
 	return a.offLoop("", func() error {
 		st, err := os.Stat(path)
 		switch {
@@ -178,20 +179,23 @@ func (a *App) readSQL(path string, use func(text string) tea.Cmd) tea.Cmd {
 		case st.Size() > maxSQLFile:
 			return fmt.Errorf("%s is %d MB: files over %d MB are not opened", path, st.Size()>>20, maxSQLFile>>20)
 		}
-		b, err = os.ReadFile(path)
+		if b, err = os.ReadFile(path); err != nil {
+			return err
+		}
+		text, err = store.SQLText(path, b)
 		return err
 	}, func(err error) tea.Cmd {
 		if err != nil {
 			return a.fail(err)
 		}
-		return use(string(b))
+		return use(text, string(b))
 	})
 }
 
 // openSQLFile reads path: inside a workspace into a new editor tab, on the welcome screen into the read-only viewer.
 func (a *App) openSQLFile(path string) tea.Cmd {
 	w := a.ws()
-	return a.readSQL(path, func(text string) tea.Cmd {
+	return a.readSQL(path, func(text, raw string) tea.Cmd {
 		var warn tea.Cmd
 		if err := a.d.State.AddRecentFile(path, a.d.Cfg.General.RecentFiles); err != nil {
 			warn = a.fail(fmt.Errorf("could not add %s to recent files: %w", filepath.Base(path), err))
@@ -206,6 +210,7 @@ func (a *App) openSQLFile(path string) tea.Cmd {
 		cmd := tea.Batch(w.newQueryTab(text), warn)
 		if t, ok := w.tab().(*queryTab); ok {
 			t.name, t.file, t.fileText, t.fileEd = filepath.Base(path), path, t.ed.Text(), t.ed
+			t.fileRaw.Store(&raw)
 		}
 		return cmd
 	})

@@ -55,6 +55,59 @@ func TestReadOnlyHTTPDialects(t *testing.T) {
 	}
 }
 
+// Every write here ran on InfluxDB 1.8 although it is behind something that looks like a string, a regular expression or a
+// comment to a reader that does not follow InfluxQL's own scanner.
+func TestInfluxQLHiddenWrites(t *testing.T) {
+	for _, stmt := range []string{
+		`SELECT /v|'/ FROM s; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a' or v > 0`,
+		`SELECT /n|x'y/ INTO "stolen" FROM m WHERE note != 'z'`,
+		`SELECT v, /v'/ INTO "stolen" FROM m WHERE note != 'z'`,
+		`SELECT count(/v'/) INTO "stolen" FROM m WHERE note != 'z'`,
+		`SELECT v FROM s GROUP BY /a'b/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`,
+		`SELECT v FROM s GROUP BY host, /a"b/; DROP MEASUREMENT s; SELECT "v" FROM s`,
+		`SELECT v FROM "db"."rp"./x'/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`,
+		`SELECT v FROM db../x'/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`,
+		`SELECT v FROM s, /x'/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`,
+		`SHOW MEASUREMENTS WITH MEASUREMENT = /x'/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`,
+		`SELECT v FROM s WHERE host =~ /a\\/ or host = 'y/; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'y'`, // \\/ does not end it
+		"SELECT v -- from\n/b FROM s; DROP MEASUREMENT s; SELECT v/2 FROM s",                                      // a division
+		`SELECT "from" /n FROM s; DROP MEASUREMENT s; SELECT v/n FROM s`,
+		"SELECT v FROM s -- c\r; DROP MEASUREMENT s",
+		"SELECT v FROM s -- c\x00; DROP MEASUREMENT s",
+		`SELECT v*1.5INTO "stolen" FROM s`, `SELECT v*.5INTO "stolen" FROM s`, `SELECT v*1.INTO "stolen" FROM s`,
+		// refused by the server, and by us because where they end is not known
+		"SELECT /a FROM s", "SELECT /a\n/ FROM s", "SELECT 'a FROM s", "SELECT 'a\nb' FROM s", `SELECT 'a\`,
+	} {
+		if IsReadOnly("influxql", stmt) {
+			t.Errorf("a read: %q", stmt)
+		}
+	}
+	for _, stmt := range []string{
+		`SELECT a / b FROM m WHERE t = 'x/y'`, `SELECT (a)/b, mean(a)/2, "a"/b FROM m WHERE t = 'INTO'`, `SELECT /a'b/ FROM m`, `SELECT v FROM m GROUP BY /; DROP/`,
+		`SELECT v FROM db.rp./x'; INTO/`, `SELECT v FROM m WHERE a =~ /\/; INTO/ AND b !~ /'/`, `SELECT max(/v|INTO/) FROM m`, "SELECT v -- it's\rFROM m", `SELECT v*1.5 FROM m WHERE time > now() - 1h30m`,
+		`SHOW TAG VALUES WITH KEY =~ /a'/`, "SELECT v /* ' */ FROM m; ", `SELECT "a\"; DROP" FROM m`,
+	} {
+		if !IsReadOnly("influxql", stmt) {
+			t.Errorf("not a read: %q", stmt)
+		}
+	}
+}
+
+func TestSplitInfluxQLRegex(t *testing.T) {
+	for in, want := range map[string][]string{
+		`SELECT /v|'/ FROM s; DROP MEASUREMENT s; SELECT v FROM s WHERE host = 'a'`: {`SELECT /v|'/ FROM s`, `DROP MEASUREMENT s`, `SELECT v FROM s WHERE host = 'a'`},
+		`SELECT v FROM s GROUP BY /a;'b/; SELECT 'x'`:                               {`SELECT v FROM s GROUP BY /a;'b/`, `SELECT 'x'`},
+		`SELECT v FROM "db"."rp"./x;'/; SELECT 'x'`:                                 {`SELECT v FROM "db"."rp"./x;'/`, `SELECT 'x'`},
+		`SELECT v FROM s WHERE h =~ /a\\/;'/; SELECT 'x'`:                           {`SELECT v FROM s WHERE h =~ /a\\/;'/`, `SELECT 'x'`},
+		`SELECT a / b FROM m; SELECT c / d FROM m`:                                  {`SELECT a / b FROM m`, `SELECT c / d FROM m`},
+		"SELECT v FROM s -- it's\r; SELECT 'x'":                                     {"SELECT v FROM s -- it's", `SELECT 'x'`},
+	} {
+		if got := texts("influxql", in); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
 func TestSplitInfluxQL(t *testing.T) {
 	got := texts("influxql", `SELECT * FROM a WHERE c =~ /x;\/y/; INSERT a,t=b s="x;y" 1; SELECT 'a\';b'`)
 	if want := []string{`SELECT * FROM a WHERE c =~ /x;\/y/`, `INSERT a,t=b s="x;y" 1`, `SELECT 'a\';b'`}; !reflect.DeepEqual(got, want) {
@@ -98,7 +151,7 @@ func TestSplitLineProtocol(t *testing.T) {
 
 func TestHoldsMasked(t *testing.T) {
 	for v, want := range map[any]bool{Masked: true, `{"a":[{"b":"` + Masked + `"}]}`: true, ` ["` + Masked + `"]`: true, `{"a":"\u2022\u2022\u2022\u2022\u2022\u2022"}`: true, "{a," + Masked + "}": true,
-		RowID{ID: Masked}: true, `{"a":1}`: false, "see " + Masked: false, nil: false, Null: false, int64(3): false} {
+		RowID{ID: Masked}: true, JSONValue(`"` + Masked + `"`): true, JSONValue(`{"a":"` + Masked + `"}`): true, JSONValue(`"see ` + Masked + `"`): false, JSONValue("5"): false, `{"a":1}`: false, "see " + Masked: false, nil: false, Null: false, int64(3): false} {
 		if got := HoldsMasked(v); got != want {
 			t.Errorf("%v: %v", v, got)
 		}

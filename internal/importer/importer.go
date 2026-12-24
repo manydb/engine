@@ -21,6 +21,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type Source string // "csv" | "json" | "sql" | "parquet"
@@ -53,10 +54,26 @@ type Options struct {
 	// Quote is the CSV quote character, default CSV.Quote, else '"'.
 	// shortcut: ASCII only, done by swapping it with '"' around encoding/csv; add a hand parser for more.
 	Quote rune
-	// Documents: the target is a document engine (db.DocumentJSON), so the objects of a JSON file may have different keys.
+	// Documents: the target is a document engine (see KeepsFields), so the objects of a JSON file may have different keys.
 	Documents bool
 	// ColumnTypes sets the type of a created column by table column name (file column name also works); default TEXT.
 	ColumnTypes map[string]string
+
+	// Delimiters: PreviewContext writes here what it finds out about the delimiter of a csv file, also when it fails.
+	Delimiters *Delimiters
+
+	// Note, when set, is told once what the import did with the file that the user should know, for the summary.
+	Note func(string)
+
+	pq   *[]pqCol // parquet, set by Run: the columns of the file
+	line *int     // csv, set by Run: the line on which the last row read starts
+}
+
+// KeepsFields says whether every field of the file goes in under its own name, also one the table does not show yet: on the
+// document engines (db.DocumentJSON). Elasticsearch needs a JSON file for that: the text of a CSV cell does not say what
+// type a field gets that its mapping does not have.
+func KeepsFields(dialect string, source Source) bool {
+	return db.DocumentJSON(dialect) && (source == "json" || dialect != "elasticsearch")
 }
 
 type Progress struct {
@@ -84,13 +101,14 @@ func open(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	case "json":
 		return openJSON(r)
 	case "parquet":
-		return openParquet(r)
+		cols, next, err := openParquet(r, o.pq)
+		return cols, next, err
 	}
 	return nil, nil, fmt.Errorf("unknown import source %q", o.Source)
 }
 
 func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
-	br := bufio.NewReader(r)
+	br := bufio.NewReaderSize(r, sniffed)
 	if b, _ := br.Peek(3); string(b) == "\ufeff" {
 		br.Discard(3)
 	}
@@ -115,6 +133,13 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 	}
 	if q >= 0x7f || q == delim || q == '\n' || q == '\r' {
 		return nil, nil, fmt.Errorf("csv quote %q must be a printable ASCII character that is not the delimiter or a line break", q)
+	}
+	if o.Delimiters != nil {
+		head, err := br.Peek(sniffed)
+		o.Delimiters.Used = string(delim)
+		if d := likelyDelimiter(string(head), delim, q, err == nil); d != 0 {
+			o.Delimiters.Likely = string(d)
+		}
 	}
 	var cr *csv.Reader
 	back := func(f []string) {}
@@ -174,6 +199,9 @@ func openCSV(r io.Reader, o Options) ([]string, func() ([]any, error), error) {
 			line, _ := cr.FieldPos(0)
 			return nil, fmt.Errorf("line %d has %d fields, expected %d", line, len(rec), len(cols))
 		}
+		if o.line != nil {
+			*o.line, _ = cr.FieldPos(0)
+		}
 		out := make([]any, len(cols))
 		for i := range out {
 			out[i] = rec[i]
@@ -194,8 +222,12 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		var v any
-		if err := dec.Decode(&v); err != nil {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, nil, err
+		}
+		v, err := value(raw)
+		if err != nil {
 			return nil, nil, err
 		}
 		keys = append(keys, k.(string))
@@ -203,6 +235,24 @@ func object(dec *json.Decoder) (keys []string, vals []any, err error) {
 	}
 	_, err = dec.Token()
 	return keys, vals, err
+}
+
+// value decodes a string, number, boolean or null. A nested object or list stays as the file writes it, less the blanks
+// between its parts: decoded and encoded again, its keys would change their order.
+func value(raw json.RawMessage) (v any, err error) {
+	switch raw[0] {
+	case '{', '[':
+		var b bytes.Buffer
+		err = json.Compact(&b, raw)
+		return json.RawMessage(b.Bytes()), err
+	case '"', 't', 'f', 'n':
+		if b, was, ok := export.JSONBytes(raw); ok {
+			return mixed{b, was}, nil
+		}
+		err = json.Unmarshal(raw, &v)
+		return v, err
+	}
+	return json.Number(raw), nil
 }
 
 var errNoColumns = errors.New("no columns to import")
@@ -377,8 +427,19 @@ func text(v any) string {
 		return x
 	case json.Number:
 		return x.String()
+	case instant:
+		return x.String()
+	case mixed:
+		if v := db.Unicode(x.value()); v != nil {
+			if b, ok := v.([]byte); ok {
+				return db.FormatValue(b)
+			}
+			return text(v)
+		}
 	case bool, float64:
 		return fmt.Sprint(x)
+	case json.RawMessage:
+		return string(x)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -474,9 +535,10 @@ func defaults(o Options) Options {
 }
 
 // binaryTypes and decimalTypes are parts of the type names whose values a text file spells differently from the
-// way the server reads them.
+// way the server reads them; textTypes those of the types that hold any text.
 var (
-	binaryTypes  = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+	binaryTypes  = export.BinaryTypes
+	textTypes    = []string{"char", "text", "clob", "string"}
 	decimalTypes = []string{"numeric", "decimal", "number", "money", "float", "double", "real"}
 )
 
@@ -486,12 +548,31 @@ func hasAny(typ string, parts []string) bool {
 }
 
 // fit turns a cell's text into what a column of type typ takes: the \x hex the exports write for binary data becomes
-// bytes, a number written with [csv] decimal gets its point back and MySQL's BIT gets a number. Text that is neither stays as it is, so a file
-// written with another separator still loads.
+// bytes, a number written with [csv] decimal gets its point back, MySQL's BIT gets a number and true in a text column is
+// that word. Text that is neither stays as it is, so a file written with another separator still loads.
 func fit(v any, typ, dialect string, o Options) any {
+	if b, ok := v.(bool); ok && hasAny(typ, textTypes) { // a bound true is written as 1 or t
+		return strconv.FormatBool(b)
+	}
+	if t, ok := v.(instant); ok {
+		return t.forColumn(typ, dialect)
+	}
+	if m, ok := v.(mixed); ok {
+		return m.forColumn(typ, dialect)
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
+	}
+	if o.Source == "csv" && hasAny(typ, binaryTypes) {
+		if t, ok := export.MarkedText(s); ok { // a text that reads like binary data
+			return mixed{b: []byte(t), was: export.MixedText}.forColumn(typ, dialect)
+		}
+	}
+	if b, err := db.EditedValue(s, nil, typ, dialect); err == nil && dialect == "mysql" { // a geometry, as \x or as POINT(1 2)
+		if b, ok := b.([]byte); ok {
+			return b
+		}
 	}
 	if h, ok := strings.CutPrefix(s, `\x`); ok && dialect != "postgres" && hasAny(typ, binaryTypes) { // PostgreSQL reads \x itself
 		if b, err := hex.DecodeString(h); err == nil {
@@ -505,13 +586,37 @@ func fit(v any, typ, dialect string, o Options) any {
 		}
 		return v
 	}
-	if d := o.CSV.Decimal; o.Source == "csv" && d != "" && d != "." && strings.Count(s, d) == 1 && !strings.Contains(s, ".") && hasAny(typ, decimalTypes) {
+	if d := o.CSV.Decimal; o.Source == "csv" && d != "" && d != "." && strings.Count(s, d) == 1 && !strings.Contains(s, ".") && (hasAny(typ, decimalTypes) || jsonColumn(typ, dialect)) {
 		n := strings.Replace(s, d, ".", 1)
 		if _, err := strconv.ParseFloat(n, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 			return n
 		}
 	}
 	return v
+}
+
+// jsonColumn: a column of this type holds any JSON value (ClickHouse's takes objects only). Not json[], whose text is an array's.
+func jsonColumn(typ, dialect string) bool {
+	return dialect != "clickhouse" && (strings.EqualFold(typ, "json") || strings.EqualFold(typ, "jsonb"))
+}
+
+// asJSON is c, the cell of the JSON file's value v, as the text of that value: the string "123" is not the number 123, and
+// MySQL and SQLite take a bound true for 1. MariaDB's JSON is text to its server, and an export writes that text as a
+// string: with text set, one that is JSON goes in as it is.
+func asJSON(v, c any, text bool) any {
+	switch x := v.(type) {
+	case string:
+		if s, ok := c.(string); ok && !(text && json.Valid([]byte(s))) {
+			var b strings.Builder
+			e := json.NewEncoder(&b)
+			e.SetEscapeHTML(false)
+			e.Encode(s) // a string cannot fail
+			return strings.TrimSuffix(b.String(), "\n")
+		}
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return c
 }
 
 // cell is the value handed to Plan.
@@ -532,7 +637,12 @@ func cell(v any, o Options) any {
 		return x
 	case bool:
 		return x
-	case []byte: // a Parquet binary column: bound as bytes, not as text
+	case []byte, instant: // a Parquet binary column: bound as bytes, not as text; a time waits for fit
+		return x
+	case mixed: // so does this one
+		if x.was == export.MixedText && db.IsNull(cell(string(x.b), o)) {
+			return db.Null
+		}
 		return x
 	}
 	return text(v)
@@ -569,19 +679,29 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	batch := o.Batch
 	if batch <= 0 {
 		batch = 500
-		if dialect == "partiql" { // a batch is one transaction, and DynamoDB takes at most 100 statements in it
+		switch {
+		case dialect == "partiql": // a batch is one transaction, and DynamoDB takes at most 100 statements in it
 			batch = 100
+		case dialect == "clickhouse" && o.Source != "sql": // a batch is one INSERT, which writes a data part however few rows it has
+			batch = 10_000
+		case dialect == "duckdb" && o.Source != "sql": // a batch is a run of the tool, which opens the file
+			batch = 10_000
 		}
 	}
 	var ap db.Session = sess // the session the batches run on: a pinned one inside the transaction
 	inTx := false
+	keptZero := "" // what Note says of a 0 in the AUTO_INCREMENT column
 	step := func(stmts []db.Statement, rows int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := ap.Apply(ctx, stmts); err != nil {
 			if rows > 0 {
-				err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
+				if at := failedRow(stmts, err); at > 0 {
+					err = fmt.Errorf("row %d: %w (%s)", p.Rows+at, err, keptZero)
+				} else {
+					err = fmt.Errorf("rows %d-%d: %w", p.Rows+1, p.Rows+int64(rows), err)
+				}
 				if p.Rows > 0 && !inTx {
 					err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, p.Rows)
 				}
@@ -692,9 +812,17 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	if o.CreateTable && dialect == "partiql" {
 		return errors.New("DynamoDB needs the key attributes and their types to create a table: create it first, then import into it")
 	}
+	if o.CreateTable && dialect == "elasticsearch" {
+		return errors.New("Elasticsearch needs the mapping to create an index: create it first (PUT /name in the editor), then import into it")
+	}
+	if dialect == "mongo" { // Plan reads a value as the type its field has, and may know the collection from before, or not at all
+		if _, err := sess.Columns(ctx, o.Table); err != nil {
+			return err
+		}
+	}
 	if o.Source == "json" && db.DocumentJSON(dialect) {
 		err := importDocs(r, o, batch, func(changes []db.Change) error {
-			stmts, err := sess.Plan(changes)
+			stmts, err := planDocs(sess, changes, p.Rows, func(i int) string { return fmt.Sprintf("row %d", p.Rows+int64(i)+1) })
 			if err != nil {
 				return err
 			}
@@ -706,6 +834,11 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
+	docs := (o.Source == "csv" || o.Source == "parquet") && db.DocumentJSON(dialect)
+	line, lines := 0, []int(nil) // of the rows in changes
+	o.line = &line
+	var pq []pqCol
+	o.pq = &pq
 	cols, next, err := open(r, o)
 	if err != nil {
 		return err
@@ -737,6 +870,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 	types := make([]string, len(cols)) // of the target columns
+	jsonText := make([]bool, len(cols))
 	keepIdentity := false
 	var existing []db.Column
 	var existingErr error
@@ -745,7 +879,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		j := 0
 		for i, t := range target {
 			if t != "" {
-				types[i] = def[j].Type
+				types[i], jsonText[i] = def[j].Type, o.Driver == config.MariaDB
 				j++
 			}
 		}
@@ -762,10 +896,14 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				target[i] = "" // the server computes it: a value would be refused
 				continue
 			case ok:
-				types[i] = c.Type
+				types[i], jsonText[i] = c.Type, c.JSONText
 				if c.AlwaysIdentity() {
 					keepIdentity = true
 					fixed = append(fixed, t)
+				}
+				if c.AutoIncrement() { // a 0 of the file is a 0 (see db.KeepZero); NULL asks for the next number
+					keepIdentity = true
+					keptZero = "0 in column " + c.Name + " is kept as 0"
 				}
 			}
 			left++
@@ -889,18 +1027,33 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 
 	var changes []db.Change
-	size := 0
+	size, noted := 0, false
 	flush := func() error {
 		if len(changes) == 0 {
 			return nil
 		}
-		stmts, err := ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		var stmts []db.Statement
+		var err error
+		if docs {
+			stmts, err = planDocs(sess, changes, p.Rows, func(i int) string {
+				if o.Source == "parquet" { // it has no lines
+					return fmt.Sprintf("row %d", p.Rows+int64(i)+1)
+				}
+				return fmt.Sprintf("line %d", lines[i])
+			})
+		} else {
+			stmts, err = ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
+		}
 		if err != nil {
 			return err
 		}
+		if !noted && o.Note != nil && slices.ContainsFunc(stmts, isKeepZero) {
+			noted = true
+			o.Note(keptZero)
+		}
 		stmts = upsert(stmts, o.OnConflict, dialect, pk, setCols)
 		n := len(changes)
-		changes, size = nil, 0
+		changes, lines, size = nil, nil, 0
 		return step(stmts, n)
 	}
 	for {
@@ -914,13 +1067,43 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		c := db.Change{Kind: db.Insert, ObjRef: o.Table, KeepIdentity: keepIdentity}
 		for i, v := range rec {
 			if target[i] != "" {
-				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: fit(cell(v, o), types[i], dialect, o)})
-				if s, ok := v.(string); ok && dialect == "partiql" {
+				val := cell(v, o)
+				// nothing between the commas, or a NULL in a Parquet file: the export writes that for a field the document does not have
+				if docs && (o.Source == "csv" && val == "" || v == nil && !o.EmptyIsNull) {
+					continue
+				}
+				if docs && o.Source == "parquet" && !db.IsNull(val) && (dialect == "mongo" || dialect == "partiql") { // the file says what each value is
+					c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: pq[i].inDocument(v, dialect, target[i] == "_id")})
+					if s, ok := v.(string); ok {
+						size += len(target[i]) + len(s)
+					}
+					continue
+				}
+				if s, ok := val.(string); ok && docs && dialect == "mongo" && target[i] == "_id" {
+					if q, ok := db.QuotedID(s); ok {
+						val = q
+					}
+				}
+				m, bin := val.(mixed)
+				if bin && o.Source == "json" {
+					v = m.inJSON(types[i], dialect)
+					val = v
+					_, bin = v.(mixed)
+				}
+				if o.Source == "json" && jsonColumn(types[i], dialect) && !bin {
+					val = asJSON(v, val, jsonText[i])
+				} else {
+					val = fit(val, types[i], dialect, o)
+				}
+				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
+				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse" || dialect == "duckdb") {
 					size += len(target[i]) + len(s)
+				} else if m, ok := v.(mixed); ok {
+					size += len(target[i]) + len(m.b)
 				}
 			}
 		}
-		changes = append(changes, c)
+		changes, lines = append(changes, c), append(lines, line)
 		if len(changes) == batch || size >= maxBatchBytes {
 			if err := flush(); err != nil {
 				return err
@@ -929,7 +1112,44 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 	}
 }
 
-// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB.
+func isKeepZero(st db.Statement) bool { return st.Text == db.KeepZero }
+
+// failedRow is which row of the batch stmts ended with err, counted from 1, when lines around a 0 (db.KeepZero) make the number of
+// the statement another one. 0 = there are none, or the driver does not say where it stopped.
+func failedRow(stmts []db.Statement, err error) (n int64) {
+	done := len(db.Done(err))
+	if done == 0 || done >= len(stmts) || !slices.ContainsFunc(stmts[:done], isKeepZero) {
+		return 0
+	}
+	for _, st := range stmts[:done+1] {
+		if st.Row != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// planDocs plans a batch for a document engine. A row that cannot be stored stops the import; the error names it with at,
+// because the engine refuses the whole request without saying which of its rows was wrong. done rows are stored already.
+func planDocs(sess db.Session, changes []db.Change, done int64, at func(i int) string) ([]db.Statement, error) {
+	stmts, err := sess.Plan(changes)
+	if err == nil {
+		return stmts, nil
+	}
+	for i := range changes {
+		if _, bad := sess.Plan(changes[i : i+1]); bad != nil {
+			err = fmt.Errorf("%s: %w", at(i), bad)
+			break
+		}
+	}
+	if done > 0 {
+		err = fmt.Errorf("%w (processed %d rows; rows before the failure were committed)", err, done)
+	}
+	return nil, err
+}
+
+// maxBatchBytes ends a batch early: DynamoDB takes at most 4 MB in one transaction, and one item can have 400 KB. Elsewhere it
+// bounds the memory a batch takes.
 const maxBatchBytes = 3 << 20
 
 // importDocs sends the objects of a JSON file as documents, each with its own fields, in batches. A field keeps its name
@@ -1104,7 +1324,8 @@ var sqlChunk = 1 << 20
 
 // streamSQL reads r chunk by chunk and calls fn for every statement in order, without holding the whole file.
 // The last statement in the buffer may be cut off by the chunk boundary, so it is carried into the next chunk and
-// only run once more text shows it is complete (or at EOF). ctx is checked per statement and per read.
+// only run once more text shows it is complete (or at EOF). shortcut: on SQL Server so is all that follows a DECLARE, up
+// to a GO line. ctx is checked per statement and per read.
 // The splitter restarts at the carried statement with the terminator that was in effect there (MySQL DELIMITER).
 func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text string) error) error {
 	buf := make([]byte, sqlChunk)
@@ -1119,12 +1340,12 @@ func streamSQL(ctx context.Context, r io.Reader, dialect string, fn func(text st
 			return rerr
 		}
 		text := carry + string(buf[:n])
-		stmts, terms := db.SplitTerm(dialect, term, text)
+		stmts, terms, sure := db.SplitPart(dialect, term, text)
 		run := stmts
 		carry = text
 		if !eof && len(stmts) > 0 {
-			run = stmts[:len(stmts)-1]
-			carry, term = text[stmts[len(stmts)-1].Start:], terms[len(stmts)-1]
+			run = stmts[:sure]
+			carry, term = text[stmts[sure].Start:], terms[sure]
 		} else if !eof {
 			run = nil
 		} else {

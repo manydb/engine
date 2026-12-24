@@ -111,7 +111,7 @@ func TestFakeRowsOnServers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		apply(t, s, FakeRows(s.Caps().Dialect, cols, 200, 7), ref)
+		apply(t, s, fakeRows(s.Caps().Dialect, cols, 200, 7), ref)
 		count := func(name string) string {
 			return db.FormatValue(exec(t, s, "SELECT COUNT(*) FROM "+name).Rows[0][0])
 		}
@@ -149,18 +149,18 @@ func TestDataDiffMovesAUniqueValue(t *testing.T) {
 func TestFakeRowsSkipAndFit(t *testing.T) {
 	cols := []db.Column{{Name: "id", Type: "bigint", Extra: "GENERATED ALWAYS AS IDENTITY"}, {Name: "g", Type: "text", Extra: "GENERATED ALWAYS AS (a) STORED"},
 		{Name: "a", Type: "character varying(3)"}, {Name: "mood", Type: "mood", Nullable: true}, {Name: "m2", Type: "mood", HasDef: true}, {Name: "n", Type: "numeric(3,2)"}}
-	for _, r := range FakeRows("postgres", cols, 50, 1) {
+	for _, r := range fakeRows("postgres", cols, 50, 1) {
 		if len(r.Set) != 3 || r.Set[0].Col != "a" || len(r.Set[0].Val.(string)) > 3 || r.Set[1].Val != db.Null || r.Set[2].Val.(float64) >= 10 {
 			t.Fatalf("%+v", r.Set)
 		}
 	}
-	for _, r := range FakeRows("mysql", []db.Column{{Name: "e", Type: "enum('It''s','B') COLLATE utf8mb4_bin"}, {Name: "b", Type: "bit(1)"}}, 50, 1) {
+	for _, r := range fakeRows("mysql", []db.Column{{Name: "e", Type: "enum('It''s','B') COLLATE utf8mb4_bin"}, {Name: "b", Type: "bit(1)"}}, 50, 1) {
 		if v := r.Set[0].Val.(string); v != "It's" && v != "B" || r.Set[1].Val.(int64) > 1 {
 			t.Fatalf("%+v", r.Set)
 		}
 	}
-	for _, r := range FakeRows("clickhouse", []db.Column{{Name: "a", Type: "Nullable(FixedString(4))"}, {Name: "b", Type: "Int8"}}, 50, 1) {
-		if len(strings.TrimSpace(r.Set[0].Val.(string))) != 4 || r.Set[1].Val.(int64) > 127 {
+	for _, r := range fakeRows("clickhouse", []db.Column{{Name: "a", Type: "Nullable(FixedString(4))"}, {Name: "b", Type: "Int8"}, {Name: "c", Type: "UInt8", PK: true}}, 50, 1) {
+		if len(strings.TrimSpace(r.Set[0].Val.(string))) != 4 || r.Set[1].Val.(int64) > 127 || r.Set[2].Val.(int64) > 127 {
 			t.Fatalf("%+v", r.Set)
 		}
 	}

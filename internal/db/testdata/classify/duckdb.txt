@@ -1,0 +1,167 @@
+== reads
+SELECT 1
+FROM customers
+(FROM customers)
+FROM customers SELECT name WHERE id = 1
+FROM customers SELECT * REPLACE (upper(name) AS name)
+SELECT * REPLACE (upper(name) AS name) FROM customers
+SELECT * EXCLUDE (email) FROM customers
+SELECT * EXCLUDE email RENAME (name AS n) FROM customers
+SELECT COLUMNS('^n') FROM customers
+SELECT COLUMNS(c -> c LIKE 'n%') FROM customers
+SELECT min(COLUMNS(*)) FROM orders
+WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a
+WITH a AS (FROM orders) FROM a
+WITH a AS (FROM orders) FROM a SELECT id AS n
+WITH a AS (SELECT * FROM orders) SELECT * REPLACE (total + 1 AS total) FROM a
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t
+WITH RECURSIVE t(n) USING KEY (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t
+WITH a AS MATERIALIZED (SELECT 1 AS x) SELECT x AS y FROM a
+WITH a AS (SELECT 1 AS update) SELECT update FROM a
+WITH a AS (SELECT 1 AS copy) SELECT copy FROM a
+SELECT * FROM customers QUALIFY row_number() OVER (PARTITION BY id ORDER BY id) = 1
+SELECT status, sum(total) FROM orders GROUP BY ALL ORDER BY ALL
+SELECT [1, 2, 3][1], [x * 2 FOR x IN [1, 2]], {'a': 1}.a, MAP {'a': 1}['a']
+SELECT list_transform([1, 2], x -> x + 1), list_transform([1, 2], lambda x: x + 1)
+SELECT unnest([1, 2]), unnest({'a': 1})
+SELECT 'a'.upper(), [1, 2].len()
+SELECT * FROM range(5), generate_series(1, 3)
+PIVOT orders ON status USING sum(total)
+PIVOT orders ON status IN ('paid', 'new') USING sum(total) AS t GROUP BY customer_id
+FROM orders PIVOT (sum(total) FOR status IN ('paid', 'new'))
+SELECT * FROM orders PIVOT (sum(total) FOR status IN ('paid', 'new') GROUP BY customer_id)
+PIVOT_WIDER orders ON status USING count(*)
+UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b INTO NAME n VALUE v
+UNPIVOT (SELECT 1 AS a, 2 AS b) ON COLUMNS(*)
+SELECT * FROM (SELECT 1 AS a, 2 AS b) UNPIVOT (v FOR n IN (a, b))
+SELECT * FROM (SELECT 1 AS a, 2 AS b) UNPIVOT INCLUDE NULLS (v FOR n IN (a, b))
+WITH p AS (PIVOT orders ON status USING sum(total)) SELECT * FROM p
+WITH p AS (UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b INTO NAME n VALUE v) SELECT * FROM p
+SELECT * FROM (PIVOT orders ON status USING sum(total))
+SUMMARIZE orders
+SUMMARIZE SELECT * FROM orders
+SELECT * FROM (SUMMARIZE orders)
+DESCRIBE orders
+DESCRIBE SELECT * FROM orders
+SELECT * FROM (DESCRIBE orders)
+SHOW TABLES
+SHOW ALL TABLES
+SHOW orders
+EXPLAIN SELECT * FROM orders
+EXPLAIN ANALYZE SELECT * FROM orders
+EXPLAIN ANALYZE FROM orders
+EXPLAIN (FORMAT json) SELECT 1
+SELECT * FROM duckdb_tables()
+PRAGMA table_info('orders')
+PRAGMA show_tables
+PRAGMA database_size
+PRAGMA version
+PRAGMA database_list
+PRAGMA storage_info('orders')
+SELECT * FROM pragma_table_info('orders')
+SELECT * FROM information_schema.tables
+SELECT * FROM customers ASOF JOIN orders ON customers.id >= orders.id
+SELECT * FROM customers POSITIONAL JOIN orders
+SELECT * FROM customers SEMI JOIN orders ON customers.id = orders.customer_id
+SELECT * FROM customers ANTI JOIN orders USING (id)
+SELECT * FROM customers c, LATERAL (SELECT c.id + 1 AS n)
+SELECT 1 UNION ALL BY NAME SELECT 2
+SELECT * FROM orders USING SAMPLE 10%
+SELECT * FROM orders TABLESAMPLE reservoir(2 ROWS)
+SELECT * FROM orders LIMIT 50%
+VALUES (1), (2)
+TABLE orders
+SELECT $$it's; x$$, E'a\'b', 'C:\'
+SELECT 1 -- it's
+SELECT /* nested /* x */ y */ 1
+SELECT "name", 'x' AS "delete" FROM customers
+SELECT 5 // 2, 5 % 2, 2 ** 3, 'a' || 'b', 1 <=> 2
+SELECT 5 // 2 AS a, 'it''s' AS b
+SELECT now(), today(), INTERVAL 1 DAY, date_trunc('month', now()), strftime(now(), '%Y')
+SELECT TRY_CAST('a' AS int), '1'::int, cast(1 AS varchar)
+SELECT id: 1, name: 'x'
+SELECT struct_pack(a := 1, b := 2)
+SELECT list(id ORDER BY id), string_agg(name, ','), arg_max(name, id), approx_count_distinct(id), histogram(id) FROM customers
+SELECT quantile_cont(total, 0.5), median(total), mode(status) FROM orders
+SELECT regexp_matches(name, 'a'), name SIMILAR TO 'a.*', name GLOB 'a*' FROM customers
+SELECT '{"a":1}'::json->'a', json_extract('{"a":1}', '$.a')
+SELECT id AS updated, total AS set_total FROM orders
+SELECT getvariable('x')
+SELECT 1; SELECT 2
+SELECT date_part('year', now()), epoch(now()), age(now())
+SELECT #1 FROM orders
+SELECT x FROM (VALUES (1)) t(x)
+SELECT columns(*)::varchar FROM orders
+SELECT 1 AS "é", 'ñ'
+SELECT if(1 = 1, 'a', 'b'), ifnull(1, 2), coalesce(1, 2)
+SHOW DATABASES
+SHOW TABLES FROM main
+SELECT setseed(0.1), random(), uuid()
+SELECT * FROM test_all_types()
+SELECT * FROM glob('x*')
+WITH copy AS (SELECT 1 AS x) FROM copy
+WITH a AS (SELECT 1 AS insert) FROM a SELECT insert
+FROM orders SELECT total AS update, status AS copy
+SUMMARIZE SELECT 1 AS copy
+EXPLAIN ANALYZE WITH a AS (SELECT 1 AS call) SELECT call FROM a
+
+== writes
+INSERT INTO t VALUES (1)
+INSERT OR REPLACE INTO t VALUES (1)
+UPDATE t SET a = 1
+DELETE FROM t
+TRUNCATE t
+DROP TABLE t
+CREATE TABLE x AS FROM t
+CREATE TABLE x AS PIVOT t ON a
+ALTER TABLE t ADD COLUMN x int
+FROM t; DELETE FROM t
+FROM (INSERT INTO t VALUES (1) RETURNING *)
+SUMMARIZE DELETE FROM t RETURNING *
+PIVOT (DELETE FROM t RETURNING *) ON y
+WITH a AS (SELECT 1) DELETE FROM t
+WITH a AS (SELECT 1), DELETE FROM t
+WITH a AS (SELECT 1) UPDATE t SET a = 1
+WITH a AS (DELETE FROM t RETURNING *) SELECT 1
+WITH a AS (SELECT 1) FROM a; DROP TABLE t
+UNPIVOT t ON a INTO x
+SELECT * INTO name FROM t
+INSERT INTO name UNPIVOT t ON a INTO NAME n VALUE v
+EXPLAIN ANALYZE CHECKPOINT
+EXPLAIN ANALYZE WITH a AS (SELECT 1) UPDATE t SET a = 1
+EXPLAIN ANALYZE (DELETE FROM t)
+EXPLAIN (ANALYZE) UPDATE t SET a = 1
+PRAGMA memory_limit = '1GB'
+PRAGMA force_checkpoint
+VACUUM
+COPY t TO 'x'
+COPY (SELECT 1) TO 'x'
+SELECT 1; COPY t TO 'x'
+WITH a AS (SELECT 1) INSERT INTO t SELECT 1
+ATTACH 'x'
+INSTALL x
+LOAD x
+EXPORT DATABASE 'x'
+CALL dbgen(sf=1)
+CHECKPOINT
+SET x = 1
+PRAGMA enable_profiling
+PRAGMA table_info('t'); DROP TABLE t
+PIVOT t ON a USING sum(b); DROP TABLE t
+UNPIVOT t ON a INTO NAME x VALUE y; DROP TABLE t
+WITH p AS (UNPIVOT t ON a INTO NAME x VALUE y) INSERT INTO z SELECT * FROM p
+EXPLAIN ANALYZE DELETE FROM t
+EXPLAIN ANALYZE CREATE TABLE x AS SELECT 1
+EXPLAIN ANALYZE COPY t TO 'x'
+EXPLAIN ANALYZE UNPIVOT t ON a INTO NAME x VALUE y
+SELECT $a$ $b$ $a$ ; DELETE FROM t
+SELECT e'\'' ; DELETE FROM t --'
+SELECT '\' ; DELETE FROM t --'
+EXECUTE x
+PREPARE x AS DELETE FROM t
+COMMENT ON TABLE t IS 'x'
+USE x
+WITH copy AS (SELECT 1 AS x) DELETE FROM t
+WITH a AS (SELECT 1 AS insert) INSERT INTO t SELECT insert FROM a
+WITH a AS (SELECT 1 AS x) UPDATE t SET a = x FROM a
+EXPLAIN ANALYZE WITH a AS (SELECT 1 AS call) DELETE FROM t

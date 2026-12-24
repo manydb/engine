@@ -45,23 +45,30 @@ func (s *session) diskOrder(ctx context.Context, q *db.RowQuery) (scan, ok bool)
 
 // hasRowid says whether CockroachDB gave a table without a key its hidden one.
 func (s *session) hasRowid(ctx context.Context, ref db.ObjRef) bool {
-	return s.once(ctx, ref, `SELECT count(*) = 1 FROM information_schema.columns
+	return s.once(ctx, "disk", ref, `SELECT count(*) = 1 FROM information_schema.columns
 		WHERE table_schema = $1 AND table_name = $2 AND column_name = 'rowid' AND is_hidden = 'YES'`)
 }
 
 // onDisk says whether every row of a relation, those of its partitions and children included, has a ctid of its own.
 func (s *session) onDisk(ctx context.Context, ref db.ObjRef) bool {
-	return s.once(ctx, ref, `WITH RECURSIVE r (oid) AS (
+	return s.once(ctx, "disk", ref, `WITH RECURSIVE r (oid) AS (
 		SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2
 		UNION SELECT i.inhrelid FROM pg_inherits i JOIN r ON i.inhparent = r.oid)
 		SELECT coalesce(bool_and(c.relkind IN ('r', 'm', 'p') AND coalesce(a.amname, 'heap') = 'heap'), false)
 		FROM r JOIN pg_class c ON c.oid = r.oid LEFT JOIN pg_am a ON a.oid = c.relam`)
 }
 
+// ownKey says whether a primary key tells all rows of a table apart: those of the tables that inherit from it, which a read
+// of it shows too, can have the same key. A partitioned table has one key for all of its partitions.
+func (s *session) ownKey(ctx context.Context, ref db.ObjRef) bool {
+	return s.crdb || s.cursors && s.once(ctx, "ownkey", ref, `SELECT NOT EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhparent
+		JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind <> 'p')`)
+}
+
 // once asks the catalog a yes or no question about a relation and keeps the answer with the filter columns, so DDL
 // clears it.
-func (s *session) once(ctx context.Context, ref db.ObjRef, question string) bool {
-	key := "disk\x00" + ref.Schema + "." + ref.Name
+func (s *session) once(ctx context.Context, what string, ref db.ObjRef, question string) bool {
+	key := what + "\x00" + ref.Schema + "." + ref.Name
 	s.colMu.Lock()
 	v, known := s.cols[key]
 	s.colMu.Unlock()
@@ -109,12 +116,12 @@ func (c *conn) rollback(ctx context.Context) bool {
 // StreamRows reads a table with one statement, and so as it was at one moment (see db.RowStreamer).
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
 	q.ObjRef = s.ref(q.ObjRef)
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return err
 	}
 	q.Limit, q.Offset, q.Seek, q.Key, q.Tie = 0, 0, nil, nil, nil
-	sql, args, err := db.BuildSelect(db.PG, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return err
 	}

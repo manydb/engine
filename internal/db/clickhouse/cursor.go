@@ -25,6 +25,7 @@ type rowReader struct {
 	types []chdriver.ColumnType
 	cols  []db.ResultColumn
 	ahead []any
+	whole func() error // asked at the end of the rows: were these all?
 }
 
 const (
@@ -47,17 +48,17 @@ func noRoom(err error) bool {
 // max_concurrent_queries_for_user and hold memory, so they go when a query is refused for want of either.
 func (s *session) send(ctx context.Context, conn chdriver.Conn, sql string, args ...any) (*rowReader, error) {
 	ctx = untimed{ctx}
-	rows, err := conn.Query(ctx, sql, args...)
+	rows, e, err := s.queryNoted(ctx, conn, sql, args...)
 	if noRoom(err) && db.SpareCursors(s.server) {
 		for wait := 50 * time.Millisecond; noRoom(err) && wait < 2*time.Second && ctx.Err() == nil; wait *= 2 { // the server takes a moment to end them
 			time.Sleep(wait)
-			rows, err = conn.Query(ctx, sql, args...)
+			rows, e, err = s.queryNoted(ctx, conn, sql, args...)
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("query: %w", err)
 	}
-	r := &rowReader{rows: rows, types: rows.ColumnTypes()}
+	r := &rowReader{rows: rows, types: rows.ColumnTypes(), whole: func() error { return s.whole(ctx, conn, e) }}
 	for _, ct := range r.types {
 		r.cols = append(r.cols, db.ResultColumn{Name: ct.Name(), Type: ct.DatabaseTypeName()})
 	}
@@ -75,7 +76,7 @@ func (r *rowReader) page(limit int) (*db.Result, error) {
 		for i, ct := range r.types {
 			dest[i] = reflect.New(ct.ScanType()).Interface()
 		}
-		if err := r.rows.Scan(dest...); err != nil {
+		if err := r.scan(dest); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
 		row := make([]any, len(dest))
@@ -91,7 +92,21 @@ func (r *rowReader) page(limit int) (*db.Result, error) {
 	if err := r.rows.Err(); err != nil {
 		return nil, fmt.Errorf("query: %w", err)
 	}
+	if err := r.whole(); err != nil {
+		return nil, err
+	}
 	return res, nil
+}
+
+// scan has an error for a value that makes the client panic. readable keeps the types that do so away from it, but the type
+// of what a Dynamic or a JSON holds is only known here.
+func (r *rowReader) scan(dest []any) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = errors.New("the client fails on a value in a Dynamic or JSON column: select it with toString()")
+		}
+	}()
+	return r.rows.Scan(dest...)
 }
 
 // ExecCursor is Exec that leaves a cut SELECT open (see db.CursorExecer). Here it is more than a saving: the server

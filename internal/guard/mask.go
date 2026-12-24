@@ -53,7 +53,8 @@ func ParseRules(list []string) ([]Rule, error) {
 }
 
 func match(pattern, name string) bool {
-	ok, _ := path.Match(strings.ToLower(pattern), strings.ToLower(name))
+	plain := func(s string) string { return strings.ReplaceAll(strings.ToLower(s), "/", "\x00") } // a * in a path stops at a slash, one in a name does not
+	ok, _ := path.Match(plain(pattern), plain(name))
 	return ok
 }
 
@@ -111,6 +112,22 @@ func maskResult(rules []Rule, res *db.Result, schema, table string, known, docum
 	return names
 }
 
+// maskRenamed masks what InfluxQL calls city_1 because the result has a city already: a tag and a field of one name, or a
+// column that is selected twice. A column whose own name is city_1 is hidden too then, which is the safe side.
+func maskRenamed(rules []Rule, res *db.Result, schema, table string, known bool) {
+	if res == nil {
+		return
+	}
+	var cols []int
+	for i, c := range res.Columns {
+		base, ok := strings.CutSuffix(strings.TrimRight(c.Name, "0123456789"), "_")
+		if ok && base+"_" != c.Name && hides(rules, schema, table, base, known) && slices.ContainsFunc(res.Columns, func(o db.ResultColumn) bool { return o.Name == base }) {
+			cols = append(cols, i)
+		}
+	}
+	hideCols(res, cols)
+}
+
 func hideCols(res *db.Result, cols []int) {
 	for _, r := range res.Rows {
 		for _, i := range cols {
@@ -127,56 +144,169 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 	if res == nil || len(res.Columns) == 0 {
 		return
 	}
-	names := make([]string, len(res.Columns))
+	hidden := func(n string) bool { return hides(rules, "", "", n, false) }
+	names, every := make([]string, len(res.Columns)), make([]int, len(res.Columns))
 	for i, c := range res.Columns {
-		names[i] = c.Name
+		names[i], every[i] = c.Name, i
+	}
+	shape := db.Reshaped(dialect, stmt, hidden)
+	if shape.All {
+		hideCols(res, every)
+	}
+	if shape.Names {
+		res.Columns = slices.Clone(res.Columns)
+		for i := range res.Columns {
+			res.Columns[i].Name = fmt.Sprintf("%s %d", Masked, i+1)
+		}
+	}
+	if shape.Stats && len(names) > 2 { // column_name, column_type, min, max, ...
+		for i, r := range res.Rows {
+			if n, ok := r[0].(string); ok && hidden(n) {
+				hideCols(&db.Result{Rows: res.Rows[i : i+1]}, every[2:])
+			}
+		}
+	}
+	sources, ok := db.ResultSources(dialect, stmt, names)
+	if !ok {
+		hideCols(res, every)
+		res.Message = strings.TrimSpace(res.Message + "\nThe values are not shown: this connection has masked columns, and they cannot be followed through this statement.")
+		return
 	}
 	var cols []int
-	for i, from := range db.ResultSources(dialect, stmt, names) {
-		if slices.ContainsFunc(from, func(n string) bool { return hides(rules, "", "", n, false) }) {
+	var unknown []string
+	for i, from := range sources {
+		if slices.Contains(from, db.UnknownSource) {
+			unknown = append(unknown, names[i])
+		}
+		if slices.Contains(from, db.UnknownSource) || slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}
 	}
 	hideCols(res, cols)
+	if len(unknown) > 0 {
+		res.Message = strings.TrimSpace(res.Message + "\nNot shown, because this connection has masked columns and the statement does not say which column of a table it is: " + strings.Join(unknown, ", ") + ". Name the columns instead of using * or new names for them.")
+	}
+}
+
+// maskMongo masks what a MongoDB statement shows of a masked field under another name (a pipeline, distinct, a script),
+// and says so: unlike a column of a table, such a value has no name that explains it.
+func maskMongo(rules []Rule, res *db.Result, stmt string) {
+	if res == nil {
+		return
+	}
+	src := db.MongoResultSources(stmt, func(path string) bool { return hides(rules, "", "", path, false) })
+	if !src.All && len(src.Paths) == 0 {
+		return
+	}
+	if !res.HasRows {
+		if res.Message != "" && res.Message != "OK" { // what a script printed, or the text it ended with
+			res.Message = "The statement ran. Its output is not shown: this connection has masked fields, and they cannot be followed through a script."
+		}
+		return
+	}
+	at := func(path string) bool { return src.All || slices.Contains(src.Paths, path) }
+	for i, c := range res.Columns {
+		if at(c.Name) || slices.ContainsFunc(src.Paths, func(p string) bool { return strings.HasPrefix(c.Name, p+".") }) {
+			hideCols(res, []int{i})
+			continue
+		}
+		for _, r := range res.Rows {
+			if i >= len(r) {
+				continue
+			}
+			if t, ok := r[i].(string); ok && t != "" && (t[0] == '{' || t[0] == '[') {
+				r[i] = maskJSON(t, c.Name, func(path, _ string) bool { return at(path) })
+			}
+		}
+	}
+	for i, doc := range res.Docs {
+		res.Docs[i] = maskJSON(doc, "", func(path, _ string) bool { return at(path) })
+	}
+	note := "Hidden, because made from a masked field or from what may hold one: " + strings.Join(src.Paths, ", ") + "."
+	switch {
+	case src.Lost:
+		note = "The values are not shown: this connection has masked fields, and they cannot be followed through this statement."
+	case src.All:
+		note = "The values are not shown: they are made from a masked field."
+	}
+	res.Message = strings.TrimSpace(res.Message + "\n" + note)
 }
 
 // maskDoc masks matching keys of a JSON document; text that is not JSON is hidden whole when any rule could apply,
 // because its fields cannot be told apart.
 func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
-	dec := json.NewDecoder(strings.NewReader(doc))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	return maskJSON(doc, "", func(_, name string) bool { return hides(rules, schema, table, name, known) })
+}
+
+// maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name. The rest of
+// the text stays as it is: the order of the fields is part of a MongoDB document, and a data diff copies from this text.
+func maskJSON(doc, at string, hide func(path, name string) bool) string {
+	if _, ok := parseJSON(doc); !ok {
 		return doc
 	}
-	changed := false
-	var walk func(x any) any
-	walk = func(x any) any {
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				if val != nil && hides(rules, schema, table, k, known) {
-					t[k], changed = Masked, true
+	var out strings.Builder
+	dec, done := json.NewDecoder(strings.NewReader(doc)), 0
+	dec.UseNumber()
+	var walk func(at string) error
+	walk = func(at string) error {
+		t, err := dec.Token()
+		if err != nil || t != json.Delim('{') && t != json.Delim('[') {
+			return err
+		}
+		for dec.More() {
+			path := at
+			if t == json.Delim('{') {
+				k, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				name, _ := k.(string)
+				if path = name; at != "" {
+					path = at + "." + name
+				}
+				if hide(path, name) {
+					var v json.RawMessage
+					if err := dec.Decode(&v); err != nil {
+						return err
+					}
+					if string(v) != "null" {
+						end := int(dec.InputOffset())
+						out.WriteString(doc[done:end-len(v)] + `"` + Masked + `"`)
+						done = end
+					}
 					continue
 				}
-				t[k] = walk(val)
 			}
-		case []any:
-			for i := range t {
-				t[i] = walk(t[i])
+			if err := walk(path); err != nil {
+				return err
 			}
 		}
-		return x
+		_, err = dec.Token()
+		return err
 	}
-	v = walk(v)
-	if !changed {
+	if walk(at) != nil {
+		return `"` + Masked + `"`
+	}
+	if done == 0 {
 		return doc
 	}
+	return out.String() + doc[done:]
+}
+
+func parseJSON(text string) (v any, ok bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	err := dec.Decode(&v)
+	return v, err == nil
+}
+
+// jsonText is v as JSON with <, > and & as they are, or instead when it has no such form.
+func jsonText(v any, instead string) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	if enc.Encode(v) != nil {
-		return doc
+		return instead
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

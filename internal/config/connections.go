@@ -23,6 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"manydb/internal/proc"
 	"manydb/internal/safemode"
 )
 
@@ -273,8 +274,8 @@ func runSecretCmd(ctx context.Context, argv []string) (string, error) {
 	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	cmd.Stdout, cmd.WaitDelay = &out, time.Second // an agent the program starts and leaves running may hold the pipe open
+	if err := proc.Exited(cmd.Run()); err != nil {
 		return "", err
 	}
 	return strings.TrimRight(out.String(), "\r\n"), nil
@@ -409,6 +410,61 @@ func connTOML(c Connection) string {
 // count, and an empty list is the same as none, so an entry that went through JSON still equals the stored one.
 func SameSaved(a, b Connection) bool { return connTOML(a) == connTOML(b) }
 
+// OpensLike reports whether opening a and opening b give the same session: the same server, login, database and rules
+// (read_only, mask, bootstrap). What only the lists show, the safe mode, which a session has of its own, and the
+// passwords of the same login do not count.
+func OpensLike(a, b Connection) bool { return SameSaved(a.opened(), b.opened()) }
+
+// SamePlace is OpensLike without the rules that guard what is done there (read_only, mask).
+func SamePlace(a, b Connection) bool {
+	a.ReadOnly, a.Mask, b.ReadOnly, b.Mask = false, nil, false, nil
+	return OpensLike(a, b)
+}
+
+func (c Connection) opened() Connection {
+	c.Port = c.EffectivePort()
+	c.Name, c.Group, c.Color, c.Tag, c.SafeMode, c.Tools = "", "", "", "", "", nil
+	c.Password, c.PasswordCmd, c.Keychain = "", "", ""
+	if FileBased(c.Driver) { // the browser's form gives a file a host too
+		c.Host, c.Port = "", 0
+	}
+	if c.SSH != nil {
+		s := *c.SSH
+		s.Password = ""
+		if s.Port == 0 {
+			s.Port = 22
+		}
+		if c.SSH = &s; s.Host == "" {
+			c.SSH = nil
+		}
+	}
+	return c
+}
+
+// StoredNames are the connections that path has now. Unlike LoadConnections it is only a look: the next save still knows what this
+// process loaded, and so what another one deleted since.
+func StoredNames(path string) ([]string, error) {
+	var disk connectionsFile
+	if _, err := toml.DecodeFile(path, &disk); err != nil {
+		return nil, err
+	}
+	names := make([]string, len(disk.Connection))
+	for i, c := range disk.Connection {
+		names[i] = c.Name
+	}
+	return names, nil
+}
+
+// Gone reports whether path had the connection called name when this process read or wrote it last, and has it no more:
+// another process deleted or renamed it.
+func Gone(path, name string) bool {
+	loadedMu.Lock()
+	_, known := loaded[path][name]
+	loadedMu.Unlock()
+	names, err := StoredNames(path)
+	return known && err == nil && !slices.Contains(names, name) // SaveConnections says what is wrong with a file it cannot read
+}
+
 func snapshot(conns []Connection) map[string]string {
 	m := make(map[string]string, len(conns))
 	for _, c := range conns {
@@ -461,7 +517,7 @@ func SaveConnections(path string, conns []Connection) error {
 	}
 	defer unlock()
 	// Another process may have changed the file since this one loaded/saved it. Its additions (names we never saw) stay,
-	// and so do its edits and deletions of the connections we did not change; names we knew and no longer have are
+	// and so do its edits of the connections we did not change and all its deletions; names we knew and no longer have are
 	// deliberate deletions.
 	held := snapshot(conns) // what the caller goes on working with, so its next save compares with that
 	loadedMu.Lock()
@@ -490,8 +546,8 @@ func SaveConnections(path string, conns []Connection) error {
 				switch {
 				case !seen && there && connTOML(d) != mine:
 					return fmt.Errorf("another manydb window added a connection named %q: use another name", c.Name)
-				case seen && mine == base && !there:
-					continue // deleted elsewhere
+				case seen && !there:
+					continue // deleted elsewhere: a change made here must not bring it back, with its password
 				case seen && mine == base && there && !slices.Contains(Drivers, d.Driver):
 					c = d // not ours to change, and mergeConn takes only a connection this version can use
 				case seen && there && connTOML(d) != base:
@@ -528,7 +584,7 @@ func WriteFileAtomic(path string, data []byte) error {
 	if path == "" {
 		return errors.New("WriteFileAtomic: empty path")
 	}
-	path = realPath(path)
+	path = RealPath(path)
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
 	if err != nil {
@@ -558,8 +614,8 @@ func WriteFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// realPath follows links to the file itself; a path that does not exist yet is returned as it is.
-func realPath(path string) string {
+// RealPath follows links to the file itself; a path that does not exist yet is returned as it is.
+func RealPath(path string) string {
 	if p, err := filepath.EvalSymlinks(path); err == nil {
 		return p
 	}
@@ -655,7 +711,7 @@ func ParseURL(raw string) (Connection, error) {
 	}
 	driver, ok := urlSchemes[strings.ToLower(u.Scheme)]
 	if !ok {
-		return Connection{}, fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+		return Connection{}, fmt.Errorf("unsupported URL scheme %q (it should start with postgresql://, mysql://, mongodb://, redis:// …, or be the path of a SQLite or DuckDB file)", u.Scheme)
 	}
 	if driver == Mongo && strings.Contains(u.Host, ",") { // it would be looked up as one host name
 		return Connection{}, fmt.Errorf("a mongodb:// URL with several hosts is not supported: manydb connects to one server, so keep one host:port")

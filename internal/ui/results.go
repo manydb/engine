@@ -31,11 +31,21 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 		if rv.raw == nil {
 			return t.ws.a.say("nothing to chart: this result has no rows")
 		}
-		rv.chart = !rv.chart
+		rv.chart, rv.msgView = !rv.chart, false
 	case "load_more":
 		return t.loadMore(rv)
 	case "column_menu":
 		return t.resultColumnMenu(rv)
+	case "quick_look":
+		if rv.grid == nil || rv.grid.empty() {
+			return t.ws.a.say("nothing to look at: this result has no rows")
+		}
+		if v, ok := rv.grid.CursorValue(); ok {
+			if _, text := v.(string); text { // as in quickLook of a table
+				v = rv.grid.shown(rv.grid.cur(), rv.grid.col)
+			}
+			t.ws.a.push(t.ws.a.newQuickLookValue(rv.grid.Cols[rv.grid.col].Name, v, nil))
+		}
 	case "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column":
 		g := rv.grid
 		if g == nil {
@@ -43,12 +53,12 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 		}
 		switch name {
 		case "copy_column":
-			return t.copyOut(g.CopyColumn(), "column")
+			return t.copyColumn(rv)
 		case "copy_cells_as":
 			t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copyOut(g.CopyCells(f, tbl), "cells") })
 			return nil
 		case "copy_rows":
-			return t.copyOut(g.CopyRows(FmtCSV, tbl), "rows")
+			return t.copyOut(g.CopyRows(FmtPlain, tbl), "rows")
 		case "copy_cells":
 			return t.copyOut(g.CopyCells(FmtPlain, tbl), "cells")
 		}
@@ -73,12 +83,18 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 		return t.nextPage(rv)
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
+	case db.SeveralReads(t.lexer(), rv.stmt):
+		return t.ws.a.say("load more only re-runs a statement with one result")
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
 	}
+	stmt, err := t.again(rv)
+	if err != nil {
+		return t.ws.a.fail(err)
+	}
 	t.override, t.replace, t.more, t.grow = cur*2, t.rc, true, rv.grid != nil && rv.grid.Editable
-	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: rv.stmt}}, t.batch+1, time.Now()
+	t.running, t.queue, t.batch, t.started = true, []db.Stmt{{Text: stmt}}, t.batch+1, time.Now()
 	return tea.Batch(t.next(), t.timeoutTick())
 }
 
@@ -216,7 +232,7 @@ func (s *sidebar) sortOrSave() tea.Cmd {
 		for _, by := range []string{"name", "created", "modified"} {
 			items = append(items, pickItem{Label: by, Value: by})
 		}
-		s.w.a.push(&pickerDlg{title: "Sort saved queries by", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+		s.w.a.push(&pickerDlg{title: "Sort saved queries by", items: items, sel: itemAt(items, s.qsort), onPick: func(it pickItem, _ bool) tea.Cmd {
 			s.qsort, s.sel, s.top = it.Value.(string), 0, 0
 			return nil
 		}})
@@ -243,7 +259,7 @@ func (t *queryTab) summaryStep(m queryDoneMsg, left string) tea.Cmd {
 	case m.err != nil:
 		s.fail++
 		if s.firstErr == "" {
-			s.firstErr = fmt.Sprintf("statement %d: %v", s.done, m.err)
+			s.firstErr = strings.TrimSpace(fmt.Sprintf("statement %d: %v\n%s", s.done, m.err, t.paramsHint(m)))
 		}
 	case m.res != nil:
 		s.rows += int64(len(m.res.Rows))

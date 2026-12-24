@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,4 +222,97 @@ func TestResultEditsInTransactionAreGated(t *testing.T) {
 	if code, r := e.call("POST", path+"/apply", map[string]any{"planId": p["planId"], "confirmed": true}, "tok"); code != 400 || r["transactionLost"] != true || len(rf.fakeSess.applied) != 0 {
 		t.Fatalf("a lost transaction: %d %v, sent %v", code, r, rf.fakeSess.applied)
 	}
+}
+
+// What a failed structure change left behind depends on the engine: with one transaction around it nothing, and the same plan can
+// be sent again; on MySQL what ran before it stays.
+func TestFailedStructureChangeSaysWhatIsSaved(t *testing.T) {
+	conns := map[string]config.Connection{"sqlite": {Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")}}
+	for _, name := range []string{"postgres", "mysql", "mariadb", "mssql"} {
+		if u := os.Getenv("MANYDB_TEST_URL_" + strings.ToUpper(name)); os.Getenv("MANYDB_INTEGRATION") != "" && u != "" {
+			c, err := config.ParseURL(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns[name] = c
+		}
+	}
+	for name, conn := range conns {
+		t.Run(name, func(t *testing.T) {
+			e, _ := realEnv(t, conn)
+			q := &queryTab{e: e, id: e.open()}
+			drop := func() { q.run("DROP TABLE IF EXISTS webddl"); q.run("DROP TABLE IF EXISTS webddl_two") }
+			drop()
+			defer drop()
+			q.run("CREATE TABLE webddl (id int NOT NULL PRIMARY KEY)")
+			create, bad := db.Statement{Text: "CREATE TABLE webddl_two (id int)"}, db.Statement{Text: "CREATE TABLE webddl (id int)"}
+			send := func(id any) map[string]any {
+				t.Helper()
+				code, r := e.call("POST", "/api/sessions/"+q.id+"/apply", map[string]any{"planId": id, "confirmed": true}, "tok")
+				if code != 400 {
+					t.Fatalf("%d %v", code, r)
+				}
+				return r
+			}
+			plan := func(stmts ...db.Statement) any {
+				t.Helper()
+				p, err := e.s.sessions[q.id].storePlan(stmts, "", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p.(map[string]any)["planId"]
+			}
+			keeps := name == "mysql" || name == "mariadb"
+			id := plan(create, bad)
+			if r := send(id); r["partial"] != keeps || r["unknown"] != false {
+				t.Errorf("the second statement failed: %v", r)
+			}
+			if again, _ := send(id)["error"].(string); strings.Contains(again, "this preview is no longer kept") != keeps {
+				t.Errorf("sent again: %s", again)
+			}
+			if r := send(plan(bad, create)); r["partial"] != false {
+				t.Errorf("the first statement failed: %v", r)
+			}
+			if keeps {
+				q.run("DROP TABLE webddl_two")
+			}
+			q.run("CREATE TABLE webddl_two (id int)") // fails if one was left behind
+		})
+	}
+}
+
+// engine#766: a copy of a row in a query result has the columns that were not selected too, also of a row that only the tab's
+// open transaction holds.
+func TestACopyInAResultIsWhole(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	q := &queryTab{e: e, id: e.open()}
+	q.run("create table c(id integer primary key, name text, age int, raw)")
+	q.run("insert into c values (1, 'ann', 30, x'01ff')")
+	if tab := q.run("select * from c")["table"].(map[string]any); tab["rest"] != nil {
+		t.Errorf("every column is there: %v", tab)
+	}
+	q.run("begin")
+	q.run("insert into c values (2, 'bob', 31, 42)")
+	r := q.run("select name, id from c order by id")
+	if tab := r["table"].(map[string]any); tab["rest"] != true {
+		t.Fatalf("%v", tab)
+	}
+	path := "/api/sessions/" + q.id
+	whole := e.ok("POST", path+"/results/"+r["resultId"].(string)+"/whole", map[string]any{"rows": []int{1, 0}})
+	if got := fmt.Sprint(whole["cells"]); got != `[[2 bob 31 42] [1 ann 30 \x01ff]]` {
+		t.Fatal(got)
+	}
+	p := e.ok("POST", path+"/plan", map[string]any{"resultId": r["resultId"], "from": []int{1, 0, -1}, "inserts": []any{
+		map[string]any{"name": "bob", "age": "31", "raw": "42"}, map[string]any{"name": "ann", "age": "30", "raw": `\x01ff`}, map[string]any{"name": "text", "age": "1"}}})
+	e.ok("POST", path+"/apply", map[string]any{"planId": p["planId"], "confirmed": true})
+	made := q.run("select group_concat(name || ':' || age || ':' || coalesce(quote(raw), '-'), ' ') from (select * from c where id > 2 order by id)")
+	if got := fmt.Sprint(made["cells"]); got != "[[bob:31:42 ann:30:X'01FF' text:1:NULL]]" {
+		t.Error(got)
+	}
+	r = q.run("select name, id from c order by id")
+	q.run("update c set age = 99, name = 'other' where id = 1")
+	if code, out := e.call("POST", path+"/results/"+r["resultId"].(string)+"/whole", map[string]any{"rows": []int{0}}, "tok"); code != 400 || !strings.Contains(fmt.Sprint(out["error"]), "row 1 is not the same") {
+		t.Errorf("%d %v", code, out)
+	}
+	q.run("rollback")
 }

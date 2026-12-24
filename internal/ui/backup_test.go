@@ -2,10 +2,14 @@ package ui
 
 import (
 	"errors"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/config"
 )
@@ -41,8 +45,8 @@ func TestTUI1BackupAsksBeforeOverwriteAndKeepsPattern(t *testing.T) {
 func TestTUI1BackupLinesAreSanitised(t *testing.T) {
 	d := &backupRunDlg{}
 	d.add("bad \x1b]52;c;ZXZpbA==\x07name \x1b[31mred\x1b[0m")
-	if strings.ContainsRune(d.lines[0], 0x1b) || strings.Contains(d.lines[0], "ZXZpbA") {
-		t.Fatalf("line %q", d.lines[0])
+	if strings.ContainsRune(d.out.Lines()[0], 0x1b) || strings.Contains(d.out.Lines()[0], "ZXZpbA") {
+		t.Fatalf("line %q", d.out.Lines()[0])
 	}
 	e := &jobEntry{done: true, err: errors.New("x \x1b]0;title\x07y")}
 	if s := e.status(""); strings.ContainsRune(s, 0x1b) || strings.Contains(s, "title") {
@@ -60,7 +64,6 @@ func TestM3BackupShowsRedactedCommandAndStreams(t *testing.T) {
 	h.press("enter")
 	h.wantDialog("pg_dump")
 	h.wantNot("PGPASSWORD")
-	h.wait = time.Second // starting the tool takes longer than the harness's idle window
 	h.press("enter")
 	h.want("dumping")
 	h.want("done")
@@ -85,7 +88,8 @@ func TestM3RestoreGoesThroughSafeMode(t *testing.T) {
 	h.prefix("B")
 	setField(t, h, "file", dump)
 	h.press("enter")
-	h.want("Restore shop on shop?")
+	h.want("Restore into shop on shop?")
+	h.want("This is the open database.")
 	h.press("y")
 	h.want("send to the server?") // the safe-mode gate, with the command line as the statement
 	h.press("n")
@@ -137,12 +141,61 @@ func TestM7RestoreIntoANewDatabase(t *testing.T) {
 	setField(t, h, "file", dump)
 	setField(t, h, "newdb", "fresh")
 	h.press("enter")
+	h.want("Restore into the new database fresh on shop?") // not the open one, which stays as it is
+	h.wantNot("This is the open database.")
 	h.want("First creates database fresh")
 	h.press("y")
 	if len(h.fake.applied) != 1 || h.fake.applied[0][0].Text != "-- create_database fresh" {
 		t.Fatalf("applied %+v", h.fake.applied)
 	}
 	h.want("Restore in.sql") // then the restore runs against it
+}
+
+// #690: a dump that has its own USE goes there, not into the database the question names.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	fakeTool(t, "mysql")
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.Driver = "mysql"
+	dump := filepath.Join(t.TempDir(), "in.sql")
+	writeTo(t, dump, "CREATE DATABASE `elsewhere`;\nUSE `elsewhere`;\n", 0o644)
+	for _, into := range []string{"", "fresh"} {
+		h.prefix("B")
+		setField(t, h, "file", dump)
+		setField(t, h, "newdb", into)
+		h.press("enter")
+		h.want("in.sql chooses its own database")
+		if len(h.a.overlays) != 0 || len(h.fake.applied) != 0 {
+			t.Fatalf("into %q: it went on: %d dialogs, applied %+v", into, len(h.a.overlays), h.fake.applied)
+		}
+	}
+}
+
+// MongoDB makes a database with its first document, so no statement goes before the restore.
+func TestRestoreIntoANewMongoDatabase(t *testing.T) {
+	fakeTool(t, "mongorestore")
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.Driver = "mongodb"
+	dump := filepath.Join(t.TempDir(), "in.archive")
+	writeTo(t, dump, "x", 0o644)
+	restore := func(into string) {
+		h.prefix("B")
+		setField(t, h, "file", dump)
+		setField(t, h, "newdb", into)
+		h.press("enter")
+	}
+	restore("Other") // the fake server has other
+	h.want("the database other is already there")
+	h.press("esc")
+	restore("fresh")
+	h.want("Restore into the new database fresh on shop?")
+	h.want("--nsTo=fresh.$coll$")
+	h.press("y")
+	h.want("Restore in.archive")
+	if len(h.fake.applied) != 0 {
+		t.Fatalf("applied %+v", h.fake.applied)
+	}
 }
 
 func TestBackupThroughATunnelIsRefusedAtOnce(t *testing.T) {
@@ -152,4 +205,45 @@ func TestBackupThroughATunnelIsRefusedAtOnce(t *testing.T) {
 	h.run("backup")
 	h.want("SSH tunnel")
 	h.wantNot("File-name pattern")
+}
+
+// #896: how much the tool prints decides nothing, its exit code does; the offer to drop the new database comes only after a failure.
+func TestRestoreWithALotOfOutput(t *testing.T) {
+	for script, ok := range map[string]bool{"seq 1 20000": true, "seq 1 20000; exit 1": false} {
+		h := newHarness(t, nil)
+		h.connect()
+		w, why := h.a.ws(), ""
+		start := time.Now()
+		h.pump(w.runBackup(exec.Command("sh", "-c", script), "Restore", "x.sql", "", true, func(s string) tea.Cmd { why = s; return nil }))
+		if ok {
+			h.want("✓ done")
+		} else {
+			h.want("✗ exit status 1")
+		}
+		h.want("20000")
+		h.wantNot("WaitDelay")
+		if (why == "") != ok || time.Since(start) > 20*time.Second {
+			t.Errorf("%s: offered the drop with %q, after %v", script, why, time.Since(start))
+		}
+	}
+}
+
+func TestBackupOutputScrolls(t *testing.T) {
+	d := &backupRunDlg{title: "Restore x"}
+	for i := range 300 {
+		d.add(strings.Repeat("w", 150) + "-" + strconv.Itoa(i)) // two lines each on the screen
+	}
+	has := func(back int, want, not string) {
+		t.Helper()
+		d.back = back
+		if s := stripANSI(d.View(NewTheme(configTheme()), 100, 20)); !strings.Contains(s, want) || strings.Contains(s, not) {
+			t.Fatalf("back %d: no %q or a %q in\n%s", back, want, not, s)
+		}
+	}
+	has(0, "-299 ", "-290 ")
+	has(20, "-289 ", "-299 ")
+	has(1<<30, "-0 ", "-299 ")
+	if d.back != 600-12 {
+		t.Fatalf("back %d", d.back)
+	}
 }

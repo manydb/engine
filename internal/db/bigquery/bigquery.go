@@ -1,9 +1,11 @@
 package bigquery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,7 +32,7 @@ var engine = &sqlbase.Engine{
 	Label: "BigQuery",
 	Caps: db.Capabilities{
 		Schemas: true, Views: true, MatViews: true, ForeignKeys: true,
-		Editor: "sql", Dialect: "bigquery", DatabaseNoun: "project", Explain: "none",
+		Editor: "sql", Dialect: "bigquery", DatabaseNoun: "project", NoDatabases: true, Explain: "none",
 		Types: strings.Fields("INT64 FLOAT64 NUMERIC BIGNUMERIC BOOL STRING BYTES DATE DATETIME TIME TIMESTAMP JSON GEOGRAPHY ARRAY<STRING> STRUCT<a_INT64>"),
 	},
 	Dialect:     dialect,
@@ -44,7 +46,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Searchable: func(typ string) bool {
 		t := strings.ToUpper(typ)
-		return !strings.HasPrefix(t, "BYTES") && !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "GEOGRAPHY"
+		return !strings.HasPrefix(t, "BYTES") && !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "GEOGRAPHY" && t != "JSON"
 	},
 	DDLRules: sqlbase.DDLRules{
 		NoIndexes:        true,
@@ -386,15 +388,75 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		}
 		nc := c
 		nc.ObjRef = s.Full(c.ObjRef)
-		if nc.Key, err = conv(c.Key); err != nil {
+		key, err := keyed(c.Key, types)
+		if err != nil {
 			return nil, err
 		}
-		if nc.Set, err = conv(c.Set); err != nil {
+		if nc.Key, err = conv(key); err != nil {
+			return nil, err
+		}
+		set, err := nestedValues(c.Set, types) // a list or a record comes as its JSON text
+		if err != nil {
+			return nil, err
+		}
+		if nc.Set, err = conv(set); err != nil {
 			return nil, err
 		}
 		typedChanges[i] = nc
 	}
 	return db.PlanSQL(dialect, typedChanges)
+}
+
+// keyed writes the conditions on the columns that = does not compare: a row without a key is found by all of its values.
+// ARRAY, STRUCT and JSON are compared through their JSON text, which the server writes for both sides.
+func keyed(in []db.KeyVal, types map[string]string) ([]db.KeyVal, error) {
+	out := make([]db.KeyVal, len(in))
+	for i, kv := range in {
+		out[i] = kv
+		if db.IsNull(kv.Val) {
+			continue
+		}
+		col, t := q(kv.Col), strings.ToUpper(types[kv.Col])
+		s, _ := kv.Val.(string)
+		switch {
+		case strings.HasPrefix(t, "ARRAY") && strings.TrimSpace(s) == "[]": // how a list that is NULL is read too
+			out[i].Val = db.Match{Pre: "(" + col + " IS NULL OR ARRAY_LENGTH(" + col + ") = 0)"}
+		case strings.HasPrefix(t, "ARRAY"), strings.HasPrefix(t, "STRUCT"), t == "JSON":
+			lit, ok, err := db.BigQueryLiteral(types[kv.Col], kv.Val)
+			if err != nil || !ok {
+				return nil, fmt.Errorf("the row cannot be found by its column %s (%s), change it with a statement in the SQL editor: %w", kv.Col, t, cmp.Or(err, errors.New("its value has no literal")))
+			}
+			out[i].Val = db.Match{Pre: "TO_JSON_STRING(" + col + ") = TO_JSON_STRING(" + lit + ")"}
+		case t == "GEOGRAPHY":
+			out[i].Val = db.Match{Pre: "ST_ASTEXT(" + col + ") = ", Val: s}
+		case t == "FLOAT64":
+			f, isFloat := kv.Val.(float64)
+			if isFloat && math.IsNaN(f) || strings.EqualFold(strings.TrimSpace(s), "nan") {
+				out[i].Val = db.Match{Pre: "IS_NAN(" + col + ")"}
+			}
+		}
+	}
+	return out, nil
+}
+
+// nestedValues spells ARRAY, STRUCT and JSON values out in the statement: the parameter of a list or a
+// record would need its type described field by field, and the emulator stores a JSON parameter as a string.
+func nestedValues(in []db.KeyVal, types map[string]string) ([]db.KeyVal, error) {
+	out := make([]db.KeyVal, len(in))
+	for i, kv := range in {
+		out[i] = kv
+		if t := strings.ToUpper(types[kv.Col]); !strings.HasPrefix(t, "ARRAY") && !strings.HasPrefix(t, "STRUCT") && t != "JSON" {
+			continue
+		}
+		lit, ok, err := db.BigQueryLiteral(types[kv.Col], kv.Val)
+		if err != nil {
+			return nil, fmt.Errorf("column %s: %w", kv.Col, err)
+		}
+		if ok {
+			out[i].Val = db.Expr(lit)
+		}
+	}
+	return out, nil
 }
 
 // typedValue converts text typed into a cell to the column's type.
@@ -425,7 +487,14 @@ func typedValue(col, typ string, v any) (any, error) {
 			return false, nil
 		}
 		return bad()
-	case t == "NUMERIC" || t == "BIGNUMERIC" || t == "DATE" || t == "DATETIME" || t == "TIME" || t == "TIMESTAMP" || t == "JSON" || t == "GEOGRAPHY":
+	case t == "TIMESTAMP":
+		for _, l := range []string{time.DateTime, "2006-01-02T15:04:05", time.DateOnly} { // without a zone it is UTC, as it is shown; the server's default can be another
+			if at, err := time.Parse(l, strings.TrimSpace(s)); err == nil {
+				return at, nil
+			}
+		}
+		return typed{Type: t, Value: s}, nil
+	case t == "NUMERIC" || t == "BIGNUMERIC" || t == "DATE" || t == "DATETIME" || t == "TIME" || t == "JSON" || t == "GEOGRAPHY":
 		return typed{Type: t, Value: s}, nil
 	case strings.HasPrefix(t, "ARRAY") || strings.HasPrefix(t, "STRUCT"):
 		return nil, fmt.Errorf("column %s is %s: edit it with a statement in the SQL editor", col, typ)

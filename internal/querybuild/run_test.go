@@ -10,6 +10,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	_ "manydb/internal/db/mariadb"
 	_ "manydb/internal/db/mysql"
 	_ "manydb/internal/db/postgres"
 	_ "manydb/internal/db/sqlite"
@@ -23,7 +24,7 @@ func TestRunServers(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
 	}
-	for env, url := range map[string]string{"MANYDB_TEST_URL_POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "MANYDB_TEST_URL_MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb"} {
+	for env, url := range map[string]string{"MANYDB_TEST_URL_POSTGRES": "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "MANYDB_TEST_URL_MYSQL": "mysql://manydb:manydb@127.0.0.1:53306/manydb", "MANYDB_TEST_URL_MARIADB": "mariadb://manydb:manydb@127.0.0.1:53307/manydb"} {
 		t.Run(env, func(t *testing.T) {
 			if u := os.Getenv(env); u != "" {
 				url = u
@@ -54,6 +55,7 @@ func runOn(t *testing.T, c config.Connection) {
 		}
 	}
 	t.Cleanup(func() { drop(); s.Close() })
+	sameAsFilterBar(t, s) // after the line above: its tables go before the session does
 	drop()
 	for _, stmt := range []string{
 		"CREATE TABLE qb_orgs (region varchar(10) NOT NULL, nr int NOT NULL, title varchar(40), PRIMARY KEY (region, nr))",
@@ -160,6 +162,147 @@ func runOn(t *testing.T, c config.Connection) {
 		text, _, _ := SQL(dialect, q, nil)
 		if r, err := s.Exec(ctx, text, 10); err != nil || fmt.Sprint(r.Rows[0][0]) != "4" {
 			t.Errorf("full join: %v %v", r, err)
+		}
+	}
+}
+
+// sameAsFilterBar: a filter of the builder finds the rows that the filter bar finds, in the columns where text is not
+// simply compared (bytes, JSON, a computed column on SQLite).
+func sameAsFilterBar(t *testing.T, s db.Session) {
+	ctx, dialect := context.Background(), s.Caps().Dialect
+	const name = "qb_types"
+	s.Exec(ctx, "DROP VIEW IF EXISTS qb_types_v", 0)
+	s.Exec(ctx, "DROP TABLE IF EXISTS "+name, 0)
+	t.Cleanup(func() { s.Exec(ctx, "DROP VIEW IF EXISTS qb_types_v", 0); s.Exec(ctx, "DROP TABLE IF EXISTS "+name, 0) })
+	bytes := map[string]string{"postgres": "bytea", "mysql": "binary(3)", "sqlite": "blob"}[dialect]
+	lit := map[string]string{"postgres": `'\x0102ff'`}[dialect]
+	if lit == "" {
+		lit = "X'0102ff'"
+	}
+	for _, stmt := range []string{
+		"CREATE TABLE " + name + " (id int PRIMARY KEY, b " + bytes + ", j json)",
+		"INSERT INTO " + name + " VALUES (1, " + lit + `, '{"a": 1}'), (2, NULL, '5'), (3, NULL, '"abc"')`,
+		"CREATE VIEW qb_types_v AS SELECT id, id * 5 AS n FROM " + name,
+	} {
+		if _, err := s.Exec(ctx, stmt, 0); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	info := func(ref db.ObjRef) Info { cols, _ := s.Columns(ctx, ref); return Info{Columns: cols} }
+	if dialect == "postgres" { // no order for these types: both sort them by their text
+		const sorts = "qb_types_s"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+sorts, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+sorts, 0) })
+		for _, stmt := range []string{"CREATE TABLE " + sorts + " (id int PRIMARY KEY, j json, p point, x xml, a json[])", "INSERT INTO " + sorts + ` VALUES (1, '"b"', '(3,4)', '<b/>', '{2}'), (2, '"a"', '(5,6)', '<c/>', '{1}'), (3, '"c"', '(1,2)', '<a/>', '{3}')`} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, col := range []string{"j", "p", "x", "a"} {
+			q := Add(Query{}, db.ObjRef{Schema: s.CurrentSchema(), Name: sorts}, info)
+			q.Columns, q.Sort = []Column{{Table: sorts, Name: "id"}}, []Sort{{Table: sorts, Name: col, Desc: true}}
+			text, _, err := SQL(s.Caps().Lexer(), q, TypesOf(q, info))
+			if err != nil {
+				t.Fatal(err)
+			}
+			built, err := s.Exec(ctx, text, 100)
+			if err != nil {
+				t.Errorf("%s: %v", text, err)
+				continue
+			}
+			table, err := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Columns: []string{"id"}, Sort: []db.Sort{{Column: col, Desc: true}}, Limit: 100})
+			if err != nil || fmt.Sprint(built.Rows) != fmt.Sprint(table.Rows) || len(built.Rows) != 3 {
+				t.Errorf("%s: %v, the table view %v %v", text, built.Rows, table, err)
+			}
+		}
+	}
+	type filter struct{ table, col, op, val, want string }
+	var more []filter
+	if dialect == "mysql" { // text that is no number counts as 0 there
+		const flags = "qb_types_b"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+flags, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+flags, 0) })
+		for _, stmt := range []string{"CREATE TABLE " + flags + " (id int PRIMARY KEY, v boolean, b bit(1), n decimal(6,2))", "INSERT INTO " + flags + " VALUES (1, true, b'1', 1.5), (2, false, b'0', 0), (3, NULL, NULL, NULL)"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, col := range []string{"v", "b"} {
+			more = append(more, filter{flags, col, "=", "true", "[1]"}, filter{flags, col, "=", "false", "[2]"}, filter{flags, col, "=", "1", "[1]"}, filter{flags, col, "=", "0", "[2]"},
+				filter{flags, col, "<>", "true", "[2]"}, filter{flags, col, "<>", "false", "[1]"}, filter{flags, col, "<>", "0", "[1]"}, filter{flags, col, "IN", "true, false", "[1 2]"}, filter{flags, col, "NOT IN", "TRUE", "[2]"},
+				filter{flags, col, ">", "false", "[1]"}, filter{flags, col, "IS NULL", "", "[3]"}, filter{flags, col, "IS NOT NULL", "", "[1 2]"}, filter{flags, col, "=", "x", "refused"})
+		}
+		more = append(more, filter{flags, "n", "=", "x", "refused"}, filter{flags, "n", "=", "1.50", "[1]"}, filter{flags, "n", "BETWEEN", "0 AND 1", "[2]"})
+	}
+	if typ := map[string]string{"mysql": "float", "postgres": "real"}[dialect]; typ != "" { // a 32-bit number is not the 64-bit one it is shown as
+		const floats = "qb_types_n"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+floats, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+floats, 0) })
+		// 5 and 6 are the numbers next to 1.1, 7 needs all its digits
+		for _, stmt := range []string{"CREATE TABLE " + floats + " (id int PRIMARY KEY, f " + typ + ", g double precision)", "INSERT INTO " + floats + " VALUES (1, 1.1, 1.1), (2, 2.5, 2.5), (3, -19.99, -19.99), (4, NULL, NULL), (5, 1.1000001, 1.1000001), (6, 1.0999999, 1.0999999), (7, 16777216, 16777216), (8, 1.7e38, 1)"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, f := range [][3]string{{"=", "1.1", "[1]"}, {"=", " 1.10 ", "[1]"}, {"<>", "1.1", "[2 3 5 6 7 8]"}, {"IN", "1.1, -19.99", "[1 3]"}, {"NOT IN", "1.1, 2.5", "[3 5 6 7 8]"}, {"BETWEEN", "1.1 AND 2.5", "[1 2 5]"},
+			{"NOT BETWEEN", "1.1 AND 2.5", "[3 6 7 8]"}, {">", "1.1", "[2 5 7 8]"}, {">=", "1.1", "[1 2 5 7 8]"}, {"<", "1.1", "[3 6]"}, {"<=", "1.1", "[1 3 6]"}, {"=", "1.1000001", "[5]"}, {"=", "16777216", "[7]"}, {"=", "1.7e+38", "[8]"}, {"IS NULL", "", "[4]"}} {
+			more = append(more, filter{floats, "f", f[0], f[1], f[2]})
+		}
+		more = append(more, filter{floats, "g", "=", "1.1", "[1]"}, filter{floats, "g", "<>", "2.5", "[1 3 5 6 7 8]"})
+		if dialect == "mysql" { // not the nearest one; PostgreSQL reads the value as a real, which is
+			more = append(more, filter{floats, "f", "=", "1.09999999999", "[]"}, filter{floats, "f", "=", "16777217", "[]"})
+		}
+	}
+	if dialect == "sqlite" { // no boolean: true is stored as 1, and stays text next to the column
+		for _, stmt := range []string{"CREATE TABLE qb_types_f (id int PRIMARY KEY, v BOOLEAN)", "INSERT INTO qb_types_f VALUES (1, true), (2, false), (3, NULL), (4, 'true'), (5, 'false')"} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, f := range [][3]string{{"=", "true", "[1 4]"}, {"=", "FALSE", "[2]"}, {"=", "false", "[2 5]"}, {"=", "1", "[1]"}, {"=", "0", "[2]"}, {"<>", "true", "[2 5]"}, {"<>", "false", "[1 4]"}, {"<>", "1", "[2 4 5]"},
+			{"IN", "true, false", "[1 2 4 5]"}, {"IN", "true, 0", "[1 2 4]"}, {"NOT IN", "true", "[2 5]"}, {">", "false", "[1 4]"}, {"<", "true", "[2 5]"}, {"BETWEEN", "false AND true", "[1 2 4 5]"}, {"BETWEEN", "true AND true", "[1 4]"},
+			{"IS NULL", "", "[3]"}, {"IS NOT NULL", "", "[1 2 4 5]"}, {"=", "x", "[]"}, {"<>", "x", "[1 2 4 5]"}} {
+			more = append(more, filter{"qb_types_f", "v", f[0], f[1], f[2]})
+		}
+	}
+	for _, c := range append(more, []filter{
+		{name, "b", "=", `\x0102ff`, "[1]"}, {name, "b", "IN", `\x0102ff, x`, "[1]"},
+		{name, "j", "=", `{"a": 1}`, "[1]"}, {name, "j", "<>", `{"a": 1}`, "[2 3]"}, {name, "j", "IN", `'{"a": 1}', 5`, "[1 2]"}, {name, "j", "=", `"abc"`, "[3]"},
+		{"qb_types_v", "n", ">", "5", "[2 3]"}, {"qb_types_v", "n", "=", "15", "[3]"}, {"qb_types_v", "n", "BETWEEN", "9 AND 11", "[2]"},
+	}...) {
+		q := Add(Query{}, db.ObjRef{Schema: s.CurrentSchema(), Name: c.table}, info)
+		q.Columns, q.Sort = []Column{{Table: c.table, Name: "id"}}, []Sort{{Table: c.table, Name: "id"}}
+		q.Groups = []Group{{Filters: []Filter{{Table: c.table, Name: c.col, Op: c.op, Value: c.val}}}}
+		text, _, err := SQL(s.Caps().Lexer(), q, TypesOf(q, info))
+		if c.want == "refused" {
+			_, rerr := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Limit: 100, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}})
+			if err == nil || rerr == nil || !strings.Contains(err.Error(), "is not a number") || !strings.Contains(rerr.Error(), "is not a number") {
+				t.Errorf("%s %s %s: builder %v, filter bar %v", c.col, c.op, c.val, err, rerr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		built, err := s.Exec(ctx, text, 100)
+		if err != nil {
+			t.Errorf("%s: %v", text, err)
+			continue
+		}
+		bar, err := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Columns: []string{"id"}, Sort: []db.Sort{{Column: "id"}}, Limit: 100, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}})
+		if err != nil {
+			t.Errorf("filter bar, %s %s %s: %v", c.col, c.op, c.val, err)
+			continue
+		}
+		ids := func(r *db.Result) string {
+			out := []any{}
+			for _, row := range r.Rows {
+				out = append(out, row[0])
+			}
+			return fmt.Sprint(out)
+		}
+		if ids(built) != c.want || ids(bar) != c.want {
+			t.Errorf("%s %s %s: builder %s, filter bar %s, want %s\n%s", c.col, c.op, c.val, ids(built), ids(bar), c.want, text)
 		}
 	}
 }

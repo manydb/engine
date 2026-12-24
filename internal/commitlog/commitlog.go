@@ -4,7 +4,6 @@ package commitlog
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -219,7 +218,7 @@ func (r *Record) read(ctx context.Context, sess db.Session, missing string, keyO
 				keys, want = append(keys, k), append(want, row)
 			}
 		}
-		got, err := fetch(ctx, sess, ref, keys)
+		got, err := fetch(ctx, sess, ref, cols, keys)
 		for i, row := range want {
 			switch {
 			case got[i] != nil:
@@ -287,7 +286,7 @@ func unread(ctx context.Context) string {
 
 // fetch reads the row of every key (all of one table, all with the same columns). out[i] is nil when keys[i] was not
 // found; on an error the rows read so far are kept.
-func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyVal) (out []map[string]any, err error) {
+func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, cols []db.Column, keys [][]db.KeyVal) (out []map[string]any, err error) {
 	out = make([]map[string]any, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -308,10 +307,10 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyV
 		fs := db.FilterSet{Or: step > 1}
 		for _, k := range part {
 			for _, kv := range k {
-				fs.Filters = append(fs.Filters, equals(dialect, kv))
+				fs.Filters = append(fs.Filters, db.EqualFilter(dialect, kv))
 			}
 		}
-		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: names, AsStored: true})
+		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Columns: db.WholeColumns(cols), Limit: len(part) + 1, Key: names, AsStored: true})
 		if err != nil {
 			return out, err
 		}
@@ -322,11 +321,11 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyV
 					m[c.Name] = cells[i]
 				}
 			}
-			k := make([]db.KeyVal, len(names))
+			k, old := make([]db.KeyVal, len(names)), make([]db.KeyVal, len(names))
 			for i, n := range names {
-				k[i] = db.KeyVal{Col: n, Val: m[n]}
+				k[i], old[i] = db.KeyVal{Col: n, Val: m[n]}, db.KeyVal{Col: n, Val: moment(m[n])}
 			}
-			for _, i := range at[ident(k)] {
+			for _, i := range slices.Concat(at[ident(k)], at[ident(old)]) { // old: a day that an older version logged as a time
 				out[i] = m
 			}
 		}
@@ -342,32 +341,6 @@ func ident(key []db.KeyVal) string {
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, ",")
-}
-
-// equals is the filter column = value. A filter's value is text, which every server converts to the column's type;
-// numbers and binary keys are written into the condition instead, as the text of a binary value is not the value.
-func equals(dialect string, kv db.KeyVal) db.Filter {
-	d, _ := db.DialectFor(dialect)
-	lit := ""
-	switch v := kv.Val.(type) {
-	case int64, uint64:
-		lit = db.FormatValue(v)
-	case []byte:
-		switch h := hex.EncodeToString(v); dialect {
-		case "mysql", "sqlite":
-			lit = "X'" + h + "'"
-		case "mssql":
-			lit = "0x" + h
-		case "oracle":
-			lit = "HEXTORAW('" + h + "')"
-		case "duckdb":
-			lit = "from_hex('" + h + "')"
-		}
-	}
-	if lit != "" {
-		return db.Filter{Column: db.RawColumn, Value: d.Quote(kv.Col) + " = " + lit, Enabled: true}
-	}
-	return db.Filter{Column: kv.Col, Op: "=", Value: db.FormatValue(kv.Val), Enabled: true}
 }
 
 // String is the record as the history stores it. Rows past the size limit are dropped from the end and counted in

@@ -28,11 +28,14 @@ func (w *Workspace) importAction() tea.Cmd {
 
 // importWizard is the import dialog aimed at ref (hasRef: it is a real target, not just a default).
 func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
-	if w.caps.NoEdit {
-		return w.cannot("import rows")
+	if no, ok := w.refused("import"); ok {
+		return no
 	}
 	if w.conn.ReadOnly {
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
+	}
+	if no, ok := w.systemTable(ref); ok && hasRef {
+		return no
 	}
 	csv := func(v map[string]string) bool { return v["source"] == "csv" }
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }
@@ -46,7 +49,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		{Key: "nullas", Label: "NULL as", Kind: fText, Hint: "cell text that becomes NULL (empty: the [csv] null_as setting)", Show: notSQL},
 		{Key: "emptynull", Label: "Empty is NULL", Kind: fBool, Value: "false", Show: notSQL},
 		{Key: "keepquote", Label: "Keep formula apostrophe", Kind: fBool, Value: "false", Show: notSQL},
-		{Key: "create", Label: "Create the table", Kind: fBool, Show: func(v map[string]string) bool { return notSQL(v) && !docs }}, // MongoDB creates a collection by itself, DynamoDB needs a key first
+		{Key: "create", Label: "Create the table", Kind: fBool, Show: func(v map[string]string) bool { return notSQL(v) && !docs }}, // MongoDB creates a collection by itself, DynamoDB needs a key first, Elasticsearch a mapping
 		{Key: "table", Label: "Table", Kind: fText, Value: ref.Name, Show: notSQL},
 	}, nil)
 	for _, fl := range f.fields { // the last answers come back (a failed or finished import must not cost the typing)
@@ -59,7 +62,7 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	}
 	opts := func(v map[string]string) importer.Options {
 		o := importer.Options{Source: importer.Source(v["source"]), CSV: w.a.d.Cfg.CSV, Header: v["header"] == "true", CreateTable: v["create"] == "true" && !docs, Encoding: v["encoding"], Driver: w.conn.Driver,
-			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true", Documents: docs}
+			NullAs: v["nullas"], EmptyIsNull: v["emptynull"] == "true", KeepFormulaQuote: v["keepquote"] == "true", Documents: importer.KeepsFields(w.caps.Dialect, importer.Source(v["source"]))}
 		if d := v["delim"]; d != "" {
 			o.CSV.Delimiter = d
 		}
@@ -105,8 +108,23 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		}
 		return nil
 	}
+	asked := map[string]bool{} // files whose delimiter was put in the field once: what is there afterwards is the user's
+	f.onFail = func(err error) {
+		var other otherDelimiter
+		if !errors.As(err, &other) {
+			return
+		}
+		asked[other.path] = true
+		for _, fl := range f.fields {
+			if fl.Key == "delim" {
+				fl.Value, fl.edit = other.Likely, newLine(other.Likely)
+			}
+		}
+	}
 	f.verify = func(v map[string]string) (func() error, func()) {
 		path, o := homePath(strings.TrimSpace(v["path"])), opts(v)
+		o.Delimiters = &importer.Delimiters{}
+		told := asked[path]
 		var gotCols []string
 		var gotRows [][]string
 		return func() error {
@@ -124,6 +142,11 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), importPreview)
 			defer cancel()
 			gotCols, gotRows, err = importer.PreviewContext(ctx, file, o, 100) // a file the importer cannot read keeps the form open
+			if note := o.Delimiters.Note(); note != "" && !told {
+				return otherDelimiter{*o.Delimiters, path}
+			} else if note != "" && err != nil {
+				return fmt.Errorf("%w. %s", err, note)
+			}
 			if err == nil && len(gotRows) == 0 && v["create"] != "true" {
 				err = fmt.Errorf("the file has column names but no rows")
 			}
@@ -153,6 +176,16 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	return nil
 }
 
+// otherDelimiter keeps the import form open: the file seems to have another delimiter than the field.
+type otherDelimiter struct {
+	importer.Delimiters
+	path string
+}
+
+func (e otherDelimiter) Error() string {
+	return e.Note() + " The field Delimiter has it now: Enter goes on, or change it back."
+}
+
 func columnNames(cols []db.Column) []string {
 	out := make([]string, len(cols))
 	for i, c := range cols {
@@ -173,7 +206,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		fields = append(fields, formField{Kind: fLabel, Value: fit(strings.Join(r, " | "), 60)})
 	}
 	fields = append(fields, formField{Kind: fHeading, Value: "Column mapping: file column → " + o.Table.Name})
-	var alone []string // file columns without a table column of that name
+	alone := map[string]string{} // file columns without a table column of that name, by the key of their choice
 	for i, c := range fileCols {
 		def, options := skip, append([]string{skip}, tableCols...)
 		for _, tc := range tableCols {
@@ -187,13 +220,23 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 			}
 		}
 		if def == skip {
-			alone = append(alone, c)
+			alone[fmt.Sprint(i)] = c
 		}
 		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: options, Value: def})
 	}
-	if len(alone) > 0 {
-		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(alone, ", "), 76)})
+	skipped := func(v map[string]string) string { // those that were not mapped by hand
+		var left []string
+		for i := range fileCols {
+			if c, ok := alone[fmt.Sprint(i)]; ok && v[fmt.Sprint(i)] == skip {
+				left = append(left, c)
+			}
+		}
+		if len(left) == 0 {
+			return ""
+		}
+		return "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(left, ", "), 76)
 	}
+	fields = append(fields, formField{Kind: fLabel, Show: func(v map[string]string) bool { return skipped(v) != "" }})
 	f := newForm("Import "+filepath.Base(path), fields, func(v map[string]string) tea.Cmd {
 		o.Mapping = map[string]string{}
 		for i, c := range fileCols {
@@ -209,6 +252,9 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		return w.startImport(path, o)
 	})
 	f.submit = "Enter: import"
+	warning := f.fields[len(f.fields)-1]
+	warning.Value = skipped(f.values())
+	f.onChange = func(_ string, v map[string]string) { warning.Value = skipped(v) }
 	f.validate = func(v map[string]string) error { // two file columns into one table column would fail mid-import
 		from := map[string]string{}
 		fold := strings.ToLower
@@ -237,34 +283,64 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	// importing writes to the table, so it goes through safe mode like any other write
 	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
-	return w.gate(gate, func() tea.Cmd {
+	run := func(drop func()) tea.Cmd {
 		var rows int64
+		note := ""
+		o.Note = func(n string) { note = "; " + n }
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			f, err := os.Open(path)
 			if err != nil {
 				return err
 			}
 			defer f.Close()
-			return importer.Run(ctx, sess, f, o, func(p importer.Progress) {
+			err = importer.Run(ctx, sess, f, o, func(p importer.Progress) {
 				rows = p.Rows
 				unit := map[bool]string{false: "rows", true: "statements"}[o.Source == "sql"]
 				report(func() tea.Cmd { return w.a.say("importing… %d %s in %d batches", p.Rows, unit, p.Batches) })
 			})
+			if err != nil { // a part of the rows may be there
+				match := oneTable(o.Table)
+				if o.Source == "sql" {
+					match = anyTable
+				}
+				report(func() tea.Cmd { return w.rowsChanged(nil, match) })
+			}
+			return err
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
+			later := ""
+			// the rows are there: what the user agreed to lose goes, what was edited meanwhile stays
+			drop()
 			if o.CreateTable || o.Documents || o.Source == "sql" { // on a document engine a new collection, or new fields
 				w.forget(nil)
 				cmds = append(cmds, w.sb.load())
 			}
 			for _, t := range w.tabs {
-				if tt, ok := t.(*tableTab); ok && tt.ref == o.Table {
+				tt, ok := t.(*tableTab)
+				switch {
+				case !ok || tt.ref != o.Table:
+				case tt.grid.Editing() || w.sends(tt): // a load would close the cell editor, or mix up the edits that are being sent
+					later = "; reload " + o.Table.Name + " to see them"
+				default:
+					tt.carry = true // what was edited while the import ran
 					cmds = append(cmds, tt.load())
 				}
 			}
 			if o.Source == "sql" { // the file names its own tables
-				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path), tea.Batch(cmds...)
+				cmds = append(cmds, w.rowsChanged(nil, func(ref db.ObjRef) bool { return ref != o.Table }))
+				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path) + later, tea.Batch(cmds...)
 			}
-			return fmt.Sprintf("processed %d rows into %s", rows, o.Table.Name), tea.Batch(cmds...)
+			return fmt.Sprintf("processed %d rows into %s%s%s", rows, o.Table.Name, note, later), tea.Batch(cmds...)
 		})
+	}
+	if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask anything
+		return run(func() {})
+	}
+	tabs := w.tablesOf(o.Table)
+	if w.conn.ReadOnly && db.WritesRefused(w.caps.Lexer(), gate) { // refused by gate
+		tabs = nil
+	}
+	return w.askLosing(tabs, func(drop func()) tea.Cmd {
+		return w.gate(gate, func() tea.Cmd { return run(drop) })
 	})
 }

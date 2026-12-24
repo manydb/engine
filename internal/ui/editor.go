@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"manydb/internal/config"
 	"manydb/internal/db"
 )
 
@@ -34,7 +35,7 @@ type EditorOpts struct {
 	Highlight    bool   // tint the statement under the cursor
 	Autocomplete bool
 	Wrap         bool // soft-wrap long lines instead of scrolling sideways (wrap_lines toggles it)
-	AddSpace     bool // accepting a completion appends a space
+	AddSpace     bool // accepting a table or view appends a space
 }
 
 type editSnap struct {
@@ -69,6 +70,9 @@ type Editor struct {
 	curY    int // visual row of the cursor in the last View, -1 when off screen (anchors the completion popup)
 	curFrom int // first rune shown on that row
 
+	goal     goal
+	goalUsed bool // the key being handled moved to the goal, or set it
+
 	// folds is keyed by stmtKey (a hash of the trimmed statement text), not by index, so an edit above a
 	// fold keeps it. OnFolds still reports []int statement indexes (the state.json format), mapped back
 	// from the hashes with the current statement list.
@@ -100,7 +104,7 @@ type Editor struct {
 }
 
 func NewEditor(dialect string, opts EditorOpts) *Editor {
-	if opts.TabWidth == 0 {
+	if opts.TabWidth < 1 || opts.TabWidth > config.MaxIndentWidth { // a negative count ends the program at the next Tab
 		opts.TabWidth = 4
 	}
 	return &Editor{lines: []string{""}, Dialect: dialect, Opts: opts}
@@ -165,9 +169,9 @@ func (e *Editor) SetText(s string) {
 	e.lines = strings.Split(s, "\n")
 	e.touch()
 	e.folds, e.lastFold = nil, nil
-	e.cur, e.anchor, e.top, e.left = pos{}, nil, 0, 0
+	e.cur, e.top, e.left = pos{}, 0, 0
 	e.undo, e.redo, e.lastKind = nil, nil, ""
-	e.blk = nil
+	e.dropSel()
 	e.ac.open = false
 }
 
@@ -187,7 +191,9 @@ func (e *Editor) fixAnchor() {
 		e.anchor = nil
 		return
 	}
-	e.anchor.col = clamp(e.anchor.col, 0, runeLen(e.lines[e.anchor.row]))
+	if e.anchor.col = clamp(e.anchor.col, 0, runeLen(e.lines[e.anchor.row])); *e.anchor == e.cur && e.vim.vmode == 0 {
+		e.anchor = nil
+	}
 }
 
 // Offset is the byte offset of the cursor in Text(), measured on the stored bytes so it matches
@@ -217,8 +223,19 @@ func (e *Editor) SelectBytes(a, b int) {
 		last := len(e.lines) - 1
 		return pos{row: last, col: runeLen(e.lines[last])}
 	}
-	from := at(a)
-	e.anchor, e.cur = &from, at(b)
+	e.selectRange(at(a), at(b))
+}
+
+// dropSel ends every kind of selection. A start that is left behind where nothing is selected yet would select whatever
+// is typed or pasted next, and the run key would run it: every edit that keeps no selection on purpose ends here.
+func (e *Editor) dropSel() { e.anchor, e.blk, e.vim.vmode = nil, nil, 0 }
+
+// selectRange selects from a to b, with the cursor at b, in place of any other selection.
+func (e *Editor) selectRange(a, b pos) {
+	e.dropSel()
+	if e.cur = b; a != b {
+		e.anchor = &a
+	}
 }
 
 // Selection returns the selected text ("" when none).
@@ -279,6 +296,17 @@ func (e *Editor) push(kind string) {
 	if kind == "type" && e.lastKind == "type" {
 		return
 	}
+	if e.vim.on && e.vim.insert { // everything typed in one insert is one undo step
+		switch kind {
+		case "type", "enter", "tab", "delete", "complete":
+			if e.vim.joined {
+				return
+			}
+			e.vim.joined = true
+		default:
+			e.vim.joined = false
+		}
+	}
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	depth := 200
 	if len(e.lines) > 20000 { // a pasted dump: each snapshot is a line-slice copy, keep few
@@ -300,15 +328,17 @@ func (e *Editor) deleteSelection() bool {
 	}
 	ra, rb := e.runes(a.row), e.runes(b.row)
 	e.lines = append(append(e.lines[:a.row:a.row], string(ra[:a.col])+string(rb[b.col:])), e.lines[b.row+1:]...)
-	e.cur, e.anchor = a, nil
+	e.cur = a
+	e.dropSel()
 	e.touch()
 	return true
 }
 
-// Insert types s at the cursor, replacing any selection.
+// Insert types s at the cursor, replacing any selection. Nothing is selected afterwards.
 func (e *Editor) Insert(s string) {
 	s = strings.ToValidUTF8(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\uFFFD")
 	e.deleteSelection()
+	e.dropSel()
 	r := e.runes(e.cur.row)
 	head, tail := string(r[:e.cur.col]), string(r[e.cur.col:])
 	parts := strings.Split(s, "\n")
@@ -442,11 +472,11 @@ func (e *Editor) move(row, col int, extend bool) {
 		}
 	}
 	next.col = snap(e.runes(next.row), col)
-	if extend && next == e.cur && e.anchor != nil && *e.anchor == e.cur {
-		e.anchor = nil // a shift-move that goes nowhere must not leave an empty, stale selection
-	}
 	if extend || e.anchor != nil {
 		e.lastKind = "" // a selection is an undo boundary; a plain cursor move is not
+	}
+	if extend && *e.anchor == next {
+		e.anchor = nil // a shift-move that goes nowhere, or back to its start, must not leave an empty, stale selection
 	}
 	e.cur = next
 	e.scroll()
@@ -459,22 +489,21 @@ func (e *Editor) scroll() {
 	if e.Opts.Wrap {
 		// shortcut: scrolls whole logical lines, so a single line taller than the pane keeps its tail off screen; unwrap (wrap_lines) to reach it.
 		e.left = 0
-		hid, _ := e.foldInfo()
+		hid, folded := e.foldInfo()
 		if e.cur.row < e.top {
 			e.top = e.cur.row
 		}
-		for e.top < e.cur.row {
-			n := e.rowInWrap()
-			for r := e.top; r < e.cur.row; r++ {
-				if !hid[r] {
-					n += e.chunks(r)
+		// Up from the cursor's line to the first line that still leaves the cursor on screen: a jump measures the lines
+		// of one screen, not every line it passes.
+		top := e.cur.row
+		for n := e.rowInWrap(folded); top > e.top && n < e.H; top-- {
+			if !hid[top-1] {
+				if n += len(e.wrapped(top-1, folded)); n >= e.H {
+					break
 				}
 			}
-			if n < e.H {
-				break
-			}
-			e.top++
 		}
+		e.top = top
 		return
 	}
 	if hid, _ := e.foldInfo(); hid != nil {
@@ -502,11 +531,6 @@ func (e *Editor) scroll() {
 }
 
 // gutterW is the line-number column plus " │ " before the text.
-// chunks is how many screen rows line r takes when wrapped.
-func (e *Editor) chunks(r int) int {
-	return len(rows(e.text(r), e.textW()))
-}
-
 func (e *Editor) gutterW() int { return max(3, len(fmt.Sprint(len(e.lines)))) + 3 }
 func (e *Editor) textW() int   { return max(1, e.W-e.gutterW()) }
 
@@ -572,6 +596,10 @@ func (e *Editor) refreshComplete() {
 	e.ac.chosen = e.Opts.CompleteKey == "enter" || e.Opts.CompleteKey == "tab" // one key that does nothing else: the first entry is it
 }
 
+// spaceKinds are the entries [editor] add_space puts a space after, TABLE_KINDS in the web's Completion.ts. After a column
+// or a function it would be in the way of the comma or bracket that follows.
+var spaceKinds = []string{"table", "view", "matview"}
+
 func (e *Editor) acceptComplete() {
 	c := e.ac.items[e.ac.sel]
 	p, st := e.prefixAtCursor()
@@ -582,14 +610,14 @@ func (e *Editor) acceptComplete() {
 	if c.Insert != "" {
 		text = strings.TrimRight(c.Insert, "\n")
 	}
-	if c.Kind == "keyword" {
+	if c.Kind == "keyword" && e.Dialect != "mongo" { // ISODate and findOne are not SQL: their case matters
 		if e.Opts.Uppercase {
 			text = strings.ToUpper(text)
 		} else {
 			text = strings.ToLower(text)
 		}
 	}
-	if e.Opts.AddSpace && c.Kind != "saved" && c.Kind != "snippet" {
+	if e.Opts.AddSpace && slices.Contains(spaceKinds, c.Kind) {
 		text += " "
 	}
 	e.push("complete")
@@ -666,7 +694,8 @@ func (e *Editor) Undo() {
 	s := e.undo[len(e.undo)-1]
 	e.undo = e.undo[:len(e.undo)-1]
 	e.redo = append(e.redo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
-	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil // Vim's visual mode goes on (vimSel keeps it inside the text)
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
@@ -680,6 +709,7 @@ func (e *Editor) Redo() {
 	e.redo = e.redo[:len(e.redo)-1]
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
 	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
+	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
 	e.scroll()
@@ -702,6 +732,15 @@ func (e *Editor) Handle(msg tea.Msg) bool {
 }
 
 func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
+	e.goalUsed = false
+	ok := e.doKey(m)
+	if !e.goalUsed && e.vim.count == 0 { // any other key forgets the goal, but not the 3 of 3j
+		e.goal.on = false
+	}
+	return ok
+}
+
+func (e *Editor) doKey(m tea.KeyPressMsg) bool {
 	e.marks = ""
 	if e.vim.on && e.vimKey(m) {
 		return true
@@ -794,9 +833,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 		}
 	case "home", "ctrl+a":
 		if ks == "ctrl+a" && !extend { // ctrl+a = select all, like cmd+a
-			e.anchor = &pos{0, 0}
-			e.cur = pos{len(e.lines) - 1, runeLen(e.lines[len(e.lines)-1])}
-			e.scroll()
+			e.SelectAll()
 			return true
 		}
 		ind := runeLen(e.indentOf(row))
@@ -883,6 +920,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 			e.lines = append(e.lines[:row], e.lines[row+1:]...)
 			e.cur = pos{row - 1, prev}
 		}
+		e.dropSel()
 		e.markChanged()
 		e.scroll()
 		e.refreshComplete()
@@ -897,11 +935,12 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 			e.lines[row] += e.lines[row+1]
 			e.lines = append(e.lines[:row+1], e.lines[row+2:]...)
 		}
+		e.dropSel()
 		e.markChanged()
 	case "ctrl+k": // kill to end of line
 		e.push("delete")
 		e.lines[row] = string(e.runes(row)[:col])
-		e.anchor = nil
+		e.dropSel()
 		e.markChanged()
 	case "ctrl+z":
 		e.Undo()
@@ -917,7 +956,7 @@ func (e *Editor) handleKey(m tea.KeyPressMsg) bool {
 		c = wordStart(r, c)
 		e.lines[row] = string(r[:c]) + string(r[col:])
 		e.cur.col = c
-		e.anchor = nil
+		e.dropSel()
 		e.markChanged()
 	default:
 		return false
@@ -957,7 +996,8 @@ func (e *Editor) typeRune(c rune) {
 	closer, isOpener := closers[c]
 	isCloser := c == ')' || c == ']' || c == '}' || c == '\'' || c == '"' || c == '`'
 	switch {
-	case isCloser && next == c:
+	case isCloser && next == c && !e.HasSelection():
+		e.dropSel()
 		e.cur.col++
 	case isOpener && (c == '(' || c == '[' || c == '{'):
 		e.Insert(string(c) + string(closer))
@@ -1015,11 +1055,11 @@ func (e *Editor) styleFor(th Theme, key int) lipgloss.Style {
 	}
 	switch {
 	case key&keySel != 0:
-		st = st.Inherit(th.SelRow)
+		st = th.on(th.SelRow, st)
 	case key&keyCurLine != 0:
-		st = st.Inherit(th.CurRow)
+		st = th.on(th.CurRow, st)
 	case key&keyStmt != 0:
-		st = st.Inherit(th.AltRow)
+		st = th.on(th.AltRow, st)
 	}
 	return st.Inherit(th.EditorBG) // editor_bg fills in where no highlight set a background
 }
@@ -1087,9 +1127,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 		}
 		kinds = c.kinds
 		r := e.runes(ri)
-		if n := foldN[ri]; n > 0 {
-			r = append(r, []rune(fmt.Sprintf(" … (%d lines)", n))...)
-		}
+		r = append(r, foldNote(foldN[ri])...)
 		dr := drawn(append([]rune(nil), r...))
 		for i := range r {
 			if g := e.shown(r[i]); g != r[i] { // a tab, or a blank with the invisibles on
@@ -1100,10 +1138,7 @@ func (e *Editor) View(th Theme, focused bool) string {
 		from := snap(dr, e.left)
 		segs := [][2]int{{from, max(from, fitEnd(dr, from, tw))}}
 		if e.Opts.Wrap {
-			segs = rows(dr, tw)
-			if last := segs[len(segs)-1]; ri == e.cur.row && len(r) > 0 && e.cur.col == len(r) && cellsOf(dr[last[0]:]) >= tw {
-				segs = append(segs, [2]int{len(r), len(r)}) // the cursor sits just past a full row: it needs a row of its own
-			}
+			segs = e.wrapped(ri, foldN)
 		}
 		for si, seg := range segs {
 			if len(out) >= e.H {
@@ -1199,29 +1234,35 @@ func (e *Editor) View(th Theme, focused bool) string {
 }
 
 func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
-	n := min(len(e.ac.items), 8)
+	left, cy := e.left, e.cur.row-e.top
+	if e.curY >= 0 {
+		left, cy = e.curFrom, e.curY
+	}
+	// below the cursor's line, else above it, else shortened to the larger of the two: never over the line itself
+	n, y := min(len(e.ac.items), 8), cy+1
+	if above, below := cy, len(out)-cy-1; n > below {
+		n = min(n, max(above, below))
+		if above > below {
+			y = cy - n
+		}
+	}
+	if n < 1 {
+		return
+	}
 	start := clamp(e.ac.sel-n+1, 0, len(e.ac.items)-n)
 	if e.ac.sel < start {
 		start = e.ac.sel
 	}
 	tw, kw := 0, 0
 	for _, c := range e.ac.items[start : start+n] {
-		tw, kw = max(tw, width(c.Text)), max(kw, width(c.Kind))
+		tw, kw = max(tw, width(oneLine(c.Text))), max(kw, width(c.Kind))
 	}
 	tw = min(tw, 40)
 	w := min(2+tw+2+kw+1, e.W-gw) // "› text  kind "
 	tw = max(1, w-5-kw)
 	_, st := e.prefixAtCursor()
-	left, cy := e.left, e.cur.row-e.top
-	if e.curY >= 0 {
-		left, cy = e.curFrom, e.curY
-	}
 	x := clamp(gw+cellsOf(e.text(e.cur.row)[min(left, st):st])-2, gw, max(gw, e.W-w)) // the text column lines up with the word being completed
-	y := cy + 1
-	if y+n > e.H {
-		y = max(0, cy-n)
-	}
-	for i := 0; i < n && y+i < len(out); i++ {
+	for i := range n {
 		c := e.ac.items[start+i]
 		bg, txt, mark := th.Popup, th.Popup, "  "
 		switch {
@@ -1230,7 +1271,7 @@ func (e *Editor) overlayComplete(th Theme, out []string, gw int) {
 		case start+i == e.ac.sel: // Tab takes it, Enter does not
 			mark = "⇥ "
 		}
-		cell := th.Accent.Inherit(bg).Bold(true).Render(mark) + txt.Render(fit(c.Text, tw)+"  ") + th.Dim.Inherit(bg).Render(padLeft(c.Kind, kw)+" ")
+		cell := th.on(bg, th.Accent).Bold(true).Render(mark) + txt.Render(fit(oneLine(c.Text), tw)+"  ") + th.on(bg, th.Dim).Render(padLeft(c.Kind, kw)+" ")
 		line := out[y+i]
 		out[y+i] = splice(line, fit(cell, w), x, w)
 	}
@@ -1266,7 +1307,7 @@ func RankCandidates(prefix string, all []Candidate, limit int) []Candidate {
 func (e *Editor) Replace(s string) {
 	e.push("replace")
 	if !e.deleteSelection() {
-		e.lines, e.cur, e.anchor = []string{""}, pos{}, nil
+		e.lines, e.cur = []string{""}, pos{}
 	}
 	e.Insert(s)
 	e.markChanged()
@@ -1299,7 +1340,7 @@ func (e *Editor) Find(q string) bool {
 		}
 		for c := from; c+len(qr) <= len(rs); c++ {
 			if matchAt(rs, c, qr) {
-				e.anchor, e.cur = &pos{row, c}, pos{row, c + len(qr)}
+				e.selectRange(pos{row, c}, pos{row, c + len(qr)})
 				e.scroll()
 				return true
 			}
@@ -1330,7 +1371,8 @@ func (e *Editor) ReplaceAll(q, r string) int {
 	}
 	if n > 0 {
 		e.push("replace")
-		e.lines, e.anchor = out, nil
+		e.lines = out
+		e.dropSel()
 		e.fixAnchor()
 		e.markChanged()
 	}

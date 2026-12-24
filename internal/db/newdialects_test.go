@@ -50,6 +50,35 @@ func TestSplitRoutineBodies(t *testing.T) {
 	}
 }
 
+// A PRAGMA is a read only by name and form, and the INTO of UNPIVOT names a column (#695).
+func TestReadOnlyPragmaAndUnpivot(t *testing.T) {
+	for dialect, stmts := range map[string][2][]string{
+		"sqlite": {
+			{"PRAGMA table_info(t)", "pragma main.table_xinfo('t');", `PRAGMA "main".index_list([my table])`, "PRAGMA table_list", "PRAGMA table_list(t)", "PRAGMA integrity_check(10)", "PRAGMA integrity_check",
+				"PRAGMA foreign_key_check", "PRAGMA foreign_keys", "PRAGMA user_version -- = 4", "PRAGMA main.journal_mode"},
+			{"PRAGMA", "PRAGMA user_version = 4", "PRAGMA user_version(4)", "PRAGMA foreign_keys(0)", "PRAGMA foreign_keys = 0", "PRAGMA main.journal_mode(wal)", "PRAGMA journal_mode = WAL", "PRAGMA table_info = t",
+				"PRAGMA wal_checkpoint", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA optimize", "PRAGMA incremental_vacuum", "PRAGMA incremental_vacuum(5)", "PRAGMA shrink_memory", "PRAGMA case_sensitive_like(1)", "PRAGMA unheard_of", "PRAGMA table_info(t); DELETE FROM t",
+				"PRAGMA table_info(t) DELETE", `PRAGMA "user_version"`, "PRAGMA storage_info(t)", "PRAGMA a.b.foreign_keys"},
+		},
+		"duckdb": {
+			{"PRAGMA table_info('t')", "PRAGMA show_tables;", "PRAGMA database_size", "PRAGMA version", "PRAGMA storage_info('t')",
+				"UNPIVOT t ON a, d INTO NAME n VALUE v", "FROM (UNPIVOT t ON a, d into name n VALUE v)", "WITH p AS (UNPIVOT t ON a INTO NAME n VALUE v) SELECT * FROM p", "SELECT * FROM (PIVOT_LONGER t ON a INTO NAME n VALUE v)"},
+			{"PRAGMA enable_profiling", "PRAGMA memory_limit = '1GB'", "PRAGMA import_database('x')", "PRAGMA force_checkpoint", "PRAGMA user_version", "PRAGMA table_info(t) INTO x",
+				"INSERT INTO name UNPIVOT t ON a INTO NAME n VALUE v", "UNPIVOT t ON a INTO NAME n VALUE v; INSERT INTO name VALUES (1)", "WITH p AS (UNPIVOT t ON a INTO NAME n VALUE v) INSERT INTO name SELECT * FROM p",
+				"CREATE TABLE x AS UNPIVOT t ON a INTO NAME n VALUE v", "UNPIVOT t ON a INTO x", "SELECT * INTO name FROM t"},
+		},
+		"postgres": {nil, {"PRAGMA table_info(t)", "UNPIVOT t ON a INTO NAME n VALUE v"}}, "mysql": {nil, {"PRAGMA foreign_keys"}},
+	} {
+		for i, want := range []bool{true, false} {
+			for _, stmt := range stmts[i] {
+				if got := IsReadOnly(dialect, stmt); got != want {
+					t.Errorf("IsReadOnly(%s, %q) = %v, want %v", dialect, stmt, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestReadOnlyNewDialects(t *testing.T) {
 	for _, c := range []struct {
 		dialect, stmt string
@@ -290,5 +319,26 @@ func TestSplitOracleWithFunction(t *testing.T) {
 	got := Split("oracle", "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual\n/\nWITH a AS (SELECT 1 x FROM dual) SELECT * FROM a; SELECT 2 FROM dual;")
 	if len(got) != 3 || !strings.HasSuffix(got[0].Text, "SELECT f FROM dual") {
 		t.Errorf("%+v", got)
+	}
+}
+
+// #440: DuckDB's statements that only read, besides SELECT.
+func TestDuckDBReads(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"PIVOT pv ON y USING sum(n)": true, "pivot_wider pv on y": true, "(PIVOT pv ON y)": true, "PIVOT (FROM pv WHERE c = 'delete') ON y": true,
+		"UNPIVOT (SELECT 1 a, 2 b) ON a, b": true, "PIVOT_LONGER pv ON y": true, "FROM pv": true, "FROM pv SELECT c": true, "SUMMARIZE pv": true,
+		"WITH q AS (FROM pv) PIVOT q ON y": true,
+		"FROM pv; DELETE FROM pv":          false, "PIVOT pv ON y; DROP TABLE pv": false, "PIVOT (DELETE FROM pv RETURNING *) ON y": false,
+		"FROM (INSERT INTO pv VALUES (1) RETURNING *)": false, "SUMMARIZE DELETE FROM pv RETURNING *": false,
+		"CREATE TABLE x AS PIVOT pv ON y": false, "CREATE TABLE x AS FROM pv": false, "COPY (FROM pv) TO 'x.csv'": false,
+	} {
+		if got := IsReadOnly("duckdb", stmt); got != want {
+			t.Errorf("IsReadOnly(duckdb, %q) = %v", stmt, got)
+		}
+	}
+	for _, d := range []string{"postgres", "sqlite", "mysql", "mssql", "snowflake"} {
+		if IsReadOnly(d, "PIVOT pv ON y") || IsReadOnly(d, "FROM pv") || IsReadOnly(d, "SUMMARIZE pv") {
+			t.Errorf("%s has no such statement", d)
+		}
 	}
 }

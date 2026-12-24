@@ -119,20 +119,7 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 			if err != nil {
 				return w.a.fail(err)
 			}
-			var open []*Workspace
-			for _, ws := range w.a.wss { // workspaces of the deleted connections go too
-				if slices.Contains(gone, ws.conn.Name) && !ws.applying && ws.jobCancel == nil && ws.unsent() == "" { // begun while the list was saved
-					ws.close()
-				} else {
-					open = append(open, ws)
-				}
-			}
-			if len(open) != len(w.a.wss) {
-				w.a.wss, w.a.active = open, 0
-				w.a.inWS = w.a.inWS && len(open) > 0
-			}
-			w.sel = 0
-			w.move(0)
+			w.a.closeLeft(gone)
 			return w.a.did("deleted group %s and %s", g, plural(len(gone), "connection"))
 		})
 	})
@@ -189,12 +176,10 @@ func (w *welcome) pickSort() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: mark + by, Value: by})
 	}
-	w.a.push(&pickerDlg{title: "Sort connections by", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Sort connections by", items: items, sel: itemAt(items, w.sortBy()), onPick: func(it pickItem, _ bool) tea.Cmd {
 		if err := w.a.d.State.SetConnectionSort(it.Value.(string)); err != nil {
 			return w.a.fail(err)
 		}
-		w.sel = 0
-		w.move(0)
 		return nil
 	}})
 	return nil

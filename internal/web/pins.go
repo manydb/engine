@@ -36,7 +36,7 @@ func (ss *session) sweepPins(ttl time.Duration) {
 	ss.pinMu.Unlock()
 	for _, p := range old {
 		p.Close()
-		ss.srv.con.add(ss.conn.Name, "-- a pinned query tab idle for "+ttl.String()+" was closed; anything it had open (BEGIN, temp tables) was rolled back")
+		ss.srv.con.add(ss.name(), "-- a pinned query tab idle for "+ttl.String()+" was closed; anything it had open (BEGIN, temp tables) was rolled back")
 	}
 }
 

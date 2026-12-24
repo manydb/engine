@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -93,6 +95,111 @@ func TestCancelNote(t *testing.T) {
 	} {
 		if got := CancelNote(c.dialect, c.stmt, c.inTx, c.err); (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%+v: %q", c, got)
+		}
+	}
+}
+
+func TestSavedChanges(t *testing.T) {
+	stmts := func(changes ...int) (out []Statement) {
+		for _, c := range changes {
+			out = append(out, Statement{Change: c})
+		}
+		return out
+	}
+	broke := errors.New("duplicate key")
+	for name, c := range map[string]struct {
+		stmts []Statement
+		err   error
+		want  []bool
+	}{
+		"in order":                {stmts(1, 2, 3), StoppedAt(1, broke), []bool{true, false, false}},
+		"wrapped":                 {stmts(1, 2), fmt.Errorf("apply: %w", Unconfirmed(StoppedAt(1, broke))), []bool{true, false}},
+		"any of a bulk request":   {stmts(1, 2, 3), PartlyApplied(broke, []int{0, 2}), []bool{true, false, true}},
+		"half of a change":        {stmts(1, 2, 2), PartlyApplied(broke, []int{0, 1}), []bool{true, false}},
+		"first one failed":        {stmts(1, 2), StoppedAt(0, broke), nil},
+		"only half of the first":  {stmts(1, 1), StoppedAt(1, broke), nil},
+		"rolled back as a whole":  {stmts(1, 2), broke, nil},
+		"statements of no change": {stmts(1, 0), StoppedAt(1, broke), nil},
+		"saved":                   {stmts(1), nil, nil},
+	} {
+		if got := SavedChanges(c.stmts, c.err); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+		if c.err != nil && !errors.Is(c.err, broke) {
+			t.Errorf("%s: the cause is lost", name)
+		}
+	}
+	st, err := PlanSQL(PG, []Change{{Kind: Delete, ObjRef: ObjRef{Name: "t"}, Key: []KeyVal{{Col: "id", Val: 1}}}, {Kind: Insert, ObjRef: ObjRef{Name: "t"}, Set: []KeyVal{{Col: "id", Val: 2}}}})
+	if err != nil || st[0].Change != 1 || st[1].Change != 2 {
+		t.Errorf("planned statements name their change: %+v %v", st, err)
+	}
+}
+
+type plainSession struct {
+	Session
+	tx bool
+}
+
+func (s plainSession) Caps() Capabilities { return Capabilities{Transactions: s.tx} }
+
+func TestFailedAt(t *testing.T) {
+	boom, st := errors.New("boom"), []Statement{{Change: 1}, {Change: 2}}
+	for _, c := range []struct {
+		i                         int
+		answered                  bool
+		partial, unknown, savedIt bool
+	}{{0, true, false, false, false}, {1, true, true, false, true}, {0, false, true, true, false}, {1, false, true, true, true}} {
+		err := FailedAt(c.i, boom, c.answered)
+		if MayBePartial(plainSession{}, st, err) != c.partial || OutcomeUnknown(err) != c.unknown || (SavedChanges(st, err) != nil) != c.savedIt || !errors.Is(err, boom) {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+func TestMayBePartialWithoutTheDriversWord(t *testing.T) {
+	data, ddl := []Statement{{Text: `UPDATE "t" SET a = 1`}}, []Statement{{Text: "update t set a=1"}, {Text: " alter TABLE t ADD b int"}}
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		tx    bool
+		stmts []Statement
+		err   error
+		want  bool
+	}{{true, data, boom, false}, {true, ddl, boom, true}, {false, data, boom, true}, {true, ddl, fmt.Errorf("x: %w", NothingSaved(boom)), false}} {
+		if got := MayBePartial(plainSession{tx: c.tx}, c.stmts, c.err); got != c.want {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+	if !MayBePartial(plainSession{tx: true}, data, PartlyApplied(boom, []int{1})) { // Redis: EXEC goes on after a command that failed
+		t.Error("the driver says that a part is saved, and it is not told")
+	}
+}
+
+func TestTakeBack(t *testing.T) {
+	boom := errors.New("boom")
+	st := []Statement{{Text: "a", Undo: "-a"}, {Text: "b"}, {Text: "c", Undo: "-c"}, {Text: "d"}}
+	var ran []string
+	run := func(s string) error {
+		ran = append(ran, s)
+		if s == "-a" {
+			return errors.New("no\nway")
+		}
+		return nil
+	}
+	for _, c := range []struct {
+		i    int
+		run  func(string) error
+		want string
+		ran  string
+	}{
+		{3, run, "boom (2 of 4 statements were already applied and stay applied; 1 more taken back; to undo them, run:\n-a;  -- no way)", "-c -a"},
+		{3, nil, "boom (3 of 4 statements were already applied and stay applied; to undo them, run:\n-c;\n-a;)", ""},
+		{1, func(string) error { return nil }, "boom (what was done before it is taken back: nothing was changed)", ""},
+		{0, run, "boom (nothing was changed)", ""},
+	} {
+		ran = nil
+		err := TakeBack(st, c.i, boom, c.run)
+		if err.Error() != c.want || strings.Join(ran, " ") != c.ran || !errors.Is(err, boom) || MayBePartial(plainSession{}, st, err) != (c.i > 1) {
+			t.Errorf("%d: %v\nran %v", c.i, err, ran)
 		}
 	}
 }

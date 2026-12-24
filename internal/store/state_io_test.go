@@ -82,14 +82,14 @@ func TestSortAndImport(t *testing.T) {
 }
 
 func TestHistoryExportImport(t *testing.T) {
-	in := []HistoryEntry{{Time: time.Date(2026, 10, 28, 1, 2, 3, 4, time.UTC), Database: "d", SQL: "select 'a,b'\nfrom t", Duration: 12 * time.Millisecond, Source: "editor", Unknown: true}}
+	in := []HistoryEntry{{Time: time.Date(2026, 10, 28, 1, 2, 3, 4, time.UTC), Database: "d", SQL: "select 'a,b'\nfrom t", Duration: 12 * time.Millisecond, Source: "editor", Unknown: true, Partial: true}}
 	for _, f := range []string{"csv", "json"} {
 		var buf bytes.Buffer
 		if err := ExportHistory(&buf, in, f); err != nil {
 			t.Fatal(err)
 		}
 		out, err := ImportHistory(&buf)
-		if err != nil || len(out) != 1 || !out[0].Time.Equal(in[0].Time) || out[0].SQL != in[0].SQL || out[0].Duration != in[0].Duration || out[0].Source != "editor" || !out[0].Unknown {
+		if err != nil || len(out) != 1 || !out[0].Time.Equal(in[0].Time) || out[0].SQL != in[0].SQL || out[0].Duration != in[0].Duration || out[0].Source != "editor" || !out[0].Unknown || !out[0].Partial {
 			t.Fatalf("%s: %+v %v", f, out, err)
 		}
 	}
@@ -121,5 +121,23 @@ func TestConsole(t *testing.T) {
 	c.Clear()
 	if len(c.Lines()) != 0 {
 		t.Fatal("not cleared")
+	}
+}
+
+// #404: the mark hid the "-- name:" line and stayed in the text.
+func TestImportSQLFileWithAByteOrderMark(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "bom.sql")
+	os.WriteFile(p, []byte("\xef\xbb\xbf-- name: Nice\nselect 2"), 0o600)
+	if q, err := ImportSQLFile(p); err != nil || q.Name != "Nice" || q.SQL != "select 2" {
+		t.Fatalf("%+v %v", q, err)
+	}
+}
+
+// #403: letters that are not UTF-8 are not replaced behind the user's back.
+func TestImportSQLFileRefusesOtherEncodings(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "latin1.sql")
+	os.WriteFile(p, []byte("select 'caf\xe9'"), 0o600)
+	if q, err := ImportSQLFile(p); err == nil || !strings.Contains(err.Error(), "latin1.sql is not UTF-8 text") {
+		t.Fatalf("%+v %v", q, err)
 	}
 }

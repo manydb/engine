@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,11 +27,17 @@ const (
 	viewTree
 )
 
+// viewActions are the actions that show each view.
+var viewActions = map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}
+
 var viewNames = map[int]string{viewData: "Data", viewStructure: "Structure", viewIndex: "Index", viewDDL: "DDL", viewJSON: "Json", viewTree: "Tree"}
 
-// viewList is the footer order; Json and Tree exist only for document engines.
+// viewList is the footer order; Index exists only where the engine has indexes, Json and Tree only for document engines.
 func (t *tableTab) viewList() []int {
 	v := []int{viewData, viewStructure, viewIndex, viewDDL}
+	if !t.ws.caps.Indexes {
+		v = []int{viewData, viewStructure, viewDDL}
+	}
 	if t.ws.caps.Document {
 		v = append(v, viewJSON, viewTree)
 	}
@@ -53,21 +60,30 @@ type tableTab struct {
 	sort        []db.Sort
 	limit       int
 	offset      int
+	at          *db.PageKey // how the page is found, nil = by its offset
+	next, prev  *db.PageKey // how the pages beside the one shown are found
+	walked      *db.Walked  // of the page shown
 	count       db.Count
 	counted     bool
-	unordered   bool // the page shown is db.Result.Unordered
-	unorderTold bool // the user was told what that means
-	noCount     bool // the engine could not count or estimate
+	unordered   bool   // the page shown is db.Result.Unordered
+	unorderTold bool   // the user was told what that means
+	noteTold    string // the db.Result.Message of the page shown: told when it is another one
+	noCount     bool   // the engine could not count or estimate
 	loading     bool
 	err         string
 	seq         int
 	loadedRows  int
 	paste       string // "rows" or "cells" while the clipboard read is pending
+	pasteAt     time.Time
 	find        FindSpec
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
+	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
+	tellChanged bool                 // and says which of them stand on another value now (reloadKeeping)
+	behind      bool                 // something else wrote to the table, and the rows were not read again because of unsent edits
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
+	sortChosen  bool // the user picked or removed the sort: only then is it remembered, a default sort is nobody's choice (as on the web)
 	pkDesc      bool
 	waitCols    bool // rows are waiting for the column metadata (the query needs the names)
 	resCols     []db.ResultColumn
@@ -75,6 +91,9 @@ type tableTab struct {
 	shown       *shownRows
 	toTop       bool // next load is a different query: put the cursor back on row 1
 	took        time.Duration
+
+	pageSort     string // db.Result.PageSort of the page shown
+	pageSortTold string // the last one the user was told
 
 	// structure / index / ddl views (read-only until stage B)
 	structGrid, idxGrid *Grid
@@ -86,8 +105,10 @@ type tableTab struct {
 	loaded              structureLoadedMsg
 	structSeq           int
 	structCancel        []context.CancelFunc
-	fkEdits             map[string]*db.ForeignKey
+	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
+	moved               *structureLoadedMsg // the table as it is now, when somebody else changed it under the draft (askCarry)
+	sentPart            bool                // the last commit of the draft failed and may have saved a part of it
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
 	jsonCache           struct {
@@ -97,6 +118,7 @@ type tableTab struct {
 	}
 	tree    *docTree
 	jsonTop int
+	viewAt  func(x int) string // the action of the view whose name the footer shows at cell x; "" for none
 }
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
@@ -104,13 +126,12 @@ func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
 	t.grid.Editable = !t.noEdits()
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
-	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
-		t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
-		t.markApplied()
-		for _, h := range ts.Hidden {
-			t.hidden[h] = true
-		}
-	} else if cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc" {
+	ts := ws.a.d.State.Table(t.stateKey())
+	t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
+	for _, h := range ts.Hidden {
+		t.hidden[h] = true
+	}
+	if len(ts.Sort) == 0 && !ts.SortNone && (cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc") {
 		t.wantPKSort, t.pkDesc = true, cfg.DefaultSort == "pk_desc"
 	}
 	switch cfg.FilterState { // "remember" keeps what the state file said
@@ -140,7 +161,18 @@ func (t *tableTab) saveState() {
 	for h := range t.hidden {
 		hidden = append(hidden, h)
 	}
-	t.ws.a.d.State.SetTable(t.stateKey(), store.TableState{Hidden: hidden, Filters: t.applied(), ShowBar: t.showFilters, Sort: t.sort, ColWidths: t.ws.a.d.State.Table(t.stateKey()).ColWidths})
+	ts := t.ws.a.d.State.Table(t.stateKey())
+	ts.Hidden, ts.Filters, ts.ShowBar = hidden, t.applied(), t.showFilters
+	if t.sortChosen {
+		ts.Sort, ts.SortNone = t.sort, len(t.sort) == 0
+	}
+	t.ws.a.d.State.SetTable(t.stateKey(), ts)
+}
+
+// saveSort is saveState after the program took a sort back: one that is saved is replaced too.
+func (t *tableTab) saveSort() {
+	t.sortChosen = t.sortChosen || len(t.ws.a.d.State.Table(t.stateKey()).Sort) > 0
+	t.saveState()
 }
 
 func (t *tableTab) ID() int     { return t.id }
@@ -158,8 +190,8 @@ func (t *tableTab) Context() string {
 	switch t.view {
 	case viewData:
 		return keymap.Grid
-	case viewDDL:
-		return keymap.Structure
+	case viewDDL, viewJSON, viewTree: // text to read, with keys of their own (viewKeys): no column to add or cell to set, as on the web
+		return keymap.Global
 	}
 	return keymap.Structure
 }
@@ -178,6 +210,15 @@ type tableLoadedMsg struct {
 	res  *db.Result
 	err  error
 	took time.Duration
+	back *sortBack // the rows were read without the sort that the server refused
+}
+
+// sortBack is the order to go back to when the server refuses a sort, and its reason.
+type sortBack struct {
+	sort   []db.Sort
+	offset int
+	at     *db.PageKey
+	why    error
 }
 
 type tableCountMsg struct {
@@ -219,7 +260,7 @@ func (t *tableTab) pruneSort() bool {
 		return false
 	}
 	t.sort = keep
-	t.saveState()
+	t.saveSort()
 	return true
 }
 
@@ -228,7 +269,7 @@ func (t *tableTab) pruneHidden() {
 		return
 	}
 	have := map[string]bool{}
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		have[c.Name] = true
 	}
 	pruned := false
@@ -259,12 +300,17 @@ func (t *tableTab) visibleCols() []string {
 		return nil
 	}
 	var out []string
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		if !t.hidden[c.Name] {
 			out = append(out, c.Name)
 		}
 	}
 	return out
+}
+
+// gridCols are the table's columns that the grid can show: SELECT * leaves an INVISIBLE one out.
+func (t *tableTab) gridCols() []db.Column {
+	return slices.DeleteFunc(slices.Clone(t.cols), func(c db.Column) bool { return c.Invisible })
 }
 
 // applied is the filter set the grid shows (typed-but-unapplied edits excluded); exports and
@@ -283,8 +329,12 @@ func (t *tableTab) markApplied() {
 }
 
 func (t *tableTab) query() db.RowQuery {
-	return db.RowQuery{ObjRef: t.ref, Filters: t.applied(), Sort: t.sort, Limit: t.limit, Offset: t.offset, Columns: t.visibleCols()}
+	return db.RowQuery{ObjRef: t.ref, Filters: t.applied(), Sort: t.sort, Limit: t.limit, Offset: t.offset, At: t.at, Columns: t.visibleCols()}
 }
+
+// toPage sets the page that the next load reads: the one at offset or, with at, the one beside that key. The offset then only
+// numbers the rows.
+func (t *tableTab) toPage(offset int, at *db.PageKey) { t.offset, t.at = offset, at }
 
 // load fetches rows, count and (unless cached) column metadata in parallel: a remote server costs
 // one round trip of wall time instead of four in a row. Rows only wait for the columns when the
@@ -292,6 +342,7 @@ func (t *tableTab) query() db.RowQuery {
 func (t *tableTab) load() tea.Cmd {
 	t.cancelLoads() // one load at a time: holding the sort or page key must not pile up queries
 	t.loading, t.err, t.counted, t.noCount = true, "", false, false
+	t.next, t.prev, t.walked = nil, nil, nil
 	t.grid.Editable = false // the rows are about to be replaced; typing into them would be lost
 	t.seq++
 	if t.cols == nil {
@@ -344,16 +395,49 @@ func (t *tableTab) loadCols() tea.Cmd {
 	return cmd
 }
 
-func (t *tableTab) loadRows() tea.Cmd {
-	seq, q := t.seq, t.query()
+func (t *tableTab) loadRows() tea.Cmd { return t.readRows(t.query(), nil) }
+
+func (t *tableTab) readRows(q db.RowQuery, back *sortBack) tea.Cmd {
+	seq := t.seq
 	q.AsStored = true
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		start := time.Now()
-		res, err := sess.Rows(ctx, q)
-		return tableLoadedMsg{seq: seq, res: res, err: err, took: time.Since(start)}
+		res, err := db.ReadPage(ctx, sess, q)
+		return tableLoadedMsg{seq: seq, res: res, err: err, took: time.Since(start), back: back}
 	})
 	t.cancels = append(t.cancels, cancel)
 	return cmd
+}
+
+// withoutSort reads the page again after a load that failed, in the order of the rows on screen or in none: a server that
+// cannot sort by a column must not take the rows away, nor lock a table whose saved sort it refuses. The sort itself is
+// dropped only when this works, so a connection that is down does not cost it. nil when the sort is not a likely cause.
+func (t *tableTab) withoutSort(why error) tea.Cmd {
+	if len(t.sort) == 0 || t.cols == nil {
+		return nil
+	}
+	back := &sortBack{why: why}
+	if s := t.shown; s != nil && reflect.DeepEqual(s.applied.Active(), t.applied().Active()) {
+		if slices.Equal(s.sort, t.sort) {
+			return nil // these rows were read with it
+		}
+		back.sort = s.sort
+		if s.limit == t.limit {
+			back.offset, back.at = s.offset, s.at
+		}
+	}
+	q := t.query()
+	q.Sort, q.Offset, q.At = back.sort, back.offset, back.at
+	t.loading, t.err = true, ""
+	return t.readRows(q, back)
+}
+
+func sortNames(sorts []db.Sort) string {
+	var names []string
+	for _, s := range sorts {
+		names = append(names, s.Column)
+	}
+	return strings.Join(names, ", ")
 }
 
 func (t *tableTab) cancelStructure() {
@@ -382,6 +466,9 @@ func (t *tableTab) Busy() bool { return t.loading }
 // shownRows is what the rows on screen were loaded with; a cancelled load goes back to it.
 type shownRows struct {
 	offset, limit int
+	at            *db.PageKey
+	next, prev    *db.PageKey
+	walked        *db.Walked
 	sort          []db.Sort
 	applied       db.FilterSet
 	count         db.Count
@@ -396,7 +483,9 @@ func (t *tableTab) CancelWork() tea.Cmd {
 	t.cancelLoads()
 	t.loading, t.waitCols, t.committing, t.seq = false, false, false, t.seq+1
 	if s := t.shown; s != nil { // the rows on screen stay: so do the page, order and filters they were loaded with
-		t.offset, t.limit, t.sort, t.appliedSet, t.hasApplied = s.offset, s.limit, s.sort, s.applied, true
+		t.toPage(s.offset, s.at)
+		t.next, t.prev, t.walked = s.next, s.prev, s.walked
+		t.limit, t.sort, t.appliedSet, t.hasApplied = s.limit, s.sort, s.applied, true
 		t.count, t.counted, t.toTop = s.count, s.counted, false
 		t.applyCols() // editable again
 		t.saveState()
@@ -418,7 +507,7 @@ func (t *tableTab) loadCountExact() tea.Cmd {
 
 func (t *tableTab) countCmd(estimate bool) tea.Cmd {
 	seq, q := t.seq, t.query()
-	q.Limit, q.Offset, q.Sort = 0, 0, nil
+	q.Limit, q.Offset, q.At, q.Sort = 0, 0, nil, nil
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		n, err := sess.Count(ctx, q, estimate)
 		return tableCountMsg{seq: seq, n: n, err: err}
@@ -479,8 +568,13 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.waitCols = false
 			return tea.Batch(t.loadRows(), t.loadCount())
 		}
-		if t.err != "" && !t.loading && t.pruneSort() {
-			return t.load()
+		if t.err != "" && !t.loading {
+			if t.pruneSort() {
+				return t.load()
+			}
+			if cmd := t.withoutSort(errors.New(t.err)); cmd != nil {
+				return cmd
+			}
 		}
 		t.applyCols()
 	case tableLoadedMsg:
@@ -488,6 +582,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		t.loading, t.committing = false, false
+		if m.err != nil && m.back != nil { // it was not the sort: the first error counts
+			t.err = errText(m.back.why)
+			return nil
+		}
 		if m.err != nil {
 			t.err = errText(m.err)
 			if len(t.filters.Active()) > 0 {
@@ -497,19 +595,62 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			if t.pruneSort() {
 				return t.load()
 			}
-			return nil
+			return t.withoutSort(m.err)
+		}
+		var said tea.Cmd
+		if m.back != nil {
+			said = t.ws.a.fail(fmt.Errorf("Not sorted by %s: %s", sortNames(t.sort), errText(m.back.why)))
+			t.toPage(m.back.offset, m.back.at)
+			t.sort = m.back.sort
+			t.toTop = t.toTop && t.shown == nil // the rows on screen stay where they are
+			t.saveSort()
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
+		if w := m.res.Walked; w != nil {
+			if t.offset = w.Offset; w.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
+				t.at = nil
+			}
+		}
 		if len(m.res.Rows) == 0 && t.offset > 0 { // the last page went away (its rows were deleted): show the one before
-			t.offset = t.pageBefore()
+			t.toPage(t.pageBefore(), nil)
 			return t.load()
 		}
+		var keep []pendingRow
+		if t.carry {
+			keep = t.grid.pendingRows()
+		}
+		spots := t.grid.landing()
 		t.fill(m.res)
+		tell := t.tellChanged
+		t.carry, t.behind, t.tellChanged = false, false, false
+		lost, gone := t.grid.putBack(keep)
+		t.grid.goToSpot(spots)
+		why := droppedEdits(lost, gone)
+		if why == "" && tell {
+			why = t.grid.afterReload(keep)
+		}
+		if why != "" {
+			return t.ws.a.say("%s", why)
+		}
+		if said != nil {
+			return said
+		}
 		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
 		}
+		if t.pageSort != t.pageSortTold && t.pageSort != "" { // once for each column
+			t.pageSortTold = t.pageSort
+			return t.ws.a.say("%s", t.pageSort)
+		}
+		if note := m.res.Message; note != t.noteTold { // what the driver has to say about the filter, once and not on every page
+			if t.noteTold = note; note != "" {
+				return t.ws.a.say("%s", note)
+			}
+		}
+	case wholeRowsMsg:
+		return t.duplicateWhole(m)
 	case tableCountMsg:
 		if m.seq == t.seq {
 			t.noCount = m.err != nil
@@ -528,17 +669,11 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if m.seq != t.structSeq {
 			return nil
 		}
-		t.structLoaded = true
 		if m.err != nil {
-			t.structErr = m.err.Error()
+			t.structLoaded, t.structErr = true, m.err.Error()
 			return nil
 		}
-		t.structErr = ""
-		t.cols = mergeFKs(m.cols, m.fks)
-		t.pruneHidden()
-		t.ws.meta[t.ref] = t.cols
-		t.buildStructure(m)
-		t.applyCols()
+		t.showStructure(m)
 	case ddlLoadedMsg:
 		if m.seq != t.structSeq {
 			return nil
@@ -586,10 +721,11 @@ func (t *tableTab) describeQuery() string {
 }
 
 func (t *tableTab) fill(res *db.Result) {
-	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
+	pk, shared, computed, filled := map[string]bool{}, map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
 	types := map[string]string{}
 	for _, c := range t.cols {
 		pk[c.Name], shared[c.Name], types[c.Name] = c.PK, c.KeyNotUnique, c.Type
+		computed[c.Name] = c.Generated()
 	}
 	cols := make([]gridCol, len(res.Columns))
 	for i, c := range res.Columns {
@@ -597,7 +733,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Filled: filled[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name], Computed: computed[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -619,9 +755,11 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
+	t.grid.fitHeaders()
+	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
-	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
+	t.next, t.prev, t.walked = res.Beside(false), res.Beside(true), res.Walked
+	t.shown = &shownRows{offset: t.offset, at: t.at, next: t.next, prev: t.prev, walked: t.walked, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
 }
 
@@ -637,13 +775,15 @@ func (t *tableTab) applyCols() {
 	}
 	for i := range t.grid.Cols {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
-			t.grid.Cols[i].Filled = filled[c.Name]
+			t.grid.Cols[i].Filled, t.grid.Cols[i].Computed = filled[c.Name], c.Generated()
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
+			t.grid.Cols[i].Place = c.PK && db.PlaceKey(t.ws.caps.Dialect, c.Name)
 			if t.grid.Cols[i].Type == "" {
 				t.grid.Cols[i].Type = c.Type
 			}
 		}
 	}
+	t.grid.fitHeaders()
 	t.grid.Editable = !t.loading && !t.noEdits() && t.keyVisible(t.resCols)
 }
 
@@ -662,7 +802,7 @@ func (t *tableTab) keyVisible(shown []db.ResultColumn) bool {
 			}
 		}
 	}
-	return hasPK || t.hiddenCount() == 0 // no unique key: rows are matched on every value, so none may be hidden
+	return hasPK || t.hiddenCount() == 0 && !db.LeavesOut(t.cols) // no unique key: rows are matched on every value, so none may be hidden
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -672,8 +812,111 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	if !t.grid.HasPending() {
 		return then()
 	}
-	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: then})
+	if t.ws.sends(t) { // the edits are on their way to the server: there is nothing to discard
+		return t.ws.a.say("%s", t.ws.sending())
+	}
+	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		t.dropRowEdits()
+		return then()
+	}})
 	return nil
+}
+
+// askLosing is guard for an action that writes and then loads tabs again: one question for all of them. Its yes only agrees to
+// lose what is unsent now. run calls drop when the action has happened; when it is declined or refused later on, nothing is lost.
+func (w *Workspace) askLosing(tabs []*tableTab, run func(drop func()) tea.Cmd) tea.Cmd {
+	agreed, nums := map[*tableTab][]pendingRow{}, []string{}
+	for i, t := range w.tabs {
+		tt, ok := t.(*tableTab)
+		if !ok || !slices.Contains(tabs, tt) || !tt.grid.HasPending() {
+			continue
+		}
+		if w.sends(tt) { // the edits are on their way to the server: there is nothing to discard
+			return w.a.say("%s", w.sending())
+		}
+		agreed[tt], nums = tt.grid.pendingRows(), append(nums, w.tabPlace(i))
+	}
+	if len(agreed) == 0 {
+		return run(func() {})
+	}
+	lines := []string{"This changes what is loaded; uncommitted edits in " + tabs[0].ref.Name + " will be lost."}
+	if len(nums) > 1 {
+		lines = append(lines, "They are in "+strings.Join(nums[:len(nums)-1], ", ")+" and "+nums[len(nums)-1]+".")
+	}
+	w.a.push(&confirmDlg{title: "Discard pending changes?", lines: lines, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		return run(func() {
+			for t, edits := range agreed {
+				t.dropAgreed(edits)
+			}
+		})
+	}})
+	return nil
+}
+
+// tablesOf are the open tabs of ref.
+func (w *Workspace) tablesOf(ref db.ObjRef) (tabs []*tableTab) {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok && tt.ref == ref {
+			tabs = append(tabs, tt)
+		}
+	}
+	return tabs
+}
+
+// rowsChanged is for a write to tables whose tabs did not make it (except: the one that did): their open tabs read the rows
+// again. One with unsent edits stays as it is, because they were made on the rows it shows, and its footer says that it is behind.
+func (w *Workspace) rowsChanged(except *tableTab, match func(db.ObjRef) bool) tea.Cmd {
+	var cmds []tea.Cmd
+	for _, x := range w.tabs {
+		t, ok := x.(*tableTab)
+		switch {
+		case !ok || t == except || !match(t.ref):
+		case t.Dirty() || t.grid.Editing() || w.sends(t):
+			t.behind = true
+			if t.structPending() && !t.creating {
+				cmds = append(cmds, t.checkMoved())
+			}
+		default:
+			if _, known := w.meta[t.ref]; !known { // the structure may be another one too
+				if t.cols, t.structLoaded = nil, false; t.view != viewData {
+					cmds = append(cmds, t.loadStructure())
+				}
+			}
+			cmds = append(cmds, t.load())
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// dropAgreed throws those of the pending row edits away that are in edits; what was typed since stays.
+func (t *tableTab) dropAgreed(edits []pendingRow) {
+	if t.grid.Editing() || t.ws.sends(t) { // the caller does not load it now (see startImport)
+		return
+	}
+	keep := editsSince(t.grid.pendingRows(), edits)
+	t.dropRowEdits()
+	t.grid.putBack(keep)
+}
+
+// droppedEdits says which edits have no place in the rows that were loaded again (see Grid.putBack), "" when all have one.
+func droppedEdits(rows int, cols []string) string {
+	var what []string
+	if rows > 0 {
+		what = append(what, "pending changes to rows that moved or are gone were dropped")
+	}
+	if len(cols) > 0 {
+		what = append(what, "pending values of "+strings.Join(cols, ", ")+" were dropped: the rows have no such column now")
+	}
+	if len(what) == 0 {
+		return ""
+	}
+	return "The table was reloaded: " + strings.Join(what, "; ")
+}
+
+// dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
+func (t *tableTab) dropRowEdits() {
+	t.carry, t.tellChanged = false, false
+	t.grid.DiscardPending()
 }
 
 func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
@@ -690,20 +933,10 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	if cm, ok := msg.(tea.ClipboardMsg); ok {
 		mode := t.paste
 		t.paste = ""
-		data := ParseClip(cm.Content, mode == "cells")
-		var done bool
-		switch mode {
-		case "rows":
-			done = g.PasteRows(data)
-		case "cells":
-			done = g.PasteCells(data)
-		default:
+		if mode == "" {
 			return nil
 		}
-		if !done {
-			return t.ws.a.fail(t.notPasted())
-		}
-		return t.ws.a.did("pasted %d row(s)", len(data))
+		return t.pasteText(cm.Content, mode)
 	}
 	if g.Editing() {
 		if p, ok := msg.(tea.PasteMsg); ok {
@@ -716,6 +949,19 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 		}
 		g.EditKey(k)
 		return nil
+	}
+	if p, ok := msg.(tea.PasteMsg); ok { // the terminal's own paste key does what the paste keys do
+		mode := "rows"
+		if t.paste != "" && time.Since(t.pasteAt) < time.Minute { // asked for just now, and the terminal did not answer
+			mode = t.paste
+		} else if g.selecting {
+			mode = "cells"
+		}
+		t.paste = ""
+		if !g.Editable {
+			return t.changed(false)
+		}
+		return t.pasteText(strings.ReplaceAll(strings.ReplaceAll(p.Content, "\r\n", "\n"), "\r", "\n"), mode) // many terminals send a line break as \r
 	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
@@ -748,7 +994,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	case "esc":
 		g.ClearSelection()
 	case "enter": // a popover: cells can hold a whole JSON document
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
 			return t.quickLook()
 		}
 		return editCellInPopover(t.ws, g)
@@ -776,6 +1022,19 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// pasteText puts clipboard text into the grid: as new "rows", or into the "cells" from the selection on.
+func (t *tableTab) pasteText(text, mode string) tea.Cmd {
+	data := ParseClip(text, mode == "cells" || len(t.grid.Cols) == 1) // in a table of one column a comma is no separator
+	paste := t.grid.PasteRows
+	if mode == "cells" {
+		paste = t.grid.PasteCells
+	}
+	if !paste(data) {
+		return t.ws.a.fail(t.notPasted())
+	}
+	return t.ws.a.did("pasted %d row(s)", len(data))
+}
+
 // changed answers an editing key: when the grid refused it, it says why.
 func (t *tableTab) changed(ok bool) tea.Cmd {
 	switch {
@@ -787,8 +1046,64 @@ func (t *tableTab) changed(ok bool) tea.Cmd {
 		return t.ws.a.fail(t.readOnly())
 	case len(t.grid.Rows) == 0:
 		return t.ws.a.say("there are no rows")
+	case t.grid.fixed() != nil:
+		return t.ws.a.fail(t.grid.fixed())
 	}
 	return nil // a row marked for deletion
+}
+
+// wholeRowsMsg is the page on screen read again with every column, for a copy of rows.
+type wholeRowsMsg struct {
+	seq  int
+	rows []*gridRow // the rows to copy
+	res  *db.Result
+	err  error
+}
+
+// duplicateRows copies the selected rows. With hidden columns the grid does not have the whole of a loaded row: the page is read
+// again with all columns first, or the copy would lack their values and nobody would see it.
+func (t *tableTab) duplicateRows() tea.Cmd {
+	g := t.grid
+	rows := g.selectedRowPtrs()
+	whole := db.WholeColumns(t.cols)
+	if t.hiddenCount() == 0 && whole == nil || !g.Editable || !slices.ContainsFunc(rows, func(r *gridRow) bool { return r.Orig != nil }) {
+		return t.changed(g.DuplicateRows())
+	}
+	seq, q := t.seq, t.query()
+	q.AsStored, q.Columns = true, whole
+	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
+		res, err := db.ReadPage(ctx, sess, q)
+		return wholeRowsMsg{seq: seq, rows: rows, res: res, err: err}
+	})
+	t.cancels = append(t.cancels, cancel)
+	return tea.Batch(cmd, t.ws.a.say("reading the hidden columns of %d row(s)…", len(rows)))
+}
+
+// duplicateWhole makes the copies that duplicateRows wanted, all of them or none.
+func (t *tableTab) duplicateWhole(m wholeRowsMsg) tea.Cmd {
+	g := t.grid
+	switch {
+	case m.seq != t.seq: // another load has replaced the rows
+		return nil
+	case m.err != nil:
+		return t.ws.a.fail(fmt.Errorf("not duplicated: the hidden columns could not be read: %w", m.err))
+	}
+	shown, loaded, orig, idx, err := g.toCopy(m.rows)
+	if err != nil {
+		return t.ws.a.fail(err)
+	}
+	at := db.WholeRows(shown, orig, m.res)
+	if k := slices.Index(at, -1); k >= 0 {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
+	}
+	names, ok := g.duplicateFrom(idx, loaded, m.res, at, db.ServerFills(t.ws.caps.Dialect, t.cols))
+	switch {
+	case !ok:
+		return t.changed(false)
+	case len(names) == 0:
+		return t.ws.a.did("duplicated %d row(s)", len(idx))
+	}
+	return t.ws.a.did("duplicated %d row(s), with the hidden %s", len(idx), strings.Join(names, ", "))
 }
 
 // readOnly says why the rows cannot be changed, and what to do where something can be done.
@@ -806,10 +1121,15 @@ func (t *tableTab) readOnly() error {
 	if t.ws.conn.ReadOnly {
 		return errors.New(db.ReadOnlyRefusal)
 	}
+	if t.system() {
+		return errors.New(db.SystemNote(t.ref.Schema))
+	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
 		case len(key) > 0:
 			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
+		case !hasKey && db.LeavesOut(t.cols):
+			return fmt.Errorf("%s has no key, so its rows are matched on every column, and it has an INVISIBLE one: change them with a statement", t.ref.Name)
 		case !hasKey && t.hiddenCount() > 0:
 			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))
 		}
@@ -821,7 +1141,10 @@ func (t *tableTab) notPasted() error {
 	if !t.grid.Editable {
 		return t.readOnly()
 	}
-	return errors.New("nothing pasted: the clipboard is empty")
+	if err := t.grid.fixed(); err != nil && len(t.grid.Rows) > 0 {
+		return err
+	}
+	return errClipEmpty
 }
 
 // findPrompt opens the find / replace form; n / N repeat the search.
@@ -855,7 +1178,8 @@ func (t *tableTab) sortBy(name string) tea.Cmd {
 	default:
 		t.sort = nil
 	}
-	t.offset, t.toTop = 0, true
+	t.toPage(0, nil)
+	t.toTop, t.sortChosen = true, true
 	t.saveState()
 	return t.load()
 }
@@ -865,8 +1189,11 @@ func (t *tableTab) quickLook() tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if _, text := v.(string); text { // the hex digits of a geometry; bytes keep their other views
+		v = t.grid.shown(t.grid.cur(), t.grid.col)
+	}
 	var save func([]byte) tea.Cmd
-	if t.grid.Editable {
+	if t.grid.Editable && t.grid.fixed() == nil {
 		save = func(b []byte) tea.Cmd { t.grid.SetCell(b); return nil }
 	}
 	t.ws.a.push(t.ws.a.newQuickLookValue(t.grid.Cols[t.grid.col].Name, v, save))
@@ -930,11 +1257,11 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "add_row":
 		return true, t.changed(g.AddRow())
 	case "duplicate_rows":
-		return true, t.changed(g.DuplicateRows())
+		return true, t.duplicateRows()
 	case "delete_rows":
 		return true, t.changed(g.DeleteRows())
 	case "copy_rows":
-		return true, t.copy(g.CopyRows(FmtCSV, t.ref.Name), "rows")
+		return true, t.copy(g.CopyRows(FmtPlain, t.ref.Name), "rows")
 	case "copy_cells":
 		return true, t.copy(g.CopyCells(FmtPlain, t.ref.Name), "cells")
 	case "copy_rows_as":
@@ -942,7 +1269,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "copy_cells_as":
 		t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copy(g.CopyCells(f, t.ref.Name), "cells") })
 	case "copy_column":
-		return true, t.copy(g.CopyColumn(), "column")
+		return true, t.copyColumn()
 	case "column_menu":
 		return true, t.columnMenu()
 	case "set_value":
@@ -951,16 +1278,17 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 		if !g.Editable {
 			return true, t.ws.a.fail(t.readOnly())
 		}
-		t.paste = strings.TrimPrefix(name, "paste_")
-		return true, tea.ReadClipboard
+		t.paste, t.pasteAt = strings.TrimPrefix(name, "paste_"), time.Now()
+		return true, t.ws.a.readClip()
 	case "quick_look":
 		return true, t.quickLook()
 	case "filters":
-		if t.showFilters && !t.fb.focus {
-			t.fb.focus = true
-		} else if t.showFilters {
+		switch {
+		case t.showFilters && t.fb.focus:
 			t.fb.focus, t.showFilters = false, false
-		} else {
+		case t.showFilters && len(t.filters.Filters) > 0:
+			t.fb.focus = true
+		default: // also a bar that is shown without a filter (filter_state = "show"): it gets its first one to type in
 			t.openFilters()
 		}
 	case "apply_filters":
@@ -1008,7 +1336,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "next_page":
 		if t.hasNextPage() {
 			return true, t.guard(func() tea.Cmd {
-				t.offset += t.limit
+				t.toPage(t.offset+t.limit, t.next)
 				t.toTop = true
 				return t.load()
 			})
@@ -1016,7 +1344,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "prev_page":
 		if t.offset > 0 {
 			return true, t.guard(func() tea.Cmd {
-				t.offset = max(0, t.offset-t.limit)
+				t.toPage(max(0, t.offset-t.limit), t.prev)
 				t.toTop = true
 				return t.load()
 			})
@@ -1036,7 +1364,8 @@ func (t *tableTab) pageSettings() tea.Cmd {
 		lim, _ := strconv.Atoi(strings.TrimSpace(v["limit"]))
 		off, _ := strconv.Atoi(strings.TrimSpace(v["offset"]))
 		return t.guard(func() tea.Cmd {
-			t.limit, t.offset, t.toTop = lim, off, true
+			t.toPage(off, nil)
+			t.limit, t.toTop = lim, true
 			return t.load()
 		})
 	}).checked(func(v map[string]string) error {
@@ -1058,6 +1387,14 @@ func (t *tableTab) copy(text, what string) tea.Cmd {
 	return t.ws.a.copyCells(g, text, what)
 }
 
+func (t *tableTab) copyColumn() tea.Cmd {
+	more := ""
+	if t.offset > 0 || t.hasNextPage() {
+		more = "the table has more rows"
+	}
+	return t.ws.a.copyColumn(t.grid, more)
+}
+
 func (t *tableTab) setValueMenu() tea.Cmd {
 	if !t.grid.Editable {
 		return t.ws.a.fail(t.readOnly())
@@ -1066,8 +1403,7 @@ func (t *tableTab) setValueMenu() tea.Cmd {
 	if t.ws.caps.Dialect == "clickhouse" {
 		items[3].Value = db.Expr("now()")
 	}
-	items = append(items, setValueExtras()...)
-	t.ws.a.push(&pickerDlg{title: "Set value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return t.ws.a.pickSetValue(t.grid, it.Value) }})
+	t.ws.a.pushSetValue(t.grid, items)
 	return nil
 }
 
@@ -1089,7 +1425,12 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		}
 		if name == "reload_tab" { // the structure views reload the structure, not the rows
 			if t.structPending() {
-				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { t.structLoaded, t.cols = false, nil; t.ws.forget(&t.ref); return t.loadStructure() }})
+				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+					t.discardStructure()
+					t.structLoaded, t.cols = false, nil
+					t.ws.forget(&t.ref)
+					return t.loadStructure()
+				}})
 				return nil
 			}
 			t.structLoaded, t.cols = false, nil
@@ -1104,7 +1445,13 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		t.grid.Redo()
 	case "reload_tab":
 		if t.Dirty() {
-			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { return t.load() }})
+			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+				t.dropRowEdits()
+				if t.structPending() {
+					t.discardStructure()
+				}
+				return t.load()
+			}})
 			return nil
 		}
 		t.cols, t.structLoaded = nil, false
@@ -1137,10 +1484,11 @@ func (t *tableTab) draft() (*draft, error) {
 	if err := t.grid.BadCell(); err != nil {
 		return nil, err
 	}
-	ch := t.grid.Changes(t.ref)
+	ch := db.WithColumns(t.grid.Changes(t.ref), t.cols)
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
 		return nil, err
 	}
+	ch = db.CheckChanged(t.ws.caps.Dialect, t.ws.a.d.Cfg.Table.CheckChanged, ch, t.cols)
 	sess := t.ws.sess
 	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
 }
@@ -1161,16 +1509,20 @@ func (t *tableTab) notNow() string {
 // Pending counts the marks Discard drops in the view that is open.
 func (t *tableTab) Pending() int {
 	if t.view == viewStructure || t.view == viewIndex {
-		if t.structGrid == nil || t.idxGrid == nil {
-			return 0
-		}
-		n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
-		if t.structReordered() { // a move marks no row, but it changes the place of two
-			n = max(n, 2)
-		}
-		return n
+		return t.structEdits()
 	}
 	return t.grid.PendingRows()
+}
+
+func (t *tableTab) structEdits() int {
+	if t.structGrid == nil || t.idxGrid == nil {
+		return 0
+	}
+	n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
+	if t.structReordered() { // a move marks no row, but it changes the place of two
+		n = max(n, 2)
+	}
+	return n
 }
 
 func (t *tableTab) Discard() {
@@ -1179,6 +1531,14 @@ func (t *tableTab) Discard() {
 		return
 	}
 	t.grid.DiscardPending()
+}
+
+// rowsAway is as queryTab.rowsAway. The structure has rows of its own, with the same actions.
+func (t *tableTab) rowsAway() string {
+	if t.view == viewDDL || t.view >= viewJSON {
+		return "the " + viewNames[t.view] + " is shown, not the rows: " + orDefault(t.keyFor("show_data"), "the Data view") + " goes back to them"
+	}
+	return ""
 }
 
 func (t *tableTab) Commit() tea.Cmd {
@@ -1204,13 +1564,22 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		return t.sendStructure(p, stmts)
 	}
 	send := func() tea.Cmd {
-		return t.ws.executeOn(p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
-			if err != nil || t.closed {
-				return nil
+		return t.ws.executeOn(p.tab, p.sess, p.stale, changes, stmts, func(err error) tea.Cmd {
+			var others tea.Cmd
+			if mayBeSaved(p.sess, stmts, err) {
+				others = t.ws.rowsChanged(t, oneTable(t.ref))
 			}
-			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
-			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
-			return tea.Batch(t.load(), t.ws.a.did("committed %d statement(s)", len(stmts)))
+			if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
+				t.grid.Saved(saved)
+				t.committing, t.carry = true, true
+				return tea.Batch(t.load(), others)
+			}
+			if err != nil || t.closed {
+				return others
+			}
+			t.committing = true // until the reload lands (the apply itself is covered by w.applying)
+			t.grid.AllSaved()   // the server has them now; a second commit must not resend the INSERTs
+			return tea.Batch(t.load(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}
 	if t.keylessWrites() {
@@ -1256,30 +1625,36 @@ func (t *tableTab) keylessWrites() bool {
 // DetailCol is the field the detail pane's cursor is on: the grid's current column.
 func (t *tableTab) DetailCol() int { return t.grid.col }
 
-// DetailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
-// the field in the popover (or quick-looks it when the table is read-only).
 func (t *tableTab) DetailKey(key string) tea.Cmd {
-	g := t.grid
+	return detailKey(t.ws, t.grid, key, t.quickLook, t.searchField)
+}
+
+// detailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
+// the field in the popover (or quick-looks it when the rows are read-only).
+func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) tea.Cmd {
 	if detailMove(g, key) {
 		return nil
 	}
 	switch key {
 	case "/":
-		return t.searchField()
+		return search()
 	case "enter":
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
-			return t.quickLook()
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
+			return look()
 		}
-		return editFieldInPopover(t.ws, g)
+		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
-			return t.ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+		}
+		if err := g.fixed(); err != nil {
+			return ws.a.fail(err)
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
-			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
+			return ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }
@@ -1302,31 +1677,34 @@ func detailMove(g *Grid, key string) bool {
 }
 
 // DetailInfo is the line the row detail pane shows for the current column: "type · nullable · default · key".
-func (t *tableTab) DetailInfo() string {
-	g := t.grid
+func (t *tableTab) DetailInfo() string { return detailInfo(t.grid, t.cols) }
+
+func detailInfo(g *Grid, cols []db.Column) string {
 	if g.col >= len(g.Cols) {
 		return ""
 	}
-	for _, c := range t.cols {
+	for _, c := range cols {
 		if c.Name == g.Cols[g.col].Name {
-			return g.Cols[g.col].Name + ": " + columnInfo(c)
+			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
 	}
-	return g.Cols[g.col].Name + ": " + g.Cols[g.col].Type
+	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
-func (t *tableTab) Detail() []string {
-	r := t.grid.cur()
+func (t *tableTab) Detail() []string { return rowDetail(t.grid) }
+
+func rowDetail(g *Grid) []string {
+	r := g.cur()
 	if r == nil {
 		return nil
 	}
 	var out []string
-	for i, c := range t.grid.Cols {
+	for i, c := range g.Cols {
 		mark := " "
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, c.Name, detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(g.shown(r, i))), "")
 	}
 	return out
 }
@@ -1334,8 +1712,10 @@ func (t *tableTab) Detail() []string {
 // ---- view -------------------------------------------------------------------------------
 
 func (t *tableTab) setView(v int) tea.Cmd {
-	if (v == viewJSON || v == viewTree) && !t.ws.caps.Document {
-		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB, Elasticsearch)"))
+	if act := map[int]string{viewIndex: "show_index", viewJSON: "show_json", viewTree: "show_tree"}[v]; act != "" {
+		if no, ok := t.ws.refused(act); ok {
+			return no
+		}
 	}
 	t.view = v
 	if v >= viewJSON {
@@ -1355,7 +1735,7 @@ func (t *tableTab) View(th Theme, W, H int) string {
 func (t *tableTab) bodyView(th Theme, W, H int) string {
 	switch {
 	case t.err != "" && t.view == viewData: // a failed row load must not hide the structure / DDL views
-		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+t.ref.Name))
+		msg := append(t.filterView(th, W), "", "  "+th.Err.Bold(true).Render("✗ Could not load "+oneLine(t.ref.Name)))
 		for _, l := range wordWrap(t.err, max(10, W-6)) {
 			msg = append(msg, "    "+l)
 		}
@@ -1368,7 +1748,7 @@ func (t *tableTab) bodyView(th Theme, W, H int) string {
 		}
 		return pad(strings.Join(msg, "\n"), W, H)
 	case t.loading && len(t.grid.Cols) == 0 && t.view == viewData:
-		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+t.ref.Name+"…"), W, H)
+		return pad("\n  "+th.Warn.Render(t.ws.a.spinner())+th.Dim.Render(" loading "+oneLine(t.ref.Name)+"…"), W, H)
 	}
 	switch t.view {
 	case viewJSON:
@@ -1418,25 +1798,12 @@ func pad(s string, W, H int) string {
 	return strings.Join(lines, "\n")
 }
 
-// keyFor is the prefixed key bound to action, as shown in chips ("C-d f"); "" when unbound.
-func (t *tableTab) keyFor(action string) string {
-	k := firstKey(t.ws.a.d.Keys, action)
-	if k == "?" {
-		return ""
-	}
-	return keymap.Display(t.ws.a.d.Keys.Prefix) + " " + keymap.Display(k)
-}
+// keyFor is the key bound to action, as shown in chips ("C-d f"); "" when unbound.
+func (t *tableTab) keyFor(action string) string { return t.ws.a.d.Keys.ShownAnywhere(action) }
 
-// boundKey is the prefixed key bound to action in ctx (else global), as shown in hints ("C-d s"); "" when unbound,
+// boundKey is the key bound to action in ctx (else global), as shown in hints ("C-d s"); "" when unbound,
 // so hints follow a [keys] rebinding and drop an action that lost its key (T-P2-06; chips skips "").
-func boundKey(km *keymap.Map, ctx, action string) string {
-	for _, b := range km.Bindings(ctx) {
-		if b.Action == action {
-			return keymap.Display(km.Prefix) + " " + keymap.Display(b.Key)
-		}
-	}
-	return ""
-}
+func boundKey(km *keymap.Map, ctx, action string) string { return km.Shown(ctx, action) }
 
 // filterPills renders the filters as pills (column bold, operator dim, value plain) joined by
 // the dim and/or; disabled filters are struck through. They are the applied filters (the ones the
@@ -1450,18 +1817,19 @@ func (t *tableTab) filterPills(th Theme) string {
 	}
 	var pills []string
 	for _, f := range ap.Filters {
-		col := f.Column
-		switch col {
+		col := oneLine(f.Column)
+		f.Value = oneLine(f.Value) // the filter as it is drawn
+		switch f.Column {
 		case db.AnyColumn:
 			col = "any column"
 		case db.RawColumn:
 			col, f.Op = "sql", "" // raw SQL has no operator
 		}
 		if !f.Enabled {
-			pills = append(pills, th.Dim.Background(bg).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
+			pills = append(pills, th.on(th.CurRow, th.Dim).Strikethrough(true).Render(" "+strings.TrimSpace(col+" "+f.Op+" "+f.Value)+" "))
 			continue
 		}
-		p := th.Bold.Background(bg).Render(" "+col) + th.Dim.Background(bg).Render(" "+f.Op)
+		p := th.Bold.Background(bg).Render(" "+col) + th.on(th.CurRow, th.Dim).Render(" "+f.Op)
 		if f.Value != "" {
 			p += lipgloss.NewStyle().Background(bg).Render(" " + f.Value)
 		}
@@ -1479,13 +1847,23 @@ func (t *tableTab) footer(th Theme, W int) string {
 	active := 0
 	for i, id := range t.viewList() {
 		names = append(names, viewNames[id])
-		keys = append(keys, t.keyFor(map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}[id]))
+		keys = append(keys, t.keyFor(viewActions[id]))
 		if id == t.view {
 			active = i
 		}
 	}
-	left := th.segmented(names, keys, active)
-	right := ""
+	draw := func(keys []string, from, to int) string { // the views [from, to), for the pointer too
+		t.viewAt = func(x int) string {
+			if i := segmentAt(names[from:to], keys, active-from, x); i >= 0 {
+				return viewActions[t.viewList()[from+i]]
+			}
+			return ""
+		}
+		return th.segmented(names[from:to], keys, active-from)
+	}
+	left := draw(keys, 0, len(names))
+	// short is right without what can be left out, when it has a warning that has to stay
+	right, short := "", ""
 	if t.ws.applying { // a commit can wait for another session's lock for a long time
 		right = th.Warn.Render(t.ws.a.spinner()) + th.Dim.Render(" sending changes")
 	} else if t.view == viewData && t.err == "" { // after a failed load the old row range would mislead
@@ -1495,6 +1873,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 		if n := t.grid.PendingRows(); n > 0 {
 			parts = append(parts, th.Warn.Render(fmt.Sprintf("● %d pending", n)))
+		}
+		if t.behind {
+			parts = append(parts, th.Warn.Render("rows changed meanwhile")+"  "+th.chips(t.keyFor("reload_tab"), "reload"))
 		}
 		if len(t.hidden) > 0 {
 			parts = append(parts, th.Dim.Render(fmt.Sprintf("%d hidden col(s)", len(t.hidden))))
@@ -1517,18 +1898,39 @@ func (t *tableTab) footer(th Theme, W int) string {
 		if t.unordered {
 			parts = append(parts, th.Warn.Render("no fixed order"))
 		}
+		if t.pageSort != "" {
+			parts = append(parts, th.Warn.Render("only this page sorted"))
+		}
+		sep := th.Dim.Render(" · ")
+		if t.unordered || t.pageSort != "" || t.behind {
+			short = strings.Join(parts, sep)
+		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))
 		}
 		if t.offset > 0 || t.hasNextPage() {
 			parts = append(parts, th.chips(t.keyFor("page_settings"), "pages"))
 		}
-		right = strings.Join(parts, th.Dim.Render(" · "))
+		right = strings.Join(parts, sep)
+	}
+	if (t.view == viewStructure || t.view == viewIndex) && t.moved != nil && !t.ws.applying {
+		what := th.chips(t.keyFor("commit"), "carry over or discard")
+		if !t.structPending() { // its edits were taken back meanwhile
+			what = th.chips(t.keyFor("reload_tab"), "reload")
+		}
+		short = th.Warn.Render("table changed meanwhile")
+		right = short + "  " + what
 	}
 	gap := W - width(left) - width(right) - 1
 	if gap < 1 { // not enough room for the keys: names only, the frame hint still lists the keys
-		left = th.segmented(names, nil, active)
+		left = draw(nil, 0, len(names))
 		gap = W - width(left) - width(right) - 1
+	}
+	if gap < 1 && short != "" {
+		if right, gap = short, W-width(left)-width(short)-1; gap < 1 {
+			left = draw(nil, active, active+1)
+			gap = W - width(left) - width(right) - 1
+		}
 	}
 	if gap < 1 {
 		return fit(left+" "+right, W)
@@ -1539,24 +1941,106 @@ func (t *tableTab) footer(th Theme, W int) string {
 // Hint is shown in the frame's bottom edge: the keys that matter for the current view.
 func (t *tableTab) Hint(th Theme) string {
 	km := t.ws.a.d.Keys
+	if g := t.hintGrid(); g != nil && g.Editing() {
+		return th.chips(cellEditKeys...)
+	}
+	enter := t.enterDoes()
 	switch {
 	case t.view == viewData && t.showFilters && t.fb.focus:
 		return th.chips("↵", "apply", "Tab", "field", "Space", "pick", "M-n", "add", "Esc", "hide")
-	case t.view == viewData && t.noEdits(): // nothing to edit or commit (T-P3-14)
-		return th.chips("↵", "quick look", "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
+	case t.view == viewData && !t.editable(): // nothing to edit or commit (T-P3-14)
+		return th.chips(keyIf("↵", enter), enter, "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
 	case t.view == viewData:
-		return th.chips("↵", "edit", "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
+		return th.chips(keyIf("↵", enter), enter, "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
 	case (t.view == viewStructure || t.view == viewIndex) && t.noDesign():
 		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
-		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
+		return th.chips(keyIf("↵", enter), enter, boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
+	}
+	return th.chips(t.viewKeys()...)
+}
+
+// cellEditKeys are the key/label pairs of a grid while a cell is typed into.
+var cellEditKeys = []string{"↵", "save", "Tab", "next cell", "Esc", "cancel"}
+
+// searchKeys are those of the search field over a list, in which every letter is typed.
+var searchKeys = []string{"↵", "to the list", "Esc", "clear"}
+
+var consoleFindKeys = []string{"↵", "find", "Esc", "cancel"}
+
+// keyIf is key while it does something, "" (no hint) otherwise.
+func keyIf(key, does string) string {
+	if does == "" {
+		return ""
+	}
+	return key
+}
+
+// hintGrid is the grid the current view shows; nil for text and while the structure loads.
+func (t *tableTab) hintGrid() *Grid {
+	switch t.view {
+	case viewData:
+		return t.grid
+	case viewStructure, viewIndex:
+		return t.editGrid()
+	}
+	return nil
+}
+
+// editable is whether the rows can be edited. grid.Editable is off during a load; the hints say then what holds after it.
+func (t *tableTab) editable() bool {
+	if !t.loading || t.noEdits() {
+		return t.grid.Editable
+	}
+	var shown []db.ResultColumn
+	for _, c := range t.gridCols() {
+		if !t.hidden[c.Name] {
+			shown = append(shown, db.ResultColumn{Name: c.Name})
+		}
+	}
+	return t.cols == nil || t.keyVisible(shown)
+}
+
+// enterDoes names what Enter does on the cursor cell, "" when it does nothing.
+func (t *tableTab) enterDoes() string {
+	g := t.hintGrid()
+	switch {
+	case t.view == viewData && t.loading && g.cur() == nil: // the first rows are on their way
+		return enterOn(t.editable())
+	case t.view == viewData:
+		return g.enterDoes(t.editable())
+	case g == nil || g.cur() == nil || g.cur().State == rowDeleted || !g.Editable:
+		return ""
+	case t.view == viewIndex:
+		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit", icAlgo: "edit", icCond: "edit"}[g.col]
+	}
+	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit", scNum: "column form", scExtra: "column form"}[g.col]
+}
+
+// enterDoes names what Enter does on the cursor cell of a grid of rows: a row marked for deletion is only looked at.
+func (g *Grid) enterDoes(editable bool) string {
+	if g.cur() == nil {
+		return ""
+	}
+	return enterOn(editable && g.cur().State != rowDeleted && g.fixed() == nil)
+}
+
+func enterOn(editable bool) string {
+	if editable {
+		return "edit"
+	}
+	return "quick look"
+}
+
+// viewKeys are the key/label pairs of a view that is only read: DDL, Json and Tree.
+func (t *tableTab) viewKeys() []string {
+	switch {
 	case t.view == viewTree:
-		return th.chips("↵", "fold", "E/C", "expand/collapse all")
+		return []string{"↵", "fold", "E/C", "expand/collapse all"}
+	case t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView):
+		return []string{"j/k", "scroll", "c", "copy", "e", "edit view"}
 	}
-	if t.view == viewDDL && (t.ref.Kind == db.KindView || t.ref.Kind == db.KindMatView) {
-		return th.chips("j/k", "scroll", "c", "copy", "e", "edit view")
-	}
-	return th.chips("j/k", "scroll", "c", "copy")
+	return []string{"j/k", "scroll", "c", "copy"}
 }
 
 func hexDump(b []byte) string {
@@ -1583,6 +2067,9 @@ func prettyValue(s string) string {
 // hasNextPage: the page filled the limit and, when the exact count is known, rows remain after it
 // (a table of exactly limit rows has no empty second page).
 func (t *tableTab) hasNextPage() bool {
+	if t.walked != nil { // the offset of such a page is not counted again when rows before it come or go
+		return t.walked.More
+	}
 	if t.loadedRows < t.limit {
 		return false
 	}

@@ -1,11 +1,13 @@
 package bigquery
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -137,5 +139,144 @@ func TestIntegrationEmulator(t *testing.T) {
 	drop, _ := s.PlanAdmin(db.OpDropObject, db.ObjRef{Schema: "main", Name: name, Kind: db.KindTable}, nil)
 	if err := s.Apply(ctx, drop); err != nil {
 		t.Errorf("drop: %v", err)
+	}
+}
+
+// #410: lists, records and JSON go in from their JSON text and a whole table with them can be read.
+func TestIntegrationNested(t *testing.T) {
+	s, name := openEmulator(t)
+	if _, err := s.Exec(ctx, "CREATE TABLE main."+name+" (id INT64, a ARRAY<INT64>, n ARRAY<STRUCT<k STRING, v ARRAY<INT64>, r STRUCT<b BOOL, j JSON>>>, j JSON)", 0); err != nil {
+		t.Fatal(err)
+	}
+	ref := db.ObjRef{Schema: "main", Name: name}
+	want := []any{int64(1), "[1,9007199254740993]", `[{"k":"it's \"x\"","v":[7],"r":{"b":true,"j":{"q":[1.5,null]}}},{"k":null,"v":[],"r":null}]`, `{"a":"b"}`}
+	var set []db.KeyVal
+	for i, c := range []string{"id", "a", "n", "j"} {
+		set = append(set, db.KeyVal{Col: c, Val: want[i]})
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: ref, Set: set}, {Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: int64(1)}, {Col: "a", Val: "[]"}, {Col: "n", Val: db.Null}, {Col: "j", Val: db.Null}}}})
+	if err == nil {
+		err = s.Apply(ctx, st)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]any
+	err = db.StreamRows(ctx, s, db.RowQuery{ObjRef: ref}, func(r *db.Result) error { rows = append(rows, r.Rows...); return nil })
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("%v %v", rows, err)
+	}
+	if rows[0][1] == "[]" {
+		rows[0], rows[1] = rows[1], rows[0]
+	}
+	if fmt.Sprint(rows[0]) != fmt.Sprint(want) || fmt.Sprint(rows[1]) != "[1 [] [] <nil>]" {
+		t.Errorf("got  %v\nwant %v", rows, want)
+	}
+}
+
+// A block goes to the server whole, so that nothing in it runs when its condition is false (#583).
+func TestIntegrationBlocks(t *testing.T) {
+	s, name := openEmulator(t)
+	run := func(text string) (last *db.Result) {
+		t.Helper()
+		for _, st := range db.Split("bigquery", text) {
+			var err error
+			if last, err = s.Exec(ctx, st.Text, 0); err != nil {
+				t.Fatalf("%s: %v", st.Text, err)
+			}
+		}
+		return last
+	}
+	run("CREATE TABLE main." + name + " (id INT64); INSERT INTO main." + name + " VALUES (1), (2)")
+	run("IF FALSE THEN SELECT 1; DELETE FROM main." + name + " WHERE TRUE; END IF; WHILE FALSE DO SELECT 1; DELETE FROM main." + name + " WHERE TRUE; END WHILE")
+	run("BEGIN SELECT 1; DELETE FROM main." + name + " WHERE id = 1; END;")
+	if res := run("SELECT id FROM main." + name); len(res.Rows) != 1 || res.Rows[0][0] != int64(2) {
+		t.Errorf("rows left: %v", res.Rows)
+	}
+}
+
+// #860: a row without a key is found by all of its values, also the lists, records and JSON, and only when it is the only one.
+func TestIntegrationKeylessEdits(t *testing.T) {
+	s, name := openEmulator(t)
+	run := func(text string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, text, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		return r
+	}
+	run("CREATE TABLE main." + name + " (id INT64, name STRING, tags ARRAY<STRING>, s STRUCT<a INT64, b STRING>, j JSON, ts TIMESTAMP, f FLOAT64)")
+	run("INSERT INTO main." + name + ` VALUES (1, 'a', ['x','it\'s'], STRUCT(1,'q'), JSON '{"a":1,"b":[1.5]}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(1, 'a', ['x','y'], STRUCT(1,'q'), JSON '{"a":1,"b":[1.5]}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(1, 'a', ['x','it\'s'], STRUCT(1,'q'), JSON '{"a":2}', TIMESTAMP '2024-01-01 00:00:00.123456+00', 1.5),
+		(2, 'twice', [], NULL, NULL, NULL, NULL), (2, 'twice', [], NULL, NULL, NULL, NULL), (3, 'empty', [], NULL, NULL, NULL, NULL)`)
+	ref := db.ObjRef{Schema: "main", Name: name}
+	find := func(match func(r []any) bool) (key []db.KeyVal) {
+		t.Helper()
+		res, err := s.Rows(ctx, db.RowQuery{ObjRef: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range res.Rows {
+			if match(r) {
+				key = nil
+				for i, c := range res.Columns {
+					v := r[i]
+					if at, ok := v.(time.Time); ok { // the browser sends the text of the cell
+						v = db.FormatValue(at)
+					}
+					if v == nil {
+						v = db.Null
+					}
+					key = append(key, db.KeyVal{Col: c.Name, Val: v})
+				}
+			}
+		}
+		if key == nil {
+			t.Fatalf("no such row in %v", res.Rows)
+		}
+		return key
+	}
+	apply := func(c db.Change) error {
+		t.Helper()
+		c.ObjRef = ref
+		st, err := s.Plan([]db.Change{c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Apply(ctx, st)
+	}
+	first := func(r []any) bool {
+		return r[0] == int64(1) && r[2] == `["x","it's"]` && r[4] == `{"a":1,"b":[1.5]}`
+	}
+	if err := apply(db.Change{Kind: db.Update, Key: find(first), Set: []db.KeyVal{{Col: "name", Val: "zz"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := run("SELECT COUNT(*) FROM main." + name + " WHERE name = 'zz'").Rows[0][0]; n != int64(1) {
+		t.Errorf("%v rows were changed", n)
+	}
+	// the lists, records and JSON themselves
+	if err := apply(db.Change{Kind: db.Update, Key: find(first), Set: []db.KeyVal{{Col: "tags", Val: `["p","q","r"]`}, {Col: "s", Val: `{"a":5,"b":null}`}, {Col: "j", Val: `{"n":[1]}`}}}); err != nil {
+		t.Fatal(err)
+	}
+	find(func(r []any) bool {
+		return r[1] == "zz" && r[2] == `["p","q","r"]` && r[3] == `{"a":5,"b":null}` && r[4] == `{"n":[1]}`
+	})
+	for _, kind := range []db.ChangeKind{db.Update, db.Delete} {
+		err := apply(db.Change{Kind: kind, Key: find(func(r []any) bool { return r[1] == "twice" }), Set: []db.KeyVal{{Col: "name", Val: "no"}}})
+		if err == nil || !strings.Contains(err.Error(), "2 rows have these values") {
+			t.Errorf("two equal rows: %v", err)
+		}
+	}
+	gone := find(func(r []any) bool { return r[1] == "empty" })
+	if err := apply(db.Change{Kind: db.Delete, Key: gone}); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply(db.Change{Kind: db.Delete, Key: gone}); !errors.Is(err, db.ErrRowGone) {
+		t.Errorf("a row that is gone: %v", err)
+	}
+	if n := run("SELECT COUNT(*) FROM main." + name).Rows[0][0]; n != int64(5) {
+		t.Errorf("%v rows are left", n)
 	}
 }

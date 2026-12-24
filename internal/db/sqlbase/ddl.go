@@ -1,8 +1,11 @@
 package sqlbase
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"manydb/internal/db"
@@ -17,6 +20,11 @@ type DDLRules struct {
 	// ModifyColumn answers the statements that turn old into new (type, NULL, default). Nil = the engine
 	// cannot change a column in place.
 	ModifyColumn func(tbl string, old, new db.Column) ([]string, error)
+	// ModifyColumns takes the place of ModifyColumn where other objects stand in the way of a change (SQL Server). name
+	// answers a column's new name; gone holds the constraints and indexes that the plan drops or makes again by itself.
+	ModifyColumns func(s *Session, tbl string, ref db.ObjRef, changes []ColumnChange, name func(string) string, gone map[string]bool) ([]string, error)
+	// FixedExtra is the part of Column.Extra that ModifyColumn cannot change (identity, computed). Nil = all of it.
+	FixedExtra func(extra string) string
 	// RenameTable is the whole statement. Nil = ALTER TABLE t RENAME TO new.
 	RenameTable func(tbl string, ref db.ObjRef, newName string) string
 	// DropIndex is the whole statement. Nil = DROP INDEX name (schema-qualified).
@@ -27,6 +35,8 @@ type DDLRules struct {
 	FixedConstraints bool
 	// ColumnSQL renders one column definition. Nil = name type [DEFAULT d] [NOT NULL] [extra].
 	ColumnSQL func(c db.Column) string
+	// TableParts are clauses of CREATE TABLE after the columns and the constraints that follow from the columns (SQL Server's PERIOD).
+	TableParts func(t *db.TableDef) []string
 	// Truncate empties a table. Nil = TRUNCATE TABLE t.
 	Truncate func(tbl string) []string
 	// Clone copies a table's structure (and rows). Nil = CREATE TABLE dst AS SELECT * FROM src [WHERE 1 = 0].
@@ -36,11 +46,18 @@ type DDLRules struct {
 	// NoIndexWhere: partial indexes do not exist; NoFKActions: ON UPDATE is not accepted (Oracle).
 	NoIndexWhere bool
 	NoFKUpdate   bool
+	// IndexKey refuses an entry of an index that is no column and that the engine would take for something else.
+	IndexKey func(entry string) error
 	// NoIndexes: there is no CREATE INDEX at all (Snowflake, BigQuery).
 	NoIndexes bool
+	// KeySQL is the PRIMARY KEY clause of t with what a schema diff read about it, "" = the columns alone. Nil = never more.
+	KeySQL func(t *db.TableDef) string
 	// KeySuffix follows a PRIMARY KEY or FOREIGN KEY clause: " NOT ENFORCED" on BigQuery, which accepts no other kind.
 	KeySuffix string
 }
+
+// ColumnChange is a change of an existing column: Old under the name the server has, New under its new one.
+type ColumnChange struct{ Old, New db.Column }
 
 var kindKeyword = map[db.Kind]string{db.KindTable: "TABLE", db.KindView: "VIEW", db.KindMatView: "MATERIALIZED VIEW",
 	db.KindFunction: "FUNCTION", db.KindProcedure: "PROCEDURE", db.KindSequence: "SEQUENCE"}
@@ -74,8 +91,7 @@ func (s *Session) truncate(tbl string) []string {
 }
 
 func (s *Session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
-	if c := s.E.Caps; c.NoDrop && (op == db.OpDropObject || op == db.OpTruncate) || c.NoDesign && (op == db.OpClone || op == db.OpRenameObject) ||
-		c.NoDatabases && (op == db.OpCreateDatabase || op == db.OpDropDatabase || op == db.OpRenameDatabase) {
+	if c := s.E.Caps; c.NoDrop && (op == db.OpDropObject || op == db.OpTruncate) || c.NoDesign && (op == db.OpClone || op == db.OpRenameObject) {
 		return nil, fmt.Errorf("manydb cannot do this on %s (%s): use a statement in the editor", s.E.Label, op)
 	}
 	if s.E.Admin != nil {
@@ -202,6 +218,28 @@ func (s *Session) fkSQL(fk db.ForeignKey) string {
 	return t
 }
 
+// uniqueSQL is the UNIQUE constraint that ix stands behind.
+func (s *Session) uniqueSQL(ix db.Index) string {
+	return "CONSTRAINT " + s.q(ix.Name) + " " + ix.Constraint + " (" + s.keyList(ix.Columns) + ")"
+}
+
+// keyList is quoteList for a key whose parts can have a direction: "a DESC".
+func (s *Session) keyList(cols []string) string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		base, desc := strings.CutSuffix(c, " DESC")
+		if out[i] = s.q(base); desc {
+			out[i] += " DESC"
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func (s *Session) checkSQL(c db.Check) string { return "CONSTRAINT " + s.q(c.Name) + " " + c.Def }
+
+// IndexSQL is indexSQL for the engines' own planners.
+func (s *Session) IndexSQL(t *db.TableDef, ix db.Index) (string, error) { return s.indexSQL(t, ix) }
+
 // indexSQL renders CREATE INDEX; entries that are not table columns are expressions and stay raw.
 func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	if s.E.NoIndexes {
@@ -219,22 +257,55 @@ func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	}
 	cols := make([]string, len(ix.Columns))
 	for i, c := range ix.Columns {
-		if cols[i] = c; isCol[c] {
-			cols[i] = s.q(c)
+		base, rest := db.KeyPart(c)
+		if isCol[c] {
+			base, rest = c, ""
+		}
+		if cols[i] = c; isCol[base] {
+			cols[i] = s.q(base) + rest
+		} else if s.E.IndexKey != nil {
+			if err := s.E.IndexKey(c); err != nil {
+				return "", fmt.Errorf("index %q: %w", ix.Name, err)
+			}
 		}
 	}
 	out := "CREATE "
 	if ix.Unique {
 		out += "UNIQUE "
 	}
-	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")"
+	if clustered(ix) {
+		out += "CLUSTERED "
+	}
+	carried, with := s.indexOptions(ix)
+	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")" + carried
 	if strings.TrimSpace(ix.Condition) != "" {
 		if s.E.NoIndexWhere {
 			return "", fmt.Errorf("%s has no partial indexes (index %q has a condition)", s.E.Label, ix.Name)
 		}
 		out += " WHERE " + ix.Condition
 	}
-	return out, nil
+	return out + with, nil
+}
+
+var carriedRe = regexp.MustCompile(`^INCLUDE \(((?:"(?:[^"]|"")*"|[^")])*)\) ?`)
+
+// indexOptions are the parts of the Options of an index that stand before and behind its WHERE: the columns that it only carries,
+// under the engine's own quotes, and what follows WITH.
+func (s *Session) indexOptions(ix db.Index) (carried, with string) {
+	m := carriedRe.FindStringSubmatch(ix.Options)
+	if m == nil {
+		m = []string{"", ""}
+	}
+	cols := slices.DeleteFunc(db.SplitKeys(m[1], func(string) bool { return true }), func(c string) bool { // one that a form made part of the key
+		return slices.ContainsFunc(ix.Columns, func(k string) bool { base, _ := db.KeyPart(k); return k == c || base == c })
+	})
+	if len(cols) > 0 {
+		carried = " INCLUDE (" + s.quoteList(cols) + ")"
+	}
+	if rest := strings.TrimSpace(ix.Options[len(m[0]):]); rest != "" {
+		with = " " + rest
+	}
+	return carried, with
 }
 
 func pkOf(t *db.TableDef) []string {
@@ -251,18 +322,69 @@ func pkOf(t *db.TableDef) []string {
 }
 
 func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	old, new = plainKind(old), plainKind(new)
+	out, err := s.planTable(old, new)
+	if err != nil || s.E.PlanSettings == nil || new.Settings == nil || old != nil && (old.Settings == nil || !new.Exact) {
+		return out, err
+	}
+	n := *new
+	n.Schema = cmp.Or(n.Schema, s.CurrentSchema())
+	return s.E.PlanSettings(s, old, &n, out)
+}
+
+// plainKind is t with those indexes NONCLUSTERED whose kind a schema diff leaves as it is, on both of its sides.
+func plainKind(t *db.TableDef) *db.TableDef {
+	if t == nil || len(t.Keep) == 0 {
+		return t
+	}
+	n := *t
+	n.Indexes = slices.Clone(t.Indexes)
+	for i, x := range n.Indexes {
+		if t.Keep["CLUSTERED "+x.Name] {
+			n.Indexes[i].Algorithm = "nonclustered"
+		}
+	}
+	return &n
+}
+
+func clustered(x db.Index) bool { return strings.EqualFold(x.Algorithm, "clustered") }
+
+func (s *Session) primaryKey(t *db.TableDef, cols []string) string {
+	if s.E.KeySQL != nil {
+		if text := s.E.KeySQL(t); text != "" {
+			return text
+		}
+	}
+	return "PRIMARY KEY (" + s.quoteList(cols) + ")"
+}
+
+func (s *Session) planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if s.E.Caps.NoDesign {
 		return nil, fmt.Errorf("%s has no table designer: use a statement in the editor", s.E.Label)
 	}
 	if new == nil {
 		return nil, errors.New("no table definition")
 	}
+	if s.E.PlanTable != nil {
+		if out, handled, err := s.E.PlanTable(s, old, new); handled || err != nil {
+			return out, err
+		}
+	}
+	if old != nil {
+		return s.PlanAlter(old, new)
+	}
 	n := *new
 	if n.Schema == "" && s.E.Caps.Schemas {
 		n.Schema = s.CurrentSchema()
 	}
-	if old == nil {
-		return s.planCreate(&n, true)
+	return s.planCreate(&n, true)
+}
+
+// PlanAlter is the part of PlanTable for a table that is there, without the engine's own PlanTable, which calls it.
+func (s *Session) PlanAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	n := *new
+	if n.Schema == "" && s.E.Caps.Schemas {
+		n.Schema = s.CurrentSchema()
 	}
 	o := *old
 	if o.Schema == "" {
@@ -285,14 +407,27 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 		parts = append(parts, "  "+s.columnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
-		parts = append(parts, "  PRIMARY KEY ("+s.quoteList(pk)+")"+s.E.KeySuffix)
+		parts = append(parts, "  "+s.primaryKey(t, pk)+s.E.KeySuffix)
+	}
+	for _, ix := range t.Indexes {
+		if ix.Constraint != "" && !ix.Primary {
+			parts = append(parts, "  "+s.uniqueSQL(ix))
+		}
 	}
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+s.fkSQL(fk)+s.E.KeySuffix)
 	}
+	for _, c := range t.Checks {
+		parts = append(parts, "  "+s.checkSQL(c))
+	}
+	if s.E.TableParts != nil {
+		for _, p := range s.E.TableParts(t) {
+			parts = append(parts, "  "+p)
+		}
+	}
 	out := stmts("CREATE TABLE " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (\n" + strings.Join(parts, ",\n") + "\n)")
 	for _, ix := range t.Indexes {
-		if ix.Primary {
+		if ix.Primary || ix.Constraint != "" {
 			continue
 		}
 		text, err := s.indexSQL(t, ix)
@@ -333,7 +468,7 @@ func fkEqual(a, b db.ForeignKey) bool {
 }
 
 func indexEqual(a, b db.Index) bool {
-	return same(a.Columns, b.Columns) && a.Unique == b.Unique && strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition)
+	return same(a.Columns, b.Columns) && a.Unique == b.Unique && strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition) && a.Options == b.Options
 }
 
 func defOf(c db.Column) string {
@@ -350,13 +485,25 @@ func ColumnChanged(a, b db.Column) bool {
 
 // planAlter orders statements so dependents go first: foreign keys, key and indexes drop, columns drop, rename,
 // change and add, then key, indexes and foreign keys are added and the table is renamed last.
+//
+// A constraint or an index that is dropped, renamed columns and what is added after them have an Undo, for an engine where each
+// statement commits: a refused new key must not cost the table the old one. An Undo runs when those after it are undone, so it
+// writes the columns as they were called at that point.
 func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	was := old // with the names the columns have now
 	old, new = db.FollowRenames(old, new)
 	var out []db.Statement
 	ref := db.ObjRef{Schema: old.Schema, Name: old.Name, Kind: db.KindTable}
 	tbl := s.E.Dialect.QualifiedName(ref)
 	add := func(text string) { out = append(out, db.Statement{Text: text}) }
 	alter := func(clause string) { add("ALTER TABLE " + tbl + " " + clause) }
+	undo := func(text string) { out[len(out)-1].Undo = text }
+	dropIndex := func(name string) string {
+		if s.E.DropIndex != nil {
+			return s.E.DropIndex(tbl, ref, name)
+		}
+		return "DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: name})
+	}
 	fixed := func(what string) error {
 		return fmt.Errorf("%s cannot change %s of an existing table: create a new table and copy the rows", s.E.Label, what)
 	}
@@ -367,6 +514,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	kept := map[string]bool{}
 	renamed := map[string]string{}
+	gone := map[string]bool{} // constraints and indexes dropped here (see ModifyColumns)
 	for _, c := range new.Columns {
 		if c.OrigName == "" {
 			continue
@@ -382,7 +530,7 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	for _, fk := range new.ForeignKeys {
 		newFK[fk.Name] = fk
 	}
-	for _, fk := range old.ForeignKeys {
+	for i, fk := range old.ForeignKeys {
 		if nf, ok := newFK[fk.Name]; !ok || !fkEqual(fk, nf) {
 			if s.E.FixedConstraints {
 				return nil, fixed("the foreign keys")
@@ -391,6 +539,8 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("a foreign key without a name cannot be dropped")
 			}
 			alter("DROP CONSTRAINT " + s.q(fk.Name))
+			undo("ALTER TABLE " + tbl + " ADD " + s.fkSQL(was.ForeignKeys[i]) + s.E.KeySuffix)
+			gone[fk.Name] = true
 		}
 	}
 
@@ -412,6 +562,11 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, err
 			}
 			alter(clause)
+			named := ""
+			if i := slices.IndexFunc(old.Indexes, func(x db.Index) bool { return x.Primary }); i >= 0 && old.Indexes[i].Name != "" && !strings.HasPrefix(old.Indexes[i].Name, "SYS_") {
+				named = "CONSTRAINT " + s.q(old.Indexes[i].Name) + " "
+			}
+			undo("ALTER TABLE " + tbl + " ADD " + named + "PRIMARY KEY (" + s.quoteList(pkOf(was)) + ")" + s.E.KeySuffix)
 		} else {
 			name := ""
 			for _, ix := range old.Indexes {
@@ -423,6 +578,16 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, errors.New("the primary key's constraint name is not known: drop it in the SQL editor")
 			}
 			alter("DROP CONSTRAINT " + s.q(name))
+			undo("ALTER TABLE " + tbl + " ADD CONSTRAINT " + s.q(name) + " PRIMARY KEY (" + s.quoteList(pkOf(was)) + ")" + s.E.KeySuffix)
+			gone[name] = true
+		}
+	}
+
+	for _, c := range old.Checks {
+		if new.Exact && !slices.Contains(new.Checks, c) {
+			alter("DROP CONSTRAINT " + s.q(c.Name))
+			undo("ALTER TABLE " + tbl + " ADD " + s.checkSQL(c))
+			gone[c.Name] = true
 		}
 	}
 
@@ -431,14 +596,25 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
-	for _, ix := range old.Indexes {
-		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
-			if s.E.DropIndex != nil {
-				add(s.E.DropIndex(tbl, ref, ix.Name))
-			} else {
-				add("DROP INDEX " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: old.Schema, Name: ix.Name}))
+	stays := map[string]string{} // a UNIQUE constraint with other columns is made as one again
+	for i, ix := range old.Indexes {
+		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx) || new.Exact && ix.Constraint == "" && clustered(ix) != clustered(nx)) {
+			if ix.Constraint != "" { // its index goes with it, and only so
+				if s.E.FixedConstraints {
+					return nil, fixed("the unique constraints")
+				}
+				alter("DROP CONSTRAINT " + s.q(ix.Name))
+				undo("ALTER TABLE " + tbl + " ADD " + s.uniqueSQL(was.Indexes[i]))
+				if dropped[ix.Name], gone[ix.Name] = true, true; ok && nx.Unique && nx.Condition == "" {
+					stays[ix.Name] = ix.Constraint
+				}
+				continue
 			}
-			dropped[ix.Name] = true
+			add(dropIndex(ix.Name))
+			if text, err := s.indexSQL(was, was.Indexes[i]); err == nil {
+				undo(text)
+			}
+			dropped[ix.Name], gone[ix.Name] = true, true
 		}
 	}
 
@@ -447,17 +623,21 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			alter("DROP COLUMN " + s.q(c.Name))
 		}
 	}
-	for _, r := range db.RenameOrder(new) {
+	renameColumn := func(from, to string) string {
 		if s.E.RenameColumn != nil {
-			add(s.E.RenameColumn(tbl, ref, r[0], r[1]))
-		} else {
-			alter("RENAME COLUMN " + s.q(r[0]) + " TO " + s.q(r[1]))
+			return s.E.RenameColumn(tbl, ref, from, to)
 		}
+		return "ALTER TABLE " + tbl + " RENAME COLUMN " + s.q(from) + " TO " + s.q(to)
+	}
+	for _, r := range db.RenameOrder(new) {
+		add(renameColumn(r[0], r[1]))
+		undo(renameColumn(r[1], r[0]))
 	}
 	addKW := s.E.AddColumn
 	if addKW == "" {
 		addKW = "ADD COLUMN"
 	}
+	var changes []ColumnChange
 	for _, c := range new.Columns {
 		if c.OrigName == "" {
 			if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
@@ -467,10 +647,18 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 			continue
 		}
 		oc := oldCols[c.OrigName]
-		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
+		fixedExtra := s.E.FixedExtra
+		if fixedExtra == nil {
+			fixedExtra = strings.TrimSpace
+		}
+		if !strings.EqualFold(fixedExtra(oc.Extra), fixedExtra(c.Extra)) {
 			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
 		}
-		if !ColumnChanged(oc, c) {
+		if !ColumnChanged(oc, c) && (s.E.FixedExtra == nil || strings.TrimSpace(oc.Extra) == strings.TrimSpace(c.Extra)) {
+			continue
+		}
+		if s.E.ModifyColumns != nil {
+			changes = append(changes, ColumnChange{oc, c})
 			continue
 		}
 		if s.E.ModifyColumn == nil {
@@ -486,8 +674,25 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 
+	if len(changes) > 0 {
+		texts, err := s.E.ModifyColumns(s, tbl, ref, changes, func(col string) string { return cmp.Or(renamed[col], col) }, gone)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, stmts(texts...)...)
+	}
+
 	if pkChanged && len(newPK) > 0 {
-		alter("ADD PRIMARY KEY (" + s.quoteList(newPK) + ")")
+		named := "" // so that a down script knows it
+		if i := slices.IndexFunc(new.Indexes, func(x db.Index) bool { return x.Primary && x.Name != "" }); i >= 0 && new.Exact && s.E.KeySQL != nil {
+			named = "CONSTRAINT " + s.q(new.Indexes[i].Name) + " "
+		}
+		alter("ADD " + named + s.primaryKey(new, newPK))
+		if s.E.DropPK != nil {
+			if clause, err := s.E.DropPK(old); err == nil {
+				undo("ALTER TABLE " + tbl + " " + clause)
+			}
+		}
 	}
 	oldIx := map[string]bool{}
 	for _, ix := range old.Indexes {
@@ -496,11 +701,26 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	cur := &db.TableDef{Schema: old.Schema, Name: old.Name, Columns: new.Columns} // still under the old name
 	for _, ix := range new.Indexes {
 		if !ix.Primary && !(ix.Name != "" && oldIx[ix.Name]) {
+			if ix.Constraint = cmp.Or(ix.Constraint, stays[ix.Name]); ix.Constraint != "" {
+				if s.E.FixedConstraints {
+					return nil, fixed("the unique constraints")
+				}
+				alter("ADD " + s.uniqueSQL(ix))
+				undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(ix.Name))
+				continue
+			}
 			text, err := s.indexSQL(cur, ix)
 			if err != nil {
 				return nil, err
 			}
 			add(text)
+			undo(dropIndex(ix.Name))
+		}
+	}
+	for _, c := range new.Checks {
+		if new.Exact && !slices.Contains(old.Checks, c) {
+			alter("ADD " + s.checkSQL(c))
+			undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(c.Name))
 		}
 	}
 	oldFK := map[string]db.ForeignKey{}
@@ -513,6 +733,9 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 				return nil, fixed("the foreign keys")
 			}
 			alter("ADD " + s.fkSQL(fk))
+			if fk.Name != "" {
+				undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(fk.Name))
+			}
 		}
 	}
 	if new.Name != old.Name {

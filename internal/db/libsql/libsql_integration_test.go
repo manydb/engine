@@ -78,6 +78,19 @@ func TestRealServer(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(r.Rows, want) {
 		t.Errorf("%#v %v", r, err)
 	}
+	bytes := db.FilterSet{Filters: []db.Filter{{Column: "b", Op: "=", Value: `\x00ff`, Enabled: true}}}
+	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: bytes}); err != nil || len(r.Rows) != 1 || r.Rows[0][0] != int64(1) {
+		t.Errorf("a blob by the text its cell shows: %+v %v", r, err)
+	}
+	exec("DROP VIEW IF EXISTS it_n")
+	exec("CREATE VIEW it_n AS SELECT id * 2 AS n FROM it_t")
+	defer exec("DROP VIEW it_n")
+	for _, f := range []db.Filter{{Column: "n", Op: "=", Value: "4"}, {Column: "n", Op: ">", Value: "4"}, {Column: "n", Op: "<", Value: "2.5"}} {
+		f.Enabled = true
+		if r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "it_n"}, Filters: db.FilterSet{Filters: []db.Filter{f}}}); err != nil || len(r.Rows) != 1 {
+			t.Errorf("computed column %s %s: %+v %v", f.Op, f.Value, r, err)
+		}
+	}
 	key := []db.KeyVal{{Col: "id", Val: int64(1)}}
 	err = apply(db.Change{Kind: db.Update, ObjRef: ref, Key: key, Set: []db.KeyVal{{Col: "s", Val: "lost"}}}, db.Change{Kind: db.Insert, ObjRef: ref, Set: []db.KeyVal{{Col: "id", Val: "2"}}})
 	if err == nil || !strings.Contains(err.Error(), "UNIQUE") {
@@ -124,5 +137,74 @@ func TestRealServer(t *testing.T) {
 	defer ro.Close()
 	if _, err := ro.Exec(ctx, "DELETE FROM it_t", 0); err == nil {
 		t.Error("read_only let a DELETE through")
+	}
+}
+
+// TestRealServerSchemaDiff plans and sends a change that needs the table made again, over the pipeline endpoint.
+func TestRealServerSchemaDiff(t *testing.T) {
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
+	}
+	url := os.Getenv("MANYDB_TEST_URL_LIBSQL")
+	if url == "" {
+		url = "libsql://127.0.0.1:58080"
+	}
+	c, err := config.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := db.Lookup(config.LibSQL)
+	s, err := d.Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	exec := func(q string) *db.Result {
+		t.Helper()
+		r, err := s.Exec(ctx, q, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return r
+	}
+	ref := db.ObjRef{Name: "it_diff", Kind: db.KindTable}
+	def := func(create ...string) *db.TableDef {
+		t.Helper()
+		exec("DROP TABLE IF EXISTS it_diff")
+		for _, q := range create {
+			exec(q)
+		}
+		out := &db.TableDef{Name: ref.Name}
+		var err error
+		if out.Columns, err = s.Columns(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if out.Indexes, err = s.Indexes(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if out.Source, err = s.(db.TableSourcer).TableSource(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	defer exec("DROP TABLE IF EXISTS it_diff")
+	want := def("CREATE TABLE it_diff (id INTEGER PRIMARY KEY, a TEXT DEFAULT (lower('Q')), b INT AS (id * 2), c TEXT UNIQUE)", "CREATE INDEX it_diff_a ON it_diff (lower(a))")
+	have := def("CREATE TABLE it_diff (id INTEGER PRIMARY KEY, a INT)", "INSERT INTO it_diff VALUES (1, 10), (2, 20)")
+	st, err := s.PlanTable(have, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatalf("%v\n%v", err, st)
+	}
+	if got := exec("SELECT id, a, b FROM it_diff ORDER BY id").Rows; !reflect.DeepEqual(got, [][]any{{int64(1), "10", int64(2)}, {int64(2), "20", int64(4)}}) {
+		t.Error(got)
+	}
+	now := &db.TableDef{Name: ref.Name}
+	now.Columns, _ = s.Columns(ctx, ref)
+	now.Indexes, _ = s.Indexes(ctx, ref)
+	now.Source, _ = s.(db.TableSourcer).TableSource(ctx, ref)
+	if st, err := s.PlanTable(now, want); err != nil || len(st) > 0 {
+		t.Errorf("a second diff: %v %v", st, err)
 	}
 }

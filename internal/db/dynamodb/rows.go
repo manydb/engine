@@ -3,7 +3,9 @@ package dynamodb
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +66,7 @@ type readPlan struct {
 	query   bool
 	keyCond string
 	filter  string
+	search  []db.Filter // looked for in the items themselves, see searches
 	proj    string
 	e       *expr
 	forward bool
@@ -422,6 +425,10 @@ func buildRead(m *tableMeta, fs db.FilterSet, cols []string, sorts []db.Sort) (*
 			}
 			c, err = rawCond(e, f.Value)
 		case db.AnyColumn:
+			if searches(f.Op) && (!fs.Or || len(act) == 1) {
+				p.search = append(p.search, f)
+				continue
+			}
 			c, err = anyCond(m, e, f, p.query) // a Query filter may not name key attributes
 		default:
 			c, err = colCond(m, e, f.Column, f)
@@ -436,7 +443,7 @@ func buildRead(m *tableMeta, fs db.FilterSet, cols []string, sorts []db.Sort) (*
 		join = " OR "
 	}
 	p.filter = strings.Join(parts, join)
-	if len(cols) > 0 {
+	if len(cols) > 0 && len(p.search) == 0 { // a search looks into the whole item
 		ph := make([]string, len(cols))
 		for i, c := range cols {
 			ph[i] = e.name(c)
@@ -489,7 +496,7 @@ func (s *session) page(ctx context.Context, table string, p *readPlan, start map
 	}
 	sel := types.SelectAllAttributes
 	proj := strPtr(p.proj)
-	if count {
+	if count && len(p.search) == 0 {
 		sel, proj = types.SelectCount, nil
 	} else if proj != nil {
 		sel = types.SelectSpecificAttributes
@@ -501,14 +508,14 @@ func (s *session) page(ctx context.Context, table string, p *readPlan, start map
 		if err != nil {
 			return nil, wrap("query "+table, err)
 		}
-		return &pageOut{items: out.Items, last: out.LastEvaluatedKey, count: int(out.Count)}, nil
+		return p.found(out.Items, out.LastEvaluatedKey, out.Count), nil
 	}
 	out, err := cl.Scan(ctx, &dynamodb.ScanInput{TableName: aws.String(table), FilterExpression: strPtr(p.filter), ProjectionExpression: proj,
 		ExpressionAttributeNames: nilIfEmptyN(p.e.names), ExpressionAttributeValues: nilIfEmptyV(p.e.vals), ExclusiveStartKey: start, Limit: lim, Select: sel})
 	if err != nil {
 		return nil, wrap("scan "+table, err)
 	}
-	return &pageOut{items: out.Items, last: out.LastEvaluatedKey, count: int(out.Count)}, nil
+	return p.found(out.Items, out.LastEvaluatedKey, out.Count), nil
 }
 
 // pageMark: the items of a read from offset on follow the item with this key.
@@ -520,7 +527,7 @@ type pageMark struct {
 // signature tells apart the reads that pageMarks belong to: the same request apart from its start.
 func (p *readPlan) signature(table string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%q %t %t %q %q %v", table, p.query, p.forward, p.keyCond, p.filter, p.e.names)
+	fmt.Fprintf(&b, "%q %t %t %q %q %#v %v", table, p.query, p.forward, p.keyCond, p.filter, p.search, p.e.names)
 	for i := range len(p.e.vals) {
 		v := ":v" + strconv.Itoa(i)
 		fmt.Fprintf(&b, " %s=%s", typeName(p.e.vals[v]), literal(p.e.vals[v]))
@@ -585,7 +592,7 @@ func (s *session) fetch(ctx context.Context, m *tableMeta, table string, p *read
 	for {
 		need := skip + want - consumed
 		limit := min(need, 1000)
-		if p.filter != "" {
+		if p.filter != "" || len(p.search) > 0 {
 			limit = min(max(need, 100), 1000) // the limit counts items evaluated, not items kept
 		}
 		out, err := s.page(ctx, table, p, start, limit, false)
@@ -651,11 +658,17 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			}
 		}
 		res.Rows = append(res.Rows, row)
+		if len(p.search) > 0 && len(q.Columns) > 0 { // the page has more than was asked for
+			maps.DeleteFunc(it, func(n string, _ types.AttributeValue) bool { return !slices.Contains(q.Columns, n) })
+		}
 		res.Docs = append(res.Docs, itemJSON(it))
 	}
 	// Only a Query on the sort key is ordered by the server; anything else orders the fetched page.
 	if len(q.Sort) > 0 && !(p.query && m.rng != "" && q.Sort[0].Column == m.rng) {
 		sortPage(res, q.Sort, typ)
+		if more || q.Offset > 0 {
+			res.PageSort = pageSortNote(m, p, q.Sort)
+		}
 	}
 	return res, nil
 }
@@ -695,6 +708,19 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 // ---- client-side ordering of a fetched page --------------------------------------------------
+
+// pageSortNote says that the order of sorts ends with the page; "" when every item of the read has the same value there.
+func pageSortNote(m *tableMeta, p *readPlan, sorts []db.Sort) string {
+	const rest = ": only the rows of this page are in order"
+	switch col := sorts[0].Column; {
+	case p.query && col == m.hash && len(sorts) == 1:
+		return ""
+	case !p.query && col == m.rng:
+		return fmt.Sprintf("DynamoDB sorts by %s only with a filter %s = …%s", col, m.hash, rest)
+	default:
+		return fmt.Sprintf("DynamoDB cannot sort by %s%s", col, rest)
+	}
+}
 
 func sortPage(res *db.Result, sorts []db.Sort, typ []string) {
 	col := make([]int, len(sorts)) // sort position -> column index, -1 when the column is not in the page

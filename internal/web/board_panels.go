@@ -70,6 +70,9 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		return nil, bad("unknown export format %q", format)
 	}
 	sess := ss.o.Sess
+	if err := export.Check(export.Options{Format: export.Format(format), Dialect: sess.Caps().Lexer()}); err != nil {
+		return nil, bad("%v", err)
+	}
 	if !db.IsReadOnly(sess.Caps().Lexer(), p.Query) {
 		return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 	}
@@ -79,15 +82,20 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 	if err := ss.reserve(0); err != nil {
 		return nil, err
 	}
-	o := export.Options{Format: export.Format(format), CSV: s.o.Cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Lexer(), NoHeader: !s.o.Cfg.Export.Header}
+	cfg := s.cfg()
+	o := export.Options{Format: export.Format(format), CSV: cfg.CSV, Gzip: false, Table: p.Title, Dialect: sess.Caps().Lexer(), NoHeader: !cfg.Export.Header}
 	f, err := os.CreateTemp("", "manydb-export-*")
 	if err != nil {
 		return nil, err
 	}
 	j := &job{kind: "export", title: "Export " + p.Title, file: f.Name(), fileName: ss.exportName("", b.Name+"-"+p.Title, export.Ext(o))}
+	o.Note = j.noted
 	id := ss.startJob(j, func(ctx context.Context) error {
-		res, err := board.ExportPanel(ctx, sess, b, p, req.Vals, ss.rowLimit()) // shortcut: capped at the row limit, not paged
+		res, err := board.ExportRows(ctx, sess, b, p, req.Vals)
 		if err == nil {
+			if res.Truncated {
+				j.wasCut(len(res.Rows))
+			}
 			err = export.Write(f, res, o)
 		}
 		if cerr := f.Close(); err == nil {
@@ -168,9 +176,6 @@ func (s *Server) boardPanel(ss *session, r *http.Request) (any, error) {
 		}
 		if !panelRuns(p) {
 			return nil, bad("panel %q is a %s panel: the UI acts on it", p.Title, p.Kind)
-		}
-		if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), p.Query) {
-			return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 		}
 		ctx, cancel := ss.ctx(r)
 		defer cancel()

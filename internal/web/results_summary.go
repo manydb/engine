@@ -12,14 +12,14 @@ const summarizeOver = 100
 // runSummary runs every statement and returns one item (how many ran, how many failed and the rows they touched) and
 // the number that ran. Nothing is cached as editable: a summary shows no grid to edit.
 func (ss *session) runSummary(r *http.Request, sess db.Session, stmts []db.Stmt, limit int, run execRun) (execItem, int) {
-	run = execRun{pin: run.pin, late: run.late} // without the tab: no cursor stays open
+	run = execRun{pin: run.pin, late: run.late, secret: run.secret} // without the tab: no cursor stays open
 	var failed, ran int
 	var rows, got, ms int64
 	var firstErrs []string
 	for _, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, false, run)
 		stop := it.after(ss, run, ran, len(stmts))
-		ran++
+		ran, run.before = ran+1, st.Text
 		ms += it.DurationMs
 		rows += it.Affected
 		if it.HasRows {

@@ -118,7 +118,7 @@ func (w *Workspace) sharedFolders() tea.Cmd {
 		defer cancel()
 		labels, items := folderLabels(fs), make([]pickItem, len(fs))
 		for i, f := range fs {
-			items[i] = pickItem{Label: oneLine(cleanReply(labels[i])), Detail: oneLine(cleanReply(share.Look(ctx, f).Summary)), Value: f}
+			items[i] = pickItem{Label: oneLine(cleanReply(labels[i])), Detail: folderState(ctx, f), Value: f}
 		}
 		return func() tea.Cmd {
 			on := func(do func(share.Folder) tea.Cmd) func(pickItem, bool) tea.Cmd {
@@ -132,7 +132,33 @@ func (w *Workspace) sharedFolders() tea.Cmd {
 			p := &pickerDlg{title: "Shared folders", items: items, hint: "Enter: details   p: pull   u: push…   Esc: close"}
 			p.keys = map[string]func(pickItem, bool) tea.Cmd{"p": on(w.pullShared), "u": on(w.previewPush)}
 			p.onPick = func(it pickItem, _ bool) tea.Cmd { return w.sharedDetails(it.Value.(share.Folder)) }
+			w.sharedList = p
 			a.push(p)
+			return nil
+		}
+	})
+}
+
+func folderState(ctx context.Context, f share.Folder) string {
+	return oneLine(cleanReply(share.Look(ctx, f).Summary))
+}
+
+// lookAgain reads the state of f again for the list of shared folders, when that is still open.
+func (w *Workspace) lookAgain(f share.Folder) tea.Cmd {
+	p := w.sharedList
+	if p == nil || !slices.Contains(w.a.overlays, Overlay(p)) {
+		return nil
+	}
+	return w.liveCmd(func() func() tea.Cmd {
+		ctx, cancel := context.WithTimeout(context.Background(), gitWait)
+		defer cancel()
+		state := folderState(ctx, f)
+		return func() tea.Cmd {
+			for i := range p.items {
+				if p.items[i].Value == f {
+					p.items[i].Detail = state
+				}
+			}
 			return nil
 		}
 	})
@@ -189,12 +215,12 @@ func (w *Workspace) pullShared(f share.Folder) tea.Cmd {
 		return func() tea.Cmd {
 			if err != nil {
 				a.errorDialog("Pull stopped: "+f.Name, cleanErr(err))
-				return nil
+				return w.lookAgain(f)
 			}
 			if len(changed) == 0 {
-				return a.did("%s is up to date", f.Name)
+				return tea.Batch(w.lookAgain(f), a.did("%s is up to date", f.Name))
 			}
-			return tea.Batch(a.readQueries(), a.did("pulled %s: %s changed", f.Name, plural(len(changed), "file")))
+			return tea.Batch(w.lookAgain(f), a.readQueries(), a.did("pulled %s: %s changed", f.Name, plural(len(changed), "file")))
 		}
 	}))
 }
@@ -245,9 +271,9 @@ func (w *Workspace) pushShared(f share.Folder, message, token string) tea.Cmd {
 		return func() tea.Cmd {
 			if err != nil {
 				a.errorDialog("Push stopped: "+f.Name, cleanErr(err))
-				return nil
+				return w.lookAgain(f)
 			}
-			return a.did("%s", oneLine(cleanReply(said)))
+			return tea.Batch(w.lookAgain(f), a.did("%s", oneLine(cleanReply(said))))
 		}
 	}))
 }

@@ -18,6 +18,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/guard"
 	"manydb/internal/keymap"
 	"manydb/internal/mcp"
 	"manydb/internal/schedule"
@@ -30,6 +31,7 @@ type Deps struct {
 	Keys     *keymap.Map
 	Conns    []config.Connection
 	ConnPath string
+	Typed    string // the name of the connection that was given as a URL: ConnPath does not have it until the list is saved
 	CfgPath  string // the config.toml in use (the -config flag); "" = the default location. The settings action opens it.
 	Hist     *store.History
 	Queries  *store.Queries
@@ -59,15 +61,16 @@ type App struct {
 	toastDone   bool                     // it reports something that was done (did)
 	atWork      atomic.Int64             // statements and jobs on their way (see working)
 	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
+	startWarn   string                   // what config.toml had wrong at the start, said again with the first connection
 	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
-	offWork     atomic.Int64             // offLoop work on its way; the tests wait for it
 	writes      writes                   // what is being saved off the loop (offWrite)
 	queries     []store.Query            // the saved queries as last read (readQueries)
 	queriesAt   time.Time
-	queriesBusy int  // reads of them on their way
-	connsBusy   bool // storeConns is saving
-	spin        int  // current spinner frame
-	spinning    bool // a spinner tick is in flight
+	queriesBusy int    // reads of them on their way
+	connsBusy   bool   // storeConns is saving
+	connStamp   string // of the files that d.Conns was read from (lookAgain)
+	spin        int    // current spinner frame
+	spinning    bool   // a spinner tick is in flight
 	nextID      int
 	quit        bool
 	deferred    []wsMsg // async results held back while a dialog is open
@@ -75,11 +78,15 @@ type App struct {
 	mcp         *mcp.Server                   // when [mcp] enabled
 	mcpErr      error                         // the listener could not start
 	pending     map[string]context.CancelFunc // connections being opened (by name): one attempt each, cancellable
+	asked       map[string]int                // by name: touched when the connection was asked for; -1 = reopened at the start
+	touched     int                           // keys, pastes and clicks that went to a pane, not to a dialog
 	sched       *schedule.Runner              // the [[schedule]] runner; nil = none configured
 	schedErr    error                         // why the configured schedules could not be used
 	mcpUI       chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
 	term        termState                     // focus, idle time and mouse state (layout.go)
 	panes       map[string]int                // pane sizes dragged with the mouse (state.json pane_sizes; layoutSized)
+
+	clipAsked, clipAnswered int // reads of the clipboard, and the last one that got an answer
 }
 
 func NewApp(d *Deps) *App {
@@ -134,7 +141,10 @@ func (a *App) mcpServed(err error) {
 }
 
 // StartWith makes the program connect to c as soon as it starts.
-func (a *App) StartWith(c config.Connection) { a.startConn = &c }
+func (a *App) StartWith(c config.Connection) {
+	a.startConn = &c
+	a.welcome.selectConn(c.Name) // where the list is left when it fails: Enter tries this one again, and e edits it
+}
 
 // keepAliveEvery: idle connections are pinged so servers, firewalls and SSH tunnels do not drop them.
 const keepAliveEvery = 30 * time.Second
@@ -176,7 +186,7 @@ func (a *App) Init() tea.Cmd {
 	if a.passcodeSet() { // the app starts locked
 		a.lock()
 	}
-	if themeName(a.d.Cfg.Theme.Name) == "auto" {
+	if a.d.Cfg.Theme.Name == "auto" {
 		cmds = append(cmds, tea.RequestBackgroundColor) // answered by a BackgroundColorMsg
 	}
 	if up := a.d.Update; up != nil && a.d.Cfg.General.AutoUpdate {
@@ -218,6 +228,8 @@ func (a *App) init() tea.Cmd {
 	if a.mcpErr != nil {
 		startup = append(startup, "MCP server could not start: "+a.mcpErr.Error())
 	}
+	startup = append(startup, a.d.Cfg.Warnings...) // also printed to stderr by main
+	a.startWarn = strings.Join(a.d.Cfg.Warnings, "  ·  ")
 	if e := themeError(a.d.Cfg.Theme); e != "" {
 		startup = append(startup, e)
 	}
@@ -240,6 +252,7 @@ func (a *App) init() tea.Cmd {
 		if c, ok := a.connByName(ws.Connection); ok {
 			c.Database = orDefault(ws.Database, c.Database)
 			cmds = append(cmds, a.openConnection(c))
+			a.asked[c.Name] = -1 // the one that is shown first stays in front
 		}
 	}
 	return tea.Batch(append(cmds, a.keepAliveTick())...)
@@ -249,6 +262,9 @@ func (a *App) init() tea.Cmd {
 func (a *App) saveSession() {
 	var last []store.Workspace
 	for _, w := range a.wss {
+		if w.nameNow(); w.saved == nil { // the next start would not find its connection, or another one
+			continue
+		}
 		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.home()})
 	}
 	a.d.State.SetLastSession(last)
@@ -265,6 +281,7 @@ type wsMsg struct { // async result for workspace ws (and optionally one of its 
 
 type connectedMsg struct {
 	name string
+	seen int64 // the renames that name goes by
 	o    *Opened
 	err  error
 }
@@ -312,7 +329,11 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 }
 
 func (a *App) errorDialog(title string, err error) {
-	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(marks(err.Error()), "\n")})
+	lines := strings.Split(marks(err.Error()), "\n")
+	if s := db.AdviceOf(err); s != "" { // what to check first, then the driver's words
+		lines = append([]string{marks(s), ""}, lines...)
+	}
+	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: lines})
 }
 
 func (a *App) ws() *Workspace {
@@ -338,7 +359,9 @@ func (a *App) saveConns() error {
 	}
 	cs, err := writeConns(a.d.ConnPath, a.d.Conns)
 	if err == nil {
+		was := a.d.Conns
 		a.d.Conns = cs
+		a.followConns(was, true) // it deletes nothing itself: what is gone now, another program deleted
 	}
 	return err
 }
@@ -394,13 +417,36 @@ func (a *App) openConnection(c config.Connection) tea.Cmd {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	if a.pending == nil {
-		a.pending = map[string]context.CancelFunc{}
+		a.pending, a.asked = map[string]context.CancelFunc{}, map[string]int{}
 	}
-	a.pending[c.Name] = cancel
+	a.pending[c.Name], a.asked[c.Name] = cancel, a.touched
+	_, seen := a.d.State.NameNow("", 0)
 	return tea.Batch(a.say("connecting to %s…", c.Name), func() tea.Msg {
 		o, err := connect(ctx, c)
-		return connectedMsg{name: c.Name, o: o, err: err}
+		return connectedMsg{name: c.Name, seen: seen, o: o, err: err}
 	})
+}
+
+// elsewhere reports whether the user went on working while name was being connected: its workspace must not take the
+// screen then, or the rest of what is being typed would run as commands there.
+func (a *App) elsewhere(name string) bool {
+	if a.ws() == nil {
+		return a.welcome.searching
+	}
+	return len(a.overlays) > 0 || a.asked[name] != a.touched
+}
+
+// wayTo names the key that shows the last workspace.
+func (a *App) wayTo() string {
+	action := "workspaces"
+	switch last := len(a.wss) - 1; {
+	case a.ws() == nil:
+	case a.active == last-1:
+		action = "next_workspace"
+	case a.active == 0:
+		action = "prev_workspace"
+	}
+	return orDefault(boundKey(a.d.Keys, keymap.Global, action), "the list of workspaces")
 }
 
 // connectTimeout bounds one connection attempt (password prompts and SSH included).
@@ -439,7 +485,7 @@ func (a *App) spinner() string { return spinFrames[a.spin%len(spinFrames)] }
 
 func (a *App) anyBusy() bool {
 	for _, w := range a.wss {
-		if w.busy() || w.applying || w.sb.loading || w.sb.find.busy {
+		if w.busy() || w.applying || w.sb.loading || w.sb.find.busy || w.sb.past.running() {
 			return true
 		}
 	}
@@ -458,6 +504,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	m, cmd := a.update(msg)
+	if more := a.followHistory(); more != nil {
+		cmd = tea.Batch(cmd, more)
+	}
 	a.showHeld()
 	if !a.spinning && !a.d.NoTimers && a.anyBusy() {
 		a.spinning = true
@@ -467,6 +516,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var look tea.Cmd
+	switch msg.(type) { // what can store something for a connection, or send something to it
+	case tea.KeyPressMsg, tea.PasteMsg, tea.MouseClickMsg, tea.FocusMsg, wsMsg, runActionMsg:
+		look = a.lookAgain()
+	}
+	m, cmd := a.handle(msg)
+	if look == nil {
+		return m, cmd
+	}
+	return m, tea.Batch(look, cmd)
+}
+
+func (a *App) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case tea.KeyMsg, tea.MouseMsg, tea.PasteMsg, tea.FocusMsg: // all that says somebody is there; MouseMsg is the wheel too
+		was := a.locked()
+		cmd := a.idleCheck(time.Now()) // it can come before the tick, after a sleep of the computer
+		a.term.lastKey = time.Now()
+		if !was && a.locked() { // it was meant for the screen that is covered now, not for the passcode
+			if _, ok := msg.(tea.FocusMsg); ok {
+				a.term.blurred = false
+			}
+			return a, cmd
+		}
+	}
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.w, a.h = m.Width, m.Height
@@ -480,6 +554,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.check(m.f, m.vals)
 	case clipMsg:
 		return a, a.clipDone(m)
+	case clipLateMsg:
+		return a, a.clipLate(m)
 	case runActionMsg:
 		return a, a.run(m.action)
 	case keepAliveMsg:
@@ -529,11 +605,17 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.err != nil {
 			a.askDB = false
+			if a.elsewhere(m.name) { // a dialog would take the keys that are being typed
+				return a, a.fail(fmt.Errorf("connection to %s failed: %w", m.name, m.err))
+			}
 			a.toast = ""
 			a.errorDialog("Connection failed", m.err)
 			return a, nil
 		}
 		c, ok := a.connByName(m.name)
+		if now, _ := a.d.State.NameNow(m.name, m.seen); now != m.name { // renamed by another program while it was being opened
+			c, ok = a.connByName(now)
+		}
 		if !ok {
 			a.shut(m.o)
 			return a, nil
@@ -541,11 +623,21 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.d.State.TouchConnected(c.Name) // "last connected" on the welcome screen
 		a.nextID++
 		w := newWorkspace(a, a.nextID, c, m.o)
+		w.saved = &c
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
-		a.active, a.inWS = len(a.wss)-1, true
+		news := "connected to " + c.Name
+		if a.elsewhere(m.name) {
+			a.askDB = false // its list of databases would take the keys as well
+			news += ": " + a.wayTo() + " goes there"
+		} else {
+			a.active, a.inWS = len(a.wss)-1, true
+		}
 		w.logBootstrap()
-		cmds := []tea.Cmd{a.did("connected to %s", c.Name), w.init(), w.restoreTabs()}
+		if a.startWarn != "" { // "connecting" and "connected" follow the start at once: nobody would have read it
+			a.trouble, a.startWarn = a.startWarn, ""
+		}
+		cmds := []tea.Cmd{a.did("%s", news), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))
 		}
@@ -567,8 +659,17 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.shut(m.o)
 			return a, nil
 		}
+		if on := [2]string{w.home(), w.homeSchema()}; on != m.on { // a USE or the schema picker moved the workspace while it was being opened
+			a.shut(m.o)
+			return a, a.fail(fmt.Errorf("not reconnected: the workspace moved from %s to %s meanwhile; reconnect again", dotted(m.on), dotted(on)))
+		}
 		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
+		if m.conn.ReadOnly != w.conn.ReadOnly || len(m.conn.Mask) != len(w.conn.Mask) { // tightened meanwhile
+			if sess, err := guard.Again(m.o.Sess, w.conn); err == nil {
+				m.o.Sess = sess
+			}
+		}
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
 		w.lost = false
 		trip := w.away != nil
@@ -611,10 +712,8 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case tea.KeyPressMsg:
-		a.term.lastKey = time.Now()
 		return a, a.key(m)
 	case tea.MouseClickMsg, tea.MouseReleaseMsg, tea.MouseMotionMsg:
-		a.term.lastKey = time.Now()
 		return a, a.mouse(msg.(tea.MouseMsg))
 	case tea.MouseWheelMsg:
 		// the wheel is three arrow keys (the terminal convention), so every pane and dialog
@@ -631,12 +730,18 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.machine.Pending() { // a scroll is not the key after the prefix: drop the prefix instead of running up/down's action
 			a.machine = keymap.Machine{Map: a.d.Keys}
 		}
+		back, ok := a.wheelTo(m.X, m.Y, code == tea.KeyLeft || code == tea.KeyRight)
 		var cmds []tea.Cmd
-		for i := 0; i < n; i++ {
+		for i := 0; i < n && ok; i++ {
 			cmds = append(cmds, a.key(tea.KeyPressMsg{Code: code}))
 		}
+		back()
 		return a, tea.Batch(cmds...)
 	case tea.ClipboardMsg:
+		a.clipAnswered = a.clipAsked
+		if m.Content == "" {
+			return a, a.fail(errClipEmpty)
+		}
 		if len(a.overlays) == 0 {
 			return a, a.forward(m)
 		}
@@ -645,6 +750,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(a.overlays) > 0 {
 			return a, a.updateTop(m)
 		}
+		a.touched++
 		return a, a.forward(m)
 	}
 	return a, nil
@@ -689,15 +795,22 @@ func (a *App) context() string {
 }
 
 func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
+	a.term.mouse.item = nil // the cursor can be elsewhere now: the next click is not the second half of a double click
 	if len(a.overlays) > 0 {
 		return a.updateTop(k)
 	}
+	a.touched++
 	res := a.machine.Feed(a.context(), keymap.FromMsg(k))
 	switch {
 	case res.Action != "":
 		return a.run(res.Action)
 	case res.Unknown:
-		return a.notify(true, "no binding for that key after the prefix (C-d ? lists them)")
+		if w := a.ws(); w != nil {
+			if where := w.elsewhereKey(keymap.FromMsg(k)); where != "" {
+				return a.say("%s", where)
+			}
+		}
+		return a.notify(true, "no binding for that key after the prefix ("+orDefault(boundKey(a.d.Keys, a.context(), "help"), "the help")+" lists them)")
 	case res.Pending:
 		return nil
 	case res.Passthrough:
@@ -774,6 +887,7 @@ func (a *App) settle(d time.Duration) {
 // quitNow saves the session, closes every workspace and ends the program (no questions asked).
 func (a *App) quitNow() tea.Cmd {
 	a.quit = true
+	a.lookAgain() // what is stored now goes by the names that the connections have now
 	a.saveSession()
 	for _, w := range a.wss {
 		w.close()
@@ -799,7 +913,7 @@ func (a *App) confirmQuit() tea.Cmd {
 	for _, w := range a.wss {
 		if w.applying {
 			title = "A commit is still running. Quit anyway?"
-			lines = append(lines, "Quitting now cuts the running statements off.")
+			lines = append(lines, "Quitting now cuts the running statements off: the change may be saved or not.")
 		}
 	}
 	for _, w := range a.wss { // a modified .sql file asks to be saved
@@ -877,7 +991,11 @@ func (a *App) pickWorkspace() tea.Cmd {
 		items = append(items, pickItem{Label: a.stackLabel(w), Detail: detail, Value: i})
 	}
 	items = append(items, pickItem{Label: "‹ connection list ›", Value: -1}, pickItem{Label: "‹ close other connections ›", Value: -2})
-	a.push(&pickerDlg{title: "Workspaces", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	cur := -1
+	if a.inWS {
+		cur = a.active
+	}
+	a.push(&pickerDlg{title: "Workspaces", items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		if it.Value.(int) == -2 {
 			return a.closeOthers()
 		}
@@ -909,6 +1027,7 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) render() string {
+	a.term.drawn, a.term.covered = drawnDlg{}, 0
 	if a.w < 20 || a.h < 6 {
 		msg := fmt.Sprintf("manydb needs at least 20×6 cells (this terminal is %d×%d)", a.w, a.h)
 		if a.locked() { // keys still reach the lock: say it is there
@@ -932,8 +1051,10 @@ func (a *App) render() string {
 			wk = wk[:len(lines)]
 		}
 		lines = append(lines[:max(0, len(lines)-len(wk))], wk...)
+		a.term.covered = len(wk)
 	} else if ep := a.noticePanel(len(lines) / 2); ep != nil {
 		lines = append(lines[:len(lines)-len(ep)], ep...)
+		a.term.covered = len(ep)
 	}
 	out := a.topBar() + "\n" + strings.Join(lines, "\n")
 	if !a.zen() {
@@ -941,13 +1062,15 @@ func (a *App) render() string {
 	}
 	for i, o := range a.overlays {
 		if l, ok := o.(*lockDlg); ok { // the lock covers everything
+			a.term.drawn = drawnDlg{}
 			out = l.cover(a.th, a.w, a.h)
 			continue
 		}
 		if i == len(a.overlays)-1 { // only the top dialog is bright: everything under it recedes
 			out = a.th.backdrop(out)
 		}
-		out = composite(out, o.View(a.th, a.w, a.h), a.w, a.h)
+		a.term.drawn.o = o
+		out, a.term.drawn.placed = place(out, o.View(a.th, a.w, a.h), a.w, a.h)
 	}
 	return out
 }
@@ -962,6 +1085,9 @@ func (a *App) whichKey(w int) []string {
 	for _, b := range a.d.Keys.Bindings(ctx) {
 		if strings.HasPrefix(b.Action, "tab_") {
 			tabs = true
+			continue
+		}
+		if !a.offered(b) {
 			continue
 		}
 		e := entry{keymap.Display(b.Key), b.Desc}
@@ -1007,7 +1133,7 @@ func (a *App) whichKey(w int) []string {
 			out = append(out, a.th.Popup.Render(fit(sb.String(), w)))
 		}
 		if shown < len(es) {
-			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s ? lists them all", len(es)-shown, keymap.Display(a.d.Keys.Prefix))), w)))
+			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s lists them all", len(es)-shown, orDefault(boundKey(a.d.Keys, ctx, "help"), "the help"))), w)))
 		}
 		return out
 	}
@@ -1015,7 +1141,7 @@ func (a *App) whichKey(w int) []string {
 	pre := keymap.Display(a.d.Keys.Prefix)
 	out := []string{
 		a.th.Popup.Render(a.th.Border.Render(strings.Repeat("─", w))),
-		a.th.Popup.Render(fit(a.th.Prefix.Render(" "+pre+" … ")+a.th.Popup.Bold(true).Render(" press a key")+a.th.Popup.Foreground(lipgloss.Color(a.th.pal["dim"])).Render("   Esc cancels  ·  "+pre+" again sends it literally"), w)),
+		a.th.Popup.Render(fit(a.th.Prefix.Render(" "+pre+" … ")+a.th.Popup.Bold(true).Render(" press a key")+a.th.on(a.th.Popup, a.th.Dim).Render("   Esc cancels  ·  "+pre+" again sends it literally"), w)),
 	}
 	out = append(out, layout(local, title)...)
 	out = append(out, layout(global, "Global")...)
@@ -1026,8 +1152,9 @@ func (a *App) whichKey(w int) []string {
 // with the connection's badges, and the workspace state on the right.
 func (a *App) topBar() string {
 	bar := a.th.StatusBar
-	l, right := a.topParts()
+	l, right := a.topParts(a.w)
 	if a.zen() && a.toast != "" && !a.inPanel() { // zen has no status line: the toast takes the top bar's right side
+		l, _ = a.topParts(0)
 		right = a.toastView(bar)
 	}
 	if right != "" {
@@ -1035,23 +1162,17 @@ func (a *App) topBar() string {
 	}
 	gap := a.w - width(l) - width(right)
 	if gap < 1 {
-		right, gap = "", 0
-		l = bar.Render(fit(l, a.w))
+		return bar.Render(fit(l+bar.Render(" ")+right, a.w))
 	}
 	return l + bar.Render(strings.Repeat(" ", gap)) + right
 }
 
-// topParts are the two sides of the first line.
-func (a *App) topParts() (l, right string) {
-	th := a.th
-	bar := th.StatusBar
-	l = th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
-	w := a.ws()
-	if w == nil {
-		return l + bar.Render(plural(len(a.d.Conns), "connection")), ""
+// topParts are the two sides of the first line, shortened to W cells together (0 = any width).
+func (a *App) topParts(W int) (l, right string) {
+	if w := a.ws(); w != nil {
+		return w.crumbs(a.th, W)
 	}
-	left, rightParts := w.crumbs(th)
-	return l + strings.Join(left, bar.Foreground(lipgloss.Color(th.pal["dim"])).Render(" ▸ ")), strings.Join(rightParts, bar.Render("  "))
+	return a.th.TabActive.Render(" ▣ manydb ") + a.th.StatusBar.Render(" "+plural(len(a.d.Conns), "connection")), ""
 }
 
 // statusLine is the last line: the prefix badge and the table context on the left, the keys
@@ -1079,7 +1200,7 @@ func (a *App) statusLeft() string {
 	}
 	if w != nil {
 		if c := w.statusContext(); c != "" {
-			l += a.th.StatusBar.Foreground(lipgloss.Color(a.th.pal["dim"])).Render(" " + c + " ")
+			l += a.th.on(a.th.StatusBar, a.th.Dim).Render(" " + c + " ")
 		}
 	}
 	return l
@@ -1123,14 +1244,9 @@ func (a *App) contextHintPairs() []string {
 	if p := a.configuredHints(); p != nil {
 		return p
 	}
-	pre := keymap.Display(a.d.Keys.Prefix)
-	k := func(action string) string {
-		for _, b := range a.d.Keys.Bindings(a.context()) {
-			if b.Action == action {
-				return pre + " " + keymap.Display(b.Key)
-			}
-		}
-		return pre + " ?"
+	k := func(action string) string { return boundKey(a.d.Keys, a.context(), action) } // "" = no key: renderHints leaves it out
+	if w := a.ws(); w != nil && w.consoleFocused() && w.con.searching {
+		return append(slices.Clone(consoleFindKeys), k("help"), "help")
 	}
 	var pairs []string
 	switch a.context() {
@@ -1140,8 +1256,24 @@ func (a *App) contextHintPairs() []string {
 		pairs = []string{k("find"), "find", k("toggle_comment"), "comment", k("complete"), "complete", k("cancel_query"), "cancel"}
 	case keymap.Results: // the frame names Enter (edit or quick look) and the result tabs
 		pairs = []string{k("copy_rows"), "copy", k("find"), "search", k("chart"), "chart", "Esc", "editor"}
+		if q := queryOf(a.ws().tab()); q != nil {
+			switch rv := q.curResult(); {
+			case rv == nil:
+			case rv.msgView && rv.hasRows:
+				pairs = []string{"m", "rows", "s", "save as text", "Esc", "editor"}
+			case rv.isText():
+				pairs = []string{"Esc", "editor"}
+			case rv.chart:
+				pairs = []string{k("chart"), "rows", "Esc", "editor"}
+			case rv.grid != nil && rv.grid.Editing():
+				pairs = slices.Clone(cellEditKeys)
+			}
+		}
 	case keymap.Sidebar:
 		pairs = []string{"↵", "open", "/", "find", "m", "menu", k("new_query_tab"), "sql"}
+		if a.ws().sb.searching {
+			pairs = slices.Clone(searchKeys)
+		}
 	case keymap.FilterBar:
 		pairs = []string{"↵", "apply", "Tab", "field", "Esc", "hide"}
 	case keymap.Structure:
@@ -1152,16 +1284,34 @@ func (a *App) contextHintPairs() []string {
 			if len(a.d.Conns) == 0 {
 				pairs = []string{"↵", "new"}
 			}
+			if a.welcome.searching {
+				pairs = slices.Clone(searchKeys)
+			}
 		}
 	}
 	if w := a.ws(); w != nil { // T-P3-14: a read-only view edits nothing; the assistant runs nothing
 		switch t := w.tab().(type) {
 		case *tableTab:
-			if a.context() == keymap.Grid && t.noEdits() {
-				pairs = []string{"↵", "quick look", k("filters"), "filter", k("new_query_tab"), "sql"}
-			}
-			if a.context() == keymap.Structure && t.noDesign() {
+			g, enter := t.hintGrid(), t.enterDoes()
+			switch ctx := a.context(); {
+			case ctx != keymap.Grid && ctx != keymap.Structure:
+			case g != nil && g.Editing():
+				pairs = slices.Clone(cellEditKeys)
+			case ctx == keymap.Grid && !t.editable():
+				pairs = []string{keyIf("↵", enter), enter, k("filters"), "filter", k("new_query_tab"), "sql"}
+			case ctx == keymap.Structure && t.noDesign():
 				pairs = []string{k("new_query_tab"), "sql"}
+			case enter == "":
+				pairs = pairs[2:]
+			default:
+				pairs[1] = enter
+			}
+			if a.context() == keymap.Global {
+				pairs = t.viewKeys()
+			}
+		case *builderTab:
+			if a.context() == keymap.Editor { // run is on the line above the SQL
+				pairs = []string{k("set_limit"), "limit", k("toggle_results"), "results", k("cancel_query"), "cancel"}
 			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {
@@ -1169,7 +1319,7 @@ func (a *App) contextHintPairs() []string {
 			}
 		}
 	}
-	return append(pairs, pre+" ?", "help")
+	return append(pairs, k("help"), "help")
 }
 
 // withFillers tops up a status line that the focused frame's hints left with only help: the keys that
@@ -1189,10 +1339,13 @@ func (a *App) withFillers(pairs []string, shown string) []string {
 }
 
 func (a *App) renderHints(pairs []string) string {
-	bar := lipgloss.NewStyle().Background(lipgloss.Color(a.th.pal["status_bg"]))
+	bar, label := a.th.StatusBar, a.th.on(a.th.StatusBar, a.th.Dim)
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
-		parts = append(parts, a.th.chip(pairs[i])+bar.Foreground(lipgloss.Color(a.th.pal["dim"])).Render(" "+pairs[i+1]))
+		if pairs[i] == "" {
+			continue
+		}
+		parts = append(parts, a.th.chip(pairs[i])+label.Render(" "+pairs[i+1]))
 	}
 	return strings.Join(parts, bar.Render("  "))
 }

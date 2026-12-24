@@ -14,7 +14,7 @@ import (
 func init() { db.Register(mysql.New(config.MariaDB, adjust)) }
 
 // types are the column types of MariaDB 11.x, including the native UUID, INET4 and INET6 types.
-var types = strings.Fields(`tinyint smallint mediumint int bigint decimal(10,2) float double bit(1) boolean
+var types = strings.Fields(`bigint int mediumint smallint tinyint decimal(10,2) float double bit(1) boolean
 	char(36) varchar(255) tinytext text mediumtext longtext binary(16) varbinary(255) tinyblob blob mediumblob longblob
 	enum('a','b') set('a','b') date time datetime timestamp year json uuid inet4 inet6 point linestring polygon geometry`)
 

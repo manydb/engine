@@ -28,8 +28,8 @@ func TestM2ThemeTOML(t *testing.T) {
 }
 
 func TestM4ThemeNamesAndFile(t *testing.T) {
-	for _, n := range []string{"Silver Dark", "jade-dark", "polaris_dark", "sunset-dark", "sunset-light"} {
-		if namedPalettes[themeName(n)] == nil {
+	for _, n := range []string{"silver-dark", "jade-dark", "polaris-dark", "sunset-dark", "sunset-light"} {
+		if namedPalettes[n] == nil {
 			t.Errorf("no palette for %q", n)
 		}
 	}
@@ -90,8 +90,8 @@ func TestSelectedRowHasNoDimText(t *testing.T) {
 		if got := rowStyle(th, true)(th.Dim).GetForeground(); got == th.Dim.GetForeground() {
 			t.Errorf("%s: dim on the highlight", name)
 		}
-		if got := rowStyle(th, true)(th.Accent).GetForeground(); got != th.Accent.GetForeground() {
-			t.Errorf("%s: the accent must stay", name)
+		if got := rowStyle(th, true)(th.Accent).GetForeground(); got == rowStyle(th, true)(th.Dim).GetForeground() {
+			t.Errorf("%s: the accent must still tell itself from the text", name)
 		}
 	}
 }

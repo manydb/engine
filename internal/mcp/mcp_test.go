@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -323,6 +324,28 @@ func TestReadQueryGuards(t *testing.T) {
 	}
 }
 
+// A block or a T-SQL batch is one statement, whose first word does not tell that it drops a table (#387).
+func TestReadWriteTokenAndBlocks(t *testing.T) {
+	for _, c := range []struct {
+		dialect, sql string
+		refused      bool
+	}{
+		{"mssql", "DECLARE @n int = 1; DROP TABLE t; SELECT @n", true}, {"mssql", "IF 1 = 1 BEGIN EXEC p; END", true}, {"mssql", "SELECT 1 DROP TABLE t", true},
+		{"mysql", "IF 1 THEN DROP TABLE t; END IF", true},
+		{"mssql", "DECLARE @n int = 1; UPDATE t SET a = @n", false}, {"mysql", "IF 1 THEN DELETE FROM t; END IF", false},
+	} {
+		s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
+		s.connect = func(context.Context, config.Connection) (db.Session, func(), error) {
+			return &fakeSess{dialect: c.dialect}, func() {}, nil
+		}
+		rw := &config.MCPToken{Name: "w", Scope: "read-write"}
+		call(t, s, rw, "open_connection", map[string]any{"connection": "c"})
+		if out, bad := call(t, s, rw, "execute_query", map[string]any{"connection": "c", "sql": c.sql}); bad != c.refused {
+			t.Errorf("%s %q: refused %v, want %v (%s)", c.dialect, c.sql, bad, c.refused, out)
+		}
+	}
+}
+
 func TestDisconnectedUnderLock(t *testing.T) {
 	fs := &fakeSess{}
 	s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
@@ -493,6 +516,47 @@ func TestExplainAnalyzeDDLGate(t *testing.T) {
 	}
 }
 
+// #783: a read needs no first word, and a command document of MongoDB is judged by its command.
+func TestReadWriteScopeWithoutAFirstWord(t *testing.T) {
+	rw := &config.MCPToken{Name: "w", Scope: "read-write"}
+	for _, c := range []struct{ dialect, sql, refused string }{
+		{"postgres", "(SELECT 1) UNION (SELECT 2)", ""},
+		{"postgres", "EXPLAIN ANALYZE (SELECT 1)", ""},
+		{"mysql", "/* x */ ((SELECT 1)) UNION ALL (SELECT 2)", ""},
+		{"clickhouse", "(SELECT 1) UNION ALL (SELECT 2)", ""},
+		{"duckdb", "(FROM orders)", ""},
+		{"mongo", `{"find": "customers", "limit": 1}`, ""},
+		{"mongo", `{count: "customers"};`, ""},
+		{"mongo", "// how many\ndb.customers.countDocuments()", ""},
+		{"mongo", "// one more\ndb.customers.insertOne({a: 1})", ""},
+		{"mongo", `{"insert": "c", "documents": [{"a": 1}]}`, ""},
+		{"mongo", `{update: "c", updates: [{q: {a: 1}, u: {$set: {drop: 2}}}]}`, ""},
+		{"mongo", `{"drop": "c"}`, "drop"},
+		{"mongo", `{"dropDatabase": 1}`, "dropDatabase"},
+		{"mongo", `{"createIndexes": "c", "indexes": []}`, "createIndexes"},
+		{"mongo", `{["dr" + "op"]: "c"}`, "an unclassifiable statement"},
+		{"mongo", `{"insert": db.c.drop()}`, "an unclassifiable statement"},
+		{"mongo", "// x\r{ db.c.drop() }", "an unclassifiable statement"},
+		{"mongo", "// x\u2028{\"drop\": \"c\"}", "an unclassifiable statement"},
+		{"postgres", "(SELECT 1); DROP TABLE t", "DROP"},
+		{"postgres", "(SELECT 1 INTO x)", "an unclassifiable statement"},
+		{"postgres", "EXPLAIN ANALYZE (DELETE FROM t)", "an unclassifiable statement"},
+		{"postgres", "# x\nDROP TABLE t", "an unclassifiable statement"},
+		{"postgres", `"x"`, "an unclassifiable statement"},
+		{"mysql", "(SELECT 1) INTO OUTFILE '/x'", "an unclassifiable statement"},
+		{"duckdb", "(FROM (DELETE FROM t RETURNING *))", "an unclassifiable statement"},
+	} {
+		fs := &fakeSess{dialect: c.dialect}
+		s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
+		s.connect = func(context.Context, config.Connection) (db.Session, func(), error) { return fs, func() {}, nil }
+		call(t, s, rw, "open_connection", map[string]any{"connection": "c"})
+		out, bad := call(t, s, rw, "execute_query", map[string]any{"connection": "c", "sql": c.sql})
+		if want := `token "w" is read-write: ` + c.refused + " is not allowed"; bad != (c.refused != "") || bad && out != want || bad && len(fs.log()) != 0 {
+			t.Errorf("%s %q: %s, ran %q", c.dialect, c.sql, out, fs.log())
+		}
+	}
+}
+
 func TestReadOnlyRunnerDialects(t *testing.T) {
 	ctx := context.Background()
 	// ClickHouse read_only is a keyword filter only: it must not be trusted, and it has no read-only transaction.
@@ -537,5 +601,21 @@ func TestValuesJSONHasNoFormFor(t *testing.T) {
 	fs.rows[0][0] = func() {} // whatever still cannot be encoded is an error, not an empty answer
 	if out, bad = call(t, s, tok, "execute_read_query", map[string]any{"connection": "c", "sql": "SELECT 1"}); !bad || out == "" {
 		t.Errorf("%v %q", bad, out)
+	}
+}
+
+// #393: an agent gets the results after the first one too, within the size of one answer.
+func TestAnswerWithSeveralResults(t *testing.T) {
+	set := func(name, v string) *db.Result {
+		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: name}}, Rows: [][]any{{v}, {v}}}
+	}
+	r := set("a", "one")
+	r.More = []*db.Result{set("b", "two"), set("c", "three")}
+	b, err := json.Marshal(answer(r, "", "postgres"))
+	if err != nil || !strings.Contains(string(b), `"more_results":[{"columns":["b"],"rows":[["two"],["two"]],"truncated":false},{"columns":["c"]`) {
+		t.Errorf("%s %v", b, err)
+	}
+	if b, _ := json.Marshal(answer(set("a", "one"), "", "postgres")); strings.Contains(string(b), "more_results") {
+		t.Errorf("%s", b)
 	}
 }

@@ -217,7 +217,7 @@ func (s *session) client() *dynamodb.Client {
 
 func (s *session) Caps() db.Capabilities {
 	return db.Capabilities{Indexes: true, Transactions: true, Document: true, Editor: "sql", Dialect: "partiql",
-		DatabaseNoun: "region", Types: []string{"S", "N", "B"}}
+		DatabaseNoun: "region", NoDatabases: true, NoBulkUpdate: true, Types: []string{"S", "N", "B"}}
 }
 
 func (s *session) ServerInfo() string { return s.info }
@@ -433,6 +433,28 @@ func (s *session) meta(ctx context.Context, table string) (*tableMeta, error) {
 		return m, nil
 	}
 	return s.loadMeta(ctx, table)
+}
+
+// ValueTypes is db.ValueTyper: the table fixes the types of the attributes that are keys of it or of an index, and of no other.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	m, err := s.meta(ctx, ref.Name)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]db.ValueType{}
+	for a, t := range m.attrs {
+		if m.isKey(a) || len(m.indexOf[a]) > 0 {
+			switch t {
+			case "S":
+				out[a] = db.TextValue
+			case "N":
+				out[a] = db.NumberValue
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *session) forget() {

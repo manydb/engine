@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"manydb/internal/backup"
 )
 
 // lazyWriter sends headers on the first byte, so an error before any output can still be a JSON
@@ -107,6 +109,9 @@ func (s *Server) jobEvents(ss *session, r *http.Request) (any, error) {
 	for {
 		snap := j.snapshot()
 		lines := snap["lines"].([]string)
+		if done, _ := snap["done"].(bool); !done { // the last lines still change: they come when the job is over
+			lines = lines[:min(len(lines), backup.KeepFirst)]
+		}
 		for ; sentLines < len(lines); sentLines++ {
 			ev.send("line", map[string]any{"line": lines[sentLines]})
 		}
@@ -140,7 +145,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	j.mu.Lock()
-	file, name, ready := j.file, j.fileName, j.done && j.err == ""
+	file, name, note, ready := j.file, j.fileName, j.note, j.done && j.err == ""
 	j.mu.Unlock()
 	if file == "" || !ready {
 		return nil, &apiErr{Code: http.StatusNotFound, Msg: "this job has no file to download (not finished, failed, or already downloaded)"}
@@ -149,6 +154,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
+	noteHeader(rw(r), note)
 	sent := false
 	defer func() { // also runs when an aborted download panics with ErrAbortHandler: then the file stays for a retry
 		f.Close()
@@ -167,7 +173,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 	return streamed{}, nil
 }
 
-// execStream is /exec as SSE. Per statement i: `columns` {i, stmt, columns}, `rows` {i, cells}
+// execStream is /exec as SSE. Per result i (a statement can have several): `columns` {i, stmt, columns}, `rows` {i, cells, shown?, notText?}
 // in batches of 100, then `done` {i, affected, message, noticeId, durationMs, truncated, hasRows, error};
 // `end` closes the stream. The gate, parameters and row limit are exactly /exec's, and fail the
 // same way (a JSON error before the stream starts).
@@ -198,19 +204,34 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 		return streamed{}, nil
 	}
 	defer func() { ev.send("end", run.done(ss, ran)) }() // the pin and transaction state, also after a cancel
-	for i, st := range stmts {
-		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
-		ran = append(ran, st.Text)
-		stop := it.after(ss, run, i, len(stmts))
+	n := 0
+	send := func(it execItem) { // n counts the results, not the statements
 		if it.Error == "" {
-			ev.send("columns", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
+			ev.send("columns", map[string]any{"i": n, "stmt": it.Stmt, "label": it.Label, "columns": it.Columns})
 			for from := 0; from < len(it.Cells); from += 100 {
-				ev.send("rows", map[string]any{"i": i, "cells": it.Cells[from:min(from+100, len(it.Cells))]})
+				rows := map[string]any{"i": n, "cells": it.Cells[from:min(from+100, len(it.Cells))]}
+				if s := it.Shown.part(from, 100); len(s) > 0 {
+					rows["shown"] = s
+				}
+				if m := it.NotText.part(from, 100); len(m) > 0 {
+					rows["notText"] = m
+				}
+				ev.send("rows", rows)
 			}
 		}
-		ev.send("done", map[string]any{"i": i, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
+		ev.send("done", map[string]any{"i": n, "stmt": it.Stmt, "label": it.Label, "error": it.Error, "affected": it.Affected, "message": it.Message, "noticeId": it.NoticeID,
 			"durationMs": it.DurationMs, "truncated": it.Truncated, "hasRows": it.HasRows, "docs": it.Docs,
 			"editable": it.Editable, "table": it.Table, "resultId": it.ResultID, "cursor": it.Cursor})
+		n++
+	}
+	for i, st := range stmts {
+		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
+		ran, run.before = append(ran, st.Text), st.Text
+		stop := it.after(ss, run, i, len(stmts))
+		send(it)
+		for _, m := range it.more {
+			send(m)
+		}
 		if stop {
 			break
 		}

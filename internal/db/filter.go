@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -89,15 +90,83 @@ func (d Dialect) likeEscape(s string) string {
 	return likeEscape(s)
 }
 
-// WithColumns tells the filters about the types of the columns they name. Only Oracle needs it: a CHAR(5) that holds
-// ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two CHARs are compared
-// without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
+// WithColumns tells the filters, and on PostgreSQL the sort, about the types of the columns they name.
+// Oracle: a CHAR(5) that holds ab is stored as "ab   ", and a bound value is VARCHAR2 text, which does not equal that. Two
+// CHARs are compared without their trailing blanks, whatever their lengths, and the column stays bare, so that its index is used.
+// Engines that do not read \x and hex digits as bytes (PostgreSQL does): what a binary cell shows is sent as its bytes.
+// SQLite: text becomes a number only next to a column with a numeric type. A computed column of a view has none, and there
+// every number is less than any text. true and false are stored as 1 and 0 there, and stay text next to a BOOLEAN column.
+// MySQL reads text next to a number as a number, and text that is none as 0: 'true' found the rows that are false.
+// MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
+// comparison for json at all: there the value is sent as JSON.
+// Cells show an array, a map or a struct as JSON, which ClickHouse and DuckDB spell otherwise, and a BIT of MySQL as its number.
 func (d Dialect) WithColumns(cols []Column) Dialect {
-	if d.Name != "oracle" {
+	d.nested, d.shown = map[string]string{}, map[string]string{}
+	switch d.Name {
+	case "clickhouse":
+		for _, c := range cols {
+			if c.ServerText && !strings.HasPrefix(c.Type, "AggregateFunction(") {
+				d.nested[c.Name], d.shown[c.Name] = serverText, d.CastText(d.Quote(c.Name))
+			} else if isNestedCH(c.Type) {
+				d.nested[c.Name] = c.Type
+				d.shown[c.Name], _ = clickHouseShown(c.Type, d.Quote(c.Name))
+			} else if e := decimalText(c.Type, d.Quote(c.Name)); e != "" {
+				d.shown[c.Name] = e
+			}
+		}
+		return d
+	case "mysql", "postgres":
+		d.json = map[string]string{}
+		for _, c := range cols {
+			if typ := strings.ToLower(c.Type); (typ == "json" || typ == "jsonb") && !c.JSONText {
+				d.json[c.Name] = typ
+			}
+		}
+		if d.Name == "postgres" {
+			d.unsorted, d.bind, d.bindKey, d.noList = map[string]bool{}, map[string][]string{}, map[string][]string{}, map[string]bool{}
+			for _, c := range cols {
+				d.bind[c.Name], d.bindKey[c.Name], d.noList[c.Name] = c.Bind, c.BindKey, c.NoList
+				typ := strings.ToLower(c.Type)
+				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(typ, "[]"))
+				if c.Composite || d.unsorted[c.Name] && typ != "json" && !slices.Contains([]string{"cid", "xid", "aclitem"}, strings.TrimSuffix(typ, "[]")) {
+					d.nested[c.Name] = c.Type
+				}
+			}
+			return d
+		}
+		d.number, d.spatial = map[string]string{}, map[string]bool{}
+		for _, c := range cols {
+			d.spatial[c.Name] = holdsGeom(d.Name, c.Type)
+			if typ := strings.ToLower(c.Type); mysqlNumeric.MatchString(typ) {
+				d.number[c.Name] = typ
+				if strings.HasPrefix(typ, "bit") {
+					d.shown[c.Name] = "CAST(" + d.Quote(c.Name) + " + 0 AS CHAR)"
+				}
+			}
+		}
+	case "sqlite", "mssql", "oracle", "duckdb":
+	default:
 		return d
 	}
-	d.padded = map[string]string{}
+	d.padded, d.binary, d.loose, d.flag = map[string]string{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	if d.Name == "oracle" {
+		d.oracle = map[string]string{}
+	}
 	for _, c := range cols {
+		if d.Name == "duckdb" && isNestedDuck(c.Type) {
+			d.nested[c.Name], d.shown[c.Name] = c.Type, d.duckShown(c.Type, d.Quote(c.Name))
+			continue
+		}
+		d.binary[c.Name] = binaryType.MatchString(c.Type)
+		if typ := strings.ToUpper(c.Type); d.Name == "sqlite" && (typ == "" || typ == "ANY" || strings.Contains(typ, "BLOB")) { // a UNION in a view makes a column of numbers a BLOB
+			d.loose[c.Name] = true
+		} else if d.Name == "sqlite" {
+			d.flag[c.Name] = boolType.MatchString(typ)
+		}
+		if d.Name != "oracle" {
+			continue
+		}
+		d.oracle[c.Name] = strings.ToUpper(c.Type)
 		switch typ, _, _ := strings.Cut(strings.ToUpper(c.Type), "("); strings.TrimSpace(typ) {
 		case "CHAR":
 			d.padded[c.Name] = "CHAR(2000)" // the longest there is
@@ -106,6 +175,215 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 		}
 	}
 	return d
+}
+
+// shownBytes are the bytes that a binary cell shows as s; ok is false for any other text.
+func shownBytes(s string) (b []byte, ok bool) {
+	if geomStart.MatchString(s) { // as most programs write it: little endian
+		b, err := geomBytes(s, geomLayout{})
+		return b, err == nil
+	}
+	v, err := EditedValue(s, []byte(nil), "", "")
+	b, ok = v.([]byte)
+	return b, ok && err == nil
+}
+
+// asBytes makes next bind what a binary cell shows as its bytes.
+func asBytes(next func(any) string) func(any) string {
+	return func(v any) string {
+		if s, ok := v.(string); ok {
+			if b, ok := shownBytes(s); ok {
+				return next(b)
+			}
+		}
+		return next(v)
+	}
+}
+
+// asGeom makes next bind the text of a geometry, or its \x, as the bytes that MySQL compares a spatial column with.
+func asGeom(next func(any) string) func(any) string {
+	return func(v any) string {
+		if b, err := EditedValue(v, nil, "geometry", "mysql"); err == nil {
+			return next(b)
+		}
+		return next(v)
+	}
+}
+
+// flagNumber is the number that true or false is stored as in a SQLite column.
+func flagNumber(s string) (any, bool) {
+	v, _ := sqliteBool("boolean", strings.TrimSpace(s))
+	_, text := v.(string)
+	return v, !text
+}
+
+// stored are the other values that a cell of a SQLite column shows as s: its bytes, 1 or 0 for true or false in a BOOLEAN
+// column, or in a loose column the number.
+func (d Dialect) stored(name, s string) (v any, ok bool) {
+	if b, ok := shownBytes(s); ok {
+		return b, true
+	}
+	if d.flag[name] {
+		return flagNumber(s)
+	}
+	if d.loose[name] {
+		return shownNumber(s)
+	}
+	return nil, false
+}
+
+// shownNumber is the number that a cell shows as s.
+func shownNumber(s string) (any, bool) {
+	v, _ := EditedValue(s, int64(0), "", "")
+	_, text := v.(string)
+	return v, !text
+}
+
+// alsoStored adds those values to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB
+// column, a cell shows both alike, and the two never equal each other.
+func (d Dialect) alsoStored(name string, next func(any) string) func(any) string {
+	return func(v any) string {
+		p := next(v)
+		if o, ok := d.stored(name, fmt.Sprint(v)); ok {
+			p += ", " + next(o)
+		}
+		return p
+	}
+}
+
+// looseCondition compares the numbers in a loose column with the value as a number, and everything else with it as text.
+// ok is false when the value is not a number.
+// In a BOOLEAN column true and false are numbers as well, and a value without them is compared as it is.
+func looseCondition(d Dialect, col string, f Filter, next func(any) string) (cond string, ok bool, err error) {
+	flag, words := d.flag[f.Column], false
+	number := func(s string) (any, bool) {
+		if n, ok := flagNumber(s); flag && ok {
+			words = true
+			return n, true
+		}
+		return shownNumber(s)
+	}
+	vals := []string{f.Value}
+	if strings.HasSuffix(f.Op, "BETWEEN") {
+		lo, hi, err := SplitBetween(f.Value)
+		if err != nil {
+			return "", false, err
+		}
+		vals = []string{lo, hi}
+	}
+	for _, v := range vals {
+		if _, ok := number(v); !ok {
+			return "", false, nil
+		}
+	}
+	if flag && !words {
+		return "", false, nil
+	}
+	num, err := oneCondition(d, col, f, func(v any) string {
+		n, _ := number(fmt.Sprint(v))
+		return next(n)
+	})
+	if err != nil {
+		return "", false, err
+	}
+	text, err := oneCondition(d, col, f, next)
+	return "CASE WHEN typeof(" + col + ") IN ('integer', 'real') THEN " + num + " ELSE " + text + " END", true, err
+}
+
+var (
+	mysqlNumeric = regexp.MustCompile(`^((tiny|small|medium|big)?int|integer|bool|boolean|bit|dec|decimal|numeric|fixed|float|double|real)\b`)
+	boolType     = regexp.MustCompile(`(?i)^bool(ean)?\b`)
+	numberText   = regexp.MustCompile(`^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$`)
+)
+
+// numberCondition compares a numeric MySQL column of type typ: true and false are 1 and 0 where the type is used for them,
+// and other text that is no number is refused. A FLOAT holds the nearest 32-bit number and is compared as a 64-bit one: 1.1 as
+// 1.100000023841858, which is then the value to send.
+func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
+	var bad error
+	s, err := oneCondition(d, col, f, func(v any) string {
+		text, ok := v.(string)
+		if ok && strings.HasPrefix(typ, "float") {
+			if n, ok := single(text); ok {
+				return next(n)
+			}
+		}
+		if !ok || numberText.MatchString(text) {
+			return next(v)
+		}
+		as := typ
+		if strings.HasPrefix(typ, "tinyint(1)") || strings.HasPrefix(typ, "bool") {
+			as = "bit"
+		}
+		n, ok := mysqlBit(as, v)
+		if _, still := n.(string); (!ok || still) && bad == nil {
+			bad = fmt.Errorf("%q is not a number: the column is %s", text, typ)
+		}
+		return next(n)
+	})
+	if err == nil {
+		err = bad
+	}
+	return s, err
+}
+
+// single is the exact value of the 32-bit number that is shown as text. ok is false for text with more digits than such a
+// number has: no cell shows it, and the nearest number is not it.
+func single(text string) (string, bool) {
+	n, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil {
+		return "", false
+	}
+	f := float32(n)
+	if shown, _ := strconv.ParseFloat(strconv.FormatFloat(float64(f), 'g', -1, 32), 64); shown != n {
+		return "", false
+	}
+	return strconv.FormatFloat(float64(f), 'g', -1, 64), true
+}
+
+// jsonCondition compares the values of a JSON column of type typ as JSON. Text that is no JSON stands for the JSON string of
+// it: a value typed without its quotes is found, and a mistyped one finds nothing instead of failing.
+func jsonCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
+	as := func(v any) string {
+		s := fmt.Sprint(v)
+		if !json.Valid([]byte(s)) {
+			b, _ := json.Marshal(s)
+			s = string(b)
+		}
+		if d.Name == "mysql" {
+			return "CAST(" + next(s) + " AS JSON)"
+		}
+		return next(s)
+	}
+	if d.Name == "postgres" {
+		if typ == "json" {
+			col = "CAST(" + col + " AS jsonb)"
+		}
+		return oneCondition(d, col, f, as)
+	}
+	each := func(op, join string, vals []string) string { // MySQL has no IN and no BETWEEN for JSON values
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = col + " " + op + " " + as(v)
+		}
+		return "(" + strings.Join(parts, join) + ")"
+	}
+	switch f.Op {
+	case "IN":
+		return each("=", " OR ", SplitList(f.Value)), nil
+	case "NOT IN":
+		return each("<>", " AND ", SplitList(f.Value)), nil
+	case "BETWEEN", "NOT BETWEEN":
+		lo, hi, err := SplitBetween(f.Value)
+		if err != nil {
+			return "", err
+		}
+		if f.Op == "BETWEEN" {
+			return "(" + col + " >= " + as(lo) + " AND " + col + " <= " + as(hi) + ")", nil
+		}
+		return "(" + col + " < " + as(lo) + " OR " + col + " > " + as(hi) + ")", nil
+	}
+	return oneCondition(d, col, f, as)
 }
 
 // asPadded makes next cast text to the type of a padded column. A text longer than any CHAR equals none, and the cast
@@ -169,6 +447,14 @@ func SplitBetween(v string) (string, string, error) {
 	return strings.TrimSpace(v[:loc[0]]), strings.TrimSpace(v[loc[1]:]), nil
 }
 
+// ListItem spells one value so that SplitList reads it back whole.
+func ListItem(v string) string {
+	if slices.Equal(SplitList(v), []string{v}) {
+		return v
+	}
+	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
+}
+
 // Where renders the active filters as a WHERE body (without the keyword) plus args.
 // cols are all column names, used by Any-column filters. startArg is the first placeholder number.
 func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any, error) {
@@ -217,6 +503,57 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 					col = "RTRIM(" + col + ")"
 				}
 			}
+			if col == d.Quote(name) && ComparesValues(f.Op) && d.nested[name] == "" && len(d.bindKey[name]) > 0 {
+				param := next
+				next = func(v any) string {
+					pre, post := castsTo(d.bindKey[name])
+					return pre + param(v) + post
+				}
+			}
+			if d.noList[name] && col == d.Quote(name) && d.nested[name] == "" && strings.HasSuffix(f.Op, "IN") {
+				op, join := "=", " OR "
+				if f.Op == "NOT IN" {
+					op, join = "<>", " AND "
+				}
+				each := SplitList(f.Value)
+				for i, v := range each {
+					each[i] = col + " " + op + " " + next(v)
+				}
+				return "(" + strings.Join(each, join) + ")", nil
+			}
+			f := f
+			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
+			case bare && ComparesValues(f.Op) && oracleCompared[d.oracle[name]] && (d.oracle[name] != "JSON" || equalityOp(f.Op)):
+				return oracleCondition(d, col, d.oracle[name], f, next)
+			case bare && ComparesValues(f.Op) && oracleNLS(d.oracle[name]):
+				next = oracleNext(d.oracle[name], next)
+			case bare && ComparesValues(f.Op) && d.nested[name] != "":
+				return nestedCondition(d, col, d.nested[name], f, next)
+			case bare && ComparesValues(f.Op) && d.json[name] != "":
+				return jsonCondition(d, col, d.json[name], f, next)
+			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
+				return numberCondition(d, col, d.number[name], f, next)
+			case bare && ComparesValues(f.Op) && d.spatial[name] && f.Column == name:
+				next = asGeom(next)
+			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
+				if _, ok := d.stored(name, f.Value); ok && f.Op == "=" {
+					f.Op = "IN"
+				} else if ok && f.Op == "<>" {
+					f.Op = "NOT IN"
+				}
+				if strings.HasSuffix(f.Op, "IN") {
+					next = d.alsoStored(name, next)
+				}
+			case bare && ComparesValues(f.Op) && (d.loose[name] || d.binary[name] || d.flag[name] && f.Column == name):
+				if d.loose[name] || d.flag[name] {
+					if s, ok, err := looseCondition(d, col, f, next); ok || err != nil {
+						return s, err
+					}
+				}
+				if d.binary[name] {
+					next = asBytes(next)
+				}
+			}
 			return oneCondition(d, col, f, next)
 		}
 		if f.Column == AnyColumn {
@@ -226,8 +563,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			var ors []string
 			for _, c := range cols {
 				col := d.Quote(c)
-				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
-					col = d.CastText(col)
+				if isLikeOp(f.Op) || equalityOp(f.Op) && d.CastText != nil && d.padded[c] == "" && !oracleWhole[d.oracle[c]] { // LIKE needs text, and = across mixed column types compares as text (MySQL would coerce 'bob' to 0 and match every zero); <, > must compare natively or 10 < 9 as strings
+					col = d.textOf(c)
 				}
 				s, err := cond(c, col)
 				if err != nil {
@@ -242,8 +579,11 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			continue
 		}
 		col := d.Quote(f.Column)
-		if isLikeOp(f.Op) && d.LikeCast {
-			col = d.CastText(col)
+		if isLikeOp(f.Op) && (d.LikeCast || d.shown[f.Column] != "") {
+			if d.Name == "clickhouse" && d.nested[f.Column] != "" && d.shown[f.Column] == "" {
+				return "", nil, fmt.Errorf("%s: the text of a column of type %s cannot be searched. Use a raw SQL condition", f.Column, d.nested[f.Column])
+			}
+			col = d.textOf(f.Column)
 		}
 		s, err := cond(f.Column, col)
 		if err != nil {
@@ -356,18 +696,25 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 			where = after
 		}
 	}
+	if q.At != nil {
+		beside := q.At.after(d, func(col string, v any) string {
+			args = append(args, v)
+			pre, post := castsTo(d.bindKey[col])
+			return pre + d.Param(len(args)) + post
+		})
+		if where != "" {
+			beside = "(" + where + ") AND " + beside
+		}
+		where = beside
+	}
 	if where != "" {
 		b.WriteString(" WHERE " + where)
 	}
-	sort := slices.Clip(q.Sort)
-	// LIMIT/OFFSET over an unordered scan, or among rows that sort alike, shows a row twice or not at all: the key, or
-	// the row's address, settles the order. It follows the last column's direction, so that an index on that column still serves both.
-	if len(sort) == 0 || d.Name != "cql" {
-		desc := len(sort) > 0 && sort[len(sort)-1].Desc
-		for _, k := range q.Key {
-			if !slices.ContainsFunc(q.Sort, func(s Sort) bool { return s.Column == k }) {
-				sort = append(sort, Sort{Column: k, Desc: desc})
-			}
+	sort := q.order(d)
+	if q.At != nil {
+		q.Offset, sort = 0, slices.Clone(q.At.Order)
+		for i := range sort {
+			sort[i].Desc = sort[i].Desc != q.At.Back
 		}
 	}
 	if len(q.Key) > 0 {
@@ -377,6 +724,9 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 		o := make([]string, len(sort), len(sort)+len(q.Tie))
 		for i, s := range sort {
 			o[i] = d.Quote(s.Column)
+			if d.unsorted[s.Column] {
+				o[i] = d.CastText(o[i])
+			}
 			if s.Desc {
 				o[i] += " DESC"
 			}
@@ -427,7 +777,7 @@ func BulkUpdate(d Dialect, ref ObjRef, fs FilterSet, set []KeyVal, cols []string
 			b.raw(", ")
 		}
 		b.raw(d.Quote(kv.Col) + " = ")
-		b.val(kv.Val)
+		b.val(bound(kv, d.bind))
 	}
 	start := len(b.args) + 1
 	where, args, err := fs.Where(d, cols, start)

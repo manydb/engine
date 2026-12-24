@@ -133,6 +133,44 @@ func TestTSQLWriteBehindSelectIsGated(t *testing.T) {
 	}
 }
 
+// A commit that broke off half way names the changes it saved, so that the browser does not send them again.
+func TestApplySaysWhatWasSaved(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	ss := e.s.sessions[id]
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{1}, "inserts": []any{map[string]any{"name": "new"}, map[string]any{"name": "bad"}}})
+	ss.o.Sess = &unconfirmed{ss.o.Sess, db.StoppedAt(2, errors.New("duplicate key"))}
+	code, out := e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p["planId"], "confirmed": true}, "tok")
+	if code != 400 || fmt.Sprint(out["saved"]) != "[0 1]" || out["changes"] != 3.0 || out["partial"] != true { // partial also where the engine says it has transactions (Redis)
+		t.Errorf("%d %v", code, out)
+	}
+	h, _ := e.hist.List("c1", "", 0)
+	if len(h) != 2 || !h[0].Partial || h[0].Unknown || h[1].SQL != "kind2 t" || h[0].SQL != "kind0 t" { // the delete and the first insert, as the fake shows them
+		t.Errorf("the history of what was saved: %+v", h)
+	}
+}
+
+// Without transactions a failed plan may be applied in part and is used up, unless the driver says that nothing was changed: that one can be sent again.
+func TestApplyRefusedWithoutTransactions(t *testing.T) {
+	e := newEnv(t, "")
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "clickhouse", Editor: "sql"} }
+	id := e.open()
+	ss := e.s.sessions[id]
+	rows := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]string{"Name": "t", "Kind": "table"}})
+	p := e.ok("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": rows["resultId"], "deletes": []int{1}})["planId"]
+	real, refused := ss.o.Sess, errors.New("nothing was changed, the values do not fit")
+	for _, c := range []struct {
+		err     error
+		partial bool
+	}{{db.NothingSaved(refused), false}, {refused, true}} {
+		ss.o.Sess = &unconfirmed{real, c.err}
+		if code, out := e.call("POST", "/api/sessions/"+id+"/apply", map[string]any{"planId": p, "confirmed": true}, "tok"); code != 400 || out["partial"] != c.partial {
+			t.Errorf("%v: %d %v", c.err, code, out)
+		}
+	}
+}
+
 // unconfirmed is a session whose commit breaks before the server answers.
 type unconfirmed struct {
 	db.Session
@@ -180,5 +218,13 @@ func TestApplyUnknownOutcome(t *testing.T) {
 	code, out := e.call("POST", "/api/sessions/"+id+"/plan/undo", map[string]any{"historyId": h[0].ID}, "tok")
 	if code != 400 || !strings.Contains(fmt.Sprint(out), "did not confirm this commit") {
 		t.Errorf("undo: %d %v", code, out)
+	}
+}
+
+// #970: both grids know from the answer which columns take no value.
+func TestGeneratedColumnIsMarked(t *testing.T) {
+	r := toJSON(&db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "sum"}}}, "duckdb", []db.Column{{Name: "id", PK: true}, {Name: "sum", Extra: "GENERATED ALWAYS AS (id + 1) VIRTUAL"}})
+	if r.Columns[0].Computed || !r.Columns[1].Computed || !r.Columns[1].Auto {
+		t.Errorf("%+v", r.Columns)
 	}
 }

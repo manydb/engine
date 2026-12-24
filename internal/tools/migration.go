@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,9 @@ import (
 type Migration struct {
 	Up, Down []Step
 	Kept     []string // tables only in from that neither script touches
+	Left     NotPlanned
 	dialect  string
+	unread   []string // see Schema.NotCompared
 }
 
 // MigrationOptions: Drops lets the up script drop the tables that exist only in from; without it they stay.
@@ -32,8 +35,32 @@ type MigrationOptions struct {
 // PlanMigration plans both scripts. from is what the server has now, to is already rebased into its schema (Rebase).
 // The down script is not the up script read backwards: it is planned from the structure up leaves behind, so it
 // names what up created (Offline), and it is marked for what it cannot bring back.
+// A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
-	m := &Migration{dialect: o.Dialect}
+	to = ownSequences(from, to, nil, o.Dialect)
+	return migrate(from, to, nil, func() NotPlanned { return nil }, &Migration{dialect: o.Dialect, unread: []string{"everything but tables"}}, plan, o)
+}
+
+// Migrate is PlanMigration for two whole schemas; to is as it was read.
+func Migrate(from, to Schema, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	m := &Migration{dialect: o.Dialect, unread: unread(from, to)}
+	up := planEnums(from, to, o.Dialect, o.Drops, false)
+	after := to
+	after.Name = from.Name
+	for _, name := range up.kept {
+		after.Enums = append(after.Enums[:len(after.Enums):len(after.Enums)], from.Enums[slices.IndexFunc(from.Enums, func(e db.Enum) bool { return e.Name == name })])
+	}
+	down := planEnums(after, from, o.Dialect, true, true)
+	down.unmake, down.back = up.unmake, up.back
+	fromT, toT, left := collations(from, to, ownSequences(from.Tables, inSchema(from, to), append(freeSequences(from), freeSequences(to)...), o.Dialect), o.Dialect)
+	rest := func() NotPlanned { return append(left, restDiff(up.others(from), up.others(to))...) }
+	return migrate(fromT, toT, []*enumPlan{up, down}, rest, m, plan, o)
+}
+
+// migrate: types are those of the up and the down script, rest gives what is left out besides, once they are planned.
+func migrate(from, to []db.TableDef, types []*enumPlan, rest func() NotPlanned, m *Migration, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	stay := map[string]bool{}
+	from, to, copied := copies(from, to, o.Dialect)
 	if !o.Drops {
 		in := map[string]bool{}
 		for _, t := range to {
@@ -41,25 +68,57 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 		}
 		for _, t := range from {
 			if !in[tableKey(t)] {
-				m.Kept = append(m.Kept, t.Name)
+				m.Kept, stay[tableKey(t)] = append(m.Kept, t.Name), true
 				to = append(to[:len(to):len(to)], t) // on both sides: no change of its own, but its keys can still be in the way
 			}
 		}
 	}
-	dir := func(a, b []db.TableDef, down bool) ([]Step, error) {
-		keep, drops, err := newDiffer(a, b, plan, o.Dialect, down).steps()
+	dir := func(a, b []db.TableDef, down bool, left map[string]bool) ([]Step, error) {
+		d := newDiffer(a, b, plan, o.Dialect, down, left)
+		if types != nil {
+			d.types = types[0]
+			if down {
+				d.types = types[1]
+			}
+		}
+		keep, drops, err := d.steps()
+		if err == nil && types != nil {
+			keep, drops = d.types.around(d, keep, drops)
+		}
 		return append(keep, drops...), err
 	}
 	var err error
-	if m.Up, err = dir(from, to, false); err != nil {
+	m.Left, err = leaveOut(from, to, o.Dialect, true, stay, func(to []db.TableDef, left map[string]bool) (err error) {
+		if m.Up, err = dir(from, to, false, left); err != nil {
+			return err
+		}
+		after := append([]db.TableDef(nil), to...)
+		for i := range after {
+			after[i].Offline = true
+		}
+		m.Down, err = dir(after, from, true, left)
+		if no := (refusals)(nil); errors.As(err, &no) {
+			for k, why := range no {
+				no[k] = fmt.Errorf("the down script: %w", why)
+			}
+		}
+		return err
+	})
+	m.Left = m.Left.withCopies(copied, statements(m.Up))
+	if types != nil {
+		m.Left = append(m.Left, types[0].left...)
+		for _, name := range types[0].kept {
+			m.Kept = append(m.Kept, "type "+name)
+		}
+	}
+	m.Left = append(m.Left, rest()...)
+	if err == nil && m.Empty() && len(m.Left) > 0 {
+		if err = m.Left.Alone(); len(m.Kept) > 0 {
+			err = fmt.Errorf("%w\nBesides, only %s would go, and dropping tables is off.", m.Left, strings.Join(m.Kept, ", "))
+		}
+	}
+	if err != nil {
 		return nil, err
-	}
-	after := append([]db.TableDef(nil), to...)
-	for i := range after {
-		after[i].Offline = true
-	}
-	if m.Down, err = dir(after, from, true); err != nil {
-		return nil, fmt.Errorf("the down script: %w", err)
 	}
 	return m, nil
 }
@@ -104,17 +163,29 @@ func (m *Migration) Text(down bool) string {
 		line("This reverses the structure only: rows and values the up script dropped are not in here.")
 		if m.dialect == "mysql" {
 			line("A column that is added back goes to the end of its table.")
-		} else {
+		} else if m.dialect == "postgres" { // CockroachDB, where a constraint comes back as an index, has a mark for it
+			line("A column that is added back goes to the end of its table, a primary key may get its default name.")
+		} else if m.dialect != "clickhouse" {
 			line("A column that is added back goes to the end of its table, a unique constraint comes back as a unique index, a primary key may get its default name.")
 		}
 	}
 	if len(m.Kept) > 0 && !down {
 		line("Left alone, only in the changed schema: %s.", strings.Join(m.Kept, ", "))
 	}
-	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, what a primary key carries with INCLUDE.")
+	for _, l := range m.Left {
+		line("NOT PLANNED, still to do by hand: %s", l)
+	}
+	line("Not in here, because a schema diff does not compare them: %s.", strings.Join(m.unread, ", "))
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
+	}
+	if has(steps, func(s Step) bool { return strings.HasPrefix(s.Text, `INSERT INTO "`+db.CopyPrefix) }) {
+		line("SQLite cannot make every change in place: a table is copied, dropped and renamed. Run the script")
+		line("in one transaction, with a tool that stops at the first error (sqlite3 -bail): after a failed copy the DROP TABLE must not run.")
+	}
+	if has(steps, func(s Step) bool { return m.dialect == "duckdb" && strings.HasPrefix(s.Text, "DROP INDEX ") }) {
+		line("DuckDB changes no column of a table that has an index: the indexes are dropped and made again, and some tables too. Run the script")
+		line("in one transaction, with a tool that stops at the first error (duckdb -bail): after a failed copy the DROP TABLE must not run.")
 	}
 	for _, s := range steps {
 		sb.WriteString("\n")
@@ -127,6 +198,48 @@ func (m *Migration) Text(down bool) string {
 		sb.WriteString("\n-- Nothing to do.\n")
 	}
 	return sb.String()
+}
+
+// EditorText is a schema diff as the text of an editor tab, in both UIs: a header with the counts, the changes, then the
+// DROP TABLE statements (live when withDrops, otherwise commented out so running the tab cannot lose a table).
+// left is what could not be planned.
+func EditorText(keep, drops []db.Statement, withDrops bool, left []string) string {
+	var sb strings.Builder
+	write := func(prefix string, sts []db.Statement) {
+		for _, s := range sts {
+			sb.WriteString(prefix + strings.TrimRight(s.Shown(), "; \n") + ";\n\n")
+		}
+	}
+	fmt.Fprintf(&sb, "-- schema diff: %s", count(len(keep), "statement"))
+	noun := "DROP TABLE"
+	if slices.ContainsFunc(drops, func(s db.Statement) bool { return !strings.HasPrefix(s.Text, "DROP TABLE") }) {
+		noun = "DROP TABLE or DROP TYPE statement"
+	}
+	if len(drops) > 0 {
+		if withDrops {
+			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", count(len(drops), noun))
+		} else {
+			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", count(len(drops), noun))
+		}
+	}
+	sb.WriteString("\n")
+	for _, l := range left {
+		sb.WriteString("-- NOT PLANNED, still to do by hand: " + strings.Join(strings.Fields(l), " ") + "\n")
+	}
+	write("", keep)
+	if withDrops {
+		write("", drops)
+	} else {
+		write("-- ", drops)
+	}
+	return sb.String()
+}
+
+func count(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprint(n, " ", noun)
 }
 
 // Numbering styles of migration files.

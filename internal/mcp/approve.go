@@ -13,12 +13,29 @@ import (
 )
 
 // answer is the result of the last statement of a call, as the client gets it.
-func answer(last *db.Result, notice string) any {
+func answer(last *db.Result, notice, dialect string) any {
 	if last == nil {
 		return "no statements"
 	}
-	out := map[string]any{"columns": colNames(last), "rows": jsonRows(last.Rows), "affected": last.Affected, "message": last.Message, "truncated": last.Truncated}
-	if notice != "" {
+	room := maxAnswer / (1 + len(last.More))
+	rows, size := sizedRows(last, room, dialect)
+	message, cut := sizedValue(last.Message, maxValue)
+	if cut {
+		size = joinNotice(size, "the message is cut and says its full length")
+	}
+	out := map[string]any{"columns": colNames(last), "rows": rows, "affected": last.Affected, "message": message, "truncated": last.Truncated || size != ""}
+	if len(last.More) > 0 { // a procedure or a batch that answers with several
+		more := make([]map[string]any, len(last.More))
+		for i, m := range last.More {
+			rows, cut := sizedRows(m, room, dialect)
+			more[i] = map[string]any{"columns": colNames(m), "rows": rows, "truncated": m.Truncated || cut != ""}
+			if cut != "" {
+				more[i]["notice"] = cut
+			}
+		}
+		out["more_results"] = more
+	}
+	if notice = joinNotice(notice, size); notice != "" {
 		out["notice"] = notice
 	}
 	return out
@@ -83,9 +100,9 @@ func runReadOnly(ctx context.Context, sess db.Session, dialect string, stmts []d
 		return nil, err
 	}
 	defer done()
-	for _, st := range stmts {
+	for i, st := range stmts {
 		if last, err = runner.Exec(ctx, st.Text, limit); err != nil {
-			return nil, err
+			return nil, failedRead(stmts, i, err)
 		}
 	}
 	return last, nil

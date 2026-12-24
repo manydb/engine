@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
@@ -17,6 +18,7 @@ import (
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
+	"manydb/internal/tools"
 )
 
 var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql", "athena", "elasticsearch", "influxql", "influxsql"}
@@ -47,6 +49,7 @@ func (s *Server) meta(r *http.Request) (any, error) {
 		"version":            s.o.Version,
 		"keymap":             map[string]any{"prefix": km.Prefix, "bindings": km.All()},
 		"pluginConflicts":    nonNil(conflicts),          // plugin shortcuts that were skipped (a clash); never an error
+		"configWarnings":     nonNil(c.Warnings),         // numbers of config.toml that were out of range and what is used instead
 		"login":              s.o.Cfg.Web.Password != "", // the startup value: login and cookie auth use it too (a password change needs a restart)
 		"secure":             s.o.Secure,                 // a token is required; with neither this nor login there is nothing to log out of
 		"query_timeout_secs": c.General.QueryTimeoutSecs, // the client prompts keep waiting / cancel after this; /exec has no hard timeout
@@ -118,10 +121,14 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	before := s.o.Conns
 	names := map[string]bool{}
 	old := map[string]config.Connection{}
-	for _, c := range s.o.Conns {
+	for _, c := range before {
 		old[c.Name] = c
+	}
+	if from, to := store.Renamed(before, *in); to != "" { // the renamed entry is still that connection: what it had is compared with it
+		old[to] = old[from]
 	}
 	for i, c := range conns {
 		if names[c.Name] {
@@ -139,7 +146,11 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 			return nil, bad("%v", err)
 		}
 		// password_cmd and bootstrap run on the server: only the file may introduce them.
-		if o := old[c.Name]; c.PasswordCmd != o.PasswordCmd || !slices.Equal(c.Bootstrap, o.Bootstrap) {
+		// A copy of a stored connection introduces nothing.
+		same := func(o config.Connection) bool {
+			return c.PasswordCmd == o.PasswordCmd && slices.Equal(c.Bootstrap, o.Bootstrap)
+		}
+		if o, known := old[c.Name]; !same(o) && (known || !slices.ContainsFunc(before, same)) {
 			return nil, bad("%q: password_cmd and bootstrap can only be edited in connections.toml", c.Name)
 		}
 		if err := checkTools(c, old[c.Name]); err != nil {
@@ -168,8 +179,84 @@ func (s *Server) putConns(r *http.Request) (any, error) {
 	}
 	s.o.Conns = append(conns, fromSource...)
 	s.setStamp(r)
-	return nil, nil
+	return nil, s.listChanged(before, *in)
 }
+
+// listChanged makes what is stored per connection, and the open sessions, follow a saved change of the list.
+func (s *Server) listChanged(before, after []config.Connection) error {
+	err := store.Kept{State: s.o.State, Hist: s.o.Hist, Chats: s.chats(), Config: s.configPath(), Data: config.DataDir()}.ListChanged(before, after)
+	if from, to := store.Renamed(before, after); to != "" {
+		if r, _ := s.schedules(); r != nil {
+			r.Renamed(from, to)
+		}
+	}
+	s.followConns(before, after)
+	return err
+}
+
+// followConns gives the open sessions of a renamed connection its new name. One whose connection was deleted, or leads elsewhere
+// now, goes on under a name no connection has (as a workspace of the terminal does): what it stores from here on is not for the
+// connection that has its name now, or gets it later. A session that is still on the connection's place takes over a stricter safe
+// mode and read_only at once, also when it counts as edited, because its driver session was opened without the read_only or masks.
+func (s *Server) followConns(before, after []config.Connection) {
+	from, to := store.Renamed(before, after)
+	find := func(name string) *config.Connection {
+		if i := slices.IndexFunc(after, func(c config.Connection) bool { return c.Name == name }); i >= 0 {
+			return &after[i]
+		}
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ss := range s.sessions {
+		if ss.left.Load() != nil {
+			continue
+		}
+		conn := ss.connection()
+		name, seen := s.o.State.NameNow(conn.Name, ss.renames) // the log knows it also when more than one thing changed
+		c := find(name)
+		if t := find(to); c == nil && t != nil && name == from && config.SamePlace(conn, *t) { // by hand, in the file
+			name, c = to, t
+		}
+		if ss.renames = seen; name != conn.Name {
+			ss.named.Store(&name)
+		}
+		same := c != nil && config.OpensLike(conn, *c)
+		if c != nil && config.SamePlace(conn, *c) {
+			i := slices.IndexFunc(before, func(b config.Connection) bool { return b.Name == conn.Name })
+			ss.tighten(*c, i < 0 || before[i].SafeMode != c.SafeMode)
+		}
+		if same {
+			continue
+		}
+		how, aside := "deleted", name
+		if c != nil {
+			how = "edited"
+		}
+		if c != nil || name == conn.Name {
+			aside = store.Aside(name)
+		}
+		ss.left.Store(&how)
+		ss.named.Store(&aside)
+	}
+}
+
+// tighten takes over the safe mode (when it changed: else it was lowered for this session only) and read_only of the saved
+// connection where they are stricter than the session's.
+func (ss *session) tighten(c config.Connection, level bool) {
+	lvl, _ := safemode.Parse(cmp.Or(c.SafeMode, ss.srv.o.Cfg.General.DefaultSafeMode)) // an unknown one is Safe Mode 2
+	if level {
+		ss.mu.Lock()
+		ss.level = safemode.Stricter(ss.level, lvl)
+		ss.mu.Unlock()
+	}
+	if c.ReadOnly {
+		ss.locked.Store(true)
+	}
+}
+
+// readOnly: the connection is read-only, or was made so after the session was opened.
+func (ss *session) readOnly() bool { return ss.conn.ReadOnly || ss.locked.Load() }
 
 // checkKeychain (connMu held): a connection may ask for a new keychain entry or keep one a saved connection has, not name another.
 func (s *Server) checkKeychain(c config.Connection) error {
@@ -206,7 +293,7 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	}
 	o, err := s.o.Connect(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	defer o.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -215,6 +302,15 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return map[string]any{"ok": true, "serverInfo": o.Sess.ServerInfo()}, nil
+}
+
+// notOpened is the answer for a connection that did not open; advice is the sentence about what to check, when there is one.
+func notOpened(err error) error {
+	e := &apiErr{Code: http.StatusBadRequest, Msg: err.Error()}
+	if s := db.AdviceOf(err); s != "" {
+		e.Extra = map[string]any{"advice": s}
+	}
+	return e
 }
 
 // askPassword fills in the typed password of a password = "ask" connection, or asks the client for it.
@@ -229,15 +325,22 @@ func askPassword(c *config.Connection, pw string) error {
 	return nil
 }
 
-// parseConnURL turns a connection URL into a Connection. The error text never echoes the URL.
+// parseConnURL turns a connection URL, or the path of a SQLite or DuckDB file on this machine, into a Connection. The error text never echoes the URL.
 func (s *Server) parseConnURL(r *http.Request) (any, error) {
 	var in struct{ URL string }
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	c, err := config.ParseURL(strings.TrimSpace(in.URL))
+	if strings.Contains(in.URL, "://") {
+		c, err := config.ParseURL(strings.TrimSpace(in.URL))
+		if err != nil {
+			return nil, bad("%s", redactURL(err.Error(), in.URL))
+		}
+		return c, nil
+	}
+	c, err := config.ParseTarget(strings.TrimSpace(in.URL)) // a path is named in its error
 	if err != nil {
-		return nil, bad("%s", redactURL(err.Error(), in.URL))
+		return nil, bad("%v", err)
 	}
 	return c, nil
 }
@@ -263,11 +366,12 @@ func redactURL(msg, raw string) string {
 
 func (ss *session) info() map[string]any {
 	sess := ss.o.Sess
+	_, setsSchema := sess.(db.SchemaSetter) // without it the sidebar shows another schema and the session stays in its own, as in the terminal
 	return map[string]any{
-		"id": ss.id, "name": ss.conn.Name, "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
-		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
+		"id": ss.id, "name": ss.name(), "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "refused": ss.refused(), "serverInfo": sess.ServerInfo(),
+		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(), "schemaFixed": sess.Caps().Schemas && !setsSchema,
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
-		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
+		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.readOnly(), "open": ss.conn.Open, "pinnable": isPinner(sess),
 		"host": ss.conn.Host, "port": ss.conn.EffectivePort(), "user": ss.conn.User, "sslMode": ss.conn.SSLMode, "ssh": ss.conn.SSH != nil && ss.conn.SSH.Host != "", "place": ss.conn.Place(),
 	}
 }
@@ -292,7 +396,7 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	}
 	ss, err := s.newSession(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	if s.o.State != nil { // sort "recent" in both UIs
 		_ = s.o.State.TouchConnected(c.Name)
@@ -373,6 +477,11 @@ func (s *Server) useSchema(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
+	unlock, err := ss.lockDatabase() // the rest of a script that runs would go to the tables of the new schema
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := set.SetSchema(ctx, req.Name); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -383,7 +492,11 @@ func (s *Server) schemas(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	l, err := ss.o.Sess.Schemas(ctx)
-	return map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}, err
+	out := map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}
+	if err == nil && s.cfg().Sidebar.LoadSystemSchemas { // apart from the others: only the sidebar shows the server's own
+		out["system"], err = db.SystemSchemas(ctx, ss.o.Sess)
+	}
+	return out, err
 }
 
 func (s *Server) objects(ss *session, r *http.Request) (any, error) {
@@ -484,10 +597,11 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 // ---- rows, count, exec -------------------------------------------------------------
 
 type colJSON struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	PK   bool   `json:"pk,omitempty"`
-	Auto bool   `json:"auto,omitempty"` // the server gives a new row its value (db.ServerFills)
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	PK       bool   `json:"pk,omitempty"`
+	Auto     bool   `json:"auto,omitempty"`     // the server gives a new row its value (db.ServerFills)
+	Computed bool   `json:"computed,omitempty"` // the server refuses a value for it (db.Column.Generated)
 }
 
 type resultJSON struct {
@@ -502,16 +616,26 @@ type resultJSON struct {
 	Truncated  bool        `json:"truncated"`
 	Editable   bool        `json:"editable"`
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
+	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
+	Next       string      `json:"next,omitempty"`      // a table page: rowsReq.At for the page after it
+	Prev       string      `json:"prev,omitempty"`      // and for the one before it
+	Walked     *db.Walked  `json:"walked,omitempty"`    // the page was found by its key: what is known of its place
+	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
+	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
+	Shown      shownCells  `json:"shown,omitempty"`
+	NotText    cellMarks   `json:"notText,omitempty"` // the cells whose text is not UTF-8
+	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
-// toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
+// toJSON renders cells with sentText; SQL NULL stays JSON null.
 func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
-	pk, filled := map[string]bool{}, db.ServerFills(dialect, meta)
+	pk, computed, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
 		if c.PK {
 			pk[c.Name] = true
 		}
+		computed[c.Name] = c.Generated()
 	}
 	out := resultJSON{
 		Columns: make([]colJSON, len(res.Columns)), Cells: make([][]*string, len(res.Rows)), Docs: res.Docs,
@@ -519,17 +643,95 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 		DurationMs: res.Duration.Milliseconds(), Truncated: res.Truncated,
 	}
 	for i, c := range res.Columns {
-		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name]}
+		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name], Computed: computed[c.Name]}
 	}
 	for i, row := range res.Rows {
 		cells := make([]*string, len(row))
 		for j, v := range row {
 			if !db.IsNull(v) {
-				t := db.FormatValue(v)
+				t := sentText(v)
 				cells[j] = &t
 			}
 		}
 		out.Cells[i] = cells
+	}
+	out.Shown, out.NotText = shownOf(res), notTextOf(res.Rows)
+	return out
+}
+
+// shownCells are the texts of the cells that do not read as they are sent: geometries (db.GeomText), by row and column.
+type shownCells map[int]map[int]string
+
+// largeShown: only the start of a longer text is sent, with … behind it. The grid shows no more, and it cannot be taken for the value.
+const largeShown = 64 << 10
+
+func shownOf(res *db.Result) shownCells {
+	var out shownCells
+	for i, row := range res.Rows {
+		for j, v := range row {
+			typ := ""
+			if j < len(res.Columns) {
+				typ = res.Columns[j].Type
+			}
+			s, ok := db.GeomText(v, typ)
+			if !ok {
+				continue
+			}
+			if len(s) > largeShown {
+				s = s[:2000] + "…" // digits and brackets: no character is cut in two
+			}
+			if out == nil {
+				out = shownCells{}
+			}
+			if out[i] == nil {
+				out[i] = map[int]string{}
+			}
+			out[i][j] = s
+		}
+	}
+	return out
+}
+
+// part is the cells of n rows from row from on, which is row 0 of it.
+func (c shownCells) part(from, n int) shownCells {
+	out := shownCells{}
+	for i := range n {
+		if row, ok := c[from+i]; ok {
+			out[i] = row
+		}
+	}
+	return out
+}
+
+// sentText is a cell as the browser gets it. JSON holds only Unicode: a text that is not UTF-8 goes as \x and hex digits, as binary data does.
+func sentText(v any) string { return db.FormatValue(db.Unicode(v)) }
+
+// cellMarks are the columns of some cells, by row.
+type cellMarks map[int][]int
+
+// notTextOf marks the texts that are not UTF-8: what the page has for them reads like binary data, or like a text that itself reads \x…
+func notTextOf(rows [][]any) cellMarks {
+	var out cellMarks
+	for i, row := range rows {
+		for j, v := range row {
+			if s, ok := v.(string); ok && !utf8.ValidString(s) {
+				if out == nil {
+					out = cellMarks{}
+				}
+				out[i] = append(out[i], j)
+			}
+		}
+	}
+	return out
+}
+
+// part is the marks of n rows from row from on, which is row 0 of it.
+func (c cellMarks) part(from, n int) cellMarks {
+	out := cellMarks{}
+	for i := range n {
+		if cols, ok := c[from+i]; ok {
+			out[i] = cols
+		}
 	}
 	return out
 }
@@ -541,10 +743,17 @@ type rowsReq struct {
 	Columns []string
 	Limit   int
 	Offset  int
+	At      string // Next or Prev of the answer for the page beside this one: finds the page by a key, and Offset only numbers its rows
+	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
+	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
+	LeaveLargeDocs, OnlyDocs bool
+	CutCells                 bool // send large binary values cut, see cut_cells.go
 }
 
+const largeDocs = 1 << 20
+
 func (q rowsReq) query() db.RowQuery {
-	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
+	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, At: db.ParsePageKey(q.At), AsStored: true}
 }
 
 func (s *Server) rows(ss *session, r *http.Request) (any, error) {
@@ -561,23 +770,53 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	defer cancel()
 	// columns first: Any-column filters and the PK flags need them
 	cols, cerr := ss.columns(ctx, req.Ref)
-	res, err := ss.o.Sess.Rows(ctx, req.query())
+	q := req.query()
+	res, err := db.ReadPage(ctx, ss.o.Sess, q)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out := toJSON(res, ss.o.Sess.Caps().Dialect, cols)
+	if req.OnlyDocs {
+		return resultJSON{Columns: []colJSON{}, Docs: res.Docs, HasRows: res.HasRows, rows: [][]any{}}, nil
+	}
+	next, prev := res.Beside(false).Text(), res.Beside(true).Text()
+	left := req.LeaveLargeDocs && valueBytes(nil, res.Docs) > largeDocs
+	if left {
+		res.Docs = nil
+	}
+	head := *res
+	head.Rows = nil
+	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
+	out.rows, out.Shown, out.NotText, out.DocsLeft = nonNil(res.Rows), shownOf(res), notTextOf(res.Rows), left
+	if out.Next, out.Prev = next, prev; res.Walked != nil {
+		if out.Walked = res.Walked; res.Walked.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
+			q.Offset, q.At = 0, nil
+		}
+	}
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && !db.SystemTables(ss.o.Sess.Caps().Dialect, req.Ref.Schema) && hasPK(cols) {
 		out.Editable = true
-		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, res: res})
+		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: q, res: res})
+	}
+	if req.CutCells {
+		key := make([]bool, len(out.Columns))
+		for i, c := range out.Columns {
+			key[i] = c.PK
+		}
+		var cut bool
+		if out.rows, cut = cutCells(out.rows, key); cut {
+			if out.CutID = out.ResultID; out.CutID == "" { // kept for its values only: without a ref it cannot be edited
+				out.CutID = ss.put(&cached{res: &db.Result{Columns: res.Columns, Rows: res.Rows}})
+			}
+		}
 	}
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
 	}
+	out.PageSort = res.PageSort
 	if cerr != nil { // "no primary key" and "the column details failed" must not look the same
 		out.Message = "column details could not be read (" + cerr.Error() + "), so rows cannot be edited here"
 	}
@@ -621,7 +860,9 @@ type execItem struct {
 	Cursor   string `json:"cursor,omitempty"`   // a cut result that is still open: POST .../exec/page reads on in it
 	NoticeID string `json:"noticeId,omitempty"` // GET .../notices/{id}: the server notices (PostgreSQL RAISE NOTICE)
 	resultJSON
-	halt bool // the statement that failed decides where the ones after it look for their tables
+	more []execItem // the results after the first one of a statement that answers with several
+	halt bool       // the statement that failed decides where the ones after it look for their tables
+	note string     // what was done about a failure (db.DropFailedCopy)
 }
 
 // after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
@@ -632,23 +873,53 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		}
 		return false
 	}
-	if it.halt && i < n-1 {
-		it.Error += "\n" + db.NotRun(n-1-i)
-		return true
+	stop = it.halt && i < n-1
+	if hint := ss.srv.paramsHint(ss.capsOf(cmp.Or(run.pin, run.tab)).Lexer(), it.Stmt, it.Error); hint != "" {
+		it.Error += "\n" + hint
 	}
-	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
+	if stop {
+		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
+	}
+	if it.note != "" {
+		it.Error += "\n" + it.note
+	}
+	return stop || ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
+}
+
+// writesOf are the statements of ran that wrote, so that the page can read the open tables again that they name: the beginning of
+// each, which has the name of the table, and no more than a hundred different ones. undone: a rollback took back what was
+// written before it, also by an earlier run.
+func writesOf(caps db.Capabilities, ran []string) (out []string, undone bool) {
+	const begin = 2000
+	seen := map[string]bool{}
+	out = []string{}
+	for _, s := range ran {
+		if db.TxVerb(caps.Dialect, s) < 0 && !db.IsCommit(caps.Lexer(), s) {
+			out, undone, seen = []string{}, true, map[string]bool{}
+			continue
+		}
+		if s = strings.TrimSpace(s); len(s) > begin {
+			s = strings.ToValidUTF8(s[:begin], "")
+		}
+		if key := s[:min(len(s), 60)]; len(out) < 100 && !seen[key] && !db.IsReadOnly(caps.Lexer(), s) {
+			seen[key], out = true, append(out, s)
+		}
+	}
+	return out, undone
 }
 
 // execPrep decodes an exec request and does everything before the first statement runs:
 // split, bind parameters, safe-mode gate, row limit. Shared by /exec and /exec/stream.
 // execRun is how a prepared batch runs: on a pinned tab's connection (pin, "" = the pool), auto when BEGIN pinned it.
 type execRun struct {
-	tab  string // the query tab that may keep cursors open, "" = none
-	pin  string
-	auto bool
-	name string     // of this run, from the page: it asks for the run's note under it
-	late *lateRun   // set by startRun
-	once db.Session // the connection of a request that names no tab, given back when the batch is over
+	tab    string // the query tab that may keep cursors open, "" = none
+	pin    string
+	auto   bool
+	before string     // the statement of this run that was sent last
+	secret bool       // the tab begins with "-- sensitive": the history does not keep its statements
+	name   string     // of this run, from the page: it asks for the run's note under it
+	late   *lateRun   // set by startRun
+	once   db.Session // the connection of a request that names no tab, given back when the batch is over
 
 	release func() // ends the use of the pinned connection; call it when the batch is over
 }
@@ -659,6 +930,7 @@ func (x execRun) done(ss *session, ran []string) map[string]any {
 	// USE changes the session's database: the page learns it here
 	out := map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
 	out["objects"] = slices.ContainsFunc(ran, func(s string) bool { return db.ChangesObjects(ss.o.Sess.Caps().Dialect, s) }) // the page reads its lists again
+	out["wrote"], out["undone"] = writesOf(ss.o.Sess.Caps(), ran)
 	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
 		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
 	}
@@ -671,7 +943,7 @@ func (ss *session) trouble(out map[string]any) {
 	if h := ss.srv.o.Hist; h != nil {
 		if m := h.Trouble(); m != "" {
 			out["trouble"] = m
-			ss.srv.con.add(ss.conn.Name, "ERROR: "+m)
+			ss.srv.con.add(ss.name(), "ERROR: "+m)
 		}
 	}
 }
@@ -684,12 +956,14 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Offset      int // cursor, with Current
 		Confirmed   bool
 		Password    string
-		Vars        map[string]string // query parameter values; nil = ask when the statements have any
-		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
-		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
-		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
-		Run         string            // the page's own name for this run: after a cancel it asks for what became of it (execLate)
-		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
+		Vars        map[string]string       // query parameter values; nil = ask when the statements have any
+		VarTypes    map[string]db.ValueType // "text" or "number" for the values that the dialog was told the type of
+		ParamFormat string                  // overrides [editor] param_format for this run (the Variables dialog's picker)
+		Pin         string                  // a query tab's id: its statements run on one dedicated connection (see session.pinned)
+		Tab         string                  // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
+		Sensitive   bool                    // the tab begins with "-- sensitive": its statements are not written to the history
+		Run         string                  // the page's own name for this run: after a cancel it asks for what became of it (execLate)
+		Syntax      string                  // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, 0, nil, run, err
@@ -714,26 +988,8 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, bad("nothing to run")
 	}
 	stmts = db.FinishRoutineSwap(dialect, stmts) // as the terminal: the edit script of a MySQL routine ends under its own name
-	ed := ss.srv.o.Cfg.Editor
-	if req.Vars != nil || ed.QueryParams || req.ParamFormat != "" {
-		pf := db.ParamFormat(ed.ParamFormat)
-		if req.ParamFormat != "" {
-			pf = db.ParamFormat(req.ParamFormat)
-		}
-		names := paramNames(stmts, pf, caps.Lexer())
-		var missing bool
-		for _, n := range names {
-			if _, ok := req.Vars[n]; !ok { // a nil map (no "vars") and {} both land here
-				missing = true
-			}
-		}
-		if missing {
-			return nil, 0, nil, run, &apiErr{Code: http.StatusUnprocessableEntity, Msg: "the statements have query parameters", Extra: map[string]any{"params": names}}
-		}
-		lexer := caps.BindLexer(stmts)
-		for i := range stmts {
-			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, lexer)
-		}
+	if stmts, err = ss.srv.bindParams(r.Context(), caps, ss.o.Sess, stmts, req.Vars, req.VarTypes, req.ParamFormat); err != nil {
+		return nil, 0, nil, run, err
 	}
 	gated := make([]db.Statement, len(stmts))
 	shown := make([]string, len(stmts))
@@ -756,7 +1012,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, err
 	}
 	limit = ss.clampLimit(req.Limit)
-	run.name = req.Run
+	run.name, run.secret = req.Run, req.Sensitive
 	if run.tab = req.Tab; run.tab != "" {
 		ss.closeCursors(run.tab)
 	}
@@ -813,9 +1069,10 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	}
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
-		item.Error, item.halt = err.Error(), db.MovesNames(dialect, st.Text) || db.SwitchesDatabase(dialect, st.Text)
+		item.Error, item.halt = err.Error(), db.HaltsRun(dialect, st.Text)
+		item.note = db.DropFailedCopy(sess, run.before, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
-		ss.srv.con.add(ss.conn.Name, "ERROR: "+err.Error()+"\n"+st.Text)
+		ss.srv.con.add(ss.name(), "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
 	}
 	if run.pin != "" && db.MovesNames(dialect, st.Text) {
@@ -832,10 +1089,18 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 		ss.editableResult(r.Context(), sess, cmp.Or(run.pin, run.tab), item.Stmt, res, &item.resultJSON)
 	}
 	item.NoticeID = ss.putNotice(res.Message)
+	for i, m := range res.More {
+		next := execItem{Stmt: item.Stmt, resultJSON: toJSON(m, "", nil)}
+		next.DurationMs = item.DurationMs
+		if st.Label != "" {
+			next.Label = fmt.Sprintf("%s (%d)", st.Label, i+2)
+		}
+		item.more = append(item.more, next)
+	}
 	if !db.IsReadOnly(ss.o.Sess.Caps().Dialect, st.Text) {
 		ss.clearColCache() // DDL may have changed table structure
 	}
-	ss.recordOn(sess, st.Text, "editor", time.Since(start), "", "")
+	ss.recordRun(sess, st.Text, time.Since(start), run.secret)
 	return item
 }
 
@@ -858,7 +1123,8 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 		for i, st := range stmts {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 			stop := item.after(ss, run, i, len(stmts))
-			out, ran = append(out, item), append(ran, st.Text)
+			out, ran = append(append(out, item), item.more...), append(ran, st.Text)
+			run.before = st.Text
 			if stop {
 				break
 			}
@@ -876,13 +1142,22 @@ func (ss *session) record(sql, source string, dur time.Duration, orig string) {
 // recordOn is record for a statement that ran on sess: a tab's own connection may be on another database. commit is the
 // id of a commit whose rows were logged.
 func (ss *session) recordOn(sess db.Session, sql, source string, dur time.Duration, orig, commit string) {
-	ss.srv.con.add(ss.conn.Name, sql)
+	ss.srv.con.add(ss.name(), sql)
 	ss.addHistory(store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: sql, Duration: dur, Source: source, Original: orig, Commit: commit})
+}
+
+// recordRun records a statement of an editor; one of a sensitive tab is only shown in the console.
+func (ss *session) recordRun(sess db.Session, sql string, dur time.Duration, secret bool) {
+	if secret {
+		ss.srv.con.add(ss.name(), sql)
+		return
+	}
+	ss.recordOn(sess, sql, "editor", dur, "", "")
 }
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.conn.Name, e)
+		h.Append(ss.storesAs(), e)
 	}
 }
 
@@ -905,25 +1180,44 @@ func (ss *session) dropResult(rid string) {
 
 // ---- plan and apply -----------------------------------------------------------------
 
+// dropPlan gives a preview back whose dialog was closed. One that is being sent is not touched.
+func (s *Server) dropPlan(ss *session, r *http.Request) (any, error) {
+	ss.mu.Lock()
+	ss.forgetPlan(r.PathValue("pid"))
+	ss.mu.Unlock()
+	return nil, nil
+}
+
 type stmtJSON struct {
 	Display  string `json:"display"`
 	ReadOnly bool   `json:"readOnly"`
 }
 
 func (ss *session) storePlan(stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
+	return ss.storePlanOf(nil, stmts, resultID, changes)
+}
+
+// storePlanOf is storePlan for changes of the cached result from. The caller hands it over because the cache may have dropped it by
+// now, and without its tab the change would be sent on another connection than the one it was made on.
+func (ss *session) storePlanOf(from *cached, stmts []db.Statement, resultID string, changes []db.Change) (any, error) {
 	if err := ss.readOnlyViolation(stmts); err != nil {
 		return nil, err
 	}
 	id := randID(6)
 	ss.mu.Lock()
-	p := &plan{stmts: stmts, src: resultID}
-	if c := ss.results[resultID]; c != nil {
-		p.tab, p.ref = c.tab, c.ref
+	p := &plan{stmts: stmts, src: resultID, size: planBytes(stmts)}
+	for old, q := range ss.plans { // the page plans the changes of a result again when the earlier preview is closed
+		if resultID != "" && q.src == resultID {
+			ss.forgetPlan(old)
+		}
+	}
+	if from != nil {
+		p.tab, p.ref = from.tab, from.ref
 	}
 	if ss.srv.o.Cfg.General.LogOriginalValues {
 		p.rows = changes
 	}
-	ss.plans[id] = p
+	ss.keepPlan(id, p)
 	ss.mu.Unlock()
 	list := make([]stmtJSON, len(stmts))
 	for i, st := range stmts {
@@ -944,6 +1238,10 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ss.wholeRows(r, c, &req); err != nil {
+		return nil, err
+	}
+	req.dialect = ss.o.Sess.Caps().Dialect
 	changes, err := buildChanges(c, req)
 	if err != nil {
 		return nil, err
@@ -951,6 +1249,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
 		return nil, bad("%v", err)
 	}
+	changes = db.CheckChanged(ss.o.Sess.Caps().Dialect, s.o.Cfg.Table.CheckChanged, changes, c.cols)
 	sess, release, err := ss.saveOn(c.tab, c.ref) // it may read the rows, which only the tab's transaction sees
 	if err != nil {
 		return nil, err
@@ -958,9 +1257,9 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	defer release()
 	stmts, err := sess.Plan(changes)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: staleExtra(err, map[string]any{})}
 	}
-	out, err := ss.storePlan(stmts, req.ResultID, changes)
+	out, err := ss.storePlanOf(c, stmts, req.ResultID, changes)
 	if err != nil {
 		return nil, err
 	}
@@ -980,7 +1279,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 	if s.o.Hist == nil || req.HistoryID == "" {
 		return nil, bad("historyId is required")
 	}
-	e, err := s.o.Hist.CommitOf(ss.conn.Name, req.HistoryID)
+	e, err := s.o.Hist.CommitOf(ss.name(), req.HistoryID)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
@@ -999,7 +1298,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["warnings"] = warnings
+	out["warnings"], out["ask"], out["done"], out["tables"] = warnings, tools.Confirm(changes, len(stmts), true), commitlog.Done(tools.Did(changes), warnings), tools.Tables(changes)
 	return out, nil
 }
 
@@ -1048,18 +1347,23 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	p, ok := ss.plans[req.PlanID]
 	if !ok {
 		ss.mu.Unlock()
-		return nil, bad("unknown or already applied plan; preview again")
+		return nil, bad("this preview is no longer kept: it was sent already, or newer previews took its place; nothing was sent now, preview the change again")
 	}
 	if ss.applying {
 		ss.mu.Unlock()
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "a change is still being sent; wait for it to finish"}
 	}
-	ss.applying = true
-	delete(ss.plans, req.PlanID)
+	// a commit must never be cut off half way by a client disconnect: detach from the request's cancellation, but bound it
+	// so a lock wait cannot wedge the session forever. Only applyCancel and closing the session stop it.
+	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), applyTimeout)
+	defer acancel()
+	run := &applyRun{plan: req.PlanID, cancel: acancel}
+	ss.applying, ss.apply = true, run
+	ss.forgetPlan(req.PlanID)
 	ss.mu.Unlock()
-	defer func() { ss.mu.Lock(); ss.applying = false; ss.mu.Unlock() }()
+	defer func() { ss.mu.Lock(); ss.applying, ss.apply = false, nil; ss.mu.Unlock() }()
 	stmts := p.stmts
-	restore := func() { ss.mu.Lock(); ss.plans[req.PlanID] = p; ss.mu.Unlock() }
+	restore := func() { ss.mu.Lock(); ss.keepPlan(req.PlanID, p); ss.mu.Unlock() }
 	sess, release, err := ss.saveOn(p.tab, p.ref) // before the gate: with the transaction lost there is nothing to confirm
 	if err != nil {
 		return nil, err
@@ -1074,11 +1378,9 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 
-	start := time.Now()
-	// a commit must never be cut off half way by a client disconnect: detach from the request's
-	// cancellation, but bound it so a lock wait cannot wedge the session forever
-	actx, acancel := context.WithTimeout(context.WithoutCancel(r.Context()), applyTimeout)
-	defer acancel()
+	ss.mu.Lock()
+	run.atomic = ss.atomic(sess) && db.Atomic(sess, stmts)
+	ss.mu.Unlock()
 	go func() { // closing the session cancels the commit (the driver rolls it back) before the pool goes away under it
 		select {
 		case <-ss.stop:
@@ -1088,18 +1390,30 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	}()
 	// like the terminal: a tab's own connection counts as inside a transaction unless its driver can say that none is open
 	rows := commitlog.Before(actx, sess, p.rows, db.InTx(sess, sess != ss.o.Sess))
-	start = time.Now()
-	if err := sess.Apply(actx, stmts); err != nil {
-		partial, unknown := !ss.atomic(sess) || hasDDL(stmts), db.OutcomeUnknown(err)
+	start := time.Now()
+	err = sess.Apply(actx, stmts)
+	ss.mu.Lock()
+	ss.apply = nil // nothing is left to stop
+	stopped := run.stopped
+	ss.mu.Unlock()
+	dur := time.Since(start)
+	for _, e := range commitlog.History(context.WithoutCancel(actx), sess, stmts, dur, rows, err) { // a cancel that came too late must not cost the record
+		ss.addHistory(e)
+	}
+	if err != nil {
+		saved := db.SavedChanges(stmts, err)
+		done := db.Done(err)
+		for i, st := range stmts {
+			if done[i] {
+				ss.srv.con.add(ss.name(), st.Shown())
+			}
+		}
+		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
-			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
 			for i, st := range stmts {
-				e := store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
-				if i == 0 {
-					e.Original = rows.String()
+				if !done[i] {
+					ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
 				}
-				ss.srv.con.add(ss.conn.Name, "NOT CONFIRMED, may or may not be saved: "+e.SQL)
-				ss.addHistory(e)
 			}
 			ss.clearColCache()
 			if p.src != "" {
@@ -1108,24 +1422,23 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		} else if !partial { // rolled back as a whole: the same plan can be sent again
 			restore()
 		}
-		extra := map[string]any{"partial": partial, "unknown": unknown}
+		extra := map[string]any{"partial": partial, "unknown": unknown, "cancelled": stopped}
+		if saved != nil { // the browser takes their marks off: sent again they would be stored twice
+			var at []int
+			for i, ok := range saved {
+				if ok {
+					at = append(at, i)
+				}
+			}
+			extra["saved"], extra["changes"] = at, len(saved) // places in the order of the request: deletes, updates, inserts
+		}
 		if sess != ss.o.Sess { // the error may have ended the tab's transaction: the browser has to know
 			extra["pinned"], extra["inTx"] = ss.afterRun(p.tab, false, nil)
 		}
-		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
+		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: staleExtra(err, extra)}
 	}
-	dur := time.Since(start)
-	rows.After(actx, sess)
-	orig, commit := rows.String(), ""
-	if orig != "" {
-		commit = randID(6)
-	}
-	for i, st := range stmts {
-		o := ""
-		if i == 0 { // one record per commit, on its first statement
-			o = orig
-		}
-		ss.recordOn(sess, st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
+	for _, st := range stmts {
+		ss.srv.con.add(ss.name(), st.Shown())
 	}
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
@@ -1136,20 +1449,47 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	return out, nil
 }
 
+// staleExtra adds to extra which change was refused because someone else had changed its row (db.StaleError): the page offers to read
+// the rows again.
+func staleExtra(err error, extra map[string]any) map[string]any {
+	if st := db.Stale(err); st != nil {
+		extra["stale"] = map[string]any{"change": st.Change, "columns": st.Columns, "message": st.Error()}
+	}
+	return extra
+}
+
 const applyTimeout = 5 * time.Minute
 
-var ddlWords = []string{"CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"}
+// applyRun is the plan that apply is sending (guarded by session.mu).
+type applyRun struct {
+	plan    string
+	cancel  context.CancelFunc
+	atomic  bool // a cancel leaves nothing behind
+	stopped bool // the user cancelled it
+}
 
-func hasDDL(stmts []db.Statement) bool {
-	for _, st := range stmts {
-		t := strings.ToUpper(strings.TrimSpace(st.Text))
-		for _, w := range ddlWords {
-			if strings.HasPrefix(t, w) {
-				return true
-			}
-		}
+// applyCancel stops the plan that is being sent, like the terminal's cancelSend: a batch that is not atomic is cut off half way,
+// so that has to be confirmed. What became of the change is the answer of /apply, not this one: it may go through all the same.
+func (s *Server) applyCancel(ss *session, r *http.Request) (any, error) {
+	var req struct {
+		PlanID    string
+		Confirmed bool
 	}
-	return false
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	run := ss.apply
+	if run == nil || run.plan != req.PlanID {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: "the change had already been sent"}
+	}
+	if !run.atomic && !req.Confirmed {
+		return nil, &apiErr{Code: http.StatusConflict, Msg: "What the server has already done of it stays.", Extra: map[string]any{"partial": true}}
+	}
+	run.stopped = true
+	run.cancel()
+	return nil, nil
 }
 
 func atoi(s string, def int) int {

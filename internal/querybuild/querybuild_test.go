@@ -280,8 +280,8 @@ func TestRemoveAndRename(t *testing.T) {
 func TestAthenaLiterals(t *testing.T) {
 	q := tables("customers")
 	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "born", Op: ">", Value: "2024-01-01"}, {Table: "customers", Name: "id", Op: "IN", Value: "1,2"}, {Table: "customers", Name: "name", Op: "=", Value: "5"}}}}
-	got, _, err := SQL("athena", q, func(_, c string) string {
-		return map[string]string{"born": "date", "id": "bigint", "name": "varchar(9)"}[c]
+	got, _, err := SQL("athena", q, func(_, c string) (db.Column, bool) {
+		return db.Column{Type: map[string]string{"born": "date", "id": "bigint", "name": "varchar(9)"}[c]}, true
 	})
 	if err != nil || !strings.Contains(got, `"born" > DATE '2024-01-01'`) || !strings.Contains(got, `"id" IN (1, 2)`) || !strings.Contains(got, `"name" = '5'`) {
 		t.Errorf("%s %v", got, err)
@@ -292,8 +292,73 @@ func TestAthenaLiterals(t *testing.T) {
 func TestOracleCharSuffix(t *testing.T) {
 	q := tables("customers")
 	q.Groups = []Group{{Filters: []Filter{{Table: "customers", Name: "c", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "v", Op: "Has suffix", Value: "b"}, {Table: "customers", Name: "c", Op: "=", Value: "ab"}}}}
-	got, _, err := SQL("oracle", q, func(_, c string) string { return map[string]string{"c": "CHAR(5)", "v": "VARCHAR2(5)"}[c] })
+	got, _, err := SQL("oracle", q, func(_, c string) (db.Column, bool) {
+		return db.Column{Type: map[string]string{"c": "CHAR(5)", "v": "VARCHAR2(5)"}[c]}, true
+	})
 	if err != nil || !strings.Contains(got, `RTRIM(TO_CHAR("c")) LIKE '%b'`) || !strings.Contains(got, `  AND TO_CHAR("v") LIKE '%b'`) || !strings.Contains(got, `"c" = 'ab'`) {
 		t.Errorf("%s %v", got, err)
+	}
+}
+
+// PostgreSQL has no order for json and the like: the builder sorts them by their text, as the table view does.
+func TestSortByText(t *testing.T) {
+	sql := func(dialect, typ string, distinct bool) (string, error) {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Sort: []Sort{{Table: "t", Name: "j", Desc: true}}, Distinct: distinct}
+		got, _, err := SQL(dialect, q, func(string, string) (db.Column, bool) { return db.Column{Name: "j", Type: typ}, true })
+		return got[strings.LastIndex(got, "\n")+1:], err
+	}
+	for _, c := range [][3]string{{"postgres", "json", `ORDER BY CAST("j" AS TEXT) DESC`}, {"postgres", "point[]", `ORDER BY CAST("j" AS TEXT) DESC`}, {"postgres", "jsonb", `ORDER BY "j" DESC`}, {"mysql", "json", "ORDER BY `j` DESC"}} {
+		if got, err := sql(c[0], c[1], false); err != nil || got != c[2] {
+			t.Errorf("%v: %s %v", c, got, err)
+		}
+	}
+	if _, err := sql("postgres", "json", true); err == nil || !strings.Contains(err.Error(), "cannot be sorted with Distinct") {
+		t.Errorf("distinct: %v", err)
+	}
+	if got, err := sql("postgres", "jsonb", true); err != nil || got != `ORDER BY "j" DESC` {
+		t.Errorf("distinct jsonb: %s %v", got, err)
+	}
+}
+
+// A 32-bit column is compared with the value as text, which is read as its type, or with the exact value it holds.
+func TestSinglePrecision(t *testing.T) {
+	for _, c := range [][4]string{{"postgres", "real", "1.1", "'1.1'"}, {"postgres", "double precision", "1.1", "1.1"}, {"clickhouse", "Nullable(Float32)", "1.1", "'1.1'"}, {"clickhouse", "Float64", "1.1", "1.1"},
+		{"mysql", "float", "1.1", "1.100000023841858"}, {"mysql", "float(7,4) unsigned", "19.99", "19.989999771118164"}, {"mysql", "float", "2.5", "2.5"}, {"mysql", "float", "1.09999999999", "1.09999999999"}, {"mysql", "double", "1.1", "1.1"}, {"sqlite", "REAL", "1.1", "1.1"}} {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Groups: []Group{{Filters: []Filter{{Table: "t", Name: "f", Op: "=", Value: c[2]}}}}}
+		got, _, err := SQL(c[0], q, func(string, string) (db.Column, bool) { return db.Column{Name: "f", Type: c[1]}, true })
+		if err != nil || !strings.HasSuffix(got, " = "+c[3]) {
+			t.Errorf("%v: %s %v", c, got, err)
+		}
+	}
+}
+
+// A filter compares with a column as the filter bar does, for the types that text is not simply compared with.
+func TestFiltersKnowTheColumn(t *testing.T) {
+	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}, "v": {Type: "tinyint(1)"}}
+	types := func(_, c string) (db.Column, bool) { col, ok := cols[c]; return col, ok }
+	for _, c := range []struct{ dialect, col, agg, op, val, want string }{
+		{"mysql", "b", "", "=", `\x0aff`, "`b` = X'0aff'"},
+		{"mssql", "b", "", "IN", `\x0aff, x`, "[b] IN (0x0aff, 'x')"},
+		{"mssql", "s", "", "=", "日本 €", "[s] = N'日本 €'"},
+		{"mssql", "s", "", "Contains", "é", `CAST([s] AS NVARCHAR(MAX)) LIKE N'%é%' ESCAPE '\'`},
+		{"oracle", "r", "", "=", `\x0aff`, `"r" = HEXTORAW('0aff')`},
+		{"sqlite", "none", "", ">", "1", `CASE WHEN typeof("none") IN ('integer', 'real') THEN "none" > 1 ELSE "none" > '1' END`},
+		{"sqlite", "none", "", "=", "1", `"none" IN ('1', 1)`},
+		{"sqlite", "none", "max", "=", "1", `MAX("none") IN ('1', 1)`},
+		{"sqlite", "none", "count", "=", "1", `COUNT("none") = 1`},
+		{"sqlite", "unknown", "", ">", "1", `"unknown" > '1'`},
+		{"sqlite", "s", "", "=", "1", `"s" = '1'`},
+		{"mysql", "j", "", "=", "5", "`j` = CAST('5' AS JSON)"},
+		{"mysql", "m", "", "=", "5", "`m` = '5'"},
+		{"mysql", "v", "", "=", "true", "`v` = 1"},
+		{"mysql", "v", "max", "<>", "false", "MAX(`v`) <> 0"},
+		{"mysql", "v", "sum", ">", "1", "SUM(`v`) > 1"},
+		{"postgres", "j", "", "<>", "a", `CAST("j" AS jsonb) <> '"a"'`},
+	} {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Columns: []Column{{Table: "t", Name: "s"}}, Groups: []Group{{Filters: []Filter{{Table: "t", Name: c.col, Agg: c.agg, Op: c.op, Value: c.val}}}}}
+		got, _, err := SQL(c.dialect, q, types)
+		if err != nil || !strings.HasSuffix(got, " "+c.want) {
+			t.Errorf("%s %s %s %s: %s, %v, want %s", c.dialect, c.col, c.op, c.val, got, err, c.want)
+		}
 	}
 }

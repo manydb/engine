@@ -146,11 +146,11 @@ func (w *Workspace) consoleKeyAction(act string) tea.Cmd {
 		c.q.Set(c.find)
 	case "console_next":
 		if !w.consoleStep(1) {
-			return w.a.say("no match: press %s to find", keymap.Display(firstKey(w.a.d.Keys, "console_find")))
+			return w.a.say("no match: press %s to find", orDefault(w.a.d.Keys.Shown(keymap.Console, "console_find"), "the find key"))
 		}
 	case "console_prev":
 		if !w.consoleStep(-1) {
-			return w.a.say("no match: press %s to find", keymap.Display(firstKey(w.a.d.Keys, "console_find")))
+			return w.a.say("no match: press %s to find", orDefault(w.a.d.Keys.Shown(keymap.Console, "console_find"), "the find key"))
 		}
 	case "console_copy":
 		return w.consoleAction("copy")
@@ -210,11 +210,14 @@ func (w *Workspace) consoleTitle() string {
 }
 
 func (w *Workspace) consoleHint(th Theme) string {
-	if w.focusConsole {
-		k := func(a string) string { return keymap.Display(firstKey(w.a.d.Keys, a)) }
-		return th.chips(k("console_find"), "find", k("console_next")+"/"+k("console_prev"), "next", k("console_copy"), "copy", k("console_errors"), "errors", k("console_menu"), "menu", "Esc", "back")
+	if w.focusConsole && w.con.searching {
+		return th.chips(consoleFindKeys...)
 	}
-	return th.chips(keymapDisplay(w.a, "toggle_console"), "hide")
+	if w.focusConsole {
+		k := func(a string) string { return w.a.d.Keys.Shown(keymap.Console, a) }
+		return th.chips(k("console_find"), "find", strings.Trim(k("console_next")+"/"+k("console_prev"), "/"), "next", k("console_copy"), "copy", k("console_errors"), "errors", k("console_menu"), "menu", "Esc", "back")
+	}
+	return th.chips(w.a.d.Keys.ShownAnywhere("toggle_console"), "hide")
 }
 
 // consoleView draws the pane: the newest H lines, or a window around the cursor while it has the focus.
@@ -294,8 +297,4 @@ func markText(th Theme, s, q string) string {
 		s, ls = s[i+len(q):], ls[i+len(q):]
 	}
 	return sb.String()
-}
-
-func keymapDisplay(a *App, action string) string {
-	return keymap.Display(a.d.Keys.Prefix) + " " + keymap.Display(firstKey(a.d.Keys, action))
 }

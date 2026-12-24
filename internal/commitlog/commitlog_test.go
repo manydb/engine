@@ -56,7 +56,9 @@ func change(k db.ChangeKind, table string, key, set []db.KeyVal) db.Change {
 
 func TestValueRoundTrip(t *testing.T) {
 	for _, v := range []any{nil, "", "NULL", "{\"i\":1}", "\xff\x00", true, false, int64(math.MinInt64), uint64(math.MaxUint64), 0.1, math.Inf(1),
-		[]byte{}, []byte{0, 0xff}, time.Date(2026, 1, 2, 3, 4, 5, 678901234, time.FixedZone("", 19800))} {
+		[]byte{}, []byte{0, 0xff}, time.Date(2026, 1, 2, 3, 4, 5, 678901234, time.FixedZone("", 19800)),
+		db.Day(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), time.Time{}, db.Day(time.Time{}), db.Day(time.Date(10000, 2, 29, 0, 0, 0, 0, time.UTC)),
+		db.Day(time.Date(5874897, 12, 31, 0, 0, 0, 0, time.UTC)), time.Date(294276, 12, 31, 23, 59, 59, 999999000, time.UTC)} {
 		b, err := json.Marshal(value{v})
 		if err != nil {
 			t.Fatalf("%v: %v", v, err)
@@ -65,11 +67,11 @@ func TestValueRoundTrip(t *testing.T) {
 		if err := json.Unmarshal(b, &got); err != nil {
 			t.Fatalf("%s: %v", b, err)
 		}
-		if !same(v, got.v) || fmt.Sprintf("%T", v) != fmt.Sprintf("%T", got.v) {
+		if !same(v, got.v) || db.FormatValue(v) != db.FormatValue(got.v) || fmt.Sprintf("%T", v) != fmt.Sprintf("%T", got.v) {
 			t.Errorf("%T %v came back as %T %v (%s)", v, v, got.v, got.v, b)
 		}
 	}
-	for _, bad := range []string{`{}`, `{"q":"1"}`, `{"i":"x"}`} {
+	for _, bad := range []string{`{}`, `{"q":"1"}`, `{"i":"x"}`, `{"d":"x"}`, `{"d":"2026-02-30"}`, `{"t":"12026-02-30T00:00:00Z"}`} {
 		if json.Unmarshal([]byte(bad), new(value)) == nil {
 			t.Errorf("%s accepted", bad)
 		}

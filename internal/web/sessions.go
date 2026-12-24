@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,10 @@ import (
 
 const (
 	maxCachedResults = 50
+	maxCachedBytes   = 256 << 20 // of all cached results together
+	smallResult      = 1 << 20   // one below this is never dropped for its bytes: 50 of them are nothing, and somebody may be editing it
+	maxPlans         = 20        // previewed changes that were not sent; every open dialog needs one
+	maxPlanBytes     = 64 << 20  // of all of them together
 	maxSessions      = 32
 	idleSessionTTL   = time.Hour
 )
@@ -28,10 +34,12 @@ const (
 type cached struct {
 	ref   db.ObjRef // zero Name = not editable
 	cols  []db.Column
+	page  db.RowQuery // what a table page was read with
 	res   *db.Result
 	stmt  string   // the query it came from, "" = a table page
 	grown db.Grown // for the rows Load more adds
 	tab   string   // the query tab that ran it, "" = a table page: its edits are sent on that tab's connection
+	size  int64    // about how many bytes res holds
 }
 
 // plan is a previewed change waiting for apply.
@@ -41,17 +49,22 @@ type plan struct {
 	tab   string      // see cached.tab
 	ref   db.ObjRef   // the table of that result
 	rows  []db.Change // the row changes behind it, whose rows are logged before the commit (log_original_values)
+	size  int64       // about how many bytes stmts take
 }
 
 type session struct {
-	id    string
-	conn  config.Connection
-	o     *ui.Opened
-	level safemode.Level
-	srv   *Server
-	stop  chan struct{}
-	once  sync.Once      // close runs once
-	live  sync.WaitGroup // in-flight handlers; close waits for them
+	id      string
+	conn    config.Connection
+	named   atomic.Pointer[string] // the connection's name since it was renamed, else nil (see name)
+	left    atomic.Pointer[string] // "deleted" or "edited": the connection is not what the session was opened with any more (followConns)
+	renames int64                  // the renames of connections that its name goes by; under Server.mu (followConns)
+	locked  atomic.Bool            // the connection was made read-only after the session was opened (tighten)
+	o       *ui.Opened
+	level   safemode.Level
+	srv     *Server
+	stop    chan struct{}
+	once    sync.Once      // close runs once
+	live    sync.WaitGroup // in-flight handlers; close waits for them
 
 	dbMu     sync.RWMutex // held for reading while something writes to the current database, for writing while it is switched
 	mu       sync.Mutex
@@ -66,9 +79,11 @@ type session struct {
 	results  map[string]*cached
 	order    []string
 	plans    map[string]*plan
+	planIDs  []string // of plans, the oldest first
 	colCache map[db.ObjRef][]db.Column
 	late     map[string]*lateRun // query tab -> its running or cancelled batch (guarded by mu)
 	applying bool
+	apply    *applyRun         // the plan that is being sent, nil when none is
 	notices  map[string]string // notice id -> the result's message
 	noticeQ  []string
 	sideMu   sync.Mutex
@@ -81,6 +96,14 @@ type session struct {
 	curMu    sync.Mutex
 	curs     map[string]*openResult // cursor id -> a cut result still open on the server (cursors.go)
 	pinTx    map[string]pinState    // query tab id -> how it was pinned and whether a transaction is open (guarded by pinMu)
+}
+
+// name is the connection's name now: it may have been renamed while the session is open.
+func (ss *session) name() string {
+	if n := ss.named.Load(); n != nil {
+		return *n
+	}
+	return ss.conn.Name
 }
 
 // putNotice remembers a result's server notices (kept apart from results so they never evict an editable one).
@@ -115,6 +138,7 @@ func (s *Server) findConn(name string) (config.Connection, bool) {
 }
 
 func (s *Server) newSession(ctx context.Context, c config.Connection) (*session, error) {
+	_, renames := s.o.State.NameNow("", 0)
 	o, err := s.o.Connect(ctx, c)
 	if err != nil {
 		return nil, err
@@ -125,7 +149,7 @@ func (s *Server) newSession(ctx context.Context, c config.Connection) (*session,
 	}
 	lvl, _ := safemode.Parse(def) // unknown value parses to Safe2: fail closed
 	ss := &session{
-		id: randID(8), conn: c, o: o, level: lvl, srv: s, stop: make(chan struct{}),
+		id: randID(8), conn: c, renames: renames, o: o, level: lvl, srv: s, stop: make(chan struct{}),
 		results: map[string]*cached{}, plans: map[string]*plan{}, colCache: map[db.ObjRef][]db.Column{},
 		migs: map[string]*tools.Migration{}, jobs: map[string]*job{}, lastUsed: time.Now(),
 	}
@@ -284,6 +308,10 @@ func (s *Server) withSession(h sessHandler) handler {
 			ss.lastUsed = time.Now() // idle time counts from the end of a long request
 			ss.mu.Unlock()
 		}()
+		if r.Method != http.MethodGet && s.connMu.TryLock() { // the safe mode and read_only that another program gave the connection since hold for this request
+			_ = s.reloadConns()
+			s.connMu.Unlock()
+		}
 		if err := ss.onDatabase(r); err != nil {
 			return nil, err
 		}
@@ -334,7 +362,7 @@ func (ss *session) readOnlyViolation(stmts []db.Statement) error {
 }
 
 func (ss *session) readOnlyViolationAs(lexer string, stmts []db.Statement) error {
-	if !ss.conn.ReadOnly {
+	if !ss.readOnly() {
 		return nil
 	}
 	for _, st := range stmts {
@@ -350,41 +378,119 @@ func (ss *session) rowLimit() int {
 	if st == nil {
 		return ss.srv.cfg().General.RowLimit
 	}
-	return st.RowLimit(ss.conn.Name, ss.srv.cfg().General.RowLimit)
+	return st.RowLimit(ss.name(), ss.srv.cfg().General.RowLimit)
 }
 
-// put stores a result and evicts the oldest beyond maxCachedResults.
+// databaseMark ends the id of every result: one of another database must not be read again on this one, but one from before the
+// session went to another database and came back may be.
+func (ss *session) databaseMark() string {
+	h := fnv.New64a()
+	h.Write([]byte(ss.o.Sess.CurrentDatabase()))
+	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// put stores a result and evicts the oldest ones that are too many or too large together.
 func (ss *session) put(c *cached) string {
-	id := randID(6)
+	c.size = valueBytes(c.res.Rows, c.res.Docs)
+	id := randID(6) + ss.databaseMark()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	ss.results[id] = c
 	ss.order = append(ss.order, id)
-	for len(ss.order) > maxCachedResults {
-		delete(ss.results, ss.order[0])
-		ss.order = ss.order[1:]
-	}
+	ss.evict(id)
 	return id
+}
+
+// evict drops the oldest results beyond maxCachedResults and maxCachedBytes, never the one named keep (caller holds ss.mu).
+func (ss *session) evict(keep string) {
+	ss.order = dropOldest(ss.order, keep, maxCachedResults, maxCachedBytes, func(id string) int64 { return ss.results[id].size }, func(id string) { delete(ss.results, id) })
+}
+
+// dropOldest drops the first of ids, of things that size and drop know, beyond a number and a sum of bytes, and returns the
+// others. It never drops keep, nor a small one for its bytes.
+func dropOldest(ids []string, keep string, number int, bytes int64, size func(string) int64, drop func(string)) []string {
+	n, total := len(ids), int64(0)
+	for _, id := range ids {
+		total += size(id)
+	}
+	return slices.DeleteFunc(ids, func(id string) bool {
+		s := size(id)
+		if id == keep || n <= number && (total <= bytes || s < smallResult) {
+			return false
+		}
+		drop(id)
+		n, total = n-1, total-s
+		return true
+	})
+}
+
+// keepPlan holds p under id until it is sent, given back or replaced (caller holds ss.mu). A preview belongs to a dialog,
+// and one that was cancelled is known only by the newer one of the same result, or by the limits.
+func (ss *session) keepPlan(id string, p *plan) {
+	ss.plans[id] = p
+	ss.planIDs = dropOldest(append(ss.planIDs, id), id, maxPlans, maxPlanBytes, func(id string) int64 { return ss.plans[id].size }, func(id string) { delete(ss.plans, id) })
+}
+
+// forgetPlan is for a plan that is being sent or was given back (caller holds ss.mu).
+func (ss *session) forgetPlan(id string) {
+	delete(ss.plans, id)
+	ss.planIDs = slices.DeleteFunc(ss.planIDs, func(x string) bool { return x == id })
+}
+
+// planBytes is about what planned statements take in memory.
+func planBytes(stmts []db.Statement) int64 {
+	n := 0
+	for _, st := range stmts {
+		n += 200 + len(st.Text) + len(st.Display) + db.ArgBytes(st)
+	}
+	return int64(n)
+}
+
+// valueBytes is about what rows and their documents take in memory: the text and bytes of the values, and a fixed part for each.
+func valueBytes(rows [][]any, docs []string) int64 {
+	n := 0
+	for _, row := range rows {
+		n += 32 * len(row)
+		for _, v := range row {
+			switch x := v.(type) {
+			case string:
+				n += len(x)
+			case []byte:
+				n += len(x)
+			}
+		}
+	}
+	for _, d := range docs { // a nested value is counted here
+		n += len(d)
+	}
+	return int64(n)
 }
 
 func (ss *session) result(id string) (*cached, error) {
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	if c := ss.results[id]; c != nil {
+	c := ss.results[id]
+	ss.mu.Unlock()
+	if c != nil {
 		return c, nil
 	}
-	return nil, bad("unknown or evicted result %q; reload the table", id)
+	e := &apiErr{Code: http.StatusBadRequest, Msg: fmt.Sprintf("unknown or evicted result %q; reload the table", id)}
+	if strings.HasSuffix(id, ss.databaseMark()) { // the web reads the rows again and keeps the changes made on them
+		e.Extra = map[string]any{"evicted": true}
+	}
+	return nil, e
 }
 
 // grow puts the next rows below a cached result, so that row numbers mean the same here and in the browser.
 func (ss *session) grow(id string, c *cached, add [][]any, more bool, grown db.Grown) error {
 	res, next := *c.res, *c
 	res.Rows, res.Truncated, next.res, next.grown = append(slices.Clip(c.res.Rows), add...), more, &res, grown // a plan may be reading c
+	next.size += valueBytes(add, nil)
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	switch ss.results[id] {
 	case c:
 		ss.results[id] = &next
+		ss.evict(id)
 	case nil: // evicted meanwhile: a commit says so
 	default:
 		return bad("another request loaded more of this result; try again")
@@ -431,7 +537,7 @@ func (ss *session) resetCaches() {
 	ss.closeCursors("")
 	ss.mu.Lock()
 	ss.results, ss.order = map[string]*cached{}, nil
-	ss.plans = map[string]*plan{}
+	ss.plans, ss.planIDs = map[string]*plan{}, nil
 	ss.colCache = map[db.ObjRef][]db.Column{}
 	ss.gen++
 	ss.mu.Unlock()

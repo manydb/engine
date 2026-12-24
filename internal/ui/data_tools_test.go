@@ -1,8 +1,12 @@
 package ui
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,16 +14,17 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
 	keep := []db.Statement{{Text: "CREATE TABLE a (id int)"}}
 	drops := []db.Statement{{Text: `DROP TABLE "b"`}}
-	off := schemaDiffText(keep, drops, false)
-	if !strings.Contains(off, "-- DROP TABLE \"b\";") || strings.Contains(off, "\nDROP TABLE") || !strings.Contains(off, "commented out below") {
+	off := tools.EditorText(keep, drops, false, []string{"n: why\nnot"})
+	if !strings.Contains(off, "-- DROP TABLE \"b\";") || strings.Contains(off, "\nDROP TABLE") || !strings.Contains(off, "commented out below") || !strings.Contains(off, "\n-- NOT PLANNED, still to do by hand: n: why not\n") {
 		t.Fatalf("drops must be commented out:\n%s", off)
 	}
-	on := schemaDiffText(keep, drops, true)
+	on := tools.EditorText(keep, drops, true, nil)
 	if !strings.Contains(on, "\nDROP TABLE \"b\";") {
 		t.Fatalf("drops requested:\n%s", on)
 	}
@@ -31,11 +36,11 @@ func TestConfirmBulkAsksForDeletes(t *testing.T) {
 	w := h.a.ws()
 	ran := 0
 	apply := func() tea.Cmd { ran++; return nil }
-	w.confirmBulk("t", []db.Statement{{Text: "INSERT INTO t VALUES (1)"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Insert}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a small insert batch must run at once")
 	}
-	w.confirmBulk("t", []db.Statement{{Text: "DELETE FROM t WHERE id = 1"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Delete}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a delete batch must wait for the typed confirmation")
 	}
@@ -94,6 +99,22 @@ func TestM5Diffs(t *testing.T) {
 	h.want("nothing to change")
 }
 
+func TestSchemaDiffCountsEveryDropOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{
+		"public": {{ObjRef: db.ObjRef{Schema: "public", Name: "old_log", Kind: db.KindTable}}},
+		"app":    {{ObjRef: db.ObjRef{Schema: "app", Name: "invoices", Kind: db.KindTable}}},
+	}
+	for _, drops := range []string{"true", "false"} { // without them it stands in the tab as a comment
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		setField(t, h, "drops", drops)
+		h.press("enter")
+		h.want("schema diff: 2 statements written")
+	}
+}
+
 func TestSchemaDiffRefusesAnUnknownSchema(t *testing.T) { // it lists no tables: the diff would drop every one
 	h := newHarness(t, nil)
 	h.connect()
@@ -120,7 +141,7 @@ func TestCheckExpr(t *testing.T) {
 func TestFlowBulkUpdatePreviewEnterAndCount(t *testing.T) {
 	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "alert2" })
 	h.connect()
-	h.pump(h.a.ws().previewStatements("Fix", []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
+	h.pump(h.a.ws().previewStatements("Fix", nil, []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
 	h.want("line→note")
 	h.press("esc")
 	h.openCustomers()
@@ -232,4 +253,111 @@ func TestBulkUpdateOfOracleChar(t *testing.T) {
 			t.Errorf("applied %+v, want %s", h.fake.applied, want)
 		}
 	}
+}
+
+// The rows do not fit the new table: the copy goes again, so the same tab runs once the rows are in order. A copy that this run
+// did not make stays.
+func TestSQLiteDiffRunsAgain(t *testing.T) {
+	const plan = `CREATE TABLE "manydb_new_notes" (body text NOT NULL); INSERT INTO "manydb_new_notes" ("body") SELECT "body" FROM "notes"; DROP TABLE "notes"; ALTER TABLE "manydb_new_notes" RENAME TO "notes"`
+	h := builderHarness(t, nil)
+	one := func(sql string) string {
+		t.Helper()
+		res, err := h.a.ws().sess.Exec(context.Background(), sql, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprint(res.Rows)
+	}
+	const copies = `SELECT count(*) FROM sqlite_schema WHERE name LIKE 'manydb_new_%'`
+	one("INSERT INTO notes VALUES ('a'), (NULL)")
+	for range 2 {
+		q := h.runScript(plan)
+		if len(q.res) != 2 || !strings.Contains(q.res[1].msg, "The 2 statements after it were not run") || !strings.Contains(q.res[1].msg, `The copy "manydb_new_notes" was dropped again.`) {
+			t.Fatalf("%+v", q.res[len(q.res)-1])
+		}
+		if one(copies) != "[[0]]" || one("SELECT count(*) FROM notes") != "[[2]]" {
+			t.Fatal("the copy is still there, or rows are gone")
+		}
+	}
+	one("UPDATE notes SET body = 'b' WHERE body IS NULL")
+	if q := h.runScript(plan); len(q.res) != 4 || q.firstErr >= 0 || one("SELECT body FROM notes ORDER BY body") != "[[a] [b]]" {
+		t.Fatalf("%+v", q.res)
+	}
+
+	one(`CREATE TABLE "manydb_new_notes" (body text NOT NULL)`)
+	h.runScript(`INSERT INTO "manydb_new_notes" ("body") VALUES (NULL)`)
+	h.runScript(plan) // its CREATE is refused
+	if one(copies) != "[[1]]" {
+		t.Fatal("a table that the run did not make was dropped")
+	}
+}
+
+// Once a tool has written, the open table shows it, also when the plan broke off half way, and a message says what was done (#917).
+func TestToolReloadsTheOpenTable(t *testing.T) {
+	ref := db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable}
+	changes := []db.Change{{Kind: db.Insert, ObjRef: ref}, {Kind: db.Insert, ObjRef: ref}, {Kind: db.Update, ObjRef: ref}}
+	stmts := []db.Statement{{Text: "INSERT 1", Change: 1}, {Text: "INSERT 2", Change: 2}, {Text: "UPDATE 3", Change: 3}}
+	for _, c := range []struct {
+		name  string
+		err   error
+		shown bool
+		says  string
+	}{
+		{"all", nil, true, "data diff: 2 inserted, 1 updated"},
+		{"half", db.PartlyApplied(errors.New("E11000 duplicate key"), []int{0, 1}), true, "2 of 3 changes saved, 1 not saved"},
+		{"none", db.NothingSaved(errors.New("refused")), false, "refused"},
+	} {
+		h := newHarness(t, nil)
+		edited := editName(h)
+		w := h.a.ws()
+		h.pump(w.openObject(edited.ref, true)) // the same table again, without edits
+		clean := w.tab().(*tableTab)
+		h.prefix("e") // another tab is in front
+		h.fake.failApply = c.err
+		h.pump(w.previewStatements("x", changes, stmts, w.wrote(changes, stmts, "data diff: "+tools.Did(changes))))
+		h.fake.rows = append(slices.Clone(h.fake.rows), append([]any{int64(500), "FROM THE TOOL"}, make([]any, len(h.fake.rows[0])-2)...))
+		h.press("enter")
+		h.want(c.says)
+		if c.err != nil {
+			h.press("esc")
+		}
+		shows := func(tab *tableTab) bool {
+			return slices.ContainsFunc(tab.grid.Rows, func(r *gridRow) bool { return db.FormatValue(r.Orig[1]) == "FROM THE TOOL" })
+		}
+		if shows(clean) != c.shown || clean.behind {
+			t.Errorf("%s: the open table shows the new row: %v", c.name, shows(clean))
+		}
+		if shows(edited) || edited.grid.PendingRows() != 1 || edited.behind != c.shown {
+			t.Errorf("%s: with an unsent edit: new row %v, %d edited rows, behind %v", c.name, shows(edited), edited.grid.PendingRows(), edited.behind)
+		}
+		w.selectTab(slices.Index(w.tabs, tabber(edited)))
+		if !c.shown {
+			h.wantNot("rows changed meanwhile")
+			continue
+		}
+		h.want("rows changed meanwhile")
+		h.run("reload_tab")
+		h.press("y")
+		h.wantNot("rows changed meanwhile")
+		h.want("FROM THE TOOL")
+	}
+}
+
+// A diff that finds nothing says what it did not compare, and an object that has no statements is not "the same".
+func TestSchemaDiffSaysWhatItLeftOut(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{"public": {}, "app": {}}
+	diff := func() {
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		h.press("enter")
+	}
+	diff()
+	h.want("No differences: the two schemas have the same structure.")
+	h.want("owners and grants")
+	h.press("esc")
+	h.fake.tables["app"] = []db.Object{{ObjRef: db.ObjRef{Schema: "app", Name: "v", Kind: db.KindView}}}
+	diff()
+	h.want("views: only in the other schema: v")
 }

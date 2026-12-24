@@ -14,6 +14,11 @@ func pgEscapes(s string, i int) bool {
 	return i > 0 && (s[i-1] == 'E' || s[i-1] == 'e') && (i < 2 || !pgIdent(s[i-2]))
 }
 
+// pgEscapesIn is pgEscapes under the rules of a session: CockroachDB's b'...' escapes like E'...'.
+func pgEscapesIn(lex, s string, i int) bool {
+	return pgEscapes(s, i) || strings.Contains(lex, LexCockroach) && i > 0 && s[i-1] == 'b' && (i < 2 || !pgIdent(s[i-2]))
+}
+
 // pgString is the index after the PostgreSQL string that opens at i. Strings with a line break between them are one, and
 // those after the first are read by the rules of the first, so E'...' makes a backslash escape in all of them.
 func pgString(s string, i int, esc bool) int {

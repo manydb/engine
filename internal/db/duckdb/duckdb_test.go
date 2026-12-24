@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,10 +29,10 @@ func TestParseSets(t *testing.T) {
 		t.Errorf("names keep order and duplicates: %v", sets[0].names)
 	}
 	want := []any{int64(1), int64(2), `x"y`, nil, true, 1.5, "170141183460469231731687303715884105727", "[1,2]", `{"k":"v"}`, "NaN", "-Infinity", "NaN stays"}
-	if !reflect.DeepEqual(sets[0].rows[0], want) {
-		t.Errorf("values\n got %#v\nwant %#v", sets[0].rows[0], want)
+	if got := sets[0].cells(nil)[0]; !reflect.DeepEqual(got, want) {
+		t.Errorf("values\n got %#v\nwant %#v", got, want)
 	}
-	if len(sets[1].rows) != 0 || sets[2].rows[0][0] != int64(9007199254740993) {
+	if len(sets[1].rows) != 0 || sets[2].cells(nil)[0][0] != int64(9007199254740993) {
 		t.Errorf("empty set / exact big integer: %v %v", sets[1], sets[2])
 	}
 	if s, err := parseSets(nil); err != nil || len(s) != 0 {
@@ -151,6 +152,23 @@ func TestCatalog(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(sc, []string{"main", "other"}) {
 		t.Errorf("schemas %v %v", sc, err)
 	}
+	for schema, view := range map[string]string{"pg_catalog": "pg_class", "information_schema": "tables"} { // DuckDB keeps them in another database
+		own, err := db.SystemSchemas(ctx, s)
+		if err != nil || !slices.Contains(own, schema) {
+			t.Errorf("system schemas %v %v", own, err)
+		}
+		ref := db.ObjRef{Schema: schema, Name: view, Kind: db.KindView}
+		objs, err := s.Objects(ctx, schema)
+		if err != nil || !slices.ContainsFunc(objs, func(o db.Object) bool { return o.ObjRef == ref }) {
+			t.Errorf("%s lists %v %v", schema, objs, err)
+		}
+		if cols, err := s.Columns(ctx, ref); err != nil || len(cols) == 0 {
+			t.Errorf("columns of %s.%s: %v %v", schema, view, cols, err)
+		}
+		if _, err := s.DDL(ctx, ref); err != nil {
+			t.Error(err)
+		}
+	}
 	objs, err := s.Objects(ctx, "")
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +214,7 @@ func TestCatalog(t *testing.T) {
 		t.Errorf("fks %+v", fk)
 	}
 	d, err := s.DDL(ctx, db.ObjRef{Name: "books", Kind: db.KindTable})
-	if err != nil || !strings.Contains(d, "CREATE TABLE books") || !strings.Contains(d, "CREATE INDEX books_author") {
+	if err != nil || !strings.Contains(d, "CREATE TABLE \"main\".books") || !strings.Contains(d, "CREATE INDEX books_author") {
 		t.Errorf("ddl %q %v", d, err)
 	}
 	if _, err := s.DDL(ctx, db.ObjRef{Name: "ghost"}); err == nil {
@@ -278,6 +296,10 @@ func TestExec(t *testing.T) {
 	if err != nil || r.HasRows || r.Message == "" {
 		t.Errorf("update %+v %v", r, err)
 	}
+	r, err = s.Exec(ctx, "WITH c AS (SELECT 77 a) DELETE FROM nokey WHERE b = (SELECT a FROM c)", 0)
+	if err != nil || r.HasRows || r.Message != "OK" {
+		t.Errorf("WITH ... DELETE %+v %v", r, err)
+	}
 	r, err = s.Exec(ctx, "DELETE FROM nokey WHERE b = 2 RETURNING a, b", 0)
 	if err != nil || !r.HasRows || len(r.Rows) != 1 || r.Rows[0][1] != int64(2) {
 		t.Errorf("RETURNING %+v %v", r, err)
@@ -305,6 +327,23 @@ func TestExec(t *testing.T) {
 	}
 	if tree, err := db.ExplainTree(s.Caps().ExplainMode(), plan); err != nil || len(tree) == 0 || !strings.Contains(tree[len(tree)-1].Label, "books") {
 		t.Errorf("plan %+v %v", tree, err)
+	}
+}
+
+// DuckDB 2 warns about an OFFSET on rows without a fixed order, on stdout: the warning must not end up in the result.
+func TestUnorderedRowsStayRows(t *testing.T) {
+	s := open(t, false)
+	for _, q := range []string{"SELECT id % 2 AS g, count(*) AS n FROM books GROUP BY 1", "SELECT a.id, b.id FROM books a JOIN books b USING (id)",
+		"SELECT DISTINCT id, title FROM books", "SELECT id, title FROM books UNION SELECT id, name FROM authors", "SELECT id, count(*) AS n FROM books GROUP BY 1 LIMIT 5 OFFSET 1"} {
+		if r, err := s.Exec(ctx, q, 100); err != nil || len(r.Columns) != 2 || len(r.Rows) < 2 || r.Columns[0].Type == "" {
+			t.Errorf("%s: %+v %v", q, r, err)
+		}
+	}
+	if _, err := s.Exec(ctx, "CREATE VIEW per_author AS SELECT author_id, count(*) AS n FROM books GROUP BY 1", 0); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: "per_author"}, Limit: 1, Offset: 1}); err != nil || len(r.Columns) != 2 || len(r.Rows) != 1 {
+		t.Errorf("second page of a view: %+v %v", r, err)
 	}
 }
 
@@ -413,6 +452,9 @@ func TestPlanTableAndAdmin(t *testing.T) {
 	sc, _ := s.Schemas(ctx)
 	if !reflect.DeepEqual(sc, []string{"fresh", "main"}) {
 		t.Errorf("schemas after admin: %v", sc)
+	}
+	if _, err := s.PlanAdmin(db.OpCreateDatabase, db.ObjRef{Name: "d"}, nil); err == nil || !s.Caps().NoDatabases {
+		t.Errorf("create database: %v, offered: %v", err, !s.Caps().NoDatabases)
 	}
 }
 

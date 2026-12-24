@@ -55,8 +55,11 @@ func parseOrdered(dec *json.Decoder) (*jnode, error) {
 	case json.Number:
 		return &jnode{kind: 'v', val: d.String()}, nil
 	default:
-		b, _ := json.Marshal(d)
-		return &jnode{kind: 'v', val: string(b)}, nil
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false) // & < > as they are stored
+		enc.Encode(d)
+		return &jnode{kind: 'v', val: strings.TrimSuffix(b.String(), "\n")}, nil
 	}
 }
 
@@ -292,6 +295,15 @@ func (t *docTree) input(key string) {
 	}
 }
 
+// clickAt puts the cursor on the row drawn at line y; false where there is none.
+func (t *docTree) clickAt(y int) bool {
+	if y < 0 || t.top+y >= len(t.rows()) {
+		return false
+	}
+	t.sel = t.top + y
+	return true
+}
+
 func (t *docTree) view(th Theme, W, H int) string {
 	rows := t.rows()
 	t.sel = clamp(t.sel, 0, max(0, len(rows)-1))
@@ -310,7 +322,7 @@ func (t *docTree) view(th Theme, W, H int) string {
 		// paint keeps each piece's color and lays the cursor-row tint underneath it
 		paint := func(st lipgloss.Style, s string) string {
 			if i == t.sel {
-				st = st.Inherit(th.CurRow)
+				st = th.on(th.CurRow, st)
 			}
 			return st.Render(s)
 		}
@@ -322,9 +334,9 @@ func (t *docTree) view(th Theme, W, H int) string {
 			}
 			line += paint(th.Dim, r.guide+conn)
 		}
-		key := paint(th.Bold, r.node.key)
+		key := paint(th.Bold, oneLine(r.node.key))
 		if r.index || r.depth == 0 && r.node.kind == 'v' {
-			key = paint(th.Dim, r.node.key)
+			key = paint(th.Dim, oneLine(r.node.key))
 		}
 		if r.node.kind == 'v' {
 			if r.depth > 0 {
@@ -360,7 +372,8 @@ func (t *tableTab) jsonView(th Theme, W, H int) string {
 		t.jsonCache.lines = docLines(t.docs)
 		t.jsonCache.kinds = make([][]tokKind, len(t.jsonCache.lines)) // once per result, not per frame
 		for i, l := range t.jsonCache.lines {
-			t.jsonCache.kinds[i] = jsonKinds(l)
+			t.jsonCache.lines[i] = marks(l) // JSON may hold U+009B as it is
+			t.jsonCache.kinds[i] = jsonKinds(t.jsonCache.lines[i])
 		}
 	}
 	lines, kinds := t.jsonCache.lines, t.jsonCache.kinds
@@ -447,6 +460,7 @@ type quickLookDlg struct {
 	onSave   func([]byte) tea.Cmd // set when the cell can be written back
 	info     string               // header line of a binary cell: size, "image/png 640×480", "PDF, 12 bytes"
 	note     string               // footer line under it
+	treeN    int                  // how many rows of the tree the last View drew
 	full     string               // the whole value when text was truncated for display: c copies this
 }
 
@@ -549,7 +563,9 @@ func (q *quickLookDlg) View(th Theme, maxW, maxH int) string {
 	vis := max(4, maxH-8)
 	var body []string
 	hint := "c: copy   Esc: close"
+	q.treeN = 0
 	if !q.raw {
+		q.treeN = min(vis, len(q.tree.rows()))
 		body = strings.Split(q.tree.view(th, w-4, min(vis, len(q.tree.rows()))), "\n") // the box hugs the tree
 		hint = "↑↓: move   ↵: fold   E/C: expand/collapse all   r: raw text   m: minify   " + hint
 	} else {

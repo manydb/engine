@@ -244,7 +244,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(v)
+	encodeJSON(w, v)
 }
 
 // devOrigins is the explicit allow-list in MANYDB_DEV_ORIGIN (comma separated origins such as
@@ -430,18 +430,26 @@ var gzipWriters = sync.Pool{New: func() any { zw, _ := gzip.NewWriterLevel(io.Di
 // 10,000-row result 1.4 MB against 0.3 MB). An answer that fits one packet is sent as it is.
 func writeJSONGzip(w http.ResponseWriter, v any) {
 	var b bytes.Buffer
-	json.NewEncoder(&b).Encode(v)
+	res, _ := v.(resultJSON)
+	large := valueBytes(res.rows, res.Docs) > 1<<20 // compressed as it is written, never whole in memory
+	if !large {
+		encodeJSON(&b, v)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Vary", "Accept-Encoding")
-	if b.Len() < 1024 {
+	if !large && b.Len() < 1024 {
 		w.Write(b.Bytes())
 		return
 	}
 	w.Header().Set("Content-Encoding", "gzip")
 	zw := gzipWriters.Get().(*gzip.Writer)
 	zw.Reset(w)
-	zw.Write(b.Bytes())
+	if large {
+		encodeJSON(zw, v)
+	} else {
+		zw.Write(b.Bytes())
+	}
 	zw.Close()
 	gzipWriters.Put(zw)
 }
@@ -484,7 +492,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/sessions", s.api(s.openSession))
 	// per session
 	sp := "/api/sessions/{id}"
-	m.HandleFunc("GET "+sp, s.api(s.withSession(func(ss *session, r *http.Request) (any, error) { return ss.info(), nil })))
+	m.HandleFunc("GET "+sp, s.api(s.withSession(asSaved(func(ss *session, r *http.Request) (any, error) { return ss.info(), nil }))))
 	m.HandleFunc("DELETE "+sp, s.api(s.closeSession))
 	m.HandleFunc("POST "+sp+"/safe-mode", s.api(s.withSession(s.setSafeMode)))
 	m.HandleFunc("POST "+sp+"/ping", s.api(s.withSession(s.ping)))
@@ -515,11 +523,15 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/tools/data-diff", s.api(s.withSession(s.dataDiff)))
 	m.HandleFunc("POST "+sp+"/tools/bulk-update", s.api(s.withSession(holdsDatabase(s.bulkUpdate))))
 	m.HandleFunc("POST "+sp+"/tools/fake-rows", s.api(s.withSession(holdsDatabase(s.fakeRows))))
+	m.HandleFunc("POST "+sp+"/results/{rid}/whole", s.api(s.withSession(holdsDatabase(s.wholeResult))))
 	m.HandleFunc("DELETE "+sp+"/results/{rid}", s.api(s.withSession(s.dropResult)))
+	m.HandleFunc("POST "+sp+"/results/{rid}/cells", s.api(s.withSession(s.resultCells)))
+	m.HandleFunc("DELETE "+sp+"/plans/{pid}", s.api(s.withSession(s.dropPlan)))
 	m.HandleFunc("POST "+sp+"/plan", s.api(s.withSession(holdsDatabase(s.plan))))
 	m.HandleFunc("POST "+sp+"/plan/admin", s.api(s.withSession(holdsDatabase(s.planAdmin))))
 	m.HandleFunc("POST "+sp+"/plan/undo", s.api(s.withSession(holdsDatabase(s.planUndo))))
 	m.HandleFunc("POST "+sp+"/apply", s.api(s.withSession(holdsDatabase(s.apply))))
+	m.HandleFunc("POST "+sp+"/apply/cancel", s.api(s.withSession(s.applyCancel))) // without holdsDatabase: it must not wait for what it stops
 	m.HandleFunc("POST "+sp+"/export", s.api(s.withSession(holdsDatabase(s.export))))
 	m.HandleFunc("POST "+sp+"/import/preview", s.api(s.withSession(s.importPreview)))
 	m.HandleFunc("POST "+sp+"/import", s.api(s.withSession(holdsDatabase(s.importStart))))
@@ -544,15 +556,15 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST "+sp+"/backup", s.api(s.withSession(s.backup)))
 	m.HandleFunc("POST "+sp+"/restore", s.api(s.withSession(holdsDatabase(s.restore))))
 	m.HandleFunc("GET "+sp+"/diagram", s.api(s.withSession(s.diagram)))
-	m.HandleFunc("GET "+sp+"/boards/{name}/options", s.api(s.withSession(s.boardOptions)))
-	m.HandleFunc("POST "+sp+"/boards/{name}/export", s.api(s.withSession(s.boardExport)))
+	m.HandleFunc("GET "+sp+"/boards/{name}/options", s.api(s.withSession(asSaved(s.boardOptions))))
+	m.HandleFunc("POST "+sp+"/boards/{name}/export", s.api(s.withSession(asSaved(s.boardExport))))
 	m.HandleFunc("GET "+sp+"/chats", s.api(s.withSession(s.chatList)))
 	m.HandleFunc("POST "+sp+"/chats", s.api(s.withSession(s.chatNew)))
 	m.HandleFunc("GET "+sp+"/chats/{cid}", s.api(s.withSession(s.chatGet)))
 	m.HandleFunc("PUT "+sp+"/chats/{cid}", s.api(s.withSession(s.chatPut)))
 	m.HandleFunc("DELETE "+sp+"/chats/{cid}", s.api(s.withSession(s.chatDelete)))
-	m.HandleFunc("POST "+sp+"/boards/run", s.api(s.withSession(s.boardRun)))
-	m.HandleFunc("POST "+sp+"/boards/panel", s.api(s.withSession(s.boardPanel)))
+	m.HandleFunc("POST "+sp+"/boards/run", s.api(s.withSession(asSaved(s.boardRun))))
+	m.HandleFunc("POST "+sp+"/boards/panel", s.api(s.withSession(asSaved(s.boardPanel))))
 	m.HandleFunc("POST "+sp+"/filters/sql", s.api(s.withSession(s.filtersSQL)))
 	m.HandleFunc("POST "+sp+"/builder/tables", s.api(s.withSession(s.builderTables)))
 	m.HandleFunc("POST "+sp+"/builder/sql", s.api(s.withSession(s.builderSQL)))
@@ -665,7 +677,9 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		s.serveWebFile(w, r, name, f)
 		return
 	}
-	if strings.HasPrefix(name, "assets/") || path.Ext(name) != "" { // a stale hashed bundle must 404, not get HTML
+	// below s/ is a page of the app: the name of a table or a saved query at its end may hold a dot
+	link := strings.HasPrefix(name, "s/")
+	if !link && (strings.HasPrefix(name, "assets/") || path.Ext(name) != "") { // a stale hashed bundle must 404, not get HTML
 		http.NotFound(w, r)
 		return
 	}

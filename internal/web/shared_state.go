@@ -17,7 +17,7 @@ func (s *Server) needState() error {
 }
 
 func (s *Server) getGroups(r *http.Request) (any, error) {
-	c := r.URL.Query().Get("conn")
+	c := s.connName(r, r.URL.Query().Get("conn"))
 	if c == "" || s.needState() != nil {
 		return nil, bad("conn is required")
 	}
@@ -25,7 +25,7 @@ func (s *Server) getGroups(r *http.Request) (any, error) {
 }
 
 func (s *Server) putGroups(r *http.Request) (any, error) {
-	c := r.URL.Query().Get("conn")
+	c := s.connName(r, r.URL.Query().Get("conn"))
 	var in struct{ Groups []store.ItemGroup }
 	if err := decode(r, &in); err != nil {
 		return nil, err
@@ -98,7 +98,11 @@ func (s *Server) openRecentFile(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	return map[string]any{"name": filepath.Base(in.Path), "text": string(b)}, nil
+	text, err := store.SQLText(in.Path, b)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	return map[string]any{"name": filepath.Base(in.Path), "text": text}, nil
 }
 
 func (s *Server) getConnSort(r *http.Request) (any, error) {
@@ -123,7 +127,7 @@ func (s *Server) putConnSort(r *http.Request) (any, error) {
 }
 
 func (s *Server) getBackupOptions(r *http.Request) (any, error) {
-	c := r.URL.Query().Get("conn")
+	c := s.connName(r, r.URL.Query().Get("conn"))
 	if c == "" || s.needState() != nil {
 		return nil, bad("conn is required")
 	}
@@ -131,7 +135,7 @@ func (s *Server) getBackupOptions(r *http.Request) (any, error) {
 }
 
 func (s *Server) putBackupOptions(r *http.Request) (any, error) {
-	c := r.URL.Query().Get("conn")
+	c := s.connName(r, r.URL.Query().Get("conn"))
 	var in struct{ Options map[string]string }
 	if err := decode(r, &in); err != nil {
 		return nil, err

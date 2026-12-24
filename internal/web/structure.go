@@ -32,11 +32,6 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 	if len(req.New.Columns) == 0 {
 		return nil, bad("a table needs at least one column")
 	}
-	for _, c := range req.New.Columns {
-		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
-			return nil, bad("every column needs a name and a data type")
-		}
-	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	old := req.Old
@@ -47,6 +42,11 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 		old = live // never trust the client's copy of what the table looks like now
 	} else if req.Old != nil && req.Old.Name != "" { // an ALTER of a table the server does not have: say so now, not at /apply
 		return nil, bad("no table %q to change", req.Old.Name)
+	}
+	for _, c := range req.New.Columns {
+		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" && !untyped(old, c) {
+			return nil, bad("every column needs a name and a data type")
+		}
 	}
 	if err := checkTableDef(ss.o.Sess.Caps().Lexer(), req.New, old); err != nil {
 		return nil, err
@@ -59,6 +59,11 @@ func (s *Server) structurePlan(ss *session, r *http.Request) (any, error) {
 		return nil, bad("no structure changes")
 	}
 	return ss.storePlan(stmts, "", nil)
+}
+
+// untyped: the column has no type in the table either, which SQLite allows.
+func untyped(old *db.TableDef, c db.Column) bool {
+	return old != nil && c.OrigName != "" && slices.ContainsFunc(old.Columns, func(o db.Column) bool { return o.Name == c.OrigName && o.Type == "" })
 }
 
 // liveTableDef is the table's current definition read from the server (what the terminal UI's oldDef holds),

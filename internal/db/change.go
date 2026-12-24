@@ -11,11 +11,12 @@ import (
 // Text uses placeholders; Display inlines literals for Preview, history and the console.
 func PlanSQL(d Dialect, changes []Change) ([]Statement, error) {
 	var out []Statement
-	for _, c := range changes {
+	for i, c := range WithSeen(changes) {
 		st, err := planOne(d, c)
 		if err != nil {
 			return nil, err
 		}
+		st.Change = i + 1
 		out = append(out, st)
 	}
 	return out, nil
@@ -45,6 +46,8 @@ func (b *builder) val(v any) {
 		default:
 			b.arg("")
 		}
+	case Match:
+		b.match(x)
 	case Expr:
 		if now := b.d.NowExpr; now != "" && !strings.EqualFold(now, "NOW()") && strings.EqualFold(string(x), "NOW()") { // Set value > NOW() on an engine that spells it differently
 			x = Expr(now)
@@ -56,23 +59,66 @@ func (b *builder) val(v any) {
 }
 
 func (b *builder) arg(v any) {
-	b.args = append(b.args, v)
+	sent := v
+	if x, ok := v.(BoundAs); ok {
+		v, sent = x.Val, x.Arg
+	}
+	b.args = append(b.args, sent)
 	b.text.WriteString(b.d.Param(len(b.args)))
-	b.disp.WriteString(b.d.Literal(v))
+	b.disp.WriteString(b.d.UnicodeLiteral(v))
+}
+
+// castsTo is what goes around a value to cast it to types, one after the other.
+func castsTo(types []string) (pre, post string) {
+	for _, t := range types {
+		pre, post = "CAST("+pre, post+" AS "+t+")"
+	}
+	return pre, post
+}
+
+// bound is the value of kv with the casts that its column needs.
+func bound(kv KeyVal, casts map[string][]string) any {
+	types := casts[kv.Col]
+	if len(types) == 0 || IsNull(kv.Val) || kv.Val == Default {
+		return kv.Val
+	}
+	v := kv.Val
+	switch v.(type) {
+	case Expr, Match:
+		return v
+	case special:
+		v = ""
+	}
+	pre, post := castsTo(types)
+	return Match{Pre: pre, Val: v, Post: post}
+}
+
+func (b *builder) match(m Match) {
+	b.raw(m.Pre)
+	if m.Val != nil {
+		b.arg(m.Val)
+	}
+	b.raw(m.Post)
 }
 
 func (b *builder) where(key []KeyVal) {
 	b.raw(" WHERE ")
+	b.all(key)
+}
+
+// all joins the conditions of kvs with AND.
+func (b *builder) all(key []KeyVal) {
 	for i, k := range key {
 		if i > 0 {
 			b.raw(" AND ")
 		}
 		if m, ok := k.Val.(Match); ok {
-			b.raw(m.Pre)
-			if m.Val != nil {
-				b.arg(m.Val)
-			}
-			b.raw(m.Post)
+			b.match(m)
+			continue
+		}
+		if b.d.nested[k.Col] != "" && len(b.d.bindKey[k.Col]) > 0 && !IsNull(k.Val) { // a composite type, compared by its text as in a filter
+			b.raw(b.d.CastText(b.d.Quote(k.Col)) + " = ")
+			b.val(k.Val)
 			continue
 		}
 		b.raw(b.d.Quote(k.Col))
@@ -85,24 +131,65 @@ func (b *builder) where(key []KeyVal) {
 			b.raw(string(e))
 			continue
 		}
-		b.arg(k.Val)
+		b.val(bound(k, b.d.bindKey))
 	}
 }
 
-// RowCheck counts the rows that the key of a planned update or delete matches.
+// whereSeen is the condition of an update or a delete: its key, and on a line of its own the values it was made on.
+func (b *builder) whereSeen(c Change) {
+	key, seen := b.d.split(c)
+	b.where(key)
+	if len(seen) > 0 {
+		b.raw("\n  AND ")
+		b.all(seen)
+	}
+}
+
+// WithColumns puts the names of the columns of the table that changes are for into them (Change.Cols).
+func WithColumns(changes []Change, cols []Column) []Change {
+	if len(cols) == 0 {
+		return changes
+	}
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.Name
+	}
+	for i := range changes {
+		changes[i].Cols = names
+	}
+	return changes
+}
+
+// RowCheck counts the rows that the key of a planned update or delete matches (manydb_n), and with Seen how many of them still have the
+// loaded value of each of those columns (manydb_n1, manydb_n2, ...). Not just n: ClickHouse takes the name in the WHERE for the
+// count, also when the table has a column called that.
 type RowCheck struct {
 	Ref    ObjRef
 	Text   string
 	Args   []any
 	Delete bool
+	Key    []KeyVal // as it was loaded
+	Seen   []string
+	goneOK bool // an earlier statement may have taken the row away
+	change int
 }
 
 // CheckOf is the check of the row that a planned update or delete is keyed on.
 func CheckOf(d Dialect, c Change) *RowCheck {
 	k := &builder{d: d}
-	k.raw("SELECT COUNT(*) FROM " + d.QualifiedName(c.ObjRef))
-	k.where(c.Key)
-	return &RowCheck{Ref: c.ObjRef, Text: k.text.String(), Args: k.args, Delete: c.Kind == Delete}
+	key, seen := d.split(c)
+	ck := &RowCheck{Ref: c.ObjRef, Key: key, Delete: c.Kind == Delete}
+	k.raw("SELECT COUNT(*) AS manydb_n")
+	for i, kv := range seen {
+		k.raw(", COUNT(CASE WHEN ")
+		k.all(seen[i : i+1])
+		k.raw(fmt.Sprintf(" THEN 1 END) AS manydb_n%d", i+1))
+		ck.Seen = append(ck.Seen, kv.Col)
+	}
+	k.raw(" FROM " + d.QualifiedName(c.ObjRef))
+	k.where(key)
+	ck.Text, ck.Args = k.text.String(), k.args
+	return ck
 }
 
 // ErrRowGone answers a save whose row is not there any more.
@@ -116,16 +203,24 @@ func CheckAfter(stmts []Statement, i int, affected int64) *RowCheck {
 	if ck == nil || affected != 0 {
 		return nil
 	}
+	look := *ck
+	look.change = stmts[i].Change
 	for _, st := range stmts[:i] {
 		if p := st.Check; p != nil && (p.Delete && ck.Delete || p.Text == ck.Text && reflect.DeepEqual(p.Args, ck.Args)) {
-			return nil
+			if len(ck.Seen) == 0 {
+				return nil
+			}
+			look.goneOK = true
 		}
 	}
-	return ck
+	return &look
 }
 
-// Match is a key value whose whole condition a driver writes itself, for a type that col = value does not find.
-// Val, when set, is bound between Pre and Post.
+// BoundAs is a value that a driver sends in a form of its own, Arg. A preview shows Val.
+type BoundAs struct{ Val, Arg any }
+
+// Match is a key value whose whole condition a driver writes itself, for a type that col = value does not find, or a new
+// value that it converts with a function. Val, when set, is bound between Pre and Post.
 type Match struct {
 	Pre  string
 	Val  any
@@ -143,6 +238,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 			if kv.Val == Default && (d.Mutate || d.NoDefaultKeyword) {
 				continue // ClickHouse and SQLite have no DEFAULT keyword in VALUES: omit the column
 			}
+			kv.Val = bound(kv, d.bind)
 			cols = append(cols, kv)
 		}
 		switch {
@@ -173,7 +269,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 				}
 			}
 			b.raw("INSERT INTO " + tbl + " (" + strings.Join(names, ", ") + ")" + override + " VALUES ")
-			row = &InsertRow{Vals: cols, start: b.text.Len()}
+			row = &InsertRow{Ref: c.ObjRef, Vals: cols, start: b.text.Len()}
 			b.row(cols)
 			row.end = b.text.Len()
 		}
@@ -197,9 +293,9 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 				b.raw(", ")
 			}
 			b.raw(d.Quote(kv.Col) + " = ")
-			b.val(kv.Val)
+			b.val(bound(kv, d.bind))
 		}
-		b.where(c.Key)
+		b.whereSeen(c)
 	case Delete:
 		if len(c.Key) == 0 {
 			return Statement{}, fmt.Errorf("cannot delete from %s: no primary key and no original values to identify the row", c.Name)
@@ -209,11 +305,14 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 		} else {
 			b.raw("DELETE FROM " + tbl)
 		}
-		b.where(c.Key)
+		b.whereSeen(c)
 	default:
 		return Statement{}, fmt.Errorf("unknown change kind %d", c.Kind)
 	}
 	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String(), Row: row}
+	if c.Kind != Insert {
+		st.Display += UnseenNote(c.Unseen, "--")
+	}
 	if c.Kind != Insert && !d.Mutate {
 		st.Check = CheckOf(d, c)
 	}

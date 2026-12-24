@@ -33,9 +33,9 @@ func (t *queryTab) reformat(pretty bool) tea.Cmd {
 		}
 	}
 	c := t.ws.a.d.Cfg.Editor
-	out := sqlfmt.Uglify(src, t.ws.caps.Dialect)
+	out := sqlfmt.Uglify(src, t.lexer())
 	if pretty {
-		out = sqlfmt.Beautify(src, sqlfmt.Options{Indent: c.Indent, Width: c.IndentWidth, Uppercase: c.UppercaseKeywords, Dialect: t.ws.caps.Dialect, IndentType: c.IndentType})
+		out = sqlfmt.Beautify(src, sqlfmt.Options{Indent: c.Indent, Width: c.IndentWidth, Uppercase: c.UppercaseKeywords, Dialect: t.lexer(), IndentType: c.IndentType})
 	}
 	t.ed.Replace(out)
 	return t.afterEdit()
@@ -108,7 +108,7 @@ func (e *Editor) wordAtCursor() string {
 	if s == t {
 		return ""
 	}
-	e.anchor, e.cur = &pos{e.cur.row, s}, pos{e.cur.row, t}
+	e.selectRange(pos{e.cur.row, s}, pos{e.cur.row, t})
 	return string(r[s:t])
 }
 
@@ -177,6 +177,6 @@ func (e *Editor) transform(name string) string {
 		}, s)
 	}
 	e.Replace(s)
-	e.anchor = &a
+	e.selectRange(a, e.cur)
 	return ""
 }

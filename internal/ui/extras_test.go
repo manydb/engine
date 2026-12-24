@@ -32,7 +32,7 @@ func TestExtrasSchedulesDialog(t *testing.T) {
 	})
 	bad.connect()
 	bad.run("schedules")
-	bad.want("not valid")
+	bad.want("✗ error") // listed with the reason; the others run
 	bad.want(`unknown connection "missing"`)
 
 	h = newHarness(t, func(_ *config.Connection, c *config.Config) {
@@ -160,6 +160,11 @@ func TestExtrasAuditLogAndMaskingThroughTheUI(t *testing.T) {
 	h.press("enter") // open the customers table
 	h.want(guard.Masked)
 	h.wantNot("ann@x.io")
+	h.run("data_diff")
+	h.press("enter")
+	h.want("No difference that can be applied.")
+	h.want("Not compared, because masked on this connection: email.")
+	h.press("esc")
 	h.run("audit_log")
 	h.want("Audit log: shop")
 	h.want("no statements logged yet")

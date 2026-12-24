@@ -90,9 +90,8 @@ func JoinKinds(dialect string) []string {
 	return []string{"inner", "left", "right", "full"}
 }
 
-// Types answers the type of a column of a table (by alias), "" when it is not known. It decides which values are
-// written as numbers.
-type Types func(alias, column string) string
+// Types answers a column of a table (by alias), false when it is not known. Its type decides how values are written.
+type Types func(alias, column string) (db.Column, bool)
 
 // SQL writes the query. warnings are about statements that run but are rarely meant (a cross join).
 func SQL(dialect string, q Query, types Types) (sql string, warnings []string, err error) {
@@ -379,28 +378,35 @@ func (g *gen) condition(f Filter) (string, error) {
 	fs := db.FilterSet{Filters: []db.Filter{{Column: "x", Op: f.Op, Value: f.Value, Enabled: true}}}
 	d := g.d
 	d.Quote = func(string) string { return e }
-	if f.Op == "Has suffix" && g.types != nil { // the others compare with a literal, which Oracle pads to the CHAR it is compared with
-		d = d.WithColumns([]db.Column{{Name: "x", Type: g.types(f.Table, f.Name)}})
+	var col db.Column
+	known := false
+	if g.types != nil {
+		col, known = g.types(f.Table, f.Name)
+	}
+	switch f.Agg {
+	case "count", "count distinct", "sum", "avg":
+		col, known = db.Column{Type: "numeric"}, true
+	}
+	padded := g.d.Name == "oracle" && strings.Contains(strings.ToUpper(col.Type), "CHAR") // Oracle pads a literal itself
+	if known && (f.Op == "Has suffix" || !padded) {
+		d = d.WithColumns([]db.Column{{Name: "x", Type: col.Type, JSONText: col.JSONText, Composite: col.Composite}})
 	}
 	_, args, err := fs.Where(d, nil, 1)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", f.Name, err)
 	}
-	typ := ""
-	switch f.Agg {
-	case "count", "count distinct", "sum", "avg":
-		typ = "numeric"
-	default:
-		if g.types != nil {
-			typ = g.types(f.Table, f.Name)
-		}
-	}
 	d.Param = func(n int) string {
 		if s, ok := args[n-1].(string); ok && ordinary(f.Op) {
 			if g.d.Name == "athena" { // it converts no text: a date is only compared with DATE '...'
-				return db.AthenaLiteral(typ, s)
+				return db.AthenaLiteral(col.Type, s)
 			}
-			return g.d.Literal(typed(s, typ))
+			if g.d.Name == "sqlite" && boolean.MatchString(col.Type) { // the filter already has true and false as numbers too
+				return g.d.Literal(s)
+			}
+			if single.MatchString(col.Type) && (g.d.Name == "postgres" || g.d.Name == "clickhouse") { // a bare 1.1 is a wider number, which no such column holds; text is read as the column's type
+				return g.d.Literal(s)
+			}
+			return g.d.Literal(typed(s, col.Type))
 		}
 		return g.d.Literal(args[n-1])
 	}
@@ -420,6 +426,7 @@ func ordinary(op string) bool {
 var (
 	number  = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 	numeric = regexp.MustCompile(`(?i)^(nullable\(|lowcardinality\()*(u?(tiny|small|medium|big|huge)?int(eger)?\d*|(big|small)?serial|number|(big)?(numeric|decimal)|dec|float\d*|double|real)\b`)
+	single  = regexp.MustCompile(`(?i)^(nullable\(|lowcardinality\()*(real|float4|float32)\b`)
 	boolean = regexp.MustCompile(`(?i)^(nullable\()?bool(ean)?\b`)
 )
 
@@ -455,10 +462,28 @@ func (g *gen) orderBy() ([]string, error) {
 		if g.q.Distinct && len(g.q.Columns) > 0 && !slices.ContainsFunc(g.q.Columns, func(c Column) bool { return c.Table == s.Table && c.Name == s.Name && c.Agg == s.Agg }) {
 			return nil, fmt.Errorf("%s.%s is not in the columns: with Distinct only those can be sorted", s.Table, s.Name)
 		}
+		if typ := g.unsortable(s); typ != "" { // sorted by its text, as in the table view
+			if g.q.Distinct { // the server wants what it sorts by in the select list
+				return nil, fmt.Errorf("%s.%s cannot be sorted with Distinct: PostgreSQL has no order for %s", s.Table, s.Name, typ)
+			}
+			e = g.d.CastText(e)
+		}
 		if s.Desc {
 			e += " DESC"
 		}
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// unsortable is the type of a PostgreSQL column that ORDER BY refuses, "" for any other.
+func (g *gen) unsortable(s Sort) string {
+	if g.d.Name != "postgres" || g.types == nil || s.Agg != "" {
+		return ""
+	}
+	col, _ := g.types(s.Table, s.Name)
+	if !slices.Contains(db.Unsortable["postgres"], strings.TrimSuffix(strings.ToLower(col.Type), "[]")) {
+		return ""
+	}
+	return col.Type
 }

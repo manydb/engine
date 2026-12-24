@@ -232,13 +232,20 @@ func (b *stmt) value(ti gocql.TypeInfo, col string, v any, forKey bool) error {
 // keyLiteral writes a frozen collection, tuple or user type of a primary key as a CQL literal: in WHERE fromJson() is not
 // allowed, and the driver would want the Go types. text is the cell's JSON; every scalar goes through goValue and literal.
 func keyLiteral(ti gocql.TypeInfo, text string) (string, error) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return "", fmt.Errorf("%q is not valid JSON", text)
+	v, err := parseJSON(text)
+	if err != nil {
+		return "", err
 	}
 	return cqlLiteral(ti, v)
+}
+
+func parseJSON(text string) (v any, err error) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber() // a bigint does not fit a float64
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("%q is not valid JSON", text)
+	}
+	return v, nil
 }
 
 func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
@@ -264,8 +271,9 @@ func cqlLiteral(ti gocql.TypeInfo, v any) (string, error) {
 			for _, k := range slices.Sorted(maps.Keys(obj)) {
 				var key any = k
 				if _, nested := viaJSON(t.Key); nested {
-					if err := json.Unmarshal([]byte(k), &key); err != nil {
-						return "", fmt.Errorf("map key %q: %w", k, err)
+					var err error
+					if key, err = parseJSON(k); err != nil {
+						return "", fmt.Errorf("map key: %w", err)
 					}
 				}
 				ks, err := cqlLiteral(t.Key, key)
@@ -362,7 +370,7 @@ func (b *stmt) where(types map[string]gocql.TypeInfo, key []db.KeyVal) error {
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
 	roles := map[db.ObjRef]map[string]string{} // table -> column -> Columns' Extra, read for the tables of updates
-	for _, c := range changes {
+	for i, c := range changes {
 		if c.Kind == db.Update { // Key is the primary key, and Cassandra cannot SET a key column
 			for _, kv := range c.Set {
 				for _, k := range c.Key {
@@ -469,7 +477,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		default:
 			return nil, fmt.Errorf("unknown change kind %d", c.Kind)
 		}
-		out = append(out, b.statement())
+		st := b.statement()
+		st.Change = i + 1
+		out = append(out, st)
 	}
 	return out, nil
 }
@@ -509,30 +519,57 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		for _, st := range stmts {
 			b.Query(st.Text, st.Args...)
 		}
+		if err := ctx.Err(); err != nil { // cancelled before it was sent
+			return db.NothingSaved(fmt.Errorf("batch of %d statements: %w (nothing was applied)", len(stmts), err))
+		}
 		err := b.ExecContext(ctx)
 		if err != nil && strings.Contains(err.Error(), "Batch too large") { // refused before anything was applied
 			return s.oneByOne(ctx, stmts)
 		}
-		if err != nil {
-			var wt *gocql.RequestErrWriteTimeout
-			if errors.As(err, &wt) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gocql.ErrTimeoutNoResponse) {
-				return fmt.Errorf("batch of %d statements: %w (timed out: the batch may still be applied, verify the data before retrying)", len(stmts), err)
-			}
-			return fmt.Errorf("batch of %d statements: %w (a logged batch is all-or-nothing, nothing was applied)", len(stmts), err)
+		switch {
+		case err == nil:
+			return nil
+		case refused(err):
+			return db.NothingSaved(fmt.Errorf("batch of %d statements: %w (a logged batch is all-or-nothing, nothing was applied)", len(stmts), err))
 		}
-		return nil
+		return db.Unconfirmed(fmt.Errorf("batch of %d statements: %w (the batch may still be applied, verify the data before retrying)", len(stmts), err))
 	}
 	return s.oneByOne(ctx, stmts)
 }
 
 func (s *session) oneByOne(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
-		if err := s.query(st.Text, st.Args...).ExecContext(ctx); err != nil {
-			return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: Cassandra cannot roll back)",
-				i+1, st.Shown(), err, i, len(stmts))
+		err, sent := ctx.Err(), false
+		if err == nil {
+			err, sent = s.query(st.Text, st.Args...).ExecContext(ctx), true
 		}
+		if err == nil {
+			continue
+		}
+		what := "nothing was applied"
+		if i > 0 {
+			what = fmt.Sprintf("%d of %d statements were already applied and stay applied: Cassandra cannot roll back", i, len(stmts))
+		} else if sent && !refused(err) {
+			what = "verify the data before retrying"
+		}
+		return db.FailedAt(i, fmt.Errorf("statement %d (%s): %w (%s)", i+1, st.Shown(), err, what), !sent || refused(err))
 	}
 	return nil
+}
+
+// refused says whether err of a statement or a batch means that nothing of it is applied: the server answered that it cannot
+// run, or it was never sent. A timeout, a write that some replicas failed, a cancel and a lost connection say nothing.
+func refused(err error) bool {
+	var answer gocql.RequestError
+	if errors.As(err, &answer) {
+		switch answer.Code() {
+		case gocql.ErrCodeProtocol, gocql.ErrCodeCredentials, gocql.ErrCodeUnavailable, gocql.ErrCodeBootstrapping, gocql.ErrCodeFunctionFailure, gocql.ErrCodeSyntax,
+			gocql.ErrCodeUnauthorized, gocql.ErrCodeInvalid, gocql.ErrCodeConfig, gocql.ErrCodeAlreadyExists, gocql.ErrCodeUnprepared:
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, gocql.ErrNoConnections) || errors.As(err, new(gocql.MarshalError))
 }
 
 // tableRe captures the table an INSERT/UPDATE/DELETE statement targets.

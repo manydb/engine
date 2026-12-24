@@ -32,6 +32,12 @@ func TestConsoleAndTabsAndHistoryFiles(t *testing.T) {
 	if len(tabs) != 2 || tabs[1]["name"] != "public.t" {
 		t.Fatalf("tabs: %v", tabs)
 	}
+	// a page that says what it read keeps what another program saved since (#659)
+	e.ok("PUT", "/api/state/tabs?conn=c1", map[string]any{"was": tabs[:1], "tabs": []map[string]string{{"kind": "sql", "text": "select 2"}}})
+	json.NewDecoder(e.raw("GET", "/api/state/tabs?conn=c1", nil, nil).Body).Decode(&tabs)
+	if len(tabs) != 2 || tabs[0]["text"] != "select 2" || tabs[1]["name"] != "public.t" {
+		t.Fatalf("merged tabs: %v", tabs)
+	}
 	if code, _ := e.call("GET", "/api/state/tabs", nil, "tok"); code != 400 {
 		t.Fatalf("conn required: %d", code)
 	}
@@ -77,5 +83,20 @@ func TestConsoleReplacesBigStatements(t *testing.T) {
 	c.add("c1", strings.Repeat("x", 70<<10))
 	if c.lines[0].Text != "<70 KB statement>" {
 		t.Fatalf("got %q", c.lines[0].Text)
+	}
+}
+
+// What a tab that begins with "-- sensitive" runs is not in the history (#665).
+func TestSensitiveRunIsNotInTheHistory(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	p := "/api/sessions/" + id
+	e.ok("POST", p+"/exec", map[string]any{"text": "select 'pw'", "sensitive": true})
+	e.ok("POST", p+"/exec", map[string]any{"text": strings.Repeat("select 'pw';", summarizeOver+1), "sensitive": true})
+	io.Copy(io.Discard, e.raw("POST", p+"/exec/stream", strings.NewReader(`{"text":"select 'pw'","sensitive":true}`), map[string]string{"Content-Type": "application/json"}).Body)
+	e.ok("POST", p+"/exec/page", map[string]any{"text": "select 'pw'", "offset": 1, "limit": 5, "sensitive": true})
+	e.ok("POST", p+"/exec", map[string]any{"text": "select 1"})
+	if l, _ := e.hist.List("c1", "", 0); len(l) != 1 || l[0].SQL != "select 1" {
+		t.Fatalf("history: %v", l)
 	}
 }

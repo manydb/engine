@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,14 +54,28 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 	return list(res), nil
 }
 
+func systemSchemas(context.Context, *sqlbase.Session) ([]string, error) {
+	return []string{"INFORMATION_SCHEMA", "sys"}, nil
+}
+
+// withSystem has a catalog query about something in schema read the server's own objects too, when schema is one of its own:
+// sys.objects and sys.columns are about the user's only.
+func withSystem(schema, query string) string {
+	if !strings.EqualFold(schema, "sys") && !strings.EqualFold(schema, "INFORMATION_SCHEMA") {
+		return query
+	}
+	return strings.NewReplacer("sys.objects o", "sys.all_objects o", "sys.columns c", "sys.all_columns c", "AND o.is_ms_shipped = 0 ", "").Replace(query)
+}
+
 var kinds = map[string]db.Kind{"U": db.KindTable, "V": db.KindView, "P": db.KindProcedure, "FN": db.KindFunction, "IF": db.KindFunction, "TF": db.KindFunction, "SO": db.KindSequence}
 
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
-	res, err := s.Q(ctx, `SELECT o.name, RTRIM(o.type),
-			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
+	res, err := s.Q(ctx, withSystem(schema, `SELECT o.name, RTRIM(o.type),
+			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)),
+			(SELECT COUNT(*) FROM sys.tables m WHERE m.history_table_id = o.object_id)
 		FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id
 		WHERE sc.name = @p1 AND o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'SO')
-		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`, schema)
+		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`), schema)
 	if err != nil {
 		return nil, fmt.Errorf("list objects: %w", err)
 	}
@@ -69,6 +84,9 @@ func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Objec
 		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: kinds[sqlbase.Str(r[1])]}}
 		if o.Kind == db.KindTable && r[2] != nil {
 			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		if sqlbase.Int(r[3]) > 0 { // of a temporal table: the server refuses every change of it. First, as the browser cuts the rest
+			o.Detail = strings.TrimSuffix("history, "+o.Detail, ", ")
 		}
 		out = append(out, o)
 	}
@@ -141,16 +159,19 @@ func unwrap(def string) string {
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
-	res, err := s.Q(ctx, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
+	res, err := s.Q(ctx, withSystem(ref.Schema, `SELECT c.name, t.name, c.max_length, c.precision, c.scale, c.is_nullable, dc.definition, c.is_identity, c.is_computed, cc.definition,
 			CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
-			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint)
+			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint),
+			CASE WHEN c.collation_name <> CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) THEN c.collation_name END, c.is_sparse, mc.masking_function,
+			c.is_hidden, c.generated_always_type_desc, CAST(cc.is_persisted AS int)
 		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
 		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 		LEFT JOIN sys.identity_columns ic2 ON ic2.object_id = c.object_id AND ic2.column_id = c.column_id
-		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`, oid(ref))
+		LEFT JOIN sys.masked_columns mc ON mc.object_id = c.object_id AND mc.column_id = c.column_id AND mc.is_masked = 1
+		WHERE c.object_id = OBJECT_ID(@p1) ORDER BY c.column_id`), oid(ref))
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
 	}
@@ -170,6 +191,27 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			c.Extra = fmt.Sprintf("IDENTITY(%d,%d)", sqlbase.Int(r[11]), sqlbase.Int(r[12]))
 		case sqlbase.Bool(r[8]):
 			c.Extra = "AS " + sqlbase.Str(r[9])
+			if sqlbase.Int(r[18]) == 1 {
+				c.Extra += persisted
+			}
+		}
+		if g := sqlbase.Str(r[17]); g != "" && g != "NOT_APPLICABLE" { // AS_ROW_START, AS_TRANSACTION_ID_START
+			c.Extra = generatedAlways + strings.NewReplacer("AS_", "AS ", "_START", " START", "_END", " END").Replace(g)
+		}
+		if c.Invisible = sqlbase.Bool(r[16]); c.Invisible {
+			c.Extra += " HIDDEN"
+		}
+		if !sqlbase.Bool(r[8]) { // what ALTER COLUMN would drop without a word (columnProps)
+			if r[13] != nil {
+				c.Extra += " COLLATE " + sqlbase.Str(r[13])
+			}
+			if sqlbase.Bool(r[14]) {
+				c.Extra += " SPARSE"
+			}
+			if r[15] != nil {
+				c.Extra += " MASKED WITH (FUNCTION = '" + sqlbase.Str(r[15]) + "')" // kept by the server as it was typed, quotes doubled
+			}
+			c.Extra = strings.TrimSpace(c.Extra)
 		}
 		for j := range fks {
 			if len(fks[j].Columns) == 1 && fks[j].Columns[0] == c.Name {
@@ -181,26 +223,108 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 	return out, nil
 }
 
+// generatedAlways starts the Extra of a column that the server writes: the period of a temporal table, the columns of a ledger table.
+const generatedAlways = "GENERATED ALWAYS "
+
+// period names the two columns of PERIOD FOR SYSTEM_TIME, "" for one that is not there.
+func period(cols []db.Column) (from, to string) {
+	for _, c := range cols {
+		switch x := strings.ToUpper(c.Extra); {
+		case strings.HasPrefix(x, generatedAlways+"AS ROW START"):
+			from = c.Name
+		case strings.HasPrefix(x, generatedAlways+"AS ROW END"):
+			to = c.Name
+		}
+	}
+	return from, to
+}
+
+// versioning is what sys.tables says of a temporal table: the clause of its CREATE TABLE, or, for a history table, the name of
+// the table it belongs to.
+func versioning(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (clause, historyOf string, err error) {
+	res, err := s.Q(ctx, `SELECT SCHEMA_NAME(h.schema_id), h.name, t.history_retention_period, t.history_retention_period_unit_desc, SCHEMA_NAME(m.schema_id), m.name
+		FROM sys.tables t LEFT JOIN sys.tables h ON h.object_id = t.history_table_id LEFT JOIN sys.tables m ON m.history_table_id = t.object_id
+		WHERE t.object_id = OBJECT_ID(@p1)`, oid(ref))
+	if err != nil || len(res.Rows) == 0 {
+		return "", "", err
+	}
+	r := res.Rows[0]
+	if r[5] != nil {
+		historyOf = oid(db.ObjRef{Schema: sqlbase.Str(r[4]), Name: sqlbase.Str(r[5])})
+	}
+	if r[1] != nil {
+		clause = "SYSTEM_VERSIONING = ON (HISTORY_TABLE = " + oid(db.ObjRef{Schema: sqlbase.Str(r[0]), Name: sqlbase.Str(r[1])})
+		if n := sqlbase.Int(r[2]); r[2] != nil && n > 0 { // -1 is for ever
+			clause += fmt.Sprintf(", HISTORY_RETENTION_PERIOD = %d %s", n, sqlbase.Str(r[3]))
+		}
+		clause += ")"
+	}
+	return clause, historyOf, nil
+}
+
+// indexes: the server lists the columns that an index only carries (INCLUDE) with those of its key. The texts are put together here
+// and not by the query, because STRING_AGG and CONCAT_WS came with SQL Server 2017.
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
-	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name
+	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name, i.is_unique_constraint,
+			(SELECT kc.is_system_named FROM sys.key_constraints kc WHERE kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id),
+			ic.is_descending_key, ic.is_included_column, i.fill_factor, i.is_padded, i.ignore_dup_key,
+			(SELECT MAX(p.data_compression_desc) FROM sys.partitions p WHERE p.object_id = i.object_id AND p.index_id = i.index_id AND p.data_compression IN (1, 2))
 		FROM sys.indexes i
-		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 		WHERE i.object_id = OBJECT_ID(@p1) AND i.name IS NOT NULL AND i.is_hypothetical = 0
-		ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal`, oid(ref))
+		ORDER BY i.is_primary_key DESC, i.name, ic.is_included_column, ic.key_ordinal, c.name`, oid(ref))
 	if err != nil {
 		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
 	}
-	var out []db.Index
-	for _, r := range res.Rows {
-		name := sqlbase.Str(r[0])
-		if len(out) == 0 || out[len(out)-1].Name != name {
-			out = append(out, db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
-				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4]))})
+	return readIndexes(res.Rows), nil
+}
+
+func readIndexes(rows [][]any) (out []db.Index) {
+	var carried, options []string
+	done := func() {
+		if len(out) == 0 {
+			return
 		}
-		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[5]))
+		var o []string
+		if len(carried) > 0 {
+			o = append(o, "INCLUDE ("+strings.Join(carried, ", ")+")")
+		}
+		if len(options) > 0 {
+			o = append(o, "WITH ("+strings.Join(options, ", ")+")")
+		}
+		out[len(out)-1].Options, carried, options = strings.Join(o, " "), nil, nil
 	}
-	return out, nil
+	for _, r := range rows {
+		name, col, included := sqlbase.Str(r[0]), sqlbase.Str(r[5]), sqlbase.Bool(r[9])
+		if same := len(out) > 0 && out[len(out)-1].Name == name; !same && included { // a column store has no key
+			continue
+		} else if !same {
+			done()
+			ix := db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
+				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4])), AutoName: sqlbase.Bool(r[7])}
+			if sqlbase.Bool(r[6]) {
+				ix.Constraint = "UNIQUE " + sqlbase.Str(r[3])
+			}
+			out = append(out, ix)
+			if !ix.Primary && ix.Constraint == "" { // those of a constraint are in the settings of the table
+				if options = with(sqlbase.Int(r[10]), sqlbase.Bool(r[11]), ix.Algorithm == "clustered", sqlbase.Str(r[13])); sqlbase.Bool(r[12]) {
+					options = append(options, "IGNORE_DUP_KEY = ON")
+				}
+			}
+		}
+		ix := &out[len(out)-1]
+		if included {
+			carried = append(carried, db.PG.Quote(col)) // as the other engines have it, see db.FollowRenames
+			continue
+		}
+		if sqlbase.Bool(r[8]) && !ix.Primary {
+			col += " DESC"
+		}
+		ix.Columns = append(ix.Columns, col)
+	}
+	done()
+	return out
 }
 
 func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trigger, error) {
@@ -259,9 +383,31 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 		if err != nil {
 			return "", err
 		}
+		clause, historyOf, err := versioning(ctx, s, ref)
+		if err != nil {
+			return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+		}
+		var with []string
+		if clause != "" {
+			with = append(with, clause)
+		}
+		is := func(mark string) bool {
+			return slices.ContainsFunc(def.Columns, func(c db.Column) bool { return strings.HasPrefix(c.Extra, generatedAlways+mark) })
+		}
+		if is("AS TRANSACTION_ID END") {
+			with = append(with, "LEDGER = ON")
+		} else if is("AS TRANSACTION_ID START") {
+			with = append(with, "LEDGER = ON (APPEND_ONLY = ON)")
+		}
+		if len(with) > 0 {
+			st[0].Text += " WITH (" + strings.Join(with, ", ") + ")"
+		}
 		parts := make([]string, len(st))
 		for i, x := range st {
 			parts[i] = x.Text + ";"
+		}
+		if historyOf != "" {
+			parts[0] = "-- History table of " + strings.NewReplacer("\n", " ", "\r", " ").Replace(historyOf) + ": the server writes its rows, and nothing else can\n" + parts[0]
 		}
 		return strings.Join(parts, "\n"), nil
 	case db.KindSequence:

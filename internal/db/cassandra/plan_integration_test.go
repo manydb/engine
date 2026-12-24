@@ -3,6 +3,7 @@ package cassandra
 import (
 	"context"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -302,5 +303,55 @@ func TestIntegrationApplyBatch(t *testing.T) {
 	}
 	if batchable(many) || batchable(many[:1]) || !batchable(many[:2]) {
 		t.Error("batchable thresholds")
+	}
+}
+
+// Statements that cannot share a batch run one by one: the ones before the failure stay.
+func TestIntegrationFailedCommitNamesTheSavedChanges(t *testing.T) {
+	s := open(t)
+	qaTables(t, s, []string{"qa_half"}, "CREATE TABLE qa_half (k text PRIMARY KEY, v int)", "INSERT INTO qa_half (k, v) VALUES ('a', 1)")
+	ins := func(k any) db.Change {
+		return db.Change{Kind: db.Insert, ObjRef: ref("qa_half"), Set: []db.KeyVal{{Col: "k", Val: k}, {Col: "v", Val: "2"}}}
+	}
+	st, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref("qa_half"), Key: []db.KeyVal{{Col: "k", Val: "a"}}}, ins("new"), ins(db.Empty), ins("last")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved := db.SavedChanges(st, s.Apply(context.Background(), st)); !slices.Equal(saved, []bool{true, true, false, false}) {
+		t.Errorf("saved %v", saved)
+	}
+}
+
+// #802: nothing is saved when a batch or the first statement is refused, and the user is not told otherwise.
+func TestIntegrationRefusedCommitSavesNothing(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	qaTables(t, s, []string{"qa_refused"}, "CREATE TABLE qa_refused (id int PRIMARY KEY, v text, e map<inet, int>)", "INSERT INTO qa_refused (id, v) VALUES (2, 'o')")
+	set := func(id int64, col, v string) db.Change {
+		return db.Change{Kind: db.Update, ObjRef: ref("qa_refused"), Key: []db.KeyVal{{Col: "id", Val: id}}, Set: []db.KeyVal{{Col: col, Val: v}}}
+	}
+	gone := db.Change{Kind: db.Delete, ObjRef: ref("qa_refused"), Key: []db.KeyVal{{Col: "id", Val: int64(2)}}}
+	bad := set(4, "e", `{"bad":1}`)
+	for what, c := range map[string]struct {
+		changes []db.Change
+		partial bool
+	}{"one": {[]db.Change{bad}, false}, "batch": {[]db.Change{set(2, "v", "x"), bad}, false}, "first of several": {[]db.Change{bad, gone}, false}, "second of several": {[]db.Change{gone, bad}, true}} {
+		st, err := s.Plan(c.changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.Apply(ctx, st)
+		if err == nil || db.MayBePartial(s, st, err) != c.partial || db.OutcomeUnknown(err) || c.partial == strings.Contains(err.Error(), "nothing was applied") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	short, cancel := context.WithTimeout(ctx, 200*time.Microsecond)
+	defer cancel()
+	st, err := s.Plan([]db.Change{set(5, "v", "a"), set(6, "v", "b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Apply(short, st); err == nil || db.OutcomeUnknown(err) == strings.Contains(err.Error(), "nothing was") {
+		t.Errorf("cut off: %v", err)
 	}
 }

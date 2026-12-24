@@ -12,8 +12,12 @@ func TestProcessesKillGated(t *testing.T) {
 	e := newEnv(t, "alert2")
 	id := e.open()
 	p := e.ok("GET", "/api/sessions/"+id+"/processes", nil)
-	if p["supported"] != true || len(p["processes"].([]any)) != 1 {
+	l, _ := p["processes"].([]any)
+	if p["supported"] != true || len(l) != 2 {
 		t.Fatalf("processes: %v", p)
+	}
+	if a, b := l[0].(map[string]any), l[1].(map[string]any); a["note"] != "stops" || a["ends"] != nil || b["ends"] != "ends it" || a["idle"] != nil || b["idle"] != true {
+		t.Errorf("what a kill does: %v", l)
 	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/processes/kill", map[string]any{"ID": "7"}, "tok"); code != 409 || len(e.fake.killed) != 0 {
 		t.Fatalf("an unconfirmed kill must be refused: %d", code)
@@ -21,6 +25,10 @@ func TestProcessesKillGated(t *testing.T) {
 	e.ok("POST", "/api/sessions/"+id+"/processes/kill", map[string]any{"ID": "7", "Confirmed": true})
 	if len(e.fake.killed) != 1 {
 		t.Fatal("kill did not run")
+	}
+	e.ok("POST", "/api/sessions/"+id+"/processes/kill", map[string]any{"ID": "8", "Ends": true, "Confirmed": true})
+	if e.fake.killed[1] != "ended 8" {
+		t.Fatalf("killed %v", e.fake.killed)
 	}
 }
 
@@ -34,7 +42,7 @@ func TestProcessListUsesSideSession(t *testing.T) {
 	}
 	id := e.open()
 	for range 2 {
-		if r := e.ok("GET", "/api/sessions/"+id+"/processes", nil); len(r["processes"].([]any)) != 1 {
+		if r := e.ok("GET", "/api/sessions/"+id+"/processes", nil); len(r["processes"].([]any)) != 2 {
 			t.Fatalf("processes = %v", r)
 		}
 	}

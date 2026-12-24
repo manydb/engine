@@ -86,6 +86,13 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	if _, err := toml.DecodeFile(path, &m); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	old := Defaults()
+	if _, err := toml.DecodeFile(path, &old); err == nil { // a number Load had to put right must not make every save fail
+		for _, f := range old.fitNumbers() {
+			sec, name, _ := strings.Cut(f.key, ".")
+			table(m, sec)[name] = f.now
+		}
+	}
 	if err := edit(m); err != nil {
 		return err
 	}
@@ -97,7 +104,7 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	path = realPath(path) // a linked config file stays a link
+	path = RealPath(path) // a linked config file stays a link
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.toml")
 	if err != nil {
 		return err
@@ -113,7 +120,7 @@ func rewrite(path string, edit func(m map[string]any) error) error {
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		return err
 	}
-	if _, err := Load(tmp.Name()); err != nil {
+	if _, err := load(tmp.Name(), true); err != nil {
 		return errors.New(strings.ReplaceAll(err.Error(), tmp.Name(), path))
 	}
 	return os.Rename(tmp.Name(), path)
@@ -148,7 +155,7 @@ func ApplyValues(path string, values map[string]string) error {
 	if err := applyValues(path, values); err != nil {
 		return err
 	}
-	if _, err := Load(path); err != nil {
+	if _, err := load(path, true); err != nil {
 		if before != nil {
 			_ = os.WriteFile(path, before, 0o600)
 		} else {

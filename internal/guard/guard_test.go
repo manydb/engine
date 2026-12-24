@@ -3,6 +3,7 @@ package guard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -190,6 +191,19 @@ func TestPlanRefusesMaskedValues(t *testing.T) {
 	st, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "id", Val: int64(1)}}, Set: []db.KeyVal{{Col: "email", Val: "new@x.io"}}}})
 	if err != nil || len(st) != 1 {
 		t.Errorf("a masked column can be given a new value: %v %v", st, err)
+	}
+}
+
+// The driver names a value that does not fit a column's new type, but not one of a masked column.
+func TestApplyHidesMaskedConversions(t *testing.T) {
+	in := pgStub()
+	s, _ := Wrap(in, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	st := []db.Statement{{Text: "a", Convert: &db.Conversion{Ref: db.ObjRef{Name: "users"}, Column: "Email"}}, {Text: "b", Convert: &db.Conversion{Ref: db.ObjRef{Name: "users"}, Column: "name"}}}
+	if err := s.Apply(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if got := in.applied[0]; !got[0].Convert.Hide || got[1].Convert.Hide || st[0].Convert.Hide {
+		t.Errorf("masked %v, not masked %v, the caller's %v", got[0].Convert.Hide, got[1].Convert.Hide, st[0].Convert.Hide)
 	}
 }
 
@@ -475,12 +489,14 @@ func TestAuditRotationTruncationAndConcurrency(t *testing.T) {
 	log := Open(path)
 	log.Limit = 2000
 	big := strings.Repeat("é", maxStatement) // cut on a rune boundary, never mid-character
-	if err := log.Write(Entry{Statement: big}); err != nil {
+	if err := log.Write(Entry{Statement: big, Error: big}); err != nil {
 		t.Fatal(err)
 	}
 	es, _ := Read(path, "", 0)
 	if len(es) != 1 || !strings.HasSuffix(es[0].Statement, "-- (truncated)") || strings.ContainsRune(es[0].Statement, '\uFFFD') {
 		t.Errorf("truncation: %d entries", len(es))
+	} else if e := es[0].Error; len(e) > maxStatement+20 || !strings.HasSuffix(e, " (truncated)") {
+		t.Errorf("error of %d bytes", len(e))
 	}
 	log.Write(Entry{Statement: "after"})
 	if _, err := os.Stat(path + ".1"); err != nil {
@@ -643,5 +659,156 @@ func TestMaskWhenANameIsSeveralTables(t *testing.T) {
 	}
 	if !hidden(wrap(t, st, []string{"logs.email"}).Exec(ctx, `SELECT * FROM people`, 5)) {
 		t.Error("a session that cannot tell hides")
+	}
+}
+
+// InfluxQL calls the second column of one name city_1: a tag and a field called alike, or a column selected twice.
+func TestMaskRenamedColumns(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "influxql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "city"}, {Name: "city_1"}, {Name: "n_1"}}, Rows: [][]any{{"Oslo", "Rome", int64(1)}}}}
+	for _, rule := range []string{"city", "air.city"} {
+		s, err := Wrap(st, config.Connection{Name: "i", Mask: []string{rule}}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []any{Masked, Masked, int64(1)}
+		if r, err := s.Rows(context.Background(), db.RowQuery{ObjRef: db.ObjRef{Name: "air"}}); err != nil || !reflect.DeepEqual(r.Rows[0], want) {
+			t.Errorf("%s: rows %v %v", rule, r, err)
+		}
+		for _, q := range []string{"SELECT city, city, n_1 FROM air", "SELECT * FROM air, sea"} {
+			if r, err := s.Exec(context.Background(), q, 0); err != nil || !reflect.DeepEqual(r.Rows[0], want) {
+				t.Errorf("%s: %s %v %v", rule, q, r, err)
+			}
+		}
+	}
+}
+
+// The SELECT of a batch is masked like one that runs alone, also under an alias (#387).
+func TestMaskInABatch(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "mssql", Editor: "sql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "e"}, {Name: "id"}}, Rows: [][]any{{"ann@x.io", int64(1)}}}}
+	s, err := Wrap(st, config.Connection{Name: "c", Mask: []string{"email"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Exec(ctx, "DECLARE @n int = 1; SELECT email AS e, id FROM users WHERE id = @n", 0)
+	if err != nil || r.Rows[0][0] != Masked || r.Rows[0][1] != int64(1) {
+		t.Errorf("%+v %v", r, err)
+	}
+	st.res = &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "n"}, {Name: "m"}}, Rows: [][]any{{int64(1), int64(2)}}, // and in every result after the first
+		More: []*db.Result{{HasRows: true, Columns: []db.ResultColumn{{Name: "email"}}, Rows: [][]any{{"ann@x.io"}}}, {HasRows: true, Columns: []db.ResultColumn{{Name: "e"}}, Rows: [][]any{{"ann@x.io"}}}}}
+	r, err = s.Exec(ctx, "SELECT 1 AS n, 2 AS m SELECT email FROM users SELECT email AS e FROM users", 0)
+	if err != nil || r.Rows[0][0] != int64(1) || r.More[0].Rows[0][0] != Masked || r.More[1].Rows[0][0] != Masked {
+		t.Errorf("%v %v %v %v", r.Rows, r.More[0].Rows, r.More[1].Rows, err)
+	}
+}
+
+// #962: PIVOT makes columns of a value that a CTE or a subquery gave a new name.
+func TestMaskPivotOfNewNames(t *testing.T) {
+	for stmt, shown := range map[string]bool{
+		"WITH q(a, b) AS (SELECT * FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p":        false,
+		"SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (MAX(b) FOR a IN ([1])) p":                    false,
+		"SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (COUNT(a) FOR b IN ([1])) p":                  false,
+		"SELECT * FROM (SELECT id, name FROM u) t(a, b) PIVOT (MAX(b) FOR a IN ([1])) p":             true,
+		"WITH q(a, b) AS (SELECT id, name FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p": true,
+	} {
+		st := &stub{caps: db.Capabilities{Dialect: "mssql", Editor: "sql"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "1"}}, Rows: [][]any{{"ann@x.io"}}}}
+		r, err := wrap(t, st, []string{"email"}).Exec(ctx, stmt, 0)
+		if err != nil || (r.Rows[0][0] != Masked) != shown {
+			t.Errorf("%s: %v %v, want shown %v", stmt, r, err, shown)
+		}
+	}
+}
+
+// #627: a statement in parentheses with something behind it ended the program.
+func TestMaskParenthesesAndDepth(t *testing.T) {
+	st := &stub{caps: db.Capabilities{Dialect: "postgres"}, res: &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "id"}, {Name: "e"}}, Rows: [][]any{{1, "a@b.c"}}}}
+	s, err := Wrap(st, config.Connection{Name: "p", Driver: config.Postgres, Mask: []string{"email"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stmt, want := range map[string]string{
+		"(SELECT id, email AS e FROM users LIMIT 2) ORDER BY 1": "[1 " + Masked + "]",
+		"(SELECT id, name AS e FROM users) LIMIT 2":             "[1 a@b.c]",
+		"SELECT id, name AS e FROM users WHERE a = 'open":       "[" + Masked + " " + Masked + "]",
+	} {
+		res, err := s.Exec(ctx, stmt, 10)
+		if err != nil || fmt.Sprint(res.Rows[0]) != want {
+			t.Errorf("%s: %v %v, want %s", stmt, res.Rows, err, want)
+		}
+	}
+	ran := len(st.execs)
+	if _, err := s.Exec(ctx, strings.Repeat("(", 2000)+"SELECT 1"+strings.Repeat(")", 2000), 10); err == nil || !strings.Contains(err.Error(), "too deep") || len(st.execs) != ran {
+		t.Errorf("too deep: %v, sent %d", err, len(st.execs)-ran)
+	}
+}
+
+// FuzzMaskSources feeds statements to the walk that finds masked columns. Parentheses around a query, with a LIMIT behind
+// them, change nothing about where its columns come from.
+func FuzzMaskSources(f *testing.F) {
+	for _, s := range []string{"(SELECT id, email FROM customers LIMIT 2) ORDER BY 1", "SELECT a, (SELECT max(email) FROM t) x FROM (SELECT * FROM u) v", "WITH a AS (SELECT email AS e FROM t) (SELECT e, 1 FROM a) UNION ALL (SELECT 1, 2)",
+		"IF 1 = 1 BEGIN SELECT email FROM t END ELSE SELECT 1", "UPDATE t SET a = 1 RETURNING id, email AS e", "PIVOT t ON email USING sum(a)", "SELECT mean(email) FROM a GROUP BY *", "SELECT `a`, \"b\", [c], 'd' /* e */ -- f\nFROM t",
+		"SELECT * EXCLUDE (a) REPLACE (upper(email) AS b) RENAME (c AS d) FROM t", "SELECT * EXCEPT a APPLY(max) FROM t", "SELECT * EXCEPT SELECT email FROM t", "FROM t SELECT upper(email)", "FROM (SELECT lower(email) FROM t)", "SELECT min(COLUMNS('e.*')) x FROM t",
+		"SELECT a FROM t AS u(a, b)", "WITH u(a, b) AS (SELECT * FROM t UNION SELECT email, 1 FROM v) SELECT a FROM u", "VALUES (1, 2), ((SELECT email FROM t), 3)", "SELECT x.* FROM (SELECT lower(email) FROM t) x JOIN u ON 1", "SELECT #1, $2 FROM f(a) WITH ORDINALITY AS g(a, b)", "WITH upper(email) AS a SELECT a, 1"} {
+		f.Add(s)
+	}
+	rules := []Rule{{"*", "*", "email"}}
+	f.Fuzz(func(t *testing.T, stmt string) {
+		for _, d := range []string{"postgres", "mysql", "mysql+ansi", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "clickhouse", "cql", "elasticsearch", "athena", "influxql", "influxsql"} {
+			hidden := func(stmt string) string {
+				res := &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "a"}, {Name: "b"}}, Rows: [][]any{{1, 2}}}
+				maskSources(rules, res, d, stmt)
+				return fmt.Sprint(res.Rows[0])
+			}
+			got := hidden(stmt)
+			if up := strings.ToUpper(stmt); d != "postgres" || !strings.HasPrefix(up, "SELECT ") || strings.ContainsAny(stmt, "();'\"$/-\\") {
+				continue
+			}
+			if in := hidden("(" + stmt + ") LIMIT 1"); in != got {
+				t.Fatalf("%q hides %s, in parentheses %s", stmt, got, in)
+			}
+		}
+	})
+}
+
+func TestMaskMongoOtherNames(t *testing.T) {
+	res := func() *db.Result {
+		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "_id"}, {Name: "n"}}, Rows: [][]any{{`{"e":"a@b.c","s":"paid"}`, int64(2)}},
+			Docs: []string{`{"_id":{"e":"a@b.c","s":"paid"},"n":2}`}}
+	}
+	for stmt, want := range map[string]string{
+		`db.c.aggregate([{$group: {_id: {e: "$email", s: "$s"}, n: {$sum: 1}}}])`: `[[{"e":"••••••","s":"paid"} 2]] [{"_id":{"e":"••••••","s":"paid"},"n":2}] Hidden, because made from a masked field or from what may hold one: _id.e.`,
+		`db.c.aggregate([{$group: {_id: "$email", n: {$sum: 1}}}])`:               `[[•••••• 2]] [{"_id":"••••••","n":2}] Hidden, because made from a masked field or from what may hold one: _id.`,
+		`db.c.find().map(d => d)`: `[[•••••• ••••••]] [{"_id":"••••••","n":"••••••"}] The values are not shown: this connection has masked fields, and they cannot be followed through this statement.`,
+		`db.c.find()`:             `[[{"e":"a@b.c","s":"paid"} 2]] [{"_id":{"e":"a@b.c","s":"paid"},"n":2}] `,
+	} {
+		r, err := wrap(t, &stub{caps: db.Capabilities{Dialect: "mongo"}, res: res()}, []string{"c.email"}).Exec(ctx, stmt, 5)
+		if got := fmt.Sprint(r.Rows, r.Docs, " ", r.Message); err != nil || got != want {
+			t.Errorf("%s:\n%s\nwant\n%s %v", stmt, got, want, err)
+		}
+	}
+	for stmt, want := range map[string]string{`db.c.find().forEach(d => print(d.email))`: "The statement ran.", `db.c.insertOne({email: "a@b.c"})`: "a@b.c"} {
+		r, err := wrap(t, &stub{caps: db.Capabilities{Dialect: "mongo"}, res: &db.Result{Message: "a@b.c"}}, []string{"email"}).Exec(ctx, stmt, 5)
+		if err != nil || !strings.HasPrefix(r.Message, want) {
+			t.Errorf("%s: %q %v", stmt, r.Message, err)
+		}
+	}
+}
+
+// The order of the fields is part of a MongoDB document, so masking one must leave the others where they are.
+func TestMaskedDocumentKeepsItsText(t *testing.T) {
+	rules, err := ParseRules([]string{"email", "p.k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const m = `"` + Masked + `"`
+	for doc, want := range map[string]string{
+		`{"z":1, "email" : {"b":[1,2]} ,"a":{"y":1.50,"b":"<é>"}}`:     `{"z":1, "email" : ` + m + ` ,"a":{"y":1.50,"b":"<é>"}}`,
+		`{"z":[{"email":"x"},{"b":2,"email":null,"a":1}],"email":1e3}`: `{"z":[{"email":` + m + `},{"b":2,"email":null,"a":1}],"email":` + m + `}`,
+		`{"b":{"email":-12.5,"a":true},"\u0065mail":false}`:            `{"b":{"email":` + m + `,"a":true},"\u0065mail":` + m + `}`,
+		`[{"email":[ ]},"email"]`:                                      `[{"email":` + m + `},"email"]`,
+		`{"z":1,"a":2}`:                                                `{"z":1,"a":2}`, `"email"`: `"email"`, `not json`: `not json`,
+	} {
+		if got := maskDoc(rules, doc, "", "t", true); got != want {
+			t.Errorf("%s\n got %s\nwant %s", doc, got, want)
+		}
 	}
 }

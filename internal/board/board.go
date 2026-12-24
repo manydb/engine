@@ -74,6 +74,9 @@ func Load(path string) (Board, error) {
 	if _, err := toml.DecodeFile(path, &b); err != nil {
 		return Board{}, err
 	}
+	if strings.TrimSpace(b.Name) == "" { // left out in a file written by hand
+		b.Name = strings.TrimSuffix(filepath.Base(path), ".toml")
+	}
 	return b, nil
 }
 
@@ -196,6 +199,42 @@ func Run(ctx context.Context, sess db.Session, b Board, vals map[string]string, 
 	return out
 }
 
+// query is the statement the panel runs, by itself or for the UI that acts on it; "" = none.
+func (p Panel) query() string {
+	switch p.Kind {
+	case "button", "import", "input":
+		return ""
+	case "dropdown":
+		if len(p.Options) > 0 {
+			return ""
+		}
+	}
+	return strings.TrimSpace(p.Query)
+}
+
+// NewQueries are the panels with a query that old does not have: what a save has to check. The others stay as they are,
+// so a board file with a panel that is refused can still be renamed or added to.
+func NewQueries(panels, old []Panel) []Panel {
+	var out []Panel
+	for _, p := range panels {
+		if q := p.query(); q != "" && !slices.ContainsFunc(old, func(o Panel) bool { return o.query() == q }) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// CheckReads refuses the panels whose query a run would refuse, so that they are not saved. lexer is the one of the
+// session the board runs on.
+func CheckReads(lexer string, panels ...Panel) error {
+	for _, p := range panels {
+		if q := p.query(); q != "" && !db.IsReadOnly(lexer, q) {
+			return fmt.Errorf("panel %q is not read-only; boards only run read-only queries", p.Title)
+		}
+	}
+	return nil
+}
+
 // SkipKind is whether panels of kind k have no result of their own: Run leaves them to the UIs.
 func SkipKind(k string) bool {
 	switch k {
@@ -211,6 +250,20 @@ func ExportPanel(ctx context.Context, sess db.Session, b Board, p Panel, vals ma
 	r.Panel.Kind = "table"
 	r.run(ctx, sess, bindVars(b, vals), sess.Caps().Lexer(), limit)
 	return r.Result, r.Err
+}
+
+// ExportLimit is how many rows an exporter panel reads into memory, in both UIs.
+var ExportLimit = 100000
+
+// ExportRows is ExportPanel for a file: up to ExportLimit rows, whatever the row limit of the connection is. Truncated says
+// for certain whether the query returns more, and then the file must say so.
+func ExportRows(ctx context.Context, sess db.Session, b Board, p Panel, vals map[string]string) (*db.Result, error) {
+	res, err := ExportPanel(ctx, sess, b, p, vals, ExportLimit+1) // one more than wanted tells a full result from a cut one
+	if err == nil && res != nil && len(res.Rows) > ExportLimit {
+		res.Rows, res.Truncated = res.Rows[:ExportLimit], true
+		res.Docs = res.Docs[:min(len(res.Docs), ExportLimit)]
+	}
+	return res, err
 }
 
 // DropdownLimit caps the options a query-backed dropdown loads. Exactly this many options means the list was
@@ -299,7 +352,12 @@ func (r *PanelResult) run(ctx context.Context, sess db.Session, vals map[string]
 				return
 			}
 		}
-		q = db.Bind(q, "dollar", vals, dialect)
+		bound, err := db.BindRun([]db.Stmt{{Text: q}}, "dollar", vals, dialect, db.ParamTypesFor(ctx, sess, []db.Stmt{{Text: q}}, "dollar", nil))
+		if err != nil {
+			r.Err = err
+			return
+		}
+		q = bound[0].Text
 	}
 	res, err := sess.Exec(ctx, q, limit)
 	if err != nil {
@@ -309,8 +367,8 @@ func (r *PanelResult) run(ctx context.Context, sess db.Session, vals map[string]
 	r.Result = res
 	switch r.Panel.Kind {
 	case "number":
-		if len(res.Rows) > 0 && len(res.Rows[0]) > 0 {
-			r.Number = fmt.Sprint(res.Rows[0][0])
+		if len(res.Rows) > 0 && len(res.Rows[0]) > 0 && !db.IsNull(res.Rows[0][0]) { // NULL (a sum of no rows) shows as no value
+			r.Number = db.FormatValue(res.Rows[0][0])
 		}
 	case "bar", "line":
 		spec, _ := db.ParseChart("-- " + r.Panel.Kind + "chart " + r.Panel.Chart)

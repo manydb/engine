@@ -49,7 +49,8 @@ func (t *tableTab) sortColumns() tea.Cmd {
 		}
 		apply := func(sort []db.Sort) tea.Cmd {
 			return t.guard(func() tea.Cmd {
-				t.sort, t.offset, t.toTop = sort, 0, true
+				t.toPage(0, nil)
+				t.sort, t.toTop, t.sortChosen = sort, true, true
 				t.saveState()
 				return t.load()
 			})
@@ -83,7 +84,7 @@ func (t *tableTab) hideColumn() tea.Cmd {
 		return t.ws.a.say("no column to hide")
 	}
 	name := g.Cols[g.col].Name
-	if len(t.cols)-t.hiddenCount() <= 1 {
+	if len(t.gridCols())-t.hiddenCount() <= 1 {
 		return t.ws.a.say("at least one column must stay visible")
 	}
 	return t.guard(func() tea.Cmd {

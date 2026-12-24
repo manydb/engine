@@ -94,7 +94,7 @@ func (t *tableTab) structRowForm(g *Grid) tea.Cmd {
 		return nil
 	})
 	f.validate = func(v map[string]string) error {
-		if strings.TrimSpace(v["name"]) == "" || strings.TrimSpace(v["type"]) == "" {
+		if strings.TrimSpace(v["name"]) == "" || strings.TrimSpace(v["type"]) == "" && !untyped(r) {
 			return fmt.Errorf("a column needs a name and a data type")
 		}
 		return nil

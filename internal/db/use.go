@@ -1,9 +1,11 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const useGap = `(?:\s|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*(?:[^*]|\*+[^*/])*\*+/)`
@@ -64,14 +66,70 @@ func ChangesObjects(dialect, stmt string) bool {
 	if dialect == "mongo" {
 		return hasAny(w, "CREATECOLLECTION", "CREATEVIEW", "RENAMECOLLECTION", "DROP", "DROPDATABASE")
 	}
+	if Compound(dialect, stmt) {
+		return hasAny(w, "CREATE", "ALTER", "DROP", "RENAME", "EXEC", "EXECUTE", "CALL", "INTO", "COMMIT", "ROLLBACK")
+	}
 	return TxVerb(dialect, stmt) == -1
 }
 
-// NotRun is what a run says when a statement failed that decides where the ones after it look for their tables. They
-// are not sent then, whatever return_on_error says: they would run in the database or schema before.
-func NotRun(n int) string {
-	if n == 1 {
-		return "The statement after it was not run: it would have run in the wrong place."
+// CopyPrefix starts the name of the table SQLite's rows are copied into when a schema diff has to make a table again.
+const CopyPrefix = "manydb_new_"
+
+// AsidePrefix starts the name that a DuckDB table has while its rows move to a new one, which takes its name: a column that an index
+// is on cannot be dropped in the transaction that drops the index.
+const AsidePrefix = "manydb_old_"
+
+// fillsCopy reports a statement that makes or fills that copy. The DROP TABLE of the original comes after it.
+func fillsCopy(dialect, stmt string) bool {
+	if dialect == "duckdb" && strings.Contains(stmt, `"`+AsidePrefix) {
+		w := upper(scanN(dialect, stmt, 1))
+		return len(w) > 0 && w[0] == "INSERT"
 	}
-	return fmt.Sprintf("The %d statements after it were not run: they would have run in the wrong place.", n)
+	if dialect != "sqlite" || !strings.Contains(stmt, `"`+CopyPrefix) {
+		return false
+	}
+	w := upper(scanN(dialect, stmt, 1))
+	return len(w) > 0 && (w[0] == "CREATE" || w[0] == "INSERT")
+}
+
+var makesCopyRe = regexp.MustCompile("(?i)^" + useGap + `*(create\s+table|insert\s+into)\s+("` + CopyPrefix + `(?:[^"]|"")*")`)
+
+// DropFailedCopy drops the empty copy that a run leaves behind when filling it fails, so that the same statements can be run
+// again. before is the statement that ran just ahead of failed in the same run: only a copy that it made is dropped. The answer
+// is for the reader, "" when there was nothing to do.
+func DropFailedCopy(sess Session, before, failed string) string {
+	if d := sess.Caps().Dialect; !fillsCopy(d, before) || !fillsCopy(d, failed) {
+		return ""
+	}
+	made, filled := makesCopyRe.FindStringSubmatch(before), makesCopyRe.FindStringSubmatch(failed)
+	if made == nil || filled == nil || made[2] != filled[2] || !strings.EqualFold(made[1][:6], "create") || !strings.EqualFold(filled[1][:6], "insert") {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // of its own: the run may have been cancelled
+	defer cancel()
+	if _, err := sess.Exec(ctx, "DROP TABLE "+made[2], 0); err != nil {
+		return fmt.Sprintf("The copy %s is still there (%v): drop it before you run this again.", made[2], err)
+	}
+	return fmt.Sprintf("The copy %s was dropped again.", made[2])
+}
+
+// HaltsRun reports a statement whose failure ends the run, whatever return_on_error says: the ones after it would run in
+// the database or schema before, or drop a table whose rows were not copied.
+func HaltsRun(dialect, stmt string) bool {
+	return MovesNames(dialect, stmt) || SwitchesDatabase(dialect, stmt) || fillsCopy(dialect, stmt)
+}
+
+// NotRun is what a run says about the n statements it did not send after stmt failed (HaltsRun).
+func NotRun(dialect, stmt string, n int) string {
+	what, why := fmt.Sprintf("The %d statements after it were", n), "they would have run in the wrong place."
+	if n == 1 {
+		what, why = "The statement after it was", "it would have run in the wrong place."
+	}
+	if fillsCopy(dialect, stmt) {
+		why = "the table would have been dropped without a copy of its rows."
+		if dialect == "duckdb" {
+			why += " They are in the table that the statement reads: drop the new, empty one and give that one its name back."
+		}
+	}
+	return what + " not run: " + why
 }

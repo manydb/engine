@@ -91,7 +91,8 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 			r.cols[i].Type = knownTypeName(c.TypeMap(), oid)
 			res.Columns[i].Type = r.cols[i].Type
 		}
-		res.Message = c.takeNotices()
+		res.Printed = c.takeNotices()
+		res.Message = res.Printed
 		if !keep() {
 			cancel()
 			rows.Close()
@@ -115,7 +116,8 @@ func (s *session) ExecCursor(ctx context.Context, stmt string, limit int) (*db.R
 					}
 					whole = true
 				}
-				res.Message = c.takeNotices()
+				res.Printed = c.takeNotices()
+				res.Message = res.Printed
 				return res, nil
 			},
 			// The statement is stopped as fetch stops a cut result (pool.stop): closing an open result then costs

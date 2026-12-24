@@ -136,3 +136,62 @@ func TestParamsSkipHashComments(t *testing.T) {
 		}
 	}
 }
+
+// SQL Server refuses a MERGE without its ; (#473), and Split takes the last one off.
+func TestEndMerge(t *testing.T) {
+	const merge = "MERGE m USING s ON m.i = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i)"
+	for script, want := range map[string][]string{
+		merge + "; SELECT 1;":                           {merge + "\n;", "SELECT 1"},
+		merge + " -- done":                              {merge + " -- done\n;"},
+		merge + "; -- done\nGO\nSELECT 2":               {merge + "\n;", "SELECT 2"},
+		"WITH c AS (SELECT 1 a) merge m USING c ON 1=1": {"WITH c AS (SELECT 1 a) merge m USING c ON 1=1\n;"},
+		"IF 1 = 1 BEGIN " + merge + "; END;":            {"IF 1 = 1 BEGIN " + merge + "; END\n;"},
+		"DECLARE @i int = 1; " + merge + " OUTPUT @i;":  {"DECLARE @i int = 1; " + merge + " OUTPUT @i\n;"},
+		"CREATE PROCEDURE p AS " + merge + ";\nGO":      {"CREATE PROCEDURE p AS " + merge + ";"},
+		"SELECT 'merge', [merge] -- MERGE":              {"SELECT 'merge', [merge] -- MERGE"},
+	} {
+		var got []string
+		for _, s := range Split("mssql", script) {
+			got = append(got, EndMerge(s.Text))
+			if strings.Contains(strings.ToUpper(s.Text), "MERGE M ") && IsReadOnly("mssql", EndMerge(s.Text)) {
+				t.Errorf("a read: %q", s.Text)
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%q\n got %q\nwant %q", script, got, want)
+		}
+	}
+}
+
+func TestGoCount(t *testing.T) {
+	for stmt, want := range map[string]string{
+		"SELECT 1 a\nGO 3\nSELECT 2 b":               "GO 3",
+		"SELECT 1 a\r\n  go\t20 \r\nSELECT 2":        "go\t20",
+		"GO 3":                                       "GO 3",
+		"PRINT 'x\nGO 3\n' -- '\nGO 4":               "GO 4",
+		"SELECT 'x\nGO 3\n'":                         "",
+		"SELECT 1 /*\nGO 3\n*/":                      "",
+		"SELECT 1 AS [a\nGO 3\n]":                    "",
+		"SELECT 1 -- \n":                             "",
+		"SELECT go 3":                                "",
+		"SELECT 1 a, 3 AS go\nFROM t WHERE go > \n3": "",
+	} {
+		if got, ok := GoCount(stmt); got != want || ok != (want != "") {
+			t.Errorf("%q: %q %v", stmt, got, ok)
+		}
+	}
+	if s := Split("mssql", "SELECT 0\nGO\nSELECT 1 a\nGO 3\nSELECT 2 b"); len(s) != 2 { // what stands before a plain GO still runs
+		t.Errorf("%v", s)
+	}
+}
+
+func TestCountsRows(t *testing.T) {
+	for stmt, want := range map[string]bool{
+		"PRINT 'insert'": false, "DECLARE @i int = 0; WHILE @i < 3 BEGIN SET @i += 1; PRINT @i END": false, "SET NOCOUNT ON": false, "RAISERROR('update', 10, 1)": false,
+		"UPDATE t SET a = 1": true, "IF 1 = 1 delete t": true, "WITH c AS (SELECT 1 a) INSERT t SELECT a FROM c": true, "BEGIN MERGE t USING s ON 1 = 1 WHEN MATCHED THEN DELETE; END": true, "SELECT * INTO b FROM a": true,
+	} {
+		if got := CountsRows(stmt); got != want {
+			t.Errorf("%s: %v", stmt, got)
+		}
+	}
+}

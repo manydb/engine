@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -135,19 +136,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if word != "TABLE" || newName == "" {
 			return nil, errors.New("clone: needs a table and new_name")
 		}
-		if s.crdb {
-			return s.crdbClone(ref, qn, newName, opt(opts, "with_data"))
-		}
-		nq := qname(ref.Schema, newName)
-		out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL)")}
-		if opt(opts, "with_data") {
-			ins, err := s.copyRows(ref, qn, nq)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, stmt(ins), stmt(resyncSequences(ref.Schema, newName, nq)))
-		}
-		return out, nil
+		return s.cloneTable(ref, qn, newName, opt(opts, "with_data"))
 	case db.OpRenameObject:
 		if newName == "" {
 			return nil, errors.New("rename: new_name is required")
@@ -158,7 +147,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 }
 
 // copyRows is the INSERT that copies every row of ref (qn) into its clone nq. Generated columns are left out: the
-// clone computes them again, and an INSERT cannot set them.
+// clone computes them again, and an INSERT cannot set them. A NOT VISIBLE column of CockroachDB has to be named.
 func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 	into, from := "", "*"
 	if s.p() != nil { // no connection (unit tests): copy everything
@@ -177,32 +166,12 @@ func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 		if len(names) == 0 && len(cols) > 0 {
 			return "", errors.New("clone: the table has no copyable columns")
 		}
-		if len(names) < len(cols) {
+		if len(names) < len(cols) || slices.ContainsFunc(cols, func(c db.Column) bool { return c.Invisible }) {
 			from = quoteList(names)
 			into = " (" + from + ")"
 		}
 	}
 	return "INSERT INTO " + nq + into + " OVERRIDING SYSTEM VALUE SELECT " + from + " FROM " + qn, nil
-}
-
-// resyncSequences gives a clone its own sequence for every serial column (LIKE copies the source's
-// nextval default) and moves each identity/serial sequence past the copied rows.
-func resyncSequences(schema, name, nq string) string {
-	return `DO $$ DECLARE r record; sq text; BEGIN
-FOR r IN SELECT a.attname AS n, a.attidentity AS i, pg_get_expr(d.adbin, d.adrelid) AS e
-  FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-  WHERE a.attrelid = ` + lit(nq) + `::regclass AND a.attnum > 0 AND NOT a.attisdropped LOOP
-  sq := NULL;
-  IF r.i <> '' THEN sq := pg_get_serial_sequence(` + lit(nq) + `, r.n);
-  ELSIF r.e LIKE 'nextval(%' THEN
-    sq := format('%I.%I', ` + lit(schema) + `, ` + lit(name) + ` || '_' || r.n || '_seq');
-    EXECUTE format('CREATE SEQUENCE %s OWNED BY %s.%I', sq, ` + lit(nq) + `::regclass, r.n);
-    EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT nextval(%L)', ` + lit(nq) + `::regclass, r.n, sq);
-  END IF;
-  IF sq IS NOT NULL THEN
-    EXECUTE format('SELECT setval(%L, coalesce(max(%I), 1), max(%I) IS NOT NULL) FROM %s', sq, r.n, r.n, ` + lit(nq) + `::regclass);
-  END IF;
-END LOOP; END $$`
 }
 
 func lit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
@@ -217,7 +186,10 @@ func quoteList(cols []string) string {
 
 // columnSQL is a column definition as the table has it (DDL view): a serial column keeps its nextval default.
 func columnSQL(c db.Column) string {
-	t := ident(c.Name) + " " + c.Type
+	t := ident(c.Name) + " " + collated(c)
+	if c.Invisible {
+		t += " " + db.NotVisible
+	}
 	switch {
 	case strings.HasPrefix(c.Extra, "GENERATED"): // identity and stored generated columns carry their own clause
 		t += " " + c.Extra
@@ -230,11 +202,56 @@ func columnSQL(c db.Column) string {
 	return t
 }
 
+// collated is the type of a column with the collation it has instead of the type's own.
+func collated(c db.Column) string {
+	if c.Props.Collation == "" {
+		return c.Type
+	}
+	return c.Type + " COLLATE " + c.Props.Collation
+}
+
+// propsSQL turns the storage, compression and comment of a column from what was says into what c says.
+func propsSQL(tbl string, was, c db.ColumnProps, name string) (out []db.Statement) {
+	set := "ALTER TABLE " + tbl + " ALTER COLUMN " + ident(name) + " SET "
+	if was.Storage != c.Storage && c.Storage != "" {
+		out = append(out, stmt(set+"STORAGE "+c.Storage))
+	}
+	if was.Compression != c.Compression {
+		out = append(out, stmt(set+"COMPRESSION "+cmp.Or(c.Compression, "default")))
+	}
+	if was.Comment != c.Comment {
+		text := "NULL"
+		if c.Comment != "" {
+			text = lit(c.Comment)
+		}
+		out = append(out, stmt("COMMENT ON COLUMN "+tbl+"."+ident(name)+" IS "+text))
+	}
+	return out
+}
+
+// newProps are those a column has when it was just made, or its type was just set.
+func newProps(c db.Column) db.ColumnProps {
+	return db.ColumnProps{Collation: c.Props.Collation, Storage: c.Props.TypeStorage, TypeStorage: c.Props.TypeStorage}
+}
+
+var serialTypes = map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial", "INT4": "serial4", "INT8": "serial8", "INT2": "serial2"}
+
+// serialOnly refuses a new column that owns its sequence and has a type for which there is no serial: its default would call a
+// sequence that is not there.
+func serialOnly(cols []db.Column) error {
+	for _, c := range cols {
+		if c.OrigName == "" && c.Extra == "serial" && serialTypes[c.Type] == "" && nextvalRe.MatchString(strings.TrimSpace(c.Default)) {
+			return fmt.Errorf("column %q takes its numbers from a sequence of its own, and there is no serial of the type %s: add it with the type bigint, then change the type", c.Name, c.Type)
+		}
+	}
+	return nil
+}
+
 // newColumnSQL is columnSQL for CREATE TABLE / ADD COLUMN planned from a definition (schema diff, designer):
 // a serial column is spelled serial again so it gets its own sequence instead of sharing the source's.
 func newColumnSQL(c db.Column) string {
 	if c.Extra == "serial" {
-		if st, ok := map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial"}[c.Type]; ok {
+		if st, ok := serialTypes[c.Type]; ok {
 			c.Type, c.Default, c.HasDef = st, "", false
 		}
 	}
@@ -341,6 +358,40 @@ func cutBracket(s string) (in, rest string) {
 	return s, ""
 }
 
+// constraintSQL is the constraint that ix stands behind, with the storage parameters that only the index tells.
+func constraintSQL(ix db.Index) string {
+	if strings.HasPrefix(ix.Constraint, "EXCLUDE ") { // it says them itself
+		return ix.Constraint
+	}
+	head, rest, _ := strings.Cut(ix.Constraint, "(")
+	keys, tail := cutBracket(rest)
+	out := head + "(" + keys + ")"
+	options := ix.Options
+	if strings.HasPrefix(options, "INCLUDE (") {
+		_, options = cutBracket(options[len("INCLUDE ("):])
+	}
+	if strings.HasPrefix(tail, "INCLUDE (") {
+		in, after := cutBracket(tail[len("INCLUDE ("):])
+		out, tail = out+" INCLUDE ("+in+")", after
+	}
+	for _, x := range []string{strings.TrimSpace(strings.TrimPrefix(options, "NULLS NOT DISTINCT")), tail} {
+		if x != "" {
+			out += " " + x
+		}
+	}
+	return out
+}
+
+// keyIndex is the index of the primary key.
+func keyIndex(t *db.TableDef) db.Index {
+	for _, ix := range t.Indexes {
+		if ix.Primary {
+			return ix
+		}
+	}
+	return db.Index{}
+}
+
 func pkOf(t *db.TableDef) []string {
 	if len(t.PrimaryKey) > 0 {
 		return t.PrimaryKey
@@ -367,12 +418,63 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
+	n.Columns, n.Settings = crdbVisible(s.fromOther(n.Columns), s.crdb), s.ownSettings(n.Settings)
+	if s.crdb {
+		n.Indexes = slices.Clone(n.Indexes)
+		for i, ix := range n.Indexes {
+			if ix.Rule() != "" {
+				return nil, fmt.Errorf("its constraint %q is %s in the other schema, which CockroachDB does not have", ix.Name, ix.Constraint)
+			}
+			n.Indexes[i].Constraint = ""
+		}
+	}
 	if old == nil {
-		return planCreate(&n)
+		if s.crdb {
+			n.Columns = slices.Clone(n.Columns)
+			for i, c := range n.Columns {
+				n.Columns[i].Props = db.ColumnProps{Collation: c.Props.Collation}
+			}
+		}
+		_, after, err := planSettings(nil, &n, s.crdb, s.major())
+		if err != nil {
+			return nil, err
+		}
+		n.Columns = withOptions(&n, true)
+		var pre, own []db.Statement
+		for i := range n.Columns {
+			if c := &n.Columns[i]; s.crdb {
+				if seq := crdbOwnSeq(nil, &n, c); seq != "" {
+					pre, own = append(pre, stmt("CREATE SEQUENCE "+seq)), append(own, stmt("ALTER SEQUENCE "+seq+" OWNED BY "+qname(n.Schema, n.Name)+"."+ident(c.Name)))
+				}
+			}
+		}
+		out, err := planCreate(&n)
+		if err != nil {
+			return nil, err
+		}
+		_, identity, err := replicaByIndex(nil, &n, nil, constraint{})
+		return slices.Concat(pre, out, own, after, identity), err
 	}
 	o := *old
+	o.Columns = crdbVisible(o.Columns, s.crdb)
 	if o.Schema == "" {
 		o.Schema = n.Schema
+	}
+	if err := partitionStays(&o, &n); err != nil {
+		return nil, err
+	}
+	before, after, err := planSettings(&o, &n, s.crdb, s.major())
+	if err != nil {
+		return nil, err
+	}
+	n.Columns = withOptions(&n, false)
+	if s.crdb && n.Exact {
+		for _, c := range n.Columns {
+			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && o.Columns[i].Props.Collation != c.Props.Collation {
+				said := func(c db.Column) string { return cmp.Or(c.Props.Collation, "the default") }
+				return nil, fmt.Errorf("column %q has the collation %s here and %s in the other schema, which a schema diff does not change on CockroachDB: add a new column and copy the values", c.Name, said(o.Columns[i]), said(c))
+			}
+		}
 	}
 	var cons map[string]constraint
 	pk := constraint{name: defaultKeyName(o.Name)}
@@ -391,13 +493,22 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	if s.crdb {
-		return s.crdbPlanAlter(&o, &n, cons, pk)
+		for _, c := range n.Columns {
+			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && !strings.EqualFold(strings.TrimSpace(o.Columns[i].Extra), strings.TrimSpace(c.Extra)) {
+				return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
+			}
+		}
+		return s.crdbPlanAlter(&o, &n, cons, pk, after...)
 	}
 	out, err := planAlter(&o, &n, cons, pk)
-	if err != nil || o.Offline {
-		return out, err
+	if err == nil && !o.Offline {
+		out, err = s.sayLost(&o, out)
 	}
-	return s.sayLost(&o, out)
+	if err != nil {
+		return nil, err
+	}
+	first, last, err := replicaByIndex(&o, &n, out, pk)
+	return slices.Concat(before, first, out, after, last), err
 }
 
 // sayLost writes behind each DROP COLUMN what the server drops with it without a word: indexes, also those with the column
@@ -450,9 +561,20 @@ func defaultKeyName(table string) string {
 	return table + "_pkey"
 }
 
+// pkName is the name of old's primary key constraint.
+func pkName(old *db.TableDef, pk constraint) string {
+	name := old.Name + "_pkey"
+	for _, ix := range old.Indexes {
+		if ix.Primary {
+			name = ix.Name
+		}
+	}
+	return cmp.Or(pk.name, name)
+}
+
 // constraint is what the server knows about a key beyond its columns: UNIQUE NULLS NOT DISTINCT (a) DEFERRABLE is
-// head, columns and tail.
-type constraint struct{ name, typ, head, tail string }
+// head, columns and tail; def is all of it.
+type constraint struct{ name, typ, head, tail, def string }
 
 func (c constraint) sql(cols []string) string {
 	return strings.TrimSpace("CONSTRAINT " + ident(c.name) + " " + c.head + " (" + quoteList(cols) + ") " + c.tail)
@@ -484,7 +606,7 @@ func (s *session) keepCollations(old, new *db.TableDef) ([]db.Column, error) {
 	changed := func(c db.Column) bool {
 		return c.OrigName != "" && c.Type != was[c.OrigName] && textTypes.MatchString(c.Type)
 	}
-	if s.p() == nil || s.crdb || !slices.ContainsFunc(new.Columns, changed) {
+	if s.p() == nil || s.crdb || new.Exact || !slices.ContainsFunc(new.Columns, changed) {
 		return new.Columns, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -538,6 +660,7 @@ func (s *session) constraints(t *db.TableDef) (map[string]constraint, constraint
 		if err := r.Scan(&ix, &con.name, &con.typ, &def); err != nil {
 			return err
 		}
+		con.def = def
 		if head, rest, ok := strings.Cut(def, "("); ok && con.typ != "x" {
 			con.head = strings.TrimSpace(head)
 			_, con.tail = cutBracket(rest)
@@ -584,31 +707,153 @@ func (c constraint) fits(t *db.TableDef, ix db.Index) bool {
 	return c.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(t, c) })
 }
 
+// partitionStays refuses what PostgreSQL cannot change in a partitioned table or a partition that is there, or only with a
+// decision about its rows.
+func partitionStays(o, n *db.TableDef) error {
+	a, b := o.Partition, n.Partition
+	name := qname(o.Schema, o.Name)
+	switch {
+	case a.By != b.By && a.By == "":
+		return fmt.Errorf("it is partitioned by %s in the other schema and an ordinary table here, which PostgreSQL cannot change in place: make a new table and copy the rows", b.By)
+	case a.By != b.By && b.By == "":
+		return fmt.Errorf("it is partitioned by %s here and an ordinary table in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By)
+	case a.By != b.By:
+		return fmt.Errorf("it is partitioned by %s here and by %s in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By, b.By)
+	case a.Parent == "" && b.Parent != "":
+		return fmt.Errorf("it is a partition of %q in the other schema and a table of its own here: ALTER TABLE %s ATTACH PARTITION %s %s", b.Parent, qname(b.ParentSchema, b.Parent), name, b.Bound)
+	case a.Parent != "" && b.Parent == "":
+		return fmt.Errorf("it is a partition of %q here and a table of its own in the other schema: ALTER TABLE %s DETACH PARTITION %s", a.Parent, qname(a.ParentSchema, a.Parent), name)
+	case a.Parent != b.Parent || a.ParentSchema != b.ParentSchema || a.Bound != b.Bound:
+		return fmt.Errorf("it is the partition %s of %q here and %s of %q in the other schema: detach it, move the rows that no longer belong, and attach it again", a.Bound, a.Parent, b.Bound, b.Parent)
+	}
+	if from, to := parentNames(a.Inherits), parentNames(b.Inherits); !same(from, to) {
+		var do []string
+		for _, p := range from {
+			if !slices.Contains(to, p) {
+				do = append(do, "ALTER TABLE "+name+" NO INHERIT "+p)
+			}
+		}
+		for _, p := range to {
+			if !slices.Contains(from, p) {
+				do = append(do, "ALTER TABLE "+name+" INHERIT "+p)
+			}
+		}
+		if len(do) == 0 {
+			do = []string{"take them away with NO INHERIT and add them in that order"}
+		}
+		said := func(ps []string) string { return cmp.Or(strings.Join(ps, ", "), "no table") }
+		return fmt.Errorf("it inherits from %s here and from %s in the other schema: %s", said(from), said(to), strings.Join(do, "; "))
+	}
+	if len(a.Inherits) > 0 {
+		for _, c := range a.Inherited {
+			i := slices.IndexFunc(n.Columns, func(x db.Column) bool { return x.OrigName == c })
+			if i < 0 || !strings.EqualFold(collated(n.Columns[i]), columnType(o, c)) {
+				return fmt.Errorf("column %q comes from %s, whose change is not in this plan", c, strings.Join(parentNames(a.Inherits), ", "))
+			}
+		}
+		for _, c := range b.Inherited {
+			if columnType(o, c) == "" {
+				return fmt.Errorf("column %q comes from %s, whose change is not in this plan", c, strings.Join(parentNames(a.Inherits), ", "))
+			}
+		}
+	}
+	for _, c := range n.Columns {
+		i := slices.IndexFunc(o.Columns, func(x db.Column) bool { return x.Name == c.OrigName })
+		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(collated(o.Columns[i]), collated(c))) {
+			return fmt.Errorf("its columns are those of %q, whose change is not in this plan", a.Parent)
+		}
+		if a.By != "" && i >= 0 && !strings.EqualFold(collated(o.Columns[i]), collated(c)) && regexp.MustCompile(`(?:^|\W)`+regexp.QuoteMeta(c.OrigName)+`(?:\W|$)`).MatchString(a.By) {
+			return fmt.Errorf("column %q is part of the partition key, and PostgreSQL cannot change its type or collation", c.Name)
+		}
+	}
+	return nil
+}
+
+func parentNames(refs []db.ObjRef) []string {
+	out := make([]string, len(refs))
+	for i, r := range refs {
+		out[i] = qname(r.Schema, r.Name)
+	}
+	return out
+}
+
+// columnType is a column's type with its collation, "" for a column that t does not have.
+func columnType(t *db.TableDef, name string) string {
+	if i := slices.IndexFunc(t.Columns, func(c db.Column) bool { return c.Name == name }); i >= 0 {
+		return collated(t.Columns[i])
+	}
+	return ""
+}
+
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if strings.TrimSpace(t.Name) == "" || len(t.Columns) == 0 {
 		return nil, errors.New("a table needs a name and at least one column")
+	}
+	by := ""
+	if t.Partition.By != "" {
+		by = " PARTITION BY " + t.Partition.By
+	}
+	word, with := createdWith(t)
+	if p := t.Partition; p.Foreign {
+		return nil, errors.New("it is on a foreign server: create it by hand")
+	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
+		return []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by + with)}, nil
+	}
+	if err := serialOnly(t.Columns); err != nil {
+		return nil, err
 	}
 	var parts []string
 	for _, c := range t.Columns {
 		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
 			return nil, fmt.Errorf("column %q needs a name and a type", c.Name)
 		}
+		if len(t.Partition.Inherits) > 0 && slices.Contains(t.Partition.Inherited, c.Name) { // what it has of its own there is a change of the table that is there then
+			continue
+		}
 		parts = append(parts, "  "+newColumnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
-		parts = append(parts, "  PRIMARY KEY ("+quoteList(pk)+")")
+		if ix := keyIndex(t); ix.Constraint != "" && same(ix.Columns, pk) {
+			parts = append(parts, "  "+constraintSQL(ix))
+		} else {
+			parts = append(parts, "  PRIMARY KEY ("+quoteList(pk)+")")
+		}
+	}
+	var unchecked []db.Statement // CREATE TABLE takes NOT VALID and marks the key or CHECK as checked
+	for _, c := range t.Checks {
+		if strings.HasSuffix(c.Def, "NOT VALID") {
+			unchecked = append(unchecked, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD "+checkSQL(c)))
+			continue
+		}
+		parts = append(parts, "  "+checkSQL(c))
 	}
 	for _, fk := range t.ForeignKeys {
+		if strings.HasSuffix(fk.Options, "NOT VALID") {
+			unchecked = append(unchecked, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD "+fkSQL(fk)))
+			continue
+		}
 		parts = append(parts, "  "+fkSQL(fk))
 	}
-	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)")}
+	if ps := t.Partition.Inherits; len(ps) > 0 {
+		by = " INHERITS (" + strings.Join(parentNames(ps), ", ") + ")" + by
+	}
+	out := []db.Statement{stmt("CREATE " + word + "TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by + with)}
+	for _, c := range t.Columns {
+		if !slices.Contains(t.Partition.Inherited, c.Name) {
+			out = append(out, propsSQL(qname(t.Schema, t.Name), newProps(c), c.Props, c.Name)...)
+		}
+	}
 	for _, ix := range t.Indexes {
-		if !ix.Primary {
+		if ix.Constraint != "" && !ix.Primary {
+			out = append(out, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD CONSTRAINT "+ident(ix.Name)+" "+constraintSQL(ix)))
+		} else if !ix.Primary {
 			out = append(out, stmt(indexSQL(t, ix)))
 		}
 	}
-	return out, nil
+	return append(out, unchecked...), nil
 }
+
+func checkSQL(c db.Check) string { return "CONSTRAINT " + ident(c.Name) + " " + c.Def }
 
 func same(a, b []string) bool {
 	if len(a) != len(b) {
@@ -654,10 +899,101 @@ func defOf(c db.Column) string {
 	return ""
 }
 
+// identityOf is ALWAYS or BY DEFAULT for an identity column, else "".
+func identityOf(c *db.Column) string {
+	x, ok := strings.CutPrefix(strings.ToUpper(strings.TrimSpace(c.Extra)), "GENERATED ")
+	kind, is := strings.CutSuffix(x, " AS IDENTITY")
+	if !ok || !is {
+		return ""
+	}
+	if kind != "ALWAYS" && kind != "BY DEFAULT" {
+		return ""
+	}
+	return kind
+}
+
+var nextvalRe = regexp.MustCompile(`^nextval\('((?:[^']|'')+)'::regclass\)$`)
+
+// serialSeq is the sequence that fills a serial column of t, "" when its default does not say. It is always in t's schema.
+func serialSeq(t *db.TableDef, c *db.Column) string {
+	m := nextvalRe.FindStringSubmatch(strings.TrimSpace(c.Default))
+	if c.Extra != "serial" || m == nil {
+		return ""
+	}
+	_, name := db.ParseObject("postgres", strings.ReplaceAll(m[1], "''", "'"))
+	return qname(t.Schema, name)
+}
+
+// unfill plans the end of what fills oc by itself (an identity, a serial's sequence, a stored expression) where c is filled in
+// another way, and leaves in oc what the column is then. It goes before a change of the type, which it can stand in the way of.
+func unfill(t *db.TableDef, oc, c *db.Column) ([]db.Statement, error) {
+	col := "ALTER TABLE " + qname(t.Schema, t.Name) + " ALTER COLUMN " + ident(c.Name)
+	was, isGen := strings.ToUpper(strings.TrimSpace(oc.Extra)), func(x string) bool {
+		return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(x)), "GENERATED ALWAYS AS (")
+	}
+	switch {
+	case c.Extra != "" && c.Extra != "serial" && identityOf(c) == "" && !isGen(c.Extra): // typed in the structure editor
+		return nil, fmt.Errorf("%q is not an identity: write GENERATED BY DEFAULT AS IDENTITY, GENERATED ALWAYS AS IDENTITY or nothing", c.Extra)
+	case c.Extra == "serial" && serialSeq(t, c) == "":
+		return nil, fmt.Errorf("the default %s does not name a sequence", c.Default)
+	case isGen(c.Extra):
+		return nil, errors.New("PostgreSQL cannot change what a generated column is made from, or make one of an existing column")
+	case isGen(was) && !strings.HasSuffix(was, " STORED"):
+		return nil, errors.New("PostgreSQL cannot turn a virtual generated column into an ordinary one")
+	case isGen(was):
+		oc.Extra = ""
+		return []db.Statement{stmt(col + " DROP EXPRESSION")}, nil // the values stay
+	case identityOf(oc) != "" && identityOf(c) == "":
+		oc.Extra = ""
+		return []db.Statement{stmt(col + " DROP IDENTITY")}, nil
+	case was == "SERIAL" && defOf(*oc) != defOf(*c):
+		seq := serialSeq(t, oc)
+		if seq == "" {
+			return nil, fmt.Errorf("the default %s does not name a sequence", oc.Default)
+		}
+		oc.Extra, oc.Default, oc.HasDef = "", "", false
+		return []db.Statement{stmt(col + " DROP DEFAULT"), stmt("DROP SEQUENCE " + seq)}, nil
+	}
+	return nil, nil
+}
+
+// fill plans what makes c fill itself, after its type and NOT NULL are right; done says that there is no default left to set.
+// The numbers go on after the largest one in the table.
+func fill(t *db.TableDef, oc, c *db.Column) (out []db.Statement, done bool) {
+	tbl := qname(t.Schema, t.Name)
+	col := "ALTER TABLE " + tbl + " ALTER COLUMN " + ident(c.Name)
+	number := stmt("SELECT setval(pg_get_serial_sequence(" + lit(tbl) + ", " + lit(c.Name) + "), greatest(coalesce(max(" + ident(c.Name) + "), 0) + 1, 1), false) FROM " + tbl)
+	was, now := identityOf(oc), identityOf(c)
+	switch {
+	case now != "" && was != "":
+		return []db.Statement{stmt(col + " SET GENERATED " + now)}, true
+	case now != "":
+		if defOf(*oc) != "" {
+			out = append(out, stmt(col+" DROP DEFAULT"))
+		}
+		return append(out, stmt(col+" ADD GENERATED "+now+" AS IDENTITY"), number), true
+	case c.Extra == "serial" && defOf(*oc) == defOf(*c): // the default is there, the sequence is not the column's
+		return []db.Statement{stmt("ALTER SEQUENCE " + serialSeq(t, c) + " OWNED BY " + tbl + "." + ident(c.Name))}, true
+	case c.Extra == "serial":
+		seq, as := serialSeq(t, c), ""
+		if slices.Contains([]string{"smallint", "integer", "bigint"}, c.Type) {
+			as = " AS " + c.Type
+		}
+		return []db.Statement{stmt("CREATE SEQUENCE " + seq + as + " OWNED BY " + tbl + "." + ident(c.Name)),
+			stmt(col + " SET DEFAULT nextval(" + lit(seq) + "::regclass)"), number}, true
+	case oc.Extra == "serial": // the same default, from a sequence that is no longer the column's
+		return []db.Statement{stmt("ALTER SEQUENCE " + serialSeq(t, oc) + " OWNED BY NONE")}, true
+	}
+	return nil, false
+}
+
 // planAlter orders statements so dependents go first: FKs/PK/indexes drop, columns drop/rename/alter/add,
 // then PK/indexes/FKs are added and the table is renamed last (everything before uses the old name).
 func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constraint) ([]db.Statement, error) {
 	old, new = db.FollowRenames(old, new)
+	if err := serialOnly(new.Columns); err != nil {
+		return nil, err
+	}
 	var out []db.Statement
 	tbl := qname(old.Schema, old.Name)
 	alter := func(clause string) { out = append(out, stmt("ALTER TABLE "+tbl+" "+clause)) }
@@ -703,6 +1039,12 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		alter("DROP CONSTRAINT " + ident(fk.Name))
 	}
 
+	for _, c := range old.Checks {
+		if new.Exact && !slices.Contains(new.Checks, c) {
+			alter("DROP CONSTRAINT " + ident(c.Name))
+		}
+	}
+
 	if i := slices.IndexFunc(old.Indexes, func(x db.Index) bool { return x.Primary && x.Options != "" }); i >= 0 && pkCon.head != "" {
 		pkCon.tail = pkCon.with(old.Indexes[i].Options).tail // INCLUDE under the new names
 	}
@@ -714,17 +1056,15 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 	}
 	newPK := pkOf(new)
 	pkChanged := !same(oldPK, newPK)
+	newKey := db.Index{} // of a schema diff, which knows all of the key
+	if new.Exact {
+		if oldKey := keyIndex(old); len(newPK) > 0 && same(keyIndex(new).Columns, newPK) {
+			newKey = keyIndex(new)
+			pkChanged = pkChanged || oldKey.Constraint != "" && newKey.Constraint != "" && (oldKey.Options != newKey.Options || oldKey.Rule() != newKey.Rule())
+		}
+	}
 	if pkChanged && len(oldPK) > 0 {
-		name := old.Name + "_pkey"
-		for _, ix := range old.Indexes {
-			if ix.Primary {
-				name = ix.Name
-			}
-		}
-		if pkCon.name != "" {
-			name = pkCon.name
-		}
-		alter("DROP CONSTRAINT " + ident(name))
+		alter("DROP CONSTRAINT " + ident(pkName(old, pkCon)))
 	}
 
 	newIx := map[string]db.Index{}
@@ -732,10 +1072,20 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
-	ixNow, moved := db.RenamedIndexes(old, new, indexEqual), map[string]bool{}
+	equal, conOf := indexEqual, func(ix db.Index) (constraint, bool) {
+		con, ok := cons[ix.Name]
+		if !ok && ix.Constraint != "" { // made by our own plan: not on the server yet
+			return constraint{name: ix.Name}, true
+		}
+		return con, ok
+	}
+	if new.Exact {
+		equal = func(a, b db.Index) bool { return indexEqual(a, b) && a.Rule() == b.Rule() }
+	}
+	ixNow, moved := db.RenamedIndexes(old, new, equal), map[string]bool{}
 	for _, ix := range old.Indexes {
 		if to, ok := ixNow[ix.Name]; ok {
-			if con, ok := cons[ix.Name]; ok {
+			if con, ok := conOf(ix); ok {
 				alter("RENAME CONSTRAINT " + ident(con.name) + " TO " + ident(to))
 			} else {
 				out = append(out, stmt("ALTER INDEX "+qname(old.Schema, ix.Name)+" RENAME TO "+ident(to)))
@@ -743,9 +1093,9 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			moved[to] = true
 			continue
 		}
-		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
-			if con, isCon := cons[ix.Name]; isCon { // backing index of a UNIQUE/EXCLUDE constraint
-				if ok && con.typ == "x" {
+		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !equal(ix, nx)) {
+			if con, isCon := conOf(ix); isCon { // backing index of a UNIQUE/EXCLUDE constraint
+				if ok && con.typ == "x" && !new.Exact {
 					return nil, fmt.Errorf("index %q belongs to an EXCLUDE constraint: change it in the SQL editor", ix.Name)
 				}
 				alter("DROP CONSTRAINT " + ident(con.name))
@@ -772,29 +1122,56 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 				return nil, fmt.Errorf("column %q needs a type", c.Name)
 			}
 			alter("ADD COLUMN " + newColumnSQL(c))
+			out = append(out, propsSQL(tbl, newProps(c), c.Props, c.Name)...)
 			continue
 		}
 		oc, col := oldCols[c.OrigName], ident(c.Name)
-		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
-			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
-		}
 		od, nd := defOf(oc), defOf(c)
-		if !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)) {
+		extra := !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra))
+		if extra {
+			sts, err := unfill(old, &oc, &c)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", c.Name, err)
+			}
+			out = append(out, sts...)
+			od = defOf(oc)
+		}
+		if retyped := !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)); !retyped && new.Exact && oc.Props.Collation != c.Props.Collation {
+			alter("ALTER COLUMN " + col + " TYPE " + collated(c))
+			oc.Props = db.ColumnProps{Storage: c.Props.TypeStorage, Comment: oc.Props.Comment}
+		} else if retyped {
+			oc.Props = db.ColumnProps{Storage: c.Props.TypeStorage, Comment: oc.Props.Comment}
 			if od != "" && od != nd { // the old default may have no cast to the new type, which fails the whole ALTER
 				alter("ALTER COLUMN " + col + " DROP DEFAULT")
 				od = ""
 			}
 			if using, _, _ := strings.Cut(c.Type, " COLLATE "); strings.Contains(c.Extra, " AS (") { // a generated column is computed again; USING is refused there
-				alter("ALTER COLUMN " + col + " TYPE " + c.Type)
+				alter("ALTER COLUMN " + col + " TYPE " + collated(c))
 			} else {
-				alter("ALTER COLUMN " + col + " TYPE " + c.Type + " USING " + col + "::" + using)
+				alter("ALTER COLUMN " + col + " TYPE " + collated(c) + " USING " + col + "::" + using)
 			}
+		}
+		if new.Exact {
+			out = append(out, propsSQL(tbl, oc.Props, c.Props, c.Name)...)
 		}
 		if oc.Nullable != c.Nullable {
 			if c.Nullable {
 				alter("ALTER COLUMN " + col + " DROP NOT NULL")
 			} else {
 				alter("ALTER COLUMN " + col + " SET NOT NULL")
+			}
+		}
+		if oc.Invisible != c.Invisible {
+			if c.Invisible {
+				alter("ALTER COLUMN " + col + " SET " + db.NotVisible)
+			} else {
+				alter("ALTER COLUMN " + col + " SET VISIBLE")
+			}
+		}
+		if extra {
+			sts, done := fill(old, &oc, &c)
+			if out = append(out, sts...); done {
+				continue
 			}
 		}
 		if od != nd {
@@ -807,7 +1184,11 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 	}
 
 	if pkChanged && len(newPK) > 0 {
-		if len(oldPK) > 0 && pkCon.head != "" && (pkCon.name != defaultKeyName(old.Name) || pkCon.tail != "") { // its own name, INCLUDE, DEFERRABLE
+		if named := len(oldPK) > 0 && pkCon.name != "" && pkCon.name != defaultKeyName(old.Name); newKey.Constraint != "" && named {
+			alter("ADD CONSTRAINT " + ident(pkCon.name) + " " + constraintSQL(newKey))
+		} else if newKey.Constraint != "" {
+			alter("ADD " + constraintSQL(newKey))
+		} else if len(oldPK) > 0 && pkCon.head != "" && (pkCon.name != defaultKeyName(old.Name) || pkCon.tail != "") { // its own name, INCLUDE, DEFERRABLE
 			alter("ADD " + pkCon.sql(newPK))
 		} else {
 			alter("ADD PRIMARY KEY (" + quoteList(newPK) + ")")
@@ -822,10 +1203,21 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		if ix.Primary || moved[ix.Name] || ix.Name != "" && oldIx[ix.Name] {
 			continue
 		}
-		if con, ok := cons[ix.Name]; ok && con.fits(new, ix) {
+		con, ok := cons[ix.Name]
+		if new.Exact { // the other schema says whether it waits
+			con.tail = ""
+		}
+		if new.Exact && ix.Constraint != "" {
+			alter("ADD CONSTRAINT " + ident(ix.Name) + " " + constraintSQL(ix))
+		} else if ok && con.fits(new, ix) {
 			alter("ADD " + con.with(ix.Options).sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
 		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))
+		}
+	}
+	for _, c := range new.Checks {
+		if new.Exact && !slices.Contains(old.Checks, c) {
+			alter("ADD " + checkSQL(c))
 		}
 	}
 	oldFK := map[string]db.ForeignKey{}

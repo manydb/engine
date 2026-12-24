@@ -193,8 +193,8 @@ func TestBuildRead(t *testing.T) {
 		{"raw", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.RawColumn, "", "age < 3")}}, false, "", "#n0 = :v0 AND (#n1 < :v1)"},
 		{"disabled", db.FilterSet{Filters: []db.Filter{{Column: "pk", Op: "=", Value: "a"}}}, false, "", ""},
 		{"prefix on sort key is not N", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt("name", "Has prefix", "x")}}, true, "#n0 = :v0", "begins_with(#n1, :v1)"},
-		{"any with query skips keys", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", "(contains(#n1, :v1) OR contains(#n2, :v2) OR contains(#n3, :v3))"},
-		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", "(NOT contains(#n0, :v0) AND NOT contains(#n1, :v1) AND NOT contains(#n2, :v2) AND NOT contains(#n3, :v3))"},
+		{"any with query", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", ""},
+		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", ""},
 	} {
 		p, err := buildRead(m, c.fs, nil, nil)
 		if err != nil {
@@ -698,6 +698,9 @@ func TestPlanAdminErrors(t *testing.T) {
 			t.Errorf("%s accepted: %+v", name, st)
 		}
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 	for op, want := range map[db.AdminOp]string{db.OpDropObject: `DROP TABLE "t"`, db.OpTruncate: `TRUNCATE TABLE "t"`} {
 		if st, err := s.PlanAdmin(op, r, nil); err != nil || st[0].Text != want || st[0].ReadOnly || db.IsReadOnly("partiql", st[0].Text) {
 			t.Errorf("%s: %+v %v", op, st, err)
@@ -751,7 +754,11 @@ func TestOpenReportsARefusedPortSoon(t *testing.T) {
 func TestStoredTypesPerAttribute(t *testing.T) {
 	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "a": "mixed", "b": "mixed"}, names: []string{"pk", "a", "b"}, indexOf: map[string][]string{}}
 	c := db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "pk", Val: "k"}}, Set: []db.KeyVal{{Col: "a", Val: "abc"}, {Col: "b", Val: "78"}}}
-	st, err := planOne(withTypes(m, c, map[string]string{"a": "N", "b": "S"}), c) // abc does not fit a's number: only a changes its type
+	own, err := withTypes(m, c, map[string]string{"a": "N", "b": "S"}) // abc does not fit a's number: only a changes its type
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := planOne(own, c)
 	if err != nil || typeName(st.Args[0].(types.AttributeValue)) != "S" || typeName(st.Args[1].(types.AttributeValue)) != "S" {
 		t.Errorf("%s %v", st.Shown(), err)
 	}
@@ -761,5 +768,52 @@ func TestStoredTypesPerAttribute(t *testing.T) {
 	m.attrs["a"], m.attrs["b"] = "S", "N"
 	if err := guessRefused(m, c, errors.New("denied")); err != nil {
 		t.Errorf("attributes of one type need no read: %v", err)
+	}
+}
+
+// The server refuses the whole transaction and does not say which of its items had the empty value.
+func TestNewItemWithoutAKeyValue(t *testing.T) {
+	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "g": "S", "o": "S"}, names: []string{"pk", "g", "o"}, indexOf: map[string][]string{"g": {"by_g"}}}
+	for _, e := range []struct {
+		col  string
+		val  any
+		want string
+	}{{"g", "", "attribute g is a key of index by_g"}, {"g", db.Null, "attribute g is a key of index by_g"}, {"g", db.JSONValue(`""`), "attribute g is a key of index by_g"}, {"g", "x", ""}, {"g", db.Default, ""}, {"o", "", ""}, {"pk", "", `needs a value for key attribute "pk"`}} {
+		set := []db.KeyVal{{Col: "pk", Val: "k"}, {Col: e.col, Val: e.val}}
+		_, err := planOne(m, db.Change{Kind: db.Insert, ObjRef: db.ObjRef{Name: "t"}, Set: set})
+		if e.want == "" && err != nil || e.want != "" && (err == nil || !strings.Contains(err.Error(), e.want)) {
+			t.Errorf("%s = %v: %v, want %q", e.col, e.val, err, e.want)
+		}
+	}
+}
+
+// One item with a string in the attribute makes it mixed, which let a typing mistake in the others through as a string.
+func TestTypoInAListMapOrSet(t *testing.T) {
+	c := db.Change{Kind: db.Update, ObjRef: db.ObjRef{Name: "t"}, Key: []db.KeyVal{{Col: "pk", Val: "k"}}}
+	for _, e := range []struct{ stored, text, want string }{
+		{"L", `["admin","dev"`, ""}, {"L", `["a"]]`, ""}, {"L", "admin", ""}, {"L", "", ""}, {"L", `[{"$binary":1}]`, ""},
+		{"M", `{"a":1,}`, ""}, {"M", `{"a":1}}`, ""},
+		{"SS", `["a"`, ""}, {"SS", `["a","a"]`, ""}, {"SS", `[]`, ""}, {"NS", `[1,"x"]`, ""}, {"BS", `["AQ=="`, ""},
+		{"L", `["a"]`, "L"}, {"L", ` ["a"] `, "L"}, {"L", `{"a":1}`, "M"}, {"L", `"admin"`, "S"}, {"M", "5", "N"}, {"M", "null", "NULL"}, {"SS", `["b"]`, "SS"}, {"SS", `"b"`, "S"},
+		{"S", `["a"`, "S"}, {"N", "abc", "S"},
+	} {
+		for _, sampled := range []string{"mixed", "S"} { // S: the item is not one of those that were sampled
+			m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "a": sampled}, names: []string{"pk", "a"}, indexOf: map[string][]string{}}
+			c.Set = []db.KeyVal{{Col: "a", Val: e.text}}
+			var st db.Statement
+			own, err := withTypes(m, c, map[string]string{"a": e.stored})
+			if err == nil {
+				st, err = planOne(own, c)
+			}
+			if e.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "attribute a: ") {
+					t.Errorf("%s in place of %s: %v %s", e.text, e.stored, err, st.Shown())
+				}
+				continue
+			}
+			if err != nil || typeName(st.Args[0].(types.AttributeValue)) != e.want {
+				t.Errorf("%s in place of %s (sampled %s): %v %s, want %s", e.text, e.stored, sampled, err, st.Shown(), e.want)
+			}
+		}
 	}
 }

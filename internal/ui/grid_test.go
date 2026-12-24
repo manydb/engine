@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -175,8 +176,8 @@ func TestGridCopyFormats(t *testing.T) {
 	g := testGrid()
 	g.Move(2, 0, true)
 	for f, want := range map[CopyFormat]string{
-		FmtCSV:       "1,Ann,NULL\n2,Bob,x\n3,Cy,\"y,z\"",
-		FmtCSVHeader: "id,name,note\n1,Ann,NULL",
+		FmtCSV:       "1,Ann,\n2,Bob,x\n3,Cy,\"y,z\"",
+		FmtCSVHeader: "id,name,note\n1,Ann,\n2",
 		FmtPlain:     "1\tAnn\tNULL\n2\tBob\tx\n3\tCy\ty,z",
 	} {
 		got := g.CopyRows(f, "t")
@@ -189,6 +190,20 @@ func TestGridCopyFormats(t *testing.T) {
 		if !strings.HasPrefix(got, `INSERT INTO "t" ("id", "name", "note") VALUES (1, 'Ann', NULL);`) {
 			t.Errorf("insert: %q", got)
 		}
+	}
+	u := &Grid{Dialect: "mssql", W: 60, H: 8}
+	u.SetData([]gridCol{{Name: "id"}, {Name: "name"}}, [][]any{{int64(1), "日本 €"}})
+	u.Move(0, 1, true)
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
+		t.Errorf("insert, SQL Server: %q", got)
+	}
+	u.Cols[0].Computed = true // an INSERT cannot set it
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([name]) VALUES (N'日本 €');` {
+		t.Errorf("insert without a computed column: %q", got)
+	}
+	u.Cols[1].Computed = true
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
+		t.Errorf("insert with nothing else: %q", got)
 	}
 	if got := g.CopyRows(FmtMarkdown, "t"); !strings.HasPrefix(got, "| id | name | note |\n| --- | --- | --- |\n| 1 | Ann | NULL |") {
 		t.Errorf("markdown: %q", got)
@@ -299,7 +314,7 @@ func TestParseClip(t *testing.T) {
 			continue
 		}
 		for i := range want {
-			if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+			if fmt.Sprint(got[i]) != fmt.Sprint(clipFields(want[i])) {
 				t.Errorf("%q row %d: %q want %q", in, i, got[i], want[i])
 			}
 		}
@@ -309,7 +324,7 @@ func TestParseClip(t *testing.T) {
 func TestGridPasteAndFind(t *testing.T) {
 	g := testGrid()
 	g.GoRow(1, false)
-	if !g.PasteRows([][]string{{"9", "Zed", "NULL"}, {"10", "Yan"}}) || len(g.Rows) != 5 || g.Rows[2].State != rowNew {
+	if !g.PasteRows([][]any{{"9", "Zed", "NULL"}, {"10", "Yan"}}) || len(g.Rows) != 5 || g.Rows[2].State != rowNew {
 		t.Fatalf("rows: %d", len(g.Rows))
 	}
 	if g.Rows[2].Cur[2] != "NULL" || g.Rows[3].Cur[2] != db.Default || g.Rows[3].Dirty[2] {
@@ -321,20 +336,20 @@ func TestGridPasteAndFind(t *testing.T) {
 	g2 := testGrid()
 	g2.GoRow(1, false)
 	g2.GoCol(1, false)
-	g2.PasteCells([][]string{{"B1", "b2"}, {"C1", "c2"}, {"over", "the", "edge"}})
+	g2.PasteCells([][]any{{"B1", "b2"}, {"C1", "c2"}, {"over", "the", "edge"}})
 	if g2.Rows[1].Cur[1] != "B1" || g2.Rows[1].Cur[2] != "b2" || g2.Rows[2].Cur[1] != "C1" || !g2.Rows[1].Dirty[1] {
 		t.Errorf("cells: %+v %+v", g2.Rows[1], g2.Rows[2])
 	}
 	if len(g2.Rows) != 3 {
 		t.Error("pasting cells never adds rows (the third line is clipped)")
 	}
-	g2.PasteCells([][]string{{"Bob"}}) // pasting the original value back is not a change
+	g2.PasteCells([][]any{{"Bob"}}) // pasting the original value back is not a change
 	if g2.Rows[1].Dirty[1] {
 		t.Error("original value pasted back must clear dirty")
 	}
 	ro := testGrid()
 	ro.Editable = false
-	if ro.PasteRows([][]string{{"1"}}) || ro.PasteCells([][]string{{"1"}}) {
+	if ro.PasteRows([][]any{{"1"}}) || ro.PasteCells([][]any{{"1"}}) {
 		t.Error("read-only grids refuse paste")
 	}
 
@@ -500,6 +515,40 @@ func TestGridRendersWKT(t *testing.T) {
 	}
 }
 
+// engine#949: a geometry reads, opens and is edited as one text, with its SRID, whether the driver gives bytes or hex digits.
+func TestGridEditsGeometryAsText(t *testing.T) {
+	pt := []byte{0xe6, 0x10, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0x40} // as MySQL stores it
+	const crdb = "0101000020E6100000000000000000F03F0000000000000040"
+	g := &Grid{W: 60, H: 4, DecodeSpatial: true, Editable: true, Dialect: "mysql"}
+	g.SetData([]gridCol{{Name: "p", Type: "point"}, {Name: "g", Type: "geometry"}, {Name: "t", Type: "text"}}, [][]any{{pt, crdb, crdb}})
+	for c, want := range []string{"SRID=4326;POINT(1 2)", "SRID=4326;POINT(1 2)", crdb} {
+		if got := g.cellString(g.Rows[0], c, 60); got != want {
+			t.Errorf("column %d: %q", c, got)
+		}
+		g.col = c
+		if !g.StartEdit() || g.edit.Value() != want {
+			t.Errorf("column %d opens as %q", c, g.edit.Value())
+		}
+		g.FinishEdit(true)
+	}
+	if g.HasPending() {
+		t.Error("closing the editor on the same text is an edit")
+	}
+	if d := strings.Join(rowDetail(g), "\n"); !strings.Contains(d, "p: SRID=4326;POINT(1 2)") {
+		t.Errorf("row detail: %s", d)
+	}
+	g.col = 0
+	g.SetCell("SRID=4326;POINT(1 4)")
+	want := append(append([]byte{}, pt[:23]...), 0x10, 0x40)
+	if got, _ := g.edited(g.Rows[0], 0).([]byte); string(got) != string(want) || g.BadCell() != nil {
+		t.Errorf("sent as %x %v", got, g.BadCell())
+	}
+	g.SetCell("SRID=4326;POINT(1")
+	if g.BadCell() == nil {
+		t.Error("half a point was taken")
+	}
+}
+
 func TestGridHitTests(t *testing.T) {
 	g := testGrid() // id, name, note
 	g.W, g.H = 60, 8
@@ -597,6 +646,70 @@ func TestThemeSurfaceKeys(t *testing.T) {
 }
 
 // T-P3-19: JSON copy keeps the column order (and stays valid JSON).
+// engine#1089: a text that is not UTF-8 goes to the clipboard as \x and hex digits, and the app's own paste gives the text back.
+func TestCopyOfTextThatIsNotUTF8(t *testing.T) {
+	g := &Grid{Dialect: "sqlite", W: 60, H: 8}
+	g.SetData([]gridCol{{Name: "a"}, {Name: "b"}}, [][]any{{"a\xffb", "é"}})
+	for f, want := range map[CopyFormat]string{
+		FmtPlain:    "\\x61ff62\té",
+		FmtCSV:      "\\x61ff62,é",
+		FmtJSON:     `"a": "\\x61ff62"`,
+		FmtHTML:     `<td>\x61ff62</td><td>é</td>`,
+		FmtMarkdown: `| \x61ff62 | é |`,
+		FmtInsert:   `VALUES (CAST(X'61ff62' AS TEXT), 'é');`,
+	} {
+		if got := g.CopyRows(f, "t"); !strings.Contains(got, want) {
+			t.Errorf("%s: %q, want %q", f, got, want)
+		}
+	}
+	if rows := ParseClip(g.CopyRows(FmtPlain, "t"), false); len(rows) != 1 || rows[0][0] != "a\xffb" {
+		t.Errorf("pasted %q", rows)
+	}
+}
+
+// engine#1128: such a text is shown and edited by its bytes, and goes to the server with them.
+func TestTextThatIsNotUTF8KeepsItsBytes(t *testing.T) {
+	g := &Grid{Dialect: "sqlite", W: 60, H: 8, Editable: true}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "s", Type: "TEXT"}}, [][]any{{int64(1), "a\xffb"}})
+	if v := g.View(Theme{}, true); !strings.Contains(v, `\x61ff62`) {
+		t.Errorf("shown as\n%s", v)
+	}
+	val := func() any {
+		ch := g.Changes(db.ObjRef{Name: "t"})
+		return ch[len(ch)-1].Set[len(ch[len(ch)-1].Set)-1].Val
+	}
+	g.DuplicateRows()
+	if v := val(); v != "a\xffb" {
+		t.Errorf("the copy has %q", v)
+	}
+	g.col = 1
+	g.StartEdit()
+	if g.edit.Value() != `\x61ff62` {
+		t.Errorf("edited as %q", g.edit.Value())
+	}
+	g.FinishEdit(true)
+	if v := val(); v != "a\xffb" {
+		t.Errorf("opened and closed: %q", v)
+	}
+	for _, x := range []struct{ typed, want any }{{`\x61ff63`, "a\xffc"}, {`\x6162`, "ab"}, {"plain", "plain"}, {[]byte("a\xfe"), "a\xfe"}} {
+		g.DiscardPending()
+		g.row = 0
+		g.SetCell(x.typed)
+		if v := val(); v != x.want {
+			t.Errorf("%q typed: %#v", x.typed, v)
+		}
+	}
+	g.DiscardPending()
+	g.SetCell(`\x61f`)
+	if g.BadCell() == nil {
+		t.Error("half a byte was accepted")
+	}
+	g.DiscardPending()
+	if n, skipped := g.ReplaceSkip(FindSpec{Text: "6"}, "7", true); n != 0 || skipped != 1 {
+		t.Errorf("replaced in %d, skipped %d: the digits are not the text", n, skipped)
+	}
+}
+
 func TestM18JSONCopyKeepsColumnOrder(t *testing.T) {
 	g := &Grid{W: 60, H: 8}
 	g.SetData([]gridCol{{Name: "name"}, {Name: "city"}}, [][]any{{"Ann", "Paris"}, {"Bob", nil}})
@@ -673,5 +786,178 @@ func TestColumnsGrowWithLaterPages(t *testing.T) {
 	g.SetData(cols(), [][]any{{int64(99901), "label 99901"}})
 	if w := g.Cols[1].Width; w != 6 {
 		t.Errorf("the width the user chose became %d", w)
+	}
+}
+
+// SELECT name, * FROM people has the column name twice: a statement names it once, and two different values for it are refused.
+func TestAColumnThatIsThereTwiceIsSentOnce(t *testing.T) {
+	ref := db.ObjRef{Name: "people"}
+	fresh := func() *Grid {
+		g := &Grid{Editable: true, W: 80, H: 10}
+		g.SetData([]gridCol{{Name: "name"}, {Name: "id", PK: true, Filled: true}, {Name: "name"}, {Name: "email"}}, [][]any{{"a", int64(1), "a", "a@x"}})
+		return g
+	}
+	set := func(g *Grid, row, col int, v any) {
+		t.Helper()
+		if g.row, g.col = row, col; !g.SetCell(v) {
+			t.Fatal("not editable")
+		}
+	}
+	for _, c := range []struct {
+		name string
+		do   func(g *Grid)
+		want string // "" = refused
+	}{
+		{"one copy", func(g *Grid) { set(g, 0, 2, "b") }, "[{name b}]"},
+		{"both the same", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "b"); set(g, 0, 3, "b@x") }, "[{name b} {email b@x}]"},
+		{"two values", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "c") }, ""},
+		{"a value and NULL", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, db.Null) }, ""},
+		{"a new row", func(g *Grid) { g.AddRow(); set(g, 1, 2, "b") }, "[{name b}]"},
+		{"a new row with two values", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a row", func(g *Grid) { g.DuplicateRows() }, "[{name a} {email a@x}]"},
+		{"a copy, one changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 2, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, the first changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, two values", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a new row", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); g.DuplicateRows(); g.row = 1; g.DeleteRows() }, "[{name b} " + fmt.Sprintf("{email %v}]", db.Default)},
+	} {
+		g := fresh()
+		c.do(g)
+		err := g.BadCell()
+		if c.want == "" {
+			if err == nil || !strings.Contains(err.Error(), "column name is in the result twice") {
+				t.Errorf("%s: not refused: %v", c.name, err)
+			}
+			continue
+		}
+		ch := g.Changes(ref)
+		if err != nil || len(ch) != 1 {
+			t.Errorf("%s: %v %v", c.name, err, ch)
+			continue
+		}
+		if got := fmt.Sprint(ch[0].Set); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// #754: the header of a sorted column shows its arrow, whatever else there is to show in it.
+func TestSortArrowIsNeverCut(t *testing.T) {
+	head := func(g *Grid) string {
+		g.W, g.H = 60, 4
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[0], " ")
+	}
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.press("s")
+	h.want("⚷id ▲")
+	h.press("s")
+	h.want("⚷id ▼")
+	tt := h.a.ws().tab().(*tableTab)
+	tt.sort = []db.Sort{{Column: "id"}, {Column: "name", Desc: true}}
+	h.pump(tt.load())
+	h.want("⚷id ▲1│name ▼2")
+
+	g := &Grid{}
+	g.SetData([]gridCol{{Name: "event_id", PK: true}, {Name: "a_rather_long_name_of_a_column_that_is_cut"}}, [][]any{{"1", "2"}})
+	g.SortLocal("event_id", 1)
+	if got := head(g); !strings.Contains(got, "⚷event_id ▲│") {
+		t.Error(got)
+	}
+	g.SortLocal("a_rather_long_name_of_a_column_that_is_cut", -1)
+	if got := head(g); !strings.HasSuffix(got, "of_a_column_that_i… ▼") {
+		t.Error(got)
+	}
+	g.Resize(0, -20) // the user made it narrow
+	g.SortLocal("event_id", -1)
+	if got := head(g); !strings.Contains(got, "│⚷… ▼│") {
+		t.Error(got)
+	}
+}
+
+// #763: what is typed is in view, and a column grows with the values staged in it, up to the automatic width.
+func TestColumnsGrowWithTheEdits(t *testing.T) {
+	g := &Grid{Editable: true, W: 60, H: 6}
+	line := func(i int) string {
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[i], " ")
+	}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "a"}, {Name: "no"}}, nil)
+	g.AddRow()
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("a new row: %q", got)
+	}
+	g.GoCol(1, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "Hello world"})
+	if got := line(1); !strings.HasSuffix(got, "│Hello world     │DEFAULT") {
+		t.Errorf("typing: %q", got)
+	}
+	g.edit.Handle(tea.PasteMsg{Content: ", and more than sixteen"})
+	if got := line(1); !strings.Contains(got, "│Hello world, and more than sixteen") {
+		t.Errorf("typing on: %q", got)
+	}
+	if c, edge := g.HeaderAt(strings.Index(strings.ReplaceAll(strings.ReplaceAll(line(0), "│", "|"), "⚷", "k"), "|no") + 1); c != 2 || edge {
+		t.Errorf("a click on the header behind the editor finds column %d, edge %v", c, edge)
+	}
+	g.FinishEdit(false)
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("not saved: %q", got)
+	}
+	g.SetCell("prod 2WPP")
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│prod 2WPP│DEFAULT") {
+		t.Errorf("saved: %q", got)
+	}
+	g.PasteCells([][]any{{strings.Repeat("x", 50), "12345678"}})
+	if got := []int{g.Cols[0].Width, g.Cols[1].Width, g.Cols[2].Width}; !slices.Equal(got, []int{7, maxAutoWidth, 8}) {
+		t.Errorf("pasted: %v", got)
+	}
+
+	// at the right edge the column moves into view while it is edited; a width the user chose is kept
+	g = &Grid{Editable: true, W: 30, H: 6}
+	g.SetData([]gridCol{{Name: "one"}, {Name: "two"}, {Name: "six"}}, [][]any{{"123456789", "123456789", "abc"}})
+	g.Resize(2, -1)
+	g.GoCol(2, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "def"})
+	if got := line(1); !strings.Contains(got, "│abcdef") {
+		t.Errorf("at the edge: %q", got)
+	}
+	g.FinishEdit(true)
+	if g.Cols[2].Width != 4 {
+		t.Errorf("the chosen width became %d", g.Cols[2].Width)
+	}
+}
+
+// #970: a generated column takes no value, whichever way it comes in.
+func TestGeneratedColumnTakesNoValue(t *testing.T) {
+	fresh := func() *Grid {
+		g := &Grid{Editable: true, W: 60, H: 5}
+		g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "sum", Type: "VARCHAR", Computed: true, Filled: true}, {Name: "name", Type: "VARCHAR"}}, [][]any{{int64(1), "2x", "Ann x"}, {int64(2), "3x", "Bob x"}})
+		return g
+	}
+	g := fresh()
+	g.GoCol(1, false)
+	if g.StartEdit() || g.SetCell("9") || g.setSelected("9") > 0 || g.enterDoes(true) != "quick look" || g.fixed() == nil || len(g.undo) > 0 {
+		t.Errorf("the cell was changed: %v", g.Rows[0].Cur)
+	}
+	if g.PasteCells([][]any{{"9"}, {"9"}}) {
+		t.Error("a paste into the column alone says it did something")
+	}
+	g.GoCol(0, false)
+	if !g.PasteCells([][]any{{"7", "9", "Cid"}}) || g.Rows[0].Cur[0] != "7" || g.Rows[0].Cur[1] != "2x" || g.Rows[0].Cur[2] != "Cid" {
+		t.Errorf("paste over it: %v", g.Rows[0].Cur)
+	}
+	if g.PasteRows([][]any{{"5", "9", "Eve"}}); g.cur().Cur[1] != db.Default || g.cur().Dirty[1] {
+		t.Errorf("pasted row: %v", g.cur().Cur)
+	}
+	g = fresh()
+	if n, skipped := g.ReplaceSkip(FindSpec{Text: "x", Op: FindContains}, "y", true); n != 2 || skipped != 2 || g.Rows[0].Cur[1] != "2x" {
+		t.Errorf("replace: %d, %d skipped, %v", n, skipped, g.Rows[0].Cur)
+	}
+	g = fresh()
+	g.GoCol(0, false)
+	g.StartEdit()
+	if !g.TabEdit(1) || g.col != 2 || !g.TabEdit(-1) || g.col != 0 || !g.TabEdit(1) || !g.TabEdit(1) || g.row != 1 || g.col != 0 {
+		t.Errorf("Tab goes to %d,%d", g.row, g.col)
 	}
 }

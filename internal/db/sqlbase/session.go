@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,11 @@ type PinBackend interface {
 	Pin(ctx context.Context) (Backend, error)
 }
 
+// StreamBackend is a Backend that is no database/sql pool and can still read a whole result bit by bit (see db.RowStreamer).
+type StreamBackend interface {
+	Stream(ctx context.Context, text string, args []any, each func(*db.Result) error) error
+}
+
 // Engine describes one SQL engine. Catalog functions that an engine does not have stay nil.
 type Engine struct {
 	Label   string // "SQLite", used in messages
@@ -45,12 +51,23 @@ type Engine struct {
 	Databases   func(ctx context.Context, s *Session) ([]string, error)
 	Use         func(ctx context.Context, s *Session, name string) error // nil: the connection has one database
 	Schemas     func(ctx context.Context, s *Session) ([]string, error)
+	System      func(ctx context.Context, s *Session) ([]string, error) // the server's own schemas, see db.SystemSchemaLister
 	Objects     func(ctx context.Context, s *Session, schema string) ([]db.Object, error)
 	Columns     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Column, error)
 	Indexes     func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Index, error)
 	Triggers    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Trigger, error)
 	ForeignKeys func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.ForeignKey, error)
 	DDL         func(ctx context.Context, s *Session, ref db.ObjRef) (string, error)
+	// Source is db.TableDef.Source; PlanTable plans a change between two tables that have one, handled false falls through to
+	// the generic planner.
+	Source func(ctx context.Context, s *Session, ref db.ObjRef) ([]string, error)
+	// Checks and Rest are what a schema diff reads besides, see db.CheckReader and db.SchemaRester.
+	Checks    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Check, error)
+	Rest      func(ctx context.Context, s *Session, schema string) (*db.SchemaRest, error)
+	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
+	// Settings is db.TableSettler. PlanSettings adds to plan, which turns old into new (old nil = create), what the settings need.
+	Settings     func(ctx context.Context, s *Session, ref db.ObjRef) (*db.TableSettings, error)
+	PlanSettings func(s *Session, old, new *db.TableDef, plan []db.Statement) ([]db.Statement, error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
@@ -58,6 +75,8 @@ type Engine struct {
 	// ReadAs is the expression a table browse reads a column with, "" for the column as it is: for a type the
 	// driver cannot read (Oracle XMLTYPE).
 	ReadAs func(c db.Column) string
+	// ReadAsKeeps: that expression is only another spelling of the value, and the result shows the column's own type.
+	ReadAsKeeps bool
 	// Warnings says what is wrong after a statement that worked, "" for nothing (Oracle compiles a routine with errors).
 	Warnings func(ctx context.Context, s *Session, stmt string) string
 	// Printed gives the context to run a statement of the user's with and, for afterwards, what the statement printed on
@@ -88,9 +107,14 @@ type Engine struct {
 	// to change the SELECT where the server then reads the rows in one order without sorting them. ok false (as with a
 	// nil PageOrder): there is none, and the UIs say so.
 	PageOrder func(ctx context.Context, s *Session, q *db.RowQuery) (edit func(text string) string, ok bool)
+	// KeyPages: the server enforces a primary key and honours db.RowQuery.At.
+	KeyPages bool
 	// WalkBy names an integer that addresses the rows of a table and costs nothing to sort by, "" where there is none:
 	// a whole table is then read by it in short statements. For an engine whose readers block its writers.
 	WalkBy func(ctx context.Context, s *Session, ref db.ObjRef) string
+	// WalkRows is up to how many rows one of those statements reads where each costs more than its rows (DuckDB: a process).
+	// 0 = db.StreamBatch.
+	WalkRows int
 	// Processes / Kill make the session a db.ProcessLister (set both or neither).
 	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
 	Kill      func(ctx context.Context, s *Session, id string) error
@@ -196,6 +220,14 @@ func (s *Session) Schemas(ctx context.Context) ([]string, error) {
 	return s.E.Schemas(ctx, s)
 }
 
+// SystemSchemas implements db.SystemSchemaLister.
+func (s *Session) SystemSchemas(ctx context.Context) ([]string, error) {
+	if s.E.System == nil {
+		return nil, nil
+	}
+	return s.E.System(ctx, s)
+}
+
 // SchemaOf is the schema a reference means: its own, else the current one.
 func (s *Session) SchemaOf(ref db.ObjRef) string {
 	if ref.Schema != "" {
@@ -254,6 +286,34 @@ func (s *Session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 		return nil, nil
 	}
 	return s.E.Indexes(ctx, s, s.Full(ref))
+}
+
+func (s *Session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
+	if s.E.Source == nil {
+		return nil, nil
+	}
+	return s.E.Source(ctx, s, s.Full(ref))
+}
+
+func (s *Session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if s.E.Checks == nil {
+		return nil, nil
+	}
+	return s.E.Checks(ctx, s, s.Full(ref))
+}
+
+func (s *Session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSettings, error) {
+	if s.E.Settings == nil {
+		return nil, nil
+	}
+	return s.E.Settings(ctx, s, s.Full(ref))
+}
+
+func (s *Session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if s.E.Rest == nil {
+		return nil, nil
+	}
+	return s.E.Rest(ctx, s, schema)
 }
 
 func (s *Session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
@@ -356,7 +416,7 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	}
 	var names []string
 	for _, c := range cols {
-		if s.E.Searchable == nil || s.E.Searchable(c.Type) {
+		if c.Shown == "" && !c.Invisible && (s.E.Searchable == nil || s.E.Searchable(c.Type)) { // a match in a column that is not shown looks like none
 			names = append(names, c.Name)
 		}
 	}
@@ -429,15 +489,17 @@ func (s *Session) selectText(ctx context.Context, q db.RowQuery) (string, []any,
 }
 
 func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	unique := s.E.KeyPages && q.Key == nil
 	if q.Key == nil {
 		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: see PageOrder
 			for _, c := range all {
 				if c.RowKey() {
-					q.Key = append(q.Key, c.Name)
+					q.Key, unique = append(q.Key, c.Name), unique && !c.Nullable && !c.NullKey
 				}
 			}
 		}
 	}
+	order := q.KeyOrder(s.E.Dialect, unique)
 	var edit func(string) string
 	fixed := len(q.Key) > 0 || q.Limit <= 0
 	if !fixed && s.E.PageOrder != nil {
@@ -466,9 +528,32 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 			res.Columns[i].Type = t
 		}
 	}
+	s.keepTypes(ctx, q, res)
 	res.Unordered = !fixed && db.Loose(q, res)
+	res.Ordered(s.E.Dialect, q, order)
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// keepTypes gives the columns that ReadAs spelled differently their own type back (see ReadAsKeeps).
+func (s *Session) keepTypes(ctx context.Context, q db.RowQuery, res *db.Result) {
+	if !s.E.ReadAsKeeps {
+		return
+	}
+	all, err := s.CachedColumns(ctx, q.ObjRef)
+	if err != nil {
+		return
+	}
+	for _, c := range all {
+		if s.E.ReadAs(c) == "" {
+			continue
+		}
+		for i := range res.Columns {
+			if res.Columns[i].Name == c.Name {
+				res.Columns[i].Type = c.Type
+			}
+		}
+	}
 }
 
 // Fill gives res every column of cols, in their order; columns the catalog does not know follow.
@@ -550,7 +635,9 @@ func (s *Session) readAs(text string, names []string, all []db.Column) string {
 	was := "*"
 	if len(names) == 0 {
 		for _, c := range all {
-			names = append(names, c.Name)
+			if !c.Invisible {
+				names = append(names, c.Name)
+			}
 		}
 	} else {
 		was = strings.Join(quoteAll(s.E.Dialect, names), ", ")
@@ -603,6 +690,9 @@ func (s *Session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 }
 
 func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	name, use := db.UseTarget(stmt)
 	use = use && s.E.Dialect.Name == "mssql"
 	if s.Conn.ReadOnly && !use && !db.IsReadOnly(s.E.Dialect.Name, stmt) {
@@ -623,7 +713,7 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	res, err := s.B.Query(run, stmt, nil, limit)
 	if err != nil {
 		if p := printed(); p != "" {
-			err = fmt.Errorf("%w\nprinted before the error:\n%s", err, p)
+			err = fmt.Errorf("%w%s%s", err, PrintedBefore, p)
 		}
 		return nil, err
 	}
@@ -644,6 +734,7 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 	}
 	if p := printed(); p != "" {
+		res.Printed = p
 		if res.Message != "" {
 			p = res.Message + "\n" + p
 		}
@@ -674,10 +765,16 @@ func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
 	if s.E.Caps.NoEdit {
 		return nil, fmt.Errorf("%s: rows cannot be edited here", s.E.Label)
 	}
+	changes = db.WithSeen(changes)
 	if s.E.Plan != nil {
 		return s.E.Plan(s, changes)
 	}
 	return db.PlanSQL(s.E.Dialect, changes)
+}
+
+// Atomic is db.AtomicSession: one transaction, unless the engine has none or one of the statements commits by itself.
+func (s *Session) Atomic(stmts []db.Statement) bool {
+	return s.E.Caps.Transactions && (s.E.Autocommit == nil || !slices.ContainsFunc(stmts, func(st db.Statement) bool { return s.E.Autocommit(st.Text) }))
 }
 
 func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
@@ -690,14 +787,7 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	defer s.Forget()
 	db.YieldCursors(db.CursorServer(s.Conn))
-	atomic := s.E.Caps.Transactions
-	if atomic && s.E.Autocommit != nil {
-		for _, st := range stmts {
-			if s.E.Autocommit(st.Text) {
-				atomic = false
-			}
-		}
-	}
+	atomic := s.Atomic(stmts)
 	clean := make([]db.Statement, len(stmts))
 	for i, st := range stmts {
 		clean[i] = st
@@ -716,11 +806,28 @@ func (s *Session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if ran < len(stmts) {
 		shown = stmts[ran].Shown()
 	}
-	if sb, ok := s.B.(*SQLBackend); atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
-		return fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+	sb, ok := s.B.(*SQLBackend)
+	if atomic || ran == 0 || ok && sb.script != nil { // a script counts what stays itself
+		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		if !atomic && s.E.Caps.Transactions && ok && sb.script == nil && sb.Opts.Answered != nil && sb.Opts.Answered(err) { // the server refused the first one
+			return db.NothingSaved(failed)
+		}
+		return failed
 	}
-	return fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
-		ran+1, shown, err, ran, len(stmts), s.E.Label)
+	if db.CanTakeBack(stmts[:ran]) {
+		failed := fmt.Errorf("statement %d (%s): %w", ran+1, shown, err)
+		if !ok || sb.Opts.Answered == nil || !sb.Opts.Answered(err) {
+			return db.TakeBack(stmts, ran, failed, nil)
+		}
+		return db.TakeBack(stmts, ran, failed, func(undo string) error {
+			uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+			defer cancel()
+			_, err := s.B.Run(uctx, []db.Statement{{Text: undo}}, false)
+			return err
+		})
+	}
+	return db.StoppedAt(ran, fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: %s cannot roll them back)",
+		ran+1, shown, err, ran, len(stmts), s.E.Label))
 }
 
 // RowStillThere looks for the row stmts[i] should have changed, for a backend that runs the statements one by one.
@@ -733,10 +840,19 @@ func RowStillThere(ctx context.Context, b Backend, stmts []db.Statement, i int, 
 	if err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if len(res.Rows) == 1 && Int(res.Rows[0][0]) == 0 {
-		return db.ErrRowGone
+	if len(res.Rows) != 1 {
+		return nil
 	}
-	return nil
+	return Judge(ck, res.Rows[0])
+}
+
+// Judge is ck.Judge for the row that its Text answered.
+func Judge(ck *db.RowCheck, row []any) error {
+	n := make([]int64, len(row))
+	for i, v := range row {
+		n[i] = Int(v)
+	}
+	return ck.Judge(n)
 }
 
 // pinSession is a Session whose backend can lend a connection; only it satisfies db.Pinner, so the UIs do not
@@ -809,6 +925,9 @@ var (
 	_ db.TxReporter    = pinnedTx{}
 	_ db.ProcessLister = (*Session)(nil)
 )
+
+// PrintedBefore stands between an error and what the statement printed before it.
+const PrintedBefore = "\nprinted before the error:\n"
 
 // AffectedMessage is the message for a statement without a row set.
 func AffectedMessage(n int64) string {

@@ -7,7 +7,9 @@ import (
 	"manydb/internal/export"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -25,6 +27,7 @@ type exportReq struct {
 	Sort      []db.Sort
 	Limit     int // page and query: like exec, 0 = the connection's row limit, <0 = none
 	Offset    int
+	At        string // page: as for /rows, the page that was asked for with it
 	Text      string
 	ResultID  string // query: the server's copy of an editable result, exported as it is instead of running the statement again
 	Loaded    int    // query: the rows the client shows, Load more included; the file holds as many, whatever the row limit
@@ -33,6 +36,7 @@ type exportReq struct {
 	Structure bool
 	Drop      bool
 	Columns   []string
+	Invisible bool    // table mode: with the INVISIBLE columns (see db.Column)
 	Job       bool    // table mode: run in the background, see exportJob
 	NullAs    *string // CSV: text written for NULL (default [csv] null_as)
 	LineBreak *string // CSV: line break in the file (default [csv] line_break)
@@ -61,13 +65,16 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if req.Offset < 0 {
 		return nil, bad("offset must not be negative")
 	}
-	sess := ss.o.Sess
+	sess, cfg := ss.o.Sess, s.cfg() // the settings as they are now: the export dialog shows the same ones
 	o := export.Options{
-		Format: export.Format(req.Format), CSV: s.o.Cfg.CSV, Columns: req.Columns, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
+		Format: export.Format(req.Format), CSV: cfg.CSV, Columns: req.Columns, Invisible: req.Invisible, Gzip: req.Gzip && !export.Binary(export.Format(req.Format)),
 		Table: req.Ref.Name, Dialect: sess.Caps().Lexer(), Structure: req.Structure && req.Format == "sql", Drop: req.Drop && req.Format == "sql",
 	}
 	if o.Table == "" {
 		o.Table = "result"
+	}
+	if err := export.Check(o); err != nil {
+		return nil, bad("%v", err)
 	}
 	if req.NullAsS != nil {
 		req.NullAs = req.NullAsS
@@ -75,27 +82,27 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if req.NullAs != nil {
 		o.CSV.NullAs = *req.NullAs
 	}
-	o.NoHeader = !s.o.Cfg.Export.Header
+	o.NoHeader = !cfg.Export.Header
 	if req.Header != nil {
 		o.NoHeader = !*req.Header
 	}
 	if req.LineBreak != nil {
 		o.CSV.LineBreak = *req.LineBreak
 	}
+	o.Note = func(n string) { noteHeader(rw(r), n) }
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
-	if o.Structure {
-		if req.Ref.Name == "" {
-			return nil, bad("the structure needs a table")
-		}
-		ddl, err := sess.DDL(ctx, req.Ref)
-		if err != nil {
-			return nil, bad("%v", err)
-		}
-		o.DDL = ddl
-	}
 	var write func(io.Writer) error
 	var err error
+	if o.Structure && req.Ref.Name == "" {
+		return nil, bad("the structure needs a table")
+	}
+	if req.Ref.Name != "" {
+		if o, err = export.ForTable(ctx, sess, req.Ref, o); err != nil {
+			return nil, bad("%v", err)
+		}
+	}
+	cut := 0 // query: the file holds this many rows and the query returns more
 	switch req.Mode {
 	case "table":
 		if req.Ref.Name == "" {
@@ -111,13 +118,16 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		}
 		limit := ss.clampLimit(req.Limit)
 		var res *db.Result
-		if res, err = sess.Rows(ctx, db.RowQuery{ObjRef: req.Ref, Filters: req.Filters, Sort: req.Sort, Limit: limit, Offset: req.Offset}); err == nil {
+		if res, err = db.ReadPage(ctx, sess, db.RowQuery{ObjRef: req.Ref, Filters: req.Filters, Sort: req.Sort, Limit: limit, Offset: req.Offset, At: db.ParsePageKey(req.At)}); err == nil {
 			write = func(w io.Writer) error { return export.Write(w, res, o) }
 		}
 	case "query":
 		if c, _ := ss.result(req.ResultID); req.ResultID != "" && c != nil && c.stmt == req.Text && req.Loaded > 0 && len(c.res.Rows) >= req.Loaded {
 			res := *c.res
 			res.Rows = res.Rows[:req.Loaded]
+			if c.res.Truncated || len(c.res.Rows) > req.Loaded {
+				cut = req.Loaded
+			}
 			write = func(w io.Writer) error { return export.Write(w, &res, o) }
 			break
 		}
@@ -136,6 +146,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 			if !res.HasRows {
 				return nil, bad("the statement returned no rows")
 			}
+			if res.Truncated {
+				cut = len(res.Rows)
+			}
 			write = func(w io.Writer) error { return export.Write(w, res, o) }
 		}
 	default:
@@ -145,6 +158,12 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	name := req.fileName(ss, o)
+	if cut > 0 {
+		rw(r).Header().Set("X-Manydb-Cut", strconv.Itoa(cut)) // the page says so
+		if strings.TrimSpace(req.FileName) == "" {
+			name = export.CutName(name, cut)
+		}
+	}
 	if err := sendFile(rw(r), name, "application/octet-stream", write); err != nil {
 		return nil, bad("%v", err)
 	}
@@ -168,6 +187,7 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 		return nil, err
 	}
 	j := &job{kind: "export", title: "Export " + req.Ref.Name, file: f.Name(), fileName: req.fileName(ss, o)}
+	o.Note = j.noted
 	id := ss.startJob(j, func(ctx context.Context) error {
 		err := export.Table(ctx, ss.o.Sess, req.Ref, req.Filters, o, f, func(n int64) {
 			j.mu.Lock()
@@ -186,6 +206,36 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 		return err
 	})
 	return map[string]any{"job": id}, nil
+}
+
+// wasCut notes that the file holds only the first n rows of its query: in its name, for the page and in the jobs centre.
+func (j *job) wasCut(n int) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.cut, j.fileName = n, export.CutName(j.fileName, n)
+	j.out.Add(export.CutNote(n))
+}
+
+// noted keeps what the export says of its file (export.Options.Note), for the download and in the jobs centre.
+func (j *job) noted(n string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.note != "" {
+		j.note += ". "
+	}
+	j.note += n
+	j.out.Add(n)
+}
+
+// noteHeader sends such a note with the file: the page says it. A header holds ASCII only.
+func noteHeader(w http.ResponseWriter, n string) {
+	if n != "" {
+		if had, _ := url.PathUnescape(w.Header().Get("X-Manydb-Note")); had != "" {
+			n = had + ". " + n
+		}
+		w.Header().Set("X-Manydb-Note", url.PathEscape(n))
+		w.Header().Set(http.TrailerPrefix+"X-Manydb-Note", url.PathEscape(n)) // for a table that is on its way already
+	}
 }
 
 func (j *job) removeFile() {
@@ -209,7 +259,7 @@ func (j *job) snapshot() map[string]any {
 	if hits == nil {
 		hits = []hitJSON{}
 	}
-	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "checked": j.checked, "hits": hits, "lines": append([]string{}, j.lines...), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
+	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "cut": j.cut, "checked": j.checked, "hits": hits, "lines": j.out.Lines(), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
 }
 
 func mimeAttachment(name string) string {
@@ -220,12 +270,12 @@ func mimeAttachment(name string) string {
 // {date} {time}) with export.Filename and adds the extension unless the pattern already ends with it.
 func (ss *session) exportName(pattern, table, ext string) string {
 	if pattern == "" {
-		pattern = ss.srv.o.Cfg.Export.Filename
+		pattern = ss.srv.cfg().Export.Filename
 	}
 	if pattern == "" {
 		pattern = "{table}-{date}"
 	}
-	name := export.Filename(pattern, map[string]string{"connection": ss.conn.Name, "database": ss.o.Sess.CurrentDatabase(), "table": table, "tag": ss.conn.Tag})
+	name := export.Filename(pattern, map[string]string{"connection": ss.name(), "database": ss.o.Sess.CurrentDatabase(), "table": table, "tag": ss.conn.Tag})
 	if strings.HasSuffix(strings.ToLower(name), "."+strings.ToLower(ext)) {
 		return name
 	}

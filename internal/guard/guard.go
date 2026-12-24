@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +44,28 @@ func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error
 	return pick(s), nil
 }
 
+// Again is sess, which was opened before conn got the read_only and mask it has now, with them applied. The driver was not told
+// that the connection is read-only, so writes are refused here for every one.
+func Again(sess db.Session, conn config.Connection) (db.Session, error) {
+	rules, err := ParseRules(conn.Mask)
+	if err != nil {
+		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
+	}
+	s := &session{Session: sess}
+	if g, ok := sess.(interface{ self() *session }); ok {
+		c := *g.self()
+		s = &c
+	}
+	s.conn, s.rules, s.late = conn, rules, conn.ReadOnly
+	switch sess.(type) {
+	case pinnedTx:
+		return pinnedTx{s}, nil
+	case *session:
+		return s, nil
+	}
+	return pick(s), nil
+}
+
 // driverReadOnly are the drivers that refuse writes on a read_only connection themselves (most also on the server).
 // Every other driver, a new one included, is guarded here, so no front end can forget the check.
 var driverReadOnly = map[string]bool{
@@ -60,7 +83,7 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 	}
 	dialect := s.Session.Caps().Lexer()
 	var err error
-	if refusesWrites(s.conn) && db.WritesRefused(dialect, stmts) {
+	if (s.late || refusesWrites(s.conn)) && db.WritesRefused(dialect, stmts) {
 		err = errors.New(db.ReadOnlyRefusal)
 	}
 	for _, st := range stmts { // the server's own read-only mode does not stop these
@@ -103,7 +126,10 @@ type session struct {
 	conn  config.Connection
 	rules []Rule
 	o     Options
+	late  bool // read_only came after the driver opened the connection (Again)
 }
+
+func (s *session) self() *session { return s }
 
 func (s *session) guarded() {}
 
@@ -128,6 +154,75 @@ func (s *session) Definitions(ctx context.Context, names db.Names) ([]*db.Defini
 	return nil, false, nil
 }
 
+// SystemSchemas forwards db.SystemSchemaLister. Every session claims it, because nil is a valid answer.
+func (s *session) SystemSchemas(ctx context.Context) ([]string, error) {
+	return db.SystemSchemas(ctx, s.Session)
+}
+
+// TableSource forwards db.TableSourcer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
+	if r, ok := s.Session.(db.TableSourcer); ok {
+		return r.TableSource(ctx, ref)
+	}
+	return nil, nil
+}
+
+// TableSpec forwards db.TableSpecer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, error) {
+	if r, ok := s.Session.(db.TableSpecer); ok {
+		return r.TableSpec(ctx, ref)
+	}
+	return nil, nil
+}
+
+// TableSettings forwards db.TableSettler. Every session claims it, because nil is a valid answer.
+func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSettings, error) {
+	if r, ok := s.Session.(db.TableSettler); ok {
+		return r.TableSettings(ctx, ref)
+	}
+	return nil, nil
+}
+
+// ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
+func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
+	if r, ok := s.Session.(db.ColumnDetailer); ok {
+		return r.ColumnDetails(ctx, ref)
+	}
+	return nil, nil
+}
+
+// TablePartition forwards db.TablePartitioner. Every session claims it, because an ordinary table is a valid answer.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	if r, ok := s.Session.(db.TablePartitioner); ok {
+		return r.TablePartition(ctx, ref)
+	}
+	return db.Partition{}, nil
+}
+
+// Checks forwards db.CheckReader. Every session claims it, because nil is a valid answer.
+func (s *session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if r, ok := s.Session.(db.CheckReader); ok {
+		return r.Checks(ctx, ref)
+	}
+	return nil, nil
+}
+
+// SchemaRest forwards db.SchemaRester. Every session claims it, because nil is a valid answer.
+func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if r, ok := s.Session.(db.SchemaRester); ok {
+		return r.SchemaRest(ctx, schema)
+	}
+	return nil, nil
+}
+
+// Qualified forwards db.Qualifier: f only reads the structure of tables, which this wrapper passes on as it is.
+func (s *session) Qualified(ctx context.Context, f func(db.Session) error) error {
+	if r, ok := s.Session.(db.Qualifier); ok {
+		return r.Qualified(ctx, f)
+	}
+	return f(s)
+}
+
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
 	if s.o.Audit == nil {
 		return nil
@@ -138,6 +233,15 @@ func (s *session) audit(action, stmt string, start time.Time, rows int64, err er
 		e.Error, e.Unknown = err.Error(), db.OutcomeUnknown(err)
 	}
 	return s.o.Audit.Write(e)
+}
+
+// Because adds to the error of a statement that was stopped why it was, when ctx knows more than "context canceled".
+func Because(ctx context.Context, err error) error {
+	why := context.Cause(ctx)
+	if err == nil || why == nil || why == ctx.Err() || errors.Is(err, why) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", why, err)
 }
 
 // before writes the intent of a write before it runs: a statement that changes data must not run when the audit
@@ -185,7 +289,7 @@ func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
 	start := time.Now()
 	res, err := c.Cursor.Next(ctx, limit)
 	if err != nil {
-		return nil, err // nothing was shown; the statement runs again and is logged then
+		return nil, c.s.maskError(err, c.stmt) // nothing was shown; the statement runs again and is logged then
 	}
 	if aerr := c.s.audit("fetch", c.stmt, start, int64(len(res.Rows)), nil); aerr != nil {
 		c.Close()
@@ -209,16 +313,34 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
 		dialect := s.Session.Caps().Dialect
 		lexer := s.Session.Caps().Lexer()
+		s.maskPrinted(stmt, res)
 		schema, table, known := db.EditableSelect(stmt, lexer)
 		known = known && s.certain(ctx, table)
 		maskResult(s.rules, res, schema, table, known, dialect == "elasticsearch")
-		if !known && dialect != "redis" && dialect != "mongo" {
+		if dialect == "influxql" {
+			maskRenamed(s.rules, res, schema, table, known)
+		}
+		if dialect == "mongo" {
+			maskMongo(s.rules, res, stmt)
+		} else if dialect == "redis" {
+			maskRedis(s.rules, res, stmt)
+		} else if !known {
 			maskSources(s.rules, res, lexer, stmt)
+		}
+		if res != nil {
+			for _, m := range res.More { // of any table
+				maskResult(s.rules, m, "", "", false, false)
+				maskSources(s.rules, m, lexer, stmt)
+			}
 		}
 	}
 }
 
 func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result, error)) (*db.Result, error) {
+	if err := db.TooDeep(s.Session.Caps().Lexer(), stmt, len(s.rules) > 0); err != nil {
+		s.audit("exec", stmt, time.Now(), 0, err)
+		return nil, err
+	}
 	if err := s.refuse(ctx, "exec", stmt, db.Statement{Text: stmt}); err != nil {
 		return nil, err
 	}
@@ -230,11 +352,15 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	}
 	start := time.Now()
 	res, err := run()
+	err = Because(ctx, s.maskError(err, stmt))
 	var n int64
 	if res != nil {
 		n = res.Affected
 		if res.HasRows {
 			n = int64(len(res.Rows))
+		}
+		for _, m := range res.More {
+			n += int64(len(m.Rows))
 		}
 	}
 	if aerr := s.audit("exec", stmt, start, n, err); aerr != nil && err == nil && !write {
@@ -278,7 +404,8 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 	if err := s.refuseRows(ctx, q); err != nil {
 		return db.Count{}, err
 	}
-	return s.Session.Count(ctx, q, estimate)
+	n, err := s.Session.Count(ctx, q, estimate)
+	return n, s.maskError(err, s.asked(q))
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
@@ -287,7 +414,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	res, err := s.Session.Rows(ctx, q)
 	if err != nil {
-		return nil, err
+		return nil, s.maskError(err, s.asked(q))
 	}
 	s.maskRows(ctx, q, res)
 	return res, nil
@@ -296,7 +423,29 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 	if len(s.rules) > 0 {
 		maskResult(s.rules, res, q.Schema, q.Name, s.certain(ctx, q.Name), s.Session.Caps().Dialect == "elasticsearch")
+		if s.Session.Caps().Dialect == "influxql" {
+			maskRenamed(s.rules, res, q.Schema, q.Name, true)
+		}
+		if s.Session.Caps().Dialect == "redis" {
+			maskRedisRows(s.rules, res, q.Name)
+		}
 	}
+}
+
+// asked is what the filters of q compare, as a statement.
+func (s *session) asked(q db.RowQuery) string {
+	parts, mark := []string{"SELECT 1 WHERE 1 = 1"}, `"`
+	if s.Session.Caps().Dialect == "mysql" {
+		mark = "`"
+	}
+	for _, f := range q.Filters.Active() {
+		if f.Column == db.RawColumn {
+			parts = append(parts, "("+f.Value+")")
+		} else if f.Column != db.AnyColumn {
+			parts = append(parts, mark+strings.ReplaceAll(f.Column, mark, mark+mark)+mark+" = 1")
+		}
+	}
+	return strings.Join(parts, " AND ")
 }
 
 // StreamRows forwards db.RowStreamer. Every session claims it, because db.ErrNoStream is a valid answer.
@@ -304,10 +453,16 @@ func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 	if err := s.refuseRows(ctx, q); err != nil {
 		return err
 	}
-	return db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
+	var own error // of each, which is not the server's
+	err := db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
 		s.maskRows(ctx, q, res)
-		return each(res)
+		own = each(res)
+		return own
 	})
+	if own != nil {
+		return err
+	}
+	return s.maskError(err, s.asked(q))
 }
 
 // Plan refuses an edit that depends on a masked value: a row identified by one (the WHERE would compare with the
@@ -317,6 +472,11 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		for _, kv := range c.Key {
 			if db.HoldsMasked(kv.Val) {
 				return nil, fmt.Errorf("column %s of %s is masked on this connection and the row has no other key: it cannot be edited here", kv.Col, c.Name)
+			}
+		}
+		if len(s.rules) > 0 && s.Session.Caps().Dialect == "redis" {
+			if err := refuseRedisRename(s.rules, c); err != nil {
+				return nil, err
 			}
 		}
 		for _, kv := range c.Set {
@@ -329,6 +489,15 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 	}
 	return s.Session.Plan(changes)
+}
+
+// Script refuses the commands that make a Redis key again when they hold a masked value: there is no column to mask.
+func (s *session) Script(ctx context.Context, kind db.ScriptKind, ref db.ObjRef) (string, error) {
+	text, err := s.Session.Script(ctx, kind, ref)
+	if err == nil && kind == db.ScriptCreate && len(s.rules) > 0 && s.Session.Caps().Dialect == "redis" && redisScriptShows(s.rules, ref.Name, text) {
+		return "", fmt.Errorf("the commands that make %s again hold values that are masked on this connection: they are not shown", ref.Name)
+	}
+	return text, err
 }
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
@@ -346,11 +515,34 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if err := s.before("apply", text); err != nil {
 		return err
 	}
+	stmts = slices.Clone(stmts)
+	for i, st := range stmts {
+		if c := st.Convert; c != nil && hides(s.rules, c.Ref.Schema, c.Ref.Name, c.Column, true) {
+			hidden := *c
+			hidden.Hide = true
+			stmts[i].Convert = &hidden
+		}
+	}
 	start := time.Now()
-	err := s.Session.Apply(ctx, stmts)
+	texts := make([]string, len(stmts))
+	for i, st := range stmts {
+		texts[i] = st.Text
+	}
+	err := s.maskError(s.Session.Apply(ctx, stmts), texts...)
 	s.audit("apply", text, start, 0, err)
 	return err
 }
+
+// ValueTypes forwards db.ValueTyper.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	if t, ok := s.Session.(db.ValueTyper); ok {
+		return t.ValueTypes(ctx, ref)
+	}
+	return nil, nil
+}
+
+// Atomic forwards db.AtomicSession. Every session claims it, because db.Atomic has an answer for any.
+func (s *session) Atomic(stmts []db.Statement) bool { return db.Atomic(s.Session, stmts) }
 
 // Processes and Kill forward to the driver; Caps().ProcessList says whether it has them.
 func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
@@ -369,7 +561,12 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 	return res, err
 }
 
-func (s *session) Kill(ctx context.Context, id string) error {
+func (s *session) Kill(ctx context.Context, id string) error { return s.kill(ctx, id, false) }
+
+// EndSession forwards db.SessionEnder; only a driver that has it sets ProcessInfo.Ends.
+func (s *session) EndSession(ctx context.Context, id string) error { return s.kill(ctx, id, true) }
+
+func (s *session) kill(ctx context.Context, id string, ends bool) error {
 	pl, ok := s.Session.(db.ProcessLister)
 	if !ok {
 		return errors.New("this engine cannot stop a running statement")
@@ -381,7 +578,7 @@ func (s *session) Kill(ctx context.Context, id string) error {
 		return err
 	}
 	start := time.Now()
-	err := pl.Kill(ctx, id)
+	err := db.EndProcess(ctx, pl, id, ends)
 	s.audit("kill", "kill process "+id, start, 0, err)
 	return err
 }
@@ -411,7 +608,7 @@ func (m mixPinner) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o}
+	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o, late: m.s.late}
 	if _, ok := p.(db.TxReporter); ok {
 		return pinnedTx{w}, nil
 	}

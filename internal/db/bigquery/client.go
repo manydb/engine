@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -215,25 +216,28 @@ func retyped(args []any) ([]any, bool) {
 
 func (c *client) Query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
 	res, err := c.query(ctx, text, args, limit)
-	if err != nil && len(args) > 0 && strings.Contains(err.Error(), "No matching signature") {
-		// shortcut: the filter bar does not know column types here; one retry with the values typed by their look.
-		if alt, changed := retyped(args); changed {
-			if r2, err2 := c.query(ctx, text, alt, limit); err2 == nil {
-				return r2, nil
-			}
+	if alt, ok := c.again(err, args); ok {
+		if r2, err2 := c.query(ctx, text, alt, limit); err2 == nil {
+			return r2, nil
 		}
 	}
 	return res, err
 }
 
-func (c *client) query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
-	max := 0
-	if limit > 0 {
-		max = limit + 1
+// again answers the arguments for a second try after err, if there is one to make.
+// shortcut: the filter bar does not know column types here; one retry with the values typed by their look.
+func (c *client) again(err error, args []any) ([]any, bool) {
+	if err == nil || len(args) == 0 || !strings.Contains(err.Error(), "No matching signature") {
+		return nil, false
 	}
+	return retyped(args)
+}
+
+// start runs a statement until its job is done. qr then holds the first page, and page replaces it by the next one.
+func (c *client) start(ctx context.Context, text string, args []any, max int) (*queryResponse, func(token string) error, error) {
 	var qr queryResponse
 	if err := c.do(ctx, http.MethodPost, "/projects/"+url.PathEscape(c.project)+"/queries", nil, c.request(text, args, max), &qr); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	job := "/projects/" + url.PathEscape(c.project) + "/queries/" + url.PathEscape(qr.JobReference.JobID)
 	page := func(token string) error {
@@ -259,13 +263,74 @@ func (c *client) query(ctx context.Context, text string, args []any, limit int) 
 		if err := page(""); err != nil {
 			if ctx.Err() != nil {
 				c.cancel(qr.JobReference.JobID, qr.JobReference.Location)
-				return nil, ctx.Err()
+				return nil, nil, ctx.Err()
 			}
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if len(qr.Errors) > 0 {
-		return nil, fmt.Errorf("query: %s", qr.Errors[0].Message)
+		return nil, nil, fmt.Errorf("query: %s", qr.Errors[0].Message)
+	}
+	return &qr, page, nil
+}
+
+func (r *queryResponse) columns() (out []db.ResultColumn) {
+	for _, f := range r.Schema.Fields {
+		out = append(out, db.ResultColumn{Name: f.Name, Type: typeName(f)})
+	}
+	return out
+}
+
+func (r *queryResponse) row(i int, fields []field) []any {
+	row := make([]any, len(fields))
+	for j := range fields {
+		if j < len(r.Rows[i].F) {
+			row[j] = cell(fields[j], r.Rows[i].F[j].V)
+		}
+	}
+	return row
+}
+
+// Stream reads every row of one SELECT (see db.RowStreamer). The pages are those of one result that BigQuery keeps, so
+// they need no order, and the table is read, and billed, once.
+func (c *client) Stream(ctx context.Context, text string, args []any, each func(*db.Result) error) error {
+	qr, page, err := c.start(ctx, text, args, 0)
+	if alt, ok := c.again(err, args); ok {
+		if q2, p2, err2 := c.start(ctx, text, alt, 0); err2 == nil {
+			qr, page, err = q2, p2, nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fields, cols := qr.Schema.Fields, qr.columns()
+	for first := true; ; first = false {
+		for i := 0; i < len(qr.Rows) || first && i == 0; i += db.StreamBatch {
+			res := &db.Result{HasRows: true, Columns: slices.Clone(cols)}
+			for j := i; j < min(i+db.StreamBatch, len(qr.Rows)); j++ {
+				res.Rows = append(res.Rows, qr.row(j, fields))
+			}
+			if err := each(res); err != nil {
+				return err
+			}
+		}
+		if qr.PageToken == "" {
+			return ctx.Err()
+		}
+		if err := page(qr.PageToken); err != nil {
+			return fmt.Errorf("read rows: %w", err)
+		}
+	}
+}
+
+func (c *client) query(ctx context.Context, text string, args []any, limit int) (*db.Result, error) {
+	max := 0
+	if limit > 0 {
+		max = limit + 1
+	}
+	qr, page, err := c.start(ctx, text, args, max)
+	if err != nil {
+		return nil, err
 	}
 	res := &db.Result{}
 	fields := qr.Schema.Fields
@@ -277,23 +342,14 @@ func (c *client) query(ctx context.Context, text string, args []any, limit int) 
 		}
 		return res, nil
 	}
-	res.HasRows = true
-	for _, f := range fields {
-		res.Columns = append(res.Columns, db.ResultColumn{Name: f.Name, Type: typeName(f)})
-	}
+	res.HasRows, res.Columns = true, qr.columns()
 	for {
-		for _, r := range qr.Rows {
+		for i := range qr.Rows {
 			if limit > 0 && len(res.Rows) == limit {
 				res.Truncated = true
 				return res, nil
 			}
-			row := make([]any, len(fields))
-			for i := range fields {
-				if i < len(r.F) {
-					row[i] = cell(fields[i], r.F[i].V)
-				}
-			}
-			res.Rows = append(res.Rows, row)
+			res.Rows = append(res.Rows, qr.row(i, fields))
 		}
 		if qr.PageToken == "" {
 			return res, nil
@@ -325,6 +381,23 @@ func (c *client) cancel(jobID, location string) {
 // Run executes the statements one by one. shortcut: no transaction (a BigQuery transaction needs a session or a
 // script and cannot hold DDL); a failure leaves the earlier statements applied and the error says so.
 func (c *client) Run(ctx context.Context, stmts []db.Statement, _ bool) (int, error) {
+	for _, st := range stmts { // nothing can be taken back, and the keys of BigQuery are not enforced: a row is counted before it is changed
+		if st.Check == nil {
+			continue
+		}
+		res, err := c.query(ctx, st.Check.Text, st.Check.Args, 0)
+		if err != nil {
+			return 0, errors.New(strings.TrimPrefix(err.Error(), "query: "))
+		}
+		if len(res.Rows) != 1 {
+			return 0, errors.New("nothing was sent: the row could not be counted")
+		}
+		if n := sqlbase.Int(res.Rows[0][0]); n == 0 {
+			return 0, fmt.Errorf("nothing was sent: %w", db.ErrRowGone)
+		} else if n > 1 {
+			return 0, fmt.Errorf("nothing was sent: %d rows have these values, and BigQuery cannot tell them apart; change them with a statement in the SQL editor", n)
+		}
+	}
 	for i, st := range stmts {
 		if _, err := c.query(ctx, st.Text, st.Args, 0); err != nil {
 			return i, errors.New(strings.TrimPrefix(err.Error(), "query: "))
@@ -459,8 +532,15 @@ func nested(f field, raw json.RawMessage) any {
 	if json.Unmarshal(raw, &s) != nil {
 		return string(raw)
 	}
+	if strings.EqualFold(f.Type, "JSON") && json.Valid([]byte(s)) {
+		return json.RawMessage(s)
+	}
 	v := scalar(f.Type, s)
 	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) { // JSON has no number for these
+			return s
+		}
 	case time.Time:
 		return x.Format(time.RFC3339Nano)
 	case []byte:
@@ -497,4 +577,7 @@ func (o orderedMap) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-var _ sqlbase.Backend = (*client)(nil)
+var (
+	_ sqlbase.Backend       = (*client)(nil)
+	_ sqlbase.StreamBackend = (*client)(nil)
+)

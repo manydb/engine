@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -60,9 +61,18 @@ var manPage string
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "manydb:", err)
+		var u usageError
+		if errors.As(err, &u) {
+			os.Exit(2) // as the flag package does for an unknown flag
+		}
 		os.Exit(1)
 	}
 }
+
+// usageError is a command line that cannot be meant: nothing was started.
+type usageError struct{ error }
+
+func usagef(format string, args ...any) error { return usageError{fmt.Errorf(format, args...)} }
 
 func run() error {
 	config.AdoptLegacyEnv() // WEBTUIDB_* from before the rename still count
@@ -96,10 +106,11 @@ func run() error {
 	notebookConn := flag.String("notebook-connection", "", "with -notebook: the saved connection to run on")
 	notebookOut := flag.String("notebook-out", "", "with -notebook: the report `file` (.md for Markdown, anything else HTML; default: the notebook's name with .html)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb:// libsql:// turso:// d1:// athena:// elasticsearch:// opensearch:// influxdb://\n\nflags:\n")
+		fmt.Fprintf(os.Stderr, "usage: manydb [flags] [connection-name | URL | file]\n       manydb --frontend [--listen addr] [--open]\n\n  URL: postgresql:// mysql:// mariadb:// sqlite:// duckdb:// sqlserver:// oracle:// snowflake:// bigquery:// redshift:// greenplum:// vertica:// singlestore:// cockroachdb:// clickhouse:// cassandra:// dynamodb:// redis:// mongodb:// libsql:// turso:// d1:// athena:// elasticsearch:// opensearch:// influxdb://\n  file: the path of a SQLite or DuckDB file that exists (a sqlite:// URL also creates one)\n\nflags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	mcp.Version = versionString()
 	// a value flag counts as given even when its value is empty: `--completion "$shell"` with shell unset must fail, not start the terminal UI
 	completionSet, mcpConfigSet, themeInstSet, notebookSet, alertSecretSet := flagGiven(flag.CommandLine, "completion"), flagGiven(flag.CommandLine, "mcp-config"), flagGiven(flag.CommandLine, "theme-install"), flagGiven(flag.CommandLine, "notebook"), flagGiven(flag.CommandLine, "set-alert-secret")
 	if err := checkModes(map[string]bool{
@@ -108,6 +119,9 @@ func run() error {
 		"changelog": *changelogF, "bugreport": *bugreport, "check-update": *checkUpd, "set-passcode": *setPass, "set-alert-secret": alertSecretSet,
 		"theme-install": themeInstSet, "theme-update": *themeUpd, "audit": *auditF, "notebook": notebookSet,
 	}, flag.NArg()); err != nil {
+		return err
+	}
+	if err := checkArgs(flag.CommandLine); err != nil {
 		return err
 	}
 	switch { // these never touch the config, so they work even when it is broken
@@ -131,7 +145,7 @@ func run() error {
 		fmt.Println(msg)
 		return nil
 	case *setPass:
-		return setPasscode(os.Stdout)
+		return setPasscode(os.Stdout, *cfgPath)
 	case alertSecretSet:
 		return setAlertSecret(os.Stdout, os.Stdin, *cfgPath, *alertSecret)
 	case themeInstSet:
@@ -153,7 +167,7 @@ func run() error {
 		}
 		snippet, file, err := mcpSnippet(*mcpConfig, exe, extra...)
 		if err != nil {
-			return err
+			return usageError{err}
 		}
 		fmt.Fprintln(os.Stderr, "# put this in", file) // stderr: stdout stays a valid file body
 		fmt.Print(snippet)
@@ -161,7 +175,7 @@ func run() error {
 	case completionSet:
 		s, err := completionScript(*completion, flag.CommandLine)
 		if err != nil {
-			return err
+			return usageError{err}
 		}
 		fmt.Print(s)
 		return nil
@@ -174,19 +188,6 @@ func run() error {
 		defer f.Close()
 		db.SSHLog = f
 	}
-	if !*frontend {
-		var stray []string
-		flag.Visit(func(f *flag.Flag) {
-			switch f.Name {
-			case "listen", "open", "secure", "token", "insecure-listen":
-				stray = append(stray, "--"+f.Name)
-			}
-		})
-		if len(stray) > 0 {
-			return fmt.Errorf("%s only works together with --frontend", strings.Join(stray, ", "))
-		}
-	}
-
 	if !filepath.IsAbs(config.ConfigDir()) || !filepath.IsAbs(config.DataDir()) {
 		return fmt.Errorf("cannot find your home directory (HOME is unset); set HOME or XDG_CONFIG_HOME/XDG_DATA_HOME to absolute paths")
 	}
@@ -196,6 +197,9 @@ func run() error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintln(os.Stderr, "manydb:", w)
 	}
 	km, pluginConflicts, err := cfg.KeymapChecked(plugin.Bindings()) // the same map as the help screens (plugin shortcuts included)
 	if err != nil {
@@ -409,7 +413,9 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 			_, usage := flag.UnquoteUsage(f) // without the backquotes that name the value in -help
 			fmt.Fprintf(&b, "    '--%s[%s]%s' \\\n", f.Name, esc.Replace(usage), val)
 		})
-		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n_manydb \"$@\"\n")
+		b.WriteString("    '1:connection:->conn'\n  if [[ $state == conn ]]; then\n    conns=(\"${(@f)$(manydb -list-connections 2>/dev/null)}\")\n    compadd -a conns\n  fi\n}\n")
+		// a file in $fpath runs as the body of _manydb and has to complete right away; sourced or evaluated, it only registers the function
+		b.WriteString("if [[ $funcstack[1] == _manydb ]]; then _manydb \"$@\"; else compdef _manydb manydb; fi\n")
 	case "fish":
 		esc := strings.NewReplacer("'", `\'`)
 		b.WriteString("complete -c manydb -f\n")
@@ -437,27 +443,39 @@ func completionScript(shell string, fs *flag.FlagSet) (string, error) {
 
 func printKeys(prefix string, km *keymap.Map) { fmt.Print(keymap.Listing(prefix, km)) }
 
-// pick resolves the CLI argument: a saved connection name, or a URL (kept in memory, not saved).
+// pick resolves the CLI argument: a saved connection name, or a URL or database file (kept in memory, not saved).
 func pick(d *ui.Deps, arg string) (config.Connection, error) {
 	for _, c := range d.Conns {
 		if c.Name == arg {
 			return c, nil
 		}
 	}
-	if strings.Contains(arg, "://") {
-		c, err := config.ParseURL(arg)
-		if err != nil {
-			return c, err
-		}
+	c, short, err := config.ParseArg(arg)
+	if err == nil {
+		used := false
 		for _, o := range d.Conns { // same name as a saved one: its settings, with every part the URL gave on top
-			if c.Name != "" && o.Name == c.Name {
+			if o.Name == c.Name || o.Name == short && o.PlaceName() == c.Name {
 				return overlayURL(o, c), nil // not written back: the saved entry stays as it is
 			}
+			used = used || o.Name == short
 		}
-		d.Conns = append(d.Conns, c)
+		// Older versions stored under the short name whatever the port was: with another port than the engine's own nobody can
+		// say whose that is (?name= opens it), and a saved connection of that name keeps what is its own.
+		if short != "" && !used && (config.FileBased(c.Driver) || c.OnOwnPort()) {
+			if err := (store.Kept{State: d.State, Hist: d.Hist, Chats: store.DefaultChats()}).Adopt(short, c.Name); err != nil {
+				fmt.Fprintf(os.Stderr, "manydb: warning: what was stored for %s could not be taken over: %v\n", short, err)
+			}
+		}
+		d.Conns, d.Typed = append(d.Conns, c), c.Name
 		return c, nil
 	}
-	return config.Connection{}, fmt.Errorf("no saved connection named %q (and it is not a URL)", arg)
+	if strings.Contains(arg, "://") {
+		return c, err
+	}
+	if fe := (config.FileError{}); errors.As(err, &fe) {
+		return c, fmt.Errorf("no saved connection named %q, and %w", arg, err)
+	}
+	return c, fmt.Errorf("no saved connection named %q (and it is not a URL or the path of a SQLite or DuckDB file)", arg)
 }
 
 // configGiven reports whether --config was passed explicitly.
@@ -480,12 +498,57 @@ func checkModes(modes map[string]bool, nargs int) error {
 	}
 	slices.Sort(set)
 	if len(set) > 1 {
-		return fmt.Errorf("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --set-alert-secret, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
+		return usagef("%s cannot be combined; use only one of --frontend, --mcp, --keys, --theme, --man, --completion, --mcp-config, --list-connections, --version, --changelog, --bugreport, --check-update, --set-passcode, --set-alert-secret, --theme-install, --theme-update, --audit, --notebook", strings.Join(set, " and "))
 	}
 	if len(set) == 1 && nargs > 0 {
-		return fmt.Errorf("%s takes no connection or URL argument", set[0])
+		return usagef("%s takes no connection or URL argument", set[0])
 	}
 	return nil
+}
+
+// flagNeeds names the mode flag without which a flag would have no effect.
+var flagNeeds = map[string]string{
+	"listen": "frontend", "open": "frontend", "secure": "frontend", "token": "frontend", "insecure-listen": "frontend",
+	"audit-filter": "audit", "audit-last": "audit", "notebook-connection": "notebook", "notebook-out": "notebook",
+}
+
+// configUnread are the modes that do not need the file of --config. -bugreport says itself when it cannot read it.
+var configUnread = []string{"version", "man", "changelog", "check-update", "bugreport", "set-passcode", "theme-install", "theme-update", "completion"}
+
+// checkArgs refuses what the program would leave out without a word: a flag behind the connection name (the flag package
+// stops there), a second name, a flag without its mode, a --config file that is not there.
+func checkArgs(fs *flag.FlagSet) error {
+	if args := fs.Args(); len(args) > 1 {
+		for _, a := range args[1:] {
+			if len(a) > 1 && a[0] == '-' {
+				return usagef("%s stands behind the connection: flags go before it", strings.SplitN(a, "=", 2)[0])
+			}
+		}
+		return usagef("one connection name or URL at a time, not %d (a name with spaces needs quotes)", len(args)) // a URL may hold a password: not repeated here
+	}
+	stray := map[string][]string{}
+	fs.Visit(func(f *flag.Flag) {
+		if mode := flagNeeds[f.Name]; mode != "" && !flagOn(fs, mode) {
+			stray[mode] = append(stray[mode], "--"+f.Name)
+		}
+	})
+	for _, mode := range []string{"frontend", "audit", "notebook"} {
+		if len(stray[mode]) > 0 {
+			return usagef("%s only works together with --%s", strings.Join(stray[mode], ", "), mode)
+		}
+	}
+	if configGiven(fs) && !slices.ContainsFunc(configUnread, func(mode string) bool { return flagOn(fs, mode) }) {
+		path := fs.Lookup("config").Value.String()
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return usagef("--config: there is no file %q", path)
+		}
+	}
+	return nil
+}
+
+// flagOn reports whether a flag was given, and not as --name=false.
+func flagOn(fs *flag.FlagSet, name string) bool {
+	return flagGiven(fs, name) && fs.Lookup(name).Value.String() != "false"
 }
 
 // overlayURL returns the saved connection with every component the URL supplied laid over it.

@@ -24,6 +24,7 @@ func EditableSelect(stmt, dialect string) (schema, table string, ok bool) {
 
 // editableSelect also says where the table's name is written: stmt[at:to].
 func editableSelect(stmt, dialect string) (schema, table string, at, to int, ok bool) {
+	defer stopPanic(func() { ok = false })
 	toks, good := lexSelect(stmt, dialect)
 	if !good || len(toks) == 0 || !strings.EqualFold(toks[0].s, "select") || toks[0].quoted {
 		return
@@ -247,6 +248,11 @@ func lexSelect(s, dialect string) (toks []sqlTok, ok bool) { return lexQuery(s, 
 
 // lexQuery is lexSelect that can also read [name] as a quoted identifier (SQL Server).
 func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
+	return lexStatements(s, dialect, brackets, false)
+}
+
+// lexStatements is lexQuery that takes several statements when many is set: a ; between them is a token then.
+func lexStatements(s, dialect string, brackets, many bool) (toks []sqlTok, ok bool) {
 	dialect, lex := cutLexer(dialect)
 	if dialect == "mariadb" {
 		dialect = "mysql"
@@ -260,10 +266,8 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
-		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash:
-			for i < n && s[i] != '\n' && !(r.cr && s[i] == '\r') {
-				i++
-			}
+		case c == '-' && i+1 < n && s[i+1] == '-' && (!my || i+2 >= n || s[i+2] <= ' '), c == '#' && r.hash, r.slashes && strings.HasPrefix(s[i:], "//"):
+			i = lineEnd(s, i, r)
 		case my && (strings.HasPrefix(s[i:], "/*!") || strings.HasPrefix(s[i:], "/*M!")):
 			execComment++
 			for i += 3; i < n && (s[i] == '!' || s[i] >= '0' && s[i] <= '9'); i++ {
@@ -325,10 +329,14 @@ func lexQuery(s, dialect string, brackets bool) (toks []sqlTok, ok bool) {
 			toks = append(toks, sqlTok{s: name.String(), quoted: true})
 			i++
 		case c == ';':
-			if strings.TrimSpace(strings.TrimLeft(s[i:], "; \t\r\n")) != "" {
+			if strings.TrimSpace(strings.TrimLeft(s[i:], "; \t\r\n")) == "" {
+				return toks, true
+			}
+			if !many {
 				return nil, false
 			}
-			return toks, true
+			toks = append(toks, sqlTok{s: ";"})
+			i++
 		case r.dollar && dollarTag(s, i) != "":
 			tag := dollarTag(s, i)
 			j := strings.Index(s[i+len(tag):], tag)

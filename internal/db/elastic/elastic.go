@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +46,7 @@ type session struct {
 	walks   map[string]*walk
 	streams map[string]bool // which views are data streams
 	noPIT   bool            // the server or the login has no point in time
+	noLong  bool            // it has no runtime fields or runs no scripts: see longText
 }
 
 // version is what a conditional write needs to know about the document it changes.
@@ -278,22 +281,46 @@ func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 type field struct {
 	name, typ string
 	keyword   string // the keyword sub-field a text field can be compared and sorted by
-	above     int    // values longer than this are not in it (ignore_above); 0 = no limit
+	noExists  bool   // a binary field without doc values: no index and no query says whether it has a value
+	above     int    // values longer than this are not in it, or in the keyword field itself (ignore_above); 0 = no limit
+}
+
+// exact is the field whose index holds the value as it is.
+func (f field) exact() string {
+	if f.keyword != "" {
+		return f.keyword
+	}
+	return f.name
 }
 
 // meta is what filters, sorting and edits need to know about an index.
 type meta struct {
 	fields []field
 	by     map[string]field
-	index  string // the index it belongs to; "" when there are several
+	index  string   // the index it belongs to; "" when there are several
+	nested []string // the paths of the nested fields, at any depth: their objects are hidden documents that only a nested query reaches
 }
 
 type property struct {
-	Type   string `json:"type"`
+	Type   string              `json:"type"`
+	Above  int                 `json:"ignore_above"`
+	Values bool                `json:"doc_values"`
+	Inner  map[string]property `json:"properties"`
 	Fields map[string]struct {
 		Type  string `json:"type"`
 		Above int    `json:"ignore_above"`
 	} `json:"fields"`
+}
+
+// nestedPaths lists the nested fields at name and below it.
+func (p property) nestedPaths(name string) (out []string) {
+	if p.Type == "nested" {
+		out = append(out, name)
+	}
+	for _, k := range slices.Sorted(maps.Keys(p.Inner)) {
+		out = append(out, p.Inner[k].nestedPaths(name+"."+k)...)
+	}
+	return out
 }
 
 func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
@@ -324,19 +351,22 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 			return nil, fmt.Errorf("mapping of %s: %w", index, err)
 		}
 		for _, p := range props {
-			if _, dup := m.by[p.key]; dup {
-				continue
-			}
 			var pr property
 			if err := json.Unmarshal(p.val, &pr); err != nil || pr.Type == "alias" { // an alias has no value of its own in the document
 				continue
 			}
-			f := field{name: p.key, typ: pr.Type}
+			for _, path := range pr.nestedPaths(p.key) {
+				if !slices.Contains(m.nested, path) {
+					m.nested = append(m.nested, path)
+				}
+			}
+			f := field{name: p.key, typ: pr.Type, above: pr.Above, noExists: pr.Type == "binary" && !pr.Values}
 			if f.typ == "" {
 				f.typ = "object"
 			}
 			if f.typ == "text" {
 				best := ""
+				f.above = 0
 				for n, sub := range pr.Fields {
 					if sub.Type == "keyword" && (best == "" || n < best) {
 						best, f.above = n, sub.Above
@@ -345,6 +375,13 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 				if best != "" {
 					f.keyword = p.key + "." + best
 				}
+			}
+			if have, dup := m.by[p.key]; dup { // the first index says what the field is; the shortest limit holds
+				if f.above > 0 && f.exact() == have.exact() && (have.above == 0 || f.above < have.above) {
+					have.above = f.above
+					m.by[p.key] = have
+				}
+				continue
 			}
 			m.fields, m.by[p.key] = append(m.fields, f), f
 		}
@@ -419,7 +456,15 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 			if strings.HasPrefix(n, ".ds-") {
 				return "", fmt.Errorf("%s is a data stream: its definition is its index template (GET /_index_template)", ref.Name)
 			}
-			acts = append(acts, obj{"add": map[string]string{"index": n, "alias": ref.Name}})
+			var aliases map[string]map[string]json.RawMessage
+			if err := json.Unmarshal(all[n].Aliases, &aliases); err != nil {
+				return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+			}
+			add := obj{"index": n, "alias": ref.Name} // and its filter, routing and flags: added again without them, it loses them
+			for k, v := range aliases[ref.Name] {
+				add[k] = v
+			}
+			acts = append(acts, obj{"add": add})
 		}
 		return "POST /_aliases\n" + pretty(obj{"actions": acts}), nil
 	}

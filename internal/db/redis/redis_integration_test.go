@@ -287,8 +287,8 @@ func TestExec(t *testing.T) {
 	if _, err := s.Exec(ctx, `SET "x`, 0); err == nil {
 		t.Error("parse error expected")
 	}
-	if _, err := s.Exec(ctx, `  `, 0); err == nil {
-		t.Error("empty expected error")
+	if r := run(t, s, `  `); r.HasRows || r.Message != "Nothing to run" {
+		t.Errorf("blank %+v", r)
 	}
 	if r := run(t, s, `CLIENT LIST`); !r.HasRows {
 		t.Errorf("client list %+v", r)
@@ -363,6 +363,7 @@ func TestPlanApply(t *testing.T) {
 
 	l := tmpKey(t, s, "list")
 	run(t, s, "RPUSH "+l+" x y z")
+	rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
 	apply(t, s,
 		db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(0)), Set: kv("value", "X")},
 		db.Change{Kind: db.Insert, ObjRef: ref(l), Set: kv("value", "w")},
@@ -461,6 +462,7 @@ func TestListDeleteByIndexWithDuplicates(t *testing.T) {
 	ctx := context.Background()
 	l := tmpKey(t, s, "dups")
 	run(t, s, "RPUSH "+l+" a b a")
+	rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
 	apply(t, s, db.Change{Kind: db.Delete, ObjRef: ref(l), Key: kv("index", int64(2))})
 	if got := s.c().LRange(ctx, l, 0, -1).Val(); !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Errorf("deleting index 2 must leave [a b], got %v", got)

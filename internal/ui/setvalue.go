@@ -28,7 +28,20 @@ func setValueExtras() []pickItem {
 	return []pickItem{{Label: "Date picker…", Value: setValueDate{}}, {Label: "Add a file…", Value: setValueFile{}}, {Label: "Advanced…", Value: setValueExpr{}}}
 }
 
-// pickSetValue applies the chosen Set Value entry to the cursor cell of g.
+// pushSetValue opens Set Value for the cursor column of g's selected rows.
+func (a *App) pushSetValue(g *Grid, items []pickItem) {
+	if err := g.fixed(); err != nil {
+		a.fail(err)
+		return
+	}
+	title := "Set value"
+	if n := g.settable(); n > 1 {
+		title += fmt.Sprintf(" in %d rows", n)
+	}
+	a.push(&pickerDlg{title: title, items: append(items, setValueExtras()...), onPick: func(it pickItem, _ bool) tea.Cmd { return a.pickSetValue(g, it.Value) }})
+}
+
+// pickSetValue applies the chosen Set Value entry to the cursor column of g's selected rows.
 func (a *App) pickSetValue(g *Grid, v any) tea.Cmd {
 	switch v.(type) {
 	case setValueDate:
@@ -73,7 +86,7 @@ func (a *App) pickSetValue(g *Grid, v any) tea.Cmd {
 		a.push(newForm("Add a file", []formField{{Key: "path", Label: "File", Kind: fText}}, func(m map[string]string) tea.Cmd {
 			path := strings.TrimSpace(m["path"])
 			var b []byte
-			row, col := g.cur(), g.col
+			rows, col := g.selectedRowPtrs(), g.col
 			_, shown := a.gridOf(g)
 			return a.offLoop("", func() error {
 				fh, err := os.Open(path)
@@ -94,16 +107,20 @@ func (a *App) pickSetValue(g *Grid, v any) tea.Cmd {
 				if shown && !still {
 					why = "its tab was closed"
 				}
-				if why != "" { // SetCell would work, and the end of the commit throws the edits away
+				if why != "" { // setting it would work, and the end of the commit throws the edits away
 					return a.fail(fmt.Errorf("%s was not loaded: %s", path, why))
 				}
-				if g.cur() != row || g.col != col { // the file is for the cell it was asked for
+				if !slices.Equal(g.selectedRowPtrs(), rows) || g.col != col { // the file is for the cells it was asked for
 					return a.fail(fmt.Errorf("%s was not loaded: the cursor left its cell while the file was read", path))
 				}
-				if !g.SetCell(b) {
+				switch n := g.setSelected(b); n {
+				case 0:
 					return a.say("this grid is read-only: nothing was set")
+				case 1:
+					return a.did("loaded %d bytes from %s", len(b), path)
+				default:
+					return a.did("loaded %d bytes from %s into %d rows", len(b), path, n)
 				}
-				return a.did("loaded %d bytes from %s", len(b), path)
 			})
 		}))
 	default:
@@ -123,7 +140,7 @@ func (a *App) gridOf(g *Grid) (busy string, open bool) {
 			}
 			switch {
 			case !mine:
-			case w.applying:
+			case w.frozen(t):
 				return "a change is still being sent", true
 			case tt != nil && tt.committing:
 				return "the table is being read again after the commit", true
@@ -135,10 +152,14 @@ func (a *App) gridOf(g *Grid) (busy string, open bool) {
 	return "", false
 }
 
-// setOrSay sets the cursor cell, or says why it cannot (a read-only grid, a deleted row).
+// setOrSay sets the cursor column of the selected rows, or says why it cannot (a read-only grid, a deleted row).
 func (a *App) setOrSay(g *Grid, v any) tea.Cmd {
-	if !g.SetCell(v) {
+	switch n := g.setSelected(v); n {
+	case 0:
 		return a.say("this cell cannot be edited (read-only result or deleted row)")
+	case 1:
+		return nil
+	default:
+		return a.did("staged %s in %d row(s); commit to apply", g.Cols[g.col].Name, n)
 	}
-	return nil
 }

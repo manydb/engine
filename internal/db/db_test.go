@@ -260,6 +260,8 @@ func TestIsReadOnlyAdversarial(t *testing.T) {
 		{"mongo", `db.c.find({$where: "sleep(1000)"})`, false},
 		{"mongo", `x = db.c.find()`, false},
 		{"mongo", `db.c.find({a:1}).sort({a:1}).limit(5).toArray()`, true},
+		{"mongo", `db.c.find({a: {$in: [NaN, Infinity, -Infinity]}})`, true},
+		{"mongo", `db.c.find({a: undefinedName})`, false},
 		{"mongo", `db.getCollection("c").find({_id: ObjectId("507f1f77bcf86cd799439011")})`, true},
 		{"mongo", `db.c.aggregate([{$match:{a:{$in:[1,2]}}},{$group:{_id:"$a"}}])`, true},
 		{"mongo", `db.getCollectionNames()`, true},
@@ -406,9 +408,26 @@ func TestMongoPlainDocument(t *testing.T) {
 		`{a: x["y"]()}`:                                               false,
 		`{a: eval("1")}`:                                              false,
 		`{a: 1} ; db.c.drop()`:                                        false,
+		`{a: 1}); db.c.drop(`:                                         false,
+		// #719: words of a script inside a text, a pattern or a name
+		`{a: "wait for it", b: 'a while', "function": "eval => $where", for: /while/i, c: "\u00e9\x41"}`: true,
+		"{a: \"a`b\", b: '`'}":                       true,
+		`{"$wh\u0065re": "1"}`:                       false,
+		`{$wh\u0065re: "1"}`:                         false,
+		`{'$\out': "x"}`:                             false,
+		`{a: [{$function: {}}]}`:                     false,
+		`{a: {$accumulator: {}}}`:                    false,
+		`{pipeline: [{$merge: "x"}]}`:                false,
+		`{["$wh" + "ere"]: "1"}`:                     false,
+		`{a: () => 1}`:                               false,
+		`{a: function () { for (;;) {} }}`:           false,
+		`{a() { while (1) {} }}`:                     false,
+		`{a: \u0065val("1")}`:                        false,
+		`{a: ObjectId["constructor"]("return 1")()}`: false,
+		`{a: new Function("return 1")}`:              false,
 	} {
-		if got := MongoPlainDocument(in); got != want {
-			t.Errorf("MongoPlainDocument(%s) = %v, want %v", in, got, want)
+		if _, err := MongoPlainDocument(in); (err == nil) != want {
+			t.Errorf("MongoPlainDocument(%s) = %v, want %v", in, err, want)
 		}
 	}
 	// command documents can no longer smuggle code behind a read-only first key
@@ -439,7 +458,7 @@ func TestClassifierSecondRound(t *testing.T) {
 			t.Errorf("IsReadOnly(%s, %q) = %v, want %v", c.d, c.q, got, c.want)
 		}
 	}
-	if MongoPlainDocument("{a: `x`}") {
+	if _, err := MongoPlainDocument("{a: `x`}"); err == nil {
 		t.Error("plain documents have no template literals")
 	}
 }

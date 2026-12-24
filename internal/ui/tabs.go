@@ -3,7 +3,9 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -16,6 +18,20 @@ func (w *Workspace) tabTitle(t tabber) string {
 		return n
 	}
 	return t.Title()
+}
+
+// tabPlace names tab i by its number in the tab bar, which starts again in the second of two panes.
+func (w *Workspace) tabPlace(i int) string {
+	g, n := w.pane(w.tabs[i]), 0
+	for _, t := range w.tabs[:i+1] {
+		if w.pane(t) == g {
+			n++
+		}
+	}
+	if !w.panes.split {
+		return fmt.Sprintf("tab %d", n)
+	}
+	return fmt.Sprintf("tab %d on the %s", n, [2]string{"left", "right"}[g])
 }
 
 func (w *Workspace) tabAction(name string) tea.Cmd {
@@ -59,12 +75,22 @@ func (w *Workspace) tabAction(name string) tea.Cmd {
 // closeMany closes every tab keep rejects, asking first when some of them have unsaved changes.
 func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 	var drop []tabber
-	dirty := 0
+	dirty, edits, texts := 0, 0, 0 // tabs with anything to lose; with pending edits; with text in a second editor
 	for i, t := range w.tabs {
 		if !keep(i) {
+			if w.sends(t) {
+				return w.a.say("%s", w.sending())
+			}
 			drop = append(drop, t)
 			if t.Dirty() {
 				dirty++
+				q, _ := t.(*queryTab)
+				if q == nil || q.pendingEdits() || q.fileDirty() || q.inTx {
+					edits++
+				}
+				if q != nil && q.otherText() {
+					texts++
+				}
 			}
 		}
 	}
@@ -82,33 +108,78 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 		return w.a.did("closed %s", plural(len(drop), "tab"))
 	}
 	if dirty > 0 {
-		w.a.push(&confirmDlg{title: "Close " + plural(dirty, "tab") + " with unsaved changes?", lines: []string{"Pending edits in them will be lost."}, yes: "Close", danger: true, onYes: do})
+		var lines []string
+		if edits > 0 {
+			lines = append(lines, "Pending edits in them will be lost.")
+		}
+		if texts > 0 {
+			lines = append(lines, "The text of the second editor of "+plural(texts, "tab")+" will be lost.")
+		}
+		w.a.push(&confirmDlg{title: "Close " + plural(dirty, "tab") + " with unsaved changes?", lines: lines, yes: "Close", danger: true, onYes: do})
 		return nil
 	}
 	return do()
 }
 
-// saveTabs stores the editor tabs for the next connect ([editor] auto_save_tabs = none | first | all).
+// sensitive reports whether the tab asks not to be kept: an editor of it begins with "-- sensitive".
+func (t *queryTab) sensitive() bool {
+	return store.Sensitive(t.ed.Text()) || t.other != nil && store.Sensitive(t.other.Text())
+}
+
+// saveTabs stores the editor tabs for the next connect ([editor] auto_save_tabs = none | first | all), beside what another
+// terminal or the browser stored since this workspace opened.
 func (w *Workspace) saveTabs() {
 	mode := w.a.d.Cfg.Editor.AutoSaveTabs
 	if mode != "first" && mode != "all" {
 		return
 	}
 	var out []store.OpenTab
+	first := true
 	for _, t := range w.tabs {
 		q, ok := t.(*queryTab)
-		if !ok || strings.TrimSpace(q.ed.Text()) == "" {
+		if !ok || strings.TrimSpace(q.ed.Text()) == "" || q.sensitive() {
 			continue
 		}
-		out = append(out, store.OpenTab{Kind: "sql", Name: w.names[q.id], Text: q.ed.Text(), SavedAs: q.savedAs})
-		if mode == "first" {
-			break
+		if mode == "all" || first || q.restored {
+			out = append(out, store.OpenTab{Kind: "sql", Name: w.names[q.id], Text: q.ed.Text(), SavedAs: q.savedAs})
 		}
+		first = false
 	}
-	if err := w.a.d.State.SetOpenTabs(w.conn.Name, out); err != nil {
+	if err := w.a.d.State.MergeOpenTabs(w.conn.Name, w.kept, out); err != nil {
 		w.a.toast, w.a.toastErr = "could not remember the open tabs: "+err.Error(), true
 		w.a.toastSeq++ // an older clear timer must not wipe this; it stays until the next toast (no cmd to return from close)
+		return
 	}
+	w.kept = append([]store.OpenTab{}, out...)
+}
+
+// tabsRest is how long the typing has to stop before the editors are stored, and tabsWait how long they go unstored while it does
+// not: what a kill or a power cut takes away.
+const (
+	tabsRest = time.Second
+	tabsWait = 10 * time.Second
+)
+
+// keepTabs stores the editor tabs soon: text was typed, or a tab with text was closed.
+func (w *Workspace) keepTabs() tea.Cmd {
+	if w.closed || w.saved == nil || w.a.d.NoTimers { // without its connection nobody would find them
+		return nil
+	}
+	w.tabsSeq++
+	if w.tabsSince.IsZero() {
+		w.tabsSince = time.Now()
+	}
+	seq := w.tabsSeq
+	return tea.Tick(tabsRest, func(time.Time) tea.Msg {
+		return liveMsg{func() tea.Cmd {
+			if w.closed || w.saved == nil || w.tabsSince.IsZero() || seq != w.tabsSeq && time.Since(w.tabsSince) < tabsWait {
+				return nil
+			}
+			w.tabsSince = time.Time{}
+			w.saveTabs()
+			return nil
+		}}
+	})
 }
 
 // restoreTabs reopens what saveTabs stored.
@@ -117,11 +188,16 @@ func (w *Workspace) restoreTabs() tea.Cmd {
 		return nil
 	}
 	var cmds []tea.Cmd
+	w.kept = []store.OpenTab{}
 	for _, ot := range w.a.d.State.OpenTabs(w.conn.Name) {
 		if ot.Kind != "sql" {
 			continue
 		}
+		w.kept = append(w.kept, ot)
 		cmds = append(cmds, w.newQueryTab(ot.Text))
+		if t, ok := w.tab().(*queryTab); ok {
+			t.restored = true
+		}
 		if ot.SavedAs != "" { // keep auto-saving into the saved query, unless it is gone or shared (read-only)
 			if t, ok := w.tab().(*queryTab); ok {
 				var q store.Query
@@ -129,8 +205,8 @@ func (w *Workspace) restoreTabs() tea.Cmd {
 					if err != nil || q.Shared || t.closed || t.savedAs != "" {
 						return nil
 					}
-					t.savedAs, t.lastAuto = q.Path, ot.Text
-					return t.autoSave() // typed meanwhile
+					t.edits(q.Path, ot.Text, ot.Text) // not q.SQL: another text in the file is a change made meanwhile
+					return t.autoSave()               // typed meanwhile
 				}))
 			}
 		}

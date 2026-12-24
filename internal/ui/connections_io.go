@@ -79,7 +79,7 @@ func (w *welcome) importConns() tea.Cmd {
 		if len(lines) > 0 {
 			w.a.push(&textViewDlg{title: "I" + msg[1:], lines: cleanLines(lines)}) // the names are the file's
 		}
-		return w.a.did("%s", msg)
+		return tea.Batch(w.a.did("%s", msg), w.a.listChanged(old, append(old, added...)))
 	})
 	f.validate = w.a.connsIdle
 	f.verify = func(v map[string]string) (func() error, func()) { // a missing file or a wrong passphrase keeps the form open

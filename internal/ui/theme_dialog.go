@@ -82,7 +82,7 @@ func themePreview(t Theme, w int) []string {
 	gridRow := func(st lipgloss.Style, id, name, email string, nul bool) []seg {
 		e := seg{st, cell(email, 14)}
 		if nul {
-			e = seg{t.Null.Inherit(st), cell("NULL", 14)}
+			e = seg{t.on(st, t.Null), cell("NULL", 14)}
 		}
 		return []seg{{st, cell(id, 4)}, {st, cell(name, 8)}, e}
 	}

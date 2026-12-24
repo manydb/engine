@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/safemode"
 )
 
 // editName opens customers and leaves the unsent edit "XX" on row 1's name.
@@ -80,12 +81,12 @@ func TestPasteKeepsPlaces(t *testing.T) {
 	for _, c := range []struct {
 		text  string
 		cells bool
-		want  [][]string
+		want  [][]any
 	}{
-		{"Doe, Jane\n\nx\n", true, [][]string{{"Doe, Jane"}, {""}, {"x"}}},
-		{"a\tb\n\t\nc\t", false, [][]string{{"a", "b"}, {"", ""}, {"c", ""}}},
-		{"\"two\nlines\"\t\"say \"\"hi\"\"\"\n\"a\" b\t\"open", true, [][]string{{"two\nlines", `say "hi"`}, {`"a" b`, `"open`}}},
-		{"7,\"Doe, Jane\"", false, [][]string{{"7", "Doe, Jane"}}},
+		{"Doe, Jane\n\nx\n", true, [][]any{{"Doe, Jane"}, {""}, {"x"}}},
+		{"a\tb\n\t\nc\t", false, [][]any{{"a", "b"}, {"", ""}, {"c", ""}}},
+		{"\"two\nlines\"\t\"say \"\"hi\"\"\"\n\"a\" b\t\"open", true, [][]any{{"two\nlines", `say "hi"`}, {`"a" b`, `"open`}}},
+		{"7,\"Doe, Jane\"", false, [][]any{{"7", "Doe, Jane"}}},
 	} {
 		if got := ParseClip(c.text, c.cells); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%q: %q, want %q", c.text, got, c.want)
@@ -94,6 +95,89 @@ func TestPasteKeepsPlaces(t *testing.T) {
 	g := grid("x", "", "")
 	if got := g.FormatRect(0, 0, 2, 0, FmtPlain, "t"); got != "x\n\n" {
 		t.Errorf("empty rows at the end are part of the copy: %q", got)
+	}
+}
+
+// #568: a NULL copied from a grid is pasted as NULL, and the word NULL as that word: from the app's own copy, and, as tab separated
+// text, from another terminal or the browser too.
+func TestPasteKeepsNull(t *testing.T) {
+	cells := []any{nil, "NULL", "", db.Null, db.Default, "x"}
+	names := []gridCol{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}, {Name: "f"}}
+	want := []any{nil, "NULL", "", nil, db.Default, "x"}
+	for _, f := range []CopyFormat{FmtPlain, FmtCSV, FmtCSVHeader} {
+		g := &Grid{Editable: true}
+		g.SetData(names, [][]any{cells, {"1", "2", "3", "4", "5", "6"}})
+		g.GoRow(1, true)
+		text := g.CopyRows(f, "t")
+		g.GoRow(1, false)
+		g.PasteRows(ParseClip(text, false))
+		if got := g.Rows[2]; !reflect.DeepEqual(got.Cur, want) || got.Dirty[4] || !got.Dirty[0] {
+			t.Errorf("%s: rows %q, changed %v", f, got.Cur, got.Dirty)
+		}
+		g.GoRow(1, false)
+		g.PasteCells(ParseClip(text, true)[map[bool]int{true: 1}[f == FmtCSVHeader]:])
+		if got := g.Rows[1].Cur; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: cells %q", f, got)
+		}
+	}
+	col := &Grid{Editable: true}
+	col.SetData([]gridCol{{Name: "a"}}, [][]any{{nil}, {"NULL"}, {""}, {"z"}})
+	text := col.CopyColumn()
+	for _, own := range []bool{true, false} {
+		if !own {
+			lastClip = clipCopy{}
+		}
+		if got := ParseClip(text, true); !reflect.DeepEqual(got, [][]any{{nil}, {"NULL"}, {""}, {"z"}}) {
+			t.Errorf("column, own copy %v: %q from %q", own, got, text)
+		}
+	}
+	// what the browser copies for a NULL and the word (web/src/utils/copy.ts, plainText)
+	if got := ParseClip("1\tNULL\t\"NULL\"", false); !reflect.DeepEqual(got, [][]any{{"1", nil, "NULL"}}) {
+		t.Errorf("from the browser: %q", got)
+	}
+	one := &Grid{}
+	one.SetData([]gridCol{{Name: "a"}}, [][]any{{"NULL"}})
+	if got := one.CopyCells(FmtPlain, "t"); got != "NULL" || !reflect.DeepEqual(ParseClip(got, true), [][]any{{"NULL"}}) {
+		t.Errorf("one value is copied as it is: %q", got)
+	}
+}
+
+// #751: tab separated text holds every value in its place for another terminal and the browser too, which do not have the copied cells.
+func TestCopiedTextKeepsPlaces(t *testing.T) {
+	cells := [][]any{{"x", "y", int64(3)}, {"tab\tin", "line\nbreak", int64(5)}, {`"q" x`, `say "hi"`, nil}, {"=1\n2", "\tt", "NULL"}, {"", "a\n", ""}}
+	g := &Grid{Editable: true}
+	g.SetData([]gridCol{{Name: "a"}, {Name: "b"}, {Name: "n"}}, cells)
+	g.GoRow(4, true)
+	text := g.CopyRows(FmtPlain, "t")
+	// the text the browser copies for the same cells (web/tests/copy.test.mjs)
+	if want := "x\ty\t3\n\"tab\tin\"\t\"line\nbreak\"\t5\n\"\"\"q\"\" x\"\tsay \"hi\"\tNULL\n\"'=1\n2\"\t\"'\tt\"\t\"NULL\"\n\t\"a\n\"\t"; text != want {
+		t.Errorf("copied\n%q, want\n%q", text, want)
+	}
+	want := func(c int) (out []any) {
+		for _, r := range cells {
+			out = append(out, r[c])
+		}
+		return out
+	}
+	lastClip = clipCopy{} // another terminal
+	to := &Grid{Editable: true}
+	to.SetData(g.Cols, [][]any{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}})
+	to.PasteCells(ParseClip(text, true))
+	for c := range g.Cols {
+		for r, w := range want(c) {
+			if got := to.Rows[r].Cur[c]; !sameValue(got, w) {
+				t.Errorf("row %d, column %d: %q, want %q", r, c, got, w)
+			}
+		}
+	}
+	if to.Rows[5].Cur[0] != 1 {
+		t.Errorf("the row below was written: %q", to.Rows[5].Cur)
+	}
+	g.GoCol(1, false)
+	text = g.CopyColumn()
+	lastClip = clipCopy{}
+	if got := ParseClip(text, true); !reflect.DeepEqual(got, [][]any{{"y"}, {"line\nbreak"}, {`say "hi"`}, {"'\tt"}, {"a\n"}}) {
+		t.Errorf("the column: %q from %q", got, text)
 	}
 }
 
@@ -166,5 +250,53 @@ func TestTruncateReloadsTheTab(t *testing.T) {
 	h.press("enter")
 	if len(tt.grid.Rows) != 0 {
 		t.Fatalf("%d rows still shown", len(tt.grid.Rows))
+	}
+}
+
+// #1123: what a truncate with Cascade empties besides the table is named before it is sent, once.
+func TestTruncateNamesWhatCascadeEmpties(t *testing.T) {
+	for _, c := range []struct {
+		level   safemode.Level
+		empties []string
+		asks    string
+	}{
+		{safemode.Silent, []string{"orders (12 rows)", "items (1 row)"}, "Also empty 2 tables?"},
+		{safemode.Silent, nil, ""},
+		{safemode.Alert1, []string{"orders (12 rows)"}, "Alert Mode 1: send to the server?"},
+		{safemode.Safe1, []string{"orders (12 rows)"}, "Also empty 1 table?"}, // the password form cuts the statements off
+	} {
+		h := newHarness(t, nil)
+		h.connect()
+		h.openCustomers()
+		h.press("ctrl+h")
+		h.fake.empties, h.a.ws().level = c.empties, c.level
+		h.pump(h.a.ws().sb.adminOp(db.OpTruncate))
+		h.typeText("customers")
+		h.press("enter")
+		if c.asks == "" {
+			if len(h.fake.applied) != 1 {
+				t.Errorf("%s: a truncate of one table was not sent", c.level)
+			}
+			continue
+		}
+		h.want(c.asks)
+		if len(h.fake.applied) != 0 {
+			t.Errorf("%s: sent before it was asked", c.level)
+		}
+		if c.level != safemode.Alert1 {
+			h.want(c.empties[0])
+		}
+		if c.level == safemode.Silent {
+			h.press("enter")
+			if len(h.fake.applied) != 0 {
+				t.Error("Enter sent it")
+			}
+			h.pump(h.a.ws().sb.adminOp(db.OpTruncate))
+			h.typeText("customers")
+			h.press("enter", "y")
+			if len(h.fake.applied) != 1 {
+				t.Error("y did not send it")
+			}
+		}
 	}
 }

@@ -36,10 +36,22 @@ func bareFor(dialect, s string) string {
 	return bare(s)
 }
 
+// lostCode reports code in what Split left out. The comments of Elasticsearch requests (# and // too, as in Kibana's
+// console) are not those of its SQL, which hasCode knows.
+func lostCode(dialect, s string) bool {
+	s = bareFor(dialect, s)
+	if dialect == "elasticsearch" {
+		return esSkip(s, 0) < len(s)
+	}
+	return hasCode(dialect, s)
+}
+
 func FuzzSplit(f *testing.F) {
 	for _, s := range []string{"select 1; select 2", "DELIMITER $$\nbegin a; end$$\nDELIMITER ;\nselect 1;", "select $a$;$a$; -- c\nselect 'x;'", "/* ; */ a;b",
 		"CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT CASE WHEN 1 THEN 2 END; UPDATE a SET x = 1; END; SELECT 1", "BEGIN\n  p; q;\nEND;\n/\nSELECT q'[a;b']' FROM dual;\n/\n",
-		"CREATE PROC p AS BEGIN SELECT 1; END\nGO\nSELECT [a;]]b] /* /* nested */ ; */;\ngo\n", `select '''a;'b''', """c;""" # x;` + "\n" + `from t; select r'\';'`, "select $$ a;b $$ // c;\n; select 'a\\';b'"} {
+		"CREATE PROC p AS BEGIN SELECT 1; END\nGO\nSELECT [a;]]b] /* /* nested */ ; */;\ngo\n", `select '''a;'b''', """c;""" # x;` + "\n" + `from t; select r'\';'`, "select $$ a;b $$ // c;\n; select 'a\\';b'",
+		"l: BEGIN SELECT 1; IF a THEN RETURN; END IF; END l; SELECT 1", "DECLARE x INT; BEGIN FOR i IN 1 TO 3 LOOP SELECT CASE WHEN 1 THEN 2 END; END LOOP; END; CREATE TASK t AS BEGIN SELECT 1; END",
+		"#0", "# a; b\nGET /_search\n{}\n// c\nselect 1; # d"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
@@ -51,12 +63,12 @@ func FuzzSplit(f *testing.F) {
 					t.Fatalf("%s: bad statement %+v in %q", d, s, text)
 				}
 				// Whatever lies between statements must be whitespace, terminators or comments, never code.
-				if gap := text[end:s.Start]; !custom && d != "redis" && hasCode(d, bareFor(d, gap)) {
+				if gap := text[end:s.Start]; !custom && d != "redis" && lostCode(d, gap) {
 					t.Fatalf("%s: lost code %q in %q", d, gap, text)
 				}
 				end = s.End
 			}
-			if tail := text[end:]; !custom && d != "redis" && hasCode(d, bareFor(d, tail)) {
+			if tail := text[end:]; !custom && d != "redis" && lostCode(d, tail) {
 				t.Fatalf("%s: lost code %q in %q", d, tail, text)
 			}
 		}

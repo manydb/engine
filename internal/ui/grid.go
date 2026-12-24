@@ -2,10 +2,12 @@ package ui
 
 import (
 	"bytes"
-	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -27,28 +29,33 @@ const (
 )
 
 type gridCol struct {
-	Name   string
-	Type   string
-	PK     bool
-	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
-	Filled bool // the server gives a new row its value (db.ServerFills)
-	Width  int
-	Sized  bool // the user chose Width, so new rows do not change it
+	Name     string
+	Type     string
+	PK       bool
+	Shared   bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Place    bool // PK is the place of the row, see db.PlaceKey
+	Filled   bool // the server gives a new row its value (db.ServerFills)
+	Computed bool // the server refuses a value for it (db.Column.Generated)
+	Width    int
+	Sized    bool // the user chose Width, so new rows do not change it
 }
 
 // A loaded row costs no copy until it is edited: Cur is the same slice as Orig and Dirty is nil until own gives the row its
 // own. Write only to a row that own returned.
 type gridRow struct {
 	Orig  []any // values as loaded; nil for new rows
+	Src   []any // a new row that is a copy: the values of the loaded row behind it, which say what an edited cell held
 	Cur   []any // values with pending edits applied
 	Dirty map[int]bool
 	State rowState
-	Doc   string // the row's document (db.Result.Docs): a NULL cell whose field it does not hold is a missing field
-	Meta  any    // owner-specific data that travels with the row (structure grid keeps the original column name)
+	Rest  []db.KeyVal // a new row that is a copy: its values in the columns the grid does not show
+	Doc   string      // the row's document (db.Result.Docs): a NULL cell whose field it does not hold is a missing field
+	Meta  any         // owner-specific data that travels with the row (structure grid keeps the original column name)
 }
 
 type gridSnapshot struct {
 	rows     []*gridRow
+	extra    any
 	row, col int
 }
 
@@ -68,13 +75,16 @@ type Grid struct {
 	edit                 *lineEdit
 	editStart            string // text the cell editor opened with
 	undo, redo           []gridSnapshot
+	extra                any // edits of the owner that belong to no single row, for undo: replaced, never changed in place
 	SortCol              string
 	SortDesc             bool
 	Sorts                []db.Sort // server-side sort keys: with more than one the header numbers them (▲1 ▼2)
 	RowOffset            int       // first row number shown in the gutter (paging)
 	NoStripes            bool      // table.alternating_rows = false
-	DecodeSpatial        bool      // table.decode_spatial: geometry bytes show as WKT
+	DecodeSpatial        bool      // table.decode_spatial: a geometry shows as WKT
 	wktCache             map[wktKey]wktEntry
+	land                 []spot // see AllSaved
+	landRow              int
 	unsorted             []*gridRow // loaded order, kept while SortLocal has the rows sorted
 	untouched            bool       // no edit since the rows were loaded or discarded (every edit starts with snapshot): nothing is pending
 }
@@ -166,11 +176,48 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 // ToTop moves the cursor and scroll to the first row (a new query, not a reload).
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
+// maxAutoWidth is how wide a column gets by itself.
+const maxAutoWidth = 40
+
+// headWidth is the room the header of c takes: its name, the ⚷ of a key and the sort mark, or the place for one.
+func headWidth(c gridCol, mark string) int {
+	w := width(oneLine(c.Name)) + max(2, 1+width(mark))
+	if c.PK {
+		w++
+	}
+	return min(w, maxAutoWidth)
+}
+
+// sortMark is the arrow in the header of a sorted column, with its place when several are sorted: ▲1 ▼2.
+func (g *Grid) sortMark(name string) string {
+	arrow := map[bool]string{false: "▲", true: "▼"}
+	if len(g.Sorts) > 1 {
+		for k, s := range g.Sorts {
+			if s.Column == name {
+				return arrow[s.Desc] + strconv.Itoa(k+1)
+			}
+		}
+	}
+	if g.SortCol == name {
+		return arrow[g.SortDesc]
+	}
+	return ""
+}
+
+// fitHeaders widens the columns whose header needs more room since the rows were set: the key or the sort was not known then.
+func (g *Grid) fitHeaders() {
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, headWidth(*c, g.sortMark(c.Name)))
+		}
+	}
+}
+
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(width(c.Name)+2, 40)
+	w := headWidth(c, "")
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
-			w = max(w, min(width(cellText(rows[r][i])), 40))
+			w = max(w, min(width(cellText(rows[r][i])), maxAutoWidth))
 		}
 	}
 	return max(w, 4)
@@ -231,6 +278,11 @@ func (g *Grid) scroll() {
 	if g.row >= g.top+b {
 		g.top = g.row - b + 1
 	}
+	g.scrollCol()
+}
+
+// scrollCol brings the cursor column into view.
+func (g *Grid) scrollCol() {
 	if g.col < g.left {
 		g.left = g.col
 	}
@@ -239,11 +291,44 @@ func (g *Grid) scroll() {
 	}
 }
 
+// grow widens the columns for the pending values of rows, as a page with longer values does; a width the user chose stays.
+func (g *Grid) grow(rows ...*gridRow) {
+	for _, r := range rows {
+		for i := range r.Dirty {
+			g.growTo(i, r.Cur[i])
+		}
+		if r.State == rowNew { // the DEFAULTs are not marked, and are to be read too
+			for i, v := range r.Cur {
+				g.growTo(i, v)
+			}
+		}
+	}
+}
+
+func (g *Grid) growTo(i int, v any) {
+	if c := &g.Cols[i]; !c.Sized && c.Width < maxAutoWidth {
+		c.Width = max(c.Width, min(width(cellText(v)), maxAutoWidth))
+	}
+}
+
+// colW is the width column i is drawn with. The one under the cell editor has room for what is typed.
+func (g *Grid) colW(i int) int {
+	w := g.Cols[i].Width
+	if g.edit == nil || i != g.col {
+		return w
+	}
+	text := g.edit.r
+	if len(text) > maxAutoWidth {
+		text = text[:maxAutoWidth]
+	}
+	return max(w, 16, min(width(string(drawn(text)))+2, maxAutoWidth)) // 2: lineEdit.View keeps a cell free beside the cursor
+}
+
 // colFits reports whether column c is fully visible when scrolled to g.left.
 func (g *Grid) colFits(c int) bool {
 	used := g.gutterW()
 	for i := g.left; i < len(g.Cols); i++ {
-		used += g.Cols[i].Width + 1
+		used += g.colW(i) + 1
 		if i == c {
 			return used <= g.W
 		}
@@ -273,7 +358,7 @@ func (g *Grid) inSelection(r, c int) bool {
 // snapshot keeps the old row and an undo step costs one pointer per row, not a copy of every cell.
 func (g *Grid) snapshot() {
 	g.untouched = false
-	s := gridSnapshot{row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
+	s := gridSnapshot{extra: g.extra, row: g.row, col: g.col, rows: append([]*gridRow(nil), g.Rows...)}
 	g.undo = append(g.undo, s)
 	depth := 50
 	if len(g.Rows) > 20000 { // huge results: keep the undo stack small
@@ -300,7 +385,7 @@ func (g *Grid) own(i int) *gridRow {
 }
 
 func (g *Grid) restore(s gridSnapshot) {
-	g.Rows, g.row, g.col = s.rows, s.row, s.col
+	g.Rows, g.extra, g.row, g.col = s.rows, s.extra, s.row, s.col
 	g.row = clamp(g.row, 0, len(g.Rows)-1)
 	g.selecting, g.edit = false, nil // the old anchor may point past the restored rows
 	g.scroll()
@@ -344,20 +429,65 @@ func sameValue(a, b any) bool {
 	return db.FormatValue(a) == db.FormatValue(b)
 }
 
+// notText: v is a text that is not UTF-8. It is shown and edited as \x and hex digits, as binary data is (db.Unicode).
+func notText(v any) bool {
+	s, ok := v.(string)
+	return ok && !utf8.ValidString(s)
+}
+
+// typedOver is v as it is stored in the place of old: where that is a text that is not UTF-8, \x and hex digits are the bytes of a text. Digits
+// that are none stay for BadCell.
+func typedOver(old, v any) any {
+	if notText(old) {
+		if b, err := db.EditedValue(v, old, "", ""); err == nil {
+			return b
+		}
+	}
+	return v
+}
+
+// fixed says why the cursor cell takes no value although the rows can be edited, nil when it takes one.
+func (g *Grid) fixed() error {
+	if g.col < len(g.Cols) && g.Cols[g.col].Computed {
+		return fmt.Errorf("%s is a generated column: the server computes its value", g.Cols[g.col].Name)
+	}
+	return nil
+}
+
+// beside is the cell that Tab goes to from the cursor (dir 1) or shift+tab (-1), wrapping to the neighbouring row at the ends;
+// generated columns are passed over. ok is false at the end of the rows.
+func (g *Grid) beside(dir int) (r, c int, ok bool) {
+	r, c = g.row, g.col
+	for range g.Cols {
+		switch c += dir; {
+		case c >= len(g.Cols):
+			c, r = 0, r+1
+		case c < 0:
+			c, r = len(g.Cols)-1, r-1
+		}
+		if !g.Cols[c].Computed {
+			break
+		}
+	}
+	return r, c, r >= 0 && r < len(g.Rows)
+}
+
 // SetCell writes v into the cursor cell (pending until commit). Returns false when not editable.
 func (g *Grid) SetCell(v any) bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return false
 	}
 	g.snapshot()
 	r = g.own(g.row)
+	v = typedOver(r.Cur[g.col], v)
 	r.Cur[g.col] = v
 	if r.State == rowNew || !sameValue(v, r.Orig[g.col]) {
 		r.Dirty[g.col] = true
 	} else {
 		delete(r.Dirty, g.col)
 	}
+	g.grow(r)
 	return true
 }
 
@@ -365,7 +495,7 @@ func (g *Grid) SetCell(v any) bool {
 // is selected): one pending change per row, one undo step. fn returns false to leave a row alone.
 // Returns how many rows changed.
 func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
-	if !g.Editable || g.col >= len(g.Cols) {
+	if !g.Editable || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return 0
 	}
 	type hit struct {
@@ -376,7 +506,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 	for _, i := range g.selectedRows() {
 		if r := g.Rows[i]; r.State != rowDeleted {
 			if v, ok := fn(r.Cur[g.col]); ok {
-				hits = append(hits, hit{i, v})
+				hits = append(hits, hit{i, typedOver(r.Cur[g.col], v)})
 			}
 		}
 	}
@@ -392,6 +522,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 		} else {
 			delete(r.Dirty, g.col)
 		}
+		g.grow(r)
 	}
 	return len(hits)
 }
@@ -399,6 +530,21 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 // SetColumn is MapColumn with one value for every selected row that does not already hold it (row detail multi-row edit).
 func (g *Grid) SetColumn(v any) int {
 	return g.MapColumn(func(old any) (any, bool) { return v, !sameValue(v, old) })
+}
+
+// setSelected stages v in the cursor column of every selected row (Set Value) and returns how many took it.
+func (g *Grid) setSelected(v any) int {
+	return g.MapColumn(func(any) (any, bool) { return v, true })
+}
+
+// settable counts the selected rows that take a value: not the ones marked for deletion.
+func (g *Grid) settable() (n int) {
+	for _, r := range g.selectedRowPtrs() {
+		if r.State != rowDeleted {
+			n++
+		}
+	}
+	return n
 }
 
 // MoveField moves the cursor column without touching the row selection (the row detail pane walks fields
@@ -410,12 +556,12 @@ func (g *Grid) MoveField(dc int) {
 
 func (g *Grid) StartEdit() bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(r.Cur) {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(r.Cur) || g.fixed() != nil {
 		return false
 	}
 	text := ""
 	if v := r.Cur[g.col]; !isSpecial(v) {
-		text = db.FormatValue(v)
+		text = db.FormatValue(g.shown(r, g.col))
 	}
 	e := newLine(text)
 	e.Lines = true
@@ -438,7 +584,10 @@ func (g *Grid) FinishEdit(save bool) {
 	g.SetCell(text)
 }
 
-func (g *Grid) AddRow() bool {
+// AddRow adds a new row behind the cursor's.
+func (g *Grid) AddRow() bool { return g.addRowAt(g.row + 1) }
+
+func (g *Grid) addRowAt(at int) bool {
 	if !g.Editable {
 		return false
 	}
@@ -455,11 +604,9 @@ func (g *Grid) AddRow() bool {
 			cur[i] = db.Default
 		}
 	}
-	at := min(g.row+1, len(g.Rows))
-	if len(g.Rows) == 0 {
-		at = 0
-	}
+	at = min(at, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append([]*gridRow{{Cur: cur, Dirty: dirty, State: rowNew}}, g.Rows[at:]...)...)
+	g.grow(g.Rows[at])
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -474,18 +621,40 @@ func (g *Grid) selectedRows() []int {
 	return out
 }
 
+func (g *Grid) selectedRowPtrs() []*gridRow {
+	var out []*gridRow
+	for _, i := range g.selectedRows() {
+		out = append(out, g.Rows[i])
+	}
+	return out
+}
+
 // DuplicateRows adds a copy of the selected rows. What the server fills by itself is left to it; any other key is copied,
 // so a commit fails until the user has changed it.
-func (g *Grid) DuplicateRows() bool {
-	if !g.Editable || len(g.Rows) == 0 {
+func (g *Grid) DuplicateRows() bool { return g.duplicate(g.selectedRows(), nil) }
+
+// wholeRow is what the grid does not show of a loaded row: its values in the hidden columns, and its document with all fields.
+type wholeRow struct {
+	rest []db.KeyVal
+	doc  string
+}
+
+// duplicate adds a copy of the rows idx behind the last one; whole has the hidden part of the loaded ones among them.
+func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
+	if !g.Editable || len(g.Rows) == 0 || len(idx) == 0 {
 		return false
 	}
-	idx := g.selectedRows()
 	g.snapshot()
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig, Rest: src.Rest}
+		if w, ok := whole[i]; ok {
+			d.Rest, d.Doc = w.rest, w.doc
+		}
+		if src.State == rowNew {
+			d.Src = src.Src
+		}
 		var has map[string]json.RawMessage
 		if src.Doc != "" && json.Unmarshal([]byte(src.Doc), &has) != nil {
 			has = nil
@@ -503,9 +672,58 @@ func (g *Grid) DuplicateRows() bool {
 	}
 	at := idx[len(idx)-1] + 1
 	g.Rows = append(g.Rows[:at], append(dup, g.Rows[at:]...)...)
+	g.grow(dup...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
+}
+
+// toCopy finds the rows again that a copy was asked for, after a read of what the grid does not show of them: their places, and
+// of the loaded ones among them the places and the values they were loaded with, in the order of the columns shown.
+func (g *Grid) toCopy(rows []*gridRow) (shown []string, loaded []int, orig [][]any, idx []int, err error) {
+	for _, c := range g.Cols {
+		shown = append(shown, c.Name)
+	}
+	for _, r := range rows {
+		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
+		if i < 0 {
+			return nil, nil, nil, nil, errors.New("not duplicated: the rows were changed in the meantime")
+		}
+		if idx = append(idx, i); r.Orig != nil {
+			loaded, orig = append(loaded, i), append(orig, r.Orig)
+		}
+	}
+	return shown, loaded, orig, idx, nil
+}
+
+// duplicateFrom copies the rows idx; full.Rows[at[k]] is the whole of the row loaded[k]. names are the columns the copies got
+// that the grid does not show.
+func (g *Grid) duplicateFrom(idx, loaded []int, full *db.Result, at []int, filled map[string]bool) (names []string, ok bool) {
+	shown, whole := map[string]bool{}, map[int]wholeRow{}
+	for _, c := range g.Cols {
+		shown[c.Name] = true
+	}
+	for k, at := range at {
+		var w wholeRow
+		var has map[string]json.RawMessage
+		if at < len(full.Docs) {
+			w.doc = full.Docs[at]
+			if json.Unmarshal([]byte(w.doc), &has) != nil {
+				has = nil
+			}
+		}
+		for c, col := range full.Columns {
+			if _, held := has[col.Name]; shown[col.Name] || filled[col.Name] || has != nil && !held {
+				continue // in the grid already, the server's own, or a field the document does not have
+			}
+			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: full.Rows[at][c]})
+			if !slices.Contains(names, col.Name) {
+				names = append(names, col.Name)
+			}
+		}
+		whole[loaded[k]] = w
+	}
+	return names, g.duplicate(idx, whole)
 }
 
 func (g *Grid) DeleteRows() bool {
@@ -586,8 +804,9 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			keyCols = append(keyCols, i)
 		}
 	}
-	var deletes, updates, inserts []db.Change
-	for _, r := range g.Rows {
+	var out []db.Change
+	firsts := g.firsts()
+	for _, r := range g.changed() {
 		key := func() []db.KeyVal {
 			kv := make([]db.KeyVal, len(keyCols))
 			for i, c := range keyCols {
@@ -595,34 +814,295 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			}
 			return kv
 		}
+		was := func() []db.KeyVal {
+			kv := make([]db.KeyVal, len(g.Cols))
+			for i, c := range g.Cols {
+				kv[i] = db.KeyVal{Col: c.Name, Val: r.orig(i)}
+			}
+			return kv
+		}
 		switch {
 		case r.State == rowNew:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
-			inserts = append(inserts, db.Change{Kind: db.Insert, ObjRef: ref, Set: set, Like: r.Doc})
+			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: append(set, r.Rest...), Like: r.Doc})
 		case r.State == rowDeleted:
-			deletes = append(deletes, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
+			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key(), Was: was()})
 		case len(r.Dirty) > 0:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
-			updates = append(updates, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
+			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set, Was: was()})
+		}
+	}
+	return out
+}
+
+// firsts has for each column the first one of its name, or is nil when no name is there twice (SELECT name, * FROM ...).
+func (g *Grid) firsts() []int {
+	at, out := map[string]int{}, make([]int, len(g.Cols))
+	for i, c := range g.Cols {
+		if _, ok := at[c.Name]; !ok {
+			at[c.Name] = i
+		}
+		out[i] = at[c.Name]
+	}
+	if len(at) == len(g.Cols) {
+		return nil
+	}
+	return out
+}
+
+// sent lists the changed columns of r in their order, each name once. Of a new row that is a copy, the value that was typed counts,
+// not the copied one beside it. clash is a column that was given two different values, or -1.
+func (g *Grid) sent(r *gridRow, firsts []int) (cols []int, clash int) {
+	clash = -1
+	var at map[int]int // the first column of a name: its place in cols
+	if firsts != nil {
+		at = map[int]int{}
+	}
+	copied := func(c int) bool { // nobody typed it: a DEFAULT in a new row, or what the row behind a copy has
+		return r.State == rowNew && r.Cur[c] == db.Default || c < len(r.Src) && sameValue(r.Cur[c], r.Src[c])
+	}
+	for c := range g.Cols {
+		if !r.Dirty[c] {
+			continue
+		}
+		if firsts != nil {
+			if i, twice := at[firsts[c]]; twice {
+				switch o := cols[i]; {
+				case sameValue(r.Cur[c], r.Cur[o]) || copied(c):
+				case copied(o):
+					cols[i] = c
+				default:
+					clash = c
+				}
+				continue
+			}
+			at[firsts[c]] = len(cols)
+		}
+		cols = append(cols, c)
+	}
+	return cols, clash
+}
+
+// changed lists the rows with pending edits in the order their changes are sent.
+func (g *Grid) changed() []*gridRow {
+	var deletes, updates, inserts []*gridRow
+	for _, r := range g.Rows {
+		switch {
+		case r.State == rowNew:
+			inserts = append(inserts, r)
+		case r.State == rowDeleted:
+			deletes = append(deletes, r)
+		case len(r.Dirty) > 0:
+			updates = append(updates, r)
 		}
 	}
 	// deletes first, inserts last: a key freed by a delete or update can be reused by an insert
 	return append(append(deletes, updates...), inserts...)
 }
 
+// Saved takes the marks off the changes that a commit stored before it failed; saved is in the order of Changes. A new row
+// goes with its mark: its key may be the server's, which only a reload knows.
+func (g *Grid) Saved(saved []bool) {
+	rows := g.changed()
+	if len(rows) != len(saved) {
+		return
+	}
+	gone := map[*gridRow]bool{}
+	for i, r := range rows {
+		if !saved[i] {
+			continue
+		}
+		if gone[r] = r.State != rowClean; !gone[r] {
+			r.Orig, r.Dirty = r.Cur, nil
+		}
+	}
+	g.Rows = slices.DeleteFunc(g.Rows, func(r *gridRow) bool { return gone[r] })
+	g.undo, g.redo, g.edit, g.selecting = nil, nil, nil, false // an undo would bring the marks back
+	g.row = clamp(g.row, 0, len(g.Rows)-1)
+	g.scroll()
+}
+
+// pendingRow is a row with pending edits, apart from the rows it was made on.
+type pendingRow struct {
+	state rowState
+	key   string
+	set   map[string]any // by column name: a reload can bring other columns
+	was   map[string]any // the loaded values under them, of a deleted row all
+	src   map[string]any // the same of gridRow.Src
+	rest  []db.KeyVal    // gridRow.Rest
+	doc   string
+	under string // of a new row: the key of the loaded row it stands under
+	cur   bool   // the cursor is on it
+}
+
+// rowKey is what tells a loaded row from the others, as Changes does. Behind a place there can be another row after a reload, so the
+// values count too.
+func (g *Grid) rowKey(r *gridRow) string {
+	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK && !c.Shared && !c.Place })
+	var parts []string
+	for i, c := range g.Cols {
+		if !pk || c.PK && !c.Shared {
+			parts = append(parts, fmt.Sprintf("%q=%t%q", c.Name, db.IsNull(r.Orig[i]), db.FormatValue(r.Orig[i])))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func (g *Grid) pendingRows() []pendingRow {
+	var out []pendingRow
+	under := map[*gridRow]*gridRow{}
+	var last *gridRow
+	for _, r := range g.Rows {
+		if r.State != rowNew {
+			last = r
+		} else if last != nil {
+			under[r] = last
+		}
+	}
+	for _, r := range g.changed() {
+		p := pendingRow{state: r.State, set: map[string]any{}, rest: r.Rest, doc: r.Doc, cur: r == g.cur()}
+		if r.State != rowNew {
+			p.key, p.was = g.rowKey(r), map[string]any{}
+			for c := range g.Cols {
+				if r.State == rowDeleted || r.Dirty[c] {
+					p.was[g.Cols[c].Name] = r.Orig[c]
+				}
+			}
+		} else if u := under[r]; u != nil {
+			p.under = g.rowKey(u)
+		}
+		for c := range r.Dirty {
+			p.set[g.Cols[c].Name] = r.Cur[c]
+		}
+		for c, v := range r.Src {
+			if p.src == nil {
+				p.src = map[string]any{}
+			}
+			p.src[g.Cols[c].Name] = v
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// editsSince is what now has that was does not have.
+func editsSince(now, was []pendingRow) (out []pendingRow) {
+	was = slices.Clone(was)
+	for _, p := range now {
+		i := slices.IndexFunc(was, func(o pendingRow) bool {
+			o.under, o.cur = p.under, p.cur // no edits
+			return o.state == p.state && (p.state == rowNew && reflect.DeepEqual(o, p) || p.state != rowNew && o.key == p.key)
+		})
+		if i < 0 {
+			out = append(out, p)
+			continue
+		}
+		o := was[i]
+		was = slices.Delete(was, i, i+1)
+		if p.state != rowClean {
+			continue
+		}
+		set := map[string]any{}
+		for c, v := range p.set {
+			if old, ok := o.set[c]; !ok || !reflect.DeepEqual(old, v) {
+				set[c] = v
+			}
+		}
+		if p.set = set; len(set) > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// putBack marks the rows of a reloaded grid again. A new row stands under the row it stood under, or last when that one is gone. It
+// returns how many changes have no row in it any more, and the columns of values that have no column.
+func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
+	if len(ps) == 0 {
+		return 0, nil
+	}
+	at := map[string]int{}
+	for i, r := range g.Rows {
+		if k := g.rowKey(r); r.State == rowClean {
+			at[k] = i
+		}
+	}
+	col := map[string]int{}
+	for i, c := range g.Cols {
+		col[c.Name] = i
+	}
+	g.untouched = false
+	added := map[int][]*gridRow{} // the new rows, by the place of the row above them
+	var cur *gridRow
+	for _, p := range ps {
+		i, found := at[p.key]
+		if !found && p.state != rowNew {
+			lost++
+			continue
+		}
+		var r *gridRow
+		if p.state == rowNew {
+			r = &gridRow{Cur: make([]any, len(g.Cols)), Dirty: map[int]bool{}, State: rowNew, Doc: p.doc}
+			for c := range r.Cur {
+				r.Cur[c] = db.Default
+				if p.src != nil {
+					r.Src = append(r.Src, p.src[g.Cols[c].Name])
+				}
+			}
+			above, ok := at[p.under]
+			if !ok {
+				above = len(g.Rows) - 1
+			}
+			added[above] = append(added[above], r)
+		} else {
+			r = g.own(i)
+			r.State = p.state
+		}
+		if p.cur {
+			cur = r
+		}
+		for _, kv := range p.rest {
+			if c, ok := col[kv.Col]; ok { // the column is shown now
+				r.Cur[c], r.Dirty[c] = kv.Val, true
+			} else {
+				r.Rest = append(r.Rest, kv)
+			}
+		}
+		for n, v := range p.set {
+			if c, ok := col[n]; ok {
+				r.Cur[c], r.Dirty[c] = v, true
+			} else if !slices.Contains(gone, n) {
+				gone = append(gone, n)
+			}
+		}
+		g.grow(r)
+	}
+	if len(added) > 0 {
+		rows := added[-1]
+		for i, r := range g.Rows {
+			rows = append(append(rows, r), added[i]...)
+		}
+		g.Rows = rows
+	}
+	if cur != nil {
+		g.row = slices.Index(g.Rows, cur)
+		g.scroll()
+	}
+	slices.Sort(gone)
+	return lost, gone
+}
+
 // edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
 func (g *Grid) edited(r *gridRow, c int) any {
-	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type)
+	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect)
 	if err != nil {
 		return r.Cur[c]
 	}
@@ -631,9 +1111,15 @@ func (g *Grid) edited(r *gridRow, c int) any {
 
 // BadCell is why a changed cell cannot be sent as it is typed.
 func (g *Grid) BadCell() error {
+	firsts := g.firsts()
 	for i, r := range g.Rows {
+		if firsts != nil && len(r.Dirty) > 1 && r.State != rowDeleted {
+			if _, c := g.sent(r, firsts); c >= 0 {
+				return fmt.Errorf("row %d: column %s is in the result twice and was given two different values; make them the same", g.RowOffset+i+1, g.Cols[c].Name)
+			}
+		}
 		for c := range r.Dirty {
-			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
+			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect); err != nil && r.State != rowDeleted {
 				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
 			}
 		}
@@ -641,9 +1127,87 @@ func (g *Grid) BadCell() error {
 	return nil
 }
 
+// spot is what a row is found by once its changes are stored and the rows are read again: the text of its key columns, or of all
+// where no column is a key.
+type spot map[string]string
+
+func spotText(v any) string {
+	if db.IsNull(v) {
+		return "\x00" // no text of a value
+	}
+	return db.FormatValue(v)
+}
+
+// AllSaved drops the pending edits, which the server has now. The cursor goes where its row is when the rows are read again (landing).
+func (g *Grid) AllSaved() {
+	spots := g.cursorSpots()
+	g.DiscardPending()
+	g.land, g.landRow = spots, g.row
+}
+
+// landing is where the cursor goes in the rows read after a commit, nil when it was moved since.
+func (g *Grid) landing() (to []spot) {
+	if g.row == g.landRow {
+		to = g.land
+	}
+	g.land = nil
+	return to
+}
+
+// cursorSpots tells the row of the cursor, and when it cannot be told alone (the server makes its key) the loaded row it stands under.
+func (g *Grid) cursorSpots() (out []spot) {
+	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK })
+	add := func(r *gridRow) {
+		s := spot{}
+		for i, c := range g.Cols {
+			if pk && !c.PK {
+				continue
+			}
+			if isSpecial(r.Cur[i]) && !db.IsNull(r.Cur[i]) {
+				return
+			}
+			s[c.Name] = spotText(r.Cur[i])
+		}
+		out = append(out, s)
+	}
+	for i := g.row; i >= 0 && i < len(g.Rows); i-- {
+		if r := g.Rows[i]; i == g.row || r.State != rowNew {
+			if add(r); r.State != rowNew {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// goToSpot puts the cursor on the first of the spots that is among the rows, and leaves it where it is when none is.
+func (g *Grid) goToSpot(spots []spot) {
+	for _, s := range spots {
+		cols, found := []int{}, map[string]bool{}
+		for i, c := range g.Cols {
+			if _, ok := s[c.Name]; ok {
+				cols, found[c.Name] = append(cols, i), true
+			}
+		}
+		if len(cols) == 0 || len(found) != len(s) {
+			continue
+		}
+		if i := slices.IndexFunc(g.Rows, func(r *gridRow) bool {
+			return !slices.ContainsFunc(cols, func(c int) bool { return spotText(r.Cur[c]) != s[g.Cols[c].Name] })
+		}); i >= 0 {
+			g.row = i
+			g.scroll()
+			return
+		}
+	}
+}
+
 func (r *gridRow) orig(c int) any {
 	if c < len(r.Orig) {
 		return r.Orig[c]
+	}
+	if c < len(r.Src) {
+		return r.Src[c]
 	}
 	return nil // a new row
 }
@@ -684,7 +1248,7 @@ const (
 var CopyFormats = []CopyFormat{FmtPlain, FmtJSON, FmtHTML, FmtMarkdown, FmtCSV, FmtCSVHeader, FmtInsert}
 
 func jsonValue(v any) any {
-	switch x := v.(type) {
+	switch x := db.Unicode(v).(type) {
 	case nil:
 		return nil
 	case []byte:
@@ -715,23 +1279,42 @@ func csvLine(cells []string) string {
 	for i, c := range cells {
 		out[i] = export.Neutralize(c)
 	}
-	return csvJoin(out)
+	return csvJoin(out, func(int) bool { return false })
 }
 
-// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV.
-func csvJoin(cells []string) string {
+// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV. Two cells
+// more are quoted, for a paste: one with a tab, or the text would read as tab separated, and a text that is the word for NULL (null_as).
+func csvJoin(cells []string, null func(i int) bool) string {
 	d, lb := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.LineBreak, "\n")
 	out := make([]string, len(cells))
 	for i, c := range cells {
-		out[i] = export.CSVField(copyCSV, c)
+		if out[i] = export.CSVField(copyCSV, c); out[i] == c && (strings.Contains(c, "\t") || c != "" && c == copyCSV.NullAs && !null(i)) {
+			q := orDefault(copyCSV.Quote, `"`)
+			out[i] = q + c + q
+		}
+	}
+	if len(out) == 1 && out[0] == "" { // an empty line is no row when it is read again
+		q := orDefault(copyCSV.Quote, `"`)
+		out[0] = q + q
 	}
 	return strings.Join(out, d) + lb
 }
 
-// clipCell is the clipboard text of v with spreadsheet formulas defused. It decides on the value: numbers
+// csvCell is v of a column of type typ as the CSV export writes it: NULL is [csv] null_as, a number has [csv] decimal.
+func csvCell(v any, typ string) string {
+	if v == nil || db.IsNull(v) {
+		return copyCSV.NullAs
+	}
+	return export.CSVDecimal(copyCSV, typ, v, clipCell(v))
+}
+
+// clipCell is the clipboard text of v (see clipRaw), which holds Unicode only.
+func clipCell(v any) string { return clipRaw(db.Unicode(v)) }
+
+// clipRaw is the text of v with spreadsheet formulas defused. It decides on the value: numbers
 // (and text that parses as one) stay as they are, so -42 is not copied as '-42. The in-app paste
 // (clipValue) strips the one added quote again.
-func clipCell(v any) string {
+func clipRaw(v any) string {
 	s := plain(v)
 	switch v.(type) {
 	case nil, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
@@ -744,6 +1327,37 @@ func clipCell(v any) string {
 		return "'" + s // the apostrophes are data: clipValue strips only the one added here
 	}
 	return export.Neutralize(s)
+}
+
+// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and ParseClip reads it. A bare
+// NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
+// starts with a quote go in quotes. One value alone is copied as it is.
+func clipWord(v any, alone bool) string {
+	s := clipCell(v)
+	if !alone && (s == "NULL" && !db.IsNull(v) || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n")) {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+	return s
+}
+
+// clipHeld is v as the app's own paste gets it: a NULL, DEFAULT or expression as itself, anything else as its text on the clipboard.
+func clipHeld(v any) any {
+	switch {
+	case db.IsNull(v):
+		return nil
+	case isSpecial(v) && v != db.Empty:
+		return v
+	}
+	return clipRaw(v)
+}
+
+// clipFields is a record of texts as a paste takes it.
+func clipFields(rec []string) []any {
+	out := make([]any, len(rec))
+	for i, s := range rec {
+		out[i] = s
+	}
+	return out
 }
 
 // quotedFormula: s is apostrophes then a formula character (apostrophe-equals-x, two apostrophes-plus-x): the shape clipCell quotes once more.
@@ -760,20 +1374,20 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 	}
 	cell := func(r, c int) any { return g.Rows[r].Cur[c] }
 	var b strings.Builder
-	var recs [][]string // what a paste of this text gives back
+	var recs [][]any // what a paste of this text gives back
 	switch f {
 	case FmtCSV, FmtCSVHeader:
 		if f == FmtCSVHeader {
 			b.WriteString(csvLine(names))
-			recs = append(recs, names)
+			recs = append(recs, clipFields(names))
 		}
 		for r := r0; r <= r1; r++ {
-			rec := make([]string, 0, len(names))
+			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec = append(rec, clipCell(cell(r, c)))
+				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
-			b.WriteString(csvJoin(rec))
-			recs = append(recs, rec)
+			b.WriteString(csvJoin(rec, func(i int) bool { return held[i] == nil }))
+			recs = append(recs, held)
 		}
 	case FmtJSON: // written object by object so the keys keep the column order (a map is sorted: T-P3-19)
 		enc := func(v any, ind string) string {
@@ -810,7 +1424,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 			for c := c0; c <= c1; c++ {
 				v := ""
 				if x := cell(r, c); x != nil { // NULL is an empty cell, as on the web
-					v = html.EscapeString(plain(x))
+					v = html.EscapeString(plain(db.Unicode(x)))
 				}
 				b.WriteString("<td>" + v + "</td>")
 			}
@@ -827,7 +1441,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			b.WriteString("|")
 			for c := c0; c <= c1; c++ {
-				b.WriteString(" " + esc(plain(cell(r, c))) + " |")
+				b.WriteString(" " + esc(plain(db.Unicode(cell(r, c)))) + " |")
 			}
 			b.WriteString("\n")
 		}
@@ -836,31 +1450,46 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		if !ok {
 			d = db.PG
 		}
-		qn := make([]string, len(names))
-		for i, n := range names {
-			qn[i] = d.Quote(n)
+		var list []int // without the columns that an INSERT cannot set, unless there are no others
+		for c := c0; c <= c1; c++ {
+			if !g.Cols[c].Computed {
+				list = append(list, c)
+			}
+		}
+		if len(list) == 0 {
+			for c := c0; c <= c1; c++ {
+				list = append(list, c)
+			}
+		}
+		qn := make([]string, len(list))
+		for i, c := range list {
+			qn[i] = d.Quote(g.Cols[c].Name)
 		}
 		for r := r0; r <= r1; r++ {
-			vals := make([]string, 0, len(names))
-			for c := c0; c <= c1; c++ {
-				vals = append(vals, d.Literal(cell(r, c)))
+			vals := make([]string, 0, len(list))
+			for _, c := range list {
+				vals = append(vals, d.UnicodeLiteral(cell(r, c)))
 			}
 			fmt.Fprintf(&b, "INSERT INTO %s (%s) VALUES (%s);\n", d.Quote(table), strings.Join(qn, ", "), strings.Join(vals, ", "))
 		}
 	default: // plain: tab separated
 		for r := r0; r <= r1; r++ {
-			rec := make([]string, 0, len(names))
+			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec = append(rec, clipCell(cell(r, c)))
+				rec, held = append(rec, clipWord(cell(r, c), r0 == r1 && c0 == c1)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(strings.Join(rec, "\t") + "\n")
-			recs = append(recs, rec)
+			recs = append(recs, held)
 		}
 	}
 	if recs == nil {
 		return strings.TrimRight(b.String(), "\r\n")
 	}
-	return lastClip.keep(strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r"), recs) // only the last row's own line break goes: empty rows count
+	text := strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r") // only the last row's own line break goes: empty rows count
+	if (r0 != r1 || c0 != c1) && strings.Contains(text, "\r\n") && !bareBreak(text) {
+		text += "\n" // says that the \r\n in the one row is data, see clipBreaks
+	}
+	return lastClip.keep(text, recs)
 }
 
 // empty: there is no cell to copy. PostgreSQL allows a table without columns, and it can have rows.
@@ -888,10 +1517,10 @@ func (g *Grid) CopyColumn() string {
 		return ""
 	}
 	var vals []string
-	var recs [][]string
+	var recs [][]any
 	for _, r := range g.Rows {
-		v := clipCell(r.Cur[g.col])
-		vals, recs = append(vals, v), append(recs, []string{v})
+		v := r.Cur[g.col]
+		vals, recs = append(vals, clipWord(v, len(g.Rows) == 1)), append(recs, []any{clipHeld(v)})
 	}
 	return lastClip.keep(strings.Join(vals, "\n"), recs)
 }
@@ -916,38 +1545,42 @@ func isNumber(v any) bool {
 	return false
 }
 
+// shownWidth is the width column c is drawn with when used cells of the line are taken: at the right edge what is left there, so that
+// a value that does not fit ends in … like in any other narrow column, and a number never looks like another one.
+func (g *Grid) shownWidth(c, used int) int { return min(g.colW(c), g.W-used-1) }
+
 func (g *Grid) View(th Theme, focused bool) string {
 	if g.W < 8 || g.H < 2 {
 		return ""
+	}
+	if g.edit != nil { // its column is wider than before, and grows with the text
+		g.scrollCol()
 	}
 	gw := g.gutterW()
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
 	var hdr strings.Builder
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
+	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
-	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
-		c := g.Cols[i]
-		used += c.Width + 1
-		name, st := c.Name, th.HeaderCell
-		mark := ""
-		if g.SortCol == c.Name {
-			mark = arrow[g.SortDesc]
+		c, w := g.Cols[i], g.shownWidth(i, used)
+		used += g.colW(i) + 1
+		name, st := oneLine(c.Name), th.HeaderCell
+		room := w
+		if c.PK {
+			room--
 		}
-		if len(g.Sorts) > 1 { // several sort keys: every one is marked with its order
-			for k, s := range g.Sorts {
-				if s.Column == c.Name {
-					mark = arrow[s.Desc] + strconv.Itoa(k+1)
-				}
+		if mark := g.sortMark(c.Name); mark != "" { // the sorted column is the one the eye looks for
+			st = keyed
+			if left := room - 1 - width(mark); left < 1 {
+				name = mark
+			} else { // a name that does not fit is cut, never the arrow
+				name = strings.TrimRight(fit(name, min(left, max(1, width(name)))), " ") + " " + mark
 			}
 		}
-		if mark != "" { // the sorted column is the one the eye looks for
-			st = st.Foreground(lipgloss.Color(th.pal["accent"]))
-			name += " " + mark
-		}
-		cell := st.Render(fit(name, c.Width))
-		if c.PK {
-			cell = th.HeaderCell.Foreground(lipgloss.Color(th.pal["accent"])).Render("⚷") + st.Render(fit(name, c.Width-1)) // the key mark in accent, as the web draws it
+		cell := st.Render(fit(name, room))
+		if c.PK && w > 0 {
+			cell = keyed.Render("⚷") + cell // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
@@ -975,19 +1608,21 @@ func (g *Grid) View(th Theme, focused bool) string {
 		case ri%2 == 1 && !g.NoStripes:
 			base = th.AltRow
 		}
+		// worked out once per row, not once per cell
+		null, num, boolean := th.on(base, th.Null), th.on(base, lipgloss.NewStyle().Foreground(th.Number.GetForeground())), th.on(base, lipgloss.NewStyle().Foreground(th.Keyword.GetForeground()))
 		var sb strings.Builder
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
-			c := g.Cols[ci]
-			used += c.Width + 1
+			w := g.shownWidth(ci, used)
+			used += g.colW(ci) + 1
 			v := r.Cur[ci]
 			if g.edit != nil && ri == g.row && ci == g.col {
-				sb.WriteString(sep + g.edit.View(c.Width, th, true))
+				sb.WriteString(sep + g.edit.View(w, th, true))
 				continue
 			}
-			cell := fit(g.cellString(r, ci, c.Width), c.Width)
+			cell := fit(g.cellString(r, ci, w), w)
 			if isNumber(v) {
-				cell = padLeft(strings.TrimRight(cell, " "), c.Width)
+				cell = padLeft(strings.TrimRight(cell, " "), w)
 			}
 			st := base
 			switch {
@@ -998,11 +1633,11 @@ func (g *Grid) View(th Theme, focused bool) string {
 			case r.Dirty[ci] && r.State == rowClean:
 				st = th.Modified
 			case specialCell(v):
-				st = base.Inherit(th.Null)
+				st = null
 			case isNumber(v): // typed values get the editor's colors so a row reads at a glance
-				st = base.Foreground(th.Number.GetForeground())
+				st = num
 			case isBool(v):
-				st = base.Foreground(th.Keyword.GetForeground())
+				st = boolean
 			}
 			sb.WriteString(sep + st.Render(cell))
 		}
@@ -1019,12 +1654,12 @@ func (g *Grid) View(th Theme, focused bool) string {
 // line breaks, tabs, commas or empty values they hold.
 type clipCopy struct {
 	text string
-	recs [][]string
+	recs [][]any // nil = NULL, see clipHeld
 }
 
 var lastClip clipCopy // used on the UI loop only
 
-func (c *clipCopy) keep(text string, recs [][]string) string {
+func (c *clipCopy) keep(text string, recs [][]any) string {
 	c.text, c.recs = clipText(text), recs
 	return text
 }
@@ -1034,81 +1669,137 @@ func clipText(s string) string {
 	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 }
 
-// ParseClip splits clipboard text into rows of fields. Text copied from a grid here gives its cells back. Other text is
-// tab separated (spreadsheets, the web's Copy rows), every line a row, an empty one too. Without a tab it is one value per line
-// for cells (a comma in a name must not split it, as on the web) and CSV for rows.
-func ParseClip(text string, cells bool) [][]string {
-	text = clipText(text)
-	if text == lastClip.text && lastClip.recs != nil {
+// ParseClip splits clipboard text into rows of fields: parseClip in web/src/utils/copy.ts does the same, and testdata/clip.json holds
+// the cases that both are tested with. Text copied from a grid here gives its cells back. Other text is
+// tab separated (spreadsheets, Copy rows of both programs), every line a row, an empty one too. For rows, text without a tab
+// between two fields is CSV with the [csv] delimiter and quote when every line has the same number of fields, two at least.
+// Otherwise it is one value per line: a comma in a name must not split it. A field is a string, or nil for NULL.
+func ParseClip(text string, cells bool) [][]any {
+	if clipText(text) == lastClip.text && lastClip.recs != nil {
 		return lastClip.recs
 	}
-	if text == "" {
+	if text = clipBreaks(text); text == "" {
 		return nil
 	}
-	if cells || strings.Contains(text, "\t") {
-		return parseTabs(text)
+	if d, q := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.Quote, `"`); !cells && !tabbed(text, d, q) {
+		recs := slices.DeleteFunc(clipSplit(text, d, q, copyCSV.NullAs), blankLine)
+		if len(recs) > 0 && len(recs[0]) > 1 && !slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) != len(recs[0]) }) {
+			return recs
+		}
 	}
-	r := csv.NewReader(strings.NewReader(text))
-	r.FieldsPerRecord, r.LazyQuotes = -1, true
-	if d := []rune(copyCSV.Delimiter); len(d) == 1 && d[0] != '"' && d[0] != '\n' && d[0] != '\r' {
-		r.Comma = d[0] // copy rows wrote [csv] delimiter: read it back with the same one
-	}
-	recs, err := r.ReadAll()
-	if err != nil {
-		return [][]string{{text}}
+	recs := clipSplit(text, "\t", `"`, "NULL")
+	if slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) > 1 }) {
+		for blankLine(recs[len(recs)-1]) { // of one column they are empty values, after several columns they are no rows
+			recs = recs[:len(recs)-1]
+		}
 	}
 	return recs
 }
 
-// parseTabs reads tab separated text. A field that is quoted as a whole, as spreadsheets write one with a tab or line break in it, is unquoted.
-func parseTabs(text string) [][]string {
-	recs, rec := [][]string{}, []string{}
+func blankLine(rec []any) bool { return len(rec) == 1 && rec[0] == "" }
+
+// bareBreak: s has a \n without a \r before it.
+func bareBreak(s string) bool { return strings.Count(s, "\n") > strings.Count(s, "\r\n") }
+
+// clipBreaks is clipboard text without the line break at its end. When every line break is \r\n, the clipboard may have made
+// them so (Windows): they are \n again. With a bare \n among them nobody touched them, and a \r\n inside a value is data.
+func clipBreaks(s string) string {
+	if !bareBreak(s) {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	if t, ok := strings.CutSuffix(s, "\r\n"); ok {
+		return t
+	}
+	return strings.TrimSuffix(s, "\n")
+}
+
+// tabbed: there is a tab in text that is not inside a quoted field, of CSV with this delimiter and quote.
+func tabbed(text, delim, quote string) bool {
+	for start := true; text != ""; {
+		if start {
+			if _, n := quotedField(text, delim, quote); n > 0 {
+				text, start = text[n:], false
+				continue
+			}
+		}
+		n := 1
+		switch {
+		case text[0] == '\t':
+			return true
+		case strings.HasPrefix(text, delim):
+			n, start = len(delim), true
+		default:
+			start = text[0] == '\n'
+		}
+		text = text[n:]
+	}
+	return false
+}
+
+// clipSplit reads fields that stand between separators and rows that stand between line breaks. A field that is quoted as a whole, as
+// spreadsheets write one with a tab or line break in it, is unquoted; a quote inside a field is text. null without quotes
+// is NULL, if there is such a word: both programs copy it like that, and a text that is the same word with quotes.
+func clipSplit(text, sep, quote, null string) [][]any {
+	recs, rec := [][]any{}, []any{}
 	for {
-		var f string
-		if q, n := quotedField(text); n > 0 {
+		var f any
+		if q, n := quotedField(text, sep, quote); n > 0 {
 			f, text = q, text[n:]
 		} else {
-			n := strings.IndexAny(text, "\t\n")
-			if n < 0 {
-				n = len(text)
+			n := 0
+			for n < len(text) && text[n] != '\n' && !strings.HasPrefix(text[n:], sep) {
+				n++
 			}
-			f, text = text[:n], text[n:]
+			if n > 0 && n < len(text) && text[n] == '\n' && text[n-1] == '\r' {
+				n--
+			}
+			if f = text[:n]; null != "" && f == null {
+				f = nil
+			}
+			text = text[n:]
 		}
 		rec = append(rec, f)
 		if text == "" {
 			return append(recs, rec)
 		}
-		if text[0] == '\n' {
-			recs, rec = append(recs, rec), []string{}
+		if rest, ok := strings.CutPrefix(text, sep); ok {
+			text = rest
+			continue
 		}
-		text = text[1:]
+		recs, rec, text = append(recs, rec), []any{}, strings.TrimPrefix(strings.TrimPrefix(text, "\r"), "\n")
 	}
 }
 
 // quotedField is the "…" field s starts with and its length, 0 when the quotes do not enclose the whole field.
-func quotedField(s string) (string, int) {
-	if !strings.HasPrefix(s, `"`) {
+func quotedField(s, sep, quote string) (string, int) {
+	if !strings.HasPrefix(s, quote) {
 		return "", 0
 	}
-	for i := 1; i < len(s); i++ {
-		if s[i] != '"' {
+	for i, q := len(quote), len(quote); ; {
+		n := strings.Index(s[i:], quote)
+		if n < 0 {
+			return "", 0
+		}
+		i += n + q
+		rest := s[i:]
+		if strings.HasPrefix(rest, quote) {
+			i += q
 			continue
 		}
-		if i+1 < len(s) && s[i+1] == '"' {
-			i++
-			continue
-		}
-		if i+1 == len(s) || s[i+1] == '\t' || s[i+1] == '\n' {
-			return strings.ReplaceAll(s[1:i], `""`, `"`), i + 1
+		if rest == "" || strings.HasPrefix(rest, sep) || rest[0] == '\n' || strings.HasPrefix(rest, "\r\n") {
+			return strings.ReplaceAll(s[q:i-q], quote+quote, quote), i
 		}
 		return "", 0
 	}
-	return "", 0
 }
 
-// clipValue keeps pasted text as text: a cell whose value is the word NULL stays that word
-// (use Set Value > NULL for a real NULL), so a copy/paste round trip cannot change the data.
-func clipValue(s string) any {
+// clipValue is the value a pasted field stands for. Text stays text: ParseClip has made the NULLs nil already, so a cell
+// whose value is the word NULL stays that word and a copy/paste round trip cannot change the data.
+func clipValue(f any) any {
+	s, ok := f.(string)
+	if !ok {
+		return f
+	}
 	if quotedFormula(s) {
 		return s[1:] // undo the quote clipCell (or export.Neutralize) put in front of a formula
 	}
@@ -1116,8 +1807,8 @@ func clipValue(s string) any {
 }
 
 // PasteRows inserts the parsed rows as new rows after the cursor. Values go to columns in order;
-// columns the clipboard does not cover stay DEFAULT and are left out of the INSERT.
-func (g *Grid) PasteRows(data [][]string) bool {
+// columns the clipboard does not cover, or has as DEFAULT, stay DEFAULT and are left out of the INSERT.
+func (g *Grid) PasteRows(data [][]any) bool {
 	if !g.Editable || len(data) == 0 {
 		return false
 	}
@@ -1131,7 +1822,7 @@ func (g *Grid) PasteRows(data [][]string) bool {
 		dirty := map[int]bool{}
 		for c := range cur {
 			cur[c] = db.Default
-			if c < len(rec) {
+			if c < len(rec) && rec[c] != db.Default && !g.Cols[c].Computed {
 				cur[c], dirty[c] = clipValue(rec[c]), true
 			}
 		}
@@ -1139,26 +1830,38 @@ func (g *Grid) PasteRows(data [][]string) bool {
 	}
 	at := min(g.row+1, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append(add, g.Rows[at:]...)...)
+	g.grow(add...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
 }
 
-// PasteCells writes the parsed block into existing cells starting at the cursor (clipped at the grid edge).
-func (g *Grid) PasteCells(data [][]string) bool {
+// PasteCells writes the parsed block into existing cells from the top left of the selection on, or from the cursor (clipped at the grid edge).
+func (g *Grid) PasteCells(data [][]any) bool {
 	if !g.Editable || len(data) == 0 || len(g.Rows) == 0 {
+		return false
+	}
+	r0, c0, _, _ := g.selection()
+	wide := 0
+	for _, rec := range data {
+		wide = max(wide, len(rec))
+	}
+	if !slices.ContainsFunc(g.Cols[min(c0, len(g.Cols)):min(c0+wide, len(g.Cols))], func(c gridCol) bool { return !c.Computed }) {
 		return false
 	}
 	g.snapshot()
 	for i, rec := range data {
-		r := g.row + i
+		r := r0 + i
 		if r >= len(g.Rows) || g.Rows[r].State == rowDeleted {
 			continue
 		}
 		for j, f := range rec {
-			c := g.col + j
+			c := c0 + j
 			if c >= len(g.Cols) {
 				break
+			}
+			if g.Cols[c].Computed {
+				continue
 			}
 			row := g.own(r)
 			v := clipValue(f)
@@ -1169,6 +1872,7 @@ func (g *Grid) PasteCells(data [][]string) bool {
 				delete(row.Dirty, c)
 			}
 		}
+		g.grow(g.Rows[r])
 	}
 	return true
 }
@@ -1347,9 +2051,9 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		if !in[c] || row.State == rowDeleted || isSpecial(row.Cur[c]) {
 			return
 		}
-		raw := db.FormatValue(row.Cur[c]) // not cellText: that folds line breaks
+		raw := db.FormatValue(db.Unicode(row.Cur[c])) // not cellText: that folds line breaks
 		if v, ok := s.replaceIn(raw, with); ok && v != raw {
-			if s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
+			if g.Cols[c].Computed || notText(row.Cur[c]) || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
 				skipped++
 				return
 			}
@@ -1377,12 +2081,13 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		} else {
 			delete(row.Dirty, h.c)
 		}
+		g.grow(row)
 	}
 	return len(hits), skipped
 }
 
 // isHeader: rec is this grid's column names, in order (the first line of a "CSV with Header" copy).
-func (g *Grid) isHeader(rec []string) bool {
+func (g *Grid) isHeader(rec []any) bool {
 	if len(rec) == 0 || len(rec) > len(g.Cols) {
 		return false
 	}

@@ -1,8 +1,9 @@
 // Package clip copies text to the clipboard: with OSC 52 to the machine the terminal is on (over SSH), or with the
-// system clipboard tool (pbcopy, wl-copy, xclip, xsel, clip) on this machine.
+// system clipboard tool (pbcopy, wl-copy, xclip, xsel, clip) on this machine. Read is the way back, with the tool only.
 package clip
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"manydb/internal/proc"
 )
 
 // ErrNotTerminal means OSC 52 is not wanted here: the caller falls back to tea.SetClipboard.
@@ -75,12 +79,57 @@ func systemTool(goos string, env func(string) string, look func(string) (string,
 			cands = append(cands, []string{"xclip", "-selection", "clipboard"}, []string{"xsel", "--clipboard", "--input"})
 		}
 	}
+	return firstFound(cands, look)
+}
+
+func firstFound(cands [][]string, look func(string) (string, error)) []string {
 	for _, c := range cands {
 		if _, err := look(c[0]); err == nil {
 			return c
 		}
 	}
 	return nil
+}
+
+// readTimeout ends a tool that waits for a clipboard owner that does not answer (X11); PowerShell needs a second to start.
+const readTimeout = 3 * time.Second
+
+// Read is the text on this machine's clipboard. Over SSH that is not the user's clipboard: ask Available first.
+// Tests never touch the real clipboard.
+func Read() (string, error) {
+	args := pasteTool(runtime.GOOS, os.Getenv, exec.LookPath)
+	if args == nil || testing.Testing() {
+		return "", ErrNoTool
+	}
+	return readWith(args, readTimeout)
+}
+
+func readWith(args []string, wait time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.WaitDelay = time.Second // a child of the tool may hold the pipe open
+	out, err := cmd.Output()
+	return string(out), proc.Exited(err)
+}
+
+// pasteTool is the reading half of systemTool.
+func pasteTool(goos string, env func(string) string, look func(string) (string, error)) []string {
+	var cands [][]string
+	switch goos {
+	case "darwin":
+		cands = [][]string{{"pbpaste"}}
+	case "windows": // Out.Write adds no line break; without the encoding, letters outside the OEM code page are lost
+		cands = [][]string{{"powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; [Console]::Out.Write((Get-Clipboard -Raw))"}}
+	default:
+		if env("WAYLAND_DISPLAY") != "" {
+			cands = append(cands, []string{"wl-paste", "--no-newline", "--type", "text"})
+		}
+		if env("DISPLAY") != "" {
+			cands = append(cands, []string{"xclip", "-selection", "clipboard", "-o"}, []string{"xsel", "--clipboard", "--output"})
+		}
+	}
+	return firstFound(cands, look)
 }
 
 // TerminalMayCopy reports whether OSC 52 sent to this terminal can reach a clipboard. It cannot be confirmed;

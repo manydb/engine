@@ -1,0 +1,318 @@
+== reads
+SELECT 1
+select * from customers
+SELECT id, name AS "Customer Name" FROM customers ORDER BY id DESC LIMIT 10 OFFSET 1
+SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer_id = c.id
+SELECT c.name, count(o.*) FILTER (WHERE o.status = 'paid') AS paid FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.name HAVING count(*) > 0
+SELECT * FROM customers c CROSS JOIN LATERAL (SELECT total FROM orders o WHERE o.customer_id = c.id ORDER BY total DESC LIMIT 1) x
+SELECT * FROM customers c LEFT JOIN LATERAL (SELECT sum(total) s FROM orders o WHERE o.customer_id = c.id) x ON true
+SELECT name, rank() OVER (ORDER BY balance DESC) FROM customers
+SELECT name, sum(balance) OVER w, avg(balance) OVER w FROM customers WINDOW w AS (PARTITION BY id % 2 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+SELECT id, lag(total, 1, 0) OVER (PARTITION BY customer_id ORDER BY id) FROM orders
+SELECT id, total, sum(total) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM orders
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY total) FROM orders
+SELECT mode() WITHIN GROUP (ORDER BY status) FROM orders
+WITH paid AS (SELECT * FROM orders WHERE status = 'paid') SELECT count(*) FROM paid
+WITH paid AS MATERIALIZED (SELECT * FROM orders) SELECT count(*) AS n FROM paid
+WITH paid AS NOT MATERIALIZED (SELECT * FROM orders) SELECT count(*) AS n FROM paid
+WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT sum(n) AS total FROM t
+WITH RECURSIVE t AS (SELECT 1 AS id, 0 AS parent UNION ALL SELECT id + 1, id FROM t WHERE id < 5) SEARCH DEPTH FIRST BY id SET ord SELECT id AS node, parent FROM t ORDER BY ord
+WITH RECURSIVE t AS (SELECT 1 AS id, 0 AS parent UNION ALL SELECT id + 1, id FROM t WHERE id < 5) SEARCH BREADTH FIRST BY id SET ord SELECT * FROM t ORDER BY ord
+WITH RECURSIVE t(id, parent) AS (SELECT 1, 0 UNION ALL SELECT id % 3 + 1, id FROM t) CYCLE id SET is_cycle USING path SELECT id AS node, is_cycle FROM t
+WITH RECURSIVE t(id, parent) AS (SELECT 1, 0 UNION ALL SELECT id % 3 + 1, id FROM t) CYCLE id SET is_cycle TO true DEFAULT false USING path SELECT * FROM t
+WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS x) SELECT a.x AS one, b.x AS two FROM a, b
+WITH a AS (SELECT 1 AS x) (SELECT x FROM a) UNION ALL SELECT 2 AS y
+WITH a AS (SELECT 1 AS x) (SELECT x AS y FROM a ORDER BY 1 LIMIT 1) UNION ALL (SELECT 2 AS y)
+WITH a AS (SELECT 1 AS x) TABLE a
+WITH a AS (SELECT 1 AS x) VALUES (1)
+WITH a AS (TABLE orders) SELECT count(*) AS n FROM a
+WITH a AS (VALUES (1, 'a'), (2, 'b')) SELECT column1 AS id, column2 AS name FROM a
+WITH a AS ((SELECT 1 AS x) UNION (SELECT 2)) SELECT x AS y FROM a
+WITH a AS (WITH b AS (SELECT 1 AS x) SELECT x AS y FROM b) SELECT y AS z FROM a
+WITH "update" AS (SELECT 1 AS x) SELECT x AS y FROM "update"
+WITH updates AS (SELECT id AS updated FROM orders) SELECT count(updated) AS deleted FROM updates
+WITH x AS (SELECT id AS update FROM orders) SELECT update FROM x
+WITH x AS (SELECT count(*) AS call FROM orders) SELECT call AS n FROM x
+WITH x AS (SELECT count(*) AS insert FROM orders) SELECT insert FROM x
+WITH x AS (SELECT id FROM orders) SELECT id AS copy FROM x
+WITH x AS (SELECT replace(name, 'a', 'b') AS n FROM customers) SELECT n AS r FROM x
+WITH x AS (SELECT 'DELETE FROM orders' AS sql) SELECT sql AS t FROM x
+WITH x AS (SELECT 1 AS a) /* DELETE later */ SELECT a AS b FROM x -- INSERT INTO t
+SELECT * FROM orders FOR SHARE
+SELECT * FROM orders WHERE id = 1 FOR UPDATE SKIP LOCKED
+SELECT DISTINCT ON (customer_id) customer_id, total FROM orders ORDER BY customer_id, total DESC
+SELECT status, count(*) FROM orders GROUP BY ROLLUP (status)
+SELECT status, customer_id, count(*), grouping(status) FROM orders GROUP BY GROUPING SETS ((status), (customer_id), ())
+SELECT status, customer_id, count(*) FROM orders GROUP BY CUBE (status, customer_id)
+SELECT meta->>'a', meta->'b', meta#>'{a,b}', meta#>>'{a}' FROM customers
+SELECT * FROM customers WHERE meta @> '{"vip": true}'
+SELECT * FROM customers WHERE meta ? 'vip'
+SELECT * FROM customers WHERE meta ?| array['vip','x'] OR meta ?& array['a']
+SELECT * FROM customers WHERE '{"vip":true}'::jsonb <@ meta
+SELECT meta @@ '$.vip == true', meta @? '$.vip' FROM customers
+SELECT meta - 'vip', meta || '{"a":1}'::jsonb, meta #- '{a,b}' FROM customers
+SELECT jsonb_set('{"a":1}'::jsonb, '{a}', '2')
+SELECT jsonb_path_query('{"a":[1,2,3]}', '$.a[*] ? (@ > 1)')
+SELECT key, value FROM customers, jsonb_each(meta)
+SELECT * FROM jsonb_to_recordset('[{"a":1,"b":"x"}]') AS x(a int, b text)
+SELECT * FROM json_to_record('{"a":1}') AS x(a int)
+SELECT jsonb_build_object('id', id, 'name', name) FROM customers
+SELECT json_agg(row_to_json(c)) FROM customers c
+SELECT jsonb_pretty(meta) FROM customers
+SELECT ARRAY[1,2,3]
+SELECT ARRAY[[1,2],[3,4]]
+SELECT (ARRAY[[1,2],[3,4]])[1][2]
+SELECT array_length(ARRAY[[1,2],[3,4],[5,6]], 1)
+SELECT '{{1,2},{3,4}}'::int[][]
+SELECT (ARRAY[1,2,3])[2], (ARRAY[1,2,3])[1:2]
+SELECT * FROM orders WHERE id = ANY (ARRAY[1,2])
+SELECT * FROM orders WHERE id = ANY ('{1,2}'::int[])
+SELECT unnest(ARRAY[1,2]) WITH ORDINALITY
+SELECT * FROM unnest(ARRAY['a','b'], ARRAY[1,2]) WITH ORDINALITY AS t(a, b, n)
+SELECT array_agg(id ORDER BY id DESC) FROM orders
+SELECT ARRAY(SELECT id FROM orders)
+SELECT ARRAY[1,2] || 3, ARRAY[1] && ARRAY[1,2], ARRAY[1,2] @> ARRAY[1]
+SELECT 1 UNION SELECT 2 UNION ALL SELECT 3
+(SELECT 1) UNION (SELECT 2) ORDER BY 1
+SELECT id FROM customers INTERSECT SELECT customer_id FROM orders
+SELECT id FROM customers EXCEPT ALL SELECT customer_id FROM orders
+((SELECT 1))
+VALUES (1, 'a'), (2, 'b')
+TABLE orders
+SELECT 1 -- a comment
+-- a comment⏎SELECT 1
+/* a /* nested */ comment */ SELECT 1
+/* it's */ SELECT 'it''s'
+SELECT /* DROP TABLE x; */ 1
+SELECT 1 /* ; */ + 2 -- ; DELETE FROM x
+SELECT --⏎1
+--⏎SELECT 1
+SELECT 1;
+SELECT 1; -- the end
+SELECT $$it's; DELETE$$
+SELECT $a$ $$ x $$ $a$
+SELECT E'a\'b; DELETE'
+SELECT 'C:\', 'x'
+SELECT b'101', x'1F'
+SELECT 'bob' WHERE 'b' = 'b'
+SELECT 'ab\' AS b, 'cb' AS c
+SELECT U&'\0041'
+SELECT "name" FROM "customers" WHERE "name" ILIKE '%a%'
+SELECT id AS "delete", name AS "insert into" FROM customers
+SELECT id AS "a""b" FROM customers
+SELECT name FROM customers WHERE name ~* '^a' AND name !~ 'z$'
+SELECT name FROM customers WHERE name SIMILAR TO '%(a|b)%'
+SELECT name FROM customers WHERE name LIKE '10\%' ESCAPE '\'
+SELECT now(), current_date, current_timestamp, localtime, clock_timestamp()
+SELECT now() - interval '1 day', date_trunc('month', now()), extract(epoch FROM now())
+SELECT to_char(created_at, 'YYYY-MM-DD HH24:MI') FROM customers
+SELECT created_at AT TIME ZONE 'Europe/Berlin' FROM customers
+SELECT age(created_at), created_at::date FROM customers
+SELECT generate_series('2024-01-01'::date, '2024-01-05', '1 day')
+SELECT d::date FROM generate_series('2024-01-01'::timestamp, '2024-01-05', interval '1 day') AS d
+SELECT CASE WHEN total > 50 THEN 'big' ELSE 'small' END AS size FROM orders
+SELECT coalesce(notes, '-'), nullif(name, ''), greatest(1, 2), least(1, 2) FROM customers
+SELECT cast('1' AS int), '1'::int, 1::text, 10 / 3.0, 2 ^ 3, |/ 16, 5 % 2, 5 # 3, ~1, 1 << 2
+SELECT EXISTS (SELECT 1 FROM orders WHERE total > 10)
+SELECT * FROM customers c WHERE EXISTS (SELECT FROM orders o WHERE o.customer_id = c.id)
+SELECT * FROM orders WHERE (customer_id, total) IN (SELECT customer_id, max(total) FROM orders GROUP BY 1)
+SELECT * FROM orders WHERE total BETWEEN SYMMETRIC 100 AND 1
+SELECT * FROM orders WHERE status IS DISTINCT FROM 'paid'
+SELECT string_agg(name, ', ' ORDER BY name) FROM customers
+SELECT regexp_replace(name, '(a)', '\1\1', 'g'), regexp_matches(name, 'a') FROM customers
+SELECT regexp_split_to_table('a,b', ','), split_part('a-b', '-', 1), replace('a', 'a', 'b'), overlay('abc' placing 'x' from 2)
+SELECT substring('abc' from 2 for 1), trim(both ' ' from ' a '), position('b' in 'abc')
+SELECT format('%s %I', 'a', 'b'), quote_ident('a b'), quote_literal('x')
+SELECT md5('a'), encode(sha256('a'), 'hex'), length('é'), octet_length('é')
+SELECT to_tsvector('english', 'a fat cat') @@ to_tsquery('fat & cat')
+SELECT ts_headline('english', 'a fat cat', plainto_tsquery('cat')), ts_rank(to_tsvector('a'), to_tsquery('a'))
+SELECT customer_order_count(1)
+SELECT * FROM paid_orders
+SELECT * FROM order_totals
+SELECT * FROM app.settings
+SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'
+SELECT * FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+SELECT relname, n_live_tup, n_dead_tup, last_vacuum FROM pg_stat_user_tables
+SELECT pid, state, query FROM pg_stat_activity WHERE state <> 'idle'
+SELECT pg_size_pretty(pg_total_relation_size('orders')), pg_relation_size('orders'), pg_database_size(current_database())
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'orders'
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'orders'::regclass
+SELECT pg_get_viewdef('paid_orders'::regclass, true)
+SELECT proname, prosrc FROM pg_proc WHERE proname = 'customer_order_count'
+SELECT version(), current_user, session_user, current_schema(), current_database()
+SELECT current_setting('work_mem'), current_setting('x.y', true)
+SELECT name, setting FROM pg_settings WHERE name LIKE 'max%'
+SELECT * FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a WHERE a.attrelid = 'orders'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+SELECT has_table_privilege('orders', 'INSERT'), has_schema_privilege('public', 'CREATE')
+SELECT obj_description('orders'::regclass), col_description('orders'::regclass, 1)
+SELECT last_value, is_called FROM ticket_seq
+SELECT * FROM pg_sequences
+SELECT pg_blocking_pids(pid) FROM pg_stat_activity
+SELECT random(), gen_random_uuid(), setseed(0.5)
+SELECT * FROM orders TABLESAMPLE SYSTEM (50)
+SELECT * FROM orders TABLESAMPLE BERNOULLI (50) REPEATABLE (1)
+SELECT ctid, xmin, tableoid::regclass, * FROM orders
+SELECT * FROM ONLY orders
+SELECT * FROM orders AS o (order_id, cust) WHERE cust = 1
+SELECT o.* FROM orders o, customers c WHERE o.customer_id = c.id
+SELECT * FROM orders NATURAL JOIN no_pk
+SELECT * FROM customers FULL OUTER JOIN orders USING (id)
+SELECT (c).name FROM customers c
+SELECT c FROM customers c
+SELECT row(1, 'a'), (1, 2) = (1, 2)
+SELECT * FROM (VALUES (1, 'x')) AS v(id, label)
+SELECT * FROM ROWS FROM (generate_series(1,2), generate_series(1,3)) AS t(a, b)
+SELECT xmlelement(name foo, 'bar'), xpath('/a/b', '<a><b>1</b></a>')
+SELECT * FROM XMLTABLE('/r/i' PASSING '<r><i>1</i></r>'::xml COLUMNS v int PATH '.')
+SELECT int4range(1, 10) @> 5, numrange(1,2) && numrange(2,3), lower(int4range(1,3))
+SELECT '192.168.1.1'::inet << '192.168.0.0/16'::inet, point(1,2) <-> point(3,4)
+SELECT count(*) FROM orders HAVING count(*) > 0
+SELECT * FROM orders FETCH FIRST 5 ROWS ONLY
+SELECT * FROM orders ORDER BY total DESC NULLS LAST FETCH FIRST 1 ROW WITH TIES
+SELECT 1 AS "é", 'ñ', '日本語'
+SELECT id AS größe FROM orders
+EXPLAIN SELECT * FROM orders
+EXPLAIN ANALYZE SELECT * FROM orders
+EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM orders
+EXPLAIN (ANALYZE true, VERBOSE, SETTINGS) WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a
+EXPLAIN (FORMAT YAML) SELECT 1
+EXPLAIN VERBOSE SELECT 1
+EXPLAIN UPDATE orders SET total = 1
+EXPLAIN DELETE FROM orders
+SHOW work_mem
+SHOW ALL
+SHOW search_path
+SHOW server_version
+SELECT 1 WHERE 1=1 AND NOT false
+SELECT CURRENT_ROLE, USER
+SELECT count(*) AS into_count FROM orders
+SELECT count(*) AS do_it, sum(total) AS set FROM orders
+SELECT id update_id, id AS updated_at, status AS call FROM orders
+SELECT "copy" FROM (SELECT 1 AS "copy") x
+SELECT lo_total FROM (SELECT total AS lo_total FROM orders) x WHERE lo_total > 1
+SELECT copy FROM (SELECT 1 AS copy) x
+SELECT * FROM (SELECT 1 AS copy) x WHERE copy IN (1, 2)
+SELECT * FROM (SELECT 1 AS id) nextval
+SELECT count(*) FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers WHERE id = o.customer_id) OR o.total IS NULL
+SELECT date '2024-01-01' + 7, timestamp '2024-01-01 00:00', interval '1' day
+SELECT 1e10, 1.5E-3, .5, 1_000
+SELECT 0x1F, 0b11
+SELECT 1::int4, 'x'::varchar(10), '1,2'::text COLLATE "C"
+SELECT (SELECT max(total) FROM orders) - (SELECT min(total) FROM orders) AS spread
+SELECT width_bucket(total, 0, 100, 5) AS bucket, count(*) FROM orders GROUP BY bucket ORDER BY bucket
+SELECT corr(total, id), stddev_pop(total), var_samp(total), regr_slope(total, id) FROM orders
+SELECT first_value(total) OVER (ORDER BY id), nth_value(total, 2) OVER (ORDER BY id), ntile(4) OVER (ORDER BY id), cume_dist() OVER (ORDER BY id) FROM orders
+SELECT convert_from('\x61'::bytea, 'UTF8'), get_byte('\x61'::bytea, 0), decode('YQ==', 'base64')
+SELECT txid_current_if_assigned(), pg_current_wal_lsn(), pg_postmaster_start_time(), pg_is_in_recovery()
+SELECT nspname, nspacl FROM pg_namespace; SELECT 2
+SELECT 1; SELECT 2; SELECT 3 AS x
+SELECT 1⏎;⏎⏎
+  	SELECT 1
+SELECT id, -- the key⏎ name /* the label */ FROM customers
+SELECT 'multi⏎line ; text' AS t
+SELECT 1 AS a -- it's fine⏎, 2 AS b -- "quoted
+SELECT $1::text
+SELECT set_bit(B'0000', 1, 1)
+SELECT grouping(status), status FROM orders GROUP BY status
+SELECT * FROM orders o WHERE o.total > ALL (SELECT 1) AND o.total >= SOME (SELECT 1)
+SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]], ARRAY[[[1],[2]],[[3],[4]]]
+SELECT ARRAY[['a','b'],['c','d']]::text[][], (ARRAY[[1,2],[3,4]])[1:2][1:1]
+SELECT * FROM unnest(ARRAY[[1,2],[3,4]]) AS u(n)
+SELECT f(ARRAY[[a, b], [c, d]]), t.arr[1], (t.arr)[i + 1], arr[f(1, 2)] FROM t
+SELECT ARRAY[[(SELECT 1), 2], [3, coalesce(x[1], 0)]] FROM t
+SELECT array [ [1, 2], [3, 4] ]
+WITH m AS (SELECT ARRAY[[1,2],[3,4]] AS a) SELECT a[1][1] AS x FROM m
+WITH RECURSIVE t(id, parent) AS (SELECT 1, 0 UNION ALL SELECT id + 1, id FROM t WHERE id < 5) SEARCH BREADTH FIRST BY id, parent SET ord CYCLE id, parent SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * FROM t ORDER BY ord
+WITH RECURSIVE t AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM t WHERE id < 5) SEARCH DEPTH FIRST BY id SET ord, u AS (SELECT id AS x FROM t) SELECT x AS y FROM u
+WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM t WHERE id < 5) CYCLE id SET is_cycle USING path SELECT * FROM json_to_record('{}') AS (a int), t
+WITH RECURSIVE t(id) AS NOT MATERIALIZED (SELECT 1 UNION ALL SELECT id + 1 FROM t WHERE id < 5) SEARCH DEPTH FIRST BY id SET "order" TABLE t
+WITH a AS (SELECT 1 AS x), b AS MATERIALIZED (SELECT x AS y FROM a) ((SELECT x FROM a) UNION (SELECT y FROM b)) ORDER BY 1
+WITH a AS (SELECT 1 AS x) (TABLE a) INTERSECT (VALUES (1))
+WITH a AS (SELECT 1 AS x) (WITH b AS (SELECT 2 AS z) SELECT z AS y FROM b) UNION ALL SELECT x AS y FROM a
+WITH show AS (SELECT 1 AS x) SELECT x AS y FROM show
+WITH w AS (SELECT 1 AS x) SELECT sum(x) OVER win AS s FROM w WINDOW win AS (ORDER BY x)
+(WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a)
+EXPLAIN ANALYZE WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) CYCLE n SET c USING p SELECT n AS m FROM t
+EXPLAIN (ANALYZE, BUFFERS) (SELECT ARRAY[[1],[2]])
+WITH update AS (SELECT 1 AS x) SELECT x FROM update
+WITH RECURSIVE insert AS (SELECT 1 AS x), copy AS NOT MATERIALIZED (SELECT 2 AS y) SELECT insert.x, copy.y FROM insert, copy
+WITH u AS (SELECT 1 AS update, 2 AS delete) SELECT u.update, u.delete, sum(delete) OVER (PARTITION BY update ORDER BY delete) FROM u GROUP BY update, delete ORDER BY update
+WITH u AS (SELECT 1 AS call) SELECT call::text, call + 1, max(call) FROM u WHERE call = 1 AND call < 2 GROUP BY call
+WITH u AS (SELECT 1 AS copy) SELECT CASE WHEN copy = 1 THEN copy ELSE copy END FROM u WHERE copy IS NOT NULL
+WITH u AS (SELECT 1 AS truncate) SELECT DISTINCT truncate FROM u ORDER BY truncate DESC
+EXPLAIN ANALYZE WITH u AS (SELECT 1 AS insert) SELECT insert FROM u
+EXPLAIN (ANALYZE, BUFFERS) WITH update AS (SELECT 1 AS x) SELECT x FROM update
+
+== writes
+INSERT INTO t VALUES (1)
+UPDATE t SET a = 1
+DELETE FROM t
+MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE
+TRUNCATE t
+DROP TABLE t
+CREATE TABLE x AS SELECT 1
+ALTER TABLE t ADD COLUMN x int
+GRANT SELECT ON t TO x
+REVOKE SELECT ON t FROM x
+COPY t FROM stdin
+COPY (SELECT 1) TO PROGRAM 'x'
+CALL p()
+DO $$ BEGIN DELETE FROM t; END $$
+EXECUTE p
+SET x = 1
+VACUUM t
+REFRESH MATERIALIZED VIEW v
+LOCK TABLE t
+NOTIFY x
+SELECT * INTO x FROM t
+SELECT 1; DELETE FROM t
+SELECT ARRAY[[1,2],[3,4]] INTO x
+SELECT ARRAY[[1,2],[3,4]]; DELETE FROM t
+SELECT 6 # 3 INTO x
+SELECT '\' AS a, 1 AS b INTO x -- '
+SELECT $$'$$ AS a, 1 AS b INTO x
+SELECT 1 AS a$$b$$ INTO x
+SELECT 1INTO x
+WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a
+WITH a AS (UPDATE t SET x = ARRAY[[1],[2]] RETURNING *) SELECT * FROM a
+WITH a AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM a
+WITH a AS (MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE RETURNING *) SELECT 1
+WITH a AS (SELECT 1), b AS MATERIALIZED (DELETE FROM t RETURNING *) SELECT 1
+WITH a AS (SELECT 1) DELETE FROM t
+WITH a AS (SELECT 1) UPDATE t SET x = 1
+WITH a AS (SELECT 1) INSERT INTO t SELECT 1
+WITH a AS (SELECT 1) SELECT 1 AS y INTO x
+WITH a AS (SELECT 1 AS x) (SELECT x FROM a); DELETE FROM t
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SEARCH DEPTH FIRST BY n SET ord DELETE FROM x
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SEARCH DEPTH FIRST BY n SET ord, d AS (DELETE FROM x RETURNING 1) SELECT 1
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) CYCLE n SET c USING p DELETE FROM x
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) CYCLE n SET c USING by DELETE FROM x
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) CYCLE n SET c TO 1 DEFAULT 0 USING p UPDATE x SET a = 1
+WITH a$$b$$ AS (SELECT 1), y AS (DELETE FROM t RETURNING *) SELECT 1 FROM y
+EXPLAIN ANALYZE DELETE FROM t
+EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)
+EXPLAIN (COSTS off, ANALYZE) UPDATE t SET a = 1
+EXPLAIN ("analyze") DELETE FROM t
+EXPLAIN ANALYZE CREATE TABLE x AS SELECT 1
+EXPLAIN ANALYZE EXECUTE p
+EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW v
+EXPLAIN ANALYZE WITH a AS (DELETE FROM t RETURNING 1) SELECT 1
+EXPLAIN ANALYZE WITH a AS (SELECT 1) SELECT * INTO x FROM a
+SELECT 1 -- ␍ INTO x
+PREPARE p AS DELETE FROM t
+WITH update AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM update
+WITH u AS (SELECT 1 AS update), delete AS (DELETE FROM t RETURNING *) SELECT update FROM u
+WITH u AS (SELECT 1 AS delete) DELETE FROM t WHERE a IN (SELECT delete FROM u)
+WITH u AS (SELECT 1 AS call) SELECT call INTO x FROM u
+WITH u AS (SELECT 1 AS copy) UPDATE t SET a = copy FROM u
+WITH u AS (SELECT 1.) DELETE FROM t
+EXPLAIN ANALYZE WITH update AS (SELECT 1 AS x) UPDATE t SET a = x FROM update
+
+== side effects
+SELECT setval('s', 1)
+SELECT "dblink_exec"('x', 'y')
+SELECT pg_terminate_backend(1)
+SELECT ARRAY[[lo_unlink(1)]]
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SEARCH DEPTH FIRST BY n SET ord SELECT set_config('a', 'b', false) FROM t
+SELECT U&"\0064blink"('x')

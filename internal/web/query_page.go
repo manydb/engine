@@ -14,6 +14,8 @@ type pageReq struct {
 	Limit, Offset int
 	Pin, Tab      string
 	Cursor        string // the result's open cursor, "" = it has none
+	Sensitive     bool   // as in /exec
+	Schema        string // the current schema when Text ran, "" = not known
 	ResultID      string // the cached copy an editable result is committed from: it grows by the same rows
 }
 
@@ -65,6 +67,9 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), req.Text) { // running an INSERT ... RETURNING again to get more rows would repeat its effect
 		return map[string]any{"supported": false, "reason": "load more only re-runs read-only statements"}, nil
 	}
+	if db.SeveralReads(ss.o.Sess.Caps().Lexer(), req.Text) {
+		return map[string]any{"supported": false, "reason": "load more only re-runs a statement with one result"}, nil
+	}
 	if err := ss.lostTx(req.Pin); err != nil {
 		return nil, err
 	}
@@ -78,8 +83,11 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if g := ss.gate([]db.Statement{{Text: req.Text}}); !allowed && !plain && (g.Confirm || g.Password) {
 		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
+	if now := sess.CurrentSchema(); c == nil && req.Pin == "" && req.Schema != "" && req.Schema != now {
+		return map[string]any{"supported": false, "reason": "these rows were read on the schema " + req.Schema + ", and the connection is on " + now + " now: run the statement again"}, nil
+	}
 	if c == nil {
-		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin})
+		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin, secret: req.Sensitive})
 		if item.Error != "" {
 			return nil, bad("%s", item.Error)
 		}
@@ -87,11 +95,15 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		return map[string]any{"supported": true, "replace": true, "result": item, "more": item.Truncated, "notice": notice}, nil
 	}
 	start := time.Now()
-	res, cur, err := ss.query(r, sess, req.Text, req.Offset+req.Limit, req.Tab)
+	text := req.Text
+	if c.ref.Schema != ss.o.Sess.CurrentSchema() { // the schema was switched: a bare name would be another table
+		text = db.NameWhatWasRead(text, &db.Result{From: &c.ref}, ss.o.Sess.Caps())
+	}
+	res, cur, err := ss.query(r, sess, text, req.Offset+req.Limit, req.Tab)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	ss.recordOn(sess, req.Text, "editor", time.Since(start), "", "")
+	ss.recordRun(sess, req.Text, time.Since(start), req.Sensitive)
 	out, err := ss.addPage(req, c, res, true)
 	if err != nil {
 		if cur != nil {

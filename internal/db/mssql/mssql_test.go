@@ -1,12 +1,14 @@
 package mssql
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/db/sqlbase"
 )
 
 func TestTypeName(t *testing.T) {
@@ -60,6 +62,12 @@ func TestNormalize(t *testing.T) {
 	if got := db.FormatValue(normalize(time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), "DATE")); got != "2024-01-02" {
 		t.Errorf("date %v", got)
 	}
+	if got := normalize(time.Date(1, 1, 1, 12, 34, 56, 120000000, time.UTC), "TIME"); got != "12:34:56.12" {
+		t.Errorf("time: %v", got)
+	}
+	if got := normalize(float64(float32(0.1)), "REAL"); got != 0.1 {
+		t.Errorf("real: %v", got)
+	}
 	if normalize(int32(5), "INT") != int64(5) || normalize(nil, "INT") != nil {
 		t.Error("numbers widen, NULL stays")
 	}
@@ -91,17 +99,98 @@ func TestDSN(t *testing.T) {
 	}
 }
 
-func TestModifyColumn(t *testing.T) {
+func TestPlanModify(t *testing.T) {
+	const tbl = "[dbo].[t]"
+	same := func(c string) string { return c }
+	def := dependent{kind: depDefault, name: "df", cols: []string{"a"}, drop: "drop df", add: func(func(string) string) []string { return []string{"add df"} }}
 	old := db.Column{Name: "a", Type: "int", Nullable: true, Default: "0", HasDef: true}
-	got, _ := modifyColumn("[dbo].[t]", old, db.Column{Name: "a", Type: "bigint", Default: "1", HasDef: true})
-	if len(got) != 3 || !strings.Contains(got[0], "DROP CONSTRAINT") || got[1] != "ALTER TABLE [dbo].[t] ALTER COLUMN [a] bigint NOT NULL" || got[2] != "ALTER TABLE [dbo].[t] ADD DEFAULT 1 FOR [a]" {
-		t.Errorf("%q", got)
+	for _, c := range []struct {
+		name     string
+		old, new db.Column
+		deps     []dependent
+		want     []string
+	}{
+		{"type and default", old, db.Column{Name: "a", Type: "bigint", Default: "1", HasDef: true}, []dependent{def},
+			[]string{"drop df", "ALTER TABLE [dbo].[t] ALTER COLUMN [a] bigint NOT NULL", "ALTER TABLE [dbo].[t] ADD CONSTRAINT [df] DEFAULT 1 FOR [a]"}},
+		{"nothing", old, old, []dependent{def}, nil},
+		{"a first default", db.Column{Name: "a", Type: "int"}, db.Column{Name: "a", Type: "int", Default: "5"}, nil, []string{"ALTER TABLE [dbo].[t] ADD DEFAULT 5 FOR [a]"}},
+		{"the default goes", old, db.Column{Name: "a", Type: "int", Nullable: true}, []dependent{def}, []string{"drop df"}},
+		{"type only", old, db.Column{Name: "a", Type: "bigint", Nullable: true, Default: "0", HasDef: true}, []dependent{def},
+			[]string{"drop df", "ALTER TABLE [dbo].[t] ALTER COLUMN [a] bigint NULL", "add df"}},
+		{"NULL only", old, db.Column{Name: "a", Type: "int", Default: "0", HasDef: true}, []dependent{def}, []string{"ALTER TABLE [dbo].[t] ALTER COLUMN [a] int NOT NULL"}},
+	} {
+		got, err := planModify(tbl, c.deps, []sqlbase.ColumnChange{{Old: c.old, New: c.new}}, same, nil)
+		if err != nil || !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q %v, want %q", c.name, got, err, c.want)
+		}
 	}
-	if got, _ := modifyColumn("[t]", old, old); len(got) != 0 {
-		t.Errorf("nothing changed: %q", got)
+
+	// the order: keys that refer to an index before it, the clustered index last and back first, each once
+	dep := func(k depKind, name string, clustered bool, cols ...string) dependent {
+		return dependent{kind: k, name: name, clustered: clustered, cols: cols, drop: "drop " + name, add: func(f func(string) string) []string { return []string{"add " + name + " " + f("a")} }}
 	}
-	if got, _ := modifyColumn("[t]", db.Column{Name: "a", Type: "int"}, db.Column{Name: "a", Type: "int", Default: "5"}); len(got) != 1 || !strings.HasPrefix(got[0], "ALTER TABLE [t] ADD DEFAULT 5") {
-		t.Errorf("a first default needs no drop: %q", got)
+	fk := dep(depForeignKey, "fk", false, "x", "")
+	fk.key = "pk"
+	deps := []dependent{dep(depIndex, "pk", true, "a", "b"), dep(depIndex, "ix", false, "a"), dep(depIndex, "other", false, "c"), dep(depIndex, "mine", false, "a"), dep(depCheck, "ck", false, "b"), fk}
+	changes := []sqlbase.ColumnChange{{Old: db.Column{Name: "a", Type: "int"}, New: db.Column{Name: "a2", Type: "bigint"}}, {Old: db.Column{Name: "b", Type: "int"}, New: db.Column{Name: "b", Type: "bigint"}}}
+	got, err := planModify(tbl, deps, changes, func(c string) string { return map[string]string{"a": "a2"}[c] }, map[string]bool{"mine": true})
+	want := []string{"drop fk", "drop ck", "drop ix", "drop pk", "ALTER TABLE [dbo].[t] ALTER COLUMN [a2] bigint NOT NULL", "ALTER TABLE [dbo].[t] ALTER COLUMN [b] bigint NOT NULL", "add pk a2", "add ix a2", "add ck a2", "add fk a2"}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("%q %v\nwant %q", got, err, want)
+	}
+	stuck := dep(depIndex, "x", false, "a")
+	stuck.stuck = "the computed column uses it"
+	if _, err := planModify(tbl, []dependent{stuck}, changes, same, nil); err == nil || !strings.Contains(err.Error(), "the computed column uses it") {
+		t.Error(err)
+	}
+}
+
+func TestWhatBlocksAChange(t *testing.T) {
+	col := func(typ string, null bool) db.Column { return db.Column{Name: "a", Type: typ, Nullable: null} }
+	from := col("varchar(20)", true)
+	for _, c := range []struct {
+		to                      db.Column
+		def, check, index, fkey bool
+	}{ // as SQL Server 2022 answers
+		{col("varchar(40)", true), false, false, false, true},
+		{col("nvarchar(20)", true), true, true, true, true},
+		{col("varchar(20)", false), false, false, true, false},
+		{col("varchar(10)", true), false, false, true, true},
+		{col("varchar(max)", true), false, false, true, true},
+	} {
+		for kind, want := range map[depKind]bool{depDefault: c.def, depCheck: c.check, depIndex: c.index, depStatistic: c.index, depForeignKey: c.fkey} {
+			if got := (dependent{kind: kind, cols: []string{"a"}}).blocks(from, c.to); got != want {
+				t.Errorf("%s null %v, kind %d: %v", c.to.Type, c.to.Nullable, kind, got)
+			}
+		}
+		if !(dependent{kind: depIndex, cols: []string{"a"}, filter: []string{"a"}}).blocks(from, c.to) {
+			t.Errorf("%s: the condition of an index always blocks", c.to.Type)
+		}
+	}
+}
+
+// ALTER COLUMN drops what it does not repeat.
+func TestAlterColumnKeepsProperties(t *testing.T) {
+	const mask = "MASKED WITH (FUNCTION = 'partial(1,\"SPARSE\",0)')"
+	for _, c := range []struct{ typ, extra, to, want string }{
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "varchar(30)", "varchar(30) COLLATE Latin1_General_BIN NULL"},
+		{"varchar(10)", mask, "varchar(80)", "varchar(80) " + mask + " NULL"},
+		{"int", "SPARSE", "bigint", "bigint SPARSE NULL"},
+		{"varchar(10)", mask + " SPARSE COLLATE Latin1_General_BIN", "varchar(20)", "varchar(20) COLLATE Latin1_General_BIN SPARSE " + mask + " NULL"},
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "int", "int NULL"},
+		{"varchar(10)", "COLLATE Latin1_General_BIN", "varchar(10) COLLATE Latin1_General_CI_AS", "varchar(10) COLLATE Latin1_General_CI_AS NULL"},
+		{"int", "IDENTITY(1,1) MASKED WITH (FUNCTION = 'default()')", "bigint", "bigint MASKED WITH (FUNCTION = 'default()') NULL"},
+	} {
+		got := alterColumn("[t]", db.Column{Name: "a", Type: c.typ, Extra: c.extra, Nullable: true}, db.Column{Name: "a", Type: c.to, Extra: c.extra, Nullable: true})
+		if want := "ALTER TABLE [t] ALTER COLUMN [a] " + c.want; got != want {
+			t.Errorf("%s %s: %q, want %q", c.typ, c.extra, got, want)
+		}
+	}
+	if got := engine.ColumnSQL(db.Column{Name: "a", Type: "int", Default: "0", HasDef: true, Extra: "IDENTITY(1,1) MASKED WITH (FUNCTION = 'default()')"}); got != "[a] int MASKED WITH (FUNCTION = 'default()') DEFAULT 0 NOT NULL IDENTITY(1,1)" {
+		t.Errorf("definition %q", got)
+	}
+	if fixed := engine.FixedExtra; fixed("IDENTITY(1,1) SPARSE") != "IDENTITY(1,1)" || fixed("AS ([a]+' SPARSE ')") != "AS ([a]+' SPARSE ')" || fixed("SPARSE x") != "x" {
+		t.Error("only the properties of ALTER COLUMN may be edited")
 	}
 }
 
@@ -132,5 +221,20 @@ func TestAdminRefusals(t *testing.T) {
 	}
 	if !engine.Autocommit(" create database x") || engine.Autocommit("CREATE TABLE database_x (a int)") {
 		t.Error("only database statements leave the transaction")
+	}
+}
+
+// #980: the period of a temporal table: GENERATED stands before DEFAULT and NOT NULL, and the table names both columns.
+func TestPeriodColumns(t *testing.T) {
+	from := db.Column{Name: "vf", Type: "datetime2", Default: "sysutcdatetime()", HasDef: true, Extra: "GENERATED ALWAYS AS ROW START HIDDEN"}
+	to := db.Column{Name: "vt", Type: "datetime2", Extra: "GENERATED ALWAYS AS ROW END"}
+	if got := engine.ColumnSQL(from); got != "[vf] datetime2 GENERATED ALWAYS AS ROW START HIDDEN DEFAULT sysutcdatetime() NOT NULL" {
+		t.Error(got)
+	}
+	if got := engine.TableParts(&db.TableDef{Columns: []db.Column{{Name: "id"}, from, to}}); len(got) != 1 || got[0] != "PERIOD FOR SYSTEM_TIME ([vf], [vt])" {
+		t.Error(got)
+	}
+	if got := engine.TableParts(&db.TableDef{Columns: []db.Column{{Name: "id"}, from}}); got != nil {
+		t.Error(got)
 	}
 }

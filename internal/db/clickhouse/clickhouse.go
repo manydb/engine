@@ -90,7 +90,8 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 	fail := func(err error) (db.Session, error) { s.conn.Close(); return nil, err }
 	if err := s.conn.Ping(ctx); err != nil {
 		if strings.Contains(err.Error(), "unexpected packet [72]") { // the H of an HTTP answer
-			err = fmt.Errorf("port %d is ClickHouse's HTTP port: use the native protocol's, 9000 or 9440 with TLS (%w)", c.EffectivePort(), err)
+			say := fmt.Sprintf("port %d is ClickHouse's HTTP port: use the native protocol's, 9000 or 9440 with TLS", c.EffectivePort())
+			err = db.Advise(fmt.Errorf("%s (%w)", say, err), "P"+say[1:]+".")
 		}
 		return fail(fmt.Errorf("connect to clickhouse: %w", err))
 	}
@@ -185,8 +186,10 @@ type session struct {
 
 	mu       sync.RWMutex
 	conn     chdriver.Conn
+	count    *bool // see mayCount; nil = not asked yet
 	cur      string
 	colCache map[string][]string
+	typed    map[string]db.Dialect        // filled with colCache
 	rowCols  map[string][]rowCol          // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
 	states   map[string]map[string]string // per table: its columns that are read with an expression (readAs), filled by Columns
 }
@@ -304,7 +307,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		case kind == "DEFAULT":
 			c.Default, c.HasDef = expr, true
 		case kind != "":
-			c.Extra = kind + " " + expr
+			c.Extra, c.Invisible = kind+" "+expr, true
 		}
 		if cm := str(r[5]); cm != "" {
 			c.Extra = strings.TrimSpace(c.Extra + " COMMENT " + dialect.Literal(cm))
@@ -314,7 +317,8 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	names, states := []rowCol{}, map[string]string{}
 	for i, c := range out {
 		states[c.Name] = readAs(c.Name, c.Type)
-		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
+		out[i].ServerText = strings.Contains(states[c.Name], "toString(")
+		if !c.Invisible {
 			names = append(names, rowCol{c.Name, c.Type})
 		}
 	}
@@ -369,31 +373,33 @@ func dropWord(ref db.ObjRef) string {
 	return "TABLE"
 }
 
-// tableCols returns the column names for Any-column filters, cached per table.
-func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, error) {
+// tableCols returns the column names for Any-column filters, and the dialect that knows the types of the columns (both cached per table).
+func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, db.Dialect, error) {
 	key := s.dbOf(ref) + "." + ref.Name
 	s.mu.RLock()
 	cols, ok := s.colCache[key]
+	typed := s.typed[key]
 	s.mu.RUnlock()
 	if ok {
-		return cols, nil
+		return cols, typed, nil
 	}
 	cs, err := s.Columns(ctx, ref)
 	if err != nil {
-		return nil, err
+		return nil, dialect, err
 	}
 	for _, c := range cs {
-		if searchable(c.Type) {
+		if searchable(c.Type) && !c.Invisible { // a match in a column that is not shown looks like none
 			cols = append(cols, c.Name)
 		}
 	}
 	s.mu.Lock()
 	if s.colCache == nil {
-		s.colCache = map[string][]string{}
+		s.colCache, s.typed = map[string][]string{}, map[string]db.Dialect{}
 	}
-	s.colCache[key] = cols
+	typed = dialect.WithColumns(cs)
+	s.colCache[key], s.typed[key] = cols, typed
 	s.mu.Unlock()
-	return cols, nil
+	return cols, typed, nil
 }
 
 // searchable: the "Any column" filter converts every listed column to text for every row, which on
@@ -410,11 +416,11 @@ func searchable(typ string) bool {
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
-	cols, err := s.tableCols(ctx, q.ObjRef)
+	cols, d, err := s.tableCols(ctx, q.ObjRef)
 	if err != nil {
 		return nil, err
 	}
-	sql, args, err := db.BuildSelect(dialect, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -596,11 +602,11 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			}
 		}
 	}
-	cols, err := s.tableCols(ctx, q.ObjRef)
+	cols, d, err := s.tableCols(ctx, q.ObjRef)
 	if err != nil {
 		return db.Count{}, err
 	}
-	sql, args, err := db.BuildCount(dialect, q, cols)
+	sql, args, err := db.BuildCount(d, q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
@@ -642,8 +648,12 @@ func (s *session) query(ctx context.Context, sql string, limit int, args ...any)
 // run executes a statement without a result set. Mutations are made synchronous so the UI
 // sees their effect at once; the setting is skipped for reads because readonly users may not set it.
 func (s *session) run(ctx context.Context, sql string, args ...any) (uint64, error) {
+	return s.runWith(ctx, ch.Settings{"mutations_sync": 1}, sql, args...)
+}
+
+func (s *session) runWith(ctx context.Context, set ch.Settings, sql string, args ...any) (uint64, error) {
 	var wrote atomic.Uint64
-	ctx = ch.Context(untimed{ctx}, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
+	ctx = ch.Context(untimed{ctx}, ch.WithSettings(set), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
 	err := s.c().Exec(ctx, sql, args...)
 	return wrote.Load(), err
 }
@@ -662,6 +672,9 @@ var rowsRe = regexp.MustCompile("(?i)^" + chWS + `(check|kill|backup|restore)\b`
 var outfileRe = regexp.MustCompile(`(?is)^` + chWS + `(select|with|from)\b.*\binto` + chWS1 + `outfile` + chWS + `'`)
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("clickhouse", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
 		if err := s.UseDatabase(ctx, m[1]+m[2]+m[3]); err != nil {
@@ -670,6 +683,9 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
 	db.YieldFor(s.server, "clickhouse", stmt)
+	if setLimitRe.MatchString(stmt) { // the user's own
+		s.setCount(false)
+	}
 	var res *db.Result
 	read := db.IsReadOnly("clickhouse", stmt)
 	if read || rowsRe.MatchString(stmt) {
@@ -714,6 +730,14 @@ func (s *session) invalidate() {
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.invalidate()
 	db.YieldCursors(s.server)
+	for _, st := range stmts {
+		if st.Convert == nil {
+			continue
+		}
+		if err := s.convertible(ctx, st.Convert); err != nil {
+			return db.NothingSaved(fmt.Errorf("nothing was changed, the values of %s do not fit or could not be tried: %w: %s", st.Convert.Column, err, st.Shown()))
+		}
+	}
 	for _, st := range stmts { // a mutation that matches nothing succeeds: ask before anything is sent
 		if st.Check == nil {
 			continue
@@ -726,7 +750,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return fmt.Errorf("nothing was sent: %w: %s", db.ErrRowGone, st.Shown())
 		}
 	}
-	for _, st := range stmts {
+	for i, together := 0, 1; i < len(stmts); i += together {
+		st := stmts[i]
+		if together = sameInsert(stmts[i:]); together > 1 {
+			if err := s.insertRows(ctx, stmts, i, i+together); err != nil {
+				return db.StoppedAt(i, err)
+			}
+			continue
+		}
 		if !rowMutation.MatchString(st.Text) { // DDL may change the columns Plan matches rows on
 			s.forgetRowCols()
 		}
@@ -738,11 +769,13 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		_, err := s.run(ctx, st.Text, st.Args...)
 		if err != nil && st.Check != nil {
 			err = s.afterFailedEdit(ctx, err, st.Check.Ref, before, berr == nil)
+		} else if err != nil && st.Convert != nil && ctx.Err() == nil {
+			err = s.unconvert(err, st.Convert)
 		} else if err != nil {
 			err = stopped(ctx, err)
 		}
 		if err != nil {
-			return fmt.Errorf("%s: %w", st.Shown(), err)
+			return db.StoppedAt(i, fmt.Errorf("%s: %w", st.Shown(), err))
 		}
 	}
 	return nil
@@ -844,7 +877,10 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 		typed[i].Set = make([]db.KeyVal, len(c.Set))
 		for j, kv := range c.Set {
-			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val)}
+			if why := db.ClickHouseHolds(types[kv.Col], kv.Val, s.serverZone); why != "" {
+				return nil, fmt.Errorf("column %q: %s", kv.Col, why)
+			}
+			typed[i].Set[j] = db.KeyVal{Col: kv.Col, Val: cellValue(types[kv.Col], kv.Val, s.serverZone)}
 		}
 		if c.Kind == db.Insert {
 			continue
@@ -879,6 +915,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out[i].Check = db.CheckOf(dialect, c)
 	}
 	return out, nil
+}
+
+// serverZone is the time zone of the columns that name none.
+func (s *session) serverZone() *time.Location {
+	if v, err := s.c().ServerVersion(); err == nil && v.Timezone != nil {
+		return v.Timezone
+	}
+	return time.UTC
 }
 
 // matchCols are the columns of ref that a row match must cover.

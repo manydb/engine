@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -148,7 +149,7 @@ func (w *Workspace) startPlan(p *planJob) tea.Cmd {
 }
 
 func (w *Workspace) cancelKey() string {
-	return orDefault(boundKey(w.a.d.Keys, "global", "cancel_query"), "cancel_query")
+	return orDefault(boundKey(w.a.d.Keys, "global", "cancel_queries"), "cancel_queries")
 }
 
 // planEdits prepares the statements of t's edits for a commit, or for a preview.
@@ -191,7 +192,33 @@ func (w *Workspace) planThen(plan func(sess db.Session) ([]db.Statement, error),
 
 // planExec prepares statements that come from no tab and sends them.
 func (w *Workspace) planExec(plan func(sess db.Session) ([]db.Statement, error), then func(err error) tea.Cmd) tea.Cmd {
-	return w.planThen(plan, func(stmts []db.Statement) tea.Cmd { return w.execute(stmts, then) })
+	return w.planThen(plan, func(stmts []db.Statement) tea.Cmd {
+		return w.askEmptied(stmts, func() tea.Cmd { return w.execute(stmts, then) })
+	})
+}
+
+// askEmptied names the tables that a truncate empties besides the one that was asked for, unless safe mode is about to show the
+// statements, which name them too. Its password form shows only the first few.
+func (w *Workspace) askEmptied(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
+	var also []string
+	for _, st := range stmts {
+		for _, t := range st.Empties {
+			if !slices.Contains(also, t) {
+				also = append(also, t)
+			}
+		}
+	}
+	if confirm, password := w.level.Gate(false); len(also) == 0 || confirm && !password || w.conn.ReadOnly {
+		return run()
+	}
+	o := w.origin(w.sess)
+	w.a.push(&confirmDlg{title: "Also empty " + plural(len(also), "table") + "?", lines: append([]string{"Cascade empties these too, because they refer to the truncated table:"}, also...), yes: "Truncate all", danger: true, onYes: func() tea.Cmd {
+		if why := o.moved(); why != "" {
+			return w.a.fail(errors.New("nothing was sent: " + why))
+		}
+		return run()
+	}})
+	return nil
 }
 
 // planAdmin is planExec for one operation on a database, a schema or an object.
@@ -203,7 +230,7 @@ func (w *Workspace) planAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]stri
 func (w *Workspace) sender() func([]db.Change, []db.Statement, func(err error) tea.Cmd) tea.Cmd {
 	o := w.origin(w.sess)
 	return func(changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
-		return w.executeOn(o.sess, o.moved, changes, stmts, then)
+		return w.executeOn(nil, o.sess, o.moved, changes, stmts, then)
 	}
 }
 
@@ -220,11 +247,18 @@ func (w *Workspace) planned(m plannedMsg) tea.Cmd {
 	} else if why := p.stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
 	}
-	if m.err != nil {
+	if m.err != nil && p.tab != nil && w.offerReload(p.tab, "Not sent: the row is not as it was loaded", m.err, p.began) {
+		return nil
+	}
+	var moved *tableMoved
+	if m.err != nil && !errors.As(m.err, &moved) {
 		return w.a.fail(m.err)
 	}
 	if strings.HasPrefix(w.a.toast, "preparing the statements…") {
 		w.a.toast = ""
+	}
+	if t, ok := p.tab.(*tableTab); ok && moved != nil {
+		return w.a.lateDialog(p.began, func() tea.Cmd { return t.askCarry(moved.now) })
 	}
 	return w.a.lateDialog(p.began, func() tea.Cmd { return p.use(m.stmts) })
 }

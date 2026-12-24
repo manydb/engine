@@ -44,6 +44,14 @@ func (s *Server) processes(ss *session, r *http.Request) (any, error) {
 	out := make([]map[string]any, len(l))
 	for i, p := range l {
 		out[i] = map[string]any{"id": p.ID, "user": p.User, "db": p.DB, "state": p.State, "elapsedMs": p.Elapsed.Milliseconds(), "query": p.Query}
+		if p.Idle {
+			out[i]["idle"] = true // the page opens the list after a cancel only for one that is not
+		}
+		if p.Ends {
+			out[i]["ends"] = p.Note // the page adds it to its question, and sends Ends with the kill
+		} else if p.Note != "" {
+			out[i]["note"] = p.Note // only added to the question
+		}
 	}
 	return map[string]any{"supported": true, "processes": out}, nil
 }
@@ -51,6 +59,7 @@ func (s *Server) processes(ss *session, r *http.Request) (any, error) {
 func (s *Server) killProcess(ss *session, r *http.Request) (any, error) {
 	var req struct {
 		ID        string
+		Ends      bool // the list had "ends" for it
 		Confirmed bool
 		Password  string
 	}
@@ -67,7 +76,7 @@ func (s *Server) killProcess(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
-	if err := pl.Kill(ctx, req.ID); err != nil {
+	if err := db.EndProcess(ctx, pl, req.ID, req.Ends); err != nil {
 		return nil, bad("%v", err)
 	}
 	ss.record("kill process "+req.ID, "gui", 0, "")

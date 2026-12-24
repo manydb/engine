@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -112,5 +113,27 @@ func TestM7CancelOpensTheProcessListWhileBusy(t *testing.T) {
 	h.want("Processes")
 	if len(h.connected) != n+1 {
 		t.Fatalf("connects %d -> %d", n, len(h.connected))
+	}
+}
+
+func (f *fakeSession) EndSession(ctx context.Context, id string) error {
+	return f.Kill(ctx, "ended "+id)
+}
+
+func TestProcessListEndsAnIdleTransaction(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.procs = []db.ProcessInfo{{ID: "7", User: "ann", State: "active", Elapsed: 5 * time.Second}, {ID: "8", User: "bob", State: "idle in transaction", Ends: true, Note: db.EndsNote}}
+	h.connect()
+	h.run("process_list")
+	h.press("space", "space")
+	h.press("k")
+	h.want("Kill 2 processes?")
+	h.want("8  runs nothing: Kill ends the session and rolls its transaction back")
+	if strings.Contains(h.screen(), "7  runs nothing") {
+		t.Error("said of a running statement, too")
+	}
+	h.press("y")
+	if strings.Join(h.fake.killed, ",") != "7,ended 8" {
+		t.Fatalf("killed %v", h.fake.killed)
 	}
 }

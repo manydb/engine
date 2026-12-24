@@ -3,7 +3,9 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/config"
 	"manydb/internal/db"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -110,5 +112,25 @@ func TestCheckTableDefRefusesInjection(t *testing.T) {
 	live := &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "f", Options: "ON DELETE COLUMNS 1,2"}}}
 	if err := checkTableDef("postgres", &db.TableDef{ForeignKeys: []db.ForeignKey{{Name: "g", Options: "ON DELETE COLUMNS 1,2"}}}, live); err != nil {
 		t.Error(err)
+	}
+}
+
+// SQLite allows a column without a type: it must not stop a change of another one.
+func TestStructurePlanUntypedColumn(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	p := "/api/sessions/" + e.open()
+	e.ok("POST", p+"/exec", map[string]any{"text": "create table u (id integer primary key, a, b text)"})
+	col := func(name, orig, typ string) map[string]any {
+		return map[string]any{"Name": name, "OrigName": orig, "Type": typ, "Nullable": orig != "id", "PK": orig == "id"}
+	}
+	old := map[string]any{"Name": "u", "Columns": []any{col("id", "id", "INTEGER"), col("a", "a", ""), col("b", "b", "TEXT")}}
+	plan := func(cols ...any) (int, any) {
+		return e.call("POST", p+"/structure/plan", map[string]any{"old": old, "new": map[string]any{"Name": "u", "Columns": cols}}, "tok")
+	}
+	if code, body := plan(col("id", "id", "INTEGER"), col("a", "a", ""), col("c", "b", "TEXT")); code != 200 || !strings.Contains(fmt.Sprint(body), `RENAME COLUMN "b" TO "c"`) {
+		t.Fatalf("%d %v", code, body)
+	}
+	if code, _ := plan(col("id", "id", "INTEGER"), col("a", "a", ""), col("b", "b", "TEXT"), col("n", "", "")); code != 400 {
+		t.Fatalf("a new column without a type: %d", code)
 	}
 }

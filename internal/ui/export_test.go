@@ -5,9 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -76,7 +76,6 @@ func TestM4ExportAllResultTabs(t *testing.T) {
 	h.fakeFormChoice("all", "true")
 	dir := t.TempDir()
 	setField(t, h, "path", filepath.Join(dir, "out.csv"))
-	h.wait = 300 * time.Millisecond
 	h.press("enter")
 	for _, n := range []string{"out-1.csv", "out-2.csv"} {
 		if b, err := os.ReadFile(filepath.Join(dir, n)); err != nil || len(b) == 0 {
@@ -164,10 +163,74 @@ func TestExportOfACutResultSaysSo(t *testing.T) {
 	h, _ := cursorHarness(t, 5)
 	h.run("export")
 	h.want("Only the first 2 rows are exported: the query returns more.")
-	h.press("esc")
+	h.want("-first-2-rows.csv")
+	setField(t, h, "path", filepath.Join(t.TempDir(), "part.csv"))
+	h.press("enter")
+	h.want("exported only the first 2 rows to ")
+	h.run("copy_column")
+	h.want("copied only the loaded 2 values of id: the query returns more")
 	h.run("load_more")
 	h.run("load_more")
 	h.run("export")
 	h.want("Export result")
 	h.wantNot("Only the first")
+	h.wantNot("-first-")
+	h.press("esc")
+	h.run("copy_column")
+	h.want("copied 5 values of id")
+}
+
+// An SQL file is only offered where the engine can read it back.
+func TestExportFormatsOfTheEngine(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	options := func() (formats []string, structure bool) {
+		t.Helper()
+		f, ok := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+		if !ok {
+			t.Fatalf("no form:\n%s", h.screen())
+		}
+		for _, fl := range f.fields {
+			if fl.Key == "format" {
+				formats = fl.Options
+			}
+			if fl.Key == "structure" {
+				structure = fl.Show(map[string]string{"format": "sql"})
+			}
+		}
+		h.press("esc")
+		return formats, structure
+	}
+	ref := db.ObjRef{Name: "customers", Kind: db.KindTable}
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "a"}}, HasRows: true}
+	for _, e := range []struct {
+		dialect        string
+		sql, structure bool
+	}{{"postgres", true, true}, {"partiql", true, false}, {"mongo", false, true}, {"redis", false, true}} {
+		h.a.ws().caps.Dialect = e.dialect
+		for what, open := range map[string]func(){"table": func() { h.pump(h.a.ws().exportAction()) }, "several": func() { h.pump(h.a.ws().exportTables([]db.ObjRef{ref})) }} {
+			open()
+			if f, s := options(); slices.Contains(f, "sql") != e.sql || s != e.structure {
+				t.Errorf("%s, %s: formats %v, structure %v", e.dialect, what, f, s)
+			}
+		}
+		h.a.ws().exportResultForm("panel", res, "sql") // the format a board's panel asks for
+		if f, _ := options(); slices.Contains(f, "sql") != e.sql {
+			t.Errorf("%s, panel: %v", e.dialect, f)
+		}
+	}
+}
+
+// A Parquet column that is binary because its values are of several kinds is named when the export ends.
+func TestExportNamesMixedColumns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "b"}}, Rows: [][]any{{"text"}, {[]byte{0, 0xff}}}, HasRows: true}
+	h.pump(h.a.ws().runExport(filepath.Join(t.TempDir(), "m.parquet"), export.Options{Format: "parquet"}, nil, db.FilterSet{}, res, false))
+	if l := h.a.ws().jobs; len(l) != 1 || l[0].err != nil {
+		t.Fatalf("jobs %+v", l)
+	}
+	if s := strings.Join(strings.Fields(h.screen()), " "); !strings.Contains(s, "text that is not UTF-8: b") {
+		t.Error(s)
+	}
 }

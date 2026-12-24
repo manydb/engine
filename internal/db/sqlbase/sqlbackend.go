@@ -39,8 +39,14 @@ type SQLOptions struct {
 	// ReturnsRows says whether a statement answers a row set; the others run through Exec so the affected row
 	// count is known. Nil = the first keyword decides (SELECT, WITH, SHOW, EXPLAIN, PRAGMA, ...).
 	ReturnsRows func(stmt string) bool
+	// Counted gives the number of rows that the server has counted so far for the statement which runs with ctx. Such a
+	// statement goes out as a query whatever its first word is: its text does not tell whether it answers with rows
+	// (T-SQL needs no ; between statements). Nil, or a nil answer = ReturnsRows decides.
+	Counted func(ctx context.Context) func() int64
 	// Affects says whether a statement's affected row count means anything. Nil = always.
 	Affects func(stmt string) bool
+	// NoCount: a statement that Affects denies says "Statement executed" instead of 0 rows.
+	NoCount bool
 	// Arg converts one bound value for the driver (after ConvertArg). Nil = as is.
 	Arg func(v any) any
 	// Savepoint joins a batch to the transaction open on a pinned connection. Nil = the engine has none to join.
@@ -58,7 +64,11 @@ type SQLOptions struct {
 	// LateCancel: the server commits a write by itself and may have done so when a cancel arrives, but answers the same
 	// either way, so the error of a cancelled write says that it may be saved.
 	LateCancel bool
-	Dialect    string // the db.Dialect name, to tell reads from writes
+	// Send is the text the server gets for a statement of the user (SQL Server's MERGE needs its ;). Nil = as it is.
+	Send func(stmt string) string
+	// Refuse says why a statement of the user cannot be sent (SQL Server's GO 3). Nil = nothing is refused.
+	Refuse  func(stmt string) error
+	Dialect string // the db.Dialect name, to tell reads from writes
 }
 
 // SQLBackend is a Backend over database/sql.
@@ -170,11 +180,14 @@ func (b *SQLBackend) Pin(ctx context.Context) (Backend, error) {
 var rowWords = map[string]bool{"SELECT": true, "WITH": true, "SHOW": true, "EXPLAIN": true, "DESCRIBE": true, "DESC": true, "VALUES": true,
 	"PRAGMA": true, "TABLE": true, "FROM": true, "SUMMARIZE": true, "EXEC": true, "EXECUTE": true, "CALL": true}
 
+// duckWords answer with rows on DuckDB, besides rowWords.
+var duckWords = map[string]bool{"PIVOT": true, "PIVOT_WIDER": true, "PIVOT_LONGER": true, "UNPIVOT": true}
+
 // FirstWord is the first keyword of a statement, upper-cased, after comments and opening parentheses.
 func FirstWord(stmt string) string {
 	s := stmt
 	for {
-		s = strings.TrimLeft(s, " \t\r\n(")
+		s = strings.TrimLeft(s, " \t\r\n("+db.BOM)
 		switch {
 		case strings.HasPrefix(s, "--"):
 			if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -183,8 +196,8 @@ func FirstWord(stmt string) string {
 			}
 			return ""
 		case strings.HasPrefix(s, "/*"):
-			if i := strings.Index(s, "*/"); i >= 0 {
-				s = s[i+2:]
+			if i := strings.Index(s[2:], "*/"); i >= 0 { // from behind the /*: "/*/" does not end itself
+				s = s[i+4:]
 				continue
 			}
 			return ""
@@ -210,20 +223,21 @@ func StripLead(stmt string) string {
 			}
 			s = strings.TrimSpace(s[i:])
 		case strings.HasPrefix(s, "/*"):
-			i := strings.Index(s, "*/")
+			i := strings.Index(s[2:], "*/")
 			if i < 0 {
 				return ""
 			}
-			s = strings.TrimSpace(s[i+2:])
+			s = strings.TrimSpace(s[i+4:])
 		default:
 			return strings.TrimSpace(strings.TrimSuffix(s, ";"))
 		}
 	}
 }
 
-// RowStatement is the default ReturnsRows: the first keyword, or a RETURNING / OUTPUT clause.
+// RowStatement is the default ReturnsRows: the first keyword (of a WITH the one behind its CTEs), or a RETURNING / OUTPUT clause.
 func RowStatement(dialect, stmt string) bool {
-	return rowWords[FirstWord(stmt)] || db.ReturnsRows(dialect, stmt)
+	w := FirstWord(stmt)
+	return dialect == "duckdb" && duckWords[w] || rowWords[w] && !(w == "WITH" && db.WithWrites(dialect, stmt)) || db.ReturnsRows(dialect, stmt)
 }
 
 // Drain reads what is left of a statement that writes. Closing the rows early cancels it on some servers, and they
@@ -241,6 +255,57 @@ func Drain(rows *sql.Rows) error {
 	}
 }
 
+// maxMore is how many results of one statement are kept after the first: a loop can send any number.
+const maxMore = 50
+
+// ReadMore is Drain that keeps the results after the first one in res.More, each with up to limit rows (0 = all).
+func ReadMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) error {
+	_, err := readMore(rows, res, limit, norm)
+	return err
+}
+
+// readMore also tells how many rows all the results had, those that were cut included.
+func readMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) (n int64, err error) {
+	left, last := 0, res
+	for {
+		if last != nil {
+			if n += int64(len(last.Rows)); last.Truncated { // the reader is one row ahead
+				n++
+			}
+		}
+		for rows.Next() { // what the limit cut
+			n++
+		}
+		if err := rows.Err(); err != nil {
+			return n, err
+		}
+		if !rows.NextResultSet() {
+			break
+		}
+		last = nil
+		types, err := rows.ColumnTypes()
+		if err != nil {
+			return n, fmt.Errorf("read columns: %w", err)
+		}
+		if len(types) == 0 {
+			continue
+		}
+		if len(res.More) == maxMore {
+			left++
+			continue
+		}
+		m, err := ReadRows(rows, types, limit, norm)
+		if err != nil {
+			return n, err
+		}
+		res.More, last = append(res.More, m), m
+	}
+	if left > 0 {
+		res.Message = strings.TrimSpace(fmt.Sprintf("%s\nThe statement answered with %d results; the last %d are not shown.", res.Message, left+maxMore+1, left))
+	}
+	return n, rows.Err()
+}
+
 func (b *SQLBackend) args(in []any) []any {
 	if b.Opts.Arg == nil || len(in) == 0 {
 		return in
@@ -252,7 +317,31 @@ func (b *SQLBackend) args(in []any) []any {
 	return out
 }
 
+func (b *SQLBackend) sent(text string) string {
+	if b.Opts.Send == nil {
+		return text
+	}
+	return b.Opts.Send(text)
+}
+
+// affected is r.RowsAffected. SQLite's driver has no result for a text it finds no statement in (a NUL byte ends the text for
+// it), and database/sql reads that one all the same.
+func affected(r sql.Result) (n int64, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the driver gave no result")
+		}
+	}()
+	return r.RowsAffected()
+}
+
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
+	if b.Opts.Refuse != nil {
+		if err := b.Opts.Refuse(text); err != nil {
+			return nil, err
+		}
+	}
+	text = b.sent(text)
 	var q Queryer = b.DB
 	if b.pinned {
 		if err := b.lock(ctx); err != nil {
@@ -291,7 +380,11 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	} else {
 		rowsBack = RowStatement(b.Opts.Dialect, text)
 	}
-	if !rowsBack {
+	var counted func() int64
+	if b.Opts.Counted != nil {
+		counted = b.Opts.Counted(ctx)
+	}
+	if !rowsBack && counted == nil {
 		run := q.ExecContext
 		if b.Opts.OwnTx && b.tx == nil && b.script == nil && !IsDDL(text) && db.TxVerb(b.Opts.Dialect, text) == 0 {
 			run = b.inOwnTx
@@ -300,14 +393,8 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		if err != nil {
 			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 		}
-		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
-		if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
-			n = 0
-		}
-		if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
-			return &db.Result{Message: "Statement executed"}, nil
-		}
-		return &db.Result{Affected: n, Message: AffectedMessage(n)}, nil
+		n, _ := affected(r) // some drivers cannot tell: 0 then
+		return b.done(text, n), nil
 	}
 	if !b.pinned && b.Opts.Locks != nil && b.Opts.Locks(text) {
 		ctx = db.OwnTx(ctx)
@@ -322,7 +409,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	defer cancel()
 	rows, err := q.QueryContext(qctx, text, args...)
 	if err != nil {
-		return nil, err
+		return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 	}
 	defer rows.Close()
 	types, err := rows.ColumnTypes()
@@ -332,7 +419,10 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	res := &db.Result{}
 	if len(types) == 0 { // a statement the keyword check took for a query (EXEC of a procedure without a result)
 		if err := Drain(rows); err != nil {
-			return nil, err
+			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
+		}
+		if !rowsBack {
+			return b.done(text, counted()), nil
 		}
 		res.Message = "OK"
 		return res, nil
@@ -343,9 +433,22 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 			res.Columns[i].Type = b.Opts.TypeName(res.Columns[i].Type)
 		}
 	}
-	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
-		if err := Drain(rows); err != nil {
+	if err == nil && (!db.IsReadOnly(b.Opts.Dialect, text) || db.SeveralReads(b.Opts.Dialect, text)) {
+		n, err := readMore(rows, res, limit, b.Opts.Normalize)
+		if err != nil {
 			return nil, err
+		}
+		if counted != nil && db.CountsBesideRows(text) {
+			if n = counted() - n; n > 0 {
+				res.Message = strings.TrimSpace(AffectedMessage(n) + "\n" + res.Message)
+			}
+		}
+		if b.Opts.TypeName != nil {
+			for _, m := range res.More {
+				for i := range m.Columns {
+					m.Columns[i].Type = b.Opts.TypeName(m.Columns[i].Type)
+				}
+			}
 		}
 		return res, nil
 	}
@@ -353,6 +456,20 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		cancel()
 	}
 	return res, err
+}
+
+// done is the result of a statement that answered without rows, n rows affected.
+func (b *SQLBackend) done(text string, n int64) *db.Result {
+	if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
+		if b.Opts.NoCount && n >= 0 {
+			return &db.Result{Message: "Statement executed"}
+		}
+		n = 0
+	}
+	if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
+		return &db.Result{Message: "Statement executed"}
+	}
+	return &db.Result{Affected: n, Message: AffectedMessage(n)}
 }
 
 // late marks the error of a cancelled write that no transaction (open: before it ran, or one that it began) holds back.
@@ -384,11 +501,16 @@ func (b *SQLBackend) inOwnTx(ctx context.Context, text string, args ...any) (sql
 
 // runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
 func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement, i int) error {
-	r, err := q.ExecContext(ctx, stmts[i].Text, b.args(stmts[i].Args)...)
+	if b.Opts.Refuse != nil {
+		if err := b.Opts.Refuse(stmts[i].Text); err != nil {
+			return err
+		}
+	}
+	r, err := q.ExecContext(ctx, b.sent(stmts[i].Text), b.args(stmts[i].Args)...)
 	if err != nil || b.Opts.CountsRows == nil {
 		return err
 	}
-	n, err := r.RowsAffected()
+	n, err := affected(r)
 	ck := db.CheckAfter(stmts, i, n)
 	if err != nil || ck == nil {
 		return nil
@@ -398,9 +520,9 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 		return fmt.Errorf("look for the row: %w", err)
 	}
 	defer rows.Close()
-	var found int64
+	found, into := ck.Numbers()
 	for rows.Next() {
-		if err := rows.Scan(&found); err != nil {
+		if err := rows.Scan(into...); err != nil {
 			return fmt.Errorf("look for the row: %w", err)
 		}
 	}
@@ -408,13 +530,14 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 		return fmt.Errorf("look for the row: %w", err)
 	}
 	rows.Close()
-	if found > 0 {
-		return nil
+	bad := ck.Judge(found)
+	if bad == nil || db.Stale(bad) != nil && b.Opts.Dialect != "mssql" { // there the count can be hidden, and what is compared is our own new value then
+		return bad
 	}
 	if sure, err := b.Opts.CountsRows(ctx, q, ck.Ref); err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	} else if sure {
-		return db.ErrRowGone
+		return bad
 	}
 	return nil
 }

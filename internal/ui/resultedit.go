@@ -2,7 +2,9 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,18 +94,20 @@ func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	})
 }
 
-func (t *queryTab) applyResultCols(m resultColsMsg) {
+func (t *queryTab) applyResultCols(m resultColsMsg) tea.Cmd {
 	if m.batch != t.batch || m.err != nil || m.idx >= len(t.res) {
-		return
+		return nil
 	}
 	rv := t.res[m.idx]
 	if rv.grid == nil {
-		return
+		return nil
 	}
 	t.ws.meta[m.ref] = m.cols
 	pk := map[string]bool{}
 	nPK := 0
+	computed := map[string]bool{}
 	for _, c := range m.cols {
+		computed[c.Name] = c.Generated()
 		if c.RowKey() { // a result row is only addressed by a key that is unique
 			pk[c.Name] = true
 			nPK++
@@ -112,16 +116,23 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 	have := map[string]bool{}
 	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
-		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
+		rv.grid.Cols[i].Filled, rv.grid.Cols[i].Computed = filled[rv.grid.Cols[i].Name], computed[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
 		}
 	}
+	rv.grid.fitHeaders()
 	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
-		rv.ref, rv.grid.Editable = &ref, true
+		rv.ref, rv.cols, rv.grid.Editable = &ref, m.cols, true
+		if keep := rv.keep; len(keep) > 0 {
+			rv.keep = nil
+			lost, gone := rv.grid.putBack(keep)
+			return t.ws.a.say("%s", orDefault(droppedEdits(lost, gone), rv.grid.afterReload(keep)))
+		}
 	}
+	return nil
 }
 
 func (t *queryTab) curResult() *resultView {
@@ -129,6 +140,43 @@ func (t *queryTab) curResult() *resultView {
 		return t.res[t.rc]
 	}
 	return nil
+}
+
+// detailGrid is the grid whose row the row-detail pane shows: the result on screen, nil when its rows are not.
+func (t *queryTab) detailGrid() *Grid {
+	if rv := t.curResult(); rv != nil && rv.grid != nil && !t.hideResults && t.rowsAway() == "" {
+		return rv.grid
+	}
+	return nil
+}
+
+func (t *queryTab) Detail() []string {
+	if g := t.detailGrid(); g != nil {
+		return rowDetail(g)
+	}
+	return nil
+}
+
+func (t *queryTab) DetailCol() int {
+	if g := t.detailGrid(); g != nil {
+		return g.col
+	}
+	return 0
+}
+
+func (t *queryTab) DetailInfo() string {
+	if g := t.detailGrid(); g != nil {
+		return detailInfo(g, t.curResult().cols)
+	}
+	return ""
+}
+
+func (t *queryTab) DetailKey(key string) tea.Cmd {
+	g := t.detailGrid()
+	if g == nil {
+		return nil
+	}
+	return detailKey(t.ws, g, key, func() tea.Cmd { return t.resultOnly("quick_look") }, func() tea.Cmd { return searchField(t.ws, g) })
 }
 
 func (t *queryTab) editableResult() *resultView {
@@ -165,9 +213,13 @@ func (t *queryTab) Dirty() bool {
 
 // unsaved: text or result edits that closing the tab throws away.
 func (t *queryTab) unsaved() bool {
-	if t.other != nil && strings.TrimSpace(t.other.Text()) != "" { // the unfocused pane's text is not saved with the tab: ask before closing
-		return true
-	}
+	return t.otherText() || t.pendingEdits()
+}
+
+// otherText: the unfocused pane has text, which is not saved with the tab: ask before closing.
+func (t *queryTab) otherText() bool { return t.other != nil && strings.TrimSpace(t.other.Text()) != "" }
+
+func (t *queryTab) pendingEdits() bool {
 	for _, r := range t.res {
 		if r.grid != nil && r.grid.HasPending() {
 			return true
@@ -200,6 +252,7 @@ func (t *queryTab) draft() (*draft, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
 		return nil, err
 	}
+	ch = db.CheckChanged(t.ws.caps.Dialect, t.ws.a.d.Cfg.Table.CheckChanged, ch, rv.cols)
 	sess := t.sess()
 	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
 }
@@ -243,19 +296,32 @@ func (t *queryTab) Commit() tea.Cmd {
 
 func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 	rv, idx := t.editableResult(), t.rc
-	return t.ws.executeOn(p.sess, p.stale, p.draft.edits.([]db.Change), stmts, func(err error) tea.Cmd {
+	return t.ws.executeOn(p.tab, p.sess, p.stale, p.draft.edits.([]db.Change), stmts, func(err error) tea.Cmd {
+		if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
+			rv.grid.Saved(saved)
+		}
+		var others tea.Cmd
+		if t.inTx { // the others see it when the transaction ends
+			t.writes = append(t.writes, rv.ref.Name)
+		} else if mayBeSaved(p.sess, stmts, err) {
+			others = t.ws.rowsChanged(nil, oneTable(*rv.ref))
+		}
 		if err != nil || t.closed {
-			return nil
+			return others
 		}
 		// refresh only this result in place so other results (and their edits) stay
-		rv.grid.DiscardPending()
-		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: rv.stmt}}, t.batch+1
+		rv.grid.AllSaved()
+		stmt, err := t.again(rv)
+		if err != nil {
+			return tea.Batch(others, t.ws.a.fail(fmt.Errorf("committed; %w", err)))
+		}
+		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: stmt}}, t.batch+1
 		if t.limit > 0 && rv.rows > t.limit { // grown by load more: refresh all of it
 			t.override = rv.rows
 		}
 		t.started = time.Now()
 		t.focusResults = true
-		return tea.Batch(t.next(), t.ws.a.did("committed %d statement(s)", len(stmts)))
+		return tea.Batch(t.next(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 	})
 }
 
@@ -272,6 +338,67 @@ func (t *queryTab) Discard() {
 	}
 }
 
+// wholeResultMsg is the rows of a result read again with every column of their table, for a copy of them (db.ReadWhole).
+type wholeResultMsg struct {
+	rv   *resultView
+	rows []*gridRow // the rows to copy
+	full *db.Result
+	at   []int // of the loaded ones among rows
+	err  error
+}
+
+// duplicateRows copies the selected rows, as tableTab.duplicateRows: columns the statement did not select are read first.
+func (t *queryTab) duplicateRows(rv *resultView) tea.Cmd {
+	g := rv.grid
+	rows := g.selectedRowPtrs()
+	shown, _, orig, _, err := g.toCopy(rows)
+	switch {
+	case err != nil:
+		return t.ws.a.fail(err)
+	case len(orig) == 0 || !db.RestColumns(t.ws.caps, rv.cols, rv.raw.Columns):
+		g.DuplicateRows()
+		return nil
+	case t.running:
+		return t.ws.a.say("a query is running; wait for it")
+	case t.otherNames() && !db.SameTable(*rv.ref, t.pin, t.ws.sess):
+		return t.ws.a.fail(db.ErrOtherNames)
+	}
+	sess, ref, cols := t.sess(), *rv.ref, rv.cols // the tab's own connection: its transaction may have written the rows
+	cmd, _ := t.ws.asyncCancel(t.id, func(ctx context.Context, _ db.Session) tea.Msg {
+		full, at, err := db.ReadWhole(ctx, sess, ref, cols, shown, orig)
+		return wholeResultMsg{rv: rv, rows: rows, full: full, at: at, err: err}
+	})
+	return tea.Batch(cmd, t.ws.a.say("reading the other columns of %d row(s)…", len(orig)))
+}
+
+// duplicateWhole makes the copies that duplicateRows wanted, all of them or none.
+func (t *queryTab) duplicateWhole(m wholeResultMsg) tea.Cmd {
+	if !slices.Contains(t.res, m.rv) { // run again meanwhile
+		return nil
+	}
+	if m.err != nil {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: the columns that are not in the result could not be read: %w", m.err))
+	}
+	g := m.rv.grid
+	_, loaded, _, idx, err := g.toCopy(m.rows)
+	if err != nil {
+		return t.ws.a.fail(err)
+	}
+	if k := slices.Index(m.at, -1); k >= 0 {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, run the query again", loaded[k]+1))
+	}
+	names, ok := g.duplicateFrom(idx, loaded, m.full, m.at, db.ServerFills(t.ws.caps.Dialect, m.rv.cols))
+	switch {
+	case !ok:
+		return nil
+	case len(names) == 0:
+		return t.ws.a.did("duplicated %d row(s)", len(idx))
+	}
+	return t.ws.a.did("duplicated %d row(s), with the unselected %s", len(idx), strings.Join(names, ", "))
+}
+
+const noResultPaste = "paste into the table tab; results take typed edits"
+
 // resultAction runs grid editing actions on an editable result.
 func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	rv := t.editableResult()
@@ -280,28 +407,43 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	}
 	g := rv.grid
 	g.FinishEdit(true) // an open inline editor would otherwise land in the row the action moves to
+	if len(g.Rows) == 0 && slices.Contains([]string{"duplicate_rows", "delete_rows", "set_value"}, name) {
+		return true, t.ws.a.say("there are no rows")
+	}
 	switch name {
 	case "add_row":
 		g.AddRow()
 	case "duplicate_rows":
-		g.DuplicateRows()
+		return true, t.duplicateRows(rv)
 	case "delete_rows":
 		g.DeleteRows()
 	case "set_value":
 		items := []pickItem{{Label: "NULL", Value: db.Null}, {Label: "DEFAULT", Value: db.Default}, {Label: "EMPTY", Value: db.Empty}}
-		items = append(items, setValueExtras()...)
-		t.ws.a.push(&pickerDlg{title: "Set value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd { return t.ws.a.pickSetValue(g, it.Value) }})
+		t.ws.a.pushSetValue(g, items)
 	case "paste_rows", "paste_cells":
-		return true, t.ws.a.say("paste into the table tab; results take typed edits")
+		return true, t.ws.a.say(noResultPaste)
 	default:
 		return false, nil
 	}
 	return true, nil
 }
 
-func resultHint(th Theme, rv *resultView) string {
-	if rv != nil && rv.grid != nil && rv.grid.Editable {
-		return th.chips("↵", "edit", "[ ]", "result tab", keymap.Display("ctrl+d")+" s", "commit", "Esc", "editor")
+func resultHint(th Theme, km *keymap.Map, rv *resultView) string {
+	switch {
+	case rv != nil && rv.isText():
+		return th.chips("↵", "read in full", "[ ]", "result tab", "p", "pin", "Esc", "editor")
+	case rv != nil && rv.chart:
+		return th.chips("b", "add to a board", "m", "message", "[ ]", "result tab", "p", "pin", "Esc", "editor")
 	}
-	return th.chips("↵", "quick look", "[ ]", "result tab", "p", "pin", "/", "find", "Esc", "editor")
+	if rv == nil || rv.grid == nil {
+		return th.chips("[ ]", "result tab", "Esc", "editor")
+	}
+	if rv.grid.Editing() {
+		return th.chips(cellEditKeys...)
+	}
+	enter := rv.grid.enterDoes(rv.grid.Editable)
+	if rv.grid.Editable {
+		return th.chips(keyIf("↵", enter), enter, "[ ]", "result tab", boundKey(km, keymap.Results, "commit"), "commit", "Esc", "editor")
+	}
+	return th.chips(keyIf("↵", enter), enter, "[ ]", "result tab", "p", "pin", "/", "find", "Esc", "editor")
 }

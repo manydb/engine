@@ -156,7 +156,7 @@ func (s *Server) importOpts(dialect string, req importReq) (importer.Options, er
 	default:
 		return importer.Options{}, bad("unknown import source %q", req.Source)
 	}
-	o := importer.Options{Source: importer.Source(req.Source), CSV: s.o.Cfg.CSV, Header: req.Header, Mapping: req.Mapping, CreateTable: req.CreateTable, Table: req.Ref}
+	o := importer.Options{Source: importer.Source(req.Source), CSV: s.cfg().CSV, Header: req.Header, Mapping: req.Mapping, CreateTable: req.CreateTable, Table: req.Ref}
 	if req.Delimiter != "" {
 		o.CSV.Delimiter = req.Delimiter
 	}
@@ -192,9 +192,11 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	o.Documents = db.DocumentJSON(ss.o.Sess.Caps().Dialect)
+	o.Delimiters = &importer.Delimiters{}
 	cols, rows, err := importer.PreviewContext(r.Context(), in, o, 100) // IO-7: a closed request stops the read
+	delims := map[string]any{"likelyDelimiter": o.Delimiters.Likely, "delimiterNote": o.Delimiters.Note()}
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, &apiErr{Code: 400, Msg: err.Error(), Extra: delims}
 	}
 	if cols == nil {
 		cols = []string{}
@@ -202,7 +204,8 @@ func (s *Server) importPreview(ss *session, r *http.Request) (any, error) {
 	if rows == nil {
 		rows = [][]string{}
 	}
-	return map[string]any{"columns": cols, "rows": rows}, nil
+	delims["columns"], delims["rows"] = cols, rows
+	return delims, nil
 }
 
 // importGate is the statement kinds an import will run, for the read-only and safe-mode checks.
@@ -254,6 +257,7 @@ func (s *Server) importStart(ss *session, r *http.Request) (any, error) {
 		title = "Run a SQL file"
 	}
 	j := &job{kind: "import", title: title}
+	o.Note = j.noted
 	start := time.Now()
 	id := ss.startJob(j, func(ctx context.Context) error {
 		defer cleanup()

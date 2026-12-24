@@ -145,6 +145,26 @@ func TestM8MultiSelectDeleteAndExport(t *testing.T) {
 	}
 }
 
+// manydb/web#266: one marked table is confirmed by its name: a search may hide it, and "1" does not say which table it is.
+func TestOneMarkedTableIsConfirmedByName(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.run("mark") // customers
+	h.run("sidebar_search")
+	h.typeText("orders")
+	h.press("enter")
+	h.run("truncate")
+	h.want("Truncate customers?")
+	setField(t, h, "confirm", "customers")
+	h.press("enter")
+	if len(h.fake.applied) != 1 || len(h.fake.applied[0]) != 1 || !strings.Contains(h.fake.applied[0][0].Text, "customers") {
+		t.Fatalf("applied %+v", h.fake.applied)
+	}
+	if len(h.a.ws().sb.marks) != 0 {
+		t.Fatal("marks clear after the action")
+	}
+}
+
 // T-P3-05: Esc on a changed connection form asks first; an unchanged one closes at once.
 func TestFlowConnectionFormAsksBeforeDiscarding(t *testing.T) {
 	h := newHarness(t, nil)

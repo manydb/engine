@@ -13,6 +13,7 @@ const (
 	LexPlain     = "plain"     // MySQL with NO_BACKSLASH_ESCAPES: a backslash is a character like any other
 	LexAnsi      = "ansi"      // MySQL with ANSI_QUOTES: "..." is a name, without escapes
 	LexMultibyte = "multibyte" // MySQL with a character set in which a backslash can be the second byte of a character
+	LexCockroach = "cockroach" // PostgreSQL's dialect read by CockroachDB: b'...' has backslash escapes
 	LexUnsure    = "unsure"    // the rules may have changed by the time the text runs: values are spelled to read the same under all
 )
 

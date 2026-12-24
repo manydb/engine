@@ -4,6 +4,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -157,15 +159,31 @@ func (e *Editor) text(row int) []rune {
 // cursorX is the cell of the cursor in its line.
 func (e *Editor) cursorX() int { return cellsOf(e.text(e.cur.row)[:e.cur.col]) }
 
-// moveRow moves the cursor to another line, to the character under the same cell.
+// goal is the cell that Up, Down, PgUp and PgDn go for: the one the first of them started from, so that a short line on
+// the way does not move the cursor sideways for good. It holds while the cursor and the text are what they left.
+type goal struct {
+	on  bool
+	x   int
+	at  pos
+	rev uint64
+}
+
+// moveRow moves the cursor to another line, to the character under the goal cell.
 func (e *Editor) moveRow(row int, extend bool) {
-	x, was := e.cursorX(), e.cur.row
+	g, was := e.goal, e.cur.row
+	if !g.on || g.at != e.cur || g.rev != e.rev {
+		g.x = e.cursorX()
+	}
 	e.move(row, e.cur.col, extend)
 	if e.cur.row != was {
-		e.cur.col = charAt(e.text(e.cur.row), x)
+		e.cur.col = charAt(e.text(e.cur.row), g.x)
 		e.scroll()
 	}
+	e.setGoal(g.x)
 }
+
+// setGoal keeps x as the cell the next move up or down goes for. goalUsed tells handleKey that this key is one of them.
+func (e *Editor) setGoal(x int) { e.goal, e.goalUsed = goal{true, x, e.cur, e.rev}, true }
 
 // scrollX moves the first shown character so that the cursor and a cell after it fit w cells.
 func (e *Editor) scrollX(w int) {
@@ -183,9 +201,27 @@ func (e *Editor) scrollX(w int) {
 	e.left = first
 }
 
+// foldNote is what the line above n folded lines ends with.
+func foldNote(n int) []rune {
+	if n == 0 {
+		return nil
+	}
+	return []rune(fmt.Sprintf(" … (%d lines)", n))
+}
+
+// wrapped is the screen rows of line r when lines are wrapped; folded is how many lines are folded under each line.
+func (e *Editor) wrapped(r int, folded map[int]int) [][2]int {
+	t, w := append(e.text(r), foldNote(folded[r])...), e.textW()
+	out := rows(t, w)
+	if last := out[len(out)-1]; r == e.cur.row && len(t) > 0 && e.cur.col == len(t) && cellsOf(t[last[0]:]) >= w {
+		out = append(out, [2]int{len(t), len(t)}) // the cursor sits just past a full row: it needs a row of its own
+	}
+	return out
+}
+
 // rowInWrap is the screen row of its line that the cursor is on when lines are wrapped.
-func (e *Editor) rowInWrap() int {
-	rs := rows(e.text(e.cur.row), e.textW())
+func (e *Editor) rowInWrap(folded map[int]int) int {
+	rs := e.wrapped(e.cur.row, folded)
 	for i, s := range rs {
 		if e.cur.col < s[1] {
 			return i

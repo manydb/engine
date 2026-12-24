@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -478,6 +479,9 @@ func TestCatalogDDLAndAdmin(t *testing.T) {
 	if _, err := s.PlanAdmin(db.OpRenameObject, db.ObjRef{Name: "v", Kind: db.KindView}, map[string]string{"new_name": "w"}); err == nil {
 		t.Error("renamed a view")
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 func TestReadOnly(t *testing.T) {
@@ -624,5 +628,28 @@ func TestTimestampInExponentForm(t *testing.T) {
 	got, _ := scalar("TIMESTAMP", "1.714979289123456E9").(time.Time)
 	if want := time.Date(2024, 5, 6, 7, 8, 9, 123456000, time.UTC); !got.Equal(want) {
 		t.Errorf("got %v", got.Format(time.RFC3339Nano))
+	}
+}
+
+// #860: the conditions on the columns that = does not compare.
+func TestKeyed(t *testing.T) {
+	types := map[string]string{"id": "INT64", "l": "ARRAY<STRUCT<k STRING, d DATE>>", "s": "STRUCT<a INT64>", "j": "JSON", "g": "GEOGRAPHY", "f": "FLOAT64", "e": "ARRAY<STRING>", "n": "STRUCT<a INT64>"}
+	got, err := keyed([]db.KeyVal{{Col: "id", Val: int64(1)}, {Col: "l", Val: `[{"k":"it's","d":"2024-01-02"}]`}, {Col: "s", Val: `{"a":1}`}, {Col: "j", Val: `{"x":1}`},
+		{Col: "g", Val: "POINT(1 2)"}, {Col: "f", Val: math.NaN()}, {Col: "e", Val: "[]"}, {Col: "n", Val: db.Null}}, types)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := db.PlanSQL(dialect, []db.Change{{Kind: db.Delete, ObjRef: db.ObjRef{Schema: "main", Name: "t"}, Key: got}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "DELETE FROM `main`.`t` WHERE `id` = ? AND TO_JSON_STRING(`l`) = TO_JSON_STRING(ARRAY<STRUCT<`k` STRING, `d` DATE>>[STRUCT<`k` STRING, `d` DATE>('it\\'s', DATE '2024-01-02')])" +
+		" AND TO_JSON_STRING(`s`) = TO_JSON_STRING(STRUCT<`a` INT64>(1)) AND TO_JSON_STRING(`j`) = TO_JSON_STRING(JSON '{\"x\":1}') AND ST_ASTEXT(`g`) = ? AND IS_NAN(`f`)" +
+		" AND (`e` IS NULL OR ARRAY_LENGTH(`e`) = 0) AND `n` IS NULL"
+	if st[0].Text != want || !reflect.DeepEqual(st[0].Args, []any{int64(1), "POINT(1 2)"}) {
+		t.Errorf("got  %s %v\nwant %s", st[0].Text, st[0].Args, want)
+	}
+	if _, err := keyed([]db.KeyVal{{Col: "s", Val: "•••"}}, types); err == nil || !strings.Contains(err.Error(), "cannot be found by its column s") {
+		t.Errorf("a value that is no record: %v", err)
 	}
 }

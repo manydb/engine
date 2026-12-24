@@ -594,6 +594,9 @@ func TestPlanAdmin(t *testing.T) {
 			t.Errorf("%s was planned", name)
 		}
 	}
+	if !s.Caps().NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 // A clone is the same table under another name, not only its rows.
@@ -687,7 +690,12 @@ func TestReadOnly(t *testing.T) {
 	if _, err := s.Exec(ctx, "SELECT count(*) FROM books", 0); err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{"DELETE FROM books", "DROP TABLE books", "PRAGMA journal_mode = DELETE", "WITH x AS (SELECT 1) DELETE FROM books", "SELECT 1; DELETE FROM books"} {
+	for _, r := range []string{"PRAGMA table_info(books)", "PRAGMA main.table_xinfo('books')", "PRAGMA index_list(books)", "PRAGMA foreign_keys", "PRAGMA integrity_check", "PRAGMA user_version", "PRAGMA journal_mode"} {
+		if res, err := s.Exec(ctx, r, 0); err != nil || !res.HasRows {
+			t.Errorf("read_only refused %q: %v", r, err)
+		}
+	}
+	for _, w := range []string{"DELETE FROM books", "DROP TABLE books", "PRAGMA journal_mode = DELETE", "PRAGMA user_version = 4", "PRAGMA foreign_keys(0)", "PRAGMA wal_checkpoint", "PRAGMA optimize", "WITH x AS (SELECT 1) DELETE FROM books", "SELECT 1; DELETE FROM books"} {
 		if _, err := s.Exec(ctx, w, 0); err == nil {
 			t.Errorf("read_only ran %q", w)
 		}
@@ -860,5 +868,63 @@ func TestWhichKeySQLiteFills(t *testing.T) {
 		if got := db.ServerFills("sqlite", cols)["id"]; got != want || filled != want {
 			t.Errorf("%s: ServerFills %v, SQLite filled it %v, want %v", def, got, filled, want)
 		}
+	}
+}
+
+// engine#766: rows of a query are read again by their key with every column, whatever the query makes of a time.
+func TestReadWhole(t *testing.T) {
+	s, _ := open(t, nil)
+	ctx := context.Background()
+	for _, q := range []string{"create table w1(id integer primary key, d date, b blob, n, ts datetime)", "create table w2(k text, i int, v text, primary key(k, i))",
+		"insert into w1 with recursive g(x) as (select 1 union all select x+1 from g where x < 250) select x, '2026-01-02', x'01ff', x, '2026-01-02T03:04:05Z' from g",
+		"insert into w2 values ('a', 1, 'p'), ('a', 2, 'q'), ('b', 1, null)"} {
+		if _, err := s.Exec(ctx, q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(table, stmt string) (*db.Result, *db.Result, []int) {
+		t.Helper()
+		ref := db.ObjRef{Name: table, Kind: db.KindTable}
+		cols, err := s.Columns(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.Exec(ctx, stmt, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !db.RestColumns(s.Caps(), cols, res.Columns) {
+			t.Error("the result has every column?")
+		}
+		if table == "w1" {
+			s.Exec(ctx, "update w1 set d = '2027-01-01' where id = 3", 0)
+			s.Exec(ctx, "update w1 set n = 'new' where id = 7", 0)
+			s.Exec(ctx, "delete from w1 where id = 9", 0)
+		}
+		var shown []string
+		for _, c := range res.Columns {
+			shown = append(shown, c.Name)
+		}
+		full, at, err := db.ReadWhole(ctx, s, ref, cols, shown, res.Rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res, full, at
+	}
+	res, full, at := read("w1", "select n, id, ts, d from w1 order by id desc")
+	for i, r := range res.Rows {
+		id := r[1].(int64)
+		if gone := id == 3 || id == 7 || id == 9; gone != (at[i] < 0) || !gone && (full.Rows[at[i]][0] != id || full.Rows[at[i]][1] == nil || db.FormatValue(full.Rows[at[i]][2]) != `\x01ff`) {
+			t.Fatalf("row %d: %d", id, at[i])
+		}
+	}
+	res, full, at = read("w2", "select i, k from w2 order by k desc, i desc")
+	for i, r := range res.Rows {
+		if at[i] < 0 || full.Rows[at[i]][0] != r[1] || full.Rows[at[i]][1] != r[0] {
+			t.Errorf("%v is %v", r, at[i])
+		}
+	}
+	if v := full.Rows[at[1]][2]; v != "q" {
+		t.Errorf("%v", v)
 	}
 }

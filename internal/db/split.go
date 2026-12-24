@@ -9,6 +9,10 @@ import (
 	"github.com/dop251/goja"
 )
 
+// BOM is the UTF-8 byte order mark that Windows programs put at the start of a file. It is not part of the SQL: SQLite
+// and DuckDB read it as a blank, PostgreSQL and MySQL as the start of a name.
+const BOM = "\uFEFF"
+
 // Stmt is one statement of an editor buffer. Start/End are byte offsets into the buffer.
 type Stmt struct {
 	Text       string // trimmed, includes leading comments
@@ -51,25 +55,45 @@ func Split(dialect, text string) []Stmt {
 // changes. terms[i] is the terminator in effect where statement i starts, so a file read in pieces can be split
 // from that statement on.
 func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
+	out, terms, _ = SplitPart(dialect, term, text)
+	return out, terms
+}
+
+// SplitPart is SplitTerm for the first part of a longer text. sure is how many of the statements are whole and stay as
+// they are whatever follows; the rest has to be split again with more text.
+func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int) {
+	defer stopPanic(func() { // one statement that nothing takes for a read
+		out, terms, sure = []Stmt{{Text: text, End: len(text)}}, []string{term}, 0
+	})
+	if rest := strings.TrimLeft(text, BOM); len(rest) < len(text) {
+		out, terms, sure = SplitPart(dialect, term, rest)
+		for i, marks := 0, len(text)-len(rest); i < len(out); i++ {
+			out[i].Start, out[i].End = out[i].Start+marks, out[i].End+marks
+		}
+		return out, terms, sure
+	}
 	if dialect == "redis" {
 		out = splitLines(text)
-		return out, slices.Repeat([]string{term}, len(out))
+		return out, slices.Repeat([]string{term}, len(out)), max(len(out)-1, 0)
 	}
 	if dialect == "elasticsearch" {
 		out = splitES(text)
-		return out, slices.Repeat([]string{term}, len(out))
+		return out, slices.Repeat([]string{term}, len(out)), max(len(out)-1, 0)
 	}
 	dialect, lex := cutLexer(dialect)
 	r := rulesFor(dialect)
 	pg := r.pg
+	var gos []int // SQL Server: the statements before each GO line
 	start, i, n := 0, 0, len(text)
 	body := bodyScan{dialect: dialect}
+	prev := tok{}            // influxql: the token before this one
 	depth, slash := 0, false // mongo: open brackets of the statement, and whether it has a / that was read as a division
 	flush := func(end int) {
 		seg := text[start:end]
-		if hasCode(dialect, seg) {
-			lead := len(seg) - len(strings.TrimLeftFunc(seg, unicode.IsSpace))
-			t := strings.TrimSpace(seg)
+		if !onlyBlank(dialect, seg) {
+			t := strings.TrimLeftFunc(seg, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' }) // the mark also stands between files put one after another
+			lead := len(seg) - len(t)
+			t = strings.TrimSpace(t)
 			s := Stmt{Text: t, Start: start + lead, End: start + lead + len(t)}
 			if mayHaveLabel(t) {
 				if m := labelRe.FindStringSubmatch(t); m != nil {
@@ -85,14 +109,18 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		case (dialect == "influxql" || dialect == "influxsql") && (c == 'I' || c == 'i') && len(text) > i+6 && strings.EqualFold(text[i:i+6], "INSERT") && !isWord(text[i+6]) && !hasCode(dialect, text[start:i]) &&
 			(dialect == "influxql" || !InfluxSQLInsert.MatchString(text[i:])):
 			i = linesEnd(text, i)
+		case dialect == "influxql" && c != ';':
+			end, t := influxToken(text, i, prev)
+			if t.s != "" {
+				prev = t
+			}
+			i = end
 		case dialect == "mongo" && c == '/' && i+1 < n && text[i+1] == '/': // JavaScript line comment; -- is an operator there
 			i = jsLineEnd(text, i)
 		case dialect != "mongo" && c == '-' && i+1 < n && text[i+1] == '-' && (dialect != "mysql" || i+2 >= n || text[i+2] == ' ' || text[i+2] == '\t' || text[i+2] == '\n' || text[i+2] == '\r'),
 			c == '#' && (dialect == "mysql" || dialect == "clickhouse" || dialect == "bigquery"),
 			r.slashes && c == '/' && i+1 < n && text[i+1] == '/':
-			for i < n && text[i] != '\n' && !(r.cr && text[i] == '\r') {
-				i++
-			}
+			i = lineEnd(text, i, r)
 		case c == '/' && i+1 < n && text[i+1] == '*':
 			depth := 1 // PostgreSQL nests block comments; MySQL and ClickHouse do not
 			i += 2
@@ -110,8 +138,6 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			}
 		case dialect == "mongo" && c == '/' && jsRegexEnd(text, i) > 0: // /re/ may contain // ; or quotes
 			i = jsRegexEnd(text, i)
-		case dialect == "influxql" && c == '/' && influxRegexEnd(text, i) > 0:
-			i = influxRegexEnd(text, i)
 		case r.qquote && c == '\'' && i > 0 && (text[i-1] == 'q' || text[i-1] == 'Q') && qQuoteEnd(text, i) > 0:
 			i = qQuoteEnd(text, i)
 		case r.triple && (c == '\'' || c == '"') && strings.HasPrefix(text[i:], strings.Repeat(string(c), 3)):
@@ -154,6 +180,7 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 		case (dialect == "oracle" || dialect == "mssql") && atLineStart(text, i) && batchLine(dialect, text, i) > 0:
 			// a line holding only / (Oracle) or GO (SQL Server) ends a block or batch and is not sent to the server
 			flush(i)
+			gos = append(gos, len(out))
 			i = batchLine(dialect, text, i)
 			start = i
 		case dialect == "mongo" && (c == '(' || c == '[' || c == '{'):
@@ -171,13 +198,17 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 			flush(i)
 			i += len(term)
 			start = i
-			depth, slash = 0, false
+			depth, slash, prev = 0, false, tok{}
 		default:
 			i++
 		}
 	}
 	flush(n)
-	return out, terms
+	if dialect == "mssql" { // its terminator is always ;
+		out, sure = joinBatches(text, out, gos)
+		return out, terms[:len(out)], sure
+	}
+	return out, terms, max(len(out)-1, 0)
 }
 
 // linesEnd is where the line protocol after an INSERT at i ends: at a semicolon outside a "text field". An apostrophe,
@@ -210,6 +241,9 @@ func mongoStatementEnds(seg string, depth int, slash bool) bool {
 	if t := strings.TrimSpace(seg); strings.HasPrefix(t, "{") { // a command document
 		seg = "(" + t + "\n)"
 	}
+	if longChain(seg) {
+		return false
+	}
 	defer func() { recover() }() // a parser panic: not complete
 	_, err := goja.Parse("", seg)
 	return err == nil
@@ -220,7 +254,7 @@ func splitLines(text string) []Stmt {
 	off := 0
 	for _, line := range strings.SplitAfter(text, "\n") {
 		t := strings.TrimSpace(line)
-		if t != "" && !strings.HasPrefix(t, "#") {
+		if strings.TrimLeftFunc(t, blank) != "" && !strings.HasPrefix(t, "#") {
 			lead := len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace))
 			out = append(out, Stmt{Text: t, Start: off + lead, End: off + lead + len(t)})
 		}
@@ -359,7 +393,12 @@ func batchLine(dialect, text string, i int) int {
 //   - mssql: CREATE / ALTER PROCEDURE, FUNCTION or TRIGGER runs to a GO line (or the end of the text)
 //   - mysql: CREATE PROCEDURE, FUNCTION, TRIGGER or EVENT ... BEGIN ...; END, so a body needs no DELIMITER
 //   - postgres: CREATE FUNCTION / PROCEDURE ... BEGIN ATOMIC ...; END, and the (...; ...) actions of CREATE RULE
+//   - mariadb (which is mysql here): IF, CASE, LOOP, WHILE, REPEAT, FOR and BEGIN NOT ATOMIC outside a routine, see flowBlock
+//   - bigquery, snowflake: the same blocks, BEGIN … END and routines, see flowBlock. A BigQuery script that starts with
+//     DECLARE, or can end at a RETURN or RAISE, runs to the end of the text
 //   - cql: BEGIN BATCH ...; APPLY BATCH
+//
+// The blocks of a T-SQL batch are put together afterwards, by joinBatches.
 //
 // It reads every part of a statement once and keeps the depth: a routine of thousands of statements read again from
 // its CREATE at each ';' took seconds.
@@ -371,6 +410,7 @@ type bodyScan struct {
 	kind    bodyKind
 	depth   int
 	began   bool // the BEGIN of the body was seen
+	flow    flowBlock
 }
 
 type bodyKind int
@@ -381,6 +421,7 @@ const (
 	blockBody          // BEGIN ... END
 	ruleBody           // PostgreSQL's parenthesised rule actions
 	cqlBatch
+	compound // statements that hold others: MariaDB, BigQuery, Snowflake
 )
 
 // open reports whether the statement that starts at start goes on after the ';' at end.
@@ -390,13 +431,24 @@ func (b *bodyScan) open(text string, start, end int) bool {
 		if !mayHaveBody(b.dialect, text[start:end]) {
 			return false
 		}
-		b.kind = bodyOf(b.dialect, upper(scan(b.dialect, text[start:end])))
+		seg := text[start:end]
+		if scripted(b.dialect) {
+			seg, b.flow.dialect = plainSpace(seg), b.dialect
+		}
+		b.kind = bodyOf(b.dialect, upper(scan(b.dialect, seg)))
 	}
 	if b.kind == noBody || b.kind == batchBody {
 		return b.kind == batchBody
 	}
-	up := upper(scan(b.dialect, text[b.next:end])) // a ';' outside strings and comments: no token spans two parts
+	part := text[b.next:end] // a ';' outside strings and comments: no token spans two parts
+	if scripted(b.dialect) {
+		part = plainSpace(part)
+	}
+	up := upper(scan(b.dialect, part))
 	b.next = end
+	if b.kind == compound {
+		return b.flow.read(up)
+	}
 	if b.kind == cqlBatch {
 		n := len(up)
 		return !(n >= 2 && up[n-2] == "APPLY" && up[n-1] == "BATCH")
@@ -435,13 +487,22 @@ func (b *bodyScan) open(text string, start, end int) bool {
 	return b.depth > 0 || b.dialect == "sqlite" && !b.began
 }
 
-var createHeadRe = regexp.MustCompile(`(?is)^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*.*?\*/)*(?:CREATE|ALTER)\b`)
+const gapRe = `(?is)^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*.*?\*/)*`
+
+var createHeadRe = regexp.MustCompile(gapRe + `(?:CREATE|ALTER)\b`)
+
+var myHeadRe = regexp.MustCompile(gapRe + "(?:(?:CREATE|ALTER|IF|CASE|LOOP|WHILE|REPEAT|FOR|BEGIN)\\b|[\\w$]+\\s*:|`)")
 
 // mayHaveBody is a cheap test, so that a dump's INSERTs are not scanned twice.
 func mayHaveBody(dialect, seg string) bool {
 	switch dialect {
-	case "mysql", "postgres":
+	case "mysql":
+		return myHeadRe.MatchString(seg)
+	case "postgres":
 		return createHeadRe.MatchString(seg)
+	case "bigquery", "snowflake":
+		up := upper(scanN(dialect, plainSpace(seg), 8))
+		return opensScript(dialect, up) || makesRoutine(dialect, up)
 	}
 	return dialect == "sqlite" || dialect == "oracle" || dialect == "mssql" || dialect == "cql"
 }
@@ -452,12 +513,18 @@ func bodyOf(dialect string, up []string) bodyKind {
 		return noBody
 	}
 	switch {
+	case dialect == "bigquery" && (up[0] == "DECLARE" || up[0] == "RETURN" || up[0] == "RAISE"): // a variable lives as long as the script
+		return batchBody
+	case scripted(dialect):
+		return compound // mayHaveBody asked for it
 	case dialect == "oracle" && len(up) == 1 && up[0] == "BEGIN": // BEGIN; opens no block, but a transaction on a pinned connection
 		return noBody
 	case dialect == "cql" && up[0] == "BEGIN":
 		return cqlBatch
 	case dialect == "oracle" && (up[0] == "BEGIN" || up[0] == "DECLARE" || up[0] == "WITH" && len(up) > 1 && (up[1] == "FUNCTION" || up[1] == "PROCEDURE")):
 		return batchBody
+	case dialect == "mysql" && opensMariaBlock(up):
+		return compound
 	case up[0] != "CREATE" && up[0] != "ALTER":
 		return noBody
 	}

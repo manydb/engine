@@ -344,3 +344,44 @@ func TestEditorSurvivesAnyText(t *testing.T) {
 		}
 	}
 }
+
+// #553: a value that the right edge of the grid cuts ends in …, whatever its type: 100000 must not read as 10.
+func TestCutValuesSaySo(t *testing.T) {
+	g := &Grid{Editable: true, H: 4}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "city"}, {Name: "amount"}, {Name: "ok"}, {Name: "day"}, {Name: "none"}, {Name: "last"}},
+		[][]any{{int64(1), "Amsterdam", int64(100000), true, "2024-12-31", nil, 1234.5}, {int64(2), "Ürümqi 日本", int64(-2000000), false, "2024-11-30", nil, int64(7)}})
+	for left := range g.Cols {
+		for g.W = 8; g.W < 90; g.W++ {
+			g.left = left
+			lines := strings.Split(ansi.Strip(g.View(Theme{}, false)), "\n")
+			for i, line := range lines[:3] {
+				if width(line) != g.W {
+					t.Fatalf("width %d: a line of %d cells: %q", g.W, width(line), line)
+				}
+				for k, cell := range strings.Split(line, "│")[1:] {
+					c, got := left+k, strings.TrimSpace(cell)
+					want := g.Cols[c].Name
+					if i > 0 {
+						want = cellDisplay(g.Rows[i-1].Cur[c], 99)
+					} else {
+						got = strings.TrimPrefix(got, "⚷")
+					}
+					if cell != "" && got != want && (!strings.HasSuffix(got, "…") || !strings.HasPrefix(want, strings.TrimSuffix(got, "…"))) {
+						if i == 0 && g.Cols[c].PK && cell == "⚷" {
+							continue
+						}
+						t.Errorf("width %d, from column %d: %q is shown for %q", g.W, left+1, got, want)
+					}
+				}
+			}
+		}
+	}
+	g.W, g.left = 26, 0 // the gutter, id, city, and what is left of amount
+	if got := strings.Split(ansi.Strip(g.View(Theme{}, false)), "\n")[1]; !strings.HasSuffix(got, "│10…") {
+		t.Errorf("%q", got)
+	}
+	g.GoCol(2, false) // the cursor brings the column into view as a whole
+	if got := g.View(Theme{}, false); !strings.Contains(got, "100000") {
+		t.Errorf("%q", got)
+	}
+}

@@ -39,7 +39,7 @@ func (s *Server) setSafeMode(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "the safe mode changed for this session only: connections.toml could not be read (" + err.Error() + ")"}
 	}
 	for i, c := range s.o.Conns {
-		if c.Name == ss.conn.Name && c.Source == "" { // source connections live in their own files
+		if c.Name == ss.name() && c.Source == "" { // source connections live in their own files
 			s.o.Conns[i].SafeMode = string(lvl)
 			if s.o.ConnPath != "" {
 				own, _, _ := s.splitSources(s.o.Conns)

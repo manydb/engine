@@ -20,7 +20,7 @@ func TestTypeName(t *testing.T) {
 		{"VARCHAR2", 40, 10, "C", nil, nil, "VARCHAR2(10 CHAR)"}, {"VARCHAR2", 40, 40, "B", nil, nil, "VARCHAR2(40)"},
 		{"NVARCHAR2", 80, 40, "C", nil, nil, "NVARCHAR2(40)"}, {"RAW", 16, 0, "", nil, nil, "RAW(16)"},
 		{"NUMBER", 22, 0, "", nil, nil, "NUMBER"}, {"NUMBER", 22, 0, "", int64(10), int64(0), "NUMBER(10)"}, {"NUMBER", 22, 0, "", int64(10), int64(2), "NUMBER(10,2)"},
-		{"NUMBER", 22, 0, "", "8", nil, "NUMBER(8)"}, {"FLOAT", 22, 0, "", int64(126), nil, "FLOAT"}, {"FLOAT", 22, 0, "", int64(53), nil, "FLOAT(53)"},
+		{"NUMBER", 22, 0, "", nil, int64(0), "NUMBER(*,0)"}, {"NUMBER", 22, 0, "", nil, int64(2), "NUMBER(*,2)"}, {"NUMBER", 22, 0, "", "8", nil, "NUMBER(8)"}, {"FLOAT", 22, 0, "", int64(126), nil, "FLOAT"}, {"FLOAT", 22, 0, "", int64(53), nil, "FLOAT(53)"},
 		{"TIMESTAMP(6)", 11, 0, "", nil, int64(6), "TIMESTAMP(6)"}, {"DATE", 7, 0, "", nil, nil, "DATE"}, {"CLOB", 4000, 0, "", nil, nil, "CLOB"},
 	} {
 		if got := typeName(c.typ, c.length, c.char, c.used, c.p, c.s); got != c.want {
@@ -62,6 +62,11 @@ func TestColumnAndModifySQL(t *testing.T) {
 	}
 	if got := columnSQL(db.Column{Name: "N", Type: "VARCHAR2(5)", Default: "'x'", HasDef: true, Nullable: true}); got != `"N" VARCHAR2(5) DEFAULT 'x'` {
 		t.Errorf("default: %s", got)
+	}
+	for extra, want := range map[string]string{"INVISIBLE": `"I" NUMBER INVISIBLE DEFAULT 7`, "GENERATED ALWAYS AS (1) VIRTUAL INVISIBLE": `"I" NUMBER INVISIBLE GENERATED ALWAYS AS (1) VIRTUAL`} {
+		if got := columnSQL(db.Column{Name: "I", Type: "NUMBER", Default: "7", HasDef: true, Nullable: true, Extra: extra}); got != want {
+			t.Errorf("%s: %s", extra, got)
+		}
 	}
 	old := db.Column{Name: "A", Type: "NUMBER(5)", Nullable: true, Default: "0"}
 	for _, c := range []struct {
@@ -119,6 +124,9 @@ func TestAdminRefusals(t *testing.T) {
 	if _, _, err := admin(nil, db.OpRenameObject, db.ObjRef{Name: "T", Kind: db.KindTable}, nil); err == nil {
 		t.Error("rename without a name")
 	}
+	if !engine.Caps.NoDatabases {
+		t.Error("the menus offer to create a database, which is refused")
+	}
 }
 
 func TestZonesAndBoundValues(t *testing.T) {
@@ -156,5 +164,43 @@ func TestZonesAndBoundValues(t *testing.T) {
 	}
 	if got, ok := bound("RAW(16)", `\x00ff`).([]byte); !ok || len(got) != 2 {
 		t.Errorf("raw %v", got)
+	}
+}
+
+// What is sent must mean the same whatever ALTER SESSION SET NLS_... the user ran.
+func TestValuesDoNotDependOnTheSession(t *testing.T) {
+	set := []db.KeyVal{{Col: "D", Val: "2024-03-04 00:00:00"}, {Col: "N", Val: "1.5"}, {Col: "I", Val: "15"}, {Col: "Z", Val: "2024-03-04 01:02:03 -03:00"}}
+	types := map[string]string{"D": "DATE", "N": "NUMBER(10,2)", "I": "NUMBER", "Z": "TIMESTAMP(6) WITH TIME ZONE"}
+	set, err := db.TypeValues("oracle", types, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := []db.KeyVal{{Col: "D", Val: keyed("DATE", `"D"`, bound("DATE", time.Date(2024, 3, 4, 0, 0, 0, 0, time.UTC)))}, {Col: "N", Val: keyed("NUMBER", `"N"`, "-0.5")}, {Col: "E", Val: keyed("DATE", `"E"`, nil)}}
+	st, err := db.PlanSQL(dialect, []db.Change{{Kind: db.Update, ObjRef: db.ObjRef{Name: "T"}, Set: set, Key: key}})
+	const want = `UPDATE "T" SET "D" = TO_DATE('2024-03-04 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), "N" = 1.5, "I" = '15', "Z" = TO_TIMESTAMP_TZ('2024-03-04 01:02:03.0 -03:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM') ` +
+		`WHERE "D" = TO_DATE('2024-03-04 00:00:00', 'YYYY-MM-DD HH24:MI:SS') AND "N" = -0.5 AND "E" IS NULL`
+	if err != nil || st[0].Display != want {
+		t.Errorf("%s %v", st[0].Display, err)
+	}
+	if st[0].Args[1] != 1.5 || !strings.Contains(st[0].Text, `"N" = :2`) { // the rows of an import share the statement
+		t.Errorf("%s %v", st[0].Text, st[0].Args)
+	}
+	if v := db.OracleValue("NUMBER", "1234567890123456.75"); v != db.Expr("1234567890123456.75") { // more digits than a float64 holds
+		t.Errorf("%#v", v)
+	}
+}
+
+// Oracle takes the NOT NULL of a DEFAULT ON NULL away with it.
+func TestModifyDefaultOnNull(t *testing.T) {
+	old := db.Column{Name: "A", Type: "NUMBER", Default: "ON NULL 7", HasDef: true}
+	for def, want := range map[string]string{"ON NULL 8": `ALTER TABLE T MODIFY ("A" DEFAULT ON NULL 8)`, "8": `ALTER TABLE T MODIFY ("A" DEFAULT 8); ALTER TABLE T MODIFY ("A" NOT NULL)`,
+		"": `ALTER TABLE T MODIFY ("A" DEFAULT NULL); ALTER TABLE T MODIFY ("A" NOT NULL)`} {
+		got, err := modifyColumn("T", old, db.Column{Name: "A", Type: "NUMBER", Default: def})
+		if err != nil || strings.Join(got, "; ") != want {
+			t.Errorf("%q: %q %v, want %s", def, got, err, want)
+		}
+	}
+	if got, _ := modifyColumn("T", old, db.Column{Name: "A", Type: "NUMBER", Default: "8", Nullable: true}); len(got) != 1 || got[0] != `ALTER TABLE T MODIFY ("A" DEFAULT 8)` {
+		t.Errorf("made nullable as well: %q", got)
 	}
 }

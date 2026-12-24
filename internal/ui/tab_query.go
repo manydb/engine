@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -23,6 +24,7 @@ type resultView struct {
 	title   string
 	grid    *Grid
 	msg     string
+	hint    string // the line of msg about its parameters (paramsHint), shown also when msg does not fit
 	isErr   bool
 	hasRows bool
 	took    time.Duration
@@ -38,15 +40,20 @@ type resultView struct {
 	grown   db.Grown   // puts the later pages below the rows that are there
 	page    int        // rows of the first page: how many load more reads from the cursor
 	limit   int        // row limit this result was fetched with when "load more" raised it
+	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
-	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
+	cols       []db.Column  // of ref
+	on         [2]string    // the database and schema that a bare table name was looked up in (readOn)
+	keep       []pendingRow // edits of the result that this one replaces, for when its rows can be edited (reloadKeeping)
+	otherNames bool         // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
 type queryTab struct {
 	ws           *Workspace
 	id           int
 	name         string
+	restored     bool // it came back from the last time: saved again also with auto_save_tabs = first
 	ed           *Editor
 	other        *Editor // split_down: the second editor of the stack; ed is always the focused one
 	fileEd       *Editor // the editor that holds file's text (split_down/swap move the focus, not the file)
@@ -59,23 +66,30 @@ type queryTab struct {
 	running bool
 	cancel  context.CancelFunc
 	queue   []db.Stmt
+	before  string // the statement of this run that was sent last
 	batch   int
 	started time.Time
 	limit   int
 	status  string
+	said    int // App.toastSeq of the last message about what this tab ran (own)
+
+	selKey   selKey // the selection that selCount counts the statements of (runs)
+	selCount int
 
 	cols       map[string][]string    // refKey (schema.table as written) -> column names (autocomplete)
 	schemaObjs map[string][]db.Object // lower-case schema -> its objects, for shop.<table> outside the sidebar's schema
 
 	find     finder // keys for the completion that the sidebar does not list
 	loading  map[string]bool
-	savedAs  string // path of the saved query this tab edits (auto-save)
+	savedAs  string  // path of the saved query this tab edits (auto-save)
+	savedSQL *string // what the file of savedAs held when it was last read or written; the writes to it run one by one and keep it
 	lastAuto string
 	autoBusy bool // a write to savedAs is on its way (updateSaved)
 	firstErr int  // index of the first failed result in this batch, -1 if none
 	replace  int  // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
 	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
+	keep     bool              // the re-run in place of result replace gets its pending edits
 	more     bool              // the re-run in place of result replace is a load more
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
@@ -86,6 +100,7 @@ type queryTab struct {
 	at       db.Stmt           // the statement sent last
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
+	writes   []string          // statements that wrote, which the tabs of their tables have not heard of yet (noteWrite)
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
 	moved    bool              // a statement changed what table names mean on pin (db.MovesNames)
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
@@ -94,6 +109,8 @@ type queryTab struct {
 	resBarW  int               // the cells the result tabs had when last drawn, for clicks on them
 	sum      *batchSummary     // a run of more than summaryOver statements keeps one summary instead of a result tab each
 	names    textNames         // the tables and qualifiers the editor text names, kept until the text changes (see named)
+
+	fileRaw atomic.Pointer[string] // the file's bytes as last read or written; for the jobs that write it
 }
 
 // textNames is what completion and prefetch read out of the whole editor text.
@@ -232,6 +249,8 @@ func (t *queryTab) complete(prefix string) []Candidate {
 		}
 	}
 	cfg := t.ws.a.d.Cfg.Editor
+	on := t.ws.sess.CurrentSchema()
+	var others []db.Object // of the schemas that bare names are not looked up in
 	for _, o := range t.ws.sb.objs {
 		fn := o.Kind == db.KindFunction || o.Kind == db.KindProcedure
 		if fn && !cfg.CompleteFunctions || !fn && !cfg.CompleteTables {
@@ -245,9 +264,21 @@ func (t *queryTab) complete(prefix string) []Candidate {
 			all = append(all, c)
 			continue
 		}
+		if on != "" && o.Schema != "" && o.Schema != on {
+			others = append(others, o)
+			continue
+		}
 		add(o.Name, string(o.Kind))
 		if cfg.PrefixSchema && o.Schema != "" {
 			all[len(all)-1].Insert = o.Schema + "." + o.Name
+		}
+	}
+	for _, o := range others { // a bare name would be another table, or none
+		if n := len(all); !seen[strings.ToLower(o.Name)] {
+			add(o.Name, string(o.Kind))
+			all[n].Insert = o.Schema + "." + o.Name
+		} else {
+			add(o.Schema+"."+o.Name, string(o.Kind))
 		}
 	}
 	for _, key := range t.named().refs {
@@ -285,6 +316,7 @@ func (t *queryTab) complete(prefix string) []Candidate {
 
 type colsLoadedMsg struct {
 	name string
+	on   string // the schema a bare name was looked up in
 	cols []string
 }
 
@@ -303,7 +335,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 	names := t.named()
 	for _, sc := range names.quals {
 		if _, ok := t.schemaObjs[sc]; ok || t.loading["schema:"+sc] || strings.EqualFold(sc, t.ws.sb.schema) || len(cmds) >= 3 ||
-			!slices.ContainsFunc(t.ws.sb.schemas, func(s string) bool { return strings.EqualFold(s, sc) }) {
+			!slices.ContainsFunc(t.ws.sb.openable(), func(s string) bool { return strings.EqualFold(s, sc) }) {
 			continue
 		}
 		t.loading["schema:"+sc] = true
@@ -357,7 +389,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 			if err != nil {
 				names = nil
 			}
-			return colsLoadedMsg{name: key, cols: names}
+			return colsLoadedMsg{name: key, on: cur, cols: names}
 		}))
 	}
 	return tea.Batch(cmds...)
@@ -406,6 +438,7 @@ type queryDoneMsg struct {
 	pinned db.Session // BEGIN pinned a connection for this statement (adoptPin takes it)
 	on     string     // the database it ran on: the tab may have a connection of its own
 	cursor db.Cursor  // the rest of a cut result, still open
+	note   string     // what was done about a failure (db.DropFailedCopy)
 }
 
 // drop closes what a result nobody will show has open.
@@ -424,15 +457,15 @@ func (t *queryTab) lexer() string { return t.sess().Caps().Lexer() }
 func (t *queryTab) runCurrent() tea.Cmd {
 	stmts := t.currentStmts()
 	if stmts == nil {
-		return t.ws.a.say("nothing to run")
+		return t.run(nil) // it says so
 	}
 	return t.run(stmts)
 }
 
 // currentStmts is what run_current runs: the selection's statements, else the statement under the cursor (nil: none).
 func (t *queryTab) currentStmts() []db.Stmt {
-	if sel := t.ed.Selection(); strings.TrimSpace(sel) != "" {
-		return db.Split(t.lexer(), sel)
+	if st, ok := t.selectedStmts(); ok {
+		return st
 	}
 	if s, ok := t.ed.CurrentStatement(); ok {
 		return []db.Stmt{s}
@@ -440,39 +473,101 @@ func (t *queryTab) currentStmts() []db.Stmt {
 	return nil
 }
 
-func (t *queryTab) runAll() tea.Cmd {
-	return t.run(db.Split(t.lexer(), t.ed.Text()))
+// allStmts is what run_all runs: the selection's statements too, else every statement (runScope in the web's runscope.ts).
+func (t *queryTab) allStmts() []db.Stmt {
+	if st, ok := t.selectedStmts(); ok {
+		return st
+	}
+	return db.Split(t.lexer(), t.ed.Text())
 }
+
+// selectedStmts are the statements of the selection; ok is false without one, or when it holds only blanks.
+func (t *queryTab) selectedStmts() (st []db.Stmt, ok bool) {
+	sel := t.ed.Selection()
+	if strings.TrimSpace(sel) == "" {
+		return nil, false
+	}
+	return db.Split(t.lexer(), sel), true
+}
+
+// selKey is what the text of a selection depends on.
+type selKey struct {
+	ed        *Editor
+	rev       uint64
+	from, cur pos
+	block     bool
+	vmode     rune
+	lexer     string
+}
+
+// runs names what run_current would run, for the hint next to its key, with a shorter form for a narrow window. A
+// selection is always named: it may reach beyond the screen. sel: it is one, and run_all would run the same.
+func (t *queryTab) runs() (what, short string, sel bool) {
+	what, short = "run statement at cursor", "run statement"
+	if !t.ed.HasSelection() {
+		return what, short, false
+	}
+	now := selKey{ed: t.ed, rev: t.ed.rev, cur: t.ed.cur, lexer: t.lexer(), vmode: t.ed.vim.vmode}
+	if from := cmp.Or(t.ed.blk, t.ed.anchor); from != nil {
+		now.from, now.block = *from, t.ed.blk != nil
+	}
+	if now != t.selKey { // counted once per selection: the bar is drawn with every frame
+		t.selKey, t.selCount = now, -1
+		if st, ok := t.selectedStmts(); ok {
+			t.selCount = len(st)
+		}
+	}
+	if t.selCount < 0 { // only blanks: not taken for a selection
+		return what, short, false
+	}
+	return "run selection (" + plural(t.selCount, "statement") + ")", "run selection", true
+}
+
+func (t *queryTab) runAll() tea.Cmd { return t.run(t.allStmts()) }
 
 func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 	if len(stmts) == 0 {
-		return t.ws.a.say("nothing to run")
+		return t.own(func() tea.Cmd { return t.ws.a.say("nothing to run") })
 	}
 	if t.running {
-		return t.ws.a.say("a query is already running; cancel it first")
+		return t.own(func() tea.Cmd { return t.ws.a.say("a query is already running; cancel it first") })
 	}
 	if t.ws.a.d.Cfg.Editor.QueryParams {
 		if names := t.paramNames(stmts); len(names) > 0 {
-			return t.askVars(stmts, t.paramFormat(), func(vals map[string]string, format string) tea.Cmd { return t.runBound(t.bindAs(stmts, vals, format)) })
+			return t.askVars(stmts, t.paramFormat(), func(vals map[string]string, format string) tea.Cmd { return t.runWith(stmts, vals, format) })
 		}
 	}
 	return tea.Batch(t.runBound(stmts), t.paramsOffHint(stmts))
 }
 
 func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
+	if t.ws.sends(t) { // the results would go, with the edits that are being sent
+		return t.ws.a.say("%s", t.ws.sending())
+	}
 	stmts = db.FinishRoutineSwap(t.ws.caps.Dialect, stmts)
 	var gated []db.Statement
 	for _, s := range stmts {
 		gated = append(gated, db.Statement{Text: s.Text})
 	}
+	var lost []*resultView // edited results that the user agreed to lose
 	go_ := func() tea.Cmd {
 		return t.leaves(stmts, func() tea.Cmd {
-			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.start(stmts) })
+			return t.own(func() tea.Cmd { // it may refuse them
+				return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
+			})
 		})
 	}
+	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
-		if !r.pinned && r.grid != nil && r.grid.HasPending() {
-			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: go_})
+		if edited(r) {
+			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+				for _, r := range t.res {
+					if edited(r) {
+						lost = append(lost, r)
+					}
+				}
+				return go_()
+			}})
 			return nil
 		}
 	}
@@ -489,12 +584,21 @@ func (t *queryTab) CancelWork() tea.Cmd {
 	return t.Cancel()
 }
 
-func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
+func (t *queryTab) start(stmts []db.Stmt) tea.Cmd { return t.startOver(stmts, nil) }
+
+// startOver runs stmts; the edits of lost go when the run is not refused, also when result_mode = append keeps the results.
+func (t *queryTab) startOver(stmts []db.Stmt, lost []*resultView) tea.Cmd {
 	if t.running || t.closed {
 		return nil
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
+	}
+	if t.said > 0 && t.said == t.ws.a.toastSeq {
+		t.ws.a.toast = ""
+	}
+	for _, r := range lost {
+		r.grid.DiscardPending()
 	}
 	t.closeCursors()
 	var keep []*resultView // pinned results stay; everything else is replaced (result_mode = append keeps all)
@@ -503,12 +607,12 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.more, t.grow, t.sum = -1, false, false, nil
+	t.replace, t.more, t.grow, t.keep, t.sum = -1, false, false, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
 	t.running, t.queue, t.res, t.rc, t.status, t.firstErr = true, stmts, keep, max(0, len(keep)-1), "", -1
-	t.override = 0
+	t.override, t.before = 0, ""
 	_, pinnable := t.ws.sess.(db.Pinner)
 	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
 	// with SET or a temporary table in it gets one for as long as it runs.
@@ -529,7 +633,8 @@ func (t *queryTab) next() tea.Cmd {
 		return tea.Batch(t.releaseAutoPin(), t.closeSlowPrompt())
 	}
 	s := t.queue[0]
-	t.queue, t.at = t.queue[1:], s
+	before := t.before
+	t.queue, t.at, t.before = t.queue[1:], s, s.Text
 	ctx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
 	ws, sess, batch, tab, limit, gen := t.ws, t.sess(), t.batch, t.id, t.limit, t.ws.gen
@@ -554,12 +659,18 @@ func (t *queryTab) next() tea.Cmd {
 			sess, done.pinned = p, p
 		}
 		start := time.Now()
-		if summary {
-			done.res, done.err = sess.Exec(ctx, s.Text, limit)
-		} else {
-			done.res, done.cursor, done.err = db.ExecCursor(ctx, sess, s.Text, limit)
-		}
+		done.err = safely(func() (err error) {
+			if summary {
+				done.res, err = sess.Exec(ctx, s.Text, limit)
+			} else {
+				done.res, done.cursor, err = db.ExecCursor(ctx, sess, s.Text, limit)
+			}
+			return err
+		})
 		done.took, done.on = time.Since(start), sess.CurrentDatabase()
+		if done.err != nil {
+			done.note = db.DropFailedCopy(sess, before, s.Text)
+		}
 		return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 	}
 }
@@ -604,8 +715,8 @@ func (t *queryTab) adoptPin(m queryDoneMsg) tea.Cmd {
 // Close cancels a running statement when the tab goes away.
 func (t *queryTab) Close() {
 	if text := t.ed.Text(); t.ws.a.d.Cfg.Editor.AutoSaveQueries && t.autoBusy && text != t.lastAuto && t.savedAs != "" { // typed while the last auto-save was on its way
-		st, path := t.ws.a.d.Queries, t.savedAs
-		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, nil) // a failure is told when manydb ends
+		st, path, held := t.ws.a.d.Queries, t.savedAs, t.savedSQL
+		t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.UpdateFrom(path, *held, text) }, nil) // a failure is told when manydb ends
 	}
 	t.closed = true
 	t.closeCursors()
@@ -630,12 +741,27 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
 	t.running = false
-	t.override, t.replace, t.more, t.grow = 0, -1, false, false
+	t.override, t.replace, t.more, t.grow, t.keep = 0, -1, false, false, false
 	t.status = "cancelled"
-	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
+	return tea.Batch(t.closeSlowPrompt(), t.own(func() tea.Cmd { return t.ws.a.say("query cancelled") }))
 }
 
 func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
+	return t.own(func() tea.Cmd { return t.handleMsg(msg) })
+}
+
+// own notes that the message on the status line, if do leaves one, is about what this tab ran: the next run takes it away
+// (startOver), or the error of a statement would stand beside the success of the corrected one.
+func (t *queryTab) own(do func() tea.Cmd) tea.Cmd {
+	seq := t.ws.a.toastSeq
+	cmd := do()
+	if t.ws.a.toastSeq != seq {
+		t.said = t.ws.a.toastSeq
+	}
+	return cmd
+}
+
+func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 	switch m := msg.(type) {
 	case queryTimeoutMsg:
 		if m.batch != t.batch || !t.running {
@@ -660,8 +786,13 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 	case explainMsg:
 		return t.showExplain(m)
 	case resultColsMsg:
-		t.applyResultCols(m)
+		return t.applyResultCols(m)
+	case wholeResultMsg:
+		return t.duplicateWhole(m)
 	case colsLoadedMsg:
+		if m.on != t.ws.sess.CurrentSchema() { // the name is another table by now
+			return nil
+		}
 		t.cols[m.name] = m.cols
 		delete(t.loading, m.name)
 	case schemaObjsMsg:
@@ -672,6 +803,7 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 		delete(t.loading, "schema:"+m.schema)
 	case queryDoneMsg:
 		pinNote := t.adoptPin(m)
+		t.noteWrite(m)
 		if m.batch != t.batch {
 			m.pinned = nil // adoptPin closed it
 			m.drop()
@@ -679,9 +811,10 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 				t.status = "cancelled, but see the message"
 				t.ws.a.errorDialog("The cancel came too late", errors.New(note))
 			}
-			return nil
+			return t.tellWrites()
 		}
-		return tea.Batch(pinNote, t.statementDone(m))
+		done := t.statementDone(m)
+		return tea.Batch(pinNote, done, t.tellWrites())
 	case pageDoneMsg:
 		return t.pageDone(m)
 	default:
@@ -694,7 +827,11 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 
 // statementDone shows one statement's result and starts the next statement of the batch.
 func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
-	t.ws.recordCommit(m.on, t.typed(m.stmt), "editor", m.took, m.err, "", "")
+	if sql := t.typed(m.stmt); t.sensitive() {
+		t.ws.log(sql, m.took, m.err)
+	} else {
+		t.ws.recordOn(m.on, sql, "editor", m.took, m.err)
+	}
 	if m.res != nil {
 		for _, l := range strings.Split(m.res.Message, "\n") {
 			if noticeRe.MatchString(l) {
@@ -703,9 +840,10 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	left := ""
-	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && (db.MovesNames(d, m.stmt.Text) || db.SwitchesDatabase(d, m.stmt.Text)) {
-		left, t.queue = db.NotRun(len(t.queue)), nil
+	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && db.HaltsRun(d, m.stmt.Text) {
+		left, t.queue = db.NotRun(d, m.stmt.Text, len(t.queue)), nil
 	}
+	left = strings.TrimSpace(left + "\n" + m.note)
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m, left)
 	}
@@ -713,6 +851,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		return t.regrown(m)
 	}
 	rv := t.toResult(m)
+	if rv.hint = t.paramsHint(m); rv.hint != "" {
+		rv.msg += "\n" + rv.hint
+	}
 	if left != "" {
 		rv.msg += "\n" + left
 	}
@@ -722,9 +863,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
-		old, more := t.res[t.replace], t.more
-		t.more = false
-		if more && m.err != nil { // the rows that are there stay
+		old, more, keep := t.res[t.replace], t.more, t.keep
+		t.more, t.keep = false, false
+		if (more || keep) && m.err != nil { // the rows that are there stay
 			t.running, t.queue, t.rc, t.override, t.replace = false, nil, t.replace, 0, -1
 			t.cancel()
 			return tea.Batch(t.closeSlowPrompt(), t.ws.a.fail(m.err))
@@ -738,16 +879,35 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
 			rv.page = old.page
 		}
+		if keep && old.grid != nil {
+			rv.keep = old.grid.pendingRows()
+		}
+		if old.grid != nil && rv.grid != nil {
+			if spots := old.grid.landing(); spots != nil && len(old.grid.Cols) == len(rv.grid.Cols) {
+				rv.grid.W, rv.grid.H, rv.grid.col = old.grid.W, old.grid.H, old.grid.col
+				rv.grid.goToSpot(spots)
+			}
+		}
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
 		t.focusResults = true
 		return tea.Batch(t.makeEditable(t.rc), t.closeSlowPrompt(), note)
 	}
+	at := len(t.res)
 	t.res = append(t.res, rv)
 	if m.err != nil && t.firstErr < 0 {
-		t.firstErr = len(t.res) - 1
+		t.firstErr = at
 	}
-	t.rc = len(t.res) - 1
+	t.rc = at
+	if m.res != nil {
+		for i, r := range m.res.More {
+			next := t.toResult(queryDoneMsg{stmt: m.stmt, res: r, took: m.took})
+			if next.follows = true; m.stmt.Label != "" {
+				next.title = fmt.Sprintf("%s (%d)", m.stmt.Label, i+2)
+			}
+			t.res = append(t.res, next)
+		}
+	}
 	if t.firstErr >= 0 {
 		t.rc = t.firstErr // show the failure, not whatever ran after it
 	}
@@ -755,7 +915,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		t.queue = nil
 	}
 	t.status = tookStr(time.Since(t.started)) // the run bar adds the statement and failure counts
-	cmd := tea.Batch(t.next(), t.makeEditable(len(t.res)-1))
+	cmd := tea.Batch(t.next(), t.makeEditable(at))
 	if !t.running && m.err != nil && len(t.res) == 1 {
 		return tea.Batch(cmd, t.ws.a.fail(m.err))
 	}
@@ -767,7 +927,7 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 	if title == "" {
 		title = fmt.Sprintf("Query %d", len(t.res)+1)
 	}
-	rv := &resultView{title: title, took: m.took, stmt: m.stmt.Text}
+	rv := &resultView{title: title, took: m.took, stmt: m.stmt.Text, on: t.readOn()}
 	if m.err != nil {
 		rv.isErr, rv.msg = true, m.err.Error()
 		return rv
@@ -820,10 +980,10 @@ func (t *queryTab) Input(msg tea.Msg) tea.Cmd {
 			}
 			return nil
 		case "ctrl+v":
-			return tea.ReadClipboard
+			return t.ws.a.readClip()
 		case "esc":
-			t.ed.anchor, t.ed.blk = nil, nil
-			t.ed.vimEsc()
+			t.ed.Handle(m) // first: Vim's visual mode, a started command (d, 3, g) and the ":" line end with it, and the completion list
+			t.ed.dropSel()
 			return nil
 		}
 	}
@@ -842,7 +1002,7 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave(), t.ws.keepTabs())
 }
 
 // autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.
@@ -851,7 +1011,7 @@ func (t *queryTab) autoSave() tea.Cmd {
 	if t.savedAs == "" || !t.ws.a.d.Cfg.Editor.AutoSaveQueries || t.autoBusy || text == t.lastAuto {
 		return nil
 	}
-	return t.updateSaved(text, func(err error) tea.Cmd {
+	return t.updateSaved(text, false, func(err error) tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
@@ -859,12 +1019,49 @@ func (t *queryTab) autoSave() tea.Cmd {
 	})
 }
 
-// updateSaved writes text to the saved query of the tab.
-func (t *queryTab) updateSaved(text string, done func(error) tea.Cmd) tea.Cmd {
-	st, path := t.ws.a.d.Queries, t.savedAs
+// edits makes the tab write to the saved query at path, whose file holds sql; text is what the tab has.
+func (t *queryTab) edits(path, sql, text string) {
+	t.savedAs, t.savedSQL, t.lastAuto = path, &sql, text
+}
+
+// updateSaved writes text to the saved query of the tab. When its file no longer holds what was read or written last,
+// it asks first, unless force is set.
+func (t *queryTab) updateSaved(text string, force bool, done func(error) tea.Cmd) tea.Cmd {
+	st, path, held := t.ws.a.d.Queries, t.savedAs, t.savedSQL
 	t.autoBusy, t.lastAuto = true, text
-	return t.ws.a.offWrite("queries", "the saved query "+path, func() error { return st.Update(path, text) }, func(err error) tea.Cmd {
+	changed := false
+	return t.ws.a.offWrite("queries", "the saved query "+path, func() error {
+		var err error
+		if force {
+			err = st.Update(path, text)
+		} else {
+			err = st.UpdateFrom(path, *held, text)
+		}
+		if errors.Is(err, store.ErrChanged) {
+			changed = true
+			return nil // asked about below: nothing is lost yet
+		}
+		if err == nil {
+			*held = text
+		}
+		return err
+	}, func(err error) tea.Cmd {
 		t.autoBusy = false
+		if changed {
+			name := strings.TrimSuffix(path, ".sql")
+			t.ws.a.push(&confirmDlg{title: "The saved query " + name + " has another text now. Overwrite it?",
+				lines: []string{"It is not the text this tab opened or saved last: something else changed it.", "Overwriting it replaces that text with the text of this tab."},
+				yes:   "Overwrite", danger: true,
+				onYes: func() tea.Cmd { return t.updateSaved(text, true, done) },
+				onNo: func() tea.Cmd {
+					if !t.ws.a.d.Cfg.Editor.AutoSaveQueries || t.savedAs != path {
+						return nil
+					}
+					t.savedAs = "" // or the next key would ask again
+					return t.ws.a.say("this tab no longer writes to %s: save it under another name to keep its text", name)
+				}})
+			return nil
+		}
 		return done(err)
 	})
 }
@@ -882,9 +1079,12 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 			return nil
 		case tea.KeyPressMsg:
 			if m.Keystroke() == "ctrl+v" {
-				return tea.ReadClipboard
+				return t.ws.a.readClip()
 			}
 		}
+	}
+	if _, ok := msg.(tea.PasteMsg); ok && rv.grid != nil {
+		return t.ws.a.say(noResultPaste)
 	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
@@ -909,7 +1109,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		t.focusResults = false
 		return nil
 	case "m":
-		rv.msgView = !rv.msgView
+		rv.msgView, rv.chart = !rv.msgView, false // one thing at a time takes the place of the rows
 		return nil
 	case "s":
 		if rv.msgView {
@@ -928,6 +1128,9 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		t.ws.a.push(&textViewDlg{title: title, danger: rv.isErr, lines: strings.Split(marks(strings.ReplaceAll(rv.msg, "\r\n", "\n")), "\n"),
 			actions: []viewAction{{Key: "c", Label: "c: copy", Do: func() tea.Cmd { return setClip(rv.msg) }}}})
 		return nil
+	}
+	if why := t.rowsAway(); why != "" {
+		return t.ws.a.say("%s", why)
 	}
 	g := rv.grid
 	if g == nil {
@@ -964,18 +1167,16 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 	case "c":
 		return t.copyOut(g.CopyCells(FmtPlain, "result"), "cells")
 	case "y":
-		return t.copyOut(g.CopyRows(FmtCSV, "result"), "rows")
+		return t.copyOut(g.CopyRows(FmtPlain, "result"), "rows")
 	case "e":
-		if g.Editable {
-			g.StartEdit()
+		if g.Editable && !g.StartEdit() && g.fixed() != nil {
+			return t.ws.a.fail(g.fixed())
 		}
 	case "enter":
-		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted {
+		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted && g.fixed() == nil {
 			return editCellInPopover(t.ws, g)
 		}
-		if v, ok := g.CursorValue(); ok {
-			t.ws.a.push(t.ws.a.newQuickLookValue(g.Cols[g.col].Name, v, nil))
-		}
+		return t.resultOnly("quick_look")
 	}
 	return nil
 }
@@ -1000,6 +1201,14 @@ func (t *queryTab) findIn(rv *resultView, dir int) tea.Cmd {
 
 func (t *queryTab) copyOut(text, what string) tea.Cmd {
 	return t.ws.a.copyCells(t.curResult().grid, text, what)
+}
+
+func (t *queryTab) copyColumn(rv *resultView) tea.Cmd {
+	more := ""
+	if rv.trunc {
+		more = "the query returns more"
+	}
+	return t.ws.a.copyColumn(rv.grid, more)
 }
 
 func (t *queryTab) Action(name string) (bool, tea.Cmd) {
@@ -1069,7 +1278,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "variables":
 		return true, t.editVars()
-	case "chart", "load_more", "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column", "column_menu":
+	case "chart", "load_more", "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column", "column_menu", "quick_look":
 		return true, t.resultOnly(name)
 	case "select_next_occurrence", "select_all_occurrences", "vim_mode", "invisibles":
 		return true, t.ws.a.say("%s", t.ed.extra(name))
@@ -1121,7 +1330,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "cleanup_variables":
 		n := len(t.ws.vars)
-		t.ws.vars = nil
+		t.ws.vars, t.ws.varRuns = nil, nil
 		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil
@@ -1159,7 +1368,7 @@ func (t *queryTab) pickLimit() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: label, Value: n})
 	}
-	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, sel: itemAt(items, t.limit), onPick: func(it pickItem, _ bool) tea.Cmd {
 		t.limit = it.Value.(int)
 		t.ws.a.d.State.SetRowLimit(t.ws.conn.Name, t.limit)
 		return nil
@@ -1195,8 +1404,8 @@ func (t *queryTab) addToQueries() tea.Cmd {
 				if !whole {
 					return nil
 				}
-				t.savedAs, t.lastAuto = q.Path, text // the whole buffer was saved: keep auto-saving it
-				return t.autoSave()                  // what was typed meanwhile
+				t.edits(q.Path, text, text) // the whole buffer was saved: keep auto-saving it
+				return t.autoSave()         // what was typed meanwhile
 			})
 		})
 	}).checked(savedQueryName))
@@ -1211,16 +1420,19 @@ func (t *queryTab) saveAs() tea.Cmd {
 		}
 		text := t.ed.Text()
 		return t.ws.a.ifFree(func() tea.Cmd {
-			ed := t.ed
-			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, func(err error) tea.Cmd {
+			saved := func(err error) tea.Cmd {
 				if err != nil {
 					return t.ws.a.fail(err)
 				}
-				if t.file != "" && path == t.file {
-					t.fileText, t.fileEd = text, ed
-				}
 				return t.ws.a.did("saved %s", path)
-			})
+			}
+			if t.file != "" && path == t.file {
+				return t.writeFrom(t.ed, false, saved)
+			}
+			if t.file != "" && t.ed == t.fileEditor() { // a copy of the file: with its line ends
+				text = likeFile(*t.fileRaw.Load(), text)
+			}
+			return t.ws.a.offWrite(path, path, func() error { return writeFile(path, text) }, saved)
 		}, path)
 	}))
 	return nil
@@ -1257,10 +1469,19 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	if t.limit > 0 {
 		limit = fmt.Sprintf("limit %d", t.limit)
 	}
-	left := th.chips(key("run_current"), "run", key("run_all"), "run all", key("set_limit"), limit)
-	if t.ws.a.d.Cfg.Editor.RunDefault == "all" { // [editor] run_default: the first chip is what the run button does
-		left = th.chips(key("run_all"), "run", key("run_current"), "run current", key("set_limit"), limit)
+	what, short, sel := t.runs()
+	bar := func(what string, more ...string) string { // what: what run_current would run now
+		if one, all := key("run_current"), key("run_all"); sel && one != "" && all != "" { // both keys run the selection
+			return th.chip(one) + " " + th.chips(append([]string{all, what}, more...)...)
+		} else if sel {
+			return th.chips(append([]string{one + all, what}, more...)...)
+		}
+		if t.ws.a.d.Cfg.Editor.RunDefault == "all" { // [editor] run_default: the first chip is what the run button does
+			return th.chips(append([]string{key("run_all"), "run all", key("run_current"), what}, more...)...)
+		}
+		return th.chips(append([]string{key("run_current"), what, key("run_all"), "run all"}, more...)...)
 	}
+	left := bar(what, key("set_limit"), limit)
 	status := ""
 	switch {
 	case t.running:
@@ -1270,6 +1491,9 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	case t.status != "":
 		failed, count := 0, len(t.res)
 		for _, r := range t.res {
+			if r.follows {
+				count--
+			}
 			if r.isErr {
 				failed++
 			}
@@ -1291,20 +1515,26 @@ func (t *queryTab) runBar(th Theme, W int) string {
 		status = " " + status
 	}
 	gap := W - width(left) - width(status) - 2
+	less := []string{bar(short, key("set_limit"), limit), bar(short)} // for a narrow window
+	if sel {
+		// how many statements it has says more than the limit
+		less[0] = bar(what)
+	}
+	for _, less := range less {
+		if gap < 1 {
+			left = less
+			gap = W - width(left) - width(status) - 2
+		}
+	}
 	if gap < 1 {
 		return fit(left, W)
 	}
 	return left + " " + th.Border.Render(strings.Repeat("─", gap)) + status + " "
 }
 
-// editorKey is the prefixed key bound to an editor action, as shown in hints ("C-d ↵").
+// editorKey is the key bound to an editor action, as shown in hints ("C-d ↵"); "" when unbound.
 func (t *queryTab) editorKey(action string) string {
-	for _, b := range t.ws.a.d.Keys.Bindings(keymap.Editor) {
-		if b.Action == action {
-			return strings.Replace(keymap.Display(t.ws.a.d.Keys.Prefix)+" "+keymap.Display(b.Key), "Enter", "↵", 1)
-		}
-	}
-	return "?"
+	return strings.Replace(boundKey(t.ws.a.d.Keys, keymap.Editor, action), "Enter", "↵", 1)
 }
 
 // tookStr rounds a duration to what a person reads: 455µs, 1.5ms, 1.23s.
@@ -1322,20 +1552,45 @@ func plural(n int, word string) string {
 	if n == 1 {
 		return "1 " + word
 	}
+	switch end := word[len(word)-1:]; {
+	case end == "s" || end == "x" || strings.HasSuffix(word, "ch") || strings.HasSuffix(word, "sh"):
+		word += "e"
+	case end == "y" && !strings.ContainsAny(word[len(word)-2:], "aeou"):
+		word = word[:len(word)-1] + "ie"
+	}
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
 // isText is whether the result shows text in place of rows: an error, the messages, or what a statement without rows did.
 func (rv *resultView) isText() bool { return rv.isErr || rv.msgView || !rv.hasRows }
 
+// rowsAway is what the current result shows in place of its rows and the key that goes back to them; "" = the rows.
+func (t *queryTab) rowsAway() string {
+	switch rv := t.curResult(); {
+	case rv == nil || rv.isErr || !rv.hasRows:
+	case rv.msgView:
+		return "the message is shown, not the rows: m goes back to them"
+	case rv.chart:
+		return "the chart is shown, not the rows: " + orDefault(t.chartKey(), "the chart action") + " goes back to them"
+	}
+	return ""
+}
+
+// chartKey toggles the chart.
+func (t *queryTab) chartKey() string { return boundKey(t.ws.a.d.Keys, keymap.Results, "chart") }
+
 // Hint is shown in the frame's bottom edge.
 func (t *queryTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
-		return resultHint(th, t.curResult())
+		return resultHint(th, t.ws.a.d.Keys, t.curResult())
 	}
 	// run, run all and the limit are on the run bar under the editor; the border carries the next steps
 	km := t.ws.a.d.Keys
-	return th.chips(boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query", boundKey(km, keymap.Editor, "beautify"), "beautify", boundKey(km, keymap.Editor, "explain"), "explain")
+	next := []string{boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query"}
+	if t.ws.caps.Editor == "sql" {
+		next = append(next, boundKey(km, keymap.Editor, "beautify"), "beautify")
+	}
+	return th.chips(append(next, boundKey(km, keymap.Editor, "explain"), "explain")...)
 }
 
 // resWidths are the widths of the result tabs, as resultsView draws them.
@@ -1349,7 +1604,10 @@ func (t *queryTab) resWidths() []int {
 
 func (t *queryTab) resultsView(th Theme, W, H int) string {
 	if len(t.res) == 0 {
-		msg := th.Dim.Render("run a statement with ") + th.chip(t.editorKey("run_current"))
+		msg := th.Dim.Render("run a statement")
+		if k := t.editorKey("run_current"); k != "" {
+			msg = th.Dim.Render("run a statement with ") + th.chip(k)
+		}
 		if t.running {
 			msg = th.Warn.Render("⏳ ") + th.Dim.Render("running…")
 		}
@@ -1368,14 +1626,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if r.isErr { // the mark keeps the tab's background; on an idle tab it also takes the error color
 			mark := st.Render(" ✗")
 			if i != t.rc {
-				mark = th.Err.Inherit(st).Render(" ✗")
+				mark = th.on(st, th.Err).Render(" ✗")
 			}
 			label = mark + label
 		}
 		if r.pinned {
 			mark := st.Render(" ◆")
 			if i != t.rc {
-				mark = th.Warn.Inherit(st).Render(" ◆")
+				mark = th.on(st, th.Warn).Render(" ◆")
 			}
 			label = mark + label
 		}
@@ -1412,7 +1670,7 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		}
 		lines = append(lines, "", "  "+th.Dim.Render("m: back to the rows   s: save as text"))
 	case rv.hasRows && rv.chart:
-		lines = append(lines, chartLines(th, rv, W, H)...)
+		lines = append(lines, chartLines(th, rv, t.chartKey(), W, H)...)
 	case rv.hasRows:
 		msgLine := rv.msg != "" && H > 3 // notices of a statement that also returned rows
 		rv.grid.W, rv.grid.H = W, H-boolInt(msgLine)
@@ -1440,7 +1698,14 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		if !t.focusResults {
 			key = boundKey(t.ws.a.d.Keys, keymap.Global, "focus_down") + " ↵"
 		}
-		out[H] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
+		at := H
+		if hint := wordWrap(rv.hint, W-6); rv.hint != "" && len(hint)+3 < H { // the servers with the longest messages would hide it
+			at -= len(hint)
+			for i, l := range hint {
+				out[at+1+i] = "    " + th.Dim.Render(l)
+			}
+		}
+		out[at] = fit("  "+th.Dim.Render("… "+plural(cut, "more line")+"  ")+th.chips(key, "all of it"), W)
 	}
 	for len(out) < H+1 {
 		out = append(out, strings.Repeat(" ", W))

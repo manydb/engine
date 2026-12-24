@@ -14,7 +14,9 @@ func (ss *session) color() string { return ss.connection().Color }
 func (ss *session) connection() config.Connection {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	return ss.conn
+	c := ss.conn
+	c.Name, c.ReadOnly = ss.name(), ss.readOnly()
+	return c
 }
 
 // setColor changes the colour of the open session and of the saved connection (not one from a [[source]] file).
@@ -39,7 +41,7 @@ func (s *Server) setColor(ss *session, r *http.Request) (any, error) {
 		return nil, &apiErr{Code: http.StatusConflict, Msg: "the colour changed for this session only: connections.toml could not be read (" + err.Error() + ")"}
 	}
 	for i, c := range s.o.Conns {
-		if c.Name == ss.conn.Name && c.Source == "" {
+		if c.Name == ss.name() && c.Source == "" {
 			s.o.Conns[i].Color = req.Color
 			if s.o.ConnPath != "" {
 				own, _, _ := s.splitSources(s.o.Conns)

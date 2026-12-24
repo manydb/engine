@@ -1,0 +1,290 @@
+== reads
+SELECT 1
+SELECT * FROM customers
+SELECT `id`, `name` AS `Customer Name` FROM `customers` ORDER BY `id` DESC LIMIT 1, 10
+SELECT c.name, o.total FROM customers c INNER JOIN orders o ON o.customer_id = c.id
+SELECT c.name, COUNT(o.id) paid FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid' GROUP BY c.name WITH ROLLUP
+SELECT STRAIGHT_JOIN c.name FROM customers c JOIN orders o USING (id)
+SELECT * FROM customers c, LATERAL (SELECT total FROM orders o WHERE o.customer_id = c.id LIMIT 1) x
+SELECT * FROM customers c LEFT JOIN LATERAL (SELECT SUM(total) s FROM orders o WHERE o.customer_id = c.id) x ON TRUE
+SELECT name, RANK() OVER (ORDER BY balance DESC) FROM customers
+SELECT name, SUM(balance) OVER w FROM customers WINDOW w AS (PARTITION BY id % 2 ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+SELECT id, LAG(total) OVER (ORDER BY id), LEAD(total, 1, 0) OVER (ORDER BY id) FROM orders
+WITH paid AS (SELECT * FROM orders WHERE status = 'paid') SELECT COUNT(*) AS n FROM paid
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT SUM(n) FROM t
+WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS x) SELECT a.x AS one, b.x AS two FROM a, b
+WITH a AS (SELECT 12.345 AS x) SELECT TRUNCATE(x, 1) AS y FROM a
+WITH a AS (SELECT total FROM orders) SELECT TRUNCATE(AVG(total), 2) AS avg_total FROM a
+WITH a AS (SELECT 'abc' AS x) SELECT INSERT(x, 2, 1, 'z') AS y FROM a
+WITH a AS (SELECT 'abc' AS x) SELECT REPLACE(x, 'a', 'z') AS y FROM a
+WITH a AS (SELECT 'abc' AS x) SELECT REPLACE (x, 'a', 'z') AS y FROM a
+WITH a AS (SELECT 'DELETE' AS x) SELECT x FROM a -- UPDATE
+WITH a AS (SELECT id AS `update` FROM orders) SELECT `update` FROM a
+WITH a AS (SELECT 1 AS x) SELECT x FROM a UNION ALL SELECT 2
+WITH a AS (SELECT total, status FROM orders) SELECT status, TRUNCATE(SUM(total), 0) FROM a GROUP BY status
+SELECT TRUNCATE(1.234, 2)
+SELECT INSERT('abc', 2, 1, 'z')
+SELECT REPLACE('abc', 'a', 'z')
+SELECT VALUES(total) FROM orders
+SELECT * FROM orders FOR UPDATE
+SELECT * FROM orders FOR SHARE NOWAIT
+SELECT * FROM orders LOCK IN SHARE MODE
+SELECT meta->'$.vip', meta->>'$.vip' FROM customers
+SELECT JSON_EXTRACT(meta, '$.vip'), JSON_UNQUOTE(JSON_EXTRACT(meta, '$.a')) FROM customers
+SELECT JSON_SET('{"a":1}', '$.a', 2), JSON_REPLACE('{"a":1}', '$.a', 2), JSON_INSERT('{}', '$.a', 1), JSON_REMOVE('{"a":1}', '$.a')
+SELECT JSON_OBJECT('id', id, 'name', name) FROM customers
+SELECT JSON_ARRAYAGG(id), JSON_OBJECTAGG(id, name) FROM customers
+SELECT * FROM JSON_TABLE('[{"a":1},{"a":2}]', '$[*]' COLUMNS (a INT PATH '$.a', n FOR ORDINALITY)) t
+SELECT * FROM customers WHERE JSON_CONTAINS(meta, 'true', '$.vip')
+SELECT 1 MEMBER OF ('[1,2]')
+SELECT * FROM customers WHERE JSON_VALUE(meta, '$.vip') = 'true'
+SELECT 1 UNION SELECT 2 UNION ALL SELECT 3
+(SELECT 1) UNION (SELECT 2) ORDER BY 1
+(SELECT id FROM orders ORDER BY id LIMIT 1) UNION ALL (SELECT id FROM orders ORDER BY id DESC LIMIT 1)
+SELECT id FROM customers INTERSECT SELECT customer_id FROM orders
+SELECT id FROM customers EXCEPT SELECT customer_id FROM orders
+((SELECT 1))
+VALUES ROW(1, 'a'), ROW(2, 'b')
+TABLE orders
+TABLE orders ORDER BY id LIMIT 1
+SELECT 1 -- a comment
+SELECT 1 # a comment
+# a comment⏎SELECT 1
+-- a comment⏎SELECT 1
+/* a comment */ SELECT 1
+SELECT /* DROP TABLE x; */ 1
+SELECT 1 -- ; DELETE FROM x
+SELECT 5--3
+SELECT 5--3 AS eight, 5 --⏎ + 1
+SELECT --⏎1
+SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM orders
+SELECT /*+ NO_INDEX_MERGE(orders) SET_VAR(sort_buffer_size = 16M) */ * FROM orders
+SELECT /*!80000 1 */
+SELECT /*!80000 SQL_NO_CACHE */ * FROM orders
+SELECT /*!99999 1, */ 2
+/*!40001 SELECT 1 */
+SELECT SQL_CALC_FOUND_ROWS * FROM orders LIMIT 1
+SELECT FOUND_ROWS()
+SELECT SQL_NO_CACHE * FROM orders
+SELECT * FROM orders USE INDEX (orders_status_idx) WHERE status = 'paid'
+SELECT * FROM orders FORCE INDEX (orders_status_idx) WHERE status = 'paid'
+SELECT * FROM orders IGNORE INDEX FOR ORDER BY (orders_status_idx) ORDER BY status
+SELECT 'it\'s', "it's", 'it''s'
+SELECT 'a\\', 'b; DELETE'
+SELECT "double; quoted" AS x
+SELECT 'multi⏎line ; text' AS t
+SELECT X'1F', 0x1F, b'101', 0b101, N'abc', _utf8mb4'abc' COLLATE utf8mb4_bin
+SELECT 'a' 'b' "c"
+SELECT id AS `delete`, name AS 'insert into' FROM customers
+SELECT id AS `a``b` FROM customers
+SELECT name FROM customers WHERE name LIKE '10\%' OR name LIKE '1|%' ESCAPE '|'
+SELECT name FROM customers WHERE name REGEXP '^a' AND name NOT RLIKE 'z$'
+SELECT REGEXP_REPLACE(name, 'a', 'b'), REGEXP_LIKE(name, 'a', 'i'), REGEXP_SUBSTR(name, '[a-z]+') FROM customers
+SELECT NOW(), CURDATE(), CURRENT_TIMESTAMP(6), UTC_TIMESTAMP(), UNIX_TIMESTAMP()
+SELECT DATE_ADD(NOW(), INTERVAL 1 DAY), DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i'), DATEDIFF(NOW(), '2024-01-01')
+SELECT NOW() - INTERVAL 1 MONTH, EXTRACT(YEAR FROM NOW()), TIMESTAMPDIFF(DAY, '2024-01-01', NOW())
+SELECT STR_TO_DATE('01,5,2013','%d,%m,%Y'), CONVERT_TZ(NOW(), '+00:00', '+01:00')
+SELECT CASE status WHEN 'paid' THEN 1 ELSE 0 END, IF(total > 50, 'big', 'small'), IFNULL(status, '-'), NULLIF(1, 1) FROM orders
+SELECT CAST('1' AS UNSIGNED), CONVERT('1', SIGNED), CONVERT('a' USING utf8mb4), BINARY 'a' = 'A'
+SELECT 10 DIV 3, 10 MOD 3, 10 % 3, 1 <=> NULL, !0, NOT 1, 1 XOR 1, 5 & 3, 5 | 3, 5 ^ 3, ~0, 1 << 2
+SELECT TRUE && FALSE, TRUE || FALSE
+SELECT EXISTS (SELECT 1 FROM orders WHERE total > 10)
+SELECT * FROM orders WHERE (customer_id, total) IN (SELECT customer_id, MAX(total) FROM orders GROUP BY customer_id)
+SELECT * FROM orders WHERE total > ALL (SELECT 1) AND id = ANY (SELECT id FROM orders)
+SELECT GROUP_CONCAT(DISTINCT name ORDER BY name DESC SEPARATOR '; ') FROM customers
+SELECT CONCAT_WS('-', 'a', 'b'), SUBSTRING_INDEX('a.b.c', '.', 2), LPAD('1', 3, '0'), FIELD('a', 'b', 'a'), ELT(1, 'a'), FIND_IN_SET('b', 'a,b')
+SELECT MD5('a'), SHA2('a', 256), HEX('a'), UNHEX('61'), TO_BASE64('a'), CRC32('a'), UUID(), RAND()
+SELECT INET_ATON('1.2.3.4'), INET6_NTOA(INET6_ATON('::1')), UUID_TO_BIN(UUID())
+SELECT ST_AsText(ST_GeomFromText('POINT(1 1)')), ST_Distance(POINT(1,1), POINT(2,2))
+SELECT @@version, @@global.max_connections, @@session.sql_mode, @@sql_mode
+SELECT @a, @'my var'
+SELECT @rownum := @rownum + 1 AS n, o.* FROM orders o, (SELECT @rownum := 0) r
+SELECT VERSION(), DATABASE(), USER(), CURRENT_USER(), CONNECTION_ID(), LAST_INSERT_ID(), ROW_COUNT()
+SELECT customer_order_count(1)
+SELECT * FROM paid_orders
+SELECT * FROM manydb.orders
+SELECT manydb.orders.id FROM manydb.orders
+SELECT table_name, table_rows, data_length FROM information_schema.tables WHERE table_schema = DATABASE()
+SELECT column_name, data_type, column_key, extra FROM information_schema.columns WHERE table_name = 'orders'
+SELECT * FROM information_schema.key_column_usage WHERE table_schema = 'manydb'
+SELECT update_time, create_time FROM information_schema.tables WHERE table_name = 'orders'
+SELECT * FROM information_schema.processlist
+SELECT * FROM information_schema.innodb_trx
+SELECT delete_rule, update_rule FROM information_schema.referential_constraints
+SELECT * FROM orders PARTITION (p0)
+SELECT * FROM orders AS o WHERE o.total BETWEEN 1 AND 100 AND o.status IS NOT NULL
+SELECT DISTINCT status FROM orders
+SELECT DISTINCTROW status FROM orders
+SELECT HIGH_PRIORITY SQL_BIG_RESULT status FROM orders GROUP BY status
+SELECT * FROM customers NATURAL LEFT JOIN orders
+SELECT * FROM (SELECT 1 AS a) AS t
+SELECT 1 FROM DUAL WHERE 1 = 1
+SELECT BIT_COUNT(7), BIT_AND(id), BIT_OR(id), STD(id), VARIANCE(id) FROM orders
+SELECT ANY_VALUE(name), COUNT(DISTINCT id, name) FROM customers
+SELECT status, GROUPING(status), SUM(total) FROM orders GROUP BY status WITH ROLLUP HAVING SUM(total) > 0
+SELECT FORMAT(1234.5, 2), ROUND(1.5), CEILING(1.2), FLOOR(1.2), MOD(5, 2), POW(2, 3), SIGN(-1)
+SELECT 1e10, 1.5E-3, .5, -1, +1
+SELECT NULL, \N
+SELECT id FROM orders ORDER BY FIELD(status, 'new', 'paid'), id DESC
+SELECT id update_id, status AS deleted, total AS call_total FROM orders
+SELECT status AS truncate_status, total AS do_total FROM orders
+SELECT id AS sleep FROM orders
+SELECT sleep FROM (SELECT 8 AS sleep) health
+SELECT benchmark FROM (SELECT 'tpch' AS benchmark) runs
+SELECT h.sleep, h.steps FROM (SELECT 8 AS sleep, 100 AS steps) h WHERE h.sleep > 6
+SELECT id AS nextval FROM orders
+SELECT 'sleep(1)' AS t
+SELECT id AS value, status AS next FROM orders
+SELECT id AS `into` FROM orders
+SHOW DATABASES
+SHOW TABLES
+SHOW FULL TABLES FROM manydb LIKE 'o%'
+SHOW CREATE TABLE orders
+SHOW FULL COLUMNS FROM orders
+SHOW INDEX FROM orders
+SHOW TABLE STATUS LIKE 'orders'
+SHOW VARIABLES LIKE '%timeout%'
+SHOW GLOBAL STATUS WHERE Variable_name = 'Threads_connected'
+SHOW PROCESSLIST
+SHOW FULL PROCESSLIST
+SHOW GRANTS
+SHOW GRANTS FOR CURRENT_USER()
+SHOW ENGINES
+SHOW ENGINE INNODB STATUS
+SHOW WARNINGS
+SHOW ERRORS
+SHOW CREATE VIEW paid_orders
+SHOW CREATE FUNCTION customer_order_count
+SHOW CREATE PROCEDURE touch_audit
+SHOW TRIGGERS
+SHOW PROCEDURE STATUS WHERE Db = 'manydb'
+SHOW CHARACTER SET
+SHOW COLLATION WHERE Charset = 'utf8mb4'
+SHOW BINARY LOGS
+SHOW PLUGINS
+DESCRIBE orders
+DESC orders
+DESC orders status
+DESCRIBE orders 'c%'
+DESC SELECT * FROM orders
+EXPLAIN orders
+EXPLAIN SELECT * FROM orders
+EXPLAIN FORMAT=JSON SELECT * FROM orders
+EXPLAIN FORMAT=TREE SELECT * FROM orders
+EXPLAIN FORMAT = TRADITIONAL SELECT * FROM orders
+EXPLAIN ANALYZE SELECT * FROM orders
+EXPLAIN ANALYZE FORMAT=TREE SELECT * FROM orders
+EXPLAIN ANALYZE WITH a AS (SELECT TRUNCATE(total, 0) t FROM orders) SELECT * FROM a
+EXPLAIN UPDATE orders SET total = 1
+EXPLAIN DELETE FROM orders WHERE id = 1
+EXPLAIN FOR CONNECTION 1
+EXPLAIN EXTENDED SELECT 1
+CHECKSUM TABLE orders
+HELP 'SELECT'
+SELECT 1;
+SELECT 1; SELECT 2
+SELECT 1; -- the end
+SELECT 1 AS a -- it's fine⏎, 2 AS b # "quoted⏎, 3 AS c
+SELECT 1 /* it's */ + 1
+SELECT 1 AS `é`, 'ñ', '日本語'
+SELECT id AS größe FROM orders
+SELECT GET_FORMAT(DATE, 'EUR'), WEEKDAY(NOW()), QUARTER(NOW()), LAST_DAY(NOW()), MAKEDATE(2024, 1)
+SELECT o.id, (SELECT name FROM customers c WHERE c.id = o.customer_id) AS name FROM orders o
+SELECT * FROM orders WHERE status IN ('new', 'paid') AND NOT (total < 5 OR total > 500)
+SELECT * FROM customers WHERE MATCH (name) AGAINST ('ann' IN BOOLEAN MODE)
+SELECT * FROM performance_schema.threads LIMIT 1
+SELECT host, user FROM mysql.user
+SELECT IS_FREE_LOCK('x'), IS_USED_LOCK('x')
+SELECT CHAR(65), ASCII('A'), ORD('A'), CHAR_LENGTH('é'), LENGTH('é'), REVERSE('abc'), LEFT('abc', 1), RIGHT('abc', 1), SPACE(2), REPEAT('a', 3)
+SELECT id FROM orders WHERE id IN (1,2,3) LIMIT 2 OFFSET 1
+SELECT COUNT(*) c FROM orders o JOIN customers k ON k.id = o.customer_id WHERE k.meta->>'$.vip' = 'true'
+WITH a AS (SELECT TRUNCATE(1.567, 2) AS x) SELECT x, TRUNCATE(x, 1), INSERT('abc', 2, 1, 'z') FROM a WHERE x > TRUNCATE(1.2, 0)
+WITH a AS (SELECT 1 AS truncate, 2 AS copy) SELECT truncate, copy FROM a ORDER BY truncate
+WITH a AS (SELECT 1 AS execute) SELECT a.execute FROM a WHERE execute = 1
+WITH a AS (SELECT total FROM orders) SELECT TRUNCATE (AVG(total), 2) FROM a
+SELECT benchmark, sleep FROM (SELECT 1 AS benchmark, 2 AS sleep) x WHERE sleep IN (1, 2) ORDER BY sleep
+SELECT get_lock FROM (SELECT 1 AS get_lock) x
+SELECT nextval, setval FROM (SELECT 1 AS nextval, 2 AS setval) x WHERE nextval > 0
+
+== writes
+INSERT INTO t VALUES (1)
+INSERT t VALUES (1)
+REPLACE INTO t VALUES (1)
+UPDATE t SET a = 1
+DELETE FROM t
+TRUNCATE t
+TRUNCATE TABLE t
+DROP TABLE t
+CALL p()
+DO SLEEP(1)
+LOAD DATA INFILE 'x' INTO TABLE t
+LOCK TABLES t WRITE
+FLUSH TABLES
+SET GLOBAL x = 1
+OPTIMIZE TABLE t
+SET STATEMENT max_statement_time=1 FOR DELETE FROM t
+SELECT 1; TRUNCATE t
+SELECT TRUNCATE(1.5, 1); TRUNCATE t
+SELECT TRUNCATE(1.5, 1) INTO @x
+WITH a AS (SELECT 1) UPDATE t SET a = 1
+WITH a AS (SELECT 1) UPDATE .t SET a = 1
+WITH a AS (SELECT 1) DELETE t FROM t JOIN a
+WITH a AS (SELECT 1) DELETE .t FROM t
+WITH a AS (SELECT TRUNCATE(1.5, 1)) DELETE FROM t
+WITH a AS (SELECT 1 AS x) SELECT x FROM a INTO @x
+WITH x AS (SELECT 1) SELECT NEXTVAL(s) FROM x
+SELECT SETVAL(s, 100)
+SELECT s.nextval
+EXPLAIN ANALYZE UPDATE t SET a = 1
+EXPLAIN ANALYZE WITH a AS (SELECT 1) DELETE FROM t
+EXPLAIN ANALYZE FORMAT=TREE DELETE FROM t
+WITH c AS (SELECT 1 a) /*!99999 ' */ DELETE FROM t WHERE v='a'
+WITH c AS (SELECT 1 a) /*M!999999 ' */ DELETE FROM t WHERE v='a'
+/*!50000 WITH c AS (SELECT 1 a) /*!99999 ' */ DELETE FROM t WHERE v='a' */
+/*!99999 SELECT */ /*!50000 FLUSH TABLES */
+SELECT 1 /*!99999 # */ INTO OUTFILE '/tmp/x'
+SELECT 1 /*! INTO @x */
+SELECT 5--3 INTO @x
+WITH a AS (SELECT 1) /*!50000 TRUNCATE */ /*!50001 t */
+DELETE FROM t RETURNING id
+CREATE TABLE x AS SELECT 1
+GRANT ALL ON *.* TO x
+KILL 5
+XA START 'x'
+ANALYZE DELETE FROM t
+ANALYZE FORMAT=JSON DELETE FROM t
+EXPLAIN ANALYZE DELETE FROM t
+DESC ANALYZE DELETE FROM t
+DESCRIBE ANALYZE FORMAT=TREE DELETE FROM t
+SELECT NEXT VALUE FOR s
+SELECT NEXTVAL(s)
+SELECT 1 INTO @a
+SELECT 1 INTO OUTFILE '/x'
+SELECT /*!50000 1 */ INTO OUTFILE '/x'
+SELECT 1 /*!99999 ' */ INTO OUTFILE '/x' -- '
+SELECT 1 --x⏎INTO OUTFILE '/x'
+WITH a AS (SELECT 1) DELETE FROM t
+BEGIN NOT ATOMIC DELETE FROM t; END
+IF 1 THEN DELETE FROM t; END IF
+HANDLER t OPEN
+SELECT 1; HANDLER t OPEN
+SHOW TABLES; DELETE FROM t
+TABLE t INTO OUTFILE '/x'
+VALUES ROW(1) INTO OUTFILE '/x'
+SHOW BINLOG EVENTS; RESET MASTER
+WITH a AS (SELECT 1 AS x) UPDATE t SET a = TRUNCATE(1.5, 1)
+WITH a AS (SELECT 1 AS truncate) DELETE FROM t
+WITH a AS (SELECT 1 AS x) SELECT x FROM a WHERE x IN (SELECT 1) INTO DUMPFILE '/x'
+WITH a AS (SELECT 1 AS nextval) SELECT nextval(s) FROM a
+SELECT nextval, NEXTVAL (s) FROM t
+
+== side effects
+SELECT SLEEP(1)
+SELECT SLEEP (1)
+SELECT SLEEP/* x */(1)
+SELECT RELEASE_ALL_LOCKS()
+SELECT BENCHMARK(10, 1)
+SELECT LOAD_FILE('/x')
+SELECT sys_exec('x')
+SELECT 1 INTO OUTFILE '/x'
+SELECT 1 /*!50000 INTO */ DUMPFILE '/x'

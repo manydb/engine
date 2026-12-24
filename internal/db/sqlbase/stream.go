@@ -3,6 +3,7 @@ package sqlbase
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,6 +23,13 @@ func (s *Session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 			return s.walk(ctx, q, addr, each)
 		}
 	}
+	if b, ok := s.B.(StreamBackend); ok {
+		text, args, err := s.selectText(ctx, q)
+		if err != nil {
+			return err
+		}
+		return b.Stream(ctx, text, args, each)
+	}
 	b, ok := s.B.(*SQLBackend)
 	if !ok || b.pinned || b.DB.Stats().MaxOpenConnections == 1 { // the one connection has others to serve
 		return db.ErrNoStream
@@ -30,19 +38,50 @@ func (s *Session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 	if err != nil {
 		return err
 	}
-	return Stream(ctx, b.DB, text, b.args(args), b.Opts.Normalize, b.Opts.TypeName, each)
+	return Stream(ctx, b.DB, text, b.args(args), b.Opts.Normalize, b.Opts.TypeName, func(res *db.Result) error {
+		s.keepTypes(ctx, q, res)
+		return each(res)
+	})
+}
+
+// A step of walk that reads more than db.StreamBatch rows is meant to hold up to walkBytes of values, and ends with
+// ErrLongAnswer where it holds much more: the answer is in memory as a whole.
+const (
+	walkBytes  = 16 << 20
+	walkAnswer = 128 << 20
+)
+
+// ErrLongAnswer is what a Backend answers to a query whose answer is longer than AnswerLimit allows.
+var ErrLongAnswer = errors.New("the answer is too long to be read at once")
+
+type answerKey struct{}
+
+// AnswerLimit is how many bytes the answer to a query may have, 0 = any number.
+func AnswerLimit(ctx context.Context) int {
+	n, _ := ctx.Value(answerKey{}).(int)
+	return n
 }
 
 // walk reads the rows in the order of an integer address, each page after the last row of the one before: rows that
 // others add or remove move nothing, and between two pages nobody waits for this read.
 func (s *Session) walk(ctx context.Context, q db.RowQuery, addr string, each func(*db.Result) error) error {
-	q.Sort, q.Tie, q.Limit = nil, []string{addr}, db.StreamBatch
-	for {
+	q.Sort, q.Tie = nil, []string{addr}
+	most := max(s.E.WalkRows, db.StreamBatch)
+	for step := db.StreamBatch; ; {
+		q.Limit = step
 		text, args, err := s.selectText(ctx, q)
 		if err != nil {
 			return err
 		}
-		res, err := s.B.Query(ctx, "SELECT "+addr+" AS "+walkCol+", "+strings.TrimPrefix(text, "SELECT "), args, 0)
+		qctx := ctx
+		if step > db.StreamBatch {
+			qctx = context.WithValue(ctx, answerKey{}, walkAnswer)
+		}
+		res, err := s.B.Query(qctx, "SELECT "+addr+" AS "+walkCol+", "+strings.TrimPrefix(text, "SELECT "), args, 0)
+		if err != nil && step > db.StreamBatch && ctx.Err() == nil { // too much at once, for this program or for the engine
+			step, most = db.StreamBatch, db.StreamBatch
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -53,14 +92,38 @@ func (s *Session) walk(ctx context.Context, q db.RowQuery, addr string, each fun
 		if len(res.Columns) > 0 {
 			res.Columns = res.Columns[1:]
 		}
+		size := 0
 		for i, r := range res.Rows {
 			res.Rows[i] = r[1:]
+			for _, v := range r {
+				switch x := v.(type) {
+				case string:
+					size += len(x)
+				case []byte:
+					size += len(x)
+				}
+				size += 16
+			}
 		}
-		if err := each(res); err != nil {
-			return err
+		s.keepTypes(ctx, q, res)
+		for rows := res.Rows; ; rows = rows[db.StreamBatch:] {
+			page := *res
+			page.Rows = rows[:min(len(rows), db.StreamBatch)]
+			if err := each(&page); err != nil {
+				return err
+			}
+			if len(rows) <= db.StreamBatch {
+				break
+			}
 		}
-		if n < db.StreamBatch {
+		if n < step {
 			return ctx.Err()
+		}
+		switch {
+		case size > walkBytes:
+			step = max(step/4, db.StreamBatch)
+		case size <= walkBytes/4:
+			step = min(step*4, most)
 		}
 	}
 }

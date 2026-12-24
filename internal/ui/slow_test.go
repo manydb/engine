@@ -6,8 +6,10 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -300,6 +302,7 @@ var slowScreens = map[string]func(u *slowUI){
 		u.connect()
 		u.loop("saved queries", func() tea.Cmd { return u.h.a.ws().sb.switchTab(1) })
 		u.answers(time.Second)
+		u.h.want("daily")
 	},
 	"history": func(u *slowUI) {
 		u.connect()
@@ -340,7 +343,7 @@ func (u *slowUI) found(name string) {
 
 func (u *slowUI) connect() {
 	u.t.Helper()
-	u.h.a.d.Queries.Save("", "daily", nil, "select 1")
+	writeTo(u.t, filepath.Join(u.h.a.d.Queries.Root, "daily.sql"), "-- name: daily\nselect 1", 0o600) // not with Save: two thousand synced writes
 	u.key("enter")
 	u.answers(30 * time.Second)
 	if u.h.a.ws() == nil {
@@ -480,4 +483,126 @@ func (u *slowUI) leave() {
 	u.h.a.overlays = nil
 	u.loop("quit", u.h.a.quitNow)
 	u.answers(5 * time.Minute)
+}
+
+// clickedDialogs are the dialogs that take clicks, over a table of the slow server.
+var clickedDialogs = map[string]func(u *slowUI){
+	"menu":     func(u *slowUI) { u.loop("menu", u.h.a.ws().tab().(*tableTab).gridMenu) },
+	"anything": func(u *slowUI) { u.open("open_anything"); u.key("c", "u", "s") },
+	"form":     func(u *slowUI) { u.loop("form", u.h.a.ws().newTableDialog) },
+	"truncate": func(u *slowUI) {
+		sb := u.h.a.ws().sb
+		u.loop("truncate", func() tea.Cmd { return sb.objectAction("truncate", sb.rows()[1]) })
+		u.answers(30 * time.Second)
+	},
+	"checklist": func(u *slowUI) { u.open("columns") },
+	"users":     func(u *slowUI) { u.open("users") },
+	"processes": func(u *slowUI) { u.open("process_list") },
+	"diagram":   func(u *slowUI) { u.open("diagram") },
+	"metrics":   func(u *slowUI) { u.open("metrics") },
+	"settings":  func(u *slowUI) { u.open("settings") },
+	"help":      func(u *slowUI) { u.open("help") },
+	"look":      func(u *slowUI) { u.open("quick_look") },
+	"jobs": func(u *slowUI) {
+		w := u.h.a.ws()
+		w.jobs = []*jobEntry{{kind: "export", title: "a.csv", done: true}, {kind: "restore", title: "b.sql", done: true, err: errors.New("exit status 1")}}
+		u.open("jobs")
+	},
+	"preview": func(u *slowUI) {
+		u.h.a.ws().tab().(*tableTab).grid.SetCell("changed")
+		u.open("preview")
+	},
+}
+
+// All over every dialog, and the start page: as TestNoClickWaitsForTheServer, for what a click reaches there.
+func TestNoClickInADialogWaitsForTheServer(t *testing.T) {
+	if raceDetector {
+		t.Skip("as TestNoKeyWaitsForTheServer")
+	}
+	t.Setenv("PATH", t.TempDir())
+	left := func(u *slowUI, what string, x, y int) {
+		u.update(what, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	}
+	for name, open := range clickedDialogs {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := newSlowUI(t)
+				u.h.fake.ulist = []db.User{{Name: "ann"}}
+				u.doing = name
+				u.table()
+				open(u)
+				if len(u.h.a.overlays) == 0 {
+					t.Fatal("no dialog")
+				}
+				d := u.h.a.term.drawn
+				for y := 0; y < len(d.from); y += 1 + len(d.from)/25 {
+					for _, x := range []int{4, 8, d.w - 5} {
+						if len(u.h.a.overlays) != 1 {
+							u.home()
+							open(u)
+						}
+						d := u.h.a.term.drawn
+						at := fmt.Sprintf(" at %d,%d", x, y)
+						left(u, "click"+at, d.x+x, d.y+y)
+						left(u, "double click"+at, d.x+x, d.y+y)
+						u.update("right click"+at, tea.MouseClickMsg{X: d.x + x, Y: d.y + y, Button: tea.MouseRight})
+						u.answers(10 * time.Second)
+					}
+				}
+				u.leave()
+			})
+		})
+	}
+	t.Run("start page", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			u := newSlowUI(t)
+			u.doing = "start page"
+			for y := range u.h.a.h {
+				for x := 2; x < u.h.a.w; x += 31 {
+					at := fmt.Sprintf(" at %d,%d", x, y)
+					left(u, "click"+at, x, y)
+					u.update("right click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseRight})
+					u.home()
+					left(u, "click"+at, x, y)
+					left(u, "double click"+at, x, y)
+					u.answers(30 * time.Second)
+					u.h.a.inWS = false
+				}
+			}
+			u.leave()
+		})
+	})
+}
+
+// TestNoClickWaitsForTheServer: a double click, a right click and the wheel all over the screens that take the mouse. What
+// they open is opened by a key too, so TestNoKeyWaitsForTheServer goes on from there.
+func TestNoClickWaitsForTheServer(t *testing.T) {
+	if raceDetector {
+		t.Skip("as TestNoKeyWaitsForTheServer")
+	}
+	t.Setenv("PATH", t.TempDir())
+	for _, name := range []string{"table", "structure", "filter bar", "results", "documents"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := newSlowUI(t)
+				u.doing = name
+				slowScreens[name](u)
+				for y := 1; y < u.h.a.h; y += 2 {
+					for x := 2 + y%9; x < u.h.a.w; x += 18 {
+						at := fmt.Sprintf(" at %d,%d", x, y)
+						u.update("click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.update("double click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.update("release"+at, tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.home()
+						u.update("right click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseRight})
+						u.home()
+						u.update("wheel"+at, tea.MouseWheelMsg{X: x, Y: y, Button: tea.MouseWheelDown})
+						u.answers(10 * time.Second)
+						u.home()
+					}
+				}
+				u.leave()
+			})
+		})
+	}
 }

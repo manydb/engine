@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -151,7 +153,7 @@ func parseJSON(text string) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF { // More says no at a closing bracket
 		return nil, errors.New("unexpected text after the JSON value")
 	}
 	return v, nil
@@ -281,6 +283,25 @@ func setOf(kind string, arr []any) (types.AttributeValue, error) {
 	return &types.AttributeValueMemberBS{Value: bs}, nil
 }
 
+func isSet(typ string) bool { return typ == "SS" || typ == "NS" || typ == "BS" }
+
+// nested: the grid shows values of this type as JSON text.
+func nested(typ string) bool { return typ == "L" || typ == "M" || isSet(typ) }
+
+// checkNestedText says why text cannot take the place of a list, a map or a set (typ). JSON of another type may.
+func checkNestedText(text, typ string) error {
+	v, err := parseJSON(text)
+	if err != nil {
+		return fmt.Errorf("not valid JSON: %w (a text in its place has to be in double quotes)", err)
+	}
+	if arr, ok := v.([]any); ok && isSet(typ) {
+		_, err = setOf(strings.ToLower(typ), arr)
+	} else {
+		_, err = fromJSON(v)
+	}
+	return err
+}
+
 // parseBinary reads a binary cell the way FormatValue prints it (\xHEX) or plain base64.
 func parseBinary(s string) ([]byte, error) {
 	s = strings.TrimSpace(s)
@@ -315,12 +336,22 @@ func coerce(v any, typ, col string) (types.AttributeValue, error) {
 			return &types.AttributeValueMemberS{Value: time.Now().UTC().Format(time.RFC3339)}, nil
 		}
 		return nil, fmt.Errorf("attribute %s: expression %s is not supported by DynamoDB", col, x)
+	case db.DocValue:
+		j, err := parseJSON(string(x))
+		if err != nil {
+			return bad(err)
+		}
+		a, err := fromJSON(j)
+		if err != nil {
+			return bad(err)
+		}
+		return a, nil
 	case db.JSONValue: // an imported item says itself what each value is; plain JSON has no sets, so the column decides for an array
 		j, err := parseJSON(string(x))
 		if err != nil {
 			return bad(err)
 		}
-		if arr, ok := j.([]any); ok && (typ == "SS" || typ == "NS" || typ == "BS") {
+		if arr, ok := j.([]any); ok && isSet(typ) {
 			if a, err := setOf(strings.ToLower(typ), arr); err == nil {
 				return a, nil
 			}
@@ -337,6 +368,9 @@ func coerce(v any, typ, col string) (types.AttributeValue, error) {
 	case uint64:
 		return &types.AttributeValueMemberN{Value: strconv.FormatUint(x, 10)}, nil
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, fmt.Errorf("attribute %s: a DynamoDB number cannot be %v", col, x)
+		}
 		return &types.AttributeValueMemberN{Value: strconv.FormatFloat(x, 'g', -1, 64)}, nil
 	case bool:
 		return &types.AttributeValueMemberBOOL{Value: x}, nil

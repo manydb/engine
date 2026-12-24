@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"manydb/internal/keymap"
+	"manydb/internal/proc"
 	"manydb/internal/safemode"
 )
 
@@ -42,7 +44,8 @@ type Config struct {
 	Sources      []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
 	Keys         map[string]toml.Primitive `toml:"keys"`
 
-	KeyOverrides map[string][]string `toml:"-"` // decoded from Keys
+	KeyOverrides map[string][]string `toml:"-"`          // decoded from Keys
+	Warnings     []string            `toml:"-" json:"-"` // what Load put right in the file's values, for the user
 }
 
 type General struct {
@@ -81,7 +84,7 @@ type Editor struct {
 	AutoSaveTabs      string `toml:"auto_save_tabs"` // none | first | all: editor tabs restored on reconnect (M4)
 	Wrap              bool   `toml:"wrap"`           // wrap long lines (M4)
 	IndentType        string `toml:"indent_type"`    // standard | tabular_left | tabular_right (M4)
-	AddSpace          bool   `toml:"add_space"`      // autocomplete appends a space (M4)
+	AddSpace          bool   `toml:"add_space"`      // a completed table or view gets a space (M4)
 	PrefixSchema      bool   `toml:"prefix_schema"`  // autocomplete inserts schema.table (M4)
 	ParamsInStrings   bool   `toml:"params_in_strings"`
 	CompleteTables    bool   `toml:"complete_tables"` // autocomplete sources (M4)
@@ -101,6 +104,7 @@ type Table struct {
 	AutoPrettyJSON        bool   `toml:"auto_pretty_json"`        // pretty-print JSON cells in the grid and row detail (M8)
 	DecodeSpatial         bool   `toml:"decode_spatial"`          // show geometry cells as WKT instead of hex (M13)
 	ImagePreview          bool   `toml:"image_preview"`           // sniff image bytes and preview them in quick look (M13)
+	CheckChanged          string `toml:"check_changed"`           // off | edited | row: what a save compares with the loaded row
 }
 
 type CSV struct {
@@ -186,6 +190,9 @@ type Theme struct {
 	Colors map[string]string `toml:"colors"`
 }
 
+// MaxIndentWidth is the widest [editor] indent_width: each Tab writes that many blanks.
+const MaxIndentWidth = 16
+
 // ThemeNames are the built-in palettes; "auto" follows the terminal / prefers-color-scheme.
 var ThemeNames = []string{"dark", "light", "auto", "silver-dark", "jade-dark", "polaris-dark", "sunset-dark", "sunset-light"}
 
@@ -241,8 +248,10 @@ func ResolveAIKey(a AI) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.WaitDelay = time.Second // an agent the program starts and leaves running may hold the pipe open
+	out, err := cmd.Output()
+	if err = proc.Exited(err); err != nil {
 		return "", fmt.Errorf("ai.api_key_cmd failed: %w", err)
 	}
 	return strings.TrimRight(string(out), "\r\n"), nil
@@ -255,7 +264,7 @@ func Defaults() Config {
 		Web: Web{AutoHideScrollbars: true},
 		Editor: Editor{Autocomplete: true, UppercaseKeywords: true, CloseBraces: true, CompleteKey: "enter_or_tab", Indent: "spaces", IndentWidth: 4, ResultMode: "tabs", ParamFormat: "colon", AutoSaveTabs: "first", Wrap: true, IndentType: "standard", AddSpace: true, CompleteTables: true, CompleteFunctions: true, CompleteKeywords: true, RunDefault: "current",
 			AutoSaveQueries: true, HighlightCurrent: true},
-		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true},
+		Table:   Table{AlternatingRows: true, FilterDefaultColumn: "pk", FilterDefaultOperator: "=", FilterState: "remember", DefaultSort: "none", FilterColumnSort: "ordinal", DecodeSpatial: true, ImagePreview: true, CheckChanged: "edited"},
 		CSV:     CSV{Delimiter: ",", Quote: `"`, LineBreak: "\n", Decimal: ".", QuoteMode: "needed"},
 		Sidebar: Sidebar{ShowRecent: true, ShowFunctions: true, ShowSequences: true, ShowTypes: true, Matching: "fuzzy", LazyLoad: true},
 		Export:  Export{Filename: "{table}-{date}", Header: true},
@@ -265,8 +274,13 @@ func Defaults() Config {
 	}
 }
 
-// Load reads path over the defaults. A missing file is not an error.
-func Load(path string) (Config, error) {
+// Load reads path over the defaults. A missing file is not an error. A number outside its range, which an earlier version
+// may have saved, does not stop the program: the nearest one that works is used and Warnings says so.
+func Load(path string) (Config, error) { return load(path, false) }
+
+// load is Load; saving is for the check of a file about to be saved, where a number outside its range is an error and
+// the errors carry no line (the lines are those of the new file, which the user has not seen).
+func load(path string, saving bool) (Config, error) {
 	c := Defaults()
 	md, err := toml.DecodeFile(path, &c)
 	if errors.Is(err, os.ErrNotExist) {
@@ -278,7 +292,11 @@ func Load(path string) (Config, error) {
 	if len(md.Undecoded()) > 0 {
 		for _, k := range md.Undecoded() {
 			if k[0] != "keys" && k[0] != "theme" { // theme.colors
-				return c, fmt.Errorf("%s: unknown setting %q", path, k.String())
+				err := fmt.Errorf("unknown setting %q", k.String())
+				if saving {
+					return c, fmt.Errorf("%s: %w", path, err)
+				}
+				return c, locate(path, err)
 			}
 		}
 	}
@@ -286,6 +304,9 @@ func Load(path string) (Config, error) {
 	c.useInstalledTheme()
 	if strings.TrimSpace(c.Export.Filename) == "" { // an empty pattern means "the default", as it always did
 		c.Export.Filename = Defaults().Export.Filename
+	}
+	if c.Editor.IndentWidth == 0 {
+		c.Editor.IndentWidth = Defaults().Editor.IndentWidth
 	}
 	if err := secureConfigFile(path, c); err != nil {
 		return c, err
@@ -303,7 +324,16 @@ func Load(path string) (Config, error) {
 			return c, fmt.Errorf("%s: [keys] %s must be a string or a list of strings", path, action)
 		}
 	}
-	return c, c.validate()
+	if saving {
+		return c, c.validate()
+	}
+	for _, f := range c.fitNumbers() {
+		c.Warnings = append(c.Warnings, locate(path, fmt.Errorf("%s = %d is out of range (%s): using %d", f.key, f.was, f.allowed, f.now)).Error())
+	}
+	if err := c.validate(); err != nil {
+		return c, locate(path, err)
+	}
+	return c, nil
 }
 
 // MigrationsDirFor is where the migration files of a connection go: dir ([general] migrations_dir) when set, else a
@@ -399,12 +429,80 @@ func (c CSV) validate() error {
 	return nil
 }
 
+// validateNumbers refuses the numbers that would crash a UI, end every statement at once or lock the page for good. The
+// upper bounds are generous: a browser timer takes 2^31-1 ms (a longer one fires at once), and drivers send limit+1 as 32 bits.
+func (c Config) validateNumbers() error {
+	switch n := c.General.RowLimit; {
+	case n <= 0:
+		return errors.New("general.row_limit must be > 0")
+	case n > 1_000_000_000:
+		return errors.New("general.row_limit must be at most 1000000000")
+	}
+	switch n := c.General.QueryTimeoutSecs; {
+	case n < 0: // -5 used to save and silently turn the slow-query prompt off (T-P3-16)
+		return errors.New("general.query_timeout_secs must be >= 0 (0 = no limit)")
+	case n > math.MaxInt32/1000:
+		return fmt.Errorf("general.query_timeout_secs must be at most %d (0 = no limit)", math.MaxInt32/1000)
+	}
+	switch n := c.Security.LockAfterMins; {
+	case n < 0:
+		return errors.New("security.lock_after_mins must be >= 0 (0 = never)")
+	case n > math.MaxInt32/60_000:
+		return fmt.Errorf("security.lock_after_mins must be at most %d (0 = never)", math.MaxInt32/60_000)
+	}
+	if n := c.Editor.IndentWidth; n < 0 || n > MaxIndentWidth {
+		return fmt.Errorf("editor.indent_width must be 1 to %d (0 = the default)", MaxIndentWidth)
+	}
+	if n := c.Web.FontSize; n != 0 && (n < 6 || n > 72) {
+		return errors.New("web.font_size must be 6 to 72 (0 = the default)")
+	}
+	return nil
+}
+
+// fitted is one number that fitNumbers changed.
+type fitted struct {
+	key, allowed string
+	was, now     int
+}
+
+// fitNumbers brings every number that validateNumbers refuses to the nearest one it takes, or to low where the nearest
+// one below would be of no use.
+func (c *Config) fitNumbers() []fitted {
+	var out []fitted
+	for _, n := range []struct {
+		key, allowed  string
+		v             *int
+		min, max, low int // low is used for a negative number, and for a 0 when min is above 0 and 0 has no meaning
+		zero          bool
+	}{
+		{"general.row_limit", "1 to 1000000000", &c.General.RowLimit, 1, 1_000_000_000, Defaults().General.RowLimit, false},
+		{"general.query_timeout_secs", fmt.Sprintf("0 to %d, 0 = no limit", math.MaxInt32/1000), &c.General.QueryTimeoutSecs, 0, math.MaxInt32 / 1000, 0, true},
+		{"security.lock_after_mins", fmt.Sprintf("0 to %d, 0 = never", math.MaxInt32/60_000), &c.Security.LockAfterMins, 0, math.MaxInt32 / 60_000, 0, true},
+		{"editor.indent_width", fmt.Sprintf("1 to %d, 0 = the default", MaxIndentWidth), &c.Editor.IndentWidth, 1, MaxIndentWidth, Defaults().Editor.IndentWidth, true},
+		{"web.font_size", "6 to 72, 0 = the default", &c.Web.FontSize, 6, 72, 0, true},
+	} {
+		was := *n.v
+		switch {
+		case was < 0, was == 0 && !n.zero:
+			*n.v = n.low
+		case was > n.max:
+			*n.v = n.max
+		case was != 0 && was < n.min:
+			*n.v = n.min
+		}
+		if *n.v != was {
+			out = append(out, fitted{n.key, n.allowed, was, *n.v})
+		}
+	}
+	return out
+}
+
 func (c Config) validate() error {
 	if _, err := safemode.Parse(c.General.DefaultSafeMode); err != nil {
 		return fmt.Errorf("general.default_safe_mode: %w", err)
 	}
-	if c.General.RowLimit <= 0 {
-		return errors.New("general.row_limit must be > 0")
+	if err := c.validateNumbers(); err != nil {
+		return err
 	}
 	if err := c.CSV.validate(); err != nil {
 		return err
@@ -426,6 +524,7 @@ func (c Config) validate() error {
 		{"table.filter_default_operator", c.Table.FilterDefaultOperator},
 		{"table.filter_state", c.Table.FilterState},
 		{"table.default_sort", c.Table.DefaultSort},
+		{"table.check_changed", c.Table.CheckChanged},
 		{"sidebar.matching", c.Sidebar.Matching},
 		{"ai.provider", c.AI.Provider},
 	} {
@@ -457,12 +556,6 @@ func (c Config) validate() error {
 			}
 			seen[a] = true
 		}
-	}
-	if c.General.QueryTimeoutSecs < 0 { // -5 used to save and silently turn the slow-query prompt off (T-P3-16)
-		return errors.New("general.query_timeout_secs must be >= 0 (0 = no limit)")
-	}
-	if c.Security.LockAfterMins < 0 {
-		return errors.New("security.lock_after_mins must be >= 0 (0 = never)")
 	}
 	if p := c.Security.Passcode; p != "" && !strings.HasPrefix(p, "$2") {
 		return errors.New("security.passcode must be a bcrypt hash; make one with `manydb -set-passcode`")
@@ -512,6 +605,7 @@ var enums = map[string][]string{
 	"table.filter_default_operator": {"=", "contains"},
 	"table.filter_state":            {"remember", "show", "hide"},
 	"table.default_sort":            {"none", "pk_asc", "pk_desc"},
+	"table.check_changed":           {"edited", "row", "off"},
 	"sidebar.matching":              {"fuzzy", "contains"},
 	"ai.provider":                   {"anthropic", "openai"},
 }

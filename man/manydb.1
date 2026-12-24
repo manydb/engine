@@ -3,7 +3,7 @@
 manydb \- a terminal TablePlus with an optional web front end
 .SH SYNOPSIS
 .B manydb
-[\fIflags\fR] [\fIconnection-name\fR | \fIURL\fR]
+[\fIflags\fR] [\fIconnection-name\fR | \fIURL\fR | \fIfile\fR]
 .br
 .B manydb \-\-frontend
 [\-\-listen \fIaddr\fR] [\-\-open] [\-\-secure] [\-\-token \fItoken\fR]
@@ -15,12 +15,12 @@ runs queries, and is driven by tmux-style key bindings: the prefix key, then a k
 The same engine also serves a browser app with \fB\-\-frontend\fR.
 .PP
 With a \fIconnection-name\fR from connections.toml, or a URL such as
-\fBpostgresql://user:pw@host/db?name=Prod\fR, manydb opens that connection directly.
+\fBpostgresql://user:pw@host/db?name=Prod\fR, or the path of a SQLite or DuckDB file, manydb opens that connection directly.
 Otherwise it shows the connection list.
 .SH OPTIONS
 .TP
 .B \-config \fIpath\fR
-Path to config.toml (default: ~/.config/manydb/config.toml).
+Path to config.toml (default: ~/.config/manydb/config.toml). The file has to exist.
 .TP
 .B \-keys
 Print the key bindings, after config overrides, and exit.
@@ -112,7 +112,8 @@ you are in, or run \fBmanydb \-keys\fR. Prefix twice sends a literal prefix key 
 .SH FILES
 .TP
 .I ~/.config/manydb/config.toml
-Settings: [general], [keys], [editor], [table], [sidebar], [queries], [export], [web], [theme].
+Settings: [general], [keys], [editor], [table], [csv], [sidebar], [queries], [export], [web], [theme], [security], [ai], [mcp],
+and the repeatable [[schedule]], [[alert_target]], [[tag]] and [[source]].
 .TP
 .I ~/.config/manydb/connections.toml
 Saved connections (mode 0600). Passwords are stored in plain text unless they are in the system keychain or password_cmd is used.
@@ -123,9 +124,43 @@ Query history (history/*.jsonl), saved queries (queries/*.sql) and UI state (sta
 XDG_CONFIG_HOME and XDG_DATA_HOME move these directories.
 .SH ENVIRONMENT
 .TP
+.B MANYDB_PASSWORD
+With \-\-frontend: the login password, instead of [web] password.
+.TP
+.B MANYDB_TOKEN
+With \-\-frontend: the API token when \-\-token is not given (implies \-\-secure).
+.TP
+.B MANYDB_INSECURE
+Set to 1 to let \-\-insecure\-listen start without a password or a token. Without one of these three, \-\-secure, \-\-token
+or [web] password it refuses to start.
+.TP
+.B MANYDB_DEV_ORIGIN
+With \-\-frontend: further origins, separated by commas, that may call the API, such as http://localhost:5173. For the development
+of a front end.
+.TP
+.B MANYDB_COLORS
+Set to 16 to force the 16-color palette of the terminal UI; any other value forbids it. Unset, COLORTERM and TERM decide.
+.TP
 .B MANYDB_OSC52
 Set to 1 to copy over the terminal with OSC 52 even outside an SSH session. Inside SSH it is used automatically.
+.TP
+.BR VISUAL ", " EDITOR
+The editor in which the terminal UI opens config.toml; VISUAL comes first (default: vi).
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME
+See FILES. Only absolute paths count.
 .SH EXIT STATUS
-0 on success, 1 on any error (printed to stderr).
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Any error (printed to stderr).
+.TP
+.B 2
+The command line is not valid, and nothing was started: an unknown flag, a flag whose value is missing or not valid, flags
+that do not go together, a flag behind the connection name, a second name, or a \-config file that does not exist.
 .SH SEE ALSO
-README.md in the source tree for the full configuration reference.
+The documentation, with every setting of config.toml:
+.br
+https://github.com/manydb/docs/tree/main/content/docs

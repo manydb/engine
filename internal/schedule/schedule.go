@@ -35,6 +35,7 @@ type Spec struct {
 	Every                           time.Duration
 	Rule                            Rule
 	Targets                         []config.AlertTarget // they may hold secrets: only their names leave this package
+	Problem                         string               // why it cannot run; the others do
 }
 
 // Rule is a parsed alert condition. The zero Rule never fires.
@@ -131,7 +132,8 @@ func clip(s string, n int) string {
 }
 
 // Parse validates the configured schedules against the known connections and alert targets. Every problem is
-// reported with the schedule's name, so one typo does not hide the others.
+// reported with the schedule's name, so one typo does not hide the others. A connection that is not in the list (deleted
+// since, say) is no error: that schedule has a Problem and does not run.
 func Parse(list []config.Schedule, conns []config.Connection, alertTargets []config.AlertTarget) ([]Spec, error) {
 	var out []Spec
 	var errs []string
@@ -179,9 +181,6 @@ func Parse(list []config.Schedule, conns []config.Connection, alertTargets []con
 		if strings.TrimSpace(s.Query) == "" {
 			bad("needs a query")
 		}
-		if !known[s.Connection] {
-			bad("unknown connection %q", s.Connection)
-		}
 		every, err := time.ParseDuration(strings.TrimSpace(s.Every))
 		switch {
 		case strings.TrimSpace(s.Every) == "":
@@ -196,6 +195,9 @@ func Parse(list []config.Schedule, conns []config.Connection, alertTargets []con
 			bad("%v", err)
 		}
 		spec := Spec{Name: name, Connection: s.Connection, Query: s.Query, Notify: s.Notify, Every: every, Rule: rule}
+		if !known[s.Connection] {
+			spec.Problem = unknown(s.Connection).Error()
+		}
 		for j, n := range s.Targets {
 			t, ok := targets[n]
 			switch {
@@ -212,6 +214,10 @@ func Parse(list []config.Schedule, conns []config.Connection, alertTargets []con
 		return nil, errors.New(strings.Join(errs, "; "))
 	}
 	return out, nil
+}
+
+func unknown(conn string) error {
+	return fmt.Errorf("unknown connection %q: it was renamed or deleted, or its name is misspelled; change it in the [[schedule]] of config.toml", conn)
 }
 
 // Run is the outcome of one execution.
@@ -275,6 +281,9 @@ func New(specs []Spec, conns []config.Connection, open Open, dataDir string) *Ru
 	}
 	for _, s := range specs {
 		r.state[s.Name] = &Status{Spec: s}
+		if s.Problem != "" {
+			r.state[s.Name].Last = &Run{Name: s.Name, Time: r.now(), Error: s.Problem}
+		}
 	}
 	return r
 }
@@ -342,6 +351,9 @@ func (r *Runner) Start(ctx context.Context) {
 			if held && !started {
 				started = true
 				for i, s := range r.specs {
+					if s.Problem != "" {
+						continue
+					}
 					r.wg.Add(1)
 					go r.loop(ctx, s, time.Duration(i)*time.Second+2*time.Second)
 				}
@@ -363,6 +375,22 @@ func (r *Runner) Stop() {
 	if r.stop != nil {
 		r.stop()
 		r.wg.Wait()
+	}
+}
+
+// Renamed tells the runner that the connection from is now called to; its schedules go on under the new name.
+func (r *Runner) Renamed(from, to string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.conns[from]; ok {
+		delete(r.conns, from)
+		c.Name = to
+		r.conns[to] = c
+	}
+	for _, st := range r.state {
+		if st.Connection == from {
+			st.Connection = to
+		}
 	}
 }
 
@@ -457,9 +485,11 @@ func (r *Runner) execute(ctx context.Context, s Spec, prev string, hasPrev bool)
 		run.Error, run.Millis = err.Error(), r.now().Sub(start).Milliseconds()
 		return run
 	}
+	r.mu.Lock()
 	c, ok := r.conns[s.Connection]
+	r.mu.Unlock()
 	if !ok {
-		return fail(fmt.Errorf("unknown connection %q", s.Connection))
+		return fail(unknown(s.Connection))
 	}
 	timeout := r.Timeout
 	if timeout <= 0 {

@@ -23,7 +23,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range changes {
+	for i, c := range changes {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		m, err := s.metaOf(ctx, c.Name)
 		cancel()
@@ -34,7 +34,7 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, db.Statement{Text: text})
+		out = append(out, db.Statement{Text: text, Change: i + 1})
 	}
 	return out, nil
 }
@@ -98,11 +98,14 @@ func (s *session) planOne(m *meta, c db.Change, found map[string]version) (strin
 			case kv.Val == db.Default || db.IsNull(kv.Val) || kv.Val == db.Empty:
 			default:
 				id = db.FormatValue(kv.Val)
+				if isJSON(kv.Val) && json.Unmarshal([]byte(id), &id) != nil && !jsonNum.MatchString(id) {
+					return "", fmt.Errorf("_id: %s is not a text", id)
+				}
 			}
 			continue
 		}
 		f, ok := m.by[kv.Col]
-		if !ok {
+		if !ok && !isJSON(kv.Val) && !(c.Kind == db.Insert && db.IsNull(kv.Val)) { // a document of a file brings its new fields along
 			return "", fmt.Errorf("%s is not in the mapping of %s: change it with a raw request", kv.Col, c.Name)
 		}
 		if kv.Val == db.Default { // leaves the field out
@@ -149,6 +152,15 @@ func (s *session) planOne(m *meta, c db.Change, found map[string]version) (strin
 	return "POST /" + esc(index) + "/_update/" + esc(id) + query + "\n" + pretty(body), nil
 }
 
+// isJSON: the value is JSON text already.
+func isJSON(v any) bool {
+	switch v.(type) {
+	case db.JSONValue, db.DocValue:
+		return true
+	}
+	return false
+}
+
 var (
 	jsonInt = regexp.MustCompile(`^-?(0|[1-9]\d*)$`)
 	jsonNum = regexp.MustCompile(`^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$`)
@@ -157,6 +169,10 @@ var (
 // value is what a cell holds as JSON of the field's type. Any field can hold a list, which is typed as a JSON array.
 func value(f field, v any) (json.RawMessage, error) {
 	switch x := v.(type) {
+	case db.JSONValue:
+		return json.RawMessage(x), nil
+	case db.DocValue:
+		return json.RawMessage(x), nil
 	case db.Expr:
 		return nil, fmt.Errorf("%s: Elasticsearch stores values, not expressions like %s", f.name, string(x))
 	case []byte:

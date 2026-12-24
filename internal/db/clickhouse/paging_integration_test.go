@@ -12,11 +12,14 @@ import (
 )
 
 // readonlyUser opens a session of an account that may not change settings.
-func readonlyUser(t *testing.T, s db.Session) db.Session {
+func readonlyUser(t *testing.T, s db.Session) db.Session { return userWith(t, s, "readonly = 1") }
+
+// userWith opens a session of an account with the given settings.
+func userWith(t *testing.T, s db.Session, settings string) db.Session {
 	t.Helper()
 	ctx := context.Background()
 	u := tmpName()
-	for _, q := range []string{"CREATE USER " + u + " IDENTIFIED BY 'x' SETTINGS readonly = 1", "GRANT SELECT ON *.* TO " + u} {
+	for _, q := range []string{"CREATE USER " + u + " IDENTIFIED BY 'x' SETTINGS " + settings, "GRANT SELECT ON *.* TO " + u} {
 		if _, err := s.Exec(ctx, q, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -101,10 +104,10 @@ func TestPageWithoutKeyForReadonlyUser(t *testing.T) {
 func TestPagesOfOtherEngines(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()
-	src := parts(t, s, "MergeTree ORDER BY id")
+	src := padded(t, s, "MergeTree ORDER BY id", 10)
 	names := map[string]string{}
 	for _, e := range []string{"Log", "StripeLog", "Memory"} {
-		names[e] = parts(t, s, e)
+		names[e] = padded(t, s, e, 10)
 	}
 	for what, ddl := range map[string]string{
 		"view": "VIEW %s AS SELECT id, g, pad FROM " + src, "grouped view": "VIEW %s AS SELECT id, any(g) AS g, any(pad) AS pad FROM " + src + " GROUP BY id",
@@ -124,7 +127,8 @@ func TestPagesOfOtherEngines(t *testing.T) {
 				q := db.RowQuery{ObjRef: db.ObjRef{Name: n}, Sort: sort, Limit: 5000}
 				seen, loose := map[any]bool{}, false
 				for ; q.Offset < cursorRows; q.Offset += q.Limit {
-					res, err := x.Rows(ctx, q)
+					var res *db.Result
+					err := inRoom(func() (err error) { res, err = x.Rows(ctx, q); return err })
 					if err != nil {
 						t.Fatal(what, by, who, err)
 					}

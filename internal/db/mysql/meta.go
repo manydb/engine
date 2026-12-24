@@ -130,7 +130,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 		if json {
 			typ, coll = "json", sql.NullString{}
 		}
-		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI"}
+		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI", JSONText: json, Invisible: slices.Contains(strings.Fields(extra), "INVISIBLE")}
 		c.Default, c.HasDef = columnDefault(dataType, def, extra, s.maria)
 		if c.HasDef && !strings.Contains(extra, "DEFAULT_GENERATED") && (dataType == "binary" || dataType == "varbinary") {
 			if binDefs == nil {
@@ -317,7 +317,7 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 	if hasIndexExpr(s.info) {
 		expr = "EXPRESSION"
 	}
-	rows, err := s.db().QueryContext(ctx, `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, `+expr+`, SUB_PART, COLLATION FROM information_schema.statistics
+	rows, err := s.db().QueryContext(ctx, `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, `+expr+`, SUB_PART, COLLATION, INDEX_COMMENT FROM information_schema.statistics
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`, s.schemaOf(ref), ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("list indexes: %w", err)
@@ -325,21 +325,24 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 	defer rows.Close()
 	var out []db.Index
 	for rows.Next() {
-		var name, algo string
+		var name, algo, comment string
 		var nonUnique int
 		var col, ex, collation sql.NullString
 		var sub sql.NullInt64
-		if err := rows.Scan(&name, &nonUnique, &col, &algo, &ex, &sub, &collation); err != nil {
+		if err := rows.Scan(&name, &nonUnique, &col, &algo, &ex, &sub, &collation, &comment); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].Name != name {
 			out = append(out, db.Index{Name: name, Unique: nonUnique == 0, Primary: name == "PRIMARY", Algorithm: algo})
+			if name == "PRIMARY" && comment != "" { // the others get theirs from indexOptions
+				out[0].Options = "COMMENT " + quote(comment)
+			}
 		}
 		c := col.String
 		if !col.Valid { // functional key part: kept as "(expr)", which indexSQL emits raw
 			c = "(" + unescapeExpr(ex.String) + ")"
 		}
-		if sub.Valid && col.Valid { // prefix length, written back by indexSQL as "col(10)"
+		if sub.Valid && col.Valid && algo != "SPATIAL" { // for that one the server says 32, which is no length and is refused; prefix length, written back by indexSQL as "col(10)"
 			c += "(" + strconv.FormatInt(sub.Int64, 10) + ")"
 		}
 		if collation.String == "D" {
@@ -391,6 +394,12 @@ func hasIndexExpr(info string) bool {
 	var a, b, c int
 	fmt.Sscanf(v, "%d.%d.%d", &a, &b, &c)
 	return a > 8 || a == 8 && (b > 0 || c >= 13)
+}
+
+// TablePartition reads how a table is partitioned.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	ddl, err := s.DDL(ctx, db.ObjRef{Schema: ref.Schema, Name: ref.Name, Kind: db.KindTable})
+	return db.Partition{By: partitionClause(ddl)}, err
 }
 
 func (s *session) Triggers(ctx context.Context, ref db.ObjRef) ([]db.Trigger, error) {
@@ -482,5 +491,13 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 	if idx >= len(vals) || !vals[idx].Valid {
 		return "", fmt.Errorf("server returned no definition for %s %q (missing privilege?)", ref.Kind, ref.Name)
 	}
-	return vals[idx].String + ";", nil
+	text := vals[idx].String + ";"
+	if ref.Kind != db.KindTable && ref.Kind != db.KindSequence {
+		return text, nil
+	}
+	if ref.Schema != "" { // SHOW CREATE leaves out the database of the table, also when another one is open
+		return db.QualifyCreate("mysql", text, ref.Schema), nil
+	}
+	// MariaDB names the open database in front of a sequence, and there alone
+	return strings.ReplaceAll(text, "nextval("+db.MySQL.Quote(s.CurrentDatabase())+".", "nextval("), nil
 }

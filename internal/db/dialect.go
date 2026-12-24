@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Dialect carries the per-engine SQL spelling the shared planner/filter code needs.
@@ -43,6 +45,31 @@ type Dialect struct {
 	// padded are the columns that blanks fill up to their length, where a bound text is compared with those blanks: the
 	// type a value is cast to, by column name (Oracle CHAR and NCHAR, see WithColumns).
 	padded map[string]string
+	// binary are the columns that hold bytes: a filter value spelled \x and hex digits, as cells show them, is bound as
+	// bytes (see WithColumns).
+	binary map[string]bool
+	// oracle are the types of Oracle's columns: a CLOB, say, is compared with a function (see OracleCompare).
+	oracle map[string]string
+	// loose are the SQLite columns that keep a number and the same digits as text apart: a comparison converts nothing there.
+	loose map[string]bool
+	// flag are SQLite's BOOLEAN columns: true and false are stored as 1 and 0 there, and by some programs as text.
+	flag map[string]bool
+	// json are the types (json or jsonb) of the JSON columns: a value is compared with them as JSON, not as text.
+	json map[string]string
+	// unsorted are the PostgreSQL columns of a type without an order: they are sorted by their text.
+	unsorted map[string]bool
+	// nested are the types of the columns whose values have parts (arrays, maps, tuples, structs, PostgreSQL's composites), or
+	// no comparison at all (PostgreSQL's xml and point): a value is compared with what their cells show.
+	nested map[string]string
+	// shown are the expressions for the text that cells show, of the columns where CastText gives another.
+	shown map[string]string
+	// bind, bindKey and noList are those columns of CockroachDB, see Column.
+	bind, bindKey map[string][]string
+	noList        map[string]bool
+	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.
+	number map[string]string
+	// spatial: the columns of MySQL that hold a geometry (asGeom)
+	spatial map[string]bool
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.
@@ -173,6 +200,18 @@ func (d Dialect) BytesLiteral(b []byte) string {
 	return fmt.Sprintf("'\\x%x'", b)
 }
 
+// UnicodeLiteral is Literal for a place that holds nothing but Unicode text: a text that is not UTF-8 is written by its bytes.
+func (d Dialect) UnicodeLiteral(v any) string {
+	s, ok := v.(string)
+	if !ok || utf8.ValidString(s) {
+		return d.Literal(v)
+	}
+	if d.Name == "sqlite" { // X'…' alone is a BLOB
+		return "CAST(" + d.BytesLiteral([]byte(s)) + " AS TEXT)"
+	}
+	return d.BytesLiteral([]byte(s))
+}
+
 // bigQueryText: a doubled quote is two strings in a row to BigQuery, and a '...' string cannot span lines.
 func bigQueryText(s string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`, "\r", `\r`).Replace(s) + "'"
@@ -201,6 +240,9 @@ func (d Dialect) Literal(v any) string {
 		if d.Name == "bigquery" {
 			return bigQueryText(x)
 		}
+		if d.Name == "duckdb" && strings.Contains(x, "\r") {
+			return duckText(x)
+		}
 		if strings.Contains(x, `\`) {
 			switch {
 			case !d.anyRules, d.joins && !strings.ContainsFunc(x, func(r rune) bool { return r > 127 }):
@@ -213,7 +255,14 @@ func (d Dialect) Literal(v any) string {
 		if d.BackslashEscapes { // the displayed literal must mean what the server will read
 			x = strings.ReplaceAll(x, `\`, `\\`)
 		}
-		return "'" + strings.ReplaceAll(x, "'", "''") + "'"
+		if d.Name == "clickhouse" { // it fills a short FixedString up with NULs, and a file with those is taken for no text
+			x = strings.ReplaceAll(x, "\x00", `\0`)
+		}
+		text := "'" + strings.ReplaceAll(x, "'", "''") + "'"
+		if d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) { // without the N the text goes through the database's code page
+			text = "N" + text
+		}
+		return text
 	case []byte:
 		return d.BytesLiteral(x)
 	case RowID:

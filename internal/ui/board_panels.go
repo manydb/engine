@@ -76,7 +76,7 @@ func (v *boardView) activateDropdown(p board.Panel) tea.Cmd {
 				}
 				items = append(items, pickItem{Label: label, Value: o})
 			}
-			v.w.a.push(&pickerDlg{title: p.Title + " ($" + p.Var + ")", filter: true, items: items, empty: "no options",
+			v.w.a.push(&pickerDlg{title: p.Title + " ($" + p.Var + ")", filter: true, items: items, sel: itemAt(items, v.vals[p.Var]), empty: "no options",
 				onPick: func(it pickItem, _ bool) tea.Cmd { return v.setVar(p.Var, it.Value.(string)) }})
 			if cut {
 				return v.w.a.say("only the first %d options are listed", board.DropdownLimit)
@@ -85,9 +85,6 @@ func (v *boardView) activateDropdown(p board.Panel) tea.Cmd {
 		}
 	})
 }
-
-// boardExportLimit is how many rows an exporter panel reads into memory; the export form says so when it is hit.
-const boardExportLimit = 100000
 
 // activateExporter runs the panel's query with the current variables and opens the export dialog on the rows.
 func (v *boardView) activateExporter(p board.Panel) tea.Cmd {
@@ -99,7 +96,7 @@ func (v *boardView) activateExporter(p board.Panel) tea.Cmd {
 	return v.w.liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		res, err := board.ExportPanel(ctx, sess, b, p, vals, boardExportLimit)
+		res, err := board.ExportRows(ctx, sess, b, p, vals)
 		return func() tea.Cmd {
 			if err != nil {
 				return v.w.a.fail(err)

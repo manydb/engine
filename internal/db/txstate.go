@@ -51,7 +51,12 @@ func TxVerb(dialect, stmt string) int {
 		}
 	case "BEGIN":
 		switch next {
-		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "NOT", "DEFERRED", "IMMEDIATE", "EXCLUSIVE": // the last three are SQLite's
+		case "NOT": // BEGIN NOT ATOMIC opens a block of MariaDB
+			if len(w) > 2 && w[2] == "ATOMIC" {
+				return 0
+			}
+			return 1
+		case "", ";", "TRANSACTION", "WORK", "TRAN", "ISOLATION", "READ", "DEFERRABLE", "DEFERRED", "IMMEDIATE", "EXCLUSIVE": // the last three are SQLite's
 			return 1
 		}
 	case "START":
@@ -128,6 +133,9 @@ func ChangesSession(dialect, stmt string) bool {
 			}
 		}
 	}
+	if Compound(dialect, stmt) { // it may hold any of these
+		return true
+	}
 	for i := 0; i+1 < len(w); i++ {
 		switch {
 		case dialect == "mysql" && (w[i] == ":" && w[i+1] == "=" || w[i] == "INTO" && w[i+1] == "@" || w[i] == "GET_LOCK" && w[i+1] == "("):
@@ -149,7 +157,7 @@ func MovesNames(dialect, stmt string) bool {
 	for i, x := range w {
 		switch x {
 		case "USE":
-			if i == 0 {
+			if i == 0 || dialect == "mssql" && !(i+1 < len(w) && (w[i+1] == "HINT" || w[i+1] == "PLAN")) { // a batch may have one anywhere
 				return true
 			}
 		case "TEMP", "TEMPORARY":
@@ -191,8 +199,22 @@ func SameTable(ref ObjRef, pin, sess Session) bool {
 // rely on what an earlier one left behind.
 func OneConnection(dialect string, stmts []Stmt) bool {
 	for i, s := range stmts {
-		if TxVerb(dialect, s.Text) == 1 || i < len(stmts)-1 && ChangesSession(dialect, s.Text) {
+		if TxVerb(dialect, s.Text) == 1 || opensTx(dialect, s.Text) || i < len(stmts)-1 && ChangesSession(dialect, s.Text) {
 			return true
+		}
+	}
+	return false
+}
+
+// opensTx reports a T-SQL batch with a BEGIN TRANSACTION somewhere in it, which may be open when the batch is over.
+func opensTx(dialect, stmt string) bool {
+	if dialect != "mssql" || !joinRe.MatchString(stmt) {
+		return false
+	}
+	w := upper(scan(dialect, stmt))
+	for i := 1; i+1 < len(w); i++ {
+		if w[i] == "BEGIN" && (w[i+1] == "TRAN" || w[i+1] == "TRANSACTION") {
+			return bodyOf(dialect, w) != batchBody
 		}
 	}
 	return false

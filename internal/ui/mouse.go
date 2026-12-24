@@ -11,6 +11,8 @@ import (
 type mouseState struct {
 	lastAt       time.Time
 	lastX, lastY int
+	opened       bool // the last click opened something, or closed a dialog: a click more at once is not meant for what is there now
+	item         any  // where the last click chose an item: a dialog or the connection list; a double click is Enter there
 	drag         *colDrag
 	pane         *paneDrag
 }
@@ -31,17 +33,27 @@ const doubleClick = 450 * time.Millisecond
 
 func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 	w, mm := a.ws(), m.Mouse()
-	if w == nil || !a.inWS || len(a.overlays) > 0 {
-		a.term.mouse.drag = nil
-		return nil
-	}
 	ms := &a.term.mouse
+	if w == nil || !a.inWS || len(a.overlays) > 0 {
+		ms.drag = nil
+		if _, ok := m.(tea.MouseClickMsg); !ok {
+			return nil
+		}
+		if len(a.overlays) > 0 {
+			return a.clickDialog(mm)
+		}
+		return a.clickWelcome(mm)
+	}
 	switch m.(type) {
 	case tea.MouseClickMsg:
+		a.touched++
 		switch mm.Button {
 		case tea.MouseLeft:
-			double := time.Since(ms.lastAt) < doubleClick && ms.lastX == mm.X && ms.lastY == mm.Y
-			ms.lastAt, ms.lastX, ms.lastY = time.Now(), mm.X, mm.Y
+			double := ms.double(mm)
+			if double && ms.opened { // the first click did it; by now another row, or another pane, can be under the pointer
+				return nil
+			}
+			ms.opened = false
 			if k, size := w.paneEdge(mm.X, mm.Y); k != "" { // a pane border: drag it to resize, double-click for the default size
 				if double {
 					delete(a.panes, k)
@@ -51,7 +63,9 @@ func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 				ms.pane = &paneDrag{key: k, x: mm.X, y: mm.Y, size: size}
 				return nil // the press only takes hold of the border
 			}
-			return w.mouseClick(mm.X, mm.Y, double)
+			cmd := w.mouseClick(mm.X, mm.Y, double)
+			ms.opened = ms.opened || len(a.overlays) > 0 // one click more must not answer the dialog that just opened
+			return cmd
 		case tea.MouseRight:
 			return w.mouseRight(mm.X, mm.Y)
 		}
@@ -184,12 +198,14 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 			return nil
 		}
 		if i == w.sb.sel { // a second click on the selected item opens it
+			w.a.term.mouse.opened = !w.sb.searching // while a search is typed, Enter only ends the typing
 			return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		w.sb.sel = i
 	case "detail":
-		if _, ok := w.tab().(detailer); ok {
+		if w.canDetail() {
 			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
+			return w.clickDetail(h.y-1, double)
 		}
 	case "main":
 		w.focusConsole = false
@@ -217,7 +233,7 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 	h := w.hitTest(x, y)
 	switch h.pane {
 	case "sidebar":
-		w.focusSB = true
+		w.focusSB, w.focusConsole, w.focusDetail = true, false, false
 		if i := w.sb.top + (h.y - 1 - 2); i >= 0 && i < len(w.sb.rows()) {
 			w.sb.sel = i
 			return w.sb.menu()
@@ -251,6 +267,13 @@ func (w *Workspace) mouseRight(x, y int) tea.Cmd {
 					t.grid.scroll()
 					return t.gridMenu()
 				}
+			}
+		}
+		if t, ok := w.tab().(*tableTab); ok && (t.view == viewStructure || t.view == viewIndex) && h.y-1 < h.mainH-3 {
+			if _, _, _, ok := t.structAt(h.x-2, h.y-1); ok {
+				t.clickView(h.x-2, h.y-1, false) // the menu acts on the row under the pointer
+				w.focusSB, w.focusDetail, w.focusConsole = false, false, false
+				return t.structMenu()
 			}
 		}
 		if t, ok := w.tab().(*builderTab); ok && t.resY > 0 && h.y-1 > t.resY {
@@ -309,19 +332,30 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 	bx, by := h.x-2, h.y-1 // frame border and padding
 	switch t := w.tab().(type) {
 	case *tableTab:
-		if t.view != viewData {
-			w.focusSB = false
+		w.focusSB, w.focusDetail = false, false
+		if by == h.mainH-3 { // the footer, the last line inside the frame: the names of the views
+			if act := t.viewAt; act != nil && act(bx) != "" {
+				return w.a.run(act(bx))
+			}
 			return nil
+		}
+		if t.view != viewData {
+			return t.clickView(bx, by, double)
 		}
 		gy := by - t.barLines()
-		if gy < 0 || bx < 0 {
+		if bx < 0 {
 			return nil
 		}
-		w.focusSB, w.focusDetail = false, false
+		if gy < 0 {
+			return t.clickFilter(bx, by, double)
+		}
+		t.fb.focus = false // the bar stays open, the keys go to the rows
 		g := t.grid
+		head, edge := g.HeaderAt(bx) // before the editor closes: its column is wider until then
+		row, col, ok := g.CellAt(bx, gy)
 		g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
 		if gy == 0 {       // the header: grab a column's edge to resize it, click a name to sort by it
-			col, edge := g.HeaderAt(bx)
+			col := head
 			switch {
 			case col < 0:
 			case edge:
@@ -333,7 +367,6 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			}
 			return nil
 		}
-		row, col, ok := g.CellAt(bx, gy)
 		if !ok {
 			return nil
 		}
@@ -356,8 +389,95 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			t.focusResults = len(t.res) > 0
 			return t.clickResults(bx, by-edH-1, double)
 		}
+	default: // the assistant has one place to type
+		w.focusSB, w.focusDetail = false, false
 	}
 	return nil
+}
+
+// clickDetail puts the cursor of the row details on the field drawn at line y; a double click is Enter.
+func (w *Workspace) clickDetail(y int, double bool) tea.Cmd {
+	g := w.detailGrid()
+	if g == nil {
+		return nil
+	}
+	g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
+	if y < 0 || y >= len(w.detailField) || w.detailField[y] < 0 {
+		return nil
+	}
+	g.MoveField(w.detailField[y] - g.col)
+	if double {
+		return w.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return nil
+}
+
+// detailGrid is the grid whose row the details show, nil for none.
+func (w *Workspace) detailGrid() *Grid {
+	if t, ok := w.tab().(*tableTab); ok {
+		return t.grid
+	}
+	if q := queryOf(w.tab()); q != nil {
+		return q.detailGrid()
+	}
+	return nil
+}
+
+// wheelTo lends the keyboard to the pane under the pointer for one turn of the wheel; back returns it to where it was.
+// ok is false where the wheel does nothing: the console shows its last lines until it has the keys, sideways in the
+// sidebar would open what is highlighted, and the row details stay on a field that is being edited in the grid.
+func (a *App) wheelTo(x, y int, sideways bool) (back func(), ok bool) {
+	w := a.ws()
+	if w == nil || !a.inWS || len(a.overlays) > 0 {
+		return func() {}, true
+	}
+	h := w.hitTest(x, y)
+	sb, detail, console, group := w.focusSB, w.focusDetail, w.focusConsole, w.panes.pane
+	undo := func() {}
+	back = func() {
+		undo()
+		w.focusGroup(group)
+		w.focusSB, w.focusDetail, w.focusConsole = sb, detail, console
+	}
+	switch h.pane {
+	case "console":
+		return back, w.consoleFocused()
+	case "sidebar":
+		w.focusSB, w.focusDetail, w.focusConsole = true, false, false
+		return back, !sideways
+	case "detail":
+		if g := w.detailGrid(); g != nil && g.Editing() { // what is being typed belongs to the field it was typed in
+			return back, false
+		}
+		if q := queryOf(w.tab()); q != nil { // canDetail moves it
+			was := q.focusResults
+			undo = func() { q.focusResults = was }
+		}
+		if w.canDetail() {
+			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
+		}
+	case "main":
+		w.focusGroup(h.group)
+		if w.tab() == nil || w.panes.split && w.panes.pane != h.group {
+			break
+		}
+		w.focusSB, w.focusDetail, w.focusConsole = false, false, false
+		by := h.y - 1
+		if t, ok := w.tab().(*tableTab); ok && t.view == viewData && t.fb.focus && by >= t.barLines() {
+			t.fb.focus = false
+			undo = func() { t.fb.focus = true }
+		}
+		if q := queryOf(w.tab()); q != nil && len(q.res) > 0 {
+			was := q.focusResults
+			undo = func() { q.focusResults = was }
+			if t, ok := w.tab().(*builderTab); ok {
+				q.focusResults = t.resY > 0 && by >= t.resY
+			} else if edH, resH := q.layout(h.mainH - 2); resH > 0 {
+				q.focusResults = by > edH
+			}
+		}
+	}
+	return back, true
 }
 
 // clickResults handles a click at (x, y) of the results pane, whose first line is the result tabs: a tab is shown,
@@ -455,6 +575,9 @@ func (t *tableTab) saveWidths() {
 // column with the one that was dragged: one that is just what the column has by itself was not chosen.
 func (t *tableTab) restoreWidths() {
 	for i := range t.grid.Cols {
+		if c := t.grid.Cols[i]; c.PK && t.ws.a.d.State.Table(t.stateKey()).ColWidths[c.Name] == c.Width-1 {
+			continue // that version gave a key no room for its ⚷
+		}
 		if w := clamp(t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name], 0, 120); w > 0 && w != t.grid.Cols[i].Width {
 			t.grid.Cols[i].Width, t.grid.Cols[i].Sized = max(w, 4), true
 		}

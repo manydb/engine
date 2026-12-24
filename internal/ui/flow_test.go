@@ -13,6 +13,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 func TestFlowConnectBrowse(t *testing.T) {
@@ -355,11 +356,48 @@ func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
 	h.connect()
 	h.openCustomers()
 	tab := h.a.ws().tab().(*tableTab)
-	tab.sort = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}
+	tab.sort, tab.sortChosen = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}, true
 	h.pump(tab.load())
 	h.wantNot("does not exist")
 	if s := h.a.d.State.Table(tab.stateKey()).Sort; len(s) != 1 || s[0].Column != "id" || len(h.fake.lastQuery.Sort) != 1 {
 		t.Errorf("sort: %+v, sent %+v", s, h.fake.lastQuery.Sort)
+	}
+}
+
+// A server that refuses a sort leaves the rows in the order they were in, and a saved sort it refuses does not lock the table.
+func TestRefusedSortKeepsTheRows(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.fake.noSort = "id"
+	tab := h.a.ws().tab().(*tableTab)
+	saved := func() []db.Sort { return h.a.d.State.Table(tab.stateKey()).Sort }
+	h.pump(tab.sortBy("name"))
+	h.pump(tab.sortBy("id"))
+	h.want("Not sorted by id: cannot sort by id")
+	if len(tab.sort) != 1 || tab.sort[0].Column != "name" || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 1 || saved()[0].Column != "name" {
+		t.Fatalf("sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	tab.sort = []db.Sort{{Column: "id"}}
+	tab.saveState()
+	h.run("close_tab")
+	h.openCustomers()
+	tab = h.a.ws().tab().(*tableTab)
+	h.want("Not sorted by id")
+	if len(tab.sort) != 0 || len(tab.grid.Rows) == 0 || tab.err != "" || len(saved()) != 0 {
+		t.Fatalf("opened: sort %v, saved %v, %d rows, error %q", tab.sort, saved(), len(tab.grid.Rows), tab.err)
+	}
+
+	// a load that fails without the sort too keeps the sort: it was not the reason
+	tab.sort = []db.Sort{{Column: "name"}}
+	tab.saveState()
+	tab.filters = db.FilterSet{Filters: []db.Filter{{Column: "name", Op: "=", Value: "x", Enabled: true}}}
+	tab.markApplied()
+	h.fake.failRows = errors.New("the server is down")
+	h.pump(tab.load())
+	if tab.err != "the server is down" || len(tab.sort) != 1 || len(saved()) != 1 {
+		t.Fatalf("sort %v, saved %v, error %q", tab.sort, saved(), tab.err)
 	}
 }
 
@@ -561,7 +599,7 @@ func TestFlowDatabaseManagement(t *testing.T) {
 	h.prefix("k") // open_database
 	h.want("Open database")
 	h.want("New database…")
-	h.press("enter") // the first row is "New database…"
+	h.press("up", "enter") // the list opens on the open database, below "New database…"
 	h.want("New database")
 	h.typeText("analytics")
 	h.press("enter")
@@ -570,7 +608,7 @@ func TestFlowDatabaseManagement(t *testing.T) {
 	}
 	// the list is shown again after a change; drop needs the name typed back
 	h.want("Open database")
-	h.press("down", "down", "alt+enter")                     // "other" -> menu
+	h.press("down", "alt+enter")                             // "other" -> menu
 	h.press("down", "down", "down", "down", "down", "enter") // Drop…
 	h.want("Drop other?")
 	h.typeText("oops")
@@ -583,7 +621,7 @@ func TestFlowDatabaseManagement(t *testing.T) {
 		t.Fatalf("applied: %+v", h.fake.applied)
 	}
 	h.want("Open database") // refreshed again; the open database is protected
-	h.press("down", "alt+enter", "down", "down", "down", "down", "down", "enter")
+	h.press("alt+enter", "down", "down", "down", "down", "down", "enter")
 	h.want("cannot be dropped")
 }
 
@@ -692,7 +730,6 @@ func TestFlowNoSecondCommitOrEditWhileApplying(t *testing.T) {
 func TestFlowReconnectComesBackToCurrentDatabase(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	h.a.ws().openDatabase("other")
 	h.pump(h.a.ws().openDatabase("other"))
 	h.prefix("R")
 	h.press("y")
@@ -871,6 +908,27 @@ func TestFlowRowsBeforeColumnsStayReadOnlyUntilKeyKnown(t *testing.T) {
 	}
 }
 
+// #408: what the driver says about a page (documents a filter could not look into) is told once, not on every page.
+func TestTablePageMessageIsToldOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	tab := newTableTab(h.a.ws(), 99, db.ObjRef{Schema: "public", Name: "customers", Kind: db.KindTable})
+	h.a.ws().tabs = append(h.a.ws().tabs, tab)
+	tab.seq = 1
+	load := func(note string) string {
+		h.a.toast = ""
+		res, _ := h.fake.Rows(nil, db.RowQuery{})
+		res.Message = note
+		tab.Handle(tableLoadedMsg{seq: 1, res: res})
+		return h.a.toast
+	}
+	for i, x := range [][2]string{{"2 documents, 100%", "2 documents, 100%"}, {"2 documents, 100%", ""}, {"", ""}, {"2 documents, 100%", "2 documents, 100%"}} {
+		if got := load(x[0]); got != x[1] {
+			t.Errorf("load %d: %q, want %q", i, got, x[1])
+		}
+	}
+}
+
 func TestFlowHiddenColumnsWaitForMetadataOnColdOpen(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -990,7 +1048,6 @@ func TestFlowTestConnectionFromTheForm(t *testing.T) {
 func TestFlowReopensWorkspacesOnStart(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	h.a.ws().openDatabase("other")
 	h.pump(h.a.ws().openDatabase("other"))
 	h.prefix("q") // quit saves the session
 	if got := h.a.d.State.LastSession(); len(got) != 1 || got[0].Connection != "shop" || got[0].Database != "other" {
@@ -999,12 +1056,14 @@ func TestFlowReopensWorkspacesOnStart(t *testing.T) {
 	h2 := newHarness(t, nil)
 	h2.a.d.State.SetLastSession(h.a.d.State.LastSession())
 	h2.connected = nil
+	h2.stuck = 1 // Init listens for the MCP server
 	h2.pump(h2.a.Init())
 	if h2.a.ws() == nil || len(h2.connected) != 1 || h2.connected[0].Database != "other" {
 		t.Fatalf("reopen: ws=%v connected=%+v", h2.a.ws(), h2.connected)
 	}
 	h3 := newHarness(t, func(_ *config.Connection, c *config.Config) { c.General.ReopenWorkspaces = false })
 	h3.a.d.State.SetLastSession(h.a.d.State.LastSession())
+	h3.stuck = 1
 	h3.pump(h3.a.Init())
 	if h3.a.ws() != nil {
 		t.Error("reopen_workspaces = false must start on the connection list")
@@ -1214,7 +1273,7 @@ func TestFlowQueryResultStaysReadOnlyWithoutItsKey(t *testing.T) {
 	h.want("Quick look")
 	h.press("esc")
 	h.prefix("i")
-	h.want("is not available here") // add_row does nothing on a read-only result
+	h.want("add row (editable result): nothing to do here") // add_row does nothing on a read-only result
 }
 
 func TestFlowDefaultSafeModeAppliesToConnectionsWithoutOne(t *testing.T) {
@@ -1348,11 +1407,11 @@ func TestReviewRunBlockedWhileApplyingAndCancelFromSidebar(t *testing.T) {
 	h.connect()
 	h.prefix("e")
 	h.typeText("select 1")
-	h.a.ws().applying = true
+	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = true, &applyRun{tab: tab} // its own result edits are being sent
 	h.prefix("alt+enter")
 	h.want("still being sent")
-	h.a.ws().applying = false
-	tab := h.a.ws().tab().(*queryTab)
+	h.a.ws().applying, h.a.ws().apply = false, nil
 	tab.running = true
 	tab.cancel = func() {}
 	h.prefix("alt+h") // sidebar focused
@@ -1507,6 +1566,42 @@ func TestReviewDefaultSortAndStripesSettings(t *testing.T) {
 	}
 }
 
+// A default sort is not remembered as the user's, one the user removes stays removed, and what else is remembered does not switch it off.
+func TestDefaultSortIsNotAChoice(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Table.DefaultSort = "pk_desc" })
+	h.connect()
+	open := func() (*tableTab, []db.Sort) {
+		h.openCustomers()
+		return h.a.ws().tab().(*tableTab), h.fake.lastQuery.Sort
+	}
+	tab, _ := open()
+	saved := func() store.TableState { return h.a.d.State.Table(tab.stateKey()) }
+	h.run("hide_column")
+	if s := saved(); len(s.Sort) != 0 || s.SortNone || len(s.Hidden) != 1 {
+		t.Fatalf("hiding a column saved the default sort: %+v", s)
+	}
+	h.run("close_tab")
+	h.a.d.Cfg.Table.DefaultSort = "pk_asc"
+	if _, s := open(); len(s) != 1 || s[0].Column != "id" || s[0].Desc {
+		t.Fatalf("a table with a hidden column opens sorted by %+v", s)
+	}
+	tab = h.a.ws().tab().(*tableTab)
+	h.pump(tab.sortBy("id")) // descending
+	h.pump(tab.sortBy("id")) // none
+	h.run("show_all_columns")
+	if s := saved(); !s.SortNone {
+		t.Fatalf("the removed sort is not remembered: %+v", s)
+	}
+	h.run("close_tab")
+	if _, s := open(); len(s) != 0 {
+		t.Fatalf("the removed sort came back: %+v", s)
+	}
+	h.run("hide_column") // another save keeps it
+	if s := saved(); !s.SortNone {
+		t.Fatalf("forgotten by the next save: %+v", s)
+	}
+}
+
 func TestReviewQueryResultsSurviveAReload(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -1571,9 +1666,6 @@ func TestReviewCloseCancelsEveryLoadAndDDLBatchesAreNotCalledAtomic(t *testing.T
 	tab.Close()
 	if called != 3 {
 		t.Fatalf("Close cancelled %d of 3 loads", called)
-	}
-	if hasDDL([]db.Statement{{Text: `UPDATE "t" SET a = 1`}}) || !hasDDL([]db.Statement{{Text: "update t set a=1"}, {Text: "ALTER TABLE t ADD b int"}}) || !hasDDL([]db.Statement{{Text: "CREATE INDEX CONCURRENTLY i ON t(a)"}}) {
-		t.Error("hasDDL")
 	}
 }
 
@@ -1727,4 +1819,25 @@ func TestCommitNotConfirmed(t *testing.T) {
 	if hist, _ = h.a.d.Hist.List(w.conn.Name, "", 0); len(hist) != n {
 		t.Errorf("a refused commit is not history: %+v", hist)
 	}
+}
+
+func TestUntypedColumn(t *testing.T) {
+	row := func(state rowState, orig any) *gridRow {
+		return &gridRow{State: state, Orig: []any{int64(1), "a", orig, "YES", nil, "NO", ""}}
+	}
+	if !untyped(row(rowClean, "")) || untyped(row(rowClean, "TEXT")) || untyped(&gridRow{State: rowNew}) {
+		t.Error("only a loaded column that has no type may stay without one")
+	}
+}
+
+// Enter on a cell of the structure that has no editor of its own opens the form of the column.
+func TestEnterOnTheExtraOfAColumn(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.run("show_structure")
+	h.a.ws().tab().(*tableTab).editGrid().GoCol(scExtra, false)
+	h.press("enter")
+	h.want("Column id")
+	h.want("Extra")
 }

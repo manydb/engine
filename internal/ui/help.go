@@ -38,6 +38,18 @@ type helpDlg struct {
 	q         lineEdit
 	searching bool
 	sel, top  int
+	at        []int // the row that each line of the last View shows, -1 for none
+}
+
+// offered is whether the focused pane answers a binding of its context. The query builder and the assistant count as an
+// editor, where the keys go, but have only some or none of its actions.
+func (a *App) offered(b keymap.Binding) bool {
+	if w := a.ws(); w != nil {
+		if t, ok := w.tab().(interface{ offers(keymap.Binding) bool }); ok {
+			return t.offers(b)
+		}
+	}
+	return true
 }
 
 func (a *App) showHelp() {
@@ -45,13 +57,17 @@ func (a *App) showHelp() {
 	h := &helpDlg{a: a, pre: keymap.Display(a.d.Keys.Prefix)}
 	for _, c := range []string{ctx, keymap.Global} {
 		title := strings.ToUpper(c[:1]) + c[1:]
+		head := len(h.rows)
 		h.rows = append(h.rows, helpRow{header: title})
 		// every binding of the context in keymap table order, no-prefix ones included: the web help and `manydb -keys`
 		// list the same rows in the same order (the menus and the help screen agree), so nothing here re-sorts or filters
 		for _, b := range a.d.Keys.All() {
-			if b.Context == c {
+			if b.Context == c && a.offered(b) {
 				h.rows = append(h.rows, helpRow{action: b.Action, key: keymap.Display(b.Key), desc: b.Desc, ctx: b.Context, noPref: b.NoPrefix})
 			}
+		}
+		if len(h.rows) == head+1 { // the pane has none of its own
+			h.rows = h.rows[:head]
 		}
 		if ctx == keymap.Global {
 			break
@@ -220,6 +236,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 	keyW = min(keyW, 18)
 	// lay every row out, then window by lines so the blank lines between sections scroll too
 	var lines []string
+	at := map[int]int{}
 	head := map[int]bool{}
 	selLine := 0
 	for i, r := range rows {
@@ -235,6 +252,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		if sel {
 			selLine = len(lines)
 		}
+		at[len(lines)] = i
 		on := rowStyle(th, sel)
 		plain := on(lipgloss.NewStyle())
 		k := ansi.Truncate(keyGlyph(r.chord(h.pre)), keyW, "…")
@@ -246,8 +264,8 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		left := th.chip(k) + plain.Render(strings.Repeat(" ", keyW-width(k)+2)) + desc
 		lines = append(lines, listRow(th, sel, left, on(th.Dim).Render(r.ctx), cw))
 	}
-	foot := append([]string{""}, dim("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings")...)
-	foot = append(foot, dim("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")")...)
+	foot := append([]string{""}, dim("Rebind any key in "+shownPath(h.a.cfgPath(), cw-47)+" under [keys], or in Settings")...)
+	foot = append(foot, dim("Open docs: Open Anything ("+h.a.d.Keys.ShownAnywhere("open_anything")+")")...)
 	foot = append(foot, dim("manydb -changelog  ·  manydb -bugreport")...)
 	if maxH < 20 { // the commands need the room
 		foot = nil
@@ -263,6 +281,17 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		h.top = selLine - vis + 1
 	}
 	h.top = clamp(h.top, 0, max(0, len(lines)-vis))
+	h.at = make([]int, len(body))
+	for i := range h.at {
+		h.at[i] = -1
+	}
+	for l := h.top; l < min(len(lines), h.top+vis); l++ {
+		i, ok := at[l]
+		if !ok {
+			i = -1
+		}
+		h.at = append(h.at, i)
+	}
 	body = append(body, lines[h.top:min(len(lines), h.top+vis)]...)
 	if len(rows) == 0 {
 		body = append(body, th.Dim.Render("  no command matches"))

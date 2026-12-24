@@ -72,6 +72,13 @@ func computed(c db.Column) bool {
 	return strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED ALWAYS AS (")
 }
 
+// unstored: a column of ClickHouse that holds no values. chComputed: one that is written from an expression.
+func unstored(c db.Column) bool {
+	return strings.HasPrefix(c.Extra, "ALIAS ") || strings.HasPrefix(c.Extra, "EPHEMERAL ")
+}
+
+func chComputed(c db.Column) bool { return unstored(c) || strings.HasPrefix(c.Extra, "MATERIALIZED ") }
+
 // alterMarks looks at a table both sides have. sts is its plan, which tells a constraint from a plain index.
 func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	var out []want
@@ -87,28 +94,29 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 			fresh = append(fresh, c)
 		}
 	}
+	remade := "DROP TABLE " + d.q(o.Name) // SQLite: the table is copied without the column
 	alike := func(cs []db.Column, x db.Column) []db.Column {
 		return filter(cs, func(c db.Column) bool { return strings.EqualFold(c.Type, x.Type) && !computed(c) })
 	}
 	for _, c := range gone {
 		drop := "DROP COLUMN " + d.q(c.Name)
-		if computed(c) {
+		if computed(c) || d.dialect == "clickhouse" && chComputed(c) {
 			continue // the server computes it again
 		}
 		text := fmt.Sprintf("column %q goes with its values; the %s script brings it back empty", c.Name, d.other())
 		if d.down {
 			text = fmt.Sprintf("column %q goes with the values written since the up script ran", c.Name)
 		}
-		add(LosesData, text, drop)
+		add(LosesData, text, drop, remade)
 		if a := alike(fresh, c); len(a) == 1 && len(alike(gone, c)) == 1 {
 			from, to := c.Name, a[0].Name
-			add(Note, fmt.Sprintf("a rename looks like a drop and an add: if %q became %q, use RENAME COLUMN in both scripts instead, which keeps the values", from, to), drop)
+			add(Note, fmt.Sprintf("a rename looks like a drop and an add: if %q became %q, use RENAME COLUMN in both scripts instead, which keeps the values", from, to), drop, remade)
 		}
 	}
 	for _, c := range fresh {
-		adds := []string{"ADD COLUMN " + d.q(c.Name), "ADD " + d.q(c.Name), d.q(c.Name)}
-		filled := computed(c) || numbered(c)
-		if d.down && !computed(c) {
+		adds := []string{"ADD COLUMN " + d.q(c.Name), "ADD " + d.q(c.Name), "INSERT INTO " + d.q(db.CopyPrefix+t.Name), d.q(c.Name)}
+		filled := computed(c) || numbered(c) || d.dialect == "clickhouse" // which has an empty value for every type
+		if d.down && !computed(c) && !(d.dialect == "clickhouse" && chComputed(c)) {
 			text := fmt.Sprintf("column %q comes back without the values the up script dropped", c.Name)
 			if numbered(c) {
 				text = fmt.Sprintf("column %q comes back with new numbers, not the old ones", c.Name)
@@ -126,6 +134,7 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 			add(MayFail, text, adds...)
 		}
 		d.typeMark(t, c, add, adds...)
+		d.collationMark(c, add, adds...)
 	}
 	for _, c := range t.Columns {
 		oc := column(o, c.Name)
@@ -140,14 +149,31 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 			}
 			d.typeMark(t, c, add, clauses...)
 		}
+		if oc.Props.Collation != c.Props.Collation {
+			if own(c.Props.Collation) && has(t.Indexes, func(ix db.Index) bool { return ix.Unique && slices.Contains(ix.Columns, c.Name) }) { // the built-in ones only sort
+				add(MayFail, fmt.Sprintf("column %q is sorted and compared in another way: a unique index on it is refused when two values are the same then", c.Name), "ALTER COLUMN "+q+" TYPE")
+			}
+			d.collationMark(c, add, "ALTER COLUMN "+q+" TYPE")
+		}
 		if oc.Nullable && !c.Nullable {
 			add(MayFail, fmt.Sprintf("column %q becomes NOT NULL, which is refused while a row holds NULL", c.Name),
 				"ALTER COLUMN "+q+" SET NOT NULL", "MODIFY COLUMN "+q, "ALTER COLUMN "+q, q)
 		}
 	}
+	if d.dialect == "clickhouse" {
+		add(LosesData, "the server deletes the rows that are past the new TTL", " MODIFY TTL ")
+		for _, c := range t.Columns {
+			if oc := column(o, c.Name); oc != nil && !unstored(*oc) && unstored(c) {
+				add(LosesData, fmt.Sprintf("the values that column %q has are not read any more, and go", c.Name), "MODIFY COLUMN "+d.q(c.Name), "DROP COLUMN "+d.q(c.Name))
+			}
+		}
+	}
+	if d.dialect == "mysql" {
+		add(MayFail, "the server copies the table into the new partitions, and refuses when a row belongs in none", "\n  PARTITION BY ")
+	}
 	for _, ix := range o.Indexes {
 		drop := "DROP CONSTRAINT " + d.q(ix.Name)
-		if ix.Primary || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
+		if ix.Primary || ix.Constraint != "" || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
 			slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE") }) { // changed: it stays a constraint, both ways
 			continue
 		}
@@ -164,17 +190,38 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 func (d *differ) keyMarks(o, t *db.TableDef) []want {
 	var out []want
 	add := func(text string, clauses ...string) { out = append(out, want{Mark{MayFail, text}, clauses}) }
-	if pk := keyColumns(t); len(pk) > 0 && !sameList(pk, keyColumns(o)) {
+	parts := func(t *db.TableDef) (out []string) { // with the length of each, on MySQL
+		for _, ix := range t.Indexes {
+			if ix.Primary {
+				out = ix.Columns
+			}
+		}
+		return out
+	}
+	if pk := keyColumns(t); len(pk) > 0 && (!sameList(pk, keyColumns(o)) || d.dialect == "mysql" && !sameList(parts(o), parts(t))) {
 		add("the new primary key is refused when rows share it or hold NULL in it", "ADD PRIMARY KEY", " PRIMARY KEY (") // the second: a key that keeps its name
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) && d.taken(t, ix.Name) {
-			add(clash(ix.Name), "INDEX "+d.q(ix.Name))
+			add(clash(ix.Name), "INDEX "+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" ")
+		}
+		if strings.HasPrefix(ix.Rule(), "EXCLUDE ") && !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Rule() == ix.Rule() }) {
+			add(fmt.Sprintf("exclusion constraint %q is refused when two rows conflict", ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" EXCLUDE")
+			continue
 		}
 		if ix.Primary || !ix.Unique || has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Unique && sameList(x.Columns, ix.Columns) }) {
 			continue
 		}
+		if strings.HasPrefix(ix.Name, "sqlite_autoindex_") { // a UNIQUE constraint: the planner gives the index a name
+			add(fmt.Sprintf("UNIQUE (%s) is refused when rows share a value", strings.Join(ix.Columns, ", ")), "CREATE UNIQUE INDEX "+d.q("uq_"+t.Name+"_"+strings.Join(ix.Columns, "_")), "INSERT INTO "+d.q(db.CopyPrefix+t.Name))
+			continue
+		}
 		add(fmt.Sprintf("unique index %q is refused when rows share a value", ix.Name), "UNIQUE INDEX "+d.q(ix.Name), "UNIQUE INDEX "+d.q(t.Schema)+"."+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE")
+	}
+	for _, c := range t.Checks {
+		if !slices.Contains(o.Checks, c) && !strings.HasSuffix(c.Def, "NOT VALID") && !strings.HasSuffix(c.Def, "NOT ENFORCED") {
+			add(fmt.Sprintf("CHECK constraint %q is refused when a row breaks it", c.Name), "ADD CONSTRAINT "+d.q(c.Name)+" CHECK")
+		}
 	}
 	for _, fk := range t.ForeignKeys {
 		if findFK(o.ForeignKeys, fk) == nil {
@@ -188,11 +235,11 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 	var out []want
 	add := func(kind, text string, clauses ...string) { out = append(out, want{Mark{kind, text}, clauses}) }
 	if d.down {
-		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not read (triggers, checks, grants)", t.Name), "CREATE TABLE")
+		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not make (triggers, grants)", t.Name), "CREATE TABLE")
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && d.taken(t, ix.Name) {
-			add(MayFail, clash(ix.Name), "INDEX "+d.q(ix.Name))
+			add(MayFail, clash(ix.Name), "INDEX "+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" ")
 		}
 	}
 	seen := map[string]bool{}
@@ -201,13 +248,17 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 			d.typeMark(t, c, add, "CREATE TABLE")
 		}
 		seen[c.Type] = true
+		if coll := c.Props.Collation; !seen["\x00"+coll] {
+			d.collationMark(c, add, "CREATE TABLE")
+			seen["\x00"+coll] = true
+		}
 	}
 	return out
 }
 
-// taken: another table that stays holds an index of that name, which PostgreSQL allows once per schema.
+// taken: another table that stays holds an index of that name, which PostgreSQL and SQLite allow once per schema.
 func (d *differ) taken(self *db.TableDef, index string) bool {
-	return d.dialect == "postgres" && has(d.from, func(o db.TableDef) bool {
+	return (d.dialect == "postgres" || d.dialect == "sqlite") && has(d.from, func(o db.TableDef) bool {
 		t := d.new[tableKey(o)]
 		holds := func(x db.Index) bool { return x.Name == index }
 		return t != nil && tableKey(o) != tableKey(*self) && has(o.Indexes, holds) && has(t.Indexes, holds)
@@ -224,10 +275,24 @@ func (d *differ) typeMark(t *db.TableDef, c db.Column, add func(kind, text strin
 		return
 	}
 	base := parseType(respell(c.Type, t.Schema, "")).base
+	if d.types != nil && respell(c.Type, t.Schema, "") != c.Type { // one of its own schema, which is there, is made here, or leaves the table out
+		return
+	}
 	if builtinPG[base] || d.fromTypes[base] || strings.HasPrefix(base, "pg_catalog.") {
 		return
 	}
-	add(MayFail, fmt.Sprintf("type %s is not built in, and a schema diff does not create types or compare enum values: create it first", c.Type), clauses...)
+	add(MayFail, fmt.Sprintf("type %s is not built in, and a schema diff creates only the enum types of its own schema: create it first", c.Type), clauses...)
+}
+
+func (d *differ) collationMark(c db.Column, add func(kind, text string, clauses ...string), clauses ...string) {
+	if own(c.Props.Collation) {
+		add(MayFail, fmt.Sprintf("collation %s is not built in, and a schema diff does not create collations: create it first", c.Props.Collation), clauses...)
+	}
+}
+
+// own says that a PostgreSQL collation is one that somebody made.
+func own(collation string) bool {
+	return strings.Contains(collation, ".") && !strings.HasPrefix(collation, "pg_catalog.")
 }
 
 func (d *differ) dropMarks(t *db.TableDef, added []db.TableDef) []Mark {
@@ -253,7 +318,7 @@ var builtinPG = func() map[string]bool {
 	m := map[string]bool{}
 	for _, t := range strings.Split("smallint,integer,bigint,int,int2,int4,int8,serial,bigserial,smallserial,numeric,decimal,real,double precision,float4,float8,money,text,character varying,varchar,character,char,bpchar,\"char\",name,"+
 		"bytea,boolean,bool,date,time without time zone,time with time zone,time,timetz,timestamp without time zone,timestamp with time zone,timestamp,timestamptz,interval,uuid,json,jsonb,jsonpath,xml,inet,cidr,macaddr,macaddr8,"+
-		"bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
+		"string,bytes,geometry,geography,box2d,bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
 		m[t] = true
 	}
 	return m

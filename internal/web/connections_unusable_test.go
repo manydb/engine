@@ -90,7 +90,7 @@ func TestPutConnsStillChecksAChangedEntry(t *testing.T) {
 			return cs
 		},
 		"password_cmd and  bootstrap can only be edited, renamed": func(cs []map[string]any) []map[string]any {
-			cs[1]["Driver"], cs[1]["Name"] = "postgres", "renamed"
+			cs[1]["Driver"], cs[1]["Name"], cs[1]["PasswordCmd"] = "postgres", "renamed", "touch /tmp/x"
 			return cs
 		},
 		"must be an absolute path": func(cs []map[string]any) []map[string]any {

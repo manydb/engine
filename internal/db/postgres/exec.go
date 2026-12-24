@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,9 @@ import (
 var errReadOnly = errors.New("connection is read_only")
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	if s.c.ReadOnly && !db.IsReadOnly(s.Caps().Lexer(), stmt) {
 		return nil, errReadOnly
 	}
@@ -30,7 +35,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	s.forgetDefinitions(stmt)
 	if err == nil { // the statement may have changed any table's columns
 		s.colMu.Lock()
-		s.cols = map[string][]string{}
+		s.cols, s.types = map[string][]string{}, nil
 		s.colMu.Unlock()
 	}
 	return res, withPosition(err, stmt, stmt)
@@ -47,11 +52,17 @@ func withPosition(err error, sent, stmt string) error {
 }
 
 // withHint adds the server's hint on a line of its own. Its DETAIL is left out on purpose: it quotes values of the row, and
-// a masked column must not show in an error.
+// a masked column must not show in an error. Only what stands in the way of a DROP (2BP01) is told: the names of objects.
 func withHint(err error) error {
 	var pe *pgconn.PgError
-	if errors.As(err, &pe) && pe.Hint != "" {
-		return fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
+	if !errors.As(err, &pe) {
+		return err
+	}
+	if pe.Detail != "" && pe.Code == "2BP01" {
+		err = fmt.Errorf("%w\nDETAIL: %s", err, pe.Detail)
+	}
+	if pe.Hint != "" {
+		err = fmt.Errorf("%w\nHINT: %s", err, pe.Hint)
 	}
 	return err
 }
@@ -132,7 +143,7 @@ func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result
 		res.Message = tagMessage(tag)
 	}
 	if n := c.takeNotices(); n != "" {
-		res.Message = strings.TrimSpace(res.Message + "\n" + n)
+		res.Message, res.Printed = strings.TrimSpace(res.Message+"\n"+n), n
 	}
 	if c.moved && !c.bad {
 		res.From = c.tableOf(ctx, rows.FieldDescriptions())
@@ -326,7 +337,7 @@ func normalize(tm *pgtype.Map, oid uint32, b []byte) any {
 		var t time.Time
 		if err := tm.Scan(oid, pgtype.TextFormatCode, b, &t); err == nil { // infinity falls through as text
 			switch {
-			case oid == pgtype.DateOID && t.Year() < 1: // 0044-03-15 BC is the year -43 to Go: the server's text is right
+			case t.Year() < 1: // 0044-03-15 BC is the year -43 to Go: the server's text is right
 				return s
 			case oid == pgtype.DateOID:
 				return db.Day(t)
@@ -353,19 +364,43 @@ func (s *session) strings(ctx context.Context, sql string, args ...any) ([]strin
 
 // query runs a catalog query and calls scan for each row.
 func (s *session) query(ctx context.Context, sql string, args []any, scan func(pgx.Rows) error) error {
-	return s.use(ctx, func(c *conn) error {
+	begun := false
+	return s.readAgain(ctx, &begun, func(c *conn) error {
 		rows, err := c.Query(ctx, sql, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
+			begun = true
 			if err := scan(rows); err != nil {
 				return err
 			}
 		}
 		return rows.Err()
 	})
+}
+
+// readAgain is use for a read of the catalog. CockroachDB refuses one with 40001 when another session changes the schema
+// at that moment, and expects it to be sent again: a few times, with a pause. Not when begun says that rows were handed
+// on, and not inside a transaction, where only the whole of it can be repeated.
+func (s *session) readAgain(ctx context.Context, begun *bool, read func(*conn) error) error {
+	err := s.use(ctx, read)
+	if !s.crdb || s.held != nil {
+		return err
+	}
+	for i := 0; i < 4 && isRetry(err) && !*begun; i++ {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(50<<i) * time.Millisecond):
+		}
+		err = s.use(ctx, read)
+	}
+	if isRetry(err) {
+		return fmt.Errorf("another session is changing the schema and the server refused this read; try again: %w", err)
+	}
+	return err
 }
 
 // ref fills in the default schema.
@@ -376,35 +411,53 @@ func (s *session) ref(r db.ObjRef) db.ObjRef {
 	return r
 }
 
-// filterCols returns the column names Any-column filters expand to (cached per table).
-func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, error) {
-	hasAny := false
+// filterCols returns the column names Any-column filters expand to, and the dialect that knows the types of the JSON
+// columns and of those that are sorted by their text (both cached per table).
+func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.Dialect, error) {
+	hasAny, named := false, false
 	for _, f := range q.Filters.Active() {
 		hasAny = hasAny || f.Column == db.AnyColumn
+		named = named || f.Column != db.AnyColumn && f.Column != db.RawColumn && db.ComparesValues(f.Op)
 	}
-	if !hasAny {
-		return nil, nil
+	if !hasAny && !named && len(q.Sort) == 0 && (q.At == nil || !s.crdb) { // CockroachDB: a key may need a cast to be compared
+		return nil, db.PG, nil
 	}
-	key := q.Schema + "." + q.Name
-	s.colMu.Lock()
-	cols, ok := s.cols[key]
-	s.colMu.Unlock()
-	if ok {
-		return cols, nil
-	}
-	cs, err := s.columns(ctx, q.ObjRef)
+	cs, err := s.typedCols(ctx, q.ObjRef)
 	if err != nil {
-		return nil, err
+		if hasAny || ctx.Err() != nil {
+			return nil, db.PG, err
+		}
+		return nil, db.PG, nil // a relative without that catalog: the filter or the sort names its column itself
 	}
+	var cols []string
 	for _, c := range cs {
-		if searchable(c.Type) {
+		if searchable(c.Type) && !c.Invisible { // a match in a column that is not shown looks like none
 			cols = append(cols, c.Name)
 		}
 	}
+	return cols, db.PG.WithColumns(cs), nil
+}
+
+// typedCols are the columns of ref, read once.
+func (s *session) typedCols(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	key := ref.Schema + "." + ref.Name
 	s.colMu.Lock()
-	s.cols[key] = cols
+	cs, ok := s.types[key]
 	s.colMu.Unlock()
-	return cols, nil
+	if ok {
+		return cs, nil
+	}
+	cs, err := s.columns(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	s.colMu.Lock()
+	if s.types == nil {
+		s.types = map[string][]db.Column{}
+	}
+	s.types[key] = cs
+	s.colMu.Unlock()
+	return cs, nil
 }
 
 // searchable: the "Any column" filter casts every listed column to text for every row; binary and
@@ -451,15 +504,16 @@ func (s *session) pkey(ctx context.Context, ref db.ObjRef) []string {
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	q.ObjRef = s.ref(q.ObjRef)
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	order := q.KeyOrder(d, len(q.Key) > 0 && s.ownKey(ctx, q.ObjRef)) // not Redshift and the like: they take a key and do not enforce it
 	scan, fixed := s.diskOrder(ctx, &q)
-	sql, args, err := db.BuildSelect(db.PG, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +532,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, err
 	}
 	res.Duration, res.Unordered = time.Since(start), !fixed && db.Loose(q, res)
+	res.Ordered(d, q, order)
 	return res, nil
 }
 
@@ -500,11 +555,11 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			return db.Count{N: n}, nil
 		}
 	}
-	cols, err := s.filterCols(ctx, q)
+	cols, d, err := s.filterCols(ctx, q)
 	if err != nil {
 		return db.Count{}, err
 	}
-	sql, args, err := db.BuildCount(db.PG, q, cols)
+	sql, args, err := db.BuildCount(d, q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}
@@ -520,9 +575,35 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	cs := make([]db.Change, len(changes))
 	for i, c := range changes {
 		c.ObjRef = s.ref(c.ObjRef)
+		if !s.counts { // nobody could tell that a comparison failed
+			c.Seen, c.Unseen = nil, nil
+		}
 		cs[i] = c
 	}
-	return db.PlanSQL(db.PG, cs)
+	cs = db.WithSeen(cs)
+	if !s.crdb || s.p() == nil {
+		return db.PlanSQL(db.PG, cs)
+	}
+	var out []db.Statement
+	for i, n := 0, 0; i < len(cs); i = n { // the changes of one table after another
+		for n = i + 1; n < len(cs) && cs[n].ObjRef == cs[i].ObjRef; n++ {
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cols, err := s.typedCols(ctx, cs[i].ObjRef)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		st, err := db.PlanSQL(db.PG.WithColumns(cols), cs[i:n])
+		if err != nil {
+			return nil, err
+		}
+		for j := range st {
+			st[j].Change += i
+		}
+		out = append(out, st...)
+	}
+	return out, nil
 }
 
 type execer interface {
@@ -548,12 +629,12 @@ func (s *session) applyStmt(ctx context.Context, ex execer, stmts []db.Statement
 	if ck == nil || !s.counts || !tag.Update() && !tag.Delete() {
 		return nil
 	}
-	var found int64
-	if err := ex.QueryRow(ctx, ck.Text, ck.Args...).Scan(&found); err != nil {
+	n, into := ck.Numbers()
+	if err := ex.QueryRow(ctx, ck.Text, ck.Args...).Scan(into...); err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if found > 0 {
-		return nil
+	if err := ck.Judge(n); err == nil || db.Stale(err) != nil {
+		return err
 	}
 	if !s.crdb {
 		var elsewhere bool
@@ -586,6 +667,22 @@ func wantTx(transactions bool, stmts []db.Statement) bool {
 	return transactions
 }
 
+// Atomic is db.AtomicSession: DDL is rolled back with the rest. Not on CockroachDB, which finishes some schema changes after the
+// COMMIT, and not for CONCURRENTLY, which leaves an invalid index behind when it fails.
+func (s *session) Atomic(stmts []db.Statement) bool {
+	if s.crdb && db.ChangesSchema(stmts) {
+		return false
+	}
+	if newValuesFirst(stmts) > 0 {
+		return false
+	}
+	return wantTx(s.caps.Transactions, stmts) || len(stmts) == 1 && !concurrently(stmts[0].Text)
+}
+
+func concurrently(text string) bool {
+	return noTx(text) && strings.Contains(strings.ToUpper(strings.Join(strings.Fields(text), " ")), " CONCURRENTLY")
+}
+
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if len(stmts) == 0 {
 		return nil
@@ -600,10 +697,22 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	if err := noCopy(stmts); err != nil {
 		return err
 	}
+	if n := newValuesFirst(stmts); n > 0 {
+		if err := s.Apply(ctx, stmts[:n]); err != nil {
+			return err
+		}
+		if err := s.Apply(ctx, stmts[n:]); err != nil {
+			return db.StoppedAt(n, fmt.Errorf("%w\nThe new values of the enum types are saved: the first %d of the %d statements", err, n, len(stmts)))
+		}
+		return nil
+	}
 	db.YieldCursors(db.CursorServer(s.c))
 	defer s.forgetAllDefinitions()
 	s.colMu.Lock()
-	s.cols = map[string][]string{} // structure may change
+	s.cols = map[string][]string{}          // structure may change
+	if !s.crdb || db.ChangesSchema(stmts) { // else an import would read the types again for each batch
+		s.types = nil
+	}
 	s.colMu.Unlock()
 	if s.crdb {
 		if done, err := s.crdbApply(ctx, stmts); done {
@@ -611,6 +720,26 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	return s.applyBody(ctx, stmts)
+}
+
+var addValueRe = regexp.MustCompile(`^ALTER TYPE .+ ADD VALUE ('(?:[^']|'')*')(?: (?:BEFORE|AFTER) '(?:[^']|'')*')?$`)
+
+// newValuesFirst is how many statements a schema diff has up to its last ALTER TYPE ... ADD VALUE, when a later one uses such a
+// value: the server refuses that until the value is committed. 0 = the batch stays whole.
+func newValuesFirst(stmts []db.Statement) int {
+	n, used := 0, false
+	var values []string
+	for i, st := range stmts {
+		if m := addValueRe.FindStringSubmatch(st.Text); m != nil {
+			n, values = i+1, append(values, m[1])
+			continue
+		}
+		used = used || slices.ContainsFunc(values, func(v string) bool { return strings.Contains(st.Text, strings.Trim(v, "'")) })
+	}
+	if !used || n == len(stmts) {
+		return 0
+	}
+	return n
 }
 
 func noCopy(stmts []db.Statement) error {
@@ -678,7 +807,11 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 					cancel()
 				}
 				broke = tx == nil && c.IsClosed()
-				return fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
+				err = fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
+				if s.crdb && tx != nil { // no COMMIT was sent, so its DDL is not done either (see Atomic)
+					return db.NothingSaved(err)
+				}
+				return err
 			}
 			if tx == nil {
 				c.reused = false // this one stays: pool.use must not run the batch again on another connection
@@ -689,7 +822,11 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 			if ctx.Err() != nil || c.IsClosed() { // no COMMIT is sent
 				known = nil
 			}
-			return db.CommitError(withHint(tx.Commit(ctx)), known)
+			err := withHint(tx.Commit(ctx))
+			if s.crdb && crdbHalf(err) {
+				err = crdbTookBack(stmts, err)
+			}
+			return db.CommitError(err, known)
 		}
 		return nil
 	})
@@ -723,12 +860,18 @@ func (s *session) Processes(ctx context.Context) ([]db.ProcessInfo, error) {
 			if err := r.Scan(&p.ID, &p.User, &p.DB, &p.State, &secs, &p.Query); err != nil {
 				return err
 			}
-			p.Elapsed = time.Duration(secs * float64(time.Second))
+			p.Elapsed, p.Ends = time.Duration(secs*float64(time.Second)), strings.HasPrefix(p.State, idleInTx)
+			if p.Ends {
+				p.Idle, p.Note = true, db.EndsNote
+			}
 			out = append(out, p)
 			return nil
 		})
 	return out, err
 }
+
+// idleInTx starts the two states of a session that waits for its client with a transaction open.
+const idleInTx = "idle in transaction"
 
 func (s *session) Kill(ctx context.Context, id string) error {
 	if s.c.ReadOnly {
@@ -737,20 +880,63 @@ func (s *session) Kill(ctx context.Context, id string) error {
 	if s.crdb {
 		return s.crdbKill(ctx, id)
 	}
-	pid, err := strconv.Atoi(id)
-	if err != nil {
-		return fmt.Errorf("bad process id %q", id)
-	}
-	var ok bool
-	if err := s.use(ctx, func(c *conn) error {
-		return c.QueryRow(ctx, "SELECT pg_cancel_backend($1)", pid).Scan(&ok)
-	}); err != nil {
+	state, sent, err := s.signal(ctx, id, "pg_cancel_backend", "(state LIKE 'idle%') IS NOT TRUE")
+	switch {
+	case err != nil:
 		return fmt.Errorf("cancel backend: %w", err)
-	}
-	if !ok {
+	case !sent && strings.HasPrefix(state, idleInTx): // the server says true for it and does nothing
+		return errors.New("its statement has ended, but the session holds its transaction open: read the list again and kill it there to end the session")
+	case !sent && state == "idle":
+		return errors.New("its statement has ended already")
+	case !sent:
 		return errors.New("cancel backend: no such process")
 	}
 	return nil
+}
+
+// signal calls fn, one of PostgreSQL's two functions that stop a backend, on process id if when holds for it. state is
+// the one the process was in, "" when there is none.
+func (s *session) signal(ctx context.Context, id, fn, when string) (state string, sent bool, err error) {
+	pid, err := strconv.Atoi(id)
+	if err != nil {
+		return "", false, fmt.Errorf("bad process id %q", id)
+	}
+	err = s.use(ctx, func(c *conn) error {
+		err := c.QueryRow(ctx, "SELECT coalesce(state, '')::text, CASE WHEN "+when+" THEN "+fn+"(pid) ELSE false END FROM pg_stat_activity WHERE pid = $1", pid).Scan(&state, &sent)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return state, sent, err
+}
+
+var _ db.SessionEnder = (*session)(nil)
+
+// EndSession ends a session that is idle in a transaction, which rolls the transaction back and frees its locks.
+func (s *session) EndSession(ctx context.Context, id string) error {
+	if s.c.ReadOnly {
+		return errReadOnly
+	}
+	if s.crdb {
+		return errors.New("the process list of CockroachDB has running statements only")
+	}
+	state, sent, err := s.signal(ctx, id, "pg_terminate_backend", "state LIKE '"+idleInTx+"%'")
+	switch {
+	case err != nil:
+		return fmt.Errorf("terminate backend: %w", err)
+	case !sent && state == "":
+		return errors.New("terminate backend: no such process")
+	case !sent:
+		return fmt.Errorf("the session is not idle in a transaction any more (%s), so it was not ended: read the list again", state)
+	}
+	for wait := time.Now().Add(3 * time.Second); time.Now().Before(wait); time.Sleep(50 * time.Millisecond) { // the signal is only on its way
+		state, _, err := s.signal(ctx, id, "pg_terminate_backend", "false")
+		if err != nil || state == "" {
+			return err
+		}
+	}
+	return errors.New("the server was told to end the session, but it is still there")
 }
 
 var _ db.ProcessLister = (*session)(nil)

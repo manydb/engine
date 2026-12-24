@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +137,26 @@ func connString(c config.Connection, database string) (string, error) {
 	return u.String(), nil
 }
 
+// Target is the server and the user of a session on c, for the programs that connect by themselves: what c leaves out comes
+// from the environment, a service file or the usual places, as for the session.
+func Target(c config.Connection) (host, port, user string, err error) {
+	if c.Host != "" && c.Port != 0 && c.User != "" {
+		return c.Host, strconv.Itoa(c.Port), c.User, nil
+	}
+	c.IAMAuth, c.SSLMode, c.SSLCA, c.SSLCert, c.SSLKey = false, "disable", "", "", "" // no certificate has to be read for an address
+	c.Options = maps.Clone(c.Options)
+	maps.DeleteFunc(c.Options, func(k, _ string) bool { return strings.HasPrefix(k, "ssl") })
+	cs, err := connString(c, c.Database)
+	if err != nil {
+		return "", "", "", err
+	}
+	cfg, err := pgx.ParseConfig(cs)
+	if err != nil {
+		return "", "", "", fmt.Errorf("postgres config: %w", err)
+	}
+	return cmp.Or(c.Host, cfg.Host), strconv.Itoa(int(cfg.Port)), cfg.User, nil // c.Host can be several
+}
+
 var caps = db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true,
 	Functions: true, Sequences: true, RenameDB: true, Transactions: true, ProcessList: true, Users: true,
 	Editor: "sql", Dialect: "postgres", DatabaseNoun: "database",
@@ -161,7 +183,8 @@ type session struct {
 	version string
 
 	colMu sync.Mutex
-	cols  map[string][]string // "schema.table" -> column names, for Any-column filters
+	cols  map[string][]string    // "schema.table" -> column names, for Any-column filters
+	types map[string][]db.Column // "schema.table" -> columns
 
 	defs   map[string]definitions // see Definitions; under colMu
 	defGen int
@@ -215,10 +238,45 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 	})
 	if err != nil {
 		p.close()
-		return nil, fmt.Errorf("connect to %s: %w", map[bool]string{false: "postgres", true: "cockroachdb"}[s.crdb], err)
+		return nil, fmt.Errorf("connect to %s: %w", map[bool]string{false: "postgres", true: "cockroachdb"}[s.crdb], plainConnect(err))
 	}
 	p.name, p.schema, p.version = name, schema, version
 	return p, nil
+}
+
+// connectErr is pgx's error for a connection that could not be made, with the lines that say something.
+type connectErr struct {
+	error
+	text string
+}
+
+func (e connectErr) Error() string { return e.text }
+func (e connectErr) Unwrap() error { return e.error }
+
+// plainConnect: with ssl_mode prefer pgx tries twice and lists both. That the server has no TLS is no reason when the
+// attempt without it says why, and two attempts that end alike are one line.
+func plainConnect(err error) error {
+	var ce *pgconn.ConnectError
+	if !errors.As(err, &ce) {
+		return err
+	}
+	head, rest, ok := strings.Cut(err.Error(), "\n\t")
+	if !ok {
+		return err
+	}
+	var kept []string
+	for _, l := range strings.Split(rest, "\n\t") {
+		if !strings.HasSuffix(l, "tls error: server refused TLS connection") && !slices.ContainsFunc(kept, func(k string) bool { return strings.HasSuffix(k, l) }) {
+			kept = append(kept, l)
+		}
+	}
+	switch len(kept) {
+	case 0:
+		return err
+	case 1:
+		return connectErr{err, head + " " + kept[0]}
+	}
+	return connectErr{err, head + "\n\t" + strings.Join(kept, "\n\t")}
 }
 
 func (s *session) Caps() db.Capabilities { return s.capsAs(&s.escapes) }
@@ -314,7 +372,7 @@ func (s *session) UseDatabase(ctx context.Context, name string) error {
 	s.pool, s.dbName, s.schema, s.version = np, np.name, np.schema, np.version
 	s.mu.Unlock()
 	s.colMu.Lock()
-	s.cols = map[string][]string{}
+	s.cols, s.types = map[string][]string{}, nil
 	s.colMu.Unlock()
 	s.forgetAllDefinitions()
 	db.CloseCursors(old)

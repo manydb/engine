@@ -1,6 +1,7 @@
 package mongo
 
 import (
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -71,5 +72,39 @@ func TestIntegrationFiltersMeanWhatTheGridShows(t *testing.T) {
 	}
 	if len(seen) != 150 {
 		t.Errorf("%d of 150 documents in the sorted pages", len(seen))
+	}
+}
+
+// BETWEEN finds what >= and <= find, also where documents disagree about the type of the field.
+func TestIntegrationBetweenOnMixedTypes(t *testing.T) {
+	s, ctx := open(t)
+	name := tempColl(t, s, ctx)
+	day := func(d string) any { v, _, _ := coerceTyped(d, "date"); return v }
+	if _, err := s.client.Database("manydb").Collection(name).InsertMany(ctx, []any{
+		bson.D{e("_id", 1), e("p", int32(5)), e("d", day("2024-01-05")), e("x.p", int32(5)), e("t", "b"), e("l", bson.A{int32(5)})},
+		bson.D{e("_id", 2), e("p", 7.5), e("d", day("2024-02-05")), e("x.p", 7.5), e("t", int32(1)), e("l", bson.A{int32(50)})},
+		bson.D{e("_id", 3), e("p", int32(20)), e("d", "n/a"), e("x.p", int32(20)), e("t", "2z"), e("l", bson.A{int32(7)})}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ col, op, val, want string }{
+		{"p", ">=", "1", "1 2 3"}, {"p", "BETWEEN", "1 AND 10", "1 2"}, {"p", "NOT BETWEEN", "1 AND 10", "3"}, {"p", "BETWEEN", "6 AND 7.5", "2"},
+		{"d", ">=", "2024-01-01", "1 2"}, {"d", "BETWEEN", "2024-01-01 AND 2024-01-31", "1"}, {"d", "NOT BETWEEN", "2024-01-01 AND 2024-01-31", "2 3"},
+		{"x.p", "BETWEEN", "1 AND 10", "1 2"}, {"x.p", "NOT BETWEEN", "1 AND 10", "3"},
+		{"t", "BETWEEN", "a AND c", "1"}, {"t", "BETWEEN", "2 AND c", "1 3"}, // one bound is no number: both are text
+		{"l", "BETWEEN", "1 AND 10", "1 3"},
+	} {
+		res, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "_id"}},
+			Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}})
+		if err != nil {
+			t.Errorf("%s %s %s: %v", c.col, c.op, c.val, err)
+			continue
+		}
+		var got []string
+		for _, r := range res.Rows {
+			got = append(got, db.FormatValue(r[col(res, "_id")]))
+		}
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%s %s %s = %q, want %q", c.col, c.op, c.val, strings.Join(got, " "), c.want)
+		}
 	}
 }

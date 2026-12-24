@@ -2,6 +2,7 @@ package export
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +126,77 @@ func TestXLSXAbortRemovesItsTempFile(t *testing.T) {
 	for _, p := range left {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			t.Errorf("temp file left behind: %s", p)
+		}
+	}
+}
+
+// Drivers hand NUMERIC and DECIMAL over as text. Excel gets a number as long as it keeps every digit (15), else the text.
+func TestXLSXDecimals(t *testing.T) {
+	col := func(n, typ string) db.ResultColumn { return db.ResultColumn{Name: n, Type: typ} }
+	r := &db.Result{HasRows: true, Columns: []db.ResultColumn{col("total", "NUMERIC(20,2)"), col("code", "TEXT")}}
+	cells := []struct {
+		in, raw, shown string
+		number         bool
+	}{
+		{"11.11", "11.11", "11.11", true}, {"20.00", "20", "20.00", true}, {"-0.10", "-0.1", "-0.10", true}, {"0", "0", "0", true}, {".5", "0.5", "0.5", true},
+		{"9999999999999.99", "9999999999999.99", "9999999999999.99", true}, {"0.000000000000000001", "0.000000000000000001", "0.000000000000000001", true},
+		{"-12345678901234.56", "-12345678901234.56", "-12345678901234.56", false}, {"9007199254740993", "9007199254740993", "9007199254740993", false},
+		{"123456789012345678901234567890.1234567890", "123456789012345678901234567890.1234567890", "123456789012345678901234567890.1234567890", false},
+		{"007", "007", "007", false}, {"NaN", "NaN", "NaN", false}, {"1e5", "1e5", "1e5", false}, {"$1,234.50", "$1,234.50", "$1,234.50", false},
+	}
+	for _, c := range cells {
+		r.Rows = append(r.Rows, []any{c.in, c.in})
+	}
+	r.Rows = append(r.Rows, []any{nil, nil})
+	var b bytes.Buffer
+	if err := Write(&b, r, Options{Format: "xlsx", Table: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := excelize.OpenReader(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	text := func(cell string) bool {
+		typ, _ := f.GetCellType("t", cell)
+		return typ == excelize.CellTypeInlineString || typ == excelize.CellTypeSharedString
+	}
+	for i, c := range cells {
+		at := fmt.Sprintf("A%d", i+2)
+		raw, _ := f.GetCellValue("t", at, excelize.Options{RawCellValue: true})
+		shown, _ := f.GetCellValue("t", at)
+		if raw != c.raw || shown != c.shown || text(at) == c.number {
+			t.Errorf("%s: raw %q, shown %q, text %v", c.in, raw, shown, text(at))
+		}
+		if !text(fmt.Sprintf("B%d", i+2)) {
+			t.Errorf("%s in a text column became a number", c.in)
+		}
+	}
+	if v, _ := f.GetCellValue("t", fmt.Sprintf("A%d", len(cells)+2)); v != "" {
+		t.Errorf("NULL: %q", v)
+	}
+}
+
+// engine#1089: the XML writer put U+FFFD in the place of what it cannot hold, and nothing said so.
+func TestXLSXBytesThatAreNoText(t *testing.T) {
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "s"}, {Name: "c"}}, Rows: [][]any{
+		{int64(1), "a\xffb", "a\x01b"}, {int64(2), "é\t\r\n", "x"}, {int64(3), []byte{0, 255}, "\xfe\x00"}, {int64(4), "\xff", nil}}}
+	var b bytes.Buffer
+	note, early := "", false
+	if err := Write(&b, r, Options{Format: "xlsx", Table: "t", Note: func(n string) { note, early = n, b.Len() == 0 }}); err != nil {
+		t.Fatal(err)
+	}
+	if want := `Written as \x and hex digits, because the text is not UTF-8: s (2 values), c (1 value). Control characters that an Excel cell cannot hold are replaced by ` + "\uFFFD: c (1 value)"; note != want || !early {
+		t.Errorf("note %q, before the file: %v", note, early)
+	}
+	f, err := excelize.OpenReader(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for cell, want := range map[string]string{"B2": `\x61ff62`, "C2": "a\uFFFDb", "B4": `\x00ff`, "C4": `\xfe00`, "B5": `\xff`} {
+		if v, _ := f.GetCellValue("t", cell); v != want {
+			t.Errorf("%s = %q, want %q", cell, v, want)
 		}
 	}
 }

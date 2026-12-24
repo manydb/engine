@@ -3,12 +3,12 @@ package mongo
 import (
 	"context"
 	"crypto/tls"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"manydb/internal/config"
@@ -72,6 +72,11 @@ func TestCoerceSet(t *testing.T) {
 		{"x", "decimal", nil, true},
 		{`\x0102ff`, "binData", bson.Binary{Data: []byte{1, 2, 0xff}}, false},
 		{[]byte{7}, "binData", bson.Binary{Data: []byte{7}}, false},
+		{[]byte{0xff}, "", bson.Binary{Data: []byte{0xff}}, false},
+		{[]byte{}, "null", bson.Binary{Data: []byte{}}, false},
+		{[]byte("ab"), "string", "ab", false},
+		{[]byte{0xff}, "string", bson.Binary{Data: []byte{0xff}}, false},
+		{[]byte("0123456789abcdef"), "uuid", bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}, false},
 		{"zz", "binData", nil, true},
 	}
 	for _, c := range cases {
@@ -174,11 +179,11 @@ func TestBuildFilter(t *testing.T) {
 		{"any", db.FilterSet{Filters: []db.Filter{f(db.AnyColumn, "=", "1")}}, bson.D{{Key: "$or", Value: bson.A{
 			bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: int32(1)}}}},
 			bson.D{{Key: "name", Value: bson.D{{Key: "$eq", Value: "1"}}}},
-			bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(1)}}}}}}}},
+			bson.D{{Key: "age", Value: bson.D{{Key: "$eq", Value: int32(1)}}}}, anywhere(f(db.AnyColumn, "=", "1"))}}}},
 		{"any negated", db.FilterSet{Filters: []db.Filter{f(db.AnyColumn, "<>", "1")}}, bson.D{{Key: "$and", Value: bson.A{
 			bson.D{{Key: "_id", Value: bson.D{{Key: "$ne", Value: int32(1)}}}},
 			bson.D{{Key: "name", Value: bson.D{{Key: "$ne", Value: "1"}}}},
-			bson.D{{Key: "age", Value: bson.D{{Key: "$ne", Value: int32(1)}}}}}}}},
+			bson.D{{Key: "age", Value: bson.D{{Key: "$ne", Value: int32(1)}}}}, bson.D{{Key: "$nor", Value: bson.A{anywhere(f(db.AnyColumn, "<>", "1"))}}}}}}},
 	}
 	for _, c := range cases {
 		got, err := buildFilter(c.fs, ci, raw)
@@ -265,9 +270,35 @@ func TestShellValues(t *testing.T) {
 	if r, ok := arr[4].(bson.Regex); !ok || r.Pattern != "ab" || r.Options != "i" {
 		t.Errorf("regex: %#v", arr[4])
 	}
+	if f, err := sh.eval(`[UUID(), new UUID(), UUID("01234567-89ab-4cde-8f01-23456789abcd")]`); err != nil {
+		t.Errorf("uuid: %v", err)
+	} else {
+		var got []string
+		for _, v := range f.V.(bson.A) {
+			if b, ok := v.(bson.Binary); !ok || !isUUID(b) || b.Data[6]>>4 != 4 || b.Data[8]>>6 != 2 {
+				t.Errorf("uuid: %#v", v)
+			} else {
+				got = append(got, uuidText(b.Data))
+			}
+		}
+		if len(got) != 3 || got[0] == got[1] || got[2] != "01234567-89ab-4cde-8f01-23456789abcd" {
+			t.Errorf("uuids: %q", got)
+		}
+	}
 	// replacing the shim's globals must not redirect it or crash the process (P1-45)
 	if f, err := sh.eval(`__finish = null; __print = null; delete __op; print("hi"); 7`); err != nil || f.V != int32(7) || len(sh.out) != 1 || sh.out[0] != "hi" {
 		t.Errorf("replaced globals: %+v %v %v", f, err, sh.out)
+	}
+	for _, js := range []string{`function f() { f() } f()`, `function f() { [1].forEach(f) } f()`, `var o = {toString: function () { return "" + o }}; "" + o`} { // without a limit they fill the memory
+		if _, err := sh.eval(js); err == nil || !strings.Contains(err.Error(), "call itself") {
+			t.Errorf("%s: %v", js, err)
+		}
+	}
+	if f, err := sh.eval(`(function f(n) { return n ? f(n - 1) + 1 : 0 })(5000)`); err != nil || f.V != int32(5000) {
+		t.Errorf("recursion with an end: %+v, %v", f, err)
+	}
+	if _, err := sh.eval("db" + strings.Repeat("()", 2_000_000)); err == nil || !strings.Contains(err.Error(), "too deep") {
+		t.Errorf("a chain of calls: %v", err)
 	}
 	if _, err := sh.eval(`db.`); err == nil {
 		t.Error("syntax error expected")
@@ -304,6 +335,25 @@ func TestParseDoc(t *testing.T) {
 	if _, ok := d[len(d)-2].Value.(bson.Regex); !ok || len(d) != 12 {
 		t.Errorf("doc %#v", d)
 	}
+	d, err = rawFilter(`{a: NaN, b: {$gt: -Infinity}, c: -0, d: 0}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := d[0].Value.(float64); !ok || !math.IsNaN(n) {
+		t.Errorf("NaN became %#v", d[0].Value)
+	}
+	if n, _ := lookup(d, "b.$gt"); n != math.Inf(-1) {
+		t.Errorf("-Infinity became %#v", n)
+	}
+	if n, ok := d[2].Value.(float64); !ok || !math.Signbit(n) || d[3].Value != int32(0) {
+		t.Errorf("-0 and 0 became %#v and %#v", d[2].Value, d[3].Value)
+	}
+	if d, err = rawFilter(`{a: UUID(), b: ObjectId()}`); err != nil || typeName(d[0].Value) != "uuid" || typeName(d[1].Value) != "objectId" {
+		t.Errorf("new ids: %v %v", d, err)
+	}
+	if _, err := rawFilter(`{a: ISODate('x')}`); err == nil {
+		t.Error("an invalid date became null")
+	}
 	bad := []string{"{a: db.manydb_test_x.drop()}", "db.dropDatabase`x`", "new db.c.drop", "{a: (function(){return 1})()}", `{$where: "1"}`,
 		`{"$where": "1"}`, `{a: {$expr: {$function: {body: "1", args: [], lang: "js"}}}}`, "{a: `x`}", "{a: db.x}", "{a: x = 1}", "{a: (1, 2)}",
 		"{a: () => 1}", "{a: x++}", "{[k]: 1}", "{a}", "{...o}", "{get a() { return 1 }}", "{a: ObjectId.constructor('x')()}", "{a: 1}); db.c.drop(", "[1]"}
@@ -312,14 +362,9 @@ func TestParseDoc(t *testing.T) {
 			t.Errorf("%s: accepted as %v", b, d)
 		}
 	}
-	// the AST check alone rejects the code, independent of db.MongoPlainDocument
-	for i, b := range bad {
-		if i >= 4 && i < 7 || i == len(bad)-1 { // server-side JS and arrays are refused after parsing
-			continue
-		}
-		if prg, err := goja.Parse("", "("+b+"\n)"); err == nil && len(prg.Body) == 1 && db.MongoPlainValue(prg.Body[0].(*ast.ExpressionStatement).Expression) {
-			t.Errorf("%s: AST check accepted it", b)
-		}
+	d, err = rawFilter("{name: \"wait for it\", 'function': /while/, t: 'a => `b`', e: \"\\u00e9\"}")
+	if err != nil || d[0].Value != "wait for it" || d[1].Key != "function" || d[2].Value != "a => `b`" || d[3].Value != "é" {
+		t.Errorf("words of a script inside values: %v %v", d, err)
 	}
 }
 
@@ -369,11 +414,51 @@ func TestPlan(t *testing.T) {
 			t.Errorf("stmt %d:\n got %s\nwant %s", i, st[i].Text, w)
 		}
 	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "_id", Val: "2"}}}}); err == nil {
+		t.Error("another _id must fail before anything is sent")
+	}
 	if _, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref}}); err == nil {
 		t.Error("delete without key must fail")
 	}
 	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "n", Val: "zz"}}}}); err == nil {
 		t.Error("bad double must fail")
+	}
+}
+
+// #1042: a collection without documents says nothing about its _ids, and one that was never looked at neither.
+func TestFirstID(t *testing.T) {
+	ids := map[any]string{"SKU-1": `"SKU-1"`, "5": "5", `"5"`: `"5"`, "65f0c0ffee65f0c0ffee65f0": `{"$oid":"65f0c0ffee65f0c0ffee65f0"}`, `"65f0c0ffee65f0c0ffee65f0"`: `"65f0c0ffee65f0c0ffee65f0"`,
+		db.JSONValue(`"65f0c0ffee65f0c0ffee65f0"`): `"65f0c0ffee65f0c0ffee65f0"`}
+	for v, want := range ids {
+		for _, cache := range []map[string]*colInfo{{}, {"d.c": {types: map[string]string{"_id": "objectId"}, empty: true}}} {
+			st, err := (&session{cur: "d", cache: cache}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: v}}}})
+			if err != nil || st[0].Text != `db.c.insertOne({"_id": `+want+`})` {
+				t.Errorf("%v: %v %v, want %s", v, st, err, want)
+			}
+		}
+	}
+	s := &session{cur: "d", cache: map[string]*colInfo{"d.c": {types: map[string]string{"_id": "objectId"}}}}
+	if _, err := s.Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "_id", Val: "SKU-1"}}}}); err == nil {
+		t.Error("a text among ObjectIds is not refused")
+	}
+}
+
+// #1038: a text that is not UTF-8 makes the collection unreadable for other programs.
+func TestTextThatIsNotUTF8IsRefused(t *testing.T) {
+	for _, set := range []db.KeyVal{{Col: "a", Val: "x\xff"}, {Col: "a\xff", Val: "x"}, {Col: "a", Val: db.JSONValue("{\"b\":[\"\xff\"]}")}, {Col: "a", Val: db.DocValue("\"\xff\"")}} {
+		st, err := (&session{}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{set}}})
+		if err == nil {
+			for _, e := range st[0].Args[1].(planned).args[0].(bson.D) {
+				if s, bad := notText(bson.D{e}); bad {
+					t.Errorf("%q: sent %q", set, s)
+				}
+			}
+		} else if !strings.Contains(err.Error(), "UTF-8") {
+			t.Errorf("%q: %v", set, err)
+		}
+	}
+	if _, err := (&session{}).Plan([]db.Change{{Kind: db.Insert, ObjRef: db.ObjRef{Name: "c"}, Set: []db.KeyVal{{Col: "a", Val: "x\xff"}}}}); err == nil {
+		t.Error("not refused")
 	}
 }
 

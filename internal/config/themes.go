@@ -48,9 +48,20 @@ func PreviewTheme(cur Theme, name string) Theme {
 	return t
 }
 
+// builtInName reads theme.name the forgiving way for the built-in themes: "Silver Dark" and "silver_dark" are
+// silver-dark. The name of an installed or Ghostty theme stays as it is spelled.
+func builtInName(name string) string {
+	n := strings.NewReplacer(" ", "-", "_", "-").Replace(strings.ToLower(strings.TrimSpace(name)))
+	if slices.Contains(ThemeNames, n) && !slices.Contains(AllThemes(), name) {
+		return n
+	}
+	return name
+}
+
 // useInstalledTheme points Theme.File at the installed theme named by Theme.Name (when File is not set), so both
 // UIs load its [theme.colors] over their dark palette without knowing about the themes folder.
 func (c *Config) useInstalledTheme() {
+	c.Theme.Name = builtInName(c.Theme.Name)
 	if c.Theme.File == "" && !slices.Contains(ThemeNames, c.Theme.Name) {
 		c.Theme.File = themeFile(c.Theme.Name)
 	}

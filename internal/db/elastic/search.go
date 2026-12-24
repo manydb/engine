@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"manydb/internal/db"
 	"manydb/internal/db/httpapi"
@@ -48,19 +51,22 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	query, err := m.query(q.Filters)
-	if err != nil {
-		return nil, err
-	}
 	order, err := m.order(q.Sort)
 	if err != nil {
 		return nil, err
 	}
-	body := obj{"query": query, "track_total_hits": false, "seq_no_primary_term": true}
-	if len(q.Columns) > 0 {
-		body["_source"] = q.Columns
-	}
-	hits, err := s.page(ctx, q.Name, body, order, q.Offset, q.Limit)
+	var hits []hit
+	long, err := s.filtered(m, q.Filters, func(query any, fields obj) error {
+		body := obj{"query": query, "track_total_hits": false, "seq_no_primary_term": true}
+		if len(fields) > 0 {
+			body["runtime_mappings"] = fields
+		}
+		if len(q.Columns) > 0 {
+			body["_source"] = q.Columns
+		}
+		hits, err = s.page(ctx, q.Name, body, order, q.Offset, q.Limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +82,9 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 				}
 			}
 		}
+	}
+	if res.Message, err = s.unsearched(ctx, q.Name, long); err != nil {
+		return nil, err
 	}
 	res.Duration = time.Since(start)
 	return res, nil
@@ -352,22 +361,116 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, _ bool) (db.Count, e
 	if err != nil {
 		return db.Count{}, err
 	}
-	query, err := m.query(q.Filters)
-	if err != nil {
-		return db.Count{}, err
+	var n db.Count
+	_, err = s.filtered(m, q.Filters, func(query any, fields obj) error {
+		n, err = s.count(ctx, q.Name, query, fields)
+		return err
+	})
+	return n, err
+}
+
+func (s *session) count(ctx context.Context, index string, query any, fields obj) (db.Count, error) {
+	path, body := "/"+esc(index)+"/_count", obj{"query": query}
+	if len(fields) > 0 { // _count takes no runtime fields
+		path, body = "/"+esc(index)+"/_search", obj{"query": query, "runtime_mappings": fields, "size": 0, "track_total_hits": true}
 	}
-	raw, err := s.do(ctx, http.MethodPost, "/"+esc(q.Name)+"/_count", obj{"query": query})
+	raw, err := s.do(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return db.Count{}, fmt.Errorf("count: %w", err)
 	}
 	var ans struct {
 		Count  int64
 		Shards struct{ Failed int } `json:"_shards"`
+		Hits   struct{ Total struct{ Value int64 } }
 	}
 	if err := json.Unmarshal(raw, &ans); err != nil {
 		return db.Count{}, fmt.Errorf("count: %w", err)
 	}
-	return db.Count{N: ans.Count, Exact: ans.Shards.Failed == 0}, nil
+	return db.Count{N: ans.Count + ans.Hits.Total.Value, Exact: ans.Shards.Failed == 0}, nil
+}
+
+// longText is how filters reach the texts that are longer than their field's ignore_above. Such a text is in no index, but
+// the document names the field in _ignored. A runtime field reads it from there: only those documents run the script.
+type longText struct {
+	off    bool // no runtime fields here: the filter looks at the index only
+	fields obj  // the runtime fields the query needs
+	missed map[string]field
+	notes  []string // what else the filters could not look into
+}
+
+// longSource emits the long texts of a field. A list can hold short ones too, which are in the index, and the server ends the
+// search when a script emits more than 100 values or 1,000,000 characters.
+const longSource = `List todo = new ArrayList(); todo.add(params._source[params.f]); int n = 0; int size = 0;
+while (!todo.isEmpty()) {
+  def v = todo.remove(0);
+  if (v instanceof List) { todo.addAll(0, v); continue; }
+  if (v == null) { continue; }
+  String s = v.toString();
+  if (s.length() <= params.above || n == 100 || size + s.length() > 1000000) { continue; }
+  n++; size += s.length(); emit(s);
+}`
+
+// or widens q, a query on x's index, to the long texts: ask makes the same query for the runtime field it is given.
+func (l *longText) or(x field, q any, ask func(name string) any) any {
+	if x.above <= 0 {
+		return q
+	}
+	if l.off {
+		l.missed[x.name] = x
+		return q
+	}
+	name := "manydb_long_" + x.name
+	l.fields[name] = obj{"type": "keyword", "script": obj{"source": longSource, "params": obj{"f": x.name, "above": x.above}}}
+	return either(q, obj{"bool": obj{"filter": []any{ignored(x), ask(name)}}})
+}
+
+// ignored finds the documents with a value of x that its index left out.
+func ignored(x field) any { return obj{"term": obj{"_ignored": obj{"value": x.exact()}}} }
+
+// filtered runs a search with the filters, once more without runtime fields where the server refuses those (OpenSearch,
+// Elasticsearch before 7.11, a cluster that allows no scripts).
+func (s *session) filtered(m *meta, fs db.FilterSet, run func(query any, fields obj) error) (*longText, error) {
+	try := func(off bool) (*longText, error) {
+		l := &longText{off: off, fields: obj{}, missed: map[string]field{}}
+		query, err := m.query(fs, l)
+		if err != nil {
+			return l, err
+		}
+		return l, run(query, l.fields)
+	}
+	s.mu.Lock()
+	off := s.noLong
+	s.mu.Unlock()
+	l, err := try(off)
+	var ae *apiError
+	if len(l.fields) > 0 && errors.As(err, &ae) && ae.status == http.StatusBadRequest && (strings.Contains(ae.text, "runtime") || strings.Contains(ae.text, "script")) {
+		if l, err = try(true); err == nil {
+			s.mu.Lock()
+			s.noLong = true
+			s.mu.Unlock()
+		}
+	}
+	return l, err
+}
+
+// unsearched says which documents the filters could not look into, "" for none.
+func (s *session) unsearched(ctx context.Context, index string, l *longText) (string, error) {
+	out := slices.Clone(l.notes)
+	for _, name := range slices.Sorted(maps.Keys(l.missed)) {
+		x := l.missed[name]
+		n, err := s.count(ctx, index, ignored(x), nil)
+		if err != nil {
+			return "", err
+		}
+		if n.N > 0 {
+			docs := "1 document has"
+			if n.N > 1 {
+				docs = fmt.Sprintf("%d documents have", n.N)
+			}
+			out = append(out, fmt.Sprintf("%s a longer text in %s than its index keeps (%d characters), and the filter could not look into it", docs, name, x.above))
+		}
+	}
+	return strings.Join(out, "; "), nil
 }
 
 // order renders the sort. Ascending _id alone means "every document once, in any fixed order" (that is how an export
@@ -401,13 +504,13 @@ func (m *meta) order(sorts []db.Sort) ([]any, error) {
 }
 
 // query turns the filter bar into the query language.
-func (m *meta) query(fs db.FilterSet) (any, error) {
+func (m *meta) query(fs db.FilterSet, l *longText) (any, error) {
 	var parts []any
 	for _, f := range fs.Active() {
 		if f.Column == db.RawColumn && strings.TrimSpace(f.Value) == "" {
 			continue
 		}
-		c, err := m.clause(f)
+		c, err := m.clause(f, l)
 		if err != nil {
 			return nil, err
 		}
@@ -468,27 +571,172 @@ func queryEscape(s string) string {
 	return b.String()
 }
 
-func (m *meta) clause(f db.Filter) (any, error) {
+// anyIn looks for v in the values of every field that the pattern names; nil: not an operator for that.
+func anyIn(op, v, fields string) any {
+	all := func(q string) any {
+		return obj{"query_string": obj{"query": q, "fields": []string{fields}, "lenient": true, "analyze_wildcard": true}}
+	}
+	switch op {
+	case "=":
+		return obj{"multi_match": obj{"query": v, "type": "phrase", "fields": []string{fields}, "lenient": true}}
+	case "Contains":
+		return all("*" + queryEscape(v) + "*")
+	case "Has prefix":
+		return all(queryEscape(v) + "*")
+	case "Has suffix":
+		return all("*" + queryEscape(v))
+	}
+	return nil
+}
+
+// nested asks q of the objects at path. An alias can have an index without that field.
+func nested(path string, q any) any {
+	return obj{"nested": obj{"path": path, "ignore_unmapped": true, "query": q}}
+}
+
+// inNested is anyIn for the nested fields at path and below it, "" for all.
+func (m *meta) inNested(path, op, v string) any {
+	var qs []any
+	for _, p := range m.nested {
+		if path == "" || within(p, path) {
+			qs = append(qs, nested(p, anyIn(op, v, p+".*")))
+		}
+	}
+	return either(qs...)
+}
+
+func within(name, path string) bool { return name == path || strings.HasPrefix(name, path+".") }
+
+// raw is a condition in the Lucene syntax Kibana takes. It reads the document itself, so one about a nested field is asked of
+// that field's objects; the two cannot be mixed in one query, and NOT means something else there.
+func (m *meta) raw(q string, l *longText) (any, error) {
+	var out any = obj{"query_string": obj{"query": q}}
+	if len(m.nested) == 0 {
+		return out, nil
+	}
+	fields, bare, not := rawFields(q)
+	path, mixed := "", bare
+	for _, f := range fields {
+		at := ""
+		for _, p := range m.nested {
+			if within(f, p) && len(p) > len(at) {
+				at = p
+			}
+		}
+		if at == "" || path != "" && at != path {
+			mixed = true
+		}
+		if at != "" {
+			path = at
+		}
+	}
+	switch {
+	case path == "" && bare:
+		l.notes = append(l.notes, fmt.Sprintf("the raw condition did not look into the nested field %s: name the field, e.g. %s.city:Oslo", strings.Join(m.nested, ", "), m.nested[0]))
+	case path != "" && (mixed || not):
+		return nil, fmt.Errorf("%s is a nested field: a raw condition on it holds only its own fields and no NOT, e.g. %s.city:Oslo. Put the rest in another filter", path, path)
+	case path != "":
+		return nested(path, out), nil
+	}
+	return out, nil
+}
+
+// rawFields reads which fields a query string names, whether it has words without a field, and whether something is negated.
+func rawFields(q string) (fields []string, bare, not bool) {
+	var groups []bool // for each open bracket: a field stands before it
+	named := false    // the field of the next term was named
+	term := func() {
+		bare = bare || !named && (len(groups) == 0 || !groups[len(groups)-1])
+		named = false
+	}
+	until := func(i int, ends string) int { // the index after the closing character
+		for i++; i < len(q); i++ {
+			if q[i] == '\\' {
+				i++
+			} else if strings.IndexByte(ends, q[i]) >= 0 {
+				return i + 1
+			}
+		}
+		return len(q)
+	}
+	for i := 0; i < len(q); {
+		switch c := q[i]; c {
+		case ' ', '\t', '\n', '\r', '+', '&', '|':
+			i++
+		case '-', '!':
+			not = true
+			i++
+		case '(':
+			groups = append(groups, named || len(groups) > 0 && groups[len(groups)-1])
+			named = false
+			i++
+		case ')':
+			groups = groups[:max(0, len(groups)-1)]
+			i++
+		case '^', '~': // a boost or a distance, not a term
+			for i++; i < len(q) && (q[i] == '.' || q[i] >= '0' && q[i] <= '9'); i++ {
+			}
+		case '"', '/':
+			term()
+			i = until(i, string(c))
+		case '[', '{':
+			term()
+			i = until(i, "]}")
+		default:
+			var word strings.Builder
+			for ; i < len(q) && !strings.ContainsRune(" \t\n\r()[]{}\":^~", rune(q[i])); i++ {
+				if q[i] == '\\' && i+1 < len(q) {
+					i++
+				}
+				word.WriteByte(q[i])
+			}
+			w := word.String()
+			if w == "" { // a stray ] or :
+				i++
+				continue
+			}
+			if i < len(q) && q[i] == ':' {
+				i++
+				if named = true; w != "_exists_" {
+					fields = append(fields, w)
+				} else { // its value is a field
+					j := i + strings.IndexAny(q[i:]+" ", " \t\n\r()")
+					fields = append(fields, strings.Trim(q[i:j], `"`))
+				}
+				continue
+			}
+			switch w {
+			case "AND", "OR":
+			case "NOT":
+				not = true
+			default:
+				term()
+			}
+		}
+	}
+	return fields, bare, not
+}
+
+func (m *meta) clause(f db.Filter, l *longText) (any, error) {
 	switch f.Column {
 	case db.RawColumn: // the Lucene syntax Kibana takes
-		return obj{"query_string": obj{"query": f.Value}}, nil
+		return m.raw(f.Value, l)
 	case db.AnyColumn:
-		all := func(q string) any {
-			return obj{"query_string": obj{"query": q, "fields": []string{"*"}, "lenient": true, "analyze_wildcard": true}}
+		op := f.Op
+		if op == "Not contains" {
+			op = "Contains"
 		}
-		switch f.Op {
-		case "=":
-			return obj{"multi_match": obj{"query": f.Value, "type": "phrase", "fields": []string{"*"}, "lenient": true}}, nil
-		case "Contains":
-			return all("*" + queryEscape(f.Value) + "*"), nil
-		case "Not contains":
-			return not(all("*" + queryEscape(f.Value) + "*")), nil
-		case "Has prefix":
-			return all(queryEscape(f.Value) + "*"), nil
-		case "Has suffix":
-			return all("*" + queryEscape(f.Value)), nil
+		q := anyIn(op, f.Value, "*")
+		if q == nil {
+			return nil, fmt.Errorf("%s needs a column", f.Op)
 		}
-		return nil, fmt.Errorf("%s needs a column", f.Op)
+		if len(m.nested) > 0 {
+			q = either(q, m.inNested("", op, f.Value))
+		}
+		if op != f.Op {
+			q = not(q)
+		}
+		return q, nil
 	case "_id":
 		ids := func(v ...string) any { return obj{"ids": obj{"values": v}} }
 		switch f.Op {
@@ -508,36 +756,62 @@ func (m *meta) clause(f db.Filter) (any, error) {
 	if x.typ == "nested" {
 		exists = obj{"nested": obj{"path": f.Column, "query": obj{"match_all": obj{}}}}
 	}
+	if x.above > 0 && x.typ != "text" {
+		exists = either(exists, ignored(x))
+	}
+	if x.noExists && (f.Op == "IS NULL" || f.Op == "IS NOT NULL") {
+		return nil, fmt.Errorf("%s is a binary field, and its index does not say which documents have a value", f.Column)
+	}
 	switch f.Op {
 	case "IS NULL":
 		return not(exists), nil
 	case "IS NOT NULL":
 		return exists, nil
 	}
+	if x.typ == "nested" {
+		if op := strings.Replace(f.Op, "Not contains", "Contains", 1); anyIn(op, "", "*") != nil {
+			q := m.inNested(f.Column, op, f.Value)
+			if op != f.Op {
+				q = obj{"bool": obj{"must": []any{exists}, "must_not": []any{q}}}
+			}
+			return q, nil
+		}
+	}
 	if x.typ == "object" || x.typ == "nested" {
 		return nil, fmt.Errorf("%s holds objects: write a raw condition, e.g. %s.city:Oslo", f.Column, f.Column)
 	}
-	name, textual := f.Column, x.typ == "text" || x.typ == "keyword" || x.typ == "wildcard" || x.typ == "constant_keyword" || x.typ == ""
-	if x.keyword != "" {
-		name = x.keyword
+	name, textual := x.exact(), x.typ == "text" || x.typ == "keyword" || x.typ == "wildcard" || x.typ == "constant_keyword" || x.typ == ""
+	if x.name == "" { // not in the mapping
+		name = f.Column
 	}
 	equal := func(v string) any {
-		if x.typ == "text" && (x.keyword == "" || x.above > 0 && len([]rune(v)) > x.above) { // only the analyzed words are indexed
+		is := func(name string) any { return obj{"term": obj{name: obj{"value": v}}} }
+		switch {
+		case x.typ == "text" && x.keyword == "": // only the analyzed words are indexed
+			return obj{"match_phrase": obj{f.Column: v}}
+		case x.above == 0 || len(utf16.Encode([]rune(v))) <= x.above: // a longer text is not equal to this one
+			return is(name)
+		case l.off && x.typ == "text":
 			return obj{"match_phrase": obj{f.Column: v}}
 		}
-		return obj{"term": obj{name: obj{"value": v}}}
+		return l.or(x, is(name), is)
 	}
 	wild := func(p string, fold bool) any {
 		w := obj{"value": p}
 		if fold {
 			w["case_insensitive"] = true
 		}
-		return obj{"wildcard": obj{name: w}}
+		like := func(name string) any { return obj{"wildcard": obj{name: w}} }
+		return l.or(x, like(name), like)
+	}
+	between := func(limits obj) any {
+		in := func(name string) any { return obj{"range": obj{name: limits}} }
+		return l.or(x, in(name), in)
 	}
 	// but: what SQL answers for a missing value is neither yes nor no, so NOT leaves those documents out
 	but := func(q any) any { return obj{"bool": obj{"must": []any{exists}, "must_not": []any{q}}} }
 	contains := func() any {
-		if x.typ == "text" { // long values are not in the keyword sub-field; their words are in the text
+		if x.typ == "text" && (l.off || x.above == 0) { // long values are not in the keyword sub-field; their words are in the text
 			return either(wild("*"+wildEscape(f.Value)+"*", true), obj{"match_phrase": obj{f.Column: f.Value}})
 		}
 		return wild("*"+wildEscape(f.Value)+"*", true)
@@ -552,13 +826,13 @@ func (m *meta) clause(f db.Filter) (any, error) {
 		return but(equal(f.Value)), nil
 	case "<", ">", "<=", ">=":
 		op := map[string]string{"<": "lt", ">": "gt", "<=": "lte", ">=": "gte"}[f.Op]
-		return obj{"range": obj{name: obj{op: f.Value}}}, nil
+		return between(obj{op: f.Value}), nil
 	case "BETWEEN", "NOT BETWEEN":
 		lo, hi, err := db.SplitBetween(f.Value)
 		if err != nil {
 			return nil, err
 		}
-		r := obj{"range": obj{name: obj{"gte": lo, "lte": hi}}}
+		r := between(obj{"gte": lo, "lte": hi})
 		if f.Op == "BETWEEN" {
 			return r, nil
 		}
@@ -575,17 +849,18 @@ func (m *meta) clause(f db.Filter) (any, error) {
 			return either(qs...), nil
 		}
 		return but(either(qs...)), nil
-	case "LIKE":
-		return wild(likePattern(f.Value), false), nil
 	case "Contains":
 		return contains(), nil
 	case "Not contains":
 		return but(contains()), nil
-	case "Has prefix", "Has suffix":
+	case "LIKE", "Has prefix", "Has suffix":
 		if x.typ == "text" && x.keyword == "" {
 			return nil, fmt.Errorf("%s has no keyword sub-field, so only its words can be searched: use Contains", f.Column)
 		}
-		if f.Op == "Has prefix" {
+		switch f.Op {
+		case "LIKE":
+			return wild(likePattern(f.Value), false), nil
+		case "Has prefix":
 			return wild(wildEscape(f.Value)+"*", true), nil
 		}
 		return wild("*"+wildEscape(f.Value), true), nil

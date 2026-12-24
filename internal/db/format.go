@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // dayOnly is the zone of a time that is a calendar day.
@@ -19,6 +20,9 @@ var dayOnly = time.FixedZone("date", 0)
 func Day(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, dayOnly)
 }
+
+// IsDay reports whether t is the value of a DATE column (see Day).
+func IsDay(t time.Time) bool { return t.Location() == dayOnly }
 
 // FormatValue is how every grid and export prints a cell. NULL renders as "NULL".
 func FormatValue(v any) string {
@@ -40,7 +44,7 @@ func FormatValue(v any) string {
 	case []byte:
 		return fmt.Sprintf("\\x%x", x)
 	case time.Time:
-		if x.Location() == dayOnly {
+		if IsDay(x) {
 			return x.Format(time.DateOnly)
 		}
 		if name, off := x.Zone(); off != 0 && name == "" { // the value came with an offset; a named zone is only where the driver put it
@@ -62,15 +66,35 @@ func FormatValue(v any) string {
 	}
 }
 
+// Unicode is v for a place that holds nothing but Unicode text, as JSON does: a text that is not UTF-8 becomes its bytes, which
+// FormatValue writes as \x and hex digits. An encoder would put U+FFFD in the place of each wrong byte.
+func Unicode(v any) any {
+	if s, ok := v.(string); ok && !utf8.ValidString(s) {
+		return []byte(s)
+	}
+	return v
+}
+
 var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
 
 // EditedValue is the value to send for an edited cell. A binary cell is shown and edited as \x and hex digits, which
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
 // A SQLite column declared without a type stores what it is given, so there a number stays a number.
 // \x with anything else behind it is refused: it is a slip, and stored as text it would replace the bytes.
-func EditedValue(v, orig any, colType string) (any, error) {
+// A text that is not UTF-8 is shown and edited the same way (see Unicode), and stays a text.
+// A geometry is shown and edited as text (see WKT), which becomes bytes too: those of MySQL for a spatial column of its own,
+// and in the layout they had for a cell that held a geometry.
+func EditedValue(v, orig any, colType, dialect string) (any, error) {
 	s, ok := v.(string)
+	was, _ := orig.(string)
+	notText := !utf8.ValidString(was)
 	if !ok {
+		if b, bin := v.([]byte); bin && notText { // edited in a hex view
+			return string(b), nil
+		}
+		return v, nil
+	}
+	if !utf8.ValidString(s) { // the value itself, not typed
 		return v, nil
 	}
 	if colType == "" {
@@ -85,12 +109,41 @@ func EditedValue(v, orig any, colType string) (any, error) {
 			return v, nil
 		}
 	}
-	if _, bin := orig.([]byte); !bin && !binaryType.MatchString(colType) || len(s) < 2 || !strings.EqualFold(s[:2], `\x`) {
+	old, bin := orig.([]byte)
+	spatial := holdsGeom(dialect, colType)
+	if len(s) < 2 || !strings.EqualFold(s[:2], `\x`) {
+		l := geomLayout{mysql: true}
+		if !spatial {
+			if !geomStart.MatchString(s) {
+				return v, nil
+			}
+			was := false
+			if _, l, was = readGeom(old); !was {
+				return v, nil
+			}
+		}
+		return geomValue(s, l)
+	}
+	if !bin && !notText && !spatial && !binaryType.MatchString(colType) {
 		return v, nil
 	}
 	b, err := hex.DecodeString(s[2:])
 	if err != nil {
 		return nil, errors.New("not whole bytes: \\x is followed by two hex digits for each byte")
+	}
+	if notText {
+		return string(b), nil
+	}
+	return b, nil
+}
+
+// SameShown: a and b are the same in a cell, where NULL is not the text of it.
+func SameShown(a, b any) bool { return IsNull(a) == IsNull(b) && FormatValue(a) == FormatValue(b) }
+
+func geomValue(s string, l geomLayout) (any, error) {
+	b, err := geomBytes(s, l)
+	if err != nil {
+		return nil, err // not a nil []byte
 	}
 	return b, nil
 }

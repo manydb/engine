@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+
 	"manydb/internal/db"
 	"manydb/internal/export"
 )
@@ -55,7 +57,7 @@ func TestParquetRoundTripWithExport(t *testing.T) {
 	if !reflect.DeepEqual(rows[1], make([]any, 6)) {
 		t.Errorf("NULLs %#v", rows[1])
 	}
-	if rows[2][1] != "" || rows[2][4] != "1970-01-01 00:00:00" || len(rows[2][5].([]byte)) != 0 {
+	if rows[2][1] != "" || rows[2][4] != "1970-01-01 00:00:00" || !reflect.DeepEqual(rows[2][5], []byte{}) {
 		t.Errorf("empty string, epoch and empty bytes: %#v", rows[2])
 	}
 	// the preview shows the same rows as text
@@ -166,9 +168,61 @@ func TestParquetRunInsertsTypedValues(t *testing.T) {
 	if !reflect.DeepEqual(rec.stmts[0].Args, []any{"1", "Ann", []byte{1, 2}}) {
 		t.Errorf("binary stays bytes: %#v", rec.stmts[0].Args)
 	}
+	if len(rec.stmts[2].Args) != 2 || !reflect.DeepEqual(rec.stmts[2].Args[1], []byte{}) { // a nil slice goes in as NULL
+		t.Errorf("empty bytes: %#v", rec.stmts[2].Args)
+	}
 	if !strings.Contains(rec.stmts[1].Text, "NULL, NULL") || !strings.Contains(rec.stmts[2].Text, "NULL") {
 		t.Errorf("NULLs and empty-as-NULL: %q / %q", rec.stmts[1].Text, rec.stmts[2].Text)
 	}
 }
 
 func bigInt(n int64) *big.Int { return big.NewInt(n) }
+
+func TestParquetTimestampUnitsAndZones(t *testing.T) {
+	at := time.Date(2024, 1, 2, 3, 4, 5, 123000000, time.UTC)
+	for unit, n := range map[string]int64{"MILLIS": at.UnixMilli(), "MICROS": at.UnixMicro(), "NANOS": at.UnixNano()} {
+		c := pqCol{kind: parquet.Int64, logical: strings.ToUpper("TIMESTAMP(isAdjustedToUTC=false,unit=" + unit + ")")}
+		if got := c.value(parquet.Int64Value(n)); got != "2024-01-02 03:04:05.123" {
+			t.Errorf("%s: %v", unit, got)
+		}
+		c.logical = strings.ToUpper("TIMESTAMP(isAdjustedToUTC=true,unit=" + unit + ")")
+		if got, ok := c.value(parquet.Int64Value(n)).(instant); !ok || !time.Time(got).Equal(at) {
+			t.Errorf("%s: %v", unit, got)
+		}
+	}
+	for _, c := range [][3]string{
+		{"postgres", "timestamp with time zone", "2024-01-02 03:04:05.123+00:00"}, {"postgres", "timestamp without time zone", "2024-01-02 03:04:05.123"}, {"postgres", "text", "2024-01-02 03:04:05.123+00:00"},
+		{"mysql", "datetime(6)", "2024-01-02 03:04:05.123"}, {"oracle", "TIMESTAMP(6) WITH TIME ZONE", "2024-01-02 03:04:05.123000000 +00:00"}, {"mssql", "datetimeoffset", "2024-01-02 03:04:05.123+00:00"},
+		{"clickhouse", "Nullable(DateTime64(3, 'Asia/Tokyo'))", "1704164645.123"}, {"clickhouse", "DateTime64(3)", "1704164645.123"}, {"bigquery", "TIMESTAMP", "2024-01-02 03:04:05.123+00:00"}, {"bigquery", "DATETIME", "2024-01-02 03:04:05.123"},
+	} {
+		if got := fit(cell(instant(at), Options{}), c[1], c[0], Options{Source: "parquet"}); got != c[2] {
+			t.Errorf("%s %s: %v, want %s", c[0], c[1], got, c[2])
+		}
+	}
+}
+
+func TestInstantForClickHouse(t *testing.T) {
+	for _, c := range []struct {
+		at, typ string
+		want    any
+	}{
+		{"1970-01-01T00:00:00Z", "DateTime", "0000000000"}, {"1970-01-01T00:00:01Z", "DateTime('Asia/Tokyo')", "0000000001"}, {"1970-01-01T02:46:39Z", "Nullable(DateTime)", "0000009999"},
+		{"2106-02-07T06:28:15Z", "DateTime", "4294967295"}, {"1970-01-01T00:00:00.5Z", "DateTime64(3)", "0000000000.5"}, {"2299-12-31T23:59:59Z", "DateTime64(3)", "10413791999.0"},
+		{"1969-12-31T23:59:59.5Z", "DateTime64(3)", db.Expr("fromUnixTimestamp64Nano(toInt64(-500000000))")}, {"1899-12-31T23:59:59.5Z", "DateTime64(6)", "1899-12-31 23:59:59.5"},
+	} {
+		at, err := time.Parse(time.RFC3339, c.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := instant(at).forColumn(c.typ, "clickhouse"); got != c.want {
+			t.Errorf("%s in %s: %v, want %v", c.at, c.typ, got, c.want)
+		}
+	}
+	for _, c := range [][2]string{{"1969-12-31T23:59:59Z", "DateTime"}, {"2106-02-07T06:28:16Z", "DateTime"}, {"1899-12-31T23:59:59Z", "DateTime64(3)"}, {"2300-01-01T00:00:00Z", "DateTime64(3)"}, {"2262-04-11T23:47:17Z", "DateTime64(9)"}} {
+		at, _ := time.Parse(time.RFC3339, c[0])
+		zone := func() *time.Location { return time.FixedZone("west", -5*3600) } // where the clock of 1969 is one of 1970
+		if v := instant(at).forColumn(c[1], "clickhouse"); db.ClickHouseHolds(c[1], v, zone) == "" {
+			t.Errorf("%s in %s goes in as %v", c[0], c[1], v)
+		}
+	}
+}

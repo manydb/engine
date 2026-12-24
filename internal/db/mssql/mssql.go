@@ -44,26 +44,32 @@ var engine = &sqlbase.Engine{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Sequences: true,
 		Transactions: true, ProcessList: true, RenameDB: true,
 		Editor: "sql", Dialect: "mssql", DatabaseNoun: "database", Explain: "none",
-		Types: strings.Fields("int bigint smallint tinyint bit decimal(18,2) money float real char(10) varchar(255) varchar(max) nchar(10) nvarchar(255) nvarchar(max) date time datetime datetime2 datetimeoffset uniqueidentifier binary(16) varbinary(max) xml"),
+		Types: strings.Fields("bigint int smallint tinyint bit decimal(18,2) money float real char(10) varchar(255) varchar(max) nchar(10) nvarchar(255) nvarchar(max) date time datetime datetime2 datetimeoffset uniqueidentifier binary(16) varbinary(max) xml"),
 	},
-	Dialect:     dialect,
-	Databases:   databases,
-	Use:         use,
-	Schemas:     schemas,
-	Objects:     objects,
-	Columns:     columns,
-	Indexes:     indexes,
-	Triggers:    triggers,
-	ForeignKeys: foreignKeys,
-	DDL:         ddl,
-	Estimate:    estimate,
-	Admin:       admin,
-	Processes:   processes,
-	Kill:        kill,
-	Autocommit:  dbStatement.MatchString,
-	Cursor:      rowVersions,
-	PageOrder:   pageOrder,
-	Plan:        plan,
+	Dialect:      dialect,
+	Databases:    databases,
+	Use:          use,
+	Schemas:      schemas,
+	System:       systemSchemas,
+	Objects:      objects,
+	Columns:      columns,
+	Indexes:      indexes,
+	Triggers:     triggers,
+	ForeignKeys:  foreignKeys,
+	Checks:       checks,
+	Rest:         rest,
+	Settings:     settings,
+	PlanSettings: planSettings,
+	DDL:          ddl,
+	Estimate:     estimate,
+	Admin:        admin,
+	Processes:    processes,
+	Kill:         kill,
+	Printed:      collectMessages,
+	Autocommit:   dbStatement.MatchString,
+	Cursor:       rowVersions,
+	PageOrder:    pageOrder,
+	Plan:         plan,
 	Searchable: func(typ string) bool {
 		t := strings.ToLower(typ)
 		for _, p := range []string{"binary", "varbinary", "image", "timestamp", "rowversion", "geography", "geometry", "hierarchyid", "xml", "sql_variant"} {
@@ -74,6 +80,7 @@ var engine = &sqlbase.Engine{
 		return true
 	},
 	DDLRules: sqlbase.DDLRules{
+		KeySQL:    keySQL,
 		AddColumn: "ADD",
 		RenameColumn: func(_ string, ref db.ObjRef, old, new string) string {
 			return "EXEC sp_rename " + n(dotted(ref)+"."+q(old)) + ", " + n(new) + ", N'COLUMN'"
@@ -81,8 +88,8 @@ var engine = &sqlbase.Engine{
 		RenameTable: func(_ string, ref db.ObjRef, newName string) string {
 			return "EXEC sp_rename " + n(dotted(ref)) + ", " + n(newName)
 		},
-		DropIndex:    func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
-		ModifyColumn: modifyColumn,
+		DropIndex:     func(tbl string, _ db.ObjRef, index string) string { return "DROP INDEX " + q(index) + " ON " + tbl },
+		ModifyColumns: modifyColumns,
 		Clone: func(src, dst string, withData bool) []string {
 			t := "SELECT * INTO " + dst + " FROM " + src
 			if !withData {
@@ -95,34 +102,78 @@ var engine = &sqlbase.Engine{
 			if strings.HasPrefix(c.Extra, "AS ") { // a computed column has no type, default or NULL clause of its own
 				return q(c.Name) + " " + c.Extra
 			}
+			props, rest := columnProps(c)
+			if strings.HasPrefix(strings.ToUpper(rest), generatedAlways) { // it stands before DEFAULT and NOT NULL
+				props, rest = props+" "+rest, ""
+			}
+			c.Type, c.Extra = c.Type+props, rest
 			return sqlbase.ColumnDef(q, c)
+		},
+		TableParts: func(t *db.TableDef) []string {
+			if from, to := period(t.Columns); from != "" && to != "" {
+				return []string{"PERIOD FOR SYSTEM_TIME (" + q(from) + ", " + q(to) + ")"}
+			}
+			return nil
+		},
+		FixedExtra: func(extra string) string {
+			if strings.HasPrefix(extra, "AS ") { // whether it is stored can change
+				return strings.TrimSuffix(extra, persisted)
+			}
+			_, rest := columnProps(db.Column{Extra: extra})
+			return rest
 		},
 	},
 }
 
 func dotted(ref db.ObjRef) string { return dialect.QualifiedName(ref) }
 
-// modifyColumn: type and NULL change together in ALTER COLUMN; a default is a named constraint, dropped by a
-// lookup (its name is generated) and added again.
-func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
-	var out []string
-	od, nd := strings.TrimSpace(old.Default), strings.TrimSpace(new.Default)
-	col := q(new.Name)
-	if od != nd && od != "" {
-		out = append(out, "DECLARE @c sysname = (SELECT dc.name FROM sys.default_constraints dc JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id"+
-			" WHERE dc.parent_object_id = OBJECT_ID("+n(tbl)+") AND c.name = "+n(new.Name)+"); IF @c IS NOT NULL BEGIN DECLARE @s nvarchar(max) = N'ALTER TABLE "+strings.ReplaceAll(tbl, "'", "''")+" DROP CONSTRAINT ' + QUOTENAME(@c); EXEC(@s); END")
+var (
+	collateRe = regexp.MustCompile(`(?i)\bCOLLATE\s+\w+`)
+	sparseRe  = regexp.MustCompile(`(?i)\bSPARSE\b`)
+	maskedRe  = regexp.MustCompile(`(?i)\bMASKED\s+WITH\s*\(\s*FUNCTION\s*=\s*N?'(?:[^']|'')*'\s*\)`)
+	textType  = regexp.MustCompile(`(?i)^\s*n?(var)?(char|text)\b`)
+)
+
+// columnProps takes the properties that stand right behind a column's type (COLLATE, SPARSE, MASKED) out of Extra, in the
+// only order the server reads, and returns what else Extra holds (IDENTITY, a computed column's expression).
+func columnProps(c db.Column) (props, rest string) {
+	rest = c.Extra
+	if strings.HasPrefix(rest, "AS ") {
+		return "", rest
 	}
-	if !strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) || old.Nullable != new.Nullable {
-		null := " NOT NULL"
-		if new.Nullable {
-			null = " NULL"
+	for _, re := range []*regexp.Regexp{maskedRe, sparseRe, collateRe} { // the mask first: its text may hold the other words
+		p := re.FindString(rest)
+		rest = strings.Replace(rest, p, "", 1)
+		if p == "" || re.MatchString(c.Type) || re == collateRe && !textType.MatchString(c.Type) { // a column that stops being text has no collation to keep
+			continue
 		}
-		out = append(out, "ALTER TABLE "+tbl+" ALTER COLUMN "+col+" "+new.Type+null)
+		props = " " + p + props
 	}
-	if od != nd && nd != "" {
-		out = append(out, "ALTER TABLE "+tbl+" ADD DEFAULT "+nd+" FOR "+col)
+	return props, strings.Join(strings.Fields(rest), " ")
+}
+
+const persisted = " PERSISTED" // behind the expression of a computed column whose values are stored
+
+// alterColumn sets type and NULL together, "" when neither changes. ALTER COLUMN drops every property of the column that it
+// does not repeat (columnProps).
+func alterColumn(tbl string, old, new db.Column) string {
+	if strings.HasPrefix(old.Extra, "AS ") {
+		was, is := strings.HasSuffix(old.Extra, persisted), strings.HasSuffix(new.Extra, persisted)
+		if was == is {
+			return ""
+		}
+		return "ALTER TABLE " + tbl + " ALTER COLUMN " + q(new.Name) + map[bool]string{true: " ADD", false: " DROP"}[is] + persisted
 	}
-	return out, nil
+	was, _ := columnProps(old)
+	props, _ := columnProps(new)
+	if strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) && old.Nullable == new.Nullable && was == props {
+		return ""
+	}
+	null := " NOT NULL"
+	if new.Nullable {
+		null = " NULL"
+	}
+	return "ALTER TABLE " + tbl + " ALTER COLUMN " + q(new.Name) + " " + new.Type + props + null
 }
 
 type dialer struct{ f db.DialFunc }
@@ -197,6 +248,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	if err != nil {
 		return nil, fmt.Errorf("sql server config: %w", err)
 	}
+	cfg.LogFlags = msdsn.LogMessages | msdsn.LogRows // for collectMessages
 	conn := gomssql.NewConnectorConfig(cfg)
 	if dial != nil {
 		conn.Dialer = dialer{dial}
@@ -212,7 +264,8 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true,
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true, Send: db.EndMerge, Refuse: refuse, Affects: db.CountsRows, NoCount: true,
+	Counted:   counted,
 	Savepoint: &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
 // answered: the server refused the COMMIT, and not by dropping the connection.
@@ -264,15 +317,17 @@ func countsRows(ctx context.Context, q sqlbase.Queryer, ref db.ObjRef) (bool, er
 }
 
 // plan writes the times of datetime and time columns as text, which the server converts to the column's type. The
-// driver would send a datetimeoffset: a datetime of .123 seconds holds .1233333 then and equals no key.
+// driver would send a datetimeoffset: a datetime of .123 seconds holds .1233333 then and equals no key. The key of a real
+// column is sent as the server holds it, not as it is shown.
 func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	isTime := func(kv db.KeyVal) bool { _, ok := kv.Val.(time.Time); return ok }
+	isFloat := func(kv db.KeyVal) bool { _, ok := kv.Val.(float64); return ok }
 	out := slices.Clone(changes)
 	for i := range out {
 		c := &out[i]
-		if !slices.ContainsFunc(c.Key, isTime) && !slices.ContainsFunc(c.Set, isTime) {
+		if !slices.ContainsFunc(c.Key, isTime) && !slices.ContainsFunc(c.Key, isFloat) && !slices.ContainsFunc(c.Set, isTime) {
 			continue
 		}
 		cols, err := s.CachedColumns(ctx, c.ObjRef)
@@ -280,7 +335,8 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 			return nil, err
 		}
 		types := db.ColumnTypes(cols)
-		c.Key, c.Set = slices.Clone(c.Key), slices.Clone(c.Set)
+		c.Key = sqlbase.RealKeys(c.Key, func(col string) bool { return strings.EqualFold(types[col], "real") })
+		c.Set = slices.Clone(c.Set)
 		for _, kvs := range [][]db.KeyVal{c.Key, c.Set} {
 			for j, kv := range kvs {
 				t, ok := kv.Val.(time.Time)
@@ -341,6 +397,12 @@ func normalize(v any, typ string) any {
 	}
 	if t, ok := v.(time.Time); ok && typ == "DATETIMEOFFSET" { // text, as PostgreSQL's timestamptz: a time.Time is shown without its offset
 		return t.Format("2006-01-02 15:04:05.9999999 -07:00")
+	}
+	if t, ok := v.(time.Time); ok && typ == "TIME" { // the driver adds the year 1
+		return t.Format("15:04:05.9999999")
+	}
+	if f, ok := v.(float64); ok && typ == "REAL" { // the driver widens it
+		return sqlbase.Short(float32(f))
 	}
 	return sqlbase.Widen(v)
 }

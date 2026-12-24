@@ -15,89 +15,7 @@ import (
 	"manydb/internal/db"
 )
 
-// parseCommand splits one command line with redis-cli style quoting: double quotes honor
-// \" \\ \n \r \t \b \a \xHH, single quotes are literal.
-func parseCommand(line string) ([]string, error) {
-	var args []string
-	i, n := 0, len(line)
-	space := func(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
-	for {
-		for i < n && space(line[i]) {
-			i++
-		}
-		if i >= n {
-			return args, nil
-		}
-		var b []byte
-		switch line[i] {
-		case '"':
-			i++
-			closed := false
-			for i < n && !closed {
-				c := line[i]
-				switch {
-				case c == '\\' && i+1 < n:
-					i++
-					switch e := line[i]; {
-					case e == 'x' && i+2 < n && unhex(line[i+1]) >= 0 && unhex(line[i+2]) >= 0:
-						b = append(b, byte(unhex(line[i+1])<<4|unhex(line[i+2])))
-						i += 2
-					case e == 'n':
-						b = append(b, '\n')
-					case e == 'r':
-						b = append(b, '\r')
-					case e == 't':
-						b = append(b, '\t')
-					case e == 'b':
-						b = append(b, '\b')
-					case e == 'a':
-						b = append(b, '\a')
-					default:
-						b = append(b, e)
-					}
-				case c == '"':
-					closed = true
-				default:
-					b = append(b, c)
-				}
-				i++
-			}
-			if !closed {
-				return nil, errors.New("unterminated double quote")
-			}
-		case '\'':
-			j := strings.IndexByte(line[i+1:], '\'')
-			if j < 0 {
-				return nil, errors.New("unterminated single quote")
-			}
-			b = []byte(line[i+1 : i+1+j])
-			i += j + 2
-		default:
-			j := i
-			for j < n && !space(line[j]) {
-				j++
-			}
-			b = []byte(line[i:j])
-			i = j
-		}
-		if i < n && !space(line[i]) {
-			return nil, errors.New("closing quote must be followed by a space")
-		}
-		args = append(args, string(b))
-	}
-}
-
-func unhex(c byte) int {
-	switch {
-	case c >= '0' && c <= '9':
-		return int(c - '0')
-	case c >= 'a' && c <= 'f':
-		return int(c-'a') + 10
-	case c >= 'A' && c <= 'F':
-		return int(c-'A') + 10
-	}
-	return -1
-}
+func parseCommand(line string) ([]string, error) { return db.RedisArgs(line) }
 
 func quoteArg(s string) string { return db.RedisArg(s) }
 
@@ -112,6 +30,9 @@ func formatCommand(args ...string) string {
 // Exec runs one command on a throwaway single-connection client: closing it is the only way to
 // interrupt a blocking command (BLPOP, SUBSCRIBE...) when ctx is cancelled.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("redis", stmt); res != nil {
+		return res, nil
+	}
 	args, err := parseCommand(stmt)
 	if err != nil {
 		return nil, fmt.Errorf("parse command: %w", err)
