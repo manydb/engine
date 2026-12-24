@@ -243,7 +243,7 @@ func checkTools(c, old config.Connection) error {
 // sqlBackup is backupRestore for an engine whose server runs the backup (db.SQLBackup): File is a location on
 // the server's side, the statements are gated like a destructive statement and run one by one as a job.
 func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore bool) (any, error) {
-	if ss.conn.ReadOnly {
+	if ss.readOnly() {
 		return nil, bad("this connection is read only; backup and restore are refused")
 	}
 	dbn := req.Database
