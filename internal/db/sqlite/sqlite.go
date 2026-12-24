@@ -46,6 +46,7 @@ var engine = &sqlbase.Engine{
 	Searchable:  func(typ string) bool { return !strings.Contains(strings.ToUpper(typ), "BLOB") },
 	Cursor:      walMode,
 	PageOrder:   pageOrder,
+	KeyPages:    true,
 	WalkBy:      rowid,
 	Plan:        plan,
 	Source:      source,
@@ -274,6 +275,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		if c.PK {
 			c.Nullable = false
 			c.RowID = keys == 1 && len(keyIndex.Rows) == 0 && strings.EqualFold(c.Type, "INTEGER")
+			c.NullKey = sqlbase.Int(r[2]) == 0 && !c.RowID
 		}
 		switch {
 		case hidden == 2:

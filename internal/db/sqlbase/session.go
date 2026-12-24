@@ -104,6 +104,8 @@ type Engine struct {
 	// to change the SELECT where the server then reads the rows in one order without sorting them. ok false (as with a
 	// nil PageOrder): there is none, and the UIs say so.
 	PageOrder func(ctx context.Context, s *Session, q *db.RowQuery) (edit func(text string) string, ok bool)
+	// KeyPages: the server enforces a primary key and honours db.RowQuery.At.
+	KeyPages bool
 	// WalkBy names an integer that addresses the rows of a table and costs nothing to sort by, "" where there is none:
 	// a whole table is then read by it in short statements. For an engine whose readers block its writers.
 	WalkBy func(ctx context.Context, s *Session, ref db.ObjRef) string
@@ -477,15 +479,17 @@ func (s *Session) selectText(ctx context.Context, q db.RowQuery) (string, []any,
 }
 
 func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
+	unique := s.E.KeyPages && q.Key == nil
 	if q.Key == nil {
 		if all, err := s.CachedColumns(ctx, q.ObjRef); err == nil { // no key known: see PageOrder
 			for _, c := range all {
 				if c.RowKey() {
-					q.Key = append(q.Key, c.Name)
+					q.Key, unique = append(q.Key, c.Name), unique && !c.Nullable && !c.NullKey
 				}
 			}
 		}
 	}
+	order := q.KeyOrder(s.E.Dialect, unique)
 	var edit func(string) string
 	fixed := len(q.Key) > 0 || q.Limit <= 0
 	if !fixed && s.E.PageOrder != nil {
@@ -516,6 +520,7 @@ func (s *Session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	s.keepTypes(ctx, q, res)
 	res.Unordered = !fixed && db.Loose(q, res)
+	res.Ordered(s.E.Dialect, q, order)
 	res.Duration = time.Since(start)
 	return res, nil
 }
