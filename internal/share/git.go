@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"manydb/internal/proc"
 )
 
 // gitTimeout bounds one git command, so a stalled remote or a hook cannot hang the app.
@@ -478,7 +480,7 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = &out, &errb, 2*time.Second
 	detach(cmd)
-	err := cmd.Run()
+	err := proc.Exited(cmd.Run())
 	text := strings.TrimRight(out.String(), "\n")
 	if slices.Contains(args, "get-url") {
 		text = urlLogin.ReplaceAllString(text, "$1")

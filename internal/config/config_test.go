@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, body string) string {
@@ -107,6 +109,13 @@ func TestPasswordCmd(t *testing.T) {
 	c := Connection{Name: "a", Driver: Redis, PasswordCmd: "printf 'hunter2\\n'"}
 	if pw, err := c.ResolvePassword(context.Background()); err != nil || pw != "hunter2" {
 		t.Errorf("%q %v", pw, err)
+	}
+	if runtime.GOOS != "windows" { // an agent that the program starts and leaves behind holds its output open
+		start := time.Now()
+		c.PasswordCmd = "sh -c 'sleep 20 & echo hunter2'"
+		if pw, err := c.ResolvePassword(context.Background()); err != nil || pw != "hunter2" || time.Since(start) > 10*time.Second {
+			t.Errorf("%q %v after %v", pw, err, time.Since(start))
+		}
 	}
 	c.PasswordCmd = "exit 3"
 	if _, err := c.ResolvePassword(context.Background()); err == nil {

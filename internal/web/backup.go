@@ -207,13 +207,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(ss.connection()))
 		}
-		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) {
-			j.mu.Lock()
-			defer j.mu.Unlock()
-			if len(j.lines) < 5000 { // shortcut: output past 5000 lines is dropped
-				j.lines = append(j.lines, line)
-			}
-		}))
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, j.out.Add))
 		ss.clearColCache() // also after an error: a part may be there
 		if err == nil {
 			ss.record(display, "backup", 0, "")
@@ -283,15 +277,8 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 	verb := map[bool]string{false: "Backup ", true: "Restore "}[restore]
 	j := &job{kind: strings.ToLower(strings.TrimSpace(verb)), title: verb + dbn}
 	info["job"] = ss.startJob(j, func(ctx context.Context) error {
-		add := func(line string) {
-			j.mu.Lock()
-			defer j.mu.Unlock()
-			if len(j.lines) < 5000 {
-				j.lines = append(j.lines, line)
-			}
-		}
 		for _, st := range stmts {
-			add("> " + st.Shown())
+			j.out.Add("> " + st.Shown())
 			start := time.Now()
 			res, err := ss.o.Sess.Exec(ctx, st.Text, 0)
 			if err != nil {
@@ -302,7 +289,7 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 			}
 			ss.record(st.Shown(), "backup", time.Since(start), "")
 			for _, l := range resultText(res) {
-				add(l)
+				j.out.Add(l)
 			}
 		}
 		ss.clearColCache()
