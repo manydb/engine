@@ -38,13 +38,17 @@ func TestParitySystemTables(t *testing.T) {
 	if err != nil {
 		t.Skip("this version of the web app has no utils/system.ts")
 	}
-	rules := map[string]*regexp.Regexp{}
+	but := regexp.MustCompile(`!/(.+?)/\.test\(schema`).FindSubmatch(b)
+	if but == nil {
+		t.Fatal("utils/system.ts does not say which schemas are left out")
+	}
+	temp, rules := regexp.MustCompile(string(but[1])), map[string]*regexp.Regexp{}
 	for _, m := range regexp.MustCompile(`(?m)^  (\w+): /(.+)/,$`).FindAllStringSubmatch(string(b), -1) {
 		rules[m[1]] = regexp.MustCompile(m[2])
 	}
 	for _, dialect := range []string{"postgres", "duckdb", "mssql", "snowflake", "oracle", "mysql", "clickhouse"} {
-		for _, s := range []string{"pg_catalog", "pg_extension", "pg", "information_schema", "INFORMATION_SCHEMA", "crdb_internal", "public", "my_pg_x", "sys", "SYS", "system"} {
-			if web := rules[dialect] != nil && rules[dialect].MatchString(s); web != db.SystemTables(dialect, s) {
+		for _, s := range []string{"pg_catalog", "pg_extension", "pg_temp_3", "pg", "information_schema", "INFORMATION_SCHEMA", "crdb_internal", "public", "my_pg_x", "sys", "SYS", "system"} {
+			if web := rules[dialect] != nil && rules[dialect].MatchString(s) && !temp.MatchString(s); web != db.SystemTables(dialect, s) {
 				t.Errorf("%s, %s: the browser says %v", dialect, s, web)
 			}
 		}

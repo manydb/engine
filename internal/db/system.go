@@ -32,8 +32,8 @@ func SystemNote(schema string) string {
 // typed. Oracle is not here: its own users include SYSTEM, which people work in. The browser has the same rule (utils/system.ts).
 func SystemTables(dialect, schema string) bool {
 	switch dialect {
-	case "postgres":
-		return strings.HasPrefix(schema, "pg_") || schema == "information_schema" || schema == "crdb_internal"
+	case "postgres": // a temporary table is the user's
+		return strings.HasPrefix(schema, "pg_") && !strings.HasPrefix(schema, "pg_temp") || schema == "information_schema" || schema == "crdb_internal"
 	case "duckdb":
 		return schema == "information_schema" || schema == "pg_catalog"
 	case "mssql":

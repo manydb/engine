@@ -28,7 +28,7 @@ func TestSystemSchemas(t *testing.T) {
 			t.Errorf("%v %v", got, err)
 		}
 	}
-	for schema, want := range map[string]bool{"pg_catalog": true, "information_schema": true, "crdb_internal": true, "pg_extension": true, "public": false, "": false, "page": false} {
+	for schema, want := range map[string]bool{"pg_catalog": true, "information_schema": true, "crdb_internal": true, "pg_extension": true, "public": false, "": false, "pg_temp_3": false, "page": false} {
 		if SystemTables("postgres", schema) != want {
 			t.Errorf("%q: %v", schema, !want)
 		}
