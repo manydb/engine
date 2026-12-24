@@ -131,9 +131,9 @@ func TestRunParams(t *testing.T) {
 
 // The colons a dialect has itself are no parameters, and those beside them still are.
 func TestColonsThatAreNoParameters(t *testing.T) {
-	casts := []string{`'2024-01-01'::date`, `'{"a":1}'::jsonb -> 'a'`, `"Col"::text`, `'x' ::text`, `'x':: text`, `a::text`, `a ::text`, `(1)::int`, `f(x) ::int`, `a[1]::int`, `'1'::text::int`, `a::numeric(10, 2)::text`, `(a::int)::text`, `/* c */ 'x'/* c */::text`, `t."Col"::text`, `ARRAY['a','b']::text[]`}
+	casts := []string{`'2024-01-01'::date`, `'{"a":1}'::jsonb -> 'a'`, `"Col"::text`, `'x' ::text`, `'x':: text`, `a::text`, `a ::text`, `(1)::int`, `f(x) ::int`, `a[1]::int`, `'1'::text::int`, `a::numeric(10, 2)::text`, `(a::int)::text`, `0:::INT8`, `'1':::string`, `x ::: int`, `mod(a, 4:::INT8)::int`, `'a':::STRING::BYTES`, `ARRAY[1:::INT8, 2:::INT8]:::INT8[]`, `/* c */ 'x'/* c */::text`, `t."Col"::text`, `ARRAY['a','b']::text[]`}
 	none := map[string][]string{
-		"postgres":   {`a[1:2]`, `a[i:j]`, `a[(i):j]`, `a[b[1]:j]`, `x'00'::bytea`, `e'a\'b'::text`, `$$x$$::text`, `'12:30:45'::time`, `':a'::text`, `"a:b"::text`, `'$.a ? (@ == ":x")'::jsonpath`, `a->'b'::text`},
+		"postgres":   {`a[1:2]`, `a[i:j]`, `a[(i):j]`, `a[: i]`, `a[b[1]:j]`, `x'00'::bytea`, `e'a\'b'::text`, `$$x$$::text`, `'12:30:45'::time`, `':a'::text`, `"a:b"::text`, `'$.a ? (@ == ":x")'::jsonpath`, `a->'b'::text`},
 		"duckdb":     {`a[1:2]`, `a[(i):j]`, `{'a':b, 'c' :d}`, `{a:b}`},
 		"clickhouse": {`x ? a :b`, `x ? 1 :b`, `x ? f(a) :b`, `x ? 'a' :b`, `x ? y ? 1 :b :c`, `x?a:b`, `map('a':b)`, `{'a':b}`},
 		"snowflake":  {`src:a.b`, `src:a::int`, `src[0]:name`, `src['k']:name::text`, `"Src":name`, `parse_json(x):name`},
@@ -165,6 +165,7 @@ func TestColonsThatAreNoParameters(t *testing.T) {
 	}{
 		{"postgres", `select :v::int, (:a)::text, a[:i], a[:i::int], a[1: :j], 'x'::text || :b, f(x) = :c, '1'::int+:d`, []string{"v", "a", "i", "j", "b", "c", "d"}},
 		{"postgres", `select distinct on (a) :v from t`, []string{"v"}},
+		{"postgres", `select 1:::int + :n::int + :m:::int`, []string{"n", "m"}},
 		{"clickhouse", `select x ? :a : :b, x ? f(:c) :d, x ? y AND :e : 1, 'a'::String = :g`, []string{"a", "b", "c", "e", "g"}},
 		{"clickhouse", `select * from t where a = 1 and b in (:v) limit :n`, []string{"v", "n"}},
 		{"mysql", `select @a:=:v, @b := :w`, []string{"v", "w"}},
@@ -176,5 +177,23 @@ func TestColonsThatAreNoParameters(t *testing.T) {
 		if got := Params(c.sql, "colon", c.dialect); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %s: %q, want %q", c.dialect, c.sql, got, c.want)
 		}
+	}
+}
+
+// PostgreSQL's ?, ?| and ?& ask whether a document has a key: with a value on both sides they are no positional parameter.
+func TestQuestionMarksOfJSONB(t *testing.T) {
+	for sql, want := range map[string]int{
+		`d ? 'a'`: 0, `d ?| array['a', 'b']`: 0, `d ?& '{a,b}'`: 0, `(d -> 'x') ? E'a'`: 0, `"d" ?| ARRAY[?, ?]`: 2, `d ? ?`: 1, `d @? '$.a'`: 0, `d ? ('a')`: 0,
+		`x = ? and d ? 'k' and y = ?`: 2, `x in (?, ?) limit ? offset ?`: 4, `x between ? and ?`: 2, `x = ?||'%'`: 1, `x = ?|4`: 1, `x like?`: 1, `d -> ? ? 'a'`: 1, `x = ? -- 'a'`: 1,
+	} {
+		if got := len(Params("select * from t where "+sql, "question", "postgres")); got != want {
+			t.Errorf("%s: %d parameters, want %d", sql, got, want)
+		}
+	}
+	if got := mustBind("d ? 'k' and x = ? and d ?| array[?]", "question", map[string]string{"1": "a", "2": "b"}, "postgres"); got != "d ? 'k' and x = 'a' and d ?| array['b']" {
+		t.Error(got)
+	}
+	if got := Params("select x ? 'a' : 'b'", "question", "clickhouse"); len(got) != 1 {
+		t.Errorf("only PostgreSQL has the operator: %q", got)
 	}
 }

@@ -47,6 +47,9 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 		if strings.HasPrefix(sql[i:], "::") && !(isQuote(before) && noCast[dialect]) && dialect != "mongo" { // a cast, whatever stands before it
 			before, prev = ':', tok{s: ":"}
 			i += 2
+			if i < n && sql[i] == ':' { // CockroachDB's type annotation 0:::INT8; a type is never a parameter elsewhere either
+				i++
+			}
 			continue
 		}
 		if c == ':' && (colonAfter(dialect, before) || f == "colon" && ownColon(dialect, sql, i, before, prev, choices)) { // {"ok":true}, col:'a':b, x ? "a" :b
@@ -56,6 +59,13 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 			before = c
 			i++
 			continue
+		}
+		if f == "question" && dialect == "postgres" {
+			if w := jsonbOperator(sql, i, before); w > 0 {
+				before, prev = '?', tok{s: "?"}
+				i += w
+				continue
+			}
 		}
 		if end, name := paramAt(sql, i, f); end > i {
 			if f == "question" {
@@ -88,6 +98,23 @@ func scanParams(sql string, f ParamFormat, dialect string, first int, fn func(p 
 			i++
 		}
 	}
+}
+
+// jsonbOperator is the length of PostgreSQL's ?, ?| or ?& at i (does a document have a key), 0 when a ? there is a
+// parameter: only in front of an operator can a value be followed by another one.
+func jsonbOperator(s string, i int, before byte) int {
+	if s[i] != '?' || !wordByte(before) && strings.IndexByte(`'")]?@`, before) < 0 {
+		return 0
+	}
+	w := 1
+	if i+1 < len(s) && (s[i+1] == '&' || s[i+1] == '|' && !strings.HasPrefix(s[i+1:], "||")) {
+		w = 2
+	}
+	rest := strings.TrimLeft(s[i+w:], " \t\r\n")
+	if rest != "" && strings.IndexByte("'$?(", rest[0]) >= 0 || w == 2 && len(rest) > 5 && strings.EqualFold(rest[:5], "array") || len(rest) > 1 && rest[1] == '\'' && (rest[0] == 'e' || rest[0] == 'E') {
+		return w
+	}
+	return 0
 }
 
 func wordByte(b byte) bool { return isWord(b) || b > 127 }
