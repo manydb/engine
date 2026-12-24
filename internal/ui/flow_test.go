@@ -13,6 +13,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/store"
 )
 
 func TestFlowConnectBrowse(t *testing.T) {
@@ -355,7 +356,7 @@ func TestFlowSavedSortOfDroppedColumn(t *testing.T) {
 	h.connect()
 	h.openCustomers()
 	tab := h.a.ws().tab().(*tableTab)
-	tab.sort = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}
+	tab.sort, tab.sortChosen = []db.Sort{{Column: "gone", Desc: true}, {Column: "id"}}, true
 	h.pump(tab.load())
 	h.wantNot("does not exist")
 	if s := h.a.d.State.Table(tab.stateKey()).Sort; len(s) != 1 || s[0].Column != "id" || len(h.fake.lastQuery.Sort) != 1 {
@@ -1564,6 +1565,42 @@ func TestReviewDefaultSortAndStripesSettings(t *testing.T) {
 	h.want("Filters (AND)")
 	if !h.a.ws().tab().(*tableTab).grid.NoStripes {
 		t.Error("alternating_rows = false")
+	}
+}
+
+// A default sort is not remembered as the user's, one the user removes stays removed, and what else is remembered does not switch it off.
+func TestDefaultSortIsNotAChoice(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Table.DefaultSort = "pk_desc" })
+	h.connect()
+	open := func() (*tableTab, []db.Sort) {
+		h.openCustomers()
+		return h.a.ws().tab().(*tableTab), h.fake.lastQuery.Sort
+	}
+	tab, _ := open()
+	saved := func() store.TableState { return h.a.d.State.Table(tab.stateKey()) }
+	h.run("hide_column")
+	if s := saved(); len(s.Sort) != 0 || s.SortNone || len(s.Hidden) != 1 {
+		t.Fatalf("hiding a column saved the default sort: %+v", s)
+	}
+	h.run("close_tab")
+	h.a.d.Cfg.Table.DefaultSort = "pk_asc"
+	if _, s := open(); len(s) != 1 || s[0].Column != "id" || s[0].Desc {
+		t.Fatalf("a table with a hidden column opens sorted by %+v", s)
+	}
+	tab = h.a.ws().tab().(*tableTab)
+	h.pump(tab.sortBy("id")) // descending
+	h.pump(tab.sortBy("id")) // none
+	h.run("show_all_columns")
+	if s := saved(); !s.SortNone {
+		t.Fatalf("the removed sort is not remembered: %+v", s)
+	}
+	h.run("close_tab")
+	if _, s := open(); len(s) != 0 {
+		t.Fatalf("the removed sort came back: %+v", s)
+	}
+	h.run("hide_column") // another save keeps it
+	if s := saved(); !s.SortNone {
+		t.Fatalf("forgotten by the next save: %+v", s)
 	}
 }
 
