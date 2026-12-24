@@ -133,9 +133,19 @@ func WithSeen(changes []Change) []Change {
 	return out
 }
 
+// Held is where in Key the values of Seen start (see WithSeen).
+func (c Change) Held() int { return len(c.Key) - c.held }
+
+// KeyWhere is the condition that finds a row by key, from WHERE on.
+func KeyWhere(d Dialect, key []KeyVal) (string, []any) {
+	b := &builder{d: d}
+	b.where(key)
+	return b.text.String(), b.args
+}
+
 // split is the key of c without the values that WithSeen put behind it, and those as they are compared.
 func (d Dialect) split(c Change) (key, seen []KeyVal) {
-	n := len(c.Key) - c.held
+	n := c.Held()
 	for i, kv := range c.Key[n:] {
 		seen = append(seen, KeyVal{Col: kv.Col, Val: d.exact(kv, c.Seen[i])})
 	}
@@ -174,7 +184,7 @@ func (d Dialect) exact(kv KeyVal, s Seen) any {
 			return Match{Pre: col + " = CAST(", Val: text, Post: " AS " + strings.ToUpper(typeHead.FindString(typ)) + ")"}
 		}
 	case "duckdb":
-		switch strings.ToUpper(s.Type) {
+		switch word, _, _ := strings.Cut(strings.ToUpper(s.Type), " "); word { // VARCHAR COLLATE NOCASE
 		case "VARCHAR":
 			return Match{Pre: col + " COLLATE POSIX = ", Val: text}
 		case "INTERVAL": // a month equals 30 days

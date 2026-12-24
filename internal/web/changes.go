@@ -120,7 +120,7 @@ func (ss *session) wholeRows(r *http.Request, c *cached, req *editReq) error {
 	defer cancel()
 	q := c.page
 	q.Columns = db.WholeColumns(c.cols)
-	if req.whole, err = ss.o.Sess.Rows(ctx, q); err != nil {
+	if req.whole, err = db.ReadPage(ctx, ss.o.Sess, q); err != nil {
 		return bad("the hidden columns could not be read: %v", err)
 	}
 	req.wholeAt = db.WholeRows(shown, rows, req.whole)
