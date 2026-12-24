@@ -244,3 +244,38 @@ func TestRenameTakesSchedulesBoardsAndMigrations(t *testing.T) {
 		t.Errorf("onto a folder in use: %v", err)
 	}
 }
+
+// #603: a token follows its connection, and what it says about a deleted one does not hold for a new one of that name.
+func TestTokensFollowTheirConnection(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.toml")
+	k := Kept{Config: p}
+	lists := func(before, after []config.Connection) (out []string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("[[mcp.token]]\nname = \"x\"\nscope = \"full\"\nconnections = [\"lite\"]\n[[mcp.token]]\nname = \"y\"\nscope = \"full\"\nconnections = [\"gone\"]\n[[mcp.token]]\nname = \"z\"\nscope = \"full\"\nconnections = []\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.ListChanged(before, after); err != nil {
+			t.Fatal(err)
+		}
+		c, err := config.Load(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tok := range c.MCP.Tokens {
+			out = append(out, strings.Join(tok.Connections, ","))
+		}
+		return out
+	}
+	if l := lists(conns("lite"), conns("shop")); l[0] != "shop" || l[1] != "gone" || l[2] != "" {
+		t.Errorf("renamed: %q", l)
+	}
+	if l := lists(conns("lite"), conns("gone")); l[0] != "gone" || !strings.HasPrefix(l[1], "gone~") { // onto the name of a deleted one
+		t.Errorf("renamed to the name of a deleted one: %q", l)
+	}
+	if l := lists(conns("lite"), conns("lite", "gone")); l[0] != "lite" || !strings.HasPrefix(l[1], "gone~") || l[2] != "" {
+		t.Errorf("a new connection of a deleted one's name: %q", l)
+	}
+	if l := lists(conns("lite", "gone"), conns("lite")); l[1] != "gone" { // never an empty list: that is every connection
+		t.Errorf("deleted: %q", l)
+	}
+}
