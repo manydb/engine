@@ -38,9 +38,11 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 		return nil, bad("%v", db.ErrNotExplainable)
 	}
 	typed := st
-	st, err := s.bindParams(caps, typed, req.Vars, req.ParamFormat)
-	if err != nil {
-		return nil, err
+	if req.Vars != nil || s.o.Cfg.Editor.QueryParams { // a format alone does not ask: it is the one of the last run
+		var err error
+		if st, err = s.bindParams(caps, typed, req.Vars, req.ParamFormat); err != nil {
+			return nil, err
+		}
 	}
 	mode := caps.ExplainMode()
 	stmt := db.ExplainStatement(mode, st[0].Text)
@@ -52,8 +54,8 @@ func (s *Server) explain(ss *session, r *http.Request) (any, error) {
 	res, err := ss.o.Sess.Exec(ctx, stmt, 0)
 	if err != nil {
 		if req.Vars == nil && ctx.Err() == nil { // query_params is off: a :name may be the engine's own, so the server was asked first
-			if groups := db.RunParams(typed, s.paramFormat(req.ParamFormat), caps.Lexer()); len(groups) > 0 {
-				out := paramsJSON(groups)
+			if pf := s.paramFormat(req.ParamFormat); len(db.RunParams(typed, pf, caps.Lexer())) > 0 {
+				out := paramsJSON(typed, pf, caps.Lexer())
 				out["refused"] = true // the message is the server's
 				return nil, &apiErr{Code: http.StatusUnprocessableEntity, Msg: err.Error(), Extra: out}
 			}

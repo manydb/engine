@@ -90,8 +90,11 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 	}
 	j := &job{kind: "export", title: "Export " + p.Title, file: f.Name(), fileName: ss.exportName("", b.Name+"-"+p.Title, export.Ext(o))}
 	id := ss.startJob(j, func(ctx context.Context) error {
-		res, err := board.ExportPanel(ctx, sess, b, p, req.Vals, ss.rowLimit()) // shortcut: capped at the row limit, not paged
+		res, err := board.ExportRows(ctx, sess, b, p, req.Vals)
 		if err == nil {
+			if res.Truncated {
+				j.wasCut(len(res.Rows))
+			}
 			err = export.Write(f, res, o)
 		}
 		if cerr := f.Close(); err == nil {

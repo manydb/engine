@@ -195,7 +195,7 @@ func (w *Workspace) mouseClick(x, y int, double bool) tea.Cmd {
 		}
 		w.sb.sel = i
 	case "detail":
-		if _, ok := w.tab().(detailer); ok {
+		if w.canDetail() {
 			w.focusDetail, w.focusSB, w.focusConsole = true, false, false
 		}
 	case "main":

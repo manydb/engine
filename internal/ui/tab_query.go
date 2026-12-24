@@ -1113,6 +1113,14 @@ func (t *queryTab) copyOut(text, what string) tea.Cmd {
 	return t.ws.a.copyCells(t.curResult().grid, text, what)
 }
 
+func (t *queryTab) copyColumn(rv *resultView) tea.Cmd {
+	more := ""
+	if rv.trunc {
+		more = "the query returns more"
+	}
+	return t.ws.a.copyColumn(rv.grid, more)
+}
+
 func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	t.ed.ac.open = false // the list belongs to the typing before the prefix key; "complete" opens it again
 	if ok, cmd := t.resultAction(name); ok {
@@ -1232,7 +1240,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "cleanup_variables":
 		n := len(t.ws.vars)
-		t.ws.vars = nil
+		t.ws.vars, t.ws.varRuns = nil, nil
 		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil

@@ -75,6 +75,7 @@ type tableTab struct {
 	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
+	sortChosen  bool // the user picked or removed the sort: only then is it remembered, a default sort is nobody's choice (as on the web)
 	pkDesc      bool
 	waitCols    bool // rows are waiting for the column metadata (the query needs the names)
 	resCols     []db.ResultColumn
@@ -114,13 +115,12 @@ func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
 	t.grid.Editable = !t.noEdits()
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
-	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
-		t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
-		t.markApplied()
-		for _, h := range ts.Hidden {
-			t.hidden[h] = true
-		}
-	} else if cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc" {
+	ts := ws.a.d.State.Table(t.stateKey())
+	t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
+	for _, h := range ts.Hidden {
+		t.hidden[h] = true
+	}
+	if len(ts.Sort) == 0 && !ts.SortNone && (cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc") {
 		t.wantPKSort, t.pkDesc = true, cfg.DefaultSort == "pk_desc"
 	}
 	switch cfg.FilterState { // "remember" keeps what the state file said
@@ -150,7 +150,18 @@ func (t *tableTab) saveState() {
 	for h := range t.hidden {
 		hidden = append(hidden, h)
 	}
-	t.ws.a.d.State.SetTable(t.stateKey(), store.TableState{Hidden: hidden, Filters: t.applied(), ShowBar: t.showFilters, Sort: t.sort, ColWidths: t.ws.a.d.State.Table(t.stateKey()).ColWidths})
+	ts := t.ws.a.d.State.Table(t.stateKey())
+	ts.Hidden, ts.Filters, ts.ShowBar = hidden, t.applied(), t.showFilters
+	if t.sortChosen {
+		ts.Sort, ts.SortNone = t.sort, len(t.sort) == 0
+	}
+	t.ws.a.d.State.SetTable(t.stateKey(), ts)
+}
+
+// saveSort is saveState after the program took a sort back: one that is saved is replaced too.
+func (t *tableTab) saveSort() {
+	t.sortChosen = t.sortChosen || len(t.ws.a.d.State.Table(t.stateKey()).Sort) > 0
+	t.saveState()
 }
 
 func (t *tableTab) ID() int     { return t.id }
@@ -237,7 +248,7 @@ func (t *tableTab) pruneSort() bool {
 		return false
 	}
 	t.sort = keep
-	t.saveState()
+	t.saveSort()
 	return true
 }
 
@@ -569,7 +580,7 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			said = t.ws.a.fail(fmt.Errorf("Not sorted by %s: %s", sortNames(t.sort), errText(m.back.why)))
 			t.sort, t.offset = m.back.sort, m.back.offset
 			t.toTop = t.toTop && t.shown == nil // the rows on screen stay where they are
-			t.saveState()
+			t.saveSort()
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
@@ -1100,7 +1111,7 @@ func (t *tableTab) sortBy(name string) tea.Cmd {
 	default:
 		t.sort = nil
 	}
-	t.offset, t.toTop = 0, true
+	t.offset, t.toTop, t.sortChosen = 0, true, true
 	t.saveState()
 	return t.load()
 }
@@ -1187,7 +1198,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "copy_cells_as":
 		t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copy(g.CopyCells(f, t.ref.Name), "cells") })
 	case "copy_column":
-		return true, t.copy(g.CopyColumn(), "column")
+		return true, t.copyColumn()
 	case "column_menu":
 		return true, t.columnMenu()
 	case "set_value":
@@ -1301,6 +1312,14 @@ func (t *tableTab) copy(text, what string) tea.Cmd {
 		g = t.editGrid()
 	}
 	return t.ws.a.copyCells(g, text, what)
+}
+
+func (t *tableTab) copyColumn() tea.Cmd {
+	more := ""
+	if t.offset > 0 || t.hasNextPage() {
+		more = "the table has more rows"
+	}
+	return t.ws.a.copyColumn(t.grid, more)
 }
 
 func (t *tableTab) setValueMenu() tea.Cmd {
@@ -1524,30 +1543,33 @@ func (t *tableTab) keylessWrites() bool {
 // DetailCol is the field the detail pane's cursor is on: the grid's current column.
 func (t *tableTab) DetailCol() int { return t.grid.col }
 
-// DetailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
-// the field in the popover (or quick-looks it when the table is read-only).
 func (t *tableTab) DetailKey(key string) tea.Cmd {
-	g := t.grid
+	return detailKey(t.ws, t.grid, key, t.quickLook, t.searchField)
+}
+
+// detailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
+// the field in the popover (or quick-looks it when the rows are read-only).
+func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) tea.Cmd {
 	if detailMove(g, key) {
 		return nil
 	}
 	switch key {
 	case "/":
-		return t.searchField()
+		return search()
 	case "enter":
 		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
-			return t.quickLook()
+			return look()
 		}
-		return editFieldInPopover(t.ws, g)
+		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
-			return t.ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
-			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
+			return ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }
@@ -1570,12 +1592,13 @@ func detailMove(g *Grid, key string) bool {
 }
 
 // DetailInfo is the line the row detail pane shows for the current column: "type · nullable · default · key".
-func (t *tableTab) DetailInfo() string {
-	g := t.grid
+func (t *tableTab) DetailInfo() string { return detailInfo(t.grid, t.cols) }
+
+func detailInfo(g *Grid, cols []db.Column) string {
 	if g.col >= len(g.Cols) {
 		return ""
 	}
-	for _, c := range t.cols {
+	for _, c := range cols {
 		if c.Name == g.Cols[g.col].Name {
 			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
@@ -1583,13 +1606,15 @@ func (t *tableTab) DetailInfo() string {
 	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
-func (t *tableTab) Detail() []string {
-	r := t.grid.cur()
+func (t *tableTab) Detail() []string { return rowDetail(t.grid) }
+
+func rowDetail(g *Grid) []string {
+	r := g.cur()
 	if r == nil {
 		return nil
 	}
 	var out []string
-	for i, c := range t.grid.Cols {
+	for i, c := range g.Cols {
 		mark := " "
 		if r.Dirty[i] {
 			mark = "*"
@@ -1882,7 +1907,7 @@ func (t *tableTab) enterDoes() string {
 	case g == nil || g.cur() == nil || g.cur().State == rowDeleted || !g.Editable:
 		return ""
 	case t.view == viewIndex:
-		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit"}[g.col]
+		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit", icAlgo: "edit", icCond: "edit"}[g.col]
 	}
 	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit", scNum: "column form", scExtra: "column form"}[g.col]
 }

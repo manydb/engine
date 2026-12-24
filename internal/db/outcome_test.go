@@ -169,6 +169,9 @@ func TestMayBePartialWithoutTheDriversWord(t *testing.T) {
 			t.Errorf("%+v: %v", c, got)
 		}
 	}
+	if !MayBePartial(plainSession{tx: true}, data, PartlyApplied(boom, []int{1})) { // Redis: EXEC goes on after a command that failed
+		t.Error("the driver says that a part is saved, and it is not told")
+	}
 }
 
 func TestTakeBack(t *testing.T) {
