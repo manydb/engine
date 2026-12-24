@@ -38,10 +38,13 @@ var engine = &sqlbase.Engine{
 	Columns:     columns,
 	Indexes:     indexes,
 	ForeignKeys: foreignKeys,
+	Checks:      checks,
+	Rest:        rest,
 	DDL:         ddl,
 	Estimate:    estimate,
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
+	WalkRows:    50_000,
 	ReadAs:      readAs,
 	ReadAsKeeps: true,
 	Plan:        plan,
@@ -77,10 +80,10 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-// readAs: in the tool's output a JSON null and no value are the same; as text they are not.
+// readAs: a FLOAT is read with the digits a filter compares with (see db.DuckDBRead). In the tool's output a JSON null and no value are the same; as text they are not.
 func readAs(c db.Column) string {
 	if c.Type != "JSON" {
-		return ""
+		return db.DuckDBRead(c.Type, dialect.Quote(c.Name))
 	}
 	return "CAST(" + dialect.Quote(c.Name) + " AS VARCHAR)"
 }
@@ -161,7 +164,8 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 		return nil, err
 	}
 	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly, file: lockOf(path)}
-	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging')", nil, 0)
+	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging'), "+
+		"(SELECT count(*) FROM duckdb_functions() WHERE function_name = 'duckdb_triggers')", nil, 0)
 	if err != nil {
 		err = fmt.Errorf("open %s: %w", path, err)
 		if strings.Contains(err.Error(), "not a valid DuckDB database file") {
@@ -173,10 +177,10 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 		}
 		return nil, err
 	}
-	if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 5 {
 		return nil, fmt.Errorf("open %s: %s did not answer like the duckdb tool", path, bin)
 	}
-	b.quiet = sqlbase.Int(res.Rows[0][3]) > 0
+	b.quiet, b.triggers = sqlbase.Int(res.Rows[0][3]) > 0, sqlbase.Int(res.Rows[0][4]) > 0
 	if len(c.Bootstrap) > 0 { // each call is its own process: only statements that change the file have an effect
 		if _, err := b.Run(ctx, sqlbase.Stmts(c.Bootstrap...), false); err != nil {
 			return nil, fmt.Errorf("bootstrap: %w", err)
@@ -227,18 +231,52 @@ func names(v any) []string {
 
 type constraint struct {
 	kind, name, refTable string
+	text                 string
 	cols, refCols        []string
 }
 
 func constraints(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]constraint, error) {
-	res, err := s.Q(ctx, `SELECT constraint_type, constraint_name, constraint_column_names, referenced_table, referenced_column_names
+	res, err := s.Q(ctx, `SELECT constraint_type, constraint_name, constraint_column_names, referenced_table, referenced_column_names, constraint_text
 		FROM duckdb_constraints() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY constraint_index`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("constraints of %s: %w", ref.Name, err)
 	}
 	out := make([]constraint, len(res.Rows))
 	for i, r := range res.Rows {
-		out[i] = constraint{kind: sqlbase.Str(r[0]), name: sqlbase.Str(r[1]), cols: names(r[2]), refTable: sqlbase.Str(r[3]), refCols: names(r[4])}
+		out[i] = constraint{kind: sqlbase.Str(r[0]), name: sqlbase.Str(r[1]), cols: names(r[2]), refTable: sqlbase.Str(r[3]), refCols: names(r[4]), text: sqlbase.Str(r[5])}
+	}
+	return out, nil
+}
+
+// checks and rest are what a schema diff reads besides, see db.CheckReader and db.SchemaRester.
+func checks(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Check, error) {
+	cons, err := constraints(ctx, s, ref)
+	var out []db.Check
+	for _, k := range cons {
+		if k.kind == "CHECK" {
+			out = append(out, db.Check{Name: k.name, Def: k.text})
+		}
+	}
+	return out, err
+}
+
+func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRest, error) {
+	res, err := s.Q(ctx, `SELECT 'views' AS k, '' AS t, view_name AS n, sql AS d FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
+		UNION ALL SELECT 'sequences', '', sequence_name, sql FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1
+		UNION ALL SELECT 'macros', '', function_name, string_agg(parameters::VARCHAR || ' ' || macro_definition, '; ' ORDER BY function_oid) FROM duckdb_functions() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal GROUP BY function_name
+		UNION ALL SELECT 'types', '', type_name, logical_type || ' ' || coalesce(labels::VARCHAR, '') FROM duckdb_types() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
+		UNION ALL SELECT 'table settings', table_name, '', 'COMMENT ' || comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND comment IS NOT NULL
+		UNION ALL SELECT 'table settings', table_name, column_name, 'COMMENT ' || comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal AND comment IS NOT NULL
+		UNION ALL SELECT 'column settings', table_name, '', array_to_string(regexp_extract_all(sql, '"?\w+"? \w+(?:\([^)]*\))? (?:GENERATED ALWAYS AS|COLLATE \w+|USING COMPRESSION \w+)'), ', ') FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1
+		ORDER BY 1, 2, 3`, schema)
+	if err != nil {
+		return nil, fmt.Errorf("objects of schema %s: %w", schema, err)
+	}
+	out := &db.SchemaRest{NotCompared: []string{"comments on views and indexes"}}
+	for _, r := range res.Rows {
+		o := db.SchemaObject{Kind: sqlbase.Str(r[0]), Table: sqlbase.Str(r[1]), Name: sqlbase.Str(r[2]), Def: sqlbase.Str(r[3])}
+		o.Setting = strings.HasSuffix(o.Kind, " settings")
+		out.Objects = append(out.Objects, o)
 	}
 	return out, nil
 }
@@ -306,7 +344,7 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		case "PRIMARY KEY":
 			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Primary: true, Algorithm: "art"})
 		case "UNIQUE":
-			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art"})
+			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art", Constraint: "UNIQUE", AutoName: true})
 		}
 	}
 	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[] FROM duckdb_indexes()
@@ -349,7 +387,7 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	var parts []string
 	for _, r := range res.Rows {
 		if t := strings.TrimSpace(sqlbase.Str(r[0])); t != "" {
-			parts = append(parts, t)
+			parts = append(parts, db.QualifyCreate("duckdb", t, ref.Schema)) // it leaves out main, whichever schema is the open one
 		}
 	}
 	if len(parts) == 0 {

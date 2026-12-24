@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"strings"
 
 	"manydb/internal/db"
 )
@@ -25,6 +26,11 @@ func Confirm(changes []db.Change, n int, undo bool) string {
 
 // ConfirmDrops is Confirm for a schema diff of n statements that drops tables.
 func ConfirmDrops(tables, n int) string { return ask(tables, "drops", "table", n, false) }
+
+// TablesDropped counts the tables among the drops of a schema diff, which can hold types too.
+func TablesDropped(drops []db.Statement) int {
+	return len(filter(drops, func(s db.Statement) bool { return strings.HasPrefix(s.Text, "DROP TABLE ") }))
+}
 
 func ask(lost int, verb, noun string, n int, undo bool) string {
 	switch {

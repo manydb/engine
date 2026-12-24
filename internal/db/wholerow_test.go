@@ -2,6 +2,7 @@ package db
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -29,5 +30,17 @@ func TestEqualFilter(t *testing.T) {
 		if got := EqualFilter(c.dialect, KeyVal{Col: "k", Val: c.v}); got != c.want {
 			t.Errorf("%s: %+v", c.dialect, got)
 		}
+	}
+}
+
+// #902: SELECT * leaves an INVISIBLE column out, so a whole row is read by name.
+func TestWholeColumns(t *testing.T) {
+	cols := []Column{{Name: "id"}, {Name: "secret"}}
+	if got := WholeColumns(cols); got != nil {
+		t.Errorf("%v", got)
+	}
+	cols[1].Invisible = true
+	if got := WholeColumns(cols); !slices.Equal(got, []string{"id", "secret"}) {
+		t.Errorf("%v", got)
 	}
 }

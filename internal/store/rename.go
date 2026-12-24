@@ -63,6 +63,21 @@ func namesChanged(before, after []config.Connection) (from, to string, added []s
 	return "", "", added
 }
 
+// Adopt gives a connection that is opened for the first time as to what is stored under from, its name in an older version.
+func (k Kept) Adopt(from, to string) error {
+	if k.State == nil {
+		return nil
+	}
+	used := k.State.LastConnected()
+	if _, ok := used[to]; ok || from == to {
+		return nil
+	}
+	if _, ok := used[from]; !ok {
+		return nil
+	}
+	return k.rename(from, to)
+}
+
 // Aside is a name no connection has, for what belongs to a deleted connection called name.
 func Aside(name string) string { return name + time.Now().Format("~20060102-150405.000") }
 

@@ -64,9 +64,10 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		}
 		connect, byName := w.a.d.Connect, w.a.connByName
 		var text string
-		var nstmts, ndrops int
+		var nstmts int
 		var mig *tools.Migration
 		var left tools.NotPlanned
+		var same string
 		return w.job("schema diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -97,39 +98,37 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				}
 				return err
 			}
-			a, err := tools.ReadTables(ctx, sess, from, prog("FROM"))
+			a, err := tools.ReadSchema(ctx, sess, from, prog("FROM"))
 			if err != nil {
 				return slow(err)
 			}
-			b, err := tools.ReadTables(ctx, other, to, prog("TO"))
+			b, err := tools.ReadSchema(ctx, other, to, prog("TO"))
 			if err != nil {
 				return slow(err)
 			}
-			tools.Rebase(b, from) // the statements run against FROM, so a table is the same table in both
+			same = tools.SameText(a, b)
 			if v["as"] == asMigration {
-				mig, err = tools.PlanMigration(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
+				mig, err = tools.Migrate(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
 				return err
 			}
-			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, sess.Caps().Dialect)
+			keep, drops, err := tools.Compare(a, b, sess.PlanTable, sess.Caps().Dialect)
 			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
-			text, nstmts, ndrops = schemaDiffText(keep, drops, withDrops, left), len(keep), len(drops)
-			if withDrops {
-				nstmts += ndrops
-			}
+			text, nstmts = tools.EditorText(keep, drops, withDrops, left), len(keep)+len(drops)
 			return nil
 		}, func() (string, tea.Cmd) {
 			if mig != nil && !mig.Empty() {
 				return "schema diff: check both scripts, then save them", w.previewMigration(mig)
 			}
 			if mig != nil && len(mig.Kept) > 0 {
-				return fmt.Sprintf("nothing to migrate: %s only in FROM stay", plural(len(mig.Kept), "table")), nil
+				return "nothing to migrate: only " + strings.Join(mig.Kept, ", ") + " would go, and dropping tables is off", nil
 			}
-			if nstmts == 0 && ndrops == 0 {
+			if nstmts == 0 {
+				w.a.push(&textViewDlg{title: "Schema diff", lines: []string{same}})
 				return "the schemas are the same", nil
 			}
-			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement"))
+			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts, "statement"))
 			if len(left) > 0 {
 				said += "; not all could be planned, see its first lines"
 			}
@@ -198,37 +197,6 @@ func (w *Workspace) askMigration(m *tools.Migration, dir, style string) {
 	f.submit = "Enter: save"
 	f.onCancel = func() tea.Cmd { return w.previewMigration(m) }
 	w.a.push(f)
-}
-
-// schemaDiffText is the editor text of a schema diff: a header with the counts, the changes, then the
-// DROP TABLE statements (live when withDrops, otherwise commented out so running the tab cannot lose a table).
-// left is what could not be planned.
-func schemaDiffText(keep, drops []db.Statement, withDrops bool, left []string) string {
-	var sb strings.Builder
-	write := func(prefix string, sts []db.Statement) {
-		for _, s := range sts {
-			sb.WriteString(prefix + strings.TrimRight(s.Shown(), "; \n") + ";\n\n")
-		}
-	}
-	fmt.Fprintf(&sb, "-- schema diff: %s", plural(len(keep), "statement"))
-	if len(drops) > 0 {
-		if withDrops {
-			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), "DROP TABLE"))
-		} else {
-			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), "DROP TABLE"))
-		}
-	}
-	sb.WriteString("\n")
-	for _, l := range left {
-		sb.WriteString("-- NOT PLANNED, still to do by hand: " + strings.Join(strings.Fields(l), " ") + "\n")
-	}
-	write("", keep)
-	if withDrops {
-		write("", drops)
-	} else {
-		write("-- ", drops)
-	}
-	return sb.String()
 }
 
 // tableChoices lists the sidebar's tables as "schema.name" labels.
@@ -509,7 +477,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 			var stmts []db.Statement
 			var changes []db.Change
 			if err == nil {
-				if changes, err = tools.FakeFor(ref, sess.Caps().Dialect, cols, n, seed); err == nil {
+				if changes, err = tools.FakeFor(ctx, sess, ref, cols, n, seed); err == nil {
 					stmts, err = sess.Plan(changes)
 				}
 			}
