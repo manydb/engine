@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -314,7 +316,8 @@ type harness struct {
 	t         testing.TB
 	a         *App
 	fake      *fakeSession
-	wait      time.Duration // how long pump waits for a command before treating it as a timer
+	wait      time.Duration // how long pump waits for a timer
+	stuck     int           // how many commands of the next pumps never end, because the test holds them back
 }
 
 func init() { cancelSettles = 0 } // the fake server ends a query at once
@@ -348,41 +351,63 @@ func newHarness(t testing.TB, mutate func(*config.Connection, *config.Config)) *
 }
 
 // pump runs cmd like Bubble Tea does (batched commands concurrently) and feeds every resulting
-// message back into the app on this goroutine. It returns once nothing has arrived for h.wait:
-// commands still running then are timers or deliberately blocked queries, and are abandoned.
+// message back into the app on this goroutine. It returns once every command has ended, however long the machine takes:
+// only timers, which may still end within h.wait, and the h.stuck commands that the test holds back are abandoned.
 func (h *harness) pump(cmd tea.Cmd) {
 	h.t.Helper()
-	msgs := make(chan tea.Msg, 256)
-	pending := 0
+	type done struct {
+		msg   tea.Msg
+		timer bool
+	}
+	ended := make(chan done, 256)
+	work, timers := 0, 0
 	launch := func(c tea.Cmd) {
-		if c != nil {
-			pending++
-			go func() { msgs <- c() }()
+		if c == nil {
+			return
 		}
+		timer := isTimer(c)
+		if timer {
+			timers++
+		} else {
+			work++
+		}
+		go func() { ended <- done{c(), timer} }()
 	}
 	launch(cmd)
-	files := time.Now().Add(5 * time.Second) // a file is on its way: the machine is only busy
-	for pending > 0 {
+	for work+timers > 0 {
+		patience := h.wait
+		if work > h.stuck {
+			patience = time.Minute // only a command that hangs takes this long
+		}
 		select {
-		case msg := <-msgs:
-			pending--
-			switch m := msg.(type) {
+		case d := <-ended:
+			if d.timer {
+				timers--
+			} else {
+				work--
+			}
+			switch m := d.msg.(type) {
 			case nil:
 			case tea.BatchMsg:
 				for _, c := range m {
 					launch(c)
 				}
 			default:
-				_, next := h.a.Update(msg)
+				_, next := h.a.Update(m)
 				launch(next)
 			}
-		case <-time.After(h.wait):
-			if h.a.offWork.Load() > 0 && time.Now().Before(files) {
-				continue
+		case <-time.After(patience):
+			if work > h.stuck {
+				h.t.Fatalf("%d commands have not ended after %s, %d of them were expected to (harness.stuck)\n%s", work, patience, work-h.stuck, h.screen())
 			}
-			return // what is left are timers or deliberately blocked queries
+			return
 		}
 	}
+}
+
+// isTimer reports whether c comes from tea.Tick: the function it returns is named after it, also where Tick is inlined.
+func isTimer(c tea.Cmd) bool {
+	return strings.Contains(runtime.FuncForPC(reflect.ValueOf(c).Pointer()).Name(), ".Tick.")
 }
 
 func keyMsg(s string) tea.KeyPressMsg {

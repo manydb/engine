@@ -196,6 +196,42 @@ func Run(ctx context.Context, sess db.Session, b Board, vals map[string]string, 
 	return out
 }
 
+// query is the statement the panel runs, by itself or for the UI that acts on it; "" = none.
+func (p Panel) query() string {
+	switch p.Kind {
+	case "button", "import", "input":
+		return ""
+	case "dropdown":
+		if len(p.Options) > 0 {
+			return ""
+		}
+	}
+	return strings.TrimSpace(p.Query)
+}
+
+// NewQueries are the panels with a query that old does not have: what a save has to check. The others stay as they are,
+// so a board file with a panel that is refused can still be renamed or added to.
+func NewQueries(panels, old []Panel) []Panel {
+	var out []Panel
+	for _, p := range panels {
+		if q := p.query(); q != "" && !slices.ContainsFunc(old, func(o Panel) bool { return o.query() == q }) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// CheckReads refuses the panels whose query a run would refuse, so that they are not saved. lexer is the one of the
+// session the board runs on.
+func CheckReads(lexer string, panels ...Panel) error {
+	for _, p := range panels {
+		if q := p.query(); q != "" && !db.IsReadOnly(lexer, q) {
+			return fmt.Errorf("panel %q is not read-only; boards only run read-only queries", p.Title)
+		}
+	}
+	return nil
+}
+
 // SkipKind is whether panels of kind k have no result of their own: Run leaves them to the UIs.
 func SkipKind(k string) bool {
 	switch k {

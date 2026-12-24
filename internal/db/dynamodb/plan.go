@@ -253,6 +253,19 @@ func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {
 	return nil
 }
 
+// noKeyValue: a key attribute of a table or an index cannot hold an empty text, empty binary data or NULL.
+func noKeyValue(av types.AttributeValue) bool {
+	switch v := av.(type) {
+	case *types.AttributeValueMemberS:
+		return v.Value == ""
+	case *types.AttributeValueMemberB:
+		return len(v.Value) == 0
+	case *types.AttributeValueMemberNULL:
+		return true
+	}
+	return false
+}
+
 func planOne(m *tableMeta, c db.Change) (db.Statement, error) {
 	b := &pb{}
 	tbl := quote(c.Name)
@@ -268,11 +281,14 @@ func planOne(m *tableMeta, c db.Change) (db.Statement, error) {
 			if err != nil {
 				return db.Statement{}, err
 			}
+			if ix := m.indexOf[kv.Col]; len(ix) > 0 && noKeyValue(av) {
+				return db.Statement{}, fmt.Errorf("attribute %s is a key of index %s, which takes no empty value and no NULL: leave the attribute out", kv.Col, strings.Join(ix, ", "))
+			}
 			cols = append(cols, kv.Col)
 			vals[kv.Col] = av
 		}
 		for _, k := range m.keys() {
-			if v, ok := vals[k]; !ok || typeName(v) == "NULL" {
+			if v, ok := vals[k]; !ok || noKeyValue(v) {
 				return db.Statement{}, fmt.Errorf("insert into %s needs a value for key attribute %q", c.Name, k)
 			}
 		}

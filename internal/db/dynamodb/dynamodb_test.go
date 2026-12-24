@@ -193,8 +193,8 @@ func TestBuildRead(t *testing.T) {
 		{"raw", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.RawColumn, "", "age < 3")}}, false, "", "#n0 = :v0 AND (#n1 < :v1)"},
 		{"disabled", db.FilterSet{Filters: []db.Filter{{Column: "pk", Op: "=", Value: "a"}}}, false, "", ""},
 		{"prefix on sort key is not N", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt("name", "Has prefix", "x")}}, true, "#n0 = :v0", "begins_with(#n1, :v1)"},
-		{"any with query skips keys", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", "(contains(#n1, :v1) OR contains(#n2, :v2) OR contains(#n3, :v3))"},
-		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", "(NOT contains(#n0, :v0) AND NOT contains(#n1, :v1) AND NOT contains(#n2, :v2) AND NOT contains(#n3, :v3))"},
+		{"any with query", db.FilterSet{Filters: []db.Filter{filt("pk", "=", "a"), filt(db.AnyColumn, "Contains", "x")}}, true, "#n0 = :v0", ""},
+		{"any negated", db.FilterSet{Filters: []db.Filter{filt(db.AnyColumn, "Not contains", "x")}}, false, "", ""},
 	} {
 		p, err := buildRead(m, c.fs, nil, nil)
 		if err != nil {
@@ -768,6 +768,22 @@ func TestStoredTypesPerAttribute(t *testing.T) {
 	m.attrs["a"], m.attrs["b"] = "S", "N"
 	if err := guessRefused(m, c, errors.New("denied")); err != nil {
 		t.Errorf("attributes of one type need no read: %v", err)
+	}
+}
+
+// The server refuses the whole transaction and does not say which of its items had the empty value.
+func TestNewItemWithoutAKeyValue(t *testing.T) {
+	m := &tableMeta{name: "t", hash: "pk", attrs: map[string]string{"pk": "S", "g": "S", "o": "S"}, names: []string{"pk", "g", "o"}, indexOf: map[string][]string{"g": {"by_g"}}}
+	for _, e := range []struct {
+		col  string
+		val  any
+		want string
+	}{{"g", "", "attribute g is a key of index by_g"}, {"g", db.Null, "attribute g is a key of index by_g"}, {"g", db.JSONValue(`""`), "attribute g is a key of index by_g"}, {"g", "x", ""}, {"g", db.Default, ""}, {"o", "", ""}, {"pk", "", `needs a value for key attribute "pk"`}} {
+		set := []db.KeyVal{{Col: "pk", Val: "k"}, {Col: e.col, Val: e.val}}
+		_, err := planOne(m, db.Change{Kind: db.Insert, ObjRef: db.ObjRef{Name: "t"}, Set: set})
+		if e.want == "" && err != nil || e.want != "" && (err == nil || !strings.Contains(err.Error(), e.want)) {
+			t.Errorf("%s = %v: %v, want %q", e.col, e.val, err, e.want)
+		}
 	}
 }
 
