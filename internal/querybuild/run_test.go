@@ -189,6 +189,33 @@ func sameAsFilterBar(t *testing.T, s db.Session) {
 		}
 	}
 	info := func(ref db.ObjRef) Info { cols, _ := s.Columns(ctx, ref); return Info{Columns: cols} }
+	if dialect == "postgres" { // no order for these types: both sort them by their text
+		const sorts = "qb_types_s"
+		s.Exec(ctx, "DROP TABLE IF EXISTS "+sorts, 0)
+		t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+sorts, 0) })
+		for _, stmt := range []string{"CREATE TABLE " + sorts + " (id int PRIMARY KEY, j json, p point, x xml, a json[])", "INSERT INTO " + sorts + ` VALUES (1, '"b"', '(3,4)', '<b/>', '{2}'), (2, '"a"', '(5,6)', '<c/>', '{1}'), (3, '"c"', '(1,2)', '<a/>', '{3}')`} {
+			if _, err := s.Exec(ctx, stmt, 0); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		for _, col := range []string{"j", "p", "x", "a"} {
+			q := Add(Query{}, db.ObjRef{Schema: s.CurrentSchema(), Name: sorts}, info)
+			q.Columns, q.Sort = []Column{{Table: sorts, Name: "id"}}, []Sort{{Table: sorts, Name: col, Desc: true}}
+			text, _, err := SQL(s.Caps().Lexer(), q, TypesOf(q, info))
+			if err != nil {
+				t.Fatal(err)
+			}
+			built, err := s.Exec(ctx, text, 100)
+			if err != nil {
+				t.Errorf("%s: %v", text, err)
+				continue
+			}
+			table, err := s.Rows(ctx, db.RowQuery{ObjRef: q.Tables[0].Ref(), Columns: []string{"id"}, Sort: []db.Sort{{Column: col, Desc: true}}, Limit: 100})
+			if err != nil || fmt.Sprint(built.Rows) != fmt.Sprint(table.Rows) || len(built.Rows) != 3 {
+				t.Errorf("%s: %v, the table view %v %v", text, built.Rows, table, err)
+			}
+		}
+	}
 	type filter struct{ table, col, op, val, want string }
 	var more []filter
 	if dialect == "mysql" { // text that is no number counts as 0 there
