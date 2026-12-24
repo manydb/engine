@@ -303,6 +303,7 @@ var Console = []Item{
 // Jobs is the background-jobs centre's row menu (M15 item 16).
 var Jobs = []Item{
 	{Label: "Stop", Action: "cancel"},
+	{Label: "Show message", Action: "message"},
 	{Label: "Open folder", Action: "reveal", UI: "tui", Why: "the browser downloads the file instead"},
 	{Label: "Download", Action: "download", UI: "web", Why: "the terminal reveals the file instead"},
 	{Label: "Dismiss", Action: "close"},

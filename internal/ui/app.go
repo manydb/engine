@@ -730,10 +730,12 @@ func (a *App) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.machine.Pending() { // a scroll is not the key after the prefix: drop the prefix instead of running up/down's action
 			a.machine = keymap.Machine{Map: a.d.Keys}
 		}
+		back, ok := a.wheelTo(m.X, m.Y, code == tea.KeyLeft || code == tea.KeyRight)
 		var cmds []tea.Cmd
-		for i := 0; i < n; i++ {
+		for i := 0; i < n && ok; i++ {
 			cmds = append(cmds, a.key(tea.KeyPressMsg{Code: code}))
 		}
+		back()
 		return a, tea.Batch(cmds...)
 	case tea.ClipboardMsg:
 		a.clipAnswered = a.clipAsked
@@ -988,7 +990,11 @@ func (a *App) pickWorkspace() tea.Cmd {
 		items = append(items, pickItem{Label: a.stackLabel(w), Detail: detail, Value: i})
 	}
 	items = append(items, pickItem{Label: "‹ connection list ›", Value: -1}, pickItem{Label: "‹ close other connections ›", Value: -2})
-	a.push(&pickerDlg{title: "Workspaces", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	cur := -1
+	if a.inWS {
+		cur = a.active
+	}
+	a.push(&pickerDlg{title: "Workspaces", items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		if it.Value.(int) == -2 {
 			return a.closeOthers()
 		}

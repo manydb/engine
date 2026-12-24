@@ -976,7 +976,7 @@ func (s *sidebar) pickSchema() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: sc, Detail: d, Value: sc})
 	}
-	s.w.a.push(&pickerDlg{title: "Schema", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	s.w.a.push(&pickerDlg{title: "Schema", filter: true, items: items, sel: itemAt(items, s.schema), onPick: func(it pickItem, _ bool) tea.Cmd {
 		return s.w.useSchema(it.Value.(string))
 	}})
 	return nil
@@ -1036,7 +1036,7 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 		}
 		items = append(items, pickItem{Label: d, Detail: mark, Value: d})
 	}
-	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, hint: hint,
+	s.w.a.push(&pickerDlg{title: "Open " + noun, filter: true, items: items, sel: itemAt(items, cur), hint: hint,
 		onPick: func(it pickItem, ctrl bool) tea.Cmd {
 			name := it.Value.(string)
 			switch {
