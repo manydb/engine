@@ -39,7 +39,11 @@ func cutMiddle(s string, w int) string {
 		return ansi.Truncate(s, max(0, w), "…")
 	}
 	end := (w - 1) * 3 / 5
-	return ansi.Truncate(s, w-1-end, "") + "…" + ansi.TruncateLeft(s, n-end, "")
+	right := ansi.TruncateLeft(s, n-end, "")
+	if width(right) > end { // it kept the whole of a wide character that the cut falls into
+		right = ansi.TruncateLeft(s, n-end+1, "")
+	}
+	return ansi.Truncate(s, w-1-end, "") + "…" + right
 }
 
 // cutLabel is for lists: a name is cut in its middle, a text (it has spaces) at its end.
