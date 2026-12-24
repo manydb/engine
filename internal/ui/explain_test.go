@@ -135,3 +135,43 @@ func TestExplainAsksForParameters(t *testing.T) {
 		}
 	}
 }
+
+// Explain starts from the format and the values a statement was last run with, whatever the settings say.
+func TestExplainAsTheLastRun(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Editor.QueryParams = on })
+		h.connect()
+		h.fake.plan = func(explain string) string {
+			if strings.Contains(explain, "?") {
+				return ""
+			}
+			return bigTable(explain)
+		}
+		h.prefix("e")
+		q := h.queryTab()
+		q.ed.SetText("select * from a WHERE b = ?;\nselect * from customers WHERE name = ?;")
+		q.ed.SelectAll()
+		h.run("variables")
+		h.typeText("first")
+		h.press("tab")
+		h.typeText("second")
+		h.press("enter")
+		before := len(h.fake.execs)
+		q.ed.anchor = nil
+		q.ed.cur = pos{1, 3}
+		h.run("explain")
+		f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
+		if v := f.values(); v[formatKey] != "question" || len(v) != 2 || v["1"] != "second" {
+			t.Fatalf("query_params %v: fields %q", on, v)
+		}
+		h.press("enter")
+		if last := h.fake.execs[len(h.fake.execs)-1]; len(h.fake.execs) == before || !strings.Contains(strings.Join(h.fake.execs[before:], "|"), "WHERE name = 'second'") {
+			t.Fatalf("query_params %v: sent %q", on, last)
+		}
+		h.press("esc")
+		h.run("cleanup_variables")
+		if h.a.ws().varRuns != nil {
+			t.Fatal("the values of the runs must be forgotten too")
+		}
+	}
+}

@@ -92,6 +92,7 @@ type Workspace struct {
 	zen          bool // toggle_panels: sidebar, console, row detail and status line hidden
 	zenSaved     [3]bool
 	vars         map[string]string // query parameter values, remembered for the session
+	varRuns      map[string]varRun // by db.StmtKey: how the parameters of a statement were last filled
 	// meta caches column metadata per object, so reopening a table or its structure skips that
 	// round trip. Only touched on the UI loop; cleared by reload, reconnect and schema changes.
 	meta map[db.ObjRef][]db.Column
