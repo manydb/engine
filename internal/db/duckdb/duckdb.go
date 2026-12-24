@@ -80,10 +80,10 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-// readAs: in the tool's output a JSON null and no value are the same; as text they are not.
+// readAs: a FLOAT is read with the digits a filter compares with (see db.DuckDBRead). In the tool's output a JSON null and no value are the same; as text they are not.
 func readAs(c db.Column) string {
 	if c.Type != "JSON" {
-		return ""
+		return db.DuckDBRead(c.Type, dialect.Quote(c.Name))
 	}
 	return "CAST(" + dialect.Quote(c.Name) + " AS VARCHAR)"
 }
