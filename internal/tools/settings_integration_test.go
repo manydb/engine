@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -172,6 +173,66 @@ func TestSequencesAndDomainsPostgres(t *testing.T) {
 	}
 	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t").Rows); got != "[[4]]" {
 		t.Error(got)
+	}
+}
+
+// #1112: only a sequence that belongs to the column makes it serial. One that several tables draw from, or another table's, stays the
+// one they call, and is made before them.
+func TestSharedSequences(t *testing.T) {
+	const script = `CREATE SEQUENCE free START %[1]s 5 INCREMENT %[2]s 3; CREATE SEQUENCE own; CREATE SEQUENCE "it's Q"; CREATE SEQUENCE ser_id_seq; CREATE SEQUENCE more;
+		CREATE TABLE draws (id %[3]s PRIMARY KEY DEFAULT nextval('free'), v int); CREATE TABLE also (id %[3]s PRIMARY KEY DEFAULT nextval('free'), v int, w %[3]s DEFAULT nextval('free') * 2, x %[3]s DEFAULT nextval('"it''s Q"'));
+		CREATE TABLE ser (id %[3]s PRIMARY KEY DEFAULT nextval('ser_id_seq'), v int); ALTER SEQUENCE ser_id_seq OWNED BY ser.id; CREATE TABLE ide (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v int);
+		CREATE TABLE given (v int PRIMARY KEY, id %[3]s NOT NULL DEFAULT nextval('own'), n %[3]s DEFAULT nextval('free')); ALTER SEQUENCE own OWNED BY given.id;
+		CREATE TABLE others (v int PRIMARY KEY, id %[3]s DEFAULT nextval('ser_id_seq'), a %[3]s DEFAULT nextval('own')); CREATE TABLE grows (v int PRIMARY KEY, id %[3]s DEFAULT nextval('free'), s %[3]s, m %[3]s NOT NULL DEFAULT nextval('more')); ALTER SEQUENCE more OWNED BY grows.m`
+	for _, e := range [][]any{{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", "WITH", "BY", "bigint"},
+		{"cockroach", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable", "", "", "int8"}} {
+		t.Run(e[0].(string), func(t *testing.T) {
+			s, a, b := ownPair(t, e[1].(string), e[2].(string), "CREATE TABLE grows (v int PRIMARY KEY, s int8); INSERT INTO grows VALUES (1, 10), (2, 20)", fmt.Sprintf(script, e[3:]...))
+			extra := map[string]string{}
+			for _, d := range schemaOf(t, s, b).Tables {
+				for _, c := range d.Columns {
+					if c.Extra != "" {
+						extra[d.Name+"."+c.Name] = c.Extra
+					}
+				}
+			}
+			if got, want := fmt.Sprint(extra), "map[given.id:serial grows.m:serial ide.id:GENERATED ALWAYS AS IDENTITY ser.id:serial]"; got != want {
+				t.Errorf("columns with numbers of their own: %s, want %s", got, want)
+			}
+			m := thereAndBack(t, s, s, a, b)
+			if err := s.Apply(context.Background(), statements(m.Up)); err != nil {
+				t.Fatal(err)
+			}
+			runScript(t, s, "INSERT INTO draws (v) VALUES (1), (2); INSERT INTO also (v) VALUES (1); INSERT INTO draws (v) VALUES (3); INSERT INTO ser (v) VALUES (1); INSERT INTO others (v) VALUES (1)")
+			i := slices.IndexFunc(schemaOf(t, s, a).Tables, func(d db.TableDef) bool { return d.Name == "draws" })
+			was := schemaOf(t, s, a).Tables[i]
+			now := withOrig(was)
+			now.Columns[1].Type = "text"
+			sts, err := s.PlanTable(&was, &now) // CockroachDB makes the table again, which must not take the sequence over
+			if err == nil {
+				err = s.Apply(context.Background(), sts)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			runScript(t, s, "INSERT INTO draws (v) VALUES ('4')")
+			for name, want := range map[string]string{"draws": "." + `"free", which a default calls`, "others": `"given_id_seq", `, "ser": ""} {
+				ddl, err := s.DDL(context.Background(), db.ObjRef{Schema: a, Name: name, Kind: db.KindTable})
+				if first, _, _ := strings.Cut(ddl, "\n"); err != nil || strings.HasPrefix(first, "-- Not in this script: the sequence ") != (want != "") || !strings.Contains(first, want) {
+					t.Errorf("create script of %s: %v\n%s", name, err, ddl)
+				}
+			}
+			for q, want := range map[string]string{
+				"SELECT count(DISTINCT id), count(*) FROM (SELECT id FROM draws UNION ALL SELECT id FROM also UNION ALL SELECT id FROM grows) x": "[[7 7]]",
+				"SELECT (SELECT id FROM ser), (SELECT id FROM others)":                                                                           "[[1 2]]",
+				"SELECT v, s, m FROM grows ORDER BY m":                                                                                           "[[1 10 1] [2 20 2]]",
+				"SELECT count(*) FROM pg_depend WHERE objid = 'free'::regclass AND classid = 'pg_class'::regclass AND deptype = 'a'":             "[[0]]",
+			} {
+				if got := fmt.Sprint(exec(t, s, q).Rows); got != want {
+					t.Errorf("%s: %s, want %s", q, got, want)
+				}
+			}
+		})
 	}
 }
 

@@ -247,3 +247,26 @@ func TestCrdbViewQuery(t *testing.T) {
 		}
 	}
 }
+
+// #1112: the server's serial draws from no sequence, and it adds no column that does.
+func TestCrdbSequenceColumns(t *testing.T) {
+	if got, want := crdbNextval(`nextval(e'public."it\'s \\ Q"'::regclass) * 2`), `nextval('public."it''s \ Q"'::regclass) * 2`; got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
+	col := func(name, orig, extra, seq string) db.Column {
+		return db.Column{Name: name, OrigName: orig, Type: "INT8", Default: "nextval('public." + seq + "'::regclass)", HasDef: true, Extra: extra}
+	}
+	old := &db.TableDef{Schema: "public", Name: "t", Columns: []db.Column{col("id", "id", "serial", "t_id_seq")}}
+	for name, c := range map[string]struct {
+		c       db.Column
+		rebuild bool
+	}{"shared": {col("n", "", "", "free"), true}, "serial": {col("n", "", "serial", "t_n_seq"), true}, "copy of a serial": {col("n", "", "serial", "t_id_seq"), false}, "plain": {db.Column{Name: "n", Type: "INT8"}, false}} {
+		if got := crdbNeedsRebuild(old, &db.TableDef{Schema: "public", Name: "t", Columns: []db.Column{old.Columns[0], c.c}}); got != c.rebuild {
+			t.Errorf("%s: rebuild %v", name, got)
+		}
+	}
+	plan, err := (&session{crdb: true}).PlanTable(nil, &db.TableDef{Schema: "public", Name: "n", Columns: []db.Column{col("a", "", "serial", "n_a_seq"), col("b", "", "", "free")}})
+	if err != nil || len(plan) != 3 || plan[0].Text != `CREATE SEQUENCE "public"."n_a_seq"` || !strings.Contains(plan[1].Text, `"b" INT8 DEFAULT nextval('public.free'::regclass)`) || plan[2].Text != `ALTER SEQUENCE "public"."n_a_seq" OWNED BY "public"."n"."a"` {
+		t.Errorf("%v %v", plan, err)
+	}
+}

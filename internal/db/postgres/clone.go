@@ -201,6 +201,12 @@ func (s *session) ownedSeqs(ctx context.Context, rel string) ([]ownedSeq, error)
 	return out, nil
 }
 
+// seqRef is the quoted name of the sequence that a nextval has as text, or that pg_get_serial_sequence gives.
+func seqRef(text string) string {
+	schema, name := db.ParseObject("postgres", strings.ReplaceAll(text, "''", "'"))
+	return qname(schema, name)
+}
+
 // cloneSeqOptions is what follows the name in the CREATE SEQUENCE of a sequence.
 func (s *session) cloneSeqOptions(ctx context.Context, name string) (string, error) {
 	if s.crdb { // pg_sequences does not have all of them

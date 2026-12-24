@@ -440,11 +440,19 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return nil, err
 		}
 		n.Columns = withOptions(&n, true)
+		var pre, own []db.Statement
+		for i := range n.Columns {
+			if c := &n.Columns[i]; s.crdb {
+				if seq := crdbOwnSeq(nil, &n, c); seq != "" {
+					pre, own = append(pre, stmt("CREATE SEQUENCE "+seq)), append(own, stmt("ALTER SEQUENCE "+seq+" OWNED BY "+qname(n.Schema, n.Name)+"."+ident(c.Name)))
+				}
+			}
+		}
 		out, err := planCreate(&n)
 		if err != nil {
 			return nil, err
 		}
-		return append(out, after...), nil
+		return slices.Concat(pre, out, own, after), nil
 	}
 	o := *old
 	o.Columns = crdbVisible(o.Columns, s.crdb)
