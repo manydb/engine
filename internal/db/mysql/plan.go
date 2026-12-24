@@ -77,16 +77,26 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		}
 		dst := qualified(ref.Schema, newName)
 		out := stmts("CREATE TABLE " + dst + " LIKE " + name)
+		cols, auto, start, err := s.copyColumns(ref)
+		if err != nil {
+			return nil, err
+		}
+		if start != "" {
+			out = append(out, stmts("ALTER TABLE "+dst+" AUTO_INCREMENT = "+start)...)
+		}
 		if opts["with_data"] == "true" {
-			cols, err := s.copyColumns(ref)
-			if err != nil {
-				return nil, err
+			if cols == "" && s.db() != nil {
+				return nil, errors.New("clone: the table has no copyable columns")
 			}
 			ins := "INSERT INTO " + dst + " SELECT * FROM " + name
 			if cols != "" {
 				ins = "INSERT INTO " + dst + " (" + cols + ") SELECT " + cols + " FROM " + name
 			}
-			out = append(out, stmts(ins)...)
+			if auto && s.caps.KeepZero {
+				out = append(out, stmts(db.KeepZero, ins, db.KeepZeroEnd)...)
+			} else {
+				out = append(out, stmts(ins)...)
+			}
 		}
 		return out, nil
 	case db.OpRenameObject:
@@ -118,27 +128,29 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	return nil, fmt.Errorf("unknown admin operation %q", op)
 }
 
-// copyColumns lists the table's columns without the generated ones, which INSERT cannot set.
-func (s *session) copyColumns(ref db.ObjRef) (string, error) {
+// copyColumns lists the table's columns without the generated ones, which INSERT cannot set, and says whether one of them has
+// AUTO_INCREMENT and where that starts (see firstNumber).
+func (s *session) copyColumns(ref db.ObjRef) (list string, auto bool, start string, err error) {
 	if s.db() == nil { // no connection (unit tests): copy everything
-		return "", nil
+		return "", false, "", nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cols, err := s.loadColumns(ctx, ref)
 	if err != nil {
-		return "", err
+		return "", false, "", err
 	}
 	var names []string
 	for _, c := range cols {
 		if !strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED ALWAYS AS") {
 			names = append(names, c.Name)
 		}
+		auto = auto || c.AutoIncrement()
 	}
-	if len(names) == 0 {
-		return "", errors.New("clone: the table has no copyable columns")
+	if auto {
+		start, err = s.firstNumber(ctx, ref)
 	}
-	return colList(names), nil
+	return colList(names), auto, start, err
 }
 
 func stmts(texts ...string) []db.Statement {
