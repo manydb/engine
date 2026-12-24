@@ -949,8 +949,8 @@ func (t *queryTab) Input(msg tea.Msg) tea.Cmd {
 		case "ctrl+v":
 			return t.ws.a.readClip()
 		case "esc":
+			t.ed.Handle(m) // first: Vim's visual mode, a started command (d, 3, g) and the ":" line end with it, and the completion list
 			t.ed.dropSel()
-			t.ed.vimEsc()
 			return nil
 		}
 	}
