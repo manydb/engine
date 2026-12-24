@@ -958,6 +958,11 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			v = keepTypes(v, old)
 			set = append(set, bson.E{Key: kv.Col, Value: v})
 		}
+		for _, e := range set {
+			if s, bad := notText(bson.D{e}); bad {
+				return nil, fmt.Errorf("field %s: %q is not valid UTF-8 text: pick the encoding of the file, or send it as binary data", strings.ToValidUTF8(e.Key, "\uFFFD"), s[:min(len(s), 40)])
+			}
+		}
 		var call planned
 		switch c.Kind {
 		case db.Insert:

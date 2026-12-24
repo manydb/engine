@@ -144,3 +144,33 @@ func TestMongoIDsOfAnotherFile(t *testing.T) {
 		t.Errorf("a text among ObjectIds: %v", err)
 	}
 }
+
+// TestMongoBinaryStaysBinary (#1038): the bytes of a Parquet file are binary data, also in a field that nothing is known of.
+func TestMongoBinaryStaysBinary(t *testing.T) {
+	s, c, empty := onMongo(t)
+	ctx, ref := context.Background(), db.ObjRef{Name: c.Name(), Kind: db.KindTable}
+	bin := func(b ...byte) bson.Binary { return bson.Binary{Data: append([]byte{}, b...)} }
+	docs := []any{bson.D{{Key: "_id", Value: int32(1)}, {Key: "b", Value: bin(0, 1, 2, 0xff)}}, bson.D{{Key: "_id", Value: int32(2)}, {Key: "b", Value: bin()}}, bson.D{{Key: "_id", Value: int32(3)}}, bson.D{{Key: "_id", Value: int32(4)}, {Key: "b", Value: bin('a')}}}
+	for _, f := range []string{"parquet", "json"} {
+		empty()
+		if _, err := c.InsertMany(ctx, docs); err != nil {
+			t.Fatal(err)
+		}
+		before := stored(t, c)
+		var b bytes.Buffer
+		if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: export.Format(f), Dialect: s.Caps().Lexer()}, &b, nil); err != nil {
+			t.Fatal(err)
+		}
+		empty()
+		if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: Source(f), Table: ref}, nil); err != nil {
+			t.Errorf("%s: %v", f, err)
+		} else if after := stored(t, c); !reflect.DeepEqual(after, before) {
+			t.Errorf("%s:\n got %#v\nwant %#v", f, after, before)
+		}
+	}
+	empty()
+	err := Run(ctx, s, strings.NewReader("_id,t\n1,a\n2,caf\xe9\n"), Options{Source: "csv", Header: true, Table: ref}, nil)
+	if err == nil || !strings.Contains(err.Error(), "line 3: field t") || len(stored(t, c)) != 0 {
+		t.Errorf("a CSV file in Latin-1 read as UTF-8: %v", err)
+	}
+}
