@@ -728,7 +728,9 @@ func TestMaskParenthesesAndDepth(t *testing.T) {
 // them, change nothing about where its columns come from.
 func FuzzMaskSources(f *testing.F) {
 	for _, s := range []string{"(SELECT id, email FROM customers LIMIT 2) ORDER BY 1", "SELECT a, (SELECT max(email) FROM t) x FROM (SELECT * FROM u) v", "WITH a AS (SELECT email AS e FROM t) (SELECT e, 1 FROM a) UNION ALL (SELECT 1, 2)",
-		"IF 1 = 1 BEGIN SELECT email FROM t END ELSE SELECT 1", "UPDATE t SET a = 1 RETURNING id, email AS e", "PIVOT t ON email USING sum(a)", "SELECT mean(email) FROM a GROUP BY *", "SELECT `a`, \"b\", [c], 'd' /* e */ -- f\nFROM t"} {
+		"IF 1 = 1 BEGIN SELECT email FROM t END ELSE SELECT 1", "UPDATE t SET a = 1 RETURNING id, email AS e", "PIVOT t ON email USING sum(a)", "SELECT mean(email) FROM a GROUP BY *", "SELECT `a`, \"b\", [c], 'd' /* e */ -- f\nFROM t",
+		"SELECT * EXCLUDE (a) REPLACE (upper(email) AS b) RENAME (c AS d) FROM t", "SELECT * EXCEPT a APPLY(max) FROM t", "SELECT * EXCEPT SELECT email FROM t", "FROM t SELECT upper(email)", "FROM (SELECT lower(email) FROM t)", "SELECT min(COLUMNS('e.*')) x FROM t",
+		"SELECT a FROM t AS u(a, b)", "WITH u(a, b) AS (SELECT * FROM t UNION SELECT email, 1 FROM v) SELECT a FROM u", "VALUES (1, 2), ((SELECT email FROM t), 3)", "SELECT x.* FROM (SELECT lower(email) FROM t) x JOIN u ON 1", "SELECT #1, $2 FROM f(a) WITH ORDINALITY AS g(a, b)", "WITH upper(email) AS a SELECT a, 1"} {
 		f.Add(s)
 	}
 	rules := []Rule{{"*", "*", "email"}}

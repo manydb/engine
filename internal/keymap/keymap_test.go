@@ -454,3 +454,45 @@ func TestWarningKeepsOtherKey(t *testing.T) {
 		t.Fatalf("warning: %s", w)
 	}
 }
+
+// The key a hint shows is one that does the action in that pane, whatever [keys] says; "" when there is none.
+func TestShown(t *testing.T) {
+	m, err := Build("C-d", map[string][]string{"commit": {"-n C-s"}, "run_current": {"-n F5", "x"}, "quit": {"-n /"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ ctx, action, want string }{
+		{Global, "help", "C-d ?"}, {Grid, "commit", "C-s"}, {Editor, "run_current", "C-d X"}, {Console, "console_next", "n"}, {Console, "console_prev", "N"},
+		{Grid, "console_find", ""}, {Grid, "beautify", ""}, {Grid, "quit", "/"},
+		{Console, "quit", "/"}, {Console, "console_find", ""}, // a key of the user's own is taken from the pane
+	} {
+		if got := m.Shown(c.ctx, c.action); !strings.EqualFold(got, c.want) {
+			t.Errorf("%s in %s: %q, want %q", c.action, c.ctx, got, c.want)
+		}
+	}
+	if got := m.ShownAnywhere("commit") + m.ShownAnywhere("console_menu") + m.ShownAnywhere("nope"); got != "C-sm" {
+		t.Errorf("anywhere: %q", got)
+	}
+	// every pane, every action: typing what is shown runs it
+	for _, def := range []map[string][]string{nil, {"commit": {"-n C-s"}, "run_current": {"-n F5"}, "help": {"-n F1"}, "find": {"-n f3"}}} {
+		m, err := Build("C-d", def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ctx := range []string{Global, Grid, Editor, Results, Sidebar, Structure, FilterBar, Console} {
+			for _, b := range m.All() {
+				shown, ok := m.For(ctx, b.Action)
+				if !ok {
+					continue
+				}
+				s := Machine{Map: m}
+				if !shown.NoPrefix {
+					s.Feed(ctx, m.Prefix)
+				}
+				if r := s.Feed(ctx, shown.Key); r.Action != b.Action {
+					t.Errorf("%s in %s shows %s, which runs %q", b.Action, ctx, m.Text(shown), r.Action)
+				}
+			}
+		}
+	}
+}

@@ -898,7 +898,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 		th.Dim.Render(fmt.Sprintf("%d engines · %d saved", len(config.Drivers), n)),
 		"",
 		th.Hint.Render("browse and edit tables, run queries, review the SQL before it is sent."),
-		th.Hint.Render("every action is ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)) + th.Hint.Render(" then a key; ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)+" ?") + th.Hint.Render(" lists them."),
+		th.Hint.Render("every action is ") + th.chip(keymap.Display(w.a.d.Keys.Prefix)) + th.Hint.Render(" then a key; ") + th.chip(orDefault(boundKey(w.a.d.Keys, keymap.Global, "help"), "help")) + th.Hint.Render(" lists them."),
 	}
 	if H >= 26 {
 		for i, l := range Logo {

@@ -703,7 +703,11 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 
 // statementDone shows one statement's result and starts the next statement of the batch.
 func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
-	t.ws.recordOn(m.on, t.typed(m.stmt), "editor", m.took, m.err)
+	if sql := t.typed(m.stmt); t.sensitive() {
+		t.ws.log(sql, m.took, m.err)
+	} else {
+		t.ws.recordOn(m.on, sql, "editor", m.took, m.err)
+	}
 	if m.res != nil {
 		for _, l := range strings.Split(m.res.Message, "\n") {
 			if noticeRe.MatchString(l) {
@@ -1365,14 +1369,9 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	return left + " " + th.Border.Render(strings.Repeat("─", gap)) + status + " "
 }
 
-// editorKey is the prefixed key bound to an editor action, as shown in hints ("C-d ↵").
+// editorKey is the key bound to an editor action, as shown in hints ("C-d ↵"); "" when unbound.
 func (t *queryTab) editorKey(action string) string {
-	for _, b := range t.ws.a.d.Keys.Bindings(keymap.Editor) {
-		if b.Action == action {
-			return strings.Replace(keymap.Display(t.ws.a.d.Keys.Prefix)+" "+keymap.Display(b.Key), "Enter", "↵", 1)
-		}
-	}
-	return "?"
+	return strings.Replace(boundKey(t.ws.a.d.Keys, keymap.Editor, action), "Enter", "↵", 1)
 }
 
 // tookStr rounds a duration to what a person reads: 455µs, 1.5ms, 1.23s.
@@ -1414,7 +1413,7 @@ func (t *queryTab) chartKey() string { return boundKey(t.ws.a.d.Keys, keymap.Res
 // Hint is shown in the frame's bottom edge.
 func (t *queryTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
-		return resultHint(th, t.curResult())
+		return resultHint(th, t.ws.a.d.Keys, t.curResult())
 	}
 	// run, run all and the limit are on the run bar under the editor; the border carries the next steps
 	km := t.ws.a.d.Keys
@@ -1436,7 +1435,10 @@ func (t *queryTab) resWidths() []int {
 
 func (t *queryTab) resultsView(th Theme, W, H int) string {
 	if len(t.res) == 0 {
-		msg := th.Dim.Render("run a statement with ") + th.chip(t.editorKey("run_current"))
+		msg := th.Dim.Render("run a statement")
+		if k := t.editorKey("run_current"); k != "" {
+			msg = th.Dim.Render("run a statement with ") + th.chip(k)
+		}
 		if t.running {
 			msg = th.Warn.Render("⏳ ") + th.Dim.Render("running…")
 		}

@@ -754,7 +754,7 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 		switch {
 		case m.err != nil && !w.lost:
 			w.lost = true
-			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s R to reconnect", w.conn.Name, m.err, keymap.Display(w.a.d.Keys.Prefix))), true
+			return w.a.fail(fmt.Errorf("lost connection to %s (%v): press %s to reconnect", w.conn.Name, m.err, orDefault(w.a.d.Keys.ShownAnywhere("reconnect"), "the reconnect key"))), true
 		case m.err == nil && w.lost:
 			w.lost = false
 			return w.a.did("%s is reachable again", w.conn.Name), true
@@ -1830,7 +1830,7 @@ func (w *Workspace) paneFrame(th Theme, t tabber, g, W, H int, focused, barLit b
 // emptyView is shown in a workspace with no tabs: where you are and what to do next.
 func (w *Workspace) emptyView(th Theme, W, H int) string {
 	pre := keymap.Display(w.a.d.Keys.Prefix)
-	k := func(action string) string { return pre + " " + keymap.Display(firstKey(w.a.d.Keys, action)) }
+	k := w.a.d.Keys.ShownAnywhere
 	var lines []string
 	objs := th.Dim.Render(w.sb.listed() + " objects")
 	if w.sb.err != "" { // the list failed: "0 objects" would read as an empty database (T-P3-20)
@@ -1852,7 +1852,7 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 		"   "+th.chips(k("preview"), "preview the SQL", k("commit"), "commit", k("discard"), "discard"),
 		"   "+th.chips(k("filters"), "filter rows", k("show_structure"), "structure", k("safe_mode"), "safe mode"),
 		"",
-		"   "+th.chips(pre+" ?", "every key for the pane you are in"),
+		"   "+th.chips(k("help"), "every key for the pane you are in"),
 		"   "+th.chips("Esc", "cancels the prefix", pre+" "+pre, "sends "+pre+" itself"))
 	for len(lines) < H {
 		lines = append(lines, "")
@@ -1861,16 +1861,6 @@ func (w *Workspace) emptyView(th Theme, W, H int) string {
 }
 
 func ansiTrunc(s string, w int) string { return fit(s, w) }
-
-// firstKey is the key bound to action in any context (grid keys are shown in the empty-state hints too).
-func firstKey(m *keymap.Map, action string) string {
-	for _, b := range m.All() {
-		if b.Action == action && !b.NoPrefix {
-			return b.Key
-		}
-	}
-	return "?"
-}
 
 func (w *Workspace) detailView(th Theme, W, H int) string {
 	var head, body []string

@@ -182,11 +182,17 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err != nil && (strings.HasPrefix(err.Error(), "TTC error") || strings.Contains(err.Error(), "invalid size for GetInt64")) {
 		err = fmt.Errorf("%w (the driver cannot read this result: a NULL in an XMLTYPE column does that, select the column as XMLSERIALIZE(CONTENT col AS CLOB))", err)
 	}
+	d, ok := r.(*goora.DataSet)
+	var own *rows
+	if err == nil && ok {
+		own = &rows{DataSet: d, c: c, p: p}
+		err = c.whole(ctx, query, args, own)
+	}
 	if err = end(err); err != nil { // go-ora hands out an empty result beside its error
 		return nil, err
 	}
-	if d, ok := r.(*goora.DataSet); ok {
-		return &rows{DataSet: d, c: c, p: p}, nil
+	if own != nil {
+		return own, nil
 	}
 	return r, nil
 }
@@ -196,6 +202,10 @@ type rows struct {
 	*goora.DataSet
 	c *conn
 	p *printed
+	// Set by whole: what the user's own query calls its columns and their types, what it printed, and that it may cut values.
+	names, types []string
+	printed      string
+	cut          bool
 }
 
 // Close reads the output of a query too: a function it calls may print.
@@ -203,15 +213,12 @@ func (r *rows) Close() error {
 	err := r.DataSet.Close()
 	if r.p != nil {
 		end := r.c.watch(r.p.ctx)
-		r.p.text = r.c.takeOutput(r.p.ctx)
+		if r.p.text = r.c.takeOutput(r.p.ctx); r.printed != "" {
+			r.p.text = strings.TrimSuffix(r.printed+"\n"+r.p.text, "\n")
+		}
 		end(nil)
 	}
 	return err
-}
-
-func (r *rows) Next(dest []driver.Value) (err error) {
-	defer r.c.panicked(&err)
-	return r.DataSet.Next(dest)
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
