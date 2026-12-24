@@ -24,12 +24,12 @@ type differ struct {
 	down       bool // the reverse script: what it brings back is empty
 	splitFKs   bool // foreign keys are statements of their own that can move to the front and the end
 	fromTypes  map[string]bool
-	left       map[string]bool // tables that stay as they are because their change cannot be planned
+	left       map[string]bool // tables that stay as they are because their change cannot be planned (true) or is not wanted (false)
 	alterPlans map[string][]db.Statement
 }
 
-func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool) *differ {
-	d := &differ{plan: plan, dialect: dialect, down: down, splitFKs: dialect == "postgres" || dialect == "mysql",
+func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool, left map[string]bool) *differ {
+	d := &differ{plan: plan, dialect: dialect, down: down, left: left, splitFKs: dialect == "postgres" || dialect == "mysql",
 		old: map[string]*db.TableDef{}, new: map[string]*db.TableDef{}, fromTypes: map[string]bool{}, alterPlans: map[string][]db.Statement{},
 		q: func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }}
 	if dl, ok := db.DialectFor(dialect); ok {
@@ -41,6 +41,7 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool)
 		return out
 	}
 	d.from, d.to = byKey(from), byKey(to)
+	parentsFirst(d.to)
 	for i := range d.from {
 		d.old[tableKey(d.from[i])] = &d.from[i]
 		for _, c := range d.from[i].Columns {
@@ -54,6 +55,7 @@ func newDiffer(from, to []db.TableDef, plan PlanFunc, dialect string, down bool)
 		}
 		d.new[tableKey(d.to[i])] = &d.to[i]
 	}
+	d.followParents()
 	return d
 }
 
@@ -100,8 +102,23 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
 			}
 		}
+		if d.old[tableKey(*t)] == nil && t.Partition.Parent != "" && t.Partition.ParentSchema == t.Schema {
+			if p := d.new[parentKey(*t)]; p == nil || p.Partition.By == "" {
+				fail(*t, fmt.Errorf("it is a partition of %q, which is not partitioned here", t.Partition.Parent))
+			}
+		}
 		if ref := d.keyLeftOut(t); ref != "" {
 			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
+		}
+	}
+	for _, t := range doomed { // DROP TABLE takes the partitions along without a word
+		if t.Partition.Outside > 0 {
+			fail(t, fmt.Errorf("it is only here, and dropping it would drop its %d partitions in other schemas too", t.Partition.Outside))
+		}
+		for _, p := range d.from {
+			if p.Partition.Parent != "" && parentKey(p) == tableKey(t) && d.new[tableKey(p)] != nil {
+				fail(t, fmt.Errorf("it is only here, and dropping it would drop its partition %q too, which stays", p.Name))
+			}
 		}
 	}
 	if len(no) > 0 {
@@ -170,10 +187,34 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		alters = append(alters, d.mark(plain(sts), append(d.alterMarks(o, t, sts), d.keyMarks(o, t)...))...)
 	}
 
-	done := map[string]bool{}
+	done, wait := map[string]bool{}, map[string]bool{}
 	for i := range added {
 		t := added[i]
 		key := tableKey(t)
+		if t.Partition.Parent != "" { // made from its table, once that is as it should be; then what is its own
+			sts, err := d.plan(nil, &t)
+			if err != nil {
+				return fail(t, err)
+			}
+			made := d.mark(plain(sts), d.createMarks(&t))
+			start, own := t, withOrig(t)
+			if p := d.new[parentKey(t)]; p != nil {
+				start.Columns = d.inherited(nil, p, nil)
+				own.Columns = ownColumns(start.Columns, p, &t)
+			}
+			start.PrimaryKey, start.Indexes, start.ForeignKeys = nil, nil, nil
+			dropKey(&start)
+			if sts, err = d.plan(offline(start), &own); err != nil {
+				return fail(t, err)
+			}
+			if wait[key] = d.old[parentKey(t)] != nil || wait[parentKey(t)]; wait[key] {
+				late = append(late, made...)
+			} else {
+				creates = append(creates, made...)
+			}
+			late = append(late, plain(sts)...)
+			continue
+		}
 		now := t
 		if d.splitFKs {
 			now.ForeignKeys = filter(t.ForeignKeys, func(fk db.ForeignKey) bool {
@@ -359,6 +400,12 @@ func align(o, t db.TableDef) db.TableDef {
 		if same(oc.Extra, c.Extra) {
 			c.Extra = oc.Extra
 		}
+	}
+	if same(o.Partition.By, t.Partition.By) {
+		t.Partition.By = o.Partition.By
+	}
+	if same(o.Partition.Bound, t.Partition.Bound) {
+		t.Partition.Bound = o.Partition.Bound
 	}
 	t.Indexes = append([]db.Index(nil), t.Indexes...)
 	for i := range t.Indexes {

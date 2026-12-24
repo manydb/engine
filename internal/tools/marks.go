@@ -146,6 +146,9 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 				"ALTER COLUMN "+q+" SET NOT NULL", "MODIFY COLUMN "+q, "ALTER COLUMN "+q, q)
 		}
 	}
+	if d.dialect == "mysql" {
+		add(MayFail, "the server copies the table into the new partitions, and refuses when a row belongs in none", "\n  PARTITION BY ")
+	}
 	for _, ix := range o.Indexes {
 		drop := "DROP CONSTRAINT " + d.q(ix.Name)
 		if ix.Primary || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
