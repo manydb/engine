@@ -49,7 +49,7 @@ func normalize(v any, typ string) any {
 		if isDate(baseType(typ)) {
 			return db.Day(x)
 		}
-		return x
+		return unwrap(x, typ)
 	case fmt.Stringer: // UUID, IPv4/IPv6
 		return x.String()
 	}
@@ -76,6 +76,15 @@ func normalize(v any, typ string) any {
 		}
 	}
 	return fmt.Sprint(rv.Interface())
+}
+
+// unwrap gives a DateTime64 after 11 April 2262 its own time back: the client counts it in 64-bit nanoseconds, which start
+// again in 1677 then. The type begins in 1900, so no other value is that early.
+func unwrap(t time.Time, typ string) time.Time {
+	if strings.Contains(typ, "DateTime64") && t.Year() < 1800 {
+		return t.Add(math.MaxInt64).Add(math.MaxInt64).Add(2) // 2^64 ns
+	}
+	return t
 }
 
 // jsonValue is a container's value as encoding/json should write it: Array(UInt8) as numbers (Go sees bytes and would
@@ -110,7 +119,7 @@ func jsonValue(rv reflect.Value, typ string) any {
 		return jsonValue(reflect.ValueOf(x.Any()), x.Type())
 	case time.Time:
 		if strings.Contains(typ, "DateTime") {
-			return x.Format("2006-01-02 15:04:05.999999999")
+			return unwrap(x, typ).Format("2006-01-02 15:04:05.999999999")
 		}
 		return x.Format(time.DateOnly)
 	case json.Marshaler:
