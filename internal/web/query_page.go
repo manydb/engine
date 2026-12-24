@@ -15,6 +15,7 @@ type pageReq struct {
 	Pin, Tab      string
 	Cursor        string // the result's open cursor, "" = it has none
 	Sensitive     bool   // as in /exec
+	Schema        string // the current schema when Text ran, "" = not known
 	ResultID      string // the cached copy an editable result is committed from: it grows by the same rows
 }
 
@@ -79,6 +80,9 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 	if g := ss.gate([]db.Statement{{Text: req.Text}}); !allowed && !plain && (g.Confirm || g.Password) {
 		return map[string]any{"supported": false, "reason": "this statement needs confirmation, so it cannot be re-run to load more"}, nil
 	}
+	if now := sess.CurrentSchema(); c == nil && req.Pin == "" && req.Schema != "" && req.Schema != now {
+		return map[string]any{"supported": false, "reason": "these rows were read on the schema " + req.Schema + ", and the connection is on " + now + " now: run the statement again"}, nil
+	}
 	if c == nil {
 		item := ss.execOne(r, sess, db.Stmt{Text: req.Text}, req.Offset+req.Limit, true, execRun{tab: req.Tab, pin: req.Pin, secret: req.Sensitive})
 		if item.Error != "" {
@@ -88,7 +92,11 @@ func (s *Server) execPage(ss *session, r *http.Request) (any, error) {
 		return map[string]any{"supported": true, "replace": true, "result": item, "more": item.Truncated, "notice": notice}, nil
 	}
 	start := time.Now()
-	res, cur, err := ss.query(r, sess, req.Text, req.Offset+req.Limit, req.Tab)
+	text := req.Text
+	if c.ref.Schema != ss.o.Sess.CurrentSchema() { // the schema was switched: a bare name would be another table
+		text = db.NameWhatWasRead(text, &db.Result{From: &c.ref}, ss.o.Sess.Caps())
+	}
+	res, cur, err := ss.query(r, sess, text, req.Offset+req.Limit, req.Tab)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

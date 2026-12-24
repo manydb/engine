@@ -41,6 +41,8 @@ type SQLOptions struct {
 	ReturnsRows func(stmt string) bool
 	// Affects says whether a statement's affected row count means anything. Nil = always.
 	Affects func(stmt string) bool
+	// NoCount: a statement that Affects denies says "Statement executed" instead of 0 rows.
+	NoCount bool
 	// Arg converts one bound value for the driver (after ConvertArg). Nil = as is.
 	Arg func(v any) any
 	// Savepoint joins a batch to the transaction open on a pinned connection. Nil = the engine has none to join.
@@ -59,7 +61,9 @@ type SQLOptions struct {
 	// either way, so the error of a cancelled write says that it may be saved.
 	LateCancel bool
 	// Send is the text the server gets for a statement of the user (SQL Server's MERGE needs its ;). Nil = as it is.
-	Send    func(stmt string) string
+	Send func(stmt string) string
+	// Refuse says why a statement of the user cannot be sent (SQL Server's GO 3). Nil = nothing is refused.
+	Refuse  func(stmt string) error
 	Dialect string // the db.Dialect name, to tell reads from writes
 }
 
@@ -304,6 +308,11 @@ func (b *SQLBackend) sent(text string) string {
 }
 
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
+	if b.Opts.Refuse != nil {
+		if err := b.Opts.Refuse(text); err != nil {
+			return nil, err
+		}
+	}
 	text = b.sent(text)
 	var q Queryer = b.DB
 	if b.pinned {
@@ -354,6 +363,9 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		}
 		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
 		if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
+			if b.Opts.NoCount && n >= 0 {
+				return &db.Result{Message: "Statement executed"}, nil
+			}
 			n = 0
 		}
 		if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
@@ -443,6 +455,11 @@ func (b *SQLBackend) inOwnTx(ctx context.Context, text string, args ...any) (sql
 
 // runOne runs stmts[i] and fails when it is a change of one row and that row is gone.
 func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement, i int) error {
+	if b.Opts.Refuse != nil {
+		if err := b.Opts.Refuse(stmts[i].Text); err != nil {
+			return err
+		}
+	}
 	r, err := q.ExecContext(ctx, b.sent(stmts[i].Text), b.args(stmts[i].Args)...)
 	if err != nil || b.Opts.CountsRows == nil {
 		return err

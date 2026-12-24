@@ -47,6 +47,54 @@ func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]boo
 	return m, err
 }
 
+// crdbViewDef is the column list and the query of a view. pg_get_viewdef gives numbers for sequences and for the values
+// of an enum, which mean nothing in another database, and no names for the columns that the view renames.
+func (s *session) crdbViewDef(ctx context.Context, ref db.ObjRef, qn string) (list, def string, err error) {
+	text, err := s.strings(ctx, "SELECT create_statement FROM [SHOW CREATE VIEW "+qn+"]")
+	if err != nil || len(text) == 0 {
+		return "", "", err
+	}
+	cols, err := s.columns(ctx, ref)
+	if err != nil {
+		return "", "", err
+	}
+	var names []string
+	for _, c := range cols { // not the list of SHOW CREATE, which has the hidden rowid of a materialized view
+		names = append(names, c.Name)
+	}
+	return " (" + quoteList(names) + ")", crdbViewQuery(text[0], s.CurrentDatabase()), nil
+}
+
+// crdbViewQuery is what follows AS in a CREATE VIEW statement, without the name of the database that CockroachDB puts in
+// front of the tables: the text would read the old database wherever it is run.
+func crdbViewQuery(create, database string) string {
+	toks, depth, at := db.TextTokens("postgres", create), 0, -1
+	word := func(i int) string {
+		if i < len(toks) {
+			return create[toks[i].Start:toks[i].End]
+		}
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(toks); i++ {
+		switch w := word(i); {
+		case at < 0 && w == "(":
+			depth++
+		case at < 0 && w == ")":
+			depth--
+		case at < 0 && depth == 0 && toks[i].Kind == 'w' && strings.EqualFold(w, "AS"):
+			at = toks[i].End
+		case at >= 0 && depth == 0 && w == ";":
+			return strings.TrimSpace(b.String() + create[at:toks[i].Start])
+		case at >= 0 && (w == ident(database) || toks[i].Kind == 'w' && w == database) && word(i-1) != "." && word(i+1) == "." && word(i+3) == ".":
+			b.WriteString(create[at:toks[i].Start])
+			i++ // the point goes too
+			at = toks[i].End
+		}
+	}
+	return strings.TrimSpace(b.String() + create[max(at, 0):])
+}
+
 // crdbValue is how a value for a column has to be sent.
 type crdbValue struct {
 	bind, key         []string

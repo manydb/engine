@@ -158,3 +158,15 @@ func TestCrdbNotCarried(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestCrdbViewQuery(t *testing.T) {
+	for _, c := range [][3]string{
+		{"CREATE VIEW shop.v (\n\t\"as\",\n\tb\n) AS SELECT a FROM mine.shop.t;", "mine", "SELECT a FROM shop.t"},
+		{`CREATE MATERIALIZED VIEW s.v (n) AS SELECT s.t.n, 'mine.s.t' FROM mine.s.t, other.s.t AS o WHERE t.mine > 0`, "mine", `SELECT s.t.n, 'mine.s.t' FROM s.t, other.s.t AS o WHERE t.mine > 0`},
+		{`CREATE VIEW mine.v (n) AS SELECT mine.t.n FROM "My db".mine.t`, "My db", `SELECT mine.t.n FROM mine.t`},
+	} {
+		if got := crdbViewQuery(c[0], c[1]); got != c[2] {
+			t.Errorf("%s\n got %s\nwant %s", c[0], got, c[2])
+		}
+	}
+}

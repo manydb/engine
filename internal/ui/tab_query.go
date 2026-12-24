@@ -43,6 +43,7 @@ type resultView struct {
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
 	cols       []db.Column // of ref
+	on         [2]string   // the database and schema that a bare table name was looked up in (readOn)
 	otherNames bool        // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
@@ -240,6 +241,8 @@ func (t *queryTab) complete(prefix string) []Candidate {
 		}
 	}
 	cfg := t.ws.a.d.Cfg.Editor
+	on := t.ws.sess.CurrentSchema()
+	var others []db.Object // of the schemas that bare names are not looked up in
 	for _, o := range t.ws.sb.objs {
 		fn := o.Kind == db.KindFunction || o.Kind == db.KindProcedure
 		if fn && !cfg.CompleteFunctions || !fn && !cfg.CompleteTables {
@@ -253,9 +256,21 @@ func (t *queryTab) complete(prefix string) []Candidate {
 			all = append(all, c)
 			continue
 		}
+		if on != "" && o.Schema != "" && o.Schema != on {
+			others = append(others, o)
+			continue
+		}
 		add(o.Name, string(o.Kind))
 		if cfg.PrefixSchema && o.Schema != "" {
 			all[len(all)-1].Insert = o.Schema + "." + o.Name
+		}
+	}
+	for _, o := range others { // a bare name would be another table, or none
+		if n := len(all); !seen[strings.ToLower(o.Name)] {
+			add(o.Name, string(o.Kind))
+			all[n].Insert = o.Schema + "." + o.Name
+		} else {
+			add(o.Schema+"."+o.Name, string(o.Kind))
 		}
 	}
 	for _, key := range t.named().refs {
@@ -293,6 +308,7 @@ func (t *queryTab) complete(prefix string) []Candidate {
 
 type colsLoadedMsg struct {
 	name string
+	on   string // the schema a bare name was looked up in
 	cols []string
 }
 
@@ -365,7 +381,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 			if err != nil {
 				names = nil
 			}
-			return colsLoadedMsg{name: key, cols: names}
+			return colsLoadedMsg{name: key, on: cur, cols: names}
 		}))
 	}
 	return tea.Batch(cmds...)
@@ -469,6 +485,9 @@ func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 }
 
 func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
+	if t.ws.sends(t) { // the results would go, with the edits that are being sent
+		return t.ws.a.say("%s", t.ws.sending())
+	}
 	stmts = db.FinishRoutineSwap(t.ws.caps.Dialect, stmts)
 	var gated []db.Statement
 	for _, s := range stmts {
@@ -688,6 +707,9 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 	case wholeResultMsg:
 		return t.duplicateWhole(m)
 	case colsLoadedMsg:
+		if m.on != t.ws.sess.CurrentSchema() { // the name is another table by now
+			return nil
+		}
 		t.cols[m.name] = m.cols
 		delete(t.loading, m.name)
 	case schemaObjsMsg:
@@ -808,7 +830,7 @@ func (t *queryTab) toResult(m queryDoneMsg) *resultView {
 	if title == "" {
 		title = fmt.Sprintf("Query %d", len(t.res)+1)
 	}
-	rv := &resultView{title: title, took: m.took, stmt: m.stmt.Text}
+	rv := &resultView{title: title, took: m.took, stmt: m.stmt.Text, on: t.readOn()}
 	if m.err != nil {
 		rv.isErr, rv.msg = true, m.err.Error()
 		return rv
@@ -1203,7 +1225,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "cleanup_variables":
 		n := len(t.ws.vars)
-		t.ws.vars = nil
+		t.ws.vars, t.ws.varRuns = nil, nil
 		return true, t.ws.a.did("forgot %s", plural(n, "remembered variable"))
 	}
 	return false, nil
