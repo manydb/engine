@@ -3,6 +3,7 @@ package web
 import (
 	"manydb/internal/db"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -77,7 +78,7 @@ func (s *Server) planTableEdit(ss *session, r *http.Request) (any, error) {
 		nw.ForeignKeys = append(nw.ForeignKeys, fk)
 	case "alter_column":
 		i := has(req.Column)
-		if i < 0 || strings.TrimSpace(req.Col.Name) == "" || strings.TrimSpace(req.Col.Type) == "" {
+		if i < 0 || strings.TrimSpace(req.Col.Name) == "" || strings.TrimSpace(req.Col.Type) == "" && old.Columns[i].Type != "" { // SQLite allows a column without a type
 			return nil, bad("no column %q, or the new name or type is empty", req.Column)
 		}
 		if j := has(req.Col.Name); j >= 0 && j != i {
@@ -86,6 +87,10 @@ func (s *Server) planTableEdit(ss *session, r *http.Request) (any, error) {
 		c := &nw.Columns[i]
 		c.Name, c.Type, c.Nullable = req.Col.Name, req.Col.Type, req.Col.Nullable
 		c.Default, c.HasDef = req.Col.Default, req.Col.HasDef && req.Col.Default != "" // OrigName stays: Name != OrigName is a rename
+		nw.PrimaryKey = slices.Clone(old.PrimaryKey)
+		if k := slices.Index(nw.PrimaryKey, req.Column); k >= 0 { // with the old name it would be another key
+			nw.PrimaryKey[k] = req.Col.Name
+		}
 	case "move_column":
 		if !caps.ReorderColumns {
 			return nil, bad("%s cannot reorder columns", ss.conn.Driver)

@@ -178,6 +178,30 @@ func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partiti
 	return db.Partition{}, nil
 }
 
+// Checks forwards db.CheckReader. Every session claims it, because nil is a valid answer.
+func (s *session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if r, ok := s.Session.(db.CheckReader); ok {
+		return r.Checks(ctx, ref)
+	}
+	return nil, nil
+}
+
+// SchemaRest forwards db.SchemaRester. Every session claims it, because nil is a valid answer.
+func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if r, ok := s.Session.(db.SchemaRester); ok {
+		return r.SchemaRest(ctx, schema)
+	}
+	return nil, nil
+}
+
+// Qualified forwards db.Qualifier: f only reads the structure of tables, which this wrapper passes on as it is.
+func (s *session) Qualified(ctx context.Context, f func(db.Session) error) error {
+	if r, ok := s.Session.(db.Qualifier); ok {
+		return r.Qualified(ctx, f)
+	}
+	return f(s)
+}
+
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
 	if s.o.Audit == nil {
 		return nil
@@ -458,6 +482,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	err := s.Session.Apply(ctx, stmts)
 	s.audit("apply", text, start, 0, err)
 	return err
+}
+
+// ValueTypes forwards db.ValueTyper.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	if t, ok := s.Session.(db.ValueTyper); ok {
+		return t.ValueTypes(ctx, ref)
+	}
+	return nil, nil
 }
 
 // Atomic forwards db.AtomicSession. Every session claims it, because db.Atomic has an answer for any.

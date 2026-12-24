@@ -34,7 +34,7 @@ type exportReq struct {
 	Structure bool
 	Drop      bool
 	Columns   []string
-	Invisible bool    // table mode: with the INVISIBLE columns (Oracle)
+	Invisible bool    // table mode: with the INVISIBLE columns (Oracle, MySQL)
 	Job       bool    // table mode: run in the background, see exportJob
 	NullAs    *string // CSV: text written for NULL (default [csv] null_as)
 	LineBreak *string // CSV: line break in the file (default [csv] line_break)
@@ -89,18 +89,16 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
-	if o.Structure {
-		if req.Ref.Name == "" {
-			return nil, bad("the structure needs a table")
-		}
-		ddl, err := sess.DDL(ctx, req.Ref)
-		if err != nil {
-			return nil, bad("%v", err)
-		}
-		o.DDL = ddl
-	}
 	var write func(io.Writer) error
 	var err error
+	if o.Structure && req.Ref.Name == "" {
+		return nil, bad("the structure needs a table")
+	}
+	if req.Ref.Name != "" {
+		if o, err = export.ForTable(ctx, sess, req.Ref, o); err != nil {
+			return nil, bad("%v", err)
+		}
+	}
 	cut := 0 // query: the file holds this many rows and the query returns more
 	switch req.Mode {
 	case "table":

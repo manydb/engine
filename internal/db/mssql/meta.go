@@ -196,7 +196,8 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 }
 
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
-	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name
+	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name, i.is_unique_constraint,
+			(SELECT kc.is_system_named FROM sys.key_constraints kc WHERE kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id)
 		FROM sys.indexes i
 		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
@@ -210,7 +211,10 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		name := sqlbase.Str(r[0])
 		if len(out) == 0 || out[len(out)-1].Name != name {
 			out = append(out, db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
-				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4]))})
+				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4])), AutoName: sqlbase.Bool(r[7])})
+			if sqlbase.Bool(r[6]) {
+				out[len(out)-1].Constraint = "UNIQUE " + sqlbase.Str(r[3])
+			}
 		}
 		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[5]))
 	}

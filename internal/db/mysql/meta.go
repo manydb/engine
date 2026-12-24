@@ -130,7 +130,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 		if json {
 			typ, coll = "json", sql.NullString{}
 		}
-		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI", JSONText: json}
+		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI", JSONText: json, Invisible: slices.Contains(strings.Fields(extra), "INVISIBLE")}
 		c.Default, c.HasDef = columnDefault(dataType, def, extra, s.maria)
 		if c.HasDef && !strings.Contains(extra, "DEFAULT_GENERATED") && (dataType == "binary" || dataType == "varbinary") {
 			if binDefs == nil {
@@ -488,5 +488,13 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 	if idx >= len(vals) || !vals[idx].Valid {
 		return "", fmt.Errorf("server returned no definition for %s %q (missing privilege?)", ref.Kind, ref.Name)
 	}
-	return vals[idx].String + ";", nil
+	text := vals[idx].String + ";"
+	if ref.Kind != db.KindTable && ref.Kind != db.KindSequence {
+		return text, nil
+	}
+	if ref.Schema != "" { // SHOW CREATE leaves out the database of the table, also when another one is open
+		return db.QualifyCreate("mysql", text, ref.Schema), nil
+	}
+	// MariaDB names the open database in front of a sequence, and there alone
+	return strings.ReplaceAll(text, "nextval("+db.MySQL.Quote(s.CurrentDatabase())+".", "nextval("), nil
 }

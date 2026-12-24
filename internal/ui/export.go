@@ -120,7 +120,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		} else if w.meta[*ref] == nil {
 			label += ", if any"
 		}
-		if len(names) > 0 || w.meta[*ref] == nil && w.caps.Dialect == "oracle" {
+		if len(names) > 0 || w.meta[*ref] == nil && mayHideColumns(w.caps.Dialect) {
 			fields = append(fields, formField{Key: "invisible", Label: label, Kind: fBool, Show: func(v map[string]string) bool { return v["page"] != "true" }})
 		}
 	}
@@ -158,7 +158,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 			if res == nil {
 				res = page
 			}
-			return w.runExport(path, o, nil, filters, res, cut)
+			return w.runExport(path, o, ref, filters, res, cut)
 		}
 		if v["all"] == "true" {
 			return w.a.ifFree(run, allPaths(path, all, trunc)...)
@@ -187,6 +187,9 @@ func (w *Workspace) exportAction() tea.Cmd {
 	return nil
 }
 
+// mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
+func mayHideColumns(dialect string) bool { return dialect == "oracle" || dialect == "mysql" }
+
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
 // file name part are expanded (the folder is kept as typed).
 func (w *Workspace) expandPath(path, table string) string {
@@ -199,20 +202,20 @@ func (w *Workspace) expandPath(path, table string) string {
 	return dir + export.Filename(strings.TrimSuffix(base, ext), w.exportVars(table)) + ext
 }
 
-// runExport writes a whole table (ref set, streamed with the filters) or a result to path; cut is whether the query returns more.
+// runExport writes a whole table (streamed with the filters) or, with res set, a page of it or a result to path; cut is whether
+// the query returns more.
 func (w *Workspace) runExport(path string, o export.Options, ref *db.ObjRef, filters db.FilterSet, res *db.Result, cut bool) tea.Cmd {
 	var rows int64
 	w.jobFile = path
 	return w.job("export "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
-		if o.Structure && ref != nil {
-			ddl, err := sess.DDL(ctx, *ref)
-			if err != nil {
+		if ref != nil {
+			var err error
+			if o, err = export.ForTable(ctx, sess, *ref, o); err != nil {
 				return err
 			}
-			o.DDL = ddl
 		}
 		return writeAtomic(path, func(f io.Writer) error { // never leave a half-written file that looks complete
-			if ref != nil {
+			if res == nil {
 				return export.Table(ctx, sess, *ref, filters, o, f, func(n int64) {
 					rows = n
 					report(func() tea.Cmd { return w.a.say("exporting… %d rows", n) })

@@ -39,6 +39,10 @@ type SQLOptions struct {
 	// ReturnsRows says whether a statement answers a row set; the others run through Exec so the affected row
 	// count is known. Nil = the first keyword decides (SELECT, WITH, SHOW, EXPLAIN, PRAGMA, ...).
 	ReturnsRows func(stmt string) bool
+	// Counted gives the number of rows that the server has counted so far for the statement which runs with ctx. Such a
+	// statement goes out as a query whatever its first word is: its text does not tell whether it answers with rows
+	// (T-SQL needs no ; between statements). Nil, or a nil answer = ReturnsRows decides.
+	Counted func(ctx context.Context) func() int64
 	// Affects says whether a statement's affected row count means anything. Nil = always.
 	Affects func(stmt string) bool
 	// NoCount: a statement that Affects denies says "Statement executed" instead of 0 rows.
@@ -256,19 +260,32 @@ const maxMore = 50
 
 // ReadMore is Drain that keeps the results after the first one in res.More, each with up to limit rows (0 = all).
 func ReadMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) error {
-	left := 0
+	_, err := readMore(rows, res, limit, norm)
+	return err
+}
+
+// readMore also tells how many rows all the results had, those that were cut included.
+func readMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ string) any) (n int64, err error) {
+	left, last := 0, res
 	for {
+		if last != nil {
+			if n += int64(len(last.Rows)); last.Truncated { // the reader is one row ahead
+				n++
+			}
+		}
 		for rows.Next() { // what the limit cut
+			n++
 		}
 		if err := rows.Err(); err != nil {
-			return err
+			return n, err
 		}
 		if !rows.NextResultSet() {
 			break
 		}
+		last = nil
 		types, err := rows.ColumnTypes()
 		if err != nil {
-			return fmt.Errorf("read columns: %w", err)
+			return n, fmt.Errorf("read columns: %w", err)
 		}
 		if len(types) == 0 {
 			continue
@@ -279,14 +296,14 @@ func ReadMore(rows *sql.Rows, res *db.Result, limit int, norm func(v any, typ st
 		}
 		m, err := ReadRows(rows, types, limit, norm)
 		if err != nil {
-			return err
+			return n, err
 		}
-		res.More = append(res.More, m)
+		res.More, last = append(res.More, m), m
 	}
 	if left > 0 {
 		res.Message = strings.TrimSpace(fmt.Sprintf("%s\nThe statement answered with %d results; the last %d are not shown.", res.Message, left+maxMore+1, left))
 	}
-	return rows.Err()
+	return n, rows.Err()
 }
 
 func (b *SQLBackend) args(in []any) []any {
@@ -305,6 +322,17 @@ func (b *SQLBackend) sent(text string) string {
 		return text
 	}
 	return b.Opts.Send(text)
+}
+
+// affected is r.RowsAffected. SQLite's driver has no result for a text it finds no statement in (a NUL byte ends the text for
+// it), and database/sql reads that one all the same.
+func affected(r sql.Result) (n int64, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the driver gave no result")
+		}
+	}()
+	return r.RowsAffected()
 }
 
 func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit int) (out *db.Result, err error) {
@@ -352,7 +380,11 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	} else {
 		rowsBack = RowStatement(b.Opts.Dialect, text)
 	}
-	if !rowsBack {
+	var counted func() int64
+	if b.Opts.Counted != nil {
+		counted = b.Opts.Counted(ctx)
+	}
+	if !rowsBack && counted == nil {
 		run := q.ExecContext
 		if b.Opts.OwnTx && b.tx == nil && b.script == nil && !IsDDL(text) && db.TxVerb(b.Opts.Dialect, text) == 0 {
 			run = b.inOwnTx
@@ -361,17 +393,8 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		if err != nil {
 			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 		}
-		n, _ := r.RowsAffected() // some drivers cannot tell: 0 then
-		if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
-			if b.Opts.NoCount && n >= 0 {
-				return &db.Result{Message: "Statement executed"}, nil
-			}
-			n = 0
-		}
-		if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
-			return &db.Result{Message: "Statement executed"}, nil
-		}
-		return &db.Result{Affected: n, Message: AffectedMessage(n)}, nil
+		n, _ := affected(r) // some drivers cannot tell: 0 then
+		return b.done(text, n), nil
 	}
 	if !b.pinned && b.Opts.Locks != nil && b.Opts.Locks(text) {
 		ctx = db.OwnTx(ctx)
@@ -386,7 +409,7 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	defer cancel()
 	rows, err := q.QueryContext(qctx, text, args...)
 	if err != nil {
-		return nil, err
+		return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
 	}
 	defer rows.Close()
 	types, err := rows.ColumnTypes()
@@ -396,7 +419,10 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 	res := &db.Result{}
 	if len(types) == 0 { // a statement the keyword check took for a query (EXEC of a procedure without a result)
 		if err := Drain(rows); err != nil {
-			return nil, err
+			return nil, db.StatementError(b.Opts.Dialect, text, err, b.Opts.Answered)
+		}
+		if !rowsBack {
+			return b.done(text, counted()), nil
 		}
 		res.Message = "OK"
 		return res, nil
@@ -407,9 +433,15 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 			res.Columns[i].Type = b.Opts.TypeName(res.Columns[i].Type)
 		}
 	}
-	if err == nil && !db.IsReadOnly(b.Opts.Dialect, text) {
-		if err := ReadMore(rows, res, limit, b.Opts.Normalize); err != nil {
+	if err == nil && (!db.IsReadOnly(b.Opts.Dialect, text) || db.SeveralReads(b.Opts.Dialect, text)) {
+		n, err := readMore(rows, res, limit, b.Opts.Normalize)
+		if err != nil {
 			return nil, err
+		}
+		if counted != nil && db.CountsBesideRows(text) {
+			if n = counted() - n; n > 0 {
+				res.Message = strings.TrimSpace(AffectedMessage(n) + "\n" + res.Message)
+			}
 		}
 		if b.Opts.TypeName != nil {
 			for _, m := range res.More {
@@ -424,6 +456,20 @@ func (b *SQLBackend) Query(ctx context.Context, text string, args []any, limit i
 		cancel()
 	}
 	return res, err
+}
+
+// done is the result of a statement that answered without rows, n rows affected.
+func (b *SQLBackend) done(text string, n int64) *db.Result {
+	if n < 0 || b.Opts.Affects != nil && !b.Opts.Affects(text) {
+		if b.Opts.NoCount && n >= 0 {
+			return &db.Result{Message: "Statement executed"}
+		}
+		n = 0
+	}
+	if w := FirstWord(text); IsDDL(w) || b.Opts.Dialect == "oracle" && (w == "BEGIN" || w == "DECLARE" || w == "CALL") { // drivers answer 0 or 1 for these
+		return &db.Result{Message: "Statement executed"}
+	}
+	return &db.Result{Affected: n, Message: AffectedMessage(n)}
 }
 
 // late marks the error of a cancelled write that no transaction (open: before it ran, or one that it began) holds back.
@@ -464,7 +510,7 @@ func (b *SQLBackend) runOne(ctx context.Context, q Queryer, stmts []db.Statement
 	if err != nil || b.Opts.CountsRows == nil {
 		return err
 	}
-	n, err := r.RowsAffected()
+	n, err := affected(r)
 	ck := db.CheckAfter(stmts, i, n)
 	if err != nil || ck == nil {
 		return nil

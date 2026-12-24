@@ -75,6 +75,9 @@ func (f *fakeSess) Columns(_ context.Context, ref db.ObjRef) ([]db.Column, error
 	if ref.Name == "chars" {
 		return []db.Column{{Name: "id", Type: "NUMBER", PK: true}, {Name: "c", Type: "CHAR(5)"}, {Name: "v", Type: "VARCHAR2(5)"}}, nil
 	}
+	if ref.Name == "inv" {
+		return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "secret", Type: "int", Invisible: true}}, nil
+	}
 	return []db.Column{{Name: "id", Type: "int", PK: true}, {Name: "name", Type: "text", Nullable: true}}, nil
 }
 func (f *fakeSess) Indexes(context.Context, db.ObjRef) ([]db.Index, error) { return nil, nil }
@@ -87,6 +90,12 @@ func (f *fakeSess) PlanTable(old, nw *db.TableDef) ([]db.Statement, error) {
 func (f *fakeSess) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.ObjRef.Name == "d2" {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}}, Rows: [][]any{{int64(1), "ann2"}, {int64(2), nil}}, HasRows: true}, nil
+	}
+	if q.ObjRef.Name == "inv" { // SELECT * leaves the INVISIBLE column out
+		if len(q.Columns) == 0 {
+			return &db.Result{Columns: []db.ResultColumn{{Name: "id"}}, Rows: [][]any{{int64(1)}}, HasRows: true}, nil
+		}
+		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "secret"}}, Rows: [][]any{{int64(1), int64(9)}}, HasRows: true}, nil
 	}
 	var docs []string
 	if f.docs != "" {

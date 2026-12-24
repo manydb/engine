@@ -166,7 +166,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	if warn := export.CheckCSV(cfg.CSV); warn != "" {
 		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + warn, Show: isCSV})
 	}
-	if w.caps.Dialect == "oracle" { // which of the tables have one is only known where a table was opened
+	if mayHideColumns(w.caps.Dialect) { // which of the tables have one is only known where a table was opened
 		fields = append(fields, formField{Key: "invisible", Label: "Include INVISIBLE columns, if any", Kind: fBool})
 	}
 	fields = append(fields, formField{Key: "folder", Label: "Folder", Kind: fText, Value: "."})
@@ -197,15 +197,11 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 					return err
 				}
 				for i, r := range refs {
-					o := base
-					if o.Structure {
-						ddl, err := sess.DDL(ctx, r)
-						if err != nil {
-							return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
-						}
-						o.DDL = ddl
+					o, err := export.ForTable(ctx, sess, r, base)
+					if err != nil {
+						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 					}
-					err := writeAtomic(paths[i], func(out io.Writer) error { return export.Table(ctx, sess, r, db.FilterSet{}, o, out, nil) })
+					err = writeAtomic(paths[i], func(out io.Writer) error { return export.Table(ctx, sess, r, db.FilterSet{}, o, out, nil) })
 					if err != nil {
 						return someWritten(ctx, fmt.Errorf("%s: %w", r.Name, err), i, len(refs))
 					}

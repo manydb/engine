@@ -832,13 +832,14 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		Offset      int // cursor, with Current
 		Confirmed   bool
 		Password    string
-		Vars        map[string]string // query parameter values; nil = ask when the statements have any
-		ParamFormat string            // overrides [editor] param_format for this run (the Variables dialog's picker)
-		Pin         string            // a query tab's id: its statements run on one dedicated connection (see session.pinned)
-		Tab         string            // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
-		Sensitive   bool              // the tab begins with "-- sensitive": its statements are not written to the history
-		Run         string            // the page's own name for this run: after a cancel it asks for what became of it (execLate)
-		Syntax      string            // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
+		Vars        map[string]string       // query parameter values; nil = ask when the statements have any
+		VarTypes    map[string]db.ValueType // "text" or "number" for the values that the dialog was told the type of
+		ParamFormat string                  // overrides [editor] param_format for this run (the Variables dialog's picker)
+		Pin         string                  // a query tab's id: its statements run on one dedicated connection (see session.pinned)
+		Tab         string                  // the query tab's pin id even when it is not pinned: BEGIN pins it (session.autoPin), and its results may stay open
+		Sensitive   bool                    // the tab begins with "-- sensitive": its statements are not written to the history
+		Run         string                  // the page's own name for this run: after a cancel it asks for what became of it (execLate)
+		Syntax      string                  // Mongo: "shell" | "command" | "" (either, told apart by a leading "{")
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, 0, nil, run, err
@@ -863,7 +864,7 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		return nil, 0, nil, run, bad("nothing to run")
 	}
 	stmts = db.FinishRoutineSwap(dialect, stmts) // as the terminal: the edit script of a MySQL routine ends under its own name
-	if stmts, err = ss.srv.bindParams(caps, stmts, req.Vars, req.ParamFormat); err != nil {
+	if stmts, err = ss.srv.bindParams(r.Context(), caps, ss.o.Sess, stmts, req.Vars, req.VarTypes, req.ParamFormat); err != nil {
 		return nil, 0, nil, run, err
 	}
 	gated := make([]db.Statement, len(stmts))
@@ -1033,14 +1034,6 @@ func (ss *session) recordRun(sess db.Session, sql string, dur time.Duration, sec
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
 		h.Append(ss.storesAs(), e)
-	}
-}
-
-// addCommit writes a save of stmts, which ran on sess, to the history. e has its other fields.
-func (ss *session) addCommit(sess db.Session, stmts []db.Statement, dur time.Duration, e store.HistoryEntry) {
-	e.Database = sess.CurrentDatabase()
-	for _, e := range commitlog.Entries(sess.Caps().Lexer(), stmts, dur, e) {
-		ss.addHistory(e)
 	}
 }
 
@@ -1277,14 +1270,25 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	ss.apply = nil // nothing is left to stop
 	stopped := run.stopped
 	ss.mu.Unlock()
+	dur := time.Since(start)
+	for _, e := range commitlog.History(context.WithoutCancel(actx), sess, stmts, dur, rows, err) { // a cancel that came too late must not cost the record
+		ss.addHistory(e)
+	}
 	if err != nil {
 		saved := db.SavedChanges(stmts, err)
+		done := db.Done(err)
+		for i, st := range stmts {
+			if done[i] {
+				ss.srv.con.add(ss.name(), st.Shown())
+			}
+		}
 		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
-			for _, st := range stmts {
-				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
+			for i, st := range stmts {
+				if !done[i] {
+					ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
+				}
 			}
-			ss.addCommit(sess, stmts, time.Since(start), store.HistoryEntry{Original: rows.String(), Commit: randID(6), Unknown: true})
 			ss.clearColCache()
 			if p.src != "" {
 				ss.dropResult(p.src)
@@ -1307,16 +1311,9 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		}
 		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
 	}
-	dur := time.Since(start)
-	rows.After(context.WithoutCancel(actx), sess) // a cancel that came too late must not cost the record
-	orig, commit := rows.String(), ""
-	if orig != "" {
-		commit = randID(6)
-	}
 	for _, st := range stmts {
 		ss.srv.con.add(ss.name(), st.Shown())
 	}
-	ss.addCommit(sess, stmts, dur, store.HistoryEntry{Original: orig, Commit: commit})
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
 		ss.dropResult(p.src)
