@@ -21,6 +21,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 type Source string // "csv" | "json" | "sql" | "parquet"
@@ -422,6 +423,8 @@ func text(v any) string {
 		return x.String()
 	case instant:
 		return x.String()
+	case mixed:
+		return text(x.value())
 	case bool, float64:
 		return fmt.Sprint(x)
 	case json.RawMessage:
@@ -543,6 +546,9 @@ func fit(v any, typ, dialect string, o Options) any {
 	if t, ok := v.(instant); ok {
 		return t.forColumn(typ, dialect)
 	}
+	if m, ok := v.(mixed); ok {
+		return m.forColumn(typ, dialect)
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
@@ -616,6 +622,11 @@ func cell(v any, o Options) any {
 	case bool:
 		return x
 	case []byte, instant: // a Parquet binary column: bound as bytes, not as text; a time waits for fit
+		return x
+	case mixed: // so does this one
+		if x.was == export.MixedText && db.IsNull(cell(string(x.b), o)) {
+			return db.Null
+		}
 		return x
 	}
 	return text(v)
@@ -1052,6 +1063,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
 				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse" || dialect == "duckdb") {
 					size += len(target[i]) + len(s)
+				} else if m, ok := v.(mixed); ok {
+					size += len(target[i]) + len(m.b)
 				}
 			}
 		}
