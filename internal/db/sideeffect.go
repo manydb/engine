@@ -29,7 +29,8 @@ var sideEffectByDialect = map[string]*regexp.Regexp{
 	"clickhouse": regexp.MustCompile(`(?i)\b(file|url|urlcluster|s3|s3cluster|remote|remotesecure|hdfs|hdfscluster|executable|azureblobstorage|gcs|mysql|postgresql|mongodb|odbc|jdbc|sqlite|input|cluster|clusterallreplicas|deltalake|iceberg|hudi)\s*\(`),
 }
 
-var mysqlSideEffect = regexp.MustCompile(`(?i)\b(load_file|get_lock|release_lock|release_all_locks|sleep|benchmark|sys_exec|sys_eval|into\s+(?:outfile|dumpfile)|load\s+data)\b`)
+// mysqlSideEffect: a function needs its "(" as above, so that a column called sleep is fine. MySQL takes more than \s for a blank there.
+var mysqlSideEffect = regexp.MustCompile(`(?i)\b(load_file|get_lock|release_lock|release_all_locks|sleep|benchmark|sys_exec|sys_eval)[\x00-\x20\x7f-\x{10ffff}]*\(|\b(into\s+(?:outfile|dumpfile)|load\s+data)\b`)
 
 // copyStmtRe is COPY used as a statement keyword (COPY t TO PROGRAM ...), which has no "(" after it.
 var copyStmtRe = regexp.MustCompile(`(?i)^\s*copy\b`)
@@ -76,7 +77,7 @@ func sideEffectIn(dialect, c string) string {
 	base, _ := cutLexer(dialect)
 	if re := sideEffectByDialect[base]; re != nil {
 		if m := re.FindStringSubmatch(c); m != nil {
-			return strings.ToLower(strings.Join(strings.Fields(m[1]), " "))
+			return strings.ToLower(strings.Join(strings.Fields(strings.Join(m[1:], "")), " "))
 		}
 	}
 	return ""

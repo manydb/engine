@@ -137,6 +137,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 	return nil, nil
 }
 
+// ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
+func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
+	if r, ok := s.Session.(db.ColumnDetailer); ok {
+		return r.ColumnDetails(ctx, ref)
+	}
+	return nil, nil
+}
+
 // TablePartition forwards db.TablePartitioner. Every session claims it, because an ordinary table is a valid answer.
 func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
 	if r, ok := s.Session.(db.TablePartitioner); ok {

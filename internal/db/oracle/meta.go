@@ -149,23 +149,34 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 
 var releaseRe = regexp.MustCompile(`Release (\d+)`)
 
-// shown is the expression that a column of a user's type is read with: go-ora decodes no object, VARRAY or nested table.
+// plainType finds the user's type t(i) of describeQuery if it is a list of plain values, or a record of them.
+const plainType = `SELECT 1 FROM all_types y WHERE y.owner = t(i).col_schema_name AND y.type_name = t(i).col_type_name AND y.final = 'YES' AND (
+			y.typecode = 'COLLECTION' AND EXISTS (SELECT 1 FROM all_coll_types c WHERE c.owner = y.owner AND c.type_name = y.type_name AND c.elem_type_owner IS NULL AND c.elem_type_name IN ` + plainNames + `)
+			OR y.typecode = 'OBJECT' AND NOT EXISTS (SELECT 1 FROM all_type_attrs a WHERE a.owner = y.owner AND a.type_name = y.type_name AND (a.attr_type_owner IS NOT NULL OR a.attr_type_name NOT IN ` + plainNames + `)))`
+
+const plainNames = "('NUMBER', 'INTEGER', 'SMALLINT', 'DECIMAL', 'FLOAT', 'REAL', 'DOUBLE PRECISION', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR', 'VARCHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2', 'CLOB', 'DATE', 'TIMESTAMP')"
+
+func shown(ctx context.Context, s *sqlbase.Session, col, owner, typ, mod string) string {
+	plain := false
+	if m := releaseRe.FindStringSubmatch(s.Info); mod == "" && m != nil {
+		res, err := s.Q(ctx, strings.NewReplacer("t(i).col_schema_name", ":1", "t(i).col_type_name", ":2").Replace(plainType), owner, typ)
+		release, _ := strconv.Atoi(m[1])
+		plain = release >= 19 && err == nil && len(res.Rows) == 1
+	}
+	return shownAs(col, owner, typ, mod, plain)
+}
+
+// shownAs is the expression that a column of a user's type is read with: go-ora decodes no object, VARRAY or nested table.
 // A list of plain values, or a record of them, is read as JSON, which Oracle writes since 19c; for any other type the
 // expression only names it.
-func shown(ctx context.Context, s *sqlbase.Session, col, owner, typ, mod string) string {
+func shownAs(col, owner, typ, mod string, plain bool) string {
 	name := owner + "." + typ
 	if mod != "" { // REF
 		name = mod + " " + name
 	}
 	text := dialect.Literal(name + " (not shown)")
-	if m := releaseRe.FindStringSubmatch(s.Info); mod == "" && m != nil {
-		const plain = "('NUMBER', 'INTEGER', 'SMALLINT', 'DECIMAL', 'FLOAT', 'REAL', 'DOUBLE PRECISION', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR', 'VARCHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2', 'CLOB', 'DATE', 'TIMESTAMP')"
-		res, err := s.Q(ctx, `SELECT 1 FROM all_types t WHERE t.owner = :1 AND t.type_name = :2 AND t.final = 'YES' AND (
-			t.typecode = 'COLLECTION' AND EXISTS (SELECT 1 FROM all_coll_types c WHERE c.owner = t.owner AND c.type_name = t.type_name AND c.elem_type_owner IS NULL AND c.elem_type_name IN `+plain+`)
-			OR t.typecode = 'OBJECT' AND NOT EXISTS (SELECT 1 FROM all_type_attrs a WHERE a.owner = t.owner AND a.type_name = t.type_name AND (a.attr_type_owner IS NOT NULL OR a.attr_type_name NOT IN `+plain+`)))`, owner, typ)
-		if release, _ := strconv.Atoi(m[1]); release >= 19 && err == nil && len(res.Rows) == 1 {
-			text = "JSON_QUERY(JSON_OBJECT('v' VALUE " + q(col) + " NULL ON NULL RETURNING CLOB), '$.v' RETURNING CLOB)"
-		}
+	if plain {
+		text = "JSON_QUERY(JSON_OBJECT('v' VALUE " + q(col) + " NULL ON NULL RETURNING CLOB), '$.v' RETURNING CLOB)"
 	}
 	return "CASE WHEN " + q(col) + " IS NOT NULL THEN " + text + " END"
 }
