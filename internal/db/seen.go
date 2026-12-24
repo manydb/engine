@@ -193,8 +193,8 @@ func (d Dialect) exact(kv KeyVal, s Seen) any {
 	case "sqlite":
 		return Match{Pre: col + " = ", Val: text, Post: " COLLATE BINARY"}
 	case "mssql":
-		if mssqlText.MatchString(s.Type) { // the dot: = does not look at trailing blanks
-			return Match{Pre: "CAST(" + col + " AS NVARCHAR(MAX)) + N'.' COLLATE Latin1_General_100_BIN2 = ", Val: text, Post: " + N'.'"}
+		if mssqlText.MatchString(s.Type) { // the dot: = does not look at trailing blanks. The value is cast too: a dot behind 4000 characters is cut off
+			return Match{Pre: "CAST(" + col + " AS NVARCHAR(MAX)) + N'.' COLLATE Latin1_General_100_BIN2 = CAST(", Val: text, Post: " AS NVARCHAR(MAX)) + N'.'"}
 		}
 		if t := typeHead.FindString(s.Type); t != "" {
 			return Match{Pre: col + " = CAST(", Val: text, Post: " AS " + t + ")"}
