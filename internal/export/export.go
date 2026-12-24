@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -99,6 +100,12 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			return err
 		}
 		s.o.Columns = o.Columns
+	}
+	if e, ok := s.e.(*parquetEnc); ok {
+		e.stop, e.decl = ctx.Err, map[string]string{}
+		for _, c := range cols {
+			e.decl[c.Name] = c.Type
+		}
 	}
 	sort, unique := order(sess, ref, cols)
 	// A table with one integer key is walked by key (each page starts after the last key read) instead of by
@@ -302,7 +309,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 	}
 	// The encoders write a row at a time, and w is a file or a network connection: without the buffer a million
 	// rows were a million write calls.
-	s := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}
+	s, file := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}, w
 	w = s.out
 	if o.Gzip && !Binary(o.Format) {
 		s.gz = gzip.NewWriter(w)
@@ -330,7 +337,11 @@ func open(w io.Writer, o Options) (*stream, error) {
 	case "xlsx":
 		s.e = &xlsxEnc{w: w, f: excelize.NewFile(), name: o.Table}
 	case "parquet":
-		s.e = &parquetEnc{w: w}
+		d := o.Dialect
+		if x, ok := db.DialectFor(d); ok {
+			d = x.Name
+		}
+		s.e = &parquetEnc{w: w, at: file, dialect: d}
 	default:
 		return nil, fmt.Errorf("unknown export format %q", o.Format)
 	}
@@ -548,20 +559,30 @@ func (e *csvEnc) row(vals []any) error {
 		} else {
 			cells[i] = db.FormatValue(v)
 		}
-		if e.c.Decimal != "" && e.decimal(i, v) {
-			cells[i] = strings.Replace(cells[i], ".", e.c.Decimal, 1)
-		}
+		cells[i] = csvDecimal(e.c, e.num[i], v, cells[i])
 	}
 	return e.write(cells)
 }
 
-// decimal: the cell is a number, not text that looks like one.
-func (e *csvEnc) decimal(i int, v any) bool {
+// CSVDecimal is s, the text of v in a column of type typ, with the decimal separator of c.
+func CSVDecimal(c config.CSV, typ string, v any, s string) string {
+	return csvDecimal(c, exactNumber(strings.ToLower(typ)), v, s)
+}
+
+func csvDecimal(c config.CSV, exact bool, v any, s string) string {
+	if c.Decimal == "" || !isDecimal(exact, v) {
+		return s
+	}
+	return strings.Replace(s, ".", c.Decimal, 1)
+}
+
+// isDecimal: the cell is a number, not text that looks like one. exact: its column has decimal numbers that arrive as text.
+func isDecimal(exact bool, v any) bool {
 	switch x := v.(type) {
 	case float64:
 		return true
 	case string:
-		if e.num[i] {
+		if exact {
 			_, err := strconv.ParseFloat(x, 64) // a money value such as $1,234.50 stays as it is
 			return err == nil || errors.Is(err, strconv.ErrRange)
 		}
@@ -1082,6 +1103,28 @@ func (e *xlsxEnc) discard() {
 		e.f.Close()
 		e.f = nil
 	}
+}
+
+// SplitExt splits a path before its extension, where .csv.gz is one.
+func SplitExt(path string) (base, ext string) {
+	for _, e := range []string{".csv.gz", ".json.gz", ".sql.gz"} {
+		if strings.HasSuffix(path, e) {
+			return strings.TrimSuffix(path, e), e
+		}
+	}
+	ext = filepath.Ext(path)
+	return strings.TrimSuffix(path, ext), ext
+}
+
+// CutName is the name of a file that holds only the first n rows of a query: out.csv, 300 -> out-first-300-rows.csv.
+func CutName(name string, n int) string {
+	base, ext := SplitExt(name)
+	return fmt.Sprintf("%s-first-%d-rows%s", base, n, ext)
+}
+
+// CutNote is what is said of such a file.
+func CutNote(n int) string {
+	return fmt.Sprintf("Only the first %d rows are exported: the query returns more.", n)
 }
 
 var fileTokens = regexp.MustCompile(`\{[a-z]+\}`)

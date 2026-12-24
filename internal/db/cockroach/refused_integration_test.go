@@ -40,8 +40,8 @@ func TestIntegrationRefusedStructureEdit(t *testing.T) {
 		drop()
 		run("CREATE TABLE " + p + " (id int PRIMARY KEY)")
 		run("INSERT INTO " + p + " VALUES (1), (2)")
-		run("CREATE TABLE " + o + " (id int PRIMARY KEY)")
-		run("INSERT INTO " + o + " VALUES (1)")
+		run("CREATE TABLE " + o + " (id int PRIMARY KEY, x int, INDEX i (x), INDEX n (x), INDEX i_manydb_new (x))") // an index is only named within its table
+		run("INSERT INTO " + o + " (id) VALUES (1)")
 		run("CREATE TABLE " + f + " (id int PRIMARY KEY, pid int, a int NOT NULL, b int NOT NULL, same int NOT NULL, up int, nul int, note text DEFAULT 'none', CONSTRAINT k FOREIGN KEY (pid) REFERENCES " + p + " (id)," +
 			" CONSTRAINT up FOREIGN KEY (up) REFERENCES " + f + " (id), UNIQUE INDEX u (a), UNIQUE INDEX ref (b), INDEX i (same))")
 		run("INSERT INTO " + f + " VALUES (1, 1, 1, 1, 7, NULL, 5, 'keep'), (2, 2, 2, 2, 7, 1, NULL, 'too')")
@@ -187,7 +187,11 @@ func TestIntegrationRefusedStructureEdit(t *testing.T) {
 			ix(d, "i").Unique, ix(d, "i").Columns = true, []string{"same", "id"}
 		}, f + "_2", []string{"nul STRING NULL", "k FOREIGN KEY (parent)", "n FOREIGN KEY (b)", "UNIQUE INDEX i (same ASC, id ASC)"}},
 		"type of a key another table has": {func(d *db.TableDef) { col(d, "b").Type = "smallint" }, f, []string{"b INT2 NOT NULL"}},
-		"an index no longer unique":       {func(d *db.TableDef) { ix(d, "u").Unique = false }, f, []string{"\tINDEX u (a ASC)"}},
+		"only a dropped index": {func(d *db.TableDef) {
+			d.Indexes = slices.DeleteFunc(d.Indexes, func(x db.Index) bool { return x.Name == "i" })
+		}, f, []string{"UNIQUE INDEX u (a ASC)"}},
+		"a renamed index":           {func(d *db.TableDef) { ix(d, "i").Name = "i2" }, f, []string{"INDEX i2 (same ASC)"}},
+		"an index no longer unique": {func(d *db.TableDef) { ix(d, "u").Unique = false }, f, []string{"\tINDEX u (a ASC)"}},
 	} {
 		t.Run("taken/"+name, func(t *testing.T) {
 			setup()

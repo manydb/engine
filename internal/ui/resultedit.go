@@ -134,6 +134,43 @@ func (t *queryTab) curResult() *resultView {
 	return nil
 }
 
+// detailGrid is the grid whose row the row-detail pane shows: the result on screen, nil when its rows are not.
+func (t *queryTab) detailGrid() *Grid {
+	if rv := t.curResult(); rv != nil && rv.grid != nil && !t.hideResults && t.rowsAway() == "" {
+		return rv.grid
+	}
+	return nil
+}
+
+func (t *queryTab) Detail() []string {
+	if g := t.detailGrid(); g != nil {
+		return rowDetail(g)
+	}
+	return nil
+}
+
+func (t *queryTab) DetailCol() int {
+	if g := t.detailGrid(); g != nil {
+		return g.col
+	}
+	return 0
+}
+
+func (t *queryTab) DetailInfo() string {
+	if g := t.detailGrid(); g != nil {
+		return detailInfo(g, t.curResult().cols)
+	}
+	return ""
+}
+
+func (t *queryTab) DetailKey(key string) tea.Cmd {
+	g := t.detailGrid()
+	if g == nil {
+		return nil
+	}
+	return detailKey(t.ws, g, key, func() tea.Cmd { return t.resultOnly("quick_look") }, func() tea.Cmd { return searchField(t.ws, g) })
+}
+
 func (t *queryTab) editableResult() *resultView {
 	if rv := t.curResult(); rv != nil && rv.grid != nil && rv.grid.Editable && rv.ref != nil {
 		return rv
@@ -168,9 +205,13 @@ func (t *queryTab) Dirty() bool {
 
 // unsaved: text or result edits that closing the tab throws away.
 func (t *queryTab) unsaved() bool {
-	if t.other != nil && strings.TrimSpace(t.other.Text()) != "" { // the unfocused pane's text is not saved with the tab: ask before closing
-		return true
-	}
+	return t.otherText() || t.pendingEdits()
+}
+
+// otherText: the unfocused pane has text, which is not saved with the tab: ask before closing.
+func (t *queryTab) otherText() bool { return t.other != nil && strings.TrimSpace(t.other.Text()) != "" }
+
+func (t *queryTab) pendingEdits() bool {
 	for _, r := range t.res {
 		if r.grid != nil && r.grid.HasPending() {
 			return true
