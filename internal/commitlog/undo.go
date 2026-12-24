@@ -14,8 +14,9 @@ import (
 
 // Undo builds the changes that reverse a logged commit, last row first, and warns about every row that is not as the
 // commit left it. It is all or nothing: a commit with a row that cannot be reversed is refused, so half an undo is
-// never offered. A row that already is as it was before is left out with a warning. The caller plans the changes,
-// shows them, and sends them through its safe-mode gate.
+// never offered. A row that already is as it was before is left out with a warning, and so is one that someone else deleted or
+// added again since: the first warning counts those, and Done names them in the outcome. The caller plans the changes, shows
+// them, and sends them through its safe-mode gate.
 func Undo(ctx context.Context, sess db.Session, e store.HistoryEntry) ([]db.Change, []string, error) {
 	r, err := parse(e)
 	if err != nil {
@@ -51,10 +52,24 @@ func Undo(ctx context.Context, sess db.Session, e store.HistoryEntry) ([]db.Chan
 	if len(out) == 0 {
 		return nil, nil, fmt.Errorf("nothing to undo: %s", strings.Join(u.warnings, "; "))
 	}
+	if u.left > 0 {
+		u.warnings = slices.Insert(u.warnings, 0, fmt.Sprintf("%s%d of %d changed rows cannot be put back and stay as they are now.", partly, u.left, len(r.Rows)))
+	}
 	if slices.ContainsFunc(out, func(c db.Change) bool { return c.Kind == db.Insert }) {
 		u.warn("Only the rows deleted by this commit come back, not other rows a foreign key or a trigger deleted or changed with them.")
 	}
 	return out, u.warnings, nil
+}
+
+// partly starts the warning about an undo that leaves rows of the commit out.
+const partly = "Only a part of this commit can be undone: "
+
+// Done is the message of an undo that was sent: did is what it changed, warnings are those of Undo.
+func Done(did string, warnings []string) string {
+	if len(warnings) > 0 && strings.HasPrefix(warnings[0], partly) {
+		return "commit undone in part: " + did + "; " + strings.TrimSuffix(strings.TrimPrefix(warnings[0], partly), ".")
+	}
+	return "commit undone: " + did
 }
 
 func parse(e store.HistoryEntry) (*Record, error) {
@@ -90,6 +105,7 @@ type undo struct {
 	now      map[*Row]map[string]any // the row as it is now; nil when it is gone
 	freed    map[string]bool         // table and key the undo itself empties, by the reverse of an insert or of a changed key
 	warnings []string
+	left     int // rows that are not as before the commit and cannot be put back
 }
 
 func (u *undo) warn(f string, a ...any) { u.warnings = append(u.warnings, fmt.Sprintf(f, a...)) }
@@ -207,6 +223,7 @@ func (u *undo) reverse(row *Row) (db.Change, bool) {
 		c.Kind, c.Key = db.Delete, key
 	case opUpdate:
 		if now == nil {
+			u.left++
 			u.warn("%s no longer exists, so its old values cannot be put back.", u.name(row))
 			return c, false
 		}
@@ -220,6 +237,9 @@ func (u *undo) reverse(row *Row) (db.Change, bool) {
 		c.Kind, c.Key, c.Set = db.Update, key, pick(row.Before, row.Set)
 	case opDelete:
 		if now != nil && !u.freed[row.Table+"\x00"+row.Schema+"\x00"+ident(key)] {
+			if slices.ContainsFunc(u.names(row), func(n string) bool { v, ok := row.Before[n]; return ok && !same(v.v, now[n]) }) {
+				u.left++
+			}
 			u.warn("%s exists again. It is left as it is.", u.name(row))
 			return c, false
 		}

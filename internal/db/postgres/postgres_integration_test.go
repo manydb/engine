@@ -364,8 +364,8 @@ func TestIntegrationDateKeys(t *testing.T) {
 	}
 	run("CREATE TABLE " + name + " (d date, ts timestamp, note text, PRIMARY KEY (d, ts))")
 	t.Cleanup(func() { s.Exec(ctx, "DROP TABLE "+name, 0) })
-	run("INSERT INTO " + name + " VALUES ('2020-01-02', '2020-01-02', ''), ('0044-03-15 BC', '2020-01-02 03:04:05', ''), ('infinity', '2020-01-02', '')")
-	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "d"}}})
+	run("INSERT INTO " + name + " VALUES ('2020-01-02', '2020-01-02', ''), ('0044-03-15 BC', '2020-01-02 03:04:05', ''), ('infinity', '2020-01-02', ''), ('infinity', '0044-03-15 01:02:03 BC', '')")
+	r, err := s.Rows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: name, Kind: db.KindTable}, Sort: []db.Sort{{Column: "d"}, {Column: "ts", Desc: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,11 +380,11 @@ func TestIntegrationDateKeys(t *testing.T) {
 			t.Errorf("%v: %v", row, err)
 		}
 	}
-	if want := []string{"0044-03-15 BC | 2020-01-02 03:04:05", "2020-01-02 | 2020-01-02 00:00:00", "infinity | 2020-01-02 00:00:00"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"0044-03-15 BC | 2020-01-02 03:04:05", "2020-01-02 | 2020-01-02 00:00:00", "infinity | 2020-01-02 00:00:00", "infinity | 0044-03-15 01:02:03 BC"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if n := run("SELECT count(*) FROM " + name + " WHERE note = 'found'").Rows[0][0]; n != int64(3) {
-		t.Errorf("%v of 3 rows were found by their key", n)
+	if n := run("SELECT count(*) FROM " + name + " WHERE note = 'found'").Rows[0][0]; n != int64(4) {
+		t.Errorf("%v of 4 rows were found by their key", n)
 	}
 }
 

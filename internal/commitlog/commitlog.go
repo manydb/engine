@@ -321,11 +321,11 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, cols []db.Column
 					m[c.Name] = cells[i]
 				}
 			}
-			k := make([]db.KeyVal, len(names))
+			k, old := make([]db.KeyVal, len(names)), make([]db.KeyVal, len(names))
 			for i, n := range names {
-				k[i] = db.KeyVal{Col: n, Val: m[n]}
+				k[i], old[i] = db.KeyVal{Col: n, Val: m[n]}, db.KeyVal{Col: n, Val: moment(m[n])}
 			}
-			for _, i := range at[ident(k)] {
+			for _, i := range slices.Concat(at[ident(k)], at[ident(old)]) { // old: a day that an older version logged as a time
 				out[i] = m
 			}
 		}
