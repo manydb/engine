@@ -207,3 +207,85 @@ func TestSidebarBackgroundCoversEveryCell(t *testing.T) {
 		}
 	}
 }
+
+// TestCursorFollowsARenamedTable: after a rename the cursor was on a neighbour of the old line, and Enter opened that one
+// (engine#946). The other actions that read the list again keep it on its table as well.
+func TestCursorFollowsARenamedTable(t *testing.T) {
+	list := func(names ...string) (out []db.Object) {
+		for _, n := range names {
+			out = append(out, db.Object{ObjRef: db.ObjRef{Schema: "public", Name: n, Kind: db.KindTable}})
+		}
+		return out
+	}
+	all := []string{"aaa", "alpha9", "customers", "gamma", "orders", "people", "zeta"}
+	without := func(name string, more ...string) []db.Object {
+		out := append([]string(nil), more...)
+		for _, n := range all {
+			if n != name {
+				out = append(out, n)
+			}
+		}
+		return list(out...)
+	}
+	for _, c := range []struct{ what, on, search, to, stored, want string }{
+		{what: "to the top", on: "people", to: "a", want: "a"},
+		{what: "to the end", on: "alpha9", to: "zzz", want: "zzz"},
+		{what: "upwards", on: "orders", to: "ab", want: "ab"},
+		{what: "downwards", on: "aaa", to: "ppp", want: "ppp"},
+		{what: "stored in another case", on: "zeta", to: "Beta", stored: "beta", want: "beta"},
+		{what: "in a filtered list", on: "people", search: "pe", to: "open", want: "open"},
+	} {
+		h := newHarness(t, nil)
+		h.fake.objs = list(all...)
+		h.connect()
+		s := h.a.ws().sb
+		if c.search != "" {
+			h.press("/")
+			h.typeText(c.search)
+			h.press("enter")
+		}
+		ref := db.ObjRef{Schema: "public", Name: c.on, Kind: db.KindTable}
+		s.selectRef(ref)
+		h.fake.objs = without(c.on, orStr(c.stored, c.to))
+		h.pump(s.renameDialog(ref))
+		setField(t, h, "new_name", c.to)
+		h.press("enter")
+		if r, ok := s.current(); !ok || r.obj.Name != c.want {
+			t.Errorf("%s: %s became %s, the cursor is on %q", c.what, c.on, c.to, r.obj.Name)
+		}
+	}
+
+	h := newHarness(t, nil)
+	h.fake.objs = list(all...)
+	h.connect()
+	s := h.a.ws().sb
+	at := func(what, want string) {
+		t.Helper()
+		if r, ok := s.current(); !ok || r.obj.Name != want {
+			t.Errorf("%s: the cursor is on %q, not %q", what, r.obj.Name, want)
+		}
+	}
+	gamma := db.ObjRef{Schema: "public", Name: "gamma", Kind: db.KindTable}
+	// moved on before the list came: it stays where the user put it
+	s.selectRef(gamma)
+	s.renamed = [2]db.ObjRef{{Schema: "public", Name: "people", Kind: db.KindTable}, {Schema: "public", Name: "ab", Kind: db.KindTable}}
+	h.fake.objs = without("people", "ab")
+	h.pump(s.load())
+	at("a rename the cursor has left", "gamma")
+	h.fake.objs = list(append(all, "alpha9_clone")...)
+	h.pump(s.cloneDialog(gamma))
+	h.press("enter")
+	at("clone", "gamma")
+	h.pump(s.schemaAdmin(db.OpCreateSchema, "s2", nil, "created"))
+	at("a new schema", "gamma")
+	h.fake.objs = without("aaa")
+	h.pump(s.load())
+	at("a table before it is gone", "gamma")
+	h.press("/")
+	h.typeText("a")
+	h.press("enter")
+	s.selectRef(gamma)
+	h.fake.objs = without("aaa", "a1", "a2")
+	h.pump(s.load())
+	at("a reload of a filtered list", "gamma")
+}

@@ -1213,11 +1213,12 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "quick_look":
 		return true, t.quickLook()
 	case "filters":
-		if t.showFilters && !t.fb.focus {
-			t.fb.focus = true
-		} else if t.showFilters {
+		switch {
+		case t.showFilters && t.fb.focus:
 			t.fb.focus, t.showFilters = false, false
-		} else {
+		case t.showFilters && len(t.filters.Filters) > 0:
+			t.fb.focus = true
+		default: // also a bar that is shown without a filter (filter_state = "show"): it gets its first one to type in
 			t.openFilters()
 		}
 	case "apply_filters":

@@ -69,6 +69,7 @@ type queryTab struct {
 	started time.Time
 	limit   int
 	status  string
+	said    int // App.toastSeq of the last message about what this tab ran (own)
 
 	selKey   selKey // the selection that selCount counts the statements of (runs)
 	selCount int
@@ -452,7 +453,7 @@ func (t *queryTab) lexer() string { return t.sess().Caps().Lexer() }
 func (t *queryTab) runCurrent() tea.Cmd {
 	stmts := t.currentStmts()
 	if stmts == nil {
-		return t.ws.a.say("nothing to run")
+		return t.run(nil) // it says so
 	}
 	return t.run(stmts)
 }
@@ -507,10 +508,10 @@ func (t *queryTab) runAll() tea.Cmd {
 
 func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 	if len(stmts) == 0 {
-		return t.ws.a.say("nothing to run")
+		return t.own(func() tea.Cmd { return t.ws.a.say("nothing to run") })
 	}
 	if t.running {
-		return t.ws.a.say("a query is already running; cancel it first")
+		return t.own(func() tea.Cmd { return t.ws.a.say("a query is already running; cancel it first") })
 	}
 	if t.ws.a.d.Cfg.Editor.QueryParams {
 		if names := t.paramNames(stmts); len(names) > 0 {
@@ -532,7 +533,9 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 	var lost []*resultView // edited results that the user agreed to lose
 	go_ := func() tea.Cmd {
 		return t.leaves(stmts, func() tea.Cmd {
-			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
+			return t.own(func() tea.Cmd { // it may refuse them
+				return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
+			})
 		})
 	}
 	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
@@ -571,6 +574,9 @@ func (t *queryTab) startOver(stmts []db.Stmt, lost []*resultView) tea.Cmd {
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
+	}
+	if t.said > 0 && t.said == t.ws.a.toastSeq {
+		t.ws.a.toast = ""
 	}
 	for _, r := range lost {
 		r.grid.DiscardPending()
@@ -718,10 +724,25 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.running = false
 	t.override, t.replace, t.more, t.grow = 0, -1, false, false
 	t.status = "cancelled"
-	return tea.Batch(t.closeSlowPrompt(), t.ws.a.say("query cancelled"))
+	return tea.Batch(t.closeSlowPrompt(), t.own(func() tea.Cmd { return t.ws.a.say("query cancelled") }))
 }
 
 func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
+	return t.own(func() tea.Cmd { return t.handleMsg(msg) })
+}
+
+// own notes that the message on the status line, if do leaves one, is about what this tab ran: the next run takes it away
+// (startOver), or the error of a statement would stand beside the success of the corrected one.
+func (t *queryTab) own(do func() tea.Cmd) tea.Cmd {
+	seq := t.ws.a.toastSeq
+	cmd := do()
+	if t.ws.a.toastSeq != seq {
+		t.said = t.ws.a.toastSeq
+	}
+	return cmd
+}
+
+func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 	switch m := msg.(type) {
 	case queryTimeoutMsg:
 		if m.batch != t.batch || !t.running {
