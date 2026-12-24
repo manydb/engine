@@ -68,6 +68,31 @@ func (b *builder) arg(v any) {
 	b.disp.WriteString(b.d.Literal(v))
 }
 
+// castsTo is what goes around a value to cast it to types, one after the other.
+func castsTo(types []string) (pre, post string) {
+	for _, t := range types {
+		pre, post = "CAST("+pre, post+" AS "+t+")"
+	}
+	return pre, post
+}
+
+// bound is the value of kv with the casts that its column needs.
+func bound(kv KeyVal, casts map[string][]string) any {
+	types := casts[kv.Col]
+	if len(types) == 0 || IsNull(kv.Val) || kv.Val == Default {
+		return kv.Val
+	}
+	v := kv.Val
+	switch v.(type) {
+	case Expr, Match:
+		return v
+	case special:
+		v = ""
+	}
+	pre, post := castsTo(types)
+	return Match{Pre: pre, Val: v, Post: post}
+}
+
 func (b *builder) match(m Match) {
 	b.raw(m.Pre)
 	if m.Val != nil {
@@ -86,6 +111,11 @@ func (b *builder) where(key []KeyVal) {
 			b.match(m)
 			continue
 		}
+		if b.d.nested[k.Col] != "" && len(b.d.bindKey[k.Col]) > 0 && !IsNull(k.Val) { // a composite type, compared by its text as in a filter
+			b.raw(b.d.CastText(b.d.Quote(k.Col)) + " = ")
+			b.val(k.Val)
+			continue
+		}
 		b.raw(b.d.Quote(k.Col))
 		if IsNull(k.Val) {
 			b.raw(" IS NULL")
@@ -96,7 +126,7 @@ func (b *builder) where(key []KeyVal) {
 			b.raw(string(e))
 			continue
 		}
-		b.arg(k.Val)
+		b.val(bound(k, b.d.bindKey))
 	}
 }
 
@@ -157,6 +187,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 			if kv.Val == Default && (d.Mutate || d.NoDefaultKeyword) {
 				continue // ClickHouse and SQLite have no DEFAULT keyword in VALUES: omit the column
 			}
+			kv.Val = bound(kv, d.bind)
 			cols = append(cols, kv)
 		}
 		switch {
@@ -211,7 +242,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 				b.raw(", ")
 			}
 			b.raw(d.Quote(kv.Col) + " = ")
-			b.val(kv.Val)
+			b.val(bound(kv, d.bind))
 		}
 		b.where(c.Key)
 	case Delete:
