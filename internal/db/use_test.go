@@ -80,6 +80,13 @@ func TestHaltsRun(t *testing.T) {
 			t.Errorf("%s: %v", stmt, got)
 		}
 	}
+	for stmt, want := range map[string]bool{
+		`INSERT INTO "main"."e" ("a") SELECT "a" FROM "main"."manydb_old_e"`: true, `ALTER TABLE "main"."e" RENAME TO "manydb_old_e"`: false, `DROP TABLE "main"."manydb_old_e"`: false, `INSERT INTO e VALUES (1)`: false,
+	} {
+		if got := HaltsRun("duckdb", stmt); got != want {
+			t.Errorf("%s: %v", stmt, got)
+		}
+	}
 	if got := NotRun("sqlite", `INSERT INTO "manydb_new_e" SELECT 1`, 2); got != "The 2 statements after it were not run: the table would have been dropped without a copy of its rows." {
 		t.Error(got)
 	}

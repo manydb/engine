@@ -75,8 +75,16 @@ func ChangesObjects(dialect, stmt string) bool {
 // CopyPrefix starts the name of the table SQLite's rows are copied into when a schema diff has to make a table again.
 const CopyPrefix = "manydb_new_"
 
+// AsidePrefix starts the name that a DuckDB table has while its rows move to a new one, which takes its name: a column that an index
+// is on cannot be dropped in the transaction that drops the index.
+const AsidePrefix = "manydb_old_"
+
 // fillsCopy reports a statement that makes or fills that copy. The DROP TABLE of the original comes after it.
 func fillsCopy(dialect, stmt string) bool {
+	if dialect == "duckdb" && strings.Contains(stmt, `"`+AsidePrefix) {
+		w := upper(scanN(dialect, stmt, 1))
+		return len(w) > 0 && w[0] == "INSERT"
+	}
 	if dialect != "sqlite" || !strings.Contains(stmt, `"`+CopyPrefix) {
 		return false
 	}
@@ -119,6 +127,9 @@ func NotRun(dialect, stmt string, n int) string {
 	}
 	if fillsCopy(dialect, stmt) {
 		why = "the table would have been dropped without a copy of its rows."
+		if dialect == "duckdb" {
+			why += " They are in the table that the statement reads: drop the new, empty one and give that one its name back."
+		}
 	}
 	return what + " not run: " + why
 }

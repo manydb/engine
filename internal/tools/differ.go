@@ -110,6 +110,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				fail(*t, err)
 			} else if child := d.remadeUnder(t); child != "" {
 				fail(*t, fmt.Errorf("the change needs the table made again, and table %q references it, whose rows could go with it: do it by hand with PRAGMA foreign_keys = OFF", child))
+			} else if child := d.heldBy(t); child != "" {
+				fail(*t, fmt.Errorf("DuckDB drops, renames and changes no column of a table that a foreign key of another one (%q) references; make a new table and copy the rows", child))
 			} else if err = d.types.needs(d.alterPlans[tableKey(*t)]); err != nil {
 				fail(*t, err)
 			}
@@ -273,6 +275,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		heir := len(t.Partition.Inherits) > 0
 		if heir { // made when the tables it inherits from are as they should be
 			wait[key] = slices.ContainsFunc(parentKeys(t), func(p string) bool { return len(d.alterPlans[p]) > 0 || wait[p] })
+		} else if d.dialect == "duckdb" { // which changes no column of a table that another one references
+			wait[key] = has(t.ForeignKeys, func(fk db.ForeignKey) bool { ref := d.refKey(key, fk); return len(d.alterPlans[ref]) > 0 || wait[ref] })
 		}
 		done[key] = !wait[key]
 		sts, err := d.plan(nil, &now)
@@ -373,6 +377,22 @@ func (d *differ) remadeUnder(t *db.TableDef) string {
 			if has(c.ForeignKeys, func(fk db.ForeignKey) bool { return strings.EqualFold(fk.RefTable, t.Name) }) {
 				return c.Name
 			}
+		}
+	}
+	return ""
+}
+
+var duckHeld = regexp.MustCompile(`^ALTER TABLE .* (?:DROP COLUMN|RENAME COLUMN|ALTER COLUMN .* (?:TYPE .*|SET NOT NULL|DROP NOT NULL)$)`)
+
+// heldBy is the table whose foreign key keeps DuckDB from the change of t; "" for none. The planner has looked at those that are on
+// the server: this finds the ones that the up script makes, for the down script.
+func (d *differ) heldBy(t *db.TableDef) string {
+	if d.dialect != "duckdb" || !has(d.alterPlans[tableKey(*t)], func(s db.Statement) bool { return duckHeld.MatchString(s.Text) }) {
+		return ""
+	}
+	for _, c := range d.from {
+		if c.Name != t.Name && has(c.ForeignKeys, func(fk db.ForeignKey) bool { return d.refKey(tableKey(c), fk) == tableKey(*t) }) {
+			return c.Name
 		}
 	}
 	return ""

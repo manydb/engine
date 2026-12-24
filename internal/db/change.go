@@ -160,8 +160,9 @@ func WithColumns(changes []Change, cols []Column) []Change {
 	return changes
 }
 
-// RowCheck counts the rows that the key of a planned update or delete matches (n), and with Seen how many of them still have the
-// loaded value of each of those columns (n1, n2, ...).
+// RowCheck counts the rows that the key of a planned update or delete matches (manydb_n), and with Seen how many of them still have the
+// loaded value of each of those columns (manydb_n1, manydb_n2, ...). Not just n: ClickHouse takes the name in the WHERE for the
+// count, also when the table has a column called that.
 type RowCheck struct {
 	Ref    ObjRef
 	Text   string
@@ -178,11 +179,11 @@ func CheckOf(d Dialect, c Change) *RowCheck {
 	k := &builder{d: d}
 	key, seen := d.split(c)
 	ck := &RowCheck{Ref: c.ObjRef, Key: key, Delete: c.Kind == Delete}
-	k.raw("SELECT COUNT(*) AS n")
+	k.raw("SELECT COUNT(*) AS manydb_n")
 	for i, kv := range seen {
 		k.raw(", COUNT(CASE WHEN ")
 		k.all(seen[i : i+1])
-		k.raw(fmt.Sprintf(" THEN 1 END) AS n%d", i+1))
+		k.raw(fmt.Sprintf(" THEN 1 END) AS manydb_n%d", i+1))
 		ck.Seen = append(ck.Seen, kv.Col)
 	}
 	k.raw(" FROM " + d.QualifiedName(c.ObjRef))
