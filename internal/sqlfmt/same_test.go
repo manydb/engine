@@ -47,6 +47,33 @@ func TestLiteralsOfEachEngineStay(t *testing.T) {
 	}
 }
 
+// #877: PostgreSQL reads a run of operator characters as one operator, and extensions add their own.
+func TestOperatorsStayWhole(t *testing.T) {
+	for _, op := range strings.Fields("^@ @-@ ## ?-| ?# #= %# <?> <#> <-> <=> <+> <~> <%> ?- ?|| <<| |&> &<| @> <@ #> #>> #- ? ?| ?& @? @@ @@@ -> ->> || ~* !~* !~~* ~>=~ <<= && |/ =ANY") {
+		for _, d := range []string{"postgres", "duckdb"} {
+			in := "SELECT a  " + op + " 'b'  FROM t"
+			for _, got := range []string{Uglify(in, d), Beautify(in, Options{Width: 2, Uppercase: true, Dialect: d})} {
+				if !strings.Contains(got, "a "+op+" '") && op != "=ANY" || strings.Contains(got, "  F") {
+					t.Errorf("%s %s: %q", d, op, got)
+				}
+			}
+			if len(op) > 1 && op != "=ANY" && op != "<?>" && sameMeaning(d, in, strings.Replace(in, op, op[:1]+" "+op[1:], 1)) {
+				t.Errorf("%s: %s may be split", d, op)
+			}
+		}
+	}
+	for in, want := range map[string]string{
+		"SELECT a <#> b,  c ^@ 'x'":           "SELECT a <#> b, c ^@ 'x'",
+		"SELECT a<#>b,  c^@'x'":               "SELECT a<#>b,  c^@'x'", // left alone, not cut
+		"SELECT a FROM t WHERE a=?  AND b>=?": "SELECT a FROM t WHERE a = ? AND b >= ?",
+		"SELECT a <#>/* x */ b,  1":           "SELECT a <#> /* x */ b, 1",
+	} {
+		if got := Uglify(in, "postgres"); got != want {
+			t.Errorf("%q\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
 // What the tokens cannot say is left as it was typed.
 func TestAStatementThatWouldChangeStays(t *testing.T) {
 	for _, c := range [][2]string{

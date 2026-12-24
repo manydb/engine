@@ -29,9 +29,12 @@ const (
 
 var viewNames = map[int]string{viewData: "Data", viewStructure: "Structure", viewIndex: "Index", viewDDL: "DDL", viewJSON: "Json", viewTree: "Tree"}
 
-// viewList is the footer order; Json and Tree exist only for document engines.
+// viewList is the footer order; Index exists only where the engine has indexes, Json and Tree only for document engines.
 func (t *tableTab) viewList() []int {
 	v := []int{viewData, viewStructure, viewIndex, viewDDL}
+	if !t.ws.caps.Indexes {
+		v = []int{viewData, viewStructure, viewDDL}
+	}
 	if t.ws.caps.Document {
 		v = append(v, viewJSON, viewTree)
 	}
@@ -579,8 +582,9 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			keep = t.grid.pendingRows()
 		}
 		t.fill(m.res)
-		if t.carry = false; t.grid.putBack(keep) > 0 {
-			return t.ws.a.say("The table was reloaded: pending changes to rows that moved or are gone were dropped")
+		t.carry = false
+		if why := droppedEdits(t.grid.putBack(keep)); why != "" {
+			return t.ws.a.say("%s", why)
 		}
 		if said != nil {
 			return said
@@ -764,11 +768,39 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	if !t.grid.HasPending() {
 		return then()
 	}
+	if t.ws.frozen(t) { // the edits are on their way to the server: there is nothing to discard
+		return t.ws.a.say("%s", t.ws.sending())
+	}
 	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
 		t.dropRowEdits()
 		return then()
 	}})
 	return nil
+}
+
+// guardRows is guard for what loads every open tab of ref again.
+func (w *Workspace) guardRows(ref db.ObjRef, then func() tea.Cmd) tea.Cmd {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok && tt.ref == ref && tt.grid.HasPending() {
+			return tt.guard(func() tea.Cmd { return w.guardRows(ref, then) })
+		}
+	}
+	return then()
+}
+
+// droppedEdits says which edits have no place in the rows that were loaded again (see Grid.putBack), "" when all have one.
+func droppedEdits(rows int, cols []string) string {
+	var what []string
+	if rows > 0 {
+		what = append(what, "pending changes to rows that moved or are gone were dropped")
+	}
+	if len(cols) > 0 {
+		what = append(what, "pending values of "+strings.Join(cols, ", ")+" were dropped: the rows have no such column now")
+	}
+	if len(what) == 0 {
+		return ""
+	}
+	return "The table was reloaded: " + strings.Join(what, "; ")
 }
 
 // dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
@@ -1529,8 +1561,10 @@ func (t *tableTab) Detail() []string {
 // ---- view -------------------------------------------------------------------------------
 
 func (t *tableTab) setView(v int) tea.Cmd {
-	if (v == viewJSON || v == viewTree) && !t.ws.caps.Document {
-		return t.ws.a.fail(fmt.Errorf("Json and Tree views are for document engines (MongoDB, Redis, DynamoDB, Elasticsearch)"))
+	if act := map[int]string{viewIndex: "show_index", viewJSON: "show_json", viewTree: "show_tree"}[v]; act != "" {
+		if no, ok := t.ws.refused(act); ok {
+			return no
+		}
 	}
 	t.view = v
 	if v >= viewJSON {

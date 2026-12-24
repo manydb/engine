@@ -121,6 +121,8 @@ func (m *Migration) Text(down bool) string {
 		line("This reverses the structure only: rows and values the up script dropped are not in here.")
 		if m.dialect == "mysql" {
 			line("A column that is added back goes to the end of its table.")
+		} else if m.dialect == "postgres" { // CockroachDB, where a constraint comes back as an index, has a mark for it
+			line("A column that is added back goes to the end of its table, a primary key may get its default name.")
 		} else {
 			line("A column that is added back goes to the end of its table, a unique constraint comes back as a unique index, a primary key may get its default name.")
 		}
@@ -132,7 +134,7 @@ func (m *Migration) Text(down bool) string {
 		line("NOT PLANNED, still to do by hand: %s", l)
 	}
 	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, statistics targets, what a primary key carries with INCLUDE.")
+	line("check constraints, grants, comments on tables, table options, statistics targets.")
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}

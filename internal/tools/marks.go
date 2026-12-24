@@ -158,7 +158,7 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	}
 	for _, ix := range o.Indexes {
 		drop := "DROP CONSTRAINT " + d.q(ix.Name)
-		if ix.Primary || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
+		if ix.Primary || ix.Constraint != "" || d.dialect != "postgres" || d.down || !slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, drop) }) ||
 			slices.ContainsFunc(sts, func(s db.Statement) bool { return strings.Contains(s.Text, "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE") }) { // changed: it stays a constraint, both ways
 			continue
 		}
@@ -180,7 +180,11 @@ func (d *differ) keyMarks(o, t *db.TableDef) []want {
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name }) && d.taken(t, ix.Name) {
-			add(clash(ix.Name), "INDEX "+d.q(ix.Name))
+			add(clash(ix.Name), "INDEX "+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" ")
+		}
+		if strings.HasPrefix(ix.Rule(), "EXCLUDE ") && !has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Rule() == ix.Rule() }) {
+			add(fmt.Sprintf("exclusion constraint %q is refused when two rows conflict", ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" EXCLUDE")
+			continue
 		}
 		if ix.Primary || !ix.Unique || has(o.Indexes, func(x db.Index) bool { return x.Name == ix.Name && x.Unique && sameList(x.Columns, ix.Columns) }) {
 			continue
@@ -207,7 +211,7 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && d.taken(t, ix.Name) {
-			add(MayFail, clash(ix.Name), "INDEX "+d.q(ix.Name))
+			add(MayFail, clash(ix.Name), "INDEX "+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" ")
 		}
 	}
 	seen := map[string]bool{}

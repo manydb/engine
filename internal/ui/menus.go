@@ -86,7 +86,17 @@ func capsMap(c db.Capabilities) map[string]bool {
 
 // cannot answers an action the engine has no way to do; the menus do not offer it, a key still reaches it.
 func (w *Workspace) cannot(what string) tea.Cmd {
-	return w.a.say("manydb cannot %s on %s", what, engineName[w.conn.Driver])
+	return w.a.say("%s", menus.Cannot(w.conn.Driver, what))
+}
+
+// refused answers an action that this connection has no use for, in the words both UIs share (menus.Refused).
+func (w *Workspace) refused(action string) (tea.Cmd, bool) {
+	_, server := w.sess.(db.SQLBackup)
+	why, no := menus.Refused(w.conn, w.caps, server)[action]
+	if !no {
+		return nil, false
+	}
+	return w.a.say("%s", why), true
 }
 
 // menuRows renders the items that hold in env; an item the terminal cannot do stays in the list, dimmed, with
@@ -481,7 +491,7 @@ func (s *sidebar) dropDatabase(name string) tea.Cmd {
 	case s.w.caps.NoNewDB && !open: // it is emptied, and the server empties only the one that is open
 		return s.w.a.say("only the open %s can be emptied; open %s first", noun, name)
 	case s.w.caps.NoNewDB:
-		title, warn, submit = "Empty "+noun+" "+name+"?", "This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
+		title, warn, submit = "Empty "+noun+" "+name+"?", s.w.lostNote(s.w.tableRefs()...)+"This deletes everything in "+noun+" "+name+" of "+s.w.conn.Name+".", "Enter: empty"
 		run = func(map[string]string) tea.Cmd { return s.emptyDatabase(name) }
 	case open:
 		return s.w.a.say("the open database cannot be dropped; open another one first")

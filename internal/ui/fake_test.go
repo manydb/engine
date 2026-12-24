@@ -263,6 +263,9 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 		if f.plan != nil {
 			plan = f.plan(stmt)
 		}
+		if plan == "" {
+			return nil, errors.New("the plan was refused")
+		}
 		return &db.Result{HasRows: true, Columns: []db.ResultColumn{{Name: "QUERY PLAN", Type: "json"}}, Rows: [][]any{{plan}}}, nil
 	case strings.Contains(stmt, "boom"):
 		return nil, errors.New("syntax error near boom")
