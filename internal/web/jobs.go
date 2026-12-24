@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"manydb/internal/backup"
 	"manydb/internal/crashlog"
 	"net/http"
 	"os"
@@ -15,7 +16,7 @@ import (
 func (j *job) summary(id string) map[string]any {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	lines := j.lines
+	lines := j.out.Lines()
 	if len(lines) > 20 {
 		lines = lines[len(lines)-20:]
 	}
@@ -81,12 +82,12 @@ type job struct {
 	rows, batches  int64
 	total, checked int
 	hits           []hitJSON
-	lines          []string     // backup / restore output
-	paused         *atomic.Bool // search job: set by .../search/{job}/pause
-	file, fileName string       // export job: the finished temp file and the name to download it as
-	created        time.Time    // when the job started; kept exports are evicted oldest first
-	kind, title    string       // import | export | backup | restore | search | diff, and the line the jobs centre shows
-	path           string       // backup: the finished file on the server, for /reveal
+	out            backup.Output // backup / restore output
+	paused         *atomic.Bool  // search job: set by .../search/{job}/pause
+	file, fileName string        // export job: the finished temp file and the name to download it as
+	created        time.Time     // when the job started; kept exports are evicted oldest first
+	kind, title    string        // import | export | backup | restore | search | diff, and the line the jobs centre shows
+	path           string        // backup: the finished file on the server, for /reveal
 }
 
 const (

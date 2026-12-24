@@ -2,9 +2,14 @@ package ui
 
 import (
 	"errors"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/config"
 )
@@ -40,8 +45,8 @@ func TestTUI1BackupAsksBeforeOverwriteAndKeepsPattern(t *testing.T) {
 func TestTUI1BackupLinesAreSanitised(t *testing.T) {
 	d := &backupRunDlg{}
 	d.add("bad \x1b]52;c;ZXZpbA==\x07name \x1b[31mred\x1b[0m")
-	if strings.ContainsRune(d.lines[0], 0x1b) || strings.Contains(d.lines[0], "ZXZpbA") {
-		t.Fatalf("line %q", d.lines[0])
+	if strings.ContainsRune(d.out.Lines()[0], 0x1b) || strings.Contains(d.out.Lines()[0], "ZXZpbA") {
+		t.Fatalf("line %q", d.out.Lines()[0])
 	}
 	e := &jobEntry{done: true, err: errors.New("x \x1b]0;title\x07y")}
 	if s := e.status(""); strings.ContainsRune(s, 0x1b) || strings.Contains(s, "title") {
@@ -200,4 +205,45 @@ func TestBackupThroughATunnelIsRefusedAtOnce(t *testing.T) {
 	h.run("backup")
 	h.want("SSH tunnel")
 	h.wantNot("File-name pattern")
+}
+
+// #896: how much the tool prints decides nothing, its exit code does; the offer to drop the new database comes only after a failure.
+func TestRestoreWithALotOfOutput(t *testing.T) {
+	for script, ok := range map[string]bool{"seq 1 20000": true, "seq 1 20000; exit 1": false} {
+		h := newHarness(t, nil)
+		h.connect()
+		w, why := h.a.ws(), ""
+		start := time.Now()
+		h.pump(w.runBackup(exec.Command("sh", "-c", script), "Restore", "x.sql", "", true, func(s string) tea.Cmd { why = s; return nil }))
+		if ok {
+			h.want("✓ done")
+		} else {
+			h.want("✗ exit status 1")
+		}
+		h.want("20000")
+		h.wantNot("WaitDelay")
+		if (why == "") != ok || time.Since(start) > 20*time.Second {
+			t.Errorf("%s: offered the drop with %q, after %v", script, why, time.Since(start))
+		}
+	}
+}
+
+func TestBackupOutputScrolls(t *testing.T) {
+	d := &backupRunDlg{title: "Restore x"}
+	for i := range 300 {
+		d.add(strings.Repeat("w", 150) + "-" + strconv.Itoa(i)) // two lines each on the screen
+	}
+	has := func(back int, want, not string) {
+		t.Helper()
+		d.back = back
+		if s := stripANSI(d.View(NewTheme(configTheme()), 100, 20)); !strings.Contains(s, want) || strings.Contains(s, not) {
+			t.Fatalf("back %d: no %q or a %q in\n%s", back, want, not, s)
+		}
+	}
+	has(0, "-299 ", "-290 ")
+	has(20, "-289 ", "-299 ")
+	has(1<<30, "-0 ", "-299 ")
+	if d.back != 600-12 {
+		t.Fatalf("back %d", d.back)
+	}
 }
