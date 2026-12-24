@@ -214,7 +214,10 @@ func TestIntegrationRows(t *testing.T) {
 		{f("_id", "NOT IN", "1,3"), 1},
 		{f("_id", "BETWEEN", "2 AND 3"), 2},
 		{f("balance", "=", "5"), 1},
-		{f(db.AnyColumn, "Contains", "oslo"), 0}, // address is an object, not a string field
+		{f(db.AnyColumn, "Contains", "oslo"), 1}, // in the document address
+		{f(db.AnyColumn, "=", "Oslo"), 1},
+		{f("address", "Contains", "oslo"), 1},
+		{f("address", "Not contains", "oslo"), 2},
 		{f(db.AnyColumn, "Contains", "example.com"), 2},
 		{f(db.AnyColumn, "Not contains", "example.com"), 1}, // no column contains it: only _id 3
 		{f(db.RawColumn, "", `{"_id": {"$gt": 1}}`), 2},
