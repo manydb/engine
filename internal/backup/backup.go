@@ -5,12 +5,14 @@ package backup
 
 import (
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -311,11 +313,15 @@ type job struct {
 	prep func(*exec.Cmd) (func(error) error, error) // opens files before Start; the returned func runs after Wait
 	show string                                     // appended to Display
 	note string                                     // first line of the job output (what Plan left out)
+	safe func(context.Context) error                // asked before anything starts
 	read func() (line func(string), end func(out func(string)) error)
 }
 
 // ErrPartly is the end of a restore whose tool reports success although a part of the file was not restored.
 var ErrPartly = errors.New("not everything was restored")
+
+// errNotRestored is the end of a restore that was refused before its tool was started.
+var errNotRestored = errors.New("nothing was restored")
 
 var (
 	mongoCountRe = regexp.MustCompile(`\s(\d+) document\(s\) restored successfully\. (\d+) document\(s\) failed to restore`)
@@ -453,6 +459,33 @@ var sslModes = map[string]string{"disable": "DISABLED", "prefer": "PREFERRED", "
 var mariaSSL = map[string]string{"disable": "--skip-ssl", "prefer": "--skip-ssl-verify-server-cert", "require": "--ssl --skip-ssl-verify-server-cert",
 	"verify-ca": "--ssl --ssl-verify-server-cert", "verify-full": "--ssl --ssl-verify-server-cert", "verify-identity": "--ssl --ssl-verify-server-cert"}
 
+// mongoTLS are the arguments with which mongodump and mongorestore connect as the session does: without TLS unless ssl_mode
+// asks for it. A certificate and a key in two files are joined when the tool runs.
+// shortcut: the tools cannot leave out the host name alone (their --sslAllowInvalidHostnames checks nothing at all), so
+// verify-ca checks both.
+func mongoTLS(c config.Connection) ([]string, error) {
+	args := []string{"--ssl"}
+	switch c.SSLMode {
+	case "", "disable", "prefer":
+		return nil, nil
+	case "require":
+		args = append(args, "--tlsInsecure")
+	case "verify-ca", "verify-full", "verify-identity":
+	default:
+		return nil, fmt.Errorf("unsupported ssl_mode %q", c.SSLMode)
+	}
+	if c.SSLCA != "" {
+		args = append(args, "--sslCAFile="+c.SSLCA)
+	}
+	switch {
+	case (c.SSLCert == "") != (c.SSLKey == ""):
+		return nil, errors.New("ssl_cert and ssl_key must be set together")
+	case c.SSLCert != "" && c.SSLCert == c.SSLKey:
+		args = append(args, "--sslPEMKeyFile="+c.SSLCert)
+	}
+	return args, nil
+}
+
 // mariaTool: the program is MariaDB's. The name does not say it: many systems install MariaDB's as mysqldump.
 func mariaTool(t Tool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -514,8 +547,21 @@ func Plan(o Options, restore bool) (*exec.Cmd, error) {
 		}
 	}
 	cmd, err := plan(o, restore)
-	if err != nil || len(extra) == 0 {
-		return cmd, err
+	if err != nil {
+		return nil, err
+	}
+	if restore {
+		checked := o
+		checked.Filename = "" // File has it
+		jobsMu.Lock()
+		if jobs[cmd] == nil {
+			jobs[cmd] = &job{}
+		}
+		jobs[cmd].safe = func(ctx context.Context) error { return CheckFile(ctx, checked) }
+		jobsMu.Unlock()
+	}
+	if len(extra) == 0 {
+		return cmd, nil
 	}
 	psql := restore && o.Conn.Driver == config.Postgres && o.Format != "custom"
 	at := len(cmd.Args)
@@ -579,7 +625,7 @@ func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrPartly) { // says it already
+	if errors.Is(err, ErrPartly) || errors.Is(err, errNotRestored) { // says it already
 		return err
 	}
 	left := "no file was written"
@@ -671,11 +717,97 @@ func fromDatabase(file, into string) (string, error) {
 		return names[0], nil
 	default:
 		slices.Sort(names)
-		if n := len(names); n > 10 {
-			names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
-		}
-		return "", fmt.Errorf("%s holds the databases %s, and none called %s: open the one to restore", base, strings.Join(names, ", "), into)
+		return "", fmt.Errorf("%s holds the databases %s, and none called %s: open the one to restore", base, listed(names), into)
 	}
+}
+
+func listed(names []string) string {
+	if n := len(names); n > 10 {
+		names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
+	}
+	return strings.Join(names, ", ")
+}
+
+// CheckFile refuses to restore a SQL file that chooses its own database, when that is not the one the restore is for: a
+// dump made with mysqldump --databases or pg_dump -C goes where its USE or \connect says, and replaces the tables there.
+// It reads the whole file, so the UIs call it off their loop, before they ask. Run does it too.
+func CheckFile(ctx context.Context, o Options) error {
+	o.File = OutputPath(o)
+	o, err := byFile(o)
+	if err != nil {
+		return err
+	}
+	dialect, program := "mysql", "mysql"
+	switch o.Conn.Driver {
+	case config.MySQL, config.MariaDB:
+	case config.Postgres:
+		if o.Format == "custom" { // pg_restore leaves the database of an archive out unless it is told --create
+			return nil
+		}
+		dialect, program = "postgres", "psql"
+	default:
+		return nil
+	}
+	into := o.db()
+	if o.NewDatabase != "" {
+		into = o.NewDatabase
+	}
+	names, err := namedDatabases(ctx, o.File, dialect, o.Gzip)
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(o.File), err)
+	}
+	other := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == into })
+	if len(other) == 0 {
+		return nil
+	}
+	hint := "To restore it as it is, run it with the " + program + " program yourself."
+	if dialect == "mysql" && len(names) == 1 {
+		hint = "To restore it there, open " + names[0] + ", or give that name as the new database."
+	}
+	not := "not"
+	if len(other) < len(names) {
+		not = "not only"
+	}
+	return fmt.Errorf("%s chooses its own database: it would write to %s, %s to %s. %s", filepath.Base(o.File), listed(other), not, cmp.Or(into, "the open connection"), hint)
+}
+
+// lastNamed is the answer for the file that was read last: a restore asks when it is planned and when it runs.
+var lastNamed struct {
+	sync.Mutex
+	file  string // with the size and the time of the last change
+	names []string
+}
+
+func namedDatabases(ctx context.Context, file, dialect string, gz bool) ([]string, error) {
+	st, err := os.Stat(file)
+	if err != nil || !st.Mode().IsRegular() { // the tool says what is wrong with it
+		return nil, nil
+	}
+	key := fmt.Sprint(dialect, " ", st.Size(), " ", st.ModTime().UnixNano(), " ", file)
+	lastNamed.Lock()
+	known, names := lastNamed.file == key, lastNamed.names
+	lastNamed.Unlock()
+	if known {
+		return names, nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if gz {
+		if r, err = gzip.NewReader(f); err != nil {
+			return nil, err
+		}
+	}
+	if names, err = db.NamedDatabases(ctx, r, dialect); err != nil {
+		return nil, err
+	}
+	lastNamed.Lock()
+	lastNamed.file, lastNamed.names = key, names
+	lastNamed.Unlock()
+	return names, nil
 }
 
 // PlanNewDatabase is what has to run before a restore into the new database name. Nothing on MongoDB, where mongorestore
@@ -723,10 +855,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 	switch c.Driver {
 	case config.Postgres:
 		env := []string{"PGPASSWORD=" + c.Password, "PGDATABASE=" + d} // env, not -d: -d parses "host=..." as a conninfo
-		if m := c.SSLMode; m != "" {
+		// the session takes the TLS settings from the options, too
+		if m := cmp.Or(c.SSLMode, c.Options["sslmode"]); m != "" {
 			env = append(env, "PGSSLMODE="+strings.Replace(m, "verify-identity", "verify-full", 1))
 		}
-		for _, f := range [][2]string{{"PGSSLROOTCERT=", c.SSLCA}, {"PGSSLCERT=", c.SSLCert}, {"PGSSLKEY=", c.SSLKey}} {
+		for _, f := range [][2]string{{"PGSSLROOTCERT=", cmp.Or(c.SSLCA, c.Options["sslrootcert"])}, {"PGSSLCERT=", cmp.Or(c.SSLCert, c.Options["sslcert"])}, {"PGSSLKEY=", cmp.Or(c.SSLKey, c.Options["sslkey"])}} {
 			if f[1] != "" {
 				env = append(env, f[0]+f[1])
 			}
@@ -794,7 +927,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		jobsMu.Unlock()
 		return cmd, nil
 	case config.Mongo:
-		u := url.URL{Scheme: "mongodb", Host: c.Host + ":" + o.port(), Path: "/" + d}
+		u := url.URL{Scheme: "mongodb", Host: net.JoinHostPort(c.Host, o.port()), Path: "/" + d}
 		as := c.Options["authSource"]
 		if c.User != "" {
 			u.User = url.User(c.User)
@@ -828,7 +961,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			u.Path = "/" // a database there is a filter: only what the archive has under that name would be restored
 			rename = []string{"--nsFrom=" + from + ".$coll$", "--nsTo=" + d + ".$coll$"}
 		}
-		args := append([]string{"--uri=" + u.String()}, rename...)
+		secure, err := mongoTLS(c)
+		if err != nil {
+			return nil, err
+		}
+		args := append(append([]string{"--uri=" + u.String()}, secure...), rename...)
 		if restore {
 			args = append(args, "--archive="+o.File)
 		} else {
@@ -847,23 +984,45 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 						return nil, err
 					}
 				}
-				if c.Password == "" {
-					return fin, nil
+				var temp []string
+				done := func(err error) error {
+					for _, f := range temp {
+						os.Remove(f)
+					}
+					return fin(err)
 				}
-				f, err := os.CreateTemp("", "manydb-mongo-*.yaml") // CreateTemp is 0600
-				if err != nil {
-					return nil, err
+				add := func(flag, pattern string, text []byte) error {
+					f, err := os.CreateTemp("", pattern) // CreateTemp is 0600
+					if err != nil {
+						return err
+					}
+					temp = append(temp, f.Name())
+					_, err = f.Write(text)
+					if e := f.Close(); err == nil {
+						err = e
+					}
+					cm.Args = append(cm.Args, flag+f.Name())
+					return err
 				}
-				_, err = f.WriteString("password: " + strconv.Quote(c.Password) + "\n")
-				if e := f.Close(); err == nil {
-					err = e
+				if c.Password != "" {
+					if err := add("--config=", "manydb-mongo-*.yaml", []byte("password: "+strconv.Quote(c.Password)+"\n")); err != nil {
+						return nil, done(err)
+					}
 				}
-				if err != nil {
-					os.Remove(f.Name())
-					return nil, err
+				if len(secure) > 0 && c.SSLCert != "" && c.SSLCert != c.SSLKey { // the tools want both in one file
+					cert, err := os.ReadFile(c.SSLCert)
+					if err != nil {
+						return nil, done(fmt.Errorf("ssl_cert: %w", err))
+					}
+					key, err := os.ReadFile(c.SSLKey)
+					if err != nil {
+						return nil, done(fmt.Errorf("ssl_key: %w", err))
+					}
+					if err := add("--sslPEMKeyFile=", "manydb-mongo-*.pem", slices.Concat(cert, []byte("\n"), key)); err != nil {
+						return nil, done(err)
+					}
 				}
-				cm.Args = append(cm.Args, "--config="+f.Name())
-				return func(err error) error { os.Remove(f.Name()); return fin(err) }, nil
+				return done, nil
 			}}
 		}
 		if restore {
@@ -910,6 +1069,14 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	j := jobs[cmd]
 	delete(jobs, cmd)
 	jobsMu.Unlock()
+	if j != nil && j.safe != nil {
+		if err := j.safe(ctx); err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return fmt.Errorf("%w: %w", errNotRestored, err)
+		}
+	}
 	if j != nil && j.note != "" {
 		out(j.note)
 	}

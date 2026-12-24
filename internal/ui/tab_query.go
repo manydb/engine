@@ -972,7 +972,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		t.focusResults = false
 		return nil
 	case "m":
-		rv.msgView = !rv.msgView
+		rv.msgView, rv.chart = !rv.msgView, false // one thing at a time takes the place of the rows
 		return nil
 	case "s":
 		if rv.msgView {
@@ -991,6 +991,9 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		t.ws.a.push(&textViewDlg{title: title, danger: rv.isErr, lines: strings.Split(marks(strings.ReplaceAll(rv.msg, "\r\n", "\n")), "\n"),
 			actions: []viewAction{{Key: "c", Label: "c: copy", Do: func() tea.Cmd { return setClip(rv.msg) }}}})
 		return nil
+	}
+	if why := t.rowsAway(); why != "" {
+		return t.ws.a.say("%s", why)
 	}
 	g := rv.grid
 	if g == nil {
@@ -1397,6 +1400,21 @@ func plural(n int, word string) string {
 // isText is whether the result shows text in place of rows: an error, the messages, or what a statement without rows did.
 func (rv *resultView) isText() bool { return rv.isErr || rv.msgView || !rv.hasRows }
 
+// rowsAway is what the current result shows in place of its rows and the key that goes back to them; "" = the rows.
+func (t *queryTab) rowsAway() string {
+	switch rv := t.curResult(); {
+	case rv == nil || rv.isErr || !rv.hasRows:
+	case rv.msgView:
+		return "the message is shown, not the rows: m goes back to them"
+	case rv.chart:
+		return "the chart is shown, not the rows: " + orDefault(t.chartKey(), "the chart action") + " goes back to them"
+	}
+	return ""
+}
+
+// chartKey toggles the chart.
+func (t *queryTab) chartKey() string { return boundKey(t.ws.a.d.Keys, keymap.Results, "chart") }
+
 // Hint is shown in the frame's bottom edge.
 func (t *queryTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
@@ -1404,7 +1422,11 @@ func (t *queryTab) Hint(th Theme) string {
 	}
 	// run, run all and the limit are on the run bar under the editor; the border carries the next steps
 	km := t.ws.a.d.Keys
-	return th.chips(boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query", boundKey(km, keymap.Editor, "beautify"), "beautify", boundKey(km, keymap.Editor, "explain"), "explain")
+	next := []string{boundKey(km, keymap.Global, "focus_down"), "results", boundKey(km, keymap.Editor, "add_to_queries"), "save query"}
+	if t.ws.caps.Editor == "sql" {
+		next = append(next, boundKey(km, keymap.Editor, "beautify"), "beautify")
+	}
+	return th.chips(append(next, boundKey(km, keymap.Editor, "explain"), "explain")...)
 }
 
 // resWidths are the widths of the result tabs, as resultsView draws them.
@@ -1481,7 +1503,7 @@ func (t *queryTab) resultsView(th Theme, W, H int) string {
 		}
 		lines = append(lines, "", "  "+th.Dim.Render("m: back to the rows   s: save as text"))
 	case rv.hasRows && rv.chart:
-		lines = append(lines, chartLines(th, rv, W, H)...)
+		lines = append(lines, chartLines(th, rv, t.chartKey(), W, H)...)
 	case rv.hasRows:
 		msgLine := rv.msg != "" && H > 3 // notices of a statement that also returned rows
 		rv.grid.W, rv.grid.H = W, H-boolInt(msgLine)

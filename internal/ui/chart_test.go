@@ -26,7 +26,7 @@ func TestM6ChartWithSeveralYColumns(t *testing.T) {
 		Rows: [][]any{{"jan", int64(3), int64(5)}, {"feb", int64(4), int64(1)}}}
 	rv := &resultView{raw: res, stmt: "-- barchart x: m, y: a, b\nselect 1"}
 	h := newHarness(t, nil)
-	out := stripANSI(strings.Join(chartLines(h.a.th, rv, 80, 20), "\n"))
+	out := stripANSI(strings.Join(chartLines(h.a.th, rv, "C-d g", 80, 20), "\n"))
 	for _, want := range []string{"█ a", "▓ b", "jan", "feb", "5"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("chart lacks %q:\n%s", want, out)
@@ -52,7 +52,7 @@ func TestChartNegativeValues(t *testing.T) {
 			}
 			res.Rows = append(res.Rows, row)
 		}
-		lines = strings.Split(stripANSI(strings.Join(chartLines(th, &resultView{raw: res, stmt: "-- " + kind + "chart x: m, y: " + strings.Join(y, ", ")}, W, 40), "\n")), "\n")[1:]
+		lines = strings.Split(stripANSI(strings.Join(chartLines(th, &resultView{raw: res, stmt: "-- " + kind + "chart x: m, y: " + strings.Join(y, ", ")}, "", W, 40), "\n")), "\n")[1:]
 		zero = -1
 		count := func(s string) (n int) {
 			for _, f := range seriesFill {

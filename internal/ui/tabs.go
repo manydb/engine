@@ -115,7 +115,9 @@ func (w *Workspace) saveTabs() {
 	if err := w.a.d.State.MergeOpenTabs(w.conn.Name, w.kept, out); err != nil {
 		w.a.toast, w.a.toastErr = "could not remember the open tabs: "+err.Error(), true
 		w.a.toastSeq++ // an older clear timer must not wipe this; it stays until the next toast (no cmd to return from close)
+		return
 	}
+	w.kept = append([]store.OpenTab{}, out...)
 }
 
 // restoreTabs reopens what saveTabs stored.

@@ -179,3 +179,29 @@ func TestReadableChangesNoMoreThanItMust(t *testing.T) {
 		t.Errorf("a readable colour changed to %v", got)
 	}
 }
+
+// Titles and key hints in the accent can be read on the page and the sidebar of every Ghostty theme that has a colour for it, and an accent of the user's own stays as it is.
+func TestAccentTextCanBeRead(t *testing.T) {
+	below := 0
+	for _, name := range config.GhosttyThemes() {
+		th := NewTheme(config.Theme{Name: name})
+		for what, st := range map[string]lipgloss.Style{"Accent": th.Accent, "Title": th.Title, "Key": th.Key} {
+			for _, ground := range []string{"window_bg", "sidebar_bg"} {
+				bg := lipgloss.Color(th.pal[ground])
+				if c := contrast(st.GetForeground(), bg); c < minContrast {
+					below++
+					if max(contrast(lipgloss.Color("#ffffff"), bg), contrast(lipgloss.Color("#000000"), bg)) > 5 {
+						t.Errorf("%s: %s has %.2f:1 on %s", name, what, c, ground)
+					}
+				}
+			}
+		}
+	}
+	if below > 6 {
+		t.Errorf("%d below %.1f:1", below, minContrast)
+	}
+	th := NewTheme(config.Theme{Name: "Rose Pine Dawn", Colors: map[string]string{"accent": "#ffcc00"}})
+	if want := lipgloss.Color("#ffcc00"); th.Accent.GetForeground() != want || th.Title.GetForeground() != want || th.Key.GetForeground() != want {
+		t.Error("the accent the user set must stay")
+	}
+}

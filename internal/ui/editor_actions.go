@@ -33,9 +33,9 @@ func (t *queryTab) reformat(pretty bool) tea.Cmd {
 		}
 	}
 	c := t.ws.a.d.Cfg.Editor
-	out := sqlfmt.Uglify(src, t.ws.caps.Dialect)
+	out := sqlfmt.Uglify(src, t.lexer())
 	if pretty {
-		out = sqlfmt.Beautify(src, sqlfmt.Options{Indent: c.Indent, Width: c.IndentWidth, Uppercase: c.UppercaseKeywords, Dialect: t.ws.caps.Dialect, IndentType: c.IndentType})
+		out = sqlfmt.Beautify(src, sqlfmt.Options{Indent: c.Indent, Width: c.IndentWidth, Uppercase: c.UppercaseKeywords, Dialect: t.lexer(), IndentType: c.IndentType})
 	}
 	t.ed.Replace(out)
 	return t.afterEdit()

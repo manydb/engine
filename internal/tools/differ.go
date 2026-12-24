@@ -107,6 +107,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				fail(*t, fmt.Errorf("it is a partition of %q, which is not partitioned here", t.Partition.Parent))
 			}
 		}
+		for _, p := range t.Partition.Inherits {
+			if d.old[tableKey(*t)] == nil && p.Schema == t.Schema && d.new[p.Schema+"\x00"+p.Name] == nil {
+				fail(*t, fmt.Errorf("it inherits from %q, which is not here", p.Name))
+			}
+		}
 		if ref := d.keyLeftOut(t); ref != "" {
 			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
 		}
@@ -118,6 +123,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		for _, p := range d.from {
 			if p.Partition.Parent != "" && parentKey(p) == tableKey(t) && d.new[tableKey(p)] != nil {
 				fail(t, fmt.Errorf("it is only here, and dropping it would drop its partition %q too, which stays", p.Name))
+			}
+			if len(p.Partition.Inherits) > 0 && slices.Contains(parentKeys(p), tableKey(t)) && d.new[tableKey(p)] != nil {
+				fail(t, fmt.Errorf("it is only here, and table %q, which stays, inherits from it", p.Name))
 			}
 		}
 	}
@@ -228,12 +236,29 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 				return d.new[ref] == nil // outside the diff: nothing to wait for
 			})
 		}
-		done[key] = true
+		heir := len(t.Partition.Inherits) > 0
+		if heir { // made when the tables it inherits from are as they should be
+			wait[key] = slices.ContainsFunc(parentKeys(t), func(p string) bool { return len(d.alterPlans[p]) > 0 || wait[p] })
+		}
+		done[key] = !wait[key]
 		sts, err := d.plan(nil, &now)
 		if err != nil {
 			return fail(t, err)
 		}
-		creates = append(creates, d.mark(plain(sts), d.createMarks(&t))...)
+		made := d.mark(plain(sts), d.createMarks(&t))
+		if wait[key] {
+			late = append(late, made...)
+		} else {
+			creates = append(creates, made...)
+		}
+		if heir { // a default or NOT NULL of its own in a column that comes from them
+			start, own := now, withOrig(now)
+			start.Columns = d.handed(&t)
+			if sts, err = d.plan(offline(start), &own); err != nil {
+				return fail(t, err)
+			}
+			late = append(late, plain(sts)...)
+		}
 		if len(now.ForeignKeys) != len(t.ForeignKeys) {
 			full := withOrig(t)
 			if sts, err = d.plan(offline(now), &full); err != nil {

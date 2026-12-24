@@ -1368,6 +1368,14 @@ func (t *tableTab) Discard() {
 	t.grid.DiscardPending()
 }
 
+// rowsAway is as queryTab.rowsAway. The structure has rows of its own, with the same actions.
+func (t *tableTab) rowsAway() string {
+	if t.view == viewDDL || t.view >= viewJSON {
+		return "the " + viewNames[t.view] + " is shown, not the rows: " + orDefault(t.keyFor("show_data"), "the Data view") + " goes back to them"
+	}
+	return ""
+}
+
 func (t *tableTab) Commit() tea.Cmd {
 	if t.view == viewStructure || t.view == viewIndex {
 		return t.commitStructure()

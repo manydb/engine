@@ -187,6 +187,9 @@ type Partition struct {
 	Foreign                     bool     // the partition is a foreign table
 	Indexes, ForeignKeys        []string // names of those that are part of Parent's (a foreign key also: of a key into a partitioned table)
 	Outside                     int      // how many partitions it has in other schemas
+
+	Inherits  []ObjRef // PostgreSQL: the tables this ordinary one inherits from, in their order
+	Inherited []string // the columns it has only from them: a change there reaches them, and no statement for this table can
 }
 
 // TablePartitioner is implemented by sessions whose tables can be partitioned.
@@ -381,6 +384,7 @@ type Statement struct {
 	Check    *RowCheck   `json:"-"` // set on a planned change of one row: how to tell that the row is gone
 	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
 	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
+	Undo     string      `json:"-"` // on an engine that keeps what is done when a later statement fails: takes this one back (see TakeBack)
 	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
 }
 
