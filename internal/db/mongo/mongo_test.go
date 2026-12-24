@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -269,6 +270,17 @@ func TestShellValues(t *testing.T) {
 	// replacing the shim's globals must not redirect it or crash the process (P1-45)
 	if f, err := sh.eval(`__finish = null; __print = null; delete __op; print("hi"); 7`); err != nil || f.V != int32(7) || len(sh.out) != 1 || sh.out[0] != "hi" {
 		t.Errorf("replaced globals: %+v %v %v", f, err, sh.out)
+	}
+	for _, js := range []string{`function f() { f() } f()`, `function f() { [1].forEach(f) } f()`, `var o = {toString: function () { return "" + o }}; "" + o`} { // without a limit they fill the memory
+		if _, err := sh.eval(js); err == nil || !strings.Contains(err.Error(), "call itself") {
+			t.Errorf("%s: %v", js, err)
+		}
+	}
+	if f, err := sh.eval(`(function f(n) { return n ? f(n - 1) + 1 : 0 })(5000)`); err != nil || f.V != int32(5000) {
+		t.Errorf("recursion with an end: %+v, %v", f, err)
+	}
+	if _, err := sh.eval("db" + strings.Repeat("()", 2_000_000)); err == nil || !strings.Contains(err.Error(), "too deep") {
+		t.Errorf("a chain of calls: %v", err)
 	}
 	if _, err := sh.eval(`db.`); err == nil {
 		t.Error("syntax error expected")

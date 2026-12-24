@@ -62,10 +62,13 @@ func SplitTerm(dialect, term, text string) (out []Stmt, terms []string) {
 // SplitPart is SplitTerm for the first part of a longer text. sure is how many of the statements are whole and stay as
 // they are whatever follows; the rest has to be split again with more text.
 func SplitPart(dialect, term, text string) (out []Stmt, terms []string, sure int) {
-	if rest, ok := strings.CutPrefix(text, BOM); ok {
+	defer stopPanic(func() { // one statement that nothing takes for a read
+		out, terms, sure = []Stmt{{Text: text, End: len(text)}}, []string{term}, 0
+	})
+	if rest := strings.TrimLeft(text, BOM); len(rest) < len(text) {
 		out, terms, sure = SplitPart(dialect, term, rest)
-		for i := range out {
-			out[i].Start, out[i].End = out[i].Start+len(BOM), out[i].End+len(BOM)
+		for i, marks := 0, len(text)-len(rest); i < len(out); i++ {
+			out[i].Start, out[i].End = out[i].Start+marks, out[i].End+marks
 		}
 		return out, terms, sure
 	}
@@ -237,6 +240,9 @@ func mongoStatementEnds(seg string, depth int, slash bool) bool {
 	}
 	if t := strings.TrimSpace(seg); strings.HasPrefix(t, "{") { // a command document
 		seg = "(" + t + "\n)"
+	}
+	if longChain(seg) {
+		return false
 	}
 	defer func() { recover() }() // a parser panic: not complete
 	_, err := goja.Parse("", seg)

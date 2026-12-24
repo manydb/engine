@@ -26,6 +26,10 @@ func TestResultSources(t *testing.T) {
 		{"postgres", `SELECT t.e AS f FROM (SELECT email AS e FROM users) t JOIN x ON true`, "f", "0"},
 		{"postgres", `SELECT name FROM a UNION ALL SELECT email FROM users`, "name", "0"},
 		{"postgres", `(SELECT name FROM a) UNION (SELECT email FROM users)`, "name", "0"},
+		{"postgres", `(SELECT id, email AS e FROM users LIMIT 2) ORDER BY 1`, "id,e", "1"},
+		{"postgres", `((SELECT name FROM a) UNION (SELECT email FROM users) LIMIT 3) OFFSET 1`, "name", "0"},
+		{"postgres", `WITH a AS (SELECT 1) (SELECT name FROM b UNION SELECT email FROM users) LIMIT 1`, "name", "0"},
+		{"mysql", `(SELECT id, name FROM users) LIMIT 1`, "id,name", ""},
 		{"postgres", `UPDATE users SET name = '' RETURNING id, email AS e`, "id,e", "1"},
 		{"postgres", `SELECT k.offset AS limit, k.offset, email AS e FROM k`, "limit,offset,e", "2"},
 		{"mysql", `SELECT offset, email e FROM k LIMIT 5`, "offset,e", "1"},
@@ -49,18 +53,37 @@ func TestResultSources(t *testing.T) {
 		{"influxql", `SELECT email AS e FROM air WHERE city = 'O\'Hare' AND note =~ /it's/`, "time,e", "1"},
 		{"influxql", "SELECT n -- '\r, email AS e FROM air", "time,n,e", "2"},
 		{"influxql", `SELECT n*1.5AS x, email AS e FROM air GROUP BY /it's/`, "time,x,e", "2"},
-		{"mysql", "SELECT 'unfinished", "a", ""},
 		{"postgres", "", "a", ""},
-		{"postgres", "SELECT (((", "a", ""},
 	} {
 		var got []string
-		for i, from := range ResultSources(c.dialect, c.stmt, strings.Split(c.names, ",")) {
+		sources, ok := ResultSources(c.dialect, c.stmt, strings.Split(c.names, ","))
+		if !ok {
+			t.Errorf("%s\n  cannot be followed", c.stmt)
+		}
+		for i, from := range sources {
 			if slices.ContainsFunc(from, func(s string) bool { return strings.EqualFold(s, "email") }) {
 				got = append(got, string(rune('0'+i)))
 			}
 		}
 		if strings.Join(got, ",") != c.hidden {
 			t.Errorf("%s\n  hides %v, want %s", c.stmt, got, c.hidden)
+		}
+	}
+}
+
+// What cannot be read or goes too deep is not followed, and the caller hides everything (#627).
+func TestResultSourcesNotCertain(t *testing.T) {
+	deep := strings.Repeat("(", 5000)
+	for _, stmt := range []string{"SELECT 'unfinished", "(SELECT id", "(SELECT id FROM t ORDER BY 1", "SELECT id FROM t UNION (SELECT email", deep, deep + "SELECT email FROM t" + strings.Repeat(") LIMIT 1", 5000), "SELECT * FROM " + strings.Repeat("(SELECT * FROM ", 1001) + "t" + strings.Repeat(")", 1001)} {
+		for _, d := range []string{"postgres", "mysql", "sqlite", "mssql", "duckdb", "influxql"} {
+			if _, ok := ResultSources(d, stmt, []string{"id"}); ok && d != "mssql" && d != "influxql" { // these two name everything in the text instead
+				t.Errorf("%s: %.60s is certain", d, stmt)
+			}
+		}
+	}
+	for _, stmt := range []string{"SELECT id, email AS e FROM t; -- done", "SELECT 1; SELECT id, email AS e FROM t"} {
+		if from, ok := ResultSources("postgres", stmt, []string{"id", "e"}); !ok || !slices.Contains(from[1], "email") {
+			t.Errorf("%s: %q %v", stmt, from, ok)
 		}
 	}
 }
@@ -72,7 +95,7 @@ func TestResultSourcesReadStringsLikeTheServer(t *testing.T) {
 		{"postgres", `SELECT E'a\'', email AS x, ''`}, {"postgres", "SELECT $$it's$$, email AS x, ''"}, {"postgres", "SELECT 1 /* /* */ ' */, email AS x, ''"}, {"postgres", "SELECT 1 -- '\r, email AS x, ''"}, {"postgres+escapes", `SELECT 'a\'', email AS x, ''`},
 		{"clickhouse", `SELECT 'a\'', email AS x, ''`}, {"oracle", "SELECT q'[it's]', email AS x, ''"}, {"bigquery", "SELECT '''it's''', email AS x, ''"}, {"mssql", "SELECT 1 /* /* */ ' */, email AS x, ''"}, {"sqlite", `SELECT 'a\', email AS x, ''`},
 	} {
-		if got := ResultSources(c[0], c[1], []string{"a", "x", "b"})[1]; !slices.Contains(got, "email") {
+		if got, ok := ResultSources(c[0], c[1], []string{"a", "x", "b"}); !ok || !slices.Contains(got[1], "email") {
 			t.Errorf("%s: %s: x comes from %q", c[0], c[1], got)
 		}
 	}
@@ -112,8 +135,8 @@ func TestResultSourcesInBatches(t *testing.T) {
 		{"snowflake", `DECLARE r RESULTSET DEFAULT (SELECT "email" AS e FROM users); BEGIN RETURN TABLE(r); END`, []string{"E"}},
 		{"snowflake", "WITH p AS PROCEDURE() RETURNS STRING AS BEGIN SELECT email INTO :x FROM users; RETURN x; END CALL p()", []string{"P"}},
 	} {
-		got := ResultSources(c.dialect, c.stmt, c.names)
-		if !slices.Contains(got[0], "email") {
+		got, ok := ResultSources(c.dialect, c.stmt, c.names)
+		if !ok || !slices.Contains(got[0], "email") {
 			t.Errorf("%s: the first column does not lead to email: %q", c.stmt, got)
 		}
 		if len(got) > 1 && slices.Contains(got[1], "email") {
