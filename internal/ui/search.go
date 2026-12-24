@@ -119,19 +119,21 @@ func (w *Workspace) openFiltered(ref db.ObjRef, f db.FilterSet) tea.Cmd {
 
 // searchField moves the grid cursor (and so the detail pane) to the best-matching column; [sidebar] matching
 // picks fuzzy or contains, like the sidebar search.
-func (t *tableTab) searchField() tea.Cmd {
-	t.ws.a.push(newForm("Search for field", []formField{{Key: "q", Label: "Field", Kind: fText}}, func(v map[string]string) tea.Cmd {
+func (t *tableTab) searchField() tea.Cmd { return searchField(t.ws, t.grid) }
+
+func searchField(ws *Workspace, g *Grid) tea.Cmd {
+	ws.a.push(newForm("Search for field", []formField{{Key: "q", Label: "Field", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		q := strings.TrimSpace(v["q"])
 		best, score := -1, -1
-		for i, c := range t.grid.Cols {
-			if s, ok := matchName(q, c.Name, t.ws.a.d.Cfg.Sidebar.Matching != "contains"); ok && s > score {
+		for i, c := range g.Cols {
+			if s, ok := matchName(q, c.Name, ws.a.d.Cfg.Sidebar.Matching != "contains"); ok && s > score {
 				best, score = i, s
 			}
 		}
 		if best < 0 {
-			return t.ws.a.say("no field matches %q", q)
+			return ws.a.say("no field matches %q", q)
 		}
-		t.grid.GoCol(best, false)
+		g.GoCol(best, false)
 		return nil
 	}))
 	return nil
