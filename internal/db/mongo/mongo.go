@@ -858,6 +858,14 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				unset = append(unset, bson.E{Key: kv.Col, Value: ""})
 				continue
 			}
+			if d, ok := kv.Val.(db.DocValue); ok { // the types of the old value do not matter
+				v, err := coerceSet(d, "", kv.Col)
+				if err != nil {
+					return nil, err
+				}
+				set = append(set, bson.E{Key: kv.Col, Value: v})
+				continue
+			}
 			typ, old := types[kv.Col], any(nil)
 			if v, ok := field(orig, kv.Col); ok && sameText(v, kv.Val) {
 				set = append(set, bson.E{Key: kv.Col, Value: v})

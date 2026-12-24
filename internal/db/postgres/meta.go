@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"manydb/internal/db"
 )
@@ -362,6 +364,32 @@ func (s *session) DDL(ctx context.Context, ref db.ObjRef) (string, error) {
 		return s.typeDDL(ctx, ref, qn)
 	}
 	return s.tableDDL(ctx, ref, qn)
+}
+
+// TablePartition reads how a table is partitioned and which table it is a partition of.
+func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partition, error) {
+	var p db.Partition
+	if s.crdb {
+		return p, nil
+	}
+	ref = s.ref(ref)
+	err := s.query(ctx, `SELECT coalesce(pg_get_partkeydef(c.oid), ''), coalesce(pn.nspname::text, ''), coalesce(pc.relname::text, ''),
+			CASE WHEN c.relispartition THEN coalesce(pg_get_expr(c.relpartbound, c.oid), '') ELSE '' END, c.relkind = 'f',
+			ARRAY(SELECT ic.relname::text FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = c.oid AND ic.relispartition),
+			ARRAY(SELECT k.conname::text FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.conparentid <> 0),
+			(SELECT count(*) FROM pg_inherits i JOIN pg_class ch ON ch.oid = i.inhrelid WHERE i.inhparent = c.oid AND ch.relispartition AND ch.relnamespace <> c.relnamespace)
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_inherits h ON h.inhrelid = c.oid AND c.relispartition LEFT JOIN pg_class pc ON pc.oid = h.inhparent LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		return r.Scan(&p.By, &p.ParentSchema, &p.Parent, &p.Bound, &p.Foreign, &p.Indexes, &p.ForeignKeys, &p.Outside)
+	})
+	if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) && (pe.Code == "42703" || pe.Code == "42883" || pe.Code == "42P01") { // a relative without that catalog
+		return db.Partition{}, nil
+	}
+	if err != nil {
+		return p, fmt.Errorf("partitions of %s: %w", ref.Name, err)
+	}
+	return p, nil
 }
 
 func (s *session) indexDefs(ctx context.Context, ref db.ObjRef) ([]string, error) {

@@ -174,6 +174,24 @@ type TableDef struct {
 	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
 	// TableSourcer). The other fields say the same, less exactly.
 	Source []string `json:"-"`
+	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
+	Partition Partition `json:"-"`
+}
+
+// Partition says how the engine spreads the rows of a table; the zero value is an ordinary one.
+type Partition struct {
+	By string // what follows PARTITION BY: with the partitions on MySQL, without them on PostgreSQL, where each is a table
+	// PostgreSQL: the table is a partition of Parent, for the rows of Bound (FOR VALUES ... or DEFAULT). Its columns are Parent's, but
+	// for defaults and NOT NULL.
+	ParentSchema, Parent, Bound string
+	Foreign                     bool     // the partition is a foreign table
+	Indexes, ForeignKeys        []string // names of those that are part of Parent's (a foreign key also: of a key into a partitioned table)
+	Outside                     int      // how many partitions it has in other schemas
+}
+
+// TablePartitioner is implemented by sessions whose tables can be partitioned.
+type TablePartitioner interface {
+	TablePartition(ctx context.Context, ref ObjRef) (Partition, error)
 }
 
 // TableSourcer is implemented by sessions that may keep the text of a table's definition; nil = the engine does not.
@@ -310,6 +328,10 @@ const (
 // an edited cell it says whether 5 is a number or a string, and holds what the engine's own JSON form has a spelling for,
 // such as {"$oid": "..."} or {"$ss": [...]}.
 type JSONValue string
+
+// DocValue is a value cut out of a Result.Docs document, in the engine's own JSON form: it is stored exactly as it was
+// there. A JSONValue may come from a program that knows no dates or 64-bit numbers, so the field's type helps to read it.
+type DocValue string
 
 // DocumentJSON reports whether an engine's rows are documents that Result.Docs holds in full and Plan takes back as
 // JSONValue cells: MongoDB, DynamoDB and Elasticsearch. Their JSON exports and imports use that form, so nothing is lost on
