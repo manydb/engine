@@ -90,6 +90,25 @@ func multiOp(s string, my bool) int {
 	return 0
 }
 
+// pgOpChars are the characters PostgreSQL makes operators of, its own and those of extensions (pgvector's <#>).
+const (
+	pgOpChars  = "+-*/<>=~!@#%^&|`?"
+	beforeMark = "<>=!+-*/%|"
+)
+
+// pgOp is the length of the operator with an @, # or ? in it at the start of s, 0 when there is none: a run of pgOpChars up to a
+// comment. The ? at the end of a=? and a||? is a placeholder.
+func pgOp(s string) int {
+	n := 0
+	for n < len(s) && strings.IndexByte(pgOpChars, s[n]) >= 0 && !strings.HasPrefix(s[n:], "--") && !strings.HasPrefix(s[n:], "/*") {
+		n++
+	}
+	if n < 2 || !strings.ContainsAny(s[:n], "@#?") || s[:n] == "@@" || strings.Trim(s[:n-1], beforeMark) == "" && s[n-1] == '?' {
+		return 0
+	}
+	return n
+}
+
 func isW(c byte) bool {
 	return c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c > 127
 }
@@ -114,6 +133,7 @@ func lex(s, lexer string) []tok {
 	my := dialect == "mysql" || dialect == "mariadb" || dialect == "clickhouse"
 	at := dialect == "mssql" // a<@b compares with a variable there
 	hash := dialect == "mssql" || dialect == "oracle"
+	pg := dialect == "postgres" || dialect == "duckdb"
 	w := func(c byte) bool { return isW(c) || hash && c == '#' }
 	// comments, strings, quoted names and regular expressions are what the engine takes for them
 	var whole []db.TextToken
@@ -196,6 +216,8 @@ func lex(s, lexer string) []tok {
 			i += len(tag) + strings.Index(s[i+len(tag):], tag) + len(tag)
 			add('q', st, i)
 			continue
+		case pg && pgOp(s[i:]) > 0:
+			i += pgOp(s[i:])
 		case c == '@' && strings.HasPrefix(s[i:], "@@"):
 			for i += 2; i < len(s) && (isW(s[i]) || s[i] == '.'); i++ {
 			}

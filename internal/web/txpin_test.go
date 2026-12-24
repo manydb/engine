@@ -59,7 +59,7 @@ func TestUseSchemaSetsTheSessionSchema(t *testing.T) {
 	if info := e.ok("POST", "/api/sessions/"+id+"/schema", map[string]any{"name": "other"}); info["schema"] != "other" || sf.cur != "other" {
 		t.Fatalf("schema switch: %v", info)
 	}
-	if info := e.ok("GET", "/api/sessions/"+id, nil); info["schema"] != "other" {
+	if info := e.ok("GET", "/api/sessions/"+id, nil); info["schema"] != "other" || info["schemaFixed"] != false {
 		t.Fatalf("a reload must see the switched schema: %v", info)
 	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/schema", map[string]any{"name": ""}, "tok"); code != 400 {

@@ -28,7 +28,10 @@ func userLabel(u db.User) string {
 
 func (w *Workspace) usersAction() tea.Cmd {
 	ua, ok := w.sess.(db.UserAdmin)
-	if !ok || !w.caps.Users {
+	if no, ok := w.refused("users"); ok {
+		return no
+	}
+	if !ok {
 		return w.a.say("user management is not supported by %s", w.conn.Driver)
 	}
 	if err := w.elsewhere(); err != nil {

@@ -16,6 +16,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/keymap"
+	"manydb/internal/menus"
 	"manydb/internal/safemode"
 )
 
@@ -31,14 +32,7 @@ type welcome struct {
 }
 
 // engineName is the display name on an engine tile; engineArt its four-line, eight-cell logo.
-var engineName = map[string]string{
-	config.Postgres: "Postgres", config.MySQL: "MySQL", config.MariaDB: "MariaDB", config.ClickHouse: "ClickHouse", config.Cassandra: "Cassandra",
-	config.DynamoDB: "DynamoDB", config.Redis: "Redis", config.Mongo: "MongoDB",
-	config.Redshift: "Redshift", config.Greenplum: "Greenplum", config.Vertica: "Vertica", config.SingleStore: "SingleStore",
-	config.Cockroach: "CockroachDB",
-	config.SQLite:    "SQLite", config.DuckDB: "DuckDB", config.MSSQL: "SQL Server", config.Oracle: "Oracle", config.Snowflake: "Snowflake", config.BigQuery: "BigQuery",
-	config.LibSQL: "libSQL", config.Turso: "Turso", config.D1: "Cloudflare D1", config.Athena: "Athena", config.Elastic: "Elasticsearch", config.InfluxDB: "InfluxDB",
-}
+var engineName = menus.EngineName
 
 var engineArt = map[string][]string{
 	"": { // all engines: a database cylinder
