@@ -112,7 +112,7 @@ var defaults = []def{
 	{"quit", "q", Global, "quit"},
 
 	{"run_current", "enter", Editor, "run current statement/selection"},
-	{"run_all", "alt+enter", Editor, "run all statements"},
+	{"run_all", "alt+enter", Editor, "run all statements/selection"},
 	{"cancel_query", ".", Editor, "cancel running query"},
 	{"beautify", "i", Editor, "beautify SQL"},
 	{"uglify", "I", Editor, "uglify SQL"},
