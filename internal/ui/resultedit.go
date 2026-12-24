@@ -94,13 +94,13 @@ func (t *queryTab) makeEditable(idx int) tea.Cmd {
 	})
 }
 
-func (t *queryTab) applyResultCols(m resultColsMsg) {
+func (t *queryTab) applyResultCols(m resultColsMsg) tea.Cmd {
 	if m.batch != t.batch || m.err != nil || m.idx >= len(t.res) {
-		return
+		return nil
 	}
 	rv := t.res[m.idx]
 	if rv.grid == nil {
-		return
+		return nil
 	}
 	t.ws.meta[m.ref] = m.cols
 	pk := map[string]bool{}
@@ -126,7 +126,13 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
 		rv.ref, rv.cols, rv.grid.Editable = &ref, m.cols, true
+		if keep := rv.keep; len(keep) > 0 {
+			rv.keep = nil
+			lost, gone := rv.grid.putBack(keep)
+			return t.ws.a.say("%s", orDefault(droppedEdits(lost, gone), rv.grid.afterReload(keep)))
+		}
 	}
+	return nil
 }
 
 func (t *queryTab) curResult() *resultView {
