@@ -251,6 +251,7 @@ func TestCursorIdleCapCancelAndClose(t *testing.T) {
 		db.CursorIdle = 300 * time.Millisecond
 		defer func() { db.CursorIdle = old }()
 		s = e.open()
+		t.Cleanup(func() { s.Exec(context.Background(), "DROP TABLE "+tbl, 0) }) // the session that made it is closed
 		_, c := openCursor(t, s, sel, 100)
 		for range 4 { // each page starts the wait again
 			time.Sleep(150 * time.Millisecond)

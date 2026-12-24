@@ -101,6 +101,12 @@ func TestImportOfFilesThatDoNotFit(t *testing.T) {
 	h.press("esc")
 	try("other.csv", "foo,bar\n1,2\n")
 	h.want("Skipped, customers has no column of that name: foo, bar")
+	h.press("right") // foo gets the first column of the table: the line is about bar now (#862)
+	h.want("has no column of that name: bar")
+	h.press("down", "right", "right")
+	h.wantNot("Skipped")
+	h.press("left", "left", "up", "left")
+	h.want("has no column of that name: foo, bar")
 	h.press("enter")
 	h.want("every file column is skipped")
 	if len(h.fake.applied) != 0 {

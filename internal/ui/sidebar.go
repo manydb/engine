@@ -1017,8 +1017,8 @@ func (s *sidebar) databasePicker(dbs []string) tea.Cmd {
 }
 
 func (s *sidebar) newDatabase() tea.Cmd {
-	if s.w.caps.NoDatabases || s.w.caps.NoNewDB {
-		return s.w.cannot("create a " + s.w.caps.DatabaseNoun)
+	if no, ok := s.w.refused("new_database"); ok {
+		return no
 	}
 	noun := s.w.caps.DatabaseNoun
 	mongo := s.w.caps.Dialect == "mongo"
