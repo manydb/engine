@@ -153,7 +153,7 @@ func TestNothingClosesTheTabThatIsSent(t *testing.T) {
 		"truncate":   func() { h.run("truncate") },
 		"discard":    func() { h.run("discard") },
 		"bulk update": func() {
-			h.pump(w.previewStatements("x", []db.Statement{{Text: "UPDATE t SET a = 1"}}, nil))
+			h.pump(w.previewStatements("x", nil, []db.Statement{{Text: "UPDATE t SET a = 1"}}, nil))
 			h.press("enter")
 		},
 	} {
