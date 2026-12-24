@@ -493,6 +493,7 @@ func restDiff(from, to Schema) (out NotPlanned) {
 		}
 		return keys, m
 	}
+	from.Objects, to.Objects = keySettings(from, to)
 	ak, a := index(from)
 	bk, b := index(to)
 	var kinds []string
@@ -543,6 +544,49 @@ func restDiff(from, to Schema) (out NotPlanned) {
 		out = append(out, kind+": "+strings.Join(parts, "; "))
 	}
 	return out
+}
+
+// keySettings are the objects of both sides, where the settings of a primary key, and of a UNIQUE constraint with a name that the server
+// made up, have the name of the same key in from. A UNIQUE constraint on both sides also says whether it is CLUSTERED when that differs:
+// a new one is planned as what it is, or named when alignUnique had to change it.
+func keySettings(from, to Schema) (a, b []db.SchemaObject) {
+	a, b = slices.Clone(from.Objects), slices.Clone(to.Objects)
+	for _, t := range to.Tables {
+		at := slices.IndexFunc(from.Tables, func(o db.TableDef) bool { return o.Name == t.Name })
+		if at < 0 {
+			continue
+		}
+		o := &from.Tables[at]
+		say := func(objs []db.SchemaObject, name, as, kind string) {
+			for i := range objs {
+				if x := &objs[i]; x.Kind == "index settings" && x.Table == t.Name && x.Name == name {
+					if x.Name = as; kind != "" {
+						x.Def = strings.TrimSuffix(kind+", "+x.Def, ", ")
+					}
+					return
+				}
+			}
+		}
+		for i, ix := range alignUnique(o, &t) {
+			if kindOf(ix) != kindOf(t.Indexes[i]) {
+				say(b, t.Indexes[i].Name, ix.Name, kindOf(t.Indexes[i]))
+				continue
+			}
+			for _, ox := range o.Indexes {
+				if ix.Primary && ox.Primary && !has(t.Indexes, func(x db.Index) bool { return x.Name == ox.Name }) {
+					say(b, ix.Name, ox.Name, "")
+				} else if !ix.Primary && !ox.Primary && ix.Name == ox.Name {
+					was, is := kindOf(ox), kindOf(ix)
+					if was == "" || is == "" || was == is || !sameList(ox.Columns, ix.Columns) {
+						was, is = "", ""
+					}
+					say(a, ox.Name, ox.Name, was)
+					say(b, t.Indexes[i].Name, ix.Name, is)
+				}
+			}
+		}
+	}
+	return a, b
 }
 
 // anySchema is a definition without the name of its schema, also inside of a function's body, so that two can be compared.
