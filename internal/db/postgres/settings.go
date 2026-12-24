@@ -7,6 +7,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -37,7 +38,7 @@ const (
 	settingsOwn = `
 	UNION ALL SELECT 'UNLOGGED', 'on' FROM c WHERE relpersistence = 'u'
 	UNION ALL SELECT 'WITH toast.' || split_part(o, '=', 1), substr(o, strpos(o, '=') + 1) FROM c JOIN pg_class t ON t.oid = c.reltoastrelid, unnest(t.reloptions) o
-	UNION ALL SELECT 'REPLICA IDENTITY', CASE relreplident WHEN 'f' THEN 'FULL' WHEN 'n' THEN 'NOTHING' ELSE 'USING INDEX' END FROM c WHERE relreplident <> 'd' AND relkind <> 'f'
+	UNION ALL SELECT 'REPLICA IDENTITY', CASE relreplident WHEN 'f' THEN 'FULL' WHEN 'n' THEN 'NOTHING' ELSE coalesce((SELECT CASE WHEN i.indisprimary THEN '` + keyIdentity + `' ELSE 'USING INDEX ' || x.relname END FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid WHERE i.indrelid = c.id AND i.indisreplident), 'NOTHING') END FROM c WHERE relreplident <> 'd' AND relkind <> 'f'
 	UNION ALL SELECT 'ACCESS METHOD', a.amname FROM c JOIN pg_am a ON a.oid = c.relam WHERE a.amname <> 'heap'
 	UNION ALL SELECT 'SERVER', s.srvname FROM c JOIN pg_foreign_table f ON f.ftrelid = c.id JOIN pg_foreign_server s ON s.oid = f.ftserver
 	UNION ALL SELECT split_part(o, '=', 1) || ' ' || a.attname, substr(o, strpos(o, '=') + 1) FROM c JOIN pg_attribute a ON a.attrelid = c.id AND NOT a.attisdropped, unnest(a.attoptions) o WHERE o LIKE 'n_distinct%'
@@ -45,6 +46,12 @@ const (
 	UNION ALL SELECT 'EXTENDED STATISTICS ' || e.stxname, trim(substr(split_part(pg_get_statisticsobjdef(e.oid), ' FROM ' || c.id::regclass, 1), length('CREATE STATISTICS ' || quote_ident(n.nspname) || '.' || quote_ident(e.stxname)) + 1))
 		FROM c JOIN pg_statistic_ext e ON e.stxrelid = c.id AND e.stxnamespace = c.relnamespace JOIN pg_namespace n ON n.oid = e.stxnamespace`
 )
+
+// major is the version of a PostgreSQL server, 0 when it is not known.
+func (s *session) major() int {
+	n, _ := strconv.Atoi(regexp.MustCompile(`^\d+`).FindString(s.version))
+	return n
+}
 
 func (s *session) settingsEngine() string {
 	if s.crdb {
@@ -111,9 +118,55 @@ func withOptions(n *db.TableDef, all bool) []db.Column {
 
 const rewrites = "this writes the whole table anew, and nobody can read it meanwhile"
 
+// keyIdentity is the replica identity by the index of the primary key, whose name is not compared.
+const keyIdentity = "USING INDEX of the primary key"
+
+// replicaByIndex sets the replica identity that uses an index, once plan has made it: before goes ahead of plan. A dropped index takes
+// the identity with it, and a column of the index in use cannot lose its NOT NULL.
+func replicaByIndex(o, n *db.TableDef, plan []db.Statement, pk constraint) (before, after []db.Statement, err error) {
+	const key = "REPLICA IDENTITY"
+	was, is := settingsOf(o)[key], settingsOf(n)[key]
+	if o != nil && (o.Settings == nil || n.Settings == nil || !n.Exact || o.Keep[key]) || n.Keep[key] || !strings.HasPrefix(was+is, "USING INDEX ") && !strings.HasPrefix(is, "USING INDEX ") {
+		return nil, nil, nil
+	}
+	tbl := qname(n.Schema, n.Name)
+	set := func(to string) []db.Statement {
+		return []db.Statement{stmt("ALTER TABLE " + tbl + " REPLICA IDENTITY " + to)}
+	}
+	if n.Partition.Parent != "" {
+		if was != is {
+			return nil, nil, db.LeftOut{{Part: key, Why: "its replica identity is " + sides(was, is) + ": the server chooses the names of the indexes that a partition gets from its table; set it by hand with ALTER TABLE … REPLICA IDENTITY"}}
+		}
+		return nil, nil, nil
+	}
+	if !strings.HasPrefix(is, "USING INDEX ") {
+		return set(cmp.Or(is, "DEFAULT")), nil, nil
+	}
+	i := slices.IndexFunc(n.Indexes, func(ix db.Index) bool { return is == keyIdentity && ix.Primary || is == "USING INDEX "+ix.Name })
+	if i < 0 {
+		return nil, nil, db.LeftOut{{Part: key, Why: "its replica identity is " + sides(was, is) + ", and that index is not in the plan: set it by hand with ALTER TABLE … REPLICA IDENTITY"}}
+	}
+	name := n.Indexes[i].Name
+	if n.Indexes[i].Primary {
+		if name = defaultKeyName(n.Name); o != nil && len(pkOf(o)) > 0 {
+			name = pkName(o, pk)
+		}
+	}
+	gone := func(st db.Statement) bool {
+		return st.Text == "DROP INDEX "+qname(n.Schema, name) || st.Text == "ALTER TABLE "+tbl+" DROP CONSTRAINT "+ident(name)
+	}
+	if was == is && !slices.ContainsFunc(plan, gone) {
+		return nil, nil, nil
+	}
+	if strings.HasPrefix(was, "USING INDEX ") && was != is && slices.ContainsFunc(plan, func(st db.Statement) bool { return strings.HasSuffix(st.Text, " DROP NOT NULL") }) {
+		before = set("DEFAULT")
+	}
+	return before, set("USING INDEX " + ident(name)), nil
+}
+
 // planSettings turns the settings of o into those of n: before goes ahead of the other changes of the table, after behind them. o is
 // nil for a new table, whose UNLOGGED and WITH are in its CREATE TABLE (see createdWith).
-func planSettings(o, n *db.TableDef, crdb bool) (before, after []db.Statement, err error) {
+func planSettings(o, n *db.TableDef, crdb bool, major int) (before, after []db.Statement, err error) {
 	was, is := settingsOf(o), settingsOf(n)
 	if o != nil && (o.Settings == nil || n.Settings == nil || !n.Exact) {
 		return nil, nil, nil
@@ -174,14 +227,14 @@ func planSettings(o, n *db.TableDef, crdb bool) (before, after []db.Statement, e
 			} else if seq := serialSeq(n, &c); seq != "" {
 				add("ALTER SEQUENCE " + seq + " " + strings.Join(set, " ") + restart + said)
 			}
-		case crdb && kind == "WITH":
+		case crdb && kind == "WITH" && strings.HasPrefix(name, "ttl"):
 			no(fmt.Sprintf("its storage parameter %s is %s, which a schema diff does not change on CockroachDB: a TTL deletes rows and brings a hidden column", name, sides(a, b)))
-		case crdb:
+		case crdb && kind != "WITH":
 			what := "its " + strings.ToLower(key)
 			if kind == "POLICY" {
 				what = "its policy " + ident(name)
 			}
-			no(fmt.Sprintf("%s is %s, which a schema diff does not change on CockroachDB: do it by hand", what, sides(a, b)))
+			no(fmt.Sprintf("%s is %s, which a schema diff does not change on CockroachDB: the server takes it only outside of a transaction, and a plan that stopped halfway could show rows to everybody; do it by hand", what, sides(a, b)))
 		case key == "UNLOGGED":
 			if o == nil {
 				continue
@@ -207,8 +260,7 @@ func planSettings(o, n *db.TableDef, crdb bool) (before, after []db.Statement, e
 				add(alter + "SET (" + name + " = " + lit(b) + ")" + said)
 			}
 		case key == "REPLICA IDENTITY":
-			if a == "USING INDEX" || b == "USING INDEX" {
-				no("its replica identity is " + sides(a, b) + ": set it by hand with ALTER TABLE … REPLICA IDENTITY, which names the index")
+			if strings.HasPrefix(a, "USING INDEX ") || strings.HasPrefix(b, "USING INDEX ") { // see replicaByIndex
 				continue
 			}
 			add(alter + "REPLICA IDENTITY " + cmp.Or(b, "DEFAULT"))
@@ -247,7 +299,21 @@ func planSettings(o, n *db.TableDef, crdb bool) (before, after []db.Statement, e
 			add(alter + "DISABLE ROW LEVEL SECURITY" + db.Remark("from then on whoever may read the table sees all of its rows"))
 		case key == "FORCED ROW SECURITY":
 			add(alter + map[bool]string{true: "FORCE", false: "NO FORCE"}[b != ""] + " ROW LEVEL SECURITY")
-		default: // ACCESS METHOD, SERVER, and what a newer server may bring
+		case key == "ACCESS METHOD":
+			switch {
+			case o == nil: // in its definition
+			case o.Partition.By != "":
+				no("its access method is " + sides(cmp.Or(a, "heap"), cmp.Or(b, "heap")) + ": a partitioned table has no rows of its own, and each partition has its own access method")
+			case major > 0 && major < 15:
+				no("its access method is " + sides(cmp.Or(a, "heap"), cmp.Or(b, "heap")) + ", which PostgreSQL changes from version 15 on: make a new table and copy the rows")
+			default:
+				said := rewrites
+				if b != "" {
+					said += "; the extension that brings " + b + " has to be here"
+				}
+				add(alter + "SET ACCESS METHOD " + ident(cmp.Or(b, "heap")) + db.Remark(said))
+			}
+		default: // SERVER, and what a newer server may bring
 			no(fmt.Sprintf("its %s is %s, which a schema diff does not change: do it by hand", strings.ToLower(key), sides(a, b)))
 		}
 	}
@@ -280,8 +346,11 @@ func createdWith(t *db.TableDef) (word, tail string) {
 			with = append(with, name+" = "+lit(is[key]))
 		}
 	}
+	if am := is["ACCESS METHOD"]; am != "" && !t.Keep["ACCESS METHOD"] {
+		tail = " USING " + ident(am)
+	}
 	if len(with) > 0 {
-		tail = " WITH (" + strings.Join(with, ", ") + ")"
+		tail += " WITH (" + strings.Join(with, ", ") + ")"
 	}
 	return word, tail
 }

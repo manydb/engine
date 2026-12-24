@@ -93,7 +93,7 @@ func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.S
 	fromT, tables, left := collations(from, to, tables, dialect)
 	fromT, toT, copied := copies(fromT, tables, dialect)
 	types := planEnums(from, to, dialect, true, false)
-	left = append(left, restDiff(from, types.others(to))...)
+	left = append(left, restDiff(types.others(from), types.others(to))...)
 	out, err := leaveOut(fromT, toT, dialect, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(fromT, to, plan, dialect, false, left)
 		d.types = types
@@ -121,6 +121,7 @@ type enumPlan struct {
 	made              []Step          // sequences, domains and other types that only to has, in the order they need each other
 	isMade            map[string]bool // by kind and name, as in SchemaObject
 	unmake            []Step          // what drops them again
+	change, back      []Step          // of sequences and domains that both have, and what turns them back
 }
 
 type missing struct {
@@ -230,7 +231,7 @@ func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
 }
 
 // makeOthers plans the sequences without an owner, the domains and the other types that only to has. One that needs what is not here
-// and not planned, or whose name something here has, is left to be named, and so is one whose definition is not all of it (a range).
+// and not planned, or whose name something here has, is left to be named, and so is a range with a function that needs the range itself.
 func (p *enumPlan) makeOthers(from, to Schema) {
 	taken, need := map[string]bool{}, func(o db.SchemaObject) *regexp.Regexp {
 		var q enumPlan
@@ -255,13 +256,16 @@ func (p *enumPlan) makeOthers(from, to Schema) {
 		here := slices.ContainsFunc(from.Objects, func(x db.SchemaObject) bool { return x.Kind == o.Kind && x.Name == o.Name })
 		switch {
 		case here:
-		case (o.Kind == "sequences" || o.Kind == "types and domains") && !strings.Contains(o.Def, " AS RANGE (") && !strings.HasSuffix(o.Def, " NOT VALID") && strings.HasPrefix(o.Def, "CREATE ") && !taken[o.Name] && !slices.ContainsFunc(from.Objects, func(x db.SchemaObject) bool { return x.Table == "" && x.Name == o.Name }):
+		case (o.Kind == "sequences" || o.Kind == "types and domains") && !strings.Contains(o.Def, ", CANONICAL = ") && !strings.HasSuffix(o.Def, " NOT VALID") && strings.HasPrefix(o.Def, "CREATE ") && !taken[o.Name] && !slices.ContainsFunc(from.Objects, func(x db.SchemaObject) bool { return x.Table == "" && x.Name == o.Name }):
 			o.Def = respell(o.Def, to.Name, from.Name)
 			wait = append(wait, o)
 		case o.Table == "":
 			name, _, isFn := strings.Cut(o.Name, "(")
 			var q enumPlan
 			q.miss(from.Name, map[bool]string{true: "function"}[isFn], name, "", "")
+			if isFn { // a range names its function without brackets
+				never = append(never, missing{re: need(db.SchemaObject{Name: name})})
+			}
 			never = append(never, q.missing...)
 		}
 	}
@@ -286,9 +290,115 @@ func (p *enumPlan) makeOthers(from, to Schema) {
 			break
 		}
 	}
+	for _, o := range wait {
+		never = append(never, missing{re: need(o)})
+	}
+	p.changeOthers(from, to, never)
 }
 
-// others is s without the objects that the plan makes.
+// changeOthers plans the sequences without an owner and the domains that both have and that differ, where the server changes them in place.
+func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
+	for _, y := range to.Objects {
+		i := slices.IndexFunc(from.Objects, func(x db.SchemaObject) bool { return x.Kind == y.Kind && x.Name == y.Name })
+		if i < 0 || y.Kind != "sequences" && y.Kind != "types and domains" {
+			continue
+		}
+		x, def := from.Objects[i], respell(y.Def, to.Name, from.Name)
+		if x.Def == def {
+			continue
+		}
+		var there, back []Step
+		name := db.PG.QualifiedName(db.ObjRef{Schema: from.Name, Name: y.Name})
+		if y.Kind == "sequences" {
+			there, back = sequenceChange(name, x.Def, def), sequenceChange(name, def, x.Def)
+		} else if a, ok := from.Domains[y.Name]; ok {
+			b, ok := to.Domains[y.Name]
+			if !ok {
+				continue
+			}
+			fix := func(s string) string { return respell(s, to.Name, from.Name) }
+			b.Base, b.Default, b.Checks = fix(b.Base), fix(b.Default), slices.Clone(b.Checks)
+			for k := range b.Checks {
+				b.Checks[k].Def = fix(b.Checks[k].Def)
+			}
+			b.Checks = alignChecks(a.Checks, b.Checks, func(a, b string) bool { return a == b })
+			if a.Base != b.Base || a.Inside && (a.NotNull != b.NotNull || len(domainChecks(a, b))+len(domainChecks(b, a)) > 0) {
+				continue // named
+			}
+			there, back = domainChange(name, a, b), domainChange(name, b, a)
+		}
+		if len(there) == 0 || has(there, func(s Step) bool { return has(never, func(m missing) bool { return m.re.MatchString(s.Text) }) }) {
+			continue
+		}
+		p.change, p.back = append(p.change, there...), append(back, p.back...)
+		p.isMade[y.Kind+"\x00"+y.Name] = true
+	}
+}
+
+var (
+	sequenceHead = regexp.MustCompile(`^CREATE SEQUENCE (?:(?:"(?:[^"]|"")*"|[^" .]+)\.)?(?:"(?:[^"]|"")*"|[^" .]+)`)
+	sequencePart = regexp.MustCompile(`(AS) \S+|(INCREMENT BY|MINVALUE|MAXVALUE|START WITH|CACHE) -?\d+|(CYCLE)`)
+)
+
+func sequenceChange(name, was, is string) []Step {
+	read := func(def string) map[string]string {
+		m := map[string]string{"CYCLE": "NO CYCLE"}
+		for _, x := range sequencePart.FindAllStringSubmatch(def[len(sequenceHead.FindString(def)):], -1) {
+			m[x[1]+x[2]+x[3]] = x[0]
+		}
+		return m
+	}
+	a, b := read(was), read(is)
+	typed := a["AS"] != "" && b["AS"] != "" && a["AS"] != b["AS"] // CockroachDB does not say the type
+	var set []string
+	limits := typed
+	for _, k := range []string{"AS", "INCREMENT BY", "MINVALUE", "MAXVALUE", "START WITH", "CACHE", "CYCLE"} {
+		if k == "AS" && !typed || a[k] == b[k] && !(typed && strings.HasSuffix(k, "VALUE")) { // a new type brings limits of its own
+			continue
+		}
+		set, limits = append(set, b[k]), limits || strings.HasSuffix(k, "VALUE")
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	text := "ALTER SEQUENCE " + name + " " + strings.Join(set, " ")
+	if limits {
+		text += db.Remark("the server refuses it while the number the sequence is at is outside of the new limits")
+	}
+	return []Step{{Statement: db.Statement{Text: text}}}
+}
+
+// domainChecks are the CHECKs of a that b does not have.
+func domainChecks(a, b db.Domain) []db.Check {
+	return filter(a.Checks, func(c db.Check) bool { return !slices.Contains(b.Checks, c) })
+}
+
+func domainChange(name string, a, b db.Domain) (out []Step) {
+	add := func(text string, marks ...Mark) {
+		out = append(out, Step{Statement: db.Statement{Text: "ALTER DOMAIN " + name + " " + text}, Marks: marks})
+	}
+	for _, c := range domainChecks(a, b) {
+		add("DROP CONSTRAINT " + db.PG.Quote(c.Name))
+	}
+	switch {
+	case a.Default == b.Default:
+	case b.Default == "":
+		add("DROP DEFAULT")
+	default:
+		add("SET DEFAULT " + b.Default)
+	}
+	if a.NotNull && !b.NotNull {
+		add("DROP NOT NULL")
+	} else if b.NotNull && !a.NotNull {
+		add("SET NOT NULL", Mark{MayFail, "the domain becomes NOT NULL, which is refused while a column of it holds NULL"})
+	}
+	for _, c := range domainChecks(b, a) {
+		add("ADD CONSTRAINT "+db.PG.Quote(c.Name)+" "+c.Def, Mark{MayFail, "refused while a column of the domain holds a value that breaks the rule"})
+	}
+	return out
+}
+
+// others is s without the objects that the plan makes or changes.
 func (p *enumPlan) others(s Schema) Schema {
 	s.Objects = filter(s.Objects, func(o db.SchemaObject) bool { return !p.isMade[o.Kind+"\x00"+o.Name] })
 	return s
@@ -327,18 +437,18 @@ func (p *enumPlan) needs(sts []db.Statement) error {
 // around puts the types before the tables that need them, and drops them after those are gone. A type that a table left out still
 // uses stays without a word: the table is named.
 func (p *enumPlan) around(d *differ, keep, drops []Step) (k, g []Step) {
-	first := slices.Concat(p.create, p.add, p.made)
+	first := slices.Concat(p.create, p.add, p.made, p.change)
 	for i, s := range p.add {
 		value, _, _ := strings.Cut(s.Text[strings.Index(s.Text, " ADD VALUE ")+len(" ADD VALUE "):], "' ")
 		value = strings.TrimSuffix(value, "'") + "'::"
-		if has(slices.Concat(p.made, keep), func(k Step) bool { return strings.Contains(k.Text, value) }) {
+		if has(slices.Concat(p.made, p.change, keep), func(k Step) bool { return strings.Contains(k.Text, value) }) {
 			at := len(p.create) + i
 			first[at].Marks = append(slices.Clone(first[at].Marks), Mark{Note, "a statement below uses the value, which PostgreSQL refuses in the transaction that adds it: run this one before the others and commit"})
 		}
 	}
 	last := drops
 	if d.down {
-		last = append(last[:len(last):len(last)], p.unmake...)
+		last = slices.Concat(last, p.back, p.unmake)
 	}
 	for i, s := range p.drop {
 		if !has(d.to, func(t db.TableDef) bool {

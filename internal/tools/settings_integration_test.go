@@ -116,10 +116,14 @@ func TestTableSettingsPostgres(t *testing.T) {
 // What stays as it is has a reason, stops nothing else, and is the same in the second diff.
 func TestTableSettingsNamedPostgres(t *testing.T) {
 	const env, url = "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
-	s, a, b := ownPair(t, env, url, `CREATE TABLE x (id int PRIMARY KEY, y int); CREATE TABLE y (id int PRIMARY KEY REFERENCES x); ALTER TABLE x ADD CONSTRAINT xy FOREIGN KEY (y) REFERENCES y; CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE p (id int) PARTITION BY LIST (id); CREATE TABLE f (id int)`,
-		`CREATE UNLOGGED TABLE x (id int PRIMARY KEY, y int); CREATE UNLOGGED TABLE y (id int PRIMARY KEY REFERENCES x); ALTER TABLE x ADD CONSTRAINT xy FOREIGN KEY (y) REFERENCES y; COMMENT ON TABLE x IS 'c'; CREATE TABLE r (id int PRIMARY KEY); ALTER TABLE r REPLICA IDENTITY USING INDEX r_pkey, SET (fillfactor = 50);
-		CREATE UNLOGGED TABLE p (id int) PARTITION BY LIST (id); CREATE TABLE f (id int); ALTER TABLE f ENABLE ROW LEVEL SECURITY; CREATE FUNCTION may(int) RETURNS bool LANGUAGE sql AS 'SELECT true'; CREATE POLICY pp ON f USING (may(id)); CREATE TABLE n (id int PRIMARY KEY); ALTER TABLE n REPLICA IDENTITY USING INDEX n_pkey; COMMENT ON TABLE n IS 'n'`)
-	stays := []string{"p: it is logged here and unlogged in the other schema", "r: its replica identity is not set here and USING INDEX in the other schema", "f: it needs the function may", "x: whether it is UNLOGGED is left as it is", "y: whether it is UNLOGGED is left as it is", "n: its replica identity", "functions and procedures: only in the other schema"}
+	s, a, b := ownPair(t, env, url, `CREATE TABLE r (id int PRIMARY KEY); CREATE TABLE p (id int) PARTITION BY LIST (id); CREATE TABLE f (id int); CREATE TABLE q (id int PRIMARY KEY) PARTITION BY LIST (id); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1);
+		CREATE DOMAIN held AS int; CREATE TABLE holds (h held[]); CREATE DOMAIN based AS int; CREATE TYPE span AS RANGE (SUBTYPE = int); CREATE TYPE pair AS (a int)`,
+		`CREATE TABLE r (id int PRIMARY KEY); ALTER TABLE r SET (fillfactor = 50);
+		CREATE UNLOGGED TABLE p (id int) PARTITION BY LIST (id); CREATE TABLE f (id int); ALTER TABLE f ENABLE ROW LEVEL SECURITY; CREATE FUNCTION may(int) RETURNS bool LANGUAGE sql AS 'SELECT true'; CREATE POLICY pp ON f USING (may(id));
+		CREATE TABLE q (id int PRIMARY KEY) PARTITION BY LIST (id); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (1); ALTER TABLE q1 REPLICA IDENTITY USING INDEX q1_pkey; COMMENT ON TABLE q1 IS 'n';
+		CREATE DOMAIN held AS int CHECK (VALUE > 0); CREATE TABLE holds (h held[]); CREATE DOMAIN based AS bigint; CREATE TYPE span AS RANGE (SUBTYPE = bigint); CREATE TYPE pair AS (a int, b int);
+		CREATE FUNCTION far(int, int) RETURNS float8 LANGUAGE sql IMMUTABLE AS 'SELECT 1.0::float8'; CREATE TYPE measured AS RANGE (SUBTYPE = int, SUBTYPE_DIFF = far)`)
+	stays := []string{"p: it is logged here and unlogged in the other schema", "f: it needs the function may", "q1: its replica identity is not set here and USING INDEX of the primary key in the other schema", "functions and procedures: only in the other schema", "types and domains: only in the other schema: measured; different: based, held, pair, span"}
 	sts, left := compared(t, s, schemaOf(t, s, a), schemaOf(t, s, b))
 	all := strings.Join(left, "\n")
 	t.Log(strings.Join(texts(sts), "\n"), "\n", all)
@@ -131,8 +135,85 @@ func TestTableSettingsNamedPostgres(t *testing.T) {
 	if err := s.Apply(context.Background(), sts); err != nil {
 		t.Fatal(err)
 	}
-	if again, l := compared(t, s, schemaOf(t, s, a), schemaOf(t, s, b)); len(again) > 0 || len(l) != len(left) || len(sts) != 4 {
+	if again, l := compared(t, s, schemaOf(t, s, a), schemaOf(t, s, b)); len(again) > 0 || len(l) != len(left) || len(left) != len(stays) || len(sts) != 2 {
 		t.Errorf("the second diff: %q\n%s", texts(again), l)
+	}
+}
+
+// #971: a replica identity by an index, another access method, two unlogged tables that reference each other, and sequences, domains and
+// ranges, all changed where they are.
+func TestMoreSettingsPostgres(t *testing.T) {
+	const env, url = "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+	ctx, name := context.Background(), fmt.Sprintf("qa8_settings_%d", rand.IntN(1e9))
+	admin := openURL(t, env, url)
+	exec(t, admin, "CREATE DATABASE "+name) // an access method belongs to its database
+	t.Cleanup(func() { admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)", 0) })
+	s := openURL(t, env, url)
+	if err := s.UseDatabase(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	forms := []string{"", "ALTER TABLE %[1]s REPLICA IDENTITY USING INDEX %[1]s_pkey", "ALTER TABLE %[1]s REPLICA IDENTITY USING INDEX \"%[1]s q\"", "ALTER TABLE %[1]s REPLICA IDENTITY FULL", "ALTER TABLE %[1]s SET ACCESS METHOD heap2", "ALTER TABLE %[1]s SET ACCESS METHOD heap2, SET (fillfactor = 60); ALTER TABLE %[1]s SET UNLOGGED"}
+	const table = `CREATE TABLE %[1]s (id int PRIMARY KEY, q int NOT NULL, name text); CREATE UNIQUE INDEX "%[1]s q" ON %[1]s (q); `
+	from, to := "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler; ", ""
+	for i, a := range forms {
+		for k, b := range forms {
+			n := fmt.Sprintf("t%d%d", i, k)
+			from += fmt.Sprintf(table+a+"; INSERT INTO %[1]s VALUES (1, 2, 'x'), (3, 4, 'y'); ", n)
+			to += fmt.Sprintf(table+b+"; ", n)
+		}
+		from += fmt.Sprintf(table+a+"; ", fmt.Sprint("gone", i))
+		to += fmt.Sprintf(table+a+"; ", fmt.Sprint("new", i))
+	}
+	from += `CREATE TABLE same (id int CONSTRAINT my_key PRIMARY KEY, q int NOT NULL); CREATE UNIQUE INDEX same_i ON same (q); ALTER TABLE same REPLICA IDENTITY USING INDEX same_i; INSERT INTO same VALUES (1, 2);
+		CREATE TABLE keyed (id int CONSTRAINT my_key2 PRIMARY KEY, q int NOT NULL); ALTER TABLE keyed REPLICA IDENTITY USING INDEX my_key2; INSERT INTO keyed VALUES (1, 2);
+		CREATE TABLE loose (id int PRIMARY KEY, q int NOT NULL CONSTRAINT loose_u UNIQUE); ALTER TABLE loose REPLICA IDENTITY USING INDEX loose_u; INSERT INTO loose VALUES (1, 2); CREATE TABLE late (id int NOT NULL, v text); INSERT INTO late VALUES (1, 'v');
+		CREATE TABLE x (id int PRIMARY KEY, y int); CREATE TABLE y (id int PRIMARY KEY REFERENCES x); ALTER TABLE x ADD CONSTRAINT xy FOREIGN KEY (y) REFERENCES y; INSERT INTO x VALUES (1, NULL); INSERT INTO y VALUES (1); UPDATE x SET y = 1;
+		CREATE UNLOGGED TABLE v (id int PRIMARY KEY, w int); CREATE UNLOGGED TABLE w (id int PRIMARY KEY REFERENCES v); ALTER TABLE v ADD CONSTRAINT vw FOREIGN KEY (w) REFERENCES w; INSERT INTO v VALUES (1, NULL); INSERT INTO w VALUES (1); UPDATE v SET w = 1;
+		CREATE SEQUENCE "Free one" INCREMENT BY 2; CREATE SEQUENCE down INCREMENT BY -1 MINVALUE -50 MAXVALUE 9 START WITH 5; CREATE SEQUENCE typed AS int CYCLE; SELECT nextval('typed'), nextval('"Free one"'), nextval('down');
+		CREATE DOMAIN "Amount" AS int DEFAULT 1 CONSTRAINT pos CHECK (VALUE > 0) CONSTRAINT stays CHECK (VALUE < 1000); CREATE DOMAIN plain AS text; CREATE TABLE uses (a "Amount", p plain); INSERT INTO uses VALUES (5, 'x'); CREATE DOMAIN kept AS int CONSTRAINT one CHECK (VALUE > 0); CREATE TABLE inside (k kept[])`
+	to += `CREATE TABLE same (id int PRIMARY KEY, q int NOT NULL); CREATE UNIQUE INDEX same_i ON same (q) WITH (fillfactor = 70); ALTER TABLE same REPLICA IDENTITY USING INDEX same_i;
+		CREATE TABLE keyed (id int, q int NOT NULL, CONSTRAINT other PRIMARY KEY (id, q)); ALTER TABLE keyed REPLICA IDENTITY USING INDEX other;
+		CREATE TABLE loose (id int PRIMARY KEY, q int CONSTRAINT loose_u UNIQUE); ALTER TABLE loose REPLICA IDENTITY USING INDEX loose_pkey; CREATE TABLE late (id int PRIMARY KEY, v text); ALTER TABLE late REPLICA IDENTITY USING INDEX late_pkey;
+		CREATE UNLOGGED TABLE x (id int PRIMARY KEY, y int); CREATE UNLOGGED TABLE y (id int PRIMARY KEY REFERENCES x); ALTER TABLE x ADD CONSTRAINT xy FOREIGN KEY (y) REFERENCES y;
+		CREATE TABLE v (id int PRIMARY KEY, w int); CREATE TABLE w (id int PRIMARY KEY REFERENCES v); ALTER TABLE v ADD CONSTRAINT vw FOREIGN KEY (w) REFERENCES w;
+		CREATE SEQUENCE "Free one" INCREMENT BY 3 MAXVALUE 900 CACHE 5 CYCLE; CREATE SEQUENCE down MINVALUE -7 START WITH 7; CREATE SEQUENCE typed AS bigint START WITH 4;
+		CREATE SEQUENCE more; CREATE DOMAIN "Amount" AS int DEFAULT nextval('more') NOT NULL CONSTRAINT pos CHECK (VALUE > 1) CONSTRAINT other_name CHECK (VALUE < 1000); CREATE DOMAIN plain AS text DEFAULT 'it''s'; CREATE TABLE uses (a "Amount", p plain); CREATE DOMAIN kept AS int DEFAULT 3 CONSTRAINT two CHECK (VALUE > 0); CREATE TABLE inside (k kept[]);
+		CREATE TYPE "Span" AS RANGE (SUBTYPE = float8, SUBTYPE_DIFF = float8mi); CREATE TYPE words AS RANGE (SUBTYPE = text, COLLATION = "C", SUBTYPE_OPCLASS = text_pattern_ops, MULTIRANGE_TYPE_NAME = many_words); CREATE TYPE amounts AS RANGE (SUBTYPE = "Amount");
+		CREATE TABLE ranges (s "Span" DEFAULT '[1,2)', w words, m many_words, a amounts)`
+	names := []string{"one", "two"}
+	for i, ddl := range []string{from, to} {
+		exec(t, s, "CREATE SCHEMA "+names[i])
+		if err := s.(db.SchemaSetter).SetSchema(ctx, names[i]); err != nil {
+			t.Fatal(err)
+		}
+		runScript(t, s, ddl)
+	}
+	if err := s.(db.SchemaSetter).SetSchema(ctx, "one"); err != nil {
+		t.Fatal(err)
+	}
+	rows := func() (out string) {
+		for _, n := range []string{"t04", "t12", "t45", "t50", "same", "keyed", "loose", "late", "x", "y", "v", "w", "uses"} {
+			out += fmt.Sprint(n, exec(t, s, "SELECT * FROM "+n+" ORDER BY 1").Rows)
+		}
+		return out
+	}
+	was := rows()
+	m := thereAndBack(t, s, s, "one", "two")
+	if now := rows(); now != was || !strings.Contains(was, "x[[1 1]]") {
+		t.Errorf("the rows were %s and are %s", was, now)
+	}
+	if err := s.Apply(ctx, statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	if now := rows(); now != was {
+		t.Errorf("after up the rows are %s", now)
+	}
+	const state = `SELECT c.relname, c.relreplident, c.relpersistence, a.amname, (SELECT count(*) FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident) FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relkind = 'r' AND c.relnamespace = '%s'::regnamespace ORDER BY 1`
+	if a, b := fmt.Sprint(exec(t, s, fmt.Sprintf(state, "one")).Rows), fmt.Sprint(exec(t, s, fmt.Sprintf(state, "two")).Rows); a != b {
+		t.Errorf("the tables are\n%s\nwant\n%s", a, b)
+	}
+	if got := fmt.Sprint(exec(t, s, `SELECT nextval('"Free one"'), nextval('typed')`).Rows); got != "[[4 2]]" { // the numbers go on
+		t.Error(got)
 	}
 }
 
@@ -151,7 +232,7 @@ func TestTableSettingsCockroach(t *testing.T) {
 			to += strings.Replace(fmt.Sprintf(table, n, b[0], b[1], b[2]), "q int", "q int, more int DEFAULT 4", 1)
 		}
 	}
-	s, a, b := ownPair(t, env, url, from+"CREATE TABLE ttl (id int PRIMARY KEY)", to+fmt.Sprintf(table, "fresh", " (START 100 INCREMENT 7)", " (MINVALUE -5)", "'n'")+"CREATE TABLE ttl (id int PRIMARY KEY) WITH (ttl_expire_after = '3 days'); ALTER TABLE ttl ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON ttl USING (id > 1); COMMENT ON TABLE ttl IS 'x'; CREATE SEQUENCE free START 5 INCREMENT 3;")
+	s, a, b := ownPair(t, env, url, from+"CREATE TABLE ttl (id int PRIMARY KEY); CREATE TABLE par (id int PRIMARY KEY) WITH (exclude_data_from_backup = true); INSERT INTO par VALUES (1); CREATE SEQUENCE twice INCREMENT 2; SELECT nextval('twice')", to+fmt.Sprintf(table, "fresh", " (START 100 INCREMENT 7)", " (MINVALUE -5)", "'n'")+"CREATE TABLE ttl (id int PRIMARY KEY) WITH (ttl_expire_after = '3 days'); ALTER TABLE ttl ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON ttl USING (id > 1); COMMENT ON TABLE ttl IS 'x'; CREATE SEQUENCE free START 5 INCREMENT 3; CREATE TABLE par (id int PRIMARY KEY, more int DEFAULT 4) WITH (sql_stats_automatic_collection_enabled = false); CREATE TABLE npar (id int PRIMARY KEY) WITH (exclude_data_from_backup = true); CREATE SEQUENCE twice INCREMENT 5 MAXVALUE 70 START 2;")
 	thereAndBack(t, s, s, a, b, "its policy", "its row security", "its storage parameter ttl ", "its storage parameter ttl_expire_after")
 	runScript(t, s, "INSERT INTO t01 (q) VALUES (2)")
 	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t01 ORDER BY q").Rows); got != "[[1 1 1] [2 2 2]]" {

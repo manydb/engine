@@ -834,7 +834,7 @@ func (s *session) typeDDL(ctx context.Context, ref db.ObjRef, qn string) (string
 		return "CREATE TYPE " + qn + " AS (" + strings.Join(attrs, ", ") + ");", err
 	case "d":
 		d, err := s.strings(ctx, `SELECT format_type(t.typbasetype, t.typtypmod)`+s.ownCollation("t.typcollation", "t.typbasetype")+` || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END
-				|| coalesce(' DEFAULT ' || coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault), '') || coalesce((SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY c.conname) FROM pg_constraint c WHERE c.contypid = t.oid), '')
+				|| coalesce(' DEFAULT ' || coalesce(pg_get_expr(t.typdefaultbin, 0), t.typdefault), '') || coalesce((SELECT ' ' || string_agg(pg_get_constraintdef(c.oid), ' ' ORDER BY pg_get_constraintdef(c.oid)) FROM pg_constraint c WHERE c.contypid = t.oid), '')
 			FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = $1 AND t.typname = $2`, ref.Schema, ref.Name)
 		if err != nil || len(d) == 0 {
 			return "", notFound("domain definition of "+ref.Name, err)

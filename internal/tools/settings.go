@@ -169,8 +169,21 @@ func (d *differ) logOrder() []db.TableDef {
 	return append(off, depOrder(on)...)
 }
 
-// logRefusals finds the tables that cannot become logged or unlogged because of a foreign key: the other table does not, or two
-// tables reference each other.
+// logCircle: the key stands between two tables that both become logged, or both unlogged, and that reference each other, so that no
+// order suits it. It is dropped before and added again after them.
+func (d *differ) logCircle(owner string, fk db.ForeignKey) bool {
+	ref := d.refKey(owner, fk)
+	if d.dialect != "postgres" || ref == owner || !d.logChanges(owner) || !d.logChanges(ref) || d.unlogged(owner) != d.unlogged(ref) {
+		return false
+	}
+	at := map[string]int{}
+	for i, t := range d.logOrder() {
+		at[tableKey(t)] = i
+	}
+	return (at[owner] > at[ref]) == d.unlogged(owner)
+}
+
+// logRefusals finds the tables that cannot become logged or unlogged because of a foreign key: the other table does not.
 func (d *differ) logRefusals(no refusals) {
 	if d.dialect != "postgres" {
 		return
@@ -190,11 +203,7 @@ func (d *differ) logRefusals(no refusals) {
 			if ref == key || d.new[ref] == nil {
 				continue
 			}
-			// a key that is there meanwhile, between two tables that change in the wrong order
-			circle := at[key] > 0 && at[ref] > 0 && (at[key] > at[ref]) == d.unlogged(key) && findFK(d.old[key].ForeignKeys, fk) != nil && !d.touched(key, fk)
 			switch wrong := !d.unlogged(key) && d.unlogged(ref); {
-			case circle:
-				refuse(key, fmt.Sprintf("it and %q reference each other, and a logged table cannot reference an unlogged one; drop the foreign key %q first", fk.RefTable, fk.Name))
 			case wrong && at[key] > 0:
 				refuse(key, fmt.Sprintf("it references %q, which stays UNLOGGED", fk.RefTable))
 			case wrong && at[ref] > 0:
