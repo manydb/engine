@@ -629,6 +629,10 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.shut(m.o)
 			return a, nil
 		}
+		if on := [2]string{w.home(), w.homeSchema()}; on != m.on { // a USE or the schema picker moved the workspace while it was being opened
+			a.shut(m.o)
+			return a, a.fail(fmt.Errorf("not reconnected: the workspace moved from %s to %s meanwhile; reconnect again", dotted(m.on), dotted(on)))
+		}
 		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()

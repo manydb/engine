@@ -192,11 +192,21 @@ func mergeFKs(cols []db.Column, fks []db.ForeignKey) []db.Column {
 // forget drops cached metadata: one object, or everything when ref is nil.
 func (w *Workspace) forget(ref *db.ObjRef) {
 	if ref == nil {
+		w.forgetNames()
 		w.meta = map[db.ObjRef][]db.Column{}
 		w.gen++
 		return
 	}
 	delete(w.meta, *ref)
+}
+
+// forgetNames drops what completion knows by name only: the name may be another table now.
+func (w *Workspace) forgetNames() {
+	for _, t := range w.tabs {
+		if q := queryOf(t); q != nil {
+			q.cols, q.schemaObjs, q.loading = map[string][]string{}, map[string][]db.Object{}, map[string]bool{}
+		}
+	}
 }
 
 func (w *Workspace) close() {
@@ -306,7 +316,11 @@ func (w *Workspace) route(m wsMsg) tea.Cmd {
 	if pm, ok := m.msg.(plannedMsg); ok { // whatever the generation: it checks by itself, and says when nothing was sent
 		return w.planned(pm)
 	}
-	if _, apply := m.msg.(applyDoneMsg); !apply && m.gen != w.gen {
+	switch m.msg.(type) {
+	case applyDoneMsg, dbSwitchedMsg, schemaSetMsg: // the session has moved, whatever was read again meanwhile
+		m.gen = w.gen
+	}
+	if m.gen != w.gen {
 		if qd, ok := m.msg.(queryDoneMsg); ok { // the run it belonged to is gone: free the tab instead of leaving it "running"
 			qd.drop()
 			for _, t := range w.tabs {
@@ -1249,15 +1263,12 @@ func (w *Workspace) reconnect() tea.Cmd {
 			return w.a.say("already reconnecting (cancel_queries stops it)")
 		}
 		c.Database = w.home() // come back to the database that is open now, not the configured one
-		connect, schema := w.a.d.Connect, w.sess.CurrentSchema()
-		if w.away != nil {
-			schema = w.sb.schema
-		}
+		connect, schema := w.a.d.Connect, w.homeSchema()
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		w.reconnCancel = cancel
 		return tea.Batch(w.a.say("reconnecting to %s…", c.Name), func() tea.Msg {
 			o, err := reopen(ctx, connect, c, schema)
-			return reconnectedMsg{ws: w.id, idx: idx, o: o, err: err}
+			return reconnectedMsg{ws: w.id, idx: idx, o: o, on: [2]string{c.Database, schema}, err: err}
 		})
 	}})
 	return nil
@@ -1266,6 +1277,7 @@ func (w *Workspace) reconnect() tea.Cmd {
 type reconnectedMsg struct {
 	ws, idx int
 	o       *Opened
+	on      [2]string // the database and schema it was opened on
 	err     error
 }
 
@@ -1378,18 +1390,41 @@ type databasesMsg struct {
 }
 
 func (w *Workspace) openDatabase(name string) tea.Cmd {
-	if w.applying { // also from the lists of databases, which do not go through action
+	switch {
+	case w.switching:
+		return w.a.say("the database is being switched; wait for it to finish")
+	case w.applying: // Open anything comes here without asking action
 		return w.a.say("%s", w.sending())
-	}
-	if (w.away != nil || name != w.sess.CurrentDatabase()) && w.busy() {
+	case w.away == nil && name == w.sess.CurrentDatabase(): // the tabs belong here
+		return w.a.say("%s is open", name)
+	case w.busy():
 		return w.a.say("a query is still running; cancel it before switching database")
 	}
-	if name != w.sess.CurrentDatabase() && w.dirty() {
-		w.a.push(&confirmDlg{title: "Switching database closes all tabs", lines: []string{"There are unsaved changes in open tabs; they will be lost."}, yes: "Switch", danger: true,
+	lines := w.losses()
+	if names := w.typed(); len(names) > 0 {
+		lines = append(lines, "The SQL typed in "+strings.Join(names, ", ")+" is lost: save it first to keep it.")
+	}
+	if len(lines) > 0 {
+		w.a.push(&confirmDlg{title: "Switching database closes all tabs", lines: lines, yes: "Switch", danger: true,
 			onYes: func() tea.Cmd { return w.switchDatabase(name) }})
 		return nil
 	}
 	return w.switchDatabase(name)
+}
+
+// typed names the query tabs whose text is stored nowhere, and the builders with a query in them.
+func (w *Workspace) typed() (names []string) {
+	for _, t := range w.tabs {
+		q := queryOf(t)
+		if q == nil {
+			continue
+		}
+		b, _ := t.(*builderTab)
+		if b != nil && len(b.q.Tables) > 0 || b == nil && q.file == "" && strings.TrimSpace(q.ed.Text()) != "" && (q.savedAs == "" || q.ed.Text() != q.lastAuto) {
+			names = append(names, w.tabTitle(t))
+		}
+	}
+	return names
 }
 
 func (w *Workspace) switchDatabase(name string) tea.Cmd {
@@ -1410,7 +1445,11 @@ func (w *Workspace) useSchema(name string) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)
 	}
-	if _, ok := w.sess.(db.SchemaSetter); ok && name != w.sess.CurrentSchema() {
+	if w.runs() > 0 || w.applying || w.plan != nil { // the rest of a run would go to the tables of the new schema, and its rows would be taken for theirs
+		return w.a.say("something is still running on %s; wait for it or cancel it before switching schema", dotted([2]string{w.home(), w.sess.CurrentSchema()}))
+	}
+	_, ok := w.sess.(db.SchemaSetter)
+	if ok && name != w.sess.CurrentSchema() {
 		return w.async(-1, func(ctx context.Context, sess db.Session) tea.Msg { // off the UI loop: a slow server must not freeze the app
 			set, _ := sess.(db.SchemaSetter)
 			if set == nil {
@@ -1422,6 +1461,9 @@ func (w *Workspace) useSchema(name string) tea.Cmd {
 		})
 	}
 	w.sb.schema, w.sb.sel, w.sb.top = name, 0, 0
+	if on := w.sess.CurrentSchema(); !ok && on != "" && name != on {
+		return tea.Batch(w.sb.load(), w.a.say("the list shows %s; SQL without a schema name still runs in %s", name, on))
+	}
 	return w.sb.load()
 }
 
@@ -1603,10 +1645,7 @@ func (w *Workspace) crumbs(th Theme) (left, right []string) {
 		name += th.StatusBar.Render(" ") + on(th.Warn).Bold(true).Render("READ-ONLY")
 	}
 	left = append(left, name)
-	where := w.sess.CurrentDatabase()
-	if w.caps.Schemas && w.sb.schema != "" {
-		where += "." + w.sb.schema
-	}
+	where := w.here()
 	left = append(left, on(th.DriverStyle(c.Driver)).Render(c.Driver)+th.StatusBar.Render(" "+oneLine(where)))
 	if t := w.tab(); t != nil {
 		left = append(left, th.StatusBar.Bold(true).Render(oneLine(t.Title())))
