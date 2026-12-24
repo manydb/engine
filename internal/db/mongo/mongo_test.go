@@ -416,6 +416,9 @@ func TestPlan(t *testing.T) {
 			t.Errorf("stmt %d:\n got %s\nwant %s", i, st[i].Text, w)
 		}
 	}
+	if _, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref, Key: []db.KeyVal{{Col: "_id", Val: "1"}}, Set: []db.KeyVal{{Col: "_id", Val: "2"}}}}); err == nil {
+		t.Error("another _id must fail before anything is sent")
+	}
 	if _, err := s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref}}); err == nil {
 		t.Error("delete without key must fail")
 	}
