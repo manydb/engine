@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"manydb/internal/keymap"
+	"manydb/internal/proc"
 	"manydb/internal/safemode"
 )
 
@@ -246,8 +247,10 @@ func ResolveAIKey(a AI) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.WaitDelay = time.Second // an agent the program starts and leaves running may hold the pipe open
+	out, err := cmd.Output()
+	if err = proc.Exited(err); err != nil {
 		return "", fmt.Errorf("ai.api_key_cmd failed: %w", err)
 	}
 	return strings.TrimRight(string(out), "\r\n"), nil

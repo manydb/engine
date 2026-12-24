@@ -4,6 +4,7 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -102,6 +103,18 @@ func (a *App) copyCells(g *Grid, text, what string) tea.Cmd {
 		return tea.Batch(setClip(""), a.did("copied an empty value"))
 	}
 	return a.copyText(text, what)
+}
+
+// copyColumn copies every loaded value of the cursor's column; more says where the rest is ("" when there is none).
+func (a *App) copyColumn(g *Grid, more string) tea.Cmd {
+	if g == nil || g.empty() {
+		return a.copyCells(g, "", "")
+	}
+	what := fmt.Sprintf("%s of %s", plural(len(g.Rows), "value"), g.Cols[g.col].Name)
+	if more != "" {
+		what = "only the loaded " + what + ": " + more
+	}
+	return a.copyCells(g, g.CopyColumn(), what)
 }
 
 func (a *App) copyText(text, what string) tea.Cmd {

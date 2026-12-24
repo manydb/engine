@@ -180,16 +180,145 @@ func TestKeysThatLookAlike(t *testing.T) {
 func TestFailedCommitNamesTheSavedChanges(t *testing.T) {
 	s := open(t)
 	k := tmpKey(t, s, "half")
-	run(t, s, "ZADD "+k+" 1 a")
-	ins := func(m, score string) db.Change {
-		return db.Change{Kind: db.Insert, ObjRef: ref(k), Set: []db.KeyVal{{Col: "member", Val: m}, {Col: "score", Val: score}}}
+	st := []db.Statement{{Text: "ZADD " + k + " 2 b", Change: 1}, {Text: "ZADD " + k + " oops c", Change: 2}, {Text: "ZADD " + k + " 4 d", Change: 3}}
+	err := s.Apply(context.Background(), st)
+	if saved := db.SavedChanges(st, err); !slices.Equal(saved, []bool{true, false, true}) || !db.MayBePartial(s, st, err) {
+		t.Errorf("saved %v, %v", saved, err)
 	}
-	st, err := s.Plan([]db.Change{ins("b", "2"), ins("c", "oops"), ins("d", "4")})
-	if err != nil {
-		t.Fatal(err)
+}
+
+func set(p ...any) (out []db.KeyVal) {
+	for i := 0; i < len(p); i += 2 {
+		out = append(out, db.KeyVal{Col: p[i].(string), Val: p[i+1]})
 	}
-	if saved := db.SavedChanges(st, s.Apply(context.Background(), st)); !slices.Equal(saved, []bool{true, false, true}) {
-		t.Errorf("saved %v", saved)
+	return out
+}
+
+// A member was deleted when it was renamed together with a score that Redis does not take.
+func TestScoreIsReadBeforeAnythingIsSent(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	k := tmpKey(t, s, "score")
+	seed := func() {
+		s.c().Del(ctx, k)
+		run(t, s, "ZADD "+k+" 1 z1 2.5 z2")
+	}
+	for _, score := range []any{"2,75", "", "abc", "NaN", "1e400", "1e-400", " 1", db.Empty, db.Null} {
+		seed()
+		for name, c := range map[string]db.Change{
+			"rename": {Kind: db.Update, Key: kv("member", "z2"), Set: set("member", "renamed", "score", score)},
+			"score":  {Kind: db.Update, Key: kv("member", "z2"), Set: set("score", score)},
+			"insert": {Kind: db.Insert, Set: set("member", "new", "score", score)},
+		} {
+			c.ObjRef = ref(k)
+			if st, err := s.Plan([]db.Change{c}); err == nil {
+				t.Errorf("%s to the score %q was planned: %v", name, score, st)
+			}
+		}
+		if text, ok := score.(string); ok { // the server's own word on it
+			if err := s.c().Do(ctx, "ZADD", k, text, "probe").Err(); err == nil {
+				t.Errorf("the server takes the score %q", text)
+			}
+		}
+	}
+	for _, score := range []string{"2.75", "-1e3", "inf", "-Inf", "5.", ".5", "0e5"} {
+		seed()
+		apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(k), Key: kv("member", "z2"), Set: set("member", "renamed", "score", score)})
+		if got := s.c().ZRange(ctx, k, 0, -1).Val(); len(got) != 2 || !slices.Contains(got, "renamed") {
+			t.Errorf("score %q left %v", score, got)
+		}
+	}
+	s.c().ZAdd(ctx, k, goredis.Z{Score: math.Inf(1), Member: "far"}, goredis.Z{Score: 0.1 + 0.2, Member: "third"})
+	for _, m := range []string{"far", "third"} { // the score that goes along is the same number
+		was := s.c().ZScore(ctx, k, m).Val()
+		apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(k), Key: kv("member", m), Set: kv("member", m+"2")})
+		if got := s.c().ZScore(ctx, k, m+"2").Val(); got != was {
+			t.Errorf("%s: %v became %v", m, was, got)
+		}
+	}
+}
+
+// Another client writes between the preview and the commit: what it wrote was overwritten, or removed with the old name.
+func TestCommitKeepsWhatOthersWrote(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	str, h, st, z, to := tmpKey(t, s, "str"), tmpKey(t, s, "hash"), tmpKey(t, s, "set"), tmpKey(t, s, "zset"), tmpKey(t, s, "to")
+	admin := func(op db.AdminOp) func() ([]db.Statement, error) {
+		return func() ([]db.Statement, error) {
+			return s.PlanAdmin(op, ref(h), map[string]string{"new_name": to, "with_data": "true"})
+		}
+	}
+	plan := func(c db.Change) func() ([]db.Statement, error) {
+		return func() ([]db.Statement, error) { return s.Plan([]db.Change{c}) }
+	}
+	for name, c := range map[string]struct {
+		plan func() ([]db.Statement, error)
+		then string
+	}{
+		"new string":                {plan(db.Change{Kind: db.Insert, ObjRef: ref(str), Set: kv("value", "x")}), "SET " + str + " theirs"},
+		"new field":                 {plan(db.Change{Kind: db.Insert, ObjRef: ref(h), Set: set("field", "n", "value", "x")}), "HSET " + h + " n theirs"},
+		"field name taken":          {plan(db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "f"), Set: kv("field", "n")}), "HSET " + h + " n theirs"},
+		"value of a renamed field":  {plan(db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "f"), Set: kv("field", "n")}), "HSET " + h + " f theirs"},
+		"member name taken":         {plan(db.Change{Kind: db.Update, ObjRef: ref(st), Key: kv("member", "f"), Set: kv("member", "n")}), "SADD " + st + " n"},
+		"new member":                {plan(db.Change{Kind: db.Insert, ObjRef: ref(z), Set: set("member", "n", "score", "1")}), "ZADD " + z + " 9 n"},
+		"scored name taken":         {plan(db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "f"), Set: kv("member", "n")}), "ZADD " + z + " 9 n"},
+		"score of a renamed member": {plan(db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "f"), Set: kv("member", "n")}), "ZADD " + z + " 9 f"},
+		"another type":              {plan(db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "f"), Set: kv("member", "n")}), "SET " + z + " theirs"},
+		"another type under a string": {func() ([]db.Statement, error) {
+			run(t, s, "SET "+str+" v")
+			return s.Plan([]db.Change{{Kind: db.Delete, ObjRef: ref(str), Key: kv("value", "v")}})
+		}, "RENAME " + h + " " + str},
+		"new element of a key gone":    {plan(db.Change{Kind: db.Insert, ObjRef: ref(h), Set: set("field", "n", "value", "x")}), "DEL " + h},
+		"rename onto a key made since": {admin(db.OpRenameObject), "SET " + to + " theirs"},
+		"copy onto a key made since":   {admin(db.OpClone), "SET " + to + " theirs"},
+	} {
+		s.c().Del(ctx, str, h, st, z, to)
+		run(t, s, "HSET "+h+" f 1 g 2")
+		run(t, s, "SADD "+st+" f g")
+		run(t, s, "ZADD "+z+" 1 f 2 g")
+		stmts, err := c.plan()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		run(t, s, c.then)
+		dump := func() (out []string) {
+			for _, k := range []string{str, h, st, z, to} {
+				out = append(out, s.c().Dump(ctx, k).Val())
+			}
+			return out
+		}
+		before := dump()
+		err = s.Apply(ctx, stmts)
+		if err == nil || !strings.Contains(err.Error(), "nothing was applied") || db.MayBePartial(s, stmts, err) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if !slices.Equal(dump(), before) {
+			t.Errorf("%s: the commit wrote", name)
+		}
+	}
+}
+
+// Two rows of one commit that get the same name: the second took the place of the first, whose old name was removed.
+func TestTwoRowsWithOneNewName(t *testing.T) {
+	s := open(t)
+	h, st, z, str := tmpKey(t, s, "hash"), tmpKey(t, s, "set"), tmpKey(t, s, "zset"), tmpKey(t, s, "str")
+	run(t, s, "HSET "+h+" a 1 b 2")
+	run(t, s, "SADD "+st+" a b")
+	run(t, s, "ZADD "+z+" 1 a 2 b")
+	for k, col := range map[string]string{h: "field", st: "member", z: "member"} {
+		to := func(old string) db.Change {
+			return db.Change{Kind: db.Update, ObjRef: ref(k), Key: kv(col, old), Set: kv(col, "x")}
+		}
+		if p, err := s.Plan([]db.Change{to("a"), to("b")}); err == nil {
+			t.Errorf("two renames to one name: %v", p)
+		}
+		if p, err := s.Plan([]db.Change{to("a"), {Kind: db.Insert, ObjRef: ref(k), Set: kv(col, "x")}}); err == nil && col == "field" {
+			t.Errorf("a rename and a new row of one name: %v", p)
+		}
+	}
+	one := db.Change{Kind: db.Insert, ObjRef: ref(str), Set: kv("value", "x")}
+	if p, err := s.Plan([]db.Change{one, one}); err == nil {
+		t.Errorf("two values for one key: %v", p)
 	}
 }
 
