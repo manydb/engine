@@ -83,7 +83,8 @@ func TestM3RestoreGoesThroughSafeMode(t *testing.T) {
 	h.prefix("B")
 	setField(t, h, "file", dump)
 	h.press("enter")
-	h.want("Restore shop on shop?")
+	h.want("Restore into shop on shop?")
+	h.want("This is the open database.")
 	h.press("y")
 	h.want("send to the server?") // the safe-mode gate, with the command line as the statement
 	h.press("n")
@@ -135,12 +136,34 @@ func TestM7RestoreIntoANewDatabase(t *testing.T) {
 	setField(t, h, "file", dump)
 	setField(t, h, "newdb", "fresh")
 	h.press("enter")
+	h.want("Restore into the new database fresh on shop?") // not the open one, which stays as it is
+	h.wantNot("This is the open database.")
 	h.want("First creates database fresh")
 	h.press("y")
 	if len(h.fake.applied) != 1 || h.fake.applied[0][0].Text != "-- create_database fresh" {
 		t.Fatalf("applied %+v", h.fake.applied)
 	}
 	h.want("Restore in.sql") // then the restore runs against it
+}
+
+// #690: a dump that has its own USE goes there, not into the database the question names.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	fakeTool(t, "mysql")
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.Driver = "mysql"
+	dump := filepath.Join(t.TempDir(), "in.sql")
+	writeTo(t, dump, "CREATE DATABASE `elsewhere`;\nUSE `elsewhere`;\n", 0o644)
+	for _, into := range []string{"", "fresh"} {
+		h.prefix("B")
+		setField(t, h, "file", dump)
+		setField(t, h, "newdb", into)
+		h.press("enter")
+		h.want("in.sql chooses its own database")
+		if len(h.a.overlays) != 0 || len(h.fake.applied) != 0 {
+			t.Fatalf("into %q: it went on: %d dialogs, applied %+v", into, len(h.a.overlays), h.fake.applied)
+		}
+	}
 }
 
 // MongoDB makes a database with its first document, so no statement goes before the restore.
@@ -161,7 +184,7 @@ func TestRestoreIntoANewMongoDatabase(t *testing.T) {
 	h.want("the database other is already there")
 	h.press("esc")
 	restore("fresh")
-	h.want("Into the new database fresh")
+	h.want("Restore into the new database fresh on shop?")
 	h.want("--nsTo=fresh.$coll$")
 	h.press("y")
 	h.want("Restore in.archive")

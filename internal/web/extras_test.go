@@ -141,6 +141,15 @@ func TestAuditAPIAndGuardedSessions(t *testing.T) {
 	if got[0].([]any)[1] != guard.Masked || got[1].([]any)[1] != nil || got[0].([]any)[0] == guard.Masked {
 		t.Errorf("the web session masks the connection's columns (NULL stays NULL): %v", got)
 	}
+	diff := func(to string) map[string]any {
+		return e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]any{"name": "t1"}, "to": map[string]any{"name": to}, "pk": []string{"id"}})
+	}
+	if d := diff("t2"); d["changes"] != float64(0) || !strings.Contains(fmt.Sprint(d["warnings"]), "Not compared, because masked on this connection: name.") {
+		t.Errorf("a data diff must say that the masked column was not compared: %v", d)
+	}
+	if d := diff("d2"); d["changes"] != float64(1) || !strings.Contains(fmt.Sprint(d["warnings"]), "masked on this connection: name.") || strings.Contains(fmt.Sprint(d["statements"]), guard.Masked) {
+		t.Errorf("a data diff with a change: %v", d)
+	}
 	res := e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "select * from t1; select boom"})
 	raw, _ := json.Marshal(res)
 	if b := string(raw); strings.Contains(b, `"ann"`) || !strings.Contains(b, guard.Masked) {

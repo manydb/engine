@@ -72,8 +72,8 @@ func readDocument(text string) (d document, err error) {
 
 // docDiff is dataDiff for documents: it compares every field that either side has, with its type (1 is not "1"), and an
 // insert or an update writes a value as the other document holds it. The order of the fields does not count, as an update
-// cannot change it. The statements name a document by its primary key, whatever pk matched it.
-func docDiff(from, to *db.Result, pk []string, cols []db.Column) ([]db.Change, error) {
+// cannot change it. The statements name a document by its primary key, whatever pk matched it. left is told what is masked.
+func docDiff(from, to *db.Result, pk []string, cols []db.Column, left *Unseen) ([]db.Change, error) {
 	ids := primaryKey(cols)
 	if len(ids) == 0 {
 		ids = pk
@@ -93,6 +93,9 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column) ([]db.Change, e
 				v, ok := d.fields[k]
 				if !ok {
 					return nil, nil, nil, fmt.Errorf("a document has no field %q, so it cannot be compared; choose a key that every document has", k)
+				}
+				if len(maskedIn(k, v)) > 0 {
+					return nil, nil, nil, errMaskedKey(k)
 				}
 				key = append(key, v)
 			}
@@ -132,8 +135,18 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column) ([]db.Change, e
 		if at, ok := oldAt[k]; ok {
 			c.Kind, c.Key, was = db.Update, keyOf(at), old[at]
 		}
+		hidden := false
 		for _, n := range d.names {
-			if v, ok := was.fields[n]; !ok || v != d.fields[n] {
+			v, ok := was.fields[n]
+			if m := maskedIn(n, d.fields[n]); m != nil {
+				hidden = true
+				left.add(&left.Columns, m...)
+				if c.Kind == db.Update && (!ok || v != d.fields[n]) {
+					left.add(&left.Differ, n)
+				}
+				continue
+			}
+			if !ok || v != d.fields[n] {
 				c.Set = append(c.Set, db.KeyVal{Col: n, Val: db.DocValue(d.fields[n])})
 			}
 		}
@@ -142,9 +155,12 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column) ([]db.Change, e
 				c.Set = append(c.Set, db.KeyVal{Col: n, Val: db.Default})
 			}
 		}
-		if c.Kind == db.Insert || len(c.Set) > 0 {
+		switch {
+		case c.Kind == db.Insert && hidden:
+			left.Rows++
+		case c.Kind == db.Insert || len(c.Set) > 0:
 			out = append(out, c)
 		}
 	}
-	return out, nil
+	return left.settle(out), nil
 }
