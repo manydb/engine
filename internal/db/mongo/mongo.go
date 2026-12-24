@@ -915,6 +915,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		}
 		set, unset := bson.D{}, bson.D{}
 		for _, kv := range c.Set {
+			if kv.Col == "_id" && c.Kind == db.Update { // the server refuses it, but only when what stands before it is done
+				return nil, errors.New("the _id of a document cannot change: add a new document and delete this one")
+			}
 			if kv.Val == db.Default {
 				unset = append(unset, bson.E{Key: kv.Col, Value: ""})
 				continue

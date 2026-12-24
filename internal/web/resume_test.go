@@ -93,4 +93,60 @@ func TestResumeOnlyAsSaved(t *testing.T) {
 		write(`"app"`, `"other"`)
 		refused(t, e, id, "edited")
 	})
+
+	// #735: the page of the old workspace goes on, and what it stores is not for the connection that has the name now
+	stores := func(t *testing.T, e *env, id string) {
+		t.Helper()
+		sp, at := "/api/sessions/"+id, "conn=c1&session="+id
+		before, err := os.ReadFile(e.s.o.ConnPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.ok("POST", sp+"/exec", map[string]any{"text": "select 1"})
+		if n := e.ok("POST", sp+"/safe-mode", map[string]any{"level": "alert1"})["name"]; n == "c1" {
+			t.Error("the session has the name of the connection still")
+		}
+		e.ok("POST", sp+"/color", map[string]any{"color": "#ff0000"})
+		e.ok("PUT", "/api/state/tabs?"+at, []store.OpenTab{{Kind: "sql", Text: "old"}})
+		e.ok("PUT", "/api/state/table?db=app&table=public.t1&"+at, map[string]any{"hidden": []string{"x"}})
+		e.ok("PUT", "/api/state/groups?"+at, map[string]any{"groups": []store.ItemGroup{{Name: "g", Items: []string{"x"}}}})
+		e.ok("PUT", "/api/state/backup-options?"+at, map[string]any{"options": map[string]string{"backup.file": "x"}})
+		e.ok("POST", "/api/state/pin?session="+id, map[string]any{"Conn": "c1", "Item": "x"})
+		e.ok("POST", "/api/state/touch?session="+id, map[string]any{"Conn": "c1", "Item": "x"})
+		e.ok("PUT", "/api/state/folds?key=c1/tab1&session="+id, []int{1})
+		e.ok("POST", "/api/history/import?session="+id, map[string]any{"Conn": "c1", "Content": `[{"sql":"select 2"}]`})
+		st := e.s.o.State
+		if l, _ := e.hist.List("c1", "", 0); len(l) != 0 {
+			t.Errorf("history: %v", l)
+		}
+		if len(st.OpenTabs("c1"))+len(st.Table(store.TableKey("c1", "app", "public.t1")).Hidden)+len(st.Groups("c1"))+len(st.BackupOptions("c1"))+len(st.Pinned("c1"))+len(st.Recent("c1"))+len(st.Folds("c1/tab1")) != 0 {
+			t.Error("the connection has something the old workspace stored")
+		}
+		if after, _ := os.ReadFile(e.s.o.ConnPath); string(after) != string(before) {
+			t.Errorf("connections.toml was changed:\n%s", after)
+		}
+		if s := e.ok("GET", "/api/state/shortcuts?"+at, nil); len(s["pinned"].([]any)) != 1 {
+			t.Errorf("the old workspace does not see its own pins: %v", s)
+		}
+		e.ok("DELETE", "/api/history?all=1&"+at, nil)
+		e.ok("POST", sp+"/safe-mode", map[string]any{"level": "silent"}) // refused runs a statement
+	}
+	t.Run("an edited connection gets nothing of the old workspace", func(t *testing.T) {
+		e, id, list := setup(t)
+		cs := list()
+		cs[0].Host = "h2"
+		e.ok("PUT", "/api/connections", cs)
+		stores(t, e, id)
+		refused(t, e, id, "edited")
+		e.ok("GET", "/api/sessions/"+e.open(), nil)
+	})
+	t.Run("nor one edited by another program", func(t *testing.T) {
+		e, id, _ := setup(t)
+		b, _ := os.ReadFile(e.s.o.ConnPath)
+		if err := os.WriteFile(e.s.o.ConnPath, []byte(strings.Replace(string(b), `"app"`, `"other"`, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stores(t, e, id)
+		refused(t, e, id, "edited")
+	})
 }

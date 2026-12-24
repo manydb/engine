@@ -33,11 +33,7 @@ func (s *Server) putTabs(r *http.Request) (any, error) {
 	if err := decode(r, &body); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	if ss := s.sessions[r.URL.Query().Get("session")]; ss != nil { // its connection may have been renamed or deleted since the page read the name
-		c = ss.name()
-	}
-	s.mu.Unlock()
+	c = s.connName(r, c)
 	var tabs []store.OpenTab
 	if len(body) == 0 || json.Unmarshal(body, &tabs) == nil { // a page that does not say what it read replaces the list
 		return nil, s.o.State.SetOpenTabs(c, tabs)

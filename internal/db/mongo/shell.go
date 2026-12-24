@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mdb "go.mongodb.org/mongo-driver/v2/mongo"
@@ -153,8 +152,6 @@ func (sh *shell) eval(src string) (_ *finished, err error) {
 	return &f, nil
 }
 
-var errNotPlain = errors.New("not a plain document: only values and BSON helpers like ObjectId() are allowed here")
-
 // parseDoc reads a document written as extended JSON or in shell syntax ({status: 'paid', _id: ObjectId('...')}).
 // This text comes from the filter bar and must never have side effects, so shell syntax must be literal data
 // (checked on the parsed AST) and is evaluated in a fresh runtime that has only the BSON value helpers.
@@ -163,22 +160,9 @@ func parseDoc(text string) (bson.D, error) {
 	if err := bson.UnmarshalExtJSON([]byte(text), false, &d); err == nil {
 		return d, nil
 	}
-	if !db.MongoPlainDocument(text) { // cheap first check; the AST check below is the real gate
-		return nil, errNotPlain
-	}
-	prg, err := goja.Parse("document", "("+text+"\n)")
+	prg, err := db.MongoPlainDocument(text)
 	if err != nil {
 		return nil, err
-	}
-	if len(prg.Body) != 1 {
-		return nil, errNotPlain
-	}
-	st, ok := prg.Body[0].(*ast.ExpressionStatement)
-	if !ok || !db.MongoPlainValue(st.Expression) {
-		return nil, errNotPlain
-	}
-	if _, ok := st.Expression.(*ast.ObjectLiteral); !ok {
-		return nil, errors.New("not a document")
 	}
 	vals, err := valuesProg()
 	if err != nil {
