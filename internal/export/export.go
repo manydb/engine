@@ -101,6 +101,12 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 		}
 		s.o.Columns = o.Columns
 	}
+	if e, ok := s.e.(*parquetEnc); ok {
+		e.stop, e.decl = ctx.Err, map[string]string{}
+		for _, c := range cols {
+			e.decl[c.Name] = c.Type
+		}
+	}
 	sort, unique := order(sess, ref, cols)
 	// A table with one integer key is walked by key (each page starts after the last key read) instead of by
 	// OFFSET, which re-reads every earlier row on each page: a million rows took 1000 ever-slower pages.
@@ -303,7 +309,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 	}
 	// The encoders write a row at a time, and w is a file or a network connection: without the buffer a million
 	// rows were a million write calls.
-	s := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}
+	s, file := &stream{o: o, out: bufio.NewWriterSize(w, 64<<10)}, w
 	w = s.out
 	if o.Gzip && !Binary(o.Format) {
 		s.gz = gzip.NewWriter(w)
@@ -331,7 +337,11 @@ func open(w io.Writer, o Options) (*stream, error) {
 	case "xlsx":
 		s.e = &xlsxEnc{w: w, f: excelize.NewFile(), name: o.Table}
 	case "parquet":
-		s.e = &parquetEnc{w: w}
+		d := o.Dialect
+		if x, ok := db.DialectFor(d); ok {
+			d = x.Name
+		}
+		s.e = &parquetEnc{w: w, at: file, dialect: d}
 	default:
 		return nil, fmt.Errorf("unknown export format %q", o.Format)
 	}

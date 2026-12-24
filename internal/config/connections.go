@@ -23,6 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"manydb/internal/proc"
 	"manydb/internal/safemode"
 )
 
@@ -273,8 +274,8 @@ func runSecretCmd(ctx context.Context, argv []string) (string, error) {
 	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	cmd.Stdout, cmd.WaitDelay = &out, time.Second // an agent the program starts and leaves running may hold the pipe open
+	if err := proc.Exited(cmd.Run()); err != nil {
 		return "", err
 	}
 	return strings.TrimRight(out.String(), "\r\n"), nil

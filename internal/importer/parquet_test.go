@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+
 	"manydb/internal/db"
 	"manydb/internal/export"
 )
@@ -172,3 +174,26 @@ func TestParquetRunInsertsTypedValues(t *testing.T) {
 }
 
 func bigInt(n int64) *big.Int { return big.NewInt(n) }
+
+func TestParquetTimestampUnitsAndZones(t *testing.T) {
+	at := time.Date(2024, 1, 2, 3, 4, 5, 123000000, time.UTC)
+	for unit, n := range map[string]int64{"MILLIS": at.UnixMilli(), "MICROS": at.UnixMicro(), "NANOS": at.UnixNano()} {
+		c := pqCol{kind: parquet.Int64, logical: strings.ToUpper("TIMESTAMP(isAdjustedToUTC=false,unit=" + unit + ")")}
+		if got := c.value(parquet.Int64Value(n)); got != "2024-01-02 03:04:05.123" {
+			t.Errorf("%s: %v", unit, got)
+		}
+		c.logical = strings.ToUpper("TIMESTAMP(isAdjustedToUTC=true,unit=" + unit + ")")
+		if got, ok := c.value(parquet.Int64Value(n)).(instant); !ok || !time.Time(got).Equal(at) {
+			t.Errorf("%s: %v", unit, got)
+		}
+	}
+	for _, c := range [][3]string{
+		{"postgres", "timestamp with time zone", "2024-01-02 03:04:05.123+00:00"}, {"postgres", "timestamp without time zone", "2024-01-02 03:04:05.123"}, {"postgres", "text", "2024-01-02 03:04:05.123+00:00"},
+		{"mysql", "datetime(6)", "2024-01-02 03:04:05.123"}, {"oracle", "TIMESTAMP(6) WITH TIME ZONE", "2024-01-02 03:04:05.123000000 +00:00"}, {"mssql", "datetimeoffset", "2024-01-02 03:04:05.123+00:00"},
+		{"clickhouse", "Nullable(DateTime64(3, 'Asia/Tokyo'))", "2024-01-02 12:04:05.123"}, {"clickhouse", "DateTime64(3)", "1704164645.123"}, {"bigquery", "TIMESTAMP", "2024-01-02 03:04:05.123+00:00"}, {"bigquery", "DATETIME", "2024-01-02 03:04:05.123"},
+	} {
+		if got := fit(cell(instant(at), Options{}), c[1], c[0], Options{Source: "parquet"}); got != c[2] {
+			t.Errorf("%s %s: %v, want %s", c[0], c[1], got, c[2])
+		}
+	}
+}

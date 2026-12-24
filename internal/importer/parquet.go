@@ -38,7 +38,7 @@ func spool(r io.Reader) (io.ReaderAt, int64, func(), error) {
 
 var (
 	decimalRe = regexp.MustCompile(`^DECIMAL\((\d+),(\d+)\)`)
-	unitRe    = regexp.MustCompile(`unit=(MILLIS|MICROS|NANOS)`)
+	unitRe    = regexp.MustCompile(`UNIT=(MILLIS|MICROS|NANOS)`)
 )
 
 // pqCol says how one leaf column's values become cell values.
@@ -138,6 +138,8 @@ func (c pqCol) value(v parquet.Value) any {
 			return scaled(big.NewInt(n), c.scale)
 		case l == "DATE":
 			return time.Unix(n*86400, 0).UTC().Format("2006-01-02")
+		case strings.HasPrefix(l, "TIMESTAMP") && strings.Contains(l, "ISADJUSTEDTOUTC=TRUE"):
+			return instant(stamp(n, unitRe.FindStringSubmatch(l)))
 		case strings.HasPrefix(l, "TIMESTAMP"):
 			return trimTime(stamp(n, unitRe.FindStringSubmatch(l)).Format("2006-01-02 15:04:05.000000000"))
 		case strings.HasPrefix(l, "TIME"):
@@ -185,6 +187,41 @@ func stamp(n int64, unit []string) time.Time {
 		return time.Unix(0, n).UTC()
 	}
 	return time.UnixMicro(n).UTC()
+}
+
+// instant is a timestamp that the file calls a point in time; forColumn says what a column takes for it.
+type instant time.Time
+
+func (t instant) String() string { return t.plain() + "+00:00" }
+
+// plain is the clock in UTC.
+func (t instant) plain() string {
+	return trimTime(time.Time(t).Format("2006-01-02 15:04:05.000000000"))
+}
+
+var chZoneRe = regexp.MustCompile(`DateTime(?:64)?\([^)]*'([^']+)'\)`)
+
+// forColumn is t as text that a column of type typ reads as the same point in time; one without a zone gets the clock
+// in UTC.
+func (t instant) forColumn(typ, dialect string) string {
+	l := strings.ToLower(typ)
+	zoned := strings.Contains(l, "with time zone") || strings.Contains(l, "with local time zone") || strings.HasPrefix(l, "timestamptz") || strings.HasPrefix(l, "timestamp_tz") || strings.HasPrefix(l, "timestamp_ltz") || strings.HasPrefix(l, "datetimeoffset")
+	switch {
+	case dialect == "oracle" && zoned: // the session's format has a space in between
+		return time.Time(t).Format("2006-01-02 15:04:05.000000000 -07:00")
+	case dialect == "clickhouse" && strings.Contains(typ, "DateTime"): // it reads a clock in the zone of the column, or of the server
+		if m := chZoneRe.FindStringSubmatch(typ); m != nil {
+			if loc, err := time.LoadLocation(m[1]); err == nil {
+				return trimTime(time.Time(t).In(loc).Format("2006-01-02 15:04:05.000000000"))
+			}
+		}
+		if n := time.Time(t).Unix(); n > 0 { // seconds since 1970 are the same in every zone
+			return trimTime(fmt.Sprintf("%d.%09d", n, time.Time(t).Nanosecond()))
+		}
+	case zoned, dialect == "bigquery" && l == "timestamp", hasAny(typ, textTypes):
+		return t.String()
+	}
+	return t.plain()
 }
 
 // trimTime drops trailing zeros of the fraction (and the point when nothing is left of it).
