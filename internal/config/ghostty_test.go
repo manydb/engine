@@ -120,3 +120,27 @@ func TestGhosttyColoursAreReadable(t *testing.T) {
 	}
 	t.Logf("%d of %d colours kept, %d stay below 4.5:1", kept, 4*len(GhosttyThemes()), stopped)
 }
+
+// The web draws the cursor's cell on cell_selection with a ring in the text colour, in a row under a tint of 13 % of the accent: one
+// of the two stands out from the row in every theme that has colours for it, and the row's text can be read as on the page.
+func TestGhosttyCursorCellStandsOut(t *testing.T) {
+	below := 0
+	for _, name := range GhosttyThemes() {
+		p, _, _ := GhosttyPalette(name)
+		row := Blend(p["window_bg"], p["accent"], 0.13)
+		if p["cell_selection"] == p["selection"] || p["cell_selection"] == row {
+			t.Errorf("%s: the cursor's cell has the ground of its row", name)
+		}
+		if c := max(Contrast(p["cell_selection"], row), Contrast(p["fg"], row)); c < 3 {
+			if below++; Contrast(p["fg"], p["window_bg"]) >= minContrast {
+				t.Errorf("%s: %.2f:1 between the cursor's cell and its row", name, c)
+			}
+		}
+		if Contrast(p["fg"], p["window_bg"]) >= 1.3*minContrast && Contrast(p["fg"], row) < minContrast {
+			t.Errorf("%s: the text has %.2f:1 on a selected row", name, Contrast(p["fg"], row))
+		}
+	}
+	if below > 2 {
+		t.Errorf("%d themes below 3:1, want no more than the 2 whose text is as close to their background", below)
+	}
+}

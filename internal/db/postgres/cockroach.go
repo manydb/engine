@@ -715,7 +715,7 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 			continue
 		}
 		into = append(into, ident(c.Name))
-		from = append(from, "CAST("+ident(c.OrigName)+" AS "+c.Type+")")
+		from = append(from, "CAST("+ident(c.OrigName)+" AS "+collated(c)+")")
 	}
 	newName := map[string]string{} // of every column that is kept
 	for _, c := range n.Columns {

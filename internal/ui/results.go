@@ -36,6 +36,13 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 		return t.loadMore(rv)
 	case "column_menu":
 		return t.resultColumnMenu(rv)
+	case "quick_look":
+		if rv.grid == nil || rv.grid.empty() {
+			return t.ws.a.say("nothing to look at: this result has no rows")
+		}
+		if v, ok := rv.grid.CursorValue(); ok {
+			t.ws.a.push(t.ws.a.newQuickLookValue(rv.grid.Cols[rv.grid.col].Name, v, nil))
+		}
 	case "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column":
 		g := rv.grid
 		if g == nil {

@@ -64,3 +64,29 @@ func TestChartRejectsNaN(t *testing.T) {
 		t.Errorf("%v %+v", err, s)
 	}
 }
+
+// #752: "year, total" are the axis and the values, not the other way round. A column that is not a number is the axis wherever it is.
+func TestChartOfNumbersOnly(t *testing.T) {
+	res := &Result{Columns: []ResultColumn{{Name: "year"}, {Name: "total"}, {Name: "avg"}}, Rows: [][]any{{int64(2024), int64(120), 1.5}, {int64(2025), int64(117), "2.5"}}}
+	for _, c := range []struct {
+		spec   ChartSpec
+		labels []string
+		y      string
+	}{
+		{ChartSpec{Kind: "line"}, []string{"2024", "2025"}, "total"},
+		{ChartSpec{X: "total"}, []string{"120", "117"}, "year"},
+		{ChartSpec{Y: "avg"}, []string{"2024", "2025"}, "avg"},
+		{ChartSpec{Y: "year"}, []string{"120", "117"}, "year"},
+	} {
+		if got, err := Chart(res, c.spec); err != nil || !reflect.DeepEqual(got.Labels, c.labels) || got.Series[0].Name != c.y {
+			t.Errorf("%+v: %v %+v", c.spec, err, got)
+		}
+	}
+	res.Rows[1][1] = "n/a"
+	if got, err := Chart(res, ChartSpec{}); err != nil || got.Series[0].Name != "year" || got.Labels[1] != "n/a" {
+		t.Errorf("a text column: %v %+v", err, got)
+	}
+	if _, err := Chart(&Result{Columns: res.Columns[:1], Rows: [][]any{{int64(1)}}}, ChartSpec{}); err == nil {
+		t.Error("one column has no axis")
+	}
+}
