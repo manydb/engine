@@ -946,6 +946,25 @@ func fromDatabase(file, into string) (string, error) {
 	}
 }
 
+// intoNewDatabase is the database of the archive that goes into a new one. Of several it is the one that has the name of the
+// open database: all of them in one place would be a mix. "" when the archive cannot be read here.
+func intoNewDatabase(file, open string) (from string, several bool, err error) {
+	names, ok := archiveDatabases(file)
+	switch base := filepath.Base(file); {
+	case !ok:
+		return "", false, nil
+	case len(names) == 0:
+		return "", false, fmt.Errorf("%s holds no collection: there is nothing to restore", base)
+	case len(names) == 1:
+		return names[0], false, nil
+	case slices.Contains(names, open) && !strings.ContainsAny(open, "$*\\"): // these mean something in --nsFrom
+		return open, true, nil
+	default:
+		slices.Sort(names)
+		return "", true, fmt.Errorf("%s holds the databases %s, and only one of them can go into a new database: open the database that has the name of the one to restore", base, listed(names))
+	}
+}
+
 func listed(names []string) string {
 	if n := len(names); n > 10 {
 		names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
@@ -1057,6 +1076,7 @@ func PlanNewDatabase(ctx context.Context, sess db.Session, driver, name string, 
 }
 
 func plan(o Options, restore bool) (*exec.Cmd, error) {
+	open := o.db()
 	if restore && o.NewDatabase != "" {
 		o.Database = o.NewDatabase
 	}
@@ -1175,10 +1195,17 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		if as != "" {
 			u.RawQuery = url.Values{"authSource": {as}}.Encode()
 		}
-		var rename []string
+		var rename, only []string
 		from, note := "", ""
 		if restore && o.NewDatabase != "" {
-			from = "$db$"
+			one, several, err := intoNewDatabase(o.File, open)
+			if err != nil {
+				return nil, err
+			}
+			if from = "$db$"; several {
+				from, only = one, []string{"--nsInclude=" + one + ".*"} // the others would go where they came from
+				note = fmt.Sprintf("The file holds several databases: only the collections of %s go into %s.", one, d)
+			}
 		} else if restore && d != "" {
 			var err error
 			if from, err = fromDatabase(o.File, d); err != nil {
@@ -1196,7 +1223,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 				return nil, fmt.Errorf("%q cannot be the name of a MongoDB database", d)
 			}
 			u.Path = "/" // a database there is a filter: only what the archive has under that name would be restored
-			rename = []string{"--nsFrom=" + from + ".$coll$", "--nsTo=" + d + ".$coll$"}
+			rename = append(only, "--nsFrom="+from+".$coll$", "--nsTo="+d+".$coll$")
 		}
 		secure, err := mongoTLS(c)
 		if err != nil {
