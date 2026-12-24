@@ -327,6 +327,8 @@ func readAs(c db.Column) string {
 		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
 	case "ANYDATA":
 		return "CASE WHEN " + q(c.Name) + " IS NOT NULL THEN 'ANYDATA ' || SYS.ANYDATA.GETTYPENAME(" + q(c.Name) + ") END"
+	case "JSON": // go-ora stops after 32 KB
+		return "JSON_SERIALIZE(" + q(c.Name) + " RETURNING CLOB)"
 	case "BOOLEAN":
 		return "CASE WHEN " + q(c.Name) + " THEN 'true' WHEN NOT " + q(c.Name) + " THEN 'false' END"
 	}
@@ -361,14 +363,40 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		conv := func(in []db.KeyVal) []db.KeyVal {
 			kv := make([]db.KeyVal, len(in))
 			for j, x := range in {
-				kv[j] = db.KeyVal{Col: x.Col, Val: bound(types[x.Col], x.Val)}
+				kv[j] = db.KeyVal{Col: x.Col, Val: long(types[x.Col], bound(types[x.Col], x.Val))}
 			}
 			return kv
 		}
 		c.Key, c.Set = conv(c.Key), conv(c.Set)
+		for j, k := range c.Set {
+			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
+				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
+			}
+		}
 		out[i] = c
 	}
 	return db.PlanSQL(dialect, out)
+}
+
+// long sends a value that does not fit into a bound text as a LOB. go-ora makes a LONG of it, which stands in no WHERE and
+// only once in an INSERT.
+func long(typ string, v any) any {
+	switch typ {
+	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE":
+	default:
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Clob{String: x, Valid: true}}
+		}
+	case []byte:
+		if len(x) > 32767 {
+			return db.BoundAs{Val: v, Arg: goora.Blob{Data: x, Valid: true}}
+		}
+	}
+	return v
 }
 
 // negZoneRe: without a fraction Oracle takes the minus of the offset for a separator and stores 01:02:03 -03:00 as +03:00.
