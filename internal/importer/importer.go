@@ -773,7 +773,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		return err
 	}
 
-	docs := o.Source == "csv" && db.DocumentJSON(dialect)
+	docs := (o.Source == "csv" || o.Source == "parquet") && db.DocumentJSON(dialect)
 	line, lines := 0, []int(nil) // of the rows in changes
 	o.line = &line
 	cols, next, err := open(r, o)
@@ -968,7 +968,12 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		var stmts []db.Statement
 		var err error
 		if docs {
-			stmts, err = planDocs(sess, changes, p.Rows, func(i int) string { return fmt.Sprintf("line %d", lines[i]) })
+			stmts, err = planDocs(sess, changes, p.Rows, func(i int) string {
+				if o.Source == "parquet" { // it has no lines
+					return fmt.Sprintf("row %d", p.Rows+int64(i)+1)
+				}
+				return fmt.Sprintf("line %d", lines[i])
+			})
 		} else {
 			stmts, err = ap.Plan(changes) // on the import's connection: a new table is not visible, or locked, elsewhere
 		}
@@ -992,7 +997,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		for i, v := range rec {
 			if target[i] != "" {
 				val := cell(v, o)
-				if docs && val == "" { // nothing between the commas: the export writes that for a field the document does not have
+				// nothing between the commas, or a NULL in a Parquet file: the export writes that for a field the document does not have
+				if docs && (o.Source == "csv" && val == "" || v == nil && !o.EmptyIsNull) {
 					continue
 				}
 				if o.Source == "json" && jsonColumn(types[i], dialect) {
