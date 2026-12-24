@@ -75,16 +75,25 @@ func FailedAt(i int, err error, answered bool) error {
 	return StoppedAt(i, err)
 }
 
-// SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
-// nil: none is, or it is not known. A change is saved when all of its statements are.
-func SavedChanges(stmts []Statement, err error) []bool {
+// Done is the places of the statements that are saved after a commit that ended with err, as far as the driver knows them.
+func Done(err error) map[int]bool {
 	var p *partlyApplied
 	if !errors.As(err, &p) {
 		return nil
 	}
-	done := map[int]bool{}
+	done := make(map[int]bool, len(p.done))
 	for _, i := range p.done {
 		done[i] = true
+	}
+	return done
+}
+
+// SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
+// nil: none is, or it is not known. A change is saved when all of its statements are.
+func SavedChanges(stmts []Statement, err error) []bool {
+	done := Done(err)
+	if done == nil {
+		return nil
 	}
 	n := 0
 	for _, st := range stmts {
