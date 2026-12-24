@@ -1057,9 +1057,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted {
 			return editCellInPopover(t.ws, g)
 		}
-		if v, ok := g.CursorValue(); ok {
-			t.ws.a.push(t.ws.a.newQuickLookValue(g.Cols[g.col].Name, v, nil))
-		}
+		return t.resultOnly("quick_look")
 	}
 	return nil
 }
@@ -1153,7 +1151,7 @@ func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 		return true, nil
 	case "variables":
 		return true, t.editVars()
-	case "chart", "load_more", "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column", "column_menu":
+	case "chart", "load_more", "copy_rows", "copy_cells", "copy_rows_as", "copy_cells_as", "copy_column", "column_menu", "quick_look":
 		return true, t.resultOnly(name)
 	case "select_next_occurrence", "select_all_occurrences", "vim_mode", "invisibles":
 		return true, t.ws.a.say("%s", t.ed.extra(name))
