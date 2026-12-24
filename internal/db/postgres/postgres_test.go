@@ -477,3 +477,25 @@ func TestReadOnlyGatesKillAndPin(t *testing.T) {
 		t.Errorf("pinned Exec: %v", err)
 	}
 }
+
+// What PostgreSQL cannot change in a partitioned table is refused, and a partition is made from its table.
+func TestPlanPartitions(t *testing.T) {
+	def := func(p db.Partition, typ string) *db.TableDef {
+		return &db.TableDef{Schema: "s", Name: "t", Columns: []db.Column{{Name: "a", OrigName: "a", Type: typ}}, Partition: p}
+	}
+	s, part := &session{}, db.Partition{ParentSchema: "s", Parent: "p", Bound: "DEFAULT"}
+	for _, c := range [][2]*db.TableDef{
+		{def(db.Partition{}, "int"), def(db.Partition{By: "LIST (a)"}, "int")}, {def(db.Partition{By: "LIST (a)"}, "int"), def(db.Partition{}, "int")},
+		{def(db.Partition{By: "LIST (a)"}, "int"), def(db.Partition{By: "HASH (a)"}, "int")}, {def(db.Partition{By: "LIST (a)"}, "int"), def(db.Partition{By: "LIST (a)"}, "bigint")},
+		{def(part, "int"), def(db.Partition{}, "int")}, {def(db.Partition{}, "int"), def(part, "int")}, {def(part, "int"), def(part, "bigint")},
+		{def(part, "int"), def(db.Partition{ParentSchema: "s", Parent: "p", Bound: "FOR VALUES IN (1)"}, "int")}, {nil, def(db.Partition{Parent: "p", Foreign: true}, "int")},
+	} {
+		if st, err := s.PlanTable(c[0], c[1]); err == nil {
+			t.Errorf("%+v to %+v: %v", c[0], c[1], texts(st))
+		}
+	}
+	part.By = "LIST (a)"
+	if st, err := s.PlanTable(nil, def(part, "int")); err != nil || !slices.Equal(texts(st), []string{`CREATE TABLE "s"."t" PARTITION OF "s"."p" DEFAULT PARTITION BY LIST (a)`}) {
+		t.Errorf("%v %v", texts(st), err)
+	}
+}
