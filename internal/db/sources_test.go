@@ -107,6 +107,7 @@ func TestResultSourcesBehindStars(t *testing.T) {
 		{"mssql", "SELECT id, v, n FROM c UNPIVOT (v FOR n IN ([name], x)) AS p", "id,v,n", ""},
 		{"mssql", "SELECT v, n FROM (SELECT id, UPPER(email) AS e FROM c) t UNPIVOT (v FOR n IN (e)) p", "v,n", "0 email"},
 		{"mssql", "WITH q(a, b) AS (SELECT * FROM c) SELECT v FROM q UNPIVOT (v FOR n IN (a)) p", "v", "0 ?"},
+		{"snowflake", "SELECT a, x FROM c PIVOT (SUM(total) FOR status IN ('n')) AS p (a, x)", "a,x", "0 ?,1 ?"}, // #962
 		{"oracle", "WITH q(a, b) AS (SELECT id, email FROM c) SELECT v, w, n FROM q UNPIVOT INCLUDE NULLS ((v, w) FOR n IN ((a, b) AS 'x'))", "v,w,n", "0 email,1 email"},
 		{"mysql", "SELECT x.* FROM (SELECT lower(email) FROM c) x STRAIGHT_JOIN o", "lower(email),total", "0 email,1 email"},
 		{"clickhouse", "WITH upper(email) AS e, 5 AS n SELECT e, n FROM c", "e,n", "0 email"},
@@ -231,6 +232,19 @@ func TestReshapedAfterFrom(t *testing.T) {
 		{"snowflake", "SELECT * FROM u PIVOT (COUNT(id) FOR email IN (ANY))", Reshape{All: true, Names: true}},
 		{"snowflake", "SELECT * FROM u UNPIVOT (v FOR n IN (email))", Reshape{All: true}},
 		{"postgres", "SELECT pivot (email) FROM u", Reshape{}},
+		// #962: a new name on the way to the PIVOT
+		{"mssql", "WITH q(a, b) AS (SELECT * FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p", Reshape{All: true}},
+		{"mssql", "SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (MAX(b) FOR a IN ([1])) p", Reshape{All: true}},
+		{"mssql", "SELECT 1 AS one; WITH q(a, b) AS (SELECT id, UPPER(email) FROM u) SELECT [1] FROM q PIVOT (COUNT(a) FOR b IN ([1])) p", Reshape{All: true}},
+		{"mssql", "WITH q(a, b, c) AS (SELECT id, name, email FROM u) SELECT [1] FROM (SELECT a, b FROM q) t PIVOT (MAX(b) FOR a IN ([1])) p", Reshape{All: true}}, // names email
+		{"mssql", "WITH q(a, b) AS (SELECT id, name FROM u) SELECT [1] FROM q PIVOT (MAX(b) FOR a IN ([1])) p", Reshape{}},
+		{"mssql", "SELECT * FROM (SELECT * FROM u) t PIVOT (MAX(name) FOR id IN ([1])) p", Reshape{}},
+		{"oracle", "WITH q(a, b) AS (SELECT * FROM u) SELECT * FROM q PIVOT (MAX(b) FOR a IN (1 AS x))", Reshape{All: true}},
+		{"bigquery", "WITH q AS (SELECT * REPLACE (id AS id) FROM u) SELECT * FROM q PIVOT (MAX(name) FOR id IN (1))", Reshape{}},
+		{"snowflake", "WITH q(a, b) AS (SELECT * FROM u) SELECT * FROM q PIVOT (MAX(a) FOR b IN (ANY))", Reshape{All: true, Names: true}},
+		{"duckdb", "WITH q(a, b) AS (SELECT * FROM u) PIVOT q ON a USING max(b)", Reshape{All: true, Names: true}},
+		{"duckdb", "SELECT * FROM (SELECT * FROM u) t(a, b) PIVOT (max(b) FOR a IN (1))", Reshape{All: true, Names: true}},
+		{"duckdb", "WITH q(a, b) AS (SELECT id, name FROM u) PIVOT q ON a USING max(b)", Reshape{}},
 	} {
 		if got := Reshaped(c.dialect, c.stmt, masked); got != c.want {
 			t.Errorf("%s: %s: %+v, want %+v", c.dialect, c.stmt, got, c.want)
