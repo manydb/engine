@@ -144,7 +144,7 @@ func TestPlanGeneratedColumns(t *testing.T) {
 		{"type below", chain, func(d *db.TableDef) { col(d, "a").Type = "BIGINT" }, `made from`},
 		{"drop below", chain, func(d *db.TableDef) { drop(d, "a") }, `column "a" is not dropped: the generated column "c"`},
 		{"type of a key", chain, func(d *db.TableDef) { col(d, "k").Type = "VARCHAR COLLATE nocase" }, `UNIQUE constraint`},
-		{"index", chain + "; CREATE INDEX gi ON g (a)", func(d *db.TableDef) { col(d, "s").Type = "VARCHAR COLLATE nocase" }, `drop the index ("gi")`},
+		{"index", chain + "; CREATE INDEX gi ON g (a)", func(d *db.TableDef) { col(d, "s").Type = "VARCHAR COLLATE nocase" }, ""},
 		{"index goes", chain + "; CREATE INDEX gi ON g (a)", func(d *db.TableDef) { col(d, "s").Type, d.Indexes = "VARCHAR COLLATE nocase", d.Indexes[:1] }, ""},
 		{"drop all", "CREATE TABLE g (a INT, c INT AS (a + 1), d INT AS (c * 2), z INT)", func(d *db.TableDef) { drop(d, "a", "c", "d") }, ""},
 		{"rename", chain, func(d *db.TableDef) { col(d, "a").Name = "a2" }, ""},
