@@ -65,6 +65,9 @@ type Engine struct {
 	Checks    func(ctx context.Context, s *Session, ref db.ObjRef) ([]db.Check, error)
 	Rest      func(ctx context.Context, s *Session, schema string) (*db.SchemaRest, error)
 	PlanTable func(s *Session, old, new *db.TableDef) (out []db.Statement, handled bool, err error)
+	// Settings is db.TableSettler. PlanSettings adds to plan, which turns old into new (old nil = create), what the settings need.
+	Settings     func(ctx context.Context, s *Session, ref db.ObjRef) (*db.TableSettings, error)
+	PlanSettings func(s *Session, old, new *db.TableDef, plan []db.Statement) ([]db.Statement, error)
 	// Estimate answers a cheap row estimate; ok false falls through to COUNT(*).
 	Estimate func(ctx context.Context, s *Session, ref db.ObjRef) (n int64, ok bool)
 	// Plan replaces db.PlanSQL for engines whose parameters need the column types (BigQuery).
@@ -297,6 +300,13 @@ func (s *Session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error)
 		return nil, nil
 	}
 	return s.E.Checks(ctx, s, s.Full(ref))
+}
+
+func (s *Session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSettings, error) {
+	if s.E.Settings == nil {
+		return nil, nil
+	}
+	return s.E.Settings(ctx, s, s.Full(ref))
 }
 
 func (s *Session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
