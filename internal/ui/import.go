@@ -28,8 +28,8 @@ func (w *Workspace) importAction() tea.Cmd {
 
 // importWizard is the import dialog aimed at ref (hasRef: it is a real target, not just a default).
 func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
-	if w.caps.NoEdit {
-		return w.cannot("import rows")
+	if no, ok := w.refused("import"); ok {
+		return no
 	}
 	if w.conn.ReadOnly {
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
