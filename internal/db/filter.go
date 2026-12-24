@@ -696,18 +696,25 @@ func BuildSelect(d Dialect, q RowQuery, allCols []string) (string, []any, error)
 			where = after
 		}
 	}
+	if q.At != nil {
+		beside := q.At.after(d, func(col string, v any) string {
+			args = append(args, v)
+			pre, post := castsTo(d.bindKey[col])
+			return pre + d.Param(len(args)) + post
+		})
+		if where != "" {
+			beside = "(" + where + ") AND " + beside
+		}
+		where = beside
+	}
 	if where != "" {
 		b.WriteString(" WHERE " + where)
 	}
-	sort := slices.Clip(q.Sort)
-	// LIMIT/OFFSET over an unordered scan, or among rows that sort alike, shows a row twice or not at all: the key, or
-	// the row's address, settles the order. It follows the last column's direction, so that an index on that column still serves both.
-	if len(sort) == 0 || d.Name != "cql" {
-		desc := len(sort) > 0 && sort[len(sort)-1].Desc
-		for _, k := range q.Key {
-			if !slices.ContainsFunc(q.Sort, func(s Sort) bool { return s.Column == k }) {
-				sort = append(sort, Sort{Column: k, Desc: desc})
-			}
+	sort := q.order(d)
+	if q.At != nil {
+		q.Offset, sort = 0, slices.Clone(q.At.Order)
+		for i := range sort {
+			sort[i].Desc = sort[i].Desc != q.At.Back
 		}
 	}
 	if len(q.Key) > 0 {

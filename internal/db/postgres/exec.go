@@ -419,7 +419,7 @@ func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.D
 		hasAny = hasAny || f.Column == db.AnyColumn
 		named = named || f.Column != db.AnyColumn && f.Column != db.RawColumn && db.ComparesValues(f.Op)
 	}
-	if !hasAny && !named && len(q.Sort) == 0 {
+	if !hasAny && !named && len(q.Sort) == 0 && (q.At == nil || !s.crdb) { // CockroachDB: a key may need a cast to be compared
 		return nil, db.PG, nil
 	}
 	cs, err := s.typedCols(ctx, q.ObjRef)
@@ -511,6 +511,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.Key == nil {
 		q.Key = s.pkey(ctx, q.ObjRef)
 	}
+	order := q.KeyOrder(d, len(q.Key) > 0 && s.ownKey(ctx, q.ObjRef)) // not Redshift and the like: they take a key and do not enforce it
 	scan, fixed := s.diskOrder(ctx, &q)
 	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
@@ -531,6 +532,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 		return nil, err
 	}
 	res.Duration, res.Unordered = time.Since(start), !fixed && db.Loose(q, res)
+	res.Ordered(d, q, order)
 	return res, nil
 }
 
