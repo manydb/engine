@@ -325,8 +325,57 @@ func TestParityCapabilityGating(t *testing.T) {
 		}
 	}
 	for _, name := range gatedCaps {
+		if name == "Users" { // only its tool asks for it: menus.Refused, see TestParityRefused
+			continue
+		}
 		if !regexp.MustCompile(`caps\??\.`+name+`\b`).MatchString(tsx) && !menuCaps[name] {
 			t.Errorf("web/src never reads caps.%s and no shared menu has cap:%s: the web does not gate on it", name, name)
+		}
+	}
+}
+
+// TestParityRefused: the session carries menus.Refused, which the terminal answers from (ui.TestParityRefused), and the workspace
+// asks it before any action. An action that the browser decides from the capabilities itself would be a second list.
+func TestParityRefused(t *testing.T) {
+	e := newEnv(t, "")
+	c := db.Capabilities{Schemas: true, Editor: "mongo", Dialect: "mongo", DatabaseNoun: "database", NoEdit: true}
+	e.fake.capsFn = func() db.Capabilities { return c }
+	id := e.open()
+	info := e.ok("GET", "/api/sessions/"+id, nil)
+	if info["schemaFixed"] != true { // no db.SchemaSetter: the browser shows another schema by itself, as useSchema in internal/ui does
+		t.Error("a session with schemas that cannot switch does not say so")
+	}
+	got, _ := info["refused"].(map[string]any)
+	want := menus.Refused(config.Connection{Name: "c1", Driver: config.Postgres}, c, false)
+	if len(got) != len(want) {
+		t.Errorf("the session refuses %v, want %v", got, want)
+	}
+	for a, why := range want {
+		if got[a] != why {
+			t.Errorf("%s: %q, want %q", a, got[a], why)
+		}
+	}
+	for path, a := range map[string]string{"/tools/schema-diff": "schema_diff", "/tools/migration": "schema_diff", "/tools/data-diff": "data_diff", "/tools/bulk-update": "bulk_update"} {
+		if code, out := e.call("POST", "/api/sessions/"+id+path, map[string]any{"ref": map[string]any{"Name": "t"}, "set": []any{map[string]any{"col": "a", "val": "1"}}}, "tok"); code != 400 || out["error"] != want[a] {
+			t.Errorf("%s: %d %v, want %q", path, code, out["error"], want[a])
+		}
+	}
+
+	b, err := os.ReadFile(filepath.Join(websrc.Dir(t, repoRoot), "src", "routes", "Workspace.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := string(b)[strings.Index(string(b), "act.current = (action: string)"):]
+	head, cases, _ := strings.Cut(act, "switch (action) {")
+	if !strings.Contains(head, "refused?.[action]") {
+		t.Error("Workspace.tsx does not ask info.refused before it runs an action")
+	}
+	if i := strings.Index(cases, "\n    }\n"); i > 0 {
+		cases = cases[:i]
+	}
+	for a := range menus.Refused(config.Connection{Driver: config.Athena, ReadOnly: true}, db.Capabilities{NoEdit: true, NoDesign: true, NoDatabases: true, Explain: "none"}, false) {
+		if m := regexp.MustCompile(`(?m)^ *case '` + a + `'.*$`).FindString(cases); strings.Contains(m, "i.caps.") {
+			t.Errorf("Workspace.tsx decides from the capabilities whether %s can be done: that is for menus.Refused", a)
 		}
 	}
 }

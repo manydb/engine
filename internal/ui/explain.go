@@ -25,6 +25,9 @@ type explainMsg struct {
 
 // explain runs the plan-only EXPLAIN of the selection or current statement and shows it as a tree.
 func (t *queryTab) explain() tea.Cmd {
+	if no, ok := t.ws.refused("explain"); ok {
+		return no
+	}
 	text := strings.TrimSpace(t.ed.Selection())
 	if text == "" {
 		s, ok := t.ed.CurrentStatement()
@@ -40,9 +43,6 @@ func (t *queryTab) explain() tea.Cmd {
 		return t.ws.a.fail(db.ErrNotExplainable)
 	}
 	q := db.ExplainStatement(t.ws.caps.ExplainMode(), strings.TrimRight(text, "; \n"))
-	if q == "" {
-		return t.ws.a.say("explain is not available for %s", t.ws.conn.Driver)
-	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
 	}

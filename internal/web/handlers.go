@@ -327,9 +327,10 @@ func redactURL(msg, raw string) string {
 
 func (ss *session) info() map[string]any {
 	sess := ss.o.Sess
+	_, setsSchema := sess.(db.SchemaSetter) // without it the sidebar shows another schema and the session stays in its own, as in the terminal
 	return map[string]any{
-		"id": ss.id, "name": ss.name(), "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "serverInfo": sess.ServerInfo(),
-		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(),
+		"id": ss.id, "name": ss.name(), "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "refused": ss.refused(), "serverInfo": sess.ServerInfo(),
+		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(), "schemaFixed": sess.Caps().Schemas && !setsSchema,
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
 		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
 		"host": ss.conn.Host, "port": ss.conn.EffectivePort(), "user": ss.conn.User, "sslMode": ss.conn.SSLMode, "ssh": ss.conn.SSH != nil && ss.conn.SSH.Host != "", "place": ss.conn.Place(),

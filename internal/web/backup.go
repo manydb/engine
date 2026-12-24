@@ -86,6 +86,9 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
+	if err := ss.refuse(map[bool]string{false: "backup", true: "restore"}[restore]); err != nil { // before the check for the tool
+		return nil, err
+	}
 	if sb, ok := ss.o.Sess.(db.SQLBackup); ok {
 		return s.sqlBackup(ss, sb, req, restore)
 	}
@@ -119,12 +122,6 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 	}
 	req.File = file
 	conn := ss.connection()
-	if conn.ReadOnly { // the dump tools log in on their own, so the session's read-only guard does not cover them
-		return nil, bad("this connection is read only; backup and restore are refused")
-	}
-	if err := backup.CheckRoute(conn); err != nil {
-		return nil, bad("%v", err)
-	}
 	if restore && !exists && ss.conn.Driver != config.ClickHouse {
 		return nil, bad("%q does not exist in the backups folder", filepath.Base(file))
 	}
