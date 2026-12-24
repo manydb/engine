@@ -55,7 +55,7 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 			t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copyOut(g.CopyCells(f, tbl), "cells") })
 			return nil
 		case "copy_rows":
-			return t.copyOut(g.CopyRows(FmtCSV, tbl), "rows")
+			return t.copyOut(g.CopyRows(FmtPlain, tbl), "rows")
 		case "copy_cells":
 			return t.copyOut(g.CopyCells(FmtPlain, tbl), "cells")
 		}

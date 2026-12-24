@@ -1077,7 +1077,7 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 	case "c":
 		return t.copyOut(g.CopyCells(FmtPlain, "result"), "cells")
 	case "y":
-		return t.copyOut(g.CopyRows(FmtCSV, "result"), "rows")
+		return t.copyOut(g.CopyRows(FmtPlain, "result"), "rows")
 	case "e":
 		if g.Editable {
 			g.StartEdit()
