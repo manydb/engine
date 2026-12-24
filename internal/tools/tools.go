@@ -133,7 +133,7 @@ func DataDiff(from, to *db.Result, pk []string) []db.Change {
 // left has nothing to say.
 func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) (_ []db.Change, left Unseen, err error) {
 	if db.DocumentJSON(dialect) && len(from.Docs) == len(from.Rows) && len(to.Docs) == len(to.Rows) {
-		out, err := docDiff(from, to, pk, cols, &left)
+		out, err := docDiff(from, to, pk, dialect, cols, &left)
 		return out, left, err
 	}
 	out, dup, err := dataDiff(from, to, pk, &left)
