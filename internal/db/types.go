@@ -124,6 +124,21 @@ type Column struct {
 	ServerText   bool   `json:"-"`          // ClickHouse: a type that the client cannot read, so its cells show the server's own text
 	Shown        string `json:"-"`          // Oracle: the expression that shows a value of a user's type, which is read-only here and has no SQL literal
 	FK           *ForeignKey
+	Props        ColumnProps `json:"-"` // read for a schema diff only, see ColumnDetailer
+}
+
+// ColumnProps is what PostgreSQL keeps for a column besides its type. PlanTable compares it when the new side is Exact; a form does
+// not know it.
+type ColumnProps struct {
+	Collation            string // as SQL, with its schema; "" = the one of the type
+	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
+	Compression          string // pglz or lz4; "" = the server's setting
+	Comment              string
+}
+
+// ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.
+type ColumnDetailer interface {
+	ColumnDetails(ctx context.Context, ref ObjRef) (map[string]ColumnProps, error)
 }
 
 // RowKey says whether the column is part of a key that identifies exactly one row.

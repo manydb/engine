@@ -94,7 +94,7 @@ func TestIntegrationCancelWhileLocked(t *testing.T) {
 	}
 }
 
-// The driver panics on an object type. That costs its connection and nothing else.
+// The driver panics on an object type inside a cursor. That costs its connection and nothing else.
 func TestIntegrationDriverPanic(t *testing.T) {
 	s := open(t, nil)
 	b := sqlbase.Base(s).B.(*sqlbase.SQLBackend)
@@ -102,7 +102,7 @@ func TestIntegrationDriverPanic(t *testing.T) {
 	if _, err := s.Exec(ctx, "CREATE OR REPLACE TYPE manydb_ty AS OBJECT (a NUMBER, b VARCHAR2(5))", 0); err != nil {
 		t.Fatal(err)
 	}
-	const q = "SELECT manydb_ty(1, 'x') FROM dual"
+	const q = "SELECT CURSOR(SELECT manydb_ty(1, 'x') FROM dual) FROM dual"
 	limit := b.DB.Stats().MaxOpenConnections
 	for range 3 * limit {
 		if _, err := s.Exec(ctx, q, 0); err == nil {

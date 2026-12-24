@@ -2,6 +2,8 @@ package cassandra
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net"
@@ -594,3 +596,18 @@ func TestInlineSkipsQuotedQuestionMarks(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestRefused(t *testing.T) {
+	for err, want := range map[error]bool{&gocql.RequestErrWriteTimeout{}: false, &gocql.RequestErrWriteFailure{}: false, context.Canceled: false, context.DeadlineExceeded: false,
+		gocql.ErrTimeoutNoResponse: false, gocql.ErrConnectionClosed: false, io.EOF: false, gocql.ErrNoConnections: true, gocql.MarshalError("can not marshal"): true, serverSays(gocql.ErrCodeInvalid): true, serverSays(gocql.ErrCodeOverloaded): false} {
+		if got := refused(fmt.Errorf("x: %w", err)); got != want {
+			t.Errorf("%T %v: %v", err, err, got)
+		}
+	}
+}
+
+type serverSays int
+
+func (c serverSays) Code() int       { return int(c) }
+func (c serverSays) Message() string { return "no" }
+func (c serverSays) Error() string   { return "no" }
