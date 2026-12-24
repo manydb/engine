@@ -516,6 +516,47 @@ func TestExplainAnalyzeDDLGate(t *testing.T) {
 	}
 }
 
+// #783: a read needs no first word, and a command document of MongoDB is judged by its command.
+func TestReadWriteScopeWithoutAFirstWord(t *testing.T) {
+	rw := &config.MCPToken{Name: "w", Scope: "read-write"}
+	for _, c := range []struct{ dialect, sql, refused string }{
+		{"postgres", "(SELECT 1) UNION (SELECT 2)", ""},
+		{"postgres", "EXPLAIN ANALYZE (SELECT 1)", ""},
+		{"mysql", "/* x */ ((SELECT 1)) UNION ALL (SELECT 2)", ""},
+		{"clickhouse", "(SELECT 1) UNION ALL (SELECT 2)", ""},
+		{"duckdb", "(FROM orders)", ""},
+		{"mongo", `{"find": "customers", "limit": 1}`, ""},
+		{"mongo", `{count: "customers"};`, ""},
+		{"mongo", "// how many\ndb.customers.countDocuments()", ""},
+		{"mongo", "// one more\ndb.customers.insertOne({a: 1})", ""},
+		{"mongo", `{"insert": "c", "documents": [{"a": 1}]}`, ""},
+		{"mongo", `{update: "c", updates: [{q: {a: 1}, u: {$set: {drop: 2}}}]}`, ""},
+		{"mongo", `{"drop": "c"}`, "drop"},
+		{"mongo", `{"dropDatabase": 1}`, "dropDatabase"},
+		{"mongo", `{"createIndexes": "c", "indexes": []}`, "createIndexes"},
+		{"mongo", `{["dr" + "op"]: "c"}`, "an unclassifiable statement"},
+		{"mongo", `{"insert": db.c.drop()}`, "an unclassifiable statement"},
+		{"mongo", "// x\r{ db.c.drop() }", "an unclassifiable statement"},
+		{"mongo", "// x\u2028{\"drop\": \"c\"}", "an unclassifiable statement"},
+		{"postgres", "(SELECT 1); DROP TABLE t", "DROP"},
+		{"postgres", "(SELECT 1 INTO x)", "an unclassifiable statement"},
+		{"postgres", "EXPLAIN ANALYZE (DELETE FROM t)", "an unclassifiable statement"},
+		{"postgres", "# x\nDROP TABLE t", "an unclassifiable statement"},
+		{"postgres", `"x"`, "an unclassifiable statement"},
+		{"mysql", "(SELECT 1) INTO OUTFILE '/x'", "an unclassifiable statement"},
+		{"duckdb", "(FROM (DELETE FROM t RETURNING *))", "an unclassifiable statement"},
+	} {
+		fs := &fakeSess{dialect: c.dialect}
+		s := New(config.Config{General: config.General{RowLimit: 10}}, []config.Connection{{Name: "c", Driver: "fake"}})
+		s.connect = func(context.Context, config.Connection) (db.Session, func(), error) { return fs, func() {}, nil }
+		call(t, s, rw, "open_connection", map[string]any{"connection": "c"})
+		out, bad := call(t, s, rw, "execute_query", map[string]any{"connection": "c", "sql": c.sql})
+		if want := `token "w" is read-write: ` + c.refused + " is not allowed"; bad != (c.refused != "") || bad && out != want || bad && len(fs.log()) != 0 {
+			t.Errorf("%s %q: %s, ran %q", c.dialect, c.sql, out, fs.log())
+		}
+	}
+}
+
 func TestReadOnlyRunnerDialects(t *testing.T) {
 	ctx := context.Background()
 	// ClickHouse read_only is a keyword filter only: it must not be trusted, and it has no read-only transaction.

@@ -83,6 +83,7 @@ type Workspace struct {
 	switching    bool               // a database switch is in flight: tab input is refused, the tabs are about to close
 	away         *trip              // a run is in another database and comes back (roundtrip.go)
 	reconnCancel context.CancelFunc // the running reconnect attempt, nil when none
+	sharedList   *pickerDlg         // the list of shared folders that was opened last: a push or pull from it reads the folder again
 	jobs         []*jobEntry        // the jobs centre: running and finished jobs until dismissed (jobs.go)
 	jobFile      string             // the file the next job writes, for "Open folder"
 	lastImport   map[string]string  // the import dialog's last answers: reopening after a failure keeps them

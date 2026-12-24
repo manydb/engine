@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"manydb/internal/db"
+	"manydb/internal/menus"
 	"manydb/internal/querybuild"
 )
 
@@ -17,6 +18,20 @@ type clientCaps struct {
 
 func capsFor(c db.Capabilities) clientCaps {
 	return clientCaps{Capabilities: c, QueryBuilder: querybuild.Supported(c.Dialect)}
+}
+
+// refused is what this connection has no use for, action by action (menus.Refused): the browser says the sentence, as the terminal does.
+func (ss *session) refused() map[string]string {
+	_, server := ss.o.Sess.(db.SQLBackup)
+	return menus.Refused(ss.connection(), ss.o.Sess.Caps(), server)
+}
+
+// refuse is refused for the routes behind those actions.
+func (ss *session) refuse(action string) error {
+	if why := ss.refused()[action]; why != "" {
+		return bad("%s", why)
+	}
+	return nil
 }
 
 // builderInfo loads the columns (from the session's cache) and, with fks, the foreign keys of the query's tables.
