@@ -101,7 +101,7 @@ func squash(s string) string {
 // focusLabel names the focused pane for the status line's pill ("" on the start page).
 func (w *Workspace) focusLabel() string {
 	switch {
-	case w.focusDetail:
+	case w.detailOn():
 		return "ROW DETAILS"
 	case w.focusSB && w.sb.tab == 1:
 		return "SAVED QUERIES"

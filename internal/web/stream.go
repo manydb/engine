@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"manydb/internal/backup"
 )
 
 // lazyWriter sends headers on the first byte, so an error before any output can still be a JSON
@@ -107,6 +109,9 @@ func (s *Server) jobEvents(ss *session, r *http.Request) (any, error) {
 	for {
 		snap := j.snapshot()
 		lines := snap["lines"].([]string)
+		if done, _ := snap["done"].(bool); !done { // the last lines still change: they come when the job is over
+			lines = lines[:min(len(lines), backup.KeepFirst)]
+		}
 		for ; sentLines < len(lines); sentLines++ {
 			ev.send("line", map[string]any{"line": lines[sentLines]})
 		}

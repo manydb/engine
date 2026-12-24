@@ -3,7 +3,9 @@ package web
 import (
 	"bytes"
 	"manydb/internal/config"
+	"mime"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -69,5 +71,28 @@ func TestSessionCloseRemovesExportFile(t *testing.T) {
 	if _, err := os.Stat(f.Name()); err == nil {
 		os.Remove(f.Name())
 		t.Error("export file left behind")
+	}
+}
+
+// A result that holds only the first rows of its query says so to the page and in the file's name, unless the user typed one.
+func TestExportOfACutResultSaysSo(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "a.db")})
+	id := e.open()
+	const q = "with recursive r(i) as (select 1 union all select i+1 from r where i<5) select i from r"
+	for _, tc := range []struct {
+		loaded    int
+		name      string
+		cut, want string
+	}{
+		{2, "", "2", "-first-2-rows.csv"},
+		{2, "mine.csv", "2", "mine.csv"},
+		{5, "", "", ".csv"},
+	} {
+		resp := e.post("/api/sessions/"+id+"/export", map[string]any{"mode": "query", "format": "csv", "text": q, "loaded": tc.loaded, "filename": tc.name})
+		resp.Body.Close()
+		_, p, _ := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+		if got := resp.Header.Get("X-Manydb-Cut"); got != tc.cut || !strings.HasSuffix(p["filename"], tc.want) || tc.cut == "" && strings.Contains(p["filename"], "first") {
+			t.Errorf("%+v: cut %q, name %q", tc, got, p["filename"])
+		}
 	}
 }

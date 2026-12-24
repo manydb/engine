@@ -381,6 +381,23 @@ func (c *client) cancel(jobID, location string) {
 // Run executes the statements one by one. shortcut: no transaction (a BigQuery transaction needs a session or a
 // script and cannot hold DDL); a failure leaves the earlier statements applied and the error says so.
 func (c *client) Run(ctx context.Context, stmts []db.Statement, _ bool) (int, error) {
+	for _, st := range stmts { // nothing can be taken back, and the keys of BigQuery are not enforced: a row is counted before it is changed
+		if st.Check == nil {
+			continue
+		}
+		res, err := c.query(ctx, st.Check.Text, st.Check.Args, 0)
+		if err != nil {
+			return 0, errors.New(strings.TrimPrefix(err.Error(), "query: "))
+		}
+		if len(res.Rows) != 1 {
+			return 0, errors.New("nothing was sent: the row could not be counted")
+		}
+		if n := sqlbase.Int(res.Rows[0][0]); n == 0 {
+			return 0, fmt.Errorf("nothing was sent: %w", db.ErrRowGone)
+		} else if n > 1 {
+			return 0, fmt.Errorf("nothing was sent: %d rows have these values, and BigQuery cannot tell them apart; change them with a statement in the SQL editor", n)
+		}
+	}
 	for i, st := range stmts {
 		if _, err := c.query(ctx, st.Text, st.Args, 0); err != nil {
 			return i, errors.New(strings.TrimPrefix(err.Error(), "query: "))
