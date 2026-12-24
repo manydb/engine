@@ -21,6 +21,9 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 	if spec.Kind == "" {
 		spec.Kind = "bar"
 	}
+	if err := board.CheckReads(w.caps.Lexer(), board.FromChart("chart", rv.stmt, spec).Panels...); err != nil {
+		return w.a.fail(err)
+	}
 	w.a.push(newForm("Add to Metrics Board", []formField{{Key: "name", Label: "Board name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
 		if name == "" {
@@ -166,7 +169,7 @@ func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 		case q == "":
 			return fmt.Errorf("a read-only query is required")
 		}
-		return nil
+		return board.CheckReads(w.caps.Lexer(), board.Panel{Title: strings.TrimSpace(v["title"]), Kind: k, Query: q, Options: splitList(v["options"])})
 	}
 	w.a.push(f)
 	return nil
@@ -250,7 +253,7 @@ func (w *Workspace) openBoard(b board.Board) tea.Cmd {
 		}
 	}
 	d := &paneDlg{title: "Board " + b.Name, hint: "Tab: panel   Enter: run / click / edit   r: run all   v: variables   e: errors   Esc: close", onClose: func() { v.closed = true }}
-	d.lines = v.lines
+	d.lines, d.focus, d.scrolled = v.lines, v.focus, v.scrolled
 	step := func(d int) func() tea.Cmd {
 		return func() tea.Cmd {
 			if n := len(b.Panels); n > 0 {
@@ -462,6 +465,48 @@ func (v *boardView) runPanels(ps []board.Panel) tea.Cmd {
 
 const tileH = 8
 
+// boardCols is how many panels stand side by side at text width W.
+func boardCols(W int) int {
+	if W >= 100 {
+		return 2
+	}
+	return 1
+}
+
+// rowLines are the lines of a row of panels in what lines draws; the first row takes the head with it.
+func rowLines(row int) (from, to int) {
+	from = 2 + row*(tileH+2)
+	if to = from + tileH + 2; row == 0 {
+		from = 0
+	}
+	return from, to
+}
+
+// focus is where the highlighted panel is drawn.
+func (v *boardView) focus(W int) (from, to int) { return rowLines(v.sel / boardCols(W)) }
+
+// scrolled moves the highlight, which Enter acts on, to the nearest panel that is wholly on the screen, or, in a low
+// window, to the one that shows most below its title.
+func (v *boardView) scrolled(W, top, vis int) {
+	cols, n := boardCols(W), len(v.b.Panels)
+	if n == 0 {
+		return
+	}
+	at, best, seen := v.sel/cols, 0, -1
+	for row := 0; row*cols < n; row++ {
+		_, to := rowLines(row)
+		title := to - tileH - 2
+		s := min(to, top+vis) - max(title, top)
+		if title >= top && s > 0 {
+			s += tileH + 2 // it carries the mark
+		}
+		if s > seen || s == seen && max(row-at, at-row) < max(best-at, at-best) {
+			best, seen = row, s
+		}
+	}
+	v.sel = min(best*cols+v.sel%cols, n-1)
+}
+
 func (v *boardView) lines(th Theme, W int) []string {
 	state := "running…"
 	if !v.running && !v.at.IsZero() {
@@ -481,10 +526,7 @@ func (v *boardView) lines(th Theme, W int) []string {
 	if v.failure != "" {
 		return append(out, th.Err.Render("  "+v.failure))
 	}
-	cols := 1
-	if W >= 100 {
-		cols = 2
-	}
+	cols := boardCols(W)
 	tw := W / cols
 	ps := v.b.Panels
 	for i := 0; i < len(ps); i += cols {

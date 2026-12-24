@@ -27,8 +27,7 @@ import (
 // statement (settle).
 func (a *App) offLoop(key string, work func() error, done func(error) tea.Cmd) tea.Cmd {
 	res, began := make(chan error, 1), time.Now()
-	a.offWork.Add(1)
-	a.behind(key, func() { defer a.offWork.Add(-1); res <- safely(work) })
+	a.behind(key, func() { res <- safely(work) })
 	return liveCmd(func() func() tea.Cmd {
 		err := <-res
 		return func() tea.Cmd { return a.lateDialog(began, func() tea.Cmd { return done(err) }) }
@@ -204,13 +203,17 @@ func (a *App) saveQuery(folder, name string, kws []string, sql string, then func
 	})
 }
 
-// readHistory reads the history list of the sidebar again.
+// readHistory reads the history list of the sidebar again, and searches it again for the text of the filter.
 func (s *sidebar) readHistory() tea.Cmd {
 	var es []store.HistoryEntry
 	hist, conn := s.w.a.d.Hist, s.w.conn.Name
-	return s.w.a.offLoop("history", func() error { es, _ = hist.List(conn, "", 500); return nil }, func(error) tea.Cmd {
-		s.hist = es
-		return nil
+	return s.w.a.offLoop("history", func() error { es, _ = hist.List(conn, "", histLimit+1); return nil }, func(error) tea.Cmd {
+		s.hist, s.histMore = es[:min(len(es), histLimit)], len(es) > histLimit
+		if s.tab != 2 || s.past == nil {
+			return nil
+		}
+		s.past.text = "" // its answer is out of date
+		return s.findInHistory()
 	})
 }
 

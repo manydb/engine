@@ -1057,12 +1057,14 @@ func TestFlowReopensWorkspacesOnStart(t *testing.T) {
 	h2 := newHarness(t, nil)
 	h2.a.d.State.SetLastSession(h.a.d.State.LastSession())
 	h2.connected = nil
+	h2.stuck = 1 // Init listens for the MCP server
 	h2.pump(h2.a.Init())
 	if h2.a.ws() == nil || len(h2.connected) != 1 || h2.connected[0].Database != "other" {
 		t.Fatalf("reopen: ws=%v connected=%+v", h2.a.ws(), h2.connected)
 	}
 	h3 := newHarness(t, func(_ *config.Connection, c *config.Config) { c.General.ReopenWorkspaces = false })
 	h3.a.d.State.SetLastSession(h.a.d.State.LastSession())
+	h3.stuck = 1
 	h3.pump(h3.a.Init())
 	if h3.a.ws() != nil {
 		t.Error("reopen_workspaces = false must start on the connection list")

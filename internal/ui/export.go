@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -79,14 +80,14 @@ func (w *Workspace) exportAction() tea.Cmd {
 			NoHeader: f == "csv" && v["header"] == "false", NullAs: nullAs,
 			Structure: v["structure"] == "true" && f == "sql", Drop: v["drop"] == "true" && f == "sql"}
 	}
-	sql := func(v map[string]string) bool { return v["format"] == "sql" }
+	sql := func(v map[string]string) bool { return v["format"] == "sql" && export.SQLStructure(w.caps.Lexer()) }
 	isCSV := func(v map[string]string) bool { return v["format"] == "csv" }
 	lb := "LF"
 	if strings.Contains(cfg.CSV.LineBreak, "\r") {
 		lb = "CRLF"
 	}
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: "csv"},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.FormatsFor(w.caps.Lexer()), Value: "csv"},
 		{Key: "header", Label: "Header row", Kind: fBool, Value: fmt.Sprint(cfg.Export.Header), Show: isCSV},
 		{Key: "null_as", Label: "NULL written as", Kind: fText, Value: cfg.CSV.NullAs, Show: isCSV},
 		{Key: "line_break", Label: "Line breaks", Kind: fChoice, Options: []string{"LF", "CRLF"}, Value: lb, Show: isCSV},
@@ -265,9 +266,12 @@ func (w *Workspace) exportVars(table string) map[string]string {
 // exportResultForm is the export dialog for rows that are not a table or a result tab, with Format preselected.
 func (w *Workspace) exportResultForm(name string, res *db.Result, format string) tea.Cmd {
 	cfg := w.a.d.Cfg
+	if !slices.Contains(export.FormatsFor(w.caps.Lexer()), format) { // a board's panel names its format for any connection
+		format = "csv"
+	}
 	auto := w.exportName(name, format)
 	fields := []formField{
-		{Key: "format", Label: "Format", Kind: fChoice, Options: export.Formats, Value: format},
+		{Key: "format", Label: "Format", Kind: fChoice, Options: export.FormatsFor(w.caps.Lexer()), Value: format},
 		{Key: "header", Label: "Header row", Kind: fBool, Value: fmt.Sprint(cfg.Export.Header), Show: func(v map[string]string) bool { return v["format"] == "csv" }},
 		{Key: "gzip", Label: "Gzip", Kind: fBool, Show: func(v map[string]string) bool { return !export.Binary(export.Format(v["format"])) }},
 		{Key: "path", Label: "File", Kind: fText, Value: auto},

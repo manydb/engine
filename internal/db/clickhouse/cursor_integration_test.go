@@ -110,7 +110,7 @@ func TestCursorEnds(t *testing.T) {
 	running := func(want int) {
 		t.Helper()
 		var got any
-		for range 50 { // the server notices a client that left when it writes to it
+		for range 300 { // the server notices a client that left when it writes to it
 			rows, err := s.(*session).rows(context.Background(), "SELECT count() FROM system.processes WHERE startsWith(query, 'SELECT id, pad FROM "+n+"')")
 			if err != nil {
 				t.Fatal(err)
@@ -144,13 +144,16 @@ func TestCursorEnds(t *testing.T) {
 	gone(t, cur, "a change was sent")
 	_, cur = openResult(t, s, "SELECT * FROM "+n, 100)
 	start := time.Now()
-	if err := s.Apply(context.Background(), []db.Statement{{Text: "DROP TABLE " + n + "_2 SYNC"}}); err != nil || time.Since(start) > 5*time.Second {
+	if err := s.Apply(context.Background(), []db.Statement{{Text: "DROP TABLE " + n + "_2 SYNC"}}); err != nil || time.Since(start) > db.CursorIdle/2 { // the wait would last until the result goes for not being used
 		t.Fatal(err, time.Since(start))
 	}
 	gone(t, cur, "a change was sent")
 
-	_, cur = openResult(t, s, sel, 100)
-	if _, err := s.(*session).rows(context.Background(), "KILL QUERY WHERE startsWith(query, 'SELECT id, pad FROM "+n+"') SYNC"); err != nil {
+	// A result without an end: one whose last rows are computed and not sent yet, the server can end without an error
+	// (#616). Not SYNC: the server ends the query only once somebody reads the block it is sending, which comes next.
+	big := "SELECT number, '" + n + "' FROM system.numbers"
+	_, cur = openResult(t, s, big, 100)
+	if _, err := s.(*session).rows(context.Background(), "KILL QUERY WHERE startsWith(query, 'SELECT number, ''"+n+"') ASYNC"); err != nil {
 		t.Fatal(err)
 	}
 	for { // what had arrived may still be read; then it breaks off, and never ends as if it were whole
