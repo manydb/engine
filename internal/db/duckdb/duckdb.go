@@ -349,7 +349,7 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	var parts []string
 	for _, r := range res.Rows {
 		if t := strings.TrimSpace(sqlbase.Str(r[0])); t != "" {
-			parts = append(parts, t)
+			parts = append(parts, db.QualifyCreate("duckdb", t, ref.Schema)) // it leaves out main, whichever schema is the open one
 		}
 	}
 	if len(parts) == 0 {
