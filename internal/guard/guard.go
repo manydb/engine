@@ -170,6 +170,14 @@ func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, 
 	return nil, nil
 }
 
+// TableSettings forwards db.TableSettler. Every session claims it, because nil is a valid answer.
+func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (*db.TableSettings, error) {
+	if r, ok := s.Session.(db.TableSettler); ok {
+		return r.TableSettings(ctx, ref)
+	}
+	return nil, nil
+}
+
 // ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
 func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
 	if r, ok := s.Session.(db.ColumnDetailer); ok {

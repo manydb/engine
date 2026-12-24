@@ -512,7 +512,7 @@ func crdbSayPlace(plan []db.Statement, n *db.TableDef) {
 	}
 }
 
-func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
+func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint, settings ...db.Statement) ([]db.Statement, error) {
 	var body []db.Statement
 	var err error
 	if crdbNeedsRebuild(o, n) {
@@ -522,13 +522,14 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 		crdbOwnIndexes(body, o)
 		crdbSayPlace(body, n)
 	}
-	if err != nil || len(body) == 0 {
+	if err != nil || len(body)+len(settings) == 0 {
 		return body, err
 	}
 	var after []db.Statement // triggers: they run after the transaction and its locks
 	for len(body) > 0 && strings.HasSuffix(body[len(body)-1].Display, crdbAfterCommit) {
 		after, body = append([]db.Statement{body[len(body)-1]}, after...), body[:len(body)-1]
 	}
+	body = append(body, settings...)
 	pre, post := []db.Statement{crdbLock(o.Schema, o.Name, false)}, []db.Statement{crdbLock(n.Schema, n.Name, true)}
 	touched := crdbTouched(body, qname(o.Schema, o.Name)) // tables whose foreign keys the rebuild re-creates
 	for _, t := range crdbReferenced(append(slices.Clone(body), after...)) {

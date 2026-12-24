@@ -61,24 +61,11 @@ var restQueries = []struct{ kind, sql, crdb string }{
 			WHERE NOT t.tgisinternal AND c.relnamespace = $1::regnamespace AND coalesce(to_jsonb(t)->>'tgparentid', '0') = '0'`,
 		`SELECT c.relname::text, t.tgname::text, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND n.nspname = $1`},
 	{"rules", `SELECT tablename::text, rulename::text, definition FROM pg_rules WHERE schemaname = $1 AND rulename <> '_RETURN'`, ""},
-	{"row security policies", `SELECT tablename::text, policyname::text, concat_ws(' ', permissive, roles::text, cmd, 'USING', qual, 'CHECK', with_check) FROM pg_policies WHERE schemaname = $1`,
-		`SELECT tablename::text, policyname::text, concat_ws(' ', permissive, roles::text, cmd, 'USING', qual, 'CHECK', with_check) FROM pg_policies WHERE schemaname = $1`},
-	{"extended statistics", `SELECT c.relname::text, e.stxname::text, pg_get_statisticsobjdef(e.oid) FROM pg_statistic_ext e JOIN pg_class c ON c.oid = e.stxrelid WHERE e.stxnamespace = $1::regnamespace`, ""},
 	{"collations", `SELECT '', l.collname::text, concat_ws(' ', to_jsonb(l)->>'collprovider', to_jsonb(l)->>'collcollate', to_jsonb(l)->>'collctype', coalesce(to_jsonb(l)->>'colliculocale', to_jsonb(l)->>'colllocale'), to_jsonb(l)->>'collisdeterministic') FROM pg_collation l WHERE l.collnamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "l"), ""},
 	{"sequences", `SELECT '', c.relname::text, 'CREATE SEQUENCE ' || c.oid::regclass || ' AS ' || format_type(q.seqtypid, NULL) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END
 			FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid WHERE c.relnamespace = $1::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))`,
 		`SELECT '', c.relname::text, 'CREATE SEQUENCE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = $1
 			AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`},
-	{"table settings", `SELECT c.relname::text, '', concat_ws(', ', CASE c.relpersistence WHEN 'u' THEN 'UNLOGGED' END, CASE WHEN c.relrowsecurity THEN 'row security' END, CASE WHEN c.relforcerowsecurity THEN 'forced row security' END, array_to_string(c.reloptions, ', '),
-				CASE c.relreplident WHEN 'f' THEN 'REPLICA IDENTITY FULL' WHEN 'n' THEN 'REPLICA IDENTITY NOTHING' WHEN 'i' THEN 'REPLICA IDENTITY USING INDEX' END, (SELECT 'ACCESS METHOD ' || a.amname FROM pg_am a WHERE a.oid = c.relam AND a.amname <> 'heap'),
-				(SELECT 'SERVER ' || s.srvname FROM pg_foreign_table f JOIN pg_foreign_server s ON s.oid = f.ftserver WHERE f.ftrelid = c.oid), 'COMMENT ' || quote_literal(obj_description(c.oid, 'pg_class')),
-				(SELECT string_agg(a.attname || ' ' || o, ', ' ORDER BY a.attnum, o) FROM pg_attribute a, unnest(a.attoptions) o WHERE a.attrelid = c.oid AND o LIKE 'n_distinct%' AND NOT a.attisdropped),
-				(SELECT string_agg(a.attname || ' STATISTICS ' || a.attstattarget, ', ' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attstattarget >= 0 AND NOT a.attisdropped))
-			FROM pg_class c WHERE c.relkind IN ('r', 'p', 'f') AND c.relnamespace = $1::regnamespace`, ""},
-	{"sequence settings", `SELECT t.relname::text, a.attname::text, concat_ws(', ', CASE WHEN q.seqincrement <> 1 THEN 'INCREMENT BY ' || q.seqincrement END, CASE WHEN q.seqstart <> 1 THEN 'START WITH ' || q.seqstart END, CASE WHEN q.seqmin <> 1 THEN 'MINVALUE ' || q.seqmin END,
-				CASE WHEN q.seqmax NOT IN (32767, 2147483647, 9223372036854775807) THEN 'MAXVALUE ' || q.seqmax END, CASE WHEN q.seqcache <> 1 THEN 'CACHE ' || q.seqcache END, CASE WHEN q.seqcycle THEN 'CYCLE' END)
-			FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i') AND d.refobjsubid > 0 JOIN pg_class t ON t.oid = d.refobjid JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
-			WHERE t.relnamespace = $1::regnamespace AND NOT t.relispartition`, ""},
 }
 
 // neverRead are the objects that no query above asks for.
@@ -91,7 +78,7 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 	}
 	out := &db.SchemaRest{NotCompared: append([]string(nil), neverRead...)}
 	if s.crdb {
-		out.NotCompared = append(out.NotCompared, "hidden columns", "ON UPDATE of columns", "column families, localities and zones")
+		out.NotCompared = append(out.NotCompared, "hidden columns", "ON UPDATE of columns", "column families, localities and zones", "extended statistics", "the settings of tables but the comment and the identity, against a PostgreSQL schema")
 	}
 	arg := ident(schema) // for ::regnamespace; the queries that compare a name get the name
 	for _, q := range restQueries {

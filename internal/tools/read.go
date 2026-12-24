@@ -98,6 +98,11 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 		}
+		if ts, ok := sess.(db.TableSettler); ok {
+			if d.Settings, err = ts.TableSettings(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+		}
 		if tp, ok := sess.(db.TablePartitioner); ok {
 			if d.Partition, err = tp.TablePartition(ctx, o.ObjRef); err != nil {
 				return nil, fmt.Errorf("%s: %w", o.Name, err)

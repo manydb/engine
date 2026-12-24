@@ -134,6 +134,9 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			fail(*t, fmt.Errorf("a foreign key needs the change of table %q, which is not planned", ref))
 		}
 	}
+	if len(no) == 0 {
+		d.logRefusals(no)
+	}
 	for _, t := range doomed { // DROP TABLE takes the partitions along without a word
 		if t.Partition.Outside > 0 {
 			fail(t, fmt.Errorf("it is only here, and dropping it would drop its %d partitions in other schemas too", t.Partition.Outside))
@@ -164,7 +167,8 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			return ix.Primary || d.dialect != "postgres" && d.dialect != "sqlite" || !names["ix\x00"+ix.Name]
 		})
 		rest.Checks, rest.Exact = filter(t.Checks, freed), true
-		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) && len(rest.Checks) == len(t.Checks) {
+		rest.Settings = without(t.Settings, names)
+		if len(rest.ForeignKeys) == len(t.ForeignKeys) && len(rest.Indexes) == len(t.Indexes) && len(rest.Checks) == len(t.Checks) && rest.Settings == t.Settings {
 			continue
 		}
 		sts, err := d.plan(&t, &rest)
@@ -197,7 +201,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 					return !first(*was)
 				}
 				ref := d.refKey(key, fk)
-				return ref == key || len(d.alterPlans[ref]) == 0
+				return ref == key || len(d.alterPlans[ref]) == 0 && !d.logChanges(key)
 			})
 		}
 		if len(start.ForeignKeys) != len(o.ForeignKeys) || len(mid.ForeignKeys) != len(t.ForeignKeys) || len(start.Checks) != len(o.Checks) || len(mid.Checks) != len(t.Checks) {
@@ -333,7 +337,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 		gone = append(gone, Step{Statement: db.Statement{Text: "DROP " + word + " " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
-	return append(append(append(early, creates...), alters...), late...), gone, nil
+	return d.phases(early, creates, alters, late), gone, nil
 }
 
 // keyLeftOut is the table that a new foreign key of t references, when the key it needs there is part of a change that is left
@@ -384,6 +388,13 @@ func (d *differ) newNames(added []db.TableDef) map[string]bool {
 				out["ix\x00"+ix.Name] = true
 			}
 		}
+		if t.Settings != nil {
+			for key := range t.Settings.Is {
+				if strings.HasPrefix(key, statistics) && (o == nil || o.Settings == nil || o.Settings.Is[key] == "") {
+					out[key] = true
+				}
+			}
+		}
 		for _, c := range t.Checks {
 			if d.dialect == "mysql" && (o == nil || !has(o.Checks, func(x db.Check) bool { return x.Name == c.Name })) {
 				out["ck\x00"+c.Name] = true
@@ -413,7 +424,7 @@ func (d *differ) touched(owner string, fk db.ForeignKey) bool {
 		return false
 	}
 	ref := d.refKey(owner, fk)
-	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns)
+	return d.columnsChange(owner, fk.Columns) || d.columnsChange(ref, fk.RefColumns) || d.keyGoes(ref, fk.RefColumns) || d.logChanges(ref) && !d.keyStays(owner, fk)
 }
 
 func (d *differ) columnsChange(key string, cols []string) bool {
@@ -487,6 +498,7 @@ func align(o, t db.TableDef) db.TableDef {
 	if same(o.Partition.Bound, t.Partition.Bound) {
 		t.Partition.Bound = o.Partition.Bound
 	}
+	t.Settings = alignSettings(o.Settings, t.Settings)
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
 	t.Indexes = append([]db.Index(nil), t.Indexes...)
 	for i := range t.Indexes { // a constraint without a name of its own has another one in every schema
