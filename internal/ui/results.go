@@ -80,6 +80,8 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 		return t.nextPage(rv)
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
+	case db.SeveralReads(t.lexer(), rv.stmt):
+		return t.ws.a.say("load more only re-runs a statement with one result")
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
