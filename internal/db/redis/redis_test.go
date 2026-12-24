@@ -267,6 +267,62 @@ func TestPlanChanges(t *testing.T) {
 	}
 }
 
+// A key goes with its last element, and its TTL with it: what a plan removes goes after what it adds.
+func TestPlanReplacesWithoutEmptyingTheKey(t *testing.T) {
+	kv := func(p ...string) (out []db.KeyVal) {
+		for i := 0; i < len(p); i += 2 {
+			out = append(out, db.KeyVal{Col: p[i], Val: p[i+1]})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		typ      string
+		key, set [][]db.KeyVal
+		want     []string
+	}{
+		{"set", [][]db.KeyVal{kv("member", "a")}, [][]db.KeyVal{kv("member", "b")}, []string{"SADD k b", "SREM k a"}},
+		{"hash", [][]db.KeyVal{kv("field", "a")}, [][]db.KeyVal{kv("field", "b", "value", "1")}, []string{"HSET k b 1", "HDEL k a"}},
+		{"zset", [][]db.KeyVal{kv("member", "a")}, [][]db.KeyVal{kv("member", "b", "score", "1")}, []string{"ZADD k 1 b", "ZREM k a"}},
+		{"string", [][]db.KeyVal{kv("value", "a")}, [][]db.KeyVal{kv("value", "b")}, []string{"SET k b KEEPTTL"}},
+		// the removal of a name that is written again would take the new one away
+		{"set", [][]db.KeyVal{kv("member", "a"), kv("member", "c")}, [][]db.KeyVal{kv("member", "a")}, []string{"SADD k a", "SREM k c"}},
+		{"hash", [][]db.KeyVal{kv("field", "a")}, [][]db.KeyVal{kv("field", "a", "value", "2")}, []string{"HSET k a 2"}},
+		{"zset", [][]db.KeyVal{kv("member", "a")}, [][]db.KeyVal{kv("member", "a", "score", "2")}, []string{"ZADD k 2 a"}},
+	} {
+		lk := lookup{typ: func(string) (string, error) { return c.typ, nil }, do: func(a ...string) (string, error) {
+			if a[0] == "ZSCORE" && a[2] == "b" {
+				return "", goredis.Nil
+			}
+			if a[len(a)-1] == "b" {
+				return "0", nil
+			}
+			return "1", nil
+		}}
+		var changes []db.Change
+		for _, k := range c.key {
+			changes = append(changes, db.Change{Kind: db.Delete, ObjRef: db.ObjRef{Name: "k"}, Key: k})
+		}
+		for _, v := range c.set {
+			changes = append(changes, db.Change{Kind: db.Insert, ObjRef: db.ObjRef{Name: "k"}, Set: v})
+		}
+		got, err := planChanges(lk, changes)
+		var texts []string
+		checks := 0
+		for _, s := range got {
+			texts = append(texts, s.Text)
+			if s.Check != nil {
+				checks++
+			}
+		}
+		if err != nil || !reflect.DeepEqual(texts, c.want) {
+			t.Errorf("%s: %q, %v; want %q", c.typ, texts, err, c.want)
+		}
+		if checks != len(c.key) {
+			t.Errorf("%s: %d of %d removed rows are checked before the commit", c.typ, checks, len(c.key))
+		}
+	}
+}
+
 // Each delete moved the later elements, so the second one of a commit hit the wrong element.
 func TestListRemovalsComeLast(t *testing.T) {
 	lk := lookup{typ: func(string) (string, error) { return "list", nil }}

@@ -47,6 +47,7 @@ func (s *Server) meta(r *http.Request) (any, error) {
 		"version":            s.o.Version,
 		"keymap":             map[string]any{"prefix": km.Prefix, "bindings": km.All()},
 		"pluginConflicts":    nonNil(conflicts),          // plugin shortcuts that were skipped (a clash); never an error
+		"configWarnings":     nonNil(c.Warnings),         // numbers of config.toml that were out of range and what is used instead
 		"login":              s.o.Cfg.Web.Password != "", // the startup value: login and cookie auth use it too (a password change needs a restart)
 		"secure":             s.o.Secure,                 // a token is required; with neither this nor login there is nothing to log out of
 		"query_timeout_secs": c.General.QueryTimeoutSecs, // the client prompts keep waiting / cancel after this; /exec has no hard timeout
@@ -944,6 +945,14 @@ func (ss *session) addHistory(e store.HistoryEntry) {
 	}
 }
 
+// addCommit writes a save of stmts, which ran on sess, to the history. e has its other fields.
+func (ss *session) addCommit(sess db.Session, stmts []db.Statement, dur time.Duration, e store.HistoryEntry) {
+	e.Database = sess.CurrentDatabase()
+	for _, e := range commitlog.Entries(sess.Caps().Lexer(), stmts, dur, e) {
+		ss.addHistory(e)
+	}
+}
+
 func (s *Server) dropResult(ss *session, r *http.Request) (any, error) {
 	ss.dropResult(r.PathValue("rid"))
 	return nil, nil
@@ -1168,15 +1177,10 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		saved := db.SavedChanges(stmts, err)
 		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
-			dur, commit := time.Since(start)/time.Duration(len(stmts)), randID(6)
-			for i, st := range stmts {
-				e := store.HistoryEntry{Database: sess.CurrentDatabase(), SQL: st.Shown(), Duration: dur, Source: "gui", Commit: commit, Unknown: true}
-				if i == 0 {
-					e.Original = rows.String()
-				}
-				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+e.SQL)
-				ss.addHistory(e)
+			for _, st := range stmts {
+				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())
 			}
+			ss.addCommit(sess, stmts, time.Since(start), store.HistoryEntry{Original: rows.String(), Commit: randID(6), Unknown: true})
 			ss.clearColCache()
 			if p.src != "" {
 				ss.dropResult(p.src)
@@ -1205,13 +1209,10 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	if orig != "" {
 		commit = randID(6)
 	}
-	for i, st := range stmts {
-		o := ""
-		if i == 0 { // one record per commit, on its first statement
-			o = orig
-		}
-		ss.recordOn(sess, st.Shown(), "gui", dur/time.Duration(len(stmts)), o, commit)
+	for _, st := range stmts {
+		ss.srv.con.add(ss.name(), st.Shown())
 	}
+	ss.addCommit(sess, stmts, dur, store.HistoryEntry{Original: orig, Commit: commit})
 	ss.clearColCache() // structure may have changed
 	if p.src != "" {   // the snapshot is stale now; a retry must reload instead of re-planning old rows
 		ss.dropResult(p.src)

@@ -13,6 +13,9 @@ import (
 // A JSON column is filtered by the text its cells show, and by a string without its quotes.
 func TestIntegrationJSONFilter(t *testing.T) {
 	s, ctx := open(t), context.Background()
+	if s.maria {
+		t.Skip("MariaDB keeps JSON as text, and a filter compares the text; this is about MySQL's comparison of JSON values")
+	}
 	name := tempTable(t, s)
 	docs := []string{`{"a": 1}`, `{"a": 1, "b": "x, y"}`, `[1]`, `5`, `10`, `1.5`, `"abc"`, `"5"`, `"it's \\ é"`, `true`, `null`, `{}`} // ids 1 to 12
 	for _, typ := range []string{"JSON"} {

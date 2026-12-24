@@ -43,7 +43,8 @@ type Config struct {
 	Sources      []Source                  `toml:"source"` // [[source]] folders of extra connection files (M4)
 	Keys         map[string]toml.Primitive `toml:"keys"`
 
-	KeyOverrides map[string][]string `toml:"-"` // decoded from Keys
+	KeyOverrides map[string][]string `toml:"-"`          // decoded from Keys
+	Warnings     []string            `toml:"-" json:"-"` // what Load put right in the file's values, for the user
 }
 
 type General struct {
@@ -269,8 +270,13 @@ func Defaults() Config {
 	}
 }
 
-// Load reads path over the defaults. A missing file is not an error.
-func Load(path string) (Config, error) {
+// Load reads path over the defaults. A missing file is not an error. A number outside its range, which an earlier version
+// may have saved, does not stop the program: the nearest one that works is used and Warnings says so.
+func Load(path string) (Config, error) { return load(path, false) }
+
+// load is Load; saving is for the check of a file about to be saved, where a number outside its range is an error and
+// the errors carry no line (the lines are those of the new file, which the user has not seen).
+func load(path string, saving bool) (Config, error) {
 	c := Defaults()
 	md, err := toml.DecodeFile(path, &c)
 	if errors.Is(err, os.ErrNotExist) {
@@ -282,7 +288,11 @@ func Load(path string) (Config, error) {
 	if len(md.Undecoded()) > 0 {
 		for _, k := range md.Undecoded() {
 			if k[0] != "keys" && k[0] != "theme" { // theme.colors
-				return c, fmt.Errorf("%s: unknown setting %q", path, k.String())
+				err := fmt.Errorf("unknown setting %q", k.String())
+				if saving {
+					return c, fmt.Errorf("%s: %w", path, err)
+				}
+				return c, locate(path, err)
 			}
 		}
 	}
@@ -310,7 +320,16 @@ func Load(path string) (Config, error) {
 			return c, fmt.Errorf("%s: [keys] %s must be a string or a list of strings", path, action)
 		}
 	}
-	return c, c.validate()
+	if saving {
+		return c, c.validate()
+	}
+	for _, f := range c.fitNumbers() {
+		c.Warnings = append(c.Warnings, locate(path, fmt.Errorf("%s = %d is out of range (%s): using %d", f.key, f.was, f.allowed, f.now)).Error())
+	}
+	if err := c.validate(); err != nil {
+		return c, locate(path, err)
+	}
+	return c, nil
 }
 
 // MigrationsDirFor is where the migration files of a connection go: dir ([general] migrations_dir) when set, else a
@@ -434,6 +453,44 @@ func (c Config) validateNumbers() error {
 		return errors.New("web.font_size must be 6 to 72 (0 = the default)")
 	}
 	return nil
+}
+
+// fitted is one number that fitNumbers changed.
+type fitted struct {
+	key, allowed string
+	was, now     int
+}
+
+// fitNumbers brings every number that validateNumbers refuses to the nearest one it takes, or to low where the nearest
+// one below would be of no use.
+func (c *Config) fitNumbers() []fitted {
+	var out []fitted
+	for _, n := range []struct {
+		key, allowed  string
+		v             *int
+		min, max, low int // low is used for a negative number, and for a 0 when min is above 0 and 0 has no meaning
+		zero          bool
+	}{
+		{"general.row_limit", "1 to 1000000000", &c.General.RowLimit, 1, 1_000_000_000, Defaults().General.RowLimit, false},
+		{"general.query_timeout_secs", fmt.Sprintf("0 to %d, 0 = no limit", math.MaxInt32/1000), &c.General.QueryTimeoutSecs, 0, math.MaxInt32 / 1000, 0, true},
+		{"security.lock_after_mins", fmt.Sprintf("0 to %d, 0 = never", math.MaxInt32/60_000), &c.Security.LockAfterMins, 0, math.MaxInt32 / 60_000, 0, true},
+		{"editor.indent_width", fmt.Sprintf("1 to %d, 0 = the default", MaxIndentWidth), &c.Editor.IndentWidth, 1, MaxIndentWidth, Defaults().Editor.IndentWidth, true},
+		{"web.font_size", "6 to 72, 0 = the default", &c.Web.FontSize, 6, 72, 0, true},
+	} {
+		was := *n.v
+		switch {
+		case was < 0, was == 0 && !n.zero:
+			*n.v = n.low
+		case was > n.max:
+			*n.v = n.max
+		case was != 0 && was < n.min:
+			*n.v = n.min
+		}
+		if *n.v != was {
+			out = append(out, fitted{n.key, n.allowed, was, *n.v})
+		}
+	}
+	return out
 }
 
 func (c Config) validate() error {
