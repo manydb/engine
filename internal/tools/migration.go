@@ -20,6 +20,7 @@ import (
 type Migration struct {
 	Up, Down []Step
 	Kept     []string // tables only in from that neither script touches
+	Left     NotPlanned
 	dialect  string
 }
 
@@ -32,6 +33,7 @@ type MigrationOptions struct {
 // PlanMigration plans both scripts. from is what the server has now, to is already rebased into its schema (Rebase).
 // The down script is not the up script read backwards: it is planned from the structure up leaves behind, so it
 // names what up created (Offline), and it is marked for what it cannot bring back.
+// A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
 	m := &Migration{dialect: o.Dialect}
 	if !o.Drops {
@@ -46,20 +48,34 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 			}
 		}
 	}
-	dir := func(a, b []db.TableDef, down bool) ([]Step, error) {
-		keep, drops, err := newDiffer(a, b, plan, o.Dialect, down).steps()
+	dir := func(a, b []db.TableDef, down bool, left map[string]bool) ([]Step, error) {
+		d := newDiffer(a, b, plan, o.Dialect, down)
+		d.left = left
+		keep, drops, err := d.steps()
 		return append(keep, drops...), err
 	}
 	var err error
-	if m.Up, err = dir(from, to, false); err != nil {
+	m.Left, err = leaveOut(from, to, o.Dialect, true, func(to []db.TableDef, left map[string]bool) (err error) {
+		if m.Up, err = dir(from, to, false, left); err != nil {
+			return err
+		}
+		after := append([]db.TableDef(nil), to...)
+		for i := range after {
+			after[i].Offline = true
+		}
+		m.Down, err = dir(after, from, true, left)
+		if no := (refusals)(nil); errors.As(err, &no) {
+			for k, why := range no {
+				no[k] = fmt.Errorf("the down script: %w", why)
+			}
+		}
+		return err
+	})
+	if err == nil && m.Empty() && len(m.Left) > 0 {
+		err = m.Left.Alone()
+	}
+	if err != nil {
 		return nil, err
-	}
-	after := append([]db.TableDef(nil), to...)
-	for i := range after {
-		after[i].Offline = true
-	}
-	if m.Down, err = dir(after, from, true); err != nil {
-		return nil, fmt.Errorf("the down script: %w", err)
 	}
 	return m, nil
 }
@@ -110,6 +126,9 @@ func (m *Migration) Text(down bool) string {
 	}
 	if len(m.Kept) > 0 && !down {
 		line("Left alone, only in the changed schema: %s.", strings.Join(m.Kept, ", "))
+	}
+	for _, l := range m.Left {
+		line("NOT PLANNED, still to do by hand: %s", l)
 	}
 	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
 	line("check constraints, grants, comments on tables, table options, what a primary key carries with INCLUDE.")

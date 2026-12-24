@@ -69,6 +69,9 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if o.Table == "" {
 		o.Table = "result"
 	}
+	if err := export.Check(o); err != nil {
+		return nil, bad("%v", err)
+	}
 	if req.NullAsS != nil {
 		req.NullAs = req.NullAsS
 	}
