@@ -83,7 +83,7 @@ func (t *tableTab) hideColumn() tea.Cmd {
 		return t.ws.a.say("no column to hide")
 	}
 	name := g.Cols[g.col].Name
-	if len(t.cols)-t.hiddenCount() <= 1 {
+	if len(t.gridCols())-t.hiddenCount() <= 1 {
 		return t.ws.a.say("at least one column must stay visible")
 	}
 	return t.guard(func() tea.Cmd {
