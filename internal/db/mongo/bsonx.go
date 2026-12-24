@@ -63,11 +63,14 @@ func uuidText(b []byte) string {
 
 // extJSON renders any BSON value as compact relaxed extended JSON.
 func extJSON(v any) string {
+	if _, bad := notText(v); bad {
+		v = eachText(v, db.HoldText)
+	}
 	b, err := bson.MarshalExtJSON(bson.D{{Key: "v", Value: v}}, false, false)
 	if err != nil {
 		return fmt.Sprint(v)
 	}
-	return string(b[len(`{"v":`) : len(b)-1])
+	return db.HeldJSON(string(b[len(`{"v":`) : len(b)-1]))
 }
 
 // cell converts a decoded BSON value to the normalized Result cell.
@@ -224,8 +227,12 @@ func readJSONValue(s string) (any, error) {
 		return nil, err
 	}
 	var w bson.D
-	if err := bson.UnmarshalExtJSON([]byte(`{"v":`+s+`}`), false, &w); err != nil {
+	held := db.HoldJSON(s)
+	if err := bson.UnmarshalExtJSON([]byte(`{"v":`+held+`}`), false, &w); err != nil {
 		return nil, err
+	}
+	if held != s { // Plan refuses such a text; its hex digits must not be stored in its place
+		return eachText(w[0].Value, db.TextOf), nil
 	}
 	return w[0].Value, nil
 }
@@ -347,6 +354,27 @@ func notText(v any) (string, bool) {
 	return "", false
 }
 
+// eachText is v with f of every text in it, field names included.
+func eachText(v any, f func(string) string) any {
+	switch x := v.(type) {
+	case string:
+		return f(x)
+	case bson.D:
+		out := make(bson.D, len(x))
+		for i, e := range x {
+			out[i] = bson.E{Key: f(e.Key), Value: eachText(e.Value, f)}
+		}
+		return out
+	case bson.A:
+		out := make(bson.A, len(x))
+		for i, e := range x {
+			out[i] = eachText(e, f)
+		}
+		return out
+	}
+	return v
+}
+
 // Doc extracts a nested value by dotted path from a decoded document.
 func lookup(d bson.D, path string) (any, bool) {
 	var cur any = d
@@ -420,8 +448,12 @@ func render(docs []bson.D, known []string, ktypes map[string]string) *db.Result 
 			seen[i][typeName(e.Value)] = true
 		}
 		res.Rows = append(res.Rows, row)
-		if b, err := bson.MarshalExtJSON(typedLongs(d), false, false); err == nil {
-			res.Docs = append(res.Docs, string(b))
+		whole := typedLongs(d)
+		if _, bad := notText(d); bad {
+			whole = eachText(whole, db.HoldText)
+		}
+		if b, err := bson.MarshalExtJSON(whole, false, false); err == nil {
+			res.Docs = append(res.Docs, db.HeldJSON(string(b)))
 		} else {
 			res.Docs = append(res.Docs, "{}")
 		}

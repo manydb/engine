@@ -564,6 +564,11 @@ func fit(v any, typ, dialect string, o Options) any {
 	if !ok {
 		return v
 	}
+	if o.Source == "csv" && hasAny(typ, binaryTypes) {
+		if t, ok := export.MarkedText(s); ok { // a text that reads like binary data
+			return mixed{b: []byte(t), was: export.MixedText}.forColumn(typ, dialect)
+		}
+	}
 	if b, err := db.EditedValue(s, nil, typ, dialect); err == nil && dialect == "mysql" { // a geometry, as \x or as POINT(1 2)
 		if b, ok := b.([]byte); ok {
 			return b

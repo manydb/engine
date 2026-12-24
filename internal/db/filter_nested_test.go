@@ -11,7 +11,7 @@ import (
 func TestNestedFilters(t *testing.T) {
 	cols := func(typ string) []Column { return []Column{{Name: "c", Type: typ}} }
 	duck, _ := DialectFor("duckdb")
-	xs := "concat('[', arrayStringConcat(arrayMap(x1 -> replaceAll(toJSONString(toString(x1)), '\\\\/', '/'), `c`), ','), ']')"
+	xs := "concat('[', arrayStringConcat(arrayMap(x1 -> if(isValidUTF8(toString(x1)), replaceAll(toJSONString(toString(x1)), '\\\\/', '/'), concat('\"\\\\u005c\\\\u0078', lower(hex(toString(x1))), '\"')), `c`), ','), ']')"
 	for _, c := range []struct {
 		d             Dialect
 		cols          []Column

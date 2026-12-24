@@ -33,27 +33,29 @@ var engine = &sqlbase.Engine{
 		CloneNote: "Only the columns and rows are copied: no keys, indexes, defaults or triggers. A generated column becomes an ordinary one with its values.",
 		Types:     strings.Fields("BIGINT INTEGER SMALLINT TINYINT HUGEINT DOUBLE FLOAT DECIMAL(18,3) VARCHAR BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ INTERVAL UUID BLOB JSON INTEGER[] VARCHAR[]"),
 	},
-	Dialect:     dialect,
-	Schemas:     schemas,
-	System:      systemSchemas,
-	Objects:     objects,
-	Columns:     columns,
-	Indexes:     indexes,
-	ForeignKeys: foreignKeys,
-	Checks:      checks,
-	Rest:        rest,
-	DDL:         ddl,
-	Estimate:    estimate,
-	PageOrder:   pageOrder,
-	KeyPages:    true,
-	WalkBy:      rowid,
-	WalkRows:    50_000,
-	ReadAs:      readAs,
-	ReadAsKeeps: true,
-	Plan:        plan,
-	PlanTable:   planTable,
-	Admin:       admin,
-	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
+	Dialect:      dialect,
+	Schemas:      schemas,
+	System:       systemSchemas,
+	Objects:      objects,
+	Columns:      columns,
+	Indexes:      indexes,
+	ForeignKeys:  foreignKeys,
+	Checks:       checks,
+	Rest:         rest,
+	Settings:     settings,
+	PlanSettings: planSettings,
+	DDL:          ddl,
+	Estimate:     estimate,
+	PageOrder:    pageOrder,
+	KeyPages:     true,
+	WalkBy:       rowid,
+	WalkRows:     50_000,
+	ReadAs:       readAs,
+	ReadAsKeeps:  true,
+	Plan:         plan,
+	PlanTable:    planTable,
+	Admin:        admin,
+	Searchable:   func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
 	DDLRules: sqlbase.DDLRules{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
 		FixedConstraints: true,
@@ -273,13 +275,52 @@ func checks(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Check,
 	return out, err
 }
 
+// settings are the comments of a table and its columns, "COMMENT" and "COMMENT column".
+func settings(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (*db.TableSettings, error) {
+	res, err := s.Q(ctx, `SELECT 'COMMENT' AS k, comment AS c FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 AND comment IS NOT NULL
+		UNION ALL SELECT 'COMMENT ' || column_name, comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 AND comment IS NOT NULL`, ref.Schema, ref.Name)
+	if err != nil {
+		return nil, fmt.Errorf("comments of %s: %w", ref.Name, err)
+	}
+	out := &db.TableSettings{Engine: "duckdb", Is: map[string]string{}}
+	for _, r := range res.Rows {
+		if text := sqlbase.Str(r[1]); text != "" {
+			out.Is[sqlbase.Str(r[0])] = text
+		}
+	}
+	return out, nil
+}
+
+// planSettings writes the comments that differ behind the other changes. A table that was made again has got its old ones back by then.
+func planSettings(_ *sqlbase.Session, old, new *db.TableDef, plan []db.Statement) ([]db.Statement, error) {
+	was := map[string]string{}
+	if old != nil {
+		was = old.Settings.Is
+	}
+	tbl := dialect.QualifiedName(db.ObjRef{Schema: new.Schema, Name: new.Name})
+	set := func(key, on string) {
+		text := new.Settings.Is[key]
+		if text == was[key] {
+			return
+		}
+		to := "NULL"
+		if text != "" {
+			to = quoteText(text)
+		}
+		plan = append(plan, db.Statement{Text: "COMMENT ON " + on + " IS " + to})
+	}
+	set("COMMENT", "TABLE "+tbl)
+	for _, c := range new.Columns {
+		set("COMMENT "+c.Name, "COLUMN "+tbl+"."+dialect.Quote(c.Name))
+	}
+	return plan, nil
+}
+
 func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRest, error) {
 	res, err := s.Q(ctx, `SELECT 'views' AS k, '' AS t, view_name AS n, sql AS d FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
 		UNION ALL SELECT 'sequences', '', sequence_name, sql FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1
 		UNION ALL SELECT 'macros', '', function_name, string_agg(parameters::VARCHAR || ' ' || macro_definition, '; ' ORDER BY function_oid) FROM duckdb_functions() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal GROUP BY function_name
 		UNION ALL SELECT 'types', '', type_name, logical_type || ' ' || coalesce(labels::VARCHAR, '') FROM duckdb_types() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
-		UNION ALL SELECT 'table settings', table_name, '', 'COMMENT ' || comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND comment IS NOT NULL
-		UNION ALL SELECT 'table settings', table_name, column_name, 'COMMENT ' || comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal AND comment IS NOT NULL
 		UNION ALL SELECT 'column settings', table_name, '', sql FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND contains(sql, ' USING COMPRESSION ')
 		ORDER BY 1, 2, 3`, schema)
 	if err != nil {
