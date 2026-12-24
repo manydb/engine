@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -140,5 +141,29 @@ func TestACopiedRowHasItsHiddenValues(t *testing.T) {
 	c.cols = []db.Column{{Name: "id", PK: true}}
 	if _, err := buildChanges(c, req); err == nil {
 		t.Error("an update of a hidden column was accepted")
+	}
+}
+
+// SELECT name, * FROM people has the column name twice: a change is sent by name, and the statement names it once.
+func TestAChangeNamesAColumnOnceThatIsThereTwice(t *testing.T) {
+	c := &cached{ref: db.ObjRef{Name: "people", Kind: db.KindTable},
+		cols: []db.Column{{Name: "id", Type: "integer", PK: true}, {Name: "name", Type: "text"}, {Name: "note", Type: "text"}},
+		res:  &db.Result{Columns: []db.ResultColumn{{Name: "name"}, {Name: "id"}, {Name: "name"}}, Rows: [][]any{{"a", int64(1), "a"}}}}
+	for _, x := range []struct{ body, want string }{
+		{`{"updates":[{"row":0,"key":{"id":"1"},"set":{"name":"b"}}]}`, "[{name b}]"},
+		{`{"inserts":[{"name":"b","id":"2"}]}`, "[{id 2} {name b}]"},
+		{`{"inserts":[{"name":"a"}],"from":[0]}`, "[{name a}]"},
+	} {
+		var req editReq
+		if err := json.Unmarshal([]byte(x.body), &req); err != nil {
+			t.Fatal(err)
+		}
+		ch, err := buildChanges(c, req)
+		if err != nil {
+			t.Fatal(x.body, err)
+		}
+		if got := fmt.Sprint(ch[0].Set); got != x.want {
+			t.Errorf("%s: %s, want %s", x.body, got, x.want)
+		}
 	}
 }

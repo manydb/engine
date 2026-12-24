@@ -356,7 +356,15 @@ func planTable(s *sqlbase.Session, old, new *db.TableDef) (out []db.Statement, h
 		}
 		copied := db.CopyPrefix + new.Name
 		tmp := dialect.Quote(copied)
-		add("CREATE TABLE %s%s", tmp, n.renamedInside(tmp))
+		create := fmt.Sprintf("CREATE TABLE %s%s", tmp, n.renamedInside(tmp))
+		if !old.Offline {
+			if there, err := leftover(s, copied, create); err != nil {
+				return nil, true, fmt.Errorf("SQLite can %s only by making the table again, and %w", why, err)
+			} else if there {
+				add("DROP TABLE IF EXISTS %s", tmp)
+			}
+		}
+		add("%s", create)
 		var cols []string
 		for _, c := range n.cols {
 			if was := o.col(c.Name); was != nil && !c.Generated() {
@@ -431,6 +439,30 @@ func (t *table) keepsAsUnique(ix indexText, other *table) bool {
 		x := other.uniqueIndex(u, t)
 		return x != nil && x.name == ix.name && !other.hasUnique(u)
 	})
+}
+
+// leftover reports a copy that a run before made and did not fill: the same definition, and no rows. Anything else under that name
+// may be somebody's table, or hold the only copy of the rows, and is not touched.
+func leftover(s *sqlbase.Session, name, create string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := s.Q(ctx, "SELECT name, sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE", name)
+	if err != nil {
+		return false, fmt.Errorf("whether %q is free could not be read: %w", name, err)
+	}
+	if len(res.Rows) == 0 {
+		return false, nil
+	}
+	if spelled(tokens(sqlbase.Str(res.Rows[0][1]))) == spelled(tokens(create)) {
+		rows, err := s.Q(ctx, "SELECT 1 FROM "+dialect.Quote(sqlbase.Str(res.Rows[0][0]))+" LIMIT 1")
+		if err != nil {
+			return false, fmt.Errorf("%q could not be read: %w", name, err)
+		}
+		if len(rows.Rows) == 0 {
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("the name it needs for that, %q, is taken: by what a run that stopped half way left, or by a table of yours. Look at its rows, then drop or rename it by hand", name)
 }
 
 func sqlText(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
