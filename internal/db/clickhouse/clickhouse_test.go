@@ -2,12 +2,14 @@ package clickhouse
 
 import (
 	"context"
+	"math/big"
 	"net"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
@@ -44,10 +46,36 @@ func TestNormalize(t *testing.T) {
 		{[]string{"a", "b"}, "Array(String)", `["a","b"]`},
 		{map[string]uint8{"k": 1}, "Map(String, UInt8)", `{"k":1}`},
 		{[]any{uint8(1), "x"}, "Tuple(UInt8, String)", `[1,"x"]`},
+		{[]*time.Time{&ts, nil}, "Array(Nullable(DateTime))", `["2024-01-02 03:04:05",null]`},
+		{map[string]any{"n": *big.NewInt(5), "m": (*big.Int)(nil)}, "Tuple(n Int256, m Nullable(Int256))", `{"m":null,"n":5}`},
+		{ch.NewVariantWithType([]uint8{1, 2}, "Array(UInt8)"), "Dynamic", "[1,2]"},
+		{ch.NewVariantWithType(nil, "Tuple(UInt8, Tuple(UInt8))"), "Dynamic", `"(Tuple(UInt8, Tuple(UInt8)): not shown)"`},
 	} {
 		if got := normalize(c.in, c.typ); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("normalize(%#v, %s) = %#v, want %#v", c.in, c.typ, got, c.want)
 		}
+	}
+}
+
+// What the client makes of the values was compared with toJSONString for 1500 random types on ClickHouse 24.8.
+func TestTypesTheClientMisreads(t *testing.T) {
+	for typ, ok := range map[string]bool{
+		"Tuple(Int8, String)": true, "Array(Array(Tuple(Int8, String)))": true, "Tuple(a Int8, b Tuple(c Int8))": true, "Tuple(Int8, Tuple(c Int8, d Int8))": true,
+		"Map(String, Array(Tuple(Int8, String)))": true, "Tuple(Map(String, Tuple(Int8, String)), Int8)": true, "Nested(a Int8, b Nested(c Int8))": true,
+		"Tuple(a Array(Nested(b Int8)), c Int8)": true, "Tuple(Point, Array(Array(Int8)))": true, "Tuple(a Int256, b Array(LowCardinality(Nullable(String))))": true,
+		"Tuple(LowCardinality(Nullable(String)), Nullable(Int256), Array(Int256))": true, "Map(String, Nullable(Int256))": true, "Map(String, Array(JSON))": true, "JSON(a.b Int8, SKIP c)": true,
+
+		"Tuple(Int8, Tuple(Int8))": false, "Array(Tuple(Int32, Tuple(String, Nullable(String))))": false, "Tuple(a Int8, b Tuple(Int8, Int8))": false, "Tuple(Int8, Array(Tuple(Int8)))": false,
+		"Tuple(Int8, Array(Array(Tuple(c Int8))))": false, "Map(String, Tuple(Int8, Tuple(Int8)))": false, "Nested(a Int8, b Array(Tuple(Int8)))": false, "Tuple(a LowCardinality(Nullable(String)))": false,
+		"Tuple(Int256, Int8)": false, "Map(String, UInt128)": false, "Map(String, JSON)": false, "Variant(String, Tuple(Int8, Tuple(Int8)))": false, "JSON(a.b Tuple(Int8, Tuple(Int8)))": false,
+		"SimpleAggregateFunction(anyLast, Tuple(Int8, Tuple(Int8)))": false,
+	} {
+		if err := readable(typ); (err == nil) != ok {
+			t.Errorf("%s: %v", typ, err)
+		}
+	}
+	if as := readAs("c", "AggregateFunction(groupArray, Tuple(Int8, Tuple(Int8)))"); as != "toString(finalizeAggregation(`c`))" {
+		t.Error(as)
 	}
 }
 
