@@ -38,7 +38,7 @@ type Options struct {
 	Format    Format
 	CSV       config.CSV
 	Columns   []string // subset to write; empty = all
-	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle, MySQL, CockroachDB)
+	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (see db.Column)
 	Gzip      bool     // wrap the writer in gzip (csv/json/sql only)
 	Table     string   // for sql INSERTs / xlsx sheet name
 	Schema    string   // sql only: qualifies Table
@@ -51,7 +51,7 @@ type Options struct {
 	RawFormulas bool
 	NoHeader    bool   // csv only: skip the header row
 	NullAs      string // csv only: text written for NULL; "" falls back to CSV.NullAs, then an empty cell
-	// Note, when set, is told what a reader of the file should know of it, before the first byte is written.
+	// Note, when set, is told what a reader of the file should know of it, before the first byte is written. It can be called more than once.
 	Note  func(string)
 	table bool // the rows are those of a table (see ForTable), not of a query: the file can go back into one
 }
@@ -128,6 +128,9 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 			return err
 		}
 		s.o.Columns = o.Columns
+	}
+	if left := leftOut(cols, o.Columns); len(left) > 0 && o.Note != nil {
+		o.Note(HiddenWord(sess.Caps().Dialect) + " columns, not in the file: " + strings.Join(left, ", "))
 	}
 	if e, ok := s.e.(*parquetEnc); ok {
 		e.stop, e.decl = ctx.Err, map[string]string{}
@@ -284,11 +287,29 @@ func withInvisible(cols []db.Column, o Options) []string {
 	}
 	out := slices.Clone(o.Columns)
 	for _, c := range cols {
-		if (len(o.Columns) == 0 || c.Invisible) && !slices.Contains(out, c.Name) {
+		if (len(o.Columns) == 0 || c.Invisible) && !c.Unreadable() && !slices.Contains(out, c.Name) {
 			out = append(out, c.Name)
 		}
 	}
 	return out
+}
+
+// leftOut are the INVISIBLE columns that a file with the columns want (empty = SELECT *) does not have.
+func leftOut(cols []db.Column, want []string) (out []string) {
+	for _, c := range cols {
+		if c.Invisible && !c.Unreadable() && !slices.Contains(want, c.Name) {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+// HiddenWord is what a user of the engine knows the columns as that SELECT * leaves out (db.Column.Invisible).
+func HiddenWord(dialect string) string {
+	if dialect == "clickhouse" {
+		return "MATERIALIZED and ALIAS"
+	}
+	return "INVISIBLE"
 }
 
 // order is what the pages of a table are sorted by, and whether that names each row once: its primary key, else
@@ -304,6 +325,7 @@ func order(sess db.Session, ref db.ObjRef, cols []db.Column) (sort []db.Sort, un
 		typ, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(c.Type), "[]"), "(")
 		typ, _, _ = strings.Cut(typ, "<") // Athena: map<string,int>
 		switch {
+		case c.Unreadable():
 		case c.RowKey():
 			unique = true
 			fallthrough
@@ -824,7 +846,7 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 	var out []string
 	for _, c := range cols {
 		computes := c.Generated() || e.d.Name == "mssql" && (c.Type == "timestamp" || c.Type == "rowversion")
-		if c.Invisible && (computes || !slices.Contains(want, c.Name)) {
+		if c.Invisible && !c.Unreadable() && (computes || !slices.Contains(want, c.Name)) {
 			e.left = append(e.left, c.Name)
 		}
 		if computes {
@@ -880,7 +902,7 @@ func (e *sqlEnc) head(cols, types []string) error {
 	}
 	e.ins += fmt.Sprintf("INSERT INTO %s (%s)%s VALUES (", t, strings.Join(q, ", "), override)
 	if len(e.left) > 0 {
-		if _, err := fmt.Fprintf(e.w, "-- INVISIBLE columns, not in this file: %s\n", strings.NewReplacer("\n", " ", "\r", " ").Replace(strings.Join(e.left, ", "))); err != nil {
+		if _, err := fmt.Fprintf(e.w, "-- %s columns, not in this file: %s\n", HiddenWord(e.d.Name), strings.NewReplacer("\n", " ", "\r", " ").Replace(strings.Join(e.left, ", "))); err != nil {
 			return err
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"manydb/internal/config"
 	"mime"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -131,5 +132,17 @@ func TestExportNamesMixedColumns(t *testing.T) {
 	}
 	if n := note(e.raw("GET", path+"/jobs/"+jid+"/file", nil, nil)); !strings.HasSuffix(n, "not UTF-8: é") {
 		t.Errorf("job's file: %q", n)
+	}
+}
+
+// Two notes on one file, as of a Parquet file with a mixed column and without the table's INVISIBLE ones: the page says both.
+func TestExportNotesAdd(t *testing.T) {
+	w, j := httptest.NewRecorder(), &job{}
+	for _, n := range []string{"é one", "two 100%"} {
+		noteHeader(w, n)
+		j.noted(n)
+	}
+	if n, err := url.PathUnescape(w.Header().Get("X-Manydb-Note")); err != nil || n != "é one. two 100%" || j.note != n {
+		t.Errorf("%q %q %v", n, j.note, err)
 	}
 }
