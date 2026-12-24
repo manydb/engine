@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"testing"
 
 	"manydb/internal/config"
@@ -49,6 +50,9 @@ func TestOfferedTypesExist(t *testing.T) {
 			d, err := db.Lookup(c.Driver)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, err := exec.LookPath("duckdb"); c.Driver == config.DuckDB && err != nil {
+				t.Skip("the duckdb command-line tool is not installed")
 			}
 			s, err := d.Open(ctx, c, nil)
 			if err != nil {

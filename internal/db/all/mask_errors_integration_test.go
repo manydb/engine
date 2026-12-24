@@ -3,6 +3,7 @@ package all
 import (
 	"context"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -37,15 +38,15 @@ func TestIntegrationErrorsKeepMask(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if _, err := exec.LookPath("duckdb"); c.name == config.DuckDB && err != nil {
+				t.Skip("the duckdb command-line tool is not installed")
+			}
 			d, err := db.Lookup(conn.Driver)
 			if err != nil {
 				t.Fatal(err)
 			}
 			raw, err := d.Open(context.Background(), conn, nil)
 			if err != nil {
-				if c.name == "duckdb" {
-					t.Skip(err)
-				}
 				t.Fatal(err)
 			}
 			defer raw.Close()

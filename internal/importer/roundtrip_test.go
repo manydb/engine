@@ -99,6 +99,9 @@ func each(t *testing.T, run func(t *testing.T, s db.Session, driver string, ref 
 			defer cancel()
 			s, err := d.Open(ctx, conn, nil)
 			if err != nil {
+				if c.url == "" { // no server that could be down
+					t.Fatal(err)
+				}
 				t.Skipf("%s: %v", c.name, err)
 			}
 			defer s.Close()
