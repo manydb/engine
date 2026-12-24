@@ -34,6 +34,9 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	if w.conn.ReadOnly {
 		return w.a.fail(errors.New(db.ReadOnlyRefusal))
 	}
+	if no, ok := w.systemTable(ref); ok && hasRef {
+		return no
+	}
 	csv := func(v map[string]string) bool { return v["source"] == "csv" }
 	notSQL := func(v map[string]string) bool { return v["source"] != "sql" }
 	docs := db.DocumentJSON(w.caps.Dialect)

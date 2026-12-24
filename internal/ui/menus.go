@@ -89,6 +89,14 @@ func (w *Workspace) cannot(what string) tea.Cmd {
 	return w.a.say("%s", menus.Cannot(w.conn.Driver, what))
 }
 
+// systemTable answers a change of ref when it is the server's own: the menus do not offer one, a key still reaches it.
+func (w *Workspace) systemTable(ref db.ObjRef) (tea.Cmd, bool) {
+	if !db.SystemTables(w.caps.Dialect, ref.Schema) {
+		return nil, false
+	}
+	return w.a.say("%s", db.SystemNote(ref.Schema)), true
+}
+
 // refused answers an action that this connection has no use for, in the words both UIs share (menus.Refused).
 func (w *Workspace) refused(action string) (tea.Cmd, bool) {
 	_, server := w.sess.(db.SQLBackup)
@@ -125,8 +133,11 @@ func (a *App) pushMenu(title string, list []menus.Item, env menus.Env, do func(i
 }
 
 func (s *sidebar) objectEnv(r sbRow) menus.Env {
-	ref := r.obj.ObjRef
-	return menus.Env{Kind: string(ref.Kind), Caps: menus.KindCaps(capsMap(s.w.caps), string(ref.Kind), s.w.caps.NoDropKinds), Marked: s.marks[objKey(ref)],
+	ref, caps := r.obj.ObjRef, capsMap(s.w.caps)
+	if db.SystemTables(s.w.caps.Dialect, ref.Schema) {
+		caps["NoEdit"], caps["NoDesign"], caps["NoDrop"] = true, true, true
+	}
+	return menus.Env{Kind: string(ref.Kind), Caps: menus.KindCaps(caps, string(ref.Kind), s.w.caps.NoDropKinds), Marked: s.marks[objKey(ref)],
 		InGroup: r.group != "" || len(s.groupsOf(objKey(ref))) > 0}
 }
 

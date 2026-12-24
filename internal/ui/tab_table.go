@@ -1091,6 +1091,9 @@ func (t *tableTab) readOnly() error {
 	if t.ws.conn.ReadOnly {
 		return errors.New(db.ReadOnlyRefusal)
 	}
+	if t.system() {
+		return errors.New(db.SystemNote(t.ref.Schema))
+	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
 		case len(key) > 0:
