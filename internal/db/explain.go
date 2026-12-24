@@ -167,8 +167,13 @@ func myWalk(key string, m map[string]any, depth int, out *[]ExplainNode) {
 					break
 				}
 			}
+		} else if f, ok := m["cost"].(float64); ok { // MariaDB, whose costs are milliseconds: often far below 1
+			n.Cost = fmt.Sprintf("%.2f", f)
+			if f < 1 {
+				n.Cost = fmt.Sprintf("%.3g", f)
+			}
 		}
-		for _, k := range []string{"rows_produced_per_join", "rows_examined_per_scan"} {
+		for _, k := range []string{"rows_produced_per_join", "rows_examined_per_scan", "rows"} { // rows: MariaDB
 			if f, ok := m[k].(float64); ok {
 				n.Rows = fmt.Sprintf("%.0f", f)
 				break

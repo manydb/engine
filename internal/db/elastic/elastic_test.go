@@ -502,6 +502,12 @@ func TestPlanImportedDocuments(t *testing.T) {
 	if got, err := set(db.KeyVal{Col: "_id", Val: db.JSONValue("5")}); err != nil || !strings.HasPrefix(got, "PUT /people/_create/5\n") {
 		t.Errorf("%s %v", got, err)
 	}
+	got, err = set(db.KeyVal{Col: "_id", Val: db.DocValue(`"a b"`)}, db.KeyVal{Col: "age", Val: db.DocValue(`"5"`)}, db.KeyVal{Col: "new", Val: db.DocValue(`{"x":null}`)}) // a data diff
+	path, body, _ = strings.Cut(got, "\n")
+	flat.Reset()
+	if json.Compact(&flat, []byte(body)); err != nil || path != "PUT /people/_create/a%20b" || flat.String() != `{"age":"5","new":{"x":null}}` {
+		t.Errorf("%s\n%s %v", path, flat.String(), err)
+	}
 	for _, kv := range []db.KeyVal{{Col: "_id", Val: db.JSONValue(`{"$oid":"x"}`)}, {Col: "new", Val: "typed"}} {
 		if _, err := set(kv); err == nil {
 			t.Errorf("%v accepted", kv)

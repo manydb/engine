@@ -63,9 +63,12 @@ func namesChanged(before, after []config.Connection) (from, to string, added []s
 	return "", "", added
 }
 
+// Aside is a name no connection has, for what belongs to a deleted connection called name.
+func Aside(name string) string { return name + time.Now().Format("~20060102-150405.000") }
+
 // putAside keeps what is stored under name under a name no connection has.
 func (k Kept) putAside(name string) error {
-	aside := name + time.Now().Format("~20060102-150405.000")
+	aside := Aside(name)
 	var errs []error
 	if k.State != nil {
 		errs = append(errs, k.State.rename(name, aside))
