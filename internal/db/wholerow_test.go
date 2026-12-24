@@ -14,3 +14,20 @@ func TestWholeRows(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 }
+
+func TestEqualFilter(t *testing.T) {
+	for _, c := range []struct {
+		dialect string
+		v       any
+		want    Filter
+	}{
+		{"postgres", int64(7), Filter{Column: RawColumn, Value: `"k" = 7`, Enabled: true}},
+		{"mysql", []byte{1, 255}, Filter{Column: RawColumn, Value: "`k` = X'01ff'", Enabled: true}},
+		{"postgres", "7", Filter{Column: "k", Op: "=", Value: "7", Enabled: true}},
+		{"partiql", int64(7), Filter{Column: "k", Op: "=", Value: "7", Enabled: true}}, // DynamoDB's raw condition is no SQL
+	} {
+		if got := EqualFilter(c.dialect, KeyVal{Col: "k", Val: c.v}); got != c.want {
+			t.Errorf("%s: %+v", c.dialect, got)
+		}
+	}
+}
