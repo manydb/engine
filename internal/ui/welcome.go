@@ -29,6 +29,7 @@ type welcome struct {
 	searching bool
 	engine    int // 0 = all engines, otherwise 1+index into config.Drivers; filters the list and pre-fills n
 	tileTop   int // first visible tile in the engine strip
+	spots     welcomeSpots
 }
 
 // engineName is the display name on an engine tile; engineArt its four-line, eight-cell logo.
@@ -915,9 +916,9 @@ func (w *welcome) view(th Theme, W, H int) string {
 		head = append(head, "  "+th.LogoStyle(0, 1).Render("manydb")+"  "+tag[0])
 	}
 	head = append(head, "")
+	w.spots = welcomeSpots{}
 	// ---- engine strip: one logo tile per driver; the cursor filters the list and pre-fills n
 	if H-len(head) >= 17 { // strip (9 rows) + frame borders + the 6-row body floor; a short terminal drops it so the list stays visible
-		const tileW = 13
 		tiles := append([]string{""}, config.Drivers...)
 		fitTiles := max(1, (W-6)/(tileW+1))
 		w.tileTop = clamp(w.tileTop, max(0, w.engine-fitTiles+1), min(w.engine, max(0, len(tiles)-fitTiles)))
@@ -954,6 +955,7 @@ func (w *welcome) view(th Theme, W, H int) string {
 			more += th.Dim.Render(fmt.Sprintf("  › %d more", len(tiles)-w.tileTop-fitTiles))
 		}
 		head = append(head, " "+th.Section.Render("Engines")+"  "+th.chips("←/→", "pick")+th.Hint.Render("  filters the list; ")+th.chip("n")+th.Hint.Render(" creates one")+more)
+		w.spots.tileY, w.spots.tileN = len(head), min(len(tiles)-w.tileTop, fitTiles)
 		head = append(head, tile...)
 		head = append(head, "")
 	}
@@ -998,8 +1000,10 @@ func (w *welcome) view(th Theme, W, H int) string {
 	if w.sel >= w.top+listH {
 		w.top = w.sel - listH + 1
 	}
+	w.spots.listY, w.spots.listW = len(head)+1+len(list), listW
 	for i := w.top; i < min(len(rows), w.top+listH); i++ {
 		r := rows[i]
+		w.spots.names = append(w.spots.names, r.conn.Name)
 		if r.header != "" {
 			list = append(list, " "+th.Section.Render("▾ "+r.header))
 			continue
