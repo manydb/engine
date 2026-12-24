@@ -368,3 +368,31 @@ func TestReplacingEveryElementKeepsTheTTL(t *testing.T) {
 		}
 	}
 }
+
+// COPY answers 0 and has no error when the new name is taken or the key is gone, and such a clone was reported as done.
+func TestCloneThatCopiesNothing(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	a, b := tmpKey(t, s, "a"), tmpKey(t, s, "b")
+	clone := func() ([]db.Statement, error) {
+		return s.PlanAdmin(db.OpClone, ref(a), map[string]string{"new_name": b, "with_data": "true"})
+	}
+	run(t, s, "SET "+a+" one")
+	run(t, s, "SET "+b+" two")
+	if st, err := clone(); err == nil || !strings.Contains(err.Error(), "already exists") || !strings.Contains(err.Error(), b) {
+		t.Errorf("a clone onto a key that exists: %v, %v", st, err)
+	}
+	s.c().Del(ctx, b)
+	st, err := clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.c().Del(ctx, a) // it expires between the preview and the commit
+	if err := s.Apply(ctx, st); err == nil || !strings.Contains(err.Error(), "copied nothing") || db.OutcomeUnknown(err) || db.MayBePartial(s, st, err) {
+		t.Errorf("a clone of a key that is gone: %v", err)
+	}
+	run(t, s, "SET "+a+" one")
+	if err := s.Apply(ctx, st); err != nil || s.c().Get(ctx, b).Val() != "one" {
+		t.Errorf("a clone: %v", err)
+	}
+}
