@@ -519,30 +519,57 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		for _, st := range stmts {
 			b.Query(st.Text, st.Args...)
 		}
+		if err := ctx.Err(); err != nil { // cancelled before it was sent
+			return db.NothingSaved(fmt.Errorf("batch of %d statements: %w (nothing was applied)", len(stmts), err))
+		}
 		err := b.ExecContext(ctx)
 		if err != nil && strings.Contains(err.Error(), "Batch too large") { // refused before anything was applied
 			return s.oneByOne(ctx, stmts)
 		}
-		if err != nil {
-			var wt *gocql.RequestErrWriteTimeout
-			if errors.As(err, &wt) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gocql.ErrTimeoutNoResponse) {
-				return fmt.Errorf("batch of %d statements: %w (timed out: the batch may still be applied, verify the data before retrying)", len(stmts), err)
-			}
-			return fmt.Errorf("batch of %d statements: %w (a logged batch is all-or-nothing, nothing was applied)", len(stmts), err)
+		switch {
+		case err == nil:
+			return nil
+		case refused(err):
+			return db.NothingSaved(fmt.Errorf("batch of %d statements: %w (a logged batch is all-or-nothing, nothing was applied)", len(stmts), err))
 		}
-		return nil
+		return db.Unconfirmed(fmt.Errorf("batch of %d statements: %w (the batch may still be applied, verify the data before retrying)", len(stmts), err))
 	}
 	return s.oneByOne(ctx, stmts)
 }
 
 func (s *session) oneByOne(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
-		if err := s.query(st.Text, st.Args...).ExecContext(ctx); err != nil {
-			return db.StoppedAt(i, fmt.Errorf("statement %d (%s): %w (%d of %d statements were already applied and stay applied: Cassandra cannot roll back)",
-				i+1, st.Shown(), err, i, len(stmts)))
+		err, sent := ctx.Err(), false
+		if err == nil {
+			err, sent = s.query(st.Text, st.Args...).ExecContext(ctx), true
 		}
+		if err == nil {
+			continue
+		}
+		what := "nothing was applied"
+		if i > 0 {
+			what = fmt.Sprintf("%d of %d statements were already applied and stay applied: Cassandra cannot roll back", i, len(stmts))
+		} else if sent && !refused(err) {
+			what = "verify the data before retrying"
+		}
+		return db.FailedAt(i, fmt.Errorf("statement %d (%s): %w (%s)", i+1, st.Shown(), err, what), !sent || refused(err))
 	}
 	return nil
+}
+
+// refused says whether err of a statement or a batch means that nothing of it is applied: the server answered that it cannot
+// run, or it was never sent. A timeout, a write that some replicas failed, a cancel and a lost connection say nothing.
+func refused(err error) bool {
+	var answer gocql.RequestError
+	if errors.As(err, &answer) {
+		switch answer.Code() {
+		case gocql.ErrCodeProtocol, gocql.ErrCodeCredentials, gocql.ErrCodeUnavailable, gocql.ErrCodeBootstrapping, gocql.ErrCodeFunctionFailure, gocql.ErrCodeSyntax,
+			gocql.ErrCodeUnauthorized, gocql.ErrCodeInvalid, gocql.ErrCodeConfig, gocql.ErrCodeAlreadyExists, gocql.ErrCodeUnprepared:
+			return true
+		}
+		return false
+	}
+	return errors.Is(err, gocql.ErrNoConnections) || errors.As(err, new(gocql.MarshalError))
 }
 
 // tableRe captures the table an INSERT/UPDATE/DELETE statement targets.

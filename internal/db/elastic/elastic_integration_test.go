@@ -273,3 +273,73 @@ func TestRealServer(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// #799: values inside nested fields are found, at any depth and through an alias with an index that lacks the field.
+func TestRealServerNested(t *testing.T) {
+	if os.Getenv("MANYDB_INTEGRATION") != "1" {
+		t.Skip("set MANYDB_INTEGRATION=1 to run against the docker databases")
+	}
+	url := os.Getenv("MANYDB_TEST_URL_ELASTICSEARCH")
+	if url == "" {
+		url = "elasticsearch://elastic:manydb@127.0.0.1:59200"
+	}
+	c, err := config.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := (drv{}).Open(ctx, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	drop := func() { s.Exec(ctx, "DELETE /it_nested", 0); s.Exec(ctx, "DELETE /it_flat", 0) }
+	drop()
+	defer drop()
+	for _, q := range []string{`PUT /it_nested
+{"mappings":{"properties":{"ls":{"type":"nested","properties":{"name":{"type":"keyword"},"v":{"type":"integer"},"deep":{"type":"nested","properties":{"w":{"type":"text"}}}}},"ob":{"properties":{"name":{"type":"keyword"}}},"pic":{"type":"binary"}}}}`,
+		`PUT /it_flat
+{"mappings":{"properties":{"name":{"type":"keyword"}}}}`, `POST /_aliases
+{"actions":[{"add":{"index":"it_nested","alias":"it_both"}},{"add":{"index":"it_flat","alias":"it_both"}}]}`, `POST /_bulk?refresh=true
+{"create":{"_index":"it_nested","_id":"1"}}
+{"ob":[{"name":"inobject"}],"pic":"AAAA"}
+{"create":{"_index":"it_nested","_id":"2"}}
+{"ls":[{"name":"innested","v":7},{"name":"other","v":8,"deep":[{"w":"far down"}]}]}
+{"create":{"_index":"it_nested","_id":"3"}}
+{"ls":[{"name":"third","v":9}]}
+{"create":{"_index":"it_flat","_id":"4"}}
+{"name":"innested"}`} {
+		if _, err := s.Exec(ctx, q, 0); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, c := range []struct{ table, col, op, v, want string }{
+		{"it_nested", db.AnyColumn, "Contains", "nnest", "2"}, {"it_nested", db.AnyColumn, "=", "innested", "2"}, {"it_nested", db.AnyColumn, "Contains", "inobj", "1"},
+		{"it_nested", db.AnyColumn, "Not contains", "innested", "1 3"}, {"it_nested", db.AnyColumn, "Contains", "far", "2"}, {"it_nested", db.AnyColumn, "=", "7", "2"},
+		{"it_nested", "ls", "Contains", "innested", "2"}, {"it_nested", "ls", "Not contains", "innested", "3"}, {"it_nested", "ls", "Has prefix", "th", "3"}, {"it_nested", "ls", "IS NULL", "", "1"},
+		{"it_nested", db.RawColumn, "", "ls.name:innested", "2"}, {"it_nested", db.RawColumn, "", "ls.v:>7", "2 3"}, {"it_nested", db.RawColumn, "", "ls.name:innested AND ls.v:8", ""},
+		{"it_nested", db.RawColumn, "", "ls.deep.w:down", "2"}, {"it_nested", db.RawColumn, "", "ob.name:inobject", "1"},
+		{"it_both", db.AnyColumn, "Contains", "innested", "2 4"}, {"it_both", db.RawColumn, "", "ls.v:7", "2"},
+	} {
+		q := db.RowQuery{ObjRef: db.ObjRef{Name: c.table, Kind: db.KindTable}, Limit: 10, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.v, Enabled: true}}}}
+		r, err := s.Rows(ctx, q)
+		if err != nil {
+			t.Errorf("%+v: %v", c, err)
+			continue
+		}
+		got := ids(r)
+		slices.Sort(got)
+		n, err := s.Count(ctx, q, false)
+		if strings.Join(got, " ") != c.want || err != nil || int(n.N) != len(got) {
+			t.Errorf("%+v: %v, count %d %v", c, got, n.N, err)
+		}
+	}
+	var hits []string
+	err = db.Search(ctx, s, db.SearchOptions{Value: "innested", Op: "Contains"}, func(h db.SearchHit) {
+		if h.Count > 0 && strings.HasPrefix(h.Ref.Name, "it_") {
+			hits = append(hits, h.Ref.Name)
+		}
+	})
+	if slices.Sort(hits); err != nil || strings.Join(hits, " ") != "it_flat it_nested" {
+		t.Errorf("Search in database: %v %v", hits, err)
+	}
+}

@@ -129,3 +129,18 @@ func (c *countReader) Read(p []byte) (int, error) {
 	c.n += n
 	return n, err
 }
+
+// #807: the preview names the delimiter the file seems to have, also when the file cannot be read with the one used.
+func TestImportPreviewNamesTheDelimiter(t *testing.T) {
+	e := newEnv(t, "")
+	path := "/api/sessions/" + e.open() + "/import/preview"
+	for content, want := range map[string]struct {
+		code   int
+		likely string
+	}{"id;v\n1;\"a, b\"\n": {400, ";"}, "id;v\n1;a\n": {200, ";"}, "id,v\n1,a\n": {200, ""}} {
+		code, r := e.call("POST", path, map[string]any{"source": "csv", "header": true, "content": content}, "tok")
+		if code != want.code || r["likelyDelimiter"] != want.likely || (r["delimiterNote"] != "") != (want.likely != "") {
+			t.Errorf("%q: %d %v", content, code, r)
+		}
+	}
+}
