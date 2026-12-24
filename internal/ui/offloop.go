@@ -257,7 +257,8 @@ func (a *App) storeConns(next []config.Connection, first func() error, done func
 		}
 		a.d.Conns = next
 		kept := a.listChanged(before, after)
-		return tea.Batch(done(nil), kept)
+		moved := a.followConns(after)
+		return tea.Batch(done(nil), kept, moved())
 	})
 }
 
@@ -272,16 +273,68 @@ func (a *App) listChanged(before, after []config.Connection) tea.Cmd {
 		if a.sched != nil {
 			a.sched.Renamed(from, to)
 		}
-		for _, w := range a.wss {
-			if w.conn.Name == from {
-				w.conn.Name = to
-			}
-		}
+		a.renamed(from, to)
 	}
 	if err != nil {
 		return a.fail(err)
 	}
 	return nil
+}
+
+func (a *App) renamed(from, to string) {
+	for _, w := range a.wss {
+		if w.conn.Name == from {
+			w.conn.Name = to
+		}
+	}
+}
+
+// followConns makes the open workspaces follow the list of connections, which was was and is a.d.Conns now: another program
+// may have renamed one. A workspace whose connection was deleted, or leads elsewhere now, gets a name no connection has
+// (as a session of the browser does): what it stores from here on is not for the connection that has its name now. said
+// tells of the ones that stay open.
+func (a *App) followConns(was []config.Connection) (said func() tea.Cmd) {
+	if from, to := store.Renamed(was, a.d.Conns); to != "" {
+		a.renamed(from, to)
+	}
+	edited := ""
+	for _, w := range a.wss {
+		c, ok := a.connByName(w.conn.Name)
+		if w.saved == nil || ok && config.OpensLike(*w.saved, c) {
+			continue
+		}
+		w.saveTabs() // what is in them so far was written for the connection of that name
+		if name := w.conn.Name; ok {
+			edited = name
+		} else {
+			w.left = name
+		}
+		w.conn.Name, w.saved = store.Aside(w.conn.Name), nil
+	}
+	return func() tea.Cmd {
+		if edited == "" {
+			return nil
+		}
+		return a.say("saved %s; its open workspace stays on the place before, under a name of its own: connect again for the new one", edited)
+	}
+}
+
+// closeLeft closes the workspaces that the deleted connections names left open, but not one that began to send something
+// while the list was saved.
+func (a *App) closeLeft(names []string) {
+	var open []*Workspace
+	for _, w := range a.wss {
+		if slices.Contains(names, w.left) && !w.applying && w.jobCancel == nil && w.unsent() == "" {
+			w.close()
+			continue
+		}
+		w.left = ""
+		open = append(open, w)
+	}
+	if len(open) != len(a.wss) {
+		a.wss, a.active = open, 0
+		a.inWS = a.inWS && len(open) > 0
+	}
 }
 
 // saveFile fills the file at path off the UI loop and says so with said once it is there.
