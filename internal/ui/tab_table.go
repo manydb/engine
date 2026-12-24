@@ -914,7 +914,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 
 // pasteText puts clipboard text into the grid: as new "rows", or into the "cells" from the selection on.
 func (t *tableTab) pasteText(text, mode string) tea.Cmd {
-	data := ParseClip(text, mode == "cells")
+	data := ParseClip(text, mode == "cells" || len(t.grid.Cols) == 1) // in a table of one column a comma is no separator
 	paste := t.grid.PasteRows
 	if mode == "cells" {
 		paste = t.grid.PasteCells
@@ -1138,7 +1138,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "delete_rows":
 		return true, t.changed(g.DeleteRows())
 	case "copy_rows":
-		return true, t.copy(g.CopyRows(FmtCSV, t.ref.Name), "rows")
+		return true, t.copy(g.CopyRows(FmtPlain, t.ref.Name), "rows")
 	case "copy_cells":
 		return true, t.copy(g.CopyCells(FmtPlain, t.ref.Name), "cells")
 	case "copy_rows_as":
