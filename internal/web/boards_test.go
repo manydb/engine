@@ -33,8 +33,8 @@ func TestBoardsPluginsMCP(t *testing.T) {
 		t.Fatalf("both panels expected: %v", r)
 	}
 	e.ok("POST", "/api/boards", map[string]any{"Name": "w", "Query": "delete from t"})
-	if code, _ := e.call("POST", "/api/sessions/"+id+"/boards/run", map[string]any{"Name": "w"}, "tok"); code != 400 {
-		t.Fatalf("a write panel must be refused: %d", code)
+	if p := e.ok("POST", "/api/sessions/"+id+"/boards/run", map[string]any{"Name": "w"})["panels"].([]any)[0].(map[string]any); p["error"] != "panels must be read-only" {
+		t.Fatalf("a write panel must be refused: %v", p)
 	}
 
 	pd := filepath.Join(cfgDir, "manydb", "plugins")
@@ -112,5 +112,51 @@ func TestBoardSaveYClearsComment(t *testing.T) {
 	}
 	if c := b.Panels[0].Chart; !strings.Contains(c, "d") || strings.Contains(c, "b") || strings.Contains(c, "c,") {
 		t.Fatalf("chart spec kept the comment's series: %q", c)
+	}
+}
+
+// A board runs reads only: a panel that writes is refused when it is saved, and one that a file has already does not take
+// the other panels with it.
+func TestBoardPanelThatWrites(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	e := newEnv(t, "")
+	id := e.open()
+	good, wr := map[string]any{"Title": "n", "Kind": "number", "Query": "select 1 as x"}, map[string]any{"Title": "Bad", "Kind": "number", "Query": "delete from orders where id < 0"}
+	put := func(name string, sid any, panels ...map[string]any) (int, map[string]any) {
+		body := map[string]any{"Name": name, "Panels": panels}
+		if sid != nil {
+			body["Sid"] = sid
+		}
+		return e.call("PUT", "/api/boards/b", body, "tok")
+	}
+	if code, r := put("b", id, good); code != 200 {
+		t.Fatalf("%d %v", code, r)
+	}
+	for _, p := range []map[string]any{wr, {"Title": "Bad", "Kind": "table", "Query": "call refresh()"}, {"Title": "Bad", "Kind": "exporter", "Format": "csv", "Query": "delete from t"}, {"Title": "Bad", "Kind": "dropdown", "Var": "v", "Query": "delete from t"}} {
+		if code, r := put("b", id, good, p); code != 400 || r["error"] != `panel "Bad" is not read-only; boards only run read-only queries` {
+			t.Errorf("%v: %d %v", p, code, r)
+		}
+	}
+	if code, _ := put("b", "", good, wr); code != 400 {
+		t.Errorf("without a session nobody can say what the query does: %d", code)
+	}
+	if code, r := e.call("POST", "/api/boards", map[string]any{"Name": "b", "Query": "delete from t returning id", "Kind": "bar", "Sid": id}, "tok"); code != 400 {
+		t.Errorf("chart of a write: %d %v", code, r)
+	}
+	if b, _ := boardNamed("b"); len(b.Panels) != 1 {
+		t.Fatalf("a refused panel was saved: %+v", b.Panels)
+	}
+	if code, r := put("b", nil, good, wr); code != 200 { // a web app that does not send the session, or a file written by hand
+		t.Fatalf("%d %v", code, r)
+	}
+	l := e.ok("POST", "/api/sessions/"+id+"/boards/run", map[string]any{"Name": "b"})["panels"].([]any)
+	if len(l) != 2 || l[0].(map[string]any)["number"] != "1" || l[1].(map[string]any)["error"] != "panels must be read-only" {
+		t.Fatalf("run = %v", l)
+	}
+	if p := e.ok("POST", "/api/sessions/"+id+"/boards/panel", map[string]any{"Name": "b", "Title": "Bad"})["panel"].(map[string]any); p["error"] != "panels must be read-only" {
+		t.Fatalf("panel = %v", p)
+	}
+	if code, r := put("c", id, good, wr); code != 200 {
+		t.Errorf("a board that has such a panel can still be renamed: %d %v", code, r)
 	}
 }
