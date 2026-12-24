@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"manydb/internal/config"
@@ -121,10 +122,14 @@ type Column struct {
 	Invisible    bool   `json:",omitempty"` // Oracle: SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
-	ServerText   bool   `json:"-"`          // ClickHouse: a type that the client cannot read, so its cells show the server's own text
-	Shown        string `json:"-"`          // Oracle: the expression that shows a value of a user's type, which is read-only here and has no SQL literal
-	FK           *ForeignKey
-	Props        ColumnProps `json:"-"` // read for a schema diff only, see ColumnDetailer
+	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
+	// compared with it. NoList: it has no IN there.
+	Bind, BindKey []string `json:"-"`
+	NoList        bool     `json:"-"`
+	ServerText    bool     `json:"-"` // ClickHouse: a type that the client cannot read, so its cells show the server's own text
+	Shown         string   `json:"-"` // Oracle: the expression that shows a value of a user's type, which is read-only here and has no SQL literal
+	FK            *ForeignKey
+	Props         ColumnProps `json:"-"` // read for a schema diff only, see ColumnDetailer
 }
 
 // ColumnProps is what PostgreSQL keeps for a column besides its type. PlanTable compares it when the new side is Exact; a form does
@@ -163,6 +168,22 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
+	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
+	// server and never taken from a client.
+	Constraint string `json:"-"`
+}
+
+// Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits
+// for the end of the transaction. A plain index cannot stand in for it.
+func (ix Index) Rule() string {
+	c := ix.Constraint
+	if strings.HasPrefix(c, "EXCLUDE ") || strings.Contains(c, " WITHOUT OVERLAPS)") {
+		return c
+	}
+	if i := strings.LastIndex(c, ") DEFERRABLE"); i >= 0 {
+		return c[i+2:]
+	}
+	return ""
 }
 
 type Trigger struct {

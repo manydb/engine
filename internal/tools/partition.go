@@ -228,7 +228,7 @@ func changed(c, w, n db.Column) db.Column {
 
 func sameIndex(a, b db.Index) bool {
 	how := func(s string) string { return strings.TrimSuffix(strings.ToLower(s), "btree") }
-	return a.Unique == b.Unique && sameList(a.Columns, b.Columns) && a.Condition == b.Condition && a.Options == b.Options && how(a.Algorithm) == how(b.Algorithm)
+	return a.Unique == b.Unique && sameList(a.Columns, b.Columns) && a.Condition == b.Condition && a.Options == b.Options && a.Rule() == b.Rule() && how(a.Algorithm) == how(b.Algorithm)
 }
 
 // inherited are the columns of a partition after its table went from was to now; o is the partition before it, nil for a new one.

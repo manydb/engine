@@ -74,8 +74,12 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	ref = s.ref(ref)
 	var out []db.Column
 	hidden := map[string]bool{}
+	var values map[string]crdbValue
 	if s.crdb {
 		var err error
+		if values, err = s.crdbValues(ctx, ref); err != nil {
+			return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
+		}
 		if hidden, err = s.crdbHidden(ctx, ref); err != nil {
 			return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
 		}
@@ -94,6 +98,9 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			var owned bool // the default's sequence belongs to the column (serial), not one the user created
 			if err := r.Scan(&c.Name, &c.Type, &c.Nullable, &def, &ident, &gen, &owned, &c.PK, &c.Composite); err != nil {
 				return err
+			}
+			if v, ok := values[c.Name]; ok {
+				c.Bind, c.BindKey, c.NoList, c.Composite = v.bind, v.key, v.noList, c.Composite || v.composite
 			}
 			switch {
 			case gen == "s":
@@ -145,12 +152,16 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error) {
 	ref = s.ref(ref)
 	var out []db.Index
+	con := `coalesce((SELECT pg_get_constraintdef(con.oid) FROM pg_constraint con WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x')), '')`
+	if s.crdb { // every unique index is one there, and there are no others
+		con = `''`
+	}
 	err := s.query(ctx, `SELECT ic.relname::text, i.indisunique, i.indisprimary, am.amname::text, coalesce(pg_get_expr(i.indpred, i.indrelid), ''),
 			(SELECT coalesce(array_agg(CASE WHEN i.indkey[k - 1] <> 0
 				THEN (SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1])
 				ELSE pg_get_indexdef(i.indexrelid, k, true) END ORDER BY k), '{}')::text[] FROM generate_series(1, i.indnkeyatts::int) k),
 			coalesce(pg_get_indexdef(i.indexrelid), ''),
-			ARRAY(SELECT i.indkey[k - 1] <> 0 FROM generate_series(1, i.indnkeyatts::int) k)
+			ARRAY(SELECT i.indkey[k - 1] <> 0 FROM generate_series(1, i.indnkeyatts::int) k), `+con+`
 		FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_class c ON c.oid = i.indrelid
 		JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = ic.relam
 		WHERE n.nspname = $1 AND c.relname = $2 ORDER BY i.indisprimary DESC, ic.relname`,
@@ -158,7 +169,7 @@ func (s *session) Indexes(ctx context.Context, ref db.ObjRef) ([]db.Index, error
 			var ix db.Index
 			var def string
 			var isCol []bool
-			if err := r.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Algorithm, &ix.Condition, &ix.Columns, &def, &isCol); err != nil {
+			if err := r.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Algorithm, &ix.Condition, &ix.Columns, &def, &isCol, &ix.Constraint); err != nil {
 				return err
 			}
 			if s.crdb {

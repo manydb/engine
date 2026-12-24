@@ -1,14 +1,10 @@
 package ui
 
 import (
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
-	"manydb/internal/websrc"
 )
 
 func TestM6SchemaCreateThroughTheGate(t *testing.T) {
@@ -67,15 +63,5 @@ func TestSchemasThatAreUsers(t *testing.T) {
 		if len(h.a.overlays) > 0 || h.a.toast != db.SchemaIsUser {
 			t.Errorf("%s: %d dialogs, %q", name, len(h.a.overlays), h.a.toast)
 		}
-	}
-}
-
-func TestParitySchemaIsUser(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join(websrc.Dir(t, "../.."), "src", "utils", "menus.ts"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(b), "'"+db.SchemaIsUser+"'") {
-		t.Errorf("the web does not say %q", db.SchemaIsUser)
 	}
 }

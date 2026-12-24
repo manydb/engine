@@ -47,6 +47,47 @@ func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]boo
 	return m, err
 }
 
+// crdbValue is how a value for a column has to be sent.
+type crdbValue struct {
+	bind, key         []string
+	composite, noList bool
+}
+
+// crdbValues are the columns of ref that take no parameter as they are: the server cannot read one of a domain or a composite
+// type. A value for a domain is cast to the type behind it, not to the domain itself, after which an UPDATE does not check the
+// value. Only an enum behind a domain has to become the domain to be compared with it. IN does not work for arrays and for text search.
+func (s *session) crdbValues(ctx context.Context, ref db.ObjRef) (map[string]crdbValue, error) {
+	out := map[string]crdbValue{}
+	err := s.query(ctx, `SELECT a.attname::text, coalesce(e.typtype, t.typtype)::text, e.oid IS NOT NULL OR t.typname IN ('tsvector', 'tsquery'),
+			format_type(coalesce(e.typbasetype, t.typbasetype), NULL) || CASE WHEN e.oid IS NULL THEN '' ELSE '[]' END,
+			quote_ident(n.nspname) || '.' || quote_ident(coalesce(e.typname, t.typname)) || CASE WHEN e.oid IS NULL THEN '' ELSE '[]' END,
+			EXISTS (SELECT 1 FROM pg_type b WHERE b.oid = coalesce(e.typbasetype, t.typbasetype) AND b.typtype = 'e')
+		FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
+		JOIN pg_namespace n ON n.oid = coalesce(e.typnamespace, t.typnamespace)
+		JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
+		WHERE cn.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+		AND (t.typcategory = 'A' OR t.typname IN ('tsvector', 'tsquery') OR t.typtype IN ('c', 'd'))`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		var col, kind, base, name string
+		var enum bool
+		var v crdbValue
+		if err := r.Scan(&col, &kind, &v.noList, &base, &name, &enum); err != nil {
+			return err
+		}
+		switch v.composite = kind == "c"; kind {
+		case "c":
+			v.bind = []string{"text", name}
+		case "d":
+			v.bind = []string{base}
+		}
+		if v.key = v.bind; enum {
+			v.key = append(v.key[:1:1], name)
+		}
+		out[col] = v
+		return nil
+	})
+	return out, err
+}
+
 // crdbEstimate is the row count of the newest table statistics (automatic statistics keep them fresh);
 // -1 when the table has none yet.
 func (s *session) crdbEstimate(ctx context.Context, ref db.ObjRef) (int64, error) {
@@ -133,7 +174,8 @@ func crdbLock(schema, name string, on bool) db.Statement {
 // crdbSplitLock cuts the unlock statements off the front of a batch and the lock statements off its end.
 // crdbPlanAlter writes them in pairs (unlock[i] and lock[i] name the same table, the lock under its final name);
 // crdbClone ends with a lock and has no unlock.
-func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, body, post []db.Statement) {
+// steps are those of crdbAlter, post what a rebuild runs after its transaction.
+func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, steps, body, post []db.Statement) {
 	i, j := 0, len(stmts)
 	for j > i && strings.HasSuffix(stmts[j-1].Display, crdbAfterCommit) {
 		post, j = append([]db.Statement{stmts[j-1]}, post...), j-1
@@ -152,10 +194,11 @@ func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, body, post []
 		}
 		locks, j = append([]string{stmts[j-1].Text}, locks...), j-1
 	}
-	for j > i && strings.HasSuffix(stmts[j-1].Display, crdbAfterCommit) { // the steps of crdbAlter
-		post, j = append([]db.Statement{stmts[j-1]}, post...), j-1
+	k := i
+	for k < j && strings.HasSuffix(stmts[k].Display, crdbBefore) {
+		k++
 	}
-	return unlocks, locks, stmts[i:j], post
+	return unlocks, locks, stmts[i:k], stmts[k:j], post
 }
 
 // crdbAfterCommit marks, in the preview, the statements a rebuild runs after its transaction: CockroachDB
@@ -164,40 +207,61 @@ func crdbSplitLock(stmts []db.Statement) (unlocks, locks []string, body, post []
 // everything that pointed at it).
 const crdbAfterCommit = " /* runs after the commit (CockroachDB cannot do it inside the transaction) */"
 
-// crdbPost runs the after-commit statements; one that fails is reported with its text so it can be run by hand, but for the
-// steps of crdbAlter, which are taken back. body is what was committed before.
-func (s *session) crdbPost(ctx context.Context, body, post []db.Statement) error {
-	if db.CanTakeBack(post) {
-		for i := range post {
-			err := s.applyBody(ctx, []db.Statement{{Text: post[i].Text}})
-			if err == nil {
-				continue
-			}
-			all, at := append(slices.Clone(body), post...), len(body)+i
-			if !answered(err) {
-				return db.Unconfirmed(db.TakeBack(all, at, err, nil))
-			}
-			back := post[i].Undo != "" // else it is a statement of a rebuild
-			err = db.TakeBack(all, at, err, func(undo string) error {
-				uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
-				defer cancel()
-				err := s.crdbExec(uctx, undo)
-				back = back && err == nil
-				return err
-			})
-			if back && len(body) > 0 {
-				err = fmt.Errorf("%w\nThe indexes and foreign keys are as they were.", err)
-			}
-			return err
-		}
-		return nil
-	}
+// crdbPost runs the after-commit statements; one that fails is reported with its text so it can be run by hand.
+func (s *session) crdbPost(ctx context.Context, post []db.Statement) error {
 	for _, st := range post {
 		if err := s.crdbExec(ctx, st.Text); err != nil {
 			return fmt.Errorf("the change was committed, but this statement failed (run it again once the cause is fixed): %w\n%s", err, st.Text)
 		}
 	}
 	return nil
+}
+
+// crdbRun runs steps one by one and then body in one transaction. When one of them is refused, the steps before it are taken back.
+func (s *session) crdbRun(ctx context.Context, steps, body []db.Statement) error {
+	if len(steps) == 0 {
+		return s.applyBody(ctx, body)
+	}
+	at := 0
+	var err error
+	for ; at < len(steps) && err == nil; at++ {
+		err = s.applyBody(ctx, steps[at:at+1])
+	}
+	if err != nil {
+		at--
+	} else if len(body) > 0 {
+		err = s.applyBody(ctx, body)
+	}
+	all := slices.Concat(steps, body)
+	switch {
+	case err == nil:
+		return nil
+	case crdbHalf(err): // a part of body is saved: taking back what it was built on could do harm
+		return db.TakeBack(all, at, err, nil)
+	case !answered(err):
+		return db.Unconfirmed(db.TakeBack(all, at, err, nil))
+	}
+	return db.TakeBack(all, at, err, func(undo string) error {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+		defer cancel()
+		return s.crdbExec(uctx, undo)
+	})
+}
+
+// crdbHalf: the server committed the transaction, and then a check of its schema change failed.
+func crdbHalf(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "XXA00"
+}
+
+var crdbNew = regexp.MustCompile(`^(?:ALTER TABLE \S.* (?:ADD (?:COLUMN|CONSTRAINT|FOREIGN KEY) .*|ALTER COLUMN \S.* SET NOT NULL)|CREATE (?:UNIQUE )?INDEX .*)$`)
+
+// crdbTookBack adds to err, for which crdbHalf holds, what became of stmts. The server takes back what is new.
+func crdbTookBack(stmts []db.Statement, err error) error {
+	if slices.ContainsFunc(stmts, func(st db.Statement) bool { return !crdbNew.MatchString(st.Text) }) {
+		return fmt.Errorf("%w\nCockroachDB made this check after the commit. It takes back new columns, indexes and constraints then; what else was changed is saved", err)
+	}
+	return db.NothingSaved(fmt.Errorf("%w\nCockroachDB made this check after the commit and took the change back: nothing was changed", err))
 }
 
 const crdbKeepDDL = "SET LOCAL autocommit_before_ddl = false"
@@ -282,7 +346,7 @@ func crdbUnlocks(st db.Statement) bool {
 }
 
 func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool, error) {
-	unlocks, locks, body, post := crdbSplitLock(stmts)
+	unlocks, locks, steps, body, post := crdbSplitLock(stmts)
 	if len(locks) == 0 {
 		return false, nil
 	}
@@ -338,11 +402,13 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 			return true, fmt.Errorf("unlock %s: %w", unlocks[i], err)
 		}
 	}
-	if err := s.applyBody(ctx, body); err != nil {
-		relock(before) // rolled back: the tables still have their old names
+	if err := s.crdbRun(ctx, steps, body); err != nil {
+		if relock(before) != nil && crdbHalf(err) { // else rolled back: the tables still have their old names
+			relock(locks)
+		}
 		return true, err
 	}
-	perr := s.crdbPost(ctx, body, post)
+	perr := s.crdbPost(ctx, post)
 	if err := relock(locks); err != nil && perr != nil {
 		return true, fmt.Errorf("%w\nA table could not be locked again: %v", perr, err)
 	} else if err != nil {
@@ -387,11 +453,13 @@ func crdbNeedsRebuild(o, n *db.TableDef) bool {
 }
 
 func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
-	var rebuild func(o, n *db.TableDef) ([]db.Statement, error)
+	var body []db.Statement
+	var err error
 	if crdbNeedsRebuild(o, n) {
-		rebuild = s.crdbRebuild
+		body, err = s.crdbRebuild(o, n)
+	} else {
+		body, err = crdbAlter(o, n, cons, pk)
 	}
-	body, err := crdbAlter(o, n, cons, pk, rebuild)
 	if err != nil || len(body) == 0 {
 		return body, err
 	}
@@ -408,9 +476,6 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 	}
 	for _, t := range touched {
 		pre, post = append(pre, stmt("ALTER TABLE "+t+" SET (schema_locked = false)")), append(post, stmt("ALTER TABLE "+t+" SET (schema_locked = true)"))
-	}
-	if db.CanTakeBack(after) { // in the order crdbApply runs them, which a script needs as well
-		return slices.Concat(pre, body, after, post), nil
 	}
 	return append(append(append(pre, body...), post...), after...), nil
 }
@@ -434,7 +499,7 @@ type crdbDeps struct {
 	viewNames []string    // qualified, in drop order
 	viewAttrs []string    // what puts back the grants and owners of the views
 	viewLater []string    // after the commit: their comments, and the grants of materialized ones, which are filled then
-	inFKs     [][3]string // referencing table, constraint name, definition
+	inFKs     []crdbInFK
 	triggers  []string
 	pk        string              // definition of the primary key; "" when it is the hidden rowid
 	checks    [][2]string         // name, definition
@@ -447,6 +512,45 @@ type crdbDeps struct {
 	pkName    string
 	attrs     []string          // what puts back the grants and, last, the owner
 	ownedSeqs map[string]string // column -> sequence it owns (serial)
+	identity  map[string]crdbIdentity
+	types     map[string]string // column -> its type as SHOW CREATE TABLE has it: format_type leaves out the shape of a geometry and calls INT4 integer, which here is INT8
+	taken     []string          // names of relations in the schema that look like those a rebuild makes
+}
+
+// crdbIdentity is the sequence of an identity column. It belongs to the column, so the new table has one of its own, which
+// goes on where this one is.
+type crdbIdentity struct {
+	name    string   // without its schema
+	options string   // " (START 100 INCREMENT 10)", as SHOW CREATE TABLE has them
+	attrs   []string // what puts back the grants and the owner: an INSERT needs USAGE on the sequence
+}
+
+var (
+	crdbIdentityRe = regexp.MustCompile(` AS IDENTITY( \([^)]*\))`)
+	crdbTypeRe     = regexp.MustCompile(`^(.+?)(?: NOT VISIBLE)?(?: NOT)? NULL\b`)
+)
+
+// crdbColumnLines maps the columns in a SHOW CREATE TABLE text to what stands behind their names.
+func crdbColumnLines(create string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(create, "\n") {
+		l, ok := strings.CutPrefix(line, "\t")
+		if !ok {
+			continue
+		}
+		if q := crdbFirst.FindString(l); q != "" {
+			out[strings.ReplaceAll(q[1:len(q)-1], `""`, `"`)] = strings.TrimSpace(l[len(q):])
+		} else if name, rest, _ := strings.Cut(l, " "); name == strings.ToLower(name) { // else CONSTRAINT, INDEX, ...
+			out[name] = rest
+		}
+	}
+	return out
+}
+
+// crdbInFK is a foreign key of another table to the one that is rebuilt.
+type crdbInFK struct {
+	table, name, def string
+	from             db.ObjRef
 }
 
 var crdbWithRe = regexp.MustCompile(`(\w+) = `)
@@ -502,7 +606,7 @@ func crdbNotCarried(create string) []string {
 }
 
 func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, error) {
-	d := &crdbDeps{colNotes: map[string]string{}, ixNotes: map[string]string{}, conNotes: map[string]string{}, ownedSeqs: map[string]string{}, checkCols: map[string][]string{}, indexes: map[string]string{}}
+	d := &crdbDeps{colNotes: map[string]string{}, ixNotes: map[string]string{}, conNotes: map[string]string{}, ownedSeqs: map[string]string{}, identity: map[string]crdbIdentity{}, types: map[string]string{}, checkCols: map[string][]string{}, indexes: map[string]string{}}
 	rel := qname(t.Schema, t.Name)
 	q := func(sql string, scan func(pgx.Rows) error) error { return s.query(ctx, sql, []any{rel}, scan) }
 	create, err := s.strings(ctx, "SELECT create_statement FROM [SHOW CREATE TABLE "+rel+"]")
@@ -598,10 +702,10 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 	if err := q(`SELECT k.conrelid::regclass::text, k.conname::text, pg_get_constraintdef(k.oid), n.nspname::text, c.relname::text FROM pg_constraint k
 		JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE k.confrelid = $1::regclass AND k.conrelid <> k.confrelid AND k.contype = 'f' ORDER BY 1, 2`, func(r pgx.Rows) error {
-		var f [3]string
-		var key db.ObjRef
-		err := r.Scan(&f[0], &f[1], &f[2], &key.Schema, &key.Name)
-		if key.Args = f[1]; !slices.Contains(t.KeysGone, key) {
+		var f crdbInFK
+		err := r.Scan(&f.table, &f.name, &f.def, &f.from.Schema, &f.from.Name)
+		key := db.ObjRef{Schema: f.from.Schema, Name: f.from.Name, Args: f.name}
+		if !slices.Contains(t.KeysGone, key) {
 			d.inFKs = append(d.inFKs, f)
 		}
 		return err
@@ -638,6 +742,28 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", t.Name, err)
+	}
+	lines := crdbColumnLines(create[0])
+	for _, c := range t.Columns {
+		if m := crdbTypeRe.FindStringSubmatch(lines[c.Name]); m != nil {
+			d.types[c.Name] = m[1]
+		}
+		if identityOf(&c) == "" || d.ownedSeqs[c.Name] == "" {
+			continue
+		}
+		_, name := db.ParseObject("postgres", d.ownedSeqs[c.Name])
+		delete(d.ownedSeqs, c.Name)
+		id := crdbIdentity{name: name}
+		if m := crdbIdentityRe.FindStringSubmatch(lines[c.Name]); m != nil {
+			id.options = m[1]
+		}
+		if id.attrs, err = s.crdbOwnerAndGrants(ctx, t.Schema, name); err != nil {
+			return nil, err
+		}
+		d.identity[c.Name] = id
+	}
+	if d.taken, err = s.strings(ctx, `SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%\_manydb\_%'`, t.Schema); err != nil {
+		return nil, fmt.Errorf("names in %s: %w", t.Schema, err)
 	}
 	return d, nil
 }
@@ -685,8 +811,12 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	_, n = db.FollowRenames(o, n)
 	old := qname(o.Schema, o.Name)
 	tmpName := o.Name + "_manydb_rebuild"
+	for slices.ContainsFunc(d.taken, func(x string) bool { return strings.HasPrefix(x, tmpName) }) { // the server names its sequences after it
+		tmpName += "_"
+	}
 	tmp := qname(o.Schema, tmpName)
 	oldName := o.Name + "_manydb_old"
 	var out []db.Statement
@@ -696,10 +826,12 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		add("DROP " + map[string]string{"view": "VIEW", "matview": "MATERIALIZED VIEW"}[kind] + " " + qn)
 	}
 	for _, f := range d.inFKs { // renamed, not dropped: a name dropped in this transaction cannot be used again in it
-		add("ALTER TABLE " + f[0] + " RENAME CONSTRAINT " + ident(f[1]) + " TO " + ident(f[1]+"_manydb_old"))
+		add("ALTER TABLE " + f.table + " RENAME CONSTRAINT " + ident(f.name) + " TO " + ident(f.name+"_manydb_old"))
 	}
-	for _, seq := range d.ownedSeqs {
-		add("ALTER SEQUENCE " + seq + " OWNED BY NONE")
+	for _, c := range n.Columns {
+		if seq := d.ownedSeqs[c.OrigName]; seq != "" {
+			add("ALTER SEQUENCE " + seq + " OWNED BY NONE")
+		}
 	}
 	var parts, into, from []string
 	for _, c := range n.Columns {
@@ -709,6 +841,12 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		if c.OrigName == "" {
 			parts = append(parts, "  "+newColumnSQL(c))
 			continue
+		}
+		if typ := d.types[c.OrigName]; typ != "" && strings.EqualFold(c.Type, columnType(o, c.OrigName)) {
+			c.Type = typ
+		}
+		if id, ok := d.identity[c.OrigName]; ok {
+			c.Extra += id.options
 		}
 		parts = append(parts, "  "+columnSQL(c))
 		if strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS (") { // computed: the new table computes it again
@@ -725,6 +863,11 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	renamed := func(cols []string) bool {
 		return slices.ContainsFunc(cols, func(c string) bool { return newName[c] != c && newName[c] != "" })
+	}
+	retyped := func(cols []string) bool { // names of n
+		return slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+			return slices.Contains(cols, c.Name) && !strings.EqualFold(c.Type, columnType(o, c.OrigName))
+		})
 	}
 	if pk := pkOf(n); d.pk != "" && slices.Equal(pk, pkOf(o)) && !renamed(pk) { // as it was: its order and hash sharding too
 		parts = append(parts, "  CONSTRAINT "+ident(o.Name+"_pkey")+" "+d.pk)
@@ -745,6 +888,22 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	if len(into) > 0 {
 		add("INSERT INTO " + tmp + " (" + strings.Join(into, ", ") + ") OVERRIDING SYSTEM VALUE SELECT " + strings.Join(from, ", ") + " FROM " + old)
 	}
+	for _, c := range n.Columns {
+		id, ok := d.identity[c.OrigName]
+		if !ok {
+			continue
+		}
+		made, was, aside := tmpName+"_"+c.Name+"_seq", qname(o.Schema, id.name), id.name+"_manydb_old"
+		for slices.Contains(d.taken, aside) {
+			aside += "_"
+		}
+		add("SELECT setval(" + lit(qname(o.Schema, made)) + ", last_value, is_called) FROM " + was)
+		add("ALTER SEQUENCE " + was + " RENAME TO " + ident(aside)) // it goes with the old table
+		add("ALTER SEQUENCE " + qname(o.Schema, made) + " RENAME TO " + ident(id.name))
+		for _, a := range id.attrs {
+			add(a)
+		}
+	}
 	// the old table moves aside before the new one takes its name, and is dropped at the end: dropping it first
 	// and reusing its name in the same transaction leaves CockroachDB's DROP job running forever.
 	add("ALTER TABLE " + old + " RENAME TO " + ident(oldName))
@@ -754,7 +913,13 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		if fk.Name == "" {
 			fk.Name = o.Name + "_" + strings.Join(fk.Columns, "_") + "_fkey"
 		}
+		if fk.RefTable == n.Name && (fk.RefSchema == "" || fk.RefSchema == o.Schema) { // to itself; its new name comes last
+			fk.RefTable = o.Name
+		}
 		add("ALTER TABLE " + old + " ADD " + fkSQL(fk))
+		if retyped(fk.Columns) || retyped(fk.RefColumns) && fk.RefTable == o.Name || !slices.ContainsFunc(o.ForeignKeys, func(x db.ForeignKey) bool { return x.Name == fk.Name && fkEqual(x, fk) }) {
+			add(crdbCheckKey(old, fk))
+		}
 		v := "ALTER TABLE " + qname(n.Schema, n.Name) + " VALIDATE CONSTRAINT " + ident(fk.Name) // made with the table, it is NOT VALID
 		valid = append(valid, db.Statement{Text: v, Display: v + crdbAfterCommit})
 	}
@@ -799,14 +964,26 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	if note, ok := d.ixNotes[d.pkName]; ok && len(pkOf(n)) > 0 {
 		add("COMMENT ON INDEX " + old + "@" + ident(o.Name+"_pkey") + " IS " + lit(note))
 	}
-	for col, seq := range d.ownedSeqs {
-		if nn, ok := newName[col]; ok {
-			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(nn))
+	for _, c := range n.Columns {
+		if seq := d.ownedSeqs[c.OrigName]; seq != "" {
+			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(c.Name))
 		}
 	}
 	for _, f := range d.inFKs {
-		add("ALTER TABLE " + f[0] + " ADD CONSTRAINT " + ident(f[1]) + " " + f[2])
-		add("ALTER TABLE " + f[0] + " DROP CONSTRAINT " + ident(f[1]+"_manydb_old"))
+		add("ALTER TABLE " + f.table + " ADD CONSTRAINT " + ident(f.name) + " " + f.def)
+		add("ALTER TABLE " + f.table + " DROP CONSTRAINT " + ident(f.name+"_manydb_old"))
+		if !slices.ContainsFunc(n.Columns, func(c db.Column) bool { return retyped([]string{c.Name}) && c.OrigName != "" }) {
+			continue
+		}
+		fks, err := s.ForeignKeys(ctx, f.from)
+		if err != nil {
+			return nil, err
+		}
+		for _, fk := range fks {
+			if fk.Name == f.name && retyped(fk.RefColumns) { // a cast can have made other values of the ones it points to
+				add(crdbCheckKey(f.table, fk))
+			}
+		}
 	}
 	for _, v := range d.views {
 		add(strings.TrimSuffix(strings.TrimSpace(v[1]), ";"))
@@ -835,6 +1012,22 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		out = append(out, db.Statement{Text: t, Display: t + crdbAfterCommit})
 	}
 	return out, nil
+}
+
+// crdbCheckKey stops the transaction of a rebuild when a row of table has no match for the foreign key: the server looks only
+// after the COMMIT, when the old table is gone.
+func crdbCheckKey(table string, fk db.ForeignKey) string {
+	var null, match []string
+	for i, c := range fk.Columns {
+		null, match = append(null, "c."+ident(c)+" IS NULL"), append(match, "p."+ident(fk.RefColumns[i])+" = c."+ident(c))
+	}
+	skip := " OR "
+	if strings.HasPrefix(fk.Options, "MATCH FULL") {
+		skip = " AND "
+	}
+	ref := qname(fk.RefSchema, fk.RefTable)
+	return "DO $manydb$ BEGIN IF EXISTS (SELECT 1 FROM " + table + " c WHERE NOT (" + strings.Join(null, skip) + ") AND NOT EXISTS (SELECT 1 FROM " + ref + " p WHERE " + strings.Join(match, " AND ") +
+		")) THEN RAISE EXCEPTION " + lit(strings.ReplaceAll("foreign key "+ident(fk.Name)+": a row of "+table+" has no match in "+ref, "%", "%%")) + " USING ERRCODE = '23503'; END IF; END $manydb$"
 }
 
 var crdbTrigOnRe = regexp.MustCompile(` ON \S+ (FOR|REFERENCING|EXECUTE|WHEN) `)

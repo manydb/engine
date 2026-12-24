@@ -30,7 +30,7 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	s.forgetDefinitions(stmt)
 	if err == nil { // the statement may have changed any table's columns
 		s.colMu.Lock()
-		s.cols = map[string][]string{}
+		s.cols, s.types = map[string][]string{}, nil
 		s.colMu.Unlock()
 	}
 	return res, withPosition(err, stmt, stmt)
@@ -393,38 +393,42 @@ func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.D
 	if !hasAny && !named && len(q.Sort) == 0 {
 		return nil, db.PG, nil
 	}
-	key := q.Schema + "." + q.Name
-	s.colMu.Lock()
-	cols, ok := s.cols[key]
-	types := s.cols["types\x00"+key]
-	s.colMu.Unlock()
-	if !ok {
-		cs, err := s.columns(ctx, q.ObjRef)
-		if err != nil {
-			if hasAny || ctx.Err() != nil {
-				return nil, db.PG, err
-			}
-			return nil, db.PG, nil // a relative without that catalog: the filter or the sort names its column itself
+	cs, err := s.typedCols(ctx, q.ObjRef)
+	if err != nil {
+		if hasAny || ctx.Err() != nil {
+			return nil, db.PG, err
 		}
-		for _, c := range cs {
-			if searchable(c.Type) {
-				cols = append(cols, c.Name)
-			}
-			composite := ""
-			if c.Composite {
-				composite = "yes"
-			}
-			types = append(types, c.Name, c.Type, composite)
-		}
-		s.colMu.Lock()
-		s.cols[key], s.cols["types\x00"+key] = cols, types
-		s.colMu.Unlock()
+		return nil, db.PG, nil // a relative without that catalog: the filter or the sort names its column itself
 	}
-	cs := make([]db.Column, len(types)/3)
-	for i := range cs {
-		cs[i] = db.Column{Name: types[3*i], Type: types[3*i+1], Composite: types[3*i+2] != ""}
+	var cols []string
+	for _, c := range cs {
+		if searchable(c.Type) {
+			cols = append(cols, c.Name)
+		}
 	}
 	return cols, db.PG.WithColumns(cs), nil
+}
+
+// typedCols are the columns of ref, read once.
+func (s *session) typedCols(ctx context.Context, ref db.ObjRef) ([]db.Column, error) {
+	key := ref.Schema + "." + ref.Name
+	s.colMu.Lock()
+	cs, ok := s.types[key]
+	s.colMu.Unlock()
+	if ok {
+		return cs, nil
+	}
+	cs, err := s.columns(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	s.colMu.Lock()
+	if s.types == nil {
+		s.types = map[string][]db.Column{}
+	}
+	s.types[key] = cs
+	s.colMu.Unlock()
+	return cs, nil
 }
 
 // searchable: the "Any column" filter casts every listed column to text for every row; binary and
@@ -542,7 +546,29 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		c.ObjRef = s.ref(c.ObjRef)
 		cs[i] = c
 	}
-	return db.PlanSQL(db.PG, cs)
+	if !s.crdb || s.p() == nil {
+		return db.PlanSQL(db.PG, cs)
+	}
+	var out []db.Statement
+	for i, n := 0, 0; i < len(cs); i = n { // the changes of one table after another
+		for n = i + 1; n < len(cs) && cs[n].ObjRef == cs[i].ObjRef; n++ {
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cols, err := s.typedCols(ctx, cs[i].ObjRef)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		st, err := db.PlanSQL(db.PG.WithColumns(cols), cs[i:n])
+		if err != nil {
+			return nil, err
+		}
+		for j := range st {
+			st[j].Change += i
+		}
+		out = append(out, st...)
+	}
+	return out, nil
 }
 
 type execer interface {
@@ -636,7 +662,10 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	db.YieldCursors(db.CursorServer(s.c))
 	defer s.forgetAllDefinitions()
 	s.colMu.Lock()
-	s.cols = map[string][]string{} // structure may change
+	s.cols = map[string][]string{}          // structure may change
+	if !s.crdb || db.ChangesSchema(stmts) { // else an import would read the types again for each batch
+		s.types = nil
+	}
 	s.colMu.Unlock()
 	if s.crdb {
 		if done, err := s.crdbApply(ctx, stmts); done {
@@ -726,7 +755,11 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 			if ctx.Err() != nil || c.IsClosed() { // no COMMIT is sent
 				known = nil
 			}
-			return db.CommitError(withHint(tx.Commit(ctx)), known)
+			err := withHint(tx.Commit(ctx))
+			if s.crdb && crdbHalf(err) {
+				err = crdbTookBack(stmts, err)
+			}
+			return db.CommitError(err, known)
 		}
 		return nil
 	})

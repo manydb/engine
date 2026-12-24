@@ -402,13 +402,17 @@ func (d *differ) keyGoes(key string, cols []string) bool {
 	if o == nil || t == nil {
 		return false
 	}
-	if sameSet(keyColumns(o), cols) && !sameList(keyColumns(o), keyColumns(t)) {
+	if sameSet(keyColumns(o), cols) && (!sameList(keyColumns(o), keyColumns(t)) || has(o.Indexes, func(ix db.Index) bool {
+		return ix.Primary && has(t.Indexes, func(n db.Index) bool {
+			return n.Primary && ix.Constraint != "" && n.Constraint != "" && (n.Options != ix.Options || n.Rule() != ix.Rule())
+		})
+	})) {
 		return true
 	}
 	return has(o.Indexes, func(ix db.Index) bool {
 		return !ix.Primary && len(ix.Columns) >= len(cols) && sameSet(ix.Columns[:len(cols)], cols) &&
 			!has(t.Indexes, func(n db.Index) bool {
-				return n.Name == ix.Name && n.Unique == ix.Unique && sameList(n.Columns, ix.Columns)
+				return n.Name == ix.Name && n.Unique == ix.Unique && sameList(n.Columns, ix.Columns) && n.Rule() == ix.Rule()
 			})
 	})
 }
@@ -460,6 +464,9 @@ func align(o, t db.TableDef) db.TableDef {
 			if same(ox.Condition, ix.Condition) {
 				ix.Condition = ox.Condition
 			}
+			if same(ox.Constraint, ix.Constraint) {
+				ix.Constraint = ox.Constraint
+			}
 			if len(ox.Columns) == len(ix.Columns) {
 				ix.Columns = append([]string(nil), ix.Columns...)
 				for k := range ix.Columns {
@@ -467,6 +474,9 @@ func align(o, t db.TableDef) db.TableDef {
 						ix.Columns[k] = ox.Columns[k]
 					}
 				}
+			}
+			if ix.Rule() == "" && sameIndex(ox, *ix) { // whether a constraint stands before a unique index is not compared: it stays as it is
+				ix.Constraint = ox.Constraint
 			}
 		}
 	}
@@ -482,7 +492,7 @@ func respellDef(t db.TableDef, to string) ([]db.Column, []db.Index) {
 		c.Props.Collation = respell(c.Props.Collation, t.Schema, to)
 	}
 	for i := range ixs {
-		ixs[i].Condition = respell(ixs[i].Condition, t.Schema, to)
+		ixs[i].Condition, ixs[i].Constraint = respell(ixs[i].Condition, t.Schema, to), respell(ixs[i].Constraint, t.Schema, to)
 		ixs[i].Columns = append([]string(nil), ixs[i].Columns...)
 		for k, c := range ixs[i].Columns {
 			ixs[i].Columns[k] = respell(c, t.Schema, to)
