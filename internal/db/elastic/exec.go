@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -265,7 +266,7 @@ func (s *session) partial(raw []byte) error {
 	}
 	if a.Errors {
 		if failed, first := bulkFailures(a.Items); failed > 0 {
-			return fmt.Errorf("%d of %d operations failed (the others were applied): %s", failed, len(a.Items), s.api.Text(first))
+			return someFailed{fmt.Errorf("%d of %d operations failed (the others were applied): %s", failed, len(a.Items), s.api.Text(first))}
 		}
 	}
 	if len(a.Failures) > 0 {
@@ -275,7 +276,7 @@ func (s *session) partial(raw []byte) error {
 				why = r.Reason
 			}
 		}
-		return fmt.Errorf("%d documents failed: %s", len(a.Failures), s.api.Text(why))
+		return someFailed{fmt.Errorf("%d documents failed: %s", len(a.Failures), s.api.Text(why))}
 	}
 	return nil
 }
@@ -426,6 +427,9 @@ type bulkItem struct {
 	Error  *cause
 }
 
+// someFailed is the failure of a part of a request that was carried out.
+type someFailed struct{ error }
+
 func bulkFailures(items []map[string]bulkItem) (n int, first string) {
 	for _, it := range items {
 		for _, b := range it {
@@ -459,17 +463,32 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	defer s.forget()
 	const batch = 500
 	var done []int
-	fail := func(err error) error {
-		if len(stmts) > 1 {
-			return db.PartlyApplied(fmt.Errorf("%w (%d of %d statements were already applied; %s has no transactions)", err, len(done), len(stmts), s.api.Label), done)
+	stop := func(err error, refused, unknown bool) error {
+		if len(stmts) > 1 && len(done) == 0 && refused {
+			err = fmt.Errorf("%w (nothing was saved)", err)
+		} else if len(stmts) > 1 {
+			err = fmt.Errorf("%w (%d of %d statements were already applied; %s has no transactions)", err, len(done), len(stmts), s.api.Label)
 		}
-		return err
+		switch {
+		case unknown:
+			err = db.Unconfirmed(err)
+		case refused && len(done) == 0:
+			return db.NothingSaved(err)
+		}
+		return db.PartlyApplied(err, done)
+	}
+	fail := func(err error) error {
+		refused, unknown := answer(err)
+		return stop(err, refused, unknown)
 	}
 	var ops []docOp
 	first := 0 // the statement of ops[0]
 	flush := func() error {
 		if len(ops) == 0 {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return notSent{err}
 		}
 		applied, err := s.bulk(ctx, ops)
 		for _, i := range applied {
@@ -481,7 +500,7 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		r, ok := db.ParseESRequest(st.Text)
 		if !ok {
-			return fail(fmt.Errorf("not a request: %s", st.Shown()))
+			return fail(notSent{fmt.Errorf("not a request: %s", st.Shown())})
 		}
 		if op, ok := docOpOf(r); ok {
 			if op.action == "delete" && len(ops) > 0 && ops[len(ops)-1].action != "delete" { // _bulk goes on after a refused document: what is deleted last waits for its answer
@@ -503,7 +522,13 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		if err := flush(); err != nil {
 			return fail(err)
 		}
+		if err := ctx.Err(); err != nil {
+			return fail(notSent{err})
+		}
 		if _, err := s.request(ctx, r, 1); err != nil {
+			if refused, unknown := answer(err); refused && inSteps.MatchString(r.Path) {
+				return stop(err, false, unknown)
+			}
 			return fail(err)
 		}
 		done = append(done, i)
@@ -512,6 +537,30 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		return fail(err)
 	}
 	return nil
+}
+
+// notSent is an error that came before the server saw the statement.
+type notSent struct{ error }
+
+func (e notSent) Unwrap() error { return e.error }
+
+// inSteps finds the requests that change many documents one after the other: a refusal can come in the middle of them.
+var inSteps = regexp.MustCompile(`(^|/)_(update_by_query|delete_by_query|reindex)([/?]|$)`)
+
+// answer says what err leaves of a request. refused: the server did nothing of it. unknown: it may have done it, after a
+// cancel, a lost connection or an error of the server itself. Neither: err does not say.
+func answer(err error) (refused, unknown bool) {
+	var ae *apiError
+	switch {
+	case errors.As(err, new(notSent)) || errors.Is(err, db.ErrRowGone) || httpapi.NotSent(err):
+		return true, false
+	case errors.As(err, &ae):
+		refused = ae.status >= 400 && ae.status < 500 && ae.status != http.StatusRequestTimeout
+		return refused, !refused
+	case errors.Is(err, errMasked) || errors.As(err, new(someFailed)):
+		return false, false
+	}
+	return false, true
 }
 
 // docOp is a change of one document, as _bulk takes it.
@@ -590,7 +639,7 @@ func (s *session) bulk(ctx context.Context, ops []docOp) (applied []int, err err
 	if err := json.Unmarshal(raw, &a); err != nil || len(a.Items) != len(ops) {
 		return nil, fmt.Errorf("%s: unexpected answer to a bulk request", s.api.Label)
 	}
-	gone := ""
+	gone, worst := "", 0
 	for i, it := range a.Items { // deleting what is not there is no error to _bulk
 		for action, r := range it {
 			if action == "delete" && r.Status == http.StatusNotFound && r.Error == nil || r.Error != nil && r.Error.Type == "document_missing_exception" {
@@ -598,12 +647,14 @@ func (s *session) bulk(ctx context.Context, ops []docOp) (applied []int, err err
 				it[action] = r
 			} else if r.Error == nil {
 				applied = append(applied, i)
+			} else {
+				worst = max(worst, r.Status)
 			}
 		}
 	}
 	failed, first := bulkFailures(a.Items)
 	if failed > 0 {
-		return applied, errors.New(s.api.Text(first))
+		return applied, &apiError{status: worst, text: s.api.Text(first)}
 	}
 	if len(applied) < len(ops) {
 		return applied, fmt.Errorf("document %s: %w", gone, db.ErrRowGone)
