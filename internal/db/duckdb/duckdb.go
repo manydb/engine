@@ -384,13 +384,14 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art", Constraint: "UNIQUE", AutoName: true})
 		}
 	}
-	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[] FROM duckdb_indexes()
+	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[], sql FROM duckdb_indexes()
 		WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY index_name`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
 	}
 	for _, r := range res.Rows {
-		ix := db.Index{Name: sqlbase.Str(r[0]), Unique: sqlbase.Bool(r[1]), Algorithm: "art"}
+		ix := db.Index{Name: sqlbase.Str(r[0]), Unique: sqlbase.Bool(r[1])}
+		ix.Algorithm, ix.Options = indexParts(sqlbase.Str(r[3]))
 		for _, e := range names(r[2]) { // id, "my col", (lower("name")): a column, in quotes where it needs them, or an expression
 			if len(e) > 1 && e[0] == '"' {
 				e = strings.ReplaceAll(e[1:len(e)-1], `""`, `"`)

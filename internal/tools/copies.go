@@ -8,11 +8,12 @@ import (
 	"manydb/internal/db"
 )
 
-// copies takes the tables out of a SQLite diff that a run which stopped half way may have left: only in from, under the name the
-// rows of a table are copied into (db.CopyPrefix). Such a copy is never dropped, and when its table is gone it may hold the only
+// copies takes the tables out of a SQLite or DuckDB diff that a run which stopped half way may have left: only in from, under the name the
+// rows of a table are copied into (db.CopyPrefix), or that they come from (db.AsidePrefix). Such a copy is never dropped, and when its table is gone it may hold the only
 // rows, so that one is not made anew either. The answers of why are for those that the plan does not clear away itself.
 func copies(from, to []db.TableDef, dialect string) (f, t []db.TableDef, why map[string]string) {
-	if dialect != "sqlite" { // copies: leaveOut writes into them
+	prefix := map[string]string{"sqlite": db.CopyPrefix, "duckdb": db.AsidePrefix}[dialect]
+	if prefix == "" { // copies: leaveOut writes into them
 		return slices.Clone(from), slices.Clone(to), nil
 	}
 	in := func(ts []db.TableDef, name string) bool {
@@ -21,8 +22,8 @@ func copies(from, to []db.TableDef, dialect string) (f, t []db.TableDef, why map
 	why = map[string]string{}
 	t = to
 	f = filter(from, func(c db.TableDef) bool {
-		n := len(db.CopyPrefix)
-		if len(c.Name) <= n || !strings.EqualFold(c.Name[:n], db.CopyPrefix) || in(to, c.Name) {
+		n := len(prefix)
+		if len(c.Name) <= n || !strings.EqualFold(c.Name[:n], prefix) || in(to, c.Name) {
 			return true
 		}
 		name := c.Name[n:]

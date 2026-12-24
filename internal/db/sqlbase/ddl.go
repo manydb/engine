@@ -235,6 +235,9 @@ func (s *Session) keyList(cols []string) string {
 
 func (s *Session) checkSQL(c db.Check) string { return "CONSTRAINT " + s.q(c.Name) + " " + c.Def }
 
+// IndexSQL is indexSQL for the engines' own planners.
+func (s *Session) IndexSQL(t *db.TableDef, ix db.Index) (string, error) { return s.indexSQL(t, ix) }
+
 // indexSQL renders CREATE INDEX; entries that are not table columns are expressions and stay raw.
 func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	if s.E.NoIndexes {
@@ -325,12 +328,21 @@ func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 			return out, err
 		}
 	}
+	if old != nil {
+		return s.PlanAlter(old, new)
+	}
 	n := *new
 	if n.Schema == "" && s.E.Caps.Schemas {
 		n.Schema = s.CurrentSchema()
 	}
-	if old == nil {
-		return s.planCreate(&n, true)
+	return s.planCreate(&n, true)
+}
+
+// PlanAlter is the part of PlanTable for a table that is there, without the engine's own PlanTable, which calls it.
+func (s *Session) PlanAlter(old, new *db.TableDef) ([]db.Statement, error) {
+	n := *new
+	if n.Schema == "" && s.E.Caps.Schemas {
+		n.Schema = s.CurrentSchema()
 	}
 	o := *old
 	if o.Schema == "" {
