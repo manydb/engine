@@ -302,7 +302,8 @@ func WritesRefused(dialect string, stmts []Statement) bool {
 // It is a keyword heuristic on a dialect-aware token stream: a SELECT that calls a side-effecting
 // function still counts as read-only. When in doubt it answers false (the user is asked once more).
 // shortcut: no real parser; replace with one if Safe Mode 2 bypasses show up in practice.
-func IsReadOnly(dialect, stmt string) bool {
+func IsReadOnly(dialect, stmt string) (read bool) {
+	defer stopPanic(func() { read = false })
 	lexer := dialect
 	dialect, lex := cutLexer(lexer)
 	if strings.Contains(lex, LexMultibyte) && mayJoin(stmt) { // where a string ends depends on the server's reading
@@ -393,6 +394,9 @@ func sqlReadOnly(lexer, stmt string) bool {
 	if len(ts) == 0 {
 		return true
 	}
+	if dialect == "duckdb" {
+		ts = unpivotNames(ts)
+	}
 	up := upper(ts)
 	if dialect == "postgres" && (bracketWrite(ts, up) || cteWrite(up)) {
 		return false
@@ -416,6 +420,63 @@ func sqlReadOnly(lexer, stmt string) bool {
 		return !hasWrite(ts) && !(dialect == "mysql" && advancesSequence(up))
 	case "EXPLAIN":
 		return explainReads(ts[1:])
+	case "PRAGMA":
+		return pragmaReads(dialect, up[1:])
+	}
+	return false
+}
+
+// unpivotNames leaves out the INTO of UNPIVOT t ON a, b INTO NAME n VALUE v, which names columns. DuckDB has no SELECT INTO,
+// and an INSERT INTO name still has its first word.
+func unpivotNames(ts []tok) []tok {
+	unpivot, out := false, make([]tok, 0, len(ts))
+	for i, t := range ts {
+		w := strings.ToUpper(t.s)
+		unpivot = unpivot || w == "UNPIVOT" || w == "PIVOT_LONGER"
+		if !(unpivot && w == "INTO" && i+1 < len(ts) && strings.EqualFold(ts[i+1].s, "NAME")) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// The PRAGMAs of SQLite and DuckDB that only read: alone, and those that take the name of a table, an index or a count with it.
+// PRAGMA foreign_keys reads and PRAGMA foreign_keys(0) sets; optimize, wal_checkpoint, incremental_vacuum, shrink_memory and
+// import_database do something without any value. Whatever is not listed counts as a write.
+var pragmaAlone, pragmaOf = map[string]map[string]bool{}, map[string]map[string]bool{}
+
+func init() {
+	set := func(into map[string]map[string]bool, dialect, names string) {
+		into[dialect] = map[string]bool{}
+		for _, n := range strings.Fields(strings.ToUpper(names)) {
+			into[dialect][n] = true
+		}
+	}
+	set(pragmaOf, "sqlite", `table_info table_xinfo table_list index_list index_info index_xinfo foreign_key_list foreign_key_check integrity_check quick_check`)
+	set(pragmaAlone, "sqlite", `table_list foreign_key_check integrity_check quick_check
+		application_id auto_vacuum automatic_index busy_timeout cache_size cache_spill cell_size_check checkpoint_fullfsync collation_list
+		compile_options data_version database_list defer_foreign_keys encoding foreign_keys freelist_count fullfsync function_list hard_heap_limit
+		ignore_check_constraints journal_mode journal_size_limit legacy_alter_table locking_mode max_page_count mmap_size module_list page_count
+		page_size pragma_list query_only read_uncommitted recursive_triggers reverse_unordered_selects schema_version secure_delete
+		soft_heap_limit synchronous temp_store threads trusted_schema user_version wal_autocheckpoint writable_schema`)
+	set(pragmaOf, "duckdb", `table_info storage_info`)
+	set(pragmaAlone, "duckdb", `show_tables show_tables_expanded show_databases database_list database_size version platform user_agent collations functions`)
+}
+
+// pragmaReads judges what follows PRAGMA: a listed name, on SQLite behind a schema and a dot, and at most one name or number
+// in parentheses.
+func pragmaReads(dialect string, up []string) bool {
+	if n := len(up); n > 0 && up[n-1] == ";" {
+		up = up[:n-1]
+	}
+	if dialect == "sqlite" && len(up) > 2 && up[1] == "." {
+		up = up[2:]
+	}
+	switch len(up) {
+	case 1:
+		return pragmaAlone[dialect][up[0]]
+	case 4:
+		return pragmaOf[dialect][up[0]] && up[1] == "(" && up[3] == ")"
 	}
 	return false
 }
