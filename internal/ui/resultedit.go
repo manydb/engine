@@ -111,13 +111,13 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 			nPK++
 		}
 	}
-	have, made := map[string]bool{}, map[string]bool{}
+	have, computed := map[string]bool{}, map[string]bool{}
 	for _, c := range m.cols {
-		made[c.Name] = c.Generated()
+		computed[c.Name] = c.Generated()
 	}
 	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
-		rv.grid.Cols[i].Filled, rv.grid.Cols[i].Made = filled[rv.grid.Cols[i].Name], made[rv.grid.Cols[i].Name]
+		rv.grid.Cols[i].Filled, rv.grid.Cols[i].Computed = filled[rv.grid.Cols[i].Name], computed[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
@@ -304,7 +304,7 @@ func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			return others
 		}
 		// refresh only this result in place so other results (and their edits) stay
-		rv.grid.DiscardPending()
+		rv.grid.AllSaved()
 		stmt, err := t.again(rv)
 		if err != nil {
 			return tea.Batch(others, t.ws.a.fail(fmt.Errorf("committed; %w", err)))

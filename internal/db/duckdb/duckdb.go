@@ -35,6 +35,7 @@ var engine = &sqlbase.Engine{
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
+	System:      systemSchemas,
 	Objects:     objects,
 	Columns:     columns,
 	Indexes:     indexes,
@@ -206,9 +207,16 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 	return out, nil
 }
 
+func systemSchemas(context.Context, *sqlbase.Session) ([]string, error) {
+	return []string{"information_schema", "pg_catalog"}, nil
+}
+
+// inCatalog is the database that schema $1 is in: DuckDB's own schemas are in one called system, readable from every other.
+const inCatalog = `database_name = CASE WHEN $1 IN ('information_schema', 'pg_catalog') THEN 'system' ELSE current_database() END`
+
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
 	res, err := s.Q(ctx, `SELECT table_name AS name, 'table' AS kind, estimated_size AS n FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
-		UNION ALL SELECT view_name, 'view', NULL FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
+		UNION ALL SELECT view_name, 'view', NULL FROM duckdb_views() WHERE `+inCatalog+` AND schema_name = $1 AND (NOT internal OR database_name = 'system')
 		UNION ALL SELECT sequence_name, 'sequence', NULL FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1
 		ORDER BY 2, 1`, schema)
 	if err != nil {
@@ -297,8 +305,8 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
 	res, err := s.Q(ctx, `SELECT column_name, data_type, is_nullable, column_default,
-		CASE WHEN row_number() OVER (ORDER BY column_index) = 1 THEN (SELECT sql FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2) END
-		FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY column_index`, ref.Schema, ref.Name)
+		CASE WHEN row_number() OVER (ORDER BY column_index) = 1 THEN (SELECT sql FROM duckdb_tables() WHERE `+inCatalog+` AND schema_name = $1 AND table_name = $2) END
+		FROM duckdb_columns() WHERE `+inCatalog+` AND schema_name = $1 AND table_name = $2 ORDER BY column_index`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
 	}
@@ -406,7 +414,7 @@ func notConstant(entry string) error {
 func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error) {
 	res, err := s.Q(ctx, `SELECT sql FROM (
 		SELECT sql, 0 AS o FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2
-		UNION ALL SELECT sql, 0 FROM duckdb_views() WHERE database_name = current_database() AND schema_name = $1 AND view_name = $2
+		UNION ALL SELECT sql, 0 FROM duckdb_views() WHERE `+inCatalog+` AND schema_name = $1 AND view_name = $2
 		UNION ALL SELECT sql, 0 FROM duckdb_sequences() WHERE database_name = current_database() AND schema_name = $1 AND sequence_name = $2
 		UNION ALL SELECT sql, 1 FROM duckdb_indexes() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2) ORDER BY o, sql`, ref.Schema, ref.Name)
 	if err != nil {

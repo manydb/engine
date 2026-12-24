@@ -224,7 +224,7 @@ func TestApplyUnknownOutcome(t *testing.T) {
 // #970: both grids know from the answer which columns take no value.
 func TestGeneratedColumnIsMarked(t *testing.T) {
 	r := toJSON(&db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "sum"}}}, "duckdb", []db.Column{{Name: "id", PK: true}, {Name: "sum", Extra: "GENERATED ALWAYS AS (id + 1) VIRTUAL"}})
-	if r.Columns[0].Made || !r.Columns[1].Made || !r.Columns[1].Auto {
+	if r.Columns[0].Computed || !r.Columns[1].Computed || !r.Columns[1].Auto {
 		t.Errorf("%+v", r.Columns)
 	}
 }

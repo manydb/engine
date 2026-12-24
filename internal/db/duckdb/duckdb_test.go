@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,23 @@ func TestCatalog(t *testing.T) {
 	sc, err := s.Schemas(ctx)
 	if err != nil || !reflect.DeepEqual(sc, []string{"main", "other"}) {
 		t.Errorf("schemas %v %v", sc, err)
+	}
+	for schema, view := range map[string]string{"pg_catalog": "pg_class", "information_schema": "tables"} { // DuckDB keeps them in another database
+		own, err := db.SystemSchemas(ctx, s)
+		if err != nil || !slices.Contains(own, schema) {
+			t.Errorf("system schemas %v %v", own, err)
+		}
+		ref := db.ObjRef{Schema: schema, Name: view, Kind: db.KindView}
+		objs, err := s.Objects(ctx, schema)
+		if err != nil || !slices.ContainsFunc(objs, func(o db.Object) bool { return o.ObjRef == ref }) {
+			t.Errorf("%s lists %v %v", schema, objs, err)
+		}
+		if cols, err := s.Columns(ctx, ref); err != nil || len(cols) == 0 {
+			t.Errorf("columns of %s.%s: %v %v", schema, view, cols, err)
+		}
+		if _, err := s.DDL(ctx, ref); err != nil {
+			t.Error(err)
+		}
 	}
 	objs, err := s.Objects(ctx, "")
 	if err != nil {

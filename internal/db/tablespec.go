@@ -20,6 +20,20 @@ type TableSpecer interface {
 	TableSpec(ctx context.Context, ref ObjRef) (*TableSpec, error)
 }
 
+// TableSettings are the properties of a table that are none of its columns, keys and indexes, read for a schema diff only; PlanTable
+// compares them when the new side is Exact. Engine: two of another Engine are compared in COMMENT and SEQUENCE alone, as they have
+// different ones. Is: by the planner's own word, which is also the LeftPart of one that has no statement; what a new table has
+// without a word is not there. "SEQUENCE id" are the options of the sequence that belongs to column id.
+type TableSettings struct {
+	Engine string
+	Is     map[string]string
+}
+
+// TableSettler is implemented by sessions whose tables have TableSettings; nil = not read.
+type TableSettler interface {
+	TableSettings(ctx context.Context, ref ObjRef) (*TableSettings, error)
+}
+
 // LeftOut is the error of PlanTable for an Exact new side when some parts of the change have no statement. A schema diff names them,
 // puts them into TableDef.Keep of both sides, and plans the rest.
 type LeftOut []LeftPart

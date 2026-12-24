@@ -30,7 +30,7 @@ func TestSidebarSelectionFollowsTheItem(t *testing.T) {
 	}
 }
 
-func TestM4SidebarShowColumnsAndSystemSchemas(t *testing.T) {
+func TestM4SidebarShowColumns(t *testing.T) {
 	h := newHarness(t, func(_ *config.Connection, c *config.Config) {
 		c.Sidebar.ShowColumns, c.Sidebar.SortColumns = true, true
 	})
@@ -43,14 +43,6 @@ func TestM4SidebarShowColumnsAndSystemSchemas(t *testing.T) {
 	}
 	h.press("space")
 	h.wantNot("· email")
-	s := h.a.ws().sb
-	if !s.keepSchema("public") || s.keepSchema("pg_catalog") || s.keepSchema("information_schema") {
-		t.Fatal("system schemas are hidden by default")
-	}
-	h.a.d.Cfg.Sidebar.LoadSystemSchemas = true
-	if !s.keepSchema("pg_catalog") {
-		t.Fatal("load_system_schemas shows them")
-	}
 }
 
 func TestM4SortSavedQueries(t *testing.T) {

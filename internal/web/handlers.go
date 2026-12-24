@@ -491,7 +491,11 @@ func (s *Server) schemas(ss *session, r *http.Request) (any, error) {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	l, err := ss.o.Sess.Schemas(ctx)
-	return map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}, err
+	out := map[string]any{"schemas": l, "current": ss.o.Sess.CurrentSchema()}
+	if err == nil && s.cfg().Sidebar.LoadSystemSchemas { // apart from the others: only the sidebar shows the server's own
+		out["system"], err = db.SystemSchemas(ctx, ss.o.Sess)
+	}
+	return out, err
 }
 
 func (s *Server) objects(ss *session, r *http.Request) (any, error) {
@@ -592,11 +596,11 @@ func (s *Server) object(ss *session, r *http.Request) (any, error) {
 // ---- rows, count, exec -------------------------------------------------------------
 
 type colJSON struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	PK   bool   `json:"pk,omitempty"`
-	Auto bool   `json:"auto,omitempty"` // the server gives a new row its value (db.ServerFills)
-	Made bool   `json:"made,omitempty"` // the server computes it and takes no value (db.Column.Generated)
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	PK       bool   `json:"pk,omitempty"`
+	Auto     bool   `json:"auto,omitempty"`     // the server gives a new row its value (db.ServerFills)
+	Computed bool   `json:"computed,omitempty"` // the server refuses a value for it (db.Column.Generated)
 }
 
 type resultJSON struct {
@@ -620,9 +624,9 @@ type resultJSON struct {
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
 func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
-	pk, made, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
+	pk, computed, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
-		made[c.Name] = c.Generated()
+		computed[c.Name] = c.Generated()
 		if c.PK {
 			pk[c.Name] = true
 		}
@@ -633,7 +637,7 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 		DurationMs: res.Duration.Milliseconds(), Truncated: res.Truncated,
 	}
 	for i, c := range res.Columns {
-		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name], Made: made[c.Name]}
+		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name], Computed: computed[c.Name]}
 	}
 	for i, row := range res.Rows {
 		cells := make([]*string, len(row))
@@ -701,7 +705,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && !db.SystemTables(ss.o.Sess.Caps().Dialect, req.Ref.Schema) && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}

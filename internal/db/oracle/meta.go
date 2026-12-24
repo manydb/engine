@@ -24,6 +24,19 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 	return out, nil
 }
 
+// systemSchemas is the rest of schemas: the users that Oracle made and maintains itself.
+func systemSchemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
+	res, err := s.Q(ctx, `SELECT username FROM all_users WHERE oracle_maintained = 'Y' AND username <> SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') ORDER BY username`)
+	if err != nil {
+		return nil, fmt.Errorf("list system schemas: %w", err)
+	}
+	out := make([]string, len(res.Rows))
+	for i, r := range res.Rows {
+		out[i] = sqlbase.Str(r[0])
+	}
+	return out, nil
+}
+
 var kinds = map[string]db.Kind{"TABLE": db.KindTable, "VIEW": db.KindView, "MATERIALIZED VIEW": db.KindMatView,
 	"PROCEDURE": db.KindProcedure, "FUNCTION": db.KindFunction, "SEQUENCE": db.KindSequence, "PACKAGE": db.KindPackage, "TRIGGER": db.KindTrigger, "TYPE": db.KindType}
 

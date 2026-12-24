@@ -599,9 +599,12 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if t.carry {
 			keep = t.grid.pendingRows()
 		}
+		spots := t.grid.landing()
 		t.fill(m.res)
 		t.carry, t.behind = false, false
-		if why := droppedEdits(t.grid.putBack(keep)); why != "" {
+		lost, gone := t.grid.putBack(keep)
+		t.grid.goToSpot(spots)
+		if why := droppedEdits(lost, gone); why != "" {
 			return t.ws.a.say("%s", why)
 		}
 		if said != nil {
@@ -693,9 +696,9 @@ func (t *tableTab) describeQuery() string {
 
 func (t *tableTab) fill(res *db.Result) {
 	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
-	types, made := map[string]string{}, map[string]bool{}
+	types, computed := map[string]string{}, map[string]bool{}
 	for _, c := range t.cols {
-		pk[c.Name], shared[c.Name], types[c.Name], made[c.Name] = c.PK, c.KeyNotUnique, c.Type, c.Generated()
+		pk[c.Name], shared[c.Name], types[c.Name], computed[c.Name] = c.PK, c.KeyNotUnique, c.Type, c.Generated()
 	}
 	cols := make([]gridCol, len(res.Columns))
 	for i, c := range res.Columns {
@@ -703,7 +706,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name], Made: made[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name], Computed: computed[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -744,7 +747,7 @@ func (t *tableTab) applyCols() {
 	}
 	for i := range t.grid.Cols {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
-			t.grid.Cols[i].Filled, t.grid.Cols[i].Made = filled[c.Name], c.Generated()
+			t.grid.Cols[i].Filled, t.grid.Cols[i].Computed = filled[c.Name], c.Generated()
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
 			t.grid.Cols[i].Place = c.PK && db.PlaceKey(t.ws.caps.Dialect, c.Name)
 			if t.grid.Cols[i].Type == "" {
@@ -1089,6 +1092,9 @@ func (t *tableTab) readOnly() error {
 	}
 	if t.ws.conn.ReadOnly {
 		return errors.New(db.ReadOnlyRefusal)
+	}
+	if t.system() {
+		return errors.New(db.SystemNote(t.ref.Schema))
 	}
 	if t.ref.Kind == db.KindTable && !t.ws.caps.NoEdit && t.cols != nil {
 		switch {
@@ -1537,8 +1543,8 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			if err != nil || t.closed {
 				return others
 			}
-			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
-			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
+			t.committing = true // until the reload lands (the apply itself is covered by w.applying)
+			t.grid.AllSaved()   // the server has them now; a second commit must not resend the INSERTs
 			return tea.Batch(t.load(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}

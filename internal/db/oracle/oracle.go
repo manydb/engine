@@ -43,6 +43,7 @@ var engine = &sqlbase.Engine{
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
+	System:      systemSchemas,
 	Objects:     objects,
 	Columns:     columns,
 	Indexes:     indexes,

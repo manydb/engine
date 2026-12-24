@@ -826,7 +826,7 @@ func TestColumnsGrowWithTheEdits(t *testing.T) {
 func TestGeneratedColumnTakesNoValue(t *testing.T) {
 	fresh := func() *Grid {
 		g := &Grid{Editable: true, W: 60, H: 5}
-		g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "sum", Type: "VARCHAR", Made: true, Filled: true}, {Name: "name", Type: "VARCHAR"}}, [][]any{{int64(1), "2x", "Ann x"}, {int64(2), "3x", "Bob x"}})
+		g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "sum", Type: "VARCHAR", Computed: true, Filled: true}, {Name: "name", Type: "VARCHAR"}}, [][]any{{int64(1), "2x", "Ann x"}, {int64(2), "3x", "Bob x"}})
 		return g
 	}
 	g := fresh()

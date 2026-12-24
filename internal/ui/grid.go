@@ -29,15 +29,15 @@ const (
 )
 
 type gridCol struct {
-	Name   string
-	Type   string
-	PK     bool
-	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
-	Place  bool // PK is the place of the row, see db.PlaceKey
-	Filled bool // the server gives a new row its value (db.ServerFills)
-	Made   bool // the server computes it from other columns and takes no value (db.Column.Generated)
-	Width  int
-	Sized  bool // the user chose Width, so new rows do not change it
+	Name     string
+	Type     string
+	PK       bool
+	Shared   bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Place    bool // PK is the place of the row, see db.PlaceKey
+	Filled   bool // the server gives a new row its value (db.ServerFills)
+	Computed bool // the server refuses a value for it (db.Column.Generated)
+	Width    int
+	Sized    bool // the user chose Width, so new rows do not change it
 }
 
 // A loaded row costs no copy until it is edited: Cur is the same slice as Orig and Dirty is nil until own gives the row its
@@ -83,6 +83,8 @@ type Grid struct {
 	NoStripes            bool      // table.alternating_rows = false
 	DecodeSpatial        bool      // table.decode_spatial: geometry bytes show as WKT
 	wktCache             map[wktKey]wktEntry
+	land                 []spot // see AllSaved
+	landRow              int
 	unsorted             []*gridRow // loaded order, kept while SortLocal has the rows sorted
 	untouched            bool       // no edit since the rows were loaded or discarded (every edit starts with snapshot): nothing is pending
 }
@@ -429,8 +431,8 @@ func sameValue(a, b any) bool {
 
 // fixed says why the cursor cell takes no value although the rows can be edited, nil when it takes one.
 func (g *Grid) fixed() error {
-	if g.col < len(g.Cols) && g.Cols[g.col].Made {
-		return fmt.Errorf("%s is a generated column: the server computes its value from the others", g.Cols[g.col].Name)
+	if g.col < len(g.Cols) && g.Cols[g.col].Computed {
+		return fmt.Errorf("%s is a generated column: the server computes its value", g.Cols[g.col].Name)
 	}
 	return nil
 }
@@ -446,7 +448,7 @@ func (g *Grid) beside(dir int) (r, c int, ok bool) {
 		case c < 0:
 			c, r = len(g.Cols)-1, r-1
 		}
-		if !g.Cols[c].Made {
+		if !g.Cols[c].Computed {
 			break
 		}
 	}
@@ -456,7 +458,7 @@ func (g *Grid) beside(dir int) (r, c int, ok bool) {
 // SetCell writes v into the cursor cell (pending until commit). Returns false when not editable.
 func (g *Grid) SetCell(v any) bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) || g.Cols[g.col].Made {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return false
 	}
 	g.snapshot()
@@ -475,7 +477,7 @@ func (g *Grid) SetCell(v any) bool {
 // is selected): one pending change per row, one undo step. fn returns false to leave a row alone.
 // Returns how many rows changed.
 func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
-	if !g.Editable || g.col >= len(g.Cols) || g.Cols[g.col].Made {
+	if !g.Editable || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return 0
 	}
 	type hit struct {
@@ -918,6 +920,8 @@ type pendingRow struct {
 	src   map[string]any // the same of gridRow.Src
 	rest  []db.KeyVal    // gridRow.Rest
 	doc   string
+	under string // of a new row: the key of the loaded row it stands under
+	cur   bool   // the cursor is on it
 }
 
 // rowKey is what tells a loaded row from the others, as Changes does. Behind a place there can be another row after a reload, so the
@@ -935,10 +939,21 @@ func (g *Grid) rowKey(r *gridRow) string {
 
 func (g *Grid) pendingRows() []pendingRow {
 	var out []pendingRow
+	under := map[*gridRow]*gridRow{}
+	var last *gridRow
+	for _, r := range g.Rows {
+		if r.State != rowNew {
+			last = r
+		} else if last != nil {
+			under[r] = last
+		}
+	}
 	for _, r := range g.changed() {
-		p := pendingRow{state: r.State, set: map[string]any{}, rest: r.Rest, doc: r.Doc}
+		p := pendingRow{state: r.State, set: map[string]any{}, rest: r.Rest, doc: r.Doc, cur: r == g.cur()}
 		if r.State != rowNew {
 			p.key = g.rowKey(r)
+		} else if u := under[r]; u != nil {
+			p.under = g.rowKey(u)
 		}
 		for c := range r.Dirty {
 			p.set[g.Cols[c].Name] = r.Cur[c]
@@ -959,6 +974,7 @@ func editsSince(now, was []pendingRow) (out []pendingRow) {
 	was = slices.Clone(was)
 	for _, p := range now {
 		i := slices.IndexFunc(was, func(o pendingRow) bool {
+			o.under, o.cur = p.under, p.cur // no edits
 			return o.state == p.state && (p.state == rowNew && reflect.DeepEqual(o, p) || p.state != rowNew && o.key == p.key)
 		})
 		if i < 0 {
@@ -983,8 +999,8 @@ func editsSince(now, was []pendingRow) (out []pendingRow) {
 	return out
 }
 
-// putBack marks the rows of a reloaded grid again. It returns how many changes have no row in it any more, and the columns
-// of values that have no column.
+// putBack marks the rows of a reloaded grid again. A new row stands under the row it stood under, or last when that one is gone. It
+// returns how many changes have no row in it any more, and the columns of values that have no column.
 func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 	if len(ps) == 0 {
 		return 0, nil
@@ -1000,24 +1016,35 @@ func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 		col[c.Name] = i
 	}
 	g.untouched = false
+	added := map[int][]*gridRow{} // the new rows, by the place of the row above them
+	var cur *gridRow
 	for _, p := range ps {
 		i, found := at[p.key]
 		if !found && p.state != rowNew {
 			lost++
 			continue
 		}
+		var r *gridRow
 		if p.state == rowNew {
-			r := &gridRow{Cur: make([]any, len(g.Cols)), State: rowNew, Doc: p.doc}
+			r = &gridRow{Cur: make([]any, len(g.Cols)), Dirty: map[int]bool{}, State: rowNew, Doc: p.doc}
 			for c := range r.Cur {
 				r.Cur[c] = db.Default
 				if p.src != nil {
 					r.Src = append(r.Src, p.src[g.Cols[c].Name])
 				}
 			}
-			i, g.Rows = len(g.Rows), append(g.Rows, r)
+			above, ok := at[p.under]
+			if !ok {
+				above = len(g.Rows) - 1
+			}
+			added[above] = append(added[above], r)
+		} else {
+			r = g.own(i)
+			r.State = p.state
 		}
-		r := g.own(i)
-		r.State = p.state
+		if p.cur {
+			cur = r
+		}
 		for _, kv := range p.rest {
 			if c, ok := col[kv.Col]; ok { // the column is shown now
 				r.Cur[c], r.Dirty[c] = kv.Val, true
@@ -1033,6 +1060,17 @@ func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 			}
 		}
 		g.grow(r)
+	}
+	if len(added) > 0 {
+		rows := added[-1]
+		for i, r := range g.Rows {
+			rows = append(append(rows, r), added[i]...)
+		}
+		g.Rows = rows
+	}
+	if cur != nil {
+		g.row = slices.Index(g.Rows, cur)
+		g.scroll()
 	}
 	slices.Sort(gone)
 	return lost, gone
@@ -1063,6 +1101,81 @@ func (g *Grid) BadCell() error {
 		}
 	}
 	return nil
+}
+
+// spot is what a row is found by once its changes are stored and the rows are read again: the text of its key columns, or of all
+// where no column is a key.
+type spot map[string]string
+
+func spotText(v any) string {
+	if db.IsNull(v) {
+		return "\x00" // no text of a value
+	}
+	return db.FormatValue(v)
+}
+
+// AllSaved drops the pending edits, which the server has now. The cursor goes where its row is when the rows are read again (landing).
+func (g *Grid) AllSaved() {
+	spots := g.cursorSpots()
+	g.DiscardPending()
+	g.land, g.landRow = spots, g.row
+}
+
+// landing is where the cursor goes in the rows read after a commit, nil when it was moved since.
+func (g *Grid) landing() (to []spot) {
+	if g.row == g.landRow {
+		to = g.land
+	}
+	g.land = nil
+	return to
+}
+
+// cursorSpots tells the row of the cursor, and when it cannot be told alone (the server makes its key) the loaded row it stands under.
+func (g *Grid) cursorSpots() (out []spot) {
+	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK })
+	add := func(r *gridRow) {
+		s := spot{}
+		for i, c := range g.Cols {
+			if pk && !c.PK {
+				continue
+			}
+			if isSpecial(r.Cur[i]) && !db.IsNull(r.Cur[i]) {
+				return
+			}
+			s[c.Name] = spotText(r.Cur[i])
+		}
+		out = append(out, s)
+	}
+	for i := g.row; i >= 0 && i < len(g.Rows); i-- {
+		if r := g.Rows[i]; i == g.row || r.State != rowNew {
+			if add(r); r.State != rowNew {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// goToSpot puts the cursor on the first of the spots that is among the rows, and leaves it where it is when none is.
+func (g *Grid) goToSpot(spots []spot) {
+	for _, s := range spots {
+		cols, found := []int{}, map[string]bool{}
+		for i, c := range g.Cols {
+			if _, ok := s[c.Name]; ok {
+				cols, found[c.Name] = append(cols, i), true
+			}
+		}
+		if len(cols) == 0 || len(found) != len(s) {
+			continue
+		}
+		if i := slices.IndexFunc(g.Rows, func(r *gridRow) bool {
+			return !slices.ContainsFunc(cols, func(c int) bool { return spotText(r.Cur[c]) != s[g.Cols[c].Name] })
+		}); i >= 0 {
+			g.row = i
+			g.scroll()
+			return
+		}
+	}
 }
 
 func (r *gridRow) orig(c int) any {
@@ -1671,7 +1784,7 @@ func (g *Grid) PasteRows(data [][]any) bool {
 		dirty := map[int]bool{}
 		for c := range cur {
 			cur[c] = db.Default
-			if c < len(rec) && rec[c] != db.Default && !g.Cols[c].Made {
+			if c < len(rec) && rec[c] != db.Default && !g.Cols[c].Computed {
 				cur[c], dirty[c] = clipValue(rec[c]), true
 			}
 		}
@@ -1695,7 +1808,7 @@ func (g *Grid) PasteCells(data [][]any) bool {
 	for _, rec := range data {
 		wide = max(wide, len(rec))
 	}
-	if !slices.ContainsFunc(g.Cols[min(c0, len(g.Cols)):min(c0+wide, len(g.Cols))], func(c gridCol) bool { return !c.Made }) {
+	if !slices.ContainsFunc(g.Cols[min(c0, len(g.Cols)):min(c0+wide, len(g.Cols))], func(c gridCol) bool { return !c.Computed }) {
 		return false
 	}
 	g.snapshot()
@@ -1709,7 +1822,7 @@ func (g *Grid) PasteCells(data [][]any) bool {
 			if c >= len(g.Cols) {
 				break
 			}
-			if g.Cols[c].Made {
+			if g.Cols[c].Computed {
 				continue
 			}
 			row := g.own(r)
@@ -1902,7 +2015,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		}
 		raw := db.FormatValue(row.Cur[c]) // not cellText: that folds line breaks
 		if v, ok := s.replaceIn(raw, with); ok && v != raw {
-			if g.Cols[c].Made || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
+			if g.Cols[c].Computed || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
 				skipped++
 				return
 			}

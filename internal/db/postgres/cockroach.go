@@ -32,9 +32,6 @@ func crdbVersion(full string) string {
 	return full
 }
 
-// crdbSchemaFilter leaves CockroachDB's virtual schemas out of the sidebar.
-const crdbSchemaFilter = ` AND nspname NOT IN ('crdb_internal', 'pg_extension')`
-
 // crdbHidden names the NOT VISIBLE columns (the implicit rowid of a table without a primary key): SELECT *
 // does not return them, so listing them would offer a key the grid never has.
 func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]bool, error) {
@@ -512,7 +509,7 @@ func crdbSayPlace(plan []db.Statement, n *db.TableDef) {
 	}
 }
 
-func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
+func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint, settings ...db.Statement) ([]db.Statement, error) {
 	var body []db.Statement
 	var err error
 	if crdbNeedsRebuild(o, n) {
@@ -522,13 +519,14 @@ func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, p
 		crdbOwnIndexes(body, o)
 		crdbSayPlace(body, n)
 	}
-	if err != nil || len(body) == 0 {
+	if err != nil || len(body)+len(settings) == 0 {
 		return body, err
 	}
 	var after []db.Statement // triggers: they run after the transaction and its locks
 	for len(body) > 0 && strings.HasSuffix(body[len(body)-1].Display, crdbAfterCommit) {
 		after, body = append([]db.Statement{body[len(body)-1]}, after...), body[:len(body)-1]
 	}
+	body = append(body, settings...)
 	pre, post := []db.Statement{crdbLock(o.Schema, o.Name, false)}, []db.Statement{crdbLock(n.Schema, n.Name, true)}
 	touched := crdbTouched(body, qname(o.Schema, o.Name)) // tables whose foreign keys the rebuild re-creates
 	for _, t := range crdbReferenced(append(slices.Clone(body), after...)) {
