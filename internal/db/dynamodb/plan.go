@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,7 +63,7 @@ func (s *session) planMeta(table string) (*tableMeta, error) {
 // NULL stores a DynamoDB NULL attribute; DEFAULT removes the attribute (UPDATE) or leaves it out (INSERT).
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
-	stored, unread := s.storedTypes(changes)
+	stored, items, unread := s.storedTypes(changes)
 	for i, c := range changes {
 		if c.Kind == db.Insert && c.Like != "" {
 			var err error
@@ -85,6 +86,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			}
 		}
 		s.mu.Unlock()
+		if err == nil && len(c.Seen)+len(c.Unseen) > 0 {
+			err = compareLoaded(&st, c, items[i], i+1)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -170,11 +174,12 @@ func guessRefused(m *tableMeta, c db.Change, cause error) error {
 // storedTypes reads the types of the attributes that each update replaces, so that '77' stays a string in a table where
 // other items hold a number there. An entry is nil for other changes, and when the item could not be read; unread then says why.
 // The limit is short because the terminal UI plans on its event loop.
-func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unread []error) {
-	out, unread = make([]map[string]string, len(changes)), make([]error, len(changes))
+// items are the attributes themselves, with those that the change compares (db.Change.Seen).
+func (s *session) storedTypes(changes []db.Change) (out []map[string]string, items []map[string]types.AttributeValue, unread []error) {
+	out, items, unread = make([]map[string]string, len(changes)), make([]map[string]types.AttributeValue, len(changes)), make([]error, len(changes))
 	cl := s.client()
 	if cl == nil { // planning without a server (unit tests)
-		return out, unread
+		return out, items, unread
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -182,7 +187,7 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 	sem := make(chan struct{}, 8)
 	for i, c := range changes {
 		m, err := s.planMeta(c.Name)
-		if c.Kind != db.Update || err != nil {
+		if c.Kind == db.Insert || c.Kind == db.Delete && len(c.Seen) == 0 || err != nil {
 			continue
 		}
 		key := map[string]types.AttributeValue{}
@@ -200,6 +205,16 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 		for _, kv := range c.Set {
 			ph = append(ph, e.name(kv.Col))
 		}
+		for _, kv := range c.Seen {
+			if !slices.ContainsFunc(c.Set, func(x db.KeyVal) bool { return x.Col == kv.Col }) {
+				ph = append(ph, e.name(kv.Col))
+			}
+		}
+		for _, k := range m.keys() { // so that an item without any of the others is not taken for none
+			if len(c.Seen) > 0 && !slices.ContainsFunc(c.Set, func(x db.KeyVal) bool { return x.Col == k }) {
+				ph = append(ph, e.name(k))
+			}
+		}
 		if len(key) != len(m.keys()) || len(ph) == 0 {
 			continue // planOne says what is wrong
 		}
@@ -213,6 +228,9 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 				unread[i] = wrap("read the item", err)
 				return
 			}
+			if items[i] = got.Item; items[i] == nil {
+				items[i] = map[string]types.AttributeValue{}
+			}
 			own := map[string]string{}
 			for n, v := range got.Item {
 				if t := typeName(v); t != "NULL" {
@@ -223,7 +241,7 @@ func (s *session) storedTypes(changes []db.Change) (out []map[string]string, unr
 		}()
 	}
 	wg.Wait()
-	return out, unread
+	return out, items, unread
 }
 
 func (b *pb) where(m *tableMeta, key []db.KeyVal, table string) error {

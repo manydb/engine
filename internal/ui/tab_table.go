@@ -1453,6 +1453,7 @@ func (t *tableTab) draft() (*draft, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.cols, ch); err != nil {
 		return nil, err
 	}
+	ch = db.CheckChanged(t.ws.caps.Dialect, t.ws.a.d.Cfg.Table.CheckChanged, ch, t.cols)
 	sess := t.ws.sess
 	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
 }
