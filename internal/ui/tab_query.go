@@ -63,6 +63,7 @@ type queryTab struct {
 	running bool
 	cancel  context.CancelFunc
 	queue   []db.Stmt
+	before  string // the statement of this run that was sent last
 	batch   int
 	started time.Time
 	limit   int
@@ -413,6 +414,7 @@ type queryDoneMsg struct {
 	pinned db.Session // BEGIN pinned a connection for this statement (adoptPin takes it)
 	on     string     // the database it ran on: the tab may have a connection of its own
 	cursor db.Cursor  // the rest of a cut result, still open
+	note   string     // what was done about a failure (db.DropFailedCopy)
 }
 
 // drop closes what a result nobody will show has open.
@@ -523,7 +525,7 @@ func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
 	t.running, t.queue, t.res, t.rc, t.status, t.firstErr = true, stmts, keep, max(0, len(keep)-1), "", -1
-	t.override = 0
+	t.override, t.before = 0, ""
 	_, pinnable := t.ws.sess.(db.Pinner)
 	// BEGIN on the pool would end with this statement: the tab gets its own connection until COMMIT / ROLLBACK. A batch
 	// with SET or a temporary table in it gets one for as long as it runs.
@@ -544,7 +546,8 @@ func (t *queryTab) next() tea.Cmd {
 		return tea.Batch(t.releaseAutoPin(), t.closeSlowPrompt())
 	}
 	s := t.queue[0]
-	t.queue, t.at = t.queue[1:], s
+	before := t.before
+	t.queue, t.at, t.before = t.queue[1:], s, s.Text
 	ctx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
 	ws, sess, batch, tab, limit, gen := t.ws, t.sess(), t.batch, t.id, t.limit, t.ws.gen
@@ -578,6 +581,9 @@ func (t *queryTab) next() tea.Cmd {
 			return err
 		})
 		done.took, done.on = time.Since(start), sess.CurrentDatabase()
+		if done.err != nil {
+			done.note = db.DropFailedCopy(sess, before, s.Text)
+		}
 		return wsMsg{ws: ws.id, tab: tab, gen: gen, msg: done}
 	}
 }
@@ -730,6 +736,7 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 	if d := t.ws.caps.Dialect; m.err != nil && len(t.queue) > 0 && db.HaltsRun(d, m.stmt.Text) {
 		left, t.queue = db.NotRun(d, m.stmt.Text, len(t.queue)), nil
 	}
+	left = strings.TrimSpace(left + "\n" + m.note)
 	if t.sum != nil && t.replace < 0 {
 		return t.summaryStep(m, left)
 	}
@@ -1399,6 +1406,12 @@ func tookStr(d time.Duration) string {
 func plural(n int, word string) string {
 	if n == 1 {
 		return "1 " + word
+	}
+	switch end := word[len(word)-1:]; {
+	case end == "s" || end == "x" || strings.HasSuffix(word, "ch") || strings.HasSuffix(word, "sh"):
+		word += "e"
+	case end == "y" && !strings.ContainsAny(word[len(word)-2:], "aeou"):
+		word = word[:len(word)-1] + "ie"
 	}
 	return fmt.Sprintf("%d %ss", n, word)
 }

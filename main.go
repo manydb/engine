@@ -145,7 +145,7 @@ func run() error {
 		fmt.Println(msg)
 		return nil
 	case *setPass:
-		return setPasscode(os.Stdout)
+		return setPasscode(os.Stdout, *cfgPath)
 	case alertSecretSet:
 		return setAlertSecret(os.Stdout, os.Stdin, *cfgPath, *alertSecret)
 	case themeInstSet:

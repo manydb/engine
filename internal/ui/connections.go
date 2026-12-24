@@ -4,6 +4,7 @@ package ui
 
 import (
 	tea "charm.land/bubbletea/v2"
+	"fmt"
 )
 
 // runAppAction handles the actions that work with or without a workspace. It reports whether it took the action.
@@ -51,7 +52,7 @@ func (a *App) closeOthers() tea.Cmd {
 		return a.did("closed %s", plural(n, "connection"))
 	}
 	if dirty > 0 {
-		a.push(&confirmDlg{title: "Close the other connections?", lines: []string{plural(dirty, "of them") + " have unsaved changes that will be lost."}, yes: "Close", danger: true, onYes: do})
+		a.push(&confirmDlg{title: "Close the other connections?", lines: []string{fmt.Sprintf("%d of them have unsaved changes that will be lost.", dirty)}, yes: "Close", danger: true, onYes: do})
 		return nil
 	}
 	a.push(&confirmDlg{title: "Close the other connections?", lines: []string{"Keeps " + cur.conn.Name + " and closes the " + plural(len(a.wss)-1, "other") + "."}, yes: "Close", onYes: do})
