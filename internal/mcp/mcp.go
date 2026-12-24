@@ -308,10 +308,17 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 		err = guard.Because(ctx, err)
 		e := Entry{Token: name, Tool: tool, Connection: conn, SQL: redact(sql)}
-		if err != nil {
+		var half *halfWay
+		if errors.As(err, &half) {
+			e.Err = redact(guard.Because(ctx, errors.New(half.text(false, 0))).Error())
+		} else if err != nil {
 			e.Err = redact(err.Error())
 		}
 		s.record(e)
+		if half != nil { // an error with fields: they say all that the text says, for a client that reads only them
+			text := guard.Because(ctx, errors.New(half.text(true, maxValue/2))).Error()
+			return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: text}}, StructuredContent: half.fields(maxValue / 2)}, nil, nil
+		}
 		if err != nil {
 			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
@@ -484,9 +491,9 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 				}
 				defer done()
 				var last *db.Result
-				for _, st := range stmts {
+				for i, st := range stmts {
 					if last, err = runner.Exec(ctx, st.Text, s.cfg.General.RowLimit); err != nil {
-						return nil, err
+						return nil, failedRead(stmts, i, err)
 					}
 				}
 				return answer(last, "", dialect), nil
@@ -494,7 +501,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		}
 	}
 	sdk.AddTool(srv, tool("execute_read_query", "Run read-only statement(s) on an open connection (call open_connection first). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large.", reads), exec("execute_read_query", false))
-	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
+	sdk.AddTool(srv, tool("execute_query", "Run statement(s) on an open connection (needs a read-write or full token; a write may wait for the user's approval). Only the last statement's result is returned, cut at the configured row limit, at about 1 MB of rows and at 64 KB of a value: truncated is then true, and notice says how to get the rest of what was too large. When that statement answers with several results (a procedure, a batch), the ones after the first are in more_results. The statements of one call share one connection; a transaction must begin and commit in the same call, one left open is rolled back. Without a transaction each statement is saved by itself: when one fails, the ones before it stay saved, and the error says which one failed, what is saved and what was not run.", &sdk.ToolAnnotations{DestructiveHint: &yes}), exec("execute_query", true))
 	s.addStoreTools(srv, tok, run)
 	return srv
 }
