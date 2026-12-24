@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/crashlog"
+	"manydb/internal/guard"
+	"manydb/internal/safemode"
 	"manydb/internal/store"
 )
 
@@ -204,17 +208,38 @@ func (a *App) saveQuery(folder, name string, kws []string, sql string, then func
 }
 
 // readHistory reads the history list of the sidebar again, and searches it again for the text of the filter.
+// Until the answer is there the list stays as it is.
 func (s *sidebar) readHistory() tea.Cmd {
+	s.histOld = s.histBusy // read again after the one that is on its way
+	if s.histBusy {
+		return nil
+	}
+	s.histBusy = true
 	var es []store.HistoryEntry
 	hist, conn := s.w.a.d.Hist, s.w.conn.Name
 	return s.w.a.offLoop("history", func() error { es, _ = hist.List(conn, "", histLimit+1); return nil }, func(error) tea.Cmd {
-		s.hist, s.histMore = es[:min(len(es), histLimit)], len(es) > histLimit
+		id, moved := s.selectedID(), s.sel > 0
+		s.hist, s.histMore, s.histBusy = es[:min(len(es), histLimit)], len(es) > histLimit, false
+		if s.tab == 2 && moved { // as readPast: the cursor stays on its entry, or on the newest one
+			s.selectID(id)
+		}
 		if s.tab != 2 || s.past == nil {
 			return nil
 		}
 		s.past.text = "" // its answer is out of date
 		return s.findInHistory()
 	})
+}
+
+// followHistory reads the list again where the History tab is open and something ran since, once for all that one message added.
+func (a *App) followHistory() tea.Cmd {
+	var cmds []tea.Cmd
+	for _, w := range a.wss {
+		if w.sb.tab == 2 && w.sb.histOld && !w.sb.histBusy {
+			cmds = append(cmds, w.sb.readHistory())
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 // ---- connections ------------------------------------------------------------------------
@@ -257,7 +282,7 @@ func (a *App) storeConns(next []config.Connection, first func() error, done func
 		}
 		a.d.Conns = next
 		kept := a.listChanged(before, after)
-		moved := a.followConns(after)
+		moved := a.followConns(after, false)
 		return tea.Batch(done(nil), kept, moved())
 	})
 }
@@ -281,42 +306,213 @@ func (a *App) listChanged(before, after []config.Connection) tea.Cmd {
 	return nil
 }
 
+// renamed gives the open workspaces of the connection from its new name. The log of the state has it too, unless it could not
+// be written.
 func (a *App) renamed(from, to string) {
 	for _, w := range a.wss {
+		w.nameNow()
 		if w.conn.Name == from {
 			w.conn.Name = to
 		}
 	}
 }
 
-// followConns makes the open workspaces follow the list of connections, which was was and is a.d.Conns now: another program
-// may have renamed one. A workspace whose connection was deleted, or leads elsewhere now, gets a name no connection has
-// (as a session of the browser does): what it stores from here on is not for the connection that has its name now. said
-// tells of the ones that stay open.
-func (a *App) followConns(was []config.Connection) (said func() tea.Cmd) {
-	if from, to := store.Renamed(was, a.d.Conns); to != "" {
-		a.renamed(from, to)
-	}
-	edited := ""
+// nameNow brings the name of the workspace's connection up to date with what this or another program renamed. A name that a
+// new connection has taken since is not followed there: what the old one had was put aside, and so is the workspace.
+func (w *Workspace) nameNow() {
+	w.conn.Name, w.renames = w.a.d.State.NameNow(w.conn.Name, w.renames)
+}
+
+// followConns makes the open workspaces follow the list of connections, which was was and is a.d.Conns now: this or another
+// program (outside) may have renamed, changed or deleted one. A workspace whose connection was deleted, or leads elsewhere now,
+// gets a name no connection has (as a session of the browser does): what it stores from here on is not for the connection that
+// has its name now. The others take over a stricter safe mode, read_only and masks. said tells of what changed in them.
+func (a *App) followConns(was []config.Connection, outside bool) (said func() tea.Cmd) {
+	from, to := store.Renamed(was, a.d.Conns)
+	var news []string
 	for _, w := range a.wss {
-		c, ok := a.connByName(w.conn.Name)
-		if w.saved == nil || ok && config.OpensLike(*w.saved, c) {
+		if w.saved == nil {
 			continue
 		}
-		w.saveTabs() // what is in them so far was written for the connection of that name
-		if name := w.conn.Name; ok {
-			edited = name
-		} else {
-			w.left = name
+		had := w.conn.Name
+		w.nameNow()
+		c, ok := a.connByName(w.conn.Name)
+		if to, renamed := a.connByName(to); !ok && renamed && w.conn.Name == from && config.SamePlace(*w.saved, to) { // by hand, in the file: no log has it
+			w.conn.Name, c, ok = to.Name, to, true
 		}
-		w.conn.Name, w.saved = store.Aside(w.conn.Name), nil
+		if ok && config.SamePlace(*w.saved, c) {
+			if outside && w.conn.Name != had {
+				news = append(news, fmt.Sprintf("%s is called %s now", had, w.conn.Name))
+			}
+			if s := w.tighten(c); s != "" {
+				news = append(news, fmt.Sprintf("%s was changed: %s", c.Name, s))
+			}
+			w.saved = &c
+			continue
+		}
+		if ok || !outside {
+			w.saveTabs() // what is in them so far was written for the connection of that name
+		}
+		switch {
+		case ok:
+			did := "saved " + had
+			if outside {
+				did = had + " was changed and leads elsewhere now"
+			}
+			news = append(news, did+"; its open workspace stays on the place before, under a name of its own: connect again for the new one")
+		case outside:
+			news = append(news, fmt.Sprintf("%s was deleted: its open workspace goes on under a name of its own, and what it stores is not kept for the connection", had))
+		}
+		if !ok {
+			w.left = had
+		}
+		if w.saved = nil; ok || w.conn.Name == had {
+			w.conn.Name = store.Aside(w.conn.Name)
+		}
 	}
 	return func() tea.Cmd {
-		if edited == "" {
-			return nil
+		cmd := a.reread()
+		if len(news) == 0 {
+			return cmd
 		}
-		return a.say("saved %s; its open workspace stays on the place before, under a name of its own: connect again for the new one", edited)
+		slices.Sort(news)
+		m := strings.Join(slices.Compact(news), "  ·  ")
+		cmd = tea.Batch(cmd, a.say("%s", m))
+		if outside { // the key that led here may have a message of its own
+			a.trouble = m
+		}
+		return cmd
 	}
+}
+
+// reread loads the tables again that were read before tighten changed the rules, except where edits wait.
+func (a *App) reread() tea.Cmd {
+	var cmds []tea.Cmd
+	for _, w := range a.wss {
+		if !w.reread {
+			continue
+		}
+		w.reread = false
+		for _, t := range w.tabs {
+			if tt, ok := t.(*tableTab); ok && !tt.creating && !tt.keepsEdits() {
+				cmds = append(cmds, tt.load())
+			}
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// tighten takes over what the saved connection guards more strictly than the open workspace does, and says what. The other way
+// round nothing changes: a workspace keeps what it was opened with.
+func (w *Workspace) tighten(c config.Connection) string {
+	var what []string
+	lvl, _ := safemode.Parse(orDefault(c.SafeMode, w.a.d.Cfg.General.DefaultSafeMode))        // an unknown one is Safe Mode 2
+	if s := safemode.Stricter(w.level, lvl); s != w.level && c.SafeMode != w.saved.SafeMode { // else it was lowered here, for this session only
+		w.level, w.conn.SafeMode = s, string(s)
+		what = append(what, "its workspace is on "+s.Label()+" now")
+	}
+	conn, masked := w.conn, 0
+	conn.Mask = slices.Clone(conn.Mask)
+	for _, m := range c.Mask {
+		if !slices.Contains(conn.Mask, m) {
+			conn.Mask = append(conn.Mask, m)
+			masked++
+		}
+	}
+	locked := c.ReadOnly && !conn.ReadOnly
+	if conn.ReadOnly = conn.ReadOnly || c.ReadOnly; masked == 0 && !locked {
+		return strings.Join(what, ", ")
+	}
+	if locked {
+		what = append(what, "its workspace is read-only now")
+	}
+	if masked > 0 {
+		what = append(what, plural(masked, "more mask")+" for its columns")
+	}
+	if sess, err := guard.Again(w.sess, conn); err == nil { // else the rules are not valid, and the list was not loaded
+		o := *w.o
+		o.Sess = sess
+		w.o, w.sess, w.conn = &o, sess, conn
+	}
+	w.closeSide()
+	if w.reread = true; masked > 0 { // rows on their way were read without the masks
+		w.forget(nil)
+	}
+	for _, t := range w.tabs {
+		if q := queryOf(t); q != nil {
+			if q.pin != nil {
+				if pin, err := guard.Again(q.pin, conn); err == nil {
+					q.pin = pin
+				}
+			}
+			if masked > 0 && !q.running && !q.pendingResults() {
+				q.closeCursors()
+				q.res, q.rc, q.focusResults = nil, 0, false
+			}
+		}
+	}
+	return strings.Join(what, ", ")
+}
+
+// connFiles are the files the list of connections comes from: connections.toml, and the ones of the [[source]] folders.
+func (a *App) connFiles() []string {
+	files := []string{a.d.ConnPath}
+	for _, c := range a.d.Conns {
+		if c.Source != "" && !slices.Contains(files, c.Source) {
+			files = append(files, c.Source)
+		}
+	}
+	return files
+}
+
+// connSettles is how long a connection that is gone from the file may still turn up in the log of renames: another program
+// writes the two one after the other.
+var connSettles = time.Second
+
+// lookAgain reads the connections again when another program changed them, before what the user does next goes by the old ones.
+// shortcut: a new file in a [[source]] folder is found with the next change of the others.
+func (a *App) lookAgain() tea.Cmd {
+	again := a.reread()
+	if a.d.ConnPath == "" || a.connsBusy || !a.inWS && len(a.overlays) > 0 { // a form that is open was filled from the list as it is
+		return again
+	}
+	var stamp string
+	var last time.Time
+	for _, f := range a.connFiles() {
+		st, err := os.Stat(f)
+		if err != nil {
+			continue
+		}
+		stamp += fmt.Sprintf("%s|%d|%d;", f, st.ModTime().UnixNano(), st.Size())
+		if st.ModTime().After(last) {
+			last = st.ModTime()
+		}
+	}
+	if stamp == a.connStamp || stamp == "" {
+		return again
+	}
+	cs, err := config.LoadAllConnections(a.d.ConnPath, a.d.Cfg.Sources)
+	if err != nil {
+		a.connStamp = stamp
+		return a.fail(fmt.Errorf("the connections were changed and cannot be read, so the list stays as it was: %w", err))
+	}
+	if there := func(c config.Connection) bool { return c.Name == a.d.Typed }; slices.ContainsFunc(cs, there) {
+		a.d.Typed = "" // saved since
+	} else if i := slices.IndexFunc(a.d.Conns, there); i >= 0 {
+		cs = append(cs, a.d.Conns[i])
+	}
+	for _, w := range a.wss {
+		name, _ := a.d.State.NameNow(w.conn.Name, w.renames)
+		if there := func(c config.Connection) bool { return c.Name == name }; w.saved != nil && !slices.ContainsFunc(cs, there) && name == w.conn.Name && time.Since(last) < connSettles {
+			return nil // see connSettles; the next key looks again
+		}
+	}
+	was := a.d.Conns
+	a.connStamp, a.d.Conns = stamp, cs
+	if from, to := store.Renamed(was, cs); to != "" && a.sched != nil {
+		a.sched.Renamed(from, to)
+	}
+	return a.followConns(was, true)()
 }
 
 // closeLeft closes the workspaces that the deleted connections names left open, but not one that began to send something

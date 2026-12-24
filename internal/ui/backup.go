@@ -4,11 +4,13 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -159,7 +161,7 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			return w.a.fail(err)
 		}
 		shown := backup.Display(cmd)
-		var onFail func() tea.Cmd
+		var onFail func(why string) tea.Cmd
 		run := func() tea.Cmd {
 			out := backup.OutputPath(o) // the file actually written, after the name pattern is expanded
 			w.jobFile = out
@@ -185,12 +187,12 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			return nil
 		}
 		if newDB != "" {
-			onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
+			onFail = func(why string) tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
 				return w.planThen(func(sess db.Session) ([]db.Statement, error) {
 					return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
 				}, func(drop []db.Statement) tea.Cmd {
 					send := w.sender()
-					w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
+					w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{why + " This drops the database with everything in it:"}, stmtTexts(drop)...), yes: "Drop", danger: true,
 						onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
 					return nil
 				})
@@ -347,7 +349,7 @@ func (w *Workspace) commonOptions(f *formDlg, restore bool, v map[string]string)
 type backupRunDlg struct {
 	w       *Workspace
 	title   string
-	lines   []string
+	out     backup.Output
 	back    int // lines scrolled up from the newest
 	running bool
 	ok      bool
@@ -355,13 +357,31 @@ type backupRunDlg struct {
 	reveal  string // the file to show in the file manager when the backup succeeded
 }
 
-const backupKeep = 2000
-
+// add keeps a line; it may be called off the UI loop, and never waits for it.
 func (d *backupRunDlg) add(s string) {
-	d.lines = append(d.lines, cleanReply(s)) // tool output and errors can echo object names carrying ANSI / OSC sequences
-	if len(d.lines) > backupKeep {
-		d.lines = d.lines[len(d.lines)-backupKeep:]
-	}
+	d.out.Add(cleanReply(s)) // tool output and errors can echo object names carrying ANSI / OSC sequences
+}
+
+// follow draws the dialog again while lines come in, ten times a second at most, until stop is called.
+func (d *backupRunDlg) follow(report func(func() tea.Cmd)) (stop func()) {
+	over, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		t := time.NewTicker(100 * time.Millisecond)
+		defer t.Stop()
+		for shown := 0; ; {
+			select {
+			case <-over:
+				return
+			case <-t.C:
+			}
+			if n := d.out.Count(); n != shown {
+				shown = n
+				report(func() tea.Cmd { return nil })
+			}
+		}
+	}()
+	return func() { close(over); <-gone }
 }
 
 func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
@@ -406,13 +426,16 @@ func (d *backupRunDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 
 func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 	w, vis := min(maxW-4, 110), max(4, maxH-8)
-	var all []string
-	for _, l := range d.lines {
-		all = append(all, wrapText(l, w-4)...)
+	lines := d.out.Lines()
+	var up []string // from the newest line up, only as far as it is shown
+	for i := len(lines) - 1; i >= 0 && len(up)-vis < d.back; i-- {
+		parts := wrapText(lines[i], w-4)
+		slices.Reverse(parts)
+		up = append(up, parts...)
 	}
-	d.back = clamp(d.back, 0, max(0, len(all)-vis))
-	end := len(all) - d.back
-	body := all[max(0, end-vis):end]
+	d.back = clamp(d.back, 0, max(0, len(up)-vis))
+	body := up[d.back:min(len(up), d.back+vis)]
+	slices.Reverse(body)
 	hint := "↑↓ PgUp/PgDn: scroll"
 	switch {
 	case d.running:
@@ -426,20 +449,19 @@ func (d *backupRunDlg) View(th Theme, maxW, maxH int) string {
 }
 
 // runBackup runs cmd as the workspace job and streams its output into a backupRunDlg.
-func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func() tea.Cmd) tea.Cmd {
+func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore bool, onFail func(why string) tea.Cmd) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		w.jobFile = ""
 		return w.a.fail(err)
 	}
-	d := &backupRunDlg{w: w, title: verb + " " + name, running: true, lines: []string{cleanReply("$ " + backup.Display(cmd)), ""}}
+	d := &backupRunDlg{w: w, title: verb + " " + name, running: true}
+	d.add("$ " + backup.Display(cmd))
+	d.add("")
 	d.stops = "The tool is stopped. What it restored so far stays in the database."
 	if !restore {
 		d.reveal, d.stops = out, "The tool is stopped and no file is written."
 	}
 	w.a.push(d)
-	add := func(s string) func() tea.Cmd {
-		return func() tea.Cmd { d.add(s); return nil }
-	}
 	finish := func(ok bool, line string) func() tea.Cmd {
 		return func() tea.Cmd { d.add(line); d.running, d.ok = false, ok; return nil }
 	}
@@ -447,23 +469,29 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		if restore { // the tool's DROP TABLE would wait for the lock of our own open result
 			db.YieldCursors(db.CursorServer(w.conn))
 		}
-		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, func(line string) { report(add(line)) }))
+		stop := d.follow(report)
+		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, d.add))
+		stop()
 		if restore { // also after an error: a part may be there
 			report(func() tea.Cmd { w.forget(nil); return w.sb.load() })
 		}
 		switch {
+		case err == nil:
+			report(finish(true, "✓ done"))
 		case ctx.Err() != nil:
 			report(finish(false, "-- "+err.Error()))
 			if onFail != nil { // a cancelled restore into a new database leaves it behind too: offer the same cleanup
-				report(onFail)
-			}
-		case err != nil:
-			report(finish(false, "✗ "+err.Error()))
-			if onFail != nil {
-				report(onFail)
+				report(func() tea.Cmd { return onFail("The restore was stopped.") })
 			}
 		default:
-			report(finish(true, "✓ done"))
+			report(finish(false, "✗ "+err.Error()))
+			if onFail != nil {
+				why := "The restore failed."
+				if errors.Is(err, backup.ErrPartly) {
+					why = "Not everything was restored."
+				}
+				report(func() tea.Cmd { return onFail(why) })
+			}
 		}
 		return err
 	}, func() (string, tea.Cmd) { return verb + " finished: " + name, nil })

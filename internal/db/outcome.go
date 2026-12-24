@@ -75,16 +75,25 @@ func FailedAt(i int, err error, answered bool) error {
 	return StoppedAt(i, err)
 }
 
-// SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
-// nil: none is, or it is not known. A change is saved when all of its statements are.
-func SavedChanges(stmts []Statement, err error) []bool {
+// Done is the places of the statements that are saved after a commit that ended with err, as far as the driver knows them.
+func Done(err error) map[int]bool {
 	var p *partlyApplied
 	if !errors.As(err, &p) {
 		return nil
 	}
-	done := map[int]bool{}
+	done := make(map[int]bool, len(p.done))
 	for _, i := range p.done {
 		done[i] = true
+	}
+	return done
+}
+
+// SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
+// nil: none is, or it is not known. A change is saved when all of its statements are.
+func SavedChanges(stmts []Statement, err error) []bool {
+	done := Done(err)
+	if done == nil {
+		return nil
 	}
 	n := 0
 	for _, st := range stmts {
@@ -175,8 +184,9 @@ func (e nothingSaved) Unwrap() error { return e.error }
 func NothingSaved(err error) error { return nothingSaved{err} }
 
 // MayBePartial says whether a part of stmts may be saved after sess.Apply answered err. Both UIs tell the user so.
+// What the driver saw goes before what the engine can do: Redis runs a batch as one and goes on after a command that failed.
 func MayBePartial(sess Session, stmts []Statement, err error) bool {
-	return !Atomic(sess, stmts) && (errors.As(err, new(*partlyApplied)) || !errors.As(err, new(nothingSaved)))
+	return errors.As(err, new(*partlyApplied)) || !Atomic(sess, stmts) && !errors.As(err, new(nothingSaved))
 }
 
 // TakeBack ends a batch on an engine that commits each statement by itself: stmts[i] failed with err, and the ones before it are

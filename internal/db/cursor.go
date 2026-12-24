@@ -60,7 +60,7 @@ const UnorderedNote = "The pages of this table have no fixed order: a row may be
 
 // CursorStatement reports a statement a cursor may keep open: one plain SELECT / WITH that writes and locks nothing.
 func CursorStatement(lexer, stmt string) bool {
-	if _, ok := DialectFor(lexer); !ok || !IsReadOnly(lexer, stmt) || len(Split(lexer, stmt)) != 1 {
+	if _, ok := DialectFor(lexer); !ok || !IsReadOnly(lexer, stmt) || SeveralReads(lexer, stmt) || len(Split(lexer, stmt)) != 1 {
 		return false
 	}
 	dialect, _ := cutLexer(lexer)

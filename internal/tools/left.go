@@ -29,6 +29,7 @@ func (r refusals) Error() string { return fmt.Sprintf("%d tables cannot be plann
 // both says that plan needs the way back as well. stay are the tables of to that are there only because they are kept.
 func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string]bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
 	to, out := keepComputed(from, to, dialect, both)
+	to, out = keepChecks(from, to, dialect, out)
 	left := map[string]bool{} // with those of stay, as false
 	for key := range stay {
 		left[key] = false
@@ -54,6 +55,34 @@ func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string
 			}
 		}
 	}
+}
+
+// keepChecks takes the CHECK constraints out of the change of a DuckDB table that is there: ALTER TABLE cannot add or drop one.
+func keepChecks(from, to []db.TableDef, dialect string, out NotPlanned) ([]db.TableDef, NotPlanned) {
+	if dialect != "duckdb" {
+		return to, out
+	}
+	to = slices.Clone(to)
+	for i := range to {
+		at := slices.IndexFunc(from, func(t db.TableDef) bool { return tableKey(t) == tableKey(to[i]) })
+		if at < 0 {
+			continue
+		}
+		was, is := from[at].Checks, align(from[at], to[i]).Checks
+		say := func(cs, other []db.Check, words string) (l []string) {
+			for _, c := range cs {
+				if !slices.Contains(other, c) {
+					l = append(l, words+c.Def)
+				}
+			}
+			return l
+		}
+		if l := append(say(is, was, "only in the other schema: "), say(was, is, "only here: ")...); len(l) > 0 {
+			out = append(out, fmt.Sprintf("%s: its CHECK constraints are left as they are: DuckDB cannot change those of a table that is there (%s); make a new table and copy the rows", to[i].Name, strings.Join(l, "; ")))
+		}
+		to[i].Checks = was
+	}
+	return to, out
 }
 
 // keepComputed takes the columns out of a PostgreSQL diff that no statement can change in place: one that becomes computed or

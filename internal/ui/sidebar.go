@@ -70,6 +70,8 @@ type sidebar struct {
 	queries     []store.Query
 	hist        []store.HistoryEntry
 	histMore    bool               // hist is only the newest histLimit entries
+	histOld     bool               // something was added since hist was read; an open History tab reads it again (followHistory)
+	histBusy    bool               // hist is being read
 	past        *pastSearch        // the search of the filter's text in the whole history
 	cols        map[string]bool    // tables whose columns are shown (sidebar.show_columns), by objKey
 	qsort       string             // saved-queries order: name | created | modified
@@ -1154,6 +1156,9 @@ func (s *sidebar) renameDialog(ref db.ObjRef) tea.Cmd {
 					return tea.Batch(s.w.closeTabsFor(ref, true), s.load())
 				})
 			}
+			if s.w.applying { // it is refused: no reason to ask about edits
+				return s.w.a.say("%s", s.w.sending())
+			}
 			if s.w.dirtyTables(ref) > 0 { // the tab closes with the old name
 				s.w.a.push(&confirmDlg{title: "Discard pending changes in the tab(s) being closed?", lines: []string{"Renaming " + ref.Name + " closes its tab; its pending edits will be lost."}, yes: "Discard", danger: true, onYes: run})
 				return nil
@@ -1174,6 +1179,7 @@ func (w *Workspace) closeTabsFor(ref db.ObjRef, closeThem bool) tea.Cmd {
 				continue
 			}
 			t.offset = 0
+			t.dropRowEdits()
 			cmds = append(cmds, t.load())
 		}
 	}
@@ -1365,6 +1371,8 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 			unknown := ""
 			if r.h.Unknown { // a commit the server did not confirm
 				unknown = th.Warn.Render("? ")
+			} else if r.h.Partial { // the rest of its commit failed
+				unknown = th.Warn.Render("½ ")
 			}
 			if db := s.w.sess.CurrentDatabase(); r.h.Database != "" && r.h.Database != db { // the list is of the connection
 				unknown += th.Dim.Render(r.h.Database + ": ")

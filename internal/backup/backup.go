@@ -32,6 +32,7 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/db/postgres"
 	"manydb/internal/export"
+	"manydb/internal/proc"
 )
 
 type Options struct {
@@ -711,7 +712,7 @@ func mariaTool(t Tool) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.Path, "--version")
 	cmd.WaitDelay = time.Second
-	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+	if out, err := cmd.Output(); proc.Exited(err) == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.Contains(string(out), "MariaDB")
 	}
 	return strings.HasPrefix(t.Name, "mariadb")
@@ -811,7 +812,7 @@ func byFile(o Options) (Options, error) {
 	if o.Conn.Driver == config.ClickHouse { // a name on the server's disk
 		return o, nil
 	}
-	archive, gz, err := sniff(o.File)
+	archive, text, gz, err := sniff(o.File)
 	if err != nil {
 		return o, err
 	}
@@ -820,6 +821,9 @@ func byFile(o Options) (Options, error) {
 	}
 	if o.Conn.Driver == config.Postgres && o.Format != "custom" && (archive || pgRestoreTool(o.File, "") == "pg_restore") {
 		o.Format = "custom" // a .dump / .tar archive or a directory: psql cannot read it
+	}
+	if text && pgRestoreTool(o.File, "") != "pg_restore" {
+		o.Format = "" // the format is remembered from another file, and pg_restore cannot read a script
 	}
 	return o, nil
 }
@@ -860,24 +864,26 @@ func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
 	return fmt.Errorf("%w (%s)", err, left)
 }
 
-// sniff looks at the first bytes of a file to restore: a pg_dump archive, or gzip. An empty file is refused, because
+// sniff looks at the first bytes of a file to restore: a pg_dump archive (custom or tar), a text, or gzip. An empty file is refused, because
 // the tools report success for it. A folder, or a file that cannot be read here, is left to the tool.
-func sniff(file string) (archive, gz bool, err error) {
+func sniff(file string) (archive, text, gz bool, err error) {
 	st, err := os.Stat(file)
 	if err != nil || !st.Mode().IsRegular() {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if st.Size() == 0 {
-		return false, false, fmt.Errorf("%s is empty: there is nothing to restore", filepath.Base(file))
+		return false, false, false, fmt.Errorf("%s is empty: there is nothing to restore", filepath.Base(file))
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	defer f.Close()
-	head := make([]byte, 5)
+	head := make([]byte, 262)
 	n, _ := io.ReadFull(f, head)
-	return string(head[:n]) == "PGDMP", n > 1 && head[0] == 0x1f && head[1] == 0x8b, nil
+	head = head[:n]
+	archive, gz = bytes.HasPrefix(head, []byte("PGDMP")) || bytes.HasSuffix(head, []byte("ustar")) && n == 262, bytes.HasPrefix(head, []byte{0x1f, 0x8b})
+	return archive, !archive && !bytes.Contains(head, []byte{0}) || gz, gz, nil // pg_restore reads no gzip file, so what is in one is a script
 }
 
 // archiveDatabases names the databases in a mongodump archive, from the list of collections at its start. ok is false
@@ -1278,6 +1284,8 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 
 // Run starts cmd and sends each line of its combined output to out; cancelling ctx kills it.
 // It finishes the file plumbing Plan attached (gzip, .part rename, temp files).
+// The exit code of the tool decides whether it worked, not how much it printed or how long that took to read. out is called
+// from one goroutine at a time and must not wait for a screen: give it Output.Add.
 func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	jobsMu.Lock()
 	j := jobs[cmd]
@@ -1299,20 +1307,33 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 		see, end := j.read()
 		line, ended = func(l string) { see(l); out(l) }, end
 	}
-	r, w := io.Pipe()
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = w, w
-	cmd.WaitDelay = time.Second // closes the pipe even if a grandchild keeps it open
 	inOwnGroup(cmd)
 	fin := func(err error) error { return err }
 	if j != nil && j.prep != nil {
-		var err error
 		if fin, err = j.prep(cmd); err != nil {
+			r.Close()
+			w.Close()
 			return err
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	// What os/exec still copies itself is the file to restore, or a dump on its way through gzip. A child of the tool may hold
+	// those pipes open after it has ended. The end of a dump gets time to reach a slow disk.
+	_, direct := cmd.Stdout.(*os.File)
+	if cmd.WaitDelay = time.Second; !direct {
+		cmd.WaitDelay = 30 * time.Second
+	}
+	err = cmd.Start()
+	w.Close() // the tool has its own
+	if err != nil {
+		r.Close()
 		return fin(err)
 	}
+	drained := drain(r, line)
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -1321,17 +1342,15 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 		case <-done:
 		}
 	}()
-	waitErr := make(chan error, 1)
-	go func() { err := cmd.Wait(); w.Close(); waitErr <- err }()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		line(sc.Text())
-	}
-	io.Copy(io.Discard, r) // an over-long line stops the scanner; keep draining so the child is not blocked
-	err := <-waitErr
+	err = cmd.Wait()
+	drained()
 	close(done)
-	if ctx.Err() != nil {
+	if direct {
+		err = proc.Exited(err)
+	} else if errors.Is(err, exec.ErrWaitDelay) {
+		err = errors.New("the tool has ended, but the end of its output did not come")
+	}
+	if err != nil && ctx.Err() != nil { // a tool that was done before the cancel reached it has done its work
 		fin(ctx.Err())
 		return ctx.Err()
 	}

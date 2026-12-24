@@ -2,11 +2,11 @@ package ui
 
 import (
 	"bytes"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -918,6 +918,35 @@ func (g *Grid) pendingRows() []pendingRow {
 	return out
 }
 
+// editsSince is what now has that was does not have.
+func editsSince(now, was []pendingRow) (out []pendingRow) {
+	was = slices.Clone(was)
+	for _, p := range now {
+		i := slices.IndexFunc(was, func(o pendingRow) bool {
+			return o.state == p.state && (p.state == rowNew && reflect.DeepEqual(o, p) || p.state != rowNew && o.key == p.key)
+		})
+		if i < 0 {
+			out = append(out, p)
+			continue
+		}
+		o := was[i]
+		was = slices.Delete(was, i, i+1)
+		if p.state != rowClean {
+			continue
+		}
+		set := map[string]any{}
+		for c, v := range p.set {
+			if old, ok := o.set[c]; !ok || !reflect.DeepEqual(old, v) {
+				set[c] = v
+			}
+		}
+		if p.set = set; len(set) > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // putBack marks the rows of a reloaded grid again. It returns how many changes have no row in it any more, and the columns
 // of values that have no column.
 func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
@@ -1077,15 +1106,19 @@ func csvLine(cells []string) string {
 	for i, c := range cells {
 		out[i] = export.Neutralize(c)
 	}
-	return csvJoin(out)
+	return csvJoin(out, func(int) bool { return false })
 }
 
-// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV.
-func csvJoin(cells []string) string {
+// csvJoin quotes already-neutralised cells; [csv] quote_mode applies as it does to exported CSV. Two cells
+// more are quoted, for a paste: one with a tab, or the text would read as tab separated, and a text that is the word for NULL (null_as).
+func csvJoin(cells []string, null func(i int) bool) string {
 	d, lb := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.LineBreak, "\n")
 	out := make([]string, len(cells))
 	for i, c := range cells {
-		out[i] = export.CSVField(copyCSV, c)
+		if out[i] = export.CSVField(copyCSV, c); out[i] == c && (strings.Contains(c, "\t") || c != "" && c == copyCSV.NullAs && !null(i)) {
+			q := orDefault(copyCSV.Quote, `"`)
+			out[i] = q + c + q
+		}
 	}
 	if len(out) == 1 && out[0] == "" { // an empty line is no row when it is read again
 		q := orDefault(copyCSV.Quote, `"`)
@@ -1120,7 +1153,7 @@ func clipCell(v any) string {
 	return export.Neutralize(s)
 }
 
-// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and parseTabs reads it. A bare
+// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and ParseClip reads it. A bare
 // NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
 // starts with a quote go in quotes. One value alone is copied as it is.
 func clipWord(v any, alone bool) string {
@@ -1177,7 +1210,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 			for c := c0; c <= c1; c++ {
 				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
-			b.WriteString(csvJoin(rec))
+			b.WriteString(csvJoin(rec, func(i int) bool { return held[i] == nil }))
 			recs = append(recs, held)
 		}
 	case FmtJSON: // written object by object so the keys keep the column order (a map is sorted: T-P3-19)
@@ -1265,7 +1298,11 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 	if recs == nil {
 		return strings.TrimRight(b.String(), "\r\n")
 	}
-	return lastClip.keep(strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r"), recs) // only the last row's own line break goes: empty rows count
+	text := strings.TrimSuffix(strings.TrimSuffix(b.String(), "\n"), "\r") // only the last row's own line break goes: empty rows count
+	if (r0 != r1 || c0 != c1) && strings.Contains(text, "\r\n") && !bareBreak(text) {
+		text += "\n" // says that the \r\n in the one row is data, see clipBreaks
+	}
+	return lastClip.keep(text, recs)
 }
 
 // empty: there is no cell to copy. PostgreSQL allows a table without columns, and it can have rows.
@@ -1445,50 +1482,91 @@ func clipText(s string) string {
 	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 }
 
-// ParseClip splits clipboard text into rows of fields. Text copied from a grid here gives its cells back. Other text is
-// tab separated (spreadsheets, the web's Copy rows), every line a row, an empty one too. Without a tab it is one value per line
-// for cells (a comma in a name must not split it, as on the web) and CSV for rows. A field is a string, or nil for NULL.
+// ParseClip splits clipboard text into rows of fields: parseClip in web/src/utils/copy.ts does the same, and testdata/clip.json holds
+// the cases that both are tested with. Text copied from a grid here gives its cells back. Other text is
+// tab separated (spreadsheets, Copy rows of both programs), every line a row, an empty one too. For rows, text without a tab
+// between two fields is CSV with the [csv] delimiter and quote when every line has the same number of fields, two at least.
+// Otherwise it is one value per line: a comma in a name must not split it. A field is a string, or nil for NULL.
 func ParseClip(text string, cells bool) [][]any {
-	text = clipText(text)
-	if text == lastClip.text && lastClip.recs != nil {
+	if clipText(text) == lastClip.text && lastClip.recs != nil {
 		return lastClip.recs
 	}
-	if text == "" {
+	if text = clipBreaks(text); text == "" {
 		return nil
 	}
-	if cells || strings.Contains(text, "\t") {
-		return parseTabs(text)
+	if d, q := orDefault(copyCSV.Delimiter, ","), orDefault(copyCSV.Quote, `"`); !cells && !tabbed(text, d, q) {
+		recs := slices.DeleteFunc(clipSplit(text, d, q, copyCSV.NullAs), blankLine)
+		if len(recs) > 0 && len(recs[0]) > 1 && !slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) != len(recs[0]) }) {
+			return recs
+		}
 	}
-	r := csv.NewReader(strings.NewReader(text))
-	r.FieldsPerRecord, r.LazyQuotes = -1, true
-	if d := []rune(copyCSV.Delimiter); len(d) == 1 && d[0] != '"' && d[0] != '\n' && d[0] != '\r' {
-		r.Comma = d[0] // copy rows wrote [csv] delimiter: read it back with the same one
+	recs := clipSplit(text, "\t", `"`, "NULL")
+	if slices.ContainsFunc(recs, func(rec []any) bool { return len(rec) > 1 }) {
+		for blankLine(recs[len(recs)-1]) { // of one column they are empty values, after several columns they are no rows
+			recs = recs[:len(recs)-1]
+		}
 	}
-	recs, err := r.ReadAll()
-	if err != nil {
-		return [][]any{{text}}
-	}
-	out := make([][]any, len(recs))
-	for i, rec := range recs {
-		out[i] = clipFields(rec)
-	}
-	return out
+	return recs
 }
 
-// parseTabs reads tab separated text. A field that is quoted as a whole, as spreadsheets write one with a tab or line break in it, is unquoted.
-// NULL without quotes is NULL, as on the web: both UIs copy it like that, and the text "NULL" with quotes.
-func parseTabs(text string) [][]any {
+func blankLine(rec []any) bool { return len(rec) == 1 && rec[0] == "" }
+
+// bareBreak: s has a \n without a \r before it.
+func bareBreak(s string) bool { return strings.Count(s, "\n") > strings.Count(s, "\r\n") }
+
+// clipBreaks is clipboard text without the line break at its end. When every line break is \r\n, the clipboard may have made
+// them so (Windows): they are \n again. With a bare \n among them nobody touched them, and a \r\n inside a value is data.
+func clipBreaks(s string) string {
+	if !bareBreak(s) {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	if t, ok := strings.CutSuffix(s, "\r\n"); ok {
+		return t
+	}
+	return strings.TrimSuffix(s, "\n")
+}
+
+// tabbed: there is a tab in text that is not inside a quoted field, of CSV with this delimiter and quote.
+func tabbed(text, delim, quote string) bool {
+	for start := true; text != ""; {
+		if start {
+			if _, n := quotedField(text, delim, quote); n > 0 {
+				text, start = text[n:], false
+				continue
+			}
+		}
+		n := 1
+		switch {
+		case text[0] == '\t':
+			return true
+		case strings.HasPrefix(text, delim):
+			n, start = len(delim), true
+		default:
+			start = text[0] == '\n'
+		}
+		text = text[n:]
+	}
+	return false
+}
+
+// clipSplit reads fields that stand between separators and rows that stand between line breaks. A field that is quoted as a whole, as
+// spreadsheets write one with a tab or line break in it, is unquoted; a quote inside a field is text. null without quotes
+// is NULL, if there is such a word: both programs copy it like that, and a text that is the same word with quotes.
+func clipSplit(text, sep, quote, null string) [][]any {
 	recs, rec := [][]any{}, []any{}
 	for {
 		var f any
-		if q, n := quotedField(text); n > 0 {
+		if q, n := quotedField(text, sep, quote); n > 0 {
 			f, text = q, text[n:]
 		} else {
-			n := strings.IndexAny(text, "\t\n")
-			if n < 0 {
-				n = len(text)
+			n := 0
+			for n < len(text) && text[n] != '\n' && !strings.HasPrefix(text[n:], sep) {
+				n++
 			}
-			if f = text[:n]; f == "NULL" {
+			if n > 0 && n < len(text) && text[n] == '\n' && text[n-1] == '\r' {
+				n--
+			}
+			if f = text[:n]; null != "" && f == null {
 				f = nil
 			}
 			text = text[n:]
@@ -1497,32 +1575,35 @@ func parseTabs(text string) [][]any {
 		if text == "" {
 			return append(recs, rec)
 		}
-		if text[0] == '\n' {
-			recs, rec = append(recs, rec), []any{}
+		if rest, ok := strings.CutPrefix(text, sep); ok {
+			text = rest
+			continue
 		}
-		text = text[1:]
+		recs, rec, text = append(recs, rec), []any{}, strings.TrimPrefix(strings.TrimPrefix(text, "\r"), "\n")
 	}
 }
 
 // quotedField is the "…" field s starts with and its length, 0 when the quotes do not enclose the whole field.
-func quotedField(s string) (string, int) {
-	if !strings.HasPrefix(s, `"`) {
+func quotedField(s, sep, quote string) (string, int) {
+	if !strings.HasPrefix(s, quote) {
 		return "", 0
 	}
-	for i := 1; i < len(s); i++ {
-		if s[i] != '"' {
+	for i, q := len(quote), len(quote); ; {
+		n := strings.Index(s[i:], quote)
+		if n < 0 {
+			return "", 0
+		}
+		i += n + q
+		rest := s[i:]
+		if strings.HasPrefix(rest, quote) {
+			i += q
 			continue
 		}
-		if i+1 < len(s) && s[i+1] == '"' {
-			i++
-			continue
-		}
-		if i+1 == len(s) || s[i+1] == '\t' || s[i+1] == '\n' {
-			return strings.ReplaceAll(s[1:i], `""`, `"`), i + 1
+		if rest == "" || strings.HasPrefix(rest, sep) || rest[0] == '\n' || strings.HasPrefix(rest, "\r\n") {
+			return strings.ReplaceAll(s[q:i-q], quote+quote, quote), i
 		}
 		return "", 0
 	}
-	return "", 0
 }
 
 // clipValue is the value a pasted field stands for. Text stays text: ParseClip has made the NULLs nil already, so a cell
