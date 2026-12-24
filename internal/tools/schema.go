@@ -90,8 +90,9 @@ func inSchema(from, to Schema) []db.TableDef {
 // error they are right, but not all there is to do.
 func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.Statement, err error) {
 	tables := ownSequences(from.Tables, inSchema(from, to), freeSequences(from), dialect)
-	left := restDiff(from, to)
-	fromT, toT, copied := copies(from.Tables, tables, dialect)
+	fromT, tables, left := collations(from, to, tables, dialect)
+	left = append(left, restDiff(from, to)...)
+	fromT, toT, copied := copies(fromT, tables, dialect)
 	types := planEnums(from, to, dialect, true, false)
 	out, err := leaveOut(fromT, toT, dialect, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(fromT, to, plan, dialect, false, left)

@@ -157,3 +157,84 @@ func TestTableSettingsCockroach(t *testing.T) {
 		t.Errorf("the rows are %s", got)
 	}
 }
+
+// What a table has for itself on MySQL and MariaDB; a new default collation changes the columns that follow it, and no other.
+func TestTableSettingsMySQL(t *testing.T) {
+	for _, e := range [][3]string{{"mysql", "MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:53306/"}, {"mariadb", "MANYDB_TEST_ROOT_URL_MARIADB", "mariadb://root:root@127.0.0.1:53307/"}} {
+		t.Run(e[0], func(t *testing.T) {
+			ctx := context.Background()
+			const cols = " (id int PRIMARY KEY, a varchar(20), b text COLLATE utf8mb4_bin, c enum('x','é'), n int, KEY a (a))"
+			compressed := " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 STATS_PERSISTENT=0"
+			if e[0] == "mariadb" { // which cannot take the size back
+				compressed = " ROW_FORMAT=COMPRESSED STATS_PERSISTENT=0"
+			}
+			tails := []string{"", " ENGINE=MyISAM ROW_FORMAT=FIXED CHECKSUM=1", " COLLATE=utf8mb4_unicode_ci COMMENT='it''s \\\\ x'", compressed, " COLLATE=utf8mb4_bin MAX_ROWS=1000 COMMENT='b'", strings.Replace(compressed, "=4", "=8", 1)}
+			from, to := "", ""
+			for i, a := range tails {
+				for k, b := range tails {
+					if i != 0 && k != 0 && k != i%5+1 && i+k != 8 {
+						continue
+					}
+					n := fmt.Sprintf("t%d%d", i, k)
+					from += "CREATE TABLE " + n + cols + a + "; INSERT INTO " + n + " VALUES (1, 'Ä', 'b', 'é', 5); "
+					to += "CREATE TABLE " + n + strings.Replace(cols, "n int", "n bigint", k%2) + b + "; "
+				}
+				from += "CREATE TABLE " + fmt.Sprint("gone", i) + cols + a + "; "
+				to += "CREATE TABLE " + fmt.Sprint("new", i) + cols + a + "; "
+			}
+			from += `CREATE TABLE p (id int PRIMARY KEY, k varchar(9), UNIQUE KEY k (k)) ENGINE=MyISAM; CREATE TABLE q (id int PRIMARY KEY, k varchar(9)) ENGINE=MyISAM; INSERT INTO p VALUES (1, 'a'); INSERT INTO q VALUES (1, 'a');
+				CREATE TABLE a_ref (id int PRIMARY KEY); CREATE TABLE b_own (id int PRIMARY KEY, r int, CONSTRAINT qa8_r FOREIGN KEY (r) REFERENCES a_ref (id)); INSERT INTO a_ref VALUES (1); INSERT INTO b_own VALUES (1, 1);
+				CREATE TABLE c_ref (k varchar(9) PRIMARY KEY); CREATE TABLE d_own (k varchar(9), CONSTRAINT qa8_k FOREIGN KEY (k) REFERENCES c_ref (k)); INSERT INTO c_ref VALUES ('a'); INSERT INTO d_own VALUES ('a');
+				CREATE TABLE part (id int, v varchar(5)) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO part VALUES (1, 'x')`
+			to += `CREATE TABLE p (id int PRIMARY KEY, k varchar(9), UNIQUE KEY k (k)); CREATE TABLE q (id int PRIMARY KEY, k varchar(9), CONSTRAINT qa8_q FOREIGN KEY (k) REFERENCES p (k));
+				CREATE TABLE a_ref (id int PRIMARY KEY) ENGINE=MyISAM; CREATE TABLE b_own (id int PRIMARY KEY, r int, KEY qa8_r (r)) ENGINE=MyISAM;
+				CREATE TABLE c_ref (k varchar(9) PRIMARY KEY) COLLATE=utf8mb4_bin; CREATE TABLE d_own (k varchar(9), CONSTRAINT qa8_k FOREIGN KEY (k) REFERENCES c_ref (k)) COLLATE=utf8mb4_bin;
+				CREATE TABLE part (id int, v varchar(5)) COLLATE=utf8mb4_bin COMMENT='p' PARTITION BY HASH (id) PARTITIONS 3`
+			var ss [2]db.Session
+			for i, ddl := range []string{from, to} {
+				s, n := openURL(t, e[1], e[2]), fmt.Sprintf("qa8_settings_%d", rand.IntN(1e9))
+				// each has a default collation of its own, which a table that says none follows
+				exec(t, s, "CREATE DATABASE "+n+" COLLATE "+[]string{"utf8mb4_general_ci", "utf8mb4_unicode_520_ci"}[i])
+				t.Cleanup(func() { s.Exec(ctx, "DROP DATABASE "+n, 0) })
+				if err := s.UseDatabase(ctx, n); err != nil {
+					t.Fatal(err)
+				}
+				runScript(t, s, ddl)
+				ss[i] = s
+			}
+			s := ss[0]
+			state := func() (out string) {
+				for _, n := range []string{"t12", "t20", "t34", "t40", "part", "b_own", "d_own"} {
+					out += fmt.Sprint(n, exec(t, s, "SELECT * FROM "+n).Rows)
+				}
+				return out
+			}
+			was, goal := state(), schemaOf(t, ss[1], "")
+			m := thereAndBack(t, s, ss[1], "", "", "database settings")
+			if now := state(); now != was {
+				t.Errorf("the rows were %s and are %s", was, now)
+			}
+			if err := s.Apply(ctx, statements(m.Up)); err != nil {
+				t.Fatal(err)
+			}
+			text := func(s db.Session, n string) string {
+				return strings.ReplaceAll(fmt.Sprint(exec(t, s, "SHOW CREATE TABLE "+n).Rows[0][1]), " CHARACTER SET utf8mb4", "")
+			}
+			for _, d := range goal.Tables {
+				a, b := text(s, d.Name), strings.ReplaceAll(text(ss[1], d.Name), "utf8mb4_unicode_520_ci", "utf8mb4_general_ci")
+				if strings.TrimSpace(strings.ReplaceAll(a, " COLLATE=utf8mb4_general_ci", "")) != strings.TrimSpace(strings.ReplaceAll(b, " COLLATE=utf8mb4_general_ci", "")) {
+					t.Errorf("%s is\n%s\nwant\n%s", d.Name, a, b)
+				}
+			}
+			if now := state(); now != was {
+				t.Errorf("after up the rows are %s", now)
+			}
+			runScript(t, ss[1], "CREATE TABLE mem (id int) ENGINE=MEMORY; CREATE TABLE kbs (id int PRIMARY KEY, n int); ALTER TABLE part ENGINE=InnoDB; CREATE TABLE gone_mem (id int)")
+			runScript(t, s, "CREATE TABLE gone_mem (id int) ENGINE=MEMORY; CREATE TABLE kbs (id int PRIMARY KEY) ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4")
+			sts, left := compared(t, s, schemaOf(t, s, ""), schemaOf(t, ss[1], ""))
+			if maria := strings.Contains(left.Error(), "kbs: its option KEY_BLOCK_SIZE is 4 here and not set in the other schema: MariaDB keeps"); len(sts) != 2 || maria != (e[0] == "mariadb") || maria && strings.Contains(sts[1].Text, "ROW_FORMAT") || !strings.Contains(sts[0].Text, "ENGINE MEMORY") || !strings.Contains(left.Error(), "gone_mem: its storage engine is MEMORY here and InnoDB in the other schema") {
+				t.Errorf("%q %s", texts(sts), left)
+			}
+		})
+	}
+}
