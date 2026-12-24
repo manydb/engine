@@ -667,6 +667,49 @@ func TestCopyOfTextThatIsNotUTF8(t *testing.T) {
 	}
 }
 
+// engine#1128: such a text is shown and edited by its bytes, and goes to the server with them.
+func TestTextThatIsNotUTF8KeepsItsBytes(t *testing.T) {
+	g := &Grid{Dialect: "sqlite", W: 60, H: 8, Editable: true}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "s", Type: "TEXT"}}, [][]any{{int64(1), "a\xffb"}})
+	if v := g.View(Theme{}, true); !strings.Contains(v, `\x61ff62`) {
+		t.Errorf("shown as\n%s", v)
+	}
+	val := func() any {
+		ch := g.Changes(db.ObjRef{Name: "t"})
+		return ch[len(ch)-1].Set[len(ch[len(ch)-1].Set)-1].Val
+	}
+	g.DuplicateRows()
+	if v := val(); v != "a\xffb" {
+		t.Errorf("the copy has %q", v)
+	}
+	g.col = 1
+	g.StartEdit()
+	if g.edit.Value() != `\x61ff62` {
+		t.Errorf("edited as %q", g.edit.Value())
+	}
+	g.FinishEdit(true)
+	if v := val(); v != "a\xffb" {
+		t.Errorf("opened and closed: %q", v)
+	}
+	for _, x := range []struct{ typed, want any }{{`\x61ff63`, "a\xffc"}, {`\x6162`, "ab"}, {"plain", "plain"}, {[]byte("a\xfe"), "a\xfe"}} {
+		g.DiscardPending()
+		g.row = 0
+		g.SetCell(x.typed)
+		if v := val(); v != x.want {
+			t.Errorf("%q typed: %#v", x.typed, v)
+		}
+	}
+	g.DiscardPending()
+	g.SetCell(`\x61f`)
+	if g.BadCell() == nil {
+		t.Error("half a byte was accepted")
+	}
+	g.DiscardPending()
+	if n, skipped := g.ReplaceSkip(FindSpec{Text: "6"}, "7", true); n != 0 || skipped != 1 {
+		t.Errorf("replaced in %d, skipped %d: the digits are not the text", n, skipped)
+	}
+}
+
 func TestM18JSONCopyKeepsColumnOrder(t *testing.T) {
 	g := &Grid{W: 60, H: 8}
 	g.SetData([]gridCol{{Name: "name"}, {Name: "city"}}, [][]any{{"Ann", "Paris"}, {"Bob", nil}})

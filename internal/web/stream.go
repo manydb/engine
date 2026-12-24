@@ -173,7 +173,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 	return streamed{}, nil
 }
 
-// execStream is /exec as SSE. Per result i (a statement can have several): `columns` {i, stmt, columns}, `rows` {i, cells, shown?}
+// execStream is /exec as SSE. Per result i (a statement can have several): `columns` {i, stmt, columns}, `rows` {i, cells, shown?, notText?}
 // in batches of 100, then `done` {i, affected, message, noticeId, durationMs, truncated, hasRows, error};
 // `end` closes the stream. The gate, parameters and row limit are exactly /exec's, and fail the
 // same way (a JSON error before the stream starts).
@@ -212,6 +212,9 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 				rows := map[string]any{"i": n, "cells": it.Cells[from:min(from+100, len(it.Cells))]}
 				if s := it.Shown.part(from, 100); len(s) > 0 {
 					rows["shown"] = s
+				}
+				if m := it.NotText.part(from, 100); len(m) > 0 {
+					rows["notText"] = m
 				}
 				ev.send("rows", rows)
 			}

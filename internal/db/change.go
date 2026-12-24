@@ -65,7 +65,7 @@ func (b *builder) arg(v any) {
 	}
 	b.args = append(b.args, sent)
 	b.text.WriteString(b.d.Param(len(b.args)))
-	b.disp.WriteString(b.d.Literal(v))
+	b.disp.WriteString(b.d.UnicodeLiteral(v))
 }
 
 // castsTo is what goes around a value to cast it to types, one after the other.
