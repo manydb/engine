@@ -72,6 +72,13 @@ func computed(c db.Column) bool {
 	return strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED ALWAYS AS (")
 }
 
+// unstored: a column of ClickHouse that holds no values. chComputed: one that is written from an expression.
+func unstored(c db.Column) bool {
+	return strings.HasPrefix(c.Extra, "ALIAS ") || strings.HasPrefix(c.Extra, "EPHEMERAL ")
+}
+
+func chComputed(c db.Column) bool { return unstored(c) || strings.HasPrefix(c.Extra, "MATERIALIZED ") }
+
 // alterMarks looks at a table both sides have. sts is its plan, which tells a constraint from a plain index.
 func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	var out []want
@@ -93,7 +100,7 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	}
 	for _, c := range gone {
 		drop := "DROP COLUMN " + d.q(c.Name)
-		if computed(c) {
+		if computed(c) || d.dialect == "clickhouse" && chComputed(c) {
 			continue // the server computes it again
 		}
 		text := fmt.Sprintf("column %q goes with its values; the %s script brings it back empty", c.Name, d.other())
@@ -108,8 +115,8 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 	}
 	for _, c := range fresh {
 		adds := []string{"ADD COLUMN " + d.q(c.Name), "ADD " + d.q(c.Name), "INSERT INTO " + d.q(db.CopyPrefix+t.Name), d.q(c.Name)}
-		filled := computed(c) || numbered(c)
-		if d.down && !computed(c) {
+		filled := computed(c) || numbered(c) || d.dialect == "clickhouse" // which has an empty value for every type
+		if d.down && !computed(c) && !(d.dialect == "clickhouse" && chComputed(c)) {
 			text := fmt.Sprintf("column %q comes back without the values the up script dropped", c.Name)
 			if numbered(c) {
 				text = fmt.Sprintf("column %q comes back with new numbers, not the old ones", c.Name)
@@ -151,6 +158,14 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 		if oc.Nullable && !c.Nullable {
 			add(MayFail, fmt.Sprintf("column %q becomes NOT NULL, which is refused while a row holds NULL", c.Name),
 				"ALTER COLUMN "+q+" SET NOT NULL", "MODIFY COLUMN "+q, "ALTER COLUMN "+q, q)
+		}
+	}
+	if d.dialect == "clickhouse" {
+		add(LosesData, "the server deletes the rows that are past the new TTL", " MODIFY TTL ")
+		for _, c := range t.Columns {
+			if oc := column(o, c.Name); oc != nil && !unstored(*oc) && unstored(c) {
+				add(LosesData, fmt.Sprintf("the values that column %q has are not read any more, and go", c.Name), "MODIFY COLUMN "+d.q(c.Name), "DROP COLUMN "+d.q(c.Name))
+			}
 		}
 	}
 	if d.dialect == "mysql" {
@@ -295,7 +310,7 @@ var builtinPG = func() map[string]bool {
 	m := map[string]bool{}
 	for _, t := range strings.Split("smallint,integer,bigint,int,int2,int4,int8,serial,bigserial,smallserial,numeric,decimal,real,double precision,float4,float8,money,text,character varying,varchar,character,char,bpchar,\"char\",name,"+
 		"bytea,boolean,bool,date,time without time zone,time with time zone,time,timetz,timestamp without time zone,timestamp with time zone,timestamp,timestamptz,interval,uuid,json,jsonb,jsonpath,xml,inet,cidr,macaddr,macaddr8,"+
-		"bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
+		"string,bytes,geometry,geography,box2d,bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
 		m[t] = true
 	}
 	return m

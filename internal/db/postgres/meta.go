@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -361,11 +362,7 @@ func (s *session) fullNames(ctx context.Context, f func(*session) error) error {
 		}()
 		return f(&session{c: s.c, caps: s.caps, counts: s.counts, crdb: s.crdb, held: c, dbName: s.CurrentDatabase(), schema: s.CurrentSchema(), cols: map[string][]string{}})
 	}
-	err := s.use(ctx, read)
-	for i := 0; s.crdb && i < 3 && isRetry(err) && ctx.Err() == nil; i++ { // CockroachDB repeats a statement by itself, not a transaction
-		err = s.use(ctx, read)
-	}
-	return err
+	return s.readAgain(ctx, new(bool), read)
 }
 
 // DDL writes every name with its schema: the text is copied, exported and run where another schema may be the shown one.
@@ -486,6 +483,16 @@ func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]
 	if err != nil {
 		return nil, fmt.Errorf("column details of %s: %w", ref.Name, err)
 	}
+	if s.crdb {
+		types, _, err := s.crdbTypes(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		for name, p := range out {
+			p.Type, _, _ = strings.Cut(types[name], " COLLATE ")
+			out[name] = p
+		}
+	}
 	return out, nil
 }
 
@@ -517,7 +524,17 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 			return "", err
 		}
 	}
+	var types, options map[string]string
+	if s.crdb {
+		if types, options, err = s.crdbTypes(ctx, ref); err != nil {
+			return "", err
+		}
+	}
 	for _, c := range cols {
+		c.Type = cmp.Or(types[c.Name], c.Type)
+		if identityOf(&c) != "" {
+			c.Extra += options[c.Name]
+		}
 		c.Type += x.colOpts[c.Name]
 		if coll[c.Name] != "" {
 			c.Type += " COLLATE " + coll[c.Name]

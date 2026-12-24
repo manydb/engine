@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -121,6 +122,12 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		for _, p := range t.Partition.Inherits {
 			if d.old[tableKey(*t)] == nil && p.Schema == t.Schema && d.new[p.Schema+"\x00"+p.Name] == nil {
 				fail(*t, fmt.Errorf("it inherits from %q, which is not here", p.Name))
+			}
+		}
+		for _, n := range needs(*t) {
+			if at := d.old[tableKey(*t)]; at == nil && d.left[n] && d.old[n] == nil {
+				_, name, _ := strings.Cut(n, "\x00")
+				fail(*t, fmt.Errorf("it needs %q, which is not planned", name))
 			}
 		}
 		if ref := d.keyLeftOut(t); ref != "" {
@@ -320,7 +327,11 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		if doomed[i].Schema != "" {
 			name = d.q(doomed[i].Schema) + "." + name
 		}
-		gone = append(gone, Step{Statement: db.Statement{Text: "DROP TABLE " + name}, Marks: d.dropMarks(&doomed[i], added)})
+		word := "TABLE"
+		if sp := doomed[i].Spec; sp != nil && sp.Word != "" {
+			word = sp.Word
+		}
+		gone = append(gone, Step{Statement: db.Statement{Text: "DROP " + word + " " + name}, Marks: d.dropMarks(&doomed[i], added)})
 	}
 	return append(append(append(early, creates...), alters...), late...), gone, nil
 }
@@ -452,7 +463,7 @@ func align(o, t db.TableDef) db.TableDef {
 			continue
 		}
 		c.OrigName = c.Name
-		if same(oc.Type, c.Type) {
+		if same(oc.Type, c.Type) || (oc.Props.Type == "") != (c.Props.Type == "") && sameType(oc.Type, c.Type) { // the second: PostgreSQL against CockroachDB
 			c.Type = oc.Type
 		}
 		if same(oc.Default, c.Default) {
@@ -515,6 +526,26 @@ func align(o, t db.TableDef) db.TableDef {
 		}
 	}
 	return t
+}
+
+var crdbAlias = map[string]string{"string": "text", "bytes": "bytea", "varbit": "bit varying", "timestamp": "timestamp without time zone", "time": "time without time zone", "timetz": "time with time zone"}
+
+// sameType: a and b are one type under a PostgreSQL and a CockroachDB name.
+func sameType(a, b string) bool {
+	canon := func(s string) colType {
+		t := parseType(s)
+		if n, ok := crdbAlias[t.base]; ok {
+			t.base = n
+		}
+		if t.base == "text" && len(t.args) > 0 {
+			t.base = "character varying"
+		}
+		if (t.base == "bit" || t.base == "character") && len(t.args) == 0 {
+			t.args = []int{1}
+		}
+		return t
+	}
+	return reflect.DeepEqual(canon(a), canon(b))
 }
 
 // alignChecks gives a CHECK that says what one of o says that one's spelling, and its name too: names that the server made up are
