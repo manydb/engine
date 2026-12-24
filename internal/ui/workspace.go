@@ -1262,6 +1262,9 @@ func (w *Workspace) discard() tea.Cmd {
 		return w.nothing("discard")
 	}
 	do := func() tea.Cmd {
+		if tt, ok := t.(*tableTab); ok && tt.moved != nil && tt.view != viewData {
+			return tt.discardMoved(*tt.moved)
+		}
 		t.Discard()
 		if w.dropPlan(w.tab()) {
 			return w.a.did("changes discarded; the commit was not sent")
@@ -1270,10 +1273,14 @@ func (w *Workspace) discard() tea.Cmd {
 	}
 	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
 	if n := t.Pending(); n > 1 {
-		w.a.push(&confirmDlg{title: fmt.Sprintf("Discard the changes in %d rows?", n), lines: []string{"They cannot be brought back with undo."}, yes: "Discard", danger: true, onYes: do})
-		return nil
+		return w.askDiscard(n, do)
 	}
 	return do()
+}
+
+func (w *Workspace) askDiscard(n int, do func() tea.Cmd) tea.Cmd {
+	w.a.push(&confirmDlg{title: fmt.Sprintf("Discard the changes in %d rows?", n), lines: []string{"They cannot be brought back with undo."}, yes: "Discard", danger: true, onYes: do})
+	return nil
 }
 
 func (w *Workspace) reconnect() tea.Cmd {
