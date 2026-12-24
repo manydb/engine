@@ -32,9 +32,6 @@ func crdbVersion(full string) string {
 	return full
 }
 
-// crdbSchemaFilter leaves CockroachDB's virtual schemas out of the sidebar.
-const crdbSchemaFilter = ` AND nspname NOT IN ('crdb_internal', 'pg_extension')`
-
 // crdbHidden names the NOT VISIBLE columns (the implicit rowid of a table without a primary key): SELECT *
 // does not return them, so listing them would offer a key the grid never has.
 func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]bool, error) {

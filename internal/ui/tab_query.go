@@ -332,7 +332,7 @@ func (t *queryTab) prefetch() tea.Cmd {
 	names := t.named()
 	for _, sc := range names.quals {
 		if _, ok := t.schemaObjs[sc]; ok || t.loading["schema:"+sc] || strings.EqualFold(sc, t.ws.sb.schema) || len(cmds) >= 3 ||
-			!slices.ContainsFunc(t.ws.sb.schemas, func(s string) bool { return strings.EqualFold(s, sc) }) {
+			!slices.ContainsFunc(t.ws.sb.openable(), func(s string) bool { return strings.EqualFold(s, sc) }) {
 			continue
 		}
 		t.loading["schema:"+sc] = true

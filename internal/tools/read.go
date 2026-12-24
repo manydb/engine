@@ -17,6 +17,9 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 			return nil, err
 		}
 		if !slices.Contains(known, schema) {
+			if own, err := db.SystemSchemas(ctx, sess); err == nil && slices.Contains(own, schema) {
+				return nil, fmt.Errorf("schema %q belongs to the server: it is not compared", schema)
+			}
 			return nil, fmt.Errorf("schema %q does not exist", schema)
 		}
 	}

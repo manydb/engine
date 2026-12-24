@@ -119,6 +119,9 @@ func (f *fakeSession) Databases(context.Context) ([]string, error) {
 func (f *fakeSession) Schemas(context.Context) ([]string, error) {
 	return []string{"public", "app"}, nil
 }
+func (f *fakeSession) SystemSchemas(context.Context) ([]string, error) {
+	return []string{"information_schema", "pg_catalog"}, nil
+}
 func orStr(s, d string) string {
 	if s == "" {
 		return d

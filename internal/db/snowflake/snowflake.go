@@ -36,6 +36,7 @@ var engine = &sqlbase.Engine{
 	Databases:   databases,
 	Use:         use,
 	Schemas:     schemas,
+	System:      systemSchemas,
 	Objects:     objects,
 	Columns:     columns,
 	ForeignKeys: foreignKeys,
@@ -223,6 +224,10 @@ func schemas(ctx context.Context, s *sqlbase.Session) ([]string, error) {
 		out[i] = sqlbase.Str(r[0])
 	}
 	return out, nil
+}
+
+func systemSchemas(context.Context, *sqlbase.Session) ([]string, error) {
+	return []string{"INFORMATION_SCHEMA"}, nil
 }
 
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
