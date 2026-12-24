@@ -44,6 +44,28 @@ func Wrap(sess db.Session, conn config.Connection, o Options) (db.Session, error
 	return pick(s), nil
 }
 
+// Again is sess, which was opened before conn got the read_only and mask it has now, with them applied. The driver was not told
+// that the connection is read-only, so writes are refused here for every one.
+func Again(sess db.Session, conn config.Connection) (db.Session, error) {
+	rules, err := ParseRules(conn.Mask)
+	if err != nil {
+		return nil, fmt.Errorf("connection %q: %w", conn.Name, err)
+	}
+	s := &session{Session: sess}
+	if g, ok := sess.(interface{ self() *session }); ok {
+		c := *g.self()
+		s = &c
+	}
+	s.conn, s.rules, s.late = conn, rules, conn.ReadOnly
+	switch sess.(type) {
+	case pinnedTx:
+		return pinnedTx{s}, nil
+	case *session:
+		return s, nil
+	}
+	return pick(s), nil
+}
+
 // driverReadOnly are the drivers that refuse writes on a read_only connection themselves (most also on the server).
 // Every other driver, a new one included, is guarded here, so no front end can forget the check.
 var driverReadOnly = map[string]bool{
@@ -61,7 +83,7 @@ func (s *session) refuse(ctx context.Context, action, shown string, stmts ...db.
 	}
 	dialect := s.Session.Caps().Lexer()
 	var err error
-	if refusesWrites(s.conn) && db.WritesRefused(dialect, stmts) {
+	if (s.late || refusesWrites(s.conn)) && db.WritesRefused(dialect, stmts) {
 		err = errors.New(db.ReadOnlyRefusal)
 	}
 	for _, st := range stmts { // the server's own read-only mode does not stop these
@@ -104,7 +126,10 @@ type session struct {
 	conn  config.Connection
 	rules []Rule
 	o     Options
+	late  bool // read_only came after the driver opened the connection (Again)
 }
+
+func (s *session) self() *session { return s }
 
 func (s *session) guarded() {}
 
@@ -151,6 +176,30 @@ func (s *session) TablePartition(ctx context.Context, ref db.ObjRef) (db.Partiti
 		return r.TablePartition(ctx, ref)
 	}
 	return db.Partition{}, nil
+}
+
+// Checks forwards db.CheckReader. Every session claims it, because nil is a valid answer.
+func (s *session) Checks(ctx context.Context, ref db.ObjRef) ([]db.Check, error) {
+	if r, ok := s.Session.(db.CheckReader); ok {
+		return r.Checks(ctx, ref)
+	}
+	return nil, nil
+}
+
+// SchemaRest forwards db.SchemaRester. Every session claims it, because nil is a valid answer.
+func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
+	if r, ok := s.Session.(db.SchemaRester); ok {
+		return r.SchemaRest(ctx, schema)
+	}
+	return nil, nil
+}
+
+// Qualified forwards db.Qualifier: f only reads the structure of tables, which this wrapper passes on as it is.
+func (s *session) Qualified(ctx context.Context, f func(db.Session) error) error {
+	if r, ok := s.Session.(db.Qualifier); ok {
+		return r.Qualified(ctx, f)
+	}
+	return f(s)
 }
 
 func (s *session) audit(action, stmt string, start time.Time, rows int64, err error) error {
@@ -502,7 +551,7 @@ func (m mixPinner) Pin(ctx context.Context) (db.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o}
+	w := &session{Session: p, conn: m.s.conn, rules: m.s.rules, o: m.s.o, late: m.s.late}
 	if _, ok := p.(db.TxReporter); ok {
 		return pinnedTx{w}, nil
 	}

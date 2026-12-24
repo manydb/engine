@@ -457,7 +457,7 @@ func pick(d *ui.Deps, arg string) (config.Connection, error) {
 				return overlayURL(o, c), nil // not written back: the saved entry stays as it is
 			}
 		}
-		d.Conns = append(d.Conns, c)
+		d.Conns, d.Typed = append(d.Conns, c), c.Name
 		return c, nil
 	}
 	if strings.Contains(arg, "://") {

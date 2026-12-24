@@ -356,6 +356,9 @@ func (s *session) colTypes(ctx context.Context, ref db.ObjRef) (map[string]gocql
 }
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("cql", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
 		if err := s.UseDatabase(ctx, keyspaceName(m)); err != nil {

@@ -53,16 +53,18 @@ type plan struct {
 }
 
 type session struct {
-	id    string
-	conn  config.Connection
-	named atomic.Pointer[string] // the connection's name since it was renamed, else nil (see name)
-	left  atomic.Pointer[string] // "deleted" or "edited": the connection is not what the session was opened with any more (followConns)
-	o     *ui.Opened
-	level safemode.Level
-	srv   *Server
-	stop  chan struct{}
-	once  sync.Once      // close runs once
-	live  sync.WaitGroup // in-flight handlers; close waits for them
+	id      string
+	conn    config.Connection
+	named   atomic.Pointer[string] // the connection's name since it was renamed, else nil (see name)
+	left    atomic.Pointer[string] // "deleted" or "edited": the connection is not what the session was opened with any more (followConns)
+	renames int64                  // the renames of connections that its name goes by; under Server.mu (followConns)
+	locked  atomic.Bool            // the connection was made read-only after the session was opened (tighten)
+	o       *ui.Opened
+	level   safemode.Level
+	srv     *Server
+	stop    chan struct{}
+	once    sync.Once      // close runs once
+	live    sync.WaitGroup // in-flight handlers; close waits for them
 
 	dbMu     sync.RWMutex // held for reading while something writes to the current database, for writing while it is switched
 	mu       sync.Mutex
@@ -136,6 +138,7 @@ func (s *Server) findConn(name string) (config.Connection, bool) {
 }
 
 func (s *Server) newSession(ctx context.Context, c config.Connection) (*session, error) {
+	_, renames := s.o.State.NameNow("", 0)
 	o, err := s.o.Connect(ctx, c)
 	if err != nil {
 		return nil, err
@@ -146,7 +149,7 @@ func (s *Server) newSession(ctx context.Context, c config.Connection) (*session,
 	}
 	lvl, _ := safemode.Parse(def) // unknown value parses to Safe2: fail closed
 	ss := &session{
-		id: randID(8), conn: c, o: o, level: lvl, srv: s, stop: make(chan struct{}),
+		id: randID(8), conn: c, renames: renames, o: o, level: lvl, srv: s, stop: make(chan struct{}),
 		results: map[string]*cached{}, plans: map[string]*plan{}, colCache: map[db.ObjRef][]db.Column{},
 		migs: map[string]*tools.Migration{}, jobs: map[string]*job{}, lastUsed: time.Now(),
 	}
@@ -305,6 +308,10 @@ func (s *Server) withSession(h sessHandler) handler {
 			ss.lastUsed = time.Now() // idle time counts from the end of a long request
 			ss.mu.Unlock()
 		}()
+		if r.Method != http.MethodGet && s.connMu.TryLock() { // the safe mode and read_only that another program gave the connection since hold for this request
+			_ = s.reloadConns()
+			s.connMu.Unlock()
+		}
 		if err := ss.onDatabase(r); err != nil {
 			return nil, err
 		}
@@ -355,7 +362,7 @@ func (ss *session) readOnlyViolation(stmts []db.Statement) error {
 }
 
 func (ss *session) readOnlyViolationAs(lexer string, stmts []db.Statement) error {
-	if !ss.conn.ReadOnly {
+	if !ss.readOnly() {
 		return nil
 	}
 	for _, st := range stmts {
