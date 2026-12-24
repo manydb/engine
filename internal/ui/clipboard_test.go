@@ -3,6 +3,8 @@ package ui
 import (
 	"strings"
 	"testing"
+
+	"manydb/internal/config"
 )
 
 func TestM2CopyRowsAsFromResults(t *testing.T) {
@@ -62,5 +64,30 @@ func TestClipRoundTrip(t *testing.T) {
 	}
 	if got := g.Rows[n].Cur; got[0] != "1" || got[1] != "'=foo" {
 		t.Fatalf("round trip %q -> %q", clip, got)
+	}
+}
+
+// Copy as CSV writes a row as the CSV export does: null_as and the decimal separator too. The web has the same cases in tests/copy.test.mjs.
+func TestCopiedCSVFollowsTheSettings(t *testing.T) {
+	old := copyCSV
+	defer func() { copyCSV = old }()
+	g := &Grid{}
+	g.SetData([]gridCol{{Name: "n", Type: "numeric(10,2)"}, {Name: "f", Type: "double precision"}, {Name: "s", Type: "text"}, {Name: "x", Type: "text"}}, [][]any{{"-29.50", 1.25, "1.5", nil}})
+	for _, c := range []struct {
+		csv  config.CSV
+		want string
+	}{
+		{config.CSV{}, "-29.50,1.25,1.5,"},
+		{config.CSV{Delimiter: ";", Decimal: ",", NullAs: "NUL"}, "-29,50;1,25;1.5;NUL"},
+		{config.CSV{Delimiter: ";", Decimal: ",", NullAs: "NUL", QuoteMode: "always", Quote: "'"}, "'-29,50';'1,25';'1.5';'NUL'"},
+	} {
+		copyCSV = c.csv
+		if got := g.FormatRect(0, 0, 0, 3, FmtCSV, "t"); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.csv, got, c.want)
+		}
+	}
+	copyCSV = config.CSV{}
+	if got := g.FormatRect(0, 3, 0, 3, FmtCSV, "t"); got != `""` {
+		t.Errorf("one NULL alone: %q", got)
 	}
 }

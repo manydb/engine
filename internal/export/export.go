@@ -549,20 +549,30 @@ func (e *csvEnc) row(vals []any) error {
 		} else {
 			cells[i] = db.FormatValue(v)
 		}
-		if e.c.Decimal != "" && e.decimal(i, v) {
-			cells[i] = strings.Replace(cells[i], ".", e.c.Decimal, 1)
-		}
+		cells[i] = csvDecimal(e.c, e.num[i], v, cells[i])
 	}
 	return e.write(cells)
 }
 
-// decimal: the cell is a number, not text that looks like one.
-func (e *csvEnc) decimal(i int, v any) bool {
+// CSVDecimal is s, the text of v in a column of type typ, with the decimal separator of c.
+func CSVDecimal(c config.CSV, typ string, v any, s string) string {
+	return csvDecimal(c, exactNumber(strings.ToLower(typ)), v, s)
+}
+
+func csvDecimal(c config.CSV, exact bool, v any, s string) string {
+	if c.Decimal == "" || !isDecimal(exact, v) {
+		return s
+	}
+	return strings.Replace(s, ".", c.Decimal, 1)
+}
+
+// isDecimal: the cell is a number, not text that looks like one. exact: its column has decimal numbers that arrive as text.
+func isDecimal(exact bool, v any) bool {
 	switch x := v.(type) {
 	case float64:
 		return true
 	case string:
-		if e.num[i] {
+		if exact {
 			_, err := strconv.ParseFloat(x, 64) // a money value such as $1,234.50 stays as it is
 			return err == nil || errors.Is(err, strconv.ErrRange)
 		}
