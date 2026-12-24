@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"manydb/internal/db"
 )
@@ -215,18 +216,22 @@ func indexSQL(ix db.Index) (string, error) {
 	if ix.Name != "" {
 		kw += " " + q(ix.Name)
 	}
-	parts := make([]string, len(ix.Columns))
-	for i, c := range ix.Columns {
+	t := kw + " (" + keyParts(ix.Columns) + ")"
+	if ix.Options != "" {
+		t += " " + ix.Options
+	}
+	return t, nil
+}
+
+func keyParts(cols []string) string {
+	parts := make([]string, len(cols))
+	for i, c := range cols {
 		if parts[i] = c; !strings.HasPrefix(c, "(") { // "(expr)" is a functional key part, emitted raw
 			m := keyPart.FindStringSubmatch(c) // "col", "col(10)", "col DESC"
 			parts[i] = q(m[1]) + m[2] + m[3]
 		}
 	}
-	t := kw + " (" + strings.Join(parts, ", ") + ")"
-	if ix.Options != "" {
-		t += " " + ix.Options
-	}
-	return t, nil
+	return strings.Join(parts, ", ")
 }
 
 var fkRules = map[string]bool{"": true, "NO ACTION": true, "RESTRICT": true, "CASCADE": true, "SET NULL": true, "SET DEFAULT": true}
@@ -264,6 +269,9 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		return nil, err
 	}
 	out, err := planTable(old, new, renamesIndexes(s.info))
+	if left := s.checked(old, new); err == nil && len(left) > 0 {
+		return nil, left
+	}
 	if err == nil && old != nil && len(out) > 0 {
 		l, err := lostWithColumns(old, new, s.maria)
 		if err != nil {
@@ -349,6 +357,35 @@ func primaryKey(t *db.TableDef) []string {
 	return pk
 }
 
+// keyIndex is the index entry of the primary key pk, which also knows the length of a part and its direction; nil when there is
+// none, or when it is of another key.
+func keyIndex(t *db.TableDef, pk []string) *db.Index {
+	for i, ix := range t.Indexes {
+		if ix.Primary && slices.EqualFunc(ix.Columns, pk, func(part, name string) bool { return part == name || keyName(part) == name }) {
+			return &t.Indexes[i]
+		}
+	}
+	return nil
+}
+
+func keyName(part string) string { return keyPart.FindStringSubmatch(part)[1] }
+
+// primarySQL is the key pk by its index entry. A form that changes the columns of the key has none: the parts that were in the old
+// one keep their length.
+func primarySQL(pk []string, ix, old *db.Index) string {
+	parts, options := slices.Clone(pk), ""
+	if ix != nil {
+		parts, options = ix.Columns, ix.Options
+	} else if old != nil {
+		for i, name := range parts {
+			if k := slices.IndexFunc(old.Columns, func(p string) bool { return keyName(p) == name }); k >= 0 {
+				parts[i] = old.Columns[k]
+			}
+		}
+	}
+	return strings.TrimSpace("PRIMARY KEY (" + keyParts(parts) + ") " + options)
+}
+
 // renamesIndexes: MariaDB knows RENAME INDEX from 10.5.2 on, every MySQL since 5.7. info is session.info.
 func renamesIndexes(info string) bool {
 	v, maria := strings.CutPrefix(info, "MariaDB ")
@@ -420,17 +457,30 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 	if renameIx {
 		ixNow = db.RenamedIndexes(old, new, sameIndex)
 	}
+	var again []string // columns that are dropped and added: their indexes are too, or the server goes by the old length of the column
+	for _, c := range new.Columns {
+		if was, is := generated(oldCols[c.OrigName]), generated(c); c.OrigName != "" && was != "" && is != "" && was != is && !old.Keep["column "+c.Name] && !new.Keep["column "+c.Name] {
+			again = append(again, c.Name)
+		}
+	}
+	remade := func(ix db.Index) bool {
+		return slices.ContainsFunc(ix.Columns, func(part string) bool {
+			return slices.ContainsFunc(again, func(c string) bool {
+				return part == c || keyName(part) == c || part[0] == '(' && strings.Contains(part, q(c))
+			})
+		})
+	}
 	for _, ix := range old.Indexes {
 		if ix.Primary {
 			continue
 		}
 		oldIx[ix.Name] = ix
-		if to, ok := ixNow[ix.Name]; ok {
+		if to, ok := ixNow[ix.Name]; ok && !remade(ix) {
 			clauses = append(clauses, "RENAME INDEX "+q(ix.Name)+" TO "+q(to))
 			moved[to] = true
 			continue
 		}
-		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n) {
+		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n) || remade(ix) {
 			clauses = append(clauses, "DROP INDEX "+q(ix.Name))
 		}
 	}
@@ -456,6 +506,7 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 	}
 
+	var left db.LeftOut
 	var cur []string // simulated column order, so positions are only emitted where needed
 	for _, c := range old.Columns {
 		if kept[c.Name] {
@@ -488,6 +539,19 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 			cur = append(cur[:i], append([]string{c.Name}, cur[i:]...)...)
 		}
 		oc := oldCols[c.OrigName]
+		if part := "column " + c.Name; old.Keep[part] || new.Keep[part] {
+			c = oc
+			c.OrigName, c.Name = oc.Name, new.Columns[i].Name
+			if def, err = columnSQL(c); err != nil {
+				return nil, err
+			}
+		} else if why := unchangeable(old, new, oc, c); why != "" {
+			left = append(left, db.LeftPart{Part: part, Why: why})
+		}
+		if was, is := generated(oc), generated(c); was != "" && is != "" && was != is { // with its indexes, see again
+			clauses = append(clauses, "DROP COLUMN "+q(c.OrigName), "ADD COLUMN "+def+pos+db.Remark("the server computes its values again"))
+			continue
+		}
 		changed := oc.Type != c.Type || oc.Nullable != c.Nullable || oc.Default != c.Default || oc.Extra != c.Extra
 		switch {
 		case c.OrigName != c.Name:
@@ -497,16 +561,20 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 	}
 
-	if oldPK, newPK := mapNames(primaryKey(old)), primaryKey(new); !equalStrings(oldPK, newPK) {
+	if len(left) > 0 {
+		return nil, left
+	}
+	oldPK, newPK := mapNames(primaryKey(old)), primaryKey(new)
+	if o, n := keyIndex(old, oldPK), keyIndex(new, newPK); !equalStrings(oldPK, newPK) || new.Exact && o != nil && n != nil && (!equalStrings(o.Columns, n.Columns) || o.Options != n.Options) {
 		if len(oldPK) > 0 {
 			clauses = append(clauses, "DROP PRIMARY KEY")
 		}
 		if len(newPK) > 0 {
-			clauses = append(clauses, "ADD PRIMARY KEY ("+colList(newPK)+")")
+			clauses = append(clauses, "ADD "+primarySQL(newPK, n, o))
 		}
 	}
 	for _, ix := range new.Indexes {
-		if o, ok := oldIx[ix.Name]; ix.Primary || moved[ix.Name] || ok && sameIndex(o, ix) {
+		if o, ok := oldIx[ix.Name]; ix.Primary || moved[ix.Name] || ok && sameIndex(o, ix) && !remade(ix) {
 			continue
 		}
 		t, err := indexSQL(ix)
@@ -608,6 +676,112 @@ func alterTable(tbl string, parts []string) string {
 	return "ALTER TABLE " + tbl + "\n  " + strings.Join(parts, ",\n  ")
 }
 
+// generated is STORED or VIRTUAL, or "" for an ordinary column.
+func generated(c db.Column) string {
+	const start = "GENERATED ALWAYS AS ("
+	if len(c.Extra) < len(start) || !strings.EqualFold(c.Extra[:len(start)], start) {
+		return ""
+	}
+	depth := 0
+	for i := len(start) - 1; i < len(c.Extra); i++ {
+		switch b := c.Extra[i]; b {
+		case '\'', '"', '`':
+			for i++; i < len(c.Extra) && c.Extra[i] != b; i++ {
+				if c.Extra[i] == '\\' && b != '`' {
+					i++
+				}
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				if kind := strings.ToUpper(strings.TrimSpace(c.Extra[i+1:])); strings.HasPrefix(kind, "STORED") || strings.HasPrefix(kind, "PERSISTENT") {
+					return "STORED"
+				}
+				return "VIRTUAL"
+			}
+		}
+	}
+	return "VIRTUAL"
+}
+
+// unchangeable is why no statement turns column o into c, or "". Both servers change the expression of a generated column in place
+// and make a stored one an ordinary one; from STORED to VIRTUAL and back the column is dropped and added in one ALTER.
+func unchangeable(old, new *db.TableDef, o, c db.Column) string {
+	was, is := generated(o), generated(c)
+	switch {
+	case was == is || was == "STORED" && is == "":
+		return ""
+	case is == "":
+		return fmt.Sprintf("column %q stays VIRTUAL: the server cannot make an ordinary column of it, and dropping it would lose its values; add another column, fill it and drop this one by hand", c.Name)
+	case was == "" && (new.Exact || is == "VIRTUAL"): // a form may ask for STORED, which writes over the values
+		return fmt.Sprintf("column %q stays an ordinary one: a column with values cannot become a generated one; drop the column and add it again by hand", c.Name)
+	case was == "":
+		return ""
+	}
+	user := ""
+	for _, x := range new.Columns {
+		if x.Name != c.Name && x.OrigName != "" && generated(x) != "" && strings.Contains(x.Extra, q(c.Name)) {
+			user = fmt.Sprintf("column %q", x.Name)
+		}
+	}
+	for _, x := range old.Columns {
+		if x.Name != o.Name && generated(x) != "" && strings.Contains(x.Extra, q(o.Name)) && slices.ContainsFunc(new.Columns, func(n db.Column) bool { return n.OrigName == x.Name }) {
+			user = fmt.Sprintf("column %q", x.Name)
+		}
+	}
+	for _, t := range []*db.TableDef{old, new} {
+		for _, fk := range t.ForeignKeys {
+			if slices.Contains(fk.Columns, c.Name) {
+				user = fmt.Sprintf("foreign key %q", fk.Name)
+			}
+		}
+		if strings.Contains(t.Partition.By, q(c.Name)) || slices.Contains(strings.FieldsFunc(t.Partition.By, func(r rune) bool { return r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }), c.Name) {
+			user = "the partitions"
+		}
+	}
+	return remakes(c.Name, was, is, user)
+}
+
+func remakes(col, was, is, user string) string {
+	if user == "" {
+		return ""
+	}
+	return fmt.Sprintf("column %q stays %s and does not become %s: it would have to be dropped and added, and %s uses it; do it by hand", col, was, is, user)
+}
+
+// checked finds the columns that go from STORED to VIRTUAL or back and that a check of the table names: MariaDB does not let them
+// go, and MySQL drops the check with the column without a word.
+func (s *session) checked(old, new *db.TableDef) (left db.LeftOut) {
+	if old == nil || s.db() == nil {
+		return nil
+	}
+	for _, c := range new.Columns {
+		i := slices.IndexFunc(old.Columns, func(o db.Column) bool { return c.OrigName != "" && o.Name == c.OrigName })
+		part := "column " + c.Name
+		if i < 0 || old.Keep[part] || new.Keep[part] {
+			continue
+		}
+		was, is := generated(old.Columns[i]), generated(c)
+		if was == "" || is == "" || was == is {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var name string
+		query := "SELECT k.CONSTRAINT_NAME FROM information_schema.check_constraints k JOIN information_schema.table_constraints t ON t.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND t.CONSTRAINT_NAME = k.CONSTRAINT_NAME " +
+			"WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? AND LOCATE(?, k.CHECK_CLAUSE) > 0 LIMIT 1"
+		if s.maria { // a check of the column itself is part of its definition
+			query = "SELECT CONSTRAINT_NAME FROM information_schema.check_constraints WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? AND LOCATE(?, CHECK_CLAUSE) > 0 AND NOT (LEVEL = 'Column' AND CONSTRAINT_NAME = " + quote(c.OrigName) + ") LIMIT 1"
+		}
+		err := s.db().QueryRowContext(ctx, query, s.schemaOf(db.ObjRef{Schema: old.Schema}), old.Name, q(c.OrigName)).Scan(&name)
+		cancel()
+		if err == nil {
+			left = append(left, db.LeftPart{Part: part, Why: remakes(c.Name, was, is, fmt.Sprintf("the check %q", name))})
+		}
+	}
+	return left
+}
+
 // staleIndex is the index that the server made for the foreign key old, when nothing else has an index for the columns that
 // the key is on now: the server makes one again, under the same name, and refuses the key while the first is there.
 func staleIndex(oldT, t *db.TableDef, old, now db.ForeignKey) (string, error) {
@@ -702,7 +876,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		parts = append(parts, def)
 	}
 	if pk := primaryKey(t); len(pk) > 0 {
-		parts = append(parts, "PRIMARY KEY ("+colList(pk)+")")
+		parts = append(parts, primarySQL(pk, keyIndex(t, pk), nil))
 	}
 	for _, ix := range t.Indexes {
 		if ix.Primary {

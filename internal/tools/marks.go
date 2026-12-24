@@ -190,7 +190,15 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 func (d *differ) keyMarks(o, t *db.TableDef) []want {
 	var out []want
 	add := func(text string, clauses ...string) { out = append(out, want{Mark{MayFail, text}, clauses}) }
-	if pk := keyColumns(t); len(pk) > 0 && !sameList(pk, keyColumns(o)) {
+	parts := func(t *db.TableDef) (out []string) { // with the length of each, on MySQL
+		for _, ix := range t.Indexes {
+			if ix.Primary {
+				out = ix.Columns
+			}
+		}
+		return out
+	}
+	if pk := keyColumns(t); len(pk) > 0 && (!sameList(pk, keyColumns(o)) || d.dialect == "mysql" && !sameList(parts(o), parts(t))) {
 		add("the new primary key is refused when rows share it or hold NULL in it", "ADD PRIMARY KEY", " PRIMARY KEY (") // the second: a key that keeps its name
 	}
 	for _, ix := range t.Indexes {
