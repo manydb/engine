@@ -7,13 +7,19 @@ WITH (SELECT max(number) FROM numbers(10)) AS m SELECT number FROM numbers(10) W
 WITH a AS (SELECT number AS n FROM numbers(3)) SELECT n AS m FROM a
 WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t
 WITH toDate('2024-01-01') AS d SELECT d + 1
+WITH 12.345 AS x SELECT truncate(x, 1) AS y
+WITH a AS (SELECT number AS n FROM numbers(3)) SELECT truncate(avg(n), 1) AS y FROM a
 WITH a AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'b') AS y, replaceAll(s, 'a', 'b') FROM a
 WITH a AS (SELECT 1 AS x, 2 AS y) SELECT * REPLACE (x + 1 AS x) FROM a
+WITH a AS (SELECT 1 AS x, 2 AS y) SELECT * REPLACE x + 1 AS x FROM a
 WITH a AS (SELECT 1 AS x, 2 AS y) SELECT * EXCEPT (y) FROM a
+WITH a AS (SELECT count() AS update FROM numbers(3)) SELECT update FROM a
+WITH a AS (SELECT count() AS delete FROM numbers(3)) SELECT delete FROM a
 SELECT * REPLACE x + 1 AS x FROM (SELECT 1 AS x)
 SELECT * EXCEPT number FROM numbers(3)
 SELECT COLUMNS('^n') APPLY(sum) FROM numbers(3)
 FROM numbers(3) SELECT number
+FROM numbers(3) SELECT truncate(number / 3, 2)
 SELECT arrayMap(x -> x * 2, [1, 2, 3]), arrayFilter(x -> x > 1, [1, 2]), [1, 2][1], (1, 'a').1
 SELECT arrayJoin([1, 2, 3]) AS n
 SELECT n FROM (SELECT [1, 2] AS a) ARRAY JOIN a AS n
@@ -54,6 +60,7 @@ SELECT 1 EXCEPT SELECT 2
 SELECT * FROM values('a Int32, b String', (1, 'x'), (2, 'y'))
 SELECT * FROM generateRandom('a Int32', 1, 10, 2) LIMIT 1
 SELECT * FROM merge('system', '^tables$') LIMIT 1
+WITH a AS (SELECT * FROM merge('system', '^one$')) SELECT * FROM a
 SELECT * FROM view(SELECT 1 AS a)
 SELECT {a:Int32}
 SELECT 1::Int32, CAST('1' AS Int32), CAST('1', 'Int32'), toInt32OrNull('x')
@@ -94,6 +101,11 @@ SELECT extract('abc', 'b'), match('abc', 'b'), 'abc' LIKE 'a%', 'abc' ILIKE 'A%'
 SELECT 5--3
 SELECT 1 AS a -- it's fine⏎, 2 AS b
 SELECT 1 # it's⏎ + 1
+WITH replace('abc', 'a', 'b') AS x SELECT x
+WITH truncate(1.55, 1) AS x, 2 AS y SELECT x, y
+FROM numbers(3) SELECT number AS update ORDER BY update
+EXPLAIN SELECT truncate(1.5)
+FROM merge('system', '^one$') SELECT dummy
 
 == writes
 INSERT INTO t VALUES (1)
@@ -129,3 +141,6 @@ SELECT 1 # '⏎; DROP TABLE t
 EXCHANGE TABLES a AND b
 UNDROP TABLE t
 BACKUP TABLE t TO Disk('x')
+WITH truncate(1.55, 1) AS x INSERT INTO t SELECT x
+WITH 1 AS insert, 2 AS y INSERT INTO t SELECT y
+FROM numbers(3) SELECT number AS update INTO OUTFILE 'x'
