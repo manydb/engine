@@ -14,10 +14,10 @@ import (
 func init() { db.Register(postgres.New(config.Cockroach, adjust)) }
 
 // Every capability is on: CockroachDB has triggers (24.3+), functions, procedures, sequences, schemas,
-// matviews, roles and a cancellable query list. Columns are reordered by rebuilding the table (see
-// crdbRebuild in the postgres package). Its EXPLAIN is a text tree, parsed by ExplainTree("cockroach").
+// matviews, roles and a cancellable query list. Columns cannot be moved: only a rebuild of the table could,
+// which is not worth it for the order alone. Its EXPLAIN is a text tree, parsed by ExplainTree("cockroach").
 func adjust(c *db.Capabilities) {
-	c.ReorderColumns, c.Explain = true, "cockroach"
+	c.Explain = "cockroach"
 	c.Types = slices.DeleteFunc(db.DefaultTypes("postgres"), func(t string) bool { // PostgreSQL's that CockroachDB does not have
 		return slices.Contains([]string{"money", "cidr", "macaddr", "xml"}, t)
 	})
