@@ -1725,19 +1725,95 @@ func (t *tableTab) footer(th Theme, W int) string {
 // Hint is shown in the frame's bottom edge: the keys that matter for the current view.
 func (t *tableTab) Hint(th Theme) string {
 	km := t.ws.a.d.Keys
+	if g := t.hintGrid(); g != nil && g.Editing() {
+		return th.chips(cellEditKeys...)
+	}
+	enter := t.enterDoes()
 	switch {
 	case t.view == viewData && t.showFilters && t.fb.focus:
 		return th.chips("↵", "apply", "Tab", "field", "Space", "pick", "M-n", "add", "Esc", "hide")
-	case t.view == viewData && t.noEdits(): // nothing to edit or commit (T-P3-14)
-		return th.chips("↵", "quick look", "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
+	case t.view == viewData && !t.editable(): // nothing to edit or commit (T-P3-14)
+		return th.chips(keyIf("↵", enter), enter, "hjkl", "move", boundKey(km, keymap.Grid, "filters"), "filter")
 	case t.view == viewData:
-		return th.chips("↵", "edit", "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
+		return th.chips(keyIf("↵", enter), enter, "hjkl", "move", boundKey(km, keymap.Grid, "add_row"), "add row", boundKey(km, keymap.Grid, "commit"), "commit", boundKey(km, keymap.Grid, "filters"), "filter")
 	case (t.view == viewStructure || t.view == viewIndex) && t.noDesign():
 		return th.chips("hjkl", "move", boundKey(km, keymap.Global, "show_data"), "data")
 	case t.view == viewStructure || t.view == viewIndex:
-		return th.chips("↵", "edit/toggle", boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
+		return th.chips(keyIf("↵", enter), enter, boundKey(km, keymap.Structure, "add_row"), "add", "Del", "remove", boundKey(km, keymap.Structure, "commit"), "commit")
 	}
 	return th.chips(t.viewKeys()...)
+}
+
+// cellEditKeys are the key/label pairs of a grid while a cell is typed into.
+var cellEditKeys = []string{"↵", "save", "Tab", "next cell", "Esc", "cancel"}
+
+// searchKeys are those of the search field over a list, in which every letter is typed.
+var searchKeys = []string{"↵", "to the list", "Esc", "clear"}
+
+var consoleFindKeys = []string{"↵", "find", "Esc", "cancel"}
+
+// keyIf is key while it does something, "" (no hint) otherwise.
+func keyIf(key, does string) string {
+	if does == "" {
+		return ""
+	}
+	return key
+}
+
+// hintGrid is the grid the current view shows; nil for text and while the structure loads.
+func (t *tableTab) hintGrid() *Grid {
+	switch t.view {
+	case viewData:
+		return t.grid
+	case viewStructure, viewIndex:
+		return t.editGrid()
+	}
+	return nil
+}
+
+// editable is whether the rows can be edited. grid.Editable is off during a load; the hints say then what holds after it.
+func (t *tableTab) editable() bool {
+	if !t.loading || t.noEdits() {
+		return t.grid.Editable
+	}
+	var shown []db.ResultColumn
+	for _, c := range t.gridCols() {
+		if !t.hidden[c.Name] {
+			shown = append(shown, db.ResultColumn{Name: c.Name})
+		}
+	}
+	return t.cols == nil || t.keyVisible(shown)
+}
+
+// enterDoes names what Enter does on the cursor cell, "" when it does nothing.
+func (t *tableTab) enterDoes() string {
+	g := t.hintGrid()
+	switch {
+	case t.view == viewData && t.loading && g.cur() == nil: // the first rows are on their way
+		return enterOn(t.editable())
+	case t.view == viewData:
+		return g.enterDoes(t.editable())
+	case g == nil || g.cur() == nil || g.cur().State == rowDeleted || !g.Editable:
+		return ""
+	case t.view == viewIndex:
+		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit"}[g.col]
+	}
+	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit"}[g.col]
+}
+
+// enterDoes names what Enter does on the cursor cell of a grid of rows: a row marked for deletion is only looked at.
+func (g *Grid) enterDoes(editable bool) string {
+	if g.cur() == nil {
+		return ""
+	}
+	return enterOn(editable && g.cur().State != rowDeleted)
+}
+
+func enterOn(editable bool) string {
+	if editable {
+		return "edit"
+	}
+	return "quick look"
 }
 
 // viewKeys are the key/label pairs of a view that is only read: DDL, Json and Tree.

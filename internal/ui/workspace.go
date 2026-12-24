@@ -1704,7 +1704,11 @@ func (w *Workspace) view(th Theme, W, H int) string {
 	if detW > 0 {
 		var hint string
 		if w.focusDetail {
-			hint = th.chips("↵", "edit", "jk", "field", "Esc", "back")
+			enter := "edit"
+			if t, ok := w.tab().(*tableTab); ok {
+				enter = t.enterDoes()
+			}
+			hint = th.chips(keyIf("↵", enter), enter, "jk", "field", "Esc", "back")
 		}
 		cols = append(cols, " ", w.frame(th, "Row details", hint, w.detailView(th, detW-4, mainH-2), detW, mainH, w.focusDetail))
 	}

@@ -110,3 +110,99 @@ func TestHelpListsWhatThePaneHas(t *testing.T) {
 		}
 	}
 }
+
+// What the frame and the status line say about Enter is what Enter does (#828): it depends on the row, the hidden columns,
+// the connection and on whether something is typed.
+func TestEnterDoesWhatItsHintSays(t *testing.T) {
+	customers := func(h *harness) *Grid { h.openCustomers(); return h.a.ws().tab().(*tableTab).grid }
+	structure := func(view string, col int) func(h *harness) {
+		return func(h *harness) {
+			h.openCustomers()
+			h.run(view)
+			if view == "show_index" {
+				h.run("add_row") // the table has none to show
+			}
+			h.a.ws().tab().(*tableTab).editGrid().GoCol(col, false)
+		}
+	}
+	for _, c := range []struct {
+		name     string
+		readOnly bool
+		open     func(h *harness)
+		hint     string // what stands behind ↵; "" = no ↵
+		shows    string // what the screen shows after Enter
+	}{
+		{"a cell", false, func(h *harness) { customers(h) }, "edit", "Edit id"},
+		{"hidden key", false, func(h *harness) {
+			customers(h)
+			tt := h.a.ws().tab().(*tableTab)
+			tt.hidden["id"] = true
+			h.pump(tt.load())
+		}, "quick look", "Quick look"},
+		{"read-only connection", true, func(h *harness) { customers(h) }, "quick look", "Quick look"},
+		{"deleted row", false, func(h *harness) { customers(h).DeleteRows() }, "quick look", "Quick look"},
+		{"typing in a cell", false, func(h *harness) { customers(h); h.press("l", "e"); h.typeText("Q") }, "save", "customers ●"},
+		{"no rows", false, func(h *harness) { customers(h).Rows = nil }, "", ""},
+		{"row details", false, func(h *harness) { customers(h); h.a.ws().showDetail, h.a.ws().focusDetail = true, true }, "edit", "Edit id"},
+		{"row details, read-only", true, func(h *harness) { customers(h); h.a.ws().showDetail, h.a.ws().focusDetail = true, true }, "quick look", "Quick look"},
+		{"a result", false, func(h *harness) { queryResult(h, "select * from customers") }, "edit", "Edit id"},
+		{"a result without its key", false, func(h *harness) { queryResult(h, "select name from customers") }, "quick look", "Quick look"},
+		{"deleted row of a result", false, func(h *harness) { queryResult(h, "select * from customers"); h.run("delete_rows") }, "quick look", "Quick look"},
+		{"typing in a result", false, func(h *harness) { queryResult(h, "select * from customers"); h.press("l", "e"); h.typeText("Q") }, "save", "SQL 1 ●"},
+		{"structure, name", false, structure("show_structure", scName), "edit", ""},
+		{"structure, nullable", false, structure("show_structure", scNull), "toggle", "customers ●"},
+		{"structure, extra", false, structure("show_structure", scExtra), "", ""},
+		{"index, unique", false, structure("show_index", icUnique), "toggle", "customers ●"},
+		{"index, method", false, structure("show_index", icAlgo), "", ""},
+		{"searching the sidebar", false, func(h *harness) { h.a.ws().focusSB = true; h.press("/"); h.typeText("cust") }, "to the list", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, func(cn *config.Connection, _ *config.Config) { cn.ReadOnly = c.readOnly })
+			h.size(170, 40)
+			h.connect()
+			c.open(h)
+			h.a.toast = ""
+			h.screen() // sets focusHint
+			enter := func(line string) string {
+				line, ok := " "+squash(line)+" ", false
+				if _, line, ok = strings.Cut(line, " ↵ "); !ok {
+					return ""
+				}
+				return line
+			}
+			frame, pairs := h.a.ws().focusHint, h.a.contextHintPairs()
+			status := stripANSI(h.a.renderHints(pairs))
+			for where, got := range map[string]string{"frame": enter(frame), "status line": enter(status)} {
+				if where == "status line" && c.hint != "" && got == "" && strings.Contains(c.name, "result") {
+					continue // it leaves Enter to the frame there
+				}
+				if c.hint == "" && got != "" || !strings.HasPrefix(got, c.hint) {
+					t.Errorf("%s: ↵ %q, want %q", where, got, c.hint)
+				}
+			}
+			before := len(h.a.overlays)
+			h.press("enter")
+			if c.shows != "" {
+				h.want(c.shows)
+			} else if len(h.a.overlays) != before {
+				t.Errorf("Enter opened something:\n%s", h.screen())
+			}
+		})
+	}
+}
+
+// While the rows load again the hint says what holds after it, so that it does not flicker at every page.
+func TestHintHoldsDuringALoad(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tt := h.a.ws().tab().(*tableTab)
+	tt.load()
+	if got := squash(stripANSI(tt.Hint(h.a.th))); !strings.HasPrefix(got, "↵ edit ") {
+		t.Errorf("loading: %q", got)
+	}
+	tt.hidden["id"] = true
+	if got := squash(stripANSI(tt.Hint(h.a.th))); !strings.HasPrefix(got, "↵ quick look ") {
+		t.Errorf("loading without the key: %q", got)
+	}
+}
