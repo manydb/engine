@@ -18,6 +18,8 @@ type termState struct {
 	blurred bool
 	lastKey time.Time
 	mouse   mouseState
+	drawn   drawnDlg // the dialog on top as it was drawn last
+	covered int      // how many lines at the bottom of the body are under a panel (the keys after the prefix, a long notice)
 }
 
 // zen reports whether the active workspace hides its panels and the status line (toggle_panels).

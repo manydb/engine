@@ -188,8 +188,9 @@ var errDuplicate = errors.New("duplicate rows share a key, so they cannot be com
 // writable drops what the server refuses to be told: generated columns and SQL Server's rowversion everywhere, and
 // always-identity columns in an update; an insert keeps those (Change.KeepIdentity). An update left empty goes.
 func writable(changes []db.Change, dialect string, cols []db.Column) []db.Change {
-	computed, identity := map[string]bool{}, map[string]bool{}
+	computed, identity, auto := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, c := range cols {
+		auto[c.Name] = c.AutoIncrement()
 		computed[c.Name] = c.Generated() || dialect == "mssql" && (strings.EqualFold(c.Type, "timestamp") || strings.EqualFold(c.Type, "rowversion"))
 		identity[c.Name] = c.AlwaysIdentity()
 	}
@@ -200,7 +201,7 @@ func writable(changes []db.Change, dialect string, cols []db.Column) []db.Change
 			if computed[kv.Col] || identity[kv.Col] && c.Kind == db.Update {
 				continue
 			}
-			c.KeepIdentity = c.KeepIdentity || identity[kv.Col]
+			c.KeepIdentity = c.KeepIdentity || identity[kv.Col] || auto[kv.Col]
 			set = append(set, kv)
 		}
 		if c.Set = set; c.Kind != db.Update || len(set) > 0 {
