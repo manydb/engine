@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -458,6 +459,33 @@ var sslModes = map[string]string{"disable": "DISABLED", "prefer": "PREFERRED", "
 var mariaSSL = map[string]string{"disable": "--skip-ssl", "prefer": "--skip-ssl-verify-server-cert", "require": "--ssl --skip-ssl-verify-server-cert",
 	"verify-ca": "--ssl --ssl-verify-server-cert", "verify-full": "--ssl --ssl-verify-server-cert", "verify-identity": "--ssl --ssl-verify-server-cert"}
 
+// mongoTLS are the arguments with which mongodump and mongorestore connect as the session does: without TLS unless ssl_mode
+// asks for it. A certificate and a key in two files are joined when the tool runs.
+// shortcut: the tools cannot leave out the host name alone (their --sslAllowInvalidHostnames checks nothing at all), so
+// verify-ca checks both.
+func mongoTLS(c config.Connection) ([]string, error) {
+	args := []string{"--ssl"}
+	switch c.SSLMode {
+	case "", "disable", "prefer":
+		return nil, nil
+	case "require":
+		args = append(args, "--tlsInsecure")
+	case "verify-ca", "verify-full", "verify-identity":
+	default:
+		return nil, fmt.Errorf("unsupported ssl_mode %q", c.SSLMode)
+	}
+	if c.SSLCA != "" {
+		args = append(args, "--sslCAFile="+c.SSLCA)
+	}
+	switch {
+	case (c.SSLCert == "") != (c.SSLKey == ""):
+		return nil, errors.New("ssl_cert and ssl_key must be set together")
+	case c.SSLCert != "" && c.SSLCert == c.SSLKey:
+		args = append(args, "--sslPEMKeyFile="+c.SSLCert)
+	}
+	return args, nil
+}
+
 // mariaTool: the program is MariaDB's. The name does not say it: many systems install MariaDB's as mysqldump.
 func mariaTool(t Tool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -827,10 +855,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 	switch c.Driver {
 	case config.Postgres:
 		env := []string{"PGPASSWORD=" + c.Password, "PGDATABASE=" + d} // env, not -d: -d parses "host=..." as a conninfo
-		if m := c.SSLMode; m != "" {
+		// the session takes the TLS settings from the options, too
+		if m := cmp.Or(c.SSLMode, c.Options["sslmode"]); m != "" {
 			env = append(env, "PGSSLMODE="+strings.Replace(m, "verify-identity", "verify-full", 1))
 		}
-		for _, f := range [][2]string{{"PGSSLROOTCERT=", c.SSLCA}, {"PGSSLCERT=", c.SSLCert}, {"PGSSLKEY=", c.SSLKey}} {
+		for _, f := range [][2]string{{"PGSSLROOTCERT=", cmp.Or(c.SSLCA, c.Options["sslrootcert"])}, {"PGSSLCERT=", cmp.Or(c.SSLCert, c.Options["sslcert"])}, {"PGSSLKEY=", cmp.Or(c.SSLKey, c.Options["sslkey"])}} {
 			if f[1] != "" {
 				env = append(env, f[0]+f[1])
 			}
@@ -898,7 +927,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		jobsMu.Unlock()
 		return cmd, nil
 	case config.Mongo:
-		u := url.URL{Scheme: "mongodb", Host: c.Host + ":" + o.port(), Path: "/" + d}
+		u := url.URL{Scheme: "mongodb", Host: net.JoinHostPort(c.Host, o.port()), Path: "/" + d}
 		as := c.Options["authSource"]
 		if c.User != "" {
 			u.User = url.User(c.User)
@@ -932,7 +961,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			u.Path = "/" // a database there is a filter: only what the archive has under that name would be restored
 			rename = []string{"--nsFrom=" + from + ".$coll$", "--nsTo=" + d + ".$coll$"}
 		}
-		args := append([]string{"--uri=" + u.String()}, rename...)
+		secure, err := mongoTLS(c)
+		if err != nil {
+			return nil, err
+		}
+		args := append(append([]string{"--uri=" + u.String()}, secure...), rename...)
 		if restore {
 			args = append(args, "--archive="+o.File)
 		} else {
@@ -951,23 +984,45 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 						return nil, err
 					}
 				}
-				if c.Password == "" {
-					return fin, nil
+				var temp []string
+				done := func(err error) error {
+					for _, f := range temp {
+						os.Remove(f)
+					}
+					return fin(err)
 				}
-				f, err := os.CreateTemp("", "manydb-mongo-*.yaml") // CreateTemp is 0600
-				if err != nil {
-					return nil, err
+				add := func(flag, pattern string, text []byte) error {
+					f, err := os.CreateTemp("", pattern) // CreateTemp is 0600
+					if err != nil {
+						return err
+					}
+					temp = append(temp, f.Name())
+					_, err = f.Write(text)
+					if e := f.Close(); err == nil {
+						err = e
+					}
+					cm.Args = append(cm.Args, flag+f.Name())
+					return err
 				}
-				_, err = f.WriteString("password: " + strconv.Quote(c.Password) + "\n")
-				if e := f.Close(); err == nil {
-					err = e
+				if c.Password != "" {
+					if err := add("--config=", "manydb-mongo-*.yaml", []byte("password: "+strconv.Quote(c.Password)+"\n")); err != nil {
+						return nil, done(err)
+					}
 				}
-				if err != nil {
-					os.Remove(f.Name())
-					return nil, err
+				if len(secure) > 0 && c.SSLCert != "" && c.SSLCert != c.SSLKey { // the tools want both in one file
+					cert, err := os.ReadFile(c.SSLCert)
+					if err != nil {
+						return nil, done(fmt.Errorf("ssl_cert: %w", err))
+					}
+					key, err := os.ReadFile(c.SSLKey)
+					if err != nil {
+						return nil, done(fmt.Errorf("ssl_key: %w", err))
+					}
+					if err := add("--sslPEMKeyFile=", "manydb-mongo-*.pem", slices.Concat(cert, []byte("\n"), key)); err != nil {
+						return nil, done(err)
+					}
 				}
-				cm.Args = append(cm.Args, "--config="+f.Name())
-				return func(err error) error { os.Remove(f.Name()); return fin(err) }, nil
+				return done, nil
 			}}
 		}
 		if restore {
