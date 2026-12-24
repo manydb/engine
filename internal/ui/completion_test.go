@@ -125,3 +125,18 @@ func TestAddSpaceAfterTables(t *testing.T) {
 		}
 	}
 }
+
+// The words of the MongoDB shell keep their case, whatever [editor] uppercase_keywords says.
+func TestMongoWordsKeepTheirCase(t *testing.T) {
+	for _, upper := range []bool{true, false} {
+		h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Editor.UppercaseKeywords = upper })
+		h.fake.dialect = "mongo"
+		h.connect()
+		h.prefix("e")
+		h.typeText("ISOD")
+		h.press("tab")
+		if got := h.queryTab().ed.Text(); got != "ISODate" {
+			t.Errorf("uppercase_keywords %v: %q", upper, got)
+		}
+	}
+}
