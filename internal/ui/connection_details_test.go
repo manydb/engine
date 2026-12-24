@@ -38,7 +38,7 @@ func TestM6SafeModeLoweringAsksForThePassword(t *testing.T) {
 	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "safe1" })
 	h.connect()
 	h.run("safe_mode")
-	h.press("enter") // Silent
+	h.pickLabel("Silent")
 	h.want("Enter the database password")
 	setField(t, h, "pw", "nope")
 	h.press("enter")

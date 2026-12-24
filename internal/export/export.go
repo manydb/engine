@@ -51,7 +51,9 @@ type Options struct {
 	RawFormulas bool
 	NoHeader    bool   // csv only: skip the header row
 	NullAs      string // csv only: text written for NULL; "" falls back to CSV.NullAs, then an empty cell
-	table       bool   // the rows are those of a table (see ForTable), not of a query: the file can go back into one
+	// Note, when set, is told what a reader of the file should know of it, before the first byte is written.
+	Note  func(string)
+	table bool // the rows are those of a table (see ForTable), not of a query: the file can go back into one
 }
 
 const pageSize = 1000
@@ -427,7 +429,7 @@ func open(w io.Writer, o Options) (*stream, error) {
 		if x, ok := db.DialectFor(d); ok {
 			d = x.Name
 		}
-		s.e = &parquetEnc{w: w, at: file, dialect: d}
+		s.e = &parquetEnc{w: w, at: file, dialect: d, say: o.Note}
 	default:
 		return nil, fmt.Errorf("unknown export format %q", o.Format)
 	}

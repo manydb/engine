@@ -76,7 +76,7 @@ func (v *boardView) activateDropdown(p board.Panel) tea.Cmd {
 				}
 				items = append(items, pickItem{Label: label, Value: o})
 			}
-			v.w.a.push(&pickerDlg{title: p.Title + " ($" + p.Var + ")", filter: true, items: items, empty: "no options",
+			v.w.a.push(&pickerDlg{title: p.Title + " ($" + p.Var + ")", filter: true, items: items, sel: itemAt(items, v.vals[p.Var]), empty: "no options",
 				onPick: func(it pickItem, _ bool) tea.Cmd { return v.setVar(p.Var, it.Value.(string)) }})
 			if cut {
 				return v.w.a.say("only the first %d options are listed", board.DropdownLimit)

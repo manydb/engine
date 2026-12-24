@@ -145,7 +145,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	j.mu.Lock()
-	file, name, ready := j.file, j.fileName, j.done && j.err == ""
+	file, name, note, ready := j.file, j.fileName, j.note, j.done && j.err == ""
 	j.mu.Unlock()
 	if file == "" || !ready {
 		return nil, &apiErr{Code: http.StatusNotFound, Msg: "this job has no file to download (not finished, failed, or already downloaded)"}
@@ -154,6 +154,7 @@ func (s *Server) jobFile(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
+	noteHeader(rw(r), note)
 	sent := false
 	defer func() { // also runs when an aborted download panics with ErrAbortHandler: then the file stays for a retry
 		f.Close()

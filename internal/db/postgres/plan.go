@@ -136,19 +136,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if word != "TABLE" || newName == "" {
 			return nil, errors.New("clone: needs a table and new_name")
 		}
-		if s.crdb {
-			return s.crdbClone(ref, qn, newName, opt(opts, "with_data"))
-		}
-		nq := qname(ref.Schema, newName)
-		out := []db.Statement{stmt("CREATE TABLE " + nq + " (LIKE " + qn + " INCLUDING ALL)")}
-		if opt(opts, "with_data") {
-			ins, err := s.copyRows(ref, qn, nq)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, stmt(ins), stmt(resyncSequences(ref.Schema, newName, nq)))
-		}
-		return out, nil
+		return s.cloneTable(ref, qn, newName, opt(opts, "with_data"))
 	case db.OpRenameObject:
 		if newName == "" {
 			return nil, errors.New("rename: new_name is required")
@@ -184,26 +172,6 @@ func (s *session) copyRows(ref db.ObjRef, qn, nq string) (string, error) {
 		}
 	}
 	return "INSERT INTO " + nq + into + " OVERRIDING SYSTEM VALUE SELECT " + from + " FROM " + qn, nil
-}
-
-// resyncSequences gives a clone its own sequence for every serial column (LIKE copies the source's
-// nextval default) and moves each identity/serial sequence past the copied rows.
-func resyncSequences(schema, name, nq string) string {
-	return `DO $$ DECLARE r record; sq text; BEGIN
-FOR r IN SELECT a.attname AS n, a.attidentity AS i, pg_get_expr(d.adbin, d.adrelid) AS e
-  FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-  WHERE a.attrelid = ` + lit(nq) + `::regclass AND a.attnum > 0 AND NOT a.attisdropped LOOP
-  sq := NULL;
-  IF r.i <> '' THEN sq := pg_get_serial_sequence(` + lit(nq) + `, r.n);
-  ELSIF r.e LIKE 'nextval(%' THEN
-    sq := format('%I.%I', ` + lit(schema) + `, ` + lit(name) + ` || '_' || r.n || '_seq');
-    EXECUTE format('CREATE SEQUENCE %s OWNED BY %s.%I', sq, ` + lit(nq) + `::regclass, r.n);
-    EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT nextval(%L)', ` + lit(nq) + `::regclass, r.n, sq);
-  END IF;
-  IF sq IS NOT NULL THEN
-    EXECUTE format('SELECT setval(%L, coalesce(max(%I), 1), max(%I) IS NOT NULL) FROM %s', sq, r.n, r.n, ` + lit(nq) + `::regclass);
-  END IF;
-END LOOP; END $$`
 }
 
 func lit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }

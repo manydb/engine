@@ -778,6 +778,9 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		return false
 	}
 	stop = it.halt && i < n-1
+	if hint := ss.srv.paramsHint(ss.capsOf(cmp.Or(run.pin, run.tab)).Lexer(), it.Stmt, it.Error); hint != "" {
+		it.Error += "\n" + hint
+	}
 	if stop {
 		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
 	}

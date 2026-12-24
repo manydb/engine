@@ -2,6 +2,8 @@ package export
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/parquet-go/parquet-go"
 
@@ -24,13 +27,15 @@ import (
 // (a NaN in a DECIMAL column, a MySQL date 0000-00-00), so all rows are read first: the first parquetHeld of them stay in
 // memory, the others go through a temporary file. The library keeps a row group in memory until it ends, so one ends
 // after parquetGroup bytes of values: the memory of an export does not grow with the table. A column gets the type that its database type stands for when every
-// value fits it, else the one that its values have in common, else text; every column is nullable.
+// value fits it, else the one that its values have in common, else text, or binary where text could not hold the bytes (see
+// pqMixed); every column is nullable.
 type parquetEnc struct {
 	w       io.Writer
 	at      io.Writer         // where the export goes, for the place of the temporary file
 	dialect string            // decides what "timestamp" and "date" mean
 	decl    map[string]string // set by Table: the types of the columns with their precision, by name
 	stop    func() error      // set by Table: the error of an export that was cancelled
+	say     func(string)      // Options.Note
 	cols    []pqCol
 	held    [][]any
 	heldLen int // bytes of the values in held
@@ -73,11 +78,26 @@ const (
 	pqJSON
 	pqInt32    // these two only for the values of documents
 	pqObjectID // a text; the file says in TypesKey that it was an ObjectId
+	pqMixed    // binary data next to other values, or text that is not UTF-8: the bytes of each, and MixedKey says what it was
 )
 
 // TypesKey is the entry of the file's metadata with what the types of Parquet cannot say, by column: "objectId" for a text
 // column of MongoDB ObjectIds, "int" for one of whole numbers of 32 and of 64 bits.
 const TypesKey = "manydb.types"
+
+// MixedKey is the entry with what the values of the binary columns were that did not only hold binary data (SQLite takes any
+// value in any column): JSON with, by column, one Mixed letter for each row of the file, packed with gzip.
+const MixedKey = "manydb.mixed"
+
+// The letters of MixedKey. A number or a boolean is in the file as its text.
+const (
+	MixedNull   = '0'
+	MixedText   = 't'
+	MixedBinary = 'b'
+	MixedInt    = 'i'
+	MixedDouble = 'f'
+	MixedBool   = 'l'
+)
 
 // pqCol is what is known of a column.
 type pqCol struct {
@@ -95,6 +115,11 @@ type pqCol struct {
 	big  bool // a whole number that a double cannot hold
 	odd  bool // a time of a year that other readers do not take
 	long bool // a value of more than pqLong bytes
+	bin  bool // one of them is binary data
+	raw  bool // a text that is not UTF-8
+
+	was    *gzip.Writer // pqMixed: the letters for MixedKey, into packed
+	packed *bytes.Buffer
 }
 
 // spooledTime is a time in the temporary file, which does not keep the zone that says how it is shown.
@@ -275,9 +300,9 @@ func (c *pqCol) note(v any, dialect string) {
 	}
 	switch x := v.(type) {
 	case string:
-		c.long = c.long || len(x) > pqLong
+		c.long, c.raw = c.long || len(x) > pqLong, c.raw || !utf8.ValidString(x)
 	case []byte:
-		c.long = c.long || len(x) > pqLong
+		c.long, c.bin = c.long || len(x) > pqLong, true
 	}
 	if t, ok := v.(time.Time); ok {
 		c.time(t)
@@ -315,7 +340,7 @@ func (c *pqCol) note(v any, dialect string) {
 			c.bad = !ok
 		case pqJSON:
 			s, ok := v.(string)
-			c.bad = !ok || !json.Valid([]byte(s))
+			c.bad = !ok || !json.Valid([]byte(s)) || !utf8.ValidString(s)
 		}
 	}
 }
@@ -342,6 +367,10 @@ func (c *pqCol) kind() pqKind {
 		k = c.seen
 	}
 	switch k {
+	case pqText:
+		if c.bin || c.raw {
+			return pqMixed
+		}
 	case pqUnknown:
 		return pqText
 	case pqDate, pqStamp, pqInstant:
@@ -639,6 +668,7 @@ func (f pqField) Value(base reflect.Value) reflect.Value {
 
 func (e *parquetEnc) start() {
 	g, types := orderedGroup{Group: parquet.Group{}}, map[string]string{}
+	var mixed []string
 	var opts []parquet.WriterOption
 	for i := range e.cols {
 		c := &e.cols[i]
@@ -668,6 +698,10 @@ func (e *parquetEnc) start() {
 			n = parquet.Leaf(parquet.BooleanType)
 		case pqBytes:
 			n = parquet.Leaf(parquet.ByteArrayType)
+		case pqMixed:
+			n, mixed = parquet.Leaf(parquet.ByteArrayType), append(mixed, c.name)
+			c.packed = &bytes.Buffer{}
+			c.was = gzip.NewWriter(c.packed)
 		case pqDate:
 			n = parquet.Date()
 		case pqTime:
@@ -702,6 +736,46 @@ func (e *parquetEnc) start() {
 		b, _ := json.Marshal(types)
 		e.pw.SetKeyValueMetadata(TypesKey, string(b))
 	}
+	if len(mixed) > 0 && e.say != nil {
+		e.say("Written as binary, because of binary data next to other values or text that is not UTF-8: " + strings.Join(mixed, ", "))
+	}
+}
+
+// mixed is the bytes of a value of a pqMixed column and its letter for MixedKey.
+func mixed(v any) ([]byte, byte) {
+	switch x := v.(type) {
+	case []byte:
+		return x, MixedBinary
+	case string:
+		return []byte(x), MixedText
+	case int64:
+		return strconv.AppendInt(nil, x, 10), MixedInt
+	case float64:
+		return strconv.AppendFloat(nil, x, 'g', -1, 64), MixedDouble
+	case bool:
+		return strconv.AppendBool(nil, x), MixedBool
+	case spooledTime:
+		return []byte(x.Text), MixedText
+	}
+	return []byte(db.FormatValue(v)), MixedText
+}
+
+// noteMixed writes what the values of the pqMixed columns were, once the last row is in the file.
+func (e *parquetEnc) noteMixed() error {
+	was := map[string][]byte{}
+	for _, c := range e.cols {
+		if c.was != nil {
+			if err := c.was.Close(); err != nil {
+				return err
+			}
+			was[c.name] = c.packed.Bytes()
+		}
+	}
+	if len(was) > 0 {
+		b, _ := json.Marshal(was)
+		e.pw.SetKeyValueMetadata(MixedKey, string(b))
+	}
+	return nil
 }
 
 // value is v as the column's type has it; every value was noted before the type was chosen.
@@ -714,6 +788,11 @@ func (c *pqCol) value(v any, dialect string) (parquet.Value, bool) {
 		if v = d.V; c.want == pqJSON {
 			return parquet.ByteArrayValue([]byte(d.json())), true
 		}
+	}
+	if c.want == pqMixed {
+		b, letter := mixed(v)
+		c.was.Write([]byte{letter}) // into memory
+		return parquet.ByteArrayValue(b), true
 	}
 	if x, ok := v.(spooledTime); ok {
 		if v = x.At; c.want == pqText {
@@ -774,12 +853,6 @@ func (c *pqCol) value(v any, dialect string) (parquet.Value, bool) {
 		b, ok := pqUUIDOf(s, dialect)
 		return parquet.FixedLenByteArrayValue(b), ok
 	}
-	switch x := v.(type) {
-	case string:
-		return parquet.ByteArrayValue([]byte(x)), true
-	case []byte:
-		return parquet.ByteArrayValue([]byte(strings.ToValidUTF8(string(x), "\uFFFD"))), true
-	}
 	return parquet.ByteArrayValue([]byte(db.FormatValue(v))), true
 }
 
@@ -787,6 +860,9 @@ func (e *parquetEnc) put(vals []any) error {
 	row := make(parquet.Row, len(e.cols))
 	for i := range e.cols {
 		if i >= len(vals) || vals[i] == nil || db.IsNull(vals[i]) {
+			if e.cols[i].was != nil {
+				e.cols[i].was.Write([]byte{MixedNull})
+			}
 			row[i] = parquet.NullValue().Level(0, 0, i)
 			e.bufLen++
 			continue
@@ -866,6 +942,9 @@ func (e *parquetEnc) close() error {
 		}
 	}
 	if err := e.flush(); err != nil {
+		return err
+	}
+	if err := e.noteMixed(); err != nil {
 		return err
 	}
 	return e.pw.Close()
