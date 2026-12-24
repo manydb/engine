@@ -43,4 +43,12 @@ func TestWholeColumns(t *testing.T) {
 	if got := WholeColumns(cols); !slices.Equal(got, []string{"id", "secret"}) {
 		t.Errorf("%v", got)
 	}
+	// #1095: ClickHouse computes these again, and an EPHEMERAL one cannot be read
+	cols = append(cols, Column{Name: "m", Extra: "MATERIALIZED id * 2", Invisible: true}, Column{Name: "e", Extra: "EPHEMERAL 0", Invisible: true})
+	if got := WholeColumns(cols); !slices.Equal(got, []string{"id", "secret"}) {
+		t.Errorf("%v", got)
+	}
+	if got := WholeColumns(cols[2:]); got != nil {
+		t.Errorf("%v", got)
+	}
 }

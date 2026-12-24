@@ -85,6 +85,16 @@ func TestAnswersHaveALimitedSize(t *testing.T) {
 	}
 }
 
+// engine#1089: the encoder put U+FFFD in the place of a byte that is not UTF-8.
+func TestAnswersKeepBytes(t *testing.T) {
+	long := strings.Repeat("a", maxValue) + "\xff"
+	got, _ := sized(t, &db.Result{HasRows: true, Columns: make([]db.ResultColumn, 4), Rows: [][]any{{"a\xffb", "é", []any{"\xfe"}, long}}})
+	r := got.Rows[0]
+	if r[0] != `\x61ff62` || r[1] != "é" || fmt.Sprint(r[2]) != `[\xfe]` || !strings.HasPrefix(r[3].(string), `\x6161`) || !strings.HasSuffix(r[3].(string), fmt.Sprintf("… [cut: %d bytes in all]", len(long))) {
+		t.Errorf("%.300q", fmt.Sprint(r))
+	}
+}
+
 // quoteSess is a server whose error quotes the value, as a failed cast does.
 type quoteSess struct{ *fakeSess }
 

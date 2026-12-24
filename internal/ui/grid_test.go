@@ -646,6 +646,27 @@ func TestThemeSurfaceKeys(t *testing.T) {
 }
 
 // T-P3-19: JSON copy keeps the column order (and stays valid JSON).
+// engine#1089: a text that is not UTF-8 goes to the clipboard as \x and hex digits, and the app's own paste gives the text back.
+func TestCopyOfTextThatIsNotUTF8(t *testing.T) {
+	g := &Grid{Dialect: "sqlite", W: 60, H: 8}
+	g.SetData([]gridCol{{Name: "a"}, {Name: "b"}}, [][]any{{"a\xffb", "é"}})
+	for f, want := range map[CopyFormat]string{
+		FmtPlain:    "\\x61ff62\té",
+		FmtCSV:      "\\x61ff62,é",
+		FmtJSON:     `"a": "\\x61ff62"`,
+		FmtHTML:     `<td>\x61ff62</td><td>é</td>`,
+		FmtMarkdown: `| \x61ff62 | é |`,
+		FmtInsert:   `VALUES (CAST(X'61ff62' AS TEXT), 'é');`,
+	} {
+		if got := g.CopyRows(f, "t"); !strings.Contains(got, want) {
+			t.Errorf("%s: %q, want %q", f, got, want)
+		}
+	}
+	if rows := ParseClip(g.CopyRows(FmtPlain, "t"), false); len(rows) != 1 || rows[0][0] != "a\xffb" {
+		t.Errorf("pasted %q", rows)
+	}
+}
+
 func TestM18JSONCopyKeepsColumnOrder(t *testing.T) {
 	g := &Grid{W: 60, H: 8}
 	g.SetData([]gridCol{{Name: "name"}, {Name: "city"}}, [][]any{{"Ann", "Paris"}, {"Bob", nil}})
