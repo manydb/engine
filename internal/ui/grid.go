@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -914,6 +915,35 @@ func (g *Grid) pendingRows() []pendingRow {
 			p.src[g.Cols[c].Name] = v
 		}
 		out = append(out, p)
+	}
+	return out
+}
+
+// editsSince is what now has that was does not have.
+func editsSince(now, was []pendingRow) (out []pendingRow) {
+	was = slices.Clone(was)
+	for _, p := range now {
+		i := slices.IndexFunc(was, func(o pendingRow) bool {
+			return o.state == p.state && (p.state == rowNew && reflect.DeepEqual(o, p) || p.state != rowNew && o.key == p.key)
+		})
+		if i < 0 {
+			out = append(out, p)
+			continue
+		}
+		o := was[i]
+		was = slices.Delete(was, i, i+1)
+		if p.state != rowClean {
+			continue
+		}
+		set := map[string]any{}
+		for c, v := range p.set {
+			if old, ok := o.set[c]; !ok || !reflect.DeepEqual(old, v) {
+				set[c] = v
+			}
+		}
+		if p.set = set; len(set) > 0 {
+			out = append(out, p)
+		}
 	}
 	return out
 }

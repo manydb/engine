@@ -344,11 +344,11 @@ func (w *Workspace) dataDiff() tea.Cmd {
 // previewStatements lists stmts, planned from changes, in a text view, below the notes, with Enter (or `a`) to send them
 // through the safe-mode gate.
 func (w *Workspace) previewStatements(title string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
-	return w.previewGuarded(title, changes, stmts, func(send func() tea.Cmd) tea.Cmd { return send() }, then, notes...)
+	return w.previewLosing(nil, title, changes, stmts, then, notes...)
 }
 
-// previewGuarded is previewStatements with a last question before they are sent (see tableTab.guard).
-func (w *Workspace) previewGuarded(title string, changes []db.Change, stmts []db.Statement, guard func(func() tea.Cmd) tea.Cmd, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
+// previewLosing is previewStatements for statements after which then loads the rows of tabs again (see executeLosing).
+func (w *Workspace) previewLosing(tabs []*tableTab, title string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
 	if len(stmts) == 0 {
 		return w.a.say("nothing to change: the two sides are the same")
 	}
@@ -359,9 +359,9 @@ func (w *Workspace) previewGuarded(title string, changes []db.Change, stmts []db
 	for _, s := range stmts {
 		lines = append(lines, sqlLines(s.Shown())...)
 	}
-	send := w.sender()
+	at := w.origin(w.sess)
 	apply := func() tea.Cmd {
-		return w.confirmBulk(title, len(stmts), tools.Confirm(changes, len(stmts), false), func() tea.Cmd { return guard(func() tea.Cmd { return send(nil, stmts, then) }) })
+		return w.confirmBulk(title, len(stmts), tools.Confirm(changes, len(stmts), false), func() tea.Cmd { return w.executeLosing(tabs, nil, at.sess, at.moved, nil, stmts, then) })
 	}
 	w.a.push(&textViewDlg{title: fmt.Sprintf("%s (%s)", title, plural(len(stmts), "statement")), lines: lines, actions: []viewAction{
 		{Key: "enter", Label: "Enter: apply", Do: apply}, {Key: "a", Do: apply}, // Enter like every other preview; a kept for old habits
@@ -434,12 +434,7 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
-		return t.ws.previewGuarded("Bulk update "+t.ref.Name+": "+match, nil, []db.Statement{st}, func(send func() tea.Cmd) tea.Cmd {
-			if t.ws.applying { // it is refused: no reason to ask about edits
-				return send()
-			}
-			return t.guard(send)
-		}, func(err error) tea.Cmd {
+		return t.ws.previewLosing([]*tableTab{t}, "Bulk update "+t.ref.Name+": "+match, nil, []db.Statement{st}, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}

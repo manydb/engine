@@ -469,11 +469,27 @@ func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then 
 // sent (nil: none). stale says why stmts must not be sent (any more); it is asked now, and again when the safe-mode
 // question is answered.
 func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+	return w.executeLosing(nil, tab, sess, stale, changes, stmts, then)
+}
+
+// executeLosing is executeOn for statements after which then loads the rows of tabs again: their unsent edits are asked about
+// before anything else, and go when the statements have succeeded.
+func (w *Workspace) executeLosing(tabs []*tableTab, tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
 		return w.a.say("%s", w.sending())
 	}
 	if why := stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
+	}
+	if len(tabs) > 0 && !(w.conn.ReadOnly && db.WritesRefused(sess.Caps().Lexer(), stmts)) {
+		return w.askLosing(tabs, func(drop func()) tea.Cmd {
+			return w.executeOn(tab, sess, stale, changes, stmts, func(err error) tea.Cmd {
+				if err == nil {
+					drop()
+				}
+				return then(err)
+			})
+		})
 	}
 	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
 		if why := stale(); why != "" { // a USE ran while a dialog was up

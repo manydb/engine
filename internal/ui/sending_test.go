@@ -147,11 +147,18 @@ func TestNothingClosesTheTabThatIsSent(t *testing.T) {
 		"reload tab": func() { h.run("reload_tab") },
 		"sort":       func() { h.press("s") },
 		"filter":     func() { h.pump(table.applyFilters()) },
-		"import":     func() { h.pump(w.guardRows(table.ref, func() tea.Cmd { t.Error("the import ran"); return nil })) },
+		"import": func() {
+			h.pump(w.askLosing(w.tablesOf(table.ref), func(func()) tea.Cmd { t.Error("the import ran"); return nil }))
+		},
 		"database":   func() { h.pump(w.openDatabase("other")) },
 		"disconnect": func() { h.run("disconnect") },
-		"truncate":   func() { h.run("truncate") },
-		"discard":    func() { h.run("discard") },
+		"rename": func() {
+			h.pump(w.sb.renameDialog(table.ref))
+			h.typeText("2")
+			h.press("enter")
+		},
+		"truncate": func() { h.run("truncate") },
+		"discard":  func() { h.run("discard") },
 		"bulk update": func() {
 			h.pump(w.previewStatements("x", nil, []db.Statement{{Text: "UPDATE t SET a = 1"}}, nil))
 			h.press("enter")
