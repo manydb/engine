@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"manydb/internal/db"
 	"manydb/internal/store"
 )
 
@@ -128,4 +129,39 @@ func TestHistorySearchFollowsAReload(t *testing.T) {
 	if n := len(w.sb.rows()); n != 1 || w.sb.past.busy {
 		t.Fatalf("%d rows, busy %v", n, w.sb.past.busy)
 	}
+}
+
+// #916: the open History tab follows what runs; it said "Nothing run yet".
+func TestOpenHistoryFollows(t *testing.T) {
+	h := newHarness(t, nil)
+	h.a.d.NoTimers = true
+	h.connect()
+	w := h.a.ws()
+	at := time.Now().Add(-time.Hour)
+	for i := range 3 {
+		h.a.d.Hist.Append(w.conn.Name, store.HistoryEntry{Time: at.Add(time.Duration(i) * time.Second), SQL: fmt.Sprintf("SELECT %d AS n", i)})
+	}
+	listed := func(want ...string) {
+		t.Helper()
+		h.screen()
+		var got []string
+		for _, r := range w.sb.rows() {
+			got = append(got, r.h.SQL)
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("listed %q, want %q", got, want)
+		}
+	}
+	h.press("ctrl+h", "3", "down")
+	listed("SELECT 2 AS n", "SELECT 1 AS n", "SELECT 0 AS n")
+	h.pump(w.execute([]db.Statement{{Text: "delete from a"}, {Text: "delete from b"}}, nil))
+	listed("delete from b", "delete from a", "SELECT 2 AS n", "SELECT 1 AS n", "SELECT 0 AS n")
+	if got := w.sb.rows()[w.sb.sel].h.SQL; got != "SELECT 1 AS n" {
+		t.Errorf("the cursor went to %q", got)
+	}
+	h.press("/")
+	h.typeText("delete")
+	listed("delete from b", "delete from a")
+	h.pump(w.execute([]db.Statement{{Text: "delete from c"}}, nil))
+	listed("delete from c", "delete from b", "delete from a")
 }

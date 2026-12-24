@@ -30,6 +30,9 @@ func formatCommand(args ...string) string {
 // Exec runs one command on a throwaway single-connection client: closing it is the only way to
 // interrupt a blocking command (BLPOP, SUBSCRIBE...) when ctx is cancelled.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("redis", stmt); res != nil {
+		return res, nil
+	}
 	args, err := parseCommand(stmt)
 	if err != nil {
 		return nil, fmt.Errorf("parse command: %w", err)

@@ -1,0 +1,374 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+
+	"manydb/internal/db"
+)
+
+// Schema is one side of a schema diff. What it holds besides tables is compared too: enum types are planned, everything else is
+// named when it differs, and what was not even read is in NotCompared. So a diff never says "the same" about what it did not see.
+type Schema struct {
+	Name   string
+	Tables []db.TableDef
+	db.SchemaRest
+}
+
+// ReadSchema reads a whole schema. Every name in an expression comes with its schema, also where the session's search path would
+// find it: the statements of a diff run where another one may be found.
+func ReadSchema(ctx context.Context, sess db.Session, name string, progress func(done, total int)) (Schema, error) {
+	out := Schema{Name: name}
+	read := func(sess db.Session) (err error) {
+		out.Tables, err = ReadTables(ctx, sess, name, progress)
+		return err
+	}
+	var err error
+	if q, ok := sess.(db.Qualifier); ok {
+		err = q.Qualified(ctx, read)
+	} else {
+		err = read(sess)
+	}
+	if err != nil {
+		return out, err
+	}
+	if r, ok := sess.(db.SchemaRester); ok {
+		rest, err := r.SchemaRest(ctx, name)
+		if err != nil {
+			return out, err
+		}
+		if rest != nil {
+			out.SchemaRest = *rest
+			return out, nil
+		}
+	}
+	// an engine without a reader of its own: what is listed is compared by name
+	objs, err := sess.Objects(ctx, name)
+	if err != nil {
+		return out, err
+	}
+	for _, o := range objs {
+		if o.Kind != db.KindTable {
+			kind := string(o.Kind) + "s"
+			if o.Kind == db.KindMatView {
+				kind = "materialized views"
+			}
+			out.Objects = append(out.Objects, db.SchemaObject{Kind: kind, Name: o.Name + o.Args, Def: "listed"})
+		}
+	}
+	out.NotCompared = []string{"CHECK constraints", "triggers", "table settings", "the text of views and routines", "owners and grants"}
+	return out, nil
+}
+
+// SameText is what both UIs say when a diff finds nothing.
+func SameText(from, to Schema) string {
+	return "No differences: the two schemas have the same structure. Not compared: " + strings.Join(unread(from, to), ", ") + "."
+}
+
+func unread(from, to Schema) []string {
+	var all []string
+	for _, s := range slices.Concat(from.NotCompared, to.NotCompared) {
+		if !slices.Contains(all, s) {
+			all = append(all, s)
+		}
+	}
+	return all
+}
+
+// inSchema are the tables of to under the name of from's schema, where the statements run.
+func inSchema(from, to Schema) []db.TableDef {
+	out := slices.Clone(to.Tables)
+	Rebase(out, from.Name)
+	return out
+}
+
+// Compare plans the statements that turn from into to, with the DROPs of whole tables and types kept apart. With a NotPlanned
+// error they are right, but not all there is to do.
+func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.Statement, err error) {
+	tables := ownSequences(from.Tables, inSchema(from, to), freeSequences(from), dialect)
+	left := restDiff(from, to)
+	fromT, toT, copied := copies(from.Tables, tables, dialect)
+	types := planEnums(from, to, dialect, true, false)
+	out, err := leaveOut(fromT, toT, dialect, false, nil, func(to []db.TableDef, left map[string]bool) error {
+		d := newDiffer(fromT, to, plan, dialect, false, left)
+		d.types = types
+		k, g, err := d.steps()
+		k, g = types.around(d, k, g)
+		keep, drops = statements(k), statements(g)
+		return err
+	})
+	if out = append(append(out.withCopies(copied, keep), types.left...), left...); err == nil && len(out) > 0 {
+		if err = out; len(keep)+len(drops) == 0 {
+			err = out.Alone()
+		}
+	}
+	return keep, drops, err
+}
+
+// enumPlan is what a diff does about types. missing are the names and values that the changed schema will not have, each with what
+// to say about it: a table that needs one is left out.
+type enumPlan struct {
+	create, add, drop []Step
+	dropped           []string // type names, by position in drop
+	kept              []string // types only in from that stay, because dropping is off
+	left              NotPlanned
+	missing           []missing
+}
+
+type missing struct {
+	re  *regexp.Regexp
+	why string
+}
+
+func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
+	p := &enumPlan{}
+	if dialect != "postgres" {
+		return p
+	}
+	q := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+	list := func(vs []string) string {
+		out := make([]string, len(vs))
+		for i, v := range vs {
+			out[i] = sqlLit(v)
+		}
+		return strings.Join(out, ", ")
+	}
+	lacks := func(have, want []string) []string {
+		return filter(want, func(v string) bool { return !slices.Contains(have, v) })
+	}
+	for _, t := range to.Enums {
+		name := q(from.Name) + "." + q(t.Name)
+		i := slices.IndexFunc(from.Enums, func(o db.Enum) bool { return o.Name == t.Name })
+		if i < 0 {
+			p.create = append(p.create, Step{Statement: db.Statement{Text: "CREATE TYPE " + name + " AS ENUM (" + list(t.Values) + ")"}})
+			continue
+		}
+		o := from.Enums[i]
+		fresh, gone := lacks(o.Values, t.Values), lacks(t.Values, o.Values)
+		if down || slices.Equal(o.Values, t.Values) { // what the up script added cannot be taken out again
+			continue
+		}
+		if len(fresh) > 0 && len(gone) == len(fresh) && slices.IndexFunc(t.Values, func(v string) bool {
+			at := slices.Index(t.Values, v)
+			return slices.Contains(fresh, v) != slices.Contains(gone, o.Values[at])
+		}) < 0 {
+			var do []string
+			for at, v := range t.Values {
+				if o.Values[at] != v && slices.Contains(fresh, v) {
+					do = append(do, "ALTER TYPE "+name+" RENAME VALUE "+sqlLit(o.Values[at])+" TO "+sqlLit(v))
+				}
+			}
+			p.left = append(p.left, fmt.Sprintf("enum type %s: it has %s here where the other schema has %s. If that is only a new name: %s. If not, add the value by hand with ALTER TYPE … ADD VALUE", t.Name, list(gone), list(fresh), strings.Join(do, "; ")))
+			for _, v := range fresh {
+				p.miss(from.Name, "type", t.Name, sqlLit(v), fmt.Sprintf("it needs the value %s of the enum type %s, whose change is not planned", sqlLit(v), t.Name))
+			}
+			continue
+		}
+		have := slices.Clone(o.Values)
+		for at, v := range t.Values {
+			if slices.Contains(have, v) {
+				continue
+			}
+			where := ""
+			if at > 0 {
+				where = " AFTER " + sqlLit(t.Values[at-1])
+				k := slices.Index(have, t.Values[at-1])
+				have = slices.Insert(have, k+1, v)
+			} else {
+				if len(have) > 0 {
+					where = " BEFORE " + sqlLit(have[0])
+				}
+				have = slices.Insert(have, 0, v)
+			}
+			p.add = append(p.add, Step{Statement: db.Statement{Text: "ALTER TYPE " + name + " ADD VALUE " + sqlLit(v) + where},
+				Marks: []Mark{{NotUndone, fmt.Sprintf("value %s cannot be taken out of the type again: the down script leaves it there", sqlLit(v))}}})
+		}
+		if len(gone) > 0 {
+			p.left = append(p.left, fmt.Sprintf("enum type %s: only here it has %s, and PostgreSQL cannot remove a value of an enum", t.Name, list(gone)))
+		}
+		if common := lacks(gone, have); !slices.Equal(common, t.Values) {
+			p.left = append(p.left, fmt.Sprintf("enum type %s: the order of its values is %s here and %s in the other schema, which PostgreSQL cannot change", t.Name, list(common), list(t.Values)))
+		}
+	}
+	for _, o := range from.Enums {
+		switch {
+		case slices.ContainsFunc(to.Enums, func(t db.Enum) bool { return o.Name == t.Name }):
+		case !drops:
+			p.kept = append(p.kept, o.Name)
+		case o.UsedBy != "" && !down:
+			p.left = append(p.left, fmt.Sprintf("enum type %s: it is only here, and not dropped because it is used by %s", o.Name, o.UsedBy))
+		default:
+			p.drop = append(p.drop, Step{Statement: db.Statement{Text: "DROP TYPE " + q(from.Name) + "." + q(o.Name)}})
+			p.dropped = append(p.dropped, o.Name)
+		}
+	}
+	if down {
+		return p
+	}
+	base := func(name string) string { name, _, _ = strings.Cut(name, "("); return name }
+	for _, t := range to.Objects {
+		what := map[string]string{"types and domains": "type", "sequences": "sequence", "functions and procedures": "function", "collations": "collation"}[t.Kind]
+		if what == "" || slices.ContainsFunc(from.Objects, func(o db.SchemaObject) bool { return o.Kind == t.Kind && base(o.Name) == base(t.Name) }) {
+			continue
+		}
+		why := fmt.Sprintf("it needs the %s %s, which is not here: create it first", what, base(t.Name))
+		if strings.HasPrefix(t.Def, "CREATE ") && what != "function" {
+			why += ": " + respell(t.Def, to.Name, from.Name)
+		}
+		p.miss(from.Name, what, base(t.Name), "", why)
+	}
+	return p
+}
+
+// miss notes an object of the schema, or a value of an enum type, that the statements must not name.
+func (p *enumPlan) miss(schema, what, name, value, why string) {
+	either := func(s string) string {
+		return `(?:` + regexp.QuoteMeta(s) + `|` + regexp.QuoteMeta(`"`+strings.ReplaceAll(s, `"`, `""`)+`"`) + `)`
+	}
+	re := `(?:^|[^\w"$.])` + either(schema) + `\.` + either(name)
+	if value != "" {
+		re = regexp.QuoteMeta(value) + `::` + either(schema) + `\.` + either(name)
+	}
+	if what == "function" {
+		re += `\(`
+	} else {
+		re += `(?:$|[^\w"$])`
+	}
+	p.missing = append(p.missing, missing{regexp.MustCompile(re), why})
+}
+
+// needs is why a table whose change is sts has to wait for something by hand, nil for nothing.
+func (p *enumPlan) needs(sts []db.Statement) error {
+	if p == nil {
+		return nil
+	}
+	for _, m := range p.missing {
+		if slices.ContainsFunc(sts, func(s db.Statement) bool { return m.re.MatchString(s.Text) }) {
+			return errors.New(m.why)
+		}
+	}
+	return nil
+}
+
+// around puts the types before the tables that need them, and drops them after those are gone. A type that a table left out still
+// uses stays without a word: the table is named.
+func (p *enumPlan) around(d *differ, keep, drops []Step) (k, g []Step) {
+	first := slices.Concat(p.create, p.add)
+	for i, s := range p.add {
+		value, _, _ := strings.Cut(s.Text[strings.Index(s.Text, " ADD VALUE ")+len(" ADD VALUE "):], "' ")
+		value = strings.TrimSuffix(value, "'") + "'::"
+		if has(keep, func(k Step) bool { return strings.Contains(k.Text, value) }) {
+			at := len(p.create) + i
+			first[at].Marks = append(slices.Clone(first[at].Marks), Mark{Note, "a statement below uses the value, which PostgreSQL refuses in the transaction that adds it: run this one before the others and commit"})
+		}
+	}
+	last := drops
+	for i, s := range p.drop {
+		if !has(d.to, func(t db.TableDef) bool {
+			return has(t.Columns, func(c db.Column) bool { return typeOf(c.Type, t.Schema) == p.dropped[i] })
+		}) {
+			last = append(last[:len(last):len(last)], s)
+		}
+	}
+	return append(first, keep...), last
+}
+
+// typeOf is the name of a type of the schema without its quotes, "" for a type from elsewhere.
+func typeOf(typ, schema string) string {
+	short := respell(strings.TrimRight(typ, "[]"), schema, "")
+	if short == strings.TrimRight(typ, "[]") {
+		return ""
+	}
+	if strings.HasPrefix(short, `"`) {
+		return strings.ReplaceAll(strings.Trim(short, `"`), `""`, `"`)
+	}
+	return short
+}
+
+func sqlLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// restDiff names the objects that differ and have no statements, one line for a kind. Those of a table that goes, or that only from
+// has, are not worth a word of their own.
+func restDiff(from, to Schema) (out NotPlanned) {
+	unread := slices.Concat(from.NotCompared, to.NotCompared) // on one side: nothing to compare with
+	here := map[string]bool{}
+	for _, t := range to.Tables {
+		here[t.Name] = true
+	}
+	key := func(o db.SchemaObject) string { return o.Kind + "\x00" + o.Table + "\x00" + o.Name }
+	index := func(s Schema) (keys []string, m map[string]db.SchemaObject) {
+		m = map[string]db.SchemaObject{}
+		for _, o := range s.Objects {
+			if o.Def = anySchema(o.Def, s.Name); o.Def != "" && (o.Table == "" || here[o.Table]) && !slices.Contains(unread, o.Kind) {
+				o.Name = anySchema(o.Name, s.Name)
+				keys, m[key(o)] = append(keys, key(o)), o
+			}
+		}
+		return keys, m
+	}
+	ak, a := index(from)
+	bk, b := index(to)
+	var kinds []string
+	lines := map[string]*[3][]string{} // only there, only here, different
+	for _, k := range append(bk, ak...) {
+		x, isHere := a[k]
+		y, isThere := b[k]
+		if isHere && isThere && x.Def == y.Def {
+			continue
+		}
+		o, at := x, 2
+		if !isHere {
+			o, at = y, 0
+		} else if !isThere {
+			at = 1
+		}
+		if lines[o.Kind] == nil {
+			kinds, lines[o.Kind] = append(kinds, o.Kind), &[3][]string{}
+		}
+		said := o.Name
+		switch {
+		case o.Setting:
+			def := func(o db.SchemaObject) string {
+				if o.Def == "" {
+					return "nothing"
+				}
+				return oneLine(o.Def)
+			}
+			said = strings.Trim(o.Table+"."+o.Name, ".")
+			said, at = fmt.Sprintf("%s (%s here, %s in the other schema)", said, def(x), def(y)), 2
+		case o.Table != "":
+			said += " on " + o.Table
+		}
+		if l := lines[o.Kind]; !slices.Contains(l[at], said) {
+			l[at] = append(l[at], said)
+		}
+	}
+	for _, kind := range kinds {
+		var parts []string
+		for i, words := range []string{"only in the other schema: ", "only here: ", "different: "} {
+			if strings.HasSuffix(kind, " settings") { // each says both sides itself
+				words = ""
+			}
+			if l := lines[kind][i]; len(l) > 0 {
+				parts = append(parts, words+strings.Join(l, ", "))
+			}
+		}
+		out = append(out, kind+": "+strings.Join(parts, "; "))
+	}
+	return out
+}
+
+// anySchema is a definition without the name of its schema, also inside of a function's body, so that two can be compared.
+func anySchema(def, schema string) string {
+	if schema == "" || !strings.Contains(def, schema) {
+		return def
+	}
+	quoted := `"` + strings.ReplaceAll(schema, `"`, `""`) + `"`
+	either := `(?:` + regexp.QuoteMeta(quoted) + `|` + regexp.QuoteMeta(schema) + `|` + regexp.QuoteMeta("`"+schema+"`") + `|\[` + regexp.QuoteMeta(schema) + `\])`
+	def = regexp.MustCompile(`(^|[^\w".$`+"`"+`\]])`+either+`\.`).ReplaceAllString(def, "${1}")
+	return strings.ReplaceAll(def, "'"+schema+"'", "''")
+}

@@ -22,7 +22,7 @@ type Pinner interface {
 // shortcut: the subquery re-runs the statement per page; it serves results without an open Cursor.
 func PageStatement(dialect, stmt string, limit, offset int) (string, bool) {
 	d, ok := DialectFor(dialect)
-	if !ok || limit <= 0 || offset < 0 || !IsReadOnly(dialect, stmt) {
+	if !ok || limit <= 0 || offset < 0 || !IsReadOnly(dialect, stmt) || SeveralReads(dialect, stmt) {
 		return "", false
 	}
 	ts := scan(dialect, stmt)
