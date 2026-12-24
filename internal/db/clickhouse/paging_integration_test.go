@@ -104,10 +104,10 @@ func TestPageWithoutKeyForReadonlyUser(t *testing.T) {
 func TestPagesOfOtherEngines(t *testing.T) {
 	s := open(t)
 	ctx := context.Background()
-	src := parts(t, s, "MergeTree ORDER BY id")
+	src := padded(t, s, "MergeTree ORDER BY id", 10)
 	names := map[string]string{}
 	for _, e := range []string{"Log", "StripeLog", "Memory"} {
-		names[e] = parts(t, s, e)
+		names[e] = padded(t, s, e, 10)
 	}
 	for what, ddl := range map[string]string{
 		"view": "VIEW %s AS SELECT id, g, pad FROM " + src, "grouped view": "VIEW %s AS SELECT id, any(g) AS g, any(pad) AS pad FROM " + src + " GROUP BY id",
@@ -127,7 +127,8 @@ func TestPagesOfOtherEngines(t *testing.T) {
 				q := db.RowQuery{ObjRef: db.ObjRef{Name: n}, Sort: sort, Limit: 5000}
 				seen, loose := map[any]bool{}, false
 				for ; q.Offset < cursorRows; q.Offset += q.Limit {
-					res, err := x.Rows(ctx, q)
+					var res *db.Result
+					err := inRoom(func() (err error) { res, err = x.Rows(ctx, q); return err })
 					if err != nil {
 						t.Fatal(what, by, who, err)
 					}
