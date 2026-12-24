@@ -1809,7 +1809,7 @@ func (t *tableTab) enterDoes() string {
 	case t.view == viewIndex:
 		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit"}[g.col]
 	}
-	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit"}[g.col]
+	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit", scNum: "column form", scExtra: "column form"}[g.col]
 }
 
 // enterDoes names what Enter does on the cursor cell of a grid of rows: a row marked for deletion is only looked at.

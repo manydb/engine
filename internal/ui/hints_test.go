@@ -151,7 +151,7 @@ func TestEnterDoesWhatItsHintSays(t *testing.T) {
 		{"typing in a result", false, func(h *harness) { queryResult(h, "select * from customers"); h.press("l", "e"); h.typeText("Q") }, "save", "SQL 1 ●"},
 		{"structure, name", false, structure("show_structure", scName), "edit", ""},
 		{"structure, nullable", false, structure("show_structure", scNull), "toggle", "customers ●"},
-		{"structure, extra", false, structure("show_structure", scExtra), "", ""},
+		{"structure, extra", false, structure("show_structure", scExtra), "column form", "Column id"},
 		{"index, unique", false, structure("show_index", icUnique), "toggle", "customers ●"},
 		{"index, method", false, structure("show_index", icAlgo), "", ""},
 		{"searching the sidebar", false, func(h *harness) { h.a.ws().focusSB = true; h.press("/"); h.typeText("cust") }, "to the list", ""},
