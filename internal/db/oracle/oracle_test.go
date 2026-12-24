@@ -167,6 +167,29 @@ func TestZonesAndBoundValues(t *testing.T) {
 	}
 }
 
+// What is sent must mean the same whatever ALTER SESSION SET NLS_... the user ran.
+func TestValuesDoNotDependOnTheSession(t *testing.T) {
+	set := []db.KeyVal{{Col: "D", Val: "2024-03-04 00:00:00"}, {Col: "N", Val: "1.5"}, {Col: "I", Val: "15"}, {Col: "Z", Val: "2024-03-04 01:02:03 -03:00"}}
+	types := map[string]string{"D": "DATE", "N": "NUMBER(10,2)", "I": "NUMBER", "Z": "TIMESTAMP(6) WITH TIME ZONE"}
+	set, err := db.TypeValues("oracle", types, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := []db.KeyVal{{Col: "D", Val: keyed("DATE", `"D"`, bound("DATE", time.Date(2024, 3, 4, 0, 0, 0, 0, time.UTC)))}, {Col: "N", Val: keyed("NUMBER", `"N"`, "-0.5")}, {Col: "E", Val: keyed("DATE", `"E"`, nil)}}
+	st, err := db.PlanSQL(dialect, []db.Change{{Kind: db.Update, ObjRef: db.ObjRef{Name: "T"}, Set: set, Key: key}})
+	const want = `UPDATE "T" SET "D" = TO_DATE('2024-03-04 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), "N" = 1.5, "I" = '15', "Z" = TO_TIMESTAMP_TZ('2024-03-04 01:02:03.0 -03:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM') ` +
+		`WHERE "D" = TO_DATE('2024-03-04 00:00:00', 'YYYY-MM-DD HH24:MI:SS') AND "N" = -0.5 AND "E" IS NULL`
+	if err != nil || st[0].Display != want {
+		t.Errorf("%s %v", st[0].Display, err)
+	}
+	if st[0].Args[1] != 1.5 || !strings.Contains(st[0].Text, `"N" = :2`) { // the rows of an import share the statement
+		t.Errorf("%s %v", st[0].Text, st[0].Args)
+	}
+	if v := db.OracleValue("NUMBER", "1234567890123456.75"); v != db.Expr("1234567890123456.75") { // more digits than a float64 holds
+		t.Errorf("%#v", v)
+	}
+}
+
 // Oracle takes the NOT NULL of a DEFAULT ON NULL away with it.
 func TestModifyDefaultOnNull(t *testing.T) {
 	old := db.Column{Name: "A", Type: "NUMBER", Default: "ON NULL 7", HasDef: true}
