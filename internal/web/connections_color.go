@@ -15,7 +15,7 @@ func (ss *session) connection() config.Connection {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	c := ss.conn
-	c.Name = ss.name()
+	c.Name, c.ReadOnly = ss.name(), ss.readOnly()
 	return c
 }
 

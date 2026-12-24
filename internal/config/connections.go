@@ -23,6 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"manydb/internal/proc"
 	"manydb/internal/safemode"
 )
 
@@ -273,8 +274,8 @@ func runSecretCmd(ctx context.Context, argv []string) (string, error) {
 	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
+	cmd.Stdout, cmd.WaitDelay = &out, time.Second // an agent the program starts and leaves running may hold the pipe open
+	if err := proc.Exited(cmd.Run()); err != nil {
 		return "", err
 	}
 	return strings.TrimRight(out.String(), "\r\n"), nil
@@ -413,6 +414,12 @@ func SameSaved(a, b Connection) bool { return connTOML(a) == connTOML(b) }
 // (read_only, mask, bootstrap). What only the lists show, the safe mode, which a session has of its own, and the
 // passwords of the same login do not count.
 func OpensLike(a, b Connection) bool { return SameSaved(a.opened(), b.opened()) }
+
+// SamePlace is OpensLike without the rules that guard what is done there (read_only, mask).
+func SamePlace(a, b Connection) bool {
+	a.ReadOnly, a.Mask, b.ReadOnly, b.Mask = false, nil, false, nil
+	return OpensLike(a, b)
+}
 
 func (c Connection) opened() Connection {
 	c.Port = c.EffectivePort()

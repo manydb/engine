@@ -195,6 +195,11 @@ func (d *differ) keyMarks(o, t *db.TableDef) []want {
 		}
 		add(fmt.Sprintf("unique index %q is refused when rows share a value", ix.Name), "UNIQUE INDEX "+d.q(ix.Name), "UNIQUE INDEX "+d.q(t.Schema)+"."+d.q(ix.Name), "ADD CONSTRAINT "+d.q(ix.Name)+" UNIQUE")
 	}
+	for _, c := range t.Checks {
+		if !slices.Contains(o.Checks, c) && !strings.HasSuffix(c.Def, "NOT VALID") && !strings.HasSuffix(c.Def, "NOT ENFORCED") {
+			add(fmt.Sprintf("CHECK constraint %q is refused when a row breaks it", c.Name), "ADD CONSTRAINT "+d.q(c.Name)+" CHECK")
+		}
+	}
 	for _, fk := range t.ForeignKeys {
 		if findFK(o.ForeignKeys, fk) == nil {
 			add(fmt.Sprintf("foreign key %q is refused when a row has no match in %q", fk.Name, fk.RefTable), "ADD CONSTRAINT "+d.q(fk.Name))
@@ -207,7 +212,7 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 	var out []want
 	add := func(kind, text string, clauses ...string) { out = append(out, want{Mark{kind, text}, clauses}) }
 	if d.down {
-		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not read (triggers, checks, grants)", t.Name), "CREATE TABLE")
+		add(BackEmpty, fmt.Sprintf("table %q comes back without its rows, and without what a schema diff does not make (triggers, policies, grants)", t.Name), "CREATE TABLE")
 	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary && d.taken(t, ix.Name) {
@@ -247,10 +252,13 @@ func (d *differ) typeMark(t *db.TableDef, c db.Column, add func(kind, text strin
 		return
 	}
 	base := parseType(respell(c.Type, t.Schema, "")).base
+	if d.types != nil && respell(c.Type, t.Schema, "") != c.Type { // one of its own schema, which is there, is made here, or leaves the table out
+		return
+	}
 	if builtinPG[base] || d.fromTypes[base] || strings.HasPrefix(base, "pg_catalog.") {
 		return
 	}
-	add(MayFail, fmt.Sprintf("type %s is not built in, and a schema diff does not create types or compare enum values: create it first", c.Type), clauses...)
+	add(MayFail, fmt.Sprintf("type %s is not built in, and a schema diff creates only the enum types of its own schema: create it first", c.Type), clauses...)
 }
 
 func (d *differ) collationMark(c db.Column, add func(kind, text string, clauses ...string), clauses ...string) {

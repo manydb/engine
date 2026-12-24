@@ -418,6 +418,8 @@ func text(v any) string {
 		return x
 	case json.Number:
 		return x.String()
+	case instant:
+		return x.String()
 	case bool, float64:
 		return fmt.Sprint(x)
 	case json.RawMessage:
@@ -536,6 +538,9 @@ func fit(v any, typ, dialect string, o Options) any {
 	if b, ok := v.(bool); ok && hasAny(typ, textTypes) { // a bound true is written as 1 or t
 		return strconv.FormatBool(b)
 	}
+	if t, ok := v.(instant); ok {
+		return t.forColumn(typ, dialect)
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
@@ -603,7 +608,7 @@ func cell(v any, o Options) any {
 		return x
 	case bool:
 		return x
-	case []byte: // a Parquet binary column: bound as bytes, not as text
+	case []byte, instant: // a Parquet binary column: bound as bytes, not as text; a time waits for fit
 		return x
 	}
 	return text(v)
@@ -644,6 +649,8 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 		case dialect == "partiql": // a batch is one transaction, and DynamoDB takes at most 100 statements in it
 			batch = 100
 		case dialect == "clickhouse" && o.Source != "sql": // a batch is one INSERT, which writes a data part however few rows it has
+			batch = 10_000
+		case dialect == "duckdb" && o.Source != "sql": // a batch is a run of the tool, which opens the file
 			batch = 10_000
 		}
 	}
@@ -1017,7 +1024,7 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 					val = fit(val, types[i], dialect, o)
 				}
 				c.Set = append(c.Set, db.KeyVal{Col: target[i], Val: val})
-				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse") {
+				if s, ok := v.(string); ok && (dialect == "partiql" || dialect == "clickhouse" || dialect == "duckdb") {
 					size += len(target[i]) + len(s)
 				}
 			}

@@ -31,7 +31,7 @@ func (h pluginHost) Query(ctx context.Context, sql string) ([]string, [][]string
 	if err := mcp.PluginSideEffect(ctx, sess, st[0].Text); err != nil {
 		return nil, nil, fmt.Errorf("query(): %w", err)
 	}
-	run, release, err := mcp.ReadOnlyTx(ctx, sess, dialect, h.ss.conn.ReadOnly) // a read-only transaction, so a side effect cannot commit
+	run, release, err := mcp.ReadOnlyTx(ctx, sess, dialect, h.ss.readOnly()) // a read-only transaction, so a side effect cannot commit
 	if err != nil {
 		return nil, nil, err
 	}

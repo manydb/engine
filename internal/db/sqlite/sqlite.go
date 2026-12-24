@@ -49,6 +49,7 @@ var engine = &sqlbase.Engine{
 	WalkBy:      rowid,
 	Plan:        plan,
 	Source:      source,
+	Rest:        rest,
 	PlanTable:   planTable,
 	AsStored:    func(typ string) bool { return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP" },
 	DDLRules: sqlbase.DDLRules{

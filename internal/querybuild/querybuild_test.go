@@ -339,6 +339,8 @@ func TestFiltersKnowTheColumn(t *testing.T) {
 	for _, c := range []struct{ dialect, col, agg, op, val, want string }{
 		{"mysql", "b", "", "=", `\x0aff`, "`b` = X'0aff'"},
 		{"mssql", "b", "", "IN", `\x0aff, x`, "[b] IN (0x0aff, 'x')"},
+		{"mssql", "s", "", "=", "日本 €", "[s] = N'日本 €'"},
+		{"mssql", "s", "", "Contains", "é", `CAST([s] AS NVARCHAR(MAX)) LIKE N'%é%' ESCAPE '\'`},
 		{"oracle", "r", "", "=", `\x0aff`, `"r" = HEXTORAW('0aff')`},
 		{"sqlite", "none", "", ">", "1", `CASE WHEN typeof("none") IN ('integer', 'real') THEN "none" > 1 ELSE "none" > '1' END`},
 		{"sqlite", "none", "", "=", "1", `"none" IN ('1', 1)`},
