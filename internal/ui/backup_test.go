@@ -146,6 +146,26 @@ func TestM7RestoreIntoANewDatabase(t *testing.T) {
 	h.want("Restore in.sql") // then the restore runs against it
 }
 
+// #690: a dump that has its own USE goes there, not into the database the question names.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	fakeTool(t, "mysql")
+	h := newHarness(t, nil)
+	h.connect()
+	h.a.ws().conn.Driver = "mysql"
+	dump := filepath.Join(t.TempDir(), "in.sql")
+	writeTo(t, dump, "CREATE DATABASE `elsewhere`;\nUSE `elsewhere`;\n", 0o644)
+	for _, into := range []string{"", "fresh"} {
+		h.prefix("B")
+		setField(t, h, "file", dump)
+		setField(t, h, "newdb", into)
+		h.press("enter")
+		h.want("in.sql chooses its own database")
+		if len(h.a.overlays) != 0 || len(h.fake.applied) != 0 {
+			t.Fatalf("into %q: it went on: %d dialogs, applied %+v", into, len(h.a.overlays), h.fake.applied)
+		}
+	}
+}
+
 // MongoDB makes a database with its first document, so no statement goes before the restore.
 func TestRestoreIntoANewMongoDatabase(t *testing.T) {
 	fakeTool(t, "mongorestore")

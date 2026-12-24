@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -276,7 +277,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if err == nil && old != nil && s.isVersioned(old.Schema, old.Name) {
 		// MariaDB refuses every ALTER of a system-versioned table unless history is kept (error 4119).
 		for i := range out {
-			out[i].Text = "SET STATEMENT system_versioning_alter_history=KEEP FOR " + out[i].Text
+			const keep = "SET STATEMENT system_versioning_alter_history=KEEP FOR "
+			out[i].Text = keep + out[i].Text
+			if out[i].Undo != "" {
+				out[i].Undo = keep + out[i].Undo
+			}
 		}
 	}
 	return out, err
@@ -359,6 +364,7 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 	if old == nil {
 		return planCreate(new)
 	}
+	was := old // with the names the columns have now
 	old, new = db.FollowRenames(old, new)
 	tbl := qualified(old.Schema, old.Name)
 	renames := map[string]string{} // old column name -> new name
@@ -387,16 +393,20 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		return out
 	}
 
-	var fkDrops, clauses []string
+	var clauses []string
+	var dropped []db.ForeignKey
+	self := func(fk db.ForeignKey) bool {
+		return fk.RefTable == old.Name && (fk.RefSchema == "" || fk.RefSchema == old.Schema)
+	}
 	newFK := map[string]db.ForeignKey{}
 	for _, fk := range new.ForeignKeys {
 		newFK[fk.Name] = fk
 	}
 	oldFK := map[string]db.ForeignKey{}
-	for _, fk := range old.ForeignKeys {
+	for i, fk := range old.ForeignKeys {
 		oldFK[fk.Name] = fk
 		if n, ok := newFK[fk.Name]; !ok || !sameFK(old.Schema, fk, n) {
-			fkDrops = append(fkDrops, "DROP FOREIGN KEY "+q(fk.Name))
+			dropped = append(dropped, was.ForeignKeys[i])
 		}
 	}
 	newIx := map[string]db.Index{}
@@ -422,6 +432,17 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 		if n, ok := newIx[ix.Name]; !ok || !sameIndex(ix, n) {
 			clauses = append(clauses, "DROP INDEX "+q(ix.Name))
+		}
+	}
+	for _, fk := range new.ForeignKeys {
+		if o, ok := oldFK[fk.Name]; ok && !equalStrings(o.Columns, fk.Columns) {
+			name, err := staleIndex(old, new, o, fk)
+			if err != nil {
+				return nil, err
+			}
+			if x, ok := oldIx[name]; ok && ixNow[name] == "" && sameIndex(x, newIx[name]) {
+				clauses = append(clauses, "DROP INDEX "+q(name))
+			}
 		}
 	}
 	for _, c := range old.Columns {
@@ -489,7 +510,47 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		}
 		clauses = append(clauses, "ADD "+t)
 	}
-	var fkAdds []string
+	spread := "" // it comes last, without a comma, and has to be done before a foreign key: a partitioned table has none
+	if a, b := partitionText(old.Partition.By), partitionText(new.Partition.By); a != b && b == "" {
+		spread = "REMOVE PARTITIONING"
+	} else if a != b {
+		spread = "PARTITION BY " + new.Partition.By
+	}
+	var out []db.Statement
+	alter := func(parts []string) {
+		if len(parts) > 0 {
+			out = append(out, db.Statement{Text: alterTable(tbl, parts)})
+		}
+	}
+	// Some need an ALTER of their own before the rest: the server lets go of the index that a key of the table to itself points
+	// to only after it, and MariaDB does not take it together with PARTITION BY.
+	var first, back, fkDrops []string
+	taken := map[string]bool{} // names of foreign keys
+	gone := map[string]bool{}  // those that are free only after the ALTER that drops them
+	for _, fk := range dropped {
+		if drop := "DROP FOREIGN KEY " + q(fk.Name); strings.HasPrefix(spread, "PARTITION BY") || self(fk) && len(clauses) > 0 {
+			first = append(first, drop)
+			if t, err := fkSQL(fk); err == nil {
+				back = append(back, "ADD "+t)
+			}
+		} else {
+			fkDrops, gone[strings.ToLower(fk.Name)] = append(fkDrops, drop), true
+		}
+	}
+	if len(first) > 0 {
+		out = append(out, db.Statement{Text: alterTable(tbl, first)})
+		if len(back) == len(first) {
+			out[0].Undo = alterTable(tbl, back)
+		}
+	}
+	for _, fk := range slices.Concat(old.ForeignKeys, new.ForeignKeys) {
+		taken[strings.ToLower(fk.Name)] = true
+	}
+
+	// A foreign key cannot be dropped and added under the same name in one ALTER, and one dropped in an ALTER of its own is
+	// lost when the server refuses the new one. So the new one gets another name first, and its own in a second ALTER.
+	var fkAdds, named []string
+	selfAdd := false
 	for _, fk := range new.ForeignKeys {
 		if o, ok := oldFK[fk.Name]; ok && sameFK(old.Schema, o, fk) {
 			continue
@@ -498,37 +559,82 @@ func planTable(old, new *db.TableDef, renameIx bool) ([]db.Statement, error) {
 		if err != nil {
 			return nil, err
 		}
+		selfAdd = selfAdd || self(fk)
+		if gone[strings.ToLower(fk.Name)] {
+			tmp := fk
+			tmp.Name = asideName(fk.Name, taken)
+			named = append(named, "DROP FOREIGN KEY "+q(tmp.Name), "ADD "+t)
+			t, _ = fkSQL(tmp)
+		}
 		fkAdds = append(fkAdds, "ADD "+t)
 	}
-	spread := "" // it comes last, without a comma, and has to be done before a foreign key: a partitioned table has none
-	if a, b := partitionText(old.Partition.By), partitionText(new.Partition.By); a != b && b == "" {
-		spread = "REMOVE PARTITIONING"
-	} else if a != b {
-		spread = "PARTITION BY " + new.Partition.By
-	}
-	if spread == "" {
+	clauses = append(fkDrops, clauses...)
+	if spread != "REMOVE PARTITIONING" {
 		clauses, fkAdds = append(clauses, fkAdds...), nil
 	}
+	var rename []string
 	if new.Name != old.Name || new.Schema != old.Schema {
-		clauses = append(clauses, "RENAME TO "+qualified(new.Schema, new.Name))
-	}
-
-	var out []db.Statement
-	alter := func(parts []string) {
-		if len(parts) > 0 {
-			out = append(out, db.Statement{Text: "ALTER TABLE " + tbl + "\n  " + strings.Join(parts, ",\n  ")})
+		rename = []string{"RENAME TO " + qualified(new.Schema, new.Name)}
+		if !selfAdd { // MariaDB leaves a new foreign key of the table to itself on the old name
+			clauses, rename = append(clauses, rename...), nil
 		}
 	}
-	// A dropped and re-added foreign key of the same name must be two ALTERs.
-	alter(fkDrops)
 	alter(clauses)
 	if spread != "" && len(clauses) > 0 {
 		out[len(out)-1].Text += "\n  " + spread
 	} else if spread != "" {
 		alter([]string{spread})
 	}
+	if rename == nil {
+		tbl = qualified(new.Schema, new.Name)
+	}
 	alter(fkAdds)
+	alter(named)
+	alter(rename)
 	return out, nil
+}
+
+func alterTable(tbl string, parts []string) string {
+	return "ALTER TABLE " + tbl + "\n  " + strings.Join(parts, ",\n  ")
+}
+
+// staleIndex is the index that the server made for the foreign key old, when nothing else has an index for the columns that
+// the key is on now: the server makes one again, under the same name, and refuses the key while the first is there.
+func staleIndex(oldT, t *db.TableDef, old, now db.ForeignKey) (string, error) {
+	made := func(x db.Index) bool { // by the server for another key: it does not count
+		return slices.ContainsFunc(oldT.ForeignKeys, func(k db.ForeignKey) bool { return k.Name == x.Name && equalStrings(k.Columns, x.Columns) })
+	}
+	covers := func(cols []string) bool {
+		return len(cols) >= len(now.Columns) && equalStrings(cols[:len(now.Columns)], now.Columns)
+	}
+	if covers(primaryKey(t)) || slices.ContainsFunc(t.Indexes, func(x db.Index) bool { return covers(x.Columns) && !made(x) }) {
+		return "", nil
+	}
+	for _, x := range t.Indexes {
+		if strings.EqualFold(x.Name, now.Name) {
+			if !equalStrings(x.Columns, old.Columns) || x.Unique {
+				return "", fmt.Errorf("foreign key %s needs an index on (%s), which would get the name of the index %s: add one, or give the key another name", q(now.Name), strings.Join(now.Columns, ", "), q(x.Name))
+			}
+			return x.Name, nil
+		}
+	}
+	return "", nil
+}
+
+// asideName is a name for a foreign key until the one it replaces is gone: a name has 64 characters at most.
+func asideName(name string, taken map[string]bool) string {
+	for n := 1; ; n++ {
+		end := "_manydb_new"
+		if n > 1 {
+			end += strconv.Itoa(n)
+		}
+		r := []rune(name)
+		out := string(r[:min(len(r), 64-len(end))]) + end
+		if !taken[strings.ToLower(out)] {
+			taken[strings.ToLower(out)] = true
+			return out
+		}
+	}
 }
 
 var (
