@@ -927,12 +927,13 @@ func clipCell(v any) string {
 	return export.Neutralize(s)
 }
 
-// clipWord is clipCell for tab separated text, where a bare NULL is read as a real one (parseTabs, and the web): the text "NULL"
-// goes in quotes. One value alone is copied as it is.
+// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and parseTabs reads it. A bare
+// NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
+// starts with a quote go in quotes. One value alone is copied as it is.
 func clipWord(v any, alone bool) string {
 	s := clipCell(v)
-	if s == "NULL" && !db.IsNull(v) && !alone {
-		return `"NULL"`
+	if !alone && (s == "NULL" && !db.IsNull(v) || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n")) {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	return s
 }
