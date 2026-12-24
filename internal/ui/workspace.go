@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"manydb/internal/backup"
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -90,6 +91,7 @@ type Workspace struct {
 	sharedList   *pickerDlg         // the list of shared folders that was opened last: a push or pull from it reads the folder again
 	jobs         []*jobEntry        // the jobs centre: running and finished jobs until dismissed (jobs.go)
 	jobFile      string             // the file the next job writes, for "Open folder"
+	jobOut       *backup.Output     // where the tool of the next job prints, for its message
 	lastImport   map[string]string  // the import dialog's last answers: reopening after a failure keeps them
 	nextJob      int
 	focusConsole bool // the console pane has the keyboard (focus_down)
