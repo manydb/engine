@@ -2,10 +2,14 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"manydb/internal/config"
+	"manydb/internal/db"
+	"manydb/internal/ui"
 	"net/http"
 	"os"
 	"strings"
@@ -179,6 +183,24 @@ func TestTestConnRefusesCommands(t *testing.T) {
 	} {
 		if code, _ := e.call("POST", "/api/connections/test", c, "tok"); code != 400 {
 			t.Errorf("%v: %d", c, code)
+		}
+	}
+}
+
+// Both answers for a connection that does not open carry the sentence the terminal shows; without one the field is missing.
+func TestFailedConnectionCarriesAdvice(t *testing.T) {
+	e := newEnv(t, "")
+	var fails error
+	e.s.o.Connect = func(context.Context, config.Connection) (*ui.Opened, error) { return nil, fails }
+	for _, c := range []struct {
+		err    error
+		advice any
+	}{{db.Advise(errors.New("dial: refused"), "Check the port."), "Check the port."}, {errors.New("odd"), nil}} {
+		fails = c.err
+		for path, body := range map[string]any{"/api/sessions": map[string]any{"name": "c1"}, "/api/connections/test": map[string]any{"Name": "x", "Driver": "postgres", "Host": "h"}} {
+			if code, out := e.call("POST", path, body, "tok"); code != 400 || out["error"] != c.err.Error() || out["advice"] != c.advice {
+				t.Errorf("%s: %d %v", path, code, out)
+			}
 		}
 	}
 }

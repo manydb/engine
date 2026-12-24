@@ -136,12 +136,12 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	memory := path == ":memory:"
 	if !memory {
 		if st, err := os.Stat(path); err == nil && st.IsDir() {
-			return nil, fmt.Errorf("%s is a folder, not a SQLite file", path)
+			return nil, db.Advise(fmt.Errorf("%s is a folder, not a SQLite file", path), "That path is a folder. Give the path of the SQLite file.")
 		} else if err != nil && c.ReadOnly {
 			return nil, fmt.Errorf("open %s: %w", path, err)
 		} else if err != nil {
 			if _, derr := os.Stat(filepath.Dir(path)); derr != nil { // a new file is fine, a missing folder is a typo
-				return nil, fmt.Errorf("open %s: the folder does not exist", path)
+				return nil, db.Advise(fmt.Errorf("open %s: the folder does not exist", path), "The folder of that path does not exist. Check the path of the file.")
 			}
 		}
 	}
@@ -169,7 +169,11 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	// Reading the schema is what proves the file is a database: opening alone succeeds on any file.
 	if err := pool.QueryRowContext(ctx, "SELECT sqlite_version() FROM (SELECT count(*) FROM sqlite_schema)").Scan(&version); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		err = fmt.Errorf("open %s: %w", path, err)
+		if strings.Contains(err.Error(), "file is not a database") {
+			err = db.Advise(err, "That file is not a SQLite database, or it is encrypted.")
+		}
+		return nil, err
 	}
 	for _, st := range c.Bootstrap {
 		if _, err := pool.ExecContext(ctx, st); err != nil {

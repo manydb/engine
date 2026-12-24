@@ -71,6 +71,22 @@ func TestBootstrapOnSQLite(t *testing.T) {
 	}
 }
 
+// The first thing to read is what to check; the driver's text is below it. A test from the form says the same.
+func TestFailedConnectionStartsWithAdvice(t *testing.T) {
+	h := newHarness(t, nil)
+	c := config.Connection{Name: "lite", Driver: config.SQLite, Database: t.TempDir()}
+	_, err := DefaultConnect(context.Background(), c)
+	h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return nil, err }
+	h.press("enter")
+	h.want("Connection failed")
+	h.want("That path is a folder. Give the path of the SQLite file.")
+	h.want("connect lite: ") // the driver's text, wrapped wherever the path ends
+	h.press("esc")
+	h.pump(h.a.welcome.testConn(c))
+	h.want("Connection test failed: lite")
+	h.want("That path is a folder.")
+}
+
 // What config.toml had out of range is on the start page, and still there once the first connection has said "connected".
 func TestConfigWarningsAreSeen(t *testing.T) {
 	const w = "config.toml: line 2: web.font_size = 5 is out of range (6 to 72, 0 = the default): using 6"

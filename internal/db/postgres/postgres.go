@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -215,10 +216,45 @@ func (s *session) connect(ctx context.Context, database string) (*pool, error) {
 	})
 	if err != nil {
 		p.close()
-		return nil, fmt.Errorf("connect to %s: %w", map[bool]string{false: "postgres", true: "cockroachdb"}[s.crdb], err)
+		return nil, fmt.Errorf("connect to %s: %w", map[bool]string{false: "postgres", true: "cockroachdb"}[s.crdb], plainConnect(err))
 	}
 	p.name, p.schema, p.version = name, schema, version
 	return p, nil
+}
+
+// connectErr is pgx's error for a connection that could not be made, with the lines that say something.
+type connectErr struct {
+	error
+	text string
+}
+
+func (e connectErr) Error() string { return e.text }
+func (e connectErr) Unwrap() error { return e.error }
+
+// plainConnect: with ssl_mode prefer pgx tries twice and lists both. That the server has no TLS is no reason when the
+// attempt without it says why, and two attempts that end alike are one line.
+func plainConnect(err error) error {
+	var ce *pgconn.ConnectError
+	if !errors.As(err, &ce) {
+		return err
+	}
+	head, rest, ok := strings.Cut(err.Error(), "\n\t")
+	if !ok {
+		return err
+	}
+	var kept []string
+	for _, l := range strings.Split(rest, "\n\t") {
+		if !strings.HasSuffix(l, "tls error: server refused TLS connection") && !slices.ContainsFunc(kept, func(k string) bool { return strings.HasSuffix(k, l) }) {
+			kept = append(kept, l)
+		}
+	}
+	switch len(kept) {
+	case 0:
+		return err
+	case 1:
+		return connectErr{err, head + " " + kept[0]}
+	}
+	return connectErr{err, head + "\n\t" + strings.Join(kept, "\n\t")}
 }
 
 func (s *session) Caps() db.Capabilities { return s.capsAs(&s.escapes) }

@@ -57,12 +57,12 @@ func DefaultConnect(ctx context.Context, c config.Connection) (*Opened, error) {
 	o := &Opened{Password: pw}
 	dial, closer, err := db.DialFor(ctx, c)
 	if err != nil {
-		return nil, err
+		return nil, db.TunnelFailed(c, err)
 	}
 	o.closer = closer
 	if o.Sess, err = drv.Open(ctx, c, dial); err != nil {
 		o.Close()
-		return nil, fmt.Errorf("connect %s: %w", c.Name, err)
+		return nil, fmt.Errorf("connect %s: %w", c.Name, db.OpenFailed(c, err))
 	}
 	return o, nil
 }
