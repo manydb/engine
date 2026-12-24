@@ -168,9 +168,11 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
-	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
-	// server and never taken from a client.
+	// Constraint is the definition of the constraint that the index stands behind, as SQL: all of it on PostgreSQL, what comes
+	// before the columns ("UNIQUE CLUSTERED") on SQL Server, Oracle and DuckDB. It is read from the server and never taken from a
+	// client.
 	Constraint string `json:"-"`
+	AutoName   bool   `json:"-"` // the server made up the name, which is another one in every schema
 }
 
 // Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits
@@ -217,8 +219,54 @@ type TableDef struct {
 	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
 	// TableSourcer). The other fields say the same, less exactly.
 	Source []string `json:"-"`
+	// Checks: the CHECK constraints, read for a schema diff only (see CheckReader). Elsewhere it is empty on both sides of
+	// PlanTable, which leaves them alone.
+	Checks []Check `json:"-"`
 	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
 	Partition Partition `json:"-"`
+}
+
+// Check is a CHECK constraint: Def is what follows its name, "CHECK (qty > 0) NOT VALID".
+type Check struct{ Name, Def string }
+
+// CheckReader is implemented by sessions that read a table's own CHECK constraints for a schema diff; those that belong to a
+// column's definition (Extra) or come from another table are not among them.
+type CheckReader interface {
+	Checks(ctx context.Context, ref ObjRef) ([]Check, error)
+}
+
+// SchemaRest is what a schema holds besides its tables, for a schema diff. Enums are compared and planned, Objects compared and
+// named. NotCompared are the kinds of objects that could not be read, in words.
+type SchemaRest struct {
+	Enums       []Enum
+	Objects     []SchemaObject
+	NotCompared []string
+}
+
+// Enum is a PostgreSQL enum type. UsedBy names what else than a table of its schema uses it: the server does not drop it then.
+type Enum struct {
+	Name   string
+	Values []string
+	UsedBy string
+}
+
+// SchemaObject is one object that a schema diff does not plan. Table is the one it belongs to, Kind its kind in the plural
+// ("triggers"). Two of the same Kind, Table and Name are the same when their Def is, and one without a Def is as none. Setting:
+// it is not an object but a property of the table, or of its column Name, and Def says which.
+type SchemaObject struct {
+	Kind, Table, Name, Def string
+	Setting                bool
+}
+
+// SchemaRester is implemented by sessions that read a SchemaRest; nil = the engine does not.
+type SchemaRester interface {
+	SchemaRest(ctx context.Context, schema string) (*SchemaRest, error)
+}
+
+// Qualifier is implemented by sessions that leave the schema out of a name inside an expression when their search path finds it.
+// Qualified runs f on a session that writes every one.
+type Qualifier interface {
+	Qualified(ctx context.Context, f func(Session) error) error
 }
 
 // Partition says how the engine spreads the rows of a table; the zero value is an ordinary one.

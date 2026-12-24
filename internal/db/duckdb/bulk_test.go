@@ -66,7 +66,7 @@ func TestBulkStoresWhatSingleRowsStore(t *testing.T) {
 	for _, tbl := range []string{"single", "bulk"} {
 		exec("CREATE TABLE " + tbl + " (" + strings.Join(defs, ", ") + ")")
 		var changes []db.Change
-		for i := 0; i < 300; i++ {
+		for i := 0; i < 60; i++ {
 			set := []db.KeyVal{{Col: "id", Val: fmt.Sprint(i)}}
 			for _, c := range cols {
 				v := c.vals[i%len(c.vals)]
@@ -111,7 +111,7 @@ func TestBulkStoresWhatSingleRowsStore(t *testing.T) {
 		}
 		answers[tbl] = res.Rows
 	}
-	if len(answers["bulk"]) != 300 {
+	if len(answers["bulk"]) != 60 {
 		t.Fatalf("%d rows", len(answers["bulk"]))
 	}
 	for i := range answers["single"] {

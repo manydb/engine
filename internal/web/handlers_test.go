@@ -145,6 +145,10 @@ func TestApplySaysWhatWasSaved(t *testing.T) {
 	if code != 400 || fmt.Sprint(out["saved"]) != "[0 1]" || out["changes"] != 3.0 || out["partial"] != true { // partial also where the engine says it has transactions (Redis)
 		t.Errorf("%d %v", code, out)
 	}
+	h, _ := e.hist.List("c1", "", 0)
+	if len(h) != 2 || !h[0].Partial || h[0].Unknown || h[1].SQL != "kind2 t" || h[0].SQL != "kind0 t" { // the delete and the first insert, as the fake shows them
+		t.Errorf("the history of what was saved: %+v", h)
+	}
 }
 
 // Without transactions a failed plan may be applied in part and is used up, unless the driver says that nothing was changed: that one can be sent again.

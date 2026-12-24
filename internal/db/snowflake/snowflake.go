@@ -352,7 +352,7 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	if len(res.Rows) == 0 || res.Rows[0][0] == nil {
 		return "", fmt.Errorf("definition of %s: not found", ref.Name)
 	}
-	return strings.TrimSpace(sqlbase.Str(res.Rows[0][0])), nil
+	return db.QualifyCreate("snowflake", strings.TrimSpace(sqlbase.Str(res.Rows[0][0])), ref.Schema), nil // GET_DDL names no schema
 }
 
 func estimate(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (int64, bool) {
