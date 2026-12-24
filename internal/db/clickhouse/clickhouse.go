@@ -189,6 +189,7 @@ type session struct {
 	count    *bool // see mayCount; nil = not asked yet
 	cur      string
 	colCache map[string][]string
+	typed    map[string]db.Dialect        // filled with colCache
 	rowCols  map[string][]rowCol          // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
 	states   map[string]map[string]string // per table: its columns that are read with an expression (readAs), filled by Columns
 }
@@ -316,6 +317,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	names, states := []rowCol{}, map[string]string{}
 	for i, c := range out {
 		states[c.Name] = readAs(c.Name, c.Type)
+		out[i].ServerText = strings.HasPrefix(states[c.Name], "toString(")
 		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
 			names = append(names, rowCol{c.Name, c.Type})
 		}
@@ -371,18 +373,19 @@ func dropWord(ref db.ObjRef) string {
 	return "TABLE"
 }
 
-// tableCols returns the column names for Any-column filters, cached per table.
-func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, error) {
+// tableCols returns the column names for Any-column filters, and the dialect that knows the types of the columns (both cached per table).
+func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, db.Dialect, error) {
 	key := s.dbOf(ref) + "." + ref.Name
 	s.mu.RLock()
 	cols, ok := s.colCache[key]
+	typed := s.typed[key]
 	s.mu.RUnlock()
 	if ok {
-		return cols, nil
+		return cols, typed, nil
 	}
 	cs, err := s.Columns(ctx, ref)
 	if err != nil {
-		return nil, err
+		return nil, dialect, err
 	}
 	for _, c := range cs {
 		if searchable(c.Type) {
@@ -391,11 +394,12 @@ func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, error
 	}
 	s.mu.Lock()
 	if s.colCache == nil {
-		s.colCache = map[string][]string{}
+		s.colCache, s.typed = map[string][]string{}, map[string]db.Dialect{}
 	}
-	s.colCache[key] = cols
+	typed = dialect.WithColumns(cs)
+	s.colCache[key], s.typed[key] = cols, typed
 	s.mu.Unlock()
-	return cols, nil
+	return cols, typed, nil
 }
 
 // searchable: the "Any column" filter converts every listed column to text for every row, which on
@@ -412,11 +416,11 @@ func searchable(typ string) bool {
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
-	cols, err := s.tableCols(ctx, q.ObjRef)
+	cols, d, err := s.tableCols(ctx, q.ObjRef)
 	if err != nil {
 		return nil, err
 	}
-	sql, args, err := db.BuildSelect(dialect, q, cols)
+	sql, args, err := db.BuildSelect(d, q, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -598,11 +602,11 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 			}
 		}
 	}
-	cols, err := s.tableCols(ctx, q.ObjRef)
+	cols, d, err := s.tableCols(ctx, q.ObjRef)
 	if err != nil {
 		return db.Count{}, err
 	}
-	sql, args, err := db.BuildCount(dialect, q, cols)
+	sql, args, err := db.BuildCount(d, q, cols)
 	if err != nil {
 		return db.Count{}, err
 	}

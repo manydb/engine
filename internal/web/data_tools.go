@@ -353,9 +353,9 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if req.Seed == 0 {
 		req.Seed = time.Now().UnixNano()
 	}
-	changes := tools.FakeRows(ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
-	for i := range changes {
-		changes[i].ObjRef = req.Ref
+	changes, err := tools.FakeFor(req.Ref, ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
+	if err != nil {
+		return nil, bad("%v", err)
 	}
 	stmts, err := ss.o.Sess.Plan(changes)
 	if err != nil {
