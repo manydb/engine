@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	"manydb/internal/db"
 )
@@ -14,93 +13,218 @@ const crdbIdent = `"(?:[^"]|"")+"`
 
 var (
 	crdbDropped = regexp.MustCompile(`^(?:ALTER TABLE .+ DROP CONSTRAINT |DROP INDEX (?:` + crdbIdent + `\.)?)(` + crdbIdent + `)$`)
-	crdbLast    = regexp.MustCompile(`(?:` + crdbIdent + `\.)?` + crdbIdent + `$`)
 	crdbRenamed = regexp.MustCompile(`^(ALTER TABLE .+ RENAME CONSTRAINT |ALTER INDEX (?:` + crdbIdent + `\.)?)(` + crdbIdent + `)( (?:RENAME )?TO )(` + crdbIdent + `)$`)
 	crdbAdded   = regexp.MustCompile(`^(ALTER TABLE .+? ADD CONSTRAINT |CREATE (?:UNIQUE )?INDEX )(` + crdbIdent + `) `)
 	crdbRefs    = regexp.MustCompile(`^ALTER TABLE .* FOREIGN KEY \(.*\) REFERENCES ((?:` + crdbIdent + `\.)?` + crdbIdent + `) \(`)
 )
 
-// crdbAlter is planAlter for a server that checks a new constraint against the rows only after the COMMIT, where the drop of the
-// one it replaces is done already, that gives no name free before that, and that drops a unique constraint in no transaction.
-// When a plan both drops and adds indexes or foreign keys, those come after the transaction, one by one: the new ones under a
-// name of their own where theirs is taken, then the drops, then the names. Each has an Undo, so a refused one leaves all of them
-// as they were. rebuild plans a change that needs a new table, nil where none is.
-func crdbAlter(old, new *db.TableDef, cons map[string]constraint, pk constraint, rebuild func(o, n *db.TableDef) ([]db.Statement, error)) ([]db.Statement, error) {
-	plan := rebuild
-	if plan == nil {
-		plan = func(o, n *db.TableDef) ([]db.Statement, error) { return planAlter(o, n, cons, pk) }
-	}
-	columns, was, now := crdbStages(old, new, func(index string) bool { _, ok := cons[index]; return ok && rebuild == nil })
-	keys, err := planAlter(was, now, cons, constraint{})
-	if err != nil {
-		return nil, err
-	}
-	adds, drops, unique := false, false, false
-	for _, st := range keys {
-		m := crdbDropped.FindStringSubmatch(st.Text)
-		adds, drops = adds || crdbAdded.MatchString(st.Text), drops || m != nil
-		unique = unique || m != nil && rebuild == nil && strings.HasPrefix(st.Text, "ALTER") && slices.ContainsFunc(was.Indexes, func(x db.Index) bool { return ident(x.Name) == m[1] })
-	}
-	if !unique && !(adds && drops) {
-		return plan(old, new)
-	}
-	body, err := plan(old, columns)
-	if err != nil {
-		return nil, err
-	}
-	steps, err := crdbSteps(keys, was, cons)
-	return append(body, steps...), err
-}
+// crdbBefore marks, in the preview, the steps of crdbAlter.
+const crdbBefore = " /* runs by itself, before the rest: the server checks the rows only after a commit */"
 
-// crdbStages cuts a change in two: old to columns has all but the indexes and foreign keys, was to now has those. later says
-// that an index can only be dropped in the second part.
-func crdbStages(old, new *db.TableDef, later func(index string) bool) (columns, was, now *db.TableDef) {
-	o, n := db.FollowRenames(old, new)
-	// what names a dropped column and is changed for it goes before the column does
-	names := func(texts ...string) bool {
-		return slices.ContainsFunc(old.Columns, func(c db.Column) bool {
-			return !slices.ContainsFunc(new.Columns, func(x db.Column) bool { return x.OrigName == c.Name }) && slices.ContainsFunc(texts, func(t string) bool {
-				base, _ := db.KeyPart(t)
-				return base == c.Name || !isColumn(old, base) && slices.Contains(strings.FieldsFunc(t, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }), c.Name)
-			})
-		})
+// crdbAlter is planAlter for a server that checks the rows only after the COMMIT, when what else was in the transaction is done
+// and the values of a dropped column are gone, that gives no name free before that, and that drops a unique constraint in no
+// transaction. A plan that has more than what the server takes back by itself is cut in two. First, one by one and each with an
+// Undo, everything the rows can refuse and what it needs. Then, in one transaction, the rest: it can only be refused before its
+// COMMIT. A refused change so leaves the table as it was.
+func crdbAlter(old, new *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
+	plan, err := planAlter(old, new, cons, pk)
+	if err != nil || !crdbInSteps(plan, old, new, cons, pk) {
+		return plan, err
 	}
-	toSelf := func(fk db.ForeignKey) bool {
-		return fk.RefTable == old.Name && (fk.RefSchema == "" || fk.RefSchema == old.Schema)
+	mid, was := crdbMiddle(old, new)
+	if plan, err = planAlter(old, mid, cons, pk); err != nil {
+		return nil, err
 	}
-	self := func(d *db.TableDef) { // the keys come after the rename of the table
-		for i, fk := range d.ForeignKeys {
-			if toSelf(fk) {
-				d.ForeignKeys[i].RefTable = new.Name
+	tbl := "ALTER TABLE " + qname(old.Schema, old.Name) + " "
+	var steps, keys, last []db.Statement
+	step := func(text, undo string) { steps = append(steps, db.Statement{Text: tbl + text, Undo: tbl + undo}) }
+	for _, r := range db.RenameOrder(mid) {
+		step("RENAME COLUMN "+ident(r[0])+" TO "+ident(r[1]), "RENAME COLUMN "+ident(r[1])+" TO "+ident(r[0]))
+	}
+	added := map[string]string{}
+	for _, c := range mid.Columns {
+		if c.OrigName == "" {
+			added[tbl+"ADD COLUMN "+newColumnSQL(c)] = ident(c.Name)
+		}
+	}
+	noKey, newKey := tbl+"DROP CONSTRAINT "+ident(pkName(old, pk)), ""
+	for _, st := range plan {
+		clause, _ := strings.CutPrefix(st.Text, tbl)
+		switch {
+		case strings.HasPrefix(clause, "RENAME COLUMN ") || st.Text == noKey && len(pkOf(mid)) > 0:
+		case crdbKey.MatchString(clause):
+			newKey = clause
+		case added[st.Text] != "":
+			step(clause, "DROP COLUMN "+added[st.Text])
+		case strings.HasPrefix(clause, "ALTER COLUMN ") && strings.HasSuffix(clause, " SET NOT NULL"):
+			step(clause, strings.TrimSuffix(clause, "SET NOT NULL")+"DROP NOT NULL")
+		case st.Text != noKey && (crdbDropped.MatchString(st.Text) || crdbRenamed.MatchString(st.Text) || crdbAdded.MatchString(st.Text)):
+			keys = append(keys, st)
+		default:
+			last = append(last, st)
+		}
+	}
+	if keys, err = crdbSteps(keys, was, cons); err != nil {
+		return nil, err
+	}
+	if newKey == "" {
+		steps = append(steps, keys...)
+	} else if back := crdbOldKey(old, mid, pk); back != "" {
+		step("DROP CONSTRAINT "+ident(pkName(old, pk))+", "+newKey, "DROP CONSTRAINT "+crdbKeyName(old, newKey)+", ADD "+back)
+		steps = append(steps, keys...)
+	} else { // the hidden key does not come back, so this is the last step
+		if slices.ContainsFunc(plan, func(st db.Statement) bool { return st.Text == noKey }) {
+			newKey = "DROP CONSTRAINT " + ident(pkName(old, pk)) + ", " + newKey
+		}
+		steps = append(append(steps, keys...), db.Statement{Text: tbl + newKey})
+	}
+	for i := range steps {
+		steps[i].Display = steps[i].Text + crdbBefore
+	}
+	for _, generated := range []bool{true, false} { // in the order of planAlter
+		for _, c := range mid.Columns[len(new.Columns):] {
+			if strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS (") == generated {
+				last = append(last, stmt(tbl+"DROP COLUMN "+ident(c.Name)))
 			}
 		}
 	}
-	c := *n
-	c.Indexes, c.ForeignKeys = nil, nil
-	for i, x := range old.Indexes {
-		stays := slices.ContainsFunc(n.Indexes, func(y db.Index) bool { return y.Name == x.Name && indexEqual(o.Indexes[i], y) })
-		if x.Primary || stays || later(x.Name) || !names(append(slices.Clone(x.Columns), x.Condition, x.Options)...) {
-			c.Indexes = append(c.Indexes, o.Indexes[i])
-		}
+	if new.Name != old.Name {
+		last = append(last, stmt(tbl+"RENAME TO "+ident(new.Name)))
 	}
-	for i, x := range old.ForeignKeys {
-		stays := slices.ContainsFunc(n.ForeignKeys, func(y db.ForeignKey) bool { return y.Name == x.Name && fkEqual(o.ForeignKeys[i], y) })
-		if stays || !names(x.Columns...) && !(toSelf(x) && names(x.RefColumns...)) {
-			c.ForeignKeys = append(c.ForeignKeys, o.ForeignKeys[i])
-		}
-	}
-	w, l := c, *n
-	w.ForeignKeys, l.ForeignKeys = slices.Clone(c.ForeignKeys), slices.Clone(n.ForeignKeys)
-	self(&w)
-	self(&l)
-	w.Columns = slices.Clone(n.Columns)
-	for i, x := range w.Columns {
-		w.Columns[i].OrigName = x.Name
-	}
-	l.Columns = w.Columns
-	return &c, &w, &l
+	return append(steps, last...), nil
 }
 
+// crdbInSteps: the rows can refuse a part of plan, and the server would not take back all the rest with it. It does so with
+// what is only added, and with a new primary key, which shares its transaction with nothing else.
+func crdbInSteps(plan []db.Statement, old, new *db.TableDef, cons map[string]constraint, pk constraint) bool {
+	tbl := "ALTER TABLE " + qname(old.Schema, old.Name) + " "
+	empty := map[string]bool{} // new columns without a value: no row can stand against them
+	for _, c := range new.Columns {
+		if c.OrigName == "" && c.Nullable && c.Extra == "" && defOf(c) == "" {
+			empty[tbl+"ADD COLUMN "+newColumnSQL(c)] = true
+		}
+	}
+	unique := map[string]bool{}
+	for _, c := range cons {
+		unique[tbl+"DROP CONSTRAINT "+ident(c.name)] = true
+	}
+	risk, other, key := false, 0, 0
+	for _, st := range plan {
+		clause, _ := strings.CutPrefix(st.Text, tbl)
+		switch {
+		case unique[st.Text]:
+			return true
+		case crdbKey.MatchString(clause) || st.Text == tbl+"DROP CONSTRAINT "+ident(pkName(old, pk)):
+			key++
+			risk = risk || crdbKey.MatchString(clause)
+		case empty[st.Text]:
+		case strings.HasPrefix(clause, "ADD ") || strings.HasPrefix(clause, "CREATE ") || strings.HasPrefix(clause, "ALTER COLUMN ") && strings.HasSuffix(clause, " SET NOT NULL"):
+			risk = true
+		default:
+			other++
+		}
+	}
+	return risk && (other > 0 || key > 0 && key < len(plan))
+}
+
+// crdbMiddle is the table after the steps of crdbAlter: new under its old name, with the dropped columns still behind the
+// others, out of the way of a new one of the same name. was is the table before them, with the column names of mid. A new
+// index or foreign key without a name gets one, by which it can be taken back.
+func crdbMiddle(old, new *db.TableDef) (mid, was *db.TableDef) {
+	m := *new
+	m.Name, m.Columns, m.PrimaryKey = old.Name, slices.Clone(new.Columns), pkOf(new)
+	for _, c := range old.Columns {
+		if slices.ContainsFunc(new.Columns, func(x db.Column) bool { return x.OrigName == c.Name }) {
+			continue
+		}
+		c.OrigName, c.PK = c.Name, false
+		for isColumn(&m, c.Name) || c.Name != c.OrigName && isColumn(old, c.Name) {
+			c.Name += "_manydb_old"
+		}
+		m.Columns = append(m.Columns, c)
+	}
+	taken := map[string]bool{}
+	for _, d := range []*db.TableDef{old, new} {
+		for _, x := range d.Indexes {
+			taken[x.Name] = true
+		}
+		for _, x := range d.ForeignKeys {
+			taken[x.Name] = true
+		}
+	}
+	name := func(cols []string, end string) string {
+		base := old.Name
+		for _, c := range cols {
+			if c, _ = db.KeyPart(c); isColumn(&m, c) {
+				base += "_" + c
+			}
+		}
+		n := base + end
+		for i := 1; taken[n]; i++ {
+			n = fmt.Sprint(base, end, i)
+		}
+		taken[n] = true
+		return n
+	}
+	m.Indexes, m.ForeignKeys = slices.Clone(new.Indexes), slices.Clone(new.ForeignKeys)
+	for i, x := range m.Indexes {
+		if x.Name == "" && !x.Primary {
+			m.Indexes[i].Name = name(x.Columns, map[bool]string{true: "_key", false: "_idx"}[x.Unique])
+		}
+	}
+	for i, x := range m.ForeignKeys {
+		if x.Name == "" {
+			m.ForeignKeys[i].Name = name(x.Columns, "_fkey")
+		}
+		if x.RefTable == new.Name && (x.RefSchema == "" || x.RefSchema == old.Schema) {
+			m.ForeignKeys[i].RefTable = old.Name
+		}
+	}
+	o, _ := db.FollowRenames(old, &m)
+	w := m
+	w.Indexes, w.ForeignKeys = o.Indexes, o.ForeignKeys
+	w.Columns = slices.Clone(m.Columns)
+	for i, c := range w.Columns {
+		w.Columns[i].OrigName = c.Name
+	}
+	return &m, &w
+}
+
+var crdbKey = regexp.MustCompile(`^ADD (?:CONSTRAINT (` + crdbIdent + `) )?PRIMARY KEY \(`)
+
+// crdbKeyName is the name of the primary key that clause adds.
+func crdbKeyName(old *db.TableDef, clause string) string {
+	if m := crdbKey.FindStringSubmatch(clause); m != nil && m[1] != "" {
+		return m[1]
+	}
+	return ident(old.Name + "_pkey")
+}
+
+// crdbOldKey is the definition of old's primary key under the column names of mid; "" for the hidden one.
+func crdbOldKey(old, mid *db.TableDef, pk constraint) string {
+	cols, moved := pkOf(old), false
+	for i, name := range cols {
+		at := slices.IndexFunc(mid.Columns, func(c db.Column) bool { return c.OrigName == name })
+		if at < 0 {
+			return ""
+		}
+		if now := mid.Columns[at].Name; now != name {
+			cols, moved = slices.Clone(cols), true
+			cols[i] = now
+		}
+	}
+	if len(cols) == 0 {
+		return ""
+	}
+	name := pkName(old, pk)
+	if pk.def != "" && !moved { // with its order and hash sharding
+		return "CONSTRAINT " + ident(name) + " " + pk.def
+	}
+	return constraint{name: name, head: "PRIMARY KEY", tail: pk.tail}.sql(cols)
+}
+
+// crdbSteps orders the changes of indexes and foreign keys: the new ones under a name of their own where theirs is taken, then
+// the drops, then the names. was is the table before them.
 func crdbSteps(keys []db.Statement, was *db.TableDef, cons map[string]constraint) ([]db.Statement, error) {
 	var early, adds, drops, late, names []db.Statement
 	taken, dropped := map[string]bool{}, map[string]bool{}
@@ -117,7 +241,7 @@ func crdbSteps(keys []db.Statement, was *db.TableDef, cons map[string]constraint
 			if err != nil {
 				return nil, err
 			}
-			drops = append(drops, db.Statement{Text: strings.TrimSuffix(st.Text, crdbLast.FindString(st.Text)) + "IF EXISTS " + crdbLast.FindString(st.Text), Undo: back}) // a dropped column may have taken it along
+			drops = append(drops, db.Statement{Text: st.Text, Undo: back})
 		}
 	}
 	for _, st := range keys {
@@ -158,11 +282,7 @@ func crdbSteps(keys []db.Statement, was *db.TableDef, cons map[string]constraint
 		}
 		adds = append(adds, st)
 	}
-	out := slices.Concat(early, adds, drops, late, names)
-	for i := range out {
-		out[i].Display = out[i].Text + crdbAfterCommit
-	}
-	return out, nil
+	return slices.Concat(early, adds, drops, late, names), nil
 }
 
 // crdbPutBack is the statement that makes what drop drops: the one step from the table without it.
