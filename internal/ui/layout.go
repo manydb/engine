@@ -12,7 +12,7 @@ import (
 	"manydb/internal/keymap"
 )
 
-// termState is the App state for terminal focus (finish signals), the last key (passcode idle lock) and
+// termState is the App state for terminal focus (finish signals), the last input of any kind (passcode idle lock) and
 // the mouse (drag in progress, double click detection).
 type termState struct {
 	blurred bool
