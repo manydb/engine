@@ -108,7 +108,9 @@ func (f *fakeSession) SetSchema(_ context.Context, name string) error {
 func (f *fakeSession) UseDatabase(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.curDB = name
+	if name != f.curDB {
+		f.curDB, f.schema = name, "" // as the engines do: a database opens on its own schema
+	}
 	return nil
 }
 func (f *fakeSession) Databases(context.Context) ([]string, error) {

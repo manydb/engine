@@ -729,7 +729,6 @@ func TestFlowNoSecondCommitOrEditWhileApplying(t *testing.T) {
 func TestFlowReconnectComesBackToCurrentDatabase(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	h.a.ws().openDatabase("other")
 	h.pump(h.a.ws().openDatabase("other"))
 	h.prefix("R")
 	h.press("y")
@@ -1048,7 +1047,6 @@ func TestFlowTestConnectionFromTheForm(t *testing.T) {
 func TestFlowReopensWorkspacesOnStart(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	h.a.ws().openDatabase("other")
 	h.pump(h.a.ws().openDatabase("other"))
 	h.prefix("q") // quit saves the session
 	if got := h.a.d.State.LastSession(); len(got) != 1 || got[0].Connection != "shop" || got[0].Database != "other" {

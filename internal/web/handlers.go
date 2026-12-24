@@ -438,6 +438,11 @@ func (s *Server) useSchema(ss *session, r *http.Request) (any, error) {
 	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
+	unlock, err := ss.lockDatabase() // the rest of a script that runs would go to the tables of the new schema
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := set.SetSchema(ctx, req.Name); err != nil {
 		return nil, bad("%v", err)
 	}

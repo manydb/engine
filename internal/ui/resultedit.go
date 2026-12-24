@@ -255,7 +255,11 @@ func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		}
 		// refresh only this result in place so other results (and their edits) stay
 		rv.grid.DiscardPending()
-		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: rv.stmt}}, t.batch+1
+		stmt, err := t.again(rv)
+		if err != nil {
+			return t.ws.a.fail(fmt.Errorf("committed; %w", err))
+		}
+		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: stmt}}, t.batch+1
 		if t.limit > 0 && rv.rows > t.limit { // grown by load more: refresh all of it
 			t.override = rv.rows
 		}
