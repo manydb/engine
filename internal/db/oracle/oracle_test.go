@@ -63,6 +63,11 @@ func TestColumnAndModifySQL(t *testing.T) {
 	if got := columnSQL(db.Column{Name: "N", Type: "VARCHAR2(5)", Default: "'x'", HasDef: true, Nullable: true}); got != `"N" VARCHAR2(5) DEFAULT 'x'` {
 		t.Errorf("default: %s", got)
 	}
+	for extra, want := range map[string]string{"INVISIBLE": `"I" NUMBER INVISIBLE DEFAULT 7`, "GENERATED ALWAYS AS (1) VIRTUAL INVISIBLE": `"I" NUMBER INVISIBLE GENERATED ALWAYS AS (1) VIRTUAL`} {
+		if got := columnSQL(db.Column{Name: "I", Type: "NUMBER", Default: "7", HasDef: true, Nullable: true, Extra: extra}); got != want {
+			t.Errorf("%s: %s", extra, got)
+		}
+	}
 	old := db.Column{Name: "A", Type: "NUMBER(5)", Nullable: true, Default: "0"}
 	for _, c := range []struct {
 		new  db.Column

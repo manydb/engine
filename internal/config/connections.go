@@ -680,7 +680,7 @@ func ParseURL(raw string) (Connection, error) {
 	}
 	driver, ok := urlSchemes[strings.ToLower(u.Scheme)]
 	if !ok {
-		return Connection{}, fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+		return Connection{}, fmt.Errorf("unsupported URL scheme %q (it should start with postgresql://, mysql://, mongodb://, redis:// …, or be the path of a SQLite or DuckDB file)", u.Scheme)
 	}
 	if driver == Mongo && strings.Contains(u.Host, ",") { // it would be looked up as one host name
 		return Connection{}, fmt.Errorf("a mongodb:// URL with several hosts is not supported: manydb connects to one server, so keep one host:port")

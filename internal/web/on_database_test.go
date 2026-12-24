@@ -250,3 +250,25 @@ func TestTypedUseFromARouteWithoutTheLock(t *testing.T) {
 		unlock()
 	}
 }
+
+// A switch drops the cached rows. Changes made on them may be sent after the page read the rows again, but only on the database they are of.
+func TestChangesOutliveASwitchThereAndBack(t *testing.T) {
+	e, id := newMoving(t)
+	sp := "/api/sessions/" + id
+	rows := e.ok("POST", sp+"/rows", map[string]any{"ref": map[string]any{"name": "t", "kind": "table"}})
+	evicted := func() any {
+		code, body := e.call("POST", sp+"/plan", map[string]any{"resultId": rows["resultId"], "updates": []any{map[string]any{"row": 0, "set": map[string]any{"name": "x"}}}}, "tok")
+		if code != http.StatusBadRequest || !strings.Contains(body["error"].(string), "evicted result") {
+			t.Fatalf("a plan on dropped rows: %d %v", code, body)
+		}
+		return body["evicted"]
+	}
+	e.ok("POST", sp+"/database", map[string]any{"Name": "other"})
+	if evicted() != nil {
+		t.Error("rows of another database are offered to be read again on this one")
+	}
+	e.ok("POST", sp+"/database", map[string]any{"Name": "app"})
+	if evicted() != true {
+		t.Error("back on the database of the rows they can be read again")
+	}
+}

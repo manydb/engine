@@ -77,12 +77,15 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-// columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
+// columnSQL: an identity clause takes the place of the default and comes before NOT NULL; INVISIBLE follows the type.
 func columnSQL(c db.Column) string {
-	t := q(c.Name) + " " + c.Type
+	t, extra := q(c.Name)+" "+c.Type, strings.TrimSpace(c.Extra)
+	if n := len(extra) - len("INVISIBLE"); n >= 0 && strings.EqualFold(extra[n:], "INVISIBLE") {
+		t, extra = t+" INVISIBLE", strings.TrimSpace(extra[:n])
+	}
 	switch {
-	case strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED"):
-		t += " " + c.Extra
+	case strings.HasPrefix(strings.ToUpper(extra), "GENERATED"):
+		t += " " + extra
 	case c.HasDef || c.Default != "":
 		t += " DEFAULT " + c.Default
 	}
@@ -310,7 +313,7 @@ func sessionZone(s string) *time.Location {
 	return time.UTC
 }
 
-var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
+var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "OCIClobLocator": "CLOB", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
 	"TimeStampDTY": "TIMESTAMP", "TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE",
 	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE", "OCIFileLocator": "BFILE"}
 

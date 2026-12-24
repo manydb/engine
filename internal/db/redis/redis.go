@@ -250,7 +250,7 @@ func (s *session) c() *goredis.Client {
 
 func (s *session) Caps() db.Capabilities {
 	return db.Capabilities{Transactions: true, ProcessList: true, Document: true,
-		Editor: "redis", Dialect: "redis", DatabaseNoun: "db index", NoNewDB: true, ObjectLimit: maxKeys}
+		Editor: "redis", Dialect: "redis", DatabaseNoun: "db index", NoNewDB: true, NoBulkUpdate: true, ObjectLimit: maxKeys}
 }
 
 func (s *session) ServerInfo() string { return s.info }

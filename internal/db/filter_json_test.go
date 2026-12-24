@@ -28,7 +28,7 @@ func TestJSONFilters(t *testing.T) {
 		{"postgres", "j", "NOT IN", `1, 'a'`, `CAST("j" AS jsonb) NOT IN ($1, $2)`, []any{"1", `"a"`}},
 		{"postgres", "b", "=", `{"a": 1}`, `"b" = $1`, []any{`{"a": 1}`}},
 		{"postgres", "b", "=", `{"a": 1`, `"b" = $1`, []any{`"{\"a\": 1"`}},
-		{"postgres", "a", "=", `{}`, `"a" = $1`, []any{`{}`}},
+		{"postgres", "a", "=", `{}`, `CAST("a" AS TEXT) = $1`, []any{`{}`}},
 		{"postgres", "j", "Contains", "5", `CAST("j" AS TEXT) ILIKE $1`, []any{"%5%"}},
 		{"postgres", AnyColumn, "=", "5", `(CAST("j" AS TEXT) = $1 OR CAST("s" AS TEXT) = $2)`, []any{"5", "5"}},
 	} {
