@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -50,14 +51,11 @@ func (s *session) lookup() lookup {
 		s.mu.RLock()
 		sum, ok := s.lists[key][i]
 		s.mu.RUnlock()
-		if !ok {
-			return false, nil
-		}
 		v, err := lk.do("LINDEX", key, index)
 		if errors.Is(err, goredis.Nil) {
 			return true, nil
 		}
-		return err == nil && maphash.String(listSeed, v) != sum, err
+		return err == nil && ok && maphash.String(listSeed, v) != sum, err
 	}
 	return lk
 }
@@ -66,25 +64,124 @@ func (s *session) lookup() lookup {
 // the key's TTL ran out. Writing it anyway would bring it back, without the rest of its key and without the TTL. name is the
 // field, the member or the index, and is not used for a string.
 func (lk lookup) rowGone(typ, key, name string) (bool, error) {
-	args := []string{"EXISTS", key}
-	switch typ {
-	case "hash":
-		args = []string{"HEXISTS", key, name}
-	case "list":
+	if typ == "list" {
 		if lk.moved == nil {
 			return false, nil
 		}
 		return lk.moved(key, name)
-	case "set":
-		args = []string{"SISMEMBER", key, name}
-	case "zset":
-		args = []string{"ZSCORE", key, name}
 	}
-	v, err := lk.do(args...)
+	v, err := lk.do(readOf(typ, key, name)...)
 	if errors.Is(err, goredis.Nil) {
 		return true, nil
 	}
 	return err == nil && v == "0" && typ != "zset", err
+}
+
+// check is what a change was planned on. It is read again before the commit is sent: a TTL can run out, and another client can
+// write, between the preview and the commit.
+type check struct {
+	typ, key, name string
+	row            bool    // the row name was there
+	there          bool    // the key was there: a new element would bring it back without the rest and without its TTL
+	free           *string // nothing had this name, which the change writes
+	carried        *string // the row's value, which goes along under the new name
+}
+
+// readOf is the command that answers nil or 0 when key has no row of that name (not for a list).
+func readOf(typ, key, name string) []string {
+	switch typ {
+	case "hash":
+		return []string{"HEXISTS", key, name}
+	case "set":
+		return []string{"SISMEMBER", key, name}
+	case "zset":
+		return []string{"ZSCORE", key, name}
+	}
+	return []string{"EXISTS", key}
+}
+
+// valueOf is the command that reads what a renamed field or member takes along.
+func valueOf(typ, key, name string) []string {
+	if typ == "zset" {
+		return []string{"ZSCORE", key, name}
+	}
+	return []string{"HGET", key, name}
+}
+
+// broken finds the first of checks that no longer holds, and says why. All of them are asked in one trip.
+func (s *session) broken(ctx context.Context, checks []*check) (int, error) {
+	type question struct {
+		i    int
+		cmd  *goredis.Cmd
+		fail func(v string, no bool) error
+	}
+	var qs []question
+	p := s.c().Pipeline()
+	for i, ck := range checks {
+		ask := func(args []string, fail func(v string, no bool) error) {
+			qs = append(qs, question{i, p.Do(ctx, toAny(args)...), fail})
+		}
+		gone := func(_ string, no bool) error {
+			if no {
+				return db.ErrRowGone
+			}
+			return nil
+		}
+		switch {
+		case ck.row && ck.typ == "list":
+			if g, err := s.lookup().rowGone(ck.typ, ck.key, ck.name); err != nil {
+				return i, err
+			} else if g {
+				return i, db.ErrRowGone
+			}
+		case ck.row:
+			ask(readOf(ck.typ, ck.key, ck.name), gone)
+		case ck.there:
+			ask([]string{"EXISTS", ck.key}, gone)
+		}
+		if ck.free != nil {
+			ask(readOf(ck.typ, ck.key, *ck.free), func(_ string, no bool) error {
+				if no {
+					return nil
+				}
+				return fmt.Errorf("%q was added by someone else since the preview; reload the key", *ck.free)
+			})
+		}
+		if ck.carried != nil {
+			ask(valueOf(ck.typ, ck.key, ck.name), func(v string, _ bool) error {
+				if v == *ck.carried {
+					return nil
+				}
+				return fmt.Errorf("the value of %q was changed by someone else since the preview; reload the key", ck.name)
+			})
+		}
+	}
+	if len(qs) == 0 {
+		return 0, nil
+	}
+	p.Exec(ctx) // every command keeps its own error
+	for _, q := range qs {
+		v, err := q.cmd.Result()
+		none := errors.Is(err, goredis.Nil)
+		if err != nil && !none {
+			return q.i, err
+		}
+		n, isCount := v.(int64)
+		if err := q.fail(str(v), none || isCount && n == 0); err != nil {
+			return q.i, err
+		}
+	}
+	return 0, nil
+}
+
+// scoreText refuses a score that the server would refuse. It does that only when the command runs, and goes on with the next one,
+// which removes the member that the refused one was to replace.
+func scoreText(t string) error {
+	f, err := strconv.ParseFloat(t, 64)
+	if err != nil || math.IsNaN(f) || strings.ContainsAny(t, "xX_") || f == 0 && strings.ContainsAny(strings.SplitN(strings.ToLower(t), "e", 2)[0], "123456789") {
+		return fmt.Errorf("the score %q is not a number that Redis takes (like 2.75, -1e3 or inf)", t)
+	}
+	return nil
 }
 
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
@@ -174,7 +271,8 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 	// Every removal waits until the other changes are done: a key goes with its last element, and its TTL with it, and
 	// removing a list element moves the ones after it, which the other changes name by their index.
 	var removals []db.Statement
-	gone := map[[2]string]int{} // key and field or member removed by an earlier change of this plan: its place in removals
+	gone := map[[2]string]int{}   // key and field or member removed by an earlier change of this plan: its place in removals
+	added := map[[2]string]bool{} // key and field or member that an earlier change of this plan writes as a new one
 	for n, c := range changes {
 		key := realKey(c.Name)
 		typ, err := lk.typ(key)
@@ -237,29 +335,35 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 		}
 		var cmds [][]string
 		add := func(args ...string) { cmds = append(cmds, args) }
+		ck := &check{typ: typ, key: key, row: c.Kind != db.Insert, there: exists}
+		row := &db.RowCheck{Ref: c.ObjRef, Args: []any{ck}, Delete: c.Kind == db.Delete}
 		// taken: writing name would overwrite another field or member (cmd answers nil when there is none)
 		taken := func(cmd, name string) (bool, error) {
+			if added[[2]string{key, name}] {
+				return true, nil
+			}
+			added[[2]string{key, name}] = true
 			if _, ok := gone[[2]string{key, name}]; ok {
 				return false, nil
 			}
+			ck.free = &name
 			v, err := lk.do(cmd, key, name)
 			if errors.Is(err, goredis.Nil) {
 				return false, nil
 			}
 			return err == nil && (v != "0" || cmd == "ZSCORE"), err
 		}
-		var check *db.RowCheck
 		remove := func(name string, args ...string) {
 			gone[[2]string{key, name}] = len(removals)
-			removals = append(removals, db.Statement{Text: formatCommand(args...), Check: check, Change: n + 1})
+			removals = append(removals, db.Statement{Text: formatCommand(args...), Check: row, Change: n + 1})
 		}
 		// replaces: this change writes name, which an earlier one removes. The write replaces it, so the removal, which would
 		// now come after it, is left out; its check stays.
 		replaces := func(name string) bool {
 			i, ok := gone[[2]string{key, name}]
 			if ok {
-				if check == nil {
-					check = removals[i].Check
+				if c.Kind == db.Insert {
+					ck.row, ck.name = true, name
 				}
 				removals[i].Text = ""
 				delete(gone, [2]string{key, name})
@@ -296,7 +400,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
 				}
 			}
-			check = &db.RowCheck{Ref: c.ObjRef, Args: []any{typ, key, name}, Delete: c.Kind == db.Delete}
+			ck.name = name
 		}
 		err = func() error {
 			switch typ {
@@ -308,6 +412,12 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					replaced := replaces("")
 					if c.Kind == db.Insert && exists && !replaced {
 						return errors.New("the key exists and holds one value: edit it instead of adding a row")
+					}
+					if c.Kind == db.Insert && !replaced {
+						if added[[2]string{key, ""}] {
+							return errors.New("the key holds one value: add one row")
+						}
+						added[[2]string{key, ""}], ck.free = true, &key
 					}
 					v, err := need(c.Set, "value")
 					if err != nil {
@@ -375,6 +485,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						if v, err = lk.do("HGET", key, old); err != nil {
 							return fmt.Errorf("read value of field %q: %w", old, err)
 						}
+						ck.carried = &v
 					}
 					// the new one first: a key that loses its last element is deleted, and its TTL with it
 					replaces(nf)
@@ -425,6 +536,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						return err
 					}
 					replaces(m)
+					added[[2]string{key, m}] = true
 					add("SADD", key, m)
 				case db.Delete:
 					m, err := need(c.Key, "member")
@@ -467,6 +579,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					if !ok {
 						score = "0"
 					}
+					if err := scoreText(score); err != nil {
+						return err
+					}
 					if t, err := taken("ZSCORE", m); err != nil {
 						return fmt.Errorf("check member %q: %w", m, err)
 					} else if t {
@@ -493,6 +608,9 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						m = old
 					}
 					score, hasS, err := get(c.Set, "score")
+					if err == nil && hasS {
+						err = scoreText(score)
+					}
 					if err != nil {
 						return err
 					}
@@ -512,6 +630,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						if score, err = lk.do("ZSCORE", key, old); err != nil {
 							return fmt.Errorf("read score of %q: %w", old, err)
 						}
+						ck.carried = &score
 					}
 					replaces(m)
 					add("ZADD", key, score, m)
@@ -526,7 +645,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		for _, a := range cmds {
-			out = append(out, db.Statement{Text: formatCommand(a...), Check: check, Change: n + 1})
+			out = append(out, db.Statement{Text: formatCommand(a...), Check: row, Change: n + 1})
 		}
 	}
 	for _, st := range removals {
@@ -552,6 +671,11 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	st := func(args ...string) ([]db.Statement, error) {
 		return []db.Statement{{Text: formatCommand(args...)}}, nil
 	}
+	// a key of that name that was made since the preview would be overwritten by RENAME, and leaves COPY without effect
+	toFree := func(cmd, name string) ([]db.Statement, error) {
+		ck := &check{key: name, free: &name}
+		return []db.Statement{{Text: formatCommand(cmd, ref.Name, name), Check: &db.RowCheck{Ref: ref, Args: []any{ck}}}}, nil
+	}
 	switch op {
 	case db.OpDropObject, db.OpTruncate:
 		return st("DEL", ref.Name)
@@ -569,7 +693,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 				return nil, fmt.Errorf("key %q already exists", opts["new_name"])
 			}
 		}
-		return st("RENAME", ref.Name, opts["new_name"])
+		return toFree("RENAME", opts["new_name"])
 	case db.OpClone:
 		if opts["new_name"] == "" {
 			return nil, errors.New("clone needs new_name")
@@ -577,7 +701,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if !truthy(opts["with_data"]) {
 			return nil, errors.New("redis cannot clone a key without its data")
 		}
-		return st("COPY", ref.Name, opts["new_name"])
+		return toFree("COPY", opts["new_name"])
 	case db.OpDropDatabase:
 		if ref.Name != "" && ref.Name != s.CurrentDatabase() {
 			return nil, fmt.Errorf("switch to db %s first: FLUSHDB only empties the current db", ref.Name)
@@ -612,6 +736,24 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			keys = append(keys, a[1])
 		}
 	}
+	var checks []*check
+	var checked []int // the statement of each
+	for i, st := range stmts {
+		if st.Check == nil {
+			continue
+		}
+		ck := st.Check.Args[0].(*check)
+		if len(checks) > 0 && checks[len(checks)-1] == ck {
+			continue
+		}
+		checks, checked = append(checks, ck), append(checked, i)
+		if _, ok := want[ck.key]; !ok { // the new name of a key
+			want[ck.key], keys = "", append(keys, ck.key)
+		}
+		if ck.row && want[ck.key] == "" { // DEL takes a key of any type
+			want[ck.key] = ck.typ
+		}
+	}
 	err := s.c().Watch(ctx, func(tx *goredis.Tx) error {
 		for _, k := range keys {
 			if want[k] == "" {
@@ -625,18 +767,9 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 				return fmt.Errorf("key %q is now a %s, not a %s; nothing was applied", k, typ, want[k])
 			}
 		}
-		// a TTL can run out, and another client can write, between the preview and the commit
-		lk := s.lookup()
-		for i, st := range stmts {
-			if st.Check == nil {
-				continue
-			}
-			typ, key, name := st.Check.Args[0].(string), st.Check.Args[1].(string), st.Check.Args[2].(string)
-			if gone, err := lk.rowGone(typ, key, name); err != nil {
-				return fmt.Errorf("check %q: %w", key, err)
-			} else if gone {
-				return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, st.Shown(), db.ErrRowGone)
-			}
+		if i, err := s.broken(ctx, checks); err != nil {
+			i = checked[i]
+			return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, stmts[i].Shown(), err)
 		}
 		cmds, err := tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
 			for _, a := range all {
@@ -663,12 +796,20 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 		}
 		if len(done) == 0 {
+			for i, c := range cmds { // one that is refused when it is queued (no memory, a replica, a missing right) discards all of them
+				if e := c.Err(); !strings.HasPrefix(e.Error(), "EXECABORT") {
+					return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, stmts[i].Shown(), e)
+				}
+			}
 			return fmt.Errorf("%w; nothing was applied", err)
 		}
 		return db.PartlyApplied(fmt.Errorf("%s; statements %s were applied and cannot be rolled back", strings.Join(failed, "; "), strings.Join(done, ", ")), applied)
 	}, keys...)
 	if err != nil {
-		return fmt.Errorf("apply: %w", err)
+		if err = fmt.Errorf("apply: %w", err); !db.OutcomeUnknown(err) {
+			err = db.NothingSaved(err) // as long as it is not marked as partly applied
+		}
+		return err
 	}
 	return nil
 }

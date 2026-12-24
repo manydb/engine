@@ -789,14 +789,55 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	return nil
 }
 
-// guardRows is guard for what loads every open tab of ref again.
-func (w *Workspace) guardRows(ref db.ObjRef, then func() tea.Cmd) tea.Cmd {
+// askLosing is guard for an action that writes and then loads tabs again: one question for all of them. Its yes only agrees to
+// lose what is unsent now. run calls drop when the action has happened; when it is declined or refused later on, nothing is lost.
+func (w *Workspace) askLosing(tabs []*tableTab, run func(drop func()) tea.Cmd) tea.Cmd {
+	agreed, nums := map[*tableTab][]pendingRow{}, []string{}
+	for i, t := range w.tabs {
+		tt, ok := t.(*tableTab)
+		if !ok || !slices.Contains(tabs, tt) || !tt.grid.HasPending() {
+			continue
+		}
+		if w.sends(tt) { // the edits are on their way to the server: there is nothing to discard
+			return w.a.say("%s", w.sending())
+		}
+		agreed[tt], nums = tt.grid.pendingRows(), append(nums, w.tabPlace(i))
+	}
+	if len(agreed) == 0 {
+		return run(func() {})
+	}
+	lines := []string{"This changes what is loaded; uncommitted edits in " + tabs[0].ref.Name + " will be lost."}
+	if len(nums) > 1 {
+		lines = append(lines, "They are in "+strings.Join(nums[:len(nums)-1], ", ")+" and "+nums[len(nums)-1]+".")
+	}
+	w.a.push(&confirmDlg{title: "Discard pending changes?", lines: lines, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+		return run(func() {
+			for t, edits := range agreed {
+				t.dropAgreed(edits)
+			}
+		})
+	}})
+	return nil
+}
+
+// tablesOf are the open tabs of ref.
+func (w *Workspace) tablesOf(ref db.ObjRef) (tabs []*tableTab) {
 	for _, t := range w.tabs {
-		if tt, ok := t.(*tableTab); ok && tt.ref == ref && tt.grid.HasPending() {
-			return tt.guard(func() tea.Cmd { return w.guardRows(ref, then) })
+		if tt, ok := t.(*tableTab); ok && tt.ref == ref {
+			tabs = append(tabs, tt)
 		}
 	}
-	return then()
+	return tabs
+}
+
+// dropAgreed throws those of the pending row edits away that are in edits; what was typed since stays.
+func (t *tableTab) dropAgreed(edits []pendingRow) {
+	if t.grid.Editing() || t.ws.sends(t) { // the caller does not load it now (see startImport)
+		return
+	}
+	keep := editsSince(t.grid.pendingRows(), edits)
+	t.dropRowEdits()
+	t.grid.putBack(keep)
 }
 
 // droppedEdits says which edits have no place in the rows that were loaded again (see Grid.putBack), "" when all have one.
@@ -1502,30 +1543,33 @@ func (t *tableTab) keylessWrites() bool {
 // DetailCol is the field the detail pane's cursor is on: the grid's current column.
 func (t *tableTab) DetailCol() int { return t.grid.col }
 
-// DetailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
-// the field in the popover (or quick-looks it when the table is read-only).
 func (t *tableTab) DetailKey(key string) tea.Cmd {
-	g := t.grid
+	return detailKey(t.ws, t.grid, key, t.quickLook, t.searchField)
+}
+
+// detailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
+// the field in the popover (or quick-looks it when the rows are read-only).
+func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) tea.Cmd {
 	if detailMove(g, key) {
 		return nil
 	}
 	switch key {
 	case "/":
-		return t.searchField()
+		return search()
 	case "enter":
 		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
-			return t.quickLook()
+			return look()
 		}
-		return editFieldInPopover(t.ws, g)
+		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
-			return t.ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
-			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
+			return ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }
@@ -1548,12 +1592,13 @@ func detailMove(g *Grid, key string) bool {
 }
 
 // DetailInfo is the line the row detail pane shows for the current column: "type · nullable · default · key".
-func (t *tableTab) DetailInfo() string {
-	g := t.grid
+func (t *tableTab) DetailInfo() string { return detailInfo(t.grid, t.cols) }
+
+func detailInfo(g *Grid, cols []db.Column) string {
 	if g.col >= len(g.Cols) {
 		return ""
 	}
-	for _, c := range t.cols {
+	for _, c := range cols {
 		if c.Name == g.Cols[g.col].Name {
 			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
@@ -1561,13 +1606,15 @@ func (t *tableTab) DetailInfo() string {
 	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
-func (t *tableTab) Detail() []string {
-	r := t.grid.cur()
+func (t *tableTab) Detail() []string { return rowDetail(t.grid) }
+
+func rowDetail(g *Grid) []string {
+	r := g.cur()
 	if r == nil {
 		return nil
 	}
 	var out []string
-	for i, c := range t.grid.Cols {
+	for i, c := range g.Cols {
 		mark := " "
 		if r.Dirty[i] {
 			mark = "*"
@@ -1860,7 +1907,7 @@ func (t *tableTab) enterDoes() string {
 	case g == nil || g.cur() == nil || g.cur().State == rowDeleted || !g.Editable:
 		return ""
 	case t.view == viewIndex:
-		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit"}[g.col]
+		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit", icAlgo: "edit", icCond: "edit"}[g.col]
 	}
 	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit", scNum: "column form", scExtra: "column form"}[g.col]
 }
