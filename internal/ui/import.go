@@ -105,8 +105,23 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 		}
 		return nil
 	}
+	asked := map[string]bool{} // files whose delimiter was put in the field once: what is there afterwards is the user's
+	f.onFail = func(err error) {
+		var other otherDelimiter
+		if !errors.As(err, &other) {
+			return
+		}
+		asked[other.path] = true
+		for _, fl := range f.fields {
+			if fl.Key == "delim" {
+				fl.Value, fl.edit = other.Likely, newLine(other.Likely)
+			}
+		}
+	}
 	f.verify = func(v map[string]string) (func() error, func()) {
 		path, o := homePath(strings.TrimSpace(v["path"])), opts(v)
+		o.Delimiters = &importer.Delimiters{}
+		told := asked[path]
 		var gotCols []string
 		var gotRows [][]string
 		return func() error {
@@ -124,6 +139,11 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 			ctx, cancel := context.WithTimeout(context.Background(), importPreview)
 			defer cancel()
 			gotCols, gotRows, err = importer.PreviewContext(ctx, file, o, 100) // a file the importer cannot read keeps the form open
+			if note := o.Delimiters.Note(); note != "" && !told {
+				return otherDelimiter{*o.Delimiters, path}
+			} else if note != "" && err != nil {
+				return fmt.Errorf("%w. %s", err, note)
+			}
 			if err == nil && len(gotRows) == 0 && v["create"] != "true" {
 				err = fmt.Errorf("the file has column names but no rows")
 			}
@@ -151,6 +171,16 @@ func (w *Workspace) importWizard(ref db.ObjRef, hasRef bool) tea.Cmd {
 	}
 	w.a.push(f)
 	return nil
+}
+
+// otherDelimiter keeps the import form open: the file seems to have another delimiter than the field.
+type otherDelimiter struct {
+	importer.Delimiters
+	path string
+}
+
+func (e otherDelimiter) Error() string {
+	return e.Note() + " The field Delimiter has it now: Enter goes on, or change it back."
 }
 
 func columnNames(cols []db.Column) []string {

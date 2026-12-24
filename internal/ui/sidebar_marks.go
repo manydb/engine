@@ -166,11 +166,14 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	if warn := export.CheckCSV(cfg.CSV); warn != "" {
 		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + warn, Show: isCSV})
 	}
+	if w.caps.Dialect == "oracle" { // which of the tables have one is only known where a table was opened
+		fields = append(fields, formField{Key: "invisible", Label: "Include INVISIBLE columns, if any", Kind: fBool})
+	}
 	fields = append(fields, formField{Key: "folder", Label: "Folder", Kind: fText, Value: "."})
 	f := newForm("Export "+plural(len(refs), "table")+": one file each", fields, func(v map[string]string) tea.Cmd {
 		folder := homePath(strings.TrimSpace(v["folder"]))
 		fm := export.Format(v["format"])
-		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Lexer(), Structure: v["structure"] == "true" && fm == "sql"}
+		base := export.Options{Format: fm, CSV: cfg.CSV, Gzip: v["gzip"] == "true" && !export.Binary(fm), Dialect: w.caps.Lexer(), Invisible: v["invisible"] == "true", Structure: v["structure"] == "true" && fm == "sql"}
 		ext := export.Ext(base)
 		paths, taken := make([]string, len(refs)), map[string]bool{}
 		for i, r := range refs {

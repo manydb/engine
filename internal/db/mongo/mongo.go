@@ -1207,20 +1207,42 @@ func (s *session) insertDocs(ctx context.Context, stmts []db.Statement, from int
 		if we := bulk.WriteErrors[0].WriteError; we.Index >= 0 && we.Index < len(docs) {
 			at := we.Index
 			we.Index = 0 // of a statement of its own
-			return stoppedAt(stmts, from+at, fmt.Errorf("insertOne: %w", mdb.WriteException{WriteErrors: mdb.WriteErrors{we}}))
+			return stoppedAt(ctx, stmts, from+at, fmt.Errorf("insertOne: %w", mdb.WriteException{WriteErrors: mdb.WriteErrors{we}}))
 		}
 	}
-	to := from + len(docs)
-	var refused mdb.CommandError
-	interrupted := []int32{91, 189, 11600, 11601, 11602} // killed, or the server stopped or stepped down in the middle of it
-	if ctx.Err() == nil && errors.As(err, &refused) && !slices.Contains(interrupted, refused.Code) && !mdb.IsNetworkError(err) && !mdb.IsTimeout(err) {
-		return db.StoppedAt(from, fmt.Errorf("statements %d-%d of %d, sent as one insertMany into %s: %w (%d applied before them and stay applied)", from+1, to, len(stmts), coll, err, from))
-	}
-	return db.StoppedAt(from, db.Unconfirmed(fmt.Errorf("statements %d-%d of %d, sent as one insertMany into %s: %w (%d applied before them and stay applied)", from+1, to, len(stmts), coll, err, from)))
+	refused, _ := answer(ctx, err)
+	return db.FailedAt(from, fmt.Errorf("statements %d-%d of %d, sent as one insertMany into %s: %w (%d applied before them and stay applied)", from+1, from+len(docs), len(stmts), coll, err, from), refused)
 }
+
+// answer says what err leaves of a command that changes one document or one collection. refused: the server did nothing of it.
+// unknown: it may have done it, after a cancel, a lost connection or a write concern that was not met. Neither: err is not the server's.
+func answer(ctx context.Context, err error) (refused, unknown bool) {
+	if errors.Is(err, db.ErrRowGone) {
+		return true, false
+	}
+	if ctx.Err() != nil || mdb.IsNetworkError(err) || mdb.IsTimeout(err) {
+		return false, true
+	}
+	var write mdb.WriteException
+	if errors.As(err, &write) {
+		return len(write.WriteErrors) > 0, len(write.WriteErrors) == 0
+	}
+	var command mdb.CommandError
+	if errors.As(err, &command) {
+		unknown = slices.Contains([]int32{91, 189, 11600, 11601, 11602}, command.Code) // killed, or the server stopped or stepped down in the middle of it
+		return !unknown, unknown
+	}
+	return false, false
+}
+
+// oneStep finds the planned statements that are done whole or not at all.
+var oneStep = regexp.MustCompile(`^db\.(?:getCollection\("(?:[^"\\]|\\.)*"\)\.|[\w$]+\.)?(?:insertOne|updateOne|deleteOne|createIndex|dropIndex|drop|renameCollection|createCollection)\(`)
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	for i := 0; i < len(stmts); i++ {
+		if err := ctx.Err(); err != nil { // cancelled before this one was sent
+			return db.FailedAt(i, appliedBefore(stmts, i, err), true)
+		}
 		if coll, docs := sameInsert(stmts[i:]); len(docs) > 1 {
 			if err := s.insertDocs(ctx, stmts, i, coll, docs); err != nil {
 				return err
@@ -1230,17 +1252,31 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 		st := stmts[i]
 		if err := s.run(ctx, st); err != nil {
-			if len(stmts) == 1 {
-				return fmt.Errorf("%s: %w", st.Shown(), err)
-			}
-			return stoppedAt(stmts, i, err)
+			return stoppedAt(ctx, stmts, i, err)
 		}
 	}
 	return nil
 }
 
-func stoppedAt(stmts []db.Statement, i int, err error) error {
-	return db.StoppedAt(i, fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not saved: MongoDB commits are not atomic)", i+1, len(stmts), stmts[i].Shown(), err, i))
+func stoppedAt(ctx context.Context, stmts []db.Statement, i int, err error) error {
+	refused, unknown := answer(ctx, err)
+	refused = refused && oneStep.MatchString(stmts[i].Text) // a refused updateMany may have changed some of its documents
+	switch {
+	case len(stmts) == 1:
+		err = fmt.Errorf("%s: %w", stmts[i].Shown(), err)
+	case i == 0 && refused:
+		err = fmt.Errorf("statement 1 of %d (%s): %w (nothing was saved)", len(stmts), stmts[0].Shown(), err)
+	default:
+		err = appliedBefore(stmts, i, err)
+	}
+	if refused || unknown {
+		return db.FailedAt(i, err, refused)
+	}
+	return db.StoppedAt(i, err)
+}
+
+func appliedBefore(stmts []db.Statement, i int, err error) error {
+	return fmt.Errorf("statement %d of %d (%s): %w (%d applied before it and stay applied, the ones after it were not saved: MongoDB commits are not atomic)", i+1, len(stmts), stmts[i].Shown(), err, i)
 }
 
 // Processes implements db.ProcessLister via currentOp.
