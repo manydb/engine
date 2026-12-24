@@ -493,6 +493,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	m, cmd := a.update(msg)
+	if more := a.followHistory(); more != nil {
+		cmd = tea.Batch(cmd, more)
+	}
 	a.showHeld()
 	if !a.spinning && !a.d.NoTimers && a.anyBusy() {
 		a.spinning = true

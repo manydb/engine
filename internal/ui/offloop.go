@@ -204,17 +204,38 @@ func (a *App) saveQuery(folder, name string, kws []string, sql string, then func
 }
 
 // readHistory reads the history list of the sidebar again, and searches it again for the text of the filter.
+// Until the answer is there the list stays as it is.
 func (s *sidebar) readHistory() tea.Cmd {
+	s.histOld = s.histBusy // read again after the one that is on its way
+	if s.histBusy {
+		return nil
+	}
+	s.histBusy = true
 	var es []store.HistoryEntry
 	hist, conn := s.w.a.d.Hist, s.w.conn.Name
 	return s.w.a.offLoop("history", func() error { es, _ = hist.List(conn, "", histLimit+1); return nil }, func(error) tea.Cmd {
-		s.hist, s.histMore = es[:min(len(es), histLimit)], len(es) > histLimit
+		id, moved := s.selectedID(), s.sel > 0
+		s.hist, s.histMore, s.histBusy = es[:min(len(es), histLimit)], len(es) > histLimit, false
+		if s.tab == 2 && moved { // as readPast: the cursor stays on its entry, or on the newest one
+			s.selectID(id)
+		}
 		if s.tab != 2 || s.past == nil {
 			return nil
 		}
 		s.past.text = "" // its answer is out of date
 		return s.findInHistory()
 	})
+}
+
+// followHistory reads the list again where the History tab is open and something ran since, once for all that one message added.
+func (a *App) followHistory() tea.Cmd {
+	var cmds []tea.Cmd
+	for _, w := range a.wss {
+		if w.sb.tab == 2 && w.sb.histOld && !w.sb.histBusy {
+			cmds = append(cmds, w.sb.readHistory())
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 // ---- connections ------------------------------------------------------------------------
