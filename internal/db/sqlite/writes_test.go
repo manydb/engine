@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -245,6 +246,16 @@ func TestWithWritesCount(t *testing.T) {
 		r, err := s.Exec(ctx, c.stmt, 0)
 		if err != nil || r.Affected != c.affected || len(r.Rows) != c.rows || r.HasRows != (c.rows > 0) {
 			t.Errorf("%s: %+v %v", c.stmt, r, err)
+		}
+	}
+}
+
+// #932: SQLite reads a text up to a NUL byte, and its driver answers one without a statement with no result.
+func TestNulByteAloneIsNoCrash(t *testing.T) {
+	s, _ := open(t, nil)
+	for _, text := range []string{"\x00", "\x00select 1"} {
+		if res, err := s.Exec(context.Background(), text, 10); err != nil || res.Affected != 0 {
+			t.Errorf("%q: %+v, %v", text, res, err)
 		}
 	}
 }

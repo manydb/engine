@@ -28,6 +28,9 @@ func TestDataTools(t *testing.T) {
 	if len(e.fake.applied) != 0 || sd["gate"].(map[string]any)["confirm"] != true {
 		t.Fatalf("a diff only plans, and the plan is gated: %v", sd)
 	}
+	if sd["ask"] != "This drops 1 table. This cannot be undone." {
+		t.Errorf("schema diff asks %q", sd["ask"])
+	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/tools/schema-diff", map[string]any{}, "tok"); code != 400 {
 		t.Fatalf("same schema: %d", code)
 	}
@@ -35,6 +38,9 @@ func TestDataTools(t *testing.T) {
 	dd := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "t1"}, "to": map[string]string{"Name": "d2"}})
 	if dd["changes"] != float64(2) || len(stmts(dd)) != 2 {
 		t.Fatalf("data diff: %v", dd)
+	}
+	if dd["ask"] != "This deletes 1 row. This cannot be undone." { // whatever its statement looks like
+		t.Errorf("data diff asks %q for %v", dd["ask"], stmts(dd))
 	}
 	same := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "d2"}, "to": map[string]string{"Name": "d2"}})
 	if same["changes"] != float64(0) {
@@ -55,6 +61,10 @@ func TestDataTools(t *testing.T) {
 	fr := e.ok("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 3, "seed": 7})
 	if len(stmts(fr)) != 3 || fr["seed"] != float64(7) {
 		t.Fatalf("fake rows: %v", fr)
+	}
+	many := e.ok("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 101, "seed": 7})
+	if fr["ask"] != "" || many["ask"] != "A large batch: check the preview before applying." {
+		t.Errorf("fake rows ask %q, 101 of them %q", fr["ask"], many["ask"])
 	}
 	if code, _ := e.call("POST", "/api/sessions/"+id+"/tools/fake-rows", map[string]any{"ref": map[string]string{"Name": "t1"}, "n": 0}, "tok"); code != 400 {
 		t.Fatalf("n=0: %d", code)
@@ -137,7 +147,7 @@ func TestSchemaDiffWithConnection(t *testing.T) {
 	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2", "to": "other"}); len(p["statements"].([]any)) != 2 {
 		t.Errorf("diff %v", p)
 	}
-	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 { // the same schema name elsewhere is a fair comparison
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 || !strings.Contains(fmt.Sprint(p["same"]), "No differences: the two schemas have the same structure. Not compared: CHECK constraints, triggers") { // the same schema name elsewhere is a fair comparison
 		t.Errorf("same %v", p)
 	}
 	for _, with := range []string{"my", "asks", "nope"} {

@@ -57,26 +57,26 @@ func (s *Server) schemaDiffTargets(ss *session, r *http.Request) (any, error) {
 
 // diffSides reads the two schemas ({from, to, with}, default: the current schema for both), with TO rebased into FROM,
 // where the statements run.
-func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (from, to []db.TableDef, err error) {
+func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (from, to tools.Schema, err error) {
 	sess := ss.o.Sess
 	if err := ss.refuse("schema_diff"); err != nil {
-		return nil, nil, err
+		return from, to, err
 	}
 	other, here := sess, req.With == "" || req.With == ss.name()
 	if !here {
 		c, ok := s.findConn(req.With)
 		if !ok {
-			return nil, nil, bad("no connection named %q", req.With)
+			return from, to, bad("no connection named %q", req.With)
 		}
 		if tools.SQLFamily(c.Driver) != tools.SQLFamily(ss.conn.Driver) {
-			return nil, nil, bad("%s is not the same SQL dialect as %s", c.Name, ss.name())
+			return from, to, bad("%s is not the same SQL dialect as %s", c.Name, ss.name())
 		}
 		if err := askPassword(&c, ""); err != nil {
-			return nil, nil, err
+			return from, to, err
 		}
 		o, err := s.o.Connect(r.Context(), c)
 		if err != nil {
-			return nil, nil, bad("%s: %v", c.Name, err)
+			return from, to, bad("%s: %v", c.Name, err)
 		}
 		defer o.Close()
 		other = o.Sess
@@ -88,25 +88,21 @@ func (s *Server) diffSides(ss *session, r *http.Request, req schemaDiffReq) (fro
 		req.To = other.CurrentSchema()
 	}
 	if here && req.From == req.To {
-		return nil, nil, bad("pick two different schemas to compare")
+		return from, to, bad("pick two different schemas to compare")
 	}
-	read := func(se db.Session, schema string) ([]db.TableDef, error) {
+	read := func(se db.Session, schema string) (tools.Schema, error) {
 		ctx, cancel := ss.ctx(r)
 		defer cancel()
-		defs, err := tools.ReadTables(ctx, se, schema, nil)
+		defs, err := tools.ReadSchema(ctx, se, schema, nil)
 		if err != nil {
-			return nil, bad("%v", err)
+			return defs, bad("%v", err)
 		}
 		return defs, nil
 	}
-	if from, err = read(sess, req.From); err != nil {
-		return nil, nil, err
+	if from, err = read(sess, req.From); err == nil {
+		to, err = read(other, req.To)
 	}
-	if to, err = read(other, req.To); err != nil {
-		return nil, nil, err
-	}
-	tools.Rebase(to, req.From) // the statements run against `from`, so a table is the same table in both
-	return from, to, nil
+	return from, to, err
 }
 
 // schemaDiff plans the statements that turn schema `from` into schema `to`. The plan is stored: send its planId to
@@ -121,16 +117,24 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	sess := ss.o.Sess
-	stmts, err := tools.SchemaDiff(from, to, sess.PlanTable, sess.Caps().Dialect)
+	stmts, drops, err := tools.Compare(from, to, sess.PlanTable, sess.Caps().Dialect)
+	stmts = append(stmts, drops...)
 	var left tools.NotPlanned
 	if err != nil && (!errors.As(err, &left) || len(stmts) == 0) {
 		return nil, bad("%v", err)
 	}
 	plan, err := ss.storePlan(stmts, "", nil)
-	if err != nil || len(left) == 0 {
-		return plan, err
+	if err != nil {
+		return nil, err
 	}
 	out := plan.(map[string]any)
+	if len(stmts) == 0 {
+		out["same"] = tools.SameText(from, to)
+	}
+	out["ask"] = tools.ConfirmDrops(tools.TablesDropped(drops), len(stmts))
+	if len(left) == 0 {
+		return out, nil
+	}
 	warnings := make([]string, len(left))
 	for i, l := range left {
 		warnings[i] = "Not in this plan: " + l
@@ -155,13 +159,13 @@ func (s *Server) planMigration(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	sess := ss.o.Sess
-	m, err := tools.PlanMigration(from, to, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: req.Drops})
+	m, err := tools.Migrate(from, to, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: req.Drops})
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	kept := append([]string{}, m.Kept...)
 	if m.Empty() {
-		return map[string]any{"empty": true, "kept": kept}, nil
+		return map[string]any{"empty": true, "kept": kept, "same": tools.SameText(from, to)}, nil
 	}
 	id := randID(6)
 	ss.mu.Lock()
@@ -291,7 +295,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["changes"] = len(changes)
+	out["changes"], out["ask"] = len(changes), tools.Confirm(changes, len(stmts), false)
 	if len(notes) > 0 {
 		out["warnings"] = notes
 	}
@@ -366,6 +370,6 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["seed"] = req.Seed
+	out["seed"], out["ask"] = req.Seed, tools.Confirm(changes, len(stmts), false)
 	return out, nil
 }

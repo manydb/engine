@@ -32,6 +32,7 @@ import (
 	"manydb/internal/db"
 	"manydb/internal/db/postgres"
 	"manydb/internal/export"
+	"manydb/internal/proc"
 )
 
 type Options struct {
@@ -711,7 +712,7 @@ func mariaTool(t Tool) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.Path, "--version")
 	cmd.WaitDelay = time.Second
-	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+	if out, err := cmd.Output(); proc.Exited(err) == nil && strings.TrimSpace(string(out)) != "" {
 		return strings.Contains(string(out), "MariaDB")
 	}
 	return strings.HasPrefix(t.Name, "mariadb")
@@ -1283,6 +1284,8 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 
 // Run starts cmd and sends each line of its combined output to out; cancelling ctx kills it.
 // It finishes the file plumbing Plan attached (gzip, .part rename, temp files).
+// The exit code of the tool decides whether it worked, not how much it printed or how long that took to read. out is called
+// from one goroutine at a time and must not wait for a screen: give it Output.Add.
 func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	jobsMu.Lock()
 	j := jobs[cmd]
@@ -1304,20 +1307,33 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 		see, end := j.read()
 		line, ended = func(l string) { see(l); out(l) }, end
 	}
-	r, w := io.Pipe()
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = w, w
-	cmd.WaitDelay = time.Second // closes the pipe even if a grandchild keeps it open
 	inOwnGroup(cmd)
 	fin := func(err error) error { return err }
 	if j != nil && j.prep != nil {
-		var err error
 		if fin, err = j.prep(cmd); err != nil {
+			r.Close()
+			w.Close()
 			return err
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	// What os/exec still copies itself is the file to restore, or a dump on its way through gzip. A child of the tool may hold
+	// those pipes open after it has ended. The end of a dump gets time to reach a slow disk.
+	_, direct := cmd.Stdout.(*os.File)
+	if cmd.WaitDelay = time.Second; !direct {
+		cmd.WaitDelay = 30 * time.Second
+	}
+	err = cmd.Start()
+	w.Close() // the tool has its own
+	if err != nil {
+		r.Close()
 		return fin(err)
 	}
+	drained := drain(r, line)
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -1326,17 +1342,15 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 		case <-done:
 		}
 	}()
-	waitErr := make(chan error, 1)
-	go func() { err := cmd.Wait(); w.Close(); waitErr <- err }()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		line(sc.Text())
-	}
-	io.Copy(io.Discard, r) // an over-long line stops the scanner; keep draining so the child is not blocked
-	err := <-waitErr
+	err = cmd.Wait()
+	drained()
 	close(done)
-	if ctx.Err() != nil {
+	if direct {
+		err = proc.Exited(err)
+	} else if errors.Is(err, exec.ErrWaitDelay) {
+		err = errors.New("the tool has ended, but the end of its output did not come")
+	}
+	if err != nil && ctx.Err() != nil { // a tool that was done before the cancel reached it has done its work
 		fin(ctx.Err())
 		return ctx.Err()
 	}

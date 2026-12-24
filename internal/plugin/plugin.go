@@ -16,6 +16,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	"manydb/internal/keymap"
+	"manydb/internal/proc"
 )
 
 type Plugin struct {
@@ -114,7 +115,7 @@ func (p Plugin) runCommand(ctx context.Context, in Context) (string, error) {
 	cmd := exec.CommandContext(ctx, p.Command, p.Args...)
 	cmd.WaitDelay = time.Second // a child holding the pipes must not hang Run
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), out, errb
-	if err := cmd.Run(); err != nil {
+	if err := proc.Exited(cmd.Run()); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

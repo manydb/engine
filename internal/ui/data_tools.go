@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,6 +67,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		var nstmts, ndrops int
 		var mig *tools.Migration
 		var left tools.NotPlanned
+		var same string
 		return w.job("schema diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
@@ -98,20 +98,20 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				}
 				return err
 			}
-			a, err := tools.ReadTables(ctx, sess, from, prog("FROM"))
+			a, err := tools.ReadSchema(ctx, sess, from, prog("FROM"))
 			if err != nil {
 				return slow(err)
 			}
-			b, err := tools.ReadTables(ctx, other, to, prog("TO"))
+			b, err := tools.ReadSchema(ctx, other, to, prog("TO"))
 			if err != nil {
 				return slow(err)
 			}
-			tools.Rebase(b, from) // the statements run against FROM, so a table is the same table in both
+			same = tools.SameText(a, b)
 			if v["as"] == asMigration {
-				mig, err = tools.PlanMigration(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
+				mig, err = tools.Migrate(a, b, sess.PlanTable, tools.MigrationOptions{Dialect: sess.Caps().Dialect, Drops: withDrops})
 				return err
 			}
-			keep, drops, err := tools.SchemaDiffParts(a, b, sess.PlanTable, sess.Caps().Dialect)
+			keep, drops, err := tools.Compare(a, b, sess.PlanTable, sess.Caps().Dialect)
 			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
@@ -125,9 +125,10 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 				return "schema diff: check both scripts, then save them", w.previewMigration(mig)
 			}
 			if mig != nil && len(mig.Kept) > 0 {
-				return fmt.Sprintf("nothing to migrate: %s only in FROM stay", plural(len(mig.Kept), "table")), nil
+				return "nothing to migrate: only " + strings.Join(mig.Kept, ", ") + " would go, and dropping tables is off", nil
 			}
 			if nstmts == 0 && ndrops == 0 {
+				w.a.push(&textViewDlg{title: "Schema diff", lines: []string{same}})
 				return "the schemas are the same", nil
 			}
 			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement"))
@@ -212,11 +213,15 @@ func schemaDiffText(keep, drops []db.Statement, withDrops bool, left []string) s
 		}
 	}
 	fmt.Fprintf(&sb, "-- schema diff: %s", plural(len(keep), "statement"))
+	noun := "DROP TABLE"
+	if slices.ContainsFunc(drops, func(s db.Statement) bool { return !strings.HasPrefix(s.Text, "DROP TABLE") }) {
+		noun = "DROP TABLE or DROP TYPE statement"
+	}
 	if len(drops) > 0 {
 		if withDrops {
-			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), "DROP TABLE"))
+			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", plural(len(drops), noun))
 		} else {
-			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), "DROP TABLE"))
+			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", plural(len(drops), noun))
 		}
 	}
 	sb.WriteString("\n")
@@ -276,6 +281,7 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			}
 		}
 		var stmts []db.Statement
+		var changes []db.Change
 		var notes []string // what masks kept from being compared or copied
 		return w.job("data diff", func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -314,8 +320,8 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if err != nil {
 				return err
 			}
-			changes, left, err := tools.DataDiffChecked(a, b, pk, sess.Caps().Dialect, fc)
-			if err != nil {
+			var left tools.Unseen
+			if changes, left, err = tools.DataDiffChecked(a, b, pk, sess.Caps().Dialect, fc); err != nil {
 				return err
 			}
 			notes = left.Notes(from.Name, to.Name)
@@ -335,19 +341,20 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if len(stmts) == 0 {
 				return "nothing to change: the two sides are the same", nil
 			}
-			return "data diff: " + plural(len(stmts), "statement"), w.previewStatements(title, stmts, nil, notes...)
+			return "data diff: " + plural(len(stmts), "statement"), w.previewStatements(title, changes, stmts, nil, notes...)
 		})
 	}))
 	return nil
 }
 
-// previewStatements lists stmts in a text view, below the notes, with Enter (or `a`) to send them through the safe-mode gate.
-func (w *Workspace) previewStatements(title string, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
-	return w.previewGuarded(title, stmts, func(send func() tea.Cmd) tea.Cmd { return send() }, then, notes...)
+// previewStatements lists stmts, planned from changes, in a text view, below the notes, with Enter (or `a`) to send them
+// through the safe-mode gate.
+func (w *Workspace) previewStatements(title string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
+	return w.previewLosing(nil, title, changes, stmts, then, notes...)
 }
 
-// previewGuarded is previewStatements with a last question before they are sent (see tableTab.guard).
-func (w *Workspace) previewGuarded(title string, stmts []db.Statement, guard func(func() tea.Cmd) tea.Cmd, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
+// previewLosing is previewStatements for statements after which then loads the rows of tabs again (see executeLosing).
+func (w *Workspace) previewLosing(tabs []*tableTab, title string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd, notes ...string) tea.Cmd {
 	if len(stmts) == 0 {
 		return w.a.say("nothing to change: the two sides are the same")
 	}
@@ -358,9 +365,9 @@ func (w *Workspace) previewGuarded(title string, stmts []db.Statement, guard fun
 	for _, s := range stmts {
 		lines = append(lines, sqlLines(s.Shown())...)
 	}
-	send := w.sender()
+	at := w.origin(w.sess)
 	apply := func() tea.Cmd {
-		return w.confirmBulk(title, stmts, func() tea.Cmd { return guard(func() tea.Cmd { return send(nil, stmts, then) }) })
+		return w.confirmBulk(title, len(stmts), tools.Confirm(changes, len(stmts), false), func() tea.Cmd { return w.executeLosing(tabs, nil, at.sess, at.moved, nil, stmts, then) })
 	}
 	w.a.push(&textViewDlg{title: fmt.Sprintf("%s (%s)", title, plural(len(stmts), "statement")), lines: lines, actions: []viewAction{
 		{Key: "enter", Label: "Enter: apply", Do: apply}, {Key: "a", Do: apply}, // Enter like every other preview; a kept for old habits
@@ -368,29 +375,14 @@ func (w *Workspace) previewGuarded(title string, stmts []db.Statement, guard fun
 	return nil
 }
 
-var destructiveRe = regexp.MustCompile(`(?i)\b(?:DELETE|DROP|TRUNCATE|MERGE|REPLACE\s+INTO)\b`)
-
-// bulkThreshold is the statement count from which applying a batch asks for a typed confirmation.
-const bulkThreshold = 100
-
-// confirmBulk runs apply at once for a small, non-destructive batch; a batch with DELETE, DROP or
-// TRUNCATE, or more than bulkThreshold statements, first asks the user to type the statement count.
-func (w *Workspace) confirmBulk(title string, stmts []db.Statement, apply func() tea.Cmd) tea.Cmd {
-	destructive := 0
-	for _, s := range stmts {
-		if destructiveRe.MatchString(s.Text) { // anywhere, not only the first word: WITH … DELETE, MERGE, REPLACE INTO
-			destructive++
-		}
-	}
-	if destructive == 0 && len(stmts) <= bulkThreshold {
+// confirmBulk runs apply at once without a warning (tools.Confirm); with one it first asks the user to type n, the number of
+// statements.
+func (w *Workspace) confirmBulk(title string, n int, warn string, apply func() tea.Cmd) tea.Cmd {
+	if warn == "" {
 		return apply()
 	}
-	want := fmt.Sprint(len(stmts))
-	warn := "A large batch: check the preview before applying."
-	if destructive > 0 {
-		warn = fmt.Sprintf("%s delete rows or tables. This cannot be undone.", plural(destructive, "statement"))
-	}
-	f := newForm("Apply "+plural(len(stmts), "statement")+"?", []formField{
+	want := fmt.Sprint(n)
+	f := newForm("Apply "+plural(n, "statement")+"?", []formField{
 		{Kind: fLabel, Value: title},
 		{Kind: fLabel, Value: w.onPlace(db.ObjRef{}) + warn},
 		{Key: "confirm", Label: "Type " + want + " to confirm", Kind: fText},
@@ -448,12 +440,7 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
-		return t.ws.previewGuarded("Bulk update "+t.ref.Name+": "+match, []db.Statement{st}, func(send func() tea.Cmd) tea.Cmd {
-			if t.ws.applying { // it is refused: no reason to ask about edits
-				return send()
-			}
-			return t.guard(send)
-		}, func(err error) tea.Cmd {
+		return t.ws.previewLosing([]*tableTab{t}, "Bulk update "+t.ref.Name+": "+match, nil, []db.Statement{st}, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}
@@ -526,8 +513,8 @@ func (w *Workspace) fakeRows() tea.Cmd {
 			defer cancel()
 			cols, err := sess.Columns(ctx, ref)
 			var stmts []db.Statement
+			var changes []db.Change
 			if err == nil {
-				var changes []db.Change
 				if changes, err = tools.FakeFor(ref, sess.Caps().Dialect, cols, n, seed); err == nil {
 					stmts, err = sess.Plan(changes)
 				}
@@ -536,7 +523,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
-				return w.previewStatements("Fake data for "+ref.Name, stmts, func(err error) tea.Cmd {
+				return w.previewStatements("Fake data for "+ref.Name, changes, stmts, func(err error) tea.Cmd {
 					if err != nil {
 						return nil
 					}

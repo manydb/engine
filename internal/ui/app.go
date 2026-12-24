@@ -18,6 +18,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/guard"
 	"manydb/internal/keymap"
 	"manydb/internal/mcp"
 	"manydb/internal/schedule"
@@ -30,6 +31,7 @@ type Deps struct {
 	Keys     *keymap.Map
 	Conns    []config.Connection
 	ConnPath string
+	Typed    string // the name of the connection that was given as a URL: ConnPath does not have it until the list is saved
 	CfgPath  string // the config.toml in use (the -config flag); "" = the default location. The settings action opens it.
 	Hist     *store.History
 	Queries  *store.Queries
@@ -64,10 +66,11 @@ type App struct {
 	writes      writes                   // what is being saved off the loop (offWrite)
 	queries     []store.Query            // the saved queries as last read (readQueries)
 	queriesAt   time.Time
-	queriesBusy int  // reads of them on their way
-	connsBusy   bool // storeConns is saving
-	spin        int  // current spinner frame
-	spinning    bool // a spinner tick is in flight
+	queriesBusy int    // reads of them on their way
+	connsBusy   bool   // storeConns is saving
+	connStamp   string // of the files that d.Conns was read from (lookAgain)
+	spin        int    // current spinner frame
+	spinning    bool   // a spinner tick is in flight
 	nextID      int
 	quit        bool
 	deferred    []wsMsg // async results held back while a dialog is open
@@ -138,7 +141,10 @@ func (a *App) mcpServed(err error) {
 }
 
 // StartWith makes the program connect to c as soon as it starts.
-func (a *App) StartWith(c config.Connection) { a.startConn = &c }
+func (a *App) StartWith(c config.Connection) {
+	a.startConn = &c
+	a.welcome.selectConn(c.Name) // where the list is left when it fails: Enter tries this one again, and e edits it
+}
 
 // keepAliveEvery: idle connections are pinged so servers, firewalls and SSH tunnels do not drop them.
 const keepAliveEvery = 30 * time.Second
@@ -256,6 +262,9 @@ func (a *App) init() tea.Cmd {
 func (a *App) saveSession() {
 	var last []store.Workspace
 	for _, w := range a.wss {
+		if w.nameNow(); w.saved == nil { // the next start would not find its connection, or another one
+			continue
+		}
 		last = append(last, store.Workspace{Connection: w.conn.Name, Database: w.home()})
 	}
 	a.d.State.SetLastSession(last)
@@ -272,6 +281,7 @@ type wsMsg struct { // async result for workspace ws (and optionally one of its 
 
 type connectedMsg struct {
 	name string
+	seen int64 // the renames that name goes by
 	o    *Opened
 	err  error
 }
@@ -351,7 +361,7 @@ func (a *App) saveConns() error {
 	if err == nil {
 		was := a.d.Conns
 		a.d.Conns = cs
-		a.followConns(was)
+		a.followConns(was, false)
 	}
 	return err
 }
@@ -410,9 +420,10 @@ func (a *App) openConnection(c config.Connection) tea.Cmd {
 		a.pending, a.asked = map[string]context.CancelFunc{}, map[string]int{}
 	}
 	a.pending[c.Name], a.asked[c.Name] = cancel, a.touched
+	_, seen := a.d.State.NameNow("", 0)
 	return tea.Batch(a.say("connecting to %s…", c.Name), func() tea.Msg {
 		o, err := connect(ctx, c)
-		return connectedMsg{name: c.Name, o: o, err: err}
+		return connectedMsg{name: c.Name, seen: seen, o: o, err: err}
 	})
 }
 
@@ -502,6 +513,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var look tea.Cmd
+	switch msg.(type) { // what can store something for a connection, or send something to it
+	case tea.KeyPressMsg, tea.PasteMsg, tea.MouseClickMsg, tea.FocusMsg, wsMsg, runActionMsg:
+		look = a.lookAgain()
+	}
+	m, cmd := a.handle(msg)
+	if look == nil {
+		return m, cmd
+	}
+	return m, tea.Batch(look, cmd)
+}
+
+func (a *App) handle(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg.(type) {
 	case tea.KeyMsg, tea.MouseMsg, tea.PasteMsg, tea.FocusMsg: // all that says somebody is there; MouseMsg is the wheel too
 		was := a.locked()
@@ -586,6 +610,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		c, ok := a.connByName(m.name)
+		if now, _ := a.d.State.NameNow(m.name, m.seen); now != m.name { // renamed by another program while it was being opened
+			c, ok = a.connByName(now)
+		}
 		if !ok {
 			a.shut(m.o)
 			return a, nil
@@ -635,6 +662,11 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		old, unsent := w.o, w.dropPlan(nil)
 		w.closeSide()
+		if m.conn.ReadOnly != w.conn.ReadOnly || len(m.conn.Mask) != len(w.conn.Mask) { // tightened meanwhile
+			if sess, err := guard.Again(m.o.Sess, w.conn); err == nil {
+				m.o.Sess = sess
+			}
+		}
 		w.o, w.sess, w.caps = m.o, m.o.Sess, m.o.Sess.Caps()
 		w.lost = false
 		trip := w.away != nil
@@ -849,6 +881,7 @@ func (a *App) settle(d time.Duration) {
 // quitNow saves the session, closes every workspace and ends the program (no questions asked).
 func (a *App) quitNow() tea.Cmd {
 	a.quit = true
+	a.lookAgain() // what is stored now goes by the names that the connections have now
 	a.saveSession()
 	for _, w := range a.wss {
 		w.close()

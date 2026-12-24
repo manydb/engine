@@ -12,6 +12,7 @@ import (
 
 	"manydb/internal/config"
 	"manydb/internal/db"
+	"manydb/internal/tools"
 )
 
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
@@ -33,11 +34,11 @@ func TestConfirmBulkAsksForDeletes(t *testing.T) {
 	w := h.a.ws()
 	ran := 0
 	apply := func() tea.Cmd { ran++; return nil }
-	w.confirmBulk("t", []db.Statement{{Text: "INSERT INTO t VALUES (1)"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Insert}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a small insert batch must run at once")
 	}
-	w.confirmBulk("t", []db.Statement{{Text: "DELETE FROM t WHERE id = 1"}}, apply)
+	w.confirmBulk("t", 1, tools.Confirm([]db.Change{{Kind: db.Delete}}, 1, false), apply)
 	if ran != 1 {
 		t.Fatal("a delete batch must wait for the typed confirmation")
 	}
@@ -122,7 +123,7 @@ func TestCheckExpr(t *testing.T) {
 func TestFlowBulkUpdatePreviewEnterAndCount(t *testing.T) {
 	h := newHarness(t, func(c *config.Connection, _ *config.Config) { c.SafeMode = "alert2" })
 	h.connect()
-	h.pump(h.a.ws().previewStatements("Fix", []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
+	h.pump(h.a.ws().previewStatements("Fix", nil, []db.Statement{{Text: "UPDATE t SET a = 'multi\nline\tnote'"}}, nil))
 	h.want("line→note")
 	h.press("esc")
 	h.openCustomers()
@@ -271,4 +272,23 @@ func TestSQLiteDiffRunsAgain(t *testing.T) {
 	if one(copies) != "[[1]]" {
 		t.Fatal("a table that the run did not make was dropped")
 	}
+}
+
+// A diff that finds nothing says what it did not compare, and an object that has no statements is not "the same".
+func TestSchemaDiffSaysWhatItLeftOut(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{"public": {}, "app": {}}
+	diff := func() {
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		h.press("enter")
+	}
+	diff()
+	h.want("No differences: the two schemas have the same structure.")
+	h.want("owners and grants")
+	h.press("esc")
+	h.fake.tables["app"] = []db.Object{{ObjRef: db.ObjRef{Schema: "app", Name: "v", Kind: db.KindView}}}
+	diff()
+	h.want("views: only in the other schema: v")
 }
