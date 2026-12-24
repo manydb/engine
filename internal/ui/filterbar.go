@@ -24,6 +24,26 @@ type filterBar struct {
 	sel   int // filter row
 	field int
 	edit  lineEdit // value editor of the selected row
+	hits  []bHit   // the fields as drawn: row is the filter, cell the field
+}
+
+// clickFilter puts the bar's cursor on the field at (x, y); a double click is Enter.
+func (t *tableTab) clickFilter(x, y int, double bool) tea.Cmd {
+	for _, h := range t.fb.hits {
+		if h.y != y || x < h.x0 || x >= h.x1 {
+			continue
+		}
+		t.grid.FinishEdit(true)
+		if !t.fb.focus || t.fb.sel != h.row || t.fb.field != h.cell {
+			t.fb.focus, t.fb.sel, t.fb.field = true, h.row, h.cell
+			t.syncEdit()
+		}
+		if double {
+			return t.ws.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+		}
+		return nil
+	}
+	return nil
 }
 
 func (t *tableTab) defaultFilter() db.Filter {
@@ -262,6 +282,7 @@ func (t *tableTab) showFilterSQL() tea.Cmd {
 }
 
 func (t *tableTab) filterView(th Theme, W int) []string {
+	t.fb.hits = t.fb.hits[:0]
 	if !t.showFilters {
 		return nil
 	}
@@ -319,6 +340,17 @@ func (t *tableTab) filterView(th Theme, W int) []string {
 		if i == t.fb.sel && t.fb.focus {
 			mark = th.Accent.Render("▸") + " "
 		}
+		x := width(mark)
+		hit := func(field int, s string) {
+			t.fb.hits = append(t.fb.hits, bHit{y: len(lines), x0: x, x1: x + width(s), row: i, cell: field})
+			x += width(s)
+		}
+		hit(ffCheck, chk+" ")
+		hit(ffColumn, " "+col+" ▾ ")
+		if op != "" {
+			hit(ffOp, op)
+		}
+		hit(ffValue, " "+valStr)
 		line := mark + focus(ffCheck, chk) + " " + focus(ffColumn, " "+col+" ▾ ") + op + " " + valStr
 		lines = append(lines, fit(line, W))
 	}
