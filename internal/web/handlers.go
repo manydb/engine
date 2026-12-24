@@ -188,34 +188,34 @@ func (s *Server) listChanged(before, after []config.Connection) error {
 			r.Renamed(from, to)
 		}
 	}
-	s.followRename(before, after)
-	// what the session of a deleted connection still stores is not for the next connection of that name
-	named := func(l []config.Connection, name string) bool {
-		return slices.ContainsFunc(l, func(c config.Connection) bool { return c.Name == name })
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, ss := range s.sessions {
-		if n := ss.name(); named(before, n) && !named(after, n) {
-			aside := store.Aside(n)
-			ss.named.Store(&aside)
-		}
-	}
+	s.followConns(before, after)
 	return err
 }
 
-// followRename gives the open sessions of a renamed connection its new name.
-func (s *Server) followRename(before, after []config.Connection) {
+// followConns gives the open sessions of a renamed connection its new name. One whose connection was deleted, or leads elsewhere
+// now, goes on under a name no connection has (as a workspace of the terminal does): what it stores from here on is not for the
+// connection that has its name now, or gets it later.
+func (s *Server) followConns(before, after []config.Connection) {
 	from, to := store.Renamed(before, after)
-	if to == "" {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
-		if ss.name() == from {
+		if to != "" && ss.name() == from {
 			ss.named.Store(&to)
 		}
+		if ss.left.Load() != nil {
+			continue
+		}
+		how, name := "deleted", ss.name()
+		if i := slices.IndexFunc(after, func(c config.Connection) bool { return c.Name == name }); i >= 0 {
+			if config.OpensLike(ss.connection(), after[i]) {
+				continue
+			}
+			how = "edited"
+		}
+		aside := store.Aside(name)
+		ss.left.Store(&how)
+		ss.named.Store(&aside)
 	}
 }
 
@@ -989,7 +989,7 @@ func (ss *session) recordRun(sess db.Session, sql string, dur time.Duration, sec
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.name(), e)
+		h.Append(ss.storesAs(), e)
 	}
 }
 
