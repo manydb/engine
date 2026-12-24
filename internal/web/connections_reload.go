@@ -52,7 +52,7 @@ func (s *Server) reloadConns() error {
 	if err != nil {
 		return err
 	}
-	s.followRename(s.o.Conns, cs) // in the terminal, or by hand
+	s.followConns(s.o.Conns, cs) // in the terminal, or by hand
 	s.stamp, s.o.Conns = st, cs
 	return nil
 }

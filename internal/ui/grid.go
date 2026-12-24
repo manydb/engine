@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"slices"
@@ -171,8 +172,42 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 // ToTop moves the cursor and scroll to the first row (a new query, not a reload).
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
+// headWidth is the room the header of c takes: its name, the ⚷ of a key and the sort mark, or the place for one.
+func headWidth(c gridCol, mark string) int {
+	w := width(oneLine(c.Name)) + max(2, 1+width(mark))
+	if c.PK {
+		w++
+	}
+	return min(w, 40)
+}
+
+// sortMark is the arrow in the header of a sorted column, with its place when several are sorted: ▲1 ▼2.
+func (g *Grid) sortMark(name string) string {
+	arrow := map[bool]string{false: "▲", true: "▼"}
+	if len(g.Sorts) > 1 {
+		for k, s := range g.Sorts {
+			if s.Column == name {
+				return arrow[s.Desc] + strconv.Itoa(k+1)
+			}
+		}
+	}
+	if g.SortCol == name {
+		return arrow[g.SortDesc]
+	}
+	return ""
+}
+
+// fitHeaders widens the columns whose header needs more room since the rows were set: the key or the sort was not known then.
+func (g *Grid) fitHeaders() {
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, headWidth(*c, g.sortMark(c.Name)))
+		}
+	}
+}
+
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(width(oneLine(c.Name))+2, 40)
+	w := headWidth(c, "")
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
 			w = max(w, min(width(cellText(rows[r][i])), 40))
@@ -548,6 +583,54 @@ func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
+}
+
+// toCopy finds the rows again that a copy was asked for, after a read of what the grid does not show of them: their places, and
+// of the loaded ones among them the places and the values they were loaded with, in the order of the columns shown.
+func (g *Grid) toCopy(rows []*gridRow) (shown []string, loaded []int, orig [][]any, idx []int, err error) {
+	for _, c := range g.Cols {
+		shown = append(shown, c.Name)
+	}
+	for _, r := range rows {
+		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
+		if i < 0 {
+			return nil, nil, nil, nil, errors.New("not duplicated: the rows were changed in the meantime")
+		}
+		if idx = append(idx, i); r.Orig != nil {
+			loaded, orig = append(loaded, i), append(orig, r.Orig)
+		}
+	}
+	return shown, loaded, orig, idx, nil
+}
+
+// duplicateFrom copies the rows idx; full.Rows[at[k]] is the whole of the row loaded[k]. names are the columns the copies got
+// that the grid does not show.
+func (g *Grid) duplicateFrom(idx, loaded []int, full *db.Result, at []int, filled map[string]bool) (names []string, ok bool) {
+	shown, whole := map[string]bool{}, map[int]wholeRow{}
+	for _, c := range g.Cols {
+		shown[c.Name] = true
+	}
+	for k, at := range at {
+		var w wholeRow
+		var has map[string]json.RawMessage
+		if at < len(full.Docs) {
+			w.doc = full.Docs[at]
+			if json.Unmarshal([]byte(w.doc), &has) != nil {
+				has = nil
+			}
+		}
+		for c, col := range full.Columns {
+			if _, held := has[col.Name]; shown[col.Name] || filled[col.Name] || has != nil && !held {
+				continue // in the grid already, the server's own, or a field the document does not have
+			}
+			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: full.Rows[at][c]})
+			if !slices.Contains(names, col.Name) {
+				names = append(names, col.Name)
+			}
+		}
+		whole[loaded[k]] = w
+	}
+	return names, g.duplicate(idx, whole)
 }
 
 func (g *Grid) DeleteRows() bool {
@@ -927,12 +1010,13 @@ func clipCell(v any) string {
 	return export.Neutralize(s)
 }
 
-// clipWord is clipCell for tab separated text, where a bare NULL is read as a real one (parseTabs, and the web): the text "NULL"
-// goes in quotes. One value alone is copied as it is.
+// clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and parseTabs reads it. A bare
+// NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
+// starts with a quote go in quotes. One value alone is copied as it is.
 func clipWord(v any, alone bool) string {
 	s := clipCell(v)
-	if s == "NULL" && !db.IsNull(v) && !alone {
-		return `"NULL"`
+	if !alone && (s == "NULL" && !db.IsNull(v) || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n")) {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	return s
 }
@@ -1141,29 +1225,25 @@ func (g *Grid) View(th Theme, focused bool) string {
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
 	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
-	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
 		c, w := g.Cols[i], g.shownWidth(i, used)
 		used += c.Width + 1
 		name, st := oneLine(c.Name), th.HeaderCell
-		mark := ""
-		if g.SortCol == c.Name {
-			mark = arrow[g.SortDesc]
+		room := w
+		if c.PK {
+			room--
 		}
-		if len(g.Sorts) > 1 { // several sort keys: every one is marked with its order
-			for k, s := range g.Sorts {
-				if s.Column == c.Name {
-					mark = arrow[s.Desc] + strconv.Itoa(k+1)
-				}
+		if mark := g.sortMark(c.Name); mark != "" { // the sorted column is the one the eye looks for
+			st = keyed
+			if left := room - 1 - width(mark); left < 1 {
+				name = mark
+			} else { // a name that does not fit is cut, never the arrow
+				name = strings.TrimRight(fit(name, min(left, max(1, width(name)))), " ") + " " + mark
 			}
 		}
-		if mark != "" { // the sorted column is the one the eye looks for
-			st = keyed
-			name += " " + mark
-		}
-		cell := st.Render(fit(name, w))
+		cell := st.Render(fit(name, room))
 		if c.PK && w > 0 {
-			cell = keyed.Render("⚷") + st.Render(fit(name, w-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + cell // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
