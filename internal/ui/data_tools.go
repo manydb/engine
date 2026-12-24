@@ -314,7 +314,7 @@ func (w *Workspace) dataDiff() tea.Cmd {
 func (w *Workspace) wrote(changes []db.Change, stmts []db.Statement, said string) func(err error) tea.Cmd {
 	sess := w.sess
 	return func(err error) tea.Cmd {
-		if err != nil && db.SavedChanges(stmts, err) == nil && !db.MayBePartial(sess, stmts, err) && !db.OutcomeUnknown(err) {
+		if !mayBeSaved(sess, stmts, err) {
 			return nil
 		}
 		tables := tools.Tables(changes)
@@ -322,7 +322,7 @@ func (w *Workspace) wrote(changes []db.Change, stmts []db.Statement, said string
 			w.forget(&tables[i]) // a document can bring new fields
 		}
 		cmd := w.rowsChanged(nil, func(ref db.ObjRef) bool {
-			return slices.ContainsFunc(tables, func(t db.ObjRef) bool { return t.Schema == ref.Schema && t.Name == ref.Name })
+			return slices.ContainsFunc(tables, func(t db.ObjRef) bool { return oneTable(t)(ref) })
 		})
 		if err != nil {
 			return tea.Batch(cmd, w.sb.load())
@@ -425,10 +425,14 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 			return t.ws.a.fail(err)
 		}
 		return t.ws.previewLosing([]*tableTab{t}, "Bulk update "+t.ref.Name+": "+match, nil, []db.Statement{st}, func(err error) tea.Cmd {
-			if err != nil || t.closed {
+			if err != nil {
 				return nil
 			}
-			return t.load()
+			others := t.ws.rowsChanged(t, oneTable(t.ref))
+			if t.closed {
+				return others
+			}
+			return tea.Batch(t.load(), others)
 		})
 	})
 	f.validate = func(v map[string]string) error { _, err := parseAssignments(v["set"]); return err }

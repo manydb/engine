@@ -291,14 +291,20 @@ func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		if saved := db.SavedChanges(stmts, err); saved != nil && !t.closed { // a second commit must send only the others
 			rv.grid.Saved(saved)
 		}
+		var others tea.Cmd
+		if t.inTx { // the others see it when the transaction ends
+			t.writes = append(t.writes, rv.ref.Name)
+		} else if mayBeSaved(p.sess, stmts, err) {
+			others = t.ws.rowsChanged(nil, oneTable(*rv.ref))
+		}
 		if err != nil || t.closed {
-			return nil
+			return others
 		}
 		// refresh only this result in place so other results (and their edits) stay
 		rv.grid.DiscardPending()
 		stmt, err := t.again(rv)
 		if err != nil {
-			return t.ws.a.fail(fmt.Errorf("committed; %w", err))
+			return tea.Batch(others, t.ws.a.fail(fmt.Errorf("committed; %w", err)))
 		}
 		t.replace, t.running, t.queue, t.batch = idx, true, []db.Stmt{{Text: stmt}}, t.batch+1
 		if t.limit > 0 && rv.rows > t.limit { // grown by load more: refresh all of it
@@ -306,7 +312,7 @@ func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 		}
 		t.started = time.Now()
 		t.focusResults = true
-		return tea.Batch(t.next(), t.ws.a.did("committed %d statement(s)", len(stmts)))
+		return tea.Batch(t.next(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 	})
 }
 
