@@ -70,3 +70,21 @@ func TestLevelsAndLabels(t *testing.T) {
 		t.Error("strictness order for a write")
 	}
 }
+
+func TestStricterAsksForAllThatEitherAsksFor(t *testing.T) {
+	for _, a := range All {
+		for _, b := range All {
+			s := Stricter(a, b)
+			for _, ro := range []bool{true, false} {
+				ac, ap := a.Gate(ro)
+				bc, bp := b.Gate(ro)
+				if c, p := s.Gate(ro); (ac || bc) && !c || (ap || bp) && !p {
+					t.Errorf("Stricter(%s, %s) = %s asks for less (read-only %v)", a, b, s, ro)
+				}
+			}
+			if a == b && s != a {
+				t.Errorf("Stricter(%s, %s) = %s", a, b, s)
+			}
+		}
+	}
+}
