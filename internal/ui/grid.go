@@ -29,14 +29,15 @@ const (
 )
 
 type gridCol struct {
-	Name   string
-	Type   string
-	PK     bool
-	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
-	Place  bool // PK is the place of the row, see db.PlaceKey
-	Filled bool // the server gives a new row its value (db.ServerFills)
-	Width  int
-	Sized  bool // the user chose Width, so new rows do not change it
+	Name     string
+	Type     string
+	PK       bool
+	Shared   bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Place    bool // PK is the place of the row, see db.PlaceKey
+	Filled   bool // the server gives a new row its value (db.ServerFills)
+	Computed bool // the server refuses a value for it (db.Column.Generated)
+	Width    int
+	Sized    bool // the user chose Width, so new rows do not change it
 }
 
 // A loaded row costs no copy until it is edited: Cur is the same slice as Orig and Dirty is nil until own gives the row its
@@ -1283,13 +1284,24 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		if !ok {
 			d = db.PG
 		}
-		qn := make([]string, len(names))
-		for i, n := range names {
-			qn[i] = d.Quote(n)
+		var list []int // without the columns that an INSERT cannot set, unless there are no others
+		for c := c0; c <= c1; c++ {
+			if !g.Cols[c].Computed {
+				list = append(list, c)
+			}
+		}
+		if len(list) == 0 {
+			for c := c0; c <= c1; c++ {
+				list = append(list, c)
+			}
+		}
+		qn := make([]string, len(list))
+		for i, c := range list {
+			qn[i] = d.Quote(g.Cols[c].Name)
 		}
 		for r := r0; r <= r1; r++ {
-			vals := make([]string, 0, len(names))
-			for c := c0; c <= c1; c++ {
+			vals := make([]string, 0, len(list))
+			for _, c := range list {
 				vals = append(vals, d.Literal(cell(r, c)))
 			}
 			fmt.Fprintf(&b, "INSERT INTO %s (%s) VALUES (%s);\n", d.Quote(table), strings.Join(qn, ", "), strings.Join(vals, ", "))

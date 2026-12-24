@@ -197,6 +197,14 @@ func TestGridCopyFormats(t *testing.T) {
 	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
 		t.Errorf("insert, SQL Server: %q", got)
 	}
+	u.Cols[0].Computed = true // an INSERT cannot set it
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([name]) VALUES (N'日本 €');` {
+		t.Errorf("insert without a computed column: %q", got)
+	}
+	u.Cols[1].Computed = true
+	if got := u.CopyRows(FmtInsert, "t"); got != `INSERT INTO [t] ([id], [name]) VALUES (1, N'日本 €');` {
+		t.Errorf("insert with nothing else: %q", got)
+	}
 	if got := g.CopyRows(FmtMarkdown, "t"); !strings.HasPrefix(got, "| id | name | note |\n| --- | --- | --- |\n| 1 | Ann | NULL |") {
 		t.Errorf("markdown: %q", got)
 	}

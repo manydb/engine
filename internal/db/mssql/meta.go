@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,7 +58,8 @@ var kinds = map[string]db.Kind{"U": db.KindTable, "V": db.KindView, "P": db.Kind
 
 func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Object, error) {
 	res, err := s.Q(ctx, `SELECT o.name, RTRIM(o.type),
-			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1))
+			(SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)),
+			(SELECT COUNT(*) FROM sys.tables m WHERE m.history_table_id = o.object_id)
 		FROM sys.objects o JOIN sys.schemas sc ON sc.schema_id = o.schema_id
 		WHERE sc.name = @p1 AND o.is_ms_shipped = 0 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'SO')
 		ORDER BY CASE RTRIM(o.type) WHEN 'U' THEN 0 WHEN 'V' THEN 1 ELSE 2 END, o.name`, schema)
@@ -69,6 +71,9 @@ func objects(ctx context.Context, s *sqlbase.Session, schema string) ([]db.Objec
 		o := db.Object{ObjRef: db.ObjRef{Schema: schema, Name: sqlbase.Str(r[0]), Kind: kinds[sqlbase.Str(r[1])]}}
 		if o.Kind == db.KindTable && r[2] != nil {
 			o.Detail = fmt.Sprintf("~%d rows", sqlbase.Int(r[2]))
+		}
+		if sqlbase.Int(r[3]) > 0 { // of a temporal table: the server refuses every change of it. First, as the browser cuts the rest
+			o.Detail = strings.TrimSuffix("history, "+o.Detail, ", ")
 		}
 		out = append(out, o)
 	}
@@ -145,7 +150,8 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
 			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint),
-			CASE WHEN c.collation_name <> CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) THEN c.collation_name END, c.is_sparse, mc.masking_function
+			CASE WHEN c.collation_name <> CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) THEN c.collation_name END, c.is_sparse, mc.masking_function,
+			c.is_hidden, c.generated_always_type_desc
 		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
@@ -173,6 +179,12 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		case sqlbase.Bool(r[8]):
 			c.Extra = "AS " + sqlbase.Str(r[9])
 		}
+		if g := sqlbase.Str(r[17]); g != "" && g != "NOT_APPLICABLE" { // AS_ROW_START, AS_TRANSACTION_ID_START
+			c.Extra = generatedAlways + strings.NewReplacer("AS_", "AS ", "_START", " START", "_END", " END").Replace(g)
+		}
+		if c.Invisible = sqlbase.Bool(r[16]); c.Invisible {
+			c.Extra += " HIDDEN"
+		}
 		if !sqlbase.Bool(r[8]) { // what ALTER COLUMN would drop without a word (columnProps)
 			if r[13] != nil {
 				c.Extra += " COLLATE " + sqlbase.Str(r[13])
@@ -193,6 +205,45 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		out[i] = c
 	}
 	return out, nil
+}
+
+// generatedAlways starts the Extra of a column that the server writes: the period of a temporal table, the columns of a ledger table.
+const generatedAlways = "GENERATED ALWAYS "
+
+// period names the two columns of PERIOD FOR SYSTEM_TIME, "" for one that is not there.
+func period(cols []db.Column) (from, to string) {
+	for _, c := range cols {
+		switch x := strings.ToUpper(c.Extra); {
+		case strings.HasPrefix(x, generatedAlways+"AS ROW START"):
+			from = c.Name
+		case strings.HasPrefix(x, generatedAlways+"AS ROW END"):
+			to = c.Name
+		}
+	}
+	return from, to
+}
+
+// versioning is what sys.tables says of a temporal table: the clause of its CREATE TABLE, or, for a history table, the name of
+// the table it belongs to.
+func versioning(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (clause, historyOf string, err error) {
+	res, err := s.Q(ctx, `SELECT SCHEMA_NAME(h.schema_id), h.name, t.history_retention_period, t.history_retention_period_unit_desc, SCHEMA_NAME(m.schema_id), m.name
+		FROM sys.tables t LEFT JOIN sys.tables h ON h.object_id = t.history_table_id LEFT JOIN sys.tables m ON m.history_table_id = t.object_id
+		WHERE t.object_id = OBJECT_ID(@p1)`, oid(ref))
+	if err != nil || len(res.Rows) == 0 {
+		return "", "", err
+	}
+	r := res.Rows[0]
+	if r[5] != nil {
+		historyOf = oid(db.ObjRef{Schema: sqlbase.Str(r[4]), Name: sqlbase.Str(r[5])})
+	}
+	if r[1] != nil {
+		clause = "SYSTEM_VERSIONING = ON (HISTORY_TABLE = " + oid(db.ObjRef{Schema: sqlbase.Str(r[0]), Name: sqlbase.Str(r[1])})
+		if n := sqlbase.Int(r[2]); r[2] != nil && n > 0 { // -1 is for ever
+			clause += fmt.Sprintf(", HISTORY_RETENTION_PERIOD = %d %s", n, sqlbase.Str(r[3]))
+		}
+		clause += ")"
+	}
+	return clause, historyOf, nil
 }
 
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
@@ -277,9 +328,31 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 		if err != nil {
 			return "", err
 		}
+		clause, historyOf, err := versioning(ctx, s, ref)
+		if err != nil {
+			return "", fmt.Errorf("definition of %s: %w", ref.Name, err)
+		}
+		var with []string
+		if clause != "" {
+			with = append(with, clause)
+		}
+		is := func(mark string) bool {
+			return slices.ContainsFunc(def.Columns, func(c db.Column) bool { return strings.HasPrefix(c.Extra, generatedAlways+mark) })
+		}
+		if is("AS TRANSACTION_ID END") {
+			with = append(with, "LEDGER = ON")
+		} else if is("AS TRANSACTION_ID START") {
+			with = append(with, "LEDGER = ON (APPEND_ONLY = ON)")
+		}
+		if len(with) > 0 {
+			st[0].Text += " WITH (" + strings.Join(with, ", ") + ")"
+		}
 		parts := make([]string, len(st))
 		for i, x := range st {
 			parts[i] = x.Text + ";"
+		}
+		if historyOf != "" {
+			parts[0] = "-- History table of " + strings.NewReplacer("\n", " ", "\r", " ").Replace(historyOf) + ": the server writes its rows, and nothing else can\n" + parts[0]
 		}
 		return strings.Join(parts, "\n"), nil
 	case db.KindSequence:
