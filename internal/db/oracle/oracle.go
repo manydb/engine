@@ -310,7 +310,7 @@ func sessionZone(s string) *time.Location {
 	return time.UTC
 }
 
-var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
+var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "OCIClobLocator": "CLOB", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
 	"TimeStampDTY": "TIMESTAMP", "TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE",
 	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE", "OCIFileLocator": "BFILE"}
 
