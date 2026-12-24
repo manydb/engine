@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 
@@ -28,33 +29,33 @@ func init() {
 var (
 	mongoReadCmd  = map[string]bool{"find": true, "aggregate": true, "count": true, "distinct": true, "listCollections": true, "listDatabases": true, "ping": true, "buildInfo": true, "serverStatus": true, "dbStats": true, "collStats": true, "listIndexes": true, "hello": true, "isMaster": true}
 	mongoWriteKey = map[string]bool{"$out": true, "$merge": true, "$function": true, "$accumulator": true, "$where": true} // writes, or JavaScript on the server
-	mongoWriteStr = regexp.MustCompile(`(?i)\$(out|merge|function|accumulator|where)\b|\\u|\\x|=>|\bfunction\b|\bwhile\b|\bfor\b|\beval\b`)
 	mongoShow     = regexp.MustCompile(`(?i)^\s*(show\s+(collections|dbs|databases|tables|users|roles)|use\s+\w+)\s*;?\s*$`)
 )
 
-// MongoPlainDocument reports whether text is a document literal with nothing executable in it:
-// no calls except BSON helpers like ObjectId(), no functions, no $where. The MongoDB driver uses
-// it before evaluating relaxed (shell-style) filter text.
-func MongoPlainDocument(text string) bool {
-	return !longChain(text) && !strings.ContainsAny(text, "`") && !mongoWriteStr.MatchString(text) && mongoCallsOnly(scan("mongo", text))
-}
+var ErrMongoNotPlain = errors.New("not a plain document: only values and BSON helpers like ObjectId() are allowed here")
 
-// mongoCallsOnly reports whether every call in ts is to a BSON helper, and there is no member
-// access by string (db.coll["deleteMany"](...)).
-func mongoCallsOnly(ts []tok) bool {
-	for i, t := range ts {
-		next := ""
-		if i+1 < len(ts) {
-			next = ts[i+1].s
-		}
-		switch {
-		case t.word && next == "(" && !mongoHelpers[t.s]:
-			return false
-		case t.s == "[" && i > 0 && (ts[i-1].word || ts[i-1].s == ")" || ts[i-1].s == "]" || ts[i-1].s == "\""):
-			return false
-		}
+// MongoPlainDocument parses a document in shell syntax that is only data: no calls except BSON helpers like ObjectId(), no
+// functions, no $where. Anything else is ErrMongoNotPlain. The MongoDB driver evaluates what it returns. It goes by the
+// parsed text alone: a word like "for" in a string is data.
+func MongoPlainDocument(text string) (*ast.Program, error) {
+	if longChain(text) {
+		return nil, ErrMongoNotPlain
 	}
-	return true
+	prg, err := goja.Parse("document", "("+text+"\n)")
+	if err != nil {
+		return nil, err
+	}
+	if len(prg.Body) != 1 {
+		return nil, ErrMongoNotPlain
+	}
+	st, ok := prg.Body[0].(*ast.ExpressionStatement)
+	if !ok || !MongoPlainValue(st.Expression) {
+		return nil, ErrMongoNotPlain
+	}
+	if _, ok := st.Expression.(*ast.ObjectLiteral); !ok {
+		return nil, errors.New("not a document")
+	}
+	return prg, nil
 }
 
 // mongoReadOnly parses the statement the way the driver runs it and accepts only what it knows to be a read: a chain
