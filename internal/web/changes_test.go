@@ -111,3 +111,34 @@ func TestACopiedRowKeepsTheStoredValues(t *testing.T) {
 		}
 	}
 }
+
+// engine#571: a new row can hold values of columns that are hidden in the page, and they keep what is stored too.
+func TestACopiedRowHasItsHiddenValues(t *testing.T) {
+	c := &cached{ref: db.ObjRef{Name: "t"}, res: &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "n"}}, Rows: [][]any{{int64(1), "a"}, {int64(2), "b"}}}}
+	whole := &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "hid"}, {Name: "n"}}, Rows: [][]any{{int64(2), int64(42), "b"}, {int64(1), []byte{1, 0xff}, "changed"}}}
+	text := func(s string) Val { return Val{V: s} }
+	req := editReq{From: []int{1, 0, -1}, Inserts: []map[string]Val{{"n": text("b"), "hid": text("42")}, {"n": text("a"), "hid": text("x")}, {"hid": text("7")}}}
+	if _, err := buildChanges(c, req); err == nil {
+		t.Error("a column that is not known was accepted")
+	}
+	req.whole = whole
+	ch, err := buildChanges(c, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range [][]db.KeyVal{{{Col: "n", Val: "b"}, {Col: "hid", Val: int64(42)}}, {{Col: "n", Val: "a"}, {Col: "hid", Val: "x"}}, {{Col: "hid", Val: "7"}}} {
+		if !reflect.DeepEqual(ch[i].Set, want) {
+			t.Errorf("new row %d: %#v", i, ch[i].Set)
+		}
+	}
+	zero := 0
+	req.Updates = append(req.Updates, struct {
+		Row *int              `json:"row"`
+		Key map[string]string `json:"key,omitempty"`
+		Set map[string]Val    `json:"set"`
+	}{Row: &zero, Set: map[string]Val{"hid": text("1")}})
+	c.cols = []db.Column{{Name: "id", PK: true}}
+	if _, err := buildChanges(c, req); err == nil {
+		t.Error("an update of a hidden column was accepted")
+	}
+}

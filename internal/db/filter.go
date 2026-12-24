@@ -256,11 +256,17 @@ var (
 )
 
 // numberCondition compares a numeric MySQL column of type typ: true and false are 1 and 0 where the type is used for them,
-// and other text that is no number is refused.
+// and other text that is no number is refused. A FLOAT holds the nearest 32-bit number and is compared as a 64-bit one: 1.1 as
+// 1.100000023841858, which is then the value to send.
 func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string) (string, error) {
 	var bad error
 	s, err := oneCondition(d, col, f, func(v any) string {
 		text, ok := v.(string)
+		if ok && strings.HasPrefix(typ, "float") {
+			if n, ok := single(text); ok {
+				return next(n)
+			}
+		}
 		if !ok || numberText.MatchString(text) {
 			return next(v)
 		}
@@ -278,6 +284,20 @@ func numberCondition(d Dialect, col, typ string, f Filter, next func(any) string
 		err = bad
 	}
 	return s, err
+}
+
+// single is the exact value of the 32-bit number that is shown as text. ok is false for text with more digits than such a
+// number has: no cell shows it, and the nearest number is not it.
+func single(text string) (string, bool) {
+	n, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil {
+		return "", false
+	}
+	f := float32(n)
+	if shown, _ := strconv.ParseFloat(strconv.FormatFloat(float64(f), 'g', -1, 32), 64); shown != n {
+		return "", false
+	}
+	return strconv.FormatFloat(float64(f), 'g', -1, 64), true
 }
 
 // jsonCondition compares the values of a JSON column of type typ as JSON. Text that is no JSON stands for the JSON string of

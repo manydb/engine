@@ -45,8 +45,9 @@ type gridRow struct {
 	Cur   []any // values with pending edits applied
 	Dirty map[int]bool
 	State rowState
-	Doc   string // the row's document (db.Result.Docs): a NULL cell whose field it does not hold is a missing field
-	Meta  any    // owner-specific data that travels with the row (structure grid keeps the original column name)
+	Rest  []db.KeyVal // a new row that is a copy: its values in the columns the grid does not show
+	Doc   string      // the row's document (db.Result.Docs): a NULL cell whose field it does not hold is a missing field
+	Meta  any         // owner-specific data that travels with the row (structure grid keeps the original column name)
 }
 
 type gridSnapshot struct {
@@ -503,16 +504,27 @@ func (g *Grid) selectedRowPtrs() []*gridRow {
 
 // DuplicateRows adds a copy of the selected rows. What the server fills by itself is left to it; any other key is copied,
 // so a commit fails until the user has changed it.
-func (g *Grid) DuplicateRows() bool {
-	if !g.Editable || len(g.Rows) == 0 {
+func (g *Grid) DuplicateRows() bool { return g.duplicate(g.selectedRows(), nil) }
+
+// wholeRow is what the grid does not show of a loaded row: its values in the hidden columns, and its document with all fields.
+type wholeRow struct {
+	rest []db.KeyVal
+	doc  string
+}
+
+// duplicate adds a copy of the rows idx behind the last one; whole has the hidden part of the loaded ones among them.
+func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
+	if !g.Editable || len(g.Rows) == 0 || len(idx) == 0 {
 		return false
 	}
-	idx := g.selectedRows()
 	g.snapshot()
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig, Rest: src.Rest}
+		if w, ok := whole[i]; ok {
+			d.Rest, d.Doc = w.rest, w.doc
+		}
 		if src.State == rowNew {
 			d.Src = src.Src
 		}
@@ -633,7 +645,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 				}
 			}
-			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: set, Like: r.Doc})
+			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: append(set, r.Rest...), Like: r.Doc})
 		case r.State == rowDeleted:
 			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
 		case len(r.Dirty) > 0:
@@ -694,6 +706,7 @@ type pendingRow struct {
 	key   string
 	set   map[string]any // by column name: a reload can bring other columns
 	src   map[string]any // the same of gridRow.Src
+	rest  []db.KeyVal    // gridRow.Rest
 	doc   string
 }
 
@@ -712,7 +725,7 @@ func (g *Grid) rowKey(r *gridRow) string {
 func (g *Grid) pendingRows() []pendingRow {
 	var out []pendingRow
 	for _, r := range g.changed() {
-		p := pendingRow{state: r.State, set: map[string]any{}, doc: r.Doc}
+		p := pendingRow{state: r.State, set: map[string]any{}, rest: r.Rest, doc: r.Doc}
 		if r.State != rowNew {
 			p.key = g.rowKey(r)
 		}
@@ -769,6 +782,13 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 		}
 		r := g.own(i)
 		r.State = p.state
+		for _, kv := range p.rest {
+			if c, ok := col[kv.Col]; ok { // the column is shown now
+				r.Cur[c], r.Dirty[c] = kv.Val, true
+			} else {
+				r.Rest = append(r.Rest, kv)
+			}
+		}
 		for n, v := range p.set {
 			if c, ok := col[n]; ok {
 				r.Cur[c], r.Dirty[c] = v, true

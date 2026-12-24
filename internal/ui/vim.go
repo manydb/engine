@@ -682,7 +682,7 @@ func (e *Editor) SelectAll() {
 // ClickAt puts the cursor under the screen cell (x, y) relative to the editor's top-left corner.
 func (e *Editor) ClickAt(x, y int) {
 	e.anchor, e.blk = nil, nil
-	hid, _ := e.foldInfo()
+	hid, folded := e.foldInfo()
 	row, seen := e.top, 0
 	for ; row < len(e.lines); row++ {
 		if hid[row] {
@@ -690,7 +690,7 @@ func (e *Editor) ClickAt(x, y int) {
 		}
 		h := 1
 		if e.Opts.Wrap {
-			h = e.chunks(row)
+			h = len(e.wrapped(row, folded))
 		}
 		if y < seen+h {
 			break
@@ -701,9 +701,9 @@ func (e *Editor) ClickAt(x, y int) {
 	r := e.text(row)
 	from, end := snap(r, e.left), len(r)
 	if e.Opts.Wrap {
-		rs := rows(r, e.textW())
+		rs := e.wrapped(row, folded)
 		s := rs[clamp(y-seen, 0, len(rs)-1)]
-		from, end = s[0], s[1]
+		from, end = min(s[0], len(r)), min(s[1], len(r)) // without the note about folded lines
 	}
 	e.cur = pos{row, from + charAt(r[from:end], max(0, x-e.gutterW()))}
 	if e.vim.on && !e.vim.insert {
