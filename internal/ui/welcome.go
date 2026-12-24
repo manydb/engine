@@ -1116,10 +1116,14 @@ func ago(t time.Time) string {
 func (w *welcome) pickPasswordCmd(f *formDlg, name string) tea.Cmd {
 	name = orDefault(strings.TrimSpace(name), "connection")
 	var items []pickItem
-	for _, p := range config.PasswordCmdPresets() {
+	sel, was := 0, f.values()["password_cmd"]
+	for i, p := range config.PasswordCmdPresets() {
+		if strings.ReplaceAll(p.Command, "<name>", name) == was {
+			sel = i
+		}
 		items = append(items, pickItem{Label: p.Name, Detail: p.Note, Value: p})
 	}
-	w.a.push(&pickerDlg{title: "Password command", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Password command", items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 		p := it.Value.(config.Preset)
 		for _, fl := range f.fields {
 			if fl.Key == "password_cmd" {

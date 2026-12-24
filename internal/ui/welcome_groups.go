@@ -176,7 +176,7 @@ func (w *welcome) pickSort() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: mark + by, Value: by})
 	}
-	w.a.push(&pickerDlg{title: "Sort connections by", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Sort connections by", items: items, sel: itemAt(items, w.sortBy()), onPick: func(it pickItem, _ bool) tea.Cmd {
 		if err := w.a.d.State.SetConnectionSort(it.Value.(string)); err != nil {
 			return w.a.fail(err)
 		}

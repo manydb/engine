@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -109,12 +108,40 @@ func (t *tableTab) loadStructure() tea.Cmd {
 		wg.Wait()
 		return m
 	})
-	ddl, c2 := ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
+	t.structCancel = []context.CancelFunc{c1}
+	return tea.Batch(main, t.loadDDL())
+}
+
+func (t *tableTab) loadDDL() tea.Cmd {
+	ref, seq := t.ref, t.structSeq
+	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		d, err := sess.DDL(ctx, ref)
 		return ddlLoadedMsg{seq: seq, ddl: d, err: err}
 	})
-	t.structCancel = []context.CancelFunc{c1, c2}
-	return tea.Batch(main, ddl)
+	t.structCancel = append(t.structCancel, cancel)
+	return cmd
+}
+
+// showStructure puts a reading of the structure in place; a draft is gone with it.
+func (t *tableTab) showStructure(m structureLoadedMsg) {
+	t.structLoaded, t.structErr = true, ""
+	t.cols = mergeFKs(m.cols, m.fks)
+	t.pruneHidden()
+	t.ws.meta[t.ref] = t.cols
+	t.buildStructure(m)
+	t.applyCols()
+}
+
+// takeStructure is showStructure for one that another program or tab made: the DDL and the rows are read again too.
+func (t *tableTab) takeStructure(m structureLoadedMsg) tea.Cmd {
+	t.cancelStructure()
+	t.structSeq++ // what is on its way is about the table as it was
+	t.showStructure(m)
+	cmds := []tea.Cmd{t.loadDDL()}
+	if !t.keepsEdits() {
+		cmds = append(cmds, t.load())
+	}
+	return tea.Batch(cmds...)
 }
 
 // composeDDL is the DDL view text: the loaded DDL plus the table's triggers. Those are comments to the last line: the text is
@@ -176,7 +203,7 @@ func (ws *Workspace) dataTypes() []string {
 }
 
 func (t *tableTab) buildStructure(m structureLoadedMsg) {
-	t.loaded = m
+	t.loaded, t.moved, t.sentPart = m, nil, false
 	var fks []fkDraft
 	for _, fk := range m.fks {
 		fks = append(fks, fkDraft{ForeignKey: fk})
@@ -377,8 +404,15 @@ func (t *tableTab) structDraft() (*draft, error) {
 	if err != nil {
 		return nil, err
 	}
-	sess, old := t.ws.sess, t.oldDef()
-	return &draft{sess: sess, edits: [2]*db.TableDef{old, nd}, plan: func() ([]db.Statement, error) { return sess.PlanTable(old, nd) }}, nil
+	sess, old, ref, was := t.ws.sess, t.oldDef(), t.ref, t.reading()
+	return &draft{sess: sess, edits: [2]*db.TableDef{old, nd}, plan: func() ([]db.Statement, error) {
+		if old != nil { // what the draft does not know the plan would drop or put back
+			if err := liveStructure(sess, ref, was); err != nil {
+				return nil, err
+			}
+		}
+		return sess.PlanTable(old, nd)
+	}}, nil
 }
 
 func (t *tableTab) commitStructure() tea.Cmd {
@@ -396,6 +430,7 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	send := func() tea.Cmd {
 		return t.ws.executeLosing([]*tableTab{t}, p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
+				t.sentPart = t.sentPart || mayBeSaved(p.sess, stmts, err)
 				return nil
 			}
 			t.creating = false
@@ -405,21 +440,19 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.rowsChanged(t, oneTable(t.ref)), t.ws.a.did("structure of %s saved", name))
 		})
 	}
-	old := t.oldDef()
-	if old == nil {
+	if t.creating || p.commit { // a commit has looked a moment ago (structDraft)
 		return send()
 	}
-	ref := t.ref
-	return t.ws.liveCmd(func() func() tea.Cmd {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		live, err := loadDef(ctx, p.sess, ref)
+	ref, was := t.ref, t.reading()
+	return t.ws.liveCmd(func() func() tea.Cmd { // the preview may have been open for long
+		err := liveStructure(p.sess, ref, was)
 		return func() tea.Cmd {
-			if err != nil {
+			var moved *tableMoved
+			switch {
+			case errors.As(err, &moved):
+				return t.askCarry(moved.now)
+			case err != nil:
 				return t.ws.a.fail(err)
-			}
-			if what := db.ChangedSince(old, &live); what != "" { // the draft does not know it, so the plan would drop it or put it back
-				return t.ws.a.fail(fmt.Errorf("the table was changed since you opened it (%s): reload, then make your change again", what))
 			}
 			return send()
 		}
@@ -548,6 +581,45 @@ func railView(th Theme, g *Grid, W, H int, pk func(r *gridRow) bool) string {
 		lines[i] = rail + l
 	}
 	return strings.Join(lines, "\n")
+}
+
+// structAt maps a cell of the Structure or Index view to its grid and the row and column there.
+func (t *tableTab) structAt(x, y int) (g *Grid, row, col int, ok bool) {
+	if g = t.editGrid(); g == nil || t.structErr != "" || !t.structLoaded && !t.creating {
+		return nil, 0, 0, false
+	}
+	if t.creating && t.view == viewStructure { // the line that names the new table
+		y--
+	}
+	row, col, ok = g.CellAt(x-2, y) // 2: railView's rail
+	return g, row, col, ok
+}
+
+// clickView handles a click in a view other than the data: the cursor goes there, a double click is Enter.
+func (t *tableTab) clickView(x, y int, double bool) tea.Cmd {
+	switch t.view {
+	case viewStructure, viewIndex:
+		g, row, col, ok := t.structAt(x, y)
+		if g != nil {
+			g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
+		}
+		if !ok {
+			return nil
+		}
+		g.row, g.col, g.selecting = row, col, false
+		g.scroll()
+	case viewTree:
+		if t.tree == nil || t.tree.top+y >= len(t.tree.rows()) {
+			return nil
+		}
+		t.tree.sel = t.tree.top + y
+	default: // DDL and Json are text without a cursor
+		return nil
+	}
+	if double {
+		return t.ws.a.key(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	return nil
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -696,7 +768,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				items = append(items, pickItem{Label: strings.ReplaceAll(ty, `\ `, " "), Value: strings.ReplaceAll(ty, `\ `, " ")})
 			}
 			items = append(items, pickItem{Label: "Other…", Value: setValueExpr{}}) // free text stays possible
-			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scType))
+			t.ws.a.push(&pickerDlg{title: "Data type", filter: true, items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Data type", []formField{{Key: "t", Label: "Type", Kind: fText, Hint: "e.g. varchar(64), numeric(12,4)"}}, func(m map[string]string) tea.Cmd {
 						if ty := strings.TrimSpace(m["t"]); ty != "" {
@@ -728,7 +801,8 @@ func (t *tableTab) structSetValue() tea.Cmd {
 				}
 			}
 			items = append(items, pickItem{Label: "Advanced…", Value: setValueExpr{}})
-			t.ws.a.push(&pickerDlg{title: "Default value", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+			items, sel := withCurrent(items, nameCell(g.cur(), scDefault))
+			t.ws.a.push(&pickerDlg{title: "Default value", items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 				if _, ok := it.Value.(setValueExpr); ok {
 					t.ws.a.push(newForm("Advanced: default expression", []formField{{Key: "expr", Label: "Expression", Kind: fText}}, func(m map[string]string) tea.Cmd {
 						if e := strings.TrimSpace(m["expr"]); e != "" {

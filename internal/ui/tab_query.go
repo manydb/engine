@@ -1357,7 +1357,7 @@ func (t *queryTab) pickLimit() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: label, Value: n})
 	}
-	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: "Row limit for query results", items: items, sel: itemAt(items, t.limit), onPick: func(it pickItem, _ bool) tea.Cmd {
 		t.limit = it.Value.(int)
 		t.ws.a.d.State.SetRowLimit(t.ws.conn.Name, t.limit)
 		return nil
