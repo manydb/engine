@@ -761,7 +761,11 @@ func (s *Server) execPrep(ss *session, r *http.Request) (stmts []db.Stmt, limit 
 		}
 		lexer := caps.BindLexer(stmts)
 		for i := range stmts {
-			stmts[i].Text = db.Bind(stmts[i].Text, pf, req.Vars, lexer)
+			text, err := db.Bind(stmts[i].Text, pf, req.Vars, lexer)
+			if err != nil {
+				return nil, 0, nil, run, bad("%v", err)
+			}
+			stmts[i].Text = text
 		}
 	}
 	gated := make([]db.Statement, len(stmts))

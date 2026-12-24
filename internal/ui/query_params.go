@@ -33,11 +33,24 @@ func (t *queryTab) paramNamesAs(stmts []db.Stmt, format string) []string {
 	return names
 }
 
-func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string) []db.Stmt {
+// runWith runs stmts with the values of the Variables dialog in them.
+func (t *queryTab) runWith(stmts []db.Stmt, vals map[string]string, format string) tea.Cmd {
+	bound, err := t.bindAs(stmts, vals, format)
+	if err != nil { // a place that takes no value: nothing runs
+		return t.ws.a.fail(err)
+	}
+	return t.runBound(bound)
+}
+
+func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string) ([]db.Stmt, error) {
 	out, lexer := make([]db.Stmt, len(stmts)), t.sess().Caps().BindLexer(stmts)
 	for i, s := range stmts {
 		typed := s.Text
-		s.Text = db.Bind(s.Text, db.ParamFormat(format), vals, lexer)
+		text, err := db.Bind(typed, db.ParamFormat(format), vals, lexer)
+		if err != nil {
+			return nil, err
+		}
+		s.Text = text
 		if s.Text != typed {
 			if t.unbound == nil {
 				t.unbound = map[string]string{}
@@ -46,7 +59,7 @@ func (t *queryTab) bindAs(stmts []db.Stmt, vals map[string]string, format string
 		}
 		out[i] = s
 	}
-	return out
+	return out, nil
 }
 
 // typed is the statement as the user wrote it, before variable values were substituted (what history records).
@@ -119,7 +132,7 @@ func (t *queryTab) editVars() tea.Cmd {
 		if t.running {
 			return t.ws.a.did("variables saved; a query is already running")
 		}
-		return t.runBound(t.bindAs(run, vals, f))
+		return t.runWith(run, vals, f)
 	})
 }
 
