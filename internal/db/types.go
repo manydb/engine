@@ -470,6 +470,11 @@ type Change struct {
 	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
 	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
 	KeepIdentity bool
+	// Was is the row that an update or a delete was made on, as it was loaded (masked values as the placeholder); nil when it is not
+	// known. Cols has the names of all columns of the table, when they are known. Redis needs both: a list element is only named by
+	// its place, which another client can give to another element, and a key can have become one of another type.
+	Was  []KeyVal
+	Cols []string
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.

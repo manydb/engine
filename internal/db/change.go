@@ -130,6 +130,21 @@ func (b *builder) where(key []KeyVal) {
 	}
 }
 
+// WithColumns puts the names of the columns of the table that changes are for into them (Change.Cols).
+func WithColumns(changes []Change, cols []Column) []Change {
+	if len(cols) == 0 {
+		return changes
+	}
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.Name
+	}
+	for i := range changes {
+		changes[i].Cols = names
+	}
+	return changes
+}
+
 // RowCheck counts the rows that the key of a planned update or delete matches.
 type RowCheck struct {
 	Ref    ObjRef

@@ -46,8 +46,8 @@ func TestDataDiff(t *testing.T) {
 	to := res(cols, []any{int64(1), "a"}, []any{int64(2), "B"}, []any{int64(4), "d"})
 	got := DataDiff(from, to, []string{"id"})
 	want := []db.Change{ // the delete first (#81): an insert may need a unique value it frees
-		{Kind: db.Delete, Key: []db.KeyVal{{Col: "id", Val: int64(3)}}},
-		{Kind: db.Update, Key: []db.KeyVal{{Col: "id", Val: int64(2)}}, Set: []db.KeyVal{{Col: "n", Val: "B"}}},
+		{Kind: db.Delete, Key: []db.KeyVal{{Col: "id", Val: int64(3)}}, Was: []db.KeyVal{{Col: "id", Val: int64(3)}, {Col: "n"}}},
+		{Kind: db.Update, Key: []db.KeyVal{{Col: "id", Val: int64(2)}}, Set: []db.KeyVal{{Col: "n", Val: "B"}}, Was: []db.KeyVal{{Col: "id", Val: int64(2)}, {Col: "n", Val: "b"}}},
 		{Kind: db.Insert, Set: []db.KeyVal{{Col: "id", Val: int64(4)}, {Col: "n", Val: "d"}}},
 	}
 	if !reflect.DeepEqual(got, want) {

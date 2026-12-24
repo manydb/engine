@@ -234,6 +234,13 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		}
 		return kv, nil
 	}
+	was := func(row int) []db.KeyVal {
+		kv := make([]db.KeyVal, len(c.res.Columns))
+		for i, col := range c.res.Columns {
+			kv[i] = db.KeyVal{Col: col.Name, Val: c.res.Rows[row][i]}
+		}
+		return kv
+	}
 	if req.DeleteKeys != nil && len(req.DeleteKeys) != len(req.Deletes) {
 		return nil, bad("deleteKeys must match deletes")
 	}
@@ -295,7 +302,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, db.Change{Kind: db.Delete, ObjRef: c.ref, Key: k})
+		out = append(out, db.Change{Kind: db.Delete, ObjRef: c.ref, Key: k, Was: was(row)})
 	}
 	updated := map[int]bool{}
 	for _, u := range req.Updates {
@@ -320,7 +327,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		if len(s) == 0 {
 			return nil, bad("row %d: update without changed columns", *u.Row)
 		}
-		out = append(out, db.Change{Kind: db.Update, ObjRef: c.ref, Key: k, Set: s})
+		out = append(out, db.Change{Kind: db.Update, ObjRef: c.ref, Key: k, Set: s, Was: was(*u.Row)})
 	}
 	if req.Like != nil && len(req.Like) != len(req.Inserts) {
 		return nil, bad("like must match inserts")
@@ -370,7 +377,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 	if len(out) == 0 {
 		return nil, bad("no changes to apply")
 	}
-	return out, nil
+	return db.WithColumns(out, c.cols), nil
 }
 
 var exprMacros = map[string]bool{
