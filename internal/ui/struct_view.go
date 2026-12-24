@@ -386,7 +386,7 @@ func (t *tableTab) commitStructure() tea.Cmd {
 
 func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	name := t.ref.Name
-	send := func() tea.Cmd {
+	apply := func() tea.Cmd {
 		return t.ws.executeOn(p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
@@ -398,6 +398,7 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
 		})
 	}
+	send := func() tea.Cmd { return t.guard(apply) } // the rows are loaded again afterwards
 	old := t.oldDef()
 	if old == nil {
 		return send()
