@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
@@ -263,10 +264,13 @@ func coerceSet(v any, typ, field string) (any, error) {
 		}
 		return x, nil
 	case []byte:
-		if typ == "binData" {
-			return bson.Binary{Data: x}, nil
+		switch {
+		case typ == "string" && utf8.Valid(x): // a text file loaded into the cell
+			return string(x), nil
+		case typ == "uuid" && len(x) == 16:
+			return bson.Binary{Subtype: bson.TypeBinaryUUID, Data: x}, nil
 		}
-		return string(x), nil
+		return bson.Binary{Data: x}, nil
 	case string:
 		tv, ok, err := coerceTyped(x, typ)
 		if err != nil {
@@ -316,6 +320,31 @@ func fromJSONValue(text, typ, field string) (any, error) {
 		}
 	}
 	return v, nil
+}
+
+// notText is the first text in v, field names included, that is not valid UTF-8. The server stores one, and then many
+// programs cannot read the collection any more.
+func notText(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, !utf8.ValidString(x)
+	case bson.D:
+		for _, e := range x {
+			if s, bad := notText(e.Key); bad {
+				return s, true
+			}
+			if s, bad := notText(e.Value); bad {
+				return s, true
+			}
+		}
+	case bson.A:
+		for _, e := range x {
+			if s, bad := notText(e); bad {
+				return s, true
+			}
+		}
+	}
+	return "", false
 }
 
 // Doc extracts a nested value by dotted path from a decoded document.

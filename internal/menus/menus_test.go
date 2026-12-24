@@ -1,6 +1,8 @@
 package menus
 
 import (
+	"manydb/internal/backup"
+	"manydb/internal/config"
 	"manydb/internal/db"
 	"reflect"
 	"testing"
@@ -86,5 +88,14 @@ func TestMenuOfKindsThatAreNotDropped(t *testing.T) {
 	want = []string{"Open", "Open in new tab", "New table…", "Show DDL", "Copy name", "Copy script: CREATE", "Copy script: DROP", "Delete…", "Pin / unpin", "Mark / unmark", "Add to group…", "New schema…", "Drop schema…"}
 	if got := Labels(SidebarObject, Env{Kind: "type", Caps: caps("type")}); !reflect.DeepEqual(got, want) {
 		t.Errorf("type:\n got %q\nwant %q", got, want)
+	}
+}
+
+// Restore opened its form on Redis and was refused after a file was given.
+func TestRedisHasABackupAndNoRestore(t *testing.T) {
+	c := db.Capabilities{Transactions: true, ProcessList: true, Document: true, Editor: "redis", Dialect: "redis", NoNewDB: true}
+	got := Refused(config.Connection{Driver: config.Redis}, c, false)
+	if got["restore"] != backup.ErrRedisRestore.Error() || got["backup"] != "" {
+		t.Errorf("restore %q, backup %q", got["restore"], got["backup"])
 	}
 }

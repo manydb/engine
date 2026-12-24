@@ -610,6 +610,31 @@ func TestMongoRestoreOfAnotherDatabase(t *testing.T) {
 	}
 }
 
+// #1054: the collections of several databases do not become one new database.
+func TestMongoRestoreIntoANewDatabase(t *testing.T) {
+	fakeTools(t, "mongorestore")
+	damaged := archive(t, false, "a")
+	os.Truncate(damaged, 60)
+	const all = "/?authSource=admin --nsFrom=$db$.$coll$ --nsTo=new.$coll$ --archive="
+	for _, c := range []struct{ name, open, file, want, refused string }{
+		{"one", "d", archive(t, false, "a", "a", ""), all, ""},
+		{"several, one is open", "d", archive(t, true, "a", "d"), "/?authSource=admin --nsInclude=d.* --nsFrom=d.$coll$ --nsTo=new.$coll$ --archive=", ""},
+		{"several", "d", archive(t, false, "b", "a"), "", "holds the databases a, b, and only one of them can go into a new database"},
+		{"several, a wildcard", "a*", archive(t, false, "b", "a*"), "", "holds the databases a*, b,"},
+		{"none", "d", archive(t, false), "", "holds no collection"},
+		{"damaged", "d", damaged, all, ""}, // mongorestore says so
+	} {
+		cmd, err := Plan(Options{Conn: mkConn("mongodb"), Database: c.open, NewDatabase: "new", File: c.file}, true)
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%s: %v", c.name, err)
+			}
+		} else if err != nil || !strings.Contains(strings.Join(cmd.Args, " "), c.want) {
+			t.Errorf("%s: %v %v", c.name, cmd, err)
+		}
+	}
+}
+
 // A tool that ends with exit code 0 although a part, or everything, was not restored.
 func TestRestoreThatIsNotComplete(t *testing.T) {
 	dir := t.TempDir()
