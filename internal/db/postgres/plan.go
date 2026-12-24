@@ -218,7 +218,7 @@ func quoteList(cols []string) string {
 
 // columnSQL is a column definition as the table has it (DDL view): a serial column keeps its nextval default.
 func columnSQL(c db.Column) string {
-	t := ident(c.Name) + " " + c.Type
+	t := ident(c.Name) + " " + collated(c)
 	switch {
 	case strings.HasPrefix(c.Extra, "GENERATED"): // identity and stored generated columns carry their own clause
 		t += " " + c.Extra
@@ -229,6 +229,38 @@ func columnSQL(c db.Column) string {
 		t += " NOT NULL"
 	}
 	return t
+}
+
+// collated is the type of a column with the collation it has instead of the type's own.
+func collated(c db.Column) string {
+	if c.Props.Collation == "" {
+		return c.Type
+	}
+	return c.Type + " COLLATE " + c.Props.Collation
+}
+
+// propsSQL turns the storage, compression and comment of a column from what was says into what c says.
+func propsSQL(tbl string, was, c db.ColumnProps, name string) (out []db.Statement) {
+	set := "ALTER TABLE " + tbl + " ALTER COLUMN " + ident(name) + " SET "
+	if was.Storage != c.Storage && c.Storage != "" {
+		out = append(out, stmt(set+"STORAGE "+c.Storage))
+	}
+	if was.Compression != c.Compression {
+		out = append(out, stmt(set+"COMPRESSION "+cmp.Or(c.Compression, "default")))
+	}
+	if was.Comment != c.Comment {
+		text := "NULL"
+		if c.Comment != "" {
+			text = lit(c.Comment)
+		}
+		out = append(out, stmt("COMMENT ON COLUMN "+tbl+"."+ident(name)+" IS "+text))
+	}
+	return out
+}
+
+// newProps are those a column has when it was just made, or its type was just set.
+func newProps(c db.Column) db.ColumnProps {
+	return db.ColumnProps{Collation: c.Props.Collation, Storage: c.Props.TypeStorage, TypeStorage: c.Props.TypeStorage}
 }
 
 // newColumnSQL is columnSQL for CREATE TABLE / ADD COLUMN planned from a definition (schema diff, designer):
@@ -369,6 +401,12 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	if old == nil {
+		if s.crdb {
+			n.Columns = slices.Clone(n.Columns)
+			for i, c := range n.Columns {
+				n.Columns[i].Props = db.ColumnProps{Collation: c.Props.Collation}
+			}
+		}
 		return planCreate(&n)
 	}
 	o := *old
@@ -377,6 +415,14 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	}
 	if err := partitionStays(&o, &n); err != nil {
 		return nil, err
+	}
+	if s.crdb && n.Exact {
+		for _, c := range n.Columns {
+			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && o.Columns[i].Props.Collation != c.Props.Collation {
+				said := func(c db.Column) string { return cmp.Or(c.Props.Collation, "the default") }
+				return nil, fmt.Errorf("column %q has the collation %s here and %s in the other schema, which a schema diff does not change on CockroachDB: add a new column and copy the values", c.Name, said(o.Columns[i]), said(c))
+			}
+		}
 	}
 	var cons map[string]constraint
 	pk := constraint{name: defaultKeyName(o.Name)}
@@ -493,7 +539,7 @@ func (s *session) keepCollations(old, new *db.TableDef) ([]db.Column, error) {
 	changed := func(c db.Column) bool {
 		return c.OrigName != "" && c.Type != was[c.OrigName] && textTypes.MatchString(c.Type)
 	}
-	if s.p() == nil || s.crdb || !slices.ContainsFunc(new.Columns, changed) {
+	if s.p() == nil || s.crdb || new.Exact || !slices.ContainsFunc(new.Columns, changed) {
 		return new.Columns, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -633,7 +679,7 @@ func partitionStays(o, n *db.TableDef) error {
 	if len(a.Inherits) > 0 {
 		for _, c := range a.Inherited {
 			i := slices.IndexFunc(n.Columns, func(x db.Column) bool { return x.OrigName == c })
-			if i < 0 || !strings.EqualFold(n.Columns[i].Type, columnType(o, c)) {
+			if i < 0 || !strings.EqualFold(collated(n.Columns[i]), columnType(o, c)) {
 				return fmt.Errorf("column %q comes from %s, whose change is not in this plan", c, strings.Join(parentNames(a.Inherits), ", "))
 			}
 		}
@@ -645,11 +691,11 @@ func partitionStays(o, n *db.TableDef) error {
 	}
 	for _, c := range n.Columns {
 		i := slices.IndexFunc(o.Columns, func(x db.Column) bool { return x.Name == c.OrigName })
-		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(o.Columns[i].Type, c.Type)) {
+		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(collated(o.Columns[i]), collated(c))) {
 			return fmt.Errorf("its columns are those of %q, whose change is not in this plan", a.Parent)
 		}
-		if a.By != "" && i >= 0 && !strings.EqualFold(o.Columns[i].Type, c.Type) && regexp.MustCompile(`(?:^|\W)`+regexp.QuoteMeta(c.OrigName)+`(?:\W|$)`).MatchString(a.By) {
-			return fmt.Errorf("column %q is part of the partition key, and PostgreSQL cannot change its type", c.Name)
+		if a.By != "" && i >= 0 && !strings.EqualFold(collated(o.Columns[i]), collated(c)) && regexp.MustCompile(`(?:^|\W)`+regexp.QuoteMeta(c.OrigName)+`(?:\W|$)`).MatchString(a.By) {
+			return fmt.Errorf("column %q is part of the partition key, and PostgreSQL cannot change its type or collation", c.Name)
 		}
 	}
 	return nil
@@ -663,10 +709,10 @@ func parentNames(refs []db.ObjRef) []string {
 	return out
 }
 
-// columnType is "" for a column that t does not have.
+// columnType is a column's type with its collation, "" for a column that t does not have.
 func columnType(t *db.TableDef, name string) string {
 	if i := slices.IndexFunc(t.Columns, func(c db.Column) bool { return c.Name == name }); i >= 0 {
-		return t.Columns[i].Type
+		return collated(t.Columns[i])
 	}
 	return ""
 }
@@ -704,6 +750,11 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		by = " INHERITS (" + strings.Join(parentNames(ps), ", ") + ")" + by
 	}
 	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
+	for _, c := range t.Columns {
+		if !slices.Contains(t.Partition.Inherited, c.Name) {
+			out = append(out, propsSQL(qname(t.Schema, t.Name), newProps(c), c.Props, c.Name)...)
+		}
+	}
 	for _, ix := range t.Indexes {
 		if !ix.Primary {
 			out = append(out, stmt(indexSQL(t, ix)))
@@ -962,6 +1013,7 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 				return nil, fmt.Errorf("column %q needs a type", c.Name)
 			}
 			alter("ADD COLUMN " + newColumnSQL(c))
+			out = append(out, propsSQL(tbl, newProps(c), c.Props, c.Name)...)
 			continue
 		}
 		oc, col := oldCols[c.OrigName], ident(c.Name)
@@ -975,16 +1027,23 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			out = append(out, sts...)
 			od = defOf(oc)
 		}
-		if !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)) {
+		if retyped := !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)); !retyped && new.Exact && oc.Props.Collation != c.Props.Collation {
+			alter("ALTER COLUMN " + col + " TYPE " + collated(c))
+			oc.Props = db.ColumnProps{Storage: c.Props.TypeStorage, Comment: oc.Props.Comment}
+		} else if retyped {
+			oc.Props = db.ColumnProps{Storage: c.Props.TypeStorage, Comment: oc.Props.Comment}
 			if od != "" && od != nd { // the old default may have no cast to the new type, which fails the whole ALTER
 				alter("ALTER COLUMN " + col + " DROP DEFAULT")
 				od = ""
 			}
 			if using, _, _ := strings.Cut(c.Type, " COLLATE "); strings.Contains(c.Extra, " AS (") { // a generated column is computed again; USING is refused there
-				alter("ALTER COLUMN " + col + " TYPE " + c.Type)
+				alter("ALTER COLUMN " + col + " TYPE " + collated(c))
 			} else {
-				alter("ALTER COLUMN " + col + " TYPE " + c.Type + " USING " + col + "::" + using)
+				alter("ALTER COLUMN " + col + " TYPE " + collated(c) + " USING " + col + "::" + using)
 			}
+		}
+		if new.Exact {
+			out = append(out, propsSQL(tbl, oc.Props, c.Props, c.Name)...)
 		}
 		if oc.Nullable != c.Nullable {
 			if c.Nullable {

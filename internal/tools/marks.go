@@ -127,6 +127,7 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 			add(MayFail, text, adds...)
 		}
 		d.typeMark(t, c, add, adds...)
+		d.collationMark(c, add, adds...)
 	}
 	for _, c := range t.Columns {
 		oc := column(o, c.Name)
@@ -140,6 +141,12 @@ func (d *differ) alterMarks(o, t *db.TableDef, sts []db.Statement) []want {
 				add(MayLoseData, fmt.Sprintf("column %q changes from %s to %s: %s", c.Name, oc.Type, c.Type, why), clauses...)
 			}
 			d.typeMark(t, c, add, clauses...)
+		}
+		if oc.Props.Collation != c.Props.Collation {
+			if own(c.Props.Collation) && has(t.Indexes, func(ix db.Index) bool { return ix.Unique && slices.Contains(ix.Columns, c.Name) }) { // the built-in ones only sort
+				add(MayFail, fmt.Sprintf("column %q is sorted and compared in another way: a unique index on it is refused when two values are the same then", c.Name), "ALTER COLUMN "+q+" TYPE")
+			}
+			d.collationMark(c, add, "ALTER COLUMN "+q+" TYPE")
 		}
 		if oc.Nullable && !c.Nullable {
 			add(MayFail, fmt.Sprintf("column %q becomes NOT NULL, which is refused while a row holds NULL", c.Name),
@@ -209,6 +216,10 @@ func (d *differ) createMarks(t *db.TableDef) []want {
 			d.typeMark(t, c, add, "CREATE TABLE")
 		}
 		seen[c.Type] = true
+		if coll := c.Props.Collation; !seen["\x00"+coll] {
+			d.collationMark(c, add, "CREATE TABLE")
+			seen["\x00"+coll] = true
+		}
 	}
 	return out
 }
@@ -236,6 +247,17 @@ func (d *differ) typeMark(t *db.TableDef, c db.Column, add func(kind, text strin
 		return
 	}
 	add(MayFail, fmt.Sprintf("type %s is not built in, and a schema diff does not create types or compare enum values: create it first", c.Type), clauses...)
+}
+
+func (d *differ) collationMark(c db.Column, add func(kind, text string, clauses ...string), clauses ...string) {
+	if own(c.Props.Collation) {
+		add(MayFail, fmt.Sprintf("collation %s is not built in, and a schema diff does not create collations: create it first", c.Props.Collation), clauses...)
+	}
+}
+
+// own says that a PostgreSQL collation is one that somebody made.
+func own(collation string) bool {
+	return strings.Contains(collation, ".") && !strings.HasPrefix(collation, "pg_catalog.")
 }
 
 func (d *differ) dropMarks(t *db.TableDef, added []db.TableDef) []Mark {
