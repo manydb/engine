@@ -256,7 +256,7 @@ func (t *queryTab) summaryStep(m queryDoneMsg, left string) tea.Cmd {
 	case m.err != nil:
 		s.fail++
 		if s.firstErr == "" {
-			s.firstErr = fmt.Sprintf("statement %d: %v", s.done, m.err)
+			s.firstErr = strings.TrimSpace(fmt.Sprintf("statement %d: %v\n%s", s.done, m.err, t.paramsHint(m)))
 		}
 	case m.res != nil:
 		s.rows += int64(len(m.res.Rows))

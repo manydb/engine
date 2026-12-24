@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/db"
+	"manydb/internal/keymap"
 )
 
 var paramFormats = []string{"colon", "dollar", "at", "brace", "mustache", "question"}
@@ -209,4 +210,13 @@ func (t *queryTab) paramsOffHint(stmts []db.Stmt) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+// paramsHint is what the result of a refused statement says about running it with values, in the words of the browser.
+func (t *queryTab) paramsHint(m queryDoneMsg) string {
+	if m.err == nil {
+		return ""
+	}
+	e := t.ws.a.d.Cfg.Editor
+	return db.ParamsHint(t.lexer(), m.stmt.Text, m.err.Error(), db.ParamFormat(e.ParamFormat), e.QueryParams, func() string { return t.ws.a.d.Keys.Shown(keymap.Editor, "variables") })
 }

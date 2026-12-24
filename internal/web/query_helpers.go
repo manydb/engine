@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"manydb/internal/db"
+	"manydb/internal/keymap"
 	"manydb/internal/sqlfmt"
 	"net/http"
 )
@@ -88,6 +89,18 @@ func (s *Server) bindParams(ctx context.Context, caps db.Capabilities, sess db.S
 		return nil, bad("%v", err)
 	}
 	return out, nil
+}
+
+// paramsHint is what the error msg of a refused statement says about running it with values, in the words of the terminal.
+func (s *Server) paramsHint(dialect, stmt, msg string) string {
+	c := s.cfg()
+	return db.ParamsHint(dialect, stmt, msg, db.ParamFormat(c.Editor.ParamFormat), c.Editor.QueryParams, func() string {
+		km, _, err := c.KeymapChecked(pluginBindings())
+		if err != nil {
+			return ""
+		}
+		return km.Shown(keymap.Editor, "variables")
+	})
 }
 
 func (s *Server) params(r *http.Request) (any, error) {

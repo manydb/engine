@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -187,5 +188,32 @@ func TestPositionalVariablesOfSeveralStatements(t *testing.T) {
 	f := h.a.overlays[len(h.a.overlays)-1].(*formDlg)
 	if v := f.values(); len(v) != 2 || v["1"] != "first" {
 		t.Fatalf("fields %q", v)
+	}
+}
+
+// A statement that the server refuses because of a parameter says how to run it with values; one refused for something else does not.
+func TestRefusedParameterSaysHowToRun(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	run := func(sql, msg string) string {
+		h.fake.failSelect = errors.New(msg)
+		q := h.a.ws().tab().(*queryTab)
+		q.ed.SetText(sql)
+		h.run("run_all")
+		return q.res[len(q.res)-1].msg
+	}
+	msg := `ERROR: syntax error at or near ":" (SQLSTATE 42601) at line 1, column 36`
+	if got, want := run("select * from customers where id = :id", msg), msg+"\n:id was sent as it is written. C-d M-v asks for its value and runs the statement with it; [editor] query_params = true asks on every run."; got != want {
+		t.Errorf("%q", got)
+	}
+	h.want("C-d M-v asks for its value")
+	run("select * from customers where id = :id", msg+strings.Repeat("\nExpected one of: ALL, DISTINCT", 60)) // longer than the pane
+	h.a.toast = ""                                                                                            // it lies over the pane for some seconds
+	h.want("more lines")
+	h.want("C-d M-v asks for its value")
+	msg = `ERROR: column "idd" does not exist (SQLSTATE 42703) at line 1, column 31`
+	if got := run("select * from customers where idd = :id", msg); got != msg {
+		t.Errorf("%q", got)
 	}
 }
