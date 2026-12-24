@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -711,5 +712,82 @@ func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
 	os.WriteFile(file, []byte("SELECT 1; USE a;"), 0o600)
 	if err := CheckFile(context.Background(), o); err == nil {
 		t.Error("the changed file was not read again")
+	}
+}
+
+// #689: the tools connect as the session does, or with a stricter check, never without the TLS the connection asks for.
+func TestMongoToolsUseTLS(t *testing.T) {
+	dir := t.TempDir()
+	seen := filepath.Join(dir, "seen")
+	script := "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --sslPEMKeyFile=*) f=${a#*=}; ls -l \"$f\" | cut -c1-10; cat \"$f\"; echo \"$f\" > " + seen + ";; esac; done\n"
+	for _, n := range []string{"mongodump", "mongorestore"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cert, key := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem")
+	os.WriteFile(cert, []byte("CERT"), 0o600)
+	os.WriteFile(key, []byte("KEY"), 0o600)
+	for _, c := range []struct{ mode, ca, cert, key, want string }{
+		{"", "ca.pem", "", "", ""},
+		{"disable", "ca.pem", cert, key, ""},
+		{"prefer", "ca.pem", "", "", ""}, // the session has no TLS then either
+		{"require", "", "", "", " --ssl --tlsInsecure"},
+		{"require", "ca.pem", cert, key, " --ssl --tlsInsecure --sslCAFile=ca.pem"},
+		{"verify-ca", "ca.pem", "", "", " --ssl --sslCAFile=ca.pem"}, // --sslAllowInvalidHostnames would check nothing
+		{"verify-full", "ca.pem", cert, key, " --ssl --sslCAFile=ca.pem"},
+		{"verify-identity", "", "both.pem", "both.pem", " --ssl --sslPEMKeyFile=both.pem"},
+		{"verify-full", "", cert, "", "ssl_cert and ssl_key must be set together"},
+		{"odd", "", "", "", "unsupported ssl_mode"},
+	} {
+		cn := mkConn("mongodb")
+		cn.Password, cn.SSLMode, cn.SSLCA, cn.SSLCert, cn.SSLKey = "", c.mode, c.ca, c.cert, c.key
+		for _, restore := range []bool{false, true} {
+			cmd, err := Plan(Options{Conn: cn, File: filepath.Join(dir, fmt.Sprint("restore ", restore))}, restore)
+			if err != nil {
+				if !strings.Contains(err.Error(), c.want) || c.want == "" {
+					t.Errorf("%+v: %v", c, err)
+				}
+				continue
+			}
+			got, _, _ := strings.Cut(strings.Join(cmd.Args[1:], " "), " --archive=")
+			if want := "--uri=mongodb://u@h:1/d?authSource=admin" + c.want; got != want {
+				t.Errorf("%+v restore=%v: %q, want %q", c, restore, got, want)
+			}
+			if c.want == "" || c.cert != cert {
+				continue
+			}
+			var out []string
+			if err := Run(context.Background(), cmd, func(l string) { out = append(out, l) }); err != nil || strings.Join(out, " ") != "-rw------- CERT KEY" {
+				t.Errorf("%+v restore=%v: the joined file: %q %v", c, restore, out, err)
+			}
+			name, _ := os.ReadFile(seen)
+			if _, err := os.Stat(strings.TrimSpace(string(name))); len(name) == 0 || !os.IsNotExist(err) {
+				t.Errorf("the joined file %s stays: %v", name, err)
+			}
+		}
+	}
+	cn := mkConn("mongodb")
+	cn.Host = "::1"
+	if cmd, err := Plan(Options{Conn: cn, File: "f"}, false); err != nil || cmd.Args[1] != "--uri=mongodb://u@[::1]:1/d?authSource=admin" {
+		t.Errorf("IPv6: %v %v", cmd, err)
+	}
+}
+
+// The session reads these from the options of the connection as well.
+func TestPlanPostgresTLSFromOptions(t *testing.T) {
+	fakeTools(t, "pg_dump")
+	c := config.Connection{Driver: "postgres", Host: "h", User: "u", Database: "d", Options: map[string]string{"sslmode": "verify-full", "sslrootcert": "ca.pem", "sslcert": "c.pem", "sslkey": "k.pem"}}
+	cmd, err := Plan(Options{Conn: c, File: "f"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := strings.Join(cmd.Env, " "); !strings.Contains(env, "PGSSLMODE=verify-full PGSSLROOTCERT=ca.pem PGSSLCERT=c.pem PGSSLKEY=k.pem") {
+		t.Error("the TLS options are missing")
+	}
+	c.SSLMode = "require" // the field wins, as in the session
+	if cmd, _ = Plan(Options{Conn: c, File: "f"}, false); !strings.Contains(strings.Join(cmd.Env, " "), "PGSSLMODE=require ") {
+		t.Error("the option hides ssl_mode")
 	}
 }

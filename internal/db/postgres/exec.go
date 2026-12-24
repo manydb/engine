@@ -711,7 +711,11 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 					cancel()
 				}
 				broke = tx == nil && c.IsClosed()
-				return fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
+				err = fmt.Errorf("%w\nStatement: %s", withHint(err), firstLine(st.Shown()))
+				if s.crdb && tx != nil { // no COMMIT was sent, so its DDL is not done either (see Atomic)
+					return db.NothingSaved(err)
+				}
+				return err
 			}
 			if tx == nil {
 				c.reused = false // this one stays: pool.use must not run the batch again on another connection

@@ -310,7 +310,7 @@ func sessionZone(s string) *time.Location {
 	return time.UTC
 }
 
-var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
+var shownTypes = map[string]string{"NCHAR": "VARCHAR2", "LongVarChar": "CLOB", "LongRaw": "BLOB", "OCIBlobLocator": "JSON", "OCIClobLocator": "CLOB", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
 	"TimeStampDTY": "TIMESTAMP", "TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE",
 	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND", "XMLType": "XMLTYPE", "OCIFileLocator": "BFILE"}
 
@@ -327,7 +327,12 @@ var fineInterval = regexp.MustCompile(`^INTERVAL DAY.* TO SECOND\([789]\)$`)
 // readAs: go-ora loses its place in the answer behind a NULL XMLTYPE (an error, or a wait that never ends), and gives
 // a BOOLEAN as a number and an ANYDATA as NULL.
 func readAs(c db.Column) string {
+	if c.Shown != "" {
+		return c.Shown
+	}
 	switch c.Type {
+	case "VECTOR": // go-ora reads 32 KB of the plain FROM_VECTOR
+		return "JSON_SERIALIZE(FROM_VECTOR(" + q(c.Name) + " RETURNING CLOB) RETURNING CLOB)"
 	case "XMLTYPE":
 		return "XMLSERIALIZE(CONTENT " + q(c.Name) + " AS CLOB)"
 	case "ANYDATA":
@@ -367,6 +372,19 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		types := map[string]string{}
 		for _, col := range cols {
 			types[col.Name] = col.Type
+			if col.Shown == "" && col.Type != "ANYDATA" {
+				continue
+			}
+			for _, k := range c.Set {
+				if _, own := k.Val.(db.Expr); k.Col == col.Name && !own && !db.IsNull(k.Val) && k.Val != db.Default {
+					return nil, fmt.Errorf("column %s is of type %s, whose values cannot be written here: leave it out or set it to NULL, and write it with a statement in the SQL editor", col.Name, col.Type)
+				}
+			}
+			for _, k := range c.Key {
+				if k.Col == col.Name && !db.IsNull(k.Val) {
+					return nil, fmt.Errorf("the table has no primary key, and column %s of type %s cannot be compared to find the row: change it with a statement in the SQL editor", col.Name, col.Type)
+				}
+			}
 		}
 		conv := func(in []db.KeyVal) []db.KeyVal {
 			kv := make([]db.KeyVal, len(in))
@@ -382,6 +400,8 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		for j, k := range c.Set {
 			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
 				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
+			} else if ok && types[k.Col] == "VECTOR" {
+				c.Set[j].Val = db.Match{Pre: "TO_VECTOR(", Val: k.Val, Post: ")"}
 			}
 		}
 		out[i] = c
@@ -393,7 +413,7 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 // only once in an INSERT.
 func long(typ string, v any) any {
 	switch typ {
-	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE":
+	case "CLOB", "NCLOB", "BLOB", "JSON", "XMLTYPE", "VECTOR":
 	default:
 		return v
 	}

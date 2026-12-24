@@ -254,7 +254,7 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 	}
 	o, err := s.o.Connect(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	defer o.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -263,6 +263,15 @@ func (s *Server) testConn(r *http.Request) (any, error) {
 		return nil, bad("%v", err)
 	}
 	return map[string]any{"ok": true, "serverInfo": o.Sess.ServerInfo()}, nil
+}
+
+// notOpened is the answer for a connection that did not open; advice is the sentence about what to check, when there is one.
+func notOpened(err error) error {
+	e := &apiErr{Code: http.StatusBadRequest, Msg: err.Error()}
+	if s := db.AdviceOf(err); s != "" {
+		e.Extra = map[string]any{"advice": s}
+	}
+	return e
 }
 
 // askPassword fills in the typed password of a password = "ask" connection, or asks the client for it.
@@ -340,7 +349,7 @@ func (s *Server) openSession(r *http.Request) (any, error) {
 	}
 	ss, err := s.newSession(r.Context(), c)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, notOpened(err)
 	}
 	if s.o.State != nil { // sort "recent" in both UIs
 		_ = s.o.State.TouchConnected(c.Name)
@@ -552,6 +561,8 @@ type resultJSON struct {
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
 	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
+	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
+	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
@@ -590,7 +601,12 @@ type rowsReq struct {
 	Columns []string
 	Limit   int
 	Offset  int
+	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
+	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
+	LeaveLargeDocs, OnlyDocs bool
 }
+
+const largeDocs = 1 << 20
 
 func (q rowsReq) query() db.RowQuery {
 	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
@@ -614,7 +630,17 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	out := toJSON(res, ss.o.Sess.Caps().Dialect, cols)
+	if req.OnlyDocs {
+		return resultJSON{Columns: []colJSON{}, Docs: res.Docs, HasRows: res.HasRows, rows: [][]any{}}, nil
+	}
+	left := req.LeaveLargeDocs && valueBytes(nil, res.Docs) > largeDocs
+	if left {
+		res.Docs = nil
+	}
+	head := *res
+	head.Rows = nil
+	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
+	out.rows, out.DocsLeft = nonNil(res.Rows), left
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true

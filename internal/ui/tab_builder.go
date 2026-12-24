@@ -408,6 +408,14 @@ func (t *builderTab) Input(msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+// builderKeys are the actions of the editor's keys that the builder has too: it has no text to search, comment or format.
+var builderKeys = map[string]bool{"run_current": true, "run_all": true, "cancel_query": true, "set_limit": true}
+
+// offers is whether the help lists a key of the pane the tab says it is (App.offered).
+func (t *builderTab) offers(b keymap.Binding) bool {
+	return b.Context != keymap.Editor || builderKeys[b.Action]
+}
+
 func (t *builderTab) Action(name string) (bool, tea.Cmd) {
 	switch name {
 	case "run_current", "run_all", "reload_tab":
@@ -832,7 +840,7 @@ func (t *builderTab) click(x, y int, double bool) tea.Cmd {
 
 func (t *builderTab) Hint(th Theme) string {
 	if t.focusResults && len(t.res) > 0 && !t.hideResults {
-		return strings.Replace(resultHint(th, t.curResult()), "editor", "builder", 1)
+		return strings.Replace(resultHint(th, t.ws.a.d.Keys, t.curResult()), "editor", "builder", 1)
 	}
 	if t.ws.a.w < 120 { // the whole line would not fit the frame and be left out
 		return th.chips("↵", "choose", "M-d", "remove", "M-s", "sql")

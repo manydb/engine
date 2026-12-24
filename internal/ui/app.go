@@ -75,6 +75,8 @@ type App struct {
 	mcp         *mcp.Server                   // when [mcp] enabled
 	mcpErr      error                         // the listener could not start
 	pending     map[string]context.CancelFunc // connections being opened (by name): one attempt each, cancellable
+	asked       map[string]int                // by name: touched when the connection was asked for; -1 = reopened at the start
+	touched     int                           // keys, pastes and clicks that went to a pane, not to a dialog
 	sched       *schedule.Runner              // the [[schedule]] runner; nil = none configured
 	schedErr    error                         // why the configured schedules could not be used
 	mcpUI       chan func() tea.Cmd           // MCP goroutine -> UI loop (drained by pump from Init)
@@ -244,6 +246,7 @@ func (a *App) init() tea.Cmd {
 		if c, ok := a.connByName(ws.Connection); ok {
 			c.Database = orDefault(ws.Database, c.Database)
 			cmds = append(cmds, a.openConnection(c))
+			a.asked[c.Name] = -1 // the one that is shown first stays in front
 		}
 	}
 	return tea.Batch(append(cmds, a.keepAliveTick())...)
@@ -316,7 +319,11 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 }
 
 func (a *App) errorDialog(title string, err error) {
-	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(marks(err.Error()), "\n")})
+	lines := strings.Split(marks(err.Error()), "\n")
+	if s := db.AdviceOf(err); s != "" { // what to check first, then the driver's words
+		lines = append([]string{marks(s), ""}, lines...)
+	}
+	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: lines})
 }
 
 func (a *App) ws() *Workspace {
@@ -400,13 +407,35 @@ func (a *App) openConnection(c config.Connection) tea.Cmd {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	if a.pending == nil {
-		a.pending = map[string]context.CancelFunc{}
+		a.pending, a.asked = map[string]context.CancelFunc{}, map[string]int{}
 	}
-	a.pending[c.Name] = cancel
+	a.pending[c.Name], a.asked[c.Name] = cancel, a.touched
 	return tea.Batch(a.say("connecting to %s…", c.Name), func() tea.Msg {
 		o, err := connect(ctx, c)
 		return connectedMsg{name: c.Name, o: o, err: err}
 	})
+}
+
+// elsewhere reports whether the user went on working while name was being connected: its workspace must not take the
+// screen then, or the rest of what is being typed would run as commands there.
+func (a *App) elsewhere(name string) bool {
+	if a.ws() == nil {
+		return a.welcome.searching
+	}
+	return len(a.overlays) > 0 || a.asked[name] != a.touched
+}
+
+// wayTo names the key that shows the last workspace.
+func (a *App) wayTo() string {
+	action := "workspaces"
+	switch last := len(a.wss) - 1; {
+	case a.ws() == nil:
+	case a.active == last-1:
+		action = "next_workspace"
+	case a.active == 0:
+		action = "prev_workspace"
+	}
+	return orDefault(boundKey(a.d.Keys, keymap.Global, action), "the list of workspaces")
 }
 
 // connectTimeout bounds one connection attempt (password prompts and SSH included).
@@ -541,6 +570,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.err != nil {
 			a.askDB = false
+			if a.elsewhere(m.name) { // a dialog would take the keys that are being typed
+				return a, a.fail(fmt.Errorf("connection to %s failed: %w", m.name, m.err))
+			}
 			a.toast = ""
 			a.errorDialog("Connection failed", m.err)
 			return a, nil
@@ -556,12 +588,18 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		w.saved = &c
 		w.resize(a.w, a.h-2)
 		a.wss = append(a.wss, w)
-		a.active, a.inWS = len(a.wss)-1, true
+		news := "connected to " + c.Name
+		if a.elsewhere(m.name) {
+			a.askDB = false // its list of databases would take the keys as well
+			news += ": " + a.wayTo() + " goes there"
+		} else {
+			a.active, a.inWS = len(a.wss)-1, true
+		}
 		w.logBootstrap()
 		if a.startWarn != "" { // "connecting" and "connected" follow the start at once: nobody would have read it
 			a.trouble, a.startWarn = a.startWarn, ""
 		}
-		cmds := []tea.Cmd{a.did("connected to %s", c.Name), w.init(), w.restoreTabs()}
+		cmds := []tea.Cmd{a.did("%s", news), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))
 		}
@@ -663,6 +701,7 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(a.overlays) > 0 {
 			return a, a.updateTop(m)
 		}
+		a.touched++
 		return a, a.forward(m)
 	}
 	return a, nil
@@ -710,6 +749,7 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 	if len(a.overlays) > 0 {
 		return a.updateTop(k)
 	}
+	a.touched++
 	res := a.machine.Feed(a.context(), keymap.FromMsg(k))
 	switch {
 	case res.Action != "":
@@ -720,7 +760,7 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 				return a.say("%s", where)
 			}
 		}
-		return a.notify(true, "no binding for that key after the prefix ("+keymap.Display(a.d.Keys.Prefix)+" ? lists them)")
+		return a.notify(true, "no binding for that key after the prefix ("+orDefault(boundKey(a.d.Keys, a.context(), "help"), "the help")+" lists them)")
 	case res.Pending:
 		return nil
 	case res.Passthrough:
@@ -987,6 +1027,9 @@ func (a *App) whichKey(w int) []string {
 			tabs = true
 			continue
 		}
+		if !a.offered(b) {
+			continue
+		}
 		e := entry{keymap.Display(b.Key), b.Desc}
 		if b.Context == keymap.Global {
 			global = append(global, e)
@@ -1030,7 +1073,7 @@ func (a *App) whichKey(w int) []string {
 			out = append(out, a.th.Popup.Render(fit(sb.String(), w)))
 		}
 		if shown < len(es) {
-			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s ? lists them all", len(es)-shown, keymap.Display(a.d.Keys.Prefix))), w)))
+			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s lists them all", len(es)-shown, orDefault(boundKey(a.d.Keys, ctx, "help"), "the help"))), w)))
 		}
 		return out
 	}
@@ -1146,15 +1189,7 @@ func (a *App) contextHintPairs() []string {
 	if p := a.configuredHints(); p != nil {
 		return p
 	}
-	pre := keymap.Display(a.d.Keys.Prefix)
-	k := func(action string) string {
-		for _, b := range a.d.Keys.Bindings(a.context()) {
-			if b.Action == action {
-				return pre + " " + keymap.Display(b.Key)
-			}
-		}
-		return pre + " ?"
-	}
+	k := func(action string) string { return boundKey(a.d.Keys, a.context(), action) } // "" = no key: renderHints leaves it out
 	var pairs []string
 	switch a.context() {
 	case keymap.Grid:
@@ -1200,13 +1235,17 @@ func (a *App) contextHintPairs() []string {
 			if a.context() == keymap.Global {
 				pairs = t.viewKeys()
 			}
+		case *builderTab:
+			if a.context() == keymap.Editor { // run is on the line above the SQL
+				pairs = []string{k("set_limit"), "limit", k("toggle_results"), "results", k("cancel_query"), "cancel"}
+			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {
 				pairs = []string{"↵", "send"}
 			}
 		}
 	}
-	return append(pairs, pre+" ?", "help")
+	return append(pairs, k("help"), "help")
 }
 
 // withFillers tops up a status line that the focused frame's hints left with only help: the keys that
@@ -1229,6 +1268,9 @@ func (a *App) renderHints(pairs []string) string {
 	bar, label := a.th.StatusBar, a.th.on(a.th.StatusBar, a.th.Dim)
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i] == "" {
+			continue
+		}
 		parts = append(parts, a.th.chip(pairs[i])+label.Render(" "+pairs[i+1]))
 	}
 	return strings.Join(parts, bar.Render("  "))

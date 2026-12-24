@@ -7,9 +7,20 @@ import (
 )
 
 func (s *Server) format(r *http.Request) (any, error) {
-	var req struct{ Text, Mode, Dialect, IndentType string }
+	var req struct{ Text, Mode, Dialect, IndentType, Session string } // Session: read strings as that session does
 	if err := decode(r, &req); err != nil {
 		return nil, err
+	}
+	if req.Dialect == "mongo" || req.Dialect == "redis" { // as the terminal
+		return nil, bad("beautify works on SQL editors only")
+	}
+	s.mu.Lock()
+	ss := s.sessions[req.Session]
+	s.mu.Unlock()
+	if ss != nil {
+		if caps := ss.o.Sess.Caps(); caps.Dialect == req.Dialect {
+			req.Dialect = caps.Lexer()
+		}
 	}
 	switch req.Mode {
 	case "beautify":

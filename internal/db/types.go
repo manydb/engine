@@ -121,6 +121,7 @@ type Column struct {
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	ServerText   bool   `json:"-"`          // ClickHouse: a type that the client cannot read, so its cells show the server's own text
+	Shown        string `json:"-"`          // Oracle: the expression that shows a value of a user's type, which is read-only here and has no SQL literal
 	FK           *ForeignKey
 }
 
