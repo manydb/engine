@@ -376,7 +376,7 @@ func TestCutValuesSaySo(t *testing.T) {
 			}
 		}
 	}
-	g.W, g.left = 25, 0 // the gutter, id, city, and what is left of amount
+	g.W, g.left = 26, 0 // the gutter, id, city, and what is left of amount
 	if got := strings.Split(ansi.Strip(g.View(Theme{}, false)), "\n")[1]; !strings.HasSuffix(got, "│10…") {
 		t.Errorf("%q", got)
 	}
