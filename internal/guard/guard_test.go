@@ -724,3 +724,23 @@ func TestMaskMongoOtherNames(t *testing.T) {
 		}
 	}
 }
+
+// The order of the fields is part of a MongoDB document, so masking one must leave the others where they are.
+func TestMaskedDocumentKeepsItsText(t *testing.T) {
+	rules, err := ParseRules([]string{"email", "p.k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const m = `"` + Masked + `"`
+	for doc, want := range map[string]string{
+		`{"z":1, "email" : {"b":[1,2]} ,"a":{"y":1.50,"b":"<é>"}}`:     `{"z":1, "email" : ` + m + ` ,"a":{"y":1.50,"b":"<é>"}}`,
+		`{"z":[{"email":"x"},{"b":2,"email":null,"a":1}],"email":1e3}`: `{"z":[{"email":` + m + `},{"b":2,"email":null,"a":1}],"email":` + m + `}`,
+		`{"b":{"email":-12.5,"a":true},"\u0065mail":false}`:            `{"b":{"email":` + m + `,"a":true},"\u0065mail":` + m + `}`,
+		`[{"email":[ ]},"email"]`:                                      `[{"email":` + m + `},"email"]`,
+		`{"z":1,"a":2}`:                                                `{"z":1,"a":2}`, `"email"`: `"email"`, `not json`: `not json`,
+	} {
+		if got := maskDoc(rules, doc, "", "t", true); got != want {
+			t.Errorf("%s\n got %s\nwant %s", doc, got, want)
+		}
+	}
+}
