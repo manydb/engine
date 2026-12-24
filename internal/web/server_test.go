@@ -21,6 +21,7 @@ type fakeSess struct {
 	plan func(explain string) string // the answer to an EXPLAIN
 	db.Session
 	docs    string // each row's document
+	photo   []byte // the value of the third row, when it is not nil
 	applied [][]db.Statement
 	changes []db.Change
 	execs   []string
@@ -91,9 +92,13 @@ func (f *fakeSess) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	if f.docs != "" {
 		docs = []string{f.docs, f.docs, f.docs}
 	}
+	photo := []byte{0xde, 0xad}
+	if f.photo != nil {
+		photo = f.photo
+	}
 	return &db.Result{
 		Columns: []db.ResultColumn{{Name: "id", Type: "int"}, {Name: "name", Type: "text"}},
-		Rows:    [][]any{{int64(1), "ann"}, {int64(2), nil}, {int64(3), []byte{0xde, 0xad}}},
+		Rows:    [][]any{{int64(1), "ann"}, {int64(2), nil}, {int64(3), photo}},
 		HasRows: true, Docs: docs,
 	}, nil
 }

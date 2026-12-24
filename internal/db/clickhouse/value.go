@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/shopspring/decimal"
 
 	"manydb/internal/db"
@@ -84,7 +85,7 @@ func jsonValue(rv reflect.Value, typ string) any {
 		if rv.IsNil() {
 			return nil
 		}
-		if _, ok := rv.Interface().(json.Marshaler); ok && rv.Elem().Kind() == reflect.Struct { // JSON, big.Int
+		if _, ok := rv.Interface().(*big.Int); ok && rv.Kind() == reflect.Pointer {
 			break
 		}
 		rv = rv.Elem()
@@ -98,6 +99,15 @@ func jsonValue(rv reflect.Value, typ string) any {
 			return x
 		}
 		return x.String()
+	case big.Int: // a field of a tuple
+		return jsonValue(reflect.ValueOf(&x), typ)
+	case ch.JSON:
+		return jsonValue(reflect.ValueOf(jsonPaths(x)), typ)
+	case ch.Variant: // and Dynamic: the type is that of this one value
+		if unread(x) != "" {
+			return unread(x)
+		}
+		return jsonValue(reflect.ValueOf(x.Any()), x.Type())
 	case time.Time:
 		if strings.Contains(typ, "DateTime") {
 			return x.Format("2006-01-02 15:04:05.999999999")
@@ -125,12 +135,28 @@ func jsonValue(rv reflect.Value, typ string) any {
 		if f := rv.Float(); math.IsNaN(f) || math.IsInf(f, 0) { // not JSON numbers
 			return fmt.Sprint(f)
 		}
-	case reflect.Struct:
-		if rv.CanAddr() { // the JSON type marshals itself through its pointer only
-			return rv.Addr().Interface()
-		}
 	}
 	return rv.Interface()
+}
+
+// unread stands for a value whose type only the value names (a Dynamic), and is one the client cannot decode; else "".
+func unread(v ch.Variant) string {
+	if t := v.Type(); !strings.Contains(t, "Tuple(") && !strings.Contains(t, "Map(") || readable(t) == nil {
+		return ""
+	}
+	return "(" + v.Type() + ": not shown)"
+}
+
+// jsonPaths is the object of a JSON value. The client leaves out what it could not decode.
+func jsonPaths(j ch.JSON) map[string]any {
+	out := ch.NewJSON()
+	for path, v := range j.ValuesByPath() {
+		if x, ok := v.(ch.Variant); ok && unread(x) != "" {
+			v = unread(x)
+		}
+		out.SetValueAtPath(path, v)
+	}
+	return out.NestedMap()
 }
 
 // rowCol is a column that SELECT * returns.
@@ -168,6 +194,16 @@ func isContainer(t string) bool {
 // ClickHouse's spelling of one.
 func keyValue(col, typ string, v any) any {
 	t, q := baseType(typ), dialect.Quote(col)
+	if as := readAs(col, typ); v == nil {
+		return nil
+	} else if strings.HasPrefix(as, "toString(") {
+		return db.Match{Pre: as + " = ", Val: v}
+	} else if strings.HasPrefix(as, "if(") {
+		return db.Match{Pre: "toString(" + q + ") = ", Val: v}
+	}
+	if s, ok := v.(string); ok && strings.HasPrefix(t, "JSON") { // = takes every JSON for the same; the server's text has \/ and some numbers in quotes
+		return db.Match{Pre: "replaceAll(replaceAll(toString(" + q + `), '\\/', '/'), '"', '') = `, Val: strings.ReplaceAll(s, `"`, "")}
+	}
 	switch x := v.(type) {
 	case time.Time:
 		switch {
@@ -187,19 +223,23 @@ func keyValue(col, typ string, v any) any {
 		if !isContainer(t) {
 			break
 		}
-		get := ", " + dialect.Literal(t) + ")"
+		as, end := "", ""                                                                                          // of both sides
+		if strings.Contains(t, "Nullable(") && (strings.Contains(t, "Tuple(") || strings.Contains(t, "Nested(")) { // a tuple with a NULL equals nothing
+			as, end = "toString(", ")"
+		}
+		get := ", " + dialect.Literal(t) + ")" + end
 		if strings.HasPrefix(t, "Map(") { // the client reads a map without its order
 			if m, ok := mapExpr(t, x); ok {
 				return db.Match{Pre: "mapSort(" + q + ") = mapSort(" + m + ")"}
 			}
-			return db.Match{Pre: "mapSort(" + q + ") = mapSort(JSONExtract(", Val: x, Post: get + ")"}
+			return db.Match{Pre: as + "mapSort(" + q + ")" + end + " = " + as + "mapSort(JSONExtract(", Val: x, Post: get + ")"}
 		}
 		var list []json.RawMessage
 		if strings.HasPrefix(t, "Array(") && json.Unmarshal([]byte(x), &list) == nil {
 			// JSONExtract answers [] for what it cannot read: the length keeps that from matching another row
 			get += fmt.Sprintf(" AND length(%s) = %d", q, len(list))
 		}
-		return db.Match{Pre: q + " = JSONExtract(", Val: x, Post: get}
+		return db.Match{Pre: as + q + end + " = " + as + "JSONExtract(", Val: x, Post: get}
 	}
 	return v
 }

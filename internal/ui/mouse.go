@@ -462,6 +462,9 @@ func (t *tableTab) saveWidths() {
 // column with the one that was dragged: one that is just what the column has by itself was not chosen.
 func (t *tableTab) restoreWidths() {
 	for i := range t.grid.Cols {
+		if c := t.grid.Cols[i]; c.PK && t.ws.a.d.State.Table(t.stateKey()).ColWidths[c.Name] == c.Width-1 {
+			continue // that version gave a key no room for its ⚷
+		}
 		if w := clamp(t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name], 0, 120); w > 0 && w != t.grid.Cols[i].Width {
 			t.grid.Cols[i].Width, t.grid.Cols[i].Sized = max(w, 4), true
 		}

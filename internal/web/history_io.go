@@ -13,7 +13,7 @@ func (s *Server) exportHistory(r *http.Request) (any, error) {
 	if s.o.Hist == nil || q.Get("conn") == "" {
 		return nil, bad("conn is required")
 	}
-	l, err := s.o.Hist.List(q.Get("conn"), q.Get("q"), 0)
+	l, err := s.o.Hist.List(s.connName(r, q.Get("conn")), q.Get("q"), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (s *Server) importHistory(r *http.Request) (any, error) {
 		}
 		entries = append(entries, e)
 	}
-	n, err := s.o.Hist.AppendAll(req.Conn, entries) // in time order, without the entries that are already there
+	n, err := s.o.Hist.AppendAll(s.connName(r, req.Conn), entries) // in time order, without the entries that are already there
 	if err != nil {
 		return nil, err
 	}

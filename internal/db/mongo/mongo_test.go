@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dop251/goja"
-	"github.com/dop251/goja/ast"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"manydb/internal/config"
@@ -359,14 +357,9 @@ func TestParseDoc(t *testing.T) {
 			t.Errorf("%s: accepted as %v", b, d)
 		}
 	}
-	// the AST check alone rejects the code, independent of db.MongoPlainDocument
-	for i, b := range bad {
-		if i >= 4 && i < 7 || i == len(bad)-1 { // server-side JS and arrays are refused after parsing
-			continue
-		}
-		if prg, err := goja.Parse("", "("+b+"\n)"); err == nil && len(prg.Body) == 1 && db.MongoPlainValue(prg.Body[0].(*ast.ExpressionStatement).Expression) {
-			t.Errorf("%s: AST check accepted it", b)
-		}
+	d, err = rawFilter("{name: \"wait for it\", 'function': /while/, t: 'a => `b`', e: \"\\u00e9\"}")
+	if err != nil || d[0].Value != "wait for it" || d[1].Key != "function" || d[2].Value != "a => `b`" || d[3].Value != "é" {
+		t.Errorf("words of a script inside values: %v %v", d, err)
 	}
 }
 
