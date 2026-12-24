@@ -42,10 +42,10 @@ var shownFilters = []struct {
 	{"duckdb", "", "", []string{
 		`CREATE TYPE mood AS ENUM ('a', 'b')`,
 		`CREATE TABLE T (id INTEGER, l VARCHAR[], s STRUCT(a INTEGER, "b c" VARCHAR), m MAP(VARCHAR, INTEGER), mi MAP(INTEGER, DOUBLE), f FLOAT[], d DATE[], ts TIMESTAMP[], b BLOB[], h HUGEINT[], dc DECIMAL(10,2)[], u UNION(n INTEGER, s VARCHAR),
-			ar INTEGER[2], ub UBIGINT[], e mood[], nn STRUCT(x INTEGER[], y MAP(VARCHAR, VARCHAR[])), iv INTERVAL[], bi BIT[])`,
+			ar INTEGER[2], ub UBIGINT[], e mood[], fl FLOAT, db DOUBLE, dl DOUBLE[], fa FLOAT[2], fs STRUCT("it's" FLOAT, "c ""d" DOUBLE[]), fm MAP(FLOAT, FLOAT), fu UNION(n FLOAT, s VARCHAR), fn STRUCT(x MAP(VARCHAR, FLOAT[]))[], nn STRUCT(x INTEGER[], y MAP(VARCHAR, VARCHAR[])), iv INTERVAL[], bi BIT[])`,
 		`INSERT INTO T VALUES (1, ['a', 'it''s "q" \ / é', NULL, E'n\nl\t'], {'a': 1, 'b c': 'x'}, MAP{'k': 1, 'a': 2}, MAP{2: 0.1, 1: 1e30}, [0.1, 1.5, 1e-7, 1], ['2024-01-02'], ['2024-01-02 03:04:05.12'], ['\x00\xFFab'::BLOB], [170141183460469231731687303715884105727, 1], [1.5, 2.25], 3,
-			[1, 2], [18446744073709551615], ['a'], {'x': [1, NULL], 'y': MAP{'q': ['z']}}, [INTERVAL 1 DAY], ['101'::BIT])`,
-		`INSERT INTO T VALUES (2, [], {'a': NULL, 'b c': NULL}, MAP{}, MAP{}, [], [], [], [], [], [], 'q'::VARCHAR, [NULL, 3], [], [], {'x': [], 'y': MAP{}}, [], [])`,
+			[1, 2], [18446744073709551615], ['a'], 0.1, 0.1, [0.1, 'nan', 1e16], [16777216, 1e16], {'it''s': 0.7, 'c "d': [1e-7, NULL]}, MAP{0.1::FLOAT: 0.2::FLOAT}, 0.7::FLOAT, [{'x': MAP{'k': [0.1, NULL]}}, NULL], {'x': [1, NULL], 'y': MAP{'q': ['z']}}, [INTERVAL 1 DAY], ['101'::BIT])`,
+		`INSERT INTO T VALUES (2, [], {'a': NULL, 'b c': NULL}, MAP{}, MAP{}, [], [], [], [], [], [], 'q'::VARCHAR, [NULL, 3], [], [], 3.4e38, 1e21, ['inf', '-inf', 1e21, -0.0], [NULL, 3.4e38], {'it''s': 'nan', 'c "d': NULL}, MAP{}, 'q'::VARCHAR, [], {'x': [], 'y': MAP{}}, [], [])`,
 		`INSERT INTO T (id) VALUES (3)`}, nil, true, [][4]string{
 		{"l", "=", "[]", "[2]"}, {"m", "=", ` {"k": 1, "a": 2} `, "[1]"}, {"f", "=", "[0.1, 1.5, 1e-7, 1]", "[1]"}, {"l", ">", `["Z"]`, "[1]"}, {"dc", "BETWEEN", "[1] AND [2]", "[1]"}, {"s", "=", `{'a': 1, 'b c': x}`, "[1]"},
 		{"", "=", `{"k":1,"a":2}`, "[1]"}}},

@@ -3,6 +3,8 @@ package ui
 import (
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"manydb/internal/db"
@@ -131,5 +133,20 @@ func TestDuplicateInAResultKeepsTheOtherColumns(t *testing.T) {
 	h.want("not duplicated: the columns that are not in the result could not be read")
 	if len(inserts()) != 0 {
 		t.Errorf("%+v", inserts())
+	}
+}
+
+// #902: SELECT * leaves an INVISIBLE column out, so a copy of the row needs it read by name.
+func TestDuplicateReadsInvisibleColumns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	tt := h.a.ws().tab().(*tableTab)
+	tt.cols = slices.Clone(tt.cols)
+	tt.cols[len(tt.cols)-1].Invisible = true
+	h.prefix("D")
+	h.want("duplicated 1 row(s)")
+	if got := strings.Join(h.fake.lastQuery.Columns, ","); got != "id,name,email" {
+		t.Errorf("read %q", got)
 	}
 }

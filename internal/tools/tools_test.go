@@ -99,8 +99,8 @@ func TestFakeRows(t *testing.T) {
 		{Name: "name", Type: "text"}, {Name: "ok", Type: "boolean"}, {Name: "price", Type: "numeric(8,2)"},
 		{Name: "at", Type: "timestamp with time zone"}, {Name: "j", Type: "jsonb"}, {Name: "n", Type: "bigint"},
 	}
-	rows := FakeRows("postgres", cols, 3, 7)
-	if len(rows) != 3 || FakeRows("postgres", cols, 3, 7)[2].Set[1].Val != rows[2].Set[1].Val {
+	rows := fakeRows("postgres", cols, 3, 7)
+	if len(rows) != 3 || fakeRows("postgres", cols, 3, 7)[2].Set[1].Val != rows[2].Set[1].Val {
 		t.Fatalf("%+v", rows)
 	}
 	set := rows[1].Set
@@ -123,7 +123,7 @@ func TestFakeRows(t *testing.T) {
 
 func TestFakeRowsRespectIntegerRange(t *testing.T) {
 	cols := []db.Column{{Name: "id", Type: "tinyint", PK: true}, {Name: "v", Type: "tinyint"}, {Name: "p", Type: "point"}}
-	for _, r := range FakeRows("postgres", cols, 100, 3) {
+	for _, r := range fakeRows("postgres", cols, 100, 3) {
 		for _, kv := range r.Set[:2] {
 			if n, ok := kv.Val.(int64); !ok || n < 0 || n > 127 {
 				t.Fatalf("%s = %v is out of range for tinyint", kv.Col, kv.Val)
@@ -133,7 +133,7 @@ func TestFakeRowsRespectIntegerRange(t *testing.T) {
 			t.Fatalf("a point column is not an integer: %v", r.Set[2].Val)
 		}
 	}
-	a, b := FakeRows("postgres", []db.Column{{Name: "id", Type: "int", PK: true}}, 5, 1), FakeRows("postgres", []db.Column{{Name: "id", Type: "int", PK: true}}, 5, 2)
+	a, b := fakeRows("postgres", []db.Column{{Name: "id", Type: "int", PK: true}}, 5, 1), fakeRows("postgres", []db.Column{{Name: "id", Type: "int", PK: true}}, 5, 2)
 	if a[0].Set[0].Val == b[0].Set[0].Val || a[0].Set[0].Val == int64(1) {
 		t.Errorf("PKs should start away from 1 and differ by seed: %v %v", a[0].Set[0].Val, b[0].Set[0].Val)
 	}

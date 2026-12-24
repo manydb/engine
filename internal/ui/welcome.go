@@ -1071,8 +1071,8 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  " + th.chips(k(keymap.Grid, "filters"), "filter rows", k(g, "safe_mode"), "safe mode"),
 			"",
 			" " + th.Section.Render("Files"),
-			"  " + th.Dim.Render("~/.config/manydb/connections.toml"),
-			"  " + th.Dim.Render("~/.config/manydb/config.toml   keys and prefix"),
+			"  " + th.Dim.Render(shownPath(w.a.d.ConnPath, sideW-6)),
+			"  " + th.Dim.Render(shownPath(w.a.cfgPath(), sideW-24)+"   keys and prefix"),
 			"  " + th.Dim.Render("manydb -keys prints your bindings"),
 		}
 		side := frame(th, "Quick start", "", strings.Join(qs, "\n"), sideW, bodyH, false)

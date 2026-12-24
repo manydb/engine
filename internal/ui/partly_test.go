@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"manydb/internal/db"
@@ -38,6 +39,13 @@ func TestPartlySavedCommitKeepsOnlyTheRest(t *testing.T) {
 	h.run("commit")
 	h.want("2 of 4 changes saved, 2 still pending")
 	h.want("E11000")
+	hist, _ := h.a.d.Hist.List("shop", "", 0)
+	if len(hist) != 2 || !hist[0].Partial || !hist[1].Partial || !strings.Contains(hist[1].SQL, "DELETE") || !strings.Contains(hist[0].SQL, "NEW") {
+		t.Errorf("the history of what was saved: %+v", hist)
+	}
+	if l := h.a.ws().console.Lines(); len(l) < 4 || l[len(l)-4].Failed || !l[len(l)-3].Failed || l[len(l)-2].Failed || !l[len(l)-1].Failed {
+		t.Errorf("console: %+v", l)
+	}
 	h.press("esc")
 	left := g.Changes(tab.ref)
 	if len(left) != 2 || left[0].Kind != db.Update || db.FormatValue(left[0].Key[0].Val) != kept || left[0].Set[0].Val != "edited" || left[1].Kind != db.Insert ||

@@ -332,6 +332,19 @@ func homePath(p string) string {
 	return p
 }
 
+// shownPath is p for a line of w cells: ~ for the home folder, and the end of one that is too long.
+func shownPath(p string, w int) string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if rest, ok := strings.CutPrefix(p, h+string(filepath.Separator)); ok {
+			p = "~" + string(filepath.Separator) + rest
+		}
+	}
+	if over := width(p) - w; over > 0 {
+		p = ansi.TruncateLeft(p, over+1, "…")
+	}
+	return p
+}
+
 // ifFree runs run, after an overwrite confirm when any of paths already exists.
 func (a *App) ifFree(run func() tea.Cmd, paths ...string) tea.Cmd {
 	taken := ""

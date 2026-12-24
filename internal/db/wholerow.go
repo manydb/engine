@@ -90,6 +90,19 @@ func RestColumns(caps Capabilities, cols []Column, shown []ResultColumn) bool {
 	})
 }
 
+// WholeColumns is the RowQuery.Columns that reads all of cols: their names when one is INVISIBLE, because SELECT * leaves it
+// out, else none.
+func WholeColumns(cols []Column) []string {
+	if !slices.ContainsFunc(cols, func(c Column) bool { return c.Invisible }) {
+		return nil
+	}
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.Name
+	}
+	return names
+}
+
 // ReadWhole reads rows of a query on one table again, by the table's key and with all of its columns; shown are the names of
 // the columns that rows have. at is as for WholeRows: -1 for a row that is gone, or no longer has the values it was read with.
 func ReadWhole(ctx context.Context, sess Session, ref ObjRef, cols []Column, shown []string, rows [][]any) (full *Result, at []int, err error) {
@@ -117,7 +130,7 @@ func ReadWhole(ctx context.Context, sess Session, ref ObjRef, cols []Column, sho
 				fs.Filters = append(fs.Filters, EqualFilter(dialect, KeyVal{Col: k, Val: r[place[i]]}))
 			}
 		}
-		res, err := sess.Rows(ctx, RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: key, AsStored: true})
+		res, err := sess.Rows(ctx, RowQuery{ObjRef: ref, Filters: fs, Columns: WholeColumns(cols), Limit: len(part) + 1, Key: key, AsStored: true})
 		if err != nil {
 			return nil, nil, err
 		}
