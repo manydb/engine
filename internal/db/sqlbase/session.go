@@ -375,7 +375,7 @@ func (s *Session) filterCols(ctx context.Context, q db.RowQuery) ([]string, erro
 	}
 	var names []string
 	for _, c := range cols {
-		if s.E.Searchable == nil || s.E.Searchable(c.Type) {
+		if c.Shown == "" && (s.E.Searchable == nil || s.E.Searchable(c.Type)) {
 			names = append(names, c.Name)
 		}
 	}
