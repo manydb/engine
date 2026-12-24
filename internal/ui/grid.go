@@ -712,6 +712,7 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 		}
 	}
 	var out []db.Change
+	firsts := g.firsts()
 	for _, r := range g.changed() {
 		key := func() []db.KeyVal {
 			kv := make([]db.KeyVal, len(keyCols))
@@ -723,25 +724,71 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 		switch {
 		case r.State == rowNew:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
 			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: append(set, r.Rest...), Like: r.Doc})
 		case r.State == rowDeleted:
 			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
 		case len(r.Dirty) > 0:
 			var set []db.KeyVal
-			for c := range g.Cols {
-				if r.Dirty[c] {
-					set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
-				}
+			sent, _ := g.sent(r, firsts)
+			for _, c := range sent {
+				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
 			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
 		}
 	}
 	return out
+}
+
+// firsts has for each column the first one of its name, or is nil when no name is there twice (SELECT name, * FROM ...).
+func (g *Grid) firsts() []int {
+	at, out := map[string]int{}, make([]int, len(g.Cols))
+	for i, c := range g.Cols {
+		if _, ok := at[c.Name]; !ok {
+			at[c.Name] = i
+		}
+		out[i] = at[c.Name]
+	}
+	if len(at) == len(g.Cols) {
+		return nil
+	}
+	return out
+}
+
+// sent lists the changed columns of r in their order, each name once. Of a new row that is a copy, the value that was typed counts,
+// not the copied one beside it. clash is a column that was given two different values, or -1.
+func (g *Grid) sent(r *gridRow, firsts []int) (cols []int, clash int) {
+	clash = -1
+	var at map[int]int // the first column of a name: its place in cols
+	if firsts != nil {
+		at = map[int]int{}
+	}
+	copied := func(c int) bool { // nobody typed it: a DEFAULT in a new row, or what the row behind a copy has
+		return r.State == rowNew && r.Cur[c] == db.Default || c < len(r.Src) && sameValue(r.Cur[c], r.Src[c])
+	}
+	for c := range g.Cols {
+		if !r.Dirty[c] {
+			continue
+		}
+		if firsts != nil {
+			if i, twice := at[firsts[c]]; twice {
+				switch o := cols[i]; {
+				case sameValue(r.Cur[c], r.Cur[o]) || copied(c):
+				case copied(o):
+					cols[i] = c
+				default:
+					clash = c
+				}
+				continue
+			}
+			at[firsts[c]] = len(cols)
+		}
+		cols = append(cols, c)
+	}
+	return cols, clash
 }
 
 // changed lists the rows with pending edits in the order their changes are sent.
@@ -892,7 +939,13 @@ func (g *Grid) edited(r *gridRow, c int) any {
 
 // BadCell is why a changed cell cannot be sent as it is typed.
 func (g *Grid) BadCell() error {
+	firsts := g.firsts()
 	for i, r := range g.Rows {
+		if firsts != nil && len(r.Dirty) > 1 && r.State != rowDeleted {
+			if _, c := g.sent(r, firsts); c >= 0 {
+				return fmt.Errorf("row %d: column %s is in the result twice and was given two different values; make them the same", g.RowOffset+i+1, g.Cols[c].Name)
+			}
+		}
 		for c := range r.Dirty {
 			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
 				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)

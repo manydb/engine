@@ -676,6 +676,57 @@ func TestColumnsGrowWithLaterPages(t *testing.T) {
 	}
 }
 
+// SELECT name, * FROM people has the column name twice: a statement names it once, and two different values for it are refused.
+func TestAColumnThatIsThereTwiceIsSentOnce(t *testing.T) {
+	ref := db.ObjRef{Name: "people"}
+	fresh := func() *Grid {
+		g := &Grid{Editable: true, W: 80, H: 10}
+		g.SetData([]gridCol{{Name: "name"}, {Name: "id", PK: true, Filled: true}, {Name: "name"}, {Name: "email"}}, [][]any{{"a", int64(1), "a", "a@x"}})
+		return g
+	}
+	set := func(g *Grid, row, col int, v any) {
+		t.Helper()
+		if g.row, g.col = row, col; !g.SetCell(v) {
+			t.Fatal("not editable")
+		}
+	}
+	for _, c := range []struct {
+		name string
+		do   func(g *Grid)
+		want string // "" = refused
+	}{
+		{"one copy", func(g *Grid) { set(g, 0, 2, "b") }, "[{name b}]"},
+		{"both the same", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "b"); set(g, 0, 3, "b@x") }, "[{name b} {email b@x}]"},
+		{"two values", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, "c") }, ""},
+		{"a value and NULL", func(g *Grid) { set(g, 0, 0, "b"); set(g, 0, 2, db.Null) }, ""},
+		{"a new row", func(g *Grid) { g.AddRow(); set(g, 1, 2, "b") }, "[{name b}]"},
+		{"a new row with two values", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a row", func(g *Grid) { g.DuplicateRows() }, "[{name a} {email a@x}]"},
+		{"a copy, one changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 2, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, the first changed", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b") }, "[{name b} {email a@x}]"},
+		{"a copy, two values", func(g *Grid) { g.DuplicateRows(); set(g, 1, 0, "b"); set(g, 1, 2, "c") }, ""},
+		{"a copy of a new row", func(g *Grid) { g.AddRow(); set(g, 1, 0, "b"); g.DuplicateRows(); g.row = 1; g.DeleteRows() }, "[{name b} " + fmt.Sprintf("{email %v}]", db.Default)},
+	} {
+		g := fresh()
+		c.do(g)
+		err := g.BadCell()
+		if c.want == "" {
+			if err == nil || !strings.Contains(err.Error(), "column name is in the result twice") {
+				t.Errorf("%s: not refused: %v", c.name, err)
+			}
+			continue
+		}
+		ch := g.Changes(ref)
+		if err != nil || len(ch) != 1 {
+			t.Errorf("%s: %v %v", c.name, err, ch)
+			continue
+		}
+		if got := fmt.Sprint(ch[0].Set); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
 // #754: the header of a sorted column shows its arrow, whatever else there is to show in it.
 func TestSortArrowIsNeverCut(t *testing.T) {
 	head := func(g *Grid) string {
