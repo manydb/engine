@@ -79,3 +79,57 @@ func TestE2EDataDiffAsksBeforeItDeletes(t *testing.T) {
 		})
 	}
 }
+
+// A data diff that MongoDB stops half way: the open collection shows what was saved, and a complete one says what it did (#917).
+func TestE2EDataDiffReloadsTheCollection(t *testing.T) {
+	h := newRealHarness(t, "MANYDB_TEST_URL_MONGODB", "mongodb://manydb:manydb@127.0.0.1:57017/manydb?authSource=admin")
+	h.press("enter")
+	if h.a.ws() == nil {
+		t.Fatalf("connect failed:\n%s", h.screen())
+	}
+	sess := h.a.ws().sess
+	run := func(cmd string) {
+		t.Helper()
+		if _, err := sess.Exec(context.Background(), cmd, 0); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+	}
+	clean := func() {
+		sess.Exec(context.Background(), "db.manydb_e2e_rla.drop()", 0)
+		sess.Exec(context.Background(), "db.manydb_e2e_rlb.drop()", 0)
+	}
+	clean()
+	t.Cleanup(clean)
+	run(`db.manydb_e2e_rla.insertMany([{_id: 1, u: 1, v: "old one"}, {_id: 2, u: 2, v: "old two"}, {_id: 3, u: 7, v: "in the way"}])`)
+	run(`db.manydb_e2e_rla.createIndex({u: 1}, {unique: true})`)
+	run(`db.manydb_e2e_rlb.insertMany([{_id: 1, u: 1, v: "new one"}, {_id: 2, u: 7, v: "new two"}, {_id: 3, u: 7, v: "in the way"}])`)
+	h.prefix("r")
+	h.prefix("alt+h")
+	h.press("/")
+	h.typeText("manydb_e2e_rla")
+	h.press("enter", "enter")
+	h.want("old one")
+	diff := func() {
+		t.Helper()
+		names, refs := h.a.ws().tableChoices()
+		h.run("data_diff")
+		for _, n := range names {
+			switch refs[n].Name {
+			case "manydb_e2e_rla":
+				setField(t, h, "from", n)
+			case "manydb_e2e_rlb":
+				setField(t, h, "to", n)
+			}
+		}
+		h.press("enter", "enter")
+	}
+	diff()
+	h.want("1 of 2 changes saved, 1 not saved")
+	h.press("esc")
+	h.want("new one")
+	h.want("old two")
+	run(`db.manydb_e2e_rlb.updateOne({_id: 2}, {$set: {u: 5}})`)
+	diff()
+	h.want("data diff: 1 updated")
+	h.want("new two")
+}

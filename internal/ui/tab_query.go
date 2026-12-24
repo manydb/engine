@@ -97,6 +97,7 @@ type queryTab struct {
 	at       db.Stmt           // the statement sent last
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
+	writes   []string          // statements that wrote, which the tabs of their tables have not heard of yet (noteWrite)
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
 	moved    bool              // a statement changed what table names mean on pin (db.MovesNames)
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
@@ -799,6 +800,7 @@ func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 		delete(t.loading, "schema:"+m.schema)
 	case queryDoneMsg:
 		pinNote := t.adoptPin(m)
+		t.noteWrite(m)
 		if m.batch != t.batch {
 			m.pinned = nil // adoptPin closed it
 			m.drop()
@@ -806,9 +808,10 @@ func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 				t.status = "cancelled, but see the message"
 				t.ws.a.errorDialog("The cancel came too late", errors.New(note))
 			}
-			return nil
+			return t.tellWrites()
 		}
-		return tea.Batch(pinNote, t.statementDone(m))
+		done := t.statementDone(m)
+		return tea.Batch(pinNote, done, t.tellWrites())
 	case pageDoneMsg:
 		return t.pageDone(m)
 	default:
@@ -984,7 +987,7 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave(), t.ws.keepTabs())
 }
 
 // autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.

@@ -472,7 +472,7 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		err := backup.Ended(ctx, cmd, restore, backup.Run(ctx, cmd, d.add))
 		stop()
 		if restore { // also after an error: a part may be there
-			report(func() tea.Cmd { w.forget(nil); return w.sb.load() })
+			report(func() tea.Cmd { w.forget(nil); return tea.Batch(w.sb.load(), w.rowsChanged(nil, anyTable)) })
 		}
 		switch {
 		case err == nil:

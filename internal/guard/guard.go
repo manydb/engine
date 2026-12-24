@@ -162,6 +162,14 @@ func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, err
 	return nil, nil
 }
 
+// TableSpec forwards db.TableSpecer. Every session claims it, because nil is a valid answer.
+func (s *session) TableSpec(ctx context.Context, ref db.ObjRef) (*db.TableSpec, error) {
+	if r, ok := s.Session.(db.TableSpecer); ok {
+		return r.TableSpec(ctx, ref)
+	}
+	return nil, nil
+}
+
 // ColumnDetails forwards db.ColumnDetailer. Every session claims it, because nil is a valid answer.
 func (s *session) ColumnDetails(ctx context.Context, ref db.ObjRef) (map[string]db.ColumnProps, error) {
 	if r, ok := s.Session.(db.ColumnDetailer); ok {
@@ -268,7 +276,7 @@ func (c *cursor) Next(ctx context.Context, limit int) (*db.Result, error) {
 	start := time.Now()
 	res, err := c.Cursor.Next(ctx, limit)
 	if err != nil {
-		return nil, err // nothing was shown; the statement runs again and is logged then
+		return nil, c.s.maskError(err, c.stmt) // nothing was shown; the statement runs again and is logged then
 	}
 	if aerr := c.s.audit("fetch", c.stmt, start, int64(len(res.Rows)), nil); aerr != nil {
 		c.Close()
@@ -292,6 +300,7 @@ func (s *session) mask(ctx context.Context, stmt string, res *db.Result) {
 	if len(s.rules) > 0 {
 		dialect := s.Session.Caps().Dialect
 		lexer := s.Session.Caps().Lexer()
+		s.maskPrinted(stmt, res)
 		schema, table, known := db.EditableSelect(stmt, lexer)
 		known = known && s.certain(ctx, table)
 		maskResult(s.rules, res, schema, table, known, dialect == "elasticsearch")
@@ -330,7 +339,7 @@ func (s *session) exec(ctx context.Context, stmt string, run func() (*db.Result,
 	}
 	start := time.Now()
 	res, err := run()
-	err = Because(ctx, err)
+	err = Because(ctx, s.maskError(err, stmt))
 	var n int64
 	if res != nil {
 		n = res.Affected
@@ -382,7 +391,8 @@ func (s *session) Count(ctx context.Context, q db.RowQuery, estimate bool) (db.C
 	if err := s.refuseRows(ctx, q); err != nil {
 		return db.Count{}, err
 	}
-	return s.Session.Count(ctx, q, estimate)
+	n, err := s.Session.Count(ctx, q, estimate)
+	return n, s.maskError(err, s.asked(q))
 }
 
 func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
@@ -391,7 +401,7 @@ func (s *session) Rows(ctx context.Context, q db.RowQuery) (*db.Result, error) {
 	}
 	res, err := s.Session.Rows(ctx, q)
 	if err != nil {
-		return nil, err
+		return nil, s.maskError(err, s.asked(q))
 	}
 	s.maskRows(ctx, q, res)
 	return res, nil
@@ -409,15 +419,37 @@ func (s *session) maskRows(ctx context.Context, q db.RowQuery, res *db.Result) {
 	}
 }
 
+// asked is what the filters of q compare, as a statement.
+func (s *session) asked(q db.RowQuery) string {
+	parts, mark := []string{"SELECT 1 WHERE 1 = 1"}, `"`
+	if s.Session.Caps().Dialect == "mysql" {
+		mark = "`"
+	}
+	for _, f := range q.Filters.Active() {
+		if f.Column == db.RawColumn {
+			parts = append(parts, "("+f.Value+")")
+		} else if f.Column != db.AnyColumn {
+			parts = append(parts, mark+strings.ReplaceAll(f.Column, mark, mark+mark)+mark+" = 1")
+		}
+	}
+	return strings.Join(parts, " AND ")
+}
+
 // StreamRows forwards db.RowStreamer. Every session claims it, because db.ErrNoStream is a valid answer.
 func (s *session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.Result) error) error {
 	if err := s.refuseRows(ctx, q); err != nil {
 		return err
 	}
-	return db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
+	var own error // of each, which is not the server's
+	err := db.StreamRows(ctx, s.Session, q, func(res *db.Result) error {
 		s.maskRows(ctx, q, res)
-		return each(res)
+		own = each(res)
+		return own
 	})
+	if own != nil {
+		return err
+	}
+	return s.maskError(err, s.asked(q))
 }
 
 // Plan refuses an edit that depends on a masked value: a row identified by one (the WHERE would compare with the
@@ -479,7 +511,11 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 		}
 	}
 	start := time.Now()
-	err := s.Session.Apply(ctx, stmts)
+	texts := make([]string, len(stmts))
+	for i, st := range stmts {
+		texts[i] = st.Text
+	}
+	err := s.maskError(s.Session.Apply(ctx, stmts), texts...)
 	s.audit("apply", text, start, 0, err)
 	return err
 }

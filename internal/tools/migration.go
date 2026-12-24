@@ -161,7 +161,7 @@ func (m *Migration) Text(down bool) string {
 			line("A column that is added back goes to the end of its table.")
 		} else if m.dialect == "postgres" { // CockroachDB, where a constraint comes back as an index, has a mark for it
 			line("A column that is added back goes to the end of its table, a primary key may get its default name.")
-		} else {
+		} else if m.dialect != "clickhouse" {
 			line("A column that is added back goes to the end of its table, a unique constraint comes back as a unique index, a primary key may get its default name.")
 		}
 	}

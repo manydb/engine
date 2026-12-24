@@ -402,7 +402,7 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			t.discardStructure() // the server has the changes now: should the reload fail, a second commit must not send them again
 			t.cols, t.structLoaded = nil, false
 			t.ws.forget(&t.ref)
-			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
+			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.rowsChanged(t, oneTable(t.ref)), t.ws.a.did("structure of %s saved", name))
 		})
 	}
 	old := t.oldDef()
