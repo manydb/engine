@@ -55,7 +55,10 @@ func check(t *testing.T, name string, s db.Session, clean *session) {
 		return res.Rows[0][0]
 	}
 	for _, v := range ruleValues {
-		q := db.Bind("UPDATE rule_values SET v = :v WHERE id = 1", "colon", map[string]string{"v": v}, s.Caps().Lexer())
+		q, err := db.Bind("UPDATE rule_values SET v = :v WHERE id = 1", "colon", map[string]string{"v": v}, s.Caps().Lexer())
+		if err != nil {
+			t.Fatal(err)
+		}
 		joined := strings.Contains(s.Caps().Strings, db.LexMultibyte) && !strings.Contains(q, "_utf8mb4") && strings.ContainsAny(v, "中ü") // the user's character set: the bytes are read in it
 		if _, err := s.Exec(t.Context(), q, 0); err != nil && !joined {
 			t.Errorf("%s: %s: %v", name, q, err)

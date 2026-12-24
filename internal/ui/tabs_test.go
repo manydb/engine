@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"manydb/internal/config"
+	"manydb/internal/store"
 )
 
 func TestM15MoveTab(t *testing.T) {
@@ -107,6 +108,61 @@ func TestM4AutoSaveTabsRoundTrip(t *testing.T) {
 		}
 		if len(texts) != tc.want || tc.want > 0 && texts[0] != "select 1" {
 			t.Fatalf("%s: restored %v", tc.mode, texts)
+		}
+	}
+}
+
+// Two terminals on one connection (#659): the one that quits last keeps what the other one saved.
+func TestSavedTabsOfTwoTerminals(t *testing.T) {
+	texts := func(s *store.State) (out []string) {
+		for _, o := range s.OpenTabs("shop") {
+			out = append(out, o.Text)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name, before, a, b, want string
+	}{
+		{"only the first changed it", "draft", " finished", "", "draft finished"},
+		{"only the last changed it", "draft", "", " finished", "draft finished"},
+		{"both changed it", "draft", " one", " two", "draft one|draft two"},
+		{"a new one, and no editor at all", "", "new", "", "new"},
+	} {
+		a, b := newHarness(t, nil), newHarness(t, nil)
+		b.a.d.State, _ = store.LoadState(a.a.d.State.Path)
+		if tc.before != "" {
+			a.a.d.State.SetOpenTabs("shop", []store.OpenTab{{Kind: "sql", Text: tc.before}})
+		}
+		a.connect()
+		b.connect()
+		for _, x := range []struct {
+			h    *harness
+			text string
+		}{{a, tc.a}, {b, tc.b}} {
+			if x.text != "" && tc.before == "" {
+				x.h.prefix("e")
+			}
+			if x.text != "" {
+				x.h.press("ctrl+end")
+				x.h.typeText(x.text)
+			}
+		}
+		a.a.ws().close()
+		b.a.ws().close()
+		if got := strings.Join(texts(a.a.d.State), "|"); got != tc.want {
+			t.Errorf("%s: stored %q, want %q", tc.name, got, tc.want)
+		}
+		if tc.name == "both changed it" { // the second text comes back in a tab, and stays until that is closed
+			c := newHarness(t, nil)
+			c.a.d.State = a.a.d.State
+			c.connect()
+			if n := len(c.a.ws().tabs); n != 2 {
+				t.Fatalf("%d tabs came back", n)
+			}
+			c.a.ws().close()
+			if got := strings.Join(texts(a.a.d.State), "|"); got != tc.want {
+				t.Errorf("after the next start: %q", got)
+			}
 		}
 	}
 }

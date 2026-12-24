@@ -16,7 +16,10 @@ func TestIntegrationBoundValuesUnderEveryStringRule(t *testing.T) {
 			t.Errorf("%s: %s", name, got)
 		}
 		for _, v := range []string{`plain`, `it's`, `a\b`, `end\`, `a\'b`, `''`, `a\\'b`, "new\nline", "über\\'b", "中\\'b", `😀\`} {
-			q := db.Bind("SELECT :v::text", "colon", map[string]string{"v": v}, s.Caps().Lexer())
+			q, err := db.Bind("SELECT :v::text", "colon", map[string]string{"v": v}, s.Caps().Lexer())
+			if err != nil {
+				t.Fatal(err)
+			}
 			if res, err := s.Exec(ctx, q, 0); err != nil || res.Rows[0][0] != v {
 				t.Errorf("%s: %s: %+v %v", name, q, res, err)
 			}

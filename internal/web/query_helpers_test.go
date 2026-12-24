@@ -2,6 +2,7 @@ package web
 
 import (
 	"manydb/internal/config"
+	"manydb/internal/db"
 	"strings"
 	"testing"
 )
@@ -61,5 +62,21 @@ func TestParamFormatOverrideAndCurrentStatement(t *testing.T) {
 	e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "select ${b}", "paramFormat": "brace", "vars": map[string]string{"b": "1"}})
 	if last := e.fake.execs[len(e.fake.execs)-1]; last != "select 1" {
 		t.Fatalf("ran %q", last)
+	}
+}
+
+// A parameter in a place that takes no value stops the whole run, before its first statement.
+func TestParamWithoutAPlace(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	e.fake.capsFn = func() db.Capabilities { return db.Capabilities{Dialect: "mongo", Editor: "mongo"} }
+	before := len(e.fake.execs)
+	code, out := e.call("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "db.a.find({x: :v}); db.a[:v]({})", "confirmed": true, "vars": map[string]string{"v": "drop"}}, "tok")
+	if msg, _ := out["error"].(string); code != 400 || !strings.Contains(msg, "parameter v") || len(e.fake.execs) != before {
+		t.Fatalf("%d %v, ran %q", code, out, e.fake.execs[before:])
+	}
+	e.ok("POST", "/api/sessions/"+id+"/exec", map[string]any{"text": "db.a.find({x: :v})", "vars": map[string]string{"v": `o'neil"`}})
+	if last := e.fake.execs[len(e.fake.execs)-1]; last != `db.a.find({x: "o'neil\""})` {
+		t.Fatalf("ran %s", last)
 	}
 }

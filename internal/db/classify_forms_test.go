@@ -216,7 +216,7 @@ func TestReadOnlyLineEnds(t *testing.T) {
 			t.Errorf("%s: %q: not found", c[0], c[1])
 		}
 	}
-	if got := Bind("SELECT 1 -- a\r, :v", "colon", map[string]string{"v": "7"}, "cql"); got != "SELECT 1 -- a\r, 7" {
+	if got := mustBind("SELECT 1 -- a\r, :v", "colon", map[string]string{"v": "7"}, "cql"); got != "SELECT 1 -- a\r, 7" {
 		t.Errorf("%q", got)
 	}
 }

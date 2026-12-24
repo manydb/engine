@@ -72,7 +72,7 @@ func (a *App) locked() bool {
 	return false
 }
 
-// idleCheck locks the app when the last key is older than lock_after_mins.
+// idleCheck locks the app when the last input is older than lock_after_mins.
 func (a *App) idleCheck(now time.Time) tea.Cmd {
 	m := a.d.Cfg.Security.LockAfterMins
 	if m > 0 && a.passcodeSet() && !a.locked() && !a.term.lastKey.IsZero() && now.Sub(a.term.lastKey) >= time.Duration(m)*time.Minute {
