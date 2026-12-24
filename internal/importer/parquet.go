@@ -163,7 +163,7 @@ func (c pqCol) value(v parquet.Value) any {
 	case parquet.Double:
 		return v.Double()
 	}
-	b := append([]byte(nil), v.Bytes()...) // the reader reuses its buffers
+	b := append([]byte{}, v.Bytes()...) // the reader reuses its buffers; not nil when it is empty, which a driver sends as NULL
 	switch {
 	case strings.HasPrefix(l, "DECIMAL"): // big-endian two's complement
 		n := new(big.Int).SetBytes(b)

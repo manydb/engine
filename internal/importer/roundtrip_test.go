@@ -196,6 +196,64 @@ func TestTextRoundTrip(t *testing.T) {
 	})
 }
 
+// emptyTrips are tables with NULL, empty and one byte in text and binary columns, with and without NOT NULL.
+var emptyTrips = []trip{
+	{"sqlite", "", "", `CREATE TABLE T (id INTEGER PRIMARY KEY, t TEXT, tn TEXT NOT NULL, b BLOB, bn BLOB NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, quote(t), quote(tn), quote(b), quote(bn) FROM T ORDER BY id`},
+	{"duckdb", "", "", `CREATE TABLE T (id INTEGER PRIMARY KEY, t VARCHAR, tn VARCHAR NOT NULL, b BLOB, bn BLOB NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''::BLOB), (2, '', 'x', ''::BLOB, from_hex('00')), (3, 'x', '', from_hex('41'), ''::BLOB)`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, hex(b), hex(bn) FROM T ORDER BY id`},
+	{"postgres", "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b bytea, bn bytea NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''), (2, '', 'x', '', '\x00'), (3, 'x', '', '\x41', '')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, encode(b, 'hex'), encode(bn, 'hex') FROM T ORDER BY id`},
+	{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b varbinary(9), bn blob NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, HEX(b), HEX(bn) FROM T ORDER BY id`},
+	{"mariadb", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb", `CREATE TABLE T (id int PRIMARY KEY, t text, tn text NOT NULL, b varbinary(9), bn blob NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, X''), (2, '', 'x', X'', X'00'), (3, 'x', '', X'41', X'')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, HEX(b), HEX(bn) FROM T ORDER BY id`},
+	{"clickhouse", "MANYDB_TEST_URL_CLICKHOUSE", "clickhouse://manydb:manydb@127.0.0.1:59000/manydb", `CREATE TABLE T (id Int64, t Nullable(String), tn String, b Nullable(String), bn String) ENGINE = MergeTree ORDER BY id`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, ''), (2, '', 'x', '', unhex('01')), (3, 'x', '', 'A', '')`},
+		`SELECT id, t IS NULL, length(t), length(tn), b IS NULL, hex(b), hex(bn) FROM T ORDER BY id`},
+	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master", `CREATE TABLE T (id int PRIMARY KEY, t varchar(9), tn varchar(9) NOT NULL, b varbinary(9), bn varbinary(9) NOT NULL)`,
+		[]string{`INSERT INTO T VALUES (1, NULL, '', NULL, 0x), (2, '', 'x', 0x, 0x00), (3, 'x', '', 0x41, 0x)`},
+		`SELECT id, datalength(t), datalength(tn), datalength(b), CONVERT(varchar(40), b, 1), CONVERT(varchar(40), bn, 1) FROM T ORDER BY id`},
+}
+
+// TestEmptyIsNotNull: an empty text and an empty binary value are not NULL after an export and an import, and a NOT NULL
+// column takes its own.
+func TestEmptyIsNotNull(t *testing.T) {
+	was := trips
+	trips = emptyTrips
+	defer func() { trips = was }()
+	each(t, func(t *testing.T, s db.Session, driver string, ref db.ObjRef, c trip, on func(string) string) {
+		ctx := context.Background()
+		before := content(t, s, ref, on(c.check))
+		o := config.CSV{NullAs: `\N`}
+		for _, f := range []string{"parquet", "json", "csv"} {
+			var b bytes.Buffer
+			if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: export.Format(f), CSV: o, Dialect: s.Caps().Dialect}, &b, nil); err != nil {
+				t.Fatal(err)
+			}
+			query(t, s, on("DROP TABLE T "))
+			query(t, s, on(c.ddl))
+			if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: Source(f), CSV: o, Header: true, Table: ref, Driver: driver}, nil); err != nil {
+				t.Errorf("%s: %v", f, err)
+				query(t, s, on("DROP TABLE T "))
+				query(t, s, on(c.ddl))
+				for _, q := range c.fill {
+					query(t, s, on(q))
+				}
+				continue
+			}
+			if after := content(t, s, ref, on(c.check)); after != before {
+				t.Errorf("%s: before\n%s\nafter\n%s", f, before, after)
+			}
+		}
+	})
+}
+
 // TestEveryRowIsExported: tables without a unique key, or with columns the engine cannot sort by, keep all their
 // rows across the pages of an export (#63, #76).
 func TestEveryRowIsExported(t *testing.T) {
