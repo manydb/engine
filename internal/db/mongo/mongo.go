@@ -1158,6 +1158,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 			for i, c := range calls {
 				out[i] = db.Statement{Text: c, Display: c}
 			}
+			out[0].Check = &db.RowCheck{Ref: db.ObjRef{Name: newName}} // asked again by Apply
 			return out, nil
 		}
 	case db.OpCreateDatabase:
@@ -1242,6 +1243,16 @@ func answer(ctx context.Context, err error) (refused, unknown bool) {
 var oneStep = regexp.MustCompile(`^db\.(?:getCollection\("(?:[^"\\]|\\.)*"\)\.|[\w$]+\.)?(?:insertOne|updateOne|deleteOne|createIndex|dropIndex|drop|renameCollection|createCollection)\(`)
 
 func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
+	for _, st := range stmts {
+		if st.Check == nil { // only a clone has one: $out would replace a collection of the new name that was made since the preview
+			continue
+		}
+		if exists, err := s.collectionExists(st.Check.Ref.Name); err != nil {
+			return db.NothingSaved(err)
+		} else if exists {
+			return db.NothingSaved(fmt.Errorf("collection %q already exists (nothing was changed)", st.Check.Ref.Name))
+		}
+	}
 	for i := 0; i < len(stmts); i++ {
 		if err := ctx.Err(); err != nil { // cancelled before this one was sent
 			return db.FailedAt(i, appliedBefore(stmts, i, err), true)

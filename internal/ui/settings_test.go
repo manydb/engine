@@ -156,3 +156,18 @@ func TestThemeBrowserPreviews(t *testing.T) {
 	h.press("enter")
 	h.want("1 unsaved")
 }
+
+// #969: the start page and the help name the files in use.
+func TestScreensNameTheFilesInUse(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	h := newHarness(t, nil)
+	h.a.d.CfgPath, h.a.d.ConnPath = filepath.Join(home, "x", "my.toml"), filepath.Join("/", strings.Repeat("long", 20), "conns.toml")
+	h.size(150, 40)
+	h.want(filepath.Join("~", "x", "my.toml") + "   keys and prefix")
+	h.want("conns.toml")
+	h.wantNot(".config/manydb")
+	h.prefix("?")
+	h.want("Rebind any key in " + filepath.Join("~", "x", "my.toml") + " under [keys]")
+}
