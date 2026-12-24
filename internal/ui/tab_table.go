@@ -269,7 +269,7 @@ func (t *tableTab) pruneHidden() {
 		return
 	}
 	have := map[string]bool{}
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		have[c.Name] = true
 	}
 	pruned := false
@@ -802,7 +802,7 @@ func (t *tableTab) keyVisible(shown []db.ResultColumn) bool {
 			}
 		}
 	}
-	return hasPK || t.hiddenCount() == 0 && len(t.gridCols()) == len(t.cols) // no unique key: rows are matched on every value, so none may be hidden
+	return hasPK || t.hiddenCount() == 0 && !db.LeavesOut(t.cols) // no unique key: rows are matched on every value, so none may be hidden
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -1128,7 +1128,7 @@ func (t *tableTab) readOnly() error {
 		switch {
 		case len(key) > 0:
 			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
-		case !hasKey && len(t.gridCols()) < len(t.cols):
+		case !hasKey && db.LeavesOut(t.cols):
 			return fmt.Errorf("%s has no key, so its rows are matched on every column, and it has an INVISIBLE one: change them with a statement", t.ref.Name)
 		case !hasKey && t.hiddenCount() > 0:
 			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))

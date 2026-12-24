@@ -52,12 +52,12 @@ var seenTables = []struct {
 		"m map(varchar, integer)|MAP{'a':1}|MAP{'a':2}", "un union(n integer, s varchar)|3|'q'::varchar", "fs struct(a float, b float[])|{'a':0.1,'b':[0.7]}|{'a':0.1,'b':[0.7,1]}", "bt bit|'1010'::bit|'1011'::bit", "en enum('x','X')|'x'|'X'"}},
 	{"mssql", "MANYDB_TEST_URL_MSSQL", "", []string{
 		"n decimal(30,10)|12345678901234567890.0000000001|12345678901234567890.0000000002", "i int|1|2", "b bigint|9223372036854775807|9223372036854775806", "f8 float|0.1|0.30000000000000004", "f4 real|0.1|16777216", "o bit|1|0", "mo money|1.5000|1.5001",
-		"v varchar(20)|'Bob'|'bob'", "nv nvarchar(20)|N'é'|N'É'", "tb nvarchar(20)|N'a'|N'a '", "vm varchar(max)|'a'|'A'", "c char(5)|'ab'|'AB'", "u uniqueidentifier|'6f9619ff-8b86-d011-b42d-00c04fc964ff'|'6f9619ff-8b86-d011-b42d-00c04fc964fe'",
+		"v varchar(20)|'Bob'|'bob'", "nv nvarchar(20)|N'é'|N'É'", "tb nvarchar(20)|N'a'|N'a '", "vm varchar(max)|'a'|'A'", "n4 nvarchar(4000)|REPLICATE(N'é', 4000)|REPLICATE(N'é', 3999)", "n5 nvarchar(max)|REPLICATE(CAST(N'é' AS nvarchar(max)), 9000)|REPLICATE(CAST(N'é' AS nvarchar(max)), 4001)", "v8 varchar(8000)|REPLICATE('a', 8000)|REPLICATE('a', 4000)", "c char(5)|'ab'|'AB'", "u uniqueidentifier|'6f9619ff-8b86-d011-b42d-00c04fc964ff'|'6f9619ff-8b86-d011-b42d-00c04fc964fe'",
 		"d date|'2024-01-02'|'2024-01-03'", "dt datetime|'2024-01-02T03:04:05.123'|'2024-01-02T03:04:05.127'", "d2 datetime2|'2024-01-02T03:04:05.1234567'|'2024-01-02T03:04:05.1234568'", "tz datetimeoffset|'2024-01-02T03:04:05.1234567+05:30'|'2024-01-02T03:04:05.1234568+05:30'",
 		"ti time|'03:04:05.1234567'|'03:04:05'", "bi varbinary(20)|0x00ff|0x00fe"}},
 	{"oracle", "MANYDB_TEST_URL_ORACLE", "", []string{
 		"n number(30,10)|12345678901234567890.0000000001|12345678901234567890.0000000002", "f8 binary_double|0.1|0.30000000000000004", "f4 binary_float|0.1|16777216", "v varchar2(20)|'Bob'|'bob'", "nv nvarchar2(20)|N'a'|N'a '", "c char(5)|'ab'|'AB'",
-		"d date|DATE '2024-01-02'|DATE '2024-01-03'", "ts timestamp(9)|TIMESTAMP '2024-01-02 03:04:05.123456789'|TIMESTAMP '2024-01-02 03:04:05.123456788'", "tz timestamp with time zone|TIMESTAMP '2024-01-02 03:04:05.123456 +05:30'|TIMESTAMP '2024-01-02 03:04:05.123457 +05:30'", "r raw(20)|HEXTORAW('00ff')|HEXTORAW('00fe')", "cl clob|'a'|'A'"}},
+		"d date|DATE '2024-01-02'|DATE '2024-01-03'", "ts timestamp(9)|TIMESTAMP '2024-01-02 03:04:05.123456789'|TIMESTAMP '2024-01-02 03:04:05.123456788'", "tz timestamp with time zone|TIMESTAMP '2024-01-02 03:04:05.123456 +05:30'|TIMESTAMP '2024-01-02 03:04:05.123457 +05:30'", "r raw(20)|HEXTORAW('00ff')|HEXTORAW('00fe')", "cl clob|'a'|'A'", "v4 varchar2(4000)|RPAD('a', 4000, 'a')|RPAD('a', 3999, 'a')", "c4 clob|CONCAT(TO_CLOB(RPAD('b', 4000, 'b')), 'b')|TO_CLOB(RPAD('b', 4000, 'b'))"}},
 }
 
 var seenMySQL = []string{
@@ -139,6 +139,9 @@ func TestSaveComparesLoadedValues(t *testing.T) {
 				run(s, "INSERT INTO "+n+" (id) VALUES (3)")
 			}
 			ref := db.ObjRef{Schema: s.CurrentSchema(), Name: table, Kind: db.KindTable}
+			if dialect == "oracle" { // made without quotes
+				ref.Name = strings.ToUpper(table)
+			}
 			cols, err := s.Columns(ctx, ref)
 			if err != nil {
 				t.Fatal(err)

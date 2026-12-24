@@ -251,7 +251,7 @@ func (u *undo) reverse(row *Row) (db.Change, bool) {
 			case col.Generated(): // computed from the others
 			case u.sess.Caps().Dialect == "mssql" && (strings.EqualFold(col.Type, "timestamp") || strings.EqualFold(col.Type, "rowversion")):
 			default:
-				c.KeepIdentity = c.KeepIdentity || col.AlwaysIdentity()
+				c.KeepIdentity = c.KeepIdentity || col.AlwaysIdentity() || col.AutoIncrement()
 				c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: v.v})
 			}
 		}

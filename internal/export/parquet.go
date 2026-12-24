@@ -770,7 +770,7 @@ func (e *parquetEnc) start() {
 		notes = append(notes, "Written as text, because timestamps in nanoseconds only reach from 1677 to 11 April 2262: "+strings.Join(far, ", "))
 	}
 	if len(notes) > 0 && e.say != nil {
-		e.say(strings.Join(notes, ". ")) // the callers keep one note
+		e.say(strings.Join(notes, ". "))
 	}
 }
 

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"manydb/internal/config"
 	"mime"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -125,11 +127,36 @@ func TestExportNamesMixedColumns(t *testing.T) {
 	if n := note(e.post(path+"/export", map[string]any{"mode": "query", "format": "json", "text": q})); n != "" {
 		t.Errorf("json: %q", n)
 	}
+	// engine#1089: JSON names a text that is not UTF-8. The rows of a table sent as they are read come before the note, which is a trailer then
+	if _, err := e.s.sessions[id].o.Sess.Exec(context.Background(), "create table bad as select value as id, cast(x'61ff' as text) as t, zeroblob(100) as b from json_each('["+strings.Repeat("1,", 1999)+"1]')", 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := note(e.post(path+"/export", map[string]any{"mode": "query", "format": "json", "text": "select * from bad"})); !strings.HasSuffix(n, "not UTF-8: t (300 values)") {
+		t.Errorf("json, query: %q", n)
+	}
+	resp := e.post(path+"/export", map[string]any{"mode": "table", "format": "json", "ref": map[string]string{"Name": "bad"}})
+	io.Copy(io.Discard, resp.Body)
+	if n := resp.Trailer.Get("X-Manydb-Note"); resp.Header.Get("X-Manydb-Note") != "" || !strings.HasSuffix(n, "UTF-8:%20t%20%282000%20values%29") {
+		t.Errorf("json, table: header %q, trailer %q", resp.Header.Get("X-Manydb-Note"), n)
+	}
+	resp.Body.Close()
 	jid := e.ok("POST", path+"/export", map[string]any{"mode": "table", "format": "parquet", "ref": map[string]string{"Name": "m"}, "job": true})["job"].(string)
 	if j := e.poll(id, jid); !strings.HasSuffix(fmt.Sprint(j["lines"]), "not UTF-8: é]") {
 		t.Errorf("job: %v", j)
 	}
 	if n := note(e.raw("GET", path+"/jobs/"+jid+"/file", nil, nil)); !strings.HasSuffix(n, "not UTF-8: é") {
 		t.Errorf("job's file: %q", n)
+	}
+}
+
+// Two notes on one file, as of a Parquet file with a mixed column and without the table's INVISIBLE ones: the page says both.
+func TestExportNotesAdd(t *testing.T) {
+	w, j := httptest.NewRecorder(), &job{}
+	for _, n := range []string{"é one", "two 100%"} {
+		noteHeader(w, n)
+		j.noted(n)
+	}
+	if n, err := url.PathUnescape(w.Header().Get("X-Manydb-Note")); err != nil || n != "é one. two 100%" || j.note != n {
+		t.Errorf("%q %q %v", n, j.note, err)
 	}
 }

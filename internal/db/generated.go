@@ -25,6 +25,15 @@ func (c Column) Generated() bool {
 	return false
 }
 
+// Unreadable: an EPHEMERAL column of ClickHouse is only there for an INSERT to name. It holds nothing, and a SELECT of it is an error.
+func (c Column) Unreadable() bool { return strings.HasPrefix(c.Extra, "EPHEMERAL ") }
+
+// Derived: a column of ClickHouse that SELECT * leaves out and that adds nothing to a row: a copy of the row gets it from the
+// server, and an edit finds the row by the others.
+func (c Column) Derived() bool {
+	return c.Unreadable() || strings.HasPrefix(c.Extra, "MATERIALIZED ") || strings.HasPrefix(c.Extra, "ALIAS ")
+}
+
 // AlwaysIdentity: the server numbers the column itself and refuses a value unless it is told to keep it
 // (Change.KeepIdentity).
 func (c Column) AlwaysIdentity() bool {

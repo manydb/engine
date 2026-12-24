@@ -36,7 +36,7 @@ type exportReq struct {
 	Structure bool
 	Drop      bool
 	Columns   []string
-	Invisible bool    // table mode: with the INVISIBLE columns (Oracle, MySQL, CockroachDB)
+	Invisible bool    // table mode: with the INVISIBLE columns (see db.Column)
 	Job       bool    // table mode: run in the background, see exportJob
 	NullAs    *string // CSV: text written for NULL (default [csv] null_as)
 	LineBreak *string // CSV: line break in the file (default [csv] line_break)
@@ -220,14 +220,21 @@ func (j *job) wasCut(n int) {
 func (j *job) noted(n string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.note = n
+	if j.note != "" {
+		j.note += ". "
+	}
+	j.note += n
 	j.out.Add(n)
 }
 
 // noteHeader sends such a note with the file: the page says it. A header holds ASCII only.
 func noteHeader(w http.ResponseWriter, n string) {
 	if n != "" {
+		if had, _ := url.PathUnescape(w.Header().Get("X-Manydb-Note")); had != "" {
+			n = had + ". " + n
+		}
 		w.Header().Set("X-Manydb-Note", url.PathEscape(n))
+		w.Header().Set(http.TrailerPrefix+"X-Manydb-Note", url.PathEscape(n)) // for a table that is on its way already
 	}
 }
 

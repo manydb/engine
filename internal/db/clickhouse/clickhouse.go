@@ -307,7 +307,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 		case kind == "DEFAULT":
 			c.Default, c.HasDef = expr, true
 		case kind != "":
-			c.Extra = kind + " " + expr
+			c.Extra, c.Invisible = kind+" "+expr, true
 		}
 		if cm := str(r[5]); cm != "" {
 			c.Extra = strings.TrimSpace(c.Extra + " COMMENT " + dialect.Literal(cm))
@@ -318,7 +318,7 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	for i, c := range out {
 		states[c.Name] = readAs(c.Name, c.Type)
 		out[i].ServerText = strings.Contains(states[c.Name], "toString(")
-		if k := str(rows[i][2]); k != "MATERIALIZED" && k != "ALIAS" && k != "EPHEMERAL" { // SELECT * does not return these
+		if !c.Invisible {
 			names = append(names, rowCol{c.Name, c.Type})
 		}
 	}
@@ -388,7 +388,7 @@ func (s *session) tableCols(ctx context.Context, ref db.ObjRef) ([]string, db.Di
 		return nil, dialect, err
 	}
 	for _, c := range cs {
-		if searchable(c.Type) {
+		if searchable(c.Type) && !c.Invisible { // a match in a column that is not shown looks like none
 			cols = append(cols, c.Name)
 		}
 	}

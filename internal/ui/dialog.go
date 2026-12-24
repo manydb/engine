@@ -70,27 +70,47 @@ func (t Theme) backdrop(s string) string {
 }
 
 // clipBox takes lines out of a dialog taller than the screen, so its keys and its last edge stay in view: the blank
-// lines first, then the content above the keys, with a line that says how many.
-func clipBox(lines []string, H int) []string {
+// lines first, then the content above the keys, with a line that says how many. from is which of lines each one is, -1
+// for that line.
+func clipBox(lines []string, H int) (out []string, from []int) {
+	from = make([]int, len(lines))
+	for i := range from {
+		from[i] = i
+	}
 	for i := len(lines) - 2; i > 0 && len(lines) > H; i-- {
 		if strings.Trim(ansi.Strip(lines[i]), "│ ") == "" {
-			lines = slices.Delete(lines, i, i+1)
+			lines, from = slices.Delete(lines, i, i+1), slices.Delete(from, i, i+1)
 		}
 	}
 	if cut := len(lines) - H + 1; cut > 1 && H > 4 { // never silently: the lines can be the SQL to approve
 		at, w := len(lines)-2-cut, width(lines[0])
 		lines = slices.Replace(lines, at, at+cut, "│ "+fit(fmt.Sprintf("… %d lines do not fit", cut), w-4)+" │")
+		from = slices.Replace(from, at, at+cut, -1)
 	}
-	return lines
+	return lines, from
 }
 
 // composite draws box centered over base (both multi-line, base is W x H).
 func composite(base, over string, W, H int) string {
+	s, _ := place(base, over, W, H)
+	return s
+}
+
+// placed is where a box is on the screen: its corner, its width, its lines, and which of them each line on the screen is.
+type placed struct {
+	x, y, w int
+	lines   []string
+	from    []int
+}
+
+// place is composite, and says where the box is.
+func place(base, over string, W, H int) (string, placed) {
 	bl := strings.Split(base, "\n")
 	for len(bl) < H {
 		bl = append(bl, "")
 	}
-	ol := clipBox(strings.Split(over, "\n"), H)
+	all := strings.Split(over, "\n")
+	ol, from := clipBox(slices.Clone(all), H)
 	ow := 0
 	for _, l := range ol {
 		ow = max(ow, width(l))
@@ -102,7 +122,7 @@ func composite(base, over string, W, H int) string {
 		}
 		bl[y+i] = splice(fit(bl[y+i], W), l+strings.Repeat(" ", max(0, ow-width(l))), x, ow)
 	}
-	return strings.Join(bl[:H], "\n")
+	return strings.Join(bl[:H], "\n"), placed{x: x, y: y, w: ow, lines: all, from: from}
 }
 
 // ---- confirm ----------------------------------------------------------------------------
@@ -116,6 +136,13 @@ type confirmDlg struct {
 	onNo   func() tea.Cmd // optional: n / Esc
 	scroll int
 	armed  time.Time // keys before this are ignored (a stray press must not answer a dialog that popped up)
+	btns   []dlgBtn  // the buttons of the last View
+}
+
+// dlgBtn is a button on the screen, w cells from column x of line y, and the key it stands for.
+type dlgBtn struct {
+	x, y, w int
+	key     tea.KeyPressMsg
 }
 
 func (d *confirmDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
@@ -195,6 +222,9 @@ func (d *confirmDlg) View(th Theme, maxW, maxH int) string {
 	if len(body) > 0 {
 		body = append(body, "")
 	}
+	for i := range d.btns {
+		d.btns[i].y += len(body)
+	}
 	body = append(body, btns...)
 	if d.danger {
 		return boxEdge(th, th.Err, "⚠ "+title, body, hint, w)
@@ -213,7 +243,10 @@ func (d *confirmDlg) buttons(th Theme, label string, w int) []string {
 	}
 	y := yes.Render(" " + cutLabel(label, w-4-width(yk)) + "  " + yk + " ")
 	n := no.Render(" Cancel  " + nk + " ")
+	yesKey, noKey := tea.KeyPressMsg{Code: 'y', Text: "y"}, tea.KeyPressMsg{Code: tea.KeyEscape}
+	d.btns = []dlgBtn{{x: w - width(n) - 2 - width(y), w: width(y), key: yesKey}, {x: w - width(n), w: width(n), key: noKey}}
 	if width(y)+2+width(n) > w {
+		d.btns[0].x, d.btns[1].y = w-width(y), 1
 		return []string{padLeft(y, w), padLeft(n, w)}
 	}
 	return []string{padLeft(y+"  "+n, w)}
@@ -346,8 +379,13 @@ type formDlg struct {
 	onFail func(error) // the check found something wrong; err is shown already
 	verSeq int         // the check on its way; a key that changes the form or closes it ends it
 	verNow bool
-	armed  time.Time // as confirmDlg.armed
+	armed  time.Time        // as confirmDlg.armed
+	spots  map[int]formSpot // the lines of the last View that hold a field
+	vis    int              // how many lines it showed from top on
 }
+
+// formSpot is a field on the screen: its value begins at column x and is w wide.
+type formSpot struct{ field, x, w int }
 
 // check runs f's verify and submits f when it passes. A form that was closed or changed meanwhile is left alone.
 func (a *App) check(f *formDlg, vals map[string]string) tea.Cmd {
@@ -521,6 +559,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 		}
 	}
 	lw = min(lw, max(8, w/2))
+	f.spots = map[int]formSpot{}
 	var rows []string
 	focusRow := 0
 	for i, fl := range f.fields {
@@ -590,6 +629,9 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			}
 			val = th.Dim.Render(text)
 		}
+		if fl.Kind < fLabel {
+			f.spots[len(rows)] = formSpot{field: i, x: 2 + lcol + 2, w: width(val)}
+		}
 		rows = append(rows, mark+label+"  "+val)
 	}
 	vis := max(4, maxH-9)
@@ -600,6 +642,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 		f.top = focusRow - vis + 1
 	}
 	end := min(len(rows), f.top+vis)
+	f.vis = end - f.top
 	body := rows[f.top:end]
 	if f.err != "" {
 		body = append(body, "")
@@ -668,6 +711,8 @@ type pickerDlg struct {
 	onMove  func(it pickItem)                             // the selected row changed (the theme picker previews it)
 	onType  func(q string) tea.Cmd                        // the search text changed
 	note    func() string                                 // a line under the list, "" = none
+	// where the last View drew the list: its first line, how many items, and how wide
+	listY, listN, listW int
 }
 
 // itemAt is where a list that changes a value opens (pickerDlg.sel): on the value that is set, so that Enter leaves it as
@@ -815,6 +860,7 @@ func (p *pickerDlg) View(th Theme, maxW, maxH int) string {
 	q := p.q.Value()
 	mark := p.filter && q != "" && !strings.HasPrefix(q, "^") && !strings.HasSuffix(q, "$")
 	end := min(len(items), p.top+vis)
+	p.listY, p.listN, p.listW = len(body), end-p.top, cw
 	for i := p.top; i < end; i++ {
 		it, sel := items[i], i == p.sel
 		on := rowStyle(th, sel)
@@ -964,6 +1010,7 @@ type checklistDlg struct {
 	sel   int
 	top   int
 	seq   int // ticks so far
+	listN int // how many items the last View drew
 	onOK  func(items []checkItem) tea.Cmd
 }
 
@@ -1020,6 +1067,7 @@ func (c *checklistDlg) View(th Theme, maxW, maxH int) string {
 	cw := w - 4
 	var body []string
 	end := min(len(c.items), c.top+vis)
+	c.listN = end - c.top
 	for i := c.top; i < end; i++ {
 		on := rowStyle(th, i == c.sel)
 		plain := on(lipgloss.NewStyle())

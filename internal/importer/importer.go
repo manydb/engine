@@ -243,6 +243,9 @@ func value(raw json.RawMessage) (v any, err error) {
 		err = json.Compact(&b, raw)
 		return json.RawMessage(b.Bytes()), err
 	case '"', 't', 'f', 'n':
+		if b, was, ok := export.JSONBytes(raw); ok {
+			return mixed{b, was}, nil
+		}
 		err = json.Unmarshal(raw, &v)
 		return v, err
 	}
@@ -424,7 +427,12 @@ func text(v any) string {
 	case instant:
 		return x.String()
 	case mixed:
-		return text(x.value())
+		if v := db.Unicode(x.value()); v != nil {
+			if b, ok := v.([]byte); ok {
+				return db.FormatValue(b)
+			}
+			return text(v)
+		}
 	case bool, float64:
 		return fmt.Sprint(x)
 	case json.RawMessage:
@@ -526,7 +534,7 @@ func defaults(o Options) Options {
 // binaryTypes and decimalTypes are parts of the type names whose values a text file spells differently from the
 // way the server reads them; textTypes those of the types that hold any text.
 var (
-	binaryTypes  = []string{"blob", "binary", "bytea", "bytes", "image", "raw"}
+	binaryTypes  = export.BinaryTypes
 	textTypes    = []string{"char", "text", "clob", "string"}
 	decimalTypes = []string{"numeric", "decimal", "number", "money", "float", "double", "real"}
 )
@@ -1055,7 +1063,13 @@ func Run(ctx context.Context, sess db.Session, r io.Reader, o Options, progress 
 						val = q
 					}
 				}
-				if o.Source == "json" && jsonColumn(types[i], dialect) {
+				m, bin := val.(mixed)
+				if bin && o.Source == "json" {
+					v = m.inJSON(types[i], dialect)
+					val = v
+					_, bin = v.(mixed)
+				}
+				if o.Source == "json" && jsonColumn(types[i], dialect) && !bin {
 					val = asJSON(v, val, jsonText[i])
 				} else {
 					val = fit(val, types[i], dialect, o)

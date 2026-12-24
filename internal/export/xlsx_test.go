@@ -176,3 +176,27 @@ func TestXLSXDecimals(t *testing.T) {
 		t.Errorf("NULL: %q", v)
 	}
 }
+
+// engine#1089: the XML writer put U+FFFD in the place of what it cannot hold, and nothing said so.
+func TestXLSXBytesThatAreNoText(t *testing.T) {
+	r := &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "s"}, {Name: "c"}}, Rows: [][]any{
+		{int64(1), "a\xffb", "a\x01b"}, {int64(2), "é\t\r\n", "x"}, {int64(3), []byte{0, 255}, "\xfe\x00"}, {int64(4), "\xff", nil}}}
+	var b bytes.Buffer
+	note, early := "", false
+	if err := Write(&b, r, Options{Format: "xlsx", Table: "t", Note: func(n string) { note, early = n, b.Len() == 0 }}); err != nil {
+		t.Fatal(err)
+	}
+	if want := `Written as \x and hex digits, because the text is not UTF-8: s (2 values), c (1 value). Control characters that an Excel cell cannot hold are replaced by ` + "\uFFFD: c (1 value)"; note != want || !early {
+		t.Errorf("note %q, before the file: %v", note, early)
+	}
+	f, err := excelize.OpenReader(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for cell, want := range map[string]string{"B2": `\x61ff62`, "C2": "a\uFFFDb", "B4": `\x00ff`, "C4": `\xfe00`, "B5": `\xff`} {
+		if v, _ := f.GetCellValue("t", cell); v != want {
+			t.Errorf("%s = %q, want %q", cell, v, want)
+		}
+	}
+}

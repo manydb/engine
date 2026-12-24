@@ -175,7 +175,7 @@ func cellText(v any) string {
 	if b, ok := v.([]byte); ok {
 		return fmt.Sprintf("(%d bytes)", len(b))
 	}
-	return db.FormatValue(v)
+	return db.FormatValue(db.Unicode(v))
 }
 
 func took(o Output) string {
