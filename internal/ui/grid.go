@@ -537,7 +537,10 @@ func (g *Grid) FinishEdit(save bool) {
 	g.SetCell(text)
 }
 
-func (g *Grid) AddRow() bool {
+// AddRow adds a new row behind the cursor's.
+func (g *Grid) AddRow() bool { return g.addRowAt(g.row + 1) }
+
+func (g *Grid) addRowAt(at int) bool {
 	if !g.Editable {
 		return false
 	}
@@ -554,10 +557,7 @@ func (g *Grid) AddRow() bool {
 			cur[i] = db.Default
 		}
 	}
-	at := min(g.row+1, len(g.Rows))
-	if len(g.Rows) == 0 {
-		at = 0
-	}
+	at = min(at, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append([]*gridRow{{Cur: cur, Dirty: dirty, State: rowNew}}, g.Rows[at:]...)...)
 	g.grow(g.Rows[at])
 	g.row, g.selecting = at, false

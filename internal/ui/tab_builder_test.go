@@ -169,10 +169,10 @@ func TestBuilderJoinsWarningsAndMasks(t *testing.T) {
 	h.press("enter")
 	h.want("⚠ notes is not joined to another table")
 	h.press("tab", "tab", "enter") // the join: no key to suggest
-	if l := h.menuLabels(); !slices.Equal(l, []string{"Choose columns…"}) {
+	if l := h.menuLabels(); !slices.Equal(l, []string{"Choose columns…", "Not joined (cross join)"}) {
 		t.Errorf("%v", l)
 	}
-	h.press("enter", "enter")
+	h.press("up", "enter", "enter")
 	h.typeText("customers.name")
 	h.press("enter")
 	h.wantNot("not joined")

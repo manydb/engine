@@ -232,7 +232,7 @@ func (s *sidebar) sortOrSave() tea.Cmd {
 		for _, by := range []string{"name", "created", "modified"} {
 			items = append(items, pickItem{Label: by, Value: by})
 		}
-		s.w.a.push(&pickerDlg{title: "Sort saved queries by", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+		s.w.a.push(&pickerDlg{title: "Sort saved queries by", items: items, sel: itemAt(items, s.qsort), onPick: func(it pickItem, _ bool) tea.Cmd {
 			s.qsort, s.sel, s.top = it.Value.(string), 0, 0
 			return nil
 		}})
