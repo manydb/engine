@@ -57,7 +57,7 @@ func TestParquetRoundTripWithExport(t *testing.T) {
 	if !reflect.DeepEqual(rows[1], make([]any, 6)) {
 		t.Errorf("NULLs %#v", rows[1])
 	}
-	if rows[2][1] != "" || rows[2][4] != "1970-01-01 00:00:00" || len(rows[2][5].([]byte)) != 0 {
+	if rows[2][1] != "" || rows[2][4] != "1970-01-01 00:00:00" || !reflect.DeepEqual(rows[2][5], []byte{}) {
 		t.Errorf("empty string, epoch and empty bytes: %#v", rows[2])
 	}
 	// the preview shows the same rows as text
@@ -167,6 +167,9 @@ func TestParquetRunInsertsTypedValues(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rec.stmts[0].Args, []any{"1", "Ann", []byte{1, 2}}) {
 		t.Errorf("binary stays bytes: %#v", rec.stmts[0].Args)
+	}
+	if len(rec.stmts[2].Args) != 2 || !reflect.DeepEqual(rec.stmts[2].Args[1], []byte{}) { // a nil slice goes in as NULL
+		t.Errorf("empty bytes: %#v", rec.stmts[2].Args)
 	}
 	if !strings.Contains(rec.stmts[1].Text, "NULL, NULL") || !strings.Contains(rec.stmts[2].Text, "NULL") {
 		t.Errorf("NULLs and empty-as-NULL: %q / %q", rec.stmts[1].Text, rec.stmts[2].Text)
