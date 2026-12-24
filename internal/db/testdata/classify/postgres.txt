@@ -31,6 +31,10 @@ WITH a AS ((SELECT 1 AS x) UNION (SELECT 2)) SELECT x AS y FROM a
 WITH a AS (WITH b AS (SELECT 1 AS x) SELECT x AS y FROM b) SELECT y AS z FROM a
 WITH "update" AS (SELECT 1 AS x) SELECT x AS y FROM "update"
 WITH updates AS (SELECT id AS updated FROM orders) SELECT count(updated) AS deleted FROM updates
+WITH x AS (SELECT id AS update FROM orders) SELECT update FROM x
+WITH x AS (SELECT count(*) AS call FROM orders) SELECT call AS n FROM x
+WITH x AS (SELECT count(*) AS insert FROM orders) SELECT insert FROM x
+WITH x AS (SELECT id FROM orders) SELECT id AS copy FROM x
 WITH x AS (SELECT replace(name, 'a', 'b') AS n FROM customers) SELECT n AS r FROM x
 WITH x AS (SELECT 'DELETE FROM orders' AS sql) SELECT sql AS t FROM x
 WITH x AS (SELECT 1 AS a) /* DELETE later */ SELECT a AS b FROM x -- INSERT INTO t
@@ -231,6 +235,14 @@ WITH w AS (SELECT 1 AS x) SELECT sum(x) OVER win AS s FROM w WINDOW win AS (ORDE
 (WITH a AS (SELECT 1 AS x) SELECT x AS y FROM a)
 EXPLAIN ANALYZE WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) CYCLE n SET c USING p SELECT n AS m FROM t
 EXPLAIN (ANALYZE, BUFFERS) (SELECT ARRAY[[1],[2]])
+WITH update AS (SELECT 1 AS x) SELECT x FROM update
+WITH RECURSIVE insert AS (SELECT 1 AS x), copy AS NOT MATERIALIZED (SELECT 2 AS y) SELECT insert.x, copy.y FROM insert, copy
+WITH u AS (SELECT 1 AS update, 2 AS delete) SELECT u.update, u.delete, sum(delete) OVER (PARTITION BY update ORDER BY delete) FROM u GROUP BY update, delete ORDER BY update
+WITH u AS (SELECT 1 AS call) SELECT call::text, call + 1, max(call) FROM u WHERE call = 1 AND call < 2 GROUP BY call
+WITH u AS (SELECT 1 AS copy) SELECT CASE WHEN copy = 1 THEN copy ELSE copy END FROM u WHERE copy IS NOT NULL
+WITH u AS (SELECT 1 AS truncate) SELECT DISTINCT truncate FROM u ORDER BY truncate DESC
+EXPLAIN ANALYZE WITH u AS (SELECT 1 AS insert) SELECT insert FROM u
+EXPLAIN (ANALYZE, BUFFERS) WITH update AS (SELECT 1 AS x) SELECT x FROM update
 
 == writes
 INSERT INTO t VALUES (1)
@@ -289,6 +301,13 @@ EXPLAIN ANALYZE WITH a AS (DELETE FROM t RETURNING 1) SELECT 1
 EXPLAIN ANALYZE WITH a AS (SELECT 1) SELECT * INTO x FROM a
 SELECT 1 -- ␍ INTO x
 PREPARE p AS DELETE FROM t
+WITH update AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM update
+WITH u AS (SELECT 1 AS update), delete AS (DELETE FROM t RETURNING *) SELECT update FROM u
+WITH u AS (SELECT 1 AS delete) DELETE FROM t WHERE a IN (SELECT delete FROM u)
+WITH u AS (SELECT 1 AS call) SELECT call INTO x FROM u
+WITH u AS (SELECT 1 AS copy) UPDATE t SET a = copy FROM u
+WITH u AS (SELECT 1.) DELETE FROM t
+EXPLAIN ANALYZE WITH update AS (SELECT 1 AS x) UPDATE t SET a = x FROM update
 
 == side effects
 SELECT setval('s', 1)
