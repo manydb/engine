@@ -48,6 +48,9 @@ func ResultSources(lexer, stmt string, names []string) (out [][]string, ok bool)
 			collectAliases(st, aliases)
 			ok = positions(st, out) && ok
 		}
+		if dialect == "mssql" {
+			outputs(toks, out, aliases)
+		}
 	} else if ok {
 		collectAliases(toks, aliases)
 		ok = positions(toks, out)
@@ -78,13 +81,20 @@ type Reshape struct {
 	Stats bool // the statement is a SUMMARIZE: a row about each column, with its smallest and largest value
 }
 
-var reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
+var (
+	reshapeRe = regexp.MustCompile(`(?i)\b(?:PIVOT|UNPIVOT|SUMMARIZE)`)
+	foldRe    = regexp.MustCompile(`(?is)FOR.*(?:JSON|XML)`)
+)
 
 // Reshaped looks at PIVOT, UNPIVOT and SUMMARIZE, which turn values into columns and columns into values. A masked column
-// that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *.
+// that the statement names may be anywhere in the result then, and so may any column with COLUMNS(...) or ON *. FOR JSON and
+// FOR XML of SQL Server fold whole rows into one value, in the result or in a subquery.
 func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
 	defer stopPanic(func() { r = Reshape{All: true, Names: true} })
 	dialect, _ := cutLexer(lexer)
+	if dialect == "mssql" && foldRe.MatchString(stmt) && folded(lexer, stmt, masked) {
+		return Reshape{All: true}
+	}
 	if !reshapeRe.MatchString(stmt) {
 		return r
 	}
@@ -139,6 +149,24 @@ func pivoted(lexer, dialect, stmt string, masked func(name string) bool) (r Resh
 	r.All = moved && slices.ContainsFunc(toks, func(t sqlTok) bool { return t.ident() && masked(t.s) })
 	r.Names = r.All && pivot && dialect == "snowflake"
 	return r
+}
+
+// folded says whether a T-SQL statement with FOR JSON or FOR XML names a masked column, or a * that may hold one.
+func folded(lexer, stmt string, masked func(name string) bool) bool {
+	toks, ok := lexStatements(stmt, lexer, true, true)
+	folds, shows := false, false
+	for i, t := range toks {
+		next := func(n int, words ...string) bool { return i+n < len(toks) && toks[i+n].is(words...) }
+		switch {
+		case t.is("for"):
+			folds = folds || next(1, "json", "xml") && next(2, "path", "auto", "raw", "explicit")
+		case t.is("*"): // the others multiply, or count rows
+			shows = shows || next(1, ",", ")", ";", "from", "into", "where", "for") && !(i > 1 && toks[i-1].is("(") && toks[i-2].is("count", "count_big"))
+		case t.ident():
+			shows = shows || masked(t.s)
+		}
+	}
+	return folds && shows || !ok
 }
 
 func (t sqlTok) is(words ...string) bool { return !t.quoted && isOneOf(t.s, words...) }
@@ -397,6 +425,51 @@ func fieldPaths(toks []sqlTok) []sqlTok {
 		out = append(out, t)
 	}
 	return out
+}
+
+// outputs is collectAliases and positions for the OUTPUT clauses of T-SQL, the RETURNING of its INSERT, UPDATE, DELETE and MERGE.
+func outputs(toks []sqlTok, out [][]string, into map[string][]string) {
+	for i, t := range toks {
+		if !t.is("output") || i > 0 && toks[i-1].is(".", "as") {
+			continue
+		}
+		items, star := outputItems(toks, i+1), false
+		for _, it := range items {
+			star = star || len(it) > 0 && it[len(it)-1].is("*")
+		}
+		place(items, out)
+		for _, it := range items {
+			for _, name := range append(resultName(it), "") {
+				if name != "" || star { // after a * the place of a column without a name is not known
+					key := strings.ToLower(name)
+					into[key] = append(into[key], mentions(it)...)
+				}
+			}
+		}
+	}
+}
+
+// outputItems splits the list of an OUTPUT clause, which any reserved word that starts something else ends.
+func outputItems(toks []sqlTok, start int) (items [][]sqlTok) {
+	cases, i := 0, start
+	for ; i < len(toks); i++ {
+		t := toks[i]
+		if t.is("(") {
+			i = closing(toks, i)
+			continue
+		}
+		if t.is("case") {
+			cases++
+		} else if t.is("end") && cases > 0 {
+			cases--
+		} else if t.is(",") {
+			items, start = append(items, toks[start:i]), i+1
+		} else if cases == 0 && !t.quoted && (tsqlWriteWords[strings.ToUpper(t.s)] ||
+			t.is(";", ")", "from", "where", "values", "default", "select", "with", "using", "option", "output", "declare", "if", "else", "end", "while", "return", "print", "raiserror", "goto", "break", "continue")) {
+			break
+		}
+	}
+	return append(items, toks[min(start, len(toks)):min(i, len(toks))])
 }
 
 // influxPlain rewrites what lexQuery cannot read of InfluxQL: a backslash escapes a quote there, and a regular
