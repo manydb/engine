@@ -36,8 +36,8 @@ type triggersMsg struct {
 
 // triggerMenu lists a table's triggers; picking one opens it for editing, plus "New trigger…".
 func (w *Workspace) triggerMenu(ref db.ObjRef) tea.Cmd {
-	if !w.caps.Triggers {
-		return w.a.say("%s has no triggers", w.conn.Driver)
+	if no, ok := w.refused("triggers"); ok {
+		return no
 	}
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)

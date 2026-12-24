@@ -75,8 +75,8 @@ func queryOf(t tabber) *queryTab {
 
 // openBuilder opens a query builder, with a first table when one is given.
 func (w *Workspace) openBuilder(ref *db.ObjRef) tea.Cmd {
-	if !querybuild.Supported(w.caps.Dialect) {
-		return w.a.say("the query builder needs an engine with SQL joins")
+	if no, ok := w.refused("query_builder"); ok {
+		return no
 	}
 	t := &builderTab{queryTab: newQueryTab(w, w.newID()), info: map[db.ObjRef]querybuild.Info{}}
 	t.hideResults = true // until there is something to show

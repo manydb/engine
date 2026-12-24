@@ -10,9 +10,8 @@ import (
 // what was typed, token by token as the engine reads them, and is dropped when they differ.
 
 const (
-	opSet  = "<>=!|+-*/%&^~"
-	marks  = ":@#?$"
-	pgPair = " @> <@ #> #- ?| ?& @? @@ -# "
+	opSet = "<>=!|+-*/%&^~"
+	marks = ":@#?$"
 )
 
 type piece struct {
@@ -57,7 +56,8 @@ func joined(dialect string, a, b piece) bool {
 		case strings.IndexByte(opSet, x) >= 0 && strings.IndexByte(opSet, y) >= 0:
 			return true
 		}
-		return pair == "::" || pair == ":=" || pair == "@@" || (dialect == "postgres" || dialect == "duckdb") && strings.Contains(pgPair, " "+pair+" ")
+		return pair == "::" || pair == ":=" || pair == "@@" || (dialect == "postgres" || dialect == "duckdb") && strings.IndexByte(pgOpChars, x) >= 0 && strings.IndexByte(pgOpChars, y) >= 0 &&
+			!(y == '?' && strings.IndexByte(beforeMark, x) >= 0) // a=?, a placeholder
 	case a.kind == 'p' && word(b):
 		return strings.IndexByte(marks, x) >= 0 || x == '.' && y >= '0' && y <= '9'
 	case word(a) && b.kind == 'p':

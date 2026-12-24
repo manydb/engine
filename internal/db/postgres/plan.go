@@ -374,6 +374,40 @@ func cutBracket(s string) (in, rest string) {
 	return s, ""
 }
 
+// constraintSQL is the constraint that ix stands behind, with the storage parameters that only the index tells.
+func constraintSQL(ix db.Index) string {
+	if strings.HasPrefix(ix.Constraint, "EXCLUDE ") { // it says them itself
+		return ix.Constraint
+	}
+	head, rest, _ := strings.Cut(ix.Constraint, "(")
+	keys, tail := cutBracket(rest)
+	out := head + "(" + keys + ")"
+	options := ix.Options
+	if strings.HasPrefix(options, "INCLUDE (") {
+		_, options = cutBracket(options[len("INCLUDE ("):])
+	}
+	if strings.HasPrefix(tail, "INCLUDE (") {
+		in, after := cutBracket(tail[len("INCLUDE ("):])
+		out, tail = out+" INCLUDE ("+in+")", after
+	}
+	for _, x := range []string{strings.TrimSpace(strings.TrimPrefix(options, "NULLS NOT DISTINCT")), tail} {
+		if x != "" {
+			out += " " + x
+		}
+	}
+	return out
+}
+
+// keyIndex is the index of the primary key.
+func keyIndex(t *db.TableDef) db.Index {
+	for _, ix := range t.Indexes {
+		if ix.Primary {
+			return ix
+		}
+	}
+	return db.Index{}
+}
+
 func pkOf(t *db.TableDef) []string {
 	if len(t.PrimaryKey) > 0 {
 		return t.PrimaryKey
@@ -398,6 +432,15 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if !s.crdb { // CockroachDB has no limit
 		if err := db.CheckNames("postgres", db.NewNames(old, new)...); err != nil {
 			return nil, err
+		}
+	}
+	if s.crdb {
+		n.Indexes = slices.Clone(n.Indexes)
+		for i, ix := range n.Indexes {
+			if ix.Rule() != "" {
+				return nil, fmt.Errorf("its constraint %q is %s in the other schema, which CockroachDB does not have", ix.Name, ix.Constraint)
+			}
+			n.Indexes[i].Constraint = ""
 		}
 	}
 	if old == nil {
@@ -505,9 +548,20 @@ func defaultKeyName(table string) string {
 	return table + "_pkey"
 }
 
+// pkName is the name of old's primary key constraint.
+func pkName(old *db.TableDef, pk constraint) string {
+	name := old.Name + "_pkey"
+	for _, ix := range old.Indexes {
+		if ix.Primary {
+			name = ix.Name
+		}
+	}
+	return cmp.Or(pk.name, name)
+}
+
 // constraint is what the server knows about a key beyond its columns: UNIQUE NULLS NOT DISTINCT (a) DEFERRABLE is
-// head, columns and tail.
-type constraint struct{ name, typ, head, tail string }
+// head, columns and tail; def is all of it.
+type constraint struct{ name, typ, head, tail, def string }
 
 func (c constraint) sql(cols []string) string {
 	return strings.TrimSpace("CONSTRAINT " + ident(c.name) + " " + c.head + " (" + quoteList(cols) + ") " + c.tail)
@@ -593,6 +647,7 @@ func (s *session) constraints(t *db.TableDef) (map[string]constraint, constraint
 		if err := r.Scan(&ix, &con.name, &con.typ, &def); err != nil {
 			return err
 		}
+		con.def = def
 		if head, rest, ok := strings.Cut(def, "("); ok && con.typ != "x" {
 			con.head = strings.TrimSpace(head)
 			_, con.tail = cutBracket(rest)
@@ -741,9 +796,18 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		parts = append(parts, "  "+newColumnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
-		parts = append(parts, "  PRIMARY KEY ("+quoteList(pk)+")")
+		if ix := keyIndex(t); ix.Constraint != "" && same(ix.Columns, pk) {
+			parts = append(parts, "  "+constraintSQL(ix))
+		} else {
+			parts = append(parts, "  PRIMARY KEY ("+quoteList(pk)+")")
+		}
 	}
+	var unchecked []db.Statement // CREATE TABLE takes NOT VALID and marks the key as checked
 	for _, fk := range t.ForeignKeys {
+		if strings.HasSuffix(fk.Options, "NOT VALID") {
+			unchecked = append(unchecked, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD "+fkSQL(fk)))
+			continue
+		}
 		parts = append(parts, "  "+fkSQL(fk))
 	}
 	if ps := t.Partition.Inherits; len(ps) > 0 {
@@ -756,11 +820,13 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	for _, ix := range t.Indexes {
-		if !ix.Primary {
+		if ix.Constraint != "" && !ix.Primary {
+			out = append(out, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD CONSTRAINT "+ident(ix.Name)+" "+constraintSQL(ix)))
+		} else if !ix.Primary {
 			out = append(out, stmt(indexSQL(t, ix)))
 		}
 	}
-	return out, nil
+	return append(out, unchecked...), nil
 }
 
 func same(a, b []string) bool {
@@ -955,17 +1021,15 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 	}
 	newPK := pkOf(new)
 	pkChanged := !same(oldPK, newPK)
+	newKey := db.Index{} // of a schema diff, which knows all of the key
+	if new.Exact {
+		if oldKey := keyIndex(old); len(newPK) > 0 && same(keyIndex(new).Columns, newPK) {
+			newKey = keyIndex(new)
+			pkChanged = pkChanged || oldKey.Constraint != "" && newKey.Constraint != "" && (oldKey.Options != newKey.Options || oldKey.Rule() != newKey.Rule())
+		}
+	}
 	if pkChanged && len(oldPK) > 0 {
-		name := old.Name + "_pkey"
-		for _, ix := range old.Indexes {
-			if ix.Primary {
-				name = ix.Name
-			}
-		}
-		if pkCon.name != "" {
-			name = pkCon.name
-		}
-		alter("DROP CONSTRAINT " + ident(name))
+		alter("DROP CONSTRAINT " + ident(pkName(old, pkCon)))
 	}
 
 	newIx := map[string]db.Index{}
@@ -973,10 +1037,20 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
-	ixNow, moved := db.RenamedIndexes(old, new, indexEqual), map[string]bool{}
+	equal, conOf := indexEqual, func(ix db.Index) (constraint, bool) {
+		con, ok := cons[ix.Name]
+		if !ok && ix.Constraint != "" { // made by our own plan: not on the server yet
+			return constraint{name: ix.Name}, true
+		}
+		return con, ok
+	}
+	if new.Exact {
+		equal = func(a, b db.Index) bool { return indexEqual(a, b) && a.Rule() == b.Rule() }
+	}
+	ixNow, moved := db.RenamedIndexes(old, new, equal), map[string]bool{}
 	for _, ix := range old.Indexes {
 		if to, ok := ixNow[ix.Name]; ok {
-			if con, ok := cons[ix.Name]; ok {
+			if con, ok := conOf(ix); ok {
 				alter("RENAME CONSTRAINT " + ident(con.name) + " TO " + ident(to))
 			} else {
 				out = append(out, stmt("ALTER INDEX "+qname(old.Schema, ix.Name)+" RENAME TO "+ident(to)))
@@ -984,9 +1058,9 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			moved[to] = true
 			continue
 		}
-		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
-			if con, isCon := cons[ix.Name]; isCon { // backing index of a UNIQUE/EXCLUDE constraint
-				if ok && con.typ == "x" {
+		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !equal(ix, nx)) {
+			if con, isCon := conOf(ix); isCon { // backing index of a UNIQUE/EXCLUDE constraint
+				if ok && con.typ == "x" && !new.Exact {
 					return nil, fmt.Errorf("index %q belongs to an EXCLUDE constraint: change it in the SQL editor", ix.Name)
 				}
 				alter("DROP CONSTRAINT " + ident(con.name))
@@ -1068,7 +1142,11 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 	}
 
 	if pkChanged && len(newPK) > 0 {
-		if len(oldPK) > 0 && pkCon.head != "" && (pkCon.name != defaultKeyName(old.Name) || pkCon.tail != "") { // its own name, INCLUDE, DEFERRABLE
+		if named := len(oldPK) > 0 && pkCon.name != "" && pkCon.name != defaultKeyName(old.Name); newKey.Constraint != "" && named {
+			alter("ADD CONSTRAINT " + ident(pkCon.name) + " " + constraintSQL(newKey))
+		} else if newKey.Constraint != "" {
+			alter("ADD " + constraintSQL(newKey))
+		} else if len(oldPK) > 0 && pkCon.head != "" && (pkCon.name != defaultKeyName(old.Name) || pkCon.tail != "") { // its own name, INCLUDE, DEFERRABLE
 			alter("ADD " + pkCon.sql(newPK))
 		} else {
 			alter("ADD PRIMARY KEY (" + quoteList(newPK) + ")")
@@ -1083,7 +1161,13 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		if ix.Primary || moved[ix.Name] || ix.Name != "" && oldIx[ix.Name] {
 			continue
 		}
-		if con, ok := cons[ix.Name]; ok && con.fits(new, ix) {
+		con, ok := cons[ix.Name]
+		if new.Exact { // the other schema says whether it waits
+			con.tail = ""
+		}
+		if new.Exact && ix.Constraint != "" {
+			alter("ADD CONSTRAINT " + ident(ix.Name) + " " + constraintSQL(ix))
+		} else if ok && con.fits(new, ix) {
 			alter("ADD " + con.with(ix.Options).sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
 		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))

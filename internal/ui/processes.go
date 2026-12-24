@@ -91,7 +91,10 @@ func (w *Workspace) processesLeft() tea.Cmd { return w.processList(true) }
 
 // processList opens the list; with left it stays closed until the first answer has a running statement (see processesLeft).
 func (w *Workspace) processList(left bool) tea.Cmd {
-	if _, ok := w.sess.(db.ProcessLister); !w.caps.ProcessList || !ok {
+	if no, ok := w.refused("process_list"); ok {
+		return no
+	}
+	if _, ok := w.sess.(db.ProcessLister); !ok {
 		return w.a.say("the process list is not supported by %s", w.conn.Driver)
 	}
 	p := &pickerDlg{title: "Processes", empty: "loading…", hint: "Enter: show query   Space: mark   k: kill   s: sort   c: copy as   e: export   m: menu   r: refresh   Esc: dismiss"}
