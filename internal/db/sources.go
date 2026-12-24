@@ -12,9 +12,9 @@ import (
 // ResultSources lists, for each of the names of a statement's result columns, the identifiers its value is made of:
 // the name itself, what the select list has at that place, and everything an alias on the way stands for. It works
 // on names alone, without the schema, so it can name too much but not where a value came from. ok is false for a statement
-// it cannot read or that is nested too deep: any column may then hold anything.
-// shortcut: whole rows (row_to_json(u)) and the column lists of WITH t(a, b) are not followed; resolving them needs
-// the columns of every table.
+// it cannot read or that is nested too deep: any column may then hold anything. A column with UnknownSource among its sources
+// may too: FROM users t(a, b) needs the columns of the table.
+// shortcut: whole rows (row_to_json(u)) are not followed.
 func ResultSources(lexer, stmt string, names []string) (out [][]string, ok bool) {
 	defer stopPanic(func() { ok = false })
 	out = make([][]string, len(names))
@@ -35,41 +35,27 @@ func ResultSources(lexer, stmt string, names []string) (out [][]string, ok bool)
 	if dialect == "elasticsearch" || dialect == "athena" || dialect == "influxsql" {
 		toks = fieldPaths(toks)
 	}
-	aliases := map[string][]string{}
+	t := &tracer{dialect: dialect, batch: batch, aliases: map[string][]string{}, given: map[string]bool{}, words: map[string]bool{}, starred: make([]bool, len(names))}
+	toks = t.modifiers(toks)
+	t.all = t.from(toks)
 	if batch && scripted(dialect) { // a variable is a plain name, and may hold what any statement before gave it
-		all := mentions(toks)
 		for i := range out {
-			out[i] = all
+			out[i] = t.all
 		}
 	} else if dialect == "influxql" {
-		influxSources(toks, ok, names, out, aliases)
+		influxSources(toks, ok, names, out, t.aliases)
 	} else if ok && batch {
 		for _, st := range selects(toks) { // which of them a result belongs to is not known, so it can come from each
-			collectAliases(st, aliases)
-			ok = positions(st, out) && ok
+			ok = t.statement(st, out) && ok
 		}
 		if dialect == "mssql" {
-			outputs(toks, out, aliases)
+			outputs(toks, out, t.aliases)
 		}
 	} else if ok {
-		collectAliases(toks, aliases)
-		ok = positions(toks, out)
+		ok = t.statement(toks, out)
 	}
 	for i, n := range names {
-		seen := map[string]bool{}
-		todo := append([]string{n}, out[i]...)
-		out[i] = nil
-		for len(todo) > 0 {
-			id := todo[0]
-			todo = todo[1:]
-			key := strings.ToLower(id)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out[i] = append(out[i], id)
-			todo = append(todo, aliases[key]...)
-		}
+		out[i] = t.follow(n, out[i], t.starred[i])
 	}
 	return out, ok || dialect == "elasticsearch" && IsESRequest(stmt) // JSON, not SQL: maskResult goes through its documents
 }
@@ -307,10 +293,10 @@ func resultName(item []sqlTok) []string {
 	return []string{"?column?", item[0].s}
 }
 
-// collectAliases records what every named item of every select list in the statement, at any depth, is made of.
+// collectAliases records what every named item of every select list and RETURNING in the statement, at any depth, is made of.
 func collectAliases(toks []sqlTok, into map[string][]string) {
 	for i, t := range toks {
-		if !t.is("select") {
+		if !t.is("select", "returning") {
 			continue
 		}
 		items, _ := listItems(toks, i+1)
@@ -323,43 +309,17 @@ func collectAliases(toks []sqlTok, into map[string][]string) {
 	}
 }
 
-// positions adds to out[i] what the statement's select list has at place i, for every branch of a UNION. A * stands
-// for an unknown number of columns, so the items after it are counted from the end. False: a parenthesis is not closed.
-func positions(toks []sqlTok, out [][]string) bool {
-	for len(toks) > 0 && toks[0].is("(") && closing(toks, 0) == len(toks)-1 {
-		toks = toks[1 : len(toks)-1]
-	}
-	if len(toks) == 0 {
-		return true
-	}
+// statement adds to out[i] what the statement has at place i, for every branch of a UNION, and notes what its names stand
+// for. False: a parenthesis is not closed.
+func (t *tracer) statement(toks []sqlTok, out [][]string) bool {
+	collectAliases(toks, t.aliases)
+	t.walk(toks)
 	if r := find(toks, 0, "returning"); r < len(toks) {
 		items, _ := listItems(toks, r+1)
-		place(items, out)
-		return true
+		return t.place([]listing{{toks: toks, items: items, from: len(toks)}}, out, false)
 	}
-	if !toks[0].is("select", "with", "(") { // the rows of EXPLAIN SELECT ... are not the select list
-		return true
-	}
-	sure := true
-	for start := 0; start < len(toks); {
-		end := find(toks, start, "union", "intersect", "except", "minus")
-		branch := toks[start:end]
-		if len(branch) > 0 && branch[0].is("(") { // only what is inside: an ORDER BY or a LIMIT may stand behind the )
-			inner := closing(branch, 0)
-			sure = inner < len(branch) && positions(branch[1:inner], out) && sure
-		} else if q := query(branch); q > 0 {
-			sure = positions(branch[q:], out) && sure
-		} else if s := find(branch, 0, "select"); s < len(branch) {
-			items, from := listItems(branch, s+1)
-			place(items, out)
-			if sub := onlySubquery(branch, from); len(items) == 1 && len(items[0]) > 0 && items[0][len(items[0])-1].is("*") && sub != nil {
-				sure = positions(sub, out) && sure // SELECT * FROM (...) has the columns of the subquery
-			}
-		}
-		for start = end + 1; start < len(toks) && toks[start].is("all", "distinct"); start++ {
-		}
-	}
-	return sure
+	ls, sure := t.listings(toks) // none: the rows of EXPLAIN SELECT ... are not the select list
+	return t.place(ls, out, false) && sure
 }
 
 // query is where the statement itself starts behind the CTEs of WITH a AS (...) (SELECT ...), 0 when it is not in parentheses.
@@ -381,7 +341,7 @@ func query(toks []sqlTok) int {
 func place(items [][]sqlTok, out [][]string) {
 	first, last := len(items), -1
 	for i, it := range items {
-		if len(it) > 0 && it[len(it)-1].is("*") && (len(it) == 1 || it[len(it)-2].is(".")) {
+		if len(it) > 0 && isStar(it) {
 			first, last = min(first, i), i
 		}
 	}
@@ -407,7 +367,7 @@ func onlySubquery(toks []sqlTok, from int) []sqlTok {
 		return nil
 	}
 	end := closing(toks, from+1)
-	if end >= len(toks) || find(toks, end+1, "join", ",", "apply") < len(toks) && find(toks, end+1, "join", ",", "apply") < find(toks, end+1, "where", "group", "order") {
+	if end >= len(toks) || find(toks, end+1, "join", "straight_join", ",", "apply") < len(toks) && find(toks, end+1, "join", "straight_join", ",", "apply") < find(toks, end+1, "where", "group", "order", "select") {
 		return nil
 	}
 	return toks[from+2 : end]
