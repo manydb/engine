@@ -121,16 +121,21 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	sess := ss.o.Sess
-	stmts, err := tools.SchemaDiff(from, to, sess.PlanTable, sess.Caps().Dialect)
+	stmts, drops, err := tools.SchemaDiffParts(from, to, sess.PlanTable, sess.Caps().Dialect)
+	stmts = append(stmts, drops...)
 	var left tools.NotPlanned
 	if err != nil && (!errors.As(err, &left) || len(stmts) == 0) {
 		return nil, bad("%v", err)
 	}
 	plan, err := ss.storePlan(stmts, "", nil)
-	if err != nil || len(left) == 0 {
-		return plan, err
+	if err != nil {
+		return nil, err
 	}
 	out := plan.(map[string]any)
+	out["ask"] = tools.ConfirmDrops(len(drops), len(stmts))
+	if len(left) == 0 {
+		return out, nil
+	}
 	warnings := make([]string, len(left))
 	for i, l := range left {
 		warnings[i] = "Not in this plan: " + l
@@ -291,7 +296,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["changes"] = len(changes)
+	out["changes"], out["ask"] = len(changes), tools.Confirm(changes, len(stmts), false)
 	if len(notes) > 0 {
 		out["warnings"] = notes
 	}
@@ -366,6 +371,6 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["seed"] = req.Seed
+	out["seed"], out["ask"] = req.Seed, tools.Confirm(changes, len(stmts), false)
 	return out, nil
 }

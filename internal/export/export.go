@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf16"
 
 	"github.com/xuri/excelize/v2"
@@ -92,7 +91,7 @@ func ForTable(ctx context.Context, sess db.Session, ref db.ObjRef, o Options) (O
 // MySQL and SQLite then name none at all, but these engines put it into their CREATE TABLE text.
 func schemaIn(sess db.Session, ref db.ObjRef, o Options) string {
 	switch {
-	case ref.Schema != "":
+	case ref.Schema != "" || o.Format != "sql":
 	case sess.Caps().Schemas:
 		return sess.CurrentSchema()
 	case o.Structure && (sess.Caps().Dialect == "clickhouse" || sess.Caps().Dialect == "cql"):
@@ -851,8 +850,7 @@ func (e *sqlEnc) row(vals []any) error {
 	return err
 }
 
-// lit is Dialect.Literal (display-only) fixed up for special floats, times and SQL Server's Unicode text. typ is
-// the column's type.
+// lit is Dialect.Literal (display-only) fixed up for special floats and times. typ is the column's type.
 func (e *sqlEnc) lit(v any, typ string) string {
 	if e.d.Name == "bigquery" {
 		if x, ok, _ := db.BigQueryLiteral(typ, v); ok {
@@ -872,9 +870,6 @@ func (e *sqlEnc) lit(v any, typ string) string {
 			if n, ok := db.OracleDecimal(strings.ToUpper(typ), x); ok {
 				return n
 			}
-		}
-		if e.d.Name == "mssql" && strings.ContainsFunc(x, func(r rune) bool { return r > unicode.MaxASCII }) {
-			return "N" + e.d.Literal(x) // without the N the text goes through the database's code page
 		}
 		if e.d.Name == "athena" { // Trino converts no text by itself
 			switch t, _, _ := strings.Cut(typ, "("); t {

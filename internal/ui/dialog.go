@@ -537,7 +537,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 		if i == f.idx {
 			focusRow = len(rows)
 		}
-		if fl.Kind == fLabel && fl.Label == "" && !sqlish(fl.Value) { // a note: wrapped over the full width, not cut at the value column
+		if fl.Kind == fLabel && fl.Label == "" { // a note: wrapped over the full width, not cut at the value column
 			for _, l := range wordWrap(marks(fl.Value), w-8) {
 				rows = append(rows, "  "+th.Dim.Render(l))
 			}
@@ -581,7 +581,7 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 			}
 		case fLabel:
 			text := marks(fl.Value)
-			if ls := wordWrap(text, vw); !sqlish(text) && len(ls) > 1 {
+			if ls := wordWrap(text, vw); len(ls) > 1 {
 				for _, l := range ls[:len(ls)-1] {
 					rows = append(rows, mark+label+"  "+th.Dim.Render(l))
 					mark, label = "  ", strings.Repeat(" ", lcol)
@@ -589,10 +589,6 @@ func (f *formDlg) View(th Theme, maxW, maxH int) string {
 				text = ls[len(ls)-1]
 			}
 			val = th.Dim.Render(text)
-			if sqlish(fl.Value) { // the statement a password prompt guards
-				v := ansi.Truncate(oneLine(fl.Value), vw, "…")
-				val = highlight(th, v, lexLines("postgres", []string{v})[0])
-			}
 		}
 		rows = append(rows, mark+label+"  "+val)
 	}
