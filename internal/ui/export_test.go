@@ -220,3 +220,17 @@ func TestExportFormatsOfTheEngine(t *testing.T) {
 		}
 	}
 }
+
+// A Parquet column that is binary because its values are of several kinds is named when the export ends.
+func TestExportNamesMixedColumns(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	res := &db.Result{Columns: []db.ResultColumn{{Name: "b"}}, Rows: [][]any{{"text"}, {[]byte{0, 0xff}}}, HasRows: true}
+	h.pump(h.a.ws().runExport(filepath.Join(t.TempDir(), "m.parquet"), export.Options{Format: "parquet"}, nil, db.FilterSet{}, res, false))
+	if l := h.a.ws().jobs; len(l) != 1 || l[0].err != nil {
+		t.Fatalf("jobs %+v", l)
+	}
+	if s := strings.Join(strings.Fields(h.screen()), " "); !strings.Contains(s, "text that is not UTF-8: b") {
+		t.Error(s)
+	}
+}

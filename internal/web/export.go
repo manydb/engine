@@ -7,6 +7,7 @@ import (
 	"manydb/internal/export"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -87,6 +88,7 @@ func (s *Server) export(ss *session, r *http.Request) (any, error) {
 	if req.LineBreak != nil {
 		o.CSV.LineBreak = *req.LineBreak
 	}
+	o.Note = func(n string) { noteHeader(rw(r), n) }
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	var write func(io.Writer) error
@@ -184,6 +186,7 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 		return nil, err
 	}
 	j := &job{kind: "export", title: "Export " + req.Ref.Name, file: f.Name(), fileName: req.fileName(ss, o)}
+	o.Note = j.noted
 	id := ss.startJob(j, func(ctx context.Context) error {
 		err := export.Table(ctx, ss.o.Sess, req.Ref, req.Filters, o, f, func(n int64) {
 			j.mu.Lock()
@@ -210,6 +213,21 @@ func (j *job) wasCut(n int) {
 	defer j.mu.Unlock()
 	j.cut, j.fileName = n, export.CutName(j.fileName, n)
 	j.out.Add(export.CutNote(n))
+}
+
+// noted keeps what the export says of its file (export.Options.Note), for the download and in the jobs centre.
+func (j *job) noted(n string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.note = n
+	j.out.Add(n)
+}
+
+// noteHeader sends such a note with the file: the page says it. A header holds ASCII only.
+func noteHeader(w http.ResponseWriter, n string) {
+	if n != "" {
+		w.Header().Set("X-Manydb-Note", url.PathEscape(n))
+	}
 }
 
 func (j *job) removeFile() {

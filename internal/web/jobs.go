@@ -85,6 +85,7 @@ type job struct {
 	out            backup.Output // backup / restore output
 	paused         *atomic.Bool  // search job: set by .../search/{job}/pause
 	file, fileName string        // export job: the finished temp file and the name to download it as
+	note           string        // export job: what to know of the file, see noted
 	cut            int           // export job: the file holds only this many rows, and the query returns more
 	created        time.Time     // when the job started; kept exports are evicted oldest first
 	kind, title    string        // import | export | backup | restore | search | diff, and the line the jobs centre shows
