@@ -471,6 +471,39 @@ type crdbDeps struct {
 	pkName    string
 	attrs     []string          // what puts back the grants and, last, the owner
 	ownedSeqs map[string]string // column -> sequence it owns (serial)
+	identity  map[string]crdbIdentity
+	types     map[string]string // column -> its type as SHOW CREATE TABLE has it: format_type leaves out the shape of a geometry and calls INT4 integer, which here is INT8
+	taken     []string          // names of relations in the schema that look like those a rebuild makes
+}
+
+// crdbIdentity is the sequence of an identity column. It belongs to the column, so the new table has one of its own, which
+// goes on where this one is.
+type crdbIdentity struct {
+	name    string   // without its schema
+	options string   // " (START 100 INCREMENT 10)", as SHOW CREATE TABLE has them
+	attrs   []string // what puts back the grants and the owner: an INSERT needs USAGE on the sequence
+}
+
+var (
+	crdbIdentityRe = regexp.MustCompile(` AS IDENTITY( \([^)]*\))`)
+	crdbTypeRe     = regexp.MustCompile(`^(.+?)(?: NOT VISIBLE)?(?: NOT)? NULL\b`)
+)
+
+// crdbColumnLines maps the columns in a SHOW CREATE TABLE text to what stands behind their names.
+func crdbColumnLines(create string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(create, "\n") {
+		l, ok := strings.CutPrefix(line, "\t")
+		if !ok {
+			continue
+		}
+		if q := crdbFirst.FindString(l); q != "" {
+			out[strings.ReplaceAll(q[1:len(q)-1], `""`, `"`)] = strings.TrimSpace(l[len(q):])
+		} else if name, rest, _ := strings.Cut(l, " "); name == strings.ToLower(name) { // else CONSTRAINT, INDEX, ...
+			out[name] = rest
+		}
+	}
+	return out
 }
 
 // crdbInFK is a foreign key of another table to the one that is rebuilt.
@@ -532,7 +565,7 @@ func crdbNotCarried(create string) []string {
 }
 
 func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, error) {
-	d := &crdbDeps{colNotes: map[string]string{}, ixNotes: map[string]string{}, conNotes: map[string]string{}, ownedSeqs: map[string]string{}, checkCols: map[string][]string{}, indexes: map[string]string{}}
+	d := &crdbDeps{colNotes: map[string]string{}, ixNotes: map[string]string{}, conNotes: map[string]string{}, ownedSeqs: map[string]string{}, identity: map[string]crdbIdentity{}, types: map[string]string{}, checkCols: map[string][]string{}, indexes: map[string]string{}}
 	rel := qname(t.Schema, t.Name)
 	q := func(sql string, scan func(pgx.Rows) error) error { return s.query(ctx, sql, []any{rel}, scan) }
 	create, err := s.strings(ctx, "SELECT create_statement FROM [SHOW CREATE TABLE "+rel+"]")
@@ -669,6 +702,28 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 	}); err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", t.Name, err)
 	}
+	lines := crdbColumnLines(create[0])
+	for _, c := range t.Columns {
+		if m := crdbTypeRe.FindStringSubmatch(lines[c.Name]); m != nil {
+			d.types[c.Name] = m[1]
+		}
+		if identityOf(&c) == "" || d.ownedSeqs[c.Name] == "" {
+			continue
+		}
+		_, name := db.ParseObject("postgres", d.ownedSeqs[c.Name])
+		delete(d.ownedSeqs, c.Name)
+		id := crdbIdentity{name: name}
+		if m := crdbIdentityRe.FindStringSubmatch(lines[c.Name]); m != nil {
+			id.options = m[1]
+		}
+		if id.attrs, err = s.crdbOwnerAndGrants(ctx, t.Schema, name); err != nil {
+			return nil, err
+		}
+		d.identity[c.Name] = id
+	}
+	if d.taken, err = s.strings(ctx, `SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%\_manydb\_%'`, t.Schema); err != nil {
+		return nil, fmt.Errorf("names in %s: %w", t.Schema, err)
+	}
 	return d, nil
 }
 
@@ -718,6 +773,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	_, n = db.FollowRenames(o, n)
 	old := qname(o.Schema, o.Name)
 	tmpName := o.Name + "_manydb_rebuild"
+	for slices.ContainsFunc(d.taken, func(x string) bool { return strings.HasPrefix(x, tmpName) }) { // the server names its sequences after it
+		tmpName += "_"
+	}
 	tmp := qname(o.Schema, tmpName)
 	oldName := o.Name + "_manydb_old"
 	var out []db.Statement
@@ -729,8 +787,10 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	for _, f := range d.inFKs { // renamed, not dropped: a name dropped in this transaction cannot be used again in it
 		add("ALTER TABLE " + f.table + " RENAME CONSTRAINT " + ident(f.name) + " TO " + ident(f.name+"_manydb_old"))
 	}
-	for _, seq := range d.ownedSeqs {
-		add("ALTER SEQUENCE " + seq + " OWNED BY NONE")
+	for _, c := range n.Columns {
+		if seq := d.ownedSeqs[c.OrigName]; seq != "" {
+			add("ALTER SEQUENCE " + seq + " OWNED BY NONE")
+		}
 	}
 	var parts, into, from []string
 	for _, c := range n.Columns {
@@ -740,6 +800,12 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 		if c.OrigName == "" {
 			parts = append(parts, "  "+newColumnSQL(c))
 			continue
+		}
+		if typ := d.types[c.OrigName]; typ != "" && strings.EqualFold(c.Type, columnType(o, c.OrigName)) {
+			c.Type = typ
+		}
+		if id, ok := d.identity[c.OrigName]; ok {
+			c.Extra += id.options
 		}
 		parts = append(parts, "  "+columnSQL(c))
 		if strings.HasPrefix(c.Extra, "GENERATED ALWAYS AS (") { // computed: the new table computes it again
@@ -780,6 +846,22 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	add("CREATE TABLE " + tmp + " (\n" + strings.Join(parts, ",\n") + "\n) WITH (schema_locked = false)")
 	if len(into) > 0 {
 		add("INSERT INTO " + tmp + " (" + strings.Join(into, ", ") + ") OVERRIDING SYSTEM VALUE SELECT " + strings.Join(from, ", ") + " FROM " + old)
+	}
+	for _, c := range n.Columns {
+		id, ok := d.identity[c.OrigName]
+		if !ok {
+			continue
+		}
+		made, was, aside := tmpName+"_"+c.Name+"_seq", qname(o.Schema, id.name), id.name+"_manydb_old"
+		for slices.Contains(d.taken, aside) {
+			aside += "_"
+		}
+		add("SELECT setval(" + lit(qname(o.Schema, made)) + ", last_value, is_called) FROM " + was)
+		add("ALTER SEQUENCE " + was + " RENAME TO " + ident(aside)) // it goes with the old table
+		add("ALTER SEQUENCE " + qname(o.Schema, made) + " RENAME TO " + ident(id.name))
+		for _, a := range id.attrs {
+			add(a)
+		}
 	}
 	// the old table moves aside before the new one takes its name, and is dropped at the end: dropping it first
 	// and reusing its name in the same transaction leaves CockroachDB's DROP job running forever.
@@ -841,9 +923,9 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	if note, ok := d.ixNotes[d.pkName]; ok && len(pkOf(n)) > 0 {
 		add("COMMENT ON INDEX " + old + "@" + ident(o.Name+"_pkey") + " IS " + lit(note))
 	}
-	for col, seq := range d.ownedSeqs {
-		if nn, ok := newName[col]; ok {
-			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(nn))
+	for _, c := range n.Columns {
+		if seq := d.ownedSeqs[c.OrigName]; seq != "" {
+			add("ALTER SEQUENCE " + seq + " OWNED BY " + old + "." + ident(c.Name))
 		}
 	}
 	for _, f := range d.inFKs {
