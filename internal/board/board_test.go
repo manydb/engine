@@ -244,3 +244,13 @@ func (o one) Caps() db.Capabilities { return db.Capabilities{Dialect: "postgres"
 func (o one) Exec(context.Context, string, int) (*db.Result, error) {
 	return &db.Result{Columns: []db.ResultColumn{{Name: "c"}}, Rows: [][]any{{o.v}}}, nil
 }
+
+func TestBoardWithoutANameHasThatOfItsFile(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	os.MkdirAll(Dir(), 0o700)
+	os.WriteFile(filepath.Join(Dir(), "sales eu.toml"), []byte("[[panel]]\ntitle = \"a\"\nquery = \"select 1\"\n"), 0o600)
+	bs, err := List()
+	if err != nil || len(bs) != 1 || bs[0].Name != "sales eu" || bs[0].Err != nil {
+		t.Fatalf("%+v %v", bs, err)
+	}
+}
