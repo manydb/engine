@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"manydb/internal/backup"
 	"manydb/internal/keymap"
 	"manydb/internal/menus"
 )
@@ -25,9 +26,10 @@ type jobEntry struct {
 	done     bool
 	err      error
 	stopped  bool
-	progress float64 // 0-1, -1 when unknown (the jobs report text, not fractions)
-	note     string  // the last status line the job reported
-	file     string  // what it wrote ("" = nothing to reveal)
+	progress float64        // 0-1, -1 when unknown (the jobs report text, not fractions)
+	note     string         // the last status line the job reported
+	file     string         // what it wrote ("" = nothing to reveal)
+	out      *backup.Output // what its tool printed (nil = it runs none)
 	cancel   context.CancelFunc
 }
 
@@ -43,7 +45,7 @@ func jobKind(label string) string {
 	}
 }
 
-// addJob registers a job that is starting; it takes the file noted in w.jobFile.
+// addJob registers a job that is starting; it takes the file and the output noted in w.jobFile and w.jobOut.
 func (w *Workspace) addJob(label string, cancel context.CancelFunc) *jobEntry {
 	w.nextJob++
 	e := &jobEntry{id: w.nextJob, kind: jobKind(label), title: label, started: time.Now(), progress: -1, cancel: cancel}
@@ -51,6 +53,7 @@ func (w *Workspace) addJob(label string, cancel context.CancelFunc) *jobEntry {
 		e.file, _ = filepath.Abs(w.jobFile)
 		w.jobFile = ""
 	}
+	e.out, w.jobOut = w.jobOut, nil
 	w.jobs = append(w.jobs, e)
 	return e
 }
@@ -103,9 +106,62 @@ func (e *jobEntry) status(spin string) string {
 	case e.stopped:
 		return "■ " + orDefault(e.left, "stopped")
 	case e.err != nil:
-		return "✗ " + strings.ReplaceAll(cleanReply(e.err.Error()), "\n", " ")
+		return "✗ " + strings.NewReplacer("\n", " ", "\t", " ").Replace(cleanReply(e.err.Error()))
 	}
 	return "✓ done in " + e.elapsed()
+}
+
+// speaks says whether message has something to read.
+func (e *jobEntry) speaks() bool {
+	return e.done && (e.err != nil || e.left != "" || e.out != nil && e.out.Count() > 0)
+}
+
+// message is all there is to read about a job that is over: why it failed or stopped, then what its tool printed.
+func (e *jobEntry) message() []string {
+	why := e.left
+	if e.err != nil {
+		why = strings.ReplaceAll(cleanReply(e.err.Error()), "\t", "  ")
+	}
+	var lines []string
+	if why != "" {
+		lines = strings.Split(why, "\n")
+	}
+	if e.out == nil {
+		return lines
+	}
+	said := e.out.Lines()
+	if n := len(said); n > 0 && e.err != nil && said[n-1] == "✗ "+cleanReply(e.err.Error()) { // the run dialog ends with it: it is on top here
+		said = said[:n-1]
+	}
+	if len(said) > 0 {
+		if why != "" {
+			lines = append(lines, "", "Output:")
+		}
+		for _, l := range said {
+			lines = append(lines, strings.ReplaceAll(l, "\t", "  "))
+		}
+	}
+	return lines
+}
+
+// showMessage opens the whole message of a job, to scroll and to copy.
+func (w *Workspace) showMessage(e *jobEntry) tea.Cmd {
+	switch {
+	case !e.done:
+		return w.a.say("%s is still running", e.title)
+	case !e.speaks():
+		return w.a.say("%s has no message", e.title)
+	}
+	lines, title := e.message(), e.title
+	switch {
+	case e.err != nil:
+		title = "✗ " + title
+	case e.stopped:
+		title = "■ " + title
+	}
+	w.a.push(&textViewDlg{title: title, danger: e.err != nil, lines: lines,
+		actions: []viewAction{{Key: "c", Label: "c: copy", Do: func() tea.Cmd { return w.a.copyText(strings.Join(lines, "\n"), "the message") }}}})
+	return nil
 }
 
 func (e *jobEntry) elapsed() string {
@@ -131,7 +187,7 @@ func (a *App) finishSignal(msg string) tea.Cmd {
 	return tea.Raw("\a\x1b]9;" + msg + "\x07\x1b]777;notify;manydb;" + msg + "\x07")
 }
 
-// jobsDlg lists the workspace's jobs. Enter opens the row menu (menus.Jobs); s stops, o opens the folder, d dismisses.
+// jobsDlg lists the workspace's jobs. Enter opens the whole message of the selected one, or the row menu (menus.Jobs, also m) when it has none; s stops, o opens the folder, d dismisses.
 type jobsDlg struct {
 	w        *Workspace
 	sel, top int
@@ -157,6 +213,8 @@ func (w *Workspace) jobAction(act string, e *jobEntry) tea.Cmd {
 			return w.a.say("that job is not running")
 		}
 		return w.a.say("stopping %s…", e.title)
+	case "message":
+		return w.showMessage(e)
 	case "reveal":
 		if e.file == "" {
 			return w.a.say("%s wrote no file", e.title)
@@ -204,6 +262,9 @@ func (d *jobsDlg) Update(msg tea.Msg) (Overlay, tea.Cmd) {
 			return d, cmd
 		}
 	case "enter", "m":
+		if e != nil && k.Keystroke() == "enter" && e.speaks() {
+			return d, d.w.showMessage(e)
+		}
 		if e != nil {
 			d.w.a.pushMenu(e.title, menus.Jobs, menus.Env{}, func(it menus.Item) tea.Cmd {
 				cmd := d.w.jobAction(it.Action, e)
@@ -240,7 +301,7 @@ func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 		case e.done && !e.stopped:
 			st = th.OK
 		}
-		body = append(body, listRow(th, i == d.sel, left+" ", on(st).Render(fit(stat, max(8, cw-width(left)-2))), cw))
+		body = append(body, listRow(th, i == d.sel, left+" ", on(st).Render(fit(stat, max(8, cw-width(left)-3))), cw))
 		if e.file != "" && i == d.sel {
 			body = append(body, th.Dim.Render("   "+e.file))
 		}
@@ -253,5 +314,9 @@ func (d *jobsDlg) View(th Theme, maxW, maxH int) string {
 			body = append(body, th.Dim.Render("  "+l))
 		}
 	}
-	return box(th, fmt.Sprintf("Background jobs · %s", d.w.conn.Name), body, "↑↓: move   s: stop   o: open folder   d: dismiss   Enter: menu   Esc: close", w)
+	enter := "Enter: menu"
+	if e := d.cur(); e != nil && e.speaks() {
+		enter = "Enter: message   m: menu"
+	}
+	return box(th, fmt.Sprintf("Background jobs · %s", d.w.conn.Name), body, "↑↓: move   s: stop   o: open folder   d: dismiss   "+enter+"   Esc: close", w)
 }

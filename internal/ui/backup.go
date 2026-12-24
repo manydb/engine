@@ -454,6 +454,7 @@ func (w *Workspace) runBackup(cmd *exec.Cmd, verb, name, out string, restore boo
 		return w.a.fail(err)
 	}
 	d := &backupRunDlg{w: w, title: verb + " " + name, running: true}
+	w.jobOut = &d.out
 	d.add("$ " + backup.Display(cmd))
 	d.add("")
 	d.stops = "The tool is stopped. What it restored so far stays in the database."
@@ -550,6 +551,7 @@ func (w *Workspace) runSQLBackup(stmts []db.Statement, title string) tea.Cmd {
 		return w.a.fail(err)
 	}
 	d := &backupRunDlg{w: w, title: title, running: true, stops: "No more statements are sent. The server may go on with the one it has."}
+	w.jobOut = &d.out
 	w.a.push(d)
 	return w.job(strings.ToLower(title), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 		for _, st := range stmts {
