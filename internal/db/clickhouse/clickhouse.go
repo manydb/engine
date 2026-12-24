@@ -643,8 +643,12 @@ func (s *session) query(ctx context.Context, sql string, limit int, args ...any)
 // run executes a statement without a result set. Mutations are made synchronous so the UI
 // sees their effect at once; the setting is skipped for reads because readonly users may not set it.
 func (s *session) run(ctx context.Context, sql string, args ...any) (uint64, error) {
+	return s.runWith(ctx, ch.Settings{"mutations_sync": 1}, sql, args...)
+}
+
+func (s *session) runWith(ctx context.Context, set ch.Settings, sql string, args ...any) (uint64, error) {
 	var wrote atomic.Uint64
-	ctx = ch.Context(untimed{ctx}, ch.WithSettings(ch.Settings{"mutations_sync": 1}), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
+	ctx = ch.Context(untimed{ctx}, ch.WithSettings(set), ch.WithProgress(func(p *ch.Progress) { wrote.Add(p.WroteRows) }))
 	err := s.c().Exec(ctx, sql, args...)
 	return wrote.Load(), err
 }
@@ -738,7 +742,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			return fmt.Errorf("nothing was sent: %w: %s", db.ErrRowGone, st.Shown())
 		}
 	}
-	for i, st := range stmts {
+	for i, together := 0, 1; i < len(stmts); i += together {
+		st := stmts[i]
+		if together = sameInsert(stmts[i:]); together > 1 {
+			if err := s.insertRows(ctx, stmts, i, i+together); err != nil {
+				return db.StoppedAt(i, err)
+			}
+			continue
+		}
 		if !rowMutation.MatchString(st.Text) { // DDL may change the columns Plan matches rows on
 			s.forgetRowCols()
 		}

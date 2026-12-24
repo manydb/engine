@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"manydb/internal/db"
+	"manydb/internal/export"
 )
 
 func TestDocumentsKeepTheirKeysAndValues(t *testing.T) {
@@ -138,6 +139,46 @@ func TestEmptyCSVFieldIsLeftOutOfADocument(t *testing.T) {
 	}
 }
 
+func parquetFile(t *testing.T, cols []string, rows ...[]any) string {
+	t.Helper()
+	res := &db.Result{Rows: rows}
+	for _, c := range cols {
+		res.Columns = append(res.Columns, db.ResultColumn{Name: c})
+	}
+	var b strings.Builder
+	if err := export.Write(&b, res, export.Options{Format: "parquet"}); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// The Parquet export writes NULL for a field the document does not have. An empty text is one there, not a missing field.
+func TestNullInAParquetFileIsLeftOutOfADocument(t *testing.T) {
+	in := parquetFile(t, []string{"id", "g", "age"}, []any{"u1", "G", int64(5)}, []any{"u2", nil, nil}, []any{"u3", "", int64(0)}, []any{"u4", "NIL", nil})
+	run := func(dialect string, o Options) []db.Change {
+		t.Helper()
+		f := &fake{dialect: dialect}
+		o.Source, o.Table = "parquet", tbl
+		if err := Run(context.Background(), f, strings.NewReader(in), o, nil); err != nil {
+			t.Fatal(dialect, err)
+		}
+		return f.plans[0]
+	}
+	kv := func(col string, v any) db.KeyVal { return db.KeyVal{Col: col, Val: v} }
+	for _, d := range []string{"partiql", "mongo", "elasticsearch"} {
+		p := run(d, Options{NullAs: "NIL"})
+		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2")}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", "u3"), kv("g", ""), kv("age", "0")}) || !reflect.DeepEqual(p[3].Set, []db.KeyVal{kv("id", "u4"), kv("g", db.Null)}) {
+			t.Errorf("%s: %+v", d, p)
+		}
+		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("age", db.Null)}) || !reflect.DeepEqual(p[2].Set[1], kv("g", db.Null)) {
+			t.Errorf("%s, empty is NULL: %+v", d, p)
+		}
+	}
+	if p := run("postgres", Options{}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("age", db.Null)}) {
+		t.Errorf("postgres: %+v", p[1].Set)
+	}
+}
+
 // picky refuses a row whose id is bad, as DynamoDB's planner does with one that has no key.
 type picky struct{ *fake }
 
@@ -159,6 +200,7 @@ func TestRefusedDocumentIsNamed(t *testing.T) {
 		{"csv", "id,v\n1,\"two\nlines\"\n2,b\n3,c\n,d\n5,e\n", "line 6: needs an id (processed 2 rows; rows before the failure were committed)"},
 		{"csv", "id,v\n1,a\n,d\n", "line 3: needs an id"},
 		{"json", `[{"id":1},{"id":2},{"id":3},{"v":4}]`, "row 4: needs an id (processed 2 rows; rows before the failure were committed)"},
+		{"parquet", parquetFile(t, []string{"id", "v"}, []any{"1", "a"}, []any{"2", "b"}, []any{"3", "c"}, []any{nil, "d"}), "row 4: needs an id (processed 2 rows; rows before the failure were committed)"},
 	} {
 		f := &fake{dialect: "partiql"}
 		err := Run(context.Background(), picky{f}, strings.NewReader(e.in), Options{Source: e.source, Header: true, Table: tbl, Batch: 2}, nil)
