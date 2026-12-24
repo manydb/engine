@@ -1354,18 +1354,15 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 	apply := func(l safemode.Level) tea.Cmd {
 		w.level = l
 		// the level lives in the connection (as in TablePlus), so config and toolbar cannot disagree
-		for i := range w.a.d.Conns {
-			if w.a.d.Conns[i].Name == w.conn.Name {
-				w.a.d.Conns[i].SafeMode = string(l)
-				w.conn.SafeMode = string(l)
-				if w.conn.Source != "" { // [[source]] files are read-only: say so instead of claiming it was saved
-					return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
-				}
-				if err := w.a.saveConns(); err != nil {
-					return w.a.fail(err)
-				}
-				break // the save may have replaced the list
-			}
+		w.conn.SafeMode = string(l)
+		kept, err := w.setSaved(func(c *config.Connection) { c.SafeMode = string(l) })
+		switch {
+		case err != nil:
+			return w.a.fail(err)
+		case !kept:
+			return w.a.say("safe mode: %s%s", l.Label(), notSaved)
+		case w.conn.Source != "": // [[source]] files are read-only: say so instead of claiming it was saved
+			return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
 		}
 		return w.a.did("safe mode: %s", l.Label())
 	}

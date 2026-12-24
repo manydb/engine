@@ -299,3 +299,69 @@ func TestURLOfTheCommandLineIsNotDeleted(t *testing.T) {
 		t.Fatalf("the workspace is called %s, the list %+v", w.conn.Name, h.a.d.Conns)
 	}
 }
+
+// #870: a connection that another program deleted came back, with its password, as soon as the workspace that was still open
+// changed something of it. Neither the open workspace nor a form of the list may write it.
+func TestDeletedElsewhereStaysDeleted(t *testing.T) {
+	for name, change := range map[string]func(h *harness, w *Workspace){
+		"safe mode": func(h *harness, w *Workspace) { h.pump(w.pickSafeMode()); h.pickLabel("Alert Mode 2") },
+		"colour":    func(h *harness, w *Workspace) { h.pump(w.pickColour()); h.press("down", "enter") },
+		"tool paths": func(h *harness, w *Workspace) {
+			_, err := w.setSaved(func(c *config.Connection) { c.Tools = map[string]string{"psql": "/x"} })
+			if err != nil {
+				h.t.Fatal(err)
+			}
+		},
+		"edited in the list": func(h *harness, _ *Workspace) {
+			setField(h.t.(*testing.T), h, "host", "h2")
+			h.press("enter")
+			h.want("not in the list any more")
+		},
+		"renamed in the list": func(h *harness, _ *Workspace) {
+			setField(h.t.(*testing.T), h, "name", "again")
+			h.press("enter")
+			h.want("not in the list any more")
+		},
+		"its group renamed": func(h *harness, _ *Workspace) {
+			h.a.d.Conns[0].Group = "G"
+			if err := h.a.saveConns(); err != nil {
+				h.t.Fatal(err)
+			}
+		},
+	} {
+		for _, noticed := range []bool{true, false} { // by the look before the key, or only by the save
+			t.Run(name+map[bool]string{true: ", noticed", false: ""}[noticed], func(t *testing.T) {
+				h := newHarness(t, nil)
+				e := h.otherProgram()
+				h.connect()
+				w := h.a.ws()
+				if form := strings.HasSuffix(name, "in the list"); form && noticed {
+					t.Skip("a form that is open keeps the list as it is")
+				} else if form {
+					h.a.inWS = false
+					h.press("e")
+				}
+				e.save(true, config.Connection{Name: "other", Driver: config.Postgres, Host: "h9"}, config.Connection{Name: "third", Driver: config.Postgres, Host: "h8"})
+				if !noticed { // it was deleted this very moment, and the log of renames may still come
+					defer func(d time.Duration) { connSettles = d }(connSettles)
+					connSettles = 24 * time.Hour
+				} else if h.press("j"); name == "its group renamed" {
+					t.Skip("the entry is not in the list any more")
+				}
+				change(h, w)
+				b, err := os.ReadFile(h.a.d.ConnPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s := string(b); strings.Contains(s, `"shop"`) || strings.Contains(s, "again") || strings.Contains(s, "pw") || !strings.Contains(s, `"other"`) {
+					t.Fatalf("the file:\n%s", s)
+				}
+				if name == "safe mode" {
+					if !strings.Contains(h.a.toast, "its connection was deleted or leads elsewhere now, so nothing was saved") || w.level != safemode.Alert2 {
+						t.Fatalf("the workspace is on %s and says %q", w.level, h.a.toast)
+					}
+				}
+			})
+		}
+	}
+}

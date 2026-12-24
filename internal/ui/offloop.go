@@ -454,6 +454,26 @@ func (w *Workspace) tighten(c config.Connection) string {
 	return strings.Join(what, ", ")
 }
 
+// setSaved changes a field of the connection the workspace was opened from, in the list and in connections.toml. kept is false
+// when there is no such connection any more, because another program deleted it or made it lead elsewhere: nothing is written then.
+func (w *Workspace) setSaved(set func(c *config.Connection)) (kept bool, err error) {
+	name := w.conn.Name
+	i := slices.IndexFunc(w.a.d.Conns, func(c config.Connection) bool { return c.Name == name })
+	if w.saved == nil || i < 0 {
+		return false, nil
+	}
+	if set(&w.a.d.Conns[i]); w.conn.Source != "" { // [[source]] files are read-only: for this session only
+		return true, nil
+	}
+	if err := w.a.saveConns(); err != nil {
+		return true, err
+	}
+	return w.saved != nil, nil // followConns has looked
+}
+
+// notSaved ends the message about a setting that setSaved did not keep.
+const notSaved = " for this workspace only: its connection was deleted or leads elsewhere now, so nothing was saved"
+
 // connFiles are the files the list of connections comes from: connections.toml, and the ones of the [[source]] folders.
 func (a *App) connFiles() []string {
 	files := []string{a.d.ConnPath}
@@ -491,6 +511,14 @@ func (a *App) lookAgain() tea.Cmd {
 	if stamp == a.connStamp || stamp == "" {
 		return again
 	}
+	if names, err := config.StoredNames(a.d.ConnPath); err == nil && time.Since(last) < connSettles {
+		for _, w := range a.wss {
+			name, _ := a.d.State.NameNow(w.conn.Name, w.renames)
+			if w.saved != nil && w.saved.Source == "" && name != a.d.Typed && name == w.conn.Name && !slices.Contains(names, name) {
+				return again // see connSettles; the next key looks again
+			}
+		}
+	}
 	cs, err := config.LoadAllConnections(a.d.ConnPath, a.d.Cfg.Sources)
 	if err != nil {
 		a.connStamp = stamp
@@ -500,12 +528,6 @@ func (a *App) lookAgain() tea.Cmd {
 		a.d.Typed = "" // saved since
 	} else if i := slices.IndexFunc(a.d.Conns, there); i >= 0 {
 		cs = append(cs, a.d.Conns[i])
-	}
-	for _, w := range a.wss {
-		name, _ := a.d.State.NameNow(w.conn.Name, w.renames)
-		if there := func(c config.Connection) bool { return c.Name == name }; w.saved != nil && !slices.ContainsFunc(cs, there) && name == w.conn.Name && time.Since(last) < connSettles {
-			return nil // see connSettles; the next key looks again
-		}
 	}
 	was := a.d.Conns
 	a.connStamp, a.d.Conns = stamp, cs

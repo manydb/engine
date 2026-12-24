@@ -128,3 +128,26 @@ func TestSettingsSavedAtTheSameTimeAreBothKept(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveConnectionsDoesNotBringBackWhatWasDeletedElsewhere(t *testing.T) {
+	const a, b = "[[connection]]\nname = \"a\"\ndriver = \"postgres\"\nhost = \"ha\"\npassword = \"secret\"\n", "[[connection]]\nname = \"b\"\ndriver = \"postgres\"\nhost = \"hb\"\n"
+	p := filepath.Join(t.TempDir(), "connections.toml")
+	writeConns(t, p, a, b)
+	mine, err := LoadConnections(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConns(t, p, b)
+	if names, err := StoredNames(p); err != nil || len(names) != 1 || names[0] != "b" || !Gone(p, "a") || Gone(p, "b") || Gone(p, "new") {
+		t.Fatalf("names %v %v", names, err)
+	}
+	mine[0].SafeMode = "alert2" // changed here
+	for range 2 {
+		if err := SaveConnections(p, mine); err != nil {
+			t.Fatal(err)
+		}
+		if text, _ := os.ReadFile(p); strings.Contains(string(text), "secret") || !strings.Contains(string(text), `"b"`) {
+			t.Fatalf("%s", text)
+		}
+	}
+}
