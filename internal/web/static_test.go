@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -119,8 +120,8 @@ func TestStaticFilesAreCompressedAndCached(t *testing.T) {
 	if r, _ := get(t, h, "GET", "/index.html?x=1"); r.StatusCode != http.StatusMovedPermanently || r.Header.Get("Location") != "./?x=1" {
 		t.Errorf("/index.html: %d to %q", r.StatusCode, r.Header.Get("Location"))
 	}
-	if r, _ := get(t, h, "GET", "/s/index.html"); r.StatusCode != http.StatusNotFound {
-		t.Errorf("/s/index.html: %d", r.StatusCode)
+	if r, _ := get(t, h, "GET", "/x/index.html"); r.StatusCode != http.StatusNotFound {
+		t.Errorf("/x/index.html: %d", r.StatusCode)
 	}
 
 	// a font is a compressed format already, and a file that would grow is left alone
@@ -144,6 +145,29 @@ func TestStaticFilesAreCompressedAndCached(t *testing.T) {
 	}
 	if r, _ := get(t, h, "GET", "/assets"); r.StatusCode == 200 && r.Header.Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Errorf("a folder: %d %q", r.StatusCode, r.Header.Get("Content-Type"))
+	}
+}
+
+// #895: every address of the web app's router (web/src/main.tsx) answers with the page, whatever the names in it hold.
+func TestLinksOpenThePage(t *testing.T) {
+	e := newEnv(t, "")
+	build := webBuild()
+	e.s.dist = build
+	h := e.s.Handler()
+	paths := []string{"/", "/sql", "/sql?x=a.b", "/s/3fa9"}
+	for _, name := range []string{"orders", "orders.2024", "a.js", "index.html", ".hidden", "a/b.c", "a b.c", "100%.csv", "x#1.sql", "what?.sql", "Größe.数据", "a&b=c+d.e", `back\slash.x`} {
+		paths = append(paths, "/s/3fa9/t/public/"+url.PathEscape(name)+"?db=x.y", "/s/3fa9/t/my.schema/"+url.PathEscape(name), "/s/3fa9/q/"+url.PathEscape(name), "/s/3fa9/q/reports/"+url.PathEscape(name))
+	}
+	for _, p := range paths {
+		r, body := get(t, h, "GET", p)
+		if r.StatusCode != 200 || !bytes.Equal(body, build["index.html"].Data) || r.Header.Get("Cache-Control") != "no-cache" || r.Header.Get("Content-Type") != "text/html; charset=utf-8" {
+			t.Errorf("%s: %d, %d bytes, %q, Cache-Control %q", p, r.StatusCode, len(body), r.Header.Get("Content-Type"), r.Header.Get("Cache-Control"))
+		}
+	}
+	for _, p := range []string{"/assets/index-OLD.js", "/assets/s/x.js", "/robots.txt", "/sql.js", "/api/none.sql"} {
+		if r, _ := get(t, h, "GET", p); r.StatusCode != http.StatusNotFound && r.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s: %d, want 404", p, r.StatusCode)
+		}
 	}
 }
 

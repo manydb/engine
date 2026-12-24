@@ -131,6 +131,7 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 	if len(stmts) == 0 {
 		out["same"] = tools.SameText(from, to)
 	}
+	out["ask"] = tools.ConfirmDrops(tools.TablesDropped(drops), len(stmts))
 	if len(left) == 0 {
 		return out, nil
 	}
@@ -294,7 +295,7 @@ func (s *Server) dataDiff(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["changes"] = len(changes)
+	out["changes"], out["ask"] = len(changes), tools.Confirm(changes, len(stmts), false)
 	if len(notes) > 0 {
 		out["warnings"] = notes
 	}
@@ -369,6 +370,6 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["seed"] = req.Seed
+	out["seed"], out["ask"] = req.Seed, tools.Confirm(changes, len(stmts), false)
 	return out, nil
 }

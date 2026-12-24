@@ -73,6 +73,8 @@ type Workspace struct {
 	kept         []store.OpenTab    // the stored editors as this workspace read or saved them last
 	saved        *config.Connection // its entry in the list when it was opened; nil once that is gone or leads elsewhere (followConns)
 	left         string             // the name of its connection, which was deleted
+	renames      int64              // the renames of connections that conn.Name goes by (nameNow)
+	reread       bool               // its tables were read before the connection got a mask or read_only (tighten)
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
@@ -125,6 +127,7 @@ func newWorkspace(a *App, id int, c config.Connection, o *Opened) *Workspace {
 		lvl = safemode.Safe2
 	}
 	w := &Workspace{a: a, id: id, conn: c, o: o, sess: o.Sess, caps: o.Sess.Caps(), level: lvl, showSB: true, focusSB: true, meta: map[db.ObjRef][]db.Column{}, shown: o.Sess.CurrentDatabase()}
+	_, w.renames = a.d.State.NameNow("", 0)
 	w.sb = newSidebar(w)
 	return w
 }
@@ -469,11 +472,27 @@ func (w *Workspace) executeWith(changes []db.Change, stmts []db.Statement, then 
 // sent (nil: none). stale says why stmts must not be sent (any more); it is asked now, and again when the safe-mode
 // question is answered.
 func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
+	return w.executeLosing(nil, tab, sess, stale, changes, stmts, then)
+}
+
+// executeLosing is executeOn for statements after which then loads the rows of tabs again: their unsent edits are asked about
+// before anything else, and go when the statements have succeeded.
+func (w *Workspace) executeLosing(tabs []*tableTab, tab tabber, sess db.Session, stale func() string, changes []db.Change, stmts []db.Statement, then func(err error) tea.Cmd) tea.Cmd {
 	if w.applying {
 		return w.a.say("%s", w.sending())
 	}
 	if why := stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
+	}
+	if len(tabs) > 0 && !(w.conn.ReadOnly && db.WritesRefused(sess.Caps().Lexer(), stmts)) {
+		return w.askLosing(tabs, func(drop func()) tea.Cmd {
+			return w.executeOn(tab, sess, stale, changes, stmts, func(err error) tea.Cmd {
+				if err == nil {
+					drop()
+				}
+				return then(err)
+			})
+		})
 	}
 	return w.gateAt(w.whereOn(sess, sess.CurrentSchema()), sess.Caps().Lexer(), stmts, func() tea.Cmd {
 		if why := stale(); why != "" { // a USE ran while a dialog was up
@@ -1257,19 +1276,19 @@ func (w *Workspace) discard() tea.Cmd {
 }
 
 func (w *Workspace) reconnect() tea.Cmd {
-	c := w.conn
 	idx := w.a.active
-	w.a.push(&confirmDlg{title: "Reconnect " + c.Name + "?", lines: []string{"The connection is reopened; tabs stay, unsent edits are kept."}, yes: "Reconnect", onYes: func() tea.Cmd {
+	w.a.push(&confirmDlg{title: "Reconnect " + w.conn.Name + "?", lines: []string{"The connection is reopened; tabs stay, unsent edits are kept."}, yes: "Reconnect", onYes: func() tea.Cmd {
 		if w.reconnCancel != nil {
 			return w.a.say("already reconnecting (cancel_queries stops it)")
 		}
+		c := w.conn
 		c.Database = w.home() // come back to the database that is open now, not the configured one
 		connect, schema := w.a.d.Connect, w.homeSchema()
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		w.reconnCancel = cancel
 		return tea.Batch(w.a.say("reconnecting to %s…", c.Name), func() tea.Msg {
 			o, err := reopen(ctx, connect, c, schema)
-			return reconnectedMsg{ws: w.id, idx: idx, o: o, on: [2]string{c.Database, schema}, err: err}
+			return reconnectedMsg{ws: w.id, idx: idx, o: o, on: [2]string{c.Database, schema}, conn: c, err: err}
 		})
 	}})
 	return nil
@@ -1279,6 +1298,7 @@ type reconnectedMsg struct {
 	ws, idx int
 	o       *Opened
 	on      [2]string // the database and schema it was opened on
+	conn    config.Connection
 	err     error
 }
 
