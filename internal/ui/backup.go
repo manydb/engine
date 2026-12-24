@@ -96,7 +96,7 @@ func (w *Workspace) toolPaths() tea.Cmd {
 
 func (w *Workspace) backupAction(restore bool) tea.Cmd {
 	verb, dbName := map[bool]string{false: "Backup", true: "Restore"}[restore], w.sess.CurrentDatabase()
-	if no, ok := w.refused("backup"); ok {
+	if no, ok := w.refused(strings.ToLower(verb)); ok {
 		return no
 	}
 	if err := w.elsewhere(); err != nil {
