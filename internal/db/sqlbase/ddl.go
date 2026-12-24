@@ -213,6 +213,23 @@ func (s *Session) fkSQL(fk db.ForeignKey) string {
 	return t
 }
 
+// uniqueSQL is the UNIQUE constraint that ix stands behind.
+func (s *Session) uniqueSQL(ix db.Index) string {
+	return "CONSTRAINT " + s.q(ix.Name) + " " + ix.Constraint + " (" + s.keyList(ix.Columns) + ")"
+}
+
+// keyList is quoteList for a key whose parts can have a direction: "a DESC".
+func (s *Session) keyList(cols []string) string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		base, desc := strings.CutSuffix(c, " DESC")
+		if out[i] = s.q(base); desc {
+			out[i] += " DESC"
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
 func (s *Session) checkSQL(c db.Check) string { return "CONSTRAINT " + s.q(c.Name) + " " + c.Def }
 
 // indexSQL renders CREATE INDEX; entries that are not table columns are expressions and stay raw.
@@ -313,6 +330,11 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 	if pk := pkOf(t); len(pk) > 0 {
 		parts = append(parts, "  PRIMARY KEY ("+s.quoteList(pk)+")"+s.E.KeySuffix)
 	}
+	for _, ix := range t.Indexes {
+		if ix.Constraint != "" && !ix.Primary {
+			parts = append(parts, "  "+s.uniqueSQL(ix))
+		}
+	}
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+s.fkSQL(fk)+s.E.KeySuffix)
 	}
@@ -321,7 +343,7 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 	}
 	out := stmts("CREATE TABLE " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (\n" + strings.Join(parts, ",\n") + "\n)")
 	for _, ix := range t.Indexes {
-		if ix.Primary {
+		if ix.Primary || ix.Constraint != "" {
 			continue
 		}
 		text, err := s.indexSQL(t, ix)
@@ -490,8 +512,20 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 		newIx[ix.Name] = ix
 	}
 	dropped := map[string]bool{}
+	stays := map[string]string{} // a UNIQUE constraint with other columns is made as one again
 	for i, ix := range old.Indexes {
 		if nx, ok := newIx[ix.Name]; !ix.Primary && (!ok || !indexEqual(ix, nx)) {
+			if ix.Constraint != "" { // its index goes with it, and only so
+				if s.E.FixedConstraints {
+					return nil, fixed("the unique constraints")
+				}
+				alter("DROP CONSTRAINT " + s.q(ix.Name))
+				undo("ALTER TABLE " + tbl + " ADD " + s.uniqueSQL(was.Indexes[i]))
+				if dropped[ix.Name], gone[ix.Name] = true, true; ok && nx.Unique && nx.Condition == "" {
+					stays[ix.Name] = ix.Constraint
+				}
+				continue
+			}
 			add(dropIndex(ix.Name))
 			if text, err := s.indexSQL(was, was.Indexes[i]); err == nil {
 				undo(text)
@@ -579,6 +613,14 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 	cur := &db.TableDef{Schema: old.Schema, Name: old.Name, Columns: new.Columns} // still under the old name
 	for _, ix := range new.Indexes {
 		if !ix.Primary && !(ix.Name != "" && oldIx[ix.Name]) {
+			if ix.Constraint = cmp.Or(ix.Constraint, stays[ix.Name]); ix.Constraint != "" {
+				if s.E.FixedConstraints {
+					return nil, fixed("the unique constraints")
+				}
+				alter("ADD " + s.uniqueSQL(ix))
+				undo("ALTER TABLE " + tbl + " DROP CONSTRAINT " + s.q(ix.Name))
+				continue
+			}
 			text, err := s.indexSQL(cur, ix)
 			if err != nil {
 				return nil, err

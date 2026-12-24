@@ -341,7 +341,7 @@ func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index
 		case "PRIMARY KEY":
 			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Primary: true, Algorithm: "art"})
 		case "UNIQUE":
-			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art"})
+			out = append(out, db.Index{Name: k.name, Columns: k.cols, Unique: true, Algorithm: "art", Constraint: "UNIQUE", AutoName: true})
 		}
 	}
 	res, err := s.Q(ctx, `SELECT index_name, is_unique, expressions::VARCHAR[] FROM duckdb_indexes()
