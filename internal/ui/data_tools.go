@@ -64,7 +64,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 		}
 		connect, byName := w.a.d.Connect, w.a.connByName
 		var text string
-		var nstmts, ndrops int
+		var nstmts int
 		var mig *tools.Migration
 		var left tools.NotPlanned
 		var same string
@@ -115,10 +115,7 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 			if err != nil && (!errors.As(err, &left) || len(keep)+len(drops) == 0) {
 				return err
 			}
-			text, nstmts, ndrops = tools.EditorText(keep, drops, withDrops, left), len(keep), len(drops)
-			if withDrops {
-				nstmts += ndrops
-			}
+			text, nstmts = tools.EditorText(keep, drops, withDrops, left), len(keep)+len(drops)
 			return nil
 		}, func() (string, tea.Cmd) {
 			if mig != nil && !mig.Empty() {
@@ -127,11 +124,11 @@ func (w *Workspace) schemaDiff() tea.Cmd {
 			if mig != nil && len(mig.Kept) > 0 {
 				return "nothing to migrate: only " + strings.Join(mig.Kept, ", ") + " would go, and dropping tables is off", nil
 			}
-			if nstmts == 0 && ndrops == 0 {
+			if nstmts == 0 {
 				w.a.push(&textViewDlg{title: "Schema diff", lines: []string{same}})
 				return "the schemas are the same", nil
 			}
-			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts+ndrops, "statement"))
+			said := fmt.Sprintf("schema diff: %s written to a new editor tab", plural(nstmts, "statement"))
 			if len(left) > 0 {
 				said += "; not all could be planned, see its first lines"
 			}
