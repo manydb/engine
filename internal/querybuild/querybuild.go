@@ -458,10 +458,28 @@ func (g *gen) orderBy() ([]string, error) {
 		if g.q.Distinct && len(g.q.Columns) > 0 && !slices.ContainsFunc(g.q.Columns, func(c Column) bool { return c.Table == s.Table && c.Name == s.Name && c.Agg == s.Agg }) {
 			return nil, fmt.Errorf("%s.%s is not in the columns: with Distinct only those can be sorted", s.Table, s.Name)
 		}
+		if typ := g.unsortable(s); typ != "" { // sorted by its text, as in the table view
+			if g.q.Distinct { // the server wants what it sorts by in the select list
+				return nil, fmt.Errorf("%s.%s cannot be sorted with Distinct: PostgreSQL has no order for %s", s.Table, s.Name, typ)
+			}
+			e = g.d.CastText(e)
+		}
 		if s.Desc {
 			e += " DESC"
 		}
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// unsortable is the type of a PostgreSQL column that ORDER BY refuses, "" for any other.
+func (g *gen) unsortable(s Sort) string {
+	if g.d.Name != "postgres" || g.types == nil || s.Agg != "" {
+		return ""
+	}
+	col, _ := g.types(s.Table, s.Name)
+	if !slices.Contains(db.Unsortable["postgres"], strings.TrimSuffix(strings.ToLower(col.Type), "[]")) {
+		return ""
+	}
+	return col.Type
 }

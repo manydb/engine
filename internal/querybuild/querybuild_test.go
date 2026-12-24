@@ -301,6 +301,26 @@ func TestOracleCharSuffix(t *testing.T) {
 }
 
 // A filter compares with a column as the filter bar does, for the types that text is not simply compared with.
+// PostgreSQL has no order for json and the like: the builder sorts them by their text, as the table view does.
+func TestSortByText(t *testing.T) {
+	sql := func(dialect, typ string, distinct bool) (string, error) {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Sort: []Sort{{Table: "t", Name: "j", Desc: true}}, Distinct: distinct}
+		got, _, err := SQL(dialect, q, func(string, string) (db.Column, bool) { return db.Column{Name: "j", Type: typ}, true })
+		return got[strings.LastIndex(got, "\n")+1:], err
+	}
+	for _, c := range [][3]string{{"postgres", "json", `ORDER BY CAST("j" AS TEXT) DESC`}, {"postgres", "point[]", `ORDER BY CAST("j" AS TEXT) DESC`}, {"postgres", "jsonb", `ORDER BY "j" DESC`}, {"mysql", "json", "ORDER BY `j` DESC"}} {
+		if got, err := sql(c[0], c[1], false); err != nil || got != c[2] {
+			t.Errorf("%v: %s %v", c, got, err)
+		}
+	}
+	if _, err := sql("postgres", "json", true); err == nil || !strings.Contains(err.Error(), "cannot be sorted with Distinct") {
+		t.Errorf("distinct: %v", err)
+	}
+	if got, err := sql("postgres", "jsonb", true); err != nil || got != `ORDER BY "j" DESC` {
+		t.Errorf("distinct jsonb: %s %v", got, err)
+	}
+}
+
 func TestFiltersKnowTheColumn(t *testing.T) {
 	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}, "v": {Type: "tinyint(1)"}}
 	types := func(_, c string) (db.Column, bool) { col, ok := cols[c]; return col, ok }
