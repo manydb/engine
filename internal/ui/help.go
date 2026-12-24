@@ -40,18 +40,33 @@ type helpDlg struct {
 	sel, top  int
 }
 
+// offered is whether the focused pane answers a binding of its context. The query builder and the assistant count as an
+// editor, where the keys go, but have only some or none of its actions.
+func (a *App) offered(b keymap.Binding) bool {
+	if w := a.ws(); w != nil {
+		if t, ok := w.tab().(interface{ offers(keymap.Binding) bool }); ok {
+			return t.offers(b)
+		}
+	}
+	return true
+}
+
 func (a *App) showHelp() {
 	ctx := a.context()
 	h := &helpDlg{a: a, pre: keymap.Display(a.d.Keys.Prefix)}
 	for _, c := range []string{ctx, keymap.Global} {
 		title := strings.ToUpper(c[:1]) + c[1:]
+		head := len(h.rows)
 		h.rows = append(h.rows, helpRow{header: title})
 		// every binding of the context in keymap table order, no-prefix ones included: the web help and `manydb -keys`
 		// list the same rows in the same order (the menus and the help screen agree), so nothing here re-sorts or filters
 		for _, b := range a.d.Keys.All() {
-			if b.Context == c {
+			if b.Context == c && a.offered(b) {
 				h.rows = append(h.rows, helpRow{action: b.Action, key: keymap.Display(b.Key), desc: b.Desc, ctx: b.Context, noPref: b.NoPrefix})
 			}
+		}
+		if len(h.rows) == head+1 { // the pane has none of its own
+			h.rows = h.rows[:head]
 		}
 		if ctx == keymap.Global {
 			break
@@ -247,7 +262,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		lines = append(lines, listRow(th, sel, left, on(th.Dim).Render(r.ctx), cw))
 	}
 	foot := append([]string{""}, dim("Rebind any key in ~/.config/manydb/config.toml under [keys], or in Settings")...)
-	foot = append(foot, dim("Open docs: Open Anything ("+h.pre+" "+keymap.Display(firstKey(h.a.d.Keys, "open_anything"))+")")...)
+	foot = append(foot, dim("Open docs: Open Anything ("+h.a.d.Keys.ShownAnywhere("open_anything")+")")...)
 	foot = append(foot, dim("manydb -changelog  ·  manydb -bugreport")...)
 	if maxH < 20 { // the commands need the room
 		foot = nil

@@ -54,6 +54,7 @@ func (t *assistantTab) Title() string {
 }
 func (t *assistantTab) Dirty() bool                   { return false }
 func (t *assistantTab) Context() string               { return keymap.Editor }
+func (t *assistantTab) offers(b keymap.Binding) bool  { return b.Context != keymap.Editor } // it is typed into, but has no SQL
 func (t *assistantTab) Init() tea.Cmd                 { return nil }
 func (t *assistantTab) Handle(tea.Msg) tea.Cmd        { return nil }
 func (t *assistantTab) Busy() bool                    { return t.running }

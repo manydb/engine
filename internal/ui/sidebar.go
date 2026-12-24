@@ -1255,9 +1255,7 @@ func (s *sidebar) view(th Theme, W, H int, focused bool) string {
 	if s.sel >= s.top+listH {
 		s.top = s.sel - listH + 1
 	}
-	pk := func(action string) string { // a prefixed key for the empty-state chips
-		return keymap.Display(s.w.a.d.Keys.Prefix) + " " + keymap.Display(firstKey(s.w.a.d.Keys, action))
-	}
+	pk := s.w.a.d.Keys.ShownAnywhere // for the empty-state chips
 	var body []string
 	switch {
 	case s.loading:
