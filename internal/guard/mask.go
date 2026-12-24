@@ -173,12 +173,19 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 		return
 	}
 	var cols []int
+	var unknown []string
 	for i, from := range sources {
-		if slices.ContainsFunc(from, hidden) {
+		if slices.Contains(from, db.UnknownSource) {
+			unknown = append(unknown, names[i])
+		}
+		if slices.Contains(from, db.UnknownSource) || slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}
 	}
 	hideCols(res, cols)
+	if len(unknown) > 0 {
+		res.Message = strings.TrimSpace(res.Message + "\nNot shown, because this connection has masked columns and the statement does not say which column of a table it is: " + strings.Join(unknown, ", ") + ". Name the columns instead of using * or new names for them.")
+	}
 }
 
 // maskMongo masks what a MongoDB statement shows of a masked field under another name (a pipeline, distinct, a script),

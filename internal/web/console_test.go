@@ -85,3 +85,18 @@ func TestConsoleReplacesBigStatements(t *testing.T) {
 		t.Fatalf("got %q", c.lines[0].Text)
 	}
 }
+
+// What a tab that begins with "-- sensitive" runs is not in the history (#665).
+func TestSensitiveRunIsNotInTheHistory(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	p := "/api/sessions/" + id
+	e.ok("POST", p+"/exec", map[string]any{"text": "select 'pw'", "sensitive": true})
+	e.ok("POST", p+"/exec", map[string]any{"text": strings.Repeat("select 'pw';", summarizeOver+1), "sensitive": true})
+	io.Copy(io.Discard, e.raw("POST", p+"/exec/stream", strings.NewReader(`{"text":"select 'pw'","sensitive":true}`), map[string]string{"Content-Type": "application/json"}).Body)
+	e.ok("POST", p+"/exec/page", map[string]any{"text": "select 'pw'", "offset": 1, "limit": 5, "sensitive": true})
+	e.ok("POST", p+"/exec", map[string]any{"text": "select 1"})
+	if l, _ := e.hist.List("c1", "", 0); len(l) != 1 || l[0].SQL != "select 1" {
+		t.Fatalf("history: %v", l)
+	}
+}
