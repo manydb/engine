@@ -160,7 +160,7 @@ func TestPlanDoesNotHoldTheScreen(t *testing.T) {
 
 func TestSlowPlanSaysSo(t *testing.T) {
 	h, _, _ := slowHarness(t, nil)
-	h.wait = 2 * planSlow
+	h.wait, h.stuck = 2*planSlow, 1
 	h.run("commit")
 	h.want("preparing the statements…")
 }

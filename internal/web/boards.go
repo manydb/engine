@@ -48,11 +48,36 @@ func findBoard(name string) (board.Board, error) {
 	return board.Board{}, bad("no board named %q", name)
 }
 
+// boardReads refuses to save panels that the board would not run, as the session sid ("" = none is open) reads them.
+// sid nil: a web app from before this check. Its panel is saved, and shows the refusal when the board runs.
+func (s *Server) boardReads(sid *string, conn string, panels []board.Panel) error {
+	if sid == nil || len(panels) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	ss := s.sessions[*sid]
+	if ss != nil {
+		ss.live.Add(1) // as in withSession
+	}
+	s.mu.Unlock()
+	if ss == nil && conn != "" {
+		return bad("connection %q is not open: connect to it first (this board runs there)", conn)
+	} else if ss == nil {
+		return bad("no such session (it was closed or the server restarted)")
+	}
+	defer ss.live.Done()
+	if err := board.CheckReads(ss.o.Sess.Caps().Lexer(), panels...); err != nil {
+		return bad("%v", err)
+	}
+	return nil
+}
+
 // boardSave adds a chart to the board of that name (creating it), so an existing board is never overwritten.
 func (s *Server) boardSave(r *http.Request) (any, error) {
 	var req struct {
 		Name, Query string
 		Kind, X, Y  string
+		Sid         *string // the session whose result is charted
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -73,6 +98,9 @@ func (s *Server) boardSave(r *http.Request) (any, error) {
 		spec.Ys = []string{req.Y}
 	}
 	nb := board.FromChart(req.Name, req.Query, spec)
+	if err := s.boardReads(req.Sid, "", nb.Panels); err != nil {
+		return nil, err
+	}
 	if old, err := findBoard(req.Name); err == nil {
 		old.Panels = append(old.Panels, nb.Panels...)
 		nb = old
@@ -95,18 +123,10 @@ func (s *Server) boardRun(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dialect := ss.o.Sess.Caps().Lexer()
-	for _, p := range b.Panels { // a board file must not become a write path around safe mode
-		if !panelRuns(p) {
-			continue
-		}
-		if !db.IsReadOnly(dialect, p.Query) {
-			return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
-		}
-	}
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	out := []panelOut{}
+	// board.Run refuses a panel that writes, in that panel: a board file must not become a write path around safe mode
 	for _, pr := range board.Run(ctx, ss.o.Sess, b, req.Vals, ss.rowLimit()) {
 		out = append(out, toPanelOut(pr))
 	}
@@ -152,6 +172,7 @@ func (s *Server) boardPut(r *http.Request) (any, error) {
 		Connection  string
 		Vars        []board.Var
 		Panels      []board.Panel
+		Sid         *string // the session the board runs on
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -217,6 +238,9 @@ func (s *Server) boardPut(r *http.Request) (any, error) {
 		nb.Path = old.Path
 	} else if _, clash := boardNamed(req.Name); clash {
 		return nil, bad("a board named %q already exists", req.Name)
+	}
+	if err := s.boardReads(req.Sid, nb.Connection, board.NewQueries(nb.Panels, old.Panels)); err != nil {
+		return nil, err
 	}
 	if err := nb.Save(); err != nil {
 		return nil, bad("%v", err)

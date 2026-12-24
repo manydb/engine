@@ -173,6 +173,70 @@ func oddCondition(col string, f db.Filter, typ string) (_ bson.D, ok bool, _ err
 	return nil, false, nil
 }
 
+// maxNested is how many levels of documents and lists a search goes down. Each level makes the query longer.
+const maxNested = 12
+
+// within is true when leaf holds for value or, where that is a document or a list, for any value inside it, whatever the
+// fields there are called and whether or not the sample has them.
+func within(value any, leaf func(v any) bson.D) bson.D {
+	var level func(value any, depth int) bson.D
+	level = func(value any, depth int) bson.D {
+		if depth > maxNested {
+			return leaf(value)
+		}
+		v, f := fmt.Sprintf("v%d", depth), fmt.Sprintf("f%d", depth)
+		isDoc, isList := bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: value}}, "object"}}}, bson.D{{Key: "$isArray", Value: bson.A{value}}}
+		values := bson.D{{Key: "$cond", Value: bson.A{isList, value, bson.D{{Key: "$map", Value: bson.D{{Key: "input", Value: bson.D{{Key: "$objectToArray", Value: value}}}, {Key: "as", Value: f}, {Key: "in", Value: "$$" + f + ".v"}}}}}}}
+		return bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$or", Value: bson.A{isDoc, isList}}},
+			bson.D{{Key: "$anyElementTrue", Value: bson.A{bson.D{{Key: "$map", Value: bson.D{{Key: "input", Value: values}, {Key: "as", Value: v}, {Key: "in", Value: level("$$"+v, depth+1)}}}}}}}, leaf(value)}}}
+	}
+	return bson.D{{Key: "$expr", Value: level(value, 1)}}
+}
+
+// matches is the leaf of within for a pattern: the text of the value. One without a text form, or an empty one, never matches.
+func matches(pattern, options string) func(v any) bson.D {
+	empty, err := regexp.MatchString(pattern, "")
+	return func(v any) bson.D {
+		text := bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: v}, {Key: "to", Value: "string"}, {Key: "onError", Value: ""}, {Key: "onNull", Value: ""}}}}
+		match := bson.D{{Key: "$regexMatch", Value: bson.D{{Key: "input", Value: text}, {Key: "regex", Value: bson.D{{Key: "$literal", Value: pattern}}}, {Key: "options", Value: options}}}}
+		if err != nil || empty { // only then: it makes the search of a big collection much slower
+			match = bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$ne", Value: bson.A{text, ""}}}, match}}}
+		}
+		return match
+	}
+}
+
+// anywhere is what a filter on any column adds to the conditions on the sampled fields: the values inside documents and
+// lists, and the fields that the sample does not have. nil for an operator that only compares whole fields.
+func anywhere(f db.Filter) bson.D {
+	switch f.Op {
+	case "=", "<>":
+		c := candidates(f.Value, "")
+		return within("$$ROOT", func(v any) bson.D { return bson.D{{Key: "$in", Value: bson.A{v, bson.D{{Key: "$literal", Value: c}}}}} })
+	}
+	if pattern, options, ok := textPattern(f); ok {
+		return within("$$ROOT", matches(pattern, options))
+	}
+	return nil
+}
+
+// textPattern is the regular expression of a text operator, Not contains as Contains.
+func textPattern(f db.Filter) (pattern, options string, ok bool) {
+	switch f.Op {
+	case "LIKE":
+		return likeRegex(f.Value), "s", true // s: % and _ match a line break too
+	case "ILIKE":
+		return likeRegex(f.Value), "is", true
+	case "Contains", "Not contains":
+		return regexp.QuoteMeta(f.Value), "i", true
+	case "Has prefix":
+		return "^" + regexp.QuoteMeta(f.Value), "i", true
+	case "Has suffix":
+		return regexp.QuoteMeta(f.Value) + "$", "i", true
+	}
+	return "", "", false
+}
+
 // textCond matches the text of a value against a pattern. A regex alone only ever matches strings, so numbers, dates,
 // booleans and ObjectIds, which the grid shows as text too, are converted on the server.
 func textCond(col, typ, pattern, options string) bson.D {
@@ -180,7 +244,9 @@ func textCond(col, typ, pattern, options string) bson.D {
 	field := fieldExpr(col)
 	var text bson.D
 	switch typ {
-	case "int32", "int64", "double", "decimal", "bool", "objectId", "mixed", "null", "":
+	case "object", "array", "mixed", "null", "":
+		return within(field, matches(pattern, options))
+	case "int32", "int64", "double", "decimal", "bool", "objectId":
 		text = bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "string"}, {Key: "onError", Value: ""}, {Key: "onNull", Value: ""}}}}
 	case "date": // as the grid prints it
 		text = bson.D{{Key: "$dateToString", Value: bson.D{{Key: "date", Value: bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "date"}, {Key: "onError", Value: nil}}}}},
@@ -192,12 +258,8 @@ func textCond(col, typ, pattern, options string) bson.D {
 		text = bson.D{{Key: "$convert", Value: bson.D{{Key: "input", Value: field}, {Key: "to", Value: "string"}, {Key: "onError", Value: ""}, {Key: "onNull", Value: ""}}}}
 	}
 	// an empty text (no value, or one without a text form) matches nothing
-	expr := bson.D{{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$ne", Value: bson.A{text, ""}}},
+	return bson.D{{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$ne", Value: bson.A{text, ""}}},
 		bson.D{{Key: "$regexMatch", Value: bson.D{{Key: "input", Value: text}, {Key: "regex", Value: bson.D{{Key: "$literal", Value: pattern}}}, {Key: "options", Value: options}}}}}}}}}
-	if (typ == "mixed" || typ == "null" || typ == "") && !oddName(col) { // the regex also looks into arrays
-		return bson.D{{Key: "$or", Value: bson.A{re, expr}}}
-	}
-	return expr
 }
 
 func condition(col string, f db.Filter, typ string) (bson.D, error) {
@@ -259,18 +321,13 @@ func condition(col string, f db.Filter, typ string) (bson.D, error) {
 			return one(rng), nil
 		}
 		return op("$not", rng), nil
-	case "LIKE":
-		return textCond(col, typ, likeRegex(f.Value), "s"), nil // s: % and _ match a line break too
-	case "ILIKE":
-		return textCond(col, typ, likeRegex(f.Value), "is"), nil
-	case "Contains":
-		return textCond(col, typ, regexp.QuoteMeta(f.Value), "i"), nil
-	case "Not contains":
-		return bson.D{{Key: "$nor", Value: bson.A{textCond(col, typ, regexp.QuoteMeta(f.Value), "i")}}}, nil
-	case "Has prefix":
-		return textCond(col, typ, "^"+regexp.QuoteMeta(f.Value), "i"), nil
-	case "Has suffix":
-		return textCond(col, typ, regexp.QuoteMeta(f.Value)+"$", "i"), nil
+	}
+	if pattern, options, ok := textPattern(f); ok {
+		d := textCond(col, typ, pattern, options)
+		if f.Op == "Not contains" {
+			d = bson.D{{Key: "$nor", Value: bson.A{d}}}
+		}
+		return d, nil
 	}
 	return nil, fmt.Errorf("unknown filter operator %q", f.Op)
 }
@@ -302,6 +359,12 @@ func buildFilter(fs db.FilterSet, ci *colInfo, rawDoc func(string) (bson.D, erro
 					return nil, err
 				}
 				ors = append(ors, c)
+			}
+			if d := anywhere(f); d != nil {
+				if join == "$and" {
+					d = bson.D{{Key: "$nor", Value: bson.A{d}}}
+				}
+				ors = append(ors, d)
 			}
 			if len(ors) == 0 {
 				return nil, fmt.Errorf("filter on any column needs a non-empty collection")

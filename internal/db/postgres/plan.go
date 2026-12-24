@@ -374,6 +374,9 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if o.Schema == "" {
 		o.Schema = n.Schema
 	}
+	if err := partitionStays(&o, &n); err != nil {
+		return nil, err
+	}
 	var cons map[string]constraint
 	pk := constraint{name: defaultKeyName(o.Name)}
 	if o.Offline && !s.crdb {
@@ -391,6 +394,11 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		}
 	}
 	if s.crdb {
+		for _, c := range n.Columns {
+			if i := slices.IndexFunc(o.Columns, func(oc db.Column) bool { return oc.Name == c.OrigName }); i >= 0 && !strings.EqualFold(strings.TrimSpace(o.Columns[i].Extra), strings.TrimSpace(c.Extra)) {
+				return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
+			}
+		}
 		return s.crdbPlanAlter(&o, &n, cons, pk)
 	}
 	out, err := planAlter(&o, &n, cons, pk)
@@ -584,9 +592,49 @@ func (c constraint) fits(t *db.TableDef, ix db.Index) bool {
 	return c.head != "" && ix.Unique && ix.Condition == "" && algo(ix.Algorithm) == "btree" && !slices.ContainsFunc(ix.Columns, func(c string) bool { return !isColumn(t, c) })
 }
 
+// partitionStays refuses what PostgreSQL cannot change in a partitioned table or a partition that is there, or only with a
+// decision about its rows.
+func partitionStays(o, n *db.TableDef) error {
+	a, b := o.Partition, n.Partition
+	name := qname(o.Schema, o.Name)
+	switch {
+	case a.By != b.By && a.By == "":
+		return fmt.Errorf("it is partitioned by %s in the other schema and an ordinary table here, which PostgreSQL cannot change in place: make a new table and copy the rows", b.By)
+	case a.By != b.By && b.By == "":
+		return fmt.Errorf("it is partitioned by %s here and an ordinary table in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By)
+	case a.By != b.By:
+		return fmt.Errorf("it is partitioned by %s here and by %s in the other schema, which PostgreSQL cannot change in place: make a new table and copy the rows", a.By, b.By)
+	case a.Parent == "" && b.Parent != "":
+		return fmt.Errorf("it is a partition of %q in the other schema and a table of its own here: ALTER TABLE %s ATTACH PARTITION %s %s", b.Parent, qname(b.ParentSchema, b.Parent), name, b.Bound)
+	case a.Parent != "" && b.Parent == "":
+		return fmt.Errorf("it is a partition of %q here and a table of its own in the other schema: ALTER TABLE %s DETACH PARTITION %s", a.Parent, qname(a.ParentSchema, a.Parent), name)
+	case a.Parent != b.Parent || a.ParentSchema != b.ParentSchema || a.Bound != b.Bound:
+		return fmt.Errorf("it is the partition %s of %q here and %s of %q in the other schema: detach it, move the rows that no longer belong, and attach it again", a.Bound, a.Parent, b.Bound, b.Parent)
+	}
+	for _, c := range n.Columns {
+		i := slices.IndexFunc(o.Columns, func(x db.Column) bool { return x.Name == c.OrigName })
+		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(o.Columns[i].Type, c.Type)) {
+			return fmt.Errorf("its columns are those of %q, whose change is not in this plan", a.Parent)
+		}
+		if a.By != "" && i >= 0 && !strings.EqualFold(o.Columns[i].Type, c.Type) && regexp.MustCompile(`(?:^|\W)`+regexp.QuoteMeta(c.OrigName)+`(?:\W|$)`).MatchString(a.By) {
+			return fmt.Errorf("column %q is part of the partition key, and PostgreSQL cannot change its type", c.Name)
+		}
+	}
+	return nil
+}
+
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	if strings.TrimSpace(t.Name) == "" || len(t.Columns) == 0 {
 		return nil, errors.New("a table needs a name and at least one column")
+	}
+	by := ""
+	if t.Partition.By != "" {
+		by = " PARTITION BY " + t.Partition.By
+	}
+	if p := t.Partition; p.Foreign {
+		return nil, errors.New("it is a partition on a foreign server: create it by hand")
+	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
+		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
 	}
 	var parts []string
 	for _, c := range t.Columns {
@@ -601,7 +649,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+fkSQL(fk))
 	}
-	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)")}
+	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
 	for _, ix := range t.Indexes {
 		if !ix.Primary {
 			out = append(out, stmt(indexSQL(t, ix)))
@@ -652,6 +700,94 @@ func defOf(c db.Column) string {
 		return strings.TrimSpace(c.Default)
 	}
 	return ""
+}
+
+// identityOf is ALWAYS or BY DEFAULT for an identity column, else "".
+func identityOf(c *db.Column) string {
+	x, ok := strings.CutPrefix(strings.ToUpper(strings.TrimSpace(c.Extra)), "GENERATED ")
+	kind, is := strings.CutSuffix(x, " AS IDENTITY")
+	if !ok || !is {
+		return ""
+	}
+	if kind != "ALWAYS" && kind != "BY DEFAULT" {
+		return ""
+	}
+	return kind
+}
+
+var nextvalRe = regexp.MustCompile(`^nextval\('((?:[^']|'')+)'::regclass\)$`)
+
+// serialSeq is the sequence that fills a serial column of t, "" when its default does not say. It is always in t's schema.
+func serialSeq(t *db.TableDef, c *db.Column) string {
+	m := nextvalRe.FindStringSubmatch(strings.TrimSpace(c.Default))
+	if c.Extra != "serial" || m == nil {
+		return ""
+	}
+	_, name := db.ParseObject("postgres", strings.ReplaceAll(m[1], "''", "'"))
+	return qname(t.Schema, name)
+}
+
+// unfill plans the end of what fills oc by itself (an identity, a serial's sequence, a stored expression) where c is filled in
+// another way, and leaves in oc what the column is then. It goes before a change of the type, which it can stand in the way of.
+func unfill(t *db.TableDef, oc, c *db.Column) ([]db.Statement, error) {
+	col := "ALTER TABLE " + qname(t.Schema, t.Name) + " ALTER COLUMN " + ident(c.Name)
+	was, isGen := strings.ToUpper(strings.TrimSpace(oc.Extra)), func(x string) bool {
+		return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(x)), "GENERATED ALWAYS AS (")
+	}
+	switch {
+	case c.Extra != "" && c.Extra != "serial" && identityOf(c) == "" && !isGen(c.Extra): // typed in the structure editor
+		return nil, fmt.Errorf("%q is not an identity: write GENERATED BY DEFAULT AS IDENTITY, GENERATED ALWAYS AS IDENTITY or nothing", c.Extra)
+	case c.Extra == "serial" && serialSeq(t, c) == "":
+		return nil, fmt.Errorf("the default %s does not name a sequence", c.Default)
+	case isGen(c.Extra):
+		return nil, errors.New("PostgreSQL cannot change what a generated column is made from, or make one of an existing column")
+	case isGen(was) && !strings.HasSuffix(was, " STORED"):
+		return nil, errors.New("PostgreSQL cannot turn a virtual generated column into an ordinary one")
+	case isGen(was):
+		oc.Extra = ""
+		return []db.Statement{stmt(col + " DROP EXPRESSION")}, nil // the values stay
+	case identityOf(oc) != "" && identityOf(c) == "":
+		oc.Extra = ""
+		return []db.Statement{stmt(col + " DROP IDENTITY")}, nil
+	case was == "SERIAL" && defOf(*oc) != defOf(*c):
+		seq := serialSeq(t, oc)
+		if seq == "" {
+			return nil, fmt.Errorf("the default %s does not name a sequence", oc.Default)
+		}
+		oc.Extra, oc.Default, oc.HasDef = "", "", false
+		return []db.Statement{stmt(col + " DROP DEFAULT"), stmt("DROP SEQUENCE " + seq)}, nil
+	}
+	return nil, nil
+}
+
+// fill plans what makes c fill itself, after its type and NOT NULL are right; done says that there is no default left to set.
+// The numbers go on after the largest one in the table.
+func fill(t *db.TableDef, oc, c *db.Column) (out []db.Statement, done bool) {
+	tbl := qname(t.Schema, t.Name)
+	col := "ALTER TABLE " + tbl + " ALTER COLUMN " + ident(c.Name)
+	number := stmt("SELECT setval(pg_get_serial_sequence(" + lit(tbl) + ", " + lit(c.Name) + "), greatest(coalesce(max(" + ident(c.Name) + "), 0) + 1, 1), false) FROM " + tbl)
+	was, now := identityOf(oc), identityOf(c)
+	switch {
+	case now != "" && was != "":
+		return []db.Statement{stmt(col + " SET GENERATED " + now)}, true
+	case now != "":
+		if defOf(*oc) != "" {
+			out = append(out, stmt(col+" DROP DEFAULT"))
+		}
+		return append(out, stmt(col+" ADD GENERATED "+now+" AS IDENTITY"), number), true
+	case c.Extra == "serial" && defOf(*oc) == defOf(*c): // the default is there, the sequence is not the column's
+		return []db.Statement{stmt("ALTER SEQUENCE " + serialSeq(t, c) + " OWNED BY " + tbl + "." + ident(c.Name))}, true
+	case c.Extra == "serial":
+		seq, as := serialSeq(t, c), ""
+		if slices.Contains([]string{"smallint", "integer", "bigint"}, c.Type) {
+			as = " AS " + c.Type
+		}
+		return []db.Statement{stmt("CREATE SEQUENCE " + seq + as + " OWNED BY " + tbl + "." + ident(c.Name)),
+			stmt(col + " SET DEFAULT nextval(" + lit(seq) + "::regclass)"), number}, true
+	case oc.Extra == "serial": // the same default, from a sequence that is no longer the column's
+		return []db.Statement{stmt("ALTER SEQUENCE " + serialSeq(t, oc) + " OWNED BY NONE")}, true
+	}
+	return nil, false
 }
 
 // planAlter orders statements so dependents go first: FKs/PK/indexes drop, columns drop/rename/alter/add,
@@ -775,10 +911,16 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			continue
 		}
 		oc, col := oldCols[c.OrigName], ident(c.Name)
-		if !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra)) {
-			return nil, fmt.Errorf("column %q: editing identity/generated attributes is not supported", c.Name)
-		}
 		od, nd := defOf(oc), defOf(c)
+		extra := !strings.EqualFold(strings.TrimSpace(oc.Extra), strings.TrimSpace(c.Extra))
+		if extra {
+			sts, err := unfill(old, &oc, &c)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", c.Name, err)
+			}
+			out = append(out, sts...)
+			od = defOf(oc)
+		}
 		if !strings.EqualFold(strings.TrimSpace(oc.Type), strings.TrimSpace(c.Type)) {
 			if od != "" && od != nd { // the old default may have no cast to the new type, which fails the whole ALTER
 				alter("ALTER COLUMN " + col + " DROP DEFAULT")
@@ -795,6 +937,12 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 				alter("ALTER COLUMN " + col + " DROP NOT NULL")
 			} else {
 				alter("ALTER COLUMN " + col + " SET NOT NULL")
+			}
+		}
+		if extra {
+			sts, done := fill(old, &oc, &c)
+			if out = append(out, sts...); done {
+				continue
 			}
 		}
 		if od != nd {
