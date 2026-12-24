@@ -267,6 +267,7 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 		UNION ALL SELECT 'types', '', type_name, logical_type || ' ' || coalesce(labels::VARCHAR, '') FROM duckdb_types() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
 		UNION ALL SELECT 'table settings', table_name, '', 'COMMENT ' || comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND comment IS NOT NULL
 		UNION ALL SELECT 'table settings', table_name, column_name, 'COMMENT ' || comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal AND comment IS NOT NULL
+		UNION ALL SELECT 'column settings', table_name, '', array_to_string(regexp_extract_all(sql, '"?\w+"? \w+(?:\([^)]*\))? (?:GENERATED ALWAYS AS|COLLATE \w+|USING COMPRESSION \w+)'), ', ') FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1
 		ORDER BY 1, 2, 3`, schema)
 	if err != nil {
 		return nil, fmt.Errorf("objects of schema %s: %w", schema, err)
@@ -274,7 +275,7 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 	out := &db.SchemaRest{NotCompared: []string{"comments on views and indexes"}}
 	for _, r := range res.Rows {
 		o := db.SchemaObject{Kind: sqlbase.Str(r[0]), Table: sqlbase.Str(r[1]), Name: sqlbase.Str(r[2]), Def: sqlbase.Str(r[3])}
-		o.Setting = o.Kind == "table settings"
+		o.Setting = strings.HasSuffix(o.Kind, " settings")
 		out.Objects = append(out.Objects, o)
 	}
 	return out, nil

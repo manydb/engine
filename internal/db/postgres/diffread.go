@@ -82,7 +82,7 @@ var restQueries = []struct{ kind, sql, crdb string }{
 }
 
 // neverRead are the objects that no query above asks for.
-var neverRead = []string{"owners and grants", "comments on anything but tables and columns", "operators, casts and text search objects", "publications"}
+var neverRead = []string{"owners and grants", "comments on anything but tables and columns", "operators, casts and text search objects", "publications and tablespaces"}
 
 // SchemaRest implements db.SchemaRester. A kind that the server cannot answer is named, not left out.
 func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest, error) {
@@ -90,6 +90,9 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 		return nil, nil
 	}
 	out := &db.SchemaRest{NotCompared: append([]string(nil), neverRead...)}
+	if s.crdb {
+		out.NotCompared = append(out.NotCompared, "hidden columns", "ON UPDATE of columns", "column families, localities and zones")
+	}
 	arg := ident(schema) // for ::regnamespace; the queries that compare a name get the name
 	for _, q := range restQueries {
 		text := q.sql
