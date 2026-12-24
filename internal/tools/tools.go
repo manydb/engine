@@ -51,6 +51,10 @@ func Rebase(to []db.TableDef, from string) {
 		if to[i].Schema != "" && to[i].Schema != from {
 			to[i].Partition.By, to[i].Partition.Bound = respell(to[i].Partition.By, to[i].Schema, from), respell(to[i].Partition.Bound, to[i].Schema, from)
 			to[i].Columns, to[i].Indexes = respellDef(to[i], from)
+			to[i].Checks = slices.Clone(to[i].Checks)
+			for k, c := range to[i].Checks {
+				to[i].Checks[k].Def = respell(c.Def, to[i].Schema, from)
+			}
 		}
 		to[i].Schema, to[i].ForeignKeys = from, fks
 	}

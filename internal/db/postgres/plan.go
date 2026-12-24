@@ -781,7 +781,7 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		by = " PARTITION BY " + t.Partition.By
 	}
 	if p := t.Partition; p.Foreign {
-		return nil, errors.New("it is a partition on a foreign server: create it by hand")
+		return nil, errors.New("it is on a foreign server: create it by hand")
 	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
 		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
 	}
@@ -802,7 +802,14 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 			parts = append(parts, "  PRIMARY KEY ("+quoteList(pk)+")")
 		}
 	}
-	var unchecked []db.Statement // CREATE TABLE takes NOT VALID and marks the key as checked
+	var unchecked []db.Statement // CREATE TABLE takes NOT VALID and marks the key or CHECK as checked
+	for _, c := range t.Checks {
+		if strings.HasSuffix(c.Def, "NOT VALID") {
+			unchecked = append(unchecked, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD "+checkSQL(c)))
+			continue
+		}
+		parts = append(parts, "  "+checkSQL(c))
+	}
 	for _, fk := range t.ForeignKeys {
 		if strings.HasSuffix(fk.Options, "NOT VALID") {
 			unchecked = append(unchecked, stmt("ALTER TABLE "+qname(t.Schema, t.Name)+" ADD "+fkSQL(fk)))
@@ -828,6 +835,8 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	}
 	return append(out, unchecked...), nil
 }
+
+func checkSQL(c db.Check) string { return "CONSTRAINT " + ident(c.Name) + " " + c.Def }
 
 func same(a, b []string) bool {
 	if len(a) != len(b) {
@@ -1010,6 +1019,12 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 		alter("DROP CONSTRAINT " + ident(fk.Name))
 	}
 
+	for _, c := range old.Checks {
+		if new.Exact && !slices.Contains(new.Checks, c) {
+			alter("DROP CONSTRAINT " + ident(c.Name))
+		}
+	}
+
 	if i := slices.IndexFunc(old.Indexes, func(x db.Index) bool { return x.Primary && x.Options != "" }); i >= 0 && pkCon.head != "" {
 		pkCon.tail = pkCon.with(old.Indexes[i].Options).tail // INCLUDE under the new names
 	}
@@ -1171,6 +1186,11 @@ func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constrai
 			alter("ADD " + con.with(ix.Options).sql(ix.Columns)) // it stays a constraint, which a foreign key or ON CONFLICT may name
 		} else {
 			out = append(out, stmt(indexSQL(cur, ix)))
+		}
+	}
+	for _, c := range new.Checks {
+		if new.Exact && !slices.Contains(old.Checks, c) {
+			alter("ADD " + checkSQL(c))
 		}
 	}
 	oldFK := map[string]db.ForeignKey{}

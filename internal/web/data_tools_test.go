@@ -147,7 +147,7 @@ func TestSchemaDiffWithConnection(t *testing.T) {
 	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2", "to": "other"}); len(p["statements"].([]any)) != 2 {
 		t.Errorf("diff %v", p)
 	}
-	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 { // the same schema name elsewhere is a fair comparison
+	if p := e.ok("POST", path, map[string]any{"from": "public", "with": "c2"}); len(p["statements"].([]any)) != 0 || !strings.Contains(fmt.Sprint(p["same"]), "No differences: the two schemas have the same structure. Not compared: CHECK constraints, triggers") { // the same schema name elsewhere is a fair comparison
 		t.Errorf("same %v", p)
 	}
 	for _, with := range []string{"my", "asks", "nope"} {
