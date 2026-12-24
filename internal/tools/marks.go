@@ -295,7 +295,7 @@ var builtinPG = func() map[string]bool {
 	m := map[string]bool{}
 	for _, t := range strings.Split("smallint,integer,bigint,int,int2,int4,int8,serial,bigserial,smallserial,numeric,decimal,real,double precision,float4,float8,money,text,character varying,varchar,character,char,bpchar,\"char\",name,"+
 		"bytea,boolean,bool,date,time without time zone,time with time zone,time,timetz,timestamp without time zone,timestamp with time zone,timestamp,timestamptz,interval,uuid,json,jsonb,jsonpath,xml,inet,cidr,macaddr,macaddr8,"+
-		"bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
+		"string,bytes,geometry,geography,box2d,bit,bit varying,varbit,point,line,lseg,box,path,polygon,circle,tsvector,tsquery,oid,regclass,int4range,int8range,numrange,tsrange,tstzrange,daterange,int4multirange,int8multirange,nummultirange,tsmultirange,tstzmultirange,datemultirange", ",") {
 		m[t] = true
 	}
 	return m

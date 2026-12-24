@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -452,7 +453,7 @@ func align(o, t db.TableDef) db.TableDef {
 			continue
 		}
 		c.OrigName = c.Name
-		if same(oc.Type, c.Type) {
+		if same(oc.Type, c.Type) || (oc.Props.Type == "") != (c.Props.Type == "") && sameType(oc.Type, c.Type) { // the second: PostgreSQL against CockroachDB
 			c.Type = oc.Type
 		}
 		if same(oc.Default, c.Default) {
@@ -515,6 +516,26 @@ func align(o, t db.TableDef) db.TableDef {
 		}
 	}
 	return t
+}
+
+var crdbAlias = map[string]string{"string": "text", "bytes": "bytea", "varbit": "bit varying", "timestamp": "timestamp without time zone", "time": "time without time zone", "timetz": "time with time zone"}
+
+// sameType: a and b are one type under a PostgreSQL and a CockroachDB name.
+func sameType(a, b string) bool {
+	canon := func(s string) colType {
+		t := parseType(s)
+		if n, ok := crdbAlias[t.base]; ok {
+			t.base = n
+		}
+		if t.base == "text" && len(t.args) > 0 {
+			t.base = "character varying"
+		}
+		if (t.base == "bit" || t.base == "character") && len(t.args) == 0 {
+			t.args = []int{1}
+		}
+		return t
+	}
+	return reflect.DeepEqual(canon(a), canon(b))
 }
 
 // alignChecks gives a CHECK that says what one of o says that one's spelling, and its name too: names that the server made up are

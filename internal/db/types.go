@@ -139,6 +139,9 @@ type ColumnProps struct {
 	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
 	Compression          string // pglz or lz4; "" = the server's setting
 	Comment              string
+	// Type is CockroachDB's own spelling of the type, "INT4" or "GEOMETRY(POINT,4326)", where format_type gives PostgreSQL's names,
+	// which mean something else there. "" on every other engine, and for a type of the user's own.
+	Type string
 }
 
 // ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.
