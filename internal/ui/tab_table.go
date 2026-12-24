@@ -76,6 +76,7 @@ type tableTab struct {
 	cancels     []context.CancelFunc // stop every in-flight load: rows, count and columns
 	committing  bool                 // a commit was sent and its reload has not landed yet
 	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
+	tellChanged bool                 // and says which of them stand on another value now (reloadKeeping)
 	behind      bool                 // something else wrote to the table, and the rows were not read again because of unsent edits
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
@@ -601,10 +602,15 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		}
 		spots := t.grid.landing()
 		t.fill(m.res)
-		t.carry, t.behind = false, false
+		tell := t.tellChanged
+		t.carry, t.behind, t.tellChanged = false, false, false
 		lost, gone := t.grid.putBack(keep)
 		t.grid.goToSpot(spots)
-		if why := droppedEdits(lost, gone); why != "" {
+		why := droppedEdits(lost, gone)
+		if why == "" && tell {
+			why = t.grid.afterReload(keep)
+		}
+		if why != "" {
 			return t.ws.a.say("%s", why)
 		}
 		if said != nil {
@@ -888,7 +894,7 @@ func droppedEdits(rows int, cols []string) string {
 
 // dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
 func (t *tableTab) dropRowEdits() {
-	t.carry = false
+	t.carry, t.tellChanged = false, false
 	t.grid.DiscardPending()
 }
 

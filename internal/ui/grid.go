@@ -917,6 +917,7 @@ type pendingRow struct {
 	state rowState
 	key   string
 	set   map[string]any // by column name: a reload can bring other columns
+	was   map[string]any // the loaded values under them, of a deleted row all
 	src   map[string]any // the same of gridRow.Src
 	rest  []db.KeyVal    // gridRow.Rest
 	doc   string
@@ -951,7 +952,12 @@ func (g *Grid) pendingRows() []pendingRow {
 	for _, r := range g.changed() {
 		p := pendingRow{state: r.State, set: map[string]any{}, rest: r.Rest, doc: r.Doc, cur: r == g.cur()}
 		if r.State != rowNew {
-			p.key = g.rowKey(r)
+			p.key, p.was = g.rowKey(r), map[string]any{}
+			for c := range g.Cols {
+				if r.State == rowDeleted || r.Dirty[c] {
+					p.was[g.Cols[c].Name] = r.Orig[c]
+				}
+			}
 		} else if u := under[r]; u != nil {
 			p.under = g.rowKey(u)
 		}

@@ -1211,7 +1211,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	defer release()
 	stmts, err := sess.Plan(changes)
 	if err != nil {
-		return nil, bad("%v", err)
+		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: staleExtra(err, map[string]any{})}
 	}
 	out, err := ss.storePlanOf(c, stmts, req.ResultID, changes)
 	if err != nil {
@@ -1389,7 +1389,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 		if sess != ss.o.Sess { // the error may have ended the tab's transaction: the browser has to know
 			extra["pinned"], extra["inTx"] = ss.afterRun(p.tab, false, nil)
 		}
-		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: extra}
+		return nil, &apiErr{Code: http.StatusBadRequest, Msg: err.Error(), Extra: staleExtra(err, extra)}
 	}
 	for _, st := range stmts {
 		ss.srv.con.add(ss.name(), st.Shown())
@@ -1401,6 +1401,15 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	out := map[string]any{"ok": true, "durationMs": dur.Milliseconds(), "statements": len(stmts)}
 	ss.trouble(out)
 	return out, nil
+}
+
+// staleExtra adds to extra which change was refused because someone else had changed its row (db.StaleError): the page offers to read
+// the rows again.
+func staleExtra(err error, extra map[string]any) map[string]any {
+	if st := db.Stale(err); st != nil {
+		extra["stale"] = map[string]any{"change": st.Change, "columns": st.Columns, "message": st.Error()}
+	}
+	return extra
 }
 
 const applyTimeout = 5 * time.Minute
