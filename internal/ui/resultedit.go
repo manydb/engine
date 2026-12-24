@@ -111,10 +111,13 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 			nPK++
 		}
 	}
-	have := map[string]bool{}
+	have, made := map[string]bool{}, map[string]bool{}
+	for _, c := range m.cols {
+		made[c.Name] = c.Generated()
+	}
 	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
-		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
+		rv.grid.Cols[i].Filled, rv.grid.Cols[i].Made = filled[rv.grid.Cols[i].Name], made[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true

@@ -693,9 +693,9 @@ func (t *tableTab) describeQuery() string {
 
 func (t *tableTab) fill(res *db.Result) {
 	pk, shared, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(t.ws.caps.Dialect, t.cols)
-	types := map[string]string{}
+	types, made := map[string]string{}, map[string]bool{}
 	for _, c := range t.cols {
-		pk[c.Name], shared[c.Name], types[c.Name] = c.PK, c.KeyNotUnique, c.Type
+		pk[c.Name], shared[c.Name], types[c.Name], made[c.Name] = c.PK, c.KeyNotUnique, c.Type, c.Generated()
 	}
 	cols := make([]gridCol, len(res.Columns))
 	for i, c := range res.Columns {
@@ -703,7 +703,7 @@ func (t *tableTab) fill(res *db.Result) {
 		if typ == "" {
 			typ = types[c.Name]
 		}
-		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name]}
+		cols[i] = gridCol{Name: c.Name, Type: typ, PK: pk[c.Name], Shared: shared[c.Name], Place: pk[c.Name] && db.PlaceKey(t.ws.caps.Dialect, c.Name), Filled: filled[c.Name], Made: made[c.Name]}
 	}
 	first := len(t.grid.Cols) == 0
 	t.grid.SetData(cols, res.Rows)
@@ -744,7 +744,7 @@ func (t *tableTab) applyCols() {
 	}
 	for i := range t.grid.Cols {
 		if c, ok := by[t.grid.Cols[i].Name]; ok {
-			t.grid.Cols[i].Filled = filled[c.Name]
+			t.grid.Cols[i].Filled, t.grid.Cols[i].Made = filled[c.Name], c.Generated()
 			t.grid.Cols[i].PK, t.grid.Cols[i].Shared = c.PK, c.KeyNotUnique
 			t.grid.Cols[i].Place = c.PK && db.PlaceKey(t.ws.caps.Dialect, c.Name)
 			if t.grid.Cols[i].Type == "" {
@@ -960,7 +960,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	case "esc":
 		g.ClearSelection()
 	case "enter": // a popover: cells can hold a whole JSON document
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
 			return t.quickLook()
 		}
 		return editCellInPopover(t.ws, g)
@@ -1012,6 +1012,8 @@ func (t *tableTab) changed(ok bool) tea.Cmd {
 		return t.ws.a.fail(t.readOnly())
 	case len(t.grid.Rows) == 0:
 		return t.ws.a.say("there are no rows")
+	case t.grid.fixed() != nil:
+		return t.ws.a.fail(t.grid.fixed())
 	}
 	return nil // a row marked for deletion
 }
@@ -1102,6 +1104,9 @@ func (t *tableTab) notPasted() error {
 	if !t.grid.Editable {
 		return t.readOnly()
 	}
+	if err := t.grid.fixed(); err != nil && len(t.grid.Rows) > 0 {
+		return err
+	}
 	return errClipEmpty
 }
 
@@ -1147,7 +1152,7 @@ func (t *tableTab) quickLook() tea.Cmd {
 		return nil
 	}
 	var save func([]byte) tea.Cmd
-	if t.grid.Editable {
+	if t.grid.Editable && t.grid.fixed() == nil {
 		save = func(b []byte) tea.Cmd { t.grid.SetCell(b); return nil }
 	}
 	t.ws.a.push(t.ws.a.newQuickLookValue(t.grid.Cols[t.grid.col].Name, v, save))
@@ -1587,13 +1592,16 @@ func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) 
 	case "/":
 		return search()
 	case "enter":
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
 			return look()
 		}
 		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
 			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+		}
+		if err := g.fixed(); err != nil {
+			return ws.a.fail(err)
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
@@ -1950,7 +1958,7 @@ func (g *Grid) enterDoes(editable bool) string {
 	if g.cur() == nil {
 		return ""
 	}
-	return enterOn(editable && g.cur().State != rowDeleted)
+	return enterOn(editable && g.cur().State != rowDeleted && g.fixed() == nil)
 }
 
 func enterOn(editable bool) string {

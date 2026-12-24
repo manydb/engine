@@ -253,17 +253,67 @@ func TestChecksDuckDB(t *testing.T) {
 	s := openFile(t, config.DuckDB, `CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.t (id INT, q INT CHECK (q > 0)); CREATE TABLE b.t (id INT, q INT CHECK (q > 1), z INT); CREATE TABLE b.n (id INT PRIMARY KEY, q INT, CHECK (q < id)); CREATE VIEW b.v AS SELECT 1 AS x;
 		CREATE TABLE a.same (id INT CHECK (id > 0)); CREATE TABLE b.same (id INT CHECK (id > 0)); CREATE TABLE a.g (x INT, y INT); CREATE TABLE b.g (x INT, y INT); CREATE TABLE a.c (x VARCHAR); CREATE TABLE b.c (x VARCHAR COLLATE nocase)`)
 	sts, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b"))
-	if len(left) != 3 || !strings.Contains(left[1], "column settings: c (nothing here") || !strings.Contains(left[0], "t: its CHECK constraints are left as they are") || !strings.Contains(left[2], "views: only in the other schema: v") || len(sts) != 2 {
+	if len(left) != 2 || !strings.Contains(left[0], "t: its CHECK constraints are left as they are") || !strings.Contains(left[1], "views: only in the other schema: v") || len(sts) != 3 {
 		t.Fatalf("%q %q", texts(sts), left)
 	}
 	if err := s.Apply(context.Background(), sts); err != nil {
 		t.Fatal(err)
 	}
-	if again, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b")); len(again) > 0 || len(left) != 3 {
+	if again, left := compared(t, s, schemaOf(t, s, "a"), schemaOf(t, s, "b")); len(again) > 0 || len(left) != 2 {
 		t.Errorf("%q %q", texts(again), left)
 	}
 	if _, err := s.Exec(context.Background(), "INSERT INTO a.n VALUES (1, 5)", 0); err == nil {
 		t.Error("the new table takes a row that its CHECK forbids")
+	}
+}
+
+// #970: a generated column was planned as one with a default, and a collation only named.
+func TestGeneratedColumnsAndCollationsDuckDB(t *testing.T) {
+	if _, err := osexec.LookPath("duckdb"); err != nil {
+		t.Skip("no duckdb tool")
+	}
+	a := openFile(t, config.DuckDB, `CREATE TABLE coll (x VARCHAR, y VARCHAR COLLATE nocase, z VARCHAR COLLATE de); INSERT INTO coll VALUES ('a', 'b', 'c'); CREATE TABLE same (a INT, c INT AS (a + 1), s VARCHAR COLLATE nocase, up AS (upper(s)))`)
+	b := openFile(t, config.DuckDB, `CREATE TABLE coll (x VARCHAR COLLATE nocase, y VARCHAR, z VARCHAR COLLATE de.noaccent, w VARCHAR COLLATE fr); CREATE TABLE same (a INT, c INT AS (a + 1), s VARCHAR COLLATE NOCASE, up AS (upper(s)));
+		CREATE TABLE fresh (a INT, c INT AS (a + 1), s VARCHAR COLLATE nocase, up AS (upper(s)), d INT AS (c * 2)); CREATE INDEX fresh_c ON fresh (c)`)
+	if m := thereAndBack(t, a, b, "main", "main"); len(m.Left) > 0 || strings.Contains(m.Text(false), "same") {
+		t.Error(m.Left)
+	}
+
+	// what has no statement is named, both ways, and the rest of the table is planned
+	a = openFile(t, config.DuckDB, `CREATE TABLE t (id INT, a INT, stops INT AS (a), starts INT, other INT AS (a + 1), only_here INT AS (a), z INT)`)
+	b = openFile(t, config.DuckDB, `CREATE TABLE t (id INT, a BIGINT, stops INT, starts INT AS (a), other INT AS (a + 2), z INT, fresh INT AS (id), more VARCHAR COLLATE nocase); CREATE INDEX fi ON t (fresh)`)
+	before, goal := schemaOf(t, a, "main"), schemaOf(t, b, "main")
+	want := []string{`"a" stays INTEGER`, `"stops" stays`, `"starts" stays`, `"other" keeps`, `"fresh" is not added, nor is its index ("fi")`}
+	check := func(left NotPlanned, want ...string) {
+		t.Helper()
+		if len(left) != len(want) {
+			t.Fatalf("%q", left)
+		}
+		for i, w := range want {
+			if !strings.Contains(left[i], w) {
+				t.Errorf("%q, want %q", left[i], w)
+			}
+		}
+	}
+	sts, left := compared(t, a, before, goal)
+	check(left, want...)
+	if got := texts(sts); !slices.Equal(got, []string{`ALTER TABLE "main"."t" DROP COLUMN "only_here"`, `ALTER TABLE "main"."t" ADD COLUMN "more" VARCHAR COLLATE nocase`}) {
+		t.Errorf("%q", got)
+	}
+	m, err := Migrate(before, goal, a.PlanTable, MigrationOptions{Dialect: "duckdb", Drops: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(m.Left, append(want, `the down script: column "only_here" is not added`)...)
+	if up, down := texts(statements(m.Up)), texts(statements(m.Down)); len(up) != 1 || !slices.Equal(down, []string{`ALTER TABLE "main"."t" DROP COLUMN "more"`}) {
+		t.Errorf("%q %q", up, down)
+	}
+	if err := a.Apply(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	again, left := compared(t, a, schemaOf(t, a, "main"), goal)
+	if check(left, want...); len(again) > 0 {
+		t.Errorf("%q", texts(again))
 	}
 }
 

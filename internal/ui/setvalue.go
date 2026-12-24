@@ -30,6 +30,10 @@ func setValueExtras() []pickItem {
 
 // pushSetValue opens Set Value for the cursor column of g's selected rows.
 func (a *App) pushSetValue(g *Grid, items []pickItem) {
+	if err := g.fixed(); err != nil {
+		a.fail(err)
+		return
+	}
 	title := "Set value"
 	if n := g.settable(); n > 1 {
 		title += fmt.Sprintf(" in %d rows", n)

@@ -821,3 +821,37 @@ func TestColumnsGrowWithTheEdits(t *testing.T) {
 		t.Errorf("the chosen width became %d", g.Cols[2].Width)
 	}
 }
+
+// #970: a generated column takes no value, whichever way it comes in.
+func TestGeneratedColumnTakesNoValue(t *testing.T) {
+	fresh := func() *Grid {
+		g := &Grid{Editable: true, W: 60, H: 5}
+		g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "sum", Type: "VARCHAR", Made: true, Filled: true}, {Name: "name", Type: "VARCHAR"}}, [][]any{{int64(1), "2x", "Ann x"}, {int64(2), "3x", "Bob x"}})
+		return g
+	}
+	g := fresh()
+	g.GoCol(1, false)
+	if g.StartEdit() || g.SetCell("9") || g.setSelected("9") > 0 || g.enterDoes(true) != "quick look" || g.fixed() == nil || len(g.undo) > 0 {
+		t.Errorf("the cell was changed: %v", g.Rows[0].Cur)
+	}
+	if g.PasteCells([][]any{{"9"}, {"9"}}) {
+		t.Error("a paste into the column alone says it did something")
+	}
+	g.GoCol(0, false)
+	if !g.PasteCells([][]any{{"7", "9", "Cid"}}) || g.Rows[0].Cur[0] != "7" || g.Rows[0].Cur[1] != "2x" || g.Rows[0].Cur[2] != "Cid" {
+		t.Errorf("paste over it: %v", g.Rows[0].Cur)
+	}
+	if g.PasteRows([][]any{{"5", "9", "Eve"}}); g.cur().Cur[1] != db.Default || g.cur().Dirty[1] {
+		t.Errorf("pasted row: %v", g.cur().Cur)
+	}
+	g = fresh()
+	if n, skipped := g.ReplaceSkip(FindSpec{Text: "x", Op: FindContains}, "y", true); n != 2 || skipped != 2 || g.Rows[0].Cur[1] != "2x" {
+		t.Errorf("replace: %d, %d skipped, %v", n, skipped, g.Rows[0].Cur)
+	}
+	g = fresh()
+	g.GoCol(0, false)
+	g.StartEdit()
+	if !g.TabEdit(1) || g.col != 2 || !g.TabEdit(-1) || g.col != 0 || !g.TabEdit(1) || !g.TabEdit(1) || g.row != 1 || g.col != 0 {
+		t.Errorf("Tab goes to %d,%d", g.row, g.col)
+	}
+}

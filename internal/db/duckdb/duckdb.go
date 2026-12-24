@@ -30,7 +30,8 @@ var engine = &sqlbase.Engine{
 	Caps: db.Capabilities{
 		Schemas: true, Indexes: true, ForeignKeys: true, Views: true, Sequences: true, Transactions: true,
 		Editor: "sql", Dialect: "duckdb", DatabaseNoun: "database", NoDatabases: true, Explain: "duckdb",
-		Types: strings.Fields("BIGINT INTEGER SMALLINT TINYINT HUGEINT DOUBLE FLOAT DECIMAL(18,3) VARCHAR BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ INTERVAL UUID BLOB JSON INTEGER[] VARCHAR[]"),
+		CloneNote: "Only the columns and rows are copied: no keys, indexes, defaults or triggers. A generated column becomes an ordinary one with its values.",
+		Types:     strings.Fields("BIGINT INTEGER SMALLINT TINYINT HUGEINT DOUBLE FLOAT DECIMAL(18,3) VARCHAR BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ INTERVAL UUID BLOB JSON INTEGER[] VARCHAR[]"),
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
@@ -48,11 +49,13 @@ var engine = &sqlbase.Engine{
 	ReadAs:      readAs,
 	ReadAsKeeps: true,
 	Plan:        plan,
+	PlanTable:   planTable,
 	Searchable:  func(typ string) bool { return !strings.EqualFold(typ, "BLOB") },
 	DDLRules: sqlbase.DDLRules{
 		// shortcut: keys and foreign keys are fixed after CREATE TABLE (DuckDB cannot drop a constraint).
 		FixedConstraints: true,
 		NoIndexWhere:     true,
+		ColumnSQL:        columnSQL,
 		IndexKey:         notConstant,
 		ModifyColumn: func(tbl string, old, new db.Column) ([]string, error) {
 			var out []string
@@ -267,7 +270,7 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 		UNION ALL SELECT 'types', '', type_name, logical_type || ' ' || coalesce(labels::VARCHAR, '') FROM duckdb_types() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal
 		UNION ALL SELECT 'table settings', table_name, '', 'COMMENT ' || comment FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND comment IS NOT NULL
 		UNION ALL SELECT 'table settings', table_name, column_name, 'COMMENT ' || comment FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND NOT internal AND comment IS NOT NULL
-		UNION ALL SELECT 'column settings', table_name, '', array_to_string(regexp_extract_all(sql, '"?\w+"? \w+(?:\([^)]*\))? (?:GENERATED ALWAYS AS|COLLATE \w+|USING COMPRESSION \w+)'), ', ') FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1
+		UNION ALL SELECT 'column settings', table_name, '', sql FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND contains(sql, ' USING COMPRESSION ')
 		ORDER BY 1, 2, 3`, schema)
 	if err != nil {
 		return nil, fmt.Errorf("objects of schema %s: %w", schema, err)
@@ -275,6 +278,17 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 	out := &db.SchemaRest{NotCompared: []string{"comments on views and indexes"}}
 	for _, r := range res.Rows {
 		o := db.SchemaObject{Kind: sqlbase.Str(r[0]), Table: sqlbase.Str(r[1]), Name: sqlbase.Str(r[2]), Def: sqlbase.Str(r[3])}
+		if o.Kind == "column settings" { // a collation and a generated column are part of the column
+			var l []string
+			for _, c := range columnTexts(o.Def) {
+				if c.compression != "" {
+					l = append(l, dialect.Quote(c.name)+" USING COMPRESSION "+c.compression)
+				}
+			}
+			if o.Def = strings.Join(l, ", "); o.Def == "" {
+				continue
+			}
+		}
 		o.Setting = strings.HasSuffix(o.Kind, " settings")
 		out.Objects = append(out.Objects, o)
 	}
@@ -282,8 +296,9 @@ func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRes
 }
 
 func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Column, error) {
-	res, err := s.Q(ctx, `SELECT column_name, data_type, is_nullable, column_default FROM duckdb_columns()
-		WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY column_index`, ref.Schema, ref.Name)
+	res, err := s.Q(ctx, `SELECT column_name, data_type, is_nullable, column_default,
+		CASE WHEN row_number() OVER (ORDER BY column_index) = 1 THEN (SELECT sql FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2) END
+		FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = $1 AND table_name = $2 ORDER BY column_index`, ref.Schema, ref.Name)
 	if err != nil {
 		return nil, fmt.Errorf("columns of %s: %w", ref.Name, err)
 	}
@@ -292,10 +307,23 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 		return nil, err
 	}
 	fks := fksOf(ref, cons)
+	var texts []colText // none for a view
+	if len(res.Rows) > 0 {
+		texts = columnTexts(sqlbase.Str(res.Rows[0][4]))
+	}
 	out := make([]db.Column, len(res.Rows))
 	for i, r := range res.Rows {
 		c := db.Column{Name: sqlbase.Str(r[0]), Type: sqlbase.Str(r[1]), Nullable: sqlbase.Bool(r[2])}
-		if r[3] != nil {
+		var x colText
+		if i < len(texts) && texts[i].name == c.Name {
+			x = texts[i]
+		}
+		if x.collation != "" { // in the type, as on MySQL
+			c.Type += " COLLATE " + x.collation
+		}
+		if x.expr != "" {
+			c.Extra = "GENERATED ALWAYS AS (" + x.expr + ") VIRTUAL" // it has no STORED
+		} else if r[3] != nil {
 			c.Default, c.HasDef = sqlbase.Str(r[3]), true
 		}
 		for _, k := range cons {
@@ -387,6 +415,9 @@ func ddl(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (string, error)
 	var parts []string
 	for _, r := range res.Rows {
 		if t := strings.TrimSpace(sqlbase.Str(r[0])); t != "" {
+			if strings.HasPrefix(t, "CREATE TABLE ") {
+				t = runnable(t)
+			}
 			parts = append(parts, db.QualifyCreate("duckdb", t, ref.Schema)) // it leaves out main, whichever schema is the open one
 		}
 	}

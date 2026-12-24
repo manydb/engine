@@ -596,6 +596,7 @@ type colJSON struct {
 	Type string `json:"type"`
 	PK   bool   `json:"pk,omitempty"`
 	Auto bool   `json:"auto,omitempty"` // the server gives a new row its value (db.ServerFills)
+	Made bool   `json:"made,omitempty"` // the server computes it and takes no value (db.Column.Generated)
 }
 
 type resultJSON struct {
@@ -619,8 +620,9 @@ type resultJSON struct {
 
 // toJSON renders cells with db.FormatValue; SQL NULL stays JSON null.
 func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
-	pk, filled := map[string]bool{}, db.ServerFills(dialect, meta)
+	pk, made, filled := map[string]bool{}, map[string]bool{}, db.ServerFills(dialect, meta)
 	for _, c := range meta {
+		made[c.Name] = c.Generated()
 		if c.PK {
 			pk[c.Name] = true
 		}
@@ -631,7 +633,7 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 		DurationMs: res.Duration.Milliseconds(), Truncated: res.Truncated,
 	}
 	for i, c := range res.Columns {
-		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name]}
+		out.Columns[i] = colJSON{Name: c.Name, Type: c.Type, PK: pk[c.Name], Auto: filled[c.Name], Made: made[c.Name]}
 	}
 	for i, row := range res.Rows {
 		cells := make([]*string, len(row))
