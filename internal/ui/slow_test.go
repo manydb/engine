@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -300,6 +301,7 @@ var slowScreens = map[string]func(u *slowUI){
 		u.connect()
 		u.loop("saved queries", func() tea.Cmd { return u.h.a.ws().sb.switchTab(1) })
 		u.answers(time.Second)
+		u.h.want("daily")
 	},
 	"history": func(u *slowUI) {
 		u.connect()
@@ -340,7 +342,7 @@ func (u *slowUI) found(name string) {
 
 func (u *slowUI) connect() {
 	u.t.Helper()
-	u.h.a.d.Queries.Save("", "daily", nil, "select 1")
+	writeTo(u.t, filepath.Join(u.h.a.d.Queries.Root, "daily.sql"), "-- name: daily\nselect 1", 0o600) // not with Save: two thousand synced writes
 	u.key("enter")
 	u.answers(30 * time.Second)
 	if u.h.a.ws() == nil {

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"manydb/internal/config"
@@ -25,27 +26,30 @@ func TestMCPApprovalSheet(t *testing.T) {
 		key  string
 		want bool
 	}{{"y", true}, {"esc", false}, {"enter", false}} { // a reflexive Enter must not approve
-		h := newHarness(t, nil)
-		h.a.mcpUI = make(chan func() tea.Cmd)
-		got := make(chan bool, 1)
-		go func() {
-			ok, _ := h.a.approve(context.Background(), mcp.Approval{Token: "cli", Connection: "shop", SQL: "DELETE FROM t"})
-			got <- ok
-		}()
-		h.a.Update(liveMsg{<-h.a.mcpUI})
-		h.want("MCP wants to run a statement")
-		h.want("DELETE FROM t")
-		h.press("y") // inside the 700 ms window nothing answers
-		select {
-		case <-got:
-			t.Fatal("a key right after the sheet opened answered it")
-		default:
-		}
-		time.Sleep(750 * time.Millisecond)
-		h.press(c.key)
-		if ok := <-got; ok != c.want {
-			t.Errorf("%s: approved=%v", c.key, ok)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			defer time.Sleep(time.Minute) // a bubble ends when the timers the pump left have
+			h := newHarness(t, nil)
+			h.a.mcpUI = make(chan func() tea.Cmd)
+			got := make(chan bool, 1)
+			go func() {
+				ok, _ := h.a.approve(context.Background(), mcp.Approval{Token: "cli", Connection: "shop", SQL: "DELETE FROM t"})
+				got <- ok
+			}()
+			h.a.Update(liveMsg{<-h.a.mcpUI})
+			h.want("MCP wants to run a statement")
+			h.want("DELETE FROM t")
+			h.press("y") // inside the 700 ms window nothing answers
+			select {
+			case <-got:
+				t.Fatal("a key right after the sheet opened answered it")
+			default:
+			}
+			time.Sleep(750 * time.Millisecond)
+			h.press(c.key)
+			if ok := <-got; ok != c.want {
+				t.Errorf("%s: approved=%v", c.key, ok)
+			}
+		})
 	}
 }
 

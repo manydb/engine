@@ -93,6 +93,7 @@ func TestPasteKeysSayWhyNothingCame(t *testing.T) {
 	const why = "did not hand over the clipboard"
 	clipboardWith(t, "", errors.New("no tool"))
 	h := newHarness(t, nil)
+	h.wait = 60 * time.Millisecond // for clipWait
 	h.connect()
 	h.openCustomers()
 	g := h.a.ws().tab().(*tableTab).grid

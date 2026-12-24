@@ -130,7 +130,12 @@ func TestParityMenusMatchLists(t *testing.T) {
 // not just any string literal that happens to spell the same word.
 func dispatchedIn(src, action string) bool {
 	re := regexp.MustCompile(`(case\s[^\n:]*|[=!]=\s*)"` + regexp.QuoteMeta(action) + `"`)
-	return re.MatchString(src)
+	for l := range strings.Lines(src) { // the expression over two megabytes, for every action, takes a minute under the race detector
+		if strings.Contains(l, `"`+action+`"`) && re.MatchString(l) {
+			return true
+		}
+	}
+	return false
 }
 
 func uiSource(t *testing.T) string {

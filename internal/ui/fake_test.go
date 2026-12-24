@@ -338,7 +338,7 @@ type harness struct {
 	t         testing.TB
 	a         *App
 	fake      *fakeSession
-	wait      time.Duration // how long pump waits for a timer
+	wait      time.Duration // how long pump waits for a timer: not at all, unless the test is about one
 	stuck     int           // how many commands of the next pumps never end, because the test holds them back
 }
 
@@ -363,7 +363,7 @@ func newHarness(t testing.TB, mutate func(*config.Connection, *config.Config)) *
 		Connect: func(context.Context, config.Connection) (*Opened, error) {
 			return &Opened{Sess: fake, Password: conn.Password}, nil
 		}}
-	h := &harness{t: t, a: NewApp(d), fake: fake, wait: 60 * time.Millisecond}
+	h := &harness{t: t, a: NewApp(d), fake: fake}
 	d.Connect = func(_ context.Context, c config.Connection) (*Opened, error) {
 		h.connected = append(h.connected, c)
 		return &Opened{Sess: fake, Password: conn.Password}, nil
@@ -374,7 +374,8 @@ func newHarness(t testing.TB, mutate func(*config.Connection, *config.Config)) *
 
 // pump runs cmd like Bubble Tea does (batched commands concurrently) and feeds every resulting
 // message back into the app on this goroutine. It returns once every command has ended, however long the machine takes:
-// only timers, which may still end within h.wait, and the h.stuck commands that the test holds back are abandoned.
+// only timers, unless they end within h.wait, and the h.stuck commands that the test holds back are abandoned. The timers of
+// the app are all longer than a test wants to wait (a toast stays for six seconds), and nearly every key starts one.
 func (h *harness) pump(cmd tea.Cmd) {
 	h.t.Helper()
 	type done struct {
@@ -398,8 +399,13 @@ func (h *harness) pump(cmd tea.Cmd) {
 	launch(cmd)
 	for work+timers > 0 {
 		patience := h.wait
-		if work > h.stuck {
+		switch {
+		case work > h.stuck:
 			patience = time.Minute // only a command that hangs takes this long
+		case work > 0:
+			patience = max(h.wait, 60*time.Millisecond) // for what the commands beside the held ones still send
+		case h.wait == 0:
+			return
 		}
 		select {
 		case d := <-ended:
