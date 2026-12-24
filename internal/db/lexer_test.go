@@ -20,7 +20,7 @@ func TestBindFollowsTheSession(t *testing.T) {
 		{"postgres", `a\b`, `'a\b'`}, {"postgres+escapes", `a\b's`, `E'a\\b''s'`}, {"postgres+escapes", `é\ é`, `E'\u00E9\\ é'`}, {"postgres+unsure", `😀\`, `E'\U0001F600\\'`}, {"postgres+redshift", `a\b's`, `'a\\b''s'`},
 		{"postgres+escapes", "7", "7"}, {"mssql", `a\b`, `'a\b'`},
 	} {
-		if got := Bind("SELECT :v", "colon", map[string]string{"v": c[1]}, c[0]); got != "SELECT "+c[2] {
+		if got := mustBind("SELECT :v", "colon", map[string]string{"v": c[1]}, c[0]); got != "SELECT "+c[2] {
 			t.Errorf("%s %s: %s", c[0], c[1], got)
 		}
 	}

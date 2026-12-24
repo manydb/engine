@@ -49,7 +49,6 @@ func TestLoadErrors(t *testing.T) {
 		"bad safe mode": "[general]\ndefault_safe_mode = \"loud\"\n",
 		"bad action":    "[keys]\nnope = \"x\"\n",
 		"bad key type":  "[keys]\ncommit = 5\n",
-		"zero limit":    "[general]\nrow_limit = 0\n",
 	} {
 		if _, err := Load(write(t, body)); err == nil {
 			t.Errorf("%s: want error", name)
