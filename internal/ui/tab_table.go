@@ -75,6 +75,7 @@ type tableTab struct {
 	carry       bool                 // the reload on its way keeps the pending edits: a commit saved only some of them
 	closed      bool
 	wantPKSort  bool // table.default_sort = pk_asc / pk_desc: applied once the key is known
+	sortChosen  bool // the user picked or removed the sort: only then is it remembered, a default sort is nobody's choice (as on the web)
 	pkDesc      bool
 	waitCols    bool // rows are waiting for the column metadata (the query needs the names)
 	resCols     []db.ResultColumn
@@ -114,13 +115,12 @@ func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
 	t.grid.Editable = !t.noEdits()
 	t.grid.NoStripes, t.grid.DecodeSpatial = !ws.a.d.Cfg.Table.AlternatingRows, ws.a.d.Cfg.Table.DecodeSpatial
 	cfg := ws.a.d.Cfg.Table
-	if ts := ws.a.d.State.Table(t.stateKey()); ts.Sort != nil || len(ts.Filters.Filters) > 0 || len(ts.Hidden) > 0 {
-		t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
-		t.markApplied()
-		for _, h := range ts.Hidden {
-			t.hidden[h] = true
-		}
-	} else if cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc" {
+	ts := ws.a.d.State.Table(t.stateKey())
+	t.sort, t.filters, t.showFilters = ts.Sort, ts.Filters, ts.ShowBar
+	for _, h := range ts.Hidden {
+		t.hidden[h] = true
+	}
+	if len(ts.Sort) == 0 && !ts.SortNone && (cfg.DefaultSort == "pk_asc" || cfg.DefaultSort == "pk_desc") {
 		t.wantPKSort, t.pkDesc = true, cfg.DefaultSort == "pk_desc"
 	}
 	switch cfg.FilterState { // "remember" keeps what the state file said
@@ -150,7 +150,18 @@ func (t *tableTab) saveState() {
 	for h := range t.hidden {
 		hidden = append(hidden, h)
 	}
-	t.ws.a.d.State.SetTable(t.stateKey(), store.TableState{Hidden: hidden, Filters: t.applied(), ShowBar: t.showFilters, Sort: t.sort, ColWidths: t.ws.a.d.State.Table(t.stateKey()).ColWidths})
+	ts := t.ws.a.d.State.Table(t.stateKey())
+	ts.Hidden, ts.Filters, ts.ShowBar = hidden, t.applied(), t.showFilters
+	if t.sortChosen {
+		ts.Sort, ts.SortNone = t.sort, len(t.sort) == 0
+	}
+	t.ws.a.d.State.SetTable(t.stateKey(), ts)
+}
+
+// saveSort is saveState after the program took a sort back: one that is saved is replaced too.
+func (t *tableTab) saveSort() {
+	t.sortChosen = t.sortChosen || len(t.ws.a.d.State.Table(t.stateKey()).Sort) > 0
+	t.saveState()
 }
 
 func (t *tableTab) ID() int     { return t.id }
@@ -237,7 +248,7 @@ func (t *tableTab) pruneSort() bool {
 		return false
 	}
 	t.sort = keep
-	t.saveState()
+	t.saveSort()
 	return true
 }
 
@@ -569,7 +580,7 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			said = t.ws.a.fail(fmt.Errorf("Not sorted by %s: %s", sortNames(t.sort), errText(m.back.why)))
 			t.sort, t.offset = m.back.sort, m.back.offset
 			t.toTop = t.toTop && t.shown == nil // the rows on screen stay where they are
-			t.saveState()
+			t.saveSort()
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
@@ -1059,7 +1070,7 @@ func (t *tableTab) sortBy(name string) tea.Cmd {
 	default:
 		t.sort = nil
 	}
-	t.offset, t.toTop = 0, true
+	t.offset, t.toTop, t.sortChosen = 0, true, true
 	t.saveState()
 	return t.load()
 }
@@ -1146,7 +1157,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "copy_cells_as":
 		t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copy(g.CopyCells(f, t.ref.Name), "cells") })
 	case "copy_column":
-		return true, t.copy(g.CopyColumn(), "column")
+		return true, t.copyColumn()
 	case "column_menu":
 		return true, t.columnMenu()
 	case "set_value":
@@ -1260,6 +1271,14 @@ func (t *tableTab) copy(text, what string) tea.Cmd {
 		g = t.editGrid()
 	}
 	return t.ws.a.copyCells(g, text, what)
+}
+
+func (t *tableTab) copyColumn() tea.Cmd {
+	more := ""
+	if t.offset > 0 || t.hasNextPage() {
+		more = "the table has more rows"
+	}
+	return t.ws.a.copyColumn(t.grid, more)
 }
 
 func (t *tableTab) setValueMenu() tea.Cmd {
