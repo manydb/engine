@@ -50,7 +50,7 @@ var caps = db.Capabilities{
 	Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true,
 	ReorderColumns: true, Transactions: true, ProcessList: true, Users: true,
 	Editor: "sql", Dialect: "mysql", DatabaseNoun: "database",
-	CloneNote: "Foreign keys and triggers are not copied.",
+	CloneNote: "Foreign keys and triggers are not copied.", KeepZero: true,
 }
 
 type session struct {
@@ -419,7 +419,11 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 			return nil, err
 		}
 	}
-	return db.PlanSQL(db.MySQL, out)
+	stmts, err := db.PlanSQL(db.MySQL, out)
+	if err != nil {
+		return nil, err
+	}
+	return s.keepZeros(ctx, out, stmts)
 }
 
 // colsOfType maps the columns of a table that have the type typ to it (cached with the filter columns, so DDL clears it).
@@ -593,6 +597,11 @@ func (s *session) kept(ctx context.Context, stmts []db.Statement, i int, err err
 	}
 	if len(done) > 0 {
 		err = fmt.Errorf("%w (%d of %d statements were already applied and stay applied: the engine of their table has no transactions)", err, len(done), len(stmts))
+		for j, st := range stmts[:i] {
+			if st.Text == db.KeepZero || st.Text == db.KeepZeroEnd { // else the row between them would not count as saved
+				done = append(done, j)
+			}
+		}
 	}
 	if !errors.Is(err, db.ErrRowGone) && !answered(err) && keeps(stmts[i]) {
 		err = db.Unconfirmed(err)

@@ -11,4 +11,7 @@ import (
 func init() { db.Register(mysql.New(config.SingleStore, adjust)) }
 
 // SingleStore documents no triggers and no (enforced) foreign keys; its EXPLAIN is plain text.
-func adjust(c *db.Capabilities) { c.Triggers, c.ForeignKeys, c.Explain = false, false, "text" }
+func adjust(c *db.Capabilities) {
+	c.Triggers, c.ForeignKeys, c.Explain = false, false, "text"
+	c.KeepZero = false // no NO_AUTO_VALUE_ON_ZERO among the sql_mode values it documents
+}

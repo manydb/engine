@@ -228,6 +228,7 @@ func (j *job) noted(n string) {
 func noteHeader(w http.ResponseWriter, n string) {
 	if n != "" {
 		w.Header().Set("X-Manydb-Note", url.PathEscape(n))
+		w.Header().Set(http.TrailerPrefix+"X-Manydb-Note", url.PathEscape(n)) // for a table that is on its way already
 	}
 }
 
