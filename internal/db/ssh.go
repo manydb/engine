@@ -253,6 +253,21 @@ func (noKey) Type() string                        { return "none" }
 func (noKey) Marshal() []byte                     { return []byte("none") }
 func (noKey) Verify([]byte, *ssh.Signature) error { return errors.New("not a key") }
 
+// trustCommand is the ssh command that reaches the host of cfg the way the tunnel does, so that ssh asks for its key.
+func trustCommand(cfg *config.SSH, port int) string {
+	c := "ssh "
+	if port != 22 {
+		c += fmt.Sprintf("-p %d ", port)
+	}
+	if cfg.ProxyJump != "" && cfg.ProxyJump != "none" { // one from ~/.ssh/config is known to ssh
+		c += "-J " + cfg.ProxyJump + " "
+	}
+	if cfg.User != "" {
+		c += cfg.User + "@"
+	}
+	return c + cfg.Host
+}
+
 func openTunnel(ctx context.Context, cfg *config.SSH, isHop bool, signer ssh.Signer) (*Tunnel, error) {
 	if cfg == nil || cfg.Host == "" {
 		return nil, errors.New("ssh tunnel needs a host")
@@ -345,7 +360,7 @@ func openTunnel(ctx context.Context, cfg *config.SSH, isHop bool, signer ssh.Sig
 		sshLog("handshake with %s failed: %v", addr, err)
 		var ke *knownhosts.KeyError
 		if errors.As(err, &ke) && len(ke.Want) == 0 {
-			return nil, fmt.Errorf("ssh: %s is not in ~/.ssh/known_hosts; run `ssh %s@%s` once to trust it", cfg.Host, cfg.User, cfg.Host)
+			return nil, fmt.Errorf("ssh: %s is not in ~/.ssh/known_hosts; run `%s` once to trust it", knownhosts.Normalize(addr), trustCommand(cfg, port))
 		}
 		return nil, fmt.Errorf("ssh: %w", err)
 	}
