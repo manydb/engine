@@ -1841,7 +1841,7 @@ func (t *tableTab) enterDoes() string {
 	case g == nil || g.cur() == nil || g.cur().State == rowDeleted || !g.Editable:
 		return ""
 	case t.view == viewIndex:
-		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit"}[g.col]
+		return map[int]string{icUnique: "toggle", icName: "edit", icCols: "edit", icAlgo: "edit", icCond: "edit"}[g.col]
 	}
 	return map[int]string{scNull: "toggle", scPK: "toggle", scFK: "foreign key", scName: "edit", scType: "edit", scDefault: "edit", scNum: "column form", scExtra: "column form"}[g.col]
 }
