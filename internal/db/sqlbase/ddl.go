@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -267,14 +268,36 @@ func (s *Session) indexSQL(t *db.TableDef, ix db.Index) (string, error) {
 	if ix.Unique {
 		out += "UNIQUE "
 	}
-	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")"
+	carried, with := s.indexOptions(ix)
+	out += "INDEX " + s.q(ix.Name) + " ON " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (" + strings.Join(cols, ", ") + ")" + carried
 	if strings.TrimSpace(ix.Condition) != "" {
 		if s.E.NoIndexWhere {
 			return "", fmt.Errorf("%s has no partial indexes (index %q has a condition)", s.E.Label, ix.Name)
 		}
 		out += " WHERE " + ix.Condition
 	}
-	return out, nil
+	return out + with, nil
+}
+
+var carriedRe = regexp.MustCompile(`^INCLUDE \(((?:"(?:[^"]|"")*"|[^")])*)\) ?`)
+
+// indexOptions are the parts of the Options of an index that stand before and behind its WHERE: the columns that it only carries,
+// under the engine's own quotes, and what follows WITH.
+func (s *Session) indexOptions(ix db.Index) (carried, with string) {
+	m := carriedRe.FindStringSubmatch(ix.Options)
+	if m == nil {
+		m = []string{"", ""}
+	}
+	cols := slices.DeleteFunc(db.SplitKeys(m[1], func(string) bool { return true }), func(c string) bool { // one that a form made part of the key
+		return slices.ContainsFunc(ix.Columns, func(k string) bool { base, _ := db.KeyPart(k); return k == c || base == c })
+	})
+	if len(cols) > 0 {
+		carried = " INCLUDE (" + s.quoteList(cols) + ")"
+	}
+	if rest := strings.TrimSpace(ix.Options[len(m[0]):]); rest != "" {
+		with = " " + rest
+	}
+	return carried, with
 }
 
 func pkOf(t *db.TableDef) []string {
@@ -391,7 +414,7 @@ func fkEqual(a, b db.ForeignKey) bool {
 }
 
 func indexEqual(a, b db.Index) bool {
-	return same(a.Columns, b.Columns) && a.Unique == b.Unique && strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition)
+	return same(a.Columns, b.Columns) && a.Unique == b.Unique && strings.TrimSpace(a.Condition) == strings.TrimSpace(b.Condition) && a.Options == b.Options
 }
 
 func defOf(c db.Column) string {

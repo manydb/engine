@@ -30,9 +30,8 @@ var restQueries = [][2]string{
 	{"types", `SELECT '', t.name, CONCAT(TYPE_NAME(t.system_type_id), ' ', t.max_length, ' ', t.precision, ' ', t.scale, ' ', t.is_nullable, ' ', t.is_table_type) FROM sys.types t WHERE t.schema_id = SCHEMA_ID(@p1) AND t.is_user_defined = 1`},
 	{"synonyms", `SELECT '', y.name, y.base_object_name FROM sys.synonyms y WHERE y.schema_id = SCHEMA_ID(@p1)`},
 	{"index settings", `SELECT t.name, i.name, CONCAT_WS(', ', CASE WHEN i.type NOT IN (1, 2) THEN i.type_desc COLLATE DATABASE_DEFAULT WHEN i.is_primary_key = 1 AND i.type = 2 THEN 'NONCLUSTERED' WHEN i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.type = 1 THEN 'CLUSTERED' END,
-				(SELECT 'DESC ' + STRING_AGG(c.name, ' ') WITHIN GROUP (ORDER BY ic.key_ordinal) FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_descending_key = 1),
-				(SELECT 'INCLUDE ' + STRING_AGG(c.name, ' ') WITHIN GROUP (ORDER BY c.name) FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1),
-				CASE WHEN i.fill_factor > 0 THEN CONCAT('FILLFACTOR ', i.fill_factor) END, CASE WHEN i.is_disabled = 1 THEN 'DISABLED' END, CASE WHEN i.ignore_dup_key = 1 THEN 'IGNORE_DUP_KEY' END)
+				CASE WHEN i.is_primary_key = 1 THEN (SELECT 'DESC ' + STRING_AGG(c.name, ' ') WITHIN GROUP (ORDER BY ic.key_ordinal) FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_descending_key = 1) END,
+				CASE WHEN i.fill_factor > 0 AND i.is_primary_key | i.is_unique_constraint = 1 THEN CONCAT('FILLFACTOR ', i.fill_factor) END, CASE WHEN i.is_disabled = 1 THEN 'DISABLED' END, CASE WHEN i.ignore_dup_key = 1 AND i.is_primary_key | i.is_unique_constraint = 1 THEN 'IGNORE_DUP_KEY' END)
 			FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE t.schema_id = SCHEMA_ID(@p1) AND i.name IS NOT NULL AND i.is_hypothetical = 0`},
 	{"constraint settings", `SELECT t.name, k.name, k.def FROM (SELECT parent_object_id, name, CONCAT_WS(', ', CASE WHEN is_disabled = 1 THEN 'DISABLED' WHEN is_not_trusted = 1 THEN 'not checked for the rows that were there' END, CASE WHEN is_not_for_replication = 1 THEN 'NOT FOR REPLICATION' END) AS def FROM sys.foreign_keys
 			UNION ALL SELECT parent_object_id, name, CONCAT_WS(', ', CASE WHEN is_disabled = 1 THEN 'DISABLED' WHEN is_not_trusted = 1 THEN 'not checked for the rows that were there' END, CASE WHEN is_not_for_replication = 1 THEN 'NOT FOR REPLICATION' END) FROM sys.check_constraints) k JOIN sys.tables t ON t.object_id = k.parent_object_id WHERE t.schema_id = SCHEMA_ID(@p1)`},
@@ -43,7 +42,7 @@ var restQueries = [][2]string{
 }
 
 func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRest, error) {
-	out := &db.SchemaRest{NotCompared: []string{"owners and permissions", "security policies", "the names of defaults", "extended properties but MS_Description", "PERSISTED of computed columns", "statistics", "full-text indexes"}}
+	out := &db.SchemaRest{NotCompared: []string{"owners and permissions", "security policies", "the names of defaults", "extended properties but MS_Description", "statistics", "full-text indexes"}}
 	for _, q := range restQueries {
 		res, err := s.Q(ctx, q[1]+" ORDER BY 1, 2", schema)
 		if err != nil {
