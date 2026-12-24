@@ -61,4 +61,26 @@ func TestOracleTypesWithoutLiterals(t *testing.T) {
 	if err := Write(&b, res, o); err == nil || !strings.Contains(err.Error(), "column 2") {
 		t.Errorf("%v", err)
 	}
+	e := &sqlEnc{w: &b, d: mustDialect(t, "oracle"), o: o} // a value of a user's type is shown in a form that no INSERT takes
+	if _, err := e.columns([]db.Column{{Name: "ID", Type: "NUMBER"}, {Name: "P", Type: "PT", Shown: "x"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.head([]string{"ID", "P"}, []string{"number", "pt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.row([]any{int64(1), nil}); err != nil {
+		t.Errorf("NULL: %v", err)
+	}
+	if err := e.row([]any{int64(1), "{}"}); err == nil || !strings.Contains(err.Error(), "column P is of type PT") {
+		t.Errorf("%v", err)
+	}
+}
+
+func mustDialect(t *testing.T, name string) db.Dialect {
+	t.Helper()
+	d, ok := db.DialectFor(name)
+	if !ok {
+		t.Fatal(name)
+	}
+	return d
 }

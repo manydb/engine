@@ -8,7 +8,7 @@ import (
 // Oracle compares no CLOB, BLOB, JSON or XMLTYPE with an operator, and text only with six digits of a second.
 func TestOracleComparedFilters(t *testing.T) {
 	ora, _ := DialectFor("oracle")
-	d := ora.WithColumns([]Column{{Name: "C", Type: "CLOB"}, {Name: "B", Type: "BLOB"}, {Name: "J", Type: "JSON"}, {Name: "X", Type: "XMLTYPE"}, {Name: "T", Type: "TIMESTAMP(9)"}, {Name: "V", Type: "VARCHAR2(9)"}, {Name: "N", Type: "NCLOB"}, {Name: "R", Type: "ROWID"}})
+	d := ora.WithColumns([]Column{{Name: "C", Type: "CLOB"}, {Name: "B", Type: "BLOB"}, {Name: "J", Type: "JSON"}, {Name: "X", Type: "XMLTYPE"}, {Name: "T", Type: "TIMESTAMP(9)"}, {Name: "V", Type: "VARCHAR2(9)"}, {Name: "N", Type: "NCLOB"}, {Name: "R", Type: "ROWID"}, {Name: "E", Type: "VECTOR"}})
 	const fine = "2024-05-06 07:08:09.123456789"
 	for _, c := range []struct{ col, op, val, want string }{
 		{"C", "=", "a", `DBMS_LOB.COMPARE("C", TO_CLOB(:1)) = 0 [a]`},
@@ -30,6 +30,7 @@ func TestOracleComparedFilters(t *testing.T) {
 		{"R", "Contains", "a", `CAST("R" AS VARCHAR2(4000)) LIKE :1 ESCAPE '\' [%a%]`},
 		{"B", "=", `\x00ff`, `DBMS_LOB.COMPARE("B", TO_BLOB(:1)) = 0 [[0 255]]`},
 		{"X", "=", "<a/>", `DBMS_LOB.COMPARE(XMLSERIALIZE(CONTENT "X" AS CLOB), TO_CLOB(:1)) = 0 [<a/>]`},
+		{"E", "=", "[1]", `DBMS_LOB.COMPARE(FROM_VECTOR("E" RETURNING CLOB), TO_CLOB(:1)) = 0 [[1]]`},
 		{"J", "=", "[1]", `JSON_EQUAL("J", :1) [[1]]`},
 		{"J", "<>", "word", `("J" IS NOT NULL AND NOT JSON_EQUAL("J", :1)) ["word"]`},
 		{"J", "<", "1", `"J" < :1 [1]`},

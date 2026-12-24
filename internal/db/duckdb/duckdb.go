@@ -146,12 +146,12 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
 	}
 	if st, err := os.Stat(path); err == nil && st.IsDir() {
-		return nil, fmt.Errorf("%s is a folder, not a DuckDB file", path)
+		return nil, db.Advise(fmt.Errorf("%s is a folder, not a DuckDB file", path), "That path is a folder. Give the path of the DuckDB file.")
 	} else if err != nil && c.ReadOnly {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	} else if err != nil {
 		if _, derr := os.Stat(filepath.Dir(path)); derr != nil {
-			return nil, fmt.Errorf("open %s: the folder does not exist", path)
+			return nil, db.Advise(fmt.Errorf("open %s: the folder does not exist", path), "The folder of that path does not exist. Check the path of the file.")
 		}
 	}
 	bin, err := Tool(c)
@@ -161,7 +161,11 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly}
 	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging')", nil, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		err = fmt.Errorf("open %s: %w", path, err)
+		if strings.Contains(err.Error(), "not a valid DuckDB database file") {
+			err = db.Advise(err, "That file is not a DuckDB database.")
+		}
+		return nil, err
 	}
 	if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
 		return nil, fmt.Errorf("open %s: %s did not answer like the duckdb tool", path, bin)

@@ -29,6 +29,8 @@ func (e *sqlEnc) oracleBlock(vals []any, lits []string) string {
 				lits[i] = "XMLTYPE(" + name + ")"
 			case typ == "json":
 				lits[i] = "JSON(" + name + ")"
+			case typ == "vector":
+				lits[i] = "TO_VECTOR(" + name + ")"
 			}
 			fmt.Fprintf(&decl, "  %s CLOB;\n", name)
 			fmt.Fprintf(&body, "  DBMS_LOB.CREATETEMPORARY(%s, TRUE);\n", name)
