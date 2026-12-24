@@ -102,23 +102,23 @@ func (t *tableTab) applyFiltersNow() tea.Cmd {
 	return t.load()
 }
 
-func (t *tableTab) columnPicker(onPick func(col string)) {
+func (t *tableTab) columnPicker(cur string, onPick func(col string)) {
 	items := []pickItem{{Label: "Any column", Value: db.AnyColumn}, {Label: "Raw SQL", Value: db.RawColumn}}
 	for _, c := range t.filterColumns() {
 		items = append(items, pickItem{Label: c.Name, Detail: c.Type, Value: c.Name})
 	}
-	t.ws.a.push(&pickerDlg{title: "Filter column", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: "Filter column", filter: true, items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		onPick(it.Value.(string))
 		return nil
 	}})
 }
 
-func (t *tableTab) operatorPicker(onPick func(op string)) {
+func (t *tableTab) operatorPicker(cur string, onPick func(op string)) {
 	var items []pickItem
 	for _, op := range db.Operators(t.ws.caps.Dialect) {
 		items = append(items, pickItem{Label: op, Value: op})
 	}
-	t.ws.a.push(&pickerDlg{title: "Filter operator", filter: true, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	t.ws.a.push(&pickerDlg{title: "Filter operator", filter: true, items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		onPick(it.Value.(string))
 		return nil
 	}})
@@ -187,11 +187,11 @@ func (t *tableTab) filterInput(msg tea.Msg) tea.Cmd {
 			}
 		case ffColumn:
 			if ks == "space" || ks == "right" || ks == "left" {
-				t.columnPicker(func(c string) { f.Column = c })
+				t.columnPicker(f.Column, func(c string) { f.Column = c })
 			}
 		case ffOp:
 			if ks == "space" || ks == "right" || ks == "left" {
-				t.operatorPicker(func(o string) { f.Op = o })
+				t.operatorPicker(f.Op, func(o string) { f.Op = o })
 			}
 		case ffValue:
 			if fb.edit.Handle(k) {

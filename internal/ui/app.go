@@ -990,7 +990,11 @@ func (a *App) pickWorkspace() tea.Cmd {
 		items = append(items, pickItem{Label: a.stackLabel(w), Detail: detail, Value: i})
 	}
 	items = append(items, pickItem{Label: "‹ connection list ›", Value: -1}, pickItem{Label: "‹ close other connections ›", Value: -2})
-	a.push(&pickerDlg{title: "Workspaces", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	cur := -1
+	if a.inWS {
+		cur = a.active
+	}
+	a.push(&pickerDlg{title: "Workspaces", items: items, sel: itemAt(items, cur), onPick: func(it pickItem, _ bool) tea.Cmd {
 		if it.Value.(int) == -2 {
 			return a.closeOthers()
 		}

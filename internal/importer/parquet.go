@@ -338,25 +338,40 @@ var chZoneRe = regexp.MustCompile(`DateTime(?:64)?\([^)]*'([^']+)'\)`)
 
 // forColumn is t as text that a column of type typ reads as the same point in time; one without a zone gets the clock
 // in UTC.
-func (t instant) forColumn(typ, dialect string) string {
+func (t instant) forColumn(typ, dialect string) any {
 	l := strings.ToLower(typ)
 	zoned := strings.Contains(l, "with time zone") || strings.Contains(l, "with local time zone") || strings.HasPrefix(l, "timestamptz") || strings.HasPrefix(l, "timestamp_tz") || strings.HasPrefix(l, "timestamp_ltz") || strings.HasPrefix(l, "datetimeoffset")
 	switch {
 	case dialect == "oracle" && zoned: // the session's format has a space in between
 		return time.Time(t).Format("2006-01-02 15:04:05.000000000 -07:00")
-	case dialect == "clickhouse" && strings.Contains(typ, "DateTime"): // it reads a clock in the zone of the column, or of the server
-		if m := chZoneRe.FindStringSubmatch(typ); m != nil {
-			if loc, err := time.LoadLocation(m[1]); err == nil {
-				return trimTime(time.Time(t).In(loc).Format("2006-01-02 15:04:05.000000000"))
-			}
-		}
-		if n := time.Time(t).Unix(); n > 0 { // seconds since 1970 are the same in every zone
-			return trimTime(fmt.Sprintf("%d.%09d", n, time.Time(t).Nanosecond()))
-		}
+	case dialect == "clickhouse" && strings.Contains(typ, "DateTime"):
+		return t.forClickHouse(typ)
 	case zoned, dialect == "bigquery" && l == "timestamp", hasAny(typ, textTypes):
 		return t.String()
 	}
 	return t.plain()
+}
+
+// forClickHouse is t for a DateTime or DateTime64. The server reads a clock in the zone of the column or in its own, where an
+// hour can come twice; seconds since 1970 are the same in every zone.
+func (t instant) forClickHouse(typ string) any {
+	at, n := time.Time(t), time.Time(t).Unix()
+	if n < 0 && strings.Contains(typ, "DateTime64") {
+		if m := chZoneRe.FindStringSubmatch(typ); m != nil {
+			if loc, err := time.LoadLocation(m[1]); err == nil {
+				at = at.In(loc)
+			}
+		}
+		if at.Year() < 1900 { // before the type begins: Plan refuses the clock
+			return trimTime(at.Format("2006-01-02 15:04:05.000000000"))
+		}
+		return db.Expr(fmt.Sprintf("fromUnixTimestamp64Nano(toInt64(%d))", at.UnixNano())) // as text, '-0.5' is read as 0.5
+	}
+	s := trimTime(fmt.Sprintf("%010d.%09d", n, at.Nanosecond())) // up to four digits are read as a year
+	if len(s) > 10 && !strings.Contains(s, ".") {                // Plan takes more digits for a count of the column's fractions
+		s += ".0"
+	}
+	return s
 }
 
 // trimTime drops trailing zeros of the fraction (and the point when nothing is left of it).

@@ -193,10 +193,36 @@ func TestParquetTimestampUnitsAndZones(t *testing.T) {
 	for _, c := range [][3]string{
 		{"postgres", "timestamp with time zone", "2024-01-02 03:04:05.123+00:00"}, {"postgres", "timestamp without time zone", "2024-01-02 03:04:05.123"}, {"postgres", "text", "2024-01-02 03:04:05.123+00:00"},
 		{"mysql", "datetime(6)", "2024-01-02 03:04:05.123"}, {"oracle", "TIMESTAMP(6) WITH TIME ZONE", "2024-01-02 03:04:05.123000000 +00:00"}, {"mssql", "datetimeoffset", "2024-01-02 03:04:05.123+00:00"},
-		{"clickhouse", "Nullable(DateTime64(3, 'Asia/Tokyo'))", "2024-01-02 12:04:05.123"}, {"clickhouse", "DateTime64(3)", "1704164645.123"}, {"bigquery", "TIMESTAMP", "2024-01-02 03:04:05.123+00:00"}, {"bigquery", "DATETIME", "2024-01-02 03:04:05.123"},
+		{"clickhouse", "Nullable(DateTime64(3, 'Asia/Tokyo'))", "1704164645.123"}, {"clickhouse", "DateTime64(3)", "1704164645.123"}, {"bigquery", "TIMESTAMP", "2024-01-02 03:04:05.123+00:00"}, {"bigquery", "DATETIME", "2024-01-02 03:04:05.123"},
 	} {
 		if got := fit(cell(instant(at), Options{}), c[1], c[0], Options{Source: "parquet"}); got != c[2] {
 			t.Errorf("%s %s: %v, want %s", c[0], c[1], got, c[2])
+		}
+	}
+}
+
+func TestInstantForClickHouse(t *testing.T) {
+	for _, c := range []struct {
+		at, typ string
+		want    any
+	}{
+		{"1970-01-01T00:00:00Z", "DateTime", "0000000000"}, {"1970-01-01T00:00:01Z", "DateTime('Asia/Tokyo')", "0000000001"}, {"1970-01-01T02:46:39Z", "Nullable(DateTime)", "0000009999"},
+		{"2106-02-07T06:28:15Z", "DateTime", "4294967295"}, {"1970-01-01T00:00:00.5Z", "DateTime64(3)", "0000000000.5"}, {"2299-12-31T23:59:59Z", "DateTime64(3)", "10413791999.0"},
+		{"1969-12-31T23:59:59.5Z", "DateTime64(3)", db.Expr("fromUnixTimestamp64Nano(toInt64(-500000000))")}, {"1899-12-31T23:59:59.5Z", "DateTime64(6)", "1899-12-31 23:59:59.5"},
+	} {
+		at, err := time.Parse(time.RFC3339, c.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := instant(at).forColumn(c.typ, "clickhouse"); got != c.want {
+			t.Errorf("%s in %s: %v, want %v", c.at, c.typ, got, c.want)
+		}
+	}
+	for _, c := range [][2]string{{"1969-12-31T23:59:59Z", "DateTime"}, {"2106-02-07T06:28:16Z", "DateTime"}, {"1899-12-31T23:59:59Z", "DateTime64(3)"}, {"2300-01-01T00:00:00Z", "DateTime64(3)"}, {"2262-04-11T23:47:17Z", "DateTime64(9)"}} {
+		at, _ := time.Parse(time.RFC3339, c[0])
+		zone := func() *time.Location { return time.FixedZone("west", -5*3600) } // where the clock of 1969 is one of 1970
+		if v := instant(at).forColumn(c[1], "clickhouse"); db.ClickHouseHolds(c[1], v, zone) == "" {
+			t.Errorf("%s in %s goes in as %v", c[0], c[1], v)
 		}
 	}
 }
