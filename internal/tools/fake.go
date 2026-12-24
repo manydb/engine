@@ -38,6 +38,18 @@ func pkBase(hi int64, n int, seed int64) int64 {
 	return 0
 }
 
+// FakeFor is FakeRows for the table ref. A collection without a field to make up is refused: it has no documents that show any.
+func FakeFor(ref db.ObjRef, dialect string, cols []db.Column, n int, seed int64) ([]db.Change, error) {
+	changes := FakeRows(dialect, cols, n, seed)
+	for i := range changes {
+		changes[i].ObjRef = ref
+		if db.DocumentJSON(dialect) && len(changes[i].Set) == 0 {
+			return nil, fmt.Errorf("%s has no documents that show which fields to fill: insert one first", ref.Name)
+		}
+	}
+	return changes, nil
+}
+
 // FakeRows returns n Insert changes (ObjRef left to the caller) with values that fit each column's type in the
 // given dialect. Columns the server fills itself are skipped: generated, identity / auto-increment / serial, and a
 // primary key with a default. The same seed gives the same values (timestamps are relative to now).
@@ -55,13 +67,19 @@ func FakeRows(dialect string, cols []db.Column, n int, seed int64) []db.Change {
 				continue
 			}
 			var v any
+			if dialect == "mongo" || dialect == "partiql" {
+				if v = fakeField(rng, now, col, pkBase(1<<31-1, n, seed)+int64(i)+1); v != nil {
+					c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: v})
+				}
+				continue
+			}
 			if col.PK && wholeNumber(x) {
 				// a seeded offset keeps clear of the 1..N ids a table usually already has; tiny types wrap and the insert fails loudly
 				hi := intMax(dialect, x)
 				v = (pkBase(hi, n, seed) + int64(i) + 1) % (hi + 1)
 			} else if v = fakeValue(rng, now, dialect, x, col.Type); v == nil {
 				switch {
-				case col.HasDef:
+				case col.HasDef, db.DocumentJSON(dialect): // a document does without the field
 					continue
 				case col.Nullable:
 					v = db.Null
@@ -74,6 +92,44 @@ func FakeRows(dialect string, cols []db.Column, n int, seed int64) []db.Change {
 		out = append(out, c)
 	}
 	return out
+}
+
+// fakeField is a value of the type that a field of a MongoDB document or a DynamoDB item has, key a number no other row has.
+// nil leaves the field out: a list, a nested document, or a MongoDB _id that the driver makes.
+func fakeField(rng *rand.Rand, now time.Time, col db.Column, key int64) any {
+	small := func() any { return int64(rng.IntN(1000)) }
+	if col.PK {
+		small = func() any { return key }
+	}
+	switch col.Type {
+	case "string", "S":
+		if col.PK {
+			return fmt.Sprintf("%s %d", words[rng.IntN(len(words))], key)
+		}
+		return fakeText(rng, 0)
+	case "int32", "int64", "N":
+		return small()
+	case "decimal":
+		return fmt.Sprintf("%d.%02d", small(), rng.IntN(100))
+	case "double":
+		if col.PK {
+			return float64(key)
+		}
+		return fakeValue(rng, now, "", "double", "")
+	case "uuid":
+		return fakeValue(rng, now, "", "uuid", "")
+	case "binData", "B":
+		return fakeValue(rng, now, "", "bytes", "")
+	case "bool", "BOOL", "date", "objectId":
+		switch {
+		case col.PK:
+			return nil
+		case col.Type == "objectId":
+			return fmt.Sprintf("%08x%016x", rng.Uint32(), rng.Uint64())
+		}
+		return fakeValue(rng, now, "", strings.ToLower(col.Type), "")
+	}
+	return nil
 }
 
 var (

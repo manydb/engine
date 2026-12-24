@@ -155,7 +155,7 @@ func (driver) Open(ctx context.Context, c config.Connection, dial db.DialFunc) (
 }
 
 func (s *session) Caps() db.Capabilities {
-	return db.Capabilities{Indexes: true, Views: true, Document: true, ProcessList: true, Editor: "mongo", Dialect: "mongo", DatabaseNoun: "database",
+	return db.Capabilities{Indexes: true, Views: true, Document: true, ProcessList: true, NoBulkUpdate: true, Editor: "mongo", Dialect: "mongo", DatabaseNoun: "database",
 		CloneNote: "The indexes and the options (validation, collation, capped, time series) are copied too. A shard key and Atlas Search indexes are not."}
 }
 
