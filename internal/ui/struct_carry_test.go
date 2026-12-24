@@ -196,6 +196,25 @@ func TestCarryOver(t *testing.T) {
 	}
 }
 
+// Where the server cannot place a column, a new one stands at the end, as it will in the table.
+func TestCarryOverNewColumnPlace(t *testing.T) {
+	_, tab := structureTab(t)
+	tab.ws.caps.ReorderColumns = false
+	tab.showStructure(carryTable())
+	tab.structInput(keyMsg("i"))
+	tab.structGrid.SetCell("n")
+	now := carryTable()
+	now.cols = append(now.cols, db.Column{Name: "zz", Type: "int"})
+	tab.carryOver(now)
+	d, err := tab.newDef()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := tab.structGrid; d.Columns[3].Name != "zz" || d.Columns[4].Name != "n" || g.row != 4 || cellStr(g.Rows[4].Cur[scNum]) != "5" {
+		t.Errorf("%s, cursor on %d", defText(d), g.row)
+	}
+}
+
 // The browser carries a draft over by the same rules, and says the same about what changed.
 func TestParityCarryOver(t *testing.T) {
 	node, err := exec.LookPath("node")
