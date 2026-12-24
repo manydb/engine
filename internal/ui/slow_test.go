@@ -483,3 +483,36 @@ func (u *slowUI) leave() {
 	u.loop("quit", u.h.a.quitNow)
 	u.answers(5 * time.Minute)
 }
+
+// TestNoClickWaitsForTheServer: a double click, a right click and the wheel all over the screens that take the mouse. What
+// they open is opened by a key too, so TestNoKeyWaitsForTheServer goes on from there.
+func TestNoClickWaitsForTheServer(t *testing.T) {
+	if raceDetector {
+		t.Skip("as TestNoKeyWaitsForTheServer")
+	}
+	t.Setenv("PATH", t.TempDir())
+	for _, name := range []string{"table", "structure", "filter bar", "results", "documents"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := newSlowUI(t)
+				u.doing = name
+				slowScreens[name](u)
+				for y := 1; y < u.h.a.h; y += 2 {
+					for x := 2 + y%9; x < u.h.a.w; x += 18 {
+						at := fmt.Sprintf(" at %d,%d", x, y)
+						u.update("click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.update("double click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.update("release"+at, tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+						u.home()
+						u.update("right click"+at, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseRight})
+						u.home()
+						u.update("wheel"+at, tea.MouseWheelMsg{X: x, Y: y, Button: tea.MouseWheelDown})
+						u.answers(10 * time.Second)
+						u.home()
+					}
+				}
+				u.leave()
+			})
+		})
+	}
+}

@@ -123,7 +123,7 @@ func (q *quickLookDlg) pickEncoding() tea.Cmd {
 		}
 		items = append(items, pickItem{Label: e, Detail: d, Value: e})
 	}
-	q.a.push(&pickerDlg{title: "View using encoding", items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	q.a.push(&pickerDlg{title: "View using encoding", items: items, sel: itemAt(items, q.enc), onPick: func(it pickItem, _ bool) tea.Cmd {
 		q.enc = it.Value.(string)
 		q.text = decodeAs(q.rawBytes, q.enc)
 		q.tree, q.raw, q.lines, q.top = nil, true, nil, 0

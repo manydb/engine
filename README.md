@@ -52,11 +52,15 @@ make web build      # fetches the web app pinned in web.lock, then go build -o m
 
 Plain `make build` works without Node, but then `--frontend` serves the API only.
 
-**Docker.** The image serves the web UI on port 7788. It listens on `0.0.0.0` over plain HTTP, so it refuses to start unless `MANYDB_PASSWORD` or `MANYDB_TOKEN` is set. Mount your config so it sees your connections, and put TLS in front of anything beyond your own machine.
+**Docker.** The image serves the web UI on port 7788. It listens on `0.0.0.0` over plain HTTP, so it refuses to start unless `MANYDB_PASSWORD` or `MANYDB_TOKEN` is set. Mount your two manydb folders so it sees your connections and settings and keeps your history, and put TLS in front of anything beyond your own machine.
 
 ```bash
-docker build -t manydb . && docker run -p 127.0.0.1:7788:7788 -e MANYDB_PASSWORD='choose-one' \
-  --user $(id -u) -v ~/.config/manydb:/home/nonroot/.config/manydb manydb
+docker build -t manydb .
+mkdir -p ~/.config/manydb ~/.local/share/manydb   # or Docker on Linux creates them, owned by root
+docker run --rm -p 127.0.0.1:7788:7788 -e MANYDB_PASSWORD='choose-one' --user "$(id -u):$(id -g)" \
+  -v ~/.config/manydb:/home/nonroot/.config/manydb \
+  -v ~/.local/share/manydb:/home/nonroot/.local/share/manydb \
+  manydb
 ```
 
 **Updates.** Each time manydb starts it checks for a newer release in the background, installs it, and uses it from the next start. Homebrew installs are left to `brew upgrade`. Turn it off with `[general] auto_update = false`.

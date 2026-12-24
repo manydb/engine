@@ -670,6 +670,20 @@ type pickerDlg struct {
 	note    func() string                                 // a line under the list, "" = none
 }
 
+// itemAt is where a list that changes a value opens (pickerDlg.sel): on the value that is set, so that Enter leaves it as
+// it is. The first item when none has it.
+func itemAt[T comparable](items []pickItem, cur T) int {
+	return max(0, slices.IndexFunc(items, func(it pickItem) bool { v, ok := it.Value.(T); return ok && v == cur }))
+}
+
+// withCurrent is itemAt for a list of suggestions: a value that is none of them goes on top.
+func withCurrent(items []pickItem, cur string) ([]pickItem, int) {
+	if cur != "" && !slices.ContainsFunc(items, func(it pickItem) bool { return it.Value == cur }) {
+		items = append([]pickItem{{Label: cur, Detail: "current", Value: cur}}, items...)
+	}
+	return items, itemAt(items, cur)
+}
+
 func (p *pickerDlg) shown() []pickItem {
 	if p.dynamic != nil {
 		return p.items
