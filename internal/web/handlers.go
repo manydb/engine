@@ -1071,7 +1071,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if req.whole, err = ss.wholeRows(r, c, req.Inserts); err != nil {
+	if err := ss.wholeRows(r, c, &req); err != nil {
 		return nil, err
 	}
 	changes, err := buildChanges(c, req)

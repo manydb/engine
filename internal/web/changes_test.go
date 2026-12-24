@@ -121,7 +121,7 @@ func TestACopiedRowHasItsHiddenValues(t *testing.T) {
 	if _, err := buildChanges(c, req); err == nil {
 		t.Error("a column that is not known was accepted")
 	}
-	req.whole = whole
+	req.whole, req.wholeAt = whole, []int{0, -1}
 	ch, err := buildChanges(c, req)
 	if err != nil {
 		t.Fatal(err)
