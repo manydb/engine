@@ -19,10 +19,7 @@ func TestKilledResultIsNotWhole(t *testing.T) {
 	ctx := context.Background()
 	n := parts(t, s, "MergeTree ORDER BY id")
 	caught, whole := 0, 0
-	tries := 60 // about one in twenty ends early without an error of the server's
-	if n, err := strconv.Atoi(os.Getenv("MANYDB_KILLS")); err == nil {
-		tries = n
-	}
+	tries := kills()
 	for i := range tries {
 		mark := fmt.Sprintf("killed_%s_%d", n, i)
 		res, cur, err := db.ExecCursor(ctx, s, "SELECT id, pad /* "+mark+" */ FROM "+n, 100)
@@ -54,6 +51,40 @@ func TestKilledResultIsNotWhole(t *testing.T) {
 		cur.Close()
 	}
 	t.Logf("%d of %d ended early without an error of the server's, %d were whole", caught, tries, whole)
+}
+
+// kills is how often to try: about one killed query in twenty ends early without an error of the server's.
+func kills() int {
+	if n, err := strconv.Atoi(os.Getenv("MANYDB_KILLS")); err == nil {
+		return n
+	}
+	return 60
+}
+
+// The same for an export, which reads the whole table in one go.
+func TestKilledExportIsNotWhole(t *testing.T) {
+	s := open(t).(*session)
+	ctx := context.Background()
+	n := parts(t, s, "MergeTree ORDER BY id")
+	caught, tries := 0, kills()
+	for i := range tries {
+		got := 0
+		err := s.StreamRows(ctx, db.RowQuery{ObjRef: db.ObjRef{Name: n, Kind: db.KindTable}}, func(res *db.Result) error {
+			if got == 0 {
+				s.rows(ctx, "KILL QUERY WHERE query LIKE 'SELECT * FROM `"+n+"`%' ASYNC")
+				time.Sleep(time.Duration(i%7) * time.Millisecond)
+			}
+			got += len(res.Rows)
+			return nil
+		})
+		if err == nil && got != 100000 {
+			t.Fatalf("a killed export ended like a whole one with %d rows", got)
+		}
+		if err != nil && strings.Contains(err.Error(), "not complete") {
+			caught++
+		}
+	}
+	t.Logf("%d of %d ended early without an error of the server's", caught, tries)
 }
 
 // The count of the server's that starts the look into its log can be too high: a whole result stays one.
