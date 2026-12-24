@@ -448,7 +448,12 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 		if err != nil {
 			return t.ws.a.fail(err)
 		}
-		return t.ws.previewGuarded("Bulk update "+t.ref.Name+": "+match, []db.Statement{st}, t.guard, func(err error) tea.Cmd {
+		return t.ws.previewGuarded("Bulk update "+t.ref.Name+": "+match, []db.Statement{st}, func(send func() tea.Cmd) tea.Cmd {
+			if t.ws.applying { // it is refused: no reason to ask about edits
+				return send()
+			}
+			return t.guard(send)
+		}, func(err error) tea.Cmd {
 			if err != nil || t.closed {
 				return nil
 			}

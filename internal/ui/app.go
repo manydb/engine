@@ -870,7 +870,7 @@ func (a *App) confirmQuit() tea.Cmd {
 	for _, w := range a.wss {
 		if w.applying {
 			title = "A commit is still running. Quit anyway?"
-			lines = append(lines, "Quitting now cuts the running statements off.")
+			lines = append(lines, "Quitting now cuts the running statements off: the change may be saved or not.")
 		}
 	}
 	for _, w := range a.wss { // a modified .sql file asks to be saved

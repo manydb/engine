@@ -291,7 +291,7 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 				tt, ok := t.(*tableTab)
 				switch {
 				case !ok || tt.ref != o.Table:
-				case tt.grid.Editing() || w.frozen(tt): // a load would close the cell editor, or mix up the edits that are being sent
+				case tt.grid.Editing() || w.sends(tt): // a load would close the cell editor, or mix up the edits that are being sent
 					later = "; reload " + o.Table.Name + " to see them"
 				default:
 					tt.carry = true // what was edited while the import ran
