@@ -461,6 +461,7 @@ func TestListDeleteByIndexWithDuplicates(t *testing.T) {
 	ctx := context.Background()
 	l := tmpKey(t, s, "dups")
 	run(t, s, "RPUSH "+l+" a b a")
+	rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
 	apply(t, s, db.Change{Kind: db.Delete, ObjRef: ref(l), Key: kv("index", int64(2))})
 	if got := s.c().LRange(ctx, l, 0, -1).Val(); !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Errorf("deleting index 2 must leave [a b], got %v", got)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +23,8 @@ import (
 type lookup struct {
 	typ func(key string) (string, error)
 	do  func(args ...string) (string, error)
-	// moved: the element at index is no longer the one the grid loaded
-	moved func(key, index string) (bool, error)
+	// loaded says whether v is what this session last read at index of a list; known: it read that element
+	loaded func(key, index, v string) (same, known bool)
 }
 
 func (s *session) lookup() lookup {
@@ -43,48 +44,24 @@ func (s *session) lookup() lookup {
 			})
 		},
 	}
-	lk.moved = func(key, index string) (bool, error) {
+	lk.loaded = func(key, index, v string) (same, known bool) {
 		i, err := strconv.Atoi(index)
-		if err != nil {
-			return false, nil
-		}
 		s.mu.RLock()
+		defer s.mu.RUnlock()
 		sum, ok := s.lists[key][i]
-		s.mu.RUnlock()
-		v, err := lk.do("LINDEX", key, index)
-		if errors.Is(err, goredis.Nil) {
-			return true, nil
-		}
-		return err == nil && ok && maphash.String(listSeed, v) != sum, err
+		return maphash.String(listSeed, v) == sum, ok && err == nil
 	}
 	return lk
 }
 
-// rowGone reports whether the element that an update or a delete is keyed on is there no more: another client removed it, or
-// the key's TTL ran out. Writing it anyway would bring it back, without the rest of its key and without the TTL. name is the
-// field, the member or the index, and is not used for a string.
-func (lk lookup) rowGone(typ, key, name string) (bool, error) {
-	if typ == "list" {
-		if lk.moved == nil {
-			return false, nil
-		}
-		return lk.moved(key, name)
-	}
-	v, err := lk.do(readOf(typ, key, name)...)
-	if errors.Is(err, goredis.Nil) {
-		return true, nil
-	}
-	return err == nil && v == "0" && typ != "zset", err
-}
-
-// check is what a change was planned on. It is read again before the commit is sent: a TTL can run out, and another client can
-// write, between the preview and the commit.
+// check is what a change was planned on: what it touches, and nothing else of the key. It is asked again when the commit is sent: a
+// TTL can run out, and another client can write, between the preview and the commit.
 type check struct {
 	typ, key, name string
 	row            bool    // the row name was there
+	was            *string // its value or score then (a set has none)
 	there          bool    // the key was there: a new element would bring it back without the rest and without its TTL
 	free           *string // nothing had this name, which the change writes
-	carried        *string // the row's value, which goes along under the new name
 }
 
 // readOf is the command that answers nil or 0 when key has no row of that name (not for a list).
@@ -100,78 +77,78 @@ func readOf(typ, key, name string) []string {
 	return []string{"EXISTS", key}
 }
 
-// valueOf is the command that reads what a renamed field or member takes along.
+// valueOf is the command that reads the row name itself, for a set whether it is there.
 func valueOf(typ, key, name string) []string {
-	if typ == "zset" {
-		return []string{"ZSCORE", key, name}
+	switch typ {
+	case "hash":
+		return []string{"HGET", key, name}
+	case "list":
+		return []string{"LINDEX", key, name}
+	case "string":
+		return []string{"GET", key}
 	}
-	return []string{"HGET", key, name}
+	return readOf(typ, key, name)
 }
 
-// broken finds the first of checks that no longer holds, and says why. All of them are asked in one trip.
-func (s *session) broken(ctx context.Context, checks []*check) (int, error) {
-	type question struct {
-		i    int
-		cmd  *goredis.Cmd
-		fail func(v string, no bool) error
+// guard is a question whose answer must be as it was when the commit was planned.
+type guard struct {
+	stmt int // the statement it is for
+	args []string
+	// what holds: "type" (a key of the type val, or none), "same" (the text val), "score" (the number val), "some" or "none"
+	op, val string
+	bad     func(reply string, none bool) error
+}
+
+func (g guard) holds(reply string, none bool) bool {
+	switch g.op {
+	case "type":
+		return reply == g.val || reply == "none"
+	case "same":
+		return !none && reply == g.val
+	case "score":
+		a, errA := strconv.ParseFloat(reply, 64)
+		b, errB := strconv.ParseFloat(g.val, 64)
+		return !none && errA == nil && errB == nil && a == b
+	case "some":
+		return !none
 	}
-	var qs []question
-	p := s.c().Pipeline()
-	for i, ck := range checks {
-		ask := func(args []string, fail func(v string, no bool) error) {
-			qs = append(qs, question{i, p.Do(ctx, toAny(args)...), fail})
+	return none
+}
+
+// guards are the questions of a check; at is the statement it belongs to.
+func (ck *check) guards(at int) (out []guard) {
+	gone := func(string, bool) error { return db.ErrRowGone }
+	switch {
+	case ck.row && ck.was != nil:
+		op := "same"
+		if ck.typ == "zset" {
+			op = "score"
 		}
-		gone := func(_ string, no bool) error {
-			if no {
+		what := fmt.Sprintf("%q", ck.name)
+		switch ck.typ {
+		case "list":
+			what = "element " + ck.name
+		case "string":
+			what = "the value"
+		}
+		out = append(out, guard{at, valueOf(ck.typ, ck.key, ck.name), op, *ck.was, func(_ string, none bool) error {
+			if none {
 				return db.ErrRowGone
 			}
-			return nil
-		}
-		switch {
-		case ck.row && ck.typ == "list":
-			if g, err := s.lookup().rowGone(ck.typ, ck.key, ck.name); err != nil {
-				return i, err
-			} else if g {
-				return i, db.ErrRowGone
-			}
-		case ck.row:
-			ask(readOf(ck.typ, ck.key, ck.name), gone)
-		case ck.there:
-			ask([]string{"EXISTS", ck.key}, gone)
-		}
-		if ck.free != nil {
-			ask(readOf(ck.typ, ck.key, *ck.free), func(_ string, no bool) error {
-				if no {
-					return nil
-				}
-				return fmt.Errorf("%q was added by someone else since the preview; reload the key", *ck.free)
-			})
-		}
-		if ck.carried != nil {
-			ask(valueOf(ck.typ, ck.key, ck.name), func(v string, _ bool) error {
-				if v == *ck.carried {
-					return nil
-				}
-				return fmt.Errorf("the value of %q was changed by someone else since the preview; reload the key", ck.name)
-			})
-		}
+			return fmt.Errorf("%s was changed by someone else since the preview; look at it and commit again", what)
+		}})
+	case ck.row:
+		out = append(out, guard{at, readOf(ck.typ, ck.key, ck.name), "some", "", gone})
+	case ck.there:
+		out = append(out, guard{at, []string{"EXISTS", ck.key}, "some", "", gone})
 	}
-	if len(qs) == 0 {
-		return 0, nil
+	if ck.free != nil {
+		name := *ck.free
+		out = append(out, guard{at, readOf(ck.typ, ck.key, name), "none", "", func(string, bool) error {
+			return fmt.Errorf("%q was added by someone else since the preview; reload the key", name)
+		}})
 	}
-	p.Exec(ctx) // every command keeps its own error
-	for _, q := range qs {
-		v, err := q.cmd.Result()
-		none := errors.Is(err, goredis.Nil)
-		if err != nil && !none {
-			return q.i, err
-		}
-		n, isCount := v.(int64)
-		if err := q.fail(str(v), none || isCount && n == 0); err != nil {
-			return q.i, err
-		}
-	}
-	return 0, nil
+	return out
 }
 
 // scoreText refuses a score that the server would refuse. It does that only when the command runs, and goes on with the next one,
@@ -247,23 +224,48 @@ func editedText(v any, old func() (string, error)) (string, error) {
 	return t, nil
 }
 
-func inferType(c db.Change) string {
+// madeFor is the type of key that a change was made for, by its columns. Without all columns of the key (a new row of an import) a
+// member can be one of a set or of a sorted set, and a new value a string or an element of a list: other is the second of them.
+func madeFor(c db.Change) (typ, other string) {
 	has := func(n string) bool {
-		_, a := find(c.Key, n)
-		_, b := find(c.Set, n)
-		return a || b
+		for _, kvs := range [][]db.KeyVal{c.Key, c.Set, c.Was} {
+			if _, ok := find(kvs, n); ok {
+				return true
+			}
+		}
+		return slices.Contains(c.Cols, n)
 	}
 	switch {
 	case has("field"):
-		return "hash"
+		return "hash", ""
 	case has("index"):
-		return "list"
+		return "list", ""
 	case has("score"):
-		return "zset"
+		return "zset", ""
+	case has("id"):
+		return "stream", ""
+	case has("member") && len(c.Cols) == 0:
+		return "set", "zset"
 	case has("member"):
-		return "set"
+		return "set", ""
+	case len(c.Cols) == 0 && c.Kind == db.Insert:
+		return "string", "list"
 	}
-	return "string"
+	return "string", ""
+}
+
+// asLoaded says whether v, which the list key holds at index, is the element that c was made on. An index is no identity: a push at the
+// head moves every element. The change brings the element itself; where a mask hides it, what the session read there has to do.
+func (lk lookup) asLoaded(c db.Change, key, index, v string) bool {
+	if w, ok := find(c.Was, "value"); ok && !db.HoldsMasked(w) {
+		t, err := cellText(w)
+		return err == nil && t == v
+	}
+	if lk.loaded == nil { // planning without a server (unit tests)
+		return true
+	}
+	same, known := lk.loaded(key, index, v)
+	return same && known
 }
 
 func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
@@ -283,9 +285,14 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 		if !exists && c.Kind != db.Insert {
 			return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
 		}
+		made, other := madeFor(c)
 		if !exists {
-			typ = inferType(c)
+			typ = made
+		} else if typ != made && typ != other { // planned for the new type, an edit of one field would be one of the whole key
+			return nil, fmt.Errorf("key %q is now a %s, not a %s: reload it; nothing was sent", key, typ, made)
 		}
+		ck := &check{typ: typ, key: key, row: c.Kind != db.Insert, there: exists}
+		row := &db.RowCheck{Ref: c.ObjRef, Args: []any{ck}, Delete: c.Kind == db.Delete}
 		// binary reads the value a cell replaces, see editedText. In an inserted row (often a duplicate) \x hex text stands
 		// for bytes when they are not valid UTF-8, which is the only time the grid shows a value that way.
 		binary := func(col string) (string, error) {
@@ -301,15 +308,8 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			if len(c.Key) == 0 {
 				return "", nil
 			}
-			row, err := cellText(c.Key[0].Val)
-			if err != nil {
-				return "", err
-			}
-			switch typ {
-			case "hash":
-				return lk.do("HGET", key, row)
-			case "list":
-				return lk.do("LINDEX", key, row)
+			if ck.was != nil {
+				return *ck.was, nil
 			}
 			return "", nil
 		}
@@ -335,8 +335,6 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 		}
 		var cmds [][]string
 		add := func(args ...string) { cmds = append(cmds, args) }
-		ck := &check{typ: typ, key: key, row: c.Kind != db.Insert, there: exists}
-		row := &db.RowCheck{Ref: c.ObjRef, Args: []any{ck}, Delete: c.Kind == db.Delete}
 		// taken: writing name would overwrite another field or member (cmd answers nil when there is none)
 		taken := func(cmd, name string) (bool, error) {
 			if added[[2]string{key, name}] {
@@ -363,28 +361,12 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 			i, ok := gone[[2]string{key, name}]
 			if ok {
 				if c.Kind == db.Insert {
-					ck.row, ck.name = true, name
+					ck.row, ck.name, ck.was = true, name, removals[i].Check.Args[0].(*check).was
 				}
 				removals[i].Text = ""
 				delete(gone, [2]string{key, name})
 			}
 			return ok
-		}
-		atIndex := func() (string, error) {
-			idx, ok := find(c.Key, "index")
-			if !ok {
-				return "", errors.New(`missing column "index"`)
-			}
-			i, err := cellText(idx)
-			if err != nil || lk.moved == nil {
-				return i, err
-			}
-			if m, err := lk.moved(key, i); err != nil {
-				return "", fmt.Errorf("check element %s: %w", i, err)
-			} else if m {
-				return "", fmt.Errorf("the list changed since it was loaded: element %s is not the one shown; reload it", i)
-			}
-			return i, nil
 		}
 		if col, ok := map[string]string{"string": "", "hash": "field", "list": "index", "set": "member", "zset": "member"}[typ]; ok && c.Kind != db.Insert {
 			name := ""
@@ -393,12 +375,16 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					return nil, fmt.Errorf("%s: %w", key, err)
 				}
 			}
-			if typ != "list" && typ != "string" { // atIndex looks at a list, and a string has nothing but its key
-				if g, err := lk.rowGone(typ, key, name); err != nil {
-					return nil, fmt.Errorf("%s: check %q: %w", key, name, err)
-				} else if g {
-					return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
-				}
+			v, err := lk.do(valueOf(typ, key, name)...)
+			switch none := errors.Is(err, goredis.Nil) || typ == "set" && v == "0"; {
+			case err != nil && !none:
+				return nil, fmt.Errorf("%s: read %q: %w", key, name, err)
+			case none && typ == "list" || typ == "list" && !lk.asLoaded(c, key, name, v):
+				return nil, fmt.Errorf("%s: the list changed since it was loaded: element %s is not the one shown; reload it", key, name)
+			case none:
+				return nil, fmt.Errorf("%s: %w", key, db.ErrRowGone)
+			case typ != "set":
+				ck.was = &v
 			}
 			ck.name = name
 		}
@@ -482,10 +468,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						return fmt.Errorf("field %q already exists", nf)
 					}
 					if !hasV { // renaming a field keeps its value
-						if v, err = lk.do("HGET", key, old); err != nil {
-							return fmt.Errorf("read value of field %q: %w", old, err)
-						}
-						ck.carried = &v
+						v = *ck.was
 					}
 					// the new one first: a key that loses its last element is deleted, and its TTL with it
 					replaces(nf)
@@ -503,7 +486,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 				case db.Delete:
 					// LREM removes by value, which hits the first duplicate, not the row the user chose.
 					// Overwrite that index with a unique marker and remove the marker instead.
-					idx, err := atIndex()
+					idx, err := need(c.Key, "index")
 					if err != nil {
 						return err
 					}
@@ -515,7 +498,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 					add("LSET", key, idx, marker)
 					removals = append(removals, db.Statement{Text: formatCommand("LREM", key, "1", marker), Change: n + 1})
 				default:
-					idx, err := atIndex()
+					idx, err := need(c.Key, "index")
 					if err != nil {
 						return err
 					}
@@ -627,10 +610,7 @@ func planChanges(lk lookup, changes []db.Change) ([]db.Statement, error) {
 						return fmt.Errorf("member %q already exists", m)
 					}
 					if !hasS {
-						if score, err = lk.do("ZSCORE", key, old); err != nil {
-							return fmt.Errorf("read score of %q: %w", old, err)
-						}
-						ck.carried = &score
+						score = *ck.was
 					}
 					replaces(m)
 					add("ZADD", key, score, m)
@@ -735,17 +715,18 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			keys = append(keys, a[1])
 		}
 	}
-	var checks []*check
-	var checked []int // the statement of each
+	var asked []guard
+	var last *check
 	for i, st := range stmts {
 		if st.Check == nil {
 			continue
 		}
 		ck := st.Check.Args[0].(*check)
-		if len(checks) > 0 && checks[len(checks)-1] == ck {
+		if ck == last { // the second statement of the same change
 			continue
 		}
-		checks, checked = append(checks, ck), append(checked, i)
+		last = ck
+		asked = append(asked, ck.guards(i)...)
 		if _, ok := want[ck.key]; !ok { // the new name of a key
 			want[ck.key], keys = "", append(keys, ck.key)
 		}
@@ -753,70 +734,219 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			want[ck.key] = ck.typ
 		}
 	}
-	err := s.c().Watch(ctx, func(tx *goredis.Tx) error {
-		for _, k := range keys {
-			if want[k] == "" {
-				continue
-			}
-			typ, err := tx.Type(ctx, k).Result()
-			if err != nil {
-				return fmt.Errorf("type of %q: %w", k, err)
-			}
-			if typ != "none" && typ != want[k] {
+	var guards []guard
+	for _, k := range keys {
+		if want[k] != "" {
+			guards = append(guards, guard{-1, []string{"TYPE", k}, "type", want[k], func(typ string, _ bool) error {
 				return fmt.Errorf("key %q is now a %s, not a %s; nothing was applied", k, typ, want[k])
-			}
+			}})
 		}
-		if i, err := s.broken(ctx, checks); err != nil {
-			i = checked[i]
-			return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, stmts[i].Shown(), err)
-		}
-		cmds, err := tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
-			for _, a := range all {
-				p.Do(ctx, toAny(a)...)
-			}
-			return nil
-		})
-		for i, c := range cmds { // COPY has no error for a key that is gone or a name that is taken: it answers 0
-			if n, ok := c.(*goredis.Cmd); ok && strings.EqualFold(all[i][0], "COPY") && err == nil && n.Val() == int64(0) {
-				err = nothingCopied
-				c.SetErr(err)
-			}
-		}
-		if errors.Is(err, goredis.TxFailedErr) {
-			return errors.New("a key changed while applying; nothing was applied")
-		}
-		if err == nil || errors.Is(err, goredis.Nil) {
-			return nil
-		}
-		if re := goredis.Error(nil); !errors.As(err, &re) && err != nothingCopied { // no answer to EXEC
-			return db.Unconfirmed(err)
-		}
-		var done, failed []string
-		var applied []int
-		for i, c := range cmds {
-			if e := c.Err(); e != nil && !errors.Is(e, goredis.Nil) {
-				failed = append(failed, fmt.Sprintf("statement %d (%s): %v", i+1, stmts[i].Text, e))
-			} else {
-				done, applied = append(done, strconv.Itoa(i+1)), append(applied, i)
-			}
-		}
-		if len(done) == 0 {
-			for i, c := range cmds { // one that is refused when it is queued (no memory, a replica, a missing right) discards all of them
-				if e := c.Err(); !strings.HasPrefix(e.Error(), "EXECABORT") {
-					return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, stmts[i].Shown(), e)
-				}
-			}
-			return fmt.Errorf("%w; nothing was applied", err)
-		}
-		return db.PartlyApplied(fmt.Errorf("%s; statements %s were applied and cannot be rolled back", strings.Join(failed, "; "), strings.Join(done, ", ")), applied)
-	}, keys...)
-	if err != nil {
+	}
+	guards = append(guards, asked...)
+	if err := s.commit(ctx, keys, guards, all, stmts); err != nil {
 		if err = fmt.Errorf("apply: %w", err); !db.OutcomeUnknown(err) {
 			err = db.NothingSaved(err) // as long as it is not marked as partly applied
 		}
 		return err
 	}
 	return nil
+}
+
+// answered says why the commit must not be sent, by the answer to a guard; nil when it holds.
+func (g guard) answered(stmts []db.Statement, reply string, none bool, err error) error {
+	switch {
+	case err != nil:
+	case g.holds(reply, none):
+		return nil
+	default:
+		err = g.bad(reply, none)
+	}
+	if g.stmt < 0 {
+		return err
+	}
+	return fmt.Errorf("statement %d (%s): %w; nothing was applied", g.stmt+1, stmts[g.stmt].Shown(), err)
+}
+
+// retryFor is how long a commit is tried again because the keys were written to between its questions and its EXEC.
+var retryFor = 2 * time.Second
+
+// commit sends the commands when all guards hold. WATCH aborts on any write to a key, also to a field that the commit does not touch,
+// so it is tried again as long as the guards hold. On a key that is written to all the time that may never succeed, least of all over
+// a slow connection: a script then asks and writes in one go. It comes second because not every user may run one.
+func (s *session) commit(ctx context.Context, keys []string, guards []guard, all [][]string, stmts []db.Statement) error {
+	busy := false
+	err := s.c().Watch(ctx, func(tx *goredis.Tx) error {
+		for start := time.Now(); ; {
+			if err := ask(ctx, tx, keys, guards, stmts); err != nil {
+				return err
+			}
+			cmds, err := tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+				for _, a := range all {
+					p.Do(ctx, toAny(a)...)
+				}
+				return nil
+			})
+			if !errors.Is(err, goredis.TxFailedErr) {
+				return outcome(cmds, all, stmts, err)
+			}
+			if busy = time.Since(start) >= retryFor; busy {
+				return nil
+			}
+		}
+	})
+	if err != nil || !busy {
+		return err
+	}
+	return s.commitScript(ctx, keys, guards, all, stmts)
+}
+
+// ask watches the keys and asks the guards in one trip.
+func ask(ctx context.Context, tx *goredis.Tx, keys []string, guards []guard, stmts []db.Statement) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	p := tx.Pipeline()
+	watch := p.Do(ctx, toAny(append([]string{"WATCH"}, keys...))...)
+	cmds := make([]*goredis.Cmd, len(guards))
+	for i, g := range guards {
+		cmds[i] = p.Do(ctx, toAny(g.args)...)
+	}
+	p.Exec(ctx) // every command keeps its own error
+	if err := watch.Err(); err != nil {
+		return fmt.Errorf("%w; nothing was applied", err)
+	}
+	for i, g := range guards {
+		v, err := cmds[i].Result()
+		none := errors.Is(err, goredis.Nil)
+		if none {
+			err = nil
+		}
+		if n, ok := v.(int64); ok && n == 0 {
+			none = true
+		}
+		if err := g.answered(stmts, str(v), none, err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// outcome is what became of the commands of an EXEC that ended with err.
+func outcome(cmds []goredis.Cmder, all [][]string, stmts []db.Statement, err error) error {
+	for i, c := range cmds { // COPY has no error for a key that is gone or a name that is taken: it answers 0
+		if n, ok := c.(*goredis.Cmd); ok && strings.EqualFold(all[i][0], "COPY") && err == nil && n.Val() == int64(0) {
+			err = nothingCopied
+			c.SetErr(err)
+		}
+	}
+	if err == nil || errors.Is(err, goredis.Nil) {
+		return nil
+	}
+	if re := goredis.Error(nil); !errors.As(err, &re) && err != nothingCopied { // no answer to EXEC
+		return db.Unconfirmed(err)
+	}
+	var done, failed []string
+	var applied []int
+	for i, c := range cmds {
+		if e := c.Err(); e != nil && !errors.Is(e, goredis.Nil) {
+			failed = append(failed, fmt.Sprintf("statement %d (%s): %v", i+1, stmts[i].Text, e))
+		} else {
+			done, applied = append(done, strconv.Itoa(i+1)), append(applied, i)
+		}
+	}
+	if len(done) == 0 {
+		for i, c := range cmds { // one that is refused when it is queued (no memory, a replica, a missing right) discards all of them
+			if e := c.Err(); !strings.HasPrefix(e.Error(), "EXECABORT") {
+				return fmt.Errorf("statement %d (%s): %w; nothing was applied", i+1, stmts[i].Shown(), e)
+			}
+		}
+		return fmt.Errorf("%w; nothing was applied", err)
+	}
+	return db.PartlyApplied(fmt.Errorf("%s; statements %s were applied and cannot be rolled back", strings.Join(failed, "; "), strings.Join(done, ", ")), applied)
+}
+
+// guardedWrite asks the guards and runs the commands with nothing in between. ARGV: the number of guards, for each its op, its val
+// and its command, then the commands; a command is the number of its words and the words. It answers {"done"}, {"guard", which, reply,
+// none} with nothing written, or {"stopped", which, error}: the commands before that one are done.
+const guardedWrite = `
+local p = 2
+local function cmd()
+  local n, c = tonumber(ARGV[p]), {}
+  for i = 1, n do c[i] = ARGV[p + i] end
+  p = p + n + 1
+  return c
+end
+for i = 1, tonumber(ARGV[1]) do
+  local op, val = ARGV[p], ARGV[p + 1]
+  p = p + 2
+  local r = redis.pcall(unpack(cmd()))
+  if type(r) == 'table' and r.err then return {'stopped', 0, r.err} end
+  if type(r) == 'table' then r = r.ok end
+  local none = not r or r == 0
+  local holds
+  if op == 'type' then holds = r == val or r == 'none'
+  elseif op == 'same' then holds = r == val
+  elseif op == 'score' then holds = not none and tonumber(r) == tonumber(val)
+  elseif op == 'some' then holds = not none
+  else holds = none end
+  if not holds then return {'guard', i, none and '' or tostring(r), none and 1 or 0} end
+end
+local n = 0
+while p <= #ARGV do
+  n = n + 1
+  local c = cmd()
+  local r = redis.pcall(unpack(c))
+  if type(r) == 'table' and r.err then return {'stopped', n, r.err} end
+  if string.upper(c[1]) == 'COPY' and r == 0 then return {'stopped', n, 'the server copied nothing'} end
+end
+return {'done'}`
+
+func (s *session) commitScript(ctx context.Context, keys []string, guards []guard, all [][]string, stmts []db.Statement) error {
+	args := []any{len(guards)}
+	put := func(cmd []string) { args = append(append(args, len(cmd)), toAny(cmd)...) }
+	for _, g := range guards {
+		args = append(args, g.op, g.val)
+		put(g.args)
+	}
+	for _, a := range all {
+		put(a)
+	}
+	var eval *goredis.Cmd // in a MULTI of its own: that is what the client never sends again when the connection breaks
+	_, err := s.c().TxPipelined(ctx, func(p goredis.Pipeliner) error {
+		eval = p.Eval(ctx, guardedWrite, keys, args...)
+		return nil
+	})
+	if eval.Err() != nil { // the reason, and not only EXECABORT
+		err = eval.Err()
+	}
+	v := eval.Val()
+	if re := goredis.Error(nil); errors.As(err, &re) {
+		return fmt.Errorf("other clients write to the key all the time, and a script, which could write in between, is refused (%w); nothing was applied: commit again", err)
+	} else if err != nil {
+		return db.Unconfirmed(err)
+	}
+	r, _ := v.([]any)
+	at := func(i int) string {
+		if i < len(r) {
+			return str(r[i])
+		}
+		return ""
+	}
+	n, _ := strconv.Atoi(at(1))
+	switch {
+	case at(0) == "done":
+		return nil
+	case at(0) == "guard" && n >= 1 && n <= len(guards):
+		if err := guards[n-1].answered(stmts, at(2), at(3) == "1", nil); err != nil {
+			return err
+		}
+		return errors.New("a key changed while applying; nothing was applied: commit again")
+	case at(0) == "stopped" && n <= 1:
+		return fmt.Errorf("%s; nothing was applied", at(2))
+	case at(0) == "stopped" && n <= len(stmts):
+		return db.StoppedAt(n-1, fmt.Errorf("statement %d (%s): %s; the %d before it were applied and cannot be rolled back", n, stmts[n-1].Text, at(2), n-1))
+	}
+	return db.Unconfirmed(fmt.Errorf("unexpected answer %v", v))
 }
 
 var nothingCopied = errors.New("the server copied nothing: the key is gone, or the new name is taken")

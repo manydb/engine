@@ -346,6 +346,7 @@ func TestReplacingEveryElementKeepsTheTTL(t *testing.T) {
 		k := tmpKey(t, s, "ttl")
 		run(t, s, fmt.Sprintf(c.fill, k))
 		run(t, s, "EXPIRE "+k+" 5000")
+		rowsOf(t, s, db.RowQuery{ObjRef: ref(k)})
 		plan := []db.Change{{Kind: db.Delete, ObjRef: ref(k), Key: c.key}, {Kind: db.Insert, ObjRef: ref(k), Set: c.set}}
 		sent := apply(t, s, plan...)
 		if ttl := s.c().TTL(context.Background(), k).Val(); ttl <= 0 {
@@ -394,5 +395,134 @@ func TestCloneThatCopiesNothing(t *testing.T) {
 	run(t, s, "SET "+a+" one")
 	if err := s.Apply(ctx, st); err != nil || s.c().Get(ctx, b).Val() != "one" {
 		t.Errorf("a clone: %v", err)
+	}
+}
+
+// Another client writes to other fields all the time: every commit was refused, because WATCH aborts on any change of the key.
+func TestCommitBesideOtherWrites(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	h, l, st, z := tmpKey(t, s, "hash"), tmpKey(t, s, "list"), tmpKey(t, s, "set"), tmpKey(t, s, "zset")
+	old := retryFor
+	t.Cleanup(func() { retryFor = old })
+	for name, limit := range map[string]time.Duration{"tried again": 20 * time.Second, "script": 0} {
+		retryFor = limit
+		s.c().Del(ctx, h, l, st, z)
+		run(t, s, "HSET "+h+" a 1 b 2")
+		run(t, s, "RPUSH "+l+" a b c")
+		run(t, s, "SADD "+st+" a b")
+		run(t, s, "ZADD "+z+" 1.5 a inf b")
+		run(t, s, "EXPIRE "+h+" 5000")
+		stop, ended := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(ended)
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				p := s.c().Pipeline()
+				p.HSet(ctx, h, "counter", i)
+				p.RPush(ctx, l, i)
+				p.SAdd(ctx, st, i)
+				p.ZAdd(ctx, z, goredis.Z{Score: float64(i), Member: "counter"})
+				p.Exec(ctx)
+				if limit > 0 {
+					time.Sleep(3 * time.Millisecond)
+				}
+			}
+		}()
+		time.Sleep(20 * time.Millisecond)
+		rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
+		for range 5 {
+			apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "a"), Set: kv("field", "n")}, db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "b"), Set: kv("value", "\xff x\n")},
+				db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(1)), Set: kv("value", "B"), Was: set("index", int64(1), "value", "b")},
+				db.Change{Kind: db.Update, ObjRef: ref(st), Key: kv("member", "a"), Set: kv("member", "n")},
+				db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "a"), Set: kv("member", "n")}, db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "b"), Set: kv("score", "7")})
+			apply(t, s, db.Change{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "n"), Set: kv("field", "a")}, db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(1)), Set: kv("value", "b"), Was: set("index", int64(1), "value", "B")},
+				db.Change{Kind: db.Update, ObjRef: ref(st), Key: kv("member", "n"), Set: kv("member", "a")}, db.Change{Kind: db.Update, ObjRef: ref(z), Key: kv("member", "n"), Set: kv("member", "a")})
+		}
+		// what the commit touches is another matter, also with the other writes beside it
+		plan, err := s.Plan([]db.Change{{Kind: db.Update, ObjRef: ref(h), Key: kv("field", "a"), Set: kv("value", "mine")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.c().HSet(ctx, h, "a", "theirs")
+		if err := s.Apply(ctx, plan); err == nil || !strings.Contains(err.Error(), "changed by someone else") || db.MayBePartial(s, plan, err) || db.OutcomeUnknown(err) {
+			t.Errorf("%s: a field that was changed: %v", name, err)
+		}
+		close(stop)
+		<-ended
+		if got := s.c().HMGet(ctx, h, "a", "b", "n").Val(); got[0] != "theirs" || got[1] != "\xff x\n" || got[2] != nil || s.c().TTL(ctx, h).Val() <= 0 {
+			t.Errorf("%s: hash %q", name, got)
+		}
+		if got := s.c().LRange(ctx, l, 0, 2).Val(); !slices.Equal(got, []string{"a", "b", "c"}) {
+			t.Errorf("%s: list %q", name, got)
+		}
+		if s.c().ZScore(ctx, z, "a").Val() != 1.5 || s.c().ZScore(ctx, z, "b").Val() != 7 || !s.c().SIsMember(ctx, st, "a").Val() || s.c().SIsMember(ctx, st, "n").Val() {
+			t.Errorf("%s: set or sorted set", name)
+		}
+	}
+}
+
+// The script answers as EXEC does.
+func TestCommitScript(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	z := tmpKey(t, s, "zset")
+	run(t, s, "ZADD "+z+" 0.1 a")
+	send := func(guards []guard, cmds ...string) ([]db.Statement, error) {
+		var st []db.Statement
+		var all [][]string
+		for i, c := range cmds {
+			a, _ := parseCommand(c)
+			all, st = append(all, a), append(st, db.Statement{Text: c, Change: i + 1})
+		}
+		return st, s.commitScript(ctx, []string{z}, guards, all, st)
+	}
+	bad := func(reply string, none bool) error { return fmt.Errorf("now %q %v", reply, none) }
+	for _, g := range []struct {
+		g  guard
+		ok bool
+	}{
+		{guard{0, []string{"TYPE", z}, "type", "zset", bad}, true}, {guard{0, []string{"TYPE", z}, "type", "hash", bad}, false}, {guard{0, []string{"TYPE", z + "none"}, "type", "hash", bad}, true},
+		{guard{0, []string{"ZSCORE", z, "a"}, "score", "0.1", bad}, true}, {guard{0, []string{"ZSCORE", z, "a"}, "score", "0.10000000000000002", bad}, false}, {guard{0, []string{"ZSCORE", z, "x"}, "score", "0", bad}, false},
+		{guard{0, []string{"ZSCORE", z, "a"}, "some", "", bad}, true}, {guard{0, []string{"ZSCORE", z, "a"}, "none", "", bad}, false}, {guard{0, []string{"EXISTS", z + "none"}, "none", "", bad}, true}, {guard{0, []string{"EXISTS", z + "none"}, "some", "", bad}, false},
+	} {
+		_, err := send([]guard{g.g}, "ZADD "+z+" 0.1 a")
+		if (err == nil) != g.ok || err != nil && !strings.Contains(err.Error(), "now ") {
+			t.Errorf("%v %s %s: %v", g.g.args, g.g.op, g.g.val, err)
+		}
+	}
+	st, err := send(nil, "ZADD "+z+" 2 b", "ZADD "+z+" oops c", "ZADD "+z+" 4 d")
+	if saved := db.SavedChanges(st, err); !slices.Equal(saved, []bool{true, false, false}) || s.c().ZCard(ctx, z).Val() != 2 {
+		t.Errorf("saved %v: %v", saved, err)
+	}
+	if st, err = send(nil, "ZADD "+z+" oops c", "ZREM "+z+" a"); err == nil || db.SavedChanges(st, err) != nil || db.OutcomeUnknown(err) || s.c().ZCard(ctx, z).Val() != 2 {
+		t.Errorf("the first one is refused: %v", err)
+	}
+}
+
+// After a reconnect the session has read nothing of the list: the edit was written over the element that has the place now.
+func TestListEditOnAnotherSession(t *testing.T) {
+	s, next := open(t), open(t)
+	ctx := context.Background()
+	l := tmpKey(t, s, "list")
+	run(t, s, "RPUSH "+l+" l0 l1 l2 l3")
+	rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
+	was := set("index", int64(2), "value", "l2")
+	s.c().LPush(ctx, l, "NEW")
+	rowsOf(t, next, db.RowQuery{ObjRef: ref(l)}) // another tab of the new session has read the list as it is now
+	for _, c := range []db.Change{{Kind: db.Update, Set: kv("value", "MINE")}, {Kind: db.Delete}} {
+		c.ObjRef, c.Key, c.Was = ref(l), kv("index", int64(2)), was
+		if st, err := next.Plan([]db.Change{c}); err == nil || !strings.Contains(err.Error(), "reload it") {
+			t.Errorf("planned: %v %v", st, err)
+		}
+	}
+	s.c().LPop(ctx, l)
+	apply(t, next, db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(2)), Was: was, Set: kv("value", "MINE")})
+	if got := s.c().LRange(ctx, l, 0, -1).Val(); !slices.Equal(got, []string{"l0", "l1", "MINE", "l3"}) {
+		t.Errorf("%q", got)
 	}
 }
