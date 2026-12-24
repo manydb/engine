@@ -25,7 +25,9 @@ func alignSettings(o, t *db.TableSettings) *db.TableSettings {
 	if o.Engine == t.Engine {
 		return t
 	}
-	both := func(key string) bool { return key == "COMMENT" || strings.HasPrefix(key, "SEQUENCE ") }
+	both := func(key string) bool {
+		return key == "COMMENT" || key == "ENGINE" || key == "ROW_FORMAT" || strings.HasPrefix(key, "SEQUENCE ")
+	}
 	out := &db.TableSettings{Engine: o.Engine, Is: map[string]string{}}
 	for k, v := range o.Is {
 		if !both(k) {
@@ -38,6 +40,81 @@ func alignSettings(o, t *db.TableSettings) *db.TableSettings {
 		}
 	}
 	return out
+}
+
+const collateKey = "COLLATE"
+
+var charType = regexp.MustCompile(`(?i)^(?:var)?char\b|^(?:tiny|medium|long)?text\b|^(?:enum|set)\s*\(`)
+
+// collations settles the default collations of the tables of a MySQL diff. One that is its database's is the changed database's in
+// the plan. A column of the same collation as its table does not say it, so where the tables differ in it both say it for every
+// column: a new default alone changes none of them.
+func collations(from, to Schema, tables []db.TableDef, dialect string) (f, t []db.TableDef, left NotPlanned) {
+	if dialect != "mysql" {
+		return from.Tables, tables, nil
+	}
+	base := func(s Schema) string {
+		for _, o := range s.Objects {
+			if o.Kind == "database settings" {
+				return o.Def
+			}
+		}
+		return ""
+	}
+	is := func(t db.TableDef) string {
+		if t.Settings == nil {
+			return ""
+		}
+		return t.Settings.Is[collateKey]
+	}
+	with := func(t db.TableDef, coll string) *db.TableSettings {
+		m := maps.Clone(t.Settings.Is)
+		if m[collateKey] = coll; coll == "" {
+			delete(m, collateKey)
+		}
+		return &db.TableSettings{Engine: t.Settings.Engine, Is: m}
+	}
+	explicit := func(cols []db.Column, coll string) []db.Column {
+		cols = slices.Clone(cols)
+		for i, c := range cols {
+			if charType.MatchString(c.Type) && !collateRe.MatchString(c.Type) {
+				cols[i].Type += " COLLATE " + coll
+			}
+		}
+		return cols
+	}
+	f, t = slices.Clone(from.Tables), slices.Clone(tables)
+	mine, other := base(from), base(to)
+	for i := range t {
+		if is(t[i]) == "" || mine == "" || other == "" {
+			continue
+		}
+		coll := is(t[i])
+		if coll == other && coll != mine {
+			coll = mine
+			t[i].Columns = slices.Clone(t[i].Columns)
+			for k, c := range t[i].Columns { // the table's own now, and so not said
+				t[i].Columns[k].Type = strings.TrimSuffix(c.Type, " COLLATE "+mine)
+			}
+		}
+		abroad := len(f) > 0 && f[0].Settings != nil && f[0].Settings.Engine != t[i].Settings.Engine // each has collations that the other does not know
+		k := slices.IndexFunc(f, func(o db.TableDef) bool { return tableKey(o) == tableKey(t[i]) })
+		switch {
+		case k < 0 && (coll == mine || abroad):
+			if t[i].Settings = with(t[i], ""); coll != mine {
+				left = append(left, fmt.Sprintf("%s: its default collation is %s in the other schema, which is on another kind of server; the new table gets that of its database", t[i].Name, coll))
+			}
+		case k < 0 || is(f[k]) == "":
+		case is(f[k]) == coll:
+			t[i].Settings = with(t[i], coll)
+		case abroad:
+			left = append(left, fmt.Sprintf("%s: its default collation is %s here and %s in the other schema, which is on another kind of server: do it by hand", t[i].Name, is(f[k]), coll))
+		default:
+			f[k].Columns, t[i].Columns = explicit(f[k].Columns, is(f[k])), explicit(t[i].Columns, coll)
+			t[i].Settings = with(t[i], coll)
+		}
+	}
+	return f, t, left
 }
 
 // without is s without the extended statistics whose names are wanted elsewhere, s itself when there are none.
@@ -59,8 +136,12 @@ func (d *differ) unlogged(key string) bool {
 	return t != nil && t.Settings != nil && t.Settings.Is[unloggedKey] != ""
 }
 
+// logChanges: the table gets another way of keeping its rows, which foreign keys can stand in the way of.
 func (d *differ) logChanges(key string) bool {
 	o := d.old[key]
+	if t := d.new[key]; d.dialect == "mysql" { // a table that is referenced does not take another engine
+		return o != nil && t != nil && o.Settings != nil && t.Settings != nil && !o.Keep["ENGINE"] && o.Settings.Is["ENGINE"] != t.Settings.Is["ENGINE"]
+	}
 	return o != nil && d.new[key] != nil && o.Settings != nil && !o.Keep[unloggedKey] && (o.Settings.Is[unloggedKey] != "") != d.unlogged(key)
 }
 
@@ -91,6 +172,9 @@ func (d *differ) logOrder() []db.TableDef {
 // logRefusals finds the tables that cannot become logged or unlogged because of a foreign key: the other table does not, or two
 // tables reference each other.
 func (d *differ) logRefusals(no refusals) {
+	if d.dialect != "postgres" {
+		return
+	}
 	at := map[string]int{}
 	for i, t := range d.logOrder() {
 		at[tableKey(t)] = i + 1
