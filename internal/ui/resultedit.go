@@ -301,7 +301,7 @@ func (t *queryTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			return others
 		}
 		// refresh only this result in place so other results (and their edits) stay
-		rv.grid.DiscardPending()
+		rv.grid.AllSaved()
 		stmt, err := t.again(rv)
 		if err != nil {
 			return tea.Batch(others, t.ws.a.fail(fmt.Errorf("committed; %w", err)))
