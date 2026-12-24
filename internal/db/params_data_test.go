@@ -55,7 +55,7 @@ func TestMongoParametersAreData(t *testing.T) {
 			}
 		}
 	}
-	for v, want := range map[string]string{"5": "5", "-5": "(-5)", "-12.5": "(-12.5)", "+5": "(+5)", "NULL": "null", "null": "null", "007": `"007"`, "true": `"true"`,
+	for v, want := range map[string]string{"5": "5", "-5": "(-5)", "-12.5": "(-12.5)", "+5": `"+5"`, "1.10": `"1.10"`, "NULL": "null", "null": "null", "007": `"007"`, "true": `"true"`,
 		`ObjectId("0123456789abcdef01234567")`: `ObjectId("0123456789abcdef01234567")`, `ObjectId('0123456789abcdef01234567')`: `ObjectId("0123456789abcdef01234567")`,
 		`ISODate("2024-01-02T03:04:05.678Z")`: `ISODate("2024-01-02T03:04:05.678Z")`, `ISODate("x")`: `"ISODate(\"x\")"`} {
 		if got := mustBind("db.c.find({a: :v})", "colon", map[string]string{"v": v}, "mongo"); got != "db.c.find({a: "+want+"})" {

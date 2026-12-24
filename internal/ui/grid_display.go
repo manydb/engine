@@ -133,7 +133,7 @@ func (g *Grid) HeaderAt(x int) (col int, edge bool) {
 		if x == pos && i > g.left {
 			return i - 1, true
 		}
-		end := pos + g.Cols[i].Width
+		end := pos + g.colW(i)
 		if x > pos && x <= end {
 			return i, false
 		}
@@ -149,7 +149,7 @@ func (g *Grid) lastVisible() int {
 	pos, last := g.gutterW(), g.left
 	for i := g.left; i < len(g.Cols) && pos < g.W; i++ {
 		last = i
-		pos += g.Cols[i].Width + 1
+		pos += g.colW(i) + 1
 	}
 	return last
 }
