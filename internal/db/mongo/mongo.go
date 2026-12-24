@@ -298,7 +298,7 @@ func (s *session) sample(ctx context.Context, coll string) (*colInfo, error) {
 	if err := cur.All(ctx, &docs); err != nil {
 		return nil, fmt.Errorf("sample %s: %w", coll, err)
 	}
-	ci := &colInfo{types: map[string]string{}}
+	ci := &colInfo{types: map[string]string{}, empty: len(docs) == 0}
 	seen := map[string]map[string]bool{}
 	add := func(n string) {
 		if seen[n] == nil {
@@ -313,7 +313,7 @@ func (s *session) sample(ctx context.Context, coll string) (*colInfo, error) {
 			seen[e.Key][typeName(e.Value)] = true
 		}
 	}
-	if len(docs) == 0 {
+	if ci.empty {
 		seen["_id"]["objectId"] = true
 	}
 	for n, ts := range seen {
@@ -540,7 +540,8 @@ func (s *session) planClone(name, newName string, withData bool) ([]string, erro
 	if withData {
 		into, how := `{"$out": `+jsonString(newName)+`}`, ""
 		if capped, _ := lookup(opts, "capped"); capped == true { // $out refuses one
-			into = `{"$merge": {"into": ` + jsonString(newName) + `}}`
+			// the default of whenMatched writes every document as a $set of its fields: sorted, and a name with a dot as a document
+			into = `{"$merge": {"into": ` + jsonString(newName) + `, "whenMatched": "fail"}}`
 		}
 		if _, checked := lookup(opts, "validator"); checked { // documents from before the validator may break it
 			how = `, {"bypassDocumentValidation": true}`
@@ -627,7 +628,7 @@ func (s *session) learn(ctx context.Context, coll string, ci *colInfo, fs db.Fil
 			continue
 		}
 		s.mu.Lock()
-		next := &colInfo{names: ci.names, types: maps.Clone(ci.types), indexes: ci.indexes, indexed: ci.indexed} // a copy: others read the map
+		next := &colInfo{names: ci.names, types: maps.Clone(ci.types), empty: ci.empty, indexes: ci.indexes, indexed: ci.indexed} // a copy: others read the map
 		next.types[f.Column] = typ
 		if key := s.cur + "." + coll; s.cache[key] == ci {
 			s.cache[key] = next
@@ -900,8 +901,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	var out []db.Statement
 	for i, c := range changes {
 		var types map[string]string
+		noDocs := true
 		if ci := s.cached(c.Name); ci != nil {
-			types = ci.types
+			types, noDocs = ci.types, ci.empty
 		}
 		orig := origs[i]
 		key := bson.D{}
@@ -942,6 +944,9 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 				if err := checkDocText(v, kv.Val, kv.Col); err != nil {
 					return nil, err
 				}
+			}
+			if kv.Col == "_id" && noDocs { // nothing says what type this collection's have
+				typ = firstID(kv.Val)
 			}
 			v, err := coerceSet(kv.Val, typ, kv.Col)
 			if err != nil && types[kv.Col] == "mixed" { // such a field may change its type
@@ -992,6 +997,15 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 		out = append(out, db.Statement{Text: text, Display: text, Args: []any{c.Name, call}, Change: i + 1})
 	}
 	return out, nil
+}
+
+// firstID is the type to read the _id of a first document with: 24 hexadecimal digits are an ObjectId, which is how the
+// grid and the CSV export show one, and anything else is what it looks like.
+func firstID(v any) string {
+	if s, ok := v.(string); ok && db.IsObjectID(strings.TrimSpace(s)) {
+		return "objectId"
+	}
+	return ""
 }
 
 // sameText reports that a cell still reads as the stored value v does, so v is what it stands for.
