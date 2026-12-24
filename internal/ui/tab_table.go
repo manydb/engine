@@ -1005,11 +1005,12 @@ type wholeRowsMsg struct {
 func (t *tableTab) duplicateRows() tea.Cmd {
 	g := t.grid
 	rows := g.selectedRowPtrs()
-	if t.hiddenCount() == 0 || !g.Editable || !slices.ContainsFunc(rows, func(r *gridRow) bool { return r.Orig != nil }) {
+	whole := db.WholeColumns(t.cols)
+	if t.hiddenCount() == 0 && whole == nil || !g.Editable || !slices.ContainsFunc(rows, func(r *gridRow) bool { return r.Orig != nil }) {
 		return t.changed(g.DuplicateRows())
 	}
 	seq, q := t.seq, t.query()
-	q.AsStored, q.Columns = true, nil
+	q.AsStored, q.Columns = true, whole
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		res, err := sess.Rows(ctx, q)
 		return wholeRowsMsg{seq: seq, rows: rows, res: res, err: err}
