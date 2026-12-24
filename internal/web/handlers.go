@@ -569,6 +569,7 @@ type resultJSON struct {
 	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
+	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
@@ -611,6 +612,7 @@ type rowsReq struct {
 	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
 	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
 	LeaveLargeDocs, OnlyDocs bool
+	CutCells                 bool // send large binary values cut, see cut_cells.go
 }
 
 const largeDocs = 1 << 20
@@ -656,6 +658,18 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
+	}
+	if req.CutCells {
+		key := make([]bool, len(out.Columns))
+		for i, c := range out.Columns {
+			key[i] = c.PK
+		}
+		var cut bool
+		if out.rows, cut = cutCells(out.rows, key); cut {
+			if out.CutID = out.ResultID; out.CutID == "" { // kept for its values only: without a ref it cannot be edited
+				out.CutID = ss.put(&cached{res: &db.Result{Columns: res.Columns, Rows: res.Rows}})
+			}
+		}
 	}
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
