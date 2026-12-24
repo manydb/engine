@@ -1155,6 +1155,9 @@ func (t *tableTab) quickLook() tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if _, text := v.(string); text { // the hex digits of a geometry; bytes keep their other views
+		v = t.grid.shown(t.grid.cur(), t.grid.col)
+	}
 	var save func([]byte) tea.Cmd
 	if t.grid.Editable {
 		save = func(b []byte) tea.Cmd { t.grid.SetCell(b); return nil }
@@ -1662,7 +1665,7 @@ func rowDetail(g *Grid) []string {
 		if r.Dirty[i] {
 			mark = "*"
 		}
-		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(r.Cur[i])), "")
+		out = append(out, fmt.Sprintf("%s%s: %s", mark, oneLine(c.Name), detailText(g.shown(r, i))), "")
 	}
 	return out
 }

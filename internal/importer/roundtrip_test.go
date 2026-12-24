@@ -15,6 +15,7 @@ import (
 	"manydb/internal/config"
 	"manydb/internal/db"
 	_ "manydb/internal/db/clickhouse"
+	_ "manydb/internal/db/cockroach"
 	_ "manydb/internal/db/duckdb"
 	_ "manydb/internal/db/mariadb"
 	_ "manydb/internal/db/mssql"
@@ -54,6 +55,18 @@ var trips = []trip{
 		`CREATE TABLE T (id int AUTO_INCREMENT PRIMARY KEY, txt text, bin varbinary(9), dt datetime(6), d date, n decimal(10,2), f double, u uuid, g varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED)`,
 		[]string{`INSERT INTO T (txt,bin,dt,d,n,f,u) VALUES ('it''s \\ é', X'00ff27', '2024-01-02 03:04:05.123456', '2024-01-02', -1.50, -0.25, '6f9619ff-8b86-d011-b42d-00c04fc964ff')`, `INSERT INTO T (txt) VALUES (NULL)`},
 		`SELECT id, HEX(bin), CAST(dt AS CHAR), CAST(d AS CHAR), g FROM T ORDER BY id`},
+	{"mysql geometry", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb",
+		`CREATE TABLE T (id int PRIMARY KEY, p point SRID 4326, g geometry, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, ST_GeomFromText('POINT(52.5 13.4)', 4326), ST_GeomFromText('POINT(1234567.5 -2)'), NULL)`, `INSERT INTO T VALUES (2, NULL, ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))', 3857), NULL)`, `INSERT INTO T VALUES (3, NULL, ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),MULTIPOINT(1 2,3 4))'), NULL)`},
+		`SELECT id, HEX(p), HEX(g) FROM T ORDER BY id`},
+	{"mariadb geometry", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb",
+		`CREATE TABLE T (id int PRIMARY KEY, p point, g geometry, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, ST_GeomFromText('POINT(52.5 13.4)', 4326), ST_GeomFromText('POINT(1234567.5 -2)'), NULL)`, `INSERT INTO T VALUES (2, NULL, ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))', 3857), NULL)`, `INSERT INTO T VALUES (3, NULL, ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),MULTIPOINT(1 2,3 4))'), NULL)`},
+		`SELECT id, HEX(p), HEX(g) FROM T ORDER BY id`},
+	{"cockroach geometry", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable",
+		`CREATE TABLE T (id int PRIMARY KEY, p geometry(point,4326), g geometry, gg geography, txt text)`,
+		[]string{`INSERT INTO T VALUES (1, 'SRID=4326;POINT(1.5 2.5)', 'POINT ZM (1 2 3 4)', 'POINT(10 20)', NULL), (2, NULL, 'SRID=3857;POINT M (1 2 3)', 'SRID=4326;LINESTRING(0 0,1 1)', NULL), (3, NULL, 'GEOMETRYCOLLECTION(POINT EMPTY,MULTIPOINT((1 2),(3 4)))', NULL, NULL)`},
+		`SELECT id, encode(ST_AsEWKB(p), 'hex'), encode(ST_AsEWKB(g), 'hex'), encode(ST_AsEWKB(gg), 'hex') FROM T ORDER BY id`},
 	{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
 		`CREATE TABLE T (id int IDENTITY(1,1) PRIMARY KEY, txt nvarchar(max), bin varbinary(9), dt datetime, dt2 datetime2, d date, dto datetimeoffset, n decimal(10,2), f float, b bit, g AS (upper(txt)), rv rowversion)`,
 		[]string{`INSERT INTO T (txt,bin,dt,dt2,d,dto,n,f,b) VALUES (N'it''s \ é 日本', 0x00ff27, '2024-01-02T03:04:05.123', '2024-01-02 03:04:05.1234567', '2024-01-02', '2024-01-02 03:04:05.1234567 +05:30', -1.50, -0.25, 1)`, `INSERT INTO T (txt) VALUES (NULL)`},
