@@ -310,7 +310,7 @@ func TestPlanReplacesWithoutEmptyingTheKey(t *testing.T) {
 		checks := 0
 		for _, s := range got {
 			texts = append(texts, s.Text)
-			if s.Check != nil {
+			if s.Check != nil && s.Check.Args[0].(*check).row {
 				checks++
 			}
 		}
@@ -435,5 +435,48 @@ func TestFilterOperatorsOfferedAreAccepted(t *testing.T) {
 		if slices.Contains(offered, op) {
 			t.Errorf("%q must not be offered for redis", op)
 		}
+	}
+}
+
+// Redis refuses such a score only when the command runs, and then still runs the ZREM of the member that was to be renamed.
+func TestScoreText(t *testing.T) {
+	for _, ok := range []string{"0", "-0", "2.75", ".5", "5.", "-1e3", "+7", "inf", "-Inf", "+inf", "infinity", "0e5", "0.000"} {
+		if err := scoreText(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", " ", "2,75", "abc", "NaN", "1e400", "-1e400", "1e-400", "1 ", " 1", "1_000", "0x10", "1\x00", "--1"} {
+		if scoreText(bad) == nil {
+			t.Errorf("%q was taken", bad)
+		}
+	}
+}
+
+// A command that the server refuses when it is queued (no memory, a replica, a missing right) discards the whole commit. The
+// error said only that, and not why.
+func TestCommitRefusedWhenQueuedSaysWhy(t *testing.T) {
+	for _, why := range []string{"OOM command not allowed when used memory > 'maxmemory'.", "READONLY You can't write against a read only replica.", "NOPERM User u has no permissions to run the 'srem' command"} {
+		s, err := driver{}.Open(t.Context(), fakeServer(t, func(cmd string) string {
+			switch cmd {
+			case "TYPE":
+				return "+set\r\n"
+			case "SADD":
+				return "+QUEUED\r\n"
+			case "SREM":
+				return "-" + why + "\r\n"
+			case "EXEC":
+				return "-EXECABORT Transaction discarded because of previous errors.\r\n"
+			}
+			return okReply(cmd)
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmts := []db.Statement{{Text: "SADD k b", Change: 1}, {Text: "SREM k a", Change: 1}}
+		err = s.Apply(t.Context(), stmts)
+		if err == nil || !strings.Contains(err.Error(), "statement 2 (SREM k a): "+why) || !strings.Contains(err.Error(), "nothing was applied") || db.MayBePartial(s, stmts, err) || db.OutcomeUnknown(err) {
+			t.Errorf("%s: %v", why, err)
+		}
+		s.Close()
 	}
 }
