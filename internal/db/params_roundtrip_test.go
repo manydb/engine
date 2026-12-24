@@ -34,12 +34,18 @@ func openFor(t *testing.T, driver, url string) db.Session {
 			t.Fatal(err)
 		}
 	}
+	if _, err := exec.LookPath("duckdb"); driver == config.DuckDB && err != nil {
+		t.Skip("the duckdb command-line tool is not installed")
+	}
 	d, err := db.Lookup(c.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, err := d.Open(context.Background(), c, nil)
 	if err != nil {
+		if url == "" { // no server that could be down
+			t.Fatal(err)
+		}
 		t.Skip(err)
 	}
 	t.Cleanup(func() { s.Close() })
@@ -60,9 +66,6 @@ func TestParameterRoundTrip(t *testing.T) {
 		{config.ClickHouse, "clickhouse://manydb:manydb@127.0.0.1:59000/manydb", "(i Int32, t String, n Decimal(12,4)) ENGINE = MergeTree ORDER BY i"},
 	} {
 		t.Run(e.driver, func(t *testing.T) {
-			if _, err := exec.LookPath("duckdb"); e.driver == config.DuckDB && err != nil {
-				t.Skip("the duckdb command-line tool is not installed")
-			}
 			s := openFor(t, e.driver, e.url)
 			run := func(q string, vals map[string]string) [][]any {
 				t.Helper()

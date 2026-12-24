@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"os"
+	osexec "os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,8 @@ func TestUndoOnServers(t *testing.T) {
 				if conn, err = config.ParseURL(url); err != nil {
 					t.Fatal(err)
 				}
+			} else if _, err := osexec.LookPath("duckdb"); err != nil {
+				t.Skip("the duckdb command-line tool is not installed")
 			}
 			d, err := db.Lookup(conn.Driver)
 			if err != nil {
@@ -85,6 +88,9 @@ func TestUndoOnServers(t *testing.T) {
 			defer cancel()
 			s, err := d.Open(ctx, conn, nil)
 			if err != nil {
+				if url == "" { // no server that could be down
+					t.Fatal(err)
+				}
 				t.Skipf("%s: %v", c.name, err)
 			}
 			defer s.Close()
