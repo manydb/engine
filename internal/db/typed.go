@@ -9,7 +9,7 @@ import (
 
 // TypeValues turns the text typed for a cell into the value its column needs, for the types where the server would
 // store the text as something else without an error: MySQL reads '6' for a BIT column as the character code 54, and
-// SQLite keeps 'true' in a BOOLEAN column as text, which counts as false. types maps column names to their types. On
+// SQLite keeps 'true' in a BOOLEAN column as text, which counts as false. Oracle reads a date by the session's settings. types maps column names to their types. On
 // ClickHouse nothing is converted: a value that the column cannot hold is an error (see ClickHouseHolds).
 func TypeValues(dialect string, types map[string]string, kvs []KeyVal) ([]KeyVal, error) {
 	if dialect == "clickhouse" {
@@ -19,6 +19,13 @@ func TypeValues(dialect string, types map[string]string, kvs []KeyVal) ([]KeyVal
 			}
 		}
 		return kvs, nil
+	}
+	if dialect == "oracle" {
+		out := make([]KeyVal, len(kvs))
+		for i, kv := range kvs {
+			out[i] = KeyVal{Col: kv.Col, Val: OracleValue(types[kv.Col], kv.Val)}
+		}
+		return out, nil
 	}
 	conv := map[string]func(string, any) (any, bool){"mysql": mysqlBit, "sqlite": sqliteBool}[dialect]
 	if conv == nil {

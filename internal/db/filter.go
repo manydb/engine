@@ -466,8 +466,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
 			case bare && ComparesValues(f.Op) && oracleCompared[d.oracle[name]] && (d.oracle[name] != "JSON" || equalityOp(f.Op)):
 				return oracleCondition(d, col, d.oracle[name], f, next)
-			case bare && strings.HasPrefix(d.oracle[name], "TIMESTAMP"):
-				next = asStamp(next)
+			case bare && ComparesValues(f.Op) && oracleNLS(d.oracle[name]):
+				next = oracleNext(d.oracle[name], next)
 			case bare && ComparesValues(f.Op) && d.json[name] != "":
 				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others

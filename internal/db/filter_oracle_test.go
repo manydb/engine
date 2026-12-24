@@ -8,7 +8,7 @@ import (
 // Oracle compares no CLOB, BLOB, JSON or XMLTYPE with an operator, and text only with six digits of a second.
 func TestOracleComparedFilters(t *testing.T) {
 	ora, _ := DialectFor("oracle")
-	d := ora.WithColumns([]Column{{Name: "C", Type: "CLOB"}, {Name: "B", Type: "BLOB"}, {Name: "J", Type: "JSON"}, {Name: "X", Type: "XMLTYPE"}, {Name: "T", Type: "TIMESTAMP(9)"}, {Name: "V", Type: "VARCHAR2(9)"}, {Name: "N", Type: "NCLOB"}, {Name: "R", Type: "ROWID"}, {Name: "E", Type: "VECTOR"}})
+	d := ora.WithColumns([]Column{{Name: "C", Type: "CLOB"}, {Name: "B", Type: "BLOB"}, {Name: "J", Type: "JSON"}, {Name: "X", Type: "XMLTYPE"}, {Name: "T", Type: "TIMESTAMP(9)"}, {Name: "D", Type: "DATE"}, {Name: "Z", Type: "TIMESTAMP(6) WITH TIME ZONE"}, {Name: "M", Type: "NUMBER(10,2)"}, {Name: "F", Type: "BINARY_DOUBLE"}, {Name: "V", Type: "VARCHAR2(9)"}, {Name: "N", Type: "NCLOB"}, {Name: "R", Type: "ROWID"}, {Name: "E", Type: "VECTOR"}})
 	const fine = "2024-05-06 07:08:09.123456789"
 	for _, c := range []struct{ col, op, val, want string }{
 		{"C", "=", "a", `DBMS_LOB.COMPARE("C", TO_CLOB(:1)) = 0 [a]`},
@@ -34,9 +34,16 @@ func TestOracleComparedFilters(t *testing.T) {
 		{"J", "=", "[1]", `JSON_EQUAL("J", :1) [[1]]`},
 		{"J", "<>", "word", `("J" IS NOT NULL AND NOT JSON_EQUAL("J", :1)) ["word"]`},
 		{"J", "<", "1", `"J" < :1 [1]`},
-		{"T", "=", fine, `"T" = TIMESTAMP '` + fine + `' []`},
-		{"T", "BETWEEN", "2024-01-01 AND " + fine, `"T" BETWEEN :1 AND TIMESTAMP '` + fine + `' [2024-01-01]`},
-		{"T", "=", "2024-05-06 07:08:09.1234567' OR 1 = 1 --", `"T" = :1 [2024-05-06 07:08:09.1234567' OR 1 = 1 --]`},
+		{"T", "=", fine, `"T" = TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS.FF9') [` + fine + `]`},
+		{"T", "BETWEEN", "2024-01-01 AND " + fine, `"T" BETWEEN TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS.FF9') AND TO_TIMESTAMP(:2, 'YYYY-MM-DD HH24:MI:SS.FF9') [2024-01-01 ` + fine + `]`},
+		{"T", "=", "2024-05-06 07:08:09.1234567' OR 1 = 1 --", `"T" = TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS.FF9') [2024-05-06 07:08:09.1234567' OR 1 = 1 --]`},
+		{"D", "=", "2024-03-04", `"D" = TO_DATE(:1, 'YYYY-MM-DD HH24:MI:SS') [2024-03-04]`},
+		{"D", "Contains", "2024-03", `TO_CHAR("D", 'YYYY-MM-DD HH24:MI:SS') LIKE :1 ESCAPE '\' [%2024-03%]`},
+		{"Z", ">", "2024-03-04 01:02:03 -03:00", `"Z" > TO_TIMESTAMP_TZ(:1, 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM') [2024-03-04 01:02:03.0 -03:00]`},
+		{"M", "IN", "1.5, 2, -3e2", `"M" IN (1.5, :1, -3e2) [2]`},
+		{"M", "=", "1.5 OR 1 = 1", `"M" = :1 [1.5 OR 1 = 1]`},
+		{"M", "Contains", "1.5", `TO_CHAR("M", 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') LIKE :1 ESCAPE '\' [%1.5%]`},
+		{"F", "<", "1.5", `"F" < 1.5d []`},
 		{"V", "=", fine, `"V" = :1 [` + fine + `]`},
 	} {
 		w, args, err := FilterSet{Filters: []Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}.Where(d, nil, 1)
