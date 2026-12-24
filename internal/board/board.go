@@ -335,7 +335,11 @@ func (r *PanelResult) run(ctx context.Context, sess db.Session, vals map[string]
 				return
 			}
 		}
-		q = db.Bind(q, "dollar", vals, dialect)
+		var err error
+		if q, err = db.Bind(q, "dollar", vals, dialect); err != nil {
+			r.Err = err
+			return
+		}
 	}
 	res, err := sess.Exec(ctx, q, limit)
 	if err != nil {

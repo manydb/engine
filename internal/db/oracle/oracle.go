@@ -39,7 +39,7 @@ var engine = &sqlbase.Engine{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, MatViews: true, Functions: true, Sequences: true,
 		Transactions: true, Editor: "sql", Dialect: "oracle", DatabaseNoun: "database", Explain: "none", Cascade: true,
 		NoSchemaDDL: true, NoDatabases: true, NoDropKinds: []db.Kind{db.KindPackage, db.KindTrigger, db.KindType}, // a schema is a user
-		Types: strings.Fields("NUMBER NUMBER(10) NUMBER(10,2) FLOAT BINARY_DOUBLE VARCHAR2(255) NVARCHAR2(255) CHAR(1) CLOB NCLOB BLOB RAW(16) DATE TIMESTAMP TIMESTAMP(6)_WITH_TIME_ZONE INTERVAL_DAY_TO_SECOND JSON BOOLEAN"),
+		Types: []string{"NUMBER", "NUMBER(10)", "NUMBER(10,2)", "FLOAT", "BINARY_DOUBLE", "VARCHAR2(255)", "NVARCHAR2(255)", "CHAR(1)", "CLOB", "NCLOB", "BLOB", "RAW(16)", "DATE", "TIMESTAMP", "TIMESTAMP(6) WITH TIME ZONE", "INTERVAL DAY TO SECOND", "JSON", "BOOLEAN"},
 	},
 	Dialect:     dialect,
 	Schemas:     schemas,
@@ -75,12 +75,6 @@ var engine = &sqlbase.Engine{
 		ColumnSQL:    columnSQL,
 		ModifyColumn: modifyColumn,
 	},
-}
-
-func init() {
-	for i, t := range engine.Caps.Types {
-		engine.Caps.Types[i] = strings.ReplaceAll(t, "_", " ")
-	}
 }
 
 // columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
