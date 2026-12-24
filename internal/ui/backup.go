@@ -186,25 +186,34 @@ func (w *Workspace) backupAction(restore bool) tea.Cmd {
 			}
 			w.a.push(&confirmDlg{title: title, lines: lines, yes: verb, danger: restore, onYes: yes})
 		}
-		if !restore || newDB == "" {
+		if !restore {
 			ask([]string{shown}, yes)
 			return nil
 		}
-		onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
-			return w.planThen(func(sess db.Session) ([]db.Statement, error) {
-				return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
-			}, func(drop []db.Statement) tea.Cmd {
-				send := w.sender()
-				w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
-					onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
-				return nil
-			})
+		if newDB != "" {
+			onFail = func() tea.Cmd { // the new database is empty or half filled: offer to remove it, through the gate
+				return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+					return sess.PlanAdmin(db.OpDropDatabase, db.ObjRef{Name: newDB}, map[string]string{})
+				}, func(drop []db.Statement) tea.Cmd {
+					send := w.sender()
+					w.a.push(&confirmDlg{title: "Drop the new database " + newDB + "?", lines: append([]string{"The restore failed."}, stmtTexts(drop)...), yes: "Drop", danger: true,
+						onYes: func() tea.Cmd { return send(nil, drop, func(error) tea.Cmd { return nil }) }})
+					return nil
+				})
+			}
 		}
 		return w.planThen(func(sess db.Session) ([]db.Statement, error) {
+			if err := backup.CheckFile(context.Background(), o); err != nil || newDB == "" { // reads the whole file
+				return nil, err
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			return backup.PlanNewDatabase(ctx, sess, conn.Driver, newDB, map[string]string{})
 		}, func(create []db.Statement) tea.Cmd {
+			if newDB == "" {
+				ask([]string{shown}, yes)
+				return nil
+			}
 			if len(create) == 0 {
 				ask([]string{shown}, yes)
 				return nil
