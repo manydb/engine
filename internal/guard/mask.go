@@ -166,8 +166,14 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 			}
 		}
 	}
+	sources, ok := db.ResultSources(dialect, stmt, names)
+	if !ok {
+		hideCols(res, every)
+		res.Message = strings.TrimSpace(res.Message + "\nThe values are not shown: this connection has masked columns, and they cannot be followed through this statement.")
+		return
+	}
 	var cols []int
-	for i, from := range db.ResultSources(dialect, stmt, names) {
+	for i, from := range sources {
 		if slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}
@@ -225,40 +231,59 @@ func maskDoc(rules []Rule, doc, schema, table string, known bool) string {
 	return maskJSON(doc, "", func(_, name string) bool { return hides(rules, schema, table, name, known) })
 }
 
-// maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name.
+// maskJSON masks the members of a JSON document that hide picks by their path (through lists, below at) or name. The rest of
+// the text stays as it is: the order of the fields is part of a MongoDB document, and a data diff copies from this text.
 func maskJSON(doc, at string, hide func(path, name string) bool) string {
-	v, ok := parseJSON(doc)
-	if !ok {
+	if _, ok := parseJSON(doc); !ok {
 		return doc
 	}
-	changed := false
-	var walk func(x any, at string) any
-	walk = func(x any, at string) any {
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				path := k
-				if at != "" {
-					path = at + "." + k
+	var out strings.Builder
+	dec, done := json.NewDecoder(strings.NewReader(doc)), 0
+	dec.UseNumber()
+	var walk func(at string) error
+	walk = func(at string) error {
+		t, err := dec.Token()
+		if err != nil || t != json.Delim('{') && t != json.Delim('[') {
+			return err
+		}
+		for dec.More() {
+			path := at
+			if t == json.Delim('{') {
+				k, err := dec.Token()
+				if err != nil {
+					return err
 				}
-				if val != nil && hide(path, k) {
-					t[k], changed = Masked, true
+				name, _ := k.(string)
+				if path = name; at != "" {
+					path = at + "." + name
+				}
+				if hide(path, name) {
+					var v json.RawMessage
+					if err := dec.Decode(&v); err != nil {
+						return err
+					}
+					if string(v) != "null" {
+						end := int(dec.InputOffset())
+						out.WriteString(doc[done:end-len(v)] + `"` + Masked + `"`)
+						done = end
+					}
 					continue
 				}
-				t[k] = walk(val, path)
 			}
-		case []any:
-			for i := range t {
-				t[i] = walk(t[i], at)
+			if err := walk(path); err != nil {
+				return err
 			}
 		}
-		return x
+		_, err = dec.Token()
+		return err
 	}
-	v = walk(v, at)
-	if !changed {
+	if walk(at) != nil {
+		return `"` + Masked + `"`
+	}
+	if done == 0 {
 		return doc
 	}
-	return jsonText(v, doc)
+	return out.String() + doc[done:]
 }
 
 func parseJSON(text string) (v any, ok bool) {

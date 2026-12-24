@@ -63,10 +63,10 @@ func TestDataDiffCheckedRefusesDuplicates(t *testing.T) {
 	cols := []string{"n"}
 	from := res(cols, []any{"a"}, []any{"a"})
 	to := res(cols, []any{"a"})
-	if _, err := DataDiffChecked(from, to, nil, "postgres", nil); err == nil {
+	if _, _, err := DataDiffChecked(from, to, nil, "postgres", nil); err == nil {
 		t.Error("identical keyless rows must be refused")
 	}
-	if _, err := DataDiffChecked(to, to, nil, "postgres", nil); err != nil {
+	if _, _, err := DataDiffChecked(to, to, nil, "postgres", nil); err != nil {
 		t.Error(err)
 	}
 }
