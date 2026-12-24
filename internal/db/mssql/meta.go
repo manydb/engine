@@ -164,7 +164,7 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 				WHERE i.object_id = c.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id) THEN 1 ELSE 0 END,
 			CAST(ISNULL(ic2.seed_value, 1) AS bigint), CAST(ISNULL(ic2.increment_value, 1) AS bigint),
 			CASE WHEN c.collation_name <> CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) THEN c.collation_name END, c.is_sparse, mc.masking_function,
-			c.is_hidden, c.generated_always_type_desc
+			c.is_hidden, c.generated_always_type_desc, CAST(cc.is_persisted AS int)
 		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
@@ -191,6 +191,9 @@ func columns(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Colum
 			c.Extra = fmt.Sprintf("IDENTITY(%d,%d)", sqlbase.Int(r[11]), sqlbase.Int(r[12]))
 		case sqlbase.Bool(r[8]):
 			c.Extra = "AS " + sqlbase.Str(r[9])
+			if sqlbase.Int(r[18]) == 1 {
+				c.Extra += persisted
+			}
 		}
 		if g := sqlbase.Str(r[17]); g != "" && g != "NOT_APPLICABLE" { // AS_ROW_START, AS_TRANSACTION_ID_START
 			c.Extra = generatedAlways + strings.NewReplacer("AS_", "AS ", "_START", " START", "_END", " END").Replace(g)
@@ -259,30 +262,74 @@ func versioning(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) (clause,
 	return clause, historyOf, nil
 }
 
+// indexes: the server lists the columns that an index only carries (INCLUDE) with those of its key. The texts are put together here
+// and not by the query, because STRING_AGG and CONCAT_WS came with SQL Server 2017.
 func indexes(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Index, error) {
 	res, err := s.Q(ctx, `SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, i.filter_definition, c.name, i.is_unique_constraint,
-			(SELECT kc.is_system_named FROM sys.key_constraints kc WHERE kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id)
+			(SELECT kc.is_system_named FROM sys.key_constraints kc WHERE kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id),
+			ic.is_descending_key, ic.is_included_column, i.fill_factor, i.is_padded, i.ignore_dup_key
 		FROM sys.indexes i
-		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 		WHERE i.object_id = OBJECT_ID(@p1) AND i.name IS NOT NULL AND i.is_hypothetical = 0
-		ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal`, oid(ref))
+		ORDER BY i.is_primary_key DESC, i.name, ic.is_included_column, ic.key_ordinal, c.name`, oid(ref))
 	if err != nil {
 		return nil, fmt.Errorf("indexes of %s: %w", ref.Name, err)
 	}
-	var out []db.Index
-	for _, r := range res.Rows {
-		name := sqlbase.Str(r[0])
-		if len(out) == 0 || out[len(out)-1].Name != name {
-			out = append(out, db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
-				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4])), AutoName: sqlbase.Bool(r[7])})
+	return readIndexes(res.Rows), nil
+}
+
+func readIndexes(rows [][]any) (out []db.Index) {
+	var carried, with []string
+	done := func() {
+		if len(out) == 0 {
+			return
+		}
+		var o []string
+		if len(carried) > 0 {
+			o = append(o, "INCLUDE ("+strings.Join(carried, ", ")+")")
+		}
+		if len(with) > 0 {
+			o = append(o, "WITH ("+strings.Join(with, ", ")+")")
+		}
+		out[len(out)-1].Options, carried, with = strings.Join(o, " "), nil, nil
+	}
+	for _, r := range rows {
+		name, col, included := sqlbase.Str(r[0]), sqlbase.Str(r[5]), sqlbase.Bool(r[9])
+		if same := len(out) > 0 && out[len(out)-1].Name == name; !same && included { // a column store has no key
+			continue
+		} else if !same {
+			done()
+			ix := db.Index{Name: name, Unique: sqlbase.Bool(r[1]), Primary: sqlbase.Bool(r[2]),
+				Algorithm: strings.ToLower(sqlbase.Str(r[3])), Condition: unwrap(sqlbase.Str(r[4])), AutoName: sqlbase.Bool(r[7])}
 			if sqlbase.Bool(r[6]) {
-				out[len(out)-1].Constraint = "UNIQUE " + sqlbase.Str(r[3])
+				ix.Constraint = "UNIQUE " + sqlbase.Str(r[3])
+			}
+			out = append(out, ix)
+			if !ix.Primary && ix.Constraint == "" { // the options of a constraint are only named by a schema diff
+				if n := sqlbase.Int(r[10]); n > 0 {
+					with = append(with, fmt.Sprintf("FILLFACTOR = %d", n))
+				}
+				if sqlbase.Bool(r[11]) {
+					with = append(with, "PAD_INDEX = ON")
+				}
+				if sqlbase.Bool(r[12]) {
+					with = append(with, "IGNORE_DUP_KEY = ON")
+				}
 			}
 		}
-		out[len(out)-1].Columns = append(out[len(out)-1].Columns, sqlbase.Str(r[5]))
+		ix := &out[len(out)-1]
+		if included {
+			carried = append(carried, db.PG.Quote(col)) // as the other engines have it, see db.FollowRenames
+			continue
+		}
+		if sqlbase.Bool(r[8]) && !ix.Primary {
+			col += " DESC"
+		}
+		ix.Columns = append(ix.Columns, col)
 	}
-	return out, nil
+	done()
+	return out
 }
 
 func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trigger, error) {
