@@ -21,7 +21,7 @@ func TestPasteIntoACellKeepsLineBreaks(t *testing.T) {
 	if v := h.a.ws().tab().(*tableTab).grid.Rows[0].Cur[1]; v != "one\ntwo\tthree\nfour" {
 		t.Errorf("the cell holds %q", v)
 	}
-	h.want("one⏎t…")
+	h.want("one⏎two→three⏎four│")
 }
 
 // A paste is text and nothing else: no line of it answers a dialog, saves or runs.

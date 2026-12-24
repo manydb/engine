@@ -172,13 +172,16 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 // ToTop moves the cursor and scroll to the first row (a new query, not a reload).
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
+// maxAutoWidth is how wide a column gets by itself.
+const maxAutoWidth = 40
+
 // headWidth is the room the header of c takes: its name, the ⚷ of a key and the sort mark, or the place for one.
 func headWidth(c gridCol, mark string) int {
 	w := width(oneLine(c.Name)) + max(2, 1+width(mark))
 	if c.PK {
 		w++
 	}
-	return min(w, 40)
+	return min(w, maxAutoWidth)
 }
 
 // sortMark is the arrow in the header of a sorted column, with its place when several are sorted: ▲1 ▼2.
@@ -210,7 +213,7 @@ func autoWidth(c gridCol, rows [][]any, i int) int {
 	w := headWidth(c, "")
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
-			w = max(w, min(width(cellText(rows[r][i])), 40))
+			w = max(w, min(width(cellText(rows[r][i])), maxAutoWidth))
 		}
 	}
 	return max(w, 4)
@@ -271,6 +274,11 @@ func (g *Grid) scroll() {
 	if g.row >= g.top+b {
 		g.top = g.row - b + 1
 	}
+	g.scrollCol()
+}
+
+// scrollCol brings the cursor column into view.
+func (g *Grid) scrollCol() {
 	if g.col < g.left {
 		g.left = g.col
 	}
@@ -279,11 +287,44 @@ func (g *Grid) scroll() {
 	}
 }
 
+// grow widens the columns for the pending values of rows, as a page with longer values does; a width the user chose stays.
+func (g *Grid) grow(rows ...*gridRow) {
+	for _, r := range rows {
+		for i := range r.Dirty {
+			g.growTo(i, r.Cur[i])
+		}
+		if r.State == rowNew { // the DEFAULTs are not marked, and are to be read too
+			for i, v := range r.Cur {
+				g.growTo(i, v)
+			}
+		}
+	}
+}
+
+func (g *Grid) growTo(i int, v any) {
+	if c := &g.Cols[i]; !c.Sized && c.Width < maxAutoWidth {
+		c.Width = max(c.Width, min(width(cellText(v)), maxAutoWidth))
+	}
+}
+
+// colW is the width column i is drawn with. The one under the cell editor has room for what is typed.
+func (g *Grid) colW(i int) int {
+	w := g.Cols[i].Width
+	if g.edit == nil || i != g.col {
+		return w
+	}
+	text := g.edit.r
+	if len(text) > maxAutoWidth {
+		text = text[:maxAutoWidth]
+	}
+	return max(w, 16, min(width(string(drawn(text)))+2, maxAutoWidth)) // 2: lineEdit.View keeps a cell free beside the cursor
+}
+
 // colFits reports whether column c is fully visible when scrolled to g.left.
 func (g *Grid) colFits(c int) bool {
 	used := g.gutterW()
 	for i := g.left; i < len(g.Cols); i++ {
-		used += g.Cols[i].Width + 1
+		used += g.colW(i) + 1
 		if i == c {
 			return used <= g.W
 		}
@@ -398,6 +439,7 @@ func (g *Grid) SetCell(v any) bool {
 	} else {
 		delete(r.Dirty, g.col)
 	}
+	g.grow(r)
 	return true
 }
 
@@ -432,6 +474,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 		} else {
 			delete(r.Dirty, g.col)
 		}
+		g.grow(r)
 	}
 	return len(hits)
 }
@@ -515,6 +558,7 @@ func (g *Grid) AddRow() bool {
 		at = 0
 	}
 	g.Rows = append(g.Rows[:at], append([]*gridRow{{Cur: cur, Dirty: dirty, State: rowNew}}, g.Rows[at:]...)...)
+	g.grow(g.Rows[at])
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -580,6 +624,7 @@ func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
 	}
 	at := idx[len(idx)-1] + 1
 	g.Rows = append(g.Rows[:at], append(dup, g.Rows[at:]...)...)
+	g.grow(dup...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -877,6 +922,7 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 				r.Cur[c], r.Dirty[c] = v, true
 			}
 		}
+		g.grow(r)
 	}
 	return lost
 }
@@ -1213,11 +1259,14 @@ func isNumber(v any) bool {
 
 // shownWidth is the width column c is drawn with when used cells of the line are taken: at the right edge what is left there, so that
 // a value that does not fit ends in … like in any other narrow column, and a number never looks like another one.
-func (g *Grid) shownWidth(c, used int) int { return min(g.Cols[c].Width, g.W-used-1) }
+func (g *Grid) shownWidth(c, used int) int { return min(g.colW(c), g.W-used-1) }
 
 func (g *Grid) View(th Theme, focused bool) string {
 	if g.W < 8 || g.H < 2 {
 		return ""
+	}
+	if g.edit != nil { // its column is wider than before, and grows with the text
+		g.scrollCol()
 	}
 	gw := g.gutterW()
 	// Widths are tracked as ints: measuring the growing line after every cell made a frame O(cells²).
@@ -1227,7 +1276,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
 		c, w := g.Cols[i], g.shownWidth(i, used)
-		used += c.Width + 1
+		used += g.colW(i) + 1
 		name, st := oneLine(c.Name), th.HeaderCell
 		room := w
 		if c.PK {
@@ -1277,7 +1326,7 @@ func (g *Grid) View(th Theme, focused bool) string {
 		sb.WriteString(th.Dim.Render(padLeft(fmt.Sprint(g.RowOffset+ri+1), gw-1) + rowMark(r)))
 		for ci, used := g.left, gw; ci < len(g.Cols) && used < g.W; ci++ {
 			w := g.shownWidth(ci, used)
-			used += g.Cols[ci].Width + 1
+			used += g.colW(ci) + 1
 			v := r.Cur[ci]
 			if g.edit != nil && ri == g.row && ci == g.col {
 				sb.WriteString(sep + g.edit.View(w, th, true))
@@ -1449,6 +1498,7 @@ func (g *Grid) PasteRows(data [][]any) bool {
 	}
 	at := min(g.row+1, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append(add, g.Rows[at:]...)...)
+	g.grow(add...)
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
@@ -1480,6 +1530,7 @@ func (g *Grid) PasteCells(data [][]any) bool {
 				delete(row.Dirty, c)
 			}
 		}
+		g.grow(g.Rows[r])
 	}
 	return true
 }
@@ -1688,6 +1739,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		} else {
 			delete(row.Dirty, h.c)
 		}
+		g.grow(row)
 	}
 	return len(hits), skipped
 }

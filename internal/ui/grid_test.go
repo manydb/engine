@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -708,5 +709,58 @@ func TestSortArrowIsNeverCut(t *testing.T) {
 	g.SortLocal("event_id", -1)
 	if got := head(g); !strings.Contains(got, "│⚷… ▼│") {
 		t.Error(got)
+	}
+}
+
+// #763: what is typed is in view, and a column grows with the values staged in it, up to the automatic width.
+func TestColumnsGrowWithTheEdits(t *testing.T) {
+	g := &Grid{Editable: true, W: 60, H: 6}
+	line := func(i int) string {
+		return strings.TrimRight(strings.Split(stripANSI(g.View(NewTheme(configTheme()), true)), "\n")[i], " ")
+	}
+	g.SetData([]gridCol{{Name: "id", PK: true}, {Name: "a"}, {Name: "no"}}, nil)
+	g.AddRow()
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("a new row: %q", got)
+	}
+	g.GoCol(1, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "Hello world"})
+	if got := line(1); !strings.HasSuffix(got, "│Hello world     │DEFAULT") {
+		t.Errorf("typing: %q", got)
+	}
+	g.edit.Handle(tea.PasteMsg{Content: ", and more than sixteen"})
+	if got := line(1); !strings.Contains(got, "│Hello world, and more than sixteen") {
+		t.Errorf("typing on: %q", got)
+	}
+	if c, edge := g.HeaderAt(strings.Index(strings.ReplaceAll(strings.ReplaceAll(line(0), "│", "|"), "⚷", "k"), "|no") + 1); c != 2 || edge {
+		t.Errorf("a click on the header behind the editor finds column %d, edge %v", c, edge)
+	}
+	g.FinishEdit(false)
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│DEFAULT│DEFAULT") {
+		t.Errorf("not saved: %q", got)
+	}
+	g.SetCell("prod 2WPP")
+	if got := line(1); !strings.HasSuffix(got, "│DEFAULT│prod 2WPP│DEFAULT") {
+		t.Errorf("saved: %q", got)
+	}
+	g.PasteCells([][]any{{strings.Repeat("x", 50), "12345678"}})
+	if got := []int{g.Cols[0].Width, g.Cols[1].Width, g.Cols[2].Width}; !slices.Equal(got, []int{7, maxAutoWidth, 8}) {
+		t.Errorf("pasted: %v", got)
+	}
+
+	// at the right edge the column moves into view while it is edited; a width the user chose is kept
+	g = &Grid{Editable: true, W: 30, H: 6}
+	g.SetData([]gridCol{{Name: "one"}, {Name: "two"}, {Name: "six"}}, [][]any{{"123456789", "123456789", "abc"}})
+	g.Resize(2, -1)
+	g.GoCol(2, false)
+	g.StartEdit()
+	g.edit.Handle(tea.PasteMsg{Content: "def"})
+	if got := line(1); !strings.Contains(got, "│abcdef") {
+		t.Errorf("at the edge: %q", got)
+	}
+	g.FinishEdit(true)
+	if g.Cols[2].Width != 4 {
+		t.Errorf("the chosen width became %d", g.Cols[2].Width)
 	}
 }
