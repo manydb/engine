@@ -15,6 +15,7 @@ import (
 type colInfo struct {
 	names []string
 	types map[string]string
+	empty bool // there was no document: the type of _id is only what the server gives one that has none
 	// the index list, see indexSpecs; guarded by session.mu
 	indexes []bson.D
 	indexed bool
