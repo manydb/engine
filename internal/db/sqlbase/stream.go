@@ -37,7 +37,10 @@ func (s *Session) StreamRows(ctx context.Context, q db.RowQuery, each func(*db.R
 	if err != nil {
 		return err
 	}
-	return Stream(ctx, b.DB, text, b.args(args), b.Opts.Normalize, b.Opts.TypeName, each)
+	return Stream(ctx, b.DB, text, b.args(args), b.Opts.Normalize, b.Opts.TypeName, func(res *db.Result) error {
+		s.keepTypes(ctx, q, res)
+		return each(res)
+	})
 }
 
 // walk reads the rows in the order of an integer address, each page after the last row of the one before: rows that
