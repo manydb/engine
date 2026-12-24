@@ -690,7 +690,12 @@ func TestReadOnly(t *testing.T) {
 	if _, err := s.Exec(ctx, "SELECT count(*) FROM books", 0); err != nil {
 		t.Fatal(err)
 	}
-	for _, w := range []string{"DELETE FROM books", "DROP TABLE books", "PRAGMA journal_mode = DELETE", "WITH x AS (SELECT 1) DELETE FROM books", "SELECT 1; DELETE FROM books"} {
+	for _, r := range []string{"PRAGMA table_info(books)", "PRAGMA main.table_xinfo('books')", "PRAGMA index_list(books)", "PRAGMA foreign_keys", "PRAGMA integrity_check", "PRAGMA user_version", "PRAGMA journal_mode"} {
+		if res, err := s.Exec(ctx, r, 0); err != nil || !res.HasRows {
+			t.Errorf("read_only refused %q: %v", r, err)
+		}
+	}
+	for _, w := range []string{"DELETE FROM books", "DROP TABLE books", "PRAGMA journal_mode = DELETE", "PRAGMA user_version = 4", "PRAGMA foreign_keys(0)", "PRAGMA wal_checkpoint", "PRAGMA optimize", "WITH x AS (SELECT 1) DELETE FROM books", "SELECT 1; DELETE FROM books"} {
 		if _, err := s.Exec(ctx, w, 0); err == nil {
 			t.Errorf("read_only ran %q", w)
 		}

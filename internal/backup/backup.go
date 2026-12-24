@@ -5,6 +5,7 @@ package backup
 
 import (
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/binary"
@@ -311,11 +312,15 @@ type job struct {
 	prep func(*exec.Cmd) (func(error) error, error) // opens files before Start; the returned func runs after Wait
 	show string                                     // appended to Display
 	note string                                     // first line of the job output (what Plan left out)
+	safe func(context.Context) error                // asked before anything starts
 	read func() (line func(string), end func(out func(string)) error)
 }
 
 // ErrPartly is the end of a restore whose tool reports success although a part of the file was not restored.
 var ErrPartly = errors.New("not everything was restored")
+
+// errNotRestored is the end of a restore that was refused before its tool was started.
+var errNotRestored = errors.New("nothing was restored")
 
 var (
 	mongoCountRe = regexp.MustCompile(`\s(\d+) document\(s\) restored successfully\. (\d+) document\(s\) failed to restore`)
@@ -514,8 +519,21 @@ func Plan(o Options, restore bool) (*exec.Cmd, error) {
 		}
 	}
 	cmd, err := plan(o, restore)
-	if err != nil || len(extra) == 0 {
-		return cmd, err
+	if err != nil {
+		return nil, err
+	}
+	if restore {
+		checked := o
+		checked.Filename = "" // File has it
+		jobsMu.Lock()
+		if jobs[cmd] == nil {
+			jobs[cmd] = &job{}
+		}
+		jobs[cmd].safe = func(ctx context.Context) error { return CheckFile(ctx, checked) }
+		jobsMu.Unlock()
+	}
+	if len(extra) == 0 {
+		return cmd, nil
 	}
 	psql := restore && o.Conn.Driver == config.Postgres && o.Format != "custom"
 	at := len(cmd.Args)
@@ -579,7 +597,7 @@ func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrPartly) { // says it already
+	if errors.Is(err, ErrPartly) || errors.Is(err, errNotRestored) { // says it already
 		return err
 	}
 	left := "no file was written"
@@ -671,11 +689,97 @@ func fromDatabase(file, into string) (string, error) {
 		return names[0], nil
 	default:
 		slices.Sort(names)
-		if n := len(names); n > 10 {
-			names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
-		}
-		return "", fmt.Errorf("%s holds the databases %s, and none called %s: open the one to restore", base, strings.Join(names, ", "), into)
+		return "", fmt.Errorf("%s holds the databases %s, and none called %s: open the one to restore", base, listed(names), into)
 	}
+}
+
+func listed(names []string) string {
+	if n := len(names); n > 10 {
+		names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
+	}
+	return strings.Join(names, ", ")
+}
+
+// CheckFile refuses to restore a SQL file that chooses its own database, when that is not the one the restore is for: a
+// dump made with mysqldump --databases or pg_dump -C goes where its USE or \connect says, and replaces the tables there.
+// It reads the whole file, so the UIs call it off their loop, before they ask. Run does it too.
+func CheckFile(ctx context.Context, o Options) error {
+	o.File = OutputPath(o)
+	o, err := byFile(o)
+	if err != nil {
+		return err
+	}
+	dialect, program := "mysql", "mysql"
+	switch o.Conn.Driver {
+	case config.MySQL, config.MariaDB:
+	case config.Postgres:
+		if o.Format == "custom" { // pg_restore leaves the database of an archive out unless it is told --create
+			return nil
+		}
+		dialect, program = "postgres", "psql"
+	default:
+		return nil
+	}
+	into := o.db()
+	if o.NewDatabase != "" {
+		into = o.NewDatabase
+	}
+	names, err := namedDatabases(ctx, o.File, dialect, o.Gzip)
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(o.File), err)
+	}
+	other := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == into })
+	if len(other) == 0 {
+		return nil
+	}
+	hint := "To restore it as it is, run it with the " + program + " program yourself."
+	if dialect == "mysql" && len(names) == 1 {
+		hint = "To restore it there, open " + names[0] + ", or give that name as the new database."
+	}
+	not := "not"
+	if len(other) < len(names) {
+		not = "not only"
+	}
+	return fmt.Errorf("%s chooses its own database: it would write to %s, %s to %s. %s", filepath.Base(o.File), listed(other), not, cmp.Or(into, "the open connection"), hint)
+}
+
+// lastNamed is the answer for the file that was read last: a restore asks when it is planned and when it runs.
+var lastNamed struct {
+	sync.Mutex
+	file  string // with the size and the time of the last change
+	names []string
+}
+
+func namedDatabases(ctx context.Context, file, dialect string, gz bool) ([]string, error) {
+	st, err := os.Stat(file)
+	if err != nil || !st.Mode().IsRegular() { // the tool says what is wrong with it
+		return nil, nil
+	}
+	key := fmt.Sprint(dialect, " ", st.Size(), " ", st.ModTime().UnixNano(), " ", file)
+	lastNamed.Lock()
+	known, names := lastNamed.file == key, lastNamed.names
+	lastNamed.Unlock()
+	if known {
+		return names, nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if gz {
+		if r, err = gzip.NewReader(f); err != nil {
+			return nil, err
+		}
+	}
+	if names, err = db.NamedDatabases(ctx, r, dialect); err != nil {
+		return nil, err
+	}
+	lastNamed.Lock()
+	lastNamed.file, lastNamed.names = key, names
+	lastNamed.Unlock()
+	return names, nil
 }
 
 // PlanNewDatabase is what has to run before a restore into the new database name. Nothing on MongoDB, where mongorestore
@@ -910,6 +1014,14 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	j := jobs[cmd]
 	delete(jobs, cmd)
 	jobsMu.Unlock()
+	if j != nil && j.safe != nil {
+		if err := j.safe(ctx); err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return fmt.Errorf("%w: %w", errNotRestored, err)
+		}
+	}
 	if j != nil && j.note != "" {
 		out(j.note)
 	}
