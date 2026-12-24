@@ -694,8 +694,7 @@ func (e *Editor) Undo() {
 	s := e.undo[len(e.undo)-1]
 	e.undo = e.undo[:len(e.undo)-1]
 	e.redo = append(e.redo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
-	e.lines, e.cur, e.lastKind = s.lines, s.cur, ""
-	e.dropSel()
+	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil // Vim's visual mode goes on (vimSel keeps it inside the text)
 	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()
@@ -709,8 +708,7 @@ func (e *Editor) Redo() {
 	s := e.redo[len(e.redo)-1]
 	e.redo = e.redo[:len(e.redo)-1]
 	e.undo = append(e.undo, editSnap{lines: append([]string(nil), e.lines...), cur: e.cur})
-	e.lines, e.cur, e.lastKind = s.lines, s.cur, ""
-	e.dropSel()
+	e.lines, e.cur, e.anchor, e.lastKind, e.blk = s.lines, s.cur, nil, "", nil
 	e.vim.joined = false
 	e.ac.open = false
 	e.markChanged()

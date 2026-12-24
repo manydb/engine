@@ -63,11 +63,11 @@ func TestSelectionAfterwards(t *testing.T) {
 		{"a block, select all", "ab\ncd", func(e *Editor) { e.toggleBlock(); key(e, "right", "ctrl+a") }, "ab\ncd", "ab\ncd"},
 		{"a block, find", "ab\ncd", func(e *Editor) { e.toggleBlock(); e.Find("d") }, "ab\ncd", "d"},
 		{"vim: visual, paste", "x", func(e *Editor) { e.extra("vim_mode"); key(e, "v"); paste(e) }, script, ""},
-		{"vim: visual, undo", "x", func(e *Editor) { e.extra("vim_mode"); paste(e); key(e, "V"); e.Undo() }, "x", ""},
 		{"vim: visual, click", "one two", func(e *Editor) { e.extra("vim_mode"); key(e, "v"); e.ClickAt(e.gutterW()+2, 0) }, "one two", ""},
 		{"vim: select all, i, type", "one", func(e *Editor) { e.extra("vim_mode"); key(e, "ctrl+a", "i"); typed(e, "a") }, "onea", ""},
 		{"vim: select all, o, type", "one", func(e *Editor) { e.extra("vim_mode"); key(e, "ctrl+a", "o"); typed(e, "a") }, "one\na", ""},
 		// what keeps a selection on purpose
+		{"vim: visual, undo", "x", func(e *Editor) { e.extra("vim_mode"); paste(e); key(e, "V"); e.Undo() }, "x", "x"}, // the mode goes on, [VL] is shown
 		{"select all", "one two", func(e *Editor) { key(e, "ctrl+a") }, "one two", "one two"},
 		{"find", "one two", func(e *Editor) { e.Find("two") }, "one two", "two"},
 		{"upper case", "one two", func(e *Editor) { e.Find("two"); e.transform("upper_case") }, "one TWO", "TWO"},
