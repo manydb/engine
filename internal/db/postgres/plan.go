@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -611,6 +612,37 @@ func partitionStays(o, n *db.TableDef) error {
 	case a.Parent != b.Parent || a.ParentSchema != b.ParentSchema || a.Bound != b.Bound:
 		return fmt.Errorf("it is the partition %s of %q here and %s of %q in the other schema: detach it, move the rows that no longer belong, and attach it again", a.Bound, a.Parent, b.Bound, b.Parent)
 	}
+	if from, to := parentNames(a.Inherits), parentNames(b.Inherits); !same(from, to) {
+		var do []string
+		for _, p := range from {
+			if !slices.Contains(to, p) {
+				do = append(do, "ALTER TABLE "+name+" NO INHERIT "+p)
+			}
+		}
+		for _, p := range to {
+			if !slices.Contains(from, p) {
+				do = append(do, "ALTER TABLE "+name+" INHERIT "+p)
+			}
+		}
+		if len(do) == 0 {
+			do = []string{"take them away with NO INHERIT and add them in that order"}
+		}
+		said := func(ps []string) string { return cmp.Or(strings.Join(ps, ", "), "no table") }
+		return fmt.Errorf("it inherits from %s here and from %s in the other schema: %s", said(from), said(to), strings.Join(do, "; "))
+	}
+	if len(a.Inherits) > 0 {
+		for _, c := range a.Inherited {
+			i := slices.IndexFunc(n.Columns, func(x db.Column) bool { return x.OrigName == c })
+			if i < 0 || !strings.EqualFold(n.Columns[i].Type, columnType(o, c)) {
+				return fmt.Errorf("column %q comes from %s, whose change is not in this plan", c, strings.Join(parentNames(a.Inherits), ", "))
+			}
+		}
+		for _, c := range b.Inherited {
+			if columnType(o, c) == "" {
+				return fmt.Errorf("column %q comes from %s, whose change is not in this plan", c, strings.Join(parentNames(a.Inherits), ", "))
+			}
+		}
+	}
 	for _, c := range n.Columns {
 		i := slices.IndexFunc(o.Columns, func(x db.Column) bool { return x.Name == c.OrigName })
 		if a.Parent != "" && (i < 0 || len(n.Columns) != len(o.Columns) || !strings.EqualFold(o.Columns[i].Type, c.Type)) {
@@ -621,6 +653,22 @@ func partitionStays(o, n *db.TableDef) error {
 		}
 	}
 	return nil
+}
+
+func parentNames(refs []db.ObjRef) []string {
+	out := make([]string, len(refs))
+	for i, r := range refs {
+		out[i] = qname(r.Schema, r.Name)
+	}
+	return out
+}
+
+// columnType is "" for a column that t does not have.
+func columnType(t *db.TableDef, name string) string {
+	if i := slices.IndexFunc(t.Columns, func(c db.Column) bool { return c.Name == name }); i >= 0 {
+		return t.Columns[i].Type
+	}
+	return ""
 }
 
 func planCreate(t *db.TableDef) ([]db.Statement, error) {
@@ -641,6 +689,9 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
 			return nil, fmt.Errorf("column %q needs a name and a type", c.Name)
 		}
+		if len(t.Partition.Inherits) > 0 && slices.Contains(t.Partition.Inherited, c.Name) { // what it has of its own there is a change of the table that is there then
+			continue
+		}
 		parts = append(parts, "  "+newColumnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
@@ -648,6 +699,9 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	}
 	for _, fk := range t.ForeignKeys {
 		parts = append(parts, "  "+fkSQL(fk))
+	}
+	if ps := t.Partition.Inherits; len(ps) > 0 {
+		by = " INHERITS (" + strings.Join(parentNames(ps), ", ") + ")" + by
 	}
 	out := []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " (\n" + strings.Join(parts, ",\n") + "\n)" + by)}
 	for _, ix := range t.Indexes {

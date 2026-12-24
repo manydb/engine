@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -50,7 +51,11 @@ func (t *queryTab) resultMenu() tea.Cmd {
 	}
 	t.focusResults = true
 	editable := t.editableResult() != nil
-	t.ws.a.pushMenu("Result menu", menus.Result, menus.Env{Editable: editable}, func(it menus.Item) tea.Cmd {
+	list := menus.Result
+	if t.rowsAway() != "" { // only what works on the chart or the message
+		list = slices.DeleteFunc(slices.Clone(list), func(it menus.Item) bool { return onRows[it.Action] })
+	}
+	t.ws.a.pushMenu("Result menu", list, menus.Env{Editable: editable}, func(it menus.Item) tea.Cmd {
 		switch it.Action {
 		case "pin":
 			rv.pinned = !rv.pinned

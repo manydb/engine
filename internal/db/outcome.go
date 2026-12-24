@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // unknownOutcome is the error of a COMMIT, or of a statement that commits itself, that was sent and not answered: the
@@ -165,6 +166,53 @@ func NothingSaved(err error) error { return nothingSaved{err} }
 func MayBePartial(sess Session, stmts []Statement, err error) bool {
 	return !Atomic(sess, stmts) && !errors.As(err, new(nothingSaved))
 }
+
+// TakeBack ends a batch on an engine that commits each statement by itself: stmts[i] failed with err, and the ones before it are
+// done. Those with an Undo are taken back, the last one first, so that a refused constraint does not cost the table the one it
+// was to replace. The error says what stays, and how to put back what could not be. run nil: it is not known what the server
+// did, so nothing is sent.
+func TakeBack(stmts []Statement, i int, err error, run func(undo string) error) error {
+	var stay []int
+	var lost []string
+	for j := i - 1; j >= 0; j-- {
+		undo := stmts[j].Undo
+		if undo != "" && run != nil {
+			e := run(undo)
+			if e == nil {
+				continue
+			}
+			undo += ";  -- " + strings.Join(strings.Fields(e.Error()), " ")
+		} else if undo != "" {
+			undo += ";"
+		}
+		if stay = append(stay, j); undo != "" {
+			lost = append(lost, undo)
+		}
+	}
+	if i == 0 {
+		return NothingSaved(fmt.Errorf("%w (nothing was changed)", err))
+	}
+	if len(stay) == 0 {
+		return NothingSaved(fmt.Errorf("%w (what was done before it is taken back: nothing was changed)", err))
+	}
+	slices.Reverse(stay)
+	text := fmt.Sprintf("%d of %d statements were already applied and stay applied", len(stay), len(stmts))
+	if n := i - len(stay); n > 0 {
+		text += fmt.Sprintf("; %d more taken back", n)
+	}
+	if len(lost) > 0 {
+		text += "; to undo them, run:\n" + strings.Join(lost, "\n")
+	}
+	return PartlyApplied(fmt.Errorf("%w (%s)", err, text), stay)
+}
+
+// CanTakeBack says whether one of stmts has an Undo.
+func CanTakeBack(stmts []Statement) bool {
+	return slices.ContainsFunc(stmts, func(st Statement) bool { return st.Undo != "" })
+}
+
+// UndoTime is how long one Undo may take: a constraint that is put back reads the whole table.
+const UndoTime = 5 * time.Minute
 
 // StatementError is the error of a statement someone wrote: that of a COMMIT is marked like CommitError does.
 func StatementError(dialect, stmt string, err error, answered func(error) bool) error {
