@@ -768,7 +768,7 @@ func (g guard) answered(stmts []db.Statement, reply string, none bool, err error
 }
 
 // retryFor is how long a commit is tried again because the keys were written to between its questions and its EXEC.
-var retryFor = 2 * time.Second
+var retryFor = 500 * time.Millisecond
 
 // commit sends the commands when all guards hold. WATCH aborts on any write to a key, also to a field that the commit does not touch,
 // so it is tried again as long as the guards hold. On a key that is written to all the time that may never succeed, least of all over

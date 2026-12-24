@@ -363,6 +363,7 @@ func TestPlanApply(t *testing.T) {
 
 	l := tmpKey(t, s, "list")
 	run(t, s, "RPUSH "+l+" x y z")
+	rowsOf(t, s, db.RowQuery{ObjRef: ref(l)})
 	apply(t, s,
 		db.Change{Kind: db.Update, ObjRef: ref(l), Key: kv("index", int64(0)), Set: kv("value", "X")},
 		db.Change{Kind: db.Insert, ObjRef: ref(l), Set: kv("value", "w")},
