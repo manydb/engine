@@ -134,6 +134,43 @@ func (t *queryTab) curResult() *resultView {
 	return nil
 }
 
+// detailGrid is the grid whose row the row-detail pane shows: the result on screen, nil when its rows are not.
+func (t *queryTab) detailGrid() *Grid {
+	if rv := t.curResult(); rv != nil && rv.grid != nil && !t.hideResults && t.rowsAway() == "" {
+		return rv.grid
+	}
+	return nil
+}
+
+func (t *queryTab) Detail() []string {
+	if g := t.detailGrid(); g != nil {
+		return rowDetail(g)
+	}
+	return nil
+}
+
+func (t *queryTab) DetailCol() int {
+	if g := t.detailGrid(); g != nil {
+		return g.col
+	}
+	return 0
+}
+
+func (t *queryTab) DetailInfo() string {
+	if g := t.detailGrid(); g != nil {
+		return detailInfo(g, t.curResult().cols)
+	}
+	return ""
+}
+
+func (t *queryTab) DetailKey(key string) tea.Cmd {
+	g := t.detailGrid()
+	if g == nil {
+		return nil
+	}
+	return detailKey(t.ws, g, key, func() tea.Cmd { return t.resultOnly("quick_look") }, func() tea.Cmd { return searchField(t.ws, g) })
+}
+
 func (t *queryTab) editableResult() *resultView {
 	if rv := t.curResult(); rv != nil && rv.grid != nil && rv.grid.Editable && rv.ref != nil {
 		return rv

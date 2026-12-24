@@ -1106,6 +1106,14 @@ func (t *queryTab) copyOut(text, what string) tea.Cmd {
 	return t.ws.a.copyCells(t.curResult().grid, text, what)
 }
 
+func (t *queryTab) copyColumn(rv *resultView) tea.Cmd {
+	more := ""
+	if rv.trunc {
+		more = "the query returns more"
+	}
+	return t.ws.a.copyColumn(rv.grid, more)
+}
+
 func (t *queryTab) Action(name string) (bool, tea.Cmd) {
 	t.ed.ac.open = false // the list belongs to the typing before the prefix key; "complete" opens it again
 	if ok, cmd := t.resultAction(name); ok {

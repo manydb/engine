@@ -1089,7 +1089,19 @@ func csvJoin(cells []string) string {
 			out[i] = q + c + q
 		}
 	}
+	if len(out) == 1 && out[0] == "" { // an empty line is no row when it is read again
+		q := orDefault(copyCSV.Quote, `"`)
+		out[0] = q + q
+	}
 	return strings.Join(out, d) + lb
+}
+
+// csvCell is v of a column of type typ as the CSV export writes it: NULL is [csv] null_as, a number has [csv] decimal.
+func csvCell(v any, typ string) string {
+	if v == nil || db.IsNull(v) {
+		return copyCSV.NullAs
+	}
+	return export.CSVDecimal(copyCSV, typ, v, clipCell(v))
 }
 
 // clipCell is the clipboard text of v with spreadsheet formulas defused. It decides on the value: numbers
@@ -1165,7 +1177,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec, held = append(rec, clipCell(cell(r, c))), append(held, clipHeld(cell(r, c)))
+				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(csvJoin(rec))
 			recs = append(recs, held)

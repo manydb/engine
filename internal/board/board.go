@@ -252,6 +252,20 @@ func ExportPanel(ctx context.Context, sess db.Session, b Board, p Panel, vals ma
 	return r.Result, r.Err
 }
 
+// ExportLimit is how many rows an exporter panel reads into memory, in both UIs.
+var ExportLimit = 100000
+
+// ExportRows is ExportPanel for a file: up to ExportLimit rows, whatever the row limit of the connection is. Truncated says
+// for certain whether the query returns more, and then the file must say so.
+func ExportRows(ctx context.Context, sess db.Session, b Board, p Panel, vals map[string]string) (*db.Result, error) {
+	res, err := ExportPanel(ctx, sess, b, p, vals, ExportLimit+1) // one more than wanted tells a full result from a cut one
+	if err == nil && res != nil && len(res.Rows) > ExportLimit {
+		res.Rows, res.Truncated = res.Rows[:ExportLimit], true
+		res.Docs = res.Docs[:min(len(res.Docs), ExportLimit)]
+	}
+	return res, err
+}
+
 // DropdownLimit caps the options a query-backed dropdown loads. Exactly this many options means the list was
 // cut short, and the UIs should say so.
 const DropdownLimit = 5000
