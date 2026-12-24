@@ -52,3 +52,37 @@ func TestTextIDsAreQuoted(t *testing.T) {
 		t.Error("the result was changed")
 	}
 }
+
+// engine#1129: the note names every field with a text that is not UTF-8, also one that no document of the first page has.
+func TestDocumentsNoteNotUTF8(t *testing.T) {
+	page := func(name string, v any, doc string) *db.Result {
+		return &db.Result{Columns: []db.ResultColumn{{Name: "_id", Type: "int32"}, {Name: name}}, Rows: [][]any{{int64(1), v}}, Docs: []string{doc}}
+	}
+	const in = `{"s":"\u005c\u0078ff"}`
+	for format, want := range map[Format]string{
+		"json":    `Written as \x and hex digits, because the text is not UTF-8: a (1 value), b (1 value), top (1 value)`,
+		"csv":     `Written as \x and hex digits, because the text is not UTF-8: a (1 value)`, // a table's columns are known before (see spool)
+		"parquet": `Written as \x and hex digits, because the text is not UTF-8: a (1 value)`,
+	} {
+		var notes []string
+		var b strings.Builder
+		s, err := open(&b, Options{Format: format, Dialect: "mongo", Note: func(n string) { notes = append(notes, n) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, res := range []*db.Result{page("a", in, `{"_id":1,"a":`+in+`}`), page("b", in, `{"_id":1,"b":`+in+`}`), page("top", "\xff", `{"_id":1,"top":"\u005c\u0078ff"}`)} {
+			if format == "parquet" {
+				res = docCells(res, "mongo")
+			}
+			if err := s.add(res); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.finish(); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(notes, "|") != want {
+			t.Errorf("%s: %q", format, notes)
+		}
+	}
+}

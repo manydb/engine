@@ -317,6 +317,16 @@ func pkOf(t *db.TableDef) []string {
 }
 
 func (s *Session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
+	out, err := s.planTable(old, new)
+	if err != nil || s.E.PlanSettings == nil || new.Settings == nil || old != nil && (old.Settings == nil || !new.Exact) {
+		return out, err
+	}
+	n := *new
+	n.Schema = cmp.Or(n.Schema, s.CurrentSchema())
+	return s.E.PlanSettings(s, old, &n, out)
+}
+
+func (s *Session) planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if s.E.Caps.NoDesign {
 		return nil, fmt.Errorf("%s has no table designer: use a statement in the editor", s.E.Label)
 	}

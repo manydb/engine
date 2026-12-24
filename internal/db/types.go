@@ -507,6 +507,7 @@ type Statement struct {
 	Row      *InsertRow  `json:"-"` // set on a planned insert: see JoinRows
 	Change   int         `json:"-"` // which of the changes given to Plan it is for, counted from 1; 0 = it is for none
 	Undo     string      `json:"-"` // on an engine that keeps what is done when a later statement fails: takes this one back (see TakeBack)
+	Empties  []string    `json:"-"` // set on a truncate that cascades: the other tables it empties, as text with their row counts
 	Convert  *Conversion `json:"-"` // set on a planned change of a column's type where the server does not check the values first (ClickHouse)
 }
 

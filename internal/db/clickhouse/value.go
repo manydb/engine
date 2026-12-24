@@ -72,7 +72,7 @@ func normalize(v any, typ string) any {
 		enc := json.NewEncoder(&b)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(jsonValue(rv, typ)); err == nil {
-			return strings.TrimSuffix(b.String(), "\n")
+			return db.HeldJSON(strings.TrimSuffix(b.String(), "\n"))
 		}
 	}
 	return fmt.Sprint(rv.Interface())
@@ -88,7 +88,8 @@ func unwrap(t time.Time, typ string) time.Time {
 }
 
 // jsonValue is a container's value as encoding/json should write it: Array(UInt8) as numbers (Go sees bytes and would
-// write base64), dates the way the grid shows them, and whole numbers too big for JSON readers as text.
+// write base64), dates the way the grid shows them, whole numbers too big for JSON readers as text, and a text that is not
+// UTF-8 held for db.HeldJSON.
 func jsonValue(rv reflect.Value, typ string) any {
 	for rv.IsValid() && (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) {
 		if rv.IsNil() {
@@ -144,6 +145,8 @@ func jsonValue(rv reflect.Value, typ string) any {
 		if f := rv.Float(); math.IsNaN(f) || math.IsInf(f, 0) { // not JSON numbers
 			return fmt.Sprint(f)
 		}
+	case reflect.String:
+		return db.HoldText(rv.String())
 	}
 	return rv.Interface()
 }
@@ -236,6 +239,14 @@ func keyValue(col, typ string, v any) any {
 		if strings.Contains(t, "Nullable(") && (strings.Contains(t, "Tuple(") || strings.Contains(t, "Nested(")) { // a tuple with a NULL equals nothing
 			as, end = "toString(", ")"
 		}
+		if db.HasNotUTF8(x) { // JSONExtract would read the hex digits
+			if e, ok := db.ClickHouseNested(t, x); ok {
+				if strings.HasPrefix(t, "Map(") {
+					return db.Match{Pre: as + "mapSort(" + q + ")" + end + " = " + as + "mapSort(" + string(e) + ")" + end}
+				}
+				return db.Match{Pre: as + q + end + " = " + as + string(e) + end}
+			}
+		}
 		get := ", " + dialect.Literal(t) + ")" + end
 		if strings.HasPrefix(t, "Map(") { // the client reads a map without its order
 			if m, ok := mapExpr(t, x); ok {
@@ -282,6 +293,9 @@ func cellValue(typ string, v any, serverZone func() *time.Location) any {
 		return timeText(baseType(typ), d, serverZone)
 	}
 	s, ok := v.(string)
+	if e, typed := db.ClickHouseNested(baseType(typ), s); typed {
+		return e
+	}
 	if t := baseType(typ); !ok || !isContainer(t) || !json.Valid([]byte(s)) || strings.HasPrefix(t, "Tuple(") && strings.HasPrefix(strings.TrimSpace(s), "{") {
 		return v
 	} else if m, ok := mapExpr(t, s); ok {

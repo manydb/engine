@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -191,7 +192,33 @@ func (w *Workspace) planThen(plan func(sess db.Session) ([]db.Statement, error),
 
 // planExec prepares statements that come from no tab and sends them.
 func (w *Workspace) planExec(plan func(sess db.Session) ([]db.Statement, error), then func(err error) tea.Cmd) tea.Cmd {
-	return w.planThen(plan, func(stmts []db.Statement) tea.Cmd { return w.execute(stmts, then) })
+	return w.planThen(plan, func(stmts []db.Statement) tea.Cmd {
+		return w.askEmptied(stmts, func() tea.Cmd { return w.execute(stmts, then) })
+	})
+}
+
+// askEmptied names the tables that a truncate empties besides the one that was asked for, unless safe mode is about to show the
+// statements, which name them too. Its password form shows only the first few.
+func (w *Workspace) askEmptied(stmts []db.Statement, run func() tea.Cmd) tea.Cmd {
+	var also []string
+	for _, st := range stmts {
+		for _, t := range st.Empties {
+			if !slices.Contains(also, t) {
+				also = append(also, t)
+			}
+		}
+	}
+	if confirm, password := w.level.Gate(false); len(also) == 0 || confirm && !password || w.conn.ReadOnly {
+		return run()
+	}
+	o := w.origin(w.sess)
+	w.a.push(&confirmDlg{title: "Also empty " + plural(len(also), "table") + "?", lines: append([]string{"Cascade empties these too, because they refer to the truncated table:"}, also...), yes: "Truncate all", danger: true, onYes: func() tea.Cmd {
+		if why := o.moved(); why != "" {
+			return w.a.fail(errors.New("nothing was sent: " + why))
+		}
+		return run()
+	}})
+	return nil
 }
 
 // planAdmin is planExec for one operation on a database, a schema or an object.

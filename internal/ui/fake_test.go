@@ -35,6 +35,7 @@ type fakeSession struct {
 	mu               sync.Mutex
 	rows             [][]any
 	applied          [][]db.Statement
+	empties          []string // of the statements of PlanAdmin
 	noEstimate       bool
 	execs            []string
 	dialect          string
@@ -321,7 +322,7 @@ func (f *fakeSession) Exec(ctx context.Context, stmt string, limit int) (*db.Res
 func (f *fakeSession) Plan(ch []db.Change) ([]db.Statement, error) { return db.PlanSQL(db.PG, ch) }
 func (f *fakeSession) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	f.adminOpts = append(f.adminOpts, opts)
-	return []db.Statement{{Text: fmt.Sprintf("-- %s %s", op, ref.Name)}}, nil
+	return []db.Statement{{Text: fmt.Sprintf("-- %s %s", op, ref.Name), Empties: f.empties}}, nil
 }
 func (f *fakeSession) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 	f.lastOld, f.lastNew = old, new

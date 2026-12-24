@@ -266,6 +266,48 @@ func TestChecksDuckDB(t *testing.T) {
 	}
 }
 
+// #971: comments of tables and columns, also of a table that is made again for another change.
+func TestCommentsDuckDB(t *testing.T) {
+	if _, err := osexec.LookPath("duckdb"); err != nil {
+		t.Skip("no duckdb tool")
+	}
+	forms := []string{"", "COMMENT ON TABLE %[1]s IS 'it''s; -- one'; COMMENT ON COLUMN %[1]s.\"a \"\"b\" IS 'a'", "COMMENT ON TABLE %[1]s IS E'two\nlines'; COMMENT ON COLUMN %[1]s.id IS 'key'; COMMENT ON COLUMN %[1]s.v IS 'v'"}
+	const table = `CREATE TABLE %[1]s (id INT PRIMARY KEY, "a ""b" INT, v %[2]s%[3]s); CREATE INDEX %[1]s_v ON %[1]s (v); `
+	from, to := "", ""
+	for i, a := range forms {
+		for k, b := range forms {
+			if k != (i+1)%3 { // each statement starts the duckdb tool
+				continue
+			}
+			for _, typ := range []string{"INT", "BIGINT"} { // another type for an indexed column moves the rows
+				n := fmt.Sprintf("t%d%d%s", i, k, typ)
+				from += fmt.Sprintf(table+a+"; INSERT INTO %[1]s VALUES (1, 2, 3); ", n, "INT", "")
+				to += fmt.Sprintf(table+b+"; ", n, typ, ", more INT")
+				if k == 1 {
+					to += "COMMENT ON COLUMN " + n + ".more IS 'more'; "
+				}
+			}
+		}
+		from += fmt.Sprintf(table+a+"; ", fmt.Sprint("gone", i), "INT", "")
+		to += fmt.Sprintf(table+a+"; ", fmt.Sprint("new", i), "INT", "")
+	}
+	from += "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT REFERENCES p); COMMENT ON TABLE p IS 'p'; INSERT INTO p VALUES (1); INSERT INTO c VALUES (1)"
+	to += "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT REFERENCES p); COMMENT ON COLUMN p.id IS 'p'; COMMENT ON TABLE c IS 'c'"
+	a, b := openFile(t, config.DuckDB, from), openFile(t, config.DuckDB, to)
+	const rows, notes = `SELECT * FROM t12BIGINT UNION ALL SELECT id, id, id FROM c`, `SELECT table_name, '' AS c, comment FROM duckdb_tables() WHERE comment IS NOT NULL UNION ALL SELECT table_name, column_name, comment FROM duckdb_columns() WHERE comment IS NOT NULL AND NOT internal ORDER BY 1, 2`
+	was, notesWere := fmt.Sprint(exec(t, a, rows).Rows), fmt.Sprint(exec(t, a, notes).Rows)
+	m := thereAndBack(t, a, b, "main", "main")
+	if now, n := fmt.Sprint(exec(t, a, rows).Rows), fmt.Sprint(exec(t, a, notes).Rows); now != was || n != notesWere || len(m.Left) > 0 {
+		t.Errorf("%s\n%s\nwant %s\n%s %q", now, n, was, notesWere, m.Left)
+	}
+	if err := a.Apply(context.Background(), statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(exec(t, a, notes).Rows), fmt.Sprint(exec(t, b, notes).Rows); got != want {
+		t.Errorf("comments are %s\nwant %s", got, want)
+	}
+}
+
 // #970: a generated column was planned as one with a default, and a collation only named.
 func TestGeneratedColumnsAndCollationsDuckDB(t *testing.T) {
 	if _, err := osexec.LookPath("duckdb"); err != nil {
