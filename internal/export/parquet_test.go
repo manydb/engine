@@ -278,7 +278,7 @@ func TestSpoolKeepsValues(t *testing.T) {
 	}
 	defer s.close()
 	at := time.Date(1700, 1, 2, 3, 4, 5, 123456789, time.FixedZone("", -(3*3600+30*60)))
-	vals := []any{nil, int64(math.MinInt64), uint64(math.MaxUint64), math.Inf(-1), true, false, "", "é\x00", []byte{}, []byte{0, 255}, json.Number("1e400"), at, db.Day(at), db.Null, strings.Repeat("x", 200_000), int64(7)}
+	vals := []any{nil, int64(math.MinInt64), uint64(math.MaxUint64), math.Inf(-1), true, false, "", "é\x00", []byte{}, []byte{0, 255}, json.Number("1e400"), at, db.Day(at), db.Null, strings.Repeat("x", 200_000), docCell{V: "5", J: `{"$numberDecimal":"5"}`, K: pqDecimal}, docCell{V: []byte{}, K: pqBytes}, int64(7)}
 	for _, v := range vals {
 		if err := s.put(v); err != nil {
 			t.Fatal(err)

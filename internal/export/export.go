@@ -223,6 +223,9 @@ func Table(ctx context.Context, sess db.Session, ref db.ObjRef, filters db.Filte
 // a number or the like stands in quotes (see db.IDText).
 func quoteIDs(res *db.Result, o Options) *db.Result {
 	at := slices.IndexFunc(res.Columns, func(c db.ResultColumn) bool { return c.Name == "_id" })
+	if o.Format == "parquet" {
+		res = docCells(res, o.Dialect)
+	}
 	if !o.table || at < 0 || o.Dialect != "mongo" || o.Format != "csv" && o.Format != "parquet" {
 		return res
 	}
@@ -230,7 +233,11 @@ func quoteIDs(res *db.Result, o Options) *db.Result {
 	out := *res
 	out.Rows = slices.Clone(res.Rows)
 	for k, r := range res.Rows {
-		s, ok := r[at].(string)
+		d, wrapped := r[at].(docCell)
+		if !wrapped {
+			d.V = r[at]
+		}
+		s, ok := d.V.(string)
 		if !ok {
 			continue
 		}
@@ -240,7 +247,9 @@ func quoteIDs(res *db.Result, o Options) *db.Result {
 		}
 		if q := db.IDText(s, null); text && q != s {
 			r = slices.Clone(r)
-			r[at], out.Rows[k] = q, r
+			if r[at], out.Rows[k] = q, r; wrapped {
+				r[at] = docCell{V: q, J: jsonText(s), K: d.K}
+			}
 		}
 	}
 	return &out
