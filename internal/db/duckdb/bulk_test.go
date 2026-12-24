@@ -64,7 +64,7 @@ func TestBulkStoresWhatSingleRowsStore(t *testing.T) {
 	answers := map[string][][]any{}
 	var list []string
 	for _, tbl := range []string{"single", "bulk"} {
-		exec("CREATE TABLE "+tbl+" ("+strings.Join(defs, ", ")+")")
+		exec("CREATE TABLE " + tbl + " (" + strings.Join(defs, ", ") + ")")
 		var changes []db.Change
 		for i := 0; i < 300; i++ {
 			set := []db.KeyVal{{Col: "id", Val: fmt.Sprint(i)}}
