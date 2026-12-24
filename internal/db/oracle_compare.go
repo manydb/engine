@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var oracleCompared = map[string]bool{"CLOB": true, "NCLOB": true, "BLOB": true, "XMLTYPE": true, "JSON": true}
+var oracleCompared = map[string]bool{"CLOB": true, "NCLOB": true, "BLOB": true, "XMLTYPE": true, "JSON": true, "VECTOR": true}
 
 // OracleCompare writes col op param for a column of a type that Oracle does not compare with an operator. ok is false for
 // every other type.
@@ -17,6 +17,8 @@ func OracleCompare(typ, col, op, param string) (cond string, ok bool) {
 		return "DBMS_LOB.COMPARE(" + col + ", TO_" + typ + "(" + param + ")) " + op + " 0", true
 	case "XMLTYPE": // as its text, the way a cell is read
 		return "DBMS_LOB.COMPARE(XMLSERIALIZE(CONTENT " + col + " AS CLOB), TO_CLOB(" + param + ")) " + op + " 0", true
+	case "VECTOR": // as its text too
+		return "DBMS_LOB.COMPARE(FROM_VECTOR(" + col + " RETURNING CLOB), TO_CLOB(" + param + ")) " + op + " 0", true
 	case "JSON":
 		switch op {
 		case "=":

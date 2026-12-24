@@ -93,7 +93,7 @@ func LimitStatement(dialect, stmt string, n int) (string, bool) {
 var Unsortable = map[string][]string{
 	"postgres": {"json", "jsonpath", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "cid", "xid", "aclitem", "pg_snapshot", "txid_snapshot"},
 	"mssql":    {"text", "ntext", "image", "xml", "json", "geography", "geometry"},
-	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry"},
+	"oracle":   {"clob", "nclob", "blob", "bfile", "long", "long raw", "xmltype", "json", "sdo_geometry", "vector", "anydata"},
 	"athena":   {"map", "array", "struct", "uniontype"},
 	"influxql": {"tag", "float", "integer", "unsigned", "boolean", "string"}, // only time
 }
