@@ -393,6 +393,22 @@ func TestReadOnlyEngineRefusesActions(t *testing.T) {
 	}
 }
 
+// TestParityParamFormats: both pickers offer the same formats in the same order, which is also the order C-d M-v tries them in.
+func TestParityParamFormats(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "VariablesDialog.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`PARAM_FORMATS: .*`).Find(src)
+	var web []string
+	for _, m := range regexp.MustCompile(`\['([a-z]+)',`).FindAllSubmatch(line, -1) {
+		web = append(web, string(m[1]))
+	}
+	if !slices.Equal(web, paramFormats) {
+		t.Errorf("the browser offers %q, the terminal %q", web, paramFormats)
+	}
+}
+
 // TestParityCompletionSpace: [editor] add_space puts a space after the same kinds of entries in both UIs.
 func TestParityCompletionSpace(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join(websrc.Dir(t, filepath.Join("..", "..")), "src", "components", "query", "Completion.ts"))
