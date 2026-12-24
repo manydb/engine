@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -516,6 +517,22 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 		if coll[c.Name] != "" {
 			c.Type += " COLLATE " + coll[c.Name]
 		}
+		identity := strings.HasSuffix(c.Extra, "AS IDENTITY")
+		if identity { // how the server numbers the rows
+			seq, err := s.strings(ctx, `SELECT pg_get_serial_sequence($1, $2)`, qn, c.Name)
+			if err != nil {
+				return "", err
+			}
+			for _, sq := range seq {
+				_, opts, err := s.sequenceOptions(ctx, sq)
+				if err != nil {
+					return "", err
+				}
+				if opts != "" {
+					c.Extra += " (" + opts + ")"
+				}
+			}
+		}
 		parts = append(parts, "  "+columnSQL(c))
 		if c.Extra != "serial" {
 			continue
@@ -526,7 +543,14 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 			return "", err
 		}
 		for _, sq := range seq {
-			pre = append(pre, "CREATE SEQUENCE IF NOT EXISTS "+sq+";")
+			typ, opts, err := s.sequenceOptions(ctx, sq)
+			if err != nil {
+				return "", err
+			}
+			if typ != "" && typ != "bigint" {
+				opts = strings.TrimSpace("AS " + typ + " " + opts)
+			}
+			pre = append(pre, strings.TrimSpace("CREATE SEQUENCE IF NOT EXISTS "+sq+" "+opts)+";")
 			post = append(post, "ALTER SEQUENCE "+sq+" OWNED BY "+qn+"."+ident(c.Name)+";")
 		}
 	}
@@ -670,11 +694,58 @@ func (s *session) comments(ctx context.Context, qn string) ([]string, error) {
 	return out, nil
 }
 
+// sequenceOptions is the type of a sequence, given by its quoted name, and what its definition says beyond the defaults.
+func (s *session) sequenceOptions(ctx context.Context, name string) (typ, opts string, err error) {
+	known, err := s.strings(ctx, `SELECT 'yes' WHERE to_regclass('pg_catalog.pg_sequences') IS NOT NULL`)
+	if err != nil || len(known) == 0 { // before PostgreSQL 10, as in Greenplum 6
+		return "", "", err
+	}
+	var parts []string
+	err = s.query(ctx, `SELECT `+sequenceType+`, q.start_value, q.increment_by, q.min_value, q.max_value, q.cache_size, q.cycle FROM pg_sequences q
+		JOIN pg_namespace n ON n.nspname = q.schemaname JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = q.sequencename WHERE c.oid = $1::regclass`, []any{name}, func(r pgx.Rows) error {
+		var start, inc, lo, hi, cache int64
+		var cycle bool
+		if err := r.Scan(&typ, &start, &inc, &lo, &hi, &cache, &cycle); err != nil {
+			return err
+		}
+		top := map[string]int64{"smallint": math.MaxInt16, "integer": math.MaxInt32}[typ]
+		if top == 0 {
+			top = math.MaxInt64
+		}
+		first, last := int64(1), top
+		if inc < 0 {
+			first, last = -top-1, -1
+		}
+		begin := lo
+		if inc < 0 {
+			begin = hi
+		}
+		for _, o := range []struct {
+			on   bool
+			text string
+		}{{inc != 1, fmt.Sprintf("INCREMENT BY %d", inc)}, {lo != first, fmt.Sprintf("MINVALUE %d", lo)}, {hi != last, fmt.Sprintf("MAXVALUE %d", hi)},
+			{start != begin, fmt.Sprintf("START WITH %d", start)}, {cache != 1, fmt.Sprintf("CACHE %d", cache)}, {cycle, "CYCLE"}} {
+			if o.on {
+				parts = append(parts, o.text)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("sequence %s: %w", name, err)
+	}
+	return typ, strings.Join(parts, " "), nil
+}
+
+// sequenceType is the name of a sequence's type in pg_sequences: the text of a regtype is its name on PostgreSQL and its number
+// on CockroachDB.
+const sequenceType = `format_type(data_type::oid, NULL)`
+
 func (s *session) sequenceDDL(ctx context.Context, ref db.ObjRef, qn string) (string, error) {
 	var typ string
 	var start, inc, lo, hi, cache int64
 	var cycle, found bool
-	err := s.query(ctx, `SELECT data_type::text, start_value, increment_by, min_value, max_value, cache_size, cycle
+	err := s.query(ctx, `SELECT `+sequenceType+`, start_value, increment_by, min_value, max_value, cache_size, cycle
 		FROM pg_sequences WHERE schemaname = $1 AND sequencename = $2`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
 		found = true
 		return r.Scan(&typ, &start, &inc, &lo, &hi, &cache, &cycle)
