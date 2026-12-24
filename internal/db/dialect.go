@@ -56,6 +56,11 @@ type Dialect struct {
 	json map[string]string
 	// unsorted are the PostgreSQL columns of a type without an order: they are sorted by their text.
 	unsorted map[string]bool
+	// nested are the types of the columns whose values have parts (arrays, maps, tuples, structs, PostgreSQL's composites), or
+	// no comparison at all (PostgreSQL's xml and point): a value is compared with what their cells show.
+	nested map[string]string
+	// shown are the expressions for the text that cells show, of the columns where CastText gives another.
+	shown map[string]string
 	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.
 	number map[string]string
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
