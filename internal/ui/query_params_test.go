@@ -120,7 +120,7 @@ func TestVariablesRunsWhatItAsksFor(t *testing.T) {
 		{"no parameter at the cursor", "current", "", 2, "", 0},
 		{"selection", "current", "select :n", 0, "select 7", 1},
 		{"selection with run_default all", "all", "select :n", 0, "select 7", 1},
-		{"all", "all", "", 1, "delete from a where id = 7|select 7|delete from b", 2},
+		{"all", "all", "", 1, "delete from a where id = '7'|select 7|delete from b", 2},
 	} {
 		h := newHarness(t, func(_ *config.Connection, cfg *config.Config) { cfg.Editor.RunDefault = c.def })
 		h.connect()
