@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"manydb/internal/db"
@@ -70,12 +72,12 @@ func readDocument(text string) (d document, err error) {
 	return d, nil
 }
 
-// docDiff is dataDiff for documents: it compares every field that either side has, with its type (1 is not "1"), and an
+// docDiff is dataDiff for documents: it compares every field that either side has, as the engine stores it (sameValue), and an
 // insert or an update writes a value as the other document holds it. The order of the fields does not count, as an update
 // cannot change it. The statements name a document by its primary key, whatever pk matched it, and that key never changes: a
 // document matched by another field keeps its own. Most of these engines take nothing back, so the deletes go last: when the
 // server refuses a new document, everything is still there. left is told what is masked.
-func docDiff(from, to *db.Result, pk []string, cols []db.Column, left *Unseen) ([]db.Change, error) {
+func docDiff(from, to *db.Result, pk []string, dialect string, cols []db.Column, left *Unseen) ([]db.Change, error) {
 	ids := primaryKey(cols)
 	if len(ids) == 0 {
 		ids = pk
@@ -96,7 +98,7 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column, left *Unseen) (
 				if !ok {
 					return nil, nil, nil, fmt.Errorf("a document has no field %q, so it cannot be compared; choose a key that every document has", k)
 				}
-				key = append(key, v)
+				key = append(key, normal(dialect, v))
 			}
 			for _, k := range slices.Concat(pk, ids) {
 				if maskedIn(k, d.fields[k]) != nil {
@@ -133,7 +135,7 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column, left *Unseen) (
 			if !has {
 				return "", false // the server makes it
 			}
-			id += v + "\x01"
+			id += normal(dialect, v) + "\x01"
 		}
 		return id, true
 	}
@@ -165,12 +167,12 @@ func docDiff(from, to *db.Result, pk []string, cols []db.Column, left *Unseen) (
 			if m := maskedIn(n, d.fields[n]); m != nil {
 				hidden = true
 				left.add(&left.Columns, m...)
-				if matched && (!ok || v != d.fields[n]) {
+				if matched && (!ok || !sameValue(dialect, v, d.fields[n])) {
 					left.add(&left.Differ, n)
 				}
 				continue
 			}
-			if !ok || v != d.fields[n] {
+			if !ok || !sameValue(dialect, v, d.fields[n]) {
 				c.Set = append(c.Set, db.KeyVal{Col: n, Val: db.DocValue(d.fields[n])})
 			}
 		}
@@ -213,4 +215,102 @@ func errTaken(pk, ids []string, d, holder document) error {
 		return strings.Join(out, ", ")
 	}
 	return fmt.Errorf("the document with %s cannot be added: its %s belongs to the document with %s, which stays; leave the key columns empty to match by %s", show(d, pk), show(d, ids), show(holder, pk), strings.Join(ids, ", "))
+}
+
+// sameValue says whether two fields hold the same value with the same type. 1 is not "1", nor is a MongoDB int the double 1.0.
+// The driver writes the text of a MongoDB value itself, and the order inside a nested document counts there.
+func sameValue(dialect, a, b string) bool {
+	return a == b || dialect != "mongo" && normal(dialect, a) == normal(dialect, b)
+}
+
+// normal is one text for the JSON of all values that dialect takes for equal: Elasticsearch keeps a document as the client
+// wrote it, spaces included, and a DynamoDB set comes in any order. Of a MongoDB value it is what makes a key: 1 is there
+// the same _id as NumberLong(1) and 1.0.
+func normal(dialect, text string) string {
+	text = strings.TrimSpace(text)
+	switch {
+	case text == "":
+	case text[0] == '{':
+		d, err := readDocument(text)
+		if err != nil {
+			return text
+		}
+		if len(d.names) == 1 {
+			v := d.fields[d.names[0]]
+			switch n := d.names[0]; {
+			case dialect == "mongo" && slices.Contains([]string{"$numberInt", "$numberLong", "$numberDouble", "$numberDecimal"}, n):
+				var number string
+				if json.Unmarshal([]byte(v), &number) == nil {
+					return decimal(number)
+				}
+			case dialect == "partiql" && slices.Contains([]string{"$ss", "$ns", "$bs"}, n):
+				if es, err := elements(dialect, v); err == nil {
+					slices.Sort(es)
+					return n + "[" + strings.Join(es, ",") + "]"
+				}
+			}
+		}
+		if dialect != "mongo" {
+			slices.Sort(d.names)
+		}
+		var out []string
+		for _, n := range d.names {
+			name, _ := json.Marshal(n)
+			out = append(out, string(name)+":"+normal(dialect, d.fields[n]))
+		}
+		return "{" + strings.Join(out, ",") + "}"
+	case text[0] == '[':
+		if es, err := elements(dialect, text); err == nil {
+			return "[" + strings.Join(es, ",") + "]"
+		}
+	case text[0] == '"':
+		var v string
+		if json.Unmarshal([]byte(text), &v) == nil {
+			out, _ := json.Marshal(v)
+			return string(out)
+		}
+	case text[0] == '-' || text[0] >= '0' && text[0] <= '9':
+		if dialect != "elasticsearch" {
+			return decimal(text)
+		}
+		if !strings.ContainsAny(text, ".eE") {
+			return text
+		}
+		if f, err := strconv.ParseFloat(text, 64); err == nil { // an update writes a fraction as a double: 1e3 becomes 1000.0, and stays apart from 1000
+			return strconv.FormatFloat(f, 'e', -1, 64)
+		}
+	}
+	return text
+}
+
+func elements(dialect, text string) (out []string, err error) {
+	var vs []json.RawMessage
+	err = json.Unmarshal([]byte(text), &vs)
+	for _, v := range vs {
+		out = append(out, normal(dialect, string(v)))
+	}
+	return out, err
+}
+
+var decimalRe = regexp.MustCompile(`^([+-]?)(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$`)
+
+// decimal is one text for a number however it is written: 1, 1.0 and 10E-1 are 1e0. No digit is lost, as it would be in a float64.
+func decimal(text string) string {
+	m := decimalRe.FindStringSubmatch(text)
+	if m == nil { // NaN, Infinity
+		return text
+	}
+	exp := 0
+	if m[4] != "" {
+		var err error
+		if exp, err = strconv.Atoi(m[4]); err != nil {
+			return text
+		}
+	}
+	digits := strings.TrimLeft(m[2]+m[3], "0")
+	if digits == "" {
+		return "0"
+	}
+	short := strings.TrimRight(digits, "0")
+	return strings.TrimPrefix(m[1], "+") + short + "e" + strconv.Itoa(exp-len(m[3])+len(digits)-len(short))
 }

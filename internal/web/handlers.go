@@ -721,6 +721,7 @@ type execItem struct {
 	resultJSON
 	more []execItem // the results after the first one of a statement that answers with several
 	halt bool       // the statement that failed decides where the ones after it look for their tables
+	note string     // what was done about a failure (db.DropFailedCopy)
 }
 
 // after ends statement i of n: it adds what the reader has to know, and answers whether the rest is left out.
@@ -731,11 +732,14 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 		}
 		return false
 	}
-	if it.halt && i < n-1 {
+	stop = it.halt && i < n-1
+	if stop {
 		it.Error += "\n" + db.NotRun(ss.o.Sess.Caps().Dialect, it.Stmt, n-1-i)
-		return true
 	}
-	return ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
+	if it.note != "" {
+		it.Error += "\n" + it.note
+	}
+	return stop || ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
 }
 
 // execPrep decodes an exec request and does everything before the first statement runs:
@@ -745,6 +749,7 @@ type execRun struct {
 	tab    string // the query tab that may keep cursors open, "" = none
 	pin    string
 	auto   bool
+	before string     // the statement of this run that was sent last
 	secret bool       // the tab begins with "-- sensitive": the history does not keep its statements
 	name   string     // of this run, from the page: it asks for the run's note under it
 	late   *lateRun   // set by startRun
@@ -919,6 +924,7 @@ func (ss *session) execOne(r *http.Request, sess db.Session, st db.Stmt, limit i
 	item := execItem{Stmt: st.Text, Label: st.Label}
 	if err != nil {
 		item.Error, item.halt = err.Error(), db.HaltsRun(dialect, st.Text)
+		item.note = db.DropFailedCopy(sess, run.before, st.Text)
 		item.DurationMs = time.Since(start).Milliseconds() // a failed statement took time too (the summary adds it up)
 		ss.srv.con.add(ss.name(), "ERROR: "+err.Error()+"\n"+st.Text)
 		return item
@@ -972,6 +978,7 @@ func (s *Server) exec(ss *session, r *http.Request) (any, error) {
 			item := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
 			stop := item.after(ss, run, i, len(stmts))
 			out, ran = append(append(out, item), item.more...), append(ran, st.Text)
+			run.before = st.Text
 			if stop {
 				break
 			}

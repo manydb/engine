@@ -293,10 +293,7 @@ func (w *Workspace) dataDiff() tea.Cmd {
 				return err
 			}
 			limit := w.a.d.State.RowLimit(w.conn.Name, w.a.d.Cfg.General.RowLimit) // same limit as the web
-			var sorts []db.Sort
-			for _, k := range pk {
-				sorts = append(sorts, db.Sort{Column: k})
-			}
+			sorts := tools.DiffSort(sess.Caps().Dialect, pk)
 			read := func(ref db.ObjRef) (*db.Result, error) {
 				report(func() tea.Cmd { return w.a.say("data diff: reading %s…", ref.Name) })
 				q := db.RowQuery{ObjRef: ref, Sort: sorts, Columns: cols}
