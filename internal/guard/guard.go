@@ -484,6 +484,14 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	return err
 }
 
+// ValueTypes forwards db.ValueTyper.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	if t, ok := s.Session.(db.ValueTyper); ok {
+		return t.ValueTypes(ctx, ref)
+	}
+	return nil, nil
+}
+
 // Atomic forwards db.AtomicSession. Every session claims it, because db.Atomic has an answer for any.
 func (s *session) Atomic(stmts []db.Statement) bool { return db.Atomic(s.Session, stmts) }
 

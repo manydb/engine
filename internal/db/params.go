@@ -408,10 +408,10 @@ func equated(sql string, p param) bool {
 // value is never read as code: where a parameter stands in a place that can take no value, Bind says so and the statement
 // must not run. A parameter with no entry in vals is left as written.
 func Bind(sql string, f ParamFormat, vals map[string]string, dialect string) (string, error) {
-	return bindFrom(sql, f, vals, dialect, 0)
+	return bindFrom(sql, f, vals, dialect, 0, ParamTypes{})
 }
 
-func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int) (string, error) {
+func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string, first int, types ParamTypes) (string, error) {
 	if dialect == "mariadb" {
 		dialect = "mysql"
 	}
@@ -448,8 +448,9 @@ func bindFrom(sql string, f ParamFormat, vals map[string]string, dialect string,
 		fallthrough
 	default:
 		d, _ := DialectFor(dialect)
+		as := types.of(dialect, sql, ps)
 		for i, p := range ps {
-			l, err := sqlValue(d, base, sql, f, p, vals[p.name])
+			l, err := sqlValue(d, base, sql, f, p, vals[p.name], as[i], types.Chosen[p.name] != "")
 			if err != nil {
 				return "", err
 			}
@@ -484,15 +485,23 @@ func lineProtocol(dialect, sql string) bool {
 	return dialect == "influxql" || !InfluxSQLInsert.MatchString(sql[strings.Index(strings.ToUpper(sql), "INSERT"):])
 }
 
-func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string) (string, error) {
+func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string, as ValueType, chosen bool) (string, error) {
 	number := bareNumber(base, v)
-	if numRe.MatchString(v) && len(v) <= 15 && numberPlace(base, sql, p) {
+	if n, ok := as.number(v); ok {
+		number, v = true, n
+	} else if as == TextValue {
+		number = false
+	} else if as == NumberValue && chosen && !strings.EqualFold(v, "null") {
+		return "", fmt.Errorf("parameter %s: %q is not a number", p.name, v)
+	} else if as == BareValue && bareRe.MatchString(v) {
+		return v, nil
+	} else if numRe.MatchString(v) && len(v) <= 15 && numberPlace(base, sql, p) {
 		number, v = true, strings.TrimPrefix(v, "+")
 	} else if number && base == "postgres" && equated(sql, p) && !(p.start > 0 && wordByte(sql[p.start-1])) {
 		number = false
 	}
 	switch {
-	case strings.EqualFold(v, "null"):
+	case strings.EqualFold(v, "null") && !(chosen && as == TextValue):
 		return v, nil
 	case number && v[0] != '-':
 		return v, nil
