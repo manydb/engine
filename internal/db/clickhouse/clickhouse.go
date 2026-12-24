@@ -185,6 +185,7 @@ type session struct {
 
 	mu       sync.RWMutex
 	conn     chdriver.Conn
+	count    *bool // see mayCount; nil = not asked yet
 	cur      string
 	colCache map[string][]string
 	rowCols  map[string][]rowCol          // per table: the columns a SELECT * returns, filled by Columns; what Plan matches rows on
@@ -670,6 +671,9 @@ func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		return &db.Result{Message: "Database changed", Duration: time.Since(start)}, nil
 	}
 	db.YieldFor(s.server, "clickhouse", stmt)
+	if setLimitRe.MatchString(stmt) { // the user's own
+		s.setCount(false)
+	}
 	var res *db.Result
 	read := db.IsReadOnly("clickhouse", stmt)
 	if read || rowsRe.MatchString(stmt) {
