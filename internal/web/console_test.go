@@ -32,6 +32,12 @@ func TestConsoleAndTabsAndHistoryFiles(t *testing.T) {
 	if len(tabs) != 2 || tabs[1]["name"] != "public.t" {
 		t.Fatalf("tabs: %v", tabs)
 	}
+	// a page that says what it read keeps what another program saved since (#659)
+	e.ok("PUT", "/api/state/tabs?conn=c1", map[string]any{"was": tabs[:1], "tabs": []map[string]string{{"kind": "sql", "text": "select 2"}}})
+	json.NewDecoder(e.raw("GET", "/api/state/tabs?conn=c1", nil, nil).Body).Decode(&tabs)
+	if len(tabs) != 2 || tabs[0]["text"] != "select 2" || tabs[1]["name"] != "public.t" {
+		t.Fatalf("merged tabs: %v", tabs)
+	}
 	if code, _ := e.call("GET", "/api/state/tabs", nil, "tok"); code != 400 {
 		t.Fatalf("conn required: %d", code)
 	}

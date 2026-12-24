@@ -68,8 +68,9 @@ type Workspace struct {
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
-	console      store.Console  // the last 1000 statements; clear_console empties it
-	names        map[int]string // tab id -> name set by rename_tab
+	console      store.Console   // the last 1000 statements; clear_console empties it
+	names        map[int]string  // tab id -> name set by rename_tab
+	kept         []store.OpenTab // the stored editors this workspace began with (restoreTabs)
 	W, H         int
 	closed       bool
 	plan         *planJob           // statements being prepared off the UI loop (plan.go), nil when none
@@ -480,7 +481,7 @@ func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, 
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		})
 	})
 }
