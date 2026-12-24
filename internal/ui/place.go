@@ -27,6 +27,21 @@ func (w *Workspace) whereOn(sess db.Session, schema string) string {
 	return s
 }
 
+// here is the place the status line names: where a statement of the focused query tab goes, else what the sidebar lists.
+func (w *Workspace) here() string {
+	sess, schema := w.sess, w.sb.schema
+	if q := queryOf(w.tab()); q != nil && !w.focusSB {
+		if sess, schema = q.sess(), w.sess.CurrentSchema(); q.pin != nil && q.moved {
+			schema = "" // see place
+		}
+	}
+	s := sess.CurrentDatabase()
+	if w.caps.Schemas && schema != "" {
+		s += "." + schema
+	}
+	return s
+}
+
 // onPlace is the start of a warning about ref: a table of the same name may exist elsewhere.
 func (w *Workspace) onPlace(ref db.ObjRef) string { return "On " + w.where(ref.Schema) + ". " }
 
@@ -56,12 +71,40 @@ func (w *Workspace) follow() tea.Cmd {
 	}
 	w.panes.hist, w.panes.cur = nil, 0
 	w.forget(nil)
-	w.sb.objs, w.sb.total, w.sb.schemas, w.sb.schema, w.sb.sel, w.sb.top = nil, 0, nil, w.sess.CurrentSchema(), 0, 0
+	w.sb.reset()
 	msg := "now using " + now
 	if n > 0 {
 		msg += fmt.Sprintf("; closed %s of %s", plural(n, "table tab"), was)
 	}
 	return tea.Batch(w.sb.load(), w.a.did("%s", msg))
+}
+
+// readOn is the database and the schema that a table name without one is looked up in by the statements of t.
+func (t *queryTab) readOn() [2]string {
+	return [2]string{t.sess().CurrentDatabase(), t.ws.sess.CurrentSchema()}
+}
+
+// again is the statement that reads rv once more. After a change of the schema a bare name in it would be another table:
+// it is written out where the table is known, and refused where it is not.
+func (t *queryTab) again(rv *resultView) (string, error) {
+	now := t.readOn()
+	if rv.on == now {
+		return rv.stmt, nil
+	}
+	if rv.on[0] == now[0] && rv.ref != nil {
+		stmt := db.NameWhatWasRead(rv.stmt, &db.Result{From: rv.ref}, t.ws.caps)
+		if schema, _, ok := editableTable(stmt, t.ws.caps.NameDialect()); ok && schema != "" {
+			return stmt, nil
+		}
+	}
+	return "", fmt.Errorf("these rows were read on %s, and the tab is on %s now: run the statement again", dotted(rv.on), dotted(now))
+}
+
+func dotted(on [2]string) string {
+	if on[1] == "" {
+		return on[0]
+	}
+	return on[0] + "." + on[1]
 }
 
 // freezeResults makes the results of an earlier database read-only: an edit in them would go to the one that is open now.

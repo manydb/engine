@@ -60,6 +60,7 @@ var engine = &sqlbase.Engine{
 	Admin:       admin,
 	Processes:   processes,
 	Kill:        kill,
+	Printed:     collectMessages,
 	Autocommit:  dbStatement.MatchString,
 	Cursor:      rowVersions,
 	PageOrder:   pageOrder,
@@ -220,6 +221,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	if err != nil {
 		return nil, fmt.Errorf("sql server config: %w", err)
 	}
+	cfg.LogFlags = msdsn.LogMessages // for collectMessages
 	conn := gomssql.NewConnectorConfig(cfg)
 	if dial != nil {
 		conn.Dialer = dialer{dial}
@@ -235,7 +237,7 @@ func openPool(ctx context.Context, c config.Connection, dial db.DialFunc, databa
 	return pool, nil
 }
 
-var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true, Send: db.EndMerge,
+var opts = sqlbase.SQLOptions{Normalize: normalize, CountsRows: countsRows, Dialect: "mssql", Answered: answered, OpenTx: openTx, LateCancel: true, Send: db.EndMerge, Refuse: refuse, Affects: db.CountsRows, NoCount: true,
 	ReturnsRows: func(stmt string) bool { return sqlbase.RowStatement("mssql", stmt) || db.BatchRows(stmt) },
 	Savepoint:   &sqlbase.Savepoint{Open: "SELECT CAST(CASE WHEN @@TRANCOUNT > 0 THEN 1 ELSE 0 END AS bit)", Set: "SAVE TRANSACTION manydb_batch", Rollback: "ROLLBACK TRANSACTION manydb_batch"}}
 
