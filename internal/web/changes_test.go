@@ -167,3 +167,17 @@ func TestAChangeNamesAColumnOnceThatIsThereTwice(t *testing.T) {
 		}
 	}
 }
+
+// #902: the copy of a row takes the value of an INVISIBLE column along, which the page of the grid does not have.
+func TestCopyWithAnInvisibleColumn(t *testing.T) {
+	e := newEnv(t, "")
+	id := e.open()
+	page := e.ok("POST", "/api/sessions/"+id+"/rows", map[string]any{"ref": map[string]any{"Schema": "public", "Name": "inv", "Kind": "table"}})
+	if n := len(page["columns"].([]any)); n != 1 {
+		t.Fatalf("%d columns", n)
+	}
+	code, p := e.call("POST", "/api/sessions/"+id+"/plan", map[string]any{"resultId": page["resultId"], "inserts": []any{map[string]any{"id": "2", "secret": "9"}}, "from": []int{0}}, "tok")
+	if code != 200 {
+		t.Fatalf("%d %v", code, p)
+	}
+}

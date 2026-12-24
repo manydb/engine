@@ -55,7 +55,7 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 			t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copyOut(g.CopyCells(f, tbl), "cells") })
 			return nil
 		case "copy_rows":
-			return t.copyOut(g.CopyRows(FmtCSV, tbl), "rows")
+			return t.copyOut(g.CopyRows(FmtPlain, tbl), "rows")
 		case "copy_cells":
 			return t.copyOut(g.CopyCells(FmtPlain, tbl), "cells")
 		}
@@ -80,6 +80,8 @@ func (t *queryTab) loadMore(rv *resultView) tea.Cmd {
 		return t.nextPage(rv)
 	case !db.IsReadOnly(t.lexer(), rv.stmt):
 		return t.ws.a.say("load more only re-runs read-only statements")
+	case db.SeveralReads(t.lexer(), rv.stmt):
+		return t.ws.a.say("load more only re-runs a statement with one result")
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)

@@ -196,7 +196,7 @@ func TestCatalog(t *testing.T) {
 		t.Errorf("fks %+v", fk)
 	}
 	d, err := s.DDL(ctx, db.ObjRef{Name: "books", Kind: db.KindTable})
-	if err != nil || !strings.Contains(d, "CREATE TABLE books") || !strings.Contains(d, "CREATE INDEX books_author") {
+	if err != nil || !strings.Contains(d, "CREATE TABLE \"main\".books") || !strings.Contains(d, "CREATE INDEX books_author") {
 		t.Errorf("ddl %q %v", d, err)
 	}
 	if _, err := s.DDL(ctx, db.ObjRef{Name: "ghost"}); err == nil {

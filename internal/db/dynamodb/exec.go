@@ -25,6 +25,9 @@ var fromRe = regexp.MustCompile(`(?is)\bFROM\s+("(?:[^"]|"")+"|[\w.\-]+)`)
 // Exec runs ONE PartiQL statement (or one of the table-level statements, see the package comment).
 // limit > 0 stops the read once more than limit items arrived, which sets Truncated.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun(s.Caps().Lexer(), stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	text := stripLead(stmt)
 	if text == "" {

@@ -86,11 +86,11 @@ func ParamNames(groups []ParamsOf) []string {
 	return names
 }
 
-// BindRun is Bind for statements that run together, with the names of RunParams. When a value has no place none is bound.
-func BindRun(stmts []Stmt, f ParamFormat, vals map[string]string, dialect string) ([]Stmt, error) {
+// BindRun is Bind for statements that run together, with the names of RunParams and the types of ParamTypesFor. When a value has no place none is bound.
+func BindRun(stmts []Stmt, f ParamFormat, vals map[string]string, dialect string, types ParamTypes) ([]Stmt, error) {
 	out, first := make([]Stmt, len(stmts)), 0
 	for i, s := range stmts {
-		text, err := bindFrom(s.Text, f, vals, dialect, first)
+		text, err := bindFrom(s.Text, f, vals, dialect, first, types)
 		if err != nil {
 			return nil, err
 		}

@@ -119,7 +119,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	Invisible    bool   `json:",omitempty"` // Oracle: SELECT * leaves it out, and so do the grid and, unless asked, an export
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB: SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
@@ -139,6 +139,9 @@ type ColumnProps struct {
 	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
 	Compression          string // pglz or lz4; "" = the server's setting
 	Comment              string
+	// Type is CockroachDB's own spelling of the type, "INT4" or "GEOMETRY(POINT,4326)", where format_type gives PostgreSQL's names,
+	// which mean something else there. "" on every other engine, and for a type of the user's own.
+	Type string
 }
 
 // ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.
@@ -168,9 +171,11 @@ type Index struct {
 	Algorithm string
 	Condition string
 	Options   string // what else the engine says about the index, as SQL (INCLUDE, WITH, COMMENT); kept when it is made again
-	// Constraint is the definition of the constraint that the index stands behind, as SQL; PostgreSQL only. It is read from the
-	// server and never taken from a client.
+	// Constraint is the definition of the constraint that the index stands behind, as SQL: all of it on PostgreSQL, what comes
+	// before the columns ("UNIQUE CLUSTERED") on SQL Server, Oracle and DuckDB. It is read from the server and never taken from a
+	// client.
 	Constraint string `json:"-"`
+	AutoName   bool   `json:"-"` // the server made up the name, which is another one in every schema
 }
 
 // Rule is what the constraint behind the index asks for beyond unique columns, "" for nothing: an exclusion, a check that waits

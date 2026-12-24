@@ -435,6 +435,28 @@ func (s *session) meta(ctx context.Context, table string) (*tableMeta, error) {
 	return s.loadMeta(ctx, table)
 }
 
+// ValueTypes is db.ValueTyper: the table fixes the types of the attributes that are keys of it or of an index, and of no other.
+func (s *session) ValueTypes(ctx context.Context, ref db.ObjRef) (map[string]db.ValueType, error) {
+	m, err := s.meta(ctx, ref.Name)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]db.ValueType{}
+	for a, t := range m.attrs {
+		if m.isKey(a) || len(m.indexOf[a]) > 0 {
+			switch t {
+			case "S":
+				out[a] = db.TextValue
+			case "N":
+				out[a] = db.NumberValue
+			}
+		}
+	}
+	return out, nil
+}
+
 func (s *session) forget() {
 	s.mu.Lock()
 	s.metas, s.marks = map[string]*tableMeta{}, nil

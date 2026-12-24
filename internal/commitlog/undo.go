@@ -173,7 +173,7 @@ func (u *undo) readNow(ctx context.Context, rows []*Row) error {
 		for i, row := range rows {
 			keys[i] = u.key(row)
 		}
-		got, err := fetch(ctx, u.sess, ref, keys)
+		got, err := fetch(ctx, u.sess, ref, u.cols[ref], keys)
 		if err != nil {
 			return err
 		}

@@ -672,6 +672,9 @@ var rowsRe = regexp.MustCompile("(?i)^" + chWS + `(check|kill|backup|restore)\b`
 var outfileRe = regexp.MustCompile(`(?is)^` + chWS + `(select|with|from)\b.*\binto` + chWS1 + `outfile` + chWS + `'`)
 
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("clickhouse", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	if m := useRe.FindStringSubmatch(stmt); m != nil {
 		if err := s.UseDatabase(ctx, m[1]+m[2]+m[3]); err != nil {

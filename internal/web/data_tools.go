@@ -40,6 +40,8 @@ func (ss *session) tableDef(ctx context.Context, ref db.ObjRef, schema string) (
 type schemaDiffReq struct {
 	From, To string
 	With     string // the saved connection TO is in; "" = this one
+	Text     bool   // answer the text for an editor tab instead of a plan
+	Drops    bool   // in Text and in migration files: drop what only From has
 }
 
 // schemaDiffTargets lists the other connections a schema of this one can be compared with: those of the same SQL family.
@@ -118,10 +120,14 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 	}
 	sess := ss.o.Sess
 	stmts, drops, err := tools.Compare(from, to, sess.PlanTable, sess.Caps().Dialect)
-	stmts = append(stmts, drops...)
 	var left tools.NotPlanned
+	keep := stmts
+	stmts = append(stmts[:len(stmts):len(stmts)], drops...)
 	if err != nil && (!errors.As(err, &left) || len(stmts) == 0) {
 		return nil, bad("%v", err)
+	}
+	if req.Text && len(stmts) > 0 {
+		return map[string]any{"text": tools.EditorText(keep, drops, req.Drops, left)}, nil
 	}
 	plan, err := ss.storePlan(stmts, "", nil)
 	if err != nil {
@@ -149,7 +155,6 @@ const maxMigrations = 20 // previewed and not saved, per session
 func (s *Server) planMigration(ss *session, r *http.Request) (any, error) {
 	var req struct {
 		schemaDiffReq
-		Drops bool // let the up script drop the tables that exist only in From
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -357,7 +362,7 @@ func (s *Server) fakeRows(ss *session, r *http.Request) (any, error) {
 	if req.Seed == 0 {
 		req.Seed = time.Now().UnixNano()
 	}
-	changes, err := tools.FakeFor(req.Ref, ss.o.Sess.Caps().Dialect, cols, req.N, req.Seed)
+	changes, err := tools.FakeFor(ctx, ss.o.Sess, req.Ref, cols, req.N, req.Seed)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

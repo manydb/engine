@@ -89,7 +89,7 @@ func inSchema(from, to Schema) []db.TableDef {
 // Compare plans the statements that turn from into to, with the DROPs of whole tables and types kept apart. With a NotPlanned
 // error they are right, but not all there is to do.
 func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.Statement, err error) {
-	tables := inSchema(from, to)
+	tables := ownSequences(from.Tables, inSchema(from, to), freeSequences(from), dialect)
 	left := restDiff(from, to)
 	fromT, toT, copied := copies(from.Tables, tables, dialect)
 	types := planEnums(from, to, dialect, true, false)
