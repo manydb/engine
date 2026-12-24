@@ -39,6 +39,7 @@ func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 	ms := &a.term.mouse
 	switch m.(type) {
 	case tea.MouseClickMsg:
+		a.touched++
 		switch mm.Button {
 		case tea.MouseLeft:
 			double := time.Since(ms.lastAt) < doubleClick && ms.lastX == mm.X && ms.lastY == mm.Y
