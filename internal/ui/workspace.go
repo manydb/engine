@@ -517,7 +517,13 @@ func (w *Workspace) frozen(t tabber) bool {
 	if !w.applying {
 		return false
 	}
-	return queryOf(t) == nil || w.apply != nil && w.apply.tab != nil && w.apply.tab.ID() == t.ID()
+	return queryOf(t) == nil || w.sends(t)
+}
+
+// sends reports whether the edits of t are the ones that are being sent. What becomes of them is for the server to say, so
+// nothing may close t or drop them meanwhile.
+func (w *Workspace) sends(t tabber) bool {
+	return w.applying && w.apply != nil && w.apply.tab != nil && w.apply.tab.ID() == t.ID()
 }
 
 // sending is why something has to wait while statements are being sent, and what ends the wait.
@@ -830,7 +836,7 @@ func (w *Workspace) input(msg tea.Msg) tea.Cmd {
 // mutating actions are refused while statements are in flight, so edits typed in that window
 // cannot be wiped by the reload that follows the commit. A SQL tab that is not frozen goes on; see moving.
 var mutating = map[string]bool{"commit": true, "discard": true, "undo": true, "redo": true, "add_row": true, "duplicate_rows": true,
-	"delete_rows": true, "set_value": true, "paste_rows": true, "paste_cells": true, "reload_tab": true, "delete_item": true, "truncate": true,
+	"delete_rows": true, "set_value": true, "paste_rows": true, "paste_cells": true, "reload_tab": true, "reload": true, "delete_item": true, "truncate": true,
 	"run_current": true, "run_all": true, "open_database": true, "reconnect": true, "disconnect": true}
 
 // moving actions replace the connection or the database under the statements in flight, whichever tab they are asked in.
@@ -979,6 +985,9 @@ func (w *Workspace) action(name string) tea.Cmd {
 	case "close_tab":
 		if w.tab() == nil {
 			return w.a.say("no tabs open")
+		}
+		if w.sends(w.tab()) {
+			return w.a.say("%s", w.sending())
 		}
 		if t := w.tab(); t.Dirty() {
 			w.askClose(t, func() tea.Cmd { w.closeTab(indexOf(w.tabs, t)); return nil })

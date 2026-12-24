@@ -485,6 +485,9 @@ func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 }
 
 func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
+	if t.ws.sends(t) { // the results would go, with the edits that are being sent
+		return t.ws.a.say("%s", t.ws.sending())
+	}
 	stmts = db.FinishRoutineSwap(t.ws.caps.Dialect, stmts)
 	var gated []db.Statement
 	for _, s := range stmts {
