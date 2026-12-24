@@ -1407,6 +1407,12 @@ func plural(n int, word string) string {
 	if n == 1 {
 		return "1 " + word
 	}
+	switch end := word[len(word)-1:]; {
+	case end == "s" || end == "x" || strings.HasSuffix(word, "ch") || strings.HasSuffix(word, "sh"):
+		word += "e"
+	case end == "y" && !strings.ContainsAny(word[len(word)-2:], "aeou"):
+		word = word[:len(word)-1] + "ie"
+	}
 	return fmt.Sprintf("%d %ss", n, word)
 }
 

@@ -292,7 +292,7 @@ func setAlertSecret(w io.Writer, in *os.File, cfgPath, name string) error {
 }
 
 // setPasscode implements -set-passcode: reads the passcode twice without echo and prints the config lines.
-func setPasscode(w io.Writer) error {
+func setPasscode(w io.Writer, cfgPath string) error {
 	fd := os.Stdin.Fd()
 	if !term.IsTerminal(fd) {
 		return errors.New("set-passcode needs a terminal to read the passcode from")
@@ -318,7 +318,7 @@ func setPasscode(w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Put this in %s:\n", filepath.Join(config.ConfigDir(), "config.toml"))
+	fmt.Fprintf(os.Stderr, "Put this in %s:\n", cfgPath)
 	fmt.Fprintf(w, "[security]\npasscode = %q\n", h)
 	return nil
 }
