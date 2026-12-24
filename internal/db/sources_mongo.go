@@ -29,6 +29,9 @@ func MongoResultSources(stmt string, masked func(path string) bool) (out MongoSo
 	if mongoWord.MatchString(stmt) {
 		return MongoSources{}
 	}
+	if longChain(stmt) {
+		return lost
+	}
 	defer func() { // a parser panic is "not known"
 		if recover() != nil {
 			out = lost
