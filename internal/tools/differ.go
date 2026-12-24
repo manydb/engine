@@ -481,6 +481,55 @@ func (d *differ) keyGoes(key string, cols []string) bool {
 	})
 }
 
+// alignUnique are the indexes of t, where a UNIQUE constraint whose name the server made up on one side, which is another one in every
+// schema, has the name of the one of o with the same columns. One of the same kind goes first: CLUSTERED against NONCLUSTERED is
+// named (keySettings), as the foreign keys to it and the table's other clustered index stand in the way of making it again. A new one
+// is made NONCLUSTERED when the table keeps its clustered index: SQL Server has room for one, and a primary key made anew takes it.
+func alignUnique(o, t *db.TableDef) []db.Index {
+	out := slices.Clone(t.Indexes)
+	named := func(ixs []db.Index, name string) bool {
+		return has(ixs, func(x db.Index) bool { return x.Name == name })
+	}
+	for _, anyKind := range []bool{false, true} {
+		for i := range out {
+			ix := &out[i]
+			for _, ox := range o.Indexes {
+				if ix.Constraint == "" || ox.Constraint == "" || ix.Primary || ox.Primary || !ix.AutoName && !ox.AutoName || named(o.Indexes, ix.Name) || named(out, ox.Name) {
+					continue
+				}
+				is := *ix
+				if anyKind && kindOf(ox) != "" && kindOf(is) != "" {
+					is.Algorithm = ox.Algorithm
+				}
+				if sameIndex(ox, is) {
+					ix.Name = ox.Name
+				}
+			}
+		}
+	}
+	stays := func(x db.Index, in []db.Index) bool {
+		return has(in, func(y db.Index) bool { y.Algorithm = x.Algorithm; return x.Name == y.Name && sameIndex(x, y) })
+	}
+	pk := keyColumns(t)
+	full := len(pk) > 0 && !sameList(keyColumns(o), pk) || has(o.Indexes, func(x db.Index) bool {
+		return x.Algorithm == "clustered" && (x.Primary && len(pk) > 0 || !x.Primary && stays(x, out))
+	})
+	for i, ix := range out {
+		if full && kindOf(ix) == "CLUSTERED" && !stays(ix, o.Indexes) {
+			out[i].Constraint = "UNIQUE NONCLUSTERED"
+		}
+	}
+	return out
+}
+
+// kindOf is CLUSTERED or NONCLUSTERED for a UNIQUE constraint of SQL Server, "" for everything else.
+func kindOf(ix db.Index) string {
+	if kind, ok := strings.CutPrefix(ix.Constraint, "UNIQUE "); ok && (kind == "CLUSTERED" || kind == "NONCLUSTERED") {
+		return kind
+	}
+	return ""
+}
+
 // align prepares the to side of a table that exists on both: columns are matched by name (the planners keep a column
 // only when OrigName names it), and text that differs only in how the schema is spelled takes from's spelling.
 func align(o, t db.TableDef) db.TableDef {
@@ -527,18 +576,7 @@ func align(o, t db.TableDef) db.TableDef {
 	}
 	t.Settings = alignSettings(o.Settings, t.Settings)
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
-	t.Indexes = append([]db.Index(nil), t.Indexes...)
-	for i := range t.Indexes { // a constraint without a name of its own has another one in every schema
-		ix := &t.Indexes[i]
-		named := func(d *db.TableDef, name string) bool {
-			return has(d.Indexes, func(x db.Index) bool { return x.Name == name })
-		}
-		for _, ox := range o.Indexes {
-			if ix.Constraint != "" && ox.Constraint != "" && !ix.Primary && !ox.Primary && (ix.AutoName || ox.AutoName) && !named(&o, ix.Name) && !named(&t, ox.Name) && sameIndex(ox, *ix) {
-				ix.Name = ox.Name
-			}
-		}
-	}
+	t.Indexes = alignUnique(&o, &t)
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
 		for _, ox := range o.Indexes {
