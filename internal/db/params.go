@@ -32,7 +32,8 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 	}
 	r := rulesFor(dialect)
 	before := byte(0) // the last character that is no blank and no comment
-	prev := tok{}     // influxql: the token before this one
+	prev := tok{}     // the token before this one
+	choices := 0      // ClickHouse: the x ? a of x ? a : b that wait for their colon
 	for i < n {
 		c := sql[i]
 		if end, comment := opaqueEnd(dialect, lex, r, sql, i, prev); end > i {
@@ -42,7 +43,15 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 			i = end
 			continue
 		}
-		if c == ':' && colonAfter(dialect, before) { // {"ok":true}, col:'a':b, x ? "a" :b
+		if strings.HasPrefix(sql[i:], "::") && !(isQuote(before) && noCast[dialect]) && dialect != "mongo" { // a cast, whatever stands before it
+			before, prev = ':', tok{s: ":"}
+			i += 2
+			continue
+		}
+		if c == ':' && (colonAfter(dialect, before) || f == "colon" && ownColon(dialect, sql, i, before, prev, choices)) { // {"ok":true}, col:'a':b, x ? "a" :b
+			if choices > 0 {
+				choices--
+			}
 			before = c
 			i++
 			continue
@@ -71,6 +80,9 @@ func scanParams(sql string, f ParamFormat, dialect string, fn func(p param)) {
 		case strings.IndexByte(" \t\r\n", c) >= 0:
 			i++
 		default:
+			if c == '?' && dialect == "clickhouse" {
+				choices++
+			}
 			before, prev = c, tok{s: string(rune(c))}
 			i++
 		}
@@ -86,6 +98,27 @@ func isQuote(b byte) bool { return b == '\'' || b == '"' || b == '`' }
 func colonAfter(dialect string, before byte) bool {
 	return isQuote(before) || dialect == "mongo" && (before == 'a' || before == ')' || before == ']' || before == '}')
 }
+
+// noCast are the engines without x::type whose maps have quoted keys: {'a'::v} is the key a with the parameter v.
+var noCast = map[string]bool{"partiql": true, "cql": true}
+
+// ownColon reports a ':' of the SQL dialect itself with a name right behind it. A value cannot follow another one.
+func ownColon(dialect, s string, i int, before byte, prev tok, choices int) bool {
+	if i > 0 && (s[i-1] == ')' || s[i-1] == ']') { // a slice a[(i):j], a path into a document src[0]:name
+		return true
+	}
+	switch dialect {
+	case "clickhouse": // x ? a :b, but not x ? :a or x ? a AND :b
+		return choices > 0 && (before == ')' || before == ']' || before == 'a' && !operandNext[strings.ToUpper(prev.s)])
+	case "oracle": // the rows of a trigger
+		return triggerRowRe.MatchString(s[i:])
+	}
+	return false
+}
+
+var triggerRowRe = regexp.MustCompile(`(?i)^:(new|old|parent)\s*\.`)
+
+var operandNext = map[string]bool{"AND": true, "OR": true, "NOT": true, "CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "IN": true, "LIKE": true, "ILIKE": true, "BETWEEN": true, "DIV": true, "MOD": true, "SELECT": true, "DISTINCT": true, "INTERVAL": true}
 
 // opaqueEnd is the index after the comment, string, quoted name or regular expression at i, 0 when there is none: as
 // Split and scan read them.
