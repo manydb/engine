@@ -103,6 +103,9 @@ type Engine struct {
 	// WalkBy names an integer that addresses the rows of a table and costs nothing to sort by, "" where there is none:
 	// a whole table is then read by it in short statements. For an engine whose readers block its writers.
 	WalkBy func(ctx context.Context, s *Session, ref db.ObjRef) string
+	// WalkRows is up to how many rows one of those statements reads where each costs more than its rows (DuckDB: a process).
+	// 0 = db.StreamBatch.
+	WalkRows int
 	// Processes / Kill make the session a db.ProcessLister (set both or neither).
 	Processes func(ctx context.Context, s *Session) ([]db.ProcessInfo, error)
 	Kill      func(ctx context.Context, s *Session, id string) error

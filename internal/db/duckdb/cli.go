@@ -69,11 +69,14 @@ func (c *cli) tool(ctx context.Context, script string) (out []byte, err error) {
 	cmd := exec.CommandContext(ctx, c.bin, append(args, c.path)...)
 	cmd.Env = append(os.Environ(), "TZ=UTC", "DUCKDB_AGENT_MODE=0") // timestamps with time zone print in UTC, whatever the machine's zone
 	cmd.Stdin = strings.NewReader(script)
-	var stdout, stderr bytes.Buffer
+	stdout, stderr := answer{most: sqlbase.AnswerLimit(ctx)}, bytes.Buffer{}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
-		return stdout.Bytes(), ctx.Err()
+		return stdout.buf.Bytes(), ctx.Err()
+	}
+	if stdout.over {
+		return nil, sqlbase.ErrLongAnswer
 	}
 	if runErr != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -83,9 +86,23 @@ func (c *cli) tool(ctx context.Context, script string) (out []byte, err error) {
 		if used, ok := c.inUse(msg); ok {
 			return nil, used
 		}
-		return stdout.Bytes(), errors.New(msg)
+		return stdout.buf.Bytes(), errors.New(msg)
 	}
-	return stdout.Bytes(), nil
+	return stdout.buf.Bytes(), nil
+}
+
+// answer keeps what the tool prints, up to most bytes (0 = all). More than that ends the tool.
+type answer struct {
+	buf  bytes.Buffer // not embedded: its ReadFrom would pass Write by
+	most int
+	over bool
+}
+
+func (a *answer) Write(p []byte) (int, error) {
+	if a.over = a.over || a.most > 0 && a.buf.Len()+len(p) > a.most; a.over {
+		return 0, sqlbase.ErrLongAnswer
+	}
+	return a.buf.Write(p)
 }
 
 // one terminates a statement for the script: a trailing ; is dropped and the new one goes on its own line, so a

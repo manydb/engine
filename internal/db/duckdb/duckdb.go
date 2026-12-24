@@ -42,6 +42,7 @@ var engine = &sqlbase.Engine{
 	Estimate:    estimate,
 	PageOrder:   pageOrder,
 	WalkBy:      rowid,
+	WalkRows:    50_000,
 	ReadAs:      readAs,
 	ReadAsKeeps: true,
 	Plan:        plan,
