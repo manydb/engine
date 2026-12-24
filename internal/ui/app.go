@@ -319,7 +319,11 @@ func (a *App) notify(isErr bool, text string) tea.Cmd {
 }
 
 func (a *App) errorDialog(title string, err error) {
-	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: strings.Split(marks(err.Error()), "\n")})
+	lines := strings.Split(marks(err.Error()), "\n")
+	if s := db.AdviceOf(err); s != "" { // what to check first, then the driver's words
+		lines = append([]string{marks(s), ""}, lines...)
+	}
+	a.push(&textViewDlg{title: "✗ " + title, danger: true, lines: lines})
 }
 
 func (a *App) ws() *Workspace {
@@ -756,7 +760,7 @@ func (a *App) key(k tea.KeyPressMsg) tea.Cmd {
 				return a.say("%s", where)
 			}
 		}
-		return a.notify(true, "no binding for that key after the prefix ("+keymap.Display(a.d.Keys.Prefix)+" ? lists them)")
+		return a.notify(true, "no binding for that key after the prefix ("+orDefault(boundKey(a.d.Keys, a.context(), "help"), "the help")+" lists them)")
 	case res.Pending:
 		return nil
 	case res.Passthrough:
@@ -1023,6 +1027,9 @@ func (a *App) whichKey(w int) []string {
 			tabs = true
 			continue
 		}
+		if !a.offered(b) {
+			continue
+		}
 		e := entry{keymap.Display(b.Key), b.Desc}
 		if b.Context == keymap.Global {
 			global = append(global, e)
@@ -1066,7 +1073,7 @@ func (a *App) whichKey(w int) []string {
 			out = append(out, a.th.Popup.Render(fit(sb.String(), w)))
 		}
 		if shown < len(es) {
-			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s ? lists them all", len(es)-shown, keymap.Display(a.d.Keys.Prefix))), w)))
+			out = append(out, a.th.Popup.Render(fit(a.th.Dim.Render(fmt.Sprintf("  … %d more: %s lists them all", len(es)-shown, orDefault(boundKey(a.d.Keys, ctx, "help"), "the help"))), w)))
 		}
 		return out
 	}
@@ -1182,15 +1189,7 @@ func (a *App) contextHintPairs() []string {
 	if p := a.configuredHints(); p != nil {
 		return p
 	}
-	pre := keymap.Display(a.d.Keys.Prefix)
-	k := func(action string) string {
-		for _, b := range a.d.Keys.Bindings(a.context()) {
-			if b.Action == action {
-				return pre + " " + keymap.Display(b.Key)
-			}
-		}
-		return pre + " ?"
-	}
+	k := func(action string) string { return boundKey(a.d.Keys, a.context(), action) } // "" = no key: renderHints leaves it out
 	var pairs []string
 	switch a.context() {
 	case keymap.Grid:
@@ -1236,13 +1235,17 @@ func (a *App) contextHintPairs() []string {
 			if a.context() == keymap.Global {
 				pairs = t.viewKeys()
 			}
+		case *builderTab:
+			if a.context() == keymap.Editor { // run is on the line above the SQL
+				pairs = []string{k("set_limit"), "limit", k("toggle_results"), "results", k("cancel_query"), "cancel"}
+			}
 		case *assistantTab:
 			if a.context() == keymap.Editor {
 				pairs = []string{"↵", "send"}
 			}
 		}
 	}
-	return append(pairs, pre+" ?", "help")
+	return append(pairs, k("help"), "help")
 }
 
 // withFillers tops up a status line that the focused frame's hints left with only help: the keys that
@@ -1265,6 +1268,9 @@ func (a *App) renderHints(pairs []string) string {
 	bar, label := a.th.StatusBar, a.th.on(a.th.StatusBar, a.th.Dim)
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i] == "" {
+			continue
+		}
 		parts = append(parts, a.th.chip(pairs[i])+label.Render(" "+pairs[i+1]))
 	}
 	return strings.Join(parts, bar.Render("  "))
