@@ -285,6 +285,8 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 	gate := []db.Statement{{Text: map[bool]string{false: "IMPORT " + path + " INTO " + o.Table.Name, true: "IMPORT " + path}[o.Source == "sql"]}}
 	run := func(drop func()) tea.Cmd {
 		var rows int64
+		note := ""
+		o.Note = func(n string) { note = "; " + n }
 		return w.job("import "+filepath.Base(path), func(ctx context.Context, sess db.Session, report func(func() tea.Cmd)) error {
 			f, err := os.Open(path)
 			if err != nil {
@@ -328,7 +330,7 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 				cmds = append(cmds, w.rowsChanged(nil, func(ref db.ObjRef) bool { return ref != o.Table }))
 				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path) + later, tea.Batch(cmds...)
 			}
-			return fmt.Sprintf("processed %d rows into %s%s", rows, o.Table.Name, later), tea.Batch(cmds...)
+			return fmt.Sprintf("processed %d rows into %s%s%s", rows, o.Table.Name, note, later), tea.Batch(cmds...)
 		})
 	}
 	if w.jobCancel != nil || w.elsewhere() != nil { // the job is refused: no reason to ask anything
