@@ -575,8 +575,12 @@ func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	cs := make([]db.Change, len(changes))
 	for i, c := range changes {
 		c.ObjRef = s.ref(c.ObjRef)
+		if !s.counts { // nobody could tell that a comparison failed
+			c.Seen, c.Unseen = nil, nil
+		}
 		cs[i] = c
 	}
+	cs = db.WithSeen(cs)
 	if !s.crdb || s.p() == nil {
 		return db.PlanSQL(db.PG, cs)
 	}
@@ -625,12 +629,12 @@ func (s *session) applyStmt(ctx context.Context, ex execer, stmts []db.Statement
 	if ck == nil || !s.counts || !tag.Update() && !tag.Delete() {
 		return nil
 	}
-	var found int64
-	if err := ex.QueryRow(ctx, ck.Text, ck.Args...).Scan(&found); err != nil {
+	n, into := ck.Numbers()
+	if err := ex.QueryRow(ctx, ck.Text, ck.Args...).Scan(into...); err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if found > 0 {
-		return nil
+	if err := ck.Judge(n); err == nil || db.Stale(err) != nil {
+		return err
 	}
 	if !s.crdb {
 		var elsewhere bool

@@ -755,6 +755,7 @@ func (s *Session) Plan(changes []db.Change) ([]db.Statement, error) {
 	if s.E.Caps.NoEdit {
 		return nil, fmt.Errorf("%s: rows cannot be edited here", s.E.Label)
 	}
+	changes = db.WithSeen(changes)
 	if s.E.Plan != nil {
 		return s.E.Plan(s, changes)
 	}
@@ -829,10 +830,19 @@ func RowStillThere(ctx context.Context, b Backend, stmts []db.Statement, i int, 
 	if err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if len(res.Rows) == 1 && Int(res.Rows[0][0]) == 0 {
-		return db.ErrRowGone
+	if len(res.Rows) != 1 {
+		return nil
 	}
-	return nil
+	return Judge(ck, res.Rows[0])
+}
+
+// Judge is ck.Judge for the row that its Text answered.
+func Judge(ck *db.RowCheck, row []any) error {
+	n := make([]int64, len(row))
+	for i, v := range row {
+		n[i] = Int(v)
+	}
+	return ck.Judge(n)
 }
 
 // pinSession is a Session whose backend can lend a connection; only it satisfies db.Pinner, so the UIs do not

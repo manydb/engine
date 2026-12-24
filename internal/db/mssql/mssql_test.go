@@ -223,3 +223,18 @@ func TestAdminRefusals(t *testing.T) {
 		t.Error("only database statements leave the transaction")
 	}
 }
+
+// #980: the period of a temporal table: GENERATED stands before DEFAULT and NOT NULL, and the table names both columns.
+func TestPeriodColumns(t *testing.T) {
+	from := db.Column{Name: "vf", Type: "datetime2", Default: "sysutcdatetime()", HasDef: true, Extra: "GENERATED ALWAYS AS ROW START HIDDEN"}
+	to := db.Column{Name: "vt", Type: "datetime2", Extra: "GENERATED ALWAYS AS ROW END"}
+	if got := engine.ColumnSQL(from); got != "[vf] datetime2 GENERATED ALWAYS AS ROW START HIDDEN DEFAULT sysutcdatetime() NOT NULL" {
+		t.Error(got)
+	}
+	if got := engine.TableParts(&db.TableDef{Columns: []db.Column{{Name: "id"}, from, to}}); len(got) != 1 || got[0] != "PERIOD FOR SYSTEM_TIME ([vf], [vt])" {
+		t.Error(got)
+	}
+	if got := engine.TableParts(&db.TableDef{Columns: []db.Column{{Name: "id"}, from}}); got != nil {
+		t.Error(got)
+	}
+}

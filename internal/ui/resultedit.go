@@ -105,7 +105,9 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 	t.ws.meta[m.ref] = m.cols
 	pk := map[string]bool{}
 	nPK := 0
+	computed := map[string]bool{}
 	for _, c := range m.cols {
+		computed[c.Name] = c.Generated()
 		if c.RowKey() { // a result row is only addressed by a key that is unique
 			pk[c.Name] = true
 			nPK++
@@ -114,7 +116,7 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 	have := map[string]bool{}
 	filled := db.ServerFills(t.ws.caps.Dialect, m.cols)
 	for i := range rv.grid.Cols {
-		rv.grid.Cols[i].Filled = filled[rv.grid.Cols[i].Name]
+		rv.grid.Cols[i].Filled, rv.grid.Cols[i].Computed = filled[rv.grid.Cols[i].Name], computed[rv.grid.Cols[i].Name]
 		rv.grid.Cols[i].PK = pk[rv.grid.Cols[i].Name]
 		if rv.grid.Cols[i].PK {
 			have[rv.grid.Cols[i].Name] = true
@@ -244,6 +246,7 @@ func (t *queryTab) draft() (*draft, error) {
 	if err := db.CheckKeys(t.ws.caps.Dialect, t.ws.meta[*rv.ref], ch); err != nil {
 		return nil, err
 	}
+	ch = db.CheckChanged(t.ws.caps.Dialect, t.ws.a.d.Cfg.Table.CheckChanged, ch, rv.cols)
 	sess := t.sess()
 	return &draft{sess: sess, edits: ch, plan: func() ([]db.Statement, error) { return sess.Plan(ch) }}, nil
 }

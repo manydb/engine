@@ -100,8 +100,17 @@ var engine = &sqlbase.Engine{
 				return q(c.Name) + " " + c.Extra
 			}
 			props, rest := columnProps(c)
+			if strings.HasPrefix(strings.ToUpper(rest), generatedAlways) { // it stands before DEFAULT and NOT NULL
+				props, rest = props+" "+rest, ""
+			}
 			c.Type, c.Extra = c.Type+props, rest
 			return sqlbase.ColumnDef(q, c)
+		},
+		TableParts: func(t *db.TableDef) []string {
+			if from, to := period(t.Columns); from != "" && to != "" {
+				return []string{"PERIOD FOR SYSTEM_TIME (" + q(from) + ", " + q(to) + ")"}
+			}
+			return nil
 		},
 		FixedExtra: func(extra string) string {
 			_, rest := columnProps(db.Column{Extra: extra})

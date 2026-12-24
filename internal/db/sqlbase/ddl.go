@@ -34,6 +34,8 @@ type DDLRules struct {
 	FixedConstraints bool
 	// ColumnSQL renders one column definition. Nil = name type [DEFAULT d] [NOT NULL] [extra].
 	ColumnSQL func(c db.Column) string
+	// TableParts are clauses of CREATE TABLE after the columns and the constraints that follow from the columns (SQL Server's PERIOD).
+	TableParts func(t *db.TableDef) []string
 	// Truncate empties a table. Nil = TRUNCATE TABLE t.
 	Truncate func(tbl string) []string
 	// Clone copies a table's structure (and rows). Nil = CREATE TABLE dst AS SELECT * FROM src [WHERE 1 = 0].
@@ -340,6 +342,11 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 	}
 	for _, c := range t.Checks {
 		parts = append(parts, "  "+s.checkSQL(c))
+	}
+	if s.E.TableParts != nil {
+		for _, p := range s.E.TableParts(t) {
+			parts = append(parts, "  "+p)
+		}
 	}
 	out := stmts("CREATE TABLE " + s.E.Dialect.QualifiedName(db.ObjRef{Schema: t.Schema, Name: t.Name}) + " (\n" + strings.Join(parts, ",\n") + "\n)")
 	for _, ix := range t.Indexes {

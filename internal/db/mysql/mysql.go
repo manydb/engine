@@ -398,7 +398,7 @@ func (s *session) isVersioned(schema, name string) bool {
 func (s *session) Plan(changes []db.Change) ([]db.Statement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out := slices.Clone(changes)
+	out := slices.Clone(db.WithSeen(changes))
 	for i := range out {
 		c := &out[i]
 		if slices.ContainsFunc(c.Key, func(kv db.KeyVal) bool { _, ok := kv.Val.(float64); return ok }) {
@@ -620,9 +620,9 @@ func applyOne(ctx context.Context, q interface {
 	if err != nil || ck == nil {
 		return nil
 	}
-	var found int64
+	found, into := ck.Numbers()
 	// FOR UPDATE reads what is there now, as the UPDATE did; a plain SELECT would still see the transaction's snapshot
-	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(&found)
+	err = q.QueryRowContext(ctx, ck.Text+" FOR UPDATE", convertArgs(ck.Args)...).Scan(into...)
 	var me *gomysql.MySQLError
 	if errors.As(err, &me) && slices.Contains([]uint16{1064, 1142, 1143, 1235}, me.Number) {
 		return nil // no locking reads on this server, or not for this user: we cannot know
@@ -630,10 +630,7 @@ func applyOne(ctx context.Context, q interface {
 	if err != nil {
 		return fmt.Errorf("look for the row: %w", err)
 	}
-	if found == 0 {
-		return db.ErrRowGone
-	}
-	return nil
+	return ck.Judge(found)
 }
 
 func convertArgs(in []any) []any {

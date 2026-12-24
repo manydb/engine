@@ -115,3 +115,22 @@ func TestInvisibleColumns(t *testing.T) {
 		t.Errorf("%q %v", b.String(), err)
 	}
 }
+
+// #980: a value for a period column is refused, so a SQL file never has one, and says so of the HIDDEN ones, asked for or not. The
+// server drops the table only when it no longer keeps its history.
+func TestPeriodColumns(t *testing.T) {
+	cols := []db.Column{{Name: "id"}, {Name: "vf", Extra: "GENERATED ALWAYS AS ROW START HIDDEN", Invisible: true}, {Name: "vt", Extra: "GENERATED ALWAYS AS ROW END"}}
+	d, _ := db.DialectFor("mssql")
+	for _, asked := range []bool{false, true} {
+		var b bytes.Buffer
+		e := &sqlEnc{w: &b, d: d, o: Options{Table: "t", Drop: true}}
+		list, err := e.columns(cols, withInvisible(cols, Options{Invisible: asked}))
+		if err != nil || strings.Join(list, ",") != "id" {
+			t.Errorf("%v %v", list, err)
+		}
+		want := "-- INVISIBLE columns, not in this file: vf\nIF OBJECTPROPERTY(OBJECT_ID('[t]'), 'TableTemporalType') = 2 ALTER TABLE [t] SET (SYSTEM_VERSIONING = OFF);\nDROP TABLE IF EXISTS [t];\n"
+		if err := e.head(list, []string{"int"}); err != nil || b.String() != want {
+			t.Errorf("%q %v", b.String(), err)
+		}
+	}
+}

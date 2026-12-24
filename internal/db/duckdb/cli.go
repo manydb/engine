@@ -183,6 +183,9 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	return res, nil
 }
 
+// rowMissed is what a script stops with when the row of an edit is gone or has other values.
+const rowMissed = "manydb: the row is not as it was"
+
 func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, error) {
 	if len(stmts) == 0 {
 		return 0, nil
@@ -204,6 +207,16 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 		if err != nil {
 			return i, err
 		}
+		if ck := db.CheckAfter(stmts, i, 0); ck != nil && atomic { // before the statement: the tool prints no count after it
+			look, err := sqlbase.Inline("SELECT CASE WHEN "+ck.Bad()+" THEN error('"+rowMissed+"') END FROM ("+ck.Text+")", ck.Args, dialect.Param, lit)
+			if err == nil {
+				look, err = db.DuckDBScript(look)
+			}
+			if err != nil {
+				return i, err
+			}
+			b.WriteString(one(look))
+		}
 		b.WriteString(one(text))
 		fmt.Fprintf(&b, "SELECT %d AS %s;\n", i+1, stepCol) // a marker per finished statement: how far the script got
 	}
@@ -215,6 +228,15 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 		return len(stmts), nil
 	}
 	ran := c.finished(out)
+	if ran < len(stmts) && strings.Contains(err.Error(), rowMissed) { // rolled back: the row is as the others left it
+		ck := db.CheckAfter(stmts, ran, 0)
+		if res, qerr := c.Query(ctx, ck.Text, ck.Args, 0); qerr == nil && len(res.Rows) == 1 {
+			if err := sqlbase.Judge(ck, res.Rows[0]); err != nil {
+				return ran, err
+			}
+		}
+		return ran, db.ErrRowGone
+	}
 	if ran >= len(stmts) { // every statement ran and the COMMIT failed
 		ran = len(stmts) - 1
 		if atomic && ctx.Err() != nil { // the tool was stopped somewhere in the COMMIT

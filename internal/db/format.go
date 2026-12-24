@@ -115,6 +115,9 @@ func EditedValue(v, orig any, colType, dialect string) (any, error) {
 	return b, nil
 }
 
+// SameShown: a and b are the same in a cell, where NULL is not the text of it.
+func SameShown(a, b any) bool { return IsNull(a) == IsNull(b) && FormatValue(a) == FormatValue(b) }
+
 func geomValue(s string, l geomLayout) (any, error) {
 	b, err := geomBytes(s, l)
 	if err != nil {
