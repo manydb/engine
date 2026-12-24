@@ -1146,7 +1146,7 @@ func (t *tableTab) Action(name string) (bool, tea.Cmd) {
 	case "copy_cells_as":
 		t.ws.a.pushCopyAs("Copy selected cells as", CopyFormats, func(f CopyFormat) tea.Cmd { return t.copy(g.CopyCells(f, t.ref.Name), "cells") })
 	case "copy_column":
-		return true, t.copy(g.CopyColumn(), "column")
+		return true, t.copyColumn()
 	case "column_menu":
 		return true, t.columnMenu()
 	case "set_value":
@@ -1260,6 +1260,14 @@ func (t *tableTab) copy(text, what string) tea.Cmd {
 		g = t.editGrid()
 	}
 	return t.ws.a.copyCells(g, text, what)
+}
+
+func (t *tableTab) copyColumn() tea.Cmd {
+	more := ""
+	if t.offset > 0 || t.hasNextPage() {
+		more = "the table has more rows"
+	}
+	return t.ws.a.copyColumn(t.grid, more)
 }
 
 func (t *tableTab) setValueMenu() tea.Cmd {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1082,6 +1083,28 @@ func (e *xlsxEnc) discard() {
 		e.f.Close()
 		e.f = nil
 	}
+}
+
+// SplitExt splits a path before its extension, where .csv.gz is one.
+func SplitExt(path string) (base, ext string) {
+	for _, e := range []string{".csv.gz", ".json.gz", ".sql.gz"} {
+		if strings.HasSuffix(path, e) {
+			return strings.TrimSuffix(path, e), e
+		}
+	}
+	ext = filepath.Ext(path)
+	return strings.TrimSuffix(path, ext), ext
+}
+
+// CutName is the name of a file that holds only the first n rows of a query: out.csv, 300 -> out-first-300-rows.csv.
+func CutName(name string, n int) string {
+	base, ext := SplitExt(name)
+	return fmt.Sprintf("%s-first-%d-rows%s", base, n, ext)
+}
+
+// CutNote is what is said of such a file.
+func CutNote(n int) string {
+	return fmt.Sprintf("Only the first %d rows are exported: the query returns more.", n)
 }
 
 var fileTokens = regexp.MustCompile(`\{[a-z]+\}`)
