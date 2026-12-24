@@ -165,6 +165,19 @@ func TestPlanTableCreate(t *testing.T) {
 	}
 }
 
+// The form ticks NULL for a new column, and the server has no Nullable( ) of these types.
+func TestNeverNull(t *testing.T) {
+	for typ, want := range map[string]string{
+		"JSON": "JSON", "JSON(max_dynamic_paths = 3)": "JSON(max_dynamic_paths = 3)", "json": "json", "Dynamic": "Dynamic", "Variant(Int8, String)": "Variant(Int8, String)", "Point": "Point",
+		"Nested(a Int8)": "Nested(a Int8)", "Array(JSON)": "Array(JSON)", "AggregateFunction(sum, Int8)": "AggregateFunction(sum, Int8)", "Nullable(JSON)": "Nullable(JSON)", // typed so: a later server may take it
+		"String": "Nullable(String)", "Decimal(9, 2)": "Nullable(Decimal(9, 2))", "SimpleAggregateFunction(sum, Int64)": "Nullable(SimpleAggregateFunction(sum, Int64))",
+	} {
+		if got := effType(db.Column{Type: typ, Nullable: true}); got != want {
+			t.Errorf("%s: %s", typ, got)
+		}
+	}
+}
+
 func TestPlanTableAlter(t *testing.T) {
 	s := &session{}
 	col := func(n, typ string) db.Column { return db.Column{Name: n, OrigName: n, Type: typ} }

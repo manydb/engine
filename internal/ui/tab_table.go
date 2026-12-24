@@ -779,7 +779,7 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 	if !t.grid.HasPending() {
 		return then()
 	}
-	if t.ws.frozen(t) { // the edits are on their way to the server: there is nothing to discard
+	if t.ws.sends(t) { // the edits are on their way to the server: there is nothing to discard
 		return t.ws.a.say("%s", t.ws.sending())
 	}
 	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {

@@ -13,7 +13,7 @@ import (
 	"manydb/internal/db"
 )
 
-func open(t *testing.T) db.Session {
+func open(t *testing.T, bootstrap ...string) db.Session {
 	t.Helper()
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1")
@@ -26,6 +26,7 @@ func open(t *testing.T) db.Session {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.Bootstrap = append(c.Bootstrap, bootstrap...)
 	s, err := driver{}.Open(context.Background(), c, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -288,6 +289,27 @@ func TestPlanApplyRows(t *testing.T) {
 	apply(db.Change{Kind: db.Delete, ObjRef: ref, Key: rowKey(8)})
 	if res, _ = s.Exec(ctx, "SELECT count() FROM "+n, 0); res.Rows[0][0] != uint64(1) {
 		t.Errorf("delete: %v", res.Rows)
+	}
+}
+
+func TestNewColumnsThatHoldNoNull(t *testing.T) {
+	s := open(t, "SET allow_experimental_json_type = 1", "SET allow_experimental_dynamic_type = 1", "SET allow_experimental_variant_type = 1")
+	ctx, name := context.Background(), tmpName()
+	def := db.TableDef{Name: name, PrimaryKey: []string{"id"}, Columns: []db.Column{{Name: "id", Type: "UInt32"}}}
+	for i, typ := range []string{"JSON", "Dynamic", "Variant(Int8, String)", "Point", "Polygon", "AggregateFunction(sum, Int8)"} {
+		def.Columns = append(def.Columns, db.Column{Name: fmt.Sprintf("c%d", i), Type: typ, Nullable: true})
+	}
+	st, err := s.PlanTable(nil, &def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Exec(ctx, "DROP TABLE IF EXISTS "+name, 0) })
+	if err := s.Apply(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	cols, err := s.Columns(ctx, db.ObjRef{Name: name})
+	if err != nil || len(cols) != len(def.Columns) || cols[1].Type != "JSON" {
+		t.Errorf("%v %+v", err, cols)
 	}
 }
 
