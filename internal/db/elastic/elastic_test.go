@@ -231,6 +231,21 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+// _bulk goes on after a refused document, so the deletes that follow it are sent when it is answered (#778).
+func TestDeletesWaitForWhatStandsBeforeThem(t *testing.T) {
+	f := newFake(t)
+	s := openAt(t, f, nil)
+	apply := func(id string) error {
+		return s.Apply(ctx, []db.Statement{{Text: "PUT /people/_create/" + id + "\n{\"a\":1}", Change: 1}, {Text: "DELETE /people/_doc/1?if_seq_no=1&if_primary_term=1", Change: 2}})
+	}
+	if err := apply("4"); err == nil || len(f.grep("/_bulk")) != 1 || strings.Contains(f.lastBulk, "delete") { // 4 is refused
+		t.Errorf("%v: %v", err, f.grep("/_bulk"))
+	}
+	if err := apply("9"); err != nil || !strings.Contains(f.lastBulk, "delete") {
+		t.Errorf("%v: %s", err, f.lastBulk)
+	}
+}
+
 func TestPagesThroughAPointInTime(t *testing.T) {
 	f := newFake(t)
 	s := openAt(t, f, nil)
@@ -464,8 +479,12 @@ func TestEditsAreConditional(t *testing.T) {
 {"create":{"_index":"people"}}
 {"name":""}
 `
-	if f.lastBulk != want {
-		t.Errorf("\n got %s\nwant %s", f.lastBulk, want)
+	got := ""
+	for _, r := range f.grep("POST /_bulk") { // two: the delete waits for the answer to the updates
+		got += strings.TrimPrefix(r, "POST /_bulk?refresh=true ")
+	}
+	if got != want || len(f.grep("POST /_bulk")) != 2 {
+		t.Errorf("\n got %s\nwant %s", got, want)
 	}
 	st = plan(db.Change{Kind: db.Delete, Key: key("4")}, db.Change{Kind: db.Delete, Key: key("5")})
 	err := s.Apply(ctx, st)
