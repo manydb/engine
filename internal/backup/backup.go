@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -308,6 +311,48 @@ type job struct {
 	prep func(*exec.Cmd) (func(error) error, error) // opens files before Start; the returned func runs after Wait
 	show string                                     // appended to Display
 	note string                                     // first line of the job output (what Plan left out)
+	read func() (line func(string), end func(out func(string)) error)
+}
+
+// ErrPartly is the end of a restore whose tool reports success although a part of the file was not restored.
+var ErrPartly = errors.New("not everything was restored")
+
+var (
+	mongoCountRe = regexp.MustCompile(`\s(\d+) document\(s\) restored successfully\. (\d+) document\(s\) failed to restore`)
+	mysqlErrorRe = regexp.MustCompile(`^ERROR \d+ (\([0-9A-Z]{5}\) )?at line \d+`)
+)
+
+// mongoCounts reads the last line of mongorestore, which ends with exit code 0 whatever it says.
+func mongoCounts() (func(string), func(func(string)) error) {
+	done, failed := "", ""
+	return func(l string) {
+			if m := mongoCountRe.FindStringSubmatch(l); m != nil {
+				done, failed = m[1], m[2]
+			}
+		}, func(out func(string)) error {
+			if failed != "" && failed != "0" {
+				return fmt.Errorf("%w: %s documents went in, %s failed; a document whose _id is already there is not replaced", ErrPartly, done, failed)
+			}
+			if done == "0" {
+				out("0 documents were restored: the file has none for this database")
+			}
+			return nil
+		}
+}
+
+// mysqlErrors counts the statements that failed under --force, with which the client ends with exit code 0.
+func mysqlErrors() (func(string), func(func(string)) error) {
+	n := 0
+	return func(l string) {
+			if mysqlErrorRe.MatchString(l) {
+				n++
+			}
+		}, func(func(string)) error {
+			if n > 0 {
+				return fmt.Errorf("%w: %d statement(s) of the file failed, the others ran", ErrPartly, n)
+			}
+			return nil
+		}
 }
 
 var (
@@ -534,6 +579,9 @@ func Ended(ctx context.Context, cmd *exec.Cmd, restore bool, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrPartly) { // says it already
+		return err
+	}
 	left := "no file was written"
 	if restore {
 		left = "what it restored before that stays in the database"
@@ -565,6 +613,69 @@ func sniff(file string) (archive, gz bool, err error) {
 	head := make([]byte, 5)
 	n, _ := io.ReadFull(f, head)
 	return string(head[:n]) == "PGDMP", n > 1 && head[0] == 0x1f && head[1] == 0x8b, nil
+}
+
+// archiveDatabases names the databases in a mongodump archive, from the list of collections at its start. ok is false
+// for a file that is no archive or cannot be read here: mongorestore says what is wrong with it.
+func archiveDatabases(file string) (names []string, ok bool) {
+	st, err := os.Stat(file)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	if head, _ := r.Peek(2); string(head) == "\x1f\x8b" {
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, false
+		}
+		r = bufio.NewReader(zr)
+	}
+	var word [4]byte
+	if _, err := io.ReadFull(r, word[:]); err != nil || binary.LittleEndian.Uint32(word[:]) != 0x8199e26d {
+		return nil, false
+	}
+	for i := 0; ; i++ { // a header, one document per collection, and -1
+		if head, err := r.Peek(4); err != nil {
+			return nil, false
+		} else if n := binary.LittleEndian.Uint32(head); n == 0xffffffff {
+			return names, i > 0
+		} else if n > 64<<20 { // no such document: the file is damaged
+			return nil, false
+		}
+		doc, err := bson.ReadDocument(r)
+		if err != nil {
+			return nil, false
+		}
+		// the oplog of a dump of the whole server has no database
+		if n, _ := doc.Lookup("db").StringValueOK(); i > 0 && n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+}
+
+// fromDatabase is the database of the archive that goes into the database into under that other name; "" when the
+// archive has one of the same name, or cannot be read here.
+func fromDatabase(file, into string) (string, error) {
+	names, ok := archiveDatabases(file)
+	switch base := filepath.Base(file); {
+	case !ok || slices.Contains(names, into):
+		return "", nil
+	case len(names) == 0:
+		return "", fmt.Errorf("%s holds no collection: there is nothing to restore", base)
+	case len(names) == 1:
+		return names[0], nil
+	default:
+		slices.Sort(names)
+		if n := len(names); n > 10 {
+			names = append(names[:10:10], fmt.Sprintf("%d more", n-10))
+		}
+		return "", fmt.Errorf("%s holds the databases %s, and none called %s: open the one to restore", base, strings.Join(names, ", "), into)
+	}
 }
 
 // PlanNewDatabase is what has to run before a restore into the new database name. Nothing on MongoDB, where mongorestore
@@ -677,7 +788,11 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			return dump(plain(o, env, tool.Path, args...), o.File, true, o.Gzip), nil
 		}
 		// shortcut: data-only/schema-only cannot filter a restore; they are ignored here.
-		return load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip), nil
+		cmd := load(plain(o, env, tool.Path, append(args, "--", d)...), o.File, o.Gzip)
+		jobsMu.Lock()
+		jobs[cmd].read = mysqlErrors
+		jobsMu.Unlock()
+		return cmd, nil
 	case config.Mongo:
 		u := url.URL{Scheme: "mongodb", Host: c.Host + ":" + o.port(), Path: "/" + d}
 		as := c.Options["authSource"]
@@ -691,12 +806,27 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			u.RawQuery = url.Values{"authSource": {as}}.Encode()
 		}
 		var rename []string
+		from, note := "", ""
 		if restore && o.NewDatabase != "" {
+			from = "$db$"
+		} else if restore && d != "" {
+			var err error
+			if from, err = fromDatabase(o.File, d); err != nil {
+				return nil, err
+			}
+			if from != "" {
+				note = fmt.Sprintf("The file holds the database %s: its collections go into %s.", from, d)
+			}
+			if strings.ContainsAny(from, "$*\\") { // these mean something in --nsFrom
+				from = "$db$"
+			}
+		}
+		if from != "" {
 			if strings.ContainsAny(d, "/\\. \"$*\x00") {
 				return nil, fmt.Errorf("%q cannot be the name of a MongoDB database", d)
 			}
 			u.Path = "/" // a database there is a filter: only what the archive has under that name would be restored
-			rename = []string{"--nsFrom=$db$.$coll$", "--nsTo=" + d + ".$coll$"}
+			rename = []string{"--nsFrom=" + from + ".$coll$", "--nsTo=" + d + ".$coll$"}
 		}
 		args := append([]string{"--uri=" + u.String()}, rename...)
 		if restore {
@@ -709,7 +839,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		}
 		cmd := plain(o, nil, tool.Path, args...)
 		cfgJob := func(inner *job) *job { // password via a 0600 --config file, not argv
-			return &job{show: inner.show, prep: func(cm *exec.Cmd) (func(error) error, error) {
+			return &job{show: inner.show, note: inner.note, read: inner.read, prep: func(cm *exec.Cmd) (func(error) error, error) {
 				fin := func(err error) error { return err }
 				if inner.prep != nil {
 					var err error
@@ -737,7 +867,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 			}}
 		}
 		if restore {
-			return attach(cmd, cfgJob(&job{})), nil
+			return attach(cmd, cfgJob(&job{note: note, read: mongoCounts})), nil
 		}
 		dump(cmd, o.File, false, false)
 		jobsMu.Lock()
@@ -783,6 +913,11 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	if j != nil && j.note != "" {
 		out(j.note)
 	}
+	line, ended := out, func(func(string)) error { return nil }
+	if j != nil && j.read != nil {
+		see, end := j.read()
+		line, ended = func(l string) { see(l); out(l) }, end
+	}
 	r, w := io.Pipe()
 	cmd.Stdout, cmd.Stderr = w, w
 	cmd.WaitDelay = time.Second // closes the pipe even if a grandchild keeps it open
@@ -810,7 +945,7 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
-		out(sc.Text())
+		line(sc.Text())
 	}
 	io.Copy(io.Discard, r) // an over-long line stops the scanner; keep draining so the child is not blocked
 	err := <-waitErr
@@ -819,7 +954,10 @@ func Run(ctx context.Context, cmd *exec.Cmd, out func(line string)) error {
 		fin(ctx.Err())
 		return ctx.Err()
 	}
-	return fin(err)
+	if err = fin(err); err != nil {
+		return err
+	}
+	return ended(out)
 }
 
 var uriPass = regexp.MustCompile(`(://[^:/@\s]*):[^@\s]*@`)
