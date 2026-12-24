@@ -133,3 +133,50 @@ func TestReview678SplitClearsSavedAsAndDirtyCountsOtherPane(t *testing.T) {
 		t.Fatal("text in the other pane counts as unsaved")
 	}
 }
+
+// #753: left and right go through the two panes of a split, and to the sidebar and the row details beside them.
+func TestFocusGoesThroughTheSplitPanes(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.prefix("e")
+	h.run("split_right")
+	w := h.a.ws()
+	at := func() string {
+		switch {
+		case w.focusSB:
+			return "sidebar"
+		case w.focusDetail:
+			return "details"
+		}
+		return map[int]string{0: "left", 1: "right"}[w.panes.pane]
+	}
+	walk := func(steps ...string) {
+		t.Helper()
+		for i := 0; i < len(steps); i += 2 {
+			h.run("focus_" + steps[i])
+			if at() != steps[i+1] {
+				t.Fatalf("step %d, %s: %s has the keys, want %s", i/2+1, steps[i], at(), steps[i+1])
+			}
+		}
+	}
+	if at() != "right" {
+		t.Fatal(at())
+	}
+	walk("left", "left", "left", "sidebar", "left", "sidebar", "right", "left", "right", "right", "right", "right")
+	if _, ok := w.tab().(*queryTab); !ok {
+		t.Error("the right pane does not show the editor")
+	}
+	w.focusSB = true // a click in the sidebar
+	walk("right", "left")
+	if tt, ok := w.tab().(*tableTab); !ok || tt.ref.Name != "customers" {
+		t.Error("the left pane does not show the table")
+	}
+
+	h.run("split_right") // the table goes to the other side, which closes the split
+	if w.panes.split {
+		t.Fatal("still split")
+	}
+	h.run("toggle_row_detail")
+	walk("left", "sidebar", "right", "left", "right", "details", "left", "left")
+}

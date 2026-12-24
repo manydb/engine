@@ -214,6 +214,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 			}
 			made := d.mark(plain(sts), d.createMarks(&t))
 			start, own := t, withOrig(t)
+			own.Exact = true
 			if p := d.new[parentKey(t)]; p != nil {
 				start.Columns = d.inherited(nil, p, nil)
 				own.Columns = ownColumns(start.Columns, p, &t)
@@ -261,6 +262,7 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		}
 		if heir { // a default or NOT NULL of its own in a column that comes from them
 			start, own := now, withOrig(now)
+			own.Exact = true
 			start.Columns = d.handed(&t)
 			if sts, err = d.plan(offline(start), &own); err != nil {
 				return fail(t, err)
@@ -388,7 +390,7 @@ func (d *differ) columnsChange(key string, cols []string) bool {
 	}
 	for _, name := range cols {
 		a, b := column(o, name), column(t, name)
-		if a != nil && (b == nil || !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type))) {
+		if a != nil && (b == nil || !strings.EqualFold(strings.TrimSpace(a.Type), strings.TrimSpace(b.Type)) || a.Props.Collation != b.Props.Collation) {
 			return true
 		}
 	}
@@ -433,6 +435,14 @@ func align(o, t db.TableDef) db.TableDef {
 		if same(oc.Extra, c.Extra) {
 			c.Extra = oc.Extra
 		}
+		if same(oc.Props.Collation, c.Props.Collation) {
+			c.Props.Collation = oc.Props.Collation
+		}
+		if oc.Props.TypeStorage == "" || c.Props.TypeStorage == "" { // not read on one side: CockroachDB and PostgreSQL
+			coll := c.Props.Collation
+			c.Props = oc.Props
+			c.Props.Collation = coll
+		}
 	}
 	if same(o.Partition.By, t.Partition.By) {
 		t.Partition.By = o.Partition.By
@@ -469,6 +479,7 @@ func respellDef(t db.TableDef, to string) ([]db.Column, []db.Index) {
 	for i := range cols {
 		c := &cols[i]
 		c.Type, c.Default, c.Extra = respell(c.Type, t.Schema, to), respell(c.Default, t.Schema, to), respell(c.Extra, t.Schema, to)
+		c.Props.Collation = respell(c.Props.Collation, t.Schema, to)
 	}
 	for i := range ixs {
 		ixs[i].Condition = respell(ixs[i].Condition, t.Schema, to)

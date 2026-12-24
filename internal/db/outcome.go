@@ -63,6 +63,18 @@ func StoppedAt(i int, err error) error {
 	return PartlyApplied(err, done)
 }
 
+// FailedAt is StoppedAt when the driver knows what err, the error of stmts[i], means. answered: the server refused the statement
+// and did nothing of it, so that nothing at all is saved when it was the first. Otherwise nobody knows whether it is saved.
+func FailedAt(i int, err error, answered bool) error {
+	switch {
+	case !answered:
+		return StoppedAt(i, Unconfirmed(err))
+	case i == 0:
+		return NothingSaved(err)
+	}
+	return StoppedAt(i, err)
+}
+
 // SavedChanges says for each change that stmts were planned from whether it is saved, after a commit that ended with err.
 // nil: none is, or it is not known. A change is saved when all of its statements are.
 func SavedChanges(stmts []Statement, err error) []bool {
