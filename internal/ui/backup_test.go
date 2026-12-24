@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"manydb/internal/config"
 )
@@ -60,7 +59,6 @@ func TestM3BackupShowsRedactedCommandAndStreams(t *testing.T) {
 	h.press("enter")
 	h.wantDialog("pg_dump")
 	h.wantNot("PGPASSWORD")
-	h.wait = time.Second // starting the tool takes longer than the harness's idle window
 	h.press("enter")
 	h.want("dumping")
 	h.want("done")

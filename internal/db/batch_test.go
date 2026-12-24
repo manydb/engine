@@ -65,6 +65,59 @@ func TestSplitMariaDBBlocks(t *testing.T) {
 	}
 }
 
+// #583: like #387, for the scripting languages of BigQuery and Snowflake.
+func TestSplitScriptBlocks(t *testing.T) {
+	both := [][]string{
+		{"IF (FALSE) THEN SELECT 1; DELETE FROM a; ELSEIF (TRUE) THEN DELETE FROM b; ELSE IF (TRUE) THEN SELECT IF(1,2,3); END IF; SELECT 2; END IF", "SELECT 1"},
+		{"BEGIN SELECT 1; DELETE FROM a; END", "SELECT 1"},
+		{"-- c\n/* d */ begin\u00a0select 1; delete from a; end", "SELECT 1"},
+		{"BEGIN BEGIN TRANSACTION; DELETE FROM a; COMMIT; EXCEPTION WHEN x THEN BEGIN ROLLBACK; SELECT 1; END; IF (TRUE) THEN SELECT 1; END IF; DELETE FROM b; END", "SELECT 1"},
+		{"BEGIN EXCEPTION WHEN x THEN IF (TRUE) THEN SELECT 1; DELETE FROM a; END IF; DELETE FROM b; END", "SELECT 1"},
+		{"WHILE (x < 3) DO SELECT CASE WHEN a THEN IF(1,2,3) ELSE 1 END; DELETE FROM a; END WHILE", "SELECT 1"},
+		{"LOOP DELETE FROM a; BREAK; END LOOP", "SELECT 1"},
+		{"REPEAT SELECT REPEAT('a', 2); DELETE FROM a; UNTIL (CASE WHEN x THEN TRUE END) END REPEAT", "SELECT 1"},
+		{"FOR r IN (SELECT 1 AS x) DO DELETE FROM a; SELECT 1; END FOR", "SELECT 1"},
+		{"CASE (x) WHEN 1 THEN SELECT CASE WHEN 1 THEN 2 END; DELETE FROM a; ELSE BEGIN SELECT 1; END; END CASE", "SELECT 1"},
+		{"BEGIN MERGE INTO a USING b ON a.x = b.x WHEN MATCHED THEN UPDATE SET y = 1 WHEN NOT MATCHED THEN INSERT (x) VALUES (1); DELETE FROM a; END", "SELECT 1"},
+		{"BEGIN SELECT r.end, r.begin, 'END', `END`, x AS y FROM r; DELETE FROM a; END", "SELECT 1"},
+		{"BEGIN", "DELETE FROM a", "COMMIT", "BEGIN TRANSACTION", "DELETE FROM a", "ROLLBACK"},
+		{"CREATE OR REPLACE PROCEDURE d.p(begin INT64) BEGIN SELECT 1; DELETE FROM a; END", "SELECT 1"},
+		{"BEGIN CREATE PROCEDURE p() BEGIN SELECT 1; IF (TRUE) THEN DELETE FROM b; END IF; END; DELETE FROM a; END", "SELECT 1"},
+		{"DROP TABLE IF EXISTS a", "CREATE TABLE IF NOT EXISTS a (x INT)", "CREATE TABLE b AS SELECT CASE WHEN 1 THEN 2 END AS y", "SELECT begin, declare FROM t", "SELECT 1"},
+	}
+	for dialect, own := range map[string][][]string{
+		"bigquery": {
+			{"SELECT 1", "DECLARE x INT64 DEFAULT 3; SELECT x; DELETE FROM a WHERE b = x"},
+			{"# c\r IF a THEN RETURN; END IF; DELETE FROM a; DELETE FROM b"},
+			{"IF a THEN RAISE USING MESSAGE = 'x'; END IF; DELETE FROM a"},
+			{"SELECT 1", "RETURN; DELETE FROM a"},
+			{"l: BEGIN SELECT 1; LEAVE l; DELETE FROM a; END l", "l: LOOP BREAK l; END LOOP l", "SELECT 1"},
+			{"BEGIN DECLARE x INT64; m: WHILE x < 3 DO SET x = 1; CONTINUE m; END WHILE m; DELETE FROM a; END", "SELECT 1"},
+			{"CREATE PROCEDURE p() BEGIN RETURN; DELETE FROM a; END", "SELECT 1"},
+			{"CREATE TEMP FUNCTION f(x INT64) AS (CASE WHEN x = 1 THEN 2 END)", "CREATE TABLE FUNCTION f() AS SELECT 1", "SELECT 1"},
+		},
+		"snowflake": {
+			{"DECLARE x INT DEFAULT 1; c CURSOR FOR SELECT 1; BEGIN OPEN c; DELETE FROM a; RETURN x; END", "SELECT 1"},
+			{"DECLARE p PROCEDURE() RETURNS INT AS BEGIN SELECT 1; DELETE FROM a; END; BEGIN CALL p(); DELETE FROM b; END", "SELECT 1"},
+			{"BEGIN LET x := 1; SELECT v:loop, :begin, v:case FROM t; DECLARE y INT; BEGIN DELETE FROM a; END; DELETE FROM b; END", "SELECT 1"},
+			{"FOR i IN 1 TO 3 LOOP DELETE FROM a; IF (i = 1) THEN CONTINUE; END IF; END LOOP", "WHILE (TRUE) LOOP DELETE FROM a; BREAK; END LOOP", "SELECT 1"},
+			{"// c\nCREATE OR REPLACE SECURE PROCEDURE p(begin DATE) RETURNS INT LANGUAGE SQL AS DECLARE x INT; BEGIN SELECT 1; DELETE FROM a; END", "SELECT 1"},
+			{"CREATE PROCEDURE p() RETURNS INT LANGUAGE SQL AS $$ BEGIN SELECT 1; DELETE FROM a; END; $$", "SELECT 1"},
+			{"CREATE TASK IF NOT EXISTS t SCHEDULE = '1 minute' AS BEGIN SELECT 1; DELETE FROM a; END", "ALTER TASK t MODIFY AS BEGIN DELETE FROM a; END", "ALTER TASK t RESUME", "SELECT 1"},
+			{"CREATE ALERT l SCHEDULE = '1 minute' IF (EXISTS (SELECT 1)) THEN BEGIN DELETE FROM a; SELECT 1; END", "SELECT 1"},
+			{"WITH p AS PROCEDURE() RETURNS INT LANGUAGE SQL AS BEGIN SELECT 1; DELETE FROM a; END CALL p()", "WITH p AS (SELECT 1) SELECT * FROM p", "SELECT 1"},
+			{"BEGIN SELECT start, end FROM a; DELETE FROM a; END", "BEGIN WORK", "BEGIN NAME x", "BEGIN name := 1; DELETE FROM a; END", "SELECT 1"},
+			{"BEGIN IF (a) THEN RETURN 1; END IF; END", "DELETE FROM a"},
+		},
+	} {
+		for _, want := range append(own, both...) {
+			if got := texts(dialect, strings.Join(want, "; ")); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s\ngot  %q\nwant %q", dialect, got, want)
+			}
+		}
+	}
+}
+
 // A file is read in pieces: a statement that text after the piece may still join has to wait for it.
 func TestSplitPartKeepsWhatMayGoOn(t *testing.T) {
 	for text, want := range map[string]int{
@@ -97,6 +150,15 @@ func TestCompound(t *testing.T) {
 		{"mysql", "l: LOOP LEAVE l; END LOOP", true, false, ""},
 		{"mysql", "BEGIN", false, false, ""},
 		{"postgres", "BEGIN; DROP TABLE t", false, false, ""},
+		{"bigquery", "BEGIN SELECT 1; EXECUTE IMMEDIATE 'x'; END", true, false, "EXECUTE"},
+		{"bigquery", "l: LOOP DROP TABLE t; END LOOP", true, false, "DROP"},
+		{"bigquery", "DECLARE x INT64; DELETE FROM t WHERE a = x", true, false, ""},
+		{"bigquery", "RETURN; TRUNCATE TABLE t", true, false, "TRUNCATE"},
+		{"bigquery", "BEGIN TRANSACTION", false, false, ""},
+		{"snowflake", "IF (TRUE) THEN GRANT ROLE a TO USER b; END IF", true, false, "GRANT"},
+		{"snowflake", "WITH p AS PROCEDURE() RETURNS INT AS BEGIN DROP TABLE t; END CALL p()", true, false, "DROP"},
+		{"snowflake", "BEGIN NAME x", false, false, ""},
+		{"snowflake", "SELECT 1", false, false, ""},
 	} {
 		rows := c.dialect == "mssql" && BatchRows(c.stmt)
 		if got := Compound(c.dialect, c.stmt); got != c.block || rows != c.rows || BuriedDDL(c.dialect, c.stmt) != c.ddl {
