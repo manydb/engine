@@ -1,5 +1,5 @@
 # The web app build this engine embeds: a release of github.com/manydb/web. `make web` downloads it into
 # internal/web/dist and checks it against the checksum. To ship a web change, release the web repository,
 # then put its version and the checksum from that release's checksums.txt here.
-version=0.2.2
-sha256=8051e7285cb81417c09a90563cca12893bcc79a0cc3083a283fb167a80c84e6b
+version=0.2.3
+sha256=e51df9aa6aa03401f8253309c10241a6922e8bdd8ae9722a62d9e32d59994c32
