@@ -614,10 +614,26 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	for i, st := range stmts {
 		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			discard(c) // see Apply
+			if i == 1 && stmts[0].Undo != "" {
+				// the ALTER after it is refused as a whole; once it is done there is no way back
+				return s.takeBack(ctx, stmts, i, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+			}
 			return ddlFailure(s.engine(), i, len(stmts), st.Shown(), err)
 		}
 	}
 	return nil
+}
+
+func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
+	if !answered(err) {
+		return db.Unconfirmed(db.TakeBack(stmts, i, err, nil))
+	}
+	return db.TakeBack(stmts, i, err, func(undo string) error {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
+		defer cancel()
+		_, err := s.db().ExecContext(uctx, undo)
+		return err
+	})
 }
 
 // dropsSeveral: such a statement can fail after a part of it is done (MariaDB, MySQL before 8.0).

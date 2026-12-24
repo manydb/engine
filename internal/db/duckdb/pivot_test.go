@@ -16,6 +16,11 @@ func TestPivot(t *testing.T) {
 		for _, c := range []struct{ stmt, columns, rows string }{
 			{"PIVOT (FROM books SELECT author_id, id) ON id IN (1, 2) USING count(*) ORDER BY ALL LIMIT 1", "author_id INTEGER, 1 BIGINT, 2 BIGINT", ""},
 			{"UNPIVOT (SELECT 1 a, 2 b) ON a, b", "name VARCHAR, value INTEGER", "[[a 1] [b 2]]"},
+			{"UNPIVOT (SELECT 1 a, 2 b) ON a, b INTO NAME n VALUE v", "n VARCHAR, v INTEGER", "[[a 1] [b 2]]"},
+			{"PRAGMA table_info('authors')", "", ""},
+			{"PRAGMA show_tables", "", ""},
+			{"PRAGMA database_size", "", ""},
+			{"PRAGMA storage_info('authors')", "", ""},
 			{"PIVOT_WIDER (SELECT 'x' k, 5 v) ON k USING sum(v)", "x HUGEINT", ""},
 			{"WITH q AS (SELECT 1 a, 2 b) UNPIVOT q ON a, b", "name VARCHAR, value INTEGER", "[[a 1] [b 2]]"},
 			{"FROM (SELECT 1 a)", "a INTEGER", "[[1]]"},
@@ -29,7 +34,7 @@ func TestPivot(t *testing.T) {
 			for _, x := range r.Columns {
 				cols = append(cols, x.Name+" "+x.Type)
 			}
-			if got := strings.Join(cols, ", "); got != c.columns || c.rows != "" && fmt.Sprint(r.Rows) != c.rows {
+			if got := strings.Join(cols, ", "); c.columns != "" && got != c.columns || c.rows != "" && fmt.Sprint(r.Rows) != c.rows {
 				t.Errorf("%s: %s %v", c.stmt, got, r.Rows)
 			}
 		}
