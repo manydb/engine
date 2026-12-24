@@ -59,6 +59,7 @@ type App struct {
 	toastDone   bool                     // it reports something that was done (did)
 	atWork      atomic.Int64             // statements and jobs on their way (see working)
 	trouble     string                   // shown as a toast that the next one must not wipe: that one often follows at once ("saved")
+	startWarn   string                   // what config.toml had wrong at the start, said again with the first connection
 	queues      map[string]chan struct{} // the last work asked for per key (offLoop)
 	writes      writes                   // what is being saved off the loop (offWrite)
 	queries     []store.Query            // the saved queries as last read (readQueries)
@@ -219,6 +220,8 @@ func (a *App) init() tea.Cmd {
 	if a.mcpErr != nil {
 		startup = append(startup, "MCP server could not start: "+a.mcpErr.Error())
 	}
+	startup = append(startup, a.d.Cfg.Warnings...) // also printed to stderr by main
+	a.startWarn = strings.Join(a.d.Cfg.Warnings, "  ·  ")
 	if e := themeError(a.d.Cfg.Theme); e != "" {
 		startup = append(startup, e)
 	}
@@ -552,6 +555,9 @@ func (a *App) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.wss = append(a.wss, w)
 		a.active, a.inWS = len(a.wss)-1, true
 		w.logBootstrap()
+		if a.startWarn != "" { // "connecting" and "connected" follow the start at once: nobody would have read it
+			a.trouble, a.startWarn = a.startWarn, ""
+		}
 		cmds := []tea.Cmd{a.did("connected to %s", c.Name), w.init(), w.restoreTabs()}
 		if c.Open != nil {
 			cmds = append(cmds, w.openTarget(*c.Open))

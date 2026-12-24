@@ -163,3 +163,23 @@ func TestPutKeysMergesIntoExistingKeys(t *testing.T) {
 		t.Fatalf("an empty list must reset only that action: %s", b)
 	}
 }
+
+// The page is told which numbers of config.toml were out of range, until the settings are saved.
+func TestMetaCarriesConfigWarnings(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.toml")
+	os.WriteFile(p, []byte("[web]\nfont_size = 5\n"), 0o600)
+	loaded, err := config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvCfg(t, "", func(c *config.Config) { *c = loaded })
+	e.s.o.CfgPath = p
+	m := e.ok("GET", "/api/meta", nil)
+	if w := m["configWarnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), "web.font_size = 5") || m["web"].(map[string]any)["fontSize"] != float64(6) {
+		t.Fatalf("warnings %v, web %v", w, m["web"])
+	}
+	e.ok("PUT", "/api/settings", map[string]any{"values": map[string]string{"table.alternating_rows": "true"}})
+	if w := e.ok("GET", "/api/meta", nil)["configWarnings"].([]any); len(w) != 0 {
+		t.Fatalf("after a save: %v", w)
+	}
+}
