@@ -493,18 +493,19 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 	for _, s := range stmts {
 		gated = append(gated, db.Statement{Text: s.Text})
 	}
+	var lost []*resultView // edited results that the user agreed to lose
 	go_ := func() tea.Cmd {
 		return t.leaves(stmts, func() tea.Cmd {
-			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.start(stmts) })
+			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.startOver(stmts, lost) })
 		})
 	}
 	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
 		if edited(r) {
 			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
-				for _, r := range t.res { // now: result_mode = append keeps the results, and the run may still be refused
+				for _, r := range t.res {
 					if edited(r) {
-						r.grid.DiscardPending()
+						lost = append(lost, r)
 					}
 				}
 				return go_()
@@ -525,12 +526,18 @@ func (t *queryTab) CancelWork() tea.Cmd {
 	return t.Cancel()
 }
 
-func (t *queryTab) start(stmts []db.Stmt) tea.Cmd {
+func (t *queryTab) start(stmts []db.Stmt) tea.Cmd { return t.startOver(stmts, nil) }
+
+// startOver runs stmts; the edits of lost go when the run is not refused, also when result_mode = append keeps the results.
+func (t *queryTab) startOver(stmts []db.Stmt, lost []*resultView) tea.Cmd {
 	if t.running || t.closed {
 		return nil
 	}
 	if err := t.ws.elsewhere(); t.pin == nil && err != nil {
 		return t.ws.a.fail(err)
+	}
+	for _, r := range lost {
+		r.grid.DiscardPending()
 	}
 	t.closeCursors()
 	var keep []*resultView // pinned results stay; everything else is replaced (result_mode = append keeps all)

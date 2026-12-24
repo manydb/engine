@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -16,6 +17,20 @@ func (w *Workspace) tabTitle(t tabber) string {
 		return n
 	}
 	return t.Title()
+}
+
+// tabPlace names tab i by its number in the tab bar, which starts again in the second of two panes.
+func (w *Workspace) tabPlace(i int) string {
+	g, n := w.pane(w.tabs[i]), 0
+	for _, t := range w.tabs[:i+1] {
+		if w.pane(t) == g {
+			n++
+		}
+	}
+	if !w.panes.split {
+		return fmt.Sprintf("tab %d", n)
+	}
+	return fmt.Sprintf("tab %d on the %s", n, [2]string{"left", "right"}[g])
 }
 
 func (w *Workspace) tabAction(name string) tea.Cmd {
@@ -59,7 +74,7 @@ func (w *Workspace) tabAction(name string) tea.Cmd {
 // closeMany closes every tab keep rejects, asking first when some of them have unsaved changes.
 func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 	var drop []tabber
-	dirty := 0
+	dirty, edits, texts := 0, 0, 0 // tabs with anything to lose; with pending edits; with text in a second editor
 	for i, t := range w.tabs {
 		if !keep(i) {
 			if w.sends(t) {
@@ -68,6 +83,13 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 			drop = append(drop, t)
 			if t.Dirty() {
 				dirty++
+				q, _ := t.(*queryTab)
+				if q == nil || q.pendingEdits() || q.fileDirty() || q.inTx {
+					edits++
+				}
+				if q != nil && q.otherText() {
+					texts++
+				}
 			}
 		}
 	}
@@ -85,7 +107,14 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 		return w.a.did("closed %s", plural(len(drop), "tab"))
 	}
 	if dirty > 0 {
-		w.a.push(&confirmDlg{title: "Close " + plural(dirty, "tab") + " with unsaved changes?", lines: []string{"Pending edits in them will be lost."}, yes: "Close", danger: true, onYes: do})
+		var lines []string
+		if edits > 0 {
+			lines = append(lines, "Pending edits in them will be lost.")
+		}
+		if texts > 0 {
+			lines = append(lines, "The text of the second editor of "+plural(texts, "tab")+" will be lost.")
+		}
+		w.a.push(&confirmDlg{title: "Close " + plural(dirty, "tab") + " with unsaved changes?", lines: lines, yes: "Close", danger: true, onYes: do})
 		return nil
 	}
 	return do()

@@ -210,7 +210,8 @@ func (s *Server) exportJob(ss *session, req exportReq, o export.Options) (any, e
 func (j *job) wasCut(n int) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.cut, j.fileName, j.lines = n, export.CutName(j.fileName, n), append(j.lines, export.CutNote(n))
+	j.cut, j.fileName = n, export.CutName(j.fileName, n)
+	j.out.Add(export.CutNote(n))
 }
 
 func (j *job) removeFile() {
@@ -234,7 +235,7 @@ func (j *job) snapshot() map[string]any {
 	if hits == nil {
 		hits = []hitJSON{}
 	}
-	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "cut": j.cut, "checked": j.checked, "hits": hits, "lines": append([]string{}, j.lines...), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
+	return map[string]any{"done": j.done, "error": j.err, "rows": j.rows, "batches": j.batches, "total": j.total, "cut": j.cut, "checked": j.checked, "hits": hits, "lines": j.out.Lines(), "paused": j.paused != nil && j.paused.Load(), "kind": j.kind, "title": j.title, "file": snapFile(j), "download": j.done && j.err == "" && j.file != ""}
 }
 
 func mimeAttachment(name string) string {
