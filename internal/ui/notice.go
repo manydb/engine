@@ -54,7 +54,7 @@ func (a *App) inPanel() bool {
 	case a.toast == "":
 		return false
 	case a.zen(): // it shares the top bar with the place
-		l, _ := a.topParts()
+		l, _ := a.topParts(0)
 		return width(a.toast)+5 > a.w-width(l)
 	}
 	return !a.statusFits(a.toast) && (a.toastErr || width(a.toast)+4 > a.w)
