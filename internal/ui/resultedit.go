@@ -118,6 +118,7 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 			have[rv.grid.Cols[i].Name] = true
 		}
 	}
+	rv.grid.fitHeaders()
 	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
 		rv.ref, rv.grid.Editable = &ref, true

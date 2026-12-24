@@ -171,8 +171,42 @@ func sameNames(old map[string]gridCol, cols []gridCol) bool {
 // ToTop moves the cursor and scroll to the first row (a new query, not a reload).
 func (g *Grid) ToTop() { g.row, g.top, g.selecting = 0, 0, false }
 
+// headWidth is the room the header of c takes: its name, the ⚷ of a key and the sort mark, or the place for one.
+func headWidth(c gridCol, mark string) int {
+	w := width(oneLine(c.Name)) + max(2, 1+width(mark))
+	if c.PK {
+		w++
+	}
+	return min(w, 40)
+}
+
+// sortMark is the arrow in the header of a sorted column, with its place when several are sorted: ▲1 ▼2.
+func (g *Grid) sortMark(name string) string {
+	arrow := map[bool]string{false: "▲", true: "▼"}
+	if len(g.Sorts) > 1 {
+		for k, s := range g.Sorts {
+			if s.Column == name {
+				return arrow[s.Desc] + strconv.Itoa(k+1)
+			}
+		}
+	}
+	if g.SortCol == name {
+		return arrow[g.SortDesc]
+	}
+	return ""
+}
+
+// fitHeaders widens the columns whose header needs more room since the rows were set: the key or the sort was not known then.
+func (g *Grid) fitHeaders() {
+	for i := range g.Cols {
+		if c := &g.Cols[i]; !c.Sized {
+			c.Width = max(c.Width, headWidth(*c, g.sortMark(c.Name)))
+		}
+	}
+}
+
 func autoWidth(c gridCol, rows [][]any, i int) int {
-	w := min(width(oneLine(c.Name))+2, 40)
+	w := headWidth(c, "")
 	for r := 0; r < len(rows) && r < 1000; r++ { // shortcut: the first 1000 rows size a column; a longer value further down is clipped
 		if i < len(rows[r]) {
 			w = max(w, min(width(cellText(rows[r][i])), 40))
@@ -1141,29 +1175,25 @@ func (g *Grid) View(th Theme, focused bool) string {
 	hdr.WriteString(th.HeaderCell.Render(fit("", gw)))
 	keyed := th.on(th.HeaderCell, th.Accent)
 	hsep := th.HeaderCell.Foreground(lipgloss.Color(th.pal["grid_line"])).Render("│")
-	arrow := map[bool]string{false: "▲", true: "▼"}
 	for i, used := g.left, gw; i < len(g.Cols) && used < g.W; i++ {
 		c, w := g.Cols[i], g.shownWidth(i, used)
 		used += c.Width + 1
 		name, st := oneLine(c.Name), th.HeaderCell
-		mark := ""
-		if g.SortCol == c.Name {
-			mark = arrow[g.SortDesc]
+		room := w
+		if c.PK {
+			room--
 		}
-		if len(g.Sorts) > 1 { // several sort keys: every one is marked with its order
-			for k, s := range g.Sorts {
-				if s.Column == c.Name {
-					mark = arrow[s.Desc] + strconv.Itoa(k+1)
-				}
+		if mark := g.sortMark(c.Name); mark != "" { // the sorted column is the one the eye looks for
+			st = keyed
+			if left := room - 1 - width(mark); left < 1 {
+				name = mark
+			} else { // a name that does not fit is cut, never the arrow
+				name = strings.TrimRight(fit(name, min(left, max(1, width(name)))), " ") + " " + mark
 			}
 		}
-		if mark != "" { // the sorted column is the one the eye looks for
-			st = keyed
-			name += " " + mark
-		}
-		cell := st.Render(fit(name, w))
+		cell := st.Render(fit(name, room))
 		if c.PK && w > 0 {
-			cell = keyed.Render("⚷") + st.Render(fit(name, w-1)) // the key mark in accent, as the web draws it
+			cell = keyed.Render("⚷") + cell // the key mark in accent, as the web draws it
 		}
 		hdr.WriteString(hsep + cell)
 	}
