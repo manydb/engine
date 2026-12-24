@@ -481,7 +481,7 @@ func (w *Workspace) executeOn(tab tabber, sess db.Session, stale func() string, 
 			if err == nil {
 				rows.After(context.Background(), sess)
 			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: atomic && !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
 		})
 	})
 }
