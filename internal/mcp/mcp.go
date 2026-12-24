@@ -275,6 +275,12 @@ func tool(name, description string, hints *sdk.ToolAnnotations) *sdk.Tool {
 	return &sdk.Tool{Name: name, Description: description, Annotations: hints}
 }
 
+// noted is an answer that has no field for a notice, such as a list: the notice follows it as a text of its own.
+type noted struct {
+	v      any
+	notice string
+}
+
 var (
 	yes, no = true, false
 	reads   = &sdk.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &no}
@@ -290,6 +296,10 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 	// would publish an output schema and send structuredContent, which a client may read instead of the text.
 	run := func(ctx context.Context, tool, conn, sql string, f func() (any, error)) (*sdk.CallToolResult, any, error) {
 		v, err := f()
+		n, _ := v.(noted)
+		if n.v != nil {
+			v = n.v
+		}
 		var b []byte
 		if err == nil {
 			b, err = json.Marshal(v)
@@ -303,7 +313,11 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 		if err != nil {
 			return nil, nil, sizedError(err, maxValue) // after redact, which needs both quotes
 		}
-		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}, nil, nil
+		out := &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: string(b)}}}
+		if n.notice != "" {
+			out.Content = append(out.Content, &sdk.TextContent{Text: n.notice})
+		}
+		return out, nil, nil
 	}
 
 	sdk.AddTool(srv, tool("list_connections", "List the saved connections (name and driver).", reads),
@@ -458,7 +472,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 					if err != nil {
 						return nil, err
 					}
-					return answer(last, notice), nil
+					return answer(last, notice, dialect), nil
 				}
 				if t := s.cfg.General.QueryTimeoutSecs; t > 0 {
 					var cancel context.CancelFunc
@@ -476,7 +490,7 @@ func (s *Server) build(tok *config.MCPToken) *sdk.Server {
 						return nil, err
 					}
 				}
-				return answer(last, ""), nil
+				return answer(last, "", dialect), nil
 			})
 		}
 	}
@@ -538,7 +552,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 					}
 					return nil, err
 				}
-				return q.SQL, nil
+				return sizedText(q.SQL, maxAnswer), nil
 			})
 		})
 	sdk.AddTool(srv, tool("list_history", "List the newest query history entries of a connection.", reads),
@@ -563,7 +577,8 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 				if es == nil {
 					es = []store.HistoryEntry{}
 				}
-				return es, err
+				es, notice := sizedHistory(es)
+				return noted{es, notice}, err
 			})
 		})
 	sdk.AddTool(srv, tool("list_boards", "List the metrics boards (name, connection, panel titles).", reads),
@@ -655,7 +670,7 @@ func (s *Server) addStoreTools(srv *sdk.Server, tok *config.MCPToken, run func(c
 							m["number"], _ = sizedValue(r.Number, maxValue)
 						}
 					case r.Result != nil:
-						rows, notice := sizedRows(r.Result, room)
+						rows, notice := sizedRows(r.Result, room, dialect)
 						m["columns"], m["rows"], m["truncated"] = colNames(r.Result), rows, r.Result.Truncated || notice != ""
 						if notice != "" {
 							m["notice"] = notice
