@@ -1483,30 +1483,33 @@ func (t *tableTab) keylessWrites() bool {
 // DetailCol is the field the detail pane's cursor is on: the grid's current column.
 func (t *tableTab) DetailCol() int { return t.grid.col }
 
-// DetailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
-// the field in the popover (or quick-looks it when the table is read-only).
 func (t *tableTab) DetailKey(key string) tea.Cmd {
-	g := t.grid
+	return detailKey(t.ws, t.grid, key, t.quickLook, t.searchField)
+}
+
+// detailKey handles a key while the detail pane has focus: j/k move between fields, Enter edits
+// the field in the popover (or quick-looks it when the rows are read-only).
+func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) tea.Cmd {
 	if detailMove(g, key) {
 		return nil
 	}
 	switch key {
 	case "/":
-		return t.searchField()
+		return search()
 	case "enter":
 		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
-			return t.quickLook()
+			return look()
 		}
-		return editFieldInPopover(t.ws, g)
+		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
-			return t.ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
-			return t.ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
+			return ws.a.say("nothing to %s: the field is not JSON (or already is)", map[string]string{"p": "pretty-print", "m": "minify"}[key])
 		}
-		return t.ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
+		return ws.a.did("%s %d row(s); commit to apply", map[string]string{"p": "pretty-printed", "m": "minified"}[key], n)
 	}
 	return nil
 }
@@ -1529,12 +1532,13 @@ func detailMove(g *Grid, key string) bool {
 }
 
 // DetailInfo is the line the row detail pane shows for the current column: "type · nullable · default · key".
-func (t *tableTab) DetailInfo() string {
-	g := t.grid
+func (t *tableTab) DetailInfo() string { return detailInfo(t.grid, t.cols) }
+
+func detailInfo(g *Grid, cols []db.Column) string {
 	if g.col >= len(g.Cols) {
 		return ""
 	}
-	for _, c := range t.cols {
+	for _, c := range cols {
 		if c.Name == g.Cols[g.col].Name {
 			return oneLine(g.Cols[g.col].Name + ": " + columnInfo(c))
 		}
@@ -1542,13 +1546,15 @@ func (t *tableTab) DetailInfo() string {
 	return oneLine(g.Cols[g.col].Name + ": " + g.Cols[g.col].Type)
 }
 
-func (t *tableTab) Detail() []string {
-	r := t.grid.cur()
+func (t *tableTab) Detail() []string { return rowDetail(t.grid) }
+
+func rowDetail(g *Grid) []string {
+	r := g.cur()
 	if r == nil {
 		return nil
 	}
 	var out []string
-	for i, c := range t.grid.Cols {
+	for i, c := range g.Cols {
 		mark := " "
 		if r.Dirty[i] {
 			mark = "*"
