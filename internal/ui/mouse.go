@@ -326,9 +326,11 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		}
 		w.focusSB, w.focusDetail = false, false
 		g := t.grid
+		head, edge := g.HeaderAt(bx) // before the editor closes: its column is wider until then
+		row, col, ok := g.CellAt(bx, gy)
 		g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
 		if gy == 0 {       // the header: grab a column's edge to resize it, click a name to sort by it
-			col, edge := g.HeaderAt(bx)
+			col := head
 			switch {
 			case col < 0:
 			case edge:
@@ -340,7 +342,6 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			}
 			return nil
 		}
-		row, col, ok := g.CellAt(bx, gy)
 		if !ok {
 			return nil
 		}
