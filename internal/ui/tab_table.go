@@ -599,9 +599,12 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if t.carry {
 			keep = t.grid.pendingRows()
 		}
+		spots := t.grid.landing()
 		t.fill(m.res)
 		t.carry, t.behind = false, false
-		if why := droppedEdits(t.grid.putBack(keep)); why != "" {
+		lost, gone := t.grid.putBack(keep)
+		t.grid.goToSpot(spots)
+		if why := droppedEdits(lost, gone); why != "" {
 			return t.ws.a.say("%s", why)
 		}
 		if said != nil {
@@ -1532,8 +1535,8 @@ func (t *tableTab) send(p *planJob, stmts []db.Statement) tea.Cmd {
 			if err != nil || t.closed {
 				return others
 			}
-			t.committing = true     // until the reload lands (the apply itself is covered by w.applying)
-			t.grid.DiscardPending() // the server has them now; a second commit must not resend the INSERTs
+			t.committing = true // until the reload lands (the apply itself is covered by w.applying)
+			t.grid.AllSaved()   // the server has them now; a second commit must not resend the INSERTs
 			return tea.Batch(t.load(), others, t.ws.a.did("committed %d statement(s)", len(stmts)))
 		})
 	}

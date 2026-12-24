@@ -877,6 +877,12 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
 			rv.page = old.page
 		}
+		if old.grid != nil && rv.grid != nil {
+			if spots := old.grid.landing(); spots != nil && len(old.grid.Cols) == len(rv.grid.Cols) {
+				rv.grid.W, rv.grid.H, rv.grid.col = old.grid.W, old.grid.H, old.grid.col
+				rv.grid.goToSpot(spots)
+			}
+		}
 		t.res[t.replace] = rv
 		t.running, t.queue, t.rc, t.replace = false, nil, t.replace, -1
 		t.focusResults = true
