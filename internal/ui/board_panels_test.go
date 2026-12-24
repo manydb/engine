@@ -62,9 +62,10 @@ func TestM13InputPanelSetsItsVariable(t *testing.T) {
 func TestM16BoardExportLabelsTheLimit(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
-	rows := make([][]any, boardExportLimit)
-	h.a.ws().exportResultForm("panel", &db.Result{Columns: []db.ResultColumn{{Name: "a"}}, Rows: rows, HasRows: true}, "csv")
-	h.want("Only the first 100000 rows are exported")
+	rows := make([][]any, 5)
+	h.a.ws().exportResultForm("panel", &db.Result{Columns: []db.ResultColumn{{Name: "a"}}, Rows: rows, HasRows: true, Truncated: true}, "csv")
+	h.want("Only the first 5 rows are exported")
+	h.want("-first-5-rows.csv")
 	h.press("esc")
 	h.a.ws().exportResultForm("panel", &db.Result{Columns: []db.ResultColumn{{Name: "a"}}, Rows: rows[:3], HasRows: true}, "csv")
 	h.wantNot("Only the first")
