@@ -21,7 +21,7 @@ func TestBoundWithCasts(t *testing.T) {
 	if want := `UPDATE "t" SET "m" = CAST($1 AS text), "p" = CAST(CAST($2 AS text) AS pt), "e" = NULL, "n" = $3 WHERE "e" = CAST(CAST($4 AS color) AS warm) AND "n" = $5 AND "m" IS NULL AND CAST("p" AS TEXT) = $6`; st[0].Text != want {
 		t.Errorf("%s\nwant %s", st[0].Text, want)
 	}
-	if want := `SELECT COUNT(*) AS n FROM "t" WHERE "e" = CAST(CAST($1 AS color) AS warm) AND "n" = $2 AND "m" IS NULL AND CAST("p" AS TEXT) = $3`; st[0].Check.Text != want {
+	if want := `SELECT COUNT(*) AS manydb_n FROM "t" WHERE "e" = CAST(CAST($1 AS color) AS warm) AND "n" = $2 AND "m" IS NULL AND CAST("p" AS TEXT) = $3`; st[0].Check.Text != want {
 		t.Errorf("check %s", st[0].Check.Text)
 	}
 	if one := JoinRows(PG, st[1:]); one.Text != `INSERT INTO "t" ("m", "p", "e") VALUES (CAST($1 AS text), DEFAULT, f()), (CAST($2 AS text), DEFAULT, g())` || fmt.Sprint(one.Args) != "[ c]" {

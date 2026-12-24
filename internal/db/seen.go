@@ -281,10 +281,10 @@ func (ck *RowCheck) Judge(n []int64) error {
 func (ck *RowCheck) Bad() string {
 	var or []string
 	if !ck.goneOK {
-		or = append(or, "n = 0")
+		or = append(or, "manydb_n = 0")
 	}
 	for i := range ck.Seen {
-		or = append(or, fmt.Sprintf("n%d < n", i+1))
+		or = append(or, fmt.Sprintf("manydb_n%d < manydb_n", i+1))
 	}
 	if len(or) == 0 {
 		return "1 = 0"
