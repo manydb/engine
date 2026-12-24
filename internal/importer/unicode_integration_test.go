@@ -41,7 +41,7 @@ func TestIntegrationUnicodeTextOnSQLServer(t *testing.T) {
 	query(t, s, st[0].Display)
 	name("the preview, run again")
 
-	text, _, err := querybuild.SQL("mssql", querybuild.Query{Tables: []querybuild.Table{{Schema: ref.Schema, Name: table}}, Groups: []querybuild.Group{{Filters: []querybuild.Filter{{Table: table, Name: "name", Op: "=", Value: v}}}}}, nil)
+	text, _, err := querybuild.SQL("mssql", querybuild.Query{Tables: []querybuild.Table{{Schema: ref.Schema, Name: table, Alias: "t"}}, Groups: []querybuild.Group{{Filters: []querybuild.Filter{{Table: "t", Name: "name", Op: "=", Value: v}}}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
