@@ -918,10 +918,11 @@ func (g *Grid) pendingRows() []pendingRow {
 	return out
 }
 
-// putBack marks the rows of a reloaded grid again and returns how many changes have no place in it any more.
-func (g *Grid) putBack(ps []pendingRow) (lost int) {
+// putBack marks the rows of a reloaded grid again. It returns how many changes have no row in it any more, and the columns
+// of values that have no column.
+func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 	if len(ps) == 0 {
-		return 0
+		return 0, nil
 	}
 	at := map[string]int{}
 	for i, r := range g.Rows {
@@ -936,11 +937,6 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 	g.untouched = false
 	for _, p := range ps {
 		i, found := at[p.key]
-		for n := range p.set {
-			if _, ok := col[n]; !ok && p.state != rowNew {
-				found = false
-			}
-		}
 		if !found && p.state != rowNew {
 			lost++
 			continue
@@ -967,11 +963,14 @@ func (g *Grid) putBack(ps []pendingRow) (lost int) {
 		for n, v := range p.set {
 			if c, ok := col[n]; ok {
 				r.Cur[c], r.Dirty[c] = v, true
+			} else if !slices.Contains(gone, n) {
+				gone = append(gone, n)
 			}
 		}
 		g.grow(r)
 	}
-	return lost
+	slices.Sort(gone)
+	return lost, gone
 }
 
 // edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.

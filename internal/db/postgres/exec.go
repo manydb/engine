@@ -726,7 +726,11 @@ func (s *session) applyOnce(ctx context.Context, stmts []db.Statement) error {
 			if ctx.Err() != nil || c.IsClosed() { // no COMMIT is sent
 				known = nil
 			}
-			return db.CommitError(withHint(tx.Commit(ctx)), known)
+			err := withHint(tx.Commit(ctx))
+			if s.crdb && crdbHalf(err) {
+				err = crdbTookBack(stmts, err)
+			}
+			return db.CommitError(err, known)
 		}
 		return nil
 	})
