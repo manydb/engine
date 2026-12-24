@@ -91,7 +91,7 @@ func (ss *session) wholeRows(r *http.Request, c *cached, req *editReq) error {
 		}
 		return false
 	})
-	if !extra || c.stmt == "" && len(c.page.Columns) == 0 {
+	if !extra || c.stmt == "" && len(c.page.Columns) == 0 && db.WholeColumns(c.cols) == nil {
 		return nil
 	}
 	var rows [][]any
@@ -118,7 +118,7 @@ func (ss *session) wholeRows(r *http.Request, c *cached, req *editReq) error {
 	ctx, cancel := ss.ctx(r)
 	defer cancel()
 	q := c.page
-	q.Columns = nil
+	q.Columns = db.WholeColumns(c.cols)
 	if req.whole, err = ss.o.Sess.Rows(ctx, q); err != nil {
 		return bad("the hidden columns could not be read: %v", err)
 	}

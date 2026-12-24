@@ -37,8 +37,8 @@ func TestUndoOnServers(t *testing.T) {
 			[]string{`INSERT INTO T (txt,n,f,b,by,ts,tz,d,j,a,u,iv) VALUES ('it''s \ NULL', 12345678901234567890.0123456789, 0.1, true, '\x00ff', '2026-01-02 03:04:05.678901', '2026-01-02 03:04:05.678901+05:30', '2026-01-02', '{"k": [1, null]}', '{1,NULL,3}', '6f9619ff-8b86-d011-b42d-00c04fc964ff', '1 day 02:03:04')`, `INSERT INTO T (txt) VALUES (NULL)`},
 			"id", "txt", nil},
 		{"mysql", "MANYDB_TEST_URL_MYSQL", "mysql://manydb:manydb@127.0.0.1:53306/manydb",
-			`CREATE TABLE T (id binary(16) PRIMARY KEY, txt text, n decimal(30,10), f double, b bit(9), by1 varbinary(9), ts timestamp(6) NULL, dt datetime(6), d date, j json, e enum('x','y'), ub bigint unsigned, g point, up varchar(99) GENERATED ALWAYS AS (upper(e)) STORED)`,
-			[]string{`INSERT INTO T (id,txt,n,f,b,by1,ts,dt,d,j,e,ub,g) VALUES (X'000102030405060708090a0b0c0d0eff', 'it''s \\ NULL', 12345678901234567890.0123456789, 0.1, b'101', X'00ff', '2026-01-02 03:04:05.678901', '2026-01-02 03:04:05.678901', '2026-01-02', '{"k": [1, null]}', 'y', 18446744073709551615, ST_GeomFromText('POINT(1 2)'))`, `INSERT INTO T (id) VALUES (X'000102030405060708090a0b0c0d0e00')`},
+			`CREATE TABLE T (id binary(16) PRIMARY KEY, txt text, n decimal(30,10), f double, b bit(9), by1 varbinary(9), ts timestamp(6) NULL, dt datetime(6), d date, j json, e enum('x','y'), ub bigint unsigned, g point, hid int INVISIBLE, up varchar(99) GENERATED ALWAYS AS (upper(e)) STORED)`,
+			[]string{`INSERT INTO T (id,txt,n,f,b,by1,ts,dt,d,j,e,ub,g,hid) VALUES (X'000102030405060708090a0b0c0d0eff', 'it''s \\ NULL', 12345678901234567890.0123456789, 0.1, b'101', X'00ff', '2026-01-02 03:04:05.678901', '2026-01-02 03:04:05.678901', '2026-01-02', '{"k": [1, null]}', 'y', 18446744073709551615, ST_GeomFromText('POINT(1 2)'), 7)`, `INSERT INTO T (id) VALUES (X'000102030405060708090a0b0c0d0e00')`},
 			"id", "txt", []byte("0123456789abcdef")},
 		{"mssql", "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master",
 			`CREATE TABLE T (id int IDENTITY(1,1) PRIMARY KEY, txt nvarchar(max), n decimal(30,10), f float, b bit, by1 varbinary(9), dt datetime2, d date, dto datetimeoffset, u uniqueidentifier, up AS (upper(txt)), rv rowversion)`,
@@ -52,8 +52,8 @@ func TestUndoOnServers(t *testing.T) {
 			`CREATE TABLE T (ID NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, TXT VARCHAR2(99))`,
 			[]string{`INSERT INTO T (TXT) VALUES ('x')`, `INSERT INTO T (TXT) VALUES (NULL)`}, "ID", "TXT", nil},
 		{"mariadb", "MANYDB_TEST_URL_MARIADB", "mariadb://manydb:manydb@127.0.0.1:53307/manydb",
-			`CREATE TABLE T (id uuid PRIMARY KEY, txt text, n decimal(30,10), b bit(9), by1 varbinary(9), ts timestamp(6) NULL, j json, up varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED)`,
-			[]string{`INSERT INTO T (id,txt,n,b,by1,ts,j) VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', 'it''s \\ NULL', 12345678901234567890.0123456789, b'101', X'00ff', '2026-01-02 03:04:05.678901', '{"k": [1, null]}')`, `INSERT INTO T (id) VALUES ('00000000-0000-0000-0000-000000000001')`},
+			`CREATE TABLE T (id uuid PRIMARY KEY, txt text, n decimal(30,10), b bit(9), by1 varbinary(9), ts timestamp(6) NULL, j json, hid int INVISIBLE, up varchar(99) GENERATED ALWAYS AS (upper(left(txt, 9))) STORED)`,
+			[]string{`INSERT INTO T (id,txt,n,b,by1,ts,j,hid) VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', 'it''s \\ NULL', 12345678901234567890.0123456789, b'101', X'00ff', '2026-01-02 03:04:05.678901', '{"k": [1, null]}', 7)`, `INSERT INTO T (id) VALUES ('00000000-0000-0000-0000-000000000001')`},
 			"id", "txt", "00000000-0000-0000-0000-000000000009"},
 		{"cockroach", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://root@127.0.0.1:56257/defaultdb?sslmode=disable",
 			`CREATE TABLE T (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, txt text, n numeric(30,10), by bytea, tz timestamptz, j jsonb, a int[], u uuid, up text AS (upper(txt)) STORED)`,
@@ -101,8 +101,12 @@ func TestUndoOnServers(t *testing.T) {
 				exec(t, s, on(q))
 			}
 			ref := db.ObjRef{Schema: s.CurrentSchema(), Name: tbl}
+			cols, err := s.Columns(ctx, ref) // the first look at the catalog of a server that just started can outlast readTimeout
+			if err != nil {
+				t.Fatal(err)
+			}
 			read := func() *db.Result {
-				res, err := s.Rows(bg, db.RowQuery{ObjRef: ref, Key: []string{c.id}})
+				res, err := s.Rows(bg, db.RowQuery{ObjRef: ref, Columns: db.WholeColumns(cols), Key: []string{c.id}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -121,9 +125,6 @@ func TestUndoOnServers(t *testing.T) {
 				return b.String()
 			}
 			res := read()
-			if _, err := s.Columns(ctx, ref); err != nil { // the first look at the catalog of a server that just started can outlast readTimeout
-				t.Fatal(err)
-			}
 			before := text(res)
 			// every writable column of a row set to NULL, then put back by the undo
 			id := func(i int) any { return res.Rows[i][0] }
