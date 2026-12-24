@@ -47,7 +47,9 @@ type fakeSession struct {
 	editor           string                 // overrides Caps.Editor ("redis")
 	curDB            string
 	schema           string
-	failRows         error // Rows returns this error
+	failRows         error // Rows returns this error when there is a filter
+	down             error // every read of a table and its structure fails with this
+	downAfter        error // as down, from the next Apply on
 	colCalls         atomic.Int64
 	procs            []db.ProcessInfo
 	killed           []string
@@ -156,6 +158,11 @@ func (f *fakeSession) Objects(_ context.Context, sc string) ([]db.Object, error)
 }
 func (f *fakeSession) Columns(context.Context, db.ObjRef) ([]db.Column, error) {
 	f.colCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down != nil {
+		return nil, f.down
+	}
 	cols := append([]db.Column(nil), customerCols...)
 	if f.sharedKey { // ClickHouse: the primary key is a sorting key, not a unique one
 		cols[0].KeyNotUnique = true
@@ -185,6 +192,9 @@ func (f *fakeSession) Rows(_ context.Context, q db.RowQuery) (*db.Result, error)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastQuery = q
+	if f.down != nil {
+		return nil, f.down
+	}
 	if f.failRows != nil && len(q.Filters.Active()) > 0 {
 		return nil, f.failRows
 	}
@@ -297,7 +307,7 @@ func (f *fakeSession) Apply(_ context.Context, st []db.Statement) error {
 	if f.failApply != nil {
 		return f.failApply
 	}
-	f.applied = append(f.applied, st)
+	f.applied, f.down = append(f.applied, st), f.downAfter
 	for _, s := range st { // mimic the one UPDATE the tests make
 		if strings.HasPrefix(s.Text, "UPDATE") && len(s.Args) >= 2 {
 			for _, r := range f.rows {

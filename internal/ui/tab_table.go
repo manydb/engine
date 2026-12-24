@@ -759,10 +759,16 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 		return then()
 	}
 	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
-		t.carry = false
+		t.dropRowEdits()
 		return then()
 	}})
 	return nil
+}
+
+// dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
+func (t *tableTab) dropRowEdits() {
+	t.carry = false
+	t.grid.DiscardPending()
 }
 
 func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
@@ -1276,7 +1282,12 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		}
 		if name == "reload_tab" { // the structure views reload the structure, not the rows
 			if t.structPending() {
-				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { t.structLoaded, t.cols = false, nil; t.ws.forget(&t.ref); return t.loadStructure() }})
+				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+					t.discardStructure()
+					t.structLoaded, t.cols = false, nil
+					t.ws.forget(&t.ref)
+					return t.loadStructure()
+				}})
 				return nil
 			}
 			t.structLoaded, t.cols = false, nil
@@ -1291,7 +1302,13 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		t.grid.Redo()
 	case "reload_tab":
 		if t.Dirty() {
-			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { return t.load() }})
+			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+				t.dropRowEdits()
+				if t.structPending() {
+					t.discardStructure()
+				}
+				return t.load()
+			}})
 			return nil
 		}
 		t.cols, t.structLoaded = nil, false
