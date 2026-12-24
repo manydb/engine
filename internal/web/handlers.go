@@ -785,6 +785,28 @@ func (it *execItem) after(ss *session, run execRun, i, n int) (stop bool) {
 	return stop || ss.srv.o.Cfg.Editor.ReturnOnError // otherwise later statements still run, each with its own error tab
 }
 
+// writesOf are the statements of ran that wrote, so that the page can read the open tables again that they name: the beginning of
+// each, which has the name of the table, and no more than a hundred different ones. undone: a rollback took back what was
+// written before it, also by an earlier run.
+func writesOf(caps db.Capabilities, ran []string) (out []string, undone bool) {
+	const begin = 2000
+	seen := map[string]bool{}
+	out = []string{}
+	for _, s := range ran {
+		if db.TxVerb(caps.Dialect, s) < 0 && !db.IsCommit(caps.Lexer(), s) {
+			out, undone, seen = []string{}, true, map[string]bool{}
+			continue
+		}
+		if s = strings.TrimSpace(s); len(s) > begin {
+			s = strings.ToValidUTF8(s[:begin], "")
+		}
+		if key := s[:min(len(s), 60)]; len(out) < 100 && !seen[key] && !db.IsReadOnly(caps.Lexer(), s) {
+			seen[key], out = true, append(out, s)
+		}
+	}
+	return out, undone
+}
+
 // execPrep decodes an exec request and does everything before the first statement runs:
 // split, bind parameters, safe-mode gate, row limit. Shared by /exec and /exec/stream.
 // execRun is how a prepared batch runs: on a pinned tab's connection (pin, "" = the pool), auto when BEGIN pinned it.
@@ -807,6 +829,7 @@ func (x execRun) done(ss *session, ran []string) map[string]any {
 	// USE changes the session's database: the page learns it here
 	out := map[string]any{"pinned": pinned, "inTx": inTx, "autoPinned": x.auto && pinned, "database": ss.o.Sess.CurrentDatabase(), "schema": ss.o.Sess.CurrentSchema()}
 	out["objects"] = slices.ContainsFunc(ran, func(s string) bool { return db.ChangesObjects(ss.o.Sess.Caps().Dialect, s) }) // the page reads its lists again
+	out["wrote"], out["undone"] = writesOf(ss.o.Sess.Caps(), ran)
 	if x.once != nil && db.InTx(x.once, db.TxAfter(ss.o.Sess.Caps().Dialect, false, ran)) {
 		out["rolledBack"] = true // release closes the connection, and no later request could have reached the transaction
 	}
@@ -1172,7 +1195,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["warnings"], out["ask"] = warnings, tools.Confirm(changes, len(stmts), true)
+	out["warnings"], out["ask"], out["done"], out["tables"] = warnings, tools.Confirm(changes, len(stmts), true), "commit undone: "+tools.Did(changes), tools.Tables(changes)
 	return out, nil
 }
 

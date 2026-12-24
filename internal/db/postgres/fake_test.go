@@ -19,6 +19,7 @@ type fakeServer struct {
 	mu  sync.Mutex
 	ran []string
 	cut func(stmt string) bool
+	no  func(stmt string) string // the SQLSTATE a statement is refused with
 	ln  net.Listener
 }
 
@@ -68,6 +69,15 @@ func (f *fakeServer) note(stmt string) bool {
 	defer f.mu.Unlock()
 	f.ran = append(f.ran, stmt)
 	return f.cut != nil && f.cut(stmt)
+}
+
+func (f *fakeServer) refuse(stmt string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.no == nil {
+		return ""
+	}
+	return f.no(stmt)
 }
 
 func (f *fakeServer) serve(c net.Conn) {
@@ -126,6 +136,10 @@ func (f *fakeServer) serve(c net.Conn) {
 		case *pgproto3.Execute:
 			if f.note(stmt) {
 				return
+			}
+			if code := f.refuse(stmt); code != "" {
+				be.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: code, Message: "restart transaction"})
+				continue
 			}
 			if strings.HasPrefix(stmt, "SELECT current_database()") {
 				be.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("d"), []byte("public")}})

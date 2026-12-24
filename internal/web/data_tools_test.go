@@ -42,6 +42,9 @@ func TestDataTools(t *testing.T) {
 	if dd["ask"] != "This deletes 1 row. This cannot be undone." { // whatever its statement looks like
 		t.Errorf("data diff asks %q for %v", dd["ask"], stmts(dd))
 	}
+	if dd["done"] != "data diff: 1 updated, 1 deleted" && dd["done"] != "data diff: 1 inserted, 1 deleted" {
+		t.Errorf("data diff is announced as %q", dd["done"])
+	}
 	same := e.ok("POST", "/api/sessions/"+id+"/tools/data-diff", map[string]any{"from": map[string]string{"Name": "d2"}, "to": map[string]string{"Name": "d2"}})
 	if same["changes"] != float64(0) {
 		t.Fatalf("identical tables: %v", same)
@@ -191,5 +194,26 @@ func TestBulkUpdateOfOracleChar(t *testing.T) {
 		if out := e.ok("POST", "/api/sessions/"+id+"/filters/sql", body); out["where"] != want {
 			t.Errorf("filter SQL: %v, want %s", out["where"], want)
 		}
+	}
+}
+
+// The page reads the open tables again that these statements name (#947).
+func TestWritesOf(t *testing.T) {
+	caps := db.Capabilities{Dialect: "postgres"}
+	for _, c := range []struct {
+		ran    []string
+		want   string
+		undone bool
+	}{
+		{[]string{"SELECT * FROM t"}, "", false}, {[]string{"SELECT 1", "UPDATE t SET a = 1", "DELETE FROM u"}, "UPDATE t SET a = 1|DELETE FROM u", false},
+		{[]string{"BEGIN", "UPDATE t SET a = 1", "ROLLBACK", "UPDATE u SET a = 1"}, "UPDATE u SET a = 1", true}, {[]string{"UPDATE t SET a = 1", "UPDATE t SET a = 1"}, "UPDATE t SET a = 1", false},
+	} {
+		got, undone := writesOf(caps, c.ran)
+		if strings.Join(got, "|") != c.want || undone != c.undone {
+			t.Errorf("%q: %q %v", c.ran, got, undone)
+		}
+	}
+	if got, _ := writesOf(caps, []string{"INSERT INTO t VALUES ('" + strings.Repeat("é", 5000) + "')"}); len(got) != 1 || len(got[0]) > 2000 || !strings.HasPrefix(got[0], "INSERT INTO t ") {
+		t.Errorf("a long statement: %d, %.40q", len(got), got)
 	}
 }

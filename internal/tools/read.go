@@ -67,8 +67,14 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 				return nil, fmt.Errorf("%s indexes: %w", o.Name, err)
 			}
 			for _, ix := range d.Indexes { // the columns come in table order, the key has its own
-				if ix.Primary && sameSet(ix.Columns, d.PrimaryKey) {
-					d.PrimaryKey = append([]string(nil), ix.Columns...)
+				names := slices.Clone(ix.Columns)
+				for i, c := range names { // MySQL: a part of a column, or one that goes down
+					if base, _ := db.KeyPart(c); column(&d, c) == nil {
+						names[i] = base
+					}
+				}
+				if ix.Primary && sameSet(names, d.PrimaryKey) {
+					d.PrimaryKey = names
 				}
 			}
 		}
@@ -84,6 +90,11 @@ func ReadTables(ctx context.Context, sess db.Session, schema string, progress fu
 		}
 		if ts, ok := sess.(db.TableSourcer); ok {
 			if d.Source, err = ts.TableSource(ctx, o.ObjRef); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.Name, err)
+			}
+		}
+		if specer, ok := sess.(db.TableSpecer); ok {
+			if d.Spec, err = specer.TableSpec(ctx, o.ObjRef); err != nil {
 				return nil, fmt.Errorf("%s: %w", o.Name, err)
 			}
 		}

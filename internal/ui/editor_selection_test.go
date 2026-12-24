@@ -115,7 +115,7 @@ func TestRunBarNamesWhatRuns(t *testing.T) {
 	th := h.a.th
 	h.press("ctrl+a")
 	q.status = "12.5ms"
-	for w, want := range map[int]string{112: "limit 1000", 87: "run selection (3 statements)", 70: "run all", 40: "run selection"} { // what gives way: the limit, the count, the status
+	for w, want := range map[int]string{112: "limit 1000", 87: "run selection (3 statements)", 70: "C-d M-↵", 40: "run selection"} { // what gives way: the limit, the count, the status
 		bar := stripANSI(q.runBar(th, w))
 		if !strings.Contains(bar, "run selection") || !strings.Contains(bar, want) || w > 40 && !strings.Contains(bar, "12.5ms") || width(bar) > w {
 			t.Errorf("%d wide: %q", w, bar)

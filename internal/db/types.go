@@ -227,6 +227,9 @@ type TableDef struct {
 	Checks []Check `json:"-"`
 	// Partition: read for a schema diff only. Everywhere else it is empty on both sides of PlanTable, which leaves it alone.
 	Partition Partition `json:"-"`
+	// Spec: read for a schema diff only, see TableSpecer. Keep: the parts that the diff leaves as they are, see LeftOut.
+	Spec *TableSpec      `json:"-"`
+	Keep map[string]bool `json:"-"`
 }
 
 // Check is a CHECK constraint: Def is what follows its name, "CHECK (qty > 0) NOT VALID".
@@ -310,6 +313,7 @@ type Result struct {
 	Affected  int64    // for statements without a row set
 	HasRows   bool     // false for INSERT/UPDATE/DDL: show Message view
 	Message   string   // server notices, "3 rows affected"
+	Printed   string   // the end of Message that is the server's own text (PRINT, RAISE NOTICE, DBMS_OUTPUT), which may hold any value
 	Duration  time.Duration
 	Truncated bool // stopped at the row limit
 

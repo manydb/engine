@@ -689,7 +689,7 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 	res, err := s.B.Query(run, stmt, nil, limit)
 	if err != nil {
 		if p := printed(); p != "" {
-			err = fmt.Errorf("%w\nprinted before the error:\n%s", err, p)
+			err = fmt.Errorf("%w%s%s", err, PrintedBefore, p)
 		}
 		return nil, err
 	}
@@ -710,6 +710,7 @@ func (s *Session) Exec(ctx context.Context, stmt string, limit int) (*db.Result,
 		}
 	}
 	if p := printed(); p != "" {
+		res.Printed = p
 		if res.Message != "" {
 			p = res.Message + "\n" + p
 		}
@@ -890,6 +891,9 @@ var (
 	_ db.TxReporter    = pinnedTx{}
 	_ db.ProcessLister = (*Session)(nil)
 )
+
+// PrintedBefore stands between an error and what the statement printed before it.
+const PrintedBefore = "\nprinted before the error:\n"
 
 // AffectedMessage is the message for a statement without a row set.
 func AffectedMessage(n int64) string {

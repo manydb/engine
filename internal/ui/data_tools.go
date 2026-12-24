@@ -303,10 +303,32 @@ func (w *Workspace) dataDiff() tea.Cmd {
 			if len(stmts) == 0 {
 				return "nothing to change: the two sides are the same", nil
 			}
-			return "data diff: " + plural(len(stmts), "statement"), w.previewStatements(title, changes, stmts, nil, notes...)
+			return "data diff: " + plural(len(stmts), "statement") + " planned", w.previewStatements(title, changes, stmts, w.wrote(changes, stmts, "data diff: "+tools.Did(changes)), notes...)
 		})
 	}))
 	return nil
+}
+
+// wrote is what follows stmts, planned from changes that come from no tab: the open tabs of their tables show the rows that are
+// there now, also when the plan broke off half way, and said tells what was done.
+func (w *Workspace) wrote(changes []db.Change, stmts []db.Statement, said string) func(err error) tea.Cmd {
+	sess := w.sess
+	return func(err error) tea.Cmd {
+		if !mayBeSaved(sess, stmts, err) {
+			return nil
+		}
+		tables := tools.Tables(changes)
+		for i := range tables {
+			w.forget(&tables[i]) // a document can bring new fields
+		}
+		cmd := w.rowsChanged(nil, func(ref db.ObjRef) bool {
+			return slices.ContainsFunc(tables, func(t db.ObjRef) bool { return oneTable(t)(ref) })
+		})
+		if err != nil {
+			return tea.Batch(cmd, w.sb.load())
+		}
+		return tea.Batch(cmd, w.sb.load(), w.a.did("%s", said))
+	}
 }
 
 // previewStatements lists stmts, planned from changes, in a text view, below the notes, with Enter (or `a`) to send them
@@ -403,10 +425,14 @@ func (t *tableTab) bulkUpdate() tea.Cmd {
 			return t.ws.a.fail(err)
 		}
 		return t.ws.previewLosing([]*tableTab{t}, "Bulk update "+t.ref.Name+": "+match, nil, []db.Statement{st}, func(err error) tea.Cmd {
-			if err != nil || t.closed {
+			if err != nil {
 				return nil
 			}
-			return t.load()
+			others := t.ws.rowsChanged(t, oneTable(t.ref))
+			if t.closed {
+				return others
+			}
+			return tea.Batch(t.load(), others)
 		})
 	})
 	f.validate = func(v map[string]string) error { _, err := parseAssignments(v["set"]); return err }
@@ -485,13 +511,7 @@ func (w *Workspace) fakeRows() tea.Cmd {
 				if err != nil {
 					return w.a.fail(err)
 				}
-				return w.previewStatements("Fake data for "+ref.Name, changes, stmts, func(err error) tea.Cmd {
-					if err != nil {
-						return nil
-					}
-					w.forget(&ref)
-					return tea.Batch(w.a.did("inserted %s into %s", plural(n, "row"), ref.Name), w.reloadTab(), w.sb.load())
-				})
+				return w.previewStatements("Fake data for "+ref.Name, changes, stmts, w.wrote(changes, stmts, tools.Inserted(n, ref.Name)))
 			}
 		})
 	}))

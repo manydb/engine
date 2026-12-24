@@ -288,11 +288,19 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 				return err
 			}
 			defer f.Close()
-			return importer.Run(ctx, sess, f, o, func(p importer.Progress) {
+			err = importer.Run(ctx, sess, f, o, func(p importer.Progress) {
 				rows = p.Rows
 				unit := map[bool]string{false: "rows", true: "statements"}[o.Source == "sql"]
 				report(func() tea.Cmd { return w.a.say("importing… %d %s in %d batches", p.Rows, unit, p.Batches) })
 			})
+			if err != nil { // a part of the rows may be there
+				match := oneTable(o.Table)
+				if o.Source == "sql" {
+					match = anyTable
+				}
+				report(func() tea.Cmd { return w.rowsChanged(nil, match) })
+			}
+			return err
 		}, func() (string, tea.Cmd) {
 			var cmds []tea.Cmd
 			later := ""
@@ -314,6 +322,7 @@ func (w *Workspace) startImport(path string, o importer.Options) tea.Cmd {
 				}
 			}
 			if o.Source == "sql" { // the file names its own tables
+				cmds = append(cmds, w.rowsChanged(nil, func(ref db.ObjRef) bool { return ref != o.Table }))
 				return "ran " + plural(int(rows), "statement") + " of " + filepath.Base(path) + later, tea.Batch(cmds...)
 			}
 			return fmt.Sprintf("processed %d rows into %s%s", rows, o.Table.Name, later), tea.Batch(cmds...)

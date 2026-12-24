@@ -3,8 +3,12 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"manydb/internal/config"
 	"manydb/internal/store"
@@ -222,5 +226,43 @@ func TestSensitiveTabIsNotStored(t *testing.T) {
 	}
 	if l, _ := h.a.d.Hist.List("shop", "", 0); len(l) != 1 || l[0].SQL != "select 1" {
 		t.Errorf("history: %v", l)
+	}
+}
+
+// #937: what is typed is in the file a moment later, without the workspace being closed. A "-- sensitive" tab is not.
+func TestTypedSQLIsStoredWhileItIsTyped(t *testing.T) {
+	h := newHarness(t, func(_ *config.Connection, c *config.Config) { c.Editor.AutoSaveTabs = "all" })
+	h.connect()
+	w := h.a.ws()
+	stored := func() (out []string) {
+		again, err := store.LoadState(h.a.d.State.Path) // what the next start finds
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range again.OpenTabs("shop") {
+			out = append(out, o.Text)
+		}
+		return out
+	}
+	h.prefix("e")
+	h.typeText("select 'kept'")
+	early, long := w.keepTabs(), w.keepTabs() // a timer ends once
+	w.keepTabs()
+	h.pump(func() tea.Msg { return early() })
+	if got := stored(); len(got) != 0 {
+		t.Fatalf("stored while the typing went on: %q", got)
+	}
+	w.tabsSince = time.Now().Add(-tabsWait) // it went on for long
+	h.pump(func() tea.Msg { return long() })
+	if got := stored(); !slices.Equal(got, []string{"select 'kept'"}) {
+		t.Fatalf("after %s: %q", tabsWait, got)
+	}
+	h.typeText(" as x")
+	h.prefix("e")
+	h.queryTab().ed.SetText("-- sensitive\nselect 'pw'")
+	late := w.keepTabs()
+	h.pump(func() tea.Msg { return late() })
+	if got := stored(); !slices.Equal(got, []string{"select 'kept' as x"}) {
+		t.Fatalf("after a rest: %q", got)
 	}
 }

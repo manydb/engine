@@ -25,7 +25,8 @@ type refusals map[string]error
 
 func (r refusals) Error() string { return fmt.Sprintf("%d tables cannot be planned", len(r)) }
 
-// leaveOut runs plan until it refuses nothing more: a table it refuses stays as it is in from, and is named in the answer.
+// leaveOut runs plan until it refuses nothing more: a table it refuses stays as it is in from, and is named in the answer. Where the
+// planner refuses only parts of a table (db.LeftOut), these stay, also in from, and the rest is planned.
 // both says that plan needs the way back as well. stay are the tables of to that are there only because they are kept.
 func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string]bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
 	to, out := keepComputed(from, to, dialect, both)
@@ -43,12 +44,28 @@ func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string
 		for _, key := range slices.Sorted(maps.Keys(no)) {
 			_, name, _ := strings.Cut(key, "\x00")
 			why := no[key]
+			is := func(t db.TableDef) bool { return tableKey(t) == key }
+			if part := (db.LeftOut)(nil); errors.As(why, &part) {
+				i, k := slices.IndexFunc(from, is), slices.IndexFunc(to, is)
+				if i >= 0 && k >= 0 && !slices.ContainsFunc(part, func(p db.LeftPart) bool { return from[i].Keep[p.Part] }) {
+					said := strings.TrimSuffix(why.Error(), part.Error()) // which script
+					keep := maps.Clone(from[i].Keep)
+					if keep == nil {
+						keep = map[string]bool{}
+					}
+					for _, p := range part {
+						keep[p.Part] = true
+						out = append(out, name+": "+said+p.Why)
+					}
+					from[i].Keep, to[k].Keep = keep, keep
+					continue
+				}
+			}
 			if left[key] || errors.Is(why, context.Canceled) || errors.Is(why, context.DeadlineExceeded) { // not about the change
 				return nil, fmt.Errorf("%s: %w", name, why)
 			}
 			left[key] = true
 			out = append(out, name+": "+why.Error())
-			is := func(t db.TableDef) bool { return tableKey(t) == key }
 			to = filter(to, func(t db.TableDef) bool { return !is(t) })
 			if i := slices.IndexFunc(from, is); i >= 0 {
 				to = append(to, from[i])

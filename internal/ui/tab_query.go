@@ -97,6 +97,7 @@ type queryTab struct {
 	at       db.Stmt           // the statement sent last
 	pinWant  bool              // the batch needs one connection (db.OneConnection) and the tab is not pinned: its first statement pins (see next)
 	autoPin  bool              // a batch made the pin (see pinWant): it is released again when the batch is over and no transaction is open
+	writes   []string          // statements that wrote, which the tabs of their tables have not heard of yet (noteWrite)
 	inTx     bool              // a transaction is open on pin (the server's answer, db.InTx, else a guess from the statements)
 	moved    bool              // a statement changed what table names mean on pin (db.MovesNames)
 	slowDlg  *pickerDlg        // the open "taking too long" prompt
@@ -460,13 +461,30 @@ func (t *queryTab) runCurrent() tea.Cmd {
 
 // currentStmts is what run_current runs: the selection's statements, else the statement under the cursor (nil: none).
 func (t *queryTab) currentStmts() []db.Stmt {
-	if sel := t.ed.Selection(); strings.TrimSpace(sel) != "" {
-		return db.Split(t.lexer(), sel)
+	if st, ok := t.selectedStmts(); ok {
+		return st
 	}
 	if s, ok := t.ed.CurrentStatement(); ok {
 		return []db.Stmt{s}
 	}
 	return nil
+}
+
+// allStmts is what run_all runs: the selection's statements too, else every statement (runScope in the web's runscope.ts).
+func (t *queryTab) allStmts() []db.Stmt {
+	if st, ok := t.selectedStmts(); ok {
+		return st
+	}
+	return db.Split(t.lexer(), t.ed.Text())
+}
+
+// selectedStmts are the statements of the selection; ok is false without one, or when it holds only blanks.
+func (t *queryTab) selectedStmts() (st []db.Stmt, ok bool) {
+	sel := t.ed.Selection()
+	if strings.TrimSpace(sel) == "" {
+		return nil, false
+	}
+	return db.Split(t.lexer(), sel), true
 }
 
 // selKey is what the text of a selection depends on.
@@ -480,11 +498,11 @@ type selKey struct {
 }
 
 // runs names what run_current would run, for the hint next to its key, with a shorter form for a narrow window. A
-// selection is always named: it may reach beyond the screen.
-func (t *queryTab) runs() (what, short string) {
+// selection is always named: it may reach beyond the screen. sel: it is one, and run_all would run the same.
+func (t *queryTab) runs() (what, short string, sel bool) {
 	what, short = "run statement at cursor", "run statement"
 	if !t.ed.HasSelection() {
-		return what, short
+		return what, short, false
 	}
 	now := selKey{ed: t.ed, rev: t.ed.rev, cur: t.ed.cur, lexer: t.lexer(), vmode: t.ed.vim.vmode}
 	if from := cmp.Or(t.ed.blk, t.ed.anchor); from != nil {
@@ -492,19 +510,17 @@ func (t *queryTab) runs() (what, short string) {
 	}
 	if now != t.selKey { // counted once per selection: the bar is drawn with every frame
 		t.selKey, t.selCount = now, -1
-		if sel := t.ed.Selection(); strings.TrimSpace(sel) != "" {
-			t.selCount = len(db.Split(now.lexer, sel))
+		if st, ok := t.selectedStmts(); ok {
+			t.selCount = len(st)
 		}
 	}
 	if t.selCount < 0 { // only blanks: not taken for a selection
-		return what, short
+		return what, short, false
 	}
-	return "run selection (" + plural(t.selCount, "statement") + ")", "run selection"
+	return "run selection (" + plural(t.selCount, "statement") + ")", "run selection", true
 }
 
-func (t *queryTab) runAll() tea.Cmd {
-	return t.run(db.Split(t.lexer(), t.ed.Text()))
-}
+func (t *queryTab) runAll() tea.Cmd { return t.run(t.allStmts()) }
 
 func (t *queryTab) run(stmts []db.Stmt) tea.Cmd {
 	if len(stmts) == 0 {
@@ -784,6 +800,7 @@ func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 		delete(t.loading, "schema:"+m.schema)
 	case queryDoneMsg:
 		pinNote := t.adoptPin(m)
+		t.noteWrite(m)
 		if m.batch != t.batch {
 			m.pinned = nil // adoptPin closed it
 			m.drop()
@@ -791,9 +808,10 @@ func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 				t.status = "cancelled, but see the message"
 				t.ws.a.errorDialog("The cancel came too late", errors.New(note))
 			}
-			return nil
+			return t.tellWrites()
 		}
-		return tea.Batch(pinNote, t.statementDone(m))
+		done := t.statementDone(m)
+		return tea.Batch(pinNote, done, t.tellWrites())
 	case pageDoneMsg:
 		return t.pageDone(m)
 	default:
@@ -969,7 +987,7 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave(), t.ws.keepTabs())
 }
 
 // autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.
@@ -1436,13 +1454,18 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	if t.limit > 0 {
 		limit = fmt.Sprintf("limit %d", t.limit)
 	}
+	what, short, sel := t.runs()
 	bar := func(what string, more ...string) string { // what: what run_current would run now
+		if one, all := key("run_current"), key("run_all"); sel && one != "" && all != "" { // both keys run the selection
+			return th.chip(one) + " " + th.chips(append([]string{all, what}, more...)...)
+		} else if sel {
+			return th.chips(append([]string{one + all, what}, more...)...)
+		}
 		if t.ws.a.d.Cfg.Editor.RunDefault == "all" { // [editor] run_default: the first chip is what the run button does
 			return th.chips(append([]string{key("run_all"), "run all", key("run_current"), what}, more...)...)
 		}
 		return th.chips(append([]string{key("run_current"), what, key("run_all"), "run all"}, more...)...)
 	}
-	what, short := t.runs()
 	left := bar(what, key("set_limit"), limit)
 	status := ""
 	switch {
@@ -1478,7 +1501,8 @@ func (t *queryTab) runBar(th Theme, W int) string {
 	}
 	gap := W - width(left) - width(status) - 2
 	less := []string{bar(short, key("set_limit"), limit), bar(short)} // for a narrow window
-	if short == "run selection" {                                     // how many statements it has says more than the limit
+	if sel {
+		// how many statements it has says more than the limit
 		less[0] = bar(what)
 	}
 	for _, less := range less {
