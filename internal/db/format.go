@@ -20,6 +20,9 @@ func Day(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, dayOnly)
 }
 
+// IsDay reports whether t is the value of a DATE column (see Day).
+func IsDay(t time.Time) bool { return t.Location() == dayOnly }
+
 // FormatValue is how every grid and export prints a cell. NULL renders as "NULL".
 func FormatValue(v any) string {
 	switch x := v.(type) {
@@ -40,7 +43,7 @@ func FormatValue(v any) string {
 	case []byte:
 		return fmt.Sprintf("\\x%x", x)
 	case time.Time:
-		if x.Location() == dayOnly {
+		if IsDay(x) {
 			return x.Format(time.DateOnly)
 		}
 		if name, off := x.Zone(); off != 0 && name == "" { // the value came with an offset; a named zone is only where the driver put it

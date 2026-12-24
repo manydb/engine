@@ -1195,7 +1195,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["warnings"], out["ask"], out["done"], out["tables"] = warnings, tools.Confirm(changes, len(stmts), true), "commit undone: "+tools.Did(changes), tools.Tables(changes)
+	out["warnings"], out["ask"], out["done"], out["tables"] = warnings, tools.Confirm(changes, len(stmts), true), commitlog.Done(tools.Did(changes), warnings), tools.Tables(changes)
 	return out, nil
 }
 

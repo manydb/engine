@@ -50,7 +50,7 @@ func (w *Workspace) undoCommit(h store.HistoryEntry) tea.Cmd {
 			w.a.push(&textViewDlg{title: "Undo commit (" + plural(len(stmts), "statement") + ") on " + w.where(""), lines: lines, actions: []viewAction{
 				{Key: "enter", Label: "Enter: undo", Do: func() tea.Cmd {
 					return w.confirmBulk("Undo commit", len(stmts), tools.Confirm(changes, len(stmts), true), func() tea.Cmd {
-						return send(changes, stmts, w.wrote(changes, stmts, "commit undone: "+tools.Did(changes)))
+						return send(changes, stmts, w.wrote(changes, stmts, commitlog.Done(tools.Did(changes), warnings)))
 					})
 				}},
 			}})
