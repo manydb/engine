@@ -21,6 +21,9 @@ var errMasked = errors.New("this answer cannot be shown on a connection with mas
 
 // Exec runs one SQL statement or one raw request.
 func (s *session) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
+	if res := db.NothingToRun("elasticsearch", stmt); res != nil {
+		return res, nil
+	}
 	start := time.Now()
 	if s.conn.ReadOnly && !db.IsReadOnly("elasticsearch", stmt) {
 		return nil, sqlbase.ErrReadOnly

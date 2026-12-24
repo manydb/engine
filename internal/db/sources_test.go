@@ -103,6 +103,11 @@ func TestResultSourcesBehindStars(t *testing.T) {
 		{"postgres", "SELECT id FROM c WHERE lower(email) = 'a'", "id,more", "0 email,1 email"}, // two columns where the list has one: it is read wrong
 		{"mssql", "SELECT TOP 5 *, UPPER(email) FROM c", "id,name,", "2 email"},
 		{"mssql", "DECLARE @a int = 1; SELECT a, b FROM (SELECT id, email FROM c) t(a, b)", "a,b", "1 email"},
+		{"mssql", "SELECT v FROM (SELECT name FROM u) t UNPIVOT (v FOR n IN (name)) p", "v", ""}, // #929: v is no new name for the first column of t
+		{"mssql", "SELECT id, v, n FROM c UNPIVOT (v FOR n IN ([name], x)) AS p", "id,v,n", ""},
+		{"mssql", "SELECT v, n FROM (SELECT id, UPPER(email) AS e FROM c) t UNPIVOT (v FOR n IN (e)) p", "v,n", "0 email"},
+		{"mssql", "WITH q(a, b) AS (SELECT * FROM c) SELECT v FROM q UNPIVOT (v FOR n IN (a)) p", "v", "0 ?"},
+		{"oracle", "WITH q(a, b) AS (SELECT id, email FROM c) SELECT v, w, n FROM q UNPIVOT INCLUDE NULLS ((v, w) FOR n IN ((a, b) AS 'x'))", "v,w,n", "0 email,1 email"},
 		{"mysql", "SELECT x.* FROM (SELECT lower(email) FROM c) x STRAIGHT_JOIN o", "lower(email),total", "0 email,1 email"},
 		{"clickhouse", "WITH upper(email) AS e, 5 AS n SELECT e, n FROM c", "e,n", "0 email"},
 		{"sqlite", `SELECT "lower(email)", id FROM (SELECT lower(email), id FROM c)`, "lower(email),id", "0 email"},

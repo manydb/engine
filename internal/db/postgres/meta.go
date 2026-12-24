@@ -85,9 +85,14 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 			return nil, fmt.Errorf("list columns of %s: %w", ref.Name, err)
 		}
 	}
+	uses := ""
+	if s.counts && !s.crdb { // the default can call another sequence than the one that the column owns
+		uses = ` AND EXISTS (SELECT 1 FROM pg_depend u WHERE u.classid = 'pg_attrdef'::regclass AND u.objid = d.oid AND u.refclassid = 'pg_class'::regclass
+			AND u.refobjid = pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname)::regclass)`
+	}
 	err := s.query(ctx, `SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
 			coalesce(pg_get_expr(d.adbin, d.adrelid), ''), a.attidentity::text, a.attgenerated::text,
-			CASE WHEN c.relkind IN ('r','p','f') THEN pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) IS NOT NULL ELSE false END,
+			CASE WHEN c.relkind IN ('r','p','f') THEN pg_get_serial_sequence(format('%I.%I', n.nspname, c.relname), a.attname) IS NOT NULL`+uses+` ELSE false END,
 			EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)),
 			EXISTS (SELECT 1 FROM pg_type t WHERE t.oid = a.atttypid AND t.typtype = 'c')
 		FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
