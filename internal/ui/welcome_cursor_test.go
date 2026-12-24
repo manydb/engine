@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -88,4 +90,18 @@ func TestWelcomeCursorFollowsItsConnection(t *testing.T) {
 		h.press("d", "y")
 		h.cursorOn(next)
 	}
+}
+
+// After a connection from the command line failed, Enter and e are about it and not about the first of the list.
+func TestCursorIsOnTheConnectionOfTheCommandLine(t *testing.T) {
+	h := threeConns(t)
+	typed := config.Connection{Name: "typed", Driver: config.Postgres, Host: "nowhere"}
+	h.a.d.Conns = append(h.a.d.Conns, typed)
+	h.a.d.Connect = func(context.Context, config.Connection) (*Opened, error) { return nil, errors.New("no answer") }
+	h.a.StartWith(typed)
+	h.stuck = 1 // Init listens for the MCP server
+	h.pump(h.a.Init())
+	h.want("no answer")
+	h.press("esc")
+	h.cursorOn("typed")
 }

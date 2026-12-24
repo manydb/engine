@@ -81,6 +81,32 @@ func TestM4CloseOthersAsksAboutUnsavedEdits(t *testing.T) {
 	}
 }
 
+// web#399: the question before a split tab closes names the text that goes, and only what is there.
+func TestClosingASplitTabNamesItsText(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	h.typeText("select 1")
+	h.run("split_down")
+	h.typeText("select 2")
+	h.prefix("w")
+	h.want(secondLost)
+	h.wantNot("Pending edits")
+	h.press("esc")
+	h.run("close_all_tabs")
+	h.want("The text of the second editor of 1 tab will be lost.")
+	h.wantNot("Pending edits")
+	h.press("esc")
+	h.queryTab().inTx = true
+	h.prefix("w")
+	h.want("Everything since BEGIN is rolled back.")
+	h.want(secondLost)
+	h.press("y")
+	if n := len(h.a.ws().tabs); n != 0 {
+		t.Fatalf("%d tabs", n)
+	}
+}
+
 func TestM4AutoSaveTabsRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		mode string
