@@ -89,11 +89,11 @@ func inSchema(from, to Schema) []db.TableDef {
 // Compare plans the statements that turn from into to, with the DROPs of whole tables and types kept apart. With a NotPlanned
 // error they are right, but not all there is to do.
 func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.Statement, err error) {
-	tables := ownSequences(from.Tables, inSchema(from, to), freeSequences(from), dialect)
+	tables := ownSequences(from.Tables, inSchema(from, to), append(freeSequences(from), freeSequences(to)...), dialect)
 	fromT, tables, left := collations(from, to, tables, dialect)
-	left = append(left, restDiff(from, to)...)
 	fromT, toT, copied := copies(fromT, tables, dialect)
 	types := planEnums(from, to, dialect, true, false)
+	left = append(left, restDiff(from, types.others(to))...)
 	out, err := leaveOut(fromT, toT, dialect, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(fromT, to, plan, dialect, false, left)
 		d.types = types
@@ -118,6 +118,9 @@ type enumPlan struct {
 	kept              []string // types only in from that stay, because dropping is off
 	left              NotPlanned
 	missing           []missing
+	made              []Step          // sequences, domains and other types that only to has, in the order they need each other
+	isMade            map[string]bool // by kind and name, as in SchemaObject
+	unmake            []Step          // what drops them again
 }
 
 type missing struct {
@@ -211,9 +214,10 @@ func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
 		return p
 	}
 	base := func(name string) string { name, _, _ = strings.Cut(name, "("); return name }
+	p.makeOthers(from, to)
 	for _, t := range to.Objects {
 		what := map[string]string{"types and domains": "type", "sequences": "sequence", "functions and procedures": "function", "collations": "collation"}[t.Kind]
-		if what == "" || slices.ContainsFunc(from.Objects, func(o db.SchemaObject) bool { return o.Kind == t.Kind && base(o.Name) == base(t.Name) }) {
+		if what == "" || p.isMade[t.Kind+"\x00"+t.Name] || slices.ContainsFunc(from.Objects, func(o db.SchemaObject) bool { return o.Kind == t.Kind && base(o.Name) == base(t.Name) }) {
 			continue
 		}
 		why := fmt.Sprintf("it needs the %s %s, which is not here: create it first", what, base(t.Name))
@@ -223,6 +227,71 @@ func planEnums(from, to Schema, dialect string, drops, down bool) *enumPlan {
 		p.miss(from.Name, what, base(t.Name), "", why)
 	}
 	return p
+}
+
+// makeOthers plans the sequences without an owner, the domains and the other types that only to has. One that needs what is not here
+// and not planned, or whose name something here has, is left to be named, and so is one whose definition is not all of it (a range).
+func (p *enumPlan) makeOthers(from, to Schema) {
+	taken, need := map[string]bool{}, func(o db.SchemaObject) *regexp.Regexp {
+		var q enumPlan
+		q.miss(from.Name, "", o.Name, "", "")
+		return q.missing[0].re
+	}
+	for _, t := range from.Tables {
+		taken[t.Name] = true
+		for _, ix := range t.Indexes {
+			taken[ix.Name] = true
+		}
+		for _, c := range t.Columns {
+			taken[sequenceOf(c)] = true
+		}
+	}
+	for _, e := range from.Enums {
+		taken[e.Name] = true
+	}
+	var wait []db.SchemaObject
+	never := slices.Clone(p.missing) // values of enum types
+	for _, o := range to.Objects {
+		here := slices.ContainsFunc(from.Objects, func(x db.SchemaObject) bool { return x.Kind == o.Kind && x.Name == o.Name })
+		switch {
+		case here:
+		case (o.Kind == "sequences" || o.Kind == "types and domains") && !strings.Contains(o.Def, " AS RANGE (") && !strings.HasSuffix(o.Def, " NOT VALID") && strings.HasPrefix(o.Def, "CREATE ") && !taken[o.Name] && !slices.ContainsFunc(from.Objects, func(x db.SchemaObject) bool { return x.Table == "" && x.Name == o.Name }):
+			o.Def = respell(o.Def, to.Name, from.Name)
+			wait = append(wait, o)
+		case o.Table == "":
+			name, _, isFn := strings.Cut(o.Name, "(")
+			var q enumPlan
+			q.miss(from.Name, map[bool]string{true: "function"}[isFn], name, "", "")
+			never = append(never, q.missing...)
+		}
+	}
+	for _, t := range to.Tables { // its row type
+		if !slices.ContainsFunc(from.Tables, func(o db.TableDef) bool { return o.Name == t.Name }) {
+			never = append(never, missing{re: need(db.SchemaObject{Name: t.Name})})
+		}
+	}
+	p.isMade = map[string]bool{}
+	for again := true; again; {
+		again = false
+		for i, o := range wait {
+			if slices.ContainsFunc(never, func(m missing) bool { return m.re.MatchString(o.Def) }) ||
+				slices.ContainsFunc(wait, func(x db.SchemaObject) bool { return x.Name != o.Name && need(x).MatchString(o.Def) }) {
+				continue
+			}
+			word, name := strings.Fields(o.Def)[1], db.PG.QualifiedName(db.ObjRef{Schema: from.Name, Name: o.Name})
+			p.made = append(p.made, Step{Statement: db.Statement{Text: o.Def}})
+			p.unmake = append([]Step{{Statement: db.Statement{Text: "DROP " + word + " " + name}}}, p.unmake...)
+			p.isMade[o.Kind+"\x00"+o.Name] = true
+			wait, again = slices.Delete(slices.Clone(wait), i, i+1), true
+			break
+		}
+	}
+}
+
+// others is s without the objects that the plan makes.
+func (p *enumPlan) others(s Schema) Schema {
+	s.Objects = filter(s.Objects, func(o db.SchemaObject) bool { return !p.isMade[o.Kind+"\x00"+o.Name] })
+	return s
 }
 
 // miss notes an object of the schema, or a value of an enum type, that the statements must not name.
@@ -258,16 +327,19 @@ func (p *enumPlan) needs(sts []db.Statement) error {
 // around puts the types before the tables that need them, and drops them after those are gone. A type that a table left out still
 // uses stays without a word: the table is named.
 func (p *enumPlan) around(d *differ, keep, drops []Step) (k, g []Step) {
-	first := slices.Concat(p.create, p.add)
+	first := slices.Concat(p.create, p.add, p.made)
 	for i, s := range p.add {
 		value, _, _ := strings.Cut(s.Text[strings.Index(s.Text, " ADD VALUE ")+len(" ADD VALUE "):], "' ")
 		value = strings.TrimSuffix(value, "'") + "'::"
-		if has(keep, func(k Step) bool { return strings.Contains(k.Text, value) }) {
+		if has(slices.Concat(p.made, keep), func(k Step) bool { return strings.Contains(k.Text, value) }) {
 			at := len(p.create) + i
 			first[at].Marks = append(slices.Clone(first[at].Marks), Mark{Note, "a statement below uses the value, which PostgreSQL refuses in the transaction that adds it: run this one before the others and commit"})
 		}
 	}
 	last := drops
+	if d.down {
+		last = append(last[:len(last):len(last)], p.unmake...)
+	}
 	for i, s := range p.drop {
 		if !has(d.to, func(t db.TableDef) bool {
 			return has(t.Columns, func(c db.Column) bool { return typeOf(c.Type, t.Schema) == p.dropped[i] })
