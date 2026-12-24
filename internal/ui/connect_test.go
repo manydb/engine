@@ -36,7 +36,7 @@ func TestBootstrapRunsOnce(t *testing.T) {
 	if n := len(h.a.ws().console.Lines()); n != 1 {
 		t.Fatalf("%d console lines, want the bootstrap statement", n)
 	}
-	h.a.Update(reconnectedMsg{ws: h.a.ws().id, o: &Opened{Sess: h.fake}})
+	h.a.Update(reconnectedMsg{ws: h.a.ws().id, o: &Opened{Sess: h.fake}, on: [2]string{"shop", "public"}})
 	if len(h.fake.execs) != 0 || len(h.a.ws().console.Lines()) != 2 {
 		t.Fatalf("after a reconnect: ran %v, %d console lines", h.fake.execs, len(h.a.ws().console.Lines()))
 	}

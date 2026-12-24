@@ -33,7 +33,7 @@ var settingDocs = map[string]string{
 	"editor.auto_save_tabs":     "Which editor tabs are restored on reconnect.",
 	"editor.wrap":               "Wrap long lines.",
 	"editor.indent_type":        "SQL formatter indent style.",
-	"editor.add_space":          "Add a space after accepting a completion (in the browser: of a table or view).",
+	"editor.add_space":          "Add a space after a table or view accepted from the completion list.",
 	"editor.prefix_schema":      "Complete tables as schema.table.",
 	"editor.params_in_strings":  "Reserved for parameters inside string literals: has no effect yet.",
 	"editor.complete_tables":    "Complete the names of tables and views. Columns of the tables in the statement are always offered.",
