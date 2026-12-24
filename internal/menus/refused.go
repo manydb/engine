@@ -64,6 +64,7 @@ func Refused(conn config.Connection, c db.Capabilities, serverBackup bool) map[s
 	if !serverBackup {
 		no(backup.ToolFor(d, false).Name == "", "backup is not supported for "+d, "backup", "restore")
 	}
+	no(d == config.Redis, backup.ErrRedisRestore.Error(), "restore")
 	// the dump tools log in on their own, so the driver-level read-only guard does not apply
 	no(conn.ReadOnly, conn.Name+" is read-only: backup and restore are refused", "backup", "restore")
 	if err := backup.CheckRoute(conn); err != nil && !serverBackup {

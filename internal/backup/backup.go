@@ -734,6 +734,9 @@ func OutputPath(o Options) string {
 	return filepath.Join(filepath.Dir(o.File), name)
 }
 
+// ErrRedisRestore: the server reads its dump when it starts, and nothing can be sent to it.
+var ErrRedisRestore = errors.New("redis restore: stop the server and copy the RDB file into its data directory")
+
 // ErrTunnel refuses a connection the tools cannot use: they dial on their own, so "localhost" would be this machine.
 // shortcut: the tools are not sent through the tunnel; open it on a loopback port and pass that address to lift this.
 var ErrTunnel = errors.New("backup and restore do not go through an SSH tunnel or a SOCKS proxy yet: the tool would connect from this machine, maybe to another server. Run it on a machine that reaches the database directly")
@@ -1268,7 +1271,7 @@ func plan(o Options, restore bool) (*exec.Cmd, error) {
 		return cmd, nil
 	case config.Redis:
 		if restore {
-			return nil, errors.New("redis restore: stop the server and copy the RDB file into its data directory")
+			return nil, ErrRedisRestore
 		}
 		args := []string{"-h", o.host(), "-p", o.port()}
 		if c.User != "" {
