@@ -28,7 +28,8 @@ func TestStdioSurvivesBatchesAndLongLines(t *testing.T) {
 		{"2025-03-26", `[` + ping(5) + `,` + ping(6) + `]`, `[{"jsonrpc":"2.0","id":5`},
 		{"2025-06-18", `{"jsonrpc":"2.0","id":5,"method":"ping","params":{"_meta":{"x":"` + strings.Repeat("x", 17<<20) + `"}}}`, `"id":5,"result"`},
 	} {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		// no deadline: a machine under load takes long for the 17 MB, and go test ends a session that hangs and shows where
+		ctx, cancel := context.WithCancel(context.Background())
 		inR, inW := io.Pipe()
 		outR, outW := io.Pipe()
 		ended := make(chan error, 1)

@@ -45,3 +45,37 @@ func TestThemedColor(t *testing.T) {
 		t.Fatalf("a colour of the user's own changed to %s", got)
 	}
 }
+
+// Labels, hints, comments and NULL marks can be read in every theme, as far as its own text can.
+func TestGhosttyQuietTextIsReadable(t *testing.T) {
+	grounds := []string{"window_bg", "sidebar_bg", "header_bg"}
+	kept, stopped := 0, 0
+	for _, name := range GhosttyThemes() {
+		p, _, _ := GhosttyPalette(name)
+		on := func(c string) float64 { // on the ground where it is hardest to read
+			worst := 21.0
+			for _, g := range grounds {
+				worst = min(worst, Contrast(c, p[g]))
+			}
+			return worst
+		}
+		for key, share := range map[string]float64{"dim": 0.6, "comment": 0.45, "color.grey": 0.6} {
+			c, first := p[key], Blend(p["window_bg"], p["fg"], share)
+			switch {
+			case on(first) >= 4.5: // it could be read before: the theme keeps its colour
+				kept++
+				if c != first {
+					t.Errorf("%s: %s is %s, want %s", name, key, c, first)
+				}
+			case c == p["fg"]: // only where the text itself has hardly more
+				stopped++
+				if on(c) > 5 {
+					t.Errorf("%s: %s is the text colour, which has %.2f:1", name, key, on(c))
+				}
+			case on(c) < 4.5:
+				t.Errorf("%s: %s has %.2f:1, the text %.2f:1", name, key, on(c), on(p["fg"]))
+			}
+		}
+	}
+	t.Logf("%d colours kept, %d are the text colour, of %d", kept, stopped, 3*len(GhosttyThemes()))
+}

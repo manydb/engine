@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,6 +80,9 @@ type tableTab struct {
 	shown       *shownRows
 	toTop       bool // next load is a different query: put the cursor back on row 1
 	took        time.Duration
+
+	pageSort     string // db.Result.PageSort of the page shown
+	pageSortTold string // the last one the user was told
 
 	// structure / index / ddl views (read-only until stage B)
 	structGrid, idxGrid *Grid
@@ -182,6 +186,14 @@ type tableLoadedMsg struct {
 	res  *db.Result
 	err  error
 	took time.Duration
+	back *sortBack // the rows were read without the sort that the server refused
+}
+
+// sortBack is the order to go back to when the server refuses a sort, and its reason.
+type sortBack struct {
+	sort   []db.Sort
+	offset int
+	why    error
 }
 
 type tableCountMsg struct {
@@ -348,16 +360,49 @@ func (t *tableTab) loadCols() tea.Cmd {
 	return cmd
 }
 
-func (t *tableTab) loadRows() tea.Cmd {
-	seq, q := t.seq, t.query()
+func (t *tableTab) loadRows() tea.Cmd { return t.readRows(t.query(), nil) }
+
+func (t *tableTab) readRows(q db.RowQuery, back *sortBack) tea.Cmd {
+	seq := t.seq
 	q.AsStored = true
 	cmd, cancel := t.ws.asyncCancel(t.id, func(ctx context.Context, sess db.Session) tea.Msg {
 		start := time.Now()
 		res, err := sess.Rows(ctx, q)
-		return tableLoadedMsg{seq: seq, res: res, err: err, took: time.Since(start)}
+		return tableLoadedMsg{seq: seq, res: res, err: err, took: time.Since(start), back: back}
 	})
 	t.cancels = append(t.cancels, cancel)
 	return cmd
+}
+
+// withoutSort reads the page again after a load that failed, in the order of the rows on screen or in none: a server that
+// cannot sort by a column must not take the rows away, nor lock a table whose saved sort it refuses. The sort itself is
+// dropped only when this works, so a connection that is down does not cost it. nil when the sort is not a likely cause.
+func (t *tableTab) withoutSort(why error) tea.Cmd {
+	if len(t.sort) == 0 || t.cols == nil {
+		return nil
+	}
+	back := &sortBack{why: why}
+	if s := t.shown; s != nil && reflect.DeepEqual(s.applied.Active(), t.applied().Active()) {
+		if slices.Equal(s.sort, t.sort) {
+			return nil // these rows were read with it
+		}
+		back.sort = s.sort
+		if s.limit == t.limit {
+			back.offset = s.offset
+		}
+	}
+	q := t.query()
+	q.Sort, q.Offset = back.sort, back.offset
+	t.loading, t.err = true, ""
+	return t.readRows(q, back)
+}
+
+func sortNames(sorts []db.Sort) string {
+	var names []string
+	for _, s := range sorts {
+		names = append(names, s.Column)
+	}
+	return strings.Join(names, ", ")
 }
 
 func (t *tableTab) cancelStructure() {
@@ -483,8 +528,13 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			t.waitCols = false
 			return tea.Batch(t.loadRows(), t.loadCount())
 		}
-		if t.err != "" && !t.loading && t.pruneSort() {
-			return t.load()
+		if t.err != "" && !t.loading {
+			if t.pruneSort() {
+				return t.load()
+			}
+			if cmd := t.withoutSort(errors.New(t.err)); cmd != nil {
+				return cmd
+			}
 		}
 		t.applyCols()
 	case tableLoadedMsg:
@@ -492,6 +542,10 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		t.loading, t.committing = false, false
+		if m.err != nil && m.back != nil { // it was not the sort: the first error counts
+			t.err = errText(m.back.why)
+			return nil
+		}
 		if m.err != nil {
 			t.err = errText(m.err)
 			if len(t.filters.Active()) > 0 {
@@ -501,7 +555,14 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 			if t.pruneSort() {
 				return t.load()
 			}
-			return nil
+			return t.withoutSort(m.err)
+		}
+		var said tea.Cmd
+		if m.back != nil {
+			said = t.ws.a.fail(fmt.Errorf("Not sorted by %s: %s", sortNames(t.sort), errText(m.back.why)))
+			t.sort, t.offset = m.back.sort, m.back.offset
+			t.toTop = t.toTop && t.shown == nil // the rows on screen stay where they are
+			t.saveState()
 		}
 		t.took = m.took
 		t.ws.log(t.describeQuery(), m.took, nil)
@@ -517,9 +578,16 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if t.carry = false; t.grid.putBack(keep) > 0 {
 			return t.ws.a.say("The table was reloaded: pending changes to rows that moved or are gone were dropped")
 		}
+		if said != nil {
+			return said
+		}
 		if m.res.Unordered && t.offset > 0 && !t.unorderTold {
 			t.unorderTold = true
 			return t.ws.a.say(db.UnorderedNote)
+		}
+		if t.pageSort != t.pageSortTold && t.pageSort != "" { // once for each column
+			t.pageSortTold = t.pageSort
+			return t.ws.a.say("%s", t.pageSort)
 		}
 		if note := m.res.Message; note != t.noteTold { // what the driver has to say about the filter, once and not on every page
 			if t.noteTold = note; note != "" {
@@ -637,7 +705,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
-	t.loadedRows, t.unordered = len(res.Rows), res.Unordered
+	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
 	t.database = t.ws.sess.CurrentDatabase()
@@ -1641,6 +1709,9 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 		if t.unordered {
 			parts = append(parts, th.Warn.Render("no fixed order"))
+		}
+		if t.pageSort != "" {
+			parts = append(parts, th.Warn.Render("only this page sorted"))
 		}
 		if d := t.took.Round(time.Millisecond); d > 0 {
 			parts = append(parts, th.Dim.Render(d.String()))

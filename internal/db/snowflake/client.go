@@ -196,6 +196,8 @@ func (c *client) Query(ctx context.Context, text string, args []any, limit int) 
 	if err != nil {
 		return nil, err
 	}
+	// a block answers with the value or the table that it returns, which is data like any other and may have to be masked
+	isRows = isRows || len(res.MetaData.RowType) > 0 && db.Compound("snowflake", text)
 	out := &db.Result{}
 	if !isRows {
 		switch {
