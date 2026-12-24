@@ -48,8 +48,8 @@ func TestPluginCap(t *testing.T) {
 	}
 	st := time.Now()
 	kid := Plugin{Name: "k", Command: "sh", Args: []string{"-c", "sleep 5 & echo hi"}}
-	if out, err := kid.Run(context.Background(), Context{}, nil); time.Since(st) > 3*time.Second {
-		t.Errorf("hung on child: %q %v", out.Text, err)
+	if out, err := kid.Run(context.Background(), Context{}, nil); err != nil || out.Text != "hi\n" || time.Since(st) > 3*time.Second {
+		t.Errorf("child left behind: %q %v", out.Text, err)
 	}
 }
 

@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -16,6 +17,20 @@ func (w *Workspace) tabTitle(t tabber) string {
 		return n
 	}
 	return t.Title()
+}
+
+// tabPlace names tab i by its number in the tab bar, which starts again in the second of two panes.
+func (w *Workspace) tabPlace(i int) string {
+	g, n := w.pane(w.tabs[i]), 0
+	for _, t := range w.tabs[:i+1] {
+		if w.pane(t) == g {
+			n++
+		}
+	}
+	if !w.panes.split {
+		return fmt.Sprintf("tab %d", n)
+	}
+	return fmt.Sprintf("tab %d on the %s", n, [2]string{"left", "right"}[g])
 }
 
 func (w *Workspace) tabAction(name string) tea.Cmd {

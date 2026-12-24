@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"manydb/internal/proc"
 )
 
 // ErrNotTerminal means OSC 52 is not wanted here: the caller falls back to tea.SetClipboard.
@@ -106,9 +108,9 @@ func readWith(args []string, wait time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.WaitDelay = 100 * time.Millisecond // a child of the tool may hold the pipe open
+	cmd.WaitDelay = time.Second // a child of the tool may hold the pipe open
 	out, err := cmd.Output()
-	return string(out), err
+	return string(out), proc.Exited(err)
 }
 
 // pasteTool is the reading half of systemTool.

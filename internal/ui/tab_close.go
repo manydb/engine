@@ -266,6 +266,11 @@ func (w *Workspace) tableRefs() (refs []db.ObjRef) {
 	return refs
 }
 
+// refsIn are the tables of schema that are open in a tab.
+func (w *Workspace) refsIn(schema string) []db.ObjRef {
+	return slices.DeleteFunc(w.tableRefs(), func(r db.ObjRef) bool { return r.Schema != schema })
+}
+
 // lostNote is the warning a drop or truncate form shows when it takes unsaved edits with it.
 func (w *Workspace) lostNote(refs ...db.ObjRef) string {
 	if n := w.dirtyTables(refs...); n > 0 {
