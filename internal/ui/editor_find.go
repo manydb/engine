@@ -49,7 +49,7 @@ func (e *Editor) FindPrev(q string) bool {
 		}
 		for c := to; c >= 0; c-- {
 			if matchAt(rs, c, qr) {
-				e.anchor, e.cur = &pos{row, c}, pos{row, c + len(qr)}
+				e.selectRange(pos{row, c}, pos{row, c + len(qr)})
 				e.scroll()
 				return true
 			}

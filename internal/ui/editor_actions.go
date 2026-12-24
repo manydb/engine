@@ -108,7 +108,7 @@ func (e *Editor) wordAtCursor() string {
 	if s == t {
 		return ""
 	}
-	e.anchor, e.cur = &pos{e.cur.row, s}, pos{e.cur.row, t}
+	e.selectRange(pos{e.cur.row, s}, pos{e.cur.row, t})
 	return string(r[s:t])
 }
 
@@ -177,6 +177,6 @@ func (e *Editor) transform(name string) string {
 		}, s)
 	}
 	e.Replace(s)
-	e.anchor = &a
+	e.selectRange(a, e.cur)
 	return ""
 }
