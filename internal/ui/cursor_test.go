@@ -142,6 +142,11 @@ func TestTablePageSortedByItselfSaysSo(t *testing.T) {
 	h.wantNot("only this page sorted")
 	h.press("s")
 	h.want("only this page sorted")
+	for _, w := range []int{100, 80} { // the warning is not what gives way
+		h.size(w, 24)
+		h.want("only this page sorted")
+	}
+	h.size(120, 36)
 	h.want("DynamoDB cannot sort by name") // on the first page already: its rows look like the first of the table
 	h.fake.pageSort = ""
 	h.run("reload")
