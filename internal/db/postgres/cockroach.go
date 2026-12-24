@@ -47,6 +47,47 @@ func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]boo
 	return m, err
 }
 
+// crdbValue is how a value for a column has to be sent.
+type crdbValue struct {
+	bind, key         []string
+	composite, noList bool
+}
+
+// crdbValues are the columns of ref that take no parameter as they are: the server cannot read one of a domain or a composite
+// type. A value for a domain is cast to the type behind it, not to the domain itself, after which an UPDATE does not check the
+// value. Only an enum behind a domain has to become the domain to be compared with it. IN does not work for arrays and for text search.
+func (s *session) crdbValues(ctx context.Context, ref db.ObjRef) (map[string]crdbValue, error) {
+	out := map[string]crdbValue{}
+	err := s.query(ctx, `SELECT a.attname::text, coalesce(e.typtype, t.typtype)::text, e.oid IS NOT NULL OR t.typname IN ('tsvector', 'tsquery'),
+			format_type(coalesce(e.typbasetype, t.typbasetype), NULL) || CASE WHEN e.oid IS NULL THEN '' ELSE '[]' END,
+			quote_ident(n.nspname) || '.' || quote_ident(coalesce(e.typname, t.typname)) || CASE WHEN e.oid IS NULL THEN '' ELSE '[]' END,
+			EXISTS (SELECT 1 FROM pg_type b WHERE b.oid = coalesce(e.typbasetype, t.typbasetype) AND b.typtype = 'e')
+		FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'
+		JOIN pg_namespace n ON n.oid = coalesce(e.typnamespace, t.typnamespace)
+		JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
+		WHERE cn.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+		AND (t.typcategory = 'A' OR t.typname IN ('tsvector', 'tsquery') OR t.typtype IN ('c', 'd'))`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		var col, kind, base, name string
+		var enum bool
+		var v crdbValue
+		if err := r.Scan(&col, &kind, &v.noList, &base, &name, &enum); err != nil {
+			return err
+		}
+		switch v.composite = kind == "c"; kind {
+		case "c":
+			v.bind = []string{"text", name}
+		case "d":
+			v.bind = []string{base}
+		}
+		if v.key = v.bind; enum {
+			v.key = append(v.key[:1:1], name)
+		}
+		out[col] = v
+		return nil
+	})
+	return out, err
+}
+
 // crdbEstimate is the row count of the newest table statistics (automatic statistics keep them fresh);
 // -1 when the table has none yet.
 func (s *session) crdbEstimate(ctx context.Context, ref db.ObjRef) (int64, error) {
