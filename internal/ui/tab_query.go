@@ -699,7 +699,7 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 
 // statementDone shows one statement's result and starts the next statement of the batch.
 func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
-	t.ws.recordCommit(m.on, t.typed(m.stmt), "editor", m.took, m.err, "", "")
+	t.ws.recordOn(m.on, t.typed(m.stmt), "editor", m.took, m.err)
 	if m.res != nil {
 		for _, l := range strings.Split(m.res.Message, "\n") {
 			if noticeRe.MatchString(l) {

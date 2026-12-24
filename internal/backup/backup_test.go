@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"manydb/internal/config"
 )
@@ -544,5 +547,100 @@ func TestEndedSaysWhatIsLeft(t *testing.T) {
 	}
 	if Ended(bg, exec.Command("x"), true, nil) != nil {
 		t.Error("a finished run has no error")
+	}
+}
+
+// archive writes the start of a mongodump archive with one collection in each database.
+func archive(t *testing.T, gz bool, dbs ...string) string {
+	t.Helper()
+	b := []byte{0x6d, 0xe2, 0x99, 0x81}
+	add := func(d bson.D) {
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = append(b, raw...)
+	}
+	add(bson.D{{Key: "version", Value: "0.1"}, {Key: "db", Value: "not a database"}})
+	for _, d := range dbs {
+		add(bson.D{{Key: "db", Value: d}, {Key: "collection", Value: "t"}})
+	}
+	b = append(b, 0xff, 0xff, 0xff, 0xff)
+	if gz {
+		var z bytes.Buffer
+		w := gzip.NewWriter(&z)
+		w.Write(b)
+		w.Close()
+		b = z.Bytes()
+	}
+	p := filepath.Join(t.TempDir(), "x.archive")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// #602: a database in the URI only filters the archive, so one of another name has to be mapped, or nothing is restored.
+func TestMongoRestoreOfAnotherDatabase(t *testing.T) {
+	fakeTools(t, "mongorestore")
+	damaged := archive(t, false, "a")
+	os.Truncate(damaged, 60)
+	for _, c := range []struct{ name, file, want, refused string }{
+		{"the same database", archive(t, false, "a", "d"), "mongodb://u@h:1/d?authSource=admin --archive=", ""},
+		{"another one", archive(t, false, "a", "a", ""), "mongodb://u@h:1/?authSource=admin --nsFrom=a.$coll$ --nsTo=d.$coll$ --archive=", ""},
+		{"another one, gzip", archive(t, true, "a"), " --nsFrom=a.$coll$ --nsTo=d.$coll$ ", ""},
+		{"a name with a wildcard", archive(t, false, "a*"), " --nsFrom=$db$.$coll$ --nsTo=d.$coll$ ", ""},
+		{"several", archive(t, false, "b", "a"), "", "holds the databases a, b, and none called d"},
+		{"none", archive(t, false), "", "holds no collection"},
+		{"damaged", damaged, "mongodb://u@h:1/d?authSource=admin --archive=", ""}, // mongorestore says so
+	} {
+		cn := mkConn("mongodb")
+		cmd, err := Plan(Options{Conn: cn, Database: "d", File: c.file}, true)
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(strings.Join(cmd.Args, " "), c.want) {
+			t.Errorf("%s: %v %v", c.name, cmd, err)
+		}
+	}
+}
+
+// A tool that ends with exit code 0 although a part, or everything, was not restored.
+func TestRestoreThatIsNotComplete(t *testing.T) {
+	dir := t.TempDir()
+	run := func(driver, says string) (string, error) {
+		tool := map[string]string{"mongodb": "mongorestore", "mysql": "mysql"}[driver]
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\ncat <<'E' >&2\n"+says+"\nE\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cn := mkConn(driver)
+		cn.Tools = map[string]string{tool: filepath.Join(dir, tool)}
+		cmd, err := Plan(Options{Conn: cn, File: archive(t, false, "a")}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		err = Ended(context.Background(), cmd, true, Run(context.Background(), cmd, func(l string) { lines = append(lines, l) }))
+		return strings.Join(lines, "\n"), err
+	}
+	const at = "2026-12-24T00:26:24.883+0000\t"
+	out, err := run("mongodb", at+"4 document(s) restored successfully. 0 document(s) failed to restore.")
+	if err != nil || !strings.HasPrefix(out, "The file holds the database a: its collections go into d.\n") || strings.Contains(out, "0 documents were restored") {
+		t.Errorf("complete: %v %q", err, out)
+	}
+	if out, err = run("mongodb", at+"0 document(s) restored successfully. 0 document(s) failed to restore."); err != nil || !strings.HasSuffix(out, "0 documents were restored: the file has none for this database") {
+		t.Errorf("nothing restored: %v %q", err, out)
+	}
+	if _, err = run("mongodb", at+"10 document(s) restored successfully. 4 document(s) failed to restore."); !errors.Is(err, ErrPartly) || !strings.Contains(err.Error(), "10 documents went in, 4 failed") || strings.Contains(err.Error(), "before that") {
+		t.Errorf("some failed: %v", err)
+	}
+	if _, err = run("mysql", "ERROR 1054 (42S22) at line 2: Unknown column 'nope'\nERROR 1146 (42S02) at line 5: no table"); !errors.Is(err, ErrPartly) || !strings.Contains(err.Error(), "2 statement(s)") {
+		t.Errorf("mysql --force: %v", err)
+	}
+	if _, err = run("mysql", "fine"); err != nil {
+		t.Errorf("mysql: %v", err)
 	}
 }

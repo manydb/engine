@@ -92,6 +92,8 @@ func columnSQL(c db.Column) string {
 	return t
 }
 
+var onNullRe = regexp.MustCompile(`(?i)^ON\s+NULL\b`)
+
 // modifyColumn: one MODIFY carries what changed. NULL / NOT NULL is named only when it changes (Oracle refuses
 // to set what already holds), and a default is removed by setting it to NULL.
 func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
@@ -104,6 +106,13 @@ func modifyColumn(tbl string, old, new db.Column) ([]string, error) {
 			nd = "NULL"
 		}
 		t += " DEFAULT " + nd
+		if onNullRe.MatchString(od) && !onNullRe.MatchString(nd) { // the column's NOT NULL goes with its ON NULL
+			out := []string{"ALTER TABLE " + tbl + " MODIFY (" + t + ")"}
+			if !new.Nullable {
+				out = append(out, "ALTER TABLE "+tbl+" MODIFY ("+q(new.Name)+" NOT NULL)")
+			}
+			return out, nil
+		}
 	}
 	if old.Nullable != new.Nullable {
 		if new.Nullable {
