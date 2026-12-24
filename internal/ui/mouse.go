@@ -326,9 +326,11 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 		}
 		w.focusSB, w.focusDetail = false, false
 		g := t.grid
+		head, edge := g.HeaderAt(bx) // before the editor closes: its column is wider until then
+		row, col, ok := g.CellAt(bx, gy)
 		g.FinishEdit(true) // the open cell editor belongs to the old cursor cell
 		if gy == 0 {       // the header: grab a column's edge to resize it, click a name to sort by it
-			col, edge := g.HeaderAt(bx)
+			col := head
 			switch {
 			case col < 0:
 			case edge:
@@ -340,7 +342,6 @@ func (w *Workspace) clickTab(h hit, double bool) tea.Cmd {
 			}
 			return nil
 		}
-		row, col, ok := g.CellAt(bx, gy)
 		if !ok {
 			return nil
 		}
@@ -462,6 +463,9 @@ func (t *tableTab) saveWidths() {
 // column with the one that was dragged: one that is just what the column has by itself was not chosen.
 func (t *tableTab) restoreWidths() {
 	for i := range t.grid.Cols {
+		if c := t.grid.Cols[i]; c.PK && t.ws.a.d.State.Table(t.stateKey()).ColWidths[c.Name] == c.Width-1 {
+			continue // that version gave a key no room for its ⚷
+		}
 		if w := clamp(t.ws.a.d.State.Table(t.stateKey()).ColWidths[t.grid.Cols[i].Name], 0, 120); w > 0 && w != t.grid.Cols[i].Width {
 			t.grid.Cols[i].Width, t.grid.Cols[i].Sized = max(w, 4), true
 		}

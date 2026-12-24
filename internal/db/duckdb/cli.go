@@ -81,6 +81,9 @@ func (c *cli) Query(ctx context.Context, text string, args []any, limit int) (*d
 	if err != nil {
 		return nil, err
 	}
+	if text, err = db.DuckDBScript(text); err != nil {
+		return nil, err
+	}
 	if !sqlbase.RowStatement("duckdb", text) {
 		if _, err := c.run(ctx, one(text)); err != nil {
 			return nil, err
@@ -151,6 +154,9 @@ func (c *cli) Run(ctx context.Context, stmts []db.Statement, atomic bool) (int, 
 	}
 	for i, st := range stmts {
 		text, err := sqlbase.Inline(st.Text, st.Args, dialect.Param, lit)
+		if err == nil {
+			text, err = db.DuckDBScript(text)
+		}
 		if err != nil {
 			return i, err
 		}

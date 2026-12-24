@@ -250,12 +250,24 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		}
 		var out []db.KeyVal
 		for i, col := range cols { // result order keeps the SQL deterministic
+			if idx[col.Name] != i { // SELECT name, *: a change comes by name and is for both, the statement names the column once
+				continue
+			}
 			if v, ok := m[col.Name]; ok {
 				var old any
 				if orig != nil {
 					old = orig[i]
 				}
-				if s, isText := v.V.(string); copied && isText && !db.IsNull(old) && s == db.FormatValue(old) { // as it was copied: the text does not say what is stored
+				s, isText := v.V.(string)
+				if copied && isText && !db.IsNull(old) && s == db.FormatValue(old) { // as it was copied: the text does not say what is stored
+					out = append(out, db.KeyVal{Col: col.Name, Val: old})
+					continue
+				}
+				if isText && isCut(s) {
+					b, bin := old.([]byte)
+					if !copied || !bin || len(b) <= largeCell || s != cutText(b) {
+						return nil, bad("column %q: this is only the start of a large value, so it was not taken; open the value or copy it again", col.Name)
+					}
 					out = append(out, db.KeyVal{Col: col.Name, Val: old})
 					continue
 				}

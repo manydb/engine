@@ -712,6 +712,7 @@ func (t *tableTab) fill(res *db.Result) {
 	if len(t.sort) > 0 {
 		t.grid.SortCol, t.grid.SortDesc = t.sort[0].Column, t.sort[0].Desc
 	}
+	t.grid.fitHeaders()
 	t.loadedRows, t.unordered, t.pageSort = len(res.Rows), res.Unordered, res.PageSort
 	t.docs, t.tree = res.Docs, nil
 	t.shown = &shownRows{offset: t.offset, limit: t.limit, sort: t.sort, applied: t.applied(), count: t.count, counted: t.counted}
@@ -737,6 +738,7 @@ func (t *tableTab) applyCols() {
 			}
 		}
 	}
+	t.grid.fitHeaders()
 	t.grid.Editable = !t.loading && !t.noEdits() && t.keyVisible(t.resCols)
 }
 

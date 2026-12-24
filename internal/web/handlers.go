@@ -188,34 +188,34 @@ func (s *Server) listChanged(before, after []config.Connection) error {
 			r.Renamed(from, to)
 		}
 	}
-	s.followRename(before, after)
-	// what the session of a deleted connection still stores is not for the next connection of that name
-	named := func(l []config.Connection, name string) bool {
-		return slices.ContainsFunc(l, func(c config.Connection) bool { return c.Name == name })
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, ss := range s.sessions {
-		if n := ss.name(); named(before, n) && !named(after, n) {
-			aside := store.Aside(n)
-			ss.named.Store(&aside)
-		}
-	}
+	s.followConns(before, after)
 	return err
 }
 
-// followRename gives the open sessions of a renamed connection its new name.
-func (s *Server) followRename(before, after []config.Connection) {
+// followConns gives the open sessions of a renamed connection its new name. One whose connection was deleted, or leads elsewhere
+// now, goes on under a name no connection has (as a workspace of the terminal does): what it stores from here on is not for the
+// connection that has its name now, or gets it later.
+func (s *Server) followConns(before, after []config.Connection) {
 	from, to := store.Renamed(before, after)
-	if to == "" {
-		return
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
-		if ss.name() == from {
+		if to != "" && ss.name() == from {
 			ss.named.Store(&to)
 		}
+		if ss.left.Load() != nil {
+			continue
+		}
+		how, name := "deleted", ss.name()
+		if i := slices.IndexFunc(after, func(c config.Connection) bool { return c.Name == name }); i >= 0 {
+			if config.OpensLike(ss.connection(), after[i]) {
+				continue
+			}
+			how = "edited"
+		}
+		aside := store.Aside(name)
+		ss.left.Store(&how)
+		ss.named.Store(&aside)
 	}
 }
 
@@ -570,6 +570,7 @@ type resultJSON struct {
 	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
+	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
@@ -612,6 +613,7 @@ type rowsReq struct {
 	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
 	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
 	LeaveLargeDocs, OnlyDocs bool
+	CutCells                 bool // send large binary values cut, see cut_cells.go
 }
 
 const largeDocs = 1 << 20
@@ -657,6 +659,18 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
+	}
+	if req.CutCells {
+		key := make([]bool, len(out.Columns))
+		for i, c := range out.Columns {
+			key[i] = c.PK
+		}
+		var cut bool
+		if out.rows, cut = cutCells(out.rows, key); cut {
+			if out.CutID = out.ResultID; out.CutID == "" { // kept for its values only: without a ref it cannot be edited
+				out.CutID = ss.put(&cached{res: &db.Result{Columns: res.Columns, Rows: res.Rows}})
+			}
+		}
 	}
 	if res.Unordered {
 		out.Unordered = db.UnorderedNote
@@ -990,7 +1004,7 @@ func (ss *session) recordRun(sess db.Session, sql string, dur time.Duration, sec
 
 func (ss *session) addHistory(e store.HistoryEntry) {
 	if h := ss.srv.o.Hist; h != nil {
-		h.Append(ss.name(), e)
+		h.Append(ss.storesAs(), e)
 	}
 }
 

@@ -194,7 +194,7 @@ func (s *Server) backupRestore(ss *session, r *http.Request, restore bool) (any,
 		} else {
 			mem[pre+"file"] = filepath.Base(req.File)
 		}
-		st.SetBackupOptions(ss.name(), mem)
+		st.SetBackupOptions(ss.storesAs(), mem)
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err
@@ -275,7 +275,7 @@ func (s *Server) sqlBackup(ss *session, sb db.SQLBackup, req backupReq, restore 
 	}
 	if st := s.o.State; st != nil {
 		pre := map[bool]string{false: "backup.", true: "restore."}[restore]
-		st.SetBackupOptions(ss.name(), map[string]string{pre + "location": strings.TrimSpace(req.File)})
+		st.SetBackupOptions(ss.storesAs(), map[string]string{pre + "location": strings.TrimSpace(req.File)})
 	}
 	if err := ss.jobSlot(); err != nil {
 		return nil, err

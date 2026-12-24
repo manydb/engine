@@ -45,7 +45,7 @@ func (c *consoleLog) tail() []string {
 }
 
 func (s *Server) getConsole(r *http.Request) (any, error) {
-	conn := r.URL.Query().Get("conn")
+	conn := s.connName(r, r.URL.Query().Get("conn"))
 	s.con.mu.Lock()
 	defer s.con.mu.Unlock()
 	out := []consoleLine{}

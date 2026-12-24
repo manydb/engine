@@ -1,0 +1,131 @@
+== reads
+SELECT 1
+SELECT * FROM system.tables LIMIT 1
+SELECT count() FROM system.columns WHERE database = currentDatabase()
+WITH 1 AS x SELECT x + 1 AS y
+WITH (SELECT max(number) FROM numbers(10)) AS m SELECT number FROM numbers(10) WHERE number = m
+WITH a AS (SELECT number AS n FROM numbers(3)) SELECT n AS m FROM a
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT sum(n) FROM t
+WITH toDate('2024-01-01') AS d SELECT d + 1
+WITH a AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'b') AS y, replaceAll(s, 'a', 'b') FROM a
+WITH a AS (SELECT 1 AS x, 2 AS y) SELECT * REPLACE (x + 1 AS x) FROM a
+WITH a AS (SELECT 1 AS x, 2 AS y) SELECT * EXCEPT (y) FROM a
+SELECT * REPLACE x + 1 AS x FROM (SELECT 1 AS x)
+SELECT * EXCEPT number FROM numbers(3)
+SELECT COLUMNS('^n') APPLY(sum) FROM numbers(3)
+FROM numbers(3) SELECT number
+SELECT arrayMap(x -> x * 2, [1, 2, 3]), arrayFilter(x -> x > 1, [1, 2]), [1, 2][1], (1, 'a').1
+SELECT arrayJoin([1, 2, 3]) AS n
+SELECT n FROM (SELECT [1, 2] AS a) ARRAY JOIN a AS n
+SELECT n FROM (SELECT [1, 2] AS a) LEFT ARRAY JOIN a AS n
+SELECT map('a', 1)['a'], tuple(1, 2), [[1, 2], [3, 4]]
+SELECT number, runningDifference(number) FROM numbers(3)
+SELECT number, sum(number) OVER (ORDER BY number ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM numbers(3)
+SELECT * FROM numbers(3) AS a ANY LEFT JOIN numbers(3) AS b ON a.number = b.number
+SELECT * FROM numbers(3) AS a GLOBAL INNER JOIN numbers(3) AS b USING number
+SELECT * FROM (SELECT 1 AS k, now() AS t) a ASOF LEFT JOIN (SELECT 1 AS k, now() AS t) b ON a.k = b.k AND a.t >= b.t
+SELECT number FROM numbers(10) ORDER BY number LIMIT 1 BY number % 3
+SELECT number FROM numbers(10) ORDER BY number WITH FILL FROM 0 TO 20 STEP 1
+SELECT number FROM numbers(10) LIMIT 5 WITH TIES
+SELECT number % 2 AS k, count() FROM numbers(10) GROUP BY k WITH TOTALS
+SELECT number % 2 AS k, count() FROM numbers(10) GROUP BY ALL
+SELECT number FROM numbers(10) SETTINGS max_threads = 1
+SELECT number FROM numbers(10) FORMAT JSON
+SELECT quantile(0.9)(number), quantiles(0.5, 0.9)(number), uniqExact(number), argMax(number, number), topK(3)(number) FROM numbers(10)
+SELECT countIf(number > 3), sumIf(number, number > 3), groupArray(number), groupUniqArray(number) FROM numbers(10)
+SELECT toStartOfHour(now()), toYYYYMM(now()), formatDateTime(now(), '%Y'), dateDiff('day', now(), now()), now() - INTERVAL 1 DAY
+SELECT JSONExtractString('{"a":"b"}', 'a'), JSONExtract('{"a":1}', 'a', 'Int64')
+SELECT multiIf(1 = 2, 'a', 'b'), if(1, 2, 3), 1 ? 2 : 3
+SELECT 'it\'s', 'it''s', 'a\\'
+SELECT $$it's$$
+SELECT $a$it's; DELETE$a$
+SELECT 1 # a comment
+SELECT 1 -- a comment
+SELECT 1 /* a /* comment */
+-- c⏎SELECT 1
+SELECT `number` AS `delete`, "number" AS "insert into" FROM numbers(1)
+SELECT number AS update FROM numbers(1)
+SELECT * FROM system.parts PREWHERE active WHERE rows > 0
+SELECT * FROM (SELECT 1 AS a UNION ALL SELECT 2) ORDER BY a
+SELECT 1 UNION DISTINCT SELECT 2
+SELECT 1 INTERSECT SELECT 1
+SELECT 1 EXCEPT SELECT 2
+(SELECT 1) UNION ALL (SELECT 2)
+SELECT * FROM values('a Int32, b String', (1, 'x'), (2, 'y'))
+SELECT * FROM generateRandom('a Int32', 1, 10, 2) LIMIT 1
+SELECT * FROM merge('system', '^tables$') LIMIT 1
+SELECT * FROM view(SELECT 1 AS a)
+SELECT {a:Int32}
+SELECT 1::Int32, CAST('1' AS Int32), CAST('1', 'Int32'), toInt32OrNull('x')
+SELECT 1;
+SELECT database, name, engine, total_rows, formatReadableSize(total_bytes) FROM system.tables
+SELECT query, elapsed FROM system.processes
+SELECT file FROM (SELECT 'a' AS file)
+SELECT url, count() FROM (SELECT 'a' AS url) GROUP BY url
+SELECT * FROM (SELECT 'a' AS url) WHERE url IN ('a', 'b')
+SELECT * FROM (SELECT 'a' AS url) WHERE url LIKE '%a%' AND domain(url) = ''
+SHOW TABLES
+SHOW DATABASES
+SHOW CREATE TABLE system.one
+SHOW PROCESSLIST
+SHOW GRANTS
+SHOW COLUMNS FROM one FROM system
+SHOW SETTINGS LIKE 'max_threads'
+SHOW FUNCTIONS LIKE 'trunc%'
+DESCRIBE TABLE system.one
+DESC system.one
+DESCRIBE (SELECT 1 AS a)
+EXISTS TABLE system.one
+EXISTS system.one
+EXPLAIN SELECT 1
+EXPLAIN PLAN indexes = 1 SELECT * FROM system.one
+EXPLAIN SYNTAX SELECT 1
+EXPLAIN PIPELINE SELECT 1
+EXPLAIN ESTIMATE SELECT 1
+EXPLAIN AST SELECT 1
+SELECT number FROM numbers(10) QUALIFY row_number() OVER (ORDER BY number) = 1
+SELECT 1 AS `é`, 'ñ', '日本語'
+SELECT number FROM numbers(100) SAMPLE 0.1
+SELECT * FROM system.one FINAL
+SELECT dictGetOrDefault('x', 'y', 1, 'z')
+SELECT hostName(), version(), uptime(), currentUser()
+SELECT date_trunc('month', now()), trunc(1.55, 1), round(1.5)
+SELECT extract('abc', 'b'), match('abc', 'b'), 'abc' LIKE 'a%', 'abc' ILIKE 'A%', splitByChar(',', 'a,b')
+SELECT 5--3
+SELECT 1 AS a -- it's fine⏎, 2 AS b
+SELECT 1 # it's⏎ + 1
+
+== writes
+INSERT INTO t VALUES (1)
+INSERT INTO t SELECT 1
+ALTER TABLE t DELETE WHERE 1
+ALTER TABLE t UPDATE a = 1 WHERE 1
+DELETE FROM t WHERE 1
+TRUNCATE TABLE t
+DROP TABLE t
+RENAME TABLE a TO b
+CREATE TABLE x ENGINE = Memory AS SELECT 1
+REPLACE TABLE x ENGINE = Memory AS SELECT 1
+ATTACH TABLE t
+DETACH TABLE t
+SET x = 1
+GRANT SELECT ON t TO x
+WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x
+WITH 1 AS select INSERT INTO t SELECT 1
+WITH 1 AS update INSERT INTO t SELECT update
+WITH 1 AS x SELECT x INTO OUTFILE 'x'
+FROM t SELECT a INTO OUTFILE 'x'
+FROM t SELECT truncate(a, 1) INTO OUTFILE 'x'
+SELECT truncate(1.5); TRUNCATE TABLE t
+WITH 1 AS x INSERT INTO t SELECT x
+SELECT 1 INTO OUTFILE 'x'
+SYSTEM SHUTDOWN
+KILL QUERY WHERE 1
+OPTIMIZE TABLE t
+SELECT 1; DROP TABLE t
+SELECT '\'' ; DROP TABLE t --'
+SELECT `a\`` ; DROP TABLE t --`
+SELECT 1 # '⏎; DROP TABLE t
+EXCHANGE TABLES a AND b
+UNDROP TABLE t
+BACKUP TABLE t TO Disk('x')
