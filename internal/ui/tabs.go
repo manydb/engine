@@ -62,6 +62,9 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 	dirty := 0
 	for i, t := range w.tabs {
 		if !keep(i) {
+			if w.sends(t) {
+				return w.a.say("%s", w.sending())
+			}
 			drop = append(drop, t)
 			if t.Dirty() {
 				dirty++
