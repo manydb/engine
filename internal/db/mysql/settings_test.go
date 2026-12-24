@@ -28,6 +28,9 @@ func TestTableSettingsPlan(t *testing.T) {
 		{"unknown", "mysql", m{}, m{"ENCRYPTION": "Y"}, nil, []string{"ENCRYPTION"}},
 		{"another block size", "mysql", m{"ROW_FORMAT": "COMPRESSED", "KEY_BLOCK_SIZE": "4"}, m{"ROW_FORMAT": "COMPRESSED", "KEY_BLOCK_SIZE": "8"},
 			[]string{"ALTER TABLE `t`\n  KEY_BLOCK_SIZE 0,\n  ROW_FORMAT DEFAULT", "ALTER TABLE `t`\n  KEY_BLOCK_SIZE 8 /* this writes the whole table anew */,\n  ROW_FORMAT COMPRESSED /* this writes the whole table anew */"}, nil},
+		{"pages", "mysql", m{"COMPRESSION": "ZLIB"}, m{"PAGE_COMPRESSED": "1"}, nil, []string{"PAGE_COMPRESSED"}},
+		{"pages", "mysql", m{"COMPRESSION": "ZLIB"}, m{"COMMENT": "c"}, []string{"ALTER TABLE `t`\n  COMMENT 'c',\n  COMPRESSION '' /* only pages written from now on: OPTIMIZE TABLE writes the others */"}, nil},
+		{"pages", "mariadb", m{"PAGE_COMPRESSION_LEVEL": "3", "PAGE_COMPRESSED": "1"}, m{"PAGE_COMPRESSED": "1"}, []string{"ALTER TABLE `t`\n  PAGE_COMPRESSION_LEVEL=DEFAULT /* this writes the whole table anew */"}, nil},
 		{"another block size", "mariadb", m{"ROW_FORMAT": "COMPRESSED", "KEY_BLOCK_SIZE": "4"}, m{}, nil, []string{"KEY_BLOCK_SIZE", "ROW_FORMAT"}},
 	} {
 		sts, err := planTable(table(c.server, c.from), table(c.server, c.to), true)
