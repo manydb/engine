@@ -5,7 +5,7 @@ var settingDocs = map[string]string{
 	"general.prefix":               "Prefix key, tmux style (C-d).",
 	"general.reopen_workspaces":    "Reopen the tabs of the last session when you reconnect.",
 	"general.new_tab_opens":        "What a new tab opens: a query editor or an empty tab.",
-	"general.query_timeout_secs":   "Cancel queries that run longer than this many seconds.",
+	"general.query_timeout_secs":   "Ask about a statement in the SQL editor after this many seconds; cancel other work, such as loading a table, then.",
 	"general.keep_alive":           "Ping idle connections so servers do not drop them.",
 	"general.row_limit":            "Rows fetched per page.",
 	"general.show_database_name":   "Show the database name on the connection stack.",
