@@ -59,13 +59,14 @@ func Rebase(to []db.TableDef, from string) {
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
 	name := strings.Join(dialect, "")
+	from, to, copied := copies(from, to, name)
 	out, err := leaveOut(from, to, name, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(from, to, plan, name, false, left)
 		k, g, err := d.steps()
 		keep, drops = statements(k), statements(g)
 		return err
 	})
-	if err == nil && len(out) > 0 {
+	if out = out.withCopies(copied, keep); err == nil && len(out) > 0 {
 		if err = out; len(keep)+len(drops) == 0 {
 			err = out.Alone()
 		}
@@ -133,7 +134,7 @@ func DataDiff(from, to *db.Result, pk []string) []db.Change {
 // left has nothing to say.
 func DataDiffChecked(from, to *db.Result, pk []string, dialect string, cols []db.Column) (_ []db.Change, left Unseen, err error) {
 	if db.DocumentJSON(dialect) && len(from.Docs) == len(from.Rows) && len(to.Docs) == len(to.Rows) {
-		out, err := docDiff(from, to, pk, cols, &left)
+		out, err := docDiff(from, to, pk, dialect, cols, &left)
 		return out, left, err
 	}
 	diff := dataDiff

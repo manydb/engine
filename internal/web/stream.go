@@ -213,7 +213,7 @@ func (s *Server) execStream(ss *session, r *http.Request) (any, error) {
 	}
 	for i, st := range stmts {
 		it := ss.execOne(r, sess, st, limit, i < maxEditablePerBatch, run)
-		ran = append(ran, st.Text)
+		ran, run.before = append(ran, st.Text), st.Text
 		stop := it.after(ss, run, i, len(stmts))
 		send(it)
 		for _, m := range it.more {

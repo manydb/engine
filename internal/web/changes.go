@@ -250,6 +250,9 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 		}
 		var out []db.KeyVal
 		for i, col := range cols { // result order keeps the SQL deterministic
+			if idx[col.Name] != i { // SELECT name, *: a change comes by name and is for both, the statement names the column once
+				continue
+			}
 			if v, ok := m[col.Name]; ok {
 				var old any
 				if orig != nil {
