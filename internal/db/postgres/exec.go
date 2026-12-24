@@ -143,7 +143,7 @@ func (c *conn) finish(ctx context.Context, p *pool, r *rowReader, res *db.Result
 		res.Message = tagMessage(tag)
 	}
 	if n := c.takeNotices(); n != "" {
-		res.Message = strings.TrimSpace(res.Message + "\n" + n)
+		res.Message, res.Printed = strings.TrimSpace(res.Message+"\n"+n), n
 	}
 	if c.moved && !c.bad {
 		res.From = c.tableOf(ctx, rows.FieldDescriptions())
