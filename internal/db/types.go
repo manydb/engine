@@ -118,6 +118,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
+	Invisible    bool   `json:",omitempty"` // Oracle: SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	ServerText   bool   `json:"-"`          // ClickHouse: a type that the client cannot read, so its cells show the server's own text
@@ -174,6 +175,9 @@ type TableDef struct {
 	// Offline: as the old side of PlanTable, this structure is not what the server has now (the state a migration
 	// leaves behind), so what the planner finds there is only the start of it.
 	Offline bool `json:"-"`
+	// KeysGone: as the old side of PlanTable, the foreign keys of other tables to this one that the plan drops before this change
+	// (Schema and Name of the table, Args the key). The server still has them while it is planned.
+	KeysGone []ObjRef `json:"-"`
 	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
 	// TableSourcer). The other fields say the same, less exactly.
 	Source []string `json:"-"`

@@ -10,7 +10,7 @@ import (
 )
 
 // NamedDatabases are the databases that a SQL file, run with the database's own program (mysql or psql), chooses by itself:
-// those it moves to, creates or drops, and on MySQL those it names in front of a table it writes to. dialect is mysql (MariaDB
+// those it moves to, creates, changes or drops, and on MySQL those it names in front of a table it writes to. dialect is mysql (MariaDB
 // too) or postgres. Each is there once, in the order of the file.
 // shortcut: files that the file runs (source, \i) are not read, and neither is SQL put together while it runs (PREPARE, DO).
 func NamedDatabases(ctx context.Context, r io.Reader, dialect string) ([]string, error) {
@@ -276,12 +276,13 @@ func statementDatabases(dialect, stmt string) []string {
 	is := func(i int, words ...string) bool {
 		return i < len(w) && w[i].word && slices.ContainsFunc(words, func(x string) bool { return strings.EqualFold(x, w[i].s) })
 	}
-	named := is(0, "CREATE", "DROP") && (is(1, "DATABASE", "SCHEMA") || is(1, "OR") && is(3, "DATABASE", "SCHEMA"))
+	named := is(0, "CREATE", "DROP", "ALTER") && (is(1, "DATABASE", "SCHEMA") || is(1, "OR") && is(3, "DATABASE", "SCHEMA"))
+	if is(0, "ALTER") && is(2, "CHARACTER", "COLLATE", "DEFAULT", "READ") { // without a name it is about the open one
+		return nil
+	}
 	if !my {
 		named = is(0, "CREATE", "DROP", "ALTER") && is(1, "DATABASE") // a SCHEMA is something else there
 	}
-	// ALTER DATABASE is left out on MySQL: mysqldump writes it, with the name of the dumped database, around a trigger or a
-	// routine made under another collation, so a plain backup of one database has it too.
 	moves := my && (first == "USE" || first == "CONNECT" || first == `\` && is(1, "u", "r"))
 	dot, open := slices.Index(w, tok{s: "."}), slices.Index(w, tok{s: "("})
 	writes := my && dot > 0 && (open < 0 || dot < open) && is(0, "INSERT", "REPLACE", "UPDATE", "DELETE", "TRUNCATE", "CREATE", "DROP", "ALTER", "LOCK")

@@ -286,15 +286,22 @@ func askPassword(c *config.Connection, pw string) error {
 	return nil
 }
 
-// parseConnURL turns a connection URL into a Connection. The error text never echoes the URL.
+// parseConnURL turns a connection URL, or the path of a SQLite or DuckDB file on this machine, into a Connection. The error text never echoes the URL.
 func (s *Server) parseConnURL(r *http.Request) (any, error) {
 	var in struct{ URL string }
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	c, err := config.ParseURL(strings.TrimSpace(in.URL))
+	if strings.Contains(in.URL, "://") {
+		c, err := config.ParseURL(strings.TrimSpace(in.URL))
+		if err != nil {
+			return nil, bad("%s", redactURL(err.Error(), in.URL))
+		}
+		return c, nil
+	}
+	c, err := config.ParseTarget(strings.TrimSpace(in.URL)) // a path is named in its error
 	if err != nil {
-		return nil, bad("%s", redactURL(err.Error(), in.URL))
+		return nil, bad("%v", err)
 	}
 	return c, nil
 }
@@ -1085,7 +1092,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if req.whole, err = ss.wholeRows(r, c, req.Inserts); err != nil {
+	if err := ss.wholeRows(r, c, &req); err != nil {
 		return nil, err
 	}
 	changes, err := buildChanges(c, req)

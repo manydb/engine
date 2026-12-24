@@ -42,7 +42,8 @@ type resultView struct {
 	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
-	otherNames bool // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
+	cols       []db.Column // of ref
+	otherNames bool        // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
 type queryTab struct {
@@ -476,9 +477,17 @@ func (t *queryTab) runBound(stmts []db.Stmt) tea.Cmd {
 			return t.ws.gateAt(t.place(), t.lexer(), gated, func() tea.Cmd { return t.start(stmts) })
 		})
 	}
+	edited := func(r *resultView) bool { return !r.pinned && r.grid != nil && r.grid.HasPending() }
 	for _, r := range t.res { // an edited result is replaced by the run: ask first, like a table reload
-		if !r.pinned && r.grid != nil && r.grid.HasPending() {
-			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: go_})
+		if edited(r) {
+			t.ws.a.push(&confirmDlg{title: "Discard pending result edits?", lines: []string{"Running again replaces the results; uncommitted edits in them will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
+				for _, r := range t.res { // now: result_mode = append keeps the results, and the run may still be refused
+					if edited(r) {
+						r.grid.DiscardPending()
+					}
+				}
+				return go_()
+			}})
 			return nil
 		}
 	}
@@ -670,6 +679,8 @@ func (t *queryTab) Handle(msg tea.Msg) tea.Cmd {
 		return t.showExplain(m)
 	case resultColsMsg:
 		t.applyResultCols(m)
+	case wholeResultMsg:
+		return t.duplicateWhole(m)
 	case colsLoadedMsg:
 		t.cols[m.name] = m.cols
 		delete(t.loading, m.name)

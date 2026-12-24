@@ -75,7 +75,10 @@ func (a *App) locked() bool {
 // idleCheck locks the app when the last input is older than lock_after_mins.
 func (a *App) idleCheck(now time.Time) tea.Cmd {
 	m := a.d.Cfg.Security.LockAfterMins
-	if m > 0 && a.passcodeSet() && !a.locked() && !a.term.lastKey.IsZero() && now.Sub(a.term.lastKey) >= time.Duration(m)*time.Minute {
+	last := a.term.lastKey
+	// Sub goes by Go's monotonic clock, which can stand still while the computer sleeps, and the clock on the wall can be set back
+	idle := max(now.Sub(last), now.Round(0).Sub(last.Round(0)))
+	if m > 0 && a.passcodeSet() && !a.locked() && !last.IsZero() && idle >= time.Duration(m)*time.Minute {
 		return a.lock()
 	}
 	return nil

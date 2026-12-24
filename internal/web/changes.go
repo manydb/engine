@@ -71,36 +71,117 @@ type editReq struct {
 	Inserts    []map[string]Val    `json:"inserts"`
 	Like       []string            `json:"like,omitempty"` // optional, parallel to Inserts: the document a new row is a copy of (db.Change.Like)
 	From       []int               `json:"from,omitempty"` // optional, parallel to Inserts: the row of the result a new row is a copy of, below 0 = none
-	whole      *db.Result          // the page with every column, when a new row has a value for one that is hidden (wholeRows)
+	whole      *db.Result          // the rows with every column, when a new row has a value for one that is not shown (wholeRows)
+	wholeAt    []int               // which row of whole each row in From is, -1 = none (one entry for every From from 0 on)
 }
 
-// wholeRows reads the page behind c again with every column when one of the new rows brings a value for a hidden one: the copy of
-// a row holds the whole row, and what is stored in it can be more than its text says.
-func (ss *session) wholeRows(r *http.Request, c *cached, inserts []map[string]Val) (*db.Result, error) {
-	if len(c.page.Columns) == 0 {
-		return nil, nil
+// wholeRows sets req.whole when one of the new rows brings a value for a column the result does not show: the copy of a row holds
+// the whole row, and what is stored in it can be more than its text says. A table page is read again with every column, the rows
+// of a query by their key.
+func (ss *session) wholeRows(r *http.Request, c *cached, req *editReq) error {
+	shown := make([]string, len(c.res.Columns))
+	for i, col := range c.res.Columns {
+		shown[i] = col.Name
 	}
-	shown := map[string]bool{}
-	for _, col := range c.res.Columns {
-		shown[col.Name] = true
-	}
-	for _, ins := range inserts {
+	extra := slices.ContainsFunc(req.Inserts, func(ins map[string]Val) bool {
 		for n := range ins {
-			if shown[n] {
-				continue
+			if !slices.Contains(shown, n) {
+				return true
 			}
-			ctx, cancel := ss.ctx(r)
-			defer cancel()
-			q := c.page
-			q.Columns = nil
-			res, err := ss.o.Sess.Rows(ctx, q)
-			if err != nil {
-				return nil, bad("the hidden columns could not be read: %v", err)
-			}
-			return res, nil
+		}
+		return false
+	})
+	if !extra || c.stmt == "" && len(c.page.Columns) == 0 {
+		return nil
+	}
+	var rows [][]any
+	for _, f := range req.From {
+		if f >= 0 && f < len(c.res.Rows) {
+			rows = append(rows, c.res.Rows[f])
 		}
 	}
-	return nil, nil
+	var err error
+	if c.stmt != "" {
+		if req.whole, req.wholeAt, err = ss.readWhole(r, c, shown, rows); err != nil {
+			return err
+		}
+		for _, col := range c.cols { // a copy can outlive the row behind it: its text is sent then, and the column has to be known
+			if !slices.ContainsFunc(req.whole.Columns, func(h db.ResultColumn) bool { return h.Name == col.Name }) {
+				req.whole.Columns = append(req.whole.Columns, db.ResultColumn{Name: col.Name, Type: col.Type})
+				for i := range req.whole.Rows {
+					req.whole.Rows[i] = append(req.whole.Rows[i], nil)
+				}
+			}
+		}
+		return nil
+	}
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	q := c.page
+	q.Columns = nil
+	if req.whole, err = ss.o.Sess.Rows(ctx, q); err != nil {
+		return bad("the hidden columns could not be read: %v", err)
+	}
+	req.wholeAt = db.WholeRows(shown, rows, req.whole)
+	return nil
+}
+
+// readWhole is db.ReadWhole on the connection that the edits of the result are sent on.
+func (ss *session) readWhole(r *http.Request, c *cached, shown []string, rows [][]any) (*db.Result, []int, error) {
+	sess, release, err := ss.saveOn(c.tab, c.ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+	ctx, cancel := ss.ctx(r)
+	defer cancel()
+	full, at, err := db.ReadWhole(ctx, sess, c.ref, c.cols, shown, rows)
+	if err != nil {
+		return nil, nil, bad("the columns that are not in the result could not be read: %v", err)
+	}
+	return full, at, nil
+}
+
+// wholeResult answers the asked rows of an editable query result with every column of the table, in the order they were asked
+// for: what a copy of them needs.
+func (s *Server) wholeResult(ss *session, r *http.Request) (any, error) {
+	var req struct{ Rows []int }
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	c, err := ss.result(r.PathValue("rid"))
+	if err != nil {
+		return nil, err
+	}
+	if c.stmt == "" {
+		return nil, bad("this is a page of a table, not the result of a query")
+	}
+	shown := make([]string, len(c.res.Columns))
+	for i, col := range c.res.Columns {
+		shown[i] = col.Name
+	}
+	rows := make([][]any, len(req.Rows))
+	for i, n := range req.Rows {
+		if n < 0 || n >= len(c.res.Rows) {
+			return nil, bad("row %d out of range", n)
+		}
+		rows[i] = c.res.Rows[n]
+	}
+	full, at, err := ss.readWhole(r, c, shown, rows)
+	if err != nil {
+		return nil, err
+	}
+	out := db.Result{Columns: full.Columns, HasRows: true}
+	for i, j := range at {
+		if j < 0 {
+			return nil, bad("row %d is not the same on the server any more: run the query again", req.Rows[i]+1)
+		}
+		out.Rows = append(out.Rows, full.Rows[j])
+		if j < len(full.Docs) {
+			out.Docs = append(out.Docs, full.Docs[j])
+		}
+	}
+	return toJSON(&out, ss.o.Sess.Caps().Dialect, c.cols), nil
 }
 
 // buildChanges is the server-side twin of ui.Grid.Changes: keys come from the cached original
@@ -244,18 +325,9 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 	if req.From != nil && len(req.From) != len(req.Inserts) {
 		return nil, bad("from must match inserts")
 	}
-	var hidden, whole []int // columns of req.whole that the result does not have; the row of it that each copied row is
+	var hidden []int // columns of req.whole that the result does not have
+	whole := req.wholeAt
 	if req.whole != nil {
-		names, rows := make([]string, len(cols)), [][]any{}
-		for i, col := range cols {
-			names[i] = col.Name
-		}
-		for _, f := range req.From {
-			if f >= 0 && f < len(c.res.Rows) {
-				rows = append(rows, c.res.Rows[f])
-			}
-		}
-		whole = db.WholeRows(names, rows, req.whole)
 		cols = slices.Clip(cols)
 		for i, col := range req.whole.Columns {
 			if _, ok := idx[col.Name]; !ok {
@@ -270,7 +342,7 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 				return nil, bad("row %d out of range", req.From[i])
 			}
 			src = c.res.Rows[req.From[i]]
-			if whole != nil {
+			if req.whole != nil {
 				src = slices.Clip(src)
 				for _, h := range hidden {
 					var v any // of a row that changed since: the text the browser has says what is copied

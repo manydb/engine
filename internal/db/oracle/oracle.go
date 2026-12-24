@@ -77,12 +77,15 @@ var engine = &sqlbase.Engine{
 	},
 }
 
-// columnSQL: an identity clause takes the place of the default and comes before NOT NULL.
+// columnSQL: an identity clause takes the place of the default and comes before NOT NULL; INVISIBLE follows the type.
 func columnSQL(c db.Column) string {
-	t := q(c.Name) + " " + c.Type
+	t, extra := q(c.Name)+" "+c.Type, strings.TrimSpace(c.Extra)
+	if n := len(extra) - len("INVISIBLE"); n >= 0 && strings.EqualFold(extra[n:], "INVISIBLE") {
+		t, extra = t+" INVISIBLE", strings.TrimSpace(extra[:n])
+	}
 	switch {
-	case strings.HasPrefix(strings.ToUpper(c.Extra), "GENERATED"):
-		t += " " + c.Extra
+	case strings.HasPrefix(strings.ToUpper(extra), "GENERATED"):
+		t += " " + extra
 	case c.HasDef || c.Default != "":
 		t += " DEFAULT " + c.Default
 	}
@@ -397,6 +400,9 @@ func plan(s *sqlbase.Session, changes []db.Change) ([]db.Statement, error) {
 		for j, k := range c.Key {
 			c.Key[j].Val = keyed(types[k.Col], q(k.Col), k.Val)
 		}
+		if c.Set, err = db.TypeValues("oracle", types, c.Set); err != nil {
+			return nil, err
+		}
 		for j, k := range c.Set {
 			if _, ok := k.Val.(db.BoundAs); ok && types[k.Col] == "XMLTYPE" { // it takes text, but no CLOB
 				c.Set[j].Val = db.Match{Pre: "XMLTYPE(", Val: k.Val, Post: ")"}
@@ -442,11 +448,8 @@ func keyed(typ, col string, v any) any {
 			return db.Match{Pre: pre, Val: v, Post: post}
 		}
 	}
-	return v
+	return db.OracleKey(typ, col, v)
 }
-
-// negZoneRe: without a fraction Oracle takes the minus of the offset for a separator and stores 01:02:03 -03:00 as +03:00.
-var negZoneRe = regexp.MustCompile(`^(.*\d:\d\d:\d\d)( -\d.*)$`)
 
 func bound(typ string, v any) any {
 	switch x := v.(type) {
@@ -462,7 +465,7 @@ func bound(typ string, v any) any {
 			if t, err := time.Parse(stampLayout+" -07:00", x); err == nil && t.Nanosecond()%1000 != 0 {
 				return db.Expr("TIMESTAMP '" + t.Format(stampLayout+" -07:00") + "'")
 			}
-			return negZoneRe.ReplaceAllString(x, "$1.0$2")
+			return x
 		}
 		if _, frac, ok := strings.Cut(x, "."); ok && len(frac) > 6 && strings.HasPrefix(typ, "TIMESTAMP") {
 			if t, err := time.Parse(stampLayout, x); err == nil {

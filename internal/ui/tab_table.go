@@ -2,7 +2,6 @@ package ui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -275,12 +274,17 @@ func (t *tableTab) visibleCols() []string {
 		return nil
 	}
 	var out []string
-	for _, c := range t.cols {
+	for _, c := range t.gridCols() {
 		if !t.hidden[c.Name] {
 			out = append(out, c.Name)
 		}
 	}
 	return out
+}
+
+// gridCols are the table's columns that the grid can show: SELECT * leaves an INVISIBLE one out.
+func (t *tableTab) gridCols() []db.Column {
+	return slices.DeleteFunc(slices.Clone(t.cols), func(c db.Column) bool { return c.Invisible })
 }
 
 // applied is the filter set the grid shows (typed-but-unapplied edits excluded); exports and
@@ -748,7 +752,7 @@ func (t *tableTab) keyVisible(shown []db.ResultColumn) bool {
 			}
 		}
 	}
-	return hasPK || t.hiddenCount() == 0 // no unique key: rows are matched on every value, so none may be hidden
+	return hasPK || t.hiddenCount() == 0 && len(t.gridCols()) == len(t.cols) // no unique key: rows are matched on every value, so none may be hidden
 }
 
 // ---- input ------------------------------------------------------------------------------
@@ -759,10 +763,16 @@ func (t *tableTab) guard(then func() tea.Cmd) tea.Cmd {
 		return then()
 	}
 	t.ws.a.push(&confirmDlg{title: "Discard pending changes?", lines: []string{"This changes what is loaded; uncommitted edits in " + t.ref.Name + " will be lost."}, yes: "Discard", danger: true, onYes: func() tea.Cmd {
-		t.carry = false
+		t.dropRowEdits()
 		return then()
 	}})
 	return nil
+}
+
+// dropRowEdits throws the pending row edits away now: the load that follows may fail, and a commit must not send them then.
+func (t *tableTab) dropRowEdits() {
+	t.carry = false
+	t.grid.DiscardPending()
 }
 
 func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
@@ -931,49 +941,19 @@ func (t *tableTab) duplicateWhole(m wholeRowsMsg) tea.Cmd {
 	case m.err != nil:
 		return t.ws.a.fail(fmt.Errorf("not duplicated: the hidden columns could not be read: %w", m.err))
 	}
-	shown := make([]string, len(g.Cols))
-	for i, c := range g.Cols {
-		shown[i] = c.Name
+	shown, loaded, orig, idx, err := g.toCopy(m.rows)
+	if err != nil {
+		return t.ws.a.fail(err)
 	}
-	var idx, loaded []int
-	var orig [][]any
-	for _, r := range m.rows {
-		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
-		if i < 0 {
-			return t.ws.a.fail(errors.New("not duplicated: the rows were changed in the meantime"))
-		}
-		if idx = append(idx, i); r.Orig != nil {
-			loaded, orig = append(loaded, i), append(orig, r.Orig)
-		}
+	at := db.WholeRows(shown, orig, m.res)
+	if k := slices.Index(at, -1); k >= 0 {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
 	}
-	filled, whole, names := db.ServerFills(t.ws.caps.Dialect, t.cols), map[int]wholeRow{}, []string{}
-	for k, at := range db.WholeRows(shown, orig, m.res) {
-		if at < 0 {
-			return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, reload the table (%s)", g.RowOffset+loaded[k]+1, t.keyFor("reload_tab")))
-		}
-		var w wholeRow
-		var has map[string]json.RawMessage
-		if at < len(m.res.Docs) {
-			w.doc = m.res.Docs[at]
-			if json.Unmarshal([]byte(w.doc), &has) != nil {
-				has = nil
-			}
-		}
-		for c, col := range m.res.Columns {
-			if _, held := has[col.Name]; slices.Contains(shown, col.Name) || filled[col.Name] || has != nil && !held {
-				continue // in the grid already, the server's own, or a field the document does not have
-			}
-			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: m.res.Rows[at][c]})
-			if !slices.Contains(names, col.Name) {
-				names = append(names, col.Name)
-			}
-		}
-		whole[loaded[k]] = w
-	}
-	if !g.duplicate(idx, whole) {
+	names, ok := g.duplicateFrom(idx, loaded, m.res, at, db.ServerFills(t.ws.caps.Dialect, t.cols))
+	switch {
+	case !ok:
 		return t.changed(false)
-	}
-	if len(names) == 0 {
+	case len(names) == 0:
 		return t.ws.a.did("duplicated %d row(s)", len(idx))
 	}
 	return t.ws.a.did("duplicated %d row(s), with the hidden %s", len(idx), strings.Join(names, ", "))
@@ -998,6 +978,8 @@ func (t *tableTab) readOnly() error {
 		switch {
 		case len(key) > 0:
 			return fmt.Errorf("the key column %s is hidden: show it (%s) to edit the rows", strings.Join(key, ", "), t.keyFor("columns"))
+		case !hasKey && len(t.gridCols()) < len(t.cols):
+			return fmt.Errorf("%s has no key, so its rows are matched on every column, and it has an INVISIBLE one: change them with a statement", t.ref.Name)
 		case !hasKey && t.hiddenCount() > 0:
 			return fmt.Errorf("%s has no key, so its rows are matched on every column: show the hidden ones (%s) to edit", t.ref.Name, t.keyFor("columns"))
 		}
@@ -1276,7 +1258,12 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		}
 		if name == "reload_tab" { // the structure views reload the structure, not the rows
 			if t.structPending() {
-				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { t.structLoaded, t.cols = false, nil; t.ws.forget(&t.ref); return t.loadStructure() }})
+				t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+					t.discardStructure()
+					t.structLoaded, t.cols = false, nil
+					t.ws.forget(&t.ref)
+					return t.loadStructure()
+				}})
 				return nil
 			}
 			t.structLoaded, t.cols = false, nil
@@ -1291,7 +1278,13 @@ func (t *tableTab) Do(name string) tea.Cmd {
 		t.grid.Redo()
 	case "reload_tab":
 		if t.Dirty() {
-			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd { return t.load() }})
+			t.ws.a.push(&confirmDlg{title: "Reload and discard pending changes?", yes: "Reload", danger: true, onYes: func() tea.Cmd {
+				t.dropRowEdits()
+				if t.structPending() {
+					t.discardStructure()
+				}
+				return t.load()
+			}})
 			return nil
 		}
 		t.cols, t.structLoaded = nil, false

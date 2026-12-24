@@ -4,7 +4,6 @@ package commitlog
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -308,7 +307,7 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyV
 		fs := db.FilterSet{Or: step > 1}
 		for _, k := range part {
 			for _, kv := range k {
-				fs.Filters = append(fs.Filters, equals(dialect, kv))
+				fs.Filters = append(fs.Filters, db.EqualFilter(dialect, kv))
 			}
 		}
 		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: names, AsStored: true})
@@ -342,32 +341,6 @@ func ident(key []db.KeyVal) string {
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, ",")
-}
-
-// equals is the filter column = value. A filter's value is text, which every server converts to the column's type;
-// numbers and binary keys are written into the condition instead, as the text of a binary value is not the value.
-func equals(dialect string, kv db.KeyVal) db.Filter {
-	d, _ := db.DialectFor(dialect)
-	lit := ""
-	switch v := kv.Val.(type) {
-	case int64, uint64:
-		lit = db.FormatValue(v)
-	case []byte:
-		switch h := hex.EncodeToString(v); dialect {
-		case "mysql", "sqlite":
-			lit = "X'" + h + "'"
-		case "mssql":
-			lit = "0x" + h
-		case "oracle":
-			lit = "HEXTORAW('" + h + "')"
-		case "duckdb":
-			lit = "from_hex('" + h + "')"
-		}
-	}
-	if lit != "" {
-		return db.Filter{Column: db.RawColumn, Value: d.Quote(kv.Col) + " = " + lit, Enabled: true}
-	}
-	return db.Filter{Column: kv.Col, Op: "=", Value: db.FormatValue(kv.Val), Enabled: true}
 }
 
 // String is the record as the history stores it. Rows past the size limit are dropped from the end and counted in

@@ -14,7 +14,9 @@ func TestNamedDatabases(t *testing.T) {
 		// one database, as manydb makes it: nothing is chosen
 		{"mysql", head + "DROP TABLE IF EXISTS `t`;\nCREATE TABLE `t` (`id` int);\nLOCK TABLES `t` WRITE;\nINSERT INTO `t` VALUES (1);\n", ""},
 		{"mysql", "/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `x` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = 1 */;", ""},
-		{"mysql", "ALTER DATABASE `a` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;\nDELIMITER ;;\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND ;;\nDELIMITER ;\n", ""},
+		{"mysql", "ALTER DATABASE `a` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;\n", "a"},
+		{"mysql", "alter schema a collate x;\nALTER DATABASE `default` COLLATE x;\nALTER /*!50003 DATABASE */ `b` COLLATE utf8mb4_bin;", "a,default,b"},
+		{"mysql", "ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;\nALTER SCHEMA DEFAULT COLLATE utf8mb4_bin;\nDELIMITER ;;\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND ;;\nDELIMITER ;\n", ""},
 		// --databases, --all-databases, --add-drop-database
 		{"mysql", head + "\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ `a` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /*!80016 DEFAULT ENCRYPTION='N' */;\n\nUSE `a`;\nCREATE TABLE t (id int);\n", "a"},
 		{"mysql", "/*!40000 DROP DATABASE IF EXISTS `a`*/;\nCREATE DATABASE `a`;\nUSE `b``c`;", "a,b`c"},
