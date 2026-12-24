@@ -403,6 +403,9 @@ func (g *gen) condition(f Filter) (string, error) {
 			if g.d.Name == "sqlite" && boolean.MatchString(col.Type) { // the filter already has true and false as numbers too
 				return g.d.Literal(s)
 			}
+			if single.MatchString(col.Type) && (g.d.Name == "postgres" || g.d.Name == "clickhouse") { // a bare 1.1 is a wider number, which no such column holds; text is read as the column's type
+				return g.d.Literal(s)
+			}
 			return g.d.Literal(typed(s, col.Type))
 		}
 		return g.d.Literal(args[n-1])
@@ -423,6 +426,7 @@ func ordinary(op string) bool {
 var (
 	number  = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
 	numeric = regexp.MustCompile(`(?i)^(nullable\(|lowcardinality\()*(u?(tiny|small|medium|big|huge)?int(eger)?\d*|(big|small)?serial|number|(big)?(numeric|decimal)|dec|float\d*|double|real)\b`)
+	single  = regexp.MustCompile(`(?i)^(nullable\(|lowcardinality\()*(real|float4|float32)\b`)
 	boolean = regexp.MustCompile(`(?i)^(nullable\()?bool(ean)?\b`)
 )
 
