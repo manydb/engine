@@ -177,8 +177,8 @@ func TestMongoBinaryStaysBinary(t *testing.T) {
 	}
 }
 
-// TestMongoTypesThroughParquet (#1039): the own Parquet file of a collection gives its values back with their types.
-func TestMongoTypesThroughParquet(t *testing.T) {
+// TestMongoTypesThroughAFile (#1039): the own Parquet or JSON file of a collection gives its values back with their types.
+func TestMongoTypesThroughAFile(t *testing.T) {
 	s, c, empty := onMongo(t)
 	ctx, ref := context.Background(), db.ObjRef{Name: c.Name(), Kind: db.KindTable}
 	oid, _ := bson.ObjectIDFromHex("65f0c0ffee65f0c0ffee65f0")
@@ -188,26 +188,28 @@ func TestMongoTypesThroughParquet(t *testing.T) {
 		"text": {"true", "null", `{"a":1}`, "1e5", "01234", "65f0c0ffee65f0c0ffee65f0", "", "2026-01-02"}, "bool": {true, false}, "int32": {int32(5), int32(-7)}, "int64": {int64(5), int64(1) << 60}, "ints": {int32(5), int64(1) << 60},
 		"double": {5.0, -0.25, 1e300}, "decimal": {dec("99999999999999.999999"), dec("-0.000001")}, "decimal, 34 digits": {dec("1234567890123456789012345678901234")}, "odd decimals": {dec("NaN"), dec("1E+300"), dec("1.5")},
 		"objectId": {oid, bson.NewObjectID()}, "date": {bson.DateTime(1735786245123), bson.DateTime(-1)}, "odd date": {bson.DateTime(1735786245123), bson.DateTime(1) << 48}, "uuid": {bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}},
-		"binary": {bson.Binary{Data: []byte{0, 0xff}}, bson.Binary{Data: []byte{}}}, "document": {doc, bson.D{}}, "list": {bson.A{int64(1), "x"}, bson.A{}}, "timestamp": {bson.Timestamp{T: 5, I: 1}}, "regex": {bson.Regex{Pattern: "a", Options: "i"}},
+		"binary": {bson.Binary{Data: []byte{0, 0xff}}, bson.Binary{Data: []byte{}}}, "document": {doc, bson.D{}}, "binary with a subtype": {bson.Binary{Data: []byte{1}}, bson.Binary{Subtype: 0x80, Data: []byte{1}}}, "list": {bson.A{int64(1), "x"}, bson.A{}}, "timestamp": {bson.Timestamp{T: 5, I: 1}}, "regex": {bson.Regex{Pattern: "a", Options: "i"}},
 		"text and number": {"5", int32(5), int64(5), 5.0, true, oid, doc, dec("5")}, "text and ObjectId": {"65f0c0ffee65f0c0ffee65f0", oid}, "number and big number": {0.5, int64(1)<<60 + 1},
 	} {
-		empty()
-		for i, v := range vals {
-			if _, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: int32(i)}, {Key: "v", Value: v}}); err != nil {
+		for _, format := range []string{"parquet", "json"} {
+			empty()
+			for i, v := range vals {
+				if _, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: int32(i)}, {Key: "v", Value: v}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.InsertOne(ctx, bson.D{{Key: "_id", Value: int32(99)}})
+			before := stored(t, c)
+			var b bytes.Buffer
+			if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: export.Format(format), Dialect: s.Caps().Lexer()}, &b, nil); err != nil {
 				t.Fatal(err)
 			}
-		}
-		c.InsertOne(ctx, bson.D{{Key: "_id", Value: int32(99)}})
-		before := stored(t, c)
-		var b bytes.Buffer
-		if err := export.Table(ctx, s, ref, db.FilterSet{}, export.Options{Format: "parquet", Dialect: s.Caps().Lexer()}, &b, nil); err != nil {
-			t.Fatal(err)
-		}
-		empty()
-		if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: "parquet", Table: ref}, nil); err != nil {
-			t.Errorf("%s: %v", name, err)
-		} else if after := stored(t, c); !reflect.DeepEqual(after, before) {
-			t.Errorf("%s:\n got %#v\nwant %#v", name, after, before)
+			empty()
+			if err := Run(ctx, s, bytes.NewReader(b.Bytes()), Options{Source: Source(format), Table: ref}, nil); err != nil {
+				t.Errorf("%s, %s: %v", name, format, err)
+			} else if after := stored(t, c); !reflect.DeepEqual(after, before) {
+				t.Errorf("%s, %s:\n got %#v\nwant %#v", name, format, after, before)
+			}
 		}
 	}
 }

@@ -56,6 +56,8 @@ func docKind(dialect string, v any, raw string) pqKind {
 		return pqInt32
 	case mongo && k == pqStamp:
 		return pqInstant
+	case mongo && k == pqBytes && !strings.Contains(raw, `"subType":"00"`): // the bytes alone do not say it
+		return pqJSON
 	case k != pqText || raw[0] == '"':
 		return k
 	case mongo && strings.HasPrefix(raw, `{"$oid":`):
