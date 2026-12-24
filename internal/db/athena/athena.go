@@ -43,7 +43,7 @@ var engine = &sqlbase.Engine{
 	Caps: db.Capabilities{
 		Views: true, NoEdit: true, NoDesign: true, NoDrop: true, NoDatabases: true,
 		Editor: "sql", Dialect: "athena", DatabaseNoun: "database", Explain: "text",
-		Types: strings.Fields("tinyint smallint int bigint float double boolean string varchar(255) decimal(10,2) date timestamp binary"),
+		Types: strings.Fields("bigint int smallint tinyint float double boolean string varchar(255) decimal(10,2) date timestamp binary"),
 	},
 	Dialect:    dialect,
 	Databases:  databases,
