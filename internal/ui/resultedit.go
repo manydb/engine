@@ -2,7 +2,9 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -120,7 +122,7 @@ func (t *queryTab) applyResultCols(m resultColsMsg) {
 	}
 	if nPK > 0 && len(have) == nPK && !t.ws.conn.ReadOnly { // the whole key is in the result
 		ref := m.ref
-		rv.ref, rv.grid.Editable = &ref, true
+		rv.ref, rv.cols, rv.grid.Editable = &ref, m.cols, true
 	}
 }
 
@@ -275,6 +277,65 @@ func (t *queryTab) Discard() {
 	}
 }
 
+// wholeResultMsg is the rows of a result read again with every column of their table, for a copy of them (db.ReadWhole).
+type wholeResultMsg struct {
+	rv   *resultView
+	rows []*gridRow // the rows to copy
+	full *db.Result
+	at   []int // of the loaded ones among rows
+	err  error
+}
+
+// duplicateRows copies the selected rows, as tableTab.duplicateRows: columns the statement did not select are read first.
+func (t *queryTab) duplicateRows(rv *resultView) tea.Cmd {
+	g := rv.grid
+	rows := g.selectedRowPtrs()
+	shown, _, orig, _, err := g.toCopy(rows)
+	switch {
+	case err != nil:
+		return t.ws.a.fail(err)
+	case len(orig) == 0 || !db.RestColumns(t.ws.caps, rv.cols, rv.raw.Columns):
+		g.DuplicateRows()
+		return nil
+	case t.running:
+		return t.ws.a.say("a query is running; wait for it")
+	case t.otherNames() && !db.SameTable(*rv.ref, t.pin, t.ws.sess):
+		return t.ws.a.fail(db.ErrOtherNames)
+	}
+	sess, ref, cols := t.sess(), *rv.ref, rv.cols // the tab's own connection: its transaction may have written the rows
+	cmd, _ := t.ws.asyncCancel(t.id, func(ctx context.Context, _ db.Session) tea.Msg {
+		full, at, err := db.ReadWhole(ctx, sess, ref, cols, shown, orig)
+		return wholeResultMsg{rv: rv, rows: rows, full: full, at: at, err: err}
+	})
+	return tea.Batch(cmd, t.ws.a.say("reading the other columns of %d row(s)…", len(orig)))
+}
+
+// duplicateWhole makes the copies that duplicateRows wanted, all of them or none.
+func (t *queryTab) duplicateWhole(m wholeResultMsg) tea.Cmd {
+	if !slices.Contains(t.res, m.rv) { // run again meanwhile
+		return nil
+	}
+	if m.err != nil {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: the columns that are not in the result could not be read: %w", m.err))
+	}
+	g := m.rv.grid
+	_, loaded, _, idx, err := g.toCopy(m.rows)
+	if err != nil {
+		return t.ws.a.fail(err)
+	}
+	if k := slices.Index(m.at, -1); k >= 0 {
+		return t.ws.a.fail(fmt.Errorf("not duplicated: row %d is not the same on the server any more, run the query again", loaded[k]+1))
+	}
+	names, ok := g.duplicateFrom(idx, loaded, m.full, m.at, db.ServerFills(t.ws.caps.Dialect, m.rv.cols))
+	switch {
+	case !ok:
+		return nil
+	case len(names) == 0:
+		return t.ws.a.did("duplicated %d row(s)", len(idx))
+	}
+	return t.ws.a.did("duplicated %d row(s), with the unselected %s", len(idx), strings.Join(names, ", "))
+}
+
 const noResultPaste = "paste into the table tab; results take typed edits"
 
 // resultAction runs grid editing actions on an editable result.
@@ -289,7 +350,7 @@ func (t *queryTab) resultAction(name string) (bool, tea.Cmd) {
 	case "add_row":
 		g.AddRow()
 	case "duplicate_rows":
-		g.DuplicateRows()
+		return true, t.duplicateRows(rv)
 	case "delete_rows":
 		g.DeleteRows()
 	case "set_value":

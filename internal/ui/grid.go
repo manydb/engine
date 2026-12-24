@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"slices"
@@ -548,6 +549,54 @@ func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
 	g.row, g.selecting = at, false
 	g.scroll()
 	return true
+}
+
+// toCopy finds the rows again that a copy was asked for, after a read of what the grid does not show of them: their places, and
+// of the loaded ones among them the places and the values they were loaded with, in the order of the columns shown.
+func (g *Grid) toCopy(rows []*gridRow) (shown []string, loaded []int, orig [][]any, idx []int, err error) {
+	for _, c := range g.Cols {
+		shown = append(shown, c.Name)
+	}
+	for _, r := range rows {
+		i := slices.IndexFunc(g.Rows, func(o *gridRow) bool { return o == r || r.Orig != nil && o.Orig != nil && &o.Orig[0] == &r.Orig[0] }) // an edit in the meantime made a new gridRow
+		if i < 0 {
+			return nil, nil, nil, nil, errors.New("not duplicated: the rows were changed in the meantime")
+		}
+		if idx = append(idx, i); r.Orig != nil {
+			loaded, orig = append(loaded, i), append(orig, r.Orig)
+		}
+	}
+	return shown, loaded, orig, idx, nil
+}
+
+// duplicateFrom copies the rows idx; full.Rows[at[k]] is the whole of the row loaded[k]. names are the columns the copies got
+// that the grid does not show.
+func (g *Grid) duplicateFrom(idx, loaded []int, full *db.Result, at []int, filled map[string]bool) (names []string, ok bool) {
+	shown, whole := map[string]bool{}, map[int]wholeRow{}
+	for _, c := range g.Cols {
+		shown[c.Name] = true
+	}
+	for k, at := range at {
+		var w wholeRow
+		var has map[string]json.RawMessage
+		if at < len(full.Docs) {
+			w.doc = full.Docs[at]
+			if json.Unmarshal([]byte(w.doc), &has) != nil {
+				has = nil
+			}
+		}
+		for c, col := range full.Columns {
+			if _, held := has[col.Name]; shown[col.Name] || filled[col.Name] || has != nil && !held {
+				continue // in the grid already, the server's own, or a field the document does not have
+			}
+			w.rest = append(w.rest, db.KeyVal{Col: col.Name, Val: full.Rows[at][c]})
+			if !slices.Contains(names, col.Name) {
+				names = append(names, col.Name)
+			}
+		}
+		whole[loaded[k]] = w
+	}
+	return names, g.duplicate(idx, whole)
 }
 
 func (g *Grid) DeleteRows() bool {
