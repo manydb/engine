@@ -673,6 +673,15 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	}
 	// a key of that name that was made since the preview would be overwritten by RENAME, and leaves COPY without effect
 	toFree := func(cmd, name string) ([]db.Statement, error) {
+		if s.c() != nil { // planning without a server (unit tests) has nothing to check
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if n, err := s.c().Exists(ctx, name).Result(); err != nil {
+				return nil, err
+			} else if n > 0 {
+				return nil, fmt.Errorf("key %q already exists", name)
+			}
+		}
 		ck := &check{key: name, free: &name}
 		return []db.Statement{{Text: formatCommand(cmd, ref.Name, name), Check: &db.RowCheck{Ref: ref, Args: []any{ck}}}}, nil
 	}
@@ -682,16 +691,6 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 	case db.OpRenameObject:
 		if opts["new_name"] == "" {
 			return nil, errors.New("rename needs new_name")
-		}
-		// RENAME silently overwrites an existing destination key
-		if s.c() != nil { // planning without a server (unit tests) has nothing to check
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if n, err := s.c().Exists(ctx, opts["new_name"]).Result(); err != nil {
-				return nil, err
-			} else if n > 0 {
-				return nil, fmt.Errorf("key %q already exists", opts["new_name"])
-			}
 		}
 		return toFree("RENAME", opts["new_name"])
 	case db.OpClone:
@@ -777,13 +776,19 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 			}
 			return nil
 		})
+		for i, c := range cmds { // COPY has no error for a key that is gone or a name that is taken: it answers 0
+			if n, ok := c.(*goredis.Cmd); ok && strings.EqualFold(all[i][0], "COPY") && err == nil && n.Val() == int64(0) {
+				err = nothingCopied
+				c.SetErr(err)
+			}
+		}
 		if errors.Is(err, goredis.TxFailedErr) {
 			return errors.New("a key changed while applying; nothing was applied")
 		}
 		if err == nil || errors.Is(err, goredis.Nil) {
 			return nil
 		}
-		if re := goredis.Error(nil); !errors.As(err, &re) { // no answer to EXEC
+		if re := goredis.Error(nil); !errors.As(err, &re) && err != nothingCopied { // no answer to EXEC
 			return db.Unconfirmed(err)
 		}
 		var done, failed []string
@@ -813,6 +818,8 @@ func (s *session) Apply(ctx context.Context, stmts []db.Statement) error {
 	}
 	return nil
 }
+
+var nothingCopied = errors.New("the server copied nothing: the key is gone, or the new name is taken")
 
 // cmdType is the key type a planned write command needs ("": any type).
 var cmdType = map[string]string{

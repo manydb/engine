@@ -1,0 +1,28 @@
+{
+  "about": "What the terminal and the browser write for copied rows (copies: written, and read back) and read when rows, or cells, are pasted (pastes). The same file is in manydb/engine (internal/ui/testdata/clip.json) and manydb/web (tests/clip.json).",
+  "copies": [
+    {"name": "nothing to quote", "rows": [["1", "plain", "1.10"], ["2", "Ann, Bo", "-5"]], "text": "1\tplain\t1.10\n2\tAnn, Bo\t-5"},
+    {"name": "NULL, the word NULL and an empty text", "rows": [["1", null, "NULL", ""], ["2", "", "", null]], "text": "1\tNULL\t\"NULL\"\t\n2\t\t\tNULL"},
+    {"name": "tab, line break and quotes", "rows": [["1", "tab\there", "two\nlines"], ["2", "say \"hi\"", "\"q\""], ["3", "\"a\"\tb", "ends\n"]], "text": "1\t\"tab\there\"\t\"two\nlines\"\n2\tsay \"hi\"\t\"\"\"q\"\"\"\n3\t\"\"\"a\"\"\tb\"\t\"ends\n\""},
+    {"name": "CRLF stays CRLF beside LF", "rows": [["1", "cr\r\nlf"], ["2", "two\nlines"], ["3", "\r"]], "text": "1\t\"cr\r\nlf\"\n2\t\"two\nlines\"\n3\t\"'\r\""},
+    {"name": "one row with CRLF: the line break at the end says that it is data", "rows": [["1", "cr\r\nlf", "x"]], "text": "1\t\"cr\r\nlf\"\tx\n"},
+    {"name": "formulas get an apostrophe, numbers do not", "rows": [["=sum(1)", "-42", "'=x"], ["@a", "+49 30", "-1e5"]], "text": "'=sum(1)\t-42\t''=x\n'@a\t'+49 30\t-1e5"},
+    {"name": "binary as its text", "rows": [["1", "\\x00ff10"], ["2", "\\x"]], "text": "1\t\\x00ff10\n2\t\\x"},
+    {"name": "empty rows of several columns", "rows": [["", ""], ["", ""]], "text": "\t\n\t"},
+    {"name": "other alphabets", "rows": [["Grüße", "日本\t語"], ["🙂", ""]], "text": "Grüße\t\"日本\t語\"\n🙂\t"}
+  ],
+  "pastes": [
+    {"name": "a spreadsheet on Windows: CRLF between rows, LF in a cell", "text": "1\t\"two\nlines\"\r\n2\tx\r\n", "rows": [["1", "two\nlines"], ["2", "x"]]},
+    {"name": "every line break made CRLF by the clipboard", "text": "1\t\"two\r\nlines\"\r\n2\tx\r\n", "rows": [["1", "two\nlines"], ["2", "x"]]},
+    {"name": "Google Sheets: a cell with a quote and a line break", "text": "a\t\"say \"\"hi\"\"\nthere\"\nb\t5' 3\"", "rows": [["a", "say \"hi\"\nthere"], ["b", "5' 3\""]]},
+    {"name": "a quote that never closes, and one inside a field", "text": "\"open\tb\n\"a\" b\tc", "rows": [["\"open", "b"], ["\"a\" b", "c"]]},
+    {"name": "blank lines at the end are no rows, one in the middle is", "text": "a\t\n\nb\tc\n\n\n", "rows": [["a", ""], [""], ["b", "c"]]},
+    {"name": "CSV", "text": "1,\"a,b\",\"say \"\"hi\"\"\"\r\n2,,NULL\r\n", "rows": [["1", "a,b", "say \"hi\""], ["2", "", "NULL"]], "cells": [["1,\"a,b\",\"say \"\"hi\"\"\""], ["2,,NULL"]]},
+    {"name": "CSV with a tab and a line break in quotes", "text": "1,\"tab\there\"\n2,\"two\nlines\"\n", "rows": [["1", "tab\there"], ["2", "two\nlines"]]},
+    {"name": "lines with a comma here and there are one value each", "text": "Smith, John\nBob\n\"Ann, B\"", "rows": [["Smith, John"], ["Bob"], ["Ann, B"]], "cells": [["Smith, John"], ["Bob"], ["Ann, B"]]},
+    {"name": "one value per line, empty ones too", "text": "a\n\nNULL\n\n", "rows": [["a"], [""], [null], [""]], "cells": [["a"], [""], [null], [""]]},
+    {"name": "CSV with semicolons", "csv": {"Delimiter": ";", "Quote": "'"}, "text": "1;'a;b';\"x\n2;c;d", "rows": [["1", "a;b", "\"x"], ["2", "c", "d"]]},
+    {"name": "CSV with the word of null_as", "csv": {"NullAs": "-"}, "text": "1,-,\n2,\"-\",x", "rows": [["1", null, ""], ["2", "-", "x"]]},
+    {"name": "nothing", "text": "\n", "rows": []}
+  ]
+}

@@ -25,6 +25,19 @@ func source(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]string, e
 	return out, nil
 }
 
+// rest implements db.SchemaRester. A table's own text (source) holds everything that belongs to it but the triggers.
+func rest(ctx context.Context, s *sqlbase.Session, _ string) (*db.SchemaRest, error) {
+	res, err := s.Q(ctx, "SELECT type, CASE type WHEN 'trigger' THEN tbl_name ELSE '' END, name, sql FROM sqlite_schema WHERE type IN ('view', 'trigger') ORDER BY type DESC, 2, name")
+	if err != nil {
+		return nil, fmt.Errorf("views and triggers: %w", err)
+	}
+	out := &db.SchemaRest{NotCompared: []string{"settings of the file (PRAGMA)"}}
+	for _, r := range res.Rows {
+		out.Objects = append(out.Objects, db.SchemaObject{Kind: sqlbase.Str(r[0]) + "s", Table: sqlbase.Str(r[1]), Name: sqlbase.Str(r[2]), Def: spelled(tokens(sqlbase.Str(r[3])))})
+	}
+	return out, nil
+}
+
 // table is a definition with its text taken apart.
 type table struct {
 	*db.TableDef
@@ -262,6 +275,50 @@ func changed(a, b *colText) string {
 	return ""
 }
 
+// rules are what the text says that no field of a TableDef has, apart from the column's own things that changed looks at: each CHECK
+// and conflict clause, when a foreign key is checked, and the options behind the table. Those inside of a column that other lacks
+// are left out: they come and go with it.
+func (t *table) rules(other *table) (checks, clauses []string, options string) {
+	in := func(x token) *colText {
+		for i := range t.cols {
+			if c := &t.cols[i]; x.start >= c.t[0].start && x.end <= c.t[len(c.t)-1].end {
+				return c
+			}
+		}
+		return nil
+	}
+	last := len(t.tokens)
+	for i, x := range t.tokens {
+		if x.text == ")" && x.depth == 0 {
+			last = i
+			break
+		}
+		if c := in(x); x.depth != 1 || i == 0 || c != nil && other.col(c.Name) == nil {
+			continue
+		}
+		switch {
+		case x.is("CHECK"):
+			end := i + 1
+			for end < len(t.tokens) && !(t.tokens[end].text == ")" && t.tokens[end].depth == 1) {
+				end++
+			}
+			checks = append(checks, spelled(t.tokens[i:min(end+1, len(t.tokens))]))
+		case x.is("CONFLICT") && i+1 < len(t.tokens):
+			clauses = append(clauses, "on conflict "+strings.ToLower(t.tokens[i+1].text))
+		case x.is("DEFERRED"):
+			clauses = append(clauses, "deferred")
+		}
+	}
+	slices.Sort(checks)
+	slices.Sort(clauses)
+	if last < len(t.tokens) {
+		o := strings.Split(spelled(t.tokens[last+1:]), " , ")
+		slices.Sort(o)
+		options = strings.Join(o, ", ")
+	}
+	return checks, clauses, options
+}
+
 // remake is the first change from o to n that ALTER TABLE cannot make, "" when it can make them all. altered: o is what an up
 // script left behind without making the table again, so its new UNIQUE constraints are indexes with a name.
 func remake(o, n *table, altered bool) string {
@@ -292,6 +349,16 @@ func remake(o, n *table, altered bool) string {
 	slices.Sort(is)
 	if !slices.Equal(was, is) {
 		return "change the foreign keys"
+	}
+	oc, ol, oo := o.rules(n)
+	nc, nl, no := n.rules(o)
+	switch {
+	case !slices.Equal(oc, nc):
+		return "change the CHECK constraints"
+	case !altered && !slices.Equal(ol, nl): // a UNIQUE that became an index has none
+		return "change ON CONFLICT or DEFERRABLE"
+	case oo != no:
+		return "change the options of the table (STRICT, WITHOUT ROWID)"
 	}
 	for _, u := range o.uniques() {
 		if !altered && !n.hasUnique(u) && n.uniqueIndex(u, o) == nil {
