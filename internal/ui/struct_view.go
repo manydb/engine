@@ -117,15 +117,23 @@ func (t *tableTab) loadStructure() tea.Cmd {
 	return tea.Batch(main, ddl)
 }
 
-// composeDDL is the DDL view text: the loaded DDL plus the table's triggers.
+// composeDDL is the DDL view text: the loaded DDL plus the table's triggers. Those are comments to the last line: the text is
+// copied and run as a script, where what a trigger calls may not be there yet.
 func (t *tableTab) composeDDL() {
 	t.ddl = t.ddlBase
-	var extra []string
-	for _, tr := range t.loaded.trgs {
-		extra = append(extra, fmt.Sprintf("-- trigger %s: %s %s\n%s", tr.Name, tr.Timing, tr.Event, tr.Statement))
+	trgs := slices.DeleteFunc(slices.Clone(t.loaded.trgs), func(tr db.Trigger) bool { // SQLite: the script makes them itself
+		text := strings.TrimRight(tr.Statement, "; \n")
+		return strings.HasPrefix(strings.ToUpper(text), "CREATE") && strings.Contains(t.ddlBase, text)
+	})
+	if len(trgs) == 0 {
+		return
 	}
-	if len(extra) > 0 {
-		t.ddl += "\n\n" + strings.Join(extra, "\n\n")
+	extra := []string{"Triggers are comments here: what they call has to exist first. The table's trigger list has the statement of each."}
+	for _, tr := range trgs {
+		extra = append(extra, fmt.Sprintf("trigger %s: %s %s\n%s", tr.Name, tr.Timing, tr.Event, tr.Statement))
+	}
+	for _, x := range extra {
+		t.ddl += "\n\n-- " + strings.NewReplacer("\r\n", "\n-- ", "\n", "\n-- ", "\r", "\n-- ").Replace(strings.TrimSpace(x))
 	}
 }
 
@@ -336,9 +344,8 @@ func (t *tableTab) newDef() (*db.TableDef, error) {
 		if name == "" || len(cols) == 0 {
 			return nil, fmt.Errorf("every index needs a name and at least one column")
 		}
-		ix := db.Index{Name: name, Columns: cols, Unique: cellStr(r.Cur[icUnique]) == "YES"}
+		ix := db.Index{Name: name, Columns: cols, Unique: cellStr(r.Cur[icUnique]) == "YES", Algorithm: strings.TrimSpace(cellStr(r.Cur[icAlgo])), Condition: strings.TrimSpace(cellStr(r.Cur[icCond]))}
 		if r.State != rowNew { // keep the attributes the grid does not edit
-			ix.Algorithm, ix.Condition = cellStr(r.Cur[icAlgo]), cellStr(r.Cur[icCond])
 			if m, ok := r.Meta.(colMeta); ok {
 				ix.Options = m.opts
 			}
@@ -386,8 +393,8 @@ func (t *tableTab) commitStructure() tea.Cmd {
 
 func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 	name := t.ref.Name
-	apply := func() tea.Cmd {
-		return t.ws.executeOn(p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
+	send := func() tea.Cmd {
+		return t.ws.executeLosing([]*tableTab{t}, p.tab, p.sess, p.stale, nil, stmts, func(err error) tea.Cmd {
 			if err != nil {
 				return nil
 			}
@@ -398,7 +405,6 @@ func (t *tableTab) sendStructure(p *planJob, stmts []db.Statement) tea.Cmd {
 			return tea.Batch(t.ws.sb.load(), t.loadStructure(), t.load(), t.ws.a.did("structure of %s saved", name))
 		})
 	}
-	send := func() tea.Cmd { return t.guard(apply) } // the rows are loaded again afterwards
 	old := t.oldDef()
 	if old == nil {
 		return send()
@@ -556,7 +562,7 @@ func (t *tableTab) editGrid() *Grid {
 // cellEditable says whether the column under the cursor takes free text (toggles and FKs are special).
 func (t *tableTab) textCol(g *Grid) bool {
 	if t.view == viewIndex {
-		return g.col == icName || g.col == icCols
+		return g.col != icUnique
 	}
 	return g.col == scName || g.col == scType || g.col == scDefault
 }
@@ -644,7 +650,7 @@ func (t *tableTab) structActivate(g *Grid) tea.Cmd {
 		switch g.col {
 		case icUnique:
 			t.toggleYesNo(g)
-		case icName, icCols:
+		case icName, icCols, icAlgo, icCond:
 			g.StartEdit()
 		}
 		return nil

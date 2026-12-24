@@ -82,6 +82,12 @@ func TestExplainAsksForParameters(t *testing.T) {
 		if refused, _ := out["refused"].(bool); code != 422 || fmt.Sprint(out["params"]) != "[n]" || refused == on || len(e.fake.execs)-before != map[bool]int{true: 0, false: 1}[on] {
 			t.Fatalf("query_params %v: %d %v, sent %q", on, code, out, e.fake.execs[before:])
 		}
+		// the format of the last run alone does not ask before the server refuses
+		body["paramFormat"] = "at"
+		if code, out := e.call("POST", "/api/sessions/"+id+"/explain", body, "tok"); code != 400 || out["params"] != nil {
+			t.Fatalf("query_params %v, a format without parameters: %d %v", on, code, out)
+		}
+		delete(body, "paramFormat")
 		body["vars"] = map[string]string{"n": "it's"}
 		if x := e.ok("POST", "/api/sessions/"+id+"/explain", body); !strings.HasSuffix(x["statement"].(string), "select 'it''s'") {
 			t.Fatalf("explained %v", x)
