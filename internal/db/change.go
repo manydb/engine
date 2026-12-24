@@ -11,7 +11,7 @@ import (
 // Text uses placeholders; Display inlines literals for Preview, history and the console.
 func PlanSQL(d Dialect, changes []Change) ([]Statement, error) {
 	var out []Statement
-	for i, c := range changes {
+	for i, c := range WithSeen(changes) {
 		st, err := planOne(d, c)
 		if err != nil {
 			return nil, err
@@ -103,6 +103,11 @@ func (b *builder) match(m Match) {
 
 func (b *builder) where(key []KeyVal) {
 	b.raw(" WHERE ")
+	b.all(key)
+}
+
+// all joins the conditions of kvs with AND.
+func (b *builder) all(key []KeyVal) {
 	for i, k := range key {
 		if i > 0 {
 			b.raw(" AND ")
@@ -130,6 +135,16 @@ func (b *builder) where(key []KeyVal) {
 	}
 }
 
+// whereSeen is the condition of an update or a delete: its key, and on a line of its own the values it was made on.
+func (b *builder) whereSeen(c Change) {
+	key, seen := b.d.split(c)
+	b.where(key)
+	if len(seen) > 0 {
+		b.raw("\n  AND ")
+		b.all(seen)
+	}
+}
+
 // WithColumns puts the names of the columns of the table that changes are for into them (Change.Cols).
 func WithColumns(changes []Change, cols []Column) []Change {
 	if len(cols) == 0 {
@@ -145,20 +160,35 @@ func WithColumns(changes []Change, cols []Column) []Change {
 	return changes
 }
 
-// RowCheck counts the rows that the key of a planned update or delete matches.
+// RowCheck counts the rows that the key of a planned update or delete matches (n), and with Seen how many of them still have the
+// loaded value of each of those columns (n1, n2, ...).
 type RowCheck struct {
 	Ref    ObjRef
 	Text   string
 	Args   []any
 	Delete bool
+	Key    []KeyVal // as it was loaded
+	Seen   []string
+	goneOK bool // an earlier statement may have taken the row away
+	change int
 }
 
 // CheckOf is the check of the row that a planned update or delete is keyed on.
 func CheckOf(d Dialect, c Change) *RowCheck {
 	k := &builder{d: d}
-	k.raw("SELECT COUNT(*) FROM " + d.QualifiedName(c.ObjRef))
-	k.where(c.Key)
-	return &RowCheck{Ref: c.ObjRef, Text: k.text.String(), Args: k.args, Delete: c.Kind == Delete}
+	key, seen := d.split(c)
+	ck := &RowCheck{Ref: c.ObjRef, Key: key, Delete: c.Kind == Delete}
+	k.raw("SELECT COUNT(*) AS n")
+	for i, kv := range seen {
+		k.raw(", COUNT(CASE WHEN ")
+		k.all(seen[i : i+1])
+		k.raw(fmt.Sprintf(" THEN 1 END) AS n%d", i+1))
+		ck.Seen = append(ck.Seen, kv.Col)
+	}
+	k.raw(" FROM " + d.QualifiedName(c.ObjRef))
+	k.where(key)
+	ck.Text, ck.Args = k.text.String(), k.args
+	return ck
 }
 
 // ErrRowGone answers a save whose row is not there any more.
@@ -172,12 +202,17 @@ func CheckAfter(stmts []Statement, i int, affected int64) *RowCheck {
 	if ck == nil || affected != 0 {
 		return nil
 	}
+	look := *ck
+	look.change = stmts[i].Change
 	for _, st := range stmts[:i] {
 		if p := st.Check; p != nil && (p.Delete && ck.Delete || p.Text == ck.Text && reflect.DeepEqual(p.Args, ck.Args)) {
-			return nil
+			if len(ck.Seen) == 0 {
+				return nil
+			}
+			look.goneOK = true
 		}
 	}
-	return ck
+	return &look
 }
 
 // BoundAs is a value that a driver sends in a form of its own, Arg. A preview shows Val.
@@ -259,7 +294,7 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 			b.raw(d.Quote(kv.Col) + " = ")
 			b.val(bound(kv, d.bind))
 		}
-		b.where(c.Key)
+		b.whereSeen(c)
 	case Delete:
 		if len(c.Key) == 0 {
 			return Statement{}, fmt.Errorf("cannot delete from %s: no primary key and no original values to identify the row", c.Name)
@@ -269,11 +304,14 @@ func planOne(d Dialect, c Change) (st Statement, err error) {
 		} else {
 			b.raw("DELETE FROM " + tbl)
 		}
-		b.where(c.Key)
+		b.whereSeen(c)
 	default:
 		return Statement{}, fmt.Errorf("unknown change kind %d", c.Kind)
 	}
 	st = Statement{Text: b.text.String(), Args: b.args, Display: b.disp.String(), Row: row}
+	if c.Kind != Insert {
+		st.Display += UnseenNote(c.Unseen, "--")
+	}
 	if c.Kind != Insert && !d.Mutate {
 		st.Check = CheckOf(d, c)
 	}

@@ -50,6 +50,7 @@ var settingDocs = map[string]string{
 	"table.filter_column_sort":      "Order of the columns in the filter column list.",
 	"table.auto_pretty_json":        "Pretty-print JSON cells.",
 	"table.decode_spatial":          "Show geometry cells as WKT instead of hex.",
+	"table.check_changed":           "Refuse to save an edit when someone else changed the same column since the row was loaded (edited), or any loaded column (row). Off: the last one to save wins.",
 	"table.image_preview":           "Recognise images in quick look: the browser shows them, the terminal their type and size.",
 
 	"csv.delimiter":  "Field separator (one character).",

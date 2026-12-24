@@ -1201,6 +1201,7 @@ func (s *Server) plan(ss *session, r *http.Request) (any, error) {
 	if err := db.CheckKeys(ss.o.Sess.Caps().Dialect, c.cols, changes); err != nil {
 		return nil, bad("%v", err)
 	}
+	changes = db.CheckChanged(ss.o.Sess.Caps().Dialect, s.o.Cfg.Table.CheckChanged, changes, c.cols)
 	sess, release, err := ss.saveOn(c.tab, c.ref) // it may read the rows, which only the tab's transaction sees
 	if err != nil {
 		return nil, err

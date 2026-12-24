@@ -478,6 +478,11 @@ type Change struct {
 	// its place, which another client can give to another element, and a key can have become one of another type.
 	Was  []KeyVal
 	Cols []string
+	// Seen are the values of Was that the statement compares, so that it does not write over what someone else has stored since, and
+	// Unseen the columns where that cannot be done. CheckChanged sets both; nil = the key alone finds the row.
+	Seen   []Seen
+	Unseen []string
+	held   int // how many entries at the end of Key are those of Seen (see WithSeen)
 }
 
 // Statement is something Apply can run. Text is shown in Preview and the console log.
