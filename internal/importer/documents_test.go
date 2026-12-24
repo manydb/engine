@@ -2,6 +2,7 @@ package importer
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -106,6 +107,63 @@ func TestDynamoBatchesStayBelow4MB(t *testing.T) {
 		}
 		if rows != n {
 			t.Errorf("%s: %d of %d items", source, rows, n)
+		}
+	}
+}
+
+// Nothing between the commas is a field the document does not have, which is what the CSV export writes for one.
+func TestEmptyCSVFieldIsLeftOutOfADocument(t *testing.T) {
+	const in = "id,g,name\nu1,G,Ann\nu2,,Bob\nu3,NIL,\n"
+	run := func(dialect string, o Options) []db.Change {
+		t.Helper()
+		f := &fake{dialect: dialect}
+		o.Source, o.Header, o.Table = "csv", true, tbl
+		if err := Run(context.Background(), f, strings.NewReader(in), o, nil); err != nil {
+			t.Fatal(dialect, err)
+		}
+		return f.plans[0]
+	}
+	kv := func(col string, v any) db.KeyVal { return db.KeyVal{Col: col, Val: v} }
+	for _, d := range []string{"partiql", "mongo", "elasticsearch"} {
+		p := run(d, Options{NullAs: "NIL"})
+		if !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("name", "Bob")}) || !reflect.DeepEqual(p[2].Set, []db.KeyVal{kv("id", "u3"), kv("g", db.Null)}) {
+			t.Errorf("%s: %+v", d, p)
+		}
+		if p = run(d, Options{EmptyIsNull: true}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", db.Null), kv("name", "Bob")}) {
+			t.Errorf("%s, empty is NULL: %+v", d, p[1].Set)
+		}
+	}
+	if p := run("postgres", Options{}); !reflect.DeepEqual(p[1].Set, []db.KeyVal{kv("id", "u2"), kv("g", ""), kv("name", "Bob")}) {
+		t.Errorf("postgres: %+v", p[1].Set)
+	}
+}
+
+// picky refuses a row whose id is bad, as DynamoDB's planner does with one that has no key.
+type picky struct{ *fake }
+
+func (p picky) Plan(ch []db.Change) ([]db.Statement, error) {
+	for _, c := range ch {
+		if len(c.Set) == 0 || c.Set[0].Col != "id" {
+			return nil, errors.New("needs an id")
+		}
+	}
+	return p.fake.Plan(ch)
+}
+
+func TestRefusedDocumentIsNamed(t *testing.T) {
+	for _, e := range []struct {
+		source Source
+		in     string
+		want   string
+	}{
+		{"csv", "id,v\n1,\"two\nlines\"\n2,b\n3,c\n,d\n5,e\n", "line 6: needs an id (processed 2 rows; rows before the failure were committed)"},
+		{"csv", "id,v\n1,a\n,d\n", "line 3: needs an id"},
+		{"json", `[{"id":1},{"id":2},{"id":3},{"v":4}]`, "row 4: needs an id (processed 2 rows; rows before the failure were committed)"},
+	} {
+		f := &fake{dialect: "partiql"}
+		err := Run(context.Background(), picky{f}, strings.NewReader(e.in), Options{Source: e.source, Header: true, Table: tbl, Batch: 2}, nil)
+		if err == nil || err.Error() != e.want {
+			t.Errorf("%s: %v, want %s", e.source, err, e.want)
 		}
 	}
 }

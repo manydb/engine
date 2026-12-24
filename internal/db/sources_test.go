@@ -95,6 +95,12 @@ func TestResultSourcesInBatches(t *testing.T) {
 		{"mssql", "DECLARE @n int; SELECT e FROM (SELECT email AS e FROM users) x", []string{"e"}},
 		{"mysql", "IF 1 THEN SELECT email AS e FROM users; END IF", []string{"e"}},
 		{"mysql", "BEGIN NOT ATOMIC SELECT 1; SELECT IF(1, email, 2) AS e FROM users; END", []string{"e"}},
+		{"bigquery", "BEGIN SELECT 1; SELECT email AS e FROM users; END", []string{"e"}},
+		{"bigquery", "DECLARE x STRING DEFAULT (SELECT email FROM users LIMIT 1); SELECT x AS e", []string{"e"}},
+		{"bigquery", "DECLARE x STRING; SET x = (SELECT UPPER(`email`) FROM users LIMIT 1); SELECT 1, x", []string{"f0_"}},
+		{"snowflake", "BEGIN LET x := (SELECT email FROM users LIMIT 1); RETURN x; END", []string{"anonymous block"}},
+		{"snowflake", `DECLARE r RESULTSET DEFAULT (SELECT "email" AS e FROM users); BEGIN RETURN TABLE(r); END`, []string{"E"}},
+		{"snowflake", "WITH p AS PROCEDURE() RETURNS STRING AS BEGIN SELECT email INTO :x FROM users; RETURN x; END CALL p()", []string{"P"}},
 	} {
 		got := ResultSources(c.dialect, c.stmt, c.names)
 		if !slices.Contains(got[0], "email") {
@@ -102,6 +108,35 @@ func TestResultSourcesInBatches(t *testing.T) {
 		}
 		if len(got) > 1 && slices.Contains(got[1], "email") {
 			t.Errorf("%s: %q", c.stmt, got)
+		}
+	}
+}
+
+// FROM t PIVOT (...) and UNPIVOT (...) bring a masked value out under another name: then nothing of the result is certain.
+func TestReshapedAfterFrom(t *testing.T) {
+	masked := func(n string) bool { return strings.EqualFold(n, "email") }
+	for _, c := range []struct {
+		dialect, stmt string
+		want          Reshape
+	}{
+		{"mssql", "SELECT * FROM (SELECT 1 AS id, 'a@b' AS email) t PIVOT (MAX(email) FOR id IN ([1])) p", Reshape{All: true}},
+		{"mssql", "SELECT * FROM u UNPIVOT (v FOR n IN ([Email])) p", Reshape{All: true}},
+		{"mssql", "SELECT * FROM u pivot/* x */(MAX(\"email\") FOR id IN ([1])) p", Reshape{All: true}},
+		{"mssql", "DECLARE @a int = 1; WITH q AS (SELECT email AS e, id FROM u) SELECT [1] AS x FROM q PIVOT (MAX(e) FOR id IN ([1])) p", Reshape{All: true}},
+		{"mssql", "SELECT * FROM (SELECT id, name FROM u) t PIVOT (MAX(name) FOR id IN ([1])) p", Reshape{}},
+		{"mssql", "SELECT id, email AS pivot FROM u", Reshape{}},
+		{"mssql", "SELECT id, 'PIVOT (' AS x, email FROM u -- UNPIVOT (", Reshape{}},
+		{"mssql", "SELECT * FROM u PIVOT (MAX(name) FOR id IN ([1])) p WHERE name = 'email'", Reshape{}},
+		{"mssql", "SELECT * FROM u PIVOT (MAX(e) FOR id IN ([1])) p WHERE a = 'open", Reshape{All: true}},
+		{"oracle", "SELECT * FROM u PIVOT XML (MAX(email) FOR id IN (ANY))", Reshape{All: true}},
+		{"oracle", "SELECT * FROM u UNPIVOT INCLUDE NULLS (v FOR n IN (email))", Reshape{All: true}},
+		{"bigquery", "SELECT * FROM u UNPIVOT EXCLUDE NULLS (v FOR n IN (`email`))", Reshape{All: true}},
+		{"snowflake", "SELECT * FROM u PIVOT (COUNT(id) FOR email IN (ANY))", Reshape{All: true, Names: true}},
+		{"snowflake", "SELECT * FROM u UNPIVOT (v FOR n IN (email))", Reshape{All: true}},
+		{"postgres", "SELECT pivot (email) FROM u", Reshape{}},
+	} {
+		if got := Reshaped(c.dialect, c.stmt, masked); got != c.want {
+			t.Errorf("%s: %s: %+v, want %+v", c.dialect, c.stmt, got, c.want)
 		}
 	}
 }

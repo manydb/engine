@@ -21,6 +21,9 @@ func (w *Workspace) addToBoard(rv *resultView) tea.Cmd {
 	if spec.Kind == "" {
 		spec.Kind = "bar"
 	}
+	if err := board.CheckReads(w.caps.Lexer(), board.FromChart("chart", rv.stmt, spec).Panels...); err != nil {
+		return w.a.fail(err)
+	}
 	w.a.push(newForm("Add to Metrics Board", []formField{{Key: "name", Label: "Board name", Kind: fText}}, func(v map[string]string) tea.Cmd {
 		name := strings.TrimSpace(v["name"])
 		if name == "" {
@@ -166,7 +169,7 @@ func (w *Workspace) newBoard(done func() tea.Cmd) tea.Cmd {
 		case q == "":
 			return fmt.Errorf("a read-only query is required")
 		}
-		return nil
+		return board.CheckReads(w.caps.Lexer(), board.Panel{Title: strings.TrimSpace(v["title"]), Kind: k, Query: q, Options: splitList(v["options"])})
 	}
 	w.a.push(f)
 	return nil

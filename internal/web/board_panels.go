@@ -70,6 +70,9 @@ func (s *Server) boardExport(ss *session, r *http.Request) (any, error) {
 		return nil, bad("unknown export format %q", format)
 	}
 	sess := ss.o.Sess
+	if err := export.Check(export.Options{Format: export.Format(format), Dialect: sess.Caps().Lexer()}); err != nil {
+		return nil, bad("%v", err)
+	}
 	if !db.IsReadOnly(sess.Caps().Lexer(), p.Query) {
 		return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 	}
@@ -168,9 +171,6 @@ func (s *Server) boardPanel(ss *session, r *http.Request) (any, error) {
 		}
 		if !panelRuns(p) {
 			return nil, bad("panel %q is a %s panel: the UI acts on it", p.Title, p.Kind)
-		}
-		if !db.IsReadOnly(ss.o.Sess.Caps().Lexer(), p.Query) {
-			return nil, bad("panel %q is not read-only; boards only run read-only queries", p.Title)
 		}
 		ctx, cancel := ss.ctx(r)
 		defer cancel()

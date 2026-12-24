@@ -19,6 +19,7 @@ func tableKey(t db.TableDef) string { return t.Schema + "\x00" + t.Name }
 // first), drops run the other way (a referencing table first); ties and cycles fall back to name order.
 // dialect (db.Capabilities.Dialect) spells the identifiers of the DROP TABLE text (default: ANSI double quotes);
 // on PostgreSQL and MySQL foreign keys that would stand in the way of a change are dropped first and added last.
+// With a NotPlanned error the statements are right, but not all there is to do.
 func SchemaDiff(from, to []db.TableDef, plan PlanFunc, dialect ...string) ([]db.Statement, error) {
 	keep, drops, err := SchemaDiffParts(from, to, plan, dialect...)
 	return append(keep, drops...), err
@@ -44,8 +45,20 @@ func Rebase(to []db.TableDef, from string) {
 
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
-	k, d, err := newDiffer(from, to, plan, strings.Join(dialect, ""), false).steps()
-	return statements(k), statements(d), err
+	name := strings.Join(dialect, "")
+	out, err := leaveOut(from, to, name, false, func(to []db.TableDef, left map[string]bool) error {
+		d := newDiffer(from, to, plan, name, false)
+		d.left = left
+		k, g, err := d.steps()
+		keep, drops = statements(k), statements(g)
+		return err
+	})
+	if err == nil && len(out) > 0 {
+		if err = out; len(keep)+len(drops) == 0 {
+			err = out.Alone()
+		}
+	}
+	return keep, drops, err
 }
 
 // depOrder sorts tables so that each comes after the tables it references (within the set). Tables

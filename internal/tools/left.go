@@ -1,0 +1,88 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"manydb/internal/db"
+)
+
+// NotPlanned is the error of a schema diff that leaves something out, one "table: why" for each. The statements for everything
+// else come with it.
+type NotPlanned []string
+
+func (e NotPlanned) Error() string { return strings.Join(e, "\n") }
+
+// Alone is the error to show when there is nothing else in the diff.
+func (e NotPlanned) Alone() error { return fmt.Errorf("%w\nNothing else differs.", e) }
+
+// refusals are the tables whose change the planner has no statements for, by tableKey, and why.
+type refusals map[string]error
+
+func (r refusals) Error() string { return fmt.Sprintf("%d tables cannot be planned", len(r)) }
+
+// leaveOut runs plan until it refuses nothing more: a table it refuses stays as it is in from, and is named in the answer.
+// both says that plan needs the way back as well.
+func leaveOut(from, to []db.TableDef, dialect string, both bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
+	to, out := keepComputed(from, to, dialect, both)
+	left := map[string]bool{}
+	for {
+		err := plan(to, left)
+		var no refusals
+		if !errors.As(err, &no) {
+			return out, err
+		}
+		for _, key := range slices.Sorted(maps.Keys(no)) {
+			_, name, _ := strings.Cut(key, "\x00")
+			why := no[key]
+			if left[key] || errors.Is(why, context.Canceled) || errors.Is(why, context.DeadlineExceeded) { // not about the change
+				return nil, fmt.Errorf("%s: %w", name, why)
+			}
+			left[key] = true
+			out = append(out, name+": "+why.Error())
+			is := func(t db.TableDef) bool { return tableKey(t) == key }
+			to = filter(to, func(t db.TableDef) bool { return !is(t) })
+			if i := slices.IndexFunc(from, is); i >= 0 {
+				to = append(to, from[i])
+			}
+		}
+	}
+}
+
+// keepComputed takes the columns out of a PostgreSQL diff that no statement can change in place: one that becomes computed or
+// gets another expression, and with both one that stops being computed. The rest of their table is still compared.
+func keepComputed(from, to []db.TableDef, dialect string, both bool) ([]db.TableDef, NotPlanned) {
+	var out NotPlanned
+	if dialect != "postgres" {
+		return to, nil
+	}
+	to = slices.Clone(to)
+	for i := range to {
+		at := slices.IndexFunc(from, func(t db.TableDef) bool { return tableKey(t) == tableKey(to[i]) })
+		if at < 0 {
+			continue
+		}
+		t := align(from[at], to[i])
+		for k, c := range t.Columns {
+			oc := column(&from[at], c.Name)
+			if oc == nil || oc.Extra == c.Extra || !computed(c) && !(computed(*oc) && both) {
+				continue
+			}
+			why := "a column with values cannot become a generated one"
+			if computed(*oc) && computed(c) {
+				why = "the expression of a generated column cannot be changed"
+			} else if computed(*oc) {
+				why = "it stops being generated, which the down script could not take back"
+			}
+			out = append(out, fmt.Sprintf("%s: column %q is left as it is: %s; drop the column and add it again by hand", t.Name, c.Name, why))
+			t.Columns[k] = *oc
+			t.Columns[k].PK = c.PK
+			to[i] = t
+		}
+	}
+	return to, out
+}

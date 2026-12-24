@@ -47,6 +47,33 @@ func TestFiltersOnListsMixedAndQuotedValues(t *testing.T) {
 			t.Errorf("%s %s %s: %q %v, want %q", c[0], c[1], c[2], got, err, c[3])
 		}
 	}
+	for _, c := range [][3]string{{"Contains", "x1", "a"}, {"Contains", "it's", "abcd"}, {"=", "7", "ab"}, {"=", "1", "abcd"}, {"Not contains", "7", "cd"}, {"Contains", "k", ""}} { // {"k":1} is in every item
+		if got, err := find(db.AnyColumn, c[0], c[1]); err != nil || got != c[2] {
+			t.Errorf("any %s %s: %q %v, want %q", c[0], c[1], got, err, c[2])
+		}
+		q := db.RowQuery{ObjRef: ref(name), Columns: []string{"id"}, Limit: 1, Filters: db.FilterSet{Filters: []db.Filter{{Column: db.AnyColumn, Op: c[0], Value: c[1], Enabled: true}}}}
+		n, err := s.Count(context.Background(), q, false)
+		if err != nil || int(n.N) != len(c[2]) {
+			t.Errorf("count any %s %s: %d %v", c[0], c[1], n.N, err)
+		}
+		pages := 0
+		for ; pages < 10; pages++ { // one row a page
+			q.Offset = pages
+			r, err := s.Rows(context.Background(), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Rows) == 0 {
+				break
+			}
+			if len(r.Columns) != 1 || strings.Contains(r.Docs[0], "mix") {
+				t.Errorf("more than the wanted column: %v %s", r.Columns, r.Docs[0])
+			}
+		}
+		if pages != len(c[2]) {
+			t.Errorf("any %s %s: %d pages", c[0], c[1], pages)
+		}
+	}
 	if _, err := find("m", "Contains", "k"); err == nil || strings.Contains(err.Error(), "only support Contains") {
 		t.Errorf("Contains on a map: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -151,7 +152,7 @@ func parseJSON(text string) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF { // More says no at a closing bracket
 		return nil, errors.New("unexpected text after the JSON value")
 	}
 	return v, nil
@@ -281,6 +282,25 @@ func setOf(kind string, arr []any) (types.AttributeValue, error) {
 	return &types.AttributeValueMemberBS{Value: bs}, nil
 }
 
+func isSet(typ string) bool { return typ == "SS" || typ == "NS" || typ == "BS" }
+
+// nested: the grid shows values of this type as JSON text.
+func nested(typ string) bool { return typ == "L" || typ == "M" || isSet(typ) }
+
+// checkNestedText says why text cannot take the place of a list, a map or a set (typ). JSON of another type may.
+func checkNestedText(text, typ string) error {
+	v, err := parseJSON(text)
+	if err != nil {
+		return fmt.Errorf("not valid JSON: %w (a text in its place has to be in double quotes)", err)
+	}
+	if arr, ok := v.([]any); ok && isSet(typ) {
+		_, err = setOf(strings.ToLower(typ), arr)
+	} else {
+		_, err = fromJSON(v)
+	}
+	return err
+}
+
 // parseBinary reads a binary cell the way FormatValue prints it (\xHEX) or plain base64.
 func parseBinary(s string) ([]byte, error) {
 	s = strings.TrimSpace(s)
@@ -330,7 +350,7 @@ func coerce(v any, typ, col string) (types.AttributeValue, error) {
 		if err != nil {
 			return bad(err)
 		}
-		if arr, ok := j.([]any); ok && (typ == "SS" || typ == "NS" || typ == "BS") {
+		if arr, ok := j.([]any); ok && isSet(typ) {
 			if a, err := setOf(strings.ToLower(typ), arr); err == nil {
 				return a, nil
 			}

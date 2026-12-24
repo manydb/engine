@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -121,10 +122,21 @@ func (s *Server) schemaDiff(ss *session, r *http.Request) (any, error) {
 	}
 	sess := ss.o.Sess
 	stmts, err := tools.SchemaDiff(from, to, sess.PlanTable, sess.Caps().Dialect)
-	if err != nil {
+	var left tools.NotPlanned
+	if err != nil && (!errors.As(err, &left) || len(stmts) == 0) {
 		return nil, bad("%v", err)
 	}
-	return ss.storePlan(stmts, "", nil)
+	plan, err := ss.storePlan(stmts, "", nil)
+	if err != nil || len(left) == 0 {
+		return plan, err
+	}
+	out := plan.(map[string]any)
+	warnings := make([]string, len(left))
+	for i, l := range left {
+		warnings[i] = "Not in this plan: " + l
+	}
+	out["warnings"] = warnings
+	return out, nil
 }
 
 const maxMigrations = 20 // previewed and not saved, per session
