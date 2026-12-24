@@ -36,7 +36,7 @@ var (
 // no calls except BSON helpers like ObjectId(), no functions, no $where. The MongoDB driver uses
 // it before evaluating relaxed (shell-style) filter text.
 func MongoPlainDocument(text string) bool {
-	return !strings.ContainsAny(text, "`") && !mongoWriteStr.MatchString(text) && mongoCallsOnly(scan("mongo", text))
+	return !longChain(text) && !strings.ContainsAny(text, "`") && !mongoWriteStr.MatchString(text) && mongoCallsOnly(scan("mongo", text))
 }
 
 // mongoCallsOnly reports whether every call in ts is to a BSON helper, and there is no member
@@ -62,6 +62,9 @@ func mongoCallsOnly(ts []tok) bool {
 // at the text is not enough: JavaScript has too many ways to spell a name ("$\out", ["$o"+"ut"]) and to call a
 // function without writing its call ((db.c.drop)(), new db.c.drop, {toJSON: db.c.drop}, [1,2].sort(db.c.drop)).
 func mongoReadOnly(stmt string) (ok bool) {
+	if longChain(stmt) {
+		return false
+	}
 	if mongoShow.MatchString(stmt) {
 		return true
 	} // white space and comments are for the parser too: an empty program falls through to true below

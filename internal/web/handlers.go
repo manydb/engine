@@ -1209,7 +1209,7 @@ func (s *Server) apply(ss *session, r *http.Request) (any, error) {
 	ss.mu.Unlock()
 	if err != nil {
 		saved := db.SavedChanges(stmts, err)
-		partial, unknown := saved != nil || !ss.atomic(sess) || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
+		partial, unknown := saved != nil || db.MayBePartial(sess, stmts, err), db.OutcomeUnknown(err)
 		if unknown { // neither done nor failed: the plan must not be sent again before someone has looked
 			for _, st := range stmts {
 				ss.srv.con.add(ss.name(), "NOT CONFIRMED, may or may not be saved: "+st.Shown())

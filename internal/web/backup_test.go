@@ -129,6 +129,25 @@ func TestRestoreIntoNewDatabase(t *testing.T) {
 	}
 }
 
+// #690: a dump that has its own USE is refused at the review and at the run, before the new database is made.
+func TestRestoreOfAFileThatChoosesItsDatabase(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "mysql"), []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	t.Setenv("PATH", bin)
+	e := newEnv(t, "alert1")
+	id := e.open()
+	e.s.sessions[id].conn.Driver = "mysql"
+	touchBackup(t, "x.sql")
+	os.WriteFile(filepath.Join(config.DataDir(), "backups", "x.sql"), []byte("CREATE DATABASE `other`;\nUSE `other`;\n"), 0o600)
+	for _, body := range []map[string]any{{"File": "x.sql"}, {"File": "x.sql", "NewDatabase": "fresh"}, {"File": "x.sql", "NewDatabase": "fresh", "Run": true, "Confirmed": true}} {
+		code, r := e.call("POST", "/api/sessions/"+id+"/restore", body, "tok")
+		if code != 400 || !strings.Contains(fmt.Sprint(r["error"]), "x.sql chooses its own database: it would write to other") || len(e.fake.applied) != 0 {
+			t.Errorf("%v: %d %v, applied %v", body, code, r, e.fake.applied)
+		}
+	}
+}
+
 // MongoDB makes a database with its first document, so no statement goes before the restore.
 func TestRestoreIntoNewMongoDatabase(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())

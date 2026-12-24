@@ -65,6 +65,10 @@ type finished struct {
 	M string  `bson:"m"`
 }
 
+// maxCalls is how many calls of a script may wait for each other, about as many as in mongosh. A function that calls itself
+// without end is an error then and does not fill the memory.
+const maxCalls = 10_000
+
 // newShell prepares a goja runtime bound to the session's current database; Close stops its watcher.
 func (s *session) newShell(ctx context.Context) (*shell, error) {
 	vals, err := valuesProg()
@@ -76,6 +80,7 @@ func (s *session) newShell(ctx context.Context) (*shell, error) {
 		return nil, err
 	}
 	sh := &shell{s: s, ctx: ctx, vm: goja.New(), done: make(chan struct{})}
+	sh.vm.SetMaxCallStackSize(maxCalls)
 	sh.vm.Set("__op", sh.opNative)
 	sh.vm.Set("__run", sh.runNative)
 	sh.vm.Set("__oid", func() string { return bson.NewObjectID().Hex() })
@@ -110,6 +115,9 @@ func (sh *shell) eval(src string) (_ *finished, err error) {
 			err = fmt.Errorf("shell: %v", r)
 		}
 	}()
+	if err := db.TooDeep("mongo", src, false); err != nil {
+		return nil, err
+	}
 	v, err := sh.vm.RunString(src)
 	if err == nil {
 		v, err = sh.fin(goja.Undefined(), v)
@@ -120,6 +128,10 @@ func (sh *shell) eval(src string) (_ *finished, err error) {
 		}
 		if sh.ctx.Err() != nil {
 			return nil, sh.ctx.Err()
+		}
+		var deep *goja.StackOverflowError
+		if errors.As(err, &deep) {
+			return nil, fmt.Errorf("the script stopped after %d calls inside each other: a function seems to call itself without end", maxCalls)
 		}
 		var ex *goja.Exception
 		if errors.As(err, &ex) {

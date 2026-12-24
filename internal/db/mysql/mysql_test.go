@@ -260,8 +260,8 @@ func TestPlanTableAlter(t *testing.T) {
 	n.ForeignKeys = nil
 	n.Indexes = []db.Index{{Name: "ib", Columns: []string{"bb"}}, old.Indexes[1]}
 	got := plan(t, old, n)
-	want := "ALTER TABLE `t`\n  DROP FOREIGN KEY `fk1`;\n" +
-		"ALTER TABLE `t`\n  DROP COLUMN `c`,\n  ADD COLUMN `d` text NULL FIRST,\n  CHANGE COLUMN `b` `bb` bigint NOT NULL"
+	want := "ALTER TABLE `t`\n  DROP FOREIGN KEY `fk1`,\n" +
+		"  DROP COLUMN `c`,\n  ADD COLUMN `d` text NULL FIRST,\n  CHANGE COLUMN `b` `bb` bigint NOT NULL"
 	if got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
@@ -272,7 +272,7 @@ func TestPlanTableAlter(t *testing.T) {
 	n.Indexes = []db.Index{old.Indexes[1], {Name: "ib", Columns: []string{"b", "a"}, Unique: true}}
 	n.ForeignKeys = []db.ForeignKey{{Name: "fk1", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}, OnDelete: "SET NULL"}}
 	got = plan(t, old, n)
-	for _, w := range []string{"DROP INDEX `ib`", "MODIFY COLUMN `c` int NOT NULL FIRST", "ADD UNIQUE INDEX `ib` (`b`, `a`)", "ADD CONSTRAINT `fk1` FOREIGN KEY (`c`) REFERENCES `o` (`id`) ON DELETE SET NULL", "RENAME TO `t2`", "DROP FOREIGN KEY `fk1`;"} {
+	for _, w := range []string{"DROP INDEX `ib`", "MODIFY COLUMN `c` int NOT NULL FIRST", "ADD UNIQUE INDEX `ib` (`b`, `a`)", "ADD CONSTRAINT `fk1` FOREIGN KEY (`c`) REFERENCES `o` (`id`) ON DELETE SET NULL", "RENAME TO `t2`;", "DROP FOREIGN KEY `fk1`,\n  DROP INDEX"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("missing %q in\n%s", w, got)
 		}
@@ -553,5 +553,46 @@ func TestPartitionClause(t *testing.T) {
 	st, err := planTable(&db.TableDef{Name: "t", Columns: cols, Partition: db.Partition{By: partitionClause(my)}}, &db.TableDef{Name: "t", Columns: cols}, true)
 	if err != nil || len(st) != 1 || st[0].Text != "ALTER TABLE `t`\n  REMOVE PARTITIONING" {
 		t.Errorf("%v %v", st, err)
+	}
+}
+
+// #701: no plan drops a foreign key in a statement of its own before the server has taken what replaces it, unless it says how to put it back.
+func TestPlanKeepsAForeignKey(t *testing.T) {
+	long := strings.Repeat("é", 60)
+	old := func() *db.TableDef {
+		return &db.TableDef{Name: "t", Columns: cols("a int", "b int", "c int"), PrimaryKey: []string{"a"},
+			Indexes: []db.Index{{Name: "k", Columns: []string{"b"}}, {Name: "u", Columns: []string{"c"}, Unique: true}},
+			ForeignKeys: []db.ForeignKey{{Name: "k", Columns: []string{"b"}, RefTable: "o", RefColumns: []string{"id"}}, {Name: long + "1", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}},
+				{Name: long + "2", Columns: []string{"c"}, RefTable: "o", RefColumns: []string{"id"}}, {Name: "s", Columns: []string{"b"}, RefTable: "t", RefColumns: []string{"c"}}}}
+	}
+	const on = "FOREIGN KEY (`b`) REFERENCES `o` (`id`)"
+	for name, c := range map[string]struct {
+		change func(n *db.TableDef)
+		want   string
+	}{
+		"rule": {func(n *db.TableDef) { n.ForeignKeys[0].OnDelete = "CASCADE" },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  ADD CONSTRAINT `k_manydb_new` " + on + " ON DELETE CASCADE;\nALTER TABLE `t`\n  DROP FOREIGN KEY `k_manydb_new`,\n  ADD CONSTRAINT `k` " + on + " ON DELETE CASCADE"},
+		"rule and name": {func(n *db.TableDef) { n.ForeignKeys[0].OnDelete, n.ForeignKeys[0].Name = "CASCADE", "k2" },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  ADD CONSTRAINT `k2` " + on + " ON DELETE CASCADE"},
+		"its index goes along": {func(n *db.TableDef) { n.ForeignKeys[0].Columns = []string{"c"}; n.Indexes = n.Indexes[:1] },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `k`,\n  DROP INDEX `u`,\n  DROP INDEX `k`,\n  ADD CONSTRAINT `k_manydb_new` " + strings.Replace(on, "`b`", "`c`", 1) + ";\nALTER TABLE `t`\n  DROP FOREIGN KEY `k_manydb_new`,\n  ADD CONSTRAINT `k` " + strings.Replace(on, "`b`", "`c`", 1)},
+		"to itself, with an index": {func(n *db.TableDef) { n.ForeignKeys[3].RefColumns = []string{"a"}; n.Indexes = n.Indexes[:1] },
+			"ALTER TABLE `t`\n  DROP FOREIGN KEY `s`;\nALTER TABLE `t`\n  DROP INDEX `u`,\n  ADD CONSTRAINT `s` FOREIGN KEY (`b`) REFERENCES `t` (`a`)"},
+	} {
+		n := old()
+		c.change(n)
+		if got := plan(t, old(), n); got != c.want {
+			t.Errorf("%s: got\n%s\nwant\n%s", name, got, c.want)
+		}
+	}
+	n := old()
+	n.ForeignKeys[3].OnDelete, n.Indexes = "CASCADE", n.Indexes[:1]
+	if st, _ := planTable(old(), n, true); st[0].Undo != "ALTER TABLE `t`\n  ADD CONSTRAINT `s` FOREIGN KEY (`b`) REFERENCES `t` (`c`)" {
+		t.Errorf("undo %q", st[0].Undo)
+	}
+	n = old() // two names that are cut to the same length
+	n.ForeignKeys[1].OnDelete, n.ForeignKeys[2].OnDelete = "CASCADE", "CASCADE"
+	if got := plan(t, old(), n); strings.Count(got, "`"+long[:2*53]+"_manydb_new`") != 2 || strings.Count(got, "`"+long[:2*52]+"_manydb_new2`") != 2 {
+		t.Errorf("%s", got)
 	}
 }

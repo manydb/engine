@@ -31,7 +31,7 @@ func (t *queryTab) resultOnly(name string) tea.Cmd {
 		if rv.raw == nil {
 			return t.ws.a.say("nothing to chart: this result has no rows")
 		}
-		rv.chart = !rv.chart
+		rv.chart, rv.msgView = !rv.chart, false
 	case "load_more":
 		return t.loadMore(rv)
 	case "column_menu":

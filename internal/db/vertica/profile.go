@@ -75,4 +75,7 @@ func adjust(c *db.Capabilities) {
 	c.Schemas, c.Views = false, false
 	c.Triggers, c.MatViews, c.Indexes, c.ForeignKeys, c.Functions, c.Sequences = false, false, false, false, false, false
 	c.RenameDB, c.Transactions, c.ProcessList, c.Users, c.Explain = false, false, false, false, "text"
+	// Not PostgreSQL's list: Vertica has no serial, text, json, network types or xml. Its integers all have 64 bits.
+	c.Types = []string{"bigint", "integer", "varchar(255)", "long varchar", "char(1)", "boolean", "numeric(10,2)", "double precision", "money", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+		"uuid", "varbinary(255)", "long varbinary", "geometry", "geography"}
 }

@@ -20,7 +20,7 @@ Otherwise it shows the connection list.
 .SH OPTIONS
 .TP
 .B \-config \fIpath\fR
-Path to config.toml (default: ~/.config/manydb/config.toml).
+Path to config.toml (default: ~/.config/manydb/config.toml). The file has to exist.
 .TP
 .B \-keys
 Print the key bindings, after config overrides, and exit.
@@ -158,7 +158,8 @@ Success.
 Any error (printed to stderr).
 .TP
 .B 2
-An unknown flag, or a flag whose value is missing or not valid.
+The command line is not valid, and nothing was started: an unknown flag, a flag whose value is missing or not valid, flags
+that do not go together, a flag behind the connection name, a second name, or a \-config file that does not exist.
 .SH SEE ALSO
 The documentation, with every setting of config.toml:
 .br

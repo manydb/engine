@@ -166,8 +166,14 @@ func maskSources(rules []Rule, res *db.Result, dialect, stmt string) {
 			}
 		}
 	}
+	sources, ok := db.ResultSources(dialect, stmt, names)
+	if !ok {
+		hideCols(res, every)
+		res.Message = strings.TrimSpace(res.Message + "\nThe values are not shown: this connection has masked columns, and they cannot be followed through this statement.")
+		return
+	}
 	var cols []int
-	for i, from := range db.ResultSources(dialect, stmt, names) {
+	for i, from := range sources {
 		if slices.ContainsFunc(from, hidden) {
 			cols = append(cols, i)
 		}

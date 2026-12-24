@@ -55,6 +55,7 @@ type fakeSession struct {
 	ulist            []db.User
 	pins             []*pinnedFake
 	reorder          bool                        // Caps().ReorderColumns
+	noTx             bool                        // an engine without transactions
 	plan             func(explain string) string // the answer to an EXPLAIN
 	sharedKey        bool                        // Columns marks the primary key as not unique
 	adminOpts        []map[string]string
@@ -87,7 +88,7 @@ func newFake() *fakeSession {
 }
 
 func (f *fakeSession) Caps() db.Capabilities {
-	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: true, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, ObjectLimit: f.limit}
+	return db.Capabilities{Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Transactions: !f.noTx, ProcessList: true, Editor: orStr(f.editor, "sql"), Dialect: f.dialect, DatabaseNoun: "database", Document: f.document, Users: f.usersOn, ReorderColumns: f.reorder, ObjectLimit: f.limit}
 }
 func (f *fakeSession) ServerInfo() string         { return "Fake 1.0" }
 func (f *fakeSession) Ping(context.Context) error { return nil }

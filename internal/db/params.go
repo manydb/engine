@@ -301,7 +301,7 @@ func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string) (st
 		return v, nil
 	case bareNumber(v) && v[0] != '-':
 		return v, nil
-	case bareNumber(v) && base == "cql": // (-5) is a tuple there
+	case bareNumber(v) && base == "cql": // no brackets, which are a tuple in some places there; the blank keeps "a -:n" from becoming a comment
 		if p.start > 0 && sql[p.start-1] == '-' {
 			return " " + v, nil
 		}
