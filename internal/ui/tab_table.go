@@ -967,7 +967,7 @@ func (t *tableTab) Input(msg tea.Msg) tea.Cmd {
 	case "esc":
 		g.ClearSelection()
 	case "enter": // a popover: cells can hold a whole JSON document
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
 			return t.quickLook()
 		}
 		return editCellInPopover(t.ws, g)
@@ -1019,6 +1019,8 @@ func (t *tableTab) changed(ok bool) tea.Cmd {
 		return t.ws.a.fail(t.readOnly())
 	case len(t.grid.Rows) == 0:
 		return t.ws.a.say("there are no rows")
+	case t.grid.fixed() != nil:
+		return t.ws.a.fail(t.grid.fixed())
 	}
 	return nil // a row marked for deletion
 }
@@ -1112,6 +1114,9 @@ func (t *tableTab) notPasted() error {
 	if !t.grid.Editable {
 		return t.readOnly()
 	}
+	if err := t.grid.fixed(); err != nil && len(t.grid.Rows) > 0 {
+		return err
+	}
 	return errClipEmpty
 }
 
@@ -1160,7 +1165,7 @@ func (t *tableTab) quickLook() tea.Cmd {
 		v = t.grid.shown(t.grid.cur(), t.grid.col)
 	}
 	var save func([]byte) tea.Cmd
-	if t.grid.Editable {
+	if t.grid.Editable && t.grid.fixed() == nil {
 		save = func(b []byte) tea.Cmd { t.grid.SetCell(b); return nil }
 	}
 	t.ws.a.push(t.ws.a.newQuickLookValue(t.grid.Cols[t.grid.col].Name, v, save))
@@ -1605,13 +1610,16 @@ func detailKey(ws *Workspace, g *Grid, key string, look, search func() tea.Cmd) 
 	case "/":
 		return search()
 	case "enter":
-		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted {
+		if !g.Editable || g.cur() == nil || g.cur().State == rowDeleted || g.fixed() != nil {
 			return look()
 		}
 		return editFieldInPopover(ws, g)
 	case "p", "m": // PRETTY / MINIFY the JSON field in every selected row
 		if !g.Editable {
 			return ws.a.fail(fmt.Errorf("read-only: PRETTY / MINIFY stage an edit"))
+		}
+		if err := g.fixed(); err != nil {
+			return ws.a.fail(err)
 		}
 		n := g.MapColumn(func(v any) (any, bool) { return reformatJSON(v, key == "p") })
 		if n == 0 {
@@ -1985,7 +1993,7 @@ func (g *Grid) enterDoes(editable bool) string {
 	if g.cur() == nil {
 		return ""
 	}
-	return enterOn(editable && g.cur().State != rowDeleted)
+	return enterOn(editable && g.cur().State != rowDeleted && g.fixed() == nil)
 }
 
 func enterOn(editable bool) string {

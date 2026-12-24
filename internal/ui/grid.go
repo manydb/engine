@@ -429,10 +429,36 @@ func sameValue(a, b any) bool {
 	return db.FormatValue(a) == db.FormatValue(b)
 }
 
+// fixed says why the cursor cell takes no value although the rows can be edited, nil when it takes one.
+func (g *Grid) fixed() error {
+	if g.col < len(g.Cols) && g.Cols[g.col].Computed {
+		return fmt.Errorf("%s is a generated column: the server computes its value", g.Cols[g.col].Name)
+	}
+	return nil
+}
+
+// beside is the cell that Tab goes to from the cursor (dir 1) or shift+tab (-1), wrapping to the neighbouring row at the ends;
+// generated columns are passed over. ok is false at the end of the rows.
+func (g *Grid) beside(dir int) (r, c int, ok bool) {
+	r, c = g.row, g.col
+	for range g.Cols {
+		switch c += dir; {
+		case c >= len(g.Cols):
+			c, r = 0, r+1
+		case c < 0:
+			c, r = len(g.Cols)-1, r-1
+		}
+		if !g.Cols[c].Computed {
+			break
+		}
+	}
+	return r, c, r >= 0 && r < len(g.Rows)
+}
+
 // SetCell writes v into the cursor cell (pending until commit). Returns false when not editable.
 func (g *Grid) SetCell(v any) bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return false
 	}
 	g.snapshot()
@@ -451,7 +477,7 @@ func (g *Grid) SetCell(v any) bool {
 // is selected): one pending change per row, one undo step. fn returns false to leave a row alone.
 // Returns how many rows changed.
 func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
-	if !g.Editable || g.col >= len(g.Cols) {
+	if !g.Editable || g.col >= len(g.Cols) || g.Cols[g.col].Computed {
 		return 0
 	}
 	type hit struct {
@@ -512,7 +538,7 @@ func (g *Grid) MoveField(dc int) {
 
 func (g *Grid) StartEdit() bool {
 	r := g.cur()
-	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(r.Cur) {
+	if r == nil || !g.Editable || r.State == rowDeleted || g.col >= len(r.Cur) || g.fixed() != nil {
 		return false
 	}
 	text := ""
@@ -1769,7 +1795,7 @@ func (g *Grid) PasteRows(data [][]any) bool {
 		dirty := map[int]bool{}
 		for c := range cur {
 			cur[c] = db.Default
-			if c < len(rec) && rec[c] != db.Default {
+			if c < len(rec) && rec[c] != db.Default && !g.Cols[c].Computed {
 				cur[c], dirty[c] = clipValue(rec[c]), true
 			}
 		}
@@ -1789,6 +1815,13 @@ func (g *Grid) PasteCells(data [][]any) bool {
 		return false
 	}
 	r0, c0, _, _ := g.selection()
+	wide := 0
+	for _, rec := range data {
+		wide = max(wide, len(rec))
+	}
+	if !slices.ContainsFunc(g.Cols[min(c0, len(g.Cols)):min(c0+wide, len(g.Cols))], func(c gridCol) bool { return !c.Computed }) {
+		return false
+	}
 	g.snapshot()
 	for i, rec := range data {
 		r := r0 + i
@@ -1799,6 +1832,9 @@ func (g *Grid) PasteCells(data [][]any) bool {
 			c := c0 + j
 			if c >= len(g.Cols) {
 				break
+			}
+			if g.Cols[c].Computed {
+				continue
 			}
 			row := g.own(r)
 			v := clipValue(f)
@@ -1990,7 +2026,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 		}
 		raw := db.FormatValue(row.Cur[c]) // not cellText: that folds line breaks
 		if v, ok := s.replaceIn(raw, with); ok && v != raw {
-			if s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
+			if g.Cols[c].Computed || s.Col == "" && (g.Cols[c].PK || !textual(g.Cols[c].Type)) {
 				skipped++
 				return
 			}

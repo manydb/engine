@@ -1164,11 +1164,11 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 	case "y":
 		return t.copyOut(g.CopyRows(FmtPlain, "result"), "rows")
 	case "e":
-		if g.Editable {
-			g.StartEdit()
+		if g.Editable && !g.StartEdit() && g.fixed() != nil {
+			return t.ws.a.fail(g.fixed())
 		}
 	case "enter":
-		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted {
+		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted && g.fixed() == nil {
 			return editCellInPopover(t.ws, g)
 		}
 		return t.resultOnly("quick_look")
