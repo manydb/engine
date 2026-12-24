@@ -218,7 +218,7 @@ func (r *Record) read(ctx context.Context, sess db.Session, missing string, keyO
 				keys, want = append(keys, k), append(want, row)
 			}
 		}
-		got, err := fetch(ctx, sess, ref, keys)
+		got, err := fetch(ctx, sess, ref, cols, keys)
 		for i, row := range want {
 			switch {
 			case got[i] != nil:
@@ -286,7 +286,7 @@ func unread(ctx context.Context) string {
 
 // fetch reads the row of every key (all of one table, all with the same columns). out[i] is nil when keys[i] was not
 // found; on an error the rows read so far are kept.
-func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyVal) (out []map[string]any, err error) {
+func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, cols []db.Column, keys [][]db.KeyVal) (out []map[string]any, err error) {
 	out = make([]map[string]any, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -310,7 +310,7 @@ func fetch(ctx context.Context, sess db.Session, ref db.ObjRef, keys [][]db.KeyV
 				fs.Filters = append(fs.Filters, db.EqualFilter(dialect, kv))
 			}
 		}
-		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Limit: len(part) + 1, Key: names, AsStored: true})
+		res, err := sess.Rows(ctx, db.RowQuery{ObjRef: ref, Filters: fs, Columns: db.WholeColumns(cols), Limit: len(part) + 1, Key: names, AsStored: true})
 		if err != nil {
 			return out, err
 		}

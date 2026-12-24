@@ -120,7 +120,7 @@ func (w *Workspace) exportAction() tea.Cmd {
 		} else if w.meta[*ref] == nil {
 			label += ", if any"
 		}
-		if len(names) > 0 || w.meta[*ref] == nil && w.caps.Dialect == "oracle" {
+		if len(names) > 0 || w.meta[*ref] == nil && mayHideColumns(w.caps.Dialect) {
 			fields = append(fields, formField{Key: "invisible", Label: label, Kind: fBool, Show: func(v map[string]string) bool { return v["page"] != "true" }})
 		}
 	}
@@ -186,6 +186,9 @@ func (w *Workspace) exportAction() tea.Cmd {
 	w.a.push(f)
 	return nil
 }
+
+// mayHideColumns: the engine has INVISIBLE columns, which SELECT * and so an export leave out unless asked.
+func mayHideColumns(dialect string) bool { return dialect == "oracle" || dialect == "mysql" }
 
 // expandPath lets the File field hold a pattern: {connection} {database} {table} {tag} {date} {time} in the
 // file name part are expanded (the folder is kept as typed).
