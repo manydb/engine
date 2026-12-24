@@ -44,7 +44,7 @@ var engine = &sqlbase.Engine{
 		Schemas: true, Indexes: true, Triggers: true, ForeignKeys: true, Views: true, Functions: true, Sequences: true,
 		Transactions: true, ProcessList: true, RenameDB: true,
 		Editor: "sql", Dialect: "mssql", DatabaseNoun: "database", Explain: "none",
-		Types: strings.Fields("int bigint smallint tinyint bit decimal(18,2) money float real char(10) varchar(255) varchar(max) nchar(10) nvarchar(255) nvarchar(max) date time datetime datetime2 datetimeoffset uniqueidentifier binary(16) varbinary(max) xml"),
+		Types: strings.Fields("bigint int smallint tinyint bit decimal(18,2) money float real char(10) varchar(255) varchar(max) nchar(10) nvarchar(255) nvarchar(max) date time datetime datetime2 datetimeoffset uniqueidentifier binary(16) varbinary(max) xml"),
 	},
 	Dialect:     dialect,
 	Databases:   databases,

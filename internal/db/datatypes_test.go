@@ -35,3 +35,12 @@ func TestDataTypesOf(t *testing.T) {
 		t.Error("mongo has no types")
 	}
 }
+
+// Both UIs take the first type for the id of a new table: a tinyint ends at 127, and an id of 300 in a UInt8 is stored as 44.
+func TestFirstTypeHoldsIDs(t *testing.T) {
+	for d, want := range map[string]string{"postgres": "bigint", "mysql": "bigint", "clickhouse": "UInt64"} {
+		if got := DefaultTypes(d); got[0] != want {
+			t.Errorf("%s: %s", d, got[0])
+		}
+	}
+}
