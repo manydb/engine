@@ -257,6 +257,7 @@ func (s *Server) importStart(ss *session, r *http.Request) (any, error) {
 		title = "Run a SQL file"
 	}
 	j := &job{kind: "import", title: title}
+	o.Note = j.noted
 	start := time.Now()
 	id := ss.startJob(j, func(ctx context.Context) error {
 		defer cleanup()
