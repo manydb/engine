@@ -129,7 +129,8 @@ func (s *session) columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 					c.Extra = "serial"
 				}
 			}
-			if !hidden[c.Name] {
+			own := false
+			if own, c.Invisible = hidden[c.Name]; !own {
 				out = append(out, c)
 			}
 			return nil
@@ -148,6 +149,11 @@ func (s *session) Columns(ctx context.Context, ref db.ObjRef) ([]db.Column, erro
 	fks, err := s.ForeignKeys(ctx, ref)
 	if err != nil {
 		return nil, err
+	}
+	for i := range cols {
+		if cols[i].Invisible { // here the driver goes by the flag alone
+			cols[i].Extra = strings.TrimSpace(cols[i].Extra + " " + db.NotVisible)
+		}
 	}
 	for i := range fks {
 		for _, name := range fks[i].Columns {
@@ -589,6 +595,9 @@ func (s *session) tableDDL(ctx context.Context, ref db.ObjRef, qn string) (strin
 	}
 	for _, c := range cons {
 		if s.crdb && strings.HasPrefix(c, "CONSTRAINT check_crdb_internal_") { // it comes with its hash-sharded index
+			continue
+		}
+		if m := crdbRowidKey.FindStringSubmatch(c); s.crdb && m != nil && crdbNoKey(&db.TableDef{Columns: cols}, m[1:]) {
 			continue
 		}
 		parts = append(parts, "  "+c)

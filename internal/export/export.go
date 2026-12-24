@@ -38,7 +38,7 @@ type Options struct {
 	Format    Format
 	CSV       config.CSV
 	Columns   []string // subset to write; empty = all
-	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle, MySQL)
+	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle, MySQL, CockroachDB)
 	Gzip      bool     // wrap the writer in gzip (csv/json/sql only)
 	Table     string   // for sql INSERTs / xlsx sheet name
 	Schema    string   // sql only: qualifies Table
@@ -844,7 +844,7 @@ func (e *sqlEnc) columns(cols []db.Column, want []string) ([]string, error) {
 			}
 			e.shown[c.Name] = c.Type
 		}
-		if e.d.Name == "postgres" && (c.Extra == "serial" || strings.HasSuffix(c.Extra, "AS IDENTITY")) {
+		if x, _ := c.Own(); e.d.Name == "postgres" && (x == "serial" || strings.HasSuffix(x, "AS IDENTITY")) {
 			e.seq = append(e.seq, c.Name)
 		}
 		out = append(out, c.Name)

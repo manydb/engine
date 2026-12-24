@@ -506,7 +506,7 @@ func (w *Workspace) executeLosing(tabs []*tableTab, tab tabber, sess db.Session,
 			return w.a.fail(errors.New("nothing was sent: " + why))
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		run := &applyRun{tab: tab, cancel: cancel}
+		run := &applyRun{tab: tab, cancel: cancel, began: time.Now()}
 		w.applying, w.apply = true, run
 		// a MySQL pin runs the batch without a BEGIN of its own (it would commit the user's transaction), so it is not atomic
 		id, atomic := w.id, w.caps.Transactions && !(sess != w.sess && w.caps.Dialect == "mysql")
@@ -534,6 +534,7 @@ type applyRun struct {
 	cancel  context.CancelFunc
 	atomic  bool // a cancel leaves nothing behind
 	stopped bool // the user cancelled it
+	began   time.Time
 }
 
 // frozen reports whether t takes no edits because statements are being sent: the reload after them would wipe what is typed.
@@ -767,6 +768,11 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 	switch m := msg.(type) {
 	case applyDoneMsg:
 		stopped, edits := w.apply != nil && w.apply.stopped, w.apply != nil && w.apply.tab != nil
+		var from tabber
+		var began time.Time
+		if edits {
+			from, began = w.apply.tab, w.apply.began
+		}
 		w.applying, w.apply = false, nil
 		if strings.HasPrefix(w.a.toast, stillSending) || strings.HasPrefix(w.a.toast, "a change is still being sent") {
 			w.a.toast = "" // it no longer is
@@ -793,8 +799,12 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 				title = savedTitle(saved, edits)
 			} else if !m.atomic {
 				title = "Statement failed (earlier statements in the batch may have been applied)"
+			} else if db.Stale(m.err) != nil {
+				title = "Nothing was committed: the row is not as it was loaded"
 			}
-			w.a.errorDialog(title, m.err)
+			if !w.offerReload(from, title, m.err, began) {
+				w.a.errorDialog(title, m.err)
+			}
 		}
 		if m.then != nil {
 			return tea.Batch(note, m.then(m.err)), true

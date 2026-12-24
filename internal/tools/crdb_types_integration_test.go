@@ -95,3 +95,44 @@ func TestTypesAcrossServers(t *testing.T) {
 		}
 	}
 }
+
+// #979: a NOT VISIBLE column was in neither side: the plan did not name it, and a copy did not have it.
+func TestCockroachNotVisibleColumns(t *testing.T) {
+	s, ctx := openURL(t, "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable"), context.Background()
+	const a, b = "qa_differ_nv_a", "qa_differ_nv_b"
+	made := func(schema, ddl string) {
+		runScript(t, s, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; CREATE SCHEMA "+schema)
+		t.Cleanup(func() { s.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE", 0) })
+		if err := s.(db.SchemaSetter).SetSchema(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+		runScript(t, s, ddl)
+	}
+	const same = "CREATE TABLE t (id int PRIMARY KEY, h int NOT VISIBLE, g int AS (id * 2) STORED NOT VISIBLE); CREATE TABLE nokey (x int, h int NOT VISIBLE)"
+	made(a, same)
+	made(b, same)
+	if sts, left := compared(t, s, schemaOf(t, s, a), schemaOf(t, s, b)); len(sts)+len(left) > 0 {
+		t.Errorf("a copy differs: %q %q", texts(sts), left)
+	}
+	made(b, "CREATE TABLE t (id int PRIMARY KEY, h int, g int AS (id * 2) STORED, n int NOT VISIBLE DEFAULT 3); CREATE TABLE nokey (x int, h int NOT VISIBLE); CREATE TABLE fresh (id int PRIMARY KEY, h int NOT VISIBLE)")
+	m := thereAndBack(t, s, s, a, b)
+	up := strings.Join(texts(statements(m.Up)), "\n")
+	for _, want := range []string{`"h" SET VISIBLE`, `"g" SET VISIBLE`, `ADD COLUMN "n" INT8 NOT VISIBLE DEFAULT 3`, `"h" INT8 NOT VISIBLE`} {
+		if !strings.Contains(up, want) {
+			t.Errorf("no %s in\n%s", want, up)
+		}
+	}
+	if len(m.Left) > 0 || strings.Contains(up, "nokey") {
+		t.Errorf("%s\nleft out %s", up, m.Left)
+	}
+
+	// PostgreSQL has no such columns: they are compared, and made there, as ordinary ones
+	pg := pgPair(t, "CREATE TABLE t (id bigint PRIMARY KEY, h bigint)", "")
+	made(b, "CREATE TABLE t (id int PRIMARY KEY, h int NOT VISIBLE); CREATE TABLE fresh (id int PRIMARY KEY, h int NOT VISIBLE)")
+	if sts, left := compared(t, pg, schemaOf(t, pg, "diff_from"), schemaOf(t, s, b)); len(sts) != 1 || len(left) > 0 || strings.Contains(sts[0].Text, "VISIBLE") {
+		t.Errorf("on PostgreSQL: %q %q", texts(sts), left)
+	}
+	if sts, left := compared(t, s, schemaOf(t, s, b), schemaOf(t, pg, "diff_from")); strings.Contains(strings.Join(texts(sts), "\n"), "VISIBLE") || len(left) > 0 {
+		t.Errorf("on CockroachDB: %q %q", texts(sts), left)
+	}
+}

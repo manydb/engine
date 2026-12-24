@@ -43,9 +43,10 @@ type resultView struct {
 	follows bool       // not the first result of its statement
 	msgView bool       // show the message lines (notices, status) instead of the rows
 
-	cols       []db.Column // of ref
-	on         [2]string   // the database and schema that a bare table name was looked up in (readOn)
-	otherNames bool        // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
+	cols       []db.Column  // of ref
+	on         [2]string    // the database and schema that a bare table name was looked up in (readOn)
+	keep       []pendingRow // edits of the result that this one replaces, for when its rows can be edited (reloadKeeping)
+	otherNames bool         // read where a table name can mean another table than on the workspace (see queryTab.otherNames)
 }
 
 type queryTab struct {
@@ -88,6 +89,7 @@ type queryTab struct {
 	replace  int  // >= 0: the next result replaces this index instead of starting a new set
 	closed   bool
 	grow     bool              // the run behind replace is a load more of an editable result: its new rows are added (regrown)
+	keep     bool              // the re-run in place of result replace gets its pending edits
 	more     bool              // the re-run in place of result replace is a load more
 	override int               // row limit for the next fetch (load more); 0 = t.limit
 	edFind   string            // last editor search text
@@ -605,7 +607,7 @@ func (t *queryTab) startOver(stmts []db.Stmt, lost []*resultView) tea.Cmd {
 			keep = append(keep, r)
 		}
 	}
-	t.replace, t.more, t.grow, t.sum = -1, false, false, nil
+	t.replace, t.more, t.grow, t.keep, t.sum = -1, false, false, false, nil
 	if len(stmts) > summaryOver {
 		t.sum = &batchSummary{total: len(stmts)}
 	}
@@ -739,7 +741,7 @@ func (t *queryTab) Cancel() tea.Cmd {
 	t.queue = nil
 	t.batch++ // late results of the cancelled statement are dropped
 	t.running = false
-	t.override, t.replace, t.more, t.grow = 0, -1, false, false
+	t.override, t.replace, t.more, t.grow, t.keep = 0, -1, false, false, false
 	t.status = "cancelled"
 	return tea.Batch(t.closeSlowPrompt(), t.own(func() tea.Cmd { return t.ws.a.say("query cancelled") }))
 }
@@ -784,7 +786,7 @@ func (t *queryTab) handleMsg(msg tea.Msg) tea.Cmd {
 	case explainMsg:
 		return t.showExplain(m)
 	case resultColsMsg:
-		t.applyResultCols(m)
+		return t.applyResultCols(m)
 	case wholeResultMsg:
 		return t.duplicateWhole(m)
 	case colsLoadedMsg:
@@ -861,9 +863,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		}
 	}
 	if t.replace >= 0 && t.replace < len(t.res) { // a committed result is refreshed in place
-		old, more := t.res[t.replace], t.more
-		t.more = false
-		if more && m.err != nil { // the rows that are there stay
+		old, more, keep := t.res[t.replace], t.more, t.keep
+		t.more, t.keep = false, false
+		if (more || keep) && m.err != nil { // the rows that are there stay
 			t.running, t.queue, t.rc, t.override, t.replace = false, nil, t.replace, 0, -1
 			t.cancel()
 			return tea.Batch(t.closeSlowPrompt(), t.ws.a.fail(m.err))
@@ -876,6 +878,9 @@ func (t *queryTab) statementDone(m queryDoneMsg) tea.Cmd {
 		old.closeCursor()
 		if rv.limit, t.override = t.override, 0; old.page > 0 {
 			rv.page = old.page
+		}
+		if keep && old.grid != nil {
+			rv.keep = old.grid.pendingRows()
 		}
 		if old.grid != nil && rv.grid != nil {
 			if spots := old.grid.landing(); spots != nil && len(old.grid.Cols) == len(rv.grid.Cols) {
@@ -1164,11 +1169,11 @@ func (t *queryTab) resultsInput(msg tea.Msg) tea.Cmd {
 	case "y":
 		return t.copyOut(g.CopyRows(FmtPlain, "result"), "rows")
 	case "e":
-		if g.Editable {
-			g.StartEdit()
+		if g.Editable && !g.StartEdit() && g.fixed() != nil {
+			return t.ws.a.fail(g.fixed())
 		}
 	case "enter":
-		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted {
+		if g.Editable && g.cur() != nil && g.cur().State != rowDeleted && g.fixed() == nil {
 			return editCellInPopover(t.ws, g)
 		}
 		return t.resultOnly("quick_look")

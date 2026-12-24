@@ -32,16 +32,40 @@ func crdbVersion(full string) string {
 	return full
 }
 
-// crdbHidden names the NOT VISIBLE columns (the implicit rowid of a table without a primary key): SELECT *
-// does not return them, so listing them would offer a key the grid never has.
+// crdbHidden names the columns that SELECT * does not return, true for those that the server made itself: listing the implicit
+// rowid of a table without a primary key would offer a key the grid never has. The others the user made NOT VISIBLE.
 func (s *session) crdbHidden(ctx context.Context, ref db.ObjRef) (map[string]bool, error) {
-	names, err := s.strings(ctx, `SELECT column_name::text FROM information_schema.columns
-		WHERE table_schema = $1 AND table_name = $2 AND is_hidden = 'YES'`, ref.Schema, ref.Name)
 	m := map[string]bool{}
-	for _, n := range names {
-		m[n] = true
-	}
+	err := s.query(ctx, `SELECT column_name::text, coalesce(column_default, '')::text FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = $2 AND is_hidden = 'YES'`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		var name, def string
+		err := r.Scan(&name, &def)
+		m[name] = crdbOwn(name, def)
+		return err
+	})
 	return m, err
+}
+
+var (
+	crdbRowid    = regexp.MustCompile(`^rowid(_\d+)?$`) // rowid_1 where the table has a rowid of the user's
+	crdbRowidKey = regexp.MustCompile(` PRIMARY KEY \((rowid(?:_\d+)?) ASC\)$`)
+)
+
+// crdbOwn: the server made this hidden column: the key of a table without one, the shard of an index, the expiration of
+// row-level TTL, the region of a REGIONAL BY ROW table.
+func crdbOwn(name, def string) bool {
+	return crdbRowid.MatchString(name) && def == "unique_rowid()" || strings.HasPrefix(name, "crdb_internal_") || name == "crdb_region" && strings.Contains(def, "gateway_region()")
+}
+
+// crdbVisible takes NOT VISIBLE, as Columns and the structure editor write it, out of Extra: the planner goes by Invisible.
+// PostgreSQL has no such columns.
+func crdbVisible(cols []db.Column, crdb bool) []db.Column {
+	cols = slices.Clone(cols)
+	for i := range cols {
+		extra, hidden := cols[i].Own()
+		cols[i].Extra, cols[i].Invisible = extra, hidden && crdb
+	}
+	return cols
 }
 
 // crdbViewDef is the column list and the query of a view. pg_get_viewdef gives numbers for sequences and for the values
@@ -655,6 +679,11 @@ func crdbBase(typ string) (base, rest string) {
 	return typ[:n], typ[n:]
 }
 
+// crdbNoKey: pk is the key that the server gave a table without one, a hidden column that t does not list.
+func crdbNoKey(t *db.TableDef, pk []string) bool {
+	return len(pk) == 1 && crdbRowid.MatchString(pk[0]) && !isColumn(t, pk[0])
+}
+
 // crdbInFK is a foreign key of another table to the one that is rebuilt.
 type crdbInFK struct {
 	table, name, def string
@@ -663,8 +692,7 @@ type crdbInFK struct {
 
 var crdbWithRe = regexp.MustCompile(`(\w+) = `)
 
-// crdbNotCarried names what SHOW CREATE TABLE holds and a rebuild cannot put on the new table. A hidden column is one:
-// its values would be gone.
+// crdbNotCarried names what SHOW CREATE TABLE holds and a rebuild cannot put on the new table.
 func crdbNotCarried(create string) []string {
 	var out []string
 	for _, line := range strings.Split(create, "\n") {
@@ -703,7 +731,7 @@ func crdbNotCarried(create string) []string {
 				out = append(out, what)
 			}
 		case strings.HasPrefix(line, "\t") && name != "rowid" && !strings.HasPrefix(name, "crdb_internal_"): // a column
-			for _, w := range []string{"NOT VISIBLE", "ON UPDATE", "COLLATE"} {
+			for _, w := range []string{"ON UPDATE", "COLLATE"} {
 				if strings.Contains(l, " "+w+" ") {
 					out = append(out, w+" of the column "+name)
 				}
@@ -739,7 +767,7 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 			d.pkName = name
 		}
 		switch {
-		case kind == "p" && !slices.Equal(cols, []string{"rowid"}) || kind == "p" && slices.ContainsFunc(t.Columns, func(c db.Column) bool { return c.Name == "rowid" }):
+		case kind == "p" && !crdbNoKey(t, cols):
 			d.pk = def
 		case kind == "c" && !slices.ContainsFunc(cols, crdbShard):
 			d.checks = append(d.checks, [2]string{name, def})
@@ -979,7 +1007,7 @@ func (s *session) crdbRebuild(o, n *db.TableDef) ([]db.Statement, error) {
 	}
 	if pk := pkOf(n); d.pk != "" && slices.Equal(pk, pkOf(o)) && !renamed(pk) { // as it was: its order and hash sharding too
 		parts = append(parts, "  CONSTRAINT "+ident(o.Name+"_pkey")+" "+d.pk)
-	} else if d.pk == "" && slices.Equal(pk, []string{"rowid"}) { // hidden, and made again by the server
+	} else if d.pk == "" && crdbNoKey(o, pk) { // hidden, and made again by the server
 	} else if len(pk) > 0 {
 		parts = append(parts, "  CONSTRAINT "+ident(o.Name+"_pkey")+" PRIMARY KEY ("+quoteList(pk)+")")
 	}

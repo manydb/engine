@@ -113,6 +113,9 @@ var engine = &sqlbase.Engine{
 			return nil
 		},
 		FixedExtra: func(extra string) string {
+			if strings.HasPrefix(extra, "AS ") { // whether it is stored can change
+				return strings.TrimSuffix(extra, persisted)
+			}
 			_, rest := columnProps(db.Column{Extra: extra})
 			return rest
 		},
@@ -146,9 +149,18 @@ func columnProps(c db.Column) (props, rest string) {
 	return props, strings.Join(strings.Fields(rest), " ")
 }
 
+const persisted = " PERSISTED" // behind the expression of a computed column whose values are stored
+
 // alterColumn sets type and NULL together, "" when neither changes. ALTER COLUMN drops every property of the column that it
 // does not repeat (columnProps).
 func alterColumn(tbl string, old, new db.Column) string {
+	if strings.HasPrefix(old.Extra, "AS ") {
+		was, is := strings.HasSuffix(old.Extra, persisted), strings.HasSuffix(new.Extra, persisted)
+		if was == is {
+			return ""
+		}
+		return "ALTER TABLE " + tbl + " ALTER COLUMN " + q(new.Name) + map[bool]string{true: " ADD", false: " DROP"}[is] + persisted
+	}
 	was, _ := columnProps(old)
 	props, _ := columnProps(new)
 	if strings.EqualFold(strings.TrimSpace(old.Type), strings.TrimSpace(new.Type)) && old.Nullable == new.Nullable && was == props {

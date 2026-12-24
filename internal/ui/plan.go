@@ -220,6 +220,9 @@ func (w *Workspace) planned(m plannedMsg) tea.Cmd {
 	} else if why := p.stale(); why != "" {
 		return w.a.fail(errors.New("nothing was sent: " + why))
 	}
+	if m.err != nil && p.tab != nil && w.offerReload(p.tab, "Not sent: the row is not as it was loaded", m.err, p.began) {
+		return nil
+	}
 	var moved *tableMoved
 	if m.err != nil && !errors.As(m.err, &moved) {
 		return w.a.fail(m.err)

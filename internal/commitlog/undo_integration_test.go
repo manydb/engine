@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"os"
+	osexec "os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +57,8 @@ func TestUndoOnServers(t *testing.T) {
 			[]string{`INSERT INTO T (id,txt,n,b,by1,ts,j,hid) VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', 'it''s \\ NULL', 12345678901234567890.0123456789, b'101', X'00ff', '2026-01-02 03:04:05.678901', '{"k": [1, null]}', 7)`, `INSERT INTO T (id) VALUES ('00000000-0000-0000-0000-000000000001')`},
 			"id", "txt", "00000000-0000-0000-0000-000000000009"},
 		{"cockroach", "MANYDB_TEST_URL_COCKROACH", "cockroachdb://root@127.0.0.1:56257/defaultdb?sslmode=disable",
-			`CREATE TABLE T (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, txt text, n numeric(30,10), by bytea, tz timestamptz, j jsonb, a int[], u uuid, up text AS (upper(txt)) STORED)`,
-			[]string{`INSERT INTO T (txt,n,by,tz,j,a,u) VALUES ('it''s \ NULL', 12345678901234567890.0123456789, '\x00ff', '2026-01-02 03:04:05.678901+05:30', '{"k": [1, null]}', '{1,NULL,3}', '6f9619ff-8b86-d011-b42d-00c04fc964ff')`, `INSERT INTO T (txt) VALUES (NULL)`},
+			`CREATE TABLE T (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, txt text, n numeric(30,10), by bytea, tz timestamptz, j jsonb, a int[], u uuid, hid int NOT VISIBLE, up text AS (upper(txt)) STORED)`,
+			[]string{`INSERT INTO T (txt,n,by,tz,j,a,u,hid) VALUES ('it''s \ NULL', 12345678901234567890.0123456789, '\x00ff', '2026-01-02 03:04:05.678901+05:30', '{"k": [1, null]}', '{1,NULL,3}', '6f9619ff-8b86-d011-b42d-00c04fc964ff', 7)`, `INSERT INTO T (txt) VALUES (NULL)`},
 			"id", "txt", nil},
 		{"duckdb", "MANYDB_TEST_URL_DUCKDB", "", // a file: always there
 			`CREATE TABLE T (id BLOB PRIMARY KEY, txt VARCHAR, n DECIMAL(30,10), f DOUBLE, b BOOLEAN, ts TIMESTAMP, d DATE)`,
@@ -76,6 +77,8 @@ func TestUndoOnServers(t *testing.T) {
 				if conn, err = config.ParseURL(url); err != nil {
 					t.Fatal(err)
 				}
+			} else if _, err := osexec.LookPath("duckdb"); err != nil {
+				t.Skip("the duckdb command-line tool is not installed")
 			}
 			d, err := db.Lookup(conn.Driver)
 			if err != nil {
@@ -85,6 +88,9 @@ func TestUndoOnServers(t *testing.T) {
 			defer cancel()
 			s, err := d.Open(ctx, conn, nil)
 			if err != nil {
+				if url == "" { // no server that could be down
+					t.Fatal(err)
+				}
 				t.Skipf("%s: %v", c.name, err)
 			}
 			defer s.Close()
