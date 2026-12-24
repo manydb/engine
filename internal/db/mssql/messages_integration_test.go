@@ -31,7 +31,7 @@ func TestIntegrationMessages(t *testing.T) {
 			{"PRINT N'é 漢'; UPDATE books SET price = price WHERE id = 1", "1 row affected\né 漢", 0},
 			{"SELECT 1 AS a", "", 1},
 			{"EXEC say 7", "got 7\ndone", 1},
-			{"PRINT 'a'; SELECT 1 AS a; PRINT 'b'; SELECT 2 AS b; PRINT 'c'", "a\nb\nc", 1},
+			{"BEGIN PRINT 'a'; SELECT 1 AS a; PRINT 'b'; SELECT 2 AS b; PRINT 'c'; END", "a\nb\nc", 1},
 			{"DECLARE @t table (a int); PRINT 'x'; INSERT @t VALUES (1), (2)", "2 rows affected\nx", 0},
 		} {
 			res, err := s.Exec(ctx, c.stmt, 10)
