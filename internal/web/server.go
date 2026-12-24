@@ -244,7 +244,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(v)
+	encodeJSON(w, v)
 }
 
 // devOrigins is the explicit allow-list in MANYDB_DEV_ORIGIN (comma separated origins such as
@@ -430,18 +430,26 @@ var gzipWriters = sync.Pool{New: func() any { zw, _ := gzip.NewWriterLevel(io.Di
 // 10,000-row result 1.4 MB against 0.3 MB). An answer that fits one packet is sent as it is.
 func writeJSONGzip(w http.ResponseWriter, v any) {
 	var b bytes.Buffer
-	json.NewEncoder(&b).Encode(v)
+	res, _ := v.(resultJSON)
+	large := valueBytes(res.rows, res.Docs) > 1<<20 // compressed as it is written, never whole in memory
+	if !large {
+		encodeJSON(&b, v)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Vary", "Accept-Encoding")
-	if b.Len() < 1024 {
+	if !large && b.Len() < 1024 {
 		w.Write(b.Bytes())
 		return
 	}
 	w.Header().Set("Content-Encoding", "gzip")
 	zw := gzipWriters.Get().(*gzip.Writer)
 	zw.Reset(w)
-	zw.Write(b.Bytes())
+	if large {
+		encodeJSON(zw, v)
+	} else {
+		zw.Write(b.Bytes())
+	}
 	zw.Close()
 	gzipWriters.Put(zw)
 }

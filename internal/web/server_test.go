@@ -20,6 +20,7 @@ import (
 type fakeSess struct {
 	plan func(explain string) string // the answer to an EXPLAIN
 	db.Session
+	docs    string // each row's document
 	applied [][]db.Statement
 	changes []db.Change
 	execs   []string
@@ -86,10 +87,14 @@ func (f *fakeSess) Rows(_ context.Context, q db.RowQuery) (*db.Result, error) {
 	if q.ObjRef.Name == "d2" {
 		return &db.Result{Columns: []db.ResultColumn{{Name: "id"}, {Name: "name"}}, Rows: [][]any{{int64(1), "ann2"}, {int64(2), nil}}, HasRows: true}, nil
 	}
+	var docs []string
+	if f.docs != "" {
+		docs = []string{f.docs, f.docs, f.docs}
+	}
 	return &db.Result{
 		Columns: []db.ResultColumn{{Name: "id", Type: "int"}, {Name: "name", Type: "text"}},
 		Rows:    [][]any{{int64(1), "ann"}, {int64(2), nil}, {int64(3), []byte{0xde, 0xad}}},
-		HasRows: true,
+		HasRows: true, Docs: docs,
 	}, nil
 }
 func (f *fakeSess) Exec(ctx context.Context, stmt string, limit int) (*db.Result, error) {
