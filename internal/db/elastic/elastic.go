@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -279,6 +281,7 @@ func (s *session) Objects(ctx context.Context, _ string) ([]db.Object, error) {
 type field struct {
 	name, typ string
 	keyword   string // the keyword sub-field a text field can be compared and sorted by
+	noExists  bool   // a binary field without doc values: no index and no query says whether it has a value
 	above     int    // values longer than this are not in it, or in the keyword field itself (ignore_above); 0 = no limit
 }
 
@@ -294,16 +297,30 @@ func (f field) exact() string {
 type meta struct {
 	fields []field
 	by     map[string]field
-	index  string // the index it belongs to; "" when there are several
+	index  string   // the index it belongs to; "" when there are several
+	nested []string // the paths of the nested fields, at any depth: their objects are hidden documents that only a nested query reaches
 }
 
 type property struct {
-	Type   string `json:"type"`
-	Above  int    `json:"ignore_above"`
+	Type   string              `json:"type"`
+	Above  int                 `json:"ignore_above"`
+	Values bool                `json:"doc_values"`
+	Inner  map[string]property `json:"properties"`
 	Fields map[string]struct {
 		Type  string `json:"type"`
 		Above int    `json:"ignore_above"`
 	} `json:"fields"`
+}
+
+// nestedPaths lists the nested fields at name and below it.
+func (p property) nestedPaths(name string) (out []string) {
+	if p.Type == "nested" {
+		out = append(out, name)
+	}
+	for _, k := range slices.Sorted(maps.Keys(p.Inner)) {
+		out = append(out, p.Inner[k].nestedPaths(name+"."+k)...)
+	}
+	return out
 }
 
 func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
@@ -338,7 +355,12 @@ func (s *session) loadMeta(ctx context.Context, index string) (*meta, error) {
 			if err := json.Unmarshal(p.val, &pr); err != nil || pr.Type == "alias" { // an alias has no value of its own in the document
 				continue
 			}
-			f := field{name: p.key, typ: pr.Type, above: pr.Above}
+			for _, path := range pr.nestedPaths(p.key) {
+				if !slices.Contains(m.nested, path) {
+					m.nested = append(m.nested, path)
+				}
+			}
+			f := field{name: p.key, typ: pr.Type, above: pr.Above, noExists: pr.Type == "binary" && !pr.Values}
 			if f.typ == "" {
 				f.typ = "object"
 			}

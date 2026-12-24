@@ -1794,3 +1794,15 @@ func TestUntypedColumn(t *testing.T) {
 		t.Error("only a loaded column that has no type may stay without one")
 	}
 }
+
+// Enter on a cell of the structure that has no editor of its own opens the form of the column.
+func TestEnterOnTheExtraOfAColumn(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.openCustomers()
+	h.run("show_structure")
+	h.a.ws().tab().(*tableTab).editGrid().GoCol(scExtra, false)
+	h.press("enter")
+	h.want("Column id")
+	h.want("Extra")
+}
