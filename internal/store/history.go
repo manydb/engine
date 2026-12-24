@@ -36,13 +36,21 @@ type HistoryEntry struct {
 	Original string `json:"orig,omitempty"` // the rows before a commit when log_original_values is on: commitlog.Record as JSON (a CSV in entries of older versions)
 }
 
-// History is one JSONL file per connection, kept to the newest maxEntries.
+// History is one JSONL file per connection, kept to the newest maxEntries (and up to trimSlack more between two trims).
 type History struct {
 	Dir string
 	mu  sync.Mutex
 
 	failing, news bool  // the last write failed; nobody was told yet (see Trouble)
 	failure       error // why
+
+	counted map[string]lineCount // by connection: what trimLocked knows of its file
+}
+
+// lineCount is how many lines a history file had when it was size bytes long.
+type lineCount struct {
+	size  int64
+	lines int
 }
 
 // Trouble says that entries are not being written (a full disk, a folder that is read only), once until a write works
@@ -59,6 +67,7 @@ func (h *History) Trouble() string {
 
 const (
 	maxEntries  = 5000
+	trimSlack   = maxEntries / 10
 	maxSQLBytes = 64 << 10 // longer statements are cut when logged
 	maxFileSize = 16 << 20 // the file is trimmed to half of this once it grows past it
 	// MaxOriginalBytes bounds the rows logged with one commit. A longer value is dropped, not cut: half a record is no record.
@@ -160,18 +169,22 @@ func (h *History) append(conn string, e HistoryEntry) error {
 		return err
 	}
 	line = append(line, '\n')
-	if st, err := f.Stat(); err == nil && st.Size() > 0 { // a torn last line must not absorb this entry
+	old := int64(-1)
+	if st, err := f.Stat(); err == nil {
+		old = st.Size()
+	}
+	if old > 0 { // a torn last line must not absorb this entry
 		var last [1]byte
-		if _, err := f.ReadAt(last[:], st.Size()-1); err == nil && last[0] != '\n' {
+		if _, err := f.ReadAt(last[:], old-1); err == nil && last[0] != '\n' {
 			line = append([]byte{'\n'}, line...)
 		}
 	}
-	n, werr := f.Write(line)
+	_, werr := f.Write(line)
 	f.Close()
 	if werr != nil {
 		return werr
 	}
-	return h.trimLocked(conn, n)
+	return h.trimLocked(conn, old, 1)
 }
 
 // AppendAll writes entries in one lock/open/write and reports how many were new. An entry keeps its ID when
@@ -245,7 +258,7 @@ func (h *History) AppendAll(conn string, entries []HistoryEntry) (int, error) {
 		if err := config.WriteFileAtomic(h.path(conn), buf.Bytes()); err != nil {
 			return 0, err
 		}
-		return len(fresh), h.trimLocked(conn, buf.Len()/len(all)+1)
+		return len(fresh), h.trimLocked(conn, -1, 0)
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -270,37 +283,56 @@ func (h *History) AppendAll(conn string, entries []HistoryEntry) (int, error) {
 	if werr != nil {
 		return 0, werr
 	}
-	return len(fresh), h.trimLocked(conn, buf.Len()/len(fresh)+1)
+	return len(fresh), h.trimLocked(conn, -1, 0)
 }
 
-// trimLocked cuts the file back to the newest maxEntries once it holds roughly twice that (by the size of
-// the line just written, n) or passes maxFileSize. Trimming in bursts keeps an append from reading the whole
-// file every time, so between trims the file can hold up to about 2*maxEntries entries.
-func (h *History) trimLocked(conn string, n int) error {
-	if st, err := os.Stat(h.path(conn)); err == nil && (st.Size() > maxFileSize || st.Size() > int64(n)*maxEntries*2 && st.Size() > 1<<20) {
-		if st.Size() <= maxFileSize { // a few large commits, not many entries: counting lines is far cheaper than parsing them
-			if b, err := os.ReadFile(h.path(conn)); err == nil && bytes.Count(b, []byte{'\n'}) <= maxEntries {
-				return nil
-			}
-		}
-		all, err := h.readAll(conn)
-		if err != nil {
-			return nil
-		}
-		// keep the newest entries: at most maxEntries, and at most half the byte cap
-		keep, size := 0, 0
-		for i := len(all) - 1; i >= 0 && keep < maxEntries; i-- {
-			size += len(all[i].SQL) + len(all[i].Original) + 128
-			if size > maxFileSize/2 && keep > 0 {
-				break
-			}
-			keep++
-		}
-		if drop := len(all) - keep; drop > 0 {
-			return h.rewrite(conn, func(e HistoryEntry) bool { drop--; return drop < 0 })
-		}
+// trimLocked is called with the file's lock held, after added lines were written behind its first old bytes (-1 = not
+// known). It cuts the file back to the newest maxEntries once it holds trimSlack more, or once it passes maxFileSize.
+// The lines are counted once and then kept count of, so an append neither reads the file nor writes it again until a
+// trim is due; when another process wrote in between, the size is not the one we left and they are counted again.
+func (h *History) trimLocked(conn string, old int64, added int) error {
+	st, err := os.Stat(h.path(conn))
+	if err != nil {
+		return nil
 	}
+	if c, ok := h.counted[conn]; ok && c.size == old && c.lines+added <= maxEntries+trimSlack && st.Size() <= maxFileSize {
+		h.count(conn, st.Size(), c.lines+added)
+		return nil
+	}
+	b, err := os.ReadFile(h.path(conn))
+	if err != nil {
+		return nil
+	}
+	lines := bytes.Count(b, []byte{'\n'})
+	if lines <= maxEntries+trimSlack && len(b) <= maxFileSize {
+		h.count(conn, int64(len(b)), lines)
+		return nil
+	}
+	// keep the newest lines as they are: at most maxEntries, and at most half the byte cap
+	keep, from := 0, len(b)
+	for from > 0 && keep < maxEntries {
+		start := bytes.LastIndexByte(b[:from-1], '\n') + 1
+		if keep > 0 && len(b)-start > maxFileSize/2 {
+			break
+		}
+		keep, from = keep+1, start
+	}
+	if from == 0 {
+		h.count(conn, int64(len(b)), lines)
+		return nil
+	}
+	if err := config.WriteFileAtomic(h.path(conn), b[from:]); err != nil {
+		return err
+	}
+	h.count(conn, int64(len(b)-from), keep)
 	return nil
+}
+
+func (h *History) count(conn string, size int64, lines int) {
+	if h.counted == nil {
+		h.counted = map[string]lineCount{}
+	}
+	h.counted[conn] = lineCount{size, lines}
 }
 
 func (h *History) readAll(conn string) ([]HistoryEntry, error) {
