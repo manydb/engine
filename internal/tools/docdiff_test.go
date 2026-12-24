@@ -113,6 +113,7 @@ func TestDocDiffComparesValues(t *testing.T) {
 		{"partiql", `12345678901234567890123456789012345678`, `12345678901234567890123456789012345679`, false},
 		{"mongo", `{"a":1,"b":2}`, `{"b":2,"a":1}`, false},
 		{"mongo", `1`, `1.0`, false},
+		{"mongo", `"\u005c\u0078ff"`, `"\\xff"`, false}, // a text that is not UTF-8, and one that reads \xff
 		{"mongo", `1`, `{"$numberLong":"1"}`, false},
 	} {
 		got, _, err := DataDiffChecked(docs(`{"_id":"x","v":`+c.a+`}`), docs(`{"_id":"x","v":`+c.b+`}`), []string{"_id"}, c.dialect, cols)
