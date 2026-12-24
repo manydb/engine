@@ -88,6 +88,11 @@ func (w *Workspace) closeMany(keep func(i int) bool) tea.Cmd {
 	return do()
 }
 
+// sensitive reports whether the tab asks not to be kept: an editor of it begins with "-- sensitive".
+func (t *queryTab) sensitive() bool {
+	return store.Sensitive(t.ed.Text()) || t.other != nil && store.Sensitive(t.other.Text())
+}
+
 // saveTabs stores the editor tabs for the next connect ([editor] auto_save_tabs = none | first | all), beside what another
 // terminal or the browser stored since this workspace opened.
 func (w *Workspace) saveTabs() {
@@ -99,7 +104,7 @@ func (w *Workspace) saveTabs() {
 	first := true
 	for _, t := range w.tabs {
 		q, ok := t.(*queryTab)
-		if !ok || strings.TrimSpace(q.ed.Text()) == "" {
+		if !ok || strings.TrimSpace(q.ed.Text()) == "" || q.sensitive() {
 			continue
 		}
 		if mode == "all" || first || q.restored {

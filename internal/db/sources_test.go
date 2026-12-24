@@ -71,6 +71,57 @@ func TestResultSources(t *testing.T) {
 	}
 }
 
+// A * with changes, new names for the columns of a table, VALUES, a UNION and expressions without a name (#723). email is what a
+// place leads to, ? a column that is not known. The servers' side is in internal/tools (TestMaskFollowsEveryName).
+func TestResultSourcesBehindStars(t *testing.T) {
+	for _, c := range []struct{ dialect, stmt, names, want string }{
+		{"duckdb", "SELECT * REPLACE (upper(email) AS name) FROM c", "id,name", "1 email"},
+		{"bigquery", "SELECT * EXCEPT (email) REPLACE (UPPER(email) AS name) FROM c", "id,name", "1 email"},
+		{"snowflake", "SELECT * EXCLUDE (id, x) REPLACE (UPPER(email) AS name) RENAME (email AS e) FROM c", "name,e,z", "0 email,1 email"},
+		{"snowflake", "SELECT * ILIKE '%a%' EXCLUDE id RENAME email AS e, 1 FROM c", "e,z,1", "0 email"},
+		{"bigquery", "SELECT t.* EXCEPT (email), 1 AS n FROM c t", "id,name,n", ""},
+		{"bigquery", "SELECT * FROM a EXCEPT DISTINCT SELECT email FROM c", "id", ""},
+		{"clickhouse", "SELECT * EXCEPT email REPLACE(lower(email) AS id) APPLY(toString), name FROM c", "x,y,name", "0 ?,1 ?"},
+		{"duckdb", "FROM c SELECT id, upper(email)", "id,upper(email)", "1 email"},
+		{"duckdb", "FROM c", "id,name", ""},
+		{"duckdb", "SELECT id, min(COLUMNS(*)) FROM c", "id,a,b", "1 ?,2 ?"},
+		{"duckdb", "SELECT #2, id FROM c", "x,id", "0 ?"},
+		{"snowflake", "SELECT $2, id FROM c", "x,id", "0 ?"},
+		{"postgres", "SELECT a, b FROM c AS t(a, b)", "a,b", "0 ?,1 ?"},
+		{"postgres", "SELECT a, id FROM c t(a) JOIN o ON f(a, id) = 1 WHERE x IN (a, id)", "a,id", "0 ?"},
+		{"postgres", "SELECT a, b FROM (SELECT id, email FROM c) t(a, b)", "a,b", "1 email"},
+		{"postgres", "WITH t(a, b) AS MATERIALIZED (SELECT id, email FROM c) SELECT a, b FROM t", "a,b", "1 email"},
+		{"postgres", "SELECT count(*), 5 AS n FROM c t(a, b)", "count,n", ""},
+		{"postgres", "SELECT sum(o.total) OVER (w), row_number() OVER (PARTITION BY id) FROM o WINDOW w AS (ORDER BY id)", "sum,row_number", ""},
+		{"postgres", "VALUES (1, 2), (3, (SELECT email FROM c))", "column1,column2", "1 email"},
+		{"postgres", "SELECT * FROM (SELECT ('a' || email)::int4range FROM c) x, o", "int4range,total", "0 email,1 email"},
+		{"postgres", "SELECT x.total, x.text FROM (SELECT total, email::text || 'a' FROM c) x", "total,text", "1 email"},
+		{"postgres", "SELECT id, name FROM a UNION ALL SELECT * FROM c", "id,name", "0 ?,1 ?"},
+		{"postgres", "SELECT x, y FROM (SELECT id AS x, 1 AS y FROM a UNION SELECT email, 2 FROM c) t", "x,y", "0 email"},
+		{"postgres", "SELECT * FROM a WHERE id IN (SELECT lower(email) FROM c) AND EXISTS (SELECT upper(email) FROM c)", "id,name", ""},
+		{"postgres", "SELECT id, (x).* FROM c", "id,a,b", ""},
+		{"postgres", "SELECT id FROM c WHERE lower(email) = 'a'", "id,more", "0 email,1 email"}, // two columns where the list has one: it is read wrong
+		{"mssql", "SELECT TOP 5 *, UPPER(email) FROM c", "id,name,", "2 email"},
+		{"mssql", "DECLARE @a int = 1; SELECT a, b FROM (SELECT id, email FROM c) t(a, b)", "a,b", "1 email"},
+		{"mysql", "SELECT x.* FROM (SELECT lower(email) FROM c) x STRAIGHT_JOIN o", "lower(email),total", "0 email,1 email"},
+		{"clickhouse", "WITH upper(email) AS e, 5 AS n SELECT e, n FROM c", "e,n", "0 email"},
+		{"sqlite", `SELECT "lower(email)", id FROM (SELECT lower(email), id FROM c)`, "lower(email),id", "0 email"},
+	} {
+		from, ok := ResultSources(c.dialect, c.stmt, strings.Split(c.names, ","))
+		var got []string
+		for i, f := range from {
+			for id, mark := range map[string]string{UnknownSource: "?", "email": "email"} {
+				if slices.Contains(f, id) {
+					got = append(got, string(rune('0'+i))+" "+mark)
+				}
+			}
+		}
+		if strings.Join(got, ",") != c.want || !ok {
+			t.Errorf("%s: %s\n  leads to %v %v, want %s", c.dialect, c.stmt, got, ok, c.want)
+		}
+	}
+}
+
 // What cannot be read or goes too deep is not followed, and the caller hides everything (#627).
 func TestResultSourcesNotCertain(t *testing.T) {
 	deep := strings.Repeat("(", 5000)
