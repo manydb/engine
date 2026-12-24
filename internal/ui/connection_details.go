@@ -5,6 +5,7 @@ package ui
 import (
 	"fmt"
 	"manydb/internal/config"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -75,7 +76,11 @@ func (w *Workspace) pickColour() tea.Cmd {
 		}
 		return w.a.did("colour saved")
 	}
-	w.a.push(&pickerDlg{title: "Status colour of " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	sel := slices.IndexFunc(items, func(it pickItem) bool { return strings.EqualFold(it.Value.(string), w.conn.Color) })
+	if sel < 0 { // a colour of the user's own: its form holds it
+		sel = len(items) - 1
+	}
+	w.a.push(&pickerDlg{title: "Status colour of " + w.conn.Name, items: items, sel: sel, onPick: func(it pickItem, _ bool) tea.Cmd {
 		hex := it.Value.(string)
 		if hex != "\x00custom" {
 			return set(hex)

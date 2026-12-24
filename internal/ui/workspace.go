@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"manydb/internal/backup"
 	"manydb/internal/commitlog"
 	"manydb/internal/config"
 	"manydb/internal/db"
@@ -62,8 +63,9 @@ type Workspace struct {
 	nextTab   int
 
 	focusSB      bool
-	focusDetail  bool // the row-detail pane has the keyboard (focus_right from the grid)
-	detailOff    int  // the first body line of the row-detail pane that shows: it scrolls to keep the current field in view
+	focusDetail  bool  // the row-detail pane has the keyboard (focus_right from the grid)
+	detailField  []int // for the pointer: the field on each line of the row-detail pane, -1 for none
+	detailOff    int   // the first body line of the row-detail pane that shows: it scrolls to keep the current field in view
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
@@ -89,6 +91,7 @@ type Workspace struct {
 	sharedList   *pickerDlg         // the list of shared folders that was opened last: a push or pull from it reads the folder again
 	jobs         []*jobEntry        // the jobs centre: running and finished jobs until dismissed (jobs.go)
 	jobFile      string             // the file the next job writes, for "Open folder"
+	jobOut       *backup.Output     // where the tool of the next job prints, for its message
 	lastImport   map[string]string  // the import dialog's last answers: reopening after a failure keeps them
 	nextJob      int
 	focusConsole bool // the console pane has the keyboard (focus_down)
@@ -1262,6 +1265,9 @@ func (w *Workspace) discard() tea.Cmd {
 		return w.nothing("discard")
 	}
 	do := func() tea.Cmd {
+		if tt, ok := t.(*tableTab); ok && tt.moved != nil && tt.view != viewData {
+			return tt.discardMoved(*tt.moved)
+		}
 		t.Discard()
 		if w.dropPlan(w.tab()) {
 			return w.a.did("changes discarded; the commit was not sent")
@@ -1270,10 +1276,14 @@ func (w *Workspace) discard() tea.Cmd {
 	}
 	// Undo cannot bring discarded edits back, and C-d Backspace is next to C-d Delete (delete rows).
 	if n := t.Pending(); n > 1 {
-		w.a.push(&confirmDlg{title: fmt.Sprintf("Discard the changes in %d rows?", n), lines: []string{"They cannot be brought back with undo."}, yes: "Discard", danger: true, onYes: do})
-		return nil
+		return w.askDiscard(n, do)
 	}
 	return do()
+}
+
+func (w *Workspace) askDiscard(n int, do func() tea.Cmd) tea.Cmd {
+	w.a.push(&confirmDlg{title: fmt.Sprintf("Discard the changes in %d rows?", n), lines: []string{"They cannot be brought back with undo."}, yes: "Discard", danger: true, onYes: do})
+	return nil
 }
 
 func (w *Workspace) reconnect() tea.Cmd {
@@ -1368,7 +1378,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 		}
 		return w.a.did("safe mode: %s", l.Label())
 	}
-	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, sel: itemAt(items, w.level), onPick: func(it pickItem, _ bool) tea.Cmd {
 		l := it.Value.(safemode.Level)
 		if l == w.level {
 			return nil
@@ -2047,6 +2057,7 @@ func ansiTrunc(s string, w int) string { return fit(s, w) }
 
 func (w *Workspace) detailView(th Theme, W, H int) string {
 	var head, body []string
+	var fields []int // the field of each body line
 	d, ok := w.tab().(detailer)
 	if !ok || len(d.Detail()) == 0 {
 		none := "select a row"
@@ -2094,6 +2105,9 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 			if cur {
 				curA, curB = start, len(body)-1
 			}
+			for len(fields) < len(body) {
+				fields = append(fields, field-1)
+			}
 		}
 	}
 	// scroll: a row with more fields than the pane is tall keeps the current field in view, moving only as far as needed
@@ -2111,6 +2125,9 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 		}
 	}
 	off = max(0, min(off, len(body)-h))
-	w.detailOff = off
+	w.detailOff, w.detailField = off, nil
+	if len(fields) > 0 {
+		w.detailField = append(slices.Repeat([]int{-1}, len(head)), fields[off:]...)
+	}
 	return strings.Join(padLines(append(head, body[off:]...), W, H), "\n")
 }

@@ -128,24 +128,3 @@ func TestStructureKeepsWhatWasNotTouched(t *testing.T) {
 		t.Errorf("the key's table is shown as %q", got)
 	}
 }
-
-// The web refuses a draft of a table that somebody else changed; the terminal wrote the old state back.
-func TestStructureChangedMeanwhile(t *testing.T) {
-	h := newHarness(t, nil)
-	h.connect()
-	h.openCustomers()
-	h.prefix(")")
-	h.want("column_name")
-	h.press("space")
-	setField(t, h, "name", "ident")
-	h.press("enter")
-	h.fake.moreCols = []db.Column{{Name: "added_by_bob", Type: "int"}}
-	h.pump(h.a.ws().tab().(*tableTab).commitStructure())
-	h.want("changed since you opened it")
-	h.a.toast, h.a.overlays = "", nil
-	h.prefix("P")
-	h.want("Preview")
-	h.press("enter") // commits what the preview shows
-	h.want("changed since you opened it")
-	h.wantSent(0)
-}

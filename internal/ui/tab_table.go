@@ -27,6 +27,9 @@ const (
 	viewTree
 )
 
+// viewActions are the actions that show each view.
+var viewActions = map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}
+
 var viewNames = map[int]string{viewData: "Data", viewStructure: "Structure", viewIndex: "Index", viewDDL: "DDL", viewJSON: "Json", viewTree: "Tree"}
 
 // viewList is the footer order; Index exists only where the engine has indexes, Json and Tree only for document engines.
@@ -100,6 +103,8 @@ type tableTab struct {
 	structCancel        []context.CancelFunc
 	newCols             int // new columns that were given a foreign key (colMeta.id)
 	creating            bool
+	moved               *structureLoadedMsg // the table as it is now, when somebody else changed it under the draft (askCarry)
+	sentPart            bool                // the last commit of the draft failed and may have saved a part of it
 	docs                []string
 	database            string // the one the rows were read from: SELECT 3 or use db in the editor moves the session
 	jsonCache           struct {
@@ -109,6 +114,7 @@ type tableTab struct {
 	}
 	tree    *docTree
 	jsonTop int
+	viewAt  func(x int) string // the action of the view whose name the footer shows at cell x; "" for none
 }
 
 func newTableTab(ws *Workspace, id int, ref db.ObjRef) *tableTab {
@@ -634,17 +640,11 @@ func (t *tableTab) Handle(msg tea.Msg) tea.Cmd {
 		if m.seq != t.structSeq {
 			return nil
 		}
-		t.structLoaded = true
 		if m.err != nil {
-			t.structErr = m.err.Error()
+			t.structLoaded, t.structErr = true, m.err.Error()
 			return nil
 		}
-		t.structErr = ""
-		t.cols = mergeFKs(m.cols, m.fks)
-		t.pruneHidden()
-		t.ws.meta[t.ref] = t.cols
-		t.buildStructure(m)
-		t.applyCols()
+		t.showStructure(m)
 	case ddlLoadedMsg:
 		if m.seq != t.structSeq {
 			return nil
@@ -842,6 +842,9 @@ func (w *Workspace) rowsChanged(except *tableTab, match func(db.ObjRef) bool) te
 		case !ok || t == except || !match(t.ref):
 		case t.Dirty() || t.grid.Editing() || w.sends(t):
 			t.behind = true
+			if t.structPending() && !t.creating {
+				cmds = append(cmds, t.checkMoved())
+			}
 		default:
 			if _, known := w.meta[t.ref]; !known { // the structure may be another one too
 				if t.cols, t.structLoaded = nil, false; t.view != viewData {
@@ -1461,16 +1464,20 @@ func (t *tableTab) notNow() string {
 // Pending counts the marks Discard drops in the view that is open.
 func (t *tableTab) Pending() int {
 	if t.view == viewStructure || t.view == viewIndex {
-		if t.structGrid == nil || t.idxGrid == nil {
-			return 0
-		}
-		n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
-		if t.structReordered() { // a move marks no row, but it changes the place of two
-			n = max(n, 2)
-		}
-		return n
+		return t.structEdits()
 	}
 	return t.grid.PendingRows()
+}
+
+func (t *tableTab) structEdits() int {
+	if t.structGrid == nil || t.idxGrid == nil {
+		return 0
+	}
+	n := t.structGrid.PendingRows() + t.idxGrid.PendingRows()
+	if t.structReordered() { // a move marks no row, but it changes the place of two
+		n = max(n, 2)
+	}
+	return n
 }
 
 func (t *tableTab) Discard() {
@@ -1792,12 +1799,21 @@ func (t *tableTab) footer(th Theme, W int) string {
 	active := 0
 	for i, id := range t.viewList() {
 		names = append(names, viewNames[id])
-		keys = append(keys, t.keyFor(map[int]string{viewData: "show_data", viewStructure: "show_structure", viewIndex: "show_index", viewDDL: "show_ddl", viewJSON: "show_json", viewTree: "show_tree"}[id]))
+		keys = append(keys, t.keyFor(viewActions[id]))
 		if id == t.view {
 			active = i
 		}
 	}
-	left := th.segmented(names, keys, active)
+	draw := func(keys []string, from, to int) string { // the views [from, to), for the pointer too
+		t.viewAt = func(x int) string {
+			if i := segmentAt(names[from:to], keys, active-from, x); i >= 0 {
+				return viewActions[t.viewList()[from+i]]
+			}
+			return ""
+		}
+		return th.segmented(names[from:to], keys, active-from)
+	}
+	left := draw(keys, 0, len(names))
 	// short is right without what can be left out, when it has a warning that has to stay
 	right, short := "", ""
 	if t.ws.applying { // a commit can wait for another session's lock for a long time
@@ -1849,14 +1865,22 @@ func (t *tableTab) footer(th Theme, W int) string {
 		}
 		right = strings.Join(parts, sep)
 	}
+	if (t.view == viewStructure || t.view == viewIndex) && t.moved != nil && !t.ws.applying {
+		what := th.chips(t.keyFor("commit"), "carry over or discard")
+		if !t.structPending() { // its edits were taken back meanwhile
+			what = th.chips(t.keyFor("reload_tab"), "reload")
+		}
+		short = th.Warn.Render("table changed meanwhile")
+		right = short + "  " + what
+	}
 	gap := W - width(left) - width(right) - 1
 	if gap < 1 { // not enough room for the keys: names only, the frame hint still lists the keys
-		left = th.segmented(names, nil, active)
+		left = draw(nil, 0, len(names))
 		gap = W - width(left) - width(right) - 1
 	}
 	if gap < 1 && short != "" {
 		if right, gap = short, W-width(left)-width(short)-1; gap < 1 {
-			left = th.segmented(names[active:active+1], nil, 0)
+			left = draw(nil, active, active+1)
 			gap = W - width(left) - width(right) - 1
 		}
 	}
