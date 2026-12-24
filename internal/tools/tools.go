@@ -63,6 +63,7 @@ func Rebase(to []db.TableDef, from string) {
 // SchemaDiffParts is SchemaDiff with the DROP TABLE statements kept apart, so a caller can make them opt-in.
 func SchemaDiffParts(from, to []db.TableDef, plan PlanFunc, dialect ...string) (keep, drops []db.Statement, err error) {
 	name := strings.Join(dialect, "")
+	to = ownSequences(from, to, nil, name)
 	from, to, copied := copies(from, to, name)
 	out, err := leaveOut(from, to, name, false, nil, func(to []db.TableDef, left map[string]bool) error {
 		d := newDiffer(from, to, plan, name, false, left)

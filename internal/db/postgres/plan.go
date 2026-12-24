@@ -263,11 +263,24 @@ func newProps(c db.Column) db.ColumnProps {
 	return db.ColumnProps{Collation: c.Props.Collation, Storage: c.Props.TypeStorage, TypeStorage: c.Props.TypeStorage}
 }
 
+var serialTypes = map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial"}
+
+// serialOnly refuses a new column that owns its sequence and has a type for which there is no serial: its default would call a
+// sequence that is not there.
+func serialOnly(cols []db.Column) error {
+	for _, c := range cols {
+		if c.OrigName == "" && c.Extra == "serial" && serialTypes[c.Type] == "" && nextvalRe.MatchString(strings.TrimSpace(c.Default)) {
+			return fmt.Errorf("column %q takes its numbers from a sequence of its own, and there is no serial of the type %s: add it with the type bigint, then change the type", c.Name, c.Type)
+		}
+	}
+	return nil
+}
+
 // newColumnSQL is columnSQL for CREATE TABLE / ADD COLUMN planned from a definition (schema diff, designer):
 // a serial column is spelled serial again so it gets its own sequence instead of sharing the source's.
 func newColumnSQL(c db.Column) string {
 	if c.Extra == "serial" {
-		if st, ok := map[string]string{"integer": "serial", "bigint": "bigserial", "smallint": "smallserial"}[c.Type]; ok {
+		if st, ok := serialTypes[c.Type]; ok {
 			c.Type, c.Default, c.HasDef = st, "", false
 		}
 	}
@@ -785,6 +798,9 @@ func planCreate(t *db.TableDef) ([]db.Statement, error) {
 	} else if p.Parent != "" { // the columns and keys come from the table; what is its own is a change of the partition that is there then
 		return []db.Statement{stmt("CREATE TABLE " + qname(t.Schema, t.Name) + " PARTITION OF " + qname(p.ParentSchema, p.Parent) + " " + p.Bound + by)}, nil
 	}
+	if err := serialOnly(t.Columns); err != nil {
+		return nil, err
+	}
 	var parts []string
 	for _, c := range t.Columns {
 		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Type) == "" {
@@ -974,6 +990,9 @@ func fill(t *db.TableDef, oc, c *db.Column) (out []db.Statement, done bool) {
 // then PK/indexes/FKs are added and the table is renamed last (everything before uses the old name).
 func planAlter(old, new *db.TableDef, cons map[string]constraint, pkCon constraint) ([]db.Statement, error) {
 	old, new = db.FollowRenames(old, new)
+	if err := serialOnly(new.Columns); err != nil {
+		return nil, err
+	}
 	var out []db.Statement
 	tbl := qname(old.Schema, old.Name)
 	alter := func(clause string) { out = append(out, stmt("ALTER TABLE "+tbl+" "+clause)) }
