@@ -178,7 +178,7 @@ func (w *Workspace) exportTables(refs []db.ObjRef) tea.Cmd {
 	if warn := export.CheckCSV(cfg.CSV); warn != "" {
 		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + warn, Show: isCSV})
 	}
-	if mayHideColumns(w.caps.Dialect) { // which of the tables have one is only known where a table was opened
+	if w.mayHideColumns() { // which of the tables have one is only known where a table was opened
 		fields = append(fields, formField{Key: "invisible", Label: "Include INVISIBLE columns, if any", Kind: fBool})
 	}
 	fields = append(fields, formField{Key: "folder", Label: "Folder", Kind: fText, Value: "."})

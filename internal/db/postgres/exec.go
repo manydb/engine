@@ -431,7 +431,7 @@ func (s *session) filterCols(ctx context.Context, q db.RowQuery) ([]string, db.D
 	}
 	var cols []string
 	for _, c := range cs {
-		if searchable(c.Type) {
+		if searchable(c.Type) && !c.Invisible { // a match in a column that is not shown looks like none
 			cols = append(cols, c.Name)
 		}
 	}

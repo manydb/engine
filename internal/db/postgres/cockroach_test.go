@@ -183,6 +183,46 @@ func TestCrdbAdmin(t *testing.T) {
 	}
 }
 
+func TestCrdbOwn(t *testing.T) {
+	for _, c := range []struct {
+		name, def string
+		want      bool
+	}{{"rowid", "unique_rowid()", true}, {"rowid_1", "unique_rowid()", true}, {"rowid", "", false}, {"rowid", "7", false}, {"rowids", "unique_rowid()", false}, {"secret", "unique_rowid()", false},
+		{"crdb_internal_a_shard_16", "", true}, {"crdb_internal_expiration", "now()", true}, {"crdb_region", "default_to_database_primary_region(gateway_region())", true}, {"crdb_region", "", false}} {
+		if crdbOwn(c.name, c.def) != c.want {
+			t.Errorf("%+v", c)
+		}
+	}
+}
+
+func TestCrdbNotVisible(t *testing.T) {
+	table := func(cols ...db.Column) *db.TableDef {
+		return &db.TableDef{Schema: "s", Name: "t", Columns: append([]db.Column{{Name: "id", OrigName: "id", Type: "INT8", PK: true}}, cols...)}
+	}
+	a := db.Column{Name: "a", OrigName: "a", Type: "INT8", Nullable: true, Extra: "NOT VISIBLE"}
+	shown, gen := a, a
+	shown.Extra, gen.Extra = "", "GENERATED ALWAYS AS (id) STORED not visible"
+	for _, c := range []struct {
+		crdb     bool
+		old, new *db.TableDef
+		want     string
+	}{
+		{true, table(a), table(shown), `ALTER TABLE "s"."t" ALTER COLUMN "a" SET VISIBLE`},
+		{true, table(shown), table(a), `ALTER TABLE "s"."t" ALTER COLUMN "a" SET NOT VISIBLE`},
+		{true, nil, table(gen), `"a" INT8 NOT VISIBLE GENERATED ALWAYS AS (id) STORED,`},
+		{false, nil, table(a), "\"a\" INT8,\n"}, // PostgreSQL has none
+	} {
+		st, err := (&session{crdb: c.crdb}).PlanTable(c.old, c.new)
+		var all string
+		for _, x := range st {
+			all += x.Text + "\n"
+		}
+		if err != nil || !strings.Contains(all, c.want) {
+			t.Errorf("want %s\ngot %s %v", c.want, all, err)
+		}
+	}
+}
+
 func TestCrdbNotCarried(t *testing.T) {
 	plain := "CREATE TABLE public.t (\n\tid INT8 NOT NULL,\n\trowid INT8 NOT VISIBLE NOT NULL DEFAULT unique_rowid(),\n\tcrdb_internal_id_shard_16 INT8 NOT VISIBLE NOT NULL AS (1) VIRTUAL,\n" +
 		"\tCONSTRAINT f FOREIGN KEY (id) REFERENCES public.o(id) ON UPDATE CASCADE,\n\tINDEX x (id ASC) NOT VISIBLE\n) WITH (schema_locked = true);"
@@ -190,7 +230,7 @@ func TestCrdbNotCarried(t *testing.T) {
 		t.Errorf("nothing is lost: %q", got)
 	}
 	odd := "CREATE TABLE public.t (\n\th INT8 NOT VISIBLE NULL,\n\tup TIMESTAMPTZ NULL ON UPDATE now(),\n\tco STRING COLLATE en NULL,\n\tFAMILY a (h),\n\tFAMILY b (up)\n) WITH (ttl = 'on', schema_locked = true);\nALTER TABLE public.t ENABLE ROW LEVEL SECURITY;\nALTER TABLE manydb.public.t CONFIGURE ZONE USING\n\tgc.ttlseconds = 600;\nALTER INDEX manydb.public.t@x CONFIGURE ZONE USING\n\tgc.ttlseconds = 700"
-	want := []string{"NOT VISIBLE of the column h", "ON UPDATE of the column up", "COLLATE of the column co", "the column families", "the setting ttl", "row-level security", "the zone configuration"}
+	want := []string{"ON UPDATE of the column up", "COLLATE of the column co", "the column families", "the setting ttl", "row-level security", "the zone configuration"}
 	if got := crdbNotCarried(odd); !slices.Equal(got, want) {
 		t.Errorf("got %q", got)
 	}

@@ -78,7 +78,7 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 	}
 	out := &db.SchemaRest{NotCompared: append([]string(nil), neverRead...)}
 	if s.crdb {
-		out.NotCompared = append(out.NotCompared, "hidden columns", "ON UPDATE of columns", "column families, localities and zones", "extended statistics", "the settings of tables but the comment and the identity, against a PostgreSQL schema")
+		out.NotCompared = append(out.NotCompared, "ON UPDATE of columns", "column families, localities and zones", "extended statistics", "the settings of tables but the comment and the identity, against a PostgreSQL schema")
 	}
 	arg := ident(schema) // for ::regnamespace; the queries that compare a name get the name
 	for _, q := range restQueries {

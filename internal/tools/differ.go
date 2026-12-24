@@ -480,6 +480,13 @@ func align(o, t db.TableDef) db.TableDef {
 		if same(oc.Default, c.Default) {
 			c.Default = oc.Default
 		}
+		if (oc.Props.Type == "") != (c.Props.Type == "") { // PostgreSQL has no NOT VISIBLE to compare with that of CockroachDB
+			extra, _ := c.Own()
+			if _, hidden := oc.Own(); hidden {
+				extra = strings.TrimSpace(extra + " " + db.NotVisible)
+			}
+			c.Extra = extra
+		}
 		if same(oc.Extra, c.Extra) {
 			c.Extra = oc.Extra
 		}

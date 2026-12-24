@@ -2,6 +2,18 @@ package db
 
 import "strings"
 
+// NotVisible ends the Extra of a column that SELECT * leaves out on CockroachDB.
+const NotVisible = "NOT VISIBLE"
+
+// Own is Extra without NotVisible, and says whether that was there.
+func (c Column) Own() (extra string, notVisible bool) {
+	x := strings.TrimSpace(c.Extra)
+	if n := len(x) - len(NotVisible); n >= 0 && strings.EqualFold(x[n:], NotVisible) && (n == 0 || x[n-1] == ' ') {
+		return strings.TrimSpace(x[:n]), true
+	}
+	return c.Extra, false
+}
+
 // Generated: the server computes the column, from others or as a period of a SQL Server temporal or ledger table, and refuses a value for it.
 func (c Column) Generated() bool {
 	x := strings.ToUpper(c.Extra)

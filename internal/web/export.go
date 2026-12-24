@@ -35,7 +35,7 @@ type exportReq struct {
 	Structure bool
 	Drop      bool
 	Columns   []string
-	Invisible bool    // table mode: with the INVISIBLE columns (Oracle, MySQL)
+	Invisible bool    // table mode: with the INVISIBLE columns (Oracle, MySQL, CockroachDB)
 	Job       bool    // table mode: run in the background, see exportJob
 	NullAs    *string // CSV: text written for NULL (default [csv] null_as)
 	LineBreak *string // CSV: line break in the file (default [csv] line_break)
