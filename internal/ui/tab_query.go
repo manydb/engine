@@ -969,7 +969,7 @@ func (t *queryTab) afterEdit() tea.Cmd {
 		return nil
 	}
 	t.ed.Changed = false
-	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave())
+	return tea.Batch(t.prefetch(), t.ws.a.staleQueries(), t.autoSave(), t.ws.keepTabs())
 }
 
 // autoSave writes the text of a saved query back while it is edited: one write at a time, the newest text last.
