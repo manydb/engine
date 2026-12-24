@@ -38,6 +38,7 @@ type helpDlg struct {
 	q         lineEdit
 	searching bool
 	sel, top  int
+	at        []int // the row that each line of the last View shows, -1 for none
 }
 
 // offered is whether the focused pane answers a binding of its context. The query builder and the assistant count as an
@@ -235,6 +236,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 	keyW = min(keyW, 18)
 	// lay every row out, then window by lines so the blank lines between sections scroll too
 	var lines []string
+	at := map[int]int{}
 	head := map[int]bool{}
 	selLine := 0
 	for i, r := range rows {
@@ -250,6 +252,7 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		if sel {
 			selLine = len(lines)
 		}
+		at[len(lines)] = i
 		on := rowStyle(th, sel)
 		plain := on(lipgloss.NewStyle())
 		k := ansi.Truncate(keyGlyph(r.chord(h.pre)), keyW, "…")
@@ -278,6 +281,17 @@ func (h *helpDlg) View(th Theme, maxW, maxH int) string {
 		h.top = selLine - vis + 1
 	}
 	h.top = clamp(h.top, 0, max(0, len(lines)-vis))
+	h.at = make([]int, len(body))
+	for i := range h.at {
+		h.at[i] = -1
+	}
+	for l := h.top; l < min(len(lines), h.top+vis); l++ {
+		i, ok := at[l]
+		if !ok {
+			i = -1
+		}
+		h.at = append(h.at, i)
+	}
 	body = append(body, lines[h.top:min(len(lines), h.top+vis)]...)
 	if len(rows) == 0 {
 		body = append(body, th.Dim.Render("  no command matches"))
