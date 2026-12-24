@@ -131,8 +131,6 @@ func (w *welcome) deleteGroup(g string) tea.Cmd {
 				w.a.wss, w.a.active = open, 0
 				w.a.inWS = w.a.inWS && len(open) > 0
 			}
-			w.sel = 0
-			w.move(0)
 			return w.a.did("deleted group %s and %s", g, plural(len(gone), "connection"))
 		})
 	})
@@ -193,8 +191,6 @@ func (w *welcome) pickSort() tea.Cmd {
 		if err := w.a.d.State.SetConnectionSort(it.Value.(string)); err != nil {
 			return w.a.fail(err)
 		}
-		w.sel = 0
-		w.move(0)
 		return nil
 	}})
 	return nil
