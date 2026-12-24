@@ -156,7 +156,7 @@ func (s *Server) importOpts(dialect string, req importReq) (importer.Options, er
 	default:
 		return importer.Options{}, bad("unknown import source %q", req.Source)
 	}
-	o := importer.Options{Source: importer.Source(req.Source), CSV: s.o.Cfg.CSV, Header: req.Header, Mapping: req.Mapping, CreateTable: req.CreateTable, Table: req.Ref}
+	o := importer.Options{Source: importer.Source(req.Source), CSV: s.cfg().CSV, Header: req.Header, Mapping: req.Mapping, CreateTable: req.CreateTable, Table: req.Ref}
 	if req.Delimiter != "" {
 		o.CSV.Delimiter = req.Delimiter
 	}

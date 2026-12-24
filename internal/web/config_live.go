@@ -8,8 +8,8 @@ import (
 )
 
 // cfg is the configuration as the settings editor last wrote it, else the one the server started with.
-// shortcut: only /api/meta and the settings routes read it; the rest of the server keeps the startup
-// config (hundreds of unsynchronised reads of s.o.Cfg), so a changed setting reaches those on restart.
+// What the page shows and the server acts on is read from here once per request (row limit, query timeout, CSV, export).
+// shortcut: the rest of the server keeps the startup config (s.o.Cfg), so a changed setting reaches that on restart: startupSettings lists those.
 func (s *Server) cfg() config.Config {
 	s.liveMu.Lock()
 	defer s.liveMu.Unlock()

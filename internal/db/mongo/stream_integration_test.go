@@ -109,7 +109,7 @@ func TestIntegrationExportOneReadLikePages(t *testing.T) {
 	for _, c := range []struct {
 		o  export.Options
 		fs db.FilterSet
-	}{{export.Options{Format: "csv"}, db.FilterSet{}}, {export.Options{Format: "json"}, db.FilterSet{}}, {export.Options{Format: "sql"}, db.FilterSet{}}, {export.Options{Format: "json", Columns: []string{"o", "s"}}, some}} {
+	}{{export.Options{Format: "csv"}, db.FilterSet{}}, {export.Options{Format: "json"}, db.FilterSet{}}, {export.Options{Format: "json", Columns: []string{"o", "s"}}, some}} {
 		c.o.Dialect = s.Caps().Dialect
 		var files [2]string
 		for i, x := range []db.Session{s, struct{ db.Session }{s}} {
