@@ -11,7 +11,8 @@ import (
 type mouseState struct {
 	lastAt       time.Time
 	lastX, lastY int
-	opened       bool // the last click opened a sidebar item
+	opened       bool // the last click opened something, or closed a dialog: a click more at once is not meant for what is there now
+	item         any  // where the last click chose an item: a dialog or the connection list; a double click is Enter there
 	drag         *colDrag
 	pane         *paneDrag
 }
@@ -32,18 +33,23 @@ const doubleClick = 450 * time.Millisecond
 
 func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 	w, mm := a.ws(), m.Mouse()
-	if w == nil || !a.inWS || len(a.overlays) > 0 {
-		a.term.mouse.drag = nil
-		return nil
-	}
 	ms := &a.term.mouse
+	if w == nil || !a.inWS || len(a.overlays) > 0 {
+		ms.drag = nil
+		if _, ok := m.(tea.MouseClickMsg); !ok {
+			return nil
+		}
+		if len(a.overlays) > 0 {
+			return a.clickDialog(mm)
+		}
+		return a.clickWelcome(mm)
+	}
 	switch m.(type) {
 	case tea.MouseClickMsg:
 		a.touched++
 		switch mm.Button {
 		case tea.MouseLeft:
-			double := time.Since(ms.lastAt) < doubleClick && ms.lastX == mm.X && ms.lastY == mm.Y
-			ms.lastAt, ms.lastX, ms.lastY = time.Now(), mm.X, mm.Y
+			double := ms.double(mm)
 			if double && ms.opened { // the first click did it; by now another row, or another pane, can be under the pointer
 				return nil
 			}
@@ -57,7 +63,9 @@ func (a *App) mouse(m tea.MouseMsg) tea.Cmd {
 				ms.pane = &paneDrag{key: k, x: mm.X, y: mm.Y, size: size}
 				return nil // the press only takes hold of the border
 			}
-			return w.mouseClick(mm.X, mm.Y, double)
+			cmd := w.mouseClick(mm.X, mm.Y, double)
+			ms.opened = ms.opened || len(a.overlays) > 0 // one click more must not answer the dialog that just opened
+			return cmd
 		case tea.MouseRight:
 			return w.mouseRight(mm.X, mm.Y)
 		}

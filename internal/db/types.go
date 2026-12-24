@@ -64,6 +64,7 @@ type Capabilities struct {
 	NoSchemaDDL  bool   // schemas are listed, but not created or dropped
 	NoDropKinds  []Kind // objects of these kinds are not dropped from the sidebar
 	Strings      string `json:"-"` // how the session reads strings, "" = as Dialect does by default (LexPlain, ...); see Lexer
+	KeepZero     bool   `json:"-"` // the server can be told to store a 0 in an AUTO_INCREMENT column (see the constant KeepZero)
 	Explain      string // plan format: "" = by Dialect, "text" = plain EXPLAIN, "none" = unsupported
 }
 
@@ -480,7 +481,8 @@ type Change struct {
 	// engines (see DocumentJSON) take the types of the copied values from it, which their text does not show: 5 or "5".
 	Like string
 	// KeepIdentity: an Insert whose Set holds values for a column the server always generates itself (an identity
-	// column of PostgreSQL or SQL Server): undoing a delete puts the row back under its old key.
+	// column of PostgreSQL or SQL Server) or generates for a 0 (AUTO_INCREMENT of MySQL): undoing a delete puts the row back
+	// under its old key. A row that is new, a duplicate too, does not say it.
 	KeepIdentity bool
 	// Was is the row that an update or a delete was made on, as it was loaded (masked values as the placeholder); nil when it is not
 	// known. Cols has the names of all columns of the table, when they are known. Redis needs both: a list element is only named by
