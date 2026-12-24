@@ -617,6 +617,9 @@ type resultJSON struct {
 	Unordered  string      `json:"unordered,omitempty"` // a table page without a fixed order: what to tell the user
 	PageSort   string      `json:"pageSort,omitempty"`  // a table page that is sorted only by itself: what to tell the user
 	Table      *tableInfo  `json:"table,omitempty"`     // exec results: the table an editable SELECT reads (see editableResult)
+	Next       string      `json:"next,omitempty"`      // a table page: rowsReq.At for the page after it
+	Prev       string      `json:"prev,omitempty"`      // and for the one before it
+	Walked     *db.Walked  `json:"walked,omitempty"`    // the page was found by its key: what is known of its place
 	DocsLeft   bool        `json:"docsLeft,omitempty"`  // Docs was left out for its size: see rowsReq
 	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
 	Shown      shownCells  `json:"shown,omitempty"`
@@ -705,6 +708,7 @@ type rowsReq struct {
 	Columns []string
 	Limit   int
 	Offset  int
+	At      string // Next or Prev of the answer for the page beside this one: finds the page by a key, and Offset only numbers its rows
 	// The documents hold every value once more, for views that are rarely open. LeaveLargeDocs: answer docsLeft instead of
 	// more than largeDocs of them. OnlyDocs: the documents of the page and nothing else, for that view.
 	LeaveLargeDocs, OnlyDocs bool
@@ -714,7 +718,7 @@ type rowsReq struct {
 const largeDocs = 1 << 20
 
 func (q rowsReq) query() db.RowQuery {
-	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, AsStored: true}
+	return db.RowQuery{ObjRef: q.Ref, Filters: q.Filters, Sort: q.Sort, Columns: q.Columns, Limit: q.Limit, Offset: q.Offset, At: db.ParsePageKey(q.At), AsStored: true}
 }
 
 func (s *Server) rows(ss *session, r *http.Request) (any, error) {
@@ -731,13 +735,15 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	defer cancel()
 	// columns first: Any-column filters and the PK flags need them
 	cols, cerr := ss.columns(ctx, req.Ref)
-	res, err := ss.o.Sess.Rows(ctx, req.query())
+	q := req.query()
+	res, err := db.ReadPage(ctx, ss.o.Sess, q)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	if req.OnlyDocs {
 		return resultJSON{Columns: []colJSON{}, Docs: res.Docs, HasRows: res.HasRows, rows: [][]any{}}, nil
 	}
+	next, prev := res.Beside(false).Text(), res.Beside(true).Text()
 	left := req.LeaveLargeDocs && valueBytes(nil, res.Docs) > largeDocs
 	if left {
 		res.Docs = nil
@@ -746,6 +752,11 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	head.Rows = nil
 	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
 	out.rows, out.Shown, out.DocsLeft = nonNil(res.Rows), shownOf(res), left
+	if out.Next, out.Prev = next, prev; res.Walked != nil {
+		if out.Walked = res.Walked; res.Walked.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
+			q.Offset, q.At = 0, nil
+		}
+	}
 	// the clamp cut the client's request short: a full page means the row limit hid the rest
 	if req.Limit > 0 && (asked <= 0 || asked > req.Limit) && len(res.Rows) >= req.Limit {
 		out.Truncated = true
@@ -753,7 +764,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
 	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && !db.SystemTables(ss.o.Sess.Caps().Dialect, req.Ref.Schema) && hasPK(cols) {
 		out.Editable = true
-		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
+		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: q, res: res})
 	}
 	if req.CutCells {
 		key := make([]bool, len(out.Columns))
