@@ -484,8 +484,14 @@ func convertArg(a any) any {
 	case db.Empty:
 		return ""
 	}
-	if e, ok := a.(db.Expr); ok {
-		return string(e)
+	switch x := a.(type) {
+	case db.Expr:
+		return string(x)
+	case time.Time: // as text: the driver takes 0001-01-01 for Go's "no time" and sends 0000-00-00, which is another date
+		if _, off := x.Zone(); off != 0 {
+			x = x.UTC()
+		}
+		return db.FormatValue(x)
 	}
 	return a
 }
