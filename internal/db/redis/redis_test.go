@@ -174,7 +174,7 @@ func TestFilterAndSort(t *testing.T) {
 func TestPlanChanges(t *testing.T) {
 	types := map[string]string{"s": "string", "h": "hash", "l": "list", "st": "set", "z": "zset", "x": "stream", "new": "none"}
 	reads := map[string]string{"HGET h old": "val", "HEXISTS h new": "0", "HEXISTS h taken": "1", "ZSCORE z a": "7", "ZSCORE z taken": "1", "LINDEX l 1": "second", "SISMEMBER st taken": "1", "HGET h bin": "\xff\x00", "HGET h txt": `\x41`,
-		"HEXISTS h f": "1", "HEXISTS h old": "1", "HEXISTS h bin": "1", "HEXISTS h txt": "1", "SISMEMBER st a": "1"}
+		"HGET h f": "v0", "SISMEMBER st a": "1", "GET s": "a"}
 	lk := lookup{
 		typ: func(k string) (string, error) { return types[k], nil },
 		do: func(a ...string) (string, error) {
@@ -182,7 +182,7 @@ func TestPlanChanges(t *testing.T) {
 				return v, nil
 			}
 			switch a[0] {
-			case "ZSCORE":
+			case "ZSCORE", "HGET":
 				return "", goredis.Nil
 			case "HEXISTS", "SISMEMBER":
 				return "0", nil
@@ -325,7 +325,7 @@ func TestPlanReplacesWithoutEmptyingTheKey(t *testing.T) {
 
 // Each delete moved the later elements, so the second one of a commit hit the wrong element.
 func TestListRemovalsComeLast(t *testing.T) {
-	lk := lookup{typ: func(string) (string, error) { return "list", nil }}
+	lk := lookup{typ: func(string) (string, error) { return "list", nil }, do: func(...string) (string, error) { return "v", nil }}
 	ref := db.ObjRef{Name: "l", Kind: db.KindTable}
 	at := func(i int64) []db.KeyVal { return []db.KeyVal{{Col: "index", Val: i}} }
 	got, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(1)}, {Kind: db.Delete, ObjRef: ref, Key: at(3)},
@@ -341,9 +341,29 @@ func TestListRemovalsComeLast(t *testing.T) {
 	if want := []string{"LSET 1", "LSET 3", "LSET 4", "LREM 1", "LREM 1"}; !reflect.DeepEqual(shape, want) {
 		t.Errorf("plan = %q, want %q", shape, want)
 	}
-	lk.moved = func(_, i string) (bool, error) { return i == "3", nil }
-	if _, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(3)}}); err == nil {
-		t.Error("a delete of an element that moved was planned")
+	was := func(v any) []db.KeyVal { return []db.KeyVal{{Col: "index", Val: int64(3)}, {Col: "value", Val: v}} }
+	lk.loaded = func(_, i, v string) (bool, bool) { return i == "3" && v == "v3", i == "3" }
+	for name, c := range map[string]struct {
+		was []db.KeyVal
+		now string
+		ok  bool
+	}{
+		"as loaded":                    {was("v3"), "v3", true},
+		"another element":              {was("v3"), "v2", false},
+		"another one, read since":      {was("old"), "v3", false}, // a second tab read the list again
+		"bytes":                        {was([]byte("v\xff")), "v\xff", true},
+		"masked, read by this session": {was(db.Masked), "v3", true},
+		"masked, another one":          {was(db.Masked), "v2", false},
+		"without the row, as read":     {nil, "v3", true},
+		"without the row, another one": {nil, "v2", false},
+	} {
+		lk.do = func(...string) (string, error) { return c.now, nil }
+		if _, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(3), Was: c.was}}); (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := planChanges(lk, []db.Change{{Kind: db.Delete, ObjRef: ref, Key: at(4)}}); err == nil {
+		t.Error("an element that nobody knows was planned: the session is another one since a reconnect")
 	}
 }
 
@@ -478,5 +498,50 @@ func TestCommitRefusedWhenQueuedSaysWhy(t *testing.T) {
 			t.Errorf("%s: %v", why, err)
 		}
 		s.Close()
+	}
+}
+
+// A key that has become one of another type since it was loaded: the edit of one field was planned as one of the whole key.
+func TestPlanKeepsTheTypeTheEditWasMadeFor(t *testing.T) {
+	kv := func(p ...any) (out []db.KeyVal) {
+		for i := 0; i < len(p); i += 2 {
+			out = append(out, db.KeyVal{Col: p[i].(string), Val: p[i+1]})
+		}
+		return out
+	}
+	types := map[string]struct {
+		cols []string
+		key  []db.KeyVal
+		set  []db.KeyVal
+	}{
+		"string": {[]string{"value"}, kv("value", "v"), kv("value", "w")},
+		"hash":   {[]string{"field", "value"}, kv("field", "a"), kv("value", "w")},
+		"list":   {[]string{"index", "value"}, kv("index", int64(0)), kv("value", "w")},
+		"set":    {[]string{"member"}, kv("member", "a"), kv("member", "n")},
+		"zset":   {[]string{"member", "score"}, kv("member", "a"), kv("score", "5")},
+	}
+	for made, c := range types {
+		for now := range types {
+			lk := lookup{typ: func(string) (string, error) { return now, nil }, do: func(a ...string) (string, error) {
+				if a[len(a)-1] == "n" {
+					return "", goredis.Nil
+				}
+				return "1", nil
+			}}
+			for kind, ch := range map[string]db.Change{"update": {Kind: db.Update, Key: c.key, Set: c.set}, "delete": {Kind: db.Delete, Key: c.key}, "insert": {Kind: db.Insert, Set: c.set}} {
+				ch.ObjRef, ch.Cols = db.ObjRef{Name: "k"}, c.cols
+				st, err := planChanges(lk, []db.Change{ch})
+				if made != now && (err == nil || !strings.Contains(err.Error(), "is now a "+now+", not a "+made)) {
+					t.Errorf("%s of a %s, a %s now: %v, %v", kind, made, now, st, err)
+				} else if made == now && kind != "insert" && err != nil {
+					t.Errorf("%s of a %s: %v", kind, made, err)
+				}
+				if ch.Cols = nil; made != now && kind != "insert" && !(c.key[0].Col == "member" && (now == "set" || now == "zset")) { // both have a member
+					if st, err := planChanges(lk, []db.Change{ch}); err == nil {
+						t.Errorf("%s of a %s without the columns, a %s now: %v", kind, made, now, st)
+					}
+				}
+			}
+		}
 	}
 }

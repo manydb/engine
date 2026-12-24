@@ -282,6 +282,13 @@ func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, du
 		}
 		old[k] = r
 	}
+	wasOf := func(r []any) []db.KeyVal {
+		kv := make([]db.KeyVal, len(from.Columns))
+		for i, c := range from.Columns {
+			kv[i] = db.KeyVal{Col: c.Name, Val: r[i]}
+		}
+		return kv
+	}
 	var out []db.Change
 	seen := map[string]bool{}
 	for _, r := range to.Rows {
@@ -289,7 +296,7 @@ func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, du
 	}
 	for _, r := range from.Rows { // deletes go first: a new row may take over a unique value of a deleted one
 		if !seen[keyOf(r, fi)] {
-			out = append(out, db.Change{Kind: db.Delete, Key: keyVals(r, fi)})
+			out = append(out, db.Change{Kind: db.Delete, Key: keyVals(r, fi), Was: wasOf(r)})
 		}
 	}
 	clear(seen)
@@ -329,7 +336,7 @@ func dataDiff(from, to *db.Result, pk []string, left *Unseen) (_ []db.Change, du
 			}
 		}
 		if len(set) > 0 {
-			out = append(out, db.Change{Kind: db.Update, Key: keyVals(o, fi), Set: set})
+			out = append(out, db.Change{Kind: db.Update, Key: keyVals(o, fi), Set: set, Was: wasOf(o)})
 		}
 	}
 	return left.settle(out), dup, nil

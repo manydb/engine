@@ -33,6 +33,7 @@ type gridCol struct {
 	Type   string
 	PK     bool
 	Shared bool // PK is a key several rows can share (ClickHouse): rows are matched on every value instead
+	Place  bool // PK is the place of the row, see db.PlaceKey
 	Filled bool // the server gives a new row its value (db.ServerFills)
 	Width  int
 	Sized  bool // the user chose Width, so new rows do not change it
@@ -766,6 +767,13 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			}
 			return kv
 		}
+		was := func() []db.KeyVal {
+			kv := make([]db.KeyVal, len(g.Cols))
+			for i, c := range g.Cols {
+				kv[i] = db.KeyVal{Col: c.Name, Val: r.orig(i)}
+			}
+			return kv
+		}
 		switch {
 		case r.State == rowNew:
 			var set []db.KeyVal
@@ -775,14 +783,14 @@ func (g *Grid) Changes(ref db.ObjRef) []db.Change {
 			}
 			out = append(out, db.Change{Kind: db.Insert, ObjRef: ref, Set: append(set, r.Rest...), Like: r.Doc})
 		case r.State == rowDeleted:
-			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key()})
+			out = append(out, db.Change{Kind: db.Delete, ObjRef: ref, Key: key(), Was: was()})
 		case len(r.Dirty) > 0:
 			var set []db.KeyVal
 			sent, _ := g.sent(r, firsts)
 			for _, c := range sent {
 				set = append(set, db.KeyVal{Col: g.Cols[c].Name, Val: g.edited(r, c)})
 			}
-			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set})
+			out = append(out, db.Change{Kind: db.Update, ObjRef: ref, Key: key(), Set: set, Was: was()})
 		}
 	}
 	return out
@@ -885,9 +893,10 @@ type pendingRow struct {
 	doc   string
 }
 
-// rowKey is what tells a loaded row from the others, as Changes does.
+// rowKey is what tells a loaded row from the others, as Changes does. Behind a place there can be another row after a reload, so the
+// values count too.
 func (g *Grid) rowKey(r *gridRow) string {
-	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK && !c.Shared })
+	pk := slices.ContainsFunc(g.Cols, func(c gridCol) bool { return c.PK && !c.Shared && !c.Place })
 	var parts []string
 	for i, c := range g.Cols {
 		if !pk || c.PK && !c.Shared {
