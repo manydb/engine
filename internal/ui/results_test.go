@@ -81,3 +81,61 @@ func TestM8LabelAndTabNameTheResultTabs(t *testing.T) {
 		t.Fatalf("titles %v", titles)
 	}
 }
+
+// TestRunTakesItsOldMessageAway: the error of a failed statement stood on the status line beside the success of the
+// corrected one (engine#984). What another part of the program said stays.
+func TestRunTakesItsOldMessageAway(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.prefix("e")
+	runSQL(h, "boom")
+	if !strings.Contains(h.a.toast, "syntax error near boom") || !h.a.toastErr {
+		t.Fatalf("the error is not said: %q", h.a.toast)
+	}
+	runSQL(h, "select 1")
+	if h.a.toast != "" {
+		t.Errorf("after the corrected statement: %q", h.a.toast)
+	}
+	runSQL(h, "boom")
+	runSQL(h, "boom 2") // its own error takes the place
+	if !strings.Contains(h.a.toast, "boom") {
+		t.Errorf("the second error is not said: %q", h.a.toast)
+	}
+
+	runSQL(h, "")
+	if h.a.toast != "nothing to run" {
+		t.Fatalf("said %q", h.a.toast)
+	}
+	runSQL(h, "select 1")
+	if h.a.toast != "" {
+		t.Errorf("after a run of nothing: %q", h.a.toast)
+	}
+
+	h.a.ws().conn.ReadOnly = true
+	runSQL(h, "delete from customers")
+	if !h.a.toastErr {
+		t.Fatalf("a refused statement: %q", h.a.toast)
+	}
+	runSQL(h, "select 1")
+	if h.a.toast != "" {
+		t.Errorf("after a refused statement: %q", h.a.toast)
+	}
+	h.a.ws().conn.ReadOnly = false
+
+	runSQL(h, "boom")
+	h.a.did("the backup of shop is ready")
+	runSQL(h, "select 1")
+	if !strings.Contains(h.a.toast, "backup") {
+		t.Errorf("another part's message went with the run: %q", h.a.toast)
+	}
+	first := h.queryTab()
+	runSQL(h, "boom")
+	h.prefix("e")
+	if h.queryTab() == first {
+		t.Fatal("no second tab")
+	}
+	runSQL(h, "select 1")
+	if !strings.Contains(h.a.toast, "boom") {
+		t.Errorf("a run in another tab took the message: %q", h.a.toast)
+	}
+}

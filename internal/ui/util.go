@@ -39,7 +39,11 @@ func cutMiddle(s string, w int) string {
 		return ansi.Truncate(s, max(0, w), "…")
 	}
 	end := (w - 1) * 3 / 5
-	return ansi.Truncate(s, w-1-end, "") + "…" + ansi.TruncateLeft(s, n-end, "")
+	right := ansi.TruncateLeft(s, n-end, "")
+	if width(right) > end { // it kept the whole of a wide character that the cut falls into
+		right = ansi.TruncateLeft(s, n-end+1, "")
+	}
+	return ansi.Truncate(s, w-1-end, "") + "…" + right
 }
 
 // cutLabel is for lists: a name is cut in its middle, a text (it has spaces) at its end.
@@ -324,6 +328,19 @@ func homePath(p string) string {
 		if h, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(h, rest)
 		}
+	}
+	return p
+}
+
+// shownPath is p for a line of w cells: ~ for the home folder, and the end of one that is too long.
+func shownPath(p string, w int) string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		if rest, ok := strings.CutPrefix(p, h+string(filepath.Separator)); ok {
+			p = "~" + string(filepath.Separator) + rest
+		}
+	}
+	if over := width(p) - w; over > 0 {
+		p = ansi.TruncateLeft(p, over+1, "…")
 	}
 	return p
 }

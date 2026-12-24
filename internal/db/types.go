@@ -119,7 +119,7 @@ type Column struct {
 	KeyNotUnique bool
 	Extra        string // auto_increment, identity, comment...
 	RowID        bool   `json:",omitempty"` // SQLite: another name of the rowid, which SQLite numbers itself
-	Invisible    bool   `json:",omitempty"` // Oracle: SELECT * leaves it out, and so do the grid and, unless asked, an export
+	Invisible    bool   `json:",omitempty"` // Oracle, MySQL, MariaDB: SELECT * leaves it out, and so do the grid and, unless asked, an export
 	JSONText     bool   `json:"-"`          // MariaDB: a JSON column, which its server keeps and compares as text
 	Composite    bool   `json:"-"`          // PostgreSQL: a type made with CREATE TYPE ... AS (...)
 	// Bind: CockroachDB: the types that a value sent for the column is cast to, one after the other, and BindKey one that is
@@ -139,6 +139,9 @@ type ColumnProps struct {
 	Storage, TypeStorage string // PLAIN, EXTERNAL, EXTENDED or MAIN: of the column, and what its type starts with
 	Compression          string // pglz or lz4; "" = the server's setting
 	Comment              string
+	// Type is CockroachDB's own spelling of the type, "INT4" or "GEOMETRY(POINT,4326)", where format_type gives PostgreSQL's names,
+	// which mean something else there. "" on every other engine, and for a type of the user's own.
+	Type string
 }
 
 // ColumnDetailer is implemented by sessions whose columns have ColumnProps; the answer is by column name.

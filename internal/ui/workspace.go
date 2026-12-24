@@ -1354,18 +1354,15 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 	apply := func(l safemode.Level) tea.Cmd {
 		w.level = l
 		// the level lives in the connection (as in TablePlus), so config and toolbar cannot disagree
-		for i := range w.a.d.Conns {
-			if w.a.d.Conns[i].Name == w.conn.Name {
-				w.a.d.Conns[i].SafeMode = string(l)
-				w.conn.SafeMode = string(l)
-				if w.conn.Source != "" { // [[source]] files are read-only: say so instead of claiming it was saved
-					return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
-				}
-				if err := w.a.saveConns(); err != nil {
-					return w.a.fail(err)
-				}
-				break // the save may have replaced the list
-			}
+		w.conn.SafeMode = string(l)
+		kept, err := w.setSaved(func(c *config.Connection) { c.SafeMode = string(l) })
+		switch {
+		case err != nil:
+			return w.a.fail(err)
+		case !kept:
+			return w.a.say("safe mode: %s%s", l.Label(), notSaved)
+		case w.conn.Source != "": // [[source]] files are read-only: say so instead of claiming it was saved
+			return w.a.did("safe mode: %s for this session only (%s comes from %s; set safe_mode there to keep it)", l.Label(), w.conn.Name, w.conn.Source)
 		}
 		return w.a.did("safe mode: %s", l.Label())
 	}
@@ -1647,49 +1644,115 @@ func (w *Workspace) statusContext() string {
 }
 
 // crumbs is the top bar's content: the path on the left (connection ▸ database ▸ tab), the
-// state badges on the right (safe mode, unsaved edits, sending, workspace index).
-func (w *Workspace) crumbs(th Theme) (left, right []string) {
-	c := w.conn
-	on := func(st lipgloss.Style) lipgloss.Style { return th.on(th.StatusBar, st) }
+// state badges on the right (safe mode, unsaved edits, sending, workspace index). In a bar of W cells (0 = any width)
+// the texts of the path are cut in the middle first, then the parts that matter least go; what one looks for before a
+// write (safe mode, unsaved, READ-ONLY, the tag) is whole as long as it fits at all.
+func (w *Workspace) crumbs(th Theme, W int) (l, right string) {
+	for step := 0; ; step++ {
+		texts := []string{oneLine(w.conn.Name), oneLine(w.here()), ""}
+		if t := w.tab(); t != nil {
+			texts[2] = oneLine(t.Title())
+		}
+		var more, alone bool
+		if l, right, more, alone = w.crumbsAt(th, texts, step); W <= 0 {
+			return l, right
+		}
+		least := 10 // cells of a text: less says little
+		if alone {  // the connection's name is all that is left of the path
+			least = 5
+		}
+		over := func() int { return width(l) + width(right) + 1 + boolInt(right != "") - W } // a blank between the sides, one at the end
+		for n := over(); n > 0; n = over() {
+			i := 0
+			for j := range texts {
+				if !alone && width(texts[j]) > width(texts[i]) {
+					i = j
+				}
+			}
+			if width(texts[i]) <= least {
+				break
+			}
+			texts[i] = cutMiddle(texts[i], max(least, width(texts[i])-(n+2)/3))
+			l, right, _, _ = w.crumbsAt(th, texts, step)
+		}
+		if over() <= 0 || !more {
+			return l, right
+		}
+	}
+}
+
+// crumbsAt draws the two sides with these texts for the connection, the place and the tab. Every step leaves out one part
+// more; more is false when nothing is left to leave out, alone true when only the connection is left of the path.
+func (w *Workspace) crumbsAt(th Theme, texts []string, step int) (l, r string, more, alone bool) {
+	c, bar := w.conn, th.StatusBar
+	on := func(st lipgloss.Style) lipgloss.Style { return th.on(bar, st) }
+	const (
+		noProgram = iota + 1
+		noEncoding
+		noDriver
+		noIndex
+		noPlace
+		noTab
+		noName
+		noSending
+		noTag
+		noUnsaved
+	)
+	if step < noProgram {
+		l = th.TabActive.Render(" ▣ manydb ") + bar.Render(" ")
+	} else {
+		l = bar.Render(" ")
+	}
 	dot := on(th.OK).Render("● ")
 	if w.lost {
 		dot = on(th.Err).Render("✗ ")
 	} else if w.busy() || w.applying {
 		dot = on(th.Warn).Render(w.a.spinner() + " ")
 	}
-	name := dot + th.StatusKey.Render(c.Name)
-	if c.Tag != "" || c.Color != "" {
-		name += th.StatusBar.Render(" ") + th.TagStyle(c.Tag, w.a.tagColor(c)).Render(" "+strings.ToUpper(orDefault(c.Tag, "●"))+" ")
+	name := []string{}
+	if step < noName {
+		name = append(name, dot+th.StatusKey.Render(texts[0]))
+	}
+	if (c.Tag != "" || c.Color != "") && step < noTag {
+		name = append(name, th.TagStyle(c.Tag, w.a.tagColor(c)).Render(" "+strings.ToUpper(orDefault(c.Tag, "●"))+" "))
 	}
 	if c.ReadOnly {
-		name += th.StatusBar.Render(" ") + on(th.Warn).Bold(true).Render("READ-ONLY")
+		name = append(name, on(th.Warn).Bold(true).Render("READ-ONLY"))
 	}
-	left = append(left, name)
-	where := w.here()
-	left = append(left, on(th.DriverStyle(c.Driver)).Render(c.Driver)+th.StatusBar.Render(" "+oneLine(where)))
-	if t := w.tab(); t != nil {
-		left = append(left, th.StatusBar.Bold(true).Render(oneLine(t.Title())))
+	left := []string{strings.Join(name, bar.Render(" "))}
+	switch {
+	case step < noDriver:
+		left = append(left, on(th.DriverStyle(c.Driver)).Render(c.Driver)+bar.Render(" "+texts[1]))
+	case step < noPlace:
+		left = append(left, bar.Render(texts[1]))
 	}
-	if w.level == safemode.Silent && c.Tag == "production" { // nothing asks before a write on production: say so loudly
-		right = append(right, on(th.Warn).Render("safe mode off"))
-	} else if w.level == safemode.Silent {
-		right = append(right, on(th.Dim).Render("safe mode off"))
-	} else {
+	if texts[2] != "" && step < noTab {
+		left = append(left, bar.Bold(true).Render(texts[2]))
+	}
+	l += strings.Join(left, on(th.Dim).Render(" ▸ "))
+
+	var right []string
+	switch {
+	case w.level != safemode.Silent:
 		right = append(right, on(th.Warn).Bold(true).Render("⚠ "+w.level.Label()))
+	case c.Tag == "production": // nothing asks before a write on production: say so loudly
+		right = append(right, on(th.Warn).Render("safe mode off"))
+	default:
+		right = append(right, on(th.Dim).Render("safe mode off"))
 	}
-	if c.Encoding != "" {
-		right = append(right, th.StatusBar.Render("enc "+c.Encoding))
+	if c.Encoding != "" && step < noEncoding {
+		right = append(right, bar.Render("enc "+c.Encoding))
 	}
-	if w.dirty() {
+	if w.dirty() && step < noUnsaved {
 		right = append(right, on(th.Warn).Bold(true).Render("● unsaved"))
 	}
-	if w.applying {
+	if w.applying && step < noSending {
 		right = append(right, on(th.Accent).Render("sending…"))
 	}
-	if len(w.a.wss) > 1 {
-		right = append(right, th.StatusBar.Render(fmt.Sprintf("workspace %d/%d", w.a.active+1, len(w.a.wss))))
+	if len(w.a.wss) > 1 && step < noIndex {
+		right = append(right, bar.Render(fmt.Sprintf("workspace %d/%d", w.a.active+1, len(w.a.wss))))
 	}
-	return left, right
+	return l, strings.Join(right, bar.Render("  ")), step < noUnsaved, step >= noTab
 }
 
 // canDetail says whether the row-detail pane can have the keyboard: the tab on screen has rows. Those of a query take the

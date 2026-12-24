@@ -861,7 +861,12 @@ func (w *welcome) save(v map[string]string, idx int) tea.Cmd {
 	var first func() error
 	if idx >= 0 {
 		old := next[idx]
-		first = func() error { return config.LeavesKeychain(old, c) }
+		first = func() error {
+			if config.Gone(w.a.d.ConnPath, old.Name) { // the form would make it again, with its password
+				return errGone(old.Name)
+			}
+			return config.LeavesKeychain(old, c)
+		}
 		next[idx] = c
 	} else {
 		next = append(next, c)
@@ -1071,8 +1076,8 @@ func (w *welcome) view(th Theme, W, H int) string {
 			"  " + th.chips(k(keymap.Grid, "filters"), "filter rows", k(g, "safe_mode"), "safe mode"),
 			"",
 			" " + th.Section.Render("Files"),
-			"  " + th.Dim.Render("~/.config/manydb/connections.toml"),
-			"  " + th.Dim.Render("~/.config/manydb/config.toml   keys and prefix"),
+			"  " + th.Dim.Render(shownPath(w.a.d.ConnPath, sideW-6)),
+			"  " + th.Dim.Render(shownPath(w.a.cfgPath(), sideW-24)+"   keys and prefix"),
 			"  " + th.Dim.Render("manydb -keys prints your bindings"),
 		}
 		side := frame(th, "Quick start", "", strings.Join(qs, "\n"), sideW, bodyH, false)

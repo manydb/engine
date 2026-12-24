@@ -97,6 +97,22 @@ func TestM5Diffs(t *testing.T) {
 	h.want("nothing to change")
 }
 
+func TestSchemaDiffCountsEveryDropOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{
+		"public": {{ObjRef: db.ObjRef{Schema: "public", Name: "old_log", Kind: db.KindTable}}},
+		"app":    {{ObjRef: db.ObjRef{Schema: "app", Name: "invoices", Kind: db.KindTable}}},
+	}
+	for _, drops := range []string{"true", "false"} { // without them it stands in the tab as a comment
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		setField(t, h, "drops", drops)
+		h.press("enter")
+		h.want("schema diff: 2 statements written")
+	}
+}
+
 func TestSchemaDiffRefusesAnUnknownSchema(t *testing.T) { // it lists no tables: the diff would drop every one
 	h := newHarness(t, nil)
 	h.connect()

@@ -153,7 +153,7 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 	}
 	for _, c := range cols {
 		if d.Name == "duckdb" && isNestedDuck(c.Type) {
-			d.nested[c.Name], d.shown[c.Name] = c.Type, "CAST(to_json("+d.Quote(c.Name)+") AS VARCHAR)"
+			d.nested[c.Name], d.shown[c.Name] = c.Type, d.duckShown(c.Type, d.Quote(c.Name))
 			continue
 		}
 		d.binary[c.Name] = binaryType.MatchString(c.Type)

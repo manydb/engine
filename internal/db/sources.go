@@ -105,7 +105,7 @@ func Reshaped(lexer, stmt string, masked func(name string) bool) (r Reshape) {
 			r.All = true
 		}
 	}
-	r.All = r.All || !ok
+	r.All = r.All || !ok || (pivot || unpivot) && leads(dialect, toks, mentions(toks), masked)
 	r.Names = r.All && (pivot || !ok)
 	return r
 }
@@ -122,6 +122,7 @@ func pivoted(lexer, dialect, stmt string, masked func(name string) bool) (r Resh
 		return Reshape{All: true, Names: dialect == "snowflake"}
 	}
 	moved, pivot := false, false
+	var sources []string // what PIVOT makes its columns of
 	for i, t := range toks {
 		if !t.is("pivot", "unpivot") {
 			continue
@@ -130,11 +131,39 @@ func pivoted(lexer, dialect, stmt string, masked func(name string) bool) (r Resh
 		}
 		if i < len(toks) && toks[i].is("(") {
 			moved, pivot = true, pivot || t.is("pivot")
+			if t.is("pivot") {
+				sources = append(sources, mentions(toks[i+1:find(toks, i+1, "in")])...)
+			}
 		}
 	}
-	r.All = moved && slices.ContainsFunc(toks, func(t sqlTok) bool { return t.ident() && masked(t.s) })
+	r.All = moved && slices.ContainsFunc(toks, func(t sqlTok) bool { return t.ident() && masked(t.s) }) || leads(dialect, toks, sources, masked)
 	r.Names = r.All && pivot && dialect == "snowflake"
 	return r
+}
+
+// leads says whether one of names stands for a masked column in the statement, or for one that cannot be told: a CTE or a
+// subquery may have given it a new name.
+func leads(dialect string, toks []sqlTok, names []string, masked func(name string) bool) bool {
+	if len(names) == 0 {
+		return false
+	}
+	if nesting(toks) > maxNesting {
+		return true
+	}
+	t := &tracer{dialect: dialect, batch: true, aliases: map[string][]string{}, given: map[string]bool{}, words: map[string]bool{}}
+	toks = t.modifiers(toks)
+	t.all = t.from(toks)
+	parts := [][]sqlTok{toks}
+	if dialect == "mssql" || slices.ContainsFunc(toks, func(x sqlTok) bool { return x.is(";") }) {
+		parts = selects(toks)
+	}
+	for _, st := range parts {
+		collectAliases(st, t.aliases)
+		t.walk(st)
+	}
+	return slices.ContainsFunc(names, func(n string) bool {
+		return slices.ContainsFunc(t.follow(n, []string{n}, false), func(of string) bool { return of == UnknownSource || masked(of) })
+	})
 }
 
 // folded says whether a T-SQL statement with FOR JSON or FOR XML names a masked column, or a * that may hold one.

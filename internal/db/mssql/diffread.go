@@ -43,7 +43,7 @@ var restQueries = [][2]string{
 }
 
 func rest(ctx context.Context, s *sqlbase.Session, schema string) (*db.SchemaRest, error) {
-	out := &db.SchemaRest{NotCompared: []string{"owners and permissions", "security policies", "the names of defaults", "extended properties but MS_Description"}}
+	out := &db.SchemaRest{NotCompared: []string{"owners and permissions", "security policies", "the names of defaults", "extended properties but MS_Description", "PERSISTED of computed columns", "statistics", "full-text indexes"}}
 	for _, q := range restQueries {
 		res, err := s.Q(ctx, q[1]+" ORDER BY 1, 2", schema)
 		if err != nil {

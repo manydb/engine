@@ -20,7 +20,7 @@ func TestFakeDocuments(t *testing.T) {
 	}
 	for typ, has := range map[string]bool{"objectId": false, "mixed": false, "object": false, "date": false, "int32": true, "string": true, "uuid": true, "double": true} {
 		ids := map[any]bool{}
-		for _, c := range FakeRows("mongo", cols(typ), 5000, 7) {
+		for _, c := range fakeRows("mongo", cols(typ), 5000, 7) {
 			id, ok := find(c, "_id")
 			if _, tags := find(c, "tags"); ok != has || tags || len(c.Set) == 0 {
 				t.Fatalf("%s: %+v", typ, c.Set)
@@ -31,14 +31,8 @@ func TestFakeDocuments(t *testing.T) {
 			t.Errorf("%s: only %d different keys", typ, len(ids))
 		}
 	}
-	if !reflect.DeepEqual(FakeRows("mongo", cols("string"), 5, 7), FakeRows("mongo", cols("string"), 5, 7)) {
+	if !reflect.DeepEqual(fakeRows("mongo", cols("string"), 5, 7), fakeRows("mongo", cols("string"), 5, 7)) {
 		t.Error("the same seed gives other rows")
-	}
-	if _, err := FakeFor(db.ObjRef{Name: "c"}, "mongo", cols("objectId")[:1], 2, 1); err == nil {
-		t.Error("an empty collection got empty documents")
-	}
-	if got, err := FakeFor(db.ObjRef{Name: "c"}, "postgres", cols("int"), 2, 1); err != nil || got[1].Name != "c" {
-		t.Error(got, err)
 	}
 }
 
@@ -92,7 +86,7 @@ func TestFakeDocumentsOnServers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			changes, err := FakeFor(ref, s.Caps().Dialect, before, 50, 7)
+			changes, err := FakeFor(ctx, s, ref, before, 50, 7)
 			if err != nil {
 				t.Fatal(err)
 			}

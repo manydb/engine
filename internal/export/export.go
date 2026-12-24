@@ -37,7 +37,7 @@ type Options struct {
 	Format    Format
 	CSV       config.CSV
 	Columns   []string // subset to write; empty = all
-	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle)
+	Invisible bool     // with the table's INVISIBLE columns, which are left out otherwise (Oracle, MySQL)
 	Gzip      bool     // wrap the writer in gzip (csv/json/sql only)
 	Table     string   // for sql INSERTs / xlsx sheet name
 	Schema    string   // sql only: qualifies Table

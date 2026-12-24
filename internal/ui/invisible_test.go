@@ -40,7 +40,7 @@ func TestInvisibleColumnStaysOutOfTheGrid(t *testing.T) {
 	}
 }
 
-// Several tables at once: which of them have such a column is not known, so Oracle is asked about all of them.
+// Several tables at once: which of them have such a column is not known, so the engines that can are asked about all of them.
 func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 	h := newHarness(t, nil)
 	h.connect()
@@ -49,6 +49,10 @@ func TestExportOfSeveralTablesAsksForInvisibleColumns(t *testing.T) {
 	h.pump(h.a.ws().exportTables(refs))
 	h.want("one file each")
 	h.wantNot("INVISIBLE")
+	h.press("esc")
+	h.a.ws().caps.Dialect = "mysql"
+	h.pump(h.a.ws().exportTables(refs))
+	h.want("Include INVISIBLE columns, if any")
 	h.press("esc")
 	h.a.ws().caps.Dialect = "oracle"
 	for _, on := range []string{"false", "true"} {

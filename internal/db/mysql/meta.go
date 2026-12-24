@@ -130,7 +130,7 @@ func (s *session) loadColumns(ctx context.Context, ref db.ObjRef) ([]db.Column, 
 		if json {
 			typ, coll = "json", sql.NullString{}
 		}
-		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI", JSONText: json}
+		c := db.Column{Name: name, OrigName: name, Type: typ, Nullable: nullable == "YES", PK: key == "PRI", JSONText: json, Invisible: slices.Contains(strings.Fields(extra), "INVISIBLE")}
 		c.Default, c.HasDef = columnDefault(dataType, def, extra, s.maria)
 		if c.HasDef && !strings.Contains(extra, "DEFAULT_GENERATED") && (dataType == "binary" || dataType == "varbinary") {
 			if binDefs == nil {
