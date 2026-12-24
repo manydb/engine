@@ -108,17 +108,20 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 	return nil
 }
 
-// pickExportTables lists the tables of every schema; the ticked ones are exported together.
+// pickExportTables lists the tables of every schema, or of the open database on an engine without schemas; the ticked ones are exported together.
 func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
 	if err := w.elsewhere(); err != nil {
 		return w.a.fail(err)
 	}
-	sess, cur := w.sess, w.sess.CurrentSchema()
+	sess, cur, hasSchemas := w.sess, w.sess.CurrentSchema(), w.caps.Schemas
 	return liveCmd(func() func() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		var refs []db.ObjRef
 		schemas, err := sess.Schemas(ctx)
+		if !hasSchemas { // Schemas is nil there: Objects takes "" for the open database
+			schemas = []string{""}
+		}
 		// the server's own only when the export starts from it: ticking all must not take the catalog along
 		from := cur
 		if first != nil {
@@ -145,11 +148,19 @@ func (w *Workspace) pickExportTables(first *db.ObjRef) tea.Cmd {
 			if err != nil {
 				return w.a.fail(err)
 			}
+			title := "Export which tables?"
+			if hasSchemas {
+				title += " (all schemas)"
+			}
 			var items []checkItem
 			for _, r := range refs {
-				items = append(items, checkItem{Label: r.Schema + "." + r.Name, Checked: first != nil && *first == r})
+				label := r.Name
+				if hasSchemas {
+					label = r.Schema + "." + r.Name
+				}
+				items = append(items, checkItem{Label: label, Checked: first != nil && *first == r})
 			}
-			w.a.push(&checklistDlg{title: "Export which tables? (all schemas)", items: items, onOK: func(items []checkItem) tea.Cmd {
+			w.a.push(&checklistDlg{title: title, items: items, onOK: func(items []checkItem) tea.Cmd {
 				var picked []db.ObjRef
 				for i, it := range items {
 					if it.Checked {

@@ -30,6 +30,12 @@ func newRealHarness(t *testing.T, urlEnv, def string) *harness {
 	if u == "" {
 		u = def
 	}
+	return newURLHarness(t, u)
+}
+
+// newURLHarness is the real UI on the real driver of u; a database in a file needs no server.
+func newURLHarness(t *testing.T, u string) *harness {
+	t.Helper()
 	conn, err := config.ParseURL(u)
 	if err != nil {
 		t.Fatal(err)
