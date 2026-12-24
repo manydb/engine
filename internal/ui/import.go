@@ -203,7 +203,7 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		fields = append(fields, formField{Kind: fLabel, Value: fit(strings.Join(r, " | "), 60)})
 	}
 	fields = append(fields, formField{Kind: fHeading, Value: "Column mapping: file column → " + o.Table.Name})
-	var alone []string // file columns without a table column of that name
+	alone := map[string]string{} // file columns without a table column of that name, by the key of their choice
 	for i, c := range fileCols {
 		def, options := skip, append([]string{skip}, tableCols...)
 		for _, tc := range tableCols {
@@ -217,13 +217,23 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 			}
 		}
 		if def == skip {
-			alone = append(alone, c)
+			alone[fmt.Sprint(i)] = c
 		}
 		fields = append(fields, formField{Key: fmt.Sprint(i), Label: c, Kind: fChoice, Options: options, Value: def})
 	}
-	if len(alone) > 0 {
-		fields = append(fields, formField{Kind: fLabel, Value: "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(alone, ", "), 76)})
+	skipped := func(v map[string]string) string { // those that were not mapped by hand
+		var left []string
+		for i := range fileCols {
+			if c, ok := alone[fmt.Sprint(i)]; ok && v[fmt.Sprint(i)] == skip {
+				left = append(left, c)
+			}
+		}
+		if len(left) == 0 {
+			return ""
+		}
+		return "⚠ " + fit("Skipped, "+o.Table.Name+" has no column of that name: "+strings.Join(left, ", "), 76)
 	}
+	fields = append(fields, formField{Kind: fLabel, Show: func(v map[string]string) bool { return skipped(v) != "" }})
 	f := newForm("Import "+filepath.Base(path), fields, func(v map[string]string) tea.Cmd {
 		o.Mapping = map[string]string{}
 		for i, c := range fileCols {
@@ -239,6 +249,9 @@ func (w *Workspace) mapColumns(path string, o importer.Options, fileCols []strin
 		return w.startImport(path, o)
 	})
 	f.submit = "Enter: import"
+	warning := f.fields[len(f.fields)-1]
+	warning.Value = skipped(f.values())
+	f.onChange = func(_ string, v map[string]string) { warning.Value = skipped(v) }
 	f.validate = func(v map[string]string) error { // two file columns into one table column would fail mid-import
 		from := map[string]string{}
 		fold := strings.ToLower
