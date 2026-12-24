@@ -553,6 +553,11 @@ func fit(v any, typ, dialect string, o Options) any {
 	if !ok {
 		return v
 	}
+	if b, err := db.EditedValue(s, nil, typ, dialect); err == nil && dialect == "mysql" { // a geometry, as \x or as POINT(1 2)
+		if b, ok := b.([]byte); ok {
+			return b
+		}
+	}
 	if h, ok := strings.CutPrefix(s, `\x`); ok && dialect != "postgres" && hasAny(typ, binaryTypes) { // PostgreSQL reads \x itself
 		if b, err := hex.DecodeString(h); err == nil {
 			return b

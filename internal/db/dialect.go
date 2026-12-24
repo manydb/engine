@@ -67,6 +67,8 @@ type Dialect struct {
 	noList        map[string]bool
 	// number are the types of MySQL's numeric columns: text that is no number would count as 0 there.
 	number map[string]string
+	// spatial: the columns of MySQL that hold a geometry (asGeom)
+	spatial map[string]bool
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

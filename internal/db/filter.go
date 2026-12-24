@@ -134,8 +134,9 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 			}
 			return d
 		}
-		d.number = map[string]string{}
+		d.number, d.spatial = map[string]string{}, map[string]bool{}
 		for _, c := range cols {
+			d.spatial[c.Name] = holdsGeom(d.Name, c.Type)
 			if typ := strings.ToLower(c.Type); mysqlNumeric.MatchString(typ) {
 				d.number[c.Name] = typ
 				if strings.HasPrefix(typ, "bit") {
@@ -178,7 +179,11 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 
 // shownBytes are the bytes that a binary cell shows as s; ok is false for any other text.
 func shownBytes(s string) (b []byte, ok bool) {
-	v, err := EditedValue(s, []byte(nil), "")
+	if geomStart.MatchString(s) { // as most programs write it: little endian
+		b, err := geomBytes(s, geomLayout{})
+		return b, err == nil
+	}
+	v, err := EditedValue(s, []byte(nil), "", "")
 	b, ok = v.([]byte)
 	return b, ok && err == nil
 }
@@ -190,6 +195,16 @@ func asBytes(next func(any) string) func(any) string {
 			if b, ok := shownBytes(s); ok {
 				return next(b)
 			}
+		}
+		return next(v)
+	}
+}
+
+// asGeom makes next bind the text of a geometry, or its \x, as the bytes that MySQL compares a spatial column with.
+func asGeom(next func(any) string) func(any) string {
+	return func(v any) string {
+		if b, err := EditedValue(v, nil, "geometry", "mysql"); err == nil {
+			return next(b)
 		}
 		return next(v)
 	}
@@ -219,7 +234,7 @@ func (d Dialect) stored(name, s string) (v any, ok bool) {
 
 // shownNumber is the number that a cell shows as s.
 func shownNumber(s string) (any, bool) {
-	v, _ := EditedValue(s, int64(0), "")
+	v, _ := EditedValue(s, int64(0), "", "")
 	_, text := v.(string)
 	return v, !text
 }
@@ -518,6 +533,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				return jsonCondition(d, col, d.json[name], f, next)
 			case bare && ComparesValues(f.Op) && d.number[name] != "" && f.Column == name: // any column: the text is meant for the others
 				return numberCondition(d, col, d.number[name], f, next)
+			case bare && ComparesValues(f.Op) && d.spatial[name] && f.Column == name:
+				next = asGeom(next)
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
 				if _, ok := d.stored(name, f.Value); ok && f.Op == "=" {
 					f.Op = "IN"

@@ -81,7 +81,7 @@ type Grid struct {
 	Sorts                []db.Sort // server-side sort keys: with more than one the header numbers them (▲1 ▼2)
 	RowOffset            int       // first row number shown in the gutter (paging)
 	NoStripes            bool      // table.alternating_rows = false
-	DecodeSpatial        bool      // table.decode_spatial: geometry bytes show as WKT
+	DecodeSpatial        bool      // table.decode_spatial: a geometry shows as WKT
 	wktCache             map[wktKey]wktEntry
 	land                 []spot // see AllSaved
 	landRow              int
@@ -517,7 +517,7 @@ func (g *Grid) StartEdit() bool {
 	}
 	text := ""
 	if v := r.Cur[g.col]; !isSpecial(v) {
-		text = db.FormatValue(v)
+		text = db.FormatValue(g.shown(r, g.col))
 	}
 	e := newLine(text)
 	e.Lines = true
@@ -1052,7 +1052,7 @@ func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 
 // edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
 func (g *Grid) edited(r *gridRow, c int) any {
-	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type)
+	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect)
 	if err != nil {
 		return r.Cur[c]
 	}
@@ -1069,7 +1069,7 @@ func (g *Grid) BadCell() error {
 			}
 		}
 		for c := range r.Dirty {
-			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type); err != nil && r.State != rowDeleted {
+			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect); err != nil && r.State != rowDeleted {
 				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
 			}
 		}
