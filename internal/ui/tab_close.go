@@ -252,6 +252,16 @@ func (w *Workspace) dirtyTables(refs ...db.ObjRef) (n int) {
 	return n
 }
 
+// tableRefs are the tables that are open in a tab.
+func (w *Workspace) tableRefs() (refs []db.ObjRef) {
+	for _, t := range w.tabs {
+		if tt, ok := t.(*tableTab); ok {
+			refs = append(refs, tt.ref)
+		}
+	}
+	return refs
+}
+
 // lostNote is the warning a drop or truncate form shows when it takes unsaved edits with it.
 func (w *Workspace) lostNote(refs ...db.ObjRef) string {
 	if n := w.dirtyTables(refs...); n > 0 {

@@ -12,6 +12,7 @@ import (
 const crdbIdent = `"(?:[^"]|"")+"`
 
 var (
+	crdbFirst   = regexp.MustCompile(`^` + crdbIdent)
 	crdbDropped = regexp.MustCompile(`^(?:ALTER TABLE .+ DROP CONSTRAINT |DROP INDEX (?:` + crdbIdent + `\.)?)(` + crdbIdent + `)$`)
 	crdbRenamed = regexp.MustCompile(`^(ALTER TABLE .+ RENAME CONSTRAINT |ALTER INDEX (?:` + crdbIdent + `\.)?)(` + crdbIdent + `)( (?:RENAME )?TO )(` + crdbIdent + `)$`)
 	crdbAdded   = regexp.MustCompile(`^(ALTER TABLE .+? ADD CONSTRAINT |CREATE (?:UNIQUE )?INDEX )(` + crdbIdent + `) `)

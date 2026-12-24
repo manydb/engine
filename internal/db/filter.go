@@ -123,8 +123,9 @@ func (d Dialect) WithColumns(cols []Column) Dialect {
 			}
 		}
 		if d.Name == "postgres" {
-			d.unsorted = map[string]bool{}
+			d.unsorted, d.bind, d.bindKey, d.noList = map[string]bool{}, map[string][]string{}, map[string][]string{}, map[string]bool{}
 			for _, c := range cols {
+				d.bind[c.Name], d.bindKey[c.Name], d.noList[c.Name] = c.Bind, c.BindKey, c.NoList
 				typ := strings.ToLower(c.Type)
 				d.unsorted[c.Name] = slices.Contains(Unsortable[d.Name], strings.TrimSuffix(typ, "[]"))
 				if c.Composite || d.unsorted[c.Name] && typ != "json" && !slices.Contains([]string{"cid", "xid", "aclitem"}, strings.TrimSuffix(typ, "[]")) {
@@ -487,6 +488,24 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 					col = "RTRIM(" + col + ")"
 				}
 			}
+			if col == d.Quote(name) && ComparesValues(f.Op) && d.nested[name] == "" && len(d.bindKey[name]) > 0 {
+				param := next
+				next = func(v any) string {
+					pre, post := castsTo(d.bindKey[name])
+					return pre + param(v) + post
+				}
+			}
+			if d.noList[name] && col == d.Quote(name) && d.nested[name] == "" && strings.HasSuffix(f.Op, "IN") {
+				op, join := "=", " OR "
+				if f.Op == "NOT IN" {
+					op, join = "<>", " AND "
+				}
+				each := SplitList(f.Value)
+				for i, v := range each {
+					each[i] = col + " " + op + " " + next(v)
+				}
+				return "(" + strings.Join(each, join) + ")", nil
+			}
 			f := f
 			switch bare := col == d.Quote(name); { // a column cast to text is compared with the text
 			case bare && ComparesValues(f.Op) && oracleCompared[d.oracle[name]] && (d.oracle[name] != "JSON" || equalityOp(f.Op)):
@@ -734,7 +753,7 @@ func BulkUpdate(d Dialect, ref ObjRef, fs FilterSet, set []KeyVal, cols []string
 			b.raw(", ")
 		}
 		b.raw(d.Quote(kv.Col) + " = ")
-		b.val(kv.Val)
+		b.val(bound(kv, d.bind))
 	}
 	start := len(b.args) + 1
 	where, args, err := fs.Where(d, cols, start)
