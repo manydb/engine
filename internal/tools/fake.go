@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,14 +35,28 @@ func intMax(dialect, x string) int64 {
 
 func pkBase(hi int64, n int, seed int64) int64 {
 	if room := hi - int64(n) - 1; room > 1_000_000 {
-		return 1_000_000 + int64(uint64(seed)%uint64(room-1_000_000+1))
+		x := uint64(seed) * 0x9e3779b97f4a7c15 // seeds that follow each other start far from each other
+		return 1_000_000 + int64((x^x>>32)%uint64(room-1_000_000+1))
 	}
 	return 0
 }
 
-// FakeFor is FakeRows for the table ref. A collection without a field to make up is refused: it has no documents that show any.
-func FakeFor(ref db.ObjRef, dialect string, cols []db.Column, n int, seed int64) ([]db.Change, error) {
-	changes := FakeRows(dialect, cols, n, seed)
+// FakeFor plans n rows of made-up values for the table ref. Its unique indexes and what is in the table are read first, so that no
+// value comes twice. A collection without a field to make up is refused: it has no documents that show any.
+func FakeFor(ctx context.Context, sess db.Session, ref db.ObjRef, cols []db.Column, n int, seed int64) ([]db.Change, error) {
+	dialect := sess.Caps().Dialect
+	idxs, _ := sess.Indexes(ctx, ref) // without them the server is the one that says no
+	f := newFaker(dialect, cols, idxs, n, seed)
+	if f.missing != "" && n > 1 {
+		if ddl, err := sess.DDL(ctx, ref); err != nil || !sparseRe.MatchString(ddl) {
+			return nil, fmt.Errorf("%s has a unique index on %s, a field that fake data leaves out: only one document can be without it", ref.Name, f.missing)
+		}
+	}
+	taken(ctx, sess, ref, f.cols, f.unique)
+	changes, err := f.rows(ref.Name, n)
+	if err != nil {
+		return nil, err
+	}
 	for i := range changes {
 		changes[i].ObjRef = ref
 		if db.DocumentJSON(dialect) && len(changes[i].Set) == 0 {
@@ -50,71 +66,97 @@ func FakeFor(ref db.ObjRef, dialect string, cols []db.Column, n int, seed int64)
 	return changes, nil
 }
 
-// FakeRows returns n Insert changes (ObjRef left to the caller) with values that fit each column's type in the
-// given dialect. Columns the server fills itself are skipped: generated, identity / auto-increment / serial, and a
-// primary key with a default. The same seed gives the same values (timestamps are relative to now).
-func FakeRows(dialect string, cols []db.Column, n int, seed int64) []db.Change {
-	rng := rand.New(rand.NewPCG(uint64(seed), 0x57ebd))
-	now := time.Now().Truncate(time.Second)
+var sparseRe = regexp.MustCompile(`"?sparse"?: ?true`)
+
+// faker makes rows with values that fit each column's type in the given dialect. Columns the server fills itself are skipped:
+// generated, identity / auto-increment / serial, and a primary key with a default. The same seed gives the same values
+// (timestamps are relative to now) as long as they are not in the table.
+type faker struct {
+	dialect string
+	cols    []db.Column
+	rng     *rand.Rand
+	now     time.Time
+	unique  []*distinct
+	missing string // see uniqueKeys
+}
+
+func newFaker(dialect string, cols []db.Column, idxs []db.Index, n int, seed int64) *faker {
+	f := &faker{dialect: dialect, cols: slices.Clone(cols), rng: rand.New(rand.NewPCG(uint64(seed), 0x57ebd)), now: time.Now().Truncate(time.Second)}
+	size := func(i int) (int64, bool) {
+		r := &draw{Rand: rand.New(rand.NewPCG(1, 1)), counting: true, size: 1}
+		v := f.value(i, r)
+		return r.size, v != nil && v != db.Null
+	}
+	keys, missing := uniqueKeys(dialect, f.cols, idxs, size)
+	f.unique, f.missing = distinctOf(keys, size, n, seed), missing
+	return f
+}
+
+func serverFills(dialect string, col db.Column) bool {
+	x, extra := strings.ToLower(col.Type), strings.ToLower(col.Extra)
+	serial := strings.Contains(x, "serial") || strings.Contains(extra, "serial") || strings.Contains(extra, "auto_increment") || strings.Contains(extra, "identity")
+	return serial || col.Generated() || col.PK && col.HasDef || dialect == "mssql" && (x == "timestamp" || x == "rowversion")
+}
+
+// rows returns n Insert changes, ObjRef left to the caller. table is for the error.
+func (f *faker) rows(table string, n int) ([]db.Change, error) {
 	var out []db.Change
+	free := &draw{Rand: f.rng}
 	for i := 0; i < n; i++ {
+		vals := make([]any, len(f.cols))
+		for _, d := range f.unique {
+			if !d.next(vals, f.value, f.rng) {
+				return nil, d.full(table, f.cols, i, n)
+			}
+		}
 		c := db.Change{Kind: db.Insert}
-		for _, col := range cols {
-			x := strings.ToLower(col.Type)
-			extra := strings.ToLower(col.Extra)
-			serial := strings.Contains(x, "serial") || strings.Contains(extra, "serial") || strings.Contains(extra, "auto_increment") || strings.Contains(extra, "identity")
-			if serial || col.Generated() || col.PK && col.HasDef || dialect == "mssql" && (x == "timestamp" || x == "rowversion") {
-				continue
+		for j, col := range f.cols {
+			if vals[j] == nil {
+				vals[j] = f.value(j, free)
 			}
-			var v any
-			if dialect == "mongo" || dialect == "partiql" {
-				if v = fakeField(rng, now, col, pkBase(1<<31-1, n, seed)+int64(i)+1); v != nil {
-					c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: v})
-				}
-				continue
+			if vals[j] != nil {
+				c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: vals[j]})
 			}
-			if col.PK && wholeNumber(x) {
-				// a seeded offset keeps clear of the 1..N ids a table usually already has; tiny types wrap and the insert fails loudly
-				hi := intMax(dialect, x)
-				v = (pkBase(hi, n, seed) + int64(i) + 1) % (hi + 1)
-			} else if v = fakeValue(rng, now, dialect, x, col.Type); v == nil {
-				switch {
-				case col.HasDef, db.DocumentJSON(dialect): // a document does without the field
-					continue
-				case col.Nullable:
-					v = db.Null
-				default: // a type of the user's own: the server says what it wants
-					v = fakeText(rng, 0)
-				}
-			}
-			c.Set = append(c.Set, db.KeyVal{Col: col.Name, Val: v})
 		}
 		out = append(out, c)
 	}
-	return out
+	return out, nil
 }
 
-// fakeField is a value of the type that a field of a MongoDB document or a DynamoDB item has, key a number no other row has.
-// nil leaves the field out: a list, a nested document, or a MongoDB _id that the driver makes.
-func fakeField(rng *rand.Rand, now time.Time, col db.Column, key int64) any {
-	small := func() any { return int64(rng.IntN(1000)) }
-	if col.PK {
-		small = func() any { return key }
+// value is a value for column i, nil when it is left out.
+func (f *faker) value(i int, r *draw) any {
+	col := f.cols[i]
+	if serverFills(f.dialect, col) {
+		return nil
 	}
+	if f.dialect == "mongo" || f.dialect == "partiql" {
+		return fakeField(r, f.now, col)
+	}
+	v := fakeValue(r, f.now, f.dialect, strings.ToLower(col.Type), col.Type)
+	if v != nil {
+		return v
+	}
+	switch {
+	case col.HasDef, db.DocumentJSON(f.dialect): // a document does without the field
+		return nil
+	case col.Nullable:
+		return db.Null
+	}
+	return fakeText(r, 0) // a type of the user's own: the server says what it wants
+}
+
+// fakeField is a value of the type that a field of a MongoDB document or a DynamoDB item has.
+// nil leaves the field out: a list, a nested document, or a MongoDB _id that the driver makes.
+func fakeField(rng *draw, now time.Time, col db.Column) any {
+	small := func() int64 { return int64(rng.IntN(rng.wide(1000, 1<<31-1))) }
 	switch col.Type {
 	case "string", "S":
-		if col.PK {
-			return fmt.Sprintf("%s %d", words[rng.IntN(len(words))], key)
-		}
 		return fakeText(rng, 0)
 	case "int32", "int64", "N":
 		return small()
 	case "decimal":
 		return fmt.Sprintf("%d.%02d", small(), rng.IntN(100))
 	case "double":
-		if col.PK {
-			return float64(key)
-		}
 		return fakeValue(rng, now, "", "double", "")
 	case "uuid":
 		return fakeValue(rng, now, "", "uuid", "")
@@ -141,9 +183,13 @@ var (
 func wholeNumber(x string) bool { return strings.Contains(x, "int") && !otherInts.MatchString(x) }
 
 // fakeText is a word and a number, or random letters where that does not fit into max characters (0 = no limit).
-func fakeText(rng *rand.Rand, max int) string {
-	s := fmt.Sprintf("%s %d", words[rng.IntN(len(words))], rng.IntN(1000))
-	if max > 0 && len(s) > max {
+func fakeText(rng *draw, max int) string {
+	letters := rng.counting && max > 0 && max < len("juniper 999999999") // counted once, not for a word that is thrown away
+	s := ""
+	if !letters {
+		s = fmt.Sprintf("%s %d", words[rng.IntN(len(words))], rng.IntN(rng.wide(1000, 1_000_000_000)))
+	}
+	if letters || max > 0 && len(s) > max {
 		b := make([]byte, max)
 		for i := range b {
 			b[i] = byte('a' + rng.IntN(26))
@@ -154,7 +200,7 @@ func fakeText(rng *rand.Rand, max int) string {
 }
 
 // fakeValue is a value for type x (lower case; typ is as the server spells it), nil when the type is not known.
-func fakeValue(rng *rand.Rand, now time.Time, dialect, x, typ string) any {
+func fakeValue(rng *draw, now time.Time, dialect, x, typ string) any {
 	for _, w := range []string{"nullable(", "lowcardinality("} { // ClickHouse
 		if strings.HasPrefix(x, w) {
 			return fakeValue(rng, now, dialect, strings.TrimSuffix(x[len(w):], ")"), strings.TrimSuffix(typ[len(w):], ")"))
@@ -201,7 +247,7 @@ func fakeValue(rng *rand.Rand, now time.Time, dialect, x, typ string) any {
 	case strings.HasSuffix(name, "range"):
 		return "empty"
 	case has("interval"):
-		return fmt.Sprintf("%d days", rng.IntN(30)+1)
+		return fmt.Sprintf("%d days", rng.IntN(rng.wide(30, 10_000))+1)
 	case name == "bit" || name == "varbit":
 		if dialect == "mssql" {
 			return rng.IntN(2) == 0
@@ -214,30 +260,40 @@ func fakeValue(rng *rand.Rand, now time.Time, dialect, x, typ string) any {
 		}
 		return fmt.Sprintf("%0*b", size, rng.IntN(1<<min(size, 16)))
 	case name == "year":
-		return int64(now.Year() - rng.IntN(30))
+		return int64(now.Year() - rng.IntN(rng.wide(30, 100)))
 	case name == "oid":
-		return int64(rng.IntN(1000) + 1)
+		return int64(rng.IntN(rng.wide(1000, 1<<31-1)) + 1)
 	case wholeNumber(x):
-		return int64(rng.IntN(int(min(1000, intMax(dialect, x)))))
+		return int64(rng.IntN(rng.wide(int(min(1000, intMax(dialect, x))), int(intMax(dialect, x))+1)))
 	case has("bool"):
 		return rng.IntN(2) == 0
 	case has("numeric", "decimal", "number"):
 		if size < 0 {
-			return float64(rng.IntN(100000)) / 100
+			return float64(rng.IntN(rng.wide(100_000, 1_000_000_000))) / 100
 		}
-		units := rng.IntN(int(math.Pow10(max(min(size, scale+3, 9), 1)))) // up to 3 digits before the point, within the precision
-		if s := strconv.Itoa(units); scale > 9 {                          // written out: a float would show 1e-10
+		units := rng.IntN(int(math.Pow10(max(min(size, rng.wide(scale+3, 9), 9), 1)))) // up to 3 digits before the point, within the precision
+		if s := strconv.Itoa(units); scale > 9 {                                       // written out: a float would show 1e-10
 			return "0." + strings.Repeat("0", max(scale-len(s), 0)) + s
 		}
 		return float64(units) / math.Pow10(scale)
 	case has("float", "double", "real", "money"):
-		return float64(rng.IntN(100000)) / 100
+		return float64(rng.IntN(rng.wide(100_000, 1_000_000))) / 100 // what a real, which keeps 7 digits, tells apart
 	case has("json"):
+		if rng.counting {
+			return fmt.Sprintf(`{"n": %d}`, rng.IntN(1_000_000_000))
+		}
 		return "{}"
 	case x == "xml":
 		return "<a/>"
 	case has("uuid", "uniqueidentifier"):
 		return fmt.Sprintf("%08x-%04x-4%03x-a%03x-%012x", rng.Uint32(), rng.Uint32()&0xffff, rng.Uint32()&0xfff, rng.Uint32()&0xfff, rng.Uint64()&0xffffffffffff)
+	case rng.counting && x == "date" && dialect != "" && dialect != "oracle": // a day, from the last hundred years
+		y, m, d := now.Date()
+		return time.Date(y, m, d-rng.IntN(36_500), 0, 0, 0, 0, time.UTC)
+	case rng.counting && strings.HasPrefix(x, "smalldatetime"): // keeps no seconds
+		return now.UTC().Truncate(time.Minute).Add(-time.Duration(rng.IntN(5_000_000)) * time.Minute)
+	case rng.counting && (has("timestamp", "datetime") || strings.HasPrefix(x, "date")): // UTC: no hour comes twice in autumn
+		return now.UTC().Add(-time.Duration(rng.IntN(300_000_000)) * time.Second)
 	case has("timestamp", "datetime") || strings.HasPrefix(x, "date") || strings.HasPrefix(x, "smalldatetime"):
 		return now.Add(-time.Duration(rng.IntN(30*24*3600)) * time.Second)
 	case strings.HasPrefix(x, "time"):
