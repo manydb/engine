@@ -19,6 +19,13 @@ WITH a AS (SELECT 'abc' AS x) SELECT replace(x, 'a', 'b') AS y FROM a
 WITH a AS (SELECT 'abc' AS x) SELECT replace  (x, 'a', 'b') AS y FROM a
 WITH a AS (SELECT 'DROP TABLE x' AS x) SELECT x AS y FROM a -- DELETE
 WITH a AS (SELECT id AS "update" FROM orders) SELECT "update" FROM a
+WITH a AS (SELECT id AS do FROM orders) SELECT do FROM a
+WITH a AS (SELECT 1 AS call) SELECT call FROM a
+WITH a AS (SELECT 1 AS copy) SELECT copy AS c FROM a
+WITH a AS (SELECT 1 AS execute) SELECT execute AS c FROM a
+WITH a AS (SELECT 1 AS replace) SELECT replace AS c FROM a
+WITH a AS (SELECT 1 AS merge) SELECT merge AS c FROM a
+WITH a AS (SELECT 1 AS truncate) SELECT truncate AS c FROM a
 WITH a AS (SELECT 1 AS "grant") SELECT "grant" AS c FROM a
 WITH a(x) AS (VALUES (1),(2)) SELECT x FROM a
 VALUES (1, 'a'), (2, 'b')
@@ -107,6 +114,9 @@ SELECT * FROM generate_series(1, 5)
 SELECT nth_value(total, 2) OVER (ORDER BY id), ntile(2) OVER (ORDER BY id), first_value(total) OVER (ORDER BY id) FROM orders
 SELECT percent_rank() OVER (ORDER BY id), cume_dist() OVER (ORDER BY id) FROM orders
 SELECT 1 WHERE 'a' = 'a' AND 1 IN ()
+WITH a AS (SELECT 1 AS call, 2 AS copy) SELECT a.call, copy, max(copy) FROM a GROUP BY call, copy ORDER BY copy
+WITH copy AS (SELECT 1 AS x) SELECT x FROM copy
+WITH a AS (SELECT 1 AS do) SELECT CASE WHEN do = 1 THEN do END FROM a WHERE do > 0
 
 == writes
 INSERT INTO t VALUES (1)
@@ -148,3 +158,7 @@ PRAGMA writable_schema = 1
 PRAGMA table_info(t); DELETE FROM t
 PRAGMA unheard_of
 SELECT 1 -- ␍; DROP TABLE t
+WITH a AS (SELECT 1 AS copy) DELETE FROM t WHERE a IN (SELECT copy FROM a)
+WITH copy AS (SELECT 1 AS x) UPDATE t SET a = 1
+WITH a AS (SELECT 1 AS x) INSERT OR IGNORE INTO t VALUES (1)
+WITH a AS (SELECT 1 AS x), "update" AS (SELECT 2) UPDATE t SET a = 1

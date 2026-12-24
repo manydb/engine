@@ -3,6 +3,7 @@ package duckdb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -158,12 +159,16 @@ func (drv) Open(ctx context.Context, c config.Connection, _ db.DialFunc) (db.Ses
 	if err != nil {
 		return nil, err
 	}
-	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly}
+	b := &cli{bin: bin, path: path, readOnly: c.ReadOnly, file: lockOf(path)}
 	res, err := b.Query(ctx, "SELECT version(), current_database(), current_schema(), (SELECT count(*) FROM duckdb_settings() WHERE name = 'enable_logging')", nil, 0)
 	if err != nil {
 		err = fmt.Errorf("open %s: %w", path, err)
 		if strings.Contains(err.Error(), "not a valid DuckDB database file") {
 			err = db.Advise(err, "That file is not a DuckDB database.")
+		}
+		var used errInUse
+		if errors.As(err, &used) {
+			err = db.Advise(err, "Another program has that file open. "+used.advice)
 		}
 		return nil, err
 	}

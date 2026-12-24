@@ -1208,6 +1208,9 @@ func (s *sidebar) tabAt(x, maxW int) int {
 }
 
 func (s *sidebar) hint(th Theme) string {
+	if s.searching {
+		return th.chips(searchKeys...)
+	}
 	switch s.tab {
 	case 1:
 		return th.chips("↵", "open", "S", "sort", "i", "import .sql", "f", "open file")

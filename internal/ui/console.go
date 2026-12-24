@@ -210,6 +210,9 @@ func (w *Workspace) consoleTitle() string {
 }
 
 func (w *Workspace) consoleHint(th Theme) string {
+	if w.focusConsole && w.con.searching {
+		return th.chips(consoleFindKeys...)
+	}
 	if w.focusConsole {
 		k := func(a string) string { return w.a.d.Keys.Shown(keymap.Console, a) }
 		return th.chips(k("console_find"), "find", strings.Trim(k("console_next")+"/"+k("console_prev"), "/"), "next", k("console_copy"), "copy", k("console_errors"), "errors", k("console_menu"), "menu", "Esc", "back")
