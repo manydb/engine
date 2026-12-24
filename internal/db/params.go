@@ -492,9 +492,5 @@ func sqlValue(d Dialect, base, sql string, f ParamFormat, p param, v string) (st
 	if base == "influxql" { // it escapes a quote with a backslash, not by doubling it
 		return pad + InfluxString(v), nil
 	}
-	l := d.Literal(v)
-	if base == "mssql" && strings.ContainsFunc(v, func(r rune) bool { return r > 127 }) { // without the N other alphabets become ???
-		l = "N" + l
-	}
-	return pad + l, nil
+	return pad + d.Literal(v), nil
 }

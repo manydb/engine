@@ -17,6 +17,7 @@ import (
 	"manydb/internal/menus"
 	"manydb/internal/safemode"
 	"manydb/internal/store"
+	"manydb/internal/tools"
 )
 
 var dialects = []string{"postgres", "mysql", "clickhouse", "redis", "mongo", "sqlite", "duckdb", "mssql", "oracle", "snowflake", "bigquery", "cql", "partiql", "athena", "elasticsearch", "influxql", "influxsql"}
@@ -194,30 +195,67 @@ func (s *Server) listChanged(before, after []config.Connection) error {
 
 // followConns gives the open sessions of a renamed connection its new name. One whose connection was deleted, or leads elsewhere
 // now, goes on under a name no connection has (as a workspace of the terminal does): what it stores from here on is not for the
-// connection that has its name now, or gets it later.
+// connection that has its name now, or gets it later. A session that is still on the connection's place takes over a stricter safe
+// mode and read_only at once, also when it counts as edited, because its driver session was opened without the read_only or masks.
 func (s *Server) followConns(before, after []config.Connection) {
 	from, to := store.Renamed(before, after)
+	find := func(name string) *config.Connection {
+		if i := slices.IndexFunc(after, func(c config.Connection) bool { return c.Name == name }); i >= 0 {
+			return &after[i]
+		}
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
-		if to != "" && ss.name() == from {
-			ss.named.Store(&to)
-		}
 		if ss.left.Load() != nil {
 			continue
 		}
-		how, name := "deleted", ss.name()
-		if i := slices.IndexFunc(after, func(c config.Connection) bool { return c.Name == name }); i >= 0 {
-			if config.OpensLike(ss.connection(), after[i]) {
-				continue
-			}
+		conn := ss.connection()
+		name, seen := s.o.State.NameNow(conn.Name, ss.renames) // the log knows it also when more than one thing changed
+		c := find(name)
+		if t := find(to); c == nil && t != nil && name == from && config.SamePlace(conn, *t) { // by hand, in the file
+			name, c = to, t
+		}
+		if ss.renames = seen; name != conn.Name {
+			ss.named.Store(&name)
+		}
+		same := c != nil && config.OpensLike(conn, *c)
+		if c != nil && config.SamePlace(conn, *c) {
+			i := slices.IndexFunc(before, func(b config.Connection) bool { return b.Name == conn.Name })
+			ss.tighten(*c, i < 0 || before[i].SafeMode != c.SafeMode)
+		}
+		if same {
+			continue
+		}
+		how, aside := "deleted", name
+		if c != nil {
 			how = "edited"
 		}
-		aside := store.Aside(name)
+		if c != nil || name == conn.Name {
+			aside = store.Aside(name)
+		}
 		ss.left.Store(&how)
 		ss.named.Store(&aside)
 	}
 }
+
+// tighten takes over the safe mode (when it changed: else it was lowered for this session only) and read_only of the saved
+// connection where they are stricter than the session's.
+func (ss *session) tighten(c config.Connection, level bool) {
+	lvl, _ := safemode.Parse(cmp.Or(c.SafeMode, ss.srv.o.Cfg.General.DefaultSafeMode)) // an unknown one is Safe Mode 2
+	if level {
+		ss.mu.Lock()
+		ss.level = safemode.Stricter(ss.level, lvl)
+		ss.mu.Unlock()
+	}
+	if c.ReadOnly {
+		ss.locked.Store(true)
+	}
+}
+
+// readOnly: the connection is read-only, or was made so after the session was opened.
+func (ss *session) readOnly() bool { return ss.conn.ReadOnly || ss.locked.Load() }
 
 // checkKeychain (connMu held): a connection may ask for a new keychain entry or keep one a saved connection has, not name another.
 func (s *Server) checkKeychain(c config.Connection) error {
@@ -332,7 +370,7 @@ func (ss *session) info() map[string]any {
 		"id": ss.id, "name": ss.name(), "driver": ss.conn.Driver, "caps": capsFor(sess.Caps()), "refused": ss.refused(), "serverInfo": sess.ServerInfo(),
 		"encoding": ss.conn.Encoding, "database": sess.CurrentDatabase(), "schema": sess.CurrentSchema(), "schemaFixed": sess.Caps().Schemas && !setsSchema,
 		"level": ss.lvl(), "levelLabel": ss.lvl().Label(), "rowLimit": ss.rowLimit(),
-		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.conn.ReadOnly, "open": ss.conn.Open, "pinnable": isPinner(sess),
+		"color": ss.color(), "tag": ss.conn.Tag, "readOnly": ss.readOnly(), "open": ss.conn.Open, "pinnable": isPinner(sess),
 		"host": ss.conn.Host, "port": ss.conn.EffectivePort(), "user": ss.conn.User, "sslMode": ss.conn.SSLMode, "ssh": ss.conn.SSH != nil && ss.conn.SSH.Host != "", "place": ss.conn.Place(),
 	}
 }
@@ -661,7 +699,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 		out.Truncated = true
 	}
 	// like the TUI: only plain tables with a primary key are editable (a key-less WHERE can hit many rows)
-	if cerr == nil && !ss.conn.ReadOnly && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
+	if cerr == nil && !ss.readOnly() && !ss.o.Sess.Caps().NoEdit && res.HasRows && req.Ref.Kind == db.KindTable && hasPK(cols) {
 		out.Editable = true
 		out.ResultID = ss.put(&cached{ref: req.Ref, cols: cols, page: req.query(), res: res})
 	}
@@ -1141,7 +1179,7 @@ func (s *Server) planUndo(ss *session, r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := plan.(map[string]any)
-	out["warnings"] = warnings
+	out["warnings"], out["ask"] = warnings, tools.Confirm(changes, len(stmts), true)
 	return out, nil
 }
 
