@@ -60,7 +60,8 @@ func TestLargeDocumentsAreSentWhenAsked(t *testing.T) {
 			t.Errorf("%d: only the documents: %v", size, r["cells"])
 		}
 	}
-	// compressed, for a browser on another machine
+	// compressed, for a browser on another machine (an answer under 1 KB is not, so not the small size, which the map may have had last)
+	e.fake.docs = strings.Repeat("d", largeDocs)
 	rec := httptest.NewRecorder()
 	writeJSONGzip(rec, resultJSON{rows: [][]any{}, Docs: []string{e.fake.docs, e.fake.docs}})
 	zr, err := gzip.NewReader(rec.Body)
