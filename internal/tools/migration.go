@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ type Migration struct {
 	Kept     []string // tables only in from that neither script touches
 	Left     NotPlanned
 	dialect  string
+	unread   []string // see Schema.NotCompared
 }
 
 // MigrationOptions: Drops lets the up script drop the tables that exist only in from; without it they stay.
@@ -35,7 +37,25 @@ type MigrationOptions struct {
 // names what up created (Offline), and it is marked for what it cannot bring back.
 // A change without statements for both ways is in neither script but in Left; when there is nothing else, Left is the error.
 func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*Migration, error) {
-	m, stay := &Migration{dialect: o.Dialect}, map[string]bool{}
+	to = ownSequences(from, to, nil, o.Dialect)
+	return migrate(from, to, nil, nil, &Migration{dialect: o.Dialect, unread: []string{"everything but tables"}}, plan, o)
+}
+
+// Migrate is PlanMigration for two whole schemas; to is as it was read.
+func Migrate(from, to Schema, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	m := &Migration{dialect: o.Dialect, unread: unread(from, to)}
+	up := planEnums(from, to, o.Dialect, o.Drops, false)
+	after := to
+	after.Name = from.Name
+	for _, name := range up.kept {
+		after.Enums = append(after.Enums[:len(after.Enums):len(after.Enums)], from.Enums[slices.IndexFunc(from.Enums, func(e db.Enum) bool { return e.Name == name })])
+	}
+	return migrate(from.Tables, ownSequences(from.Tables, inSchema(from, to), freeSequences(from), o.Dialect), []*enumPlan{up, planEnums(after, from, o.Dialect, true, true)}, restDiff(from, to), m, plan, o)
+}
+
+// migrate: types are those of the up and the down script, rest is what is left out besides.
+func migrate(from, to []db.TableDef, types []*enumPlan, rest NotPlanned, m *Migration, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	stay := map[string]bool{}
 	from, to, copied := copies(from, to, o.Dialect)
 	if !o.Drops {
 		in := map[string]bool{}
@@ -51,7 +71,16 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 	}
 	dir := func(a, b []db.TableDef, down bool, left map[string]bool) ([]Step, error) {
 		d := newDiffer(a, b, plan, o.Dialect, down, left)
+		if types != nil {
+			d.types = types[0]
+			if down {
+				d.types = types[1]
+			}
+		}
 		keep, drops, err := d.steps()
+		if err == nil && types != nil {
+			keep, drops = d.types.around(d, keep, drops)
+		}
 		return append(keep, drops...), err
 	}
 	var err error
@@ -72,8 +101,17 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 		return err
 	})
 	m.Left = m.Left.withCopies(copied, statements(m.Up))
+	if types != nil {
+		m.Left = append(m.Left, types[0].left...)
+		for _, name := range types[0].kept {
+			m.Kept = append(m.Kept, "type "+name)
+		}
+	}
+	m.Left = append(m.Left, rest...)
 	if err == nil && m.Empty() && len(m.Left) > 0 {
-		err = m.Left.Alone()
+		if err = m.Left.Alone(); len(m.Kept) > 0 {
+			err = fmt.Errorf("%w\nBesides, only %s would go, and dropping tables is off.", m.Left, strings.Join(m.Kept, ", "))
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -133,8 +171,7 @@ func (m *Migration) Text(down bool) string {
 	for _, l := range m.Left {
 		line("NOT PLANNED, still to do by hand: %s", l)
 	}
-	line("Not in here, because a schema diff does not compare them: views, routines, triggers, sequences, types, enum values,")
-	line("check constraints, grants, comments on tables, table options, statistics targets.")
+	line("Not in here, because a schema diff does not compare them: %s.", strings.Join(m.unread, ", "))
 	if m.dialect == "mysql" {
 		line("Each statement commits by itself: when one fails, the ones before it stay.")
 	}
@@ -153,6 +190,48 @@ func (m *Migration) Text(down bool) string {
 		sb.WriteString("\n-- Nothing to do.\n")
 	}
 	return sb.String()
+}
+
+// EditorText is a schema diff as the text of an editor tab, in both UIs: a header with the counts, the changes, then the
+// DROP TABLE statements (live when withDrops, otherwise commented out so running the tab cannot lose a table).
+// left is what could not be planned.
+func EditorText(keep, drops []db.Statement, withDrops bool, left []string) string {
+	var sb strings.Builder
+	write := func(prefix string, sts []db.Statement) {
+		for _, s := range sts {
+			sb.WriteString(prefix + strings.TrimRight(s.Shown(), "; \n") + ";\n\n")
+		}
+	}
+	fmt.Fprintf(&sb, "-- schema diff: %s", count(len(keep), "statement"))
+	noun := "DROP TABLE"
+	if slices.ContainsFunc(drops, func(s db.Statement) bool { return !strings.HasPrefix(s.Text, "DROP TABLE") }) {
+		noun = "DROP TABLE or DROP TYPE statement"
+	}
+	if len(drops) > 0 {
+		if withDrops {
+			fmt.Fprintf(&sb, ", plus %s: they DELETE DATA", count(len(drops), noun))
+		} else {
+			fmt.Fprintf(&sb, "; %s are commented out below (tables only in FROM): remove the leading -- to drop them", count(len(drops), noun))
+		}
+	}
+	sb.WriteString("\n")
+	for _, l := range left {
+		sb.WriteString("-- NOT PLANNED, still to do by hand: " + strings.Join(strings.Fields(l), " ") + "\n")
+	}
+	write("", keep)
+	if withDrops {
+		write("", drops)
+	} else {
+		write("-- ", drops)
+	}
+	return sb.String()
+}
+
+func count(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprint(n, " ", noun)
 }
 
 // Numbering styles of migration files.

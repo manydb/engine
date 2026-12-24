@@ -18,11 +18,11 @@ import (
 func TestSchemaDiffTextCommentsDropsOut(t *testing.T) {
 	keep := []db.Statement{{Text: "CREATE TABLE a (id int)"}}
 	drops := []db.Statement{{Text: `DROP TABLE "b"`}}
-	off := schemaDiffText(keep, drops, false, []string{"n: why\nnot"})
+	off := tools.EditorText(keep, drops, false, []string{"n: why\nnot"})
 	if !strings.Contains(off, "-- DROP TABLE \"b\";") || strings.Contains(off, "\nDROP TABLE") || !strings.Contains(off, "commented out below") || !strings.Contains(off, "\n-- NOT PLANNED, still to do by hand: n: why not\n") {
 		t.Fatalf("drops must be commented out:\n%s", off)
 	}
-	on := schemaDiffText(keep, drops, true, nil)
+	on := tools.EditorText(keep, drops, true, nil)
 	if !strings.Contains(on, "\nDROP TABLE \"b\";") {
 		t.Fatalf("drops requested:\n%s", on)
 	}
@@ -288,4 +288,23 @@ func TestSQLiteDiffRunsAgain(t *testing.T) {
 	if one(copies) != "[[1]]" {
 		t.Fatal("a table that the run did not make was dropped")
 	}
+}
+
+// A diff that finds nothing says what it did not compare, and an object that has no statements is not "the same".
+func TestSchemaDiffSaysWhatItLeftOut(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect()
+	h.fake.tables = map[string][]db.Object{"public": {}, "app": {}}
+	diff := func() {
+		h.run("schema_diff")
+		setField(t, h, "to", "app")
+		h.press("enter")
+	}
+	diff()
+	h.want("No differences: the two schemas have the same structure.")
+	h.want("owners and grants")
+	h.press("esc")
+	h.fake.tables["app"] = []db.Object{{ObjRef: db.ObjRef{Schema: "app", Name: "v", Kind: db.KindView}}}
+	diff()
+	h.want("views: only in the other schema: v")
 }

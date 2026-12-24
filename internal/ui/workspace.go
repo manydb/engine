@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -515,10 +514,8 @@ func (w *Workspace) executeLosing(tabs []*tableTab, tab tabber, sess db.Session,
 			start := time.Now()
 			err := sess.Apply(ctx, stmts)
 			dur := time.Since(start)
-			if err == nil {
-				rows.After(context.Background(), sess)
-			}
-			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), original: rows.String()}}
+			hist := commitlog.History(context.Background(), sess, stmts, dur, rows, err)
+			return wsMsg{ws: id, tab: -2, msg: applyDoneMsg{stmts: stmts, err: err, dur: dur, then: then, atomic: !db.MayBePartial(sess, stmts, err), history: hist}}
 		})
 	})
 }
@@ -617,12 +614,12 @@ func savedTitle(saved []bool, edits bool) string {
 }
 
 type applyDoneMsg struct {
-	stmts    []db.Statement
-	err      error
-	dur      time.Duration
-	then     func(err error) tea.Cmd
-	atomic   bool   // when it failed, nothing of the batch is saved
-	original string // the changed rows as they were (commitlog)
+	stmts   []db.Statement
+	err     error
+	dur     time.Duration
+	then    func(err error) tea.Cmd
+	atomic  bool // when it failed, nothing of the batch is saved
+	history []store.HistoryEntry
 }
 
 // ---- tabs -------------------------------------------------------------------------------
@@ -766,17 +763,16 @@ func (w *Workspace) handleGlobal(msg tea.Msg) (tea.Cmd, bool) {
 		if strings.HasPrefix(w.a.toast, stillSending) || strings.HasPrefix(w.a.toast, "a change is still being sent") {
 			w.a.toast = "" // it no longer is
 		}
-		commit := ""
-		if m.original != "" {
-			commit = fmt.Sprintf("%012x", rand.Uint64()&(1<<48-1))
-		}
-		for _, s := range m.stmts {
-			w.log(s.Shown(), m.dur/time.Duration(len(m.stmts)), m.err)
-		}
-		if unknown := db.OutcomeUnknown(m.err); m.err == nil || unknown {
-			for _, e := range commitlog.Entries(w.caps.Lexer(), m.stmts, m.dur, store.HistoryEntry{Database: w.sess.CurrentDatabase(), Original: m.original, Commit: commit, Unknown: unknown}) {
-				w.addHistory(e)
+		done := db.Done(m.err)
+		for i, s := range m.stmts {
+			err := m.err
+			if done[i] { // saved, though the commit failed
+				err = nil
 			}
+			w.log(s.Shown(), m.dur/time.Duration(len(m.stmts)), err)
+		}
+		for _, e := range m.history {
+			w.addHistory(e)
 		}
 		var note tea.Cmd
 		if m.err != nil && stopped && m.atomic && !db.OutcomeUnknown(m.err) {

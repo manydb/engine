@@ -999,3 +999,25 @@ func TestClickHouseAndRedisToolsUseTLS(t *testing.T) {
 		}
 	}
 }
+
+// The Format of the form is remembered from the file before: a script goes to psql all the same.
+func TestPlanScriptWithTheFormatOfAnArchive(t *testing.T) {
+	fakeTools(t, "pg_restore", "psql")
+	tar := make([]byte, 512)
+	copy(tar[257:], "ustar")
+	for name, c := range map[string]struct{ text, tool string }{
+		"a.sql":    {"--\n-- PostgreSQL database dump\n--\nselect 1;\n", "psql"},
+		"b.bak":    {"select 1;", "psql"},
+		"c.sql.gz": {"\x1f\x8b\x08\x00", "psql"},
+		"d.bak":    {"PGDMP\x01\x10", "pg_restore"},
+		"e.bak":    {string(tar), "pg_restore"},
+		"f.dump":   {"PGDMP\x01\x10", "pg_restore"},
+	} {
+		file := filepath.Join(t.TempDir(), name)
+		os.WriteFile(file, []byte(c.text), 0o600)
+		cmd, err := Plan(Options{Conn: mkConn("postgres"), File: file, Format: "custom"}, true)
+		if err != nil || filepath.Base(cmd.Args[0]) != c.tool {
+			t.Errorf("%s: %v %v, want %s", name, cmd, err, c.tool)
+		}
+	}
+}
