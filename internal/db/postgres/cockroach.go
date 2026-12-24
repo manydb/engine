@@ -490,39 +490,17 @@ func (s *session) crdbApplyPart(ctx context.Context, stmts []db.Statement) (bool
 	return true, perr
 }
 
-// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, and
-// has no way to move a column. Both are done by rebuilding the table.
+// crdbNeedsRebuild: CockroachDB cannot change a column type that rewrites data inside a transaction, so the table is rebuilt.
+// Never for the order of the columns alone: the server adds a column at the end and cannot move one, and all rows are not
+// copied for that.
 func crdbNeedsRebuild(o, n *db.TableDef) bool {
 	oldType := map[string]string{}
 	for _, c := range o.Columns {
 		oldType[c.Name] = c.Type
 	}
-	var kept []string
-	seenNew := false
-	for _, c := range n.Columns {
-		if c.OrigName == "" {
-			seenNew = true
-			continue
-		}
-		if seenNew { // a column added before an existing one: only a rebuild can place it there
-			return true
-		}
-		if !strings.EqualFold(strings.TrimSpace(c.Type), strings.TrimSpace(oldType[c.OrigName])) {
-			return true
-		}
-		kept = append(kept, c.OrigName)
-	}
-	in := map[string]bool{}
-	for _, k := range kept {
-		in[k] = true
-	}
-	var oldOrder []string
-	for _, c := range o.Columns {
-		if in[c.Name] {
-			oldOrder = append(oldOrder, c.Name)
-		}
-	}
-	return !same(oldOrder, kept)
+	return slices.ContainsFunc(n.Columns, func(c db.Column) bool {
+		return c.OrigName != "" && !strings.EqualFold(strings.TrimSpace(c.Type), strings.TrimSpace(oldType[c.OrigName]))
+	})
 }
 
 func (s *session) crdbPlanAlter(o, n *db.TableDef, cons map[string]constraint, pk constraint) ([]db.Statement, error) {
@@ -740,7 +718,7 @@ func (s *session) crdbDepsOf(ctx context.Context, t *db.TableDef) (*crdbDeps, er
 		return nil, notFound("definition of "+t.Name, err)
 	}
 	if lost := crdbNotCarried(create[0]); len(lost) > 0 {
-		return nil, fmt.Errorf("a new column type or order needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
+		return nil, fmt.Errorf("a new column type needs %s to be rebuilt, which would lose: %s. Change a type with ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE in the SQL editor instead", t.Name, strings.Join(lost, ", "))
 	}
 	if err := q(`SELECT k.conname::text, k.contype::text, pg_get_constraintdef(k.oid), obj_description(k.oid, 'pg_constraint'), ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey))::text[]
 		FROM pg_constraint k WHERE k.conrelid = $1::regclass AND k.contype IN ('p', 'c', 'u', 'f') ORDER BY 1`, func(r pgx.Rows) error {

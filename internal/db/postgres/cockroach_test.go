@@ -29,10 +29,10 @@ func TestCrdbNeedsRebuild(t *testing.T) {
 		want bool
 	}{
 		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "text"), col("c", "c", "text")}, false},
-		{[]db.Column{col("a", "a", "bigint"), col("bb", "b", "TEXT"), col("d", "", "int")}, false}, // rename, drop, add at the end
-		{[]db.Column{col("a", "a", "bigint"), col("c", "c", "text"), col("b", "b", "text")}, true}, // moved
-		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "varchar(4)")}, true},                  // type change
-		{[]db.Column{col("a", "a", "bigint"), col("d", "", "int"), col("b", "b", "text")}, true},   // added in the middle
+		{[]db.Column{col("a", "a", "bigint"), col("bb", "b", "TEXT"), col("d", "", "int")}, false},  // rename, drop, add at the end
+		{[]db.Column{col("a", "a", "bigint"), col("c", "c", "text"), col("b", "b", "text")}, false}, // another order
+		{[]db.Column{col("a", "a", "bigint"), col("b", "b", "varchar(4)")}, true},                   // type change
+		{[]db.Column{col("a", "a", "bigint"), col("d", "", "int"), col("b", "b", "text")}, false},   // added in the middle
 	} {
 		if got := crdbNeedsRebuild(old, &db.TableDef{Columns: c.cols}); got != c.want {
 			t.Errorf("%+v: %v", c.cols, got)

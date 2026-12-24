@@ -62,8 +62,9 @@ type Workspace struct {
 	nextTab   int
 
 	focusSB      bool
-	focusDetail  bool // the row-detail pane has the keyboard (focus_right from the grid)
-	detailOff    int  // the first body line of the row-detail pane that shows: it scrolls to keep the current field in view
+	focusDetail  bool  // the row-detail pane has the keyboard (focus_right from the grid)
+	detailField  []int // for the pointer: the field on each line of the row-detail pane, -1 for none
+	detailOff    int   // the first body line of the row-detail pane that shows: it scrolls to keep the current field in view
 	showSB       bool
 	showDetail   bool
 	showConsole  bool
@@ -1368,7 +1369,7 @@ func (w *Workspace) pickSafeMode() tea.Cmd {
 		}
 		return w.a.did("safe mode: %s", l.Label())
 	}
-	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, onPick: func(it pickItem, _ bool) tea.Cmd {
+	w.a.push(&pickerDlg{title: "Safe mode for " + w.conn.Name, items: items, sel: itemAt(items, w.level), onPick: func(it pickItem, _ bool) tea.Cmd {
 		l := it.Value.(safemode.Level)
 		if l == w.level {
 			return nil
@@ -2047,6 +2048,7 @@ func ansiTrunc(s string, w int) string { return fit(s, w) }
 
 func (w *Workspace) detailView(th Theme, W, H int) string {
 	var head, body []string
+	var fields []int // the field of each body line
 	d, ok := w.tab().(detailer)
 	if !ok || len(d.Detail()) == 0 {
 		none := "select a row"
@@ -2094,6 +2096,9 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 			if cur {
 				curA, curB = start, len(body)-1
 			}
+			for len(fields) < len(body) {
+				fields = append(fields, field-1)
+			}
 		}
 	}
 	// scroll: a row with more fields than the pane is tall keeps the current field in view, moving only as far as needed
@@ -2111,6 +2116,9 @@ func (w *Workspace) detailView(th Theme, W, H int) string {
 		}
 	}
 	off = max(0, min(off, len(body)-h))
-	w.detailOff = off
+	w.detailOff, w.detailField = off, nil
+	if len(fields) > 0 {
+		w.detailField = append(slices.Repeat([]int{-1}, len(head)), fields[off:]...)
+	}
 	return strings.Join(padLines(append(head, body[off:]...), W, H), "\n")
 }
