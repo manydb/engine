@@ -301,6 +301,18 @@ func TestOracleCharSuffix(t *testing.T) {
 }
 
 // A filter compares with a column as the filter bar does, for the types that text is not simply compared with.
+// A 32-bit column is compared with the value as text, which is read as its type, or with the exact value it holds.
+func TestSinglePrecision(t *testing.T) {
+	for _, c := range [][4]string{{"postgres", "real", "1.1", "'1.1'"}, {"postgres", "double precision", "1.1", "1.1"}, {"clickhouse", "Nullable(Float32)", "1.1", "'1.1'"}, {"clickhouse", "Float64", "1.1", "1.1"},
+		{"mysql", "float", "1.1", "1.100000023841858"}, {"mysql", "float(7,4) unsigned", "19.99", "19.989999771118164"}, {"mysql", "float", "2.5", "2.5"}, {"mysql", "float", "1.09999999999", "1.09999999999"}, {"mysql", "double", "1.1", "1.1"}, {"sqlite", "REAL", "1.1", "1.1"}} {
+		q := Query{Tables: []Table{{Name: "t", Alias: "t"}}, Groups: []Group{{Filters: []Filter{{Table: "t", Name: "f", Op: "=", Value: c[2]}}}}}
+		got, _, err := SQL(c[0], q, func(string, string) (db.Column, bool) { return db.Column{Name: "f", Type: c[1]}, true })
+		if err != nil || !strings.HasSuffix(got, " = "+c[3]) {
+			t.Errorf("%v: %s %v", c, got, err)
+		}
+	}
+}
+
 func TestFiltersKnowTheColumn(t *testing.T) {
 	cols := map[string]db.Column{"b": {Type: "binary(16)"}, "r": {Type: "RAW(16)"}, "none": {}, "j": {Type: "json"}, "m": {Type: "json", JSONText: true}, "s": {Type: "varchar(9)"}, "v": {Type: "tinyint(1)"}}
 	types := func(_, c string) (db.Column, bool) { col, ok := cols[c]; return col, ok }
