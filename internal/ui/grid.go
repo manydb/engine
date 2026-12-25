@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -43,9 +44,10 @@ type gridCol struct {
 // A loaded row costs no copy until it is edited: Cur is the same slice as Orig and Dirty is nil until own gives the row its
 // own. Write only to a row that own returned.
 type gridRow struct {
-	Orig  []any // values as loaded; nil for new rows
-	Src   []any // a new row that is a copy: the values of the loaded row behind it, which say what an edited cell held
-	Cur   []any // values with pending edits applied
+	Orig  []any       // values as loaded; nil for new rows
+	Src   []any       // a new row that is a copy: the values of the loaded row behind it, which say what an edited cell held
+	Cur   []any       // values with pending edits applied
+	Held  map[int]any // cells that a paste gave a value which does not read as what it is, such as the text \x00ff in a BLOB column: that value, until another one is typed
 	Dirty map[int]bool
 	State rowState
 	Rest  []db.KeyVal // a new row that is a copy: its values in the columns the grid does not show
@@ -380,8 +382,33 @@ func (g *Grid) own(i int) *gridRow {
 	for k, v := range r.Dirty {
 		c.Dirty[k] = v
 	}
+	c.Held = maps.Clone(r.Held)
 	g.Rows[i] = &c
 	return &c
+}
+
+// put stages v in cell c. The text that a held value shows is no other value.
+func (r *gridRow) put(c int, v any) {
+	if _, ok := r.Held[c]; ok {
+		if sameValue(v, r.Cur[c]) {
+			return
+		}
+		delete(r.Held, c)
+	}
+	r.Cur[c] = v
+	if r.State == rowNew || !sameValue(v, r.Orig[c]) {
+		r.Dirty[c] = true
+	} else {
+		delete(r.Dirty, c)
+	}
+}
+
+// hold stages v in cell c as the value that is stored, whatever it reads like.
+func (r *gridRow) hold(c int, v any) {
+	if r.Held == nil {
+		r.Held = map[int]any{}
+	}
+	r.Cur[c], r.Held[c], r.Dirty[c] = v, v, true
 }
 
 func (g *Grid) restore(s gridSnapshot) {
@@ -480,13 +507,7 @@ func (g *Grid) SetCell(v any) bool {
 	}
 	g.snapshot()
 	r = g.own(g.row)
-	v = typedOver(r.Cur[g.col], v)
-	r.Cur[g.col] = v
-	if r.State == rowNew || !sameValue(v, r.Orig[g.col]) {
-		r.Dirty[g.col] = true
-	} else {
-		delete(r.Dirty, g.col)
-	}
+	r.put(g.col, typedOver(r.Cur[g.col], v))
 	g.grow(r)
 	return true
 }
@@ -516,12 +537,7 @@ func (g *Grid) MapColumn(fn func(old any) (any, bool)) int {
 	g.snapshot()
 	for _, h := range hits {
 		r := g.own(h.r)
-		r.Cur[g.col] = h.v
-		if r.State == rowNew || !sameValue(h.v, r.Orig[g.col]) {
-			r.Dirty[g.col] = true
-		} else {
-			delete(r.Dirty, g.col)
-		}
+		r.put(g.col, h.v)
 		g.grow(r)
 	}
 	return len(hits)
@@ -648,7 +664,7 @@ func (g *Grid) duplicate(idx []int, whole map[int]wholeRow) bool {
 	var dup []*gridRow
 	for _, i := range idx {
 		src := g.Rows[i]
-		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig, Rest: src.Rest}
+		d := &gridRow{Cur: append([]any(nil), src.Cur...), Dirty: map[int]bool{}, State: rowNew, Doc: src.Doc, Src: src.Orig, Held: maps.Clone(src.Held), Rest: src.Rest}
 		if w, ok := whole[i]; ok {
 			d.Rest, d.Doc = w.rest, w.doc
 		}
@@ -921,7 +937,7 @@ func (g *Grid) Saved(saved []bool) {
 			continue
 		}
 		if gone[r] = r.State != rowClean; !gone[r] {
-			r.Orig, r.Dirty = r.Cur, nil
+			r.Orig, r.Dirty, r.Held = r.Cur, nil, nil
 		}
 	}
 	g.Rows = slices.DeleteFunc(g.Rows, func(r *gridRow) bool { return gone[r] })
@@ -937,6 +953,7 @@ type pendingRow struct {
 	set   map[string]any // by column name: a reload can bring other columns
 	was   map[string]any // the loaded values under them, of a deleted row all
 	src   map[string]any // the same of gridRow.Src
+	held  map[string]any // and of gridRow.Held
 	rest  []db.KeyVal    // gridRow.Rest
 	doc   string
 	under string // of a new row: the key of the loaded row it stands under
@@ -987,6 +1004,12 @@ func (g *Grid) pendingRows() []pendingRow {
 				p.src = map[string]any{}
 			}
 			p.src[g.Cols[c].Name] = v
+		}
+		for c, v := range r.Held {
+			if p.held == nil {
+				p.held = map[string]any{}
+			}
+			p.held[g.Cols[c].Name] = v
 		}
 		out = append(out, p)
 	}
@@ -1071,14 +1094,18 @@ func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 		}
 		for _, kv := range p.rest {
 			if c, ok := col[kv.Col]; ok { // the column is shown now
-				r.Cur[c], r.Dirty[c] = kv.Val, true
+				r.hold(c, kv.Val)
 			} else {
 				r.Rest = append(r.Rest, kv)
 			}
 		}
 		for n, v := range p.set {
 			if c, ok := col[n]; ok {
-				r.Cur[c], r.Dirty[c] = v, true
+				if r.Cur[c], r.Dirty[c] = v, true; p.held != nil {
+					if h, ok := p.held[n]; ok {
+						r.hold(c, h)
+					}
+				}
 			} else if !slices.Contains(gone, n) {
 				gone = append(gone, n)
 			}
@@ -1100,9 +1127,21 @@ func (g *Grid) putBack(ps []pendingRow) (lost int, gone []string) {
 	return lost, gone
 }
 
-// edited is the value to send for a changed cell. One that BadCell names is refused before it gets that far.
+// toSend is the value to send for a changed cell, or why it cannot be sent as it is typed. The text of a copied cell is that text, also where
+// typing it would make bytes of it: a BLOB column of SQLite can hold the text \x00ff.
+func (g *Grid) toSend(r *gridRow, c int) (any, error) {
+	if v, ok := r.Held[c]; ok {
+		return v, nil
+	}
+	if s, ok := r.Cur[c].(string); ok && r.State == rowNew && c < len(r.Src) && r.Src[c] == any(s) {
+		return s, nil
+	}
+	return db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect)
+}
+
+// edited is toSend for a cell that can be sent. One that BadCell names is refused before it gets that far.
 func (g *Grid) edited(r *gridRow, c int) any {
-	v, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect)
+	v, err := g.toSend(r, c)
 	if err != nil {
 		return r.Cur[c]
 	}
@@ -1119,7 +1158,7 @@ func (g *Grid) BadCell() error {
 			}
 		}
 		for c := range r.Dirty {
-			if _, err := db.EditedValue(r.Cur[c], r.orig(c), g.Cols[c].Type, g.Dialect); err != nil && r.State != rowDeleted {
+			if _, err := g.toSend(r, c); err != nil && r.State != rowDeleted {
 				return fmt.Errorf("row %d, column %s: %w", g.RowOffset+i+1, g.Cols[c].Name, err)
 			}
 		}
@@ -1219,7 +1258,7 @@ func (g *Grid) DiscardPending() {
 			continue
 		}
 		r.State = rowClean
-		r.Cur, r.Dirty = r.Orig, nil
+		r.Cur, r.Dirty, r.Held = r.Orig, nil, nil
 		kept = append(kept, r)
 	}
 	g.Rows, g.undo, g.redo, g.edit, g.selecting = kept, nil, nil, nil, false
@@ -1332,7 +1371,11 @@ func clipRaw(v any) string {
 // clipWord is clipCell for tab separated text, as the web writes it (tabField in web/src/utils/copy.ts) and ParseClip reads it. A bare
 // NULL is read as a real one and a tab or a line break ends a cell, so the text "NULL", a value that holds one of these and one that
 // starts with a quote go in quotes. One value alone is copied as it is.
-func clipWord(v any, alone bool) string {
+func (g *Grid) clipWord(r *gridRow, c int, alone bool) string {
+	v := r.Cur[c]
+	if !alone {
+		v = g.clipMarked(r, c)
+	}
 	s := clipCell(v)
 	if !alone && (s == "NULL" && !db.IsNull(v) || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n")) {
 		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
@@ -1340,9 +1383,17 @@ func clipWord(v any, alone bool) string {
 	return s
 }
 
-// clipHeld is v as the app's own paste gets it: a NULL, DEFAULT or expression as itself, anything else as its text on the clipboard.
+// clipExact is a copied value whose text can be taken for another one: binary data, and a text that can read like it.
+type clipExact struct{ v any }
+
+// clipHeld is v as the app's own paste gets it: a NULL, DEFAULT or expression as itself, what clipExact is for in one, anything else as its
+// text on the clipboard.
 func clipHeld(v any) any {
+	s, text := v.(string)
+	_, bin := v.([]byte)
 	switch {
+	case bin, text && strings.HasPrefix(s, `\`) && utf8.ValidString(s):
+		return clipExact{v}
 	case db.IsNull(v):
 		return nil
 	case isSpecial(v) && v != db.Empty:
@@ -1350,6 +1401,19 @@ func clipHeld(v any) any {
 	}
 	return clipRaw(v)
 }
+
+// clipMarked is cell c of r for the clipboard, where binary data is \x and hex digits. In a BLOB column of SQLite a text can read the same: it
+// gets one more backslash, as in a CSV export, which the paste of another manydb takes away (pasted). The web does the same (clipTexts in
+// web/src/utils/copy.ts).
+func (g *Grid) clipMarked(r *gridRow, c int) any {
+	if s, ok := r.Cur[c].(string); ok && g.mixes(c) {
+		return export.MarkText(s)
+	}
+	return r.Cur[c]
+}
+
+// mixes: column c holds bytes, and can hold a text too.
+func (g *Grid) mixes(c int) bool { return g.Dialect == "sqlite" && db.HoldsBytes(g.Cols[c].Type) }
 
 // clipFields is a record of texts as a paste takes it.
 func clipFields(rec []string) []any {
@@ -1384,7 +1448,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec, held = append(rec, csvCell(cell(r, c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
+				rec, held = append(rec, csvCell(g.clipMarked(g.Rows[r], c), g.Cols[c].Type)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(csvJoin(rec, func(i int) bool { return held[i] == nil }))
 			recs = append(recs, held)
@@ -1476,7 +1540,7 @@ func (g *Grid) FormatRect(r0, c0, r1, c1 int, f CopyFormat, table string) string
 		for r := r0; r <= r1; r++ {
 			rec, held := make([]string, 0, len(names)), make([]any, 0, len(names))
 			for c := c0; c <= c1; c++ {
-				rec, held = append(rec, clipWord(cell(r, c), r0 == r1 && c0 == c1)), append(held, clipHeld(cell(r, c)))
+				rec, held = append(rec, g.clipWord(g.Rows[r], c, r0 == r1 && c0 == c1)), append(held, clipHeld(cell(r, c)))
 			}
 			b.WriteString(strings.Join(rec, "\t") + "\n")
 			recs = append(recs, held)
@@ -1519,8 +1583,7 @@ func (g *Grid) CopyColumn() string {
 	var vals []string
 	var recs [][]any
 	for _, r := range g.Rows {
-		v := r.Cur[g.col]
-		vals, recs = append(vals, clipWord(v, len(g.Rows) == 1)), append(recs, []any{clipHeld(v)})
+		vals, recs = append(vals, g.clipWord(r, g.col, len(g.Rows) == 1)), append(recs, []any{clipHeld(r.Cur[g.col])})
 	}
 	return lastClip.keep(strings.Join(vals, "\n"), recs)
 }
@@ -1796,6 +1859,9 @@ func quotedField(s, sep, quote string) (string, int) {
 // clipValue is the value a pasted field stands for. Text stays text: ParseClip has made the NULLs nil already, so a cell
 // whose value is the word NULL stays that word and a copy/paste round trip cannot change the data.
 func clipValue(f any) any {
+	if x, ok := f.(clipExact); ok {
+		return db.FormatValue(x.v)
+	}
 	s, ok := f.(string)
 	if !ok {
 		return f
@@ -1804,6 +1870,29 @@ func clipValue(f any) any {
 		return s[1:] // undo the quote clipCell (or export.Neutralize) put in front of a formula
 	}
 	return s
+}
+
+// paste stages the pasted field f in cell c. In SQLite, where any column takes any kind of value, a copied cell stays the text or the bytes it is;
+// elsewhere the type of the column says what its text is.
+func (g *Grid) paste(r *gridRow, c int, f any) {
+	x, exact := f.(clipExact)
+	s, text := f.(string)
+	marked := false
+	if text && g.mixes(c) {
+		s, marked = export.MarkedText(s)
+	}
+	switch old := r.orig(c); {
+	case exact && g.Dialect == "sqlite" && (r.State == rowNew || !reflect.DeepEqual(old, x.v)):
+		r.hold(c, x.v)
+	case marked && (r.State == rowNew || old != any(s)):
+		r.hold(c, s)
+	case exact && g.Dialect == "sqlite", marked: // the value that is stored
+		delete(r.Held, c)
+		delete(r.Dirty, c)
+		r.Cur[c] = old
+	default:
+		r.put(c, clipValue(f))
+	}
 }
 
 // PasteRows inserts the parsed rows as new rows after the cursor. Values go to columns in order;
@@ -1818,15 +1907,14 @@ func (g *Grid) PasteRows(data [][]any) bool {
 	g.snapshot()
 	var add []*gridRow
 	for _, rec := range data {
-		cur := make([]any, len(g.Cols))
-		dirty := map[int]bool{}
-		for c := range cur {
-			cur[c] = db.Default
+		r := &gridRow{Cur: make([]any, len(g.Cols)), Dirty: map[int]bool{}, State: rowNew}
+		for c := range r.Cur {
+			r.Cur[c] = db.Default
 			if c < len(rec) && rec[c] != db.Default && !g.Cols[c].Computed {
-				cur[c], dirty[c] = clipValue(rec[c]), true
+				g.paste(r, c, rec[c])
 			}
 		}
-		add = append(add, &gridRow{Cur: cur, Dirty: dirty, State: rowNew})
+		add = append(add, r)
 	}
 	at := min(g.row+1, len(g.Rows))
 	g.Rows = append(g.Rows[:at], append(add, g.Rows[at:]...)...)
@@ -1863,14 +1951,7 @@ func (g *Grid) PasteCells(data [][]any) bool {
 			if g.Cols[c].Computed {
 				continue
 			}
-			row := g.own(r)
-			v := clipValue(f)
-			row.Cur[c] = v
-			if row.State == rowNew || !sameValue(v, row.Orig[c]) {
-				row.Dirty[c] = true
-			} else {
-				delete(row.Dirty, c)
-			}
+			g.paste(g.own(r), c, f)
 		}
 		g.grow(g.Rows[r])
 	}
@@ -2075,12 +2156,7 @@ func (g *Grid) ReplaceSkip(s FindSpec, with string, all bool) (changed, skipped 
 	g.snapshot()
 	for _, h := range hits {
 		row := g.own(h.r)
-		row.Cur[h.c] = h.v
-		if row.State == rowNew || !sameValue(h.v, row.Orig[h.c]) {
-			row.Dirty[h.c] = true
-		} else {
-			delete(row.Dirty, h.c)
-		}
+		row.put(h.c, h.v)
 		g.grow(row)
 	}
 	return len(hits), skipped
