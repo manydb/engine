@@ -314,3 +314,15 @@ func TestHTTPPortIsNamed(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+// #1158: the client takes {a:b} for a parameter of its own, in a string of the statement and over more than one of them too.
+func TestMapCellWithBraces(t *testing.T) {
+	const typ, cell = "Map(String, String)", `{"{a":"b}","k":"\\{a:b}"}`
+	const want = `CAST(map('k', '\\\x7Ba:b}', '\x7Ba', 'b}'), 'Map(String, String)')`
+	if got := cellValue(typ, cell, nil); got != db.Expr(want) {
+		t.Errorf("the cell: %v", got)
+	}
+	if got := keyValue("m", typ, cell); got != (db.Match{Pre: "mapSort(`m`) = mapSort(" + want + ")"}) {
+		t.Errorf("the key: %v", got)
+	}
+}
