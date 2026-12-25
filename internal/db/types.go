@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -250,6 +251,43 @@ type OwnSequence struct {
 	Identity              bool
 }
 
+var (
+	cacheRe    = regexp.MustCompile(`(PER (?:NODE|SESSION) )?CACHE (\d+)`)
+	cacheEndRe = regexp.MustCompile(`PER (?:NODE|SESSION) CACHE (\d+)$`) // the last option there; a name before it can hold anything
+)
+
+// CacheChange are the options that turn the cache of a sequence with the options was into that of is. A CACHE without its kind, of
+// PostgreSQL or of a sequence that the user may not look into, is the same as one of either kind with that number.
+func CacheChange(was, is string) (out []string) {
+	read := func(s string) (kind, n string) {
+		if m := cacheRe.FindStringSubmatch(s); m != nil && m[2] != "1" {
+			return m[1], m[2]
+		}
+		return "", "1"
+	}
+	const node, session = "PER NODE ", "PER SESSION "
+	kindA, a := read(was)
+	kindB, b := read(is)
+	if a == b && (kindA == kindB || kindA == "" || kindB == "") {
+		return nil
+	}
+	switch {
+	case kindA == session && kindB != session: // it goes first, and may hide one per node
+		out = append(out, session+"CACHE 1")
+		if b == "1" {
+			kindB = node
+		}
+	case kindA == node && kindB == session:
+		out = append(out, node+"CACHE 1")
+	case b == "1":
+		kindB = kindA
+	}
+	return append(out, kindB+"CACHE "+b)
+}
+
+// PlainCache is the options, or the CREATE SEQUENCE, of a sequence without the kind of its cache.
+func PlainCache(s string) string { return cacheEndRe.ReplaceAllString(s, "CACHE $1") }
+
 // SequenceOwner is implemented by sessions whose columns can own sequences.
 type SequenceOwner interface {
 	OwnSequences(ctx context.Context, ref ObjRef) ([]OwnSequence, error)
@@ -271,6 +309,7 @@ type SchemaRest struct {
 	Objects     []SchemaObject
 	NotCompared []string
 	Domains     map[string]Domain // by name; each is one of Objects, too
+	CacheKinds  bool              // the CACHE of a sequence says PER NODE or PER SESSION, which only CockroachDB takes
 }
 
 // Domain is a PostgreSQL domain in the parts that ALTER DOMAIN changes. Inside: an array, a composite type or a range is made of it, and

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -64,8 +66,54 @@ var restQueries = []struct{ kind, sql, crdb string }{
 	{"collations", `SELECT '', l.collname::text, concat_ws(' ', to_jsonb(l)->>'collprovider', to_jsonb(l)->>'collcollate', to_jsonb(l)->>'collctype', coalesce(to_jsonb(l)->>'colliculocale', to_jsonb(l)->>'colllocale'), to_jsonb(l)->>'collisdeterministic') FROM pg_collation l WHERE l.collnamespace = $1::regnamespace` + fmt.Sprintf(notExtension, "l"), ""},
 	{"sequences", `SELECT '', c.relname::text, 'CREATE SEQUENCE ' || c.oid::regclass || ' AS ' || format_type(q.seqtypid, NULL) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END
 			FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid WHERE c.relnamespace = $1::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i', 'e'))`,
-		`SELECT '', c.relname::text, 'CREATE SEQUENCE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+		`SELECT '', c.relname::text, 'CREATE SEQUENCE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || ` + crdbCache + ` FROM pg_sequence q JOIN pg_class c ON c.oid = q.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
 			AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('a', 'i'))`},
+}
+
+// crdbCache stands for the cache of sequence q on CockroachDB, where pg_sequence says 1 for each: readCaches puts it in.
+const crdbCache = `'OF ' || q.seqrelid::int8::text`
+
+var (
+	cacheOfRe   = regexp.MustCompile(`CACHE OF (\d+)$`)
+	cacheKindRe = regexp.MustCompile(`(?:PER (?:NODE|SESSION) )?CACHE \d+$`)
+)
+
+// readCaches writes the cache behind each of defs that ends in a crdbCache as the server does, PER NODE or PER SESSION. Only SHOW CREATE
+// has that, and refuses it, which would end the transaction, to a user without a privilege on the sequence: then the number stands alone.
+func (s *session) readCaches(ctx context.Context, defs []string) error {
+	at, oids := map[int64]int{}, []int64{}
+	for i, def := range defs {
+		if m := cacheOfRe.FindStringSubmatch(def); m != nil {
+			oid, _ := strconv.ParseInt(m[1], 10, 64)
+			at[oid], oids = i, append(oids, oid)
+		}
+	}
+	if len(oids) == 0 {
+		return nil
+	}
+	show := map[int]string{}
+	put := func(i int, cache string) { defs[i] = cacheOfRe.ReplaceAllString(defs[i], cache) }
+	err := s.query(ctx, `SELECT c.oid::int8, quote_ident(n.nspname) || '.' || quote_ident(c.relname), q.cache_size::int8, has_sequence_privilege(c.oid, 'USAGE, SELECT, UPDATE')
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_sequences q ON q.schemaname = n.nspname AND q.sequencename = c.relname WHERE c.oid::int8 = ANY ($1)`, []any{oids}, func(r pgx.Rows) error {
+		var oid, size int64
+		var name string
+		var may bool
+		err := r.Scan(&oid, &name, &size, &may)
+		if put(at[oid], fmt.Sprint("CACHE ", size)); may && size > 1 {
+			show[at[oid]] = name
+		}
+		return err
+	})
+	for i, name := range show {
+		var opts string
+		if err == nil {
+			opts, err = s.cloneSeqOptions(ctx, name)
+		}
+		if kind := cacheKindRe.FindString(opts); kind != "" {
+			defs[i] = cacheKindRe.ReplaceAllString(defs[i], kind)
+		}
+	}
+	return err
 }
 
 // OwnSequences implements db.SequenceOwner.
@@ -78,7 +126,11 @@ func (s *session) OwnSequences(ctx context.Context, ref db.ObjRef) (out []db.Own
 	if s.crdb { // as in restQueries
 		as = ""
 	}
-	err = s.query(ctx, `SELECT a.attname::text, c.relname::text, `+as+`'INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || q.seqcache || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END, d.deptype = 'i' OR a.attidentity <> ''
+	cache := "q.seqcache"
+	if s.crdb {
+		cache = crdbCache
+	}
+	err = s.query(ctx, `SELECT a.attname::text, c.relname::text, `+as+`'INCREMENT BY ' || q.seqincrement || ' MINVALUE ' || q.seqmin || ' MAXVALUE ' || q.seqmax || ' START WITH ' || q.seqstart || ' CACHE ' || `+cache+` || CASE WHEN q.seqcycle THEN ' CYCLE' ELSE '' END, d.deptype = 'i' OR a.attidentity <> ''
 		FROM pg_depend d JOIN pg_class c ON c.oid = d.objid JOIN pg_sequence q ON q.seqrelid = c.oid JOIN pg_class t ON t.oid = d.refobjid AND t.relnamespace = c.relnamespace JOIN pg_namespace n ON n.oid = t.relnamespace
 		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
 		WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i') AND n.nspname = $1 AND t.relname = $2 ORDER BY a.attnum, c.relname`, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
@@ -87,6 +139,16 @@ func (s *session) OwnSequences(ctx context.Context, ref db.ObjRef) (out []db.Own
 		out = append(out, q)
 		return err
 	})
+	if err == nil && s.crdb {
+		opts := make([]string, len(out))
+		for i, q := range out {
+			opts[i] = q.Options
+		}
+		err = s.readCaches(ctx, opts)
+		for i := range out {
+			out[i].Options = opts[i]
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sequences of %s: %w", ref.Name, err)
 	}
@@ -101,7 +163,7 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 	if !s.counts {
 		return nil, nil
 	}
-	out := &db.SchemaRest{NotCompared: append([]string(nil), neverRead...)}
+	out := &db.SchemaRest{NotCompared: append([]string(nil), neverRead...), CacheKinds: s.crdb}
 	if s.crdb {
 		out.NotCompared = append(out.NotCompared, "ON UPDATE of columns", "column families, localities and zones", "extended statistics", "the settings of tables but the comment and the identity, against a PostgreSQL schema")
 	}
@@ -120,7 +182,7 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 			}
 			err = s.fullNames(ctx, func(s *session) error {
 				got = nil
-				return s.query(ctx, text+" ORDER BY 1, 2", []any{a}, func(r pgx.Rows) error {
+				err := s.query(ctx, text+" ORDER BY 1, 2", []any{a}, func(r pgx.Rows) error {
 					o := db.SchemaObject{Kind: q.kind, Setting: strings.HasSuffix(q.kind, " settings")}
 					var def *string
 					err := r.Scan(&o.Table, &o.Name, &def)
@@ -130,6 +192,17 @@ func (s *session) SchemaRest(ctx context.Context, schema string) (*db.SchemaRest
 					got = append(got, o)
 					return err
 				})
+				if err == nil && s.crdb && q.kind == "sequences" {
+					defs := make([]string, len(got))
+					for i, o := range got {
+						defs[i] = o.Def
+					}
+					err = s.readCaches(ctx, defs)
+					for i := range got {
+						got[i].Def = defs[i]
+					}
+				}
+				return err
 			})
 		}
 		if noCatalog(err) {

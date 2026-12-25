@@ -23,7 +23,8 @@ const seqOptions = `concat_ws(' ', CASE WHEN q.seqincrement <> 1 THEN 'INCREMENT
 
 const settingsHead = `WITH c AS (SELECT c.*, c.oid AS id FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2)`
 
-// settingsBoth is what PostgreSQL and CockroachDB answer, settingsOwn what only the first has. A partition's identity is its table's.
+// settingsBoth is what PostgreSQL and CockroachDB answer, settingsOwn what only the first has. A partition's identity is its table's. CockroachDB says NULL
+// for relispartition.
 const (
 	settingsBoth = `
 	SELECT 'COMMENT', obj_description(id, 'pg_class') FROM c WHERE obj_description(id, 'pg_class') IS NOT NULL
@@ -34,7 +35,7 @@ const (
 			' TO ', CASE WHEN 0 = ANY (p.polroles) THEN 'PUBLIC' ELSE (SELECT string_agg(quote_ident(r.rolname), ', ' ORDER BY r.rolname) FROM pg_roles r WHERE r.oid = ANY (p.polroles)) END,
 			' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', ' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')') FROM c JOIN pg_policy p ON p.polrelid = c.id
 	UNION ALL SELECT 'SEQUENCE ' || a.attname, ` + seqOptions + ` FROM c JOIN pg_depend d ON d.refobjid = c.id AND d.refobjsubid > 0 AND d.classid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
-		JOIN pg_sequence q ON q.seqrelid = d.objid JOIN pg_attribute a ON a.attrelid = c.id AND a.attnum = d.refobjsubid WHERE NOT c.relispartition`
+		JOIN pg_sequence q ON q.seqrelid = d.objid JOIN pg_attribute a ON a.attrelid = c.id AND a.attnum = d.refobjsubid WHERE c.relispartition IS NOT TRUE`
 	settingsOwn = `
 	UNION ALL SELECT 'UNLOGGED', 'on' FROM c WHERE relpersistence = 'u'
 	UNION ALL SELECT 'WITH toast.' || split_part(o, '=', 1), substr(o, strpos(o, '=') + 1) FROM c JOIN pg_class t ON t.oid = c.reltoastrelid, unnest(t.reloptions) o
@@ -77,12 +78,14 @@ func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (out *db.Tab
 	}
 	ref = s.ref(ref)
 	text := settingsHead + settingsBoth
-	if !s.crdb {
+	if s.crdb {
+		text = strings.NewReplacer("q.seqcache <> 1", "true", "q.seqcache", crdbCache).Replace(text)
+	} else {
 		text += settingsOwn
 	}
 	err = s.fullNames(ctx, func(s *session) error {
 		out = &db.TableSettings{Engine: s.settingsEngine(), Is: map[string]string{}}
-		return s.query(ctx, text, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
+		err := s.query(ctx, text, []any{ref.Schema, ref.Name}, func(r pgx.Rows) error {
 			var key, val string
 			err := r.Scan(&key, &val)
 			if val != "" {
@@ -90,6 +93,21 @@ func (s *session) TableSettings(ctx context.Context, ref db.ObjRef) (out *db.Tab
 			}
 			return err
 		})
+		if err != nil || !s.crdb {
+			return err
+		}
+		keys := slices.DeleteFunc(slices.Collect(maps.Keys(out.Is)), func(k string) bool { return !strings.HasPrefix(k, "SEQUENCE ") })
+		opts := make([]string, len(keys))
+		for i, k := range keys {
+			opts[i] = out.Is[k]
+		}
+		err = s.readCaches(ctx, opts)
+		for i, k := range keys {
+			if out.Is[k] = strings.TrimSpace(strings.TrimSuffix(opts[i], "CACHE 1")); out.Is[k] == "" {
+				delete(out.Is, k)
+			}
+		}
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settings of %s: %w", ref.Name, err)
@@ -355,13 +373,13 @@ func createdWith(t *db.TableDef) (word, tail string) {
 	return word, tail
 }
 
-var seqOptionRe = regexp.MustCompile(`(INCREMENT BY|START WITH|MINVALUE|MAXVALUE|CACHE) (-?\d+)|CYCLE`)
+var seqOptionRe = regexp.MustCompile(`(INCREMENT BY|START WITH|MINVALUE|MAXVALUE) (-?\d+)|CYCLE`)
 
 // sequenceChange are the options that turn a sequence with those of was into one with those of is; limits says that its MINVALUE or
 // MAXVALUE is among them.
 func sequenceChange(was, is string) (out []string, limits bool) {
 	read := func(s string) map[string]string {
-		m := map[string]string{"INCREMENT BY": "INCREMENT BY 1", "START WITH": "START WITH 1", "MINVALUE": "MINVALUE 1", "MAXVALUE": "NO MAXVALUE", "CACHE": "CACHE 1", "CYCLE": "NO CYCLE"}
+		m := map[string]string{"INCREMENT BY": "INCREMENT BY 1", "START WITH": "START WITH 1", "MINVALUE": "MINVALUE 1", "MAXVALUE": "NO MAXVALUE", "CYCLE": "NO CYCLE"}
 		for _, x := range seqOptionRe.FindAllStringSubmatch(s, -1) {
 			m[cmp.Or(x[1], "CYCLE")] = x[0]
 		}
@@ -369,7 +387,9 @@ func sequenceChange(was, is string) (out []string, limits bool) {
 	}
 	a, b := read(was), read(is)
 	for _, k := range []string{"INCREMENT BY", "MINVALUE", "MAXVALUE", "START WITH", "CACHE", "CYCLE"} {
-		if a[k] != b[k] {
+		if k == "CACHE" {
+			out = append(out, db.CacheChange(was, is)...)
+		} else if a[k] != b[k] {
 			out, limits = append(out, b[k]), limits || strings.HasSuffix(k, "VALUE")
 		}
 	}

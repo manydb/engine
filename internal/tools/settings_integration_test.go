@@ -235,7 +235,7 @@ func TestTableSettingsCockroach(t *testing.T) {
 	s, a, b := ownPair(t, env, url, from+"CREATE TABLE ttl (id int PRIMARY KEY); CREATE TABLE par (id int PRIMARY KEY) WITH (exclude_data_from_backup = true); INSERT INTO par VALUES (1); CREATE SEQUENCE twice INCREMENT 2; SELECT nextval('twice')", to+fmt.Sprintf(table, "fresh", " (START 100 INCREMENT 7)", " (MINVALUE -5)", "'n'")+"CREATE TABLE ttl (id int PRIMARY KEY) WITH (ttl_expire_after = '3 days'); ALTER TABLE ttl ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON ttl USING (id > 1); COMMENT ON TABLE ttl IS 'x'; CREATE SEQUENCE free START 5 INCREMENT 3; CREATE TABLE par (id int PRIMARY KEY, more int DEFAULT 4) WITH (sql_stats_automatic_collection_enabled = false); CREATE TABLE npar (id int PRIMARY KEY) WITH (exclude_data_from_backup = true); CREATE SEQUENCE twice INCREMENT 5 MAXVALUE 70 START 2;")
 	thereAndBack(t, s, s, a, b, "its policy", "its row security", "its storage parameter ttl ", "its storage parameter ttl_expire_after")
 	runScript(t, s, "INSERT INTO t01 (q) VALUES (2)")
-	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t01 ORDER BY q").Rows); got != "[[1 1 1] [2 2 2]]" {
+	if got := fmt.Sprint(exec(t, s, "SELECT * FROM t01 ORDER BY q").Rows); got != "[[1 1 1] [100 2 3]]" { // a new step moves a number that is before the START to it
 		t.Errorf("the rows are %s", got)
 	}
 }
@@ -541,5 +541,69 @@ func TestTableSettingsMySQL(t *testing.T) {
 				t.Errorf("%q %s", texts(sts), left)
 			}
 		})
+	}
+}
+
+// #1156: the cache of a sequence, which CockroachDB has per node and per session, is made and changed, whoever the sequence belongs to.
+func TestSequenceCacheCockroach(t *testing.T) {
+	const env, url = "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable"
+	const pgEnv, pgURL = "MANYDB_TEST_URL_POSTGRES", "postgresql://manydb:manydb@127.0.0.1:55432/manydb"
+	const serials = `CREATE TABLE ide%[1]s (id int8 GENERATED ALWAYS AS IDENTITY%[4]s PRIMARY KEY, v int8);
+		CREATE SEQUENCE ser%[1]s_id_seq%[2]s; CREATE TABLE ser%[1]s (id int8 PRIMARY KEY DEFAULT nextval('ser%[1]s_id_seq'), v int8); ALTER SEQUENCE ser%[1]s_id_seq OWNED BY ser%[1]s.id;`
+	const tables = serials + `CREATE SEQUENCE own%[1]s%[3]s; CREATE TABLE expr%[1]s (v int8 PRIMARY KEY, id int8 DEFAULT nextval('own%[1]s') * 10); ALTER SEQUENCE own%[1]s OWNED BY expr%[1]s.id;`
+	node, session := " PER NODE CACHE 7", " PER SESSION CACHE 5"
+	from, to := "", `CREATE SEQUENCE ca CACHE 7; CREATE SEQUENCE "PER NODE CACHE 3" PER SESSION CACHE 4;`+fmt.Sprintf(tables, "_new", node, session, " (PER SESSION CACHE 5)")
+	forms := []string{"", node, session}
+	for i, a := range forms {
+		for k, b := range forms {
+			if i != k {
+				from += fmt.Sprintf("CREATE SEQUENCE s%d%d%s;", i, k, a)
+				to += fmt.Sprintf("CREATE SEQUENCE s%d%d%s;", i, k, b)
+			}
+		}
+	}
+	from += fmt.Sprintf(tables, "", node, session, " (PER SESSION CACHE 5)")
+	to += fmt.Sprintf(tables, "", session, "", " (PER NODE CACHE 7)")
+	s, a, b := ownPair(t, env, url, from, to)
+	caches := func(schema string) string {
+		out := ""
+		for _, r := range exec(t, s, "SELECT quote_ident(sequencename) FROM pg_sequences WHERE schemaname = '"+schema+"' ORDER BY 1").Rows {
+			def := fmt.Sprint(exec(t, s, fmt.Sprintf("SELECT create_statement FROM [SHOW CREATE SEQUENCE %s.%s]", schema, r[0])).Rows)
+			out += strings.ReplaceAll(def, schema+".", "") + "\n"
+		}
+		return out
+	}
+	was, want := caches(a), caches(b)
+	m := thereAndBack(t, s, s, a, b)
+	if got := caches(a); got != was {
+		t.Errorf("after the down script\n%s\nwant\n%s", got, was)
+	}
+	if err := s.Apply(context.Background(), statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	if got := caches(a); got != want {
+		t.Errorf("after the up script\n%s\nwant\n%s", got, want)
+	}
+
+	// Against a PostgreSQL schema, which has a cache without a kind, in both directions.
+	few := "CREATE SEQUENCE same PER NODE CACHE 6; CREATE SEQUENCE free PER SESSION CACHE 5;" + fmt.Sprintf(serials+"/* %[3]s */", "", node, "", " (PER NODE CACHE 7)")
+	_, c, _ := ownPair(t, env, url, few, "")
+	p, pa, pb := ownPair(t, pgEnv, pgURL, "", "CREATE SEQUENCE same CACHE 6; CREATE SEQUENCE free CACHE 9;"+fmt.Sprintf(serials+"/* %[3]s */", "", " CACHE 8", "", " (CACHE 9)"))
+	t.Run("into PostgreSQL", func(t *testing.T) { thereAndBack(t, p, s, pa, c) })
+	t.Run("into PostgreSQL's tables", func(t *testing.T) { thereAndBack(t, p, s, pb, c) })
+	t.Run("into CockroachDB", func(t *testing.T) { thereAndBack(t, s, p, c, pb) })
+
+	// Who has no privilege on a sequence cannot see the kind of its cache, and still gets a diff.
+	user := fmt.Sprintf("qa10_crdb_cache_%d", rand.IntN(1e9))
+	runScript(t, s, "CREATE USER "+user+"; GRANT USAGE ON SCHEMA "+c+" TO "+user+"; GRANT SELECT ON "+c+".ide TO "+user)
+	t.Cleanup(func() {
+		s.Exec(context.Background(), "REVOKE ALL ON "+c+".ide FROM "+user, 0)
+		s.Exec(context.Background(), "REVOKE ALL ON SCHEMA "+c+" FROM "+user, 0)
+		s.Exec(context.Background(), "DROP USER "+user, 0)
+	})
+	low := openURL(t, "", strings.Replace(url, "manydb@", user+"@", 1))
+	got, err := low.(db.TableSettler).TableSettings(context.Background(), db.ObjRef{Schema: c, Name: "ide", Kind: db.KindTable})
+	if err != nil || got.Is["SEQUENCE id"] != "CACHE 7" {
+		t.Errorf("%v %v", got, err)
 	}
 }

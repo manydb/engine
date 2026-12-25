@@ -46,7 +46,7 @@ func TestCockroachTypes(t *testing.T) {
 	if err := s.Apply(ctx, sts); err != nil || len(left) > 0 {
 		t.Fatal(err, left, texts(sts))
 	}
-	if got, want := show(b), strings.Replace(show(a), " (START 100 INCREMENT 10)", "", 1); got != want { // named among what is not compared
+	if got, want := show(b), strings.Replace(show(a), "(START 100 INCREMENT 10)", "(INCREMENT 10 START 100)", 1); got != want {
 		t.Errorf("the diff makes\n%s\nwant\n%s", got, want)
 	}
 	if sts, left := compared(t, s, schemaOf(t, s, b), schemaOf(t, s, a)); len(sts)+len(left) > 0 {

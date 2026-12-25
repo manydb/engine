@@ -89,6 +89,7 @@ func inSchema(from, to Schema) []db.TableDef {
 // Compare plans the statements that turn from into to, with the DROPs of whole tables and types kept apart. With a NotPlanned
 // error they are right, but not all there is to do.
 func Compare(from, to Schema, plan PlanFunc, dialect string) (keep, drops []db.Statement, err error) {
+	to = plainCaches(from, to)
 	tables := ownSequences(from.Tables, inSchema(from, to), append(freeSequences(from), freeSequences(to)...), dialect)
 	fromT, tables, left := collations(from, to, tables, dialect)
 	fromT, toT, copied := copies(fromT, tables, dialect)
@@ -328,7 +329,8 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 		name := db.PG.QualifiedName(db.ObjRef{Schema: from.Name, Name: y.Name})
 		if y.Kind == "sequences" {
 			there, back = sequenceChange(name, x.Def, def), sequenceChange(name, def, x.Def)
-			p.isMade[y.Kind+"\x00"+y.Name] = len(there) == 0 && sequenceType.ReplaceAllString(x.Def, "") == sequenceType.ReplaceAllString(def, "") // CockroachDB does not say the type
+			plain := func(def string) string { return db.PlainCache(sequenceType.ReplaceAllString(def, "")) } // CockroachDB does not say the type, and PostgreSQL no kind of cache
+			p.isMade[y.Kind+"\x00"+y.Name] = len(there) == 0 && plain(x.Def) == plain(def)
 		} else if a, ok := from.Domains[y.Name]; ok {
 			b, ok := to.Domains[y.Name]
 			if !ok {
@@ -355,14 +357,15 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 
 var (
 	sequenceHead = regexp.MustCompile(`^CREATE SEQUENCE (?:(?:"(?:[^"]|"")*"|[^" .]+)\.)?(?:"(?:[^"]|"")*"|[^" .]+)`)
-	sequencePart = regexp.MustCompile(`(AS) \S+|(INCREMENT BY|MINVALUE|MAXVALUE|START WITH|CACHE) -?\d+|(CYCLE)`)
+	sequencePart = regexp.MustCompile(`(AS) \S+|(INCREMENT BY|MINVALUE|MAXVALUE|START WITH) -?\d+|(CYCLE)`)
 	sequenceType = regexp.MustCompile(` AS (?:smallint|integer|bigint)\b`)
 )
 
 func sequenceChange(name, was, is string) []Step {
+	options := func(def string) string { return def[len(sequenceHead.FindString(def)):] }
 	read := func(def string) map[string]string {
 		m := map[string]string{"CYCLE": "NO CYCLE"}
-		for _, x := range sequencePart.FindAllStringSubmatch(def[len(sequenceHead.FindString(def)):], -1) {
+		for _, x := range sequencePart.FindAllStringSubmatch(options(def), -1) {
 			m[x[1]+x[2]+x[3]] = x[0]
 		}
 		return m
@@ -372,6 +375,10 @@ func sequenceChange(name, was, is string) []Step {
 	var set []string
 	limits := typed
 	for _, k := range []string{"AS", "INCREMENT BY", "MINVALUE", "MAXVALUE", "START WITH", "CACHE", "CYCLE"} {
+		if k == "CACHE" {
+			set = append(set, db.CacheChange(options(was), options(is))...)
+			continue
+		}
 		if k == "AS" && !typed || a[k] == b[k] && !(typed && strings.HasSuffix(k, "VALUE")) { // a new type brings limits of its own
 			continue
 		}
