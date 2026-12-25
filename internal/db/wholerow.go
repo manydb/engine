@@ -64,6 +64,10 @@ func EqualFilter(dialect string, kv KeyVal) Filter {
 	switch v := kv.Val.(type) {
 	case int64, uint64:
 		lit = FormatValue(v)
+	case string:
+		if _, ok := shownNotUTF8(v); ok && (dialect == "sqlite" || dialect == "clickhouse") { // as a filter it finds the text of those bytes too
+			lit = d.Literal(v)
+		}
 	case []byte:
 		switch h := hex.EncodeToString(v); dialect {
 		case "mysql", "sqlite":

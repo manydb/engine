@@ -70,6 +70,8 @@ type Dialect struct {
 	number map[string]string
 	// spatial: the columns of MySQL that hold a geometry (asGeom)
 	spatial map[string]bool
+	// bytesText are the text columns of ClickHouse, which hold any bytes: see bytesCondition.
+	bytesText map[string]bool
 	// anyRules: text with a backslash is spelled so that it reads the same whatever the session's string rules are.
 	anyRules bool
 	// joins: a byte beyond ASCII may take the backslash after it along; text that is all ASCII needs no such spelling.

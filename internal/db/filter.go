@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -100,11 +101,14 @@ func (d Dialect) likeEscape(s string) string {
 // MySQL compares a JSON column with text as a JSON string, which equals no object, list or number, and PostgreSQL has no
 // comparison for json at all: there the value is sent as JSON.
 // Cells show an array, a map or a struct as JSON, which ClickHouse and DuckDB spell otherwise, and a BIT of MySQL as its number.
+// SQLite and ClickHouse keep a text that is not UTF-8, which a cell shows as \x and hex digits (see Unicode).
 func (d Dialect) WithColumns(cols []Column) Dialect {
 	d.nested, d.shown = map[string]string{}, map[string]string{}
 	switch d.Name {
 	case "clickhouse":
+		d.bytesText = map[string]bool{}
 		for _, c := range cols {
+			d.bytesText[c.Name] = isTextCH(c.Type)
 			if c.ServerText && !strings.HasPrefix(c.Type, "AggregateFunction(") {
 				d.nested[c.Name], d.shown[c.Name] = serverText, d.CastText(d.Quote(c.Name))
 			} else if isNestedCH(c.Type) {
@@ -188,6 +192,15 @@ func shownBytes(s string) (b []byte, ok bool) {
 	return b, ok && err == nil
 }
 
+// shownNotUTF8 are the bytes of the text that is not UTF-8 which a cell shows as s; ok is false for any other text.
+func shownNotUTF8(s string) (b []byte, ok bool) {
+	if !strings.HasPrefix(s, `\x`) {
+		return nil, false
+	}
+	b, ok = shownBytes(s)
+	return b, ok && !utf8.Valid(b)
+}
+
 // asBytes makes next bind what a binary cell shows as its bytes.
 func asBytes(next func(any) string) func(any) string {
 	return func(v any) string {
@@ -240,15 +253,42 @@ func shownNumber(s string) (any, bool) {
 }
 
 // alsoStored adds those values to the items of an IN list. SQLite keeps bytes in a column of any type and text in a BLOB
-// column, a cell shows both alike, and the two never equal each other.
+// column, a cell shows both alike, and the two never equal each other. A text that is not UTF-8 is shown like that too, and is
+// sent as its bytes: libSQL and D1 take their values as JSON, which cannot hold it.
 func (d Dialect) alsoStored(name string, next func(any) string) func(any) string {
 	return func(v any) string {
 		p := next(v)
 		if o, ok := d.stored(name, fmt.Sprint(v)); ok {
 			p += ", " + next(o)
+			if b, ok := shownNotUTF8(fmt.Sprint(v)); ok {
+				p += ", CAST(" + next(b) + " AS TEXT)"
+			}
 		}
 		return p
 	}
+}
+
+// bytesCondition compares a text column of ClickHouse for equality: a value also stands for the text that is not UTF-8 which a cell
+// shows as it. Not as an IN list, where a FixedString takes no text longer than itself.
+func bytesCondition(d Dialect, col string, f Filter, next func(any) string) (string, error) {
+	vals, op, join := []string{f.Value}, "=", " OR "
+	if strings.HasSuffix(f.Op, "IN") {
+		vals = SplitList(f.Value)
+	}
+	if NegatedOp(f.Op) {
+		op, join = "<>", " AND "
+	}
+	if !slices.ContainsFunc(vals, func(v string) bool { _, ok := shownNotUTF8(v); return ok }) {
+		return oneCondition(d, col, f, next)
+	}
+	var parts []string
+	for _, v := range vals {
+		parts = append(parts, col+" "+op+" "+next(v))
+		if b, ok := shownNotUTF8(v); ok {
+			parts = append(parts, col+" "+op+" "+next(string(b)))
+		}
+	}
+	return "(" + strings.Join(parts, join) + ")", nil
 }
 
 // looseCondition compares the numbers in a loose column with the value as a number, and everything else with it as text.
@@ -535,6 +575,8 @@ func (fs FilterSet) Where(d Dialect, cols []string, startArg int) (string, []any
 				return numberCondition(d, col, d.number[name], f, next)
 			case bare && ComparesValues(f.Op) && d.spatial[name] && f.Column == name:
 				next = asGeom(next)
+			case bare && d.bytesText[name] && equalityOp(f.Op):
+				return bytesCondition(d, col, f, next)
 			case bare && d.Name == "sqlite" && d.binary != nil && equalityOp(f.Op):
 				if _, ok := d.stored(name, f.Value); ok && f.Op == "=" {
 					f.Op = "IN"
