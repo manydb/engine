@@ -668,7 +668,13 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 			discard(c) // see Apply
 			tables, at := withoutModes(stmts, i)
 			if at > 0 && tables[at-1].Undo != "" {
-				return s.takeBackTable(ctx, stmts, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+				// the ALTER after it is refused as a whole; once one without an Undo is done there is no way back to before it
+				for j, stays := at-1, false; j >= 0; j-- {
+					if stays = stays || tables[j].Undo == ""; stays {
+						tables[j].Undo = ""
+					}
+				}
+				return placed(stmts, s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)))
 			}
 			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
@@ -676,29 +682,21 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 	return nil
 }
 
-// takeBackTable takes back what was done right before tables[at], which the server refused as a whole: the plan of a table makes room
-// in one ALTER or two (a KEY_BLOCK_SIZE, a key of the table to itself) before the one with the changes, and once that one is done there
-// is no way back, so what comes before the last statement without an Undo stays. tables is stmts withoutModes.
-func (s *session) takeBackTable(ctx context.Context, stmts, tables []db.Statement, at int, err error) error {
-	from := at
-	for from > 0 && tables[from-1].Undo != "" {
-		from--
+// placed is err, which names what stays by its place in withoutModes(stmts), with the places in stmts, where db.Done is looked up.
+func placed(stmts []db.Statement, err error) error {
+	done := db.Done(err)
+	if len(done) == 0 {
+		return err
 	}
-	tables = slices.Clone(tables)
-	for j := range tables[:from] {
-		tables[j].Undo = ""
-	}
-	err = s.takeBack(ctx, tables, at, err)
-	if done := db.Done(err); len(done) > 0 && len(tables) < len(stmts) { // it counted without the lines of db.KeepZero
-		var places []int
-		for i := range stmts {
-			if _, j := withoutModes(stmts, i); done[j] && stmts[i].Text != db.KeepZero && stmts[i].Text != db.KeepZeroEnd {
+	var places []int
+	for i := range stmts {
+		if tables, _ := withoutModes(stmts[i:i+1], 0); len(tables) == 1 {
+			if _, at := withoutModes(stmts, i); done[at] {
 				places = append(places, i)
 			}
 		}
-		err = db.PartlyApplied(err, places)
 	}
-	return err
+	return db.PartlyApplied(err, places)
 }
 
 func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
@@ -708,8 +706,18 @@ func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err
 	return db.TakeBack(stmts, i, err, func(undo string) error {
 		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
 		defer cancel()
-		_, err := s.db().ExecContext(uctx, undo)
-		return err
+		c, err := s.db().Conn(uctx) // one connection, for the settings around it
+		if err != nil {
+			return fmt.Errorf("get connection: %w", err)
+		}
+		defer c.Close()
+		for _, line := range withModes(undo) {
+			if _, err := c.ExecContext(uctx, line); err != nil {
+				discard(c)
+				return err
+			}
+		}
+		return nil
 	})
 }
 
