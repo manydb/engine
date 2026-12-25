@@ -674,12 +674,29 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 						tables[j].Undo = ""
 					}
 				}
-				return s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+				return placed(stmts, s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)))
 			}
 			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
 	}
 	return nil
+}
+
+// placed is err, which names what stays by its place in withoutModes(stmts), with the places in stmts, where db.Done is looked up.
+func placed(stmts []db.Statement, err error) error {
+	done := db.Done(err)
+	if len(done) == 0 {
+		return err
+	}
+	var places []int
+	for i := range stmts {
+		if tables, _ := withoutModes(stmts[i:i+1], 0); len(tables) == 1 {
+			if _, at := withoutModes(stmts, i); done[at] {
+				places = append(places, i)
+			}
+		}
+	}
+	return db.PartlyApplied(err, places)
 }
 
 func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
