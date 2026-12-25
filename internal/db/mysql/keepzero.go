@@ -93,9 +93,25 @@ func (s *session) unnumbered(t *db.TableDef, col string) (nulls, zeros bool) {
 	return nulls, zeros
 }
 
-// withoutModes is a batch without the lines of db.KeepZero, which change no table, and the place of stmts[i] in it.
+// modes are the settings around a statement, each with the line that ends it.
+var modes = [][2]string{{db.KeysOff, db.KeysOn}, {db.KeepZero, db.KeepZeroEnd}}
+
+// withModes are the statements of an Undo, which is one with the lines of modes around it or without.
+func withModes(undo string) []string {
+	var before, after []string
+	for _, m := range modes {
+		if rest, ok := strings.CutPrefix(undo, m[0]+";\n"); ok {
+			before, after, undo = append(before, m[0]), append([]string{m[1]}, after...), strings.TrimSuffix(rest, ";\n"+m[1])
+		}
+	}
+	return slices.Concat(before, []string{undo}, after)
+}
+
+// withoutModes is a batch without the lines of modes, which change no table, and the place of stmts[i] in it.
 func withoutModes(stmts []db.Statement, i int) ([]db.Statement, int) {
-	mode := func(st db.Statement) bool { return st.Text == db.KeepZero || st.Text == db.KeepZeroEnd }
+	mode := func(st db.Statement) bool {
+		return slices.ContainsFunc(modes, func(m [2]string) bool { return st.Text == m[0] || st.Text == m[1] })
+	}
 	return slices.DeleteFunc(slices.Clone(stmts), mode), len(slices.DeleteFunc(slices.Clone(stmts[:i]), mode))
 }
 

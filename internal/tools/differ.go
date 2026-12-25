@@ -100,11 +100,17 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		doomed[i], doomed[j] = doomed[j], doomed[i]
 	}
 
-	for i := range d.from { // the keys that are dropped first
+	for i := range d.from { // the keys that are dropped first, and those that stay
 		key := tableKey(d.from[i])
 		for _, fk := range d.from[i].ForeignKeys {
-			if ref := d.refKey(key, fk); ref != key && d.touched(key, fk) && d.old[ref] != nil {
+			ref := d.refKey(key, fk)
+			if ref == key || d.old[ref] == nil {
+				continue
+			}
+			if d.touched(key, fk) {
 				d.old[ref].KeysGone = append(d.old[ref].KeysGone, db.ObjRef{Schema: d.from[i].Schema, Name: d.from[i].Name, Args: fk.Name})
+			} else {
+				d.old[ref].KeyedBy = append(d.old[ref].KeyedBy, fk.RefColumns...)
 			}
 		}
 	}
