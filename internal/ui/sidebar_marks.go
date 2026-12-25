@@ -74,15 +74,8 @@ func (s *sidebar) adminMany(op db.AdminOp, refs []db.ObjRef) tea.Cmd {
 		{Kind: fLabel, Value: s.w.onPlace(refs[0]) + s.w.lostNote(refs...) + "This cannot be undone. Type " + word + " (the number of tables) to confirm."},
 		{Key: "confirm", Label: "Type " + word, Kind: fText},
 	}, func(v map[string]string) tea.Cmd {
-		plan := func(sess db.Session) (stmts []db.Statement, err error) {
-			for _, r := range refs {
-				st, err := sess.PlanAdmin(op, r, map[string]string{"cascade": v["cascade"]})
-				if err != nil {
-					return nil, err
-				}
-				stmts = append(stmts, st...)
-			}
-			return stmts, nil
+		plan := func(sess db.Session) ([]db.Statement, error) {
+			return db.PlanAdminMany(sess, op, refs, map[string]string{"cascade": v["cascade"]})
 		}
 		return s.w.planExec(plan, func(err error) tea.Cmd {
 			if err != nil { // a MySQL batch may be half applied: show what is there now

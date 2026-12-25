@@ -173,6 +173,21 @@ func TestCrdbAdmin(t *testing.T) {
 	if err != nil || len(st) != 1 || st[0].Text != `TRUNCATE TABLE "public"."t" CASCADE` {
 		t.Errorf("truncate %v %v", st, err)
 	}
+	tables := []db.ObjRef{{Schema: "public", Name: "t", Kind: db.KindTable}, {Schema: "s", Name: "u"}, {Schema: "public", Name: "t"}}
+	for cascade, want := range map[string]string{"": `TRUNCATE TABLE "public"."t", "s"."u"`, "true": `TRUNCATE TABLE "public"."t", "s"."u" CASCADE`} {
+		if st, err := s.PlanAdminMany(db.OpTruncate, tables, map[string]string{"cascade": cascade}); err != nil || len(st) != 1 || st[0].Text != want {
+			t.Errorf("truncate of several %v %v, want %s", st, err, want)
+		}
+	}
+	if st, err := s.PlanAdminMany(db.OpTruncate, []db.ObjRef{tables[0], {Schema: "public", Name: "v", Kind: db.KindView}}, nil); err == nil {
+		t.Errorf("truncate of a view: %v", st)
+	}
+	if st, err := s.PlanAdminMany(db.OpDropObject, tables[:2], nil); err != nil || len(st) != 2 {
+		t.Errorf("drop of several %v %v", st, err)
+	}
+	if st, err := (&session{}).PlanAdminMany(db.OpTruncate, tables[:2], nil); err != nil || len(st) != 2 {
+		t.Errorf("PostgreSQL: truncate of several %v %v", st, err)
+	}
 	for am, want := range map[string]string{"prefix": "btree", "inverted": "gin", "hash": "hash"} {
 		if crdbAlgo(am) != want {
 			t.Errorf("%s", am)
