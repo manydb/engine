@@ -1330,15 +1330,18 @@ func (s *session) crdbReferring(ctx context.Context, rel string) ([]db.ObjRef, e
 }
 
 // withRows names each table with how many rows it has, for a preview: counted, as the statistics can be old, unless they say that it
-// is large. A count that fails or takes long does not stop the plan.
-func (s *session) withRows(refs []db.ObjRef) []string {
+// is large. A count that fails or takes long does not stop the plan. alone: count without the tables that inherit from it.
+func (s *session) withRows(refs []db.ObjRef, alone map[db.ObjRef]bool) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var out []string
 	for _, ref := range refs {
 		text := "rows not counted"
 		n, err := s.Count(ctx, db.RowQuery{ObjRef: ref}, true)
-		if err == nil && !n.Exact && n.N <= 100_000 {
+		if small := err == nil && !n.Exact && n.N <= 100_000; alone[ref] && (small || n.Exact) {
+			err = s.query(ctx, "SELECT count(*) FROM ONLY "+qname(ref.Schema, ref.Name), nil, func(r pgx.Rows) error { return r.Scan(&n.N) })
+			n.Exact = true
+		} else if small {
 			n, err = s.Count(ctx, db.RowQuery{ObjRef: ref}, false)
 		}
 		if err == nil {
@@ -1375,7 +1378,7 @@ func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string)
 			return nil, err
 		}
 		if len(more) > 0 {
-			refs, also = append(refs, more...), s.withRows(more)
+			refs, also = append(refs, more...), s.withRows(more, nil)
 			remarks = append(remarks, "also empties "+strings.Join(also, ", "))
 		}
 	}
