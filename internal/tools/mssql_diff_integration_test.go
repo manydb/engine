@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -106,6 +107,125 @@ func TestDiffKeysSQLServer(t *testing.T) {
 		if !strings.Contains(left, want) {
 			t.Errorf("%q is not in %q", want, left)
 		}
+	}
+}
+
+// #1150: a primary key that is made anew has the name it has in the other schema, and the down script finds it.
+func TestDiffKeyNamesSQLServer(t *testing.T) {
+	s, ctx := openURL(t, "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"), context.Background()
+	forms := []string{"", ", CONSTRAINT %s_k PRIMARY KEY (a)", ", CONSTRAINT %s_k PRIMARY KEY (a, b)", ", CONSTRAINT [%s o]]k] PRIMARY KEY NONCLUSTERED (b DESC)", ", PRIMARY KEY (b, a)", ", PRIMARY KEY (c)"}
+	var from, to string
+	var names []string
+	add := func(side *string, name, form, rows string) {
+		if form != "" && strings.Contains(form, "%s") {
+			form = fmt.Sprintf(form, name)
+		}
+		names = append(names, name)
+		*side += fmt.Sprintf("CREATE TABLE {s}.%s (a int NOT NULL, b int NOT NULL, c int NOT NULL%s); ", name, form) + rows
+	}
+	for i, a := range forms {
+		for k, b := range forms {
+			n := fmt.Sprintf("n%d%d", i, k)
+			add(&from, n, a, "INSERT INTO {s}."+n+" VALUES (1, 2, 3), (4, 5, 6); ")
+			add(&to, n, b, "")
+		}
+		add(&from, fmt.Sprint("gone", i), a, "")
+		add(&to, fmt.Sprint("new", i), a, "")
+	}
+	// names that another table has here: one that goes, one that stays, and two that change places
+	add(&from, "orders_old", ", CONSTRAINT pk_orders PRIMARY KEY (a)", "")
+	add(&to, "orders", ", CONSTRAINT PK_Orders PRIMARY KEY (a)", "")
+	add(&from, "x", ", CONSTRAINT one PRIMARY KEY (a)", "")
+	add(&to, "x", ", CONSTRAINT two PRIMARY KEY (a, b)", "")
+	add(&from, "y", ", CONSTRAINT two PRIMARY KEY (a)", "")
+	add(&to, "y", ", CONSTRAINT one PRIMARY KEY (a, b)", "")
+	drop := func(schema string) {
+		text := ""
+		for _, n := range names {
+			text += "DROP TABLE IF EXISTS " + schema + "." + n + "; "
+		}
+		s.Exec(ctx, text, 0)
+		s.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema, 0)
+	}
+	for schema, text := range map[string]string{"qa_kname_from": from, "qa_kname_to": to} {
+		drop(schema)
+		exec(t, s, "CREATE SCHEMA "+schema)
+		t.Cleanup(func() { drop(schema) })
+		runScript(t, s, strings.ReplaceAll(text, "{s}", schema))
+	}
+	keys := func(schema string) map[string]string {
+		out := map[string]string{}
+		for _, r := range exec(t, s, `SELECT t.name, k.name, k.is_system_named FROM sys.key_constraints k JOIN sys.tables t ON t.object_id = k.parent_object_id WHERE t.schema_id = SCHEMA_ID('`+schema+`')`).Rows {
+			if out[fmt.Sprint(r[0])] = fmt.Sprint(r[1]); strings.HasPrefix(fmt.Sprint(r[1]), "PK__") {
+				out[fmt.Sprint(r[0])] = "made up"
+			}
+		}
+		return out
+	}
+	was, goal := keys("qa_kname_from"), keys("qa_kname_to")
+	m := thereAndBack(t, s, s, "qa_kname_from", "qa_kname_to")
+	if now := keys("qa_kname_from"); !maps.Equal(now, was) {
+		t.Errorf("after down the keys are %v, want %v", now, was)
+	}
+	if err := s.Apply(ctx, statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	goal["orders"], goal["x"], goal["y"] = "PK_orders_2", "PK_x", "PK_y"
+	if now := keys("qa_kname_from"); !maps.Equal(now, goal) {
+		t.Errorf("after up the keys are %v, want %v", now, goal)
+	}
+}
+
+// #1149: the server makes up the name of a foreign key too. Two equal schemas are equal, and a real difference is planned.
+func TestDiffForeignKeysSQLServer(t *testing.T) {
+	s, ctx := openURL(t, "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"), context.Background()
+	const parents = `CREATE TABLE {s}.p (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL, UNIQUE (a, b)); CREATE TABLE {s}.q (id int PRIMARY KEY); INSERT INTO {s}.p VALUES (1, 1, 1); INSERT INTO {s}.q VALUES (1); `
+	const same = parents + `CREATE TABLE {s}.c (x int REFERENCES {s}.p (id), y int); ALTER TABLE {s}.c WITH NOCHECK ADD CHECK (y > 0);
+		CREATE TABLE {s}.two (x int, y int, FOREIGN KEY (x, y) REFERENCES {s}.p (a, b) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (x) REFERENCES {s}.q (id), FOREIGN KEY (x) REFERENCES {s}.q (id), CONSTRAINT two_n FOREIGN KEY (y) REFERENCES {s}.q (id));
+		CREATE TABLE {s}.own (id int PRIMARY KEY, x int REFERENCES {s}.own (id), y int, CHECK (y > 0)); ALTER TABLE {s}.own NOCHECK CONSTRAINT ALL; `
+	ddl := map[string]string{"qa_fk_a": same, "qa_fk_b": same,
+		"qa_fk_from": parents + `CREATE TABLE {s}.c (x int REFERENCES {s}.p (id), y int REFERENCES {s}.q (id), z int, w int CONSTRAINT mine REFERENCES {s}.q (id), v int REFERENCES {s}.q (id)); INSERT INTO {s}.c VALUES (1, 1, 1, 1, 1)`,
+		"qa_fk_to":   parents + `CREATE TABLE {s}.c (x int REFERENCES {s}.p (id) ON DELETE CASCADE, y int REFERENCES {s}.p (id), z int REFERENCES {s}.q (id), w int REFERENCES {s}.q (id), v int); CREATE TABLE {s}.c2 (id int PRIMARY KEY); CREATE TABLE {s}.n (x int REFERENCES {s}.c2 (id))`,
+	}
+	drop := func(schema string) {
+		for _, table := range []string{"n", "c2", "own", "two", "c", "q", "p"} {
+			s.Exec(ctx, "DROP TABLE IF EXISTS "+schema+"."+table, 0)
+		}
+		s.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema, 0)
+	}
+	for schema, text := range ddl {
+		drop(schema)
+		exec(t, s, "CREATE SCHEMA "+schema)
+		t.Cleanup(func() { drop(schema) })
+		runScript(t, s, strings.ReplaceAll(text, "{s}", schema))
+	}
+	a, b := schemaOf(t, s, "qa_fk_a"), schemaOf(t, s, "qa_fk_b")
+	for _, c := range [][2]Schema{{a, b}, {b, a}} {
+		if sts, left := compared(t, s, c[0], c[1]); len(sts) > 0 || len(left) > 0 {
+			t.Errorf("two equal schemas: %q, left out %q", texts(sts), left)
+		}
+	}
+	keys := func() string {
+		return fmt.Sprint(exec(t, s, `SELECT OBJECT_NAME(k.parent_object_id), c.name, OBJECT_NAME(k.referenced_object_id), k.delete_referential_action, k.is_not_trusted FROM sys.foreign_keys k
+			JOIN sys.foreign_key_columns f ON f.constraint_object_id = k.object_id JOIN sys.columns c ON c.object_id = f.parent_object_id AND c.column_id = f.parent_column_id WHERE k.schema_id = SCHEMA_ID('qa_fk_from') ORDER BY 1, 2`).Rows)
+	}
+	was := keys()
+	m := thereAndBack(t, s, s, "qa_fk_from", "qa_fk_to")
+	if now := keys(); now != was {
+		t.Errorf("after down the keys are %s, and were %s", now, was)
+	}
+	for _, steps := range [][]Step{m.Up, m.Down} { // w has the same key on both sides, with a name on one
+		for _, st := range steps {
+			if strings.Contains(st.Text, "([w])") || strings.Contains(st.Text, "[mine]") {
+				t.Error(st.Text)
+			}
+		}
+	}
+	if err := s.Apply(ctx, statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	if now, want := keys(), "[[c w q 0 false] [c x p 1 false] [c y p 0 false] [c z q 0 false] [n x c2 0 false]]"; now != want {
+		t.Errorf("after up the keys are %s, want %s", now, want)
 	}
 }
 

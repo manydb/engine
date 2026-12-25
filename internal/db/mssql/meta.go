@@ -346,7 +346,7 @@ func triggers(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.Trig
 }
 
 func foreignKeys(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.ForeignKey, error) {
-	res, err := s.Q(ctx, `SELECT fk.name, pc.name, SCHEMA_NAME(rt.schema_id), rt.name, rc.name, fk.update_referential_action_desc, fk.delete_referential_action_desc
+	res, err := s.Q(ctx, `SELECT fk.name, pc.name, SCHEMA_NAME(rt.schema_id), rt.name, rc.name, fk.update_referential_action_desc, fk.delete_referential_action_desc, fk.is_system_named
 		FROM sys.foreign_keys fk
 		JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
 		JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
@@ -361,7 +361,7 @@ func foreignKeys(ctx context.Context, s *sqlbase.Session, ref db.ObjRef) ([]db.F
 		name := sqlbase.Str(r[0])
 		if len(out) == 0 || out[len(out)-1].Name != name {
 			out = append(out, db.ForeignKey{Name: name, RefSchema: sqlbase.Str(r[2]), RefTable: sqlbase.Str(r[3]),
-				OnUpdate: strings.ReplaceAll(sqlbase.Str(r[5]), "_", " "), OnDelete: strings.ReplaceAll(sqlbase.Str(r[6]), "_", " ")})
+				OnUpdate: strings.ReplaceAll(sqlbase.Str(r[5]), "_", " "), OnDelete: strings.ReplaceAll(sqlbase.Str(r[6]), "_", " "), AutoName: sqlbase.Bool(r[7])})
 		}
 		fk := &out[len(out)-1]
 		fk.Columns = append(fk.Columns, sqlbase.Str(r[1]))
