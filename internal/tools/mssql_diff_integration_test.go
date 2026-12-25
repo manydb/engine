@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -106,6 +107,72 @@ func TestDiffKeysSQLServer(t *testing.T) {
 		if !strings.Contains(left, want) {
 			t.Errorf("%q is not in %q", want, left)
 		}
+	}
+}
+
+// #1150: a primary key that is made anew has the name it has in the other schema, and the down script finds it.
+func TestDiffKeyNamesSQLServer(t *testing.T) {
+	s, ctx := openURL(t, "MANYDB_TEST_URL_MSSQL", "sqlserver://sa:Manydb_1234@127.0.0.1:51433/master"), context.Background()
+	forms := []string{"", ", CONSTRAINT %s_k PRIMARY KEY (a)", ", CONSTRAINT %s_k PRIMARY KEY (a, b)", ", CONSTRAINT [%s o]]k] PRIMARY KEY NONCLUSTERED (b DESC)", ", PRIMARY KEY (b, a)", ", PRIMARY KEY (c)"}
+	var from, to string
+	var names []string
+	add := func(side *string, name, form, rows string) {
+		if form != "" && strings.Contains(form, "%s") {
+			form = fmt.Sprintf(form, name)
+		}
+		names = append(names, name)
+		*side += fmt.Sprintf("CREATE TABLE {s}.%s (a int NOT NULL, b int NOT NULL, c int NOT NULL%s); ", name, form) + rows
+	}
+	for i, a := range forms {
+		for k, b := range forms {
+			n := fmt.Sprintf("n%d%d", i, k)
+			add(&from, n, a, "INSERT INTO {s}."+n+" VALUES (1, 2, 3), (4, 5, 6); ")
+			add(&to, n, b, "")
+		}
+		add(&from, fmt.Sprint("gone", i), a, "")
+		add(&to, fmt.Sprint("new", i), a, "")
+	}
+	// names that another table has here: one that goes, one that stays, and two that change places
+	add(&from, "orders_old", ", CONSTRAINT pk_orders PRIMARY KEY (a)", "")
+	add(&to, "orders", ", CONSTRAINT PK_Orders PRIMARY KEY (a)", "")
+	add(&from, "x", ", CONSTRAINT one PRIMARY KEY (a)", "")
+	add(&to, "x", ", CONSTRAINT two PRIMARY KEY (a, b)", "")
+	add(&from, "y", ", CONSTRAINT two PRIMARY KEY (a)", "")
+	add(&to, "y", ", CONSTRAINT one PRIMARY KEY (a, b)", "")
+	drop := func(schema string) {
+		text := ""
+		for _, n := range names {
+			text += "DROP TABLE IF EXISTS " + schema + "." + n + "; "
+		}
+		s.Exec(ctx, text, 0)
+		s.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema, 0)
+	}
+	for schema, text := range map[string]string{"qa_kname_from": from, "qa_kname_to": to} {
+		drop(schema)
+		exec(t, s, "CREATE SCHEMA "+schema)
+		t.Cleanup(func() { drop(schema) })
+		runScript(t, s, strings.ReplaceAll(text, "{s}", schema))
+	}
+	keys := func(schema string) map[string]string {
+		out := map[string]string{}
+		for _, r := range exec(t, s, `SELECT t.name, k.name, k.is_system_named FROM sys.key_constraints k JOIN sys.tables t ON t.object_id = k.parent_object_id WHERE t.schema_id = SCHEMA_ID('`+schema+`')`).Rows {
+			if out[fmt.Sprint(r[0])] = fmt.Sprint(r[1]); strings.HasPrefix(fmt.Sprint(r[1]), "PK__") {
+				out[fmt.Sprint(r[0])] = "made up"
+			}
+		}
+		return out
+	}
+	was, goal := keys("qa_kname_from"), keys("qa_kname_to")
+	m := thereAndBack(t, s, s, "qa_kname_from", "qa_kname_to")
+	if now := keys("qa_kname_from"); !maps.Equal(now, was) {
+		t.Errorf("after down the keys are %v, want %v", now, was)
+	}
+	if err := s.Apply(ctx, statements(m.Up)); err != nil {
+		t.Fatal(err)
+	}
+	goal["orders"], goal["x"], goal["y"] = "PK_orders_2", "PK_x", "PK_y"
+	if now := keys("qa_kname_from"); !maps.Equal(now, goal) {
+		t.Errorf("after up the keys are %v, want %v", now, goal)
 	}
 }
 
