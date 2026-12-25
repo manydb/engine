@@ -667,14 +667,36 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			discard(c) // see Apply
 			tables, at := withoutModes(stmts, i)
-			if at == 1 && tables[0].Undo != "" {
-				// the ALTER after it is refused as a whole; once it is done there is no way back
-				return s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+			if at > 0 && tables[at-1].Undo != "" {
+				// the ALTER after it is refused as a whole; once one without an Undo is done there is no way back to before it
+				for j, stays := at-1, false; j >= 0; j-- {
+					if stays = stays || tables[j].Undo == ""; stays {
+						tables[j].Undo = ""
+					}
+				}
+				return placed(stmts, s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err)))
 			}
 			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
 	}
 	return nil
+}
+
+// placed is err, which names what stays by its place in withoutModes(stmts), with the places in stmts, where db.Done is looked up.
+func placed(stmts []db.Statement, err error) error {
+	done := db.Done(err)
+	if len(done) == 0 {
+		return err
+	}
+	var places []int
+	for i := range stmts {
+		if tables, _ := withoutModes(stmts[i:i+1], 0); len(tables) == 1 {
+			if _, at := withoutModes(stmts, i); done[at] {
+				places = append(places, i)
+			}
+		}
+	}
+	return db.PartlyApplied(err, places)
 }
 
 func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
@@ -684,8 +706,18 @@ func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err
 	return db.TakeBack(stmts, i, err, func(undo string) error {
 		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), db.UndoTime)
 		defer cancel()
-		_, err := s.db().ExecContext(uctx, undo)
-		return err
+		c, err := s.db().Conn(uctx) // one connection, for the settings around it
+		if err != nil {
+			return fmt.Errorf("get connection: %w", err)
+		}
+		defer c.Close()
+		for _, line := range withModes(undo) {
+			if _, err := c.ExecContext(uctx, line); err != nil {
+				discard(c)
+				return err
+			}
+		}
+		return nil
 	})
 }
 

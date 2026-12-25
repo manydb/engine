@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"testing"
 
@@ -107,10 +106,7 @@ func TestZeroWhenNumbered(t *testing.T) {
 			{"no longer numbered", auto, plain, true, 0},
 		} {
 			t.Run(e[0]+"/diff/"+c.name, func(t *testing.T) {
-				from, to, child := c.from, c.to, child
-				if !maria && !strings.Contains(c.to, "bigint") { // MySQL refuses the change under a key (error 1833), unless the type changes too: then the diff drops the key first
-					child = loose
-				}
+				from, to := c.from, c.to
 				if c.child {
 					from, to = from+child, to+strings.Replace(child, "up int", "up "+map[bool]string{true: "bigint", false: "int"}[strings.Contains(c.to, "bigint")], 1)
 				}
@@ -188,11 +184,17 @@ func TestZeroWhenNumbered(t *testing.T) {
 						d.ForeignKeys[0].OnDelete = "CASCADE"
 					}
 				})
-				if err != nil || lines(st) != 1 || (st[0].Undo != "") != own {
+				if err != nil || lines(st) != 1 || db.CanTakeBack(st) != (own || !maria) { // MySQL has an ALTER before it, too (#1146)
 					t.Fatal(st, err)
 				}
+				last := 0
+				for i, x := range st {
+					if strings.HasPrefix(x.Text, "ALTER TABLE") {
+						last = i
+					}
+				}
 				err = s.Apply(ctx, st)
-				if err == nil || !strings.Contains(err.Error(), "nothing was changed") || db.MayBePartial(s, st, err) || !strings.Contains(err.Error(), fmt.Sprintf("statement %d (ALTER", slices.IndexFunc(st, func(x db.Statement) bool { return x.Text == db.KeepZero })+2)) {
+				if err == nil || !strings.Contains(err.Error(), "nothing was changed") || db.MayBePartial(s, st, err) || !strings.Contains(err.Error(), fmt.Sprintf("statement %d (ALTER", last+1)) {
 					t.Errorf("%v", err)
 				}
 				if now := ddl(); now != was {

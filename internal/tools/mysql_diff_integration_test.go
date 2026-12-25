@@ -99,3 +99,56 @@ func TestMySQLIndexKindsAndGeneratedColumns(t *testing.T) {
 		}
 	}
 }
+
+// #1147: a table that needs one ALTER or two before the one with the changes is as it was when the server refuses that one, also when
+// another table was changed before it.
+func TestRefusedMySQLDiffLeavesTheTable(t *testing.T) {
+	for _, e := range [][3]string{{"mysql", "MANYDB_TEST_ROOT_URL_MYSQL", "mysql://root:root@127.0.0.1:53306/"}, {"mariadb", "MANYDB_TEST_ROOT_URL_MARIADB", "mariadb://root:root@127.0.0.1:53307/"}} {
+		t.Run(e[0], func(t *testing.T) {
+			ctx := context.Background()
+			sizes := []string{" ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8", " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4"}
+			if e[0] == "mariadb" { // where a KEY_BLOCK_SIZE is not planned
+				sizes = []string{"", ""}
+			}
+			for _, before := range []bool{false, true} { // another table is changed first
+				var ss [2]db.Session
+				for i, ddl := range []string{
+					"CREATE TABLE t (id int PRIMARY KEY, up int, n int, CONSTRAINT own FOREIGN KEY (up) REFERENCES t (id))" + sizes[0] + "; INSERT INTO t VALUES (1, 1, 7), (2, 1, 7)",
+					"CREATE TABLE t (id int PRIMARY KEY, up int, n int, UNIQUE KEY u (n), CONSTRAINT own FOREIGN KEY (up) REFERENCES t (id) ON DELETE CASCADE)" + sizes[1]} {
+					s, n := openURL(t, e[1], e[2]), fmt.Sprintf("qa10_my_kbs_%d", rand.IntN(1e9))
+					exec(t, s, "CREATE DATABASE "+n)
+					t.Cleanup(func() { s.Exec(ctx, "DROP DATABASE "+n, 0) })
+					if err := s.UseDatabase(ctx, n); err != nil {
+						t.Fatal(err)
+					}
+					if before {
+						ddl += "; CREATE TABLE a (id int PRIMARY KEY, " + []string{"n int", "n bigint"}[i] + ")"
+					}
+					runScript(t, s, ddl)
+					ss[i] = s
+				}
+				s := ss[0]
+				state := func(table string) string {
+					return fmt.Sprint(exec(t, s, "SHOW CREATE TABLE "+table).Rows, exec(t, s, "SELECT * FROM "+table).Rows)
+				}
+				was := state("t")
+				sts, left := compared(t, s, schemaOf(t, s, ""), schemaOf(t, ss[1], ""))
+				if want := map[string]int{"mysql": 3, "mariadb": 2}[e[0]]; len(left) > 0 || before && len(sts) != want+1 || !before && len(sts) != want {
+					t.Fatal(texts(sts), left)
+				}
+				err := s.Apply(ctx, sts)
+				if err == nil || !strings.Contains(err.Error(), "Duplicate entry '7'") || db.MayBePartial(s, sts, err) != before || strings.Contains(err.Error(), "nothing was changed") == before {
+					t.Errorf("%v", err)
+				}
+				if before && (!strings.Contains(err.Error(), "1 of ") || !strings.Contains(state("a"), "bigint")) {
+					t.Errorf("%v\n%s", err, state("a"))
+				}
+				if now := state("t"); now != was {
+					t.Errorf("before\n%s\nafter\n%s", was, now)
+				}
+				exec(t, s, "UPDATE t SET n = id") // now the server takes it
+				thereAndBack(t, s, ss[1], "", "")
+			}
+		})
+	}
+}
