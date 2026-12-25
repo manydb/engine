@@ -96,6 +96,52 @@ func TestTypesAcrossServers(t *testing.T) {
 	}
 }
 
+func TestSameExpr(t *testing.T) {
+	for _, c := range []struct {
+		pg, crdb string
+		want     bool
+	}{{"(nextval('own'::regclass) * 2)", "nextval('own'::regclass) * 2", true}, {"((a + 1) * (b + 2))", "(a + 1) * (b + 2)", true}, {"((a + 1) * 2)", "a + (1 * 2)", false}, {"(a - (b - c))", "(a - b) - c", false},
+		{"(now())::date", "now()::date", true}, {"(((random() * (10)::double precision))::bigint)::text", "(random() * 10::double precision)::bigint::text", true}, {"((a + b))::text", "a + b::text", false}, {"(- f())", "-f()", true}, {"(- (a + b))", "-a + b", false},
+		{"((a)::timestamp(3) without time zone)::text", "a::timestamp(3) without time zone::text", true}, {"(a::boolean IS NULL)::text", "a::boolean IS NULL::text", false}, {"f((a + b), c)", "f(a + b, c)", true}, {"f((a, b))", "f(a, b)", false}, {"(f(a))[1]", "f(a)[1]", false},
+		{"\nCASE\n    WHEN (random() > (0.5)::real) THEN (a + 1)\n    ELSE 2\nEND", "CASE WHEN random() > 0.5::real THEN a + 1 ELSE 2 END", true}, {"'(x)'::text", "'x'::text", false}, {"('A'::text || b)", "'a'::text || b", false}, {"f()", "f", false}, {"(a", "a", false}, {"", "()", false}} {
+		if sameExpr(c.pg, c.crdb) != c.want || sameExpr(c.crdb, c.pg) != c.want {
+			t.Errorf("%s and %s: want %v", c.pg, c.crdb, c.want)
+		}
+	}
+}
+
+// #1157: PostgreSQL puts brackets around an expression and CockroachDB does not, so the same default was set again by every diff.
+func TestDefaultsAcrossServers(t *testing.T) {
+	const ddl = `CREATE SEQUENCE own; CREATE TABLE t (id int8 PRIMARY KEY, a int8 DEFAULT nextval('own') * 2, b int8 DEFAULT (nextval('own') + 1) * (nextval('own') + 2), c timestamptz DEFAULT now() + '1 day'::interval, d date DEFAULT now()::date,
+		e text DEFAULT 'a' || random()::text, f int8 DEFAULT -nextval('own'), g text DEFAULT '(x)', h int8 DEFAULT CASE WHEN now() > '2020-01-01 00:00:00+00' THEN 1 ELSE 2 END); CREATE TABLE fresh (id int8 DEFAULT nextval('own') * 2)`
+	const was = `CREATE SEQUENCE own; CREATE TABLE t (id int8 PRIMARY KEY, a int8 DEFAULT nextval('own') * 3, b int8 DEFAULT nextval('own') + (1 * (nextval('own') + 2)), c timestamptz, d date, e text DEFAULT 'b' || random()::text, f int8 DEFAULT nextval('own'), g text DEFAULT 'x', h int8); INSERT INTO t (id) VALUES (1), (2)`
+	s, ctx := openURL(t, "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable"), context.Background()
+	for _, there := range []string{"postgres", "cockroach"} {
+		t.Run(there, func(t *testing.T) {
+			onPG, onCR := was, ddl
+			if there == "cockroach" {
+				onPG, onCR = ddl, was
+			}
+			pg := pgPair(t, onPG, "")
+			const schema = "qa_differ_def"
+			runScript(t, s, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; CREATE SCHEMA "+schema)
+			t.Cleanup(func() { s.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE", 0) })
+			if err := s.(db.SchemaSetter).SetSchema(ctx, schema); err != nil {
+				t.Fatal(err)
+			}
+			runScript(t, s, onCR)
+			on, other, from, to := db.Session(pg), s, "diff_from", schema
+			if there == "cockroach" {
+				on, other, from, to = s, pg, schema, "diff_from"
+			}
+			thereAndBack(t, on, other, from, to)
+			if got := fmt.Sprint(exec(t, on, "SELECT count(*) FROM "+from+".t").Rows); got != "[[2]]" {
+				t.Error(got)
+			}
+		})
+	}
+}
+
 // #979: a NOT VISIBLE column was in neither side: the plan did not name it, and a copy did not have it.
 func TestCockroachNotVisibleColumns(t *testing.T) {
 	s, ctx := openURL(t, "MANYDB_TEST_URL_COCKROACH", "cockroachdb://manydb@127.0.0.1:56257/manydb?sslmode=disable"), context.Background()

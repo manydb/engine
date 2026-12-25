@@ -328,6 +328,7 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 		name := db.PG.QualifiedName(db.ObjRef{Schema: from.Name, Name: y.Name})
 		if y.Kind == "sequences" {
 			there, back = sequenceChange(name, x.Def, def), sequenceChange(name, def, x.Def)
+			p.isMade[y.Kind+"\x00"+y.Name] = len(there) == 0 && sequenceType.ReplaceAllString(x.Def, "") == sequenceType.ReplaceAllString(def, "") // CockroachDB does not say the type
 		} else if a, ok := from.Domains[y.Name]; ok {
 			b, ok := to.Domains[y.Name]
 			if !ok {
@@ -355,6 +356,7 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 var (
 	sequenceHead = regexp.MustCompile(`^CREATE SEQUENCE (?:(?:"(?:[^"]|"")*"|[^" .]+)\.)?(?:"(?:[^"]|"")*"|[^" .]+)`)
 	sequencePart = regexp.MustCompile(`(AS) \S+|(INCREMENT BY|MINVALUE|MAXVALUE|START WITH|CACHE) -?\d+|(CYCLE)`)
+	sequenceType = regexp.MustCompile(` AS (?:smallint|integer|bigint)\b`)
 )
 
 func sequenceChange(name, was, is string) []Step {
