@@ -1355,27 +1355,39 @@ func (s *session) withRows(refs []db.ObjRef) []string {
 }
 
 // crdbTruncate: CockroachDB's TRUNCATE has no RESTART IDENTITY, so the sequences that belong to the tables it empties, and only
-// those as on PostgreSQL, are restarted in the same transaction.
-func (s *session) crdbTruncate(ref db.ObjRef, qn string, opts map[string]string) ([]db.Statement, error) {
-	t := "TRUNCATE TABLE " + qn
+// those as on PostgreSQL, are restarted in the same transaction. Several tables go into one TRUNCATE: the server unlocks them for it
+// when it is sent alone, not in a transaction, and empties all of them or none.
+func (s *session) crdbTruncate(tables []db.ObjRef, opts map[string]string) ([]db.Statement, error) {
+	var names []string
+	for _, r := range tables {
+		names = append(names, qname(r.Schema, r.Name))
+	}
+	t := "TRUNCATE TABLE " + strings.Join(names, ", ")
 	cascade, restart := opt(opts, "cascade"), opt(opts, "restart_identity")
 	if !cascade && !restart {
 		return []db.Statement{stmt(t)}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	refs := []db.ObjRef{ref}
+	refs := slices.Clone(tables)
 	var remarks, also []string
 	if cascade {
 		t += " CASCADE"
 	}
 	if cascade && s.p() != nil { // no connection: a unit test
-		more, err := s.crdbReferring(ctx, qname(ref.Schema, ref.Name))
-		if err != nil {
-			return nil, err
+		for _, name := range names {
+			more, err := s.crdbReferring(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range more {
+				if !slices.ContainsFunc(refs, func(o db.ObjRef) bool { return o.Schema == r.Schema && o.Name == r.Name }) {
+					refs = append(refs, r)
+				}
+			}
 		}
-		if len(more) > 0 {
-			refs, also = append(refs, more...), s.withRows(more)
+		if more := refs[len(tables):]; len(more) > 0 {
+			also = s.withRows(more)
 			remarks = append(remarks, "also empties "+strings.Join(also, ", "))
 		}
 	}

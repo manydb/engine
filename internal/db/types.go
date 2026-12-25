@@ -611,6 +611,32 @@ type Session interface {
 	Apply(ctx context.Context, stmts []Statement) error
 }
 
+// ManyPlanner is a session that does not plan every operation on several objects one object at a time.
+type ManyPlanner interface {
+	PlanAdminMany(op AdminOp, refs []ObjRef, opts map[string]string) ([]Statement, error)
+}
+
+// PlanAdminMany is PlanAdmin for several objects (the marked ones): one batch for all of them.
+func PlanAdminMany(sess Session, op AdminOp, refs []ObjRef, opts map[string]string) ([]Statement, error) {
+	if m, ok := sess.(ManyPlanner); ok {
+		return m.PlanAdminMany(op, refs, opts)
+	}
+	return PlanEach(sess, op, refs, opts)
+}
+
+// PlanEach puts the plans of the objects one after the other.
+func PlanEach(sess Session, op AdminOp, refs []ObjRef, opts map[string]string) ([]Statement, error) {
+	var stmts []Statement
+	for _, ref := range refs {
+		one, err := sess.PlanAdmin(op, ref, opts)
+		if err != nil {
+			return nil, err
+		}
+		stmts = append(stmts, one...)
+	}
+	return stmts, nil
+}
+
 // Optional interfaces (M2/M3), found by type assertion.
 type ProcessInfo struct {
 	ID      string

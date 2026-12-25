@@ -1316,16 +1316,14 @@ func (s *Server) planAdmin(ss *session, r *http.Request) (any, error) {
 	if len(refs) == 0 {
 		refs = []db.ObjRef{req.Ref}
 	}
-	var stmts []db.Statement
 	for _, ref := range refs {
 		if a := ref.Args; a != "" && (a[0] != '(' || a[len(a)-1] != ')' || sqlFragment(ss.o.Sess.Caps().Dialect, "the arguments", a) != nil) {
 			return nil, bad("the arguments of %s must be a list in brackets", ref.Name)
 		}
-		one, err := ss.o.Sess.PlanAdmin(req.Op, ref, req.Opts)
-		if err != nil {
-			return nil, bad("%v", err)
-		}
-		stmts = append(stmts, one...)
+	}
+	stmts, err := db.PlanAdminMany(ss.o.Sess, req.Op, refs, req.Opts)
+	if err != nil {
+		return nil, bad("%v", err)
 	}
 	return ss.storePlan(stmts, "", nil)
 }

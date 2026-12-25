@@ -53,6 +53,26 @@ func kindWord(k db.Kind) (string, error) {
 	return "", fmt.Errorf("unsupported object kind %q", k)
 }
 
+// PlanAdminMany is db.ManyPlanner: CockroachDB empties several tables in one statement (see crdbTruncate).
+func (s *session) PlanAdminMany(op db.AdminOp, refs []db.ObjRef, opts map[string]string) ([]db.Statement, error) {
+	if !s.crdb || op != db.OpTruncate || len(refs) < 2 {
+		return db.PlanEach(s, op, refs, opts)
+	}
+	var tables []db.ObjRef
+	for _, ref := range refs {
+		ref = s.ref(ref)
+		if word, err := kindWord(ref.Kind); err != nil {
+			return nil, err
+		} else if word != "TABLE" {
+			return nil, fmt.Errorf("cannot truncate a %s", strings.ToLower(word))
+		}
+		if ref = (db.ObjRef{Schema: ref.Schema, Name: ref.Name, Kind: db.KindTable}); !slices.Contains(tables, ref) {
+			tables = append(tables, ref)
+		}
+	}
+	return s.crdbTruncate(tables, opts)
+}
+
 func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string) ([]db.Statement, error) {
 	newName := strings.TrimSpace(opts["new_name"])
 	if !s.crdb {
@@ -122,7 +142,7 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 			return nil, fmt.Errorf("cannot truncate a %s", strings.ToLower(word))
 		}
 		if s.crdb {
-			return s.crdbTruncate(ref, qn, opts)
+			return s.crdbTruncate([]db.ObjRef{ref}, opts)
 		}
 		t := "TRUNCATE TABLE " + qn
 		if opt(opts, "restart_identity") {

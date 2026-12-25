@@ -159,6 +159,11 @@ func (s *session) SystemSchemas(ctx context.Context) ([]string, error) {
 	return db.SystemSchemas(ctx, s.Session)
 }
 
+// PlanAdminMany forwards db.ManyPlanner. Every session claims it, because one plan after the other is a valid answer.
+func (s *session) PlanAdminMany(op db.AdminOp, refs []db.ObjRef, opts map[string]string) ([]db.Statement, error) {
+	return db.PlanAdminMany(s.Session, op, refs, opts)
+}
+
 // TableSource forwards db.TableSourcer. Every session claims it, because nil is a valid answer.
 func (s *session) TableSource(ctx context.Context, ref db.ObjRef) ([]string, error) {
 	if r, ok := s.Session.(db.TableSourcer); ok {
