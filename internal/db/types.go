@@ -164,6 +164,7 @@ type ForeignKey struct {
 	OnUpdate   string // NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 	OnDelete   string
 	Options    string // what else the engine says about the key, as SQL (MATCH FULL, DEFERRABLE); kept when the key is made again
+	AutoName   bool   `json:"-"` // as in Index
 }
 
 type Index struct {
