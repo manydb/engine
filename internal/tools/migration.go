@@ -43,6 +43,7 @@ func PlanMigration(from, to []db.TableDef, plan PlanFunc, o MigrationOptions) (*
 
 // Migrate is PlanMigration for two whole schemas; to is as it was read.
 func Migrate(from, to Schema, plan PlanFunc, o MigrationOptions) (*Migration, error) {
+	to = plainCaches(from, to)
 	m := &Migration{dialect: o.Dialect, unread: unread(from, to)}
 	up := planEnums(from, to, o.Dialect, o.Drops, false)
 	after := to

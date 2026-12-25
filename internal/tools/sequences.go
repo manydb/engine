@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -162,6 +163,36 @@ func seqName(table, col string, n int) string {
 		}
 	}
 	return strings.ToValidUTF8(table, "") + "_" + strings.ToValidUTF8(col, "") + end
+}
+
+// plainCaches is to with the caches of its sequences in the words of from's server: PostgreSQL has no PER NODE and no PER SESSION.
+func plainCaches(from, to Schema) Schema {
+	if from.CacheKinds || !to.CacheKinds {
+		return to
+	}
+	to.Objects, to.Tables = slices.Clone(to.Objects), slices.Clone(to.Tables)
+	for i := range to.Objects {
+		if o := &to.Objects[i]; o.Kind == "sequences" {
+			o.Def = db.PlainCache(o.Def)
+		}
+	}
+	for i := range to.Tables {
+		t := &to.Tables[i]
+		t.Sequences = slices.Clone(t.Sequences)
+		for k := range t.Sequences {
+			t.Sequences[k].Options = db.PlainCache(t.Sequences[k].Options)
+		}
+		if t.Settings != nil {
+			is := maps.Clone(t.Settings.Is)
+			for k, v := range is {
+				if strings.HasPrefix(k, "SEQUENCE ") {
+					is[k] = db.PlainCache(v)
+				}
+			}
+			t.Settings = &db.TableSettings{Engine: t.Settings.Engine, Is: is}
+		}
+	}
+	return to
 }
 
 func freeSequences(s Schema) (out []string) {
