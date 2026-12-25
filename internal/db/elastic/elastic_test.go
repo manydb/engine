@@ -179,10 +179,15 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fake) grep(sub string) (out []string) {
+// sent copies the requests so far: a point in time is closed in the background, so one can arrive at any moment.
+func (f *fake) sent() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, r := range f.reqs {
+	return slices.Clone(f.reqs)
+}
+
+func (f *fake) grep(sub string) (out []string) {
+	for _, r := range f.sent() {
 		if strings.Contains(r, sub) {
 			out = append(out, r)
 		}
@@ -487,16 +492,20 @@ func TestLongTexts(t *testing.T) {
 	if r, err := s.Rows(ctx, q("name", "Has suffix", "end")); err != nil || r.Message != "" {
 		t.Fatalf("%+v %v", r, err)
 	}
-	last := f.reqs[len(f.reqs)-1]
+	last := func() string {
+		reqs := f.sent()
+		return reqs[len(reqs)-1]
+	}
+	first := last()
 	for _, want := range []string{`{"wildcard":{"name.keyword":{"case_insensitive":true,"value":"*end"}}}`, `{"term":{"_ignored":{"value":"name.keyword"}}}`,
 		`{"wildcard":{"manydb_long_name":{"case_insensitive":true,"value":"*end"}}}`, `"runtime_mappings":{"manydb_long_name":`, `"params":{"above":256,"f":"name"}`} {
-		if !strings.Contains(last, want) {
-			t.Errorf("no %s in %s", want, last)
+		if !strings.Contains(first, want) {
+			t.Errorf("no %s in %s", want, first)
 		}
 	}
 	for _, x := range []db.RowQuery{q("name", "=", "short"), q("email", "Contains", "x"), q("age", ">", "1")} { // nothing longer can match, or there is no limit
-		if _, err := s.Rows(ctx, x); err != nil || strings.Contains(f.reqs[len(f.reqs)-1], "runtime") {
-			t.Errorf("%s %v", f.reqs[len(f.reqs)-1], err)
+		if _, err := s.Rows(ctx, x); err != nil || strings.Contains(last(), "runtime") {
+			t.Errorf("%s %v", last(), err)
 		}
 	}
 	f.canned["POST /people/_search"] = `{"_shards":{"failed":0},"hits":{"total":{"value":7},"hits":[]}}`
@@ -515,7 +524,7 @@ func TestLongTexts(t *testing.T) {
 		}
 	}
 	refused := 0
-	for _, x := range old.reqs {
+	for _, x := range old.sent() {
 		if strings.Contains(x, "runtime_mappings") {
 			refused++
 		}
@@ -523,7 +532,7 @@ func TestLongTexts(t *testing.T) {
 	if refused != 1 {
 		t.Errorf("asked %d times", refused)
 	}
-	if _, err := s.Rows(ctx, q("name", "Contains", "a b")); err != nil || !strings.Contains(strings.Join(old.reqs, "\n"), `{"match_phrase":{"name":"a b"}}`) {
+	if _, err := s.Rows(ctx, q("name", "Contains", "a b")); err != nil || !strings.Contains(strings.Join(old.sent(), "\n"), `{"match_phrase":{"name":"a b"}}`) {
 		t.Errorf("Contains without runtime fields still looks for the words: %v", err)
 	}
 }
@@ -839,7 +848,7 @@ func TestOneTableAndTiebreaker(t *testing.T) {
 		t.Error("only an index's own name is one table")
 	}
 	if _, err := s.Rows(ctx, db.RowQuery{ObjRef: people, Limit: 2}); err != nil || len(f.grep(`"sort":[{"_index":"asc"},{"_id":"asc"}]`)) == 0 {
-		t.Errorf("%v %v", err, f.reqs)
+		t.Errorf("%v %v", err, f.sent())
 	}
 }
 
