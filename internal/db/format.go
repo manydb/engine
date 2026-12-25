@@ -77,6 +77,9 @@ func Unicode(v any) any {
 
 var binaryType = regexp.MustCompile(`(?i)^((tiny|medium|long)?blob|(var)?binary|bytea|bytes|image|(long )?raw)\b`)
 
+// HoldsBytes: a column of this type is binary, so that \x and hex digits typed into it are bytes.
+func HoldsBytes(colType string) bool { return binaryType.MatchString(colType) }
+
 // EditedValue is the value to send for an edited cell. A binary cell is shown and edited as \x and hex digits, which
 // only PostgreSQL reads as bytes, so for a binary column (or a cell that held bytes) that text becomes the bytes.
 // A SQLite column declared without a type stores what it is given, so there a number stays a number.
@@ -124,7 +127,7 @@ func EditedValue(v, orig any, colType, dialect string) (any, error) {
 		}
 		return geomValue(s, l)
 	}
-	if !bin && !notText && !spatial && !binaryType.MatchString(colType) {
+	if !bin && !notText && !spatial && !HoldsBytes(colType) {
 		return v, nil
 	}
 	b, err := hex.DecodeString(s[2:])
