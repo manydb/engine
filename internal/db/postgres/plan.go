@@ -148,10 +148,23 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		if opt(opts, "restart_identity") {
 			t += " RESTART IDENTITY"
 		}
-		if opt(opts, "cascade") {
-			t += " CASCADE"
+		if !opt(opts, "cascade") {
+			return []db.Statement{stmt(t)}, nil
 		}
-		return []db.Statement{stmt(t)}, nil
+		st := stmt(t + " CASCADE")
+		if s.p() != nil { // no connection: a unit test
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			more, alone, err := s.referring(ctx, qn)
+			if err != nil {
+				return nil, err
+			}
+			if len(more) > 0 {
+				st.Empties = s.withRows(more, alone)
+				st.Text += db.Remark("also empties " + strings.Join(st.Empties, ", "))
+			}
+		}
+		return []db.Statement{st}, nil
 	case db.OpClone:
 		if word != "TABLE" || newName == "" {
 			return nil, errors.New("clone: needs a table and new_name")
@@ -164,6 +177,29 @@ func (s *session) PlanAdmin(op db.AdminOp, ref db.ObjRef, opts map[string]string
 		return []db.Statement{stmt("ALTER " + word + " " + qn + " RENAME TO " + ident(newName))}, nil
 	}
 	return nil, fmt.Errorf("unsupported operation %q", op)
+}
+
+// referring lists the tables that TRUNCATE ... CASCADE of rel empties besides it: those that inherit from it, those with a foreign key
+// to one of these, those with one to those, and so on. A partition is not named next to the table it is part of. The key that points
+// at a partition of the referenced table stands for one at the whole (conparentid, since PostgreSQL 11): the server goes up to that and
+// empties every partition that has it. alone are those with rows of their own in tables that inherit from them, which stay.
+func (s *session) referring(ctx context.Context, rel string) (out []db.ObjRef, alone map[db.ObjRef]bool, err error) {
+	alone = map[db.ObjRef]bool{}
+	err = s.query(ctx, `WITH RECURSIVE own (oid) AS (SELECT $1::regclass::oid UNION SELECT i.inhrelid FROM pg_inherits i JOIN own ON i.inhparent = own.oid),
+		t (oid, emptied) AS (SELECT oid, true FROM own UNION SELECT x.oid, x.emptied FROM t JOIN pg_constraint k ON k.confrelid = t.oid AND k.contype = 'f' CROSS JOIN LATERAL
+			(SELECT k.conrelid, true UNION ALL SELECT up.confrelid, false FROM pg_constraint up WHERE up.oid = (row_to_json(k)->>'conparentid')::oid) x (oid, emptied))
+		SELECT n.nspname::text, c.relname::text, c.relkind <> 'p' AND c.relhassubclass FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE t.emptied AND t.oid <> $1::regclass::oid AND NOT EXISTS (SELECT 1 FROM pg_inherits i JOIN pg_class w ON w.oid = i.inhparent AND w.relkind = 'p' JOIN t whole ON whole.oid = w.oid AND whole.emptied
+			WHERE i.inhrelid = t.oid) ORDER BY 1, 2`, []any{rel}, func(r pgx.Rows) error {
+		o, own := db.ObjRef{Kind: db.KindTable}, false
+		err := r.Scan(&o.Schema, &o.Name, &own)
+		out, alone[o] = append(out, o), own
+		return err
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("tables that refer to %s: %w", rel, err)
+	}
+	return out, alone, nil
 }
 
 // copyRows is the INSERT that copies every row of ref (qn) into its clone nq. Generated columns are left out: the

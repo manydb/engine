@@ -288,6 +288,16 @@ func (s *session) PlanTable(old, new *db.TableDef) ([]db.Statement, error) {
 		is.Engine = map[bool]string{true: "mariadb", false: "mysql"}[s.maria]
 		n.Settings, new = &is, &n
 	}
+	if mid, err := s.numbersFirst(old, new); err != nil {
+		return nil, err
+	} else if mid != nil {
+		return s.planNumbers(old, mid, new)
+	}
+	return s.planChange(old, new)
+}
+
+// planChange is PlanTable for a change that needs no ALTER of its own for AUTO_INCREMENT, see numbersFirst.
+func (s *session) planChange(old, new *db.TableDef) ([]db.Statement, error) {
 	out, err := planTable(old, new, renamesIndexes(s.info))
 	if left := s.checked(old, new); err == nil && len(left) > 0 {
 		return nil, left

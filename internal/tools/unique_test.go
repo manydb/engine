@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -108,5 +109,53 @@ func TestKeyNameOfAnotherTable(t *testing.T) {
 	}
 	if to[1].Indexes[0].Name != "pk_orders" {
 		t.Error("the schema that was read is changed")
+	}
+}
+
+// #1149: a foreign key, and the settings of one and of a CHECK, whose name the server made up.
+func TestUnnamedForeignKeys(t *testing.T) {
+	type key struct {
+		name, ref, del string
+		auto           bool
+	}
+	schema := func(name string, set map[string]string, keys ...key) Schema {
+		d := db.TableDef{Schema: name, Name: "c", Columns: []db.Column{{Name: "x", Type: "int"}}, Checks: []db.Check{{Name: "CK__" + name, Def: "CHECK ([x]>(0))"}}}
+		for _, k := range keys {
+			d.ForeignKeys = append(d.ForeignKeys, db.ForeignKey{Name: k.name, Columns: []string{"x"}, RefSchema: name, RefTable: k.ref, RefColumns: []string{"id"}, OnDelete: k.del, AutoName: k.auto})
+		}
+		s := Schema{Name: name, Tables: []db.TableDef{d}}
+		for _, c := range slices.Sorted(maps.Keys(set)) {
+			s.Objects = append(s.Objects, db.SchemaObject{Kind: "constraint settings", Table: "c", Name: c, Def: set[c], Setting: true})
+		}
+		return s
+	}
+	off := func(names ...string) map[string]string {
+		m := map[string]string{}
+		for _, n := range names {
+			m[n] = "DISABLED"
+		}
+		return m
+	}
+	for i, c := range []struct {
+		from, to Schema
+		names    []string // of the keys of to
+		left     NotPlanned
+	}{
+		{schema("a", off("CK__a", "FK__1"), key{"FK__1", "p", "", true}), schema("b", off("CK__b", "FK__2"), key{"FK__2", "p", "NO ACTION", true}), []string{"FK__1"}, nil},
+		{schema("a", nil, key{"mine", "p", "", false}), schema("b", off("FK__2"), key{"FK__2", "p", "", true}), []string{"mine"}, NotPlanned{"constraint settings: c.mine (nothing here, DISABLED in the other schema)"}},
+		{schema("a", nil, key{"FK__1", "p", "", true}), schema("b", nil, key{"yours", "p", "", false}), []string{"FK__1"}, nil},
+		{schema("a", nil, key{"mine", "p", "", false}), schema("b", nil, key{"yours", "p", "", false}), []string{"yours"}, nil}, // two names that people gave
+		{schema("a", nil, key{"FK__1", "p", "", true}), schema("b", nil, key{"FK__2", "p", "CASCADE", true}), []string{"FK__2"}, nil},
+		{schema("a", nil, key{"FK__1", "p", "", true}), schema("b", nil, key{"FK__2", "q", "", true}), []string{"FK__2"}, nil},
+		{schema("a", nil, key{"FK__1", "p", "", true}, key{"FK__2", "p", "", true}), schema("b", nil, key{"FK__3", "p", "", true}, key{"FK__4", "p", "", true}, key{"FK__5", "p", "", true}), []string{"FK__1", "FK__2", "FK__5"}, nil},
+		{schema("a", nil, key{"mine", "p", "", false}), schema("b", nil, key{"FK__2", "p", "", true}, key{"mine", "p", "", false}), []string{"FK__2", "mine"}, nil},
+	} {
+		var got []string
+		for _, fk := range align(c.from.Tables[0], inSchema(c.from, c.to)[0]).ForeignKeys {
+			got = append(got, fk.Name)
+		}
+		if left := restDiff(c.from, c.to); !slices.Equal(got, c.names) || !slices.Equal(left, c.left) {
+			t.Errorf("case %d: %q, want %q; left out %q, want %q", i, got, c.names, left, c.left)
+		}
 	}
 }
