@@ -588,6 +588,7 @@ func align(o, t db.TableDef) db.TableDef {
 	}
 	t.Settings = alignSettings(o.Settings, t.Settings)
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
+	t.ForeignKeys = alignForeignKeys(o.ForeignKeys, t.ForeignKeys)
 	t.Indexes = alignUnique(&o, &t)
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
@@ -650,6 +651,23 @@ func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
 					continue
 				}
 				out[i], done[i], used[x.Name] = x, true, true
+			}
+		}
+	}
+	return out
+}
+
+// alignForeignKeys gives a foreign key of t the name of the one of o that says the same, when the server made up one of the two names:
+// it is another one in every schema.
+func alignForeignKeys(o, t []db.ForeignKey) []db.ForeignKey {
+	out := slices.Clone(t)
+	named := func(fks []db.ForeignKey, name string) bool {
+		return has(fks, func(x db.ForeignKey) bool { return x.Name == name })
+	}
+	for i := range out {
+		for _, x := range o {
+			if fk := &out[i]; (x.AutoName || fk.AutoName) && !named(o, fk.Name) && !named(out, x.Name) && sameFK(x, *fk) {
+				fk.Name = x.Name
 			}
 		}
 	}
@@ -799,17 +817,22 @@ func sameSet(a, b []string) bool {
 
 // findFK is the key of the same name that says the same thing, or nil.
 func findFK(fks []db.ForeignKey, fk db.ForeignKey) *db.ForeignKey {
+	for i, x := range fks {
+		if x.Name != "" && x.Name == fk.Name && sameFK(x, fk) {
+			return &fks[i]
+		}
+	}
+	return nil
+}
+
+// sameFK: a and b say the same thing, whatever their names are.
+func sameFK(a, b db.ForeignKey) bool {
 	act := func(s string) string {
 		if s = strings.ToUpper(strings.TrimSpace(s)); s == "" {
 			return "NO ACTION"
 		}
 		return s
 	}
-	for i, x := range fks {
-		if x.Name != "" && x.Name == fk.Name && x.RefTable == fk.RefTable && x.RefSchema == fk.RefSchema && sameList(x.Columns, fk.Columns) &&
-			sameList(x.RefColumns, fk.RefColumns) && act(x.OnDelete) == act(fk.OnDelete) && act(x.OnUpdate) == act(fk.OnUpdate) {
-			return &fks[i]
-		}
-	}
-	return nil
+	return a.RefTable == b.RefTable && a.RefSchema == b.RefSchema && sameList(a.Columns, b.Columns) && sameList(a.RefColumns, b.RefColumns) &&
+		act(a.OnDelete) == act(b.OnDelete) && act(a.OnUpdate) == act(b.OnUpdate)
 }
