@@ -625,6 +625,7 @@ type resultJSON struct {
 	CutID      string      `json:"cutId,omitempty"`     // some cells are cut: the kept result that has them whole (see cut_cells.go)
 	Shown      shownCells  `json:"shown,omitempty"`
 	NotText    cellMarks   `json:"notText,omitempty"` // the cells whose text is not UTF-8
+	IsText     cellMarks   `json:"isText,omitempty"`  // the cells that are a text which can read like binary data
 	rows       [][]any     // in place of Cells: written cell by cell, see result_stream.go
 }
 
@@ -655,7 +656,7 @@ func toJSON(res *db.Result, dialect string, meta []db.Column) resultJSON {
 		}
 		out.Cells[i] = cells
 	}
-	out.Shown, out.NotText = shownOf(res), notTextOf(res.Rows)
+	out.Shown, out.NotText, out.IsText = shownOf(res), notTextOf(res.Rows), isTextOf(res.Rows)
 	return out
 }
 
@@ -711,10 +712,21 @@ type cellMarks map[int][]int
 
 // notTextOf marks the texts that are not UTF-8: what the page has for them reads like binary data, or like a text that itself reads \x…
 func notTextOf(rows [][]any) cellMarks {
+	return marksOf(rows, func(s string) bool { return !utf8.ValidString(s) })
+}
+
+// isTextOf marks the other texts that can read like binary data: SQLite takes the text \x00ff in a BLOB column, and the page has the same for
+// the bytes 00ff. One with more backslashes is marked too, because the page takes one of them away from what another program copied.
+func isTextOf(rows [][]any) cellMarks {
+	return marksOf(rows, func(s string) bool { return strings.HasPrefix(s, `\`) && utf8.ValidString(s) })
+}
+
+// marksOf marks the texts that is says yes to.
+func marksOf(rows [][]any, is func(string) bool) cellMarks {
 	var out cellMarks
 	for i, row := range rows {
 		for j, v := range row {
-			if s, ok := v.(string); ok && !utf8.ValidString(s) {
+			if s, ok := v.(string); ok && is(s) {
 				if out == nil {
 					out = cellMarks{}
 				}
@@ -786,7 +798,7 @@ func (s *Server) rows(ss *session, r *http.Request) (any, error) {
 	head := *res
 	head.Rows = nil
 	out := toJSON(&head, ss.o.Sess.Caps().Dialect, cols)
-	out.rows, out.Shown, out.NotText, out.DocsLeft = nonNil(res.Rows), shownOf(res), notTextOf(res.Rows), left
+	out.rows, out.Shown, out.NotText, out.IsText, out.DocsLeft = nonNil(res.Rows), shownOf(res), notTextOf(res.Rows), isTextOf(res.Rows), left
 	if out.Next, out.Prev = next, prev; res.Walked != nil {
 		if out.Walked = res.Walked; res.Walked.Offset == 0 { // the first page is where the table begins, whatever is added before these rows
 			q.Offset, q.At = 0, nil
