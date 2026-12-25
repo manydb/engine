@@ -714,9 +714,9 @@ func readsBinary(s string) bool {
 	return err == nil
 }
 
-// markText is s, a text in a binary column, for a CSV file. Binary data is \x and hex digits there, so a text that reads the same gets
+// MarkText is s, a text in a binary column, for a CSV file or the clipboard. Binary data is \x and hex digits there, so a text that reads the same gets
 // one more backslash, and so does one that has several, or the import would take one away.
-func markText(s string) string {
+func MarkText(s string) string {
 	if readsBinary(s) {
 		return `\` + s
 	}
@@ -814,7 +814,7 @@ func (e *csvEnc) row(vals []any) error {
 		if s, ok := v.(string); ok && e.padded[i] {
 			v = strings.TrimRight(s, "\x00")
 		} else if ok && e.bin[i] {
-			v = markText(s)
+			v = MarkText(s)
 		}
 		if e.safe {
 			cells[i] = NeutralizeValue(v)
