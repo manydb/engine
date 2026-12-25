@@ -22,7 +22,7 @@ func TestResultIsStreamedAsItWasEncoded(t *testing.T) {
 	meta := []db.Column{{Name: "a", PK: true}}
 	for _, r := range []*db.Result{res, {Columns: res.Columns, Rows: [][]any{}}} {
 		whole, streamed := toJSON(r, "postgres", meta), toJSON(&db.Result{Columns: r.Columns, HasRows: r.HasRows, Message: r.Message, Docs: r.Docs}, "postgres", meta)
-		streamed.rows, streamed.NotText = r.Rows, notTextOf(r.Rows)
+		streamed.rows, streamed.NotText, streamed.IsText = r.Rows, notTextOf(r.Rows), isTextOf(r.Rows)
 		var a, b any
 		var got bytes.Buffer
 		if err := encodeJSON(&got, streamed); err != nil {

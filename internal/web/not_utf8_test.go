@@ -74,6 +74,29 @@ func TestTextThatIsNotUTF8IsStoredAsItWas(t *testing.T) {
 					t.Errorf("%s: %s", from, got)
 				}
 			}
+			// Filter by this cell and Follow foreign key send what the page shows of the cell (engine#1144)
+			for op, want := range map[string]string{"=": "[[1 x \\x61ff62]]", "<>": `[[2 x \x00ff] [3 x ]]`, "IN": "[[1 x \\x61ff62]]"} {
+				r := e.ok("POST", p+"/rows", map[string]any{"ref": map[string]string{"Schema": schema, "Name": "qa8_notutf8", "Kind": "table"}, "sort": []any{map[string]any{"Column": "id"}},
+					"filters": map[string]any{"Filters": []any{map[string]any{"Column": "s", "Op": op, "Value": load()["cells"].([]any)[0].([]any)[2], "Enabled": true}}}})
+				if got := fmt.Sprint(r["cells"]); got != want {
+					t.Errorf("%s: %s, want %s", op, got, want)
+				}
+			}
+			if name == "clickhouse" { // a text of a fixed length, shorter than what its cell shows
+				exec("DROP TABLE IF EXISTS qa10_notutf8_fixed")
+				exec("CREATE TABLE qa10_notutf8_fixed (id Int64, f FixedString(3), l LowCardinality(Nullable(String))) ENGINE = MergeTree ORDER BY id")
+				defer exec("DROP TABLE qa10_notutf8_fixed")
+				exec("INSERT INTO qa10_notutf8_fixed VALUES (1, unhex('61ff62'), unhex('61ff62')), (2, 'abc', 'abc')")
+				for _, col := range []string{"f", "l"} {
+					for op, want := range map[string]string{"=": "[[1]]", "<>": "[[2]]", "IN": "[[1]]", "NOT IN": "[[2]]"} {
+						r := e.ok("POST", p+"/rows", map[string]any{"ref": map[string]string{"Schema": schema, "Name": "qa10_notutf8_fixed", "Kind": "table"}, "columns": []string{"id"},
+							"filters": map[string]any{"Filters": []any{map[string]any{"Column": col, "Op": op, "Value": `\x61ff62`, "Enabled": true}}}})
+						if got := fmt.Sprint(r["cells"]); got != want {
+							t.Errorf("%s %s: %s, want %s", col, op, got, want)
+						}
+					}
+				}
+			}
 			set := func(id, s any) map[string]any { return map[string]any{"id": id, "n": "x", "s": s} }
 			null := map[string]string{"$": "null"}
 			// a copy as a page before this change sends it, with the row it is of; the last one was loaded from the engine of before
@@ -145,5 +168,39 @@ func TestNotUTF8KeyAndMarks(t *testing.T) {
 	var b bytes.Buffer
 	if err := encodeJSON(&b, resultJSON{rows: [][]any{{"a\xff"}}, NotText: cellMarks{0: {0}}}); err != nil || !strings.Contains(b.String(), `"notText":{"0":[0]}`) || !strings.Contains(b.String(), `[["\\x61ff"]]`) {
 		t.Errorf("%s %v", b.String(), err)
+	}
+}
+
+// engine#1148: SQLite takes a text that reads like binary data in a BLOB column, and binary data in any other. The page is told which cells are
+// such a text, and says what a copied cell is.
+func TestTextThatReadsLikeBytes(t *testing.T) {
+	e, _ := realEnv(t, config.Connection{Driver: config.SQLite, Database: filepath.Join(t.TempDir(), "t.db")})
+	p := "/api/sessions/" + e.open()
+	exec := func(q string) map[string]any {
+		t.Helper()
+		r := e.ok("POST", p+"/exec", map[string]any{"text": q})["results"].([]any)[0].(map[string]any)
+		if r["error"] != nil {
+			t.Fatalf("%s: %v", q, r["error"])
+		}
+		return r
+	}
+	exec("CREATE TABLE m (id INTEGER PRIMARY KEY, b BLOB, s TEXT)")
+	exec(`INSERT INTO m VALUES (1, '\x00ff', X'00ff'), (2, X'00ff', '\x00ff'), (3, 'x', NULL)`)
+	load := e.ok("POST", p+"/rows", map[string]any{"ref": map[string]string{"Schema": "main", "Name": "m", "Kind": "table"}, "sort": []any{map[string]any{"Column": "id"}}})
+	for from, r := range map[string]map[string]any{"table": load, "query": exec("SELECT * FROM m ORDER BY id")} {
+		if got := fmt.Sprint(r["isText"], r["notText"]); got != "map[0:[1] 1:[2]] <nil>" {
+			t.Errorf("%s: %s", from, got)
+		}
+	}
+	text, data := map[string]string{"$text": "5c7830306666"}, map[string]string{"$bytes": "00ff"}
+	pl := e.ok("POST", p+"/plan", map[string]any{"resultId": load["resultId"], "updates": []any{map[string]any{"row": 2, "key": map[string]string{"id": "3"}, "set": map[string]any{"b": text, "s": data}}},
+		"inserts": []any{map[string]any{"id": "11", "b": text, "s": data}, map[string]any{"id": "12", "b": data, "s": text}, map[string]any{"id": "13", "b": `\x00ff`, "s": `\x00ff`}}})
+	e.ok("POST", p+"/apply", map[string]any{"planId": pl["planId"], "confirmed": true})
+	want := "[[3 text 5C7830306666 blob 00FF] [11 text 5C7830306666 blob 00FF] [12 blob 00FF text 5C7830306666] [13 blob 00FF text 5C7830306666]]"
+	if got := fmt.Sprint(exec("SELECT id, typeof(b), hex(b), typeof(s), hex(s) FROM m WHERE id > 2 ORDER BY id")["cells"]); got != want {
+		t.Errorf("stored %s", got)
+	}
+	if new(Val).UnmarshalJSON([]byte(`{"$bytes":"6"}`)) == nil {
+		t.Error("half a byte was accepted")
 	}
 }

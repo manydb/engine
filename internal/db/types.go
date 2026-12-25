@@ -165,6 +165,7 @@ type ForeignKey struct {
 	OnUpdate   string // NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
 	OnDelete   string
 	Options    string // what else the engine says about the key, as SQL (MATCH FULL, DEFERRABLE); kept when the key is made again
+	AutoName   bool   `json:"-"` // as in Index
 }
 
 type Index struct {
@@ -223,6 +224,9 @@ type TableDef struct {
 	// KeysGone: as the old side of PlanTable, the foreign keys of other tables to this one that the plan drops before this change
 	// (Schema and Name of the table, Args the key). The server still has them while it is planned.
 	KeysGone []ObjRef `json:"-"`
+	// KeyedBy: as the old side of PlanTable, the columns that foreign keys of other tables of a schema diff point to and that are there
+	// during this change. The server may not have these keys yet.
+	KeyedBy []string `json:"-"`
 	// Source: the statements the engine keeps for the table and its indexes, when a diff is planned from them (SQLite, see
 	// TableSourcer). The other fields say the same, less exactly.
 	Source []string `json:"-"`

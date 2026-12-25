@@ -33,7 +33,7 @@ func chJSON(e string) string { return `replaceAll(toJSONString(` + e + `), '\\/'
 
 // chText is chJSON for a text, which need not be UTF-8 (see NotUTF8).
 func chText(typ, e string) string {
-	if name, _ := chType(chBase(typ)); name != "String" && name != "FixedString" {
+	if !isTextCH(typ) {
 		return chJSON(e)
 	}
 	return "if(isValidUTF8(" + e + "), " + chJSON(e) + ", concat(" + ClickHouse.Literal(NotUTF8) + ", lower(hex(" + e + `)), '"'))`
@@ -237,6 +237,12 @@ const serverText = "text"
 func isNestedCH(typ string) bool {
 	name, _ := chType(typ)
 	return slices.Contains([]string{"Array", "Map", "Tuple", "Point", "Ring", "LineString", "MultiLineString", "Polygon", "MultiPolygon"}, name)
+}
+
+// isTextCH: a ClickHouse column of this type holds a text.
+func isTextCH(typ string) bool {
+	name, _ := chType(chBase(typ))
+	return name == "String" || name == "FixedString"
 }
 
 // decimalText is a ClickHouse Decimal with all its digits, as cells show it. "" for any other type.

@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"manydb/internal/db"
@@ -12,13 +13,19 @@ import (
 func TestBinaryFilter(t *testing.T) {
 	s, _ := open(t, nil)
 	ctx := context.Background()
-	for _, q := range []string{"CREATE TABLE bin (id INTEGER PRIMARY KEY, b BLOB, t TEXT)",
+	for _, q := range []string{"CREATE TABLE bin (id INTEGER PRIMARY KEY, b BLOB, t TEXT)", "CREATE TABLE odd (id INTEGER PRIMARY KEY, b BLOB, t TEXT)",
+		`INSERT INTO odd VALUES (1, CAST(X'61ff62' AS TEXT), CAST(X'61ff62' AS TEXT)), (2, X'61ff62', '\x61ff62'), (3, 'a', 'a'), (4, CAST(X'61fe62' AS TEXT), CAST(X'61fe62' AS TEXT))`,
 		`INSERT INTO bin VALUES (1, X'0102ff', X'0102ff'), (2, X'616263', 'abc'), (3, NULL, NULL), (4, 'abc', '\x0102ff')`} {
 		if _, err := s.Exec(ctx, q, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, c := range []struct{ col, op, val, want string }{
+		{"odd.t", "=", `\x61ff62`, "[1 2]"}, // a text that is not UTF-8 is shown as its bytes (engine#1144)
+		{"odd.b", "=", `\x61ff62`, "[1 2]"},
+		{"odd.t", "<>", `\x61ff62`, "[3 4]"},
+		{"odd.t", "IN", `a, \x61fe62`, "[3 4]"},
+		{"odd.b", "NOT IN", `a, \x61fe62`, "[1 2]"},
 		{"b", "=", `\x0102ff`, "[1]"},
 		{"b", "<>", `\x0102ff`, "[2 4]"},
 		{"b", "IN", `\x0102ff, \x616263`, "[1 2]"},
@@ -33,7 +40,11 @@ func TestBinaryFilter(t *testing.T) {
 		{"b", "=", `abc`, "[4]"},
 		{"t", "IS NULL", ``, "[3]"},
 	} {
-		q := db.RowQuery{ObjRef: db.ObjRef{Name: "bin"}, Sort: []db.Sort{{Column: "id"}}, Columns: []string{"id"}, Limit: 50, Filters: db.FilterSet{Filters: []db.Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}}
+		table, col := "bin", c.col
+		if t, name, ok := strings.Cut(col, "."); ok {
+			table, col = t, name
+		}
+		q := db.RowQuery{ObjRef: db.ObjRef{Name: table}, Sort: []db.Sort{{Column: "id"}}, Columns: []string{"id"}, Limit: 50, Filters: db.FilterSet{Filters: []db.Filter{{Column: col, Op: c.op, Value: c.val, Enabled: true}}}}
 		res, err := s.Rows(ctx, q)
 		if err != nil {
 			t.Errorf("%s %s %s: %v", c.col, c.op, c.val, err)

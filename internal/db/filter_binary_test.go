@@ -2,12 +2,14 @@ package db
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
 // The text a binary cell shows is compared as its bytes; every other value and column is filtered as before.
 func TestBinaryFilters(t *testing.T) {
 	cols := []Column{{Name: "id", Type: "BINARY(16)"}, {Name: "n", Type: "VARCHAR(20)"}}
+	ch := []Column{{Name: "n", Type: "LowCardinality(Nullable(String))"}, {Name: "e", Type: "Enum8('a' = 1)"}}
 	ab := []byte{0xab, 0xcd}
 	for _, c := range []struct {
 		dialect, col, op, val, want string
@@ -23,15 +25,26 @@ func TestBinaryFilters(t *testing.T) {
 		{"mysql", AnyColumn, "=", `\xabcd`, "(CAST(`id` AS CHAR) = ? OR CAST(`n` AS CHAR) = ?)", []any{`\xabcd`, `\xabcd`}},
 		{"mssql", "id", "=", `\xabcd`, "[id] = @p1", []any{ab}},
 		{"oracle", "id", "=", `\xabcd`, `"id" = :1`, []any{ab}},
-		{"postgres", "id", "=", `\xabcd`, `"id" = $1`, []any{`\xabcd`}}, // reads the text as bytes itself
-		{"sqlite", "id", "=", `\xabcd`, `"id" IN (?, ?)`, []any{`\xabcd`, ab}},
-		{"sqlite", "n", "<>", `\xabcd`, `"n" NOT IN (?, ?)`, []any{`\xabcd`, ab}}, // bytes in a text column
-		{"sqlite", "n", "IN", `a, \xabcd`, `"n" IN (?, ?, ?)`, []any{"a", `\xabcd`, ab}},
+		{"postgres", "id", "=", `\xabcd`, `"id" = $1`, []any{`\xabcd`}},                                // reads the text as bytes itself
+		{"sqlite", "id", "=", `\xabcd`, `"id" IN (?, ?, CAST(? AS TEXT))`, []any{`\xabcd`, ab, ab}},    // ab cd is no UTF-8: a text of those bytes is shown so too
+		{"sqlite", "n", "<>", `\xabcd`, `"n" NOT IN (?, ?, CAST(? AS TEXT))`, []any{`\xabcd`, ab, ab}}, // bytes in a text column
+		{"sqlite", "n", "IN", `a, \xabcd`, `"n" IN (?, ?, ?, CAST(? AS TEXT))`, []any{"a", `\xabcd`, ab, ab}},
+		{"sqlite", "n", "=", `\x6162`, `"n" IN (?, ?)`, []any{`\x6162`, []byte("ab")}}, // the text ab is shown as ab
+		{"clickhouse", "n", "=", `\xabcd`, "(`n` = ? OR `n` = ?)", []any{`\xabcd`, "\xab\xcd"}},
+		{"clickhouse", "n", "<>", `\xabcd`, "(`n` <> ? AND `n` <> ?)", []any{`\xabcd`, "\xab\xcd"}},
+		{"clickhouse", "n", "NOT IN", `a, \xabcd`, "(`n` <> ? AND `n` <> ? AND `n` <> ?)", []any{"a", `\xabcd`, "\xab\xcd"}},
+		{"clickhouse", "n", "=", `\x6162`, "`n` = ?", []any{`\x6162`}},
+		{"clickhouse", "n", "IN", `a, b`, "`n` IN (?, ?)", []any{"a", "b"}},
+		{"clickhouse", "e", "=", `\xabcd`, "`e` = ?", []any{`\xabcd`}}, // not a text: the server says what is wrong
 		{"sqlite", "id", ">", `\xabcd`, `"id" > ?`, []any{ab}},
 		{"sqlite", "n", "=", "a", `"n" = ?`, []any{"a"}},
 		{"sqlite", AnyColumn, "=", `\xabcd`, `(CAST("id" AS TEXT) = ? OR CAST("n" AS TEXT) = ?)`, []any{`\xabcd`, `\xabcd`}},
 	} {
 		d, _ := DialectFor(c.dialect)
+		cols := cols
+		if c.dialect == "clickhouse" {
+			cols = ch
+		}
 		got, args, err := FilterSet{Filters: []Filter{{Column: c.col, Op: c.op, Value: c.val, Enabled: true}}}.Where(d.WithColumns(cols), []string{"id", "n"}, 1)
 		if err != nil || got != c.want || !reflect.DeepEqual(args, c.args) {
 			t.Errorf("%s %q %s %s: %s %v %v, want %s %v", c.dialect, c.col, c.op, c.val, got, args, err, c.want, c.args)
@@ -40,6 +53,15 @@ func TestBinaryFilters(t *testing.T) {
 	fs := FilterSet{Filters: []Filter{{Column: "id", Op: "=", Value: `\xabcd`, Enabled: true}}}
 	if got, err := WhereText(MySQL.WithColumns(cols), fs, nil); err != nil || got != "`id` = X'abcd'" {
 		t.Errorf("shown as %s, %v", got, err)
+	}
+	lite, _ := DialectFor("sqlite")
+	if got, err := WhereText(lite.WithColumns(cols), FilterSet{Filters: []Filter{{Column: "n", Op: "=", Value: `\xabcd`, Enabled: true}}}, nil); err != nil || got != `"n" IN ('\xabcd', X'abcd', CAST(X'abcd' AS TEXT))` {
+		t.Errorf("shown as %s, %v", got, err)
+	}
+	for _, d := range []string{"sqlite", "clickhouse"} { // a row is read again by its key: only that row
+		if f := EqualFilter(d, KeyVal{Col: "n", Val: `\xabcd`}); f.Column != RawColumn || !strings.Contains(f.Value, `xabcd'`) {
+			t.Errorf("%s: %+v", d, f)
+		}
 	}
 	if st, err := BulkUpdate(MySQL.WithColumns(cols), ObjRef{Name: "t"}, fs, []KeyVal{{Col: "n", Val: "x"}}, nil); err != nil || !reflect.DeepEqual(st.Args, []any{"x", ab}) {
 		t.Errorf("bulk update %+v, %v", st, err)

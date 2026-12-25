@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"errors"
+	"maps"
 	"regexp"
 	"strings"
 	"testing"
@@ -156,6 +157,20 @@ func TestIntegrationRefusedStructureEdit(t *testing.T) {
 	err := s.Apply(ctx, []db.Statement{{Text: "ALTER TABLE " + q(f) + " DROP FOREIGN KEY k_" + f, Undo: "ALTER TABLE " + q(f) + " ADD CONSTRAINT k_" + f + " FOREIGN KEY (pid) REFERENCES " + q(o) + " (id)"}, {Text: "ALTER TABLE nope ADD x int"}})
 	if errors.Is(err, nil) || !strings.Contains(err.Error(), "1 of 2 statements were already applied and stay applied; to undo them, run:\nALTER TABLE "+q(f)+" ADD CONSTRAINT") {
 		t.Errorf("%v", err)
+	}
+
+	// so is what is done for good, at its place among the lines of db.KeepZero, and a change before it is not taken back
+	setup(t)
+	st := []db.Statement{{Text: "ALTER TABLE " + q(f) + " COMMENT 'a'", Undo: "ALTER TABLE " + q(f) + " COMMENT 'wrong'"}, {Text: db.KeepZero}, {Text: "ALTER TABLE " + q(f) + " COMMENT 'b'"}, {Text: db.KeepZeroEnd},
+		{Text: "ALTER TABLE " + q(p) + " COMMENT 'c'", Undo: "ALTER TABLE " + q(p) + " COMMENT 'back'"}, {Text: "ALTER TABLE " + q(o) + " COMMENT 'd'", Undo: "ALTER TABLE nope COMMENT ''"}, {Text: "ALTER TABLE nope ADD x int"}}
+	err = s.Apply(ctx, st)
+	if err == nil || !strings.Contains(err.Error(), "statement 7 (") || !strings.Contains(err.Error(), "3 of 5 statements were already applied and stay applied; 1 more taken back; to undo them, run:\nALTER TABLE nope COMMENT ''") || !maps.Equal(db.Done(err), map[int]bool{0: true, 2: true, 5: true}) {
+		t.Errorf("%v %v", db.Done(err), err)
+	}
+	for name, want := range map[string]string{f: "COMMENT='b'", p: "COMMENT='back'", o: "COMMENT='d'"} {
+		if got := created(name); !strings.Contains(got, want) {
+			t.Errorf("no %s in\n%s", want, got)
+		}
 	}
 }
 

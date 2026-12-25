@@ -100,11 +100,17 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		doomed[i], doomed[j] = doomed[j], doomed[i]
 	}
 
-	for i := range d.from { // the keys that are dropped first
+	for i := range d.from { // the keys that are dropped first, and those that stay
 		key := tableKey(d.from[i])
 		for _, fk := range d.from[i].ForeignKeys {
-			if ref := d.refKey(key, fk); ref != key && d.touched(key, fk) && d.old[ref] != nil {
+			ref := d.refKey(key, fk)
+			if ref == key || d.old[ref] == nil {
+				continue
+			}
+			if d.touched(key, fk) {
 				d.old[ref].KeysGone = append(d.old[ref].KeysGone, db.ObjRef{Schema: d.from[i].Schema, Name: d.from[i].Name, Args: fk.Name})
+			} else {
+				d.old[ref].KeyedBy = append(d.old[ref].KeyedBy, fk.RefColumns...)
 			}
 		}
 	}
@@ -558,7 +564,7 @@ func align(o, t db.TableDef) db.TableDef {
 		if same(oc.Type, c.Type) || (oc.Props.Type == "") != (c.Props.Type == "") && sameType(oc.Type, c.Type) { // the second: PostgreSQL against CockroachDB
 			c.Type = oc.Type
 		}
-		if same(oc.Default, c.Default) {
+		if same(oc.Default, c.Default) || (oc.Props.Type == "") != (c.Props.Type == "") && sameExpr(respell(oc.Default, o.Schema, ""), respell(c.Default, o.Schema, "")) {
 			c.Default = oc.Default
 		}
 		if (oc.Props.Type == "") != (c.Props.Type == "") { // PostgreSQL has no NOT VISIBLE to compare with that of CockroachDB
@@ -588,6 +594,7 @@ func align(o, t db.TableDef) db.TableDef {
 	}
 	t.Settings = alignSettings(o.Settings, t.Settings)
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
+	t.ForeignKeys = alignForeignKeys(o.ForeignKeys, t.ForeignKeys)
 	t.Indexes = alignUnique(&o, &t)
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
@@ -637,6 +644,97 @@ func sameType(a, b string) bool {
 	return reflect.DeepEqual(canon(a), canon(b))
 }
 
+// sameExpr: a and b are one expression as PostgreSQL and CockroachDB print it, which differ in the brackets that change nothing and in the
+// white space: (a * 2) and a * 2, (now())::date and now()::date.
+func sameExpr(a, b string) bool {
+	x, okA := lexSQL(a, false)
+	y, okB := lexSQL(b, false)
+	return okA && okB && len(x) > 0 && slices.EqualFunc(bareExpr(x), bareExpr(y), func(x, y sqlTok) bool { return x.kind == y.kind && x.text == y.text })
+}
+
+// bareExpr is ts without the brackets around a whole operand, argument or part of a CASE, and without those around a value, a call or a
+// cast of one, which no operator beside them can take apart. All others stay, as they can say what is computed first.
+func bareExpr(ts []sqlTok) []sqlTok {
+	word := func(t sqlTok, words ...string) bool { return slices.ContainsFunc(words, t.is) }
+	var out []sqlTok
+	for i := 0; i < len(ts); i++ {
+		if !ts[i].op("(") {
+			out = append(out, ts[i])
+			continue
+		}
+		end, depth := i, 0
+		for ; end < len(ts); end++ {
+			if ts[end].op("(") {
+				depth++
+			} else if ts[end].op(")") {
+				if depth--; depth == 0 {
+					break
+				}
+			}
+		}
+		if end == len(ts) { // not closed: not understood
+			return append(out, ts[i:]...)
+		}
+		in := bareExpr(ts[i+1 : end])
+		starts := i == 0 || ts[i-1].op("(") || ts[i-1].op("[") || ts[i-1].op(",") || word(ts[i-1], "case", "when", "then", "else")
+		ends := end == len(ts)-1 || ts[end+1].op(")") || ts[end+1].op("]") || ts[end+1].op(",") || word(ts[end+1], "when", "then", "else", "end")
+		row := len(in) == 0 || len(splitTop(in, func(t sqlTok) bool { return t.op(",") })) > 1
+		operand := starts || ts[i-1].kind == 'o' && !ts[i-1].op(")") && !ts[i-1].op("]") // else the brackets of a call
+		if !row && (starts && ends || operand && (end == len(ts)-1 || !ts[end+1].op("[") && !ts[end+1].op(".")) && bareValue(in)) {
+			out = append(out, in...)
+		} else {
+			out = append(append(append(out, ts[i]), in...), ts[end])
+		}
+		i = end
+	}
+	return out
+}
+
+// bareValue: ts is a constant, a name, a call or something in brackets, with any number of casts after it.
+func bareValue(ts []sqlTok) bool {
+	i := 0
+	is := func(s string) bool { return i < len(ts) && ts[i].op(s) }
+	name := func() bool {
+		for i < len(ts) && ts[i].isName() {
+			if i++; !is(".") {
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	group := func() { // brackets and what is in them
+		for depth := 0; is("(") || depth > 0 && i < len(ts); i++ {
+			if ts[i].op("(") {
+				depth++
+			} else if ts[i].op(")") {
+				if depth--; depth == 0 {
+					i++
+					return
+				}
+			}
+		}
+	}
+	if len(ts) > 0 && (ts[0].kind == 's' || ts[0].kind == 'n') {
+		i++
+	} else if !is("(") && !name() {
+		return false
+	}
+	group()
+	for is("::") {
+		if i++; !name() {
+			return false
+		}
+		for group(); i < len(ts) && slices.ContainsFunc([]string{"precision", "varying", "with", "without", "time", "zone"}, ts[i].is); group() {
+			i++
+		}
+		for is("[") && i+1 < len(ts) && ts[i+1].op("]") {
+			i += 2
+		}
+	}
+	return i == len(ts)
+}
+
 // alignChecks gives a CHECK that says what one of o says that one's spelling, and its name too: names that the server made up are
 // others in every schema. A name that t has for another rule stays with it.
 func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
@@ -650,6 +748,23 @@ func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
 					continue
 				}
 				out[i], done[i], used[x.Name] = x, true, true
+			}
+		}
+	}
+	return out
+}
+
+// alignForeignKeys gives a foreign key of t the name of the one of o that says the same, when the server made up one of the two names:
+// it is another one in every schema.
+func alignForeignKeys(o, t []db.ForeignKey) []db.ForeignKey {
+	out := slices.Clone(t)
+	named := func(fks []db.ForeignKey, name string) bool {
+		return has(fks, func(x db.ForeignKey) bool { return x.Name == name })
+	}
+	for i := range out {
+		for _, x := range o {
+			if fk := &out[i]; (x.AutoName || fk.AutoName) && !named(o, fk.Name) && !named(out, x.Name) && sameFK(x, *fk) {
+				fk.Name = x.Name
 			}
 		}
 	}
@@ -799,17 +914,22 @@ func sameSet(a, b []string) bool {
 
 // findFK is the key of the same name that says the same thing, or nil.
 func findFK(fks []db.ForeignKey, fk db.ForeignKey) *db.ForeignKey {
+	for i, x := range fks {
+		if x.Name != "" && x.Name == fk.Name && sameFK(x, fk) {
+			return &fks[i]
+		}
+	}
+	return nil
+}
+
+// sameFK: a and b say the same thing, whatever their names are.
+func sameFK(a, b db.ForeignKey) bool {
 	act := func(s string) string {
 		if s = strings.ToUpper(strings.TrimSpace(s)); s == "" {
 			return "NO ACTION"
 		}
 		return s
 	}
-	for i, x := range fks {
-		if x.Name != "" && x.Name == fk.Name && x.RefTable == fk.RefTable && x.RefSchema == fk.RefSchema && sameList(x.Columns, fk.Columns) &&
-			sameList(x.RefColumns, fk.RefColumns) && act(x.OnDelete) == act(fk.OnDelete) && act(x.OnUpdate) == act(fk.OnUpdate) {
-			return &fks[i]
-		}
-	}
-	return nil
+	return a.RefTable == b.RefTable && a.RefSchema == b.RefSchema && sameList(a.Columns, b.Columns) && sameList(a.RefColumns, b.RefColumns) &&
+		act(a.OnDelete) == act(b.OnDelete) && act(a.OnUpdate) == act(b.OnUpdate)
 }

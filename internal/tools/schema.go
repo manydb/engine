@@ -329,6 +329,8 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 		name := db.PG.QualifiedName(db.ObjRef{Schema: from.Name, Name: y.Name})
 		if y.Kind == "sequences" {
 			there, back = sequenceChange(name, x.Def, def), sequenceChange(name, def, x.Def)
+			plain := func(def string) string { return db.PlainCache(sequenceType.ReplaceAllString(def, "")) } // CockroachDB does not say the type, and PostgreSQL no kind of cache
+			p.isMade[y.Kind+"\x00"+y.Name] = len(there) == 0 && plain(x.Def) == plain(def)
 		} else if a, ok := from.Domains[y.Name]; ok {
 			b, ok := to.Domains[y.Name]
 			if !ok {
@@ -356,6 +358,7 @@ func (p *enumPlan) changeOthers(from, to Schema, never []missing) {
 var (
 	sequenceHead = regexp.MustCompile(`^CREATE SEQUENCE (?:(?:"(?:[^"]|"")*"|[^" .]+)\.)?(?:"(?:[^"]|"")*"|[^" .]+)`)
 	sequencePart = regexp.MustCompile(`(AS) \S+|(INCREMENT BY|MINVALUE|MAXVALUE|START WITH) -?\d+|(CYCLE)`)
+	sequenceType = regexp.MustCompile(` AS (?:smallint|integer|bigint)\b`)
 )
 
 func sequenceChange(name, was, is string) []Step {
@@ -573,9 +576,31 @@ func restDiff(from, to Schema) (out NotPlanned) {
 
 // keySettings are the objects of both sides, where the settings of a primary key, and of a UNIQUE constraint with a name that the server
 // made up, have the name of the same key in from. A UNIQUE constraint on both sides also says whether it is CLUSTERED when that differs:
-// a new one is planned as what it is, or named when alignUnique had to change it.
+// a new one is planned as what it is, or named when alignUnique had to change it. Those of a foreign key and of a CHECK go by the name
+// that align gives it.
 func keySettings(from, to Schema) (a, b []db.SchemaObject) {
 	a, b = slices.Clone(from.Objects), slices.Clone(to.Objects)
+	const ofConstraint = "constraint settings"
+	if has(b, func(x db.SchemaObject) bool { return x.Kind == ofConstraint }) {
+		for i, t := range inSchema(from, to) {
+			at := slices.IndexFunc(from.Tables, func(o db.TableDef) bool { return o.Name == t.Name })
+			if at < 0 {
+				continue
+			}
+			as, is := map[string]string{}, align(from.Tables[at], t)
+			for k, fk := range to.Tables[i].ForeignKeys {
+				as[fk.Name] = is.ForeignKeys[k].Name
+			}
+			for k, c := range to.Tables[i].Checks {
+				as[c.Name] = is.Checks[k].Name
+			}
+			for k, x := range b {
+				if name := as[x.Name]; x.Kind == ofConstraint && x.Table == t.Name && name != "" {
+					b[k].Name = name
+				}
+			}
+		}
+	}
 	for _, t := range to.Tables {
 		at := slices.IndexFunc(from.Tables, func(o db.TableDef) bool { return o.Name == t.Name })
 		made := at < 0 || len(keyColumns(&t)) > 0 && !sameList(keyColumns(&from.Tables[at]), keyColumns(&t)) // the plan makes the primary key as it is in to

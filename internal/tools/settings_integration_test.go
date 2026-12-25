@@ -586,9 +586,9 @@ func TestSequenceCacheCockroach(t *testing.T) {
 	}
 
 	// Against a PostgreSQL schema, which has a cache without a kind, in both directions.
-	few := fmt.Sprintf(serials+"/* %[3]s */", "", node, "", " (PER NODE CACHE 7)")
+	few := "CREATE SEQUENCE same PER NODE CACHE 6; CREATE SEQUENCE free PER SESSION CACHE 5;" + fmt.Sprintf(serials+"/* %[3]s */", "", node, "", " (PER NODE CACHE 7)")
 	_, c, _ := ownPair(t, env, url, few, "")
-	p, pa, pb := ownPair(t, pgEnv, pgURL, "", fmt.Sprintf(serials+"/* %[3]s */", "", " CACHE 8", "", " (CACHE 9)"))
+	p, pa, pb := ownPair(t, pgEnv, pgURL, "", "CREATE SEQUENCE same CACHE 6; CREATE SEQUENCE free CACHE 9;"+fmt.Sprintf(serials+"/* %[3]s */", "", " CACHE 8", "", " (CACHE 9)"))
 	t.Run("into PostgreSQL", func(t *testing.T) { thereAndBack(t, p, s, pa, c) })
 	t.Run("into PostgreSQL's tables", func(t *testing.T) { thereAndBack(t, p, s, pb, c) })
 	t.Run("into CockroachDB", func(t *testing.T) { thereAndBack(t, s, p, c, pb) })
