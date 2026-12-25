@@ -338,7 +338,8 @@ func mapExpr(t, object string) (string, bool) {
 	if !strings.HasPrefix(t, "Map(") || strings.Contains(t, "Tuple(") || dec.Decode(&m) != nil || m == nil {
 		return "", false
 	}
-	return "CAST(" + db.ClickHouseExpr(m) + ", " + dialect.Literal(t) + ")", true
+	expr := "CAST(" + db.ClickHouseExpr(m) + ", " + dialect.Literal(t) + ")"
+	return strings.ReplaceAll(expr, "{", `\x7B`), true // only strings have a brace, and the client takes {a:b} for a parameter of its own
 }
 
 func str(v any) string {

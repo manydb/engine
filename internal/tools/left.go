@@ -31,6 +31,7 @@ func (r refusals) Error() string { return fmt.Sprintf("%d tables cannot be plann
 func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string]bool, plan func(to []db.TableDef, left map[string]bool) error) (NotPlanned, error) {
 	to, out := keepComputed(from, to, dialect, both)
 	to, out = keepChecks(from, to, dialect, out)
+	to = freeKeyNames(from, to, dialect)
 	left := map[string]bool{} // with those of stay, as false
 	for key := range stay {
 		left[key] = false
@@ -83,6 +84,62 @@ func leaveOut(from, to []db.TableDef, dialect string, both bool, stay map[string
 			}
 		}
 	}
+}
+
+// freeKeyNames gives a primary key of a SQL Server diff another name where a table, a key or a CHECK of another table has it before the
+// plan has run: a schema has each name once, and the up script may drop that one later, or not at all. Both scripts then use the new name.
+func freeKeyNames(from, to []db.TableDef, dialect string) []db.TableDef {
+	if dialect != "mssql" {
+		return to
+	}
+	used := map[string]string{} // name -> the table it belongs to
+	note := func(t db.TableDef) {
+		add := func(name string) {
+			if name = strings.ToLower(name); used[name] == "" {
+				used[name] = tableKey(t)
+			}
+		}
+		add(t.Name)
+		for _, x := range t.Indexes {
+			if x.Primary || x.Constraint != "" {
+				add(x.Name)
+			}
+		}
+		for _, fk := range t.ForeignKeys {
+			add(fk.Name)
+		}
+		for _, c := range t.Checks {
+			add(c.Name)
+		}
+	}
+	for _, t := range from {
+		note(t)
+	}
+	held := maps.Clone(used)
+	for _, t := range to {
+		note(t)
+	}
+	to = slices.Clone(to)
+	for i := range to {
+		t := &to[i]
+		k := slices.IndexFunc(t.Indexes, func(x db.Index) bool { return x.Primary && x.Name != "" })
+		if k < 0 {
+			continue
+		}
+		if at := held[strings.ToLower(t.Indexes[k].Name)]; at == "" || at == tableKey(*t) {
+			continue
+		}
+		base := []rune("PK_" + t.Name)
+		base = base[:min(len(base), 120)] // of 128
+		name := string(base)
+		for n := 2; used[strings.ToLower(name)] != ""; n++ {
+			name = fmt.Sprintf("%s_%d", string(base), n)
+		}
+		used[strings.ToLower(name)] = tableKey(*t)
+		t.Indexes = slices.Clone(t.Indexes)
+		t.Indexes[k].Name = name
+	}
+	return to
 }
 
 // keepChecks takes the CHECK constraints out of the change of a DuckDB table that is there: ALTER TABLE cannot add or drop one.
