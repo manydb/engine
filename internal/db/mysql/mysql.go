@@ -667,14 +667,38 @@ func (s *session) applyDDL(ctx context.Context, stmts []db.Statement) error {
 		if _, err := c.ExecContext(ctx, st.Text, convertArgs(st.Args)...); err != nil {
 			discard(c) // see Apply
 			tables, at := withoutModes(stmts, i)
-			if at == 1 && tables[0].Undo != "" {
-				// the ALTER after it is refused as a whole; once it is done there is no way back
-				return s.takeBack(ctx, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
+			if at > 0 && tables[at-1].Undo != "" {
+				return s.takeBackTable(ctx, stmts, tables, at, fmt.Errorf("statement %d (%s): %w", i+1, st.Shown(), err))
 			}
 			return ddlFailure(s.engine(), i+1, at, len(tables), st.Shown(), err)
 		}
 	}
 	return nil
+}
+
+// takeBackTable takes back what was done right before tables[at], which the server refused as a whole: the plan of a table makes room
+// in one ALTER or two (a KEY_BLOCK_SIZE, a key of the table to itself) before the one with the changes, and once that one is done there
+// is no way back, so what comes before the last statement without an Undo stays. tables is stmts withoutModes.
+func (s *session) takeBackTable(ctx context.Context, stmts, tables []db.Statement, at int, err error) error {
+	from := at
+	for from > 0 && tables[from-1].Undo != "" {
+		from--
+	}
+	tables = slices.Clone(tables)
+	for j := range tables[:from] {
+		tables[j].Undo = ""
+	}
+	err = s.takeBack(ctx, tables, at, err)
+	if done := db.Done(err); len(done) > 0 && len(tables) < len(stmts) { // it counted without the lines of db.KeepZero
+		var places []int
+		for i := range stmts {
+			if _, j := withoutModes(stmts, i); done[j] && stmts[i].Text != db.KeepZero && stmts[i].Text != db.KeepZeroEnd {
+				places = append(places, i)
+			}
+		}
+		err = db.PartlyApplied(err, places)
+	}
+	return err
 }
 
 func (s *session) takeBack(ctx context.Context, stmts []db.Statement, i int, err error) error {
