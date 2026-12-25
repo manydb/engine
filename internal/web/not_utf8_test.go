@@ -74,6 +74,29 @@ func TestTextThatIsNotUTF8IsStoredAsItWas(t *testing.T) {
 					t.Errorf("%s: %s", from, got)
 				}
 			}
+			// Filter by this cell and Follow foreign key send what the page shows of the cell (engine#1144)
+			for op, want := range map[string]string{"=": "[[1 x \\x61ff62]]", "<>": `[[2 x \x00ff] [3 x ]]`, "IN": "[[1 x \\x61ff62]]"} {
+				r := e.ok("POST", p+"/rows", map[string]any{"ref": map[string]string{"Schema": schema, "Name": "qa8_notutf8", "Kind": "table"}, "sort": []any{map[string]any{"Column": "id"}},
+					"filters": map[string]any{"Filters": []any{map[string]any{"Column": "s", "Op": op, "Value": load()["cells"].([]any)[0].([]any)[2], "Enabled": true}}}})
+				if got := fmt.Sprint(r["cells"]); got != want {
+					t.Errorf("%s: %s, want %s", op, got, want)
+				}
+			}
+			if name == "clickhouse" { // a text of a fixed length, shorter than what its cell shows
+				exec("DROP TABLE IF EXISTS qa10_notutf8_fixed")
+				exec("CREATE TABLE qa10_notutf8_fixed (id Int64, f FixedString(3), l LowCardinality(Nullable(String))) ENGINE = MergeTree ORDER BY id")
+				defer exec("DROP TABLE qa10_notutf8_fixed")
+				exec("INSERT INTO qa10_notutf8_fixed VALUES (1, unhex('61ff62'), unhex('61ff62')), (2, 'abc', 'abc')")
+				for _, col := range []string{"f", "l"} {
+					for op, want := range map[string]string{"=": "[[1]]", "<>": "[[2]]", "IN": "[[1]]", "NOT IN": "[[2]]"} {
+						r := e.ok("POST", p+"/rows", map[string]any{"ref": map[string]string{"Schema": schema, "Name": "qa10_notutf8_fixed", "Kind": "table"}, "columns": []string{"id"},
+							"filters": map[string]any{"Filters": []any{map[string]any{"Column": col, "Op": op, "Value": `\x61ff62`, "Enabled": true}}}})
+						if got := fmt.Sprint(r["cells"]); got != want {
+							t.Errorf("%s %s: %s, want %s", col, op, got, want)
+						}
+					}
+				}
+			}
 			set := func(id, s any) map[string]any { return map[string]any{"id": id, "n": "x", "s": s} }
 			null := map[string]string{"$": "null"}
 			// a copy as a page before this change sends it, with the row it is of; the last one was loaded from the engine of before

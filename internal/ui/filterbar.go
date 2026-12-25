@@ -366,10 +366,11 @@ func (t *tableTab) quickFilter() tea.Cmd {
 		return nil
 	}
 	col := g.Cols[g.col].Name
-	val := plain(v)
+	val := plain(db.Unicode(v)) // as the cell shows it: the saved state is JSON, which cannot hold a text that is not UTF-8
+	part := plain(v)            // a search in the text goes by the text itself
 	type qf struct{ op, val string }
 	opts := []pickItem{{Label: "= " + val, Value: qf{"=", val}}, {Label: "<> " + val, Value: qf{"<>", val}},
-		{Label: "Contains " + val, Value: qf{"Contains", val}}, {Label: "Has prefix " + val, Value: qf{"Has prefix", val}},
+		{Label: "Contains " + val, Value: qf{"Contains", part}}, {Label: "Has prefix " + val, Value: qf{"Has prefix", part}},
 		{Label: "IN (" + val + ")", Value: qf{"IN", db.ListItem(val)}}, {Label: "IS NULL", Value: qf{"IS NULL", ""}}, {Label: "IS NOT NULL", Value: qf{"IS NOT NULL", ""}}}
 	if v == nil {
 		opts = opts[5:]
@@ -443,7 +444,7 @@ func (t *tableTab) followFK() tea.Cmd {
 		}
 		ref := db.ObjRef{Schema: fk.RefSchema, Name: fk.RefTable, Kind: db.KindTable}
 		nt := newTableTab(t.ws, t.ws.newID(), ref)
-		nt.filters = db.FilterSet{Filters: []db.Filter{{Column: fk.RefColumns[min(idx, len(fk.RefColumns)-1)], Op: "=", Value: plain(v), Enabled: true}}}
+		nt.filters = db.FilterSet{Filters: []db.Filter{{Column: fk.RefColumns[min(idx, len(fk.RefColumns)-1)], Op: "=", Value: plain(db.Unicode(v)), Enabled: true}}}
 		nt.showFilters = true
 		nt.markApplied() // load() reads the applied set: without this the tab shows every row under an `id = N` bar
 		return t.ws.addTab(nt)
