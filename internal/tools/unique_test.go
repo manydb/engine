@@ -77,3 +77,36 @@ func TestKeySettings(t *testing.T) {
 		}
 	}
 }
+
+// #1150: a primary key keeps the name that somebody gave it, unless another table has that name while the plan runs. The down script knows
+// the name that the up script used.
+func TestKeyNameOfAnotherTable(t *testing.T) {
+	table := func(name, key string, cols ...string) db.TableDef {
+		return db.TableDef{Schema: "s", Name: name, PrimaryKey: cols, Columns: []db.Column{{Name: "a", Type: "int"}, {Name: "b", Type: "int"}}, Indexes: []db.Index{{Name: key, Primary: true, Unique: true, Columns: cols}}}
+	}
+	plan := func(o, n *db.TableDef) (out []db.Statement, err error) {
+		switch {
+		case o == nil:
+			out = []db.Statement{{Text: "CREATE " + n.Name + " " + n.Indexes[0].Name}}
+		case !slices.Equal(o.PrimaryKey, n.PrimaryKey):
+			out = []db.Statement{{Text: "DROP " + o.Indexes[0].Name}, {Text: "ADD " + n.Indexes[0].Name}}
+		}
+		return out, nil
+	}
+	from := []db.TableDef{table("k", "kk", "a"), table("old", "PK_Orders", "a"), table("x", "one", "a"), table("y", "two", "a")}
+	to := []db.TableDef{table("k", "kk", "a", "b"), table("orders", "pk_orders", "a"), table("x", "two", "a", "b"), table("y", "one", "a", "b"), table("PK_x", "free", "a")}
+	m, err := PlanMigration(from, to, plan, MigrationOptions{Dialect: "mssql", Drops: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, down := texts(statements(m.Up)), texts(statements(m.Down))
+	if want := []string{"CREATE PK_x free", "CREATE orders PK_orders_2", "DROP kk", "ADD kk", "DROP one", "ADD PK_x_2", "DROP two", "ADD PK_y", "DROP TABLE [s].[old]"}; !slices.Equal(up, want) {
+		t.Errorf("up %q", up)
+	}
+	if want := []string{"CREATE old PK_Orders", "DROP kk", "ADD kk", "DROP PK_x_2", "ADD one", "DROP PK_y", "ADD two", "DROP TABLE [s].[orders]", "DROP TABLE [s].[PK_x]"}; !slices.Equal(down, want) {
+		t.Errorf("down %q", down)
+	}
+	if to[1].Indexes[0].Name != "pk_orders" {
+		t.Error("the schema that was read is changed")
+	}
+}

@@ -358,6 +358,16 @@ func (s *Session) primaryKey(t *db.TableDef, cols []string) string {
 	return "PRIMARY KEY (" + s.quoteList(cols) + ")"
 }
 
+// keyNamed is "CONSTRAINT name " for the primary key of t, "" when its name is not known. auto: also one that the server made up.
+func (s *Session) keyNamed(t *db.TableDef, auto bool) string {
+	for _, x := range t.Indexes {
+		if x.Primary && x.Name != "" && (auto || !x.AutoName) {
+			return "CONSTRAINT " + s.q(x.Name) + " "
+		}
+	}
+	return ""
+}
+
 func (s *Session) planTable(old, new *db.TableDef) ([]db.Statement, error) {
 	if s.E.Caps.NoDesign {
 		return nil, fmt.Errorf("%s has no table designer: use a statement in the editor", s.E.Label)
@@ -407,7 +417,11 @@ func (s *Session) planCreate(t *db.TableDef, strict bool) ([]db.Statement, error
 		parts = append(parts, "  "+s.columnSQL(c))
 	}
 	if pk := pkOf(t); len(pk) > 0 {
-		parts = append(parts, "  "+s.primaryKey(t, pk)+s.E.KeySuffix)
+		named := ""
+		if s.E.KeySQL != nil && s.E.KeySQL(t) != "" { // one that somebody gave, in a schema diff
+			named = s.keyNamed(t, false)
+		}
+		parts = append(parts, "  "+named+s.primaryKey(t, pk)+s.E.KeySuffix)
 	}
 	for _, ix := range t.Indexes {
 		if ix.Constraint != "" && !ix.Primary {
@@ -684,8 +698,8 @@ func (s *Session) planAlter(old, new *db.TableDef) ([]db.Statement, error) {
 
 	if pkChanged && len(newPK) > 0 {
 		named := "" // so that a down script knows it
-		if i := slices.IndexFunc(new.Indexes, func(x db.Index) bool { return x.Primary && x.Name != "" }); i >= 0 && new.Exact && s.E.KeySQL != nil {
-			named = "CONSTRAINT " + s.q(new.Indexes[i].Name) + " "
+		if new.Exact && s.E.KeySQL != nil {
+			named = s.keyNamed(new, true)
 		}
 		alter("ADD " + named + s.primaryKey(new, newPK))
 		if s.E.DropPK != nil {
