@@ -667,6 +667,118 @@ func TestCopyOfTextThatIsNotUTF8(t *testing.T) {
 	}
 }
 
+// engine#1148: a BLOB column of SQLite can hold a text that reads like binary data, and any other column binary data. A copy of the row has what
+// is stored; typed, the same digits are bytes in a BLOB column.
+func TestTextThatReadsLikeBytesStaysText(t *testing.T) {
+	cols := []gridCol{{Name: "id", PK: true, Filled: true}, {Name: "b", Type: "BLOB"}, {Name: "s", Type: "TEXT"}}
+	rows := [][]any{{int64(1), `\x00ff`, []byte{0, 255}}, {int64(2), []byte{0, 255}, `\x00ff`}, {int64(3), `\\x00ff`, `\\x00ff`}, {int64(4), `\x6`, `\X00FF`}}
+	grid := func(dialect string) *Grid {
+		g := &Grid{Dialect: dialect, W: 60, H: 20, Editable: true}
+		data := make([][]any, len(rows))
+		for i, r := range rows {
+			data[i] = slices.Clone(r)
+		}
+		g.SetData(slices.Clone(cols), data)
+		return g
+	}
+	sets := func(g *Grid) (out [][]any) {
+		t.Helper()
+		if err := g.BadCell(); err != nil {
+			t.Error(err)
+		}
+		for _, ch := range g.Changes(db.ObjRef{Name: "m"}) {
+			row := make([]any, 2)
+			for _, kv := range ch.Set {
+				if i := map[string]int{"b": 1, "s": 2}[kv.Col]; i > 0 {
+					row[i-1] = kv.Val
+				}
+			}
+			out = append(out, row)
+		}
+		return out
+	}
+	var want [][]any
+	for _, r := range rows {
+		want = append(want, r[1:])
+	}
+	all := func(g *Grid) { g.GoRow(0, false); g.GoRow(len(rows)-1, true) }
+
+	g := grid("sqlite")
+	all(g)
+	g.DuplicateRows()
+	if got := sets(g); !reflect.DeepEqual(got, want) {
+		t.Errorf("duplicated: %q", got)
+	}
+	for _, f := range []CopyFormat{FmtPlain, FmtCSV, FmtCSVHeader} {
+		g := grid("sqlite")
+		all(g)
+		text := g.CopyRows(f, "m")
+		g.PasteRows(ParseClip(text, false))
+		if got := sets(g); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s pasted: %q", f, got)
+		}
+		g.row += 1 // a copy of a pasted row, and a reload before it is sent
+		g.DuplicateRows()
+		ps := g.pendingRows()
+		g = grid("sqlite")
+		g.putBack(ps)
+		if got := sets(g); !reflect.DeepEqual(got, [][]any{want[0], want[1], want[1], want[2], want[3]}) {
+			t.Errorf("%s pasted, copied and reloaded: %q", f, got)
+		}
+
+		lastClip = clipCopy{} // another program: only the BLOB column says which one it was
+		g = grid("sqlite")
+		g.PasteRows(ParseClip(text, false))
+		g.Rows = slices.DeleteFunc(g.Rows, func(r *gridRow) bool { return r.State == rowNew && r.Cur[1] == `\x6` }) // refused, as typed text is
+		if got := sets(g); !reflect.DeepEqual(got[0][0], want[0][0]) || !reflect.DeepEqual(got[1], want[1]) || !reflect.DeepEqual(got[2], want[2]) {
+			t.Errorf("%s pasted by another program: %q", f, got)
+		}
+	}
+
+	// over a cell that shows the same, and back
+	g = grid("sqlite")
+	g.row, g.col = 0, 1
+	text := g.CopyCells(FmtPlain, "m")
+	if text != `\x00ff` {
+		t.Errorf("one value alone is copied as %q", text)
+	}
+	g.row = 1
+	g.PasteCells(ParseClip(text, true))
+	if got := sets(g); len(got) != 1 || got[0][0] != `\x00ff` {
+		t.Errorf("text over bytes: %q", got)
+	}
+	g.SetCell(`\x00ff`) // the cell editor was closed as it is
+	if got := sets(g); len(got) != 1 || got[0][0] != `\x00ff` {
+		t.Errorf("the same text typed: %q", got)
+	}
+	g.SetCell(`\x01`)
+	if got := sets(g); len(got) != 1 || !reflect.DeepEqual(got[0][0], []byte{1}) {
+		t.Errorf("digits typed: %q", got)
+	}
+	g.Undo()
+	if got := sets(g); len(got) != 1 || got[0][0] != `\x00ff` {
+		t.Errorf("undone: %q", got)
+	}
+	g.Undo()
+	g.Undo()
+	if g.HasPending() {
+		t.Error("the paste was not undone")
+	}
+	g.row = 0
+	g.PasteCells(ParseClip(text, true))
+	if g.HasPending() {
+		t.Error("the value that is stored is a change")
+	}
+
+	// where the type of the column decides, it still does
+	g = grid("mysql")
+	all(g)
+	g.PasteRows(ParseClip(g.CopyRows(FmtPlain, "m"), false)[:2])
+	if got := sets(g); !reflect.DeepEqual(got, [][]any{{[]byte{0, 255}, `\x00ff`}, {[]byte{0, 255}, `\x00ff`}}) {
+		t.Errorf("on MySQL: %q", got)
+	}
+}
+
 // engine#1128: such a text is shown and edited by its bytes, and goes to the server with them.
 func TestTextThatIsNotUTF8KeepsItsBytes(t *testing.T) {
 	g := &Grid{Dialect: "sqlite", W: 60, H: 8, Editable: true}

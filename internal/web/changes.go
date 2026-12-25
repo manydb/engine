@@ -58,6 +58,14 @@ func (v *Val) UnmarshalJSON(b []byte) error {
 			v.V = rawText(b)
 			return nil
 		}
+		if digits, ok := m["$bytes"]; ok { // binary data, whatever the type of the column
+			b, err := hex.DecodeString(digits)
+			if err != nil {
+				return fmt.Errorf("$bytes must be two hex digits for each byte")
+			}
+			v.V = b
+			return nil
+		}
 		switch m["$"] {
 		case "null":
 			v.V = db.Null
@@ -66,7 +74,7 @@ func (v *Val) UnmarshalJSON(b []byte) error {
 		case "empty":
 			v.V = db.Empty
 		default:
-			return fmt.Errorf(`special value must be {"$":"null|default|empty"}, {"$expr":"..."} or {"$text":"<hex>"}`)
+			return fmt.Errorf(`special value must be {"$":"null|default|empty"}, {"$expr":"..."}, {"$text":"<hex>"} or {"$bytes":"<hex>"}`)
 		}
 	default: // numbers and booleans travel as their text, like the TUI's edit buffer
 		v.V = string(b)
@@ -328,8 +336,12 @@ func buildChanges(c *cached, req editReq) ([]db.Change, error) {
 				if orig != nil {
 					old = orig[i]
 				}
-				if t, ok := v.V.(rawText); ok {
-					out = append(out, db.KeyVal{Col: col.Name, Val: string(t)})
+				switch x := v.V.(type) {
+				case rawText:
+					out = append(out, db.KeyVal{Col: col.Name, Val: string(x)})
+					continue
+				case []byte:
+					out = append(out, db.KeyVal{Col: col.Name, Val: x})
 					continue
 				}
 				s, isText := v.V.(string)

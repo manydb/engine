@@ -100,11 +100,17 @@ func (d *differ) steps() (keep, drops []Step, err error) {
 		doomed[i], doomed[j] = doomed[j], doomed[i]
 	}
 
-	for i := range d.from { // the keys that are dropped first
+	for i := range d.from { // the keys that are dropped first, and those that stay
 		key := tableKey(d.from[i])
 		for _, fk := range d.from[i].ForeignKeys {
-			if ref := d.refKey(key, fk); ref != key && d.touched(key, fk) && d.old[ref] != nil {
+			ref := d.refKey(key, fk)
+			if ref == key || d.old[ref] == nil {
+				continue
+			}
+			if d.touched(key, fk) {
 				d.old[ref].KeysGone = append(d.old[ref].KeysGone, db.ObjRef{Schema: d.from[i].Schema, Name: d.from[i].Name, Args: fk.Name})
+			} else {
+				d.old[ref].KeyedBy = append(d.old[ref].KeyedBy, fk.RefColumns...)
 			}
 		}
 	}
@@ -588,6 +594,7 @@ func align(o, t db.TableDef) db.TableDef {
 	}
 	t.Settings = alignSettings(o.Settings, t.Settings)
 	t.Checks = alignChecks(o.Checks, t.Checks, same)
+	t.ForeignKeys = alignForeignKeys(o.ForeignKeys, t.ForeignKeys)
 	t.Indexes = alignUnique(&o, &t)
 	for i := range t.Indexes {
 		ix := &t.Indexes[i]
@@ -747,6 +754,23 @@ func alignChecks(o, t []db.Check, same func(a, b string) bool) []db.Check {
 	return out
 }
 
+// alignForeignKeys gives a foreign key of t the name of the one of o that says the same, when the server made up one of the two names:
+// it is another one in every schema.
+func alignForeignKeys(o, t []db.ForeignKey) []db.ForeignKey {
+	out := slices.Clone(t)
+	named := func(fks []db.ForeignKey, name string) bool {
+		return has(fks, func(x db.ForeignKey) bool { return x.Name == name })
+	}
+	for i := range out {
+		for _, x := range o {
+			if fk := &out[i]; (x.AutoName || fk.AutoName) && !named(o, fk.Name) && !named(out, x.Name) && sameFK(x, *fk) {
+				fk.Name = x.Name
+			}
+		}
+	}
+	return out
+}
+
 var charsetRe = regexp.MustCompile(`(^|[^\w'])_(?:utf8mb4|utf8mb3|latin1|ascii|binary)'`)
 
 // checkText is a CHECK in one spelling for MySQL and MariaDB, which differ in the outer brackets and in what they write before a text.
@@ -890,17 +914,22 @@ func sameSet(a, b []string) bool {
 
 // findFK is the key of the same name that says the same thing, or nil.
 func findFK(fks []db.ForeignKey, fk db.ForeignKey) *db.ForeignKey {
+	for i, x := range fks {
+		if x.Name != "" && x.Name == fk.Name && sameFK(x, fk) {
+			return &fks[i]
+		}
+	}
+	return nil
+}
+
+// sameFK: a and b say the same thing, whatever their names are.
+func sameFK(a, b db.ForeignKey) bool {
 	act := func(s string) string {
 		if s = strings.ToUpper(strings.TrimSpace(s)); s == "" {
 			return "NO ACTION"
 		}
 		return s
 	}
-	for i, x := range fks {
-		if x.Name != "" && x.Name == fk.Name && x.RefTable == fk.RefTable && x.RefSchema == fk.RefSchema && sameList(x.Columns, fk.Columns) &&
-			sameList(x.RefColumns, fk.RefColumns) && act(x.OnDelete) == act(fk.OnDelete) && act(x.OnUpdate) == act(fk.OnUpdate) {
-			return &fks[i]
-		}
-	}
-	return nil
+	return a.RefTable == b.RefTable && a.RefSchema == b.RefSchema && sameList(a.Columns, b.Columns) && sameList(a.RefColumns, b.RefColumns) &&
+		act(a.OnDelete) == act(b.OnDelete) && act(a.OnUpdate) == act(b.OnUpdate)
 }

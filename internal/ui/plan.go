@@ -212,7 +212,7 @@ func (w *Workspace) askEmptied(stmts []db.Statement, run func() tea.Cmd) tea.Cmd
 		return run()
 	}
 	o := w.origin(w.sess)
-	w.a.push(&confirmDlg{title: "Also empty " + plural(len(also), "table") + "?", lines: append([]string{"Cascade empties these too, because they refer to the truncated table:"}, also...), yes: "Truncate all", danger: true, onYes: func() tea.Cmd {
+	w.a.push(&confirmDlg{title: "Also empty " + plural(len(also), "table") + "?", lines: append([]string{"These are emptied too, because they refer to the truncated table or inherit from it:"}, also...), yes: "Truncate all", danger: true, onYes: func() tea.Cmd {
 		if why := o.moved(); why != "" {
 			return w.a.fail(errors.New("nothing was sent: " + why))
 		}
