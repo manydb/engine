@@ -17,6 +17,7 @@ import (
 
 // engine#1129: a text in an array, a map or a tuple of ClickHouse need not be UTF-8. It has its bytes after every trip: through a file of
 // each format, in a copy of the row, and in the row itself when another cell is edited or one of these is typed over with itself.
+// engine#1158: so has a text that the client could take for a parameter of a query.
 func TestNestedTextKeepsBytes(t *testing.T) {
 	if os.Getenv("MANYDB_INTEGRATION") != "1" {
 		t.Skip("set MANYDB_INTEGRATION=1 to run against the test databases")
@@ -45,7 +46,8 @@ func TestNestedTextKeepsBytes(t *testing.T) {
 	query(t, s, "INSERT INTO "+from+` SELECT 1, ['é', 'it''s {a:b}'], map('k', 'v', 'b', '"'), ('x', ['y', NULL]), [('abc', 18446744073709551615)], 'old'
 		UNION ALL SELECT 2, ['a', unhex('61ff62'), '\\x00ff', '\\x61ff62', '', '{a:b}'], map('k', unhex('ff'), unhex('fe'), '\\x00ff', 'z', ''), (unhex('61ff62'), [unhex('ff'), NULL, '\\x00ff', '']), [(unhex('61ff62'), 1)], 'old'
 		UNION ALL SELECT 3, ['\\x00ff'], map('\\x00ff', '\\x00ff'), ('\\x00ff', ['\\x00ff']), [], 'old'
-		UNION ALL SELECT 4, [], map(), ('', []), [], ''`)
+		UNION ALL SELECT 4, [], map(), ('', []), [], ''
+		UNION ALL SELECT 5, ['{a:b}'], map('k', '{a:b}', '{c:d}', 'it''s \\\\{e:f} \\? \\\\? ? $1 @x', '{', ':}'), ('{a:b}', ['{a:b}']), [], 'old'`)
 	const hexes = ` arrayMap(x -> hex(x), a), arrayMap(x -> hex(x), mapKeys(mapSort(m))), arrayMap(x -> hex(x), mapValues(mapSort(m))), hex(t.a), arrayMap(x -> hex(x), t.B), arrayMap(x -> (hex(x.1), x.2), l), hex(s) FROM `
 	hexOf := func(table, where string) string {
 		var out []string
